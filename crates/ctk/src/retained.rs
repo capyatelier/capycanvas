@@ -176,13 +176,16 @@ pub(crate) struct PaintedSurface {
 }
 
 pub(crate) struct RetiredSurface<K> {
-    pub owner: K, pub bounds: Rect, pub key: u64, start_ns: u64,
+    pub owner: K, pub bounds: Rect, pub key: u64, revision: u64, start_ns: u64,
     base: TransformId, base_effect: EffectId, exit: SurfaceExit, pivot: [f32; 2],
+    reserved_elevated: bool,
     commands: Vec<DrawCmd>, clips: Vec<ClipNode>, effects: Vec<(EffectId, f32)>, transforms: Vec<SubtreeTransform>,
 }
 
 impl<K> RetiredSurface<K> {
     fn retire<T, O>(owner: K, subtree: &RetainedSubtree<T, O>, surface: &PaintedSurface, now_ns: u64) -> Self {
+        static NEXT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let revision = NEXT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let base_effect = surface.base_effect;
         let effect = |id: EffectId| match id.local_index() {
             Some(index) => EffectId::local(index + 1),
@@ -195,13 +198,17 @@ impl<K> RetiredSurface<K> {
             *id = effect(*id);
             cmd
         }).collect();
+        let reserved_elevated = subtree.layers.iter().any(|layer| {
+            layer.reserved_elevated && layer.start <= surface.commands.start && layer.end >= surface.commands.end
+        });
         let mut resolved = TransformTree::new();
         for st in &subtree.transforms { resolved.set_node(st.id, st.parent, st.translation, st.scale); }
         resolved.resolve();
         let base = subtree.content_damage_base.iter().fold(subtree.base_rect, |b, r| b.union(*r));
         let bounds = commands.iter().map(|c| c.paint_world_bounds(&resolved)).filter(|r| !r.is_empty()).fold(base, |a, r| a.union(r)).expand(surface.exit.reach());
         Self {
-            owner, key: surface.key, start_ns: now_ns, base: surface.base, base_effect, exit: surface.exit, pivot: surface.pivot,
+            owner, key: surface.key, revision, start_ns: now_ns, base: surface.base, base_effect, exit: surface.exit, pivot: surface.pivot,
+            reserved_elevated,
             bounds,
             commands, clips: subtree.clips.clone(), effects: subtree.effects.iter().map(|&(parent, opacity)| (effect(parent), opacity)).collect(),
             transforms: subtree.transforms.iter().filter(|st| st.id != surface.base).copied().collect(),
@@ -209,10 +216,13 @@ impl<K> RetiredSurface<K> {
     }
 
     pub(crate) fn frame(&self, now_ns: u64) -> Option<SurfaceFrame> {
-        self.exit.frame(self.start_ns, now_ns)
+        self.exit.frame(self.start_ns, now_ns).filter(|f| f.opacity > 0.0)
     }
 
-    pub(crate) fn splice<T, O>(&self, frame: SurfaceFrame, target: &mut SubtreeSpliceTarget<'_, T, O>) {
+    pub(crate) fn splice<T, O>(&self, frame: SurfaceFrame, target: &mut SubtreeSpliceTarget<'_, T, O>)
+    where
+        K: std::hash::Hash,
+    {
         let (translation, scale) = frame.transform(self.pivot);
         let exit = target.transforms.push(Some(self.base), translation, scale);
         let mut transforms = HashMap::from([(self.base, exit)]);
@@ -225,11 +235,18 @@ impl<K> RetiredSurface<K> {
         let clip = target.clips.splice(&clips);
         let effects: Vec<_> = std::iter::once((self.base_effect, frame.opacity)).chain(self.effects.iter().copied()).collect();
         let effect = target.effects.splice(&effects);
+        let start = target.list.commands.len();
         for cmd in &self.commands {
             let mut cmd = cmd.clone();
             let (t, c, e) = cmd.properties_mut();
             (*t, *c, *e) = (transform(*t), c.map(|id| clip.rebase(id)), effect.rebase(*e));
             target.list.push(cmd);
+        }
+        if self.reserved_elevated && target.list.commands.len() > start {
+            target.list.layers.push(RetainedLayer {
+                id: crate::hash_key((&self.owner, self.key)), revision: self.revision, start, end: target.list.commands.len(),
+                transform: exit, clip: None, effect: effect.rebase(EffectId::local(0)), reserved_elevated: true,
+            });
         }
         target.damage.push(self.bounds);
     }

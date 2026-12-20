@@ -1619,6 +1619,7 @@ impl<M, A> PopupStack<M, A> {
         };
         let style = self.last_style.as_ref()?;
         let (bounds, opacity, frames) = self.pane_frames(menus, fade, morph)?;
+        if self.menus.is_empty() && opacity <= 0.0 { return None; }
         let (transform, effect) = match (fade, frames.first()) {
             (Some(_), Some(first)) => {
                 let tx = target.transforms.push(Some(ctk_scene::TransformId::ROOT), first.translation, [first.scale, first.scale]);

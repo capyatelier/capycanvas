@@ -1890,14 +1890,14 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
                 (opener.y + opener.height * 0.5).clamp(f.usable_viewport.y, f.usable_viewport.max_y()),
             ];
             let transform = s.allocator.id_for(crate::property_nodes::PropertyTarget::BarEditor);
-            out.popover_surface(("bar-editor", generation), f.theme.metrics.motion.menu(), transform, pivot, |out| {
+            out.with_menu_layer(|out| out.popover_surface(("bar-editor", generation), f.theme.metrics.motion.menu(), transform, pivot, |out| {
                 out.with_focus_scope(ctk::FocusScopeId::popover(generation), ctk::FocusScopeKind::Popover, |out| {
                     crate::panel_ctx::paint_mounted_panel(
                         s, f, &f.theme, out, PanelSlot::SettingsBarPopover, Panel::ToolSettings,
                         opener, a11y_parent, snap, None, None, &mut output,
                     );
                 });
-            });
+            }));
             out.end_overlay(scope);
         }
     }

@@ -143,7 +143,7 @@ pub(crate) fn build(
         (opener.y + opener.height * 0.5).clamp(usable.y, usable.max_y()),
     ];
     let transform = frame.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_VIEW_INFO_NODE_ID));
-    out.popover_surface(("zoom-popover", generation), theme.metrics.motion.menu(), transform, pivot, |out| {
+    out.with_menu_layer(|out| out.popover_surface(("zoom-popover", generation), theme.metrics.motion.menu(), transform, pivot, |out| {
         out.with_focus_scope(ctk::FocusScopeId::popover(generation), ctk::FocusScopeKind::Popover, |out| {
             out.record_damage(popover.menu.surface.outline.bounds());
             popover.paint_surface(out);
@@ -203,6 +203,6 @@ pub(crate) fn build(
             });
             out.nonmodal(popover.menu.transient(generation, opener));
         });
-    });
+    }));
     out.end_overlay(scope);
 }

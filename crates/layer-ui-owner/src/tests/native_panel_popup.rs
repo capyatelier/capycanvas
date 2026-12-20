@@ -669,3 +669,148 @@ fn both_bar_more_editors_with_nested_dropdown_dismiss_and_consume_through_releas
         }
     }
 }
+
+#[test]
+fn menu_open_and_close_damage_stays_within_menu_bounds_without_full_redraw() {
+    use ctk::{PointerPhase, PointerSource};
+    use ctk_render::GlassClassification;
+    use ctk_runtime::ui::{AppInput, CtkApp};
+    use ctk_scene::{PixelRect, Rect};
+
+    let frame_ns = 11_111_111u64;
+    let cases = [
+        ("movinkpad11", layer_ui::Platform::Android, [2000. / 1.5, 1200. / 1.5], 1.5f32, [2000u32, 1200], false),
+        ("desktop", layer_ui::Platform::Gtk, [1440., 900.], 1.0, [1440, 900], true),
+    ];
+
+    for (host_label, platform, vp, scale, extent, outline) in cases {
+        let (mut session, mut snap, mut snap_seq) = measured_preset(vp, platform, layer_ui::WorkspacePreset::Painter, scale);
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        app.host = layer_ui_app::WorkspaceHost::with_platform(platform);
+        app.host.set_window_chrome(ctk::WindowChromeState { outline, ..Default::default() });
+        app.set_accessibility_active(true);
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 0 });
+
+        let mut glass = GlassClassification::default();
+        let mut scene_seq = 0u64;
+        let mut now_ns = frame_ns;
+
+        let step = |app: &mut CapyCtkApp, glass: &mut GlassClassification, scene_seq: &mut u64, now_ns: u64| {
+            let built = app.build_scene(vp, scale, now_ns);
+            *scene_seq += 1;
+            app.on_scene_submitted(*scene_seq);
+            app.notify(AppEvent::ScenePresented {
+                scene_seq: *scene_seq,
+                retain_from: *scene_seq,
+                scroll_offsets: Arc::from([]),
+                pointer: None,
+                now_ns,
+            });
+            ctk_render::classify_glass_into(&built.scene, extent, glass);
+            (built.scene, built.actions, built.animating)
+        };
+
+        for _ in 0..4 {
+            let (_, actions, _) = step(&mut app, &mut glass, &mut scene_seq, now_ns);
+            let mut changed = false;
+            for CapyAction(msg) in actions {
+                if let OwnerMsg::DispatchAsync { action, .. } = msg
+                    && matches!(action, layer_ui::UiAction::MeasureCanvasBar { .. } | layer_ui::UiAction::MeasureHeader { .. })
+                    && let Ok(c) = session.dispatch(action)
+                {
+                    snap_seq += 1;
+                    snap = snap.clone().publish_session(&mut session, c, snap_seq);
+                    changed = true;
+                }
+            }
+            if changed {
+                app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns });
+            }
+            now_ns += frame_ns;
+        }
+        now_ns += 500_000_000;
+        for _ in 0..3 {
+            let _ = step(&mut app, &mut glass, &mut scene_seq, now_ns);
+            now_ns += frame_ns;
+        }
+
+        let tap = |app: &mut CapyCtkApp, pos: [f32; 2], t: u64| {
+            let source = if platform == layer_ui::Platform::Android {
+                PointerSource::Touch { id: 1 }
+            } else {
+                PointerSource::Mouse { button: ctk::MouseButton::Primary }
+            };
+            for (phase, at) in [(PointerPhase::Down, t), (PointerPhase::Up, t + 1_000_000)] {
+                app.handle_input(AppInput::Pointer {
+                    phase, source, pos, viewport: vp, modifiers: Default::default(),
+                    press_grant: None, presentation: None, input_ns: at, now_ns: at, window_leave: false,
+                });
+            }
+        };
+
+        let full_area = PixelRect::full(extent).area();
+        let check_motion = |motion_name: &str,
+                            expect_open: bool,
+                            app: &mut CapyCtkApp,
+                            glass: &mut GlassClassification,
+                            scene_seq: &mut u64,
+                            now_ns: &mut u64| {
+            let mut saw_elevated = false;
+            let mut saw_disappear = false;
+            for f in 0..30 {
+                let (scene, _, animating) = step(app, glass, scene_seq, *now_ns);
+                *now_ns += frame_ns;
+                assert!(!scene.full_redraw, "{host_label}:{motion_name} f={f} set scene.full_redraw");
+                let dirty_union = scene.dirty_rects.iter().fold(PixelRect::EMPTY, |acc, r| {
+                    acc.union(r.to_pixel_rect(scale, extent).align_16(extent))
+                });
+                assert!(dirty_union.area() < full_area, "{host_label}:{motion_name} f={f} dirty_rects covered full viewport: {dirty_union:?}");
+                if let Some(elev) = glass.elevated.first() {
+                    saw_elevated = true;
+                    let total = scene.display_list.commands.len();
+                    let cov = ctk_render::chrome_coverage_range(&scene, elev.split_idx..total, extent);
+                    let cov_area: u64 = cov.iter().map(|r| r.area()).sum();
+                    assert!(cov_area > 0 && cov_area * 2 < full_area, "{host_label}:{motion_name} f={f} elevated coverage too large: {cov_area}/{full_area}");
+                } else if !expect_open {
+                    saw_disappear = true;
+                }
+                if !animating && f >= 2 {
+                    break;
+                }
+            }
+            if expect_open {
+                assert!(saw_elevated, "{host_label}:{motion_name} must classify menu into an elevated layer");
+            } else {
+                assert!(saw_disappear, "{host_label}:{motion_name} must release elevated layer on close");
+            }
+        };
+
+        let main_btn = app.host.target_rect(TargetQuery::MainMenu).expect("Main Menu button");
+        let main_pos = [main_btn.x + main_btn.width * 0.5, main_btn.y + main_btn.height * 0.5];
+        tap(&mut app, main_pos, now_ns);
+        now_ns += 2_000_000;
+        check_motion("main.open", true, &mut app, &mut glass, &mut scene_seq, &mut now_ns);
+
+        let open_menu = app.build_scene(vp, scale, now_ns).scene.hit_regions.menu().expect("open Main Menu").clone();
+        app.handle_input(AppInput::MenuDismissed { generation: open_menu.generation });
+        now_ns += frame_ns;
+        check_motion("main.close", false, &mut app, &mut glass, &mut scene_seq, &mut now_ns);
+
+        let tree = app.host.build_accessibility_tree();
+        let more_bounds = tree.nodes.iter()
+            .find(|(_, n)| n.author_id() == Some("settings-bar-more"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("settings-bar-more button");
+        let more_rect = Rect::from_min_max(more_bounds.x0 as f32, more_bounds.y0 as f32, more_bounds.x1 as f32, more_bounds.y1 as f32);
+        let more_pos = [more_rect.x + more_rect.width * 0.5, more_rect.y + more_rect.height * 0.5];
+        tap(&mut app, more_pos, now_ns);
+        now_ns += 2_000_000;
+        check_motion("more.open", true, &mut app, &mut glass, &mut scene_seq, &mut now_ns);
+
+        let more_gen = app.build_scene(vp, scale, now_ns).scene.hit_regions.1.expect("open more popover").generation;
+        app.handle_input(AppInput::TransientDismissed { generation: more_gen, now_ns });
+        now_ns += frame_ns;
+        check_motion("more.close", false, &mut app, &mut glass, &mut scene_seq, &mut now_ns);
+    }
+}

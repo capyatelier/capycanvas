@@ -1489,11 +1489,8 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.pending_damage.apply_to(working);
             if motion_active_before {
                 let step = self.motion.apply_and_step(frame_start_ns, working);
-                if !working.full_redraw && !self.scene_replaced && !step.dirty_rects.is_empty() {
-                    working.dirty_rects = step.dirty_rects;
-                    working.full_redraw = false;
-                } else if !working.full_redraw && !step.dirty_rects.is_empty() {
-                    working.dirty_rects.extend_from_slice(&step.dirty_rects);
+                if !working.full_redraw && !step.dirty_rects.is_empty() {
+                    merge_motion_dirty_rects(working, self.scene_replaced, &self.pending_damage.dirty_rects, &step.dirty_rects);
                 }
                 for (key, offset_y) in step.scroll_updates {
                     let _ = self.ui_tx.send(UiMsg::ScrollSync { key, offset_y });
@@ -1732,6 +1729,16 @@ impl<App: CtkApp> CompositorLoop<App> {
         }
         self.shared.telemetry.ui_presents.record();
         RUN_AGAIN
+    }
+}
+
+fn merge_motion_dirty_rects(working: &mut SceneTransaction, scene_replaced: bool, pending: &[Rect], step: &[Rect]) {
+    if !scene_replaced {
+        working.dirty_rects.clear();
+        working.dirty_rects.extend_from_slice(step);
+        working.dirty_rects.extend_from_slice(pending);
+    } else {
+        working.dirty_rects.extend_from_slice(step);
     }
 }
 
@@ -2478,6 +2485,14 @@ mod tests {
             parent: None,
         });
         assert!(scene_needs_present(true, false, false, false, false, false, &clip_moved, &damage));
+
+        let nav = Rect::new(720.0, 24.0, 160.0, 120.0);
+        let motion = Rect::new(16.0, 8.0, 32.0, 32.0);
+        let mut working = scene.clone();
+        working.dirty_rects = vec![Rect::new(0.0, 0.0, 10.0, 10.0), nav];
+        merge_motion_dirty_rects(&mut working, false, &[nav], &[motion]);
+        assert!(working.dirty_rects.contains(&nav), "disjoint motion step must preserve pending host-image damage: {:?}", working.dirty_rects);
+        assert!(working.dirty_rects.contains(&motion));
     }
 
     #[test]

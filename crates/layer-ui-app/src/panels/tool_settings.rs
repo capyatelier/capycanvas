@@ -5989,6 +5989,18 @@ mod tests {
             hit.as_deref().is_some_and(|h| h.starts_with("Panel(SettingsBar")),
             "pressing translated+entering More popover must hit it: {hit:?} at {center:?}",
         );
+        let settled_moved = host.build_scene(vp, 1.0, Some(true), t_open + 350_000_000);
+        let (_, pop_settled) = settled_moved.scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::Popover { transform, glass: Some(ctk_scene::GlassMode::ElevatedBlur), .. } => {
+                Some((*transform, cmd.world_bounds(&settled_moved.scene.transforms)))
+            }
+            _ => None,
+        }).expect("settled More popover after slide");
+        let mid_above = pop_world.y < moved_bar_laid.y + bar_off[1];
+        let end_above = pop_settled.y < moved_bar_laid.y;
+        assert_eq!(mid_above, end_above, "More popover keeps its placed side and translates with the bar across slide: mid={pop_world:?} settled={pop_settled:?}");
+        let mid_delta_y = (pop_world.y - pop_settled.y - bar_off[1]).abs();
+        assert!(mid_delta_y < 16.0, "More popover follows bar translation during slide: mid={pop_world:?} settled={pop_settled:?} bar_off={bar_off:?}");
 
         let mut zs = UiSession::blank_localized(
             TestRenderer, [1280, 800], Platform::Gtk, Localizer::shared(UiLanguage::English),
