@@ -8832,7 +8832,7 @@ fn switcher_keeps_surround_step_and_drops_step_over_paper_in_1px_steps() {
 
         let (want_surround, want_paper) = match theme {
             Theme::Light => (210.0f32, 255.0f32),
-            Theme::Dark => (46.0f32, 148.0f32),
+            Theme::Dark => (56.0f32, 148.0f32),
         };
         if (over_surround[0] - want_surround).abs() > 3.0 {
             failures.push(format!("{theme:?} surround shifted: {over_surround:.1?} (want {want_surround:.0})"));

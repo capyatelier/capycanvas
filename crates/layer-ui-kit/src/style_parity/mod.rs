@@ -29,6 +29,7 @@ macro_rules! deliberate {
 }
 
 pub(super) const OWNER_SQUIRCLE: &str = "owner 12-08: \"change any remaining circle border radii to squircle such as dialog corners paper preview box, etc, note this is departure from gtk. only keep circle radii where intentional like te bubbles shoudl keep the circle motif\"";
+pub(super) const OWNER_SWITCHER: &str = "owner 12-19: \"in dark mode, the default bg color of workspace switcher is a bit darker than bg color, change it to be a bit lighter\"";
 
 mod rows;
 mod rows_areas;

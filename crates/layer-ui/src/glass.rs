@@ -173,16 +173,16 @@ impl GlassPalette {
         dark: bool,
         bg: HexColor,
         panel: HexColor,
-        tabbar: HexColor,
+        [tabbar, switcher]: [HexColor; 2],
         selection: HexColor,
         header_selection: HexColor,
         text: HexColor,
     ) -> Self {
         let [surface, strip, inner, floating] = transparency.alphas(dark);
         let joined = if strip < 1. { 1. - (1. - surface) / (1. - strip) } else { 1. };
-        let [bg, panel, tabbar] = [bg, panel, tabbar].map(rgb);
+        let [bg, panel, tabbar, switcher] = [bg, panel, tabbar, switcher].map(rgb);
         let source = mix(panel, [0.; 3], 0.08);
-        let switcher = if transparency.enabled() { mix(tabbar, bg, 0.25) } else { tabbar };
+        let switcher = if transparency.enabled() { mix(switcher, bg, 0.25) } else { switcher };
         let glass_panel = GlassColor::over(panel, bg, surface);
         let glass_strip = GlassColor::over(tabbar, bg, strip);
         let chip = GlassColor::over(bg, bg, floating);
@@ -435,7 +435,7 @@ mod tests {
             for (glass, opaque) in [
                 (g.panel, p.panel),
                 (g.strip, p.tabbar),
-                (g.switcher, p.tabbar),
+                (g.switcher, p.switcher),
                 (g.open_tile, p.panel),
                 (g.chip, p.bg),
                 (g.selection, p.selection),

@@ -465,12 +465,54 @@ mod tests {
         assert!(header_glass.switcher.step.is_some_and(|step| step.mode == ctk_scene::StepMode::SurroundOnly && step.prefer == ctk_scene::StepDirection::AwayFromInk));
         assert!(!header_glass.switcher.probes());
         assert!(header_glass.hover.probes());
-        assert!(dark.palette.header_glass.unwrap().switcher.step.is_some_and(|step| step.mode == ctk_scene::StepMode::SurroundOnly && step.prefer == ctk_scene::StepDirection::AwayFromInk));
+        assert!(dark.palette.header_glass.unwrap().switcher.step.is_some_and(|step| step.mode == ctk_scene::StepMode::SurroundOnly && step.prefer == ctk_scene::StepDirection::TowardInk));
         assert_eq!((glass_doc.tab_fill, glass_doc.selected_contrast.map(|fill| fill.rule)), (Color::TRANSPARENT, Some(header_glass.panel)));
         assert_eq!(glass_doc.text.weight, 600.0, "the selected drawing tab is told apart by its semibold title too");
         let strip = |theme: &CapyTheme| theme.tab_bar_style(CapyTabBar::Dock, SurfaceTone::Opaque, Interaction::NONE).strip_contrast;
         assert!(strip(&light).is_some());
         assert_eq!(strip(&light.with_opaque_panels()), None, "opaque panels keep a plain tab strip");
+    }
+
+    #[test]
+    fn workspace_switcher_glass_rests_lighter_than_the_surround_and_the_dock_strip_keeps_the_tab_bar_side() {
+        use layer_ui::Transparency;
+        let lightness = |c: Color| layer_core::color::oklab::to_lab([0, 1, 2].map(|i| layer_core::color::RgbSpace::Srgb.decode(f64::from(c.0[i]))))[0] as f32;
+        let over_surround = |rule: ctk_scene::GlassContrast, surround: f32| {
+            let [ink, signed_gap, floor, toward] = rule.rule();
+            let side = signed_gap.signum();
+            let limit = if side > 0.0 { 1.0 - ink } else { ink } - rule.headroom;
+            ink + side * ((side * (surround - ink)).max(signed_gap.abs()) - toward).clamp(floor, limit)
+        };
+        for theme in [Theme::Light, Theme::Dark] {
+            for base in theme.base_choices() {
+                for transparency in [Transparency::Off, Transparency::Low, Transparency::Medium, Transparency::High] {
+                    let mut settings = Settings { transparency, ..Settings::default() };
+                    if theme == Theme::Dark { settings.dark_base = base } else { settings.light_base = base }
+                    let t = CapyTheme::for_theme(&settings, theme, Platform::Gtk);
+                    let c = t.palette;
+                    let surround = lightness(c.surround);
+                    let switcher = t.surface_style(CapySurface::HeaderWorkspaces, SurfaceTone::Glass);
+                    let menu = t.surface_style(CapySurface::MenuWorkspaces, SurfaceTone::Glass).tint;
+                    let strip = t.tab_bar_style(CapyTabBar::Dock, SurfaceTone::Glass, Interaction::NONE).strip_contrast;
+                    let case = format!("{theme:?} {base:?} {transparency:?}");
+                    let mut rests = vec![lightness(c.surround.alpha_over(menu, menu.0[3]))];
+                    match (switcher.contrast, strip) {
+                        (Some(fill), Some(strip)) => {
+                            rests.extend([over_surround(fill.rule, surround), lightness(fill.fallback)]);
+                            let [step, strip_step] = [fill.rule, strip.rule].map(|rule| rule.step.expect("stepped"));
+                            assert_eq!((strip_step.prefer, strip.fallback), (ctk_scene::StepDirection::AwayFromInk, c.tabbar_opaque), "{case}: the dock strip rests on the tab bar's side");
+                            assert_eq!(step.magnitude, strip_step.magnitude, "{case}");
+                            if theme == Theme::Light {
+                                assert_eq!((step.prefer, fill.fallback), (strip_step.prefer, c.tabbar_opaque), "{case}: light keeps the tab bar's step");
+                            }
+                        }
+                        (None, None) => rests.push(lightness(switcher.tint)),
+                        other => panic!("{case}: the switcher and dock strip share the glass mode: {other:?}"),
+                    }
+                    assert!(rests.iter().all(|&rest| rest > surround + 0.01), "{case}: the switcher rests lighter than the surround {surround}: {rests:?}");
+                }
+            }
+        }
     }
 
     #[test]

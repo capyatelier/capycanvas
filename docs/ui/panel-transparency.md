@@ -101,9 +101,10 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
     lightness moves 0.6. Colors ease off from four fifths of the way to the
     edge of sRGB and stop at .95 of it, so the strongest never flatten
     against it.
-  - Hover steps a title-bar control's whole body toward the text, and the
-    switcher well steps away from it, by fixed amounts that give the hover and
-    tab bar colors over the base. One direction holds for the whole control: it
+  - Hover steps a title-bar control's whole body toward the text by a fixed
+    amount that gives the hover color over the base. The switcher well rests
+    lighter than the base by the tab bar's amount: away from the text in light
+    themes, toward it in dark ones. One direction holds for the whole control: it
     takes the other when its own would pass the .32 floor or the color range at
     any of up to 16 × 8 probes of the blurred artwork under it. Each pixel then
     clamps its own step to that floor and range, so a dip between probes keeps
@@ -129,9 +130,10 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
     tab and its feet reach one unit into the body and each other, so their
     soft edges never meet. A selected tab scrolled narrower than the strip's
     corner shows the strip there.
-  - Without a canvas behind them they show the base color, the switcher, the
-    floating bars, toolbars docked at an edge's start, center or end and tab
-    strips show the tab bar color, and panel bodies the panel color.
+  - Without a canvas behind them they show the base color, tab strips show the
+    tab bar color, the switcher, the floating bars and toolbars docked at an
+    edge's start, center or end show the switcher color, and panel bodies the
+    panel color.
   - When a drawing opens, its panels fade in as glass over one picture of the
     drawing at its final place, so they look the same once the canvas replaces
     it. The fade waits until the glass shaders are ready.

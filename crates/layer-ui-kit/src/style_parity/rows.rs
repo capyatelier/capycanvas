@@ -4,7 +4,7 @@ use ctk::widget::TextFieldKind;
 use ctk_scene::{Color, ShapeKind};
 use layer_ui::{CORNER_FIT, UI_TEXT_PX};
 
-use super::{Ctx, Have, OWNER_SQUIRCLE, Row, c, eff, n, s};
+use super::{Ctx, Have, OWNER_SQUIRCLE, OWNER_SWITCHER, Row, c, eff, n, s};
 use crate::theme::{CapyButton, CapyCheckbox, CapyDialog, CapyMenu, CapySegmented, CapySurface, CapyTabBar, CapyTextInput, CapyToggle};
 
 const REST: Interaction = Interaction::NONE;
@@ -15,7 +15,7 @@ const DIS: Interaction = Interaction::DISABLED;
 const FOCUS: Interaction = Interaction::FOCUSED;
 
 pub(super) const PINNED: &[(&str, usize)] = &[];
-pub(super) const PINNED_DELIBERATE: &[(&str, usize)] = &[("button", 2), ("dialog", 2), ("form", 3), ("menu", 1)];
+pub(super) const PINNED_DELIBERATE: &[(&str, usize)] = &[("button", 2), ("dialog", 2), ("form", 3), ("menu", 1), ("surface", 1)];
 
 fn btn(d: &Ctx, class: CapyButton, state: Interaction) -> ButtonStyle {
     d.theme.button_style(class, SurfaceTone::Opaque, state)
@@ -200,7 +200,7 @@ fn surfaces() -> Vec<Row> {
         row!("surface.headerbar.shadow", ".window-bar .header-bar no shadow", |_d| n(0.0), |d| n(surface(d, HeaderBar).shadow.blur_radius)),
         row!("surface.headerbar.radius", ".window-bar .header-bar border-radius var(--header-radius) 18*fit", |_d| n(18.0 * CORNER_FIT), |d| n(eff(surface(d, HeaderBar).radius, ShapeKind::Squircle))),
         row!("surface.headerdocumenttab.tint", "window.glass .document-tab.selected background var(--glass-document-tab)", |d| c(d.glass(d.pal.glass.document_tab)), |d| c(surface(d, HeaderDocumentTab).tint)),
-        row!("surface.headerworkspaces.tint", ".window-bar .workspace-switcher glass steps away from the text; without a backdrop it shows the tab bar", |d| c(d.hex(d.pal.tabbar)), |d| c(without_backdrop(d, HeaderWorkspaces))),
+        deliberate!("surface.headerworkspaces.tint", ".window-bar .workspace-switcher glass steps away from the text; without a backdrop it shows the tab bar", |d| c(d.hex(d.pal.tabbar)), OWNER_SWITCHER, |d| c(without_backdrop(d, HeaderWorkspaces))),
         row!("surface.zenbutton.tint", ".zen-capy glass sets its own body; without a backdrop it shows the window background", |d| c(d.hex(d.pal.bg)), |d| c(without_backdrop(d, HeaderBar))),
         row!("surface.zenbutton.radius", ".zen-capy border-radius var(--header-radius)", |_d| n(18.0 * CORNER_FIT), |d| n(eff(surface(d, HeaderBar).radius, ShapeKind::Squircle))),
         row!("surface.collapsedcolumn.tint", "window.glass .dock-panel.collapsed-column background var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), |d| c(surface(d, CollapsedColumn).tint)),

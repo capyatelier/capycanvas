@@ -348,11 +348,12 @@ pub struct HeaderGlass {
     pub panel: GlassContrast,
     pub hover_fallback: Color,
     pub switcher_fallback: Color,
+    pub strip_fallback: Color,
     pub panel_fallback: Color,
 }
 
 impl HeaderGlass {
-    fn new(contrast: layer_ui::GlassContrast, surround: Color, [tabbar, panel]: [Color; 2], text: Color) -> Self {
+    fn new(contrast: layer_ui::GlassContrast, surround: Color, [tabbar, switcher, panel]: [Color; 3], text: Color) -> Self {
         let pill = GlassContrast {
             ink: contrast.ink,
             side: if contrast.lighter { ContrastSide::Lighter } else { ContrastSide::Darker },
@@ -365,10 +366,11 @@ impl HeaderGlass {
         };
         let stepped = |magnitude, prefer, mode| GlassContrast { step: Some(ContrastStep { magnitude, prefer, mode }), ..pill };
         let panel_prefer = if contrast.panel_toward > 0.0 { StepDirection::TowardInk } else { StepDirection::AwayFromInk };
+        let switcher_prefer = if contrast.lighter { StepDirection::AwayFromInk } else { StepDirection::TowardInk };
         Self {
             pill,
             hover: stepped(contrast.hover, StepDirection::TowardInk, StepMode::Probed),
-            switcher: stepped(contrast.switcher, StepDirection::AwayFromInk, StepMode::SurroundOnly),
+            switcher: stepped(contrast.switcher, switcher_prefer, StepMode::SurroundOnly),
             strip: GlassContrast { floor: contrast.strip_floor, headroom: contrast.strip_headroom, chroma_cut: contrast.strip_chroma_cut, ..stepped(contrast.switcher, StepDirection::AwayFromInk, StepMode::Fixed) },
             tab_hover: GlassContrast { headroom: contrast.strip_headroom + contrast.hover, chroma_cut: contrast.strip_chroma_cut, ..stepped(contrast.hover, StepDirection::TowardInk, StepMode::Fixed) },
             panel: GlassContrast {
@@ -379,15 +381,16 @@ impl HeaderGlass {
                 ..pill
             },
             hover_fallback: alpha_over(surround, text, HEADER_HOVER_TINT),
-            switcher_fallback: tabbar,
+            switcher_fallback: switcher,
+            strip_fallback: tabbar,
             panel_fallback: panel,
         }
     }
 
-    fn key(&self) -> ([[[u32; 4]; 2]; 6], [[u32; 4]; 3]) {
+    fn key(&self) -> ([[[u32; 4]; 2]; 6], [[u32; 4]; 4]) {
         let bits = |values: [f32; 4]| values.map(f32::to_bits);
         ([self.pill, self.hover, self.switcher, self.strip, self.tab_hover, self.panel].map(|rule| [bits(rule.rule()), bits(rule.options())]),
-            [self.hover_fallback, self.switcher_fallback, self.panel_fallback].map(|color| bits(color.0)))
+            [self.hover_fallback, self.switcher_fallback, self.strip_fallback, self.panel_fallback].map(|color| bits(color.0)))
     }
 }
 
@@ -584,7 +587,7 @@ impl CapyPalette {
             card_far_shadow: color_from_glass(palette.lines.settings.card_far_shadow),
             dialog_highlight: color_from_glass(palette.lines.settings.highlight),
             header_glass: palette.glass.contrast.map(|contrast| HeaderGlass::new(
-                contrast, color_from_hex(palette.bg, 1.0), [color_from_hex(palette.tabbar, 1.0), opaque_over(palette.glass.panel, palette.bg)], color_from_hex(palette.text, 1.0))),
+                contrast, color_from_hex(palette.bg, 1.0), [color_from_hex(palette.tabbar, 1.0), color_from_hex(palette.switcher, 1.0), opaque_over(palette.glass.panel, palette.bg)], color_from_hex(palette.text, 1.0))),
             blur_levels: palette.glass.blur.levels,
             blur_offset: palette.glass.blur.offset,
         }
@@ -2494,7 +2497,7 @@ impl TabBarCatalog for CapyTheme {
                     Color::TRANSPARENT
                 };
                 if let Some(glass) = c.header_glass {
-                    s.strip_contrast = Some(ContrastFill { rule: glass.strip, fallback: glass.switcher_fallback });
+                    s.strip_contrast = Some(ContrastFill { rule: glass.strip, fallback: glass.strip_fallback });
                     s.tab_contrast = Some(ContrastFill { rule: glass.tab_hover, fallback: glass.hover_fallback });
                     s.selected_contrast = Some(ContrastFill { rule: glass.panel, fallback: glass.panel_fallback });
                 }
