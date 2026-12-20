@@ -2553,6 +2553,25 @@ gesture.
 Pan and pinch miss 90 fps on both builds. Raw runs:
 `/mnt/localssd/titlebar-glass/r2/sol-final/part-c/`.
 
+## Tool bubble glass
+
+Measured 2026-12-19 on the XP-Pen Magic Note Pad (MNP1095), whose Mali-G57 MC2
+matches the reference tablet: control `c53a528096` → candidate `2dc78c125e`,
+the change later landed as `352bc1b830`, dev-perf APKs, ABBA with two 5-second
+gestures per row per block, thermal status 0. Medium transparency, light theme,
+tier drawing at Fit in Sketch with the brush and color bubbles out, Navigator
+closed. Canvas pinch runs with the color bubble at 352 logical px; the resize
+row pinches the color bubble up from 216 px. Rates are medians of four gestures
+per build; p99 is the median of the gestures' p99 frame gaps.
+
+| Row | Presented fps, control → candidate | p99 ms, control → candidate |
+| --- | ---: | ---: |
+| Canvas pinch | 71.39 → 72.29 | 64 → 67 |
+| Color bubble resize | 62.98 → 66.50 | 100 → 56 |
+
+Both rows miss 90 fps on both builds. Raw runs:
+`/mnt/localssd/titlebar-glass/bubbleglass/sol/android/final-2dc78c125e/xppen/`.
+
 ## Glass dither without powers
 
 Measured 2026-12-13 on XP-Pen MNP1095 (MovinkPad 11's Mali-G57; MovinkPad 11

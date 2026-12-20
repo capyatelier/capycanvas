@@ -3526,6 +3526,26 @@ gesture.
 Pan and pinch miss 60 fps on both builds. Raw runs:
 `/mnt/localssd/titlebar-glass/r2/sol-final/part-c/`.
 
+## Tool bubble glass
+
+Measured 2026-12-20 on TCL TAB 11 Gen 2: control `58d979c5c3` → candidate
+`352bc1b830`, dev-perf APKs, ABBA with two 5-second gestures per row per block,
+thermal status 0. Medium transparency, light theme, tier drawing at Fit in
+Sketch with the brush and color bubbles out, Navigator closed. Canvas pinch
+runs with the color bubble at 352 logical px; the resize row pinches the color
+bubble up from 216 px. Rates are medians of four gestures per build; p99 is
+the median of the gestures' p99 frame gaps.
+
+| Row | Presented fps, control → candidate | p99 ms, control → candidate |
+| --- | ---: | ---: |
+| Canvas pinch | 37.69 → 37.79 | 50 → 69 |
+| Color bubble resize | 42.99 → 44.09 | 115 → 111 |
+
+Each gesture's p99 is its second or third longest gap; gaps over 45 ms total
+26 → 28 across the four canvas pinch gestures. Both rows miss 60 fps on both
+builds. Raw runs:
+`/mnt/localssd/titlebar-glass/bubbleglass/sol/android/shipped-352bc1b830/tcl/`.
+
 ## Glass dither without powers
 
 Measured 2026-12-13 on TCL TAB 11 Gen 2: control `a02dbac217` → candidate: this
