@@ -91,9 +91,35 @@ pub(crate) type SettingsBarRequest = (layer_ui::SettingsBarPosition, u64);
 pub(crate) type SettingsBarGrab = ([f32; 2], bool, SettingsBarRequest);
 
 #[derive(Default)]
+pub(crate) struct BarSettle { tweens: ctk::style::RetainedTweens<u8, f32>, last: Option<[f32; 2]>, was_dragging: bool }
+
+impl BarSettle {
+    pub(crate) fn is_active(&self) -> bool { self.tweens.active().next().is_some() }
+    pub(crate) fn offset_at(&self, now_ns: u64) -> [f32; 2] { [self.tweens.sample_at(&0, 0.0, now_ns), self.tweens.sample_at(&1, 0.0, now_ns)] }
+    pub(crate) fn start(&mut self, from: [f32; 2], to: [f32; 2], now_ns: u64, reduced: bool) {
+        self.tweens.clear();
+        let delta = [from[0] - to[0], from[1] - to[1]];
+        if reduced || delta == [0.0, 0.0] { return; }
+        let m = &layer_ui_kit::CAPY_METRICS.motion;
+        let tr = ctk::Transition::new(ctk::AnimProp::Translation, m.ease_out, m.slide_sheet);
+        for (axis, initial) in delta.into_iter().enumerate() { self.tweens.set_target(axis as u8, 0.0, initial, tr, now_ns, reduced); }
+    }
+    pub(crate) fn sync_drop(&mut self, origin: Option<[f32; 2]>, dragging: bool, now_ns: u64, reduced: bool) {
+        self.tweens.step(now_ns);
+        let dropped = std::mem::replace(&mut self.was_dragging, dragging) && !dragging;
+        let Some(origin) = origin else { self.tweens.clear(); self.last = None; return };
+        if let Some(prev) = self.last.replace(origin) && dropped && prev != origin {
+            let off = self.offset_at(now_ns);
+            self.start([prev[0] + off[0], prev[1] + off[1]], origin, now_ns, reduced);
+        }
+    }
+    pub(crate) fn clear(&mut self) { self.tweens.clear(); self.last = None; self.was_dragging = false; }
+}
+
+#[derive(Default)]
 pub(crate) struct SettingsBarMotion {
     pub(crate) drag: Option<ctk::DirectDrag<SettingsBarGrab>>,
-    settle: ctk::style::RetainedTweens<u8, f32>,
+    settle: BarSettle,
     last: Option<(layer_ui::SettingsBarPosition, [f32; 2])>,
     bounds: [[f32; 2]; 2],
     now_ns: u64,
@@ -103,28 +129,18 @@ impl SettingsBarMotion {
     pub(crate) fn is_dragging(&self) -> bool { self.drag.as_ref().is_some_and(ctk::DirectDrag::is_held) }
     pub(crate) fn is_drag_moving(&self) -> bool { self.drag.as_ref().is_some_and(|d| d.is_held() && d.payload.1) }
     pub(crate) fn is_settling(&self) -> bool {
-        self.settle.active().next().is_some() || self.drag.as_ref().is_some_and(|d| d.is_settling(self.now_ns))
+        self.settle.is_active() || self.drag.as_ref().is_some_and(|d| d.is_settling(self.now_ns))
     }
     pub(crate) fn is_moving(&self) -> bool { self.is_drag_moving() || self.is_settling() }
     pub(crate) fn layout_origin(&self) -> Option<[f32; 2]> { self.last.map(|(_, origin)| origin) }
     pub(crate) fn request(&self, pos: layer_ui::SettingsBarPosition, acked_action_seq: u64) -> SettingsBarRequest {
         self.drag.as_ref().map(|d| d.payload.2).filter(|(_, floor)| *floor > acked_action_seq).unwrap_or((pos, 0))
     }
-    fn offset_at(&self, now_ns: u64) -> [f32; 2] {
-        [self.settle.sample_at(&0, 0.0, now_ns), self.settle.sample_at(&1, 0.0, now_ns)]
-    }
     pub(crate) fn start_settle(&mut self, from: [f32; 2], to: [f32; 2], now_ns: u64, reduced: bool) {
-        self.settle.clear();
-        let delta = [from[0] - to[0], from[1] - to[1]];
-        if reduced || delta == [0.0, 0.0] { return; }
-        let m = &layer_ui_kit::CAPY_METRICS.motion;
-        let tr = ctk::Transition::new(ctk::AnimProp::Translation, m.ease_out, m.slide_sheet);
-        for (axis, initial) in delta.into_iter().enumerate() {
-            self.settle.set_target(axis as u8, 0.0, initial, tr, now_ns, reduced);
-        }
+        self.settle.start(from, to, now_ns, reduced);
     }
     pub(crate) fn spring_into(&mut self, handoff: ctk::ReleaseHandoff, to: [f32; 2], request: SettingsBarRequest, reduced: bool) {
-        self.settle.clear();
+        self.settle.tweens.clear();
         let Some(drag) = self.drag.as_mut() else { return };
         drag.payload.2 = request;
         drag.spring_into(handoff, to, ctk::settle::CAROUSEL_SPRING, reduced, request.1);
@@ -138,12 +154,15 @@ impl SettingsBarMotion {
     }
     pub(crate) fn translation(&self, layout_origin: [f32; 2], now_ns: u64) -> [f32; 2] {
         let shown = self.drag.as_ref().map(|d| if !d.is_held() { self.released_at(d, now_ns) } else if d.payload.1 { d.target() } else { d.anchor() });
-        shown.map_or_else(|| self.offset_at(now_ns), |p| [p[0] - layout_origin[0], p[1] - layout_origin[1]])
+        shown.map_or_else(|| self.settle.offset_at(now_ns), |p| [p[0] - layout_origin[0], p[1] - layout_origin[1]])
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync_layout(&mut self, (pos, rect): (layer_ui::SettingsBarPosition, Rect), area: Rect,
-        place: impl FnOnce(layer_ui::SettingsBarPosition) -> Option<[f32; 2]>, acked_action_seq: u64, now_ns: u64, reduced: bool,
+        place: impl FnOnce(layer_ui::SettingsBarPosition) -> Option<[f32; 2]>, acked_action_seq: u64, workspace_drag: bool, now_ns: u64, reduced: bool,
     ) {
-        self.settle.step(now_ns);
+        self.settle.tweens.step(now_ns);
+        let dropped = self.settle.was_dragging && !workspace_drag;
+        self.settle.was_dragging = workspace_drag;
         self.now_ns = now_ns;
         self.bounds = [[area.x, area.y], [area.max_x() - rect.width, area.max_y() - rect.height]];
         let origin = [rect.x, rect.y];
@@ -162,8 +181,8 @@ impl SettingsBarMotion {
                     self.start_settle(from, origin, now_ns, reduced);
                 }
             }
-            None => if let Some((prev_pos, prev_origin)) = prev && prev_pos != pos {
-                let off = self.offset_at(now_ns);
+            None => if let Some((prev_pos, prev_origin)) = prev && (prev_pos != pos || (dropped && prev_origin != origin)) {
+                let off = self.settle.offset_at(now_ns);
                 self.start_settle([prev_origin[0] + off[0], prev_origin[1] + off[1]], origin, now_ns, reduced);
             }
         }
@@ -263,6 +282,7 @@ pub(crate) struct HostState {
     pub(crate) window_control_order: ctk::WindowControlOrder,
     pub(crate) reports: SessionReports,
     pub(crate) settings_bar_motion: SettingsBarMotion,
+    pub(crate) command_bar_settle: BarSettle,
     pub(crate) brush_loading_notice: BrushLoadingNotice,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
@@ -313,7 +333,7 @@ impl HostState {
         Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, row.bottom_paper, fraction), effect_owner: None })
     }
     pub(crate) fn has_layout_motion(&self) -> bool {
-        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling()
+        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling() || self.command_bar_settle.is_active()
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
         self.has_layout_motion() || self.popups.is_animating() || self.launch.animating()
@@ -346,6 +366,7 @@ impl HostState {
             window_control_order: ctk::WindowControlOrder::default(),
             reports: SessionReports::default(),
             settings_bar_motion: SettingsBarMotion::default(),
+            command_bar_settle: BarSettle::default(),
             brush_loading_notice: BrushLoadingNotice::Idle,
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),

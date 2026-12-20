@@ -5478,4 +5478,129 @@ mod tests {
                 "{target_slot:?} settled at {settled:?}, expected {target_rect:?}");
         }
     }
+
+    #[test]
+    fn panel_drags_keep_bars_presented_and_ease_to_post_drop_place() {
+        let vp = [1600.0, 1000.0];
+        let mut doc = layer_core::Document::new(layer_core::PortableId::random(), 1000, 1000,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+        doc.working.selection = Some(layer_core::Selection::polygon(vec![
+            layer_core::Point { x: 200.0, y: 200.0 }, layer_core::Point { x: 450.0, y: 200.0 },
+            layer_core::Point { x: 450.0, y: 400.0 }, layer_core::Point { x: 200.0, y: 400.0 },
+        ]).unwrap());
+        let mut s = UiSession::new_localized(
+            TestRenderer, doc, vp.map(|v| v as u32), Platform::Gtk, Localizer::shared(UiLanguage::English),
+        ).unwrap();
+        let layout = layer_ui::WorkspacePreset::Painter.layout(Platform::Gtk);
+        let capture = layer_ui::WorkspaceCapture::from_template(&layout).unwrap();
+        s.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
+        let _ = s.finish_workspace_startup();
+        s.set_host_attention(true);
+        s.set_viewport(vp, [1600, 1000]).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::FitCanvas }).unwrap();
+        let _ = s.frame(1, 1).unwrap();
+        s.dispatch(UiAction::Invoke { command: layer_ui::SelectionTool::Rectangle.command() }).unwrap();
+        s.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Layers, visible: true } }).unwrap();
+        s.dispatch(UiAction::MovePanel { panel: Panel::Layers, target: layer_ui::DockTarget::Float { position: [200.0, 180.0] }, viewport: vp }).unwrap();
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut snap = Arc::new(snapshot_of(&s));
+        let mut t = 100_000_000u64;
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, Vec::new());
+        if let Some(p) = s.canvas_bar_presentation().copied().filter(|p| p.suppressed) {
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![UiAction::RevealCanvasBar { context: p.context, hold: p.hold }]);
+        }
+
+        let bar_rect = |host: &mut WorkspaceHost, id: &str| a11y_bounds(host, id).map(|(_, r)| r);
+        let pointer_for = |kind: u8, phase: PointerPhase, pos: [f32; 2], t_ns: u64| match kind {
+            0 => PointerEvent::mouse(MouseButton::Primary, phase, pos, vp, t_ns),
+            1 => PointerEvent::from_source(ctk::PointerSource::Pen { tool_id: 0 }, phase, pos, vp, t_ns),
+            _ => PointerEvent::from_source(ctk::PointerSource::Touch { id: 7 }, phase, pos, vp, t_ns),
+        };
+
+        for (reduced, device_kind) in [(false, 0u8), (false, 1u8), (true, 2u8)] {
+            host.set_reduced_motion(reduced);
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![
+                UiAction::MovePanel { panel: Panel::Layers, target: layer_ui::DockTarget::Float { position: [900.0, 180.0] }, viewport: vp },
+            ]);
+
+            let cmd_before = bar_rect(&mut host, "canvas-action-bar").expect("command bar before floating drag");
+            let set_before = bar_rect(&mut host, "settings-bar").expect("settings bar before floating drag");
+            let grip = host.target_rect(crate::TargetQuery::Grip(Panel::Layers)).expect("floating Layers grip");
+            let grab = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
+            let over_cmd = [cmd_before.x + 24.0, cmd_before.y + 12.0];
+            let mid_pt = [(grab[0] + over_cmd[0]) * 0.5, (grab[1] + over_cmd[1]) * 0.5];
+
+            let mut actions: Vec<UiAction> = host.dispatch_pointer(pointer_for(device_kind, PointerPhase::Down, grab, t)).into_ui_actions().collect();
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, actions);
+            for pt in [mid_pt, over_cmd] {
+                t += 16_000_000;
+                actions = host.dispatch_pointer(pointer_for(device_kind, PointerPhase::Move, pt, t)).into_ui_actions().collect();
+                sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, actions);
+                assert_eq!(bar_rect(&mut host, "canvas-action-bar"), Some(cmd_before), "command bar stays fixed mid-floating-drag");
+                assert_eq!(bar_rect(&mut host, "settings-bar"), Some(set_before), "settings bar stays fixed mid-floating-drag");
+            }
+            t += 16_000_000;
+            actions = host.dispatch_pointer(pointer_for(device_kind, PointerPhase::Up, over_cmd, t)).into_ui_actions().collect();
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, actions);
+            let cmd_target = snap.bar_presentation(layer_ui::CanvasBarSlot::Command).and_then(|p| p.layout)
+                .map(|l| layer_ui_kit::bounds_to_rect(l.bounds)).expect("command bar target after drop");
+            assert!((cmd_target.y - cmd_before.y).abs() > 20.0, "command bar moved on drop: {cmd_before:?} -> {cmd_target:?}");
+
+            t += 120_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            let mid_cmd = bar_rect(&mut host, "canvas-action-bar").expect("command bar mid-ease");
+            if reduced {
+                assert!((mid_cmd.y - cmd_target.y).abs() < 1.0, "reduced motion snaps command bar: {mid_cmd:?} vs {cmd_target:?}");
+            } else {
+                assert!(host.has_active_transitions(), "command bar animates post-drop ease");
+                let lo = cmd_before.y.min(cmd_target.y);
+                let hi = cmd_before.y.max(cmd_target.y);
+                assert!(mid_cmd.y > lo + 1.0 && mid_cmd.y < hi - 1.0, "command bar eases between {cmd_before:?} and {cmd_target:?}: got {mid_cmd:?}");
+            }
+            t += 300_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            let settled_cmd = bar_rect(&mut host, "canvas-action-bar").expect("settled command bar");
+            assert!((settled_cmd.y - cmd_target.y).abs() < 1.0, "command bar settles at target: {settled_cmd:?} vs {cmd_target:?}");
+        }
+
+        host.set_reduced_motion(false);
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![
+            UiAction::MovePanel { panel: Panel::Layers, target: layer_ui::DockTarget::Edge { edge: layer_ui::Edge::Left, outer: false }, viewport: vp },
+        ]);
+        let dock_grip = host.target_rect(crate::TargetQuery::Grip(Panel::Layers)).expect("docked Layers grip");
+        let dock_grab = [dock_grip.x + dock_grip.width * 0.5, dock_grip.y + dock_grip.height * 0.5];
+        let dock_mid = [vp[0] * 0.5, vp[1] * 0.4];
+        let dock_right = [vp[0] - 24.0, vp[1] * 0.5];
+        let cmd_before = bar_rect(&mut host, "canvas-action-bar").expect("command bar before docked drag");
+        let set_before = bar_rect(&mut host, "settings-bar").expect("settings bar before docked drag");
+
+        let mut actions: Vec<UiAction> = host.dispatch_pointer(pointer_for(0, PointerPhase::Down, dock_grab, t)).into_ui_actions().collect();
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, actions);
+        for pt in [[dock_grab[0] + 12.0, dock_grab[1]], dock_mid, dock_right] {
+            t += 16_000_000;
+            actions = host.dispatch_pointer(pointer_for(0, PointerPhase::Move, pt, t)).into_ui_actions().collect();
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, actions);
+            assert_eq!(bar_rect(&mut host, "canvas-action-bar"), Some(cmd_before), "command bar stays fixed mid-docked-drag");
+            assert_eq!(bar_rect(&mut host, "settings-bar"), Some(set_before), "settings bar stays fixed mid-docked-drag");
+        }
+        t += 16_000_000;
+        actions = host.dispatch_pointer(pointer_for(0, PointerPhase::Up, dock_right, t)).into_ui_actions().collect();
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, actions);
+        let set_target = snap.bar_presentation(layer_ui::CanvasBarSlot::Settings).and_then(|p| p.layout)
+            .map(|l| layer_ui_kit::bounds_to_rect(l.bounds)).expect("settings bar target after dock drop");
+        assert!((set_target.x - set_before.x).abs() > 10.0, "settings bar shifted after docked toolbar moved: {set_before:?} -> {set_target:?}");
+        t += 120_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), t);
+        let mid_set = bar_rect(&mut host, "settings-bar").expect("settings bar mid-ease");
+        assert!(host.has_active_transitions(), "settings bar animates post-drop ease");
+        let lo = set_before.x.min(set_target.x);
+        let hi = set_before.x.max(set_target.x);
+        assert!(mid_set.x > lo + 1.0 && mid_set.x < hi - 1.0, "settings bar eases between {set_before:?} and {set_target:?}: got {mid_set:?}");
+        t += 300_000_000;
+        let _ = host.build_scene(vp, 1.0, Some(true), t);
+        let settled_set = bar_rect(&mut host, "settings-bar").expect("settled settings bar");
+        assert!((settled_set.x - set_target.x).abs() < 1.0, "settings bar settles at target: {settled_set:?} vs {set_target:?}");
+    }
 }

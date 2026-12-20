@@ -1080,20 +1080,25 @@ pub(crate) fn build_scene_inner(
                 .or_else(|| settings_bar_fallback.as_ref().map(|(rect, fit)| (*rect, fit)))
         })
     };
+    let workspace_drag = state.workspace.is_item_dragging() || snapshot.as_deref().is_some_and(|s| s.workspace_update.drag.is_some());
+    let reduced = state.motion.reduced_motion();
     if let (Some((rect, _)), Some(resolved)) = (settings_bar, resolved_owned.as_deref())
         && resolved.phone.is_none()
         && !zen_hidden
     {
-        let reduced = state.motion.reduced_motion();
         let acked_seq = snapshot.as_deref().map_or(0, |s| s.acked_action_seq);
         let bar = snapshot.as_deref().and_then(|snap| snap.bar_view(layer_ui::CanvasBarSlot::Settings));
         let measure = state.reports.settings_bar_cache.as_ref().filter(|((context, _), _)| bar.is_some_and(|bar| bar.context == *context));
         let place = |slot| measure.zip(bar).map(|((_, measure), bar)| layer_ui::place_settings_bar_at(bar, measure, resolved, slot).0.bounds).map(|b| [b.x, b.y]);
         let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_slot_area(resolved));
-        state.settings_bar_motion.sync_layout((resolved.settings_bar_position, rect), area, place, acked_seq, now_ns, reduced);
+        state.settings_bar_motion.sync_layout((resolved.settings_bar_position, rect), area, place, acked_seq, workspace_drag, now_ns, reduced);
     } else {
         state.settings_bar_motion.clear();
     }
+    let command_bar_origin = snapshot.as_deref().and_then(|s| s.bar_view(layer_ui::CanvasBarSlot::Command)
+        .and_then(|b| s.bar_presentation(layer_ui::CanvasBarSlot::Command).filter(|p| !p.suppressed && p.context == b.context)?.layout)
+        .map(|l| [l.bounds.x, l.bounds.y]));
+    state.command_bar_settle.sync_drop(command_bar_origin, workspace_drag, now_ns, reduced);
 
     let expansion = if repaint.is_some() { state.layout.expansion.clone() } else {
         effective_layout.and_then(|layout| state.expansion.presented(layout, &theme, viewport, now_ns))

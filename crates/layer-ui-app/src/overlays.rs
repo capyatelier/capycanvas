@@ -106,7 +106,11 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
 
     let published = inputs.read(|ctx| ctx.frame().snapshot.map(|s| s.canvas_bar.clone()));
     let bar = published.as_deref().and_then(Option::as_ref);
-    let presentation = inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.workspace_update.canvas_bar));
+    let bar_offset = inputs.read(|ctx| ctx.state().command_bar_settle.offset_at(ctx.frame().now_ns));
+    let presentation = inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.workspace_update.canvas_bar)).map(|mut p| {
+        if let Some(layout) = &mut p.layout { layout.bounds.x += bar_offset[0]; layout.bounds.y += bar_offset[1]; }
+        p
+    });
     let context = bar.map(|b| b.context);
     let has_more = inputs.read(move |ctx| context.is_some_and(|context| ctx.frame().snapshot.is_some_and(|s| s.canvas_bar_menu(context, CanvasBarMenuId::More).is_some())));
     let open_menu = inputs.read(|ctx| open_canvas_menu(ctx.state()));
@@ -143,7 +147,7 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         }),
         import_compare: import_compare.as_ref(),
         gallery_import_progress: gallery_import_progress.as_ref(), };
-    let (parts, corner) = mount_canvas_overlay(out, ComponentKey::Canvas, mount, view, canvas_bar_part);
+    let (parts, corner) = out.with_surface_motion(bar_offset != [0.0, 0.0], |out| mount_canvas_overlay(out, ComponentKey::Canvas, mount, view, canvas_bar_part));
     if let Some(corner) = corner { inputs.publish(corner, |ctx, corner| ctx.state().strip_corner.set(corner)); }
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
 }

@@ -227,6 +227,9 @@ impl WorkspaceController {
         self.drag.as_ref().is_some_and(|drag| !matches!(drag.payload.contact, WorkspaceDragKind::Cancelled))
             || self.zoom.has_active_interaction()
     }
+    pub(crate) fn is_item_dragging(&self) -> bool {
+        self.drag.as_ref().is_some_and(|drag| matches!(drag.payload.contact, WorkspaceDragKind::WorkspaceItem { .. }))
+    }
     pub fn reconcile(&mut self, now_ns: u64, acked_action_seq: u64) -> bool {
         DirectDrag::reconcile_slot(&mut self.drag, now_ns, acked_action_seq)
     }

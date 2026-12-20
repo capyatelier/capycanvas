@@ -318,7 +318,7 @@ fn the_canvas_bar_hold_covers_contacts_camera_moves_and_floating_drags() {
     let before = s.canvas_bar_hold();
     drag(&mut s, DockItem::Group { group }, ContactPhase::Down, grab, viewport);
     drag(&mut s, DockItem::Group { group }, ContactPhase::Move, [grab[0] + 40., grab[1]], viewport);
-    assert_eq!(s.canvas_bar_hold(), before | 1, "moving a floating group holds the bar hidden");
+    assert_eq!(s.canvas_bar_hold(), before, "moving a floating group keeps the bar visible");
     drag(&mut s, DockItem::Group { group }, ContactPhase::Up, [grab[0] + 40., grab[1]], viewport);
     assert_eq!(s.canvas_bar_hold() % 2, 0);
 
@@ -2092,11 +2092,11 @@ fn canvas_bar_published_geometry_avoids_a_moved_floating_obstacle() {
     let drop = [moved_bounds.x + 20., moved_bounds.y + 10.];
     drag(&mut s, DockItem::Group { group }, ContactPhase::Down, grab, viewport);
     drag(&mut s, DockItem::Group { group }, ContactPhase::Move, drop, viewport);
+    let mid_drag = *s.canvas_bar_presentation().unwrap();
+    assert!(!mid_drag.suppressed && mid_drag.layout == moved.layout);
     drag(&mut s, DockItem::Group { group }, ContactPhase::Up, drop, viewport);
-    let held = *s.canvas_bar_presentation().unwrap();
-    assert!(held.layout.is_none());
-    s.dispatch(UiAction::RevealCanvasBar { context: held.context, hold: held.hold }).unwrap();
     let after_drag = *s.canvas_bar_presentation().unwrap();
+    assert!(!after_drag.suppressed);
     assert_eq!(after_drag.context, initial.context);
     assert_ne!(after_drag.layout, moved.layout);
 }
@@ -2147,4 +2147,120 @@ fn canvas_bar_reveal_refreshes_narrow_content_with_one_layout() {
     assert!(s.canvas_bar_presentation().unwrap().layout.is_none());
     admit_canvas_bar(&mut s);
     assert!(s.canvas_bar_presentation().unwrap().layout.is_some());
+}
+
+#[test]
+fn panel_and_toolbar_drags_keep_bars_in_place_and_replace_once_on_drop() {
+    let viewport = [1600., 1000.];
+    let mut s = filled_selection_session();
+    let mut ws = s.state().workspace.clone();
+    ws.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    ws.layout.tool_settings_bar = true;
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+    s.set_viewport(viewport, [1600, 1000]).unwrap();
+    invoke(&mut s, CommandId::FitCanvas);
+    s.frame(1, 1).unwrap();
+    invoke(&mut s, SelectionTool::Rectangle.command());
+    assert!(s.state.canvas_bar.is_some(), "selection command bar present");
+    assert!(s.state.settings_bar.is_some(), "brush settings bar present");
+    admit_canvas_bar(&mut s);
+    let settings_bar = s.state.settings_bar.as_ref().unwrap();
+    let settings_measure = measure(settings_bar, 90.);
+    s.dispatch(UiAction::MeasureCanvasBar { measure: settings_measure }).unwrap();
+
+    let initial_cmd = s.canvas_bar_presentation().unwrap().layout.unwrap();
+    let initial_settings = s.settings_bar_presentation().unwrap().layout.unwrap();
+    let cmd_hold_before = s.canvas_bar_hold();
+    let settings_hold_before = s.settings_bar_hold();
+
+    s.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Layers, visible: true } }).unwrap();
+    s.dispatch(UiAction::MovePanel { panel: Panel::Layers, target: DockTarget::Float { position: [200., 180.] }, viewport }).unwrap();
+    let group = s.state.workspace.layout.panel_group(Panel::Layers).unwrap();
+    let cmd_before_float = s.canvas_bar_presentation().unwrap().layout.unwrap();
+    let settings_before_float = s.settings_bar_presentation().unwrap().layout.unwrap();
+    let float_bounds = s.layout(viewport).groups.into_iter().find(|g| g.id == group && g.floating).unwrap().bounds;
+    let grab = [float_bounds.x + 20., float_bounds.y + 10.];
+    let over_cmd = [cmd_before_float.bounds.x + 20., cmd_before_float.bounds.y + 10.];
+    let mid = [(grab[0] + over_cmd[0]) * 0.5, (grab[1] + over_cmd[1]) * 0.5];
+
+    drag(&mut s, DockItem::Group { group }, ContactPhase::Down, grab, viewport);
+    for pos in [mid, over_cmd] {
+        drag(&mut s, DockItem::Group { group }, ContactPhase::Move, pos, viewport);
+        let cmd_pres = *s.canvas_bar_presentation().unwrap();
+        let set_pres = *s.settings_bar_presentation().unwrap();
+        assert_eq!(s.canvas_bar_hold(), cmd_hold_before, "floating drag must not hold command bar");
+        assert_eq!(s.settings_bar_hold(), settings_hold_before, "floating drag must not hold settings bar");
+        assert!(!cmd_pres.suppressed && cmd_pres.layout == Some(cmd_before_float),
+            "command bar keeps pre-drag place mid-drag: {cmd_pres:?}");
+        assert!(!set_pres.suppressed && set_pres.layout == Some(settings_before_float),
+            "settings bar keeps pre-drag place mid-drag: {set_pres:?}");
+    }
+    drag(&mut s, DockItem::Group { group }, ContactPhase::Up, over_cmd, viewport);
+    let cmd_after_float = *s.canvas_bar_presentation().unwrap();
+    let set_after_float = *s.settings_bar_presentation().unwrap();
+    assert!(!cmd_after_float.suppressed && cmd_after_float.layout.is_some());
+    assert_ne!(cmd_after_float.layout, Some(cmd_before_float), "command bar re-places on floating drop");
+    assert!(!set_after_float.suppressed && set_after_float.layout.is_some());
+
+    let toolbar = s.layout(viewport).groups.iter().find(|g| !g.floating).unwrap().id;
+    let tb_bounds = s.layout(viewport).groups.into_iter().find(|g| g.id == toolbar).unwrap().bounds;
+    let tb_grab = [tb_bounds.x + tb_bounds.width * 0.5, tb_bounds.y + 12.];
+    let tb_tear = [viewport[0] * 0.5, viewport[1] * 0.4];
+    let tb_dock_right = [viewport[0] - 24., viewport[1] * 0.5];
+    let cmd_before_dock = s.canvas_bar_presentation().unwrap().layout.unwrap();
+    let set_before_dock = s.settings_bar_presentation().unwrap().layout.unwrap();
+    drag(&mut s, DockItem::Group { group: toolbar }, ContactPhase::Down, tb_grab, viewport);
+    for pos in [[tb_grab[0] + 10., tb_grab[1]], tb_tear, tb_dock_right] {
+        drag(&mut s, DockItem::Group { group: toolbar }, ContactPhase::Move, pos, viewport);
+        let cmd_pres = *s.canvas_bar_presentation().unwrap();
+        let set_pres = *s.settings_bar_presentation().unwrap();
+        assert!(!cmd_pres.suppressed && cmd_pres.layout == Some(cmd_before_dock),
+            "docked toolbar drag keeps command bar fixed mid-drag: {cmd_pres:?}");
+        assert!(!set_pres.suppressed && set_pres.layout == Some(set_before_dock),
+            "docked toolbar drag keeps settings bar fixed mid-drag: {set_pres:?}");
+    }
+    drag(&mut s, DockItem::Group { group: toolbar }, ContactPhase::Up, tb_dock_right, viewport);
+    let cmd_after_dock = *s.canvas_bar_presentation().unwrap();
+    let set_after_dock = *s.settings_bar_presentation().unwrap();
+    assert!(!cmd_after_dock.suppressed && cmd_after_dock.layout.is_some());
+    assert!(!set_after_dock.suppressed && set_after_dock.layout.is_some());
+    assert_ne!(set_after_dock.layout, Some(set_before_dock), "settings bar re-places after docked toolbar moves");
+
+    s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+    let filter_bar = s.state.settings_bar.as_ref().unwrap();
+    assert!(filter_bar.key.as_deref().is_some_and(|k| k.starts_with("filter/")));
+    let filter_measure = measure(filter_bar, 90.);
+    s.dispatch(UiAction::MeasureCanvasBar { measure: filter_measure }).unwrap();
+    let filter_before = s.settings_bar_presentation().unwrap().layout.unwrap();
+    let fg_bounds = s.layout(viewport).groups.into_iter().find(|g| g.id == group && g.floating).unwrap().bounds;
+    let fg_grab = [fg_bounds.x + 20., fg_bounds.y + 10.];
+    drag(&mut s, DockItem::Group { group }, ContactPhase::Down, fg_grab, viewport);
+    drag(&mut s, DockItem::Group { group }, ContactPhase::Move, [fg_grab[0] + 100., fg_grab[1]], viewport);
+    let filter_mid = *s.settings_bar_presentation().unwrap();
+    assert!(!filter_mid.suppressed && filter_mid.layout == Some(filter_before),
+        "filter action bar stays in place during floating panel drag: {filter_mid:?}");
+    drag(&mut s, DockItem::Group { group }, ContactPhase::Up, [fg_grab[0] + 100., fg_grab[1]], viewport);
+    assert!(!s.settings_bar_presentation().unwrap().suppressed);
+    let serial = s.filter_trial.as_ref().unwrap().serial;
+    s.dispatch(UiAction::Effect { action: EffectAction::DiscardTrial { serial } }).unwrap();
+
+    invoke(&mut s, CommandId::ScaleRotate);
+    admit_canvas_bar(&mut s);
+    let xform_before = s.canvas_bar_presentation().unwrap().layout.unwrap();
+    let xform_grab = [fg_grab[0] + 100., fg_grab[1]];
+    drag(&mut s, DockItem::Group { group }, ContactPhase::Down, xform_grab, viewport);
+    drag(&mut s, DockItem::Group { group }, ContactPhase::Move, [xform_grab[0] + 80., xform_grab[1]], viewport);
+    let xform_mid = *s.canvas_bar_presentation().unwrap();
+    assert!(!xform_mid.suppressed && xform_mid.layout == Some(xform_before),
+        "transform command bar stays in place during floating panel drag: {xform_mid:?}");
+    drag(&mut s, DockItem::Group { group }, ContactPhase::Up, [xform_grab[0] + 80., xform_grab[1]], viewport);
+    assert!(!s.canvas_bar_presentation().unwrap().suppressed);
+
+    let hold_before_contact = s.canvas_bar_hold();
+    let pointer = |phase| pointer_input(9, phase, PointerKind::Mouse, PointerButton::Primary, [500., 500.], 0);
+    s.input(pointer(ContactPhase::Down)).unwrap();
+    assert_eq!(s.canvas_bar_hold(), hold_before_contact | 1, "canvas contact still hides near-object command bar");
+    s.input(pointer(ContactPhase::Up)).unwrap();
+    assert_eq!(s.canvas_bar_hold() % 2, 0);
+    let _ = (initial_cmd, initial_settings);
 }

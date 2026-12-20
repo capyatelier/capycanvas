@@ -1525,7 +1525,11 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     /// Mode choices collapse into a dropdown where the work area is narrow.
     fn canvas_bar_narrow(&self, kind: CanvasBarKind) -> bool {
-        if self.canvas_bar.command.suppressed || self.canvas_bar.command.hold().is_some_and(|hold| hold != self.canvas_bar_hold()) {
+        if self.canvas_bar.command.suppressed
+            || self.canvas_bar.command.hold().is_some_and(|hold| hold != self.canvas_bar_hold())
+            || self.workspace_drag.is_some()
+            || self.workspace_tab_drag.is_some()
+        {
             return self.canvas_bar.key.as_ref().is_some_and(|key| key.narrow);
         }
         matches!(kind, CanvasBarKind::Transform | CanvasBarKind::Placement)
@@ -1596,13 +1600,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// `CANVAS_BAR_REAPPEAR_MS`.
     pub fn canvas_bar_hold(&self) -> u32 {
         let contact = self.canvas_bar_contact() && (self.state.canvas_bar.is_none() || self.near_object_bar());
-        let floating = self.workspace_drag.as_ref().is_some_and(|drag| drag.floating.is_some());
-        self.canvas_bar.command.hides.wrapping_mul(2) | u32::from(contact || floating)
+        self.canvas_bar.command.hides.wrapping_mul(2) | u32::from(contact)
     }
 
     pub fn settings_bar_hold(&self) -> u32 {
-        let floating = self.workspace_drag.as_ref().is_some_and(|drag| drag.floating.is_some());
-        self.canvas_bar.settings.hides.wrapping_mul(2) | u32::from(floating)
+        self.canvas_bar.settings.hides.wrapping_mul(2)
     }
 
     fn bar_hold_for(&self, slot: CanvasBarSlot) -> u32 {
@@ -2018,11 +2020,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             state.geometry = None;
             state.fit = None;
         }
+        let dragging_workspace = self.workspace_drag.is_some() || self.workspace_tab_drag.is_some();
         let ready_measure = self.canvas_bar.slot(slot).measured_when_ready(Clone::clone);
         let geometry = ready_measure.and_then(|measure| {
             let viewport = self.logical_viewport?;
-            let (area, widened, obstacles, compact_edges) = if !layout_changed
-                && resolved.is_none()
+            let (area, widened, obstacles, compact_edges) = if ((!layout_changed && resolved.is_none()) || dragging_workspace)
                 && previous.and_then(|value| value.layout).is_some()
                 && let Some(prev) = self
                     .canvas_bar
@@ -2082,7 +2084,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(geometry) => {
                 let (bounds, shown, side, next_fit) = if slot.is_settings() {
                     let bar = self.state.settings_bar.as_ref().unwrap();
-                    let resolved_ref = resolved.or(computed.as_ref()).unwrap();
+                    let resolved_ref = match resolved {
+                        Some(layout) => layout,
+                        None => computed.get_or_insert_with(|| self.layout(geometry.viewport)),
+                    };
                     let (layout, fit) = place_settings_bar(bar, &geometry.measure, resolved_ref);
                     (layout.bounds, layout.items, layout.side, Some(fit))
                 } else {

@@ -73,7 +73,7 @@ Every client presents the bar. Bar item menus open on every client. Every client
 - **Panel layer:** the bar is a glass surface in the panel layer: above floating panels, below drawers, the header and menus. It follows the transparency setting and stays visible in Zen. Menus opened from it stay opaque.
 - **Hiding:**
   - A bar beside an object hides while a canvas contact is in progress and while the camera moves. Bottom-edge bars stay put.
-  - Every bar hides while a floating panel group is dragged.
+  - Bars stay visible in their pre-drag place while a panel or toolbar is dragged, then re-place once on drop and ease into the new place (or snap with reduced motion).
   - It returns 180 ms after input settles, at its new place.
   - The session decides: `canvas_bar_hold()` changes whenever the bar must hide and is odd while it must stay hidden. Hosts read it after input and changes, so no state is published at pen-down, and keep only the reappear timer.
 - **Input:** taps on the bar are chrome contacts and never paint. Labels, gaps and divider slots own their non-action area and do not activate adjacent controls.
