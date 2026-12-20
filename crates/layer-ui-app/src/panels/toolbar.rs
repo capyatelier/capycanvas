@@ -568,7 +568,7 @@ mod tests {
             let Some((_, PanelPart::Slider { id: id @ (SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_)), vertical: true, tx, .. })) =
                 host.latest_layout().parts.panel(*hit) else { continue };
             let thumb = scene.display_list.commands.iter().find_map(|cmd| match cmd {
-                DrawCmd::QuadSdf { rect, transform, .. } if *transform == tx => Some([rect.width, rect.height]),
+                DrawCmd::GlassPanel { rect, transform, .. } | DrawCmd::QuadSdf { rect, transform, .. } if *transform == tx => Some([rect.width, rect.height]),
                 _ => None,
             }).expect("mounted slider thumb");
             sizes.push(thumb);
@@ -1658,6 +1658,54 @@ mod tests {
         let pressed = host.build_scene([760.0, 900.0], 1.0, Some(true), 600_000_000);
         assert_eq!(pressed.motion.declared_scales().len(), 1, "More tile scales via press_surface like other toolbar buttons");
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, mpt, [760.0, 900.0], 650_000_000));
+    }
+
+    #[test]
+    fn mounted_brush_sliders_show_frosted_knobs_across_sketch_paint_and_phone() {
+        use ctk_scene::{DrawCmd, GlassMode};
+        use layer_ui::{PreferenceAction, PreferenceId, PreferenceValue, Theme, Transparency, WorkspacePreset};
+
+        for (label, preset, vp) in [
+            ("sketch", WorkspacePreset::Painter, [1440u32, 900]),
+            ("paint", WorkspacePreset::Illustrator, [1440u32, 900]),
+            ("phone", WorkspacePreset::Painter, [390u32, 844]),
+        ] {
+            let vpf = [vp[0] as f32, vp[1] as f32];
+            for dark in [false, true] {
+                for (choice, transparency, expect_frost) in [(2, Transparency::Medium, true), (0, Transparency::Off, false)] {
+                    let mut s = crate::tests::test_session_with_preset(Platform::Gtk, vp, preset);
+                    s.dispatch(UiAction::SetTheme { theme: Some(if dark { Theme::Dark } else { Theme::Light }) }).unwrap();
+                    s.dispatch(UiAction::Preferences {
+                        action: PreferenceAction::Edit { id: PreferenceId::Transparency, value: PreferenceValue::Choice(choice) },
+                    }).unwrap();
+                    assert_eq!(s.state().settings.transparency, transparency);
+                    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+                    host.update_snapshot(Arc::new(crate::tests::snapshot_of(&mut s)), 1);
+                    let scene = host.build_scene(vpf, 1.0, Some(dark), 1).scene;
+                    let thumb_txs: Vec<_> = host.latest_layout().hits.iter().filter_map(|(_, hit)| {
+                        match host.latest_layout().parts.panel(*hit) {
+                            Some((_, PanelPart::Slider { id: SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_), tx, .. })) => Some(tx),
+                            _ => None,
+                        }
+                    }).collect();
+                    let glass_thumbs = scene.display_list.commands.iter().filter(|cmd| match cmd {
+                        DrawCmd::GlassPanel { mode: GlassMode::CanvasBlur, contrast: None, transform, rect, .. } => {
+                            if thumb_txs.is_empty() {
+                                rect.width.min(rect.height) <= 16.0 && rect.width.max(rect.height) <= 32.0
+                            } else {
+                                thumb_txs.contains(transform)
+                            }
+                        }
+                        _ => false,
+                    }).count();
+                    if expect_frost {
+                        assert!(glass_thumbs >= 2, "{label} dark={dark} must frost both brush size & strength knobs, found {glass_thumbs}");
+                    } else {
+                        assert_eq!(glass_thumbs, 0, "{label} dark={dark} Transparency::Off must keep knobs opaque");
+                    }
+                }
+            }
+        }
     }
 
     #[derive(Default)]

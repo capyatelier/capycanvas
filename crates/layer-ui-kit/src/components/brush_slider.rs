@@ -1,6 +1,6 @@
 use ctk::{Border, Button, FocusRing, Interaction, PaintCtx, PaintedButton, TypeStyle};
 use ctk_scene::{
-    Color, FillStyle, GradientStops, PolylineVertex, Radii, Rect, TextAlign,
+    Color, Edges, FillStyle, GlassMode, GradientStops, PolylineVertex, Radii, Rect, TextAlign,
     TransformId,
 };
 use layer_ui::{
@@ -17,6 +17,12 @@ const WEDGE_ALPHA: f32 = 0.22;
 const OPACITY_LOW_ALPHA: f32 = 0.06;
 const OPACITY_HIGH_ALPHA: f32 = 0.28;
 const THUMB_BORDER_ALPHA: f32 = 0.6;
+const FROST_THUMB_ALPHA_SCALE: [f32; 2] = [0.72, 0.62];
+const FROST_THUMB_ALPHA_RANGE: [f32; 2] = [0.40, 0.72];
+const FROST_THUMB_PRESS_BOOST: f32 = 0.12;
+const FROST_THUMB_PRESS_MAX: f32 = 0.84;
+const FROST_THUMB_OUTER_BORDER_ALPHA: [f32; 2] = [0.34, 0.28];
+const FROST_THUMB_RIM_ALPHA: [f32; 2] = [0.72, 0.56];
 const UNIT_ALPHA: f32 = 0.65;
 const TITLE_FONT_RATIO: f32 = 0.75;
 const MIN_READOUT_FONT_PX: f32 = 8.0;
@@ -319,28 +325,70 @@ impl BrushWedgeSlider<'_> {
         }
 
         let base_thumb = geom.thumb_rect_at(0.0);
-        let thumb_fill = if disabled {
-            c.thumb.with_alpha(m.form.disabled_opacity)
-        } else {
-            theme.state_tint(c.thumb, self.state, 0.0, 0.16)
-        };
-        let thumb_border = Border::new(
-            c.text.with_alpha(THUMB_BORDER_ALPHA * alpha_mul),
-            m.border.standard,
-        );
+        let radius = m.brush_thumb_radius * scale;
         let focus_ring = self.state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
             color: if theme.high_contrast { c.text } else { c.accent },
             width: m.border.thumb,
             offset: 2.0,
         });
-        ctx.with_transform(self.thumb_transform, |ctx| {
-            ctx.declare(base_thumb)
-                .radii(Radii::uniform(m.brush_thumb_radius * scale))
-                .fill(thumb_fill)
-                .border(thumb_border)
-                .focus_ring(focus_ring)
-                .finish();
-        });
+        let frosted = !theme.high_contrast && c.header_glass.is_some();
+        if frosted {
+            let dark = usize::from(c.dark);
+            let mut frost_alpha = (c.surface.0[3] * FROST_THUMB_ALPHA_SCALE[dark])
+                .clamp(FROST_THUMB_ALPHA_RANGE[0], FROST_THUMB_ALPHA_RANGE[1]);
+            let base_color = if disabled {
+                c.thumb
+            } else {
+                if self.state.contains(Interaction::PRESSED) {
+                    frost_alpha = (frost_alpha + FROST_THUMB_PRESS_BOOST).min(FROST_THUMB_PRESS_MAX);
+                }
+                theme.state_tint(c.thumb, self.state, 0.0, 0.16)
+            };
+            let thumb_fill = base_color.with_alpha(frost_alpha * alpha_mul);
+            let outer_ink = if c.dark { c.shadow } else { c.text };
+            let bw = m.border.standard;
+            let thumb_border = Border::new(
+                outer_ink.with_alpha(FROST_THUMB_OUTER_BORDER_ALPHA[dark] * alpha_mul),
+                bw,
+            );
+            let inner_rim = Border::new(
+                Color::WHITE.with_alpha(FROST_THUMB_RIM_ALPHA[dark] * alpha_mul),
+                bw,
+            );
+            let inner_rect = base_thumb.inset(Edges::all(bw));
+            ctx.with_transform(self.thumb_transform, |ctx| {
+                ctx.declare(base_thumb)
+                    .radii(Radii::uniform(radius))
+                    .glass(thumb_fill, GlassMode::CanvasBlur)
+                    .border(thumb_border)
+                    .focus_ring(focus_ring)
+                    .finish();
+                if !inner_rect.is_empty() {
+                    ctx.declare(inner_rect)
+                        .radii(Radii::uniform((radius - bw).max(0.0)))
+                        .border(inner_rim)
+                        .finish();
+                }
+            });
+        } else {
+            let thumb_fill = if disabled {
+                c.thumb.with_alpha(m.form.disabled_opacity)
+            } else {
+                theme.state_tint(c.thumb, self.state, 0.0, 0.16)
+            };
+            let thumb_border = Border::new(
+                c.text.with_alpha(THUMB_BORDER_ALPHA * alpha_mul),
+                m.border.standard,
+            );
+            ctx.with_transform(self.thumb_transform, |ctx| {
+                ctx.declare(base_thumb)
+                    .radii(Radii::uniform(radius))
+                    .fill(thumb_fill)
+                    .border(thumb_border)
+                    .focus_ring(focus_ring)
+                    .finish();
+            });
+        }
 
         geom
     }
@@ -720,8 +768,12 @@ mod tests {
         assert!(size_cmds.iter().any(|c| matches!(c, DrawCmd::Polyline { .. })));
         let [tw, th] = geom.thumb_size();
         assert_eq!([tw, th], [TOOLBAR_SLIDER_PAINT.thumb[1], TOOLBAR_SLIDER_PAINT.thumb[0]]);
-        assert!(size_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, radii, shape: ctk_scene::ShapeKind::Squircle, .. }
+        assert!(size_cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { rect, radii, shape: ctk_scene::ShapeKind::Squircle, mode: GlassMode::CanvasBlur, .. }
             if [rect.width, rect.height] == [tw, th] && radii.clamped(tw, th) == Radii::uniform(th * 0.5))));
+        let rest_tint = size_cmds.iter().find_map(|c| match *c {
+            DrawCmd::GlassPanel { rect, tint, .. } if [rect.width, rect.height] == [tw, th] => Some(tint),
+            _ => None,
+        }).expect("frosted thumb tint");
         let (_, hovered) = capture([400.0, 400.0], |ctx| {
             BrushWedgeSlider {
                 binding: ToolbarNumericBinding::BrushSize, geom, tile_style: TileStyle::Small, value_text: "24", unit: "px", title: "Size",
@@ -729,8 +781,8 @@ mod tests {
             }
             .paint(ctx, &theme)
         });
-        assert!(hovered.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, fill, .. } if [rect.width, rect.height] == [tw, th] && fill == theme.palette.thumb.0)),
-            "GTK's brush track thumb keeps its fill under the pointer");
+        assert!(hovered.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { rect, tint, .. } if [rect.width, rect.height] == [tw, th] && tint == rest_tint)),
+            "brush track thumb keeps its fill under the pointer");
 
         let (_, op_cmds) = capture([400.0, 400.0], |ctx| {
             BrushWedgeSlider {
@@ -807,16 +859,147 @@ mod tests {
                     ToolbarNumericBinding::BrushSize => (paint.narrow, [WEDGE_ALPHA; 2]),
                     ToolbarNumericBinding::BrushStrength => (paint.wide, [OPACITY_LOW_ALPHA, OPACITY_HIGH_ALPHA]),
                 };
-                assert!(matches!(cmds.as_slice(), [
-                    DrawCmd::Polyline { vertices, .. },
-                    DrawCmd::QuadSdf { rect: thumb, transform: TransformId::ROOT, clip: None, .. },
-                ] if vertices.len() == 2
-                    && [vertices[0].pos, vertices[1].pos] == [start, shoulder]
-                    && [vertices[0].width, vertices[1].width] == [2. * narrow, 2. * paint.wide]
-                    && [vertices[0].color[3], vertices[1].color[3]] == alpha
-                    && *thumb == geom.thumb_rect_at(0.0)),
+                let expected_thumb = geom.thumb_rect_at(0.0);
+                let ok = if !high_contrast && theme.palette.header_glass.is_some() {
+                    matches!(cmds.as_slice(), [
+                        DrawCmd::Polyline { vertices, .. },
+                        DrawCmd::GlassPanel { rect: thumb, mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, .. },
+                        DrawCmd::QuadSdf { rect: rim, fill, border_width, transform: TransformId::ROOT, clip: None, .. },
+                    ] if vertices.len() == 2
+                        && [vertices[0].pos, vertices[1].pos] == [start, shoulder]
+                        && [vertices[0].width, vertices[1].width] == [2. * narrow, 2. * paint.wide]
+                        && [vertices[0].color[3], vertices[1].color[3]] == alpha
+                        && *thumb == expected_thumb
+                        && *rim == expected_thumb.inset(Edges::all(theme.metrics.border.standard))
+                        && fill[3] == 0.0
+                        && *border_width > 0.0)
+                } else {
+                    matches!(cmds.as_slice(), [
+                        DrawCmd::Polyline { vertices, .. },
+                        DrawCmd::QuadSdf { rect: thumb, transform: TransformId::ROOT, clip: None, .. },
+                    ] if vertices.len() == 2
+                        && [vertices[0].pos, vertices[1].pos] == [start, shoulder]
+                        && [vertices[0].width, vertices[1].width] == [2. * narrow, 2. * paint.wide]
+                        && [vertices[0].color[3], vertices[1].color[3]] == alpha
+                        && *thumb == expected_thumb)
+                };
+                assert!(ok,
                     "{binding:?} show_value={show_value} dark={dark} high_contrast={high_contrast} paints a trough, fill or missing cue: {cmds:#?}");
             }
+        }
+    }
+
+    #[test]
+    fn frosted_brush_knobs_reuse_canvas_blur_and_keep_opaque_tracks_and_other_sliders_unchanged() {
+        use crate::components::controls::ToolNumberStyle;
+        use crate::components::number_row::{NumberRow, NumberRowLayout, NumberRowMode};
+        use layer_ui::{Platform, Settings, Theme, Transparency};
+        let theme_for = |dark: bool, transparency: Transparency, high_contrast: bool| {
+            let settings = Settings { transparency, ..Default::default() };
+            CapyTheme::for_theme(&settings, if dark { Theme::Dark } else { Theme::Light }, Platform::Gtk)
+                .with_high_contrast(high_contrast)
+        };
+        let paint_slider = |theme: &CapyTheme, binding: ToolbarNumericBinding, axis: Axis, state: Interaction, marks: &[SliderBookmark]| {
+            let rect = if axis == Axis::Vertical { Rect::new(0., 0., 36., 220.) } else { Rect::new(0., 0., 220., 36.) };
+            let geom = BrushSliderGeometry::compute(rect, axis, TileStyle::Small,
+                ToolbarSliderStyle { show_value: false, expand: false }, BrushSliderMount::Tile);
+            let (_, cmds) = capture([300., 300.], |ctx| BrushWedgeSlider {
+                binding, geom, tile_style: TileStyle::Small, value_text: "", unit: "", title: "",
+                bookmarks: marks, thumb_transform: TransformId::ROOT, state, cap_state: Interaction::NONE,
+            }.paint(ctx, theme));
+            (geom, cmds)
+        };
+        let marks = [SliderBookmark { value: 24.0, fill: 0.5, selected: false }];
+
+        for dark in [false, true] {
+            let opaque = theme_for(dark, Transparency::Off, false);
+            let hc = theme_for(dark, Transparency::Medium, true);
+            let mut alphas = Vec::new();
+            for transparency in [Transparency::Low, Transparency::Medium, Transparency::High] {
+                let glass = theme_for(dark, transparency, false);
+                for (binding, axis) in [
+                    (ToolbarNumericBinding::BrushSize, Axis::Vertical),
+                    (ToolbarNumericBinding::BrushStrength, Axis::Horizontal),
+                ] {
+                    let (geom, cmds) = paint_slider(&glass, binding, axis, Interaction::NONE, &marks);
+                    let (_, opaque_cmds) = paint_slider(&opaque, binding, axis, Interaction::NONE, &marks);
+                    assert_eq!(cmds[0], opaque_cmds[0], "wedge/fade polyline unchanged for {binding:?}");
+                    assert_eq!(cmds[1], opaque_cmds[1], "bookmark tick unchanged for {binding:?}");
+
+                    let thumb_rect = geom.thumb_rect_at(0.0);
+                    let (tint, outer_border) = cmds.iter().find_map(|c| match *c {
+                        DrawCmd::GlassPanel { rect, mode: GlassMode::CanvasBlur, contrast: None, tint, border_color, border_width, .. }
+                            if rect == thumb_rect && border_width > 0.0 => Some((tint, border_color)),
+                        _ => None,
+                    }).expect("frosted CanvasBlur GlassPanel thumb");
+                    assert!(tint[3] > 0.35 && tint[3] < 0.75, "translucent frosted alpha: {tint:?}");
+                    assert!(outer_border[3] > 0.20, "contrast outer hairline for pale art: {outer_border:?}");
+                    let rim = cmds.iter().find_map(|c| match *c {
+                        DrawCmd::QuadSdf { rect, fill, border_color, border_width, .. }
+                            if rect == thumb_rect.inset(Edges::all(glass.metrics.border.standard)) && fill[3] == 0.0 && border_width > 0.0 => Some(border_color),
+                        _ => None,
+                    }).expect("frosted inner light rim");
+                    assert_eq!([rim[0], rim[1], rim[2]], [1.0, 1.0, 1.0]);
+                    assert!(rim[3] >= 0.5, "light rim visible: {rim:?}");
+                    assert!(!cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { mode: GlassMode::ElevatedBlur, .. })),
+                        "knob never allocates an elevated blur layer");
+
+                    for bg in [0.0f32, 1.0] {
+                        let body = tint[0] * tint[3] + bg * (1.0 - tint[3]);
+                        let rim_luma = rim[0] * rim[3] + body * (1.0 - rim[3]);
+                        let outer_luma = outer_border[0] * outer_border[3] + bg * (1.0 - outer_border[3]);
+                        assert!((rim_luma - bg).abs().max((outer_luma - bg).abs()) > 0.25,
+                            "knob remains clearly separated from bg={bg} dark={dark} {transparency:?}");
+                    }
+                    if binding == ToolbarNumericBinding::BrushSize {
+                        alphas.push(tint[3]);
+                        let (_, pressed) = paint_slider(&glass, binding, axis, Interaction::PRESSED, &marks);
+                        let pressed_a = pressed.iter().find_map(|c| match *c {
+                            DrawCmd::GlassPanel { rect, tint, .. } if rect == thumb_rect => Some(tint[3]),
+                            _ => None,
+                        }).expect("pressed frosted thumb");
+                        assert!(pressed_a > tint[3], "pressing firms the frosted knob");
+                    }
+                }
+            }
+            assert!(alphas[0] > alphas[1] && alphas[1] > alphas[2], "frosted alpha tracks Low > Medium > High: {alphas:?}");
+
+            for off_theme in [&opaque, &hc] {
+                let (geom, cmds) = paint_slider(off_theme, ToolbarNumericBinding::BrushSize, Axis::Vertical, Interaction::NONE, &marks);
+                assert!(!cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })), "Off/HighContrast never paints GlassPanel");
+                assert!(cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, fill, border_color, .. }
+                    if rect == geom.thumb_rect_at(0.0)
+                        && fill == off_theme.palette.thumb.0
+                        && border_color == off_theme.palette.text.with_alpha(THUMB_BORDER_ALPHA).0)));
+            }
+
+            let medium = theme_for(dark, Transparency::Medium, false);
+            for class in [crate::CapySlider::Labeled, crate::CapySlider::Dialog, crate::CapySlider::Preference, crate::CapySlider::BrushSettings, crate::CapySlider::Compact] {
+                let layout = NumberRowLayout::panel(Rect::new(0., 0., 200., 36.), &medium, layer_ui::NumericKind::Slider, 48.0);
+                let mode = NumberRowMode::Slider { fill: 0.5, thumb_transform: TransformId::ROOT };
+                let (_, on_cmds) = capture([240., 60.], |ctx| {
+                    NumberRow { layout, label: "Flow", readout: "50 %", slider: class, mode, row_state: Interaction::NONE, readout_state: Interaction::NONE, editor: None, invalid: false }.paint(ctx, &medium);
+                });
+                let (_, off_cmds) = capture([240., 60.], |ctx| {
+                    NumberRow { layout, label: "Flow", readout: "50 %", slider: class, mode, row_state: Interaction::NONE, readout_state: Interaction::NONE, editor: None, invalid: false }.paint(ctx, &opaque);
+                });
+                assert!(!on_cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })), "other slider {class:?} stays non-glass");
+                if !matches!(class, crate::CapySlider::Preference) {
+                    assert_eq!(on_cmds, off_cmds, "other slider {class:?} draws identically with transparency on/off");
+                }
+            }
+            let num = layer_ui::NumericControl::percent();
+            let bar_mode = NumberRowMode::Bar { fill: 0.5, zero: None, thumb: TransformId::ROOT, icon: None };
+            let (_, bar_on) = capture([240., 60.], |ctx| {
+                let layout = NumberRowLayout::for_control(ctx, &medium, ToolNumberStyle::Bar { icon: None }, Rect::new(0., 0., 160., 36.), &num, ("Pull", Some("50 %")), Interaction::NONE);
+                NumberRow { layout, label: "Pull", readout: "50 %", slider: crate::CapySlider::Labeled, mode: bar_mode, row_state: Interaction::NONE, readout_state: Interaction::NONE, editor: None, invalid: false }.paint(ctx, &medium);
+            });
+            let (_, bar_off) = capture([240., 60.], |ctx| {
+                let layout = NumberRowLayout::for_control(ctx, &opaque, ToolNumberStyle::Bar { icon: None }, Rect::new(0., 0., 160., 36.), &num, ("Pull", Some("50 %")), Interaction::NONE);
+                NumberRow { layout, label: "Pull", readout: "50 %", slider: crate::CapySlider::Labeled, mode: bar_mode, row_state: Interaction::NONE, readout_state: Interaction::NONE, editor: None, invalid: false }.paint(ctx, &opaque);
+            });
+            assert!(!bar_on.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })), "bar slider stays non-glass");
+            assert_eq!(bar_on, bar_off, "bar slider draws identically with transparency on/off");
         }
     }
 }

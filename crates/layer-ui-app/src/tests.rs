@@ -2314,7 +2314,8 @@ fn brush_rails_allocate_the_native_thumb_and_fit_the_value_and_unit_together() {
             let scene = &frame.scene;
             for (x, y) in thumbs {
                 assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd,
-                    ctk_scene::DrawCmd::QuadSdf { rect, transform, .. }
+                    ctk_scene::DrawCmd::GlassPanel { rect, transform, .. }
+                    | ctk_scene::DrawCmd::QuadSdf { rect, transform, .. }
                         if scene.transforms.transform_rect(*transform, *rect) == Rect::new(x, y, 28., 12.)
                 )), "{preset:?} thumb at {x},{y}");
             }
