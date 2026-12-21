@@ -405,3 +405,16 @@ fn a_zoomed_out_preview_commits_the_same_paint() {
     });
     assert!(stroke(1.) == stroke(0.1), "coarse previews must not reach committed paint");
 }
+
+#[test]
+fn a_light_bristle_stroke_has_no_seams_where_its_spans_join() {
+    let brush = default_brush(DefaultBrushPreset::BristlePaintbrush);
+    let bytes = render_bristle_path(brush, [512; 2], 120, 120, 0.3, [0.; 2], None, |t| [106. + 300. * t, 256.]);
+    let painted = |x: usize, y: usize| bytes[(y * 512 + x) * 4 + 1] < 245;
+    let breaks: Vec<(usize, usize)> = (110..400)
+        .map(|x| (x, (150..360).filter(|&y| !painted(x, y) && painted(x - 2, y) && painted(x + 2, y)).count()))
+        .filter(|&(_, rows)| rows > 1)
+        .collect();
+    assert!((110..400).any(|x| painted(x, 256)), "the stroke paints");
+    assert!(breaks.is_empty(), "columns break across the stroke where its spans join: {breaks:?}");
+}

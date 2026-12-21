@@ -183,12 +183,13 @@ struct BristlePass {
 }
 
 // Where the pixel's straight path, limited to times low to high, passes
-// through the lens: the middle of its chord and when it leaves, or the time
-// it passes nearest when it misses.
+// through the lens: the middle of its whole chord, kept within those times,
+// and when it leaves, or the time it passes nearest when it misses.
 fn bristle_pass(line: BristleLine, first: vec2<f32>, last: vec2<f32>, low: f32, high: f32) -> BristlePass {
     let chord = bristle_chord(line, low, high);
     var crossing: BristlePass;
-    crossing.time = 0.5 * (chord.x + chord.y);
+    let middle = 0.5 * (max(line.nearest - line.half_chord, line.strip.x) + min(line.nearest + line.half_chord, line.strip.y));
+    crossing.time = clamp(middle, chord.x, chord.y);
     crossing.exit = chord.y;
     crossing.gap = -chord.z;
     crossing.point = mix(first, last, crossing.time);
