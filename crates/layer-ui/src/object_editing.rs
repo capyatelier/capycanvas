@@ -588,7 +588,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn view_centre64(&self) -> [f64; 2] {
         let camera = &self.state.camera;
-        self.pointer64(camera.work_area_center())
+        self.pointer64(camera.view_center())
     }
     pub(super) fn place_image_objects(&mut self, sources: impl Into<crate::PreparedImages>, centre: Option<Point>,
         destination: Option<ImageLayerDestination>, interactive: bool, fit: bool) -> Result<(), String> {

@@ -35,7 +35,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn set_device_class(&mut self, device: DeviceClass) -> UiChange {
         self.finger.device = device;
         self.state.phone.device_class = device;
-        self.changed(regions::CUSTOMIZATION | regions::SETTINGS | regions::LAYOUT, false)
+        let (bounds_changed, followed) = self.sync_work_area();
+        self.changed(
+            regions::CUSTOMIZATION | regions::SETTINGS | regions::LAYOUT
+                | if bounds_changed || followed { regions::CAMERA } else { 0 },
+            followed,
+        )
     }
     pub fn device_class(&self) -> DeviceClass {
         self.finger.device

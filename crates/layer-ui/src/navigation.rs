@@ -11,7 +11,7 @@ pub(super) struct ViewPosition {
 }
 impl ViewPosition {
     pub(super) fn capture(camera: &Camera) -> Self {
-        let center = camera.work_area_center().map(f64::from);
+        let center = camera.view_center().map(f64::from);
         Self { zoom: camera.zoom, rotation: camera.rotation, flipped: camera.flipped,
             center: camera.surface_to_document64(center).map(|v| v as f32) }
     }
@@ -187,7 +187,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn keep_canvas_in_view(&mut self) -> bool {
         if self.initial_fit { return false; }
         let camera = &self.state.camera;
-        let shown = camera.bounded(self.view_bounds(), camera.work_area_center());
+        let [x, y, width, height] = camera.work_area;
+        let shown = camera.bounded(self.view_bounds(), [x + width * 0.5, y + height * 0.5]);
         if shown == *camera { return false; }
         self.state.camera = Camera { revision: shown.revision + 1, ..shown };
         self.automatic_camera_revision += 1;
@@ -260,8 +261,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let mut camera = self.state.camera.clone();
                     let center = [(contact.origin[0] + position[0]) * 0.5, (contact.origin[1] + position[1]) * 0.5];
                     let point = camera.surface_to_document64(center.map(f64::from)).map(|v| v as f32);
-                    let scale = (camera.work_area[2] / (position[0] - contact.origin[0]).abs().max(1.))
-                        .min(camera.work_area[3] / (position[1] - contact.origin[1]).abs().max(1.));
+                    let [_, _, width, height] = camera.view_area();
+                    let scale = (width / (position[0] - contact.origin[0]).abs().max(1.))
+                        .min(height / (position[1] - contact.origin[1]).abs().max(1.));
                     camera.zoom = (camera.zoom * scale).clamp(MIN_ZOOM, MAX_ZOOM);
                     camera.center_on(point);
                     self.show_camera(camera, center);
@@ -277,7 +279,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.gesture(anchor, anchor, scale, 0.)
                 }
                 NavigationMode::Rotate => {
-                    let center = self.state.camera.work_area_center();
+                    let center = self.state.camera.view_center();
                     let angle = |p: [f32; 2]| (p[1] - center[1]).atan2(p[0] - center[0]);
                     let delta = (angle(position) - angle(from) + std::f32::consts::PI)
                         .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
@@ -291,7 +293,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.state.camera.zoom_locked { return Ok(UiChange::default()); }
             let scale = if contact.mode == NavigationMode::ZoomOut { 0.5_f32.sqrt() } else { 2_f32.sqrt() };
             let from = self.zoom_anchor(contact.origin);
-            let to = if contact.zoom.center_clicked_point { self.state.camera.work_area_center() } else { from };
+            let to = if contact.zoom.center_clicked_point { self.state.camera.view_center() } else { from };
             return self.gesture(from, to, scale, 0.);
         }
         Ok(UiChange::default())
@@ -338,7 +340,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.interaction.navigation_tap = false;
             self.remember_view();
             let camera = &self.state.camera;
-            let center = camera.work_area_center();
+            let center = camera.view_center();
             let amount = if key.starts_with("page") { camera.work_area[3] * 0.9 } else { 40. *
                 self.logical_viewport.map_or(1., |v| camera.viewport[0] as f32 / v[0]) };
             reply.change = reply.change.merged(self.gesture(center, [center[0] + direction[0] * amount, center[1] + direction[1] * amount], 1., 0.)?);
@@ -421,7 +423,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }).filter(|bounds| !bounds.is_empty());
         let fit = self.canvas_fit();
         let mut camera = self.state.camera.clone();
-        let mut anchor = camera.work_area_center();
+        let mut anchor = camera.view_center();
         if let Some(position) = restored { position.restore(&mut camera); }
         else {
             match command {
@@ -430,7 +432,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 C::FitWidth => camera.fit_document(size, Fit::Width),
                 C::FillView => camera.fit_document(size, Fit::Fill),
                 C::ZoomSelection => if let Some(bounds) = selection {
-                    camera.fit_bounds([bounds.min.x, bounds.min.y, bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y], Fit::WorkArea);
+                    camera.fit_bounds([bounds.min.x, bounds.min.y, bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y], fit);
                 },
                 C::ActualPixels => camera.zoom_to(1.)?,
                 C::ResetRotation => camera.rotate_to(0.)?,
@@ -461,7 +463,7 @@ mod tests {
         fit.work_area = [60., 40., 1200., 1000.];
         fit.flipped = [true, false];
         fit.fit(document);
-        let center = fit.work_area_center();
+        let center = fit.view_center();
         for angle in [0., 0.6] {
             let mut enlarged = fit.clone();
             enlarged.gesture(center, center, 5., angle).unwrap();
@@ -505,7 +507,7 @@ mod tests {
     fn quick_pinch_matches_settling_time_for_the_largest_motion_in_either_direction() {
         let document = [1000, 500];
         let mut from = Camera::new(document, [2000, 1000]);
-        let center = from.work_area_center();
+        let center = from.view_center();
         from.rotate_to(170_f32.to_radians()).unwrap();
         let duration = |zoom: f32, degrees: f32, dx: f32, dy: f32| {
             let mut to = from.clone();

@@ -4498,7 +4498,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if phase == ContactPhase::Down {
                         self.navigator_drag = None;
                         if geometry.image.contains(position[0], position[1]) {
-                            let [x, y] = camera.work_area_center();
+                            let [x, y] = camera.view_center();
                             let center = camera.input_transform().map(layer_core::Point { x, y });
                             self.navigator_drag =
                                 Some(if geometry.in_work_area(&camera, position) {
@@ -4510,7 +4510,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     if let Some(offset) = self.navigator_drag {
                         camera.center_on([point[0] + offset[0], point[1] + offset[1]]);
-                        let center = camera.work_area_center();
+                        let center = camera.view_center();
                         self.show_camera(camera, center);
                         (CAMERA, true)
                     } else {
@@ -4528,7 +4528,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.remember_view();
                 let mut camera = self.state.camera.clone();
                 camera.zoom_to(zoom)?;
-                let center = camera.work_area_center();
+                let center = camera.view_center();
                 self.show_camera(camera, center);
                 (CAMERA, true)
             }
@@ -4540,7 +4540,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.remember_view();
                 let mut camera = self.state.camera.clone();
                 camera.rotate_to(rotation)?;
-                let center = camera.work_area_center();
+                let center = camera.view_center();
                 self.show_camera(camera, center);
                 (CAMERA, true)
             }
@@ -6360,9 +6360,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             b.width * scale[0],
             b.height * scale[1],
         ];
-        let changed = self.state.camera.work_area != bounds;
+        let fit = self.canvas_fit();
+        let changed = self.state.camera.work_area != bounds || self.state.camera.fit != fit;
         if changed { self.navigation.pinch = None; }
         self.state.camera.work_area = bounds;
+        self.state.camera.fit = fit;
         let followed = changed && self.follow_restored_view();
         (changed, changed && self.keep_canvas_in_view() || followed)
     }
@@ -12105,7 +12107,7 @@ mod tests {
             );
             let moved = [middle[0] + 16.0, middle[1] + 8.0];
             s.dispatch(action(ContactPhase::Move, moved)).unwrap();
-            let [x, y] = s.state.camera.work_area_center();
+            let [x, y] = s.state.camera.view_center();
             let center = s
                 .state
                 .camera

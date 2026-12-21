@@ -397,7 +397,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.defer_publication(resized);
         }
         self.sync_work_area();
-        if let Some(camera)=camera.filter(|c|(c.viewport,c.work_area)!=(self.state.camera.viewport,self.state.camera.work_area)) {
+        if let Some(camera)=camera.filter(|c|(c.viewport,c.work_area,c.fit)!=(self.state.camera.viewport,self.state.camera.work_area,self.state.camera.fit)) {
             self.state.camera=super::session_recovery::SessionCamera::capture(&camera).restore(&self.state.camera)?;
         }
         // A window can still have queued native input from the previous tab.
@@ -1025,7 +1025,7 @@ mod tests {
             assert_eq!(Camera { revision: camera.revision, ..drawing.state.camera.clone() }, camera);
         }
         let center = |s: &UiSession<Recorder>| s.state.camera.input_transform().map(layer_core::Point {
-            x: s.state.camera.work_area_center()[0], y: s.state.camera.work_area_center()[1],
+            x: s.state.camera.view_center()[0], y: s.state.camera.view_center()[1],
         });
         let before = center(&drawing);
         other.set_viewport([1200., 900.], [1200, 900]).unwrap();

@@ -31,8 +31,8 @@ pub struct SessionCamera {
 }
 impl SessionCamera {
     pub(super) fn capture(camera: &Camera) -> Self {
-        let Camera {revision:_,viewport:_,zoom,rotation,zoom_locked,rotation_locked,flipped,translation:_,work_area:_}=camera;
-        let [x,y] = camera.work_area_center();
+        let Camera {revision:_,viewport:_,zoom,rotation,zoom_locked,rotation_locked,flipped,translation:_,work_area:_,fit:_}=camera;
+        let [x,y] = camera.view_center();
         let center = camera.input_transform().map(layer_core::Point {x,y});
         Self {center:[center.x,center.y],zoom:*zoom,rotation:*rotation,
             flipped:*flipped,zoom_locked:*zoom_locked,rotation_locked:*rotation_locked}

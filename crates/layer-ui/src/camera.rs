@@ -10,8 +10,8 @@ pub const MAX_ZOOM: f32 = 16.0;
 pub const WORK_AREA_FIT_FRACTION: f32 = 0.95;
 const ZOOM_OVERTRAVEL: f32 = 1024.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fit { WorkArea, Screen, Width, Fill }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fit { #[default] WorkArea, Screen, Width, Fill }
 
 #[derive(Clone, Copy)]
 pub(crate) struct ViewBounds {
@@ -33,6 +33,8 @@ pub struct Camera {
     /// Fitting bounds in physical full-window coordinates; updating these does
     /// not itself move the current view.
     pub work_area: [f32; 4],
+    #[serde(skip)]
+    pub fit: Fit,
 }
 
 impl Camera {
@@ -47,13 +49,14 @@ impl Camera {
             flipped: [false; 2],
             translation: [0.0; 2],
             work_area: [0.0, 0.0, viewport[0] as f32, viewport[1] as f32],
+            fit: Fit::WorkArea,
         };
         value.fit(document);
         value
     }
 
     pub fn fit(&mut self, document: [u32; 2]) {
-        self.fit_document(document, Fit::WorkArea);
+        self.fit_document(document, self.fit);
     }
 
     pub(crate) fn fit_document(&mut self, document: [u32; 2], fit: Fit) {
@@ -61,15 +64,23 @@ impl Camera {
     }
 
     pub fn opening(&self, document: [u32; 2], fit: Fit) -> Self {
-        let mut camera = Self { rotation: 0.0, flipped: [false; 2], ..self.clone() };
+        let mut camera = Self { rotation: 0.0, flipped: [false; 2], fit, ..self.clone() };
         camera.fit_document(document, fit);
         camera
+    }
+
+    pub(crate) fn view_area(&self) -> [f32; 4] {
+        match self.fit {
+            Fit::Screen => [0., 0., self.viewport[0] as f32, self.viewport[1] as f32],
+            _ => self.work_area,
+        }
     }
 
     fn fit_area(&self, fit: Fit) -> [f32; 4] {
         match fit {
             Fit::Screen => [0., 0., self.viewport[0] as f32, self.viewport[1] as f32],
-            _ => self.work_area,
+            Fit::WorkArea => self.work_area,
+            Fit::Width | Fit::Fill => self.view_area(),
         }
     }
 
@@ -307,13 +318,13 @@ impl Camera {
         }
     }
 
-    pub fn work_area_center(&self) -> [f32; 2] {
-        let [x, y, width, height] = self.work_area;
+    pub fn view_center(&self) -> [f32; 2] {
+        let [x, y, width, height] = self.view_area();
         [x + width * 0.5, y + height * 0.5]
     }
 
     pub fn center_on(&mut self, point: [f32; 2]) {
-        self.place(point, self.work_area_center());
+        self.place(point, self.view_center());
     }
 
     pub(crate) fn place(&mut self, point: [f32; 2], [x, y]: [f32; 2]) {
@@ -334,14 +345,11 @@ impl Camera {
         self.revision += 1;
     }
 
-    /// Sets the zoom about the work-area centre, within the camera limits. At
-    /// quarter-turn rotations the translation lands on whole device pixels, so
-    /// integer zooms sample image pixels without bilinear blur.
     pub fn zoom_to(&mut self, zoom: f32) -> Result<(), String> {
         if !zoom.is_finite() {
             return Err("Invalid zoom".into());
         }
-        let [x, y] = self.work_area_center();
+        let [x, y] = self.view_center();
         let center = self.input_transform().map(layer_core::Point { x, y });
         self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         let quarters = self.rotation / std::f32::consts::FRAC_PI_2;
@@ -357,7 +365,7 @@ impl Camera {
     }
 
     pub fn flip(&mut self, horizontal: bool) {
-        let [x, y] = self.work_area_center();
+        let [x, y] = self.view_center();
         let center = self.input_transform().map(layer_core::Point { x, y });
         self.flipped[usize::from(!horizontal)] ^= true;
         self.center_on([center.x, center.y]);
@@ -368,7 +376,7 @@ impl Camera {
             return Err("Invalid rotation".into());
         }
         let rotation = Self::wrapped_angle(rotation);
-        let center = self.work_area_center();
+        let center = self.view_center();
         self.transform(center, center, 1.0, Self::wrapped_angle(rotation - self.rotation))?;
         self.rotation = rotation;
         Ok(())
@@ -479,7 +487,7 @@ mod tests {
         camera
             .gesture([300.0, 200.0], [280.0, 170.0], 2.0, 0.6)
             .unwrap();
-        let [x, y] = camera.work_area_center();
+        let [x, y] = camera.view_center();
         let center = camera.input_transform().map(Point { x, y });
         for horizontal in [true, false, true, false] {
             camera.flip(horizontal);
@@ -524,7 +532,7 @@ mod tests {
         for quarter in 0..4 {
             let mut camera = Camera::new([3001, 1999], [1001, 777]);
             camera.work_area = [13.0, 7.0, 901.0, 655.0];
-            let [x, y] = camera.work_area_center();
+            let [x, y] = camera.view_center();
             camera
                 .gesture([x, y], [x + 0.37, y - 0.61], 1.3, quarter as f32 * std::f32::consts::FRAC_PI_2)
                 .unwrap();
@@ -550,7 +558,7 @@ mod tests {
         }
         let mut camera = Camera::new([3001, 1999], [1001, 777]);
         camera.gesture([500.0, 380.0], [500.0, 380.0], 1.0, 0.3).unwrap();
-        let [x, y] = camera.work_area_center();
+        let [x, y] = camera.view_center();
         let before = camera.input_transform().map(Point { x, y });
         camera.zoom_to(1.0).unwrap();
         near(before, camera.input_transform().map(Point { x, y }));
@@ -707,5 +715,32 @@ mod tests {
         plain.resize([600, 800]);
         rotated_four.resize_rotated([600, 800], 4);
         assert_eq!(plain, rotated_four);
+    }
+
+    #[test]
+    fn camera_deserializes_without_fit_and_view_center_follows_fit() {
+        let legacy = serde_json::json!({
+            "revision": 3,
+            "viewport": [440, 956],
+            "zoom": 1.0,
+            "rotation": 0.0,
+            "zoom_locked": false,
+            "rotation_locked": false,
+            "flipped": [false, false],
+            "translation": [0.0, 0.0],
+            "work_area": [0.0, 118.0, 420.0, 804.0]
+        });
+        let mut camera: Camera = serde_json::from_value(legacy).unwrap();
+        assert_eq!(camera.fit, Fit::WorkArea);
+        assert_eq!(camera.view_center(), [210.0, 520.0]);
+        camera.fit = Fit::Screen;
+        assert_eq!(camera.view_center(), [220.0, 478.0]);
+        let serialized = serde_json::to_value(&camera).unwrap();
+        assert!(serialized.get("fit").is_none(), "Camera JSON must not serialize fit: {serialized}");
+        let roundtrip: Camera = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtrip.fit, Fit::WorkArea);
+        let opened = camera.opening([1000, 1000], Fit::Screen);
+        assert_eq!(opened.fit, Fit::Screen);
+        assert_eq!(opened.view_center(), [220.0, 478.0]);
     }
 }

@@ -350,7 +350,7 @@ mod navigation_controls {
                 let mut s = session(platform);
                 s.dispatch(UiAction::SetZoom { zoom }).unwrap();
                 for _ in 0..200 { s.scroll([500., 500.], [900., 0.], 1., false, false).unwrap(); }
-                let nearest = |s: &UiSession<Recorder>| s.state.camera.canvas_anchor(s.engine.document().composition().size, s.state.camera.work_area_center());
+                let nearest = |s: &UiSession<Recorder>| s.state.camera.canvas_anchor(s.engine.document().composition().size, s.state.camera.view_center());
                 let before = nearest(&s);
                 invoke(&mut s, command);
                 assert_eq!(s.state.camera.zoom, limit);
@@ -512,7 +512,7 @@ mod navigation_controls {
         for platform in Platform::ALL {
             let mut s = session(platform);
             let checkpoint = s.engine.checkpoint();
-            let center = s.state.camera.work_area_center();
+            let center = s.state.camera.view_center();
             let point = anchor(&s, center);
             s.dispatch(UiAction::SetRotationLocked { locked: true }).unwrap();
             for enabled in [true, false, true] {
@@ -566,7 +566,7 @@ mod navigation_controls {
                     let tool = s.layer_interaction.tool;
                     let checkpoint = s.engine.checkpoint();
                     if held.is_none() { invoke(&mut s, CommandId::RotateView); }
-                    let center = s.state.camera.work_area_center();
+                    let center = s.state.camera.view_center();
                     let at = |degrees: f32| {
                         let (sin, cos) = degrees.to_radians().sin_cos();
                         [center[0] + 300. * cos, center[1] + 300. * sin]
@@ -756,7 +756,7 @@ mod navigation_controls {
         let center = anchor(&s, [450.,480.]);
         pointer(&mut s, ContactPhase::Up, [550.,580.]);
         assert!(s.state.camera.zoom > before.zoom);
-        same_point(anchor(&s, s.state.camera.work_area_center()), center);
+        same_point(anchor(&s, s.state.camera.view_center()), center);
     }
 
     #[test]
@@ -792,7 +792,7 @@ mod navigation_controls {
             let point = anchor(&s, at);
             pointer(&mut s, ContactPhase::Down, at);
             pointer(&mut s, ContactPhase::Up, at);
-            same_point(anchor(&s, s.state.camera.work_area_center()), point);
+            same_point(anchor(&s, s.state.camera.view_center()), point);
             let point = anchor(&s, at);
             pointer(&mut s, ContactPhase::Down, at);
             pointer(&mut s, ContactPhase::Move, [at[0]+50., at[1]]);
@@ -1138,13 +1138,13 @@ mod navigation_controls {
             invoke(&mut s, command);
             assert!((s.state.camera.rotation - 0.47).abs() < 1e-5);
             assert_eq!(s.state.camera.flipped, [true, false]);
-            same_point(anchor(&s, s.state.camera.work_area_center()), layer_core::Point { x: 500., y: 500. });
+            same_point(anchor(&s, s.state.camera.view_center()), layer_core::Point { x: 500., y: 500. });
         }
         invoke(&mut s, CommandId::ResetView);
         assert_eq!(s.state.camera.rotation, 0.);
         assert_eq!(s.state.camera.flipped, [false, false]);
         assert!(s.state.camera.zoom < 1.);
-        same_point(anchor(&s, s.state.camera.work_area_center()), layer_core::Point { x: 500., y: 500. });
+        same_point(anchor(&s, s.state.camera.view_center()), layer_core::Point { x: 500., y: 500. });
         assert_eq!(s.engine.checkpoint(), checkpoint);
     }
 
@@ -1162,7 +1162,7 @@ mod navigation_controls {
         assert!(width > fit * 2.);
         invoke(&mut s, CommandId::FillView);
         assert!(s.state.camera.zoom >= width);
-        same_point(anchor(&s, s.state.camera.work_area_center()), layer_core::Point { x: 200., y: 800. });
+        same_point(anchor(&s, s.state.camera.view_center()), layer_core::Point { x: 200., y: 800. });
     }
 
     #[test]
@@ -1177,7 +1177,7 @@ mod navigation_controls {
         let before = s.state.camera.zoom;
         invoke(&mut s, CommandId::ZoomSelection);
         assert!(s.state.camera.zoom > before);
-        same_point(anchor(&s, s.state.camera.work_area_center()), layer_core::Point { x: 200., y: 300. });
+        same_point(anchor(&s, s.state.camera.view_center()), layer_core::Point { x: 200., y: 300. });
         assert!((s.state.camera.rotation - 0.31).abs() < 1e-5);
         assert_eq!(s.state.camera.flipped, [false, true]);
         assert_eq!(s.engine.document().working.selection, selection);
@@ -1190,12 +1190,12 @@ mod navigation_controls {
         s.dispatch(UiAction::SetRotation { rotation: 0.47 }).unwrap();
         invoke(&mut s, CommandId::FlipHorizontal);
         let before = s.state.camera.clone();
-        let center = anchor(&s, s.state.camera.work_area_center());
+        let center = anchor(&s, s.state.camera.view_center());
         invoke(&mut s, CommandId::ResetRotation);
         assert_eq!(s.state.camera.rotation, 0.);
         assert_eq!(s.state.camera.flipped, before.flipped);
         assert_eq!(s.state.camera.zoom, before.zoom);
-        same_point(anchor(&s, s.state.camera.work_area_center()), center);
+        same_point(anchor(&s, s.state.camera.view_center()), center);
         invoke(&mut s, CommandId::PreviousView);
         same_view(&s.state.camera, &before);
     }
@@ -1208,10 +1208,10 @@ mod navigation_controls {
             crate::keymaps::select(&mut settings, preset).unwrap();
             s.apply_settings(settings).unwrap();
             let checkpoint = s.engine.checkpoint();
-            let center = anchor(&s, s.state.camera.work_area_center());
+            let center = anchor(&s, s.state.camera.view_center());
             invoke(&mut s, CommandId::RotateRight);
             assert!((s.state.camera.rotation.to_degrees() - degrees).abs() < 0.001);
-            same_point(anchor(&s, s.state.camera.work_area_center()), center);
+            same_point(anchor(&s, s.state.camera.view_center()), center);
             invoke(&mut s, CommandId::RotateLeft);
             assert!(s.state.camera.rotation.abs() < 1e-5);
             assert_eq!(s.engine.checkpoint(), checkpoint);
@@ -1285,7 +1285,7 @@ mod navigation_controls {
         assert_eq!(overlay[0].to, [500., 300.]);
         pointer(&mut s, ContactPhase::Up, [500., 500.]);
         assert!(s.state.camera.zoom > before.zoom);
-        same_point(anchor(&s, s.state.camera.work_area_center()), center);
+        same_point(anchor(&s, s.state.camera.view_center()), center);
         overlay.clear();
         s.append_layer_overlay(&mut overlay);
         assert!(overlay.is_empty());
@@ -1338,7 +1338,7 @@ mod navigation_controls {
                 s.dispatch(UiAction::SetRotation { rotation: 0.37 }).unwrap();
                 invoke(&mut s, CommandId::FlipHorizontal);
                 s.scroll([450., 400.], [30., 40.], 1., false, false).unwrap();
-                let center = self::anchor(&s, s.state.camera.work_area_center());
+                let center = self::anchor(&s, s.state.camera.view_center());
                 let checkpoint = s.engine.checkpoint();
                 activate_slot(&mut s, anchor);
                 assert_eq!(s.state.customization.drawer.is_some(), command != CommandId::Zoom);
@@ -1350,17 +1350,17 @@ mod navigation_controls {
                     CommandId::Hand => {
                         assert!(s.state.camera.zoom < 1.);
                         assert!((s.state.camera.rotation - 0.37).abs() < 1e-5);
-                        same_point(self::anchor(&s, s.state.camera.work_area_center()), layer_core::Point { x: 500., y: 500. });
+                        same_point(self::anchor(&s, s.state.camera.view_center()), layer_core::Point { x: 500., y: 500. });
                     }
                     CommandId::Zoom => {
                         assert_eq!(s.state.camera.zoom, 1.);
                         assert!((s.state.camera.rotation - 0.37).abs() < 1e-5);
-                        same_point(self::anchor(&s, s.state.camera.work_area_center()), center);
+                        same_point(self::anchor(&s, s.state.camera.view_center()), center);
                     }
                     CommandId::RotateView => {
                         assert_eq!(s.state.camera.rotation, 0.);
                         assert!((s.state.camera.zoom - 3.1).abs() < 1e-5);
-                        same_point(self::anchor(&s, s.state.camera.work_area_center()), center);
+                        same_point(self::anchor(&s, s.state.camera.view_center()), center);
                     }
                     _ => unreachable!(),
                 }

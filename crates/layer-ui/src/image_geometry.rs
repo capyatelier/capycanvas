@@ -221,7 +221,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if [a, b, c, d] == [1., 0., 0., 1.] {
             camera.follow_document_origin([-x, -y]);
         } else {
-            let [cx, cy] = camera.work_area_center();
+            let [cx, cy] = camera.view_center();
             let center = to_canvas.map(camera.input_transform().map(Point { x: cx, y: cy }));
             camera.center_on([center.x, center.y]);
         }

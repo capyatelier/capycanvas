@@ -129,7 +129,7 @@ fn navigation_locks_preserve_pan_and_leave_explicit_controls_usable() {
             s.dispatch(UiAction::SetZoomLocked { locked: zoom }).unwrap();
             s.dispatch(UiAction::SetRotationLocked { locked: rotation }).unwrap();
             let before = s.state.camera.clone();
-            let from = before.work_area_center();
+            let from = before.view_center();
             let point = before.input_transform().map(layer_core::Point { x: from[0], y: from[1] });
             let to = [from[0] + 30.0, from[1] - 20.0];
             s.gesture(from, to, 1.2, 0.3).unwrap();
@@ -172,7 +172,7 @@ fn navigation_locks_preserve_pan_and_leave_explicit_controls_usable() {
 #[test]
 fn rotation_field_preserves_the_center_and_refuses_invalid_or_busy_edits() {
     let mut s = session(Platform::Gtk);
-    let center = s.state.camera.work_area_center();
+    let center = s.state.camera.view_center();
     let point = s.state.camera.input_transform().map(layer_core::Point { x: center[0], y: center[1] });
     let control = NumericControl::rotation();
     let value = control.resolve(0.0, NumericOperation::Expression { text: "45".into() }).unwrap();

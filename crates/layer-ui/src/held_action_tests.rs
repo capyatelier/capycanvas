@@ -1125,7 +1125,7 @@ fn straight_line_from_last_stroke_previews_chains_tracks_history_and_cancels() {
         assert_eq!(s.engine.undo_len(), before_cancel_undo);
         assert_eq!(s.last_stroke_end(), before_cancel_end);
 
-        let center = s.state.camera.work_area_center();
+        let center = s.state.camera.view_center();
         s.gesture(center, center, 1.4, 0.65).unwrap();
         invoke(&mut s, CommandId::FlipHorizontal);
         let r_end = [310., 190.];

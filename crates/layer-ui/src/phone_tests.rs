@@ -1995,7 +1995,7 @@ fn phone_chrome_keyboard_does_not_shrink_camera_work_area_or_shift_command_searc
     let base_layout = unobstructed.phone_layout().unwrap();
     assert_eq!(base_layout.work_area, Bounds { x: 0.0, y: 62.0, width: 440.0, height: 860.0 });
     assert_eq!(unobstructed.state().camera.work_area, [0.0, 62.0, 440.0, 860.0]);
-    assert_eq!(unobstructed.state().camera.work_area_center(), [220.0, 492.0]);
+    assert_eq!(unobstructed.state().camera.view_center(), [220.0, 478.0]);
 
     let run_via_search = |s: &mut UiSession<Recorder>, query: &str| {
         s.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
@@ -2015,7 +2015,7 @@ fn phone_chrome_keyboard_does_not_shrink_camera_work_area_or_shift_command_searc
     assert_eq!(kb_layout.clear_area, Bounds { x: 0.0, y: 62.0, width: 440.0, height: 576.0 });
     assert_eq!(kb_layout.work_area, Bounds { x: 0.0, y: 62.0, width: 440.0, height: 860.0 });
     assert_eq!(with_kb.state().camera.work_area, [0.0, 62.0, 440.0, 860.0]);
-    assert_eq!(with_kb.state().camera.work_area_center(), [220.0, 492.0]);
+    assert_eq!(with_kb.state().camera.view_center(), [220.0, 478.0]);
 
     with_kb.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Commit { text: "Zoom in".into() } }).unwrap();
     assert!(with_kb.state().command_search.is_none());
@@ -2047,5 +2047,284 @@ fn phone_chrome_keyboard_does_not_shrink_camera_work_area_or_shift_command_searc
         assert_eq!(kb.state().camera.work_area, base.state().camera.work_area, "{size:?}: chrome keyboard must not shrink camera.work_area");
     }
 }
+
+fn document_center_on_surface(s: &UiSession<Recorder>) -> [f32; 2] {
+    let [w, h] = s.engine.document().composition().size;
+    let [a, b, c, d, tx, ty] = s.state.camera.document_to_surface();
+    let [x, y] = [w as f32 * 0.5, h as f32 * 0.5];
+    [a * x + c * y + tx, b * x + d * y + ty]
+}
+
+fn assert_center_near(s: &UiSession<Recorder>, expected: [f32; 2], label: &str) {
+    let actual = document_center_on_surface(s);
+    assert!(
+        (actual[0] - expected[0]).abs() <= 1.0 && (actual[1] - expected[1]).abs() <= 1.0,
+        "{label}: document center {actual:?} drifted from {expected:?}"
+    );
+}
+
+fn assert_view_commands_keep_center(s: &mut UiSession<Recorder>, expected: [f32; 2], label: &str) {
+    invoke(s, CommandId::FitCanvas);
+    assert_center_near(s, expected, &format!("{label} after FitCanvas"));
+    for step in 1..=4 {
+        invoke(s, CommandId::ZoomIn);
+        assert_center_near(s, expected, &format!("{label} after ZoomIn #{step}"));
+    }
+
+    invoke(s, CommandId::FitCanvas);
+    assert_center_near(s, expected, &format!("{label} before ZoomOut"));
+    for step in 1..=4 {
+        invoke(s, CommandId::ZoomOut);
+        assert_center_near(s, expected, &format!("{label} after ZoomOut #{step}"));
+    }
+
+    invoke(s, CommandId::FitCanvas);
+    invoke(s, CommandId::RotateRight);
+    assert_center_near(s, expected, &format!("{label} after RotateRight"));
+    invoke(s, CommandId::RotateLeft);
+    assert_center_near(s, expected, &format!("{label} after RotateLeft"));
+    s.dispatch(UiAction::SetRotation { rotation: 0.45 }).unwrap();
+    assert_center_near(s, expected, &format!("{label} after SetRotation"));
+    invoke(s, CommandId::ResetRotation);
+    assert_center_near(s, expected, &format!("{label} after ResetRotation"));
+
+    invoke(s, CommandId::FitCanvas);
+    for (name, command) in [
+        ("FlipHorizontal #1", CommandId::FlipHorizontal),
+        ("FlipVertical #1", CommandId::FlipVertical),
+        ("FlipHorizontal #2", CommandId::FlipHorizontal),
+        ("FlipVertical #2", CommandId::FlipVertical),
+    ] {
+        invoke(s, command);
+        assert_center_near(s, expected, &format!("{label} after {name}"));
+    }
+
+    invoke(s, CommandId::FitCanvas);
+    s.dispatch(UiAction::SetZoom { zoom: 1.5 }).unwrap();
+    assert_center_near(s, expected, &format!("{label} after SetZoom"));
+    invoke(s, CommandId::ActualPixels);
+    assert_center_near(s, expected, &format!("{label} after ActualPixels"));
+}
+
+fn setup_iphone_17_pro_max(hidden: bool, keyboard: f32, scale: u32) -> UiSession<Recorder> {
+    let logical_u32 = [440u32, 956];
+    let logical = logical_u32.map(|v| v as f32);
+    let physical = logical_u32.map(|v| v * scale);
+    let safe = [0., 62., 0., 34.];
+    let cutout = [0., 62., 0., 0.];
+    let mut s = phone_session_for(Platform::Ios, WorkspacePreset::Painter, logical_u32);
+    s.set_device_class(DeviceClass::Phone);
+    s.set_viewport(logical, physical).unwrap();
+    if hidden {
+        s.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+    }
+    s.dispatch(phone_metrics(logical_u32, cutout, safe, [0.; 4], [0.; 4], false, keyboard)).unwrap();
+    s
+}
+
+#[test]
+fn phone_portrait_view_commands_anchor_on_screen_center() {
+    for scale in [1u32, 3] {
+        let mut s = setup_iphone_17_pro_max(false, 0.0, scale);
+        let layout = s.phone_layout().unwrap();
+        assert!(!layout.hidden);
+        assert!(layout.size.width > 0.0 && layout.strength.width > 0.0);
+        let screen_center = [220.0 * scale as f32, 478.0 * scale as f32];
+        let [wx, wy, ww, wh] = s.state.camera.work_area;
+        let work_center = [wx + ww * 0.5, wy + wh * 0.5];
+        assert!((work_center[0] - screen_center[0]).abs() > 1.0);
+        assert!((work_center[1] - screen_center[1]).abs() > 1.0);
+        assert_view_commands_keep_center(&mut s, screen_center, &format!("phone portrait @{scale}x"));
+    }
+}
+
+#[test]
+fn phone_zen_view_commands_anchor_on_screen_center() {
+    for scale in [1u32, 3] {
+        let mut s = setup_iphone_17_pro_max(true, 0.0, scale);
+        let layout = s.phone_layout().unwrap();
+        assert!(layout.hidden);
+        let screen_center = [220.0 * scale as f32, 478.0 * scale as f32];
+        let [wx, wy, ww, wh] = s.state.camera.work_area;
+        let work_center = [wx + ww * 0.5, wy + wh * 0.5];
+        assert!((work_center[1] - screen_center[1]).abs() > 1.0);
+        assert_view_commands_keep_center(&mut s, screen_center, &format!("phone zen @{scale}x"));
+    }
+}
+
+#[test]
+fn phone_keyboard_up_view_commands_match_unobstructed_screen_center() {
+    let screen_center = [220.0, 478.0];
+    for hidden in [false, true] {
+        let mut base = setup_iphone_17_pro_max(hidden, 0.0, 1);
+        let mut kb = setup_iphone_17_pro_max(hidden, 318.0, 1);
+        let base_layout = base.phone_layout().unwrap();
+        let kb_layout = kb.phone_layout().unwrap();
+        assert!(kb_layout.clear_area.height < base_layout.clear_area.height);
+        assert_eq!(kb_layout.work_area, base_layout.work_area);
+
+        let actions = [
+            UiAction::Invoke { command: CommandId::FitCanvas },
+            UiAction::Invoke { command: CommandId::ZoomIn },
+            UiAction::Invoke { command: CommandId::ZoomIn },
+            UiAction::Invoke { command: CommandId::ZoomIn },
+            UiAction::Invoke { command: CommandId::ZoomIn },
+            UiAction::Invoke { command: CommandId::FitCanvas },
+            UiAction::Invoke { command: CommandId::ZoomOut },
+            UiAction::Invoke { command: CommandId::ZoomOut },
+            UiAction::Invoke { command: CommandId::ZoomOut },
+            UiAction::Invoke { command: CommandId::ZoomOut },
+            UiAction::Invoke { command: CommandId::FitCanvas },
+            UiAction::Invoke { command: CommandId::RotateRight },
+            UiAction::SetRotation { rotation: 0.45 },
+            UiAction::Invoke { command: CommandId::ResetRotation },
+            UiAction::Invoke { command: CommandId::FlipHorizontal },
+            UiAction::Invoke { command: CommandId::FlipVertical },
+        ];
+        for (index, action) in actions.into_iter().enumerate() {
+            base.dispatch(action.clone()).unwrap();
+            kb.dispatch(action).unwrap();
+            assert_eq!(kb.state.camera.zoom, base.state.camera.zoom, "hidden={hidden} step={index}");
+            assert_eq!(kb.state.camera.rotation, base.state.camera.rotation, "hidden={hidden} step={index}");
+            assert_eq!(kb.state.camera.flipped, base.state.camera.flipped, "hidden={hidden} step={index}");
+            assert_eq!(kb.state.camera.translation, base.state.camera.translation, "hidden={hidden} step={index}");
+            assert_eq!(kb.state.camera.work_area, base.state.camera.work_area, "hidden={hidden} step={index}");
+            assert_center_near(&kb, screen_center, &format!("phone keyboard hidden={hidden} step={index}"));
+        }
+    }
+}
+
+#[test]
+fn desktop_docked_view_commands_anchor_on_work_area_center() {
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1440.0, 900.0], [1440, 900]).unwrap();
+    assert_eq!(s.canvas_fit(), crate::Fit::WorkArea);
+    let [wx, wy, ww, wh] = s.state.camera.work_area;
+    let work_center = [wx + ww * 0.5, wy + wh * 0.5];
+    assert!((work_center[0] - 720.0).abs() > 1.0 || (work_center[1] - 450.0).abs() > 1.0);
+    assert_view_commands_keep_center(&mut s, work_center, "desktop docked 1440x900");
+}
+
+#[test]
+fn phone_and_floating_view_center_covers_center_on_zoom_click_and_geometry_recentering() {
+    let mut phone = setup_iphone_17_pro_max(false, 0.0, 1);
+    let mut floating = session(Platform::Gtk);
+    let painter = crate::PreparedWorkspace::new(
+        crate::WorkspaceCapture::from_template(&WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap(),
+    ).unwrap();
+    floating.adopt_workspace(painter).unwrap();
+    floating.set_viewport([1440.0, 900.0], [1440, 900]).unwrap();
+    floating.dispatch(UiAction::MeasureHeader { height: 48.0, items: Vec::new(), menu: None }).unwrap();
+
+    for (label, s, screen_center) in [
+        ("phone portrait", &mut phone, [220.0f32, 478.0]),
+        ("desktop floating", &mut floating, [720.0f32, 450.0]),
+    ] {
+        assert_eq!(s.canvas_fit(), crate::Fit::Screen, "{label}");
+        let [wx, wy, ww, wh] = s.state.camera.work_area;
+        let work_center = [wx + ww * 0.5, wy + wh * 0.5];
+        assert!(
+            (work_center[0] - screen_center[0]).abs() > 1.0 || (work_center[1] - screen_center[1]).abs() > 1.0,
+            "{label}: work_center {work_center:?} should differ from screen_center {screen_center:?}"
+        );
+
+        invoke(s, CommandId::FitCanvas);
+        s.state.camera.center_on([250.0, 350.0]);
+        let mapped = layer_core::Affine(s.state.camera.document_to_surface()).map(layer_core::Point { x: 250.0, y: 350.0 });
+        assert!(
+            (mapped.x - screen_center[0]).abs() <= 0.01 && (mapped.y - screen_center[1]).abs() <= 0.01,
+            "{label} center_on: {mapped:?} vs {screen_center:?}"
+        );
+
+        invoke(s, CommandId::FitCanvas);
+        invoke(s, CommandId::Zoom);
+        invoke(s, CommandId::CenterZoomClicks);
+        let click = [screen_center[0] - 40.0, screen_center[1] - 60.0];
+        let clicked_doc = s.state.camera.input_transform().map(layer_core::Point { x: click[0], y: click[1] });
+        s.input(pointer_input(1, ContactPhase::Down, PointerKind::Mouse, PointerButton::Primary, click, 0)).unwrap();
+        s.input(pointer_input(1, ContactPhase::Up, PointerKind::Mouse, PointerButton::Primary, click, 0)).unwrap();
+        let after_click = layer_core::Affine(s.state.camera.document_to_surface()).map(clicked_doc);
+        assert!(
+            (after_click.x - screen_center[0]).abs() <= 0.5 && (after_click.y - screen_center[1]).abs() <= 0.5,
+            "{label} center-on-click: {after_click:?} vs {screen_center:?}"
+        );
+
+        invoke(s, CommandId::FitCanvas);
+        invoke(s, CommandId::SaveView);
+        let saved_view = s.state.camera.view();
+        invoke(s, CommandId::ZoomIn);
+        invoke(s, CommandId::PreviousView);
+        assert_eq!(s.state.camera.view(), saved_view, "{label} PreviousView");
+        invoke(s, CommandId::ZoomIn);
+        invoke(s, CommandId::RestoreView);
+        assert_eq!(s.state.camera.view(), saved_view, "{label} RestoreView");
+
+        let captured = super::session_recovery::SessionCamera::capture(&s.state.camera);
+        let restored = captured.restore(&s.state.camera).unwrap();
+        let diff = (restored.translation[0] - s.state.camera.translation[0]).hypot(restored.translation[1] - s.state.camera.translation[1]);
+        assert!(diff <= 0.01, "{label} SessionCamera roundtrip shifted by {diff}");
+
+        invoke(s, CommandId::FitCanvas);
+        invoke(s, CommandId::FlipImageHorizontal);
+        assert_center_near(s, screen_center, &format!("{label} FlipImageHorizontal"));
+
+        invoke(s, CommandId::FitCanvas);
+        let nav_vp = [264.0, 200.0];
+        let geometry = crate::NavigatorGeometry::new(&s.state.camera, s.engine.document().composition().size, nav_vp).unwrap();
+        let inside = [
+            geometry.work_area.iter().map(|p| p[0]).sum::<f32>() * 0.25,
+            geometry.work_area.iter().map(|p| p[1]).sum::<f32>() * 0.25,
+        ];
+        let before_nav = s.state.camera.translation;
+        s.dispatch(UiAction::Navigator { phase: ContactPhase::Down, position: inside, viewport: nav_vp }).unwrap();
+        let nav_shift = (s.state.camera.translation[0] - before_nav[0]).hypot(s.state.camera.translation[1] - before_nav[1]);
+        assert!(nav_shift <= 0.01, "{label} Navigator grab jumped by {nav_shift}");
+        s.dispatch(UiAction::Navigator { phase: ContactPhase::Up, position: inside, viewport: nav_vp }).unwrap();
+    }
+}
+
+#[test]
+fn phone_recovery_restore_syncs_screen_fit_before_first_view_command() {
+    let screen_center = [220.0f32, 478.0];
+    for hidden in [false, true] {
+        let mut source = setup_iphone_17_pro_max(hidden, 0.0, 1);
+        source.frame(0, 0).unwrap();
+        invoke(&mut source, CommandId::FitCanvas);
+        invoke(&mut source, CommandId::ZoomIn);
+        assert_center_near(&source, screen_center, &format!("recovery source hidden={hidden}"));
+        let capture = source.capture_session().unwrap();
+        let metadata = capture.metadata().unwrap();
+        assert!(metadata.value["camera"].get("fit").is_none());
+        let saved = super::session_recovery::tests::checkpoint(&source);
+
+        let window = setup_iphone_17_pro_max(hidden, 0.0, 1);
+        let loaded = saved.load();
+        let mut restored = UiSession::from_project(
+            Recorder::default(),
+            loaded.document().clone(),
+            None,
+            [440, 956],
+            Platform::Ios,
+        ).unwrap();
+        restored.frame(0, 0).unwrap();
+        let observed = loaded.state.destination.clone();
+        restored.restore_session(loaded, false, observed).unwrap();
+        restored.inherit_restored_window_state(&window).unwrap();
+
+        assert_eq!(restored.state.camera.fit, crate::Fit::Screen, "hidden={hidden}: fit before first view command");
+        assert_eq!(restored.state.camera.view_center(), screen_center, "hidden={hidden}: view_center before first view command");
+        assert_center_near(&restored, screen_center, &format!("recovery restored hidden={hidden} before commands"));
+
+        for step in 1..=4 {
+            invoke(&mut restored, CommandId::ZoomIn);
+            assert_center_near(&restored, screen_center, &format!("recovery hidden={hidden} ZoomIn #{step}"));
+        }
+        invoke(&mut restored, CommandId::RotateRight);
+        assert_center_near(&restored, screen_center, &format!("recovery hidden={hidden} RotateRight"));
+        invoke(&mut restored, CommandId::FlipHorizontal);
+        assert_center_near(&restored, screen_center, &format!("recovery hidden={hidden} FlipHorizontal"));
+    }
+}
+
 
 include!("phone_restore_tests.rs");

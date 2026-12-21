@@ -165,12 +165,12 @@ fn quick_pinch_keeps_the_camera_focus_on_a_straight_path_through_zoom_and_rotati
     let mut s = painted_session();
     let fit = s.state.camera.clone();
     let focus = [650., 230.];
-    s.gesture(focus, fit.work_area_center(), 8., 0.6).unwrap();
+    s.gesture(focus, fit.view_center(), 8., 0.6).unwrap();
     let before = s.state.camera.clone();
     for (outward, lift, target, duration) in [(false, 120, &fit, 327), (true, 820, &before, 400)] {
         quick_pinch(&mut s, outward, lift - 120, 80);
         let start = s.state.camera.clone();
-        let center = start.work_area_center().map(f64::from);
+        let center = start.view_center().map(f64::from);
         let from = start.surface_to_document64(center);
         let to = target.surface_to_document64(center);
         assert_eq!(start.zoom < target.zoom, outward);

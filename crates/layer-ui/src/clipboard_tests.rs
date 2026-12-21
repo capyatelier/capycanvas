@@ -647,7 +647,7 @@ mod clipboard_checks {
             s.state.camera.rotation = rotation;
             s.state.camera.center_on([30.5, 30.5]);
             s.paste_clip(&hidden, PasteMode::AtView).unwrap();
-            let view = s.state.camera.surface_to_document64(s.state.camera.work_area_center().map(f64::from));
+            let view = s.state.camera.surface_to_document64(s.state.camera.view_center().map(f64::from));
             let rounded = [(view[0] - 10.).round() as f32, (view[1] - 5.).round() as f32];
             assert_eq!(translation(&s), expected.unwrap_or(rounded), "paint rounds the F64 view centre, halves away from zero");
             assert_eq!(translation(&s), rounded);
