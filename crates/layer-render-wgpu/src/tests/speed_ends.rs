@@ -211,6 +211,7 @@ fn speed_shaped_ends_render_taper_and_pooling_bulbs_with_and_without_tilt() {
 
         let mut wet_stab = add_tilt_mappings(layer_core::default_brush(DefaultBrushPreset::WetInk));
         wet_stab.taper.mode = TaperMode::Off;
+        wet_stab.mappings = wet_stab.mappings.iter().copied().filter(|m| m.sensor != layer_core::BrushSensor::Speed).collect();
         let wet_stab_flick = render_stroke(extent, &wet_stab, &generate_dabs(&wet_stab, flick_stroke(80.0, tilt)));
         let wet_stab_start_h = max_height_in(&wet_stab_flick, extent, 45..95);
         let wet_stab_body_h = max_height_in(&wet_stab_flick, extent, 210..290);
@@ -221,6 +222,7 @@ fn speed_shaped_ends_render_taper_and_pooling_bulbs_with_and_without_tilt() {
 
         let mut wet_no_pool = wet.clone();
         wet_no_pool.contact.as_mut().unwrap().pooling = 0.0;
+        wet_no_pool.mappings = wet_no_pool.mappings.iter().copied().filter(|m| m.sensor != layer_core::BrushSensor::Speed).collect();
         let np_flick = render_stroke(extent, &wet_no_pool, &generate_dabs(&wet_no_pool, flick_stroke(80.0, tilt)));
         let np_stop = render_stroke(extent, &wet_no_pool, &generate_dabs(&wet_no_pool, stop_then_lift_stroke(80.0, tilt)));
         assert_eq!(np_flick, np_stop, "tilt={tilt:?}: pooling=0 renders identically on flick vs stop-then-lift");

@@ -201,14 +201,34 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         KaburaPen => {
             brush.diameter = 44.0;
             brush.hardness = 0.98;
-            brush.mappings = Arc::from([BrushMapping {
-                curve: BrushCurve {
-                    samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(0.8)),
+            brush.spacing = 0.12;
+            brush.shape.follow_direction = 1.0;
+            brush.taper = BrushTaper {
+                mode: TaperMode::Auto,
+                pointiness: 0.55,
+                proportional_shares: [0.22, 0.26],
+                ..brush.taper
+            };
+            brush.mappings = Arc::from([
+                BrushMapping {
+                    curve: BrushCurve {
+                        samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(0.8)),
+                    },
+                    output_scale: 0.93,
+                    output_bias: 0.07,
+                    ..BrushMapping::pressure_size()
                 },
-                output_scale: 0.90,
-                output_bias: 0.10,
-                ..BrushMapping::pressure_size()
-            }]);
+                BrushMapping {
+                    sensor: BrushSensor::Speed,
+                    target: BrushTarget::Diameter,
+                    combine: BrushCombine::Multiply,
+                    input_min: 300.0,
+                    input_max: 780.0,
+                    output_scale: -0.10,
+                    output_bias: 1.0,
+                    curve: BrushCurve::LINEAR,
+                },
+            ]);
         }
         Monoline => {
             brush.mappings = Arc::from([BrushMapping {
@@ -306,11 +326,43 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         }
         WetInk => {
             brush.diameter = 38.0;
-            brush.hardness = 0.8;
+            brush.hardness = 0.82;
             brush.opacity = 1.0;
-            model.edge_roughness = 0.16;
+            brush.spacing = 0.12;
+            brush.shape.follow_direction = 1.0;
+            model.edge_roughness = 0.22;
             model.edge_scale = 2.0;
             model.pooling = 1.0;
+            brush.mappings = Arc::from([
+                BrushMapping {
+                    curve: BrushCurve {
+                        samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(1.15)),
+                    },
+                    output_scale: 0.99,
+                    output_bias: 0.01,
+                    ..BrushMapping::pressure_size()
+                },
+                BrushMapping {
+                    sensor: BrushSensor::Speed,
+                    target: BrushTarget::Diameter,
+                    combine: BrushCombine::Multiply,
+                    input_min: 280.0,
+                    input_max: 750.0,
+                    output_scale: -0.16,
+                    output_bias: 1.0,
+                    curve: BrushCurve::LINEAR,
+                },
+                BrushMapping {
+                    sensor: BrushSensor::StrokeDistance,
+                    target: BrushTarget::Diameter,
+                    combine: BrushCombine::Multiply,
+                    input_min: 520.0,
+                    input_max: 960.0,
+                    output_scale: -0.14,
+                    output_bias: 1.0,
+                    curve: BrushCurve::LINEAR,
+                },
+            ]);
         }
         BlottyInk => {
             brush.diameter = 46.0;

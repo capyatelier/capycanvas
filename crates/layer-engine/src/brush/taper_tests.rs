@@ -187,6 +187,7 @@ fn taper_leaves_placement_and_middle_contacts_untouched() {
     for preset in INK {
         let mut off = layer_core::default_brush(preset);
         off.stabilization.strength = 0.;
+        off.taper.mode = TaperMode::Off;
         let mut on = off.clone();
         on.taper = taper(TaperMode::Fixed, [2., 2.]);
         let points = line(600., |t| 0.6 + 0.3 * (t * 9.).sin());
@@ -1504,6 +1505,7 @@ fn auto_taper_end_length_scales_with_lift_speed_and_pooling_grows_bulbous_ends()
 
         let mut no_pool_wet = wet.clone();
         no_pool_wet.contact.as_mut().unwrap().pooling = 0.0;
+        no_pool_wet.mappings = no_pool_wet.mappings.iter().copied().filter(|m| m.sensor != layer_core::BrushSensor::Speed).collect();
         let np_flick = draw(&no_pool_wet, flick_pts(tilt));
         let np_stop = draw(&no_pool_wet, stop_then_lift_pts(tilt));
         assert_eq!(np_flick.last().unwrap().radii, np_stop.last().unwrap().radii, "tilt={tilt:?}: pooling=0 off does not bloat");
@@ -2264,6 +2266,7 @@ fn pooled_wet_ink(breakup: f32) -> BrushSnapshot {
     brush.stabilization.pressure_smoothing = 0.;
     let contact = brush.contact.as_mut().unwrap();
     (contact.pooling, contact.breakup) = (1., breakup);
+    brush.mappings = brush.mappings.iter().copied().filter(|m| m.sensor == layer_core::BrushSensor::Pressure).collect();
     brush
 }
 
