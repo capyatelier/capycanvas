@@ -1187,9 +1187,7 @@ pub struct BrushSliderPreviewSpec<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushSliderPreviewLayout {
-    pub card_rect: Rect,
-    pub card_radius: f32,
-    pub card_shape: ShapeKind,
+    pub outline: ctk_scene::PopupOutline,
     pub bookmark: PaintedButton,
 }
 
@@ -1423,7 +1421,10 @@ pub fn paint_brush_slider_preview<T, O>(
         .state(spec.bookmark_state.with(Interaction::SELECTED, spec.bookmarked))
         .paint_declared(ctx, theme);
 
-    Some(BrushSliderPreviewLayout { card_rect: card, card_radius: preview.radius, card_shape, bookmark })
+    Some(BrushSliderPreviewLayout {
+        outline: ctk_scene::PopupOutline { rect: card, radius: preview.radius, shape: card_shape, pointer: None },
+        bookmark,
+    })
 }
 
 pub fn bookmark_values_for(
@@ -1646,10 +1647,10 @@ mod tests {
             )
             .expect("preview layout")
         });
-        assert!(preview_layout.card_rect.x > 48.0);
+        assert!(preview_layout.outline.rect.x > 48.0);
         assert!(!preview_layout.bookmark.rect.is_empty());
         assert_eq!(preview_layout.bookmark.shape, ctk_scene::ShapeKind::Squircle);
-        assert_eq!(preview_layout.bookmark.radii, Radii::uniform(preview_layout.card_radius));
+        assert_eq!(preview_layout.bookmark.radii, preview_layout.outline.radii());
         assert!(preview_cmds.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 777, .. })));
     }
 
@@ -2410,7 +2411,7 @@ mod tests {
         assert!(cmds.iter().any(|cmd| matches!(
             cmd,
             DrawCmd::GlassPanel { rect, shape: ShapeKind::Superellipse, mode: ctk_scene::GlassMode::CanvasBlur, .. }
-                if *rect == preview_layout.card_rect
+                if *rect == preview_layout.outline.rect
         )));
     }
 
@@ -2490,10 +2491,10 @@ mod tests {
                     );
                 });
                 let pl = layout_out.expect("preview layout");
-                assert_eq!(pl.card_shape, ShapeKind::Superellipse, "{name}");
+                assert_eq!(pl.outline.shape, ShapeKind::Superellipse, "{name}");
                 assert_eq!(pl.bookmark.shape, ShapeKind::Squircle, "{name} bookmark keeps squircle");
 
-                let card = pl.card_rect;
+                let card = pl.outline.rect;
                 assert!(
                     scene.display_list.commands.iter().any(|cmd| matches!(
                         *cmd,
@@ -2681,7 +2682,7 @@ mod tests {
             text_value
         );
         assert!(text_rect.max_x() <= preview_layout.bookmark.rect.x + 0.5);
-        assert!(preview_layout.bookmark.rect.max_x() <= preview_layout.card_rect.max_x() + 0.5);
+        assert!(preview_layout.bookmark.rect.max_x() <= preview_layout.outline.rect.max_x() + 0.5);
     }
 
     #[test]
@@ -2715,7 +2716,7 @@ mod tests {
             )
             .expect("landscape size preview")
         });
-        let card = preview_layout.card_rect;
+        let card = preview_layout.outline.rect;
         assert!(card.y >= free_rect.y - 0.5 && card.max_y() <= free_rect.max_y() + 0.5);
         assert!(card.x >= free_rect.x - 0.5 && card.max_x() <= free_rect.max_x() + 0.5);
         assert!(card.intersect(window_pill).is_empty(), "preview {card:?} overlapped window_pill {window_pill:?}");

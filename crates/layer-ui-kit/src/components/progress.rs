@@ -56,7 +56,7 @@ impl Progress {
             .max_lines(Some(1))
             .finish();
         let track = Rect::new(rect.x, rect.y + line + m.spacing.sm, rect.width, style.track_height);
-        let radii = Radii::uniform(track.height * 0.5);
+        let radii = Radii::capsule(track);
         ctx.declare(track).radii(radii).fill(style.track_fill).finish();
         let (start, end) = self.filled_span();
         if end > start {

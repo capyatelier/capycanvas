@@ -214,7 +214,7 @@ pub fn paint_zen_button<T, O>(
     state: Interaction,
     content_opacity: f32,
 ) {
-    let radii = Radii::uniform(rect.width.min(rect.height) * 0.5);
+    let radii = Radii::capsule(rect);
     header_chip(ctx, theme, rect, radii, state, content_opacity, |ctx| {
         let icon_size = preferred_icon_size.min((rect.width - 2.0).max(theme.metrics.icon.sm)).max(theme.metrics.icon.sm);
         let tint = if state.is_disabled() { theme.palette.text.with_alpha(theme.metrics.field.disabled_opacity) } else { theme.palette.text };
@@ -1295,6 +1295,14 @@ pub fn canvas_bar_control_rect(slot: Rect, theme: &CapyTheme) -> Rect {
     Rect::new(slot.x + pad, slot.y + pad, (slot.width - pad * 2.0).max(0.0), h)
 }
 
+pub fn canvas_bar_button_rect(slot: Rect, theme: &CapyTheme, icon_only: bool) -> Rect {
+    if icon_only { slot } else { canvas_bar_control_rect(slot, theme) }
+}
+
+pub fn canvas_bar_button_radii(rect: Rect, theme: &CapyTheme, icon_only: bool) -> Radii {
+    if icon_only { Radii::capsule(rect) } else { Radii::uniform(theme.metrics.radius.control.min(rect.height * 0.5)) }
+}
+
 pub fn canvas_bar_count_rects(slot: Rect, theme: &CapyTheme) -> (Rect, Rect, Rect) {
     let (side, h) = (slot.height, theme.metrics.control_height.min(slot.height));
     let dec = Rect::new(slot.x, slot.y, side, side);
@@ -1488,7 +1496,7 @@ pub fn paint_canvas_bar_color_dot<T, O>(
 ) {
     let c = &theme.palette;
     let fill = bar_button_fill(theme, false, state.is_selected(), state);
-    ctx.declare(rect).radii(Radii::uniform(rect.height * 0.5)).fill(fill).finish();
+    ctx.declare(rect).radii(Radii::capsule(rect)).fill(fill).finish();
     let alpha = if state.is_disabled() { DISABLED_BAR_ALPHA } else { 1.0 };
     let d = 16.0_f32.min(rect.width.min(rect.height) - 10.0).max(8.0);
     let dot_r = Rect::new(rect.x + (rect.width - d) * 0.5, rect.y + (rect.height - d) * 0.5, d, d);
@@ -1548,7 +1556,7 @@ pub fn paint_canvas_bar_color_swatch<T, O>(
 ) {
     let c = &theme.palette;
     let fill = bar_button_fill(theme, false, false, state);
-    ctx.declare(rect).radii(Radii::uniform(rect.height * 0.5)).fill(fill).finish();
+    ctx.declare(rect).radii(Radii::capsule(rect)).fill(fill).finish();
     let d = 20.0_f32.min(rect.width.min(rect.height) - 8.0).max(10.0);
     let sw = Rect::new(rect.x + (rect.width - d) * 0.5, rect.y + (rect.height - d) * 0.5, d, d);
     let alpha = if state.is_disabled() { DISABLED_BAR_ALPHA } else { 1.0 };
@@ -1669,23 +1677,22 @@ pub fn paint_canvas_action_bar<T, O>(
         let is_icon_tile = item.icon_only;
         let tile_h = if is_icon_tile { bar_rect.height } else { m.control_height.min(bar_rect.height) };
         let item_rect = Rect::new(x, bar_rect.y + (bar_rect.height - tile_h) * 0.5, w, tile_h);
-        let radius = if is_icon_tile { tile_h * 0.5 } else { m.radius.control.min(tile_h * 0.5) };
-        let radii = match item.target {
-            CanvasBarTarget::Segment { index, last, .. } => {
-                let (l, r) = (if index == 0 { radius } else { 0.0 }, if last { radius } else { 0.0 });
-                Radii::new(l, r, r, l)
-            }
-            _ => Radii::uniform(radius),
-        };
         let has_menu = matches!(item.target, CanvasBarTarget::Menu(_));
         let (interaction, key) = on_item(ctx, idx, item_rect);
         let selected = item.checked.unwrap_or(interaction.is_selected());
-        paint_canvas_bar_button(ctx, theme, item_rect, radii, CanvasBarButtonDraw {
+        let draw = CanvasBarButtonDraw {
             label: item.label, icon: item.icon, icon_only: is_icon_tile, accent: item.accent,
             selected, enabled: item.enabled, has_menu,
             menu_marker: is_icon_tile && has_menu && !matches!(item.target, CanvasBarTarget::Menu(CanvasBarMenuId::More)),
             text_padding: item.text_padding(), transition_key: key,
-        }, interaction);
+        };
+        match item.target {
+            CanvasBarTarget::Segment { index, last, .. } => {
+                let radii = canvas_bar_button_radii(item_rect, theme, is_icon_tile).squared([index > 0, !last, !last, index > 0]);
+                super::controls::paint_canvas_bar_button_radii(ctx, theme, item_rect, radii, draw, interaction);
+            }
+            _ => paint_canvas_bar_button(ctx, theme, item_rect, draw, interaction),
+        }
         x += w + right * scale;
     }
 }

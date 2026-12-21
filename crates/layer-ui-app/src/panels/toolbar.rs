@@ -2,7 +2,7 @@ use ctk::{
     ImeCursorState, Interaction, PointerEvent,
     PointerPhase, SliderGroup, Update, hash_key,
 };
-use ctk_scene::{CursorIcon, Radii, Rect};
+use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
     Axis, ContactId, ContactPhase, ControlInput, ControlSurface, MessageId, Panel, TileView,
     ToolOptionsStyle, ToolbarContext, ToolbarControl, ToolbarNumericBinding, UiAction,
@@ -222,7 +222,7 @@ impl ToolbarPanel {
         let more_state = ctx.interaction_for(&part, Some(more_node));
         ctx.paint.press_surface(("toolbar-tile", tile_id), more_r, more_state, ctx.theme.press(), |paint, state| {
             let draw = CanvasBarButtonDraw::bar("", Some("layer-more-symbolic"), true, hash_key((ctx.panel_mount, tile_id)));
-            paint_canvas_bar_button(paint, ctx.theme, more_r, Radii::uniform(more_r.height * 0.5), draw, state);
+            paint_canvas_bar_button(paint, ctx.theme, more_r, draw, state);
         });
         ctx.record(ElementKind::Button, more_r, None);
         Some(more_r)
@@ -448,12 +448,9 @@ fn paint_preview_overlay(
             bookmark_state: bm_state, localizer: &ctx.snapshot.settings.localization,
         }) {
             ctx.paint.record_damage(strip_rect);
-            ctx.paint.record_damage(pl.card_rect);
-            let outline = ctk_scene::PopupOutline {
-                rect: pl.card_rect, radius: pl.card_radius, shape: pl.card_shape, pointer: None,
-            };
-            ctx.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: outline, consume_outside: false });
-            ctx.push_part_shaped_cursor(pl.card_rect, pl.card_shape, ctk_scene::Radii::uniform(pl.card_radius),
+            ctx.paint.record_damage(pl.outline.bounds());
+            ctx.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: pl.outline, consume_outside: false });
+            ctx.push_part_shaped_cursor(pl.outline.rect, pl.outline.shape, pl.outline.radii(),
                 CursorIcon::Default, PanelPart::Local { key: BRUSH_PREVIEW_KEY });
             let label = ctx.snapshot.settings.localization.text(if bookmarked {
                 MessageId::WORKSPACE_TOOLBAR_REMOVE_BOOKMARK

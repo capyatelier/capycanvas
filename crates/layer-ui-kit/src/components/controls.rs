@@ -270,6 +270,13 @@ impl<'a> CanvasBarButtonDraw<'a> {
 }
 
 pub fn paint_canvas_bar_button<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, spec: CanvasBarButtonDraw<'_>, interaction: Interaction,
+) {
+    let radii = super::header::canvas_bar_button_radii(rect, theme, spec.icon_only);
+    paint_canvas_bar_button_radii(ctx, theme, rect, radii, spec, interaction);
+}
+
+pub(crate) fn paint_canvas_bar_button_radii<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, radii: Radii, spec: CanvasBarButtonDraw<'_>, interaction: Interaction,
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
@@ -969,7 +976,7 @@ pub fn paint_reset_dot<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, ta
 
 fn paint_changed_dot<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, [x, y]: [f32; 2]) -> Rect {
     let dot = Rect::new(x, y, BRUSH_SETTING_DOT_SIZE, BRUSH_SETTING_DOT_SIZE);
-    ctx.declare(dot).shape(theme.metrics.radius.corner_shape).radius(BRUSH_SETTING_DOT_SIZE * 0.5).fill(theme.palette.standalone_accent).finish();
+    ctx.declare(dot).radii(Radii::capsule(dot)).fill(theme.palette.standalone_accent).finish();
     dot
 }
 
@@ -2799,7 +2806,7 @@ mod tests {
                 let (_, bar_cmds) = capture([80.0, 80.0], |ctx| {
                     let mut draw = CanvasBarButtonDraw::bar("", Some(choice.icon), true, 1);
                     draw.selected = state.is_selected();
-                    paint_canvas_bar_button(ctx, &theme, rect, Radii::uniform(18.0), draw, state);
+                    paint_canvas_bar_button(ctx, &theme, rect, draw, state);
                 });
                 let (_, tile_cmds) = capture([80.0, 80.0], |ctx| {
                     ToolbarButton { key: 1, rect, style: layer_ui::TileStyle::Small.into(), state, drawer_source: None }
@@ -2893,7 +2900,7 @@ mod tests {
                 let mut draw = CanvasBarButtonDraw::bar("", Some(choice.icon), true, 1);
                 draw.selected = true;
                 draw.enabled = false;
-                paint_canvas_bar_button(ctx, &base, rect, Radii::uniform(18.0), draw, Interaction::NONE);
+                paint_canvas_bar_button(ctx, &base, rect, draw, Interaction::NONE);
             });
             assert_eq!(quad(&tb_sel_dis).unwrap().1, base.palette.selection.with_alpha(base.palette.selection.0[3] * base.metrics.form.disabled_opacity).0);
             assert_eq!(quad(&bar_sel_dis).unwrap().1, base.palette.selection.with_alpha(DISABLED_BAR_ALPHA).0);
@@ -2905,7 +2912,7 @@ mod tests {
                     .paint(ctx, &hc, &choice, colors, |_, _, _| {});
             });
             let (_, hc_bar_idle) = capture([80.0, 80.0], |ctx| {
-                paint_canvas_bar_button(ctx, &hc, rect, Radii::uniform(18.0), CanvasBarButtonDraw::bar("", Some(choice.icon), true, 2), Interaction::NONE);
+                paint_canvas_bar_button(ctx, &hc, rect, CanvasBarButtonDraw::bar("", Some(choice.icon), true, 2), Interaction::NONE);
             });
             assert!(quad(&hc_tb_idle).unwrap().2 > 0.0, "high contrast outlines idle toolbar tile");
             assert!(quad(&hc_bar_idle).is_none_or(|(_, _, bw)| bw == 0.0), "high contrast does not outline idle floating bar button");

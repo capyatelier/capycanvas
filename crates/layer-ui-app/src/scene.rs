@@ -2012,7 +2012,7 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
         });
         crate::panel_ctx::paint_mounted_panel(
             s, f, &f.theme, out, PanelSlot::SettingsBar, Panel::ToolSettings,
-            rect, a11y::SETTINGS_BAR_NODE_ID, bar_snap, None, None, &mut output,
+            (rect, ctk_scene::Radii::ZERO), a11y::SETTINGS_BAR_NODE_ID, bar_snap, None, None, &mut output,
         );
     }
     if f.retiring_settings_bar.is_none()
@@ -2043,7 +2043,7 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
                 out.with_focus_scope(ctk::FocusScopeId::popover(generation), ctk::FocusScopeKind::Popover, |out| {
                     crate::panel_ctx::paint_mounted_panel(
                         s, f, &f.theme, out, PanelSlot::SettingsBarPopover, Panel::ToolSettings,
-                        opener, a11y_parent, snap, None, None, &mut output,
+                        (opener, ctk_scene::Radii::ZERO), a11y_parent, snap, None, None, &mut output,
                     );
                 });
             }));
@@ -2096,8 +2096,7 @@ fn build_phone_settings_bar_sheet(inputs: &mut BuildInputs<'_, '_>, out: &mut cr
             out, s, &sheet_theme, phone, layer_ui::PhoneSheetKind::SettingsBar, snap, f.now_ns, true,
             |out, _, local, content, filter_footer| {
                 let sheet_ctx = crate::panel_ctx::PhoneSheetPanelContext {
-                    open_rect: local.open_rect,
-                    outer_radii: local.outer_radii,
+                    sample: *local,
                     grip_band_hit: local.grip_band_hit(sheet_theme.metrics.drawer.padding),
                     filter_footer,
                     open_menu,

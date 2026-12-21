@@ -38,7 +38,7 @@ impl<T: Clone> LaunchCover<T> {
             ctx.declare(layout.mark).icon(mark.icon, theme.palette.text, Some(layout.mark.width)).finish();
         }
         let trough = theme.launch_trough();
-        let radii = Radii::uniform(layout.bar.height * 0.5);
+        let radii = Radii::capsule(layout.bar);
         ctx.declare(layout.bar).radii(radii).fill(trough.track_fill).finish();
         let filled = Rect::new(layout.bar.x, layout.bar.y, (layout.bar.width * self.progress.clamp(0.0, 1.0)).round(), layout.bar.height);
         if filled.width > 0.0 {

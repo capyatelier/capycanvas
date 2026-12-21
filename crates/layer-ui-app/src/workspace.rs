@@ -977,10 +977,9 @@ impl MountedDockSurface {
             |r, source| r.squared(source.corners(layer_ui_kit::theme::rect_to_bounds(presented))));
         let joined = configuration.map(|presented| {
             let e = presented.0;
-            let (left, flush) = (e.configuration.x < e.preview.x, e.configuration.y == 0.0);
             let config = bounds_to_rect(e.configuration).translate(e.bounds.x, e.bounds.y);
-            let config_radii = Radii::uniform(f.theme.metrics.radius.surface).squared(if left { [false, true, true, false] } else { [true, false, false, true] });
-            (config, config_radii, presented, if left { [flush, false, false, true] } else { [false, flush, true, false] })
+            let (config_radii, preview_square) = layer_ui_kit::components::panel_configuration::joined_radii(&f.theme, &e);
+            (config, config_radii, presented, preview_square)
         });
         let radii = joined.map_or(radii, |(.., corners)| radii.squared(corners));
         let theme = &if joined.is_some() { f.theme.with_opaque_panels() } else { f.theme };
@@ -1024,7 +1023,7 @@ impl MountedDockSurface {
                 }
                 self.panel_output.inventory_panel(f.want_inventory, active, rect);
                 out.with_surface_motion(content_moving, |out| {
-                    paint_mounted_panel(s, f, theme, out, slot, active, body, group_node_id, snapshot,
+                    paint_mounted_panel(s, f, theme, out, slot, active, (body, radii), group_node_id, snapshot,
                         Some((layout, g)), joined.map(|(config, _, view, _)| (view, config)), &mut self.panel_output);
                 });
                 if let Some(grip) = footer_grip {

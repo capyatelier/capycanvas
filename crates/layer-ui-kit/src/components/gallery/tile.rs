@@ -101,7 +101,6 @@ pub(crate) fn paint_soft_frame<T, O>(
 ) {
     let radii = Radii::uniform(tokens.card_radius);
     ctx.declare(rect)
-        .shape(tokens.corner_shape)
         .radii(radii)
         .fill(theme.state_tint(tokens.preview_overlay, state, gm::TILE_HOVER_TINT, gm::TILE_PRESS_TINT))
         .border(if selected { tokens.card_selected_border } else { ctk::Border::NONE })
@@ -161,7 +160,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
                 }
             });
             if drawing.preview_texture.is_none() {
-                ctx.declare(preview).shape(tokens.corner_shape).radii(radii).border(tokens.tile_edge).finish();
+                ctx.declare(preview).radii(radii).border(tokens.tile_edge).finish();
             }
             paint_soft_frame(ctx, theme, tokens, preview, state, drawing.selected);
         }
@@ -361,12 +360,11 @@ pub(crate) fn paint_importable_tile<O: Copy + Eq + std::hash::Hash>(
                     ctx.declare(preview).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
                 }),
                 None => {
-                    ctx.declare(preview).shape(tokens.corner_shape).radii(radii).fill(tokens.blank_card_fill).finish();
+                    ctx.declare(preview).radii(radii).fill(tokens.blank_card_fill).finish();
                     ctx.declare(preview).icon(file.icon, tokens.detail_color, Some(gm::IMPORTABLE_ICON_SIZE)).finish();
                 }
             }
             ctx.declare(preview)
-                .shape(tokens.corner_shape)
                 .radii(radii)
                 .fill(theme.state_tint(tokens.preview_overlay, state, gm::TILE_HOVER_TINT, gm::TILE_PRESS_TINT))
                 .border(tokens.tile_edge)

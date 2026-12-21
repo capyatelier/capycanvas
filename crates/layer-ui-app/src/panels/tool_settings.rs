@@ -3,7 +3,7 @@ use ctk::{
     PointerPhase, ScrollAreaKey, ScrollView, SliderGroup,
     Update, hash_key,
 };
-use ctk_scene::{CursorIcon, Radii, Rect, TextAlign};
+use ctk_scene::{CursorIcon, Rect, TextAlign};
 use layer_ui::{
     BarEntry, CanvasBarFace, CanvasBarItem, CanvasBarSlot, CanvasBarView, ContactPhase,
     CustomizationAction, EffectAction, LevelsBarModel, LevelsMarkerRole, NumericControl,
@@ -18,9 +18,9 @@ use layer_ui_kit::components::form::{
     paint_reorder_feedback, paint_reorder_grip,
 };
 use layer_ui_kit::components::header::{
-    CanvasBarButtonDraw, canvas_bar_color_track_rects, canvas_bar_control_rect,
-    canvas_bar_count_rects, canvas_bar_tile_rect, canvas_bar_tone_rects, levels_t_for_x,
-    paint_canvas_bar_button, paint_canvas_bar_caption,
+    CanvasBarButtonDraw, canvas_bar_button_rect, canvas_bar_color_track_rects,
+    canvas_bar_control_rect, canvas_bar_count_rects, canvas_bar_tile_rect, canvas_bar_tone_rects,
+    levels_t_for_x, paint_canvas_bar_button, paint_canvas_bar_caption,
     paint_canvas_bar_color_dot, paint_canvas_bar_color_swatch, paint_canvas_bar_levels_plot,
     paint_canvas_bar_separator, paint_canvas_bar_tone_swatch, paint_canvas_bar_track_pill,
 };
@@ -302,7 +302,7 @@ impl ToolSettingsPanel {
             } else {
                 bar.key.as_deref().is_some_and(|k| self.bar_editor.open_key() == Some(BarPopoverTarget::Settings(hash_key(k))))
             };
-            paint_canvas_bar_button(&mut ctx.paint, ctx.theme, more_r, Radii::uniform(more_r.height * 0.5), draw, state);
+            paint_canvas_bar_button(&mut ctx.paint, ctx.theme, more_r, draw, state);
             let label = ctx.snapshot.settings.localization.text(layer_ui::MessageId::TOOLBAR_MORE);
             super::bind_panel_button(ctx, more_r, SETTINGS_BAR_MORE_KEY, None, &label, super::PanelButtonOptions {
                 author_id: Some("settings-bar-more"), has_popup: true, icon_only: true, ..Default::default()
@@ -365,10 +365,10 @@ impl ToolSettingsPanel {
         let phone_sheet = ctx.phone_sheet;
         let popup = if let Some(sheet) = phone_sheet {
             let bg_hit = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SURFACE_KEY), PanelPart::Local { key: BAR_EDITOR_SURFACE_KEY });
-            let _ = ctx.paint.hit_unconditional_shaped(sheet.open_rect, ctk_scene::ShapeKind::Squircle, sheet.outer_radii, CursorIcon::Default, bg_hit);
+            let _ = sheet.sample.hit_body(&mut ctx.paint, bg_hit);
             let pad = ctx.theme.metrics.drawer.padding;
-            let corner_r = sheet.outer_radii.0[2].max(sheet.outer_radii.0[3]);
-            let margin = (sheet.open_rect.max_y() - opener.max_y()).max(0.0);
+            let corner_r = sheet.sample.outer_radii.0[2].max(sheet.sample.outer_radii.0[3]);
+            let margin = (sheet.sample.open_rect.max_y() - opener.max_y()).max(0.0);
             let bottom_extra = (corner_r - ctx.theme.metrics.radius.control - margin - pad).max(0.0);
             let popup = SettingsBarPopover::paint_in(
                 &mut ctx.paint, ctx.theme, opener, pad, pad, pad, title, &reset_label, rows.len(),
@@ -651,7 +651,7 @@ impl ToolSettingsPanel {
         let (bar_rect, slot_rect, compact, row_idx) = (slot.bar, slot.rect, slot.compact, slot.row_idx);
         let Some(entry_id) = item.setting_id() else { return };
         let face = item.setting.as_ref().map(|s| s.face);
-        let tile = |icon_only| bar_tile_rect(slot_rect, ctx.theme, icon_only);
+        let tile = |icon_only| canvas_bar_button_rect(slot_rect, ctx.theme, icon_only);
         if let Some((choice, reason, checkable)) = single_bar_action(face, &item.option) {
             let key = hash_key(("settings-bar-action", entry_id));
             let author = format!("settings-bar-{entry_id}");
@@ -753,9 +753,9 @@ impl ToolSettingsPanel {
                         let (chosen, action) = prop.paper(options);
                         let key = hash_key(("settings-bar-paper", *layer, control.key.as_str()));
                         let author = format!("settings-bar-{entry_id}");
-                        let (rect, radii) = tile(false);
+                        let rect = tile(false);
                         let draw = CanvasBarButtonDraw { enabled: prop.enabled, has_menu: true, ..CanvasBarButtonDraw::bar(chosen, None, false, hash_key((ctx.panel_mount, key))) };
-                        paint_bar_button(ctx, rect, radii, key, draw, action, &control.label,
+                        paint_bar_button(ctx, rect, key, draw, action, &control.label,
                             super::PanelButtonOptions { has_popup: true, author_id: Some(&author), ..Default::default() });
                     }
                     PropertyKind::Curve => {
@@ -792,7 +792,7 @@ impl ToolSettingsPanel {
                 let icon_only = item.icon_only && d.icon.is_some();
                 let key = hash_key(("settings-bar-menu", entry_id));
                 let author = format!("settings-bar-{entry_id}");
-                let (rect, radii) = tile(icon_only);
+                let rect = tile(icon_only);
                 let (state, enabled) = Self::bind_published_bar_menu(ctx, rect, key, context, &d, &author, icon_only);
                 let draw = CanvasBarButtonDraw {
                     selected: state.is_selected(),
@@ -801,7 +801,7 @@ impl ToolSettingsPanel {
                     menu_marker: icon_only,
                     ..CanvasBarButtonDraw::bar(d.caption, d.icon, icon_only, hash_key((ctx.panel_mount, key)))
                 };
-                paint_canvas_bar_button(&mut ctx.paint, ctx.theme, rect, radii, draw, state);
+                paint_canvas_bar_button(&mut ctx.paint, ctx.theme, rect, draw, state);
             }
             (_, ToolOption::Action { .. }) => unreachable!(),
         }
@@ -1187,19 +1187,13 @@ fn paint_reset_dot(ctx: &mut PanelContentContext<'_>, label: Rect, after: f32, r
     super::bind_panel_button(ctx, target, key, reset.action.clone(), &reset.tooltip, super::PanelButtonOptions { enabled, ..Default::default() });
 }
 
-fn bar_tile_rect(slot: Rect, theme: &layer_ui_kit::CapyTheme, icon_only: bool) -> (Rect, Radii) {
-    let rect = if icon_only { slot } else { canvas_bar_control_rect(slot, theme) };
-    let r = if icon_only { rect.height * 0.5 } else { theme.metrics.radius.control.min(rect.height * 0.5) };
-    (rect, Radii::uniform(r))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn paint_bar_button(
-    ctx: &mut PanelContentContext<'_>, rect: Rect, radii: Radii, key: u64,
+    ctx: &mut PanelContentContext<'_>, rect: Rect, key: u64,
     draw: CanvasBarButtonDraw<'_>, action: UiAction, tip: &str, mut opts: super::PanelButtonOptions<'_>,
 ) {
     let state = ctx.action_state(key, draw.enabled);
-    paint_canvas_bar_button(&mut ctx.paint, ctx.theme, rect, radii, draw, state);
+    paint_canvas_bar_button(&mut ctx.paint, ctx.theme, rect, draw, state);
     opts.enabled = draw.enabled;
     opts.icon_only = draw.icon_only;
     super::bind_panel_button(ctx, rect, key, action, tip, opts);
@@ -1210,8 +1204,8 @@ fn paint_bar_slot_button(
     ctx: &mut PanelContentContext<'_>, slot: Rect, key: u64,
     draw: CanvasBarButtonDraw<'_>, checkable: bool, action: UiAction, tip: &str, author: Option<&str>,
 ) {
-    let (rect, radii) = bar_tile_rect(slot, ctx.theme, draw.icon_only);
-    paint_bar_button(ctx, rect, radii, key, draw, action, tip, super::PanelButtonOptions {
+    let rect = canvas_bar_button_rect(slot, ctx.theme, draw.icon_only);
+    paint_bar_button(ctx, rect, key, draw, action, tip, super::PanelButtonOptions {
         role: if checkable { accesskit::Role::CheckBox } else { accesskit::Role::Button },
         selected: checkable.then_some(draw.selected),
         toggled: checkable.then_some(draw.selected),
@@ -1261,7 +1255,7 @@ fn paint_bar_choice_mode(
         };
         let author = author_of(i);
         let state = ctx.action_state(key, draw.enabled);
-        paint_canvas_bar_button(&mut ctx.paint, ctx.theme, r, Radii::uniform(r.height * 0.5), draw, state);
+        paint_canvas_bar_button(&mut ctx.paint, ctx.theme, r, draw, state);
         bind_radio_tile(ctx, r, key, choice, choice.action.clone(), &author, draw.icon_only);
     }
 }
@@ -1282,7 +1276,7 @@ impl NumericPanelControls {
                 ..CanvasBarButtonDraw::bar("", Some(icon), true, hash_key((ctx.panel_mount, key)))
             };
             paint_bar_button(
-                ctx, rect, Radii::uniform(rect.height * 0.5), key, draw,
+                ctx, rect, key, draw,
                 UiAction::StepToolSetting { id: setting.id.into(), steps },
                 &label,
                 super::PanelButtonOptions { author_id: Some(&author), ..Default::default() },
@@ -1361,7 +1355,7 @@ impl NumericPanelControls {
                     let caption = selected.map_or(label, |c| c.label.as_ref());
                     let enabled = items.iter().any(|c| c.enabled);
                     let mkey = key(16, None);
-                    let (btn_r, radii) = bar_tile_rect(rect, ctx.theme, icon_only);
+                    let btn_r = canvas_bar_button_rect(rect, ctx.theme, icon_only);
                     let menu = tool_choice_menu(label, ToolChoices::Items(items).iter());
                     let node = ctx.button_node(&PanelPartKey::Menu(mkey));
                     let state = ctx.interaction_for_part(&PanelPartKey::Menu(mkey), node);
@@ -1372,7 +1366,7 @@ impl NumericPanelControls {
                         menu_marker: icon_only,
                         ..CanvasBarButtonDraw::bar(caption, if icon_only { icon } else { None }, icon_only, hash_key((ctx.panel_mount, mkey)))
                     };
-                    paint_canvas_bar_button(&mut ctx.paint, ctx.theme, btn_r, radii, draw, state);
+                    paint_canvas_bar_button(&mut ctx.paint, ctx.theme, btn_r, draw, state);
                     if let Some(menu) = menu {
                         super::bind_context_menu(ctx, btn_r, mkey, label, layer_ui_kit::CapyMenu::Button, menu);
                     }

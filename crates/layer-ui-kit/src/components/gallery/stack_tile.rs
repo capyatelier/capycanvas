@@ -69,7 +69,7 @@ fn paint_card_behind<O: Copy + Eq + std::hash::Hash>(
     let whole = [0.0, 0.0, 1.0, 1.0];
     let edge = tokens.tile_edge.width;
     let face = card.rect.expand(-edge);
-    let radii = Radii::uniform((tokens.card_radius - edge).max(0.0));
+    let radii = Radii::uniform(tokens.card_radius).inset(edge);
     ctx.declare(card.rect)
         .radii(Radii::uniform(tokens.card_radius))
         .image(WHITE_TEXTURE, whole, tokens.tile_edge.color)
@@ -132,7 +132,7 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
                 ctx.declare(front).fill(tokens.blank_card_fill).finish();
             }
         });
-        ctx.declare(front).shape(tokens.corner_shape).radii(radii).border(tokens.tile_edge).finish();
+        ctx.declare(front).radii(radii).border(tokens.tile_edge).finish();
         paint_soft_frame(ctx, theme, tokens, front, state, stack.selected);
 
         let mut badge_x = if content.rtl {

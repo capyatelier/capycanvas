@@ -93,7 +93,7 @@ impl HeaderEditorLayout {
 pub(super) fn paint_chip<T, O>(out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, source: HeaderDragSource, rect: Rect, loc: &Localizer, state: Interaction) {
     let (m, c) = (&theme.metrics, &theme.palette);
     let fill = theme.state_tint(c.text.with_alpha(c.text.0[3] * he::CHIP_FILL_ALPHA), state, 0.08, 0.16);
-    out.declare(rect).radius(m.radius.control).shape(m.radius.corner_shape).fill(fill).finish();
+    out.declare(rect).radius(m.radius.control).fill(fill).finish();
     let mut x = rect.x + m.spacing.md;
     let icon = |out: &mut PaintCtx<'_, T, O>, name: &'static str, x: f32, color: Color| {
         out.declare(Rect::new(x, rect.y + (rect.height - CHIP_ICON) * 0.5, CHIP_ICON, CHIP_ICON)).icon(name, color, Some(CHIP_ICON)).finish();

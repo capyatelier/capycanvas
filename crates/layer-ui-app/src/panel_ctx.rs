@@ -101,8 +101,7 @@ impl PanelRenderOutput {
 }
 #[derive(Clone, Copy)]
 pub(crate) struct PhoneSheetPanelContext<'a> {
-    pub open_rect: Rect,
-    pub outer_radii: Radii,
+    pub sample: layer_ui_kit::components::phone_sheet::EdgeSheetSample,
     pub grip_band_hit: Option<Rect>,
     pub filter_footer: Option<(&'a layer_ui::CanvasBarView, Rect)>,
     pub open_menu: Option<layer_ui::CanvasBarMenuId>,
@@ -111,11 +110,11 @@ pub(crate) struct PhoneSheetPanelContext<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_mounted_panel<'a>(
     s: &HostState, f: &BuildFrameCtx<'a>, theme: &'a CapyTheme, out: &mut CapyPaintCtx<'_>,
-    slot: PanelSlot, panel: Panel, body: Rect, a11y_parent: NodeId,
+    slot: PanelSlot, panel: Panel, (body, surface_radii): (Rect, Radii), a11y_parent: NodeId,
     snapshot: &'a UiSnapshot, group: Option<(&'a DockLayout, &'a GroupPlacement)>,
     configuration: Option<(&layer_ui_kit::components::panel_configuration::PresentedExpansion, Rect)>, output: &mut PanelRenderOutput,
 ) {
-    paint_mounted_panel_with(s, f, theme, out, slot, panel, body, a11y_parent, snapshot, group, configuration, None, output);
+    paint_mounted_panel_with(s, f, theme, out, slot, panel, (body, surface_radii), a11y_parent, snapshot, group, configuration, None, output);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -124,13 +123,13 @@ pub(crate) fn paint_mounted_panel_in_phone_sheet<'a>(
     slot: PanelSlot, panel: Panel, body: Rect, a11y_parent: NodeId,
     snapshot: &'a UiSnapshot, phone_sheet: PhoneSheetPanelContext<'a>, output: &mut PanelRenderOutput,
 ) {
-    paint_mounted_panel_with(s, f, theme, out, slot, panel, body, a11y_parent, snapshot, None, None, Some(phone_sheet), output);
+    paint_mounted_panel_with(s, f, theme, out, slot, panel, (body, Radii::ZERO), a11y_parent, snapshot, None, None, Some(phone_sheet), output);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_mounted_panel_with<'a>(
     s: &HostState, f: &BuildFrameCtx<'a>, theme: &'a CapyTheme, out: &mut CapyPaintCtx<'_>,
-    slot: PanelSlot, panel: Panel, body: Rect, a11y_parent: NodeId,
+    slot: PanelSlot, panel: Panel, (body, surface_radii): (Rect, Radii), a11y_parent: NodeId,
     snapshot: &'a UiSnapshot, group: Option<(&'a DockLayout, &'a GroupPlacement)>,
     configuration: Option<(&layer_ui_kit::components::panel_configuration::PresentedExpansion, Rect)>,
     phone_sheet: Option<PhoneSheetPanelContext<'a>>, output: &mut PanelRenderOutput,
@@ -167,7 +166,7 @@ fn paint_mounted_panel_with<'a>(
                 card.full,
                 card.properties,
                 &snapshot.document.layer_properties.disclosure,
-                pctx.layer_card_surface_radii(),
+                surface_radii,
                 &theme.metrics,
             );
             (card, layout)
@@ -366,18 +365,6 @@ impl<'a> PanelContentContext<'a> {
     pub(crate) fn bubble_card(&self) -> Option<(u32, &'a layer_ui::BubbleCard)> {
         let PanelSlot::Bubble(id) = self.slot else { return None; };
         self.snapshot.bubbles.iter().find(|bubble| bubble.view.id == id).and_then(|bubble| bubble.view.card.as_ref()).map(|card| (id, card))
-    }
-    pub(crate) fn layer_card_surface_radii(&self) -> Radii {
-        match self.slot {
-            PanelSlot::Drawer(crate::hit::DrawerId::Phone) => {
-                let r = self.theme.metrics.radius.surface;
-                Radii::new(r, r, 0.0, 0.0)
-            }
-            PanelSlot::Drawer(id) => crate::drawers::find_drawer(self.snapshot, id)
-                .and_then(|drawer| self.drawers.iter().find(|frame| frame.anchor == drawer.anchor))
-                .map_or_else(|| Radii::uniform(self.theme.metrics.radius.surface), crate::drawers::PresentedDrawer::radii),
-            _ => Radii::uniform(self.theme.metrics.radius.surface),
-        }
     }
     pub(crate) fn layer_card(&self) -> Option<LayerCard<'a>> {
         if let Some((id, card)) = self.bubble_card() {

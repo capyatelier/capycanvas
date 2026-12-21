@@ -158,7 +158,7 @@ fn forms() -> Vec<Row> {
     const F: &str = "components/form.rs";
     vec![
         row!("form.list.radius", "list.boxed-list border-radius 12px", |_d| n(12.0), |d| n(fit(d.theme.metrics.form.list_radius))),
-        deliberate!("form.list.shape", "list.boxed-list circular arc corners", |_d| s(ShapeKind::Circle), OWNER_SQUIRCLE, |d| s(d.theme.metrics.radius.corner_shape)),
+        deliberate!("form.list.shape", "list.boxed-list circular arc corners", |_d| s(ShapeKind::Circle), OWNER_SQUIRCLE, |_d| s(ShapeKind::Squircle)),
         row!("form.list.row.height", "boxed-list row min-height (BOXED_LIST_METRICS 56)", |_d| n(layer_ui::BOXED_LIST_METRICS.row_height), |d| n(d.theme.metrics.boxed_list.row_height)),
         row!("form.list.separator", "list.boxed-list > row border-bottom 1px var(--card-shade-color)", |_d| n(1.0), |d| n(d.theme.metrics.boxed_list.separator)),
         row!("form.list.fill", "list.boxed-list background-color var(--card-bg-color)", |d| c(d.hex(d.pal.card)), |d| c(d.theme.palette.card)),
@@ -169,7 +169,7 @@ fn forms() -> Vec<Row> {
         src!("form.row.hover", "list.boxed-list > row:not(:selected).activatable:hover color-mix(currentColor 3%)", |_d| n(0.03), F, "const ROW_HOVER: f32 = 0.03;", |_d| n(0.03)),
         src!("form.row.press", "list.boxed-list > row:not(:selected).activatable:active color-mix(currentColor 8%)", |_d| n(0.08), F, "const ROW_PRESS: f32 = 0.08;", |_d| n(0.08)),
         row!("form.nav.radius", ".navigation-sidebar > row border-radius 9px", |_d| n(9.0), |d| n(fit(d.theme.metrics.form.nav_row_radius))),
-        deliberate!("form.nav.shape", ".navigation-sidebar > row circular arc corners", |_d| s(ShapeKind::Circle), OWNER_SQUIRCLE, |d| s(d.theme.metrics.radius.corner_shape)),
+        deliberate!("form.nav.shape", ".navigation-sidebar > row circular arc corners", |_d| s(ShapeKind::Circle), OWNER_SQUIRCLE, |_d| s(ShapeKind::Squircle)),
         row!("form.nav.height", "sidebar .navigation-sidebar > row > box min-height 36px + padding 3px*2", |_d| n(42.0), |d| n(d.theme.metrics.form.nav_row_height)),
         row!("form.nav.gap", ".navigation-sidebar > row margin-bottom 2px", |_d| n(2.0), |d| n(d.theme.metrics.form.nav_row_gap)),
         row!("form.nav.margin", ".navigation-sidebar > row margin 0 6px", |_d| n(6.0), |d| n(d.theme.metrics.form.nav_row_margin)),
@@ -186,7 +186,7 @@ fn forms() -> Vec<Row> {
         row!("form.dialog.sheet.width", "adw alert dialog width 360px", |_d| n(360.0), |d| n(d.theme.metrics.form.sheet_width)),
         row!("form.dialog.response.height", "dialog.alert .response-area > button 44px", |_d| n(44.0), |d| n(d.theme.metrics.form.response_height)),
         row!("form.dialog.preview.radius", "button.new-drawing-preview border-radius calc(22px*fit)", |_d| n(fit(22.0)), |d| n(fit(d.theme.metrics.form.preview_radius))),
-        deliberate!("form.dialog.preview.shape", "button.new-drawing-preview circular arc corners", |_d| s(ShapeKind::Circle), OWNER_SQUIRCLE, |d| s(d.theme.metrics.radius.corner_shape)),
+        deliberate!("form.dialog.preview.shape", "button.new-drawing-preview circular arc corners", |_d| s(ShapeKind::Circle), OWNER_SQUIRCLE, |_d| s(ShapeKind::Squircle)),
         row!("form.dialog.tile.pad", "button.new-drawing-paper-tile padding 4px 12px 4px 4px", |_d| n(12.0), |d| n(d.theme.metrics.form.tile_pad[1])),
         row!("form.dialog.affix.pad", ".new-drawing-combo > .new-drawing-affix:last-child padding-right 10px", |_d| n(10.0), |d| n(d.theme.metrics.form.affix_pad)),
         row!("form.dialog.swatch.gap", ".palette-panel / swatch flowbox spacing (adw wrapbox)", |_d| n(10.0), |d| n(d.theme.metrics.form.swatch_gap)),

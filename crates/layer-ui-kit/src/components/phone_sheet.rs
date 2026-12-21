@@ -10,12 +10,12 @@ use layer_ui::{
 
 use super::controls::{
     BarButtonStyle, BarButtonSurface, ColorPair, ControlGlyph, paint_bar_button_surface,
-    paint_canvas_bar_button, paint_separator,
+    paint_canvas_bar_button_radii, paint_separator,
 };
 use super::header::{
     BAR_CLEARANCE, CANVAS_BAR_GAP, CANVAS_BAR_HEIGHT_PX, CANVAS_BAR_TEXT_PAD_X,
-    CanvasBarControlSpec, canvas_bar_control_rect, canvas_bar_fitted_footer_controls,
-    paint_canvas_bar_surface, paint_tile_face,
+    CanvasBarControlSpec, canvas_bar_button_radii, canvas_bar_control_rect,
+    canvas_bar_fitted_footer_controls, paint_canvas_bar_surface, paint_tile_face,
 };
 use super::surface::{dock_panel_shell, header_pill};
 use crate::theme::{CAPY_METRICS, CapySeparator, CapySurface, CapyTheme, bounds_to_rect};
@@ -175,6 +175,16 @@ impl EdgeSheetSample {
             (self.outer_radii.0[3] - row_r - margin - pad).max(0.0),
             (self.outer_radii.0[2] - row_r - margin - pad).max(0.0),
         ]
+    }
+
+    pub fn hit_body<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, target: T) -> ctk_scene::NodeId {
+        ctx.hit_unconditional_shaped(
+            self.open_rect,
+            ctk_scene::ShapeKind::Squircle,
+            self.outer_radii,
+            ctk_scene::CursorIcon::Default,
+            target,
+        )
     }
 
     fn grip_rects(edge: Edge, r: Rect) -> (Rect, Rect) {
@@ -741,20 +751,17 @@ pub fn paint_edge_sheet_filter_footer<T, O>(
         }
     }
 
-    let radius = btn_h * 0.5;
     for (index, control, rect) in left_placed.into_iter().chain(right_placed.into_iter().rev()) {
         let radii = match control.target {
             super::header::CanvasBarTarget::Segment { index: seg_idx, last, .. } => {
-                let seg_r = m.radius.control.min(radius);
-                let (l, r) = (if seg_idx == 0 { seg_r } else { 0.0 }, if last { seg_r } else { 0.0 });
-                Radii::new(l, r, r, l)
+                canvas_bar_button_radii(rect, theme, false).squared([seg_idx > 0, !last, !last, seg_idx > 0])
             }
-            _ => Radii::uniform(radius),
+            _ => Radii::capsule(rect),
         };
         let interaction = bind(ctx, index, control, rect);
         let mut draw = control.bar_button_draw(hash_key(("edge-sheet-filter-footer", index)));
         draw.selected = control.checked.unwrap_or(interaction.is_selected());
-        paint_canvas_bar_button(ctx, theme, rect, radii, draw, interaction);
+        paint_canvas_bar_button_radii(ctx, theme, rect, radii, draw, interaction);
     }
 }
 

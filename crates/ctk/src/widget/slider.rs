@@ -168,7 +168,7 @@ impl<C: Copy> LabeledSlider<'_, C> {
                 .finish();
         }
         let track = layout.track_rect;
-        let track_radii = Radii::uniform(track.height * 0.5);
+        let track_radii = Radii::capsule(track);
         ctx.declare(track)
             .radii(track_radii)
             .fill(style.track_fill)

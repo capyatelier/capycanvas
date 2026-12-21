@@ -36,7 +36,7 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
         surface.paint(ctx, base);
         let pane = surface.outline.rect;
         let rows = self.popup.row_clip(pane);
-        ctx.with_clip(rows, Radii::uniform((base.surface.radius - (rows.y-pane.y)).max(0.)), |ctx| self.paint_rows(ctx, theme, base, pane, focus_visible));
+        ctx.with_clip(rows, Radii::uniform(base.surface.radius).inset(rows.y - pane.y), |ctx| self.paint_rows(ctx, theme, base, pane, focus_visible));
     }
 
     fn paint_rows<T, O, Th: MenuCatalog<Class = C>>(

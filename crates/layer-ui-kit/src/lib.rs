@@ -161,8 +161,7 @@ mod tests {
     #[test]
     fn controls_resolve_the_theme_squircle_corner() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
-            let corner = theme.metrics.radius.corner_shape;
-            assert_eq!(corner, ctk_scene::ShapeKind::Squircle);
+            let corner = ctk_scene::ShapeKind::Squircle;
             for class in [CapyButton::Header, CapyButton::Standard, CapyButton::Tile, CapyButton::Pill, CapyButton::Response, CapyButton::ResponseSuggested] {
                 assert_eq!(theme.button_style(class, SurfaceTone::Opaque, Interaction::default()).shape, corner);
             }

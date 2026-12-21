@@ -1127,7 +1127,7 @@ pub(crate) fn paint_import_progress<O: Copy + Eq + std::hash::Hash>(
     if let Some(track) = track_rect
         && track.width > 2.0
     {
-        let r = ctk_scene::Radii::uniform(track.height * 0.5);
+        let r = ctk_scene::Radii::capsule(track);
         ctx.declare(track).radii(r).fill(tokens.bar_border).finish();
         let fill_w = (track.width * progress.fraction.clamp(0.05, 1.0)).max(track.height);
         let fill_x = if rtl { track.max_x() - fill_w } else { track.x };

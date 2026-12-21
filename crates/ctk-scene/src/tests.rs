@@ -1030,6 +1030,16 @@ fn corner_curve_exact_math_holds_at_circle_2_75_and_squircle() {
 }
 
 #[test]
+fn radii_capsule_and_inset_helpers_handle_pills_nested_and_squared_corners() {
+    assert_eq!(Radii::capsule(Rect::new(0.0, 0.0, 120.0, 36.0)), Radii::uniform(18.0));
+    assert_eq!(Radii::capsule(Rect::new(0.0, 0.0, 24.0, 60.0)), Radii::uniform(12.0));
+    assert_eq!(Radii::capsule(Rect::new(0.0, 0.0, -4.0, 10.0)), Radii::ZERO);
+    assert_eq!(Radii::new(18.0, 4.0, 0.0, -6.0).inset(5.0), Radii::new(13.0, 0.0, 0.0, -6.0));
+    let outline = crate::PopupOutline { rect: Rect::new(0.0, 0.0, 100.0, 80.0), radius: 14.0, shape: ShapeKind::Superellipse, pointer: None };
+    assert_eq!(outline.radii(), Radii::uniform(14.0));
+}
+
+#[test]
 fn clip_tree_and_damage_tracker_preserve_and_diff_clip_shape() {
     let mut transforms = TransformTree::new();
     transforms.resolve();

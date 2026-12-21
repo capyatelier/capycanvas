@@ -172,7 +172,7 @@ fn bubble_glass<T, O>(
 pub fn bubble_face(bubble: &BubblePresentation, theme: &CapyTheme) -> (Rect, Radii, ShapeKind) {
     let [fw, fh] = bubble.view.face;
     let (radius, shape) = match bubble.view.kind {
-        BubbleKind::Layers => (theme.metrics.bubble_layers_radius, theme.metrics.radius.corner_shape),
+        BubbleKind::Layers => (theme.metrics.bubble_layers_radius, ShapeKind::Squircle),
         _ => (fw.min(fh) * 0.5, ShapeKind::Circle),
     };
     (Rect::new(-fw * 0.5, -fh * 0.5, fw, fh), Radii::uniform(radius), shape)
@@ -385,12 +385,11 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         for (idx, btn) in bubble.view.buttons.iter().take(2).enumerate() {
             let hc = sp(bubble.history[idx]);
             let hr = square_at(hc, btn_sz);
-            let hr_radii = Radii::uniform(btn_sz * 0.5);
+            let hr_radii = Radii::capsule(hr);
             if btn.enabled {
                 let half_fill = mul_alpha(theme.bubble_state_fill(false, state.history_halves[idx]), alpha);
                 if half_fill.0[3] > 0.0 {
                     ctx.declare(hr)
-                        .shape(m.radius.corner_shape)
                         .radii(hr_radii)
                         .fill(half_fill)
                         .finish();
@@ -402,7 +401,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
                 .finish();
             ctx.shaped_hit(
                 hr,
-                m.radius.corner_shape,
+                ShapeKind::Squircle,
                 hr_radii,
                 face_cursor,
                 hit(BubblePart::HistoryHalf { id, index: idx }),
@@ -459,7 +458,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let text = TypeStyle { weight: 600.0, ..m.typography.body };
         let (at, size) = layer_ui::count_badge([ctx.measure_text(&label, text, None).width.ceil(), COUNT_BADGE_HEIGHT]);
         let badge = Rect::new((at[0] - size[0] * 0.5) * scale, (at[1] - size[1] * 0.5) * scale, size[0] * scale, size[1] * scale);
-        let badge_radii = Radii::uniform(badge.height * 0.5);
+        let badge_radii = Radii::capsule(badge);
         bubble_glass(ctx, badge, ShapeKind::Circle, badge_radii, face_style, Color::TRANSPARENT, alpha);
         ctx.declare(badge).text(label, text, c.text.with_alpha(alpha), TextAlign::Center).max_lines(Some(1)).finish();
         bounds = bounds.union(badge);
@@ -497,7 +496,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             BEAD_HALO_STANDARD
         }) * scale;
         let halo_rect = bead_rect.expand(halo_w);
-        let halo_radii = Radii::uniform(halo_rect.width * 0.5);
+        let halo_radii = Radii::capsule(halo_rect);
         let bead_shadow = Shadow {
             color: c.shadow.with_alpha(BEAD_SHADOW_ALPHA * bead_alpha),
             offset: [0.0, BEAD_SHADOW_DROP * scale],
@@ -519,7 +518,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             c.control_fill.with_alpha(bead_alpha),
             |v| Color::rgba(v[0], v[1], v[2], v[3] * bead_alpha),
         );
-        let bead_radii = Radii::uniform(bead_rect.width * 0.5);
+        let bead_radii = Radii::capsule(bead_rect);
         ctx.declare(bead_rect)
             .shape(ShapeKind::Circle)
             .radii(bead_radii)
@@ -572,7 +571,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let pill = Rect::new(x - b.width * 0.5, y - b.height * 0.5, b.width, b.height).scale(scale);
         let style = theme.surface_style(CapySurface::BubbleReadout, ctx.tone);
         let ink = c.text.with_alpha(alpha);
-        bubble_glass(ctx, pill, ShapeKind::Circle, Radii::uniform(pill.height * 0.5), style, Color::TRANSPARENT, alpha);
+        bubble_glass(ctx, pill, ShapeKind::Circle, Radii::capsule(pill), style, Color::TRANSPARENT, alpha);
         let side = pill.height;
         for (step, x, icon) in [(-1, pill.x, "go-previous-symbolic"), (1, pill.max_x() - side, "go-next-symbolic")] {
             let button = Rect::new(x, pill.y, side, side);

@@ -517,6 +517,78 @@ fn g18_only_circles_pills_and_bubbles_use_circle_corners() {
     assert_eq!(count("ctx.declare(dot).circle().fill(accent).finish()", &["ShapeKind::Circle"]), 0);
 }
 
+fn call_arg(after: &str) -> &str {
+    let mut depth = 1usize;
+    for (idx, ch) in after.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 { return &after[..idx]; }
+            }
+            _ => {}
+        }
+    }
+    after
+}
+
+fn is_theme_radius_token(arg: &str) -> bool {
+    let arg = arg.trim();
+    arg.contains(".radius.")
+        && !arg.starts_with('.')
+        && !arg.ends_with('.')
+        && !arg.contains("..")
+        && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+}
+
+fn app_corner_shape_or_radius(line: &str) -> usize {
+    let shapes = count(line, &["ShapeKind::Squircle", "ShapeKind::Circle", "ShapeKind::Superellipse"]);
+    let raw_radii = count(line, &["Radii::new(", "Radii(["]);
+    let non_token = ["Radii::uniform(", ".radius("]
+        .into_iter()
+        .map(|pat| {
+            line.split(pat)
+                .skip(1)
+                .filter(|after| !is_theme_radius_token(call_arg(after)))
+                .count()
+        })
+        .sum::<usize>();
+    shapes + raw_radii + non_token
+}
+
+#[test]
+fn g18b_app_never_computes_corner_radii_or_rounded_shape_literals() {
+    let found = scan_in(&["layer-ui-app"], app_corner_shape_or_radius);
+    assert_allowed(
+        "G18b rounded-corner ShapeKind literal or non-token corner radius in layer-ui-app; forward a theme token or move radius rules into layer-ui-kit",
+        found,
+        &[],
+    );
+    for planted in [
+        "out.hit_unconditional_shaped(r, ShapeKind::Squircle, radii, CursorIcon::Default, hit);",
+        "let s = ctk_scene::ShapeKind::Superellipse;",
+        "let s = ShapeKind::Circle;",
+        "Radii::new(r, r, 0.0, 0.0)",
+        "Radii([r, r, 0.0, 0.0])",
+        "(rect, Radii::uniform(r))",
+        "paint_canvas_bar_button(paint, ctx.theme, more_r, Radii::uniform(more_r.height * 0.5), draw, state);",
+        "let r = Radii::uniform(theme.metrics.radius.control.min(rect.height * 0.5));",
+        "ctx.declare(rect).radius(m.radius.surface - 1.0).fill(fill).finish();",
+        "ctx.declare(rect).radius(12.0).fill(fill).finish();",
+    ] {
+        assert!(app_corner_shape_or_radius(planted) > 0, "{planted}");
+    }
+    for allowed in [
+        "ctx.gradient_bar_geometry(geometry, Radii::uniform(m.radius.control), gradient, Some(model.selected), bar_state);",
+        "ctx.declare(rect).radius(theme.metrics.radius.surface).fill(fill).finish();",
+        "let body_region = local.hit_body(out, body_hit);",
+        "ctx.push_part_shaped_cursor(pl.outline.rect, pl.outline.shape, pl.outline.radii(), CursorIcon::Default, part);",
+        "Radii::ZERO",
+    ] {
+        assert_eq!(app_corner_shape_or_radius(allowed), 0, "{allowed}");
+    }
+}
+
 #[test]
 fn g19_apple_ipad_controller_hides_system_overlays_and_defers_top_edge() {
     let overrides = scan_in(&["ctk-apple"], |line| {

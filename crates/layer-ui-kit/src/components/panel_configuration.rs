@@ -184,6 +184,14 @@ impl<'a> PanelConfiguration<'a> {
     }
 }
 
+pub fn joined_radii(theme: &CapyTheme, expansion: &PanelExpansion) -> (Radii, [bool; 4]) {
+    let (left, flush) = (expansion.configuration.x < expansion.preview.x, expansion.configuration.y == 0.0);
+    let config = Radii::uniform(theme.metrics.radius.surface)
+        .squared(if left { [false, true, true, false] } else { [true, false, false, true] });
+    let preview_square = if left { [flush, false, false, true] } else { [false, flush, true, false] };
+    (config, preview_square)
+}
+
 pub fn paint_join<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, preview: Rect, configuration: Rect) {
     let left = configuration.x < preview.x;
     let (x, radii) = if left { (preview.x - JOIN, Radii::new(JOIN, 0.0, 0.0, 0.0)) } else { (preview.max_x(), Radii::new(0.0, JOIN, 0.0, 0.0)) };

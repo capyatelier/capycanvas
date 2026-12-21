@@ -59,7 +59,6 @@ pub struct GalleryTokens {
     pub heading_style: TypeStyle,
     pub card_radius: f32,
     pub pill_radius: f32,
-    pub corner_shape: ShapeKind,
     pub focus_ring_color: Color,
     pub focus_ring_width: f32,
 }
@@ -1406,7 +1405,7 @@ impl CapyMetrics {
             display: DisplayType::DEFAULT,
             picker: PickerMetrics::DEFAULT,
             spacing,
-            radius: RadiusTokens { control: m.control_radius, surface: SURFACE_RADIUS, corner_shape: ShapeKind::Squircle, ..base.radius },
+            radius: RadiusTokens { control: m.control_radius, surface: SURFACE_RADIUS, ..base.radius },
             border: base.border,
             icon: IconTokens { md: m.icon_size, ..base.icon },
             icons: CAPY_ICONS,
@@ -2033,7 +2032,6 @@ impl CapyTheme {
             heading_style: t.title,
             card_radius: m.radius.surface,
             pill_radius: crate::metrics::gallery::PILL_RADIUS,
-            corner_shape: m.radius.corner_shape,
             focus_ring_color: c.accent.with_alpha(if self.high_contrast { 0.8 } else { 0.5 }),
             focus_ring_width: m.border.thumb,
         }
@@ -2059,7 +2057,7 @@ impl ButtonCatalog for CapyTheme {
             border: self.high_contrast_border(),
             focus_ring: self.focus_ring(state),
             radius: m.radius.control,
-            shape: m.radius.corner_shape,
+            shape: ShapeKind::Squircle,
             text_color: c.text,
             icon_color: c.text,
             text: t.body,
@@ -2852,7 +2850,7 @@ impl ReorderCatalog for CapyTheme {
         let (m, c) = (&self.metrics, &self.palette);
         ReorderStyle {
             ghost_fill: c.popup_surface.with_alpha(1.0), ghost_shadow: PICKUP_SHADOW, ghost_border: 2.0, corner_fit: 1.0,
-            shape: m.radius.corner_shape,
+            shape: ShapeKind::Squircle,
             accent: c.pickup_accent, remove: c.pickup_removal,
             indicator: c.drop_hint_border, indicator_fill: c.drop_hint_body,
             indicator_border: m.drop_hint_border, indicator_radius: m.drop_hint_radius,

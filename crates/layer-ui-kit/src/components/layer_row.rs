@@ -587,7 +587,7 @@ pub fn paint_layer_row_frame<T, O>(
 fn tile_background<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, solid: Option<Color>) {
     let (c, inner) = (&theme.palette, rect.inset(Edges::all(1.0)));
     if inner.is_empty() { return; }
-    let element = ctx.declare(inner).radii(Radii::uniform(theme.metrics.drawer.layer_thumb_picture_radius())).shape(theme.metrics.radius.corner_shape);
+    let element = ctx.declare(inner).radii(Radii::uniform(theme.metrics.drawer.layer_thumb_picture_radius()));
     match solid {
         Some(color) => element.fill(color),
         None => element.fill_style(FillStyle::checker(4.0, c.checker_light.0, c.checker_dark.0)),
@@ -597,7 +597,7 @@ fn tile_background<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: 
 fn tile_content<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, texture_id: Option<u64>, tint: Color, fill: Option<Color>) {
     let inset = rect.inset(Edges::all(1.0));
     if inset.is_empty() { return; }
-    let picture = ctx.declare(inset).radii(Radii::uniform(theme.metrics.drawer.layer_thumb_picture_radius())).shape(theme.metrics.radius.corner_shape);
+    let picture = ctx.declare(inset).radii(Radii::uniform(theme.metrics.drawer.layer_thumb_picture_radius()));
     if let Some(tex) = texture_id {
         picture.image(tex, [0.0, 0.0, 1.0, 1.0], tint).finish();
     } else if let Some(color) = fill {
@@ -609,7 +609,7 @@ pub fn paint_selection_ring<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyThem
     let progress = ctx.transition_value(("selection-ring", key), if selected { 1.0 } else { 0.0 }, Some(theme.metrics.motion.control_state()));
     if progress <= 0.0 { return; }
     let accent = theme.palette.accent;
-    ctx.declare(rect).radii(Radii::uniform(radius)).shape(theme.metrics.radius.corner_shape)
+    ctx.declare(rect).radii(Radii::uniform(radius))
         .stroke(accent.with_alpha(accent.0[3] * progress), 3.0 * progress, 4.0 - 6.0 * progress, StrokeAlign::Outside).finish();
 }
 
@@ -617,14 +617,14 @@ fn tile_state<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
     let target = CapyTheme::state_amount(state, 0.08, 0.16);
     let alpha = ctx.transition_value(("tile-state", key), target, Some(theme.metrics.motion.control_state()));
     if alpha <= 0.0 { return; }
-    ctx.declare(rect).radii(Radii::uniform(theme.metrics.drawer.layer_thumb_radius())).shape(theme.metrics.radius.corner_shape)
+    ctx.declare(rect).radii(Radii::uniform(theme.metrics.drawer.layer_thumb_radius()))
         .fill(theme.palette.text.with_alpha(alpha)).finish();
 }
 
 fn tile_frame<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, ring: impl Hash, editing: bool, state: Interaction) {
     let ink = if editing { theme.palette.accent } else { theme.palette.text.with_alpha(0.10) };
     let radius = theme.metrics.drawer.layer_thumb_radius();
-    ctx.declare(rect).radii(Radii::uniform(radius)).shape(theme.metrics.radius.corner_shape)
+    ctx.declare(rect).radii(Radii::uniform(radius))
         .stroke(ink, 1.0, 0.0, StrokeAlign::Inside).finish();
     paint_selection_ring(ctx, theme, rect, radius, ring, editing || state.is_focus_visible());
 }
@@ -795,7 +795,6 @@ pub fn paint_layer_icon<T, O>(
             ctx.declare(rect)
                 .fill(bg)
                 .radii(Radii::uniform(theme.metrics.radius.control))
-                .shape(theme.metrics.radius.corner_shape)
                 .finish();
         }
     }
@@ -1056,7 +1055,6 @@ pub fn paint_layer_drop_hint<T, O>(
             let radii = Radii::uniform(theme.metrics.drawer.layer_thumb_radius());
             ctx.declare(thumb_rect)
                 .radii(radii)
-                .shape(theme.metrics.radius.corner_shape)
                 .stroke(accent, 2.0, 0.0, StrokeAlign::Inside)
                 .finish();
         }
@@ -1074,7 +1072,6 @@ pub fn paint_layer_drag_ghost<T, O>(
     ctx.declare(rect)
         .fill(c.surface.with_alpha(0.7))
         .radii(radii)
-        .shape(theme.metrics.radius.corner_shape)
         .border(Border::new(c.accent.with_alpha(0.7), 1.5))
         .finish();
     ctx.declare(rect.inset(Edges::all(6.0)))

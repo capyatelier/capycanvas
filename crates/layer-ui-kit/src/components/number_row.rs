@@ -919,7 +919,7 @@ impl NumberRow<'_> {
             NumberRowMode::Slider { fill, thumb_transform } => {
                 if let Some(track) = layout.track_rect {
                     let style = theme.slider_style(self.slider, ctx.tone, self.row_state.with(Interaction::HOVER | Interaction::PRESSED, false));
-                    let radii = Radii::uniform(track.height * 0.5);
+                    let radii = Radii::capsule(track);
                     ctx.declare(track)
                         .radii(radii)
                         .fill(style.track_fill)
@@ -939,7 +939,7 @@ impl NumberRow<'_> {
             }
             NumberRowMode::Scale { thumb_transform, .. } => {
                 if let Some(track) = layout.track_rect {
-                    let radii = Radii::uniform(track.height * 0.5);
+                    let radii = Radii::capsule(track);
                     let slider = theme.slider_style(self.slider, ctx.tone, self.row_state);
                     let focus = slider.focus_ring.map(|ring| FocusRing { offset: -m.border.standard, ..ring });
                     ctx.declare(track).radii(radii).fill(slider.track_fill).finish();

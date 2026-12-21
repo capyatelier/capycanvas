@@ -32,7 +32,7 @@ impl<C: Copy> ToggleSwitch<C> {
         let rect = self.rect;
         ctx.declare(rect)
             .shape(style.shape)
-            .radii(Radii::uniform(rect.height * 0.5))
+            .radii(Radii::capsule(rect))
             .fill(track_fill)
             .border(style.track_border)
             .focus_ring(style.focus_ring)
@@ -41,10 +41,11 @@ impl<C: Copy> ToggleSwitch<C> {
         let inset = (rect.height - knob) * 0.5;
         let knob_x = rect.x + inset + (rect.width - knob - inset * 2.0) * progress;
         let knob_rect = Rect::new(knob_x, rect.y + inset, knob, knob);
-        ctx.box_shadows_shaped(knob_rect, Radii::uniform(knob * 0.5), style.shape, &[style.knob_shadow]);
+        let knob_radii = Radii::capsule(knob_rect);
+        ctx.box_shadows_shaped(knob_rect, knob_radii, style.shape, &[style.knob_shadow]);
         ctx.declare(knob_rect)
             .shape(style.shape)
-            .radii(Radii::uniform(knob * 0.5))
+            .radii(knob_radii)
             .fill(style.knob_fill)
             .finish();
     }

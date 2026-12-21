@@ -187,6 +187,8 @@ impl Radii {
     pub const ZERO: Self = Self([0.0; 4]);
     pub const fn uniform(r: f32) -> Self { Self([r; 4]) }
     pub const fn new(tl: f32, tr: f32, br: f32, bl: f32) -> Self { Self([tl, tr, br, bl]) }
+    pub fn capsule(rect: Rect) -> Self { Self::uniform(rect.width.min(rect.height).max(0.0) * 0.5) }
+    pub fn inset(self, gap: f32) -> Self { Self(self.0.map(|r| if r > 0.0 { (r - gap).max(0.0) } else { r })) }
     pub fn scale(self, factor: f32) -> Self { Self(self.0.map(|r| r * factor)) }
     pub fn squared(self, corners: [bool; 4]) -> Self {
         Self(std::array::from_fn(|i| if corners[i] { 0. } else { self.0[i] }))

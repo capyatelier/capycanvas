@@ -69,7 +69,7 @@ impl HdrSwatchTileSpec {
     ) -> Self {
         Self {
             rect,
-            radii: Radii::uniform(rect.width.min(rect.height) * 0.5),
+            radii: Radii::capsule(rect),
             shape: ShapeKind::Circle,
             linear_rgba,
             transparent_checker,
@@ -167,7 +167,6 @@ pub fn paint_property_import_note<T, O>(
     ctx.declare(rects.box_rect)
         .fill(c.warning.with_alpha(if c.dark { 0.16 } else { 0.12 }))
         .radii(radii)
-        .shape(m.radius.corner_shape)
         .border(ctk::Border::new(c.warning.with_alpha(0.45), 1.0))
         .finish();
     let badge_ink = if c.dark { c.panel_opaque } else { c.accent_fg };
@@ -1214,7 +1213,7 @@ pub fn paint_hdr_swatch_tile<T, O>(
         ctx.declare(spec.rect).radii(spec.radii).shape(spec.shape).fill(c.panel_opaque).finish();
         let sample = spec.rect.expand(-spec.halo_width);
         paint_swatch_fill(ctx, theme, &HdrSwatchTileSpec {
-            rect: sample, radii: Radii::uniform(sample.width.min(sample.height) * 0.5), ..*spec
+            rect: sample, radii: Radii::capsule(sample), ..*spec
         });
         let highlighted = (spec.selected && spec.selected_outline)
             || spec.state.contains(Interaction::HOVER)
@@ -1684,7 +1683,7 @@ pub fn paint_waveform_chart<T, O>(
             .fill(c.text.with_alpha(0.08)).finish();
     }
     if let Some(tex) = texture_id {
-        ctx.with_clip(inner, Radii::uniform((m.radius.sm - 1.0).max(0.0)), |ctx| {
+        ctx.with_clip(inner, Radii::uniform(m.radius.sm).inset(1.0), |ctx| {
             ctx.declare(inner).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
         });
     }

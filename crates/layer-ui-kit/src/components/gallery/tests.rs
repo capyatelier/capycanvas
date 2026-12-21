@@ -1403,7 +1403,6 @@ fn every_gallery_tile_and_the_open_flight_share_the_panel_corner() {
         let tokens = theme.gallery_tokens();
         let corner = theme.metrics.radius.surface;
         assert_eq!(tokens.card_radius, corner);
-        assert_eq!(tokens.corner_shape, theme.metrics.radius.corner_shape);
         assert_eq!(theme.metrics.motion.shared_element().corner_radius, corner, "the open flight starts on the tile's corner");
         for bar in [Bar::desktop(1440.0, ROOT), Bar::phone(390.0, ROOT)] {
             let (mounted, assembly) = Bar { grid: Grid::Tiles, ..bar.clone_shape() }.mount_scene(&theme);
@@ -1439,7 +1438,7 @@ fn every_gallery_tile_and_the_open_flight_share_the_panel_corner() {
                         Some((clip, clip_radii)) if same_rect(clip, preview) && *radii == ctk_scene::Radii::uniform(0.0) => clip_radii,
                         _ => *radii,
                     };
-                    assert_eq!((shown, *shape), (ctk_scene::Radii::uniform(corner), tokens.corner_shape), "tile {index} corners: {cmd:?}");
+                    assert_eq!((shown, *shape), (ctk_scene::Radii::uniform(corner), ctk_scene::ShapeKind::Squircle), "tile {index} corners: {cmd:?}");
                     drawn += 1;
                 }
                 assert!(drawn > 0, "tile {index} is drawn");
@@ -1518,7 +1517,7 @@ fn capy_and_new_are_matching_flat_squircles_inset_alike_from_the_bar_ends() {
                     });
                     assert_eq!(
                         shaded,
-                        Some((theme.metrics.radius.corner_shape, ctk_scene::Radii::uniform(theme.metrics.radius.control))),
+                        Some((ctk_scene::ShapeKind::Squircle, ctk_scene::Radii::uniform(theme.metrics.radius.control))),
                         "phone={} dark={}: hovering {part:?} shades a squircle",
                         bar.phone,
                         theme.palette.dark

@@ -194,9 +194,6 @@ impl PresentedDrawer {
     pub fn source(&self) -> Option<layer_ui::DrawerSource> {
         self.geometry.connection.filter(|_| !self.closing).map(|_| layer_ui::DrawerSource { anchor: self.placement.anchor, direction: self.placement.direction })
     }
-    pub(crate) fn radii(&self) -> ctk_scene::Radii {
-        self.geometry.radii
-    }
 }
 
 pub(crate) fn presented_drawers(state: &HostState, next: Option<&UiSnapshot>, layout: Option<&layer_ui::DockLayout>,
@@ -333,7 +330,7 @@ impl MountedDockSurface {
                         paint_drawer_columns(out, &panel_theme, bodies, |out, panel, body| {
                             self.panel_output.inventory_panel(f.want_inventory && !animating, panel, body);
                             out.with_surface_motion(animating, |out| {
-                                paint_mounted_panel(s, f, &panel_theme, out, PanelSlot::Drawer(id), panel, body,
+                                paint_mounted_panel(s, f, &panel_theme, out, PanelSlot::Drawer(id), panel, (body, radii),
                                     drawer_parent, snapshot, None, None, &mut self.panel_output);
                             });
                         });
@@ -408,9 +405,7 @@ impl MountedDockSurface {
                     let body_hit = crate::workspace::reg(&mut table, mount, WorkspacePart::DrawerBody {
                         id: DrawerId::Phone, transform_id: presented.transform,
                     });
-                    let body_region = out.hit_unconditional_shaped(
-                        local.open_rect, ctk_scene::ShapeKind::Squircle, local.outer_radii, CursorIcon::Default, body_hit,
-                    );
+                    let body_region = local.hit_body(out, body_hit);
                     out.stamp_owner(ComponentKey::Workspace);
                     out.with_hit_parent(Some(body_region), |out| {
                         if drawer.is_picker() {
@@ -463,7 +458,7 @@ impl MountedDockSurface {
                             };
                             let paint_body = |out: &mut CapyPaintCtx<'_>, panel_output: &mut crate::panel_ctx::PanelRenderOutput, panel: Panel, body: ctk_scene::Rect| {
                                 panel_output.inventory_panel(f.want_inventory && !presented.retiring, panel, body);
-                                paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, body, TOOL_DRAWER_NODE_ID, snapshot, None, None, panel_output);
+                                paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, (body, ctk_scene::Radii::ZERO), TOOL_DRAWER_NODE_ID, snapshot, None, None, panel_output);
                             };
                             let paint_drawer_bodies = |out: &mut CapyPaintCtx<'_>, table: &mut ctk::PartTable<WorkspacePart>, panel_output: &mut crate::panel_ctx::PanelRenderOutput| {
                                 if clip_to_visible && bodies.columns.len() == 2 {
@@ -1183,6 +1178,41 @@ mod tests {
             }).expect("hovered disclosure fill quad");
             assert_eq!(fill_radii, expected_radii, "{style:?}: disclosure fill radii");
         }
+
+        let phone_vp = [390.0_f32, 844.0_f32];
+        let mut session = UiSession::blank_localized(StubRenderer, [390, 844], Platform::Android, Localizer::shared(UiLanguage::English)).unwrap();
+        let mut layout = WorkspacePreset::Illustrator.layout(Platform::Android);
+        layout.phone_grid = Some(WorkspacePreset::Illustrator.phone_grid_from(1));
+        let _ = session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+        let _ = session.finish_workspace_startup();
+        session.set_host_attention(true);
+        session.set_viewport(phone_vp, [390, 844]).unwrap();
+        let layers_tile = snap(&mut session, None, 1).phone_bar.as_deref().unwrap().tiles.iter()
+            .find(|t| t.kind == layer_ui::PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Layers })).unwrap().id;
+        session.dispatch(UiAction::Phone { action: layer_ui::PhoneAction::ActivateTile { id: layers_tile } }).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Android);
+        host.update_snapshot(snap(&mut session, None, 2), 0);
+        let _ = host.build_scene(phone_vp, 1.0, Some(true), 0);
+        let _ = host.build_scene(phone_vp, 1.0, Some(true), 500_000_000);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+        let disclosure_rect = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+            (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(_), Panel::Layers))
+                && matches!(host.latest_layout().parts.panel(*hit)?.1, PanelPart::Action { action: UiAction::Customize { action: CustomizationAction::ToggleLayerDrawerProperties }, .. }))
+            .then_some(*r)
+        }).expect("phone layers sheet disclosure hit");
+        let press = [disclosure_rect.x + disclosure_rect.width * 0.5, disclosure_rect.y + disclosure_rect.height * 0.5];
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(
+            ctk::PointerSource::Touch { id: 1 }, ctk::PointerPhase::Down, press, phone_vp, 520_000_000,
+        ));
+        let built = host.build_scene(phone_vp, 1.0, Some(true), 540_000_000);
+        let (fill_radii, clip_id) = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::QuadSdf { radii, fill, clip: Some(clip), .. } if fill[3] > 0.0 && cmd.world_bounds(&built.scene.transforms) == disclosure_rect => Some((*radii, *clip)),
+            _ => None,
+        }).expect("pressed phone disclosure fill quad inside sheet clip");
+        let clip_radii = built.scene.clips.get(clip_id).expect("sheet clip").radii;
+        assert!(clip_radii.0[2] > 0.0 && clip_radii.0[3] > 0.0, "phone sheet clip must round bottom corners: {clip_radii:?}");
+        assert_eq!(fill_radii, ctk_scene::Radii::ZERO, "phone disclosure fill must keep zero bottom radii inside sheet clip");
     }
 
     #[test]

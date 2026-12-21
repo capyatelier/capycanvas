@@ -279,7 +279,6 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
     if drop_target {
         ctx.declare(row)
             .radius(m.radius.control)
-            .shape(m.radius.corner_shape)
             .border(tokens.card_selected_border)
             .finish();
     }

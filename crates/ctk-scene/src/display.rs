@@ -1202,6 +1202,7 @@ pub struct PopupOutline {
 
 impl PopupOutline {
     pub fn bounds(self) -> Rect { self.pointer.map_or(self.rect, |p| self.rect.union(p.bounds())) }
+    pub const fn radii(self) -> Radii { Radii::uniform(self.radius) }
 
     pub const fn rectangular(rect: Rect) -> Self {
         Self { rect, radius: 0., shape: ShapeKind::Squircle, pointer: None }

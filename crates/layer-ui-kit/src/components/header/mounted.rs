@@ -149,7 +149,7 @@ pub(super) fn paint_caption_backing<T, O>(
         if glass_discs(theme, chrome) {
             for &(button, rect) in buttons {
                 let disc = window_control_disc(theme, button, rect);
-                glass_surface(out, theme, CapySurface::HeaderBar, disc, Radii::uniform(disc.width * 0.5), disc_shape(theme), GlassMode::CanvasBlur);
+                glass_surface(out, theme, CapySurface::HeaderBar, disc, Radii::capsule(disc), disc_shape(theme), GlassMode::CanvasBlur);
             }
         }
         return;
@@ -176,7 +176,7 @@ pub(super) fn paint_caption_controls<T, O>(
             if button == WindowControlButton::Maximize { out.mark_window_part(rect, ctk_scene::WindowPart::Maximize); }
             if discs {
                 let disc = window_control_disc(theme, button, rect);
-                header_hover_glass(out, theme, disc, Radii::uniform(disc.width * 0.5), disc_shape(theme), state, Some(theme.metrics.motion.control_state()));
+                header_hover_glass(out, theme, disc, Radii::capsule(disc), disc_shape(theme), state, Some(theme.metrics.motion.control_state()));
             }
             controls.paint_button(out, theme, button, rect, state);
             union_non_empty(bounds, rect)
@@ -301,7 +301,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         paint_zen_button(out, theme, r, content.zen_icon, size.capy_icon() as f32, st, content_opacity);
         if editing { return; }
         let shape = theme.button_style(CapyButton::Header, out.tone, st).shape;
-        out.shaped_hit(r, shape, Radii::uniform(r.width.min(r.height) * 0.5), ctk_scene::CursorIcon::Default, hit);
+        out.shaped_hit(r, shape, Radii::capsule(r), ctk_scene::CursorIcon::Default, hit);
         ctk::paint::MountedFocus::Button.register(out, controls.owner, hit, ZEN_NODE_ID);
         push_a11y(out, ch, ZEN_NODE_ID, || toggle_button("zen-capy", loc.text(MessageId::COMMAND_ZEN_MODE).as_ref(), r, content.zen_mode, true));
     };

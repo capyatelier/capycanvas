@@ -1388,7 +1388,7 @@ impl<T, O> Element<'_, '_, T, O> {
     pub fn shape(mut self, shape: ShapeKind) -> Self { self.shape = shape; self }
     pub fn circle(mut self) -> Self {
         self.shape = ShapeKind::Circle;
-        self.radii = Radii::uniform(self.rect.width.min(self.rect.height) * 0.5);
+        self.radii = Radii::capsule(self.rect);
         self
     }
     pub fn pill(self) -> Self { self.circle() }

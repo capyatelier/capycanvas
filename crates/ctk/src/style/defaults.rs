@@ -136,7 +136,7 @@ impl ButtonCatalog for DefaultTheme {
         }
         ButtonStyle {
             fill, border, focus_ring: self.focus_ring(state),
-            radius: t.radius.control, shape: t.radius.corner_shape,
+            radius: t.radius.control, shape: ShapeKind::Squircle,
             text_color, icon_color: text_color, text: t.typography.label,
             icon_size: t.icon.md, pad_x: t.spacing.lg, gap: t.spacing.md,
             transition: self.control_transition(),
@@ -192,7 +192,7 @@ impl ToggleCatalog for DefaultTheme {
     fn toggle_style(&self, _: Self::Class, _: SurfaceTone, state: Interaction) -> ToggleStyle {
         let c = &self.tokens.color;
         ToggleStyle {
-            shape: self.tokens.radius.corner_shape, track_fill: self.toggle_fill(state), track_border: self.press_border(state),
+            shape: ShapeKind::Squircle, track_fill: self.toggle_fill(state), track_border: self.press_border(state),
             knob_fill: if state.is_disabled() { c.secondary_text } else { c.accent_fg },
             knob_diameter: 16.0, knob_shadow: BoxShadow::NONE, width: 40.0, height: 20.0,
             focus_ring: self.focus_ring(state), transition: self.control_transition(),
@@ -375,7 +375,7 @@ impl MenuCatalog for DefaultTheme {
                 radius: t.radius.control + 4.0,
                 contrast: None,
             },
-            surface_shape: t.radius.corner_shape, surface_glass: None,
+            surface_shape: ShapeKind::Squircle, surface_glass: None,
             pad_x: 6.0, pad_y: 6.0, row_height: 28.0,
             separator_height: 9.0, separator_color: c.border,
             anchor_align: crate::PlacementAlign::Start, anchor_gap: 0.0, has_pointer: false, background_clip: ctk_scene::BackgroundClip::BorderBox,
@@ -456,7 +456,7 @@ impl ReorderCatalog for DefaultTheme {
         let c = &self.tokens.color;
         ReorderStyle {
             ghost_fill: c.surface.with_alpha(1.0), ghost_shadow: self.tokens.shadow(true), ghost_border: 2.0, corner_fit: 1.0,
-            shape: self.tokens.radius.corner_shape,
+            shape: ShapeKind::Squircle,
             accent: c.accent, remove: c.destructive,
             indicator: c.accent.with_alpha(0.95), indicator_fill: c.accent.with_alpha(0.25), indicator_border: 2.0, indicator_radius: 6.0,
         }

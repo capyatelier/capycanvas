@@ -870,7 +870,6 @@ pub(crate) fn paint_pill<T, O>(
 ) {
     let radius = tokens.pill_radius.min(rect.height * 0.5);
     ctx.declare(rect)
-        .shape(tokens.corner_shape)
         .radii(Radii::uniform(radius))
         .fill(fill)
         .finish();
@@ -907,7 +906,7 @@ fn paint_drag_ghost<O: Copy + Eq + std::hash::Hash>(
     let shadow = ctk::ReorderCatalog::reorder_style(theme, ctx.tone).ghost_shadow;
     let overlay = ctx.begin_overlay();
     ctx.with_opacity(gm::DRAG_GHOST_OPACITY, |ctx| {
-        ctx.declare(rect).shape(tokens.corner_shape).radii(radii).fill(tokens.preview_paper).shadow(shadow).finish();
+        ctx.declare(rect).radii(radii).fill(tokens.preview_paper).shadow(shadow).finish();
         if let Some(texture) = texture {
             ctx.with_clip(rect, radii, |ctx| {
                 ctx.declare(rect).image(texture, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::WHITE).finish();
@@ -1181,7 +1180,7 @@ fn paint_transition_draws<T, O>(ctx: &mut PaintCtx<'_, T, O>, draws: &[Option<Tr
 
 pub fn paint_transition_hero<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
+    _theme: &CapyTheme,
     rect: Rect,
     radius: f32,
     images: TransitionHeroImages,
@@ -1198,10 +1197,8 @@ pub fn paint_transition_hero<T, O>(
         }
         return;
     }
-    let tokens = theme.gallery_tokens();
     if let Some(backing) = backing {
         ctx.declare(rect)
-            .shape(tokens.corner_shape)
             .radii(radii)
             .fill(backing)
             .finish();
