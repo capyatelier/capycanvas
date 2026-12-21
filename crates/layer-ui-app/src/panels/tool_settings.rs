@@ -4573,7 +4573,7 @@ mod tests {
                 assert!(!host.has_active_transitions(), "{context} {device}: the bar comes to rest");
                 assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomLeft, "{context} {device}: the slot is saved");
                 assert_eq!(snap.bar_view(layer_ui::CanvasBarSlot::Settings).map(|b| b.context), Some(bar_context), "{context} {device}: the bar keeps its context");
-                let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_area(&s.layout(vp)));
+                let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_slot_area(&s.layout(vp)));
                 let inside = [(area.x, area.max_x() - slot.width), (area.y, area.max_y() - slot.height)];
                 for (at, ms) in [(early, 16.0), (after_ack, 32.0)] {
                     for (axis, (at, slot)) in [(at.x, slot.x), (at.y, slot.y)].into_iter().enumerate() {
@@ -4932,7 +4932,7 @@ mod tests {
                 assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]), slot, "{context} {mode}: settles in nearest slot");
                 assert!(!host.has_active_transitions(), "{context} {mode}: comes to rest");
                 assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomLeft, "{context} {mode}: slot saved");
-                let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_area(&s.layout(vp)));
+                let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_slot_area(&s.layout(vp)));
                 let inside = [(area.x, area.max_x() - slot.width), (area.y, area.max_y() - slot.height)];
                 for (at, ms) in [(early, 16.0f32), (after_ack, 32.0)] {
                     for (axis, (at, slot)) in [(at.x, slot.x), (at.y, slot.y)].into_iter().enumerate() {
@@ -5206,7 +5206,7 @@ mod tests {
                 assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]), slot, "{context} {device}: settles in nearest slot");
                 assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_none(), "{context} {device}: release after ... drag does not open menu");
                 assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomLeft);
-                let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_area(&s.layout(vp)));
+                let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_slot_area(&s.layout(vp)));
                 let inside = [(area.x, area.max_x() - slot.width), (area.y, area.max_y() - slot.height)];
                 for (at, ms) in [(early, 16.0f32), (after_ack, 32.0)] {
                     for (axis, (at, slot)) in [(at.x, slot.x), (at.y, slot.y)].into_iter().enumerate() {

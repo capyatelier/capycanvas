@@ -290,9 +290,7 @@ impl DockLayout {
                     }
                     b.height = height;
                 }
-                if matches!(edge, Edge::Top | Edge::Bottom) {
-                    placed.push(b);
-                }
+                placed.push(b);
                 result
                     .groups
                     .push(tabs_placement(toolbar.node, b, axis, self, toolbar.style));

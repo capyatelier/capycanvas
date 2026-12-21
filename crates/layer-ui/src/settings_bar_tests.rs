@@ -3183,6 +3183,150 @@ fn corner_settings_bar_reaches_edge_beside_centered_compact_toolbar_without_osci
     assert_eq!(phone_corner.bounds, phone_center.bounds, "phone keeps bottom center");
 }
 
+fn sketch_with_brush_controls(at: Option<(crate::Edge, crate::EdgeAlignment)>, canvas_info: bool) -> UiSession<Recorder> {
+    let vp = [1400., 900.];
+    let mut s = sketch_session();
+    let mut ws = s.state.workspace.clone();
+    ws.layout.canvas_info.visible = canvas_info;
+    let brush_controls = ws.layout.panels.iter()
+        .find(|p| p.tiles().iter().any(|t| t.control == ToolbarControl::BrushSizeSlider))
+        .expect("Sketch brush controls").id;
+    match at {
+        Some((edge, alignment)) => ws.layout.move_panel(vp, brush_controls, DockTarget::CompactEdge { edge, alignment }).unwrap(),
+        None => ws.layout.delete_toolbar(brush_controls).unwrap(),
+    }
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+    s.mutate_runtime_layout(|rt| rt.header_presentation.height = 56.);
+    s
+}
+
+#[test]
+fn corner_settings_bar_reaches_the_canvas_corner_on_every_edge_unless_something_sits_in_it() {
+    use crate::{Edge, EdgeAlignment as A, SettingsBarPosition as P};
+    let vp = [1400., 900.];
+    let (spacing, margin) = (crate::WORKSPACE_SPACING, CANVAS_BAR_MARGIN);
+    let canvas = Bounds { x: spacing, y: 56., width: vp[0] - 2. * spacing, height: vp[1] - 56. - spacing };
+    let corners = [P::TopLeft, P::TopRight, P::BottomLeft, P::BottomRight];
+    for (label, at, canvas_info, blocked) in [
+        ("Sketch brush controls mid left edge", Some((Edge::Left, A::Center)), false, &[][..]),
+        ("no toolbars", None, false, &[]),
+        ("mid right edge", Some((Edge::Right, A::Center)), false, &[]),
+        ("mid top edge", Some((Edge::Top, A::Center)), false, &[]),
+        ("mid bottom edge", Some((Edge::Bottom, A::Center)), false, &[]),
+        ("top of left edge", Some((Edge::Left, A::Start)), false, &[P::TopLeft]),
+        ("bottom of left edge", Some((Edge::Left, A::End)), false, &[P::BottomLeft]),
+        ("top of right edge", Some((Edge::Right, A::Start)), false, &[P::TopRight]),
+        ("bottom of right edge", Some((Edge::Right, A::End)), false, &[P::BottomRight]),
+        ("left of bottom edge", Some((Edge::Bottom, A::Start)), false, &[P::BottomLeft]),
+        ("right of top edge", Some((Edge::Top, A::End)), false, &[P::TopRight]),
+        ("Sketch with canvas info", Some((Edge::Left, A::Center)), true, &[]),
+    ] {
+        let s = sketch_with_brush_controls(at, canvas_info);
+        let resolved = s.layout(vp);
+        assert_eq!(resolved.status.height > 0., canvas_info, "{label}: canvas info strip");
+        let bar = s.state.settings_bar.clone().expect("brush settings bar");
+        let measure = CanvasBarMeasure {
+            context: bar.context, label: 0., items: vec![40.; bar.items.len()], completion: vec![36.; bar.completion.len()],
+            more: 36., height: 36., gap: 6., padding: 6.,
+        };
+        let work = resolved.work_area;
+        let bar_floor = settings_bar_area(&resolved);
+        let floor = if canvas_info { resolved.status.y } else { canvas.y + canvas.height };
+        for position in corners {
+            let (placed, fit) = place_settings_bar_at(&bar, &measure, &resolved, position);
+            let [width, height] = fit.size;
+            let b = placed.bounds;
+            let left = position.horizontal() == 0;
+            let expected = if blocked.contains(&position) {
+                [
+                    if left { work.x + margin } else { work.x + work.width - margin - width },
+                    if position.is_top() { work.y + margin } else { bar_floor.y + bar_floor.height - margin - height },
+                ]
+            } else {
+                [
+                    if left { canvas.x + margin } else { canvas.x + canvas.width - margin - width },
+                    if position.is_top() { canvas.y + margin } else { floor - margin - height },
+                ]
+            };
+            assert!((b.x - expected[0]).abs() < 0.01 && (b.y - expected[1]).abs() < 0.01 && b.width == width,
+                "{label} {position:?}: bar {b:?}, expected at {expected:?}");
+            for o in resolved.groups.iter().map(|g| g.bounds).chain(canvas_info.then_some(resolved.status)) {
+                let near = Bounds { x: o.x - margin + 0.01, y: o.y - margin + 0.01, width: o.width + 2. * margin - 0.02, height: o.height + 2. * margin - 0.02 };
+                assert!(b.intersection(near).is_none(), "{label} {position:?}: bar {b:?} within the margin of {o:?}");
+            }
+            assert!(settings_bar_slot_area(&resolved).intersection(b) == Some(b), "{label} {position:?}: slot area holds {b:?}");
+            let center = [b.x + b.width * 0.5, b.y + b.height * 0.5];
+            assert_eq!(nearest_settings_bar_position(&bar, &measure, &resolved, center), (position, b), "{label}: dropping on the slot");
+            assert_eq!(place_settings_bar_at(&bar, &measure, &resolved, position), (placed, fit), "{label} {position:?}: placing again");
+        }
+        for position in [P::TopCenter, P::BottomCenter] {
+            let b = place_settings_bar_at(&bar, &measure, &resolved, position).0.bounds;
+            assert!((b.x + b.width * 0.5 - (work.x + work.width * 0.5)).abs() <= 0.5, "{label} {position:?}: centred on the canvas {b:?}");
+        }
+    }
+}
+
+#[test]
+fn widest_sketch_bar_in_a_narrow_window_stays_off_the_canvas_info_strip_in_bottom_corners() {
+    use crate::{Edge, EdgeAlignment as A, SettingsBarPosition as P};
+    let vp = [820., 1180.];
+    for at in [Some((Edge::Left, A::Center)), Some((Edge::Bottom, A::Center)), Some((Edge::Bottom, A::Start))] {
+        let mut s = sketch_with_brush_controls(at, true);
+        s.set_viewport(vp, [820, 1180]).unwrap();
+        s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "curves".into() } }).unwrap();
+        let bar = s.state.settings_bar.clone().expect("Curves bar");
+        assert!(bar.items.iter().any(|i| i.setting.as_ref().is_some_and(|s| s.row == crate::CanvasBarRow::Upper)), "Curves uses the two-row bar");
+        let measure = CanvasBarMeasure {
+            context: bar.context, label: 0., items: vec![2000.; bar.items.len()], completion: vec![36.; bar.completion.len()],
+            more: 36., height: 36., gap: 6., padding: 6.,
+        };
+        let resolved = s.layout(vp);
+        let status = resolved.status;
+        assert!(status.height > 0. && status.y + status.height <= resolved.work_area.y + resolved.work_area.height, "{at:?}: header presented, strip inside the canvas");
+        for position in [P::BottomLeft, P::BottomRight] {
+            let (placed, fit) = place_settings_bar_at(&bar, &measure, &resolved, position);
+            let b = placed.bounds;
+            assert!(fit.size[0] >= resolved.work_area.width - 2. * CANVAS_BAR_MARGIN - 1., "{at:?} {position:?}: the widest bar {fit:?}");
+            assert!(b.intersection(status).is_none() || b.y >= status.y + status.height,
+                "{at:?} {position:?}: bar {b:?} overlaps the canvas info strip {status:?}");
+            if at == Some((Edge::Left, A::Center)) && position == P::BottomLeft {
+                assert_eq!(b.x, crate::WORKSPACE_SPACING + CANVAS_BAR_MARGIN, "{position:?}: past the brush controls to the window edge");
+            }
+        }
+    }
+}
+
+#[test]
+fn sketch_corner_settings_bar_settles_once_and_survives_refreshes_and_resizes() {
+    use crate::SettingsBarPosition as P;
+    let vp = [1400., 900.];
+    let mut s = sketch_with_brush_controls(Some((crate::Edge::Left, crate::EdgeAlignment::Center)), false);
+    for position in P::ALL {
+        s.dispatch(UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position } }).unwrap();
+        let measure = admit_settings_bar(&mut s, 40.);
+        let shown = |s: &UiSession<Recorder>| (s.settings_bar_presentation().and_then(|p| p.layout).expect("placed bar"), s.settings_bar_fit().cloned());
+        let first = shown(&s);
+        let bar = s.state.settings_bar.clone().unwrap();
+        let (placed, fit) = place_settings_bar_at(&bar, &measure, &s.layout(vp), position);
+        assert_eq!(first, (placed, Some(fit)), "{position:?}: the session shows the shared placement");
+        if position.horizontal() == 0 {
+            assert_eq!(first.0.bounds.x, crate::WORKSPACE_SPACING + CANVAS_BAR_MARGIN, "{position:?}: past the brush controls to the window edge");
+        }
+        for round in 0..3 {
+            s.refresh_canvas_bar_presentation(None, true);
+            assert_eq!(s.dispatch(UiAction::MeasureCanvasBar { measure: measure.clone() }).unwrap().regions, 0, "{position:?} round {round}: re-measuring is a no-op");
+            s.frame(round + 2, round + 2).unwrap();
+            assert_eq!(shown(&s), first, "{position:?} round {round}: refresh keeps the bar still");
+        }
+        s.set_viewport([1000., 700.], [1000, 700]).unwrap();
+        s.frame(9, 9).unwrap();
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        s.frame(10, 10).unwrap();
+        admit_settings_bar(&mut s, 40.);
+        assert_eq!(shown(&s), first, "{position:?}: a resize round trip returns to the same place");
+    }
+}
+
 
 #[test]
 fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
