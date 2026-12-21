@@ -1203,6 +1203,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.layer_interaction.tool.navigation().is_some()
             || self.interaction.facts.popup_open
             || self.state.settings_open
+            || self.state.customization.header_editing
             || self.touch.is_active() && !self.interaction.pointer.is_some_and(|p| self.finger.owns(p.id))
         {
             return false;
@@ -1614,6 +1615,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     })?);
                     reply.handled = true;
                 }
+                reply.handled |= matches!(event, ChromeEvent::Contact { canvas: Some(_), .. }) && self.state.customization.header_editing;
                 if let ChromeEvent::Contact { canvas: Some(_), .. } = event {
                     if !reply.handled {
                         self.interaction.keep_chrome_until_contact = false;

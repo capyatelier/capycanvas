@@ -860,7 +860,7 @@ impl WorkspaceHost {
     }
     fn sync_canvas_cursor(&mut self) -> bool {
         let switch = &self.state.screen_switch;
-        let canvas_live = !switch.has_layout_motion() && switch.target() == ctk::ScreenTarget::Primary && !self.popup_open();
+        let canvas_live = !switch.has_layout_motion() && switch.target() == ctk::ScreenTarget::Primary && !self.popup_open() && !self.editing_title_bar();
         let cursor = if canvas_live { self.state.canvas_cursor } else { CursorIcon::Default };
         self.state.set_canvas_cursor_hint(cursor)
     }
@@ -1895,6 +1895,12 @@ impl WorkspaceHost {
         {
             return Some(out);
         }
+        if self.editing_title_bar() {
+            return Some(UiEventOutcome {
+                ops: vec![AppOutputOp::Action(SessionCommand::Ui(layer_ui::HeaderAction::Cancel.action()))],
+                consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+            });
+        }
         let opener = self.state.panels.transient_opener(self.state.snapshot.as_deref())
             .or_else(|| self.state.workspace.zoom.is_open().then_some(a11y::CANVAS_VIEW_INFO_NODE_ID));
         let dismissed = self.dismiss_transient(None);
@@ -2456,6 +2462,9 @@ impl WorkspaceHost {
         }
     }
 
+    fn editing_title_bar(&self) -> bool {
+        self.state.snapshot.as_deref().is_some_and(|s| s.customization.header_editing)
+    }
     pub(crate) fn popup_open(&self) -> bool {
         self.state.popups.top_menu().is_some() || self.state.workspace.zoom.is_open()
             || self.state.panels.transient_opener(self.state.snapshot.as_deref()).is_some()

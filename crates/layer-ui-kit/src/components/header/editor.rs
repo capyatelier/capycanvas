@@ -88,8 +88,6 @@ impl HeaderEditorLayout {
             chips: sources.into_iter().zip(rects).collect(), sizes, canvas_info, cancel, done,
         }
     }
-
-    pub fn height(&self) -> f32 { self.rect.height + EDITOR_INSET * 2.0 }
 }
 
 pub(super) fn paint_chip<T, O>(out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, source: HeaderDragSource, rect: Rect, loc: &Localizer, state: Interaction) {

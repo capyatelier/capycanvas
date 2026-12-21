@@ -41,8 +41,10 @@ secondary-click/long-press menu. The editor is a full-width horizontal strip
 below the bar, with no repeated heading or size label. Components sit on the
 left; size, Show footer and Cancel/Done stay together at the trailing edge.
 The strip uses one row when it fits and wraps at narrower widths, keeping
-every component and confirmation control reachable. There is no separate
-designer or opening shortcut.
+every component and confirmation control reachable. While it is open, the
+panels, toolbars, drawers and canvas bars are hidden and a press on the canvas
+paints nothing; Done or Cancel brings them back where they were. There is no
+separate designer or opening shortcut.
 
 - The palette offers **Add Tools…**, Capy, Main Menu, Menu Labels, Settings,
   Workspaces, Document Title, Clock, Battery and Space.
@@ -83,10 +85,11 @@ designer or opening shortcut.
   which opens the zoom menu and field.
   Its position is not customizable. Menu labels are added or removed as a
   component, with no separate Show Menu Bar toggle.
-- **Done** commits the preview; **Cancel** restores the arrangement and canvas
-  visibility from when editing began. Closing without Done does not save the
-  preview. There is no Reset Bar or editor undo/redo stack. A completed edit
-  is one ordinary workspace-history change, separate from drawing history.
+- **Done** commits the preview; **Cancel**, Escape and Back restore the
+  arrangement and canvas visibility from when editing began. Closing without
+  Done does not save the preview. There is no Reset Bar or editor undo/redo
+  stack. A completed edit is one ordinary workspace-history change, separate
+  from drawing history.
   Drag motion itself never mutates the session or saves intermediate layouts.
 
 Adjacent icon controls (tools, Main Menu, Settings, Full Screen and a region's

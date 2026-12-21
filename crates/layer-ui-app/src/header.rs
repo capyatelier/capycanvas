@@ -35,11 +35,6 @@ pub(crate) fn resolve_header_geometry_with_order(
         snap.workspace_switcher_options.is_some()).resolve(width, chrome, metrics, status, order)
 }
 
-pub(crate) fn header_editor_height(snap: &UiSnapshot, width: f32, metrics: &layer_ui_kit::CapyMetrics) -> f32 {
-    header_model(&snap.layout, &snap.settings, &snap.document.tabs, snap.customization.header_editing, false)
-        .editor_layout(width, metrics).map_or(0.0, |editor| editor.height())
-}
-
 pub(crate) fn resolve_header_geometry(snap: &UiSnapshot, width: f32) -> HeaderGeometry {
     let chrome = WindowChromeState::from_flags(false, snap.layout.fullscreen, TiledEdges::default(), WindowCapabilities::default());
     resolve_header_geometry_with_order(snap, width, chrome, &layer_ui_kit::CAPY_METRICS, None, ctk::WindowControlOrder::default())
@@ -609,8 +604,6 @@ mod tests {
         let mut snap = Arc::new(snapshot_of(&mut session));
         host.update_snapshot(Arc::clone(&snap), 0);
         let built = host.build_scene(vp, 1.0, Some(true), 1_000);
-        assert!(built.actions.iter().any(|a| matches!(a, UiAction::MeasureHeader { height, .. } if *height > snap.layout.workspace.layout.header_presentation.height)),
-            "the workspace starts below the component bank");
         for action in built.actions {
             let change = session.dispatch(action).unwrap();
             snap = Arc::new(snap.publish_session(&mut session, change, 1));

@@ -1462,6 +1462,30 @@ fn escape_leaves_selection_layers_and_masks_after_cancelling_a_gesture() {
     assert!(!matches!(s.engine.document().working.target, Some(layer_core::authored::SourceTarget::Coverage(_))), "Escape returns to the layer content");
 }
 
+#[test]
+fn canvas_contacts_paint_nothing_and_draw_no_tool_cursor_while_the_title_bar_editor_is_open() {
+    let mut s = session(Platform::Gtk);
+    let contact = |s: &mut UiSession<Recorder>, kind: PointerKind| s.input(UiInput::Chrome {
+        event: ChromeEvent::Contact { position: [700., 500.], canvas: Some(kind) },
+        facts: ChromeFacts::default(),
+        viewport: [1400., 900.],
+    }).unwrap().handled;
+    let tool_cursor = |s: &mut UiSession<Recorder>| { s.cursor_input(Some(event(s, 1, PenPhase::Hover, 0.))); s.canvas_cursor().is_some() };
+    for close in [HeaderAction::Edit { editing: false }, HeaderAction::Cancel] {
+        assert!(!contact(&mut s, PointerKind::Pen), "the canvas takes the pen");
+        assert!(tool_cursor(&mut s), "the canvas draws the tool cursor");
+        s.dispatch(HeaderAction::Edit { editing: true }.action()).unwrap();
+        for kind in [PointerKind::Pen, PointerKind::Touch, PointerKind::Mouse] {
+            assert!(contact(&mut s, kind), "the title-bar editor consumes a {kind:?} press on the canvas");
+        }
+        assert!(!tool_cursor(&mut s), "and the canvas draws no tool cursor");
+        assert!(s.state.customization.header_editing, "and stays open");
+        s.dispatch(close.action()).unwrap();
+    }
+    assert!(!contact(&mut s, PointerKind::Pen), "the canvas takes the pen after Done and Cancel");
+    assert!(tool_cursor(&mut s), "and draws the tool cursor again");
+}
+
 fn escape(s: &mut UiSession<Recorder>) -> InputReply {
     let reply = key(s, "Escape", true, false, false);
     key(s, "Escape", false, false, false);

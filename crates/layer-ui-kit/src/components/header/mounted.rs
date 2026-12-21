@@ -489,7 +489,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             for y in [zone.y, zone.max_y() - 1.0] { out.declare(Rect::new(zone.x, y, zone.width, 1.0)).fill(color).finish(); }
         }
     }
-    if let Some(editor) = model.editor_layout_with_top(f.viewport[0], header_top_inset(f.chrome), m) {
+    if let Some(editor) = model.editor_layout(f.viewport[0], header_top_inset(f.chrome), m) {
         let capacity = model.header.entries().count() < 128;
         let paint = super::editor::HeaderEditorPaint { layout: &editor, size, canvas_info: content.canvas_info, capacity };
         union_bounds = union_bounds.union(super::editor::paint_header_editor(out, controls, theme, &paint, loc, ch));

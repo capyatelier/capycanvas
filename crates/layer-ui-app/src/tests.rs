@@ -17797,6 +17797,89 @@ fn brush_library_opens_under_selection_tool_and_page_stack_round_trip() {
 }
 
 #[test]
+fn the_title_bar_editor_hides_every_other_chrome_element_until_it_closes() {
+    let vp = [1400.0, 800.0];
+    let mut session = test_session_for_viewport(Platform::Gtk, [1400, 800]);
+    let mut host = WorkspaceHost::new();
+    let mut snap = Arc::new(snapshot_of(&mut session));
+    let mut now = 1_000;
+    let mut settle = |session: &mut UiSession<DummyRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, action: Option<UiAction>| {
+        if let Some(action) = action {
+            let change = session.dispatch(action).unwrap();
+            *snap = Arc::new(snap.publish_session(session, change, now));
+        }
+        for _ in 0..8 {
+            now += 50_000_000;
+            host.update_snapshot(Arc::clone(snap), now);
+            let actions = host.build_scene(vp, 1.0, Some(true), now).actions;
+            if actions.is_empty() { break; }
+            for action in actions {
+                let change = session.dispatch(action).unwrap();
+                *snap = Arc::new(snap.publish_session(session, change, now));
+            }
+        }
+        let layout = host.latest_layout();
+        let mut chrome: Vec<_> = layout.hits.iter().filter(|(_, hit)| layout.parts.header(**hit).is_none())
+            .map(|(rect, _)| rect.to_array().map(f32::to_bits)).collect();
+        chrome.sort_unstable();
+        let chips = layout.hits.iter().filter(|(_, hit)| matches!(layout.parts.header(**hit), Some(crate::header::HeaderPart::EditorChip(_)))).count();
+        let _ = host.pointer_hover(Some([vp[0] * 0.5, vp[1] * 0.5]), now);
+        (chrome, chips, host.desired_cursor())
+    };
+    host.set_canvas_cursor_hint(ctk_scene::CursorIcon::Hidden);
+    let (before, _, cursor) = settle(&mut session, &mut host, &mut snap, None);
+    assert!(!before.is_empty(), "the Paint workspace shows its docked panels");
+    assert_eq!(cursor, ctk_scene::CursorIcon::Hidden, "the canvas draws its tool cursor");
+    let (editing, chips, cursor) = settle(&mut session, &mut host, &mut snap, Some(UiAction::Invoke { command: CommandId::CustomizeWorkspaceUi }));
+    assert!(chips > 0, "the title-bar editor is open");
+    assert!(editing.is_empty(), "only the title bar and its editor take input while editing, found {} other targets", editing.len());
+    assert_eq!(cursor, ctk_scene::CursorIcon::Default, "the canvas shows the default cursor while editing");
+    let (after, _, cursor) = settle(&mut session, &mut host, &mut snap, Some(layer_ui::HeaderAction::Edit { editing: false }.action()));
+    assert_eq!(after, before, "closing the editor restores every chrome element in place");
+    assert_eq!(cursor, ctk_scene::CursorIcon::Hidden, "and the tool cursor returns");
+}
+
+#[test]
+fn escape_and_back_close_the_title_bar_editor_exactly_like_cancel() {
+    use layer_ui::HeaderAction;
+    let vp = [1600.0, 1000.0];
+    let open_columns = |s: &UiSession<DummyRenderer>| s.state().workspace.layout.column_stacks.iter().filter_map(|c| c.open_column).collect::<Vec<_>>();
+    let close_editor = |close: &dyn Fn(&mut WorkspaceHost) -> crate::UiEventOutcome| {
+        let mut session = test_session_with_preset(Platform::Android, [1600, 1000], WorkspacePreset::Illustrator);
+        let snap = apply_host_measurements(&mut session, vp, 1., 1);
+        let columns = open_columns(&session);
+        assert!(!columns.is_empty(), "the Paint tablet layout opens its right column");
+        let size = layer_ui::HeaderSize::ALL.into_iter().find(|s| *s != session.state().workspace.layout.header.size).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::CustomizeWorkspaceUi }).unwrap();
+        session.dispatch(HeaderAction::SetSize { size }.action()).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Android);
+        host.update_snapshot(Arc::new(snap.publish_session(&mut session, UiChange { regions: !0, ..Default::default() }, 1)), 1);
+        host.build_scene(vp, 1., Some(true), 1);
+        let out = close(&mut host);
+        if !out.consumed {
+            for pressed in [true, false] {
+                session.input(layer_ui::UiInput::Key { key: "Escape".into(), latin: None, pressed, repeat: false,
+                    modifiers: Default::default(), editing: false, divider: None }).unwrap();
+            }
+        }
+        for action in out.into_ui_actions() { session.dispatch(action).unwrap(); }
+        (session, columns)
+    };
+    let (cancelled, columns) = close_editor(&|_| crate::UiEventOutcome {
+        ops: vec![AppOutputOp::Action(SessionCommand::Ui(HeaderAction::Cancel.action()))], consumed: true, ..Default::default()
+    });
+    assert!(!cancelled.state().customization.header_editing);
+    let escape = |host: &mut WorkspaceHost| host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }, 2);
+    let back = |host: &mut WorkspaceHost| host.handle_back_gesture(crate::host::BackGesture::Committed, 2);
+    for (name, (closed, _)) in [("Escape", close_editor(&escape)), ("Back", close_editor(&back))] {
+        assert!(!closed.state().customization.header_editing, "{name} closes the title-bar editor");
+        assert_eq!(open_columns(&closed), columns, "{name} leaves the dock columns open");
+        assert!(layer_ui::durable_layout(&closed.state().workspace.layout) == layer_ui::durable_layout(&cancelled.state().workspace.layout),
+            "{name} discards the draft exactly like Cancel");
+    }
+}
+
+#[test]
 fn header_add_menu_exposes_import_and_export_backup() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;

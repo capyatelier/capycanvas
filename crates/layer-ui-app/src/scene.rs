@@ -317,11 +317,13 @@ impl Component for CapyComponent {
             && !matches!(self, Self::Phone(phone) if phone.has_active_slide())
     }
     fn presence(&self, ctx: &CapyCtx<'_>) -> ctk::Presence {
-        let chrome = |shown: bool| if shown { ctx.frame().canvas_chrome } else { ctk::Presence::Hidden };
+        let presented = |shown: bool| if shown { ctx.frame().canvas_chrome } else { ctk::Presence::Hidden };
+        let editing_title_bar = ctx.frame().snapshot.is_some_and(|s| s.customization.header_editing);
+        let chrome = |shown: bool| presented(shown && !editing_title_bar);
         let live = |shown: bool| if shown { ctk::Presence::Live } else { ctk::Presence::Hidden };
         match self {
             Self::TransitionBackdrop => ctx.frame().transition_backdrop,
-            Self::Header(_) => chrome(!crate::phone::visible(ctx)),
+            Self::Header(_) => presented(!crate::phone::visible(ctx)),
             Self::Phone(_) => chrome(crate::phone::visible(ctx)),
             Self::PhoneSliders(_) => chrome(crate::phone::sliders_component_visible(ctx)),
             Self::PhoneNameBar(_) => chrome(crate::phone::name_bar_visible(ctx)),
@@ -345,7 +347,7 @@ impl Component for CapyComponent {
                     && !has_popover
                     && !retiring
                     && ctx.state().phone.settings_bar_hidden_by_name_bar(has_live, ctx.frame().now_ns, ctx.state().motion.reduced_motion());
-                let shown = (has_live || retiring || has_popover) && !ctx.frame().zen_hidden && !hidden_by_name;
+                let shown = (has_live || retiring || has_popover) && !ctx.frame().zen_hidden && !hidden_by_name && !editing_title_bar;
                 if !shown {
                     ctk::Presence::Hidden
                 } else if (ctx.frame().phone_settings_bar_opacity <= f32::EPSILON || retiring) && !has_popover {
@@ -1601,8 +1603,7 @@ pub(crate) fn build_scene_inner(
                 old.layout.workspace.layout.header_presentation == model.header_presentation
         });
         let already_reported = same_source && previous.header_geometry.as_ref().is_some_and(|last| Arc::ptr_eq(last, header));
-        let header_height = layer_ui_kit::components::header::header_measured_height(header, chrome)
-            + header::header_editor_height(snap, viewport[0], &theme.metrics);
+        let header_height = layer_ui_kit::components::header::header_measured_height(header, chrome);
         let menu = Some(header.menu_presentation(&model.header, theme.metrics.header_compact_menu_threshold));
         if !already_reported && (header_height != model.header_presentation.height
             || menu != model.header_presentation.menu

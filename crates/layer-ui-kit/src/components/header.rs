@@ -93,11 +93,7 @@ impl HeaderModel<'_> {
         geometry
     }
 
-    pub fn editor_layout(&self, viewport_width: f32, m: &CapyMetrics) -> Option<editor::HeaderEditorLayout> {
-        self.editor_layout_with_top(viewport_width, 0.0, m)
-    }
-
-    pub fn editor_layout_with_top(&self, viewport_width: f32, top_inset: f32, m: &CapyMetrics) -> Option<editor::HeaderEditorLayout> {
+    pub fn editor_layout(&self, viewport_width: f32, top_inset: f32, m: &CapyMetrics) -> Option<editor::HeaderEditorLayout> {
         let projected = self.header.projected_for_host(self.platform, self.gallery_available);
         self.editing.then(|| editor::HeaderEditorLayout::resolve(&projected, self.platform, self.loc, m, viewport_width, projected.size.height() + top_inset.max(0.0)))
     }

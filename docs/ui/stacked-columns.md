@@ -137,8 +137,9 @@ last measured row height while lazy rows are absent and replace it when a row
 reports a new height.
 
 There is no Expand button. Escape closes open columns once nothing else claims
-it: a canvas drag or stroke, a popup, a drawer or what the canvas bar edits. An
-outside canvas contact closes an auto-hide column: a mouse click stops there,
+it: a canvas drag or stroke, a popup, the title-bar editor, a drawer or what
+the canvas bar edits. An outside canvas contact closes an auto-hide column: a
+mouse click stops there,
 while a pen or finger goes on to the canvas. Auto-hide respects popups, nested
 drawers and active gestures. Open/close is transient;
 membership, preferences, widths and ordinary split ratios are saved. Completed
