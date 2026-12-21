@@ -261,6 +261,14 @@ test("old and new fingerprinted resources coexist, including before a new worker
   assert.equal(await w.request(old, {method: "POST"}), undefined);
 });
 
+test("a fingerprinted resource missing from every cache is fetched as the worker's own request, not the page's", async t => {
+  const w = workerFixture(t), wasm = "assets/pkg/app_bg.33333333333333333333.wasm";
+  w.state.network = async () => new Response("wasm bytes", {headers: {"Content-Type": "application/wasm"}});
+  const response = await w.request(wasm, {referrer: "https://example.test/draw/", integrity: "sha256-page"});
+  assert.equal(await response.text(), "wasm bytes");
+  assert.deepEqual(w.requests.map(({request, options}) => [request, options]), [[w.scope + wasm, undefined]]);
+});
+
 test("obsolete releases are collected only at a cold navigation, never a newer install or neighboring app", async t => {
   const w = workerFixture(t), old = w.prefix + "old", neighbor = "capycanvas:" + w.scope + "nested/:old", newer = w.prefix + "installing";
   for (const key of [old, neighbor, w.current, newer]) w.put(key, "index.html", key);

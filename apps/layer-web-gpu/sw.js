@@ -61,7 +61,7 @@ async function page(request) {
 
 const unavailable = () => new Response("App cache unavailable. Reopen online.", { status: 503 });
 
-async function asset(request, url) {
+async function asset(url) {
   // An older tab can fetch a worker, icon or filter long after a new release
   // activates. Exact hashed URLs let both releases coexist without mixing bytes.
   const current = await caches.match(url, { cacheName: CACHE });
@@ -73,7 +73,7 @@ async function asset(request, url) {
   }
   // Fresh HTML can arrive before its worker. Its new hashes must reach the
   // network; precaching, rather than runtime writes, publishes offline releases.
-  return fetch(request);
+  return fetch(url);
 }
 
 self.addEventListener("fetch", (event) => {
@@ -87,7 +87,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   if (url.href.startsWith(ASSETS) && /\.[0-9a-f]{20}\.[a-z0-9]+$/.test(url.pathname)) {
-    event.respondWith(asset(event.request, url.href));
+    event.respondWith(asset(url.href));
     return;
   }
   if (!urls.has(url.href)) return; // Never cache user data, APIs or neighboring apps.
