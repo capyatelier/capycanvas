@@ -209,7 +209,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             shape: along_stroke(0.),
             grain: tooth("cold_press", Height, 0.65, 0.4),
             mappings: Arc::from([flow(0.18, 1., 1.5), size(0.8, 1.1)]),
-            wet_mix: paint_load(0.06, 0.),
+            wet_mix: paint_load(0.87, 0.),
             ..Default::default()
         }),
         P::Scumble => in_own_frame(|| BrushSnapshot {
@@ -261,7 +261,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         P::Bright => in_own_frame(|| BrushSnapshot {
             aspect: 1.6,
             flow: 0.95,
-            ..bristles(BRIGHT_BRISTLES_TIP_ASSET, 80., paint_load(0.35, 0.015))
+            ..bristles(BRIGHT_BRISTLES_TIP_ASSET, 80., paint_load(0.87, 0.015))
         }),
         P::TexturedSmear => in_own_frame(|| BrushSnapshot {
             flow: 0.4,
@@ -291,7 +291,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             grain: tooth("cold_press", Height, 0.25, 0.2),
             ..bristles(GOUACHE_FLAT_NATURAL_TIP_ASSET, 90., paint_load(0.1, 0.02))
         }),
-        P::AcrylicRound => bristles(ROUND_BRISTLES_TIP_ASSET, 80., paint_load(0.35, 0.015)),
+        P::AcrylicRound => bristles(ROUND_BRISTLES_TIP_ASSET, 80., paint_load(0.65, 0.015)),
         P::Scrub => in_own_frame(|| BrushSnapshot {
             flow: 0.2,
             spacing: 0.05,
@@ -304,7 +304,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 speed(BrushTarget::Flow, 1., 0.78, [120., 600.]),
                 added(speed(BrushTarget::GrainDepth, 0., 0.1, [120., 600.])),
             ]),
-            ..bristles(SCUMBLE_RAG_TIP_ASSET, 100., paint_load(0.04, 0.008))
+            ..bristles(SCUMBLE_RAG_TIP_ASSET, 100., paint_load(0.5, 0.008))
         }),
         P::Spotter => in_own_frame(|| BrushSnapshot {
             flow: 0.6,
@@ -317,14 +317,14 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             shape: tufts(0.003, 0.015),
             path: BrushPath { spacing_jitter: 0.18, ..Default::default() },
             mappings: Arc::from([flow(0.12, 1., 1.4), size(0.8, 1.05)]),
-            ..bristles(LOADED_BRISTLES_NATURAL_TIP_ASSET, 100., paint_load(0.87, 0.003))
+            ..bristles(LOADED_BRISTLES_NATURAL_TIP_ASSET, 100., paint_load(0.8, 0.003))
         }),
-        P::HogFlat => in_own_frame(|| BrushSnapshot { flow: 1., ..bristles(HOG_BRISTLES_TIP_ASSET, 110., paint_load(0.3, 0.015)) }),
-        P::Mongoose => in_own_frame(|| BrushSnapshot { flow: 0.8, ..bristles(SOFT_FLAT_NATURAL_TIP_ASSET, 90., paint_load(0.6, 0.015)) }),
+        P::HogFlat => in_own_frame(|| BrushSnapshot { flow: 1., ..bristles(HOG_BRISTLES_TIP_ASSET, 110., paint_load(0.87, 0.015)) }),
+        P::Mongoose => in_own_frame(|| BrushSnapshot { flow: 0.8, ..bristles(SOFT_FLAT_NATURAL_TIP_ASSET, 90., paint_load(0.93, 0.015)) }),
         P::PaintingKnife => in_own_frame(|| BrushSnapshot {
             flow: 0.4,
             grain: tooth("cold_press", Height, 0.2, 0.),
-            ..bristles(KNIFE_EDGE_TIP_ASSET, 100., paint_load(0.4, 0.015))
+            ..bristles(KNIFE_EDGE_TIP_ASSET, 100., paint_load(0.7, 0.015))
         }),
         P::InkSplash => in_own_frame(|| BrushSnapshot {
             tip: images(&[
@@ -362,7 +362,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ..Default::default()
             },
             mappings: Arc::from([size(0.69, 1.), flow(0.59, 1., 0.7), pressure(BrushTarget::GrainDepth, 1., 0.72, 1.)]),
-            wet_mix: BrushWetMix { dilution: 0.56, wetness: 0.28, charge_depletion: 0.012, mix_space: ColorMixSpace::Paint, ..Default::default() },
+            wet_mix: BrushWetMix { dilution: 0.56, pull: 0.25, wetness: 0.28, charge_depletion: 0.012, mix_space: ColorMixSpace::Paint, ..Default::default() },
             ..Default::default()
         }),
         P::CoffeeGouacheWash => in_own_frame(|| {
@@ -391,7 +391,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 .map(|grain| BrushGrain { brightness: 0.27, scale: 1.15, ..grain }),
             rendering: BrushRendering { alpha_threshold: 0.72, ..Default::default() },
             mappings: Arc::from([size(0.54, 1.), flow(0.78, 1., 0.8)]),
-            wet_mix: paint_load(0.24, 0.001),
+            wet_mix: paint_load(0.65, 0.001),
             ..Default::default()
         }),
         P::DoubleLoadedAcrylicFlat => in_own_frame(|| BrushSnapshot {
@@ -468,7 +468,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             grain: surface("rough", GrainBlendMode::Compare, 0.035, 0.53, 0.18, 0.39),
             rendering: BrushRendering { accumulation: BrushAccumulation::Max, alpha_threshold: 0.36, ..Default::default() },
             mappings: Arc::from([size(0.38, 1.), flow(0.92, 1., 1.)]),
-            wet_mix: oil_load(0.32, 0.003, 0.94, 0.025),
+            wet_mix: oil_load(0.65, 0.003, 0.94, 0.025),
             ..Default::default()
         }),
         P::OilGlaze => in_own_frame(|| BrushSnapshot {
@@ -490,7 +490,7 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                     ..pressure(BrushTarget::Opacity, 0.12, 1., 1.)
                 },
             ]),
-            wet_mix: BrushWetMix { dilution: 0.11, ..oil_load(0.17, 0.007, 0.94, 0.04) },
+            wet_mix: BrushWetMix { dilution: 0.11, ..oil_load(0.87, 0.007, 0.94, 0.04) },
             ..Default::default()
         }),
         P::HeavySplash => in_own_frame(|| BrushSnapshot {

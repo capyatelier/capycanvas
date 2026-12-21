@@ -10028,24 +10028,102 @@ fn full_attack_lays_full_paint_at_light_pressure() {
 
 #[test]
 fn a_wet_exchange_over_a_distance_does_not_depend_on_how_it_is_split() {
-    let exchange = |load: f32, canvas: f32, paint: f32, (fresh, carry): (f32, f32)| {
-        (1.0 - fresh) * (carry * load + (1.0 - carry) * canvas) + fresh * paint
+    let exchange = |load: f32, canvas: f32, paint: f32, displaced: f32, (fresh, kept): (f32, f32)| {
+        let fresh = fresh * (1.0 - displaced);
+        kept * load + (1.0 - kept - fresh) * canvas + fresh * paint
     };
     for (fresh, pull) in [(0.48, 0.25), (0.2, 0.9), (0.6, 0.0), (0.05, 0.99), (0.0, 0.7)] {
         let whole = binning::wet_exchange(fresh, pull, 1.0);
-        for parts in [2u32, 8] {
+        let hold = (1.0 - fresh) * pull;
+        for (parts, displaced) in [2u32, 8].into_iter().flat_map(|parts| [(parts, 0.0), (parts, hold), (parts, 0.5 * hold)]) {
             let part = binning::wet_exchange(fresh, pull, 1.0 / parts as f32);
             for (load, canvas, paint) in [(0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)] {
-                let split = (0..parts).fold(load, |l, _| exchange(l, canvas, paint, part));
-                let once = exchange(load, canvas, paint, whole);
-                assert!((split - once).abs() < 1e-5, "fresh={fresh} pull={pull}: {parts} steps give {split}, one gives {once}");
+                let split = (0..parts).fold(load, |l, _| exchange(l, canvas, paint, displaced, part));
+                let once = exchange(load, canvas, paint, displaced, whole);
+                assert!((split - once).abs() < 1e-5, "fresh={fresh} pull={pull} displaced={displaced}: {parts} steps give {split}, one gives {once}");
             }
         }
         let long = binning::wet_exchange(fresh, pull, 2.0);
-        let twice = (0..2).fold(0.0, |l, _| exchange(l, 0.0, 1.0, whole));
-        assert!((exchange(0.0, 0.0, 1.0, long) - twice).abs() < 1e-5, "a long step must equal its whole steps");
+        let twice = (0..2).fold(0.0, |l, _| exchange(l, 0.0, 1.0, 0.0, whole));
+        assert!((exchange(0.0, 0.0, 1.0, 0.0, long) - twice).abs() < 1e-5, "a long step must equal its whole steps");
         assert_eq!(binning::wet_exchange(fresh, pull, 0.0), (0.0, 1.0), "a brush that has not moved keeps its load");
     }
+}
+
+#[test]
+fn a_wet_stamp_at_high_pull_takes_more_of_the_paint_it_crosses_than_at_low_pull_at_any_contact() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{BrushWetMix, ColorMixSpace};
+    let extent = [192u32, 64u32];
+    let mut doc = paint_document(extent, "weak-contact-pickup");
+    let bands = rgba8_source(extent, |x, _| match x { 0..64 => [255, 255, 0, 255], 64..128 => [0, 0, 255, 255], _ => [0; 4] });
+    paint_mut(&mut doc).base = Some(PaintBase::new(bands.into()));
+    let tid = target(&doc);
+    let crossed_share = |contact: f32, pull: f32| {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let tip = AssetId::from("test:even-contact");
+        let level = (contact * 255.0).round() as u8;
+        r.prepare_asset(&tip, HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &[level; 32 * 32] }).unwrap();
+        let mut brush = wet_test_brush(BrushWetMix { dilution: 0.0, pull, attack: 1.0, charge: 1.0, mix_space: ColorMixSpace::LinearRgb, ..Default::default() }, BrushAccumulation::Flow);
+        brush.tip = BrushTip::Mask(tip);
+        let coloured = |x: f32, distance: f32, color: [f32; 4]| Dab { color_rgba_linear: color, ..wet_test_dab(x, distance, pull, 1.0) };
+        let dabs = [coloured(32.0, 0.0, [1.0, 1.0, 0.0, 1.0]), coloured(96.0, 0.4, [1.0, 0.0, 0.0, 1.0]), coloured(160.0, 0.4, [1.0, 0.0, 0.0, 1.0])];
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, DabStyle::for_brush(&brush, StrokeTool::Brush), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let p = canonical_pixels(&mut r)[32 * extent[0] as usize + 160];
+        let [fresh_red, donor_blue] = [p[0] - p[1], p[2]].map(|c| c / p[3]);
+        donor_blue / (donor_blue + fresh_red)
+    };
+    for contact in [0.1, 0.5, 1.0] {
+        let shares = [0.7, 0.85, 1.0].map(|pull| crossed_share(contact, pull));
+        assert!(shares[1] > shares[0] && shares[2] > shares[0], "contact {contact}: more pull must take more of the crossed paint into what the brush replaces: {shares:?}");
+    }
+}
+
+#[test]
+fn a_wet_stamp_mix_changes_continuously_as_its_paint_feed_runs_out() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{BrushWetMix, ColorMixSpace};
+    let extent = [128u32, 64u32];
+    let [light, dark] = [0.9f64, 0.1].map(|v| (RgbSpace::Srgb.encode(v) * 255.0).round() as u8);
+    let mut doc = paint_document(extent, "feed-runs-out");
+    paint_mut(&mut doc).base = Some(PaintBase::new(rgba8_source(extent, |x, _| if x < 64 { [light, light, light, 255] } else { [dark, dark, dark, 255] }).into()));
+    let tid = target(&doc);
+    let brush = wet_test_brush(BrushWetMix { dilution: 0.0, pull: 0.8, attack: 1.0, charge: 1.0, mix_space: ColorMixSpace::Paint, ..Default::default() }, BrushAccumulation::Flow);
+    let paint = |deposits: &[f32]| {
+        let dabs: Vec<Dab> = deposits
+            .iter()
+            .enumerate()
+            .map(|(i, &deposit)| Dab { color_rgba_linear: [0.9, 0.9, 0.9, 1.0], ..wet_test_dab(40.0 + 19.2 * i as f32, 0.4 * i as f32, 0.8, deposit) })
+            .collect();
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, DabStyle::for_brush(&brush, StrokeTool::Brush), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        canonical_pixels(&mut r)
+    };
+    let level = |c: f32| RgbSpace::Srgb.encode(f64::from(c)) as f32 * 255.0;
+    let levels_apart = |a: &[[f32; 4]], b: &[[f32; 4]]| a.iter().zip(b).flat_map(|(p, q)| (0..3).map(move |c| (level(p[c]) - level(q[c])).abs()).chain([(p[3] - q[3]).abs() * 255.0])).fold(0.0f32, f32::max);
+    let at_mixed = |pixels: Vec<[f32; 4]>| vec![pixels[32 * 128 + 70]];
+    let [empty, trace] = [0.0, 1e-4].map(|deposit| at_mixed(paint(&[0.0, deposit])));
+    assert!(levels_apart(&empty, &trace) < 1.5, "a trace of paint must not change how the load mixes: empty {empty:?}, trace {trace:?}");
+    let [runs_dry, nearly_dry] = [0.0, 1e-4].map(|low| paint(&[1.0, 1.0, low, low, 1.0]));
+    assert!(levels_apart(&runs_dry, &nearly_dry) < 1.5, "a stroke whose feed drops to nothing and returns must match one that nearly runs dry within rounding: {} levels", levels_apart(&runs_dry, &nearly_dry));
 }
 
 #[test]
@@ -10101,6 +10179,66 @@ fn wet_stamp_drags_canvas_color_by_distance_not_dab_spacing() {
     };
     let mapped = dragged_blue(0.08, thin, BrushAccumulation::Flow, Some(no_pull))[80];
     assert!(mapped < 0.05, "a pressure mapping that zeroes pull must stop the drag: {mapped}");
+}
+
+#[test]
+fn a_loaded_oil_stamp_carries_a_wet_colour_it_crosses_onto_the_paper_past_it() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    const DIAMETER: f32 = 32.0;
+    const PATCH: std::ops::Range<u32> = 64..96;
+    let extent = [320u32, 64u32];
+    let ochre = [230u8, 190, 50].map(|c| RgbSpace::Srgb.decode(f64::from(c) / 255.) as f32);
+    let stroke = |preset: DefaultBrushPreset, donor: Option<[u8; 4]>| {
+        let mut doc = paint_document(extent, "oil-carry");
+        if let Some(donor) = donor {
+            paint_mut(&mut doc).base = Some(PaintBase::new(rgba8_source(extent, |x, _| if PATCH.contains(&x) { donor } else { [0; 4] }).into()));
+        }
+        let tid = target(&doc);
+        let mut brush = default_brush(preset);
+        brush.diameter = DIAMETER;
+        brush.color_rgba_linear = [ochre[0], ochre[1], ochre[2], 1.0];
+        let dabs = wet_stroke_dabs(&brush, tid, 16.0, 300.0, 32.0);
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        assert!(style.stamp_wet_mix() && style.wet_mix.mix_space == layer_core::ColorMixSpace::Paint && brush.wet_mix.charge == 1.0, "{preset:?}");
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        canonical_pixels(&mut r)
+    };
+    let band = |pixels: &[[f32; 4]], from: f32, to: f32| {
+        let xs = (PATCH.end as f32 + from * DIAMETER) as usize..(PATCH.end as f32 + to * DIAMETER) as usize;
+        let mut sum = [0.0f32; 4];
+        for y in 28..36 {
+            for p in &pixels[y * extent[0] as usize..][xs.clone()] {
+                for c in 0..4 { sum[c] += p[c]; }
+            }
+        }
+        let straight = [0, 1, 2].map(|c| RgbSpace::Srgb.encode(f64::from(sum[c] / sum[3].max(1e-6))) as f32 * 255.0);
+        [straight[0], straight[1], straight[2], sum[3] / (8 * xs.len()) as f32]
+    };
+    let ochre_levels = ochre.map(|c| RgbSpace::Srgb.encode(f64::from(c)) as f32 * 255.0);
+    let windows = [(0.1, 0.65), (0.65, 1.25), (1.25, 2.0), (2.0, 5.0)];
+    let measured = [DefaultBrushPreset::HogFlat, DefaultBrushPreset::AllaPrima, DefaultBrushPreset::Mongoose].map(|preset| {
+        let [clean, red, blue] = [None, Some([255, 0, 0, 255]), Some([0, 0, 255, 255])].map(|donor| stroke(preset, donor));
+        (preset, windows.map(|(from, to)| [&clean, &red, &blue].map(|pixels| band(pixels, from, to))))
+    });
+    for (preset, bands) in measured {
+        let red_lead = bands.map(|[_, r, b]| r[0] - b[0]);
+        for ((from, to), [c, r, b]) in windows.into_iter().zip(bands) {
+            assert!(c[3] > 0.85 && (0..3).all(|i| (c[i] - ochre_levels[i]).abs() < 3.0), "{preset:?}: a clean stroke must lay its own colour at full cover {from}-{to} D past the patch: {c:?}");
+            assert!((r[3] - c[3]).abs() < 0.02 && (b[3] - c[3]).abs() < 0.02, "{preset:?}: paint crossed must not thin the cover {from}-{to} D past it: clean {c:?}, red {r:?}, blue {b:?}");
+        }
+        assert!(red_lead[0] >= 10.0, "{preset:?}: red crossed must tint the paper just past it apart from blue crossed: {red_lead:?}");
+        assert!(red_lead[3] < red_lead.into_iter().fold(0.0, f32::max), "{preset:?}: a crossed tint must fade along the stroke: {red_lead:?}");
+    }
 }
 
 fn stamp_line_alpha(style: &DabStyle, diameter: f32, from: [f32; 2], to: [f32; 2]) -> Vec<f32> {
@@ -10776,15 +10914,16 @@ fn a_paint_mixing_wet_load_of_blue_topped_up_with_yellow_turns_green() {
 }
 
 #[test]
-fn a_wet_load_thinner_than_its_least_opacity_is_topped_up_with_brush_colour() {
+fn a_wet_load_keeps_the_opacity_it_picks_up_and_tops_up_to_its_least_opacity() {
     use layer_core::{BrushWetMix, ColorMixSpace};
-    for (mix_space, expected) in [(ColorMixSpace::LinearRgb, 0.6), (ColorMixSpace::Classic, 0.455)] {
-        let wet_mix = BrushWetMix { dilution: 0.0, pull: 1.0, attack: 1.0, charge: 1.0, mix_space, ..Default::default() };
+    let cases = [(ColorMixSpace::LinearRgb, 1.0, 1.0, [0.529, 1.0]), (ColorMixSpace::Classic, 1.0, 1.0, [0.423, 1.0]), (ColorMixSpace::LinearRgb, 0.5, 0.7, [0.168, 0.61])];
+    for (mix_space, charge, pull, [color, alpha]) in cases {
+        let wet_mix = BrushWetMix { dilution: 0.0, pull, attack: 1.0, charge, mix_space, ..Default::default() };
         let brush = wet_test_brush(wet_mix, BrushAccumulation::Flow);
-        let p = wet_stamp_over(0.5, &brush, &[wet_test_dab(64.0, 0.0, 1.0, 1.0)])[32 * 128 + 64];
+        let p = wet_stamp_over(0.5, &brush, &[wet_test_dab(64.0, 0.0, pull, charge)])[32 * 128 + 64];
         assert!(
-            (p[3] - 1.0).abs() < 0.01 && p.iter().take(3).all(|c| (c - expected).abs() < 0.012),
-            "{mix_space:?}: a load at 0.6 opacity topped up to full with white must reach {expected}, got {p:?}"
+            (p[3] - alpha).abs() < 0.005 && p.iter().take(3).all(|c| (c - color).abs() < 0.008),
+            "{mix_space:?} charge {charge} pull {pull} over half-opaque black must lay {color} at opacity {alpha}, got {p:?}"
         );
     }
 }
@@ -10930,7 +11069,7 @@ fn a_wet_exchange_counts_the_travel_under_dabs_that_lay_no_paint() {
         let expanded = layer_render::stamp_expand_wet_dabs(&style, dabs, &mut None);
         let mut binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0], bounds: &[] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
         let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [128, 64], &mut WetCursor::default(), &mut binned, |_| 0, |_| 0).unwrap();
-        pickup.last().unwrap().rot_fresh_carry
+        pickup.last().unwrap().rot_fresh_kept
     };
     let skipped = last_exchange(&[at(0.0, 1.0), at(0.4, 0.0), at(0.8, 1.0)]);
     let direct = last_exchange(&[at(0.0, 1.0), at(0.8, 1.0)]);

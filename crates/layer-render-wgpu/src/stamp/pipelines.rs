@@ -779,6 +779,11 @@ fn stamp_mix_color(a: vec3<f32>, b: vec3<f32>, amount: f32, space: u32) -> vec3<
     return mix(a, b, amount);
 }
 
+fn stamp_carry_color(a: vec3<f32>, b: vec3<f32>, amount: f32, space: u32, linear_shares: f32) -> vec3<f32> {
+    if PIGMENT { return paint_mix_by_share(a, b, amount, linear_shares); }
+    return stamp_mix_color(a, b, amount, space);
+}
+
 fn unpack_res(raw: vec2<u32>) -> vec4<f32> {
     let rg = unpack2x16float(raw.x);
     let b = unpack2x16float(raw.y & 0xffffu).x;

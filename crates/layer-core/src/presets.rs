@@ -556,7 +556,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 execution: BrushExecution::Dry,
                 grain: Some(paper_grain(0.35)),
                 rendering: BrushRendering::default(),
-                wet_mix: BrushWetMix { dilution: 0.06, pull: 0.3, mix_space: ColorMixSpace::Paint, ..BrushWetMix::default() },
+                wet_mix: BrushWetMix { dilution: 0.06, pull: 0.65, mix_space: ColorMixSpace::Paint, ..BrushWetMix::default() },
             })
         }),
         DefaultBrushPreset::WatercolorWash => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {

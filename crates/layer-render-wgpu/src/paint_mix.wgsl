@@ -59,6 +59,10 @@ fn paint_ks_to_srgb(lo: vec4<f32>, hi: f32, residual: vec3<f32>) -> vec3<f32> {
 }
 
 fn paint_mix_working(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
+    return paint_mix_by_share(a, b, t, 0.0);
+}
+
+fn paint_mix_by_share(a: vec3<f32>, b: vec3<f32>, t: f32, linear_shares: f32) -> vec3<f32> {
     if t <= 0.0 || all(a == b) {
         return a;
     }
@@ -70,8 +74,8 @@ fn paint_mix_working(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
     }
     let pa = paint_working_to_ks(a);
     let pb = paint_working_to_ks(b);
-    let wa = pa.strength * (1.0 - t) * (1.0 - t);
-    let wb = pb.strength * t * t;
+    let wa = pa.strength * (1.0 - t) * mix(1.0 - t, 1.0, linear_shares);
+    let wb = pb.strength * t * mix(t, 1.0, linear_shares);
     let inv = 1.0 / (wa + wb);
     return paint_ks_to_working((pa.lo * wa + pb.lo * wb) * inv, (pa.hi * wa + pb.hi * wb) * inv, (pa.residual * wa + pb.residual * wb) * inv);
 }

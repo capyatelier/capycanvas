@@ -1,7 +1,7 @@
 struct WetPickupDab {
     center_radii: vec4<f32>,
-    rot_fresh_carry: vec4<f32>,
-    fg_color: vec4<f32>,
+    rot_fresh_kept: vec4<f32>,
+    fg_hold: vec4<f32>,
     tip_fade: vec4<f32>,
 }
 
@@ -47,13 +47,15 @@ fn sample_work_px(px: i32, py: i32) -> vec4<f32> {
     return load_work_state(u32(slot) * 4096u + u32(py & 63) * 64u + u32(px & 63));
 }
 
+const LINEAR_MIX_FEED: f32 = 0.1;
+
 struct Donor {
     paint: vec4<f32>,
     found: bool,
 }
 
 fn tip_contact(dab: WetPickupDab, offset: vec2<f32>, no_aa: bool) -> f32 {
-    let rot = dab.rot_fresh_carry.xy;
+    let rot = dab.rot_fresh_kept.xy;
     let u = vec2<f32>(rot.x * offset.x + rot.y * offset.y, rot.x * offset.y - rot.y * offset.x) / dab.center_radii.zw;
     let tilt = clamp(1.0 - dot(offset, dab.tip_fade.zw), 0.0, 1.0);
     return eval_tip(u, dab.tip_fade.x, dab.tip_fade.y, no_aa) * tilt;
@@ -99,12 +101,12 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var d = 0u; d < count; d += 1u) {
         let dab = pickup.dabs[d];
         let local = u * dab.center_radii.zw;
-        let rot = dab.rot_fresh_carry.xy;
+        let rot = dab.rot_fresh_kept.xy;
         let offset = vec2<f32>(rot.x * local.x - rot.y * local.y, rot.y * local.x + rot.x * local.y);
         let world = dab.center_radii.xy + offset;
-        let fresh = dab.rot_fresh_carry.z;
-        var fg = dab.fg_color.rgb;
-        if TWO_COLOR && fresh > 0.0 {
+        let feeding = dab.rot_fresh_kept.z > 0.0;
+        var fg = dab.fg_hold.rgb;
+        if TWO_COLOR && feeding {
             fg = two_color_load(fg, u, mix_space);
         }
         let tilt = clamp(1.0 - dot(offset, dab.tip_fade.zw), 0.0, 1.0);
@@ -112,14 +114,22 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
         var donor = Donor(vec4<f32>(0.0), false);
         if contact > 0.0 { donor = sample_work_touched(dab, world, no_aa); }
         let under = donor.paint;
-        let carry = select(1.0, 1.0 - (1.0 - dab.rot_fresh_carry.w) * contact, donor.found && held);
+        let supply = dab.rot_fresh_kept.z;
+        let kept = dab.rot_fresh_kept.w;
+        let hold = dab.fg_hold.w;
+        let displaced = supply * contact * under.a * hold;
+        let fresh = supply - displaced;
+        let taken = contact * (1.0 - supply - kept) + displaced;
+        let carry = select(1.0, 1.0 - taken / (1.0 - fresh), donor.found && held && fresh < 1.0);
+        let feed = select(0.0, supply * (1.0 - hold) / (1.0 - kept), kept < 1.0);
+        let linear_shares = min(feed / LINEAR_MIX_FEED, 1.0);
 
         var picked = select(res, under, donor.found && !held);
         if carry < 1.0 {
             let a_pick = clamp(mix(under.a, res.a, carry), 0.0, 1.0);
             if under.a > 1e-5 && res.a > 1e-5 {
                 let t_keep = clamp((carry * res.a) / max(a_pick, 1e-5), 0.0, 1.0);
-                picked = vec4<f32>(stamp_mix_color(under.rgb / under.a, res.rgb / res.a, t_keep, mix_space) * a_pick, a_pick);
+                picked = vec4<f32>(stamp_carry_color(under.rgb / under.a, res.rgb / res.a, t_keep, mix_space, linear_shares) * a_pick, a_pick);
             } else if res.a > 1e-5 {
                 picked = vec4<f32>((res.rgb / res.a) * a_pick, a_pick);
             } else if under.a > 1e-5 {
@@ -131,14 +141,15 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         held = held || donor.found;
         var loaded = picked;
-        if fresh > 0.0 {
+        if feeding {
             held = true;
             let reloaded = clamp(picked.a + fresh * (1.0 - picked.a), 0.0, 1.0);
             var color = fg;
             if picked.a > 1e-5 {
-                color = stamp_mix_color(picked.rgb / picked.a, fg, fresh / reloaded, mix_space);
+                color = stamp_carry_color(picked.rgb / picked.a, fg, fresh / reloaded, mix_space, 1.0);
             }
-            loaded = vec4<f32>(color * reloaded, reloaded);
+            let covered = min(reloaded + displaced * (1.0 - under.a), 1.0);
+            loaded = vec4<f32>(color * covered, covered);
         }
         store_res(d, id.x, id.y, loaded, held);
         res = loaded;

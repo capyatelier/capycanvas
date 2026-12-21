@@ -1067,8 +1067,8 @@ fn prepare_wet_microbatch(
         }
         pickup_dabs.push(WetPickupDab {
             center_radii: [dab.center.x, dab.center.y, 0.0, 0.0],
-            rot_fresh_carry: [dab.rotation[0], dab.rotation[1], factors.fresh, factors.carry],
-            fg_color: [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2], dab.flow],
+            rot_fresh_kept: [dab.rotation[0], dab.rotation[1], factors.fresh, factors.kept],
+            fg_hold: [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2], factors.hold],
             tip_fade: [0.0; 4],
         });
     }

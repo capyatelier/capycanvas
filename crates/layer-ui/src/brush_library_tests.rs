@@ -729,7 +729,7 @@ fn own_paint_set_first_orders_slot_drawer_slot_bubble_recalls_exact_brush_and_pa
     parked.dispatch(UiAction::SelectBrush { id: bright }).unwrap();
     let pull_before = parked.engine.brush().wet_mix.pull;
     s.dispatch(UiAction::SelectBrush { id: bright }).unwrap();
-    s.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: pull_before + 0.4 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: pull_before - 0.4 }).unwrap();
     let pull_after = s.engine.brush().wet_mix.pull;
     assert!((pull_after - pull_before).abs() > 0.1);
     brush_library(&mut s, BrushLibraryAction::MoveBrushes {

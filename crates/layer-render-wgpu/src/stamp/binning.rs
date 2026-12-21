@@ -130,8 +130,8 @@ pub(crate) struct ResolveParams {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WetPickupDab {
     pub center_radii: [f32; 4],
-    pub rot_fresh_carry: [f32; 4],
-    pub fg_color: [f32; 4],
+    pub rot_fresh_kept: [f32; 4],
+    pub fg_hold: [f32; 4],
     pub tip_fade: [f32; 4],
 }
 
@@ -161,7 +161,8 @@ pub const WET_STEP_DIAMETERS: f32 = 0.4;
 pub(crate) struct WetDabFactors {
     pub fresh: f32,
     pub empty_alpha: f32,
-    pub carry: f32,
+    pub kept: f32,
+    pub hold: f32,
 }
 
 pub(crate) fn stamp_wet_dab_factors(style: &DabStyle, dab: &Dab, dab_index: u32, steps: f32) -> WetDabFactors {
@@ -181,22 +182,21 @@ pub(crate) fn stamp_wet_dab_factors(style: &DabStyle, dab: &Dab, dab_index: u32,
     let atk_scale = 0.15 + 0.85 * atk * p.powf(1.0 - atk);
     let jit_scale = 1.0 - 0.5 * r_jit * jit;
     let full = (load * atk_scale * (1.0 - dil_eff) * (1.0 - 0.8 * pull) * jit_scale).clamp(0.0, 1.0);
-    let (fresh, carry) = wet_exchange(full, pull, steps);
+    let (fresh, kept) = wet_exchange(full, pull, steps);
     let empty_alpha = if full > 0.0 { (load * atk_scale * (1.0 - 0.75 * dil_eff) * jit_scale).clamp(0.0, 1.0) } else { 0.0 };
-    WetDabFactors { fresh, empty_alpha, carry }
+    WetDabFactors { fresh, empty_alpha, kept, hold: (1.0 - full) * pull }
 }
 
 pub(crate) fn wet_exchange(fresh: f32, pull: f32, steps: f32) -> (f32, f32) {
-    if steps.is_infinite() {
-        return (fresh, pull);
-    }
     let kept = (1.0 - fresh) * pull;
+    if steps.is_infinite() {
+        return (fresh, kept);
+    }
     if steps <= 0.0 || kept >= 1.0 {
         return (0.0, 1.0);
     }
     let kept_now = kept.powf(steps);
-    let fresh_now = fresh * (1.0 - kept_now) / (1.0 - kept);
-    (fresh_now, if fresh_now < 1.0 { kept_now / (1.0 - fresh_now) } else { 0.0 })
+    (fresh * (1.0 - kept_now) / (1.0 - kept), kept_now)
 }
 
 #[repr(C)]
