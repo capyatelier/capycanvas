@@ -295,9 +295,11 @@ fn a_bristle_stroke_paints_over_its_own_earlier_passes() {
 fn a_bristle_stroke_shows_the_paint_under_the_brush_before_its_hairs_leave() {
     let mut brush = default_brush(DefaultBrushPreset::BristlePaintbrush);
     brush.diameter = 90.;
+    brush.stabilization.strength = 0.;
     brush.contact.as_mut().unwrap().bristles.as_mut().unwrap().load = 1.;
     let path = |t: f32| [106. + t * 300., 256.];
     let drawing = render_bristle_path(brush.clone(), [512; 2], 120, 60, 0.7, [0.; 2], None, path);
+    let released = render_bristle_path(brush.clone(), [512; 2], 60, 60, 0.7, [0.; 2], None, |t| [106. + 150. * t, 256.]);
     let lifted = render_bristle_path(brush, [512; 2], 120, 120, 0.7, [0.; 2], None, path);
     let ink = |bytes: &[u8], x0: usize, x1: usize| {
         let mut ink = 0.;
@@ -311,6 +313,14 @@ fn a_bristle_stroke_shows_the_paint_under_the_brush_before_its_hairs_leave() {
     let under = ink(&drawing, 246, 262);
     let behind = ink(&drawing, 150, 230);
     assert!(under > behind * 0.8, "the paint under the brush shows while drawing: {under} vs {behind}");
+    let reference = ink(&released, 252, 260);
+    let apart = (236..276)
+        .flat_map(|y| (252..260).flat_map(move |x| (0..3).map(move |c| (y * 512 + x) * 4 + c)))
+        .map(|i| drawing[i].abs_diff(released[i]))
+        .max()
+        .unwrap();
+    assert!(reference > 150. && apart <= 5,
+        "the paint under the brush matches lifting it there: {apart} apart over a reference of {reference}");
     let mut changed = 0;
     for y in 200..312 {
         for x in 150..230 {
