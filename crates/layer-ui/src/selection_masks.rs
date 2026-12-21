@@ -632,19 +632,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     )),
                 })?;
             }
-            CommandId::ResetMaskColors => {
-                self.selection_masks.colors.apply(ColorAction::SetSlot {
-                    slot: ColorSlot::Foreground,
-                    color: layer_core::color::RgbColor::BLACK,
-                }).map_err(|reason|reason.message(self.localization()))?;
-                self.selection_masks.colors.apply(ColorAction::SetSlot {
-                    slot: ColorSlot::Background,
-                    color: layer_core::color::RgbColor::WHITE,
-                }).map_err(|reason|reason.message(self.localization()))?;
-                self.selection_masks.colors.apply(ColorAction::Select {
-                    slot: ColorSlot::Foreground,
-                }).map_err(|reason|reason.message(self.localization()))?;
-            }
+            CommandId::ResetMaskColors => self.selection_masks.colors.apply(ColorAction::Reset).map_err(|reason|reason.message(self.localization()))?,
             CommandId::SwapMaskColors => self.selection_masks.colors.apply(ColorAction::Swap).map_err(|reason|reason.message(self.localization()))?,
             CommandId::ClearSelectionMask | CommandId::FillSelectionMask => {
                 let target = self

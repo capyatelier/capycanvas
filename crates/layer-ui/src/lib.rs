@@ -2060,6 +2060,7 @@ pub enum UiAction {
     CycleTool {
         family: ToolFamily,
     },
+    PreviousTool,
     SetBrushSize {
         value: f32,
     },

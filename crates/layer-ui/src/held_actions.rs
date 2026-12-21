@@ -307,7 +307,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             ShortcutAction::Action { action } => match &**action {
                 UiAction::Invoke { command } => if navigation::command_mode(*command).is_some() { self.navigation_idle() }
                     else { self.command_flags(*command).0 || self.defers(action) },
-                UiAction::StepToolSetting { id, .. } => crate::tool_settings::shown(&self.state.tool_settings, id).is_some(),
+                UiAction::StepToolSetting { id, .. } | UiAction::SetToolSetting { id, .. } => self.step_tool_setting_target(id).is_some(),
+                UiAction::PreviousTool => self.previous_tool_restore().is_some(),
+                UiAction::Layer { action: LayerAction::ToggleActiveAlphaLock } => self.active_alpha_lock_layer().is_some(),
+                UiAction::Layer { action: LayerAction::ToggleActiveClip } => self.active_clip_action().is_some(),
+                UiAction::Layer { action: LayerAction::SelectAdjacent { above } } => self.adjacent_layer_row(*above).is_some(),
                 _ => true,
             },
             ShortcutAction::Navigate { mode: NavigationMode::BrushSize } => self.can_drag_brush_size(),
@@ -320,7 +324,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         *action != UiAction::Invoke { command: CommandId::Eyedropper } || self.eyedropper.picking.previous.is_some()
     }
 
-    fn restore(&mut self, restore: Restore) -> Result<UiChange, String> {
+    pub(super) fn restore(&mut self, restore: Restore) -> Result<UiChange, String> {
         match restore {
             Restore::Tool(choice) if self.current_tool_choice() != choice => {
                 let brush_action = tools::select_brush_action(choice.preset, choice.erasing);
@@ -351,9 +355,19 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn note_tool(&mut self) {
         let tool = Some(self.current_tool_choice());
-        if self.interaction.hold_base.is_none() && self.interaction.tools[0] != tool {
+        if self.interaction.hold_base.is_none() && !self.operation.active() && self.interaction.tools[0] != tool {
             self.interaction.tools = [tool, self.interaction.tools[0]];
         }
+    }
+
+    pub(super) fn previous_tool_restore(&self) -> Option<Restore> {
+        (!self.temporary_tool()
+            && self.interaction.holds.is_empty()
+            && self.interaction.navigation.is_none()
+            && self.document_idle_reason().is_none())
+            .then_some(self.interaction.tools[1])
+            .flatten()
+            .map(Restore::Tool)
     }
 
     pub(super) fn settle_holds(&mut self) -> Result<Option<UiChange>, String> {

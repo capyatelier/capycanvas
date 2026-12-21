@@ -218,7 +218,7 @@ fn keymap_files_round_trip_with_a_preview() {
     assert!(preview.changed.iter().any(|c| c.starts_with("Undo:")), "{preview:?}");
     assert!(preview.changed.iter().any(|c| c.starts_with("Lower side button: Nothing →")), "{preview:?}");
     assert!(preview.changed.iter().any(|c| c.starts_with(&format!("{}: O → O / K", CommandId::Move.label()))), "{preview:?}");
-    assert!(preview.added.iter().any(|c| c == "Swap colors: X"), "{preview:?}");
+    assert!(preview.added.iter().any(|c| c == "Paint with transparency: C"), "{preview:?}");
     assert!(preview.removed.iter().any(|c| c == "Redo: Volume Down"), "{preview:?}");
     assert_eq!(s.state.settings.keymap, None, "nothing changes before confirmation");
     preference(&mut s, PreferenceAction::ConfirmKeymapImport);
@@ -669,4 +669,117 @@ fn primary_q_quits_like_other_painting_apps_except_in_the_browser() {
         }
         assert_eq!(settings.shortcut_match(&quit, Platform::Web, Some(ToolCategory::Drawing)).map(|d| d.id), None, "{preset}");
     }
+}
+
+#[test]
+fn painting_shortcuts_match_every_preset_and_respect_user_overrides() {
+    let preset = |id: &str| {
+        let mut settings = Settings::default();
+        crate::keymaps::select(&mut settings, id).unwrap();
+        settings
+    };
+    type KeyCase = (&'static str, bool, bool, bool, Option<&'static str>);
+    let table: &[(&str, &[KeyCase])] = &[
+        ("capy", &[
+            ("x", false, false, false, Some("color.swap")),
+            ("d", false, false, false, Some("color.reset")),
+            ("h", false, true, false, Some("command.FlipHorizontal")),
+            ("g", true, false, false, Some("layer.group")),
+            ("g", true, false, true, Some("layer.clip")),
+            ("/", false, false, false, Some("tools.previous")),
+            ("[", false, true, false, Some("tool_setting.hardness.decrease")),
+            ("{", false, true, false, Some("tool_setting.hardness.decrease")),
+            ("]", false, true, false, Some("tool_setting.hardness.increase")),
+            ("}", false, true, false, Some("tool_setting.hardness.increase")),
+            ("]", false, false, true, Some("layer.select_above")),
+            ("[", false, false, true, Some("layer.select_below")),
+            ("5", false, false, false, Some("command.ResetRotation")),
+            ("1", false, false, false, None),
+        ]),
+        ("photoshop", &[
+            ("x", false, false, false, Some("color.swap")),
+            ("d", false, false, false, Some("color.reset")),
+            ("h", false, true, false, Some("command.FlipHorizontal")),
+            ("g", true, false, false, Some("layer.group")),
+            ("g", true, false, true, Some("layer.clip")),
+            ("/", false, false, false, Some("layer.alpha_lock")),
+            ("]", false, false, true, Some("layer.select_above")),
+            ("[", false, false, true, Some("layer.select_below")),
+            ("1", false, false, false, Some("opacity.10")),
+            ("5", false, false, false, Some("opacity.50")),
+            ("9", false, false, false, Some("opacity.90")),
+            ("0", false, false, false, Some("opacity.100")),
+        ]),
+        ("krita", &[
+            ("e", false, false, false, Some("color.transparent")),
+            ("m", false, false, false, Some("command.FlipHorizontal")),
+            ("h", false, true, false, None),
+            ("d", false, false, false, Some("color.reset")),
+            ("/", false, false, false, Some("tools.previous")),
+            ("pageup", false, false, false, Some("layer.select_above")),
+            ("pagedown", false, false, false, Some("layer.select_below")),
+            ("5", false, false, false, Some("command.ResetRotation")),
+        ]),
+        ("clip-studio", &[
+            ("c", false, false, false, Some("color.transparent")),
+            ("d", false, false, false, Some("color.reset")),
+            ("h", false, true, false, Some("command.FlipHorizontal")),
+            ("/", false, false, false, Some("tools.previous")),
+            ("[", true, false, false, Some("tool_setting.opacity.decrease")),
+            ("]", true, false, false, Some("tool_setting.opacity.increase")),
+            ("g", true, false, true, Some("layer.clip")),
+            ("]", false, false, true, Some("layer.select_above")),
+            ("[", false, false, true, Some("layer.select_below")),
+        ]),
+        ("procreate", &[
+            ("x", false, false, false, Some("color.swap")),
+            ("d", false, false, false, Some("color.reset")),
+            ("h", false, true, false, Some("command.FlipHorizontal")),
+            ("g", true, false, false, Some("layer.group")),
+            ("/", false, false, false, Some("tools.previous")),
+        ]),
+        ("gimp", &[
+            ("e", true, false, false, Some("command.ExportAgain")),
+            ("d", false, false, false, Some("color.reset")),
+            ("/", false, false, false, Some("command.SearchCommands")),
+            ("pageup", false, false, false, Some("layer.select_above")),
+            ("pagedown", false, false, false, Some("layer.select_below")),
+            ("g", true, false, false, Some("layer.group")),
+        ]),
+        ("affinity", &[
+            ("x", false, true, false, Some("color.swap")),
+            ("d", false, false, false, Some("color.reset")),
+            ("/", false, false, false, Some("tools.previous")),
+            ("1", false, false, false, Some("opacity.10")),
+            ("5", false, false, false, Some("opacity.50")),
+            ("0", false, false, false, Some("opacity.100")),
+            ("[", false, true, false, Some("tool_setting.hardness.decrease")),
+            ("]", false, true, false, Some("tool_setting.hardness.increase")),
+        ]),
+    ];
+    for &(id, cases) in table {
+        let settings = preset(id);
+        assert!(settings.keys("command.ResetMaskColors").is_empty(), "{id}");
+        for &(k, cmd, shift, alt, expected) in cases {
+            assert_eq!(bound(&settings, &chord(k, cmd, shift, alt)).as_deref(), expected, "{id} {k}");
+        }
+    }
+    let ps = preset("photoshop");
+    assert!(ps.keys("command.ResetRotation").is_empty());
+    assert!(ps.keys("tools.previous").is_empty());
+    assert!(ps.hold_keys(Platform::Gtk).iter().any(|h| h.key == chord("`", false, false, false)
+        && h.actions.get(&ToolCategory::Drawing).map(String::as_str) == Some("color.transparent")));
+    assert!(preset("krita").keys("command.Eraser").is_empty());
+    assert!(preset("clip-studio").keys("command.Crop").is_empty());
+    assert!(preset("affinity").keys("command.ResetRotation").is_empty());
+    let mut custom = Settings::default();
+    custom.shortcuts.insert(CommandId::Eraser.shortcut_id(), vec![chord("d", false, false, false)]);
+    custom.shortcuts.insert(CommandId::ResetMaskColors.shortcut_id(), vec![chord("f6", false, false, false)]);
+    custom.shortcuts.insert(CommandId::FlipHorizontal.shortcut_id(), vec![chord("/", false, false, false)]);
+    custom.validate().unwrap();
+    assert_eq!(bound(&custom, &chord("d", false, false, false)).as_deref(), Some("command.Eraser"));
+    assert!(custom.keys("color.reset").is_empty());
+    assert_eq!(bound(&custom, &chord("f6", false, false, false)).as_deref(), Some("command.ResetMaskColors"));
+    assert_eq!(bound(&custom, &chord("/", false, false, false)).as_deref(), Some("command.FlipHorizontal"));
+    assert!(custom.keys("tools.previous").is_empty());
 }

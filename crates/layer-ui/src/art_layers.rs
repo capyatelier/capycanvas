@@ -354,6 +354,7 @@ pub enum LayerAction {
     ToggleAlphaLock {
         id: u64,
     },
+    ToggleActiveAlphaLock,
     AlphaLock {
         id: u64,
         value: bool,
@@ -365,6 +366,10 @@ pub enum LayerAction {
     Clip {
         id: u64,
         value: bool,
+    },
+    ToggleActiveClip,
+    SelectAdjacent {
+        above: bool,
     },
     AttachEffect {
         id: u64,
@@ -583,6 +588,40 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         self.layer_edit(Edit::Working(working))
+    }
+    pub(super) fn active_alpha_lock_layer(&self) -> Option<u64> {
+        if self.selection_masks.target().is_some() || self.document_idle_reason().is_some() {
+            return None;
+        }
+        let doc = self.engine.document();
+        let id = doc.working.occurrence?;
+        let row = doc.scene().occurrence(id)?;
+        (row.kind() == LayerKind::Paint && !doc.is_locked(id)).then(|| occurrence_token(id))
+    }
+    pub(super) fn active_clip_action(&self) -> Option<LayerAction> {
+        if self.selection_masks.target().is_some() || self.document_idle_reason().is_some() {
+            return None;
+        }
+        let doc = self.engine.document();
+        let id = doc.working.occurrence?;
+        let action = crate::layer_relationships::attachment_control(doc, Some(id), self.localization()).action?;
+        let LayerAction::Clip { value, .. } = action else { return None };
+        doc.attachment_edit(id, value, false).is_ok().then_some(action)
+    }
+    pub(super) fn adjacent_layer_row(&self, above: bool) -> Option<u64> {
+        if self.document_idle_reason().is_some() {
+            return None;
+        }
+        let current = match self.selection_masks.target() {
+            Some(layer_core::SelectionTarget::Current) => self.state.layers.iter().position(|row| row.quick_mask),
+            Some(layer_core::SelectionTarget::Saved(id)) => {
+                let token = occurrence_token(id);
+                self.state.layers.iter().position(|row| row.id == token)
+            }
+            None => self.state.layers.iter().position(|row| row.editing),
+        }?;
+        let target = if above { current.checked_sub(1)? } else { current + 1 };
+        self.state.layers.get(target).map(|row| row.id)
     }
     fn occurrence_change(&self, id: OccurrenceHandle, value: Occurrence) -> Result<Edit, String> {
         Ok(Edit::Occurrence(RecordChange::replace(&self.engine.document().artwork.occurrences, id, Some(value))?))
@@ -1190,6 +1229,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             LayerAction::SelectRow { id, extend, toggle } => self.select_layer_row(id, extend, toggle)?,
+            LayerAction::SelectAdjacent { above } => {
+                let Some(id) = self.adjacent_layer_row(above) else { return Ok(()); };
+                self.layer_action(LayerAction::Select { id, mask: false })?;
+            }
+            LayerAction::ToggleActiveAlphaLock => {
+                let id = self.active_alpha_lock_layer().ok_or("Alpha lock needs a paint layer")?;
+                self.layer_action(LayerAction::ToggleAlphaLock { id })?;
+            }
+            LayerAction::ToggleActiveClip => {
+                let action = self.active_clip_action().ok_or("Cannot clip this layer")?;
+                self.layer_action(action)?;
+            }
             LayerAction::MoveLayer { id } => {
                 let working = &self.engine.document().working;
                 if working.occurrence != Some(occurrence_handle(id)?) || matches!(working.target, Some(SourceTarget::Coverage(_))) {

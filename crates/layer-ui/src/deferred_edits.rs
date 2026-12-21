@@ -174,8 +174,8 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
                 | LayerAction::Ungroup { .. } | LayerAction::Visibility { .. } | LayerAction::ShowParents { .. }
                 | LayerAction::ShowAll | LayerAction::SoloSelected | LayerAction::CopyMask { .. }
                 | LayerAction::PasteMask { .. } | LayerAction::MaskSelection { .. } | LayerAction::ReferenceSelection | LayerAction::Rename { .. }
-                | LayerAction::ToggleAlphaLock { .. } | LayerAction::AlphaLock { .. } | LayerAction::Lock { .. }
-                | LayerAction::Clip { .. } | LayerAction::AttachEffect { .. } | LayerAction::TogglePassThrough { .. } | LayerAction::Blend { .. }
+                | LayerAction::ToggleAlphaLock { .. } | LayerAction::ToggleActiveAlphaLock | LayerAction::AlphaLock { .. } | LayerAction::Lock { .. }
+                | LayerAction::Clip { .. } | LayerAction::ToggleActiveClip | LayerAction::SelectAdjacent { .. } | LayerAction::AttachEffect { .. } | LayerAction::TogglePassThrough { .. } | LayerAction::Blend { .. }
                 | LayerAction::Reference { .. } | LayerAction::AddMask { .. } | LayerAction::DeleteMask { .. } | LayerAction::EnableMask { .. }
                 | LayerAction::LinkMask { .. } | LayerAction::ShowMask { .. } | LayerAction::InvertMask { .. } | LayerAction::ClearMask { .. }
                 | LayerAction::Tool { .. } | LayerAction::MoveLayer { .. } | LayerAction::Deselect | LayerAction::InvertSelection

@@ -497,7 +497,7 @@ fn holdable(target: &str) -> bool {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShortcutLabel {
- Message(MessageId), Command(CommandId), Family(ToolFamily), Brush(u32), Size(f32), Held(Box<ShortcutLabel>), Modifier(KeyChord, Platform),
+ Message(MessageId), Command(CommandId), Family(ToolFamily), Brush(u32), Size(f32), Opacity(u8), Held(Box<ShortcutLabel>), Modifier(KeyChord, Platform),
 }
 impl ShortcutLabel {
  pub(crate) fn named_tool(&self) -> Option<CommandId> {
@@ -522,6 +522,7 @@ impl ShortcutLabel {
    Self::Family(f) => f.localized_label(l).to_string(),
    Self::Brush(id) => crate::tools::brush_label_localized(*id, l).map_or_else(String::new, |label| label.to_string()),
    Self::Size(value) => shortcut_brush_size(l, value.to_string()),
+   Self::Opacity(value) => shortcut_brush_opacity(l, value.to_string()),
    Self::Held(label) => shortcut_while_held(l, label.resolve(l)),
    Self::Modifier(key, platform) => shortcut_modifier_key(l, key.localized_label(*platform, l)),
   }
@@ -680,6 +681,7 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         "tools.paint" => key("b", false, false),
         "tools.blend" => key("j", false, false),
         "tools.retouch" => key("s", false, false),
+        "tools.previous" => key("/", false, false),
         "command.Eraser" => key("e", false, false),
         "command.Lasso" => key("m", false, false),
         "command.Move" => key("o", false, false),
@@ -696,6 +698,7 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         "command.ResetView" => return vec![key("@", true, false), key("@", true, true)],
         "command.RotateLeft" => key("-", false, false),
         "command.RotateRight" => return vec![key("^", false, false), key("^", false, true)],
+        "command.FlipHorizontal" => key("h", false, true),
         "command.Drawings" => key("a", true, true),
         "command.Gallery" => key("g", true, true),
         "command.NextDrawing" => return vec![key("tab", true, false), key("pagedown", true, false), KeyChord { key: "pagedown".into(), command: false, shift: false, alt: true }],
@@ -725,7 +728,8 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         "command.MergeDown" => key("e", true, false),
         "command.QuickMask" => key("q", false, false),
         "command.Reselect" => key("d", true, true),
-        "command.ResetMaskColors" => key("d", false, false),
+        "color.swap" => key("x", false, false),
+        "color.reset" => key("d", false, false),
         "command.SelectAll" => key("a", true, false),
         "command.Deselect" => key("d", true, false),
         "command.InvertSelection" => key("i", true, true),
@@ -746,6 +750,10 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         "gallery.select_all" => key("a", true, false),
         "command.AddLayer" => key("n", true, true),
         "command.NewVectorLayer" => KeyChord { key: "n".into(), command: true, shift: true, alt: true },
+        "layer.group" => key("g", true, false),
+        "layer.clip" => KeyChord { key: "g".into(), command: true, shift: false, alt: true },
+        "layer.select_above" => KeyChord { key: "]".into(), command: false, shift: false, alt: true },
+        "layer.select_below" => KeyChord { key: "[".into(), command: false, shift: false, alt: true },
         "command.MakeCompoundPath" => key("8", true, false),
         "command.BringForward" => key("]", true, false),
         "command.SendBackward" => key("[", true, false),
@@ -774,6 +782,8 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         BRUSH_SIZE_DRAG => KeyChord { key: "alt".into(), command: true, shift: false, alt: false },
         "tool_setting.size.decrease" => key("[", false, false),
         "tool_setting.size.increase" => key("]", false, false),
+        "tool_setting.hardness.decrease" => return vec![key("[", false, true), key("{", false, true)],
+        "tool_setting.hardness.increase" => return vec![key("]", false, true), key("}", false, true)],
         _ => return Vec::new(),
     };
     vec![chord]
@@ -862,6 +872,12 @@ pub(crate) fn definitions(platform: Platform) -> &'static [(ShortcutDefinition, 
         [const { std::sync::OnceLock::new() }; Platform::ALL.len()];
     TABLES[platform as usize].get_or_init(|| build_definitions(platform))
 }
+const STEP_SETTINGS: [(&str, f32, MessageId, MessageId); 3] = [
+    ("size", 1., MessageId::SHORTCUT_DECREASE_BRUSH_SIZE, MessageId::SHORTCUT_INCREASE_BRUSH_SIZE),
+    ("opacity", 10., MessageId::SHORTCUT_DECREASE_BRUSH_OPACITY, MessageId::SHORTCUT_INCREASE_BRUSH_OPACITY),
+    ("hardness", 10., MessageId::SHORTCUT_DECREASE_BRUSH_HARDNESS, MessageId::SHORTCUT_INCREASE_BRUSH_HARDNESS),
+];
+
 fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSection)> {
     let mut rows: Vec<_> = CommandId::ALL
         .into_iter()
@@ -897,12 +913,25 @@ fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSec
             ShortcutSection::Tools,
         )
     }));
-    for setting in ["size", "opacity"] {
-        for (direction, steps) in [("decrease", -1.), ("increase", 1.)] {
+    rows.push((
+        ShortcutDefinition {
+            id: "tools.previous".into(),
+            label: ShortcutLabel::Message(MessageId::SHORTCUT_PREVIOUS_TOOL),
+            action: ShortcutAction::Action {
+                action: Box::new(UiAction::PreviousTool),
+            },
+            repeat: false,
+            scope: BindingScope::Canvas,
+            target: None,
+        },
+        ShortcutSection::Tools,
+    ));
+    for (setting, step, decrease, increase) in STEP_SETTINGS {
+        for (direction, steps, label) in [("decrease", -step, decrease), ("increase", step, increase)] {
             rows.push((
                 ShortcutDefinition {
                     id: format!("tool_setting.{setting}.{direction}"),
-                    label: ShortcutLabel::Message(match (setting, direction) { ("size", "decrease") => MessageId::SHORTCUT_DECREASE_BRUSH_SIZE, ("size", "increase") => MessageId::SHORTCUT_INCREASE_BRUSH_SIZE, ("opacity", "decrease") => MessageId::SHORTCUT_DECREASE_BRUSH_OPACITY, ("opacity", "increase") => MessageId::SHORTCUT_INCREASE_BRUSH_OPACITY, _ => unreachable!() }),
+                    label: ShortcutLabel::Message(label),
                     action: ShortcutAction::Action {
                         action: Box::new(UiAction::StepToolSetting { id: setting.into(), steps }),
                     },
@@ -914,11 +943,32 @@ fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSec
             ));
         }
     }
+    rows.extend((1..=10u8).map(|tenth| {
+        let percent = tenth * 10;
+        (
+            ShortcutDefinition {
+                id: format!("opacity.{percent}"),
+                label: ShortcutLabel::Opacity(percent),
+                action: ShortcutAction::Action {
+                    action: Box::new(UiAction::SetToolSetting { id: "opacity".into(), value: f32::from(percent) / 100. }),
+                },
+                repeat: false,
+                scope: BindingScope::Canvas,
+                target: None,
+            },
+            ShortcutSection::Painting,
+        )
+    }));
     for (id, label, action, group) in [
         ("color.swap", MessageId::SHORTCUT_SWAP_COLORS, UiAction::Color { action: ColorAction::Swap }, ShortcutSection::Painting),
+        ("color.reset", MessageId::SHORTCUT_RESET_COLORS, UiAction::Color { action: ColorAction::Reset }, ShortcutSection::Painting),
         ("color.transparent", MessageId::SHORTCUT_PAINT_WITH_TRANSPARENCY, UiAction::Color { action: ColorAction::ToggleTransparent }, ShortcutSection::Painting),
         ("layer.duplicate", MessageId::SHORTCUT_DUPLICATE_LAYER, UiAction::Layer { action: LayerAction::DuplicateSelected }, ShortcutSection::Layer),
         ("layer.group", MessageId::SHORTCUT_GROUP_LAYERS, UiAction::Layer { action: LayerAction::GroupSelected }, ShortcutSection::Layer),
+        ("layer.alpha_lock", MessageId::RESOURCES_LAYER_MENU_ALPHA_LOCK, UiAction::Layer { action: LayerAction::ToggleActiveAlphaLock }, ShortcutSection::Layer),
+        ("layer.clip", MessageId::RESOURCES_LAYER_MENU_CLIP_TO_LAYER_BELOW, UiAction::Layer { action: LayerAction::ToggleActiveClip }, ShortcutSection::Layer),
+        ("layer.select_above", MessageId::SHORTCUT_SELECT_LAYER_ABOVE, UiAction::Layer { action: LayerAction::SelectAdjacent { above: true } }, ShortcutSection::Layer),
+        ("layer.select_below", MessageId::SHORTCUT_SELECT_LAYER_BELOW, UiAction::Layer { action: LayerAction::SelectAdjacent { above: false } }, ShortcutSection::Layer),
     ] {
         rows.push((
             ShortcutDefinition {
@@ -1060,10 +1110,20 @@ impl Settings {
             UiAction::Invoke { command } => Some(command.shortcut_id()),
             UiAction::SelectBrush { id } => Some(format!("brush.{id}")),
             UiAction::SetBrushSize { value } => Some(format!("size.{value}")),
+            UiAction::PreviousTool => Some("tools.previous".into()),
             UiAction::Color { action: ColorAction::Swap } => Some("color.swap".into()),
+            UiAction::Color { action: ColorAction::Reset } => Some("color.reset".into()),
+            UiAction::Color { action: ColorAction::ToggleTransparent } => Some("color.transparent".into()),
             UiAction::Layer { action: LayerAction::DuplicateSelected } => Some("layer.duplicate".into()),
             UiAction::Layer { action: LayerAction::GroupSelected } => Some("layer.group".into()),
-            UiAction::StepToolSetting { id, steps } if steps.abs() == 1. => {
+            UiAction::Layer { action: LayerAction::ToggleActiveAlphaLock } => Some("layer.alpha_lock".into()),
+            UiAction::Layer { action: LayerAction::ToggleActiveClip } => Some("layer.clip".into()),
+            UiAction::Layer { action: LayerAction::SelectAdjacent { above } } => {
+                Some(if *above { "layer.select_above" } else { "layer.select_below" }.into())
+            }
+            UiAction::StepToolSetting { id, steps }
+                if STEP_SETTINGS.iter().any(|(setting, step, ..)| *setting == id && steps.abs() == *step) =>
+            {
                 Some(format!("tool_setting.{id}.{}", if *steps < 0. { "decrease" } else { "increase" }))
             }
             _ => None,
@@ -1379,6 +1439,8 @@ pub(crate) fn shortcut_modifier_key(l: &Localizer, key: String) -> String { shor
 pub(crate) fn shortcut_while_held(l: &Localizer, action: String) -> String { shortcut_format(l, MessageId::SHORTCUT_WHILE_HELD, &[("action", action)]) }
 
 pub(crate) fn shortcut_brush_size(l: &Localizer, value: String) -> String { shortcut_format(l, MessageId::SHORTCUT_BRUSH_SIZE, &[("value", value)]) }
+
+pub(crate) fn shortcut_brush_opacity(l: &Localizer, value: String) -> String { shortcut_format(l, MessageId::SHORTCUT_BRUSH_OPACITY, &[("value", value)]) }
 
 pub(crate) fn shortcut_gamepad_button(l: &Localizer, button: String) -> String { shortcut_format(l, MessageId::SHORTCUT_GAMEPAD_BUTTON, &[("button", button)]) }
 

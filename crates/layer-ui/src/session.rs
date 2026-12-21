@@ -4980,6 +4980,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::BrushSettings { action } => return self.brush_settings_action(action),
             UiAction::BrushLibrary { action } => return self.brush_library_action(action),
+            UiAction::PreviousTool => {
+                let Some(restore) = self.previous_tool_restore() else { return Ok(UiChange::default()); };
+                return Ok(self.restore(restore)?);
+            }
             UiAction::CycleTool { family } => {
                 // Honor customized toolbar order, appending absent family tools
                 // in their catalog order. Duplicate tiles never repeat a tool.
@@ -5241,14 +5245,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::TransformReference { reference } => { self.set_transform_reference(reference)?; (BRUSH, false) }
             UiAction::Tonal { action } => {self.tonal_action(action)?;(BRUSH | COMMANDS,true)}
             UiAction::StepToolSetting { id, steps } => {
-                let setting = tool_settings::shown(&self.state.tool_settings, &id).cloned().or_else(|| self.bound_brush_setting(&id))
+                let setting = self.step_tool_setting_target(&id).or_else(|| self.bound_brush_setting(&id))
                     .ok_or("This setting is not used by the selected tool")?;
                 let value = if setting.numeric == NumericControl::brush_size() {
                     step_brush_size(setting.value, steps).ok_or(NumericError::InvalidStep)
                 } else {
                     setting.numeric.resolve(setting.value as f64, NumericOperation::Step { steps: steps as f64 }).map(|resolved| resolved.value as f32)
                 }.map_err(|reason| reason.message(&self.state.localization))?;
-                return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
+                return Ok(self.dispatch(UiAction::SetToolSetting { id: setting.id.into(), value })?);
             }
             UiAction::ToolSettingContact { id, phase, value, gesture_id } => {
                 if id == "drying_time" {
@@ -7829,6 +7833,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.layer_interaction.tool != LayerCanvasTool::Paint || self.cropping() || self.operation.active() { return Vec::new(); }
         tool_settings::applicable(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)
             .into_iter().filter(|setting| self.paint_setting_applies(setting.id)).collect()
+    }
+
+    pub(super) fn step_tool_setting_target(&self, id: &str) -> Option<ToolSetting> {
+        let target = if id == "hardness"
+            && matches!(self.layer_interaction.tool, LayerCanvasTool::Selection { kind: SelectionTool::Brush })
+        {
+            "selection_brush_hardness"
+        } else {
+            id
+        };
+        tool_settings::shown(&self.state.tool_settings, target).cloned()
     }
 
     fn bound_brush_setting(&self, id: &str) -> Option<ToolSetting> {

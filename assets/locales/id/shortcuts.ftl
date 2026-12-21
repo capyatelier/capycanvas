@@ -32,13 +32,25 @@ shortcut-decrease-brush-opacity = Kurangi opasitas kuas
 
 shortcut-increase-brush-opacity = Tambah opasitas kuas
 
+shortcut-decrease-brush-hardness = Kurangi kekerasan kuas
+
+shortcut-increase-brush-hardness = Tambah kekerasan kuas
+
 shortcut-swap-colors = Tukar warna
+
+shortcut-reset-colors = Warna hitam dan putih
+
+shortcut-previous-tool = Alat atau kuas sebelumnya
 
 shortcut-paint-with-transparency = Lukis dengan transparansi
 
 shortcut-duplicate-layer = Duplikat lapisan
 
 shortcut-group-layers = Kelompokkan lapisan
+
+shortcut-select-layer-above = Pilih lapisan di atas
+
+shortcut-select-layer-below = Pilih lapisan di bawah
 
 shortcut-ctrl = Ctrl
 
@@ -49,6 +61,8 @@ shortcut-shift = Shift
 shortcut-space = Spasi
 
 shortcut-brush-size = Ukuran kuas { $value }
+
+shortcut-brush-opacity = Opasitas kuas { $value }%
 
 shortcut-while-held = { $action } selama ditahan
 

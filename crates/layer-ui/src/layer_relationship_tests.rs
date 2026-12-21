@@ -455,3 +455,93 @@ fn layer_relationships_require_group_mode_changes_before_attachment() {
     assert_eq!(s.state.layer_tools.attachment.description, "No layer below to attach to");
     assert!(s.state.layer_tools.attachment.action.is_none());
 }
+
+#[test]
+fn layer_alpha_lock_clip_and_select_adjacent_shortcuts_walk_visible_rows_and_ignore_invalid_targets() {
+    let tap = |s: &mut UiSession<Recorder>, k: &str, modifiers: Modifiers| {
+        let reply = held_key(s, k, true, modifiers);
+        held_key(s, k, false, modifiers);
+        reply
+    };
+    let ctrl_alt = Modifiers { command: true, alt: true, ..Modifiers::default() };
+    let active_id = |s: &UiSession<Recorder>| occurrence_token(s.engine.document().working.occurrence.unwrap());
+
+    let mut s = session(Platform::Gtk);
+    let mut settings = s.state.settings.clone();
+    crate::keymaps::select(&mut settings, "photoshop").unwrap();
+    s.apply_settings(settings).unwrap();
+
+    let bottom = active_id(&s);
+    let paper = s.state.layers.last().unwrap().id;
+    assert_ne!(bottom, paper);
+    assert!(tap(&mut s, "g", ctrl_alt).handled);
+    assert!(relationship_row(&s, bottom).relationship.is_none() && s.state.notice.is_none());
+
+    assert!(tap(&mut s, "/", Modifiers::default()).handled);
+    assert!(relationship_row(&s, bottom).alpha_locked);
+    invoke(&mut s, CommandId::Undo);
+    assert!(!relationship_row(&s, bottom).alpha_locked);
+
+    invoke(&mut s, CommandId::AddLayer);
+    let top = active_id(&s);
+    assert!(tap(&mut s, "g", ctrl_alt).handled);
+    assert_eq!(relationship_row(&s, top).relationship.unwrap().kind, LayerRelationKind::Clip);
+    invoke(&mut s, CommandId::Undo);
+    assert!(relationship_row(&s, top).relationship.is_none());
+
+    layer(&mut s, LayerAction::New { group: true, clipped: false });
+    let group = active_id(&s);
+    let checkpoint = s.engine.checkpoint();
+    assert!(tap(&mut s, "/", Modifiers::default()).handled);
+    assert!(s.state.notice.is_none() && s.engine.checkpoint() == checkpoint);
+
+    invoke(&mut s, CommandId::AddLayer);
+    let inside = active_id(&s);
+    layer(&mut s, LayerAction::Reparent { id: inside, parent: Some(group), index: 0 });
+    layer(&mut s, LayerAction::Select { id: group, mask: false });
+
+    let before_nav = s.engine.checkpoint();
+    let order_open: Vec<u64> = s.state.layers.iter().map(|r| r.id).collect();
+    assert_eq!(order_open, [group, inside, top, bottom, paper]);
+    assert!(tap(&mut s, "]", alt()).handled);
+    assert_eq!(active_id(&s), group);
+    for &expected in &[inside, top, bottom, paper, paper] {
+        assert!(tap(&mut s, "[", alt()).handled);
+        assert_eq!(active_id(&s), expected);
+    }
+    for &expected in &[bottom, top, inside, group, group] {
+        assert!(tap(&mut s, "]", alt()).handled);
+        assert_eq!(active_id(&s), expected);
+    }
+    assert_eq!(s.engine.checkpoint(), before_nav);
+
+    layer(&mut s, LayerAction::Collapse { id: group });
+    assert_eq!(s.state.layers.iter().map(|r| r.id).collect::<Vec<_>>(), [group, top, bottom, paper]);
+    tap(&mut s, "[", alt());
+    assert_eq!(active_id(&s), top);
+    tap(&mut s, "]", alt());
+    assert_eq!(active_id(&s), group);
+
+    layer(&mut s, LayerAction::SelectRow { id: top, extend: false, toggle: true });
+    assert_eq!(s.selected_layers().len(), 2);
+    tap(&mut s, "[", alt());
+    assert_eq!(active_id(&s), top);
+    assert_eq!(s.selected_layers().len(), 1);
+
+    invoke(&mut s, CommandId::QuickMask);
+    assert!(s.selection_masks.quick());
+    assert!(tap(&mut s, "]", alt()).handled && s.selection_masks.quick());
+    assert!(tap(&mut s, "[", alt()).handled && !s.selection_masks.quick());
+    assert_eq!(active_id(&s), group);
+
+    for preset_id in ["krita", "gimp"] {
+        let mut settings = s.state.settings.clone();
+        crate::keymaps::select(&mut settings, preset_id).unwrap();
+        s.apply_settings(settings).unwrap();
+        layer(&mut s, LayerAction::Select { id: group, mask: false });
+        tap(&mut s, "PageDown", Modifiers::default());
+        assert_eq!(active_id(&s), top, "{preset_id}");
+        tap(&mut s, "PageUp", Modifiers::default());
+        assert_eq!(active_id(&s), group, "{preset_id}");
+    }
+}

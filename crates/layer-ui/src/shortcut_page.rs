@@ -207,7 +207,7 @@ fn brush_tool(definition: &ShortcutDefinition, l: &Localizer) -> Option<String> 
 }
 
 fn detail(definition: &ShortcutDefinition, grouped: bool, shared_label: bool, l: &Localizer) -> String {
-    if definition.id.starts_with("tools.") {
+    if matches!(&definition.action, crate::shortcuts::ShortcutAction::Action { action } if matches!(**action, UiAction::CycleTool { .. })) {
         return l.text(MessageId::SHORTCUT_CYCLE_HELP).to_string();
     }
     match brush_tool(definition, l) {

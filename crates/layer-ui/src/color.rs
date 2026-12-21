@@ -241,6 +241,7 @@ pub enum ColorAction {
     /// Switch between transparent paint and the last paint color.
     ToggleTransparent,
     Swap,
+    Reset,
     Shape {
         shape: ColorShape,
     },
@@ -862,6 +863,12 @@ impl ColorState {
                 self.hues.swap(0, 1);
                 self.coordinates.swap(0, 1);
                 if let Some(paints) = &mut self.hdr_picker { paints.swap(0, 1); }
+            }
+            ColorAction::Reset => {
+                self.paint_slot = ColorSlot::Background;
+                self.set_color(RgbColor::WHITE)?;
+                self.paint_slot = ColorSlot::Foreground;
+                self.set_color(RgbColor::BLACK)?;
             }
         }
         Ok(())

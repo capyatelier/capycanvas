@@ -479,3 +479,77 @@ fn catalog_lists_held_and_step_bindings() {
     assert!(!step.enabled);
     assert_eq!(step.disabled_reason.as_deref(), Some("The selected tool has no size setting"));
 }
+
+#[test]
+fn brush_hardness_and_opacity_keys_step_set_and_ignore_unsupported_tools() {
+    let shift = Modifiers { shift: true, ..Modifiers::default() };
+    let ctrl = Modifiers { command: true, ..Modifiers::default() };
+    let tap = |s: &mut UiSession<Recorder>, k: &str, modifiers: Modifiers| {
+        let reply = held_key(s, k, true, modifiers);
+        held_key(s, k, false, modifiers);
+        reply
+    };
+
+    let setting = |s: &UiSession<Recorder>, id: &str| {
+        s.state.tool_settings.iter().find(|f| f.id == id).unwrap().value
+    };
+
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Monoline as u32 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.5 }).unwrap();
+    for (k, expected) in [("[", 0.4), ("{", 0.3), ("]", 0.4), ("}", 0.5)] {
+        assert!(tap(&mut s, k, shift).handled, "{k}");
+        let value = setting(&s, "hardness");
+        assert!((value - expected).abs() < 1e-4, "{k}: got {value}, want {expected}");
+    }
+
+    invoke(&mut s, CommandId::SelectionBrush);
+    s.dispatch(UiAction::SetToolSetting { id: "selection_brush_hardness".into(), value: 0.6 }).unwrap();
+    tap(&mut s, "[", shift);
+    assert!((setting(&s, "selection_brush_hardness") - 0.5).abs() < 1e-4);
+    tap(&mut s, "}", shift);
+    assert!((setting(&s, "selection_brush_hardness") - 0.6).abs() < 1e-4);
+
+    s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+    let before = s.state.brush.clone();
+    assert!(tap(&mut s, "[", shift).handled);
+    assert!(s.state.notice.is_none() && s.state.brush == before);
+
+    let mut csp = session(Platform::Gtk);
+    let mut settings = csp.state.settings.clone();
+    crate::keymaps::select(&mut settings, "clip-studio").unwrap();
+    csp.apply_settings(settings).unwrap();
+    csp.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Monoline as u32 }).unwrap();
+    csp.dispatch(UiAction::SetBrushOpacity { value: 0.5 }).unwrap();
+    tap(&mut csp, "[", ctrl);
+    assert!((csp.state.brush.opacity - 0.4).abs() < 1e-4);
+    tap(&mut csp, "]", ctrl);
+    assert!((csp.state.brush.opacity - 0.5).abs() < 1e-4);
+    csp.dispatch(UiAction::StepToolSetting { id: "opacity".into(), steps: 1. }).unwrap();
+    assert!((csp.state.brush.opacity - 0.51).abs() < 1e-4);
+
+    for preset_id in ["photoshop", "affinity"] {
+        let mut p = session(Platform::Gtk);
+        let mut settings = p.state.settings.clone();
+        crate::keymaps::select(&mut settings, preset_id).unwrap();
+        p.apply_settings(settings).unwrap();
+        p.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Monoline as u32 }).unwrap();
+        invoke(&mut p, CommandId::RotateRight);
+        let rotation = p.state.camera.rotation;
+        for (digit, expected) in [("1", 0.1), ("5", 0.5), ("9", 0.9), ("0", 1.0)] {
+            assert!(tap(&mut p, digit, Modifiers::default()).handled, "{preset_id} {digit}");
+            assert!((p.state.brush.opacity - expected).abs() < 1e-4, "{preset_id} {digit}");
+        }
+        assert_eq!(p.state.camera.rotation, rotation, "{preset_id} 5 does not reset rotation");
+        invoke(&mut p, CommandId::Gradient);
+        assert!(tap(&mut p, "6", Modifiers::default()).handled);
+        assert!((setting(&p, "opacity") - 0.6).abs() < 1e-4, "{preset_id} gradient opacity");
+        p.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+        let before = p.state.brush.clone();
+        assert!(tap(&mut p, "3", Modifiers::default()).handled);
+        assert!(p.state.notice.is_none() && p.state.brush == before);
+        invoke(&mut p, CommandId::Hand);
+        assert!(tap(&mut p, "4", Modifiers::default()).handled);
+        assert!(p.state.notice.is_none());
+    }
+}

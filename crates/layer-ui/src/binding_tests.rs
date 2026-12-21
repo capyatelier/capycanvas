@@ -371,3 +371,135 @@ fn gallery_keys_are_listed_bound_by_platform_convention_and_never_run_on_the_can
     let rename = view.shortcuts.iter().find(|r| r.id == "gallery.rename").expect("gallery keys are listed");
     assert_eq!((rename.group.as_str(), rename.shortcut.as_str()), ("Gallery", "F2"));
 }
+
+#[test]
+fn color_reset_swap_flip_and_group_shortcuts_work_through_key_input() {
+    let tap = |s: &mut UiSession<Recorder>, k: &str, modifiers: Modifiers| {
+        let reply = held_key(s, k, true, modifiers);
+        held_key(s, k, false, modifiers);
+        reply
+    };
+    let mut s = session(Platform::Gtk);
+    let red = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.9, 0.2, 0.1, 1.]).unwrap();
+    let blue = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.3, 0.8, 1.]).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Foreground, color: red } }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Background, color: blue } }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Foreground } }).unwrap();
+
+    tap(&mut s, "x", Modifiers::default());
+    assert_eq!((s.state.colors.foreground, s.state.colors.background), (blue, red));
+    s.dispatch(UiAction::Color { action: ColorAction::ToggleTransparent }).unwrap();
+    assert!(s.state.colors.transparent());
+
+    tap(&mut s, "d", Modifiers::default());
+    assert!(!s.state.colors.transparent());
+    assert_eq!(s.state.colors.slot, ColorSlot::Foreground);
+    assert_eq!((s.state.colors.foreground, s.state.colors.background), (layer_core::color::RgbColor::BLACK, layer_core::color::RgbColor::WHITE));
+    s.dispatch(UiAction::Color { action: ColorAction::Undo }).unwrap();
+    assert_eq!(s.state.colors.foreground, blue);
+    tap(&mut s, "x", Modifiers::default());
+    s.dispatch(UiAction::Color { action: ColorAction::Undo }).unwrap();
+    assert_eq!(s.state.colors.foreground, red);
+
+    let artwork = s.state.colors.clone();
+    invoke(&mut s, CommandId::QuickMask);
+    let gray = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.5, 0.5, 0.5, 1.]).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Foreground, color: gray } }).unwrap();
+    tap(&mut s, "d", Modifiers::default());
+    assert_eq!((s.selection_masks.colors.foreground, s.selection_masks.colors.background), (layer_core::color::RgbColor::BLACK, layer_core::color::RgbColor::WHITE));
+    assert_eq!(s.state.colors, artwork);
+    s.dispatch(UiAction::Color { action: ColorAction::SetSlot { slot: ColorSlot::Foreground, color: gray } }).unwrap();
+    let mut custom = s.state.settings.clone();
+    custom.shortcuts.insert(CommandId::ResetMaskColors.shortcut_id(), vec![KeyChord::new("f6", Modifiers::default())]);
+    s.apply_settings(custom).unwrap();
+    tap(&mut s, "f6", Modifiers::default());
+    assert_eq!(s.selection_masks.colors.foreground, layer_core::color::RgbColor::BLACK);
+    invoke(&mut s, CommandId::QuickMask);
+
+    tap(&mut s, "h", Modifiers { shift: true, ..Modifiers::default() });
+    assert!(s.state.camera.flipped[0]);
+    tap(&mut s, "h", Modifiers { shift: true, ..Modifiers::default() });
+    assert!(!s.state.camera.flipped[0]);
+    let before_layers = s.state.layers.len();
+    tap(&mut s, "g", Modifiers { command: true, ..Modifiers::default() });
+    assert_eq!(s.state.layers.len(), before_layers + 1);
+}
+
+#[test]
+fn previous_tool_shortcut_switches_brushes_and_tools_and_ignores_busy_states() {
+    let tap = |s: &mut UiSession<Recorder>, k: &str, modifiers: Modifiers| {
+        let reply = held_key(s, k, true, modifiers);
+        held_key(s, k, false, modifiers);
+        reply
+    };
+    let mut fresh = session(Platform::Gtk);
+    let first = fresh.state.brush.preset;
+    let reply = tap(&mut fresh, "/", Modifiers::default());
+    assert!(reply.handled && fresh.state.notice.is_none() && painting_with(&fresh, first));
+    let second = layer_core::DefaultBrushPreset::Monoline as u32;
+    fresh.dispatch(UiAction::SelectBrush { id: second }).unwrap();
+    tap(&mut fresh, "/", Modifiers::default());
+    assert!(painting_with(&fresh, first));
+    tap(&mut fresh, "/", Modifiers::default());
+    assert!(painting_with(&fresh, second));
+    invoke(&mut fresh, CommandId::Lasso);
+    tap(&mut fresh, "/", Modifiers::default());
+    assert!(painting_with(&fresh, second));
+    tap(&mut fresh, "/", Modifiers::default());
+    assert!(fresh.command(CommandId::Lasso).selected);
+    fresh.input(UiInput::StylusAction { action: StylusAction::SwitchPrevious }).unwrap();
+    assert!(painting_with(&fresh, second));
+
+    held_key(&mut fresh, "Alt_L", true, Modifiers::default());
+    assert!(sampling(&fresh));
+    tap(&mut fresh, "/", alt());
+    assert!(sampling(&fresh));
+    held_key(&mut fresh, "Alt_L", false, alt());
+    assert!(painting_with(&fresh, second));
+
+    fresh.pen(event(&fresh, 1, PenPhase::Down, 1.));
+    tap(&mut fresh, "/", Modifiers::default());
+    assert!(painting_with(&fresh, second));
+    fresh.pen(event(&fresh, 2, PenPhase::Up, 1.));
+    fresh.frame(3, 3).unwrap();
+
+    invoke(&mut fresh, CommandId::SelectAll);
+    invoke(&mut fresh, CommandId::ScaleRotate);
+    assert!(fresh.operation.active());
+    tap(&mut fresh, "/", Modifiers::default());
+    assert!(fresh.operation.active());
+    invoke(&mut fresh, CommandId::CancelTransform);
+    assert!(painting_with(&fresh, second));
+    tap(&mut fresh, "/", Modifiers::default());
+    assert!(fresh.command(CommandId::Lasso).selected);
+}
+
+#[test]
+fn transparent_paint_preset_shortcuts_toggle_and_hold_transparent_slot() {
+    let tap = |s: &mut UiSession<Recorder>, k: &str, modifiers: Modifiers| {
+        let reply = held_key(s, k, true, modifiers);
+        held_key(s, k, false, modifiers);
+        reply
+    };
+    for (preset_id, key_name, held) in [("clip-studio", "c", false), ("krita", "e", false), ("photoshop", "`", true)] {
+        let mut p = session(Platform::Gtk);
+        let mut settings = p.state.settings.clone();
+        crate::keymaps::select(&mut settings, preset_id).unwrap();
+        p.apply_settings(settings).unwrap();
+        assert!(!p.state.colors.transparent(), "{preset_id}");
+        if held {
+            held_key(&mut p, key_name, true, Modifiers::default());
+            assert!(p.state.colors.transparent(), "{preset_id}");
+            p.pen(event(&p, 1, PenPhase::Down, 1.));
+            p.pen(event(&p, 2, PenPhase::Up, 1.));
+            held_key(&mut p, key_name, false, Modifiers::default());
+            p.frame(3, 3).unwrap();
+            assert!(!p.state.colors.transparent(), "{preset_id}");
+        } else {
+            tap(&mut p, key_name, Modifiers::default());
+            assert!(p.state.colors.transparent(), "{preset_id}");
+            tap(&mut p, key_name, Modifiers::default());
+            assert!(!p.state.colors.transparent(), "{preset_id}");
+        }
+    }
+}
