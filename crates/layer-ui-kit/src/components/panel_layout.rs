@@ -186,7 +186,7 @@ impl LayerPanelLayout {
     pub fn new(body: Rect, compact: bool, m: &CapyMetrics) -> Self {
         let edge = m.drawer.layer_edge_inset;
         let gap = m.spacing.sm;
-        let across = Span::inset(edge, 0.);
+        let across = super::layer_row::layer_edge_span(m);
         let header_h = Self::header_height(m);
         let footer_h = Self::footer_height(m);
         let min_list = layers::FOOTER_SHOW_MIN_LIST_HEIGHT.max(m.layer_row_height);

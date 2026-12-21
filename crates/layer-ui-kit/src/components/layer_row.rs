@@ -89,6 +89,23 @@ pub fn layer_row_subtitle(
     else { None }
 }
 
+pub fn layer_edge_span(m: &CapyMetrics) -> Span {
+    Span::inset(m.drawer.layer_edge_inset, 0.)
+}
+
+pub fn layer_leading_slot(left: f32, m: &CapyMetrics) -> (f32, f32) {
+    let inset = match layer_edge_span(m) {
+        Span::Fill { before, .. } => before,
+        _ => 0.0,
+    };
+    (left + inset, m.control_height)
+}
+
+pub fn layer_leading_icon_center_x(left: f32, m: &CapyMetrics) -> f32 {
+    let (x, width) = layer_leading_slot(left, m);
+    x + width * 0.5
+}
+
 pub struct LayerHeaderSlots {
     pub blend: Rect,
     pub slider: Rect,
@@ -100,7 +117,7 @@ impl LayerHeaderSlots {
     pub fn compute(rect: Rect, m: &CapyMetrics) -> Self {
         let gap = m.spacing.md.min(rect.width);
         let width = (rect.width - gap) * 0.5;
-        let btn_sz = m.control_height;
+        let (_, btn_sz) = layer_leading_slot(rect.x, m);
         let blend = Rect::new(rect.x, rect.y, width, btn_sz);
         let slider = blend.translate(width + gap, 0.);
         let row2_y = blend.max_y() + m.spacing.xs;
@@ -119,9 +136,10 @@ pub struct LayerFooterSlots {
 
 impl LayerFooterSlots {
     pub fn compute(rect: Rect, count: usize, m: &CapyMetrics) -> Self {
-        let rect = place(rect, Span::inset(m.drawer.layer_edge_inset, 0.), Span::FILL);
+        let (_, slot_w) = layer_leading_slot(rect.x, m);
+        let rect = place(rect, layer_edge_span(m), Span::FILL);
         let gap = m.spacing.xs;
-        let btn_sz = m.control_height.min(rect.height).max(lm::FOOTER_BTN_MIN_SIZE);
+        let btn_sz = slot_w.min(rect.height).max(lm::FOOTER_BTN_MIN_SIZE);
         let icon_span = Span::Center { size: m.icon.md };
         let more_r = place(rect, Span::End { inset: 0.0, size: btn_sz }, Span::Center { size: btn_sz });
         let row = (0..count).fold(Flex::row().gap(gap).overflow(0.5), |f, _| f.slot(Main::Fixed(btn_sz), Span::Center { size: btn_sz }));
@@ -185,7 +203,7 @@ impl LayerRowSlots {
         let (sp, ic, dr) = (m.spacing, m.icon, m.drawer);
         let thumb_sz = dr.layer_thumb_size;
         let thumb = (Main::Fixed(thumb_sz), Span::Center { size: thumb_sz });
-        let action_btn = m.control_height;
+        let (_, action_btn) = layer_leading_slot(row.x, m);
         let mut slots = Flex::row().gap(sp.xs).slot(Main::Fixed(action_btn), Span::FILL);
         if !compact { slots = slots.slot(Main::Fixed(action_btn), Span::FILL); }
         let gutter = 3. + sp.xs;
@@ -198,7 +216,7 @@ impl LayerRowSlots {
         slots = slots.slot_after(sp.xs + sp.md, Main::Fill { min: lm::LABEL_MIN_WIDTH }, Span::FILL)
             .slot(Main::Fixed(ic.chevron), Span::FILL);
         if grip { slots = slots.slot(Main::Fixed(ic.md), Span::FILL); }
-        let inner = place(row, Span::inset(m.drawer.layer_edge_inset, 0.), Span::inset(sp.xs, 0.));
+        let inner = place(row, layer_edge_span(m), Span::inset(sp.xs, 0.));
         let mut rects = slots.place(inner).map(|(_, r)| r);
         let mut next = || rects.next().unwrap_or(Rect::ZERO);
         Self {
@@ -809,6 +827,18 @@ impl BubbleCardLayout {
         Self::compute_with_summary_lines(body, full, properties, usize::from(has_summary), m)
     }
 
+    fn disclosure_horizontal(body_x: f32, disclosure_x: f32, disclosure_max_x: f32, full: bool, m: &CapyMetrics) -> (f32, Option<f32>, f32, f32) {
+        let chevron_x = disclosure_max_x - m.spacing.panel_inset - m.icon.sm;
+        let (icon_x, text_x) = if full {
+            let icon_x = layer_leading_icon_center_x(body_x, m) - m.icon.md * 0.5;
+            (Some(icon_x), icon_x + m.icon.md + m.spacing.sm)
+        } else {
+            (None, disclosure_x + m.spacing.panel_inset)
+        };
+        let text_width = (chevron_x - m.spacing.sm - text_x).max(0.0);
+        (chevron_x, icon_x, text_x, text_width)
+    }
+
     fn disclosure_summary_lines(
         width: f32,
         full: bool,
@@ -818,8 +848,8 @@ impl BubbleCardLayout {
     ) -> usize {
         let has_summary = full && !properties && !disclosure.summary.is_empty();
         if has_summary && disclosure.import_note_warning {
-            let avail = (width - m.spacing.panel_inset * 2.0 - m.icon.md - m.icon.sm - m.spacing.sm * 2.0).max(1.0);
-            super::charts::wrapped_caption_lines(&disclosure.summary, avail, m.typography.caption, 2)
+            let (_, _, _, avail) = Self::disclosure_horizontal(0.0, 0.0, width, true, m);
+            super::charts::wrapped_caption_lines(&disclosure.summary, avail.max(1.0), m.typography.caption, 2)
         } else {
             usize::from(has_summary)
         }
@@ -860,14 +890,9 @@ impl BubbleCardLayout {
             disclosure.width -= rect.width;
             (rect, place(rect, Span::Center { size: m.icon.md }, Span::Center { size: m.icon.md }))
         });
-        let chevron = Rect::new(disclosure.max_x() - m.spacing.panel_inset - m.icon.sm, disclosure.y + (disclosure.height - m.icon.sm) * 0.5, m.icon.sm, m.icon.sm);
-        let mut x = disclosure.x + m.spacing.panel_inset;
-        let icon = full.then(|| {
-            let rect = Rect::new(x, disclosure.y + (disclosure.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);
-            x += rect.width + m.spacing.sm;
-            rect
-        });
-        let width = (chevron.x - m.spacing.sm - x).max(0.0);
+        let (chevron_x, icon_x, x, width) = Self::disclosure_horizontal(body.x, disclosure.x, disclosure.max_x(), full, m);
+        let chevron = Rect::new(chevron_x, disclosure.y + (disclosure.height - m.icon.sm) * 0.5, m.icon.sm, m.icon.sm);
+        let icon = icon_x.map(|ix| Rect::new(ix, disclosure.y + (disclosure.height - m.icon.md) * 0.5, m.icon.md, m.icon.md));
         let label_height = m.typography.body.line_height;
         let summary_height = if summary_lines > 0 { m.typography.caption.line_height * summary_lines as f32 } else { 0.0 };
         let y = disclosure.y + (disclosure.height - label_height - summary_height) * 0.5;
@@ -1300,5 +1325,41 @@ mod tests {
 
         let (_, reduced) = run(Interaction::CONTACT, true);
         assert!(reduced.declared_scales().is_empty());
+    }
+
+    #[test]
+    fn disclosure_icon_centres_on_shared_leading_layer_icon_column() {
+        use crate::components::panel_layout::LayerPanelLayout;
+        use layer_ui::{DrawerScale, HeaderSize, TileStyle};
+        let base = crate::CAPY_METRICS;
+        let cases = [
+            ("unscaled", base),
+            ("toolbar-small", base.for_drawer(DrawerScale::from_tile_height(TileStyle::Small.size()[1]))),
+            ("toolbar-medium", base.for_drawer(DrawerScale::from_tile_height(TileStyle::Medium.size()[1]))),
+            ("toolbar-large", base.for_drawer(DrawerScale::from_tile_height(TileStyle::Large.size()[1]))),
+            ("header-36", base.for_drawer(DrawerScale::from_tile_height(HeaderSize::Small.tile()))),
+            ("header-48", base.for_drawer(DrawerScale::from_tile_height(HeaderSize::Medium.tile()))),
+            ("header-60", base.for_drawer(DrawerScale::from_tile_height(HeaderSize::Large.tile()))),
+        ];
+        let layer = group_row(1);
+        for (name, m) in cases {
+            let width = m.drawer.tile_scale.map_or(280.0, DrawerScale::layers_drawer_width);
+            let body = Rect::new(12.0, 24.0, width, 480.0);
+            for properties in [false, true] {
+                let card = BubbleCardLayout::compute(body, true, properties, !properties, &m);
+                let panel = LayerPanelLayout::new(card.content, false, &m);
+                let header = LayerHeaderSlots::compute(panel.header.unwrap(), &m);
+                let footer = LayerFooterSlots::compute(panel.footer.unwrap(), 3, &m);
+                let row = LayerRowSlots::for_layer(Rect::new(panel.list.x, panel.list.y, panel.list.width, m.layer_row_height), &layer, &m);
+                let center_x = |r: Rect| r.x + r.width * 0.5;
+                let expected = layer_leading_icon_center_x(body.x, &m);
+                let disc_icon = card.icon.expect("full card disclosure icon");
+                assert!((center_x(disc_icon) - expected).abs() < 1e-4, "{name}/{properties}: disclosure icon");
+                assert!((center_x(footer.buttons[0].1) - center_x(disc_icon)).abs() < 1e-4, "{name}/{properties}: footer icon vs disclosure");
+                assert!((center_x(header.toggles[0]) - center_x(disc_icon)).abs() < 1e-4, "{name}/{properties}: header toggle vs disclosure");
+                assert!((center_x(row.eye) - center_x(disc_icon)).abs() < 1e-4, "{name}/{properties}: row eye vs disclosure");
+                assert_eq!(card.label.x, disc_icon.max_x() + m.spacing.sm, "{name}/{properties}: label follows icon");
+            }
+        }
     }
 }
