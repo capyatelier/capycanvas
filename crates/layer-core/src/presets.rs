@@ -797,23 +797,45 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             hair_drag: 1.0,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         })),
-        DefaultBrushPreset::InkWash => in_own_frame(|| BrushSnapshot {
-            color_rgba_linear: [0.022, 0.022, 0.028, 1.0],
-            ..watercolor_brush(WatercolorBrushSpec {
+        DefaultBrushPreset::InkWash => in_own_frame(|| {
+            let mut brush = watercolor_brush(WatercolorBrushSpec {
                 tip: WatercolorTip::Round,
                 diameter: 96.0,
                 follow_direction: 1.0,
                 hardness: 1.0,
-                water_load: 0.75,
-                strength: 0.36,
-                capacity: 3.0,
+                water_load: 0.85,
+                strength: watercolor_strength(0.22),
+                capacity: 2.5,
                 pull: 0.0,
                 pull_scale: 0.35,
-                character: 0.0,
-                ridge: 1.0,
-                hair_drag: 0.0,
+                character: 0.4,
+                ridge: 1.15,
+                hair_drag: 0.65,
                 conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-            })
+            });
+            brush.color_rgba_linear = [0.022, 0.022, 0.028, 1.0];
+            brush.flow = 0.62;
+            brush.wet_mix.amount_of_paint = 0.22;
+            brush.contact.as_mut().unwrap().fibers = 30.0;
+            brush.mappings = Arc::from([
+                BrushMapping {
+                    curve: BrushCurve {
+                        samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(0.65)),
+                    },
+                    ..pressure_flow(0.78, 0.34)
+                },
+                BrushMapping {
+                    sensor: BrushSensor::Speed,
+                    target: BrushTarget::Flow,
+                    combine: BrushCombine::Multiply,
+                    input_min: 120.0,
+                    input_max: 580.0,
+                    output_scale: -0.68,
+                    output_bias: 1.0,
+                    curve: BrushCurve::LINEAR,
+                },
+            ]);
+            brush
         }),
         DefaultBrushPreset::LoadedOil => in_own_frame(|| painter_brush(PainterBrushSpec {
             diameter: 480.0,
@@ -1305,7 +1327,7 @@ mod tests {
             (DefaultBrushPreset::LiftingBrush, 75, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.12, 0.0, 1.0, 1.5, 1.0, 0.0, 1.0),
             (DefaultBrushPreset::Filbert, 72, WatercolorTip::Filbert, 110.0, 0.0, 2.5, 0.75, 0.48, 1.0, 1.0, 0.8, 0.4, 1.0),
             (DefaultBrushPreset::Charger, 74, WatercolorTip::Round, 56.0, 1.0, 4.0, 1.0, watercolor_strength(0.53), 4.0, 0.408, 1.12, 0.8, 0.5),
-            (DefaultBrushPreset::InkWash, 88, WatercolorTip::Round, 96.0, 1.0, 4.0, 0.75, 0.36, 3.0, 0.21, 0.0, 1.0, 0.0),
+            (DefaultBrushPreset::InkWash, 88, WatercolorTip::Round, 96.0, 1.0, 4.0, 0.85, watercolor_strength(0.22), 2.5, 0.21, 0.4, 1.15, 0.65),
         ];
 
         let actual_order: Vec<u32> = DefaultBrushPreset::ALL
@@ -1326,7 +1348,8 @@ mod tests {
             assert_eq!(brush.shape.follow_direction, follow, "{preset:?}");
             assert!((1.5 + 2.5 * brush.hardness - sharpness).abs() < 1e-5, "{preset:?}");
             assert_eq!(brush.opacity, 1.0, "{preset:?}");
-            assert!((brush.flow - 0.54).abs() < 1e-6, "{preset:?}");
+            let expected_flow = if preset == DefaultBrushPreset::InkWash { 0.62 } else { 0.54 };
+            assert!((brush.flow - expected_flow).abs() < 1e-6, "{preset:?}");
             assert!(brush.spacing <= 0.03125, "{preset:?}");
 
             let transport = brush.transport.expect("watercolor transport");
@@ -1340,10 +1363,10 @@ mod tests {
             assert!((resolved_pull - pull).abs() < 1e-5, "{preset:?}: {resolved_pull} vs {pull}");
 
             let contact = brush.contact.expect("watercolor contact");
-            let (fibers, roughness, scale, gain, flows, distance) = if preset == DefaultBrushPreset::Charger {
-                (18.0, 0.68, 11.0, 0.4, (0.78, 0.1), 21.0)
-            } else {
-                (14.0, 0.2, 24.0, BrushContact::default().pressure_gain, (0.52, 0.16), 13.0)
+            let (fibers, roughness, scale, gain, flows, distance) = match preset {
+                DefaultBrushPreset::Charger => (18.0, 0.68, 11.0, 0.4, (0.78, 0.1), 21.0),
+                DefaultBrushPreset::InkWash => (30.0, 0.2, 24.0, BrushContact::default().pressure_gain, (0.52, 0.16), 13.0),
+                _ => (14.0, 0.2, 24.0, BrushContact::default().pressure_gain, (0.52, 0.16), 13.0),
             };
             assert_eq!(contact.fibers, fibers, "{preset:?}");
             assert_eq!(contact.edge_roughness, roughness, "{preset:?}");

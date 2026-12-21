@@ -127,7 +127,7 @@ fn stock_presets_keep_their_dabs() {
         (DefaultBrushPreset::FountainPen, 70, 0xb8776851e927f4e9u64),
         (DefaultBrushPreset::Fude, 93, 0xcdae5fedfa7c5b27u64),
         (DefaultBrushPreset::FlyingWhite, 85, 0xea02eaf5730c4eb7u64),
-        (DefaultBrushPreset::InkWash, 70, 0xf12ac46a64e837bdu64),
+        (DefaultBrushPreset::InkWash, 70, 0x9282cf773c8e804u64),
         (DefaultBrushPreset::Sketcher, 158, 0x4a83ee5c4b281bbu64),
         (DefaultBrushPreset::Chisel, 210, 0x1c68acab2a0af867u64),
         (DefaultBrushPreset::BulletTip, 204, 0x9852f3c2ecb2fa85u64),

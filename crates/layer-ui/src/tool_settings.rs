@@ -836,8 +836,9 @@ fn set_watercolor_character(brush: &mut BrushSnapshot, value: f32) -> bool {
     let Some(current) = get_watercolor_character(brush) else { return false };
     let Some(contact) = brush.contact.as_mut() else { return false };
     if current > 0.0 {
-        contact.ridge *= value / current;
-        contact.hair_drag *= value / current;
+        let ratio = value / current;
+        contact.ridge = (contact.ridge * ratio).clamp(0.0, 4.0);
+        contact.hair_drag = (contact.hair_drag * ratio).clamp(0.0, 4.0);
     }
     contact.fiber_strength = layer_core::WATERCOLOR_FIBER_PER_CHARACTER * value;
     true
