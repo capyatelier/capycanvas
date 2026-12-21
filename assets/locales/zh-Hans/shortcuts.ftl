@@ -26,6 +26,7 @@ shortcut-group-layers = 编组图层
 shortcut-select-layer-above = 选择上方图层
 shortcut-select-layer-below = 选择下方图层
 shortcut-select-layer = 选择图层
+shortcut-straight-line = 直线
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Shift

@@ -26,6 +26,7 @@ shortcut-group-layers = Agrupar camadas
 shortcut-select-layer-above = Selecionar camada acima
 shortcut-select-layer-below = Selecionar camada abaixo
 shortcut-select-layer = Selecionar camada
+shortcut-straight-line = Linha reta
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Shift

@@ -26,6 +26,7 @@ shortcut-group-layers = Ebenen gruppieren
 shortcut-select-layer-above = Ebene darüber auswählen
 shortcut-select-layer-below = Ebene darunter auswählen
 shortcut-select-layer = Ebene auswählen
+shortcut-straight-line = Gerade Linie
 shortcut-ctrl = Strg
 shortcut-alt = Alt
 shortcut-shift = Umschalt

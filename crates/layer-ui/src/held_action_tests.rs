@@ -851,3 +851,632 @@ fn select_layer_from_canvas_uses_one_request_expands_folders_and_follows_keymaps
         held_key(&mut s, "Shift_L", false, Modifiers::default());
     }
 }
+
+fn doc_to_surface(s: &UiSession<Recorder>, doc: [f32; 2]) -> [f32; 2] {
+    let p = layer_core::Affine(s.state.camera.document_to_surface()).map(layer_core::Point { x: doc[0], y: doc[1] });
+    [p.x, p.y]
+}
+
+fn surface_pen(
+    s: &UiSession<Recorder>,
+    seq: u64,
+    time_ns: u64,
+    phase: PenPhase,
+    pos: [f32; 2],
+    pressure: f32,
+    tool: layer_engine::ToolKind,
+) -> PenEvent {
+    PenEvent {
+        device_id: 1,
+        sequence: seq,
+        timestamp_ns: time_ns,
+        view_revision: s.state.camera.revision,
+        surface_position: layer_core::Point { x: pos[0], y: pos[1] },
+        pressure,
+        tilt_radians: [0.; 2],
+        twist_radians: 0.,
+        distance: 0.,
+        phase,
+        tool,
+        flags: layer_engine::SampleFlags::PRIMARY,
+    }
+}
+
+fn send_contact(
+    s: &mut UiSession<Recorder>,
+    seq: &mut u64,
+    time_ns: &mut u64,
+    tool: layer_engine::ToolKind,
+    points: &[(PenPhase, [f32; 2], f32)],
+) {
+    let kind = PointerKind::from(tool);
+    for &(phase, doc_pos, pressure) in points {
+        *seq += 1;
+        *time_ns += 8_000_000;
+        let pos = doc_to_surface(s, doc_pos);
+        let ev = surface_pen(s, *seq, *time_ns, phase, pos, pressure, tool);
+        if phase == PenPhase::Hover {
+            s.cursor_input(Some(ev));
+            continue;
+        }
+        let contact_phase = match phase {
+            PenPhase::Down => ContactPhase::Down,
+            PenPhase::Move => ContactPhase::Move,
+            PenPhase::Up => ContactPhase::Up,
+            PenPhase::Cancel => ContactPhase::Cancel,
+            PenPhase::Hover => unreachable!(),
+        };
+        s.cursor_input(Some(ev));
+        let reply = s
+            .input(UiInput::Pointer {
+                id: 1,
+                phase: contact_phase,
+                kind,
+                button: PointerButton::Primary,
+                position: pos,
+                time_ns: *time_ns,
+            })
+            .unwrap();
+        if reply.paint {
+            s.pen(ev);
+        }
+    }
+}
+
+fn preview_segments(s: &UiSession<Recorder>) -> Vec<layer_render::CursorSegment> {
+    let mut segments = Vec::new();
+    s.append_layer_overlay(&mut segments);
+    segments
+}
+
+fn assert_dabs_span_line(dabs: &[layer_render::Dab], start: [f32; 2], end: [f32; 2], label: &str) {
+    assert!(!dabs.is_empty(), "{label}: expected dabs");
+    let first = dabs.first().unwrap().center;
+    let last = dabs.last().unwrap().center;
+    let max_r = dabs.iter().map(|d| d.radii[0]).fold(0.0_f32, f32::max).max(1.0);
+    assert!(
+        (first.x - start[0]).hypot(first.y - start[1]) <= 0.5,
+        "{label}: start mismatch first={first:?} expected={start:?}"
+    );
+    assert!(
+        (last.x - end[0]).hypot(last.y - end[1]) <= max_r.max(1.5),
+        "{label}: end mismatch last={last:?} expected={end:?} r={max_r}"
+    );
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let len = dx.hypot(dy).max(1e-5);
+    for dab in dabs {
+        let cross = ((dab.center.x - start[0]) * dy - (dab.center.y - start[1]) * dx).abs() / len;
+        assert!(cross <= 0.5, "{label}: dab {:?} off line {start:?}->{end:?} by {cross}", dab.center);
+    }
+}
+
+#[test]
+fn straight_line_from_last_stroke_previews_chains_tracks_history_and_cancels() {
+    use layer_engine::ToolKind::{Mouse, Pen};
+    let shift = Modifiers { shift: true, ..Modifiers::default() };
+    for platform in Platform::ALL {
+        let mut s = session(platform);
+        let mut seq = 0u64;
+        let mut t = 1_000_000_000u64;
+
+        let reply = held_key(&mut s, "Shift_L", true, Modifiers::default());
+        assert!(reply.handled && reply.change.needs_present(), "{platform:?}: Shift wakes preview");
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::StraightLine), "{platform:?}");
+        send_contact(&mut s, &mut seq, &mut t, Mouse, &[(PenPhase::Hover, [200., 200.], 0.)]);
+        assert!(preview_segments(&s).is_empty(), "{platform:?}: no preview before any stroke");
+
+        let a = [100., 120.];
+        let b = [260., 180.];
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, a, 1.), (PenPhase::Move, b, 1.)],
+        );
+        assert_eq!(preview_segments(&s).len(), 1, "{platform:?}: Shift+drag without prior stroke previews press->pointer");
+        s.frame(t, t).unwrap();
+        assert_eq!(s.engine.backend().dabs, 0, "{platform:?}: nothing painted before release");
+        let undo_before = s.engine.undo_len();
+        send_contact(&mut s, &mut seq, &mut t, Mouse, &[(PenPhase::Up, b, 0.)]);
+        s.frame(t, t).unwrap();
+        assert_eq!(s.engine.undo_len(), undo_before + 1, "{platform:?}: one undo step");
+        assert_dabs_span_line(&s.engine.backend().recorded_dabs, a, b, "first press->release");
+        let mouse_r = s.engine.backend().recorded_dabs[0].radii[0];
+        assert!(
+            s.engine.backend().recorded_dabs.iter().all(|d| (d.radii[0] - mouse_r).abs() < 1e-3),
+            "{platform:?}: mouse line has even width"
+        );
+
+        let c = [360., 260.];
+        send_contact(&mut s, &mut seq, &mut t, Mouse, &[(PenPhase::Hover, c, 0.)]);
+        let hover = preview_segments(&s);
+        assert_eq!(hover.len(), 1, "{platform:?}: hover preview runs from last end to pointer");
+        let to_logical = s.document_to_logical();
+        let expected_from = to_logical(layer_core::Point { x: b[0], y: b[1] });
+        let expected_to = to_logical(layer_core::Point { x: c[0], y: c[1] });
+        assert!((hover[0].from[0] - expected_from[0]).hypot(hover[0].from[1] - expected_from[1]) < 0.5);
+        assert!((hover[0].to[0] - expected_to[0]).hypot(hover[0].to[1] - expected_to[1]) < 0.5);
+
+        s.engine.backend_mut().recorded_dabs.clear();
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, c, 1.), (PenPhase::Up, c, 0.)],
+        );
+        s.frame(t, t).unwrap();
+        assert_eq!(s.engine.undo_len(), undo_before + 2, "{platform:?}: chained Shift+click is one undo step");
+        assert_dabs_span_line(&s.engine.backend().recorded_dabs, b, c, "chained B->C");
+
+        let d_mid = [420., 300.];
+        let d_end = [460., 160.];
+        s.engine.backend_mut().recorded_dabs.clear();
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Pen,
+            &[
+                (PenPhase::Down, d_mid, 0.05),
+                (PenPhase::Move, [440., 220.], 0.15),
+                (PenPhase::Move, d_end, 0.08),
+            ],
+        );
+        let drag_preview = preview_segments(&s);
+        assert_eq!(drag_preview.len(), 1, "{platform:?}: Clip Studio Shift+drag preview while pen is down");
+        let expected_d_end = to_logical(layer_core::Point { x: d_end[0], y: d_end[1] });
+        assert!((drag_preview[0].to[0] - expected_d_end[0]).hypot(drag_preview[0].to[1] - expected_d_end[1]) < 0.5);
+        assert!(s.engine.backend().recorded_dabs.is_empty(), "{platform:?}: pen drag paints nothing before release");
+
+        held_key(&mut s, "Shift_L", false, shift);
+        send_contact(&mut s, &mut seq, &mut t, Pen, &[(PenPhase::Up, d_end, 0.)]);
+        s.frame(t, t).unwrap();
+        let pen_dabs = s.engine.backend().recorded_dabs.clone();
+        assert_dabs_span_line(&pen_dabs, c, d_end, "pen drag C->D with Shift released mid-drag");
+        let pen_r = pen_dabs[0].radii[0];
+        assert!(
+            pen_dabs.iter().all(|d| (d.radii[0] - pen_r).abs() < 1e-3),
+            "{platform:?}: pen line has even width across contact"
+        );
+        assert!(pen_r > 2.0 && pen_r < mouse_r - 0.5, "{platform:?}: pen line uses peak 0.15 pressure ({pen_r} vs mouse {mouse_r})");
+
+        let near = |actual: Option<layer_core::Point>, expected: [f32; 2]| {
+            actual.is_some_and(|p| (p.x - expected[0]).hypot(p.y - expected[1]) < 1e-3)
+        };
+        invoke(&mut s, CommandId::AddLayer);
+        s.frame(t, t).unwrap();
+        assert!(near(s.last_stroke_end(), d_end));
+        invoke(&mut s, CommandId::Undo);
+        invoke(&mut s, CommandId::Undo);
+        s.frame(t, t).unwrap();
+        assert!(near(s.last_stroke_end(), c), "{platform:?}: undo restores previous stroke end");
+        invoke(&mut s, CommandId::Redo);
+        s.frame(t, t).unwrap();
+        assert!(near(s.last_stroke_end(), d_end), "{platform:?}: redo restores redone stroke end");
+        invoke(&mut s, CommandId::Undo);
+        s.frame(t, t).unwrap();
+
+        let e = [220., 340.];
+        held_key(&mut s, "Shift_L", true, Modifiers::default());
+        s.engine.backend_mut().recorded_dabs.clear();
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, e, 1.), (PenPhase::Up, e, 0.)],
+        );
+        s.frame(t, t).unwrap();
+        assert_dabs_span_line(&s.engine.backend().recorded_dabs, c, e, "after undo starts from now-last end C");
+        assert!(
+            s.straight_line.history.len() <= s.engine.undo_len() + s.engine.redo_len() + 1,
+            "{platform:?}: abandoned redo entries are pruned"
+        );
+
+        let before_cancel_undo = s.engine.undo_len();
+        let before_cancel_end = s.last_stroke_end();
+        s.engine.backend_mut().recorded_dabs.clear();
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, [300., 300.], 1.), (PenPhase::Move, [350., 320.], 1.)],
+        );
+        assert_eq!(preview_segments(&s).len(), 1);
+        assert!(held_key(&mut s, "Escape", true, shift).handled);
+        held_key(&mut s, "Escape", false, shift);
+        send_contact(&mut s, &mut seq, &mut t, Mouse, &[(PenPhase::Up, [350., 320.], 0.)]);
+        s.frame(t, t).unwrap();
+        assert!(s.engine.backend().recorded_dabs.is_empty(), "{platform:?}: Escape cancels straight line");
+        assert_eq!(s.engine.undo_len(), before_cancel_undo);
+        assert_eq!(s.last_stroke_end(), before_cancel_end);
+
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, [300., 300.], 1.), (PenPhase::Move, [360., 310.], 1.)],
+        );
+        s.input(UiInput::Blur).unwrap();
+        s.frame(t, t).unwrap();
+        assert!(s.engine.backend().recorded_dabs.is_empty(), "{platform:?}: Blur cancels straight line");
+        assert_eq!(s.engine.undo_len(), before_cancel_undo);
+        assert_eq!(s.last_stroke_end(), before_cancel_end);
+
+        held_key(&mut s, "Shift_L", true, Modifiers::default());
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Pen,
+            &[
+                (PenPhase::Down, [300., 300.], 0.6),
+                (PenPhase::Move, [360., 310.], 0.6),
+                (PenPhase::Cancel, [360., 310.], 0.),
+            ],
+        );
+        s.frame(t, t).unwrap();
+        assert!(s.engine.backend().recorded_dabs.is_empty(), "{platform:?}: Cancel paints nothing");
+        assert_eq!(s.engine.undo_len(), before_cancel_undo);
+        assert_eq!(s.last_stroke_end(), before_cancel_end);
+
+        let center = s.state.camera.work_area_center();
+        s.gesture(center, center, 1.4, 0.65).unwrap();
+        invoke(&mut s, CommandId::FlipHorizontal);
+        let r_end = [310., 190.];
+        s.engine.backend_mut().recorded_dabs.clear();
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, r_end, 1.), (PenPhase::Up, r_end, 0.)],
+        );
+        s.frame(t, t).unwrap();
+        assert_dabs_span_line(&s.engine.backend().recorded_dabs, e, r_end, "rotated and flipped view");
+
+        let fresh = layer_core::Document::new(
+            layer_core::PortableId::random(),
+            1000,
+            1000,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        s.discard_closed_document(fresh).unwrap();
+        assert_eq!(s.last_stroke_end(), None, "{platform:?}: new drawing clears last stroke end");
+        send_contact(&mut s, &mut seq, &mut t, Mouse, &[(PenPhase::Hover, [200., 200.], 0.)]);
+        assert!(preview_segments(&s).is_empty(), "{platform:?}: new drawing has no hover preview before a stroke");
+        let n1 = [140., 140.];
+        let n2 = [280., 240.];
+        s.engine.backend_mut().recorded_dabs.clear();
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, n1, 1.), (PenPhase::Move, n2, 1.), (PenPhase::Up, n2, 0.)],
+        );
+        s.frame(t, t).unwrap();
+        assert_dabs_span_line(&s.engine.backend().recorded_dabs, n1, n2, "new drawing starts at press");
+        held_key(&mut s, "Shift_L", false, shift);
+    }
+}
+
+#[test]
+fn straight_line_reaches_both_ends_under_smoothing_and_keeps_even_speed_width_and_opacity() {
+    use layer_engine::ToolKind::Pen;
+    let mut seq = 0u64;
+    let mut t = 2_000_000_000u64;
+    let start = [120., 160.];
+    let end = [420., 280.];
+
+    for filter in [layer_core::InputFilter::Causal, layer_core::InputFilter::Ordered] {
+        let mut s = session(Platform::Gtk);
+        let mut brush = s.engine.configured_brush().clone();
+        brush.diameter = 24.;
+        brush.spacing = 0.08;
+        brush.stabilization.filter = filter;
+        brush.stabilization.strength = 1.0;
+        brush.stabilization.pressure_smoothing = 1.0;
+        if filter == layer_core::InputFilter::Ordered {
+            let mut opts = brush.options.as_deref().cloned().unwrap_or_default();
+            opts.motion = [1.0, 1.0, 1.0];
+            brush.options = Some(std::sync::Arc::new(opts));
+        }
+        s.engine.set_brush(brush).unwrap();
+
+        held_key(&mut s, "Shift_L", true, Modifiers::default());
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Pen,
+            &[
+                (PenPhase::Down, start, 0.3),
+                (PenPhase::Move, [260., 210.], 0.8),
+                (PenPhase::Move, end, 0.2),
+                (PenPhase::Up, end, 0.),
+            ],
+        );
+        s.frame(t, t).unwrap();
+        let dabs = s.engine.backend().recorded_dabs.clone();
+        assert_dabs_span_line(&dabs, start, end, &format!("{filter:?} max smoothing"));
+        let r0 = dabs[0].radii[0];
+        assert!(
+            dabs.iter().all(|d| (d.radii[0] - r0).abs() < 1e-3),
+            "{filter:?}: even width under max smoothing"
+        );
+        held_key(&mut s, "Shift_L", false, Modifiers { shift: true, ..Modifiers::default() });
+    }
+
+    for filter in [layer_core::InputFilter::Causal, layer_core::InputFilter::Ordered] {
+        let mut s = session(Platform::Gtk);
+        let mut brush = s.engine.configured_brush().clone();
+        brush.contact = None;
+        brush.diameter = 40.;
+        brush.spacing = 0.08;
+        brush.stabilization.filter = filter;
+        brush.stabilization.strength = 1.0;
+        brush.mappings = std::sync::Arc::from([
+            layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::Speed,
+                target: layer_core::BrushTarget::Diameter,
+                combine: layer_core::BrushCombine::Multiply,
+                input_min: 0.,
+                input_max: 2000.,
+                output_scale: 0.8,
+                output_bias: 0.2,
+                curve: layer_core::BrushCurve::LINEAR,
+            },
+            layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::Speed,
+                target: layer_core::BrushTarget::Flow,
+                combine: layer_core::BrushCombine::Multiply,
+                input_min: 0.,
+                input_max: 2000.,
+                output_scale: 0.8,
+                output_bias: 0.2,
+                curve: layer_core::BrushCurve::LINEAR,
+            },
+            layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::Speed,
+                target: layer_core::BrushTarget::Opacity,
+                combine: layer_core::BrushCombine::Multiply,
+                input_min: 0.,
+                input_max: 2000.,
+                output_scale: 0.8,
+                output_bias: 0.2,
+                curve: layer_core::BrushCurve::LINEAR,
+            },
+        ]);
+        s.engine.set_brush(brush).unwrap();
+        held_key(&mut s, "Shift_L", true, Modifiers::default());
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Pen,
+            &[(PenPhase::Down, start, 1.), (PenPhase::Move, end, 1.), (PenPhase::Up, end, 0.)],
+        );
+        s.frame(t, t).unwrap();
+        let dabs = s.engine.backend().recorded_dabs.clone();
+        assert_dabs_span_line(&dabs, start, end, &format!("speed-mapped {filter:?} brush"));
+        let r0 = dabs[0].radii[0];
+        let f0 = dabs[0].flow;
+        assert!(dabs.iter().all(|d| (d.radii[0] - r0).abs() < 1e-3), "{filter:?}: speed-mapped diameter stays even: {r0}");
+        assert!(dabs.iter().all(|d| (d.flow - f0).abs() < 1e-3), "{filter:?}: speed-mapped flow/opacity stays even: {f0}");
+        if filter == layer_core::InputFilter::Causal {
+            assert!(r0 > 4.5 && r0 < 19.5, "causal speed is ordinary, not zero or infinite: radius={r0}");
+            assert!(f0 > 0.25 && f0 < 0.95, "causal flow/opacity reflects ordinary speed, not zero or infinite: flow={f0}");
+        }
+        held_key(&mut s, "Shift_L", false, Modifiers { shift: true, ..Modifiers::default() });
+    }
+
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::BulletTip as u32 }).unwrap();
+    held_key(&mut s, "Shift_L", true, Modifiers::default());
+    send_contact(
+        &mut s,
+        &mut seq,
+        &mut t,
+        Pen,
+        &[(PenPhase::Down, start, 1.), (PenPhase::Move, end, 1.), (PenPhase::Up, end, 0.)],
+    );
+    s.frame(t, t).unwrap();
+    let bullet_dabs = s.engine.backend().recorded_dabs.clone();
+    assert_dabs_span_line(&bullet_dabs, start, end, "BulletTip speed-mapped preset");
+    let bf0 = bullet_dabs[0].flow;
+    assert!(bullet_dabs.iter().all(|d| (d.flow - bf0).abs() < 1e-3), "BulletTip flow stays even: {bf0}");
+    assert!(bf0 > 0.91 && bf0 < 1.13, "BulletTip flow reflects ordinary speed, not zero or max: {bf0}");
+    held_key(&mut s, "Shift_L", false, Modifiers { shift: true, ..Modifiers::default() });
+}
+
+#[test]
+fn straight_line_works_across_brush_tools_targets_and_keymaps() {
+    use layer_engine::ToolKind::Mouse;
+    let shift = Modifiers { shift: true, ..Modifiers::default() };
+    for platform in Platform::ALL {
+        let mut s = session(platform);
+        let mut seq = 0u64;
+        let mut t = 3_000_000_000u64;
+
+        s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Monoline as u32 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.5 }).unwrap();
+        let cmd_shift = Modifiers { command: true, shift: true, alt: false };
+        let primary = if platform.apple() { "Meta_L" } else { "Control_L" };
+        held_key(&mut s, "Shift_L", true, Modifiers::default());
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::StraightLine), "{platform:?}");
+        held_key(&mut s, " ", true, shift);
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::Rotate), "{platform:?}: Shift+Space still rotates");
+        held_key(&mut s, " ", false, shift);
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::StraightLine), "{platform:?}");
+        held_key(&mut s, primary, true, cmd_shift);
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::PickLayer), "{platform:?}: Ctrl+Shift still selects layer");
+        held_key(&mut s, primary, false, shift);
+        let hardness_before = s.state.tool_settings.iter().find(|f| f.id == "hardness").unwrap().value;
+        assert!(held_key(&mut s, "[", true, shift).handled, "{platform:?}: Shift+[ still steps hardness");
+        held_key(&mut s, "[", false, shift);
+        let hardness_after = s.state.tool_settings.iter().find(|f| f.id == "hardness").unwrap().value;
+        assert!(hardness_after < hardness_before, "{platform:?}: Shift+[ decreased hardness");
+        held_key(&mut s, "Shift_L", false, shift);
+
+        invoke(&mut s, CommandId::SelectionBrush);
+        held_key(&mut s, "Shift_L", true, Modifiers::default());
+        assert_ne!(s.navigation_mode(), Some(NavigationMode::StraightLine), "{platform:?}: Selection Brush keeps Shift for add");
+        held_key(&mut s, "Shift_L", false, shift);
+
+        for tool_cmd in [CommandId::Gradient, CommandId::Fill, CommandId::Move, CommandId::Crop] {
+            invoke(&mut s, tool_cmd);
+            held_key(&mut s, "Shift_L", true, Modifiers::default());
+            assert_ne!(s.navigation_mode(), Some(NavigationMode::StraightLine), "{platform:?}: {tool_cmd:?} keeps Shift free");
+            held_key(&mut s, "Shift_L", false, shift);
+            if tool_cmd == CommandId::Crop {
+                invoke(&mut s, CommandId::CancelTransform);
+            }
+        }
+
+        for (tool_cmd, expected_start, target_end) in [
+            (CommandId::Eraser, [150., 150.], [300., 220.]),
+            (CommandId::Blend, [300., 220.], [160., 240.]),
+        ] {
+            invoke(&mut s, tool_cmd);
+            let undo = s.engine.undo_len();
+            s.engine.backend_mut().recorded_dabs.clear();
+            held_key(&mut s, "Shift_L", true, Modifiers::default());
+            assert_eq!(s.navigation_mode(), Some(NavigationMode::StraightLine), "{platform:?}: {tool_cmd:?}");
+            send_contact(
+                &mut s,
+                &mut seq,
+                &mut t,
+                Mouse,
+                &[(PenPhase::Down, expected_start, 1.), (PenPhase::Move, target_end, 1.), (PenPhase::Up, target_end, 0.)],
+            );
+            held_key(&mut s, "Shift_L", false, shift);
+            s.frame(t, t).unwrap();
+            assert_eq!(s.engine.undo_len(), undo + 1, "{platform:?}: {tool_cmd:?} commits one undo step");
+            assert_dabs_span_line(&s.engine.backend().recorded_dabs, expected_start, target_end, &format!("{tool_cmd:?}"));
+        }
+
+        invoke(&mut s, CommandId::Pen);
+        let active_id = occurrence_token(s.engine.document().working.occurrence.unwrap());
+        s.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: active_id, replace: false } }).unwrap();
+        assert!(s.engine.document().working.target.is_some_and(layer_core::SourceTarget::is_coverage));
+        let mask_undo = s.engine.undo_len();
+        s.engine.backend_mut().recorded_dabs.clear();
+        held_key(&mut s, "Shift_L", true, Modifiers::default());
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, [300., 160.], 1.), (PenPhase::Up, [300., 160.], 0.)],
+        );
+        held_key(&mut s, "Shift_L", false, shift);
+        s.frame(t, t).unwrap();
+        assert_eq!(s.engine.undo_len(), mask_undo + 1, "{platform:?}: layer mask straight line commits one undo step");
+        assert_dabs_span_line(&s.engine.backend().recorded_dabs, [160., 240.], [300., 160.], "layer mask");
+        invoke(&mut s, CommandId::EditLayerContent);
+
+        invoke(&mut s, CommandId::SelectAll);
+        let sel_undo = s.engine.undo_len();
+        s.engine.backend_mut().recorded_dabs.clear();
+        held_key(&mut s, "Shift_L", true, Modifiers::default());
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, [200., 260.], 1.), (PenPhase::Up, [200., 260.], 0.)],
+        );
+        held_key(&mut s, "Shift_L", false, shift);
+        s.frame(t, t).unwrap();
+        assert_eq!(s.engine.undo_len(), sel_undo + 1, "{platform:?}: active selection straight line commits one undo step");
+        assert_dabs_span_line(&s.engine.backend().recorded_dabs, [300., 160.], [200., 260.], "active selection");
+        invoke(&mut s, CommandId::Deselect);
+
+        invoke(&mut s, CommandId::QuickMask);
+        s.engine.backend_mut().selection_updates.clear();
+        let qm_undo = s.engine.undo_len();
+        held_key(&mut s, "Shift_L", true, Modifiers::default());
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::StraightLine), "{platform:?}: Quick Mask");
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, [320., 180.], 1.), (PenPhase::Up, [320., 180.], 0.)],
+        );
+        held_key(&mut s, "Shift_L", false, shift);
+        s.frame(t, t).unwrap();
+        assert!(!s.engine.backend().selection_updates.is_empty(), "{platform:?}: Quick Mask straight line paints selection");
+        let qm_id = s.engine.backend().selection_updates.last().unwrap().id;
+        s.engine.backend_mut().selection_reply = Some(layer_render::SelectionPaintResult {
+            changed: true,
+            request_id: qm_id,
+            pixels: std::sync::Arc::new(
+                layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff]).unwrap(),
+            ),
+        });
+        t += 16_000_000;
+        s.frame(t, t).unwrap();
+        assert_eq!(s.engine.undo_len(), qm_undo + 1, "{platform:?}: Quick Mask straight line commits one undo step");
+        invoke(&mut s, CommandId::ReturnToArtwork);
+
+        invoke(&mut s, CommandId::NewVectorLayer);
+        s.frame(t, t).unwrap();
+        let vector_layer = s.engine.document().working.occurrence.unwrap();
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, [100., 100.], 1.), (PenPhase::Move, [200., 100.], 1.), (PenPhase::Up, [200., 100.], 0.)],
+        );
+        let paths_before = s.engine.document().scene().vector_layer(vector_layer).unwrap().paths().count();
+        let undo_before = s.engine.undo_len();
+        held_key(&mut s, "Shift_L", true, Modifiers::default());
+        send_contact(
+            &mut s,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, [200., 260.], 1.), (PenPhase::Up, [200., 260.], 0.)],
+        );
+        held_key(&mut s, "Shift_L", false, shift);
+        assert_eq!(s.engine.undo_len(), undo_before + 1, "{platform:?}: vector straight line is one undo step");
+        assert!(
+            s.engine.document().scene().vector_layer(vector_layer).unwrap().paths().count() > paths_before,
+            "{platform:?}: vector straight line adds path"
+        );
+
+        let mut ks = session(platform);
+        ks.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
+        ks.dispatch(UiAction::Preferences { action: PreferenceAction::SelectKeymap { id: "krita".into() } }).unwrap();
+        ks.dispatch(UiAction::CloseSettings).unwrap();
+        held_key(&mut ks, "Shift_L", true, Modifiers::default());
+        assert_eq!(ks.navigation_mode(), Some(NavigationMode::BrushSize), "{platform:?}: Krita Shift keeps brush size");
+        held_key(&mut ks, "Shift_L", false, shift);
+        held_key(&mut ks, "v", true, Modifiers::default());
+        assert_eq!(ks.navigation_mode(), Some(NavigationMode::StraightLine), "{platform:?}: Krita V holds StraightLine");
+        let undo = ks.engine.undo_len();
+        send_contact(
+            &mut ks,
+            &mut seq,
+            &mut t,
+            Mouse,
+            &[(PenPhase::Down, [120., 120.], 1.), (PenPhase::Move, [240., 200.], 1.), (PenPhase::Up, [240., 200.], 0.)],
+        );
+        held_key(&mut ks, "v", false, Modifiers::default());
+        ks.frame(t, t).unwrap();
+        assert_eq!(ks.engine.undo_len(), undo + 1, "{platform:?}: Krita V paints straight line");
+        assert_dabs_span_line(&ks.engine.backend().recorded_dabs, [120., 120.], [240., 200.], "Krita V");
+        invoke(&mut ks, CommandId::Move);
+        held_key(&mut ks, "v", true, Modifiers::default());
+        assert_ne!(ks.navigation_mode(), Some(NavigationMode::StraightLine), "{platform:?}: Krita V stays off on Move tool");
+        held_key(&mut ks, "v", false, Modifiers::default());
+    }
+}

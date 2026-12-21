@@ -26,6 +26,7 @@ shortcut-group-layers = จัดกลุ่มเลเยอร์
 shortcut-select-layer-above = เลือกเลเยอร์ด้านบน
 shortcut-select-layer-below = เลือกเลเยอร์ด้านล่าง
 shortcut-select-layer = เลือกเลเยอร์
+shortcut-straight-line = เส้นตรง
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Shift

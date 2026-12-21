@@ -26,6 +26,7 @@ shortcut-group-layers = Group layers
 shortcut-select-layer-above = Select layer above
 shortcut-select-layer-below = Select layer below
 shortcut-select-layer = Select layer
+shortcut-straight-line = Straight line
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Shift

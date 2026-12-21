@@ -26,6 +26,7 @@ shortcut-group-layers = Agrupar capas
 shortcut-select-layer-above = Seleccionar capa superior
 shortcut-select-layer-below = Seleccionar capa inferior
 shortcut-select-layer = Seleccionar capa
+shortcut-straight-line = Línea recta
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Mayús

@@ -43,6 +43,8 @@ pub(crate) mod calibration;
 mod targeted_curve;
 #[path = "navigation.rs"]
 mod navigation;
+#[path = "straight_line.rs"]
+mod straight_line;
 #[path = "brush_size_drag.rs"]
 pub(crate) mod brush_size_drag;
 #[path = "held_actions.rs"]
@@ -352,6 +354,7 @@ pub struct UiSession<R: CanvasRenderer> {
     host_attention: bool,
     touch: TouchGesture,
     navigation: navigation::Navigation,
+    straight_line: straight_line::StraightLineState,
     navigator_drag: Option<[f32; 2]>,
     effect_gesture: Option<effects::EffectGesture>,
     pub(crate) filter_trial: Option<filter_trial::FilterTrial>,
@@ -674,6 +677,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             host_attention: false,
             touch: TouchGesture::default(),
             navigation: Default::default(),
+            straight_line: Default::default(),
             navigator_drag: None,
             effect_gesture: None,
             filter_trial: None,
@@ -1177,6 +1181,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return false;
         };
         let resizing = self.navigation_mode().is_some_and(NavigationMode::resizes_brush);
+        let straight_line = self.navigation_mode() == Some(NavigationMode::StraightLine);
         if resizing {
             event.phase = PenPhase::Hover;
             if let Some([x, y]) = self.interaction.pointer.and_then(|p| p.navigation).map(|contact| contact.origin) {
@@ -1198,7 +1203,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     LayerCanvasTool::Figure { shape, .. } if self.figure_options.needs_path(shape) => self.state.colors.transparent(),
                     _ => false,
                 }) || self.engine.document().drawing_content().is_none() && !self.vector_tool_accepts() } };
-        if !resizing && (self.interaction.navigation.is_some() || self.interaction.pointer.is_some_and(|p| !p.paint))
+        if !resizing && !straight_line && (self.interaction.navigation.is_some() || self.interaction.pointer.is_some_and(|p| !p.paint))
             || resizing && !painting
             || self.layer_interaction.tool.navigation().is_some()
             || self.interaction.facts.popup_open
@@ -1822,7 +1827,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             reply.handled = true;
                             return Ok(reply);
                         }
-                        let cancelled = self.cancel_layer_gesture()? | self.cancel_vector_stroke();
+                        let cancelled = self.cancel_layer_gesture()? | self.cancel_vector_stroke() | self.cancel_straight_line(true);
                         if cancelled || !self.canvas_contact_idle() {
                             if cancelled {
                                 self.interaction.pointer = None;
@@ -2014,9 +2019,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     reply.change = self.changed(regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION | regions::COLOR_PREVIEW, true);
                 }
                 self.eyedropper.cancel();
+                let straight_line_cancelled = self.cancel_straight_line(false);
                 if !self.stroke_contact_active() && self.cancel_layer_contact()? {
                     reply.cancel_paint = true;
                     reply.change = self.changed(regions::DOCUMENT, true);
+                }
+                if straight_line_cancelled {
+                    reply.cancel_paint = true;
+                    reply.change = reply.change.merged(self.changed(0, true));
                 }
                 self.cursor_input(None);
                 let change = self.cancel_navigation_contact()?;
@@ -5875,6 +5885,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.hold_switch_pen(event) { return; }
         if event.tool == layer_engine::ToolKind::Finger && self.finger.withdrawn { return; }
         let Some(event)=self.filter_pen(event) else {return;};
+        if self.straight_line_pen(event) { return; }
         if event.flags.contains(layer_engine::SampleFlags::CORRECTION) { return self.admit_pen(event); }
         if event.phase == PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
             self.navigation.pinch = None;
@@ -5945,7 +5956,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.selection_tools.start_modifiers = self.interaction.modifiers;
         }
         let notice = self.notice_id();
+        let checkpoint_before = self.engine.checkpoint();
+        let end_doc = (event.phase == PenPhase::Up
+            && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
+            && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
+            && Self::draws_with_brush(self.layer_interaction.tool)
+            && self.eyedropper.picking.previous.is_none())
+        .then(|| self.state.camera.input_transform().map(event.surface_position))
+        .filter(|point| point.x.is_finite() && point.y.is_finite());
         let result = self.pen_inner(event);
+        if result.is_ok() && let Some(end_doc) = end_doc {
+            self.note_stroke_up(checkpoint_before, end_doc);
+        }
         if result.is_err() { (self.selection_tools.gesture_mode, self.selection_tools.start_modifiers) = gesture; }
         if result.is_ok() && event.phase == PenPhase::Down {
             self.dismiss_notice_unless_raised(notice);
@@ -6462,6 +6484,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let revision = self.engine.document().revision;
         let working_generation = self.engine.document().working.generation;
         changed |= self.poll_selection_paint()?;
+        self.settle_straight_line_history();
         let tool_before=self.layer_interaction.tool;
         changed |= self.poll_content_bounds();
         changed |= self.poll_conversion();
@@ -6541,6 +6564,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         changed |= self.advance_simplify_paths(now_ns);
         changed |= self.poll_region_tool()?;
         changed |= self.poll_deferred_edits();
+        self.settle_straight_line_history();
         if std::mem::take(&mut self.operation.changed) {
             changed |= regions::BRUSH;
         }
@@ -8583,7 +8607,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn pointer_contact_paints(&self, kind: PointerKind, button: PointerButton, position: [f32; 2]) -> bool {
         self.filter_trial.is_none()
             && button == PointerButton::Primary
-            && self.interaction.navigation.is_none()
+            && self.interaction.navigation.as_ref().is_none_or(|(_, mode)| *mode == NavigationMode::StraightLine)
             && self.layer_interaction.tool.navigation().is_none()
             && !self.clone_source_contact(kind, position)
     }
@@ -8643,6 +8667,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn navigation_idle(&self) -> bool { !self.paint_contact_busy() && self.contact_idle(true) }
     fn contact_idle(&self, navigation: bool) -> bool {
         !self.painted_selections.has_contact()
+            && !self.straight_line_active()
             && !self.deferred_contact().unwrap_or(self.pen_contact)
             && !self.vector_contact()
             && self.effect_gesture.is_none()

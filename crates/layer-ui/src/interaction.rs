@@ -278,6 +278,7 @@ pub enum NavigationMode {
     BrushSize,
     BrushSizeFromSmallest,
     PickLayer,
+    StraightLine,
 }
 impl NavigationMode {
     pub(crate) const fn resizes_brush(self) -> bool { matches!(self, Self::BrushSize | Self::BrushSizeFromSmallest) }

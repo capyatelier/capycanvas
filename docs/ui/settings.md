@@ -202,7 +202,11 @@ uses the straight drag distance in any direction at the same zoom-scaled rate.
 Escape puts the size back. Holding Ctrl+Shift and clicking picks the topmost
 visible layer whose pixels cover that point by at least 5% (Ctrl while using Move
 in Photoshop Style and Affinity Style; R in Krita Style, where Shift+Space still
-rotates). Any key or button
+rotates). With a brush-painting tool, holding Shift (V in Krita Style) previews
+and draws a straight line from the end of the last stroke to the release point,
+or from press to release when no earlier stroke exists in the drawing, using
+even pressure and exact endpoints while keeping Shift free for Selection Brush
+and tools with their own Shift behavior. Any key or button
 can be a modifier key, alone or with Shift, Ctrl or Alt, including the right mouse
 button, letters, F13–F24, gamepad and tablet pad buttons. By default the right mouse
 button pans (and samples color in Clip Studio Paint Style); the middle button always

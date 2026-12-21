@@ -526,6 +526,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.editor.history_reaches(checkpoint)
     }
 
+    pub fn history_contains(&self, checkpoint: u64) -> bool {
+        self.editor.history_contains(checkpoint)
+    }
+
     pub fn view(&self) -> ViewState {
         self.view
     }
@@ -4167,9 +4171,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let untilted = !event.flags.contains(SampleFlags::MEASURED_TILT)
             && event.tilt_radians == [0.; 2]
             && brush.contact.is_some_and(|contact| contact.dry.is_some());
-        let taper = brush.taper.for_input(event.tool.is_pen());
+        let exact = event.flags.contains(SampleFlags::EXACT);
+        let taper = brush.taper.for_input(event.tool.is_pen() || exact);
         let scale = input_scale.map(|scale| scale.max(f32::EPSILON));
         if !untilted
+            && !exact
             && taper == brush.taper
             && scale.is_none_or(|scale| scale == brush.stabilization.input_scale)
         {
@@ -4179,6 +4185,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         resolved.taper = taper;
         if untilted && let Some(contact) = &mut resolved.contact {
             contact.dry = contact.dry.map(layer_core::BrushDryMedia::without_tilt);
+        }
+        if exact {
+            resolved.stabilization.strength = 0.0;
+            resolved.stabilization.pressure_smoothing = 0.0;
         }
         if let Some(scale) = scale {
             resolved.stabilization.input_scale = scale;
@@ -4217,7 +4227,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             is_pen, tilt_measured, zoom: layer_core::OrderedStrokeContext::positive_or_one(zoom),
             display_scale: self.settings.display_scale,
             pressure_enabled: is_pen || finger_force.is_some(), finger_force,
-            view_rotation, in_pad, destep_until, ..Default::default()
+            view_rotation, in_pad, exact: event.flags.contains(SampleFlags::EXACT), destep_until, ..Default::default()
         }
     }
 

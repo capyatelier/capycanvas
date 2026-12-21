@@ -149,6 +149,7 @@ pub(super) fn command_mode(command: CommandId) -> Option<NavigationMode> {
 }
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn append_navigation_overlay(&self, segments: &mut Vec<layer_render::CursorSegment>) {
+        self.append_straight_line_overlay(segments);
         let Some(pointer) = self.interaction.pointer else { return };
         let Some(contact) = pointer.navigation.filter(|c| c.zoom.drag == ZoomDrag::Area && c.dragged && matches!(c.mode, NavigationMode::Zoom | NavigationMode::ZoomOut)) else { return };
         let dpi = self.logical_viewport.map_or(1., |v| self.state.camera.viewport[0] as f32 / v[0]);
@@ -282,7 +283,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
                     self.navigation_gesture(center, center, 1., delta, true)
                 }
-                NavigationMode::BrushSize | NavigationMode::BrushSizeFromSmallest | NavigationMode::PickLayer => Ok(UiChange::default()),
+                NavigationMode::BrushSize | NavigationMode::BrushSizeFromSmallest | NavigationMode::PickLayer | NavigationMode::StraightLine => Ok(UiChange::default()),
             };
         }
         if phase != ContactPhase::Up { return Ok(UiChange::default()); }

@@ -52,6 +52,7 @@ shortcut-select-layer-above = Pilih lapisan di atas
 
 shortcut-select-layer-below = Pilih lapisan di bawah
 shortcut-select-layer = Pilih lapisan
+shortcut-straight-line = Garis lurus
 
 shortcut-ctrl = Ctrl
 

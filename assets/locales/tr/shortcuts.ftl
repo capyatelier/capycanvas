@@ -26,6 +26,7 @@ shortcut-group-layers = Katmanları grupla
 shortcut-select-layer-above = Üstteki katmanı seç
 shortcut-select-layer-below = Alttaki katmanı seç
 shortcut-select-layer = Katmanı seç
+shortcut-straight-line = Düz çizgi
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Shift

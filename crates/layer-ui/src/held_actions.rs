@@ -140,6 +140,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn release_keys(&mut self) -> Result<UiChange, String> {
         let previous_modifiers = self.interaction.modifiers;
+        let had_straight_line = self.navigation_mode() == Some(NavigationMode::StraightLine);
         if self.interaction.navigation.as_ref().is_some_and(|(key, _)| self.interaction.pressed.contains(key)) {
             self.interaction.navigation = None;
         }
@@ -149,6 +150,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.interaction.secondary_pointer = None;
         self.interaction.modifiers = Modifiers::default();
         let (mut change, _) = self.sync_modifier_keys(false)?;
+        if had_straight_line {
+            change = change.merged(self.changed(0, true));
+        }
         if let Some(key) = self.interaction.spring.as_ref().map(|spring| spring.key.clone()) {
             change = change.merged(self.release_spring(&key));
         }
@@ -186,6 +190,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let target = hold.actions.get(&category)?.clone();
                     if crate::shortcuts::BRUSH_SIZE_DRAGS.contains(&target.as_str()) && !self.can_drag_brush_size() { return None; }
                     if target == crate::shortcuts::PICK_LAYER && self.cropping() { return None; }
+                    if target == crate::shortcuts::STRAIGHT_LINE && !self.can_draw_straight_line() { return None; }
                     let keys = parts(&hold.key);
                     keys.iter().all(|k| pressed.contains(k)).then(|| (keys, hold_token(&hold.key), target))
                 })
@@ -204,6 +209,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if desired == self.interaction.modifier_holds {
             return Ok((UiChange::default(), false));
         }
+        let had_straight_line = self.interaction.navigation.as_ref().is_some_and(|(_, m)| *m == NavigationMode::StraightLine);
         let mut change = UiChange::default();
         for (token, target) in std::mem::take(&mut self.interaction.modifier_holds) {
             if !desired.contains(&(token.clone(), target)) {
@@ -233,6 +239,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         self.interaction.modifier_holds = desired;
+        let has_straight_line = self.interaction.navigation.as_ref().is_some_and(|(_, m)| *m == NavigationMode::StraightLine);
+        if had_straight_line != has_straight_line {
+            change = change.merged(self.changed(0, true));
+        }
         Ok((change, true))
     }
 

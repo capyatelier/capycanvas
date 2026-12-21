@@ -3225,6 +3225,9 @@ impl Editor {
     pub fn history_reaches(&self, checkpoint: u64) -> bool {
         self.checkpoint == checkpoint || self.undo.iter().any(|entry| entry.checkpoint == checkpoint)
     }
+    pub fn history_contains(&self, checkpoint: u64) -> bool {
+        self.history_reaches(checkpoint) || self.redo.iter().any(|entry| entry.checkpoint == checkpoint)
+    }
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

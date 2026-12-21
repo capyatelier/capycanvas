@@ -26,6 +26,7 @@ shortcut-group-layers = Regrouper les calques
 shortcut-select-layer-above = Sélectionner le calque supérieur
 shortcut-select-layer-below = Sélectionner le calque inférieur
 shortcut-select-layer = Sélectionner le calque
+shortcut-straight-line = Ligne droite
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Maj

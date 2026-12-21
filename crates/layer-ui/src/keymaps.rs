@@ -67,7 +67,7 @@ pub(crate) fn preset(id: &str) -> Option<&'static ParsedPreset> {
 pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
     KeymapPreset {
         id: "capy",
-        revision: 7,
+        revision: 8,
         title: crate::APP_NAME,
         app: "CapyCanvas",
         source: "Capy Canvas defaults",
@@ -146,7 +146,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
     },
     KeymapPreset {
         id: "krita",
-        revision: 8,
+        revision: 9,
         title: "Krita Style",
         app: "Krita",
         source: "Krita 5.3 manual default shortcuts, US layout; checked 2026-09-25",
@@ -160,6 +160,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
         keys: &[
             ("canvas.brush_size", &["primary+alt", "shift"]),
             ("canvas.pick_layer", &["r"]),
+            ("canvas.straight_line", &["v"]),
             ("command.RotateView", &[]),
             ("command.PasteAsNewImage", &["primary+shift+n"]),
             ("command.PasteAtCursor", &["primary+alt+v"]),

@@ -26,6 +26,7 @@ shortcut-group-layers = 將圖層組成群組
 shortcut-select-layer-above = 選取上方圖層
 shortcut-select-layer-below = 選取下方圖層
 shortcut-select-layer = 選取圖層
+shortcut-straight-line = 直線
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Shift

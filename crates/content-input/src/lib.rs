@@ -56,6 +56,7 @@ impl SampleFlags {
     pub const INDIRECT_POINTER: Self = Self(1 << 6);
     pub const BARREL_TWIST: Self = Self(1 << 7);
     pub const MEASURED_TILT: Self = Self(1 << 8);
+    pub const EXACT: Self = Self(1 << 9);
     pub const DEVICE: Self = Self(Self::UNCLASSIFIED.0 | Self::INVERTED.0 | Self::INDIRECT_POINTER.0 | Self::BARREL_TWIST.0 | Self::MEASURED_TILT.0);
 
     pub const fn contains(self, flag: Self) -> bool {

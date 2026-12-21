@@ -154,6 +154,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn begin_vector_stroke(&self, id: u64, event: PenEvent, offset: [f64; 2], tolerance: f64) -> VectorStroke {
         let mut stroke = VectorStroke::new(id, self.stroke_brush(&event), self.configured_pressure_curve().clone(), offset,
             self.instant_feedback(), self.view().document_to_surface, tolerance);
+        if event.flags.contains(SampleFlags::EXACT) {
+            let mut ctx = layer_core::OrderedStrokeContext::for_view(true, stroke.brush.stabilization.input_scale, 1.0);
+            ctx.exact = true;
+            stroke.generator.reset_for_stroke_with_context(StrokeId(id), &stroke.brush, ctx);
+        }
         self.push_vector_stroke(&mut stroke, event);
         stroke
     }

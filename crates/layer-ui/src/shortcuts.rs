@@ -452,6 +452,7 @@ pub struct HoldKey {
 const BRUSH_SIZE_DRAG: &str = "canvas.brush_size";
 const BRUSH_SIZE_FROM_SMALLEST: &str = "canvas.brush_size_from_smallest";
 pub(crate) const PICK_LAYER: &str = "canvas.pick_layer";
+pub(crate) const STRAIGHT_LINE: &str = "canvas.straight_line";
 pub(crate) const BRUSH_SIZE_DRAGS: [&str; 2] = [BRUSH_SIZE_DRAG, BRUSH_SIZE_FROM_SMALLEST];
 pub(crate) const BRUSH_SHIFT_CONTEXTS: [ToolCategory; 6] = [
     ToolCategory::Drawing,
@@ -465,7 +466,7 @@ fn hold_key_contexts<'a>(definition: &'a ShortcutDefinition, key: &KeyChord) -> 
     let bare = !key.command && !key.shift && !key.alt;
     match (definition.id.as_str(), key.key.as_str(), bare) {
         ("hold.eyedropper", RIGHT_MOUSE_BUTTON, _) => (&crate::shortcut_page::CONTEXTS, None),
-        (BRUSH_SIZE_DRAG, "shift", true) => (&BRUSH_SHIFT_CONTEXTS, None),
+        (BRUSH_SIZE_DRAG | STRAIGHT_LINE, "shift", true) => (&BRUSH_SHIFT_CONTEXTS, None),
         (PICK_LAYER, "control", true) => (&[ToolCategory::MoveTransform], Some("command.Move")),
         _ => match &definition.scope {
             BindingScope::Tools { categories } => (categories.as_slice(), None),
@@ -490,7 +491,7 @@ pub const ERASER_END_TOOLS: [CommandId; 6] =
 /// The held variant of a press action, if it has one.
 pub fn hold_id(target: &str) -> Option<String> {
     match target {
-        BRUSH_SIZE_DRAG | BRUSH_SIZE_FROM_SMALLEST | PICK_LAYER => Some(target.into()),
+        BRUSH_SIZE_DRAG | BRUSH_SIZE_FROM_SMALLEST | PICK_LAYER | STRAIGHT_LINE => Some(target.into()),
         "command.Eyedropper" => Some("hold.eyedropper".into()),
         "command.Eraser" => Some("hold.eraser".into()),
         "command.Move" => Some("hold.move".into()),
@@ -504,7 +505,7 @@ pub fn hold_id(target: &str) -> Option<String> {
 /// The press action a held binding belongs to.
 pub fn hold_target(id: &str) -> Option<String> {
     match id {
-        BRUSH_SIZE_DRAG | BRUSH_SIZE_FROM_SMALLEST | PICK_LAYER => Some(id.into()),
+        BRUSH_SIZE_DRAG | BRUSH_SIZE_FROM_SMALLEST | PICK_LAYER | STRAIGHT_LINE => Some(id.into()),
         "hold.eyedropper" => Some("command.Eyedropper".into()),
         "hold.eraser" => Some("command.Eraser".into()),
         "hold.move" => Some("command.Move".into()),
@@ -807,6 +808,7 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         "hold.eyedropper" | "hold.command.CloneSourceArm" => key("alt", false, false),
         BRUSH_SIZE_DRAG => KeyChord { key: "alt".into(), command: true, shift: false, alt: false },
         PICK_LAYER => KeyChord { key: "shift".into(), command: true, shift: false, alt: false },
+        STRAIGHT_LINE => KeyChord { key: "shift".into(), command: false, shift: false, alt: false },
         "tool_setting.size.decrease" => key("[", false, false),
         "tool_setting.size.increase" => key("]", false, false),
         "tool_setting.hardness.decrease" => return vec![key("[", false, true), key("{", false, true)],
@@ -1045,6 +1047,7 @@ fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSec
         (BRUSH_SIZE_DRAG, MessageId::TOOL_SETTING_SIZE, crate::NavigationMode::BrushSize, ShortcutSection::Painting),
         (BRUSH_SIZE_FROM_SMALLEST, MessageId::SHORTCUT_BRUSH_SIZE_FROM_SMALLEST, crate::NavigationMode::BrushSizeFromSmallest, ShortcutSection::Painting),
         (PICK_LAYER, MessageId::SHORTCUT_SELECT_LAYER, crate::NavigationMode::PickLayer, ShortcutSection::Layer),
+        (STRAIGHT_LINE, MessageId::SHORTCUT_STRAIGHT_LINE, crate::NavigationMode::StraightLine, ShortcutSection::Painting),
     ].map(|(id, label, mode, section)| (
         ShortcutDefinition {
             id: id.into(),
