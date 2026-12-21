@@ -254,6 +254,10 @@ impl MountedDockSurface {
         let (base_theme, loc) = (&f.theme, &snapshot.settings.localization);
         let Some(frame) = f.drawers.iter().find(|d| d.anchor == drawer.anchor) else { return };
         let (placement, geometry) = (&frame.placement, &frame.geometry);
+        if retiring.is_some() && let Some(mount) = out.mount_id(&ComponentKey::Drawer(id)) {
+            let outline = geometry.connection.map_or(geometry.rect, |c| geometry.rect.union(layer_ui_kit::bounds_to_rect(c.bounds)));
+            out.block_content(outline, ctk::LocalHit::probe(mount, 0));
+        }
         let drawer_theme = base_theme.for_drawer(placement.scale());
         let theme = &drawer_theme;
         let (rect, content, radii) = (geometry.rect, geometry.content, geometry.radii);
@@ -774,6 +778,41 @@ mod tests {
                 reduced.publish(Some(0), close_at);
                 assert!(reduced.present(close_at, dark).is_empty() && !reduced.host.has_animating_drawers(), "{kind:?}: reduced motion closes at once");
             }
+        }
+    }
+
+    #[test]
+    fn a_closing_drawer_keeps_presses_off_the_canvas_and_leaves_the_controls_beneath_live_until_it_has_faded() {
+        let close = layer_ui_kit::CAPY_METRICS.motion.popup().close.as_nanos() as u64;
+        let contact = |rig: &mut DrawerRig, path: [[f32; 2]; 3], time: u64| -> Vec<UiAction> {
+            [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up].into_iter().zip(path)
+                .flat_map(|(phase, at)| rig.host.pointer_event(phase, PointerButton::Primary, at, DrawerRig::VIEWPORT, time).into_ui_actions()).collect()
+        };
+        for kind in [DrawerKind::Tile, DrawerKind::Header, DrawerKind::Column] {
+            let mut rig = DrawerRig::new(kind, false, false);
+            rig.publish(Some(0), 1_000_000_000);
+            let [open] = &rig.present(1_400_000_000, false)[..] else { panic!("{kind:?}: one open drawer") };
+            let (canvas, outer) = ([open.body.x + open.body.width * 0.5, open.body.y + open.body.height * 0.5], open.outer);
+            let close_at = 2_000_000_000;
+            rig.publish(Some(0), close_at);
+            let _ = rig.present(close_at, false);
+            let mid = close_at + close / 2;
+            let closing = rig.host.build_scene(DrawerRig::VIEWPORT, 1.0, Some(false), mid);
+            assert!(rig.host.has_animating_drawers() && closing.scene.hit_regions.opaque_at(canvas), "{kind:?}: a press on the closing drawer never reaches the canvas");
+            let layout = rig.host.latest_layout();
+            let divider = layout.hits.iter().find_map(|(r, hit)| matches!(layout.parts.workspace(*hit), Some(crate::workspace::WorkspacePart::Divider { .. }))
+                .then(|| r.intersect(outer)).filter(|r| !r.is_empty()).map(|r| [r.x + r.width * 0.5, r.y + r.height * 0.5]))
+                ;
+            assert_eq!(divider.is_some(), matches!(kind, DrawerKind::Column), "{kind:?}: only the column drawer lies over a resizable divider");
+            let over_canvas = contact(&mut rig, [canvas; 3], mid + 1);
+            assert!(over_canvas.is_empty(), "{kind:?}: a press on the closing drawer over the canvas does nothing: {over_canvas:?}");
+            if let Some(divider) = divider {
+                let dragged = contact(&mut rig, [divider, [divider[0] + 12.0, divider[1] + 12.0], [divider[0] + 12.0, divider[1] + 12.0]], mid + 2);
+                assert!(dragged.len() == 3 && dragged.iter().all(|a| matches!(a, UiAction::DragDivider { .. })),
+                    "{kind:?}: the divider beneath the closing drawer still takes the drag: {dragged:?}");
+            }
+            let closed = rig.host.build_scene(DrawerRig::VIEWPORT, 1.0, Some(false), close_at + close);
+            assert!(!rig.host.has_animating_drawers() && !closed.scene.hit_regions.opaque_at(canvas), "{kind:?}: once the drawer has faded the canvas takes the press");
         }
     }
 

@@ -1533,9 +1533,10 @@ pub(crate) fn build_scene_inner(
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
     let menu_class = state.popups.open_menu_key().map(crate::popup::AppPopupKey::menu_class).unwrap_or_default();
-    if let Some((bounds, rev)) = state.popups.paint_menus_in_window(
-        &mut assembly.splice_target(), viewport, scale, menu_class, &theme,
-    ) {
+    let menu_content_block = components.mounts().get(&ComponentKey::Popups).map(|mount| (ComponentKey::Popups, LocalHit::probe(mount, 0)));
+    if let Some((bounds, rev)) = menu_content_block.and_then(|content_block| state.popups.paint_menus_in_window(
+        &mut assembly.splice_target(), viewport, scale, menu_class, &theme, content_block,
+    )) {
         let expanded = bounds.expand(CAPY_METRICS.dirty_expand_pad);
         let id = ctk::WidgetId::keyed(
             ctk::WidgetId::from_raw(std::num::NonZeroU64::new(1).unwrap()),

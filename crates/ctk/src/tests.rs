@@ -1257,6 +1257,32 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
 }
 
 #[test]
+fn a_content_block_keeps_presses_off_the_content_and_leaves_them_to_hits_beneath_even_from_an_inert_subtree() {
+    let vp = [200.0, 100.0];
+    let mut builder = crate::retained::SubtreeBuilder::<u8, u8>::new(vp, 1.0, false, crate::interaction::InteractionSnapshot::empty());
+    {
+        let mut ctx = crate::paint::PaintCtx::from_builder(&mut builder);
+        ctx.hit(Rect::new(0.0, 0.0, 100.0, 100.0), 1);
+        ctx.with_interactive(false, |ctx| ctx.block_content(Rect::new(50.0, 0.0, 100.0, 100.0), 2));
+        ctx.hit(Rect::new(120.0, 0.0, 30.0, 30.0), 3);
+    }
+    let subtree = builder.finish_owned(0, 9);
+    let points = [[25.0, 50.0], [75.0, 50.0], [130.0, 10.0], [140.0, 50.0], [175.0, 50.0]];
+    for (takes_input, routed, opaque) in [
+        (true, [Some(1), Some(1), Some(3), None, None], [true, true, true, true, false]),
+        (false, [None; 5], [false, true, true, true, false]),
+    ] {
+        let mut assembly = crate::SceneAssembly::<u8, u8>::new(TransformTree::new(), vp, 1.0, 0.0);
+        subtree.splice_into([0.0, 0.0], false, takes_input, &mut assembly.splice_target(), |_| 9);
+        let route = |p| assembly.hits.hit_test_owned(p).map(|(_, _, target, _)| *target);
+        assert_eq!(points.map(route), routed, "takes_input={takes_input}: a content block leaves presses to the hits beneath it");
+        assert!(assembly.hits.iter().all(|(_, target)| *target != 2), "takes_input={takes_input}: a content block is no target");
+        let (scene, _) = assembly.finalize(vp, 0, true, 0, &mut crate::PodDamageTracker::default(), &mut crate::CompositorMotionState::default());
+        assert_eq!(points.map(|p| scene.hit_regions.opaque_at(p)), opaque, "takes_input={takes_input}: a content block keeps presses off the content");
+    }
+}
+
+#[test]
 fn slider_and_control_widgets_paint_expected_commands_and_layouts() {
     use crate::{
         AxisSlider, CompactSlider, DefaultClass, DefaultSliderClass, DefaultTheme, GripDots,

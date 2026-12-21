@@ -9,7 +9,7 @@ use ctk_scene::{
 use crate::a11y::{FocusPriority, TreeBuilder};
 use crate::dispatch::ContactLane;
 use crate::focus::{FocusEntry, FocusManager, ModalFocus};
-use crate::hit::{HitEntry, HitRegistry, OwnedHits};
+use crate::hit::{HitEntry, HitRegistry, HitTargeting, OwnedHits};
 use crate::interaction::InteractionSnapshot;
 use crate::anim::Transition;
 use crate::motion::{
@@ -900,7 +900,7 @@ impl<T, O> RetainedSubtree<T, O> {
     }
 
     fn splice_paint(&self, items: std::ops::Range<PaintPosition>, offsets: SpliceOffsets, translation: [f32; 2], takes_input: bool,
-        target: &mut SubtreeSpliceTarget<'_, T, O>, fallback_owner: impl FnMut(&T) -> O,
+        target: &mut SubtreeSpliceTarget<'_, T, O>, mut fallback_owner: impl FnMut(&T) -> O,
     ) where T: Clone, O: Clone {
         let (first, base) = (items.start.commands, target.list.commands.len());
         for cmd in &self.commands[first..items.end.commands] {
@@ -915,8 +915,14 @@ impl<T, O> RetainedSubtree<T, O> {
                 clip: layer.clip.map(|id| offsets.clip.rebase(id)), effect: offsets.effect.rebase(layer.effect), ..*layer
             });
         }
-        if !takes_input { return; }
         let hits = items.start.hits..items.end.hits;
+        if !takes_input {
+            let (entries, owners): (Vec<_>, Vec<_>) = hits.filter(|&i| self.hits[i].targeting == HitTargeting::BlockContent)
+                .map(|i| (HitEntry { parent: None, ..self.hits[i].clone() }, self.hit_owners.get(i).cloned().unwrap_or_else(|| fallback_owner(&self.hits[i].target))))
+                .unzip();
+            target.hits.splice_entries(&entries, &owners, |parent| parent, translation, offsets.scroll, fallback_owner);
+            return;
+        }
         let run = target.hits.len();
         let parent_index = |parent| {
             if parent >= hits.start { return run + (parent - hits.start); }

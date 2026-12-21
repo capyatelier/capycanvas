@@ -4080,6 +4080,43 @@ fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
 }
 
 #[test]
+fn a_fading_menu_keeps_presses_off_the_canvas_and_leaves_the_controls_beneath_live_until_it_has_faded() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(false), 0);
+    let layout = host.latest_layout();
+    let (new_tile, tile_id) = layout.hits.iter().find_map(|(r, hit)| match layout.parts.panel(*hit) {
+        Some((_, crate::panels::PanelPart::ToolbarTile { tile_id, control: layer_ui::ToolbarControl::Command { command: CommandId::NewDocument } })) =>
+            Some(([r.x + r.width * 0.5, r.y + r.height * 0.5], tile_id)),
+        _ => None,
+    }).expect("New tile");
+    let close = layer_ui_kit::CAPY_METRICS.motion.popup().close.as_nanos() as u64;
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(372., 30., 40., 18.), 1_000_000_000));
+    let menu = host.build_scene(viewport, 1.0, Some(false), 1_400_000_000).scene.hit_regions.4.expect("in-window menu");
+    let pane = menu.panes[0].outline.rect;
+    let canvas = [pane.x + pane.width * 0.5, pane.y + pane.height * 0.5];
+    assert!(pane.contains(new_tile), "the menu covers the New tile");
+    let close_at = 2_000_000_000;
+    assert!(host.close_menu_popup());
+    let _ = host.build_scene(viewport, 1.0, Some(false), close_at);
+    let mid = close_at + close / 2;
+    let fading = host.build_scene(viewport, 1.0, Some(false), mid);
+    assert!(fading.scene.hit_regions.4.is_none() && fading.scene.hit_regions.opaque_at(canvas), "a press on the fading menu never reaches the canvas");
+    let tap = |host: &mut WorkspaceHost, at: [f32; 2], time: u64| -> Vec<UiAction> {
+        [ContactPhase::Down, ContactPhase::Up].into_iter().flat_map(|phase| host.pointer_event(phase, PointerButton::Primary, at, viewport, time).into_ui_actions()).collect()
+    };
+    let over_canvas = tap(&mut host, canvas, mid + 1);
+    assert!(over_canvas.is_empty() && host.active_menu_popup().is_none(), "a press on the fading menu over the canvas does nothing: {over_canvas:?}");
+    let on_tile = tap(&mut host, new_tile, mid + 2);
+    assert!(on_tile.iter().any(|a| matches!(a, UiAction::Control { input } if matches!(input.inner_action(), Some(UiAction::ActivateTile { tile, .. }) if *tile == tile_id))), "the New tile beneath the fading menu still takes the press: {on_tile:?}");
+    let faded = host.build_scene(viewport, 1.0, Some(false), close_at + close);
+    assert!(!faded.scene.hit_regions.opaque_at(canvas), "once the menu has faded the canvas takes the press");
+}
+
+#[test]
 fn touch_menu_popup_does_not_leak_captured_touch() {
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();

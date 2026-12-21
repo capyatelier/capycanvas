@@ -1051,6 +1051,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.out.hits.push(rect, true, None, target);
     }
 
+    pub fn block_content(&mut self, rect: Rect, target: T) {
+        self.last_control_key = None;
+        self.out.hits.push(rect, true, None, target);
+        self.out.hits.mark_last(crate::hit::HitTargeting::BlockContent);
+    }
+
     pub fn window_drag_hit(&mut self, rect: Rect, target: T) {
         self.last_control_key = None;
         self.out.hits.push_window_drag(rect, target);

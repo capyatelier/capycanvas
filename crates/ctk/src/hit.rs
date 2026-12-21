@@ -144,11 +144,11 @@ pub struct HitRegistry<T> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HitTargeting { Any, Mouse, Never }
+pub(crate) enum HitTargeting { Any, Mouse, Never, BlockContent }
 
 impl HitTargeting {
     fn targets(self, mouse: bool) -> bool {
-        match self { Self::Any => true, Self::Mouse => mouse, Self::Never => false }
+        match self { Self::Any => true, Self::Mouse => mouse, Self::Never | Self::BlockContent => false }
     }
 }
 
@@ -407,7 +407,7 @@ impl<T> HitRegistry<T> {
 
     pub fn iter_entries(&self) -> impl Iterator<Item = (&Rect, Option<ScrollId>, &T)> {
         self.regions.iter().zip(self.targets.iter().zip(&self.targeting))
-            .filter(|(_, (_, targeting))| **targeting != HitTargeting::Never).map(|(r, (t, _))| (&r.rect, r.scroll_id, t))
+            .filter(|(_, (_, targeting))| targeting.targets(true)).map(|(r, (t, _))| (&r.rect, r.scroll_id, t))
     }
 
     fn to_hit_test_regions(&self) -> HitTestRegions {
@@ -587,6 +587,11 @@ impl<T, O> OwnedHits<T, O> {
                 self.inner.regions.set_pointer_filter(id, entry.pointer_filter);
             }
         }
+    }
+
+    pub(crate) fn block_content(&mut self, rect: Rect, owner: O, target: T) {
+        self.inner.push(rect, true, None, RoutedHit { owner, target });
+        self.inner.mark_last(HitTargeting::BlockContent);
     }
 
     pub fn hit_path<'a>(&'a self, point: [f32; 2], scrolls: &'a [ScrollHitOffset]) -> impl Iterator<Item = (&'a RoutedHit<T, O>, Rect)> + 'a {

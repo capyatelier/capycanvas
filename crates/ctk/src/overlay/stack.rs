@@ -1617,9 +1617,11 @@ impl<M, A> PopupStack<M, A> {
         scale: f32,
         class: C,
         theme: &Th,
+        content_block: (O, T),
     ) -> Option<(Rect, u64)>
     where
         Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog,
+        T: Clone, O: Clone,
     {
         let (menus, fade, morph) = if !self.menus.is_empty() {
             (&self.menus, self.entrance, self.morph)
@@ -1631,6 +1633,11 @@ impl<M, A> PopupStack<M, A> {
         let style = self.last_style.as_ref()?;
         let (bounds, opacity, frames) = self.pane_frames(menus, fade, morph)?;
         if self.menus.is_empty() && opacity <= 0.0 { return None; }
+        if self.menus.is_empty() {
+            for frame in &frames {
+                target.hits.block_content(frame.outline.transformed(frame.translation, frame.scale).bounds(), content_block.0.clone(), content_block.1.clone());
+            }
+        }
         let (transform, effect) = match (fade, frames.first()) {
             (Some(_), Some(first)) => {
                 let tx = target.transforms.push(Some(ctk_scene::TransformId::ROOT), first.translation, [first.scale, first.scale]);
@@ -1698,7 +1705,7 @@ impl<M, A> PopupStack<M, A> {
     {
         let vp = [self.viewport().max_x().max(1.0), self.viewport().max_y().max(1.0)];
         let mut assembly = crate::SceneAssembly::<(), ()>::new(ctk_scene::TransformTree::new(), vp, scale, 0.0);
-        self.paint_menus_in_window(&mut assembly.splice_target(), vp, scale, class, theme)?;
+        self.paint_menus_in_window(&mut assembly.splice_target(), vp, scale, class, theme, ((), ()))?;
         let (mut scene, _) = assembly.finalize(vp, 0, true, 0, &mut crate::PodDamageTracker::default(), &mut crate::CompositorMotionState::default());
         scene.hit_regions.4 = self.presented_menu();
         Some(scene)
