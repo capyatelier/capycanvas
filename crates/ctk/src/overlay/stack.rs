@@ -1746,7 +1746,6 @@ impl PopupA11yIds {
     ) -> Option<Update<Msg>> {
         if let Some(level) = self.menu_level(stack, node) {
             match action {
-                Action::Collapse => { if level == 0 { stack.close_menu(); } else { stack.close_to_depth(level); } }
                 Action::ScrollDown | Action::ScrollUp => {
                     let pane = &stack.menus[level];
                     let distance = pane.logical_size[1] as f32 * if action == Action::ScrollDown { 1.0 } else { -1.0 };
@@ -1844,7 +1843,6 @@ impl PopupA11yIds {
         stack.top_menu()?;
         let (_, _, frames) = stack.pane_frames(&stack.menus, stack.entrance, stack.morph)?;
         let mut tree = TreeBuilder::<()>::new(self.root, focus);
-        let mut parent_node = self.root;
         for frame in frames {
             let popup = &stack.menus[frame.level];
             let is_top = frame.level + 1 == stack.depth();
@@ -1862,12 +1860,9 @@ impl PopupA11yIds {
                 menu.add_action(Action::ScrollUp);
                 menu.add_action(Action::ScrollDown);
             }
-            menu.set_expanded(true);
-            menu.add_action(Action::Collapse);
             menu.set_children(item_ids);
             let id = self.pane_node(popup.id);
-            tree.push_child(parent_node, id, menu);
-            if let Some(row) = open_row { parent_node = self.item_node(popup.rows_id, row); }
+            tree.push_child(self.root, id, menu);
             if is_top {
                 tree.request_focus(FocusPriority::POPUP, popup.highlight.index().map_or(id, |i| self.item_node(popup.rows_id, i)));
             }
@@ -2692,5 +2687,146 @@ mod tests {
             assert_eq!(stack.touch_menu(f2, PointerPhase::Up, parent_pt, 320, 320, policy), Some(parent_pt),
                 "a tap on the parent menu must still activate after child {end_phase:?}");
         }
+    }
+
+    fn ios_exposed_nodes(tree: &accesskit::TreeUpdate) -> Vec<(NodeId, &Node)> {
+        let map: std::collections::HashMap<NodeId, &Node> = tree.nodes.iter().map(|(id, node)| (*id, node)).collect();
+        let non_scroll = |node: &Node| {
+            [
+                Action::Click,
+                Action::Focus,
+                Action::Increment,
+                Action::Decrement,
+                Action::Expand,
+                Action::Collapse,
+                Action::CustomAction,
+                Action::ReplaceSelectedText,
+                Action::SetTextSelection,
+                Action::SetValue,
+            ]
+            .into_iter()
+            .any(|action| node.supports_action(action))
+        };
+        let is_leaf = |node: &Node| {
+            non_scroll(node)
+                || node.toggled().is_some()
+                || node.value().is_some()
+                || node.numeric_value().is_some()
+                || node.children().is_empty()
+        };
+        fn walk<'a>(
+            id: NodeId,
+            root: NodeId,
+            map: &std::collections::HashMap<NodeId, &'a Node>,
+            is_leaf: &impl Fn(&Node) -> bool,
+            out: &mut Vec<(NodeId, &'a Node)>,
+        ) {
+            let Some(&node) = map.get(&id) else { return };
+            if id != root && is_leaf(node) {
+                out.push((id, node));
+                return;
+            }
+            for &child in node.children() {
+                walk(child, root, map, is_leaf, out);
+            }
+        }
+        let root = tree.tree.as_ref().map_or(NodeId(1), |info| info.root);
+        let mut exposed = Vec::new();
+        walk(root, root, &map, &is_leaf, &mut exposed);
+        exposed
+    }
+
+    #[test]
+    fn popup_menu_a11y_exposes_single_scrollable_and_submenu_items_under_container_leaf_rules() {
+        let theme = DefaultTheme::dark();
+        let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let ids = PopupA11yIds { root: NodeId(1), menu: NodeId(2), item_base: 300, tooltip: NodeId(4) };
+
+        let mut single: PopupStack<&str, u32> = PopupStack::new();
+        single.set_viewport(Rect::new(0.0, 0.0, 800.0, 600.0));
+        single.set_reduced_motion(true);
+        let copy = PopupItemSpec::command("Copy", Some(1));
+        let mut grid = PopupItemSpec::command("Show Grid", Some(2));
+        grid.selected = Some(ChoiceIndicator::Check(true));
+        let mut radio = PopupItemSpec::command("3x3", Some(3));
+        radio.selected = Some(ChoiceIndicator::Radio(false));
+        single.open_menu(
+            "edit",
+            "Edit".into(),
+            vec![vec![PopupItemSpec::heading("Section"), copy, grid, radio]],
+            Rect::new(40.0, 48.0, 60.0, 26.0),
+            &style,
+            100,
+        );
+        let single_tree = ids.tree(&single, ids.root, |row| format!("item-{}", row.label.to_lowercase())).unwrap();
+        let (_, menu_node) = single_tree.nodes.iter().find(|(_, n)| n.role() == Role::Menu).expect("Role::Menu");
+        assert!(!menu_node.supports_action(Action::Collapse), "Role::Menu must not carry Action::Collapse");
+        assert_eq!(menu_node.is_expanded(), None, "Role::Menu must not carry expanded state");
+        let exposed = ios_exposed_nodes(&single_tree);
+        let labels: Vec<&str> = exposed.iter().filter_map(|(_, n)| n.label()).collect();
+        assert!(labels.contains(&"Copy") && labels.contains(&"Show Grid") && labels.contains(&"3x3"), "exposed={labels:?}");
+        let (copy_id, copy_node) = exposed.iter().find(|(_, n)| n.label() == Some("Copy")).copied().unwrap();
+        assert_eq!(copy_node.author_id(), Some("item-copy"));
+        assert!(copy_node.supports_action(Action::Click));
+        let activated = ids.handle_action(&mut single, copy_id, Action::Click, |a| a).unwrap();
+        assert_eq!(activated.intents_iter().copied().collect::<Vec<_>>(), vec![1]);
+
+        let mut long: PopupStack<&str, usize> = PopupStack::new();
+        long.set_viewport(Rect::new(0.0, 0.0, 800.0, 160.0));
+        long.set_reduced_motion(true);
+        let items: Vec<_> = (0..12).map(|i| PopupItemSpec::command(format!("Row {i}"), Some(i))).collect();
+        long.open_menu("long", "Long".into(), vec![items], Rect::new(40.0, 10.0, 40.0, 20.0), &style, 100);
+        let long_tree = ids.tree(&long, ids.root, |row| format!("row-{}", row.index)).unwrap();
+        let (long_menu_id, long_menu) = long_tree.nodes.iter().find(|(_, n)| n.role() == Role::Menu).unwrap();
+        assert!(long_menu.supports_action(Action::ScrollDown) && long_menu.supports_action(Action::ScrollUp));
+        assert!(!long_menu.supports_action(Action::Collapse));
+        assert_eq!(long_menu.is_expanded(), None);
+        let long_exposed = ios_exposed_nodes(&long_tree);
+        assert!(long_exposed.iter().any(|(_, n)| n.label() == Some("Row 0")));
+        assert!(long_exposed.iter().any(|(_, n)| n.label() == Some("Row 11")));
+        let scrolled = ids.handle_action(&mut long, *long_menu_id, Action::ScrollDown, |a| a).unwrap();
+        assert!(scrolled.consumed && long.top_menu().unwrap().scroll_y > 0.0);
+
+        let mut cascade: PopupStack<&str, u32> = PopupStack::new();
+        cascade.set_viewport(Rect::new(0.0, 0.0, 800.0, 600.0));
+        cascade.set_reduced_motion(true);
+        let mut blur = PopupItemSpec::command("Blur", None);
+        blur.has_submenu = true;
+        blur.submenu = vec![vec![PopupItemSpec::command("Gaussian Blur", Some(99))]];
+        let save = PopupItemSpec::command("Save", Some(5));
+        cascade.open_menu("root", "Root".into(), vec![vec![blur, save]], Rect::new(40.0, 20.0, 60.0, 24.0), &style, 100);
+        assert!(cascade.open_submenu_with_mode(0, true, true));
+        assert_eq!(cascade.depth(), 2);
+        let cascade_tree = ids.tree(&cascade, ids.root, |row| format!("item-{}", row.label.to_lowercase())).unwrap();
+        let root_node = &cascade_tree.nodes.iter().find(|(id, _)| *id == ids.root).unwrap().1;
+        let root_menus: Vec<NodeId> = root_node
+            .children()
+            .iter()
+            .copied()
+            .filter(|cid| cascade_tree.nodes.iter().any(|(id, n)| id == cid && n.role() == Role::Menu))
+            .collect();
+        assert_eq!(root_menus.len(), 2, "open submenu pane must sit as a sibling under root");
+        let cascade_exposed = ios_exposed_nodes(&cascade_tree);
+        let cascade_labels: Vec<&str> = cascade_exposed.iter().filter_map(|(_, n)| n.label()).collect();
+        assert!(
+            cascade_labels.contains(&"Blur") && cascade_labels.contains(&"Save") && cascade_labels.contains(&"Gaussian Blur"),
+            "cascade exposed={cascade_labels:?}"
+        );
+        let (opener_id, opener_node) = cascade_exposed.iter().find(|(_, n)| n.label() == Some("Blur")).copied().unwrap();
+        assert!(opener_node.children().is_empty(), "actionable MenuItem opener must not nest submenu children");
+        assert_eq!(opener_node.is_expanded(), Some(true));
+        assert!(opener_node.supports_action(Action::Collapse));
+        assert!(ids.handle_action(&mut cascade, opener_id, Action::Collapse, |a| a).unwrap().consumed);
+        assert_eq!(cascade.depth(), 1);
+        assert!(ids.handle_action(&mut cascade, opener_id, Action::Expand, |a| a).unwrap().consumed);
+        assert_eq!(cascade.depth(), 2);
+        let reopened = ids.tree(&cascade, ids.root, |row| format!("item-{}", row.label.to_lowercase())).unwrap();
+        let (child_id, child_node) = ios_exposed_nodes(&reopened)
+            .into_iter()
+            .find(|(_, n)| n.label() == Some("Gaussian Blur"))
+            .expect("reopened submenu item exposed");
+        assert!(child_node.supports_action(Action::Click));
+        let sub_act = ids.handle_action(&mut cascade, child_id, Action::Click, |a| a).unwrap();
+        assert_eq!(sub_act.intents_iter().copied().collect::<Vec<_>>(), vec![99]);
     }
 }

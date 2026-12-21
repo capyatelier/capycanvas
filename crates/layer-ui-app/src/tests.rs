@@ -23452,3 +23452,239 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
         assert!(failures.is_empty(), "generalized viewport probe failures:\n{}", failures.join("\n"));
     }
 }
+
+#[test]
+fn ios_popup_menus_expose_activatable_items_and_dismiss_via_escape_and_outside_tap() {
+    use accesskit::{Action, Node, NodeId, Role};
+    use layer_ui::gallery::{GalleryAction, GalleryCapabilities, GalleryView, ScreenMode};
+
+    fn ios_exposed(tree: &accesskit::TreeUpdate) -> Vec<(NodeId, &Node)> {
+        let map: std::collections::HashMap<NodeId, &Node> = tree.nodes.iter().map(|(id, node)| (*id, node)).collect();
+        let non_scroll = |node: &Node| {
+            [
+                Action::Click,
+                Action::Focus,
+                Action::Increment,
+                Action::Decrement,
+                Action::Expand,
+                Action::Collapse,
+                Action::CustomAction,
+                Action::ReplaceSelectedText,
+                Action::SetTextSelection,
+                Action::SetValue,
+            ]
+            .into_iter()
+            .any(|action| node.supports_action(action))
+        };
+        let is_leaf = |node: &Node| {
+            non_scroll(node)
+                || node.toggled().is_some()
+                || node.value().is_some()
+                || node.numeric_value().is_some()
+                || node.children().is_empty()
+        };
+        fn walk<'a>(
+            id: NodeId,
+            root: NodeId,
+            map: &std::collections::HashMap<NodeId, &'a Node>,
+            is_leaf: &impl Fn(&Node) -> bool,
+            out: &mut Vec<(NodeId, &'a Node)>,
+        ) {
+            let Some(&node) = map.get(&id) else { return };
+            if id != root && is_leaf(node) {
+                out.push((id, node));
+                return;
+            }
+            for &child in node.children() {
+                walk(child, root, map, is_leaf, out);
+            }
+        }
+        let mut exposed = Vec::new();
+        walk(crate::a11y::ROOT_NODE_ID, crate::a11y::ROOT_NODE_ID, &map, &is_leaf, &mut exposed);
+        exposed
+    }
+
+    let assert_menu_exposed = |tree: &accesskit::TreeUpdate, context: &str| -> Vec<(NodeId, String, String)> {
+        let menus: Vec<&Node> = tree.nodes.iter().filter(|(_, n)| n.role() == Role::Menu).map(|(_, n)| n).collect();
+        assert!(!menus.is_empty(), "{context}: expected open Role::Menu");
+        for menu in menus {
+            assert!(!menu.supports_action(Action::Collapse), "{context}: Role::Menu must not advertise Action::Collapse");
+            assert_eq!(menu.is_expanded(), None, "{context}: Role::Menu must not carry expanded state");
+        }
+        let items: Vec<(NodeId, String, String)> = ios_exposed(tree)
+            .into_iter()
+            .filter(|(_, n)| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox | Role::MenuItemRadio))
+            .filter(|(_, n)| n.supports_action(Action::Click))
+            .map(|(id, n)| {
+                let label = n.label().unwrap_or_default().to_owned();
+                let author = n.author_id().unwrap_or_default().to_owned();
+                assert!(!label.is_empty(), "{context}: exposed menu item must have label");
+                assert!(!author.is_empty(), "{context}: exposed menu item must have identifier");
+                (id, label, author)
+            })
+            .collect();
+        assert!(!items.is_empty(), "{context}: iOS container/leaf walk exposed zero menu items");
+        items
+    };
+
+    let escape = KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
+    let outside_tap = |host: &mut WorkspaceHost, vp: [f32; 2], t: u64| {
+        let pt = [vp[0] - 8.0, vp[1] - 8.0];
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(ctk::PointerSource::Touch { id: 77 }, ctk::PointerPhase::Down, pt, vp, t));
+        let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(ctk::PointerSource::Touch { id: 77 }, ctk::PointerPhase::Up, pt, vp, t + 20_000_000));
+    };
+
+    let viewport = [1366.0_f32, 1024.0_f32];
+    let mut session = test_session_with_preset(Platform::Ios, [1366, 1024], WorkspacePreset::Illustrator);
+    let snap = apply_host_measurements(&mut session, viewport, 2.0, 1);
+    let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    host.set_accessibility_active(true);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 2.0, Some(true), 0);
+    let mut h = A11yHarness { session, host, snap, viewport, seq: 2, time_ns: 0 };
+
+    let main_menu_rect = h
+        .host
+        .target_rect(TargetQuery::Menu(layer_ui::ApplicationMenu::Image))
+        .or_else(|| h.host.target_rect(TargetQuery::MainMenu))
+        .expect("iPad header menu button");
+    let main_pt = [main_menu_rect.x + main_menu_rect.width * 0.5, main_menu_rect.y + main_menu_rect.height * 0.5];
+    let t = h.tick();
+    let _ = h.host.pointer_click(main_pt, h.viewport, t);
+    assert!(h.host.active_menu_popup().is_some(), "Main Menu opens on iPad");
+    let main_tree = h.host.build_accessibility_tree();
+    let main_items = assert_menu_exposed(&main_tree, "Main Menu");
+    let sub_opener = main_tree
+        .nodes
+        .iter()
+        .find_map(|(id, n)| {
+            (n.role() == Role::MenuItem && n.has_popup() == Some(accesskit::HasPopup::Menu) && main_items.iter().any(|(eid, _, _)| eid == id))
+                .then_some(*id)
+        })
+        .expect("Main Menu submenu item exposed");
+    let sub_open = h.a11y(Action::Click, sub_opener, None);
+    assert!(sub_open.popup_changed, "clicking Main Menu submenu item opens cascading submenu");
+    let cascade_items = assert_menu_exposed(&h.host.build_accessibility_tree(), "Main Menu cascading submenu");
+    assert!(cascade_items.len() > main_items.len(), "cascading submenu must expose child items alongside parent items");
+    let t = h.tick();
+    assert!(h.host.key_event(&escape, t).popup_changed, "first Escape closes cascading submenu");
+    assert!(h.host.active_menu_popup().is_some());
+    let t = h.tick();
+    assert!(h.host.key_event(&escape, t).popup_changed, "second Escape closes Main Menu");
+    assert!(h.host.active_menu_popup().is_none(), "Escape dismisses Main Menu");
+    let t = h.tick();
+    let _ = h.host.pointer_click(main_pt, h.viewport, t);
+    assert!(h.host.active_menu_popup().is_some());
+    let t = h.tick();
+    outside_tap(&mut h.host, h.viewport, t);
+    assert!(h.host.active_menu_popup().is_none(), "Outside tap dismisses Main Menu");
+
+    let tab_rect = h.host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+        matches!(h.host.latest_layout().parts.workspace(*hit), Some(crate::workspace::WorkspacePart::PanelTab { .. })).then_some(*rect)
+    }).expect("iPad panel tab");
+    let tab_pt = [tab_rect.x + tab_rect.width * 0.5, tab_rect.y + tab_rect.height * 0.5];
+    let hold_src = ctk::PointerSource::Touch { id: 3 };
+    let t0 = h.tick();
+    let _ = h.host.dispatch_pointer(ctk::PointerEvent::from_source(hold_src, ctk::PointerPhase::Down, tab_pt, h.viewport, t0));
+    let due = h.host.next_timer_ns().expect("panel tab hold timer");
+    let _ = h.host.tick_timers(due);
+    let _ = h.host.dispatch_pointer(ctk::PointerEvent::from_source(hold_src, ctk::PointerPhase::Up, tab_pt, h.viewport, due + 10_000_000));
+    assert!(h.host.active_menu_popup().is_some(), "Panel tab hold opens menu on iPad");
+    let tab_items = assert_menu_exposed(&h.host.build_accessibility_tree(), "Panel tab hold menu");
+    let (tab_item_id, _, _) = tab_items[0].clone();
+    let tab_act = h.a11y(Action::Click, tab_item_id, None);
+    assert!(tab_act.ui_actions().next().is_some(), "Activating panel tab menu item dispatches action");
+    assert!(h.host.active_menu_popup().is_none());
+
+    let (panel, tile, rect) = h.host.latest_layout().hits.iter().find_map(|(rect, hit)| match h.host.latest_layout().parts.panel(*hit)? {
+        (panel, PanelPart::ToolbarTile { tile_id, control }) if control.slider().is_none() && layer_ui::BubbleSource::tears_without_hold(control) => Some((panel, tile_id, *rect)),
+        _ => None,
+    }).expect("tearable toolbar tile on iPad");
+    let area = h.snap.layout_input.resolve(h.viewport).work_area;
+    let canvas = [area.x + area.width * 0.5, area.y + area.height * 0.5];
+    let from = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+    let mut tear_actions = Vec::new();
+    for (phase, at) in [
+        (ContactPhase::Down, from),
+        (ContactPhase::Move, [from[0] + 12.0, from[1] + 3.0]),
+        (ContactPhase::Move, canvas),
+        (ContactPhase::Up, canvas),
+    ] {
+        let t = h.tick();
+        tear_actions.extend(h.host.touch_event(9, phase, at, h.viewport, t).into_ui_actions());
+    }
+    assert!(tear_actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { grab: BubbleGrab::Tile { panel: p, tile: id }, .. } } if *p == panel && *id == tile)));
+    h.sync(tear_actions);
+    let bubble_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        h.host.latest_layout().parts.bubble(*hit).map(|_| *r)
+    }).expect("torn bubble on canvas");
+    let bpt = [bubble_rect.x + bubble_rect.width * 0.5, bubble_rect.y + bubble_rect.height * 0.5];
+    let bsrc = ctk::PointerSource::Touch { id: 10 };
+    let t0 = h.tick();
+    let _ = h.host.dispatch_pointer(ctk::PointerEvent::from_source(bsrc, ctk::PointerPhase::Down, bpt, h.viewport, t0));
+    let due = h.host.next_timer_ns().expect("bubble hold timer");
+    let _ = h.host.tick_timers(due);
+    let _ = h.host.dispatch_pointer(ctk::PointerEvent::from_source(bsrc, ctk::PointerPhase::Up, bpt, h.viewport, due + 10_000_000));
+    assert!(h.host.active_menu_popup().is_some(), "Bubble hold opens menu on iPad");
+    let bubble_items = assert_menu_exposed(&h.host.build_accessibility_tree(), "Bubble hold menu");
+    let (bubble_item_id, _, _) = bubble_items[0].clone();
+    let bubble_act = h.a11y(Action::Click, bubble_item_id, None);
+    assert!(bubble_act.ui_actions().next().is_some() || bubble_act.consumed);
+    if h.host.active_menu_popup().is_some() {
+        let t = h.tick();
+        assert!(h.host.key_event(&escape, t).popup_changed);
+    }
+    assert!(h.host.active_menu_popup().is_none());
+
+    let mut gallery_snap = (*h.snap).clone();
+    gallery_snap.gallery = Arc::new(GalleryView {
+        screen: ScreenMode::Gallery,
+        capabilities: GalleryCapabilities { photo_picker: true, ..Default::default() },
+        ..GalleryView::default()
+    });
+    let _ = h.with_snapshot(Arc::new(gallery_snap));
+    let gallery_tree = h.host.build_accessibility_tree();
+
+    let import_id = gallery_tree
+        .nodes
+        .iter()
+        .find_map(|(id, n)| (n.author_id() == Some("gallery-import")).then_some(*id))
+        .expect("gallery-import button");
+    let _ = h.a11y(Action::Click, import_id, None);
+    assert!(h.host.active_menu_popup().is_some(), "Gallery Import opens menu on iOS");
+    let import_items = assert_menu_exposed(&h.host.build_accessibility_tree(), "Gallery Import menu");
+    let (photos_id, _, _) = import_items
+        .iter()
+        .find(|(_, label, _)| label == "Photos")
+        .cloned()
+        .expect("Photos menu item exposed");
+    let import_actions: Vec<UiAction> = h.a11y(Action::Click, photos_id, None).into_ui_actions().collect();
+    assert_eq!(import_actions, vec![UiAction::Gallery { action: GalleryAction::ImportPhotos }]);
+    assert!(h.host.active_menu_popup().is_none());
+
+    let _ = h.a11y(Action::Click, import_id, None);
+    assert!(h.host.active_menu_popup().is_some());
+    let t = h.tick();
+    assert!(h.host.key_event(&escape, t).popup_changed);
+    assert!(h.host.active_menu_popup().is_none(), "Escape dismisses Gallery Import menu");
+
+    h.viewport = [430.0, 932.0];
+    let t = h.tick();
+    let _ = h.host.build_scene(h.viewport, 3.0, Some(true), t);
+    let more_id = h.host.build_accessibility_tree()
+        .nodes
+        .iter()
+        .find_map(|(id, n)| (n.author_id() == Some("gallery-more")).then_some(*id))
+        .expect("gallery-more button");
+    let _ = h.a11y(Action::Click, more_id, None);
+    assert!(h.host.active_menu_popup().is_some(), "Gallery More opens menu on iOS");
+    let more_items = assert_menu_exposed(&h.host.build_accessibility_tree(), "Gallery More menu");
+    let (more_item_id, _, _) = more_items[0].clone();
+    let more_act = h.a11y(Action::Click, more_item_id, None);
+    assert!(more_act.ui_actions().next().is_some() || more_act.consumed);
+    if h.host.active_menu_popup().is_some() {
+        let t = h.tick();
+        outside_tap(&mut h.host, h.viewport, t);
+        assert!(h.host.active_menu_popup().is_none(), "Outside tap dismisses Gallery More menu");
+    }
+}
