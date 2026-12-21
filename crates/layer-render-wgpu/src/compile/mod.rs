@@ -18,6 +18,16 @@ pub use native::{finish_shader_compiler_shutdown, stop_shader_compilers};
 use web as platform;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::Coordinator;
+#[cfg(target_arch = "wasm32")]
+pub use web::CompileFrameDriver;
+
+#[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompileFrameWake {
+    NextFrame,
+    At(u64),
+    Idle,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Class {
@@ -253,6 +263,14 @@ impl Scope {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GpuRasterError>>>> {
         self.0.coordinator.step(allow_optional)
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn enable_frame_pacing(&self, wake: Arc<dyn Fn() + Send + Sync>) -> CompileFrameDriver {
+        self.0.coordinator.enable_frame_pacing(wake)
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_hidden(&self, hidden: bool) {
+        self.0.coordinator.set_hidden(hidden);
+    }
     pub async fn prepare_all<'a, T: Resource>(
         &self,
         recipes: impl IntoIterator<Item = &'a Deferred<T>>,
@@ -348,8 +366,10 @@ fn wake_owners(wakes:impl IntoIterator<Item=(u64,Arc<dyn Fn()+Send+Sync>)>,mut f
     }
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
 pub(super) const IN_FLIGHT: usize = 16;
+#[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+const QUIET_TURNS_FOR_IDLE_ADMIT: u8 = 2;
 pub(super) const QUIET: Duration = Duration::from_millis(200);
 pub(super) const BACKGROUND_QUIET: Duration = Duration::from_secs(1);
 pub(super) fn retry_delay(attempt: u32) -> Duration {
@@ -398,6 +418,8 @@ struct Entry<W> {
     demands: Vec<Demand>,
     class: Class,
     sequence: u64,
+    #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+    queued_present: u64,
     independent: bool,
     running: bool,
     not_before: Option<Instant>,
@@ -412,6 +434,8 @@ struct Queue<W> {
     entries: HashMap<Key, Entry<W>>,
     owners: HashMap<u64, Owner>,
     sequence: u64,
+    #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+    present_count: u64,
     last_activity: Option<Instant>,
     required: usize,
     ordered: usize,
@@ -426,6 +450,8 @@ impl<W> Queue<W> {
             entries: HashMap::new(),
             owners: HashMap::new(),
             sequence: 0,
+            #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+            present_count: 0,
             last_activity: None,
             required: 0,
             ordered: 0,
@@ -434,6 +460,10 @@ impl<W> Queue<W> {
             stopped: false,
             blocking: 0,
         }
+    }
+    #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+    fn note_present(&mut self) {
+        self.present_count = self.present_count.saturating_add(1);
     }
     fn next(&mut self) -> u64 {
         self.sequence += 1;
@@ -486,6 +516,8 @@ impl<W> Queue<W> {
     ) -> bool {
         if self.stopped {return false;}
         let sequence = self.next();
+        #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+        let queued_present = self.present_count;
         let mut changed = false;
         let entry = self.entries.entry(key).or_insert_with(|| {
             changed = true;
@@ -494,6 +526,8 @@ impl<W> Queue<W> {
                 demands: Vec::new(),
                 class: demand.class,
                 sequence,
+                #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+                queued_present,
                 independent,
                 running: false,
                 not_before: None,
@@ -508,6 +542,10 @@ impl<W> Queue<W> {
         if demand.class < entry.class {
             entry.class = demand.class;
             entry.sequence = sequence;
+            #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+            {
+                entry.queued_present = queued_present;
+            }
             changed = true;
         }
         changed
@@ -553,15 +591,14 @@ impl<W> Queue<W> {
             .min_by_key(|(_, e)| (e.class, e.sequence))
             .map(|(key, _)| *key)
     }
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
     fn admit(&mut self, now: Instant, allow_optional: bool) -> Vec<Running<W>> {
         std::iter::from_fn(|| self.take(now, allow_optional)).collect()
     }
-    fn take(&mut self, now: Instant, allow_optional: bool) -> Option<Running<W>> {
-        self.refresh();
+    fn admissible(&self, now: Instant, allow_optional: bool) -> Option<Key> {
         let key = self.selected(now, allow_optional)?;
         let entry = &self.entries[&key];
-        if if entry.class.required() {
+        let blocked = if entry.class.required() {
             self.ordered != 0
                 || self.required >= self.workers
                 || !entry.independent && self.required != 0
@@ -572,9 +609,12 @@ impl<W> Queue<W> {
                 || self.entries.values().any(|e| {
                     e.class.required() && e.work.is_some() && e.demands.iter().any(|d| self.live(d))
                 })
-        } {
-            return None;
-        }
+        };
+        (!blocked).then_some(key)
+    }
+    fn take(&mut self, now: Instant, allow_optional: bool) -> Option<Running<W>> {
+        self.refresh();
+        let key = self.admissible(now, allow_optional)?;
         let entry = self.entries.get_mut(&key).unwrap();
         entry.running = true;
         if entry.class.required() {
@@ -723,6 +763,214 @@ impl<W> Queue<W> {
             .get(&owner)
             .and_then(|o| o.error.as_ref())
             .map_or(Ok(()), |e| Err(GpuRasterError::Effect(e.clone())))
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+#[derive(Default)]
+struct FramePacer {
+    paced: bool,
+    hidden: bool,
+    active_driver: Option<u64>,
+    next_driver_id: u64,
+    admitted_present: u64,
+    last_frame_serial: Option<u64>,
+    quiet_turns: u8,
+    wake_frame: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+#[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+impl FramePacer {
+    fn enable<W>(&mut self, queue: &Queue<W>, wake: Arc<dyn Fn() + Send + Sync>) -> u64 {
+        self.next_driver_id += 1;
+        let id = self.next_driver_id;
+        (self.active_driver, self.paced, self.admitted_present, self.last_frame_serial, self.quiet_turns, self.wake_frame) =
+            (Some(id), true, queue.present_count, None, 0, Some(wake));
+        id
+    }
+    fn disable(&mut self, id: u64) -> bool {
+        if self.active_driver != Some(id) { return false; }
+        (self.active_driver, self.paced, self.last_frame_serial, self.quiet_turns, self.wake_frame) =
+            (None, false, None, 0, None);
+        true
+    }
+    fn is_unpaced(&self) -> bool { !self.paced || self.hidden }
+    fn set_hidden<W>(&mut self, queue: &Queue<W>, hidden: bool) -> bool {
+        if self.hidden == hidden { return false; }
+        self.hidden = hidden;
+        if !hidden {
+            self.admitted_present = queue.present_count;
+            self.last_frame_serial = None;
+            self.quiet_turns = 0;
+        }
+        true
+    }
+    fn note_present<W>(&mut self, queue: &mut Queue<W>) {
+        queue.note_present();
+        self.quiet_turns = 0;
+    }
+    fn frame_waker<W>(&self, queue: &Queue<W>, now: Instant) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        (!self.is_unpaced() && (queue.admissible(now, true).is_some() || queue.wake_in(now).is_some()))
+            .then(|| self.wake_frame.clone())
+            .flatten()
+    }
+    fn admit_for_frame<W>(
+        &mut self,
+        queue: &mut Queue<W>,
+        now: Instant,
+        serial: u64,
+        allow_optional: bool,
+        present_pending: bool,
+    ) -> Option<Running<W>> {
+        if self.is_unpaced() || self.last_frame_serial == Some(serial) { return None; }
+        if present_pending {
+            self.quiet_turns = 0;
+            return None;
+        }
+        queue.refresh();
+        let Some(key) = queue.admissible(now, allow_optional) else {
+            self.quiet_turns = 0;
+            return None;
+        };
+        let presented = queue.present_count > self.admitted_present
+            && queue.present_count > queue.entries[&key].queued_present;
+        if !presented {
+            self.last_frame_serial = Some(serial);
+            self.quiet_turns = self.quiet_turns.saturating_add(1);
+            if self.quiet_turns < QUIET_TURNS_FOR_IDLE_ADMIT {
+                return None;
+            }
+        }
+        let job = queue.take(now, allow_optional)?;
+        self.last_frame_serial = Some(serial);
+        self.admitted_present = queue.present_count;
+        self.quiet_turns = 0;
+        Some(job)
+    }
+    fn next_frame_wake<W>(&self, queue: &Queue<W>, now: Instant, now_ns: u64) -> CompileFrameWake {
+        if self.is_unpaced() { return CompileFrameWake::Idle; }
+        if queue.admissible(now, true).is_some() { return CompileFrameWake::NextFrame; }
+        queue.wake_in(now).map_or(CompileFrameWake::Idle, |delay| {
+            CompileFrameWake::At(now_ns.saturating_add(delay.as_nanos().min(u64::MAX as u128) as u64))
+        })
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod web_pacer {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct StartedCompile {
+        pub recipe: usize,
+        pub required: bool,
+        class: Class,
+        independent: bool,
+    }
+
+    pub struct WebCompileScheduler {
+        queue: Queue<()>,
+        pacer: FramePacer,
+        owner: u64,
+        driver_id: u64,
+    }
+
+    impl WebCompileScheduler {
+        pub const IN_FLIGHT: usize = super::IN_FLIGHT;
+
+        pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+            let mut queue = Queue::new(super::IN_FLIGHT);
+            let owner = queue.owner();
+            let mut pacer = FramePacer::default();
+            let driver_id = pacer.enable(&queue, wake);
+            Self { queue, pacer, owner, driver_id }
+        }
+
+        pub fn replace_driver(&mut self, wake: Arc<dyn Fn() + Send + Sync>) -> u64 {
+            let previous = self.driver_id;
+            self.driver_id = self.pacer.enable(&self.queue, wake);
+            previous
+        }
+
+        pub fn disable_driver(&mut self, id: u64) -> bool {
+            self.pacer.disable(id)
+        }
+
+        pub fn note_present(&mut self, now: Instant) {
+            self.pacer.note_present(&mut self.queue);
+            self.wake_if_needed(now);
+        }
+
+        pub fn declare_required(&mut self, recipe: usize, now: Instant) {
+            let demand = Demand { owner: self.owner, generation: None, class: Class::Required };
+            if self.queue.submit(Key::Recipe(recipe), demand, true, || ()) {
+                self.wake_if_needed(now);
+            }
+        }
+
+        pub fn declare_optional(&mut self, recipe: usize, now: Instant) {
+            let generation = self.queue.owners[&self.owner].generation;
+            let demand = Demand { owner: self.owner, generation: Some(generation), class: Class::Visible };
+            if self.queue.submit(Key::Recipe(recipe), demand, true, || ()) {
+                self.wake_if_needed(now);
+            }
+        }
+
+        pub fn set_hidden(&mut self, hidden: bool, now: Instant) -> Vec<StartedCompile> {
+            let changed = self.pacer.set_hidden(&self.queue, hidden);
+            if self.pacer.is_unpaced() {
+                return self.admit_unpaced(now);
+            }
+            if changed {
+                self.wake_if_needed(now);
+            }
+            Vec::new()
+        }
+
+        pub fn admit_unpaced(&mut self, now: Instant) -> Vec<StartedCompile> {
+            if !self.pacer.is_unpaced() {
+                return Vec::new();
+            }
+            self.queue.admit(now, true).into_iter().map(Self::started).collect()
+        }
+
+        pub fn step_frame(
+            &mut self,
+            serial: u64,
+            now: Instant,
+            now_ns: u64,
+            present_pending: bool,
+        ) -> (Option<StartedCompile>, CompileFrameWake) {
+            let started = self
+                .pacer
+                .admit_for_frame(&mut self.queue, now, serial, true, present_pending)
+                .map(Self::started);
+            let wake = self.pacer.next_frame_wake(&self.queue, now, now_ns);
+            (started, wake)
+        }
+
+        pub fn finish(&mut self, job: StartedCompile, now: Instant) -> Vec<StartedCompile> {
+            self.queue.finish(Key::Recipe(job.recipe), job.class, job.independent, Ok(()));
+            if self.pacer.is_unpaced() {
+                return self.admit_unpaced(now);
+            }
+            self.wake_if_needed(now);
+            Vec::new()
+        }
+
+        pub fn pending_required(&self) -> usize { self.queue.pending(self.owner) }
+        pub fn in_flight(&self) -> usize { self.queue.required + self.queue.optional }
+
+        fn started(job: Running<()>) -> StartedCompile {
+            let Key::Recipe(recipe) = job.key else { unreachable!() };
+            StartedCompile { recipe, required: job.class.required(), class: job.class, independent: job.independent }
+        }
+
+        fn wake_if_needed(&self, now: Instant) {
+            if let Some(waker) = self.pacer.frame_waker(&self.queue, now) {
+                waker();
+            }
+        }
     }
 }
 

@@ -1434,7 +1434,14 @@ impl OwnerRuntime {
             .backend()
             .startup_needs_update(engine.document(), engine.brush(), transform)
         {
-            let (document, brush) = (engine.document().clone(), engine.brush().clone());
+            if self.deferred_ui_snapshot {
+                self.deferred_ui_snapshot = false;
+                self.view_ui_deferred = false;
+                let now_ns = self.now_ns();
+                self.last_ui_notify_slot = self.session.engine().backend().clock.presentation(now_ns);
+                let _ = self.ui_tx.send(UiMsg::Snapshot(Arc::new(self.snapshot.clone())));
+            }
+            let (document, brush) = (self.session.engine().document().clone(), self.session.engine().brush().clone());
             self.session
                 .renderer_mut()
                 .prepare_startup(document, brush, transform)?;
@@ -12786,5 +12793,535 @@ mod tests {
 
         send_layout(&mut owner, 99, false, 510_000_000);
         assert_eq!(owner.session().mouse_double_click_ns(), Some(510_000_000));
+    }
+
+    #[test]
+    fn web_stage_order_presents_new_selection_before_first_compile_and_paces_one_per_frame() {
+        use ctk_runtime::platform::{
+            COMPOSITOR_STAGE, CONTENT_STAGE, FrameScheduler, Handled, LoopBody, LoopStage, LoopWaker,
+            MODEL_STAGE, RUN_AGAIN, RuntimeClock, UI_STAGE,
+        };
+        use ctk_runtime::ui::{AppEvent, CtkApp};
+        use layer_core::DefaultBrushPreset;
+        use layer_render_wgpu::{CompileFrameWake, web_pacer::{StartedCompile, WebCompileScheduler}};
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        struct TestWaker;
+        impl LoopWaker for TestWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Event {
+            Present { serial: u64, preset: u32 },
+            CompileStart { serial: u64, recipe: usize },
+        }
+
+        struct Harness {
+            owner: super::fixture::OwnerFixture,
+            app: crate::capy_app::CapyCtkApp,
+            scheduler: WebCompileScheduler,
+            in_flight: Vec<StartedCompile>,
+            pending_snapshots: VecDeque<Arc<UiSnapshot>>,
+            ui_preset: u32,
+            pending_scene: Option<u32>,
+            published_chrome: Option<(u64, u32)>,
+            shown_chrome: u64,
+            observed_chrome_rev: u64,
+            presented_serial: Option<u64>,
+            present_blocked_serial: u64,
+            skip_present_serial: Option<u64>,
+            defer_compositor_serial: Option<u64>,
+            recipes_per_startup: usize,
+            next_recipe: usize,
+            log: Vec<Event>,
+            model_waker: Option<Arc<dyn LoopWaker>>,
+            content_waker: Option<Arc<dyn LoopWaker>>,
+            ui_waker: Option<Arc<dyn LoopWaker>>,
+            comp_waker: Option<Arc<dyn LoopWaker>>,
+        }
+
+        thread_local! {
+            static HARNESS: RefCell<Option<Harness>> = const { RefCell::new(None) };
+        }
+        struct ClearHarness;
+        impl Drop for ClearHarness {
+            fn drop(&mut self) { HARNESS.with(|slot| *slot.borrow_mut() = None); }
+        }
+        fn with_harness<T>(f: impl FnOnce(&mut Harness) -> T) -> T {
+            HARNESS.with(|slot| f(slot.borrow_mut().as_mut().unwrap()))
+        }
+
+        let period_ns = 16_666_667u64;
+        let clock = BrowserClock::new(1_000_000_000, period_ns);
+        let owner = super::fixture::OwnerFixture::with_clock([1200, 800], clock.clone());
+        let (owner_tx, _owner_rx) = owner_channel(Arc::new(TestWaker));
+        let app = crate::capy_app::CapyCtkApp::new(
+            Arc::new(AtomicBool::new(false)),
+            owner_tx,
+            Arc::new(CapyChrome::default()),
+        );
+
+        let turn_scheduler = FrameScheduler::new(Arc::new(|| {}));
+        let (model_id, model_waker) = turn_scheduler.register(MODEL_STAGE);
+        let (content_id, content_waker) = turn_scheduler.register(CONTENT_STAGE);
+        let (ui_id, ui_waker) = turn_scheduler.register(UI_STAGE);
+        let (comp_id, comp_waker) = turn_scheduler.register(COMPOSITOR_STAGE);
+        let (compile_id, compile_waker) = turn_scheduler.register(LoopStage(400));
+
+        let wake_compile = compile_waker.clone();
+        let pacer = WebCompileScheduler::new(Arc::new(move || wake_compile.wake()));
+
+        HARNESS.with(|slot| {
+            *slot.borrow_mut() = Some(Harness {
+                owner,
+                app,
+                scheduler: pacer,
+                in_flight: Vec::new(),
+                pending_snapshots: VecDeque::new(),
+                ui_preset: DefaultBrushPreset::GPen as u32,
+                pending_scene: None,
+                published_chrome: None,
+                shown_chrome: 0,
+                observed_chrome_rev: 0,
+                presented_serial: None,
+                present_blocked_serial: 0,
+                skip_present_serial: None,
+                defer_compositor_serial: None,
+                recipes_per_startup: 3,
+                next_recipe: 0,
+                log: Vec::new(),
+                model_waker: Some(model_waker.clone()),
+                content_waker: Some(content_waker.clone()),
+                ui_waker: Some(ui_waker.clone()),
+                comp_waker: Some(comp_waker.clone()),
+            });
+        });
+        let _clear = ClearHarness;
+
+        fn drain_owner_snapshots(h: &mut Harness) {
+            let snapshots: Vec<_> = h
+                .owner
+                .ui_messages()
+                .into_iter()
+                .filter_map(|msg| match msg {
+                    UiMsg::Snapshot(snap) => Some(snap),
+                    _ => None,
+                })
+                .collect();
+            if !snapshots.is_empty() {
+                h.pending_snapshots.extend(snapshots);
+                if let Some(waker) = &h.ui_waker { waker.wake(); }
+            }
+        }
+
+        struct ModelStage;
+        impl LoopBody for ModelStage {
+            fn handle(&mut self) -> Handled {
+                with_harness(|h| {
+                    h.owner.deliver();
+                    drain_owner_snapshots(h);
+                });
+                Handled::Changed
+            }
+            fn render(&mut self) -> Option<u64> {
+                with_harness(|h| {
+                    let wake = h.owner.render_now();
+                    drain_owner_snapshots(h);
+                    if let Some(waker) = &h.content_waker { waker.wake(); }
+                    wake
+                })
+            }
+        }
+
+        struct ContentStage(Arc<BrowserClock>);
+        impl LoopBody for ContentStage {
+            fn handle(&mut self) -> Handled { Handled::Changed }
+            fn render(&mut self) -> Option<u64> {
+                let frame = self.0.host_frame();
+                with_harness(|h| {
+                    let now = web_time::Instant::now();
+                    if let Some(frame) = frame {
+                        for job in h.scheduler.set_hidden(!frame.visible, now) {
+                            h.log.push(Event::CompileStart { serial: frame.serial, recipe: job.recipe });
+                            h.in_flight.push(job);
+                        }
+                    }
+                    h.owner.worker.handle_commands();
+                    let _ = h.owner.worker.take_frames();
+                    for _ in h.owner.worker.take_startup_generations() {
+                        for _ in 0..h.recipes_per_startup {
+                            let recipe = h.next_recipe;
+                            h.next_recipe += 1;
+                            h.scheduler.declare_required(recipe, now);
+                        }
+                    }
+                    if frame.is_some_and(|f| h.skip_present_serial == Some(f.serial)) {
+                        return RUN_AGAIN;
+                    }
+                    if let Some((rev, _)) = h.published_chrome {
+                        h.observed_chrome_rev = rev;
+                    }
+                    let spent = frame.is_some_and(|f| !f.active || h.presented_serial == Some(f.serial));
+                    if let Some((rev, preset)) = h.published_chrome
+                        && rev != h.shown_chrome
+                    {
+                        if spent {
+                            if let Some(f) = frame.filter(|f| f.active) {
+                                h.present_blocked_serial = f.serial;
+                            }
+                            return RUN_AGAIN;
+                        }
+                        let serial = frame.map_or(0, |f| f.serial);
+                        h.shown_chrome = rev;
+                        h.presented_serial = frame.map(|f| f.serial);
+                        if h.present_blocked_serial == serial {
+                            h.present_blocked_serial = 0;
+                        }
+                        h.scheduler.note_present(now);
+                        h.log.push(Event::Present { serial, preset });
+                    }
+                    None
+                })
+            }
+        }
+
+        struct UiStage(Arc<BrowserClock>);
+        impl LoopBody for UiStage {
+            fn handle(&mut self) -> Handled {
+                let now_ns = self.0.now_ns();
+                let dirty = with_harness(|h| {
+                    let mut dirty = false;
+                    while let Some(snap) = h.pending_snapshots.pop_front() {
+                        h.ui_preset = snap.brush.brush.preset;
+                        let out = h.app.notify(AppEvent::Snapshot { snapshot: snap, now_ns });
+                        dirty |= out.dirty.rebuild || out.repaint;
+                    }
+                    dirty
+                });
+                if dirty { Handled::Changed } else { Handled::Idle }
+            }
+            fn render(&mut self) -> Option<u64> {
+                let now_ns = self.0.now_ns();
+                with_harness(|h| {
+                    let _ = h.app.build_scene([1200., 800.], 1., now_ns);
+                    h.pending_scene = Some(h.ui_preset);
+                    if let Some(waker) = &h.comp_waker { waker.wake(); }
+                });
+                None
+            }
+        }
+
+        struct CompositorStage(Arc<BrowserClock>);
+        impl LoopBody for CompositorStage {
+            fn handle(&mut self) -> Handled { Handled::Changed }
+            fn render(&mut self) -> Option<u64> {
+                let frame = self.0.host_frame();
+                with_harness(|h| {
+                    if frame.is_some_and(|f| h.defer_compositor_serial == Some(f.serial)) {
+                        return RUN_AGAIN;
+                    }
+                    let preset = h.pending_scene.take()?;
+                    let rev = h.published_chrome.as_ref().map_or(1, |(r, _)| r + 1);
+                    h.published_chrome = Some((rev, preset));
+                    if let Some(waker) = &h.content_waker { waker.wake(); }
+                    None
+                })
+            }
+        }
+
+        struct CompileStage(Arc<BrowserClock>);
+        impl LoopBody for CompileStage {
+            fn handle(&mut self) -> Handled { Handled::Changed }
+            fn render(&mut self) -> Option<u64> {
+                let frame = self.0.host_frame()?;
+                let now_ns = self.0.now_ns();
+                with_harness(|h| {
+                    let now = web_time::Instant::now();
+                    if !frame.visible {
+                        for job in h.scheduler.set_hidden(true, now) {
+                            h.log.push(Event::CompileStart { serial: frame.serial, recipe: job.recipe });
+                            h.in_flight.push(job);
+                        }
+                        return None;
+                    }
+                    let _ = h.scheduler.set_hidden(false, now);
+                    if !frame.active { return None; }
+                    let unseen_chrome = h
+                        .published_chrome
+                        .is_some_and(|(rev, _)| rev != h.observed_chrome_rev);
+                    let present_pending = h.present_blocked_serial == frame.serial || unseen_chrome;
+                    let (started, wake) = h.scheduler.step_frame(frame.serial, now, now_ns, present_pending);
+                    if let Some(job) = started {
+                        h.log.push(Event::CompileStart { serial: frame.serial, recipe: job.recipe });
+                        h.in_flight.push(job);
+                    }
+                    match wake {
+                        CompileFrameWake::NextFrame => RUN_AGAIN,
+                        CompileFrameWake::At(deadline_ns) => Some(deadline_ns),
+                        CompileFrameWake::Idle => None,
+                    }
+                })
+            }
+        }
+
+        turn_scheduler.start(model_id, Box::new(|| Some(Box::new(ModelStage))));
+        let c = clock.clone();
+        turn_scheduler.start(content_id, Box::new(move || Some(Box::new(ContentStage(c)))));
+        let c = clock.clone();
+        turn_scheduler.start(ui_id, Box::new(move || Some(Box::new(UiStage(c)))));
+        let c = clock.clone();
+        turn_scheduler.start(comp_id, Box::new(move || Some(Box::new(CompositorStage(c)))));
+        let c = clock.clone();
+        turn_scheduler.start(compile_id, Box::new(move || Some(Box::new(CompileStage(c)))));
+
+        let mut now_ns = 1_000_000_000u64;
+        let mut run_frame = |visible: bool| -> Option<u64> {
+            now_ns += period_ns;
+            clock.begin(now_ns, period_ns, visible);
+            let next = turn_scheduler.frame(now_ns);
+            clock.end();
+            next
+        };
+
+        let mut launch_frames = 0usize;
+        while with_harness(|h| h.in_flight.len()) < 3 {
+            let wake = run_frame(true);
+            launch_frames += 1;
+            assert!(launch_frames <= 8, "launch must start all 3 recipes via present/quiet turns");
+            if with_harness(|h| h.in_flight.len()) < 3 {
+                assert_eq!(wake, RUN_AGAIN, "launch compile queue keeps requesting frames while idle");
+            }
+        }
+        with_harness(|h| {
+            assert_eq!(h.in_flight.len(), 3);
+            let now = web_time::Instant::now();
+            for job in std::mem::take(&mut h.in_flight) {
+                assert!(h.scheduler.finish(job, now).is_empty());
+            }
+            assert_eq!(h.scheduler.pending_required(), 0);
+            h.owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            h.owner.worker.show_drawing();
+            h.recipes_per_startup = 4;
+            if let Some(waker) = &h.model_waker { waker.wake(); }
+        });
+        let _ = run_frame(true);
+
+        let hog_preset = DefaultBrushPreset::HogFlat as u32;
+        with_harness(|h| {
+            h.log.clear();
+            h.owner.dispatch(UiAction::SelectBrush { id: hog_preset });
+            if let Some(waker) = &h.model_waker { waker.wake(); }
+        });
+        assert_eq!(run_frame(true), RUN_AGAIN);
+        let select_serial = clock.host_frame().unwrap().serial;
+        with_harness(|h| {
+            let present_pos = h
+                .log
+                .iter()
+                .position(|event| *event == Event::Present { serial: select_serial, preset: hog_preset })
+                .unwrap_or_else(|| panic!("selection frame not presented on frame {select_serial}: {:?}", h.log));
+            let first_compile_pos = h
+                .log
+                .iter()
+                .position(|event| matches!(event, Event::CompileStart { .. }))
+                .unwrap_or_else(|| panic!("first compile did not start after selection handoff: {:?}", h.log));
+            assert!(
+                present_pos < first_compile_pos,
+                "first compile must start strictly after selection surface handoff: {:?}",
+                h.log
+            );
+            let compiles_on_frame = h
+                .log
+                .iter()
+                .filter(|event| matches!(event, Event::CompileStart { serial, .. } if *serial == select_serial))
+                .count();
+            assert_eq!(compiles_on_frame, 1, "at most one compile start per frame: {:?}", h.log);
+        });
+
+        for expected_step in 1..4usize {
+            with_harness(|h| {
+                let running = h.in_flight.remove(0);
+                let before_len = h.log.len();
+                assert!(h.scheduler.finish(running, web_time::Instant::now()).is_empty());
+                assert_eq!(h.log.len(), before_len);
+            });
+            let first_idle_wake = run_frame(true);
+            let first_idle_serial = clock.host_frame().unwrap().serial;
+            with_harness(|h| {
+                let started = h
+                    .log
+                    .iter()
+                    .filter(|event| matches!(event, Event::CompileStart { serial: s, .. } if *s == first_idle_serial))
+                    .count();
+                assert_eq!(started, 0, "step {expected_step} unpresented turn 1 must admit nothing");
+            });
+            assert_eq!(first_idle_wake, RUN_AGAIN);
+            let next_wake = run_frame(true);
+            let serial = clock.host_frame().unwrap().serial;
+            with_harness(|h| {
+                let started = h
+                    .log
+                    .iter()
+                    .filter(|event| matches!(event, Event::CompileStart { serial: s, .. } if *s == serial))
+                    .count();
+                assert_eq!(started, 1, "step {expected_step} quiet turn 2 makes progress without damage");
+            });
+            if expected_step < 3 { assert_eq!(next_wake, RUN_AGAIN); }
+        }
+
+        let pencil_preset = DefaultBrushPreset::Pencil as u32;
+        let next_serial = clock.host_frame().unwrap().serial + 1;
+        with_harness(|h| {
+            let now = web_time::Instant::now();
+            for job in std::mem::take(&mut h.in_flight) {
+                assert!(h.scheduler.finish(job, now).is_empty());
+            }
+            h.owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            h.log.clear();
+            h.recipes_per_startup = 1;
+            h.skip_present_serial = Some(next_serial);
+            h.owner.dispatch(UiAction::SelectBrush { id: pencil_preset });
+            if let Some(waker) = &h.model_waker { waker.wake(); }
+        });
+        assert_eq!(run_frame(true), RUN_AGAIN);
+        with_harness(|h| {
+            assert!(
+                h.log.is_empty(),
+                "unpresented upload turn with newly published chrome must admit nothing: {:?}",
+                h.log
+            );
+            h.skip_present_serial = None;
+        });
+        let _ = run_frame(true);
+        let present_serial = clock.host_frame().unwrap().serial;
+        with_harness(|h| {
+            let present_pos = h
+                .log
+                .iter()
+                .position(|event| *event == Event::Present { serial: present_serial, preset: pencil_preset })
+                .unwrap_or_else(|| panic!("selection did not present on frame {present_serial}: {:?}", h.log));
+            let compile_pos = h
+                .log
+                .iter()
+                .position(|event| matches!(event, Event::CompileStart { serial, .. } if *serial == present_serial))
+                .unwrap_or_else(|| panic!("first compile did not start after real present: {:?}", h.log));
+            assert!(present_pos < compile_pos, "{:?}", h.log);
+        });
+
+        let paintbrush_preset = DefaultBrushPreset::Paintbrush as u32;
+        let defer_serial = clock.host_frame().unwrap().serial + 1;
+        with_harness(|h| {
+            let now = web_time::Instant::now();
+            for job in std::mem::take(&mut h.in_flight) {
+                assert!(h.scheduler.finish(job, now).is_empty());
+            }
+            h.owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            h.log.clear();
+            h.recipes_per_startup = 1;
+            h.defer_compositor_serial = Some(defer_serial);
+            h.owner.dispatch(UiAction::SelectBrush { id: paintbrush_preset });
+            if let Some(waker) = &h.model_waker { waker.wake(); }
+        });
+        assert_eq!(run_frame(true), RUN_AGAIN);
+        with_harness(|h| {
+            assert!(
+                h.log.is_empty(),
+                "unpresented upload turn before chrome publishes must admit nothing: {:?}",
+                h.log
+            );
+            h.defer_compositor_serial = None;
+        });
+        let _ = run_frame(true);
+        let present_serial = clock.host_frame().unwrap().serial;
+        with_harness(|h| {
+            let present_pos = h
+                .log
+                .iter()
+                .position(|event| *event == Event::Present { serial: present_serial, preset: paintbrush_preset })
+                .unwrap_or_else(|| panic!("deferred-compositor selection did not present on frame {present_serial}: {:?}", h.log));
+            let compile_pos = h
+                .log
+                .iter()
+                .position(|event| matches!(event, Event::CompileStart { serial, .. } if *serial == present_serial))
+                .unwrap_or_else(|| panic!("first compile did not follow deferred-compositor present: {:?}", h.log));
+            assert!(present_pos < compile_pos, "{:?}", h.log);
+        });
+
+        let watercolor_preset = DefaultBrushPreset::WatercolorWash as u32;
+        with_harness(|h| {
+            let now = web_time::Instant::now();
+            for job in std::mem::take(&mut h.in_flight) {
+                assert!(h.scheduler.finish(job, now).is_empty());
+            }
+            h.owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            h.log.clear();
+            h.recipes_per_startup = 4;
+            h.owner.dispatch(UiAction::SelectBrush { id: watercolor_preset });
+            h.owner.deliver();
+            let _ = h.owner.ui_messages();
+            let nav_ns = clock.now_ns() + period_ns;
+            h.owner.app_mut().rt.deferred_ui_snapshot = true;
+            h.owner.app_mut().rt.view_ui_deferred = true;
+            h.owner.app_mut().rt.navigation_input_ns = nav_ns;
+            h.owner.app_mut().rt.view_ui_ns = nav_ns;
+            if let Some(waker) = &h.model_waker { waker.wake(); }
+        });
+        let _ = run_frame(true);
+        let deferred_serial = clock.host_frame().unwrap().serial;
+        with_harness(|h| {
+            let present_pos = h
+                .log
+                .iter()
+                .position(|event| *event == Event::Present { serial: deferred_serial, preset: watercolor_preset })
+                .unwrap_or_else(|| panic!("deferred snapshot was not flushed before startup compile: {:?}", h.log));
+            let first_compile_pos = h
+                .log
+                .iter()
+                .position(|event| matches!(event, Event::CompileStart { .. }))
+                .unwrap_or_else(|| panic!("compile did not start after flushed deferred snapshot: {:?}", h.log));
+            assert!(present_pos < first_compile_pos, "{:?}", h.log);
+        });
+
+        let _ = run_frame(false);
+        with_harness(|h| {
+            assert_eq!(h.in_flight.len(), 4, "hidden tab must admit remaining compiles unpaced: {:?}", h.log);
+            let now = web_time::Instant::now();
+            for job in std::mem::take(&mut h.in_flight) {
+                assert!(h.scheduler.finish(job, now).is_empty());
+            }
+            h.owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            h.log.clear();
+            h.recipes_per_startup = 2;
+            h.published_chrome = Some((h.shown_chrome + 1, DefaultBrushPreset::GPen as u32));
+            h.owner.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Monoline as u32 });
+            if let Some(waker) = &h.model_waker { waker.wake(); }
+        });
+        let monoline_preset = DefaultBrushPreset::Monoline as u32;
+        assert_eq!(run_frame(true), RUN_AGAIN);
+        with_harness(|h| {
+            assert!(
+                !h.log.iter().any(|event| matches!(event, Event::CompileStart { .. })),
+                "spent present slot with unshown selection chrome must defer compile to next frame: {:?}",
+                h.log
+            );
+        });
+        let _ = run_frame(true);
+        let next_serial = clock.host_frame().unwrap().serial;
+        with_harness(|h| {
+            let present_pos = h
+                .log
+                .iter()
+                .position(|event| *event == Event::Present { serial: next_serial, preset: monoline_preset })
+                .unwrap_or_else(|| panic!("deferred selection chrome did not present on frame {next_serial}: {:?}", h.log));
+            let compile_pos = h
+                .log
+                .iter()
+                .position(|event| matches!(event, Event::CompileStart { serial, .. } if *serial == next_serial))
+                .unwrap_or_else(|| panic!("compile did not start after deferred selection present: {:?}", h.log));
+            assert!(present_pos < compile_pos);
+        });
     }
 }

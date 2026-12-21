@@ -85,6 +85,12 @@ pub use view_color::SdrSurfaceColor;
 mod raster;
 mod deferred;
 mod compile;
+#[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+pub use compile::CompileFrameWake;
+#[cfg(target_arch = "wasm32")]
+pub use compile::CompileFrameDriver;
+#[cfg(any(test, feature = "test-support"))]
+pub use compile::web_pacer;
 mod paint_transform;
 mod upload_capacity;
 #[cfg(all(test,not(target_arch="wasm32")))]

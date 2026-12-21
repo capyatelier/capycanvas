@@ -357,12 +357,87 @@ impl WorkerWait {
 }
 type WorkerRun = Pin<Box<dyn Future<Output = Result<(), String>>>>;
 type WorkerFinish = Box<dyn FnOnce(Result<(), String>, WorkerRun)>;
+#[cfg(target_arch = "wasm32")]
+const COMPILE_STAGE: LoopStage = LoopStage(400);
+
+#[cfg(target_arch = "wasm32")]
+struct CompilePacerState {
+    driver: std::cell::RefCell<Option<layer_render_wgpu::CompileFrameDriver>>,
+    chrome: Option<Arc<dyn ComposedLayer>>,
+    observed_chrome_rev: Cell<u64>,
+    present_blocked_serial: Cell<u64>,
+    stopped: Cell<bool>,
+    waker: Arc<dyn LoopWaker>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl CompilePacerState {
+    fn new(waker: Arc<dyn LoopWaker>, chrome: Option<Arc<dyn ComposedLayer>>) -> Self {
+        Self {
+            driver: std::cell::RefCell::new(None),
+            chrome: chrome.filter(|layer| layer.composes()),
+            observed_chrome_rev: Cell::new(0),
+            present_blocked_serial: Cell::new(0),
+            stopped: Cell::new(false),
+            waker,
+        }
+    }
+    fn note_present(&self) {
+        if let Some(driver) = self.driver.borrow().as_ref() {
+            driver.note_present();
+        }
+    }
+    fn stop(&self) {
+        self.stopped.set(true);
+        if let Some(driver) = self.driver.borrow_mut().take() { driver.disable(); }
+        self.waker.wake();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct CompilePacerLoop {
+    clock: Arc<dyn RuntimeClock>,
+    state: Rc<CompilePacerState>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl LoopBody for CompilePacerLoop {
+    fn handle(&mut self) -> Handled {
+        if self.state.stopped.get() { Handled::Stop } else { Handled::Changed }
+    }
+    fn render(&mut self) -> Option<u64> {
+        if self.state.stopped.get() { return None; }
+        let driver = self.state.driver.borrow().clone()?;
+        let frame = self.clock.host_frame()?;
+        if !frame.visible {
+            driver.set_hidden(true);
+            return None;
+        }
+        driver.set_hidden(false);
+        if !frame.active { return None; }
+        let unseen_chrome = self
+            .state
+            .chrome
+            .as_ref()
+            .and_then(|chrome| chrome.latest())
+            .is_some_and(|latest| latest.revision != self.state.observed_chrome_rev.get());
+        let present_pending = self.state.present_blocked_serial.get() == frame.serial || unseen_chrome;
+        match driver.step_frame(frame.serial, self.clock.now_ns(), present_pending) {
+            layer_render_wgpu::CompileFrameWake::NextFrame => ctk_loop::RUN_AGAIN,
+            layer_render_wgpu::CompileFrameWake::At(deadline_ns) => Some(deadline_ns),
+            layer_render_wgpu::CompileFrameWake::Idle => None,
+        }
+    }
+}
+
 struct WorkerLoop {
     run: Option<WorkerRun>,
     waker: std::task::Waker,
     wait: WorkerWait,
     finish: Option<WorkerFinish>,
     exited: Arc<AtomicBool>,
+    #[cfg(target_arch = "wasm32")]
+    compile_pacer: Rc<CompilePacerState>,
 }
 impl LoopBody for WorkerLoop {
     fn handle(&mut self) -> Handled {
@@ -392,9 +467,18 @@ impl LoopBody for WorkerLoop {
     }
 }
 impl Drop for WorkerLoop {
-    fn drop(&mut self) { self.exited.store(true, Ordering::Release); }
+    fn drop(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        self.compile_pacer.stop();
+        self.exited.store(true, Ordering::Release);
+    }
 }
-struct WorkerThread { join: Box<dyn ShellJoin>, exited: Arc<AtomicBool> }
+struct WorkerThread {
+    join: Box<dyn ShellJoin>,
+    exited: Arc<AtomicBool>,
+    #[cfg(target_arch = "wasm32")]
+    _compile_join: Box<dyn ShellJoin>,
+}
 impl WorkerThread {
     fn is_finished(&self) -> bool { self.exited.load(Ordering::Acquire) }
 }
@@ -1476,6 +1560,18 @@ impl RenderWorker {
         let slot = loop_host.register(stage, "canvas-gpu")?;
         let waker = slot.waker.clone();
         let clock = loop_host.clock();
+        #[cfg(target_arch = "wasm32")]
+        let (compile_pacer, compile_join) = {
+            let compile_slot = loop_host.register(COMPILE_STAGE, "shader-compile")?;
+            let state = Rc::new(CompilePacerState::new(compile_slot.waker.clone(), chrome.clone()));
+            let (loop_state, loop_clock) = (state.clone(), clock.clone());
+            let join = compile_slot.start(Box::new(move || {
+                Some(Box::new(CompilePacerLoop { clock: loop_clock, state: loop_state }) as Box<dyn LoopBody>)
+            }))?;
+            (state, join)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (worker_compile_pacer, finish_compile_pacer) = (compile_pacer.clone(), compile_pacer.clone());
         let (mut renderer, receiver, chrome_requests, reply) = Self::channels(platform, color, wake.clone(), waker.clone());
         let (clock_wake, clock_status) = (wake.clone(), renderer.presented_chrome.clone());
         renderer.clock.set_wake(Arc::new(move || wake_canvas(&clock_wake, &clock_status)));
@@ -1527,7 +1623,11 @@ impl RenderWorker {
                     navigator: worker_navigator,
                     report: worker_report.clone(),
                 };
-                let opening = Worker::new(WorkerHost { platform, parent, transition, chrome: chrome.clone(), runtime: worker_wait.clock.clone() }, wake, worker_clock, worker_chrome, slots, color, &localization).await;
+                let opening = Worker::new(WorkerHost {
+                    platform, parent, transition, chrome: chrome.clone(), runtime: worker_wait.clock.clone(),
+                    #[cfg(target_arch = "wasm32")]
+                    compile_pacer: Some(worker_compile_pacer),
+                }, wake, worker_clock, worker_chrome, slots, color, &localization).await;
                 if let Some(chrome) = &chrome {
                     match &opening {
                         Ok(worker) => chrome.canvas_gpu_opened(worker.renderer.adapter(), worker.renderer.device(), worker.renderer.queue()),
@@ -1550,6 +1650,8 @@ impl RenderWorker {
             };
             let finish: WorkerFinish = Box::new(move |result, run| {
                 let _final_context = final_context;
+                #[cfg(target_arch = "wasm32")]
+                finish_compile_pacer.stop();
                 finished_chrome.value.store(CHROME_RETIRED, Ordering::Release);
                 if let Err(error) = &result {
                     ctk_loop::report_error(format_args!("Canvas GPU worker failed: {error}"));
@@ -1562,9 +1664,17 @@ impl RenderWorker {
                     wake_canvas(&failure_wake, &finished_chrome);
                 }
             });
-            Some(Box::new(WorkerLoop { run: Some(Box::pin(run)), waker: task_waker, wait, finish: Some(finish), exited: worker_exited }) as Box<dyn LoopBody>)
+            Some(Box::new(WorkerLoop {
+                run: Some(Box::pin(run)), waker: task_waker, wait, finish: Some(finish), exited: worker_exited,
+                #[cfg(target_arch = "wasm32")]
+                compile_pacer,
+            }) as Box<dyn LoopBody>)
         }))?;
-        renderer.thread = Some(WorkerThread { join, exited });
+        renderer.thread = Some(WorkerThread {
+            join, exited,
+            #[cfg(target_arch = "wasm32")]
+            _compile_join: compile_join,
+        });
         Ok(renderer)
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -1573,7 +1683,7 @@ impl RenderWorker {
         worker.initialized = true;
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
-            startup_generation: 0, launch_requests: Vec::new(), pending_launch: None, hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, held_contexts: None,
+            startup_generation: 0, startup_generations: Vec::new(), launch_requests: Vec::new(), pending_launch: None, hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, held_contexts: None,
             held_snapshots: None, publishes_backing: false, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None,
         };
         (worker, detached)
@@ -2505,6 +2615,7 @@ pub struct DetachedWorker {
     in_flight: Arc<AtomicUsize>,
     wake: Arc<dyn WakeHost>,
     startup_generation: u64,
+    startup_generations: Vec<u64>,
     launch_requests: Vec<Option<u64>>,
     pending_launch: Option<LaunchRequest>,
     hdr_views: Vec<Option<layer_core::color::hdr::SdrRendition>>,
@@ -2542,7 +2653,10 @@ impl DetachedWorker {
                     reply.send(None);
                 }
                 Command::Snapshot(request, sender) => if let Some(held) = &mut self.held_snapshots { held.push((request, sender)) },
-                Command::Startup(generation, _) => self.startup_generation = generation,
+                Command::Startup(generation, _) => {
+                    self.startup_generation = generation;
+                    self.startup_generations.push(generation);
+                }
                 Command::LaunchFrame(request) => {
                     self.launch_requests.push(request.as_ref().map(|request| request.frame));
                     self.pending_launch = request;
@@ -2588,6 +2702,9 @@ impl DetachedWorker {
     }
     pub fn take_frames(&mut self) -> usize { std::mem::take(&mut self.frames) }
     pub fn artwork_captures(&self) -> usize { self.artwork_captures }
+    pub fn take_startup_generations(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.startup_generations)
+    }
     pub fn take_launch_requests(&mut self) -> Vec<Option<u64>> {
         std::mem::take(&mut self.launch_requests)
     }
@@ -2654,12 +2771,16 @@ struct WorkerHost {
     transition: Option<CanvasTransition>,
     chrome: Option<Arc<dyn ComposedLayer>>,
     runtime: Arc<dyn RuntimeClock>,
+    #[cfg(target_arch = "wasm32")]
+    compile_pacer: Option<Rc<CompilePacerState>>,
 }
 
 struct Worker {
     platform: CanvasPlatform,
     clock: Arc<FrameClock>,
     runtime: Arc<dyn RuntimeClock>,
+    #[cfg(target_arch = "wasm32")]
+    compile_pacer: Option<Rc<CompilePacerState>>,
     transition: Option<CanvasTransition>,
     preparation: Option<Arc<PreparationSignal>>,
     captures: VecDeque<PendingCapture>,
@@ -2801,6 +2922,7 @@ impl Worker {
                 return Err(failure);
             }
             self.child.dispatch()?;
+            self.sync_compilation_hidden();
             if let Some(frame) = self.launch_frame.take_presented() {
                 reply.send(Reply::LaunchPresented(frame)).map_err(error)?;
             }
@@ -3306,6 +3428,7 @@ impl Worker {
                 Command::Hidden(hidden) => {
                     if hidden { self.clock.release_presentations(); }
                     self.hidden = hidden;
+                    self.sync_compilation_hidden();
                 }
                 Command::Navigator(target) => {
                     if target.is_none() {
@@ -3346,7 +3469,11 @@ impl Worker {
         Ok(())
     }
     async fn new(
-        WorkerHost { platform, parent, transition, chrome, runtime }: WorkerHost,
+        WorkerHost {
+            platform, parent, transition, chrome, runtime,
+            #[cfg(target_arch = "wasm32")]
+            compile_pacer,
+        }: WorkerHost,
         wake: Arc<dyn WakeHost>,
         clock: Arc<FrameClock>,
         presented_chrome: Arc<ChromeStatus>,
@@ -3455,6 +3582,13 @@ impl Worker {
         let renderer_runtime = runtime.clone();
         renderer.set_runtime_clock(Arc::new(move || renderer_runtime.now_ns()));
         renderer.set_navigator_visible(false);
+        #[cfg(target_arch = "wasm32")]
+        if let Some(pacer) = &compile_pacer {
+            let waker = pacer.waker.clone();
+            let driver = renderer.enable_compile_frame_pacing(Arc::new(move || waker.wake()));
+            *pacer.driver.borrow_mut() = Some(driver);
+            pacer.waker.wake();
+        }
         renderer.drive_shader_compilation();
         renderer.configure_ui_previews(view_color.space()).map_err(error)?;
         let mut presenter = workspace_presenter(&renderer, config.format, hdr_encoding.unwrap_or_else(|| view_color.surface()))?;
@@ -3463,6 +3597,8 @@ impl Worker {
         Ok(Self {
             clock,
             runtime,
+            #[cfg(target_arch = "wasm32")]
+            compile_pacer,
             transition,
             watch: gpu.watch,
             device_failure: None,
@@ -3571,6 +3707,54 @@ impl Worker {
         }
         Ok(())
     }
+    fn sync_compilation_hidden(&self) {
+        let host_hidden = self.host_frame().is_some_and(|frame| !frame.visible);
+        self.renderer.set_compilation_hidden(self.hidden || host_hidden || !self.child.attached());
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn present_blocked_for_compile(&mut self) -> bool {
+        if self.hidden || !self.child.attached() {
+            return false;
+        }
+        if self.pending_present
+            && self.renderer.has_presentable_frame()
+            && self.presenter.pipelines_ready(&self.renderer)
+            && self.presenter.chrome_ready()
+        {
+            return true;
+        }
+        let Some(chrome) = self.composed_chrome() else { return false; };
+        let Some(frame) = chrome.latest() else { return false; };
+        if frame.revision == self.shown_chrome {
+            return false;
+        }
+        match self.composed_present(chrome.as_ref(), &frame) {
+            ComposedPresent::Canvas(_) => true,
+            ComposedPresent::Ui { .. } => {
+                (frame.glass_fallbacks.is_empty() || self.presenter.glass_fallbacks_ready(&self.renderer))
+                    && (!frame.chrome.as_ref().is_some_and(|c| {
+                        c.still.is_some() || c.elevated_backdrops.iter().any(|l| !l.is_empty())
+                    }) || self.presenter.elevated_glass_ready(&self.renderer))
+            }
+            ComposedPresent::Wait => false,
+        }
+    }
+    fn sync_present_blocked(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(pacer) = self.compile_pacer.clone() {
+            if let Some(rev) = self.composed_chrome().and_then(|c| c.latest()).map(|f| f.revision) {
+                pacer.observed_chrome_rev.set(rev);
+            }
+            if let Some(frame) = self.host_frame().filter(|frame| frame.active) {
+                let blocked = self.present_blocked_for_compile();
+                if blocked {
+                    pacer.present_blocked_serial.set(frame.serial);
+                } else if pacer.present_blocked_serial.get() == frame.serial {
+                    pacer.present_blocked_serial.set(0);
+                }
+            }
+        }
+    }
     fn flush_present(&mut self, pending_frames: bool, report: &FrameReport, #[cfg(any(test, feature = "test-support"))] count: &AtomicUsize) -> Result<(), String> {
         self.settle(pending_frames);
         let canvas_present = self.pending_present && self.renderer.has_presentable_frame();
@@ -3583,6 +3767,7 @@ impl Worker {
         }
         self.sync_presented_drawing(report);
         self.update_elevated_idle();
+        self.sync_present_blocked();
         Ok(())
     }
     /// Publish whether the renderer has work for later frames, and wake an
@@ -4328,6 +4513,10 @@ impl Worker {
             if let Some(frame) = self.host_frame() {
                 self.presented_serial = Some(frame.serial);
             }
+            #[cfg(target_arch = "wasm32")]
+            if let Some(pacer) = &self.compile_pacer {
+                pacer.note_present();
+            }
         } else {
             self.shown_chrome = 0;
             self.surface_configured = false;
@@ -4590,6 +4779,10 @@ impl Worker {
             self.presented_at = Some(web_time::Instant::now());
             if let Some(frame) = self.host_frame() {
                 self.presented_serial = Some(frame.serial);
+            }
+            #[cfg(target_arch = "wasm32")]
+            if let Some(pacer) = &self.compile_pacer {
+                pacer.note_present();
             }
         }
         self.renderer.after_present();

@@ -375,3 +375,269 @@ fn validation_warming_does_not_reopen_readiness_but_real_promotion_does() {
     queue.finish(job.key, job.class, job.independent, Ok(()));
     assert_eq!(queue.pending(owner), 0);
 }
+
+#[test]
+fn web_compile_pacer_starts_at_most_one_per_frame_with_required_priority() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = wakes.clone();
+    let mut scheduler = web_pacer::WebCompileScheduler::new(Arc::new(move || {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }));
+    let start = Instant::now();
+    let mut now_ns = 1_000_000_000u64;
+    let period_ns = 16_666_667u64;
+
+    scheduler.declare_optional(100, start);
+    for recipe in 0..6 {
+        scheduler.declare_required(recipe, start);
+    }
+    assert!(wakes.load(Ordering::Acquire) > 0);
+
+    scheduler.note_present(start);
+    let (first, wake) = scheduler.step_frame(1, start, now_ns, false);
+    let first = first.expect("first required compile starts on presented frame 1");
+    assert_eq!(first.recipe, 0);
+    assert!(first.required);
+    assert_eq!(wake, CompileFrameWake::NextFrame);
+
+    let (duplicate, duplicate_wake) = scheduler.step_frame(1, start, now_ns, false);
+    assert_eq!(duplicate, None);
+    assert_eq!(duplicate_wake, CompileFrameWake::NextFrame);
+
+    let mut started = vec![first];
+    for frame in 2..=6u64 {
+        now_ns += period_ns;
+        let now = start + Duration::from_nanos(period_ns * (frame - 1));
+        scheduler.note_present(now);
+        let (job, next) = scheduler.step_frame(frame, now, now_ns, false);
+        let job = job.expect("one required compile starts per presented frame");
+        assert!(job.required);
+        assert_eq!(job.recipe, (frame - 1) as usize);
+        started.push(job);
+        assert_eq!(
+            next,
+            if frame < 6 { CompileFrameWake::NextFrame } else { CompileFrameWake::Idle }
+        );
+    }
+
+    for job in started {
+        assert!(scheduler.finish(job, start + Duration::from_millis(100)).is_empty());
+    }
+    let after_required = start + Duration::from_millis(100);
+    now_ns += period_ns;
+    scheduler.note_present(after_required);
+    let (before_quiet, wake) = scheduler.step_frame(7, after_required, now_ns, false);
+    assert_eq!(before_quiet, None);
+    assert!(matches!(wake, CompileFrameWake::At(deadline) if deadline > now_ns));
+
+    let after_quiet = Instant::now() + QUIET + Duration::from_millis(5);
+    now_ns += (QUIET + Duration::from_millis(5)).as_nanos() as u64;
+    let (optional, wake) = scheduler.step_frame(8, after_quiet, now_ns, false);
+    let optional = optional.expect("optional compile starts after required work and quiet delay");
+    assert_eq!(optional.recipe, 100);
+    assert!(!optional.required);
+    assert_eq!(wake, CompileFrameWake::Idle);
+}
+
+#[test]
+fn web_compile_pacer_does_not_admit_on_unpresented_submit_turn_and_waits_for_post_request_present() {
+    let mut scheduler = web_pacer::WebCompileScheduler::new(Arc::new(|| {}));
+    let start = Instant::now();
+    let period_ns = 16_666_667u64;
+
+    for _ in 0..3 {
+        scheduler.note_present(start);
+    }
+
+    scheduler.declare_optional(50, start);
+    for recipe in 1..=3 {
+        scheduler.declare_required(recipe, start);
+    }
+
+    let (unpresented, wake) = scheduler.step_frame(10, start, 10 * period_ns, false);
+    assert_eq!(unpresented, None, "turn with submits but no present after request must admit nothing");
+    assert_eq!(wake, CompileFrameWake::NextFrame);
+
+    scheduler.note_present(start);
+    let (first, wake) = scheduler.step_frame(11, start, 11 * period_ns, false);
+    assert_eq!(first.map(|j| j.recipe), Some(1));
+    assert_eq!(wake, CompileFrameWake::NextFrame);
+
+    let (same_present, _) = scheduler.step_frame(11, start, 11 * period_ns, false);
+    assert_eq!(same_present, None);
+
+    let (first_quiet, wake) = scheduler.step_frame(12, start, 12 * period_ns, false);
+    assert_eq!(first_quiet, None, "first unpresented turn after a compile admits nothing");
+    assert_eq!(wake, CompileFrameWake::NextFrame);
+
+    let (second_quiet, wake) = scheduler.step_frame(13, start, 13 * period_ns, false);
+    assert_eq!(second_quiet.map(|j| j.recipe), Some(2), "two quiet turns admit one compile so idle queues never stall");
+    assert_eq!(wake, CompileFrameWake::NextFrame);
+
+    let (blocked, wake) = scheduler.step_frame(14, start, 14 * period_ns, true);
+    assert_eq!(blocked, None);
+    assert_eq!(wake, CompileFrameWake::NextFrame);
+
+    let (after_blocked_quiet_1, _) = scheduler.step_frame(15, start, 15 * period_ns, false);
+    assert_eq!(after_blocked_quiet_1, None, "present_pending must reset quiet turns");
+
+    scheduler.note_present(start);
+    let (third, wake) = scheduler.step_frame(16, start, 16 * period_ns, false);
+    assert_eq!(third.map(|j| j.recipe), Some(3));
+    assert_eq!(wake, CompileFrameWake::Idle);
+
+    for job in [first.unwrap(), second_quiet.unwrap(), third.unwrap()] {
+        assert!(scheduler.finish(job, start).is_empty());
+    }
+
+    scheduler.note_present(start);
+    scheduler.declare_required(50, start);
+    let (promoted_before_present, wake) = scheduler.step_frame(17, start, 17 * period_ns, false);
+    assert_eq!(promoted_before_present, None, "promoted optional recipe must wait for a post-promotion present");
+    assert_eq!(wake, CompileFrameWake::NextFrame);
+
+    scheduler.note_present(start);
+    let (promoted_after_present, _) = scheduler.step_frame(18, start, 18 * period_ns, false);
+    assert_eq!(promoted_after_present.map(|j| j.recipe), Some(50));
+}
+
+#[test]
+fn web_compile_pacer_blocking_compile_delays_next_start_and_non_blocking_ramps_to_in_flight() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = wakes.clone();
+    let mut blocking = web_pacer::WebCompileScheduler::new(Arc::new(move || {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }));
+    let now = Instant::now();
+    for recipe in 0..4 {
+        blocking.declare_required(recipe, now);
+    }
+
+    let mut started_frames = Vec::new();
+    for serial in 1..=4u64 {
+        blocking.note_present(now);
+        let (job, wake) = blocking.step_frame(serial, now, serial * 16_666_667, false);
+        let job = job.expect("blocking compile starts on presented frame");
+        started_frames.push((serial, job.recipe));
+        assert_eq!(
+            wake,
+            if serial < 4 { CompileFrameWake::NextFrame } else { CompileFrameWake::Idle }
+        );
+        assert_eq!(blocking.in_flight(), 1);
+        let wakes_before = wakes.load(Ordering::Acquire);
+        assert!(blocking.finish(job, now).is_empty());
+        assert_eq!(blocking.in_flight(), 0);
+        if serial < 4 {
+            assert!(wakes.load(Ordering::Acquire) > wakes_before);
+            assert_eq!(blocking.step_frame(serial, now, serial * 16_666_667, false).0, None);
+        }
+    }
+    assert_eq!(started_frames, vec![(1, 0), (2, 1), (3, 2), (4, 3)]);
+
+    let chrome_wakes = Arc::new(AtomicUsize::new(0));
+    let counter = chrome_wakes.clone();
+    let mut non_blocking = web_pacer::WebCompileScheduler::new(Arc::new(move || {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }));
+    let total = web_pacer::WebCompileScheduler::IN_FLIGHT + 4;
+    for recipe in 0..total {
+        non_blocking.declare_required(recipe, now);
+    }
+    let mut in_flight_jobs = Vec::new();
+    for serial in 1..=(web_pacer::WebCompileScheduler::IN_FLIGHT as u64) {
+        non_blocking.note_present(now);
+        let (job, wake) = non_blocking.step_frame(serial, now, serial * 16_666_667, false);
+        in_flight_jobs.push(job.expect("non-blocking compiles ramp one per presented frame up to IN_FLIGHT"));
+        assert_eq!(non_blocking.in_flight(), serial as usize);
+        assert_eq!(
+            wake,
+            if (serial as usize) < web_pacer::WebCompileScheduler::IN_FLIGHT {
+                CompileFrameWake::NextFrame
+            } else {
+                CompileFrameWake::Idle
+            }
+        );
+    }
+    non_blocking.note_present(now);
+    assert_eq!(
+        non_blocking.step_frame((web_pacer::WebCompileScheduler::IN_FLIGHT + 1) as u64, now, 500_000_000, false),
+        (None, CompileFrameWake::Idle)
+    );
+
+    let mut serial = (web_pacer::WebCompileScheduler::IN_FLIGHT + 2) as u64;
+    while non_blocking.pending_required() > in_flight_jobs.len() {
+        let wakes_before = chrome_wakes.load(Ordering::Acquire);
+        let finished = in_flight_jobs.remove(0);
+        assert!(non_blocking.finish(finished, now).is_empty());
+        assert!(chrome_wakes.load(Ordering::Acquire) > wakes_before);
+        non_blocking.note_present(now);
+        let (next_job, _) = non_blocking.step_frame(serial, now, serial * 16_666_667, false);
+        in_flight_jobs.push(next_job.expect("freed slot admits one job on next presented frame"));
+        assert_eq!(non_blocking.in_flight(), web_pacer::WebCompileScheduler::IN_FLIGHT);
+        serial += 1;
+    }
+    for job in in_flight_jobs {
+        assert!(non_blocking.finish(job, now).is_empty());
+    }
+    assert_eq!(non_blocking.pending_required(), 0);
+}
+
+#[test]
+fn web_compile_pacer_idle_requests_frame_hidden_admits_unpaced_and_launch_completes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = wakes.clone();
+    let mut scheduler = web_pacer::WebCompileScheduler::new(Arc::new(move || {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }));
+    let now = Instant::now();
+
+    for recipe in 0..5 {
+        scheduler.declare_required(recipe, now);
+    }
+    assert!(wakes.load(Ordering::Acquire) > 0);
+    let mut launch_jobs = Vec::new();
+    let mut serial = 1u64;
+    while launch_jobs.len() < 5 {
+        let (job, wake) = scheduler.step_frame(serial, now, serial * 16_666_667, false);
+        if let Some(job) = job {
+            launch_jobs.push(job);
+        }
+        assert_eq!(
+            wake,
+            if launch_jobs.len() < 5 { CompileFrameWake::NextFrame } else { CompileFrameWake::Idle }
+        );
+        serial += 1;
+        assert!(serial <= 12, "launch must complete via quiet turns before first surface present");
+    }
+    for job in launch_jobs {
+        assert!(scheduler.finish(job, now).is_empty());
+    }
+    assert_eq!(scheduler.pending_required(), 0);
+
+    for recipe in 10..18 {
+        scheduler.declare_required(recipe, now);
+    }
+    let unpaced = scheduler.set_hidden(true, now);
+    assert_eq!(unpaced.len(), 8);
+    for job in unpaced {
+        assert!(scheduler.finish(job, now).is_empty());
+    }
+    assert_eq!(scheduler.pending_required(), 0);
+
+    assert!(scheduler.set_hidden(false, now).is_empty());
+    scheduler.declare_required(20, now);
+    scheduler.declare_required(21, now);
+    scheduler.note_present(now);
+    let (resumed, wake) = scheduler.step_frame(serial, now, 220_000_000, false);
+    assert_eq!(resumed.map(|job| job.recipe), Some(20));
+    assert_eq!(wake, CompileFrameWake::NextFrame);
+
+    let first_driver = scheduler.replace_driver(Arc::new(|| {}));
+    assert!(!scheduler.disable_driver(first_driver));
+    scheduler.note_present(now);
+    let (still_paced, _) = scheduler.step_frame(serial + 1, now, 240_000_000, false);
+    assert_eq!(still_paced.map(|job| job.recipe), Some(21));
+}

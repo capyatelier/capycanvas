@@ -560,6 +560,19 @@ impl WgpuRasterizer {
     pub fn drive_shader_compilation(&self) {
         self.compilation.drive();
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn enable_compile_frame_pacing(
+        &self,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> crate::compile::CompileFrameDriver {
+        self.compilation.enable_frame_pacing(wake)
+    }
+    pub fn set_compilation_hidden(&self, hidden: bool) {
+        #[cfg(target_arch = "wasm32")]
+        self.compilation.set_hidden(hidden);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = hidden;
+    }
     pub fn shader_activity(&self) -> Option<ShaderActivity> {
         Some(self.compilation.activity())
     }

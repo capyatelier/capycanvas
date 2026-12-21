@@ -10,51 +10,95 @@ pub(super) struct Work {
 }
 pub(crate) struct Coordinator {
     queue: RefCell<Queue<Work>>,
+    pacer: RefCell<FramePacer>,
     device: PipelineDevice,
     waiting: RefCell<Vec<futures_channel::oneshot::Sender<()>>>,
     driven: std::cell::Cell<bool>,
     failures: std::cell::Cell<u64>,
     failure: RefCell<String>,
 }
+
+#[derive(Clone)]
+pub struct CompileFrameDriver {
+    coordinator: Arc<Coordinator>,
+    id: u64,
+}
+impl CompileFrameDriver {
+    pub fn note_present(&self) { self.coordinator.note_present(); }
+    pub fn step_frame(&self, serial: u64, now_ns: u64, present_pending: bool) -> CompileFrameWake {
+        self.coordinator.step_frame(serial, now_ns, present_pending)
+    }
+    pub fn set_hidden(&self, hidden: bool) { self.coordinator.set_hidden(hidden); }
+    pub fn disable(&self) { self.coordinator.disable_frame_pacing(self.id); }
+}
+
 impl Coordinator {
     pub fn new(device: &PipelineDevice) -> Result<Arc<Self>, GpuRasterError> {
-        let coordinator = Arc::new(Self {
+        Ok(Arc::new(Self {
             queue: RefCell::new(Queue::new(IN_FLIGHT)),
+            pacer: RefCell::default(),
             device: device.for_recipe(),
             waiting: RefCell::default(),
             driven: Default::default(),
             failures: Default::default(),
             failure: RefCell::default(),
-        });
-        Ok(coordinator)
+        }))
     }
     pub(super) fn with_queue<T>(&self, work: impl FnOnce(&mut Queue<Work>) -> T) -> T {
         work(&mut self.queue.borrow_mut())
     }
-    pub(super) fn notify(&self) {
-        for waiting in std::mem::take(&mut *self.waiting.borrow_mut()) {
-            let _ = waiting.send(());
+    fn is_unpaced(&self) -> bool { self.pacer.borrow().is_unpaced() }
+    fn wake_frame_if_needed(&self) {
+        if let Some(waker) = self.pacer.borrow().frame_waker(&self.queue.borrow(), Instant::now()) {
+            waker();
         }
     }
-    pub(super) fn notify_one(&self) {
-        self.notify();
+    pub(super) fn notify(&self) {
+        for waiting in std::mem::take(&mut *self.waiting.borrow_mut()) { let _ = waiting.send(()); }
+        self.wake_frame_if_needed();
     }
-    pub(super) fn drain(&self) {
+    pub(super) fn notify_one(&self) { self.notify(); }
+    pub(super) fn drain(&self) { self.notify(); }
+    pub(super) fn enable_frame_pacing(self: &Arc<Self>, wake: Arc<dyn Fn() + Send + Sync>) -> CompileFrameDriver {
+        let id = self.pacer.borrow_mut().enable(&self.queue.borrow(), wake);
         self.notify();
+        CompileFrameDriver { coordinator: self.clone(), id }
+    }
+    fn disable_frame_pacing(&self, id: u64) {
+        if self.pacer.borrow_mut().disable(id) { self.notify(); }
+    }
+    pub(super) fn set_hidden(&self, hidden: bool) {
+        if self.pacer.borrow_mut().set_hidden(&self.queue.borrow(), hidden) { self.notify(); }
+    }
+    fn note_present(&self) {
+        self.pacer.borrow_mut().note_present(&mut self.queue.borrow_mut());
+        self.wake_frame_if_needed();
+    }
+    fn step_frame(self: &Arc<Self>, serial: u64, now_ns: u64, present_pending: bool) -> CompileFrameWake {
+        let now = Instant::now();
+        let (job, wake) = {
+            let (mut queue, mut pacer) = (self.queue.borrow_mut(), self.pacer.borrow_mut());
+            (
+                pacer.admit_for_frame(&mut queue, now, serial, true, present_pending),
+                pacer.next_frame_wake(&queue, now, now_ns),
+            )
+        };
+        if let Some(job) = job { wasm_bindgen_futures::spawn_local(run(self.clone(), job)); }
+        wake
     }
     pub(super) fn drive(self: &Arc<Self>) {
-        if self.driven.replace(true) {
-            return;
-        }
+        if self.driven.replace(true) { return; }
         let coordinator = Arc::downgrade(self);
         wasm_bindgen_futures::spawn_local(async move {
             while let Some(shared) = coordinator.upgrade() {
-                if shared.with_queue(|queue| queue.stopped) {
-                    return;
-                }
+                if shared.with_queue(|queue| queue.stopped) { return; }
                 let changed = shared.wait();
-                let _ = shared.step(true).await;
-                let eligible = shared.with_queue(|queue| queue.wake_in(Instant::now()));
+                let eligible = if shared.is_unpaced() {
+                    let _ = shared.step(true).await;
+                    shared.with_queue(|queue| queue.wake_in(Instant::now()))
+                } else {
+                    None
+                };
                 drop(shared);
                 match eligible {
                     Some(delay) => changed_or_elapsed(changed, delay).await,
@@ -76,15 +120,24 @@ impl Coordinator {
         Box::pin(async move {
             let changed = shared.wait();
             let failures = shared.failures.get();
+            let unpaced = shared.is_unpaced();
             let (jobs, running) = shared.with_queue(|queue| {
-                let jobs = queue.admit(Instant::now(), allow_optional);
-                (jobs, queue.required + queue.optional != 0)
+                let now = Instant::now();
+                if unpaced {
+                    let jobs = queue.admit(now, allow_optional);
+                    (jobs, queue.required + queue.optional != 0)
+                } else {
+                    let active = queue.required + queue.optional != 0
+                        || queue.admissible(now, allow_optional).is_some()
+                        || queue.wake_in(now).is_some();
+                    (Vec::new(), active)
+                }
             });
-            if jobs.is_empty() && !running {
-                return Ok(());
-            }
-            for job in jobs {
-                wasm_bindgen_futures::spawn_local(run(shared.clone(), job));
+            if jobs.is_empty() && !running { return Ok(()); }
+            if unpaced {
+                for job in jobs { wasm_bindgen_futures::spawn_local(run(shared.clone(), job)); }
+            } else {
+                shared.wake_frame_if_needed();
             }
             let _ = changed.await;
             if shared.failures.get() == failures {
