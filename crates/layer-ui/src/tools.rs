@@ -514,8 +514,10 @@ pub fn preset(id: u32) -> Result<DefaultBrushPreset, String> {
         .ok_or_else(|| "Unknown brush".into())
 }
 const SMOOTHING: f32 = 0.1;
-const UNTAPERED_PRESETS: [DefaultBrushPreset; 7] = [
+const UNTAPERED_PRESETS: [DefaultBrushPreset; 9] = [
     DefaultBrushPreset::CalligraphyPen,
+    DefaultBrushPreset::DryChiselMarker,
+    DefaultBrushPreset::FlicksFlecks,
     DefaultBrushPreset::ScatteredGouache,
     DefaultBrushPreset::AcrylicFan,
     DefaultBrushPreset::HeavySplash,

@@ -20,7 +20,8 @@ fn mapped_fixed_zones_and_bounded_preview_chain() {
     assert!(kept.len() < 32 && kept.windows(2).all(|ij| ij[1] - ij[0] <= 32));
 }
 
-const STAMPS: [DefaultBrushPreset; 22] = [
+const STAMPS: [DefaultBrushPreset; 23] = [
+    DefaultBrushPreset::FlicksFlecks,
     DefaultBrushPreset::Eraser,
     DefaultBrushPreset::SoftEraser,
     DefaultBrushPreset::Paintbrush,
@@ -69,7 +70,9 @@ const DRY: [DefaultBrushPreset; 15] = [
     DefaultBrushPreset::PastelPencil,
 ];
 
-const INK: [DefaultBrushPreset; 14] = [
+const INK: [DefaultBrushPreset; 16] = [
+    DefaultBrushPreset::DryChiselMarker,
+    DefaultBrushPreset::FineDaggerAirbrush,
     DefaultBrushPreset::GPen,
     DefaultBrushPreset::MaruPen,
     DefaultBrushPreset::KaburaPen,
@@ -1594,40 +1597,464 @@ fn a_capped_start_keeps_its_length_when_the_lift_slows() {
     assert!(live == whole, "the saved start does not change when the lift slows");
 }
 
+fn permanent_fine_marker_130() -> BrushSnapshot {
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::Monoline);
+    brush.diameter = 8.0;
+    brush.flow = 0.98;
+    brush.hardness = 0.96;
+    brush.spacing = 0.18;
+    brush.stabilization.strength = 0.0;
+    brush.rendering.blend_mode = layer_core::BrushBlendMode::Multiply;
+    brush.taper = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
+    let contact = brush.contact.as_mut().unwrap();
+    contact.edge_roughness = 0.01;
+    contact.edge_scale = 0.7;
+    contact.fibers = 10.0;
+    contact.fiber_strength = 0.0;
+    contact.pooling = 0.01;
+    contact.pressure_gain = 0.65;
+    brush.mappings = std::sync::Arc::from([
+        layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Pressure,
+            target: layer_core::BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 0.0,
+            output_bias: 1.0,
+            curve: layer_core::BrushCurve::LINEAR,
+        },
+        layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Pressure,
+            target: layer_core::BrushTarget::Flow,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 0.1,
+            output_bias: 0.95,
+            curve: layer_core::BrushCurve::LINEAR,
+        },
+        layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Speed,
+            target: layer_core::BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 85.0,
+            output_scale: -0.16,
+            output_bias: 1.16,
+            curve: layer_core::BrushCurve::LINEAR,
+        },
+    ]);
+    brush
+}
+
+fn fine_dagger_airbrush_138() -> BrushSnapshot {
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::GPen);
+    brush.diameter = 62.0;
+    brush.hardness = 0.23;
+    brush.flow = 0.91;
+    brush.opacity = 0.96;
+    brush.spacing = 0.1;
+    brush.stabilization.strength = 0.0;
+    brush.taper = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
+    let contact = brush.contact.as_mut().unwrap();
+    contact.edge_roughness = 0.0;
+    contact.fiber_strength = 0.0;
+    contact.pooling = 0.0;
+    contact.pressure_gain = 1.0;
+    brush.mappings = std::sync::Arc::from([
+        layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Pressure,
+            target: layer_core::BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 0.965,
+            output_bias: 0.035,
+            curve: layer_core::BrushCurve::LINEAR,
+        },
+        layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Pressure,
+            target: layer_core::BrushTarget::Flow,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 0.6,
+            output_bias: 0.4,
+            curve: layer_core::BrushCurve::LINEAR,
+        },
+        layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Speed,
+            target: layer_core::BrushTarget::Flow,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 110.0,
+            input_max: 600.0,
+            output_scale: -0.32,
+            output_bias: 1.0,
+            curve: layer_core::BrushCurve::LINEAR,
+        },
+        layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Speed,
+            target: layer_core::BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 110.0,
+            input_max: 600.0,
+            output_scale: -0.42,
+            output_bias: 1.0,
+            curve: layer_core::BrushCurve::LINEAR,
+        },
+    ]);
+    brush
+}
+
+fn blotty_ink_139() -> BrushSnapshot {
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::BlottyInk);
+    brush.diameter = 54.0;
+    brush.aspect = 1.0;
+    brush.hardness = 0.93;
+    brush.flow = 1.0;
+    brush.opacity = 1.0;
+    brush.spacing = 0.1;
+    brush.shape.size_jitter = 0.1;
+    brush.stabilization.strength = 0.0;
+    brush.taper = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
+    let contact = brush.contact.as_mut().unwrap();
+    contact.edge_roughness = 1.0;
+    contact.edge_scale = 8.91;
+    contact.edge_relative = 0.165;
+    contact.pooling = 1.0;
+    contact.paper = 0.0;
+    contact.fiber_strength = 0.0;
+    contact.depletion = 0.0;
+    brush.mappings = std::sync::Arc::from([
+        layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Pressure,
+            target: layer_core::BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 0.94,
+            output_bias: 0.06,
+            curve: layer_core::BrushCurve::LINEAR,
+        },
+        layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Speed,
+            target: layer_core::BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 125.0,
+            input_max: 680.0,
+            output_scale: -0.35,
+            output_bias: 1.0,
+            curve: layer_core::BrushCurve::LINEAR,
+        },
+        layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::TiltMagnitude,
+            target: layer_core::BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.2,
+            input_max: 1.0,
+            output_scale: 0.52,
+            output_bias: 1.0,
+            curve: layer_core::BrushCurve::LINEAR,
+        },
+        layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::TiltMagnitude,
+            target: layer_core::BrushTarget::Aspect,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.2,
+            input_max: 1.0,
+            output_scale: 0.42,
+            output_bias: 1.0,
+            curve: layer_core::BrushCurve::LINEAR,
+        },
+        layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::StrokeDistance,
+            target: layer_core::BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 720.0,
+            output_scale: -0.33,
+            output_bias: 1.0,
+            curve: layer_core::BrushCurve::LINEAR,
+        },
+    ]);
+    brush
+}
+
+fn width_at_x(dabs: &[Dab], x: f32) -> f32 {
+    let pair = dabs
+        .windows(2)
+        .find(|pair| pair[0].center.x <= x && x <= pair[1].center.x)
+        .unwrap_or_else(|| panic!("no span covering x={x}"));
+    let span = pair[1].center.x - pair[0].center.x;
+    let t = if span > f32::EPSILON { (x - pair[0].center.x) / span } else { 0.0 };
+    width(&pair[0]) + (width(&pair[1]) - width(&pair[0])) * t
+}
+
 #[test]
-fn explicit_tapers_ignore_a_brush_with_a_second_size_mapping() {
-    let mut off = layer_core::default_brush(DefaultBrushPreset::GPen);
-    off.stabilization.strength = 0.;
-    let mut mappings = off.mappings.to_vec();
+fn extra_diameter_mapping_matches_single_mapping_end_shape_at_equal_speed() {
+    let single_base = pen(BrushTaper::default());
+    let mut speed_base = single_base.clone();
+    let mut mappings = speed_base.mappings.to_vec();
     mappings.push(layer_core::BrushMapping {
+        sensor: layer_core::BrushSensor::Speed,
+        target: layer_core::BrushTarget::Diameter,
+        combine: layer_core::BrushCombine::Multiply,
+        input_min: 110.0,
+        input_max: 600.0,
+        output_scale: -0.42,
+        output_bias: 1.0,
+        curve: layer_core::BrushCurve::LINEAR,
+    });
+    speed_base.mappings = mappings.into();
+    assert!(can_taper(&speed_base));
+
+    let mut tilt_base = single_base.clone();
+    let mut tilt_mappings = tilt_base.mappings.to_vec();
+    tilt_mappings.push(layer_core::BrushMapping {
         sensor: layer_core::BrushSensor::TiltMagnitude,
         target: layer_core::BrushTarget::Diameter,
         combine: layer_core::BrushCombine::Multiply,
-        input_min: 0.,
-        input_max: 1.,
-        output_scale: 0.5,
-        output_bias: 1.,
+        input_min: 0.0,
+        input_max: 1.0,
+        output_scale: -0.35,
+        output_bias: 1.0,
         curve: layer_core::BrushCurve::LINEAR,
     });
-    off.mappings = mappings.into();
-    assert!(!can_taper(&off));
-    let off_dabs = draw(&off, line(400., |_| 0.85));
-    let auto = BrushSnapshot { taper: BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() }, ..off.clone() }.taper_for_input(false);
-    assert_eq!(auto.mode, TaperMode::Auto);
-    for explicit in [taper(TaperMode::Fixed, [5., 5.]), taper(TaperMode::Proportional, [0.3, 0.3]), auto] {
-        let mut brush = off.clone();
-        brush.taper = explicit;
-        assert!(!tapers(&brush), "{:?}", explicit.mode);
-        assert_eq!(draw(&brush, line(400., |_| 0.85)), off_dabs, "{:?}", explicit.mode);
+    tilt_base.mappings = tilt_mappings.into();
+    assert!(can_taper(&tilt_base));
+
+    let auto = BrushSnapshot { taper: BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() }, ..speed_base.clone() }.taper_for_input(false);
+    let constant_speed = |dt_us: u32, tilt: [f32; 2]| -> Vec<StrokePoint> {
+        (0..=300u32)
+            .map(|i| StrokePoint { tilt, ..crate::test_support::point(i as f32 * 2.0, 0.0, 1.0, i * dt_us) })
+            .collect()
+    };
+    let fast_points = constant_speed(4_000, [0.0, 0.0]);
+    let slow_points = constant_speed(25_000, [0.0, 0.0]);
+    let tilted_points = constant_speed(4_000, [0.6, 0.0]);
+
+    for chosen in [auto, taper(TaperMode::Fixed, [3., 3.]), taper(TaperMode::Proportional, [0.25, 0.25])] {
+        let mut single = single_base.clone();
+        single.taper = chosen;
+        let mut multi = speed_base.clone();
+        multi.taper = chosen;
+        assert!(tapers(&multi), "{:?}", chosen.mode);
+        let s_dabs = draw(&single, fast_points.clone());
+        let m_dabs = draw(&multi, fast_points.clone());
+        let s_mid = width_at_x(&s_dabs, 300.0);
+        let m_mid = width_at_x(&m_dabs, 300.0);
+        assert!(m_mid < 0.8 * s_mid, "{:?}: speed mapping must thin body ({m_mid} vs {s_mid})", chosen.mode);
+        assert!(width(m_dabs.first().unwrap()) < 0.15 * m_mid, "{:?}: start tapers", chosen.mode);
+        assert!(width(m_dabs.last().unwrap()) < 0.15 * m_mid, "{:?}: end tapers", chosen.mode);
+        for step in 60..120 {
+            let x = step as f32 * 5.0;
+            let sn = width_at_x(&s_dabs, x) / s_mid;
+            let mn = width_at_x(&m_dabs, x) / m_mid;
+            assert!((sn - mn).abs() <= 0.01, "{:?} speed end at x={x}: normalized width {mn} vs {sn}", chosen.mode);
+        }
+        let m_slow = draw(&multi, slow_points.clone());
+        assert!(width_at_x(&m_slow, 300.0) > m_mid * 1.25, "{:?}: slower stroke stays wider", chosen.mode);
+
+        let mut tilted = tilt_base.clone();
+        tilted.taper = chosen;
+        let t_dabs = draw(&tilted, tilted_points.clone());
+        let t_mid = width_at_x(&t_dabs, 300.0);
+        assert!((t_mid / s_mid - 0.79).abs() < 0.02, "{:?}: constant tilt scales body", chosen.mode);
+        for step in 1..120 {
+            let x = step as f32 * 5.0;
+            let sn = width_at_x(&s_dabs, x) / s_mid;
+            let tn = width_at_x(&t_dabs, x) / t_mid;
+            assert!((sn - tn).abs() <= 0.01, "{:?} constant tilt at x={x}: normalized width {tn} vs {sn}", chosen.mode);
+        }
     }
-    let mut pooled = layer_core::default_brush(DefaultBrushPreset::WetInk);
-    pooled.stabilization.strength = 0.;
-    pooled.mappings = off.mappings.clone();
-    pooled.taper = BrushTaper { mode: TaperMode::Off, ..BrushTaper::default() };
-    assert!(!can_taper(&pooled) && tapers(&pooled));
-    let pooled_off = draw(&pooled, line(400., |_| 0.85));
-    pooled.taper = auto;
-    assert_eq!(draw(&pooled, line(400., |_| 0.85)), pooled_off, "a pooled brush keeps only its zero-length plan");
+}
+
+#[test]
+fn incompatible_extra_diameter_and_blend_modes_still_refuse_taper() {
+    let base = pen(taper(TaperMode::Fixed, [3., 3.]));
+
+    let mut two_pressure = base.clone();
+    let mut mappings = two_pressure.mappings.to_vec();
+    mappings.push(mappings[0]);
+    two_pressure.mappings = mappings.into();
+    assert!(!can_taper(&two_pressure) && !tapers(&two_pressure));
+
+    for bad_combine in [layer_core::BrushCombine::Replace, layer_core::BrushCombine::Add] {
+        let mut bad = base.clone();
+        let mut mappings = bad.mappings.to_vec();
+        mappings.push(layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Speed,
+            target: layer_core::BrushTarget::Diameter,
+            combine: bad_combine,
+            input_min: 0.0,
+            input_max: 500.0,
+            output_scale: 0.5,
+            output_bias: 1.0,
+            curve: layer_core::BrushCurve::LINEAR,
+        });
+        bad.mappings = mappings.into();
+        assert!(!can_taper(&bad) && !tapers(&bad), "{bad_combine:?}");
+    }
+
+    for (combine, bias) in [
+        (layer_core::BrushCombine::Multiply, 0.0),
+        (layer_core::BrushCombine::Multiply, -1.0),
+        (layer_core::BrushCombine::Add, 1.0),
+    ] {
+        let mut flat_bad = base.clone();
+        let mut mappings = flat_bad.mappings.to_vec();
+        mappings[0].output_scale = 0.0;
+        mappings[0].output_bias = bias;
+        mappings[0].combine = combine;
+        flat_bad.mappings = mappings.into();
+        assert!(!can_taper(&flat_bad) && !tapers(&flat_bad), "{combine:?} bias={bias}");
+    }
+
+    for mode in [layer_core::BrushBlendMode::Behind, layer_core::BrushBlendMode::Overlay] {
+        let mut blended = base.clone();
+        blended.rendering.blend_mode = mode;
+        assert!(!can_taper(&blended) && !tapers(&blended), "{mode:?}");
+    }
+
+    let mut stamp_multiply = layer_core::default_brush(DefaultBrushPreset::Paintbrush);
+    stamp_multiply.rendering.blend_mode = layer_core::BrushBlendMode::Multiply;
+    stamp_multiply.taper = taper(TaperMode::Fixed, [3., 3.]);
+    assert!(!can_taper(&stamp_multiply) && !tapers(&stamp_multiply));
+}
+
+#[test]
+fn permanent_fine_marker_fine_dagger_and_blotty_ink_taper_as_mouse_and_finger() {
+    let ctx = layer_core::OrderedStrokeContext::for_view(false, 1., 1.);
+    let fast: Vec<_> = (0..=140u32)
+        .map(|i| crate::test_support::point(20. + i as f32 * 5.0, 120., 0.85, i * 4_000))
+        .collect();
+    let mut slow_hold: Vec<_> = (0..=90u32)
+        .map(|i| crate::test_support::point(20. + i as f32 * 5.0, 120., 0.85, i * 4_000))
+        .collect();
+    let hold_from = slow_hold.len() as u32;
+    let last = *slow_hold.last().unwrap();
+    slow_hold.extend((1..=45u32).map(|i| StrokePoint { elapsed_micros: last.elapsed_micros + i * 16_000, ..last }));
+
+    for (name, brush) in [
+        ("#130 Permanent Fine Marker", permanent_fine_marker_130()),
+        ("#138 Fine Dagger Airbrush", fine_dagger_airbrush_138()),
+        ("#139 Blotty Ink", blotty_ink_139()),
+    ] {
+        assert!(can_taper(&brush), "{name}: must support taper");
+
+        let mut mouse = brush.clone();
+        mouse.taper = brush.taper_for_input(false);
+        assert_eq!(mouse.taper.mode, TaperMode::Auto, "{name}");
+        assert!(tapers(&mouse), "{name}: must taper under mouse/finger Auto");
+
+        let mut off = brush.clone();
+        off.taper.mode = TaperMode::Off;
+        let plain = draw(&off, fast.clone());
+        let tapered = draw(&mouse, fast.clone());
+        let mid_w = width_at_x(&tapered, 360.0);
+        let start_w = width(tapered.first().unwrap());
+        let end_w = width(tapered.last().unwrap());
+        assert!(start_w < 0.35 * mid_w && start_w < 0.5 * width(plain.first().unwrap()), "{name}: start={start_w}, mid={mid_w}");
+        assert!(end_w < 0.35 * mid_w && end_w < 0.5 * width(plain.last().unwrap()), "{name}: end={end_w}, mid={mid_w}");
+
+        let fast_staged = staged_and_whole(&mouse, ctx, &fast, 4, 0);
+        assert_eq!(fast_staged.live, fast_staged.whole, "{name}: fast staged matches replay");
+
+        let hold_staged = staged_and_whole(&mouse, ctx, &slow_hold, 4, hold_from);
+        assert_eq!(hold_staged.live, hold_staged.whole, "{name}: hold staged matches replay");
+        let hold_end = width(hold_staged.live.last().unwrap());
+        assert!(hold_end > end_w * 2.0, "{name}: slow lift stays blunter than fast flick ({hold_end} vs {end_w})");
+
+        let mut stylus = brush.clone();
+        stylus.taper = brush.taper_for_input(true);
+        assert_eq!(stylus.taper.mode, TaperMode::Off, "{name}");
+        assert_eq!(draw(&stylus, fast.clone()), plain, "{name}: stylus Auto resolves to Off");
+    }
+
+    let mut blotty = blotty_ink_139();
+    blotty.taper = blotty.taper_for_input(false);
+    let plan = TaperPlan::new(&blotty, 1.).unwrap();
+    let max_upper = tip_diameter(&blotty, blotty.mapped_target_range(layer_core::BrushTarget::Diameter, false).1);
+    assert!(max_upper > plan.full_width * 1.4, "tilted #139 widens past base full_width");
+    let tilted: Vec<_> = fast.iter().map(|p| StrokePoint { tilt: [0.85, 0.0], ..*p }).collect();
+    let upright_dabs = draw(&blotty, fast);
+    let tilted_dabs = draw(&blotty, tilted);
+    assert!(width_at_x(&tilted_dabs, 360.0) > width_at_x(&upright_dabs, 360.0) * 1.25);
+    assert!(width(tilted_dabs.first().unwrap()) < 0.35 * width_at_x(&tilted_dabs, 360.0));
+}
+
+#[test]
+fn thinned_preview_preserves_extra_diameter_scaling_and_random_diameter_skips_thinning() {
+    let mut dagger = fine_dagger_airbrush_138();
+    dagger.taper = dagger.taper_for_input(false);
+    let mut points = Vec::new();
+    let mut x = 20.0_f32;
+    let mut t = 0u32;
+    for i in 0..80u32 {
+        let step = if i < 40 { 1.5 } else { 7.0 };
+        x += step;
+        t += 4_000;
+        points.push(crate::test_support::point(x, 80.0, 0.9, t));
+    }
+    let mut generator = DabGenerator::new(RgbSpace::Srgb);
+    generator.reset_for_stroke(StrokeId(71), &dagger);
+    assert!(generator.begin_taper(&dagger));
+    let mut held = HeldStroke::default();
+    let mut fed = Vec::new();
+    for (idx, &point) in points.iter().enumerate() {
+        generator.append(point, &dagger, &mut fed);
+        held.stage(&mut generator, fed.drain(..), idx as u32 + 1);
+    }
+    held.seal();
+    let mut tip = generator.preview();
+    let mut preview = Vec::new();
+    held.present(&mut tip, &dagger, 0.5, None, 0, &mut preview);
+    let mut release = held.clone();
+    let mut released = Vec::new();
+    release.release(&generator, &dagger, Release::All, |slice| released.extend_from_slice(slice));
+    assert!(preview.len() < released.len(), "preview thins straight spans");
+    for sample_x in [40.0, 80.0, 140.0, 260.0, 320.0] {
+        let pw = width_at_x(&preview, sample_x);
+        let rw = width_at_x(&released, sample_x);
+        assert!((pw - rw).abs() <= 0.1 * rw + 1.5, "at x={sample_x}: preview {pw} vs released {rw}");
+    }
+
+    let mut random_size = pen(taper(TaperMode::Fixed, [3., 3.]));
+    let mut mappings = random_size.mappings.to_vec();
+    mappings.push(layer_core::BrushMapping {
+        sensor: layer_core::BrushSensor::Random,
+        target: layer_core::BrushTarget::Diameter,
+        combine: layer_core::BrushCombine::Multiply,
+        input_min: 0.0,
+        input_max: 1.0,
+        output_scale: 0.5,
+        output_bias: 0.75,
+        curve: layer_core::BrushCurve::LINEAR,
+    });
+    random_size.mappings = mappings.into();
+    assert!(can_taper(&random_size) && tapers(&random_size));
+    let straight = line(300.0, |_| 1.0);
+    let mut rgen = DabGenerator::new(RgbSpace::Srgb);
+    rgen.reset_for_stroke(StrokeId(72), &random_size);
+    assert!(rgen.begin_taper(&random_size));
+    let mut rheld = HeldStroke::default();
+    let mut staged_xs = Vec::new();
+    for (idx, &point) in straight.iter().enumerate() {
+        rgen.append(point, &random_size, &mut fed);
+        staged_xs.extend(fed.iter().map(|dab| dab.center.x));
+        rheld.stage(&mut rgen, fed.drain(..), idx as u32 + 1);
+    }
+    rheld.seal();
+    let mut rtip = rgen.preview();
+    let mut rprev = Vec::new();
+    rheld.present(&mut rtip, &random_size, 0.25, None, 0, &mut rprev);
+    let mut rrel = Vec::new();
+    rheld.release(&rgen, &random_size, Release::All, |slice| rrel.extend_from_slice(slice));
+    for x in staged_xs.iter().copied().filter(|&x| x <= 54.0 || x >= 246.0) {
+        assert!(rprev.iter().any(|dab| (dab.center.x - x).abs() < 1e-3), "Random Diameter must keep taper-zone contact at x={x}");
+    }
+    assert_eq!(landing_preview(&random_size, &rrel, 0.25), rrel, "Random Diameter skips landing_preview thinning");
 }
 
 #[test]
@@ -1857,15 +2284,45 @@ fn preview_and_staged(brush: &BrushSnapshot, generator: &DabGenerator, held: &He
 
 #[test]
 fn a_preview_of_a_pending_rest_flares_the_approach_that_staging_flares() {
+    let tail = [(32.5, 0), (64.5, 4_000), (64.5, 44_000)].map(|(x, t)| crate::test_support::point(x, 64.5, 1., t));
+    let drawn = |brush: &BrushSnapshot| {
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(61), brush);
+        let pooled = generator.begin_taper(brush);
+        let (preview, staged) = preview_and_staged(brush, &generator, &HeldStroke::default(), &tail, 3);
+        let mut replay = DabGenerator::new(RgbSpace::Srgb);
+        replay.reset_for_stroke(StrokeId(61), brush);
+        replay.begin_taper(brush);
+        let mut whole = Vec::new();
+        crate::live_edit::stage_tapered_stroke(&tail, &[], true, brush, &mut replay, None)
+            .unwrap()
+            .release(&replay, brush, Release::All, |slice| whole.extend_from_slice(slice));
+        (pooled, preview, staged, whole)
+    };
+    let speed_size = |combine, output_bias| layer_core::BrushMapping {
+        sensor: layer_core::BrushSensor::Speed,
+        target: layer_core::BrushTarget::Diameter,
+        combine,
+        input_min: 0.,
+        input_max: 500.,
+        output_scale: 0.,
+        output_bias,
+        curve: layer_core::BrushCurve::LINEAR,
+    };
     for breakup in [0., 0.6] {
         let brush = pooled_wet_ink(breakup);
-        let mut generator = DabGenerator::new(RgbSpace::Srgb);
-        generator.reset_for_stroke(StrokeId(61), &brush);
-        assert!(generator.begin_taper(&brush));
-        let tail = [(32.5, 0), (64.5, 4_000), (64.5, 44_000)].map(|(x, t)| crate::test_support::point(x, 64.5, 1., t));
-        let (preview, staged) = preview_and_staged(&brush, &generator, &HeldStroke::default(), &tail, 3);
+        let original = drawn(&brush);
+        let (pooled, preview, staged, _) = &original;
+        assert!(pooled);
         assert!(staged.iter().any(|dab| (dab.center.x - 48.5).abs() < 1e-3), "breakup {breakup}: the rest flares its approach");
         assert_eq!(preview, staged, "breakup {breakup}: preview flares what staging flares");
+        for extra in [speed_size(layer_core::BrushCombine::Add, 0.), speed_size(layer_core::BrushCombine::Replace, 64.)] {
+            let mut sized = brush.clone();
+            sized.mappings = sized.mappings.iter().copied().chain([extra]).collect();
+            let label = format!("breakup {breakup} with {:?} size", extra.combine);
+            assert!(!can_taper(&sized), "{label}");
+            assert!(drawn(&sized) == original, "{label}: the rest keeps the preview, staging and replay of the plain brush");
+        }
     }
 }
 

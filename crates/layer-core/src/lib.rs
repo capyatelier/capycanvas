@@ -1981,15 +1981,26 @@ impl BrushSnapshot {
             if !curve_min.is_finite() {
                 continue;
             }
-            if tapered_diameter && target == BrushTarget::Diameter && mapping.sensor == BrushSensor::Pressure {
-                curve_min = curve_min.min(0.0);
-                curve_max = curve_max.max(0.0);
-            }
-            let outputs = [
-                curve_min.mul_add(mapping.output_scale, mapping.output_bias),
-                curve_max.mul_add(mapping.output_scale, mapping.output_bias),
-            ];
-            let contribution = (outputs[0].min(outputs[1]), outputs[0].max(outputs[1]));
+            let flat_taper = tapered_diameter
+                && target == BrushTarget::Diameter
+                && mapping.sensor == BrushSensor::Pressure
+                && mapping.output_scale == 0.0
+                && mapping.output_bias.is_finite()
+                && mapping.output_bias > 0.0
+                && mapping.combine != BrushCombine::Add;
+            let contribution = if flat_taper {
+                (0.0, mapping.output_bias)
+            } else {
+                if tapered_diameter && target == BrushTarget::Diameter && mapping.sensor == BrushSensor::Pressure {
+                    curve_min = curve_min.min(0.0);
+                    curve_max = curve_max.max(0.0);
+                }
+                let outputs = [
+                    curve_min.mul_add(mapping.output_scale, mapping.output_bias),
+                    curve_max.mul_add(mapping.output_scale, mapping.output_bias),
+                ];
+                (outputs[0].min(outputs[1]), outputs[0].max(outputs[1]))
+            };
             range = match mapping.combine {
                 BrushCombine::Replace => contribution,
                 BrushCombine::Add => (range.0 + contribution.0, range.1 + contribution.1),

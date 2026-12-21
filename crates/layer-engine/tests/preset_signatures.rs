@@ -168,7 +168,7 @@ fn stock_presets_keep_their_dabs() {
         (DefaultBrushPreset::SeaSponge, 7, 0xe2b84d2857deedd5u64),
         (DefaultBrushPreset::ToothbrushSpray, 7, 0xc9e623c2cc90afb9u64),
         (DefaultBrushPreset::MistyGrain, 13, 0x7845a751d36a3685u64),
-        (DefaultBrushPreset::PermanentFineMarker, 44, 0x2d2505bb119ddd01u64),
+        (DefaultBrushPreset::PermanentFineMarker, 50, 0xbef715e930ea509u64),
         (DefaultBrushPreset::PaintMarkerChisel, 141, 0xac6916bf443bd886u64),
         (DefaultBrushPreset::SplitPickup, 38, 0x1fef8589e65278f7u64),
         (DefaultBrushPreset::CharcoalDust, 58, 0x3c112569f555c760u64),

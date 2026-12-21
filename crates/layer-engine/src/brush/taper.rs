@@ -43,6 +43,7 @@ struct Resolution {
 pub(crate) struct TaperPlan {
     proportional: bool,
     speed_end: bool,
+    extra_sizes: bool,
     pooling: f32,
     lengths: [f32; 2],
     exponent: f32,
@@ -187,9 +188,11 @@ pub(super) fn mapping_output(brush: &BrushSnapshot, mapping: &BrushMapping, inpu
         .flatten();
     let sample = |x: f32| natural.map_or_else(|| mapping.curve.sample(x), |table| table.sample(x));
     let output = sample(normalize(input));
-    transfer
-        .map_or(output, |transfer| transfer.apply(output, |pressure| sample(normalize(pressure))))
-        .mul_add(mapping.output_scale, mapping.output_bias)
+    match transfer {
+        None => output.mul_add(mapping.output_scale, mapping.output_bias),
+        Some(transfer) if mapping.output_scale == 0. => transfer.apply(1., |_| 1.) * mapping.output_bias,
+        Some(transfer) => transfer.apply(output, |pressure| sample(normalize(pressure))).mul_add(mapping.output_scale, mapping.output_bias),
+    }
 }
 
 pub(super) fn combine(target: f32, contribution: f32, combine: BrushCombine) -> f32 {
@@ -218,14 +221,23 @@ pub(crate) fn tapers(brush: &BrushSnapshot) -> bool {
 }
 
 pub fn can_taper(brush: &BrushSnapshot) -> bool {
-    size_mapping(brush, false).is_some()
+    size_mapping(brush).is_some_and(|size| size.tapers)
 }
 
-fn size_mapping(brush: &BrushSnapshot, extra_sizes: bool) -> Option<(usize, &BrushMapping)> {
+struct SizeMapping<'a> {
+    index: usize,
+    pressure: &'a BrushMapping,
+    extra_sizes: bool,
+    tapers: bool,
+}
+
+fn size_mapping(brush: &BrushSnapshot) -> Option<SizeMapping<'_>> {
     let rendering = brush.rendering;
+    let allowed_blend = rendering.blend_mode == BrushBlendMode::Normal
+        || (brush.contact.is_some() && rendering.blend_mode == BrushBlendMode::Multiply);
     if brush.execution != BrushExecution::Dry
         || brush.mixes_stamp_paint()
-        || rendering.blend_mode != BrushBlendMode::Normal
+        || !allowed_blend
         || rendering.edge_width != 0.
         || brush.transport.is_some()
         || brush.stabilization.filter == layer_core::InputFilter::Ordered
@@ -243,33 +255,53 @@ fn size_mapping(brush: &BrushSnapshot, extra_sizes: bool) -> Option<(usize, &Bru
             return None;
         }
     }
-    let mut sizes = brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).enumerate()
-        .filter(|(_, mapping)| mapping.target == BrushTarget::Diameter && mapping.sensor == BrushSensor::Pressure);
-    let (index, size) = sizes.next()?;
-    if sizes.next().is_some()
-        || (!extra_sizes && extra_size(brush))
-        || size.input_max.partial_cmp(&size.input_min) != Some(std::cmp::Ordering::Greater)
-        || size.output_scale.partial_cmp(&0.) != Some(std::cmp::Ordering::Greater)
+    let (mut pressure_size, mut extra_sizes, mut tapers) = (None, false, true);
+    for (index, mapping) in brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).enumerate() {
+        if mapping.target != BrushTarget::Diameter {
+            continue;
+        }
+        if mapping.sensor == BrushSensor::Pressure {
+            if pressure_size.is_some() {
+                return None;
+            }
+            pressure_size = Some((index, mapping));
+        } else {
+            extra_sizes = true;
+            tapers &= mapping.combine == BrushCombine::Multiply;
+        }
+    }
+    let (index, size) = pressure_size?;
+    let rising = size.output_scale.partial_cmp(&0.) == Some(std::cmp::Ordering::Greater);
+    let flat = size.output_scale == 0.
+        && size.output_bias.is_finite()
+        && size.output_bias > 0.
+        && size.combine != BrushCombine::Add;
+    if size.input_max.partial_cmp(&size.input_min) != Some(std::cmp::Ordering::Greater)
+        || !(rising || flat)
         || size.curve.samples.windows(2).any(|pair| pair[1].partial_cmp(&pair[0]).is_none_or(std::cmp::Ordering::is_lt))
     {
         return None;
     }
-    Some((index, size))
-}
-
-fn extra_size(brush: &BrushSnapshot) -> bool {
-    brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).filter(|mapping| mapping.target == BrushTarget::Diameter).count() > 1
+    Some(SizeMapping { index, pressure: size, extra_sizes, tapers })
 }
 
 impl TaperPlan {
     pub(crate) fn new(brush: &BrushSnapshot, diameter_scale: f32) -> Option<Self> {
         let pooling = if brush.contact_pooling_active() { brush.contact.map_or(0., |c| c.pooling) } else { 0. };
-        let (lengths, (index, size)) = match (brush.taper.lengths(), size_mapping(brush, false)) {
-            (Some(lengths), Some(size)) => (lengths, size),
-            _ if pooling > 0. => ([0.; 2], size_mapping(brush, true)?),
+        let size = size_mapping(brush)?;
+        let lengths = match brush.taper.lengths() {
+            Some(lengths) if size.tapers => lengths,
+            _ if pooling > 0. => [0.; 2],
             _ => return None,
         };
-        let full_width = full_width(brush, size);
+        let full_width = full_width(brush, size.pressure);
+        let page_width = if size.extra_sizes {
+            let upper = brush.mapped_target_range(BrushTarget::Diameter, false).1;
+            let bound = if upper.is_finite() { tip_diameter(brush, upper) } else { tip_diameter(brush, brush.resolved_size_bounds().1) };
+            full_width.max(bound)
+        } else {
+            full_width
+        };
         let extent = brush.contact.and_then(|c| c.dry).map_or(1., BrushDryMedia::extent);
         let pointiness = if brush.taper.mode == TaperMode::Auto {
             layer_core::BrushTaper::AUTO_POINTINESS
@@ -279,14 +311,15 @@ impl TaperPlan {
         Some(Self {
             proportional: brush.taper.mode == TaperMode::Proportional,
             speed_end: brush.taper.mode == TaperMode::Auto,
+            extra_sizes: size.extra_sizes,
             pooling,
             lengths,
             exponent: exponent(pointiness),
-            mapping: index,
+            mapping: size.index,
             full_width,
             unit: brush.resolved_diameter(),
             contact_unit: contact_diameter(brush, diameter_scale),
-            pages: MAX_HELD_PAGES.max(Self::contact_pages(full_width * extent)),
+            pages: MAX_HELD_PAGES.max(Self::contact_pages(page_width * extent)),
             stamp: brush.contact.is_none().then(|| StampThin::new(brush)),
             breakup: brush.contact_breakup_active(),
             exact: brush.contact_breakup_active() || pooling > 0.,
@@ -1194,7 +1227,6 @@ impl HeldStroke {
             (collect_contacts(&mut (0..held)), collect_contacts(&mut (held..chain.len())))
         } else {
             let base = self.outline.staged - self.records.len() as u64;
-            let mapping = &brush.mappings[plan.mapping];
             let mut kept: Vec<usize> = self.outline.kept.iter().map(|sequence| (sequence - base) as usize).filter(|index| *index < held).collect();
             kept.extend([0, held.saturating_sub(1)].into_iter().filter(|_| held > 0));
             kept.extend(held..chain.len());
@@ -1218,7 +1250,7 @@ impl HeldStroke {
                         if index >= held { dab.center = original.center; }
                         dab
                     } else {
-                        estimated(brush, mapping, &original, size_jitter(brush, random_variant(current.copy_seed)), current.pose, Some(transfer))
+                        tip.estimated(brush, &plan, &original, &current, current.pose, Some(transfer))
                     });
                     (shaped, transfer.is_some())
                 };
@@ -1306,6 +1338,9 @@ fn samples() -> impl Iterator<Item = f32> {
 
 fn varies(brush: &BrushSnapshot) -> bool {
     (supports_tip_variation(brush) && brush.shape.size_jitter != 0.)
+        || brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).any(|mapping| {
+            mapping.target == BrushTarget::Diameter && mapping.sensor == BrushSensor::Random
+        })
         || (brush.is_stamp()
             && (brush.path.jitter_along != 0.
                 || brush.path.jitter_across != 0.
@@ -1419,24 +1454,58 @@ pub(crate) fn landing_preview(brush: &BrushSnapshot, dabs: &[Dab], scale: f32) -
         .collect()
 }
 
-fn estimated(brush: &BrushSnapshot, mapping: &BrushMapping, template: &Dab, jitter: f32, pose: DynamicPoint, transfer: Option<Transfer>) -> Dab {
-    let pressure = pose.point.pressure;
-    let shaped = transfer.map_or(pressure, |transfer| transfer.apply(pressure, |pressure| pressure));
-    let mut contact = template.contact;
-    if let Some(dry) = brush.contact.and_then(|c| c.dry) {
-        let diameter = mapped_width(brush, mapping, pressure, transfer) * jitter;
-        let tilt = pose.point.tilt[0].hypot(pose.point.tilt[1]);
-        let radii = dry_radii([diameter * 0.5, diameter * 0.5 / brush.aspect], dry.pose(tilt));
-        contact[0] = (shaped * brush.contact.unwrap().pressure_gain).clamp(0., 1.) * brush.flow;
-        return Dab { radii, contact, ..*template };
-    }
-    let ratio = mapped_width(brush, mapping, pressure, transfer) * jitter / (2. * template.radii[0]).max(f32::EPSILON);
-    contact[0] = shaped;
-    contact[2] = pose.stroke_distance / brush.resolved_diameter();
-    Dab { radii: template.radii.map(|radius| radius * ratio), contact, ..*template }
-}
-
 impl DabGenerator {
+    fn mapped_diameter(
+        &self,
+        brush: &BrushSnapshot,
+        plan: &TaperPlan,
+        pose: DynamicPoint,
+        record: &ContactRecord,
+        transfer: Option<Transfer>,
+    ) -> f32 {
+        if !plan.extra_sizes {
+            return mapped_width(brush, &brush.mappings[plan.mapping], pose.point.pressure, transfer);
+        }
+        let mut diameter = brush.resolved_diameter();
+        for (index, mapping) in brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).enumerate() {
+            if mapping.target != BrushTarget::Diameter {
+                continue;
+            }
+            let input = super::sensor_value(pose, mapping.sensor, record.variant, index as u32, record.index, self.stroke_seed, brush.path.fade_steps);
+            diameter = combine(diameter, mapping_output(brush, mapping, input, transfer.filter(|t| t.mapping == index)), mapping.combine);
+        }
+        tip_diameter(brush, diameter)
+    }
+
+    fn estimated(
+        &self,
+        brush: &BrushSnapshot,
+        plan: &TaperPlan,
+        template: &Dab,
+        record: &ContactRecord,
+        pose: DynamicPoint,
+        transfer: Option<Transfer>,
+    ) -> Dab {
+        let pressure = pose.point.pressure;
+        let shaped = transfer.map_or(pressure, |transfer| transfer.apply(pressure, |pressure| pressure));
+        let mut contact = template.contact;
+        let jitter = size_jitter(brush, random_variant(record.copy_seed));
+        let diameter = layer_core::OrderedStrokeContext::apply_diameter_scale(
+            self.mapped_diameter(brush, plan, pose, record, transfer),
+            self.diameter_scale,
+        ) * jitter;
+        if let Some(dry) = brush.contact.and_then(|c| c.dry) {
+            let tilt = pose.point.tilt[0].hypot(pose.point.tilt[1]);
+            let radii = dry_radii([diameter * 0.5, diameter * 0.5 / brush.aspect], dry.pose(tilt));
+            contact[0] = (shaped * brush.contact.unwrap().pressure_gain).clamp(0., 1.) * brush.flow;
+            return Dab { radii, contact, ..*template };
+        }
+        let ratio = diameter / (2. * template.radii[0]).max(f32::EPSILON);
+        contact[0] = shaped;
+        contact[2] = pose.stroke_distance / brush.resolved_diameter();
+        Dab { radii: template.radii.map(|radius| radius * ratio), contact, ..*template }
+    }
+
     pub(crate) fn begin_taper(&mut self, brush: &BrushSnapshot) -> bool {
         self.taper = TaperPlan::new(brush, self.diameter_scale);
         if self.taper.is_some() {
@@ -1540,7 +1609,7 @@ impl DabGenerator {
             (target / own).max(1.0)
         };
         let shaped_dab = |e: &EvaluatedDab, s| if dry { e.dab } else { self.copy_contact(e, brush, s).0 };
-        let thinning = resolution.preview.map(|scale| (scale, &brush.mappings[profile.plan.mapping]));
+        let thinning = resolution.preview;
         let mut linked = previous.map(|(_, dab)| dab);
         let mut push = |mut dab: Dab, start_breakup: Option<f32>, output: &mut Vec<Dab>| {
             if connected {
@@ -1605,13 +1674,12 @@ impl DabGenerator {
                         inserted.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
                     }
                     let inserted = match thinning {
-                        Some((scale, mapping)) => {
-                            let jitter = size_jitter(brush, random_variant(record.copy_seed));
+                        Some(scale) => {
                             let candidate = |t: f32| {
                                 let pose = between(before.pose, record.pose, t);
                                 let transfer = transfer_at(pose);
                                 let centre = Point { x: last.center.x + (dab.center.x - last.center.x) * t, y: last.center.y + (dab.center.y - last.center.y) * t };
-                                Dab { center: centre, ..estimated(brush, mapping, &dab, jitter, pose, transfer) }
+                                Dab { center: centre, ..self.estimated(brush, &profile.plan, &dab, record, pose, transfer) }
                             };
                             let candidates: Vec<_> =
                                 std::iter::once(last).chain(inserted.iter().map(|&t| candidate(t))).chain(std::iter::once(dab)).collect();

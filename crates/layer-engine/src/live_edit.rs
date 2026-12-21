@@ -1552,4 +1552,165 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn live_edit_reproduces_multi_diameter_tapered_strokes_via_worker_job() {
+        use layer_core::{
+            BrushBlendMode, BrushCombine, BrushCurve, BrushMapping, BrushSensor, BrushTaper, BrushTarget,
+            DefaultBrushPreset, TaperMode, color::RgbSpace, default_brush,
+        };
+        let mut marker_130 = default_brush(DefaultBrushPreset::Monoline);
+        marker_130.diameter = 8.0;
+        marker_130.stabilization.strength = 0.0;
+        marker_130.rendering.blend_mode = BrushBlendMode::Multiply;
+        marker_130.contact.as_mut().unwrap().pooling = 0.01;
+        marker_130.taper = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
+        marker_130.taper = marker_130.taper_for_input(false);
+        marker_130.mappings = Arc::from([
+            BrushMapping {
+                sensor: BrushSensor::Pressure,
+                target: BrushTarget::Diameter,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.0,
+                output_bias: 1.0,
+                curve: BrushCurve::LINEAR,
+            },
+            BrushMapping {
+                sensor: BrushSensor::Speed,
+                target: BrushTarget::Diameter,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 85.0,
+                output_scale: -0.16,
+                output_bias: 1.16,
+                curve: BrushCurve::LINEAR,
+            },
+        ]);
+
+        let mut dagger_138 = default_brush(DefaultBrushPreset::GPen);
+        dagger_138.diameter = 62.0;
+        dagger_138.opacity = 0.96;
+        dagger_138.stabilization.strength = 0.0;
+        dagger_138.taper = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
+        dagger_138.taper = dagger_138.taper_for_input(false);
+        dagger_138.mappings = Arc::from([
+            BrushMapping {
+                sensor: BrushSensor::Pressure,
+                target: BrushTarget::Diameter,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.965,
+                output_bias: 0.035,
+                curve: BrushCurve::LINEAR,
+            },
+            BrushMapping {
+                sensor: BrushSensor::Speed,
+                target: BrushTarget::Diameter,
+                combine: BrushCombine::Multiply,
+                input_min: 110.0,
+                input_max: 600.0,
+                output_scale: -0.42,
+                output_bias: 1.0,
+                curve: BrushCurve::LINEAR,
+            },
+        ]);
+
+        let mut blotty_139 = default_brush(DefaultBrushPreset::BlottyInk);
+        blotty_139.diameter = 54.0;
+        blotty_139.shape.size_jitter = 0.1;
+        blotty_139.stabilization.strength = 0.0;
+        blotty_139.contact.as_mut().unwrap().pooling = 1.0;
+        blotty_139.taper = BrushTaper { mode: TaperMode::Auto, ..BrushTaper::default() };
+        blotty_139.taper = blotty_139.taper_for_input(false);
+        blotty_139.mappings = Arc::from([
+            BrushMapping {
+                sensor: BrushSensor::Pressure,
+                target: BrushTarget::Diameter,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.94,
+                output_bias: 0.06,
+                curve: BrushCurve::LINEAR,
+            },
+            BrushMapping {
+                sensor: BrushSensor::Speed,
+                target: BrushTarget::Diameter,
+                combine: BrushCombine::Multiply,
+                input_min: 125.0,
+                input_max: 680.0,
+                output_scale: -0.35,
+                output_bias: 1.0,
+                curve: BrushCurve::LINEAR,
+            },
+            BrushMapping {
+                sensor: BrushSensor::TiltMagnitude,
+                target: BrushTarget::Diameter,
+                combine: BrushCombine::Multiply,
+                input_min: 0.2,
+                input_max: 1.0,
+                output_scale: 0.52,
+                output_bias: 1.0,
+                curve: BrushCurve::LINEAR,
+            },
+            BrushMapping {
+                sensor: BrushSensor::StrokeDistance,
+                target: BrushTarget::Diameter,
+                combine: BrushCombine::Multiply,
+                input_min: 0.0,
+                input_max: 720.0,
+                output_scale: -0.33,
+                output_bias: 1.0,
+                curve: BrushCurve::LINEAR,
+            },
+        ]);
+
+        for (label, original) in [
+            ("marker_130", marker_130),
+            ("dagger_138", dagger_138),
+            ("blotty_139", blotty_139),
+        ] {
+            let mut resized = original.clone();
+            resized.diameter *= 1.35;
+            for (case, edited) in [("same", &original), ("resized", &resized)] {
+                let tag = format!("{label}_{case}");
+                let stroke = rich_stroke(&original, true, true, &[6, 12]);
+                let job = LiveEditDabJob {
+                    id: 88,
+                    target_generation: 4,
+                    is_settle: true,
+                    stroke: stroke.clone(),
+                    live_holds: Arc::from([]),
+                    seed_stroke_id: StrokeId(808),
+                    brush: edited.clone(),
+                    space: RgbSpace::Srgb,
+                    max_dabs: MAX_LIVE_EDIT_DABS,
+                };
+                assert_wire_matches_run(&tag, job.clone());
+                let (dabs, _) = job.run().0.unwrap();
+
+                let mut independent = (*stroke).clone();
+                independent.id = StrokeId(808);
+                independent.brush = edited.clone();
+                independent.taper_cuts = Arc::from([]);
+                let mut expected = Vec::new();
+                crate::brush::DabGenerator::generate(&independent, RgbSpace::Srgb, &mut expected);
+                assert_eq!(dabs.len(), expected.len(), "{tag} dab count");
+                for (index, (a, b)) in dabs.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        pack_dab(*a).map(f32::to_bits),
+                        pack_dab(*b).map(f32::to_bits),
+                        "{tag} dab {index} mismatch"
+                    );
+                }
+                assert!(
+                    dabs.first().unwrap().radii[0] < dabs[dabs.len() / 2].radii[0] * 0.5,
+                    "{tag} start must taper"
+                );
+            }
+        }
+    }
 }

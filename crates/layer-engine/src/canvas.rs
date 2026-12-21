@@ -15886,12 +15886,21 @@ mod tests {
 
     #[test]
     fn live_edit_redraws_an_exact_mouse_line_as_a_fresh_exact_line() {
-        let mut configured = default_brush(DefaultBrushPreset::GPen);
-        configured.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Auto, ..Default::default() };
-        configured.stabilization.strength = 0.5;
-        configured.stabilization.pressure_smoothing = 0.5;
-        let mut resized = configured.clone();
-        resized.diameter *= 1.5;
+        let mut plain = default_brush(DefaultBrushPreset::GPen);
+        plain.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Auto, ..Default::default() };
+        plain.stabilization.strength = 0.5;
+        plain.stabilization.pressure_smoothing = 0.5;
+        let mut speed_sized = plain.clone();
+        speed_sized.mappings = plain.mappings.iter().copied().chain([layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Speed,
+            target: layer_core::BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.,
+            input_max: 500.,
+            output_scale: -0.4,
+            output_bias: 1.,
+            curve: layer_core::BrushCurve::LINEAR,
+        }]).collect();
         let draw = |brush: &BrushSnapshot, flags: SampleFlags| {
             let (mut producer, mut engine) = engine("Exact line", 512, 256);
             engine.set_brush(brush.clone()).unwrap();
@@ -15920,26 +15929,35 @@ mod tests {
             assert!(matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
             engine
         };
-        for flags in [SampleFlags::PRIMARY, SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::EXACT.0)] {
-            for edited in [&configured, &resized] {
-                let label = format!("exact {} at {} px", flags.contains(SampleFlags::EXACT), edited.diameter);
-                let mut engine = draw(&configured, flags);
-                assert_eq!(
-                    engine.settle_last_stroke(crate::LiveBrushEdit::replace(edited.clone())),
-                    crate::LiveEditSubmitResult::Accepted
-                );
-                engine.render_frame_at(2_400_000_000).unwrap();
-                let job = engine.take_live_edit_dab_job().expect("the settle redraws the stroke");
-                let settled = job.run().0.unwrap().0;
-                let fresh = draw(edited, flags);
-                let mut expected = Vec::new();
-                DabGenerator::generate(
-                    &fresh.live_edit.editable.as_ref().unwrap().stroke,
-                    fresh.document().composition().color.space,
-                    &mut expected,
-                );
-                assert_eq!(settled.len(), expected.len(), "{label}");
-                assert!(settled == expected, "{label}: the redrawn line differs from a fresh line");
+        for configured in [&plain, &speed_sized] {
+            let mut resized = configured.clone();
+            resized.diameter *= 1.5;
+            for flags in [SampleFlags::PRIMARY, SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::EXACT.0)] {
+                for edited in [configured, &resized] {
+                    let label = format!(
+                        "{} mappings, exact {} at {} px",
+                        configured.mappings.len(),
+                        flags.contains(SampleFlags::EXACT),
+                        edited.diameter
+                    );
+                    let mut engine = draw(configured, flags);
+                    assert_eq!(
+                        engine.settle_last_stroke(crate::LiveBrushEdit::replace(edited.clone())),
+                        crate::LiveEditSubmitResult::Accepted
+                    );
+                    engine.render_frame_at(2_400_000_000).unwrap();
+                    let job = engine.take_live_edit_dab_job().expect("the settle redraws the stroke");
+                    let settled = job.run().0.unwrap().0;
+                    let fresh = draw(edited, flags);
+                    let mut expected = Vec::new();
+                    DabGenerator::generate(
+                        &fresh.live_edit.editable.as_ref().unwrap().stroke,
+                        fresh.document().composition().color.space,
+                        &mut expected,
+                    );
+                    assert_eq!(settled.len(), expected.len(), "{label}");
+                    assert!(settled == expected, "{label}: the redrawn line differs from a fresh line");
+                }
             }
         }
     }

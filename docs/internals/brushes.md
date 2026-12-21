@@ -148,8 +148,10 @@ tip, so round ends are not drawn as cones. Dry media also add contacts where the
 contact pressure changes by more than 2 %, and at each end's boundary, and their
 start, corner and end caps come from the shaped contacts. Any brush that can taper
 shows the controls: every Uniform contact brush without dry media or bristles, and
-every Flow dry-media brush, whose size follows one rising Pressure mapping
-(`layer_engine::can_taper`); other brushes ignore it.
+every Flow dry-media brush, whose size follows one Pressure mapping that rises, or
+stays flat and multiplies or replaces, and whose other size mappings multiply
+(`layer_engine::can_taper`); other brushes ignore it. Taper shapes only the
+Pressure mapping's part of the size, and the other mappings scale it.
 
 While the pen is down, contacts that a later lift could still change are held:
 the last end length of the line and, for Proportional, the whole line until its
@@ -182,19 +184,19 @@ the contacts added before each one share its random values.
 Each frame's accepted input is one slice. Slices are saved in order, in one batch
 per pass, once no later input can change them. Held work has one allowance, the
 constants at the top of `brush::taper`: 16,384 contacts, 4 MiB and 256 pages (or
-the pages one full-width contact covers, if more), with dab bounds deciding the
-pages. Lines that keep every contact at saved precision redraw all their held
-contacts each frame, so the bounds of those contacts may also add up to at most
-32 pages of area; a contact larger than that is not held, and wide pooled lines
-flare less of their approach.
-Once the newest contacts no longer fit it, the zones stop growing there: a
-line keeps the start and end lengths it had, its start is final, a Fixed taper
-has faded in, and an end shrinks to the contacts that fit. The point depends only
-on the contacts, so live drawing, the preview, rebuilds, corrections and replays
-all reach it, and nothing is saved early or replayed at lift. Replays
+the pages one contact of the largest mapped size covers, if more), with dab bounds
+deciding the pages. Lines that keep every contact at saved precision redraw all
+their held contacts each frame, so the bounds of those contacts may also add up to
+at most 32 pages of area; a contact larger than that is not held, and wide pooled
+lines flare less of their approach. Once the newest contacts no longer fit it, the
+zones stop growing there: a line keeps the start and end lengths it had, its start
+is final, a Fixed taper has faded in, and an end shrinks to the contacts that fit.
+The point depends only on the contacts, so live drawing, the preview, rebuilds,
+corrections and replays all reach it, and nothing is saved early or replayed at
+lift. Replays
 regenerate the stroke from its real samples and recorded release batch ends
-(`Stroke::taper_cuts`), so every path produces the same pixels. Masks
-taper once, at release. Vector lines fit the shaped widths.
+(`Stroke::taper_cuts`), so every path produces the same pixels. Masks taper once,
+at release. Vector lines fit the shaped widths.
 
 When changing taper, keep:
 - taper Off byte-identical for brushes without pooling (compare the dabs of a

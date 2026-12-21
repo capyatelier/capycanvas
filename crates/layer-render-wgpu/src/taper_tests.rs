@@ -397,3 +397,212 @@ fn tapered_stamp_with_wet_and_burnt_edges_matches_whole_stroke_and_replay() {
         assert!(live == whole, "{accumulation:?}/{edge_after_stroke}: sliced live stamp edge taper has no slice boundary seam vs whole stroke");
     }
 }
+
+#[test]
+fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parity() {
+    use layer_core::{BrushBlendMode, BrushCombine, BrushCurve, BrushMapping, BrushSensor, BrushTarget};
+    let extent = [1024u32, 512];
+    let input_stroke = |tool: layer_engine::ToolKind, first: u64, count: usize| -> Vec<PenEvent> {
+        (0..count)
+            .map(|i| {
+                let phase = if i == 0 { PenPhase::Down } else if i + 1 == count { PenPhase::Up } else { PenPhase::Move };
+                let t = i as f32 / (count - 1) as f32;
+                let sequence = first + i as u64;
+                PenEvent {
+                    tool,
+                    timestamp_ns: sequence * 4_000_000,
+                    pressure: 0.85,
+                    ..crate::test_support::pen(sequence, phase, [80. + 860. * t, 256. + 24. * (t * std::f32::consts::TAU).sin()], SampleFlags::PRIMARY)
+                }
+            })
+            .collect()
+    };
+    let mouse_events = input_stroke(layer_engine::ToolKind::Mouse, 200, 180);
+    let finger_events = input_stroke(layer_engine::ToolKind::Finger, 200, 180);
+    let underlay = stroke(1, 60, |t| ([40. + 940. * t, 256.], 0.9));
+
+    let mut marker_130 = default_brush(DefaultBrushPreset::Monoline);
+    marker_130.diameter = 18.;
+    marker_130.flow = 0.98;
+    marker_130.hardness = 0.96;
+    marker_130.spacing = 0.18;
+    marker_130.stabilization.strength = 0.;
+    marker_130.rendering.blend_mode = BrushBlendMode::Multiply;
+    marker_130.color_rgba_linear = [0.72, 0.14, 0.22, 1.];
+    marker_130.contact.as_mut().unwrap().pooling = 0.01;
+    marker_130.taper = BrushTaper { mode: TaperMode::Auto, ..Default::default() };
+    marker_130.mappings = std::sync::Arc::from([
+        BrushMapping {
+            sensor: BrushSensor::Pressure,
+            target: BrushTarget::Diameter,
+            combine: BrushCombine::Multiply,
+            input_min: 0.,
+            input_max: 1.,
+            output_scale: 0.,
+            output_bias: 1.,
+            curve: BrushCurve::LINEAR,
+        },
+        BrushMapping {
+            sensor: BrushSensor::Speed,
+            target: BrushTarget::Diameter,
+            combine: BrushCombine::Multiply,
+            input_min: 0.,
+            input_max: 85.,
+            output_scale: -0.16,
+            output_bias: 1.16,
+            curve: BrushCurve::LINEAR,
+        },
+    ]);
+    let mut marker_130_grouped = marker_130.clone();
+    marker_130_grouped.opacity = 0.6;
+
+    let mut dagger_138 = default_brush(DefaultBrushPreset::GPen);
+    dagger_138.diameter = 62.;
+    dagger_138.hardness = 0.23;
+    dagger_138.flow = 0.91;
+    dagger_138.opacity = 0.96;
+    dagger_138.spacing = 0.1;
+    dagger_138.stabilization.strength = 0.;
+    dagger_138.color_rgba_linear = [0.06, 0.12, 0.35, 1.];
+    dagger_138.contact.as_mut().unwrap().pooling = 0.;
+    dagger_138.taper = BrushTaper { mode: TaperMode::Auto, ..Default::default() };
+    dagger_138.mappings = std::sync::Arc::from([
+        BrushMapping {
+            sensor: BrushSensor::Pressure,
+            target: BrushTarget::Diameter,
+            combine: BrushCombine::Multiply,
+            input_min: 0.,
+            input_max: 1.,
+            output_scale: 0.965,
+            output_bias: 0.035,
+            curve: BrushCurve::LINEAR,
+        },
+        BrushMapping {
+            sensor: BrushSensor::Speed,
+            target: BrushTarget::Diameter,
+            combine: BrushCombine::Multiply,
+            input_min: 110.,
+            input_max: 600.,
+            output_scale: -0.42,
+            output_bias: 1.,
+            curve: BrushCurve::LINEAR,
+        },
+    ]);
+
+    let mut blotty_139 = default_brush(DefaultBrushPreset::BlottyInk);
+    blotty_139.diameter = 54.;
+    blotty_139.hardness = 0.93;
+    blotty_139.flow = 1.;
+    blotty_139.opacity = 1.;
+    blotty_139.spacing = 0.1;
+    blotty_139.shape.size_jitter = 0.1;
+    blotty_139.stabilization.strength = 0.;
+    blotty_139.color_rgba_linear = [0.04, 0.05, 0.12, 1.];
+    let contact = blotty_139.contact.as_mut().unwrap();
+    contact.edge_roughness = 1.;
+    contact.edge_scale = 8.91;
+    contact.edge_relative = 0.165;
+    contact.pooling = 1.;
+    blotty_139.taper = BrushTaper { mode: TaperMode::Auto, ..Default::default() };
+    blotty_139.mappings = std::sync::Arc::from([
+        BrushMapping {
+            sensor: BrushSensor::Pressure,
+            target: BrushTarget::Diameter,
+            combine: BrushCombine::Multiply,
+            input_min: 0.,
+            input_max: 1.,
+            output_scale: 0.94,
+            output_bias: 0.06,
+            curve: BrushCurve::LINEAR,
+        },
+        BrushMapping {
+            sensor: BrushSensor::Speed,
+            target: BrushTarget::Diameter,
+            combine: BrushCombine::Multiply,
+            input_min: 125.,
+            input_max: 680.,
+            output_scale: -0.35,
+            output_bias: 1.,
+            curve: BrushCurve::LINEAR,
+        },
+        BrushMapping {
+            sensor: BrushSensor::TiltMagnitude,
+            target: BrushTarget::Diameter,
+            combine: BrushCombine::Multiply,
+            input_min: 0.2,
+            input_max: 1.,
+            output_scale: 0.52,
+            output_bias: 1.,
+            curve: BrushCurve::LINEAR,
+        },
+        BrushMapping {
+            sensor: BrushSensor::StrokeDistance,
+            target: BrushTarget::Diameter,
+            combine: BrushCombine::Multiply,
+            input_min: 0.,
+            input_max: 720.,
+            output_scale: -0.33,
+            output_bias: 1.,
+            curve: BrushCurve::LINEAR,
+        },
+    ]);
+
+    for (name, brush, with_underlay) in [
+        ("#130 Multiply opaque", marker_130, true),
+        ("#130 Multiply grouped", marker_130_grouped, true),
+        ("#138 Fine Dagger Airbrush", dagger_138, false),
+        ("#139 Blotty Ink", blotty_139, false),
+    ] {
+        assert!(layer_engine::can_taper(&brush), "{name}");
+        let mut base_brush = default_brush(DefaultBrushPreset::GPen);
+        base_brush.diameter = 90.;
+        base_brush.stabilization.strength = 0.;
+        base_brush.taper.mode = TaperMode::Off;
+        base_brush.color_rgba_linear = [0.25, 0.78, 0.65, 1.];
+
+        let run = |candidate: BrushSnapshot, events: &[PenEvent], cadence: usize, with_correction: bool| {
+            let mut doc = paint_document(extent, name);
+            let select = doc.select_occurrence_edit(occurrence_id(&doc)).unwrap();
+            doc.apply(select).unwrap();
+            let (mut input, mut e) = engine(doc, base_brush.clone(), extent, true);
+            if with_underlay {
+                draw(&mut e, &mut input, &underlay, 4);
+            }
+            e.set_brush(candidate).unwrap();
+            let (stream, correction) = if with_correction {
+                let (est, corr) = estimated(events, 90);
+                (est, Some(corr))
+            } else {
+                (events.to_vec(), None)
+            };
+            for (index, event) in stream.iter().enumerate() {
+                input.push(*event).unwrap();
+                if index == 93 && let Some(corr) = correction {
+                    input.push(corr).unwrap();
+                }
+                if index % cadence == cadence - 1 || index + 1 == stream.len() {
+                    loop {
+                        e.backend_mut().wait_idle().unwrap();
+                        e.render_frame_at(event.timestamp_ns).unwrap();
+                        if !e.has_pending_input() { break; }
+                    }
+                }
+            }
+            settle(&mut e);
+            tiles(&e)
+        };
+
+        let mut off = brush.clone();
+        off.taper.mode = TaperMode::Off;
+        let untapered = run(off, &mouse_events, mouse_events.len(), false);
+        let whole = run(brush.clone(), &mouse_events, mouse_events.len(), false);
+        let live = run(brush.clone(), &mouse_events, 4, false);
+        let replayed = run(brush.clone(), &mouse_events, 4, true);
+        let finger = run(brush, &finger_events, 4, false);
+
+        assert!(whole != untapered, "{name}: Auto taper must visibly taper mouse stroke vs Off");
+        assert!(live == whole, "{name}: live sliced stroke must match whole stroke with zero seam");
+        assert!(live == replayed, "{name}: live stroke must match unconsumed-suffix replay");
+        assert!(finger == whole, "{name}: finger Auto taper matches mouse Auto taper");
+    }
+}
