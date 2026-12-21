@@ -2062,50 +2062,52 @@ pub fn paint_adjustment_item_row<T, O>(
     state: Interaction,
     texture: Option<u64>,
 ) -> (Rect, Rect, Rect) {
-    let c = &theme.palette;
-    let m = &theme.metrics;
-    let selected = state.contains(Interaction::SELECTED);
-    let fill = if selected {
-        c.selection
-    } else if state.contains(Interaction::PRESSED) {
-        c.text.with_alpha(0.12)
-    } else if state.contains(Interaction::HOVER) {
-        c.text.with_alpha(0.07)
-    } else {
-        Color::TRANSPARENT
-    };
-    if fill.0[3] > 0.001 {
-        let radius = if m.drawer.tile_scale.is_some() { m.drawer.row_radius } else { m.radius.sm };
-        ctx.declare(rect)
-            .fill(fill)
-            .radius(radius)
-            .shape(ShapeKind::Squircle)
-            .finish();
-    }
-    let inner_x = rect.x + m.spacing.md;
-    let width = (rect.width - 2. * m.spacing.md).max(0.);
-    let prev_r = Rect::new(inner_x, rect.y + am::CARD_VERTICAL_PADDING, width, adjustment_preview_height(rect.width, m));
-    if let Some(texture) = texture {
-        ctx.declare(prev_r).image(texture, [0., 0., 1., 1.], Color::WHITE).finish();
-    }
-    let y = prev_r.max_y() + m.spacing.sm;
-    let icon_size = m.icon.md;
-    let height = m.typography.header.line_height.max(icon_size);
-    let icon_r = Rect::new(inner_x, y + (height - icon_size) * 0.5, icon_size, icon_size);
-    let ink = if selected { c.accent } else { c.text };
-    ctx.declare(icon_r).icon_id(IconId::intern(&item.icon), ink, Some(icon_size)).finish();
-    let mut tx = icon_r.max_x() + m.spacing.md;
-    if item.animated {
-        let size = m.icon.xs;
-        let mark = Rect::new(tx, y + (height - size) * 0.5, size, size);
-        ctx.declare(mark).icon("layer-animation-symbolic", c.secondary_text, Some(size)).finish();
-        tx = mark.max_x() + m.spacing.md;
-    }
-    let lh = m.typography.header.line_height;
-    let text_r = Rect::new(tx, y + (height - lh) * 0.5, (inner_x + width - tx).max(0.), lh);
-    ctx.declare(text_r).text(item.label.clone(), m.typography.header, ink, TextAlign::End)
-        .text_truncate(TextTruncate::Ellipsis).finish();
-    (prev_r, icon_r, text_r)
+    ctx.press_surface(("adjustment", item.id.as_ref()), rect, state, theme.press(), |ctx, state| {
+        let c = &theme.palette;
+        let m = &theme.metrics;
+        let selected = state.contains(Interaction::SELECTED);
+        let fill = if selected {
+            c.selection
+        } else if state.contains(Interaction::PRESSED) {
+            c.text.with_alpha(0.12)
+        } else if state.contains(Interaction::HOVER) {
+            c.text.with_alpha(0.07)
+        } else {
+            Color::TRANSPARENT
+        };
+        if fill.0[3] > 0.001 {
+            let radius = if m.drawer.tile_scale.is_some() { m.drawer.row_radius } else { m.radius.sm };
+            ctx.declare(rect)
+                .fill(fill)
+                .radius(radius)
+                .shape(ShapeKind::Squircle)
+                .finish();
+        }
+        let inner_x = rect.x + m.spacing.md;
+        let width = (rect.width - 2. * m.spacing.md).max(0.);
+        let prev_r = Rect::new(inner_x, rect.y + am::CARD_VERTICAL_PADDING, width, adjustment_preview_height(rect.width, m));
+        if let Some(texture) = texture {
+            ctx.declare(prev_r).image(texture, [0., 0., 1., 1.], Color::WHITE).finish();
+        }
+        let y = prev_r.max_y() + m.spacing.sm;
+        let icon_size = m.icon.md;
+        let height = m.typography.header.line_height.max(icon_size);
+        let icon_r = Rect::new(inner_x, y + (height - icon_size) * 0.5, icon_size, icon_size);
+        let ink = if selected { c.accent } else { c.text };
+        ctx.declare(icon_r).icon_id(IconId::intern(&item.icon), ink, Some(icon_size)).finish();
+        let mut tx = icon_r.max_x() + m.spacing.md;
+        if item.animated {
+            let size = m.icon.xs;
+            let mark = Rect::new(tx, y + (height - size) * 0.5, size, size);
+            ctx.declare(mark).icon("layer-animation-symbolic", c.secondary_text, Some(size)).finish();
+            tx = mark.max_x() + m.spacing.md;
+        }
+        let lh = m.typography.header.line_height;
+        let text_r = Rect::new(tx, y + (height - lh) * 0.5, (inner_x + width - tx).max(0.), lh);
+        ctx.declare(text_r).text(item.label.clone(), m.typography.header, ink, TextAlign::End)
+            .text_truncate(TextTruncate::Ellipsis).finish();
+        (prev_r, icon_r, text_r)
+    })
 }
 
 fn paint_stats_section_header<T, O>(

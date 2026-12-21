@@ -23,7 +23,7 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
             let key = hash_key((1u8, cat.id.as_deref()));
             let selected = cat.id.as_deref() == active_cat;
             let state = ctx.interaction_for_action(key, None).with(Interaction::SELECTED, selected);
-            let (ir, tr) = paint_filter_type_row(&mut ctx.paint, ctx.theme, r, cat.icon, cat.label.as_ref(), state);
+            let (ir, tr) = paint_filter_type_row(&mut ctx.paint, ctx.theme, key, r, cat.icon, cat.label.as_ref(), state);
             ctx.record(ElementKind::ListRow, r, None);
             ctx.record(ElementKind::Icon, ir, Some(cat.icon));
             ctx.record(ElementKind::TextRun, tr, Some(cat.label.as_ref()));

@@ -1,3 +1,5 @@
+use std::hash::Hash;
+
 use ctk::layout::place;
 use ctk::{Button, Interaction, PaintCtx};
 use ctk_scene::{Rect, TextAlign, TextTruncate};
@@ -162,16 +164,18 @@ impl LibraryEmptyLayout {
 pub fn paint_library_button<T, O>(
     out: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
-    class: CapyButton,
+    key: impl Hash,
     rect: Rect,
     label: Option<&str>,
     icon: Option<&'static str>,
     state: Interaction,
 ) {
-    let mut button = Button::new(class, rect).state(state);
-    if let Some(label) = label { button = button.label(label); }
-    if let Some(icon) = icon { button = button.icon(icon); }
-    button.paint(out, theme);
+    out.press_surface(("library-button", key), rect, state, theme.press(), |out, state| {
+        let mut button = Button::new(CapyButton::Chip, rect).state(state);
+        if let Some(label) = label { button = button.label(label); }
+        if let Some(icon) = icon { button = button.icon(icon); }
+        button.paint(out, theme);
+    });
 }
 
 pub fn library_set_rename_field_rect(theme: &CapyTheme, row: Rect) -> Rect {
@@ -194,6 +198,7 @@ pub fn library_narrow_rename_field_rect(theme: &CapyTheme, bar: Rect) -> Rect {
 pub fn paint_library_set_row<T, O>(
     out: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
+    key: impl Hash,
     rect: Rect,
     icon: &'static str,
     label: &str,
@@ -203,31 +208,35 @@ pub fn paint_library_set_row<T, O>(
     accent_ring: bool,
     drop_target: bool,
 ) {
-    let (m, c) = (&theme.metrics, &theme.palette);
-    let pad = m.drawer.padding;
-    Button::new(CapyButton::ListRow, rect).state(state).paint(out, theme);
-    if accent_ring {
-        let width = if drop_target { m.border.emphasis } else { m.border.selected };
-        out.declare(rect).radius(m.drawer.row_radius).border(ctk::Border::new(c.accent, width)).finish();
-    }
-    let fg = if state.contains(Interaction::DISABLED) { c.text.with_alpha(0.45) } else if lifted { c.secondary_text.with_alpha(0.6) } else { c.text };
-    let icon_r = place(rect, ctk::layout::Span::start(pad, m.icon.md), ctk::layout::Span::Center { size: m.icon.md });
-    out.declare(icon_r).icon(icon, fg, None).finish();
-    let mut right = rect.max_x() - pad;
-    if let Some(text) = trailing {
-        let cw = out.measure_text(text, m.typography.caption, None).width.ceil().max(12.0);
-        let cr = Rect::new(right - cw, rect.y + (rect.height - m.typography.caption.line_height) * 0.5, cw, m.typography.caption.line_height);
-        out.declare(cr).text(text, m.typography.caption, c.secondary_text, TextAlign::End).max_lines(Some(1)).finish();
-        right = cr.x - m.spacing.sm;
-    }
-    let tx = icon_r.max_x() + m.spacing.sm;
-    let lh = m.typography.body.line_height;
-    let label_r = Rect::new(tx, rect.y + (rect.height - lh) * 0.5, (right - tx).max(8.0), lh);
-    out.declare(label_r)
-        .text(label, m.typography.body, fg, TextAlign::Start)
-        .text_truncate(TextTruncate::Ellipsis)
-        .max_lines(Some(1))
-        .finish();
+    let press_state = state.with(Interaction::DISABLED, state.is_disabled() || lifted || drop_target);
+    out.press_surface(("library-set-row", key), rect, press_state, theme.press(), |out, effective| {
+        let state = state.with(Interaction::PRESSED, effective.is_pressed());
+        let (m, c) = (&theme.metrics, &theme.palette);
+        let pad = m.drawer.padding;
+        Button::new(CapyButton::ListRow, rect).state(state).paint(out, theme);
+        if accent_ring {
+            let width = if drop_target { m.border.emphasis } else { m.border.selected };
+            out.declare(rect).radius(m.drawer.row_radius).border(ctk::Border::new(c.accent, width)).finish();
+        }
+        let fg = if state.contains(Interaction::DISABLED) { c.text.with_alpha(0.45) } else if lifted { c.secondary_text.with_alpha(0.6) } else { c.text };
+        let icon_r = place(rect, ctk::layout::Span::start(pad, m.icon.md), ctk::layout::Span::Center { size: m.icon.md });
+        out.declare(icon_r).icon(icon, fg, None).finish();
+        let mut right = rect.max_x() - pad;
+        if let Some(text) = trailing {
+            let cw = out.measure_text(text, m.typography.caption, None).width.ceil().max(12.0);
+            let cr = Rect::new(right - cw, rect.y + (rect.height - m.typography.caption.line_height) * 0.5, cw, m.typography.caption.line_height);
+            out.declare(cr).text(text, m.typography.caption, c.secondary_text, TextAlign::End).max_lines(Some(1)).finish();
+            right = cr.x - m.spacing.sm;
+        }
+        let tx = icon_r.max_x() + m.spacing.sm;
+        let lh = m.typography.body.line_height;
+        let label_r = Rect::new(tx, rect.y + (rect.height - lh) * 0.5, (right - tx).max(8.0), lh);
+        out.declare(label_r)
+            .text(label, m.typography.body, fg, TextAlign::Start)
+            .text_truncate(TextTruncate::Ellipsis)
+            .max_lines(Some(1))
+            .finish();
+    });
 }
 
 pub fn paint_library_error_pill<T, O>(

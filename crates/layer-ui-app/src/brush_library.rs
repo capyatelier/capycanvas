@@ -36,7 +36,7 @@ use layer_ui_kit::components::header::ids::FloatingPanelId;
 use layer_ui_kit::components::header::overlays::{FloatingBodyMount, OverlayPart};
 use layer_ui_kit::components::layer_row::paint_layer_drop_hint;
 use layer_ui_kit::components::swipe::{SwipeTone, SwipeTray};
-use layer_ui_kit::{CapyButton, CapyClass, CapyTextInput, CapyTheme};
+use layer_ui_kit::{CapyClass, CapyTextInput, CapyTheme};
 
 use crate::brush_settings::BrushItem;
 use crate::dialogs::DialogItem;
@@ -547,7 +547,7 @@ impl BrushLibraryHost {
                     .bind(out, owner, r, ButtonParent::Node(list_node), || picker_row_a11y(row, idx, r))
                     .with(Interaction::SELECTED, row.item.selected);
                 with_scroll_top_fade(out, r, vp, offset_y, |out| {
-                    paint_library_set_row(out, theme, r, row.item.icon, &row.item.label, None, st, false, false, false);
+                    paint_library_set_row(out, theme, picker_row_item(&row.key), r, row.item.icon, &row.item.label, None, st, false, false, false);
                 });
             }
         });
@@ -575,7 +575,7 @@ impl BrushLibraryHost {
                     .with(Interaction::SELECTED, set.selected);
                 let count = set.count.to_string();
                 with_scroll_top_fade(out, r, vp, oy, |out| {
-                    paint_library_set_row(out, theme, r, set.icon, &set.label, Some(&count), st, false, false, false);
+                    paint_library_set_row(out, theme, picker_set_item(&set.key), r, set.icon, &set.label, Some(&count), st, false, false, false);
                 });
             }
         });
@@ -669,7 +669,7 @@ impl BrushLibraryHost {
             let recent_selected = matches!(lib.source, LibrarySource::Recent);
             if let Some(st) = bind_scrolled_button(out, mount, LibraryItem::Recent, &recent_label, recent_r, vp, in_scroll_hit_range(recent_r.translate(0.0, -offset_y), vp), recent_selected, || recent_a11y(&recent_label, recent_r, recent_selected)) {
                 with_scroll_top_fade(out, recent_r, vp, offset_y, |out| {
-                    paint_library_set_row(out, theme, recent_r, "layer-star-symbolic", &recent_label, None, st, false, false, false);
+                    paint_library_set_row(out, theme, LibraryItem::Recent, recent_r, "layer-star-symbolic", &recent_label, None, st, false, false, false);
                 });
             }
 
@@ -688,7 +688,7 @@ impl BrushLibraryHost {
                 if lib.renaming_set == Some(set.key) && self.rename.is_open() {
                     let st = Interaction::NONE.with(Interaction::SELECTED, set.selected);
                     with_scroll_top_fade(out, row_r, vp, offset_y, |out| {
-                        paint_library_set_row(out, theme, row_r, set.icon, "", None, st, false, false, false);
+                        paint_library_set_row(out, theme, LibraryItem::Set(set.key), row_r, set.icon, "", None, st, false, false, false);
                         let field_r = library_set_rename_field_rect(theme, row_r);
                         self.paint_rename_field(out, mount, field_r, vp, lib, loc, theme);
                     });
@@ -708,7 +708,7 @@ impl BrushLibraryHost {
                 with_scroll_top_fade(out, row_r, vp, offset_y, |out| {
                     let paint_inner = |out: &mut CapyPaintCtx<'_>| {
                         let count = set.count.to_string();
-                        paint_library_set_row(out, theme, shifted, set.icon, &set.label, Some(&count), st, lifted, set.highlighted || drop_into, drop_into);
+                        paint_library_set_row(out, theme, LibraryItem::Set(set.key), shifted, set.icon, &set.label, Some(&count), st, lifted, set.highlighted || drop_into, drop_into);
                     };
                     if swipe_off > 0.0 { out.with_clip(row_r, Radii::ZERO, paint_inner); } else { paint_inner(out); }
                 });
@@ -726,7 +726,7 @@ impl BrushLibraryHost {
             let new_r = Rect::new(vp.x + pad_x, vp.y + new_rel_y, row_w, row_h);
             if let Some(st) = bind_scrolled_button(out, mount, LibraryItem::NewSet, &new_set_label, new_r, vp, in_scroll_hit_range(new_r.translate(0.0, -offset_y), vp), false, || ctk::a11y::action_button(new_set_label.as_ref(), new_r)) {
                 with_scroll_top_fade(out, new_r, vp, offset_y, |out| {
-                    paint_library_set_row(out, theme, new_r, "layer-plus-symbolic", &new_set_label, None, st, false, false, false);
+                    paint_library_set_row(out, theme, LibraryItem::NewSet, new_r, "layer-plus-symbolic", &new_set_label, None, st, false, false, false);
                 });
             }
         });
@@ -834,7 +834,7 @@ impl BrushLibraryHost {
                 rx + rw >= vis_min && rx <= vis_max, recent_selected,
                 || recent_a11y(recent_label, recent_r, recent_selected),
             ) {
-                paint_library_button(out, theme, CapyButton::Chip, recent_r, Some(recent_label), None, st);
+                paint_library_button(out, theme, LibraryItem::Recent, recent_r, Some(recent_label), None, st);
             }
         }
         let first = chips.spans.partition_point(|&(x, w)| x + w < vis_min);
@@ -850,7 +850,7 @@ impl BrushLibraryHost {
             let (hit, node) = mount.form_hit(form_part(chip.item, FormTarget::Activate), chip.label);
             let st = bind_interactive_row(out, owner, dialog, hit, node, r, vp, cursor, || a11y(idx, r))
                 .with(Interaction::SELECTED, chip.selected);
-            paint_library_button(out, theme, CapyButton::Chip, r, Some(chip.label), None, st);
+            paint_library_button(out, theme, chip.item, r, Some(chip.label), None, st);
         }
         emit_offscreen_a11y(out, owner, dialog, vp, items.len(), &(first..vis_end), |idx| {
             let (sx, sw) = chips.spans[idx];
@@ -864,7 +864,7 @@ impl BrushLibraryHost {
                 px + dr.plus_chip_width >= vis_min && px <= vis_max, false,
                 || ctk::a11y::action_button(new_set_label, plus_r),
             ) {
-                paint_library_button(out, theme, CapyButton::Chip, plus_r, None, Some("layer-plus-symbolic"), st);
+                paint_library_button(out, theme, LibraryItem::NewSet, plus_r, None, Some("layer-plus-symbolic"), st);
             }
         }
         out.end_scroll(guard);
@@ -2413,50 +2413,91 @@ mod tests {
     }
 
     #[test]
-    fn brush_library_row_shrinks_on_touch_contact_and_returns_when_scroll_wins() {
+    fn brush_rows_and_category_buttons_shrink_on_touch_contact_and_return_when_a_gesture_wins() {
+        fn press_then_move(host: &mut WorkspaceHost, viewport: [f32; 2], (what, node): (impl std::fmt::Debug, accesskit::NodeId), travel: [f32; 2], down_t: u64) {
+            let rest = host.build_scene(viewport, 1.0, Some(true), down_t - 100_000_000);
+            assert!(rest.motion.declared_scales().is_empty(), "{what:?} rests unscaled");
+            let tree = host.build_accessibility_tree();
+            let b = tree.nodes.iter().find(|(id, _)| *id == node).and_then(|(_, n)| n.bounds()).unwrap_or_else(|| panic!("{what:?} is on screen"));
+            let pt = [((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32];
+            let down = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Down, pt, viewport, down_t).with_device_ns(down_t));
+            assert!(down.needs_rebuild, "{what:?}");
+            let pressed = host.build_scene(viewport, 1.0, Some(true), down_t);
+            assert_eq!(pressed.motion.declared_scales().len(), 1, "{what:?} shrinks on contact");
+            assert!(pressed.motion.declared_scales()[0].target < 1.0, "{what:?}");
+            let (move_t, to) = (down_t + 30_000_000, [pt[0] + travel[0], pt[1] + travel[1]]);
+            let moved = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Move, to, viewport, move_t).with_device_ns(move_t));
+            assert!(moved.needs_rebuild, "{what:?}");
+            let returning = host.build_scene(viewport, 1.0, Some(true), move_t);
+            assert_eq!(returning.motion.declared_scales().len(), 1, "{what:?}");
+            assert_eq!(returning.motion.declared_scales()[0].target, 1.0, "{what:?} returns when a gesture wins");
+            let _ = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Up, to, viewport, move_t + 16_000_000).with_device_ns(move_t + 16_000_000));
+        }
+        fn node_where(host: &mut WorkspaceHost, matches: impl Fn(&accesskit::Node) -> bool) -> accesskit::NodeId {
+            host.build_accessibility_tree().nodes.iter().find(|(_, n)| matches(n)).map(|(id, _)| *id).unwrap()
+        }
+
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1200.0_f32, 800.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
         session.set_viewport(viewport, [1200, 800]).unwrap();
+        let show = |session: &mut layer_ui::UiSession<_>, panel| {
+            session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetPanelVisible { panel, visible: true } }).unwrap();
+        };
+        show(&mut session, layer_ui::Panel::Brushes);
         let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
         host.set_accessibility_active(true);
         host.update_snapshot(snap.clone(), 0);
         let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let mut down_t = 1_000_000_000;
+        let group_chip = node_where(&mut host, |n| n.author_id() == Some("tool-group-1"));
+        press_then_move(&mut host, viewport, ("Tool Set category chip", group_chip), [0.0, -48.0], down_t);
+
+        session.dispatch(UiAction::Invoke { command: CommandId::RectangleSelect }).unwrap();
+        show(&mut session, layer_ui::Panel::FilterTypes);
+        show(&mut session, layer_ui::Panel::Adjustments);
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), down_t + 500_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), down_t + 510_000_000);
+        let adjustment = &snap.document.adjustments[0].label;
+        let panel_rows = [
+            ("Tool Set tool row", node_where(&mut host, |n| n.author_id() == Some("tool-subtool-1"))),
+            ("Filter Type row", node_where(&mut host, |n| n.author_id() == Some("filter-type-tone"))),
+            ("Adjustments row", node_where(&mut host, |n| n.role() == accesskit::Role::Button && n.label() == Some(&**adjustment))),
+        ];
+        for (what, node) in panel_rows {
+            down_t += 1_000_000_000;
+            press_then_move(&mut host, viewport, (what, node), [0.0, -48.0], down_t);
+        }
 
         let opener = host.target_rect(crate::TargetQuery::HeaderTool(
             layer_ui::ToolbarControl::Command { command: CommandId::Eraser },
         )).unwrap();
         let opener_pt = [opener.x + opener.width * 0.5, opener.y + opener.height * 0.5];
-        for t in [50_000_000u64, 100_000_000] {
+        down_t += 1_000_000_000;
+        for t in [down_t, down_t + 50_000_000] {
             for a in host.pointer_click(opener_pt, viewport, t).into_ui_actions() { session.dispatch(a).unwrap(); }
-            snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+            snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
             host.update_snapshot(snap.clone(), t + 10_000_000);
             let _ = host.build_scene(viewport, 1.0, Some(true), t + 20_000_000);
         }
-        let first_id = snap.brush_settings.as_deref().unwrap().library.as_deref().unwrap().brushes[0].id;
-        let rest = host.build_scene(viewport, 1.0, Some(true), 900_000_000);
-        assert!(rest.motion.declared_scales().is_empty());
+        let lib = snap.brush_settings.as_deref().unwrap().library.as_deref().unwrap();
+        let set = LibraryItem::Set(lib.sets[super::fixed_set_prefix(lib)].key);
+        for item in [LibraryItem::Brush(lib.brushes[0].id), LibraryItem::Recent, set, LibraryItem::NewSet] {
+            down_t += 1_000_000_000;
+            press_then_move(&mut host, viewport, (item, item_node(item, FormTarget::Activate).unwrap()), [0.0, -48.0], down_t);
+        }
 
-        let tree = host.build_accessibility_tree();
-        let nid = item_node(LibraryItem::Brush(first_id), FormTarget::Activate).unwrap();
-        let b = tree.nodes.iter().find(|(id, _)| *id == nid).and_then(|(_, n)| n.bounds()).unwrap();
-        let pt = [((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32];
-
-        let down_t = 1_000_000_000u64;
-        let down = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Down, pt, viewport, down_t).with_device_ns(down_t));
-        assert!(down.needs_rebuild);
-        let pressed = host.build_scene(viewport, 1.0, Some(true), down_t);
-        assert_eq!(pressed.motion.declared_scales().len(), 1);
-        assert!(pressed.motion.declared_scales()[0].target < 1.0);
-
-        let scroll_t = down_t + 30_000_000;
-        let moved = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Move, [pt[0], pt[1] - 48.0], viewport, scroll_t).with_device_ns(scroll_t));
-        assert!(moved.needs_rebuild);
-        let returning = host.build_scene(viewport, 1.0, Some(true), scroll_t);
-        assert_eq!(returning.motion.declared_scales().len(), 1);
-        assert_eq!(returning.motion.declared_scales()[0].target, 1.0);
-        let _ = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Up, [pt[0], pt[1] - 48.0], viewport, scroll_t + 16_000_000).with_device_ns(scroll_t + 16_000_000));
+        let mut narrow = (*snap).clone();
+        std::sync::Arc::make_mut(narrow.brush_settings.as_mut().unwrap()).narrow = true;
+        down_t += 1_000_000_000;
+        host.update_snapshot(std::sync::Arc::new(narrow), down_t);
+        let _ = host.build_scene(viewport, 1.0, Some(true), down_t + 10_000_000);
+        for item in [LibraryItem::Recent, set] {
+            down_t += 1_000_000_000;
+            press_then_move(&mut host, viewport, (item, item_node(item, FormTarget::Activate).unwrap()), [-48.0, 0.0], down_t);
+        }
     }
 
     #[test]

@@ -1055,6 +1055,7 @@ pub fn paint_choice_grid_cell<T, O>(
 pub fn paint_filter_type_row<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
+    key: impl std::hash::Hash,
     rect: Rect,
     icon: &'static str,
     label: &str,
@@ -1062,7 +1063,7 @@ pub fn paint_filter_type_row<T, O>(
 ) -> (Rect, Rect) {
     let (m, c) = (&theme.metrics, &theme.palette);
     let selected = state.contains(Interaction::SELECTED);
-    paint_icon_label_row(
+    ctx.press_surface(("filter-type", key), rect, state, theme.press(), |ctx, state| paint_icon_label_row(
         ctx,
         theme,
         IconLabelRow {
@@ -1080,7 +1081,7 @@ pub fn paint_filter_type_row<T, O>(
             max_lines: 1,
             state,
         },
-    )
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1459,14 +1460,19 @@ impl ToolSetChoice<'_> {
         let state = state.with(Interaction::SELECTED, item.selected).with(Interaction::DISABLED, !item.enabled);
         let unavailable = item.enabled && item.disabled_reason.is_some();
         let (icon, label) = (item.icon, item.label.as_ref());
-        let (kind, (ir, tr)) = match self.group_rows {
-            Some(true) => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, 2, unavailable, item.changed)),
-            Some(false) => (E::Button, paint_brush_group_chip(ctx, theme, rect, icon, label, state, unavailable)),
-            None if item.preview.is_some() => {
-                let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { key: ctk::hash_key(("tool-set-brush", item.preview)), rect, icon, label, swatch, erase_cutout: false, changed: item.changed, unavailable, state, library: None });
-                (E::ListRow, (row.icon_rect, row.label_rect))
-            }
-            None => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, if rect.height >= 40.0 { 2 } else { 1 }, unavailable, item.changed)),
+        let (kind, (ir, tr)) = if self.group_rows.is_none() && item.preview.is_some() {
+            let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { key: ctk::hash_key(("tool-set-brush", item.preview)), rect, icon, label, swatch, erase_cutout: false, changed: item.changed, unavailable, state, library: None });
+            (E::ListRow, (row.icon_rect, row.label_rect))
+        } else {
+            let press_state = state.with(Interaction::DISABLED, state.is_disabled() || unavailable);
+            ctx.press_surface(("tool-set-choice", self.key()), rect, press_state, theme.press(), |ctx, effective| {
+                let state = state.with(Interaction::PRESSED, effective.is_pressed());
+                match self.group_rows {
+                    Some(true) => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, 2, unavailable, item.changed)),
+                    Some(false) => (E::Button, paint_brush_group_chip(ctx, theme, rect, icon, label, state, unavailable)),
+                    None => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, if rect.height >= 40.0 { 2 } else { 1 }, unavailable, item.changed)),
+                }
+            })
         };
         record(kind, rect, Some(label));
         if ir.width > 0.0 && ir.height > 0.0 {
