@@ -560,6 +560,7 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
     }
 
     fn commit(&self, frame: &layer_canvas_host::composed::ComposedFrame, physical: [u32; 2]) {
+        self.chrome.mark_committed(frame.revision);
         self.chrome.commit_configure(frame.geometry, physical);
         self.chrome.request_feedback(frame.feedback);
     }
@@ -5094,7 +5095,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         while shell.back_navigable.load(Ordering::SeqCst) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
-            ui_tx.send(UiMsg::AnimationTick).unwrap();
+            ui_tx.send(UiMsg::AnimationTick { scene_seq: 0 }).unwrap();
             sync();
         }
         assert!(!shell.back_navigable.load(Ordering::SeqCst));

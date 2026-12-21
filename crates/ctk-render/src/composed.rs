@@ -133,6 +133,7 @@ struct ChromeSlots {
     rendered: [u64; CHROME_SLOTS],
     renders: u64,
     leased: [usize; CHROME_SLOTS],
+    committed: u64,
     newest: Option<usize>,
     frame: Option<(u64, ChromeFrame)>,
     damage: VecDeque<(u64, ChromeDamage)>,
@@ -375,6 +376,7 @@ impl ComposedChrome {
     pub fn wake_ui(&self) { if let Some(wake) = self.slots.lock().unwrap().ui_wake.clone() { wake(); } }
     pub fn set_configure_committer(&self, committer: Committer) { *self.configure_committer.lock().unwrap() = Some(committer); }
     pub fn set_feedback_requester(&self, requester: FeedbackRequester) { *self.feedback_requester.lock().unwrap() = Some(requester); }
+    pub fn mark_committed(&self, revision: u64) { let mut s = self.slots.lock().unwrap(); s.committed = s.committed.max(revision); }
 
     pub fn time_next_publish(&self, seq: u64) -> bool {
         let timed = self.feedback_requester.lock().unwrap().is_some();
@@ -419,7 +421,7 @@ impl ComposedChrome {
                     *current = gpu;
                     let mut slots = self.slots.lock().unwrap();
                     slots.replace(Vec::new());
-                    slots.frame = None;
+                    (slots.frame, slots.committed) = (None, 0);
                     slots.damage.clear();
                     slots.ui_wake.clone().into_iter().collect()
                 }
@@ -481,11 +483,12 @@ impl ComposedChrome {
         glass_fallbacks: Vec<GlassFallback>,
         backdrop: Option<Arc<ChromeBackdrop>>,
         covers_canvas: bool,
-    ) {
-        {
+    ) -> bool {
+        let previous_presented = {
             if let Some(next) = configure { self.queue_configure(next); }
             let mut slots = self.slots.lock().unwrap();
-            let Some(newest) = slots.textures.iter().position(|slot| slot == texture) else { return };
+            let Some(newest) = slots.textures.iter().position(|slot| slot == texture) else { return false };
+            let previous_presented = slots.frame.as_ref().is_none_or(|(_, p)| slots.committed >= p.revision && slots.leased.iter().all(|&n| n == 0));
             let generation = slots.generation;
             let resized = slots.frame.as_ref().is_none_or(|(shown, frame)| *shown != generation || frame.physical != physical);
             let revision = slots.frame.as_ref().map_or(1, |(_, frame)| frame.revision + 1);
@@ -518,9 +521,11 @@ impl ComposedChrome {
                 ChromeDamage { base: damage.to_vec(), elevated: elevated_damage.to_vec() }
             };
             slots.damage.push_back((revision, recorded));
-        }
+            previous_presented
+        };
         let present = self.present.lock().unwrap().clone();
-        if let Some(present) = present { present(); }
+        if let Some(present) = &present { present(); }
+        present.is_none() || previous_presented
     }
 
     pub fn latest(&self) -> Option<ChromeFrame> {

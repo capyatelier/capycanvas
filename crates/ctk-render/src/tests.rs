@@ -3977,6 +3977,34 @@ fn the_ui_renders_beside_the_frame_the_canvas_holds_and_waits_while_both_are_tak
 }
 
 #[test]
+fn composed_chrome_publish_reports_when_previous_frame_has_presented_and_released() {
+    let (device, _) = headless_device();
+    let image = |label| device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label), size: wgpu::Extent3d { width: 48, height: 32, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: crate::CHROME_FORMAT, usage: crate::CHROME_USAGE, view_formats: &[],
+    });
+    let chrome = crate::ComposedChrome::default();
+    chrome.present_with(Arc::new(|| {}));
+    chrome.set_textures(&device, [image("slot 0"), image("slot 1")]);
+
+    let (t0, _) = chrome.acquire().unwrap();
+    assert!(chrome.publish(&t0, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false), "first frame has no prior presenter backlog");
+    let (t1, _) = chrome.acquire().unwrap();
+    assert!(!chrome.publish(&t1, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false), "uncommitted prior frame signals presenter backlog");
+    let held = chrome.latest().unwrap();
+    chrome.mark_committed(held.revision);
+    let (t2, _) = chrome.acquire().unwrap();
+    assert!(!chrome.publish(&t2, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false), "still-leased prior frame signals presenter backlog");
+    drop(held);
+    let current = chrome.latest().unwrap();
+    chrome.mark_committed(current.revision);
+    drop(current);
+    let (t3, _) = chrome.acquire().unwrap();
+    assert!(chrome.publish(&t3, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false), "committed and released prior frame clears presenter backlog");
+}
+
+#[test]
 fn ui_coverage_is_disjoint_tiles_around_the_ui_and_leaves_the_canvas_out() {
     let scene = glass_scene(2.0);
     let coverage = crate::chrome_coverage(&scene, [1200, 800]);

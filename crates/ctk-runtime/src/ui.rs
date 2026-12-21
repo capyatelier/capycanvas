@@ -822,7 +822,14 @@ impl<App: CtkApp> UiLoop<App> {
                 }
                 DispatchedMsg::event(AppEvent::CompositorSettled { now_ns: now })
             }
-            UiMsg::AnimationTick => DispatchedMsg::event(AppEvent::AnimationTick),
+            UiMsg::AnimationTick { scene_seq } => {
+                if !self.shared.shell.lifecycle().presents()
+                    || (scene_seq != 0 && scene_seq != self.scene_seq)
+                {
+                    return;
+                }
+                DispatchedMsg::event(AppEvent::AnimationTick)
+            }
             UiMsg::TextureReleased { texture_id } => DispatchedMsg::event(AppEvent::TextureReleased { texture_id }),
             UiMsg::TextureReady { key, texture_id } => {
                 DispatchedMsg::event(AppEvent::TextureReady { key, texture_id })
@@ -1670,6 +1677,7 @@ pub(crate) mod tests {
         BoxRect(mpsc::Sender<Option<[f32; 4]>>),
         RelayoutTooltip(Rect),
         ReplaceTooltip(u64),
+        SetAnimating(bool),
     }
 
     pub(crate) struct ToyApp {
@@ -1906,6 +1914,10 @@ pub(crate) mod tests {
                     self.popup_content_rev += 1;
                     ("replace_tooltip", NotifyOutcome::default())
                 }
+                AppEvent::Custom { query: ToyQuery::SetAnimating(animating), .. } => {
+                    self.animating = animating;
+                    ("set_animating", NotifyOutcome::rebuild(true))
+                }
             };
             self.events.lock().unwrap().push(tag);
             out
@@ -2011,10 +2023,31 @@ pub(crate) mod tests {
         }
     }
 
-    fn sync_ui_barrier(tx: &UiSender<u32, ToyQuery>) -> Option<[f32; 4]> {
+    pub(crate) fn sync_ui_barrier(tx: &UiSender<u32, ToyQuery>) -> Option<[f32; 4]> {
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(UiMsg::App(ToyQuery::BoxRect(reply_tx), Delivery::AfterRender)).unwrap();
         reply_rx.recv().unwrap()
+    }
+
+    pub(crate) struct ToyUiHarness {
+        pub(crate) ui_tx: UiSender<u32, ToyQuery>,
+        pub(crate) comp_rx: mpsc::Receiver<CompMsg>,
+        pub(crate) events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        pub(crate) handle: Box<dyn ShellJoin>,
+    }
+
+    pub(crate) fn spawn_toy_ui(shared: Arc<SharedState<u32>>) -> ToyUiHarness {
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let app = ToyApp::new();
+        let events = Arc::clone(&app.events);
+        let handle = start_ui_loop(
+            ui_slot, app, shared, ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
+            Arc::new(crate::services::UnsupportedServices::default()),
+        ).unwrap();
+        ToyUiHarness { ui_tx, comp_rx, events, handle }
     }
 
     #[test]
@@ -2290,7 +2323,7 @@ pub(crate) mod tests {
             UiMsg::ScrollSync { key: ScrollAreaKey(5), offset_y: 999.0 },
             UiMsg::App(ToyQuery::Inline, Delivery::Inline),
             UiMsg::CompositorSettled { scene_seq: 0 },
-            UiMsg::AnimationTick,
+            UiMsg::AnimationTick { scene_seq: 0 },
             UiMsg::App(ToyQuery::Ping, Delivery::BeforeRender),
         ] {
             ui_tx.send(msg).unwrap();

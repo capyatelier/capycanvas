@@ -14,7 +14,7 @@ use ctk::CompositorMotionState;
 use ctk_render::{CompositorDriver, PassTarget, PipelineHost, SurfaceColorSpace, SurfaceComposition, UiRenderer};
 use ctk_scene::{DamageTracker, PixelRect, Rect, SceneTransaction};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 #[derive(Default)]
@@ -852,7 +852,8 @@ struct CompositorLoop<App: CtkApp> {
     latest_scene_presented: bool,
     dirty_input_ns: u64,
     latest_ui_build_ns: u64,
-    frame_callback_inflight: bool,
+    tick_gate: AnimationTickGate,
+    gpu_work: GpuWorkTracker,
     has_presented_once: bool,
     last_submitted_present_ns: u64,
     presents: bool,
@@ -1047,7 +1048,8 @@ impl<App: CtkApp> CompositorLoop<App> {
             latest_scene_presented: true,
             dirty_input_ns: 0,
             latest_ui_build_ns: 0,
-            frame_callback_inflight: false,
+            tick_gate: AnimationTickGate::default(),
+            gpu_work: GpuWorkTracker::default(),
             has_presented_once: false,
             last_submitted_present_ns: 0,
             presents,
@@ -1075,8 +1077,8 @@ impl<App: CtkApp> CompositorLoop<App> {
         self.tooltip_popup.composition.reopen();
         self.tooltip_popup.tracker.reopen();
         (self.device, self.queue, self._adapter) = (gpu.device, gpu.queue, gpu.adapter);
-        self.awaiting_pipelines = false;
-        self.frame_callback_inflight = false;
+        (self.awaiting_pipelines, self.gpu_work) = (false, GpuWorkTracker::default());
+        self.tick_gate.on_resume();
         self.current_extent = None;
         self.last_published_backdrop = None;
         self.active_elevated = 0;
@@ -1126,6 +1128,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         match msg {
             CompMsg::Configure(cfg) => {
                 if self.configure.receive(cfg) {
+                    self.tick_gate.clear_deferred();
                     self.dirty = true;
                     self.dirty_input_ns = self.dirty_input_ns.max(cfg.input_ns);
                 }
@@ -1165,6 +1168,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                 self.scroll_order.clear_all();
                 self.motion.last_bounds.clear();
                 self.animating = next_animating;
+                self.tick_gate.on_scene(next_animating);
                 self.dirty = true;
                 self.scene_replaced = true;
                 self.dirty_input_ns = self.dirty_input_ns.max(input_ns);
@@ -1216,12 +1220,14 @@ impl<App: CtkApp> CompositorLoop<App> {
                 self.dirty = true;
             }
             CompMsg::FrameCallbackDone => {
-                self.frame_callback_inflight = false;
+                if !self.tick_gate.callback_inflight() {
+                    return;
+                }
                 if self.motion.is_active() {
                     self.dirty = true;
                 }
-                if self.animating {
-                    let _ = self.ui_tx.send(UiMsg::AnimationTick);
+                if let Some(scene_seq) = self.tick_gate.on_callback_done(self.current_scene_seq, self.presents, self.animating) {
+                    let _ = self.ui_tx.send(UiMsg::AnimationTick { scene_seq });
                 }
             }
             CompMsg::SetHostTextures(source) => {
@@ -1289,11 +1295,16 @@ impl<App: CtkApp> LoopBody for CompositorLoop<App> {
         loop {
             match self.backlog.pop_front().map_or_else(|| self.rx.try_recv(), Ok) {
                 Ok(CompMsg::Lifecycle(state)) => {
-                    self.resumed |= state.presents() && !self.presents;
-                    self.presents = state.presents();
+                    let next_presents = state.presents();
+                    self.resumed |= next_presents && !self.presents;
+                    if !next_presents {
+                        self.tick_gate.on_hide();
+                    }
+                    self.presents = next_presents;
                     self.shared.telemetry.ui_parked.store(!self.presents, Ordering::Release);
                 }
                 Ok(CompMsg::Shutdown) => {
+                    self.tick_gate.reset();
                     handled = Handled::Stop;
                     continue;
                 }
@@ -1336,6 +1347,81 @@ impl<App: CtkApp> LoopBody for CompositorLoop<App> {
 const FALLBACK_UI_PERIOD_NS: u64 = 16_666_667;
 
 #[derive(Default)]
+struct GpuWorkTracker { submitted: u64, completed: Arc<AtomicU64> }
+impl GpuWorkTracker {
+    fn caught_up(&self) -> bool { self.completed.load(Ordering::Acquire) == self.submitted }
+    fn record(&mut self) -> impl FnOnce() + Send + 'static {
+        self.submitted += 1;
+        let (done, seq) = (Arc::clone(&self.completed), self.submitted);
+        move || { done.fetch_max(seq, Ordering::Release); }
+    }
+}
+
+#[derive(Default)]
+struct AnimationTickGate {
+    callback_inflight: bool,
+    deferred_scene_seq: Option<u64>,
+    allow_restart_tick: bool,
+}
+
+impl AnimationTickGate {
+    fn callback_inflight(&self) -> bool { self.callback_inflight }
+    fn clear_deferred(&mut self) { self.deferred_scene_seq = None; }
+    fn reset(&mut self) { *self = Self::default(); }
+
+    fn on_scene(&mut self, animating: bool) {
+        self.deferred_scene_seq = None;
+        if !animating { self.allow_restart_tick = false; }
+    }
+
+    fn on_hide(&mut self) {
+        self.deferred_scene_seq = None;
+        self.allow_restart_tick = false;
+    }
+
+    fn on_resume(&mut self) {
+        self.callback_inflight = false;
+        self.deferred_scene_seq = None;
+        self.allow_restart_tick = true;
+    }
+
+    fn arm_callback(&mut self) -> bool {
+        if self.callback_inflight { return false; }
+        self.callback_inflight = true;
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_publish(
+        &mut self, scene_seq: u64, fresh_scene: bool, animating: bool,
+        armed_callback: bool, has_submitted_slot: bool, has_host_frame: bool, gpu_caught_up: bool,
+    ) -> Option<u64> {
+        if !animating || scene_seq == 0 {
+            self.deferred_scene_seq = None;
+            self.allow_restart_tick = false;
+            return None;
+        }
+        if !fresh_scene && !std::mem::take(&mut self.allow_restart_tick) {
+            return None;
+        }
+        if armed_callback && has_submitted_slot && !has_host_frame && gpu_caught_up {
+            self.deferred_scene_seq = None;
+            Some(scene_seq)
+        } else {
+            self.deferred_scene_seq = Some(scene_seq);
+            None
+        }
+    }
+
+    fn on_callback_done(&mut self, current_scene_seq: u64, visible: bool, animating: bool) -> Option<u64> {
+        if !self.callback_inflight { return None; }
+        self.callback_inflight = false;
+        let deferred = self.deferred_scene_seq.take()?;
+        (visible && animating && deferred == current_scene_seq).then_some(deferred)
+    }
+}
+
+#[derive(Default)]
 struct ContentYield {
     since_ns: Option<u64>,
 }
@@ -1362,7 +1448,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             return None;
         }
         if resumed {
-            self.frame_callback_inflight = false;
+            self.tick_gate.on_resume();
             self.driver.damage.clear();
             self.pending_damage.mark_full();
             self.dirty = true;
@@ -1396,6 +1482,9 @@ impl<App: CtkApp> CompositorLoop<App> {
             })
         });
         let slot_open = if ready_configure.is_none() {
+            if render_frame.is_some() {
+                self.tick_gate.clear_deferred();
+            }
             false
         } else if !self.has_presented_once {
             self.configure.pending.is_some()
@@ -1414,7 +1503,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                     wait_deadline_ns = Some(latch_ns);
                     false
                 }
-                None => self.dirty && !self.frame_callback_inflight,
+                None => self.dirty && !self.tick_gate.callback_inflight(),
             }
         } else {
             false
@@ -1544,6 +1633,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.dirty = false;
             self.scene_replaced = false;
             self.latest_scene_presented = true;
+            self.tick_gate.clear_deferred();
             if let Some(frame) = render_frame && frame.scene_seq != self.last_presented_scene_seq {
                 self.shared.ui.present_frame_sampled(frame, &active_scene.scrolls);
                 self.last_presented_scene_seq = frame.scene_seq;
@@ -1555,7 +1645,10 @@ impl<App: CtkApp> CompositorLoop<App> {
             return RUN_AGAIN;
         }
 
-        if cfg.generation != self.shared.shell.layout.load().geometry_epoch { return RUN_AGAIN; }
+        if cfg.generation != self.shared.shell.layout.load().geometry_epoch {
+            self.tick_gate.clear_deferred();
+            return RUN_AGAIN;
+        }
         let elevated_count = self.glass_classification.elevated.len();
         let (slot_idx, target_texture, elevated_textures, acquired_age, elevated_fresh) =
             self.shared.composed_chrome.acquire_layers(&self.device, elevated_count)?;
@@ -1599,6 +1692,9 @@ impl<App: CtkApp> CompositorLoop<App> {
             Some(active_scene),
         );
         let profile = rendered.profile;
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let earlier_gpu_done = self.gpu_work.caught_up();
+        self.queue.on_submitted_work_done(self.gpu_work.record());
 
         let total_cmds = active_scene.display_list.commands.len();
         let splits: Vec<usize> = self.glass_classification.elevated.iter().map(|e| e.split_idx).collect();
@@ -1648,8 +1744,10 @@ impl<App: CtkApp> CompositorLoop<App> {
             physical: extent.physical,
         });
 
-        self.platform.request_main_frame_callback();
-        self.frame_callback_inflight = true;
+        let armed_callback = self.tick_gate.arm_callback();
+        if armed_callback {
+            self.platform.request_main_frame_callback();
+        }
 
         let frame_end_ns = self.shared.now_ns();
         let cpu_after = (self.thread_cpu_ms)();
@@ -1686,7 +1784,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         drop(target_view);
         self.active_elevated = elevated_layers.len();
         let covers_canvas = cross_fade.is_none() && render_frame.is_some_and(|frame| frame.covers_canvas);
-        self.shared.composed_chrome.publish(
+        let previous_presented = self.shared.composed_chrome.publish(
             &target_texture,
             elevated_layers,
             cfg.generation,
@@ -1715,6 +1813,19 @@ impl<App: CtkApp> CompositorLoop<App> {
         {
             self.last_presented_scene_seq = frame.scene_seq;
             let _ = self.ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
+        }
+        if let Some(frame) = render_frame
+            && let Some(scene_seq) = self.tick_gate.on_publish(
+                frame.scene_seq,
+                self.scene_replaced,
+                self.animating,
+                armed_callback,
+                submitted_slot_ns != 0,
+                self.shared.host_frame().is_some(),
+                earlier_gpu_done && previous_presented,
+            )
+        {
+            let _ = self.ui_tx.send(UiMsg::AnimationTick { scene_seq });
         }
         self.dirty = false;
         self.scene_replaced = false;
@@ -2022,6 +2133,215 @@ mod tests {
         pacer2.observe_presentation(p0, p0 + period, period);
         pacer2.observe_presentation(p0 + period, p0 + 2 * period, period);
         assert!(pacer2.effective_lead(period) > INITIAL_LATCH_LEAD_NS);
+    }
+
+    #[test]
+    fn animated_publish_authorizes_one_successor_build_before_callback() {
+        use crate::lifecycle::Lifecycle;
+        use crate::pacing::NullPresentationClock;
+        use crate::platform::RuntimeClock;
+        use crate::state::Delivery;
+        use crate::ui::tests::{ToyQuery, spawn_toy_ui, sync_ui_barrier};
+        use std::sync::atomic::AtomicU64;
+
+        struct StepClock(AtomicU64);
+        impl RuntimeClock for StepClock {
+            fn now_ns(&self) -> u64 { self.0.load(Ordering::Acquire) }
+        }
+
+        let period = 11_111_111u64;
+        let target0 = 110_000_000u64;
+        let target1 = target0 + period;
+        let runtime_clock = Arc::new(StepClock(AtomicU64::new(107_000_000)));
+        let ui_clock = Arc::new(TestPresentationClock::default());
+        ui_clock.observe(target0, period);
+        let shared = Arc::new(SharedState::<u32>::with_clocks(runtime_clock.clone(), ui_clock.clone()));
+        let crate::ui::tests::ToyUiHarness { ui_tx, comp_rx, events, handle } = spawn_toy_ui(shared.clone());
+
+        let drain_scene = |rx: &mpsc::Receiver<CompMsg>| -> (u64, bool) {
+            rx.try_iter().filter_map(|msg| match msg {
+                CompMsg::Scene { frame, animating, .. } => Some((frame.scene_seq, animating)),
+                _ => None,
+            }).last().expect("submitted scene")
+        };
+
+        ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (s1, anim1) = drain_scene(&comp_rx);
+        assert!(anim1);
+
+        let mut pacer = UiLatchPacer::default();
+        pacer.observe_render_duration(2_800_000);
+        let mut gate = AnimationTickGate::default();
+        let mut callback_requests = 0u32;
+        let mut last_submitted = target0 - period;
+
+        let slot1 = pacer.slot(ui_clock.as_ref(), 107_000_000, last_submitted).unwrap();
+        let LatchSlot::Open { present_ns: p1, paced: paced1 } = slot1 else { panic!("expected open at 107ms: {slot1:?}") };
+        assert_eq!(p1, target0);
+        assert!(!paced1);
+        let armed1 = gate.arm_callback();
+        assert!(armed1);
+        callback_requests += u32::from(armed1);
+        last_submitted = p1;
+        let early_tick = gate.on_publish(s1, true, anim1, armed1, p1 != 0, false, true);
+
+        let callback_at = 119_400_000u64;
+        let (tick_seq, scene2_ready_ns) = match early_tick {
+            Some(seq) => (seq, 112_000_000u64),
+            None => {
+                let seq = gate.on_callback_done(s1, true, anim1).expect("fallback tick on callback");
+                (seq, callback_at + 2_900_000)
+            }
+        };
+        ui_tx.send(UiMsg::AnimationTick { scene_seq: tick_seq }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (s2, anim2) = drain_scene(&comp_rx);
+        assert!(s2 > s1 && anim2);
+        gate.on_scene(anim2);
+
+        let slot2_at_ready = pacer.slot(ui_clock.as_ref(), scene2_ready_ns, last_submitted).unwrap();
+        let (start2_ns, p2) = match slot2_at_ready {
+            LatchSlot::Wait(latch_ns) => {
+                let LatchSlot::Open { present_ns, .. } = pacer.slot(ui_clock.as_ref(), latch_ns, last_submitted).unwrap() else {
+                    panic!("latch must open at {latch_ns}")
+                };
+                (latch_ns, present_ns)
+            }
+            LatchSlot::Open { present_ns, .. } => (scene2_ready_ns, present_ns),
+        };
+        assert_eq!(early_tick, Some(s1), "first animated publish must tick before the 119.4ms callback (ready={scene2_ready_ns}, target={p2})");
+        assert!(start2_ns > 117_000_000 && start2_ns < 117_600_000, "successor latch near 117.3ms, got {start2_ns}");
+        assert_eq!(p2, target1, "successor must target 121.11ms, not 132.22ms");
+
+        let armed2 = gate.arm_callback();
+        assert!(!armed2, "at most one native callback request in flight");
+        callback_requests += u32::from(armed2);
+        assert_eq!(callback_requests, 1);
+        last_submitted = p2;
+        assert_eq!(gate.on_publish(s2, true, anim2, armed2, p2 != 0, false, true), None, "successor before callback must defer");
+        assert_eq!(gate.on_callback_done(s2, true, anim2), Some(s2), "callback releases deferred successor once");
+        assert_eq!(gate.on_callback_done(s2, true, anim2), None, "spurious callback without request is ignored");
+        ui_tx.send(UiMsg::AnimationTick { scene_seq: s2 }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (s3, anim3) = drain_scene(&comp_rx);
+        assert!(s3 > s2 && anim3);
+
+        gate.on_scene(anim3);
+        let armed3 = gate.arm_callback();
+        assert!(armed3);
+        assert_eq!(gate.on_publish(s3, true, anim3, armed3, true, false, true), Some(s3));
+        assert_eq!(gate.on_callback_done(s3, true, anim3), None, "completion before successor emits no extra tick");
+        let armed4 = gate.arm_callback();
+        assert!(armed4);
+        assert_eq!(gate.on_publish(s3 + 1, true, true, armed4, true, false, true), Some(s3 + 1));
+
+        let armed_dup = gate.arm_callback();
+        assert!(!armed_dup);
+        assert_eq!(gate.on_publish(s3 + 2, true, true, armed_dup, true, false, true), None);
+        gate.on_scene(true);
+        assert_eq!(gate.on_callback_done(s3 + 3, true, true), None, "superseding scene cancels old deferred tick");
+
+        let ticks_before = events.lock().unwrap().iter().filter(|t| **t == "animation_tick").count();
+        ui_tx.send(UiMsg::AnimationTick { scene_seq: s1 }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(events.lock().unwrap().iter().filter(|t| **t == "animation_tick").count(), ticks_before, "stale scene_seq tick is discarded");
+        assert!(comp_rx.try_iter().next().is_none());
+
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s3, true, true, true, true, false, true), Some(s3));
+        assert_eq!(gate.on_callback_done(s3, true, true), None);
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s3, false, true, true, true, false, true), None, "repeated motion on same scene issues no second tick");
+        assert_eq!(gate.on_callback_done(s3, true, true), None);
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s3, true, true, false, true, false, true), None);
+        assert_eq!(gate.on_publish(s3, false, true, false, true, false, true), None);
+        assert_eq!(gate.on_callback_done(s3, true, true), Some(s3), "repeated motion preserves pending deferred tick once");
+
+        ui_tx.send(UiMsg::App(ToyQuery::SetAnimating(false), Delivery::BeforeRender)).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (s_idle, anim_idle) = drain_scene(&comp_rx);
+        assert!(!anim_idle);
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s_idle, true, true, false, true, false, true), None);
+        gate.on_scene(anim_idle);
+        assert_eq!(gate.on_publish(s_idle, true, anim_idle, false, true, false, true), None);
+        assert_eq!(gate.on_callback_done(s_idle, true, anim_idle), None, "settled scene issues no tick");
+
+        ui_tx.send(UiMsg::App(ToyQuery::SetAnimating(true), Delivery::BeforeRender)).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (s_live, _) = drain_scene(&comp_rx);
+        shared.shell.set_lifecycle(Lifecycle::Hidden);
+        let hidden_ticks = events.lock().unwrap().iter().filter(|t| **t == "animation_tick").count();
+        ui_tx.send(UiMsg::AnimationTick { scene_seq: s_live }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(events.lock().unwrap().iter().filter(|t| **t == "animation_tick").count(), hidden_ticks, "tick while hidden is discarded");
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s_live, true, true, false, true, false, true), None);
+        gate.on_hide();
+        assert_eq!(gate.on_callback_done(s_live, false, true), None, "hide clears deferred tick");
+        gate.on_resume();
+        let _ = pacer.slot(ui_clock.as_ref(), last_submitted + 1_000_000, last_submitted);
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s_live, false, true, true, true, false, true), Some(s_live), "resume permits one restart on same seq after latch wait");
+        assert_eq!(gate.on_callback_done(s_live, true, true), None);
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s_live, false, true, true, true, false, true), None, "restart permission is consumed");
+        assert_eq!(gate.on_callback_done(s_live, true, true), None);
+
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s_live, true, true, false, true, false, true), None);
+        gate.clear_deferred();
+        assert_eq!(gate.on_callback_done(s_live, true, true), None, "geometry invalidation clears deferred tick");
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s_live, true, true, false, true, false, true), None);
+        gate.reset();
+        assert_eq!(gate.on_callback_done(s_live, true, true), None, "shutdown clears callback and deferred tick");
+
+        let period_60 = 16_666_667u64;
+        ui_clock.observe(last_submitted, period_60);
+        let LatchSlot::Wait(latch_60) = pacer.slot(ui_clock.as_ref(), last_submitted + 1_000_000, last_submitted).unwrap() else {
+            panic!("expected latch wait after refresh change to 60Hz")
+        };
+        let LatchSlot::Open { present_ns: p_60, .. } = pacer.slot(ui_clock.as_ref(), latch_60, last_submitted).unwrap() else {
+            panic!("expected open on new 60Hz grid")
+        };
+        assert_eq!(p_60, last_submitted + period_60, "refresh change targets live 60Hz grid");
+
+        let no_grid = NullPresentationClock;
+        assert!(pacer.slot(&no_grid, last_submitted + 1_000_000, last_submitted).is_none());
+        assert!(gate.arm_callback());
+        assert!(gate.callback_inflight());
+        assert_eq!(gate.on_publish(s_live, true, true, true, false, false, true), None, "no grid defers to callback");
+        assert_eq!(gate.on_callback_done(s_live, true, true), Some(s_live));
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s_live, true, true, true, true, true, true), None, "host frame defers to callback");
+        assert_eq!(gate.on_callback_done(s_live, true, true), Some(s_live));
+
+        let mut gpu_work = GpuWorkTracker::default();
+        assert!(gpu_work.caught_up());
+        let done1 = gpu_work.record();
+        let done2 = gpu_work.record();
+        assert!(!gpu_work.caught_up(), "pending GPU submissions signal backlog");
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s_live, true, true, true, true, false, gpu_work.caught_up()), None, "GPU backlog defers early tick to callback");
+        assert_eq!(gate.on_callback_done(s_live, true, true), Some(s_live), "callback releases tick deferred by GPU backlog");
+        assert_eq!(gate.on_callback_done(s_live, true, true), None);
+        done1();
+        assert!(!gpu_work.caught_up(), "earlier completion leaves later submission pending");
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s_live, true, true, true, true, false, gpu_work.caught_up()), None);
+        assert_eq!(gate.on_callback_done(s_live, true, true), Some(s_live));
+        done2();
+        assert!(gpu_work.caught_up(), "all completed GPU submissions clear backlog");
+        assert!(gate.arm_callback());
+        assert_eq!(gate.on_publish(s_live, true, true, true, true, false, gpu_work.caught_up()), Some(s_live), "caught-up GPU ticks early again");
+        assert_eq!(gate.on_callback_done(s_live, true, true), None);
+
+        shared.shell.set_lifecycle(Lifecycle::Active);
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
     }
 
     #[test]
