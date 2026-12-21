@@ -1497,6 +1497,28 @@ fn settings_bar_context_retirement_ends_held_contacts_and_ignores_late_cancel() 
 }
 
 #[test]
+fn the_wheel_shape_chosen_in_the_color_editor_stays_after_it_closes() {
+    for platform in Platform::ALL {
+        for close in [ColorEditorDialogAction::Apply, ColorEditorDialogAction::Cancel] {
+            let mut s = session(platform);
+            s.dispatch(UiAction::Color { action: ColorAction::ToggleReadout }).unwrap();
+            let before = s.state.colors.clone();
+            let shape = if before.shape == ColorShape::Square { ColorShape::Circle } else { ColorShape::Square };
+            s.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+            let request = s.state.requests.last().unwrap().id;
+            s.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+            s.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Edit {
+                action: ColorEditorAction::Wheel { action: ColorAction::Shape { shape } },
+            } }).unwrap();
+            assert_eq!(s.state.colors.shape, before.shape, "the panel follows once the editor closes");
+            s.dispatch(UiAction::ColorEditor { action: close }).unwrap();
+            assert_eq!((s.state.colors.shape, s.state.colors.readout), (shape, before.readout), "{platform:?}");
+            assert_eq!(s.state.colors.definition(), before.definition());
+        }
+    }
+}
+
+#[test]
 fn gradient_stop_color_edit_draws_on_first_canvas_drag_and_undoes_in_one_step() {
     let mut s = sketch_session();
     let viewport = [1400.0, 900.0];

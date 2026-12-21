@@ -192,7 +192,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ColorEditorDialogAction::Apply | ColorEditorDialogAction::Cancel => {
                 let dialog = self.color_editor.take().ok_or("The color editor is not open")?;
                 let editor = &dialog.session.editor;
-                let memory = editor.memory_changed().then(|| UiAction::Color { action: ColorAction::EditorMemory { memory: editor.memory().clone() } });
+                let memory = editor.memory_action().map(|action| UiAction::Color { action });
                 let current = dialog.epoch == self.state.document_file.epoch;
                 if action == ColorEditorDialogAction::Apply && !current { self.raise_message_notice(MessageId::COMMON_ACTION_FAILED); }
                 let accept = (action == ColorEditorDialogAction::Apply && current).then(|| dialog.target.accept(editor.value(), editor.intensity()));

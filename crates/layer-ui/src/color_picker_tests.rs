@@ -215,13 +215,16 @@ fn color_editor_memory_reaches_paint_and_mask_colors_without_editing_the_drawing
     invoke(&mut s, CommandId::QuickMask);
     let revision = s.engine.document().revision;
     let memory = crate::ColorEditorMemory { forms: [crate::ColorForm::LinearRgb, crate::ColorForm::Hsl, crate::ColorForm::Oklab], search: "sand".into() };
-    s.dispatch(UiAction::Color { action: ColorAction::EditorMemory { memory: memory.clone() } }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::EditorMemory { memory: memory.clone(), shape: Some(ColorShape::Triangle) } }).unwrap();
     for colors in [s.state.display_colors(), &s.state.colors] {
         assert_eq!(crate::ColorEditor::for_slot(colors, crate::ColorSlot::Foreground).unwrap().memory(), &memory);
+        assert_eq!(colors.shape, ColorShape::Triangle);
     }
+    s.dispatch(UiAction::Color { action: ColorAction::EditorMemory { memory: memory.clone(), shape: None } }).unwrap();
+    assert_eq!(s.state.colors.shape, ColorShape::Triangle);
     assert_eq!(s.engine.document().revision, revision);
     let mixed = crate::ColorEditorMemory { forms: [crate::ColorForm::Hsb; 3], search: String::new() };
-    assert!(s.dispatch(UiAction::Color { action: ColorAction::EditorMemory { memory: mixed } }).is_err());
+    assert!(s.dispatch(UiAction::Color { action: ColorAction::EditorMemory { memory: mixed, shape: None } }).is_err());
     assert_eq!(crate::ColorEditor::for_slot(&s.state.colors, crate::ColorSlot::Foreground).unwrap().memory(), &memory);
 }
 

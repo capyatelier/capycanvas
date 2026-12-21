@@ -492,8 +492,10 @@ impl ColorEditor {
     pub fn memory(&self) -> &ColorEditorMemory {
         &self.picker.editor
     }
-    pub fn memory_changed(&self) -> bool {
-        self.picker.editor != self.start.editor
+    pub fn memory_action(&self) -> Option<ColorAction> {
+        let shape = (self.picker.shape != self.start.shape).then_some(self.picker.shape);
+        (shape.is_some() || self.picker.editor != self.start.editor)
+            .then(|| ColorAction::EditorMemory { memory: self.picker.editor.clone(), shape })
     }
     fn space(&self) -> RgbSpace {
         self.picker.rgb_space
@@ -769,7 +771,7 @@ mod tests {
         assert_eq!(view(&editor).route, ColorEditorRoute::Editor);
         editor.apply(ColorEditorAction::ToggleSwatches).unwrap();
         assert_eq!(view(&editor).route, ColorEditorRoute::Swatches);
-        assert!(!editor.memory_changed());
+        assert!(editor.memory_action().is_none());
         editor.apply(ColorEditorAction::Search { text: "Ink".into() }).unwrap();
         editor.apply(ColorEditorAction::Back).unwrap();
         assert_eq!(view(&editor).route, ColorEditorRoute::Editor);
@@ -979,7 +981,7 @@ mod tests {
         assert!(opaque.apply(ColorEditorAction::Form { row: 0, form: ColorForm::Hsl }).is_err());
         opaque.apply(ColorEditorAction::Form { row: 1, form: ColorForm::Hsl }).unwrap();
         opaque.apply(ColorEditorAction::Search { text: "sand".into() }).unwrap();
-        assert!(opaque.memory_changed());
+        assert!(opaque.memory_action().is_some());
         assert_eq!(opaque.memory().forms[1], ColorForm::Hsl);
         let mut json = serde_json::to_value(&opaque).unwrap();
         json["picker"]["editor"]["forms"][1] = serde_json::json!("oklch");

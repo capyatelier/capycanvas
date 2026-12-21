@@ -252,6 +252,7 @@ pub enum ColorAction {
     },
     EditorMemory {
         memory: ColorEditorMemory,
+        shape: Option<ColorShape>,
     },
     Undo,
     Redo,
@@ -851,9 +852,10 @@ impl ColorState {
             ColorAction::ToggleTransparent => {
                 self.slot = if self.slot == ColorSlot::Transparent { self.paint_slot } else { ColorSlot::Transparent };
             }
-            ColorAction::EditorMemory { memory } => {
+            ColorAction::EditorMemory { memory, shape } => {
                 memory.validate()?;
                 self.editor = memory;
+                if let Some(shape) = shape { self.shape = shape; }
             }
             ColorAction::Swap => {
                 std::mem::swap(&mut self.foreground, &mut self.background);

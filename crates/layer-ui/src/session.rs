@@ -5100,9 +5100,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::Color { action: ColorAction::Redo } => self.step_paint(true)?,
             UiAction::ColorContact { phase } => self.color_contact(phase)?,
             UiAction::PrintProof { .. } => return Err(crate::ColorFeatureError::ProofInactive.proof_message(self.localization()).into()),
-            UiAction::Color { action: ColorAction::EditorMemory { memory } } => {
-                self.state.colors.apply(ColorAction::EditorMemory { memory: memory.clone() })
-                    .and_then(|()| self.selection_masks.colors.apply(ColorAction::EditorMemory { memory }))
+            UiAction::Color { action: action @ ColorAction::EditorMemory { .. } } => {
+                self.state.colors.apply(action.clone())
+                    .and_then(|()| self.selection_masks.colors.apply(action))
                     .map_err(|reason| reason.message(self.localization()))?;
                 self.refresh_tools();
                 (BRUSH, false)
