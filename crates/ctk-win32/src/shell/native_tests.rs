@@ -462,6 +462,38 @@ fn pen_hover_from_the_resize_edge_into_the_client_applies_the_requested_cursor()
 }
 
 #[test]
+fn a_pen_leaving_range_leaves_the_mouse_there_without_showing_it_until_it_moves() {
+    let window = NativeWindow::new("ctk.test.pen-mouse-position");
+    let [start, pen] = [[80., 90.], [420., 300.]].map(|point| window.screen_point(point));
+    let mouse = || { let mut at = POINT::default(); unsafe { GetCursorPos(&mut at) }.unwrap(); at };
+    let leave = |flags, buttons| window.on_shell(move |cell, _| {
+        let mut state = cell.borrow_mut();
+        state.mouse_buttons_down = buttons;
+        state.contact_cursor_input(WM_POINTERLEAVE, Some(ctk::CursorDevice::Pen(7)));
+        state.leave_mouse_at_pen(&POINTER_INFO { pointerType: PT_PEN, ptPixelLocation: pen, pointerFlags: flags, ..Default::default() });
+        state.mouse_buttons_down = 0;
+    });
+    unsafe { SetCursorPos(start.x, start.y) }.unwrap();
+    leave(POINTER_FLAG_INRANGE, 0);
+    assert_eq!(mouse(), start, "a pen crossing the window edge keeps the mouse");
+    leave(POINTER_FLAGS(0), 1);
+    assert_eq!(mouse(), start, "a mouse drag keeps the mouse");
+    leave(POINTER_FLAGS(0), 0);
+    assert_eq!(mouse(), pen);
+    let client = window.client_rect();
+    let shown = |at: POINT| {
+        let [x, y] = [at.x - client.left, at.y - client.top].map(|v| v as isize);
+        window.message(WM_MOUSEMOVE, 0, x | (y << 16));
+        let (device, shown) = mpsc::channel();
+        window.on_shell(move |cell, _| device.send(cell.borrow().cursor_device).unwrap());
+        shown.recv().unwrap()
+    };
+    for late in [start, pen] { assert_eq!(shown(late), ctk::CursorDevice::Pen(7), "a late mouse message keeps the pen's cursor"); }
+    unsafe { SetCursorPos(pen.x + 1, pen.y) }.unwrap();
+    assert_eq!(shown(POINT { x: pen.x + 1, ..pen }), ctk::CursorDevice::Pointer);
+}
+
+#[test]
 fn the_default_window_fits_and_restore_moves_a_stale_normal_rect_onto_the_work_area() {
     let window = NativeWindow::with_size("ctk.test.restore-stale-normal", [4000, 3000]);
     let hwnd = window.hwnd();

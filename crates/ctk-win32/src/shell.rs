@@ -53,13 +53,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Input::Pointer::{
     GetPointerDevice, GetPointerFrameTouchInfo, GetPointerInfo, GetPointerPenInfoHistory, GetPointerType,
-    POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+    POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
     POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
     DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GWL_STYLE,
-    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT, HTMAXBUTTON,
+    GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT, HTMAXBUTTON,
     HTTOP, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowArranged, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
@@ -68,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CXSIZEFRAME, SM_CYDOUBLECLK, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SendMessageW,
-    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
+    SetCursor, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
     WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT,
     WM_KEYDOWN, WM_NCRBUTTONUP, EnableMenuItem, GetSystemMenu, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, SC_CLOSE, SC_MAXIMIZE,
@@ -851,6 +851,7 @@ struct ShellState {
     tracking_maximize_leave: bool,
     pointer_in_client: bool,
     mouse_buttons_down: u8,
+    mouse_left_at: Option<POINT>,
     configure_serial: u32,
     cursors: Win32CursorCache,
     desired_cursor: ctk::CursorDecision,
@@ -1576,7 +1577,14 @@ impl ShellState {
         }
         if msg == WM_POINTERLEAVE {
             self.pen_keys.remove(&pointer_id);
+            self.leave_mouse_at_pen(&base);
         }
+    }
+
+    fn leave_mouse_at_pen(&mut self, pen: &POINTER_INFO) {
+        if self.mouse_buttons_down > 0 || (pen.pointerFlags & POINTER_FLAG_INRANGE).0 != 0 { return; }
+        let at = pen.ptPixelLocation;
+        self.mouse_left_at = unsafe { SetCursorPos(at.x, at.y) }.is_ok().then_some(at);
     }
 
     fn handle_touch_pointer(&mut self, msg: u32, pointer_id: u32) {
@@ -1633,6 +1641,11 @@ impl ShellState {
     }
 
     fn handle_mouse_move(&mut self, lparam: LPARAM, nonclient: bool) {
+        if let Some(left_at) = self.mouse_left_at {
+            let mut mouse = POINT::default();
+            if unsafe { GetCursorPos(&mut mouse) }.is_ok() && mouse == left_at { return; }
+            self.mouse_left_at = None;
+        }
         let tracking = if nonclient { &mut self.tracking_maximize_leave } else { &mut self.tracking_mouse_leave };
         if !*tracking {
             let mut tme = TRACKMOUSEEVENT {
@@ -1670,6 +1683,7 @@ impl ShellState {
         let now = qpc_now_ns();
         let scale = self.scale.max(0.5) as f32;
         let modifiers = self.refresh_modifiers();
+        self.mouse_left_at = None;
         let mut press_grant = None;
         if pressed {
             if self.mouse_buttons_down == 0 {
@@ -2370,6 +2384,7 @@ fn spawn_win32_shell_thread(
                     tracking_maximize_leave: false,
                     pointer_in_client: false,
                     mouse_buttons_down: 0,
+                    mouse_left_at: None,
                     configure_serial: 0,
                     cursors,
                     desired_cursor: ctk::CursorDecision::uniform(CursorIcon::Default),
