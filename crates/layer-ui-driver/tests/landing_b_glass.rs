@@ -117,6 +117,7 @@ fn mask_to_region(m: &ctk_render::BackdropMask) -> BackdropRegion {
             radii,
             if circle { BackdropRegion::CIRCULAR } else { BackdropRegion::SQUIRCLE },
         ),
+        BackdropMaskShape::Superellipse { bounds } => BackdropRegion::superellipse(bounds),
         BackdropMaskShape::Triangle { points, exterior } => BackdropRegion::triangle(points, exterior),
         BackdropMaskShape::Arc { center, radius, band, start, sweep, round_caps } => {
             BackdropRegion::arc(center, radius, band, start, sweep).with_round_caps(round_caps)

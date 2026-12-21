@@ -94,6 +94,7 @@ pub struct GlassRailSpec {
     pub rect: Rect,
     pub center_x: f32,
     pub travel_y: [f32; 2],
+    pub thumb_half_extents: [f32; 2],
     pub scale: f32,
     pub tapered: bool,
     pub thumb_transform: TransformId,
@@ -1244,6 +1245,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             rect: s.rect,
             center_x: s.center_x,
             travel_y: s.travel_y,
+            thumb_half_extents: s.thumb_half_extents,
             scale: s.scale,
             tapered: s.tapered,
             thumb_transform: s.thumb_transform,
@@ -1372,6 +1374,7 @@ impl<T, O> Element<'_, '_, T, O> {
         self
     }
     pub fn pill(self) -> Self { self.circle() }
+    pub fn superellipse(mut self) -> Self { self.shape = ShapeKind::Superellipse; self }
     pub fn radii(mut self, radii: Radii) -> Self { self.radii = radii; self }
     pub fn radius(mut self, radius: f32) -> Self { self.radii = Radii::uniform(radius); self }
     pub fn fill(mut self, color: Color) -> Self { self.fill = Some(color); self }
@@ -1614,6 +1617,7 @@ mod tests {
                     rect: Rect::new(-20.0, 200.0, 40.0, 192.0),
                     center_x: 0.0,
                     travel_y: [206.667, 385.333],
+                    thumb_half_extents: [14.0, 6.0],
                     scale: 40.0 / 36.0,
                     tapered: true,
                     thumb_transform: thumb,

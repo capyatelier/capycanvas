@@ -356,6 +356,14 @@ struct PendingCustomBake {
     bake_index: u32,
 }
 
+fn shape_param(shape: ShapeKind) -> f32 {
+    match shape {
+        ShapeKind::Squircle => 0.0,
+        ShapeKind::Circle => 1.0,
+        ShapeKind::Superellipse => 2.0,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ShadowPatchKey {
     patch_w_q: u32,
@@ -365,7 +373,7 @@ struct ShadowPatchKey {
     off_y_q: i32,
     blur_q: u32,
     spread_px: u32,
-    is_circle: bool,
+    shape: ShapeKind,
 }
 
 #[derive(Clone, Copy)]
@@ -504,7 +512,7 @@ pub(crate) fn resolve_scene_clips(
                 };
                 let r = radii.scale(scale).clamped(cr.width, cr.height).0;
                 let is_int = is_int_rect(cr);
-                let safe_inner = hollow_interior_rect(cr, r, 0.0, false, 1.0, 1.0);
+                let safe_inner = hollow_interior_rect(cr, r, 0.0, ShapeKind::Squircle, 1.0, 1.0);
                 CachedClip { rect: cr, radii: r, is_int, safe_inner }
             });
         out.push(entry);
@@ -571,9 +579,9 @@ pub fn rail_overlay_fallback_primitives(
     has_punch: bool,
     opacity: f32,
     center_x_px: f32,
-    ty0_px: f32,
-    ty1_px: f32,
+    travel_y_px: [f32; 2],
     thumb_y_px: f32,
+    thumb_half_extents: [f32; 2],
     sc_px: f32,
 ) -> Option<(Rect, Rect)> {
     if !has_punch || opacity <= 0.0 || sc_px <= 0.0 {
@@ -582,15 +590,17 @@ pub fn rail_overlay_fallback_primitives(
     let half_track = 8.0 * sc_px;
     let track = Rect::from_min_max(
         center_x_px - half_track,
-        ty0_px - 1.0 * sc_px,
+        travel_y_px[0] - 1.0 * sc_px,
         center_x_px + half_track,
-        ty1_px + 3.0 * sc_px,
+        travel_y_px[1] + 3.0 * sc_px,
     );
+    let hx = thumb_half_extents[0].max(0.0) * sc_px;
+    let hy = thumb_half_extents[1].max(0.0) * sc_px;
     let thumb = Rect::new(
-        center_x_px - 14.0 * sc_px,
-        thumb_y_px - 6.0 * sc_px,
-        28.0 * sc_px,
-        12.0 * sc_px,
+        center_x_px - hx,
+        thumb_y_px - hy,
+        hx * 2.0,
+        hy * 2.0,
     );
     Some((track, thumb))
 }
@@ -1000,14 +1010,14 @@ impl UiRenderer {
     #[allow(clippy::too_many_arguments)]
     fn emit_signed_concave(
         &mut self, device: &wgpu::Device, cmd_idx: usize, clip: Option<ctk_scene::ClipId>, px_bounds: Rect,
-        outer_rect: Rect, r_px: [f32; 4], bw: f32, is_circle: bool, fill: [f32; 4], border_color: [f32; 4],
+        outer_rect: Rect, r_px: [f32; 4], bw: f32, shape: ShapeKind, fill: [f32; 4], border_color: [f32; 4],
         target_extent: [u32; 2], damage_cull: Option<PixelRect>, blend: QuadBlend,
     ) {
         let Some((clip_rect, clip_radii, px_rect)) = self.prepare_item_clip(cmd_idx, clip, px_bounds, outer_rect, target_extent, damage_cull) else { return };
         let (lazy, pipe) = if blend.punches() { (LazyKind::ConcaveReplace, PipelineKind::ConcaveReplace) } else { (LazyKind::Concave, PipelineKind::Concave) };
         let _ = self.pipelines.ensure_lazy(device, lazy);
         let start = self.concaves.push_one(ConcaveInstance {
-            bounds: px_bounds.to_array(), radii: r_px, fill, border_color: blend.border(border_color), clip_rect, clip_radii, params: [bw, f32::from(is_circle), 1.0, 0.0],
+            bounds: px_bounds.to_array(), radii: r_px, fill, border_color: blend.border(border_color), clip_rect, clip_radii, params: [bw, shape_param(shape), 1.0, 0.0],
         });
         self.push_batch(pipe, 0, start, 1, px_rect);
     }
@@ -1101,7 +1111,7 @@ impl UiRenderer {
         blend: QuadBlend,
         overlap: Option<[f32; 4]>,
     ) {
-        let is_circle = shape == ShapeKind::Circle;
+        let shape_code = shape_param(shape);
         let clamped_r = Radii(r_px).clamped(px_bounds.width, px_bounds.height).0;
         let max_r = clamped_r[0]
             .max(clamped_r[1])
@@ -1128,7 +1138,8 @@ impl UiRenderer {
 
         let replace = blend.punches();
         let border_rgba = blend.border(border_rgba);
-        if !has_border
+        if shape != ShapeKind::Superellipse
+            && !has_border
             && max_r <= 0.0
             && is_int_rect(px_bounds)
             && !matches!(resolved_clip, ResolvedClip::Rounded(_, _, _))
@@ -1184,7 +1195,7 @@ impl UiRenderer {
                     px_bounds,
                     clamped_r,
                     if has_border { bw_px } else { 0.0 },
-                    is_circle,
+                    shape,
                     12.0,
                     512.0,
                 )
@@ -1208,7 +1219,7 @@ impl UiRenderer {
                 clip_radii,
                 params: [
                     bw_px,
-                    if is_circle { 1.0 } else { 0.0 },
+                    shape_code,
                     1.0,
                     0.0,
                 ],
@@ -1229,7 +1240,7 @@ impl UiRenderer {
                 clip_radii,
                 params: [
                     bw_px,
-                    if is_circle { 1.0 } else { 0.0 },
+                    shape_code,
                     0.0,
                     0.0,
                 ],
@@ -1249,7 +1260,7 @@ impl UiRenderer {
         off_px: [f32; 2],
         blur_px: f32,
         spread: f32,
-        is_circle: bool,
+        shape: ShapeKind,
         color_rgba: [f32; 4],
         resolved_clip: ResolvedClip,
         target_extent: [u32; 2],
@@ -1265,7 +1276,8 @@ impl UiRenderer {
         }
         let w = px_bounds.width;
         let h = px_bounds.height;
-        if is_circle && (w > 128.0 || h > 128.0) {
+        let non_slice = shape != ShapeKind::Squircle;
+        if non_slice && (w > 128.0 || h > 128.0) {
             return false;
         }
         let r = Radii(r_px).clamped(w, h).0;
@@ -1273,8 +1285,8 @@ impl UiRenderer {
         let cap_r = (r[1].max(r[2]) + (-off_px[0]).max(0.0) + 1.0).ceil();
         let cap_t = (r[0].max(r[1]) + off_px[1].max(0.0) + 1.0).ceil();
         let cap_b = (r[2].max(r[3]) + (-off_px[1]).max(0.0) + 1.0).ceil();
-        let slice_x = !is_circle && (w - cap_l - cap_r) >= 2.0;
-        let slice_y = !is_circle && (h - cap_t - cap_b) >= 2.0;
+        let slice_x = !non_slice && (w - cap_l - cap_r) >= 2.0;
+        let slice_y = !non_slice && (h - cap_t - cap_b) >= 2.0;
         let patch_w = if slice_x { cap_l + 2.0 + cap_r } else { w };
         let patch_h = if slice_y { cap_t + 2.0 + cap_b } else { h };
         let pad_l = (spread - off_px[0]).max(0.0).ceil();
@@ -1300,7 +1312,7 @@ impl UiRenderer {
             off_y_q: (off_px[1] * 16.0).round() as i32,
             blur_q: (blur_px * 16.0).round() as u32,
             spread_px: spread.ceil() as u32,
-            is_circle,
+            shape,
         };
 
         let frame = self.layer_cache.frame();
@@ -1344,7 +1356,7 @@ impl UiRenderer {
                     off_px[0],
                     off_px[1],
                     blur_px,
-                    if is_circle { 1.0 } else { 0.0 },
+                    shape_param(shape),
                 ],
                 hole_rect: [0.0; 4],
                 outer_rect: [px0, py0, px0 + tex_w as f32, py0 + tex_h as f32],
@@ -1504,7 +1516,7 @@ impl UiRenderer {
                 }
             }
             (false, false) => {
-                if let Some(hole) = hollow_interior_rect(px_bounds, r, 0.0, is_circle, 8.0, 128.0) {
+                if let Some(hole) = hollow_interior_rect(px_bounds, r, 0.0, shape, 8.0, 128.0) {
                     let hx0 = hole[0].clamp(sx0, sx3);
                     let hy0 = hole[1].clamp(sy0, sy3);
                     let hx1 = hole[2].clamp(sx0, sx3);
@@ -2041,7 +2053,7 @@ impl UiRenderer {
             let r_px = radii.scale(r_scale).clamped(px_bounds.width, px_bounds.height).0;
             let bw_px = scaled_thickness(&tx.transforms, *transform, *border_width, scale);
             let max_r = r_px[0].max(r_px[1]).max(r_px[2]).max(r_px[3]);
-            let base = if max_r <= 0.0 && bw_px <= 0.0 && is_int_rect(px_bounds) {
+            let base = if *shape != ShapeKind::Superellipse && max_r <= 0.0 && bw_px <= 0.0 && is_int_rect(px_bounds) {
                 Some([
                     px_bounds.x.round(),
                     px_bounds.y.round(),
@@ -2053,7 +2065,7 @@ impl UiRenderer {
                     px_bounds,
                     r_px,
                     bw_px,
-                    *shape == ShapeKind::Circle,
+                    *shape,
                     16.0,
                     512.0,
                 )
@@ -2155,7 +2167,7 @@ impl UiRenderer {
                         self.quads.push(QuadInstance {
                             bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: [0., 0., 0., punch_strength],
                             border_color: [0., 0., 0., quad_fill[3]],
-                            clip_rect, clip_radii, params: [0., f32::from(outline.shape == ShapeKind::Circle), 0., 1.],
+                            clip_rect, clip_radii, params: [0., shape_param(outline.shape), 0., 1.],
                             draw_rect: shape_tail, ..Default::default()
                         });
                         self.push_batch(PipelineKind::QuadSdfReplace, 0, start, 1, px);
@@ -2168,7 +2180,7 @@ impl UiRenderer {
                         self.quads.push(QuadInstance {
                             bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: fill_rgba,
                             border_color: border_rgba,
-                            clip_rect, clip_radii, params: [bw_px, f32::from(outline.shape == ShapeKind::Circle), 0., 1.+f32::from(padding_box)],
+                            clip_rect, clip_radii, params: [bw_px, shape_param(outline.shape), 0., 1.+f32::from(padding_box)],
                             draw_rect: shape_tail, ..Default::default()
                         });
                         self.push_batch(PipelineKind::QuadSdf, 0, start, 1, px);
@@ -2263,7 +2275,6 @@ impl UiRenderer {
                         continue;
                     }
                     let r_px = radii.scale(r_scale).0;
-                    let is_circle = *shape == ShapeKind::Circle;
                     let color_rgba = [color[0], color[1], color[2], eff_alpha];
                     if wscale == [1.0, 1.0]
                         && spread_px == 0.0
@@ -2274,7 +2285,7 @@ impl UiRenderer {
                             off_px,
                             blur_px,
                             blur_reach,
-                            is_circle,
+                            *shape,
                             color_rgba,
                             resolved_clip,
                             target_extent,
@@ -2288,16 +2299,16 @@ impl UiRenderer {
                         ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r),
                         _ => ([0.0, 0.0, -1.0, -1.0], [0.0; 4]),
                     };
-                    let (cutout_rect, cutout_radii, cutout_is_circle) = match cutout {
+                    let (cutout_rect, cutout_radii, cutout_shape) = match cutout {
                         Some(c) => {
                             let cw = surface_pixels(&tx.transforms, *transform, c.rect, scale);
                             let cr = c.radii.scale(r_scale).0;
-                            (cw.to_array(), cr, c.shape == ShapeKind::Circle)
+                            (cw.to_array(), cr, c.shape)
                         }
-                        None => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], false),
+                        None => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], ShapeKind::Squircle),
                     };
                     let hole_rect =
-                        hollow_interior_rect(px_bounds, r_px, 0.0, is_circle, 4.0, 64.0)
+                        hollow_interior_rect(px_bounds, r_px, 0.0, *shape, 4.0, 64.0)
                             .unwrap_or([0.0; 4]);
                     let start = self.shadows.len() as u32;
                     self.shadows.push(ShadowInstance {
@@ -2310,7 +2321,7 @@ impl UiRenderer {
                             off_px[0],
                             off_px[1],
                             blur_px,
-                            if is_circle { 1.0 } else { 0.0 },
+                            shape_param(*shape),
                         ],
                         hole_rect,
                         outer_rect: [
@@ -2323,7 +2334,7 @@ impl UiRenderer {
                         cutout_radii,
                         extra: [
                             spread_px,
-                            if cutout_is_circle { 1.0 } else { 0.0 },
+                            shape_param(cutout_shape),
                             0.0,
                             0.0,
                         ],
@@ -2356,14 +2367,13 @@ impl UiRenderer {
                     if matches!(resolved_clip, ResolvedClip::Culled) { continue; }
                     let r_px = radii.scale(avg_world_scale(&tx.transforms, *transform, scale)).0;
                     let bw_px = scaled_thickness(&tx.transforms, *transform, *border_width, scale);
-                    let is_circle = *shape == ShapeKind::Circle;
                     let has_neg = radii.has_negative();
                     let punch_overlap = main_pass.then(|| self.punch_overlap(cmd_idx)).flatten();
                     let (punch_strength, tint) = if contrast.is_some() { (opacity * tint[3], [0.0; 4]) } else { (opacity, *tint) };
                     if let Some(overlap) = punch_overlap.filter(|_| punch_strength > 0.0 && !px_bounds.is_empty()) {
                         if has_neg {
                             self.emit_signed_concave(device, cmd_idx, *clip, px_bounds, px_bounds.expand(1.5),
-                                r_px, 0.0, is_circle, [0.0, 0.0, 0.0, punch_strength], [0.0; 4], target_extent, damage_cull, QuadBlend::Punch { tint: tint[3] });
+                                r_px, 0.0, *shape, [0.0, 0.0, 0.0, punch_strength], [0.0; 4], target_extent, damage_cull, QuadBlend::Punch { tint: tint[3] });
                         } else {
                             let ov = overlap.expand(1.5);
                             let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace);
@@ -2380,7 +2390,7 @@ impl UiRenderer {
                     if has_neg {
                         if !px_bounds.is_empty() {
                             self.emit_signed_concave(device, cmd_idx, *clip, px_bounds, px_bounds.expand(1.5),
-                                r_px, bw_px.max(0.0), is_circle, fill_rgba, border_rgba, target_extent, damage_cull, QuadBlend::Normal);
+                                r_px, bw_px.max(0.0), *shape, fill_rgba, border_rgba, target_extent, damage_cull, QuadBlend::Normal);
                         }
                     } else {
                         self.emit_quad_cmd(cmd_idx, px_bounds, r_px, bw_px, *shape, fill_rgba, border_rgba,
@@ -2432,7 +2442,7 @@ impl UiRenderer {
                         clip_radii,
                         border_color: scale_alpha(fill.border_color, opacity),
                         fill_params,
-                        params: [kind, stop_count, scaled_thickness(&tx.transforms, fill.transform, fill.border_width, scale), f32::from(fill.shape == ShapeKind::Circle)],
+                        params: [kind, stop_count, scaled_thickness(&tx.transforms, fill.transform, fill.border_width, scale), shape_param(fill.shape)],
                         stop_offsets_0,
                         stop_offsets_1,
                         stop_colors,
@@ -2462,7 +2472,7 @@ impl UiRenderer {
                         color: color_rgba,
                         clip_rect,
                         clip_radii,
-                        params: [d_lo, d_hi, f32::from(*shape == ShapeKind::Circle), 0.0],
+                        params: [d_lo, d_hi, shape_param(*shape), 0.0],
                     });
                     self.push_batch(PipelineKind::Stroke, 0, start, 1, px_rect);
                 }
@@ -2569,7 +2579,7 @@ impl UiRenderer {
                     self.push_batch(PipelineKind::Stroke, 0, start, 1, px_rect);
                 }
 
-                DrawCmd::GlassRail { center_x, travel_y, scale: rail_scale, tapered, thumb_transform, transform, clip, effect, .. } => {
+                DrawCmd::GlassRail { center_x, travel_y, thumb_half_extents, scale: rail_scale, tapered, thumb_transform, transform, clip, effect, .. } => {
                     let opacity = tx.effects.effective_opacity(*effect);
                     let punch_overlap = main_pass.then(|| self.punch_overlap(cmd_idx)).flatten();
                     let (off, wscale) = (device_offset(&tx.transforms, *transform, scale), tx.transforms.world_scale(*transform));
@@ -2584,9 +2594,9 @@ impl UiRenderer {
                         punch_overlap.is_some(),
                         opacity,
                         cx_px,
-                        ty0_px,
-                        ty1_px,
+                        [ty0_px, ty1_px],
                         thumb_y_px,
+                        *thumb_half_extents,
                         sc_px,
                     ) {
                         let track_fill = [0.52, 0.54, 0.58, 0.34 * opacity];
@@ -2614,9 +2624,9 @@ impl UiRenderer {
                             self.emit_quad_cmd(
                                 cmd_idx,
                                 thumb_rect,
-                                [6.0 * sc_px; 4],
+                                [0.0; 4],
                                 scale,
-                                ShapeKind::Squircle,
+                                ShapeKind::Superellipse,
                                 thumb_fill,
                                 border,
                                 thumb_clip,
@@ -2649,7 +2659,7 @@ impl UiRenderer {
                         border_color: border_rgba,
                         clip_rect,
                         clip_radii,
-                        params: [bw_px, f32::from(*shape == ShapeKind::Circle), 0.0, 0.0],
+                        params: [bw_px, shape_param(*shape), 0.0, 0.0],
                     });
                     self.push_batch(PipelineKind::Concave, 0, start, 1, px_rect);
                 }
@@ -3514,10 +3524,14 @@ fn hollow_interior_rect(
     px_bounds: Rect,
     radii: [f32; 4],
     border_px: f32,
-    is_circle: bool,
+    shape: ShapeKind,
     min_dim: f32,
     min_area: f32,
 ) -> Option<[f32; 4]> {
+    if shape == ShapeKind::Superellipse {
+        return None;
+    }
+    let is_circle = shape == ShapeKind::Circle;
     let r = Radii(radii).clamped(px_bounds.width, px_bounds.height).0;
     let max_r = r[0].max(r[1]).max(r[2]).max(r[3]);
     let edge_pad = if border_px > 0.0 {

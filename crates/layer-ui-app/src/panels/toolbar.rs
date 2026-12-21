@@ -1665,12 +1665,13 @@ mod tests {
 
     #[test]
     fn mounted_brush_sliders_show_frosted_knobs_across_sketch_paint_and_phone() {
-        use ctk_scene::{DrawCmd, GlassMode};
+        use ctk_scene::{DrawCmd, GlassMode, ShapeKind};
         use layer_ui::{PreferenceAction, PreferenceId, PreferenceValue, Theme, Transparency, WorkspacePreset};
 
         for (label, preset, vp) in [
             ("sketch", WorkspacePreset::Painter, [1440u32, 900]),
             ("paint", WorkspacePreset::Illustrator, [1440u32, 900]),
+            ("tablet", WorkspacePreset::Painter, [1024u32, 768]),
             ("phone", WorkspacePreset::Painter, [390u32, 844]),
         ] {
             let vpf = [vp[0] as f32, vp[1] as f32];
@@ -1692,12 +1693,18 @@ mod tests {
                         }
                     }).collect();
                     let glass_thumbs = scene.display_list.commands.iter().filter(|cmd| match cmd {
-                        DrawCmd::GlassPanel { mode: GlassMode::CanvasBlur, contrast: None, transform, rect, .. } => {
+                        DrawCmd::GlassPanel { mode: GlassMode::CanvasBlur, contrast: None, transform, rect, shape: ShapeKind::Superellipse, .. } => {
                             if thumb_txs.is_empty() {
                                 rect.width.min(rect.height) <= 16.0 && rect.width.max(rect.height) <= 32.0
                             } else {
                                 thumb_txs.contains(transform)
                             }
+                        }
+                        _ => false,
+                    }).count();
+                    let superellipse_shadows = scene.display_list.commands.iter().filter(|cmd| match cmd {
+                        DrawCmd::ShadowSdf { shape: ShapeKind::Superellipse, transform, .. } => {
+                            thumb_txs.contains(transform)
                         }
                         _ => false,
                     }).count();
@@ -1741,7 +1748,7 @@ mod tests {
                                 "phone dark={dark} Transparency::Off must draw solid fallback tracks, found {solid_tracks}"
                             );
                             let solid_thumbs = scene.display_list.commands.iter().filter(|cmd| match cmd {
-                                DrawCmd::QuadSdf { rect, fill, transform, .. } => {
+                                DrawCmd::QuadSdf { rect, shape: ShapeKind::Superellipse, fill, transform, .. } => {
                                     *transform != ctk_scene::TransformId::ROOT
                                         && fill[3] > 0.0
                                         && rect.width.min(rect.height) <= 16.0
@@ -1751,17 +1758,105 @@ mod tests {
                             }).count();
                             assert!(
                                 solid_thumbs >= 2,
-                                "phone dark={dark} Transparency::Off must draw solid fallback thumbs, found {solid_thumbs}"
+                                "phone dark={dark} Transparency::Off must draw superellipse solid fallback thumbs, found {solid_thumbs}"
                             );
                         }
                     } else if expect_frost {
-                        assert!(glass_thumbs >= 2, "{label} dark={dark} must frost both brush size & strength knobs, found {glass_thumbs}");
+                        assert!(glass_thumbs >= 2, "{label} dark={dark} must frost both brush size & strength superellipse knobs, found {glass_thumbs}");
+                        assert!(superellipse_shadows >= 2, "{label} dark={dark} Medium must emit soft superellipse shadows for brush knobs, found {superellipse_shadows}");
                     } else {
                         assert_eq!(glass_thumbs, 0, "{label} dark={dark} Transparency::Off must keep knobs opaque");
+                        assert!(superellipse_shadows >= 2, "{label} dark={dark} Off must emit soft superellipse shadows for brush knobs, found {superellipse_shadows}");
+                        let opaque_thumbs = scene.display_list.commands.iter().filter(|cmd| match cmd {
+                            DrawCmd::QuadSdf { shape: ShapeKind::Superellipse, fill, border_color, transform, .. } => {
+                                thumb_txs.contains(transform)
+                                    && fill[3] > 0.0
+                                    && border_color[3] < 0.3
+                            }
+                            _ => false,
+                        }).count();
+                        assert!(opaque_thumbs >= 2, "{label} dark={dark} Off must draw soft-edged superellipse thumbs, found {opaque_thumbs}");
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn phone_solid_thumb_matches_live_glass_superellipse_at_landscape_sample_point() {
+        use ctk_scene::{DrawCmd, Radii, ShapeKind};
+        use layer_ui::{BRUSH_THUMB_SHAPE, PreferenceAction, PreferenceId, PreferenceValue, Theme, WorkspacePreset};
+
+        let vpf = [844.0f32, 390.0];
+        let scale = 2.0f32;
+        let sample_px = [1605.0f32, 282.0];
+        let sample_dp = [sample_px[0] / scale, sample_px[1] / scale];
+
+        let build = |choice: u32| {
+            let mut s = crate::tests::test_session_with_preset(Platform::Gtk, [1688, 780], WorkspacePreset::Painter);
+            let mut ws = s.state().workspace.clone();
+            ws.layout.phone_grid = Some(WorkspacePreset::Painter.phone_grid_from(1));
+            let _ = s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
+            s.dispatch(UiAction::SetBrushSize { value: 14.0 }).unwrap();
+            s.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+            s.dispatch(UiAction::Preferences {
+                action: PreferenceAction::Edit { id: PreferenceId::Transparency, value: PreferenceValue::Choice(choice) },
+            }).unwrap();
+            let snap = crate::tests::apply_host_measurements(&mut s, vpf, scale, 1);
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_reduced_motion(true);
+            host.set_window_chrome(ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default()));
+            host.update_snapshot(snap, 0);
+            for step in 1..=6u64 {
+                let built = host.build_scene(vpf, scale, Some(false), step * 1_000_000);
+                if built.actions.is_empty() {
+                    return built.scene;
+                }
+                for action in built.actions {
+                    s.dispatch(action).unwrap();
+                }
+                host.update_snapshot(Arc::new(crate::tests::snapshot_of(&mut s)), step * 1_000_000);
+            }
+            host.build_scene(vpf, scale, Some(false), 7_000_000).scene
+        };
+
+        let glass_scene = build(2);
+        let (glass_cx, glass_thumb_y, glass_sc) = glass_scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            DrawCmd::GlassRail { center_x, travel_y, scale: rail_sc, tapered: true, transform, thumb_transform, .. } => {
+                let off = glass_scene.transforms.world_offset(transform);
+                let thumb_off = glass_scene.transforms.world_offset(thumb_transform);
+                Some((center_x + off[0], travel_y[1] + thumb_off[1], rail_sc))
+            }
+            _ => None,
+        }).expect("live phone Size glass rail");
+        let [hx, hy] = BRUSH_THUMB_SHAPE.half_extents().map(|v| v * glass_sc);
+        let glass_e4 = ((sample_dp[0] - glass_cx).abs() / hx).powf(BRUSH_THUMB_SHAPE.exponent)
+            + ((sample_dp[1] - glass_thumb_y).abs() / hy).powf(BRUSH_THUMB_SHAPE.exponent);
+        let glass_inside = glass_e4 <= 1.0;
+
+        let off_scene = build(0);
+        let (solid_world, solid_shape, solid_radii) = off_scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            DrawCmd::QuadSdf { rect, radii, shape: shape @ ShapeKind::Superellipse, fill, transform, .. }
+                if transform != ctk_scene::TransformId::ROOT
+                    && fill[3] > 0.0
+                    && rect.width.min(rect.height) <= 16.0
+                    && rect.width.max(rect.height) <= 32.0 =>
+            {
+                let world = off_scene.transforms.transform_rect(transform, rect);
+                ((world.x + world.width * 0.5 - glass_cx).abs() < 1.0
+                    && (world.y + world.height * 0.5 - glass_thumb_y).abs() < 1.0)
+                    .then_some((world, shape, radii))
+            }
+            _ => None,
+        }).expect("phone Transparency::Off Size superellipse thumb");
+
+        let solid_inside = ctk_scene::rect_contains_shape(solid_world, solid_shape, solid_radii, sample_dp);
+        assert_eq!(solid_inside, glass_inside, "solid phone thumb matches live glass superellipse at {sample_px:?} px");
+        assert!(!solid_inside, "sample {sample_px:?} px lies outside the 4th-power superellipse (e^4={glass_e4:.3})");
+        assert!(
+            ctk_scene::rect_contains_shape(solid_world, ShapeKind::Squircle, Radii::uniform(layer_ui_kit::CAPY_METRICS.brush_thumb_radius * glass_sc), sample_dp),
+            "corner-only squircle would falsely include {sample_px:?} px (solid_world={solid_world:?}, sample_dp={sample_dp:?}, e4={glass_e4:.3})",
+        );
     }
 
     #[test]

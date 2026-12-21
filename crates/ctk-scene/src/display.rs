@@ -50,6 +50,7 @@ pub enum ShapeKind {
     #[default]
     Squircle,
     Circle,
+    Superellipse,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -641,6 +642,7 @@ pub enum DrawCmd {
         rect: Rect,
         center_x: f32,
         travel_y: [f32; 2],
+        thumb_half_extents: [f32; 2],
         scale: f32,
         tapered: bool,
         thumb_transform: TransformId,
@@ -787,10 +789,10 @@ impl DrawCmd {
                 let outer = stroke_expand(*thickness, radius.max(0.0), *align);
                 Rect::new(center[0] - outer, center[1] - outer, outer * 2.0, outer * 2.0)
             }
-            Self::GlassRail { rect, center_x, travel_y, scale, .. } => {
+            Self::GlassRail { rect, center_x, travel_y, thumb_half_extents, scale, .. } => {
                 let sc = scale.max(0.0);
-                let half_w = 14.0 * sc;
-                let cap_y = 6.0 * sc;
+                let half_w = thumb_half_extents[0].max(0.0) * sc;
+                let cap_y = thumb_half_extents[1].max(0.0) * sc;
                 let glass = Rect::from_min_max(
                     *center_x - half_w,
                     travel_y[0].min(travel_y[1]) - cap_y,
@@ -935,6 +937,18 @@ pub fn rect_contains_shape(rect: Rect, shape: ShapeKind, radii: Radii, point: [f
             let dx = (point[0] - (rect.x + rx)) / rx;
             let dy = (point[1] - (rect.y + ry)) / ry;
             dx * dx + dy * dy <= 1.0
+        }
+        ShapeKind::Superellipse => {
+            let rx = rect.width * 0.5;
+            let ry = rect.height * 0.5;
+            if rx <= 0.0 || ry <= 0.0 {
+                return false;
+            }
+            let dx = (point[0] - (rect.x + rx)) / rx;
+            let dy = (point[1] - (rect.y + ry)) / ry;
+            let dx2 = dx * dx;
+            let dy2 = dy * dy;
+            dx2 * dx2 + dy2 * dy2 <= 1.0
         }
         ShapeKind::Squircle => {
             let [tl, tr, br, bl] = radii.clamped(rect.width, rect.height).0;
@@ -1226,6 +1240,13 @@ impl PopupOutline {
         let span = match self.shape {
             ShapeKind::Circle => (1. - t*t).sqrt(),
             ShapeKind::Squircle => (1. - t.powi(4)).sqrt().sqrt(),
+            ShapeKind::Superellipse => {
+                let ry = self.rect.height * 0.5;
+                let rx = self.rect.width * 0.5;
+                if ry <= 0. || rx <= 0. { return 0.; }
+                let u = ((y - (self.rect.y + ry)).abs() / ry).clamp(0., 1.);
+                return rx * (1. - (1. - u.powi(4)).sqrt().sqrt());
+            }
         };
         r * (1. - span)
     }

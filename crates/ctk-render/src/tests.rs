@@ -4827,6 +4827,7 @@ fn classify_glass_resolves_glass_rail_transforms_opacity_and_skips_chrome_covera
         rect: Rect::new(-20.0, 200.0, 40.0, 192.0),
         center_x: 0.0,
         travel_y: [ty0, ty1],
+        thumb_half_extents: [14.0, 6.0],
         scale: sc,
         tapered: true,
         thumb_transform: thumb,
@@ -4878,6 +4879,7 @@ fn classify_glass_clamps_docked_left_and_right_rails_to_viewport() {
         rect: Rect::new(-20.0, 200.0, 40.0, 192.0),
         center_x: 0.0,
         travel_y: [206.0, 386.0],
+        thumb_half_extents: [14.0, 6.0],
         scale: sc,
         tapered: true,
         thumb_transform: TransformId::ROOT,
@@ -4889,6 +4891,7 @@ fn classify_glass_clamps_docked_left_and_right_rails_to_viewport() {
         rect: Rect::new(370.0, 404.0, 40.0, 192.0),
         center_x: 390.0,
         travel_y: [410.0, 590.0],
+        thumb_half_extents: [14.0, 6.0],
         scale: sc,
         tapered: false,
         thumb_transform: TransformId::ROOT,
@@ -4934,6 +4937,7 @@ fn classify_glass_cold_open_still_emits_rail_fallbacks_and_overlay_primitives() 
                 rect: Rect::new(cx - 20.0, top, 40.0, 140.0),
                 center_x: cx,
                 travel_y: [top + 6.0 * sc, top + 140.0 - 6.0 * sc],
+                thumb_half_extents: [14.0, 6.0],
                 scale: sc,
                 tapered,
                 thumb_transform: TransformId::ROOT,
@@ -4951,11 +4955,81 @@ fn classify_glass_cold_open_still_emits_rail_fallbacks_and_overlay_primitives() 
             .collect();
         assert_eq!(rail_fallbacks.len(), 2, "vp={vp:?}: cold-open over still must emit 2 rail fallbacks, got {}", rail_fallbacks.len());
         assert_eq!(cls.punches.len(), 2, "vp={vp:?}: cold-open over still must punch/tag both rails over opaque still, got {}", cls.punches.len());
-        let fallback_prims = crate::compositor::rail_overlay_fallback_primitives(true, 1.0, cx * scale, (top0 + 6.0 * sc) * scale, (top0 + 134.0) * scale, (top0 + 70.0) * scale, sc * scale);
+        let fallback_prims = crate::compositor::rail_overlay_fallback_primitives(
+            true,
+            1.0,
+            cx * scale,
+            [(top0 + 6.0 * sc) * scale, (top0 + 134.0) * scale],
+            (top0 + 70.0) * scale,
+            [14.0, 6.0],
+            sc * scale,
+        );
         assert!(fallback_prims.is_some(), "vp={vp:?}: overlay must draw rail fallback when overlapping opaque still");
         assert!(
-            crate::compositor::rail_overlay_fallback_primitives(false, 1.0, cx * scale, (top0 + 6.0 * sc) * scale, (top0 + 134.0) * scale, (top0 + 70.0) * scale, sc * scale).is_none(),
+            crate::compositor::rail_overlay_fallback_primitives(
+                false,
+                1.0,
+                cx * scale,
+                [(top0 + 6.0 * sc) * scale, (top0 + 134.0) * scale],
+                (top0 + 70.0) * scale,
+                [14.0, 6.0],
+                sc * scale,
+            )
+            .is_none(),
             "live canvas frame without opaque still behind rail must emit 0 overlay rail draws"
         );
     }
+}
+
+#[test]
+fn classify_glass_rail_bounds_follow_thumb_half_extents() {
+    let classify = |half_extents: [f32; 2]| -> [f32; 4] {
+        let mut list = DisplayList::new(Size::new(390.0, 844.0), 2.0);
+        list.push(DrawCmd::GlassRail {
+            rect: Rect::new(100.0, 200.0, 40.0, 192.0),
+            center_x: 120.0,
+            travel_y: [210.0, 382.0],
+            thumb_half_extents: half_extents,
+            scale: 1.0,
+            tapered: true,
+            thumb_transform: TransformId::ROOT,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        let cls = crate::classify_glass(&empty_tx(list, ClipTree::new()), [780, 1688]);
+        let crate::BackdropMaskShape::Rail { bounds, .. } = cls.masks[0].shape else { panic!() };
+        bounds
+    };
+    let narrow = classify([14.0, 6.0]);
+    let wide = classify([20.0, 9.0]);
+    assert!(((wide[2] - narrow[2]) - 24.0).abs() < 1e-3);
+    assert!(((wide[3] - narrow[3]) - 12.0).abs() < 1e-3);
+    let (_, narrow_thumb) = crate::compositor::rail_overlay_fallback_primitives(true, 1.0, 240.0, [420.0, 764.0], 592.0, [14.0, 6.0], 2.0).unwrap();
+    let (_, wide_thumb) = crate::compositor::rail_overlay_fallback_primitives(true, 1.0, 240.0, [420.0, 764.0], 592.0, [20.0, 9.0], 2.0).unwrap();
+    assert!(((wide_thumb.width - narrow_thumb.width) - 24.0).abs() < 1e-3);
+    assert!(((wide_thumb.height - narrow_thumb.height) - 12.0).abs() < 1e-3);
+}
+
+#[test]
+fn classify_glass_emits_superellipse_mask_for_superellipse_glass_panel() {
+    let mut list = DisplayList::new(Size::new(300.0, 300.0), 2.0);
+    list.push(DrawCmd::GlassPanel {
+        rect: Rect::new(10.0, 20.0, 28.0, 12.0),
+        radii: Radii::ZERO,
+        shape: ShapeKind::Superellipse,
+        tint: [1.0, 1.0, 1.0, 0.5],
+        border_color: [0.0; 4],
+        border_width: 0.0,
+        mode: GlassMode::CanvasBlur,
+        contrast: None,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    let cls = crate::classify_glass(&empty_tx(list, ClipTree::new()), [600, 600]);
+    assert_eq!(
+        cls.masks[0].shape,
+        crate::BackdropMaskShape::Superellipse { bounds: [20.0, 40.0, 56.0, 24.0] },
+    );
 }

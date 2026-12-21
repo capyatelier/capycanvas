@@ -29,7 +29,12 @@ impl BackdropRegion {
     }
     pub const CIRCULAR: [f32; 4] = [2., 1., 0., 0.];
     pub const SQUIRCLE: [f32; 4] = [4., 1., 0., 0.];
+    pub const SUPERELLIPSE_KIND: f32 = -1.125;
     pub const RAIL_KIND: f32 = -1.5;
+
+    pub fn superellipse(bounds: [f32; 4]) -> Self {
+        Self { bounds, shape: [Self::SUPERELLIPSE_KIND, 1., 0., 0.], ..Default::default() }
+    }
 
     pub fn rail(
         bounds: [f32; 4],
@@ -433,8 +438,9 @@ pub(crate) fn compute_rail_groups(
                     let (top_i, bot_i) = if quads[0].0.radii[1] <= quads[1].0.radii[1] { (0, 1) } else { (1, 0) };
                     let top = quads[top_i].0;
                     let bot = quads[bot_i].0;
-                    let top_bot_dp = top.radii[2].max(top.radii[3]) + 6.0 * top.shape[2];
-                    let bot_top_dp = bot.radii[1].min(bot.radii[3]) - 6.0 * bot.shape[2];
+                    let half_along = layer_render::BRUSH_THUMB_SHAPE.along * 0.5;
+                    let top_bot_dp = top.radii[2].max(top.radii[3]) + half_along * top.shape[2];
+                    let bot_top_dp = bot.radii[1].min(bot.radii[3]) - half_along * bot.shape[2];
                     let mid_y = (0.5 * (top_bot_dp + bot_top_dp) * top.shape[3]).round().clamp(0., size[1]);
                     quads[top_i].1[3] = quads[top_i].1[3].min(mid_y);
                     quads[bot_i].1[1] = quads[bot_i].1[1].max(mid_y);
@@ -480,16 +486,24 @@ pub(crate) fn compute_rail_strip_rect(
         let px_per_dp = region.shape[3].max(0.1);
         max_scale = max_scale.max(px_per_dp);
         let [cx, ty0, ty1, thumb_y] = region.radii;
-        let x0 = ((cx - 14.0 * sc - margin_dp) * px_per_dp).clamp(0., size[0]);
-        let y0 = ((ty0.min(thumb_y) - 6.0 * sc - margin_dp) * px_per_dp).clamp(0., size[1]);
-        let x1 = ((cx + 14.0 * sc + margin_dp) * px_per_dp).clamp(0., size[0]);
-        let y1 = ((ty1.max(thumb_y) + 6.0 * sc + margin_dp) * px_per_dp).clamp(0., size[1]);
+        let thumb_half_x = layer_render::BRUSH_THUMB_SHAPE.across * 0.5 * sc;
+        let thumb_half_y = layer_render::BRUSH_THUMB_SHAPE.along * 0.5 * sc;
+        let x0 = ((cx - thumb_half_x - margin_dp) * px_per_dp).clamp(0., size[0]);
+        let y0 = ((ty0.min(thumb_y) - thumb_half_y - margin_dp) * px_per_dp).clamp(0., size[1]);
+        let x1 = ((cx + thumb_half_x + margin_dp) * px_per_dp).clamp(0., size[0]);
+        let y1 = ((ty1.max(thumb_y) + thumb_half_y + margin_dp) * px_per_dp).clamp(0., size[1]);
         if x1 > x0 && y1 > y0 {
             let pull_quad = rot_rect([x0, y0, x1 - x0, y1 - y0], turns, size);
             union = union.union(rect_to_pixels(pull_quad, extent, 0.));
         }
     }
     (!union.is_empty()).then_some((union, max_scale.max(0.1)))
+}
+
+pub(crate) const fn rail_thumb_shape_uniform() -> [f32; 4] {
+    let shape = layer_render::BRUSH_THUMB_SHAPE;
+    let [half_across, half_along] = shape.half_extents();
+    [half_across, half_along, shape.corner_radius, shape.exponent]
 }
 
 #[repr(C)]
@@ -509,6 +523,7 @@ pub(crate) struct RailGlassUniform {
     pub(crate) clip_radii1: [f32; 4],
     pub(crate) quad0: [f32; 4],
     pub(crate) quad1: [f32; 4],
+    pub(crate) thumb_shape: [f32; 4],
 }
 
 fn build_rail_pair_uniform(
@@ -552,6 +567,7 @@ fn build_rail_pair_uniform(
         clip_radii1: r1.clip_radii,
         quad0: q0,
         quad1: q1,
+        thumb_shape: rail_thumb_shape_uniform(),
     }
 }
 
@@ -818,7 +834,7 @@ pub(crate) fn plan_rail_blur(
 
 const RAIL_UNIFORM_SIZE: u64 = std::mem::size_of::<RailGlassUniform>() as u64;
 const RAIL_UNIFORM_STRIDE: u64 = 256;
-const _: () = assert!(std::mem::size_of::<RailGlassUniform>() == 224);
+const _: () = assert!(std::mem::size_of::<RailGlassUniform>() == 240);
 const _: () = assert!(RAIL_UNIFORM_SIZE <= RAIL_UNIFORM_STRIDE);
 
 pub(crate) struct Recipes {
@@ -920,10 +936,13 @@ pub(crate) fn shader_source(format: wgpu::TextureFormat, color: crate::SdrSurfac
     let output_linear = format.is_srgb() || matches!(color, crate::SdrSurfaceColor::ExtendedLinearSrgb | crate::SdrSurfaceColor::WindowsScrgb);
     let output_pq = color == crate::SdrSurfaceColor::Bt2100Pq;
     let white_scale = if color == crate::SdrSurfaceColor::WindowsScrgb { 2.5375 } else { 1. };
+    let ts = rail_thumb_shape_uniform();
     format!(
         "const OUTPUT_8BIT:bool={output_8bit};\nconst OUTPUT_SRGB:bool={};\nconst OUTPUT_P3:bool={output_p3};\n\
-         const OUTPUT_LINEAR:bool={output_linear};\nconst OUTPUT_PQ:bool={output_pq};\nconst OUTPUT_WHITE_SCALE:f32={white_scale:.4};\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+         const OUTPUT_LINEAR:bool={output_linear};\nconst OUTPUT_PQ:bool={output_pq};\nconst OUTPUT_WHITE_SCALE:f32={white_scale:.4};\n\
+         const RAIL_THUMB_SHAPE:vec4<f32>=vec4<f32>({:.4},{:.4},{:.4},{:.4});\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         format.is_srgb(),
+        ts[0], ts[1], ts[2], ts[3],
         crate::view_color::transform("view_ui_rgb", layer_core::color::RgbSpace::Srgb, color.primaries()),
         crate::view_color::transform("view_ui_srgb", color.primaries(), layer_core::color::RgbSpace::Srgb),
         crate::view_color::matrix_shader("view_srgb_bt2020", layer_core::color::hdr::srgb_to_bt2020()),

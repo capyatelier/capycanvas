@@ -1,7 +1,8 @@
 use crate::backdrop_blur::{
     BackdropRegion, BlurPlanner, DrawStep, RAIL_REFRACTION_MAX_PULL_DP, RailBlurState,
     RailUniformCache, build_draw_schedule, build_rail_uniforms, compute_rail_groups,
-    compute_rail_strip_rect, plan_rail_blur, rail_strip_margin_dp, shader_source,
+    compute_rail_strip_rect, plan_rail_blur, rail_strip_margin_dp, rail_thumb_shape_uniform,
+    shader_source,
 };
 use crate::pixel_rect::PixelRect;
 use crate::present::{
@@ -71,6 +72,25 @@ fn rail_glass_cpu_wgsl_validates_in_naga_for_all_output_formats() {
         include_str!("present_screen.wgsl"),
     );
     let _ = validate_wgsl("present", &present_src);
+}
+
+#[test]
+fn rail_glass_cpu_thumb_shape_uniform_matches_shared_definition() {
+    let shape = layer_render::BRUSH_THUMB_SHAPE;
+    let [hx, hy] = shape.half_extents();
+    assert_eq!(
+        rail_thumb_shape_uniform(),
+        [hx, hy, shape.corner_radius, shape.exponent],
+    );
+    let region = BackdropRegion::rail([0.0, 200.0, 80.0, 400.0], 20.0, [206.0, 386.0], 296.0, SC, 2.0, true);
+    let groups = compute_rail_groups(&[region], [780, 1688], 0);
+    let uniforms = build_rail_uniforms(&groups, [780, 1688], 0, PixelRect::new(0, 0, 80, 400), [80, 400], [195, 422]);
+    assert_eq!(uniforms.len(), 1);
+    assert_eq!(uniforms[0].thumb_shape, rail_thumb_shape_uniform());
+    let eval_e = |x: f32, y: f32| ((x.abs() / hx).powf(shape.exponent) + (y.abs() / hy).powf(shape.exponent)).powf(1.0 / shape.exponent);
+    assert!(eval_e(13.0, 3.75) < 1.0);
+    assert!(eval_e(12.0, 5.5) > 1.0);
+    assert!(eval_e(13.0, 4.5) > 1.0);
 }
 
 #[test]

@@ -1,14 +1,17 @@
-use ctk::{Border, Button, FocusRing, GlassRailSpec, Interaction, PaintCtx, PaintedButton, TypeStyle};
+use ctk::{
+    Border, Button, FocusRing, GlassRailSpec, Interaction, PaintCtx, PaintedButton, Shadow,
+    TypeStyle,
+};
 use ctk_scene::{
     Color, Edges, FillStyle, GlassMode, GradientStops, PolylineVertex, Radii, Rect, TextAlign,
     TransformId,
 };
 use layer_ui::{
-    Axis, Edge, Localizer, NumericControl, NumericOperation, PhoneLayout, Settings, SliderBookmark,
-    TOOLBAR_SLIDER_PAINT, TileStyle, ToolSetting, ToolbarContext, ToolbarControl,
-    ToolbarNumericBinding, ToolbarSliderStyle, slider_bookmark_value, slider_preview_layout,
-    toolbar_slider_dragging, toolbar_slider_preview_placement, toolbar_slider_readout_metrics,
-    toolbar_slider_scale, toolbar_slider_styled_layout,
+    Axis, BRUSH_THUMB_SHAPE, Edge, Localizer, NumericControl, NumericOperation, PhoneLayout,
+    Settings, SliderBookmark, TOOLBAR_SLIDER_PAINT, TileStyle, ToolSetting, ToolbarContext,
+    ToolbarControl, ToolbarNumericBinding, ToolbarSliderStyle, slider_bookmark_value,
+    slider_preview_layout, toolbar_slider_dragging, toolbar_slider_preview_placement,
+    toolbar_slider_readout_metrics, toolbar_slider_scale, toolbar_slider_styled_layout,
 };
 
 use crate::theme::{CAPY_METRICS, CapyButton, CapyTheme, bounds_to_rect, rect_to_bounds};
@@ -21,7 +24,10 @@ const FROST_THUMB_ALPHA_SCALE: [f32; 2] = [0.72, 0.62];
 const FROST_THUMB_ALPHA_RANGE: [f32; 2] = [0.40, 0.72];
 const FROST_THUMB_PRESS_BOOST: f32 = 0.12;
 const FROST_THUMB_PRESS_MAX: f32 = 0.84;
-const FROST_THUMB_OUTER_BORDER_ALPHA: [f32; 2] = [0.34, 0.28];
+const KNOB_OUTER_EDGE_ALPHA: [f32; 2] = [0.15, 0.24];
+const KNOB_SHADOW_ALPHA: [f32; 2] = [0.18, 0.30];
+const KNOB_SHADOW_OFFSET_Y: f32 = 1.0;
+const KNOB_SHADOW_BLUR: f32 = 3.5;
 const FROST_THUMB_RIM_ALPHA: [f32; 2] = [0.72, 0.56];
 const UNIT_ALPHA: f32 = 0.65;
 const TITLE_FONT_RATIO: f32 = 0.75;
@@ -370,57 +376,67 @@ impl BrushWedgeSlider<'_> {
         }
 
         paint_slider_bookmarks(ctx, theme, geom, self.bookmarks, alpha_mul);
+        self.paint_thumb(ctx, theme, geom, alpha_mul);
 
+        geom
+    }
+
+    fn paint_thumb<T, O>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &CapyTheme,
+        geom: BrushSliderGeometry,
+        alpha_mul: f32,
+    ) {
+        let (m, c) = (&theme.metrics, &theme.palette);
+        let disabled = self.state.contains(Interaction::DISABLED);
+        let scale = geom.scale;
         let base_thumb = geom.thumb_rect_at(0.0);
-        let radius = m.brush_thumb_radius * scale;
         let focus_ring = self.state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
             color: if theme.high_contrast { c.text } else { c.accent },
             width: m.border.thumb,
             offset: 2.0,
         });
-        if theme.uses_glass() {
-            let dark = usize::from(c.dark);
-            let mut frost_alpha = (c.surface.0[3] * FROST_THUMB_ALPHA_SCALE[dark])
-                .clamp(FROST_THUMB_ALPHA_RANGE[0], FROST_THUMB_ALPHA_RANGE[1]);
-            let base_color = if disabled {
-                c.thumb
-            } else {
-                if self.state.contains(Interaction::PRESSED) {
-                    frost_alpha = (frost_alpha + FROST_THUMB_PRESS_BOOST).min(FROST_THUMB_PRESS_MAX);
-                }
-                theme.state_tint(c.thumb, self.state, 0.0, 0.16)
-            };
-            let thumb_fill = base_color.with_alpha(frost_alpha * alpha_mul);
-            let outer_ink = if c.dark { c.shadow } else { c.text };
-            let bw = m.border.standard;
-            let thumb_border = Border::new(
-                outer_ink.with_alpha(FROST_THUMB_OUTER_BORDER_ALPHA[dark] * alpha_mul),
-                bw,
-            );
-            let inner_rim = Border::new(
-                Color::WHITE.with_alpha(FROST_THUMB_RIM_ALPHA[dark] * alpha_mul),
-                bw,
-            );
-            let inner_rect = base_thumb.inset(Edges::all(bw));
-            ctx.with_transform(self.thumb_transform, |ctx| {
-                ctx.declare(base_thumb)
-                    .radii(Radii::uniform(radius))
-                    .glass(thumb_fill, GlassMode::CanvasBlur)
-                    .border(thumb_border)
-                    .focus_ring(focus_ring)
-                    .finish();
-                if !inner_rect.is_empty() {
-                    ctx.declare(inner_rect)
-                        .radii(Radii::uniform((radius - bw).max(0.0)))
-                        .border(inner_rim)
-                        .finish();
-                }
-            });
+        let bw = m.border.standard;
+        let dark = usize::from(c.dark);
+        let base_color = if disabled {
+            c.thumb
         } else {
-            paint_solid_slider_thumb(ctx, theme, base_thumb, radius, self.thumb_transform, self.state, alpha_mul, focus_ring);
+            theme.state_tint(c.thumb, self.state, 0.0, 0.16)
+        };
+        let glass = theme.uses_glass();
+        let border = if theme.high_contrast {
+            Border::new(c.text.with_alpha(THUMB_BORDER_ALPHA * alpha_mul), bw)
+        } else {
+            let edge = if c.dark { Color::WHITE } else { c.shadow };
+            Border::new(edge.with_alpha(KNOB_OUTER_EDGE_ALPHA[dark] * alpha_mul), bw)
+        };
+        let shadow = (!theme.high_contrast).then_some(Shadow {
+            color: c.shadow.with_alpha(KNOB_SHADOW_ALPHA[dark] * alpha_mul),
+            offset: [0.0, KNOB_SHADOW_OFFSET_Y * scale],
+            blur_radius: KNOB_SHADOW_BLUR * scale,
+        });
+        let mut frost_alpha = (c.surface.0[3] * FROST_THUMB_ALPHA_SCALE[dark])
+            .clamp(FROST_THUMB_ALPHA_RANGE[0], FROST_THUMB_ALPHA_RANGE[1]);
+        if !disabled && self.state.contains(Interaction::PRESSED) {
+            frost_alpha = (frost_alpha + FROST_THUMB_PRESS_BOOST).min(FROST_THUMB_PRESS_MAX);
         }
-
-        geom
+        ctx.with_transform(self.thumb_transform, |ctx| {
+            let mut body = ctx.declare(base_thumb).superellipse().border(border).focus_ring(focus_ring);
+            if let Some(shadow) = shadow {
+                body = body.shadow(shadow);
+            }
+            if glass {
+                body.glass(base_color.with_alpha(frost_alpha * alpha_mul), GlassMode::CanvasBlur).finish();
+                let inner_rect = base_thumb.inset(Edges::all(bw));
+                if !inner_rect.is_empty() {
+                    let inner_rim = Border::new(Color::WHITE.with_alpha(FROST_THUMB_RIM_ALPHA[dark] * alpha_mul), bw);
+                    ctx.declare(inner_rect).superellipse().border(inner_rim).finish();
+                }
+            } else {
+                body.fill(base_color.with_alpha(alpha_mul)).finish();
+            }
+        });
     }
 
     fn paint_cap<T, O>(
@@ -1024,12 +1040,10 @@ fn paint_slider_bookmarks<T, O>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_solid_slider_thumb<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     base_thumb: Rect,
-    radius: f32,
     thumb_transform: TransformId,
     state: Interaction,
     alpha_mul: f32,
@@ -1048,7 +1062,7 @@ fn paint_solid_slider_thumb<T, O>(
     );
     ctx.with_transform(thumb_transform, |ctx| {
         ctx.declare(base_thumb)
-            .radii(Radii::uniform(radius))
+            .superellipse()
             .fill(thumb_fill)
             .border(thumb_border)
             .focus_ring(focus_ring)
@@ -1076,7 +1090,6 @@ pub fn paint_phone_edge_slider_layout<T, O>(
     let travel = geom.travel_length();
     let track_length = geom.track_rect.height;
     let base_thumb = geom.thumb_rect_at(0.0);
-    let radius = m.brush_thumb_radius * scale;
     let focus_ring = state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
         color: if theme.high_contrast { c.text } else { c.accent },
         width: m.border.thumb,
@@ -1089,6 +1102,7 @@ pub fn paint_phone_edge_slider_layout<T, O>(
                 rect: geom.track_rect,
                 center_x: tr.x + tr.width * 0.5,
                 travel_y: [tr.y, tr.max_y()],
+                thumb_half_extents: BRUSH_THUMB_SHAPE.half_extents(),
                 scale,
                 tapered: binding == ToolbarNumericBinding::BrushSize,
                 thumb_transform,
@@ -1098,7 +1112,7 @@ pub fn paint_phone_edge_slider_layout<T, O>(
         if let Some(ring) = focus_ring {
             ctx.with_transform(thumb_transform, |ctx| {
                 ctx.declare(base_thumb)
-                    .radii(Radii::uniform(radius))
+                    .superellipse()
                     .focus_ring(Some(ring))
                     .finish();
             });
@@ -1131,7 +1145,7 @@ pub fn paint_phone_edge_slider_layout<T, O>(
         ], false);
     }
     paint_slider_bookmarks(ctx, theme, geom, bookmarks, alpha_mul);
-    paint_solid_slider_thumb(ctx, theme, base_thumb, radius, thumb_transform, state, alpha_mul, focus_ring);
+    paint_solid_slider_thumb(ctx, theme, base_thumb, thumb_transform, state, alpha_mul, focus_ring);
 }
 
 pub fn paint_phone_edge_slider<T, O>(
@@ -1364,7 +1378,7 @@ pub fn slider_bookmarks_for(
 mod tests {
     use super::*;
     use crate::components::capture;
-    use ctk_scene::DrawCmd;
+    use ctk_scene::{DrawCmd, ShapeKind};
     use layer_ui::UiLanguage;
 
     #[test]
@@ -1497,9 +1511,10 @@ mod tests {
         });
         assert!(size_cmds.iter().any(|c| matches!(c, DrawCmd::Polyline { .. })));
         let [tw, th] = geom.thumb_size();
+        assert_eq!([tw, th], [BRUSH_THUMB_SHAPE.across, BRUSH_THUMB_SHAPE.along]);
         assert_eq!([tw, th], [TOOLBAR_SLIDER_PAINT.thumb[1], TOOLBAR_SLIDER_PAINT.thumb[0]]);
-        assert!(size_cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { rect, radii, shape: ctk_scene::ShapeKind::Squircle, mode: GlassMode::CanvasBlur, .. }
-            if [rect.width, rect.height] == [tw, th] && radii.clamped(tw, th) == Radii::uniform(th * 0.5))));
+        assert!(size_cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { rect, shape: ShapeKind::Superellipse, mode: GlassMode::CanvasBlur, .. }
+            if [rect.width, rect.height] == [tw, th])));
         let rest_tint = size_cmds.iter().find_map(|c| match *c {
             DrawCmd::GlassPanel { rect, tint, .. } if [rect.width, rect.height] == [tw, th] => Some(tint),
             _ => None,
@@ -1594,25 +1609,40 @@ mod tests {
                 let ok = if !high_contrast && theme.palette.header_glass.is_some() {
                     matches!(cmds.as_slice(), [
                         DrawCmd::Polyline { vertices, .. },
-                        DrawCmd::GlassPanel { rect: thumb, mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, .. },
-                        DrawCmd::QuadSdf { rect: rim, fill, border_width, transform: TransformId::ROOT, clip: None, .. },
+                        DrawCmd::ShadowSdf { rect: shadow_rect, shape: ShapeKind::Superellipse, transform: TransformId::ROOT, clip: None, .. },
+                        DrawCmd::GlassPanel { rect: thumb, shape: ShapeKind::Superellipse, mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, .. },
+                        DrawCmd::QuadSdf { rect: rim, shape: ShapeKind::Superellipse, fill, border_width, transform: TransformId::ROOT, clip: None, .. },
+                    ] if vertices.len() == 2
+                        && [vertices[0].pos, vertices[1].pos] == [start, shoulder]
+                        && [vertices[0].width, vertices[1].width] == [2. * narrow, 2. * paint.wide]
+                        && [vertices[0].color[3], vertices[1].color[3]] == alpha
+                        && *shadow_rect == expected_thumb
+                        && *thumb == expected_thumb
+                        && *rim == expected_thumb.inset(Edges::all(theme.metrics.border.standard))
+                        && fill[3] == 0.0
+                        && *border_width > 0.0)
+                } else if !high_contrast {
+                    matches!(cmds.as_slice(), [
+                        DrawCmd::Polyline { vertices, .. },
+                        DrawCmd::ShadowSdf { rect: shadow_rect, shape: ShapeKind::Superellipse, transform: TransformId::ROOT, clip: None, .. },
+                        DrawCmd::QuadSdf { rect: thumb, shape: ShapeKind::Superellipse, transform: TransformId::ROOT, clip: None, .. },
+                    ] if vertices.len() == 2
+                        && [vertices[0].pos, vertices[1].pos] == [start, shoulder]
+                        && [vertices[0].width, vertices[1].width] == [2. * narrow, 2. * paint.wide]
+                        && [vertices[0].color[3], vertices[1].color[3]] == alpha
+                        && *shadow_rect == expected_thumb
+                        && *thumb == expected_thumb)
+                } else {
+                    matches!(cmds.as_slice(), [
+                        DrawCmd::Polyline { vertices, .. },
+                        DrawCmd::QuadSdf { rect: thumb, shape: ShapeKind::Superellipse, border_color, border_width, transform: TransformId::ROOT, clip: None, .. },
                     ] if vertices.len() == 2
                         && [vertices[0].pos, vertices[1].pos] == [start, shoulder]
                         && [vertices[0].width, vertices[1].width] == [2. * narrow, 2. * paint.wide]
                         && [vertices[0].color[3], vertices[1].color[3]] == alpha
                         && *thumb == expected_thumb
-                        && *rim == expected_thumb.inset(Edges::all(theme.metrics.border.standard))
-                        && fill[3] == 0.0
+                        && *border_color == theme.palette.text.with_alpha(THUMB_BORDER_ALPHA).0
                         && *border_width > 0.0)
-                } else {
-                    matches!(cmds.as_slice(), [
-                        DrawCmd::Polyline { vertices, .. },
-                        DrawCmd::QuadSdf { rect: thumb, transform: TransformId::ROOT, clip: None, .. },
-                    ] if vertices.len() == 2
-                        && [vertices[0].pos, vertices[1].pos] == [start, shoulder]
-                        && [vertices[0].width, vertices[1].width] == [2. * narrow, 2. * paint.wide]
-                        && [vertices[0].color[3], vertices[1].color[3]] == alpha
-                        && *thumb == expected_thumb)
                 };
                 assert!(ok,
                     "{binding:?} show_value={show_value} dark={dark} high_contrast={high_contrast} paints a trough, fill or missing cue: {cmds:#?}");
@@ -1658,16 +1688,33 @@ mod tests {
                     assert_eq!(cmds[1], opaque_cmds[1], "bookmark tick unchanged for {binding:?}");
 
                     let thumb_rect = geom.thumb_rect_at(0.0);
+                    let dark_idx = usize::from(dark);
+                    let expected_edge = if dark {
+                        Color::WHITE.with_alpha(KNOB_OUTER_EDGE_ALPHA[dark_idx]).0
+                    } else {
+                        glass.palette.shadow.with_alpha(KNOB_OUTER_EDGE_ALPHA[dark_idx]).0
+                    };
+                    let shadow_alpha = cmds.iter().find_map(|c| match *c {
+                        DrawCmd::ShadowSdf { rect, shape: ShapeKind::Superellipse, color, offset, blur_radius, .. }
+                            if rect == thumb_rect
+                                && offset == [0.0, KNOB_SHADOW_OFFSET_Y]
+                                && (blur_radius - KNOB_SHADOW_BLUR).abs() < 1e-4 => Some(color[3]),
+                        _ => None,
+                    }).expect("soft superellipse drop shadow on frosted knob");
+                    assert!((shadow_alpha - KNOB_SHADOW_ALPHA[dark_idx]).abs() < 1e-4);
                     let (tint, outer_border) = cmds.iter().find_map(|c| match *c {
-                        DrawCmd::GlassPanel { rect, mode: GlassMode::CanvasBlur, contrast: None, tint, border_color, border_width, .. }
+                        DrawCmd::GlassPanel { rect, shape: ShapeKind::Superellipse, mode: GlassMode::CanvasBlur, contrast: None, tint, border_color, border_width, .. }
                             if rect == thumb_rect && border_width > 0.0 => Some((tint, border_color)),
                         _ => None,
-                    }).expect("frosted CanvasBlur GlassPanel thumb");
+                    }).expect("frosted CanvasBlur superellipse GlassPanel thumb");
                     assert!(tint[3] > 0.35 && tint[3] < 0.75, "translucent frosted alpha: {tint:?}");
-                    assert!(outer_border[3] > 0.20, "contrast outer hairline for pale art: {outer_border:?}");
+                    assert_eq!(outer_border, expected_edge, "soft theme-aware edge replaces harsh dark border");
+                    assert_ne!(outer_border, glass.palette.text.with_alpha(outer_border[3]).0);
                     let rim = cmds.iter().find_map(|c| match *c {
-                        DrawCmd::QuadSdf { rect, fill, border_color, border_width, .. }
-                            if rect == thumb_rect.inset(Edges::all(glass.metrics.border.standard)) && fill[3] == 0.0 && border_width > 0.0 => Some(border_color),
+                        DrawCmd::QuadSdf { rect, shape: ShapeKind::Superellipse, fill, border_color, border_width, .. }
+                            if rect == thumb_rect.inset(Edges::all(glass.metrics.border.standard))
+                                && fill[3] == 0.0
+                                && border_width > 0.0 => Some(border_color),
                         _ => None,
                     }).expect("frosted inner light rim");
                     assert_eq!([rim[0], rim[1], rim[2]], [1.0, 1.0, 1.0]);
@@ -1675,14 +1722,23 @@ mod tests {
                     assert!(!cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { mode: GlassMode::ElevatedBlur, .. })),
                         "knob never allocates an elevated blur layer");
 
-                    for bg in [0.0f32, 1.0] {
-                        let body = tint[0] * tint[3] + bg * (1.0 - tint[3]);
-                        let rim_luma = rim[0] * rim[3] + body * (1.0 - rim[3]);
-                        let outer_luma = outer_border[0] * outer_border[3] + bg * (1.0 - outer_border[3]);
-                        assert!((rim_luma - bg).abs().max((outer_luma - bg).abs()) > 0.25,
-                            "knob remains clearly separated from bg={bg} dark={dark} {transparency:?}");
-                    }
                     if binding == ToolbarNumericBinding::BrushSize {
+                        let [hx, hy] = BRUSH_THUMB_SHAPE.half_extents();
+                        let centered = Rect::new(-hx, -hy, thumb_rect.width, thumb_rect.height);
+                        let phone_inside = |x: f32, y: f32| {
+                            let e4 = (x.abs() / hx).powf(BRUSH_THUMB_SHAPE.exponent)
+                                + (y.abs() / hy).powf(BRUSH_THUMB_SHAPE.exponent);
+                            e4 <= 1.0
+                        };
+                        for sample in [[13.0, 3.75], [12.0, 5.5], [13.0, 4.5], [0.0, 5.9], [13.9, 0.0], [0.0, 6.1], [14.1, 0.0]] {
+                            assert_eq!(
+                                ctk_scene::rect_contains_shape(centered, ShapeKind::Superellipse, Radii::ZERO, sample),
+                                phone_inside(sample[0], sample[1]),
+                                "desktop knob outline matches phone fourth-power superellipse at {sample:?}",
+                            );
+                        }
+                        assert!(ctk_scene::rect_contains_shape(centered, ShapeKind::Superellipse, Radii::ZERO, [13.0, 3.75]));
+
                         alphas.push(tint[3]);
                         let (_, pressed) = paint_slider(&glass, binding, axis, Interaction::PRESSED, &marks);
                         let pressed_a = pressed.iter().find_map(|c| match *c {
@@ -1695,18 +1751,81 @@ mod tests {
             }
             assert!(alphas[0] > alphas[1] && alphas[1] > alphas[2], "frosted alpha tracks Low > Medium > High: {alphas:?}");
 
-            for off_theme in [&opaque, &hc] {
-                let (geom, cmds) = paint_slider(off_theme, ToolbarNumericBinding::BrushSize, Axis::Vertical, Interaction::NONE, &marks);
-                assert!(!cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })), "Off/HighContrast never paints GlassPanel");
-                assert!(cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, fill, border_color, .. }
-                    if rect == geom.thumb_rect_at(0.0)
-                        && fill == off_theme.palette.thumb.0
-                        && border_color == off_theme.palette.text.with_alpha(THUMB_BORDER_ALPHA).0)));
-            }
+            let dark_idx = usize::from(dark);
+            let expected_soft_edge = if dark {
+                Color::WHITE.with_alpha(KNOB_OUTER_EDGE_ALPHA[dark_idx]).0
+            } else {
+                opaque.palette.shadow.with_alpha(KNOB_OUTER_EDGE_ALPHA[dark_idx]).0
+            };
+            let (opaque_geom, opaque_cmds) = paint_slider(&opaque, ToolbarNumericBinding::BrushSize, Axis::Vertical, Interaction::NONE, &marks);
+            assert!(!opaque_cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })), "Off never paints GlassPanel");
+            assert!(opaque_cmds.iter().any(|c| matches!(*c, DrawCmd::ShadowSdf { rect, shape: ShapeKind::Superellipse, color, .. }
+                if rect == opaque_geom.thumb_rect_at(0.0)
+                    && (color[3] - KNOB_SHADOW_ALPHA[dark_idx]).abs() < 1e-4)));
+            assert!(opaque_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, shape: ShapeKind::Superellipse, fill, border_color, .. }
+                if rect == opaque_geom.thumb_rect_at(0.0)
+                    && fill == opaque.palette.thumb.0
+                    && border_color == expected_soft_edge)));
+
+            let (hc_geom, hc_cmds) = paint_slider(&hc, ToolbarNumericBinding::BrushSize, Axis::Vertical, Interaction::NONE, &marks);
+            assert!(!hc_cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. } | DrawCmd::ShadowSdf { .. })), "HighContrast never paints GlassPanel or ShadowSdf");
+            assert!(hc_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, shape: ShapeKind::Superellipse, fill, border_color, .. }
+                if rect == hc_geom.thumb_rect_at(0.0)
+                    && fill == hc.palette.thumb.0
+                    && border_color == hc.palette.text.with_alpha(THUMB_BORDER_ALPHA).0)));
+
+            let phone_rect = Rect::new(8.0, 220.0, 40.0, 192.0);
+            let phone_layout = PhoneEdgeSliderLayout::compute(phone_rect, Rect::new(0.0, 0.0, 390.0, 844.0), 0.5);
+            let (_, phone_off_cmds) = capture([390.0, 844.0], |ctx| {
+                paint_phone_edge_slider_layout(ctx, &opaque, phone_layout, ToolbarNumericBinding::BrushSize, &[], TransformId::ROOT, Interaction::NONE);
+            });
+            assert!(!phone_off_cmds.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));
+            assert!(phone_off_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, shape: ShapeKind::Superellipse, fill, border_color, .. }
+                if rect == phone_layout.geometry.thumb_rect_at(0.0)
+                    && fill == opaque.palette.thumb.0
+                    && border_color == opaque.palette.text.with_alpha(THUMB_BORDER_ALPHA).0)));
+
+            let scaled_geom = BrushSliderGeometry::compute(
+                Rect::new(0.0, 0.0, 48.0, 220.0),
+                Axis::Vertical,
+                TileStyle::Small,
+                ToolbarSliderStyle { show_value: false, expand: false },
+                BrushSliderMount::Standalone,
+            );
+            assert!((scaled_geom.scale - 48.0 / 36.0).abs() < 1e-4);
+            let (_, scaled_cmds) = capture([300.0, 300.0], |ctx| BrushWedgeSlider {
+                binding: ToolbarNumericBinding::BrushSize,
+                geom: scaled_geom,
+                tile_style: TileStyle::Small,
+                value_text: "",
+                unit: "",
+                title: "",
+                bookmarks: &[],
+                thumb_transform: TransformId::ROOT,
+                state: Interaction::NONE,
+                cap_state: Interaction::NONE,
+            }.paint(ctx, &opaque));
+            assert!(scaled_cmds.iter().any(|c| matches!(*c, DrawCmd::ShadowSdf { rect, shape: ShapeKind::Superellipse, offset, blur_radius, .. }
+                if rect == scaled_geom.thumb_rect_at(0.0)
+                    && offset == [0.0, KNOB_SHADOW_OFFSET_Y * scaled_geom.scale]
+                    && (blur_radius - KNOB_SHADOW_BLUR * scaled_geom.scale).abs() < 1e-4)));
+            assert!(scaled_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, shape: ShapeKind::Superellipse, .. }
+                if rect == scaled_geom.thumb_rect_at(0.0))));
 
             let medium = theme_for(dark, Transparency::Medium, false);
-            for class in [crate::CapySlider::Labeled, crate::CapySlider::Dialog, crate::CapySlider::Preference, crate::CapySlider::BrushSettings, crate::CapySlider::Compact] {
+            for class in [
+                crate::CapySlider::Labeled,
+                crate::CapySlider::Dialog,
+                crate::CapySlider::Preference,
+                crate::CapySlider::BrushSettings,
+                crate::CapySlider::Compact,
+                crate::CapySlider::AxisVertical,
+                crate::CapySlider::AxisHorizontal,
+            ] {
                 let layout = NumberRowLayout::panel(Rect::new(0., 0., 200., 36.), &medium, layer_ui::NumericKind::Slider, 48.0);
+                let track = layout.track_rect.expect("panel slider track");
+                let track_radii = Radii::uniform(track.height * 0.5);
+                let filled_rect = Rect::new(track.x - track.width, track.y, track.width, track.height);
                 let mode = NumberRowMode::Slider { fill: 0.5, thumb_transform: TransformId::ROOT };
                 let (_, on_cmds) = capture([240., 60.], |ctx| {
                     NumberRow { layout, label: "Flow", readout: "50 %", slider: class, mode, row_state: Interaction::NONE, readout_state: Interaction::NONE, editor: None, invalid: false }.paint(ctx, &medium);
@@ -1714,22 +1833,45 @@ mod tests {
                 let (_, off_cmds) = capture([240., 60.], |ctx| {
                     NumberRow { layout, label: "Flow", readout: "50 %", slider: class, mode, row_state: Interaction::NONE, readout_state: Interaction::NONE, editor: None, invalid: false }.paint(ctx, &opaque);
                 });
-                assert!(!on_cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })), "other slider {class:?} stays non-glass");
+                for (theme_ref, cmds) in [(&medium, &on_cmds), (&opaque, &off_cmds)] {
+                    let expected = ctk::SliderCatalog::slider_style(theme_ref, class, ctk::SurfaceTone::Opaque, Interaction::NONE);
+                    assert!(expected.track_fill.0[3] > 0.05, "{class:?} track fill alpha");
+                    assert!(expected.track_filled.0[3] > 0.25, "{class:?} filled track alpha");
+                    assert!(!cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. } | DrawCmd::ShadowSdf { .. })), "{class:?} stays non-glass");
+                    assert!(cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, radii, shape: ShapeKind::Squircle, fill, border_color, border_width, .. }
+                        if rect == track
+                            && radii == track_radii
+                            && fill == expected.track_fill.0
+                            && border_color == expected.track_border.color.0
+                            && border_width == expected.track_border.width)),
+                        "{class:?} dark={dark} must emit expected track QuadSdf");
+                    assert!(cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, radii, shape: ShapeKind::Squircle, fill, .. }
+                        if rect == filled_rect
+                            && radii == track_radii
+                            && fill == expected.track_filled.0)),
+                        "{class:?} dark={dark} must emit expected filled QuadSdf");
+                }
                 if !matches!(class, crate::CapySlider::Preference) {
                     assert_eq!(on_cmds, off_cmds, "other slider {class:?} draws identically with transparency on/off");
                 }
             }
             let num = layer_ui::NumericControl::percent();
             let bar_mode = NumberRowMode::Bar { fill: 0.5, zero: None, thumb: TransformId::ROOT, icon: None };
-            let (_, bar_on) = capture([240., 60.], |ctx| {
+            let (bar_layout, bar_on) = capture([240., 60.], |ctx| {
                 let layout = NumberRowLayout::for_control(ctx, &medium, ToolNumberStyle::Bar { icon: None }, Rect::new(0., 0., 160., 36.), &num, ("Pull", Some("50 %")), Interaction::NONE);
-                NumberRow { layout, label: "Pull", readout: "50 %", slider: crate::CapySlider::Labeled, mode: bar_mode, row_state: Interaction::NONE, readout_state: Interaction::NONE, editor: None, invalid: false }.paint(ctx, &medium);
+                NumberRow { layout, label: "Pull", readout: "50 %", slider: crate::CapySlider::Labeled, mode: bar_mode, row_state: Interaction::NONE, readout_state: Interaction::NONE, editor: None, invalid: false }.paint(ctx, &medium)
             });
             let (_, bar_off) = capture([240., 60.], |ctx| {
                 let layout = NumberRowLayout::for_control(ctx, &opaque, ToolNumberStyle::Bar { icon: None }, Rect::new(0., 0., 160., 36.), &num, ("Pull", Some("50 %")), Interaction::NONE);
                 NumberRow { layout, label: "Pull", readout: "50 %", slider: crate::CapySlider::Labeled, mode: bar_mode, row_state: Interaction::NONE, readout_state: Interaction::NONE, editor: None, invalid: false }.paint(ctx, &opaque);
             });
-            assert!(!bar_on.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })), "bar slider stays non-glass");
+            let bar_track = bar_layout.track_rect.expect("bar track");
+            let bar_radii = Radii::uniform(medium.metrics.radius.control.min(bar_track.height * 0.5));
+            assert!(!bar_on.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. } | DrawCmd::ShadowSdf { .. })), "bar slider stays non-glass");
+            assert!(bar_on.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, radii, shape: ShapeKind::Squircle, fill, .. }
+                if rect == bar_track && radii == bar_radii && fill == medium.palette.text.with_alpha(0.08).0)));
+            assert!(bar_on.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, shape: ShapeKind::Squircle, fill, .. }
+                if rect == bar_track.translate(-bar_track.width, 0.0) && fill == medium.palette.text.with_alpha(0.13).0)));
             assert_eq!(bar_on, bar_off, "bar slider draws identically with transparency on/off");
         }
     }
@@ -1838,12 +1980,13 @@ mod tests {
             .filter(|cmd| matches!(cmd, DrawCmd::GlassRail { .. }))
             .collect();
         assert_eq!(rails.len(), 1);
-        let DrawCmd::GlassRail { rect, center_x, travel_y, scale, tapered, thumb_transform, .. } = rails[0] else {
+        let DrawCmd::GlassRail { rect, center_x, travel_y, thumb_half_extents, scale, tapered, thumb_transform, .. } = rails[0] else {
             panic!("expected GlassRail");
         };
         assert_eq!(*rect, rest_layout.geometry.track_rect);
         assert_eq!(*center_x, 0.0);
         assert_eq!(*travel_y, [rest_layout.geometry.travel_rect.y, rest_layout.geometry.travel_rect.max_y()]);
+        assert_eq!(*thumb_half_extents, BRUSH_THUMB_SHAPE.half_extents());
         assert_eq!(*scale, rest_layout.geometry.scale);
         assert!(*tapered);
         assert_eq!(*thumb_transform, TransformId::ROOT);

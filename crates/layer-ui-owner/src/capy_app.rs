@@ -622,6 +622,7 @@ impl layer_canvas_host::composed::ComposedOverlay for UiOverlay {
 fn mask_shape_to_region(shape: ctk_render::BackdropMaskShape) -> BackdropRegion {
     match shape {
         ctk_render::BackdropMaskShape::Rounded { bounds, radii, circle } => BackdropRegion::rounded(bounds, radii, if circle { BackdropRegion::CIRCULAR } else { BackdropRegion::SQUIRCLE }),
+        ctk_render::BackdropMaskShape::Superellipse { bounds } => BackdropRegion::superellipse(bounds),
         ctk_render::BackdropMaskShape::Triangle { points, exterior } => BackdropRegion::triangle(points, exterior),
         ctk_render::BackdropMaskShape::Arc { center, radius, band, start, sweep, round_caps } => BackdropRegion::arc(center, radius, band, start, sweep).with_round_caps(round_caps),
         ctk_render::BackdropMaskShape::Rail { bounds, center_x_dp, travel_y_dp, thumb_y_dp, rail_scale, px_per_dp, tapered } => {

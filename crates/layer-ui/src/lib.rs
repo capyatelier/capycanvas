@@ -107,6 +107,7 @@ pub use export_presets::{ExportPresets, ExportPresetAction, ExportPresetView};
 mod export_dialog;
 pub use export_dialog::*;
 pub use layer_core::{FigurePaint, FigureShape, RulerKind};
+pub use layer_render::{BRUSH_THUMB_SHAPE, BrushThumbShape};
 mod navigator;
 pub use navigator::NavigatorGeometry;
 pub use session::tonal_selection::{TonalAction, TonalOptions};

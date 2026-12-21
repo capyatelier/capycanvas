@@ -313,7 +313,7 @@ const OUTPUT_WHITE_SCALE: f32 = {white_scale:.6};\n\
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, not(target_arch = "wasm32")))]
 fn color_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) -> String {
     format!("{BASE_COLOR_WGSL}\n{}", encode_prelude(format, color_space))
 }
@@ -475,7 +475,24 @@ fn shape_norm(v: vec2<f32>, is_circle: bool) -> f32 {
     return select(pnl_norm(v), length(v), is_circle);
 }
 
-fn local_shape_sdf(q: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, is_circle: bool) -> f32 {
+fn superellipse4_sdf(q: vec2<f32>, half: vec2<f32>) -> f32 {
+    let hs = max(half, vec2<f32>(1e-4));
+    let v = abs(q) / hs;
+    let q2 = v * v;
+    let q4 = q2 * q2;
+    let e = sqrt(sqrt(q4.x + q4.y));
+    let ge = q2 * v / (hs * max(e * e * e, 1e-6));
+    let gl = length(ge);
+    return select(-min(hs.x, hs.y), (e - 1.0) / gl, gl > 1e-6);
+}
+
+const SHAPE_SQUIRCLE: u32 = 0u;
+const SHAPE_CIRCLE: u32 = 1u;
+const SHAPE_SUPERELLIPSE: u32 = 2u;
+
+fn local_shape_sdf(q: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, shape_kind: u32) -> f32 {
+    if shape_kind == SHAPE_SUPERELLIPSE { return superellipse4_sdf(q, half); }
+    let is_circle = shape_kind == SHAPE_CIRCLE;
     let r = select(select(radii.x, radii.y, q.x > 0.0), select(radii.w, radii.z, q.x > 0.0), q.y > 0.0);
     let d = abs(q) - half + vec2<f32>(r);
     if r > 0.0 && d.x > 0.0 && d.y > 0.0 { return shape_norm(d, is_circle) - r; }
@@ -491,8 +508,8 @@ fn shape_local(pixel: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
     return pixel - (rect.xy + max(rect.zw, vec2<f32>(0.0)) * 0.5);
 }
 
-fn packed_shape_sdf(p: vec2<f32>, packed: vec3<u32>, is_circle: bool) -> f32 {
-    return local_shape_sdf(p, unpack_half_u16(packed.x), unpack_vec4_f16(packed.yz), is_circle);
+fn packed_shape_sdf(p: vec2<f32>, packed: vec3<u32>, shape_kind: u32) -> f32 {
+    return local_shape_sdf(p, unpack_half_u16(packed.x), unpack_vec4_f16(packed.yz), shape_kind);
 }
 
 fn concave_corner_arc(d_arc: f32, r: f32, corner_p: vec2<f32>, is_circle: bool) -> f32 {
@@ -500,8 +517,10 @@ fn concave_corner_arc(d_arc: f32, r: f32, corner_p: vec2<f32>, is_circle: bool) 
     return select(d_arc, max(d_arc, dist), r > 0.0);
 }
 
-fn signed_shape_sdf(q: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, is_circle: bool) -> f32 {
-    let d_convex = local_shape_sdf(q, half, max(radii, vec4<f32>(0.0)), is_circle);
+fn signed_shape_sdf(q: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, shape_kind: u32) -> f32 {
+    if shape_kind == SHAPE_SUPERELLIPSE { return superellipse4_sdf(q, half); }
+    let is_circle = shape_kind == SHAPE_CIRCLE;
+    let d_convex = local_shape_sdf(q, half, max(radii, vec4<f32>(0.0)), shape_kind);
     let size = half * 2.0;
     let p = q + half;
     var d_arc = concave_corner_arc(-1e9, -radii.x, p, is_circle);
@@ -511,8 +530,8 @@ fn signed_shape_sdf(q: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, is_circle: 
     return max(d_convex, d_arc);
 }
 
-fn packed_signed_shape_sdf(p: vec2<f32>, packed: vec3<u32>, is_circle: bool) -> f32 {
-    return signed_shape_sdf(p, unpack_half_u16(packed.x), unpack_vec4_f16(packed.yz), is_circle);
+fn packed_signed_shape_sdf(p: vec2<f32>, packed: vec3<u32>, shape_kind: u32) -> f32 {
+    return signed_shape_sdf(p, unpack_half_u16(packed.x), unpack_vec4_f16(packed.yz), shape_kind);
 }
 
 fn ring_arc_sdf(local_p: vec2<f32>, shape_a: vec4<f32>, shape_b: vec4<f32>) -> f32 {
@@ -541,7 +560,7 @@ fn ring_arc_sdf(local_p: vec2<f32>, shape_a: vec4<f32>, shape_b: vec4<f32>) -> f
 
 fn clip_cov(clip_p: vec2<f32>, packed: vec3<u32>, enabled: bool) -> f32 {
     if !enabled { return 1.0; }
-    return clamp(0.5 - packed_shape_sdf(clip_p, packed, false), 0.0, 1.0);
+    return clamp(0.5 - packed_shape_sdf(clip_p, packed, 0u), 0.0, 1.0);
 }
 
 fn aa_cov(d: f32, half_w: f32) -> f32 {
@@ -691,8 +710,9 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         fill = ui_to_output(fill);
         border = ui_to_output(border);
     }
-    let is_circle = inst.params.y > 0.5;
-    let flags = (select(0u, 1u, is_circle))
+    let shape_kind = u32(round(clamp(inst.params.y, 0.0, 2.0)));
+    let flags = (shape_kind & 1u)
+        | (((shape_kind >> 1u) & 1u) << 4u)
         | (select(0u, 2u, has_clip))
         | (select(0u, 4u, has_border))
         | (select(0u, 8u, padding_box))
@@ -727,9 +747,10 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
 
 fn shade(in: VertexOut) -> vec4<f32> {
     let flags = in.shape_packed.w;
+    let shape_kind = (flags & 1u) | (((flags >> 4u) & 1u) << 1u);
     let half = unpack_half_u16(in.shape_packed.x);
     let radii = unpack_vec4_f16(in.shape_packed.yz);
-    var d = local_shape_sdf(in.local_p, half, radii, (flags & 1u) != 0u);
+    var d = local_shape_sdf(in.local_p, half, radii, shape_kind);
     var pointer_coverage = 0.0;
     if in.tail.z > 0.0 {
         let vertical = in.tail.w == 1.0 || in.tail.w == 3.0;
@@ -748,7 +769,7 @@ fn shade(in: VertexOut) -> vec4<f32> {
     if (flags & 2u) != 0u {
         let clip_half = unpack_half_u16(in.clip_packed.x);
         let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
-        clip_alpha = clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, false), 0.0, 1.0);
+        clip_alpha = clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, 0u), 0.0, 1.0);
     }
     let fill = unpack_vec4_f16(in.colors_packed.xy);
     var out_color = fill;
@@ -817,10 +838,14 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let pixel = mix(rect.xy, rect.zw, c);
     let local_p = shape_local(pixel, inst.bounds);
     let inv_scale = select(1.41421356 / max(blur, 0.0001), -1.0, blur <= 0.001);
-    let flags = select(0u, 1u, inst.params.w > 0.5)
+    let shape_kind = u32(round(clamp(inst.params.w, 0.0, 2.0)));
+    let cutout_kind = u32(round(clamp(inst.extra.y, 0.0, 2.0)));
+    let flags = (shape_kind & 1u)
         | select(0u, 2u, inst.clip_rect.z >= 0.0)
         | select(0u, 4u, inst.cutout_rect.z >= 0.0)
-        | select(0u, 8u, inst.extra.y > 0.5);
+        | ((cutout_kind & 1u) << 3u)
+        | (((shape_kind >> 1u) & 1u) << 4u)
+        | (((cutout_kind >> 1u) & 1u) << 5u);
     let col = vec4<f32>(encode_ui_rgb(inst.color.rgb), clamp(inst.color.a, 0.0, 1.0));
     let shape_p = pack_shape(inst.bounds, inst.radii);
     return VertexOut(
@@ -834,16 +859,16 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     );
 }
 
-fn shadow_panel_mask(in: VertexOut, half: vec2<f32>, radii: vec4<f32>, is_circle: bool) -> f32 {
+fn shadow_panel_mask(in: VertexOut, half: vec2<f32>, radii: vec4<f32>, shape_kind: u32) -> f32 {
     let out_panel = abs(in.local_and_shadow_p.xy) - half;
     if max(out_panel.x, out_panel.y) < 0.5 {
-        return 1.0 - clamp(0.5 - local_shape_sdf(in.local_and_shadow_p.xy, half, radii, is_circle), 0.0, 1.0);
+        return 1.0 - clamp(0.5 - local_shape_sdf(in.local_and_shadow_p.xy, half, radii, shape_kind), 0.0, 1.0);
     }
     return 1.0;
 }
 
-fn shadow_falloff(in: VertexOut, half: vec2<f32>, radii: vec4<f32>, is_circle: bool) -> f32 {
-    let d = local_shape_sdf(in.local_and_shadow_p.zw, half, radii, is_circle) - bitcast<f32>(in.color_and_flags.w);
+fn shadow_falloff(in: VertexOut, half: vec2<f32>, radii: vec4<f32>, shape_kind: u32) -> f32 {
+    let d = local_shape_sdf(in.local_and_shadow_p.zw, half, radii, shape_kind) - bitcast<f32>(in.color_and_flags.w);
     let inv_scale = bitcast<f32>(in.shape_packed.w);
     if inv_scale < 0.0 { return select(0.0, 1.0, d <= 0.5); }
     let x = abs(d) * inv_scale;
@@ -855,28 +880,30 @@ fn shadow_falloff(in: VertexOut, half: vec2<f32>, radii: vec4<f32>, is_circle: b
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let flags = in.color_and_flags.z;
-    let is_circle = (flags & 1u) != 0u;
+    let shape_kind = (flags & 1u) | (((flags >> 4u) & 1u) << 1u);
     let half = unpack_half_u16(in.shape_packed.x);
     let radii = unpack_vec4_f16(in.shape_packed.yz);
-    var mask = shadow_panel_mask(in, half, radii, is_circle) * clip_cov(in.clip_and_cutout_p.xy, in.clip_packed, (flags & 2u) != 0u);
+    var mask = shadow_panel_mask(in, half, radii, shape_kind) * clip_cov(in.clip_and_cutout_p.xy, in.clip_packed, (flags & 2u) != 0u);
     if (flags & 4u) != 0u {
-        let cutout_d = packed_shape_sdf(in.clip_and_cutout_p.zw, in.cutout_packed, (flags & 8u) != 0u);
+        let cutout_kind = ((flags >> 3u) & 1u) | (((flags >> 5u) & 1u) << 1u);
+        let cutout_d = packed_shape_sdf(in.clip_and_cutout_p.zw, in.cutout_packed, cutout_kind);
         mask *= 1.0 - clamp(0.5 - cutout_d, 0.0, 1.0);
     }
     if mask <= 0.0 { discard; }
     let color_out = unpack_vec4_f16(in.color_and_flags.xy);
-    let alpha = clamp(color_out.a * shadow_falloff(in, half, radii, is_circle) * mask, 0.0, 1.0);
+    let alpha = clamp(color_out.a * shadow_falloff(in, half, radii, shape_kind) * mask, 0.0, 1.0);
     return vec4<f32>(color_out.rgb * alpha, alpha);
 }
 
 @fragment
 fn fs_mask(in: VertexOut) -> @location(0) vec4<f32> {
-    let is_circle = (in.color_and_flags.z & 1u) != 0u;
+    let flags = in.color_and_flags.z;
+    let shape_kind = (flags & 1u) | (((flags >> 4u) & 1u) << 1u);
     let half = unpack_half_u16(in.shape_packed.x);
     let radii = unpack_vec4_f16(in.shape_packed.yz);
-    let mask = shadow_panel_mask(in, half, radii, is_circle);
+    let mask = shadow_panel_mask(in, half, radii, shape_kind);
     if mask <= 0.0 { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
-    return vec4<f32>(clamp(shadow_falloff(in, half, radii, is_circle) * mask, 0.0, 1.0), 0.0, 0.0, 1.0);
+    return vec4<f32>(clamp(shadow_falloff(in, half, radii, shape_kind) * mask, 0.0, 1.0), 0.0, 0.0, 1.0);
 }
 "#;
 
@@ -1090,7 +1117,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let idx = in.inst_idx;
     let bounds = instances[idx].bounds;
     let fill_cfg = instances[idx].params;
-    let d = local_shape_sdf(in.local_p, bounds.zw * 0.5, pnl_radii(bounds, instances[idx].radii), fill_cfg.w > 0.5);
+    let shape_kind = u32(round(clamp(fill_cfg.w, 0.0, 2.0)));
+    let d = local_shape_sdf(in.local_p, bounds.zw * 0.5, pnl_radii(bounds, instances[idx].radii), shape_kind);
     let outer = clamp(0.5 - d, 0.0, 1.0) * clip_cov(in.clip_p, in.clip_packed.xyz, in.clip_packed.w != 0u);
     if outer <= 0.0 { discard; }
     let kind = u32(fill_cfg.x + 0.5);
@@ -1156,9 +1184,11 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         shape_a = vec4<f32>(inst.bounds.zw * 0.5, inst.params.x, inst.params.y);
         shape_b = pnl_radii(inst.bounds, inst.radii);
     }
+    let shape_kind = select(u32(round(clamp(inst.params.z, 0.0, 2.0))), 0u, is_ring);
     let flags = select(0u, 1u, is_ring)
-        | select(0u, 2u, !is_ring && inst.params.z > 0.5)
-        | select(0u, 4u, inst.clip_rect.z >= 0.0);
+        | ((shape_kind & 1u) << 1u)
+        | select(0u, 4u, inst.clip_rect.z >= 0.0)
+        | (((shape_kind >> 1u) & 1u) << 3u);
     return VertexOut(
         pixel_to_ndc(pixel), local_p, shape_local(pixel, inst.clip_rect),
         shape_a, shape_b, ui_to_output(inst.color),
@@ -1173,7 +1203,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (flags & 1u) != 0u {
         cov = aa_cov(ring_arc_sdf(in.local_p, in.shape_a, in.shape_b), in.shape_a.y);
     } else {
-        let d = local_shape_sdf(in.local_p, in.shape_a.xy, in.shape_b, (flags & 2u) != 0u);
+        let shape_kind = ((flags >> 1u) & 1u) | (((flags >> 3u) & 1u) << 1u);
+        let d = local_shape_sdf(in.local_p, in.shape_a.xy, in.shape_b, shape_kind);
         cov = max(clamp(0.5 - (d - in.shape_a.w), 0.0, 1.0) - clamp(0.5 - (d - in.shape_a.z), 0.0, 1.0), 0.0);
     }
     cov *= clip_cov(in.clip_p, in.clip_packed.xyz, (flags & 4u) != 0u);
@@ -1209,10 +1240,12 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let pixel = mix(min_p, max_p, quad_corner(vertex));
     let border_out = ui_to_output(inst.border_color);
     let signed_mode = inst.params.z > 0.5;
-    let flags = select(0u, 1u, inst.params.y > 0.5)
+    let shape_kind = u32(round(clamp(inst.params.y, 0.0, 2.0)));
+    let flags = (shape_kind & 1u)
         | select(0u, 2u, inst.clip_rect.z >= 0.0)
         | select(0u, 4u, inst.params.x > 0.0 && border_out.a > 0.0)
-        | select(0u, 8u, signed_mode);
+        | select(0u, 8u, signed_mode)
+        | (((shape_kind >> 1u) & 1u) << 4u);
     let radii = select(
         pnl_radii(inst.bounds, inst.radii),
         pnl_radii_signed(inst.bounds, inst.radii),
@@ -1232,12 +1265,13 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
 
 fn shade(in: VertexOut) -> vec4<f32> {
     let flags = in.clip_packed.w;
-    let is_circle = (flags & 1u) != 0u;
+    let shape_kind = (flags & 1u) | (((flags >> 4u) & 1u) << 1u);
+    let is_circle = shape_kind == 1u;
     let half = in.size_and_bw.xy;
     var d_outer = 0.0;
     var d_border = 0.0;
     if (flags & 8u) != 0u {
-        d_outer = signed_shape_sdf(in.local_p, half, in.radii, is_circle);
+        d_outer = signed_shape_sdf(in.local_p, half, in.radii, shape_kind);
         d_border = d_outer;
     } else {
         let size = half * 2.0;
@@ -1751,6 +1785,46 @@ fn compile_lazy_pipeline(device: &wgpu::Device, spec: LazyPipelineSpec<'_>) -> C
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_ui_shaders(extra_modules: &[(&str, &str)]) {
+    let check = |label: &str, src: &str| {
+        let module = wgpu::naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("{label}: WGSL parse failed: {}", e.emit_to_string(src)));
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{label}: WGSL validation failed: {e:?}"));
+    };
+    check("window_corner_mask", WINDOW_CORNER_MASK_WGSL);
+    for (format, space) in [
+        (wgpu::TextureFormat::Bgra8Unorm, SurfaceColorSpace::Srgb),
+        (wgpu::TextureFormat::Rgba8UnormSrgb, SurfaceColorSpace::Srgb),
+        (wgpu::TextureFormat::Rgba16Float, SurfaceColorSpace::ExtendedLinearSrgb),
+    ] {
+        let color = color_prelude(format, space);
+        let prelude = shared_prelude(&color);
+        check(&format!("quad_solid ({format:?}/{space:?})"), &format!("{color}\n{QUAD_SOLID_WGSL}"));
+        for &(name, body) in [
+            ("quad_sdf", QUAD_SDF_WGSL),
+            ("shadow_sdf", SHADOW_SDF_WGSL),
+            ("fill", FILL_WGSL),
+            ("stroke", STROKE_WGSL),
+            ("concave", CONCAVE_WGSL),
+            ("polyline", POLYLINE_WGSL),
+            ("glyph", GLYPH_WGSL),
+            ("image", IMAGE_WGSL),
+        ]
+        .iter()
+        .chain(extra_modules.iter())
+        {
+            check(&format!("{name} ({format:?}/{space:?})"), &format!("{prelude}\n{body}"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1792,5 +1866,11 @@ mod tests {
         assert!(vert.contains("globals.window_clip"));
         assert!(!frag.contains("globals."));
         assert_eq!(std::mem::size_of::<GlobalsUniform>(), 64);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ui_sdf_shaders_validate_in_naga() {
+        validate_ui_shaders(&[]);
     }
 }

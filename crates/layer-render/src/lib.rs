@@ -26,6 +26,27 @@ pub use outline::{TipOutline, mask_outline};
 pub use telemetry::{FrameRate, FrameRateSource, GlassLatency, PresentationRate, RendererTelemetry, TimingSamples,
     GpuAdapter, GpuMemory, GpuMemoryKind, MemoryPeak, MemoryPool, MemorySnapshot, MemoryBudgetSummary, ProcessMemory, ProcessMemoryKind};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrushThumbShape {
+    pub along: f32,
+    pub across: f32,
+    pub corner_radius: f32,
+    pub exponent: f32,
+}
+
+impl BrushThumbShape {
+    pub const fn half_extents(self) -> [f32; 2] {
+        [self.across * 0.5, self.along * 0.5]
+    }
+}
+
+pub const BRUSH_THUMB_SHAPE: BrushThumbShape = BrushThumbShape {
+    along: 12.0,
+    across: 28.0,
+    corner_radius: 6.0,
+    exponent: 4.0,
+};
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ReadySubmission { turn: u64, packet: u64 }
 impl ReadySubmission {
@@ -2519,6 +2540,14 @@ mod tests {
         fn a_ready_frame_cannot_report_preparation_pending() {
             let document = document();let mut renderer = Renderer { ready: true, fail: Some("preparation pending"), ..Default::default() };
             let _ = renderer.submit_when_ready(packet(&document), None);
+        }
+        #[test]
+        fn brush_thumb_shape_is_a_fourth_power_superellipse_profile() {
+            assert_eq!(BRUSH_THUMB_SHAPE.along, 12.0);
+            assert_eq!(BRUSH_THUMB_SHAPE.across, 28.0);
+            assert_eq!(BRUSH_THUMB_SHAPE.corner_radius, BRUSH_THUMB_SHAPE.along * 0.5);
+            assert_eq!(BRUSH_THUMB_SHAPE.exponent, 4.0);
+            assert_eq!(BRUSH_THUMB_SHAPE.half_extents(), [14.0, 6.0]);
         }
     }
 

@@ -28,6 +28,7 @@ pub struct ChromeConfigure {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BackdropMaskShape {
     Rounded { bounds: [f32; 4], radii: [f32; 4], circle: bool },
+    Superellipse { bounds: [f32; 4] },
     Triangle { points: [f32; 6], exterior: u32 },
     Arc { center: [f32; 2], radius: f32, band: f32, start: f32, sweep: f32, round_caps: bool },
     Rail { bounds: [f32; 4], center_x_dp: f32, travel_y_dp: [f32; 2], thumb_y_dp: f32, rail_scale: f32, px_per_dp: f32, tapered: bool },
@@ -873,7 +874,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                 if let Some((_, _, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) {
                     let bw = scaled_thickness(&scene.transforms, *transform, *border_width, scale);
                     push_fill_or_border(&mut out.ink, px, vis, fill[3] * opacity, border_color[3] * opacity, bw);
-                    covered |= fill[3] * opacity >= 0.999 && vis.expand(1.0).intersect(viewport) == viewport && matches!(cmd, DrawCmd::QuadSdf { radii, .. } if radii.0 == [0.0; 4]);
+                    covered |= fill[3] * opacity >= 0.999 && vis.expand(1.0).intersect(viewport) == viewport && matches!(cmd, DrawCmd::QuadSdf { radii, shape, .. } if radii.0 == [0.0; 4] && *shape != ShapeKind::Superellipse);
                 }
             }
             DrawCmd::Popover { outline, fill, border_color, border_width, glass, contrast, transform, clip, .. } => {
@@ -943,7 +944,11 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                 let strength = if contrast.is_some() { opacity * tint[3] } else { opacity };
                 if strength > 0.0 {
                     let r_px = radii.scale(avg_world_scale(&scene.transforms, *transform, scale)).0;
-                    let mask_shape = BackdropMaskShape::Rounded { bounds: px.to_array(), radii: r_px, circle: *shape == ShapeKind::Circle };
+                    let mask_shape = match *shape {
+                        ShapeKind::Superellipse => BackdropMaskShape::Superellipse { bounds: px.to_array() },
+                        ShapeKind::Circle => BackdropMaskShape::Rounded { bounds: px.to_array(), radii: r_px, circle: true },
+                        ShapeKind::Squircle => BackdropMaskShape::Rounded { bounds: px.to_array(), radii: r_px, circle: false },
+                    };
                     let probe = at_rest(scene.transforms.transform_rect(*transform, *rect), scene.transforms.world_scale(*transform)).scale(scale).to_array();
                     let body = if covered { 1.0 } else { strength };
                     push_layer_mask(out, layer, BackdropMask { shape: mask_shape, strength: body, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: 0 });
@@ -1004,7 +1009,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                 }
                 if contrast.is_none() && tint[3] * opacity > 0.0 { out.ink.push(vis); }
             }
-            DrawCmd::GlassRail { center_x, travel_y, scale: rail_scale, tapered, thumb_transform, transform, clip, .. } => {
+            DrawCmd::GlassRail { center_x, travel_y, thumb_half_extents, scale: rail_scale, tapered, thumb_transform, transform, clip, .. } => {
                 let (off, wscale) = (device_offset(&scene.transforms, *transform, scale), scene.transforms.world_scale(*transform));
                 let (thumb_off, thumb_wscale) = (device_offset(&scene.transforms, *thumb_transform, scale), scene.transforms.world_scale(*thumb_transform));
                 let sc_dp = rail_scale.max(0.0) * (wscale[0] + wscale[1]) * 0.5;
@@ -1014,8 +1019,8 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                 let ty1 = travel_y[1] * wscale[1] + off[1];
                 let (ty0_dp, ty1_dp) = (ty0.min(ty1), ty0.max(ty1));
                 let thumb_y_dp = travel_y[1] * thumb_wscale[1] + thumb_off[1];
-                let half_w = 14.0 * sc_dp;
-                let cap_y = 6.0 * sc_dp;
+                let half_w = thumb_half_extents[0].max(0.0) * sc_dp;
+                let cap_y = thumb_half_extents[1].max(0.0) * sc_dp;
                 let shadow_pad = 20.4;
                 let outer_px = Rect::from_min_max(
                     (center_x_dp - half_w - shadow_pad) * scale - 1.0,

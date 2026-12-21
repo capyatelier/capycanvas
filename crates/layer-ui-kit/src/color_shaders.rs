@@ -468,7 +468,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (flags & 8u) != 0u {
         let clip_half = unpack_half_u16(in.clip_packed.x);
         let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
-        clip = clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, false), 0.0, 1.0);
+        clip = clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, SHAPE_SQUIRCLE), 0.0, 1.0);
     }
     let kind = flags & 7u;
     let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
@@ -520,7 +520,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             let r_tri = size * 0.38 * 0.94;
             let half_sq = r_tri * 0.7071067812;
             let sq_r = min(size * 0.02, 6.0 * max(in.params2.z, 1.0));
-            field_cov = clamp(0.5 - local_shape_sdf(rel, vec2<f32>(half_sq), vec4<f32>(sq_r), true), 0.0, 1.0);
+            field_cov = clamp(0.5 - local_shape_sdf(rel, vec2<f32>(half_sq), vec4<f32>(sq_r), SHAPE_CIRCLE), 0.0, 1.0);
             if field_cov > 0.0 {
                 let s = clamp((rel.x + half_sq) / max(2.0 * half_sq, 1.0), 0.0, 1.0);
                 let v = clamp(1.0 - (rel.y + half_sq) / max(2.0 * half_sq, 1.0), 0.0, 1.0);
@@ -584,7 +584,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if kind == 5u {
         let radius = in.params1.x;
         let is_circle = in.params1.y > 0.5;
-        let sd = local_shape_sdf(in.local_p_and_t.xy, half, vec4<f32>(radius), is_circle);
+        let sd = local_shape_sdf(in.local_p_and_t.xy, half, vec4<f32>(radius), select(SHAPE_SQUIRCLE, SHAPE_CIRCLE, is_circle));
         let cov = clamp(0.5 - sd, 0.0, 1.0);
         if cov <= 0.0 {
             return vec4<f32>(0.0);
@@ -601,7 +601,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     if kind == 1u {
         let r = select(min(half.x, half.y), in.params1.z, in.params1.z > 0.0);
-        let pill_cov = clamp(0.5 - local_shape_sdf(in.local_p_and_t.xy, half, vec4<f32>(r), false), 0.0, 1.0);
+        let pill_cov = clamp(0.5 - local_shape_sdf(in.local_p_and_t.xy, half, vec4<f32>(r), SHAPE_SQUIRCLE), 0.0, 1.0);
         let ev = mix(in.params0.w, in.params1.x, t);
         let lin = in.params0.rgb * exp2(ev);
         let mapped = map_picker_linear(lin, in.params1.y, in.params2.x, in.params2.y);
@@ -609,7 +609,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     let r = select(min(half.x, half.y), in.params0.w, in.params0.w > 0.0);
-    let pill_cov = clamp(0.5 - local_shape_sdf(in.local_p_and_t.xy, half, vec4<f32>(r), false), 0.0, 1.0);
+    let pill_cov = clamp(0.5 - local_shape_sdf(in.local_p_and_t.xy, half, vec4<f32>(r), SHAPE_SQUIRCLE), 0.0, 1.0);
     let ty = clamp(in.local_p_and_t.w, 0.0, 1.0);
     let sv_lin = sdr_decode(hsv_to_rgb(fract(in.params0.x / 360.0), t, 1.0 - ty)) * max(in.params0.y, 0.0);
     let mapped = map_picker_linear(sv_lin, in.params0.z, in.params1.x, in.params1.y);
@@ -684,10 +684,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (flags & 1u) != 0u {
         let clip_half = unpack_half_u16(in.clip_packed.x);
         let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
-        clip = clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, false), 0.0, 1.0);
+        clip = clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, SHAPE_SQUIRCLE), 0.0, 1.0);
     }
     let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
-    let pill_cov = clamp(0.5 - local_shape_sdf(in.local_p_and_t.xy, half, in.radii, false), 0.0, 1.0);
+    let pill_cov = clamp(0.5 - local_shape_sdf(in.local_p_and_t.xy, half, in.radii, SHAPE_SQUIRCLE), 0.0, 1.0);
     if pill_cov <= 0.0 {
         return vec4<f32>(0.0);
     }
@@ -1156,6 +1156,21 @@ impl CustomRenderNode for GradientBarNode {
         self.batch.gpu_bytes()
             + buf_capacity(&self.bake_stops_buf)
             + buf_capacity(&self.direct_stops_buf)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_color_and_gradient_shaders_validate_in_naga() {
+        let color = ColorControlNode::wgsl_body();
+        let gradient = GradientBarNode::wgsl_body();
+        ctk_render::validate_ui_shaders(&[
+            ("capy color_control", &color),
+            ("capy gradient_bar", &gradient),
+        ]);
     }
 }
 

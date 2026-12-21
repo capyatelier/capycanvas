@@ -324,6 +324,19 @@ fn color_bubble_coverage(p: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, axis
     return clamp(.5 - distance, 0., 1.);
 }
 
+fn superellipse_coverage(p: vec2<f32>, b: vec4<f32>) -> f32 {
+    let hs = max(b.zw * 0.5, vec2<f32>(1e-4));
+    let q = p - (b.xy + hs);
+    let v = abs(q) / hs;
+    let q2 = v * v;
+    let q4 = q2 * q2;
+    let e = sqrt(sqrt(q4.x + q4.y));
+    let ge = q2 * v / (hs * max(e * e * e, 1e-6));
+    let gl = length(ge);
+    let d = select(-min(hs.x, hs.y), (e - 1.0) / gl, gl > 1e-6);
+    return clamp(0.5 - d, 0.0, 1.0);
+}
+
 fn region_coverage(p: vec2<f32>, b: vec4<f32>, radii: vec4<f32>, shape: vec4<f32>) -> f32 {
     let n = shape.x;
     var coverage: f32;
@@ -341,6 +354,8 @@ fn region_coverage(p: vec2<f32>, b: vec4<f32>, radii: vec4<f32>, shape: vec4<f32
                 coverage=min(coverage,clamp(.5+boundary,0.,1.));
             }
         }
+    } else if n < -1.0 && n > -1.25 {
+        coverage = superellipse_coverage(p, b);
     } else if n == -1. {
         coverage = color_bubble_coverage(p, b, radii, shape.zw);
     } else if n > -0.75 && n < 0.5 {
@@ -565,6 +580,7 @@ struct RailGlassUniform {
     clip_radii1: vec4<f32>,
     quad0: vec4<f32>,
     quad1: vec4<f32>,
+    thumb_shape: vec4<f32>,
 };
 
 @group(0) @binding(3) var rail_sharp: texture_2d<f32>;
@@ -725,17 +741,24 @@ fn rail_sd_rail_geom(p: vec2<f32>, r: vec4<f32>, sc: f32, tapered: bool) -> f32 
     return x - mix(8.0 * sc, wb, clamp((p.y - yt) / max(yb - yt, 1e-4), 0.0, 1.0));
 }
 
-fn rail_knob_e_geom(p: vec2<f32>, c: vec2<f32>, sc: f32) -> vec3<f32> {
-    let hs = vec2<f32>(14.0, 6.0) * sc;
+fn rail_knob_e_geom(p: vec2<f32>, c: vec2<f32>, sc: f32, thumb_shape: vec4<f32>) -> vec3<f32> {
+    let hs = thumb_shape.xy * sc;
     let v = (p - c) / hs;
-    let q4 = v * v * v * v;
-    let e = sqrt(sqrt(q4.x + q4.y));
-    let ge = v * v * v / (hs * max(e * e * e, 1e-6));
+    let exp_n = thumb_shape.w;
+    if abs(exp_n - 4.0) < 1e-4 {
+        let q4 = v * v * v * v;
+        let e = sqrt(sqrt(q4.x + q4.y));
+        let ge = v * v * v / (hs * max(e * e * e, 1e-6));
+        return vec3<f32>(e, ge);
+    }
+    let a = abs(v);
+    let e = pow(pow(a.x, exp_n) + pow(a.y, exp_n), 1.0 / exp_n);
+    let ge = sign(v) * pow(a, vec2<f32>(exp_n - 1.0)) / (hs * max(pow(e, exp_n - 1.0), 1e-6));
     return vec3<f32>(e, ge);
 }
 
 fn rail_knob_sd_geom(p: vec2<f32>, r: vec4<f32>, sc: f32) -> f32 {
-    let k = rail_knob_e_geom(p, vec2<f32>(r.x, r.w), sc);
+    let k = rail_knob_e_geom(p, vec2<f32>(r.x, r.w), sc, RAIL_THUMB_SHAPE);
     return (k.x - 1.0) / max(length(k.yz), 1e-4);
 }
 
@@ -760,7 +783,7 @@ fn rail_thumb_c(i: u32) -> vec2<f32> {
 
 fn rail_sd_thumb(p: vec2<f32>, i: u32) -> f32 {
     let sc = rail_meta(i).x;
-    return rail_sd_rbox(p - rail_thumb_c(i), vec2<f32>(14.0, 6.0) * sc, 6.0 * sc);
+    return rail_sd_rbox(p - rail_thumb_c(i), rail_u.thumb_shape.xy * sc, rail_u.thumb_shape.z * sc);
 }
 
 fn rail_slope_at(x: f32) -> f32 {
@@ -827,13 +850,13 @@ fn rail_scene_at(q: vec2<f32>) -> vec3<f32> {
 }
 
 fn rail_knob_e(p: vec2<f32>, i: u32) -> vec3<f32> {
-    return rail_knob_e_geom(p, rail_thumb_c(i), rail_meta(i).x);
+    return rail_knob_e_geom(p, rail_thumb_c(i), rail_meta(i).x, rail_u.thumb_shape);
 }
 
 fn rail_thumb_layer_k(col: vec3<f32>, p: vec2<f32>, i: u32, k: vec3<f32>, d: f32) -> vec3<f32> {
     let c0 = rail_thumb_c(i);
     let sc = rail_meta(i).x;
-    let bz = 6.0 * sc;
+    let bz = rail_u.thumb_shape.z * sc;
     let n2 = k.yz / max(length(k.yz), 1e-5);
     let xb = clamp(max(1.0 - k.x, 0.5 * length(k.yz) / rail_u.params0.z), 0.0, 1.0);
     let sl = min(rail_slope_at(xb) * RAIL_THICK * bz * length(k.yz), 6.0);

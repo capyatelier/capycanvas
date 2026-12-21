@@ -927,6 +927,7 @@ fn glass_rail_bounds_and_transform_remap() {
         rect: Rect::new(-20.0, 100.0, 40.0, 192.0),
         center_x: 0.0,
         travel_y: [100.0 + 6.0 * sc, 292.0 - 6.0 * sc],
+        thumb_half_extents: [14.0, 6.0],
         scale: sc,
         tapered: true,
         thumb_transform: thumb,
@@ -939,6 +940,24 @@ fn glass_rail_bounds_and_transform_remap() {
     assert!((bounds.max_x() - (20.0 + 12.0 + 21.0)).abs() < 1e-3);
     assert!((bounds.y - (100.0 + 4.0 - 21.0)).abs() < 1e-3);
     assert!((bounds.max_y() - (292.0 + 4.0 + 21.0)).abs() < 1e-3);
+
+    let wider = DrawCmd::GlassRail {
+        rect: Rect::new(-8.0, 100.0, 16.0, 192.0),
+        center_x: 0.0,
+        travel_y: [110.0, 282.0],
+        thumb_half_extents: [22.0, 9.0],
+        scale: 1.0,
+        tapered: true,
+        thumb_transform: thumb,
+        transform: parent,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    let wider_bounds = wider.world_bounds(&transforms);
+    assert!((wider_bounds.x - (-22.0 + 12.0 - 21.0)).abs() < 1e-3);
+    assert!((wider_bounds.max_x() - (22.0 + 12.0 + 21.0)).abs() < 1e-3);
+    assert!((wider_bounds.y - (100.0 + 4.0 - 21.0)).abs() < 1e-3);
+    assert!((wider_bounds.max_y() - (292.0 + 4.0 + 21.0)).abs() < 1e-3);
 
     let mut scene = crate::SceneTransaction::empty(Size::new(390.0, 844.0), 2.0);
     scene.transforms = transforms;
@@ -953,4 +972,13 @@ fn glass_rail_bounds_and_transform_remap() {
 
     cmd.remap_transforms(|id| if id == thumb { TransformId::ROOT } else { id });
     assert!(matches!(cmd, DrawCmd::GlassRail { thumb_transform, .. } if thumb_transform == TransformId::ROOT));
+}
+
+#[test]
+fn superellipse_shape_matches_fourth_power_profile() {
+    let rect = Rect::new(-14.0, -6.0, 28.0, 12.0);
+    assert!(crate::rect_contains_shape(rect, ShapeKind::Superellipse, Radii::ZERO, [13.0, 3.75]));
+    assert!(!crate::rect_contains_shape(rect, ShapeKind::Superellipse, Radii::ZERO, [12.0, 5.5]));
+    assert!(!crate::rect_contains_shape(rect, ShapeKind::Superellipse, Radii::ZERO, [13.0, 4.5]));
+    assert!(!crate::rect_contains_shape(rect, ShapeKind::Circle, Radii::uniform(6.0), [13.0, 3.75]));
 }

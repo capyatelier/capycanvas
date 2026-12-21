@@ -710,7 +710,14 @@ pub struct ToolbarSliderPaint {
     pub radius: f32,
 }
 pub const TOOLBAR_SLIDER_PAINT: ToolbarSliderPaint = ToolbarSliderPaint {
-    inset: 2., cross: 18., wide: 8., narrow: 2.5, tip: [3., 1.], mark: [14., 2.], thumb: [12., 28.], radius: 4.,
+    inset: 2.,
+    cross: 18.,
+    wide: 8.,
+    narrow: 2.5,
+    tip: [3., 1.],
+    mark: [14., 2.],
+    thumb: [layer_render::BRUSH_THUMB_SHAPE.along, layer_render::BRUSH_THUMB_SHAPE.across],
+    radius: 4.,
 };
 
 pub fn toolbar_slider_dragging(moved: bool, delta: [f32; 2]) -> bool {
