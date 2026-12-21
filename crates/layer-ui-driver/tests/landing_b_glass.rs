@@ -1559,7 +1559,7 @@ fn skipped_elevated_close_clears_old_shadow_on_retained_target() {
                 outline: ctk_scene::PopupOutline { rect: mr, radius: 12.0, shape: ShapeKind::Squircle, pointer: None },
                 background_clip: ctk_scene::BackgroundClip::BorderBox,
                 fill: [0.18, 0.18, 0.2, 0.85], border_color: [1.0, 1.0, 1.0, 0.12], border_width: 1.0,
-                glass: Some(GlassMode::ElevatedBlur), transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+                glass: Some(GlassMode::ElevatedBlur), contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
             });
             list.layers.push(ctk_scene::RetainedLayer {
                 id: i as u64 + 1, revision: 1, start, end: list.commands.len(),
@@ -1659,7 +1659,7 @@ fn recheck2_high1_half_label_split_preserves_undamaged_half_with_panel_and_menu(
                     outline: ctk_scene::PopupOutline { rect: Rect::new(112.0, 112.0, 160.0, 144.0), radius: 12.0, shape: ShapeKind::Squircle, pointer: None },
                     background_clip: ctk_scene::BackgroundClip::BorderBox,
                     fill: [0.2, 0.22, 0.28, 0.85], border_color: [0.0; 4], border_width: 0.0,
-                    glass: (mode == 1).then_some(GlassMode::ElevatedBlur),
+                    glass: (mode == 1).then_some(GlassMode::ElevatedBlur), contrast: None,
                     transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
                 });
                 list.layers.push(ctk_scene::RetainedLayer {

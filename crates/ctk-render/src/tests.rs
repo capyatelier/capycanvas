@@ -3674,7 +3674,7 @@ fn popover_elevated_glass_emits_body_and_arrow_masks_keeps_own_shadow_and_skips_
             outline: PopupOutline { rect: body, radius: 15.0, shape: ShapeKind::Squircle, pointer: Some(pointer) },
             background_clip: BackgroundClip::PaddingBox,
             fill: [0.25, 0.25, 0.25, 0.88], border_color: [0.0, 0.0, 0.0, 0.14], border_width: 1.0,
-            glass: Some(GlassMode::ElevatedBlur),
+            glass: Some(GlassMode::ElevatedBlur), contrast: None,
             transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
         });
         let mut transforms = TransformTree::new();
@@ -3702,7 +3702,7 @@ fn popover_elevated_glass_emits_body_and_arrow_masks_keeps_own_shadow_and_skips_
         outline: PopupOutline::rectangular(Rect::new(40.0, 40.0, 120.0, 80.0)),
         background_clip: BackgroundClip::PaddingBox,
         fill: [0.25, 0.25, 0.25, 1.0], border_color: [0.0; 4], border_width: 1.0,
-        glass: None,
+        glass: None, contrast: None,
         transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
     });
     let mut transforms = TransformTree::new();
@@ -3719,7 +3719,7 @@ fn elevated_menu_glass_forces_split_through_fade_out_and_reserves_last_slot_on_o
         outline: PopupOutline { rect, radius: 15.0, shape: ShapeKind::Squircle, pointer: None },
         background_clip: BackgroundClip::PaddingBox,
         fill: [0.25, 0.25, 0.25, 0.88], border_color: [0.0; 4], border_width: 1.0,
-        glass: Some(GlassMode::ElevatedBlur),
+        glass: Some(GlassMode::ElevatedBlur), contrast: None,
         transform: tx, clip: None, effect,
     };
     let make_panel = |rect: Rect, tx: TransformId| DrawCmd::GlassPanel {
@@ -4607,7 +4607,7 @@ fn review_high1_prefilled_elevated_target_clears_halo_and_age_zero_old_menu() {
             outline: PopupOutline { rect: mr, radius: 12.0, shape: ShapeKind::Squircle, pointer: None },
             background_clip: ctk_scene::BackgroundClip::BorderBox,
             fill: [0.18, 0.18, 0.2, 0.85], border_color: [1.0, 1.0, 1.0, 0.12], border_width: 1.0,
-            glass: Some(GlassMode::ElevatedBlur), transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            glass: Some(GlassMode::ElevatedBlur), contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
         });
         list.layers.push(ctk_scene::RetainedLayer {
             id: 1, revision: 1, start, end: list.commands.len(),
@@ -4722,7 +4722,7 @@ fn menu_over_floating_panel_close_never_triggers_spurious_base_full_redraw() {
                 outline: ctk_scene::PopupOutline { rect: mr, radius: 12.0, shape: ShapeKind::Squircle, pointer: None },
                 background_clip: ctk_scene::BackgroundClip::BorderBox,
                 fill: [0.18, 0.18, 0.2, 0.85], border_color: [1.0, 1.0, 1.0, 0.12], border_width: 1.0,
-                glass: Some(GlassMode::ElevatedBlur), transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+                glass: Some(GlassMode::ElevatedBlur), contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
             });
             list.layers.push(ctk_scene::RetainedLayer {
                 id: 1, revision: 1, start, end: list.commands.len(),
@@ -4760,4 +4760,50 @@ fn menu_over_floating_panel_close_never_triggers_spurious_base_full_redraw() {
     assert!(!o5.elevated_damage[1].is_empty(), "2->1 must report closed menu damage");
     let o6 = run(&make(true, None, false));
     assert!(!o6.profile.full_redraw && o6.base_damage.is_empty(), "frame after 2->1 must not full-redraw base");
+}
+
+#[test]
+fn popover_contrast_glass_matches_glass_panel_masks_and_fallback() {
+    use ctk_scene::{BackgroundClip, ContrastSide, PopupOutline};
+
+    let rect = Rect::new(40.0, 40.0, 140.0, 100.0);
+    let rule = contrast(1.0, ContrastSide::Darker, None);
+    let tint = [0.22, 0.24, 0.28, 0.78];
+
+    let mut panel_list = DisplayList::new(Size::new(320.0, 240.0), 1.0);
+    panel_list.push(DrawCmd::GlassPanel {
+        rect,
+        radii: Radii::uniform(15.0),
+        shape: ShapeKind::Squircle,
+        tint,
+        border_color: [0.0; 4],
+        border_width: 0.0,
+        mode: GlassMode::CanvasBlur,
+        contrast: Some(rule),
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    let mut pop_list = DisplayList::new(Size::new(320.0, 240.0), 1.0);
+    pop_list.push(DrawCmd::Popover {
+        outline: PopupOutline { rect, radius: 15.0, shape: ShapeKind::Squircle, pointer: None },
+        background_clip: BackgroundClip::PaddingBox,
+        fill: tint,
+        border_color: [0.0; 4],
+        border_width: 0.0,
+        glass: Some(GlassMode::CanvasBlur),
+        contrast: Some(rule),
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+
+    let mut tf1 = TransformTree::new();
+    tf1.resolve();
+    let mut tf2 = TransformTree::new();
+    tf2.resolve();
+    let panel_cls = crate::classify_glass(&SceneTransaction { transforms: tf1, ..empty_tx(panel_list, ClipTree::new()) }, [320, 240]);
+    let pop_cls = crate::classify_glass(&SceneTransaction { transforms: tf2, ..empty_tx(pop_list, ClipTree::new()) }, [320, 240]);
+    assert_eq!(pop_cls.masks, panel_cls.masks);
+    assert_eq!(pop_cls.fallbacks, panel_cls.fallbacks);
 }

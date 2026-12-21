@@ -424,7 +424,7 @@ pub struct PanelPopover { pub outline: ctk_scene::PopupOutline, pub content: Rec
 impl PanelPopover {
     fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect, width: f32, height: f32) -> Self {
         let menu = theme.popup_menu_style(crate::CapyMenu::Button, None);
-        let inset = theme.metrics.spacing.panel_inset + menu.surface_border.width;
+        let inset = theme.metrics.spacing.panel_inset + menu.surface.border.width;
         let surface = ctk::PopoverSurface::place(opener, ctk_scene::Size::new(width + inset*2., height + inset*2.),
             viewport, theme.metrics.spacing.panel_inset, &menu);
         ctx.record_damage(surface.ink_bounds(&menu).intersect(viewport));

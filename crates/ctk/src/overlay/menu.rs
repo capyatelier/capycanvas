@@ -36,7 +36,7 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
         surface.paint(ctx, base);
         let pane = surface.outline.rect;
         let rows = self.popup.row_clip(pane);
-        ctx.with_clip(rows, Radii::uniform((base.surface_radius - (rows.y-pane.y)).max(0.)), |ctx| self.paint_rows(ctx, theme, base, pane, focus_visible));
+        ctx.with_clip(rows, Radii::uniform((base.surface.radius - (rows.y-pane.y)).max(0.)), |ctx| self.paint_rows(ctx, theme, base, pane, focus_visible));
     }
 
     fn paint_rows<T, O, Th: MenuCatalog<Class = C>>(
@@ -240,7 +240,7 @@ mod tests {
 
         assert_ne!(hover.item_fill, rest.item_fill);
         assert_ne!(pressed.item_fill, hover.item_fill);
-        assert_eq!(focused.surface_fill, rest.surface_fill);
+        assert_eq!(focused.surface.tint, rest.surface.tint);
         assert_ne!(selected.item_fill, rest.item_fill);
         assert_ne!(disabled.text_color, rest.text_color);
 
@@ -267,7 +267,7 @@ mod tests {
         let dark = DefaultTheme::dark();
         let light_style = light.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
         let dark_style = dark.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
-        assert_ne!(light_style.surface_fill, dark_style.surface_fill);
+        assert_ne!(light_style.surface.tint, dark_style.surface.tint);
 
         let heading = PopupItemSpec::heading("View");
         let mut checked = PopupItemSpec::command("Grid", Some(1u32));
@@ -307,7 +307,7 @@ mod tests {
             DrawCmd::Popover { fill, .. } => Some(*fill),
             _ => None,
         });
-        assert_eq!(surface_fill, Some(light_style.surface_fill.0));
+        assert_eq!(surface_fill, Some(light_style.surface.tint.0));
         assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));
         assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { .. })));
 

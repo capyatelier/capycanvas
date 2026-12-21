@@ -874,40 +874,49 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                     covered |= fill[3] * opacity >= 0.999 && vis.expand(1.0).intersect(viewport) == viewport && matches!(cmd, DrawCmd::QuadSdf { radii, .. } if radii.0 == [0.0; 4]);
                 }
             }
-            DrawCmd::Popover { outline, fill, border_color, border_width, glass, transform, clip, .. } => {
+            DrawCmd::Popover { outline, fill, border_color, border_width, glass, contrast, transform, clip, .. } => {
                 let px = device_rect(&scene.transforms, *transform, outline.bounds(), scale).scale(scale);
                 let Some((_, _, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) else { continue };
+                let is_contrast = glass.is_some() && contrast.is_some();
                 if glass.is_some() {
-                    let wscale = scene.transforms.world_scale(*transform);
-                    let body_px = device_rect(&scene.transforms, *transform, outline.rect, scale).scale(scale);
-                    let r_px = outline.radius * avg_world_scale(&scene.transforms, *transform, scale);
-                    let strength = if covered { 1.0 } else { opacity };
-                    if let Some((bcr, bcrr, _)) = resolve_clipped_px(&out.clips, *clip, body_px, viewport) {
+                    let raw_strength = if is_contrast { opacity * fill[3] } else { opacity };
+                    if raw_strength > 0.0 {
+                        let wscale = scene.transforms.world_scale(*transform);
+                        let body_px = device_rect(&scene.transforms, *transform, outline.rect, scale).scale(scale);
+                        let r_px = outline.radius * avg_world_scale(&scene.transforms, *transform, scale);
+                        let strength = if covered { 1.0 } else { raw_strength };
                         let probe = at_rest(scene.transforms.transform_rect(*transform, outline.rect), wscale).scale(scale).to_array();
-                        let shape = BackdropMaskShape::Rounded {
-                            bounds: body_px.to_array(),
-                            radii: [r_px; 4],
-                            circle: outline.shape == ShapeKind::Circle,
-                        };
-                        push_layer_mask(out, layer, BackdropMask { shape, strength, contrast: None, probe, clip_rect: bcr, clip_radii: bcrr, mesh_id: 0 });
+                        if let Some((bcr, bcrr, _)) = resolve_clipped_px(&out.clips, *clip, body_px, viewport) {
+                            let shape = BackdropMaskShape::Rounded {
+                                bounds: body_px.to_array(),
+                                radii: [r_px; 4],
+                                circle: outline.shape == ShapeKind::Circle,
+                            };
+                            push_layer_mask(out, layer, BackdropMask { shape, strength, contrast: *contrast, probe, clip_rect: bcr, clip_radii: bcrr, mesh_id: 0 });
+                            if is_contrast {
+                                out.fallbacks.push(GlassFallback { shape, color: [fill[0], fill[1], fill[2], strength] });
+                            }
+                        }
+                        if let Some(pointer) = outline.pointer
+                            && let Some(tri) = pointer.triangle()
+                            && let Some((acr, acrr, _)) = resolve_clipped_px(&out.clips, *clip, device_rect(&scene.transforms, *transform, pointer.bounds(), scale).scale(scale), viewport)
+                        {
+                            let pt = |x, y| {
+                                let r = device_rect(&scene.transforms, *transform, Rect::new(x, y, 0., 0.), scale).scale(scale);
+                                [r.x, r.y]
+                            };
+                            let [p0, p1, p2] = [pt(tri[0], tri[1]), pt(tri[2], tri[3]), pt(tri[4], tri[5])];
+                            let shape = BackdropMaskShape::Triangle { points: [p0[0], p0[1], p1[0], p1[1], p2[0], p2[1]], exterior: 6 };
+                            push_layer_mask(out, layer, BackdropMask { shape, strength, contrast: *contrast, probe, clip_rect: acr, clip_radii: acrr, mesh_id: 0 });
+                            if is_contrast {
+                                out.fallbacks.push(GlassFallback { shape, color: [fill[0], fill[1], fill[2], strength] });
+                            }
+                        }
+                        record_punch(&out.ink, &mut out.punches, cmd_idx, raw_strength, vis, true);
                     }
-                    if let Some(pointer) = outline.pointer
-                        && let Some(tri) = pointer.triangle()
-                        && let Some((acr, acrr, _)) = resolve_clipped_px(&out.clips, *clip, device_rect(&scene.transforms, *transform, pointer.bounds(), scale).scale(scale), viewport)
-                    {
-                        let pt = |x, y| {
-                            let r = device_rect(&scene.transforms, *transform, Rect::new(x, y, 0., 0.), scale).scale(scale);
-                            [r.x, r.y]
-                        };
-                        let [p0, p1, p2] = [pt(tri[0], tri[1]), pt(tri[2], tri[3]), pt(tri[4], tri[5])];
-                        let probe = at_rest(scene.transforms.transform_rect(*transform, pointer.bounds()), wscale).scale(scale).to_array();
-                        let shape = BackdropMaskShape::Triangle { points: [p0[0], p0[1], p1[0], p1[1], p2[0], p2[1]], exterior: 6 };
-                        push_layer_mask(out, layer, BackdropMask { shape, strength, contrast: None, probe, clip_rect: acr, clip_radii: acrr, mesh_id: 0 });
-                    }
-                    record_punch(&out.ink, &mut out.punches, cmd_idx, opacity, vis, true);
                 }
                 let bw = scaled_thickness(&scene.transforms, *transform, *border_width, scale);
-                push_fill_or_border(&mut out.ink, px, vis, fill[3] * opacity, border_color[3] * opacity, bw);
+                push_fill_or_border(&mut out.ink, px, vis, if is_contrast { 0.0 } else { fill[3] * opacity }, border_color[3] * opacity, bw);
             }
             DrawCmd::StrokeQuad { rect, color, width, offset, align, transform, clip, .. } if color[3] * opacity > 0.0 && *width > 0.0 => {
                 let expand = match align { StrokeAlign::Inside => *offset, StrokeAlign::Center => *offset + *width * 0.5, StrokeAlign::Outside => *offset + *width };

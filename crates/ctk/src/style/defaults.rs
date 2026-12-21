@@ -368,9 +368,14 @@ impl MenuCatalog for DefaultTheme {
             else if state.is_selected() { c.control_fill }
             else { Color::TRANSPARENT };
         MenuStyle {
-            surface_fill: self.popup_surface(), surface_border: self.std_border(c.border),
-            surface_shadows: [Some((Shadow { color: c.shadow, offset: [0.0, t.elevation.panel_offset], blur_radius: t.elevation.panel_blur }, 0.)), None],
-            surface_radius: t.radius.control + 4.0, surface_shape: t.radius.corner_shape, surface_glass: None,
+            surface: GlassSurfaceStyle {
+                tint: self.popup_surface(),
+                border: self.std_border(c.border),
+                shadow: Shadow { color: c.shadow, offset: [0.0, t.elevation.panel_offset], blur_radius: t.elevation.panel_blur },
+                radius: t.radius.control + 4.0,
+                contrast: None,
+            },
+            surface_shape: t.radius.corner_shape, surface_glass: None,
             pad_x: 6.0, pad_y: 6.0, row_height: 28.0,
             separator_height: 9.0, separator_color: c.border,
             anchor_align: crate::PlacementAlign::Start, anchor_gap: 0.0, has_pointer: false, background_clip: ctk_scene::BackgroundClip::BorderBox,

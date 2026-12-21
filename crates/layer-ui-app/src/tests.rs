@@ -2218,7 +2218,7 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
             outline.pointer.map(|pointer| world_rect_of_cmd(&view.scene, pointer.bounds(), *transform)), _ => None,
     }).expect("Pen dynamics uses the anchored popup pointer");
     let body = first.bounds.rect;
-    assert_eq!(body.width, 322., "280px native content plus the widget margins, padding and border");
+    assert_eq!(body.width, 320., "280px native content plus the widget margins and padding");
     let toward = if body.y >= first.opener.max_y() { body.y - 2. } else { body.max_y() + 2. };
     assert!(first.contains([pointer.x + pointer.width * 0.5, toward]));
     assert!(!first.contains([body.x, body.y]));
@@ -10184,7 +10184,7 @@ fn p6_properties_filter_button_opens_shared_menu_not_workspace_edit() {
     let light = layer_ui_kit::CapyTheme::light_default();
     host.build_scene_with_theme([1600., 1000.], 1., light, 1_500_000);
     let scene = host.menu_scene(None, 1.).unwrap();
-    assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Popover { fill, glass, .. } if fill == &light.popup_menu_style(layer_ui_kit::CapyMenu::Button, None).surface_fill.0 && *glass == Some(ctk_scene::GlassMode::ElevatedBlur))));
+    assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Popover { fill, glass, .. } if fill == &light.popup_menu_style(layer_ui_kit::CapyMenu::Button, None).surface.tint.0 && *glass == Some(ctk_scene::GlassMode::ElevatedBlur))));
     let popup = host.active_menu_popup().unwrap();
     assert_eq!(popup.id, id);
     assert!(popup.items.iter().map(|row| &row.label).eq(&labels));
@@ -10462,8 +10462,8 @@ fn mounted_scope_dropdown_uses_the_label_list_and_opener_width() {
         }
         _ => None,
     }).collect();
-    let elevated = ctk::SurfaceCatalog::surface_style(&layer_ui_kit::CapyTheme::light_default(), layer_ui_kit::CapySurface::PanelElevated, ctk::SurfaceTone::Opaque).shadow;
-    assert_eq!(shadows, [(elevated.offset[1], elevated.blur_radius, 0., elevated.color.0[3])]);
+    let sheet = ctk::SurfaceCatalog::surface_style(&layer_ui_kit::CapyTheme::light_default(), layer_ui_kit::CapySurface::Sheet, ctk::SurfaceTone::Opaque).shadow;
+    assert_eq!(shadows, [(sheet.offset[1], sheet.blur_radius, 0., sheet.color.0[3])]);
     assert_eq!(body.y, rect.max_y() + 6., "the stock dropdown has a gap above its list");
     assert!(body.width >= rect.width.ceil(), "popup width {} is below opener width {}", body.width, rect.width);
     assert!(labels.len() >= 2);
@@ -22875,5 +22875,160 @@ fn tile_and_header_opened_non_picker_drawers_paint_concentric_rows_without_clipp
         let built = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
         let drawer_r = host.target_rect(TargetQuery::Drawer).expect("header FilterTypes drawer");
         inspect_list_drawer(&built, drawer_r, expected_tile, expected_pad, &format!("header {header_size:?} FilterTypes"));
+    }
+}
+
+#[test]
+fn menus_and_popovers_emit_the_same_glass_command_as_a_drawer() {
+    use layer_ui::{Platform, Settings, Theme, ToolbarControl, Transparency, WorkspacePreset, WorkspaceState};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct SurfaceCmd {
+        tint: [f32; 4],
+        contrast: Option<ctk_scene::GlassContrast>,
+        mode: Option<ctk_scene::GlassMode>,
+        border_color: [f32; 4],
+        border_width: f32,
+        shadow: Option<([f32; 4], [f32; 2], f32, f32)>,
+    }
+
+    let preceding_shadow = |cmds: &[DrawCmd], idx: usize, target_rect: ctk_scene::Rect| {
+        cmds[..idx].iter().rev().find_map(|cmd| match cmd {
+            DrawCmd::ShadowSdf { rect, color, offset, blur_radius, spread, .. } if *rect == target_rect => {
+                Some((*color, *offset, *blur_radius, *spread))
+            }
+            _ => None,
+        })
+    };
+
+    let extract_drawer = |scene: &ctk_scene::SceneTransaction, drawer_rect: ctk_scene::Rect| -> SurfaceCmd {
+        let cmds = &scene.display_list.commands;
+        let (idx, cmd) = cmds.iter().enumerate().find(|(_, cmd)| {
+            matches!(cmd, DrawCmd::GlassPanel { rect, .. } if *rect == drawer_rect)
+        }).expect("drawer GlassPanel");
+        let DrawCmd::GlassPanel { tint, contrast, mode, border_color, border_width, rect, .. } = cmd else { unreachable!() };
+        SurfaceCmd {
+            tint: *tint,
+            contrast: *contrast,
+            mode: Some(*mode),
+            border_color: *border_color,
+            border_width: *border_width,
+            shadow: preceding_shadow(cmds, idx, *rect),
+        }
+    };
+
+    let extract_popover = |scene: &ctk_scene::SceneTransaction| -> SurfaceCmd {
+        let cmds = &scene.display_list.commands;
+        let (idx, cmd) = cmds.iter().enumerate().rev().find(|(_, cmd)| {
+            matches!(cmd, DrawCmd::Popover { .. })
+        }).expect("popover DrawCmd::Popover");
+        let DrawCmd::Popover { outline, fill, contrast, glass, border_color, border_width, .. } = cmd else { unreachable!() };
+        SurfaceCmd {
+            tint: *fill,
+            contrast: *contrast,
+            mode: *glass,
+            border_color: *border_color,
+            border_width: *border_width,
+            shadow: preceding_shadow(cmds, idx, outline.rect),
+        }
+    };
+
+    let viewport = [1440.0, 900.0];
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
+    let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    layout.canvas_info.visible = true;
+    session.dispatch(UiAction::RestoreWorkspace {
+        workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+    }).unwrap();
+
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_accessibility_active(true);
+    let mut t = 1_000_000_000u64;
+    let mut snap_seq = 1u64;
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, snap_seq);
+    host.update_snapshot(snap, t);
+    let _ = host.build_scene(viewport, 1.0, Some(true), t);
+
+    let main_btn = host.target_rect(TargetQuery::MainMenu).expect("Main Menu button");
+    let layers_btn = host
+        .target_rect(TargetQuery::HeaderTool(ToolbarControl::Panel { panel: Panel::Layers }))
+        .expect("Layers header button");
+    let more_btn = host.build_accessibility_tree().nodes.iter()
+        .find(|(_, n)| n.author_id() == Some("settings-bar-more"))
+        .and_then(|(_, n)| n.bounds())
+        .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+        .expect("settings-bar-more button");
+    let zoom_btn = host.build_accessibility_tree().nodes.iter()
+        .find(|(_, n)| n.author_id() == Some("canvas-view-info"))
+        .and_then(|(_, n)| n.bounds())
+        .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+        .expect("canvas-view-info button");
+
+    let click_center = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+
+    for kind in [Theme::Light, Theme::Dark] {
+        for (transparency, _) in Transparency::CHOICES {
+            for hc in [false, true] {
+                let settings = Settings { transparency, ..Settings::default() };
+                let theme = layer_ui_kit::CapyTheme::for_theme(&settings, kind, Platform::Gtk).with_high_contrast(hc);
+                let label = format!("{kind:?}/{transparency:?}/hc={hc}");
+
+                t += 500_000_000;
+                for a in host.pointer_click(click_center(layers_btn), viewport, t).into_ui_actions() {
+                    session.dispatch(a).unwrap();
+                }
+                snap_seq += 1;
+                host.update_snapshot(apply_host_measurements(&mut session, viewport, 1.0, snap_seq), t + 10_000_000);
+                t += 500_000_000;
+                let drawer_scene = host.build_scene_with_theme(viewport, 1.0, theme, t);
+                let drawer_rect = host.target_rect(TargetQuery::Drawer).expect("Layers drawer rect");
+                let drawer = extract_drawer(&drawer_scene.scene, drawer_rect);
+                assert_eq!(drawer.mode, Some(ctk_scene::GlassMode::ElevatedBlur), "{label}: drawer uses ElevatedBlur");
+
+                for a in host.pointer_click(click_center(layers_btn), viewport, t + 10_000_000).into_ui_actions() {
+                    session.dispatch(a).unwrap();
+                }
+                snap_seq += 1;
+                host.update_snapshot(apply_host_measurements(&mut session, viewport, 1.0, snap_seq), t + 20_000_000);
+                t += 500_000_000;
+                let _ = host.build_scene_with_theme(viewport, 1.0, theme, t);
+
+                let _ = host.pointer_click(click_center(main_btn), viewport, t + 10_000_000);
+                t += 500_000_000;
+                let main_scene = host.build_scene_with_theme(viewport, 1.0, theme, t);
+                assert_eq!(extract_popover(&main_scene.scene), drawer, "{label}: Main Menu must match drawer glass");
+                host.close_menu_popup();
+
+                t += 500_000_000;
+                let _ = host.build_scene_with_theme(viewport, 1.0, theme, t);
+                let ctx_ev = host.secondary_click(click_center(main_btn), t + 10_000_000);
+                for a in ctx_ev.into_ui_actions() { session.dispatch(a).unwrap(); }
+                t += 500_000_000;
+                let ctx_scene = host.build_scene_with_theme(viewport, 1.0, theme, t);
+                assert!(host.active_menu_popup().is_some(), "{label}: context menu opened");
+                assert_eq!(extract_popover(&ctx_scene.scene), drawer, "{label}: context menu must match drawer glass");
+                host.close_menu_popup();
+
+                t += 500_000_000;
+                let _ = host.build_scene_with_theme(viewport, 1.0, theme, t);
+                let _ = host.pointer_click(click_center(more_btn), viewport, t + 10_000_000);
+                t += 500_000_000;
+                let more_scene = host.build_scene_with_theme(viewport, 1.0, theme, t);
+                assert_eq!(extract_popover(&more_scene.scene), drawer, "{label}: '...' popover must match drawer glass");
+                let _ = host.dismiss_transient(None);
+
+                t += 500_000_000;
+                let _ = host.build_scene_with_theme(viewport, 1.0, theme, t);
+                let _ = host.pointer_click(click_center(zoom_btn), viewport, t + 10_000_000);
+                t += 500_000_000;
+                let zoom_scene = host.build_scene_with_theme(viewport, 1.0, theme, t);
+                assert!(zoom_scene.scene.hit_regions.1.is_some(), "{label}: zoom popover opened");
+                assert_eq!(extract_popover(&zoom_scene.scene), drawer, "{label}: zoom popover must match drawer glass");
+                let _ = host.dismiss_transient(None);
+
+                t += 500_000_000;
+                let _ = host.build_scene_with_theme(viewport, 1.0, theme, t);
+            }
+        }
     }
 }

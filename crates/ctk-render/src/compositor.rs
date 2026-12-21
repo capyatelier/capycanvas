@@ -2101,7 +2101,7 @@ impl UiRenderer {
                     );
                 }
 
-                DrawCmd::Popover { outline, background_clip, fill, border_color, border_width, glass, transform, clip, effect } => {
+                DrawCmd::Popover { outline, background_clip, fill, border_color, border_width, glass, contrast, transform, clip, effect } => {
                     let opacity = tx.effects.effective_opacity(*effect);
                     if opacity <= 0. { continue; }
                     let pixels = |rect| device_rect(&tx.transforms, *transform, rect, scale).scale(scale);
@@ -2119,25 +2119,32 @@ impl UiRenderer {
                     });
                     let padding_box = *background_clip == ctk_scene::BackgroundClip::PaddingBox;
                     let metric = avg_world_scale(&tx.transforms, *transform, scale);
-                    if glass.is_some() && main_pass && self.punch_overlap(cmd_idx).is_some() {
+                    let is_contrast = glass.is_some() && contrast.is_some();
+                    let (punch_strength, quad_fill) = if is_contrast { (opacity * fill[3], [0.0; 4]) } else { (opacity, *fill) };
+                    if glass.is_some() && main_pass && punch_strength > 0.0 && self.punch_overlap(cmd_idx).is_some() {
                         let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace);
                         let start = self.quads.len() as u32;
                         self.quads.push(QuadInstance {
-                            bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: [0., 0., 0., opacity],
-                            border_color: [0., 0., 0., fill[3]],
+                            bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: [0., 0., 0., punch_strength],
+                            border_color: [0., 0., 0., quad_fill[3]],
                             clip_rect, clip_radii, params: [0., f32::from(outline.shape == ShapeKind::Circle), 0., 1.],
                             draw_rect: shape_tail, ..Default::default()
                         });
                         self.push_batch(PipelineKind::QuadSdfReplace, 0, start, 1, px);
                     }
-                    let start = self.quads.len() as u32;
-                    self.quads.push(QuadInstance {
-                        bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: [fill[0], fill[1], fill[2], fill[3]*opacity],
-                        border_color: [border_color[0], border_color[1], border_color[2], border_color[3]*opacity],
-                        clip_rect, clip_radii, params: [border_width * metric, f32::from(outline.shape == ShapeKind::Circle), 0., 1.+f32::from(padding_box)],
-                        draw_rect: shape_tail, ..Default::default()
-                    });
-                    self.push_batch(PipelineKind::QuadSdf, 0, start, 1, px);
+                    let fill_rgba = [quad_fill[0], quad_fill[1], quad_fill[2], quad_fill[3] * opacity];
+                    let border_rgba = [border_color[0], border_color[1], border_color[2], border_color[3] * opacity];
+                    let bw_px = border_width * metric;
+                    if fill_rgba[3] > 0.0 || (bw_px > 0.0 && border_rgba[3] > 0.0) {
+                        let start = self.quads.len() as u32;
+                        self.quads.push(QuadInstance {
+                            bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: fill_rgba,
+                            border_color: border_rgba,
+                            clip_rect, clip_radii, params: [bw_px, f32::from(outline.shape == ShapeKind::Circle), 0., 1.+f32::from(padding_box)],
+                            draw_rect: shape_tail, ..Default::default()
+                        });
+                        self.push_batch(PipelineKind::QuadSdf, 0, start, 1, px);
+                    }
                 }
                 DrawCmd::StepArea { rect, heights, color, transform, clip, effect } => {
                     let bounds = device_rect(&tx.transforms, *transform, *rect, scale).scale(scale);

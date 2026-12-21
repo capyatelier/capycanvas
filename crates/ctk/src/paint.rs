@@ -1171,6 +1171,25 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             .finish();
     }
 
+    pub fn popover_glass(
+        &mut self, outline: ctk_scene::PopupOutline, background_clip: ctk_scene::BackgroundClip,
+        style: GlassSurfaceStyle, mode: Option<GlassMode>,
+    ) {
+        if style.shadow.blur_radius > 0.0 && style.shadow.color.0[3] > 0.0 {
+            self.declare(outline.rect)
+                .shape(outline.shape).radii(Radii::uniform(outline.radius))
+                .shadow(style.shadow)
+                .finish();
+        }
+        let (fill, contrast) = mode.map_or((style.tint, None), |mode| resolve_glass(style.tint, style.contrast, mode));
+        self.out.list.push(DrawCmd::Popover {
+            outline, background_clip, fill: fill.0,
+            border_color: style.border.color.0, border_width: style.border.width,
+            glass: mode, contrast,
+            transform: self.transform, clip: self.clip, effect: self.effect,
+        });
+    }
+
     pub fn sheet_surface(
         &mut self, rect: Rect, conn_rect: Option<Rect>, radii: Radii,
         style: GlassSurfaceStyle, mode: GlassMode,
@@ -1200,7 +1219,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn glass_arc(&mut self, s: GlassArcSpec) {
-        let (tint, contrast) = crate::style::ContrastFill::over_canvas(s.contrast, s.mode).map_or((s.tint, None), |fill| (fill.fallback, Some(fill.rule)));
+        let (tint, contrast) = resolve_glass(s.tint, s.contrast, s.mode);
         self.out.list.push(DrawCmd::GlassArc {
             center: s.center, radius: s.radius, thickness: s.thickness,
             start_angle: s.start_angle, sweep_angle: s.sweep_angle,
@@ -1313,6 +1332,13 @@ pub struct Element<'p, 'a, T = (), O = ()> {
     cursor: CursorIcon,
 }
 
+fn resolve_glass(
+    tint: Color, contrast: Option<crate::style::ContrastFill>, mode: GlassMode,
+) -> (Color, Option<GlassContrast>) {
+    crate::style::ContrastFill::over_canvas(contrast, mode)
+        .map_or((tint, None), |fill| (fill.fallback, Some(fill.rule)))
+}
+
 impl<T, O> Element<'_, '_, T, O> {
     pub fn shape(mut self, shape: ShapeKind) -> Self { self.shape = shape; self }
     pub fn circle(mut self) -> Self {
@@ -1353,10 +1379,8 @@ impl<T, O> Element<'_, '_, T, O> {
         self
     }
     pub fn glass_or_contrast(self, tint: Color, contrast: Option<crate::style::ContrastFill>, mode: GlassMode) -> Self {
-        match crate::style::ContrastFill::over_canvas(contrast, mode) {
-            Some(fill) => self.glass(fill.fallback, mode).contrast(Some(fill.rule)),
-            None => self.glass(tint, mode).contrast(None),
-        }
+        let (tint, contrast) = resolve_glass(tint, contrast, mode);
+        self.glass(tint, mode).contrast(contrast)
     }
     pub fn image(mut self, texture_id: u64, uv: [f32; 4], tint: Color) -> Self {
         self.image = Some((texture_id, uv, tint, false));

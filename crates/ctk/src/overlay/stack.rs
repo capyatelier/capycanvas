@@ -2,7 +2,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use accesskit::{Action, HasPopup, Node, NodeId, Role};
-use ctk_scene::{IconId, PopupOutline, PopupPointer, Radii, Rect, SceneTransaction, Size};
+use ctk_scene::{IconId, PopupOutline, PopupPointer, Rect, SceneTransaction, Size};
 
 use crate::{PointerPhase, ScrollExtent};
 use contact_gestures::{Axis, Contacts, Intent, Phase, Policy};
@@ -108,7 +108,7 @@ pub struct PopoverSurface { pub outline: PopupOutline }
 impl PopoverSurface {
     pub(super) fn new(rect: Rect, pointer: Option<PopupPointer>, style: &MenuStyle) -> Self {
         Self { outline: PopupOutline { rect, shape: style.surface_shape,
-            radius: style.surface_radius.min(rect.width.min(rect.height) * 0.5), pointer } }
+            radius: style.surface.radius.min(rect.width.min(rect.height) * 0.5), pointer } }
     }
 
     pub fn place(anchor: Rect, size: Size, viewport: Rect, margin: f32, style: &MenuStyle) -> Self {
@@ -122,24 +122,15 @@ impl PopoverSurface {
 
     pub fn ink_bounds(&self, style: &MenuStyle) -> Rect {
         let mut rect = self.outline.rect;
-        for (shadow, spread) in style.surface_shadows.into_iter().flatten() {
-            if shadow.color.0[3] > 0. { rect = rect.union(self.outline.rect.shadow_bounds(shadow.offset, shadow.blur_radius, spread)); }
+        let shadow = style.surface.shadow;
+        if shadow.color.0[3] > 0. && shadow.blur_radius > 0. {
+            rect = rect.union(self.outline.rect.shadow_bounds(shadow.offset, shadow.blur_radius, 0.));
         }
         self.outline.pointer.map_or(rect, |p| rect.union(p.bounds()))
     }
 
     pub fn paint<T, O>(&self, ctx: &mut crate::PaintCtx<'_, T, O>, base: &MenuStyle) {
-        let radii = Radii::uniform(self.outline.radius);
-        for (shadow, spread) in base.surface_shadows.into_iter().flatten() {
-            if shadow.color.0[3] > 0. { ctx.declare(self.outline.rect).shape(base.surface_shape)
-                .radii(radii).shadow(shadow).shadow_spread(spread).finish(); }
-        }
-        ctx.push_cmd(ctk_scene::DrawCmd::Popover {
-            outline: self.outline, background_clip: base.background_clip, fill: base.surface_fill.0,
-            border_color: base.surface_border.color.0, border_width: base.surface_border.width,
-            glass: base.surface_glass,
-            transform: ctx.transform, clip: ctx.clip, effect: ctx.effect,
-        });
+        ctx.popover_glass(self.outline, base.background_clip, base.surface, base.surface_glass);
     }
 }
 
@@ -160,7 +151,7 @@ fn menu_pointer(placement: Placement, anchor: Rect, style: &MenuStyle) -> Option
     };
     let r = style.anchor_gap.min(space).min(span * 0.5);
     if r <= 0. { return None; }
-    let inset = (style.surface_radius + r).min(span * 0.5);
+    let inset = (style.surface.radius + r).min(span * 0.5);
     let across = center.floor().clamp(start + inset, start + span - inset);
     let (base, tip) = match placement.side {
         PlacementSide::Bottom => ([across, body.y], [across, body.y-r]),
@@ -168,7 +159,7 @@ fn menu_pointer(placement: Placement, anchor: Rect, style: &MenuStyle) -> Option
         PlacementSide::Right => ([body.x, across], [body.x-r, across]),
         PlacementSide::Left => ([body.max_x(), across], [body.max_x()+r, across]),
     };
-    let half_width = r * r / (r + style.surface_border.width.max(0.));
+    let half_width = r * r / (r + style.surface.border.width.max(0.));
     Some(PopupPointer { base, tip, half_width })
 }
 
@@ -1979,8 +1970,7 @@ mod tests {
         style.has_pointer = true;
         style.anchor_gap = 12.;
         style.anchor_align = PlacementAlign::Center;
-        style.surface_shadows = [([-13., -6.], 2.), ([9., -3.], 1.)].map(|(offset, spread)|
-            Some((crate::Shadow { color: style.surface_fill, offset, blur_radius: 1. }, spread)));
+        style.surface.shadow = crate::Shadow { color: style.surface.tint, offset: [-13., -6.], blur_radius: 1. };
         let viewport = Rect::new(0., 0., 320., 180.);
         let anchor = Rect::new(2., 151., 26., 16.);
         let mut menus = PopupStack::new();
@@ -1990,8 +1980,8 @@ mod tests {
         let at = pane.placement(viewport);
         assert_eq!(at.side, PlacementSide::Top);
         let pointer = menus.pane_pointer(0, pane, at).unwrap();
-        let expected = style.surface_shadows.into_iter().flatten().fold(at.rect.union(pointer.bounds()), |bounds, (s, spread)|
-            bounds.union(at.rect.shadow_bounds(s.offset, s.blur_radius, spread)));
+        let s = style.surface.shadow;
+        let expected = at.rect.union(pointer.bounds()).union(at.rect.shadow_bounds(s.offset, s.blur_radius, 0.));
         assert!(expected.x < viewport.x && pointer.bounds().max_y() > at.rect.max_y() + 5.);
         let visible = expected.intersect(viewport);
         let bounds = menus.menu_bounds().unwrap();
@@ -2001,8 +1991,7 @@ mod tests {
             let DrawCmd::ShadowSdf { offset, .. } = cmd else { return None; };
             Some((*offset, cmd.world_bounds(&scene.transforms)))
         }).collect();
-        let expected: Vec<_> = style.surface_shadows.into_iter().flatten().map(|(s, spread)|
-            (s.offset, at.rect.shadow_bounds(s.offset, s.blur_radius, spread))).collect();
+        let expected = vec![(s.offset, at.rect.shadow_bounds(s.offset, s.blur_radius, 0.))];
         assert_eq!(actual, expected);
         for (point, inside) in [
             ([pointer.base[0], pointer.bounds().max_y() - 2.], true),
@@ -2074,7 +2063,7 @@ mod tests {
         assert_eq!(at.side, PlacementSide::Top);
         let pointer = stack.pane_pointer(0, pane, at).unwrap();
         assert_eq!(pointer.bounds().max_y(), anchor.y);
-        assert!(pointer.bounds().x >= at.rect.x + style.surface_radius);
+        assert!(pointer.bounds().x >= at.rect.x + style.surface.radius);
         let surface = stack.menu_bounds().unwrap();
         assert_eq!(stack.hit_pane([pointer.bounds().x + pointer.bounds().width / 2., anchor.y - 2.]), Some((0, None)));
         assert_eq!(stack.hit_pane([at.rect.max_x() + 1., at.rect.y + 20.]), None);

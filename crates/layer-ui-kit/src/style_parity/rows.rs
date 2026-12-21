@@ -15,7 +15,7 @@ const DIS: Interaction = Interaction::DISABLED;
 const FOCUS: Interaction = Interaction::FOCUSED;
 
 pub(super) const PINNED: &[(&str, usize)] = &[];
-pub(super) const PINNED_DELIBERATE: &[(&str, usize)] = &[("bubble", 1), ("button", 2), ("dialog", 2), ("form", 3), ("layout", 1), ("menu", 4), ("surface", 4)];
+pub(super) const PINNED_DELIBERATE: &[(&str, usize)] = &[("bubble", 1), ("button", 2), ("dialog", 2), ("form", 3), ("layout", 1), ("menu", 6), ("surface", 4)];
 
 fn btn(d: &Ctx, class: CapyButton, state: Interaction) -> ButtonStyle {
     d.theme.button_style(class, SurfaceTone::Opaque, state)
@@ -275,10 +275,10 @@ fn segmented() -> Vec<Row> {
 
 fn popups() -> Vec<Row> {
     vec![
-        deliberate!("menu.popover.fill", "popover > contents background-color var(--popover-bg-color) = --capy-panel", |d| c(d.hex(d.pal.panel)), OWNER_MENU_GLASS, |d| c(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface_fill)),
-        row!("menu.popover.border.width", "popover > contents border 1px", |_d| n(1.0), |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface_border.width)),
-        row!("menu.popover.border.color", "popover > contents border-color var(--line-popover-border)", |d| c(d.glass(d.pal.lines.popover_border)), |d| c(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface_border.color)),
-        row!("menu.popover.radius", "popover > contents border-radius 15px", |_d| n(15.0), |d| { let m = d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST); n(eff(m.surface_radius, m.surface_shape)) }),
+        deliberate!("menu.popover.fill", "popover > contents background-color var(--popover-bg-color) = --capy-panel", |d| c(d.hex(d.pal.panel)), OWNER_MENU_GLASS, |d| c(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface.tint)),
+        deliberate!("menu.popover.border.width", "popover > contents border 1px", |_d| n(1.0), OWNER_MENU_GLASS, |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface.border.width)),
+        deliberate!("menu.popover.border.color", "popover > contents border-color var(--line-popover-border)", |d| c(d.glass(d.pal.lines.popover_border)), OWNER_MENU_GLASS, |d| c(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface.border.color)),
+        row!("menu.popover.radius", "popover > contents border-radius 15px", |_d| n(15.0), |d| { let m = d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST); n(eff(m.surface.radius, m.surface_shape)) }),
         deliberate!("menu.popover.shape", "popover > contents circular arc corners", |_d| s(ShapeKind::Circle), OWNER_SQUIRCLE, |d| s(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface_shape)),
         row!("menu.row.height", "popover.menu modelbutton min-height 32px", |_d| n(32.0), |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).row_height)),
         row!("menu.row.pad_x", "popover.menu modelbutton padding 0 12px", |_d| n(12.0), |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).item_pad_x)),
@@ -288,8 +288,8 @@ fn popups() -> Vec<Row> {
         row!("menu.row.text.color", "popover > contents color var(--popover-fg-color)", |d| c(d.native_fg()), |d| c(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).text_color)),
         row!("menu.row.disabled.text", "modelbutton:disabled filter opacity 50%", |d| c(d.native_fg().with_alpha(d.native_fg().0[3] * 0.5)), |d| c(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, DIS).text_color)),
         row!("menu.separator.color", "popover separator color-mix(currentColor var(--border-opacity))", |d| c(d.glass(d.pal.lines.panel.border)), |d| c(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).separator_color)),
-        deliberate!("menu.shadow.near.alpha", "popover > contents box-shadow 0 1px 5px 1px RGB(0 0 0/9%)", |_d| n(0.09), OWNER_MENU_GLASS, |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface_shadows[0].map_or(0.0, |s| s.0.color.0[3]))),
-        deliberate!("menu.shadow.far.blur", "popover > contents box-shadow 0 2px 14px 3px RGB(0 0 0/5%)", |_d| n(14.0), OWNER_MENU_GLASS, |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface_shadows[0].map_or(0.0, |s| s.0.blur_radius))),
+        deliberate!("menu.shadow.near.alpha", "popover > contents box-shadow 0 1px 5px 1px RGB(0 0 0/9%)", |_d| n(0.09), OWNER_MENU_GLASS, |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface.shadow.color.0[3])),
+        deliberate!("menu.shadow.far.blur", "popover > contents box-shadow 0 2px 14px 3px RGB(0 0 0/5%)", |_d| n(14.0), OWNER_MENU_GLASS, |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface.shadow.blur_radius)),
         row!("menu.text.size", "window, label font-size var(--ui-text-size)", |_d| n(UI_TEXT_PX), |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).text.size)),
         row!("tooltip.fill", "tooltip.background background-color RGB(0 0 6/80%)", |_d| c(ctk_scene::Color::rgba(0.0, 0.0, 6.0 / 255.0, 0.8)), |d| c(d.theme.tooltip_style(crate::theme::CapyClass, SurfaceTone::Opaque).surface_fill)),
         row!("tooltip.border", "tooltip.background border 1px RGB(255 255 255/10%)", |_d| c(ctk_scene::Color::WHITE.with_alpha(0.10)), |d| c(d.theme.tooltip_style(crate::theme::CapyClass, SurfaceTone::Opaque).surface_border.color)),

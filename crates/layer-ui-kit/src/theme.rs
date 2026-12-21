@@ -1669,14 +1669,6 @@ pub enum CapySurface {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MenuCheckRowMetrics { pub height: f32, pub pad_x: f32, pub hover_alpha: f32, pub label_indent: f32 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MenuSurfaceColors {
-    pub fill: Color,
-    pub glass: Option<GlassMode>,
-    pub label: Color,
-    pub shortcut: Color,
-}
-
 pub fn linear_luminance(rgb: [f32; 3]) -> f32 {
     0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
 }
@@ -1702,7 +1694,6 @@ pub struct CapyTheme {
     pub backdrop: Backdrop,
     pub hdr_headroom: f32,
     tokens: Tokens,
-    menu_surface: (u64, MenuSurfaceColors),
 }
 
 impl Default for CapyTheme {
@@ -1750,105 +1741,6 @@ impl CapyTheme {
         label(style.text) + style.pad_x * 2.0
     }
 
-    fn menu_surface_key(palette: &CapyPalette, high_contrast: bool, hdr_headroom: f32, check_hover_alpha: f32) -> u64 {
-        let bits = |c: Color| c.0.map(f32::to_bits);
-        hash_key((
-            bits(palette.surface),
-            bits(palette.popup_surface),
-            bits(palette.view_foreground),
-            bits(palette.text),
-            palette.dark,
-            high_contrast,
-            hdr_headroom.to_bits(),
-            check_hover_alpha.to_bits(),
-        ))
-    }
-
-    fn resolve_menu_surface(palette: &CapyPalette, hdr_headroom: f32, check_hover_alpha: f32) -> MenuSurfaceColors {
-        const MAX_GLASS_ALPHA: f32 = 254.0 / 255.0;
-        let glass = palette.surface.0[3] < MAX_GLASS_ALPHA;
-        let mut surf = if glass { palette.surface } else { palette.popup_surface };
-        let fg = palette.view_foreground;
-        let peak = hdr_headroom.max(1.0);
-        let highlights = [
-            Color::TRANSPARENT,
-            fg.with_alpha(fg.0[3] * 0.10),
-            fg.with_alpha(fg.0[3] * 0.19),
-            palette.text.with_alpha(palette.text.0[3] * check_hover_alpha),
-        ];
-        let linear_over = |chrome: Color, bg_lin: f32| {
-            let a = chrome.0[3].clamp(0.0, 1.0);
-            linear_luminance(std::array::from_fn(|i| srgb_decode(chrome.0[i]) * a + bg_lin * (1.0 - a)))
-        };
-        let worst = |s: Color, ink: Color| {
-            let opaque = s.0[3] >= MAX_GLASS_ALPHA;
-            let srgb_bgs: &[Color] = if opaque { &[Color::rgba(0.0, 0.0, 0.0, 1.0)] } else { &[Color::rgba(0.0, 0.0, 0.0, 1.0), Color::WHITE] };
-            let lin_bgs: &[f32] = if opaque { &[0.0] } else { &[0.0, peak] };
-            let mut min_r = f32::INFINITY;
-            for hl in highlights {
-                let chrome_row = s.alpha_over(hl, hl.0[3]);
-                let chrome_text = chrome_row.alpha_over(ink, ink.0[3]);
-                for &bg in srgb_bgs {
-                    let row = bg.alpha_over(chrome_row, chrome_row.0[3]);
-                    let text = bg.alpha_over(chrome_text, chrome_text.0[3]);
-                    min_r = min_r.min(contrast_ratio(text, row));
-                }
-                for &bg_lin in lin_bgs {
-                    min_r = min_r.min(contrast_ratio_luminance(linear_over(chrome_text, bg_lin), linear_over(chrome_row, bg_lin)));
-                }
-            }
-            min_r
-        };
-        let lift_ink = |s: Color, start_a: f32| {
-            let base = fg.with_alpha(start_a);
-            if worst(s, base) >= 4.5 { return base; }
-            let (mut lo, mut hi) = (start_a, 1.0_f32);
-            for _ in 0..16 {
-                let mid = 0.5 * (lo + hi);
-                if worst(s, fg.with_alpha(mid)) >= 4.5 { hi = mid; } else { lo = mid; }
-            }
-            fg.with_alpha(hi)
-        };
-        let mut label = lift_ink(surf, fg.0[3]);
-        let mut shortcut = lift_ink(surf, fg.0[3] * 0.55);
-        if glass && (worst(surf, label) < 4.5 || worst(surf, shortcut) < 4.5) {
-            let min_ink = fg.with_alpha(label.0[3].min(shortcut.0[3]));
-            let (mut lo, mut hi) = (surf.0[3], 1.0_f32);
-            for _ in 0..16 {
-                let mid = 0.5 * (lo + hi);
-                if worst(surf.with_alpha(mid), min_ink) >= 4.5 { hi = mid; } else { lo = mid; }
-            }
-            surf = surf.with_alpha(if hi >= MAX_GLASS_ALPHA { 1.0 } else { hi });
-        }
-        if worst(surf, label) < 4.5 || worst(surf, shortcut) < 4.5 {
-            surf = surf.with_alpha(1.0);
-            let black = Color::rgba(0.0, 0.0, 0.0, 1.0);
-            let best = if worst(surf, Color::WHITE) >= worst(surf, black) { Color::WHITE } else { black };
-            if worst(surf, best) >= 4.5 {
-                (label, shortcut) = (best, best);
-            } else if palette.dark {
-                (surf, label, shortcut) = (black, Color::WHITE, Color::WHITE);
-            } else {
-                (surf, label, shortcut) = (Color::WHITE, black, black);
-            }
-        }
-        let mode = (glass && surf.0[3] < MAX_GLASS_ALPHA).then_some(GlassMode::ElevatedBlur);
-        MenuSurfaceColors { fill: surf, glass: mode, label, shortcut }
-    }
-
-    fn refresh_menu_surface(&mut self) {
-        let key = Self::menu_surface_key(&self.palette, self.high_contrast, self.hdr_headroom, self.metrics.menu_check_row.hover_alpha);
-        self.menu_surface = (key, Self::resolve_menu_surface(&self.palette, self.hdr_headroom, self.metrics.menu_check_row.hover_alpha));
-    }
-
-    pub fn menu_surface_colors(&self) -> MenuSurfaceColors {
-        let key = Self::menu_surface_key(&self.palette, self.high_contrast, self.hdr_headroom, self.metrics.menu_check_row.hover_alpha);
-        if self.menu_surface.0 == key {
-            return self.menu_surface.1;
-        }
-        Self::resolve_menu_surface(&self.palette, self.hdr_headroom, self.metrics.menu_check_row.hover_alpha)
-    }
-
     pub fn popup_menu_style(&self, class: CapyMenu, presentation: Option<layer_ui::MenuPresentation>) -> MenuStyle {
         let mut style = self.menu_style(class, SurfaceTone::Opaque, Interaction::default());
         if class == CapyMenu::ChoiceList {
@@ -1894,17 +1786,14 @@ impl CapyTheme {
         Self::install_ui_font();
         let capy = CapyPalette::from_palette(palette, dark);
         let metrics = CAPY_METRICS;
-        let mut theme = Self {
+        Self {
             tokens: Self::build_tokens(capy, metrics),
             palette: capy,
             metrics,
             high_contrast: false,
             backdrop: Backdrop::Active,
             hdr_headroom: 1.0,
-            menu_surface: (0, MenuSurfaceColors { fill: capy.popup_surface, glass: None, label: capy.view_foreground, shortcut: capy.view_foreground }),
-        };
-        theme.refresh_menu_surface();
-        theme
+        }
     }
 
     pub fn for_theme(settings: &Settings, theme: Theme, platform: Platform) -> Self {
@@ -1914,17 +1803,14 @@ impl CapyTheme {
     pub fn from_ctk_default(theme: &DefaultTheme) -> Self {
         let capy = CapyPalette::from_ctk_default(theme);
         let metrics = CAPY_METRICS;
-        let mut out = Self {
+        Self {
             tokens: Self::build_tokens(capy, metrics),
             palette: capy,
             metrics,
             high_contrast: false,
             backdrop: Backdrop::Active,
             hdr_headroom: 1.0,
-            menu_surface: (0, MenuSurfaceColors { fill: capy.popup_surface, glass: None, label: capy.view_foreground, shortcut: capy.view_foreground }),
-        };
-        out.refresh_menu_surface();
-        out
+        }
     }
 
     pub fn with_opaque_panels(mut self) -> Self {
@@ -1932,13 +1818,11 @@ impl CapyTheme {
         self.palette.surface_strip = self.palette.tabbar_opaque;
         self.palette.header_glass = None;
         self.tokens = Self::build_tokens(self.palette, self.metrics);
-        self.refresh_menu_surface();
         self
     }
 
     pub fn with_hdr_headroom(mut self, headroom: f32) -> Self {
         self.hdr_headroom = headroom.max(1.0);
-        self.refresh_menu_surface();
         self
     }
 
@@ -1997,7 +1881,6 @@ impl CapyTheme {
         let defaults = FormMetrics::ADWAITA;
         self.metrics.form.disabled_opacity = if high_contrast { HIGH_CONTRAST_DISABLED_OPACITY } else { defaults.disabled_opacity };
         self.metrics.form.dim_opacity = if high_contrast { HIGH_CONTRAST_DIM_OPACITY } else { defaults.dim_opacity };
-        self.refresh_menu_surface();
         self
     }
 
@@ -2821,13 +2704,9 @@ impl MenuCatalog for CapyTheme {
     fn menu_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> MenuStyle {
         let (m, c) = (&self.metrics, &self.palette);
         let mut s = self.ctk_base().menu_style(DefaultClass, tone, state);
-        let MenuSurfaceColors { fill: surface_fill, glass: surface_glass, label: label_ink, shortcut: shortcut_ink } = self.menu_surface_colors();
-        let elevated = self.surface_style(CapySurface::PanelElevated, tone);
-        s.surface_fill = surface_fill;
-        s.surface_glass = surface_glass;
+        s.surface = GlassSurfaceStyle { radius: squircle_radius(15.0), ..self.surface_style(CapySurface::Sheet, tone) };
+        s.surface_glass = Some(GlassMode::ElevatedBlur);
         s.background_clip = ctk_scene::BackgroundClip::PaddingBox;
-        s.surface_border = self.std_border(c.popover_border);
-        s.surface_shadows = [Some((elevated.shadow, 0.0)), None];
         s.anchor_align = ctk::PlacementAlign::Center;
         s.anchor_gap = 12.0;
         s.min_width = 122.0;
@@ -2837,7 +2716,6 @@ impl MenuCatalog for CapyTheme {
         s.pad_x = 7.0;
         s.pad_y = 7.0;
         s.separator_height = 13.0;
-        s.surface_radius = squircle_radius(15.0);
         s.item_radius = squircle_radius(9.0);
         s.item_pad_x = 12.;
         s.arrow_outset = if class == CapyMenu::Phone { 2. } else { 0. };
@@ -2847,18 +2725,18 @@ impl MenuCatalog for CapyTheme {
         s.shortcut_text = m.typography.body;
         let foreground = c.view_foreground;
         let opacity = if state.contains(Interaction::DISABLED) { 0.5 } else { 1. };
-        s.text_color = label_ink.with_alpha(label_ink.0[3] * opacity);
+        s.text_color = foreground.with_alpha(foreground.0[3] * opacity);
         s.check_color = s.text_color;
         s.icon_color = s.text_color;
-        s.shortcut_color = shortcut_ink.with_alpha(shortcut_ink.0[3] * opacity);
+        s.shortcut_color = foreground.with_alpha(foreground.0[3] * m.form.dim_opacity * opacity);
         s.separator_color = c.border;
         s.icon_size = m.icon.md;
         s.radio_diameter = m.menu_radio_dot;
         s.radio_ring_diameter = m.menu_radio_ring;
-        s.radio_ring = Border::new(label_ink.with_alpha(s.text_color.0[3] * if self.high_contrast { 0.80 } else { 0.30 }), m.border.standard);
+        s.radio_ring = Border::new(foreground.with_alpha(s.text_color.0[3] * if self.high_contrast { 0.80 } else { 0.30 }), m.border.standard);
         s.radio_as_check = !s.label_list;
         s.item_focus_ring = false;
-        s.submenu_color = label_ink.with_alpha(s.text_color.0[3] * 0.30);
+        s.submenu_color = foreground.with_alpha(s.text_color.0[3] * 0.30);
         let mix = if state.is_disabled() { 0. } else if state.is_pressed() { 0.19 } else if state.is_hovered() { 0.10 } else { 0. };
         s.item_fill = foreground.with_alpha(foreground.0[3] * mix);
         s.check_row = matches!(class, CapyMenu::Context | CapyMenu::Visibility).then(|| {

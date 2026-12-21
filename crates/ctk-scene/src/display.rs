@@ -563,7 +563,7 @@ pub enum DrawCmd {
     Popover {
         outline: PopupOutline, background_clip: BackgroundClip,
         fill: [f32; 4], border_color: [f32; 4], border_width: f32,
-        glass: Option<GlassMode>,
+        glass: Option<GlassMode>, contrast: Option<GlassContrast>,
         transform: TransformId, clip: Option<ClipId>, effect: EffectId,
     },
     ShadowSdf {

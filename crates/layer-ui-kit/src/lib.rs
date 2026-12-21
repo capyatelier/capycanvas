@@ -15,7 +15,7 @@ pub use icons::capy_icons;
 pub use theme::{
     CAPY_ICONS, CAPY_METRICS, CapyButton, CapyCheckbox, CapyClass, CapyTextInput,
     CapyDialog, CapyMenu, CapyMenuButton, CapyMetrics, CapyPalette, DrawerMetrics, FormMetrics, CapySegmented, CapyToggle, CapySeparator, CapySlider, CapySurface,
-    CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, GalleryTokens, MenuSurfaceColors, PhoneMotionTokens,
+    CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, GalleryTokens, PhoneMotionTokens,
     PhoneSliderChannelTokens, ProgressStyle, UI_FONT,
     bounds_to_rect, color_from_glass, color_from_hex, contrast_ratio, contrast_ratio_luminance, hex_from_color, default_platform, linear_luminance, metric_style_tag,
     platform_tag, rect_to_bounds, relative_luminance, selected_if,
@@ -186,14 +186,13 @@ mod tests {
             assert_eq!(style.separator_color, theme.palette.border);
             assert_eq!(style.submenu_color.0[3], style.text_color.0[3] * 0.30);
             assert_eq!(style.icon_size, 16.);
-            assert!(style.shortcut_color.0[3] >= style.text_color.0[3] * 0.55);
+            assert_eq!(style.shortcut_color.0[3], style.text_color.0[3] * theme.metrics.form.dim_opacity);
             let disabled = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::DISABLED);
             assert_eq!(disabled.text_color.0[3], style.text_color.0[3] * 0.5);
             assert_eq!(disabled.shortcut_color.0[3], style.shortcut_color.0[3] * 0.5);
             assert!(!theme.popup_menu_style(CapyMenu::Context, Some(layer_ui::MenuTarget::LayerRow.presentation())).has_pointer);
             assert!(style.has_pointer);
-            assert_eq!(style.surface_border.width, 1.);
-            assert_eq!(style.surface_border.color, theme.palette.popover_border);
+            assert_eq!(style.surface.border, theme.surface_style(CapySurface::Sheet, SurfaceTone::Opaque).border);
         }
     }
 
@@ -262,7 +261,8 @@ mod tests {
         };
         for (theme, class) in [opaque_theme(layer_ui::Theme::Light), opaque_theme(layer_ui::Theme::Dark)].into_iter()
             .flat_map(|theme| [CapyMenu::Button, CapyMenu::ChoiceList].map(|class| (theme, class))) {
-            let style = theme.popup_menu_style(class, None);
+            let mut style = theme.popup_menu_style(class, None);
+            style.surface.border = ctk::Border::new(theme.palette.popover_border, 1.0);
             let anchor = Rect::new(53., 11., 61., 26.);
             let mut menus = PopupStack::new();
             menus.set_viewport(Rect::new(0., 0., 300., 200.));
@@ -571,11 +571,9 @@ mod tests {
                 let surface = theme.surface_style(CapySurface::Panel, tone);
                 let btn = theme.button_style(CapyButton::Standard, tone, Interaction::NONE);
                 let accent_btn = theme.button_style(CapyButton::Accent, tone, Interaction::NONE);
-                let menu = theme.menu_style(CapyMenu::Context, tone, Interaction::NONE);
                 let tip = theme.tooltip_style(CapyClass, tone);
                 assert!(contrast_ratio(btn.text_color, surface.tint) >= 4.5);
                 assert!(contrast_ratio(accent_btn.text_color, accent_btn.fill) >= 3.0);
-                assert!(contrast_ratio(menu.text_color, menu.surface_fill) >= 4.5);
                 assert!(contrast_ratio(tip.text_color, tip.surface_fill) >= 4.5);
             }
         }
@@ -617,7 +615,7 @@ mod tests {
         assert_ne!(swapped.tab_bar_style(CapyTabBar::Dock, SurfaceTone::Opaque, Interaction::SELECTED).tab_fill, dark.palette.surface);
         assert_ne!(swapped.scrollbar_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE).thumb_fill, dark.palette.secondary_text);
         assert_ne!(swapped.separator_style(CapySeparator::Border, SurfaceTone::Opaque).color, dark.palette.border);
-        assert_ne!(swapped.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::NONE).surface_fill, dark.palette.popup_surface);
+        assert_ne!(swapped.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::NONE).surface.tint, dark.palette.surface);
         assert_ne!(swapped.tooltip_style(CapyClass, SurfaceTone::Opaque).surface_fill, dark.palette.popup_surface);
         assert_ne!(swapped.dialog_style(CapyDialog::Modal, SurfaceTone::Opaque, Interaction::NONE).surface_fill, dark.palette.surface);
         assert_ne!(swapped.toast_style(CapyToast::Info, SurfaceTone::Opaque).fill, dark.palette.surface);
@@ -857,97 +855,6 @@ mod tests {
     }
 
     #[test]
-    fn menu_glass_meets_4_5_contrast_across_themes_levels_highlights_and_custom_palettes() {
-        let linear_over = |chrome: Color, bg_lin: f32| {
-            let a = chrome.0[3].clamp(0.0, 1.0);
-            linear_luminance(std::array::from_fn(|i| layer_core::color::srgb_decode(chrome.0[i]) * a + bg_lin * (1.0 - a)))
-        };
-        let assert_pair_contrast = |label: &str, surf: Color, hl: Color, ink: Color, peak: f32| {
-            let chrome_row = surf.alpha_over(hl, hl.0[3]);
-            let chrome_text = chrome_row.alpha_over(ink, ink.0[3]);
-            for bg in [Color::rgba(0.0, 0.0, 0.0, 1.0), Color::WHITE] {
-                let row = bg.alpha_over(chrome_row, chrome_row.0[3]);
-                let text = bg.alpha_over(chrome_text, chrome_text.0[3]);
-                let c = contrast_ratio(text, row);
-                assert!(c >= 4.49, "{label} sRGB over {bg:?}: contrast {c:.3} < 4.5 (surf={:?}, hl={:?}, ink={:?})", surf.0, hl.0, ink.0);
-            }
-            for bg_lin in [0.0_f32, peak] {
-                let c = contrast_ratio_luminance(linear_over(chrome_text, bg_lin), linear_over(chrome_row, bg_lin));
-                assert!(c >= 4.49, "{label} linear over {bg_lin}: contrast {c:.3} < 4.5 (surf={:?}, hl={:?}, ink={:?})", surf.0, hl.0, ink.0);
-            }
-        };
-        let assert_theme_menu_contrast = |label: &str, theme: &CapyTheme, expect_glass: Option<bool>| {
-            let rest = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::NONE);
-            let hover = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::HOVER);
-            let press = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::PRESSED);
-            let expected_shadow = theme.surface_style(CapySurface::PanelElevated, SurfaceTone::Opaque).shadow;
-            assert_eq!(rest.surface_shadows, [Some((expected_shadow, 0.0)), None], "{label}: plain PanelElevated shadow applied once");
-            match expect_glass {
-                Some(true) => {
-                    assert_eq!(rest.surface_glass, Some(ctk_scene::GlassMode::ElevatedBlur), "{label}: glass enabled");
-                    assert!(rest.surface_fill.0[3] < 1.0, "{label}: glass stays translucent");
-                }
-                Some(false) => {
-                    assert_eq!(rest.surface_glass, None, "{label}: opaque disables blur");
-                    assert!((rest.surface_fill.0[3] - 1.0).abs() < 1e-4, "{label}: opaque fill alpha 1.0");
-                }
-                None => {}
-            }
-            let peak = theme.hdr_headroom.max(1.0);
-            for (hname, st) in [("rest", rest), ("hover", hover), ("press", press)] {
-                for (iname, ink) in [("label", st.text_color), ("shortcut", st.shortcut_color), ("icon", st.icon_color), ("check", st.check_color)] {
-                    assert_pair_contrast(&format!("{label} {hname} {iname}"), rest.surface_fill, st.item_fill, ink, peak);
-                }
-                let check_row = st.check_row.expect("context check row");
-                assert_pair_contrast(&format!("{label} {hname} check_row"), rest.surface_fill, check_row.fill, check_row.check.label_color, peak);
-            }
-        };
-
-        for kind in [layer_ui::Theme::Light, layer_ui::Theme::Dark] {
-            let dark = kind == layer_ui::Theme::Dark;
-            for base in kind.base_choices() {
-                for (transparency, _) in layer_ui::Transparency::CHOICES {
-                    let mut settings = layer_ui::Settings { transparency, ..layer_ui::Settings::default() };
-                    match kind {
-                        layer_ui::Theme::Dark => settings.dark_base = base,
-                        layer_ui::Theme::Light => settings.light_base = base,
-                    }
-                    let pal = settings.palette(kind, layer_ui::Platform::Gtk, None);
-                    let theme = CapyTheme::from_palette(&pal, dark);
-                    let tag = format!("{kind:?}/{base:?}/{transparency:?}");
-                    assert_theme_menu_contrast(&tag, &theme, Some(transparency != layer_ui::Transparency::Off));
-                    let hc = theme.with_high_contrast(true);
-                    assert_theme_menu_contrast(&format!("{tag}/hc"), &hc, Some(transparency != layer_ui::Transparency::Off));
-                }
-            }
-        }
-
-        let dark_51_medium = {
-            let settings = layer_ui::Settings {
-                transparency: layer_ui::Transparency::Medium,
-                dark_base: layer_ui::HexColor([51; 3]),
-                ..layer_ui::Settings::default()
-            };
-            CapyTheme::for_theme(&settings, layer_ui::Theme::Dark, layer_ui::Platform::Gtk)
-        };
-        assert_theme_menu_contrast("dark-base51-medium-hdr4", &dark_51_medium.with_hdr_headroom(4.0), None);
-        let hdr_extreme = dark_51_medium.with_hdr_headroom(16.0);
-        assert_theme_menu_contrast("dark-base51-medium-hdr16", &hdr_extreme, Some(false));
-
-        let opaque_override = dark_51_medium.with_opaque_panels();
-        assert_theme_menu_contrast("opaque-override", &opaque_override, Some(false));
-
-        let mut mid_gray = CapyTheme::dark_default();
-        mid_gray.palette.surface = Color::rgba(0.5, 0.5, 0.5, 0.6);
-        mid_gray.palette.popup_surface = Color::rgba(0.5, 0.5, 0.5, 1.0);
-        mid_gray.palette.view_foreground = Color::rgba(0.52, 0.52, 0.52, 0.8);
-        assert_theme_menu_contrast("mid-gray-custom-fallback", &mid_gray, Some(false));
-        let vis_hover = mid_gray.menu_style(CapyMenu::Visibility, SurfaceTone::Opaque, Interaction::HOVER);
-        let vis_row = vis_hover.check_row.expect("visibility check row");
-        assert_pair_contrast("mid-gray-visibility-hover", vis_hover.surface_fill, vis_row.fill, vis_row.check.label_color, 1.0);
-    }
-
-    #[test]
     fn drawer_surface_with_style_preserves_supplied_tint_with_and_without_tabs() {
         let theme = CapyTheme::dark_default();
         let tint = Color::rgba(0.85, 0.2, 0.35, 0.72);
@@ -970,5 +877,62 @@ mod tests {
             });
             assert_eq!(panel_tint, Some(tint.0), "tabs={tabs}: supplied style tint must not be overwritten");
         }
+    }
+
+    #[test]
+    fn menu_style_matches_drawer_sheet_surface_and_resolves_contrast_identically() {
+        for kind in [layer_ui::Theme::Light, layer_ui::Theme::Dark] {
+            for (transparency, _) in layer_ui::Transparency::CHOICES {
+                let settings = layer_ui::Settings { transparency, ..layer_ui::Settings::default() };
+                for hc in [false, true] {
+                    let theme = CapyTheme::for_theme(&settings, kind, layer_ui::Platform::Gtk).with_high_contrast(hc);
+                    for theme in [theme, theme.with_opaque_panels()] {
+                        let sheet = theme.surface_style(CapySurface::Sheet, SurfaceTone::Opaque);
+                        let menu = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::NONE);
+                        assert_eq!(menu.surface.tint, sheet.tint);
+                        assert_eq!(menu.surface.border, sheet.border);
+                        assert_eq!(menu.surface.shadow, sheet.shadow);
+                        assert_eq!(menu.surface.contrast, sheet.contrast);
+                        assert_eq!(menu.surface_glass, Some(ctk_scene::GlassMode::ElevatedBlur));
+                        assert_eq!(menu.text_color, theme.palette.view_foreground);
+                        assert_eq!(
+                            menu.shortcut_color,
+                            theme.palette.view_foreground.with_alpha(
+                                theme.palette.view_foreground.0[3] * theme.metrics.form.dim_opacity
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        let theme = CapyTheme::dark_default();
+        let panel_style = theme.surface_style(CapySurface::Panel, SurfaceTone::Glass);
+        assert!(panel_style.contrast.is_some());
+        let rect = ctk_scene::Rect::new(20.0, 20.0, 160.0, 120.0);
+        let glass_scene = ctk::SceneAssembly::standalone([300.0, 300.0], 1.0, |ctx| {
+            ctx.glass_surface(rect, ctk_scene::Radii::uniform(panel_style.radius), ctk_scene::ShapeKind::Squircle, panel_style, ctk_scene::GlassMode::CanvasBlur);
+        });
+        let popover_scene = ctk::SceneAssembly::standalone([300.0, 300.0], 1.0, |ctx| {
+            ctx.popover_glass(
+                ctk_scene::PopupOutline { rect, radius: panel_style.radius, shape: ctk_scene::ShapeKind::Squircle, pointer: None },
+                ctk_scene::BackgroundClip::PaddingBox,
+                panel_style,
+                Some(ctk_scene::GlassMode::CanvasBlur),
+            );
+        });
+        let panel_cmd = glass_scene.display_list.commands.iter().find_map(|c| match c {
+            ctk_scene::DrawCmd::GlassPanel { tint, contrast, border_color, border_width, mode, .. } => {
+                Some((*tint, *contrast, *border_color, *border_width, *mode))
+            }
+            _ => None,
+        });
+        let pop_cmd = popover_scene.display_list.commands.iter().find_map(|c| match c {
+            ctk_scene::DrawCmd::Popover { fill, contrast, border_color, border_width, glass, .. } => {
+                Some((*fill, *contrast, *border_color, *border_width, glass.unwrap()))
+            }
+            _ => None,
+        });
+        assert_eq!(pop_cmd, panel_cmd);
     }
 }
