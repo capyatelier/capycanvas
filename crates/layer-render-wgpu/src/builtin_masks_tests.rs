@@ -4,7 +4,14 @@ use super::*;
 fn generated_pixels_do_not_signal_readiness_before_upload() {
     let mut masks = Masks(vec![Mask {
         id: AssetId::from("test:tip"),
-        pixels: Deferred::new(|| std::sync::Mutex::new(Some(Ok((1, 1, vec![255]))))),
+        pixels: Deferred::new(|| {
+            std::sync::Mutex::new(Some(Ok(PreparedMask {
+                width: 1,
+                height: 1,
+                pixels: vec![255].into(),
+                outline: None,
+            })))
+        }),
         requested: true,
         uploaded: false,
     }]);

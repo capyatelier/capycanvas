@@ -1,9 +1,14 @@
 use super::*;
 
-pub(super) type Pixels = (u32, u32, Vec<u8>);
-type Generate = fn(&'static str) -> Result<Pixels, GpuRasterError>;
+pub(super) struct PreparedMask {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) pixels: std::sync::Arc<[u8]>,
+    pub(super) outline: Option<std::sync::Arc<layer_render::TipOutline>>,
+}
+type Generate = fn(&'static str) -> Result<PreparedMask, GpuRasterError>;
 
-type PreparedPixels = std::sync::Mutex<Option<Result<Pixels, GpuRasterError>>>;
+type PreparedPixels = std::sync::Mutex<Option<Result<PreparedMask, GpuRasterError>>>;
 struct Mask {
     id: AssetId,
     pixels: Deferred<PreparedPixels>,
@@ -51,7 +56,7 @@ impl Masks {
     }
     pub fn ready(&self) -> bool { self.0.iter().all(|m| !m.requested || m.uploaded) }
     pub fn remaining(&self) -> usize { self.0.iter().filter(|m| m.requested && !m.uploaded).count() }
-    pub fn take_ready(&mut self) -> Result<Vec<(AssetId, Pixels)>, GpuRasterError> {
+    pub fn take_ready(&mut self) -> Result<Vec<(AssetId, PreparedMask)>, GpuRasterError> {
         let mut ready = Vec::new();
         for mask in &mut self.0 {
             if !mask.uploaded
@@ -70,11 +75,21 @@ impl Masks {
 // selected by the startup dependency queue (or immediately by eager hosts).
 pub(super) fn builtin_masks() -> impl Iterator<Item = (&'static str, Generate)> {
     let tables: [(&'static str, Generate); 3] = [
-        (WHITE_MASK_ASSET, |_| Ok((1, 1, vec![255]))),
-        (bristle_table::HAIRS_ASSET, |_| Ok(bristle_table::hairs())),
-        (bristle_table::FIELD_ASSET, |_| Ok(bristle_table::field())),
+        (WHITE_MASK_ASSET, |_| Ok(PreparedMask { width: 1, height: 1, pixels: vec![255].into(), outline: None })),
+        (bristle_table::HAIRS_ASSET, |_| {
+            let (width, height, pixels) = bristle_table::hairs();
+            Ok(PreparedMask { width, height, pixels: pixels.into(), outline: None })
+        }),
+        (bristle_table::FIELD_ASSET, |_| {
+            let (width, height, pixels) = bristle_table::field();
+            Ok(PreparedMask { width, height, pixels: pixels.into(), outline: None })
+        }),
     ];
-    let tip: Generate = |asset| Ok(layer_core::tip_masks::builtin_tip_pixels(asset).expect("built-in tip"));
+    let tip: Generate = |asset| {
+        let (width, height, pixels) = layer_core::tip_masks::builtin_tip_pixels(asset).expect("built-in tip");
+        let outline = std::sync::Arc::new(layer_render::mask_outline(width, height, width, &pixels));
+        Ok(PreparedMask { width, height, pixels: pixels.into(), outline: Some(outline) })
+    };
     tables.into_iter().chain(layer_core::tip_masks::BUILTIN_TIPS.map(|asset| (asset, tip)))
 }
 

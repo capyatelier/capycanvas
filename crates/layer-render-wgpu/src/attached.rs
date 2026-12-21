@@ -320,6 +320,9 @@ impl CanvasRenderer for AttachedRenderer {
     fn prepare_asset(&mut self, id: &AssetId, image: HostImage<'_>) -> Result<(), Self::Error> {
         self.gpu()?.prepare_asset(id, image)
     }
+    fn prepare_project_asset(&mut self, id: &AssetId, source: layer_core::ProjectAsset) -> Result<(), Self::Error> {
+        self.gpu()?.prepare_project_asset(id, source)
+    }
     fn release_asset(&mut self, id: &AssetId) {
         if let Some(gpu) = &mut self.0 {
             gpu.release_asset(id);

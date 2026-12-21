@@ -24,6 +24,25 @@ pub struct ProjectAsset {
     pub bytes: Arc<[u8]>,
 }
 impl ProjectAsset {
+    pub fn from_packed(
+        extent: [u32; 2],
+        format: ProjectAssetFormat,
+        bytes: Arc<[u8]>,
+    ) -> Result<Self, String> {
+        let size = (extent[0] as usize)
+            .checked_mul(format.channels() as usize)
+            .and_then(|row| row.checked_mul(extent[1] as usize))
+            .ok_or("Project image size overflow")?;
+        if extent.contains(&0) || bytes.len() != size {
+            return Err("Incomplete project image".into());
+        }
+        Ok(Self {
+            extent,
+            format,
+            bytes,
+        })
+    }
+
     /// Retain only tightly packed source rows, excluding host-buffer padding.
     /// This is an import operation, never a canvas raster or GPU readback.
     pub fn copy_rows(

@@ -2270,6 +2270,23 @@ pub trait CanvasRenderer {
 
     fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), Self::Error>;
     fn prepare_asset(&mut self, asset: &AssetId, image: HostImage<'_>) -> Result<(), Self::Error>;
+    fn prepare_project_asset(
+        &mut self,
+        asset: &AssetId,
+        source: layer_core::ProjectAsset,
+    ) -> Result<(), Self::Error> {
+        let [width, height] = source.extent;
+        self.prepare_asset(
+            asset,
+            HostImage {
+                width,
+                height,
+                stride: width.saturating_mul(source.format.channels()),
+                format: source.format,
+                bytes: &source.bytes,
+            },
+        )
+    }
     fn release_asset(&mut self, asset: &AssetId);
     fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error>;
     fn submit_ready(&mut self, _ready: ReadySubmission, packet: FramePacket<'_>) -> Result<(), Self::Error> {

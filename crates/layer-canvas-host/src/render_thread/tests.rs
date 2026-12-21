@@ -5315,3 +5315,111 @@ fn startup_progress_updates_send_no_brush_catalogue_and_publish_deltas_on_change
     assert!(Arc::ptr_eq(&w.worker.brush_sources[&tip_a].outline, &outline_a));
     w.stop();
 }
+
+#[test]
+fn selecting_a_resident_custom_tip_shares_pixels_without_owner_copy_or_outline_trace() {
+    let document = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        128,
+        128,
+        layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+    );
+    let (worker, commands, _chrome, _reply) = channels(document.composition().color);
+    let mut session = layer_ui::UiSession::new(worker, document, [256, 256], layer_ui::Platform::Gtk).unwrap();
+
+    let mut raw = vec![0u8; 16 * 16];
+    for y in 4..12 {
+        for x in 4..12 {
+            raw[y * 16 + x] = 255;
+        }
+    }
+    let tip_id = layer_core::tip_masks::tip_identity(16, 16, &raw);
+    let pixels: Arc<[u8]> = Arc::from(raw);
+    let asset_name = layer_core::tip_masks::tip_asset_id(&tip_id);
+    let asset = AssetId::from(asset_name.as_str());
+
+    let paintbrush = layer_core::DefaultBrushPreset::Paintbrush as u32;
+    let pencil = layer_core::DefaultBrushPreset::Pencil as u32;
+    session.dispatch(layer_ui::UiAction::SelectBrush { id: paintbrush }).unwrap();
+    session.dispatch(layer_ui::UiAction::BrushSettings {
+        action: layer_ui::BrushSettingsAction::SelectTipImage {
+            target: layer_ui::TipTarget::Primary,
+            asset: asset_name,
+        },
+    }).unwrap();
+    session.dispatch(layer_ui::UiAction::SelectBrush { id: pencil }).unwrap();
+    session.apply_parked_paper_sync(layer_ui::paper_library::PaperSync::TipLoaded {
+        id: tip_id,
+        width: 16,
+        height: 16,
+        pixels: Arc::clone(&pixels),
+    });
+    for _ in commands.try_iter() {}
+
+    session.dispatch(layer_ui::UiAction::SelectBrush { id: paintbrush }).unwrap();
+
+    let sent = commands.try_iter().find_map(|command| match command {
+        Command::Asset(id, source) if id == asset => Some(source),
+        _ => None,
+    });
+    let sent = sent.expect("selecting a brush with a resident custom tip must queue Command::Asset");
+    assert!(
+        Arc::ptr_eq(&sent.bytes, &pixels),
+        "owner must pass the resident Arc<[u8]> without copying tip pixels"
+    );
+    assert!(
+        session.renderer_mut().tip_outline(&asset).is_none(),
+        "owner must not trace the tip outline on brush selection"
+    );
+}
+
+#[test]
+fn worker_traces_project_asset_outline_once_and_preserves_pixel_arc() {
+    let mut s = BrowserScene::new();
+    s.serial(true);
+    let mut w = s.spawn(None, None);
+    w.drive_until("init", |worker| worker.ready().unwrap());
+
+    let mut raw = vec![0u8; 16 * 16];
+    for y in 4..12 {
+        for x in 4..12 {
+            raw[y * 16 + x] = 255;
+        }
+    }
+    let tip_id = layer_core::tip_masks::tip_identity(16, 16, &raw);
+    let pixels: Arc<[u8]> = Arc::from(raw);
+    let asset = AssetId::from(layer_core::tip_masks::tip_asset_id(&tip_id).as_str());
+    let source = layer_core::ProjectAsset::from_packed(
+        [16, 16],
+        layer_render::PixelFormat::R8Unorm,
+        Arc::clone(&pixels),
+    ).unwrap();
+
+    w.worker.prepare_project_asset(&asset, source).unwrap();
+    assert!(w.worker.tip_outline(&asset).is_none());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while w.worker.tip_outline(&asset).is_none() {
+        assert!(std::time::Instant::now() < deadline, "worker tip outline timed out");
+        let _ = w.body.render();
+        while let Ok(reply) = w.worker.replies.try_recv() {
+            if let Reply::BrushSources(deltas) = reply {
+                for delta in deltas {
+                    match delta {
+                        BrushSourceDelta::Upsert(id, source) => {
+                            w.worker.brush_sources.insert(id, source);
+                        }
+                        BrushSourceDelta::Remove(id) => {
+                            w.worker.brush_sources.remove(&id);
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    assert!(!w.worker.tip_outline(&asset).unwrap().is_empty());
+    assert!(Arc::ptr_eq(&w.worker.brush_sources[&asset].image.bytes, &pixels));
+    w.stop();
+}

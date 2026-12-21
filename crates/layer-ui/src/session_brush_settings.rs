@@ -705,23 +705,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(self.changed(crate::regions::BRUSH, false))
     }
 
-    fn try_upload_tip_mask(&mut self, id: &str, width: u32, height: u32, pixels: &[u8]) -> bool {
+    fn try_upload_tip_mask(&mut self, id: &str, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> bool {
+        let Ok(source) = layer_core::ProjectAsset::from_packed(
+            [width, height],
+            layer_render::PixelFormat::R8Unorm,
+            pixels,
+        ) else {
+            return false;
+        };
         let asset = layer_core::AssetId::from(layer_core::tip_masks::tip_asset_id(id).as_str());
-        if self
-            .engine
-            .backend_mut()
-            .prepare_asset(
-                &asset,
-                layer_render::HostImage {
-                    width,
-                    height,
-                    stride: width,
-                    format: layer_render::PixelFormat::R8Unorm,
-                    bytes: pixels,
-                },
-            )
-            .is_ok()
-        {
+        if self.engine.backend_mut().prepare_project_asset(&asset, source).is_ok() {
             self.papers.uploaded_tips.insert(id.to_string());
             true
         } else {
@@ -729,23 +722,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(super) fn try_upload_texture_mask(&mut self, id: &str, width: u32, height: u32, pixels: &[u8]) -> bool {
+    pub(super) fn try_upload_texture_mask(&mut self, id: &str, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> bool {
+        let Ok(source) = layer_core::ProjectAsset::from_packed(
+            [width, height],
+            layer_render::PixelFormat::R8Unorm,
+            pixels,
+        ) else {
+            return false;
+        };
         let asset = layer_core::AssetId::from(layer_core::paper::paper_asset_id(id).as_str());
-        if self
-            .engine
-            .backend_mut()
-            .prepare_asset(
-                &asset,
-                layer_render::HostImage {
-                    width,
-                    height,
-                    stride: width,
-                    format: layer_render::PixelFormat::R8Unorm,
-                    bytes: pixels,
-                },
-            )
-            .is_ok()
-        {
+        if self.engine.backend_mut().prepare_project_asset(&asset, source).is_ok() {
             self.papers.uploaded_textures.insert(id.to_string());
             true
         } else {
@@ -796,9 +782,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.evict_excess_brush_masks();
         let (pinned_tips, pinned_textures) = self.pinned_brush_masks();
         self.papers.uploaded_tips.clear();
-        for (id, w, h, pixels) in self.papers.cached_tips() { if pinned_tips.contains(&id) { self.try_upload_tip_mask(&id, w, h, &pixels); } }
+        for (id, w, h, pixels) in self.papers.cached_tips() { if pinned_tips.contains(&id) { self.try_upload_tip_mask(&id, w, h, pixels); } }
         self.papers.uploaded_textures.clear();
-        for (id, w, h, pixels) in self.papers.cached_textures() { if pinned_textures.contains(&id) { self.try_upload_texture_mask(&id, w, h, &pixels); } }
+        for (id, w, h, pixels) in self.papers.cached_textures() { if pinned_textures.contains(&id) { self.try_upload_texture_mask(&id, w, h, pixels); } }
     }
 
     pub(super) fn prepare_brush_tips(&mut self, brush: &mut layer_core::BrushSnapshot, active_brush: bool) -> Result<(), String> {
@@ -832,7 +818,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         for asset in assets {
             if let Some(tip_id) = layer_core::tip_masks::tip_id_from_asset(&asset.0) {
                 if let Some((w, h, pixels)) = self.papers.tip_pixels(tip_id) {
-                    if self.papers.uploaded_tips.contains(tip_id) || self.try_upload_tip_mask(tip_id, w, h, &pixels) || !backend_ready {
+                    if self.papers.uploaded_tips.contains(tip_id) || self.try_upload_tip_mask(tip_id, w, h, pixels) || !backend_ready {
                         ready_assets.push(asset);
                     } else {
                         any_missing = true;
@@ -863,7 +849,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(raw) = brush.grain.as_ref().and_then(|g| g.texture.as_ref()).and_then(|a| layer_core::paper::paper_id_from_asset(&a.0)).map(str::to_owned) else { return Ok(()); };
         if layer_core::paper::built_in_paper(&raw).is_some_and(|p| p.texture.is_some()) || !crate::paper_library::valid_paper_id(&raw) { return Ok(()); }
         if let Some((w, h, pixels)) = self.papers.texture_pixels(&raw) {
-            if !self.papers.uploaded_textures.contains(&raw) && !self.try_upload_texture_mask(&raw, w, h, &pixels) && backend_ready {
+            if !self.papers.uploaded_textures.contains(&raw) && !self.try_upload_texture_mask(&raw, w, h, pixels) && backend_ready {
                 if let Some(g) = &mut brush.grain { g.texture = None; }
                 if active_brush { self.papers.active_missing_textures.insert(raw); self.papers.active_asset_failed = true; }
             }
@@ -953,7 +939,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn tip_loaded(&mut self, id: &str, width: u32, height: u32, pixels: std::sync::Arc<[u8]>) -> Result<UiChange, String> {
         let (width, height, shared) = self.papers.keep_tip(id, width, height, pixels).ok_or("Invalid tip image")?;
-        let _ = self.try_upload_tip_mask(id, width, height, &shared);
+        let _ = self.try_upload_tip_mask(id, width, height, shared);
         self.evict_excess_brush_masks();
         self.brush_stamps.invalidate();
         let active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
@@ -981,7 +967,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     ) -> Result<UiChange, String> {
         self.papers.set_tip_entries(entries);
         let (width, height, shared) = self.papers.keep_tip(id, width, height, pixels).ok_or("Invalid tip image")?;
-        let _ = self.try_upload_tip_mask(id, width, height, &shared);
+        let _ = self.try_upload_tip_mask(id, width, height, shared);
         self.evict_excess_brush_masks();
         self.brush_stamps.invalidate();
         let asset = layer_core::tip_masks::tip_asset_id(id);

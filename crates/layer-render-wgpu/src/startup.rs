@@ -849,8 +849,8 @@ impl WgpuRasterizer {
                 *id=self.papers.require(&self.device,Some(&startup.compiler),binding,BRUSH)?;
             }
             let masks = startup.masks.take_ready()?;
-            for (id, (width, height, pixels)) in masks {
-                self.upload_mask(&id, width, height, width, &pixels)?;
+            for (id, mask) in masks {
+                self.upload_prepared_mask(&id, mask)?;
             }
             let held = self.held_paper_texture();
             self.advance_papers(false, held)?;

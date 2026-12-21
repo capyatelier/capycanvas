@@ -1910,9 +1910,29 @@ impl WgpuRasterizer {
     #[cfg(not(target_arch="wasm32"))]
     fn install_builtin_masks(&mut self) -> Result<(), GpuRasterError> {
         for (id, generate) in builtin_masks::builtin_masks() {
-            let (width, height, pixels) = generate(id)?;
-            self.upload_mask(&AssetId::from(id), width, height, width, &pixels)?;
+            let mask = generate(id)?;
+            self.upload_prepared_mask(&AssetId::from(id), mask)?;
         }
+        Ok(())
+    }
+
+    fn upload_prepared_mask(
+        &mut self,
+        id: &AssetId,
+        mask: builtin_masks::PreparedMask,
+    ) -> Result<(), GpuRasterError> {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        if mask.width > limit || mask.height > limit {
+            return Err(GpuRasterError::InvalidImage);
+        }
+        let source = layer_core::ProjectAsset::from_packed(
+            [mask.width, mask.height],
+            PixelFormat::R8Unorm,
+            mask.pixels,
+        )
+        .map_err(|_| GpuRasterError::InvalidImage)?;
+        self.upload_mask_source(id, &source, mask.outline);
+        self.clear_preview_stamps();
         Ok(())
     }
 
@@ -1936,7 +1956,12 @@ impl WgpuRasterizer {
         )
     }
 
-    fn upload_mask_source(&mut self, id: &AssetId, source: &layer_core::ProjectAsset) {
+    fn upload_mask_source(
+        &mut self,
+        id: &AssetId,
+        source: &layer_core::ProjectAsset,
+        precomputed_outline: Option<std::sync::Arc<layer_render::TipOutline>>,
+    ) {
         let [width, height] = source.extent;
         let levels = 32 - width.max(height).leading_zeros();
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1955,8 +1980,9 @@ impl WgpuRasterizer {
         });
         let mut cur_w = width;
         let mut cur_h = height;
-        let mut cur: Vec<u8> = source.bytes.to_vec();
+        let mut owned: Option<Vec<u8>> = None;
         for mip in 0..levels {
+            let cur: &[u8] = owned.as_deref().unwrap_or(&source.bytes);
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
@@ -1964,7 +1990,7 @@ impl WgpuRasterizer {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &cur,
+                cur,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(cur_w),
@@ -1993,7 +2019,7 @@ impl WgpuRasterizer {
                         next[(y * next_w + x) as usize] = ((sum + 2) >> 2) as u8;
                     }
                 }
-                cur = next;
+                owned = Some(next);
                 cur_w = next_w;
                 cur_h = next_h;
             }
@@ -2009,6 +2035,10 @@ impl WgpuRasterizer {
             stamp::qualify::compute_mask_gradient_and_rim(&source.bytes, width, height);
         let identity = self.next_mask_identity;
         self.next_mask_identity = self.next_mask_identity.wrapping_add(1).max(1);
+        let outline = std::sync::OnceLock::new();
+        if let Some(precomputed) = precomputed_outline {
+            let _ = outline.set(precomputed);
+        }
         let asset = MaskAsset {
             id: id.clone(),
             identity,
@@ -2018,7 +2048,7 @@ impl WgpuRasterizer {
             rim_max,
             coverage: stamp::qualify::mask_coverage(&source.bytes),
             bounds: stamp::qualify::TipBounds::of_bytes(&source.bytes, width, height),
-            outline: std::sync::OnceLock::new(),
+            outline,
             _texture: texture,
             view,
             array_view,
@@ -2378,8 +2408,8 @@ impl WgpuRasterizer {
         } else {
             Vec::new()
         };
-        for (id, (width, height, pixels)) in ready {
-            let _ = self.upload_mask(&id, width, height, width, &pixels);
+        for (id, mask) in ready {
+            let _ = self.upload_prepared_mask(&id, mask);
         }
         if self.prepare_paper(style, startup::BRUSH).is_err() {
             return None;
@@ -4450,7 +4480,23 @@ impl CanvasRenderer for WgpuRasterizer {
             image.bytes,
         )
         .map_err(|_| GpuRasterError::InvalidImage)?;
-        self.upload_mask_source(asset, &source);
+        self.upload_mask_source(asset, &source, None);
+        self.clear_preview_stamps();
+        Ok(())
+    }
+
+    fn prepare_project_asset(
+        &mut self,
+        asset: &AssetId,
+        source: layer_core::ProjectAsset,
+    ) -> Result<(), Self::Error> {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        if source.extent[0] > limit || source.extent[1] > limit {
+            return Err(GpuRasterError::InvalidImage);
+        }
+        let source = layer_core::ProjectAsset::from_packed(source.extent, source.format, source.bytes)
+            .map_err(|_| GpuRasterError::InvalidImage)?;
+        self.upload_mask_source(asset, &source, None);
         self.clear_preview_stamps();
         Ok(())
     }

@@ -1731,7 +1731,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some((width, height, pixels)) = mask
             && let Some((width, height, shared)) = self.papers.keep_texture(id, width, height, pixels)
         {
-            let _ = self.try_upload_texture_mask(id, width, height, &shared);
+            let _ = self.try_upload_texture_mask(id, width, height, shared);
             self.evict_excess_brush_masks();
         }
         Some(image)

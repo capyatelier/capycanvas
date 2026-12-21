@@ -1102,6 +1102,14 @@ enum Command {
     PreparationReady,
     Present(Option<Presentation>),
     Asset(AssetId, layer_core::ProjectAsset),
+    RawAsset {
+        id: AssetId,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: layer_render::PixelFormat,
+        bytes: Vec<u8>,
+    },
     Release(AssetId),
     Capture(crate::display_color::ViewColor, ReadbackReply),
     Stop,
@@ -2491,18 +2499,40 @@ impl CanvasRenderer for RenderWorker {
         Ok(())
     }
     fn prepare_asset(&mut self, asset: &AssetId, image: HostImage<'_>) -> Result<(), Self::Error> {
-        let source = layer_core::ProjectAsset::copy_rows(
-            [image.width, image.height],
-            image.format,
-            image.stride as usize,
-            image.bytes,
-        )
-        .map_err(|_| BackendError("Invalid source image"))?;
-        let [width, height] = source.extent;
-        self.brush_sources.insert(
-            asset.clone(),
-            BrushSource { image: source.clone(), outline: Arc::new(layer_render::mask_outline(width, height, width, &source.bytes)) },
-        );
+        let row = (image.width as usize)
+            .checked_mul(image.format.channels() as usize)
+            .ok_or(BackendError("Invalid source image"))?;
+        let stride = image.stride as usize;
+        let size = stride
+            .checked_mul(image.height as usize)
+            .ok_or(BackendError("Invalid source image"))?;
+        if image.width == 0 || image.height == 0 || stride < row || image.bytes.len() < size {
+            return Err(BackendError("Invalid source image"));
+        }
+        self.brush_sources.remove(asset);
+        self.send(Command::RawAsset {
+            id: asset.clone(),
+            width: image.width,
+            height: image.height,
+            stride: image.stride,
+            format: image.format,
+            bytes: image.bytes[..size].to_vec(),
+        })
+    }
+    fn prepare_project_asset(
+        &mut self,
+        asset: &AssetId,
+        source: layer_core::ProjectAsset,
+    ) -> Result<(), Self::Error> {
+        let source = layer_core::ProjectAsset::from_packed(source.extent, source.format, source.bytes)
+            .map_err(|_| BackendError("Invalid source image"))?;
+        if self
+            .brush_sources
+            .get(asset)
+            .is_some_and(|existing| !Arc::ptr_eq(&existing.image.bytes, &source.bytes))
+        {
+            self.brush_sources.remove(asset);
+        }
         self.send(Command::Asset(asset.clone(), source))
     }
     fn release_asset(&mut self, asset: &AssetId) {
@@ -3429,11 +3459,23 @@ impl Worker {
                     }
                 }
                 Command::Asset(id, asset) => {
-                    let [width, height] = asset.extent;
+                    self.renderer
+                        .prepare_project_asset(&id, asset)
+                        .map_err(error)?;
+                    self.flush_brush_source_deltas(reply)?;
+                }
+                Command::RawAsset {
+                    id,
+                    width,
+                    height,
+                    stride,
+                    format,
+                    bytes,
+                } => {
                     self.renderer
                         .prepare_asset(
                             &id,
-                            HostImage { width, height, stride: width, format: asset.format, bytes: &asset.bytes },
+                            HostImage { width, height, stride, format, bytes: &bytes },
                         )
                         .map_err(error)?;
                     self.flush_brush_source_deltas(reply)?;
