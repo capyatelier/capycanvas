@@ -493,7 +493,7 @@ fn all_twelve_watercolor_presets_resolve_to_a14_gpu_brush_records() {
         (DefaultBrushPreset::ClearWater, 0, 8.0, 0.7, 0.0, 1.0, 1.0, 4.0, 1.0, 1.0, 1.0),
         (DefaultBrushPreset::LiftingBrush, 0, 8.0, 0.12, 0.0, 1.0, 1.5, 4.0, 1.0, 0.0, 1.0),
         (DefaultBrushPreset::Filbert, 4, 13.75, 0.75, 0.48, 1.0, 1.0, 2.5, 0.8, 0.4, 1.0),
-        (DefaultBrushPreset::Charger, 0, 7.0, 1.0, 0.62, 3.0, 0.5, 4.0, 0.5, 0.3, 0.5),
+        (DefaultBrushPreset::Charger, 0, 7.0, 1.0, 0.6549, 4.0, 0.408, 4.0, 1.12, 0.8, 0.5),
     ];
     for (preset, tip_code, r_cells, load, strength, cap_factor, pull, sharp, char_k, ridge, shear) in expected {
         let brush = layer_core::default_brush(preset);
