@@ -21111,7 +21111,7 @@ fn layers_drawer_reveal_compact_scale_deep_name_properties_targets_and_gestures(
         assert_eq!(drawer_r.width, 280.0);
         let blend_r = author_bounds(&host, "layer-blend");
         assert!((blend_r.x - (drawer_r.x + 6.0)).abs() < 0.01, "Small blend left inset must be 6 px");
-        assert!((blend_r.y - (drawer_r.y + 4.0)).abs() < 0.01, "Small blend top inset must be 4 px");
+        assert!((blend_r.y - (drawer_r.y + 6.0)).abs() < 0.01, "Small blend top inset must be 6 px");
         assert!((blend_r.width - 131.0).abs() < 0.01, "Small blend width must be 131 px");
         assert!((blend_r.height - 26.0).abs() < 0.01, "Small blend height must be 26 px");
         let main_control_radius = layer_ui::PANEL_CONTROL_METRICS.control_radius;

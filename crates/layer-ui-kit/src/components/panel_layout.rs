@@ -175,23 +175,27 @@ impl LayerPanelLayout {
         let fixed_height = if compact {
             m.spacing.panel_inset * 2.0
         } else {
-            Self::header_height(m) + Self::footer_height(m) + m.spacing.sm * 4.0
+            Self::header_height(m)
+                + Self::footer_height(m)
+                + m.drawer.layer_edge_inset * 2.0
+                + m.spacing.sm * 2.0
         };
         let unit_height = m.layer_row_height;
         (fixed_height + count as f32 * unit_height, PanelScrollMeasurement { fixed_height, unit_height })
     }
     pub fn new(body: Rect, compact: bool, m: &CapyMetrics) -> Self {
-        let pad = m.spacing.sm;
-        let across = Span::inset(m.drawer.layer_edge_inset, 0.);
+        let edge = m.drawer.layer_edge_inset;
+        let gap = m.spacing.sm;
+        let across = Span::inset(edge, 0.);
         let header_h = Self::header_height(m);
         let footer_h = Self::footer_height(m);
         let min_list = layers::FOOTER_SHOW_MIN_LIST_HEIGHT.max(m.layer_row_height);
-        let header = (!compact).then(|| place(body, across, Span::start(pad, header_h)));
+        let header = (!compact).then(|| place(body, across, Span::start(edge, header_h)));
         let footer = (!compact && body.height >= header_h + footer_h + min_list)
-            .then(|| place(body, Span::FILL, Span::End { inset: pad, size: footer_h }));
-        let before = header.map_or(m.spacing.panel_inset, |r| r.max_y() - body.y + m.spacing.sm);
-        let bottom_pad = if compact { m.spacing.panel_inset } else { pad };
-        let after = bottom_pad + footer.map_or(0.0, |r| r.height + pad);
+            .then(|| place(body, Span::FILL, Span::End { inset: edge, size: footer_h }));
+        let before = header.map_or(m.spacing.panel_inset, |r| r.max_y() - body.y + gap);
+        let bottom_pad = if compact { m.spacing.panel_inset } else { edge };
+        let after = bottom_pad + footer.map_or(0.0, |r| r.height + gap);
         Self { header, list: place(body, Span::FILL, Span::Fill { before, after, min: layers::LIST_MIN_HEIGHT }), footer }
     }
     pub fn bubble_card(
@@ -258,9 +262,51 @@ impl ProofPanelLayout {
 
 #[cfg(test)]
 mod tests {
-    use super::ProofPanelLayout;
+    use super::{LayerPanelLayout, ProofPanelLayout};
+    use crate::components::layer_row::LayerFooterSlots;
     use ctk_scene::Rect;
-    use layer_ui::ProofMode;
+    use layer_ui::{DrawerScale, HeaderSize, ProofMode, TileStyle};
+
+    fn drawer_metrics_cases() -> Vec<(&'static str, crate::CapyMetrics)> {
+        let base = crate::CapyTheme::dark_default().metrics;
+        vec![
+            ("unscaled", base),
+            ("toolbar-small", base.for_drawer(DrawerScale::from_tile_height(TileStyle::Small.size()[1]))),
+            ("toolbar-medium", base.for_drawer(DrawerScale::from_tile_height(TileStyle::Medium.size()[1]))),
+            ("toolbar-large", base.for_drawer(DrawerScale::from_tile_height(TileStyle::Large.size()[1]))),
+            ("header-36", base.for_drawer(DrawerScale::from_tile_height(HeaderSize::Small.tile()))),
+            ("header-48", base.for_drawer(DrawerScale::from_tile_height(HeaderSize::Medium.tile()))),
+            ("header-60", base.for_drawer(DrawerScale::from_tile_height(HeaderSize::Large.tile()))),
+        ]
+    }
+
+    #[test]
+    fn layer_panel_header_and_footer_outer_insets_match_layer_edge_inset() {
+        for (name, m) in drawer_metrics_cases() {
+            let (measured_h, scroll) = LayerPanelLayout::measure(4, false, &m);
+            let body = Rect::new(10.0, 20.0, 320.0, measured_h);
+            let layout = LayerPanelLayout::new(body, false, &m);
+            let header = layout.header.expect("header");
+            let footer = layout.footer.expect("footer");
+            let edge = m.drawer.layer_edge_inset;
+            assert_eq!(header.x - body.x, edge, "{name}: header left");
+            assert_eq!(body.max_x() - header.max_x(), edge, "{name}: header right");
+            assert_eq!(header.y - body.y, edge, "{name}: header top must equal left inset");
+            let footer_slots = LayerFooterSlots::compute(footer, 3, &m);
+            assert_eq!(footer_slots.buttons[0].0.x - body.x, edge, "{name}: footer left");
+            assert_eq!(body.max_x() - footer_slots.more.0.max_x(), edge, "{name}: footer right");
+            assert_eq!(body.max_y() - footer.max_y(), edge, "{name}: footer bottom must equal side inset");
+            assert_eq!(layout.list.y - header.max_y(), m.spacing.sm, "{name}: header-to-list gap");
+            assert_eq!(footer.y - layout.list.max_y(), m.spacing.sm, "{name}: list-to-footer gap");
+            assert_eq!(layout.list.height, 4.0 * scroll.unit_height, "{name}: measured height fits exact row count");
+        }
+        let base = crate::CapyTheme::dark_default().metrics;
+        let compact_body = Rect::new(0.0, 0.0, 240.0, LayerPanelLayout::measure(3, true, &base).0);
+        let compact = LayerPanelLayout::new(compact_body, true, &base);
+        assert!(compact.header.is_none() && compact.footer.is_none());
+        assert_eq!(compact.list.y - compact_body.y, base.spacing.panel_inset);
+        assert_eq!(compact_body.max_y() - compact.list.max_y(), base.spacing.panel_inset);
+    }
 
     #[test]
     fn uc2_proof_layout_accepts_every_measured_height() {
