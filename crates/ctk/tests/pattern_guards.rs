@@ -88,13 +88,11 @@ const RECT_LOOKUP_ALLOW: [(&str, usize, &str); 8] = [
     ("layer-ui-app/src/workspace.rs", 2, "audit 7: rect lookups use the scroll-aware rect_of"),
 ];
 
-const APP_DEADLINE_ALLOW: [(&str, usize, &str); 2] = [
-    ("layer-ui-app/src/drawers.rs", 2, "audit 6: drawer slide progress moves onto ctk Transition"),
+const APP_DEADLINE_ALLOW: [(&str, usize, &str); 1] = [
     ("layer-ui-app/src/host.rs", 6, "audit 5: held-key repeat moves onto ctk deadlines"),
 ];
 
-const APP_TWEEN_ALLOW: [(&str, usize, &str); 3] = [
-    ("layer-ui-app/src/drawers.rs", 7, "audit 6: drawer and progress tweens move onto ctk Transition"),
+const APP_TWEEN_ALLOW: [(&str, usize, &str); 2] = [
     ("layer-ui-app/src/scene.rs", 1, "audit 6: drawer and progress tweens move onto ctk Transition"),
     ("layer-ui-app/src/workspace.rs", 2, "audit 6: drawer and progress tweens move onto ctk Transition"),
 ];

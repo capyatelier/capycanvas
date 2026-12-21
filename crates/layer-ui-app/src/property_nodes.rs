@@ -19,6 +19,7 @@ pub(crate) enum PropertyTarget {
     Group(u32),
     CollapsedColumn(u32),
     Drawer(DrawerId),
+    DrawerFade(DrawerId),
     Bubble(u32),
     Scroll(ScrollAreaKey),
     SliderThumb(MountId, SliderId),

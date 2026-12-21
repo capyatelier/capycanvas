@@ -1288,8 +1288,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .is_ok_and(|panel| {
                     panel.tiles().iter().any(|tile| {
                         tile.id == anchor.tile
-                            && !tile.control.is_component()
-                            && tile.control.has_drawer_in(self.state.workspace.layout.fixed_settings())
+                            && tile.control.switches_drawer_in(self.state.workspace.layout.fixed_settings())
                     })
                 })
     }
@@ -1589,7 +1588,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let fixed_settings = self.state.workspace.layout.fixed_settings();
                     let switches_header = !facts.opens_popup
                         && matches!(drawer.anchor, DrawerAnchor::Header { .. })
-                        && header_item.is_some_and(|e| matches!(e.item, HeaderItem::Tool { control } if control.selectable() && control.has_drawer_in(fixed_settings)));
+                        && header_item.is_some_and(|e| matches!(e.item, HeaderItem::Tool { control } if control.switches_drawer_in(fixed_settings)));
                     if !switches_header
                         && (facts.opens_popup || !tile.is_some_and(|anchor| self.switches_toolbar_drawer(anchor)))
                     {

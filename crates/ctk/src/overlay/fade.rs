@@ -4,7 +4,7 @@ use crate::anim::Curve;
 use crate::style::PopupMotion;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PopupFade {
+pub struct PopupFade {
     start_ns: u64, now_ns: Option<u64>, duration_ns: u64, curve: Curve,
     scale: f32, offset: f32, from_opacity: f32, exit: bool,
 }
@@ -17,7 +17,7 @@ impl PopupFade {
         })
     }
 
-    pub(crate) fn enter(motion: PopupMotion, reduced: bool, start_ns: u64) -> Option<Self> {
+    pub fn enter(motion: PopupMotion, reduced: bool, start_ns: u64) -> Option<Self> {
         Self::new(motion.open, motion.curve, reduced, start_ns).map(|fade| Self { scale: motion.scale, ..fade })
     }
 
@@ -25,12 +25,12 @@ impl PopupFade {
         Self::new(motion.hint, motion.curve, reduced, start_ns).map(|fade| Self { offset: motion.offset, ..fade })
     }
 
-    pub(crate) fn exit(motion: PopupMotion, reduced: bool, from: Option<Self>) -> Option<Self> {
+    pub fn exit(motion: PopupMotion, reduced: bool, from: Option<Self>) -> Option<Self> {
         let from_opacity = from.map_or(1.0, |fade| fade.sample().0);
         Self::new(motion.close, motion.curve, reduced, u64::MAX).map(|fade| Self { exit: true, from_opacity, ..fade })
     }
 
-    pub(crate) fn step(&mut self, now_ns: u64) -> bool {
+    pub fn step(&mut self, now_ns: u64) -> bool {
         self.start_ns = self.start_ns.min(now_ns);
         self.now_ns = Some(now_ns);
         now_ns - self.start_ns < self.duration_ns
@@ -61,7 +61,7 @@ impl PopupFade {
         (opacity, translation, scale)
     }
 
-    pub(crate) fn window_frame(&self, anchor: Rect, bounds: Rect) -> (f32, [f32; 2], [f32; 2]) {
+    pub fn window_frame(&self, anchor: Rect, bounds: Rect) -> (f32, [f32; 2], [f32; 2]) {
         self.frame_in(anchor, bounds, false)
     }
 

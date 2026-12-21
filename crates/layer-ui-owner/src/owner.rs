@@ -8847,7 +8847,7 @@ mod tests {
     }
 
     #[test]
-    fn compositor_settled_marks_a11y_dirty_for_drawer_slide() {
+    fn compositor_settled_marks_a11y_dirty_for_drawer_fade() {
         use ctk_runtime::ui::{AppEvent, CtkApp};
         use layer_ui::{
             CustomizationAction, Localizer, Panel, Platform, PreparedWorkspace, UiAction, UiChange,

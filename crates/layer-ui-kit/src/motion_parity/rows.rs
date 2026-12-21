@@ -122,7 +122,7 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "phone.menu.swipe", gtk: "phone_menu_swipe.rs:118 (150 ms ease-out cubic settle, layer-ui phone.rs:920)", trigger: "release a phone menu swipe back",
             want: want(timed(150.0, EASE_OUT_CUBIC), T::FullSlide), ctk: C::Deliberate(OWNER_SPRINGS, || navigation_settle(T::FullSlide)) },
         Row { id: "drawer.slide", gtk: "workspace_drawer.rs:1053 (PANEL_EXPANSION_MS 200 ms ease-out cubic)", trigger: "tap a drawer tile", want: want(timed(200.0, EASE_OUT_CUBIC), T::Size),
-            ctk: C::Ctk("layer-ui-kit drawer_slide_progress, DOCK_TRANSITION", dock) },
+            ctk: C::CtkOnly("drawers fade and scale in and out like menus (PopupFade, MotionTokens::popup) instead of growing") },
         Row { id: "drawer.swipe", gtk: "workspace_drawer.rs:1053", trigger: "release a drawer pulled from its column icon", want: want(timed(200.0, EASE_OUT_CUBIC), T::Size),
             ctk: C::Deliberate(OWNER_SPRINGS, || navigation_settle(T::Size)) },
         Row { id: "drawer.stack", gtk: "workspace_drawer.rs:181 (Stack SlideUp or SlideDown, PANEL_EXPANSION_MS)", trigger: "switch the page inside a drawer", want: want(timed(200.0, EASE_OUT_CUBIC), T::FullSlide),

@@ -382,6 +382,10 @@ impl Component for CapyComponent {
             Self::PhoneMenu(_) => chrome(crate::phone::menu_visible(ctx)),
             Self::Bridges => chrome(workspace::bridges_visible(ctx)),
             Self::CollapsedColumn(id, _) => chrome(workspace::collapsed_column_visible(*id, ctx)),
+            Self::Drawer(id, _) if ctx.state().drawer_transitions.get(id).is_some_and(|t| t.retiring.is_some()) => match chrome(true) {
+                ctk::Presence::Live => ctk::Presence::Inert,
+                presence => presence,
+            },
             Self::Group(..) | Self::Drawer(..) => chrome(true),
             Self::Workspace => chrome(workspace::workspace_visible(ctx)),
             Self::DropHint => chrome(workspace::drop_hint_visible(ctx)),

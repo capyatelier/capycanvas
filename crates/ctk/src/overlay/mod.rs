@@ -20,6 +20,7 @@ pub use dialog::{
     DialogLayout, DialogMotion, DialogPage, DialogPull, DialogResponse, PageScope, PageStack, PageSwipe, Presented, StackCover, StackLook, StackTransition, DialogScrollArea, DialogSlot, DialogSurface, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult,
     dialog_key,
 };
+pub use fade::PopupFade;
 pub use group::{PopupGroup, PopupTrigger, TriggerPress};
 pub use inline_nav::{InlineMenuKey, InlineMenuNav};
 pub use menu::MenuPopup;

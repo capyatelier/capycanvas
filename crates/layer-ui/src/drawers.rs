@@ -762,6 +762,9 @@ impl ToolbarControl {
     pub(crate) fn has_drawer_in(self, fixed_settings: bool) -> bool {
         self.drawer_picker_in(fixed_settings).is_some() || self.drawer_columns_in(fixed_settings).is_some()
     }
+    pub(crate) fn switches_drawer_in(self, fixed_settings: bool) -> bool {
+        !self.is_component() && self.has_drawer_in(fixed_settings)
+    }
     #[cfg(test)]
     pub(crate) fn has_drawer(self) -> bool {
         self.has_drawer_in(false)

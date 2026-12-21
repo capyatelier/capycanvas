@@ -1216,11 +1216,11 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
     host.update_snapshot(snap1.clone(), 10_000_000);
     let mid = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 110_000_000);
     assert!(host.has_animating_drawers() && mid.animating);
-    let partial = host.target_rect(TargetQuery::Drawer).expect("revealed drawer");
+    let fading = host.target_rect(TargetQuery::Drawer).expect("fading drawer");
 
     let done = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 400_000_000);
     let opened = host.target_rect(TargetQuery::Drawer).expect("open drawer");
-    assert!(partial.width > 0.0 && partial.width < opened.width);
+    assert_eq!(fading, opened, "a drawer fades in at its open rect");
     assert!(!host.has_active_transitions());
     assert!(!host.has_animating_drawers());
     assert!(!done.animating);
@@ -1234,9 +1234,8 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
     assert!(snap2.customization.column_drawers.is_empty());
     host.update_snapshot(snap2, 430_000_000);
     let closing = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 530_000_000);
-    assert!(closing.animating);
-    let closing_rect = host.target_rect(TargetQuery::Drawer).expect("retiring drawer");
-    assert!(closing_rect.width > 0.0 && closing_rect.width < opened.width);
+    assert!(closing.animating && host.has_animating_drawers());
+    assert!(host.target_rect(TargetQuery::Drawer).is_none(), "a fading-out drawer takes no input");
     assert!(host.target_rect(TargetQuery::DrawerGrip(Panel::Layers)).is_none());
     let finished = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 650_000_000);
     assert!(!finished.animating);
@@ -14672,10 +14671,16 @@ fn chrome_contacts_keep_a_drawer_for_its_anchor_and_another_drawer_tool_and_clos
         assert_eq!(h.drawer(), brush, "{mouse}: pressing another drawer tool keeps the drawer until it switches");
         h.contact(ContactPhase::Up, sculpt);
         assert!(h.drawer().is_some_and(|anchor| Some(anchor) != brush), "{mouse}: the other tool's drawer takes over");
+        let sculpt_drawer = h.drawer();
         let layers = h.at(T::Panel { panel: Panel::Layers });
         h.contact(ContactPhase::Down, layers);
-        assert_eq!(h.drawer(), None, "{mouse}: other chrome closes the drawer at press");
+        assert_eq!(h.drawer(), sculpt_drawer, "{mouse}: pressing a panel drawer opener keeps the drawer until it switches");
         h.contact(ContactPhase::Up, layers);
+        assert!(h.drawer().is_some_and(|anchor| Some(anchor) != sculpt_drawer), "{mouse}: the panel's drawer takes over");
+        let transform = h.at(T::Command { command: CommandId::ScaleRotate });
+        h.contact(ContactPhase::Down, transform);
+        assert_eq!(h.drawer(), None, "{mouse}: other chrome closes the drawer at press");
+        h.contact(ContactPhase::Up, transform);
     }
 }
 
