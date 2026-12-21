@@ -635,7 +635,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Canvas action bar show, hide and move | 90 | Current presented cadence unmeasured at 90 Hz; older UI phase timings do not qualify. | `cbfad9e5`, 2026-09-26 |
 | Tool Options or panel content change | 90 | Current presented cadence unmeasured at 90 Hz; older UI phase timings do not qualify. | `cbfad9e5`, 2026-09-26 |
 | List scrolling: layers, brushes, filters | 90 | Not yet measured on the ctk client | |
-| Menu open and close | 90 | **Not met.** Main Menu open 72.6 fps, close 77.4, "…" open 76.6 (main 82.2), "…" close 78.4; p99 22.4–22.5 ms | [Menu open and close](#menu-open-and-close), 2026-12-20; "…" open is 3–8 fps below main; application menu heading switching unmeasured |
+| Menu open and close | 90 | **Not met.** Main Menu open 85.0 fps, close 83.3, "…" open 86.3, "…" close 88.3; p99 22.3 ms; late frames 4% | [Menu open and close](#menu-open-and-close), 2026-12-20; application menu heading switching unmeasured |
 | G-Pen 1536 px stroke with a pending language change | 90 | **Not met.** 56.80 fresh updates/s (52.40–56.99), completion-gap p99 32.08–34.97 ms | Language-change diagnostic below; synthetic owner replay, no scanout qualification |
 
 ## Reference Fill completion
@@ -2827,6 +2827,20 @@ canvas frames and overstates it by about 6 fps.
 follow late animation-frame requests on the UI thread, not GPU time; removing
 most of the canvas redraw did not raise the rate. Raw runs:
 `/mnt/localssd/menu-attr-r10/runs/r12-mp11/`.
+
+Starting the next animated UI build when the compositor publishes a scene,
+while the GPU has caught up, removes those late requests. Same method and
+tablet, main `a0ad627387` → `986fccc91a`:
+
+| Motion | fps | p99 ms | Late frames |
+| --- | ---: | ---: | ---: |
+| Main Menu open | 75.6 → 85.0 | 22.4 → 22.3 | 18% → 5% |
+| Main Menu close | 76.9 → 83.3 | 22.4 → 22.3 | 16% → 8% |
+| "…" open | 72.5 → 86.3 | 33.5 → 22.3 | 21% → 3% |
+| "…" close | 76.1 → 88.3 | 22.3 → 22.3 | 18% → 1% |
+
+The change is ahead in all 20 pass pairs. Raw runs:
+`/mnt/localssd/menu-attr-r10/runs/speed3-mp11/`.
 
 ## Renderer memory fixes
 

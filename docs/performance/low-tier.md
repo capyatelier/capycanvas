@@ -617,7 +617,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | List scrolling: layers, brushes, filters | 60 | Not yet measured on the ctk client | |
 | Workspace choices: horizontal scroll | 60 | Not yet measured on the ctk client | |
 | Workspace visibility checklist: vertical scroll | 60 | Not yet measured on the ctk client | |
-| Menu open and close | 60 | **Not met.** Main Menu open 59.7 fps, close 47.8, "…" open 44.4 (main 41.6), "…" close 52.4 (main 42.1); p99 16.9–33.5 ms | [Menu open and close](#menu-open-and-close), 2026-12-20 |
+| Menu open and close | 60 | **Not met.** Main Menu open 60.0 fps, close 51.0, "…" open 43.8, "…" close 52.7; p99 16.9–33.5 ms | [Menu open and close](#menu-open-and-close), 2026-12-20 |
 | Interface language change | 60 | Not yet measured on the ctk client | |
 
 ## Reference Fill completion
@@ -3801,7 +3801,7 @@ Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/milestone-a-amended/tcl/
 
 ## Menu open and close
 
-Measured 2026-12-20 on the TCL 9491G (60 Hz) with the method of the
+Measured 2026-12-20 on the TCL 9465X (60 Hz) with the method of the
 [mid tier](mid-tier.md#menu-open-and-close): main `8290b99a83` → in-window
 glass menus `3b58aa5857`, four ABBA passes, 24 taps per motion per build.
 
@@ -3814,6 +3814,20 @@ glass menus `3b58aa5857`, four ABBA passes, 24 taps per motion per build.
 
 Every glass pass beats every main pass on "…". Raw runs:
 `/mnt/localssd/menu-attr-r10/runs/r12-tcl/`.
+
+Starting the next animated UI build on publish, while the GPU has caught up,
+main `a0ad627387` → `986fccc91a`:
+
+| Motion | fps | p99 ms | Late frames |
+| --- | ---: | ---: | ---: |
+| Main Menu open | 59.7 → 60.0 | 16.9 → 16.9 | 0% → 0% |
+| Main Menu close | 50.0 → 51.0 | 33.6 → 33.3 | 20% → 18% |
+| "…" open | 44.5 → 43.8 | 33.4 → 33.5 | 35% → 37% |
+| "…" close | 53.0 → 52.7 | 33.3 → 33.4 | 13% → 14% |
+
+"…" is GPU-bound here, so the build waits for the callback as on main. Per-pass
+"…" open differences run from −2.0 to +1.0 fps, within the 0.9 fps spread
+between two control runs. Raw runs: `/mnt/localssd/menu-attr-r10/runs/speed3-tcl/`.
 
 ## Renderer memory fixes
 
