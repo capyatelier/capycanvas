@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
 use accesskit::{NodeId, Role};
 use ctk::a11y::{labeled_node};
@@ -52,6 +52,15 @@ fn drop_target_at(ctx: &PanelEventCtx<'_>, source: u64, pos: [f32; 2]) -> Option
     Some((id, fraction, surface))
 }
 
+fn eye_target_at(ctx: &PanelEventCtx<'_>, document: u64, pos: [f32; 2]) -> Option<u64> {
+    ctx.hits.hit_test_scrolled_with(pos, ctx.scroll_offsets, |_, _, hit, _, _| (hit.mount == ctx.panel_mount).then(||
+        ctx.parts.with_panel(*hit, |_, part| match part {
+            PanelPart::Action { key, action: UiAction::Layer { action: LayerAction::Visibility { id, .. } } }
+                if *id != 0 && *key == row_control_key(document, *id, LayerRowControl::Visibility) => Some(*id),
+            _ => None,
+        }).flatten()).flatten())
+}
+
 pub(crate) fn mask_action_key(document: u64, id: u64) -> u64 { hash_key((3u8, document, id)) }
 pub(crate) fn sel_action_key(document: u64, id: u64) -> u64 { hash_key((5u8, document, id)) }
 
@@ -90,6 +99,8 @@ pub(crate) fn row_control_is_live(part: &PanelPart, snapshot: &UiSnapshot) -> bo
 }
 
 fn swipe_action_key(document: u64, id: u64, action: &str) -> u64 { hash_key((1u8, document, id, action)) }
+
+struct EyeSweep { document: u64, first: u64, value: bool, swept: bool, visited: BTreeSet<u64> }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowMotion { Tap, Swipe, Reorder }
@@ -246,6 +257,7 @@ pub struct LayersPanel {
     pub(crate) scroll: ScrollView,
     pub(super) numbers: NumericPanelControls,
     row_drag: Option<LayerRowDrag>,
+    eye_sweep: Option<EyeSweep>,
     swipe: SwipeReveal<(u64, u64)>,
     rename: InlineRename,
     last_layer_click: DoubleClickTracker<u64>,
@@ -260,7 +272,7 @@ impl LayersPanel {
         Self {
             sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_))),
             scroll: ScrollView::new(scroll_key),
-            row_drag: None, swipe: SwipeReveal::default(),
+            row_drag: None, eye_sweep: None, swipe: SwipeReveal::default(),
             numbers: NumericPanelControls::new(layer_ui::Panel::Layers, secondary),
             rename: InlineRename::new(crate::panel_ctx::scoped_panel_node(secondary, LAYER_RENAME_NODE_ID)),
             last_layer_click: DoubleClickTracker::new(),
@@ -337,7 +349,8 @@ impl LayersPanel {
         if self.rename.is_selecting() { return self.rename.pointer(event, false); }
         let document = ctx.snapshot.map_or(0, |s| s.document.document_file.epoch);
         if self.row_drag.as_ref().is_some_and(|drag| drag.document != document
-            || drag.workspace.as_deref() != ctx.snapshot.and_then(|s| s.layout.workspace_id.as_deref())) { return self.cancel_interaction(); }
+            || drag.workspace.as_deref() != ctx.snapshot.and_then(|s| s.layout.workspace_id.as_deref()))
+            || self.eye_sweep.as_ref().is_some_and(|s| s.document != document) { return self.cancel_interaction(); }
         if event.phase == PointerPhase::Down && part.is_some_and(|part| !ctx.snapshot.map_or_else(|| row_control_claims(part, document), |snapshot| row_control_is_live(part, snapshot))) { return Update::consumed(); }
         if let Some(u) = handle_menu_pointer(event, part, hit_r, ctx) { return u; }
         if let Some(u) = handle_slider_group_pointer(&mut self.sliders, event, part, hit_r, ctx) { return u; }
@@ -351,6 +364,15 @@ impl LayersPanel {
                         return Update::intent(AppIntent::from(UiAction::Selection {
                             action: SelectionAction::LoadThumbnail { id: *id, mask: true, shift: event.modifiers.shift, alt: event.modifiers.alt },
                         }));
+                    }
+                    if let UiAction::Layer { action: LayerAction::Visibility { id, value } } = action && event.source.is_primary() {
+                        if event.modifiers.alt {
+                            return Update::intent(layer_msg(LayerAction::Solo { id: *id }));
+                        }
+                        if *id != 0 && ctk::allows_hover(event.source) {
+                            self.eye_sweep = Some(EyeSweep { document, first: *id, value: *value, swept: false, visited: BTreeSet::from([*id]) });
+                            return Update::consumed().with_capture();
+                        }
                     }
                     if let UiAction::Layer { action: LayerAction::ToggleSelection { id } } = action
                         && event.modifiers.shift
@@ -410,6 +432,17 @@ impl LayersPanel {
                 _ => handle_scroll_view_pointer(&mut self.scroll, event, part, ctx),
             },
             PointerPhase::Move => {
+                if let Some(sweep) = self.eye_sweep.as_mut() {
+                    let mut resp = Update::consumed();
+                    if let Some(id) = eye_target_at(ctx, sweep.document, event.pos) && sweep.visited.insert(id) {
+                        if !sweep.swept {
+                            sweep.swept = true;
+                            resp.push_intent(layer_msg(LayerAction::VisibilitySweep { phase: layer_ui::ContactPhase::Down, id: Some(sweep.first), value: sweep.value }));
+                        }
+                        resp.push_intent(layer_msg(LayerAction::VisibilitySweep { phase: layer_ui::ContactPhase::Move, id: Some(id), value: sweep.value }));
+                    }
+                    return resp;
+                }
                 let Some(drag) = self.row_drag.as_mut() else { return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx); };
                 let mut resp = Update::consumed();
                 let origin = drag.drag.origin();
@@ -461,6 +494,15 @@ impl LayersPanel {
                 resp
             }
             PointerPhase::Up => {
+                if let Some(sweep) = self.eye_sweep.take() {
+                    let mut resp = Update::consumed().with_release();
+                    if sweep.swept {
+                        resp.push_intent(layer_msg(LayerAction::VisibilitySweep { phase: layer_ui::ContactPhase::Up, id: None, value: sweep.value }));
+                    } else if eye_target_at(ctx, sweep.document, event.pos) == Some(sweep.first) {
+                        resp.push_intent(layer_msg(LayerAction::Visibility { id: sweep.first, value: sweep.value }));
+                    }
+                    return resp;
+                }
                 let Some(drag) = self.row_drag.take() else { return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx); };
                 let mut resp = Update::consumed().with_release();
                 let key = (drag.document, drag.id);
@@ -521,6 +563,11 @@ impl LayersPanel {
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
         let mut resp = cancel_slider_group(&mut self.sliders);
         resp.merge(self.scroll.cancel_drag());
+        if let Some(sweep) = self.eye_sweep.take() {
+            let mut upd = Update::consumed().with_release();
+            if sweep.swept { upd.push_intent(layer_msg(LayerAction::VisibilitySweep { phase: layer_ui::ContactPhase::Cancel, id: None, value: sweep.value })); }
+            resp.merge(upd);
+        }
         if let Some(drag) = self.row_drag.take() {
             if self.swipe.open_key() == Some(&(drag.document, drag.id)) { self.swipe.close(); }
             self.bump();
@@ -560,7 +607,7 @@ impl LayersPanel {
 
 impl PanelModule for LayersPanel {
     fn extra_revision(&self) -> u64 { self.revision.wrapping_add(self.rename.revision()).wrapping_add(self.numbers.revision) }
-    fn has_extra_interaction(&self) -> bool { self.row_drag.is_some() || self.numbers.state.has_active_drag() }
+    fn has_extra_interaction(&self) -> bool { self.row_drag.is_some() || self.eye_sweep.is_some() || self.numbers.state.has_active_drag() }
     fn active_editor(&self, node: NodeId) -> Option<&TextField> {
         self.rename.active_editor(node).or_else(|| self.numbers.active_editor(node))
     }
@@ -1314,5 +1361,117 @@ mod tests {
         for (editing, text) in &timeline[1..] {
             assert!(!editing && text.contains("Renamed"), "every post-commit frame must paint the committed label: {timeline:?}");
         }
+    }
+
+    #[test]
+    fn eye_alt_click_solos_without_changing_selection_and_drag_sweeps_mouse_and_pen_while_touch_scrolls() {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        for _ in 0..14 {
+            session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+        }
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        let mut snap = apply_host_measurements(&mut session, VIEWPORT, 1., 1);
+        let mut seq = 1u64;
+        let mut now = 10_000_000u64;
+        let present = |host: &mut WorkspaceHost, snap: &Arc<UiSnapshot>, seq: u64, now: u64| {
+            host.update_snapshot(snap.clone(), now);
+            let _ = host.build_scene(VIEWPORT, 1., Some(false), now + 1);
+            host.record_submitted_scene(seq);
+            host.ack_scene_presented(seq);
+        };
+        present(&mut host, &snap, seq, now);
+        let apply = |out: crate::UiEventOutcome, host: &mut WorkspaceHost, session: &mut layer_ui::UiSession<_>, snap: &mut Arc<UiSnapshot>, seq: &mut u64, now: &mut u64| -> Vec<UiAction> {
+            let actions: Vec<_> = out.into_ui_actions().collect();
+            for action in actions.iter().cloned() {
+                session.dispatch(action).unwrap();
+                *seq += 1;
+                *snap = crate::tests::snap_from(session, Some(snap), *seq);
+                *now += 1_000_000;
+                present(host, snap, *seq, *now);
+            }
+            actions
+        };
+        let eye_center = |host: &WorkspaceHost, id: u64| -> [f32; 2] {
+            let r = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+                Some((layer_ui::Panel::Layers, PanelPart::Action { action: UiAction::Layer { action: LayerAction::Visibility { id: row, .. } }, .. }))
+                    if row == id => Some(*r),
+                _ => None,
+            }).expect("eye hit rect");
+            midway(r)
+        };
+        let rows: Vec<u64> = snap.document.layers.iter().take(4).map(|l| l.id).collect();
+        let selected_id = rows[0];
+        let solo_id = rows[1];
+
+        let mut alt_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, eye_center(&host, solo_id), VIEWPORT, now + 10);
+        alt_down.modifiers.alt = true;
+        let mut alt_actions = apply(host.dispatch_pointer(alt_down), &mut host, &mut session, &mut snap, &mut seq, &mut now);
+        let mut alt_up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, eye_center(&host, solo_id), VIEWPORT, now + 20);
+        alt_up.modifiers.alt = true;
+        alt_actions.extend(apply(host.dispatch_pointer(alt_up), &mut host, &mut session, &mut snap, &mut seq, &mut now));
+        assert_eq!(alt_actions, [UiAction::Layer { action: LayerAction::Solo { id: solo_id } }]);
+        assert!(snap.document.layers.iter().find(|l| l.id == solo_id).unwrap().visible);
+        assert!(!snap.document.layers.iter().find(|l| l.id == selected_id).unwrap().visible);
+        assert!(snap.document.layers.iter().find(|l| l.id == selected_id).unwrap().selected);
+        assert!(!snap.document.layers.iter().find(|l| l.id == solo_id).unwrap().selected);
+
+        let mut alt_down2 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, eye_center(&host, solo_id), VIEWPORT, now + 30);
+        alt_down2.modifiers.alt = true;
+        apply(host.dispatch_pointer(alt_down2), &mut host, &mut session, &mut snap, &mut seq, &mut now);
+        let mut alt_up2 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, eye_center(&host, solo_id), VIEWPORT, now + 40);
+        alt_up2.modifiers.alt = true;
+        apply(host.dispatch_pointer(alt_up2), &mut host, &mut session, &mut snap, &mut seq, &mut now);
+        assert!(snap.document.layers.iter().take(4).all(|l| l.visible));
+
+        for source in [PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Pen { tool_id: 1 }] {
+            session.dispatch(UiAction::Layer { action: LayerAction::Visibility { id: rows[1], value: false } }).unwrap();
+            seq += 1;
+            snap = crate::tests::snap_from(&mut session, Some(&snap), seq);
+            now += 1_000_000;
+            present(&mut host, &snap, seq, now);
+            let p0 = eye_center(&host, rows[0]);
+            let p1 = eye_center(&host, rows[1]);
+            let p2 = eye_center(&host, rows[2]);
+
+            let out = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, p0, VIEWPORT, now + 10));
+            apply(out, &mut host, &mut session, &mut snap, &mut seq, &mut now);
+            let out = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Move, p1, VIEWPORT, now + 20));
+            apply(out, &mut host, &mut session, &mut snap, &mut seq, &mut now);
+            assert!(!snap.document.layers.iter().find(|l| l.id == rows[0]).unwrap().visible, "{source:?}");
+            let out = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Move, p2, VIEWPORT, now + 30));
+            apply(out, &mut host, &mut session, &mut snap, &mut seq, &mut now);
+            assert!(!snap.document.layers.iter().find(|l| l.id == rows[2]).unwrap().visible, "{source:?}");
+            let out = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, p2, VIEWPORT, now + 40));
+            apply(out, &mut host, &mut session, &mut snap, &mut seq, &mut now);
+            assert!([rows[0], rows[1], rows[2]].iter().all(|id| !snap.document.layers.iter().find(|l| l.id == *id).unwrap().visible), "{source:?}");
+
+            session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo }).unwrap();
+            seq += 1;
+            snap = crate::tests::snap_from(&mut session, Some(&snap), seq);
+            now += 1_000_000;
+            present(&mut host, &snap, seq, now);
+            assert!(snap.document.layers.iter().find(|l| l.id == rows[0]).unwrap().visible, "{source:?}");
+            assert!(!snap.document.layers.iter().find(|l| l.id == rows[1]).unwrap().visible, "{source:?}");
+            assert!(snap.document.layers.iter().find(|l| l.id == rows[2]).unwrap().visible, "{source:?}");
+            session.dispatch(UiAction::Layer { action: LayerAction::Visibility { id: rows[1], value: true } }).unwrap();
+            seq += 1;
+            snap = crate::tests::snap_from(&mut session, Some(&snap), seq);
+            now += 1_000_000;
+            present(&mut host, &snap, seq, now);
+        }
+
+        let scroll_key = host.latest_layout().hits.iter().find_map(|(_, h)| match host.latest_layout().parts.panel(*h) {
+            Some((layer_ui::Panel::Layers, PanelPart::ScrollArea { key, .. })) => Some(key),
+            _ => None,
+        }).expect("layers scroll area");
+        let start = eye_center(&host, rows[2]);
+        let before_scroll = host.scroll_offset(scroll_key);
+        let t_down = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, start, VIEWPORT, now + 10));
+        let t_move = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Move, [start[0], start[1] - 80.], VIEWPORT, now + 20));
+        let t_up = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, [start[0], start[1] - 80.], VIEWPORT, now + 30));
+        assert!(t_down.ui_actions().chain(t_move.ui_actions()).chain(t_up.ui_actions()).next().is_none());
+        let _ = host.build_scene(VIEWPORT, 1., Some(false), now + 40);
+        let after_scroll = host.scroll_offset(scroll_key);
+        assert!(after_scroll > before_scroll, "touch drag starting on an eye must scroll the list: {before_scroll} -> {after_scroll}");
     }
 }

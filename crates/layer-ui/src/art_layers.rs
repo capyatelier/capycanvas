@@ -319,11 +319,19 @@ pub enum LayerAction {
         id: u64,
         value: bool,
     },
+    VisibilitySweep {
+        phase: ContactPhase,
+        id: Option<u64>,
+        value: bool,
+    },
     ShowParents {
         id: u64,
     },
     ShowAll,
     SoloSelected,
+    Solo {
+        id: u64,
+    },
     Clear {
         id: u64,
     },
@@ -511,6 +519,11 @@ pub struct GradientToolSettings {
     pub definition:Option<layer_core::GradientDefinition>,
     pub shape:layer_core::GradientShape,
 }
+struct VisibilitySweep {
+    value: bool,
+    solo: Option<std::collections::BTreeMap<OccurrenceHandle, bool>>,
+    before: Vec<(OccurrenceHandle, bool)>,
+}
 #[derive(Default)]
 pub(super) struct LayerInteraction {
     pub touches: crate::session::layer_gestures::LayerTouches,
@@ -520,6 +533,7 @@ pub(super) struct LayerInteraction {
     pub path: Vec<Point>,
     pub fill_texture: Option<layer_core::FillTexture>,
     original: Option<(OccurrenceHandle, Occurrence)>,
+    visibility_sweep: Option<VisibilitySweep>,
     pub changed: bool,
     pub gradient: GradientToolSettings,
     pub gradient_before: Option<GradientToolSettings>,
@@ -644,6 +658,49 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         edits.push(Edit::Working(working));
         Ok(Edit::Batch(edits))
+    }
+    fn restore_visibility_sweep(&mut self, sweep: VisibilitySweep) -> Result<(), String> {
+        if sweep.before.is_empty() { return Ok(()); }
+        let Edit::Batch(mut edits) = self.visibility_edit(sweep.before)? else { unreachable!() };
+        let Some(Edit::Working(working)) = edits.last_mut() else { unreachable!() };
+        working.solo_visibility = sweep.solo;
+        self.engine.preview_edit(Edit::Batch(edits)).map_err(error)
+    }
+    fn cancel_visibility_sweep(&mut self) -> Result<bool, String> {
+        let Some(sweep) = self.layer_interaction.visibility_sweep.take() else { return Ok(false); };
+        self.restore_visibility_sweep(sweep)?;
+        Ok(true)
+    }
+    fn visibility_sweep(&mut self, phase: ContactPhase, id: Option<u64>, value: bool) -> Result<(), String> {
+        match phase {
+            ContactPhase::Cancel => { self.cancel_visibility_sweep()?; }
+            ContactPhase::Down => {
+                self.cancel_visibility_sweep()?;
+                let solo = self.engine.document().working.solo_visibility.clone();
+                self.layer_interaction.visibility_sweep = Some(VisibilitySweep { value, solo, before: Vec::new() });
+                if id.is_some() { self.visibility_sweep(ContactPhase::Move, id, value)?; }
+            }
+            ContactPhase::Move => {
+                let (Some(id), Some(target)) = (id.filter(|&id| id != 0), self.layer_interaction.visibility_sweep.as_ref().map(|s| s.value)) else { return Ok(()); };
+                let handle = occurrence_handle(id)?;
+                let doc = self.engine.document();
+                if doc.scene().occurrence(handle).is_none() { return Ok(()); }
+                let old = doc.effective_visibility(handle);
+                let sweep = self.layer_interaction.visibility_sweep.as_mut().unwrap();
+                if !sweep.before.iter().any(|(h, _)| *h == handle) {
+                    sweep.before.push((handle, old));
+                    self.engine.preview_edit(self.visibility_edit([(handle, target)])?).map_err(error)?;
+                }
+            }
+            ContactPhase::Up => {
+                if id.is_some() { self.visibility_sweep(ContactPhase::Move, id, value)?; }
+                let Some(sweep) = self.layer_interaction.visibility_sweep.take() else { return Ok(()); };
+                let targets: Vec<_> = sweep.before.iter().map(|(h, _)| (*h, sweep.value)).collect();
+                self.restore_visibility_sweep(sweep)?;
+                if !targets.is_empty() { self.layer_edit(self.visibility_edit(targets)?)?; }
+            }
+        }
+        Ok(())
     }
     fn layer_deletion_ids(&self, selected: &BTreeSet<OccurrenceHandle>) -> Vec<OccurrenceHandle> {
         let doc = self.engine.document();
@@ -1064,7 +1121,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.selection_masks.quick() {
             match action {
                 LayerAction::Visibility { id: 0, value } => { self.selection_masks.quick_visible = value; return Ok(()); }
-                LayerAction::Select { id: 0, .. } | LayerAction::SelectContent { id: 0 } | LayerAction::SelectRow { id: 0, .. } | LayerAction::Context { id: 0, .. } | LayerAction::ToggleSelection { id: 0 } => return Ok(()),
+                LayerAction::Select { id: 0, .. } | LayerAction::SelectContent { id: 0 } | LayerAction::SelectRow { id: 0, .. } | LayerAction::Context { id: 0, .. } | LayerAction::ToggleSelection { id: 0 } | LayerAction::Solo { id: 0 } => return Ok(()),
                 LayerAction::Delete { id: 0 } | LayerAction::DeleteSelected => return self.return_to_artwork(),
                 _ => (),
             }
@@ -1097,6 +1154,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             LayerAction::RepairSourceProfile { id } => self.request_source_edit(SourceUse::from_token(id)?, DocumentRequest::RepairSourceProfile { layer: id })?,
             LayerAction::Visibility { id, value } => {
                 self.layer_edit(self.visibility_edit([(occurrence_handle(id)?, value)])?)?;
+            }
+            LayerAction::VisibilitySweep { phase, id, value } => {
+                self.visibility_sweep(phase, id, value)?;
             }
             LayerAction::ShowParents { id } => {
                 let doc = self.engine.document();
@@ -1368,23 +1428,42 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if !references.remove(&handle) { references.insert(handle); }
                 self.set_references(references)?;
             }
-            LayerAction::SoloSelected => {
+            a @ (LayerAction::SoloSelected | LayerAction::Solo { .. }) => {
                 let doc = self.engine.document();
                 let scene = doc.scene();
-                let mut snapshot = None;
-                let next: Vec<_> = if let Some(previous) = &doc.working.solo_visibility {
-                    previous.iter().filter(|(id, _)| scene.occurrence(**id).is_some()).map(|(id, value)| (*id, *value)).collect()
-                } else {
-                    let roots = doc.layer_roots(self.selected_layers());
-                    if roots.is_empty() { return Err("Select layers first".into()); }
-                    snapshot = Some(scene.order().iter().map(|id| (*id, scene.occurrence(*id).unwrap().visible)).collect());
+                let target = match a {
+                    LayerAction::Solo { id: 0 } => return Ok(()),
+                    LayerAction::Solo { id } => Some(vec![occurrence_handle(id)?]),
+                    _ => None,
+                };
+                if target.as_ref().is_some_and(|r| scene.occurrence(r[0]).is_none()) { return Err("Unknown layer".into()); }
+                let solo_for = |roots: Vec<OccurrenceHandle>, previous: Option<&std::collections::BTreeMap<OccurrenceHandle, bool>>| {
                     let mut keep = doc.composition_members(&roots);
                     let mut reveal: BTreeSet<_> = roots.iter().copied().collect();
                     for id in roots {
                         let mut parent = scene.parent(id);
                         while let Some(p) = parent { keep.insert(p); reveal.insert(p); parent = scene.parent(p); }
                     }
-                    scene.order().iter().map(|id| (*id, keep.contains(id) && (reveal.contains(id) || scene.occurrence(*id).unwrap().visible))).collect()
+                    scene.order().iter().map(|id| (*id, keep.contains(id) && (reveal.contains(id)
+                        || previous.and_then(|p| p.get(id).copied()).unwrap_or_else(|| doc.effective_visibility(*id))))).collect::<Vec<_>>()
+                };
+                let mut snapshot = None;
+                let next = if let Some(previous) = &doc.working.solo_visibility {
+                    if let Some(desired) = target.map(|r| solo_for(r, Some(previous)))
+                        .filter(|d| d.iter().any(|(id, v)| doc.effective_visibility(*id) != *v))
+                    {
+                        snapshot = Some(previous.clone());
+                        desired
+                    } else {
+                        previous.iter().filter(|(id, _)| scene.occurrence(**id).is_some()).map(|(id, v)| (*id, *v)).collect()
+                    }
+                } else {
+                    let roots = match target {
+                        Some(r) => r,
+                        None => { let r = doc.layer_roots(self.selected_layers()); if r.is_empty() { return Err("Select layers first".into()); } r }
+                    };
+                    snapshot = Some(scene.order().iter().map(|id| (*id, doc.effective_visibility(*id))).collect());
+                    solo_for(roots, None)
                 };
                 let Edit::Batch(mut edits) = self.visibility_edit(next)? else { unreachable!() };
                 let Some(Edit::Working(working)) = edits.last_mut() else { unreachable!() };
@@ -2179,6 +2258,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.cancel_selection_contact() { return Ok(true); }
         let tonal=self.cancel_tonal();
         let effect = self.cancel_effect_gesture()?;
+        let sweep = self.cancel_visibility_sweep()?;
         let sdr = self.cancel_sdr_gesture()?;
         let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_width_scrub();
         self.cancel_ruler_gesture();
@@ -2188,7 +2268,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.restore_fill_cancel();
         self.layer_interaction.fill_texture = None;
         if self.layer_interaction.path.is_empty() {
-            return Ok(tool_slider || tonal || selection || region || transform || effect || sdr);
+            return Ok(tool_slider || tonal || selection || region || transform || effect || sweep || sdr);
         }
         if let Some((id, original)) = self.layer_interaction.original.take() {
             self.engine

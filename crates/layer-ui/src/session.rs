@@ -14006,6 +14006,64 @@ mod tests {
     }
 
     #[test]
+    fn solo_by_id_keeps_selection_and_visibility_sweep_commits_one_undo_step() {
+        for platform in [Platform::Gtk, Platform::Windows, Platform::Mac, Platform::Ios, Platform::Android, Platform::Web] {
+            let mut s = session(platform);
+            let bottom = s.engine.document().working.occurrence.unwrap();
+            layer(&mut s, LayerAction::New { group: false, clipped: false });
+            let mid = s.engine.document().working.occurrence.unwrap();
+            layer(&mut s, LayerAction::New { group: true, clipped: false });
+            let group = s.engine.document().working.occurrence.unwrap();
+            layer(&mut s, LayerAction::New { group: false, clipped: false });
+            let shown_child = s.engine.document().working.occurrence.unwrap();
+            layer(&mut s, LayerAction::New { group: false, clipped: false });
+            let hidden_child = s.engine.document().working.occurrence.unwrap();
+            layer(&mut s, LayerAction::Visibility { id: occurrence_token(hidden_child), value: false });
+            layer(&mut s, LayerAction::Select { id: occurrence_token(bottom), mask: false });
+            let selected_before = s.selected_layers().clone();
+            let active_before = s.engine.document().working.occurrence;
+            let visibility = |s: &UiSession<Recorder>| s.engine.document().scene().order().iter()
+                .map(|id| (*id, s.engine.document().effective_visibility(*id))).collect::<std::collections::BTreeMap<_, _>>();
+            let initial = visibility(&s);
+
+            layer(&mut s, LayerAction::Solo { id: occurrence_token(mid) });
+            assert_eq!(s.selected_layers(), &selected_before, "{platform:?}");
+            assert_eq!(s.engine.document().working.occurrence, active_before, "{platform:?}");
+            assert!(visibility(&s)[&mid] && !visibility(&s)[&bottom] && !visibility(&s)[&group]);
+
+            layer(&mut s, LayerAction::Solo { id: occurrence_token(group) });
+            assert_eq!(s.selected_layers(), &selected_before, "{platform:?}");
+            assert!(visibility(&s)[&group] && visibility(&s)[&shown_child] && !visibility(&s)[&hidden_child] && !visibility(&s)[&mid]);
+
+            layer(&mut s, LayerAction::Solo { id: occurrence_token(group) });
+            assert_eq!(visibility(&s), initial, "{platform:?}");
+            assert!(s.engine.document().working.solo_visibility.is_none());
+            assert_eq!(s.selected_layers(), &selected_before);
+
+            let before_sweep = s.engine.checkpoint();
+            layer(&mut s, LayerAction::VisibilitySweep { phase: ContactPhase::Down, id: Some(occurrence_token(bottom)), value: false });
+            layer(&mut s, LayerAction::VisibilitySweep { phase: ContactPhase::Move, id: Some(occurrence_token(hidden_child)), value: false });
+            layer(&mut s, LayerAction::VisibilitySweep { phase: ContactPhase::Move, id: Some(occurrence_token(mid)), value: false });
+            assert!(!visibility(&s)[&bottom] && !visibility(&s)[&hidden_child] && !visibility(&s)[&mid]);
+            layer(&mut s, LayerAction::VisibilitySweep { phase: ContactPhase::Up, id: None, value: false });
+            assert!(!visibility(&s)[&bottom] && !visibility(&s)[&hidden_child] && !visibility(&s)[&mid]);
+            invoke(&mut s, CommandId::Undo);
+            assert_eq!(s.engine.checkpoint(), before_sweep, "{platform:?}: sweep must be one undo step");
+            assert_eq!(visibility(&s), initial, "{platform:?}");
+            invoke(&mut s, CommandId::Redo);
+            assert!(!visibility(&s)[&bottom] && !visibility(&s)[&mid] && !visibility(&s)[&hidden_child]);
+
+            let before_cancel = visibility(&s);
+            let cancel_checkpoint = s.engine.checkpoint();
+            layer(&mut s, LayerAction::VisibilitySweep { phase: ContactPhase::Down, id: Some(occurrence_token(bottom)), value: true });
+            assert!(visibility(&s)[&bottom]);
+            layer(&mut s, LayerAction::VisibilitySweep { phase: ContactPhase::Cancel, id: None, value: true });
+            assert_eq!(visibility(&s), before_cancel);
+            assert_eq!(s.engine.checkpoint(), cancel_checkpoint);
+        }
+    }
+
+    #[test]
     fn common_opacity_gestures_preserve_effect_parameters_and_history() {
         for platform in [Platform::Mac, Platform::Ios] {
         for (effect, attached) in [(None, false), (Some("threshold"), false), (Some("threshold"), true),

@@ -318,7 +318,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::Layer { action } => (self.operation.transforming() || self.objects.placing() || self.vector_paths.drafting()) && matches!(action, LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow
                 | LayerAction::Select { .. } | LayerAction::SelectContent { .. } | LayerAction::SelectRow { .. } | LayerAction::ToggleSelection { .. } | LayerAction::SelectAllLayers { .. }
                 | LayerAction::GroupSelected | LayerAction::Ungroup { .. } | LayerAction::Flatten | LayerAction::DeleteSelected | LayerAction::DuplicateSelected
-                | LayerAction::Visibility { .. } | LayerAction::Clear { .. } | LayerAction::RepairSourceProfile { .. } | LayerAction::RasterizeSource { .. }
+                | LayerAction::Visibility { .. } | LayerAction::VisibilitySweep { .. } | LayerAction::Solo { .. } | LayerAction::Clear { .. } | LayerAction::RepairSourceProfile { .. } | LayerAction::RasterizeSource { .. }
                 | LayerAction::PasteMask { .. } | LayerAction::MaskSelection { .. } | LayerAction::Duplicate { .. } | LayerAction::Delete { .. }
                 | LayerAction::Lock { .. } | LayerAction::AddMask { .. } | LayerAction::DeleteMask { .. } | LayerAction::ApplyMask { .. }
                 | LayerAction::FillSelection | LayerAction::InvertMask { .. } | LayerAction::ClearMask { .. } | LayerAction::MoveLayer { .. }

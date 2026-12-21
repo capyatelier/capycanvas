@@ -171,8 +171,8 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
             LayerAction::CloseOpacity { .. } | LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow
                 | LayerAction::Select { .. } | LayerAction::SelectContent { .. } | LayerAction::SelectRow { .. } | LayerAction::ToggleSelection { .. } | LayerAction::Context { .. }
                 | LayerAction::BeginRename { .. } | LayerAction::CancelRename | LayerAction::SelectAllLayers { .. } | LayerAction::GroupSelected
-                | LayerAction::Ungroup { .. } | LayerAction::Visibility { .. } | LayerAction::ShowParents { .. }
-                | LayerAction::ShowAll | LayerAction::SoloSelected | LayerAction::CopyMask { .. }
+                | LayerAction::Ungroup { .. } | LayerAction::Visibility { .. } | LayerAction::VisibilitySweep { .. } | LayerAction::ShowParents { .. }
+                | LayerAction::ShowAll | LayerAction::SoloSelected | LayerAction::Solo { .. } | LayerAction::CopyMask { .. }
                 | LayerAction::PasteMask { .. } | LayerAction::MaskSelection { .. } | LayerAction::ReferenceSelection | LayerAction::Rename { .. }
                 | LayerAction::ToggleAlphaLock { .. } | LayerAction::ToggleActiveAlphaLock | LayerAction::AlphaLock { .. } | LayerAction::Lock { .. }
                 | LayerAction::Clip { .. } | LayerAction::ToggleActiveClip | LayerAction::SelectAdjacent { .. } | LayerAction::AttachEffect { .. } | LayerAction::TogglePassThrough { .. } | LayerAction::Blend { .. }

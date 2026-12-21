@@ -36,6 +36,10 @@ pub const fn button_in_scroll(source: PointerSource) -> Option<GestureOffers> {
     GestureOffers::yielding_in_scroll(source, GestureOffers::TAP)
 }
 
+pub const fn sweep_toggle(source: PointerSource) -> Option<GestureOffers> {
+    if ctk::allows_hover(source) { scrub_slider(source, true, false) } else { button_in_scroll(source) }
+}
+
 pub const fn hold_reorder_row(source: PointerSource, movable: bool, swipe_horizontal: bool) -> GestureOffers {
     if !ctk::allows_drag_scroll(source) {
         return if movable { GestureOffers::TAP.with(GestureOffers::drag(DragClaim::Both)) } else { GestureOffers::TAP };

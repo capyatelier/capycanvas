@@ -332,6 +332,7 @@ impl Component for CapyComponent {
                     ctk::Pickup::Hold.offers() | if layer_ui::BubbleSource::tears_without_hold(*control) { R::sheet_grip() } else { G::NONE },
                 P::ToolChoice { .. } => R::pull_out(),
                 P::BarReorderGrip { .. } => ctk::Pickup::Immediate.offers(),
+                P::Action { action: layer_ui::UiAction::Layer { action: layer_ui::LayerAction::Visibility { id: 1.., .. } }, .. } => R::sweep_toggle(ev.source)?,
                 p if p.is_button() || matches!(p, P::Menu { .. }) => R::button_in_scroll(ev.source)?,
                 _ => return None,
             };
