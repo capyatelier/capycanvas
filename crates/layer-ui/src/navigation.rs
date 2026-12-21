@@ -466,13 +466,14 @@ mod tests {
 
     #[test]
     fn quick_pinch_never_reverses_an_off_center_pan_with_or_without_zoom() {
-        let fit = Camera::new([900, 900], [1000, 1000]);
-        let detail = layer_core::Point { x: 700., y: 450. };
+        let side = (1000. * crate::WORK_AREA_FIT_FRACTION).round() as u32;
+        let fit = Camera::new([side, side], [1000, 1000]);
+        let detail = layer_core::Point { x: side as f32 * 0.5 + 250., y: side as f32 * 0.5 };
         for zoom in [1., 1. + f32::EPSILON, 8.] {
             let mut saved = fit.clone();
             saved.gesture([750., 500.], [500., 500.], zoom, 0.).unwrap();
             for (from, to, restoring) in [(&saved, &fit, false), (&fit, &saved, true)] {
-                let animation = PinchAnimation::new(0, from, to.clone(), restoring, [900, 900], Fit::WorkArea);
+                let animation = PinchAnimation::new(0, from, to.clone(), restoring, [side, side], Fit::WorkArea);
                 let mut camera = from.clone();
                 let mut last = layer_core::Affine(camera.document_to_surface()).map(detail).x;
                 for frame in 1..=48 {

@@ -982,11 +982,12 @@ pub fn canvas_hero_bounds(
     doc.zip(camera)
         .and_then(|(doc, camera)| camera_hero_bounds(camera, doc, viewport, scale))
         .unwrap_or_else(|| {
+            let margin = (1.0 - layer_ui::WORK_AREA_FIT_FRACTION) * 0.5;
             let fallback = Rect::new(
-                area.x + area.width * 0.05,
-                area.y + area.height * 0.05,
-                area.width * 0.9,
-                area.height * 0.9,
+                area.x + area.width * margin,
+                area.y + area.height * margin,
+                area.width * layer_ui::WORK_AREA_FIT_FRACTION,
+                area.height * layer_ui::WORK_AREA_FIT_FRACTION,
             );
             CanvasHeroBounds {
                 clip_rect: fallback,

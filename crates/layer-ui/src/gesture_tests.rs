@@ -64,6 +64,57 @@ fn sketch_fits_to_the_first_screen_edge_in_either_orientation() {
     invoke(&mut s, CommandId::ResetView);
     assert_eq!(s.state.camera.zoom, 1.2);
     assert_eq!(s.state.camera.translation, [0., 200.]);
+
+    let logical = [1400., 900.];
+    let physical = [2800, 1800];
+    let margin = (1. - crate::WORK_AREA_FIT_FRACTION) * 0.5;
+    assert!((margin - 0.025).abs() < 1e-6);
+    for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer, WorkspacePreset::Painter] {
+        for platform in Platform::ALL {
+            for size in [[2000, 800], [800, 2000]] {
+                let doc = Document::new(layer_core::PortableId::random(), size[0], size[1],
+                    layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+                let mut s = UiSession::new(Recorder::default(), doc, physical, platform).unwrap();
+                s.mutate_session(|m| m.workspace.layout = preset.layout(platform)).unwrap();
+                s.set_viewport(logical, physical).unwrap();
+                s.dispatch(UiAction::SetZoom { zoom: 2.5 }).unwrap();
+                invoke(&mut s, CommandId::FitCanvas);
+                let [a, b, c, d, tx, ty] = s.state.camera.document_to_surface();
+                assert_eq!((b, c), (0., 0.));
+                let [x0, y0, x1, y1] = [tx, ty, tx + a * size[0] as f32, ty + d * size[1] as f32];
+                if preset == WorkspacePreset::Painter {
+                    let [vw, vh] = physical.map(|v| v as f32);
+                    if vw / size[0] as f32 <= vh / size[1] as f32 {
+                        assert!(x0.abs() < 1e-3 && (x1 - vw).abs() < 1e-3, "{platform:?} {size:?}: {x0}..{x1}");
+                    } else {
+                        assert!(y0.abs() < 1e-3 && (y1 - vh).abs() < 1e-3, "{platform:?} {size:?}: {y0}..{y1}");
+                    }
+                    continue;
+                }
+                let [wx, wy, ww, wh] = s.state.camera.work_area;
+                if ww / size[0] as f32 <= wh / size[1] as f32 {
+                    assert!(((x0 - wx) / ww - margin).abs() < 1e-5, "{preset:?} {platform:?} {size:?}: left {}", (x0 - wx) / ww);
+                    assert!((((wx + ww) - x1) / ww - margin).abs() < 1e-5, "{preset:?} {platform:?} {size:?}: right {}", ((wx + ww) - x1) / ww);
+                    assert!(y0 >= wy + wh * margin - 1e-3 && y1 <= wy + wh * (1. - margin) + 1e-3);
+                } else {
+                    assert!(((y0 - wy) / wh - margin).abs() < 1e-5, "{preset:?} {platform:?} {size:?}: top {}", (y0 - wy) / wh);
+                    assert!((((wy + wh) - y1) / wh - margin).abs() < 1e-5, "{preset:?} {platform:?} {size:?}: bottom {}", ((wy + wh) - y1) / wh);
+                    assert!(x0 >= wx + ww * margin - 1e-3 && x1 <= wx + ww * (1. - margin) + 1e-3);
+                }
+                let layout = s.layout(logical);
+                assert!(!layout.groups.is_empty());
+                let scale = s.surface_scale();
+                let canvas = [x0 / scale, y0 / scale, x1 / scale, y1 / scale];
+                for panel in layout.groups.iter().map(|g| g.bounds).chain(layout.collapsed.iter().map(|c| c.bounds)) {
+                    assert!(
+                        canvas[2] <= panel.x + 1e-3 || canvas[0] >= panel.x + panel.width - 1e-3
+                            || canvas[3] <= panel.y + 1e-3 || canvas[1] >= panel.y + panel.height - 1e-3,
+                        "{preset:?} {platform:?} {size:?}: canvas {canvas:?} overlaps panel {panel:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

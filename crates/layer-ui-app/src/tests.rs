@@ -3835,7 +3835,11 @@ fn l1e_layout_parity_across_1600x1000_1100x760_and_2x_800x500() {
     assert!((inv_resize.work_area[2] - 512.0).abs() <= 0.5);
     assert!((inv_resize.work_area[3] - 664.0).abs() <= 0.5);
     let expected_zoom = resize_session.state().camera.zoom;
-    assert!((expected_zoom - 0.32).abs() < 0.01);
+    let doc = resize_session.engine().document().composition().size;
+    let fitted = (inv_resize.work_area[2] / doc[0] as f32)
+        .min(inv_resize.work_area[3] / doc[1] as f32)
+        * layer_ui::WORK_AREA_FIT_FRACTION;
+    assert!((expected_zoom - fitted).abs() < 0.01);
 
     for (viewport, scale) in [
         ([1600.0_f32, 1000.0_f32], 1.0_f32),

@@ -1158,6 +1158,7 @@ mod navigation_controls {
         let fit = s.state.camera.zoom;
         invoke(&mut s, CommandId::FitWidth);
         let width = s.state.camera.zoom;
+        assert!((width - s.state.camera.work_area[2] / 400. * crate::WORK_AREA_FIT_FRACTION).abs() < 1e-5);
         assert!(width > fit * 2.);
         invoke(&mut s, CommandId::FillView);
         assert!(s.state.camera.zoom >= width);

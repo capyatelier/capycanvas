@@ -2591,7 +2591,12 @@ mod tests {
         let end_rect = hold.hero_rect.expect("create stand-in holds until CanvasReady");
         let end_aspect = end_rect.width / end_rect.height;
         assert!((end_aspect - (800.0 / 1200.0)).abs() < 0.02, "end rect aspect {end_aspect}");
-        assert!(end_rect.height < viewport[1] * 0.95, "end rect uses fitted 0.9 margin, not full viewport");
+        assert!(
+            end_rect.height <= base.camera.work_area[3] * layer_ui::WORK_AREA_FIT_FRACTION + 0.5,
+            "end rect uses fitted margin, not full viewport: {} vs work_area {}",
+            end_rect.height,
+            base.camera.work_area[3]
+        );
         assert!(hold.hide_live_canvas);
     }
 

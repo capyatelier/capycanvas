@@ -648,7 +648,7 @@ fn multi_layer_and_group_liquify_stroke_commits_in_one_undo_step_skipping_adjust
 
     s.engine.backend_mut().recorded_liquify_batches.clear();
     s.engine.backend_mut().recorded_dabs.clear();
-    liquify_stroke(&mut s, 10_000_000, &[[120., 120.], [150., 130.], [180., 140.]]);
+    liquify_stroke(&mut s, 10_000_000, &[[120., 120.], [160., 130.], [200., 140.]]);
 
     assert_ne!(s.engine.document().target_raster(target_a).unwrap().identity(), before_a);
     assert_ne!(s.engine.document().target_raster(target_b).unwrap().identity(), before_b);

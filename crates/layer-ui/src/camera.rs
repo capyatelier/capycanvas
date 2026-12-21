@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MIN_ZOOM: f32 = 0.01;
 pub const MAX_ZOOM: f32 = 16.0;
+pub const WORK_AREA_FIT_FRACTION: f32 = 0.95;
 const ZOOM_OVERTRAVEL: f32 = 1024.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,9 +100,9 @@ impl Camera {
         let x = width / (cos.abs() * w + sin.abs() * h);
         let y = height / (sin.abs() * w + cos.abs() * h);
         self.zoom = match fit {
-            Fit::Width => x * 0.9,
+            Fit::Width => x * WORK_AREA_FIT_FRACTION,
             Fit::Fill => x.max(y),
-            Fit::WorkArea => x.min(y) * 0.9,
+            Fit::WorkArea => x.min(y) * WORK_AREA_FIT_FRACTION,
             Fit::Screen => x.min(y),
         }.clamp(MIN_ZOOM, MAX_ZOOM);
         self.place([bounds[0] + bounds[2] * 0.5, bounds[1] + bounds[3] * 0.5],
