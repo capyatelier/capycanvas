@@ -417,6 +417,15 @@ fn wet_edge_full_coverage_stays_finite_at_clamped_edge_width() {
         assert!(stroke.style.contact.is_none() && stroke.style.grain.is_none());
         assert!(matches!(stroke.style.tip, BrushTip::AnalyticEllipse));
         let mut preview = stroke.clone(); preview.kind = DabBatchKind::Preview;
+        let view = packet(document.scene(), [128, 128]).view;
+        crate::test_support::wait_until("the prediction's pipelines must compile", || {
+            r.poll_startup().unwrap();
+            r.poll_pending(view).unwrap();
+            match r.preflight_stamp_preview(&preview, &[ink], layer_core::color::LayerColorMode::FullColor, view) {
+                crate::stamp::StampPreviewPreflight::Ready => Ok(()),
+                pending => Err(pending),
+            }
+        });
         super::submit(&mut r, document.scene(), &[ink], &[preview], false);
         let prediction = r.readback_srgb_rgba8().unwrap();
         for y in 63..=65 { for x in 63..=65 {
