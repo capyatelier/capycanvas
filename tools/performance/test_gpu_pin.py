@@ -97,6 +97,19 @@ class Picker(unittest.TestCase):
         self.assertEqual((gpu.bus, gpu.index), ("c1:00.0", 0))
         self.assertEqual(enumerate_vulkan.call_count, 1)
 
+    def test_a_claim_with_only_the_display_gpu_fails_at_once_unless_tests_opt_in(self):
+        display = [gpu for gpu in self.gpus if gpu.display]
+        with patch.object(gpu_pin, "gpus", return_value=display), patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(SystemExit, "CAPY_GPU_ALLOW_DISPLAY=1"):
+                gpu_pin.claim("test", "auto", None)
+            with self.assertRaisesRegex(SystemExit, "No GPU here can take a bench"):
+                gpu_pin.claim("bench", "auto", None)
+        with patch.object(gpu_pin, "gpus", return_value=display), \
+                patch.dict(os.environ, {"CAPY_GPU_ALLOW_DISPLAY": "1"}, clear=True):
+            gpu, descriptor = gpu_pin.claim("test", "auto", None)
+        os.close(descriptor)
+        self.assertEqual(gpu.bus, "f1:00.0")
+
     def test_a_gpu_that_needs_a_reset_and_is_not_listed_by_vulkan_is_left_out(self):
         rows = "00000000:21:00.0, GPU-a, A, [N/A], 12\n00000000:C1:00.0, GPU-b, A, 0, 13\n"
         listed = gpu_pin.subprocess.CompletedProcess([], 0, stdout=rows)

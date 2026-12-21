@@ -166,7 +166,11 @@ def try_lock(gpu, kind):
 
 
 def candidates(kind, spec, available):
-    return [named(spec, available)] if spec != "auto" else preference(kind, available)
+    found = [named(spec, available)] if spec != "auto" else preference(kind, available)
+    if not found:
+        hint = "; tests may use the display GPU with CAPY_GPU_ALLOW_DISPLAY=1" if kind == "test" else ""
+        raise SystemExit(f"No GPU here can take a {kind}{hint}")
+    return found
 
 
 def attempt(kind, spec, available):
