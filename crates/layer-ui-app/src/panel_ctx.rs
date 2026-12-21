@@ -132,11 +132,12 @@ pub(crate) fn paint_mounted_panel<'a>(
             }),
         };
         let card = pctx.layer_card().map(|card| {
-            let layout = BubbleCardLayout::for_disclosure(
+            let layout = BubbleCardLayout::for_disclosure_in(
                 body,
                 card.full,
                 card.properties,
                 &snapshot.document.layer_properties.disclosure,
+                pctx.layer_card_surface_radii(),
                 &theme.metrics,
             );
             (card, layout)
@@ -184,7 +185,7 @@ pub(crate) struct LayerCard<'a> {
 fn paint_layer_card_footer(ctx: &mut PanelContentContext<'_>, card: &LayerCard<'_>, layout: &BubbleCardLayout) {
     use crate::panels::{bind_panel_button, PanelButtonOptions};
     use layer_ui::LayerFooterButton;
-    use layer_ui_kit::components::layer_row::{paint_layer_footer_button, paint_layer_icon, paint_property_disclosure_button, LayerIconTone};
+    use layer_ui_kit::components::layer_row::{paint_layer_footer_button_radii, paint_layer_icon, paint_property_disclosure_button, LayerIconTone};
     let (snapshot, theme) = (ctx.snapshot, ctx.theme);
     let m = &theme.metrics;
     ctx.paint.record_damage(layout.content.union(layout.divider).union(layout.disclosure));
@@ -192,7 +193,7 @@ fn paint_layer_card_footer(ctx: &mut PanelContentContext<'_>, card: &LayerCard<'
     if let (Some((add, icon)), Some(key)) = (layout.add, card.add) {
         let action = snapshot.document.layer_tools.footer.iter().find(|slot| slot.button == LayerFooterButton::NewLayer && slot.item.enabled).and_then(|slot| slot.item.action.clone());
         let state = ctx.action_state(key, action.is_some());
-        paint_layer_footer_button(&mut ctx.paint, ctx.theme, add, icon, "layer-add-layer-symbolic", state);
+        paint_layer_footer_button_radii(&mut ctx.paint, ctx.theme, add, icon, "layer-add-layer-symbolic", layout.add_radii, state);
         let label = snapshot.settings.localization.text(MessageId::COMMAND_ADD_LAYER);
         bind_panel_button(ctx, add, key, action.clone(), &label, PanelButtonOptions { author_id: Some("bubble-new-layer"), enabled: action.is_some(), ..Default::default() });
     }
@@ -201,7 +202,7 @@ fn paint_layer_card_footer(ctx: &mut PanelContentContext<'_>, card: &LayerCard<'
     let label = if card.full { if card.properties { props.disclosure.return_label.as_str() } else { props.disclosure.label.as_str() } } else { card.compact_label };
     let key = card.key;
     let state = ctx.action_state(key, enabled);
-    paint_property_disclosure_button(&mut ctx.paint, ctx.theme, layout.disclosure, layout.chevron, card.properties, state);
+    paint_property_disclosure_button(&mut ctx.paint, ctx.theme, layout.disclosure, layout.chevron, layout.disclosure_radii, card.properties, state);
     if let Some(icon) = layout.icon {
         paint_layer_icon(&mut ctx.paint, ctx.theme, icon, "layer-properties-symbolic", m.icon.md, LayerIconTone::Panel, Interaction::default());
     }
@@ -272,6 +273,18 @@ impl<'a> PanelContentContext<'a> {
     pub(crate) fn bubble_card(&self) -> Option<(u32, &'a layer_ui::BubbleCard)> {
         let PanelSlot::Bubble(id) = self.slot else { return None; };
         self.snapshot.bubbles.iter().find(|bubble| bubble.view.id == id).and_then(|bubble| bubble.view.card.as_ref()).map(|card| (id, card))
+    }
+    pub(crate) fn layer_card_surface_radii(&self) -> Radii {
+        match self.slot {
+            PanelSlot::Drawer(crate::hit::DrawerId::Phone) => {
+                let r = self.theme.metrics.radius.surface;
+                Radii::new(r, r, 0.0, 0.0)
+            }
+            PanelSlot::Drawer(id) => crate::drawers::find_drawer(self.snapshot, id)
+                .and_then(|drawer| self.drawers.iter().find(|frame| frame.anchor == drawer.anchor))
+                .map_or_else(|| Radii::uniform(self.theme.metrics.radius.surface), crate::drawers::PresentedDrawer::radii),
+            _ => Radii::uniform(self.theme.metrics.radius.surface),
+        }
     }
     pub(crate) fn layer_card(&self) -> Option<LayerCard<'a>> {
         if let Some((id, card)) = self.bubble_card() {

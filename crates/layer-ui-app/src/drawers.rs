@@ -204,6 +204,9 @@ impl PresentedDrawer {
     pub fn source(&self) -> Option<layer_ui::DrawerSource> {
         self.geometry.connection.map(|_| layer_ui::DrawerSource { anchor: self.placement.anchor, direction: self.placement.direction })
     }
+    pub(crate) fn radii(&self) -> ctk_scene::Radii {
+        self.geometry.radii
+    }
 }
 
 pub(crate) fn presented_drawers(state: &HostState, next: Option<&UiSnapshot>, layout: Option<&layer_ui::DockLayout>,
@@ -828,6 +831,89 @@ mod tests {
         let select = host.apply_accessibility_action(accesskit::ActionRequest { action: accesskit::Action::Click,
             target_tree: accesskit::TreeId::ROOT, target_node: first_tab, data: None }, 660_000_000);
         assert!(select.ui_actions().any(|a| matches!(a, UiAction::SelectPanelTab { group, panel } if *group == multi_group.id && *panel == first_panel)));
+    }
+
+    #[test]
+    fn layers_drawer_keeps_header_insets_leading_icon_column_and_disclosure_fill_radii() {
+        use crate::{hit::{ComponentKey, PanelSlot}, panels::PanelPart};
+        use layer_ui::{DrawerScale, Panel, TileAnchor, TileStyle, ToolbarControl};
+        let vp = [1600.0, 1000.0];
+        for style in [TileStyle::Small, TileStyle::Medium, TileStyle::Large] {
+            let mut session = UiSession::blank_localized(
+                StubRenderer,
+                [1600, 1000],
+                Platform::Gtk,
+                Localizer::shared(UiLanguage::English),
+            )
+            .unwrap();
+            let mut layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
+            let bar = layout
+                .add_toolbar(None, "Layers", &[ToolbarControl::Panel { panel: Panel::Layers }])
+                .unwrap();
+            let tile = layout.panel(bar).unwrap().tiles()[0].id;
+            let capture = WorkspaceCapture::from_template(&layout).unwrap();
+            let prepared = PreparedWorkspace::new(capture).unwrap();
+            let _ = session.adopt_workspace(prepared).unwrap();
+            let _ = session.finish_workspace_startup();
+            session.set_host_attention(true);
+            session.dispatch(UiAction::Customize {
+                action: CustomizationAction::SetTileStyle { panel: bar, style },
+            }).unwrap();
+            session.dispatch(UiAction::Customize {
+                action: CustomizationAction::ToggleToolDrawer { anchor: TileAnchor { panel: bar, tile } },
+            }).unwrap();
+            let mut host = WorkspaceHost::new();
+            let s0 = snap(&mut session, None, 1);
+            host.update_snapshot(s0, 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 400_000_000);
+            let drawer_rect = host.target_rect(TargetQuery::Drawer).expect("open layers drawer");
+            let disclosure_rect = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(_), Panel::Layers))
+                    && matches!(host.latest_layout().parts.panel(*hit)?.1, PanelPart::Action { action: UiAction::Customize { action: CustomizationAction::ToggleLayerDrawerProperties }, .. }))
+                    .then_some(*r)
+            }).expect("layers drawer disclosure hit");
+            let blend_rect = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(_), Panel::Layers))
+                    && matches!(host.latest_layout().parts.panel(*hit)?.1, PanelPart::LayerBlendButton { .. }))
+                    .then_some(*r)
+            }).expect("layers drawer blend button");
+
+            let scale = DrawerScale::from_tile_height(style.size()[1]);
+            let metrics = layer_ui_kit::CAPY_METRICS.for_drawer(scale);
+            assert_eq!(blend_rect.x - drawer_rect.x, metrics.drawer.layer_edge_inset, "{style:?}: blend left");
+            assert_eq!(blend_rect.y - drawer_rect.y, metrics.drawer.layer_edge_inset, "{style:?}: blend top");
+
+            let hover = [disclosure_rect.x + disclosure_rect.width * 0.5, disclosure_rect.y + disclosure_rect.height * 0.5];
+            let _ = host.pointer_hover_with(Some(hover), None, ctk::KeyModifiers::default(), 410_000_000);
+            let built = host.build_scene(vp, 1.0, Some(true), 420_000_000);
+
+            let icon_center_x = |name: &str| {
+                built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::Icon { icon, .. } if icon.as_str() == name => {
+                        let world = cmd.world_bounds(&built.scene.transforms);
+                        (world.x >= drawer_rect.x - 0.5 && world.max_x() <= drawer_rect.max_x() + 0.5
+                            && world.y >= drawer_rect.y - 0.5 && world.max_y() <= drawer_rect.max_y() + 0.5)
+                            .then_some(world.x + world.width * 0.5)
+                    }
+                    _ => None,
+                })
+            };
+            let props_cx = icon_center_x("layer-properties-symbolic").expect("disclosure icon");
+            let new_cx = icon_center_x("layer-add-layer-symbolic").expect("footer new-layer icon");
+            assert!((props_cx - new_cx).abs() < 0.01, "{style:?}: props {props_cx} vs new-layer {new_cx}");
+
+            let drawer_radii = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::GlassPanel { radii, .. } if cmd.world_bounds(&built.scene.transforms) == drawer_rect => Some(*radii),
+                _ => None,
+            }).expect("drawer glass surface");
+            let expected_radii = ctk_scene::Radii::new(0.0, 0.0, drawer_radii.0[2], drawer_radii.0[3]);
+            let fill_radii = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { radii, .. } if cmd.world_bounds(&built.scene.transforms) == disclosure_rect => Some(*radii),
+                _ => None,
+            }).expect("hovered disclosure fill quad");
+            assert_eq!(fill_radii, expected_radii, "{style:?}: disclosure fill radii");
+        }
     }
 
 }

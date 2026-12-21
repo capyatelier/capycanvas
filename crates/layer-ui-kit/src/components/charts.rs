@@ -1721,6 +1721,12 @@ pub fn paint_navigator_frame<T, O>(
 pub fn paint_flat_button_background<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, state: Interaction,
 ) -> Color {
+    paint_flat_button_background_radii(ctx, theme, rect, Radii::uniform(theme.metrics.radius.control), state)
+}
+
+pub fn paint_flat_button_background_radii<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, radii: Radii, state: Interaction,
+) -> Color {
     let c = &theme.palette;
     let disabled = state.contains(Interaction::DISABLED);
     let selected = state.contains(Interaction::SELECTED);
@@ -1738,7 +1744,7 @@ pub fn paint_flat_button_background<T, O>(
     if fill.0[3] > 0.001 {
         ctx.declare(rect)
             .fill(fill)
-            .radius(theme.metrics.radius.control)
+            .radii(radii)
             .shape(ShapeKind::Squircle)
             .finish();
     }

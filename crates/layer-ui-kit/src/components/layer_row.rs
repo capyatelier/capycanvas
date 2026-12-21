@@ -815,7 +815,9 @@ pub struct BubbleCardLayout {
     pub content: Rect,
     pub divider: Rect,
     pub add: Option<(Rect, Rect)>,
+    pub add_radii: Radii,
     pub disclosure: Rect,
+    pub disclosure_radii: Radii,
     pub chevron: Rect,
     pub icon: Option<Rect>,
     pub label: Rect,
@@ -873,11 +875,33 @@ impl BubbleCardLayout {
         disclosure: &layer_ui::PropertyDisclosure,
         m: &CapyMetrics,
     ) -> Self {
+        Self::for_disclosure_in(body, full, properties, disclosure, Radii::uniform(m.radius.surface), m)
+    }
+
+    pub fn for_disclosure_in(
+        body: Rect,
+        full: bool,
+        properties: bool,
+        disclosure: &layer_ui::PropertyDisclosure,
+        surface_radii: Radii,
+        m: &CapyMetrics,
+    ) -> Self {
         let lines = Self::disclosure_summary_lines(body.width, full, properties, disclosure, m);
-        Self::compute_with_summary_lines(body, full, properties, lines, m)
+        Self::compute_with_summary_lines_in(body, full, properties, lines, surface_radii, m)
     }
 
     pub fn compute_with_summary_lines(body: Rect, full: bool, properties: bool, summary_lines: usize, m: &CapyMetrics) -> Self {
+        Self::compute_with_summary_lines_in(body, full, properties, summary_lines, Radii::uniform(m.radius.surface), m)
+    }
+
+    pub fn compute_with_summary_lines_in(
+        body: Rect,
+        full: bool,
+        properties: bool,
+        summary_lines: usize,
+        surface_radii: Radii,
+        m: &CapyMetrics,
+    ) -> Self {
         let extra = summary_lines.saturating_sub(1) as f32 * m.typography.caption.line_height;
         let footer_h = m.drawer.layer_disclosure_footer_height + extra;
         let content = Rect::new(body.x, body.y, body.width, (body.height - footer_h).max(0.));
@@ -890,13 +914,24 @@ impl BubbleCardLayout {
             disclosure.width -= rect.width;
             (rect, place(rect, Span::Center { size: m.icon.md }, Span::Center { size: m.icon.md }))
         });
+        let [_, _, br, bl] = surface_radii.0;
+        let (add_radii, disclosure_radii) = match add {
+            Some((add_rect, _)) => (
+                Radii::new(0.0, 0.0, 0.0, bl).clamped(add_rect.width, add_rect.height),
+                Radii::new(0.0, 0.0, br, 0.0).clamped(disclosure.width, disclosure.height),
+            ),
+            None => (
+                Radii::ZERO,
+                Radii::new(0.0, 0.0, br, bl).clamped(disclosure.width, disclosure.height),
+            ),
+        };
         let (chevron_x, icon_x, x, width) = Self::disclosure_horizontal(body.x, disclosure.x, disclosure.max_x(), full, m);
         let chevron = Rect::new(chevron_x, disclosure.y + (disclosure.height - m.icon.sm) * 0.5, m.icon.sm, m.icon.sm);
         let icon = icon_x.map(|ix| Rect::new(ix, disclosure.y + (disclosure.height - m.icon.md) * 0.5, m.icon.md, m.icon.md));
         let label_height = m.typography.body.line_height;
         let summary_height = if summary_lines > 0 { m.typography.caption.line_height * summary_lines as f32 } else { 0.0 };
         let y = disclosure.y + (disclosure.height - label_height - summary_height) * 0.5;
-        Self { content, divider, add, disclosure, chevron, icon, label: Rect::new(x, y, width, label_height),
+        Self { content, divider, add, add_radii, disclosure, disclosure_radii, chevron, icon, label: Rect::new(x, y, width, label_height),
             summary: (summary_lines > 0).then(|| Rect::new(x, y + label_height, width, summary_height)),
             align: if full { TextAlign::Start } else { TextAlign::End } }
     }
@@ -910,16 +945,28 @@ pub fn paint_layer_footer_button<T, O>(
     icon: &str,
     state: Interaction,
 ) {
-    let ink = super::charts::paint_flat_button_background(ctx, theme, rect, state.with(Interaction::SELECTED, false));
+    paint_layer_footer_button_radii(ctx, theme, rect, icon_rect, icon, Radii::uniform(theme.metrics.radius.control), state);
+}
+
+pub fn paint_layer_footer_button_radii<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    icon_rect: Rect,
+    icon: &str,
+    radii: Radii,
+    state: Interaction,
+) {
+    let ink = super::charts::paint_flat_button_background_radii(ctx, theme, rect, radii, state.with(Interaction::SELECTED, false));
     ctx.declare(icon_rect)
         .icon_id(IconId::intern(icon), ink, Some(theme.metrics.icon.md))
         .finish();
 }
 
 pub fn paint_property_disclosure_button<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, chevron: Rect, open: bool, state: Interaction,
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, chevron: Rect, radii: Radii, open: bool, state: Interaction,
 ) {
-    let ink = super::charts::paint_flat_button_background(ctx, theme, rect, state.with(Interaction::SELECTED, false));
+    let ink = super::charts::paint_flat_button_background_radii(ctx, theme, rect, radii, state.with(Interaction::SELECTED, false));
     ctx.declare(chevron)
         .icon_id(IconId::intern("layer-chevron-down-symbolic"), ink, Some(theme.metrics.icon.md))
         .atlas_rotation(if open { 0. } else { 180. })
@@ -1361,5 +1408,70 @@ mod tests {
                 assert_eq!(card.label.x, disc_icon.max_x() + m.spacing.sm, "{name}/{properties}: label follows icon");
             }
         }
+    }
+
+    #[test]
+    fn disclosure_and_compact_add_fill_corners_match_divider_neighbour_and_surface() {
+        use layer_ui::{DrawerScale, HeaderSize, TileStyle};
+        let base_theme = CapyTheme::dark_default();
+        let cases = [
+            ("bubble", None),
+            ("toolbar-small", Some(DrawerScale::from_tile_height(TileStyle::Small.size()[1]))),
+            ("toolbar-medium", Some(DrawerScale::from_tile_height(TileStyle::Medium.size()[1]))),
+            ("toolbar-large", Some(DrawerScale::from_tile_height(TileStyle::Large.size()[1]))),
+            ("header-36", Some(DrawerScale::from_tile_height(HeaderSize::Small.tile()))),
+            ("header-48", Some(DrawerScale::from_tile_height(HeaderSize::Medium.tile()))),
+            ("header-60", Some(DrawerScale::from_tile_height(HeaderSize::Large.tile()))),
+        ];
+        fn quad_radii(
+            theme: &CapyTheme,
+            paint: impl FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme),
+        ) -> Option<(Radii, ctk_scene::ShapeKind)> {
+            let mut comps = Components::new();
+            comps.push(TestComp(Some(paint)));
+            let mut asm = SceneAssembly::new(TransformTree::new(), [600.0, 600.0], 1.0, 0.0);
+            let mut splice = asm.splice_target();
+            comps.build_scene(theme, [600.0, 600.0], 1.0, &mut splice);
+            asm.list.commands.into_iter().find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { radii, shape, .. } => Some((radii, shape)),
+                _ => None,
+            })
+        }
+        for (name, scale) in cases {
+            let theme = base_theme.for_drawer(scale);
+            let m = &theme.metrics;
+            let r = m.radius.surface;
+            let body = Rect::new(0.0, 0.0, 320.0, 480.0);
+            for properties in [false, true] {
+                let layout = BubbleCardLayout::compute(body, true, properties, !properties, m);
+                assert_eq!(layout.disclosure_radii, Radii::new(0.0, 0.0, r, r), "{name}/{properties}");
+                for state in [Interaction::HOVER, Interaction::PRESSED] {
+                    let (painted, shape) = quad_radii(&theme, move |ctx, t| {
+                        paint_property_disclosure_button(ctx, t, layout.disclosure, layout.chevron, layout.disclosure_radii, properties, state);
+                    }).expect("painted disclosure fill");
+                    assert_eq!(painted, Radii::new(0.0, 0.0, r, r), "{name}/{properties}/{state:?}");
+                    assert_eq!(shape, ctk_scene::ShapeKind::Squircle);
+                }
+            }
+        }
+        let m = &base_theme.metrics;
+        let r = m.radius.surface;
+        let compact = BubbleCardLayout::compute(Rect::new(0.0, 0.0, 240.0, 260.0), false, false, false, m);
+        let (add_rect, add_icon) = compact.add.expect("compact add button");
+        assert_eq!(compact.add_radii, Radii::new(0.0, 0.0, 0.0, r));
+        assert_eq!(compact.disclosure_radii, Radii::new(0.0, 0.0, r, 0.0));
+        let (add_painted, _) = quad_radii(&base_theme, move |ctx, t| {
+            paint_layer_footer_button_radii(ctx, t, add_rect, add_icon, "layer-add-layer-symbolic", compact.add_radii, Interaction::HOVER);
+        }).expect("compact add fill");
+        assert_eq!(add_painted, Radii::new(0.0, 0.0, 0.0, r));
+        let (disc_painted, _) = quad_radii(&base_theme, move |ctx, t| {
+            paint_property_disclosure_button(ctx, t, compact.disclosure, compact.chevron, compact.disclosure_radii, false, Interaction::HOVER);
+        }).expect("compact disclosure fill");
+        assert_eq!(disc_painted, Radii::new(0.0, 0.0, r, 0.0));
+
+        let squared = BubbleCardLayout::compute_with_summary_lines_in(
+            Rect::new(0.0, 0.0, 320.0, 480.0), true, false, 0, Radii::new(26.0, 26.0, 0.0, 26.0), m,
+        );
+        assert_eq!(squared.disclosure_radii, Radii::new(0.0, 0.0, 0.0, 26.0));
     }
 }
