@@ -5431,56 +5431,132 @@ mod tests {
         assert!(a11y_bounds(&mut phost, "settings-bar-position-bottom-center").is_none(), "phone SettingsBar sheet omits desktop bar position picker");
     }
 
-    #[test]
-    fn brush_loading_bar_waits_150ms_shows_with_bar_on_off_and_phone_and_restores_normal_bar_on_ready() {
-        #[derive(Default)]
-        struct LoadingRenderer {
-            unready: bool,
-            progress: Option<(u16, u16)>,
+    #[derive(Default)]
+    struct LoadingRenderer {
+        unready: bool,
+        progress: Option<(u16, u16)>,
+    }
+    impl layer_render::CanvasRenderer for LoadingRenderer {
+        type Error = std::io::Error;
+        fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+        fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+        fn set_display_rate(&mut self, _: u32) {}
+        fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+        fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+        fn release_asset(&mut self, _: &layer_core::AssetId) {}
+        fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
+        fn paint_ready(&self, _: &layer_core::Document, _: &layer_core::BrushSnapshot, _: bool) -> bool { !self.unready }
+        fn brush_loading_progress(&self, _: &layer_core::Document, _: &layer_core::BrushSnapshot, _: bool) -> Option<(u16, u16)> {
+            self.unready.then_some(self.progress).flatten()
         }
-        impl layer_render::CanvasRenderer for LoadingRenderer {
-            type Error = std::io::Error;
-            fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
-            fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
-            fn set_display_rate(&mut self, _: u32) {}
-            fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
-            fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
-            fn release_asset(&mut self, _: &layer_core::AssetId) {}
-            fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
-            fn paint_ready(&self, _: &layer_core::Document, _: &layer_core::BrushSnapshot, _: bool) -> bool { !self.unready }
-            fn brush_loading_progress(&self, _: &layer_core::Document, _: &layer_core::BrushSnapshot, _: bool) -> Option<(u16, u16)> {
-                self.unready.then_some(self.progress).flatten()
+    }
+
+    const BAR_FRAME_NS: u64 = 10_000_000;
+
+    struct BarRig {
+        s: UiSession<LoadingRenderer>,
+        host: WorkspaceHost,
+        snap: Arc<UiSnapshot>,
+        vp: [f32; 2],
+        dark: bool,
+        loading_text: String,
+    }
+
+    #[derive(Debug)]
+    struct BarFrame {
+        faces: Vec<(Rect, f32)>,
+        loading: Option<f32>,
+    }
+
+    impl BarRig {
+        fn new(vp: [f32; 2], bar_on: bool, pos: layer_ui::SettingsBarPosition, dark: bool, reduced: bool) -> Self {
+            let loc = Localizer::shared(UiLanguage::English);
+            let phys = vp.map(|v| v as u32);
+            let mut s = UiSession::blank_localized(LoadingRenderer::default(), phys, Platform::Gtk, loc.clone()).unwrap();
+            s.set_viewport(vp, phys).unwrap();
+            let layout = layer_ui::WorkspacePreset::Painter.layout(Platform::Gtk);
+            s.adopt_workspace(layer_ui::PreparedWorkspace::new(layer_ui::WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+            let _ = s.finish_workspace_startup();
+            s.set_host_attention(true);
+            if s.state().settings_bar.is_some() != bar_on {
+                s.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
             }
+            if pos != layer_ui::SettingsBarPosition::BottomCenter {
+                s.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetSettingsBarPosition { position: pos } }).unwrap();
+            }
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_accessibility_active(true);
+            host.set_reduced_motion(reduced);
+            let all = UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() };
+            let snap = Arc::new(UiSnapshot::from_state(s.state(), all, 0).publish_session(&mut s, all, 0));
+            Self { s, host, snap, vp, dark, loading_text: loc.text(layer_ui::MessageId::COMMON_LOADING_BRUSH).to_string() }
         }
 
-        let loc = Localizer::shared(UiLanguage::English);
-        let expected_text = loc.text(layer_ui::MessageId::COMMON_LOADING_BRUSH);
-        let sketch = || {
-            let layout = layer_ui::WorkspacePreset::Painter.layout(Platform::Gtk);
-            layer_ui::PreparedWorkspace::new(layer_ui::WorkspaceCapture::from_template(&layout).unwrap()).unwrap()
-        };
-        let sync = |s: &mut UiSession<LoadingRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, t: u64, vp: [f32; 2], dark: bool| {
-            let change = UiChange { revision: s.state().revision + 1, regions: regions::SETTINGS_BAR, ..Default::default() };
-            *snap = Arc::new(snap.publish_session(s, change, t));
-            host.update_snapshot(snap.clone(), t);
-            let mut built = host.build_scene(vp, 1.0, Some(dark), t);
+        fn publish(&mut self, t: u64) -> crate::BuiltScene {
+            let change = UiChange { revision: self.s.state().revision + 1, regions: regions::SETTINGS_BAR, ..Default::default() };
+            self.snap = Arc::new(self.snap.publish_session(&mut self.s, change, t));
+            self.host.update_snapshot(self.snap.clone(), t);
+            let mut built = self.build(t);
             for step in 1..=3u64 {
                 if built.actions.is_empty() { break; }
                 for action in built.actions {
-                    let c = s.dispatch(action).unwrap();
-                    *snap = Arc::new(snap.publish_session(s, c, t + step));
+                    let c = self.s.dispatch(action).unwrap();
+                    self.snap = Arc::new(self.snap.publish_session(&mut self.s, c, t + step));
                 }
-                host.update_snapshot(snap.clone(), t + step);
-                built = host.build_scene(vp, 1.0, Some(dark), t + step);
+                self.host.update_snapshot(self.snap.clone(), t + step);
+                built = self.build(t + step);
             }
             built
-        };
-        let loading_texts = |built: &crate::BuiltScene| -> Vec<String> {
-            built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
-                ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == expected_text.as_ref() => Some(run.text.to_string()),
-                _ => None,
-            }).collect()
-        };
+        }
+
+        fn select(&mut self, id: u32, unready: bool, t: u64) -> crate::BuiltScene {
+            self.s.renderer_mut().unready = unready;
+            let change = self.s.dispatch(UiAction::SelectBrush { id }).unwrap();
+            self.snap = Arc::new(self.snap.publish_session(&mut self.s, change, t));
+            self.publish(t)
+        }
+
+        fn build(&mut self, t: u64) -> crate::BuiltScene { self.host.build_scene(self.vp, 1.0, Some(self.dark), t) }
+
+        fn brushes(&self) -> Vec<u32> {
+            let current = self.s.state().brush.preset;
+            layer_ui::brush_catalog_localized(&Localizer::shared(UiLanguage::English)).map(|b| b.id).filter(|id| *id != current).collect()
+        }
+
+        fn loading_texts(&self, built: &crate::BuiltScene) -> usize {
+            built.scene.display_list.commands.iter().filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == self.loading_text)).count()
+        }
+
+        fn frame(&mut self, t: u64, band: Rect) -> BarFrame {
+            let _ = self.host.tick_timers(t);
+            let built = self.build(t);
+            let scene = &built.scene;
+            let opacity = |cmd: &ctk_scene::DrawCmd| scene.effects.effective_opacity(cmd.effect());
+            BarFrame {
+                faces: scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                    ctk_scene::DrawCmd::GlassPanel { rect, .. } if band.intersect(*rect) == *rect => Some((*rect, opacity(cmd))),
+                    _ => None,
+                }).collect(),
+                loading: scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == self.loading_text => Some(opacity(cmd)),
+                    _ => None,
+                }),
+            }
+        }
+
+        fn settled_bar(&mut self, t: u64) -> Rect {
+            let _ = self.host.tick_timers(t);
+            let _ = self.build(t);
+            a11y_bounds(&mut self.host, "settings-bar").expect("settled settings bar").1
+        }
+    }
+
+    fn bar_band(bar: Rect, vp: [f32; 2]) -> Rect {
+        Rect::new(0.0, bar.y - 1.0, vp[0], bar.height + 2.0)
+    }
+
+    #[test]
+    fn brush_loading_bar_waits_400ms_stays_500ms_with_bar_on_off_and_phone_and_restores_normal_bar_on_ready() {
         let progress_fills = |built: &crate::BuiltScene, bar: Rect| -> Vec<Rect> {
             built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
                 ctk_scene::DrawCmd::QuadSdf { rect, .. }
@@ -5495,78 +5571,278 @@ mod tests {
             ("phone bar on light", [390.0, 844.0], true, layer_ui::SettingsBarPosition::BottomCenter, false),
             ("phone bar off dark", [390.0, 844.0], false, layer_ui::SettingsBarPosition::BottomCenter, true),
         ] {
-            let phys = vp.map(|v| v as u32);
-            let mut s = UiSession::blank_localized(LoadingRenderer::default(), phys, Platform::Gtk, loc.clone()).unwrap();
-            s.set_viewport(vp, phys).unwrap();
-            s.adopt_workspace(sketch()).unwrap();
-            let _ = s.finish_workspace_startup();
-            s.set_host_attention(true);
-            if s.state().settings_bar.is_some() != bar_on {
-                s.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
-            }
-            if pos != layer_ui::SettingsBarPosition::BottomCenter {
-                s.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetSettingsBarPosition { position: pos } }).unwrap();
-            }
+            let mut rig = BarRig::new(vp, bar_on, pos, dark, false);
+            let base = rig.publish(10_000_000);
+            assert_eq!(rig.loading_texts(&base), 0, "{label}: ready brush shows no loading bar");
+            assert_eq!(a11y_bounds(&mut rig.host, "settings-bar").is_some(), bar_on, "{label}: initial bar visibility");
 
-            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
-            host.set_accessibility_active(true);
-            let all = UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() };
-            let mut snap = Arc::new(UiSnapshot::from_state(s.state(), all, 0).publish_session(&mut s, all, 0));
-            let base = sync(&mut s, &mut host, &mut snap, 10_000_000, vp, dark);
-            assert!(loading_texts(&base).is_empty(), "{label}: ready brush shows no loading bar");
-            assert_eq!(a11y_bounds(&mut host, "settings-bar").is_some(), bar_on, "{label}: initial bar visibility");
-
+            let (show, min_shown, settled) = (layer_ui::BRUSH_LOADING_SHOW_DELAY_NS, layer_ui::BRUSH_LOADING_MIN_SHOWN_NS, 300_000_000);
             let t0 = 100_000_000u64;
-            s.renderer_mut().unready = true;
-            let quick = sync(&mut s, &mut host, &mut snap, t0, vp, dark);
-            assert!(loading_texts(&quick).is_empty(), "{label}: no flash immediately at t0");
-            assert_eq!(host.next_timer_ns(), Some(t0 + layer_ui::BRUSH_LOADING_DELAY_NS), "{label}: schedules 150ms delay timer");
+            rig.s.renderer_mut().unready = true;
+            let quick = rig.publish(t0);
+            assert_eq!(rig.loading_texts(&quick), 0, "{label}: no flash immediately at t0");
+            assert_eq!(rig.host.next_timer_ns(), Some(t0 + show), "{label}: schedules the 400ms delay timer");
 
-            let early_tick = host.tick_timers(t0 + 80_000_000);
-            assert!(!early_tick.needs_rebuild, "{label}: timer does not fire before 150ms");
-            s.renderer_mut().unready = false;
-            let cleared = sync(&mut s, &mut host, &mut snap, t0 + 90_000_000, vp, dark);
-            assert!(loading_texts(&cleared).is_empty(), "{label}: quick switch never flashes loading bar");
-            let late_tick = host.tick_timers(t0 + layer_ui::BRUSH_LOADING_DELAY_NS + 10_000_000);
+            let early_tick = rig.host.tick_timers(t0 + show - 20_000_000);
+            assert!(!early_tick.needs_rebuild, "{label}: timer does not fire before 400ms");
+            rig.s.renderer_mut().unready = false;
+            let cleared = rig.publish(t0 + show - 10_000_000);
+            assert_eq!(rig.loading_texts(&cleared), 0, "{label}: a load under 400ms never shows the loading bar");
+            let late_tick = rig.host.tick_timers(t0 + show + 10_000_000);
             assert!(!late_tick.needs_rebuild, "{label}: cancelled timer does not fire after brush is ready");
 
-            let t1 = 400_000_000u64;
-            s.renderer_mut().unready = true;
-            s.renderer_mut().progress = None;
-            let _ = sync(&mut s, &mut host, &mut snap, t1, vp, dark);
-            let fired = host.tick_timers(t1 + layer_ui::BRUSH_LOADING_DELAY_NS);
-            assert!(fired.needs_rebuild && fired.a11y_changed, "{label}: 150ms timer reveals loading bar");
-            let text_only = host.build_scene(vp, 1.0, Some(dark), t1 + layer_ui::BRUSH_LOADING_DELAY_NS);
-            assert_eq!(loading_texts(&text_only).len(), 1, "{label}: Loading brush... renders after delay");
-            let (_, bar_rect) = a11y_bounds(&mut host, "brush-loading-bar").unwrap_or_else(|| panic!("{label}: brush-loading-bar a11y node"));
+            let t1 = 1_000_000_000u64;
+            rig.s.renderer_mut().unready = true;
+            rig.s.renderer_mut().progress = None;
+            let _ = rig.publish(t1);
+            let fired = rig.host.tick_timers(t1 + show);
+            assert!(fired.needs_rebuild && fired.a11y_changed, "{label}: 400ms timer reveals loading bar");
+            let shown_at = t1 + show;
+            let revealed = rig.build(shown_at);
+            assert_eq!(rig.loading_texts(&revealed), 1, "{label}: Loading brush... is built from the reveal");
+            let text_only = rig.build(shown_at + settled);
+            assert_eq!(rig.loading_texts(&text_only), 1, "{label}: Loading brush... renders after delay");
+            let (_, bar_rect) = a11y_bounds(&mut rig.host, "brush-loading-bar").unwrap_or_else(|| panic!("{label}: brush-loading-bar a11y node"));
             let has_glass = text_only.scene.display_list.commands.iter().any(|cmd| matches!(
                 cmd,
                 ctk_scene::DrawCmd::GlassPanel { rect, .. } if (rect.x - bar_rect.x).abs() < 1.0 && (rect.y - bar_rect.y).abs() < 1.0
             ));
             assert!(has_glass, "{label}: loading bar uses the same glass surface");
             assert!(progress_fills(&text_only, bar_rect).is_empty(), "{label}: text-only mode draws no progress line");
-            assert!(a11y_bounds(&mut host, "settings-bar").is_none(), "{label}: normal bar replaced while loading");
+            assert!(a11y_bounds(&mut rig.host, "settings-bar").is_none(), "{label}: normal bar replaced while loading");
 
-            s.renderer_mut().progress = Some((1, 4));
-            let p1 = sync(&mut s, &mut host, &mut snap, t1 + 200_000_000, vp, dark);
-            let (_, bar_p1) = a11y_bounds(&mut host, "brush-loading-bar").expect("progress bar rect 1");
+            rig.s.renderer_mut().progress = Some((1, 4));
+            let p1 = rig.publish(shown_at + settled + 20_000_000);
+            let (_, bar_p1) = a11y_bounds(&mut rig.host, "brush-loading-bar").expect("progress bar rect 1");
             let fills_p1 = progress_fills(&p1, bar_p1);
             assert_eq!(fills_p1.len(), 2, "{label}: progress mode draws track + fill");
 
-            s.renderer_mut().progress = Some((3, 4));
-            let p2 = sync(&mut s, &mut host, &mut snap, t1 + 260_000_000, vp, dark);
-            let (_, bar_p2) = a11y_bounds(&mut host, "brush-loading-bar").expect("progress bar rect 2");
+            rig.s.renderer_mut().progress = Some((3, 4));
+            let p2 = rig.publish(shown_at + settled + 40_000_000);
+            let (_, bar_p2) = a11y_bounds(&mut rig.host, "brush-loading-bar").expect("progress bar rect 2");
             let fills_p2 = progress_fills(&p2, bar_p2);
             assert_eq!(fills_p2.len(), 2, "{label}: updated progress draws track + fill");
             assert!(fills_p2[1].width > fills_p1[1].width * 2.0, "{label}: progress fill grows from 25% to 75%");
 
-            s.renderer_mut().unready = false;
-            s.renderer_mut().progress = None;
-            let done = sync(&mut s, &mut host, &mut snap, t1 + 320_000_000, vp, dark);
-            assert!(loading_texts(&done).is_empty(), "{label}: ready brush clears loading bar");
-            assert!(a11y_bounds(&mut host, "brush-loading-bar").is_none(), "{label}: brush-loading-bar a11y clears");
-            assert_eq!(a11y_bounds(&mut host, "settings-bar").is_some(), bar_on, "{label}: normal bar returns iff enabled");
+            rig.s.renderer_mut().unready = false;
+            rig.s.renderer_mut().progress = None;
+            let ready = rig.publish(shown_at + settled + 60_000_000);
+            let (_, held_bar) = a11y_bounds(&mut rig.host, "brush-loading-bar").expect("loading bar held after ready");
+            let held_fills = progress_fills(&ready, held_bar);
+            assert_eq!(held_fills.len(), 2, "{label}: the held bar keeps its progress line");
+            assert!((held_fills[1].width - held_fills[0].width).abs() < 0.5, "{label}: the held bar shows the load as complete");
+            assert_eq!(rig.host.next_timer_ns(), Some(shown_at + min_shown), "{label}: a ready brush keeps the loading bar 500ms from its reveal");
+            let hidden = rig.host.tick_timers(shown_at + min_shown);
+            assert!(hidden.needs_rebuild && hidden.a11y_changed, "{label}: the 500ms timer hides the loading bar");
+            let _ = rig.build(shown_at + min_shown);
+            let done = rig.build(shown_at + min_shown + settled);
+            assert_eq!(rig.loading_texts(&done), 0, "{label}: ready brush clears loading bar");
+            assert!(a11y_bounds(&mut rig.host, "brush-loading-bar").is_none(), "{label}: brush-loading-bar a11y clears");
+            assert_eq!(a11y_bounds(&mut rig.host, "settings-bar").is_some(), bar_on, "{label}: normal bar returns iff enabled");
         }
+    }
+
+    fn same_rect(a: Rect, b: Rect) -> bool {
+        [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height].iter().all(|d| d.abs() < 0.5)
+    }
+
+    fn fade_progress(elapsed: u64, duration: std::time::Duration) -> f32 {
+        layer_ui_kit::CAPY_METRICS.motion.popup().curve.sample(elapsed as f32 / duration.as_nanos() as f32)
+    }
+
+    #[test]
+    fn a_brush_ready_within_400ms_crossfades_once_from_the_old_settings_and_same_brush_edits_do_not_fade() {
+        let menu = layer_ui_kit::CAPY_METRICS.motion.popup();
+        let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
+        let [a, b, ..] = rig.brushes()[..] else { panic!("two brushes") };
+        let _ = rig.select(a, false, 10_000_000);
+        let old = rig.settled_bar(500_000_000);
+        let band = bar_band(old, rig.vp);
+        let t0 = 1_000_000_000;
+        let _ = rig.select(b, true, t0);
+        let new = a11y_bounds(&mut rig.host, "settings-bar").expect("new settings bar").1;
+        let frames: Vec<_> = (0..=100u64).map(|i| {
+            let elapsed = i * BAR_FRAME_NS;
+            if elapsed == 300_000_000 {
+                rig.s.renderer_mut().unready = false;
+                let _ = rig.publish(t0 + elapsed);
+            }
+            (elapsed, rig.frame(t0 + elapsed, band))
+        }).collect();
+        for (elapsed, frame) in &frames {
+            assert_eq!(frame.loading, None, "+{elapsed}: a brush ready within 400ms never builds the loading face");
+            let incoming = if *elapsed < menu.open.as_nanos() as u64 { fade_progress(*elapsed, menu.open) } else { 1.0 };
+            if *elapsed < menu.close.as_nanos() as u64 {
+                let [(from, out), (to, into)] = frame.faces[..] else { panic!("+{elapsed}: both faces are built while they crossfade, got {frame:?}") };
+                assert!(same_rect(from, old) && same_rect(to, new), "+{elapsed}: each face keeps its own rect: {from:?} {to:?} vs {old:?} {new:?}");
+                assert!((out - (1.0 - fade_progress(*elapsed, menu.close))).abs() < 1e-3 && (into - incoming).abs() < 1e-3,
+                    "+{elapsed}: the old face closes and the new one opens like a menu: {out} {into}");
+            } else {
+                let [(rect, opacity)] = frame.faces[..] else { panic!("+{elapsed}: one face is left after the crossfade, got {frame:?}") };
+                assert!(same_rect(rect, new) && (opacity - incoming).abs() < 1e-3, "+{elapsed}: only the new settings remain: {rect:?} at {opacity}");
+            }
+        }
+
+        let bar = rig.snap.bar_view(layer_ui::CanvasBarSlot::Settings).cloned().expect("settings bar");
+        let hidden = bar.entries.iter().position(|e| e.visible).expect("a visible setting");
+        let entries = bar.entries.iter().enumerate().map(|(i, e)| layer_ui::BarEntry { id: e.id.to_string(), visible: e.visible && i != hidden }).collect();
+        for (t, action) in [
+            (t0 + 2_000_000_000, UiAction::SetToolSetting { id: "size".into(), value: 40.0 }),
+            (t0 + 3_000_000_000, UiAction::Customize { action: layer_ui::CustomizationAction::SetBarSettings { key: bar.key.as_deref().unwrap().to_owned(), entries } }),
+        ] {
+            rig.s.dispatch(action).unwrap();
+            let _ = rig.publish(t);
+            for i in 0..=20u64 {
+                let frame = rig.frame(t + i * BAR_FRAME_NS, band);
+                assert!(matches!(frame.faces[..], [(_, opacity)] if opacity == 1.0), "+{}: an edit on the same brush does not fade: {frame:?}", i * BAR_FRAME_NS);
+            }
+        }
+        assert!(rig.settled_bar(t0 + 4_000_000_000).width < new.width, "hiding a setting narrows the same face");
+    }
+
+    #[test]
+    fn a_long_brush_load_crossfades_to_loading_at_400ms_and_back_when_ready_after_at_least_500ms() {
+        let menu = layer_ui_kit::CAPY_METRICS.motion.popup();
+        let (close, open) = (menu.close.as_nanos() as u64, menu.open.as_nanos() as u64);
+        let (show, min_shown) = (layer_ui::BRUSH_LOADING_SHOW_DELAY_NS, layer_ui::BRUSH_LOADING_MIN_SHOWN_NS);
+        for ready_after in [600_000_000u64, 1_200_000_000] {
+            let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
+            let [a, b, ..] = rig.brushes()[..] else { panic!("two brushes") };
+            let _ = rig.select(a, false, 10_000_000);
+            let old = rig.settled_bar(500_000_000);
+            let band = bar_band(old, rig.vp);
+            let t0 = 1_000_000_000;
+            rig.s.renderer_mut().progress = Some((1, 4));
+            let _ = rig.select(b, true, t0);
+            let settings = a11y_bounds(&mut rig.host, "settings-bar").expect("new settings bar").1;
+            let hide = ready_after.max(show + min_shown);
+            let frames: Vec<_> = (0..=(hide + 300_000_000) / BAR_FRAME_NS).map(|i| {
+                let elapsed = i * BAR_FRAME_NS;
+                if elapsed == show + 200_000_000 {
+                    rig.s.renderer_mut().progress = Some((3, 4));
+                    let _ = rig.publish(t0 + elapsed);
+                }
+                if elapsed == ready_after {
+                    rig.s.renderer_mut().unready = false;
+                    let _ = rig.publish(t0 + elapsed);
+                }
+                (elapsed, rig.frame(t0 + elapsed, band))
+            }).collect();
+            let label = format!("ready after {}ms", ready_after / 1_000_000);
+            let loading = frames.iter().find(|(elapsed, _)| *elapsed == show + open).and_then(|(_, f)| f.faces.first().copied()).expect("settled loading face").0;
+            for (elapsed, frame) in &frames {
+                let opening = |since: u64| if elapsed - since < open { fade_progress(elapsed - since, menu.open) } else { 1.0 };
+                let crossfade = |from: Rect, to: Rect, since: u64| {
+                    let [(out_rect, out), (in_rect, into)] = frame.faces[..] else { panic!("{label} +{elapsed}: both faces are built while they crossfade, got {frame:?}") };
+                    assert!(same_rect(out_rect, from) && same_rect(in_rect, to), "{label} +{elapsed}: each face keeps its own rect: {out_rect:?} {in_rect:?}");
+                    assert!((out - (1.0 - fade_progress(elapsed - since, menu.close))).abs() < 1e-3 && (into - opening(since)).abs() < 1e-3,
+                        "{label} +{elapsed}: the faces close and open like a menu: {out} {into}");
+                };
+                let alone = |rect: Rect, opacity: f32| {
+                    assert!(matches!(frame.faces[..], [(r, o)] if same_rect(r, rect) && (o - opacity).abs() < 1e-3), "{label} +{elapsed}: one face {rect:?} at {opacity}, got {frame:?}");
+                };
+                if *elapsed < close {
+                    crossfade(old, settings, 0);
+                } else if *elapsed < show {
+                    assert_eq!(frame.loading, None, "{label} +{elapsed}: loading stays hidden for the first 400ms");
+                    alone(settings, opening(0));
+                } else if *elapsed < show + close {
+                    crossfade(settings, loading, show);
+                    assert_eq!(frame.loading, Some(opening(show)), "{label} +{elapsed}: the loading face fades in");
+                } else if *elapsed < hide {
+                    alone(loading, opening(show));
+                    assert!(frame.loading.is_some(), "{label} +{elapsed}: the loading face stays until ready and at least 500ms");
+                } else if *elapsed < hide + close {
+                    crossfade(loading, settings, hide);
+                } else {
+                    assert_eq!(frame.loading, None, "{label} +{elapsed}: the loading face is gone");
+                    alone(settings, opening(hide));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_retiring_settings_bar_face_keeps_presses_off_the_canvas_leaves_the_new_face_live_and_reduced_motion_swaps_faces_at_once() {
+        let show = layer_ui::BRUSH_LOADING_SHOW_DELAY_NS;
+        let t0 = 1_000_000_000;
+        let tap = |rig: &mut BarRig, p: [f32; 2], t: u64| -> Vec<UiAction> {
+            let down = rig.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, p, rig.vp, t));
+            let up = rig.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, p, rig.vp, t + 1));
+            down.into_ui_actions().chain(up.into_ui_actions()).collect()
+        };
+        let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
+        let [a, b, ..] = rig.brushes()[..] else { panic!("two brushes") };
+        let _ = rig.select(a, false, 10_000_000);
+        let old = rig.settled_bar(500_000_000);
+        let band = bar_band(old, rig.vp);
+        let _ = rig.select(b, true, t0);
+        let settings = a11y_bounds(&mut rig.host, "settings-bar").expect("new settings bar").1;
+        let fit = rig.snap.settings_bar_fit.as_ref().clone().expect("settings bar fit");
+        let controls: Vec<[f32; 2]> = fit.items.iter().map(|entry| {
+            let r = layer_ui_kit::bounds_to_rect(entry.bounds).translate(settings.x, settings.y);
+            [r.x + r.width * 0.5, r.y + r.height * 0.5]
+        }).collect();
+        let owned_by_bar = |hits: &[Option<String>]| hits.iter().map(|h| h.as_deref().is_some_and(|h| h.contains("SettingsBar"))).collect::<Vec<_>>();
+        let swapping = rig.frame(t0 + 30_000_000, band);
+        assert_eq!(swapping.faces.len(), 2, "the old and new settings crossfade: {swapping:?}");
+        let beneath: Vec<_> = controls.iter().copied().filter(|&p| old.contains(p)).collect();
+        assert!(!beneath.is_empty() && owned_by_bar(&rig.host.hit_probe(&beneath)).iter().all(|&owned| owned), "the new settings take input under the retiring ones");
+        let edited = tap(&mut rig, beneath[0], t0 + 31_000_000);
+        assert!(edited.iter().any(|a| matches!(a, UiAction::Control { .. })), "a tap on the new settings under the retiring ones edits them: {edited:?}");
+
+        let _ = rig.frame(t0 + show, band);
+        let crossfade = rig.frame(t0 + show + 30_000_000, band);
+        assert_eq!(crossfade.faces.len(), 2, "settings and loading crossfade: {crossfade:?}");
+        let loading = a11y_bounds(&mut rig.host, "brush-loading-bar").expect("loading face").1;
+        assert!(a11y_bounds(&mut rig.host, "settings-bar").is_none(), "the retiring settings leave the accessibility tree");
+        let outside: Vec<_> = controls.into_iter().filter(|p| !loading.expand(4.0).contains(*p)).collect();
+        assert!(!outside.is_empty(), "some settings controls lie outside the loading face");
+        assert!(owned_by_bar(&rig.host.hit_probe(&outside)).iter().all(|&owned| !owned), "the retiring settings take no input");
+        let retiring = rig.build(t0 + show + 30_000_000);
+        assert!(outside.iter().all(|&p| retiring.scene.hit_regions.opaque_at(p)), "a press on the retiring settings never reaches the canvas");
+        for (i, &p) in outside.iter().enumerate() {
+            let actions = tap(&mut rig, p, t0 + show + 40_000_000 + i as u64 * 2);
+            assert!(actions.is_empty(), "a tap on a retiring control does nothing: {actions:?}");
+        }
+        let close = layer_ui_kit::CAPY_METRICS.motion.popup().close.as_nanos() as u64;
+        let _ = rig.frame(t0 + show + close, band);
+        let faded = rig.build(t0 + show + close);
+        assert!(outside.iter().all(|&p| !faded.scene.hit_regions.opaque_at(p)), "once the retiring settings fade out the canvas takes the press");
+
+        let mut reduced = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, true);
+        let _ = reduced.select(a, false, 10_000_000);
+        let band = bar_band(reduced.settled_bar(500_000_000), reduced.vp);
+        let _ = reduced.select(b, true, t0);
+        let swapped = reduced.frame(t0, band);
+        assert!(matches!(swapped.faces[..], [(r, 1.0)] if same_rect(r, settings)), "reduced motion swaps settings at once: {swapped:?}");
+        let revealed = reduced.frame(t0 + show, band);
+        assert!(matches!(revealed.faces[..], [(_, 1.0)]) && revealed.loading == Some(1.0), "reduced motion shows loading at once: {revealed:?}");
+    }
+
+    #[test]
+    fn rapid_brush_changes_crossfade_from_the_shown_face_and_end_on_the_last_brush() {
+        let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
+        let [a, b, c, ..] = rig.brushes()[..] else { panic!("three brushes") };
+        let _ = rig.select(a, false, 10_000_000);
+        let band = bar_band(rig.settled_bar(500_000_000), rig.vp);
+        let t0 = 1_000_000_000;
+        let _ = rig.select(b, false, t0);
+        let shown_b = (0..=3u64).map(|i| rig.frame(t0 + i * BAR_FRAME_NS, band)).last().unwrap();
+        let [_, (_, b_opacity)] = shown_b.faces[..] else { panic!("b fades in over a: {shown_b:?}") };
+        let t1 = t0 + 4 * BAR_FRAME_NS;
+        let _ = rig.select(c, false, t1);
+        let switched = rig.frame(t1, band);
+        let [(_, out), (_, into)] = switched.faces[..] else { panic!("c crossfades with b alone: {switched:?}") };
+        assert!((out - b_opacity).abs() < 1e-3 && into < 1e-3, "b fades out from where it was and c fades in: {out} {into} after {b_opacity}");
+        for i in 0..=30u64 {
+            let frame = rig.frame(t1 + i * BAR_FRAME_NS, band);
+            assert!(frame.faces.len() <= 2, "+{}: no stale face stays: {frame:?}", i * BAR_FRAME_NS);
+        }
+        let settled = rig.frame(t1 + 400_000_000, band);
+        let last = a11y_bounds(&mut rig.host, "settings-bar").expect("settings bar").1;
+        assert!(matches!(settled.faces[..], [(r, 1.0)] if same_rect(r, last)), "only c's settings remain: {settled:?}");
+        assert_eq!(rig.snap.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|bar| bar.key.as_deref()), Some(format!("brush/{c}").as_str()));
     }
 
     #[test]

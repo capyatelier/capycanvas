@@ -3836,14 +3836,16 @@ fn review10c_cancelled_swipe_then_fill_shows_fill_immediately_and_pairs_width() 
         runs_66.iter().any(|t| t.contains("Tolerance")),
         "66ms after Fill tap must show Fill controls immediately, got {runs_66:?}"
     );
-    assert!(
-        !runs_66.iter().any(|t| t.contains("Texture strength")),
-        "66ms after Fill tap must not keep stale Brush text, got {runs_66:?}"
-    );
     let live_bar_hits = h.host.latest_layout().hits.iter().filter(|(_, hit)| {
         h.host.latest_layout().parts.with_panel(**hit, |panel, _| panel == Panel::ToolSettings) == Some(true)
     }).count();
     assert!(live_bar_hits > 0, "Fill settings bar must expose live hit targets immediately");
+    let close = layer_ui_kit::CAPY_METRICS.motion.popup().close.as_nanos() as u64;
+    let faded = (0..=close / (16 * MS)).map(|_| h.frame()).last().expect("frames after the crossfade");
+    assert!(
+        !text_runs(&faded).iter().any(|t| t.contains("Texture strength")),
+        "the Brush settings fade out like a menu closes and leave no stale text, got {:?}", text_runs(&faded)
+    );
 
     let mut comp = ctk::CompositorMotionState::default();
     let _ = comp.sync_from(&built_66.motion);

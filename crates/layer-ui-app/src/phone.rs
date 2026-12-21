@@ -536,8 +536,6 @@ pub(crate) struct PhoneHostState {
     slider_held_lane: Option<ContactLane>,
     reorder_held_lane: Option<ContactLane>,
     reorder_cancel_gen: u64,
-    active_settings_bar: Option<(Arc<UiSnapshot>, Rect, layer_ui::SettingsBarFit)>,
-    retiring_settings_bar: Option<(Arc<UiSnapshot>, Rect, layer_ui::SettingsBarFit)>,
     settings_bar_present_at_swipe: bool,
     name_bar_viewport: [f32; 2],
     pub(crate) menu_list_width: Cell<f32>,
@@ -567,8 +565,6 @@ impl PhoneHostState {
             slider_held_lane: None,
             reorder_held_lane: None,
             reorder_cancel_gen: 0,
-            active_settings_bar: None,
-            retiring_settings_bar: None,
             settings_bar_present_at_swipe: false,
             name_bar_viewport: [0.0; 2],
             menu_list_width: Cell::new(0.0),
@@ -585,30 +581,20 @@ impl PhoneHostState {
         }
     }
 
-    fn begin_pager(&mut self, active: usize, count: usize, phone: &PhoneLayout, start: SwipeClaimStart, reduced: bool) {
-        self.settings_bar_present_at_swipe = self.active_settings_bar.is_some();
+    fn begin_pager(&mut self, active: usize, count: usize, phone: &PhoneLayout, start: SwipeClaimStart, settings_bar_shown: bool, reduced: bool) {
+        self.settings_bar_present_at_swipe = settings_bar_shown;
         self.name_bar_viewport = phone.viewport;
         self.pager.begin(active, count, phone, start, reduced);
     }
 
-    pub(crate) fn sync_settings_bar_retention(
-        &mut self,
-        snap: Option<&Arc<UiSnapshot>>,
-        live: Option<(Rect, &layer_ui::SettingsBarFit)>,
-        live_bar_rect: Option<Rect>,
-        phone: Option<&PhoneLayout>,
-        reduced: bool,
-    ) {
+    pub(crate) fn sync_settings_bar_name_fade(&mut self, live_bar_rect: Option<Rect>, phone: Option<&PhoneLayout>, reduced: bool) -> bool {
         let Some(phone) = phone else {
-            self.active_settings_bar = None;
-            self.retiring_settings_bar = None;
             self.settings_bar_present_at_swipe = false;
-            return;
+            return false;
         };
         if self.name_bar_viewport != [0.0; 2] && self.name_bar_viewport != phone.viewport {
             self.name_bar_viewport = phone.viewport;
             self.pager.reset();
-            self.retiring_settings_bar = None;
             self.settings_bar_present_at_swipe = false;
         }
         if let Some(rect) = live_bar_rect.filter(|r| !r.is_empty())
@@ -617,34 +603,13 @@ impl PhoneHostState {
             self.pager.name_bar.borrow_mut().lock_rect(rect);
         }
         let raw_fade = (!reduced).then(|| self.pager.name_bar.borrow().settings_bar_fade()).flatten();
-        let fading_out = self.settings_bar_present_at_swipe && raw_fade.is_some_and(|f| f.to < f.from);
-        if let (Some(snap), Some((rect, fit))) = (snap, live) {
-            self.active_settings_bar = Some((snap.clone(), rect, fit.clone()));
-            self.retiring_settings_bar = None;
-        } else if fading_out {
-            if self.retiring_settings_bar.is_none() {
-                self.retiring_settings_bar = self.active_settings_bar.take();
-            }
-            if let (Some(next), Some((prev, _, _))) = (snap, self.retiring_settings_bar.as_ref())
-                && !settings_bar_still_current(prev, next)
-            {
-                self.retiring_settings_bar = None;
-                self.active_settings_bar = None;
-            }
-        } else {
-            self.active_settings_bar = None;
-            self.retiring_settings_bar = None;
-        }
+        self.settings_bar_present_at_swipe && raw_fade.is_some_and(|f| f.to < f.from)
     }
 
-    pub(crate) fn retiring_settings_bar(&self) -> Option<(&UiSnapshot, Rect, &layer_ui::SettingsBarFit)> {
-        self.retiring_settings_bar.as_ref().map(|(s, r, f)| (s.as_ref(), *r, f))
-    }
-
-    pub(crate) fn settings_bar_name_fade(&self, has_live: bool, reduced: bool) -> Option<NameBarFade> {
+    pub(crate) fn settings_bar_name_fade(&self, has_live: bool, held: bool, reduced: bool) -> Option<NameBarFade> {
         let fade = (!reduced).then(|| self.pager.name_bar.borrow().settings_bar_fade()).flatten()?;
         if fade.to < fade.from {
-            (self.settings_bar_present_at_swipe && (has_live || self.retiring_settings_bar.is_some())).then_some(fade)
+            (self.settings_bar_present_at_swipe && (has_live || held)).then_some(fade)
         } else {
             has_live.then_some(fade)
         }
@@ -660,7 +625,7 @@ impl PhoneHostState {
     }
 
     pub(crate) fn settings_bar_hidden_by_name_bar(&self, has_live: bool, now_ns: u64, reduced: bool) -> bool {
-        self.settings_bar_name_fade(has_live, reduced).is_none()
+        self.settings_bar_name_fade(has_live, false, reduced).is_none()
             && self.settings_bar_resting_opacity(now_ns, reduced) <= f32::EPSILON
     }
 
@@ -735,8 +700,6 @@ impl PhoneHostState {
             self.reorder_cancel_gen = self.reorder_cancel_gen.wrapping_add(1);
             self.tile_editing = false;
             self.pager.reset();
-            self.active_settings_bar = None;
-            self.retiring_settings_bar = None;
             self.settings_bar_present_at_swipe = false;
             self.menu_swipe.reset();
             let _ = self.sliders.cancel(now_ns, reduced);
@@ -792,7 +755,6 @@ impl PhoneHostState {
         let (name_opacity, pager_settled) = self.pager.step(switch_pending, now_ns, reduced);
         if !self.pager.name_bar.borrow().is_visible(now_ns, reduced) {
             self.settings_bar_present_at_swipe = false;
-            self.retiring_settings_bar = None;
         }
         let menu_settled = self.menu_swipe.step(now_ns);
         let visible = snap.zip(phone).is_some_and(|(s, p)| sliders_visible(s, p));
@@ -807,7 +769,8 @@ impl PhoneHostState {
     }
 }
 
-fn settings_bar_still_current(prev: &UiSnapshot, next: &UiSnapshot) -> bool {
+pub(crate) fn settings_bar_still_current(face: &crate::host::SettingsBarFace, next: &UiSnapshot) -> bool {
+    let crate::host::SettingsBarFace::Settings { snapshot: prev, .. } = face else { return false };
     let Some(prev_bar) = prev.bar_view(layer_ui::CanvasBarSlot::Settings) else { return false };
     let Some(next_ref) = next.phone_bar.as_deref().and_then(|p| p.settings_bar_reference.as_deref()) else { return false };
     next_ref.key == prev_bar.key
@@ -1043,8 +1006,8 @@ pub(crate) fn phone_pager_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHi
         if !pager_eligible(ctx.state(), &snap, &phone) { return false; }
         let Some(active) = snap.phone_workspace_index() else { return false };
         let (count, state) = (snap.phone_workspace_pages.len(), ctx.state_mut());
-        let reduced = state.motion.reduced_motion();
-        state.phone.begin_pager(active, count, &phone, start, reduced);
+        let (reduced, settings_bar_shown) = (state.motion.reduced_motion(), state.settings_bar_faces.is_shown());
+        state.phone.begin_pager(active, count, &phone, start, settings_bar_shown, reduced);
         state.phone.pager.drag(count, ev.pos, ev.device_ns, ev.now_ns, reduced);
         true
     })

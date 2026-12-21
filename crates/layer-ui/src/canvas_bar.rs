@@ -10,7 +10,8 @@ use layer_core::authored::SourceTarget;
 use layer_core::{Point, Rect};
 use serde::{Deserialize, Serialize};
 
-pub const BRUSH_LOADING_DELAY_NS: u64 = 150_000_000;
+pub const BRUSH_LOADING_SHOW_DELAY_NS: u64 = 400_000_000;
+pub const BRUSH_LOADING_MIN_SHOWN_NS: u64 = 500_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct BrushLoadingView {

@@ -151,7 +151,7 @@ fn paint_mounted_panel_with<'a>(
             output, panel_clip: body, inner_content_clip: None, viewport: f.viewport, usable_viewport: f.usable_viewport, scrollbars: f.scrollbars,
             file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(), copied: s.copied,
             document_stand_in_texture: f.document_stand_in_texture,
-            settings_bar_fit: slot.is_settings_bar().then(|| f.retiring_settings_bar.map(|(_, _, fit)| fit).or_else(|| f.settings_bar.map(|(_, fit)| fit))).flatten(),
+            settings_bar_fit: slot.is_settings_bar().then(|| f.settings_bar.map(|(_, fit)| fit)).flatten(),
             settings_bar_floating: slot.is_settings_bar() && f.resolved.is_some_and(|r| r.phone.is_none()),
             bar_editor_generation: bar_editor.map(|(generation, _)| generation),
             bar_editor_group: bar_editor.and_then(|(_, target)| match target {

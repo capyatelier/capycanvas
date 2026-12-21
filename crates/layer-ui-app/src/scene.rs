@@ -406,15 +406,15 @@ impl Component for CapyComponent {
             Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => {
                 let has_popover = ctx.frame().snapshot.is_some_and(|snap| ctx.state().panels.bar_editor_target(snap).is_some());
                 let has_live = ctx.frame().settings_bar.is_some() || ctx.frame().brush_loading_bar.is_some();
-                let retiring = ctx.frame().brush_loading_bar.is_none() && ctx.frame().retiring_settings_bar.is_some();
+                let held = ctx.state().settings_bar_faces.held();
                 let hidden_by_name = ctx.frame().resolved.and_then(|r| r.phone.as_ref()).is_some()
                     && !has_popover
-                    && !retiring
+                    && !held
                     && ctx.state().phone.settings_bar_hidden_by_name_bar(has_live, ctx.frame().now_ns, ctx.state().motion.reduced_motion());
-                let shown = (has_live || retiring || has_popover) && !ctx.frame().zen_hidden && !hidden_by_name && !editing_title_bar;
+                let shown = (has_live || held || has_popover) && !ctx.frame().zen_hidden && !hidden_by_name && !editing_title_bar;
                 if !shown {
                     ctk::Presence::Hidden
-                } else if (ctx.frame().phone_settings_bar_opacity <= f32::EPSILON || retiring) && !has_popover {
+                } else if (ctx.frame().phone_settings_bar_opacity <= f32::EPSILON || held) && !has_popover {
                     ctk::Presence::Inert
                 } else {
                     ctx.frame().canvas_chrome
@@ -490,25 +490,14 @@ impl Component for CapyComponent {
                     ctx.frame().canvas_chrome_moving || ctx.state().settings_bar_motion.is_moving(),
                     ctx.state().allocator.id_for(crate::property_nodes::PropertyTarget::Surface(a11y::SETTINGS_BAR_NODE_ID)),
                 ));
-                fn eff_snap<'a>(ctx: &'a CapyCtx<'_>) -> Option<&'a UiSnapshot> {
-                    if ctx.frame().brush_loading_bar.is_some() {
-                        ctx.frame().snapshot
-                    } else {
-                        ctx.frame().retiring_settings_bar.map(|(s, _, _)| s).or(ctx.frame().snapshot)
-                    }
+                fn eff_bar<'a>(ctx: &'a CapyCtx<'_>) -> (Option<&'a UiSnapshot>, Option<(Rect, &'a layer_ui::SettingsBarFit)>) {
+                    ctx.state().settings_bar_faces.held_settings()
+                        .map_or((ctx.frame().snapshot, ctx.frame().settings_bar), |(snap, rect, fit)| (Some(snap), Some((rect, fit))))
                 }
-                let _settings_bar_view = inputs.read(|ctx| eff_snap(ctx).and_then(|s| (*s.settings_bar).clone()));
+                let _settings_bar_view = inputs.read(|ctx| eff_bar(ctx).0.and_then(|s| (*s.settings_bar).clone()));
+                let _faces = inputs.read(|ctx| ctx.state().settings_bar_faces.revision());
                 let _bar_key = inputs.read(|ctx| {
-                    let retiring_bar = ctx.frame().brush_loading_bar.is_none()
-                        .then_some(ctx.frame().retiring_settings_bar)
-                        .flatten();
-                    let (snap, eff_bar) = if let Some((s, r, fit)) = retiring_bar {
-                        (Some(s), Some((r, fit)))
-                    } else if let Some((r, fit)) = ctx.frame().settings_bar {
-                        (ctx.frame().snapshot, Some((r, fit)))
-                    } else {
-                        (ctx.frame().snapshot, None)
-                    };
+                    let (snap, eff_bar) = eff_bar(ctx);
                     (
                         eff_bar.map(|(r, fit)| (r.to_array().map(f32::to_bits), fit.clone())),
                         ctx.frame().brush_loading_bar.map(|(r, p)| (r.to_array().map(f32::to_bits), p.map(f32::to_bits))),
@@ -1345,12 +1334,8 @@ pub(crate) fn build_scene_inner(
     });
     let brush_loading_bar = snapshot
         .as_deref()
-        .filter(|snap| {
-            state.brush_loading_notice == crate::host::BrushLoadingNotice::Visible
-                && !snap.launch.visible
-                && snap.gallery.screen == layer_ui::gallery::ScreenMode::Canvas
-        })
-        .and_then(|snap| snap.brush_loading.map(|loading| (snap, loading)))
+        .filter(|snap| !snap.launch.visible && snap.gallery.screen == layer_ui::gallery::ScreenMode::Canvas)
+        .zip(state.brush_loading_notice.shown())
         .zip(resolved_owned.as_deref())
         .map(|((snap, loading), resolved)| {
             let text = snap.settings.localization.text(layer_ui::MessageId::COMMON_LOADING_BRUSH);
@@ -1452,21 +1437,15 @@ pub(crate) fn build_scene_inner(
             Some(rect)
         });
     let live_settings_bar_rect = brush_loading_bar.map(|(r, _)| r).or_else(|| settings_bar.map(|(r, _)| r));
-    state.phone.sync_settings_bar_retention(
-        snapshot.as_ref(),
-        settings_bar,
-        live_settings_bar_rect,
-        resolved_owned.as_deref().and_then(|r| r.phone.as_ref()),
-        reduced,
-    );
-    let retiring_settings_bar = state.phone.retiring_settings_bar();
+    let settings_bar_fading_out = state.phone.sync_settings_bar_name_fade(live_settings_bar_rect, resolved_owned.as_deref().and_then(|r| r.phone.as_ref()), reduced);
+    let live_face = brush_loading_bar.map(|(rect, progress)| crate::host::SettingsBarFace::Loading { rect, progress })
+        .or_else(|| snapshot.clone().zip(settings_bar).map(|(snapshot, (rect, fit))| crate::host::SettingsBarFace::Settings { snapshot, rect, fit: fit.clone() }));
+    state.settings_bar_faces.sync(live_face, |face| settings_bar_fading_out && snapshot.as_deref().is_some_and(|next| crate::phone::settings_bar_still_current(face, next)), now_ns, reduced);
     let has_live_settings_bar = settings_bar.is_some() || brush_loading_bar.is_some();
-    let settings_bar_rect = brush_loading_bar.map(|(r, _)| r)
-        .or_else(|| retiring_settings_bar.map(|(_, r, _)| r))
-        .or_else(|| settings_bar.map(|(r, _)| r));
+    let settings_bar_rect = state.settings_bar_faces.bounds();
     let phone_name_bar_fade = resolved_owned.as_deref()
         .and_then(|r| r.phone.as_ref())
-        .and_then(|_| state.phone.settings_bar_name_fade(has_live_settings_bar, reduced));
+        .and_then(|_| state.phone.settings_bar_name_fade(has_live_settings_bar, state.settings_bar_faces.held(), reduced));
     let (phone_settings_bar_sheet_opacity, phone_settings_bar_fade_opacity) =
         if let Some(phone) = resolved_owned.as_deref().and_then(|r| r.phone.as_ref()) {
             let covered = settings_bar_rect.is_some_and(|rect| {
@@ -1526,7 +1505,6 @@ pub(crate) fn build_scene_inner(
         transition_backdrop, transition_backdrop_fill,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_backing,
         settings_bar,
-        retiring_settings_bar,
         phone_name_bar_reference_rect,
         brush_loading_bar,
         phone_sheet_progress,
@@ -1993,29 +1971,45 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
     let Some(snap) = f.snapshot else { return };
     let key = ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings);
     let mut output = PanelRenderOutput::default();
-    if let Some((rect, progress)) = f.brush_loading_bar && !rect.is_empty() {
-        out.set_base_rect(rect, false);
-        let label = snap.settings.localization.text(layer_ui::MessageId::COMMON_LOADING_BRUSH);
-        layer_ui_kit::components::header::paint_brush_loading_bar(out, &f.theme, rect, &label, progress);
-        out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
-            ctk::a11y::labeled_node(accesskit::Role::Status, "brush-loading-bar", label.as_ref(), Some(rect))
-        });
-    } else if let Some((bar_snap, rect)) = f.retiring_settings_bar.map(|(s, r, _)| (s, r))
-        .or_else(|| f.settings_bar.map(|(r, _)| (snap, r)))
-        && !rect.is_empty()
-    {
-        out.set_base_rect(rect, false);
-        layer_ui_kit::components::header::paint_canvas_bar_surface(out, &f.theme, rect);
-        let label = bar_snap.settings.localization.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
-        out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
-            ctk::a11y::labeled_node(accesskit::Role::Toolbar, "settings-bar", label.as_ref(), Some(rect))
-        });
-        crate::panel_ctx::paint_mounted_panel(
-            s, f, &f.theme, out, PanelSlot::SettingsBar, Panel::ToolSettings,
-            (rect, ctk_scene::Radii::ZERO), a11y::SETTINGS_BAR_NODE_ID, bar_snap, None, None, &mut output,
-        );
+    if let Some(bounds) = s.settings_bar_faces.bounds() {
+        out.set_base_rect(bounds, false);
     }
-    if f.retiring_settings_bar.is_none()
+    for (face, fade, retiring) in s.settings_bar_faces.faces() {
+        let rect = face.rect();
+        if rect.is_empty() { continue; }
+        let paint = |out: &mut crate::retained::CapyPaintCtx<'_>| match face {
+            crate::host::SettingsBarFace::Loading { progress, .. } => {
+                let label = snap.settings.localization.text(layer_ui::MessageId::COMMON_LOADING_BRUSH);
+                layer_ui_kit::components::header::paint_brush_loading_bar(out, &f.theme, rect, &label, *progress);
+                out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
+                    ctk::a11y::labeled_node(accesskit::Role::Status, "brush-loading-bar", label.as_ref(), Some(rect))
+                });
+            }
+            crate::host::SettingsBarFace::Settings { snapshot, fit, .. } => {
+                layer_ui_kit::components::header::paint_canvas_bar_surface(out, &f.theme, rect);
+                let label = snapshot.settings.localization.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
+                out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
+                    ctk::a11y::labeled_node(accesskit::Role::Toolbar, "settings-bar", label.as_ref(), Some(rect))
+                });
+                crate::panel_ctx::paint_mounted_panel(
+                    s, &BuildFrameCtx { settings_bar: Some((rect, fit)), ..*f }, &f.theme, out, PanelSlot::SettingsBar, Panel::ToolSettings,
+                    (rect, ctk_scene::Radii::ZERO), a11y::SETTINGS_BAR_NODE_ID, snapshot, None, None, &mut output,
+                );
+            }
+        };
+        if retiring && let Some(mount) = out.mount_id(&key) {
+            out.block_content(rect, LocalHit::probe(mount, 0));
+        }
+        let paint = |out: &mut crate::retained::CapyPaintCtx<'_>| out.with_interactive(!retiring, |out| out.with_accessibility(!retiring, paint));
+        match fade.map(|fade| fade.window_frame(rect, rect)) {
+            Some((opacity, translation, scale)) => {
+                let tx = out.alloc_transform(&s.allocator, crate::property_nodes::PropertyTarget::SettingsBarFace { retiring }, translation, scale);
+                out.with_transform(tx, |out| out.with_opacity(opacity, paint));
+            }
+            None => paint(out),
+        }
+    }
+    if !s.settings_bar_faces.held()
         && let Some((generation, target)) = s.panels.bar_editor_target(snap)
         && !(f.resolved.is_some_and(|r| r.phone.is_some()) && matches!(target, crate::panels::tool_settings::BarPopoverTarget::Settings(_)))
     {

@@ -279,12 +279,112 @@ fn copy_timer() -> u64 { ctk::hash_key("copy-confirmation") }
 fn spring_load_timer() -> u64 { ctk::hash_key("brush-library-spring-load") }
 fn brush_loading_timer() -> u64 { ctk::hash_key("brush-loading-bar") }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 pub(crate) enum BrushLoadingNotice {
     #[default]
     Idle,
-    Pending,
-    Visible,
+    Pending { since_ns: u64 },
+    Visible { since_ns: u64, loading: layer_ui::BrushLoadingView, settled: bool },
+}
+
+impl BrushLoadingNotice {
+    fn step(&mut self, loading: Option<layer_ui::BrushLoadingView>, due: bool, now_ns: u64) -> Option<u64> {
+        *self = match (*self, loading) {
+            (Self::Idle, Some(_)) => Self::Pending { since_ns: now_ns },
+            (Self::Pending { .. }, Some(loading)) if due => Self::Visible { since_ns: now_ns, loading, settled: false },
+            (Self::Visible { since_ns, settled, .. }, Some(loading)) => Self::Visible { since_ns, loading, settled: settled || due },
+            (Self::Visible { since_ns, loading, settled: false }, None) if !due => {
+                Self::Visible { since_ns, loading: layer_ui::BrushLoadingView { progress: loading.progress.map(|_| 1.0) }, settled: false }
+            }
+            (pending @ Self::Pending { .. }, Some(_)) => pending,
+            (_, None) => Self::Idle,
+        };
+        match *self {
+            Self::Pending { since_ns } => Some(since_ns.saturating_add(layer_ui::BRUSH_LOADING_SHOW_DELAY_NS)),
+            Self::Visible { since_ns, settled: false, .. } => Some(since_ns.saturating_add(layer_ui::BRUSH_LOADING_MIN_SHOWN_NS)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn shown(&self) -> Option<layer_ui::BrushLoadingView> {
+        match *self {
+            Self::Visible { loading, .. } => Some(loading),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) enum SettingsBarFace {
+    Settings { snapshot: Arc<UiSnapshot>, rect: Rect, fit: layer_ui::SettingsBarFit },
+    Loading { rect: Rect, progress: Option<f32> },
+}
+
+impl SettingsBarFace {
+    pub(crate) fn rect(&self) -> Rect {
+        match self { Self::Settings { rect, .. } | Self::Loading { rect, .. } => *rect }
+    }
+
+    fn source(&self) -> Option<Option<&str>> {
+        match self {
+            Self::Settings { snapshot, .. } => Some(snapshot.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|bar| bar.key.as_deref())),
+            Self::Loading { .. } => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SettingsBarFaces {
+    changes: u64,
+    shown: Option<SettingsBarFace>,
+    entering: Option<ctk::PopupFade>,
+    retiring: Option<(SettingsBarFace, Option<ctk::PopupFade>)>,
+}
+
+impl SettingsBarFaces {
+    pub(crate) fn sync(&mut self, live: Option<SettingsBarFace>, hold: impl FnOnce(&SettingsBarFace) -> bool, now_ns: u64, reduced: bool) {
+        let menu = layer_ui_kit::CAPY_METRICS.motion.popup();
+        let previous = std::mem::replace(&mut self.shown, live);
+        match (&self.shown, previous) {
+            (Some(next), Some(previous)) if next.source() != previous.source() => {
+                self.changes += 1;
+                self.retiring = ctk::PopupFade::exit(menu, reduced, self.entering).map(|fade| (previous, Some(fade)));
+                self.entering = ctk::PopupFade::enter(menu, reduced, now_ns);
+            }
+            (Some(_), _) => self.retiring = self.retiring.take().filter(|(_, fade)| fade.is_some()),
+            (None, previous) => {
+                let held = previous.or_else(|| self.retiring.take().filter(|(_, fade)| fade.is_none()).map(|(face, _)| face));
+                self.retiring = held.filter(|face| hold(face)).map(|face| (face, None));
+                self.entering = None;
+            }
+        }
+        if let Some((_, Some(fade))) = self.retiring.as_mut() && !fade.step(now_ns) { self.retiring = None; }
+        if let Some(fade) = self.entering.as_mut() && !fade.step(now_ns) { self.entering = None; }
+    }
+
+    pub(crate) fn faces(&self) -> impl Iterator<Item = (&SettingsBarFace, Option<ctk::PopupFade>, bool)> {
+        let retiring = self.retiring.as_ref().map(|(face, fade)| (face, *fade, true));
+        retiring.into_iter().chain(self.shown.as_ref().map(|face| (face, self.entering, false)))
+    }
+
+    pub(crate) fn bounds(&self) -> Option<Rect> {
+        self.faces().map(|(face, _, _)| face.rect()).filter(|rect| !rect.is_empty()).reduce(|a, b| a.union(b))
+    }
+
+    pub(crate) fn revision(&self) -> (u64, Option<u32>, Option<u32>) {
+        let opacity = |fade: Option<ctk::PopupFade>, face: &SettingsBarFace| fade.map(|fade| fade.window_frame(face.rect(), face.rect()).0.to_bits());
+        (self.changes, self.retiring.as_ref().and_then(|(face, fade)| opacity(*fade, face)), self.shown.as_ref().and_then(|face| opacity(self.entering, face)))
+    }
+
+    pub(crate) fn held_settings(&self) -> Option<(&UiSnapshot, Rect, &layer_ui::SettingsBarFit)> {
+        match &self.retiring {
+            Some((SettingsBarFace::Settings { snapshot, rect, fit }, None)) => Some((snapshot, *rect, fit)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_shown(&self) -> bool { self.shown.is_some() }
+    pub(crate) fn held(&self) -> bool { matches!(self.retiring, Some((_, None))) }
+    pub(crate) fn is_fading(&self) -> bool { self.entering.is_some() || matches!(self.retiring, Some((_, Some(_)))) }
 }
 pub(crate) fn sync_phone_timers(components: &mut Components<CapyComponent>, state: &HostState) {
     components.schedule(
@@ -332,6 +432,7 @@ pub(crate) struct HostState {
     pub(crate) settings_bar_motion: SettingsBarMotion,
     pub(crate) command_bar_settle: BarSettle,
     pub(crate) brush_loading_notice: BrushLoadingNotice,
+    pub(crate) settings_bar_faces: SettingsBarFaces,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
     pub(crate) strip_corner: Cell<layer_ui::ColorStripCorner>,
@@ -383,7 +484,7 @@ impl HostState {
         Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, row.bottom_paper, fraction), effect_owner: None })
     }
     pub(crate) fn has_layout_motion(&self) -> bool {
-        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling() || self.command_bar_settle.is_active() || self.phone.has_layout_motion()
+        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling() || self.settings_bar_faces.is_fading() || self.command_bar_settle.is_active() || self.phone.has_layout_motion()
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
         self.has_layout_motion() || self.popups.is_animating() || self.launch.animating()
@@ -422,6 +523,7 @@ impl HostState {
             settings_bar_motion: SettingsBarMotion::default(),
             command_bar_settle: BarSettle::default(),
             brush_loading_notice: BrushLoadingNotice::Idle,
+            settings_bar_faces: SettingsBarFaces::default(),
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
             strip_corner: Cell::default(),
@@ -568,6 +670,7 @@ impl HostState {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) snapshot: Option<&'a UiSnapshot>, pub(crate) effective_layout: Option<&'a DockLayout>,
     pub(crate) resolved: Option<&'a ResolvedLayout>,
@@ -603,7 +706,6 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) hero_effect: EffectId,
     pub(crate) hero_backing: Option<ctk_scene::Color>,
     pub(crate) settings_bar: Option<(Rect, &'a layer_ui::SettingsBarFit)>,
-    pub(crate) retiring_settings_bar: Option<(&'a UiSnapshot, Rect, &'a layer_ui::SettingsBarFit)>,
     pub(crate) phone_name_bar_reference_rect: Option<Rect>,
     pub(crate) brush_loading_bar: Option<(Rect, Option<f32>)>,
     pub(crate) phone_sheet_progress: f32,
@@ -2344,6 +2446,16 @@ impl WorkspaceHost {
         );
     }
 
+    fn sync_brush_loading_notice(&mut self, snap: &UiSnapshot, due: bool, now_ns: u64) -> bool {
+        let was_shown = self.state.brush_loading_notice.shown().is_some();
+        let loading = snap.brush_loading.filter(|_| !snap.launch.visible && snap.gallery.screen == layer_ui::gallery::ScreenMode::Canvas);
+        let next = self.state.brush_loading_notice.step(loading, due, now_ns);
+        self.components.schedule(brush_loading_timer(), next.map(|at| (at, ctk::Update::intent(AppIntent::BrushLoadingDue))));
+        let changed = was_shown != self.state.brush_loading_notice.shown().is_some();
+        self.state.pending_full_redraw |= changed;
+        changed
+    }
+
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> bool {
         ctk::style::text_measure::shared_resident_fonts().set_locale(next.settings.localization.language().tag());
         let notice_id = |snap: &UiSnapshot| snap.host.notice.as_ref().map(|notice| notice.id);
@@ -2356,30 +2468,7 @@ impl WorkspaceHost {
         for slot in layer_ui::CanvasBarSlot::ALL {
             self.schedule_bar_reveal(slot, &next, now_ns);
         }
-        let brush_loading_active = next.brush_loading.is_some()
-            && !next.launch.visible
-            && next.gallery.screen == layer_ui::gallery::ScreenMode::Canvas;
-        match (brush_loading_active, self.state.brush_loading_notice) {
-            (true, BrushLoadingNotice::Idle) => {
-                self.state.brush_loading_notice = BrushLoadingNotice::Pending;
-                self.components.schedule(
-                    brush_loading_timer(),
-                    Some((
-                        now_ns.saturating_add(layer_ui::BRUSH_LOADING_DELAY_NS),
-                        ctk::Update::intent(AppIntent::BrushLoadingRevealed),
-                    )),
-                );
-            }
-            (false, BrushLoadingNotice::Pending | BrushLoadingNotice::Visible) => {
-                let was_visible = self.state.brush_loading_notice == BrushLoadingNotice::Visible;
-                self.state.brush_loading_notice = BrushLoadingNotice::Idle;
-                self.components.schedule(brush_loading_timer(), None);
-                if was_visible {
-                    self.state.pending_full_redraw = true;
-                }
-            }
-            _ => {}
-        }
+        self.sync_brush_loading_notice(&next, false, now_ns);
         let workspace_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.layout.workspace_id != next.layout.workspace_id);
         let toolbar_context_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.brush.toolbar_context != next.brush.toolbar_context);
         let captured = self.components.captured_owner();
@@ -2786,16 +2875,8 @@ impl WorkspaceHost {
                         out.needs_rebuild = true;
                         out.a11y_changed = true;
                     }
-                    AppIntent::BrushLoadingRevealed => {
-                        if self.state.brush_loading_notice == BrushLoadingNotice::Pending
-                            && self.state.snapshot.as_deref().is_some_and(|s| {
-                                s.brush_loading.is_some()
-                                    && !s.launch.visible
-                                    && s.gallery.screen == layer_ui::gallery::ScreenMode::Canvas
-                            })
-                        {
-                            self.state.brush_loading_notice = BrushLoadingNotice::Visible;
-                            self.state.pending_full_redraw = true;
+                    AppIntent::BrushLoadingDue => {
+                        if let Some(snap) = self.state.snapshot.clone() && self.sync_brush_loading_notice(&snap, true, now_ns) {
                             out.needs_rebuild = true;
                             out.a11y_changed = true;
                         }
