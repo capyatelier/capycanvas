@@ -3154,7 +3154,7 @@ fn bead_apply(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
             let wet_n = (open & 8u) != 0u && textureLoad(state_in, at + vec2<i32>(0, -1), 0).x > WET;
             let p_cell = height_of(lword);
             let cap = capacity(p_cell);
-            if !(wet_e && wet_s && wet_w && wet_n) {
+            if br.aux_p.y <= 0.5 || !(wet_e && wet_s && wet_w && wet_n) {
                 let lim = cap + 0.7 * (0.4 + 1.2 * p_cell);
                 k = min(k, max(lim - st0.x, 0.0));
             }

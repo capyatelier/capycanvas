@@ -1731,6 +1731,45 @@ fn a_round_wash_fades_at_lift_without_a_second_patch_of_ink() {
 }
 
 #[test]
+fn a_held_lift_pools_within_the_pinned_film_on_dry_paper_and_floods_a_wash() {
+    let h = Harness::new(true);
+    let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::InkWash);
+    let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    let lift = |wash: f32| {
+        let mut layer = h.layer_in(&[[0, 0]], [256; 2]);
+        if wash > 0. { h.set_tile(&layer, [0, 0], |_| prewet(wash, 0.)); }
+        let mut pen = crate::tests::test_dab([128., 120.], brush.color_rgba_linear, brush.flow);
+        pen.radii = [brush.diameter / 2.; 2];
+        pen.hardness = brush.hardness;
+        pen.contact[0] = 0.72;
+        pen.previous_contact = [1. / 240., 0.72, std::f32::consts::FRAC_PI_2, 0.7];
+        let (mut record, init, tip) = wet::StrokeRecord::open(0, &pen, &style, CellPitch::Fine);
+        let dabs: Vec<_> = (0..30).map(|_| record.advance(&pen, &style).unwrap().0).collect();
+        h.run_with_uploads(|enc, uploads| {
+            layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+            layer.inject_stroke(enc, uploads, 0, &dabs, false, false).unwrap();
+        });
+        let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+        let density = |layer: &mut WetLayer| {
+            h.run_with_uploads(|enc, uploads| layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap());
+            float_pixels(&h.r, &out).iter().map(|p| -(1. - p[3]).ln()).fold(0., f32::max)
+        };
+        let held = density(&mut layer);
+        assert_eq!(record.dwell_factor(), 1.);
+        h.run_with_uploads(|enc, uploads| layer.apply_bead(enc, uploads, &record.last_patch.unwrap(), record.dwell_factor(), 0).unwrap());
+        let water = h.tile_rgba(&layer, 0, [0, 0]).iter().map(|cell| cell[0]).fold(0., f32::max);
+        (held, density(&mut layer), water)
+    };
+    let paper = 128. / 255.;
+    let pinned = 0.7 + 0.6 * (1. - paper) + 0.7 * (0.4 + 1.2 * paper);
+    let (held, lifted, water) = lift(0.);
+    assert!(water <= pinned + 0.01, "a bead on dry paper rose to {water}, past the pinned film {pinned}");
+    assert!(lifted > held && lifted < 1.5 * held, "lifting a held stroke turned its peak density {held} into {lifted}");
+    let (_, _, flooded) = lift(1.2);
+    assert!(flooded > pinned + 0.5, "a bead into a wash stays at {flooded}, so it cannot bloom");
+}
+
+#[test]
 fn a_six_pixel_diagonal_leaves_ink_between_cell_centres() {
     let h = Harness::new(true);
     for stride in [1, 12] {
