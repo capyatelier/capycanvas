@@ -593,7 +593,7 @@ fn moving_watercolor_crosses_identity_without_rebuilding_the_photo_source() {
                 document_to_surface: [0.125, 0., 0., 0.125, 64., 48.] },
             ..packet(scene, extent)
         };
-        crate::test_support::submit_published(&mut moving, frame(original.scene()));
+        crate::test_support::submit_settled(&mut moving, frame(original.scene()));
         let (texture, updates, level) = crate::scene::scale::tests::source_cache_info(&moving,target(&original),Some(2)).unwrap();
         if let Some((first_texture, previous_updates, first_level)) = &mut prepared {
             assert_eq!(&texture, first_texture, "crossing identity keeps the raw photo LOD allocation");
@@ -605,7 +605,7 @@ fn moving_watercolor_crosses_identity_without_rebuilding_the_photo_source() {
             assert!(updates >= 64, "the fixture must prepare a complete 64-page photo source");
             prepared = Some((texture, updates, level));
         }
-        crate::test_support::submit_published(&mut oracle, FramePacket { reset_layers: true, ..frame(expected.scene()) });
+        crate::test_support::submit_settled(&mut oracle, FramePacket { reset_layers: true, ..frame(expected.scene()) });
         let actual = crate::scene::scale::tests::display_pixels(&moving);
         let expected = crate::scene::scale::tests::display_pixels(&oracle);
         assert_eq!(actual.len(), expected.len());
@@ -639,7 +639,7 @@ fn accepted_photo_keeps_raw_lod_for_sparse_watercolor_and_transform_reopen() {
         frame.view.width_px = 640;
         frame.view.height_px = 480;
         frame.view.document_to_surface = [0.125, 0., 0., 0.125, 64., 48.];
-        crate::test_support::submit_published(r, frame);
+        crate::test_support::submit_settled(r, frame);
     };
     let parity = |r: &WgpuRasterizer, layer: &Document, moving: bool| {
         let mut fresh = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
