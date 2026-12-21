@@ -2499,6 +2499,66 @@ mod gpu_tests {
             assert_eq!(after[index + 3], 255, "{mode:?}: opaque paper remains visible");
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn brush_source_deltas_publish_only_changed_tips_and_share_outlines() {
+        use layer_render::{BrushSourceDelta, CanvasRenderer, HostImage, PixelFormat};
+
+        let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut renderer = crate::test_support::staged_renderer(&reference, Default::default());
+        assert!(renderer.take_brush_sources_baseline().is_empty());
+        assert!(renderer.take_brush_source_deltas().is_empty());
+
+        let mut pixels = vec![0u8; 16 * 16];
+        for y in 4..12 {
+            for x in 4..12 {
+                pixels[y * 16 + x] = 255;
+            }
+        }
+        let image = HostImage {
+            width: 16,
+            height: 16,
+            stride: 16,
+            format: PixelFormat::R8Unorm,
+            bytes: &pixels,
+        };
+        let tip_a = AssetId::from("tip://00000000000000000000000000000001");
+        let tip_b = AssetId::from("tip://00000000000000000000000000000002");
+        let paper_tex = AssetId::from("paper://00000000000000000000000000000003");
+
+        renderer.prepare_asset(&tip_a, image).unwrap();
+        let deltas_a = renderer.take_brush_source_deltas();
+        assert_eq!(deltas_a.len(), 1);
+        let BrushSourceDelta::Upsert(id_a, source_a) = &deltas_a[0] else {
+            panic!("expected upsert for tip_a");
+        };
+        assert_eq!(id_a, &tip_a);
+        assert!(!source_a.outline.is_empty());
+        assert!(renderer.take_brush_source_deltas().is_empty());
+
+        renderer.prepare_asset(&paper_tex, image).unwrap();
+        assert!(renderer.take_brush_source_deltas().is_empty());
+        let paper_mask = renderer.masks.iter().find(|m| m.id == paper_tex).unwrap();
+        assert!(paper_mask.outline.get().is_none());
+
+        renderer.prepare_asset(&tip_b, image).unwrap();
+        let deltas_b = renderer.take_brush_source_deltas();
+        assert_eq!(deltas_b.len(), 1);
+        assert!(matches!(&deltas_b[0], BrushSourceDelta::Upsert(id, _) if id == &tip_b));
+        assert!(renderer.take_brush_source_deltas().is_empty());
+
+        let baseline = renderer.brush_sources();
+        assert_eq!(baseline.len(), 2);
+        assert!(Arc::ptr_eq(&baseline[&tip_a].outline, &source_a.outline));
+        assert!(!baseline.contains_key(&paper_tex));
+
+        renderer.release_asset(&tip_a);
+        let removed = renderer.take_brush_source_deltas();
+        assert_eq!(removed.len(), 1);
+        assert!(matches!(&removed[0], BrushSourceDelta::Remove(id) if id == &tip_a));
+        assert!(renderer.take_brush_source_deltas().is_empty());
+    }
 }
 
 #[cfg(test)]

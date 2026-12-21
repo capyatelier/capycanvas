@@ -985,10 +985,37 @@ struct MaskAsset {
     rim_max: f32,
     coverage: f32,
     bounds: stamp::qualify::TipBounds,
-    outline: std::sync::OnceLock<layer_render::TipOutline>,
+    outline: std::sync::OnceLock<std::sync::Arc<layer_render::TipOutline>>,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
     array_view: wgpu::TextureView,
+}
+
+impl MaskAsset {
+    fn outline(&self) -> &std::sync::Arc<layer_render::TipOutline> {
+        self.outline.get_or_init(|| {
+            let [width, height, stride] = self.extent;
+            std::sync::Arc::new(layer_render::mask_outline(width, height, stride, &self.source))
+        })
+    }
+
+    fn brush_source(&self) -> layer_render::BrushSource {
+        layer_render::BrushSource {
+            image: layer_core::ProjectAsset {
+                extent: [self.extent[0], self.extent[1]],
+                format: PixelFormat::R8Unorm,
+                bytes: self.source.clone(),
+            },
+            outline: std::sync::Arc::clone(self.outline()),
+        }
+    }
+}
+
+fn publishes_brush_outline(id: &AssetId) -> bool {
+    id.0.as_ref() != WHITE_MASK_ASSET
+        && id.0.as_ref() != bristle_table::HAIRS_ASSET
+        && id.0.as_ref() != bristle_table::FIELD_ASSET
+        && layer_core::paper::paper_id_from_asset(&id.0).is_none()
 }
 
 struct TipArrayAsset {
@@ -1215,6 +1242,7 @@ pub struct WgpuRasterizer {
     preview_contribution: bool,
     preview_level: u32,
     masks: Vec<MaskAsset>,
+    brush_source_changes: Vec<(AssetId, bool)>,
     tip_arrays: Vec<TipArrayAsset>,
     next_mask_identity: u64,
     papers: paper::Papers,
@@ -1667,6 +1695,7 @@ impl WgpuRasterizer {
             preview_contribution: false,
             preview_level: 0,
             masks: Vec::with_capacity(8),
+            brush_source_changes: Vec::new(),
             tip_arrays: Vec::new(),
             next_mask_identity: 1,
             papers,
@@ -1999,8 +2028,20 @@ impl WgpuRasterizer {
         } else {
             self.masks.push(asset);
         }
+        self.record_brush_source_change(id, true);
         self.tip_arrays.retain(|entry| !entry.key.iter().any(|(entry_id, _)| entry_id == id));
         self.texture_sets.clear();
+    }
+
+    fn record_brush_source_change(&mut self, id: &AssetId, present: bool) {
+        if !publishes_brush_outline(id) {
+            return;
+        }
+        if let Some((_, state)) = self.brush_source_changes.iter_mut().find(|(existing, _)| existing == id) {
+            *state = present;
+        } else {
+            self.brush_source_changes.push((id.clone(), present));
+        }
     }
 
     fn resolve_tip_array(
@@ -3323,19 +3364,36 @@ impl WgpuRasterizer {
 }
 
 impl WgpuRasterizer {
-    /// Source assets and cursor geometry for a host with a separate render thread.
-    /// This shares immutable bytes and never downloads canvas pixels.
     pub fn brush_sources(&self) -> std::collections::HashMap<AssetId, layer_render::BrushSource> {
         self.masks
             .iter()
-            .map(|mask| (mask.id.clone(), layer_render::BrushSource {
-                image: layer_core::ProjectAsset {
-                    extent: [mask.extent[0], mask.extent[1]],
-                    format: PixelFormat::R8Unorm,
-                    bytes: mask.source.clone(),
-                },
-                outline: self.tip_outline(&mask.id).unwrap().clone(),
-            }))
+            .filter(|mask| publishes_brush_outline(&mask.id))
+            .map(|mask| (mask.id.clone(), mask.brush_source()))
+            .collect()
+    }
+
+    pub fn take_brush_sources_baseline(&mut self) -> std::collections::HashMap<AssetId, layer_render::BrushSource> {
+        self.brush_source_changes.clear();
+        self.brush_sources()
+    }
+
+    pub fn take_brush_source_deltas(&mut self) -> Vec<layer_render::BrushSourceDelta> {
+        if self.brush_source_changes.is_empty() {
+            return Vec::new();
+        }
+        let changes = std::mem::take(&mut self.brush_source_changes);
+        changes
+            .into_iter()
+            .filter_map(|(id, present)| {
+                if present {
+                    self.masks
+                        .iter()
+                        .find(|mask| mask.id == id)
+                        .map(|mask| layer_render::BrushSourceDelta::Upsert(id, mask.brush_source()))
+                } else {
+                    Some(layer_render::BrushSourceDelta::Remove(id))
+                }
+            })
             .collect()
     }
 }
@@ -4369,11 +4427,7 @@ impl CanvasRenderer for WgpuRasterizer {
         self.cancel_filter_preview_request();
     }
     fn tip_outline(&self, asset: &AssetId) -> Option<&layer_render::TipOutline> {
-        let mask = self.mask(asset).ok()?;
-        Some(mask.outline.get_or_init(|| {
-            let [width, height, stride] = mask.extent;
-            layer_render::mask_outline(width, height, stride, &mask.source)
-        }))
+        Some(self.mask(asset).ok()?.outline().as_ref())
     }
     type Error = GpuRasterError;
 
@@ -4402,7 +4456,11 @@ impl CanvasRenderer for WgpuRasterizer {
     }
 
     fn release_asset(&mut self, asset: &AssetId) {
+        let before = self.masks.len();
         self.masks.retain(|stored| stored.id != *asset);
+        if self.masks.len() != before {
+            self.record_brush_source_change(asset, false);
+        }
         self.tip_arrays.retain(|entry| !entry.key.iter().any(|(id, _)| id == asset));
         self.texture_sets.clear();
         self.clear_preview_stamps();

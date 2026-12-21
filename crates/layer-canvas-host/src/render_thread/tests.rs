@@ -5224,3 +5224,94 @@ fn cold_gallery_frame_with_elevated_masks_waits_for_blur_pipelines_before_presen
     assert_eq!(worker.shown_chrome, 1, "gallery frame advances shown_chrome once blur pipelines are ready");
     assert!(presented_rx.try_recv().is_ok(), "gallery frame presents once blur pipelines are ready");
 }
+
+#[test]
+fn startup_progress_updates_send_no_brush_catalogue_and_publish_deltas_on_change() {
+    let mut s = BrowserScene::new();
+    s.serial(true);
+    let mut w = s.spawn(None, None);
+    w.drive_until("init", |worker| worker.ready().unwrap());
+
+    let mut pixels = vec![0u8; 16 * 16];
+    for y in 4..12 {
+        for x in 4..12 {
+            pixels[y * 16 + x] = 255;
+        }
+    }
+    let tip_a = AssetId::from("tip://000000000000000000000000000000aa");
+    w.worker.prepare_asset(&tip_a, HostImage {
+        width: 16,
+        height: 16,
+        stride: 16,
+        format: layer_render::PixelFormat::R8Unorm,
+        bytes: &pixels,
+    }).unwrap();
+    let mut saw_tip_delta = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !saw_tip_delta {
+        assert!(std::time::Instant::now() < deadline, "custom tip delta timed out");
+        let _ = w.body.render();
+        while let Ok(reply) = w.worker.replies.try_recv() {
+            if let Reply::BrushSources(deltas) = reply {
+                for delta in deltas {
+                    match delta {
+                        BrushSourceDelta::Upsert(id, source) => {
+                            if id == tip_a {
+                                saw_tip_delta = true;
+                            }
+                            w.worker.brush_sources.insert(id, source);
+                        }
+                        BrushSourceDelta::Remove(id) => {
+                            w.worker.brush_sources.remove(&id);
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let outline_a = Arc::clone(&w.worker.brush_sources[&tip_a].outline);
+    assert!(!outline_a.is_empty());
+
+    let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
+    w.worker.prepare_startup(s.document.clone(), brush, false).unwrap();
+    w.worker.finish_startup_catalog().unwrap();
+    let mut startup_replies = 0usize;
+    let mut reemitted_tip_a = 0usize;
+    let mut brush_ready = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !brush_ready {
+        assert!(std::time::Instant::now() < deadline, "startup timed out");
+        let _ = w.body.render();
+        while let Ok(reply) = w.worker.replies.try_recv() {
+            match reply {
+                Reply::Startup(generation, progress) if generation == w.worker.startup_generation => {
+                    startup_replies += 1;
+                    w.worker.startup = progress;
+                    brush_ready = progress.brush_ready;
+                }
+                Reply::BrushSources(deltas) => {
+                    for delta in deltas {
+                        match delta {
+                            BrushSourceDelta::Upsert(id, source) => {
+                                if id == tip_a {
+                                    reemitted_tip_a += 1;
+                                }
+                                w.worker.brush_sources.insert(id, source);
+                            }
+                            BrushSourceDelta::Remove(id) => {
+                                w.worker.brush_sources.remove(&id);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(startup_replies > 0);
+    assert_eq!(reemitted_tip_a, 0);
+    assert!(Arc::ptr_eq(&w.worker.brush_sources[&tip_a].outline, &outline_a));
+    w.stop();
+}

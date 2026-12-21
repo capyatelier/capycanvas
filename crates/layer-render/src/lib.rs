@@ -106,7 +106,13 @@ pub enum SnapshotResult {
 #[derive(Clone, Debug)]
 pub struct BrushSource {
     pub image: layer_core::ProjectAsset,
-    pub outline: TipOutline,
+    pub outline: std::sync::Arc<TipOutline>,
+}
+
+#[derive(Clone, Debug)]
+pub enum BrushSourceDelta {
+    Upsert(AssetId, BrushSource),
+    Remove(AssetId),
 }
 
 /// Display-only overlay primitive in logical viewport pixels.

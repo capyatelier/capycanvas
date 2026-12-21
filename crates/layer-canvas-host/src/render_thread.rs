@@ -9,7 +9,7 @@ use crate::{
 };
 use layer_core::{AssetId, authored::{SceneSnapshot, OccurrenceHandle, SourceTarget, EvaluationContext, ArtworkCapture}};
 use layer_render::{
-    BackendError, BrushSource, CanvasRenderer, CursorSegment, Dab, DabBatch, FrameDemand, FramePacket, HostImage,
+    BackendError, BrushSource, BrushSourceDelta, CanvasRenderer, CursorSegment, Dab, DabBatch, FrameDemand, FramePacket, HostImage,
     ReadbackImage, TipOutline, ViewState,
 };
 use layer_render_wgpu::{Demand, DemandState, Head, Input, Outlook, Stamp, TargetRetention, ViewportPresenter, WgpuRasterizer, WorkerFacts};
@@ -1269,12 +1269,9 @@ impl FrameReport {
 enum Reply {
     LaunchPresented(LaunchRequest),
     ColorAdopted(u64, HashMap<AssetId, BrushSource>, layer_render_wgpu::snapshot::SnapshotGpu, Option<layer_render_wgpu::ShaderActivity>),
-    Initialized(crate::display_color::ViewColor, layer_render_wgpu::snapshot::SnapshotGpu, Option<layer_render_wgpu::ShaderActivity>),
-    Startup(
-        u64,
-        layer_render_wgpu::StartupProgress,
-        HashMap<AssetId, BrushSource>,
-    ),
+    Initialized(crate::display_color::ViewColor, HashMap<AssetId, BrushSource>, layer_render_wgpu::snapshot::SnapshotGpu, Option<layer_render_wgpu::ShaderActivity>),
+    Startup(u64, layer_render_wgpu::StartupProgress),
+    BrushSources(Vec<BrushSourceDelta>),
     Region(u64, Result<layer_render::RegionOutput, String>),
     SelectionPaintAck(u64, Result<bool, String>),
     SelectionPaint(u64, Result<layer_render::SelectionPaintResult, String>),
@@ -1908,16 +1905,28 @@ impl RenderWorker {
             match reply {
                 Reply::ColorAdopted(..) => (),
                 Reply::LaunchPresented(frame) => self.launch_presented.push(frame),
-                Reply::Initialized(color, gpu, activity) => {
+                Reply::Initialized(color, brush_sources, gpu, activity) => {
                     self.shader_activity = activity;
                     self.initialized = true;
                     self.view_color = color;
+                    self.brush_sources = brush_sources;
                     self.snapshot_gpu = Some(gpu);
                 },
-                Reply::Startup(generation, progress, brush_sources) => {
+                Reply::Startup(generation, progress) => {
                     if generation == self.startup_generation {
                         self.startup = progress;
-                        self.brush_sources = brush_sources;
+                    }
+                }
+                Reply::BrushSources(deltas) => {
+                    for delta in deltas {
+                        match delta {
+                            BrushSourceDelta::Upsert(id, source) => {
+                                self.brush_sources.insert(id, source);
+                            }
+                            BrushSourceDelta::Remove(id) => {
+                                self.brush_sources.remove(&id);
+                            }
+                        }
                     }
                 }
                 Reply::SelectionPaintAck(generation, result) => {
@@ -2476,7 +2485,7 @@ impl CanvasRenderer for RenderWorker {
     }
     type Error = BackendError;
     fn tip_outline(&self, asset: &AssetId) -> Option<&TipOutline> {
-        self.brush_sources.get(asset).map(|source| &source.outline)
+        self.brush_sources.get(asset).map(|source| source.outline.as_ref())
     }
     fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> {
         Ok(())
@@ -2492,7 +2501,7 @@ impl CanvasRenderer for RenderWorker {
         let [width, height] = source.extent;
         self.brush_sources.insert(
             asset.clone(),
-            BrushSource { image: source.clone(), outline: layer_render::mask_outline(width, height, width, &source.bytes) },
+            BrushSource { image: source.clone(), outline: Arc::new(layer_render::mask_outline(width, height, width, &source.bytes)) },
         );
         self.send(Command::Asset(asset.clone(), source))
     }
@@ -2680,7 +2689,7 @@ impl DetachedWorker {
         self.report.settling.store(settling, Ordering::Release);
     }
     pub fn report_startup(&self, progress: layer_render_wgpu::StartupProgress) {
-        let _ = self.replies.send(Reply::Startup(self.startup_generation, progress, HashMap::new()));
+        let _ = self.replies.send(Reply::Startup(self.startup_generation, progress));
     }
     pub fn fail(&self, error: &str) {
         let _ = self.replies.send(Reply::Error(error.into()));
@@ -2850,6 +2859,13 @@ struct Worker {
     rendered_live_preview: Option<layer_core::StrokeId>,
 }
 impl Worker {
+    fn flush_brush_source_deltas(&mut self, reply: &Replies) -> Result<(), String> {
+        let deltas = self.renderer.take_brush_source_deltas();
+        if !deltas.is_empty() {
+            reply.send(Reply::BrushSources(deltas)).map_err(error)?;
+        }
+        Ok(())
+    }
     async fn run(
         mut self,
         (receiver, chrome_requests, reply): (
@@ -2864,7 +2880,12 @@ impl Worker {
         #[cfg(any(test, feature = "test-support"))] worker_stats: Arc<std::sync::Mutex<crate::timing::Stats>>,
     ) -> Result<(), String> {
         let reply = &Replies { sender: reply.clone(), wake: self.wake.clone(), status: self.presented_chrome.clone() };
-        if reply.send(Reply::Initialized(self.view_color, self.renderer.snapshot_gpu(), self.renderer.shader_activity())).is_err() {
+        if reply.send(Reply::Initialized(
+            self.view_color,
+            self.renderer.take_brush_sources_baseline(),
+            self.renderer.snapshot_gpu(),
+            self.renderer.shader_activity(),
+        )).is_err() {
             return Ok(());
         }
         self.report_display(reply)?;
@@ -2952,6 +2973,7 @@ impl Worker {
                 report_startup = Some(*generation);
             }
             let mut progress = self.renderer.poll_startup().map_err(error)?;
+            self.flush_brush_source_deltas(reply)?;
             let presenter_ready = self.presenter.prepare_chrome(&self.renderer);
             if self.presenter.glass_ready() && !report.glass_ready.swap(true, Ordering::AcqRel) {
                 wake_canvas(&self.wake, &self.presented_chrome);
@@ -2963,11 +2985,7 @@ impl Worker {
                 if progress != startup_progress {
                     startup_progress = progress;
                     reply
-                        .send(Reply::Startup(
-                            generation,
-                            progress,
-                            self.renderer.brush_sources(),
-                        ))
+                        .send(Reply::Startup(generation, progress))
                         .map_err(error)?;
                 }
                 if progress.complete {
@@ -2994,6 +3012,7 @@ impl Worker {
             }
             let admitted = admit_frame(None, &mut pending_frames,
                 |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "test-support"))] &mut timing))?;
+            self.flush_brush_source_deltas(reply)?;
             if admitted != 0 {
                 last_canvas_frame = self.runtime.now_ns();
                 document_drawn = true;
@@ -3259,7 +3278,7 @@ impl Worker {
                     startup_progress = layer_render_wgpu::StartupProgress::COMPLETE;
                     document_drawn = true;
                     self.report_frame(report);
-                    reply.send(Reply::ColorAdopted(id, self.renderer.brush_sources(), self.renderer.snapshot_gpu(), self.renderer.shader_activity())).map_err(error)?;
+                    reply.send(Reply::ColorAdopted(id, self.renderer.take_brush_sources_baseline(), self.renderer.snapshot_gpu(), self.renderer.shader_activity())).map_err(error)?;
                 }
                 Command::DiscardColor(id, reply) => {
                     self.discard_color(id);
@@ -3397,6 +3416,7 @@ impl Worker {
                     self.chrome_requests.considered(frame.input_order);
                     let admitted = admit_frame(Some(frame), &mut pending_frames,
                         |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "test-support"))] &mut timing))?;
+                    self.flush_brush_source_deltas(reply)?;
                     if admitted != 0 {
                         last_canvas_frame = self.runtime.now_ns();
                         document_drawn = true;
@@ -3416,8 +3436,12 @@ impl Worker {
                             HostImage { width, height, stride: width, format: asset.format, bytes: &asset.bytes },
                         )
                         .map_err(error)?;
+                    self.flush_brush_source_deltas(reply)?;
                 }
-                Command::Release(id) => self.renderer.release_asset(&id),
+                Command::Release(id) => {
+                    self.renderer.release_asset(&id);
+                    self.flush_brush_source_deltas(reply)?;
+                }
                 Command::Capture(color, reply) => self.captures.push_back(PendingCapture { color, reply, presenter: None }),
                 Command::CanvasTransition(alpha) => {
                     self.renderer.set_canvas_transition(alpha);
