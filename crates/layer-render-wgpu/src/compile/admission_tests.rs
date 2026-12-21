@@ -399,26 +399,25 @@ fn web_compile_pacer_starts_at_most_one_per_frame_with_required_priority() {
     let first = first.expect("first required compile starts on presented frame 1");
     assert_eq!(first.recipe, 0);
     assert!(first.required);
-    assert_eq!(wake, CompileFrameWake::NextFrame);
+    assert_eq!(wake, CompileFrameWake::Idle);
 
     let (duplicate, duplicate_wake) = scheduler.step_frame(1, start, now_ns, false);
     assert_eq!(duplicate, None);
-    assert_eq!(duplicate_wake, CompileFrameWake::NextFrame);
+    assert_eq!(duplicate_wake, CompileFrameWake::Idle);
 
     let mut started = vec![first];
     for frame in 2..=6u64 {
         now_ns += period_ns;
         let now = start + Duration::from_nanos(period_ns * (frame - 1));
+        let wakes_before = wakes.load(Ordering::Acquire);
         scheduler.note_present(now);
+        assert!(wakes.load(Ordering::Acquire) > wakes_before);
         let (job, next) = scheduler.step_frame(frame, now, now_ns, false);
         let job = job.expect("one required compile starts per presented frame");
         assert!(job.required);
         assert_eq!(job.recipe, (frame - 1) as usize);
         started.push(job);
-        assert_eq!(
-            next,
-            if frame < 6 { CompileFrameWake::NextFrame } else { CompileFrameWake::Idle }
-        );
+        assert_eq!(next, CompileFrameWake::Idle);
     }
 
     for job in started {
@@ -461,19 +460,24 @@ fn web_compile_pacer_does_not_admit_on_unpresented_submit_turn_and_waits_for_pos
 
     scheduler.note_present(start);
     let (first, wake) = scheduler.step_frame(11, start, 11 * period_ns, false);
-    assert_eq!(first.map(|j| j.recipe), Some(1));
-    assert_eq!(wake, CompileFrameWake::NextFrame);
+    let first = first.expect("first compile admits after post-request present");
+    assert_eq!(first.recipe, 1);
+    assert_eq!(wake, CompileFrameWake::Idle);
 
     let (same_present, _) = scheduler.step_frame(11, start, 11 * period_ns, false);
     assert_eq!(same_present, None);
+
+    assert!(scheduler.finish(first, start).is_empty());
 
     let (first_quiet, wake) = scheduler.step_frame(12, start, 12 * period_ns, false);
     assert_eq!(first_quiet, None, "first unpresented turn after a compile admits nothing");
     assert_eq!(wake, CompileFrameWake::NextFrame);
 
     let (second_quiet, wake) = scheduler.step_frame(13, start, 13 * period_ns, false);
-    assert_eq!(second_quiet.map(|j| j.recipe), Some(2), "two quiet turns admit one compile so idle queues never stall");
-    assert_eq!(wake, CompileFrameWake::NextFrame);
+    let second_quiet = second_quiet.expect("two quiet turns admit one compile so idle queues never stall");
+    assert_eq!(second_quiet.recipe, 2);
+    assert_eq!(wake, CompileFrameWake::Idle);
+    assert!(scheduler.finish(second_quiet, start).is_empty());
 
     let (blocked, wake) = scheduler.step_frame(14, start, 14 * period_ns, true);
     assert_eq!(blocked, None);
@@ -484,12 +488,10 @@ fn web_compile_pacer_does_not_admit_on_unpresented_submit_turn_and_waits_for_pos
 
     scheduler.note_present(start);
     let (third, wake) = scheduler.step_frame(16, start, 16 * period_ns, false);
-    assert_eq!(third.map(|j| j.recipe), Some(3));
+    let third = third.expect("present admits third compile");
+    assert_eq!(third.recipe, 3);
     assert_eq!(wake, CompileFrameWake::Idle);
-
-    for job in [first.unwrap(), second_quiet.unwrap(), third.unwrap()] {
-        assert!(scheduler.finish(job, start).is_empty());
-    }
+    assert!(scheduler.finish(third, start).is_empty());
 
     scheduler.note_present(start);
     scheduler.declare_required(50, start);
@@ -521,10 +523,7 @@ fn web_compile_pacer_blocking_compile_delays_next_start_and_non_blocking_ramps_t
         let (job, wake) = blocking.step_frame(serial, now, serial * 16_666_667, false);
         let job = job.expect("blocking compile starts on presented frame");
         started_frames.push((serial, job.recipe));
-        assert_eq!(
-            wake,
-            if serial < 4 { CompileFrameWake::NextFrame } else { CompileFrameWake::Idle }
-        );
+        assert_eq!(wake, CompileFrameWake::Idle);
         assert_eq!(blocking.in_flight(), 1);
         let wakes_before = wakes.load(Ordering::Acquire);
         assert!(blocking.finish(job, now).is_empty());
@@ -547,18 +546,13 @@ fn web_compile_pacer_blocking_compile_delays_next_start_and_non_blocking_ramps_t
     }
     let mut in_flight_jobs = Vec::new();
     for serial in 1..=(web_pacer::WebCompileScheduler::IN_FLIGHT as u64) {
+        let wakes_before = chrome_wakes.load(Ordering::Acquire);
         non_blocking.note_present(now);
+        assert!(chrome_wakes.load(Ordering::Acquire) > wakes_before);
         let (job, wake) = non_blocking.step_frame(serial, now, serial * 16_666_667, false);
         in_flight_jobs.push(job.expect("non-blocking compiles ramp one per presented frame up to IN_FLIGHT"));
         assert_eq!(non_blocking.in_flight(), serial as usize);
-        assert_eq!(
-            wake,
-            if (serial as usize) < web_pacer::WebCompileScheduler::IN_FLIGHT {
-                CompileFrameWake::NextFrame
-            } else {
-                CompileFrameWake::Idle
-            }
-        );
+        assert_eq!(wake, CompileFrameWake::Idle);
     }
     non_blocking.note_present(now);
     assert_eq!(
@@ -571,8 +565,8 @@ fn web_compile_pacer_blocking_compile_delays_next_start_and_non_blocking_ramps_t
         let wakes_before = chrome_wakes.load(Ordering::Acquire);
         let finished = in_flight_jobs.remove(0);
         assert!(non_blocking.finish(finished, now).is_empty());
-        assert!(chrome_wakes.load(Ordering::Acquire) > wakes_before);
         non_blocking.note_present(now);
+        assert!(chrome_wakes.load(Ordering::Acquire) > wakes_before);
         let (next_job, _) = non_blocking.step_frame(serial, now, serial * 16_666_667, false);
         in_flight_jobs.push(next_job.expect("freed slot admits one job on next presented frame"));
         assert_eq!(non_blocking.in_flight(), web_pacer::WebCompileScheduler::IN_FLIGHT);
@@ -598,22 +592,20 @@ fn web_compile_pacer_idle_requests_frame_hidden_admits_unpaced_and_launch_comple
         scheduler.declare_required(recipe, now);
     }
     assert!(wakes.load(Ordering::Acquire) > 0);
-    let mut launch_jobs = Vec::new();
+    let mut completed_launch = 0usize;
     let mut serial = 1u64;
-    while launch_jobs.len() < 5 {
+    while completed_launch < 5 {
         let (job, wake) = scheduler.step_frame(serial, now, serial * 16_666_667, false);
+        assert!(scheduler.in_flight() <= 1, "launch quiet turns must keep at most one compile in flight");
         if let Some(job) = job {
-            launch_jobs.push(job);
+            assert_eq!(wake, CompileFrameWake::Idle);
+            assert!(scheduler.finish(job, now).is_empty());
+            completed_launch += 1;
+        } else {
+            assert_eq!(wake, CompileFrameWake::NextFrame);
         }
-        assert_eq!(
-            wake,
-            if launch_jobs.len() < 5 { CompileFrameWake::NextFrame } else { CompileFrameWake::Idle }
-        );
         serial += 1;
         assert!(serial <= 12, "launch must complete via quiet turns before first surface present");
-    }
-    for job in launch_jobs {
-        assert!(scheduler.finish(job, now).is_empty());
     }
     assert_eq!(scheduler.pending_required(), 0);
 
@@ -633,11 +625,99 @@ fn web_compile_pacer_idle_requests_frame_hidden_admits_unpaced_and_launch_comple
     scheduler.note_present(now);
     let (resumed, wake) = scheduler.step_frame(serial, now, 220_000_000, false);
     assert_eq!(resumed.map(|job| job.recipe), Some(20));
-    assert_eq!(wake, CompileFrameWake::NextFrame);
+    assert_eq!(wake, CompileFrameWake::Idle);
 
     let first_driver = scheduler.replace_driver(Arc::new(|| {}));
     assert!(!scheduler.disable_driver(first_driver));
     scheduler.note_present(now);
     let (still_paced, _) = scheduler.step_frame(serial + 1, now, 240_000_000, false);
     assert_eq!(still_paced.map(|job| job.recipe), Some(21));
+}
+
+#[test]
+fn web_compile_pacer_quiet_turns_wait_until_in_flight_settles() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = wakes.clone();
+    let mut scheduler = web_pacer::WebCompileScheduler::new(Arc::new(move || {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }));
+    let now = Instant::now();
+    let period_ns = 16_666_667u64;
+
+    for recipe in 0..4 {
+        scheduler.declare_required(recipe, now);
+    }
+    assert!(wakes.load(Ordering::Acquire) > 0);
+
+    assert_eq!(scheduler.step_frame(1, now, period_ns, false), (None, CompileFrameWake::NextFrame));
+    let (first, first_wake) = scheduler.step_frame(2, now, 2 * period_ns, false);
+    let first = first.expect("second quiet turn with nothing in flight admits first compile");
+    assert_eq!(first.recipe, 0);
+    assert_eq!(scheduler.in_flight(), 1);
+
+    let mut idle_wakes = vec![first_wake];
+    for serial in 3..=8u64 {
+        let (admitted, wake) = scheduler.step_frame(serial, now, serial * period_ns, false);
+        assert_eq!(admitted, None, "quiet turn {serial} with a compile in flight must admit nothing");
+        assert_eq!(scheduler.in_flight(), 1);
+        idle_wakes.push(wake);
+    }
+    assert!(idle_wakes.into_iter().all(|wake| wake == CompileFrameWake::Idle));
+
+    let wakes_before = wakes.load(Ordering::Acquire);
+    assert!(scheduler.finish(first, now).is_empty());
+    assert_eq!(scheduler.in_flight(), 0);
+    assert!(wakes.load(Ordering::Acquire) > wakes_before);
+
+    assert_eq!(
+        scheduler.step_frame(9, now, 9 * period_ns, false),
+        (None, CompileFrameWake::NextFrame)
+    );
+    let (second, wake) = scheduler.step_frame(10, now, 10 * period_ns, false);
+    let second = second.expect("quiet turn pair after settle admits next compile");
+    assert_eq!(second.recipe, 1);
+    assert_eq!(wake, CompileFrameWake::Idle);
+    assert_eq!(scheduler.in_flight(), 1);
+
+    let wakes_before = wakes.load(Ordering::Acquire);
+    scheduler.note_present(now);
+    assert!(wakes.load(Ordering::Acquire) > wakes_before);
+    let (on_present, wake) = scheduler.step_frame(11, now, 11 * period_ns, false);
+    let on_present = on_present.expect("present-keyed admission still admits while another compile is in flight");
+    assert_eq!(on_present.recipe, 2);
+    assert_eq!(wake, CompileFrameWake::Idle);
+    assert_eq!(scheduler.in_flight(), 2);
+
+    for serial in 12..=14u64 {
+        assert_eq!(
+            scheduler.step_frame(serial, now, serial * period_ns, false),
+            (None, CompileFrameWake::Idle)
+        );
+    }
+
+    assert!(scheduler.finish(second, now).is_empty());
+    assert_eq!(scheduler.in_flight(), 1);
+    for serial in 15..=17u64 {
+        assert_eq!(
+            scheduler.step_frame(serial, now, serial * period_ns, false),
+            (None, CompileFrameWake::Idle)
+        );
+    }
+
+    let wakes_before = wakes.load(Ordering::Acquire);
+    assert!(scheduler.finish(on_present, now).is_empty());
+    assert_eq!(scheduler.in_flight(), 0);
+    assert!(wakes.load(Ordering::Acquire) > wakes_before);
+
+    assert_eq!(
+        scheduler.step_frame(18, now, 18 * period_ns, false),
+        (None, CompileFrameWake::NextFrame)
+    );
+    let (last, wake) = scheduler.step_frame(19, now, 19 * period_ns, false);
+    let last = last.expect("quiet turn pair after last in-flight compile settles admits final recipe");
+    assert_eq!(last.recipe, 3);
+    assert_eq!(wake, CompileFrameWake::Idle);
+    assert!(scheduler.finish(last, now).is_empty());
+    assert_eq!(scheduler.pending_required(), 0);
 }

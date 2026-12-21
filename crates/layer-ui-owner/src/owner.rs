@@ -13087,20 +13087,27 @@ mod tests {
         };
 
         let mut launch_frames = 0usize;
-        while with_harness(|h| h.in_flight.len()) < 3 {
+        let mut launch_completed = 0usize;
+        while launch_completed < 3 {
             let wake = run_frame(true);
             launch_frames += 1;
-            assert!(launch_frames <= 8, "launch must start all 3 recipes via present/quiet turns");
-            if with_harness(|h| h.in_flight.len()) < 3 {
+            assert!(launch_frames <= 10, "launch must complete all 3 recipes via quiet turns");
+            let running = with_harness(|h| h.in_flight.len());
+            assert!(running <= 1, "launch quiet turns must keep at most one compile in flight");
+            if running == 1 {
+                assert_eq!(wake, None, "pacer stays idle while quiet launch compile is in flight");
+                assert_eq!(run_frame(true), None);
+                assert_eq!(with_harness(|h| h.in_flight.len()), 1);
+                with_harness(|h| {
+                    let job = h.in_flight.remove(0);
+                    assert!(h.scheduler.finish(job, web_time::Instant::now()).is_empty());
+                });
+                launch_completed += 1;
+            } else {
                 assert_eq!(wake, RUN_AGAIN, "launch compile queue keeps requesting frames while idle");
             }
         }
         with_harness(|h| {
-            assert_eq!(h.in_flight.len(), 3);
-            let now = web_time::Instant::now();
-            for job in std::mem::take(&mut h.in_flight) {
-                assert!(h.scheduler.finish(job, now).is_empty());
-            }
             assert_eq!(h.scheduler.pending_required(), 0);
             h.owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
             h.owner.worker.show_drawing();
@@ -13115,7 +13122,7 @@ mod tests {
             h.owner.dispatch(UiAction::SelectBrush { id: hog_preset });
             if let Some(waker) = &h.model_waker { waker.wake(); }
         });
-        assert_eq!(run_frame(true), RUN_AGAIN);
+        assert_eq!(run_frame(true), None);
         let select_serial = clock.host_frame().unwrap().serial;
         with_harness(|h| {
             let present_pos = h
@@ -13169,7 +13176,7 @@ mod tests {
                     .count();
                 assert_eq!(started, 1, "step {expected_step} quiet turn 2 makes progress without damage");
             });
-            if expected_step < 3 { assert_eq!(next_wake, RUN_AGAIN); }
+            assert_eq!(next_wake, None);
         }
 
         let pencil_preset = DefaultBrushPreset::Pencil as u32;
@@ -13285,6 +13292,9 @@ mod tests {
             assert!(present_pos < first_compile_pos, "{:?}", h.log);
         });
 
+        with_harness(|h| {
+            if let Some(waker) = &h.content_waker { waker.wake(); }
+        });
         let _ = run_frame(false);
         with_harness(|h| {
             assert_eq!(h.in_flight.len(), 4, "hidden tab must admit remaining compiles unpaced: {:?}", h.log);

@@ -465,6 +465,10 @@ impl<W> Queue<W> {
     fn note_present(&mut self) {
         self.present_count = self.present_count.saturating_add(1);
     }
+    #[cfg(any(target_arch = "wasm32", test, feature = "test-support"))]
+    fn in_flight(&self) -> usize {
+        self.required + self.optional
+    }
     fn next(&mut self) -> u64 {
         self.sequence += 1;
         self.sequence
@@ -809,8 +813,20 @@ impl FramePacer {
         queue.note_present();
         self.quiet_turns = 0;
     }
+    fn has_new_present<W>(&self, queue: &Queue<W>, key: Key) -> bool {
+        queue.present_count > self.admitted_present
+            && queue.present_count > queue.entries[&key].queued_present
+    }
+    fn can_advance<W>(&self, queue: &Queue<W>, now: Instant) -> bool {
+        queue
+            .admissible(now, true)
+            .is_some_and(|key| queue.in_flight() == 0 || self.has_new_present(queue, key))
+    }
+    fn wake_delay<W>(&self, queue: &Queue<W>, now: Instant) -> Option<Duration> {
+        (queue.in_flight() == 0).then(|| queue.wake_in(now)).flatten()
+    }
     fn frame_waker<W>(&self, queue: &Queue<W>, now: Instant) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        (!self.is_unpaced() && (queue.admissible(now, true).is_some() || queue.wake_in(now).is_some()))
+        (!self.is_unpaced() && (self.can_advance(queue, now) || self.wake_delay(queue, now).is_some()))
             .then(|| self.wake_frame.clone())
             .flatten()
     }
@@ -832,9 +848,11 @@ impl FramePacer {
             self.quiet_turns = 0;
             return None;
         };
-        let presented = queue.present_count > self.admitted_present
-            && queue.present_count > queue.entries[&key].queued_present;
-        if !presented {
+        if !self.has_new_present(queue, key) {
+            if queue.in_flight() != 0 {
+                self.quiet_turns = 0;
+                return None;
+            }
             self.last_frame_serial = Some(serial);
             self.quiet_turns = self.quiet_turns.saturating_add(1);
             if self.quiet_turns < QUIET_TURNS_FOR_IDLE_ADMIT {
@@ -849,8 +867,8 @@ impl FramePacer {
     }
     fn next_frame_wake<W>(&self, queue: &Queue<W>, now: Instant, now_ns: u64) -> CompileFrameWake {
         if self.is_unpaced() { return CompileFrameWake::Idle; }
-        if queue.admissible(now, true).is_some() { return CompileFrameWake::NextFrame; }
-        queue.wake_in(now).map_or(CompileFrameWake::Idle, |delay| {
+        if self.can_advance(queue, now) { return CompileFrameWake::NextFrame; }
+        self.wake_delay(queue, now).map_or(CompileFrameWake::Idle, |delay| {
             CompileFrameWake::At(now_ns.saturating_add(delay.as_nanos().min(u64::MAX as u128) as u64))
         })
     }
@@ -959,7 +977,7 @@ pub mod web_pacer {
         }
 
         pub fn pending_required(&self) -> usize { self.queue.pending(self.owner) }
-        pub fn in_flight(&self) -> usize { self.queue.required + self.queue.optional }
+        pub fn in_flight(&self) -> usize { self.queue.in_flight() }
 
         fn started(job: Running<()>) -> StartedCompile {
             let Key::Recipe(recipe) = job.key else { unreachable!() };
