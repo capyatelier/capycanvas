@@ -13,6 +13,7 @@ const EXTENT: [u32; 2] = [768, 768];
 
 fn settle(engine: &mut CanvasEngine<WgpuRasterizer>) {
     wait_until("the engine must settle", || {
+        engine.backend_mut().poll_startup().unwrap();
         engine.render_frame().unwrap();
         let pending = [
             engine.has_pending_input(),
@@ -264,7 +265,8 @@ fn tapered_paint_materials_reduce_at_fit_without_eager_starts_and_match_replay()
         brush.stabilization.strength = 0.;
         brush.taper = BrushTaper { mode: TaperMode::Fixed, fixed_widths: [5., 5.], ..Default::default() };
         let run = |replayed: bool| {
-            let r = crate::memory::memory_tests::renderer(doc.composition().color, layer_core::DeviceMemoryFacts { budget_bytes: Some(2 << 30), ..Default::default() }).unwrap();
+            let mut r = crate::memory::memory_tests::renderer(doc.composition().color, layer_core::DeviceMemoryFacts { budget_bytes: Some(2 << 30), ..Default::default() }).unwrap();
+            r.startup = Some(crate::startup::Startup::new(r.compilation.clone()).unwrap());
             let (mut input, consumer) = input_queue(256);
             let mut fit = view([512, 512]); fit.document_to_surface = [scale, 0., 0., scale, 0., 0.];
             let mut e = CanvasEngine::new(r, doc.clone(), consumer, fit, ViewTransform { revision: 0, surface_to_document: [2., 0., 0., 2., 0., 0.] }).unwrap();
@@ -273,6 +275,12 @@ fn tapered_paint_materials_reduce_at_fit_without_eager_starts_and_match_replay()
             settle(&mut e);
             draw(&mut e, &mut input, &underlay, 4);
             e.set_brush(brush.clone()).unwrap();
+            let document = e.document().clone();
+            e.backend_mut().prepare_startup(&document, &brush, false).unwrap();
+            wait_until("the selected brush is prepared before pen-down", || {
+                e.backend().drive_shader_compilation();
+                if e.backend_mut().poll_startup().unwrap().brush_ready { Ok(()) } else { Err("compiling") }
+            });
             e.set_instant_feedback(InstantFeedbackConfig { enabled: true, use_platform_prediction: false, ..Default::default() }).unwrap();
             let (stream, correction) = if replayed { let (est, corr) = estimated(&events, 60); (est.into_iter().map(to_surface).collect::<Vec<_>>(), Some(to_surface(corr))) }
                 else { (events.iter().copied().map(to_surface).collect(), None) };
