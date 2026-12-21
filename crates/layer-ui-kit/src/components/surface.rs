@@ -436,11 +436,11 @@ pub struct DrawerSurfaceGeometry {
     pub rect: Rect, pub content: Rect, pub connection: Option<DrawerConnection>, pub radii: Radii,
 }
 impl DrawerSurfaceGeometry {
-    pub fn resolve(placement: &DrawerPlacement, full: layer_ui::Bounds, metrics: &CapyMetrics) -> Option<Self> {
+    pub fn resolve(placement: &DrawerPlacement, full: layer_ui::Bounds, _metrics: &CapyMetrics) -> Option<Self> {
         let rect = bounds_to_rect(placement.bounds);
         if rect.width < 1.0 || rect.height < 1.0 { return None; }
         let connection = placement.connection().filter(|c| !bounds_to_rect(c.bounds).is_empty());
-        let r = metrics.radius.surface.min(rect.width.min(rect.height) * 0.5);
+        let r = placement.corner_radius().min(rect.width.min(rect.height) * 0.5);
         let radii = connection.map_or(Radii::uniform(r), |c| ctk::connected_radii(r, c.square_corners));
         Some(Self { rect, content: Rect::new(rect.x, rect.y, full.width, full.height), connection, radii })
     }
@@ -1026,6 +1026,7 @@ mod tests {
             columns: vec![Bounds { x: 0.0, y: 36.0, width: 260.0, height: 284.0 }],
             tab_presentations: Vec::new(),
             tile_scale: None,
+            corner_radius: None,
         };
         let geometry = DrawerSurfaceGeometry::resolve(&placement, placement.bounds, &theme.metrics).unwrap();
         assert!(geometry.connection.is_some());
@@ -1082,6 +1083,7 @@ mod tests {
                     columns: vec![Bounds { x: 0.0, y: 0.0, width: 364.0, height }],
                     tab_presentations: Vec::new(),
                     tile_scale: None,
+                    corner_radius: None,
                 };
                 let geometry = DrawerSurfaceGeometry::resolve(&placement, placement.bounds, m).unwrap();
                 let (_, bodies) = drawer_panel_bodies(m, &drawer, &layout, &placement, &geometry, hdr, DrawerContentMeasure::default());
@@ -1303,6 +1305,7 @@ mod tests {
                 columns: vec![Bounds { x: 0.0, y: 0.0, width: 540.0, height }],
                 tab_presentations: Vec::new(),
                 tile_scale: Some(scale.factor()),
+                corner_radius: None,
             };
             let geometry = DrawerSurfaceGeometry::resolve(&placement, placement.bounds, &scaled_m).unwrap();
             let fitted_scale = drawer_content_scale(&drawer, &placement, &geometry, false, &crate::CAPY_METRICS).unwrap();

@@ -186,7 +186,7 @@ fn layer_drawer_width_is_stable_across_scaled_viewports() {
 fn native_drawer_frames_snap_columns_and_the_connection_to_the_same_edges() {
     let placement=DrawerPlacement {tab_presentations:Vec::new(),bounds:Bounds {x:100.3,y:76.2,width:240.4,height:360.3},
         anchor:Bounds {x:140.2,y:40.1,width:36.,height:36.1},direction:Edge::Bottom,
-        columns:vec![Bounds {x:0.,y:0.,width:120.2,height:360.3},Bounds {x:120.2,y:0.,width:120.2,height:360.3}], tile_scale: None};
+        columns:vec![Bounds {x:0.,y:0.,width:120.2,height:360.3},Bounds {x:120.2,y:0.,width:120.2,height:360.3}], tile_scale: None, corner_radius: None};
     for scale in [1.,1.25,1.5,2.] {
         let source=json!({"from":placement,"to":placement,"progress":1.,"pixel_scale":scale}).to_string();
         let frame=drawer_frame(&source).unwrap();
@@ -213,7 +213,7 @@ fn snapped_drawer_bridges_meet_both_surfaces_on_every_edge_and_alignment() {
                 Edge::Left=>Bounds {x:2.1,y:along,width:90.1,height:88.7},
             };
             for scale in [1.,1.25,1.5,2.] {
-                let placement=DrawerPlacement {bounds,anchor,direction,columns:Vec::new(),tab_presentations:Vec::new(),tile_scale:None}.snapped(scale);
+                let placement=DrawerPlacement {bounds,anchor,direction,columns:Vec::new(),tab_presentations:Vec::new(),tile_scale:None,corner_radius:None}.snapped(scale);
                 for b in [placement.anchor,placement.bounds] {
                     for edge in [b.x,b.y,b.x+b.width,b.y+b.height] {
                         assert!((edge*scale-(edge*scale).round()).abs()<0.0001);

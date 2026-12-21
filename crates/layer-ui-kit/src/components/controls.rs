@@ -1809,7 +1809,7 @@ pub fn place_tool_options<'a>(
     let m = &theme.metrics;
     let vertical = axis == Axis::Vertical;
     let button = tiles.size();
-    let sizes = tool_options_slot_sizes(options, style, axis, rect, theme, loc);
+    let sizes = tool_options_slot_sizes_for(options, style, axis, rect, button[1], theme, loc);
     let fit = layer_ui::tool_options_layout(rect.width, rect.height, axis, &sizes, button, tiles.gap());
     for (i, (option, slot)) in options.iter().zip(fit.fields).enumerate() {
         let Some(slot) = slot else { continue };
@@ -1828,7 +1828,12 @@ pub fn place_tool_options<'a>(
             ToolOption::Choice { id, label, segmented, items, .. } => match resolve_tool_option_choice(id, face, *segmented, items) {
                 None => (super::header::canvas_bar_control_rect(r, theme), F::Buttons(ToolChoices::Items(items), ToolControlStyle::Segmented { vertical: false }, 1)),
                 Some(Face::ChoiceWord) => (super::header::canvas_bar_control_rect(r, theme), F::Menu(label, ToolChoices::Items(items), 3, CapyMenuButton::ChoiceField)),
-                Some(face) => (bar_row, F::BarChoice { id, label, face, items, icon: layer_ui::tool_option_icon(id, option) }),
+                Some(face) => {
+                    let icon = layer_ui::tool_option_icon(id, option);
+                    let tile_slot = matches!(face, Face::ToneStrip | Face::ChoiceMode | Face::Toggle)
+                        || (face == Face::ChoiceIcon && icon.is_some());
+                    (if tile_slot { bar_row } else { r }, F::BarChoice { id, label, face, items, icon })
+                }
             },
             ToolOption::Checklist { items, .. } => (if vertical { r } else { super::header::canvas_bar_control_rect(r, theme) }, F::Buttons(ToolChoices::Items(items), ToolControlStyle::Check { compact: true }, 4)),
             ToolOption::Gradient(control) => (if vertical { inset(tbm::OPTION_BTN_MIN_HEIGHT) } else { super::header::canvas_bar_control_rect(r, theme) }, F::Gradient(control)),
@@ -1839,7 +1844,10 @@ pub fn place_tool_options<'a>(
             ToolOption::Action { state, checkable } if *checkable && layer_ui::tool_option_icon(id, option).is_none() => {
                 (super::header::canvas_bar_control_rect(r, theme), F::Buttons(ToolChoices::One(ToolChoiceItem::Command(state)), ToolControlStyle::Check { compact: true }, 2))
             }
-            ToolOption::Action { state, checkable } => (bar_row, F::BarAction { state, checkable: *checkable }),
+            ToolOption::Action { state, checkable } => {
+                let has_icon = state.icon.or_else(|| state.id.icon()).is_some();
+                (if has_icon { bar_row } else { r }, F::BarAction { state, checkable: *checkable })
+            }
             ToolOption::Property { .. } | ToolOption::Levels { .. } => continue,
         };
         place(i, r, field);
@@ -2071,11 +2079,26 @@ pub fn tool_options_slot_sizes(
     theme: &CapyTheme,
     loc: &Localizer,
 ) -> Vec<[f32; 2]> {
+    let lane_h = rect.height.min(layer_ui::TileStyle::Large.size()[1]);
+    tool_options_slot_sizes_for(options, style, axis, rect, lane_h, theme, loc)
+}
+
+fn tool_options_slot_sizes_for(
+    options: &[ToolOption],
+    style: ToolOptionsStyle,
+    axis: Axis,
+    rect: Rect,
+    lane_height: f32,
+    theme: &CapyTheme,
+    loc: &Localizer,
+) -> Vec<[f32; 2]> {
     use layer_ui::CanvasBarFace as Face;
     let m = &theme.metrics;
     let vertical = axis == Axis::Vertical;
     let tile_size = m.tile_size;
     let row_h = rect.height.min(tile_size);
+    let lane_h = if vertical { row_h } else { rect.height.min(lane_height) };
+    let clearance = ((lane_h - m.control_height) * 0.5).max(super::header::BAR_CLEARANCE);
     options
         .iter()
         .map(|opt| match opt {
@@ -2088,7 +2111,8 @@ pub fn tool_options_slot_sizes(
             ToolOption::Choice { .. } | ToolOption::Gradient(_) if vertical => [rect.width.min(tbm::OPTION_DROPDOWN_WIDTH), tile_size],
             ToolOption::Action { .. } if vertical => [rect.width.min(tbm::OPTION_ACTION_MAX_WIDTH), tile_size],
             ToolOption::Checklist { items, .. } => {
-                let w = items.iter().map(|i| measure_text_width_shared(&i.label, m.typography.label).ceil() + m.control_height + m.spacing.lg).sum::<f32>();
+                let extra = if vertical { 0.0 } else { clearance * 2.0 };
+                let w = items.iter().map(|i| measure_text_width_shared(&i.label, m.typography.label).ceil() + m.control_height + m.spacing.lg).sum::<f32>() + extra;
                 [w.max(tile_size).min(rect.width), if vertical { tile_size } else { row_h }]
             }
             ToolOption::Property { .. } | ToolOption::Levels { .. } => [0., row_h],
@@ -2100,10 +2124,10 @@ pub fn tool_options_slot_sizes(
                         (if style.text { Face::ScalarName } else { Face::ScalarGlyph }, false)
                     }
                     ToolOption::Choice { segmented, items, .. } => match resolve_tool_option_choice(id, base_face, *segmented, items) {
-                        None => return [(items.len() as f32 * tbm::OPTION_SEG_ITEM_WIDTH + super::header::BAR_CLEARANCE * 2.0).ceil(), row_h],
+                        None => return [(items.len() as f32 * tbm::OPTION_SEG_ITEM_WIDTH + clearance * 2.0).ceil(), row_h],
                         Some(face) => (face, face != Face::ChoiceWord),
                     },
-                    ToolOption::Action { .. } => (base_face, layer_ui::tool_option_icon(id, opt).is_some()),
+                    ToolOption::Action { state, .. } => (base_face, layer_ui::tool_option_icon(id, opt).or(state.icon).or_else(|| state.id.icon()).is_some()),
                     _ => (base_face, false),
                 };
                 let icon = layer_ui::tool_option_icon(id, opt);
@@ -2114,7 +2138,7 @@ pub fn tool_options_slot_sizes(
                 };
                 let w = super::header::measure_option_width(&super::header::OptionWidthSpec {
                     option: opt, face: Some(face), icon, icon_only, label,
-                    has_setting: true, lone_slider: false, toolbar: true, tile_size: row_h,
+                    has_setting: true, lone_slider: false, toolbar: true, tile_size: row_h, lane_height: lane_h,
                 }, theme, loc);
                 [w, row_h]
             }
@@ -2954,5 +2978,115 @@ mod tests {
             }
         });
         assert!(zoom_is_segmented, "zoom-click keeps joined Segmented control");
+    }
+
+    #[test]
+    fn medium_and_large_tool_options_keep_capsule_side_inset_equal_to_vertical_inset() {
+        let theme = CapyTheme::light_default();
+        with_shared_measurer(|measure| {
+            measure.fonts().wait_until_ready();
+            measure.sync_fonts();
+        });
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let choice_item = |label: &str, selected| ToolSetItem {
+            enabled: true, disabled_reason: None, tooltip: None, label: label.into(),
+            icon: "", action: layer_ui::UiAction::Invoke { command: layer_ui::CommandId::Select },
+            tap_action: None, selected, preview: None, changed: false,
+        };
+        let setting = layer_ui::TonalOptions::default().controls(&loc).into_iter().next().unwrap();
+        let range_lo = setting.clone();
+        let range_hi = setting.clone();
+        let gradient = layer_ui::PropertyControl {
+            curve: None,
+            gradient: None,
+            paper: None,
+            page: None,
+            plot: Vec::new(),
+            key: "gradient".into(),
+            label: "Gradient".into(),
+            section: None,
+            section_id: None,
+            kind: layer_ui::PropertyKind::Gradient,
+            value: layer_core::EffectValue::Gradient(layer_core::GradientDefinition::default()),
+            default: layer_core::EffectValue::Gradient(layer_core::GradientDefinition::default()),
+            modified: false,
+            color_action: None,
+            disabled: false,
+        };
+        let options = vec![
+            ToolOption::Numeric(setting),
+            ToolOption::Range { id: "range", label: "Range".into(), bounds: [range_lo, range_hi] },
+            ToolOption::Choice {
+                id: "blend", label: "Blend".into(), segmented: false, labeled: true,
+                columns: None, beside: None, before: None, heading: None,
+                items: vec![choice_item("Normal", true), choice_item("Multiply", false)],
+            },
+            ToolOption::Choice {
+                id: "zoom-click", label: "Click".into(), segmented: true, labeled: true,
+                columns: None, beside: None, before: None, heading: None,
+                items: vec![choice_item("In", true), choice_item("Out", false)],
+            },
+            ToolOption::Checklist {
+                id: "flags", label: "Flags".into(),
+                items: vec![choice_item("Anti-alias", true)],
+            },
+            ToolOption::Gradient(Box::new(gradient)),
+            ToolOption::Action {
+                state: layer_ui::CommandState {
+                    id: layer_ui::CommandId::CenterZoomClicks, checkable: false, icon: None,
+                    label: "Center on clicks".into(), enabled: true, disabled_reason: None, selected: false,
+                    shortcut: String::new(), tooltip: String::new(), bindings: Vec::new(),
+                },
+                checkable: false,
+            },
+        ];
+        let mut small_inner_widths = Vec::new();
+        for tiles in [layer_ui::TileStyle::Small, layer_ui::TileStyle::Medium, layer_ui::TileStyle::Large] {
+            let [_, lane_h] = tiles.size();
+            let outer_r = tiles.corner_radius();
+            let bar = Rect::new(0.0, 0.0, 2400.0, lane_h);
+            let sizes = tool_options_slot_sizes(&options, ToolOptionsStyle::default(), Axis::Horizontal, bar, &theme, &loc);
+            let fit = layer_ui::tool_options_layout(bar.width, bar.height, Axis::Horizontal, &sizes, tiles.size(), tiles.gap());
+            let mut controls = Vec::new();
+            place_tool_options(&options, ToolOptionsSlot { style: ToolOptionsStyle::default(), tiles, axis: Axis::Horizontal, rect: bar }, &theme, &loc, |i, r, field| {
+                let control = match field {
+                    ToolField::Number(s, style, _) => {
+                        let (layout, _) = capture([2400.0, lane_h], |ctx| {
+                            super::super::number_row::NumberRowLayout::for_control(ctx, &theme, style, r, &s.numeric, (&s.label, Some("50 %")), Interaction::NONE)
+                        });
+                        layout.track_rect.unwrap()
+                    }
+                    ToolField::BarAction { .. } => super::super::header::canvas_bar_control_rect(r, &theme),
+                    _ => r,
+                };
+                controls.push((i, control));
+            });
+            assert_eq!(controls.len(), options.len(), "{tiles:?} placed every option");
+            for (i, control) in controls {
+                let slot = bounds_to_rect(fit.fields[i].unwrap());
+                let left_gap = control.x - slot.x;
+                let right_gap = slot.max_x() - control.max_x();
+                let top_gap = control.y - slot.y;
+                let bottom_gap = slot.max_y() - control.max_y();
+                let inner_r = theme.metrics.radius.control.min(control.height * 0.5);
+                assert!((left_gap - top_gap).abs() < 0.01, "{tiles:?} field {i}: left {left_gap} != top {top_gap}");
+                assert!((right_gap - bottom_gap).abs() < 0.01, "{tiles:?} field {i}: right {right_gap} != bottom {bottom_gap}");
+                assert!((outer_r - (inner_r + left_gap)).abs() < 0.01, "{tiles:?} field {i}: outer {outer_r} != {inner_r} + {left_gap}");
+                if tiles == layer_ui::TileStyle::Small {
+                    small_inner_widths.push(control.width);
+                } else {
+                    assert!(
+                        control.width >= small_inner_widths[i] - 1.0,
+                        "{tiles:?} field {i}: inner width shrank from {} to {}",
+                        small_inner_widths[i],
+                        control.width,
+                    );
+                }
+            }
+        }
+        let bar_slot = Rect::new(0.0, 0.0, 140.0, 36.0);
+        let bar_ctrl = super::super::header::canvas_bar_control_rect(bar_slot, &theme);
+        assert_eq!(bar_ctrl.x - bar_slot.x, 5.0);
+        assert_eq!(bar_ctrl.y - bar_slot.y, 5.0);
     }
 }

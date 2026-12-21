@@ -19,15 +19,31 @@ divider lines grow across their allocated slot with the shared end insets.
   labeled tiles become squircle capsules. Title-bar tools, readouts and
   document tabs follow the same rule with the header tile; menu labels, the
   workspace switcher, the clock and status bubbles use half their own height.
+  Menu labels and the compact workspace pill inset their 26px inner controls by
+  `(height - 26) / 2` (5/11/17px on 36/48/60px title bars) so their ends stay
+  concentric with the outer pill.
 - **Standalone toolbars** use their tile radius, so end tiles fill the toolbar
   ends exactly. `TileStyle::corner_radius` is published per panel as
-  `tile_corner_radius`. A slider's brush preview uses its toolbar's tile
-  radius; its tile-sized bookmark button fills the top-end corner.
+  `tile_corner_radius`. Toolbars inside a tabbed group inset tiles by 4px and
+  use `tile_corner_radius + 4` (22/31/40px) on corners beside tiles while
+  keeping `SURFACE_RADIUS` (18px) under the tab strip; column-drawer toolbars
+  use `tile_corner_radius + 4` on all four corners. Multi-lane toolbars wider
+  than their tile grid spread cross-axis slack into the gaps between lanes so
+  end tiles meet the padding edge; single-lane toolbars stay centred. Horizontal
+  tool options inset 26px controls from their ends by `(lane - 26) / 2`
+  (5/14/23px) so capsules stay concentric inside Medium and Large toolbars. A
+  slider's brush preview uses its toolbar's tile radius; its tile-sized bookmark
+  button fills the top-end corner.
 - **Surfaces** (panels, tab tops, collapsed columns, the title-bar editor and
-  notices) use `SURFACE_RADIUS`, 18px or half a small tile. Tile-scaled
-  drawers (`DrawerPlacement::tile_scale`) match their opener tile's corner
-  radius (`tile / 2`), and rows inside them use `drawer radius - padding` so
-  nested curves stay concentric.
+  notices) use `SURFACE_RADIUS`, 18px or half a small tile. Every drawer opened
+  from a toolbar or title-bar tile (`DrawerPlacement::tile_scale`) scales with
+  `k = opener tile height / 36`: list rows match the opener tile's height and
+  corner radius (`tile / 2`: 18/27/36px toolbar, 18/24/30px title bar; taller
+  preview/card rows keep their height and take the same radius; Layers rows
+  stay full width and square, at least 40px tall), padding is
+  `(8 * k).round()` (8/12/16px; 8/11/13px title bar), and the drawer corner is
+  `row_radius + padding` (26/39/52px; 26/35/43px title bar). Column-rail and
+  phone drawers stay unscaled.
 - **Panel controls** (buttons, entries, dropdowns, segmented choices and list
   highlights) use the shared 13px control radius. Compact panel content has one
   8px inset; the control radius is independent of that inset. Controls 26px tall

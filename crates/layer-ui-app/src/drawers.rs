@@ -404,7 +404,7 @@ impl MountedDockSurface {
                                 let placement = DrawerPlacement {
                                     bounds: layer_ui_kit::rect_to_bounds(content), anchor: layer_ui_kit::rect_to_bounds(content),
                                     direction: local.edge, columns: vec![Bounds { x: 0.0, y: 0.0, width: content.width, height: content.height }],
-                                    tab_presentations: Vec::new(), tile_scale: None,
+                                    tab_presentations: Vec::new(), tile_scale: None, corner_radius: None,
                                 };
                                 if let Some(geometry) = DrawerSurfaceGeometry::resolve(&placement, placement.bounds, &theme.metrics) {
                                     let bodies = with_content_measure(snapshot, |content| {

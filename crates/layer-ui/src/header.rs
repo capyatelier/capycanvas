@@ -204,7 +204,7 @@ impl HeaderItem {
         let full = measured.map_or(size.tile(), |w| if w.is_nan() { 1. } else { w.clamp(1., 4096.) });
         let short = match self {
             Self::MenuLabels => size.tile(),
-            Self::Workspaces => 144.,
+            Self::Workspaces => 144. + (size.tile() - TILE_SIZE).max(0.),
             Self::DocumentTitle => 80.,
             _ => full,
         };
@@ -1902,11 +1902,13 @@ mod tests {
     fn a_crowded_middle_keeps_a_third_of_the_bar() {
         use HeaderItem::*;
         let tool = Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } };
-        let h = HeaderLayout::from_items(HeaderSize::Large, [vec![Capy, tool, tool, tool, tool], vec![Workspaces], vec![tool; 8]]);
-        let workspaces = h.zones[1][0].id;
-        let g = h.resolve(480., [0., 0.], &[HeaderMetric { id: workspaces, width: 300. }], false);
-        assert_eq!(g.compact, vec![workspaces]);
-        assert_eq!(g.items.iter().find(|m| m.id == workspaces).unwrap().bounds.width, 144.);
+        for (size, width, expected) in [(HeaderSize::Small, 480., 144.), (HeaderSize::Large, 528., 168.)] {
+            let h = HeaderLayout::from_items(size, [vec![Capy, tool, tool, tool, tool], vec![Workspaces], vec![tool; 8]]);
+            let workspaces = h.zones[1][0].id;
+            let g = h.resolve(width, [0., 0.], &[HeaderMetric { id: workspaces, width: 300. }], false);
+            assert_eq!(g.compact, vec![workspaces], "{size:?}");
+            assert_eq!(g.items.iter().find(|m| m.id == workspaces).unwrap().bounds.width, expected, "{size:?}");
+        }
     }
     #[test]
     fn a_crowded_region_borrows_space_its_neighbours_do_not_need() {

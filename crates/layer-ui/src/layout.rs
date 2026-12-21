@@ -348,6 +348,19 @@ fn toolbar_rows_height(rows: &[ToolbarRow], preferred: bool, gap: f32) -> f32 {
         .sum::<f32>()
         + rows.len().saturating_sub(1) as f32 * gap
 }
+fn lane_positions(pad: f32, span: f32, lanes: usize, tile: f32, gap: f32) -> (f32, f32) {
+    let grid = lanes as f32 * (tile + gap) - gap;
+    if lanes <= 1 {
+        let inset = ((span - grid) * 0.5).floor().max(0.);
+        return (pad + inset, tile + gap);
+    }
+    let step = if span > grid {
+        (span - tile) / (lanes - 1) as f32
+    } else {
+        tile + gap
+    };
+    (pad, step)
+}
 fn toolbar_grid_layout(
     width: f32,
     height: f32,
@@ -356,7 +369,7 @@ fn toolbar_grid_layout(
     style: TileStyle,
 ) -> TileLayout {
     let gap = style.gap();
-    let pad = if standalone { 0. } else { 4. };
+    let pad = if standalone { 0. } else { TOOLBAR_PADDING };
     let content_width = (width - pad * 2.).max(1.);
     let content_height =
         (height - pad * 2. - if standalone { TOOLBAR_GRIP_SIZE + gap } else { 0. }).max(0.);
@@ -367,10 +380,8 @@ fn toolbar_grid_layout(
     let mut spare = (content_height - toolbar_rows_height(&rows, false, gap)).max(0.);
     let columns = ((content_width + gap) / (style.size()[0] + gap))
         .floor()
-        .max(1.);
-    let inset = ((content_width - (columns * (style.size()[0] + gap) - gap)) / 2.)
-        .floor()
-        .max(0.);
+        .max(1.) as usize;
+    let (col_start, col_step) = lane_positions(pad, content_width, columns, style.size()[0], gap);
     let mut bounds = vec![Bounds::default(); tiles.len()];
     let mut insertion = Vec::with_capacity(tiles.len() + 1);
     let mut y = pad;
@@ -379,8 +390,12 @@ fn toolbar_grid_layout(
             + if row.fill { expansion } else { 0. }).min(spare);
         let row_height = row.min_height + growth;
         spare -= growth;
-        let mut x = pad + if row.full_width { 0. } else { inset };
-        for (i, w, h) in row.items {
+        for (col, (i, w, h)) in row.items.into_iter().enumerate() {
+            let x = if row.full_width {
+                pad
+            } else {
+                (col_start + col as f32 * col_step).round()
+            };
             let h = if row.full_width || (tiles[i].control.slider().is_some() && tiles[i].slider_style.expand) {
                 row_height
             } else { h };
@@ -390,7 +405,7 @@ fn toolbar_grid_layout(
                 width: w,
                 height: h.min((pad + content_height - y).max(0.)),
             };
-            let vertical_flow = row.full_width || columns == 1.;
+            let vertical_flow = row.full_width || columns == 1;
             insertion.push(if vertical_flow {
                 Bounds {
                     y: (y - 1.5).max(0.),
@@ -405,7 +420,6 @@ fn toolbar_grid_layout(
                 }
             });
             bounds[i] = b;
-            x += w + gap;
         }
         y += row_height + gap;
     }
@@ -476,7 +490,7 @@ pub fn toolbar_tile_layout(
     }
     let [along, across] = style.size();
     let gap = style.gap();
-    let pad = if standalone { 0.0 } else { 4.0 };
+    let pad = if standalone { 0.0 } else { TOOLBAR_PADDING };
     let capacity =
         (width - pad * 2.0 - if standalone { TOOLBAR_GRIP_SIZE + gap } else { 0.0 }).max(1.0);
     let spans: Vec<_> = tiles
@@ -493,11 +507,10 @@ pub fn toolbar_tile_layout(
         rows.last_mut().unwrap().push(i);
         used += span.min + gap;
     }
-    let inset = ((height - (rows.len() as f32 * (across + gap) - gap)) * 0.5)
-        .floor()
-        .max(pad);
+    let (lane_start, lane_step) = lane_positions(pad, (height - pad * 2.0).max(0.0), rows.len(), across, gap);
     let mut bounds = vec![Bounds::default(); tiles.len()];
     for (lane, items) in rows.iter().enumerate() {
+        let lane_y = (lane_start + lane as f32 * lane_step).round();
         let shown = |position: usize| tiles[items[position]].control != ToolbarControl::Divider
             || !((position == 0 && lane > 0) || (position + 1 == items.len() && lane + 1 < rows.len()));
         let spare = (capacity - items.iter().enumerate().filter(|&(p, _)| shown(p))
@@ -508,7 +521,7 @@ pub fn toolbar_tile_layout(
         let mut x = pad;
         for (position, &i) in items.iter().enumerate() {
             if !shown(position) {
-                bounds[i] = Bounds { x, y: inset + lane as f32 * (across + gap), width: 0., height: across };
+                bounds[i] = Bounds { x, y: lane_y, width: 0., height: across };
                 continue;
             }
             let width = spans[i].min
@@ -524,7 +537,7 @@ pub fn toolbar_tile_layout(
                 };
             bounds[i] = Bounds {
                 x,
-                y: inset + lane as f32 * (across + gap),
+                y: lane_y,
                 width,
                 height: across,
             };
@@ -588,9 +601,9 @@ fn allocated_toolbar_layout(
 
 /// Natural height for a padded toolbar body at a measured drawer/panel width.
 pub fn toolbar_content_height(width: f32, tiles: &[ToolbarTile], style: TileStyle) -> f32 {
-    toolbar_rows_height(&toolbar_rows((width - 8.).max(1.), tiles, style), true, style.gap())
+    toolbar_rows_height(&toolbar_rows((width - 2.0 * TOOLBAR_PADDING).max(1.), tiles, style), true, style.gap())
         .max(style.size()[1])
-        + 8.
+        + 2.0 * TOOLBAR_PADDING
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -654,7 +667,7 @@ pub fn tile_layout(
     };
     let gap = style.gap();
     let cross = if horizontal { height } else { width };
-    let padding = if standalone { 0.0 } else { 4.0 };
+    let padding = if standalone { 0.0 } else { TOOLBAR_PADDING };
     let mut lanes = (((cross - padding * 2.0 + gap) / (cross_size + gap)).floor() as usize)
         .clamp(1, count.max(1));
     if standalone {
@@ -662,8 +675,7 @@ pub fn tile_layout(
         lanes = lanes.max(ribbon_lanes(length, count, along_size, gap));
     }
     let slots = count.max(1).div_ceil(lanes);
-    let grid = lanes as f32 * (cross_size + gap) - gap;
-    let inset = ((cross - grid) * 0.5).floor().max(padding);
+    let (lane_start, lane_step) = lane_positions(padding, (cross - padding * 2.0).max(0.0), lanes, cross_size, gap);
     let tiles: Vec<_> = (0..count)
         .map(|i| {
             let (along, across) = if standalone {
@@ -672,7 +684,7 @@ pub fn tile_layout(
                 (i / lanes, i % lanes)
             };
             let along = padding + along as f32 * (along_size + gap);
-            let across = inset + across as f32 * (cross_size + gap);
+            let across = (lane_start + across as f32 * lane_step).round();
             Bounds {
                 x: if horizontal { along } else { across },
                 y: if horizontal { across } else { along },
@@ -5502,7 +5514,7 @@ fn expanded_ribbon_cross_width(node: &DockNode, ribbon_axis: Axis, length: f32, 
                 .filter(|p| p.id.kind() == PanelKind::Tiles)
                 .map(|p| p.tile_style.size()[usize::from(ribbon_axis == Axis::Horizontal)])
                 .fold(TILE_SIZE, f32::max)
-                + 8.0
+                + 2.0 * TOOLBAR_PADDING
                 + if ribbon_axis == Axis::Horizontal {
                     TAB_BAR_HEIGHT
                 } else {
@@ -8869,5 +8881,96 @@ mod tests {
             assert!(out.work_area.width >= 0.0 && out.work_area.height >= 0.0);
         }
         assert!(layout.resize(4, [f32::NAN, 0.0], [1400.0, 900.0]).is_err());
+    }
+
+    #[test]
+    fn wide_toolbars_spread_multi_lane_tiles_to_padding_edges_and_keep_single_lane_centered() {
+        let cmd = ToolbarControl::Command { command: crate::CommandId::Undo };
+        let uniform: Vec<_> = (0..6).map(|id| ToolbarTile::new(id, cmd)).collect();
+        let divided = vec![
+            ToolbarTile::new(0, cmd),
+            ToolbarTile::new(1, cmd),
+            ToolbarTile::new(2, ToolbarControl::Divider),
+            ToolbarTile::new(3, cmd),
+            ToolbarTile::new(4, cmd),
+            ToolbarTile::new(5, cmd),
+        ];
+        for style in [TileStyle::Small, TileStyle::Medium, TileStyle::Large] {
+            let [tw, th] = style.size();
+            let gap = style.gap();
+            let inner_r = style.corner_radius();
+            for standalone in [true, false] {
+                let pad = if standalone { 0.0 } else { TOOLBAR_PADDING };
+                let outer_r = inner_r + pad;
+                for lanes in [2usize, 3] {
+                    let slack = 16.0;
+                    let v_width = pad * 2.0 + lanes as f32 * tw + (lanes - 1) as f32 * gap + slack;
+                    let v_height = 600.0;
+                    let v = toolbar_tile_layout(v_width, v_height, Axis::Vertical, &uniform, standalone, style);
+                    let first = v.tiles[0];
+                    let last = v.tiles[lanes - 1];
+                    let left_gap = first.x;
+                    let right_gap = v_width - (last.x + last.width);
+                    assert_eq!(left_gap, pad, "{style:?} standalone={standalone} vertical {lanes}L left");
+                    assert!((right_gap - pad).abs() <= 0.5, "{style:?} standalone={standalone} vertical {lanes}L right {right_gap}");
+                    assert_eq!(outer_r, inner_r + left_gap);
+                    let col_gap = v.tiles[1].x - (v.tiles[0].x + v.tiles[0].width);
+                    assert!(col_gap > gap + 1.0, "{style:?} vertical {lanes}L gap {col_gap} <= {gap}");
+                    for (index, line) in v.insertion[..uniform.len()].iter().enumerate() {
+                        let p = [line.x + line.width * 0.5, line.y + line.height * 0.5];
+                        assert_eq!(v.drop_slot(p, v_width, v_height).unwrap().0, index, "{style:?} vertical drop {index}");
+                    }
+
+                    let h_width = 800.0;
+                    let h_height = pad * 2.0 + lanes as f32 * th + (lanes - 1) as f32 * gap + slack;
+                    let h = tile_layout(h_width, h_height, Axis::Horizontal, uniform.len(), standalone, style);
+                    let min_y = h.tiles.iter().map(|b| b.y).fold(f32::INFINITY, f32::min);
+                    let max_b = h.tiles.iter().map(|b| b.y + b.height).fold(0.0_f32, f32::max);
+                    assert_eq!(min_y, pad, "{style:?} standalone={standalone} horiz {lanes}L top");
+                    assert!((h_height - max_b - pad).abs() <= 0.5, "{style:?} standalone={standalone} horiz {lanes}L bottom");
+                    let mut ys: Vec<f32> = h.tiles.iter().map(|b| b.y).collect();
+                    ys.sort_by(f32::total_cmp);
+                    ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+                    assert_eq!(ys.len(), lanes);
+                    assert!(ys[1] - (ys[0] + th) > gap + 1.0, "{style:?} horiz {lanes}L gap");
+                    for (index, line) in h.insertion[..uniform.len()].iter().enumerate() {
+                        let p = [line.x + line.width * 0.5, line.y + line.height * 0.5];
+                        assert_eq!(h.drop_slot(p, h_width, h_height).unwrap().0, index, "{style:?} horiz drop {index}");
+                    }
+                }
+
+                let wrap_w = pad * 2.0 + 3.0 * tw + 2.0 * gap + if standalone { TOOLBAR_GRIP_SIZE + gap } else { 0.0 };
+                let wrap_h = pad * 2.0 + 2.0 * th + gap + 16.0;
+                let wrapped = toolbar_tile_layout(wrap_w, wrap_h, Axis::Horizontal, &divided, standalone, style);
+                let min_y = wrapped.tiles.iter().filter(|b| b.width > 0.0).map(|b| b.y).fold(f32::INFINITY, f32::min);
+                let max_b = wrapped.tiles.iter().filter(|b| b.width > 0.0).map(|b| b.y + b.height).fold(0.0_f32, f32::max);
+                assert_eq!(min_y, pad, "{style:?} standalone={standalone} wrapped top");
+                assert!((wrap_h - max_b - pad).abs() <= 0.5, "{style:?} standalone={standalone} wrapped bottom");
+                assert!(max_b - th - (min_y + th) > gap + 1.0, "{style:?} wrapped inter-row gap");
+
+                let v_single_w = pad * 2.0 + tw + 16.0;
+                let v_single = toolbar_tile_layout(v_single_w, 600.0, Axis::Vertical, &uniform, standalone, style);
+                assert_eq!(v_single.tiles[0].x, pad + 8.0, "{style:?} standalone={standalone} single vertical lane stays centered");
+
+                let h_single_h = pad * 2.0 + th + 16.0;
+                let h_single = tile_layout(800.0, h_single_h, Axis::Horizontal, 4, standalone, style);
+                assert_eq!(h_single.tiles[0].y, pad + 8.0, "{style:?} standalone={standalone} single horizontal lane stays centered");
+            }
+        }
+
+        let seven: Vec<_> = (0..7).map(|id| ToolbarTile::new(id, cmd)).collect();
+        let partial = toolbar_tile_layout(280.0, 400.0, Axis::Vertical, &seven[..4], false, TileStyle::Small);
+        assert_eq!(partial.tiles[0].x, TOOLBAR_PADDING);
+        let partial_gap = partial.tiles[1].x - (partial.tiles[0].x + partial.tiles[0].width);
+        assert!(partial_gap <= 4.0, "partial row stays packed instead of stretching: gap={partial_gap}");
+        assert!(partial.tiles[3].x + partial.tiles[3].width < 180.0);
+
+        let full = toolbar_tile_layout(280.0, 400.0, Axis::Vertical, &seven, false, TileStyle::Small);
+        assert_eq!(full.tiles[0].x, TOOLBAR_PADDING);
+        assert!((280.0 - (full.tiles[6].x + full.tiles[6].width) - TOOLBAR_PADDING).abs() <= 0.5);
+
+        let one = toolbar_tile_layout(280.0, 400.0, Axis::Vertical, &seven[..1], false, TileStyle::Small);
+        assert_eq!(one.tiles[0].x, TOOLBAR_PADDING);
+        assert_eq!((one.insertion[0].width, one.insertion[0].height), (3.0, TILE_SIZE));
     }
 }

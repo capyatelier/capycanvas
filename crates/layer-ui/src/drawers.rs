@@ -330,6 +330,8 @@ pub struct DrawerPlacement {
     pub tab_presentations: Vec<TabPresentation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_radius: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -385,6 +387,7 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
                     columns: vec![Bounds { x: 0., y: 0., width: sheet.open.width, height: sheet.open.height }],
                     tab_presentations: Vec::new(),
                     tile_scale: None,
+                    corner_radius: None,
                 }
             })
         } else {
@@ -430,7 +433,7 @@ impl DockLayout {
         let config=self.panel(panel)?;
         let layout=toolbar_tile_layout(width,toolbar_content_height(width,config.tiles(),config.tile_style),
             Axis::Vertical,config.tiles(),false,config.tile_style);
-        let content_height=layout.tiles.iter().map(|bounds|bounds.y+bounds.height+4.).fold(0.,f32::max);
+        let content_height=layout.tiles.iter().map(|bounds|bounds.y+bounds.height+TOOLBAR_PADDING).fold(0.,f32::max);
         Ok(DrawerToolbar {layout,content_height})
     }
 }
@@ -581,7 +584,9 @@ impl DrawerPlacement {
         self.tile_scale.map(DrawerScale::from_factor)
     }
     pub fn corner_radius(&self) -> f32 {
-        self.scale().map_or(SURFACE_RADIUS, DrawerScale::corner_radius)
+        self.corner_radius
+            .or_else(|| self.scale().map(DrawerScale::corner_radius))
+            .unwrap_or(SURFACE_RADIUS)
     }
     pub fn snapped(mut self, scale: f32) -> Self {
         let snap = |b: Bounds| b.snapped(scale);
@@ -1109,6 +1114,7 @@ impl ContentDrawer {
                     columns: vec![Bounds { x: 0., y: 0., width: available, height: bounds.height }],
                     tab_presentations: Vec::new(),
                     tile_scale: None,
+                    corner_radius: None,
                 };
                 return Some(DrawerMeasure {
                     placement,
@@ -1151,6 +1157,7 @@ impl ContentDrawer {
                 columns,
                 tab_presentations: Vec::new(),
                 tile_scale: None,
+                corner_radius: None,
             };
             return Some(DrawerMeasure {
                 placement,
@@ -1319,11 +1326,21 @@ impl ContentDrawer {
                 .collect()
         };
         let single_picker = self.picker.is_some_and(DrawerPicker::is_single_column);
+        let corner_radius = matches!(self.anchor, DrawerAnchor::Column { .. })
+            .then(|| {
+                let active = self.tabs.as_ref().map(|t| t.active)
+                    .or_else(|| self.columns.first().and_then(|c| c.first()).copied())?;
+                (active.kind() == PanelKind::Tiles)
+                    .then(|| layout.panel(active).ok().map(|p| p.tile_style.corner_radius() + TOOLBAR_PADDING))
+                    .flatten()
+            })
+            .flatten();
         Some(DrawerMeasure {
             placement:DrawerPlacement {
                 bounds, anchor, direction, columns,
                 tab_presentations:self.tabs.as_ref().map_or_else(Vec::new,|tabs|layout.tab_presentations(tabs.group,bounds.width)),
                 tile_scale: tile_scale.map(DrawerScale::factor),
+                corner_radius,
             },
             color: self.columns.iter().position(|panels| panels.contains(&Panel::Color)),
             clearance,
@@ -1512,10 +1529,15 @@ impl CustomizationState {
                 let tiles = if active.kind() == PanelKind::Tiles {
                     Some(layout.drawer_toolbar(active,bounds.width).ok()?.layout)
                 }else{None};
+                let clamp = |r: f32| r.min(bounds.width * 0.5).min(bounds.height * 0.5).max(0.);
+                let corner_radii = match tiles.as_ref() {
+                    Some(tiles) => [clamp(tiles.presentation.tile_corner_radius + TOOLBAR_PADDING); 4],
+                    None => [clamp(SURFACE_RADIUS); 4],
+                };
                 Some(GroupPlacement {
                     id: group,
                     bounds,
-                    corner_radii: [SURFACE_RADIUS; 4],
+                    corner_radii,
                     panels: panels.to_vec(),
                     tab_presentations:layout.tab_presentations(group,bounds.width),
                     active,
@@ -1871,6 +1893,7 @@ mod tests {
                     direction,
                     columns: vec![],
                     tile_scale: None,
+                    corner_radius: None,
                 };
                 let facing = match direction {
                     Edge::Top => [true, true, false, false],
@@ -2212,6 +2235,69 @@ mod tests {
                 assert_eq!(shifted_conn.square_corners, [false; 4]);
                 assert_eq!(shifted_conn.radii, [3.0, 6.0]);
             }
+        }
+    }
+
+    #[test]
+    fn tabbed_and_column_drawer_toolbars_match_tile_radius_plus_inset() {
+        let viewport = [1440.0, 900.0];
+        for style in [TileStyle::Small, TileStyle::Medium, TileStyle::Large] {
+            let mut standalone_layout = DockLayout::default();
+            standalone_layout.set_tile_style(Panel::Toolbar, style, viewport).unwrap();
+            let resolved = standalone_layout.resolved(viewport).with_panel_bridges();
+            let group = resolved.groups.iter().find(|g| g.active == Panel::Toolbar).unwrap();
+            assert!(!group.tabs_visible);
+            let tile = group.tiles.as_ref().unwrap().tiles[0];
+            let tile_r = tile.width.min(tile.height) * 0.5;
+            assert_eq!(tile.x, 0.0, "{style:?} standalone inset");
+            assert_eq!(group.corner_radii, [tile_r; 4], "{style:?} standalone corners");
+
+            let mut tabbed = DockLayout::default();
+            tabbed.set_tile_style(Panel::Toolbar, style, viewport).unwrap();
+            let target_group = tabbed.panel_group(Panel::Layers).unwrap();
+            tabbed.move_panel(viewport, Panel::Toolbar, DockTarget::Tab { group: target_group, index: None }).unwrap();
+            let resolved = tabbed.resolved(viewport).with_panel_bridges();
+            let group = resolved.groups.iter().find(|g| g.id == target_group).unwrap();
+            assert!(group.tabs_visible);
+            assert_eq!(group.active, Panel::Toolbar);
+            let tile = group.tiles.as_ref().unwrap().tiles[0];
+            let inset = tile.x;
+            let tile_r = tile.width.min(tile.height) * 0.5;
+            assert_eq!(inset, TOOLBAR_PADDING, "{style:?} tabbed inset");
+            assert_eq!(
+                group.corner_radii,
+                [SURFACE_RADIUS, SURFACE_RADIUS, tile_r + inset, tile_r + inset],
+                "{style:?} tabbed corners",
+            );
+
+            tabbed.set_column_collapsed(target_group, true, viewport).unwrap();
+            let column = tabbed.collapsed_column_for_group(target_group).unwrap();
+            tabbed.column_stack_mut(column).drawers = true;
+            let drawer = ContentDrawer::for_column(&tabbed, target_group, Panel::Toolbar).unwrap();
+            let mut customization = CustomizationState { column_drawers: vec![drawer.clone()], ..Default::default() };
+            let phone = crate::PhoneState::default();
+            let input = LayoutResolveInput::new(&tabbed, None);
+            let placement = drawer.placement_in(&input, viewport, &[400.0], None).unwrap();
+            customization.measure_column_drawers(vec![ColumnDrawerMeasurement {
+                group: target_group,
+                bounds: placement.bounds,
+            }]).unwrap();
+            let groups = customization.column_drawer_groups(&tabbed, &phone, viewport);
+            assert_eq!(groups.len(), 1);
+            let tile = groups[0].tiles.as_ref().unwrap().tiles[0];
+            let inset = tile.x;
+            let tile_r = tile.width.min(tile.height) * 0.5;
+            assert_eq!(inset, TOOLBAR_PADDING, "{style:?} column drawer inset");
+            assert_eq!(placement.corner_radius(), tile_r + inset, "{style:?} column drawer placement");
+            assert_eq!(groups[0].corner_radii, [tile_r + inset; 4], "{style:?} column drawer group");
+
+            tabbed.select_tab(target_group, Panel::Layers).unwrap();
+            let layers_drawer = ContentDrawer::for_column(&tabbed, target_group, Panel::Layers).unwrap();
+            customization.column_drawers = vec![layers_drawer.clone()];
+            let layers_placement = layers_drawer.placement_in(&LayoutResolveInput::new(&tabbed, None), viewport, &[400.0], None).unwrap();
+            let layers_groups = customization.column_drawer_groups(&tabbed, &phone, viewport);
+            assert_eq!(layers_placement.corner_radius(), SURFACE_RADIUS, "{style:?} non-toolbar column drawer");
+            assert_eq!(layers_groups[0].corner_radii, [SURFACE_RADIUS; 4], "{style:?} non-toolbar column group");
         }
     }
 }

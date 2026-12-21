@@ -40,10 +40,16 @@ pub struct OpenColumn {
 impl ResolvedLayout {
     pub fn with_panel_bridges(mut self) -> Self {
         for group in &mut self.groups {
-            let radius = group.tiles.as_ref().filter(|_| !group.tabs_visible)
-                .map_or(SURFACE_RADIUS, |tiles| tiles.presentation.tile_corner_radius)
-                .min(group.bounds.width * 0.5).min(group.bounds.height * 0.5).max(0.);
-            group.corner_radii = [radius; 4];
+            let clamp = |r: f32| r.min(group.bounds.width * 0.5).min(group.bounds.height * 0.5).max(0.);
+            group.corner_radii = match group.tiles.as_ref() {
+                Some(tiles) if group.tabs_visible => {
+                    let top = clamp(SURFACE_RADIUS);
+                    let bottom = clamp(tiles.presentation.tile_corner_radius + TOOLBAR_PADDING);
+                    [top, top, bottom, bottom]
+                }
+                Some(tiles) => [clamp(tiles.presentation.tile_corner_radius); 4],
+                None => [clamp(SURFACE_RADIUS); 4],
+            };
         }
         let bridges = self.panel_bridges();
         for column in &mut self.collapsed {
@@ -436,6 +442,7 @@ impl DockLayout {
                             direction,
                             columns: Vec::new(),
                             tile_scale: None,
+                            corner_radius: None,
                         }
                         .connection()
                         .map(|connection| (g.active, connection))

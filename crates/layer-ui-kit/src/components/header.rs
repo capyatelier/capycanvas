@@ -109,8 +109,9 @@ impl HeaderModel<'_> {
         let (size, loc) = (projected.size, self.loc);
         let (fullscreen, editing, docs) = (chrome.fullscreen || self.fullscreen, self.editing, self.tabs.len().max(1));
         let active_tab = layer_ui::DocumentTab::active_or_first(self.tabs);
+        let menu_pad = header_end_pad(size.tile(), m.control_height, m.header_menu_bar_pad);
         let menus_w = strip_natural_width(
-            m.header_menu_bar_pad, m.header_menu_bar_gap, size.tile(),
+            menu_pad, m.header_menu_bar_gap, size.tile(),
             ApplicationMenu::ALL.iter().map(|am| header_menu_item_width(am.localized_label(loc).as_ref(), m)),
         );
         let ws_w = header_workspace_switcher_width(self.workspaces.iter().map(|c| header_workspace_item_width(&c.name, m)), self.has_options, m);
@@ -222,6 +223,10 @@ pub fn paint_zen_button<T, O>(
     });
 }
 
+fn header_end_pad(height: f32, control_height: f32, min_pad: f32) -> f32 {
+    ((height - control_height.min(height)) * 0.5).max(min_pad)
+}
+
 fn header_menu_fill(theme: &CapyTheme, state: Interaction) -> Color {
     let text = theme.palette.text;
     if state.is_disabled() { Color::TRANSPARENT }
@@ -259,10 +264,11 @@ fn paint_header_menu_bar<T, O>(
         item(ApplicationMenu::Primary, ApplicationMenu::Primary.localized_label(loc).as_ref(), rect);
     } else {
         let height = m.control_height.min(rect.height);
+        let pad = header_end_pad(rect.height, height, m.header_menu_bar_pad);
         let strip = Rect::new(rect.x, rect.y + (rect.height - height) * 0.5, rect.width, height);
         let labels = ApplicationMenu::ALL.map(|menu| menu.localized_label(loc));
         let widths = labels.each_ref().map(|label| header_menu_item_width(label, m));
-        fit_strip(strip, m.header_menu_bar_pad, m.header_menu_bar_gap, 24.0, widths, |idx, r| {
+        fit_strip(strip, pad, m.header_menu_bar_gap, 24.0, widths, |idx, r| {
             item(ApplicationMenu::ALL[idx], labels[idx].as_ref(), r);
         });
     }
@@ -306,7 +312,11 @@ pub fn paint_workspace_switcher<T, O>(
         return;
     }
     let pill_h = m.control_height.min(spec.rect.height);
-    let pad = m.spacing.pad_compact;
+    let pad = if spec.compact {
+        header_end_pad(spec.rect.height, pill_h, m.spacing.pad_compact)
+    } else {
+        m.spacing.pad_compact
+    };
     let gap = m.header_menu_bar_gap;
     let radius = (pill_h * 0.5).min(m.radius.control);
     if spec.compact {
@@ -1062,10 +1072,13 @@ pub(super) struct OptionWidthSpec<'a> {
     pub lone_slider: bool,
     pub toolbar: bool,
     pub tile_size: f32,
+    pub lane_height: f32,
 }
 
 pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme, loc: &Localizer) -> f32 {
     let m = &theme.metrics;
+    let clearance = ((spec.lane_height - m.control_height) * 0.5).max(CANVAS_BAR_CLEARANCE);
+    let extra_clearance = (clearance - CANVAS_BAR_CLEARANCE).max(0.0) * 2.0;
     let text_w = |text: &str| measure_text_style(text, m.typography.label, None, Some(1))[0].ceil();
     let choice_text_w = |text: &str| {
         let w = text_w(text);
@@ -1082,17 +1095,17 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
         let val_w = numeric.width_samples(true).iter().map(|s| num_w(s)).fold(num_w("888"), f32::max);
         let base = match face {
             Some(layer_ui::CanvasBarFace::ColorTrack(_)) => return (116.0 + val_w + 18.0).max(148.0).ceil(),
-            Some(layer_ui::CanvasBarFace::ScalarGlyph) => (m.icon.md + m.spacing.md + val_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(96.0),
-            _ => (text_w(label) + m.spacing.md + val_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(118.0),
+            Some(layer_ui::CanvasBarFace::ScalarGlyph) => (m.icon.md + m.spacing.md + val_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(96.0) + extra_clearance,
+            _ => (text_w(label) + m.spacing.md + val_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(118.0) + extra_clearance,
         };
-        if spec.lone_slider { base.max(240.0).ceil() } else { base.ceil() }
+        if spec.lone_slider { base.max(240.0 + extra_clearance).ceil() } else { base.ceil() }
     };
     let tiles_w = |count: usize| {
         let count = count.max(1);
         count as f32 * spec.tile_size + count.saturating_sub(1) as f32 * CANVAS_BAR_GAP
     };
     let dropdown_w = |widest: f32| {
-        (widest + m.icon.chevron + m.spacing.sm + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+        ((widest + m.icon.chevron + m.spacing.sm + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT) + extra_clearance).ceil()
     };
     match spec.option {
         ToolOption::Numeric(field) => match face {
@@ -1112,17 +1125,17 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
                 field.numeric.width_samples(false).iter().map(|s| num_w(s)).fold(0.0_f32, f32::max)
             };
             let range_w = end_w(lo) + num_w(" – ") + end_w(hi);
-            let base = (range_w + m.spacing.md * 4.0 + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(132.0);
-            if spec.lone_slider { base.max(240.0).ceil() } else { base.ceil() }
+            let base = (range_w + m.spacing.md * 4.0 + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(132.0) + extra_clearance;
+            if spec.lone_slider { base.max(240.0 + extra_clearance).ceil() } else { base.ceil() }
         }
-        ToolOption::Gradient(_) => (150.0 + CANVAS_BAR_CLEARANCE * 2.0).ceil(),
+        ToolOption::Gradient(_) => (150.0 + clearance * 2.0).ceil(),
         ToolOption::Checklist { label, .. } => {
             let icon_w = if spec.icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
             dropdown_w(text_w(label) + icon_w)
         }
         ToolOption::Choice { segmented, items, .. } => {
             if face == Some(layer_ui::CanvasBarFace::Caption) {
-                return (text_w(spec.label) + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil();
+                return ((text_w(spec.label) + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT) + extra_clearance).ceil();
             }
             if face == Some(layer_ui::CanvasBarFace::ColorDots) {
                 return tiles_w(items.len());
@@ -1145,7 +1158,7 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
             } else {
                 let caption = if spec.label.is_empty() { items.first().map_or("", |c| c.label.as_ref()) } else { spec.label };
                 let icon_w = if icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
-                (choice_text_w(caption) + icon_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+                ((choice_text_w(caption) + icon_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT) + extra_clearance).ceil()
             }
         }
         ToolOption::Property { control, .. } => match &control.kind {
@@ -1154,7 +1167,7 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
             }
             layer_ui::PropertyKind::Choice { options } => dropdown_w(options.iter().map(|c| text_w(c)).fold(0.0_f32, f32::max)),
             layer_ui::PropertyKind::Toggle | layer_ui::PropertyKind::Color { .. } => spec.tile_size,
-            layer_ui::PropertyKind::Gradient => (150.0 + CANVAS_BAR_CLEARANCE * 2.0).ceil(),
+            layer_ui::PropertyKind::Gradient => (150.0 + clearance * 2.0).ceil(),
             layer_ui::PropertyKind::Curve => 240.0,
         },
         ToolOption::Levels { .. } => 300.0,
@@ -1165,7 +1178,7 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
             } else {
                 let caption = if spec.label.is_empty() { state.label.as_ref() } else { spec.label };
                 let icon_w = if icon.is_some() { m.icon.md + m.spacing.md } else if *checkable && spec.toolbar { m.control_height } else { 0.0 };
-                (text_w(caption) + icon_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+                ((text_w(caption) + icon_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT) + extra_clearance).ceil()
             }
         }
     }
@@ -1182,6 +1195,7 @@ pub fn settings_item_width(item: &CanvasBarItem, theme: &CapyTheme, loc: &Locali
         lone_slider,
         toolbar: false,
         tile_size: CANVAS_BAR_HEIGHT,
+        lane_height: CANVAS_BAR_HEIGHT,
     }, theme, loc)
 }
 
@@ -1281,9 +1295,8 @@ pub fn paint_brush_loading_bar<T, O>(
 
 pub fn canvas_bar_control_rect(slot: Rect, theme: &CapyTheme) -> Rect {
     let h = theme.metrics.control_height.min(slot.height);
-    let pad_y = ((slot.height - h) * 0.5).max(0.0);
-    let pad_x = pad_y.min(CANVAS_BAR_CLEARANCE);
-    Rect::new(slot.x + pad_x, slot.y + pad_y, (slot.width - pad_x * 2.0).max(0.0), h)
+    let pad = ((slot.height - h) * 0.5).max(0.0);
+    Rect::new(slot.x + pad, slot.y + pad, (slot.width - pad * 2.0).max(0.0), h)
 }
 
 pub fn canvas_bar_count_rects(slot: Rect, theme: &CapyTheme) -> (Rect, Rect, Rect) {
@@ -2420,7 +2433,7 @@ mod tests {
         };
         let measure = |option: &layer_ui::ToolOption, icon, toolbar, theme: &CapyTheme| measure_option_width(&OptionWidthSpec {
             option, face: Some(layer_ui::CanvasBarFace::ChoiceWord), icon, icon_only: false, label: "",
-            has_setting: true, lone_slider: false, toolbar, tile_size: CANVAS_BAR_HEIGHT,
+            has_setting: true, lone_slider: false, toolbar, tile_size: CANVAS_BAR_HEIGHT, lane_height: CANVAS_BAR_HEIGHT,
         }, theme, &loc);
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let icon_w = theme.metrics.icon.md + theme.metrics.spacing.md;
@@ -2625,6 +2638,126 @@ mod tests {
         assert_eq!(shifted.zen_button.y, base.zen_button.y + 28.0);
         for (a, b) in base.bars.iter().zip(&shifted.bars) {
             assert_eq!(b.bounds.y, a.bounds.y + 28.0);
+        }
+    }
+
+    #[test]
+    fn title_bar_menu_labels_and_compact_workspaces_keep_concentric_end_insets() {
+        let theme = CapyTheme::light_default();
+        with_shared_measurer(|measure| {
+            measure.fonts().wait_until_ready();
+            measure.sync_fonts();
+        });
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let workspaces = [
+            layer_ui::WorkspaceChoice { id: "Sketch".into(), name: "Sketch".into() },
+            layer_ui::WorkspaceChoice { id: "Paint".into(), name: "Paint".into() },
+            layer_ui::WorkspaceChoice { id: "Vector".into(), name: "Vector".into() },
+        ];
+        let mut small_menu_widths = Vec::new();
+        let mut small_compact_inner = 0.0_f32;
+        for size in [layer_ui::HeaderSize::Small, layer_ui::HeaderSize::Medium, layer_ui::HeaderSize::Large] {
+            let mut header = layer_ui::HeaderLayout::default();
+            header.size = size;
+            let menu_id = header.entries().find(|e| e.item == layer_ui::HeaderItem::MenuLabels).unwrap().id;
+            let model = HeaderModel {
+                header: &header,
+                loc: &loc,
+                tabs: &[],
+                workspaces: &workspaces,
+                platform: layer_ui::Platform::Gtk,
+                insets: [0.; 3],
+                fullscreen: false,
+                gallery_available: true,
+                editing: false,
+                has_options: false,
+            };
+            let resolved = model.resolve(1600.0, WindowChromeState::default(), &CAPY_METRICS, None, WindowControlOrder::default());
+            assert!(!resolved.compact.contains(&menu_id), "{size:?} menu labels stay uncollapsed");
+            let menu_rect = crate::bounds_to_rect(resolved.items.iter().find(|m| m.id == menu_id).unwrap().bounds);
+            let outer_r = menu_rect.height * 0.5;
+            let mut item_rects = Vec::new();
+            let _ = capture_cmds([1600.0, 120.0], |ctx| {
+                paint_header_menu_bar(ctx, &theme, menu_rect, None, &loc, None, |_, _, _, r| {
+                    item_rects.push(r);
+                    Interaction::NONE
+                });
+            });
+            assert_eq!(item_rects.len(), ApplicationMenu::ALL.len());
+            let first = item_rects[0];
+            let last = *item_rects.last().unwrap();
+            let left_gap = first.x - menu_rect.x;
+            let right_gap = menu_rect.max_x() - last.max_x();
+            let top_gap = first.y - menu_rect.y;
+            let bottom_gap = menu_rect.max_y() - first.max_y();
+            let inner_r = theme.metrics.radius.control.min(first.height * 0.5);
+            assert!((left_gap - top_gap).abs() < 0.01, "{size:?} menu left {left_gap} != top {top_gap}");
+            assert!((right_gap - bottom_gap).abs() < 0.01, "{size:?} menu right {right_gap} != bottom {bottom_gap}");
+            assert!((outer_r - (inner_r + left_gap)).abs() < 0.01, "{size:?} menu outer {outer_r} != {inner_r} + {left_gap}");
+            if size == layer_ui::HeaderSize::Small {
+                small_menu_widths = item_rects.iter().map(|r| r.width).collect();
+            } else {
+                for (i, r) in item_rects.iter().enumerate() {
+                    assert!(
+                        (r.width - small_menu_widths[i]).abs() < 0.01,
+                        "{size:?} menu label {i} squeezed from {} to {}",
+                        small_menu_widths[i],
+                        r.width,
+                    );
+                }
+            }
+
+            let mut crowded = layer_ui::HeaderLayout::default();
+            crowded.size = size;
+            let tool = layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush } };
+            crowded.add(layer_ui::HeaderZone::Right, None, &[tool; 6]).unwrap();
+            let ws_id = crowded.entries().find(|e| e.item == layer_ui::HeaderItem::Workspaces).unwrap().id;
+            let ws_model = HeaderModel { header: &crowded, ..model };
+            let ws_resolved = ws_model.resolve(720.0, WindowChromeState::default(), &CAPY_METRICS, None, WindowControlOrder::default());
+            assert!(ws_resolved.compact.contains(&ws_id), "{size:?} workspaces compacted");
+            let ws_rect = crate::bounds_to_rect(ws_resolved.items.iter().find(|m| m.id == ws_id).unwrap().bounds);
+            let ws_outer_r = ws_rect.height * 0.5;
+            let mut compact_rect = None;
+            let _ = capture_cmds([600.0, 120.0], |ctx| {
+                paint_workspace_switcher(
+                    ctx,
+                    &theme,
+                    &WorkspaceSwitcherSpec {
+                        rect: ws_rect,
+                        compact: true,
+                        choices: &workspaces,
+                        active_idx: Some(0),
+                        ready: true,
+                        fallback_title: "Workspaces",
+                        has_options: false,
+                        inherited_ink: None,
+                    },
+                    |_, target, r| {
+                        if target == WorkspaceSwitcherTarget::Compact {
+                            compact_rect = Some(r);
+                        }
+                        Interaction::NONE
+                    },
+                );
+            });
+            let compact_rect = compact_rect.expect("compact switcher pill");
+            let ws_left = compact_rect.x - ws_rect.x;
+            let ws_right = ws_rect.max_x() - compact_rect.max_x();
+            let ws_top = compact_rect.y - ws_rect.y;
+            let ws_bottom = ws_rect.max_y() - compact_rect.max_y();
+            let ws_inner_r = theme.metrics.radius.control.min(compact_rect.height * 0.5);
+            assert!((ws_left - ws_top).abs() < 0.01, "{size:?} compact ws left {ws_left} != top {ws_top}");
+            assert!((ws_right - ws_bottom).abs() < 0.01, "{size:?} compact ws right {ws_right} != bottom {ws_bottom}");
+            assert!((ws_outer_r - (ws_inner_r + ws_left)).abs() < 0.01, "{size:?} compact ws outer {ws_outer_r} != {ws_inner_r} + {ws_left}");
+            if size == layer_ui::HeaderSize::Small {
+                small_compact_inner = compact_rect.width;
+            } else {
+                assert!(
+                    (compact_rect.width - small_compact_inner).abs() < 0.01,
+                    "{size:?} compact ws inner width shrank from {small_compact_inner} to {}",
+                    compact_rect.width,
+                );
+            }
         }
     }
 }
