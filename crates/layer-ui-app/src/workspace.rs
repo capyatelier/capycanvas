@@ -182,7 +182,7 @@ impl WorkspaceDrag {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WorkspaceClickTarget { Divider(u32), Group(u32), CollapsedColumn(u32) }
+enum WorkspaceClickTarget { Group(u32), CollapsedColumn(u32) }
 
 #[derive(Clone, Debug)]
 struct EdgeDrag { anchor: [f32;2], motion: Option<EdgeMotion> }
@@ -192,6 +192,7 @@ pub struct WorkspaceController {
     edge_drag: Option<EdgeDrag>,
     drag: Option<DirectDrag<WorkspaceDrag>>,
     last_click: DoubleClickTracker<WorkspaceClickTarget>,
+    edge_clicks: DoubleClickTracker<u32>,
     pub(crate) zoom: crate::zoom::ZoomPopoverState,
     pub(crate) tabs: DockTabScroll,
     size_transitions: DockLayoutMotion,
@@ -200,6 +201,11 @@ pub struct WorkspaceController {
 }
 impl WorkspaceController {
     pub fn new() -> Self { Self::default() }
+    pub(crate) fn begin_edge_tap(&mut self, id: u32, ev: &PointerEvent) { self.last_click.clear(); self.edge_clicks.press(id, ev); }
+    pub(crate) fn clear_edge_tap(&mut self) { self.edge_clicks.clear(); }
+    pub(crate) fn update_edge_tap(&mut self, ev: &PointerEvent, eligible_up: bool) -> Option<UiAction> {
+        self.edge_clicks.tap(ev, eligible_up && self.edge_drag.is_none()).map(|id| UiAction::ResetColumnWidth { id, viewport: ev.viewport })
+    }
     pub(crate) fn has_size_transition(&self) -> bool {
         self.size_transitions.is_active() || self.edge_drag.as_ref().and_then(|e| e.motion.as_ref()).is_some_and(EdgeMotion::moving)
     }
@@ -404,6 +410,7 @@ impl WorkspaceController {
                         (edge == target).then_some((ctk::RoutedHit { owner: *owner, target: *hit }, *bounds))
                     });
                     let Some(binding) = binding else { return P::Cancelled };
+                    ctx.state_mut().workspace.edge_clicks.clear();
                     ctx.state_mut().workspace.edge_drag = Some(EdgeDrag { anchor: grab.anchor(ev.pos),
                         motion: (!rail).then(|| EdgeMotion::new(*grab, ev.pos, ev.now_ns)) });
                     P::Accepted(binding)
@@ -479,22 +486,21 @@ impl WorkspaceController {
                     Update::intent(start_drag(state, kind, original, pos)).with_capture()
                 }
                 Some(P::GroupGrip { group, .. } | P::TabStripDrag { group }) => {
-                    if state.workspace.last_click.record(CT::Group(group), ev.pos, ev.now_ns) {
-                        state.workspace.resize_start = layout.resolved.as_ref()
-                            .and_then(|r| r.groups.iter().find(|g| g.id == group)).map(|g| (group, g.bounds,
-                                state.shell.next_action_seq()));
-                        return ui(UiAction::DoubleClickPanelHandle { group, viewport: vp });
-                    }
-                    let Some(intent) = ev.container_drag().and_then(|container| start_group_drag(state, group, DockItem::Group { group }, None, container))
-                        else { return Update::ignored() };
+                    state.workspace.edge_clicks.clear();
+                    state.workspace.last_click.press(CT::Group(group), ev);
+                    let Some(intent) = ev.container_drag().and_then(|container| start_group_drag(state, group, DockItem::Group { group }, None, container)) else {
+                        return if state.workspace.last_click.is_pending() { Update::consumed().with_capture() } else { Update::ignored() };
+                    };
                     Update::intent(intent).with_capture()
                 }
                 Some(P::PanelTab { group, panel, index, .. }) => {
+                    state.workspace.last_click.clear();
                     let Some(drag) = ev.container_drag().and_then(|container| start_group_drag(state, group, DockItem::Panel { panel }, Some(index), container))
                         else { return Update::ignored() };
                     if state.workspace.tab_press_pending() { Update::consumed().with_capture() } else { Update::intent(drag).with_capture() }
                 }
                 Some(P::FloatingResize { group, edge }) => {
+                    state.workspace.last_click.clear();
                     let start_bounds = layout.resolved.as_ref()
                         .and_then(|r| r.groups.iter().find(|g| g.id == group)).map_or_default(|g| g.bounds);
                     let Some(original) = presented_resolver() else { return Update::consumed() };
@@ -502,14 +508,13 @@ impl WorkspaceController {
                     Update::intent(start_drag(state, kind, original, pos)).with_capture()
                 }
                 Some(P::CollapsedColumnGrip { column, .. } | P::CollapsedColumnBody { column, .. }) => {
+                    state.workspace.edge_clicks.clear();
+                    state.workspace.last_click.press(CT::CollapsedColumn(column), ev);
                     let column_placement = || layout.resolved.as_ref()
                         .and_then(|r| r.collapsed.iter().find(|c| c.id == column));
-                    if state.workspace.last_click.record(CT::CollapsedColumn(column), ev.pos, ev.now_ns)
-                        && let Some(col) = column_placement()
-                    {
-                        return ui(col.expand_action());
-                    }
-                    let Some(container) = ev.container_drag() else { return Update::consumed() };
+                    let Some(container) = ev.container_drag() else {
+                        return if state.workspace.last_click.is_pending() { Update::consumed().with_capture() } else { Update::consumed() };
+                    };
                     let Some(original) = presented_resolver() else { return Update::consumed() };
                     let Some(origin_bounds) = column_placement().map(|c| c.bounds) else { return Update::consumed() };
                     let kind = D::WorkspaceItem {
@@ -541,6 +546,21 @@ impl WorkspaceController {
             PointerPhase::Move | PointerPhase::Up => {
                 let up = ev.phase == PointerPhase::Up;
                 if up { state.workspace.edge_drag = None; }
+                let had_pending_handle = state.workspace.last_click.is_pending();
+                if let Some(clicked) = state.workspace.last_click.tap(ev, true) {
+                    let mut out = state.workspace.cancel_interaction(ev, &layout.tabs, state.shell.next_action_seq());
+                    match clicked {
+                        CT::Group(group) => {
+                            state.workspace.resize_start = layout.resolved.as_ref()
+                                .and_then(|r| r.groups.iter().find(|g| g.id == group)).map(|g| (group, g.bounds, state.shell.next_action_seq()));
+                            out.merge(ui(UiAction::DoubleClickPanelHandle { group, viewport: vp }));
+                        }
+                        CT::CollapsedColumn(column) => if let Some(col) = layout.resolved.as_ref().and_then(|r| r.collapsed.iter().find(|c| c.id == column)) {
+                            out.merge(ui(col.expand_action()));
+                        },
+                    }
+                    return out.with_release();
+                }
                 let reduced = state.motion.reduced_motion();
                 if let Some(swipe) = state.drawer_swipe.as_mut().filter(|swipe| swipe.held()) {
                     if !up {
@@ -550,7 +570,11 @@ impl WorkspaceController {
                     return release_drawer_swipe(state, Some(ev.pos[0]), ev.device_ns, ev.now_ns).map_or_else(Update::consumed, cust).with_release().with_rebuild();
                 }
                 let Some(drag) = state.workspace.drag.as_mut().filter(|d| d.is_held()) else {
-                    return Update::ignored();
+                    return if had_pending_handle {
+                        if up { Update::consumed().with_release() } else { Update::consumed() }
+                    } else {
+                        Update::ignored()
+                    };
                 };
                 let (phase, delta) = if up {
                     drag.release_free_at(pos, ev.device_ns, ev.now_ns, state.shell.next_action_seq());
@@ -587,6 +611,8 @@ impl WorkspaceController {
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
                 state.workspace.edge_drag = None;
+                state.workspace.last_click.clear();
+                state.workspace.edge_clicks.clear();
                 let closing = release_drawer_swipe(state, None, ev.device_ns, ev.now_ns);
                 let mut update = state.workspace.cancel_interaction(ev, &layout.tabs, state.shell.next_action_seq());
                 if let Some(action) = closing { update.push_intent(AppIntent::from(UiAction::Customize { action })); }
@@ -672,13 +698,17 @@ fn edge_contact(layout: &crate::host::LayoutTree, target: LocalHit, rect: Rect, 
     }
 }
 
-pub(crate) fn edge_reset(state: &mut HostState, layout: &crate::host::LayoutTree, target: LocalHit, rect: Rect, ev: &PointerEvent) -> Option<UiAction> {
-    if matches!(layout.parts.workspace(target), Some(WorkspacePart::CollapsedColumnIcon { .. })) || plain_button(layout, target) { return None; }
+pub(crate) fn eligible_edge_reset(state: &HostState, layout: &crate::host::LayoutTree, target: LocalHit, rect: Rect, ev: &PointerEvent) -> Option<u32> {
+    if ev.source.contact_device().is_none()
+        || matches!(layout.parts.workspace(target), Some(WorkspacePart::CollapsedColumnIcon { .. }))
+        || plain_button(layout, target)
+    {
+        return None;
+    }
     let resolved = layout.resolved.as_ref()?;
     let id = resolved.edge_reset_at(ev.pos, layer_ui_kit::pointer_kind(ev.source)?, edge_contact(layout, target, rect, ev.pos)?)?;
     let column = resolved.dividers.iter().any(|d| d.id == id && d.axis == Axis::Horizontal);
-    (column && state.workspace.edge_drag.is_none() && state.workspace.last_click.record(WorkspaceClickTarget::Divider(id), ev.pos, ev.now_ns))
-        .then_some(UiAction::ResetColumnWidth { id, viewport: ev.viewport })
+    (column && state.workspace.edge_drag.is_none()).then_some(id)
 }
 
 fn presented_resolver(layout: &crate::host::LayoutTree) -> Option<Arc<LayoutResolveInput<'static>>> {
@@ -2386,12 +2416,17 @@ mod tests {
         let released = snap(&mut session, Some(&s0), 2);
         host.update_snapshot(released.clone(), 30_000_000);
         host.build_scene(vp, 1.0, Some(true), 30_000_000);
-        let dbl = host.pointer_event(ContactPhase::Down, PointerButton::Primary, grip_pt, vp, 80_000_000);
+        let dbl_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, grip_pt, vp, 80_000_000);
+        assert!(!dbl_down.ui_actions().any(|a| matches!(
+            a,
+            UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { collapsed: false, .. } }
+        )));
+        let dbl = host.pointer_event(ContactPhase::Up, PointerButton::Primary, grip_pt, vp, 90_000_000);
         assert!(dbl.ui_actions().any(|a| matches!(
             a,
             UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { collapsed: false, .. } }
         )));
-        for action in dbl.into_ui_actions() { session.dispatch(action).unwrap(); }
+        for action in dbl_down.into_ui_actions().chain(dbl.into_ui_actions()) { session.dispatch(action).unwrap(); }
         let s1 = snap(&mut session, Some(&released), 3);
         assert!(s1.layout_input.resolve(vp).groups.iter().any(|g| g.id == layers_group), "owner expanded requested Layers group");
         host.update_snapshot(s1.clone(), 80_000_000);

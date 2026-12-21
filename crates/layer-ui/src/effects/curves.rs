@@ -71,13 +71,30 @@ impl CurveDomain {
         }
     }
 }
+pub const CURVE_PICK_RADIUS_PRECISE: f32 = 8.0;
+pub const CURVE_PICK_RADIUS_FINGER: f32 = 16.0;
+
+pub const fn curve_pick_radius(kind: crate::PointerKind) -> f32 {
+    match kind {
+        crate::PointerKind::Touch => CURVE_PICK_RADIUS_FINGER,
+        crate::PointerKind::Mouse | crate::PointerKind::Pen => CURVE_PICK_RADIUS_PRECISE,
+    }
+}
+
 pub(super) use layer_core::curves::curve_point_between as point_between;
-pub(crate) fn hit(points:&[[f32;2]],point:[f32;2],extent:[f32;2])->Option<usize> {
-    if extent.iter().any(|x|!x.is_finite() || *x<=0.) || point.iter().any(|x|!x.is_finite()) {return None;}
+pub(crate) fn hit_within(points:&[[f32;2]],point:[f32;2],extent:[f32;2],radius:f32)->Option<usize> {
+    if extent.iter().any(|x|!x.is_finite() || *x<=0.) || point.iter().any(|x|!x.is_finite()) || !radius.is_finite() || radius<=0. {return None;}
+    let limit = radius * radius;
     points.iter().enumerate().filter_map(|(index,p)| {
         let dx=p[0]*extent[0]-point[0];let dy=(1.-p[1])*extent[1]-point[1];let distance=dx*dx+dy*dy;
-        (distance<=64.).then_some((index,distance))
+        (distance<=limit).then_some((index,distance))
     }).min_by(|a,b|a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))).map(|(index,_)|index)
+}
+pub(crate) fn removable_hit(points:&[[f32;2]],first_point:Option<[f32;2]>,point:[f32;2],extent:[f32;2],radius:f32)->Option<usize> {
+    let index = hit_within(points, point, extent, radius)?;
+    if index == 0 || index + 1 == points.len() { return None; }
+    if let Some(first) = first_point && hit_within(points, first, extent, radius) != Some(index) { return None; }
+    Some(index)
 }
 pub(crate) fn numeric_point(points:&[[f32;2]],index:usize,axis:CurveAxis,domain:CurveDomain,value:f64)->Option<[f32;2]> {
     let mut point=*points.get(index)?;
@@ -109,8 +126,8 @@ pub(crate) fn numeric_point(points:&[[f32;2]],index:usize,axis:CurveAxis,domain:
         assert_eq!(point_between(0.,x,x.next_up().next_up()),Some(x.next_up()));
     }
     #[test] fn closest_hit_uses_logical_pixels_and_lower_tie_index() {
-        let p=[[0.4,0.5],[0.6,0.5]];assert_eq!(hit(&p,[50.,50.],[100.,100.]),None);
-        assert_eq!(hit(&p,[5.,5.],[10.,10.]),Some(0));assert_eq!(hit(&p,[60.,50.],[100.,100.]),Some(1));
+        let p=[[0.4,0.5],[0.6,0.5]];assert_eq!(hit_within(&p,[50.,50.],[100.,100.],CURVE_PICK_RADIUS_PRECISE),None);
+        assert_eq!(hit_within(&p,[5.,5.],[10.,10.],CURVE_PICK_RADIUS_PRECISE),Some(0));assert_eq!(hit_within(&p,[60.,50.],[100.,100.],CURVE_PICK_RADIUS_PRECISE),Some(1));
     }
     #[test] fn numeric_endpoint_input_is_refused_without_mutating_points() {
         let points=[[0.,0.],[0.5,0.5],[1.,1.]];assert!(numeric_point(&points,0,CurveAxis::Input,CurveDomain::Encoded,0.1).is_none());

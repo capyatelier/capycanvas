@@ -7,8 +7,13 @@ use crate::text_edit::KeyModifiers;
 use crate::update::{PressGrant, Update};
 use crate::widget::scrollbar::ScrollAreaKey;
 
-pub const DEFAULT_DOUBLE_CLICK_NS: u64 = 350_000_000;
+pub const DEFAULT_DOUBLE_CLICK_NS: u64 = contact_gestures::DEFAULT_DOUBLE_CLICK_NS;
+pub const TOUCH_DOUBLE_TAP_NS: u64 = contact_gestures::TOUCH_DOUBLE_TAP_NS;
 pub const DEFAULT_DOUBLE_CLICK_DIST: f32 = 8.0;
+pub const CONTROL_DOUBLE_TAP_DIST: f32 = 100.0;
+pub const LARGE_CONTROL_DOUBLE_TAP_DIST: f32 = 150.0;
+pub const LARGE_WINDOW_SHORT_SIDE: f32 = 720.0;
+pub const LARGE_WINDOW_LONG_SIDE: f32 = 960.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MouseButton {
@@ -91,6 +96,7 @@ pub struct PointerEvent {
     pub gesture: Option<contact_gestures::Intent>,
     pub now_ns: u64,
     slop: f32,
+    pub double_click: DoubleClickPolicy,
     window_leave: bool,
     activation: Option<Activation>,
     container: Option<ContainerDrag>,
@@ -163,7 +169,9 @@ impl PointerEvent {
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false, primary_modifier: crate::text_edit::PrimaryModifier::Control },
             press_grant: Cell::new(None),
             device_ns: now_ns, gesture: None,
-            now_ns, slop: contact_gestures::Policy::logical(1.).slop, window_leave: false, activation: None, container: None, click_count: 0,
+            now_ns, slop: contact_gestures::Policy::logical(1.).slop,
+            double_click: DoubleClickPolicy { interval_ns: DEFAULT_DOUBLE_CLICK_NS, distance: DEFAULT_DOUBLE_CLICK_DIST },
+            window_leave: false, activation: None, container: None, click_count: 0,
         }
     }
 
@@ -217,11 +225,16 @@ impl PointerEvent {
 
     pub fn moved_past(&self, origin: [f32; 2]) -> bool { contact_gestures::Axis::motion(origin, self.pos, self.slop).is_some() }
 
-    pub(crate) const fn with_slop(mut self, slop: f32) -> Self { self.slop = slop; self }
+    pub const fn with_slop(mut self, slop: f32) -> Self { self.slop = slop; self }
 
     pub const fn with_device_ns(mut self, device_ns: u64) -> Self { self.device_ns = device_ns; self }
 
     pub const fn with_window_leave(mut self, window_leave: bool) -> Self { self.window_leave = window_leave; self }
+
+    pub const fn with_double_click(mut self, policy: DoubleClickPolicy) -> Self {
+        self.double_click = policy;
+        self
+    }
 
     pub const fn is_window_leave(&self) -> bool { self.window_leave || matches!(self.phase, PointerPhase::Leave) }
 
@@ -270,7 +283,7 @@ impl PointerEvent {
             modifiers: self.modifiers,
             press_grant: Cell::new(None),
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
-            slop: self.slop, window_leave: false, activation: None, container: None, click_count: 0,
+            slop: self.slop, double_click: self.double_click, window_leave: false, activation: None, container: None, click_count: 0,
         }
     }
 }
@@ -278,17 +291,29 @@ impl PointerEvent {
 #[derive(Clone, Copy, Debug)]
 struct ClickRecord<T> {
     target: T,
+    device: Option<ContactDevice>,
     pos: [f32; 2],
     time_ns: u64,
     count: u32,
 }
 
 impl<T: PartialEq> ClickRecord<T> {
-    fn repeated_by(&self, target: &T, pos: [f32; 2], now_ns: u64, policy: DoubleClickPolicy) -> bool {
+    fn matches(&self, target: &T, device: Option<ContactDevice>, pos: [f32; 2], time_ns: u64, policy: DoubleClickPolicy) -> bool {
+        let dist = (pos[0] - self.pos[0]).hypot(pos[1] - self.pos[1]);
         self.target == *target
-            && now_ns.saturating_sub(self.time_ns) <= policy.interval_ns
-            && (pos[0] - self.pos[0]).hypot(pos[1] - self.pos[1]) <= policy.distance
+            && self.device == device
+            && time_ns >= self.time_ns
+            && time_ns - self.time_ns <= policy.interval_ns
+            && dist.is_finite()
+            && dist < policy.distance
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum MultiTap {
+    #[default]
+    Target,
+    Within { finger: f32, precise: f32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -311,51 +336,174 @@ impl DoubleClickPolicy {
                 Self { distance: self.distance.max(DEFAULT_DOUBLE_CLICK_DIST), ..self },
         }
     }
+
+    pub fn control_distance(viewport: [f32; 2]) -> f32 {
+        if viewport[0].min(viewport[1]) >= LARGE_WINDOW_SHORT_SIDE
+            && viewport[0].max(viewport[1]) >= LARGE_WINDOW_LONG_SIDE
+        { LARGE_CONTROL_DOUBLE_TAP_DIST } else { CONTROL_DOUBLE_TAP_DIST }
+    }
+
+    pub fn resolve(self, source: PointerSource, viewport: [f32; 2], mode: MultiTap) -> Self {
+        let interval_ns = contact_gestures::double_tap_interval_ns(
+            matches!(source, PointerSource::Mouse { .. }), Some(self.interval_ns),
+        );
+        let distance = match mode {
+            MultiTap::Target => Self::control_distance(viewport),
+            MultiTap::Within { finger, precise } => if source.is_touch() { finger } else { precise },
+        };
+        Self { interval_ns, distance }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingTap<T> {
+    target: T,
+    lane: ContactLane,
+    down_pos: [f32; 2],
+    moved: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct DoubleClickTracker<T = ()> {
     last: Option<ClickRecord<T>>,
+    pending: Option<PendingTap<T>>,
 }
 
 impl<T> Default for DoubleClickTracker<T> {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 impl<T> DoubleClickTracker<T> {
-    pub const fn new() -> Self {
-        Self { last: None }
-    }
+    pub const fn new() -> Self { Self { last: None, pending: None } }
 
     pub fn clear(&mut self) {
         self.last = None;
+        self.pending = None;
     }
 
-    pub fn record(&mut self, target: T, pos: [f32; 2], now_ns: u64) -> bool
+    pub fn is_pending(&self) -> bool { self.pending.is_some() }
+
+    pub fn last_target(&self) -> Option<&T> { self.last.as_ref().map(|prev| &prev.target) }
+
+    pub fn press(&mut self, target: T, event: &PointerEvent) {
+        if event.source.contact_device().is_none() {
+            self.clear();
+            return;
+        }
+        self.pending = Some(PendingTap {
+            target,
+            lane: ContactLane::of(event.source),
+            down_pos: event.pos,
+            moved: false,
+        });
+    }
+
+    pub fn step(&mut self, event: &PointerEvent, eligible_up: bool, mode: MultiTap) -> Option<(T, [f32; 2], [f32; 2])>
     where
         T: PartialEq,
     {
-        self.record_with(target, pos, now_ns, DoubleClickPolicy::default())
+        match event.phase {
+            PointerPhase::Down => None,
+            PointerPhase::Move => {
+                if let Some(p) = self.pending.as_mut()
+                    && p.lane == ContactLane::of(event.source)
+                    && !p.moved
+                    && event.moved_past(p.down_pos)
+                {
+                    p.moved = true;
+                    self.last = None;
+                }
+                None
+            }
+            PointerPhase::Up => {
+                if self.pending.as_ref().is_none_or(|p| p.lane != ContactLane::of(event.source)) {
+                    return None;
+                }
+                let p = self.pending.take()?;
+                if !eligible_up || p.moved || event.moved_past(p.down_pos) {
+                    self.last = None;
+                    return None;
+                }
+                self.record_tap_origin(p.target, p.down_pos, event, mode)
+                    .map(|(target, first)| (target, first, p.down_pos))
+            }
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                self.clear();
+                None
+            }
+        }
+    }
+
+    pub fn tap(&mut self, event: &PointerEvent, eligible_up: bool) -> Option<T>
+    where
+        T: PartialEq,
+    {
+        self.step(event, eligible_up, MultiTap::Target).map(|(target, _, _)| target)
+    }
+
+    fn record_tap_origin(&mut self, target: T, down_pos: [f32; 2], event: &PointerEvent, mode: MultiTap) -> Option<(T, [f32; 2])>
+    where
+        T: PartialEq,
+    {
+        let Some(device) = event.source.contact_device() else {
+            self.last = None;
+            return None;
+        };
+        if !down_pos[0].is_finite() || !down_pos[1].is_finite()
+            || self.last.as_ref().is_some_and(|prev| event.device_ns < prev.time_ns)
+        {
+            self.last = None;
+            return None;
+        }
+        let policy = event.double_click.resolve(event.source, event.viewport, mode);
+        if let Some(prev) = self.last.as_ref().filter(|prev| prev.matches(&target, Some(device), down_pos, event.device_ns, policy)) {
+            let first = prev.pos;
+            self.last = None;
+            return Some((target, first));
+        }
+        self.last = Some(ClickRecord { target, device: Some(device), pos: down_pos, time_ns: event.device_ns, count: 1 });
+        None
     }
 
     pub fn record_with(&mut self, target: T, pos: [f32; 2], now_ns: u64, policy: DoubleClickPolicy) -> bool
     where
         T: PartialEq,
     {
-        let is_double = self.last.as_ref().is_some_and(|prev| prev.repeated_by(&target, pos, now_ns, policy));
-        self.last = (!is_double).then_some(ClickRecord { target, pos, time_ns: now_ns, count: 1 });
+        if self.last.as_ref().is_some_and(|prev| now_ns < prev.time_ns) {
+            self.last = None;
+            return false;
+        }
+        let is_double = self.last.as_ref().is_some_and(|prev| prev.matches(&target, None, pos, now_ns, policy));
+        self.last = (!is_double).then_some(ClickRecord { target, device: None, pos, time_ns: now_ns, count: 1 });
         is_double
     }
 
-    pub fn record_count(&mut self, target: T, pos: [f32; 2], now_ns: u64) -> u32
+    pub fn record_tap(&mut self, target: T, down_pos: [f32; 2], event: &PointerEvent, mode: MultiTap) -> bool
     where
         T: PartialEq,
     {
-        let policy = DoubleClickPolicy::default();
-        let count = self.last.as_ref().filter(|prev| prev.repeated_by(&target, pos, now_ns, policy)).map_or(1, |prev| prev.count + 1);
-        self.last = Some(ClickRecord { target, pos, time_ns: now_ns, count });
+        self.record_tap_origin(target, down_pos, event, mode).is_some()
+    }
+
+    pub fn record_count(&mut self, target: T, event: &PointerEvent, mode: MultiTap) -> u32
+    where
+        T: PartialEq,
+    {
+        let Some(device) = event.source.contact_device() else {
+            self.last = None;
+            return 0;
+        };
+        if !event.pos[0].is_finite() || !event.pos[1].is_finite()
+            || self.last.as_ref().is_some_and(|prev| event.device_ns < prev.time_ns)
+        {
+            self.last = None;
+            return 1;
+        }
+        let policy = event.double_click.resolve(event.source, event.viewport, mode);
+        let count = self.last.as_ref()
+            .filter(|prev| prev.matches(&target, Some(device), event.pos, event.device_ns, policy))
+            .map_or(1, |prev| prev.count.saturating_add(1));
+        self.last = Some(ClickRecord { target, device: Some(device), pos: event.pos, time_ns: event.device_ns, count });
         count
     }
 }

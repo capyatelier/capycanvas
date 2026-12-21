@@ -218,7 +218,7 @@ pub use renderer_lifecycle::ThumbnailRequests;
 pub use document_files::*;
 pub use effects::{
     GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact, AdjustmentChoice, EffectAction, FilterCategoryChoice, FilterPickerAction, FilterPickerState, FilterScope,
-    LayerPropertiesView, LayerPaper, PaperPickerView, PaperTileView, PropertyDisclosure, LayerDrawerSizing, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain,
+    LayerPropertiesView, LayerPaper, PaperPickerView, PaperTileView, PropertyDisclosure, LayerDrawerSizing, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CURVE_PICK_RADIUS_FINGER, CURVE_PICK_RADIUS_PRECISE, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, curve_pick_radius,
 };
 
 #[derive(Clone, Copy)]
@@ -4602,6 +4602,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::Effect { action } if self.hold_scrub_value(&action) => (0, true),
             UiAction::Effect { action } => {
                 let trial_target = action.property_owner().is_some_and(|(layer, _)| self.is_filter_trial_target(layer));
+                if let EffectAction::CurveRemoveAt { layer, key, epoch, .. } = &action
+                    && self.curve_action_target(*layer, key, *epoch)
+                    && self.property_editor_for(*layer).contact_index(key).is_some()
+                    && !self.paint_contact_busy()
+                {
+                    self.property_editor_mut_for(*layer).end_contact();
+                    self.cancel_effect_gesture()?;
+                }
                 if !continuing_effect_gesture {
                     self.require_idle()?;
                 }

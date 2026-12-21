@@ -3134,17 +3134,30 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         15_000_000,
     );
-    let arc_dbl = host.pointer_event(
+    let arc_dbl_down = host.pointer_event(
         ContactPhase::Down,
         PointerButton::Primary,
         world_hi,
         [1600.0, 1000.0],
         100_000_000,
     );
+    assert!(!arc_dbl_down.ui_actions().any(|a| matches!(
+        a,
+        UiAction::ScopedColorContact {
+            action: Some(layer_ui::ColorAction::HdrIntensity { stops }), ..
+        } if (*stops - 0.0).abs() < 1e-4
+    )));
+    let arc_dbl = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        world_hi,
+        [1600.0, 1000.0],
+        110_000_000,
+    );
     assert!(arc_dbl.ui_actions().any(|a| matches!(
         a,
         UiAction::ScopedColorContact {
-            phase: ContactPhase::Down, action: Some(layer_ui::ColorAction::HdrIntensity { stops }), ..
+            phase: ContactPhase::Move, action: Some(layer_ui::ColorAction::HdrIntensity { stops }), ..
         } if (*stops - 0.0).abs() < 1e-4
     )));
 
@@ -3288,12 +3301,19 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
         [1600.0, 1000.0],
         20_000_000,
     );
-    let dbl = host.pointer_event(
+    let _ = host.pointer_event(
         ContactPhase::Down,
         PointerButton::Primary,
         rc,
         [1600.0, 1000.0],
         100_000_000,
+    );
+    let dbl = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        rc,
+        [1600.0, 1000.0],
+        105_000_000,
     );
     assert!(dbl.ui_actions().any(|a| matches!(
         a,
@@ -7629,7 +7649,10 @@ fn stationary_layer_name_double_click_updates_cursor_only_when_editor_is_present
             host.presented_hover(sample, time);
         }
         assert!(snap.document.layers.iter().any(|layer| layer.id == id && layer.selected));
-        let second = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 80_000_000);
+        let second_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 79_000_000);
+        assert!(!second_down.ui_actions().any(|action| matches!(action,
+            UiAction::Layer { action: LayerAction::BeginRename { .. } })));
+        let second = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 80_000_000);
         assert!(second.ui_actions().any(|action| matches!(action,
             UiAction::Layer { action: LayerAction::BeginRename { id: target } } if *target == id)));
         for action in second.into_ui_actions() { session.dispatch(action).unwrap(); seq += 1; }
@@ -7645,7 +7668,6 @@ fn stationary_layer_name_double_click_updates_cursor_only_when_editor_is_present
         assert!(editor.contains(pt));
         host.presented_hover(sample, 81_000_000);
         assert_eq!(host.desired_cursor(), CursorIcon::Text, "no pointer motion after the editor replaces the row");
-        let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 82_000_000);
 
         let cancelled = host.key_event(&KeyPress {
             keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default(),
@@ -7713,6 +7735,7 @@ fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_foc
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 1_000_000);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 2_000_000);
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 10_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 10_500_000);
     assert!(host.layer_rename_text().is_some());
 
     let _ = host.ime_event(
@@ -7740,7 +7763,8 @@ fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_foc
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 500_000_000);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 501_000_000);
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 510_000_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 509_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 510_000_000);
     assert!(host.layer_rename_text().is_some());
     assert!(host.ime_event(&ImeEvent { commit: Some("Sketch".into()), ..Default::default() }, 510_000_001).consumed);
 
@@ -8199,7 +8223,8 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
     let row_pt = [row_r.x + row_r.width * 0.5, row_r.y + row_r.height * 0.5];
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 50_000_000);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, row_pt, viewport, 55_000_000);
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 60_000_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 59_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, row_pt, viewport, 60_000_000);
     assert!(host.layer_rename_text().is_some());
     assert!(host.ime_event(&ImeEvent { commit: Some("Ink".into()), ..Default::default() }, 60_000_001).consumed);
     let _ = host.build_scene(viewport, 1.0, Some(true), 61_000_000);
@@ -8238,7 +8263,8 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 500_000_000);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, row_pt, viewport, 505_000_000);
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 510_000_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 509_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, row_pt, viewport, 510_000_000);
     assert!(host.layer_rename_text().is_some());
     let _ = host.ime_event(
         &ctk::ImeEvent {
@@ -10012,8 +10038,8 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
     let drawer_pt = [drawer_row.2.x + drawer_row.2.width * 0.5, drawer_row.2.y + drawer_row.2.height * 0.5];
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drawer_pt, viewport, 700_000_000);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drawer_pt, viewport, 710_000_000);
-    let dbl = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drawer_pt, viewport, 760_000_000);
-    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drawer_pt, viewport, 770_000_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drawer_pt, viewport, 760_000_000);
+    let dbl = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drawer_pt, viewport, 770_000_000);
     assert!(dbl.ui_actions().any(|a| matches!(
         a,
         UiAction::Layer { action: LayerAction::BeginRename { id } } if *id == layer_id
@@ -11306,11 +11332,11 @@ fn mounted_color_slots_and_wheel_use_the_owner_context_and_restore_focus() {
     let selected = snap_from(&mut session, Some(&initial), 10);
     host.update_snapshot(selected.clone(), t + 2);
     host.build_scene(viewport, 1.0, Some(true), t + 3);
-    let edit = host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, t + 50_000_000);
+    assert!(host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, t + 50_000_000).ui_actions().next().is_none());
+    let edit = host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 50_000_001);
     assert!(edit.ui_actions().eq([&UiAction::ColorSlotMenu { slot, library: false }]));
     for a in edit.into_ui_actions() { session.dispatch(a).unwrap(); }
     assert!(session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::ColorSlot { slot: ColorSlot::Background, library: false })));
-    assert!(host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 50_000_001).ui_actions().next().is_none());
 
     let wheel = host.target_rect(TargetQuery::ColorWheel).unwrap();
     let center = [wheel.x + wheel.width * 0.5, wheel.y + wheel.height * 0.5];
@@ -23686,5 +23712,217 @@ fn ios_popup_menus_expose_activatable_items_and_dismiss_via_escape_and_outside_t
         let t = h.tick();
         outside_tap(&mut h.host, h.viewport, t);
         assert!(h.host.active_menu_popup().is_none(), "Outside tap dismisses Gallery More menu");
+    }
+}
+
+#[test]
+fn double_tap_rules_across_mounted_controls_curves_and_column_edge() {
+    use ctk::{DoubleClickPolicy, MouseButton, PointerEvent, PointerPhase, PointerSource, WindowChromeState};
+    use crate::panels::PanelPart as PP;
+    use layer_ui::{BrushSettingsAction, EffectAction, LayerAction, PenInput};
+
+    let ms = 1_000_000u64;
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let pen = PointerSource::Pen { tool_id: 4 };
+    let finger = PointerSource::Touch { id: 1 };
+    let finger2 = PointerSource::Touch { id: 2 };
+
+    let tap = |host: &mut WorkspaceHost, src: PointerSource, pos: [f32; 2], vp: [f32; 2], down_t: u64, up_t: u64| -> (Vec<UiAction>, Vec<UiAction>) {
+        let d = host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Down, pos, vp, down_t).with_device_ns(down_t));
+        let u = host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Up, pos, vp, up_t).with_device_ns(up_t));
+        (d.into_ui_actions().collect(), u.into_ui_actions().collect())
+    };
+
+    for scale in [1.0_f32, 2.0_f32] {
+        for &(vp, delta_y, expect_reset) in &[
+            ([900.0, 680.0], 90.0, true),
+            ([900.0, 680.0], 120.0, false),
+            ([1024.0, 1366.0], 120.0, true),
+        ] {
+            for src in [mouse, pen, finger] {
+                let mut session = test_session_with_preset(Platform::Gtk, [vp[0] as u32, vp[1] as u32], WorkspacePreset::Illustrator);
+                let snap = snap_with_n_layers(&apply_host_measurements(&mut session, vp, scale, 1), 40);
+                let mut host = WorkspaceHost::new();
+                host.set_gesture_policy(ctk::GesturePolicy::logical(1.0));
+                host.update_snapshot(snap, 0);
+                let _ = host.build_scene(vp, scale, Some(true), 1);
+                let edge = host.target_rect(TargetQuery::RightColumnEdge).expect("right column edge");
+                let x = edge.x + edge.width * 0.5;
+                let y1 = edge.y + 40.0;
+                let y2 = y1 + delta_y;
+                assert!(y2 <= edge.max_y() - 20.0);
+                let (d1, u1) = tap(&mut host, src, [x, y1], vp, 10 * ms, 30 * ms);
+                assert!(!d1.iter().chain(&u1).any(|a| matches!(a, UiAction::ResetColumnWidth { .. })));
+                let src2 = if src.is_touch() { finger2 } else { src };
+                let (d2, u2) = tap(&mut host, src2, [x, y2], vp, 150 * ms, 180 * ms);
+                assert!(!d2.iter().any(|a| matches!(a, UiAction::ResetColumnWidth { .. })), "never on Down");
+                assert_eq!(
+                    u2.iter().any(|a| matches!(a, UiAction::ResetColumnWidth { .. })),
+                    expect_reset,
+                    "scale={scale} vp={vp:?} delta_y={delta_y} src={src:?}",
+                );
+            }
+        }
+    }
+
+    {
+        let vp = [1440.0, 720.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
+        let snap = snap_with_n_layers(&apply_host_measurements(&mut session, vp, 1.0, 1), 40);
+        let mut host = WorkspaceHost::new();
+        host.set_gesture_policy(ctk::GesturePolicy::logical(1.0));
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 1);
+        let edge = host.target_rect(TargetQuery::RightColumnEdge).expect("right column edge");
+        let list = host.latest_layout().scroll_bindings.get(&crate::panel_ctx::scroll_keys::LAYERS).unwrap().viewport_rect;
+        let zone = [edge.max_x() + 6.0, list.y + list.height * 0.5];
+        for i in 0..2u64 {
+            let t = (10 + i * 120) * ms;
+            let d = host.dispatch_pointer(PointerEvent::touch(1 + i, PointerPhase::Down, zone, vp, t).with_device_ns(t));
+            let m = host.dispatch_pointer(PointerEvent::touch(1 + i, PointerPhase::Move, [zone[0], zone[1] - 48.0], vp, t + 20 * ms).with_device_ns(t + 20 * ms));
+            let u = host.dispatch_pointer(PointerEvent::touch(1 + i, PointerPhase::Up, [zone[0], zone[1] - 48.0], vp, t + 40 * ms).with_device_ns(t + 40 * ms));
+            assert!(
+                !d.ui_actions().chain(m.ui_actions()).chain(u.ui_actions()).any(|a| matches!(a, UiAction::ResetColumnWidth { .. })),
+                "two vertical list flicks in the column edge zone must never reset column width",
+            );
+        }
+        assert!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS) > 10.0);
+
+        let mut host = WorkspaceHost::new();
+        host.set_gesture_policy(ctk::GesturePolicy::logical(1.0));
+        host.update_snapshot(snap, 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 1);
+        let center = [edge.x + edge.width * 0.5, edge.y + edge.height * 0.5];
+        let _ = tap(&mut host, mouse, center, vp, 10 * ms, 20 * ms);
+        let d = host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Down, center, vp, 80 * ms).with_device_ns(80 * ms));
+        let m = host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Move, [center[0] - 32.0, center[1]], vp, 100 * ms).with_device_ns(100 * ms));
+        let u = host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Up, [center[0] - 32.0, center[1]], vp, 120 * ms).with_device_ns(120 * ms));
+        assert!(d.ui_actions().chain(m.ui_actions()).chain(u.ui_actions()).any(|a| matches!(a, UiAction::DragDivider { .. })));
+        assert!(!d.ui_actions().chain(m.ui_actions()).chain(u.ui_actions()).any(|a| matches!(a, UiAction::ResetColumnWidth { .. })));
+    }
+
+    {
+        let vp = [1440.0, 960.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 960], WorkspacePreset::Illustrator);
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        let layer_id = session.state().layers[0].id;
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap, 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 1);
+        let appkit = WindowChromeState { double_click: DoubleClickPolicy { interval_ns: 600 * ms, distance: 2.0 }, ..Default::default() };
+        assert!(!host.set_window_chrome(appkit), "policy-only chrome update must not request redraw");
+        let title = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            match host.latest_layout().parts.panel(*hit) {
+                Some((Panel::Layers, PP::LayerRow { id, geometry, .. })) if id == layer_id => Some(geometry.at_hit(*r).title),
+                _ => None,
+            }
+        }).expect("layer title rect");
+        let left_title = [title.x + 4.0, title.y + title.height * 0.5];
+        let right_title = [title.max_x() - 4.0, title.y + title.height * 0.5];
+        let _ = tap(&mut host, mouse, left_title, vp, 10 * ms, 20 * ms);
+        let (d2, u2) = tap(&mut host, mouse, right_title, vp, 500 * ms, 550 * ms);
+        assert!(!d2.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::BeginRename { .. } })));
+        assert!(u2.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::BeginRename { id } } if *id == layer_id)));
+    }
+
+    {
+        let vp = [390.0, 844.0];
+        let mut session = test_session_with_preset(Platform::Android, [390, 844], WorkspacePreset::Illustrator);
+        session.set_viewport(vp, [390, 844]).unwrap();
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap, 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 1);
+        let slider_rect = |idx: usize| host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            matches!(host.latest_layout().parts.phone(*hit), Some(layer_ui_kit::components::header::phone::PhonePart::SliderTrack(i)) if i == idx).then_some(*r)
+        });
+        let r0 = slider_rect(0).expect("phone size slider track");
+        let r1 = slider_rect(1).expect("phone opacity slider track");
+        let p0 = [r0.x + r0.width * 0.5, r0.y + r0.height * 0.5];
+        let p1 = [r1.x + r1.width * 0.5, r1.y + r1.height * 0.5];
+        let _ = tap(&mut host, finger, p0, vp, 10 * ms, 30 * ms);
+        let (_, u_other) = tap(&mut host, finger, p1, vp, 80 * ms, 100 * ms);
+        assert!(!u_other.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ResetToolSetting { .. }))));
+        let top = [r0.x + r0.width * 0.5, r0.y + 8.0];
+        let bot = [r0.x + r0.width * 0.5, (r0.y + 8.0 + 90.0).min(r0.max_y() - 8.0)];
+        let _ = tap(&mut host, finger, top, vp, 1_000 * ms, 1_020 * ms);
+        let (d_same, u_same) = tap(&mut host, finger2, bot, vp, 1_200 * ms, 1_450 * ms);
+        assert!(!d_same.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ResetToolSetting { .. }))));
+        assert!(u_same.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ResetToolSetting { .. }))));
+    }
+
+    {
+        let vp = [1440.0, 960.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 960], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "curves".into() } }).unwrap();
+        let layer = session.state().layer_properties.layer.unwrap();
+        let key = session.state().layer_properties.controls.iter().find(|c| c.curve.is_some()).unwrap().key.clone();
+        session.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: key.clone(), value: layer_core::EffectValue::Curve(vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]) } }).unwrap();
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap, 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 1);
+        let plot_r = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, part| matches!(part, PP::CurvePlot { .. }).then_some(*r)).flatten()
+        }).expect("Properties CurvePlot");
+        let center = [plot_r.x + plot_r.width * 0.5, plot_r.y + plot_r.height * 0.5];
+        let off10 = [center[0] + 10.0, center[1]];
+
+        let _ = tap(&mut host, mouse, center, vp, 10 * ms, 20 * ms);
+        let (d_m, u_m) = tap(&mut host, mouse, off10, vp, 80 * ms, 100 * ms);
+        assert!(!d_m.iter().chain(&u_m).any(|a| matches!(a, UiAction::CurveEditor { action: layer_ui::CurveEditorAction::RemoveAt { .. }, .. })));
+
+        let (d1, u1) = tap(&mut host, finger, center, vp, 1_000 * ms, 1_020 * ms);
+        for a in d1.into_iter().chain(u1) { session.dispatch(a).unwrap(); }
+        let (d_f, u_f) = tap(&mut host, finger2, off10, vp, 1_200 * ms, 1_450 * ms);
+        assert!(!d_f.iter().any(|a| matches!(a, UiAction::CurveEditor { action: layer_ui::CurveEditorAction::RemoveAt { .. }, .. })));
+        assert!(u_f.iter().any(|a| matches!(
+            a,
+            UiAction::CurveEditor { action: layer_ui::CurveEditorAction::RemoveAt { first_point: Some(_), pick_radius: Some(r), .. }, .. } if (*r - layer_ui::CURVE_PICK_RADIUS_FINGER).abs() < 1e-3
+        )));
+        for a in d_f.into_iter().chain(u_f) { session.dispatch(a).unwrap(); }
+        let after = &session.state().layer_properties.controls.iter().find(|c| c.key == key).unwrap().value;
+        assert_eq!(*after, layer_core::EffectValue::Curve(vec![[0.0, 0.0], [1.0, 1.0]]));
+    }
+
+    {
+        let vp = [1440.0, 960.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 960], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: layer_ui::BrushSettingsSection::Pen } }).unwrap();
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetPenCurve { key: PenInput::Pressure.into(), points: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]] } }).unwrap();
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap, 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 1);
+        let plot_r = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            matches!(
+                host.latest_layout().parts.form_part(*hit),
+                Some(form) if form.item == crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::Curve(PenInput::Pressure))
+                    && form.target == layer_ui_kit::components::form::FormTarget::Surface
+            ).then_some(*r)
+        }).expect("BrushSettings pressure curve surface");
+        let center = [plot_r.x + plot_r.width * 0.5, plot_r.y + plot_r.height * 0.5];
+        let off10 = [center[0] + 10.0, center[1]];
+        let is_remove = |a: &UiAction, radius: Option<f32>| matches!(
+            a,
+            UiAction::ToolbarEdit { action, .. } if matches!(
+                action.as_ref(),
+                UiAction::CurveEditor {
+                    action: layer_ui::CurveEditorAction::RemoveAt { first_point: Some(_), pick_radius, .. }, ..
+                } if radius.is_none_or(|want| pick_radius.is_some_and(|got| (got - want).abs() < 1e-3))
+            )
+        );
+        let _ = tap(&mut host, mouse, center, vp, 10 * ms, 20 * ms);
+        let (d_m, u_m) = tap(&mut host, mouse, off10, vp, 80 * ms, 100 * ms);
+        assert!(!d_m.iter().chain(&u_m).any(|a| is_remove(a, None)));
+        let (d1, u1) = tap(&mut host, finger, center, vp, 1_000 * ms, 1_020 * ms);
+        for a in d1.into_iter().chain(u1) { session.dispatch(a).unwrap(); }
+        let (d_f, u_f) = tap(&mut host, finger2, off10, vp, 1_200 * ms, 1_450 * ms);
+        assert!(!d_f.iter().any(|a| is_remove(a, None)));
+        assert!(u_f.iter().any(|a| is_remove(a, Some(layer_ui::CURVE_PICK_RADIUS_FINGER))));
+        for a in d_f.into_iter().chain(u_f) { session.dispatch(a).unwrap(); }
+        let after = &session.state().brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap().curve.points;
+        assert_eq!(*after, vec![[0.0, 0.0], [1.0, 1.0]]);
     }
 }

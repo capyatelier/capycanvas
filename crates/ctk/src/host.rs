@@ -428,6 +428,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
         T: PartialEq,
     {
         let changed = self.window_chrome.set_chrome(chrome);
+        components.set_double_click_policy(chrome.double_click);
         if changed {
             let (hk, wc) = (&self.header_key, &self.window_controls);
             components.clear_interaction_if(|k, t| {
@@ -918,6 +919,7 @@ where
     S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
+    components.clear_double_click();
     let hit = hits.routed_hit_scrolled(event.pos, scrolls);
     if hit.as_ref().is_some_and(|(h, _)| !components.target_is_live(&h.target)) { return out; }
     let shell = state.as_mut();
@@ -995,6 +997,7 @@ where
         }
         PointerAdmission::Allow => {}
     }
+    let event = event.with_double_click(components.double_click_policy());
     let lane = ContactLane::of(event.source);
     let preserve_pointer_chrome = components.is_background_touch(&event);
     let down = event.phase == PointerPhase::Down;
@@ -1020,6 +1023,7 @@ where
         if press_beside_open_menu(components, state, event.pos, event.now_ns, &mut out, |s| make_ctx(s, &[]))
             || on_down(components, state, &event, &hit, &mut out)
         {
+            components.clear_double_click();
             out.cursor_changed |= state.as_mut().cursor_decision() != prev_cursor;
             return out;
         }
@@ -1077,6 +1081,7 @@ where
         shell.cursor_decision()
     };
     cancel_active_capture_with(components, state, now_ns, true, &mut out, make_ctx);
+    components.clear_double_click();
     let before = components.interaction_snapshot();
     components.route_hover(None);
     let shell = state.as_mut();
@@ -1103,6 +1108,7 @@ where
     S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
+    components.clear_double_click();
     let routed = components.route_wheel(&mut make_ctx(state, scrolls), hits, scrolls, input);
     if let Some(upd) = routed { state.as_mut().apply_update(components, upd, &mut out); }
     out

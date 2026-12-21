@@ -34,29 +34,29 @@ fn tilt_first_pen_curve_contact_keeps_the_displayed_owner_through_binding() {
             let loaded=saved.response.points();
             assert!(view(&s).ready);assert_eq!(view(&s).panel.editor.points,loaded);
             for (phase,point) in [(ContactPhase::Down,[50.,50.]),(ContactPhase::Move,[40.,25.])] {
-                edit(&mut s,CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.]});
+                edit(&mut s,CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.],pick_radius:None});
             }
             let edited=view(&s).panel.editor.points.clone();
             assert_eq!(edited.len(),loaded.len()+1,"{platform:?} {ending:?}: the first pen gesture must edit the loaded response");
             assert_eq!(edited[0],loaded[0]);assert_eq!(edited[2],loaded[1]);
             assert!((edited[1][0]-0.4).abs()<f32::EPSILON && (edited[1][1]-0.75).abs()<f32::EPSILON);
             assert_eq!(view(&s).panel.editor.controls.epoch,epoch);
-            edit(&mut s,CurveEditorAction::Contact{epoch,phase:ending,point:[40.,25.],extent:[100.,100.]});
+            edit(&mut s,CurveEditorAction::Contact{epoch,phase:ending,point:[40.,25.],extent:[100.,100.],pick_radius:None});
             assert_eq!(view(&s).panel.editor.points,if ending==ContactPhase::Cancel {loaded.clone()}else{edited});
             panel(&mut s,PressureCalibrationAction::Cancel);
             assert_eq!(s.state.settings.tilt_calibrations["pen"],saved);
             assert_eq!(s.engine.configured_tilt_curve(),&layer_engine::TiltCurve::new(&saved,TiltAxes::default()));
             open(&mut s);let next=view(&s).panel.editor.controls.epoch;assert_ne!(next,epoch);
             assert_eq!(view(&s).panel.editor.points,loaded);
-            edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Down,point:[50.,50.],extent:[100.,100.]});
+            edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Down,point:[50.,50.],extent:[100.,100.],pick_radius:None});
             assert_eq!(view(&s).panel.editor.points,loaded,"A closed editor's Down must not enter the reopened editor");
             for (phase,point) in [(ContactPhase::Down,[50.,50.]),(ContactPhase::Move,[40.,25.])] {
-                edit(&mut s,CurveEditorAction::Contact{epoch:next,phase,point,extent:[100.,100.]});
+                edit(&mut s,CurveEditorAction::Contact{epoch:next,phase,point,extent:[100.,100.],pick_radius:None});
             }
             let current=view(&s).panel.editor.points.clone();assert_ne!(current,loaded);
-            edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Cancel,point:[0.;2],extent:[100.,100.]});
+            edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Cancel,point:[0.;2],extent:[100.,100.],pick_radius:None});
             assert_eq!(view(&s).panel.editor.points,current,"A closed editor's Cancel must not roll back the current gesture");
-            edit(&mut s,CurveEditorAction::Contact{epoch:next,phase:ContactPhase::Up,point:[40.,25.],extent:[100.,100.]});
+            edit(&mut s,CurveEditorAction::Contact{epoch:next,phase:ContactPhase::Up,point:[40.,25.],extent:[100.,100.],pick_radius:None});
             assert_eq!(view(&s).panel.editor.points,current);
             panel(&mut s,PressureCalibrationAction::Cancel);
             assert_eq!(s.state.settings.tilt_calibrations["pen"],saved);
@@ -184,7 +184,7 @@ fn tilt_axis_choices_follow_native_rotation_and_ignore_canvas_rotation() {
 fn tilt_curve_reuses_point_editing_and_protects_its_origin_and_endpoint() {
     let mut s=session(Platform::Gtk);s.register_pen_device(&device(2,"pen",0));hover(&mut s,2,[0.4,0.]);open(&mut s);
     let epoch=view(&s).panel.editor.controls.epoch;
-    let contact=|phase,point|CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.]};
+    let contact=|phase,point|CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.],pick_radius:None};
     edit(&mut s,contact(ContactPhase::Down,[50.,50.]));edit(&mut s,contact(ContactPhase::Up,[50.,25.]));
     assert_eq!(view(&s).panel.editor.points,[[0.,0.],[0.5,0.75],[1.,1.]]);
     edit(&mut s,contact(ContactPhase::Down,[50.,25.]));edit(&mut s,contact(ContactPhase::Move,[50.,-40.]));
@@ -247,7 +247,7 @@ fn tilt_cancel_and_reset_work_before_any_pen_is_known() {
     let mut s=session(Platform::Gtk);open(&mut s);
     let epoch=view(&s).panel.editor.controls.epoch;
     for phase in [ContactPhase::Down,ContactPhase::Up] {
-        edit(&mut s,CurveEditorAction::Contact{epoch,phase,point:[50.,50.],extent:[100.,100.]});
+        edit(&mut s,CurveEditorAction::Contact{epoch,phase,point:[50.,50.],extent:[100.,100.],pick_radius:None});
     }
     assert_eq!(view(&s).panel.editor.points.len(),3);
     axes(&mut s,TiltAxes{swap:true,..Default::default()});edit(&mut s,CurveEditorAction::Reset);
@@ -348,13 +348,13 @@ fn tilt_cancelled_unbound_curve_gestures_restore_saved_response_and_prior_edit_i
             }
             let before=view(&s).panel.editor.points.clone();let epoch=view(&s).panel.editor.controls.epoch;
             for (phase,point) in [(ContactPhase::Down,[50.,50.]),(ContactPhase::Move,[40.,25.])] {
-                edit(&mut s,CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.]});
+                edit(&mut s,CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.],pick_radius:None});
             }
             assert_ne!(view(&s).panel.editor.points,before);
             match cancellation {
-                0=>edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Cancel,point:[0.;2],extent:[100.,100.]}),
+                0=>edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Cancel,point:[0.;2],extent:[100.,100.],pick_radius:None}),
                 1=>edit(&mut s,CurveEditorAction::Key{epoch,key_event:"Escape".into(),pressed:true,repeat:false,modifiers:Modifiers::default()}),
-                _=>edit(&mut s,CurveEditorAction::RemoveAt{epoch,point:[40.,25.],extent:[100.,100.],point_count:Some(before.len())}),
+                _=>edit(&mut s,CurveEditorAction::RemoveAt{epoch,point:[40.,25.],extent:[100.,100.],point_count:Some(before.len()),first_point:None,pick_radius:None}),
             }
             assert_eq!(view(&s).panel.editor.points,before);
             s.register_pen_device(&device(2,"pen",0));hover(&mut s,2,[0.4,0.2]);
@@ -384,22 +384,22 @@ fn tilt_first_pen_binding_waits_for_an_unbound_curve_gesture_to_commit_or_rollba
             }
             let baseline=view(&s).panel.editor.points.clone();let epoch=view(&s).panel.editor.controls.epoch;
             for (phase,point) in [(ContactPhase::Down,[50.,50.]),(ContactPhase::Move,[40.,25.])] {
-                edit(&mut s,CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.]});
+                edit(&mut s,CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.],pick_radius:None});
             }
             let draft=view(&s).panel.editor.points.clone();
             s.register_pen_device(&device(2,"pen",0));hover(&mut s,2,[0.4,0.2]);
             assert!(!view(&s).ready,"ending={ending}, prior={prior}");
             assert_eq!(view(&s).panel.editor.points,draft);
             assert_eq!(view(&s).panel.editor.controls.epoch,epoch);
-            edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Move,point:[35.,20.],extent:[100.,100.]});
+            edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Move,point:[35.,20.],extent:[100.,100.],pick_radius:None});
             let continued_draft=view(&s).panel.editor.points.clone();
             assert_ne!(continued_draft,draft,"ending={ending}, prior={prior}");
             assert!(!view(&s).ready,"ending={ending}, prior={prior}");
             assert_eq!(view(&s).panel.editor.controls.epoch,epoch);
             match ending {
-                0=>edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Cancel,point:[0.;2],extent:[100.,100.]}),
+                0=>edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Cancel,point:[0.;2],extent:[100.,100.],pick_radius:None}),
                 1=>edit(&mut s,CurveEditorAction::Key{epoch,key_event:"Escape".into(),pressed:true,repeat:false,modifiers:Modifiers::default()}),
-                _=>edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Up,point:[35.,20.],extent:[100.,100.]}),
+                _=>edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Up,point:[35.,20.],extent:[100.,100.],pick_radius:None}),
             }
             assert!(view(&s).ready,"ending={ending}, prior={prior}");
             let expected=if ending==2 {continued_draft} else if prior==0 {saved.response.points()} else {baseline};
@@ -417,16 +417,16 @@ fn tilt_first_pen_binding_waits_for_an_unbound_curve_gesture_to_commit_or_rollba
 fn tilt_stale_curve_cancellation_cannot_discard_a_newer_unbound_edit() {
     let mut s=session(Platform::Gtk);open(&mut s);
     let stale=view(&s).panel.editor.controls.epoch;
-    edit(&mut s,CurveEditorAction::Contact{epoch:stale,phase:ContactPhase::Down,point:[50.,50.],extent:[100.,100.]});
+    edit(&mut s,CurveEditorAction::Contact{epoch:stale,phase:ContactPhase::Down,point:[50.,50.],extent:[100.,100.],pick_radius:None});
     panel(&mut s,PressureCalibrationAction::Cancel);open(&mut s);
     let epoch=view(&s).panel.editor.controls.epoch;assert_ne!(epoch,stale);
     for (phase,point) in [(ContactPhase::Down,[50.,50.]),(ContactPhase::Move,[40.,25.])] {
-        edit(&mut s,CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.]});
+        edit(&mut s,CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.],pick_radius:None});
     }
     let draft=view(&s).panel.editor.points.clone();
-    edit(&mut s,CurveEditorAction::Contact{epoch:stale,phase:ContactPhase::Cancel,point:[0.;2],extent:[100.,100.]});
+    edit(&mut s,CurveEditorAction::Contact{epoch:stale,phase:ContactPhase::Cancel,point:[0.;2],extent:[100.,100.],pick_radius:None});
     assert_eq!(view(&s).panel.editor.points,draft);
-    edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Up,point:[40.,25.],extent:[100.,100.]});
+    edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Up,point:[40.,25.],extent:[100.,100.],pick_radius:None});
     s.register_pen_device(&device(2,"pen",0));hover(&mut s,2,[0.4,0.2]);
     assert_eq!(view(&s).panel.editor.points,draft);
     panel(&mut s,PressureCalibrationAction::Apply);

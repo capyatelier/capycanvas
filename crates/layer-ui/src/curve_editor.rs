@@ -29,8 +29,24 @@ pub(crate) fn dragged_outside(point: [f32; 2], extent: [f32; 2]) -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CurveEditorAction {
-    Contact { epoch: u64, phase: ContactPhase, point: [f32; 2], extent: [f32; 2] },
-    RemoveAt { epoch: u64, point: [f32; 2], extent: [f32; 2], point_count: Option<usize> },
+    Contact {
+        epoch: u64,
+        phase: ContactPhase,
+        point: [f32; 2],
+        extent: [f32; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pick_radius: Option<f32>,
+    },
+    RemoveAt {
+        epoch: u64,
+        point: [f32; 2],
+        extent: [f32; 2],
+        point_count: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_point: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pick_radius: Option<f32>,
+    },
     Key { epoch: u64, key_event: String, pressed: bool, repeat: bool, modifiers: Modifiers },
     Number { epoch: u64, axis: CurveAxis, operation: NumericOperation },
     Reset,
@@ -41,8 +57,10 @@ impl CurveEditorAction {
     pub(crate) fn effect(self, layer: u64, key: &str) -> EffectAction {
         let key = key.to_string();
         match self {
-            Self::Contact { epoch, phase, point, extent } => EffectAction::CurveContact { layer, key, epoch, phase, point, extent },
-            Self::RemoveAt { epoch, point, extent, point_count } => EffectAction::CurveRemoveAt { layer, key, epoch, point, extent, point_count },
+            Self::Contact { epoch, phase, point, extent, pick_radius } =>
+                EffectAction::CurveContact { layer, key, epoch, phase, point, extent, pick_radius },
+            Self::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius } =>
+                EffectAction::CurveRemoveAt { layer, key, epoch, point, extent, point_count, first_point, pick_radius },
             Self::Key { epoch, key_event, pressed, repeat, modifiers } => EffectAction::CurveKey { layer, key, epoch, key_event, pressed, repeat, modifiers },
             Self::Number { epoch, axis, operation } => EffectAction::CurveNumber { layer, key, epoch, axis, operation },
             Self::Reset => EffectAction::Reset { layer, key },

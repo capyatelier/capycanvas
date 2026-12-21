@@ -882,7 +882,7 @@ fn pen_section_curves_bindings_and_additive_dynamics_work_and_persist() {
     let epoch = pen_pressure.curve.controls.epoch;
     s.dispatch(UiAction::CurveEditor {
         target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() },
-        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [50.0, 20.0], extent: [100.0, 100.0] },
+        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [50.0, 20.0], extent: [100.0, 100.0], pick_radius: None },
     }).unwrap();
     s.dispatch(UiAction::CurveEditor {
         target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() },
@@ -2927,11 +2927,11 @@ fn cancelling_curve_drag_with_escape_restores_brush_history_and_redo() {
     let target = CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() };
     s.dispatch(UiAction::CurveEditor {
         target: target.clone(),
-        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [100.0, 100.0], extent: [200.0, 200.0] },
+        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [100.0, 100.0], extent: [200.0, 200.0], pick_radius: None },
     }).unwrap();
     s.dispatch(UiAction::CurveEditor {
         target: target.clone(),
-        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Move, point: [100.0, 40.0], extent: [200.0, 200.0] },
+        action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Move, point: [100.0, 40.0], extent: [200.0, 200.0], pick_radius: None },
     }).unwrap();
     s.dispatch(UiAction::CurveEditor {
         target,

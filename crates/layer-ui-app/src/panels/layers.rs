@@ -111,6 +111,7 @@ struct LayerRowDrag {
     workspace: Option<String>,
     id: u64,
     thumbnail_rect: Rect,
+    title_rect: Rect,
     drag: ctk::DirectDrag<u64>,
     swipe: LayerSwipePolicy,
     swipe_origin: f32,
@@ -260,7 +261,7 @@ pub struct LayersPanel {
     eye_sweep: Option<EyeSweep>,
     swipe: SwipeReveal<(u64, u64)>,
     rename: InlineRename,
-    last_layer_click: DoubleClickTracker<u64>,
+    last_layer_click: DoubleClickTracker<(u64, u64)>,
     revision: u64,
     pub(super) revealed: Option<(u64, Option<u64>)>,
 }
@@ -394,12 +395,11 @@ impl LayersPanel {
                         _ => unreachable!(),
                     };
                     let layer = ctx.snapshot.and_then(|s| s.document.layers.iter().find(|l| l.id == id));
-                    if geometry.is_some_and(|g| g.title.contains(event.pos)) && self.last_layer_click.record(id, event.pos, event.now_ns)
-                        && layer.is_some_and(|l| l.can_rename)
-                    {
-                        self.rename.start(id, ctx.snapshot, ctx.scale, true);
-                        return Update::intent(layer_msg(LayerAction::BeginRename { id }))
-                            .with_focus(self.rename.node()).with_ime_changed();
+                    let title_rect = geometry.as_ref().map_or(Rect::ZERO, |g| g.title);
+                    if title_rect.contains(event.pos) && tap_action.is_none() {
+                        self.last_layer_click.press((document, id), event);
+                    } else {
+                        self.last_layer_click.clear();
                     }
                     let (cleared, swipe_rest) = (self.swipe.open_key().is_some_and(|open| *open != (document, id)), self.swipe.offset(&(document, id)));
                     let grabbed = self.swipe.grab((document, id));
@@ -418,6 +418,7 @@ impl LayersPanel {
                     self.row_drag = Some(LayerRowDrag {
                         document, id, contact: ctx.alloc_action_seq(), workspace: ctx.snapshot.and_then(|s| s.layout.workspace_id.clone()),
                         thumbnail_rect: geometry.as_ref().map_or(Rect::ZERO, |g| g.thumb),
+                        title_rect,
                         drag: ctk::DirectDrag::press(id, event.pos, [hit_r.x, hit_r.y], Some(event.source), event.device_ns, event.now_ns),
                         swipe, swipe_origin, swipe_rest, can_reorder, prefer_drag: handle && can_reorder, right_swipe, tap_action,
                         motion: RowMotion::Tap, preview: None, hint: None,
@@ -444,6 +445,7 @@ impl LayersPanel {
                     return resp;
                 }
                 let Some(drag) = self.row_drag.as_mut() else { return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx); };
+                self.last_layer_click.tap(event, false);
                 let mut resp = Update::consumed();
                 let origin = drag.drag.origin();
                 let dx = event.pos[0] - origin[0];
@@ -525,6 +527,12 @@ impl LayersPanel {
                             return resp;
                         }
                         let layer = ctx.snapshot.and_then(|s| s.document.layers.iter().find(|l| l.id == drag.id));
+                        let eligible = drag.title_rect.contains(event.pos) && layer.is_some_and(|l| l.can_rename);
+                        if self.last_layer_click.tap(event, eligible).is_some() {
+                            self.rename.start(drag.id, ctx.snapshot, ctx.scale, true);
+                            return Update::intent(layer_msg(LayerAction::BeginRename { id: drag.id }))
+                                .with_focus(self.rename.node()).with_ime_changed().with_release();
+                        }
                         let on_thumb = drag.thumbnail_rect.contains(event.pos);
                         let primary = event.modifiers.primary();
                         if on_thumb && primary && layer.is_some_and(|l| !l.group) {
@@ -568,6 +576,7 @@ impl LayersPanel {
             if sweep.swept { upd.push_intent(layer_msg(LayerAction::VisibilitySweep { phase: layer_ui::ContactPhase::Cancel, id: None, value: sweep.value })); }
             resp.merge(upd);
         }
+        self.last_layer_click.clear();
         if let Some(drag) = self.row_drag.take() {
             if self.swipe.open_key() == Some(&(drag.document, drag.id)) { self.swipe.close(); }
             self.bump();
@@ -1253,7 +1262,7 @@ mod tests {
         let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
         let mut pctx = PanelEventCtx {
             panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, phone_active: false, snapshot: None,
-            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, outer_scroll: None, scale: 1.0, double_click: ctk::DoubleClickPolicy::default(), next_action_seq: &mut seq, bubbles: &mut bubbles,
+            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, outer_scroll: None, scale: 1.0, next_action_seq: &mut seq, bubbles: &mut bubbles,
         };
         let mut ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 10.0], [400.0, 400.0], 0);
         ev.modifiers = KeyModifiers { ctrl: true, shift: true, ..KeyModifiers::default() };
@@ -1309,7 +1318,8 @@ mod tests {
         apply_actions(out, &mut host, &mut session, &mut snap, 12_000_001);
         let out = host.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, title_pt, VIEWPORT, 20_000_000);
         apply_actions(out, &mut host, &mut session, &mut snap, 20_000_001);
-        let _ = host.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, title_pt, VIEWPORT, 22_000_000);
+        let out = host.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, title_pt, VIEWPORT, 22_000_000);
+        apply_actions(out, &mut host, &mut session, &mut snap, 22_000_001);
         let _ = host.ime_event(&ctk::ImeEvent { commit: Some("Renamed".into()), ..Default::default() }, 25_000_000);
         let frame_editing = host.build_scene(VIEWPORT, 1., Some(true), 26_000_000);
         host.record_submitted_scene(2);

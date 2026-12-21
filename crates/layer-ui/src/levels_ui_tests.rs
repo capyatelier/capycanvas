@@ -21,11 +21,11 @@ fn stale_property_actions(layer:u64,epoch:u64)->Vec<EffectAction> {
         EffectAction::AutoLevels {layer,epoch},EffectAction::TargetCurve {layer,epoch},
         EffectAction::Calibrate {layer,epoch,role:layer_core::levels::CalibrationRole::Gray},
         EffectAction::CurveSelectPoint {layer,epoch,key:"rgb".into(),index:Some(0)},
-        EffectAction::CurveRemoveAt {layer,epoch,key:"rgb".into(),point:[0.;2],extent:[255.;2],point_count:Some(2)},
-        EffectAction::CurveContact {layer,epoch,key:"rgb".into(),phase:ContactPhase::Down,point:[100.;2],extent:[255.;2]},
+        EffectAction::CurveRemoveAt {layer,epoch,key:"rgb".into(),point:[0.;2],extent:[255.;2],point_count:Some(2),first_point:None,pick_radius:None},
+        EffectAction::CurveContact {layer,epoch,key:"rgb".into(),phase:ContactPhase::Down,point:[100.;2],extent:[255.;2],pick_radius:None},
         EffectAction::CurveKey {layer,epoch,key:"rgb".into(),key_event:"ArrowUp".into(),pressed:true,repeat:false,modifiers:Modifiers::default()},
         EffectAction::CurveNumber {layer,epoch,key:"rgb".into(),axis:CurveAxis::Output,operation:NumericOperation::Step {steps:1.}},
-        EffectAction::Gesture {phase:ContactPhase::Down,action:Box::new(EffectAction::CurveContact {layer,epoch,key:"rgb".into(),phase:ContactPhase::Down,point:[100.;2],extent:[255.;2]})},
+        EffectAction::Gesture {phase:ContactPhase::Down,action:Box::new(EffectAction::CurveContact {layer,epoch,key:"rgb".into(),phase:ContactPhase::Down,point:[100.;2],extent:[255.;2],pick_radius:None})},
     ]
 }
 

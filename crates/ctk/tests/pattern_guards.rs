@@ -51,7 +51,7 @@ const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 25] = [
     ("layer-ui-app/src/panels/navigator.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/palettes.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/proof.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
-    ("layer-ui-app/src/panels/properties.rs", 6, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/panels/properties.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/tool_set.rs", 2, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/tool_settings.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/toolbar.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
@@ -70,11 +70,11 @@ const APP_THRESHOLD_ALLOW: [(&str, usize, &str); 2] = [
 ];
 
 const CLICK_TRACKER_ALLOW: [(&str, usize, &str); 5] = [
-    ("layer-ui-app/src/panels/color.rs", 5, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
-    ("layer-ui-app/src/panels/layers.rs", 4, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
-    ("layer-ui-app/src/panels/proof.rs", 4, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
-    ("layer-ui-app/src/panels/properties.rs", 2, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
-    ("layer-ui-app/src/workspace.rs", 5, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
+    ("layer-ui-app/src/panels/color.rs", 3, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
+    ("layer-ui-app/src/panels/layers.rs", 3, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
+    ("layer-ui-app/src/panels/proof.rs", 3, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
+    ("layer-ui-app/src/panels/properties.rs", 1, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
+    ("layer-ui-app/src/workspace.rs", 3, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
 ];
 
 const RECT_LOOKUP_ALLOW: [(&str, usize, &str); 8] = [

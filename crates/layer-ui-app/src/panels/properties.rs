@@ -126,11 +126,19 @@ impl<'a> PropertyBinding<'a> {
     }
 }
 
-pub(super) struct CurveDrag { layer_id: u64, key: String, epoch: u64, inset: f32, rect: Rect }
+pub(super) struct CurveDrag {
+    layer_id: u64,
+    key: String,
+    epoch: u64,
+    inset: f32,
+    rect: Rect,
+    points: usize,
+    pick_radius: Option<f32>,
+}
 
 impl CurveDrag {
     fn contact_msg(&self, phase: ContactPhase, pos: [f32; 2]) -> AppIntent {
-        curve_intent(self.layer_id, &self.key, curve_contact(self.rect, self.inset, self.epoch, phase, pos))
+        curve_intent(self.layer_id, &self.key, curve_contact(self.rect, self.inset, self.epoch, phase, pos, self.pick_radius))
     }
 }
 
@@ -139,7 +147,10 @@ pub(super) fn curve_intent(layer: u64, key: &str, action: CurveEditorAction) -> 
 }
 
 #[derive(Default)]
-pub(super) struct CurveClicks { tracker: ctk::DoubleClickTracker<(u64, String)>, points: usize }
+pub(super) struct CurveClicks {
+    tracker: ctk::DoubleClickTracker<(u64, String, u64)>,
+    points: usize,
+}
 
 pub struct PropertiesPanel {
     pub(crate) sliders: AppSliderGroup,
@@ -157,24 +168,33 @@ impl PropertiesPanel {
     }
 
     pub(super) fn curve_pointer(curve_drag: &mut Option<CurveDrag>, clicks: &mut CurveClicks, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect) -> Option<Update<AppIntent>> {
+        let mode = ctk::MultiTap::Within { finger: layer_ui::CURVE_PICK_RADIUS_FINGER, precise: layer_ui::CURVE_PICK_RADIUS_PRECISE };
         match event.phase {
             PointerPhase::Down => {
                 let Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, points, .. }) = part else { return None };
-                if clicks.tracker.record((*layer_id, key.clone()), event.pos, event.now_ns) {
-                    let remove = curve_remove(rect, *inset, *epoch, event.pos, Some(clicks.points));
-                    return Some(Update::intent(curve_intent(*layer_id, key, remove)));
-                }
-                clicks.points = *points;
-                let d = CurveDrag { layer_id: *layer_id, key: key.clone(), epoch: *epoch, inset: *inset, rect };
+                let pick_radius = layer_ui_kit::pointer_kind(event.source).map(layer_ui::curve_pick_radius);
+                clicks.tracker.press((*layer_id, key.clone(), *epoch), event);
+                let d = CurveDrag { layer_id: *layer_id, key: key.clone(), epoch: *epoch, inset: *inset, rect, points: *points, pick_radius };
                 let msg = d.contact_msg(ContactPhase::Down, event.pos);
                 *curve_drag = Some(d);
                 Some(Update::intent(msg).with_capture())
             }
-            PointerPhase::Move => curve_drag.as_ref().map(|d| Update::intent(d.contact_msg(ContactPhase::Move, event.pos))),
-            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => curve_drag.take().map(|d| {
-                let ph = if event.phase == PointerPhase::Up { ContactPhase::Up } else { ContactPhase::Cancel };
-                Update::intent(d.contact_msg(ph, event.pos)).with_release()
+            PointerPhase::Move => curve_drag.as_ref().map(|d| {
+                clicks.tracker.step(event, false, mode);
+                Update::intent(d.contact_msg(ContactPhase::Move, event.pos))
             }),
+            PointerPhase::Up => curve_drag.take().map(|d| {
+                if let Some((_, first, second)) = clicks.tracker.step(event, true, mode) {
+                    let remove = curve_remove(d.rect, d.inset, d.epoch, second, Some(clicks.points), Some(first), d.pick_radius);
+                    return Update::intent(curve_intent(d.layer_id, &d.key, remove)).with_release();
+                }
+                clicks.points = d.points;
+                Update::intent(d.contact_msg(ContactPhase::Up, event.pos)).with_release()
+            }),
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                clicks.tracker.clear();
+                curve_drag.take().map(|d| Update::intent(d.contact_msg(ContactPhase::Cancel, event.pos)).with_release())
+            }
         }
     }
 
@@ -191,8 +211,14 @@ impl PropertiesPanel {
     ) -> Option<Update<AppIntent>> {
         match event {
             PanelEvent::Pointer { event, part, hit_rect, .. } => Self::curve_pointer(curve_drag, clicks, event, *part, *hit_rect),
-            PanelEvent::SecondaryClick { event, part: Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, .. }), hit_rect, .. } =>
-                Some(Update::intent(curve_intent(*layer_id, key, curve_remove(*hit_rect, *inset, *epoch, event.pos, None)))),
+            PanelEvent::SecondaryClick { event, part: Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, .. }), hit_rect, .. } => {
+                clicks.tracker.clear();
+                Some(Update::intent(curve_intent(
+                    *layer_id,
+                    key,
+                    curve_remove(*hit_rect, *inset, *epoch, event.pos, None, None, Some(layer_ui::CURVE_PICK_RADIUS_PRECISE)),
+                )))
+            }
             PanelEvent::Key { key: press, phase: ctk::KeyPhase::Down(_), hit: Some(hit), ctx, .. } => ctx.parts.with_panel(*hit, |_, part| {
                 let PanelPart::CurvePlot { layer_id, key, epoch, .. } = part else { return None };
                 let [down, up] = curve_key(*epoch, press)?;
@@ -386,11 +412,23 @@ mod tests {
 
         let leave = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Leave, [40.0, 60.0], [400.0, 400.0], 10);
         let u2 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &leave, None, plot_r).expect("leave cancels drag");
-        let second = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 60.0], [400.0, 400.0], 20);
-        let removed = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &second, Some(&part), plot_r).expect("double click");
-        assert!(removed.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::CurveEditor {
-            action: CurveEditorAction::RemoveAt { point_count: Some(2), .. }, .. }))))), "a double click removes the point under it");
-        assert!(!panel.has_extra_interaction());
         assert!(u2.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::CurveEditor { action: CurveEditorAction::Contact { phase: ContactPhase::Cancel, .. }, .. }))))));
+        assert!(!panel.has_extra_interaction());
+
+        let after_leave_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 60.0], [400.0, 400.0], 20);
+        let u3 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &after_leave_down, Some(&part), plot_r).expect("fresh tap 1 down");
+        assert!(!u3.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::CurveEditor { action: CurveEditorAction::RemoveAt { .. }, .. }))))));
+        let after_leave_up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [40.0, 60.0], [400.0, 400.0], 30);
+        let u4 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &after_leave_up, Some(&part), plot_r).expect("fresh tap 1 up");
+        assert!(!u4.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::CurveEditor { action: CurveEditorAction::RemoveAt { .. }, .. }))))));
+
+        let tap2_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 60.0], [400.0, 400.0], 40);
+        let u5 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &tap2_down, Some(&part), plot_r).expect("tap 2 down");
+        assert!(!u5.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::CurveEditor { action: CurveEditorAction::RemoveAt { .. }, .. }))))));
+        let tap2_up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [40.0, 60.0], [400.0, 400.0], 50);
+        let removed = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &tap2_up, Some(&part), plot_r).expect("tap 2 up removes");
+        assert!(removed.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::CurveEditor {
+            action: CurveEditorAction::RemoveAt { point_count: Some(2), first_point: Some(_), .. }, .. }))))), "double tap removes on second release");
+        assert!(!panel.has_extra_interaction());
     }
 }

@@ -1311,9 +1311,16 @@ mod tests {
             [NumericControlAction::ClearFocus, NumericControlAction::DirectValue { id: "size", value }] if (*value - 48.0).abs() < 1e-3
         ));
 
-        let c1 = ctrls.label_click("size", [20.0, 20.0], 1_000, &size_policy);
+        let label_rect = Rect::new(0.0, 0.0, 80.0, 24.0);
+        let d1 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], [400.0, 400.0], 1_000);
+        let u1 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [20.0, 20.0], [400.0, 400.0], 10_000_000);
+        let _ = ctrls.begin_label("size", label_rect, size_policy.clone(), &d1);
+        let c1 = ctrls.continue_pointer(&u1, 1.0).unwrap();
         assert!(!c1.has_intents());
-        let c2 = ctrls.label_click("size", [21.0, 20.0], 100_000_000, &size_policy);
+        let d2 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [21.0, 20.0], [400.0, 400.0], 100_000_000);
+        let u2 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [21.0, 20.0], [400.0, 400.0], 110_000_000);
+        let _ = ctrls.begin_label("size", label_rect, size_policy, &d2);
+        let c2 = ctrls.continue_pointer(&u2, 1.0).unwrap();
         assert!(matches!(
             c2.intents_iter().cloned().collect::<Vec<_>>().as_slice(),
             [NumericControlAction::DirectValue { id: "size", value }] if (*value - 16.0).abs() < 1e-3

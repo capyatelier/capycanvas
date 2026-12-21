@@ -204,7 +204,7 @@ fn resetting_a_pen_amount_mid_drag_drops_the_drag_on_its_curve() {
     let epoch = s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap().curve.controls.epoch;
     let contact = |phase, point| UiAction::CurveEditor {
         target: CurveEditorTarget::BrushInput { key: flow },
-        action: CurveEditorAction::Contact { epoch, phase, point, extent: [100.0, 100.0] },
+        action: CurveEditorAction::Contact { epoch, phase, point, extent: [100.0, 100.0], pick_radius: None },
     };
     s.dispatch(contact(ContactPhase::Down, [50.0, 50.0])).unwrap();
     s.dispatch(contact(ContactPhase::Move, [55.0, 80.0])).unwrap();

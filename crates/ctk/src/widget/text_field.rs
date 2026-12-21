@@ -4,7 +4,7 @@ use accesskit::{Action, Invalid, Node, NodeId, Role, TextPosition, TextSelection
 use ctk_scene::{Radii, Rect, TextAlign};
 
 use crate::a11y::{labeled_node, text_run_id, text_run_node};
-use crate::dispatch::{DoubleClickTracker, Effect, MouseButton, PointerEvent, PointerPhase, PointerSource};
+use crate::dispatch::{DEFAULT_DOUBLE_CLICK_DIST, DoubleClickTracker, Effect, MouseButton, MultiTap, PointerEvent, PointerPhase, PointerSource};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::{TextInputCatalog, TextInputStyle};
@@ -42,6 +42,7 @@ pub struct TextField {
     revision: u64,
     selecting: bool,
     clearing: bool,
+    select_origin: [f32; 2],
     clicks: DoubleClickTracker,
 }
 
@@ -53,7 +54,7 @@ impl TextField {
     pub fn new(kind: TextFieldKind) -> Self {
         Self {
             kind, editor: None, node: Cell::new(None), rect: Cell::new(None), line_inset: Cell::new(None), clear_inset: Cell::new(None),
-            scale: 1.0, revision: 0, selecting: false, clearing: false, clicks: DoubleClickTracker::new(),
+            scale: 1.0, revision: 0, selecting: false, clearing: false, select_origin: [0.0; 2], clicks: DoubleClickTracker::new(),
         }
     }
 
@@ -113,6 +114,7 @@ impl TextField {
         if self.editor.is_none() { return Update::ignored(); }
         match event.phase {
             PointerPhase::Down if over && self.over_clear(event.pos) => {
+                self.clicks.clear();
                 self.clearing = true;
                 return Update::consumed().with_capture();
             }
@@ -127,27 +129,36 @@ impl TextField {
         let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
         match event.phase {
             PointerPhase::Down if over && event.source == (PointerSource::Mouse { button: MouseButton::Middle }) => {
+                self.clicks.clear();
                 editor.move_to_point(event.pos);
                 let out = self.changed();
                 match self.node() { Some(node) => out.with_focus(node).with_effect(Effect::ReadPrimaryText(node)), None => out }
             }
             PointerPhase::Down if over => {
-                match self.clicks.record_count((), event.pos, event.now_ns) {
+                let count = self.clicks.record_count((), event, MultiTap::Within { finger: 16.0, precise: DEFAULT_DOUBLE_CLICK_DIST });
+                match count {
                     3.. => editor.select_line_at(event.pos),
                     2 => editor.select_word_at(event.pos),
                     _ if event.modifiers.shift => editor.extend_to_point(event.pos),
                     _ => editor.move_to_point(event.pos),
                 }
                 self.selecting = true;
+                self.select_origin = event.pos;
                 let out = self.changed().with_capture();
                 match self.node() { Some(node) => out.with_focus(node), None => out }
             }
             PointerPhase::Move if self.selecting => {
+                if event.moved_past(self.select_origin) {
+                    self.clicks.clear();
+                }
                 editor.extend_to_point(event.pos);
                 self.changed()
             }
             PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave if self.selecting => {
                 self.selecting = false;
+                if event.phase != PointerPhase::Up {
+                    self.clicks.clear();
+                }
                 let out = Update::consumed().with_release();
                 match self.new_primary_selection(None) { Some(effect) => out.with_effect(effect), None => out }
             }
@@ -157,6 +168,9 @@ impl TextField {
 
     pub fn key(&mut self, key: &KeyPress) -> Update<TextFieldEvent> {
         if matches!(key.keysym, KEYSYM_TAB | KEYSYM_ISO_LEFT_TAB) { return Update::ignored(); }
+        if !matches!(clipboard_command(key), Some(ClipboardCommand::Copy)) {
+            self.clicks.clear();
+        }
         self.sync();
         let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
         let before = editor.committed_text();

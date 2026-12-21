@@ -174,13 +174,14 @@ impl<R: EditableResponse> Calibration<R> {
         let Some(draft) = &mut self.draft else { return false; };
         let mut cancelled=false;
         match action {
-            CurveEditorAction::Contact { epoch, phase, point, extent } => {
+            CurveEditorAction::Contact { epoch, phase, point, extent, pick_radius } => {
                 if epoch != self.epoch || point.iter().any(|v| !v.is_finite()) { return false; }
                 match phase {
                     ContactPhase::Down => {
                         if extent.iter().any(|v| !v.is_finite() || *v <= 0.) { return false; }
                         let baseline = draft.clone();
-                        let index = super::effects::curves::hit(&draft.points(), point, extent)
+                        let radius = pick_radius.unwrap_or(super::effects::curves::CURVE_PICK_RADIUS_PRECISE);
+                        let index = super::effects::curves::hit_within(&draft.points(), point, extent, radius)
                             .or_else(|| draft.insert([point[0] / extent[0], 1. - point[1] / extent[1]]));
                         self.selected = index;
                         if let Some(index) = index { self.point_drag = Some(PointDrag { baseline, index: Some(index), press: point, extent }); }
@@ -201,13 +202,15 @@ impl<R: EditableResponse> Calibration<R> {
                     ContactPhase::Cancel => if let Some(drag) = self.point_drag.take() { *draft = drag.baseline; self.selected = None; cancelled=true; },
                 }
             }
-            CurveEditorAction::RemoveAt { epoch, point, extent, point_count } => {
+            CurveEditorAction::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius } => {
                 if epoch != self.epoch { return false; }
+                if let Some(drag) = self.point_drag.take() { *draft = drag.baseline; cancelled = true; }
+                let radius = pick_radius.unwrap_or(super::effects::curves::CURVE_PICK_RADIUS_PRECISE);
                 if point_count.is_some_and(|count| count != draft.points().len()) {
-                    if let Some(drag) = self.point_drag.take() { *draft = drag.baseline; cancelled=true; }
                     self.selected = None;
-                } else if let Some(index) = super::effects::curves::hit(&draft.points(), point, extent) && draft.remove(index) {
-                    self.selected = None; self.point_drag = None;
+                } else if let Some(index) = super::effects::curves::removable_hit(&draft.points(), first_point, point, extent, radius) && draft.remove(index) {
+                    self.selected = None;
+                    cancelled = false;
                 }
             }
             CurveEditorAction::Key { epoch, key_event, pressed, modifiers, .. } => {

@@ -9,7 +9,7 @@ mod paper;
 pub use gradient::{GradientDestination,GradientEdit,GradientControls,GradientTrack,GradientStopContact};
 pub use paper::{LayerPaper,PaperPickerView,PaperTileView};
 pub(crate) use paper::layer_paper;
-pub use curves::{CurveAxis,CurveAxisView,CurveControls,CurveCoordinateControl,CurveDomain};
+pub use curves::{CURVE_PICK_RADIUS_FINGER,CURVE_PICK_RADIUS_PRECISE,CurveAxis,CurveAxisView,CurveControls,CurveCoordinateControl,CurveDomain,curve_pick_radius};
 pub(super) use curves::PropertyEditorState;
 use crate::paper_library::PaperRequest;
 use layer_core::{Edit, EffectInstance, EffectParameterKind, EffectValue, ResourceLabel, authored::{ EffectApplication, EffectBaseline, EffectHandle, Occurrence, OccurrenceContent, OccurrenceHandle, RecordChange, SelectionHandle, SourceTarget}};
@@ -269,8 +269,28 @@ pub enum EffectAction {
     Calibrate { layer: u64, epoch: u64, role:layer_core::levels::CalibrationRole },
     SelectPage { layer:u64, page:String },
     CurveSelectPoint { layer:u64, key:String, epoch:u64, index:Option<usize> },
-    CurveRemoveAt { layer:u64, key:String, epoch:u64, point:[f32;2], extent:[f32;2], point_count:Option<usize> },
-    CurveContact { layer:u64, key:String, epoch:u64, phase:ContactPhase, point:[f32;2], extent:[f32;2] },
+    CurveRemoveAt {
+        layer: u64,
+        key: String,
+        epoch: u64,
+        point: [f32; 2],
+        extent: [f32; 2],
+        point_count: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_point: Option<[f32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pick_radius: Option<f32>,
+    },
+    CurveContact {
+        layer: u64,
+        key: String,
+        epoch: u64,
+        phase: ContactPhase,
+        point: [f32; 2],
+        extent: [f32; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pick_radius: Option<f32>,
+    },
     CurveKey { layer:u64, key:String, epoch:u64, key_event:String, pressed:bool, repeat:bool, modifiers:Modifiers },
     CurveNumber { layer:u64, key:String, epoch:u64, axis:CurveAxis, operation:NumericOperation },
     UseCurrentColor { layer: u64, key: String },
@@ -1635,7 +1655,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         effect.value(key).cloned().ok_or_else(|| self.state.localization.text(MessageId::RESOURCES_ERROR_UNKNOWN_PROPERTY).to_string())
     }
 
-    fn curve_action_target(&self,layer:u64,key:&str,epoch:u64)->bool {
+    pub(super) fn curve_action_target(&self,layer:u64,key:&str,epoch:u64)->bool {
         let view = self.property_view_for(layer);
         self.property_editor_for(layer).accepts(layer,epoch) && view.layer==Some(layer)
             && view.controls.iter().any(|control|control.key==key && matches!(control.kind,PropertyKind::Curve))
@@ -2164,18 +2184,19 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let Some(point)=curves::numeric_point(&points,index,axis,domain,resolved.value) else{return Ok(());};
                 return self.effect_action_ungated(EffectAction::CurvePoint{layer,key,index:Some(index),point,remove:false});
             }
-            EffectAction::CurveRemoveAt{layer,key,epoch,point,extent,point_count}=> {
-                if !self.curve_action_target(layer,&key,epoch){return Ok(());}
-                let EffectValue::Curve(points)=self.effect_parameter(layer,&key)? else{return Ok(());};
-                if point_count.is_some_and(|count|count!=points.len()){return Ok(());}
-                let Some(index)=curves::hit(&points,point,extent) else{return Ok(());};
-                if index==0 || index+1==points.len(){return Ok(());}
+            EffectAction::CurveRemoveAt { layer, key, epoch, point, extent, point_count, first_point, pick_radius } => {
+                if !self.curve_action_target(layer, &key, epoch) { return Ok(()); }
+                self.property_editor_mut_for(layer).end_contact();
                 self.cancel_effect_gesture()?;
-                self.effect_action_ungated(EffectAction::CurvePoint{layer,key,index:Some(index),point:points[index],remove:true})?;
+                let EffectValue::Curve(points) = self.effect_parameter(layer, &key)? else { return Ok(()); };
+                if point_count.is_some_and(|count| count != points.len()) { return Ok(()); }
+                let radius = pick_radius.unwrap_or(curves::CURVE_PICK_RADIUS_PRECISE);
+                let Some(index) = curves::removable_hit(&points, first_point, point, extent, radius) else { return Ok(()); };
+                self.effect_action_ungated(EffectAction::CurvePoint { layer, key, index: Some(index), point: points[index], remove: true })?;
                 if self.is_filter_trial_target(layer) { self.refresh_trial_properties(); } else { self.refresh_document(); }
                 return Ok(());
             }
-            EffectAction::CurveContact { layer, key, epoch, phase, point, extent } => {
+            EffectAction::CurveContact { layer, key, epoch, phase, point, extent, pick_radius } => {
                 if !self.curve_action_target(layer, &key, epoch) {
                     return Ok(());
                 }
@@ -2192,7 +2213,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 if phase == ContactPhase::Down {
                     self.cancel_effect_gesture()?;
-                    let index = curves::hit(&points, point, extent)
+                    let radius = pick_radius.unwrap_or(curves::CURVE_PICK_RADIUS_PRECISE);
+                    let index = curves::hit_within(&points, point, extent, radius)
                         .or_else(|| layer_core::curves::curve_reusable_knot(&points, point[0] / extent[0]));
                     if let Some(index) = index {
                         self.property_editor_mut_for(layer).begin_contact(&key, index, point, extent, points[index]);

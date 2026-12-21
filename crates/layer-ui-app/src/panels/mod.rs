@@ -229,7 +229,7 @@ pub(crate) struct PanelEventCtx<'a> {
     pub snapshot: Option<&'a UiSnapshot>, pub hits: &'a SceneHits, pub parts: &'a ScenePartTables,
     pub scroll_offsets: &'a [ScrollHitOffset], pub scroll_bindings: &'a ScrollBindings,
     pub outer_scroll: Option<&'a mut ScrollView>,
-    pub scale: f32, pub double_click: ctk::DoubleClickPolicy, pub next_action_seq: &'a mut u64,
+    pub scale: f32, pub next_action_seq: &'a mut u64,
     pub bubbles: &'a mut layer_ui_kit::components::bubble::BubbleInteraction,
 }
 impl PanelEventCtx<'_> {
@@ -1277,16 +1277,16 @@ impl NumericPanelControls {
         let (panel, secondary) = (self.panel, self.secondary);
         let update = match event {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => self.state.pointer(event, ctx.scale,
-                || (*part)?.numeric_target(sliders, *hit_rect, ctx.scale, ctx.double_click)),
+                || (*part)?.numeric_target(sliders, *hit_rect, ctx.scale)),
             PanelEvent::Key { key, focused, hit, ctx, .. } => self.state.mounted_key(key, |edit| {
                 let hit = (*hit)?;
                 let rect = ctx.hits.visible_rect(ctx.scroll_offsets, |h| *h == hit)?;
                 ctx.parts.with_panel(hit, |_, part| {
                     if !edit && let PanelPart::NumericReadout { id, .. } = part {
                         let dial = ctx.parts.panel_hit(hit.mount, &PanelPartKey::NumericDial(id.clone()))?;
-                        return ctx.parts.with_panel(dial, |_, p| p.numeric_target(sliders, rect, ctx.scale, ctx.double_click)).flatten();
+                        return ctx.parts.with_panel(dial, |_, p| p.numeric_target(sliders, rect, ctx.scale)).flatten();
                     }
-                    part.numeric_target(sliders, rect, ctx.scale, ctx.double_click)
+                    part.numeric_target(sliders, rect, ctx.scale)
                 }).flatten()
             }, |id| Some(Self::scoped(panel, secondary, id, true)) == *focused),
             PanelEvent::Ime(ime) => self.state.handle_ime(ime),
@@ -1320,7 +1320,7 @@ impl PanelPart {
         }
     }
 
-    fn numeric_target(&self, sliders: &AppSliderGroup, rect: Rect, scale: f32, double_click: ctk::DoubleClickPolicy) -> Option<NumericTarget<SliderId, NumericControlPolicy>> {
+    fn numeric_target(&self, sliders: &AppSliderGroup, rect: Rect, scale: f32) -> Option<NumericTarget<SliderId, NumericControlPolicy>> {
         use ctk::{NumericBarGesture, NumericDialBegin, NumericFieldBegin, NumericRangeBegin};
         let cur = |id: &SliderId, value| sliders.optimistic_value(id).unwrap_or(value);
         Some(match self {
@@ -1328,22 +1328,18 @@ impl PanelPart {
                 ids: ids.clone(), rect, values: [cur(&ids[0], values[0]), cur(&ids[1], values[1])],
                 policies: numerics.each_ref().map(|n| NumericControlPolicy(n.clone())), vertical: *vertical,
             }),
-            Self::NumericLabel { id, numeric } => NumericTarget::Label(id.clone(), NumericControlPolicy(numeric.clone())),
+            Self::NumericLabel { id, numeric } => NumericTarget::Label(id.clone(), rect, NumericControlPolicy(numeric.clone())),
             part => {
                 let (id, numeric, base) = part.numeric_value_at(0)?;
                 let (value, policy, id) = (cur(id, base), NumericControlPolicy(numeric.clone()), id.clone());
                 match part {
                     Self::NumericReadout { bar_track, .. } => NumericTarget::Readout(NumericFieldBegin {
                         id, rect, value, scale, font_size: layer_ui::UI_TEXT_PX, policy,
-                        bar: bar_track.map(|offset| NumericBarGesture {
-                            track: offset.translate(rect.x, rect.y), on_number: true, double_click,
-                        }),
+                        bar: bar_track.map(|offset| NumericBarGesture { track: offset.translate(rect.x, rect.y), on_number: true }),
                     }),
                     Self::Slider { surface: SliderSurface::Bar, track_offset, .. } => NumericTarget::Readout(NumericFieldBegin {
                         id, rect, value, scale, font_size: layer_ui::UI_TEXT_PX, policy,
-                        bar: Some(NumericBarGesture {
-                            track: track_offset.translate(rect.x, rect.y), on_number: false, double_click,
-                        }),
+                        bar: Some(NumericBarGesture { track: track_offset.translate(rect.x, rect.y), on_number: false }),
                     }),
                     Self::NumericDial { .. } => NumericTarget::Dial(NumericDialBegin { id, rect, value, policy }),
                     _ => NumericTarget::Slider { id, value, policy },

@@ -27,7 +27,7 @@ pub enum CalibrationItem { Grip, Close, Curve, Sensitivity, Spacer, Axes, Reset,
 pub(crate) struct CalibrationHost {
     pub(crate) form: FormHost<DialogItem>,
     drag: Option<ctk::DirectDrag<()>>,
-    points: usize,
+    points: layer_ui_kit::components::curve::CurveTapState,
 }
 
 #[derive(Clone, Copy)]

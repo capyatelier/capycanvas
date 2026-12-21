@@ -471,7 +471,7 @@ fn edit_last_stroke_keeps_each_released_preview_until_its_settled_stroke_is_draw
 }
 
 fn curve_contact(epoch: u64, phase: ContactPhase, y: f32) -> crate::CurveEditorAction {
-    crate::CurveEditorAction::Contact { epoch, phase, point: [50.0, y], extent: [100.0, 100.0] }
+    crate::CurveEditorAction::Contact { epoch, phase, point: [50.0, y], extent: [100.0, 100.0], pick_radius: None }
 }
 
 fn brush_sliders(s: &UiSession<Recorder>) -> Vec<ToolSetting> {
@@ -712,6 +712,7 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
             phase: ContactPhase::Down,
             point: [50.0, 25.0],
             extent: [100.0, 100.0],
+            pick_radius: None,
         },
     })
     .unwrap();
@@ -722,6 +723,7 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
             phase: ContactPhase::Move,
             point: [50.0, 15.0],
             extent: [100.0, 100.0],
+            pick_radius: None,
         },
     })
     .unwrap();
@@ -734,6 +736,7 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
             phase: ContactPhase::Cancel,
             point: [50.0, 15.0],
             extent: [100.0, 100.0],
+            pick_radius: None,
         },
     })
     .unwrap();
@@ -747,6 +750,7 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
             phase: ContactPhase::Down,
             point: [50.0, 25.0],
             extent: [100.0, 100.0],
+            pick_radius: None,
         },
     })
     .unwrap();
@@ -757,6 +761,7 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
             phase: ContactPhase::Up,
             point: [50.0, 20.0],
             extent: [100.0, 100.0],
+            pick_radius: None,
         },
     })
     .unwrap();
@@ -1502,6 +1507,7 @@ fn edit_last_stroke_curve_drag_cancels_on_back_to_library_and_pen_down() {
                 phase: ContactPhase::Down,
                 point: [100.0, 100.0],
                 extent: [200.0, 200.0],
+                pick_radius: None,
             },
         })
         .unwrap();
@@ -1512,6 +1518,7 @@ fn edit_last_stroke_curve_drag_cancels_on_back_to_library_and_pen_down() {
                 phase: ContactPhase::Move,
                 point: [40.0, 20.0],
                 extent: [200.0, 200.0],
+                pick_radius: None,
             },
         })
         .unwrap();

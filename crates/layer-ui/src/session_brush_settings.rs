@@ -1066,7 +1066,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut transient_changed = false;
         let mut reset = false;
         match action {
-            crate::CurveEditorAction::Contact { epoch: action_epoch, phase, point, extent } => {
+            crate::CurveEditorAction::Contact { epoch: action_epoch, phase, point, extent, pick_radius } => {
                 if action_epoch != epoch || point.iter().any(|v| !v.is_finite()) {
                     return Ok(());
                 }
@@ -1078,7 +1078,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.brush_history.break_coalescing();
                         let baseline = stored_points.clone();
                         let mut live = baseline.clone();
-                        let hit = super::effects::curves::hit(&live, point, extent);
+                        let radius = pick_radius.unwrap_or(super::effects::curves::CURVE_PICK_RADIUS_PRECISE);
+                        let hit = super::effects::curves::hit_within(&live, point, extent, radius);
                         let index = if let Some(index) = hit {
                             Some(index)
                         } else {
@@ -1162,22 +1163,19 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
             }
-            crate::CurveEditorAction::RemoveAt { epoch: action_epoch, point, extent, point_count } => {
+            crate::CurveEditorAction::RemoveAt { epoch: action_epoch, point, extent, point_count, first_point, pick_radius } => {
                 if action_epoch != epoch {
                     return Ok(());
                 }
+                if session.curve_drag.take().is_some_and(|d| d.preset == preset && d.key == key) {
+                    transient_changed = true;
+                }
+                let radius = pick_radius.unwrap_or(super::effects::curves::CURVE_PICK_RADIUS_PRECISE);
                 if point_count.is_some_and(|count| count != points.len()) {
-                    if session.curve_drag.take().is_some_and(|d| d.preset == preset && d.key == key) {
-                        transient_changed = true;
-                    }
                     session.curve_selected.remove(&key);
-                } else if let Some(index) = super::effects::curves::hit(&points, point, extent)
-                    && index > 0
-                    && index + 1 < points.len()
-                {
+                } else if let Some(index) = super::effects::curves::removable_hit(&points, first_point, point, extent, radius) {
                     points.remove(index);
                     session.curve_selected.remove(&key);
-                    session.curve_drag = None;
                     commit_points = Some(points);
                 }
             }

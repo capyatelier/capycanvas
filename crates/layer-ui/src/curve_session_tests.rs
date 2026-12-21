@@ -98,7 +98,7 @@ fn unchanged_close_curve_contacts_and_numbers_preserve_bits_history_and_redo() {
     for offset in [[0., 0.], [3., 2.]] {
         let point = [point[0] + offset[0], point[1] + offset[1]];
         for phase in [ContactPhase::Down, ContactPhase::Up] {
-            app.dispatch(UiAction::Effect { action: EffectAction::CurveContact { layer, key: key.clone(), epoch, phase, point, extent } }).unwrap();
+            app.dispatch(UiAction::Effect { action: EffectAction::CurveContact { layer, key: key.clone(), epoch, phase, point, extent, pick_radius: None } }).unwrap();
             assert!(app.engine.document().artwork == before.artwork, "an unchanged contact preserves the exact curve");
         }
     }
@@ -186,7 +186,7 @@ fn queued_curve_contact_release_then_key_uses_the_same_published_epoch() {
     app.dispatch(UiAction::Effect{action:EffectAction::Set{layer,key:key.clone(),value:layer_core::EffectValue::Curve(original.clone())}}).unwrap();
     let epoch=app.state.layer_properties.epoch;
     for phase in [ContactPhase::Down,ContactPhase::Up] {
-        app.dispatch(UiAction::Effect{action:EffectAction::CurveContact{layer,key:key.clone(),epoch,phase,point:[127.5,127.5],extent:[255.,255.]}}).unwrap();
+        app.dispatch(UiAction::Effect{action:EffectAction::CurveContact{layer,key:key.clone(),epoch,phase,point:[127.5,127.5],extent:[255.,255.],pick_radius:None}}).unwrap();
     }
     assert_eq!(app.engine.document().scene().effect(occurrence_handle(layer).unwrap()).unwrap().value(&key),Some(&layer_core::EffectValue::Curve(original.clone())));
     for pressed in [true,false] {
@@ -241,10 +241,10 @@ fn removing_an_interior_curve_point_clears_selection_instead_of_selecting_its_ne
         app.dispatch(UiAction::Effect{action:EffectAction::CurveSelectPoint{layer,key:key.clone(),epoch,index:Some(1)}}).unwrap();
         if detached {
             for (phase,point) in [(ContactPhase::Down,[63.75,204.]),(ContactPhase::Move,[63.75,340.]),(ContactPhase::Up,[63.75,340.])] {
-                app.dispatch(UiAction::Effect{action:EffectAction::CurveContact{layer,key:key.clone(),epoch,phase,point,extent:[255.,255.]}}).unwrap();
+                app.dispatch(UiAction::Effect{action:EffectAction::CurveContact{layer,key:key.clone(),epoch,phase,point,extent:[255.,255.],pick_radius:None}}).unwrap();
             }
         } else {
-            app.dispatch(UiAction::Effect{action:EffectAction::CurveRemoveAt{layer,key:key.clone(),epoch,point:[63.75,204.],extent:[255.,255.],point_count:None}}).unwrap();
+            app.dispatch(UiAction::Effect{action:EffectAction::CurveRemoveAt{layer,key:key.clone(),epoch,point:[63.75,204.],extent:[255.,255.],point_count:None,first_point:None,pick_radius:None}}).unwrap();
         }
         let control=app.state.layer_properties.controls.iter().find(|c|c.key==key).unwrap();
         assert_eq!(control.value,layer_core::EffectValue::Curve(vec![[0.,0.],[0.75,0.8],[1.,1.]]));
@@ -261,12 +261,12 @@ fn queued_empty_curve_double_tap_preserves_the_first_insert_and_removes_only_pub
     let layer=occurrence_token(app.engine.document().working.occurrence.unwrap());
     let key=app.state.layer_properties.controls.iter().find(|c|c.curve.is_some()).unwrap().key.clone();
     let epoch=app.state.layer_properties.epoch;
-    let contact=|phase|UiAction::Effect{action:EffectAction::CurveContact{layer,key:key.clone(),epoch,phase,point:[127.5,127.5],extent:[255.,255.]}};
+    let contact=|phase|UiAction::Effect{action:EffectAction::CurveContact{layer,key:key.clone(),epoch,phase,point:[127.5,127.5],extent:[255.,255.],pick_radius:None}};
     app.dispatch(contact(ContactPhase::Down)).unwrap();
     app.dispatch(contact(ContactPhase::Up)).unwrap();
     let inserted=app.engine.document().artwork.clone();
     let checkpoint=app.engine.checkpoint();
-    let remove=|point_count|UiAction::Effect{action:EffectAction::CurveRemoveAt{layer,key:key.clone(),epoch,point:[127.5,127.5],extent:[255.,255.],point_count}};
+    let remove=|point_count|UiAction::Effect{action:EffectAction::CurveRemoveAt{layer,key:key.clone(),epoch,point:[127.5,127.5],extent:[255.,255.],point_count,first_point:None,pick_radius:None}};
     app.dispatch(remove(Some(2))).unwrap();
     assert_eq!(app.engine.document().artwork,inserted);
     assert_eq!(app.engine.checkpoint(),checkpoint,"stale first-tap count must add no history");
@@ -275,7 +275,7 @@ fn queued_empty_curve_double_tap_preserves_the_first_insert_and_removes_only_pub
     invoke(&mut app,CommandId::Redo);
     for point_count in [Some(3),None] {
         let epoch=app.state.layer_properties.epoch;
-        app.dispatch(UiAction::Effect{action:EffectAction::CurveRemoveAt{layer,key:key.clone(),epoch,point:[127.5,127.5],extent:[255.,255.],point_count}}).unwrap();
+        app.dispatch(UiAction::Effect{action:EffectAction::CurveRemoveAt{layer,key:key.clone(),epoch,point:[127.5,127.5],extent:[255.,255.],point_count,first_point:None,pick_radius:None}}).unwrap();
         assert_eq!(app.state.layer_properties.controls.iter().find(|c|c.key==key).unwrap().value,layer_core::EffectValue::Curve(vec![[0.,0.],[1.,1.]]));
         invoke(&mut app,CommandId::Undo);
         assert_eq!(app.engine.document().artwork,inserted);
@@ -321,7 +321,7 @@ fn curve_and_numeric_contacts_are_busy_until_their_native_release() {
     }
     let epoch=app.state.layer_properties.epoch;
     for phase in [ContactPhase::Down,ContactPhase::Up] {
-        app.dispatch(UiAction::Effect{action:EffectAction::CurveContact{layer,key:key.clone(),epoch,phase,point:[127.5,127.5],extent:[255.,255.]}}).unwrap();
+        app.dispatch(UiAction::Effect{action:EffectAction::CurveContact{layer,key:key.clone(),epoch,phase,point:[127.5,127.5],extent:[255.,255.],pick_radius:None}}).unwrap();
         assert_eq!(app.localization_input_busy(),phase==ContactPhase::Down);
     }
     app.dispatch(UiAction::Effect{action:EffectAction::Insert{effect:"brightness_contrast".into()}}).unwrap();
@@ -345,11 +345,11 @@ fn queued_curve_removal_after_the_hosts_own_cancel_uses_the_same_published_epoch
         app.dispatch(UiAction::Effect{action:EffectAction::Set{layer,key:key.clone(),value:layer_core::EffectValue::Curve(original.clone())}}).unwrap();
         let epoch=app.state.layer_properties.epoch;
         let checkpoint=app.engine.checkpoint();
-        let contact=|phase|UiAction::Effect{action:EffectAction::CurveContact{layer,key:key.clone(),epoch,phase,point:[127.5,127.5],extent:[255.,255.]}};
+        let contact=|phase|UiAction::Effect{action:EffectAction::CurveContact{layer,key:key.clone(),epoch,phase,point:[127.5,127.5],extent:[255.,255.],pick_radius:None}};
         for phase in [ContactPhase::Down,ContactPhase::Up,ContactPhase::Down] {app.dispatch(contact(phase)).unwrap();}
         app.dispatch(if escape {UiAction::Effect{action:EffectAction::CurveKey{layer,key:key.clone(),epoch,key_event:"Escape".into(),pressed:true,repeat:false,modifiers:Modifiers::default()}}} else {contact(ContactPhase::Cancel)}).unwrap();
         assert_eq!(app.engine.checkpoint(),checkpoint,"unchanged contacts add no history (escape={escape})");
-        app.dispatch(UiAction::Effect{action:EffectAction::CurveRemoveAt{layer,key:key.clone(),epoch,point:[127.5,127.5],extent:[255.,255.],point_count:Some(3)}}).unwrap();
+        app.dispatch(UiAction::Effect{action:EffectAction::CurveRemoveAt{layer,key:key.clone(),epoch,point:[127.5,127.5],extent:[255.,255.],point_count:Some(3),first_point:None,pick_radius:None}}).unwrap();
         assert_eq!(app.engine.document().scene().effect(occurrence_handle(layer).unwrap()).unwrap().value(&key),Some(&layer_core::EffectValue::Curve(vec![[0.,0.],[1.,1.]])),
             "a double-tap removal queued after the host cancels its own contact is not stale (escape={escape})");
         invoke(&mut app,CommandId::Undo);
@@ -386,4 +386,159 @@ fn paint_keeps_the_curves_editor_and_undoing_its_edit_on_the_same_layer_retires_
     assert_ne!(app.state.layer_properties.epoch,epoch,"undoing the curve on the same layer retires captured edits");
     app.dispatch(UiAction::Effect{action:EffectAction::CurveSelectPoint{layer:curves,key:key.clone(),epoch,index:Some(2)}}).unwrap();
     assert_ne!(selected(&app),Some(2),"a stale edit is refused");
+}
+
+#[test]
+fn curve_double_tap_uses_shared_positional_pick_across_effects_brush_and_calibration() {
+    use crate::{
+        BrushSettingsAction, CurveEditorAction, CurveEditorTarget,
+        CURVE_PICK_RADIUS_FINGER, CURVE_PICK_RADIUS_PRECISE, PenInput,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Backend { Effects, BrushInput, Calibration }
+
+    let extent = [255.0_f32, 255.0_f32];
+    let to_plot = |p: [f32; 2]| [p[0] * extent[0], (1.0 - p[1]) * extent[1]];
+
+    for backend in [Backend::Effects, Backend::BrushInput, Backend::Calibration] {
+        let mut app = session(Platform::Android);
+        let mut layer = 0u64;
+        let mut key = String::new();
+        match backend {
+            Backend::Effects => {
+                app.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "curves".into() } }).unwrap();
+                layer = occurrence_token(app.engine.document().working.occurrence.unwrap());
+                key = app.state.layer_properties.controls.iter().find(|c| c.curve.is_some()).unwrap().key.clone();
+            }
+            Backend::BrushInput => {
+                app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+            }
+            Backend::Calibration => {
+                invoke(&mut app, CommandId::PenTilt);
+            }
+        }
+
+        let set_points = |app: &mut UiSession<Recorder>, pts: Vec<[f32; 2]>| {
+            match backend {
+                Backend::Effects => {
+                    app.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: key.clone(), value: layer_core::EffectValue::Curve(pts) } }).unwrap();
+                }
+                Backend::BrushInput => {
+                    app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetPenCurve { key: PenInput::Pressure.into(), points: pts } }).unwrap();
+                }
+                Backend::Calibration => {
+                    app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Tilt, action: CurveEditorAction::Reset }).unwrap();
+                    let epoch = app.state.tilt_calibration.as_ref().unwrap().panel.editor.controls.epoch;
+                    for pt in pts.into_iter().skip(1).take_while(|p| p[0] < 1.0) {
+                        let plot = to_plot(pt);
+                        app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Tilt, action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: plot, extent, pick_radius: Some(CURVE_PICK_RADIUS_PRECISE) } }).unwrap();
+                        app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Tilt, action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Up, point: plot, extent, pick_radius: Some(CURVE_PICK_RADIUS_PRECISE) } }).unwrap();
+                    }
+                }
+            }
+        };
+        let get_state = |app: &UiSession<Recorder>| -> (u64, Vec<[f32; 2]>) {
+            match backend {
+                Backend::Effects => {
+                    let c = app.state.layer_properties.controls.iter().find(|c| c.key == key).unwrap();
+                    let pts = match &c.value { layer_core::EffectValue::Curve(p) => p.clone(), _ => unreachable!() };
+                    (app.state.layer_properties.epoch, pts)
+                }
+                Backend::BrushInput => {
+                    let p = app.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap();
+                    (p.curve.controls.epoch, p.curve.points.clone())
+                }
+                Backend::Calibration => {
+                    let e = &app.state.tilt_calibration.as_ref().unwrap().panel.editor;
+                    (e.controls.epoch, e.points.clone())
+                }
+            }
+        };
+        let send_contact = |app: &mut UiSession<Recorder>, epoch: u64, phase: ContactPhase, point: [f32; 2], pick_radius: Option<f32>| {
+            let action = CurveEditorAction::Contact { epoch, phase, point, extent, pick_radius };
+            match backend {
+                Backend::Effects => app.dispatch(UiAction::Effect { action: action.effect(layer, &key) }).unwrap(),
+                Backend::BrushInput => app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() }, action }).unwrap(),
+                Backend::Calibration => app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Tilt, action }).unwrap(),
+            };
+        };
+        let send_remove = |app: &mut UiSession<Recorder>, epoch: u64, point: [f32; 2], point_count: Option<usize>, first_point: Option<[f32; 2]>, pick_radius: Option<f32>| {
+            let action = CurveEditorAction::RemoveAt { epoch, point, extent, point_count, first_point, pick_radius };
+            match backend {
+                Backend::Effects => app.dispatch(UiAction::Effect { action: action.effect(layer, &key) }).unwrap(),
+                Backend::BrushInput => app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() }, action }).unwrap(),
+                Backend::Calibration => app.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Tilt, action }).unwrap(),
+            };
+        };
+
+        set_points(&mut app, vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]);
+        let (epoch, initial) = get_state(&app);
+        let knot = to_plot(initial[1]);
+        let off10 = [knot[0] + 10.0, knot[1]];
+
+        send_contact(&mut app, epoch, ContactPhase::Down, knot, Some(CURVE_PICK_RADIUS_PRECISE));
+        send_contact(&mut app, epoch, ContactPhase::Up, knot, Some(CURVE_PICK_RADIUS_PRECISE));
+        send_contact(&mut app, epoch, ContactPhase::Down, off10, Some(CURVE_PICK_RADIUS_PRECISE));
+        send_remove(&mut app, epoch, off10, Some(initial.len()), Some(knot), Some(CURVE_PICK_RADIUS_PRECISE));
+        assert_eq!(get_state(&app).1, initial, "{backend:?}: mouse/pen 10 pt must not remove");
+
+        send_contact(&mut app, epoch, ContactPhase::Down, knot, Some(CURVE_PICK_RADIUS_FINGER));
+        send_contact(&mut app, epoch, ContactPhase::Up, knot, Some(CURVE_PICK_RADIUS_FINGER));
+        send_contact(&mut app, epoch, ContactPhase::Down, off10, Some(CURVE_PICK_RADIUS_FINGER));
+        send_remove(&mut app, epoch, off10, Some(initial.len()), Some(knot), Some(CURVE_PICK_RADIUS_FINGER));
+        assert_eq!(get_state(&app).1.len(), 2, "{backend:?}: finger 10 pt removes interior knot");
+        match backend {
+            Backend::Effects => {
+                invoke(&mut app, CommandId::Undo);
+                assert_eq!(get_state(&app).1, initial, "Effects single undo restores curve after double-tap removal");
+            }
+            Backend::BrushInput => {
+                app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+                assert_eq!(get_state(&app).1, initial, "BrushInput single undo restores curve after double-tap removal");
+            }
+            Backend::Calibration => {}
+        }
+
+        set_points(&mut app, vec![[0.0, 0.0], [1.0, 1.0]]);
+        let (epoch, _) = get_state(&app);
+        for pt in [[80.0, 160.0], [120.0, 120.0]] {
+            send_contact(&mut app, epoch, ContactPhase::Down, pt, Some(CURVE_PICK_RADIUS_FINGER));
+            send_contact(&mut app, epoch, ContactPhase::Up, pt, Some(CURVE_PICK_RADIUS_FINGER));
+        }
+        assert_eq!(get_state(&app).1.len(), 4, "{backend:?}: two empty spots 40 pt apart insert 2 and remove 0");
+
+        set_points(&mut app, vec![[0.0, 0.0], [120.0 / 255.0, 0.5], [132.0 / 255.0, 0.5], [1.0, 1.0]]);
+        let (epoch, neighbors) = get_state(&app);
+        let a = to_plot(neighbors[1]);
+        let near_b = [a[0] + 10.0, a[1]];
+        send_contact(&mut app, epoch, ContactPhase::Down, a, Some(CURVE_PICK_RADIUS_FINGER));
+        send_contact(&mut app, epoch, ContactPhase::Up, a, Some(CURVE_PICK_RADIUS_FINGER));
+        send_contact(&mut app, epoch, ContactPhase::Down, near_b, Some(CURVE_PICK_RADIUS_FINGER));
+        send_remove(&mut app, epoch, near_b, Some(neighbors.len()), Some(a), Some(CURVE_PICK_RADIUS_FINGER));
+        assert_eq!(get_state(&app).1, neighbors, "{backend:?}: second tap closer to neighbor B must never remove A or B");
+
+        let ep = to_plot([0.0, 0.0]);
+        send_contact(&mut app, epoch, ContactPhase::Down, ep, Some(CURVE_PICK_RADIUS_FINGER));
+        send_remove(&mut app, epoch, ep, Some(neighbors.len()), Some(ep), Some(CURVE_PICK_RADIUS_FINGER));
+        assert_eq!(get_state(&app).1, neighbors, "{backend:?}: endpoints cannot be removed");
+
+        send_contact(&mut app, epoch, ContactPhase::Down, a, Some(CURVE_PICK_RADIUS_FINGER));
+        send_contact(&mut app, epoch, ContactPhase::Move, [a[0], a[1] - 20.0], Some(CURVE_PICK_RADIUS_FINGER));
+        send_contact(&mut app, epoch, ContactPhase::Cancel, [a[0], a[1] - 20.0], Some(CURVE_PICK_RADIUS_FINGER));
+        assert_eq!(get_state(&app).1, neighbors, "{backend:?}: cancelled second contact leaves knots intact");
+
+        set_points(&mut app, vec![[0.0, 0.0], [1.0, 1.0]]);
+        let (epoch, _) = get_state(&app);
+        send_contact(&mut app, epoch, ContactPhase::Down, [127.5, 127.5], Some(CURVE_PICK_RADIUS_FINGER));
+        send_contact(&mut app, epoch, ContactPhase::Up, [127.5, 127.5], Some(CURVE_PICK_RADIUS_FINGER));
+        let after_insert = get_state(&app).1;
+        let cp = app.engine.checkpoint();
+        send_contact(&mut app, epoch, ContactPhase::Down, [137.5, 127.5], Some(CURVE_PICK_RADIUS_FINGER));
+        send_remove(&mut app, epoch, [137.5, 127.5], Some(2), Some([127.5, 127.5]), Some(CURVE_PICK_RADIUS_FINGER));
+        assert_eq!(get_state(&app).1, after_insert, "{backend:?}: stale first-tap count preserves first insert");
+        if matches!(backend, Backend::Effects) {
+            assert_eq!(app.engine.checkpoint(), cp, "stale count adds zero extra history");
+        }
+    }
 }

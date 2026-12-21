@@ -389,6 +389,7 @@ pub struct Components<C: Component> {
     pruned_focus_owner: Option<(C::Key, NodeId)>,
     dispatcher: InputDispatcher<C::Key>,
     gesture_policy: contact_gestures::Policy,
+    double_click: DoubleClickPolicy,
     gestures: [Option<gestures::MountedContacts<C>>; ContactLane::COUNT],
     captions: [Option<gestures::CaptionHandle>; ContactLane::COUNT],
     arbiter: ContactArbiter,
@@ -413,7 +414,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true, reconcile_repaint: false,
         }
@@ -422,6 +423,12 @@ impl<C: Component> Components<C> {
     pub fn gesture_policy(&self) -> contact_gestures::Policy { self.gesture_policy }
 
     pub fn set_gesture_policy(&mut self, policy: contact_gestures::Policy) { self.gesture_policy = policy; }
+
+    pub fn double_click_policy(&self) -> DoubleClickPolicy { self.double_click }
+
+    pub fn set_double_click_policy(&mut self, policy: DoubleClickPolicy) { self.double_click = policy; }
+
+    pub fn clear_double_click(&mut self) { self.interaction.clicks.clear(); }
 
     pub fn contact_policy(&self) -> PalmPolicy { self.arbiter.policy() }
 
@@ -1143,6 +1150,9 @@ impl<C: Component> Components<C> {
             let takes_text = self.focus.focused_entry().is_some_and(|entry| entry.takes_text);
             self.focus.set_focused_takes_text(takes_text);
         }
+        if self.interaction.clicks.last_target().is_some_and(|(_, target)| !self.target_is_live(target)) {
+            self.interaction.clicks.clear();
+        }
         if self.focus.reconcile_mounts(&self.mounts) {
             if let Some(ref r) = prev_render { self.interaction.bump(r); }
             if let (Some(e), Some(prev_node)) = (prev_event.as_ref(), prev_focused) {
@@ -1250,12 +1260,15 @@ impl<C: Component> Components<C> {
         C::Target: Clone + PartialEq,
     {
         let lane = ContactLane::of(event.source);
-        let event = event.with_slop(self.gesture_policy.slop);
+        let event = event.with_slop(self.gesture_policy.slop).with_double_click(self.double_click);
         let is_down = event.phase == PointerPhase::Down;
         let prev_focused = self.focus.focused();
         let prev_takes_text = self.focus.focused_takes_text();
         let hit_is_none = hit.is_none();
         let hit_owner = hit.as_ref().map(|(r, _)| r.owner.clone());
+        if event.phase == PointerPhase::Down && (event.source.contact_device().is_none() || hit_is_none) {
+            self.interaction.clicks.clear();
+        }
         if event.phase == PointerPhase::Leave && !event.source.is_touch() { self.interaction.clear_hovered(); }
         let preserve_hover = event.source.is_touch() && self.dispatcher.has_pointer_lane_capture();
         let entries = &mut self.entries;
@@ -1276,7 +1289,10 @@ impl<C: Component> Components<C> {
                         if !preserve_hover {
                             interaction.sync_hover(is_touch, pair.clone());
                         }
-                        let primary = !matches!(ev.source, crate::PointerSource::Mouse { button } if button != crate::MouseButton::Primary);
+                        let primary = ev.source.contact_device().is_some();
+                        if !primary || ev.gesture.is_some_and(|g| g != Intent::Tap(1)) {
+                            interaction.clicks.clear();
+                        }
                         interaction.set_pressed_in(lane, pair);
                         let declared = hit_ref.map(|(r, _)| (C::activate_on(ctx, &r.target), C::container_handle(ctx, &r.target)));
                         let activate_on = declared.map_or_default(|(on, _)| on);
@@ -1297,7 +1313,10 @@ impl<C: Component> Components<C> {
                             if let Some(view) = view {
                                 view.on_binding(b);
                                 let update = view.handle_pointer(ev, Some((b.scroll_id, b.transform_id, b.max_scroll_y)));
-                                if update.consumed { return update; }
+                                if update.consumed {
+                                    interaction.clicks.clear();
+                                    return update;
+                                }
                                 stopped = update;
                             }
                         }
@@ -1323,6 +1342,7 @@ impl<C: Component> Components<C> {
                         {
                             travel.tap_live = false;
                         }
+                        let down_pos = interaction.press_travel[lane.index()].map_or(ev.pos, |t| t.origin);
                         let release_activates = interaction.activates_on_release(lane);
                         let routed = if is_up {
                             interaction.take_pressed_routed_in(lane)
@@ -1332,14 +1352,18 @@ impl<C: Component> Components<C> {
                             })
                         };
                         if let Some(r) = routed.as_ref() && let Some(view) = entries[idx].scroll_view(ctx, &r.target).filter(|v| v.has_active_drag()) {
+                            interaction.clicks.clear();
                             return view.handle_pointer(ev, None);
                         }
                         let hovered = if is_up { over && stayed } else { over && !is_touch };
                         let activated = is_up && hovered && release_activates;
-                        let click_count = if activated && let Some(r) = routed.as_ref() {
-                            let policy = DoubleClickPolicy::default().for_source(ev.source);
-                            if interaction.clicks.record_with((r.owner.clone(), r.target.clone()), ev.pos, ev.now_ns, policy) { 2 } else { 1 }
+                        let click_count = if activated
+                            && ev.gesture.is_none_or(|g| g == Intent::Tap(1))
+                            && let Some(r) = routed.as_ref()
+                        {
+                            if interaction.clicks.record_tap((r.owner.clone(), r.target.clone()), down_pos, ev, crate::MultiTap::Target) { 2 } else { 1 }
                         } else {
+                            if is_up { interaction.clicks.clear(); }
                             0
                         };
                         let ev = &ev.delivered(activated, None, click_count);
@@ -1475,6 +1499,7 @@ impl<C: Component> Components<C> {
         let entries = &mut self.entries;
         let index = &self.index;
         let interaction = &mut self.interaction;
+        interaction.clicks.clear();
         let mounted = self.gestures[lane.index()].take();
         let (mut resp, mut transition) = self.dispatcher.cancel_lane_with(lane, device_ns, now_ns, window_leave, |owner, cancel_ev| {
             let Some(&idx) = index.get(&owner) else { return Update::ignored() };

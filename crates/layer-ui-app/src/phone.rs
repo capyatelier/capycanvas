@@ -1396,9 +1396,8 @@ impl PhoneSlidersComponent {
             PointerPhase::Move => (ctx.state_mut().phone.sliders.move_pointer(event.pos), false, false),
             PointerPhase::Up => {
                 ctx.state_mut().phone.slider_held_lane = None;
-                let double_click = ctx.state().window_chrome.chrome().double_click.for_source(event.source);
                 if let Some(id) = sid
-                    && ctx.state_mut().phone.sliders.slider_mut().is_double_tap(event.pos, event.now_ns, double_click)
+                    && ctx.state_mut().phone.sliders.slider_mut().is_double_tap(id, event)
                 {
                     let _ = ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, reduced);
                     ctx.state_mut().phone.slider_optimistic[idx] = None;

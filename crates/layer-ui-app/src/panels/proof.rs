@@ -28,7 +28,7 @@ pub(crate) fn mode_button_key(mode: ProofMode) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ProofDialDrag { rect: Rect, size: f32, part: u8, origin: [f32; 2], optimistic_recipe: SdrRendition }
+struct ProofDialDrag { rect: Rect, size: f32, part: u8, origin: [f32; 2], initial: SdrRendition, optimistic_recipe: SdrRendition }
 
 impl ProofDialDrag {
     fn local(&self, pos: [f32; 2]) -> [f32; 2] { [pos[0] - self.rect.x, pos[1] - self.rect.y] }
@@ -69,6 +69,7 @@ impl ProofPanel {
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
         let mut upd = cancel_slider_group(&mut self.sliders);
         upd.merge(self.scroll.cancel_drag());
+        self.last_part_click.clear();
         if let Some(drag) = self.dial_drag.take() {
             self.optimistic_sdr.clear();
             self.bump();
@@ -140,25 +141,39 @@ impl PanelModule for ProofPanel {
                     PointerPhase::Down => {
                         let Some(PanelPart::ProofDial { size }) = part else { return Update::ignored(); };
                         let local = [event.pos[0] - hit_rect.x, event.pos[1] - hit_rect.y];
-                        let Some(dp) = sdr_dial_hit(*size, local) else { return Update::consumed(); };
+                        let Some(dp) = sdr_dial_hit(*size, local) else {
+                            self.last_part_click.clear();
+                            return Update::consumed();
+                        };
                         let initial = ctx.snapshot.map_or_else(SdrRendition::default, |s| s.sdr_rendition);
-                        if dp == 3 || self.last_part_click.record(dp, event.pos, event.now_ns) {
+                        if dp == 3 {
+                            self.last_part_click.clear();
                             let next = sdr_control(initial, dp, SdrControlEdit::Reset).unwrap_or(initial);
                             let msg = AppIntent::from(ProofAction::Control { part: dp, edit: SdrControlEdit::Reset, phase: None });
                             return self.commit_dial(next, Some(ctx.alloc_action_seq()), msg);
                         }
+                        self.last_part_click.press(dp, event);
                         let next = apply_proof_dial_point(initial, *size, dp, local);
-                        let drag = ProofDialDrag { rect: hit_rect, size: *size, part: dp, origin: event.pos, optimistic_recipe: next };
+                        let drag = ProofDialDrag { rect: hit_rect, size: *size, part: dp, origin: event.pos, initial, optimistic_recipe: next };
                         self.dial_drag = Some(drag);
                         self.commit_dial(next, None, drag.dial_msg(ContactPhase::Down, local)).with_capture()
                     }
                     PointerPhase::Move => {
                         let Some(drag) = self.dial_drag.as_mut() else { return Update::ignored() };
+                        self.last_part_click.tap(event, false);
                         let (next, msg) = drag.advance(event.pos, ContactPhase::Move);
                         self.commit_dial(next, None, msg)
                     }
                     PointerPhase::Up => {
                         let Some(mut drag) = self.dial_drag.take() else { return Update::ignored() };
+                        if self.last_part_click.tap(event, true).is_some() {
+                            let cancel = drag.dial_msg(ContactPhase::Cancel, drag.local(drag.origin));
+                            let next = sdr_control(drag.initial, drag.part, SdrControlEdit::Reset).unwrap_or(drag.initial);
+                            let reset = AppIntent::from(ProofAction::Control { part: drag.part, edit: SdrControlEdit::Reset, phase: None });
+                            let mut upd = Update::intent(cancel);
+                            upd.merge(self.commit_dial(next, Some(ctx.alloc_action_seq()), reset));
+                            return upd.with_release();
+                        }
                         let (next, msg) = drag.advance(event.pos, ContactPhase::Up);
                         self.commit_dial(next, Some(ctx.alloc_action_seq()), msg).with_release()
                     }
@@ -264,7 +279,7 @@ mod tests {
         let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
         let mut pctx = crate::panels::PanelEventCtx {
             panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, phone_active: false, snapshot: None,
-            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, outer_scroll: None, scale: 1.0, double_click: ctk::DoubleClickPolicy::default(), next_action_seq: &mut seq, bubbles: &mut bubbles,
+            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, outer_scroll: None, scale: 1.0, next_action_seq: &mut seq, bubbles: &mut bubbles,
         };
         let geom = ParameterDialGeometry::new(200.0).unwrap();
         let (arc_pt, dial_r, part) = (geom.arcs[0].point(0.5), Rect::new(0.0, 0.0, 200.0, 200.0), PanelPart::ProofDial { size: 200.0 });
@@ -273,7 +288,10 @@ mod tests {
             let _ = panel.event(PanelEvent::Pointer { event: &e, part: Some(&part), hit_rect: dial_r, ctx: &mut pctx });
         }
         let down2 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, arc_pt, [400.0, 400.0], 50_000_000);
-        let upd = panel.event(PanelEvent::Pointer { event: &down2, part: Some(&part), hit_rect: dial_r, ctx: &mut pctx });
+        let upd_down = panel.event(PanelEvent::Pointer { event: &down2, part: Some(&part), hit_rect: dial_r, ctx: &mut pctx });
+        assert!(!upd_down.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Proof(ProofAction::Control { edit: SdrControlEdit::Reset, .. }))))));
+        let up2 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, arc_pt, [400.0, 400.0], 60_000_000);
+        let upd = panel.event(PanelEvent::Pointer { event: &up2, part: Some(&part), hit_rect: dial_r, ctx: &mut pctx });
         assert!(upd.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Proof(ProofAction::Control { part: 1, edit: SdrControlEdit::Reset, phase: None }))))));
     }
 }

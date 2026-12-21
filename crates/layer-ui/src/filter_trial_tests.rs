@@ -1412,11 +1412,11 @@ fn fresh_trial_curves_contact_key_levels_drag_and_select_page_route_to_trial_edi
         }),
     };
     let down = s.dispatch(curve_edit(crate::CurveEditorAction::Contact {
-        epoch, phase: ContactPhase::Down, point: [100., 50.], extent: [200., 200.],
+        epoch, phase: ContactPhase::Down, point: [100., 50.], extent: [200., 200.], pick_radius: None,
     })).unwrap();
     assert_eq!(down.regions & (regions::DOCUMENT | regions::LAYOUT), 0);
     let up = s.dispatch(curve_edit(crate::CurveEditorAction::Contact {
-        epoch, phase: ContactPhase::Up, point: [100., 50.], extent: [200., 200.],
+        epoch, phase: ContactPhase::Up, point: [100., 50.], extent: [200., 200.], pick_radius: None,
     })).unwrap();
     assert_eq!(up.regions & (regions::DOCUMENT | regions::LAYOUT), 0);
     let pts = curve_points(&s);

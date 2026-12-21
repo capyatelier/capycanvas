@@ -379,6 +379,9 @@ impl<C: Component> Components<C> {
             };
             let update = self.route_input(&hit.owner, ctx, Some(hit), *rect, input);
             declined = !update.consumed && update.ops.is_empty();
+            if !declined {
+                self.interaction.clicks.clear();
+            }
             if g.direct && !declined {
                 let (cancel, transition) = self.cancel_lane_now(lane, ctx, now_ns);
                 out.0.merge(cancel);
@@ -514,7 +517,7 @@ impl<C: Component> Components<C> {
         scrolls: &[crate::ScrollHitOffset], event: PointerEvent, current: Option<ComponentHit<C>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
-        let mut event = event.with_slop(self.gesture_policy.slop);
+        let mut event = event.with_slop(self.gesture_policy.slop).with_double_click(self.double_click);
         let current = self.pressed_within_slop(lane, hits, scrolls, &event, current);
         if let Some(handoff) = self.caption_handoff(ctx, hits, lane, &event, current.as_ref()) { return handoff; }
         let phase = contact_phase(event.phase);
@@ -606,6 +609,7 @@ impl<C: Component> Components<C> {
         let mut out = Update::consumed();
         let mut transition = CaptureTransition::Unchanged;
         if !live || phase == Phase::Cancel || g.suppressed && g.winner.is_some() {
+            self.interaction.clicks.clear();
             out.merge(g.cancel(ctx, &mut self.entries, &self.index));
             if self.dispatcher.has_lane_capture(lane) {
                 let leave = live && !g.suppressed && event.is_window_leave();
@@ -649,6 +653,9 @@ impl<C: Component> Components<C> {
                 }
             }
             if let Some(((hit, rect), intent)) = &g.winner {
+                if g.paths.len() > 1 || *intent != Intent::Tap(1) {
+                    self.interaction.clicks.clear();
+                }
                 if g.paths.len() > 1 {
                     if phase == Phase::Move || ended {
                         let ev = g.event(*intent, event.phase, first, event.now_ns, event.device_ns);
@@ -667,6 +674,9 @@ impl<C: Component> Components<C> {
                     if change != CaptureTransition::Unchanged { transition = change; }
                 }
             }
+        }
+        if g.suppressed {
+            self.interaction.clicks.clear();
         }
         if ended || g.winner.is_some() || g.suppressed { self.settle_press(lane, &mut g); }
         if !ended { self.gestures[lane.index()] = Some(g); }

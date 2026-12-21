@@ -9,16 +9,23 @@ use crate::components::form::FormEvent;
 pub(crate) const CURVE_GRID_ALPHA: f32 = 0.20;
 pub(crate) const CURVE_POLYGON_ALPHA: f32 = 0.35;
 
-fn circle_rect(cx: f32, cy: f32, radius: f32) -> Rect { Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0) }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CurveTapState { first: (u64, usize), pending: (u64, usize) }
 
-pub fn curve_contact(rect: Rect, inset: f32, epoch: u64, phase: ContactPhase, pos: [f32; 2]) -> CurveEditorAction {
+fn circle_rect(cx: f32, cy: f32, radius: f32) -> Rect { Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0) }
+fn plot_point(plot: Rect, pos: [f32; 2]) -> [f32; 2] { [pos[0] - plot.x, pos[1] - plot.y] }
+
+pub fn curve_contact(rect: Rect, inset: f32, epoch: u64, phase: ContactPhase, pos: [f32; 2], pick_radius: Option<f32>) -> CurveEditorAction {
     let plot = rect.inset(Edges::all(inset));
-    CurveEditorAction::Contact { epoch, phase, point: [pos[0] - plot.x, pos[1] - plot.y], extent: [plot.width.max(1.0), plot.height.max(1.0)] }
+    CurveEditorAction::Contact { epoch, phase, point: plot_point(plot, pos), extent: [plot.width.max(1.0), plot.height.max(1.0)], pick_radius }
 }
 
-pub fn curve_remove(rect: Rect, inset: f32, epoch: u64, pos: [f32; 2], point_count: Option<usize>) -> CurveEditorAction {
+pub fn curve_remove(rect: Rect, inset: f32, epoch: u64, pos: [f32; 2], point_count: Option<usize>, first_point: Option<[f32; 2]>, pick_radius: Option<f32>) -> CurveEditorAction {
     let plot = rect.inset(Edges::all(inset));
-    CurveEditorAction::RemoveAt { epoch, point: [pos[0] - plot.x, pos[1] - plot.y], extent: [plot.width.max(1.0), plot.height.max(1.0)], point_count }
+    CurveEditorAction::RemoveAt {
+        epoch, point: plot_point(plot, pos), extent: [plot.width.max(1.0), plot.height.max(1.0)],
+        point_count, first_point: first_point.map(|p| plot_point(plot, p)), pick_radius,
+    }
 }
 
 pub fn curve_key(epoch: u64, key: &KeyPress) -> Option<[CurveEditorAction; 2]> {
@@ -28,20 +35,31 @@ pub fn curve_key(epoch: u64, key: &KeyPress) -> Option<[CurveEditorAction; 2]> {
     Some([true, false].map(|pressed| CurveEditorAction::Key { epoch, key_event: key_event.clone(), pressed, repeat: false, modifiers }))
 }
 
-pub fn curve_form_actions<I>(view: &CurveEditorView, event: &FormEvent<I>, pressed_points: &mut usize) -> Vec<CurveEditorAction> {
+pub fn curve_form_actions<I>(view: &CurveEditorView, event: &FormEvent<I>, tap: &mut CurveTapState) -> Vec<CurveEditorAction> {
     let (inset, epoch) = (view.controls.inset, view.controls.epoch);
     match *event {
-        FormEvent::Contact { point, rect, secondary, double, .. } if secondary || double =>
-            vec![curve_remove(rect, inset, epoch, point, double.then_some(*pressed_points))],
-        FormEvent::Contact { phase, point, rect, .. } => {
-            if phase == PointerPhase::Down { *pressed_points = view.points.len(); }
-            let phase = match phase {
-                PointerPhase::Down => ContactPhase::Down,
+        FormEvent::Contact { phase, point, start, rect, source, secondary, double_first, .. } => {
+            if secondary {
+                return if phase == PointerPhase::Down {
+                    vec![curve_remove(rect, inset, epoch, point, None, None, Some(layer_ui::CURVE_PICK_RADIUS_PRECISE))]
+                } else {
+                    Vec::new()
+                };
+            }
+            let radius = crate::pointer_kind(source).map(layer_ui::curve_pick_radius);
+            let contact_phase = match phase {
+                PointerPhase::Down => { tap.pending = (epoch, view.points.len()); ContactPhase::Down }
                 PointerPhase::Move => ContactPhase::Move,
-                PointerPhase::Up => ContactPhase::Up,
+                PointerPhase::Up => {
+                    if let Some(first) = double_first && tap.first.0 == epoch {
+                        return vec![curve_remove(rect, inset, epoch, start, Some(tap.first.1), Some(first), radius)];
+                    }
+                    tap.first = tap.pending;
+                    ContactPhase::Up
+                }
                 PointerPhase::Cancel | PointerPhase::Leave => ContactPhase::Cancel,
             };
-            vec![curve_contact(rect, inset, epoch, phase, point)]
+            vec![curve_contact(rect, inset, epoch, contact_phase, point, radius)]
         }
         FormEvent::Key { ref key, .. } => curve_key(epoch, key).map_or_else(Vec::new, Vec::from),
         _ => Vec::new(),
@@ -171,11 +189,14 @@ mod tests {
 
     #[test]
     fn contacts_map_into_the_painted_plot_inside_the_inset() {
-        let Some(CurveEditorAction::Contact { point, extent, epoch, .. }) = Some(curve_contact(Rect::new(10.0, 20.0, 116.0, 116.0), 8.0, 3, ContactPhase::Down, [68.0, 53.0]))
+        let Some(CurveEditorAction::Contact { point, extent, epoch, pick_radius, .. }) =
+            Some(curve_contact(Rect::new(10.0, 20.0, 116.0, 116.0), 8.0, 3, ContactPhase::Down, [68.0, 53.0], Some(16.0)))
             else { unreachable!() };
-        assert_eq!((point, extent, epoch), ([50.0, 25.0], [100.0, 100.0], 3));
-        let removed = curve_remove(Rect::new(10.0, 20.0, 116.0, 116.0), 8.0, 3, [68.0, 53.0], Some(4));
-        assert_eq!(removed, CurveEditorAction::RemoveAt { epoch: 3, point: [50.0, 25.0], extent: [100.0, 100.0], point_count: Some(4) });
+        assert_eq!((point, extent, epoch, pick_radius), ([50.0, 25.0], [100.0, 100.0], 3, Some(16.0)));
+        let removed = curve_remove(Rect::new(10.0, 20.0, 116.0, 116.0), 8.0, 3, [68.0, 53.0], Some(4), Some([60.0, 53.0]), Some(16.0));
+        assert_eq!(removed, CurveEditorAction::RemoveAt {
+            epoch: 3, point: [50.0, 25.0], extent: [100.0, 100.0], point_count: Some(4), first_point: Some([42.0, 25.0]), pick_radius: Some(16.0),
+        });
     }
 
     #[test]

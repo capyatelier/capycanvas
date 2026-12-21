@@ -220,9 +220,7 @@ impl PanelModule for ColorPanel {
                 PointerPhase::Down => {
                     if let Some(slot) = part.and_then(Self::editable_slot) && let Some(snap) = ctx.snapshot {
                         let Some(context) = snap.color_menu_context.map(|live| live.edit) else { return Update::ignored(); };
-                        if self.last_click.record(ColorClick::Slot(context.for_slot(slot)), event.pos, event.now_ns) {
-                            return Update::intent(AppIntent::from(UiAction::ColorSlotMenu { slot, library: false }));
-                        }
+                        self.last_click.press(ColorClick::Slot(context.for_slot(slot)), event);
                         self.pressed_slot = Some((slot, context));
                         return Update::consumed().with_capture().with_long_press();
                     }
@@ -232,30 +230,45 @@ impl PanelModule for ColorPanel {
                     let Some(live) = ctx.snapshot.and_then(|s| s.color_menu_context).map(|receipt| receipt.edit) else { return Update::ignored(); };
                     let context = *context;
                     let Some(drag) = ColorStageContact::hit([hit_rect.x, hit_rect.y], *stage_size, wheel.to_array(),
-                        *shape, *hdr_range, *hdr_sensitive, event.pos) else { return Update::consumed(); };
+                        *shape, *hdr_range, *hdr_sensitive, event.pos) else {
+                        self.last_click.clear();
+                        return Update::consumed();
+                    };
                     let scope = ColorContactScope::new(ctx.alloc_action_seq(), context, drag.kind()).by(layer_ui_kit::pointer_kind(event.source));
                     if !scope.matches(live) { return Update::ignored(); }
-                    if drag.kind() == ColorContactKind::Intensity
-                        && self.last_click.record(ColorClick::Intensity(context), event.pos, event.now_ns) {
-                        return self.start_drag(scope, None, ColorAction::HdrIntensity { stops: 0.0 });
+                    if drag.kind() == ColorContactKind::Intensity {
+                        self.last_click.press(ColorClick::Intensity(context), event);
+                    } else {
+                        self.last_click.clear();
                     }
                     drag.action(event.pos).map_or_else(Update::consumed, |action| self.start_drag(scope, Some(drag), action))
                 }
-                PointerPhase::Move => match self.drag {
-                    Some((scope, drag)) => drag.and_then(|drag| drag.action(event.pos)).map_or_else(Update::consumed, |action|
-                        Update::intent(color_contact(scope, ContactPhase::Move, Some(action)))),
-                    None => Update::ignored(),
-                },
+                PointerPhase::Move => {
+                    self.last_click.tap(event, false);
+                    if self.pressed_slot.is_some() { return Update::consumed(); }
+                    match self.drag {
+                        Some((scope, Some(drag))) => drag.action(event.pos).map_or_else(Update::consumed, |action|
+                            Update::intent(color_contact(scope, ContactPhase::Move, Some(action)))),
+                        Some((_, None)) => Update::consumed(),
+                        None => Update::ignored(),
+                    }
+                }
                 PointerPhase::Up => {
                     if let Some((slot, expected)) = self.pressed_slot.take() {
                         let live = ctx.snapshot.and_then(|s| s.color_menu_context).map(|receipt| receipt.edit);
-                        if live != Some(expected) || part.and_then(Self::editable_slot) != Some(slot) {
-                            self.last_click.clear();
-                            return Update::consumed().with_release();
+                        let valid = live == Some(expected) && part.and_then(Self::editable_slot) == Some(slot);
+                        if self.last_click.tap(event, valid).is_some() {
+                            return Update::intent(AppIntent::from(UiAction::ColorSlotMenu { slot, library: false })).with_release();
                         }
+                        return if valid { Update::ignored() } else { Update::consumed().with_release() };
                     }
                     let Some((scope, _)) = self.drag.take() else { return Update::ignored() };
                     self.pending_release_seq = Some(ctx.alloc_action_seq());
+                    if self.last_click.tap(event, true).is_some() {
+                        return Update::intent(color_contact(scope, ContactPhase::Move, Some(ColorAction::HdrIntensity { stops: 0.0 })))
+                            .with_intent(color_contact(scope, ContactPhase::Up, None))
+                            .with_release();
+                    }
                     Update::intent(color_contact(scope, ContactPhase::Up, None)).with_release()
                 }
                 PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(),

@@ -39,16 +39,15 @@ pub struct DialState {
 
 impl DialState {
     pub const fn new() -> Self {
-        Self {
-            active: false,
-            origin_deg: 0.0,
-            last_pointer_deg: None,
-            double_click: DoubleClickTracker::new(),
-        }
+        Self { active: false, origin_deg: 0.0, last_pointer_deg: None, double_click: DoubleClickTracker::new() }
     }
 
     pub fn is_dragging(&self) -> bool {
         self.active
+    }
+
+    pub(crate) fn origin_degrees(&self) -> f64 {
+        self.origin_deg
     }
 
     fn wrap_degrees(deg: f64) -> f64 {
@@ -96,17 +95,7 @@ impl DialState {
     ) -> DialOutcome {
         match event.phase {
             PointerPhase::Down => {
-                if self.double_click.record((), event.pos, event.now_ns) {
-                    self.active = false;
-                    self.last_pointer_deg = None;
-                    return match default_deg {
-                        Some(d) => DialOutcome::Changed {
-                            degrees: Self::wrap_degrees(d),
-                            commit: true,
-                        },
-                        None => DialOutcome::Reset,
-                    };
-                }
+                self.double_click.press((), event);
                 self.active = true;
                 self.origin_deg = current_deg;
                 if let Some((raw, snapped)) = Self::angle_from_point(rect, event.pos, event.modifiers.shift) {
@@ -121,6 +110,7 @@ impl DialState {
                 if !self.active {
                     return DialOutcome::Ignored;
                 }
+                self.double_click.tap(event, false);
                 let Some((raw, snapped)) = Self::angle_from_point(rect, event.pos, event.modifiers.shift) else {
                     return DialOutcome::Changed { degrees: current_deg, commit: false };
                 };
@@ -142,6 +132,12 @@ impl DialState {
                 }
                 self.active = false;
                 self.last_pointer_deg = None;
+                if self.double_click.tap(event, true).is_some() {
+                    return match default_deg {
+                        Some(d) => DialOutcome::Changed { degrees: Self::wrap_degrees(d), commit: true },
+                        None => DialOutcome::Reset,
+                    };
+                }
                 DialOutcome::Changed { degrees: current_deg, commit: true }
             }
             PointerPhase::Cancel | PointerPhase::Leave => self.cancel(),
@@ -157,6 +153,7 @@ impl DialState {
         if key.keysym == KEYSYM_ESCAPE && self.active {
             return self.cancel();
         }
+        self.double_click.clear();
         if key.keysym == KEYSYM_HOME {
             return match default_deg {
                 Some(d) => DialOutcome::Changed { degrees: Self::wrap_degrees(d), commit: true },
@@ -178,6 +175,7 @@ impl DialState {
     }
 
     pub fn cancel(&mut self) -> DialOutcome {
+        self.double_click.clear();
         if self.active {
             self.active = false;
             self.last_pointer_deg = None;
@@ -257,7 +255,14 @@ mod tests {
         let up = dial.handle_pointer(&mouse(PointerPhase::Up, [2.0, 14.0], true, 300), rect, 112.5, Some(0.0));
         assert_eq!(up, DialOutcome::Changed { degrees: 112.5, commit: true });
 
-        let reset = dial.handle_pointer(&mouse(PointerPhase::Down, [14.0, 26.0], false, 100_000_000), rect, 112.5, Some(0.0));
+        let after_drag_down = dial.handle_pointer(&mouse(PointerPhase::Down, [14.0, 26.0], false, 100_000_000), rect, 112.5, Some(0.0));
+        assert_eq!(after_drag_down, DialOutcome::Changed { degrees: 90.0, commit: false });
+        let after_drag_up = dial.handle_pointer(&mouse(PointerPhase::Up, [14.0, 26.0], false, 110_000_000), rect, 90.0, Some(0.0));
+        assert_eq!(after_drag_up, DialOutcome::Changed { degrees: 90.0, commit: true });
+
+        let second_down = dial.handle_pointer(&mouse(PointerPhase::Down, [14.0, 26.0], false, 200_000_000), rect, 90.0, Some(0.0));
+        assert_eq!(second_down, DialOutcome::Changed { degrees: 90.0, commit: false });
+        let reset = dial.handle_pointer(&mouse(PointerPhase::Up, [14.0, 26.0], false, 210_000_000), rect, 90.0, Some(0.0));
         assert_eq!(reset, DialOutcome::Changed { degrees: 0.0, commit: true });
     }
 

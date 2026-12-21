@@ -290,7 +290,6 @@ pub(crate) struct HostState {
     pub(crate) copied: Option<crate::panels::CopyTarget>,
     pub(crate) session_recovery: Option<std::sync::Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>,
     pub(crate) command_search: SearchDialogState,
-    pub(crate) tool_clicks: layer_ui_kit::components::controls::ToolClicks,
     pub(crate) dialogs: layer_ui_kit::components::form::FormHost<crate::dialogs::DialogItem>,
     pub(crate) brush_settings: crate::brush_settings::BrushSettingsHost,
     pub(crate) calibration: crate::calibration::CalibrationHost,
@@ -377,7 +376,6 @@ impl HostState {
             launch: Default::default(),
             workspace_close_recovery_open: false, copied: None, session_recovery: None,
             command_search: SearchDialogState::default(),
-            tool_clicks: Default::default(),
             dialogs: Default::default(),
             brush_settings: Default::default(),
             calibration: Default::default(),
@@ -515,10 +513,9 @@ impl HostState {
         self.bubbles.interaction.set_work_area(area);
         let result = {
             let is_primary = self.panels.is_primary(mount);
-            let double_click = self.window_chrome.chrome().double_click;
             let outer_scroll = (self.panels.slot_for(mount) == Some(crate::hit::PanelSlot::Drawer(DrawerId::Phone)))
                 .then_some(&mut self.phone.drawer_scroll);
-            let mut ctx = panel_event_ctx(is_primary, self.snapshot.as_deref(), layout, mount, scroll_offsets, outer_scroll, double_click, &mut self.shell.next_action_seq, &mut self.bubbles.interaction);
+            let mut ctx = panel_event_ctx(is_primary, self.snapshot.as_deref(), layout, mount, scroll_offsets, outer_scroll, &mut self.shell.next_action_seq, &mut self.bubbles.interaction);
             f(self.panels.get_mut_by_mount(mount)?, &mut ctx)
         };
         let has_rename = self.panels.mount_has_inline_rename(mount);
@@ -623,8 +620,8 @@ impl<'a> CapyEventCtx<'a> {
     pub(crate) fn focused(&self) -> Option<NodeId> { self.focused }
 
     pub(crate) fn tool_click(&mut self, declared: Option<(layer_ui::DrawerAnchor, &UiAction)>, event: &ctk::PointerEvent) -> Option<ctk::Update<AppIntent>> {
-        let policy = self.state.window_chrome.chrome().double_click;
-        self.state.tool_clicks.click(declared, event, policy).map(|action| ctk::Update::intent(AppIntent::from(action)))
+        let (_, action) = declared?;
+        event.is_double_click().then(|| ctk::Update::intent(AppIntent::from(action.clone())))
     }
 
     pub(crate) fn click_panel_hit(&mut self, hit: LocalHit, event: &ctk::PointerEvent) -> Option<ctk::Update<AppIntent>> {
@@ -715,7 +712,7 @@ impl<'a> CapyEventCtx<'a> {
         let state = &mut *self.state;
         let area = crate::bubbles::bubble_work_area(state.snapshot.as_deref(), self.layout.resolved.as_deref(), self.layout.viewport);
         state.bubbles.interaction.set_work_area(area);
-        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), state.snapshot.as_deref(), &self.layout, mount, self.scroll_offsets, None, state.window_chrome.chrome().double_click, &mut state.shell.next_action_seq, &mut state.bubbles.interaction);
+        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), state.snapshot.as_deref(), &self.layout, mount, self.scroll_offsets, None, &mut state.shell.next_action_seq, &mut state.bubbles.interaction);
         f(&mut state.configuration_sliders, &mut ctx)
     }
     pub(crate) fn with_panel(
@@ -729,12 +726,12 @@ impl<'a> CapyEventCtx<'a> {
 fn panel_event_ctx<'a>(
     is_primary: bool, snapshot: Option<&'a UiSnapshot>, layout: &'a LayoutTree, mount: MountId, scroll_offsets: &'a [ScrollHitOffset],
     outer_scroll: Option<&'a mut ScrollView>,
-    double_click: ctk::DoubleClickPolicy, next_action_seq: &'a mut u64, bubbles: &'a mut layer_ui_kit::components::bubble::BubbleInteraction,
+    next_action_seq: &'a mut u64, bubbles: &'a mut layer_ui_kit::components::bubble::BubbleInteraction,
 ) -> PanelEventCtx<'a> {
     PanelEventCtx {
         panel_mount: mount, is_primary, phone_active: layout.resolved.as_ref().is_some_and(|r| r.phone.is_some()),
         snapshot, hits: &layout.hits, parts: &layout.parts, scroll_offsets,
-        scroll_bindings: &layout.scroll_bindings, outer_scroll, scale: layout.scale, double_click, next_action_seq, bubbles,
+        scroll_bindings: &layout.scroll_bindings, outer_scroll, scale: layout.scale, next_action_seq, bubbles,
     }
 }
 pub(crate) fn empty_event_ctx(state: &mut HostState) -> CapyEventCtx<'_> {
@@ -883,7 +880,6 @@ impl WorkspaceHost {
     }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> { self.state.panels.optimistic_slider(id) }
     pub(crate) fn active_menu_popup(&self) -> Option<&AppPopupModel> { self.state.popups.top_menu() }
-    #[cfg(test)]
     pub(crate) fn live_scroll_offsets(&self) -> Vec<f32> {
         let mut out = Vec::new();
         self.state.layout.scroll_hit_offsets(Some(&self.state), None, &mut out);
@@ -2438,13 +2434,20 @@ impl WorkspaceHost {
         let contact = (down && !background_touch)
             .then(|| self.chrome_contact(&layout, event_pos, event_viewport))
             .flatten();
+        let scroll_before = self.live_scroll_offsets();
+        let edge_event = event
+            .with_phase(event.phase)
+            .with_slop(self.components.gesture_policy().slop)
+            .with_double_click(self.components.double_click_policy());
         let mut win = dispatch_pointer_event(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
             |_, state, ev, hit, out| {
-                if let Some((routed, rect)) = hit && let Some(reset) = crate::workspace::edge_reset(state, &layout, routed.target, *rect, ev) {
-                    out.ops.push(ctk::UpdateOp::Intent(AppIntent::from(reset)));
-                    out.consumed = true;
-                    return true;
+                if let Some((routed, rect)) = hit
+                    && let Some(id) = crate::workspace::eligible_edge_reset(state, &layout, routed.target, *rect, ev)
+                {
+                    state.workspace.begin_edge_tap(id, ev);
+                } else {
+                    state.workspace.clear_edge_tap();
                 }
                 if ev.phase == PointerPhase::Down && let Some((routed, _)) = hit
                     && matches!(layout.parts.panel(routed.target), Some((_, PanelPart::ToolbarTile { .. })))
@@ -2456,7 +2459,14 @@ impl WorkspaceHost {
             |s, sc| CapyEventCtx::with_contact(s, ctx_layout.clone(), origin.clone(), sc, focused, now_ns),
         );
         if win.suppressed {
+            self.state.workspace.clear_edge_tap();
             return snapped.unwrap_or_default();
+        }
+        let scrolled = self.live_scroll_offsets() != scroll_before;
+        if let Some(reset) = self.state.workspace.update_edge_tap(&edge_event, !win.popup_changed && !scrolled) {
+            win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(reset)));
+            win.consumed = true;
+            win.needs_rebuild = true;
         }
         win.needs_rebuild |= scrollbar_changed || peek_dismissed;
         if win.has_intents() { win.needs_rebuild = true; }

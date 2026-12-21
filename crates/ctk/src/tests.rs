@@ -2357,14 +2357,16 @@ fn mounted_scroll_viewports_preserve_paint_order_and_route_reused_keys_to_the_hi
 #[test]
 fn double_click_tracker_matches_target_interval_and_distance() {
     let mut tracker = crate::DoubleClickTracker::new();
-    assert!(!tracker.record(1u32, [10.0, 10.0], 1_000));
-    assert!(!tracker.record(2u32, [10.0, 10.0], 2_000));
-    assert!(tracker.record(2u32, [12.0, 11.0], 3_000));
-    assert!(!tracker.record(2u32, [12.0, 11.0], 4_000));
-    assert!(!tracker.record(2u32, [30.0, 11.0], 5_000));
-    assert!(!tracker.record(2u32, [30.0, 11.0], 5_000 + crate::DEFAULT_DOUBLE_CLICK_NS + 1));
+    let vp = [400.0, 800.0];
+    let ev = |pos, ns| crate::PointerEvent::mouse(crate::MouseButton::Primary, crate::PointerPhase::Up, pos, vp, ns);
+    assert!(!tracker.record_tap(1u32, [10.0, 10.0], &ev([10.0, 10.0], 1_000), crate::MultiTap::Target));
+    assert!(!tracker.record_tap(2u32, [10.0, 10.0], &ev([10.0, 10.0], 2_000), crate::MultiTap::Target));
+    assert!(tracker.record_tap(2u32, [12.0, 11.0], &ev([12.0, 11.0], 3_000), crate::MultiTap::Target));
+    assert!(!tracker.record_tap(2u32, [12.0, 11.0], &ev([12.0, 11.0], 4_000), crate::MultiTap::Target));
+    assert!(!tracker.record_tap(2u32, [112.0, 11.0], &ev([112.0, 11.0], 5_000), crate::MultiTap::Target));
+    assert!(!tracker.record_tap(2u32, [112.0, 11.0], &ev([112.0, 11.0], 5_000 + crate::DEFAULT_DOUBLE_CLICK_NS + 1), crate::MultiTap::Target));
     tracker.clear();
-    assert!(!tracker.record(2u32, [30.0, 11.0], 5_000 + crate::DEFAULT_DOUBLE_CLICK_NS + 2));
+    assert!(!tracker.record_tap(2u32, [112.0, 11.0], &ev([112.0, 11.0], 5_000 + crate::DEFAULT_DOUBLE_CLICK_NS + 2), crate::MultiTap::Target));
 }
 
 #[test]
@@ -5802,5 +5804,288 @@ fn hold_drag_and_hold_targets_dispatch_long_press_when_move_or_up_beats_timer_ti
         let up_out = send(&mut comps, &mut shell, PointerPhase::Up, pos, t0 + crate::LONG_PRESS_NS + 5 * ms);
         assert_eq!(up_out.intents_vec(), vec![Event::LongPress(target)]);
         assert_eq!(comps.iter().next().unwrap().events, vec![Event::LongPress(target)]);
+    }
+}
+
+#[test]
+fn control_double_tap_policy_windows_timings_devices_and_widgets() {
+    use crate::{
+        BuildInputs, Component, ComponentInput, Components, DEFAULT_DOUBLE_CLICK_NS, DialOutcome,
+        DialState, DoubleClickPolicy, GestureOffers, LinearNumberPolicy, MouseButton, MultiTap,
+        NumericBarGesture, NumericControlAction, NumericControlsState, NumericFieldBegin,
+        OwnedHits, PaintCtx, PointerEvent, PointerPhase, PointerSource, RoutedHit,
+        TOUCH_DOUBLE_TAP_NS, TextField, Update, WindowChromeState, WindowShell,
+        dispatch_pointer_event,
+    };
+
+    let ms = 1_000_000u64;
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let secondary = PointerSource::Mouse { button: MouseButton::Secondary };
+    let pen = PointerSource::Pen { tool_id: 7 };
+    let finger1 = PointerSource::Touch { id: 1 };
+    let finger2 = PointerSource::Touch { id: 2 };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ClickAct { Click(u8, u8) }
+
+    #[derive(Default)]
+    struct TapMock;
+    impl Component for TapMock {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ClickAct;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_ctx: &(), target: &u8, _event: &PointerEvent, _rect: Rect) -> Option<GestureOffers> {
+            (*target == 3).then_some(GestureOffers::TAP | GestureOffers::HOLD)
+        }
+        fn build(&mut self, _ctx: &mut BuildInputs<'_, '_, Self>, _out: &mut PaintCtx<'_, Self::Target, Self::Key>) {}
+        fn handle(&mut self, _ctx: &mut (), hit: Option<&RoutedHit<u8, u8>>, _rect: Rect, input: ComponentInput<'_, u8, u8>) -> Update<ClickAct> {
+            match input {
+                ComponentInput::Pointer(ev, _) => match ev.phase {
+                    PointerPhase::Down => Update::consumed().with_capture(),
+                    PointerPhase::Move => Update::consumed(),
+                    PointerPhase::Up => {
+                        let mut out = Update::consumed().with_release();
+                        if ev.activation().is_some() && let Some(h) = hit {
+                            out.push_intent(ClickAct::Click(h.target, ev.click_count()));
+                        }
+                        out
+                    }
+                    PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+                },
+                ComponentInput::ContactGesture(_) => Update::consumed(),
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let mut hits = OwnedHits::new();
+    hits.push(Rect::new(0.0, 0.0, 300.0, 200.0), true, None, 1, 1);
+    hits.push(Rect::new(320.0, 0.0, 200.0, 200.0), true, None, 1, 2);
+    hits.push(Rect::new(0.0, 220.0, 200.0, 60.0), true, None, 1, 3);
+
+    let run_pair = |policy: DoubleClickPolicy, vp: [f32; 2], s1: PointerSource, p1: [f32; 2], d1: u64, u1: u64, s2: PointerSource, p2: [f32; 2], d2: u64, u2: u64, ui_now: Option<u64>| -> Vec<ClickAct> {
+        let mut comps = Components::new();
+        comps.push(TapMock);
+        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+        assert!(!shell.set_window_chrome(&mut comps, WindowChromeState { double_click: policy, ..Default::default() }));
+        let mut send = |src, phase, pos, dev_ns| {
+            let now = ui_now.unwrap_or(dev_ns);
+            let ev = PointerEvent::from_source(src, phase, pos, vp, now).with_device_ns(dev_ns);
+            dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+        };
+        let mut acts = Vec::new();
+        acts.extend(send(s1, PointerPhase::Down, p1, d1));
+        acts.extend(send(s1, PointerPhase::Up, p1, u1));
+        acts.extend(send(s2, PointerPhase::Down, p2, d2));
+        acts.extend(send(s2, PointerPhase::Up, p2, u2));
+        acts
+    };
+
+    let dist_cases: &[([f32; 2], [f32; 2], bool, &str)] = &[
+        ([400.0, 800.0], [99.9, 0.0], true, "small 99.9"),
+        ([400.0, 800.0], [100.0, 0.0], false, "small 100.0 strict"),
+        ([400.0, 800.0], [59.9, 80.0], true, "small diag < 100"),
+        ([400.0, 800.0], [60.0, 80.0], false, "small diag == 100"),
+        ([400.0, 800.0], [90.0, 0.0], true, "small 90"),
+        ([400.0, 800.0], [120.0, 0.0], false, "small 120"),
+        ([719.0, 960.0], [99.9, 0.0], true, "719x960 99.9"),
+        ([719.0, 960.0], [100.0, 0.0], false, "719x960 100"),
+        ([720.0, 959.0], [120.0, 0.0], false, "720x959 120"),
+        ([720.0, 960.0], [120.0, 0.0], true, "720x960 120"),
+        ([720.0, 960.0], [149.9, 0.0], true, "720x960 149.9"),
+        ([720.0, 960.0], [150.0, 0.0], false, "720x960 150 strict"),
+        ([720.0, 960.0], [89.9, 120.0], true, "large diag < 150"),
+        ([720.0, 960.0], [90.0, 120.0], false, "large diag == 150"),
+        ([960.0, 720.0], [120.0, 0.0], true, "rotated 960x720 120"),
+        ([1024.0, 1366.0], [120.0, 0.0], true, "1024x1366 120"),
+    ];
+    for &(vp, delta, expect_double, label) in dist_cases {
+        for src in [mouse, pen, finger1] {
+            let p1 = [20.0, 20.0];
+            let p2 = [p1[0] + delta[0], p1[1] + delta[1]];
+            let acts = run_pair(DoubleClickPolicy::default(), vp, src, p1, 10 * ms, 20 * ms, src, p2, 100 * ms, 120 * ms, None);
+            let want = vec![ClickAct::Click(1, 1), ClickAct::Click(1, if expect_double { 2 } else { 1 })];
+            assert_eq!(acts, want, "{label} {src:?}");
+        }
+    }
+
+    struct TimeCase {
+        policy: DoubleClickPolicy,
+        src: PointerSource,
+        d1: u64,
+        u1: u64,
+        d2: u64,
+        u2: u64,
+        expect_double: bool,
+        label: &'static str,
+    }
+    let appkit = DoubleClickPolicy { interval_ns: 600 * ms, distance: 5.0 };
+    let win32 = DoubleClickPolicy { interval_ns: 500 * ms, distance: 2.0 };
+    let time_cases = [
+        TimeCase { policy: DoubleClickPolicy::default(), src: finger1, d1: 100 * ms, u1: 250 * ms, d2: 520 * ms, u2: 700 * ms, expect_double: true, label: "finger 450ms unequal" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: finger1, d1: 100 * ms, u1: 250 * ms, d2: 550 * ms, u2: 750 * ms, expect_double: true, label: "finger 500ms unequal" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: finger1, d1: 100 * ms, u1: 250 * ms, d2: 550 * ms, u2: 751 * ms, expect_double: false, label: "finger 501ms" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: pen, d1: 100 * ms, u1: 280 * ms, d2: 580 * ms, u2: 730 * ms, expect_double: true, label: "pen 450ms unequal" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: pen, d1: 100 * ms, u1: 280 * ms, d2: 600 * ms, u2: 780 * ms, expect_double: true, label: "pen 500ms unequal" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: pen, d1: 100 * ms, u1: 280 * ms, d2: 600 * ms, u2: 781 * ms, expect_double: false, label: "pen 501ms" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: mouse, d1: 100 * ms, u1: 200 * ms, d2: 500 * ms, u2: 550 * ms, expect_double: true, label: "mouse default 350ms" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: mouse, d1: 100 * ms, u1: 200 * ms, d2: 500 * ms, u2: 551 * ms, expect_double: false, label: "mouse default 351ms" },
+        TimeCase { policy: appkit, src: mouse, d1: 100 * ms, u1: 200 * ms, d2: 700 * ms, u2: 750 * ms, expect_double: true, label: "appkit mouse 550ms" },
+        TimeCase { policy: appkit, src: mouse, d1: 100 * ms, u1: 200 * ms, d2: 700 * ms, u2: 801 * ms, expect_double: false, label: "appkit mouse 601ms" },
+        TimeCase { policy: win32, src: mouse, d1: 100 * ms, u1: 200 * ms, d2: 650 * ms, u2: 680 * ms, expect_double: true, label: "win32 mouse 480ms ignores 2px dist" },
+        TimeCase { policy: win32, src: mouse, d1: 100 * ms, u1: 200 * ms, d2: 650 * ms, u2: 701 * ms, expect_double: false, label: "win32 mouse 501ms" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: finger1, d1: 500 * ms, u1: 520 * ms, d2: 400 * ms, u2: 420 * ms, expect_double: false, label: "backwards time" },
+    ];
+    for tc in time_cases {
+        let acts = run_pair(tc.policy, [400.0, 800.0], tc.src, [20.0, 20.0], tc.d1, tc.u1, tc.src, [110.0, 20.0], tc.d2, tc.u2, None);
+        let want = vec![ClickAct::Click(1, 1), ClickAct::Click(1, if tc.expect_double { 2 } else { 1 })];
+        assert_eq!(acts, want, "{}", tc.label);
+    }
+
+    let batched_ok = run_pair(DoubleClickPolicy::default(), [400.0, 800.0], finger1, [20.0, 20.0], 100 * ms, 120 * ms, finger1, [110.0, 20.0], 500 * ms, 570 * ms, Some(9_000 * ms));
+    assert_eq!(batched_ok, vec![ClickAct::Click(1, 1), ClickAct::Click(1, 2)]);
+    let batched_late = run_pair(DoubleClickPolicy::default(), [400.0, 800.0], finger1, [20.0, 20.0], 100 * ms, 120 * ms, finger1, [110.0, 20.0], 500 * ms, 621 * ms, Some(9_000 * ms));
+    assert_eq!(batched_late, vec![ClickAct::Click(1, 1), ClickAct::Click(1, 1)]);
+
+    assert_eq!(
+        run_pair(DoubleClickPolicy::default(), [400.0, 800.0], finger1, [20.0, 20.0], 10 * ms, 20 * ms, finger2, [110.0, 20.0], 100 * ms, 120 * ms, None),
+        vec![ClickAct::Click(1, 1), ClickAct::Click(1, 2)],
+    );
+    for (s1, s2) in [(finger1, pen), (mouse, finger1), (pen, mouse)] {
+        assert_eq!(
+            run_pair(DoubleClickPolicy::default(), [400.0, 800.0], s1, [20.0, 20.0], 10 * ms, 20 * ms, s2, [30.0, 20.0], 100 * ms, 120 * ms, None),
+            vec![ClickAct::Click(1, 1), ClickAct::Click(1, 1)],
+        );
+    }
+    assert_eq!(
+        run_pair(DoubleClickPolicy::default(), [400.0, 800.0], mouse, [20.0, 20.0], 10 * ms, 20 * ms, mouse, [350.0, 20.0], 100 * ms, 120 * ms, None),
+        vec![ClickAct::Click(1, 1), ClickAct::Click(2, 1)],
+    );
+
+    {
+        let mut comps = Components::new();
+        comps.push(TapMock);
+        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+        let vp = [400.0, 800.0];
+        let send = |comps: &mut Components<TapMock>, shell: &mut WindowShell<(), (), u8, u8>, src, phase, pos, t| {
+            let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
+            dispatch_pointer_event(comps, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+        };
+        assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Down, [20.0, 20.0], 10 * ms), vec![]);
+        assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Up, [20.0, 20.0], 20 * ms), vec![ClickAct::Click(1, 1)]);
+        let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Down, [20.0, 20.0], 50 * ms);
+        let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Move, [60.0, 20.0], 60 * ms);
+        assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Up, [60.0, 20.0], 70 * ms), vec![]);
+        let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Down, [60.0, 20.0], 100 * ms);
+        assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Up, [60.0, 20.0], 110 * ms), vec![ClickAct::Click(1, 1)]);
+        let _ = send(&mut comps, &mut shell, secondary, PointerPhase::Down, [60.0, 20.0], 130 * ms);
+        let _ = send(&mut comps, &mut shell, secondary, PointerPhase::Up, [60.0, 20.0], 140 * ms);
+        let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Down, [60.0, 20.0], 160 * ms);
+        assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Up, [60.0, 20.0], 170 * ms), vec![ClickAct::Click(1, 1)]);
+        let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Down, [60.0, 20.0], 200 * ms);
+        assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Up, [60.0, 20.0], 210 * ms), vec![ClickAct::Click(1, 2)]);
+        let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Down, [60.0, 20.0], 240 * ms);
+        assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Up, [60.0, 20.0], 250 * ms), vec![ClickAct::Click(1, 1)]);
+        let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Down, [60.0, 20.0], 280 * ms);
+        let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Cancel, [60.0, 20.0], 290 * ms);
+        let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Down, [60.0, 20.0], 310 * ms);
+        assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Up, [60.0, 20.0], 320 * ms), vec![ClickAct::Click(1, 1)]);
+
+        let _ = send(&mut comps, &mut shell, finger1, PointerPhase::Down, [40.0, 240.0], 1_000 * ms);
+        assert_eq!(send(&mut comps, &mut shell, finger1, PointerPhase::Up, [40.0, 240.0], 1_020 * ms), vec![ClickAct::Click(3, 1)]);
+        let _ = send(&mut comps, &mut shell, finger1, PointerPhase::Down, [40.0, 240.0], 1_100 * ms);
+        let due = shell.next_timer_ns(&comps).unwrap();
+        let tip = crate::style::TooltipCatalog::tooltip_style(&crate::DefaultTheme::dark(), crate::DefaultClass, crate::SurfaceTone::Opaque);
+        let _ = crate::dispatch_timers(&mut comps, &mut shell, due, &tip, |_| ());
+        assert_eq!(send(&mut comps, &mut shell, finger1, PointerPhase::Up, [40.0, 240.0], due + 10 * ms), vec![]);
+        let _ = send(&mut comps, &mut shell, finger1, PointerPhase::Down, [40.0, 240.0], due + 50 * ms);
+        assert_eq!(send(&mut comps, &mut shell, finger1, PointerPhase::Up, [40.0, 240.0], due + 70 * ms), vec![ClickAct::Click(3, 1)]);
+    }
+
+    {
+        let rect = Rect::new(0.0, 0.0, 140.0, 140.0);
+        let mut dial = DialState::new();
+        let vp = [400.0, 800.0];
+        let p1 = [25.0, 70.0];
+        let p2 = [115.0, 70.0];
+        let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Down, p1, vp, 10 * ms), rect, 45.0, Some(0.0));
+        let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Up, p1, vp, 30 * ms), rect, 45.0, Some(0.0));
+        let d2 = dial.handle_pointer(&PointerEvent::touch(2, PointerPhase::Down, p2, vp, 450 * ms), rect, 45.0, Some(0.0));
+        assert!(matches!(d2, DialOutcome::Changed { commit: false, .. }));
+        let u2 = dial.handle_pointer(&PointerEvent::touch(2, PointerPhase::Up, p2, vp, 480 * ms), rect, 45.0, Some(0.0));
+        assert_eq!(u2, DialOutcome::Changed { degrees: 0.0, commit: true });
+
+        let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Down, p1, vp, 2_000 * ms), rect, 45.0, Some(0.0));
+        let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Up, p1, vp, 2_020 * ms), rect, 45.0, Some(0.0));
+        let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Down, p2, vp, 2_100 * ms), rect, 45.0, Some(0.0));
+        let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Move, [115.0, 110.0], vp, 2_120 * ms), rect, 45.0, Some(0.0));
+        let u_drag = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Up, [115.0, 110.0], vp, 2_140 * ms), rect, 45.0, Some(0.0));
+        assert!(matches!(u_drag, DialOutcome::Changed { commit: true, .. }));
+    }
+
+    {
+        let mut controls: NumericControlsState<&'static str, LinearNumberPolicy> = NumericControlsState::new();
+        let policy = LinearNumberPolicy::new(0.0, 100.0, 1.0, 0).with_default(50.0);
+        let rect = Rect::new(0.0, 0.0, 200.0, 28.0);
+        let vp = [400.0, 800.0];
+        let _ = controls.begin_label("size", rect, policy, &PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 14.0], vp, 10 * ms).with_double_click(appkit));
+        let _ = controls.continue_pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [10.0, 14.0], vp, 20 * ms).with_double_click(appkit), 1.0);
+        let d2 = controls.begin_label("size", rect, policy, &PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [100.0, 14.0], vp, 520 * ms).with_double_click(appkit));
+        assert!(d2.intents_vec().is_empty());
+        let u2 = controls.continue_pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [100.0, 14.0], vp, 550 * ms).with_double_click(appkit), 1.0).unwrap();
+        assert_eq!(u2.intents_vec(), vec![NumericControlAction::DirectValue { id: "size", value: 50.0 }]);
+
+        let make_bar = |on_number: bool| NumericFieldBegin {
+            id: "size",
+            rect,
+            value: 80.0,
+            font_size: 13.0,
+            scale: 1.0,
+            policy,
+            bar: Some(NumericBarGesture { track: rect, on_number }),
+        };
+        let _ = controls.begin_field(make_bar(true), &PointerEvent::touch(1, PointerPhase::Down, [150.0, 14.0], vp, 2_000 * ms));
+        let _ = controls.continue_pointer(&PointerEvent::touch(1, PointerPhase::Up, [150.0, 14.0], vp, 2_020 * ms), 1.0);
+        let _ = controls.begin_field(make_bar(false), &PointerEvent::touch(1, PointerPhase::Down, [40.0, 14.0], vp, 2_100 * ms));
+        let u_other = controls.continue_pointer(&PointerEvent::touch(1, PointerPhase::Up, [40.0, 14.0], vp, 2_120 * ms), 1.0).unwrap();
+        assert!(!u_other.intents_vec().iter().any(|a| matches!(a, NumericControlAction::Reset(_))));
+        let _ = controls.begin_field(make_bar(false), &PointerEvent::touch(1, PointerPhase::Down, [130.0, 14.0], vp, 2_500 * ms));
+        let u_reset = controls.continue_pointer(&PointerEvent::touch(1, PointerPhase::Up, [130.0, 14.0], vp, 2_550 * ms), 1.0).unwrap();
+        assert_eq!(
+            u_reset.intents_vec(),
+            vec![
+                NumericControlAction::SetValue { id: "size", value: 80.0, phase: PointerPhase::Cancel, commit: true },
+                NumericControlAction::Reset("size"),
+            ],
+        );
+    }
+
+    {
+        let mut field = TextField::default();
+        field.place(Some(Rect::new(0.0, 0.0, 400.0, 24.0)));
+        field.open("alpha beta gamma delta", 13.0, 1.0);
+        let vp = [1024.0, 1366.0];
+        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 12.0], vp, 10 * ms).with_double_click(appkit), true);
+        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [10.0, 12.0], vp, 20 * ms).with_double_click(appkit), true);
+        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [90.0, 12.0], vp, 100 * ms).with_double_click(appkit), true);
+        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [90.0, 12.0], vp, 110 * ms).with_double_click(appkit), true);
+        assert!(copied(&mut field).is_empty());
+
+        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [12.0, 12.0], vp, 1_000 * ms).with_double_click(appkit), true);
+        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [12.0, 12.0], vp, 1_010 * ms).with_double_click(appkit), true);
+        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [16.0, 12.0], vp, 1_500 * ms).with_double_click(appkit), true);
+        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [16.0, 12.0], vp, 1_510 * ms).with_double_click(appkit), true);
+        assert_eq!(copied(&mut field), [Effect::WriteClipboardText("alpha".into())]);
+        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [16.0, 12.0], vp, 1_900 * ms).with_double_click(appkit), true);
+        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [16.0, 12.0], vp, 1_910 * ms).with_double_click(appkit), true);
+        assert_eq!(copied(&mut field), [Effect::WriteClipboardText("alpha beta gamma delta".into())]);
+
+        let rule_touch = DoubleClickPolicy::default().resolve(finger1, vp, MultiTap::Within { finger: 16.0, precise: 8.0 });
+        assert_eq!((rule_touch.interval_ns, rule_touch.distance), (TOUCH_DOUBLE_TAP_NS, 16.0));
+        let rule_mouse = DoubleClickPolicy::default().resolve(mouse, vp, MultiTap::Within { finger: 16.0, precise: 8.0 });
+        assert_eq!((rule_mouse.interval_ns, rule_mouse.distance), (DEFAULT_DOUBLE_CLICK_NS, 8.0));
     }
 }

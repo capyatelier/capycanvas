@@ -8,6 +8,20 @@ pub use motion::{Axis, PairMotion, Transform};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase { Down, Move, Up, Cancel }
 
+pub const DEFAULT_DOUBLE_CLICK_NS: u64 = 350_000_000;
+pub const TOUCH_DOUBLE_TAP_NS: u64 = 500_000_000;
+
+pub const fn double_tap_interval_ns(is_mouse: bool, shell_interval_ns: Option<u64>) -> u64 {
+    if is_mouse {
+        match shell_interval_ns {
+            Some(ns) => ns,
+            None => DEFAULT_DOUBLE_CLICK_NS,
+        }
+    } else {
+        TOUCH_DOUBLE_TAP_NS
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Policy { pub tap_ms: u32, pub slop: f32 }
 impl Policy {

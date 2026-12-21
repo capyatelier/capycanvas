@@ -56,7 +56,7 @@ pub(crate) struct BrushSettingsHost {
     last_preset: Option<u32>,
     last_page: Option<LibraryPage>,
     drag: Option<ctk::DirectDrag<()>>,
-    curve_points: usize,
+    curve_points: layer_ui_kit::components::curve::CurveTapState,
     next_gesture_id: u64,
     active_gesture: Option<(BrushItem, u64)>,
 }
@@ -1144,7 +1144,7 @@ fn numeric_target(
             id: brush_item, rect, value, font_size, scale, policy, bar: None,
         })),
         FormTarget::Slider => Some(NumericTarget::Slider { id: brush_item, value, policy }),
-        FormTarget::Label => Some(NumericTarget::Label(brush_item, policy)),
+        FormTarget::Label => Some(NumericTarget::Label(brush_item, rect, policy)),
         _ => None,
     }
 }
@@ -1416,7 +1416,7 @@ pub(crate) fn secondary(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, rect:
     if let FormPart { item: DialogItem::Brush(BrushItem::Curve(pen)), target: FormTarget::Surface } = part {
         let Some(input) = pen_input(view, pen) else { return Update::consumed() };
         let point = pos.unwrap_or([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]);
-        let remove = curve_remove(rect, input.curve.controls.inset, input.curve.controls.epoch, point, None);
+        let remove = curve_remove(rect, input.curve.controls.inset, input.curve.controls.epoch, point, None, None, Some(layer_ui::CURVE_PICK_RADIUS_PRECISE));
         let mut update = Update::intent(AppIntent::from(UiAction::ToolbarEdit {
             context: context(snap),
             action: Box::new(UiAction::CurveEditor { target: input.curve_target.clone(), action: remove }),
