@@ -5074,3 +5074,163 @@ fn resolve_cached_clip_encodes_explicit_clip_shape_and_preserves_squircle_for_ci
     assert_eq!(cls.masks[2].clip_radii, [24.0; 4]);
     assert_eq!(cls.masks[2].clip_shape, ShapeKind::Squircle);
 }
+
+#[test]
+fn polynomial_corner_curve_renders_n4_and_n275_and_keeps_circles_unchanged() {
+    let (device, queue) = headless_device();
+    let render = |extent: [u32; 2], curve: CornerCurve, list: DisplayList| -> Vec<u8> {
+        let (tex, view) = create_target(&device, extent);
+        let renderer = UiRenderer::with_pipeline_host(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SurfaceColorSpace::Srgb,
+            None,
+            crate::PipelineHost::default().with_corner_curve(curve),
+        );
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let tx = SceneTransaction {
+            display_list: Arc::new(list),
+            transforms: TransformTree::new(),
+            clips: ClipTree::new(),
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default().with_corner_curve(curve),
+            dirty_rects: Vec::new(),
+            full_redraw: true,
+        };
+        driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+        readback_rgba8(&device, &queue, &tex, extent)
+    };
+
+    let c4 = CornerCurve::SQUIRCLE;
+    let c275 = CornerCurve::new(2.75);
+    let mut sq_renders = Vec::new();
+    let mut sup_renders = Vec::new();
+    let mut cir_renders = Vec::new();
+    for curve in [c4, c275] {
+        let mut list = DisplayList::new(Size::new(128.0, 128.0), 2.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(16.0, 16.0, 96.0, 96.0),
+            radii: Radii::uniform(18.0),
+            shape: ShapeKind::Squircle,
+            fill: [0.9, 0.9, 0.92, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        let sq = render([256, 256], curve, list);
+        let mut max_err = 0i32;
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                let d = test_rect_sdf(curve, [x as f32 + 0.5, y as f32 + 0.5], [32.0, 32.0, 192.0, 192.0], [36.0; 4]);
+                let expected = ((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as i32;
+                let actual = i32::from(sq[((y * 256 + x) * 4 + 3) as usize]);
+                max_err = max_err.max((actual - expected).abs());
+            }
+        }
+        assert!(max_err <= 1, "n={}: squircle alpha max err {max_err}/255", curve.exponent());
+        sq_renders.push(sq);
+
+        let mut list = DisplayList::new(Size::new(64.0, 32.0), 2.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(18.0, 10.0, 28.0, 12.0),
+            radii: Radii::ZERO,
+            shape: ShapeKind::Superellipse,
+            fill: [0.9, 0.9, 0.92, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        let sup = render([128, 64], curve, list);
+        let mut sup_err = 0i32;
+        for y in 0..64u32 {
+            for x in 0..128u32 {
+                let d = curve.superellipse_sdf([x as f32 + 0.5 - 64.0, y as f32 + 0.5 - 32.0], [28.0, 12.0]);
+                let expected = ((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as i32;
+                let actual = i32::from(sup[((y * 128 + x) * 4 + 3) as usize]);
+                sup_err = sup_err.max((actual - expected).abs());
+            }
+        }
+        assert!(sup_err <= 1, "n={}: superellipse alpha max err {sup_err}/255", curve.exponent());
+        sup_renders.push(sup);
+
+        let mut list = DisplayList::new(Size::new(128.0, 128.0), 2.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(16.0, 16.0, 96.0, 96.0),
+            radii: Radii::uniform(24.0),
+            shape: ShapeKind::Circle,
+            fill: [0.7, 0.8, 0.9, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        cir_renders.push(render([256, 256], curve, list));
+    }
+
+    assert_ne!(sq_renders[0], sq_renders[1], "n=2.75 must visibly round squircle corners relative to n=4");
+    assert_ne!(sup_renders[0], sup_renders[1], "n=2.75 must visibly round superellipse relative to n=4");
+    assert_eq!(cir_renders[0], cir_renders[1], "circle shape must stay identical across corner curves");
+}
+
+#[test]
+fn rounded_clip_at_2_75_leaves_corner_clear_and_keeps_safe_interior_conservative() {
+    let (device, queue) = headless_device();
+    let curve = CornerCurve::new(2.75);
+    let extent = [200, 200];
+    let render_clipped = |quad_rect: Rect| -> [u8; 4] {
+        let (tex, view) = create_target(&device, extent);
+        let renderer = UiRenderer::with_pipeline_host(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SurfaceColorSpace::Srgb,
+            None,
+            crate::PipelineHost::default().with_corner_curve(curve),
+        );
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let mut clips = ClipTree::new();
+        let clip_id = clips.push(ClipNode {
+            parent: None,
+            rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+            radii: Radii::uniform(60.0),
+            shape: ShapeKind::Squircle,
+            transform: TransformId::ROOT,
+        });
+        let mut list = DisplayList::new(Size::new(200.0, 200.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: quad_rect,
+            radii: Radii::ZERO,
+            shape: ShapeKind::Squircle,
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            transform: TransformId::ROOT,
+            clip: Some(clip_id),
+            effect: EffectId::ROOT,
+        });
+        let tx = SceneTransaction {
+            display_list: Arc::new(list),
+            transforms: TransformTree::new(),
+            clips,
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default().with_corner_curve(curve),
+            dirty_rects: Vec::new(),
+            full_redraw: true,
+        };
+        driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+        let px = readback_rgba8(&device, &queue, &tex, extent);
+        let idx = ((12 * extent[0] + 12) * 4) as usize;
+        [px[idx], px[idx + 1], px[idx + 2], px[idx + 3]]
+    };
+
+    assert_eq!(render_clipped(Rect::new(0.0, 0.0, 200.0, 200.0)), [0, 0, 0, 0], "200x200 quad under radius-60 n=2.75 clip must leave (12.5, 12.5) clear");
+    assert_eq!(render_clipped(Rect::new(11.0, 11.0, 178.0, 178.0)), [0, 0, 0, 0], "178x178 quad inside n=4 safe interior must still be clipped at n=2.75");
+}

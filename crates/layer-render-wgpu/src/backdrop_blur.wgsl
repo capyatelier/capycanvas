@@ -179,7 +179,7 @@ fn contrast_direction(bounds: vec4<f32>, probe: vec4<f32>, radii: vec4<f32>, sha
                     cov = region_coverage(p, bounds, radii, shape);
                 }
             } else {
-                cov = convex_coverage(p, box_rect, radii, shape.x);
+                cov = convex_coverage(p, box_rect, radii, shape.x <= 2.5);
             }
             if cov < 1. {
                 continue;
@@ -260,29 +260,28 @@ fn region_contrast_vertex(
     return ContrastRegion(region_position(index, area), bounds, radii, shape, contrast, options, direction, paper_t, clip_rect, clip_radii, clip_shape);
 }
 
-fn superellipse(v: vec2<f32>, n: f32) -> f32 {
-    let a = abs(v);
-    return pow(pow(a.x, n) + pow(a.y, n), 1. / n);
+fn corner_norm(v: vec2<f32>, is_circle: bool) -> f32 {
+    return select(pnl_norm(v), length(v), is_circle);
 }
 
-fn convex_coverage(p: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, n: f32) -> f32 {
+fn convex_coverage(p: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, is_circle: bool) -> f32 {
     let half = bounds.zw * .5;
     let q = p - (bounds.xy + half);
     let r = max(select(select(radii.w, radii.z, q.x > 0.), select(radii.x, radii.y, q.x > 0.), q.y < 0.), 0.);
     let d = abs(q) - half + vec2<f32>(r);
     var distance = max(d.x, d.y) - r;
     if d.x > 0. && d.y > 0. {
-        distance = select(length(d), (superellipse(d / r, n) - 1.) * r, r > 0.);
+        distance = select(length(d), corner_norm(d, is_circle) - r, r > 0.);
     }
     return clamp(.5 - distance, 0., 1.);
 }
 
-fn concave_coverage(p: vec2<f32>, corner: vec2<f32>, radius: f32, n: f32) -> f32 {
+fn concave_coverage(p: vec2<f32>, corner: vec2<f32>, radius: f32, is_circle: bool) -> f32 {
     if radius >= 0. {
         return 1.;
     }
     let r = -radius;
-    return clamp(.5 + (superellipse((p - corner) / r, n) - 1.) * r, 0., 1.);
+    return clamp(.5 + corner_norm(p - corner, is_circle) - r, 0., 1.);
 }
 
 fn arc_coverage(p: vec2<f32>, arc: vec4<f32>, shape: vec4<f32>) -> f32 {
@@ -323,7 +322,7 @@ fn clip_coverage(p: vec2<f32>, clip_rect: vec4<f32>, clip_radii: vec4<f32>, clip
             return superellipse_coverage(p, clip_rect);
         }
         default: {
-            return convex_coverage(p, clip_rect, clip_radii, 4.);
+            return convex_coverage(p, clip_rect, clip_radii, false);
         }
     }
 }
@@ -340,15 +339,7 @@ fn color_bubble_coverage(p: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, axis
 
 fn superellipse_coverage(p: vec2<f32>, b: vec4<f32>) -> f32 {
     let hs = max(b.zw * 0.5, vec2<f32>(1e-4));
-    let q = p - (b.xy + hs);
-    let v = abs(q) / hs;
-    let q2 = v * v;
-    let q4 = q2 * q2;
-    let e = sqrt(sqrt(q4.x + q4.y));
-    let ge = q2 * v / (hs * max(e * e * e, 1e-6));
-    let gl = length(ge);
-    let d = select(-min(hs.x, hs.y), (e - 1.0) / gl, gl > 1e-6);
-    return clamp(0.5 - d, 0.0, 1.0);
+    return clamp(0.5 - superellipse_sdf(p - (b.xy + hs), hs), 0.0, 1.0);
 }
 
 fn region_coverage(p: vec2<f32>, b: vec4<f32>, radii: vec4<f32>, shape: vec4<f32>) -> f32 {
@@ -381,11 +372,12 @@ fn region_coverage(p: vec2<f32>, b: vec4<f32>, radii: vec4<f32>, shape: vec4<f32
 }
 
 fn rounded_coverage(p: vec2<f32>, b: vec4<f32>, radii: vec4<f32>, n: f32) -> f32 {
-    return convex_coverage(p, b, radii, n)
-        * concave_coverage(p, b.xy, radii.x, n)
-        * concave_coverage(p, b.xy + vec2<f32>(b.z, 0.), radii.y, n)
-        * concave_coverage(p, b.xy + b.zw, radii.z, n)
-        * concave_coverage(p, b.xy + vec2<f32>(0., b.w), radii.w, n);
+    let is_circle = n <= 2.5;
+    return convex_coverage(p, b, radii, is_circle)
+        * concave_coverage(p, b.xy, radii.x, is_circle)
+        * concave_coverage(p, b.xy + vec2<f32>(b.z, 0.), radii.y, is_circle)
+        * concave_coverage(p, b.xy + b.zw, radii.z, is_circle)
+        * concave_coverage(p, b.xy + vec2<f32>(0., b.w), radii.w, is_circle);
 }
 
 @fragment
@@ -832,18 +824,7 @@ fn rail_scene_at(q: vec2<f32>) -> vec3<f32> {
 
 fn rail_knob_e(p: vec2<f32>, i: u32) -> vec3<f32> {
     let hs = rail_u.thumb_shape.xy * rail_meta(i).x;
-    let v = (p - rail_thumb_c(i)) / hs;
-    let exp_n = rail_u.thumb_shape.w;
-    if abs(exp_n - 4.0) < 1e-4 {
-        let q4 = v * v * v * v;
-        let e = sqrt(sqrt(q4.x + q4.y));
-        let ge = v * v * v / (hs * max(e * e * e, 1e-6));
-        return vec3<f32>(e, ge);
-    }
-    let a = abs(v);
-    let e = pow(pow(a.x, exp_n) + pow(a.y, exp_n), 1.0 / exp_n);
-    let ge = sign(v) * pow(a, vec2<f32>(exp_n - 1.0)) / (hs * max(pow(e, exp_n - 1.0), 1e-6));
-    return vec3<f32>(e, ge);
+    return superellipse_e_grad(p - rail_thumb_c(i), hs);
 }
 
 fn rail_thumb_layer_k(col: vec3<f32>, p: vec2<f32>, i: u32, k: vec3<f32>, d: f32) -> vec3<f32> {

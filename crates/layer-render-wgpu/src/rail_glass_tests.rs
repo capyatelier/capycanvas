@@ -47,7 +47,7 @@ fn rail_glass_cpu_wgsl_validates_in_naga_for_all_output_formats() {
         assert!(entry_names.contains(&"rail_glass_fragment"), "{label}: missing rail_glass_fragment");
     }
     let _ = validate_wgsl("present_transition", crate::present_transition::SHADER);
-    let _ = validate_wgsl("v3_reference_oracle", V3_REFERENCE_WGSL);
+    let _ = validate_wgsl("v3_reference_oracle", &v3_reference_wgsl());
     let present_src = format!(
         "const PAPER:bool=false;\nconst PLAIN:bool=false;\nconst VIEW_8BIT:bool=true;\nconst VIEW_SRGB_ATTACHMENT:bool=false;\nconst VIEW_FLOAT16:bool=false;\nconst VIEW_WHITE_SCALE:f32=1.;\nconst VIEW_PQ:bool=false;\nconst VIEW_EXTENDED_SRGB:bool=false;\nconst SCREEN_SAMPLE_STRIDE:u32={}u;\nconst CANVAS_SPACE:u32=0u;\nconst VIEW_SRGB:bool=true;\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         crate::present_screen::SAMPLE_STRIDE,
@@ -1043,6 +1043,10 @@ fn rail_glass_cpu_blocker7_and_8_z_order_and_silhouette_write_gate() {
     );
 }
 
+fn v3_reference_wgsl() -> String {
+    format!("{}{}", layer_render::CAPY_CORNER_CURVE.wgsl_helpers(), V3_REFERENCE_WGSL)
+}
+
 const V3_REFERENCE_WGSL: &str = r#"
 struct RailGlass {
   res: vec2f, px_per_dp: f32, _pad0: f32,
@@ -1164,12 +1168,7 @@ fn scene_at(q: vec2f) -> vec3f {
 }
 
 fn knob_e(p: vec2f, i: i32) -> vec3f {
-  let hs: vec2f = vec2f(14.0, 6.0) * SC;
-  let v: vec2f = (p - thumb_c(i)) / hs;
-  let q4: vec2f = v * v * v * v;
-  let e: f32 = sqrt(sqrt(q4.x + q4.y));
-  let ge: vec2f = v * v * v / (hs * max(e * e * e, 1e-6));
-  return vec3f(e, ge);
+  return superellipse_e_grad(p - thumb_c(i), vec2f(14.0, 6.0) * SC);
 }
 fn thumb_l(col: vec3f, p: vec2f, i: i32) -> vec3f {
   let k: vec3f = knob_e(p, i);
@@ -1446,7 +1445,7 @@ fn render_v3_oracle(
     let device = r.device();
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("v3 reference oracle"),
-        source: wgpu::ShaderSource::Wgsl(V3_REFERENCE_WGSL.into()),
+        source: wgpu::ShaderSource::Wgsl(v3_reference_wgsl().into()),
     });
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("v3 oracle sampler"),

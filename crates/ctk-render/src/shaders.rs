@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use ctk_scene::CustomNodeId;
+use ctk_scene::{CornerCurve, CustomNodeId};
 
 use crate::custom::PrewarmQueue;
 use crate::pipeline_host::{CompiledPipeline, PipelineHost, PipelineSlot};
@@ -326,7 +326,9 @@ fn color_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) ->
     format!("{BASE_COLOR_WGSL}\n{}", encode_prelude(format, color_space))
 }
 
-fn shared_prelude(color: &str) -> String { format!("{color}\n{COMMON_WGSL}") }
+fn shared_prelude(color: &str, curve: CornerCurve) -> String {
+    format!("{color}\n{}\n{COMMON_WGSL}", curve.wgsl_helpers())
+}
 
 const TRANSFER_WGSL: &str = r#"
 fn sdr_decode_c(v: f32) -> f32 {
@@ -448,11 +450,6 @@ fn punch(strength: f32, tint: f32) -> vec4<f32> {
     return vec4<f32>(0.0, 0.0, 0.0, strength * (1.0 - tint) / max(1.0 - strength * tint, 1e-4));
 }
 
-fn pnl_norm(v: vec2<f32>) -> f32 {
-    let q = v * v;
-    return sqrt(sqrt(dot(q, q)));
-}
-
 fn pnl_radii(bounds: vec4<f32>, radii: vec4<f32>) -> vec4<f32> {
     let size = vec4<f32>(bounds.z, bounds.z, bounds.w, bounds.w);
     let sums = vec4<f32>(radii.x + radii.y, radii.z + radii.w, radii.x + radii.w, radii.y + radii.z);
@@ -483,23 +480,12 @@ fn shape_norm(v: vec2<f32>, is_circle: bool) -> f32 {
     return select(pnl_norm(v), length(v), is_circle);
 }
 
-fn superellipse4_sdf(q: vec2<f32>, half: vec2<f32>) -> f32 {
-    let hs = max(half, vec2<f32>(1e-4));
-    let v = abs(q) / hs;
-    let q2 = v * v;
-    let q4 = q2 * q2;
-    let e = sqrt(sqrt(q4.x + q4.y));
-    let ge = q2 * v / (hs * max(e * e * e, 1e-6));
-    let gl = length(ge);
-    return select(-min(hs.x, hs.y), (e - 1.0) / gl, gl > 1e-6);
-}
-
 const SHAPE_SQUIRCLE: u32 = 0u;
 const SHAPE_CIRCLE: u32 = 1u;
 const SHAPE_SUPERELLIPSE: u32 = 2u;
 
 fn local_shape_sdf(q: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, shape_kind: u32) -> f32 {
-    if shape_kind == SHAPE_SUPERELLIPSE { return superellipse4_sdf(q, half); }
+    if shape_kind == SHAPE_SUPERELLIPSE { return superellipse_sdf(q, half); }
     let is_circle = shape_kind == SHAPE_CIRCLE;
     let r = select(select(radii.x, radii.y, q.x > 0.0), select(radii.w, radii.z, q.x > 0.0), q.y > 0.0);
     let d = abs(q) - half + vec2<f32>(r);
@@ -526,7 +512,7 @@ fn concave_corner_arc(d_arc: f32, r: f32, corner_p: vec2<f32>, is_circle: bool) 
 }
 
 fn signed_shape_sdf(q: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, shape_kind: u32) -> f32 {
-    if shape_kind == SHAPE_SUPERELLIPSE { return superellipse4_sdf(q, half); }
+    if shape_kind == SHAPE_SUPERELLIPSE { return superellipse_sdf(q, half); }
     let is_circle = shape_kind == SHAPE_CIRCLE;
     let d_convex = local_shape_sdf(q, half, max(radii, vec4<f32>(0.0)), shape_kind);
     let size = half * 2.0;
@@ -1621,7 +1607,7 @@ impl UiPipelines {
         host: PipelineHost,
     ) -> Self {
         let color = format!("{BASE_COLOR_WGSL}\n{}", encode_prelude(format, color_space));
-        let prelude = shared_prelude(&color);
+        let prelude = shared_prelude(&color, host.corner_curve());
 
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ui globals layout"),
@@ -1823,22 +1809,24 @@ pub fn validate_ui_shaders(extra_modules: &[(&str, &str)]) {
         (wgpu::TextureFormat::Rgba16Float, SurfaceColorSpace::ExtendedLinearSrgb),
     ] {
         let color = color_prelude(format, space);
-        let prelude = shared_prelude(&color);
         check(&format!("quad_solid ({format:?}/{space:?})"), &format!("{color}\n{QUAD_SOLID_WGSL}"));
-        for &(name, body) in [
-            ("quad_sdf", QUAD_SDF_WGSL),
-            ("shadow_sdf", SHADOW_SDF_WGSL),
-            ("fill", FILL_WGSL),
-            ("stroke", STROKE_WGSL),
-            ("concave", CONCAVE_WGSL),
-            ("polyline", POLYLINE_WGSL),
-            ("glyph", GLYPH_WGSL),
-            ("image", IMAGE_WGSL),
-        ]
-        .iter()
-        .chain(extra_modules.iter())
-        {
-            check(&format!("{name} ({format:?}/{space:?})"), &format!("{prelude}\n{body}"));
+        for curve in [CornerCurve::SQUIRCLE, CornerCurve::new(2.75)] {
+            let prelude = shared_prelude(&color, curve);
+            for &(name, body) in [
+                ("quad_sdf", QUAD_SDF_WGSL),
+                ("shadow_sdf", SHADOW_SDF_WGSL),
+                ("fill", FILL_WGSL),
+                ("stroke", STROKE_WGSL),
+                ("concave", CONCAVE_WGSL),
+                ("polyline", POLYLINE_WGSL),
+                ("glyph", GLYPH_WGSL),
+                ("image", IMAGE_WGSL),
+            ]
+            .iter()
+            .chain(extra_modules.iter())
+            {
+                check(&format!("{name} ({format:?}/{space:?}/n={})", curve.exponent()), &format!("{prelude}\n{body}"));
+            }
         }
     }
 }
@@ -1857,7 +1845,7 @@ mod tests {
             (wgpu::TextureFormat::Rgb10a2Unorm, SurfaceColorSpace::Bt2100Pq),
         ] {
             let color = color_prelude(format, space);
-            let prelude = shared_prelude(&color);
+            let prelude = shared_prelude(&color, CornerCurve::SQUIRCLE);
             assert!(!color.contains("window_coverage"));
             assert!(!prelude.contains("window_coverage"));
             let src = format!("{color}\n{QUAD_SOLID_WGSL}");

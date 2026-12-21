@@ -951,7 +951,7 @@ pub(crate) fn shader_source(format: wgpu::TextureFormat, color: crate::SdrSurfac
     format!(
         "const OUTPUT_8BIT:bool={output_8bit};\nconst OUTPUT_SRGB:bool={};\nconst OUTPUT_P3:bool={output_p3};\n\
          const OUTPUT_LINEAR:bool={output_linear};\nconst OUTPUT_PQ:bool={output_pq};\nconst OUTPUT_WHITE_SCALE:f32={white_scale:.4};\n\
-         {}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+         {}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         format.is_srgb(),
         crate::view_color::transform("view_ui_rgb", layer_core::color::RgbSpace::Srgb, color.primaries()),
         crate::view_color::transform("view_ui_srgb", color.primaries(), layer_core::color::RgbSpace::Srgb),
@@ -961,6 +961,7 @@ pub(crate) fn shader_source(format: wgpu::TextureFormat, color: crate::SdrSurfac
         include_str!("pq.wgsl"),
         include_str!("dither.wgsl"),
         include_str!("../../../assets/shaders/glass-contrast.wgsl"),
+        layer_render::CAPY_CORNER_CURVE.wgsl_helpers(),
         include_str!("backdrop_blur.wgsl"),
     )
 }
