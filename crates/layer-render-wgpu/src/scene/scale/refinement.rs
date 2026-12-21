@@ -17,7 +17,7 @@ pub(super) fn refining(r: &WgpuRasterizer) -> bool {
     r.moving_layer.is_none() && !r.transform_preview.as_ref().is_some_and(|preview| preview.moving)
 }
 
-pub(super) fn refines_at(r: &WgpuRasterizer, view: layer_render::ViewState) -> bool {
+pub(crate) fn refines_at(r: &WgpuRasterizer, view: layer_render::ViewState) -> bool {
     refining(r) && r.artwork_frame.as_ref().is_none_or(|frame| frame.view.document_to_surface == view.document_to_surface)
 }
 
@@ -231,6 +231,7 @@ impl Cache {
         encoder: &mut crate::submission::CommandEncoder, commands: &mut RegionRecords, budget: &mut WorkBudget,
     ) -> Result<PixelRect, GpuRasterError> {
         if self.gesture.is_some() || !refining(r) || self.graph.root.is_none() {return Ok(PixelRect::EMPTY);}
+        self.reconcile_overview_pairs(refines_at(r,packet.view));
         self.pairing=self.overview.as_deref().filter(|_|self.plan.level==0).map_or_else(Default::default,Cache::pairing);
         let pivot=self.pivot_allowance(r);
         let halves=if self.pivot_edited() {self.pivot_halves()}else {Vec::new()};

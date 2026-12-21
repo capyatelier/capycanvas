@@ -1586,6 +1586,18 @@ impl DecodedTiles {
         }
         keep
     }
+    #[cfg(test)]
+    pub(crate) fn has_raster_slot(&self, blob: &Arc<TileBlob>) -> bool {
+        let identity = RasterIdentity::of(blob);
+        self.slots.iter().any(|slot| matches!(&slot.key, Some(Key::Raster(id, ..)) if *id == identity))
+    }
+    #[cfg(test)]
+    pub(crate) fn release_ready_raster(&self, blob: &Arc<TileBlob>) {
+        let identity = RasterIdentity::of(blob);
+        for slot in self.slots.iter().filter(|slot| slot.ready() && !slot.leased() && matches!(&slot.key, Some(Key::Raster(id, ..)) if *id == identity)) {
+            slot.lease.evict();
+        }
+    }
     pub(crate) fn release_ready(&self) {
         for slot in self.slots.iter().filter(|slot| slot.ready() && !slot.leased()) { slot.lease.evict(); }
     }

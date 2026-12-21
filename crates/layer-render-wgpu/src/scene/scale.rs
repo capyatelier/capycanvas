@@ -16,6 +16,7 @@ pub(crate) use signatures::{Capture,Declared,Donor,Input,Prepared as SignatureFr
 mod effects;
 mod cell_plan;
 mod refinement;
+pub(crate) use refinement::refines_at;
 mod pages;
 mod contact;
 pub(crate) use pages::PresentedPage;
@@ -316,7 +317,7 @@ pub(crate) struct Cache {
     underived: pages::Backlog,
     unabsorbed: pages::Backlog,
     cohort: crate::scene::sources::Cohort,
-    paired: Vec<(PixelRect,Vec<crate::scene::sources::Lease>,u64)>,
+    paired: Vec<pages::Paired>,
     pairing: pages::Pairing,
     staged: Vec<pages::Held>,
 }
@@ -731,6 +732,13 @@ impl Cache {
             cache.update_samples_next(packet.view);
             return (cache,true);
         };
+        if old.plan.extent==plan.extent && old.plan.level==plan.level && old.plan.bounds.intersect(required)==required
+            && old.layer_count==packet.scene.order().len() {
+            old.evaluation=evaluation;old.transform=r.transform_preview.clone();old.release_previous(r);
+            old.update_samples_next(packet.view);
+            return (old,false);
+        }
+        old.clear_paired();
         let neighbour=old.neighbour.take();
         if old.plan!=plan && old.overview.as_ref().is_some_and(|overview|overview.plan==plan) {
             let (mut next,replaced)=Self::select(old.overview.take().map(|overview|*overview),r,packet,request);
@@ -739,12 +747,6 @@ impl Cache {
             next.retired=next.keep_shown(r,Box::new(old),owed).filter(|old|owed || old.has_direct_cells());
             next.update_samples_next(packet.view);
             return (next,replaced);
-        }
-        if old.plan.extent==plan.extent && old.plan.level==plan.level && old.plan.bounds.intersect(required)==required
-            && old.layer_count==packet.scene.order().len() {
-            old.evaluation=evaluation;old.transform=r.transform_preview.clone();old.neighbour=neighbour;old.release_previous(r);
-            old.update_samples_next(packet.view);
-            return (old,false);
         }
         let returning=match neighbour.filter(|cache|cache.returns_to(r,&old,packet,plan,required)) {
             Some(cache)=>Some(cache),
@@ -804,6 +806,10 @@ impl Cache {
 
     fn stand_in_for(&mut self,r:&WgpuRasterizer,old:Box<Self>) {
         self.previous=Some(if old.standing.is_some() {old}else {old.standing_by(r)});
+    }
+    fn clear_paired(&mut self) {
+        self.paired.clear();
+        if let Some(overview)=self.overview.as_deref_mut() {overview.paired.clear();}
     }
     fn standing_by(mut self:Box<Self>,r:&WgpuRasterizer)->Box<Self> {
         self.previous=None;self.neighbour=None;self.parked_scene=None;
@@ -900,6 +906,7 @@ impl Cache {
 
     pub fn prepare_graph(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, scene: &Scene) -> Result<(), GpuRasterError> {
         if !self.pages.same(&scene.scale_pages) {
+            self.clear_paired();
             self.pages=scene.scale_pages.clone();
             if let Some(overview)=&mut self.overview {overview.pages=self.pages.clone();}
         }
@@ -1081,6 +1088,7 @@ impl Cache {
     }
     pub(crate) fn pinned_page_bytes(&self) -> u64 { self.pages.lock().unwrap().pinned_bytes() }
     pub(crate) fn keep_warm(&mut self,view:layer_render::ViewState,mut room:u64)->Vec<[u32;2]> {
+        self.clear_paired();
         self.streaming=Default::default();
         self.neighbour=None;
         if self.complete {self.overview=None;self.previous=None;}
@@ -1246,6 +1254,8 @@ impl Cache {
         let retained=encoding.retained;
         let with=|memory:u64|retained+memory;
         let rendered=|scene:&mut Scene,result|match result {Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished)=>{scene.clear_unencoded_jobs();Ok(PixelRect::EMPTY)},result=>result};
+        let refining=refinement::refines_at(r,packet.view);
+        if let Some(overview)=overview.as_deref_mut() {overview.retain_paired(refining,Some(self));}
         let mut stand_in=PixelRect::EMPTY;
         if first && let Some(overview)=overview.as_deref_mut() {
             encoding.retained=with(self.window_memory());
@@ -1258,6 +1268,7 @@ impl Cache {
         let result=self.render_graph(scene,r,packet,encoding,Destination::View);
         let view=rendered(scene,result)?;
         if !first && let Some(overview)=overview.filter(|overview|!overview.held(r)) {
+            overview.retain_paired(refining,Some(self));
             encoding.retained=with(self.window_memory());
             let result=overview.render_graph(scene,r,packet,encoding,Destination::Overview(self,self.underived.region()));
             if result.is_ok() {self.derived_overview(encoding.encoder);}
@@ -1283,7 +1294,6 @@ impl Cache {
         let Encoding { encoder, commands, retained, budget } = encoding;
         scene.placement_display=true;
         let finer=match destination {Destination::Overview(finer,changed)=>Some((finer,changed)),_=>None};
-        self.paired.retain(|(region,..)|finer.is_some_and(|(finer,_)|finer.owes_native(r,packet.view,*region)));
         let view=matches!(destination,Destination::View);
         self.samples_next = !matches!(destination, Destination::Navigator) && samples_next(packet.view, self.plan.level);
         self.ask(pages::Asked {view:packet.view,moving:view && budget.motion});

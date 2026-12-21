@@ -6220,6 +6220,10 @@ impl WgpuRasterizer {
             let holes=self.selected_display_cache().map_or(visible,|cache|cache.hole_area(visible));
             publications[2] = holes;
         }
+        let refining = scene::scale::refines_at(self, packet.view);
+        if let Some(cache) = self.scale_display.as_mut() {
+            cache.reconcile_overview_pairs(refining);
+        }
         self.apply_frame_grants(&mut encoder);
         self.uploads.finish(&encoder);
         if let Some(started) = started { cpu_phases[4] = started.elapsed().as_secs_f64() * 1000.; }

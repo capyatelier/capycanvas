@@ -457,7 +457,8 @@ impl Cache {
         let mut waiting=None;
         let authored=|r:&WgpuRasterizer|r.moving_decode.as_ref().is_some_and(|(_,queue)|queue.awaits(Class::Authored));
         let (mut batch,mut batch_jobs,mut batch_source_jobs,mut unit_ends)=(Vec::<(usize,Unit,[u32;2],u64)>::new(),Vec::new(),Vec::new(),Vec::<usize>::new());
-        let flush=|cache:&mut Self,scene:&mut Scene,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,stream:&mut Stream,
+        let mut placed=None;
+        let mut flush=|cache:&mut Self,scene:&mut Scene,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,stream:&mut Stream,
                    batch:&mut Vec<(usize,Unit,[u32;2],u64)>,batch_jobs:&mut Vec<Job>,batch_source_jobs:&mut Vec<std::ops::Range<usize>>,
                    unit_ends:&mut Vec<usize>,index:&mut usize|->Result<(),GpuRasterError> {
             if batch.is_empty() {return Ok(());}
@@ -470,12 +471,27 @@ impl Cache {
             }
             let submission=encoder.submission();
             let mut removed=Vec::with_capacity(batch.len());
-            for (step_index,mut unit,page,bytes) in batch.drain(..) {
+            let refining=finer.is_some_and(|finer|finer.plan.level==0 && refinement::refines_at(r,packet.view));
+            let owed=finer.map(|finer|finer.owes_native(refining,batch.iter().map(|(_,_,page,_)|pages::bounds(*page,0,cache.plan.extent)))).unwrap_or_default();
+            let placed=owed.iter().any(|&owed|owed).then(||placed.get_or_insert_with(||finer.unwrap().placed_sources()) as &BTreeSet<pages::PlacedSource>);
+            for (slot,(step_index,mut unit,page,bytes)) in batch.drain(..).enumerate() {
                 #[cfg(test)]
                 for write in &unit.pages {crate::test_support::record_source_preparation((write.key.source.unwrap(),write.key.level,[write.region.min_x()/PAGE_SIZE,write.region.min_y()/PAGE_SIZE]));}
                 stream.cohort.read(&unit.sources,&submission);
-                let cell=pages::bounds(page,0,cache.plan.extent);
-                if finer.is_some_and(|finer|finer.owes_native(r,packet.view,cell)) {cache.paired.push((cell,unit.sources.to_vec(),bytes));}
+                if let (Some(finer),Some(placed))=(finer.filter(|_|owed.get(slot).copied().unwrap_or(false)),placed) {
+                    let cell=pages::bounds(page,0,cache.plan.extent);
+                    let sources:Vec<_>=unit.pages.iter().filter_map(|write| {
+                        let recorded=write.recorded()?.clone();
+                        let id=write.key.source?;
+                        let placement=unit.sources.placement(id).ok()?;
+                        Some(((id,placement.frame,[placement.bounds.width(),placement.bounds.height()]),recorded))
+                    }).collect();
+                    if !sources.is_empty() && sources.len()==stream.steps[step_index].writes.len() && sources.iter().all(|(source,_)|placed.contains(source)) {
+                        let verified=unit.pages.iter().find_map(pages::Write::frame).map(Arc::downgrade).unwrap_or_default();
+                        cache.paired.retain(|pair|!(pair.region==cell && pair.shares_source(&sources)));
+                        cache.paired.push(pages::Paired::new(cell,unit.sources.to_vec(),bytes,finer.window,finer.plan,sources,verified));
+                    }
+                }
                 std::mem::take(&mut unit.sources).track(encoder);
                 unit.commit(cache,scene,encoder);
                 removed.push(step_index);
@@ -565,7 +581,7 @@ impl Cache {
                 }
             }
             flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;
-            let mut ahead=stream.steps.iter().map_while(|step|step.acquired.as_ref().map(|_|step.bytes)).sum::<u64>()+self.paired.iter().map(|(_,_,bytes)|*bytes).sum::<u64>();
+            let mut ahead=stream.steps.iter().map_while(|step|step.acquired.as_ref().map(|_|step.bytes)).sum::<u64>()+self.paired.iter().map(|pair|pair.bytes).sum::<u64>();
             let mut credit=stream.cohort.spare_credit(&r.source_tiles.borrow(),stream.steps.iter().filter(|step|step.acquired.is_none()).map(|step|&step.native));
             for (index,step) in stream.steps.iter_mut().enumerate().skip_while(|(_,step)|step.acquired.is_some()) {
                 if ahead>=super::super::sources::ARRAY_BYTES || index!=0 && authored(r) {break;}

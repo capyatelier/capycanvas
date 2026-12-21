@@ -452,7 +452,7 @@ fn materialize(frame:&SignatureFrame,key:&Key,region:PixelRect,input_level:u32)-
     Ok(Recorded {key:key.clone(),region,written:region,input_level,version,authored})
 }
 #[derive(Clone)]
-struct Recorded {
+pub(super) struct Recorded {
     key:Key,
     region:PixelRect,
     written:PixelRect,
@@ -1717,7 +1717,7 @@ impl Cell {
     fn written(&self)->bool {self.derived && self.reduced || self.shown.is_some()}
     fn live(&self)->bool {!self.written() && self.unsettled()}
     fn unsettled(&self)->bool {!matches!(self.wait,Some(crate::frame_demand::UnitWait::Parked(..)|crate::frame_demand::UnitWait::End(_)))}
-    fn awaits_native(&self,refining:bool)->bool {self.live() || refining && !self.derived && self.unsettled() && self.shown.as_ref().is_some_and(|shown|!shown.exact)}
+    fn awaits_native(&self,refining:bool)->bool {self.live() || refining && !self.derived && self.unsettled() && self.shown.as_ref().is_some_and(|shown|!shown.exact && shown.recorded.is_some())}
     fn owed(&self,area:PixelRect,changed:PixelRect)->PixelRect {if !self.derived {PixelRect::EMPTY}else if self.reduced {area.intersect(changed)}else {area}}
     fn keyed(&self,area:PixelRect)->Option<&Recorded> {self.shown.as_ref()?.recorded.as_ref().filter(|recorded|recorded.written.intersect(area)==area)}
     fn due(&self,exact:bool)->bool {!self.derived && (self.queued || exact && self.shown.as_ref().is_none_or(|shown|!shown.exact))}
@@ -1765,6 +1765,33 @@ impl Pairing {
         self.live.iter().find(|(cell,_)|cell.intersect(region)==region).map(|(_,wait)|wait.clone())
     }
 }
+pub(super) type PlacedSource = (SourceTarget, SourceFrame, [u32; 2]);
+#[cfg(test)]
+pub(super) type PairedRecord = (PlacedSource, PixelRect, layer_core::raster::ContentStamp);
+pub(super) struct Paired {
+    pub(super) region: PixelRect,
+    _leases: Vec<crate::scene::sources::Lease>,
+    pub(super) bytes: u64,
+    window: WindowId,
+    plan: display_mips::Plan,
+    sources: Vec<(PlacedSource, Recorded)>,
+    verified: std::sync::Weak<SignatureFrame>,
+}
+impl Paired {
+    pub(super) fn new(region: PixelRect, leases: Vec<crate::scene::sources::Lease>, bytes: u64, window: WindowId, plan: display_mips::Plan, sources: Vec<(PlacedSource, Recorded)>, verified: std::sync::Weak<SignatureFrame>) -> Self {
+        Self { region, _leases: leases, bytes, window, plan, sources, verified }
+    }
+    pub(super) fn shares_source(&self, sources: &[(PlacedSource, Recorded)]) -> bool {
+        self.sources.iter().any(|((id, ..), _)| sources.iter().any(|((next, ..), _)| id == next))
+    }
+    fn matches(&mut self, frame: &Arc<SignatureFrame>, placed: &BTreeSet<PlacedSource>) -> bool {
+        if self.sources.is_empty() || !self.sources.iter().all(|(source, _)| placed.contains(source)) { return false; }
+        if self.verified.upgrade().is_some_and(|verified| Arc::ptr_eq(&verified, frame)) { return true; }
+        let ok = self.sources.iter().all(|(_, recorded)| recorded.matches(frame, recorded.input_level));
+        if ok { self.verified = Arc::downgrade(frame); }
+        ok
+    }
+}
 #[derive(Default)]
 pub(super) struct Cells {cells:Vec<Cell>,template:Option<Key>,input_level:u32,position:u64,frames:u64,unconfirmed:Vec<(submission::Submission,usize,Option<Shown>)>,unconfirmed_reductions:Vec<(submission::Submission,usize)>}
 impl Cells {
@@ -1778,6 +1805,10 @@ impl Cells {
     fn reached(plan:display_mips::Plan,area:PixelRect)->Vec<usize> {
         let area=area.intersect(plan.bounds);
         if area.is_empty() {Vec::new()}else {coordinates(area,plan.level).map(|coordinate|Self::index(plan,coordinate)).collect()}
+    }
+    pub(super) fn owes_native(&self,plan:display_mips::Plan,refining:bool,region:PixelRect)->bool {
+        plan.level==0 && !region.is_empty() && plan.bounds.intersect(region)==region
+            && coordinates(region,plan.level).all(|coordinate|self.cells[Self::index(plan,coordinate)].awaits_native(refining))
     }
     fn sync(&mut self,store:&mut Store,template:&Key,plan:display_mips::Plan,input_level:u32) {
         store.confirm();
@@ -1843,6 +1874,8 @@ pub(super) struct Write {
 }
 impl Write {
     pub(super) fn keyless(key:Key,region:PixelRect)->Self {Self {key,region,accuracy:Accuracy::Display,accepted:None,witness:None}}
+    pub(super) fn recorded(&self)->Option<&Recorded> {self.accepted.as_ref().map(|accepted|&accepted.recorded)}
+    pub(super) fn frame(&self)->Option<&Arc<SignatureFrame>> {self.accepted.as_ref().map(|accepted|&accepted.frame)}
 }
 impl RegionRecords {
     fn projection_ready(&self,r:&WgpuRasterizer,format:wgpu::TextureFormat)->bool {
@@ -2477,16 +2510,46 @@ impl Cache {
         self.transform.is_none() && self.plan.level>=0 && self.plan.bounds==PixelRect::full(self.plan.extent) && reader.plan.bounds==self.plan.bounds && self.plan.level<=reader.plan.level
             && self.cells().is_some_and(|(_,cells,_)|cells.cells.iter().any(Cell::live))
     }
-    pub(super) fn owes_native(&self,r:&WgpuRasterizer,view:layer_render::ViewState,region:PixelRect)->bool {
-        let refining=super::refinement::refines_at(r,view);
-        self.plan.level==0 && self.plan.bounds.intersect(region)==region
-            && self.cells().is_some_and(|(_,cells,_)|Cells::reached(self.plan,region).into_iter().all(|index|cells.cells[index].awaits_native(refining)))
+    pub(super) fn placed_sources(&self)->BTreeSet<PlacedSource> {
+        self.graph.root.as_deref().map_or_else(BTreeSet::new,graph::Expression::placed_sources)
+    }
+    pub(super) fn owes_native(&self,refining:bool,regions:impl IntoIterator<Item=PixelRect>)->Vec<bool> {
+        if self.plan.level!=0 {return Vec::new();}
+        let Some((_,cells,_))=self.cells() else {return Vec::new();};
+        regions.into_iter().map(|region|cells.owes_native(self.plan,refining,region)).collect()
+    }
+    pub(super) fn retain_paired(&mut self,refining:bool,finer:Option<&Cache>) {
+        if self.paired.is_empty() {return;}
+        let Some(finer)=finer.filter(|finer|finer.plan.level==0) else {self.paired.clear();return;};
+        let Some((store,cells,template))=finer.cells() else {self.paired.clear();return;};
+        let expected=store.expected();
+        let placed=template.expression.placed_sources();
+        self.paired.retain_mut(|pair| {
+            pair.window==finer.window && pair.plan==finer.plan
+                && cells.owes_native(finer.plan,refining,pair.region)
+                && expected.is_some_and(|frame|pair.matches(frame,&placed))
+        });
+    }
+    pub(crate) fn reconcile_overview_pairs(&mut self,refining:bool) {
+        let Some(mut overview)=self.overview.take() else {return;};
+        overview.retain_paired(refining,Some(self));
+        self.overview=Some(overview);
     }
     pub(super) fn pairing(&self)->Pairing {
-        let held=self.paired.iter().map(|(region,..)|*region).collect();
+        let held=self.paired.iter().map(|pair|pair.region).collect();
         let live=self.cells().map_or_else(Vec::new,|(_,cells,_)|cells.cells.iter().zip(coordinates(self.plan.bounds,self.plan.level)).filter(|(cell,_)|cell.live())
             .map(|(cell,coordinate)|(bounds(coordinate,self.plan.level,self.plan.extent),cell.wait.clone())).collect());
         Pairing {held,live}
+    }
+    #[cfg(test)]
+    pub(crate) fn overview_paired_count(&self)->usize {
+        self.overview.as_deref().map_or(0,|overview|overview.paired.len())
+    }
+    #[cfg(test)]
+    pub(super) fn overview_paired_records(&self)->Vec<(PixelRect,Vec<PairedRecord>)> {
+        self.overview.as_deref().map_or_else(Vec::new,|overview|overview.paired.iter().map(|pair| {
+            (pair.region,pair.sources.iter().map(|(source,recorded)|(*source,recorded.region,recorded.version.identity())).collect())
+        }).collect())
     }
     pub(super) fn take_window_changes(&mut self,source:&WindowSource,since:Option<u64>)->(u64,PixelRect) {
         self.pixels.take_changes(source,since)

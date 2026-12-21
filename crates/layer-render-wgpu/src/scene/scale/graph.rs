@@ -216,6 +216,12 @@ impl Expression {
         }
         reads
     }
+    pub(super) fn placed_sources(&self) -> BTreeSet<(SourceTarget, SourceFrame, [u32; 2])> {
+        self.descendants().filter_map(|node| match node {
+            Self::Source { id, frame, extent, .. } => Some((*id, *frame, *extent)),
+            _ => None,
+        }).collect()
+    }
     pub(super) fn moves_other_than(node: &Node, live: &[Moving]) -> bool {
         node.descendants().any(|node| matches!(node, Self::Vector { moving: Some(moving), .. } if !live.contains(moving)))
     }

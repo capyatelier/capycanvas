@@ -1516,27 +1516,90 @@ fn pencil_cells(r:&WgpuRasterizer,[x,y]:[f32;2],radius:f32)->usize {
     [x,x+8.].into_iter().flat_map(|x|pages::coordinates(crate::pixel_rect::pixel_rect(pencil(x,y,radius,&style).bounds(),plan.extent).intersect(plan.bounds),plan.level))
         .collect::<BTreeSet<_>>().len()
 }
-fn a_cell_blocked_on_a_decode_mid_contact_keeps_its_ink_while_its_neighbour_writes(lift:bool) {
-    let extent=[2048,512];
-    let mut doc=Document::new(PortableId::random(),extent[0],extent[1],layer_core::DocumentNames {paint:"Current ink".into(),paper:"Paper".into()});
-    let below=paint_occurrence(&mut doc,"Below",Some(rgba8_source(extent,|x,y|[(x/5) as u8,(y/3) as u8,140,255])));
-    let working=doc.scene().position(doc.working.occurrence.unwrap()).unwrap();
-    insert_occurrence(&mut doc,below,working+1);
-    let mut program=(*crate::tests::fixture("exposure").program()).clone();
-    program.resolution=layer_core::EffectResolution::Display;
-    let mut effect=layer_core::EffectInstance::new(Arc::new(program));
-    effect.set("exposure",layer_core::EffectValue::Number(0.6)).unwrap();
-    let filter=effect_occurrence(&mut doc,effect,"Filter");
-    let mask=coverage_mask(&mut doc,filter,[0,0],Some(layer_core::Selection::polygon(vec![
-        layer_core::Point {x:270.,y:20.},layer_core::Point {x:500.,y:20.},layer_core::Point {x:500.,y:240.},layer_core::Point {x:270.,y:240.},
+struct MaskedExposureFixture {
+    doc: Document,
+    below: OccurrenceHandle,
+    ink: SourceTarget,
+    blocked: [u32; 2],
+    masked: Arc<layer_core::raster::TileBlob>,
+    photo: Arc<SourceImage>,
+}
+
+fn masked_exposure_fixture() -> MaskedExposureFixture {
+    let extent = [2048, 512];
+    let mut doc = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+    let below = paint_occurrence(&mut doc, "Below", Some(rgba8_source(extent, |x, y| [(x / 5) as u8, (y / 3) as u8, 140, 255])));
+    let working = doc.scene().position(doc.working.occurrence.unwrap()).unwrap();
+    insert_occurrence(&mut doc, below, working + 1);
+    let mut program = (*crate::tests::fixture("exposure").program()).clone();
+    program.resolution = layer_core::EffectResolution::Display;
+    let mut effect = layer_core::EffectInstance::new(Arc::new(program));
+    effect.set("exposure", layer_core::EffectValue::Number(0.6)).unwrap();
+    let filter = effect_occurrence(&mut doc, effect, "Filter");
+    let mask = coverage_mask(&mut doc, filter, [0, 0], Some(layer_core::Selection::polygon(vec![
+        layer_core::Point { x: 270., y: 20. }, layer_core::Point { x: 500., y: 20. },
+        layer_core::Point { x: 500., y: 240. }, layer_core::Point { x: 270., y: 240. },
     ]).unwrap()));
-    insert_occurrence(&mut doc,filter,0);
-    let ink=doc.active_target().unwrap();
-    let blocked=[1,0];
-    let masked=doc.artwork.coverage.get(mask).unwrap().raster.wait_data().unwrap().tiles.iter()
-        .find(|(key,_)|key.coordinate==blocked).map(|(_,tile)|tile.wait_backing().unwrap()).expect("the mask stores a tile under the blocked cell");
-    let photo=doc.scene().paint_base(doc.scene().source_target(below).unwrap()).unwrap().image.storage().clone();
-    let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=crate::test_support::view([640,512]);
+    insert_occurrence(&mut doc, filter, 0);
+    let ink = doc.active_target().unwrap();
+    let blocked = [1, 0];
+    let masked = doc.artwork.coverage.get(mask).unwrap().raster.wait_data().unwrap().tiles.iter()
+        .find(|(key, _)| key.coordinate == blocked).map(|(_, tile)| tile.wait_backing().unwrap())
+        .expect("the mask stores a tile under the blocked cell");
+    let photo = doc.scene().paint_base(doc.scene().source_target(below).unwrap()).unwrap().image.storage().clone();
+    MaskedExposureFixture { doc, below, ink, blocked, masked, photo }
+}
+
+fn masked_exposure_frame(doc: &Document) -> FramePacket<'_> {
+    let mut frame = packet(doc.scene(), [2048, 512]);
+    frame.composite_all = false;
+    frame.view = crate::test_support::view([640, 512]);
+    frame
+}
+
+fn texel_pair(r: &WgpuRasterizer, x: u32) -> [[f32; 4]; 2] {
+    let display = r.scale_display.as_ref().unwrap();
+    [display, display.overview.as_deref().expect("the partial view keeps an overview")].map(|cache| {
+        let image = cache.pixels.root().unwrap();
+        super::window_pixels(r, image, display_mips::Plan { bounds: PixelRect::new(x, 128, x + 2, 130), ..image.plan })[0]
+    })
+}
+
+fn evict_unused_sources(r: &mut WgpuRasterizer, only: Option<&Arc<layer_core::raster::TileBlob>>) {
+    let samples = r.device.source_samples.clone();
+    let limit = samples.stats().limit_bytes;
+    samples.set_limit(0);
+    samples.trim_unused(usize::MAX);
+    samples.set_limit(limit);
+    match only {
+        Some(blob) => r.source_tiles.borrow().release_ready_raster(blob),
+        None => r.source_tiles.borrow().release_ready(),
+    }
+    r.source_tiles.borrow_mut().retire_evicted();
+}
+
+fn assert_raster_cold(r: &WgpuRasterizer, blob: &Arc<layer_core::raster::TileBlob>) {
+    let spaces = [
+        layer_core::color::RgbSpace::Srgb,
+        layer_core::color::RgbSpace::DisplayP3,
+        layer_core::color::RgbSpace::AdobeRgb,
+        layer_core::color::RgbSpace::ProPhoto,
+    ];
+    assert!(!r.source_tiles.borrow().has_raster_slot(blob), "evicted tile must have no GPU slot");
+    for from in spaces {
+        for to in spaces {
+            assert!(r.source_tiles.borrow().prepared_raster_any_view(blob, from, to).is_none(),
+                "evicted tile must have no prepared view for {from:?}->{to:?}");
+        }
+    }
+    assert!(r.device.source_samples.cached(blob).unwrap().is_none(), "evicted tile must have no cached CPU samples");
+    assert!(!r.source_results.iter().any(|(_, work, _)| matches!(work, crate::object_image_mips::PreparedImageWork::Raster(tile) if Arc::ptr_eq(&tile.blob, blob))),
+        "evicted tile must have no held decode result");
+}
+
+fn a_cell_blocked_on_a_decode_mid_contact_keeps_its_ink_while_its_neighbour_writes(lift:bool) {
+    let MaskedExposureFixture { doc, ink, blocked, masked, photo, .. } = masked_exposure_fixture();
+    let frame = masked_exposure_frame(&doc);
     let idle=FramePacket {dabs:&[],dab_batches:&[],..frame};
     let style=crate::layer_tests::preset_style(DefaultBrushPreset::Pencil);
     let xs=[380.,400.,420.,496.,500.,504.,508.];
@@ -1544,13 +1607,7 @@ fn a_cell_blocked_on_a_decode_mid_contact_keeps_its_ink_while_its_neighbour_writ
         predicted_frame(r,frame,ink,&style,1,&[pencil(xs[step],128.,12.,&style),pencil(xs[step]+12.,128.,12.,&style)],step==0,0.01*(step+1) as f32);
         crate::test_support::complete(r);
     };
-    let texels=|r:&WgpuRasterizer| {
-        let display=r.scale_display.as_ref().unwrap();
-        [display,display.overview.as_deref().expect("the partial view keeps an overview")].map(|cache| {
-            let image=cache.pixels.root().unwrap();
-            super::window_pixels(r,image,display_mips::Plan {bounds:PixelRect::new(500,128,502,130),..image.plan})[0]
-        })
-    };
+    let texels=|r:&WgpuRasterizer| texel_pair(r, 500);
     let serve=|r:&mut WgpuRasterizer| {
         let mut frames=0;
         while r.frame_demand()==layer_render::FrameDemand::Work && frames<8 {crate::test_support::submit_ready(r,idle).unwrap();crate::test_support::complete(r);frames+=1;}
@@ -1573,17 +1630,21 @@ fn a_cell_blocked_on_a_decode_mid_contact_keeps_its_ink_while_its_neighbour_writ
     for step in 0..3 {draw(&mut r,step);}
     let contact=r.scale_display.as_ref().unwrap().contact_id();
     assert!(contact.is_some() && written(&r),"the stroke shows its ink in cell {blocked:?} in contact");
-    let stored=SourceImage {tiles:std::collections::BTreeMap::from([(blocked,masked)]),..(*photo).clone()};
+    let stored=SourceImage {tiles:std::collections::BTreeMap::from([(blocked,masked.clone())]),..(*photo).clone()};
     let store=crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&stored]),false);
-    {
-        let samples=r.device.source_samples.clone();let limit=samples.stats().limit_bytes;
-        samples.set_limit(0);samples.trim_unused(usize::MAX);samples.set_limit(limit);
-        r.source_tiles.borrow().release_ready();r.source_tiles.borrow_mut().retire_evicted();
-    }
+    assert!(r.source_tiles.borrow().prepared_view(&photo, [2, 0]).is_some(), "Below [2,0] is resident before blanket release");
+    evict_unused_sources(&mut r, None);
+    assert!(r.source_tiles.borrow().prepared_view(&photo, [2, 0]).is_none(), "blanket release also evicts unleased Below [2,0]");
+    assert_raster_cold(&r, &masked);
     let pending=|store:&crate::test_support::GatedStore|store.gate.reads.load(std::sync::atomic::Ordering::Acquire)>0;
     let mut held=0;
     for step in 3..xs.len() {
         draw(&mut r,step);
+        if step==3 {
+            assert!(r.source_tiles.borrow().has_raster_slot(&masked),"step 3 requests the cold mask tile under cell {blocked:?}");
+            store.gate.entered();
+            assert!(pending(&store),"step 3 enters storage I/O for the cold mask tile under cell {blocked:?}");
+        }
         held+=usize::from(pending(&store));
         assert_eq!(r.scale_display.as_ref().unwrap().contact_id(),contact,"the stroke stays in its contact");
         assert!(written(&r),"cell {blocked:?} keeps the ink it showed while its decode is pending and its neighbour writes");
@@ -1626,6 +1687,377 @@ fn a_cell_blocked_on_a_decode_mid_contact_keeps_its_ink_across_the_frames_its_ne
 #[test]
 fn a_cell_blocked_on_a_decode_when_its_contact_ends_keeps_its_ink() {
     a_cell_blocked_on_a_decode_mid_contact_keeps_its_ink_while_its_neighbour_writes(true);
+}
+
+#[test]
+fn a_warm_contact_crossing_a_masked_cell_needs_no_storage_io() {
+    let MaskedExposureFixture { doc, ink, blocked, masked, photo, .. } = masked_exposure_fixture();
+    let frame = masked_exposure_frame(&doc);
+    let style = crate::layer_tests::preset_style(DefaultBrushPreset::Pencil);
+    let xs = [380., 400., 420., 496., 500., 504., 508.];
+    let draw = |r: &mut WgpuRasterizer, step: usize| {
+        predicted_frame(r, frame, ink, &style, 1, &[pencil(xs[step], 128., 12., &style), pencil(xs[step] + 12., 128., 12., &style)], step == 0, 0.01 * (step + 1) as f32);
+        crate::test_support::complete(r);
+    };
+    let mut fresh = renderer(&doc);
+    crate::test_support::submit_settled(&mut fresh, frame);
+    for step in 0..xs.len() { draw(&mut fresh, step); }
+    pencil_lift(&mut fresh, frame, ink, 1, [512., 128.], 12.);
+    crate::test_support::submit_settled(&mut fresh, frame);
+    let expected = texel_pair(&fresh, 500);
+
+    let mut r = renderer(&doc);
+    crate::test_support::submit_settled(&mut r, frame);
+    for step in 0..3 { draw(&mut r, step); }
+    let stored = SourceImage { tiles: std::collections::BTreeMap::from([(blocked, masked.clone())]), ..(*photo).clone() };
+    let store = crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&stored]), false);
+    for step in 3..xs.len() { draw(&mut r, step); }
+    pencil_lift(&mut r, frame, ink, 1, [512., 128.], 12.);
+    crate::test_support::submit_settled(&mut r, frame);
+    assert_eq!(store.gate.reads.load(std::sync::atomic::Ordering::Acquire), 0, "a warm contact without eviction needs no storage I/O");
+    assert!(max_error(&texel_pair(&r, 500), &expected) < 1e-4, "warm contact matches the ungated twin");
+}
+
+fn publish_inexact(r: &mut WgpuRasterizer, frame: FramePacket<'_>) {
+    r.background_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.background_refinement = true;
+    crate::test_support::submit_published(r, frame);
+    let idle = FramePacket { composite_all: false, ..frame };
+    let mut done = false;
+    for _ in 0..64 {
+        crate::test_support::complete(r);
+        done = r.scale_display.as_ref().unwrap().overview.as_deref().is_none_or(|overview| !overview.approximating() && overview.cohort.is_empty());
+        if done { break; }
+        crate::test_support::settle_decodes(r);
+        crate::test_support::submit_ready(r, idle).unwrap();
+    }
+    crate::test_support::complete(r);
+    assert!(done, "inexact overview setup must reach a settled overview with an empty cohort");
+}
+
+#[test]
+fn a_settled_exact_cell_keeps_no_spare_overview_pair() {
+    let MaskedExposureFixture { doc, masked, .. } = masked_exposure_fixture();
+    let frame = masked_exposure_frame(&doc);
+    let mut settled = renderer(&doc);
+    crate::test_support::submit_settled(&mut settled, frame);
+    assert_eq!(settled.scale_display.as_ref().unwrap().overview_paired_count(), 0, "a settled Exact view keeps no spare overview pair");
+    evict_unused_sources(&mut settled, None);
+    assert_raster_cold(&settled, &masked);
+}
+
+#[test]
+fn replanning_a_view_releases_obsolete_overview_pairs() {
+    let MaskedExposureFixture { doc, masked, .. } = masked_exposure_fixture();
+    let frame = masked_exposure_frame(&doc);
+    let mut replanned = renderer(&doc);
+    publish_inexact(&mut replanned, frame);
+    assert!(replanned.scale_display.as_ref().unwrap().overview_paired_count() > 0, "an unsettled Display view retains its overview handoffs while Exact refinement is owed");
+    evict_unused_sources(&mut replanned, None);
+    assert!(replanned.source_tiles.borrow().has_raster_slot(&masked), "an unsettled Display view keeps its paired handoff under eviction pressure");
+    let mut panned = frame;
+    panned.view.document_to_surface = [1., 0., 0., 1., -1024., 0.];
+    crate::test_support::submit_ready(&mut replanned, panned).unwrap();
+    crate::test_support::complete(&replanned);
+    assert_eq!(replanned.scale_display.as_ref().unwrap().overview_paired_count(), 0, "replanning releases obsolete overview pairs");
+    evict_unused_sources(&mut replanned, None);
+    assert_raster_cold(&replanned, &masked);
+}
+
+#[test]
+fn replacing_a_source_releases_its_obsolete_overview_pair() {
+    let MaskedExposureFixture { mut doc, below, photo, .. } = masked_exposure_fixture();
+    let frame = masked_exposure_frame(&doc);
+    let mut replaced = renderer(&doc);
+    publish_inexact(&mut replaced, frame);
+    let below_target = doc.scene().source_target(below).unwrap();
+    let before = replaced.scale_display.as_ref().unwrap().overview_paired_records();
+    let old_below: Vec<_> = before.iter()
+        .flat_map(|(cell, sources)| sources.iter().filter(|((id, ..), _, _)| *id == below_target).map(move |entry| (*cell, *entry)))
+        .collect();
+    assert!(!old_below.is_empty(), "paired overview leases hold Below before source replacement");
+    assert!(replaced.source_tiles.borrow().prepared_view(&photo, [1, 0]).is_some(), "the original photo tile is resident before replacement");
+    let SourceTarget::Paint(below_paint) = below_target else { unreachable!() };
+    let new_photo = rgba8_source([2048, 512], |x, y| [255 - (x / 9) as u8, 200 - (y / 4) as u8, 60, 255]);
+    doc.artwork.paint.get_mut(below_paint).unwrap().base = Some(layer_core::authored::PaintBase::new(new_photo.clone().into()));
+    let updated = masked_exposure_frame(&doc);
+    crate::test_support::submit_ready(&mut replaced, updated).unwrap();
+    crate::test_support::complete(&replaced);
+    let after = replaced.scale_display.as_ref().unwrap().overview_paired_records();
+    for (cell, old_entry) in &old_below {
+        assert!(!after.iter().any(|(region, sources)| region == cell && sources.contains(old_entry)),
+            "replacing Below must drop obsolete pair {old_entry:?} at cell {cell:?}");
+    }
+    publish_inexact(&mut replaced, updated);
+    assert!(replaced.source_tiles.borrow().prepared_view(&new_photo, [1, 0]).is_some(),
+        "the replacement source takes over residency at that coordinate");
+    evict_unused_sources(&mut replaced, None);
+    assert!(replaced.source_tiles.borrow().prepared_view(&photo, [1, 0]).is_none(),
+        "replacing a source releases its obsolete overview pair lease so the new source does not inherit it");
+    replaced.background_ready.store(true, std::sync::atomic::Ordering::Release);
+    replaced.background_refinement = false;
+    crate::test_support::submit_settled(&mut replaced, masked_exposure_frame(&doc));
+    assert_eq!(replaced.scale_display.as_ref().unwrap().overview_paired_count(), 0, "settling after source replacement leaves no spare overview pair");
+}
+
+#[test]
+fn translating_a_paired_source_releases_its_obsolete_overview_pair() {
+    let extent = [2048, 512];
+    let mut doc = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+    let photo = rgba8_source([2048, 256], |x, y| [(x / 5) as u8, (y / 3) as u8, 140, 255]);
+    let below = paint_occurrence(&mut doc, "Below", Some(photo.clone()));
+    let static_photo = rgba8_source([2048, 256], |x, y| [40, (x / 7) as u8, (y / 2) as u8, 255]);
+    let steady = paint_occurrence(&mut doc, "Steady", Some(static_photo.clone()));
+    let SourceTarget::Paint(below_paint) = doc.scene().source_target(below).unwrap() else { unreachable!() };
+    let SourceTarget::Paint(steady_paint) = doc.scene().source_target(steady).unwrap() else { unreachable!() };
+    doc.artwork.paint.get_mut(below_paint).unwrap().domain = [2048, 256];
+    doc.artwork.paint.get_mut(steady_paint).unwrap().domain = [2048, 256];
+    doc.artwork.occurrences.get_mut(steady).unwrap().offset = [0, 256];
+    let working = doc.scene().position(doc.working.occurrence.unwrap()).unwrap();
+    insert_occurrence(&mut doc, below, working + 1);
+    insert_occurrence(&mut doc, steady, working + 2);
+    let mut program = (*crate::tests::fixture("exposure").program()).clone();
+    program.resolution = layer_core::EffectResolution::Display;
+    let mut effect = layer_core::EffectInstance::new(Arc::new(program));
+    effect.set("exposure", layer_core::EffectValue::Number(0.6)).unwrap();
+    let filter = effect_occurrence(&mut doc, effect, "Filter");
+    insert_occurrence(&mut doc, filter, 0);
+
+    let below_target = doc.scene().source_target(below).unwrap();
+    let steady_target = doc.scene().source_target(steady).unwrap();
+    let mut r = renderer(&doc);
+    let frame = masked_exposure_frame(&doc);
+    publish_inexact(&mut r, frame);
+    let plan = r.scale_display.as_ref().unwrap().plan;
+    let before = r.scale_display.as_ref().unwrap().overview_paired_records();
+    let old_below: Vec<_> = before.iter()
+        .flat_map(|(cell, sources)| sources.iter().filter(|((id, ..), _, _)| *id == below_target).map(move |entry| (*cell, *entry)))
+        .collect();
+    let steady_cell = page_rect([1, 1]);
+    let old_steady: Vec<_> = before.iter()
+        .filter(|(cell, _)| *cell == steady_cell)
+        .flat_map(|(cell, sources)| sources.iter().filter(|((id, ..), _, _)| *id == steady_target).map(move |entry| (*cell, *entry)))
+        .collect();
+    assert!(old_below.iter().any(|(cell, _)| *cell == page_rect([1, 0])), "Below has a paired overview entry at [1,0] before translation");
+    assert!(old_below.iter().any(|(cell, _)| *cell == page_rect([3, 0])), "Below has a paired overview entry at [3,0] before translation");
+    assert!(!old_steady.is_empty(), "unaffected Steady source has a paired overview entry at [1,1]");
+    assert!(r.source_tiles.borrow().prepared_view(&photo, [3, 0]).is_some(), "Below local [3,0] is resident before translation");
+
+    doc.artwork.occurrences.get_mut(below).unwrap().offset = [256, 0];
+    let updated = masked_exposure_frame(&doc);
+    crate::test_support::submit_ready(&mut r, updated).unwrap();
+    crate::test_support::complete(&r);
+    assert_eq!(r.scale_display.as_ref().unwrap().plan, plan, "camera and plan stay unchanged");
+    let after = r.scale_display.as_ref().unwrap().overview_paired_records();
+    for (cell, old_entry) in &old_below {
+        assert!(!after.iter().any(|(region, sources)| region == cell && sources.contains(old_entry)),
+            "translating Below by +256 px must drop obsolete pair {old_entry:?} at cell {cell:?}");
+    }
+    assert!(!after.iter().any(|(region, sources)| *region == page_rect([0, 0]) && sources.iter().any(|((id, ..), _, _)| *id == below_target)),
+        "document cell [0,0] no longer reads Below after +256 px translation");
+    for (cell, steady_entry) in &old_steady {
+        assert!(after.iter().any(|(region, sources)| region == cell && sources.contains(steady_entry)),
+            "unaffected Steady pair at {cell:?} survives Below's translation: old={steady_entry:?}, after={after:?}");
+    }
+    evict_unused_sources(&mut r, None);
+    assert!(r.source_tiles.borrow().prepared_view(&photo, [3, 0]).is_none(),
+        "local Below [3,0] moved outside the main window and must not remain pinned by an obsolete pair");
+    assert!(r.source_tiles.borrow().prepared_view(&static_photo, [1, 0]).is_some(),
+        "unaffected Steady pair retains its resident native tile under eviction");
+}
+
+#[test]
+fn a_partial_overview_source_step_makes_progress_without_installing_an_unverified_pair() {
+    let extent = [2048, 512];
+    let mut doc = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+    let photo_a = rgba8_source(extent, |x, y| [(x / 5) as u8, (y / 3) as u8, 120, 255]);
+    let photo_b = rgba8_source(extent, |x, y| [180, (x / 7) as u8, (y / 4) as u8, 200]);
+    let layer_a = paint_occurrence(&mut doc, "LayerA", Some(photo_a.clone()));
+    let layer_b = paint_occurrence(&mut doc, "LayerB", Some(photo_b.clone()));
+    let working = doc.scene().position(doc.working.occurrence.unwrap()).unwrap();
+    insert_occurrence(&mut doc, layer_a, working + 1);
+    insert_occurrence(&mut doc, layer_b, working + 2);
+    let mut program = (*crate::tests::fixture("exposure").program()).clone();
+    program.resolution = layer_core::EffectResolution::Display;
+    let mut effect = layer_core::EffectInstance::new(Arc::new(program));
+    effect.set("exposure", layer_core::EffectValue::Number(0.6)).unwrap();
+    let filter = effect_occurrence(&mut doc, effect, "Filter");
+    insert_occurrence(&mut doc, filter, 0);
+
+    let target_a = doc.scene().source_target(layer_a).unwrap();
+    let target_b = doc.scene().source_target(layer_b).unwrap();
+    let gated_tile = photo_b.tiles.get(&[1, 0]).unwrap().clone();
+    let stored = SourceImage { tiles: std::collections::BTreeMap::from([([1, 0], gated_tile)]), ..(*photo_b).clone() };
+    let store = crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&stored]), false);
+
+    let mut r = renderer(&doc);
+    let mut frame = masked_exposure_frame(&doc);
+    frame.view = crate::test_support::view([384, 512]);
+    r.background_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.background_refinement = true;
+    let idle = FramePacket { composite_all: false, ..frame };
+    for step in 0..8 {
+        crate::test_support::submit_ready(&mut r, if step == 0 { frame } else { idle }).unwrap();
+        crate::test_support::complete(&r);
+        if store.gate.reads.load(std::sync::atomic::Ordering::Acquire) > 0 { break; }
+    }
+    store.gate.entered();
+
+    let (overview_plan, key_a) = {
+        let cache = r.scale_display.as_ref().unwrap();
+        let overview = cache.overview.as_deref().expect("partial view has an overview");
+        let level = overview.plan.level as u32;
+        let scene = r.scene.as_ref().unwrap();
+        let key_a = scene.scale_sources.entries[&target_a].key(&r, target_a, level, [1 >> level, 0]);
+        assert!(!cache.pages.lock().unwrap().has(&key_a, page_rect([1, 0]), pages::Accuracy::Display, level),
+            "LayerA [1,0] is not yet committed before the partial-step hit");
+        (overview.plan, key_a)
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let mut scene = r.scene.take().unwrap();
+        let mut cache = r.scale_display.take().unwrap();
+        let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
+        r.drain_image_decodes(&mut encoder).unwrap();
+        scene.begin_frame();
+        let mut budget = crate::test_support::work(false);
+        let request = SourceRequest { plan: overview_plan, required: page_rect([1, 0]).into(), covered: PixelRect::EMPTY };
+        let prepared = cache.overview.as_deref_mut().unwrap()
+            .prepare_source(&mut scene, &mut r, frame, &mut encoder, target_a, request, Class::Visible, crate::frame_demand::Allowance::Fresh, &mut budget)
+            .unwrap();
+        r.uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        crate::test_support::complete(&r);
+        let ready = cache.pages.lock().unwrap().has(&key_a, page_rect([1, 0]), pages::Accuracy::Display, overview_plan.level as u32);
+        r.scene = Some(scene);
+        r.scale_display = Some(cache);
+        if ready { break; }
+        assert!(std::time::Instant::now() < deadline, "LayerA [1,0] must become a Store hit while LayerB [1,0] is still gated: unpublished={} refusal={:?}", prepared.unpublished, prepared.refusal);
+        r.poll_pending(frame.view).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    store.gate.release();
+    publish_inexact(&mut r, idle);
+    let records = r.scale_display.as_ref().unwrap().overview_paired_records();
+    assert!(!records.iter().any(|(cell, _)| *cell == page_rect([1, 0])),
+        "partial step [1,0] must not install an unverified overview pair: {records:?}");
+    assert!(records.iter().any(|(cell, sources)| *cell == page_rect([0, 0])
+        && sources.iter().any(|((id, ..), _, _)| *id == target_a)
+        && sources.iter().any(|((id, ..), _, _)| *id == target_b)),
+        "complete overlapping step [0,0] installs a verified pair covering both sources");
+
+    let SourceTarget::Paint(paint_a) = target_a else { unreachable!() };
+    let new_photo_a = rgba8_source(extent, |x, y| [255 - (x / 7) as u8, 120, (y / 3) as u8, 255]);
+    doc.artwork.paint.get_mut(paint_a).unwrap().base = Some(layer_core::authored::PaintBase::new(new_photo_a.into()));
+    let mut updated = masked_exposure_frame(&doc);
+    updated.view = crate::test_support::view([384, 512]);
+    crate::test_support::submit_ready(&mut r, updated).unwrap();
+    crate::test_support::complete(&r);
+    evict_unused_sources(&mut r, None);
+    assert!(r.source_tiles.borrow().prepared_view(&photo_a, [1, 0]).is_none(),
+        "replacing LayerA leaves no unverified pair pinning photo_a [1,0]");
+}
+
+#[test]
+fn a_contact_interrupting_a_paired_view_keys_no_cells_and_drops_written_pairs() {
+    let MaskedExposureFixture { doc, ink, .. } = masked_exposure_fixture();
+    let frame = masked_exposure_frame(&doc);
+    let style = crate::layer_tests::preset_style(DefaultBrushPreset::Pencil);
+    let mut r = renderer(&doc);
+    r.navigator.set_visible(false);
+    publish_inexact(&mut r, frame);
+    let before = r.scale_display.as_ref().unwrap().overview_paired_records();
+    assert!(before.iter().any(|(cell, _)| *cell == page_rect([1, 0])), "target cell [1,0] starts paired");
+    assert!(before.iter().any(|(cell, _)| *cell == page_rect([3, 1])), "untouched cell [3,1] starts paired");
+    let mut contact = None;
+    let mut zero_key_frames = 0usize;
+    for (step, x) in [380., 392., 404., 416.].into_iter().enumerate() {
+        let before_frame = held_frame(&r);
+        let counts = crate::test_support::PassCounts::snapshot();
+        predicted_frame(&mut r, frame, ink, &style, 1, &[pencil(x, 128., 12., &style), pencil(x + 12., 128., 12., &style)], step == 0, 0.01 * (step + 1) as f32);
+        crate::test_support::complete(&r);
+        let delta = crate::test_support::PassCounts::snapshot().delta(counts);
+        let now_contact = r.scale_display.as_ref().unwrap().contact_id();
+        if step >= 2 {
+            assert!(contact.is_some() && now_contact == contact, "contact frame {step} stays in its contact");
+            assert!(Arc::ptr_eq(&before_frame, &held_frame(&r)), "contact frame {step} reuses the frozen signature frame");
+            assert_eq!([delta.unit_acceptances, delta.declarations, delta.store_gets, delta.expected_keys], [0; 4],
+                "contact frame {step} over a paired view accepts, declares, looks up and keys nothing: {delta:?}");
+            zero_key_frames += 1;
+        }
+        contact = now_contact;
+        let after = r.scale_display.as_ref().unwrap().overview_paired_records();
+        assert!(!after.iter().any(|(cell, _)| *cell == page_rect([1, 0])), "keyless contact write drops pair at [1,0]");
+        assert!(after.iter().any(|(cell, _)| *cell == page_rect([3, 1])), "untouched unsettled cell [3,1] stays paired");
+    }
+    assert!(zero_key_frames >= 2, "must exercise at least two zero-key contact frames while overview pairs remain active: {zero_key_frames}");
+}
+
+#[test]
+fn a_cell_blocked_on_a_decode_catches_up_while_the_pen_moves_on() {
+    let MaskedExposureFixture { doc, ink, blocked, masked, photo, .. } = masked_exposure_fixture();
+    let frame = masked_exposure_frame(&doc);
+    let style = crate::layer_tests::preset_style(DefaultBrushPreset::Pencil);
+    let xs = [380., 400., 420., 496., 500., 504., 508., 560., 580., 600., 620., 640., 660.];
+    let draw = |r: &mut WgpuRasterizer, step: usize| {
+        predicted_frame(r, frame, ink, &style, 1, &[pencil(xs[step], 128., 12., &style), pencil(xs[step] + 12., 128., 12., &style)], step == 0, 0.01 * (step + 1) as f32);
+        crate::test_support::complete(r);
+    };
+    let mut fresh = renderer(&doc);
+    crate::test_support::submit_settled(&mut fresh, frame);
+    fresh.set_preparation_wake(Arc::new(|| {}));
+    let mut twin = Vec::new();
+    for step in 0..xs.len() { draw(&mut fresh, step); twin.push((texel_pair(&fresh, 500), texel_pair(&fresh, 516))); }
+    pencil_lift(&mut fresh, frame, ink, 1, [672., 128.], 12.);
+    crate::test_support::submit_settled(&mut fresh, frame);
+
+    let mut r = renderer(&doc);
+    crate::test_support::submit_settled(&mut r, frame);
+    for step in 0..3 { draw(&mut r, step); }
+    let contact = r.scale_display.as_ref().unwrap().contact_id();
+    assert!(contact.is_some(), "the stroke must enter a live contact before the blocked step");
+    let old = texel_pair(&r, 500);
+    let old_seam = texel_pair(&r, 516);
+    let stored = SourceImage { tiles: std::collections::BTreeMap::from([(blocked, masked.clone())]), ..(*photo).clone() };
+    let store = crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&stored]), false);
+    evict_unused_sources(&mut r, Some(&masked));
+    assert!(r.source_tiles.borrow().prepared_view(&photo, [2, 0]).is_some(), "ready neighbour [2,0] keeps its resident Below tile");
+    assert_raster_cold(&r, &masked);
+    let reads = |store: &crate::test_support::GatedStore| store.gate.reads.load(std::sync::atomic::Ordering::Acquire);
+    let error = |a: [[f32; 4]; 2], b: [[f32; 4]; 2]| [max_error(&[a[0]], &[b[0]]), max_error(&[a[1]], &[b[1]])];
+    for (step, &(blocked_twin, seam_twin)) in twin.iter().enumerate().take(7).skip(3) {
+        draw(&mut r, step);
+        assert_eq!(r.scale_display.as_ref().unwrap().contact_id(), contact, "the stroke stays in its contact on blocked step {step}");
+        if step == 3 {
+            assert!(r.source_tiles.borrow().has_raster_slot(&masked), "step 3 requests the cold mask tile under cell {blocked:?}");
+            store.gate.entered();
+        }
+        let shown = texel_pair(&r, 500);
+        let seam = texel_pair(&r, 516);
+        assert!(error(shown, old).iter().all(|e| *e < 1e-4), "blocked step {step} keeps pre-block ink in cell {blocked:?}: {:?}", error(shown, old));
+        assert!(error(shown, blocked_twin).iter().all(|e| *e > 1e-3), "blocked step {step} withholds unready ink in cell {blocked:?}: {:?}", error(shown, blocked_twin));
+        assert!(error(seam_twin, old_seam).iter().all(|e| *e > 1e-3), "ready neighbour [2,0] changes on step {step} so unchanged pixels cannot pass: {:?}", error(seam_twin, old_seam));
+        assert!(error(seam, seam_twin).iter().all(|e| *e < 1e-4), "ready neighbour [2,0] shows its ink on step {step}: {:?}", error(seam, seam_twin));
+    }
+    let blocked_reads = reads(&store);
+    let (signal, woken) = std::sync::mpsc::channel();
+    r.set_preparation_wake(Arc::new(move || { let _ = signal.send(()); }));
+    store.gate.release();
+    assert!(blocked_reads > 0, "the mask decode under cell {blocked:?} is requested and held while the neighbour writes");
+    assert!(woken.recv_timeout(crate::test_support::WAIT_BOUND).is_ok(), "the released mask decode wakes the renderer");
+    let mut caught = None;
+    for (step, &(blocked_twin, _)) in twin.iter().enumerate().skip(7) {
+        draw(&mut r, step);
+        assert_eq!(r.scale_display.as_ref().unwrap().contact_id(), contact, "the moving pen stays in its contact on step {step}");
+        let errors = error(texel_pair(&r, 500), blocked_twin);
+        if caught.is_none() && errors.iter().all(|e| *e < 1e-4) { caught = Some(step - 7 + 1); }
+    }
+    pencil_lift(&mut r, frame, ink, 1, [672., 128.], 12.);
+    crate::test_support::submit_settled(&mut r, frame);
+    let lifted = max_error(&display_pixels(&r), &display_pixels(&fresh));
+    assert!(caught.is_some_and(|frames| frames <= 2), "cell {blocked:?} and its overview match the ungated twin within two moving frames after delivery: {caught:?}");
+    assert!(lifted < 1e-4, "the lifted result matches the twin: {lifted}");
 }
 
 struct Switched {counts:crate::test_support::PassCounts,decodes:u64,reach:usize,contact:bool,shown:bool}
