@@ -1,4 +1,5 @@
 use crate::formats::{app_media_type, clipboard_format};
+use crate::media_preferences::{ApplyPreference, MEDIA_PREFERENCES};
 use ctk_runtime::services::{
     AppData, ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest,
     Pending, PlatformServices, ServiceError, SystemSettings, SystemSettingsSource,
@@ -15,21 +16,23 @@ pub struct WebServices {
 
 impl WebServices {
     pub fn new(languages: Vec<String>) -> Self {
-        let color_scheme = web_sys::window().and_then(|window| window.match_media("(prefers-color-scheme: dark)").ok().flatten());
-        let initial = SystemSettings { dark: color_scheme.as_ref().map(|query| query.matches()), languages, ..SystemSettings::default() };
+        let window = web_sys::window();
+        let queries: Vec<_> = MEDIA_PREFERENCES.into_iter()
+            .filter_map(|(media, apply)| Some((window.as_ref()?.match_media(media).ok()??, apply)))
+            .collect();
+        let mut initial = SystemSettings { languages, ..SystemSettings::default() };
+        for (query, apply) in &queries { apply(&mut initial, query.matches()); }
         let settings = Arc::new(SystemSettingsSource::new(initial));
-        if let Some(query) = color_scheme {
-            follow_color_scheme(&query, &settings);
-        }
+        for (query, apply) in queries { follow_media_preference(query, apply, &settings); }
         Self { settings, app_types: Mutex::default() }
     }
 }
 
-fn follow_color_scheme(query: &web_sys::MediaQueryList, settings: &Arc<SystemSettingsSource>) {
+fn follow_media_preference(query: web_sys::MediaQueryList, apply: ApplyPreference, settings: &Arc<SystemSettingsSource>) {
     let (watched, source) = (query.clone(), settings.clone());
     let changed = Closure::<dyn FnMut()>::new(move || {
         let mut next = SystemSettings::clone(&source.current());
-        next.dark = Some(watched.matches());
+        apply(&mut next, watched.matches());
         source.publish(next);
     });
     query.set_onchange(Some(changed.as_ref().unchecked_ref()));
