@@ -1,8 +1,6 @@
 use super::*;
 use crate::interaction::NavigationContact;
 
-const SLIDER_TRAVEL: f64 = 800.;
-
 #[derive(Clone, Copy)]
 pub(crate) struct BrushSizeDrag {
     setting: &'static str,
@@ -37,9 +35,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             ContactPhase::Cancel => drag.before,
             ContactPhase::Down | ContactPhase::Move | ContactPhase::Up => {
                 let Some(field) = self.brush_size_setting().filter(|field| field.id == drag.setting) else { return Ok(UiChange::default()) };
-                let [x, y] = [0, 1].map(|axis| f64::from((position[axis] - contact.origin[axis]) / self.surface_scale()));
-                (if contact.mode == NavigationMode::BrushSizeFromSmallest { field.numeric.on_slider(x.hypot(y)) }
-                    else { field.numeric.moved_along_slider(f64::from(drag.before), x / SLIDER_TRAVEL) }) as f32
+                let [x, y] = [0, 1].map(|axis| f64::from(position[axis] - contact.origin[axis]));
+                let rate = self.state.settings.keymap_preset()
+                    .map_or(crate::keymaps::KEYMAP_PRESETS[0].brush_size_drag_rate, |p| p.preset.brush_size_drag_rate);
+                let zoom = f64::from(self.state.camera.zoom);
+                let (start, travel) = if contact.mode == NavigationMode::BrushSizeFromSmallest {
+                    (0., x.hypot(y))
+                } else {
+                    (f64::from(drag.before), x)
+                };
+                if contact.mode == NavigationMode::BrushSize && travel == 0. {
+                    drag.before
+                } else {
+                    field.numeric.on_slider(start + rate * travel / zoom) as f32
+                }
             }
         };
         self.dispatch(UiAction::ToolSettingContact { id: drag.setting.into(), phase, value: Some(value), gesture_id: drag.gesture_id })

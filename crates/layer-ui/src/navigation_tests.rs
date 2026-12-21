@@ -198,13 +198,45 @@ mod navigation_controls {
             assert_eq!(s.engine.checkpoint(), checkpoint);
             assert_eq!(s.renderer_mut().dabs, 0);
             assert!(s.interaction.navigation.is_none() && s.interaction.restores.is_empty());
+
+            for (before, zoom, dx, expected) in [
+                (10., 1., 200., 410.),
+                (50., 1., 100., 250.),
+                (50., 1., 400., 850.),
+                (50., 0.5, 200., 850.),
+                (50., 2., 200., 250.),
+                (200., 1., -50., 100.),
+                (50., 1., -500., 0.5),
+                (5000., 1., 5000., 10_000.),
+            ] {
+                s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: before }).unwrap();
+                s.state.camera.zoom = zoom;
+                modifier_keys(&mut s, held, true);
+                pointer(&mut s, ContactPhase::Down, at);
+                pointer(&mut s, ContactPhase::Up, [at[0] + dx, at[1]]);
+                modifier_keys(&mut s, held, false);
+                assert_eq!(brush_size(&s, "size"), expected, "{platform:?} before={before} zoom={zoom} dx={dx}");
+            }
+
+            let mut settings = s.state.settings.clone();
+            crate::keymaps::select(&mut settings, "krita").unwrap();
+            s.apply_settings(settings).unwrap();
+            for (zoom, expected) in [(1., 150.), (2., 100.)] {
+                s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 50. }).unwrap();
+                s.state.camera.zoom = zoom;
+                modifier_keys(&mut s, held, true);
+                pointer(&mut s, ContactPhase::Down, at);
+                pointer(&mut s, ContactPhase::Up, [at[0] + 100., at[1]]);
+                modifier_keys(&mut s, held, false);
+                assert_eq!(brush_size(&s, "size"), expected, "{platform:?} krita zoom={zoom}");
+            }
         }
     }
 
     fn brush_size(s: &UiSession<Recorder>, id: &str) -> f32 { crate::tool_settings::shown(&s.state.tool_settings, id).unwrap().value }
 
     #[test]
-    fn a_size_drag_chosen_to_start_from_the_smallest_ignores_the_current_size_direction_and_zoom() {
+    fn a_size_drag_chosen_to_start_from_the_smallest_scales_with_distance_and_zoom() {
         for platform in Platform::ALL {
             let mut s = session(platform);
             let held = Modifiers { command: true, alt: true, shift: false };
@@ -216,7 +248,7 @@ mod navigation_controls {
             assert_eq!(row.action, "Brush size (start from smallest)");
             s.dispatch(UiAction::CloseSettings).unwrap();
             let at = [400., 500.];
-            for (before, zoom) in [(50., 1.), (900., 0.25)] {
+            for (before, zoom, expected_100, expected_50) in [(50., 1., 200., 100.), (900., 0.5, 400., 200.)] {
                 s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: before }).unwrap();
                 s.state.camera.zoom = zoom;
                 modifier_keys(&mut s, held, true);
@@ -224,14 +256,14 @@ mod navigation_controls {
                 assert_eq!(brush_size(&s, "size"), 0.5, "{platform:?}: the drag starts from the smallest size");
                 for to in [[500., 500.], [300., 500.], [400., 600.], [460., 420.]] {
                     pointer(&mut s, ContactPhase::Move, to);
-                    assert_eq!(brush_size(&s, "size"), 100. / s.surface_scale(), "{platform:?} {before} {zoom} {to:?}");
+                    assert_eq!(brush_size(&s, "size"), expected_100, "{platform:?} {before} {zoom} {to:?}");
                 }
                 pointer(&mut s, ContactPhase::Cancel, at);
                 assert_eq!(brush_size(&s, "size"), before, "{platform:?}: a cancelled drag restores the size");
                 pointer(&mut s, ContactPhase::Down, at);
                 pointer(&mut s, ContactPhase::Up, [430., 540.]);
                 modifier_keys(&mut s, held, false);
-                assert_eq!(brush_size(&s, "size"), 50. / s.surface_scale());
+                assert_eq!(brush_size(&s, "size"), expected_50, "{platform:?} {before} {zoom}");
             }
         }
     }

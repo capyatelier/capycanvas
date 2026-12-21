@@ -195,8 +195,11 @@ pans, Ctrl+Space zooms, Alt+Space or Ctrl+Alt+Space zooms out, and Shift+Space
 rotates ([canvas navigation](shared-ui.md#drawing-and-navigation)). With a tool that has a
 brush size, dragging with Ctrl+Alt held resizes the brush from its current size:
 right makes it larger, left smaller, and the outline stays where the drag began.
-Brush size (start from smallest) sets the size to the distance dragged instead,
-in any direction and at any zoom. Escape puts the size back. Any key or button
+The outline edge follows the pointer, changing the brush diameter by twice the
+horizontal drag divided by the zoom (one times the drag divided by the zoom in
+Krita Style). Brush size (start from smallest) starts from the smallest size and
+uses the straight drag distance in any direction at the same zoom-scaled rate.
+Escape puts the size back. Any key or button
 can be a modifier key, alone or with Shift, Ctrl or Alt, including the right mouse
 button, letters, F13–F24, gamepad and tablet pad buttons. By default the right mouse
 button pans (and samples color in Clip Studio Paint Style); the middle button always

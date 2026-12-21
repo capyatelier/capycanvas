@@ -16,6 +16,7 @@ pub struct KeymapPreset {
     pub source: &'static str,
     pub links: &'static [&'static str],
     pub wheel_zoom: bool,
+    pub brush_size_drag_rate: f64,
     keys: &'static [(&'static str, &'static [&'static str])],
     pub gestures: &'static [(&'static str, &'static str)],
     pub differences: &'static [(&'static str, &'static str)],
@@ -72,6 +73,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
         source: "Capy Canvas defaults",
         links: &[],
         wheel_zoom: false,
+        brush_size_drag_rate: 2.,
         keys: &[],
         gestures: &[],
         differences: &[],
@@ -84,6 +86,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
         source: "Adobe Photoshop default keyboard shortcuts, US layout, modern undo; checked 2026-09-25",
         links: &["https://helpx.adobe.com/content/dam/help/en/photoshop/using/default-keyboard-shortcuts/photoshop-keyboard-shortcuts.pdf"],
         wheel_zoom: false,
+        brush_size_drag_rate: 2.,
         keys: &[
             ("canvas.brush_size", &["primary+alt", "alt+mouse_right"]),
             ("command.ZoomIn", &["primary+=", "primary+shift++", "primary++"]),
@@ -152,6 +155,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             "https://docs.krita.org/en/user_manual/introduction_from_other_software/introduction_from_photoshop.html",
         ],
         wheel_zoom: true,
+        brush_size_drag_rate: 1.,
         keys: &[
             ("canvas.brush_size", &["primary+alt", "shift"]),
             ("command.PasteAsNewImage", &["primary+shift+n"]),
@@ -201,6 +205,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             "https://help.clip-studio.com/en-us/manual_en/780_shortcuts/Optional_Shortcuts.htm",
         ],
         wheel_zoom: true,
+        brush_size_drag_rate: 2.,
         keys: &[
             ("hold.eyedropper", &["alt", "mouse_right"]),
             ("hold.move", &["control"]),
@@ -237,6 +242,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             "https://help.procreate.com/procreate/handbook/interface-gestures/gestures",
         ],
         wheel_zoom: false,
+        brush_size_drag_rate: 2.,
         keys: &[
             ("command.Lasso", &["s"]),
             ("tools.retouch", &[]),
@@ -262,6 +268,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             "https://gitlab.gnome.org/GNOME/gimp/-/tree/GIMP_3_2_6/app/tools",
         ],
         wheel_zoom: false,
+        brush_size_drag_rate: 2.,
         keys: &[
             ("command.Redo", &["primary+y"]),
             ("command.SearchCommands", &["/"]),
@@ -339,6 +346,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             "https://www.affinity.studio/help/workspace-feature-finder/",
         ],
         wheel_zoom: false,
+        brush_size_drag_rate: 2.,
         keys: &[
             ("command.Redo", &["primary+shift+z"]),
             ("command.SearchCommands", &["primary+alt+shift+f"]),
