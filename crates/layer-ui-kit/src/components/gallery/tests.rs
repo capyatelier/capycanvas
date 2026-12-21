@@ -1609,7 +1609,7 @@ fn paint_view_header(theme: &CapyTheme, chrome: WindowChromeState, viewport: [f3
         want_inventory: false, system_status: Default::default(), window_control_order: WindowControlOrder::RIGHT };
     let geometry = model().resolve(viewport[0], chrome, &theme.metrics, None, frame.window_control_order);
     let build = |hover: Option<LocalHit>| {
-        let content = mounted::HeaderContent { geometry: &geometry, model: model(), drag: None, edit_drag: None, canvas_info: true, tools: &[],
+        let content = mounted::HeaderContent { geometry: &geometry, model: model(), drag: None, edit_drag: None, canvas_info: true, tools: &[], header_offers: None,
             color_pair: None, active_workspace: None, workspace_fallback: layer_ui::MessageId::WORKSPACE_WORKSPACES, workspace_ready: true,
             settings_open: false, zen_mode: false, zen_icon: "capy-looking-up", drawer: None, zen_hidden: false, open_menu: None };
         let mut content = Some(content);

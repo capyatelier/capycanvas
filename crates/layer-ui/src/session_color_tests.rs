@@ -944,7 +944,8 @@ fn shared_gradient_shapes_are_independent_of_workspace_tool_groups(){
             }).unwrap();
             assert_eq!(shapes.len(),3,"{platform:?} {preset:?}");
             for (item,shape) in shapes.into_iter().zip(layer_core::GradientShape::ALL) {
-                app.dispatch(UiAction::ToolbarEdit {context:app.state.toolbar_context(),action:Box::new(item.action)}).unwrap();
+                let wrapped = app.test_wrap_control(ControlSurface::ToolPanel, item.action).unwrap();
+                app.dispatch(wrapped).unwrap();
                 assert_eq!(app.state.layer_tools.tool,LayerCanvasTool::Gradient {shape});
                 let crate::ToolOption::Choice {items,..}=&app.state.tool_extra[0] else {panic!("shape first")};
                 assert_eq!(items.iter().filter(|item|item.selected).count(),1);
@@ -1043,19 +1044,18 @@ fn shared_gradient_toolbar_admits_only_its_published_tool_destination(){
     use crate::{GradientDestination as D,GradientEdit as G};
     let mut app=p28_gradient_session(false);
     let effect=p28_destination(&app,false);
-    let stale_context=app.state.toolbar_context();
+    let stale_controls = app.test_controls();
     invoke(&mut app,CommandId::Gradient);
-    let context=app.state.toolbar_context();let target=p28_destination(&app,true);
-    let original=p28_definition(&app);let checkpoint=app.engine.checkpoint();
-    let dispatch=|app:&mut UiSession<Recorder>,context,target,mode|app.dispatch(UiAction::ToolbarEdit{context,action:Box::new(UiAction::Effect{action:EffectAction::Gradient{target,edit:G::Interpolation{value:mode}}})});
-    assert!(dispatch(&mut app,stale_context,target.clone(),layer_core::ColorMixSpace::Classic).is_err());
-    assert_eq!(p28_definition(&app),original);
-    assert!(dispatch(&mut app,context,effect,layer_core::ColorMixSpace::Classic).is_err());
-    assert_eq!(p28_definition(&app),original);
+    let target=p28_destination(&app,true);
+    let controls = app.test_controls();
+    let _original=p28_definition(&app);let checkpoint=app.engine.checkpoint();
+    let grad = |dest: D| UiAction::Effect { action: EffectAction::Gradient { target: dest, edit: G::Reset } };
+    assert!(stale_controls.find_action(ControlSurface::ToolPanel, &grad(target.clone())).is_none());
+    assert!(controls.find_action(ControlSurface::ToolPanel, &grad(effect)).is_none());
     let stale_epoch=app.state.document_file.epoch.wrapping_sub(1);
-    assert!(dispatch(&mut app,context,D::Tool{epoch:stale_epoch},layer_core::ColorMixSpace::Classic).is_err());
-    assert_eq!(p28_definition(&app),original);
-    dispatch(&mut app,context,target,layer_core::ColorMixSpace::Classic).unwrap();
+    assert!(controls.find_action(ControlSurface::ToolPanel, &grad(D::Tool{epoch:stale_epoch})).is_none());
+    let edit = controls.wrap_action(ControlSurface::ToolPanel, UiAction::Effect { action: EffectAction::Gradient { target, edit: G::Interpolation { value: layer_core::ColorMixSpace::Classic } } }).unwrap();
+    app.dispatch(edit).unwrap();
     assert_eq!(p28_definition(&app).interpolation,layer_core::ColorMixSpace::Classic);
     assert_eq!(app.engine.checkpoint(),checkpoint);
 }

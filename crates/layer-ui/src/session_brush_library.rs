@@ -560,6 +560,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     session.curve_epoch = prev.curve_epoch;
                 }
                 self.brush_settings = Some(session);
+                self.controls.bump_brush_settings_serial();
+                extra |= self.invalidate_controls(control_offers::SurfaceMask::BRUSH_SETTINGS);
                 self.refresh_brush_settings();
                 self.refresh_commands();
                 extra |= crate::regions::BRUSH | crate::regions::COMMANDS;
@@ -575,6 +577,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if self.brush_settings.as_ref().is_some_and(|s| s.anchored) {
             self.brush_settings = None;
             self.state.brush_settings = None;
+            extra |= self.invalidate_controls(control_offers::SurfaceMask::BRUSH_SETTINGS);
             self.refresh_commands();
             extra |= crate::regions::BRUSH | crate::regions::COMMANDS;
         }

@@ -233,6 +233,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cancel_layer_gesture()?;
         let canvas = self.engine.document().composition().size;
         self.operation.serial = self.operation.serial.wrapping_add(1);
+        self.controls.bump_crop_serial();
+        let _ = self.invalidate_controls(
+            control_offers::SurfaceMask::CANVAS_BAR
+                | control_offers::SurfaceMask::PHONE_RAILS
+                | control_offers::SurfaceMask::TOOLBAR
+                | control_offers::SurfaceMask::TOOL_PANEL,
+        );
         self.operation.crop = Some(CropSession {
             frame: CropFrame::canvas(canvas),
             portrait: canvas[1] > canvas[0],
@@ -281,6 +288,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.tool = previous;
         self.layer_interaction.changed = true;
         self.operation.changed = true;
+        let _ = self.invalidate_controls(
+            control_offers::SurfaceMask::CANVAS_BAR
+                | control_offers::SurfaceMask::PHONE_RAILS
+                | control_offers::SurfaceMask::TOOLBAR
+                | control_offers::SurfaceMask::TOOL_PANEL,
+        );
         self.sync_crop_overlay();
         self.refresh_tools();
         Ok(())

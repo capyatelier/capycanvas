@@ -7,8 +7,9 @@ use ctk::{
 use ctk_scene::Rect;
 use layer_ui::{
     BrushLibraryAction, BrushRowMenuItem, BrushSettingRow, BrushSettingsAction, BrushSettingsChoice,
-    BrushSettingsSection, BrushSettingsView, ContactPhase, ContextMenu, ContextMenuItem,
-    BrushTipWellView, CurveEditorAction, LibraryPage, PenInput, TipTarget, ToolOption, ToolbarContext, UiAction, UiSnapshot,
+    BrushSettingsSection, BrushSettingsView, ContactId, ContactPhase, ContextMenu, ContextMenuItem,
+    ControlInput, ControlSurface, BrushTipWellView, CurveEditorAction,
+    LibraryPage, PenInput, TipTarget, ToolOption, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::form::{
     BrushTypeFooter, Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, SectionCollapse, ToggleInk,
@@ -57,42 +58,13 @@ pub(crate) struct BrushSettingsHost {
     last_page: Option<LibraryPage>,
     drag: Option<ctk::DirectDrag<()>>,
     curve_points: layer_ui_kit::components::curve::CurveTapState,
-    next_gesture_id: u64,
-    active_gesture: Option<(BrushItem, u64)>,
+    active_contact: crate::panels::ActiveContact<BrushItem>,
+    active_curve_contact: crate::panels::ActiveContact<PenInput>,
 }
 
 impl BrushSettingsHost {
     pub(crate) fn has_brush_contact(&self) -> bool {
         self.form.has_contact() || self.form.has_slider_drag() || self.numeric.has_active_drag()
-    }
-    fn alloc_gesture_id(&mut self) -> u64 {
-        const BRUSH_SETTINGS_GESTURE_PREFIX: u64 = 0x02 << 56;
-        self.next_gesture_id = self.next_gesture_id.wrapping_add(1).max(1) & 0x00ff_ffff_ffff_ffff;
-        BRUSH_SETTINGS_GESTURE_PREFIX | self.next_gesture_id.max(1)
-    }
-    fn gesture_id_for(&mut self, id: BrushItem, phase: ContactPhase) -> u64 {
-        match phase {
-            ContactPhase::Down => {
-                let gid = self.alloc_gesture_id();
-                self.active_gesture = Some((id, gid));
-                gid
-            }
-            ContactPhase::Move => match self.active_gesture {
-                Some((active, gid)) if active == id => gid,
-                _ => {
-                    let gid = self.alloc_gesture_id();
-                    self.active_gesture = Some((id, gid));
-                    gid
-                }
-            },
-            ContactPhase::Up | ContactPhase::Cancel => match self.active_gesture {
-                Some((active, gid)) if active == id => {
-                    self.active_gesture = None;
-                    gid
-                }
-                _ => self.alloc_gesture_id(),
-            },
-        }
     }
     pub(crate) fn numeric_editor(&self, node: accesskit::NodeId) -> Option<&ctk::TextField> {
         let id = self.numeric.editing_id()?;
@@ -182,7 +154,8 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
         state.brush_settings.dynamics.close();
         let _ = state.brush_settings.numeric.cancel();
         state.brush_settings.form.cancel_brush_contact();
-        state.brush_settings.active_gesture = None;
+        state.brush_settings.active_contact.clear();
+        state.brush_settings.active_curve_contact.clear();
     }
     let next_page = current.map(|v| v.page);
     if next_page != state.brush_settings.last_page {
@@ -854,7 +827,31 @@ pub(crate) fn pad_size(snap: Option<&UiSnapshot>, scale: f32, theme: &layer_ui_k
     size.iter().all(|v| *v > 0.0).then(|| brush(BrushSettingsAction::PadSize { size, scale, text }))
 }
 
-fn context(snap: &UiSnapshot) -> ToolbarContext { snap.brush.toolbar_context }
+fn scope_brush_action(snap: &UiSnapshot, action: UiAction, enabled: bool) -> UiAction {
+    if matches!(
+        action,
+        UiAction::Control { .. } | UiAction::BrushLibrary { .. }
+            | UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke }
+            | UiAction::BrushSettings {
+                action: BrushSettingsAction::OpenPenDynamics { .. } | BrushSettingsAction::Close
+                    | BrushSettingsAction::Section { .. }
+                    | BrushSettingsAction::Search { .. } | BrushSettingsAction::CancelRename
+                    | BrushSettingsAction::Drag { .. } | BrushSettingsAction::Focus { .. }
+                    | BrushSettingsAction::PadSize { .. } | BrushSettingsAction::More { .. }
+            }
+    ) {
+        return action;
+    }
+    crate::panel_ctx::scope_control_action(&snap.controls, ControlSurface::BrushSettings, action, enabled)
+}
+
+fn scope_brush_menu(snap: &UiSnapshot, menu: ContextMenu) -> ContextMenu {
+    crate::panel_ctx::scope_control_menu(menu, &|a| scope_brush_action(snap, a, true))
+}
+
+fn brush_set(snap: &UiSnapshot, id: &'static str, value: f32) -> UiAction {
+    scope_brush_action(snap, UiAction::SetToolSetting { id: id.into(), value }, true)
+}
 
 fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogItem>) -> Option<Activation> {
     use BrushItem as B;
@@ -862,28 +859,30 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
     let DialogItem::Brush(brush_item) = part.item else { return None };
     let action = |action| Some(Activation::Action(brush(action)));
     let ui = |action| Some(Activation::Action(action));
-    let edit = |action: &UiAction| ui(UiAction::ToolbarEdit { context: context(snap), action: Box::new(action.clone()) });
+    let edit = |action: &UiAction| ui(scope_brush_action(snap, action.clone(), true));
     let scoped = |action| edit(&brush(action));
     match (brush_item, part.target) {
-        (B::Undo, _) => scoped(BrushSettingsAction::Undo),
-        (B::Redo, _) => scoped(BrushSettingsAction::Redo),
+        (B::Undo, _) => view.can_undo.then(|| scoped(BrushSettingsAction::Undo)).flatten(),
+        (B::Redo, _) => view.can_redo.then(|| scoped(BrushSettingsAction::Redo)).flatten(),
         (B::Close, _) => action(BrushSettingsAction::Close),
         (B::EditLastStroke, _) => ui(UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke }),
-        (B::ResetAll, _) => scoped(BrushSettingsAction::ResetAll),
+        (B::ResetAll, _) => view.has_changes.then(|| scoped(BrushSettingsAction::ResetAll)).flatten(),
         (B::Add, _) => {
             let lib = view.library.as_ref()?;
             Some(Activation::Menu(lib.add_menu(&snap.settings.localization)))
         }
-        (B::Menu, _) => Some(Activation::Menu(view.menu.clone())),
+        (B::Menu, _) => Some(Activation::Menu(scope_brush_menu(snap, view.menu.clone()))),
         (B::Library(LibraryItem::Back), _) => ui(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }),
-        (B::Name, T::Activate) => scoped(BrushSettingsAction::BeginRename),
-        (B::Type, T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: "brush_type".into() }),
+        (B::Name, T::Activate) => view.own.then(|| scoped(BrushSettingsAction::BeginRename)).flatten(),
+        (B::Type, T::Reset) => view.brush_type.as_ref().is_some_and(|k| k.changed)
+            .then(|| scoped(BrushSettingsAction::ResetSetting { id: "brush_type".into() }))
+            .flatten(),
         (B::Type, _) => {
             let kind = view.brush_type.as_ref()?;
             let items = kind.options.iter().map(|option| {
                 ContextMenuItem::command(
                     option.label.to_string(),
-                    UiAction::ToolbarEdit { context: context(snap), action: Box::new(option.action.clone()) },
+                    scope_brush_action(snap, option.action.clone(), true),
                 )
                 .radio(option.selected)
                 .with_tooltip(option.description.clone())
@@ -893,7 +892,11 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Sections, T::Option(index)) => action(BrushSettingsAction::Section { section: view.sections.get(index)?.section }),
         (B::More, _) => view.more.as_ref().and_then(|more| action(more.action.clone())),
         (B::Setting(id), T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: id.into() }),
-        (B::ToolAction(command), _) => edit(&UiAction::Invoke { command }),
+        (B::ToolAction(command), _) => view.shown.iter().chain(&view.sections)
+            .flat_map(|g| &g.actions)
+            .any(|a| a.command == command && a.enabled)
+            .then(|| edit(&UiAction::Invoke { command }))
+            .flatten(),
         (B::Setting(id), T::Eye) => view.row(id).filter(|row| row.in_tool_panel.is_some())
             .and_then(|_| scoped(BrushSettingsAction::ShowInToolPanel { setting: id.into() })),
         (B::Choice(id), T::Eye) => view.choice_or_order(id).filter(|choice| choice.in_tool_panel.is_some())
@@ -908,7 +911,7 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
             match &choice.option {
                 ToolOption::Checklist { items, .. } => edit(&items.first()?.action),
                 option => Some(menu(choice.name().unwrap_or(""), choice_items(option).iter().map(|item| (item.label.to_string(), item.selected, item.enabled,
-                    UiAction::ToolbarEdit { context: context(snap), action: Box::new(item.action.clone()) })))),
+                    scope_brush_action(snap, item.action.clone(), item.enabled))))),
             }
         }
         (B::Color(id), T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: id.into() }),
@@ -936,13 +939,13 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::PenAdd(pen), _) => {
             let input = pen_input(view, pen)?;
             Some(menu(&view.pen.add_setting_label, input.addable.iter().map(|add| (add.label.to_string(), false, true,
-                UiAction::ToolbarEdit { context: context(snap), action: Box::new(add.action.clone()) }))))
+                scope_brush_action(snap, add.action.clone(), true)))))
         }
         (B::PenUnused, T::Option(index)) => edit(&view.pen.unused.get(index)?.action),
         (B::PenCurve(pen), _) => {
             let curves = pen_input(view, pen)?.curve_menu.as_ref()?;
             Some(menu(&curves.label, curves.choices.iter().map(|choice| (choice.label.to_string(), choice.selected, true,
-                UiAction::ToolbarEdit { context: context(snap), action: Box::new(choice.action.clone()) }))))
+                scope_brush_action(snap, choice.action.clone(), true)))))
         }
         (B::PenSharedCurve(pen), _) => edit(&pen_input(view, pen)?.curve_menu.as_ref()?.use_shared.as_ref()?.action),
         (B::Curve(pen), T::Activate) => edit(&UiAction::CurveEditor { target: pen_input(view, pen)?.curve_target.clone(), action: CurveEditorAction::Reset }),
@@ -1074,23 +1077,14 @@ fn setting_id(brush_item: BrushItem) -> Option<&'static str> {
     match brush_item { BrushItem::Setting(id) | BrushItem::PenAmount(id) | BrushItem::Dynamic(id) => Some(id), _ => None }
 }
 
-fn presented_snap<'a>(ctx: &'a CapyEventCtx<'_>) -> Option<&'a UiSnapshot> {
-    ctx.layout().snapshot.as_deref().or(ctx.state().snapshot.as_deref())
-}
 
-fn toolbar_set(snap: &UiSnapshot, id: &'static str, value: f32) -> UiAction {
-    UiAction::ToolbarEdit { context: context(snap), action: Box::new(UiAction::SetToolSetting { id: id.into(), value }) }
-}
-
-fn toolbar_contact(snap: &UiSnapshot, id: &'static str, phase: ContactPhase, value: Option<f32>, gesture_id: u64) -> UiAction {
-    UiAction::ToolbarEdit {
-        context: context(snap),
-        action: Box::new(UiAction::ToolSettingContact { id: id.into(), phase, value, gesture_id }),
-    }
+fn brush_setting_contact(snap: &UiSnapshot, id: &'static str, phase: ContactPhase, value: f32, cid: ContactId) -> UiAction {
+    let action = UiAction::ToolSettingContact { id: id.into(), phase, value: Some(value), gesture_id: 0 };
+    crate::panels::wrap_contact_action(ControlSurface::BrushSettings, Some(&snap.controls), snap.phone_turn_generation, phase, cid, action)
 }
 
 fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushItem>) -> Update<AppIntent> {
-    let snap = ctx.layout().snapshot.clone().or_else(|| ctx.state().snapshot.clone());
+    let snap = ctx.snapshot_arc();
     upd.flat_map(|action| match action {
         NumericControlAction::FocusEdit(brush_item) => match OverlayPart::Form(part(brush_item, FormTarget::Readout)).node() {
             Some(node) => Update::consumed().with_focus(node),
@@ -1102,29 +1096,50 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
         },
         NumericControlAction::SetValue { id, value, phase, .. } => {
             let contact = crate::panels::pointer_to_contact(phase);
-            let gid = ctx.state_mut().brush_settings.gesture_id_for(id, contact);
+            let Some(cid) = ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &id, contact) else { return Update::consumed(); };
             match (snap.as_deref(), setting_id(id)) {
-                (Some(snap), Some(setting)) => Update::intent(AppIntent::from(toolbar_contact(
-                    snap,
-                    setting,
-                    contact,
-                    Some(value),
-                    gid,
-                ))),
+                (Some(snap), Some(setting)) => Update::intent(AppIntent::from(brush_setting_contact(snap, setting, contact, value, cid))),
                 _ => Update::consumed(),
             }
         }
-        NumericControlAction::DirectValue { id, value } => {
-            match (snap.as_deref(), setting_id(id)) {
-                (Some(snap), Some(setting)) => Update::intent(AppIntent::from(toolbar_set(snap, setting, value))),
-                _ => Update::consumed(),
-            }
-        }
+        NumericControlAction::DirectValue { id, value } => match (snap.as_deref(), setting_id(id)) {
+            (Some(snap), Some(setting)) => Update::intent(AppIntent::from(brush_set(snap, setting, value))),
+            _ => Update::consumed(),
+        },
         NumericControlAction::Reset(id) => match (snap.as_deref(), setting_id(id)) {
-            (Some(snap), Some(setting)) => Update::intent(AppIntent::from(UiAction::ToolbarEdit {
-                context: context(snap),
-                action: Box::new(brush(BrushSettingsAction::ResetSetting { id: setting.into() })),
-            })),
+            (Some(snap), Some(setting)) => Update::intent(AppIntent::from(scope_brush_action(snap, brush(BrushSettingsAction::ResetSetting { id: setting.into() }), true))),
+            _ => Update::consumed(),
+        },
+        NumericControlAction::LabelTap(id) => match (snap.as_deref(), setting_id(id)) {
+            (Some(snap), Some(setting)) => {
+                let raw = brush(BrushSettingsAction::ResetSetting { id: setting.into() });
+                match snap.controls.find_action(ControlSurface::BrushSettings, &raw) {
+                    Some(source) => Update::intent(AppIntent::from(ControlInput::tap(source))),
+                    None => Update::consumed(),
+                }
+            }
+            _ => Update::consumed(),
+        },
+        NumericControlAction::DoubleTapReset { id, default, fallback } => match (snap.as_deref(), setting_id(id)) {
+            (Some(snap), Some(setting)) => {
+                let raw = match default {
+                    Some(value) => UiAction::SetToolSetting { id: setting.into(), value },
+                    None => brush(BrushSettingsAction::ResetSetting { id: setting.into() }),
+                };
+                let source = snap.controls.find_action(ControlSurface::BrushSettings, &raw)
+                    .unwrap_or(layer_ui::ControlRef { revision: 0, surface: ControlSurface::BrushSettings as u32, slot: 0 });
+                let fb = match fallback {
+                    Some(fb_val) => ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &id, ContactPhase::Up)
+                        .map(|cid| ControlInput::Up {
+                            id: cid,
+                            action: Box::new(UiAction::ToolSettingContact {
+                                id: setting.into(), phase: ContactPhase::Up, value: Some(fb_val), gesture_id: 0,
+                            }),
+                        }),
+                    None => Some(ControlInput::Tap { source }),
+                };
+                Update::intent(AppIntent::from(ControlInput::double_tap(source, raw, fb)))
+            }
             _ => Update::consumed(),
         },
     })
@@ -1148,17 +1163,15 @@ fn numeric_target(
 }
 
 fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {
-    let snap = ctx.layout().snapshot.clone().or_else(|| ctx.state().snapshot.clone());
+    let snap = ctx.snapshot_arc();
     let Some(view) = view(snap.as_deref()) else { return update.flat_map(|_| Update::consumed()) };
     let action = |action: Option<UiAction>| action.map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action)));
-    let scoped_ui = |ui: UiAction| snap.as_deref().map(|snap| UiAction::ToolbarEdit { context: context(snap), action: Box::new(ui) });
+    let scoped_ui = |ui: UiAction| snap.as_deref().map(|snap| scope_brush_action(snap, ui, true));
     update.flat_map(|event| match event {
         FormEvent::Slide(DialogItem::Brush(brush_item), phase, value) => {
             let contact = crate::panels::pointer_to_contact(phase);
-            let gid = ctx.state_mut().brush_settings.gesture_id_for(brush_item, contact);
-            action(snap.as_deref().zip(setting_id(brush_item)).map(|(snap, id)| {
-                toolbar_contact(snap, id, contact, Some(value), gid)
-            }))
+            let Some(cid) = ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &brush_item, contact) else { return Update::consumed(); };
+            action(snap.as_deref().zip(setting_id(brush_item)).map(|(snap, id)| brush_setting_contact(snap, id, contact, value, cid)))
         }
         FormEvent::Text(DialogItem::Brush(BrushItem::Search), TextFieldEvent::Edited(query)) => action(Some(brush(BrushSettingsAction::Search { query }))),
         FormEvent::Text(DialogItem::Brush(BrushItem::Name), TextFieldEvent::Edited(_)) if view.naming => Update::consumed().with_rebuild(),
@@ -1215,10 +1228,40 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
         FormEvent::Press(node) => click(ctx, node).unwrap_or_else(Update::consumed),
         FormEvent::Contact { item: DialogItem::Brush(BrushItem::Curve(pen)), .. } | FormEvent::Key { item: DialogItem::Brush(BrushItem::Curve(pen)), .. } => {
             let Some(input) = pen_input(view, pen) else { return Update::consumed() };
+            let Some(snap) = snap.as_deref() else { return Update::consumed() };
             curve_form_actions(&input.curve, &event, &mut ctx.state_mut().brush_settings.curve_points).into_iter().fold(Update::consumed(), |mut update, curve| {
-                if let Some(edit) = scoped_ui(UiAction::CurveEditor { target: input.curve_target.clone(), action: curve }) {
-                    update.push_intent(AppIntent::from(edit));
-                }
+                let ui = match &curve {
+                    CurveEditorAction::Contact { phase, .. } => {
+                        let phase = *phase;
+                        let Some(cid) = ctx.state_mut().brush_settings.active_curve_contact.step(crate::panels::STREAM_BRUSH_CURVE, &pen, phase) else {
+                            return update;
+                        };
+                        let action = UiAction::CurveEditor { target: input.curve_target.clone(), action: curve };
+                        crate::panels::wrap_contact_action(ControlSurface::BrushSettings, Some(&snap.controls), snap.phone_turn_generation, phase, cid, action)
+                    }
+                    CurveEditorAction::RemoveAt { epoch, first_point: Some(_), pick_radius, .. } => {
+                        let (epoch, pick_radius) = (*epoch, *pick_radius);
+                        let up_cid = ctx.state_mut().brush_settings.active_curve_contact.step(crate::panels::STREAM_BRUSH_CURVE, &pen, ContactPhase::Up);
+                        let remove = UiAction::CurveEditor { target: input.curve_target.clone(), action: curve };
+                        let source = snap.controls.find_action(ControlSurface::BrushSettings, &remove)
+                            .unwrap_or(layer_ui::ControlRef { revision: 0, surface: ControlSurface::BrushSettings as u32, slot: 0 });
+                        let fallback = up_cid.and_then(|cid| match event {
+                            FormEvent::Contact { point, rect, .. } => {
+                                let up_action = layer_ui_kit::components::curve::curve_contact(rect, input.curve.controls.inset, epoch, ContactPhase::Up, point, pick_radius);
+                                Some(ControlInput::Up { id: cid, action: Box::new(UiAction::CurveEditor { target: input.curve_target.clone(), action: up_action }) })
+                            }
+                            _ => None,
+                        });
+                        ControlInput::double_tap(source, remove, fallback)
+                    }
+                    _ => {
+                        if matches!(&curve, CurveEditorAction::RemoveAt { .. }) {
+                            let _ = ctx.state_mut().brush_settings.active_curve_contact.step(crate::panels::STREAM_BRUSH_CURVE, &pen, ContactPhase::Cancel);
+                        }
+                        scope_brush_action(snap, UiAction::CurveEditor { target: input.curve_target.clone(), action: curve }, true)
+                    }
+                };
+                update.push_intent(AppIntent::from(ui));
                 update
             })
         }
@@ -1231,7 +1274,7 @@ fn pen_input(view: &BrushSettingsView, pen: PenInput) -> Option<&layer_ui::Brush
 fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit) -> Update<AppIntent> {
     let node = OverlayPart::Form(part).node();
     if let (DialogItem::Brush(BrushItem::Setting(id)), FormTarget::Pen) = (part.item, part.target)
-        && view(presented_snap(ctx)).and_then(|view| view.row(id)).is_some_and(|row| !row.setting.details.dynamics.is_empty())
+        && view(ctx.snapshot()).and_then(|view| view.row(id)).is_some_and(|row| !row.setting.details.dynamics.is_empty())
     {
         let anchor = ctx.rect_of(hit).unwrap_or_default();
         let host = &mut ctx.state_mut().brush_settings;
@@ -1240,7 +1283,7 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
         let update = Update::consumed().with_rebuild();
         return match node { Some(node) => update.with_focus(node), None => update };
     }
-    let Some(snap) = presented_snap(ctx).cloned() else { return Update::consumed() };
+    let Some(snap) = ctx.snapshot().cloned() else { return Update::consumed() };
     let Some(view) = snap.brush_settings.as_deref() else { return Update::consumed() };
     if matches!(part.item, DialogItem::Brush(BrushItem::SearchToggle)) {
         if view.page == LibraryPage::Library {
@@ -1341,14 +1384,14 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
     let viewport = ctx.layout().viewport;
     let scale = ctx.layout().scale;
     let grip = pressed.filter(|part| part.item == item(BrushItem::Grip))
-        .and_then(|_| view(presented_snap(ctx)).filter(|v| !v.anchored).map(|v| [v.bounds.x, v.bounds.y]));
+        .and_then(|_| view(ctx.snapshot()).filter(|v| !v.anchored).map(|v| [v.bounds.x, v.bounds.y]));
     let state = ctx.state_mut();
     if let Some(step) = ctk::DirectDrag::track_slot(&mut state.brush_settings.drag, || grip.map(|a| ((), a)), ev, || state.shell.next_action_seq()) {
         let phase = match step { ctk::DirectStep::Down => ContactPhase::Down, ctk::DirectStep::Move => ContactPhase::Move, ctk::DirectStep::Up(_) => ContactPhase::Up, ctk::DirectStep::Cancel => ContactPhase::Cancel };
         let update = Update::intent(AppIntent::from(brush(BrushSettingsAction::Drag { phase, position: ev.pos, viewport }))).with_rebuild();
         return match step { ctk::DirectStep::Down => update.with_capture(), ctk::DirectStep::Move => update, _ => update.with_release() };
     }
-    if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
+    if view(ctx.snapshot()).is_some_and(|v| v.page == LibraryPage::Library) {
         if down && let Some((part, hit)) = pressed.zip(hit)
             && matches!(
                 part.item,
@@ -1367,7 +1410,7 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
     let numeric_press = pressed.zip(hit).filter(|(part, _)| matches!(part.target, FormTarget::Readout | FormTarget::Label))
         .and_then(|(part, hit)| {
             let rect = ctx.rect_of(hit)?;
-            let snap = presented_snap(ctx)?;
+            let snap = ctx.snapshot()?;
             numeric_target(view(Some(snap))?, &ctx.state().brush_settings.form, part, rect, font_size, scale)
         });
     if let Some(upd) = ctx.state_mut().brush_settings.numeric.pointer(ev, scale, || numeric_press) {
@@ -1378,7 +1421,7 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
         blur_update = apply_numeric(ctx, blur);
     }
     let press = pressed.zip(hit).and_then(|(part, hit)| {
-        let slider = match part.item { DialogItem::Brush(brush_item) => slider(view(presented_snap(ctx))?, brush_item), _ => None };
+        let slider = match part.item { DialogItem::Brush(brush_item) => slider(view(ctx.snapshot())?, brush_item), _ => None };
         Some((part, ctx.rect_of(hit)?, slider.map(|(numeric, value)| (numeric.clone(), value))))
     });
     let surface_focus = pressed.filter(|part| part.target == FormTarget::Surface)
@@ -1405,20 +1448,17 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
 }
 
 pub(crate) fn secondary(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, rect: Rect, pos: Option<[f32; 2]>) -> Update<AppIntent> {
-    if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
+    if view(ctx.snapshot()).is_some_and(|v| v.page == LibraryPage::Library) {
         return crate::brush_library::secondary(ctx, hit, rect, pos);
     }
     let part = hit.and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten());
-    let (Some(snap), Some(hit), Some(part)) = (presented_snap(ctx), hit, part) else { return Update::consumed() };
+    let (Some(snap), Some(hit), Some(part)) = (ctx.snapshot(), hit, part) else { return Update::consumed() };
     let Some(view) = snap.brush_settings.as_deref() else { return Update::consumed() };
     if let FormPart { item: DialogItem::Brush(BrushItem::Curve(pen)), target: FormTarget::Surface } = part {
         let Some(input) = pen_input(view, pen) else { return Update::consumed() };
         let point = pos.unwrap_or([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]);
         let remove = curve_remove(rect, input.curve.controls.inset, input.curve.controls.epoch, point, None, None, Some(layer_ui::CURVE_PICK_RADIUS_PRECISE));
-        let mut update = Update::intent(AppIntent::from(UiAction::ToolbarEdit {
-            context: context(snap),
-            action: Box::new(UiAction::CurveEditor { target: input.curve_target.clone(), action: remove }),
-        }));
+        let mut update = Update::intent(AppIntent::from(scope_brush_action(snap, UiAction::CurveEditor { target: input.curve_target.clone(), action: remove }, true)));
         if let Some(node) = OverlayPart::Form(part).node() {
             update = update.with_focus(node);
         }
@@ -1426,7 +1466,7 @@ pub(crate) fn secondary(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, rect:
     }
     let DialogItem::Brush(brush_item) = part.item else { return Update::consumed() };
     match row_menu(view, brush_item) {
-        Some(model) => Update::intent(MenuSource::Frozen(AppPopupKey::BrushSettings { item: brush_item, preset: view.preset }, std::sync::Arc::new(model))
+        Some(model) => Update::intent(MenuSource::Frozen(AppPopupKey::BrushSettings { item: brush_item, preset: view.preset }, std::sync::Arc::new(scope_brush_menu(snap, model)))
             .open(rect, Some((hit.mount, None)))),
         None => Update::consumed(),
     }
@@ -1438,7 +1478,7 @@ pub(crate) fn scroll(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, scroll: 
     let Some(FormPart { item: DialogItem::Brush(brush_item), target: FormTarget::Readout }) = part else {
         return Update::ignored();
     };
-    let Some((numeric, current)) = view(presented_snap(ctx)).and_then(|view| slider(view, brush_item)) else {
+    let Some((numeric, current)) = view(ctx.snapshot()).and_then(|view| slider(view, brush_item)) else {
         return Update::ignored();
     };
     let (numeric, current) = (numeric.clone(), ctx.state().brush_settings.form.slider_value(item(brush_item), current));
@@ -1467,7 +1507,7 @@ fn can_type_to_search(view: &BrushSettingsView, focused: Option<accesskit::NodeI
 }
 
 pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<AppIntent> {
-    if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
+    if view(ctx.snapshot()).is_some_and(|v| v.page == LibraryPage::Library) {
         return crate::brush_library::key(ctx, key);
     }
     if key.keysym == ctk::text_edit::KEYSYM_ESCAPE
@@ -1483,13 +1523,13 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
     let composing = text_field.is_some_and(|field| field.is_composing())
         || ctx.state().brush_settings.numeric.editor().is_some_and(|field| field.is_composing());
     if !composing && crate::brush_library::is_back_shortcut(key)
-        && view(presented_snap(ctx)).is_some_and(|v| v.can_back)
+        && view(ctx.snapshot()).is_some_and(|v| v.can_back)
     {
         return Update::intent(AppIntent::from(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }));
     }
     let editing_text = text_field.is_some() || ctx.state().brush_settings.numeric.is_editing();
     let plain_text_key = editing_text && !key.modifiers.chorded() && !key.utf8.is_empty();
-    if !composing && !plain_text_key && presented_snap(ctx).is_some_and(|snap| is_edit_brush_shortcut(snap, key)) {
+    if !composing && !plain_text_key && ctx.snapshot().is_some_and(|snap| is_edit_brush_shortcut(snap, key)) {
         return Update::ignored();
     }
     let scale = ctx.layout().scale;
@@ -1498,7 +1538,7 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
         let (form_part, hit) = find_form_hit(ctx, node)?;
         matches!(form_part.target, FormTarget::Readout | FormTarget::Slider).then_some(())?;
         let rect = ctx.rect_of(hit)?;
-        let snap = presented_snap(ctx)?;
+        let snap = ctx.snapshot()?;
         numeric_target(view(Some(snap))?, &ctx.state().brush_settings.form, form_part, rect, font_size, scale)
     });
     if let Some(upd) = ctx.state_mut().brush_settings.numeric.mounted_key(key, |_| focused_numeric,
@@ -1508,12 +1548,12 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
     }
     if key.modifiers.primary_chord() && matches!(key.keysym, 0x46 | 0x66)
         && let Some(search) = OverlayPart::Form(part(BrushItem::Search, FormTarget::Field)).node()
-        && view(presented_snap(ctx)).is_some_and(|view| view.available)
+        && view(ctx.snapshot()).is_some_and(|view| view.available)
     {
         ctx.state_mut().brush_settings.search_open = true;
         return Update::consumed().with_focus(search).with_rebuild().with_ime_changed();
     }
-    let surface_curve = view(presented_snap(ctx)).and_then(|view| {
+    let surface_curve = view(ctx.snapshot()).and_then(|view| {
         view.pen.active.iter().find(|input| {
             focused.is_some()
                 && OverlayPart::Form(part(BrushItem::Curve(input.input), FormTarget::Surface)).node() == focused
@@ -1532,7 +1572,7 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
         && !ctx.state().brush_settings.numeric.is_editing()
         && !key.modifiers.chorded()
         && !key.utf8.is_empty() && key.utf8 != " " && key.utf8.chars().all(|c| !c.is_control())
-        && let Some(view) = view(presented_snap(ctx)).filter(|view| view.available && can_type_to_search(view, focused))
+        && let Some(view) = view(ctx.snapshot()).filter(|view| view.available && can_type_to_search(view, focused))
         && let Some(search) = OverlayPart::Form(part(BrushItem::Search, FormTarget::Field)).node()
     {
         let query = format!("{}{}", view.query, key.utf8);
@@ -1548,7 +1588,7 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
 }
 
 pub(crate) fn ime(ctx: &mut CapyEventCtx<'_>, ime: &ctk::ImeEvent) -> Update<AppIntent> {
-    if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
+    if view(ctx.snapshot()).is_some_and(|v| v.page == LibraryPage::Library) {
         return crate::brush_library::ime(ctx, ime);
     }
     if let Some(upd) = ctx.state_mut().brush_settings.numeric.handle_ime(ime) {
@@ -1562,7 +1602,7 @@ pub(crate) fn ime(ctx: &mut CapyEventCtx<'_>, ime: &ctk::ImeEvent) -> Update<App
 }
 
 pub(crate) fn focus_lost(ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) -> Update<AppIntent> {
-    if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
+    if view(ctx.snapshot()).is_some_and(|v| v.page == LibraryPage::Library) {
         return crate::brush_library::focus_lost(ctx, node);
     }
     if let Some(upd) = ctx.state_mut().brush_settings.numeric.blur_control(|id| OverlayPart::Form(part(*id, FormTarget::Readout)).node() == Some(node)) {
@@ -1655,7 +1695,7 @@ fn numeric_part<'a>(
     let (form, _) = find_form_hit(ctx, target)?;
     matches!(form.target, FormTarget::Readout | FormTarget::Slider).then_some(())?;
     let DialogItem::Brush(brush_item) = form.item else { return None };
-    let snap = presented_snap(ctx)?;
+    let snap = ctx.snapshot()?;
     let view = snap.brush_settings.as_deref()?;
     let (numeric, current) = slider(view, brush_item)?;
     let setting = setting_id(brush_item)?;
@@ -1672,7 +1712,7 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
     if !is_live(ctx) {
         return None;
     }
-    if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
+    if view(ctx.snapshot()).is_some_and(|v| v.page == LibraryPage::Library) {
         if let Some(upd) = crate::brush_library::accessibility_action(ctx, req) {
             return Some(upd);
         }
@@ -1686,13 +1726,13 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
             let (snap, setting, numeric, current) = numeric_part(ctx, req.target_node)?;
             let delta = if req.action == Action::Increment { 1.0 } else { -1.0 };
             let next = NumericControlPolicy(numeric).step(f64::from(current), delta, false) as f32;
-            return Some(Update::intent(AppIntent::from(toolbar_set(snap, setting, next))));
+            return Some(Update::intent(AppIntent::from(brush_set(snap, setting, next))));
         }
         Action::SetValue => match req.data.as_ref() {
             Some(ActionData::NumericValue(value)) => {
                 let (snap, setting, numeric, _) = numeric_part(ctx, req.target_node)?;
                 let clamped = value.clamp(numeric.min, numeric.max) as f32;
-                return Some(Update::intent(AppIntent::from(toolbar_set(snap, setting, clamped))));
+                return Some(Update::intent(AppIntent::from(brush_set(snap, setting, clamped))));
             }
             Some(ActionData::Value(value)) => {
                 if let Some(form) = ctx.state_mut().brush_settings.form.set_text(req.target_node, value) {
@@ -1700,7 +1740,7 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
                 }
                 let (snap, setting, numeric, _) = numeric_part(ctx, req.target_node)?;
                 let parsed = NumericControlPolicy(numeric).parse(value)? as f32;
-                return Some(Update::intent(AppIntent::from(toolbar_set(snap, setting, parsed))));
+                return Some(Update::intent(AppIntent::from(brush_set(snap, setting, parsed))));
             }
             _ => {}
         },

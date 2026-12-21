@@ -130,7 +130,7 @@ pub enum ContinuousKey {
     BrushStrength,
     ToolSetting(String),
     ToolSettingMove(String, u64),
-    ScopedToolSettingMove(u64, u64, u32, Option<u64>, bool, bool, String, u64),
+    ControlMove(layer_ui::ContactId),
     BubbleRing(u32),
     Zoom,
     Rotation,
@@ -146,7 +146,6 @@ pub enum ContinuousKey {
     EffectLayerOpacity(u64),
     EffectNumber(u64, String),
     GradientStopMove(layer_ui::GradientDestination, usize),
-    CanvasBarMove(layer_ui::CanvasBarContext, Box<ContinuousKey>),
     ProofDial,
 }
 
@@ -197,36 +196,9 @@ fn continuous_action_key(action: &UiAction) -> Option<ContinuousKey> {
             gesture_id,
             ..
         } => Some(ContinuousKey::ToolSettingMove(id.clone(), *gesture_id)),
-        UiAction::ToolbarEdit { context, action } => match action.as_ref() {
-            UiAction::ToolSettingContact {
-                id,
-                phase: ContactPhase::Move,
-                gesture_id,
-                ..
-            } => Some(ContinuousKey::ScopedToolSettingMove(
-                context.generation,
-                context.document,
-                context.brush,
-                context.layer,
-                context.mask,
-                context.operation,
-                id.clone(),
-                *gesture_id,
-            )),
-            UiAction::Effect { action: EffectAction::Gesture { phase: ContactPhase::Move, action } } => {
-                effect_action_continuous_key(action)
-            }
-            _ => None,
-        },
-        UiAction::CanvasBarEdit { context, action } => match action.as_ref() {
-            UiAction::ToolSettingContact { phase: ContactPhase::Move, .. }
-            | UiAction::ToolbarEdit { .. }
-            | UiAction::Effect { action: EffectAction::Gesture { phase: ContactPhase::Move, .. } } => {
-                continuous_action_key(action)
-                    .map(|inner| ContinuousKey::CanvasBarMove(*context, Box::new(inner)))
-            }
-            _ => None,
-        },
+        UiAction::Control {
+            input: layer_ui::ControlInput::Move { id, action },
+        } if !matches!(action.as_ref(), UiAction::CurveEditor { .. }) => Some(ContinuousKey::ControlMove(*id)),
         UiAction::SetZoom { .. } => Some(ContinuousKey::Zoom),
         UiAction::SetRotation { .. } | UiAction::SetRotationFromSlider { .. } => {
             Some(ContinuousKey::Rotation)
@@ -282,17 +254,8 @@ fn continuous_action_key(action: &UiAction) -> Option<ContinuousKey> {
     }
 }
 
-fn unwrap_edit_action(mut action: &UiAction) -> &UiAction {
-    loop {
-        match action {
-            UiAction::CanvasBarEdit { action: inner, .. } | UiAction::ToolbarEdit { action: inner, .. } => action = inner,
-            _ => return action,
-        }
-    }
-}
-
 fn is_continuous_document_edit(action: &UiAction) -> bool {
-    match unwrap_edit_action(action) {
+    match action {
         UiAction::SetLayerOpacity { .. } => true,
         UiAction::Effect { action } => matches!(
             action,
@@ -305,6 +268,9 @@ fn is_continuous_document_edit(action: &UiAction) -> bool {
                     ..
                 }
         ),
+        UiAction::Control {
+            input: layer_ui::ControlInput::Down { action, .. } | layer_ui::ControlInput::Move { action, .. },
+        } => matches!(action.as_ref(), UiAction::Effect { action: EffectAction::Gradient { .. } }) || is_continuous_document_edit(action),
         _ => false,
     }
 }
@@ -1601,11 +1567,10 @@ impl OwnerRuntime {
         if is_continuous_document_edit(action) {
             self.last_continuous_edit_ns = now_ns;
         }
-        if let UiAction::Effect {
-            action: EffectAction::Gesture { phase, .. },
-        } = unwrap_edit_action(action)
-        {
-            match phase {
+        match action {
+            UiAction::Effect {
+                action: EffectAction::Gesture { phase, .. },
+            } => match phase {
                 ContactPhase::Down | ContactPhase::Move => {
                     self.active_effect_gesture = true;
                     self.last_continuous_edit_ns = now_ns;
@@ -1613,7 +1578,20 @@ impl OwnerRuntime {
                 ContactPhase::Up | ContactPhase::Cancel => {
                     self.active_effect_gesture = false;
                 }
-            }
+            },
+            UiAction::Control { input } => match input {
+                layer_ui::ControlInput::Down { action, .. } | layer_ui::ControlInput::Move { action, .. }
+                    if is_continuous_document_edit(action) =>
+                {
+                    self.active_effect_gesture = true;
+                    self.last_continuous_edit_ns = now_ns;
+                }
+                layer_ui::ControlInput::Up { .. } | layer_ui::ControlInput::Cancel { .. } => {
+                    self.active_effect_gesture = false;
+                }
+                _ => {}
+            },
+            _ => {}
         }
     }
 
@@ -5376,7 +5354,13 @@ mod tests {
         answer(&mut owner);
         assert_eq!(owner.state().layer_tools.tool, layer_ui::LayerCanvasTool::Transform);
         assert_eq!(handles(&owner), 9, "the box shows its eight resize handles and its rotation handle");
-        owner.dispatch(UiAction::SetToolSetting { id: "transform_width".into(), value: 1.25 });
+        let set_width = {
+            let change = layer_ui::UiChange { revision: owner.session().state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+            let snap = layer_ui::UiSnapshot::from_state(owner.session().state(), change, 0)
+                .publish_session(&mut owner.app_mut().rt.session, change, 0);
+            snap.controls.wrap_action(layer_ui::ControlSurface::ToolPanel, UiAction::SetToolSetting { id: "transform_width".into(), value: 1.25 }).unwrap()
+        };
+        owner.dispatch(set_width);
         owner.settle(64);
         let revision = owner.session().engine().document().revision;
         owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ApplyTransform });
@@ -5536,7 +5520,7 @@ mod tests {
             let signalled = Arc::new(AtomicUsize::new(usize::MAX));
             let now = owner.clock.now_ns();
             owner.send(pointer(ContactPhase::Move, 500. + 20. * f32::from(step), now));
-            owner.dispatch(UiAction::SetBrushOpacity { value: 0.5 });
+            owner.dispatch(UiAction::SetBrushSize { value: 20.0 });
             let (frames, seen) = (in_flight.clone(), queued.clone());
             owner.send(OwnerMsg::LocalWork(Box::new(move || seen.store(frames.load(Ordering::Acquire), Ordering::Release))));
             let (frames, seen) = (in_flight.clone(), signalled.clone());
@@ -10387,7 +10371,13 @@ mod tests {
 
         owner.dispatch(UiAction::SelectBrushSet { group: ToolGroup::Oil });
         assert!(settle_until(&mut owner, |o| o.runtime().session.state().brush.tool == layer_ui::Tool::Brush));
-        owner.dispatch(UiAction::ActivateTile { panel: tile.0, tile: tile.1 });
+        let tile_action = {
+            let change = layer_ui::UiChange { revision: owner.session().state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+            let snap = layer_ui::UiSnapshot::from_state(owner.session().state(), change, 0)
+                .publish_session(&mut owner.app_mut().rt.session, change, 0);
+            snap.controls.wrap_action(layer_ui::ControlSurface::WorkspaceTiles, UiAction::ActivateTile { panel: tile.0, tile: tile.1 }).unwrap()
+        };
+        owner.dispatch(tile_action);
         assert!(settle_until(&mut owner, |o| o.runtime().session.state().customization.drawer.is_some()));
 
         let measured_brushes = |o: &super::fixture::OwnerFixture| {
@@ -11709,18 +11699,18 @@ mod tests {
         assert!(owner.session().paint_ready());
 
         let initial_size = owner.session().engine().configured_brush().diameter;
-        let ctx = owner.session().state().toolbar_context();
+        let size_ref = |owner: &mut super::fixture::OwnerFixture| {
+            let change = layer_ui::UiChange { revision: owner.session().state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+            let snap = layer_ui::UiSnapshot::from_state(owner.session().state(), change, 0)
+                .publish_session(&mut owner.app_mut().rt.session, change, 0);
+            snap.controls.find_action(layer_ui::ControlSurface::Toolbar, &UiAction::SetToolSetting { id: "size".into(), value: 0.0 }).unwrap()
+        };
+        let cid = |s: u64| layer_ui::ContactId::new(1, std::num::NonZeroU64::new(s).unwrap());
+        let size_contact = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value: Some(value), gesture_id: 0 };
 
+        let r1 = size_ref(&mut owner);
         owner.send(OwnerMsg::DispatchAsync {
-            action: UiAction::ToolbarEdit {
-                context: ctx,
-                action: Box::new(UiAction::ToolSettingContact {
-                    id: "size".into(),
-                    phase: layer_ui::ContactPhase::Up,
-                    value: Some(40.0),
-                    gesture_id: 1,
-                }),
-            },
+            action: layer_ui::ControlInput::activate(r1, UiAction::SetToolSetting { id: "size".into(), value: 40.0 }),
             seq: 1,
             accepted_ns: 1_000_000,
         });
@@ -11751,6 +11741,7 @@ mod tests {
         });
         owner.settle(32);
 
+        let r2 = size_ref(&mut owner);
         owner.send(OwnerMsg::Pointer {
             id: 2,
             phase: layer_ui::ContactPhase::Down,
@@ -11759,15 +11750,7 @@ mod tests {
             time_ns: 5_000_000,
         });
         owner.send(OwnerMsg::DispatchAsync {
-            action: UiAction::ToolbarEdit {
-                context: owner.session().state().toolbar_context(),
-                action: Box::new(UiAction::ToolSettingContact {
-                    id: "size".into(),
-                    phase: layer_ui::ContactPhase::Up,
-                    value: Some(25.0),
-                    gesture_id: 2,
-                }),
-            },
+            action: layer_ui::ControlInput::activate(r2, UiAction::SetToolSetting { id: "size".into(), value: 25.0 }),
             seq: 3,
             accepted_ns: 6_000_000,
         });
@@ -11820,31 +11803,16 @@ mod tests {
             9_000_000,
         );
         let pen_down_batch = normalizer.normalize_real(pen_meta, &[pen_down_sample]).pop().unwrap();
-        let pen_ctx = owner.session().state().toolbar_context();
+        let r3 = size_ref(&mut owner);
+        let turn = owner.session().state().phone.turn_generation;
         owner.send(OwnerMsg::DispatchAsync {
-            action: UiAction::ToolbarEdit {
-                context: pen_ctx,
-                action: Box::new(UiAction::ToolSettingContact {
-                    id: "size".into(),
-                    phase: layer_ui::ContactPhase::Move,
-                    value: Some(33.0),
-                    gesture_id: 5,
-                }),
-            },
+            action: layer_ui::ControlInput::down(r3, cid(5), turn, size_contact(layer_ui::ContactPhase::Down, 33.0)),
             seq: 4,
             accepted_ns: 8_000_000,
         });
         owner.send(OwnerMsg::Contact { batch: pen_down_batch, info });
         owner.send(OwnerMsg::DispatchAsync {
-            action: UiAction::ToolbarEdit {
-                context: pen_ctx,
-                action: Box::new(UiAction::ToolSettingContact {
-                    id: "size".into(),
-                    phase: layer_ui::ContactPhase::Move,
-                    value: Some(77.0),
-                    gesture_id: 5,
-                }),
-            },
+            action: layer_ui::ControlInput::moved(cid(5), size_contact(layer_ui::ContactPhase::Move, 77.0)),
             seq: 5,
             accepted_ns: 10_000_000,
         });
@@ -11853,41 +11821,17 @@ mod tests {
         assert_eq!(owner.session().engine().configured_brush().diameter, 77.0);
 
         let moved_same_a = OwnerMsg::DispatchAsync {
-            action: UiAction::ToolbarEdit {
-                context: ctx,
-                action: Box::new(UiAction::ToolSettingContact {
-                    id: "size".into(),
-                    phase: layer_ui::ContactPhase::Move,
-                    value: Some(12.0),
-                    gesture_id: 9,
-                }),
-            },
+            action: layer_ui::ControlInput::moved(cid(9), size_contact(layer_ui::ContactPhase::Move, 12.0)),
             seq: 10,
             accepted_ns: 10,
         };
         let moved_same_b = OwnerMsg::DispatchAsync {
-            action: UiAction::ToolbarEdit {
-                context: ctx,
-                action: Box::new(UiAction::ToolSettingContact {
-                    id: "size".into(),
-                    phase: layer_ui::ContactPhase::Move,
-                    value: Some(18.0),
-                    gesture_id: 9,
-                }),
-            },
+            action: layer_ui::ControlInput::moved(cid(9), size_contact(layer_ui::ContactPhase::Move, 18.0)),
             seq: 11,
             accepted_ns: 11,
         };
         let moved_other_gesture = OwnerMsg::DispatchAsync {
-            action: UiAction::ToolbarEdit {
-                context: ctx,
-                action: Box::new(UiAction::ToolSettingContact {
-                    id: "size".into(),
-                    phase: layer_ui::ContactPhase::Move,
-                    value: Some(24.0),
-                    gesture_id: 10,
-                }),
-            },
+            action: layer_ui::ControlInput::moved(cid(10), size_contact(layer_ui::ContactPhase::Move, 24.0)),
             seq: 12,
             accepted_ns: 12,
         };
@@ -11895,12 +11839,10 @@ mod tests {
         assert_eq!(merged.len(), 2);
 
         let curve_a = OwnerMsg::DispatchAsync {
-            action: UiAction::ToolbarEdit {
-                context: ctx,
-                action: Box::new(UiAction::CurveEditor {
-                    target: layer_ui::CurveEditorTarget::BrushInput {
-                        key: layer_ui::BrushCurveKey::Input(layer_ui::PenInput::Pressure),
-                    },
+            action: layer_ui::ControlInput::moved(
+                cid(20),
+                UiAction::CurveEditor {
+                    target: layer_ui::CurveEditorTarget::BrushInput { key: layer_ui::PenInput::Pressure.into() },
                     action: layer_ui::CurveEditorAction::Contact {
                         epoch: 0,
                         phase: layer_ui::ContactPhase::Move,
@@ -11908,18 +11850,16 @@ mod tests {
                         extent: [100.0, 100.0],
                         pick_radius: None,
                     },
-                }),
-            },
+                },
+            ),
             seq: 20,
             accepted_ns: 20,
         };
         let curve_b = OwnerMsg::DispatchAsync {
-            action: UiAction::ToolbarEdit {
-                context: ctx,
-                action: Box::new(UiAction::CurveEditor {
-                    target: layer_ui::CurveEditorTarget::BrushInput {
-                        key: layer_ui::BrushCurveKey::Input(layer_ui::PenInput::Pressure),
-                    },
+            action: layer_ui::ControlInput::moved(
+                cid(20),
+                UiAction::CurveEditor {
+                    target: layer_ui::CurveEditorTarget::BrushInput { key: layer_ui::PenInput::Pressure.into() },
                     action: layer_ui::CurveEditorAction::Contact {
                         epoch: 0,
                         phase: layer_ui::ContactPhase::Move,
@@ -11927,8 +11867,8 @@ mod tests {
                         extent: [100.0, 100.0],
                         pick_radius: None,
                     },
-                }),
-            },
+                },
+            ),
             seq: 21,
             accepted_ns: 21,
         };
@@ -12015,11 +11955,22 @@ mod tests {
     }
 
     fn live_edit_size(owner: &mut super::fixture::OwnerFixture, value: f32, phase: layer_ui::ContactPhase, gesture_id: u64) {
-        let context = owner.session().state().toolbar_context();
-        owner.dispatch(UiAction::ToolbarEdit {
-            context,
-            action: Box::new(UiAction::ToolSettingContact { id: "size".into(), phase, value: Some(value), gesture_id }),
-        });
+        let cid = layer_ui::ContactId::new(1, std::num::NonZeroU64::new(gesture_id.max(1)).unwrap());
+        let contact = UiAction::ToolSettingContact { id: "size".into(), phase, value: Some(value), gesture_id: 0 };
+        let action = match phase {
+            layer_ui::ContactPhase::Down => {
+                let change = layer_ui::UiChange { revision: owner.session().state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+                let snap = layer_ui::UiSnapshot::from_state(owner.session().state(), change, 0)
+                    .publish_session(&mut owner.app_mut().rt.session, change, 0);
+                let source = snap.controls.find_action(layer_ui::ControlSurface::Toolbar, &UiAction::SetToolSetting { id: "size".into(), value: 0.0 }).unwrap();
+                let turn = owner.session().state().phone.turn_generation;
+                layer_ui::ControlInput::down(source, cid, turn, contact)
+            }
+            layer_ui::ContactPhase::Move => layer_ui::ControlInput::moved(cid, contact),
+            layer_ui::ContactPhase::Up => layer_ui::ControlInput::up(cid, contact),
+            layer_ui::ContactPhase::Cancel => layer_ui::ControlInput::cancel(cid),
+        };
+        owner.dispatch(action);
     }
 
     fn live_edit_turn_trace(preset: layer_core::DefaultBrushPreset, stroke: [f32; 3], lag: usize) -> (String, Vec<(bool, bool)>) {
@@ -12340,49 +12291,48 @@ mod tests {
 
     #[test]
     fn continuous_action_key_coalesces_wrapped_canvas_bar_moves_by_context_and_gesture() {
-        let ctx1 = layer_ui::CanvasBarContext { generation: 1, kind: layer_ui::CanvasBarKind::Settings };
-        let ctx2 = layer_ui::CanvasBarContext { generation: 2, kind: layer_ui::CanvasBarKind::Settings };
-        let move_action = |ctx, value, gesture_id, phase| UiAction::CanvasBarEdit {
-            context: ctx,
-            action: Box::new(UiAction::ToolSettingContact {
-                id: "tolerance".into(),
-                value: Some(value),
-                phase,
-                gesture_id,
-            }),
-        };
+        let cid1 = layer_ui::ContactId::new(1, std::num::NonZeroU64::new(5).unwrap());
+        let cid2 = layer_ui::ContactId::new(2, std::num::NonZeroU64::new(5).unwrap());
+        let cid3 = layer_ui::ContactId::new(1, std::num::NonZeroU64::new(6).unwrap());
+        let source = layer_ui::ControlRef { revision: 1, surface: layer_ui::ControlSurface::SettingsBar as u32, slot: 0 };
+        let setting = |phase, value| UiAction::ToolSettingContact { id: "tolerance".into(), phase, value: Some(value), gesture_id: 0 };
+        let move_action = |cid, value| layer_ui::ControlInput::moved(cid, setting(layer_ui::ContactPhase::Move, value));
         assert_eq!(
-            continuous_action_key(&move_action(ctx1, 0.2, 5, ContactPhase::Move)),
-            continuous_action_key(&move_action(ctx1, 0.7, 5, ContactPhase::Move)),
+            continuous_action_key(&move_action(cid1, 0.2)),
+            continuous_action_key(&move_action(cid1, 0.7)),
         );
         assert_ne!(
-            continuous_action_key(&move_action(ctx1, 0.2, 5, ContactPhase::Move)),
-            continuous_action_key(&move_action(ctx2, 0.7, 5, ContactPhase::Move)),
+            continuous_action_key(&move_action(cid1, 0.2)),
+            continuous_action_key(&move_action(cid2, 0.7)),
         );
         assert_ne!(
-            continuous_action_key(&move_action(ctx1, 0.2, 5, ContactPhase::Move)),
-            continuous_action_key(&move_action(ctx1, 0.7, 6, ContactPhase::Move)),
+            continuous_action_key(&move_action(cid1, 0.2)),
+            continuous_action_key(&move_action(cid3, 0.7)),
         );
-        for phase in [ContactPhase::Down, ContactPhase::Up, ContactPhase::Cancel] {
-            assert_eq!(continuous_action_key(&move_action(ctx1, 0.2, 5, phase)), None);
+        for action in [
+            layer_ui::ControlInput::down(source, cid1, 0, setting(layer_ui::ContactPhase::Down, 0.2)),
+            layer_ui::ControlInput::up(cid1, setting(layer_ui::ContactPhase::Up, 0.2)),
+            layer_ui::ControlInput::cancel(cid1),
+            layer_ui::ControlInput::activate(source, UiAction::SetToolSetting { id: "tolerance".into(), value: 0.2 }),
+        ] {
+            assert_eq!(continuous_action_key(&action), None);
         }
-        let target = layer_ui::GradientDestination::Tool { epoch: 1 };
-        let grad_move = |ctx, pos, index| UiAction::CanvasBarEdit {
-            context: ctx,
-            action: Box::new(target.edit_action(
+        let grad_move = |cid, pos, index| layer_ui::ControlInput::moved(
+            cid,
+            layer_ui::GradientDestination::Tool { epoch: 1 }.edit_action(
                 layer_ui::GradientEdit::Stop { index: Some(index), position: pos, color: None, remove: false },
-                Some(ContactPhase::Move),
-            )),
-        };
+                None,
+            ),
+        );
         assert_eq!(
-            continuous_action_key(&grad_move(ctx1, 0.25, 1)),
-            continuous_action_key(&grad_move(ctx1, 0.65, 1)),
+            continuous_action_key(&grad_move(cid1, 0.25, 1)),
+            continuous_action_key(&grad_move(cid1, 0.65, 1)),
         );
         assert_ne!(
-            continuous_action_key(&grad_move(ctx1, 0.25, 1)),
-            continuous_action_key(&grad_move(ctx1, 0.65, 2)),
+            continuous_action_key(&grad_move(cid1, 0.25, 1)),
+            continuous_action_key(&grad_move(cid3, 0.65, 2)),
         );
-        assert!(is_continuous_document_edit(&grad_move(ctx1, 0.25, 1)));
+        assert!(is_continuous_document_edit(&grad_move(cid1, 0.25, 1)));
     }
 
     struct BrowserClock(Mutex<(u64, HostFrame)>);

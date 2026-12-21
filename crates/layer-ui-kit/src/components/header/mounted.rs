@@ -227,6 +227,7 @@ pub struct HeaderContent<'a> {
     pub zen_icon: &'static str,
     pub geometry: &'a HeaderGeometry,
     pub tools: &'a [layer_ui::HeaderItemView],
+    pub header_offers: Option<&'a layer_ui::Offers>,
     pub color_pair: Option<ColorPair>,
     pub drawer: Option<(u32, layer_ui::DrawerSource)>,
     pub zen_hidden: bool,
@@ -441,7 +442,9 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                 let (icon, enabled, selected, drawer_open, has_variants) = header_tool_state(item, view,
                     model.fullscreen, content.settings_open, content.drawer.is_some_and(|(item, _)| item == id), open_menu);
                 let part = if item == I::Menu { P::MenuButton(AM::Primary) } else { P::Item { id, item } };
-                let st = controls.bind_header(out, part, rect, live.then_some(enabled || has_variants), ch, || {
+                let offered = !matches!(item, I::Tool { .. }) || view.is_some_and(|v| v.menu)
+                    || content.header_offers.is_some_and(|o| o.offers_header_item(id));
+                let st = controls.bind_header(out, part, rect, live.then_some(offered && (enabled || has_variants)), ch, || {
                     if item == I::Menu { return menu_button_node(loc, AM::Primary, rect); }
                     let mut node = toggle_button(format!("header-item-{id}"),
                         view.map_or_else(|| item.localized_label(loc), |v| v.label.clone()), rect, selected, enabled || has_variants);

@@ -327,9 +327,13 @@ fn layer_choices_that_overtake_the_pen_up_apply_once_the_stroke_lands() {
     s.pen(event(&s, 1, PenPhase::Down, 0.5));
     s.pen(event(&s, 2, PenPhase::Move, 0.5));
     s.frame(2, 2).unwrap();
+    let opacity = s.test_wrap_control(
+        crate::ControlSurface::LayerProperties,
+        UiAction::Effect { action: crate::EffectAction::LayerOpacity { layer: id, opacity: 0.5 } },
+    ).unwrap();
     for action in [UiAction::Layer { action: LayerAction::SelectRow { id: group_id, extend: false, toggle: false } },
         UiAction::SetLayerVisibility { id: group_id, visible: false },
-        UiAction::SetLayerOpacity { id: Some(id), opacity: 0.5 }] {
+        opacity] {
         s.dispatch_user_action(action).unwrap();
     }
     s.frame(3, 3).unwrap();

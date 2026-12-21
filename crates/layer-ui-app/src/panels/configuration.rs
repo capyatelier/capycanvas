@@ -95,9 +95,9 @@ fn paint_field(ctx: &mut PanelContentContext<'_>, view: &layer_ui::PanelControlV
         ConfigurationField::SizePresets => {
             let grid = BrushSizeGrid::new(rect.width, false, true, &ctx.theme.metrics);
             let brush = &snapshot.brush;
-            let current = layer_ui_kit::components::brush_slider::toolbar_binding_value(
-                layer_ui::ToolbarNumericBinding::BrushSize, &brush.tool_settings, brush.brush.diameter, brush.brush.opacity,
-            );
+            let current = layer_ui::ToolbarNumericBinding::BrushSize
+                .bound_setting(&brush.tool_settings)
+                .map_or(brush.brush.diameter, |s| s.value);
             for (index, preset, tile) in grid.visible(rect, 0.0) {
                 let selected = (current - preset.value).abs() < super::sizes::POLICY_PRESET_MATCH_EPSILON;
                 let state = ctx.action_state(key(1 + index as u64), true).with(Interaction::SELECTED, selected);

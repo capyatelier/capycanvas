@@ -49,6 +49,14 @@ fn draw_live_stroke(s: &mut UiSession<Recorder>, start_ns: u64) {
     live_frame(s, ts + 16_000_000);
 }
 
+fn test_setting_action(id: &str, phase: ContactPhase, value: f32) -> UiAction {
+    UiAction::ToolSettingContact { id: id.into(), phase, value: Some(value), gesture_id: 0 }
+}
+
+fn test_setting_ref(s: &mut UiSession<Recorder>, surface: ControlSurface, id: &str) -> ControlRef {
+    s.test_controls().find_action(surface, &test_setting_action(id, ContactPhase::Down, 0.0)).unwrap()
+}
+
 fn select_dry_paintbrush(s: &mut UiSession<Recorder>) {
     s.dispatch(UiAction::SelectBrush {
         id: DefaultBrushPreset::Paintbrush as u32,
@@ -78,27 +86,12 @@ fn edit_last_stroke_available_and_works_on_web_and_native() {
     invoke(&mut web, CommandId::EditLastStroke);
     assert!(web.command(CommandId::EditLastStroke).selected);
 
-    let ctx = web.state.toolbar_context();
-    web.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Down,
-            value: Some(24.0),
-            gesture_id: 1,
-        }),
-    })
-    .unwrap();
-    web.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Move,
-            value: Some(64.0),
-            gesture_id: 1,
-        }),
-    })
-    .unwrap();
+    let size_ref = test_setting_ref(&mut web, ControlSurface::Toolbar, "size");
+    let cid = UiSession::<Recorder>::test_contact_id(1);
+    web.dispatch(ControlInput::down(size_ref, cid, web.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, 24.0)))
+        .unwrap();
+    web.dispatch(ControlInput::moved(cid, test_setting_action("size", ContactPhase::Move, 64.0)))
+        .unwrap();
     live_frame(&mut web, 1_200_000_000);
     assert!(
         web.engine.backend().live_preview_submits > 0,
@@ -114,16 +107,8 @@ fn edit_last_stroke_available_and_works_on_web_and_native() {
         "Preview drag must not leave a settle pending"
     );
 
-    web.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Up,
-            value: Some(64.0),
-            gesture_id: 1,
-        }),
-    })
-    .unwrap();
+    web.dispatch(ControlInput::up(cid, test_setting_action("size", ContactPhase::Up, 64.0)))
+        .unwrap();
     live_frame(&mut web, 1_250_000_000);
     live_frame(&mut web, 1_300_000_000);
     assert!(!web.engine.live_edit_settle_pending());
@@ -143,27 +128,12 @@ fn edit_last_stroke_stalled_readback_keeps_ui_responsive_on_web() {
     invoke(&mut web, CommandId::EditLastStroke);
     web.engine.backend_mut().hold_captures = true;
 
-    let ctx = web.state.toolbar_context();
-    web.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Down,
-            value: Some(48.0),
-            gesture_id: 7,
-        }),
-    })
-    .unwrap();
-    web.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Up,
-            value: Some(72.0),
-            gesture_id: 7,
-        }),
-    })
-    .unwrap();
+    let size_ref = test_setting_ref(&mut web, ControlSurface::Toolbar, "size");
+    let cid = UiSession::<Recorder>::test_contact_id(7);
+    web.dispatch(ControlInput::down(size_ref, cid, web.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, 48.0)))
+        .unwrap();
+    web.dispatch(ControlInput::up(cid, test_setting_action("size", ContactPhase::Up, 72.0)))
+        .unwrap();
     live_frame(&mut web, 1_100_000_000);
     assert!(web.engine.live_edit_settle_pending());
     assert_eq!(web.engine.backend().held_publications.len(), 1);
@@ -287,42 +257,19 @@ fn edit_last_stroke_slider_drag_records_one_brush_undo_step_and_one_document_ste
 
     let doc_checkpoint_after_stroke = s.engine.checkpoint();
     let initial_size = s.engine.configured_brush().diameter;
-    let ctx = s.state.toolbar_context();
+    let size_ref = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
+    let cid = UiSession::<Recorder>::test_contact_id(42);
 
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Down,
-            value: Some(initial_size),
-            gesture_id: 42,
-        }),
-    })
-    .unwrap();
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Move,
-            value: Some(54.0),
-            gesture_id: 42,
-        }),
-    })
-    .unwrap();
+    s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, initial_size)))
+        .unwrap();
+    s.dispatch(ControlInput::moved(cid, test_setting_action("size", ContactPhase::Move, 54.0)))
+        .unwrap();
     live_frame(&mut s, 200_000_000);
     assert!(s.engine.backend().live_preview_submits >= 1);
     assert!(!s.brush_history.can(false));
 
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Up,
-            value: Some(54.0),
-            gesture_id: 42,
-        }),
-    })
-    .unwrap();
+    s.dispatch(ControlInput::up(cid, test_setting_action("size", ContactPhase::Up, 54.0)))
+        .unwrap();
     live_frame(&mut s, 220_000_000);
     live_frame(&mut s, 240_000_000);
     assert!(s.engine.backend().live_settle_submits >= 1);
@@ -355,19 +302,11 @@ fn edit_last_stroke_slider_drag_records_one_brush_undo_step_and_one_document_ste
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
     draw_live_stroke(&mut s, 300_000_000);
     let undo_before_closed_drag = s.brush_history.can(false);
-    let ctx2 = s.state.toolbar_context();
-    for (phase, val) in [(ContactPhase::Down, Some(22.0)), (ContactPhase::Move, Some(64.0)), (ContactPhase::Up, Some(64.0))] {
-        s.dispatch(UiAction::ToolbarEdit {
-            context: ctx2,
-            action: Box::new(UiAction::ToolSettingContact {
-                id: "size".into(),
-                phase,
-                value: val,
-                gesture_id: 43,
-            }),
-        })
-        .unwrap();
-    }
+    let size_ref2 = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
+    let cid2 = UiSession::<Recorder>::test_contact_id(43);
+    s.dispatch(ControlInput::down(size_ref2, cid2, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, 22.0))).unwrap();
+    s.dispatch(ControlInput::moved(cid2, test_setting_action("size", ContactPhase::Move, 64.0))).unwrap();
+    s.dispatch(ControlInput::up(cid2, test_setting_action("size", ContactPhase::Up, 64.0))).unwrap();
     assert_eq!(s.brush_history.can(false), undo_before_closed_drag);
 }
 
@@ -394,9 +333,18 @@ fn edit_last_stroke_keeps_each_released_preview_until_its_settled_stroke_is_draw
         }
         (waiting, drawn)
     };
-    let contact = |s: &mut UiSession<Recorder>, gesture_id, id: &str, phase, value| {
-        let action = Box::new(UiAction::ToolSettingContact { id: id.into(), phase, value: Some(value), gesture_id });
-        s.dispatch(UiAction::ToolbarEdit { context: s.state.toolbar_context(), action }).unwrap();
+    let contact = |s: &mut UiSession<Recorder>, gesture_id: u64, id: &str, phase, value| {
+        let cid = UiSession::<Recorder>::test_contact_id(gesture_id);
+        let action = match phase {
+            ContactPhase::Down => {
+                let source = test_setting_ref(s, ControlSurface::BrushSettings, id);
+                ControlInput::down(source, cid, s.state.phone.turn_generation, test_setting_action(id, ContactPhase::Down, value))
+            }
+            ContactPhase::Move => ControlInput::moved(cid, test_setting_action(id, ContactPhase::Move, value)),
+            ContactPhase::Up => ControlInput::up(cid, test_setting_action(id, ContactPhase::Up, value)),
+            ContactPhase::Cancel => ControlInput::cancel(cid),
+        };
+        s.dispatch(action).unwrap();
     };
 
     let wet = ["dilution", "charge", "attack", "pull", "charge_depletion", "blur", "wetness_jitter"];
@@ -427,19 +375,21 @@ fn edit_last_stroke_keeps_each_released_preview_until_its_settled_stroke_is_draw
         assert_eq!(settle(&mut s), (None, Some(Settle)), "undo {}", setting.id);
     }
 
-    let phone = |s: &mut UiSession<Recorder>, phase, gesture_id| {
-        let control = ToolbarControl::BrushSizeSlider;
-        s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control, phase, gesture_id } }).unwrap();
-    };
+    s.set_viewport([390., 844.], [390, 844]).unwrap();
+    if !s.edit_last_stroke.enabled {
+        invoke(&mut s, CommandId::EditLastStroke);
+    }
     let size = s.engine.configured_brush().diameter;
-    phone(&mut s, ContactPhase::Down, 1000);
-    contact(&mut s, 1000, "size", ContactPhase::Down, size);
-    contact(&mut s, 1000, "size", ContactPhase::Move, 64.0);
+    let rail_ref = s.test_controls().resolve_phone_slider(0).unwrap().edit;
+    let rail_cid = UiSession::<Recorder>::test_contact_id(1000);
+    s.dispatch(ControlInput::down(rail_ref, rail_cid, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, size))).unwrap();
+    s.dispatch(ControlInput::moved(rail_cid, test_setting_action("size", ContactPhase::Move, 64.0))).unwrap();
     live_frame(&mut s, 0);
-    contact(&mut s, 1000, "size", ContactPhase::Up, 64.0);
-    phone(&mut s, ContactPhase::Up, 1000);
+    s.dispatch(ControlInput::up(rail_cid, test_setting_action("size", ContactPhase::Up, 64.0))).unwrap();
     invoke(&mut s, CommandId::EditLastStroke);
     assert_eq!(settle(&mut s), (Some(Preview), Some(Settle)), "phone slider, then the mode turned off");
+    s.set_viewport([1000., 1000.], [1000, 1000]).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     invoke(&mut s, CommandId::EditLastStroke);
 
     let key = crate::BrushCurveKey::Input(crate::PenInput::Pressure);
@@ -509,40 +459,17 @@ fn edit_last_stroke_reset_applies_explicit_default_and_cancel_leaves_no_history(
     live_frame(&mut s, 210_000_000);
     assert!((s.engine.live_edit_accepted_brush().unwrap().hardness - default_hardness).abs() < 1e-4);
 
-    let ctx = s.state.toolbar_context();
+    let size_ref = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
+    let cid = UiSession::<Recorder>::test_contact_id(99);
     let before_size = s.engine.configured_brush().diameter;
     let before_step = s.brush_history.latest_step_id();
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Down,
-            value: Some(before_size),
-            gesture_id: 99,
-        }),
-    })
-    .unwrap();
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Move,
-            value: Some(88.0),
-            gesture_id: 99,
-        }),
-    })
-    .unwrap();
+    s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, before_size)))
+        .unwrap();
+    s.dispatch(ControlInput::moved(cid, test_setting_action("size", ContactPhase::Move, 88.0)))
+        .unwrap();
     live_frame(&mut s, 230_000_000);
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Cancel,
-            value: None,
-            gesture_id: 99,
-        }),
-    })
-    .unwrap();
+    s.dispatch(ControlInput::cancel(cid))
+        .unwrap();
     live_frame(&mut s, 250_000_000);
     assert_eq!(s.engine.configured_brush().diameter, before_size);
     assert_eq!(s.brush_history.latest_step_id(), before_step);
@@ -1299,6 +1226,7 @@ fn edit_last_stroke_phone_and_toolbar_cancel_stream_commits_no_settle() {
     let mut s = session(Platform::Gtk);
     select_dry_paintbrush(&mut s);
     draw_live_stroke(&mut s, 10_000_000);
+    s.set_viewport([390., 844.], [390, 844]).unwrap();
     invoke(&mut s, CommandId::EditLastStroke);
     let mut ts = 60_000_000u64;
     live_frame(&mut s, ts);
@@ -1306,57 +1234,17 @@ fn edit_last_stroke_phone_and_toolbar_cancel_stream_commits_no_settle() {
     let origin = s.engine.configured_brush().diameter;
     let checkpoint_before = s.engine.checkpoint();
     let settles_before = s.engine.backend().live_settle_submits;
-    let ctx = s.state.toolbar_context();
-    let gid = 0x03u64 << 56 | 11;
+    let rail_ref = s.test_controls().resolve_phone_slider(0).unwrap().edit;
+    let cid = UiSession::<Recorder>::test_contact_id(11);
 
-    s.dispatch(UiAction::Phone {
-        action: PhoneAction::Slider {
-            control: ToolbarControl::BrushSizeSlider,
-            phase: ContactPhase::Down,
-            gesture_id: gid,
-        },
-    })
-    .unwrap();
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Down,
-            value: Some(origin),
-            gesture_id: gid,
-        }),
-    })
-    .unwrap();
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Move,
-            value: Some(64.0),
-            gesture_id: gid,
-        }),
-    })
-    .unwrap();
+    s.dispatch(ControlInput::down(rail_ref, cid, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, origin)))
+        .unwrap();
+    s.dispatch(ControlInput::moved(cid, test_setting_action("size", ContactPhase::Move, 64.0)))
+        .unwrap();
     ts += 16_000_000;
     live_frame(&mut s, ts);
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Cancel,
-            value: Some(origin),
-            gesture_id: gid,
-        }),
-    })
-    .unwrap();
-    s.dispatch(UiAction::Phone {
-        action: PhoneAction::Slider {
-            control: ToolbarControl::BrushSizeSlider,
-            phase: ContactPhase::Cancel,
-            gesture_id: gid,
-        },
-    })
-    .unwrap();
+    s.dispatch(ControlInput::cancel(cid))
+        .unwrap();
     for _ in 0..3 {
         ts += 16_000_000;
         live_frame(&mut s, ts);
@@ -1750,27 +1638,12 @@ fn edit_last_stroke_refused_settle_does_not_trap_preset_selection() {
     draw_live_stroke(&mut s, 10_000_000);
     assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
 
-    let context = s.state.toolbar_context();
-    s.dispatch(UiAction::ToolbarEdit {
-        context,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Down,
-            value: Some(s.engine.configured_brush().diameter),
-            gesture_id: 1,
-        }),
-    })
-    .unwrap();
-    s.dispatch(UiAction::ToolbarEdit {
-        context,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Up,
-            value: Some(64.0),
-            gesture_id: 1,
-        }),
-    })
-    .unwrap();
+    let size_ref = test_setting_ref(&mut s, ControlSurface::Toolbar, "size");
+    let cid = UiSession::<Recorder>::test_contact_id(1);
+    s.dispatch(ControlInput::down(size_ref, cid, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, s.engine.configured_brush().diameter)))
+        .unwrap();
+    s.dispatch(ControlInput::up(cid, test_setting_action("size", ContactPhase::Up, 64.0)))
+        .unwrap();
     assert!(s.engine.live_edit_settle_pending());
     s.engine.backend_mut().refuse_memory = true;
     live_frame(&mut s, 100_000_000);
@@ -1861,104 +1734,50 @@ fn edit_last_stroke_stale_paired_cancel_stale_context_and_disabled_up_do_not_clo
     let mut s = session(Platform::Gtk);
     select_dry_paintbrush(&mut s);
     draw_live_stroke(&mut s, 10_000_000);
+    s.set_viewport([390., 844.], [390, 844]).unwrap();
     invoke(&mut s, CommandId::EditLastStroke);
     let mut ts = 60_000_000u64;
     live_frame(&mut s, ts);
 
     let origin = s.engine.configured_brush().diameter;
-    let ctx = s.state.toolbar_context();
-    let gid_a = 0x03u64 << 56 | 21;
-    let gid_b = 0x03u64 << 56 | 22;
+    let rail_ref = s.test_controls().resolve_phone_slider(0).unwrap().edit;
+    let cid_a = UiSession::<Recorder>::test_contact_id(21);
+    let cid_b = UiSession::<Recorder>::test_contact_id(22);
 
-    s.dispatch(UiAction::Phone {
-        action: PhoneAction::Slider {
-            control: ToolbarControl::BrushSizeSlider,
-            phase: ContactPhase::Down,
-            gesture_id: gid_b,
-        },
-    })
-    .unwrap();
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Down,
-            value: Some(origin),
-            gesture_id: gid_b,
-        }),
-    })
-    .unwrap();
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Move,
-            value: Some(72.0),
-            gesture_id: gid_b,
-        }),
-    })
-    .unwrap();
+    s.dispatch(ControlInput::down(rail_ref, cid_b, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, origin)))
+        .unwrap();
+    s.dispatch(ControlInput::moved(cid_b, test_setting_action("size", ContactPhase::Move, 72.0)))
+        .unwrap();
     ts += 16_000_000;
     live_frame(&mut s, ts);
 
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Cancel,
-            value: Some(origin),
-            gesture_id: gid_a,
-        }),
-    })
-    .unwrap();
-    s.dispatch(UiAction::Phone {
-        action: PhoneAction::Slider {
-            control: ToolbarControl::BrushSizeSlider,
-            phase: ContactPhase::Cancel,
-            gesture_id: gid_a,
-        },
-    })
-    .unwrap();
+    s.dispatch(ControlInput::cancel(cid_a))
+        .unwrap();
     assert_eq!(
         s.engine.configured_brush().diameter,
         72.0,
-        "stale drag A's paired Cancel actions must not kill active drag B"
+        "stale drag A's Cancel must not kill active drag B"
     );
     assert!(
         s.state.phone.slider.is_some(),
         "stale drag A's Cancel must not clear active drag B's phone slider capture"
     );
 
-    let mut stale_ctx = ctx;
-    stale_ctx.generation = stale_ctx.generation.wrapping_add(1);
-    s.dispatch(UiAction::ToolbarEdit {
-        context: stale_ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Cancel,
-            value: Some(origin),
-            gesture_id: gid_a,
-        }),
-    })
-    .unwrap();
+    let stale_ref = ControlRef { revision: rail_ref.revision.wrapping_add(1), ..rail_ref };
+    s.dispatch(ControlInput::down(stale_ref, cid_a, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, origin)))
+        .unwrap();
+    s.dispatch(ControlInput::cancel(cid_a))
+        .unwrap();
     assert_eq!(
         s.engine.configured_brush().diameter,
         72.0,
-        "a stale toolbar context Cancel must not kill active drag B"
+        "a stale control Down or Cancel must not kill active drag B"
     );
 
     invoke(&mut s, CommandId::EditLastStroke);
     assert_eq!(s.engine.configured_brush().diameter, origin);
-    s.dispatch(UiAction::ToolbarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "size".into(),
-            phase: ContactPhase::Up,
-            value: Some(72.0),
-            gesture_id: gid_b,
-        }),
-    })
-    .unwrap();
+    s.dispatch(ControlInput::up(cid_b, test_setting_action("size", ContactPhase::Up, 72.0)))
+        .unwrap();
     assert_eq!(
         s.engine.configured_brush().diameter,
         origin,
@@ -2067,28 +1886,13 @@ fn edit_last_stroke_works_for_wet_and_smudge_stamp_brushes() {
         assert!(bar.active && bar.status.is_none(), "{preset:?}: expected active bar without unavailable status, got {bar:?}");
 
         s.dispatch(UiAction::SetColor { rgba: [0.1, 0.9, 0.2, 1.0] }).unwrap();
-        let ctx = s.state.toolbar_context();
         for (gesture_id, id, value) in [(1u64, "size", 160.0), (2u64, strength_id, strength_value)] {
-            s.dispatch(UiAction::ToolbarEdit {
-                context: ctx,
-                action: Box::new(UiAction::ToolSettingContact {
-                    id: id.into(),
-                    phase: ContactPhase::Down,
-                    value: Some(value),
-                    gesture_id,
-                }),
-            })
-            .unwrap();
-            s.dispatch(UiAction::ToolbarEdit {
-                context: ctx,
-                action: Box::new(UiAction::ToolSettingContact {
-                    id: id.into(),
-                    phase: ContactPhase::Move,
-                    value: Some(value),
-                    gesture_id,
-                }),
-            })
-            .unwrap();
+            let source = test_setting_ref(&mut s, ControlSurface::Toolbar, id);
+            let cid = UiSession::<Recorder>::test_contact_id(gesture_id);
+            s.dispatch(ControlInput::down(source, cid, s.state.phone.turn_generation, test_setting_action(id, ContactPhase::Down, value)))
+                .unwrap();
+            s.dispatch(ControlInput::moved(cid, test_setting_action(id, ContactPhase::Move, value)))
+                .unwrap();
             let mut ts = 100_000_000 + gesture_id * 100_000_000;
             for _ in 0..32 {
                 live_frame(&mut s, ts);
@@ -2098,16 +1902,8 @@ fn edit_last_stroke_works_for_wet_and_smudge_stamp_brushes() {
                 }
             }
             assert!(s.engine.backend().live_preview_submits > 0, "{preset:?} {id}: preview submitted");
-            s.dispatch(UiAction::ToolbarEdit {
-                context: ctx,
-                action: Box::new(UiAction::ToolSettingContact {
-                    id: id.into(),
-                    phase: ContactPhase::Up,
-                    value: Some(value),
-                    gesture_id,
-                }),
-            })
-            .unwrap();
+            s.dispatch(ControlInput::up(cid, test_setting_action(id, ContactPhase::Up, value)))
+                .unwrap();
             for _ in 0..32 {
                 live_frame(&mut s, ts);
                 ts += 16_000_000;
@@ -2133,14 +1929,10 @@ fn edit_last_stroke_works_for_wet_and_smudge_stamp_brushes() {
 fn edit_last_stroke_second_quick_release_settles_after_the_first_without_other_input() {
     use layer_core::raster::{RasterData, RasterPlane, RasterTile, TILE_SIZE, TileBlob, TileKey};
     let release = |s: &mut UiSession<Recorder>, value: f32, gesture_id: u64| {
-        let ctx = s.state.toolbar_context();
-        for phase in [ContactPhase::Down, ContactPhase::Up] {
-            s.dispatch(UiAction::ToolbarEdit {
-                context: ctx,
-                action: Box::new(UiAction::ToolSettingContact { id: "size".into(), phase, value: Some(value), gesture_id }),
-            })
-            .unwrap();
-        }
+        let source = test_setting_ref(s, ControlSurface::Toolbar, "size");
+        let cid = UiSession::<Recorder>::test_contact_id(gesture_id);
+        s.dispatch(ControlInput::down(source, cid, s.state.phone.turn_generation, test_setting_action("size", ContactPhase::Down, value))).unwrap();
+        s.dispatch(ControlInput::up(cid, test_setting_action("size", ContactPhase::Up, value))).unwrap();
     };
     for platform in [Platform::Gtk, Platform::Web] {
         for preset in [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::HogFlat] {

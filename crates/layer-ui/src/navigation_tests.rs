@@ -905,12 +905,14 @@ mod navigation_controls {
                     }
                 }
             }
-            let context = s.state.toolbar_context();
             let action = UiAction::ZoomTool {action:ZoomToolAction::Drag {value:ZoomDrag::Area}};
-            s.dispatch(UiAction::ToolbarEdit {context, action:Box::new(action.clone())}).unwrap();
+            let wrapped = s.test_wrap_control(ControlSurface::ToolPanel, action).unwrap();
+            s.dispatch(wrapped.clone()).unwrap();
             assert_eq!(s.state.settings.zoom_tool.drag, ZoomDrag::Area);
+            let scrub = s.test_wrap_control(ControlSurface::ToolPanel, UiAction::ZoomTool { action: ZoomToolAction::Smooth { direction: ZoomDirection::Horizontal } }).unwrap();
             invoke(&mut s, CommandId::Hand);
-            assert!(s.dispatch(UiAction::ToolbarEdit {context, action:Box::new(action)}).is_err());
+            s.dispatch(scrub).unwrap();
+            assert_eq!(s.state.settings.zoom_tool.drag, ZoomDrag::Area);
             let layout = WorkspacePreset::Illustrator.layout(platform);
             let controls = layout.panel(Panel::Toolbar).unwrap().tiles();
             assert!(controls.iter().any(|tile|tile.control==ToolbarControl::Command {command:CommandId::Zoom}));

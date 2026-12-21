@@ -467,7 +467,7 @@ impl WorkspaceController {
             return crate::phone::handle_sheet_grip_pointer(state, layout, ev, on_phone_grip, false);
         }
         if let Some(P::PhoneSheetFilterAction { context, target, enabled }) = target {
-            return crate::phone::footer_target_pointer_update(state.snapshot.as_deref(), context, target, enabled, ev, hit, hit_rect);
+            return crate::phone::footer_target_pointer_update((state.presented_snapshot(layout), state.snapshot.as_deref()), context, target, enabled, ev, hit, hit_rect);
         }
         if matches!(target, Some(P::CanvasViewInfo)) { return ctk::button_pointer_update(ev, || state.workspace.zoom.toggle()); }
         if let Some(snap) = state.snapshot.clone() {

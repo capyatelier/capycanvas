@@ -364,10 +364,9 @@ mod clipboard_checks {
     fn contact_sizes_across_brush_change(deferred: bool, during_contact: bool, toolbar: bool) -> Vec<Vec<[f32; 2]>> {
         let mut s = clip_session();
         let resize = |s: &mut UiSession<Recorder>, value: f32| {
-            let action = if toolbar { UiAction::ToolbarEdit {
-                context: s.state().toolbar_context(),
-                action: Box::new(UiAction::SetToolSetting { id: "size".into(), value }),
-            } } else { UiAction::SetBrushSize { value } };
+            let action = if toolbar {
+                s.test_wrap_control(ControlSurface::ToolPanel, UiAction::SetToolSetting { id: "size".into(), value }).unwrap()
+            } else { UiAction::SetBrushSize { value } };
             s.dispatch(action).unwrap();
         };
         resize(&mut s, 19.);

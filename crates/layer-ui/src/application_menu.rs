@@ -46,7 +46,7 @@ impl ApplicationLink {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplicationMenu {
     File,
@@ -59,7 +59,7 @@ pub enum ApplicationMenu {
     Window,
     Primary,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", content = "menu", rename_all = "snake_case")]
 pub enum MenuPageId { Application(ApplicationMenu), Drawings, Workspaces, OneFingerDrag }
 impl ApplicationMenu {

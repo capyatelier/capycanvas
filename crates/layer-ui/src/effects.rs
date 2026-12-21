@@ -1390,6 +1390,15 @@ impl EffectGesture {
     pub(super) fn is_trial(&self) -> bool {
         matches!(self.original, PropertyBaseline::Trial { .. })
     }
+    pub(super) fn matches_target(&self, layer: u64, key: &str, layer_opacity: bool, trial_serial: Option<u64>) -> bool {
+        occurrence_token(self.original.occurrence()) == layer
+            && self.key == key
+            && self.layer_opacity == layer_opacity
+            && match self.original {
+                PropertyBaseline::Trial { serial, .. } => trial_serial == Some(serial),
+                _ => trial_serial.is_none(),
+            }
+    }
 }
 impl EffectAction {
     fn sets_path_property(&self) -> bool {

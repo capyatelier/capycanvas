@@ -569,7 +569,7 @@ impl LayersPanel {
         self.rename.ime(ime)
     }
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
-        let mut resp = cancel_slider_group(&mut self.sliders);
+        let mut resp = cancel_slider_group(&mut self.sliders, false);
         resp.merge(self.scroll.cancel_drag());
         if let Some(sweep) = self.eye_sweep.take() {
             let mut upd = Update::consumed().with_release();
@@ -670,7 +670,7 @@ impl PanelModule for LayersPanel {
             PanelEvent::Activate { part, hit_rect, ctx } => Self::open_footer_more(part, hit_rect, ctx),
             PanelEvent::Key { key, focused, .. } => self.handle_key(key, focused),
             PanelEvent::Ime(i) => self.handle_ime(i),
-            PanelEvent::FocusLost(node) if node == self.rename.node() => self.rename.commit_on_focus_lost(),
+            PanelEvent::FocusLost(node, _) if node == self.rename.node() => self.rename.commit_on_focus_lost(),
 
             PanelEvent::Reconcile { snapshot: s, scale } => { self.reconcile_layers(s, scale, false); Update::ignored() }
             _ => Update::ignored(),
@@ -1017,13 +1017,21 @@ mod tests {
                 let drag = |phase, fraction, time| PointerEvent::mouse(MouseButton::Primary, phase,
                     [track.x + track.width * fraction, midway(track)[1]], VIEWPORT, time);
                 let down = host.dispatch_pointer(drag(PointerPhase::Down, 0.75, 10));
-                assert!(down.ui_actions().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gesture { .. } })));
+                assert!(down.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Down { .. } })));
                 let _ = host.dispatch_pointer(drag(PointerPhase::Move, 0.25, 20));
                 let up = host.dispatch_pointer(drag(PointerPhase::Up, 0.25, 30));
-                assert!(up.ui_actions().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gesture { action, .. } }
-                    if matches!(action.as_ref(), EffectAction::LayerOpacity { opacity, .. } if (*opacity - 0.25).abs() < 0.03))));
+                assert!(up.ui_actions().any(|a| matches!(
+                    a,
+                    UiAction::Control { input: layer_ui::ControlInput::Up { action, .. } }
+                        if matches!(action.as_ref(), UiAction::Effect { action: EffectAction::Gesture { action, .. } }
+                            if matches!(action.as_ref(), EffectAction::LayerOpacity { opacity, .. } if (*opacity - 0.25).abs() < 0.03))
+                )));
                 let home = KeyPress { keysym: ctk::text_edit::KEYSYM_HOME, utf8: String::new(), modifiers: KeyModifiers::default() };
-                assert!(host.key_event(&home, 40).ui_actions().any(|a| matches!(a, UiAction::SetLayerOpacity { opacity, .. } if *opacity == 0.)));
+                assert!(host.key_event(&home, 40).ui_actions().any(|a| matches!(
+                    a,
+                    UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+                        if matches!(action.as_ref(), UiAction::Effect { action: EffectAction::LayerOpacity { opacity, .. } } if *opacity == 0.)
+                )));
             }
         }
     }
@@ -1194,7 +1202,11 @@ mod tests {
         let _ = host.ime_event(&ctk::ImeEvent { commit: Some("25".into()), ..Default::default() }, 30);
         let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() };
         let commit = host.key_event(&enter, 40);
-        assert!(commit.ui_actions().any(|a| matches!(a, UiAction::SetLayerOpacity { opacity, .. } if (*opacity - 0.25).abs() < 0.001)));
+        assert!(commit.ui_actions().any(|a| matches!(
+            a,
+            UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+                if matches!(action.as_ref(), UiAction::Effect { action: EffectAction::LayerOpacity { opacity, .. } } if (*opacity - 0.25).abs() < 0.001)
+        )));
         assert!(!host.ime_state().enabled);
     }
 
@@ -1261,8 +1273,9 @@ mod tests {
         let mut panel = LayersPanel::new(ScrollAreaKey(1), None);
         let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
         let mut pctx = PanelEventCtx {
-            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, phone_active: false, snapshot: None,
+            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, phone_active: false, snapshot: None, live_snapshot: None,
             hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, outer_scroll: None, scale: 1.0, next_action_seq: &mut seq, bubbles: &mut bubbles,
+            control_surface: None,
         };
         let mut ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 10.0], [400.0, 400.0], 0);
         ev.modifiers = KeyModifiers { ctrl: true, shift: true, ..KeyModifiers::default() };

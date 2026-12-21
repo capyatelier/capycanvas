@@ -2730,7 +2730,11 @@ mod tests {
                         let press = |host: &mut WorkspaceHost, phase, now| host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, *at, viewport, now), seq, None);
                         let _ = press(&mut host, ctk::PointerPhase::Down, now);
                         let up = press(&mut host, ctk::PointerPhase::Up, now + 40_000_000);
-                        assert!(up.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::ActivateHeaderItem { .. })))),
+                        assert!(up.ops.iter().any(|op| matches!(
+                            op,
+                            AppOutputOp::Action(SessionCommand::Ui(UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }))
+                                if matches!(action.as_ref(), UiAction::ActivateHeaderItem { .. })
+                        )),
                             "the Gallery button asks for the gallery: {:?}", up.ops);
                         now += 80_000_000;
                         present(&mut host, &mut seq, *at, now);
@@ -2998,11 +3002,12 @@ mod tests {
             reverse_open_at + 55_000_000,
         );
         let out_open_up = host.dispatch_pointer_for_scene(up_open, 3, None);
-        let activated_gallery = out_open_up.ops.iter().any(|op| {
-            matches!(
-                op,
-                AppOutputOp::Action(SessionCommand::Ui(UiAction::ActivateTile { panel: layer_ui::Panel::Commands, .. }))
-            )
+        let activated_gallery = out_open_up.ops.iter().any(|op| match op {
+            AppOutputOp::Action(SessionCommand::Ui(UiAction::ActivateTile { panel: layer_ui::Panel::Commands, .. })) => true,
+            AppOutputOp::Action(SessionCommand::Ui(UiAction::Control {
+                input: layer_ui::ControlInput::Activate { source, .. },
+            })) => source.surface == layer_ui::ControlSurface::WorkspaceTiles as u32,
+            _ => false,
         });
         assert!(activated_gallery, "Gallery press mid-open must reverse to Gallery: {:?}", out_open_up.ops);
 

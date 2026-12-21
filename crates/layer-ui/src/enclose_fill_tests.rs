@@ -399,7 +399,8 @@ mod enclose_fill_checks {
                                     matches!(option, ToolOption::Choice { id: "selection-source", .. })).unwrap() else { unreachable!() };
                                 assert_eq!(items.len(), 3);
                                 let action = items.iter().find(|item| item.action == UiAction::Invoke { command: source }).unwrap().action.clone();
-                                s.dispatch(UiAction::ToolbarEdit { context: s.state().toolbar_context(), action: Box::new(action) }).unwrap();
+                                let wrapped = s.test_wrap_control(ControlSurface::ToolPanel, action).unwrap();
+                                s.dispatch(wrapped).unwrap();
                                 assert!(s.command(source).selected);
                                 check(&s, s.state().customization.drawer.as_ref().unwrap().tool_set.as_ref().unwrap(), anchor);
                             }
@@ -813,8 +814,8 @@ mod enclose_fill_checks {
                 assert!(actions.contains(&UiAction::Layer { action: LayerAction::Reference { id: occurrence_token(id) } }));
             }
             for action in actions {
-                assert!(s.state.toolbar_edit_allowed(&action));
-                s.dispatch(UiAction::ToolbarEdit { context: s.state.toolbar_context(), action: Box::new(action) }).unwrap();
+                let wrapped = s.test_wrap_control(ControlSurface::ToolPanel, action).unwrap();
+                s.dispatch(wrapped).unwrap();
             }
             assert_eq!(s.engine.document().scene().references().len(), 3);
             invoke(&mut s, CommandId::Undo);

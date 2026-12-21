@@ -185,12 +185,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(crate) fn replace_gated_action(&mut self, action: UiAction) {
-        if self.brush_op_queue.active_action.is_some() {
-            self.brush_op_queue.active_action = Some(action);
-        }
-    }
-
     pub(crate) fn run_gated_dispatch(
         &mut self,
         action: UiAction,

@@ -454,7 +454,25 @@ fn tool_cases(rig: &mut ClaimRig, audit: &mut Audit, cases: &mut Vec<MenuCase>) 
     let host = rig.host(scene);
     audit.rows += 1;
     match panel_parts(&host).into_iter().find(|(panel, part, _)| *panel == Panel::ToolSettings && matches!(part, crate::panels::PanelPart::Menu { source: crate::popup::MenuSource::Frozen(_, model), .. } if Some(&model.title) == selection.as_ref().map(|menu| &menu.title))) {
-        Some((_, _, rect)) => cases.push(MenuCase { row: "Selection panel Select button".into(), gtk: "tool_panels.rs:462".into(), scene, rect, device: Mouse, gesture: Tap, key: "PanelContext".into(), model: selection }),
+        Some((_, _, rect)) => {
+            fn scope_selection(snap: &layer_ui::UiSnapshot, sections: &mut [Vec<layer_ui::ContextMenuItem>]) {
+                for item in sections.iter_mut().flatten() {
+                    if let Some(action) = item.action.take() {
+                        item.action = item.enabled.then(|| {
+                            snap.controls.wrap_action(layer_ui::ControlSurface::ToolPanel, action.clone()).unwrap_or(action)
+                        });
+                    }
+                    if !item.sections.is_empty() {
+                        scope_selection(snap, &mut item.sections);
+                    }
+                }
+            }
+            let scoped_selection = selection.map(|mut menu| {
+                scope_selection(&snap, &mut menu.sections);
+                menu
+            });
+            cases.push(MenuCase { row: "Selection panel Select button".into(), gtk: "tool_panels.rs:462".into(), scene, rect, device: Mouse, gesture: Tap, key: "PanelContext".into(), model: scoped_selection });
+        }
         None => audit.fail("Selection panel Select button", "tool_panels.rs:462", "ctk mounts no Select menu button in the tool settings with a selection tool active"),
     }
     let (scene, snap, viewport, _) = tool_scene("crop-tool", CommandId::Crop);
@@ -974,7 +992,17 @@ fn every_gtk_panel_and_toolbar_item_exists_in_ctk_and_acts_the_same() {
             let anchor = layer_ui::DrawerAnchor::Tile { panel, tile: tile_id };
             let seen = rig.run(Workspace, Mouse, Tap, centre(rect));
             let label = format!("tile {control:?} in {panel:?}");
-            let expected = if opens { format!("ToolVariants {{ anchor: {anchor:?} }}") } else { format!("ActivateTile {{ panel: {panel:?}, tile: {tile_id} }}") };
+            let expected = if opens {
+                format!("ToolVariants {{ anchor: {anchor:?} }}")
+            } else {
+                snap.controls
+                    .wrap_action(layer_ui::ControlSurface::WorkspaceTiles, layer_ui::UiAction::ActivateTile { panel, tile: tile_id })
+                    .map(|wrapped| {
+                        let s = format!("{:?}", wrapped);
+                        s.chars().take(72).collect()
+                    })
+                    .unwrap_or_else(|| format!("ActivateTile {{ panel: {panel:?}, tile: {tile_id} }}"))
+            };
             let ok = if opens { seen.menu && seen.menu_key.contains(&expected) } else { seen.acted(&expected) };
             if !ok && view.is_some_and(|view| view.enabled) {
                 audit.fail(&label, "workspace_customization.rs:150", format!("GTK click gives {expected}; ctk gave menu {:?} actions {:?}", seen.menu_key, seen.actions.iter().take(2).collect::<Vec<_>>()));
@@ -1025,7 +1053,13 @@ fn every_gtk_panel_and_toolbar_item_exists_in_ctk_and_acts_the_same() {
             let (expected, menu) = match item {
                 layer_ui::HeaderItem::Settings => ("Invoke { command: Settings }".to_owned(), false),
                 layer_ui::HeaderItem::Tool { control } if control.opens_menu() => (format!("ToolVariants {{ anchor: Header {{ id: {id} }} }}"), true),
-                _ => (format!("ActivateHeaderItem {{ id: {id} }}"), false),
+                _ => (
+                    header_rig.scene(scene).0.controls
+                        .wrap_action(layer_ui::ControlSurface::WorkspaceTiles, layer_ui::UiAction::ActivateHeaderItem { id })
+                        .map(|a| format!("{a:?}").chars().take(72).collect())
+                        .unwrap_or_else(|| format!("ActivateHeaderItem {{ id: {id} }}")),
+                    false,
+                ),
             };
             if matches!(item, layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::ColorPicker | layer_ui::ToolbarControl::Command { command: CommandId::Eyedropper } }) { continue; }
             let enabled = !matches!(item, layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Command { command } } if header_rig.scene(scene).0.commands.iter().any(|state| state.id == command && !state.enabled));

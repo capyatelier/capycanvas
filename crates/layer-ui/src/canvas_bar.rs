@@ -238,21 +238,6 @@ impl CanvasBarEditorGroup {
     pub fn offered_in_panel(self, panel: &crate::ToolPanelView) -> bool {
         panel.rows.iter().any(|row| self.matches_row(row))
     }
-
-    pub fn accepts_action(self, action: &UiAction) -> bool {
-        let inner = match action {
-            UiAction::ToolbarEdit { action, .. } => action.as_ref(),
-            other => other,
-        };
-        match inner {
-            UiAction::TransformReference { .. } => self == Self::TransformPosition,
-            UiAction::SetToolSetting { id, .. }
-            | UiAction::ResetToolSetting { id }
-            | UiAction::StepToolSetting { id, .. }
-            | UiAction::ToolSettingContact { id, .. } => self.setting_ids().contains(&id.as_str()),
-            _ => false,
-        }
-    }
 }
 
 pub struct CanvasBarDropdown<'a> {
@@ -995,27 +980,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
 
-    /// Ordinary commands the More menu lists before the context's own menu.
-    fn canvas_bar_more_sections(&self, context: CanvasBarContext) -> Vec<Vec<ContextMenuItem>> {
+    pub(crate) fn canvas_bar_more_raw_sections(&self, context: CanvasBarContext) -> Vec<Vec<ContextMenuItem>> {
         let kind = context.kind;
         let offered = |id: &CommandId| self.state.tool_actions.iter().any(|a| a.command == *id);
         let item = |&id: &CommandId| self.bar_command_item(id);
-        let editor_groups = || -> Vec<ContextMenuItem> {
-            if !self.state.workspace.layout.fixed_settings() {
-                return Vec::new();
-            }
-            CanvasBarEditorGroup::for_bar_kind(kind)
-                .iter()
-                .copied()
-                .filter(|g| g.offered_in(&self.state))
-                .map(|group| {
-                    ContextMenuItem::command(
-                        group.label(self.localization()).as_ref(),
-                        UiAction::OpenCanvasBarEditor { context, group },
-                    )
-                })
-                .collect()
-        };
         match kind {
             CanvasBarKind::Selection => vec![
                 [CommandId::ClearOutside, CommandId::CropCanvasToSelection]
@@ -1026,29 +994,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             ],
             CanvasBarKind::Transform | CanvasBarKind::Placement if self.operation.active() => {
                 let interpolation: Vec<_> = ToolActionGroup::TransformInterpolation.commands().iter().filter(|id| offered(id)).map(item).collect();
-                let mut sections = Vec::new();
-                let groups = editor_groups();
-                if !groups.is_empty() {
-                    sections.push(groups);
-                }
-                sections.push(TURNS.iter().filter(|id| offered(id)).map(item).collect());
-                sections.push(self.bar_submenu(ToolActionGroup::TransformInterpolation, interpolation));
-                sections
+                vec![
+                    TURNS.iter().filter(|id| offered(id)).map(item).collect(),
+                    self.bar_submenu(ToolActionGroup::TransformInterpolation, interpolation),
+                ]
             }
             CanvasBarKind::Transform | CanvasBarKind::Placement if self.object_target().is_some() => vec![
                 TURNS.iter().map(item).collect(),
                 self.bar_submenu(ToolActionGroup::TransformInterpolation, [CommandId::TransformNearest, CommandId::TransformBilinear].iter().map(item).collect()),
             ],
-            CanvasBarKind::Crop => {
-                let mut sections = Vec::new();
-                let groups = editor_groups();
-                if !groups.is_empty() {
-                    sections.push(groups);
-                }
-                sections.push(self.bar_submenu(ToolActionGroup::CropOverlay, ToolActionGroup::CropOverlay.commands().iter().map(item).collect()));
-                sections.push([CommandId::CropDeleteCroppedPixels, CommandId::ResetTransform].iter().map(item).collect());
-                sections
-            }
+            CanvasBarKind::Crop => vec![
+                self.bar_submenu(ToolActionGroup::CropOverlay, ToolActionGroup::CropOverlay.commands().iter().map(item).collect()),
+                [CommandId::CropDeleteCroppedPixels, CommandId::ResetTransform].iter().map(item).collect(),
+            ],
             CanvasBarKind::Guide => {
                 let mut sections = vec![vec![item(&CommandId::ShowRulers)]];
                 if self.state.workspace.layout.fixed_settings() && self.layer_interaction.tool == LayerCanvasTool::Move {
@@ -1062,18 +1020,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             CanvasBarKind::VectorPaths => {
                 let arrange = [CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack]
                     .iter().map(item).collect();
-                let mut sections = Vec::new();
-                let groups = editor_groups();
-                if !groups.is_empty() {
-                    sections.push(groups);
-                }
-                sections.extend([
+                let mut sections = vec![
                     TURNS.iter().map(item).collect(),
                     vec![ContextMenuItem::submenu(self.localization().text(MessageId::MENU_ARRANGE).as_ref(), vec![arrange])],
                     [CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath].iter().map(item).collect(),
                     [CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath].iter().map(item).collect(),
                     vec![item(&CommandId::SimplifyPaths)],
-                ]);
+                ];
                 if self.state.workspace.layout.fixed_settings() {
                     sections.push(
                         [CommandId::MoveLeaveCopy, CommandId::TransformSnapping, CommandId::ScaleOutlineWidths]
@@ -1084,17 +1037,40 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 sections
             }
-            CanvasBarKind::VectorPoints => {
-                let mut sections = Vec::new();
-                let groups = editor_groups();
-                if !groups.is_empty() {
-                    sections.push(groups);
-                }
-                sections.push([CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath].iter().map(item).collect());
-                sections
+            CanvasBarKind::VectorPoints => vec![
+                [CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath].iter().map(item).collect(),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn canvas_bar_more_context_sections(&self, kind: CanvasBarKind) -> Vec<Vec<ContextMenuItem>> {
+        match kind {
+            CanvasBarKind::Selection => self.selection_menu(SelectionMenu::Selection).sections,
+            CanvasBarKind::QuickMask | CanvasBarKind::SelectionLayer | CanvasBarKind::LayerMask => {
+                self.application_menu(ApplicationMenu::Layer).sections
             }
             _ => Vec::new(),
         }
+    }
+
+    fn canvas_bar_editor_group_items(&self, context: CanvasBarContext) -> Vec<ContextMenuItem> {
+        if !self.state.workspace.layout.fixed_settings() {
+            return Vec::new();
+        }
+        let offers = self.controls.offers(ControlSurface::CanvasBar);
+        CanvasBarEditorGroup::for_bar_kind(context.kind)
+            .iter()
+            .copied()
+            .filter(|g| g.offered_in(&self.state))
+            .filter_map(|group| {
+                let source = offers.and_then(|o| o.open_bar_editor_ref(context, group))?;
+                Some(ContextMenuItem::command(
+                    group.label(self.localization()).as_ref(),
+                    ControlInput::open_editor(source),
+                ))
+            })
+            .collect()
     }
 
     fn bar_submenu(&self, group: ToolActionGroup, items: Vec<ContextMenuItem>) -> Vec<ContextMenuItem> {
@@ -1230,7 +1206,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.canvas_bar.key.take().is_some_and(|prev| self.command_bar_owns_editor(prev.kind)) {
                 let _ = self.cancel_held_tool_contacts();
             }
-            return self.state.canvas_bar.take().is_some();
+            let removed = self.state.canvas_bar.take().is_some();
+            if removed {
+                let _ = self.invalidate_controls(control_offers::SurfaceMask::CANVAS_BAR);
+                self.sync_phone_bound_sliders();
+            }
+            return removed;
         };
         if !visible {
             plan.items.clear();
@@ -1267,6 +1248,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let _ = self.cancel_held_tool_contacts();
             }
             self.canvas_bar.command.generation += 1;
+            let _ = self.invalidate_controls(control_offers::SurfaceMask::CANVAS_BAR);
         }
         let mut items: Vec<CanvasBarItem> = Vec::new();
         if plan.kind == CanvasBarKind::Picker && visible {
@@ -1333,6 +1315,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }),
             anchor: key.anchor,
         });
+        self.sync_bar_offers(CanvasBarSlot::Command);
+        self.sync_phone_bound_sliders();
         true
     }
 
@@ -1409,7 +1393,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return 0;
         }
         let Some(mut source) = (!suppressed).then(|| self.settings_bar_source()).flatten() else {
-            let retired = if self.canvas_bar.settings_key.take().is_some() {
+            let mut retired = if self.canvas_bar.settings_key.take().is_some() {
                 self.cancel_held_tool_contacts()
             } else {
                 0
@@ -1434,7 +1418,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             } else {
                 0
             };
-            return retired | ref_changed | if self.state.settings_bar.take().is_some() { regions::SETTINGS_BAR } else { 0 };
+            let removed = self.state.settings_bar.take().is_some();
+            if removed {
+                retired |= self.invalidate_controls(control_offers::SurfaceMask::SETTINGS_BAR);
+                self.sync_phone_bound_sliders();
+            }
+            return retired | ref_changed | if removed { regions::SETTINGS_BAR } else { 0 };
         };
         let ref_cleared = if self.state.phone.settings_bar_reference.take().is_some() { regions::LAYOUT } else { 0 };
         let mut trial = FilterBarKey::from_trial(self);
@@ -1470,6 +1459,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 measure_hash,
             });
             self.canvas_bar.settings.generation += 1;
+            retired |= self.invalidate_controls(control_offers::SurfaceMask::SETTINGS_BAR);
         } else if let Some(prev) = self.canvas_bar.settings_key.as_mut() {
             prev.trial = trial;
         }
@@ -1497,6 +1487,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             placement: CanvasBarPlacement::BottomEdge,
             anchor: None,
         });
+        self.sync_bar_offers(CanvasBarSlot::Settings);
+        self.sync_phone_bound_sliders();
         retired | ref_cleared | regions::SETTINGS_BAR
     }
 
@@ -1664,21 +1656,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
 
-    pub(super) fn validate_canvas_bar_editor(&self, context: CanvasBarContext, group: CanvasBarEditorGroup) -> Result<(), String> {
-        let ok = self.state.workspace.layout.fixed_settings()
-            && self.state.canvas_bar.as_ref().is_some_and(|bar| {
-                bar.context == context
-                    && CanvasBarEditorGroup::for_bar_kind(bar.context.kind).contains(&group)
-                    && group.offered_in(&self.state)
-            });
-        if ok {
-            Ok(())
-        } else {
-            Err(self.localization().text(MessageId::TOOLBAR_STALE_ACTION).to_string())
-        }
-    }
-
-    fn hide_bar_from_menu(&mut self, bar: notices::HiddenBar, action: UiAction) -> Result<UiChange, String> {
+    pub(crate) fn hide_bar_from_menu(&mut self, bar: notices::HiddenBar, action: UiAction) -> Result<UiChange, String> {
         let shown = |s: &Self| match bar {
             notices::HiddenBar::CanvasAction => s.state.workspace.layout.canvas_bar,
             notices::HiddenBar::ToolSettings => s.tool_settings_bar_shown(),
@@ -1695,89 +1673,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
 
-    pub(super) fn canvas_bar_edit(&mut self, context: CanvasBarContext, action: UiAction) -> Result<UiChange, String> {
-        if context.kind.is_settings() {
-            let filter_bar = self.state.settings_bar.as_ref()
-                .is_some_and(|bar| bar.key.as_deref().is_some_and(|k| k.starts_with("filter/")));
-            if !filter_bar
-                && matches!(action, UiAction::Invoke { command: CommandId::ShowToolSettingsBar })
-                && self.state.settings_bar.as_ref().is_some_and(|bar| bar.context == context)
-            {
-                return self.hide_bar_from_menu(notices::HiddenBar::ToolSettings, action);
-            }
-            let allowed = self.state.settings_bar.as_ref().is_some_and(|bar| {
-                bar.context == context
-                    && (bar.entries.iter().filter_map(|e| e.item.as_ref()).any(|item| item.accepts_action(&action))
-                        || bar.items.iter().chain(&bar.completion).any(|item| item.accepts_action(&action))
-                        || (bar.key.as_deref().is_some_and(|k| k.starts_with("brush/"))
-                            && matches!(action, UiAction::Invoke { command: CommandId::EditBrush })
-                            && self.command(CommandId::EditBrush).enabled))
-            });
-            if !allowed {
-                let inner = match &action {
-                    UiAction::ToolbarEdit { action, .. } => action.as_ref(),
-                    other => other,
-                };
-                if let Some(change) = self.retire_stale_tool_setting_cancel(inner) {
-                    return Ok(change);
-                }
-                return Err(self.localization().text(MessageId::TOOLBAR_STALE_ACTION).to_string());
-            }
-            if filter_bar {
-                let inner = match action {
-                    UiAction::ToolbarEdit { action, .. } => *action,
-                    other => other,
-                };
-                return self.dispatch(inner);
-            }
-            let forwarded = match action {
-                a @ UiAction::ToolbarEdit { .. } => a,
-                other => UiAction::ToolbarEdit { context: self.state.toolbar_context(), action: Box::new(other) },
-            };
-            return self.dispatch(forwarded);
-        }
-        let current = self.state.canvas_bar.as_ref();
-        if matches!(action, UiAction::Invoke { command: CommandId::ShowCanvasActionBar })
-            && current.is_some_and(|bar| bar.context == context)
-        {
-            return self.hide_bar_from_menu(notices::HiddenBar::CanvasAction, action);
-        }
-        let editor_allowed = self.state.workspace.layout.fixed_settings()
-            && current.is_some_and(|bar| {
-                bar.context == context
-                    && CanvasBarEditorGroup::for_bar_kind(bar.context.kind)
-                        .iter()
-                        .any(|g| g.offered_in(&self.state) && g.accepts_action(&action))
-            });
-        if editor_allowed {
-            let forwarded = match action {
-                a @ UiAction::ToolbarEdit { .. } => a,
-                other => UiAction::ToolbarEdit { context: self.state.toolbar_context(), action: Box::new(other) },
-            };
-            return self.dispatch(forwarded);
-        }
-        let allowed = current.is_some_and(|bar| {
-            bar.context == context
-                && (bar.action(bar.items.len(), &action).is_some()
-                    || bar.items.iter().filter_map(|item| item.menu).any(|menu| {
-                        menu_actions(&self.canvas_bar_menu_sections(menu)).any(|a| *a == action)
-                    }))
-        });
-        if !allowed {
-            let inner = match &action {
-                UiAction::ToolbarEdit { action, .. } => action.as_ref(),
-                other => other,
-            };
-            if let Some(change) = self.retire_stale_tool_setting_cancel(inner) {
-                return Ok(change);
-            }
-            return Err(self.localization().text(MessageId::TOOLBAR_STALE_ACTION).to_string());
-        }
-        self.dispatch(action)
-    }
-
-    /// A bar item's dropdown, before its actions are tied to a bar context.
-    fn canvas_bar_menu_sections(&self, menu: CanvasBarMenu) -> Vec<Vec<ContextMenuItem>> {
+    pub(crate) fn canvas_bar_menu_sections(&self, menu: CanvasBarMenu) -> Vec<Vec<ContextMenuItem>> {
         let command = |id: CommandId| {
             let state = self.published_command(id);
             ContextMenuItem { enabled: state.enabled, ..ContextMenuItem::command(state.label.as_ref(), UiAction::Invoke { command: id }) }
@@ -2206,8 +2102,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.canvas_bar_item_menu(context, item)
     }
 
+    fn wrap_bar_menu_action(&self, surface: ControlSurface, action: UiAction) -> Option<UiAction> {
+        self.controls.offers(surface)?.wrap_action(action)
+    }
+
     pub(crate) fn canvas_bar_item_menu(&self, context: CanvasBarContext, item: &CanvasBarItem) -> Option<ContextMenu> {
-        let wrap = |action: UiAction| UiAction::CanvasBarEdit { context, action: Box::new(action) };
+        let surface = if context.kind.is_settings() { ControlSurface::SettingsBar } else { ControlSurface::CanvasBar };
+        let wrap = |action: UiAction| self.wrap_bar_menu_action(surface, action);
         if let Some(menu) = item.menu {
             return Some(ContextMenu {
                 title: menu.label(self.localization()).to_string(),
@@ -2224,20 +2125,22 @@ impl<R: CanvasRenderer> UiSession<R> {
             ToolOption::Property { layer, control, .. } if control.paper.is_none() => match &control.kind {
                 PropertyKind::Choice { options } => {
                     let selected = match control.value { layer_core::EffectValue::Choice(i) => i as usize, _ => 0 };
-                    let items = options.iter().enumerate().map(|(i, opt)| ContextMenuItem {
-                        selected: Some(i == selected),
-                        exclusive: true,
-                        enabled: !control.disabled,
-                        ..ContextMenuItem::command(
-                            opt.as_ref(),
-                            wrap(UiAction::Effect {
-                                action: EffectAction::Set {
-                                    layer: *layer,
-                                    key: control.key.clone(),
-                                    value: layer_core::EffectValue::Choice(i as u32),
-                                },
-                            }),
-                        )
+                    let items = options.iter().enumerate().map(|(i, opt)| {
+                        let raw = UiAction::Effect {
+                            action: EffectAction::Set {
+                                layer: *layer,
+                                key: control.key.clone(),
+                                value: layer_core::EffectValue::Choice(i as u32),
+                            },
+                        };
+                        let action = (!control.disabled).then(|| wrap(raw)).flatten();
+                        ContextMenuItem {
+                            selected: Some(i == selected),
+                            exclusive: true,
+                            enabled: !control.disabled && action.is_some(),
+                            action,
+                            ..ContextMenuItem::submenu(opt.as_ref(), Vec::new())
+                        }
                     }).collect();
                     Some(ContextMenu { title: control.label.clone(), sections: vec![items] })
                 }
@@ -2247,23 +2150,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    /// The More menu: items that did not fit, then the context's own menu.
     pub fn canvas_bar_menu(&self, context: CanvasBarContext, shown: usize) -> Option<ContextMenu> {
         if context.kind.is_settings() {
             return None;
         }
         let bar = self.state.canvas_bar.as_ref().filter(|bar| bar.context == context)?;
-        let wrap = |action: UiAction| UiAction::CanvasBarEdit { context, action: Box::new(action) };
+        let wrap = |action: UiAction| self.wrap_bar_menu_action(ControlSurface::CanvasBar, action);
         let overflow = bar.items.iter().skip(shown).flat_map(|item| match (&item.option, item.menu) {
             (_, Some(menu)) => vec![ContextMenuItem::submenu(
                 menu.label(self.localization()).as_ref(),
                 wrap_sections(self.canvas_bar_menu_sections(menu), &wrap),
             )],
-            (ToolOption::Action { state, checkable }, None) => vec![ContextMenuItem {
-                selected: checkable.then_some(state.selected),
-                enabled: state.enabled,
-                ..ContextMenuItem::command(state.label.as_ref(), wrap(UiAction::Invoke { command: state.id }))
-            }],
+            (ToolOption::Action { state, checkable }, None) => {
+                let action = state.enabled.then(|| wrap(UiAction::Invoke { command: state.id })).flatten();
+                vec![ContextMenuItem {
+                    selected: checkable.then_some(state.selected),
+                    enabled: state.enabled && action.is_some(),
+                    action,
+                    ..ContextMenuItem::submenu(state.label.as_ref(), Vec::new())
+                }]
+            }
             (ToolOption::Choice { label, items, .. } | ToolOption::Checklist { label, items, .. }, None) => {
                 vec![ContextMenuItem::submenu(label.as_ref(), vec![choice_items(items, matches!(item.option, ToolOption::Choice { .. }), &wrap)])]
             }
@@ -2271,35 +2177,22 @@ impl<R: CanvasRenderer> UiSession<R> {
         });
         let toggle = ContextMenuItem {
             selected: Some(self.state.workspace.layout.canvas_bar),
-            ..ContextMenuItem::command(
-                CommandId::ShowCanvasActionBar.localized_label(self.localization()).as_ref(),
-                wrap(UiAction::Invoke { command: CommandId::ShowCanvasActionBar }),
-            )
+            action: wrap(UiAction::Invoke { command: CommandId::ShowCanvasActionBar }),
+            enabled: true,
+            ..ContextMenuItem::submenu(CommandId::ShowCanvasActionBar.localized_label(self.localization()).as_ref(), Vec::new())
         };
-        let extras = self.canvas_bar_more_sections(bar.context);
-        let context_sections = match bar.context.kind {
-            CanvasBarKind::Selection => self.selection_menu(SelectionMenu::Selection).sections,
-            CanvasBarKind::QuickMask | CanvasBarKind::SelectionLayer | CanvasBarKind::LayerMask => {
-                self.application_menu(ApplicationMenu::Layer).sections
-            }
-            CanvasBarKind::Placement
-            | CanvasBarKind::Picker
-            | CanvasBarKind::Transform
-            | CanvasBarKind::Polygon
-            | CanvasBarKind::Guide
-            | CanvasBarKind::Crop
-            | CanvasBarKind::CloneSource
-            | CanvasBarKind::VectorPaths
-            | CanvasBarKind::VectorPoints
-            | CanvasBarKind::VectorSnap
-            | CanvasBarKind::Settings => Vec::new(),
-        };
+        let raw_extras = self.canvas_bar_more_raw_sections(bar.context);
+        let context_sections = self.canvas_bar_more_context_sections(bar.context.kind);
         let menus: Vec<_> = bar.items.iter().filter_map(|item| item.menu).map(|menu| self.canvas_bar_menu_sections(menu)).collect();
-        let offered: Vec<&UiAction> = menus.iter().flat_map(|sections| menu_actions(sections)).chain(menu_actions(&extras)).collect();
+        let offered: Vec<&UiAction> = menus.iter().flat_map(|sections| menu_actions(sections)).chain(menu_actions(&raw_extras)).collect();
         let remaining = without_offered(context_sections, &|action| bar.action(bar.items.len(), action).is_some() || offered.contains(&action));
         let mut sections = vec![overflow.collect::<Vec<_>>()];
-        sections.extend(extras);
-        sections.extend(remaining);
+        let editor_groups = self.canvas_bar_editor_group_items(bar.context);
+        if !editor_groups.is_empty() {
+            sections.push(editor_groups);
+        }
+        sections.extend(wrap_sections(raw_extras, &wrap));
+        sections.extend(wrap_sections(remaining, &wrap));
         sections.push(vec![toggle]);
         Some(
             ContextMenu {
@@ -2311,24 +2204,26 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 }
 
-fn wrap_sections(sections: Vec<Vec<ContextMenuItem>>, wrap: &impl Fn(UiAction) -> UiAction) -> Vec<Vec<ContextMenuItem>> {
+fn wrap_sections(sections: Vec<Vec<ContextMenuItem>>, wrap: &impl Fn(UiAction) -> Option<UiAction>) -> Vec<Vec<ContextMenuItem>> {
     sections
         .into_iter()
         .map(|section| {
             section
                 .into_iter()
-                .map(|item| ContextMenuItem {
-                    action: item.action.map(wrap),
-                    sections: wrap_sections(item.sections, wrap),
-                    ..item
+                .map(|item| {
+                    let action = item.action.and_then(|a| if item.enabled { wrap(a) } else { None });
+                    ContextMenuItem {
+                        enabled: item.enabled && (action.is_some() || !item.sections.is_empty()),
+                        action,
+                        sections: wrap_sections(item.sections, wrap),
+                        ..item
+                    }
                 })
                 .collect()
         })
         .collect()
 }
 
-/// Drops the items the bar already offers, and the submenus and sections that
-/// leaves empty.
 fn without_offered(sections: Vec<Vec<ContextMenuItem>>, offered: &impl Fn(&UiAction) -> bool) -> Vec<Vec<ContextMenuItem>> {
     sections
         .into_iter()
@@ -2352,13 +2247,18 @@ fn menu_actions(sections: &[Vec<ContextMenuItem>]) -> Box<dyn Iterator<Item = &U
     Box::new(sections.iter().flatten().flat_map(|item| item.action.iter().chain(menu_actions(&item.sections))))
 }
 
-fn choice_items(items: &[ToolSetItem], exclusive: bool, wrap: &impl Fn(UiAction) -> UiAction) -> Vec<ContextMenuItem> {
+fn choice_items(items: &[ToolSetItem], exclusive: bool, wrap: &impl Fn(UiAction) -> Option<UiAction>) -> Vec<ContextMenuItem> {
     items
         .iter()
-        .map(|i| ContextMenuItem {
-            selected: Some(i.selected), exclusive,
-            enabled: i.enabled,
-            ..ContextMenuItem::command(i.label.as_ref(), wrap(i.action.clone()))
+        .map(|i| {
+            let action = i.enabled.then(|| wrap(i.action.clone())).flatten();
+            ContextMenuItem {
+                selected: Some(i.selected),
+                exclusive,
+                enabled: i.enabled && action.is_some(),
+                action,
+                ..ContextMenuItem::submenu(i.label.as_ref(), Vec::new())
+            }
         })
         .collect()
 }

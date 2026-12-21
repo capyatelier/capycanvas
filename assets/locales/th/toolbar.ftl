@@ -45,5 +45,4 @@ toolbar-visible-color = สีที่มองเห็น
 toolbar-editing-layer = กำลังแก้ไข { $name }
 toolbar-editing-mask = กำลังแก้ไขมาสก์ { $name }
 toolbar-layer-count = { $count } เลเยอร์
-toolbar-stale-action = การกระทำนี้เป็นของพื้นที่เลือกหรือการแปลงรูปก่อนหน้า
 toolbar-edit-shape = แก้ไขรูปทรง

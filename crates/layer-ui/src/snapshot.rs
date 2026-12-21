@@ -230,12 +230,12 @@ pub struct UiSnapshot {
     pub stroke_active: bool,
     pub phone_workspace_pages: Arc<[PhoneWorkspacePage]>,
     phone_pages_key: Option<Arc<PhonePagesCacheKey>>,
-    toolbar_tiles: Arc<ToolbarTiles>,
+    pub(crate) toolbar_tiles: Arc<ToolbarTiles>,
     pub workspace_switcher_menu: Option<Arc<crate::ContextMenu>>,
     pub workspace_switcher_options: Option<Arc<crate::ContextMenu>>,
     pub workspace_manager: Option<Arc<crate::WorkspaceView>>,
     pub drawing_selector_menu: Option<Arc<crate::ContextMenu>>,
-    tool_menus: Arc<[(crate::DrawerAnchor, crate::ContextMenu)]>,
+    pub(crate) tool_menus: Arc<[(crate::DrawerAnchor, crate::ContextMenu)]>,
     pub tool_picker: Option<Arc<crate::ToolPickerView>>,
     pub export_dialog: Option<Arc<crate::ExportDialogPublished>>,
     pub document_properties: Option<Arc<crate::DocumentPropertiesPublished>>,
@@ -253,6 +253,7 @@ pub struct UiSnapshot {
     pub panel_configuration: Option<Arc<crate::PanelView>>,
     pub toolbar_prompt: Option<Arc<crate::ToolbarPromptView>>,
     pub brush_settings: Option<Arc<crate::BrushSettingsView>>,
+    pub controls: crate::ControlOffers,
     pub color_menu_context: Option<crate::ColorMenuContext>,
     pub color_hold: Option<(crate::ColorContactScope, crate::ColorHold)>,
     canvas_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
@@ -617,6 +618,7 @@ impl UiSnapshot {
             drawing_selector_menu: None,
             tool_menus: Arc::from([]),
             tool_picker: None, color_editor: None, toolbar_manager: None, panel_configuration: None, toolbar_prompt: None, export_dialog: None, document_properties: None, import_report: None, import_compare: None, brush_settings: None, import_prompt: None, source_dialog: None, color_change_dialog: None, saved_profiles: Arc::from([]), profile_manager: None, palette_prompt: None, paper_picker: None,
+            controls: crate::ControlOffers::default(),
             color_menu_context: None,
             color_hold: None,
             canvas_bar_menus: Arc::from([]),
@@ -647,7 +649,8 @@ impl UiSnapshot {
         let layout_dirty = has(regions::LAYOUT | regions::BUBBLES)
             || self.workspace_ready != state.workspace_ready
             || self.fullscreen != state.fullscreen
-            || self.layout.gallery_available != state.gallery_available;
+            || self.layout.gallery_available != state.gallery_available
+            || self.layout.phone.bound_sliders != state.phone.bound_sliders;
         let toolbar_context_changed = self.toolbar_context_generation != state.toolbar_context_generation
             || self.brush.toolbar_context != state.toolbar_context();
         let brush_dirty = has(regions::BRUSH | regions::COLOR_PREVIEW) || toolbar_context_changed;
@@ -868,6 +871,7 @@ impl UiSnapshot {
             brush_settings: self.brush_settings.clone(),
             import_prompt: self.import_prompt.clone(), source_dialog: self.source_dialog.clone(), color_change_dialog: self.color_change_dialog.clone(),
             saved_profiles: self.saved_profiles.clone(), profile_manager: self.profile_manager.clone(),
+            controls: self.controls.clone(),
             color_menu_context: self.color_menu_context,
             color_hold: self.color_hold,
             canvas_bar_menus: self.canvas_bar_menus.clone(),
@@ -895,6 +899,7 @@ impl UiSnapshot {
         projection: Option<crate::proof_panel::PrintProofRevision>,
         project: impl FnOnce(&UiSession<R>) -> crate::proof_panel::PrintProofView,
     ) -> Self {
+        session.sync_phone_bound_sliders();
         let mut next = self.publish_delta(session.state(), change, acked_action_seq);
         next.document_id = session.engine().document().artwork.id.bytes();
         next.edge_workspace_revision = session.edge_workspace_revision();
@@ -920,7 +925,10 @@ impl UiSnapshot {
         {
             next.workspace_update = Arc::new(session.workspace_update());
         }
-        if (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::SETTINGS | regions::BUBBLES)) != 0 || self.revision == 0 {
+        if (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::SETTINGS | regions::BUBBLES)) != 0
+            || self.revision == 0
+            || self.layout_input.phone_state().bound_sliders() != session.state().phone.bound_sliders()
+        {
             next.layout_input = Arc::new(session.layout_resolve_input().into_owned());
         }
         let has_bubbles = !session.state().workspace.layout.bubbles.bubbles.is_empty();
@@ -1108,6 +1116,13 @@ impl UiSnapshot {
         if self.settings_bar_fit.as_ref().as_ref() != next_fit {
             next.settings_bar_fit = Arc::new(next_fit.cloned());
         }
+        session.publish_controls(&mut next);
+        if next.layout.phone.bound_sliders != session.state().phone.bound_sliders {
+            Arc::make_mut(&mut next.layout).phone.bound_sliders = session.state().phone.bound_sliders;
+        }
+        if next.layout_input.phone_state().bound_sliders() != session.state().phone.bound_sliders() {
+            next.layout_input = Arc::new(session.layout_resolve_input().into_owned());
+        }
         let shown = |snap: &Self| snap.workspace_update.canvas_bar.and_then(|p| p.layout).map(|l| l.items);
         if !Arc::ptr_eq(&self.canvas_bar, &next.canvas_bar)
             || shown(self) != shown(&next)
@@ -1187,24 +1202,21 @@ impl UiSnapshot {
     }
 
     pub fn phone_slider_fills(&self) -> [f32; 2] {
-        crate::phone::slider_fills(
-            &self.brush.tool_settings,
-            self.brush.brush.diameter,
-            self.brush.brush.opacity,
-        )
+        [0, 1].map(|i| {
+            self.controls.phone_sliders[i].as_ref().map_or(f32::NAN, |bound| {
+                match bound.field.numeric.resolve(f64::from(bound.field.value), crate::NumericOperation::Format) {
+                    Ok(resolved) => resolved.fill as f32,
+                    Err(_) => {
+                        let span = (bound.field.numeric.soft_max - bound.field.numeric.soft_min).max(1e-6);
+                        ((f64::from(bound.field.value) - bound.field.numeric.soft_min) / span).clamp(0.0, 1.0) as f32
+                    }
+                }
+            })
+        })
     }
 
-    pub fn phone_sliders_visible(&self, phone: &crate::PhoneLayout) -> bool {
-        let filter_trial = self
-            .settings_bar
-            .as_ref()
-            .as_ref()
-            .is_some_and(|bar| bar.key.as_deref().is_some_and(|k| k.starts_with("filter/")));
-        !phone.hidden
-            && !crate::PhoneLayout::sliders_suppressed(
-                self.canvas_bar.as_ref().as_ref().map(|bar| bar.context.kind),
-                filter_trial,
-            )
+    pub fn phone_sliders_visible(&self, _phone: &crate::PhoneLayout) -> bool {
+        self.controls.phone_sliders.iter().any(Option::is_some)
     }
 
     pub fn phone_exclusions_blocked(&self) -> bool {

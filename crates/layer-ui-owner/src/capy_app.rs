@@ -3989,8 +3989,11 @@ mod tests {
         assert!(text.consumed);
         let blur = app.handle_input(AppInput::ContentFocus { now_ns: 5 });
         assert!(blur.ops.iter().any(|op| matches!(op, OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync {
-            action: UiAction::SetToolSetting { id, value }, ..
-        })) if id == "size" && *value == 38.0)));
+            action, ..
+        })) if matches!(
+            match action { UiAction::Control { input } => input.inner_action().unwrap_or(action), other => other },
+            UiAction::SetToolSetting { id, value } if id == "size" && *value == 38.0
+        ))));
         assert!(!app.ime_state().enabled && !focus.load(Ordering::Acquire));
         assert!(app.handle_input(AppInput::ContentFocus { now_ns: 6 }).ops.is_empty());
     }
@@ -4686,7 +4689,7 @@ mod tests {
         };
         let snap = match prev {
             Some(prev) => prev.publish_session(session, change, seq),
-            None => UiSnapshot::from_state(session.state(), change, seq),
+            None => UiSnapshot::from_state(session.state(), change, seq).publish_session(session, change, seq),
         };
         Arc::new(snap)
     }
@@ -4700,7 +4703,7 @@ mod tests {
 
     #[test]
     fn liquify_amount_slider_previews_cancels_and_commits_once_with_focus_before_contact() {
-        use layer_ui::{BrushSettingsAction, CommandId, ContactPhase};
+        use layer_ui::{BrushSettingsAction, CommandId};
 
         let viewport = [1400.0, 900.0];
         let mut session = liquify_test_session(viewport);
@@ -4748,7 +4751,7 @@ mod tests {
         let down = host.dispatch_pointer(mouse(ctk::PointerPhase::Down, [rect.x + rect.width * 0.8, y], now + 10_000_000));
         let down_actions = outcome_ui_actions(down);
         let focus_idx = down_actions.iter().position(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Focus { focused: true } }));
-        let contact_idx = down_actions.iter().position(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Down, .. } if id == "liquify_amount")));
+        let contact_idx = down_actions.iter().position(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Down { .. } }));
         assert!(focus_idx.zip(contact_idx).is_some_and(|(f, c)| f < c), "Focus must precede ToolSettingContact::Down: {down_actions:?}");
         for a in down_actions {
             let ch = session.dispatch(a).unwrap();
@@ -4849,18 +4852,16 @@ mod tests {
         assert!(
             stale_actions.iter().any(|a| matches!(
                 a,
-                UiAction::ToolbarEdit { context, action }
-                if context.layer == Some(layer_a) && matches!(action.as_ref(), UiAction::Invoke { command: CommandId::LiquifyReset })
+                UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } }
+                if snap_a.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::Invoke { command: CommandId::LiquifyReset }) == Some(*source)
             )),
-            "clicking Reset Liquify on layer A's presented frame must carry layer A's ToolbarContext: {stale_actions:?}"
+            "clicking Reset Liquify on layer A's presented frame must carry layer A's ControlRef: {stale_actions:?}"
         );
         for action in stale_actions {
-            if matches!(action, UiAction::ToolbarEdit { .. }) {
-                assert!(session.dispatch(action).is_err(), "stale layer A Reset Liquify must be rejected while layer B is selected");
-            } else {
-                session.dispatch(action).unwrap();
-            }
+            let ch = session.dispatch(action).unwrap();
+            assert_eq!(ch.regions & layer_ui::regions::DOCUMENT, 0);
         }
+        assert!(session.state().notice.is_none());
         assert_eq!(session.engine().checkpoint(), b_checkpoint, "stale Reset Liquify must not edit layer B");
         assert_eq!(session.engine().document().target_raster(b_target).unwrap().identity(), b_raster_before);
         assert!(!session.engine().liquify_contexts().is_empty(), "layer B's liquify context must remain intact");

@@ -519,9 +519,11 @@ fn stale_toolbar_cancel_preserves_a_new_liquify_contact() {
     let mut s = deformed();
     let original = s.engine.document().artwork.clone();
     invoke(&mut s, CommandId::LiquifyAdjust);
-    let old = s.state.toolbar_context();
-    amount_contact(&mut s, ContactPhase::Down, None);
-    amount_contact(&mut s, ContactPhase::Move, Some(0.4));
+    let liq = |phase, value| UiAction::ToolSettingContact { id: "liquify_amount".into(), phase, value, gesture_id: 0 };
+    let old_source = s.test_controls().find_action(ControlSurface::ToolPanel, &liq(ContactPhase::Down, None)).unwrap();
+    let old_cid = UiSession::<Recorder>::test_contact_id(1);
+    s.dispatch(ControlInput::down(old_source, old_cid, 0, liq(ContactPhase::Down, None))).unwrap();
+    s.dispatch(ControlInput::moved(old_cid, liq(ContactPhase::Move, Some(0.4)))).unwrap();
     invoke(&mut s, CommandId::Brush);
     assert!(!s.liquify_preview_active());
     s.frame(1, 1).unwrap();
@@ -529,31 +531,22 @@ fn stale_toolbar_cancel_preserves_a_new_liquify_contact() {
     if !s.state.tool_settings.iter().any(|setting| setting.id == "liquify_amount") {
         invoke(&mut s, CommandId::LiquifyAdjust);
     }
-    let current = s.state.toolbar_context();
-    assert_ne!(old, current);
+    let current_source = s.test_controls().find_action(ControlSurface::ToolPanel, &liq(ContactPhase::Down, None)).unwrap();
+    assert_ne!(old_source, current_source);
     let before = s.engine.document().artwork.clone();
     let checkpoint = s.engine.checkpoint();
-    amount_contact(&mut s, ContactPhase::Down, None);
-    amount_contact(&mut s, ContactPhase::Move, Some(0.7));
+    let current_cid = UiSession::<Recorder>::test_contact_id(2);
+    s.dispatch(ControlInput::down(current_source, current_cid, 0, liq(ContactPhase::Down, None))).unwrap();
+    s.dispatch(ControlInput::moved(current_cid, liq(ContactPhase::Move, Some(0.7)))).unwrap();
     let adjustment = s.operation.liquify.as_ref().unwrap();
     let contact = (adjustment.amount, adjustment.gesture);
     assert!(contact.1.is_some());
-    assert!(s.dispatch(UiAction::ToolbarEdit {
-        context: old,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "liquify_amount".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0,
-        }),
-    }).is_ok());
+    assert!(s.dispatch(ControlInput::cancel(old_cid)).is_ok());
     let adjustment = s.operation.liquify.as_ref().unwrap();
     assert_eq!((adjustment.amount, adjustment.gesture), contact);
     assert_eq!(s.engine.document().artwork, before);
     assert_eq!(s.engine.checkpoint(), checkpoint);
-    s.dispatch(UiAction::ToolbarEdit {
-        context: current,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "liquify_amount".into(), phase: ContactPhase::Up, value: None, gesture_id: 0,
-        }),
-    }).unwrap();
+    s.dispatch(ControlInput::up(current_cid, liq(ContactPhase::Up, None))).unwrap();
     assert!(!s.liquify_preview_active());
     assert_ne!(s.engine.document().artwork, before);
     assert!(s.engine.undo().unwrap());

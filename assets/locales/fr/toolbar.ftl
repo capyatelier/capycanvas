@@ -48,5 +48,4 @@ toolbar-layer-count = { $count ->
     [one] { $count } calque
    *[other] { $count } calques
     }
-toolbar-stale-action = Cette action appartient à une sélection ou transformation précédente de la toile
 toolbar-edit-shape = Modifier la forme

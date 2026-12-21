@@ -182,7 +182,7 @@ PNL-08|panels|collapsed column icon|secondary|opens the column's menu|workspace_
 PNL-09|panels|menu key or Shift+F10 on a focused panel control|key:Menu|opens the focused element's context menu|workspace_customization.rs:1606|workspace>focus@id:tile-toolbar-35|id:tile-toolbar-35|M
 PNL-11|panels|context menu release after hold|hold|keeps the menu open past the touch release|workspace_customization.rs:1565|workspace|id:panel-tab-layers|M
 PNL-12|panels|margin double click on a Hand, Zoom or Rotate control|dtap|runs the control's double click command|workspace_customization.rs:66/78/84|workspace|id:tile-toolbar-51|A:DoubleClickTool
-PNL-13|panels|toolbar choice button in customise mode|tap|picks the toolbar choice|workspace_customization.rs:144|workspace|id:tile-toolbar-35|A:ActivateTile
+PNL-13|panels|toolbar choice button in customise mode|tap|picks the toolbar choice|workspace_customization.rs:144|workspace|id:tile-toolbar-35|A:Control
 CUS-01|customise|Manage Toolbars list row|tap|selects the toolbar|workspace_customization.rs:264|managetoolbars|label:Tools|*
 CUS-02|customise|Delete Toolbar button|tap|deletes the selected toolbar|workspace_customization.rs:282|managetoolbars>tap@label:Tools|label:Delete Toolbar…|*
 CUS-03|customise|toolbar dialog Cancel or Confirm|tap|confirms or cancels the new toolbar|workspace_customization.rs:481/546|newtoolbar>type:Mine@input:Toolbar name|button:Create Toolbar|A:ConfirmTools
@@ -426,7 +426,7 @@ NUM-06|number field|double click|dtap|resets the value or cancels editing|number
 NUM-07|number field|arrow keys|key:Right|steps the value|number_control.rs:1026/1478|workspace|id:tool-setting-size-slider|A:ToolSetting
 NUM-08|number field|wheel|scroll:0,-3|steps the value|number_control.rs:1045/1161|workspace|id:tool-setting-size|A:Set
 NUM-09|number field|value display scrub|drag:0,-20|scrubs the value|number_control.rs:1087/1116/1136|workspace|id:tool-setting-size|A:ToolSettingContact
-NUM-10|number field|scrub Escape|key:Escape|cancels the scrub|number_control.rs:1149|workspace>mdown@id:tool-setting-size>mmove:0,-20@id:tool-setting-size|-|A:phase: Cancel
+NUM-10|number field|scrub Escape|key:Escape|cancels the scrub|number_control.rs:1149|workspace>mdown@id:tool-setting-size>mmove:0,-20@id:tool-setting-size|-|A:Cancel
 NUM-11|number field|popover editor|type:50|applies the value|number_control.rs:953/954|workspace|id:tool-setting-size|A:"size", value: 50
 NUM-12|number field|edit phase and change forwarding|drag:20,0|forwards the contact phases to the session|number_control.rs:1349/1353|workspace|id:tool-setting-size-slider|A:ToolSettingContact
 NUM-13|number field|key composition capture|key:Return|tracks IME keys|number_control.rs:1462/1469|workspace>tap@id:tool-setting-size>ime:commit:50@id:tool-setting-size|id:tool-setting-size|A:"size", value: 50
@@ -434,7 +434,7 @@ NUM-14|number field|IME preedit|key:Return|tracks composing text|number_control.
 NUM-15|number field|slider contact events|drag:20,0|routes slider touches|number_control.rs:1423|workspace|id:tool-setting-size-slider|A:ToolSettingContact
 NUM-16|number field|range control drag|drag:20,0|moves a range handle|range_control.rs:184/197/201|tonalcustom|slider:From|A:"tonal_lower"
 NUM-17|number field|range control inputs and handles|key:Right|sets a range bound|range_control.rs:130/131|tonalcustom>focus@slider:From|slider:From|A:SetToolSetting { id: "tonal_lower"
-NUM-18|number field|range control Escape|key:Escape|cancels the drag|range_control.rs:206|tonalcustom>mdown@slider:From>mmove:20,0@slider:From|-|A:"tonal_lower", phase: Cancel
+NUM-18|number field|range control Escape|key:Escape|cancels the drag|range_control.rs:206|tonalcustom>mdown@slider:From>mmove:20,0@slider:From|-|A:Cancel
 NUM-19|number field|workspace brush size and opacity fields|drag:30,0|sets brush size or opacity|workspace.rs:1653/1661/1665|workspace|id:toolbar-size-55-slider|A:Set
 WIN-01|window|window close button|tap|closes the window and asks about unsaved drawings|files.rs:33;files/launch.rs:163|-:the window close request comes from the compositor and needs the owner (unsaved-drawing prompt)|-|-
 CMD-01|command bar|command search Close button|tap|closes the command search|command_bar.rs:234|search|id:command-search-close|*

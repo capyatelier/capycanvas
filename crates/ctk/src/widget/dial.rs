@@ -27,6 +27,7 @@ pub enum DialOutcome {
     Changed { degrees: f64, commit: bool },
     Restored(f64),
     Reset,
+    DoubleTapReset { default_deg: Option<f64>, fallback_deg: f64 },
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -133,9 +134,9 @@ impl DialState {
                 self.active = false;
                 self.last_pointer_deg = None;
                 if self.double_click.tap(event, true).is_some() {
-                    return match default_deg {
-                        Some(d) => DialOutcome::Changed { degrees: Self::wrap_degrees(d), commit: true },
-                        None => DialOutcome::Reset,
+                    return DialOutcome::DoubleTapReset {
+                        default_deg: default_deg.map(Self::wrap_degrees),
+                        fallback_deg: current_deg,
                     };
                 }
                 DialOutcome::Changed { degrees: current_deg, commit: true }
@@ -263,7 +264,7 @@ mod tests {
         let second_down = dial.handle_pointer(&mouse(PointerPhase::Down, [14.0, 26.0], false, 200_000_000), rect, 90.0, Some(0.0));
         assert_eq!(second_down, DialOutcome::Changed { degrees: 90.0, commit: false });
         let reset = dial.handle_pointer(&mouse(PointerPhase::Up, [14.0, 26.0], false, 210_000_000), rect, 90.0, Some(0.0));
-        assert_eq!(reset, DialOutcome::Changed { degrees: 0.0, commit: true });
+        assert_eq!(reset, DialOutcome::DoubleTapReset { default_deg: Some(0.0), fallback_deg: 90.0 });
     }
 
     #[test]

@@ -512,6 +512,7 @@ impl Component for CapyComponent {
                             s.display_headroom.to_bits(),
                             s.preview_sdr,
                             s.hdr_display_available,
+                            s.controls.surface_revision(layer_ui::ControlSurface::SettingsBar),
                             ctx.state().panels.bar_editor_target(s).map(|(g, _)| (g, s.revision)),
                         )),
                         ctx.state().panels.mount_for(PanelSlot::SettingsBar, Panel::ToolSettings)
@@ -691,15 +692,8 @@ impl CapyComponent {
                         return update;
                     }
                 }
-                let bar_ctx = slot.is_settings_bar()
-                    .then(|| crate::panels::tool_settings::settings_bar_edit_context(ctx.state(), ctx.layout(), mount)).flatten();
-                let is_toolbar = matches!(*panel, Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_));
-                let toolbar_ctx = is_toolbar.then(|| {
-                    ctx.state().panels.captured_toolbar_context(mount)
-                        .or_else(|| ctx.layout().snapshot.as_deref().map(|s| s.brush.toolbar_context))
-                }).flatten();
                 let part = |h: Option<LocalHit>| h.and_then(|x| ctx.parts().panel_for_mount(mount, x));
-                let update = match input {
+                match input {
                     I::ContactGesture(event) => hit_target.and_then(|hit| ctx.layout().panel_gesture(mount, hit, event))
                         .map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action))),
                     I::Pointer(ev, interaction) => {
@@ -736,13 +730,12 @@ impl CapyComponent {
                             event: ev, part: p.as_ref(), hit_rect, ctx: pc,
                         }))
                     }
-                    I::Scroll(s) => part(hit_target).and_then(|p| {
-                        let panels = &mut ctx.state_mut().panels;
-                        let before = panels.state_revision(mount);
-                        let mut update = panels.get_mut_by_mount(mount).map(|v| v.event(PanelEvent::Scroll { delta: s.delta, modifiers: s.modifiers, part: &p }))?;
-                        update.rebuild |= panels.state_revision(mount) != before;
-                        Some(update)
-                    }).unwrap_or_else(Update::ignored),
+                    I::Scroll(s) => part(hit_target).map_or_else(Update::ignored, |p| {
+                        let before = ctx.state().panels.state_revision(mount);
+                        let mut update = ctx.with_panel(mount, |v, pc| v.event(PanelEvent::Scroll { delta: s.delta, modifiers: s.modifiers, part: &p, ctx: pc }));
+                        update.rebuild |= ctx.state().panels.state_revision(mount) != before;
+                        update
+                    }),
                     I::Key(key, phase) => {
                         let (focused, hit, now_ns) = (ctx.focused(), ctx.focused_hit(), ctx.now_ns());
                         ctx.with_panel(mount, |v, pc| v.event(PanelEvent::Key { key, phase, focused, hit, now_ns, ctx: pc }))
@@ -751,16 +744,12 @@ impl CapyComponent {
                         .map_or_else(Update::ignored, |v| v.event(PanelEvent::KeyEnd(end))),
                     I::Ime(ime) => ctx.state_mut().panels.get_mut_by_mount(mount)
                         .map_or_else(Update::ignored, |v| v.event(PanelEvent::Ime(ime))),
-                    I::FocusLost(node) => ctx.state_mut().panels.get_mut_by_mount(mount)
-                        .map_or_else(Update::ignored, |v| v.event(PanelEvent::FocusLost(node))),
-                };
-                if slot.is_settings_bar() {
-                    ctx.state_mut().panels.sync_settings_bar_capture(mount, bar_ctx);
-                    crate::panels::tool_settings::wrap_settings_bar_update(bar_ctx, update)
-                } else if is_toolbar {
-                    ctx.state_mut().panels.sync_toolbar_capture(mount, toolbar_ctx);
-                    crate::panels::toolbar::wrap_toolbar_edit(toolbar_ctx, update)
-                } else { update }
+                    I::FocusLost(node) => {
+                        let snap = ctx.snapshot_arc();
+                        ctx.state_mut().panels.get_mut_by_mount(mount)
+                            .map_or_else(Update::ignored, |v| v.event(PanelEvent::FocusLost(node, snap.as_deref())))
+                    }
+                }
             }
             _ => Update::ignored(),
         }

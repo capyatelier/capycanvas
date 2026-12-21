@@ -934,11 +934,16 @@ impl UiSnapshot {
                     ContextMenuItem::submenu(&label, self.context_menu(crate::ContextTarget::ToolVariants { anchor: crate::DrawerAnchor::Header { id: *id } })?.sections),
                 I::DocumentTitle => ContextMenuItem::submenu(&label, self.drawing_selector_menu.as_deref()?.sections.clone()),
                 I::Tool { .. } => {
-                    let mut item = ContextMenuItem::command(label, entry.item.activation(*id)?);
-                    item.enabled = view.is_some_and(|v| v.enabled || v.has_variants);
-                    item.selected = view.map(|v| v.selected);
-                    item.icon = view.map(|v| std::sync::Arc::from(v.icon));
-                    item
+                    let raw = entry.item.activation(*id)?;
+                    let enabled = view.is_some_and(|v| v.enabled || v.has_variants);
+                    let wrapped = enabled.then(|| self.controls.wrap_action(crate::ControlSurface::WorkspaceTiles, raw)).flatten();
+                    ContextMenuItem {
+                        enabled: enabled && wrapped.is_some(),
+                        selected: view.map(|v| v.selected),
+                        icon: view.map(|v| std::sync::Arc::from(v.icon)),
+                        action: wrapped,
+                        ..ContextMenuItem::submenu(&label, Vec::new())
+                    }
                 }
             })
         }).collect();

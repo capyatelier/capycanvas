@@ -400,8 +400,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             (site, edited, plan, candidate)
         };
         self.install_filter_trial(site, edited, plan, candidate);
+        let invalid = self.invalidate_controls(
+            control_offers::SurfaceMask::SETTINGS_BAR | control_offers::SurfaceMask::PHONE_RAILS,
+        );
         let picker_region = if self.sync_filter_picker_selection() { regions::DOCUMENT } else { 0 };
-        Ok(regions::COMMANDS | regions::SETTINGS_BAR | picker_region)
+        Ok(regions::COMMANDS | regions::SETTINGS_BAR | picker_region | invalid)
     }
 
     pub(crate) fn try_open_filter_row_trial(&mut self, handle: OccurrenceHandle) -> Result<bool, String> {
@@ -509,6 +512,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn discard_filter_trial_internal(&mut self) -> u32 {
         let Some(trial) = self.filter_trial.take() else { return 0 };
+        let invalid = self.invalidate_controls(
+            control_offers::SurfaceMask::SETTINGS_BAR | control_offers::SurfaceMask::PHONE_RAILS,
+        );
         self.clear_trial_effect_gesture();
         if self.eyedropper.calibration.as_ref().is_some_and(|c| c.trial_serial == Some(trial.serial))
             || self.targeted_curve.as_ref().is_some_and(|t| t.trial_serial == Some(trial.serial))
@@ -530,7 +536,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.release_scene_preview(ScenePreviewOwner::FilterTrial);
         let picker_region = if self.sync_filter_picker_selection() { regions::DOCUMENT } else { 0 };
         self.refresh_commands();
-        let changed = regions::COMMANDS | regions::SETTINGS_BAR | regions::HOST | picker_region;
+        let changed = regions::COMMANDS | regions::SETTINGS_BAR | regions::HOST | picker_region | invalid;
         self.defer_publication(UiChange { regions: changed, canvas_wake: true, ..Default::default() });
         changed
     }

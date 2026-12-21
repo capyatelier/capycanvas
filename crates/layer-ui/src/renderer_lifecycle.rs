@@ -370,6 +370,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.customization = Default::default();
         self.state.document_file.epoch = previous.state.document_file.epoch.checked_add(1)
             .ok_or("Document activation generation exhausted")?;
+        let _ = self.invalidate_controls(u32::MAX);
         if self.rendering_suspended { self.cancel_effect_analyses(); } else { self.clear_effect_analyses()?; }
         self.state.revision = self.state.revision.max(previous.state.revision);
         self.next_request = self.next_request.max(previous.next_request);

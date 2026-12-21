@@ -122,7 +122,7 @@ impl PalettesPanel {
             return update.with_rebuild().with_ime_changed().with_initial_text_focus(node);
         }
         if let PanelPart::PaletteChoice(id) = part {
-            if !self.search.opened() || !ctx.snapshot.is_some_and(|s| s.brush.color_library.palettes.iter().any(|p| p.id == *id)) {
+            if !self.search.opened() || !ctx.live_snapshot.is_some_and(|s| s.brush.color_library.palettes.iter().any(|p| p.id == *id)) {
                 return Update::ignored();
             }
             let mut update = self.close_browser(ctx);
@@ -135,11 +135,11 @@ impl PalettesPanel {
             return Update::consumed().with_rebuild();
         }
         if let PanelPart::PaletteSwatch { palette, id, .. } = part {
-            return ctx.snapshot.and_then(|s| swatch_use(&s.brush.color_library, *palette, *id))
+            return ctx.live_snapshot.and_then(|s| swatch_use(&s.brush.color_library, *palette, *id))
                 .map_or_else(Update::ignored, |action| Update::intent(AppIntent::from(UiAction::Color { action: ColorAction::Library { action } })));
         }
         let PanelPart::PaletteName { target } = part else { return Update::ignored() };
-        let Some(snap) = ctx.snapshot.filter(|snap| target.live(snap)) else { return Update::ignored() };
+        let Some(snap) = ctx.live_snapshot.filter(|snap| target.live(snap)) else { return Update::ignored() };
         if self.name.is_some() { return Update::ignored(); }
         let initial = snap.brush.color_library.selected_color_name(target.color, &snap.settings.localization);
         self.end_search();
@@ -223,7 +223,7 @@ impl PalettesPanel {
                 }
                 if let Some(PanelPart::PaletteSwatch { palette: palette_id, id: swatch_id, geometry: geom }) = part {
                     let (palette_id, swatch_id, geom) = (*palette_id, *swatch_id, *geom);
-                    if !ctx.snapshot.is_some_and(|s| s.brush.color_library.active_swatch(palette_id, swatch_id).is_some())
+                    if !ctx.live_snapshot.is_some_and(|s| s.brush.color_library.active_swatch(palette_id, swatch_id).is_some())
                     { return Some(Update::consumed()); }
                     let geom = geom.sampled(ctx.scroll_offsets);
                     let slot = geom.slot_at(event.pos);

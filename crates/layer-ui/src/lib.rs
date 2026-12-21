@@ -7,6 +7,11 @@
 #![cfg_attr(test, allow(unused_must_use))]
 mod numeric_labels;
 pub use numeric_labels::NumericLabels;
+pub use session::control_offers;
+pub use session::control_offers::{
+    ContactId, ControlInput, ControlOffers, ControlRef, ControlSurface, Offer, Offers,
+    SliderBinding,
+};
 pub mod snapshot;
 pub use snapshot::{PhoneWorkspacePage, UiSnapshot};
 mod battery;
@@ -201,6 +206,8 @@ mod layout;
 mod panel_measurements;
 #[cfg(test)]
 mod tab_measurement_tests;
+#[cfg(test)]
+mod stale_controls_tests;
 mod measurement_shape;
 pub use panel_measurements::{HeightRequest,PanelHeightForWidth,PanelMeasurementIdentity,PanelMeasurementRequest,PanelMetricContext,PanelBodyMeasurement,PanelMeasurementReport,PanelMeasurementBatch};
 mod tab_drag;
@@ -367,7 +374,7 @@ pub struct BrushChoice {
     pub icon: &'static str,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolbarControl {
     ToolSlot { slot: ToolSlotId },
@@ -2109,21 +2116,11 @@ pub enum UiAction {
     ResetToolSetting {
         id: String,
     },
-    /// A retained toolbar editor must never apply to a different tool/target.
-    ToolbarEdit {
-        context: ToolbarContext,
-        action: Box<UiAction>,
+    Control {
+        input: ControlInput,
     },
     MeasureCanvasBar { measure: CanvasBarMeasure },
     RevealCanvasBar { context: CanvasBarContext, hold: u32 },
-    CanvasBarEdit {
-        context: CanvasBarContext,
-        action: Box<UiAction>,
-    },
-    OpenCanvasBarEditor {
-        context: CanvasBarContext,
-        group: CanvasBarEditorGroup,
-    },
     /// Accept runs the notice's action; decline dismisses it. A notice that
     /// was replaced or cleared is rejected.
     Notice {
@@ -2238,6 +2235,161 @@ pub enum UiAction {
     CloseSettings,
 }
 impl UiAction {
+    pub fn same_control(&self, offered: &Self) -> bool {
+        use BrushSettingsAction as B;
+        use EffectAction as E;
+        match self {
+            Self::SetToolSetting { id, value } => match offered {
+                Self::SetToolSetting { id: oid, value: ov } => id == oid && value.to_bits() == ov.to_bits(),
+                Self::ToolSettingContact { id: oid, .. } => id == oid,
+                _ => false,
+            },
+            Self::ToolSettingContact { id, .. } => matches!(offered, Self::ToolSettingContact { id: oid, .. } if id == oid),
+            Self::StepToolSetting { id, .. } => matches!(offered, Self::StepToolSetting { id: oid, .. } if id == oid),
+            Self::CurveEditor { target, .. } => matches!(offered, Self::CurveEditor { target: ot, .. } if target == ot),
+            Self::BrushSettings { action } => match action {
+                B::Rename { id, .. } => matches!(offered, Self::BrushSettings { action: B::Rename { id: oid, .. } } if id == oid),
+                B::Open | B::Close | B::Section { .. } | B::More { .. } | B::Search { .. } | B::PadSize { .. }
+                | B::Drag { .. } | B::Measure { .. } | B::Focus { .. } | B::ResetSetting { .. } | B::Undo | B::Redo
+                | B::ResetAll | B::ShowInToolPanel { .. } | B::Duplicate | B::SaveAsNew | B::BeginRename | B::CancelRename
+                | B::Delete | B::UpdateDefault | B::SetColor { .. } | B::SetPenCurve { .. } | B::ChooseCurve { .. }
+                | B::UseSharedCurve { .. } | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. }
+                | B::OpenPenInput { .. } | B::TogglePenInput { .. } | B::OpenPenDynamics { .. } | B::SetTipShape { .. }
+                | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. } | B::ImportTip { .. }
+                | B::SelectTextureImage { .. } | B::ImportTexture | B::SetType { .. } | B::Menu { .. } => self == offered,
+            },
+            Self::Effect { action } => {
+                let inner = match action { E::Gesture { action, .. } => action.as_ref(), other => other };
+                match inner {
+                    E::Gradient { target, .. } => matches!(offered, Self::Effect { action: E::Gradient { target: ot, .. } } if target == ot),
+                    E::Number { layer, key, .. } => matches!(offered, Self::Effect { action: E::Number { layer: ol, key: ok, .. } } if layer == ol && key == ok),
+                    E::Set { layer, key, value: layer_core::EffectValue::Number(_) } => {
+                        matches!(offered, Self::Effect { action: E::Number { layer: ol, key: ok, .. } } if layer == ol && key == ok)
+                            || matches!(offered, Self::Effect { action: o } if inner == o)
+                    }
+                    E::CurvePoint { layer, key, .. } | E::CurveSelectPoint { layer, key, .. }
+                    | E::CurveRemoveAt { layer, key, .. } | E::CurveContact { layer, key, .. }
+                    | E::CurveKey { layer, key, .. } | E::CurveNumber { layer, key, .. } => matches!(
+                        offered,
+                        Self::CurveEditor { target: CurveEditorTarget::Effect { layer: ol, key: ok }, .. } if layer == ol && key == ok
+                    ),
+                    E::LayerOpacity { layer, .. } => matches!(offered, Self::Effect { action: E::LayerOpacity { layer: ol, .. } } if layer == ol),
+                    E::Set { .. } | E::ImportLookup { .. } | E::LookupPreset { .. } | E::AutoLevels { .. }
+                    | E::TargetCurve { .. } | E::Calibrate { .. } | E::SelectPage { .. } | E::UseCurrentColor { .. }
+                    | E::Gesture { .. } | E::Insert { .. } | E::InsertAttached { .. } | E::TryFilter { .. }
+                    | E::TrialScope { .. } | E::ApplyTrial { .. } | E::DiscardTrial { .. }
+                    | E::Reset { .. } | E::ImportPaper { .. } | E::AddPaper { .. } | E::RenamePaper { .. }
+                    | E::DeletePaper { .. } => matches!(offered, Self::Effect { action: o } if inner == o),
+                }
+            }
+            Self::Phone { .. } | Self::Gallery { .. } | Self::GallerySidebar { .. } | Self::GallerySidebarWidth { .. }
+            | Self::SetGalleryAddedFolders { .. } | Self::SetGalleryLastView { .. } | Self::SetGalleryOrder { .. }
+            | Self::SetGalleryFiles { .. } | Self::TextEdit { .. } | Self::DrawingTabOrder { .. } | Self::FileDrop { .. }
+            | Self::ColorSlotMenu { .. } | Self::LayerContextMenu { .. } | Self::LayerDropPreview { .. }
+            | Self::LayerGesture { .. } | Self::PropertyColorMenu { .. } | Self::PropertyColorValue { .. }
+            | Self::GradientColorMenu { .. } | Self::GradientColorValue { .. } | Self::PaletteCommand { .. }
+            | Self::PressureCalibration { .. } | Self::TiltCalibration { .. } | Self::PenInput { .. }
+            | Self::ChooseToolVariant { .. } | Self::Histogram { .. } | Self::PrintProof { .. } | Self::CommandSearch { .. }
+            | Self::Selection { .. } | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::NewDrawing { .. }
+            | Self::ColorEditor { .. } | Self::PalettePrompt { .. } | Self::PaperPicker { .. }
+            | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::ChooseSnappedShape { .. }
+            | Self::Tonal { .. } | Self::TransformReference { .. } | Self::ActivateHeaderItem { .. }
+            | Self::MeasureHeader { .. } | Self::WorkspaceManager { .. } | Self::WindowFullscreen { .. }
+            | Self::ShowClippedColors { .. } | Self::Navigator { .. } | Self::FilterPicker { .. } | Self::Layer { .. }
+            | Self::MeasureTitlebar { .. } | Self::MeasureWorkspaceBottom { .. } | Self::MeasurePanels { .. }
+            | Self::MeasureDrawerTiles { .. } | Self::MeasureColumnDrawers { .. } | Self::MeasureColumnScroll { .. }
+            | Self::DragWorkspace { .. } | Self::BeginTabDrag { .. } | Self::ResizeFloating { .. }
+            | Self::DoubleClickPanelHandle { .. } | Self::ResetColumnWidth { .. } | Self::Customize { .. }
+            | Self::DoubleClickTool { .. } | Self::ActivateTile { .. } | Self::RestoreWorkspace { .. }
+            | Self::Invoke { .. } | Self::ZoomTool { .. } | Self::SetZoom { .. } | Self::SetRotation { .. }
+            | Self::SetRotationFromSlider { .. } | Self::SetZoomLocked { .. } | Self::SetRotationLocked { .. }
+            | Self::SetRotationSnapping { .. } | Self::SelectBrush { .. } | Self::SelectEraserBrush { .. }
+            | Self::BrushLibrary { .. } | Self::Bubble { .. } | Self::SelectToolGroup { .. } | Self::SelectBrushSet { .. }
+            | Self::ToggleOtherBrushes | Self::SelectLibrarySet { .. } | Self::CycleTool { .. } | Self::PreviousTool
+            | Self::SetBrushSize { .. } | Self::SetBrushOpacity { .. } | Self::SetBrushStrength { .. }
+            | Self::SetColor { .. } | Self::Color { .. } | Self::ColorEdit { .. } | Self::ColorContact { .. }
+            | Self::ScopedColorContact { .. } | Self::ResetToolSetting { .. } | Self::Control { .. }
+            | Self::MeasureCanvasBar { .. } | Self::RevealCanvasBar { .. } | Self::Notice { .. }
+            | Self::ColorPicker { .. } | Self::ToggleSliderBookmark { .. } | Self::SetColorSampleSize { .. }
+            | Self::SelectLayer { .. } | Self::SetLayerVisibility { .. } | Self::SetLayerOpacity { .. }
+            | Self::MovePanel { .. } | Self::MoveGroup { .. } | Self::MoveColumn { .. } | Self::MoveTile { .. }
+            | Self::SelectPanelTab { .. } | Self::DragDivider { .. } | Self::NudgeDivider { .. } | Self::SetTheme { .. }
+            | Self::SystemMotionChanged { .. } | Self::SystemContrastChanged { .. } | Self::SystemThemeChanged { .. }
+            | Self::NewDocumentPreferences { .. } | Self::OpenSettings { .. } | Self::Preferences { .. }
+            | Self::RestoreSettings { .. } | Self::RestoreSavedSettings { .. } | Self::PrepareExport { .. }
+            | Self::ExportDialog { .. } | Self::RespondExportDialog { .. } | Self::RespondDocumentProperties { .. }
+            | Self::ImportReport { .. } | Self::ImportPrompt { .. } | Self::SourceDialog { .. }
+            | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } | Self::CompleteRequest { .. }
+            | Self::CompleteRequestFailure { .. } | Self::CloseSettings => self == offered,
+        }
+    }
+
+    pub fn is_contact_action(&self) -> bool {
+        match self {
+            Self::ToolSettingContact { .. }
+                | Self::Effect { action: EffectAction::Gesture { .. } | EffectAction::CurveContact { .. } }
+                | Self::CurveEditor {
+                    target: CurveEditorTarget::BrushInput { .. } | CurveEditorTarget::Effect { .. },
+                    action: CurveEditorAction::Contact { .. },
+                } => true,
+            Self::Phone { action: PhoneAction::MenuActivate { action, .. } } => action.is_contact_action(),
+            _ => false,
+        }
+    }
+
+    pub fn admitted_without_control_offer(&self) -> bool {
+        use {BrushSettingsAction as B, EffectAction as E, PhoneAction as P};
+        match self {
+            Self::Invoke { .. } | Self::CycleTool { .. } | Self::PreviousTool | Self::StepToolSetting { .. } | Self::SetBrushSize { .. }
+            | Self::SelectBrush { .. } | Self::SelectEraserBrush { .. } | Self::SelectToolGroup { .. } | Self::SelectBrushSet { .. } | Self::ToggleOtherBrushes | Self::SelectLibrarySet { .. }
+            | Self::MeasureHeader { .. } | Self::MeasureTitlebar { .. } | Self::MeasureWorkspaceBottom { .. } | Self::MeasurePanels { .. } | Self::MeasureDrawerTiles { .. }
+            | Self::MeasureColumnDrawers { .. } | Self::MeasureColumnScroll { .. } | Self::MeasureCanvasBar { .. } | Self::RevealCanvasBar { .. } | Self::WindowFullscreen { .. }
+            | Self::SystemMotionChanged { .. } | Self::SystemContrastChanged { .. } | Self::SystemThemeChanged { .. } | Self::SetTheme { .. } | Self::PenInput { .. } | Self::FileDrop { .. }
+            | Self::Notice { .. } | Self::RestoreSettings { .. } | Self::RestoreSavedSettings { .. } | Self::RestoreWorkspace { .. } | Self::CompleteRequest { .. } | Self::CompleteRequestFailure { .. }
+            | Self::PrepareExport { .. } | Self::SetGalleryAddedFolders { .. } | Self::SetGalleryLastView { .. } | Self::SetGalleryOrder { .. } | Self::SetGalleryFiles { .. }
+            | Self::Gallery { .. } | Self::GallerySidebar { .. } | Self::GallerySidebarWidth { .. } | Self::TextEdit { .. } | Self::DrawingTabOrder { .. } | Self::WorkspaceManager { .. }
+            | Self::Customize { .. } | Self::SelectPanelTab { .. } | Self::DragWorkspace { .. } | Self::BeginTabDrag { .. } | Self::ResizeFloating { .. } | Self::DoubleClickPanelHandle { .. }
+            | Self::ResetColumnWidth { .. } | Self::MovePanel { .. } | Self::MoveGroup { .. } | Self::MoveColumn { .. } | Self::MoveTile { .. } | Self::DragDivider { .. } | Self::NudgeDivider { .. }
+            | Self::Bubble { .. } | Self::ZoomTool { .. } | Self::SetZoom { .. } | Self::SetRotation { .. } | Self::SetRotationFromSlider { .. } | Self::SetZoomLocked { .. }
+            | Self::SetRotationLocked { .. } | Self::SetRotationSnapping { .. } | Self::Navigator { .. } | Self::Color { .. } | Self::ColorEdit { .. } | Self::ColorContact { .. }
+            | Self::ScopedColorContact { .. } | Self::ColorSlotMenu { .. } | Self::ColorPicker { action: ColorPickerAction::Toggle } | Self::PropertyColorMenu { .. } | Self::PropertyColorValue { .. }
+            | Self::GradientColorMenu { .. } | Self::GradientColorValue { .. } | Self::PaletteCommand { .. } | Self::ShowClippedColors { .. } | Self::SetColor { .. } | Self::Layer { .. }
+            | Self::SelectLayer { .. } | Self::SetLayerVisibility { .. } | Self::SetLayerOpacity { id: None, .. } | Self::LayerContextMenu { .. } | Self::LayerDropPreview { .. }
+            | Self::LayerGesture { .. } | Self::Selection { .. } | Self::BrushLibrary { .. } | Self::FilterPicker { .. } | Self::Histogram { .. } | Self::PrintProof { .. }
+            | Self::CommandSearch { .. } | Self::PressureCalibration { .. } | Self::TiltCalibration { .. } | Self::CurveEditor { target: CurveEditorTarget::Pressure | CurveEditorTarget::Tilt, .. }
+            | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::NewDrawing { .. } | Self::NewDocumentPreferences { .. } | Self::ColorEditor { .. } | Self::PalettePrompt { .. }
+            | Self::PaperPicker { .. } | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::OpenSettings { .. } | Self::Preferences { .. } | Self::CloseSettings
+            | Self::ExportDialog { .. } | Self::RespondExportDialog { .. } | Self::RespondDocumentProperties { .. } | Self::ImportReport { .. } | Self::ImportPrompt { .. }
+            | Self::SourceDialog { .. } | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } => true,
+            Self::Phone { action } => match action {
+                P::Capy | P::Menu | P::MenuSelect { .. } | P::MenuBack { .. } | P::MenuOpen { .. } | P::DismissSheet | P::BeginWorkspaceSwitch { .. }
+                | P::ClearPendingWorkspaceSwitch | P::RemoveTool { .. } | P::InsertTools { .. } | P::MoveTool { .. } | P::Panel { .. } | P::Picker { .. }
+                | P::Drawing { .. } | P::SwapSides | P::Metrics { .. } => true,
+                P::Tool { .. } | P::ActivateTile { .. } | P::MenuActivate { .. } => false,
+            },
+            Self::Effect { action } => match action {
+                E::Insert { .. } | E::InsertAttached { .. } | E::TryFilter { .. } | E::ImportPaper { .. } | E::AddPaper { .. } | E::RenamePaper { .. } | E::DeletePaper { .. } => true,
+                E::Gesture { .. } | E::TrialScope { .. } | E::ApplyTrial { .. } | E::DiscardTrial { .. } | E::Set { .. } | E::Number { .. } | E::Reset { .. }
+                | E::ImportLookup { .. } | E::LookupPreset { .. } | E::AutoLevels { .. } | E::TargetCurve { .. } | E::Calibrate { .. } | E::SelectPage { .. }
+                | E::UseCurrentColor { .. } | E::LayerOpacity { .. } | E::Gradient { .. } | E::CurvePoint { .. } | E::CurveSelectPoint { .. } | E::CurveRemoveAt { .. }
+                | E::CurveContact { .. } | E::CurveKey { .. } | E::CurveNumber { .. } => false,
+            },
+            Self::BrushSettings { action } => match action {
+                B::Open | B::Close | B::Section { .. } | B::More { .. } | B::Search { .. } | B::PadSize { .. } | B::Drag { .. } | B::Measure { .. }
+                | B::Focus { .. } | B::CancelRename | B::OpenPenInput { .. } | B::OpenPenDynamics { .. } | B::Menu { .. } => true,
+                B::ResetSetting { .. } | B::Undo | B::Redo | B::ResetAll | B::ShowInToolPanel { .. } | B::Duplicate | B::SaveAsNew | B::BeginRename
+                | B::Rename { .. } | B::Delete | B::UpdateDefault | B::SetColor { .. } | B::SetPenCurve { .. } | B::ChooseCurve { .. } | B::UseSharedCurve { .. }
+                | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. } | B::TogglePenInput { .. } | B::SetTipShape { .. }
+                | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::SetTipOrder { .. } | B::ImportTip { .. } | B::SelectTextureImage { .. }
+                | B::ImportTexture | B::SetType { .. } => false,
+            },
+            Self::Control { .. } | Self::ActivateTile { .. } | Self::ActivateHeaderItem { .. } | Self::DoubleClickTool { .. } | Self::ChooseToolVariant { .. } | Self::ToolSettingContact { .. }
+            | Self::SetToolSetting { .. } | Self::ResetToolSetting { .. } | Self::ToggleSliderBookmark { .. } | Self::SetBrushOpacity { .. } | Self::SetBrushStrength { .. }
+            | Self::SetLayerOpacity { id: Some(_), .. } | Self::ChooseSnappedShape { .. } | Self::TransformReference { .. } | Self::Tonal { .. } | Self::SetColorSampleSize { .. }
+            | Self::ColorPicker { .. } | Self::CurveEditor { target: CurveEditorTarget::BrushInput { .. } | CurveEditorTarget::Effect { .. }, .. } => false,
+        }
+    }
+
     pub fn allowed_during_document_interaction(&self) -> bool {
         matches!(self,
             Self::PenInput { .. }
@@ -2338,6 +2490,7 @@ pub struct UiChange {
     pub canvas_wake: bool,
     pub presentation_wake: bool,
     pub cancel_finger: Option<u64>,
+    pub control_admitted: bool,
 }
 impl UiChange {
     pub fn needs_present(&self) -> bool { self.canvas_wake || self.presentation_wake }
@@ -2348,6 +2501,7 @@ impl UiChange {
             canvas_wake: self.canvas_wake || later.canvas_wake,
             presentation_wake: self.presentation_wake || later.presentation_wake,
             cancel_finger: later.cancel_finger.or(self.cancel_finger),
+            control_admitted: self.control_admitted || later.control_admitted,
         }
     }
 }

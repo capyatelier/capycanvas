@@ -547,9 +547,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn choose_snapped_shape(&mut self, index: usize) -> Result<(), String> {
         let (layer, item_id, paint, width, candidate) = {
             let Some(snap) = self.active_recent_snap() else {
-                return Err(self.localization().text(MessageId::TOOLBAR_STALE_ACTION).to_string());
+                return Ok(());
             };
-            let candidate = snap.set.candidates.get(index).ok_or_else(|| self.localization().text(MessageId::TOOLBAR_STALE_ACTION).to_string())?.clone();
+            let Some(candidate) = snap.set.candidates.get(index).cloned() else {
+                return Ok(());
+            };
             if snap.set.chosen == index {
                 return Ok(());
             }

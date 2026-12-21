@@ -69,7 +69,7 @@ pub struct DrawerPickerView {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DrawerPickerState { pub set: Option<DrawerPickerSetKey>, pub query: String }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ToolControlGroup {
     Slot(ToolSlotId),
     FillAndShape,
@@ -1577,13 +1577,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         changed && self.update_slot_drawer()
     }
-    pub(crate) fn choose_tool_variant(
-        &mut self,
-        anchor: DrawerAnchor,
-        variant: ToolVariant,
-    ) -> crate::session_gate::GateResult<UiChange> {
+    pub(crate) fn live_tool_group(&self, anchor: DrawerAnchor) -> Option<ToolControlGroup> {
         let fixed = self.state.workspace.layout.fixed_settings();
-        let Some(group) = self.state.anchor_control(anchor)
+        self.state.anchor_control(anchor)
             .and_then(|c| c.tool_group_in(fixed))
             .or_else(|| {
                 (fixed
@@ -1591,7 +1587,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && self.state.customization.drawer.as_ref().and_then(|d| d.picker) == Some(DrawerPicker::Select))
                     .then_some(ToolControlGroup::Select)
             })
-        else {
+    }
+    pub(crate) fn choose_tool_variant(
+        &mut self,
+        anchor: DrawerAnchor,
+        variant: ToolVariant,
+    ) -> crate::session_gate::GateResult<UiChange> {
+        let Some(group) = self.live_tool_group(anchor) else {
             return Err(self
                 .localization()
                 .text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_TARGET_TOOL_NO_LONGER_EXISTS)

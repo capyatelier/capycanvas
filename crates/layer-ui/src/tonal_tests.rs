@@ -197,14 +197,10 @@ mod tonal_checks {
         let icons:std::collections::BTreeSet<_>=items.iter().map(|i|i.icon).collect();
         assert_eq!(icons.len(),6,"each tonal range has its own icon");
         assert!(icons.iter().all(|icon| crate::icon_ships(icon)));
-        let context = s.state.toolbar_context();
-        s.dispatch(UiAction::ToolbarEdit {
-            context,
-            action: Box::new(UiAction::Tonal {
-                action: TonalAction::Preset { index: 7 },
-            }),
-        })
-        .unwrap();
+        let custom_action = s.test_wrap_control(ControlSurface::ToolPanel, UiAction::Tonal {
+            action: TonalAction::Preset { index: 7 },
+        }).unwrap();
+        s.dispatch(custom_action).unwrap();
         reply(&mut s, None, 0xff804020);
         assert_eq!(s.state.tool_settings.len(), 4);
         let options = s.state.tool_options();
@@ -273,19 +269,15 @@ mod tonal_checks {
         invoke(&mut s, CommandId::TonalSelect);
         choose(&mut s, 4);
         s.frame(1, 1).unwrap();
-        let context = s.state.toolbar_context();
+        let stale = s.test_wrap_control(ControlSurface::ToolPanel, UiAction::Tonal {
+            action: TonalAction::Preset { index: 0 },
+        }).unwrap();
         invoke(&mut s, CommandId::Brush);
         reply(&mut s, None, 0xffffffff);
         assert!(s.engine.document().working.selection.is_none());
-        assert!(
-            s.dispatch(UiAction::ToolbarEdit {
-                context,
-                action: Box::new(UiAction::Tonal {
-                    action: TonalAction::Preset { index: 0 }
-                })
-            })
-            .is_err()
-        );
+        let before_tonal = s.selection_tools.options.tonal.clone();
+        s.dispatch(stale).unwrap();
+        assert_eq!(s.selection_tools.options.tonal, before_tonal);
         invoke(&mut s, CommandId::TonalSelect);
         choose(&mut s, 0);
         reply(&mut s, None, 0xff000000);

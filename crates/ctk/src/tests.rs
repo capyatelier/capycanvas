@@ -6018,7 +6018,7 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
         let d2 = dial.handle_pointer(&PointerEvent::touch(2, PointerPhase::Down, p2, vp, 450 * ms), rect, 45.0, Some(0.0));
         assert!(matches!(d2, DialOutcome::Changed { commit: false, .. }));
         let u2 = dial.handle_pointer(&PointerEvent::touch(2, PointerPhase::Up, p2, vp, 480 * ms), rect, 45.0, Some(0.0));
-        assert_eq!(u2, DialOutcome::Changed { degrees: 0.0, commit: true });
+        assert_eq!(u2, DialOutcome::DoubleTapReset { default_deg: Some(0.0), fallback_deg: 45.0 });
 
         let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Down, p1, vp, 2_000 * ms), rect, 45.0, Some(0.0));
         let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Up, p1, vp, 2_020 * ms), rect, 45.0, Some(0.0));
@@ -6038,7 +6038,7 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
         let d2 = controls.begin_label("size", rect, policy, &PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [100.0, 14.0], vp, 520 * ms).with_double_click(appkit));
         assert!(d2.intents_vec().is_empty());
         let u2 = controls.continue_pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [100.0, 14.0], vp, 550 * ms).with_double_click(appkit), 1.0).unwrap();
-        assert_eq!(u2.intents_vec(), vec![NumericControlAction::DirectValue { id: "size", value: 50.0 }]);
+        assert_eq!(u2.intents_vec(), vec![NumericControlAction::DoubleTapReset { id: "size", default: Some(50.0), fallback: None }]);
 
         let make_bar = |on_number: bool| NumericFieldBegin {
             id: "size",
@@ -6056,13 +6056,10 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
         assert!(!u_other.intents_vec().iter().any(|a| matches!(a, NumericControlAction::Reset(_))));
         let _ = controls.begin_field(make_bar(false), &PointerEvent::touch(1, PointerPhase::Down, [130.0, 14.0], vp, 2_500 * ms));
         let u_reset = controls.continue_pointer(&PointerEvent::touch(1, PointerPhase::Up, [130.0, 14.0], vp, 2_550 * ms), 1.0).unwrap();
-        assert_eq!(
-            u_reset.intents_vec(),
-            vec![
-                NumericControlAction::SetValue { id: "size", value: 80.0, phase: PointerPhase::Cancel, commit: true },
-                NumericControlAction::Reset("size"),
-            ],
-        );
+        assert!(matches!(
+            u_reset.intents_vec().as_slice(),
+            [NumericControlAction::DoubleTapReset { id: "size", default: None, fallback: Some(_) }]
+        ));
     }
 
     {

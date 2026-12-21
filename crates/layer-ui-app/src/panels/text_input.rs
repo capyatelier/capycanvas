@@ -34,7 +34,7 @@ impl PanelTextInput {
             PanelEvent::Key { key, focused, .. } if self.field.focused_by(*focused) => self.field.key(key),
             PanelEvent::SetText { key, text } if *key == self.key => self.field.set_text(text),
             PanelEvent::Ime(ime) => self.field.ime(ime),
-            PanelEvent::FocusLost(lost) => self.field.blur(*lost),
+            PanelEvent::FocusLost(lost, _) => self.field.blur(*lost),
             _ => return None,
         };
         (update.consumed || update.has_intents()).then_some(update)

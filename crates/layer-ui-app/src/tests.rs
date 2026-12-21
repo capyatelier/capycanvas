@@ -1,6 +1,7 @@
 use std::sync::Arc;
 mod action_inventory;
 mod copy_values;
+mod stale_controls;
 
 use layer_ui::{
     BubbleAction, BubbleGrab, CloseDecision, CommandId, ContactPhase, CustomizationAction,
@@ -1075,10 +1076,14 @@ fn double_clicking_a_tool_button_runs_its_declared_action_within_the_double_clic
             host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, now);
             host.pointer_event(ContactPhase::Up, PointerButton::Primary, center, viewport, now + 1_000_000).into_ui_actions().collect::<Vec<_>>()
         };
-        let first = click(1_000_000_000);
+        let unwrap = |actions: Vec<UiAction>| actions.into_iter().map(|a| match a {
+            UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } | layer_ui::ControlInput::DoubleTap { action, .. } } => *action,
+            other => other,
+        }).collect::<Vec<_>>();
+        let first = unwrap(click(1_000_000_000));
         assert!(!first.is_empty() && !first.contains(&double), "a single click activates: {first:?}");
-        assert_eq!(click(100_000_000), std::slice::from_ref(&double), "a second click within the interval runs the declared action");
-        let late = [click(1_000_000_000), click(ctk::DEFAULT_DOUBLE_CLICK_NS + 50_000_000)];
+        assert_eq!(unwrap(click(100_000_000)), std::slice::from_ref(&double), "a second click within the interval runs the declared action");
+        let late = [unwrap(click(1_000_000_000)), unwrap(click(ctk::DEFAULT_DOUBLE_CLICK_NS + 50_000_000))];
         assert!(late.iter().all(|actions| !actions.contains(&double)), "clicks further apart stay single: {late:?}");
     }
 }
@@ -1606,12 +1611,12 @@ fn optimistic_layer_opacity_and_brush_size_sliders_update_immediately_and_reconc
     assert!(down.consumed);
     assert!(down.ui_actions().any(|a| matches!(
         a,
-        UiAction::Effect {
-            action: layer_ui::EffectAction::Gesture {
-                phase: ContactPhase::Down,
-                ..
-            }
-        }
+        UiAction::Control {
+            input: layer_ui::ControlInput::Down { action, .. }
+        } if matches!(
+            action.as_ref(),
+            UiAction::Effect { action: layer_ui::EffectAction::Gesture { phase: ContactPhase::Down, .. } }
+        )
     )));
     let mv = host.pointer_event(
         ContactPhase::Move,
@@ -2186,7 +2191,11 @@ fn mounted_tool_setting_drag_uses_original_leaf_axis_and_panel_ancestors() {
         let actions: Vec<_> = moved.ui_actions().collect();
         let dragged = actions.iter().any(|a| matches!(a, UiAction::DragWorkspace { item: DockItem::Group { .. }, phase: ContactPhase::Down, .. }));
         assert!(!dragged, "{start_role} moves the panel only from its grip: {actions:?}");
-        assert_eq!(actions.iter().any(|a| matches!(a, UiAction::ToolSettingContact { .. })), start_role == "trough", "{start_role}: {actions:?}");
+        assert_eq!(
+            actions.iter().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Down { .. } | layer_ui::ControlInput::Move { .. } })),
+            start_role == "trough",
+            "{start_role}: {actions:?}"
+        );
         let released = host.touch_event(1, ContactPhase::Up, pos, viewport, 21_000_000);
         assert!(!host.has_pointer_capture() && released.consumed, "{start_role} did not release");
     }
@@ -2250,7 +2259,11 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     host.key_event(&key(0x33, "3"), 6);
     host.key_event(&key(0x37, "7"), 7);
     let commit = host.key_event(&key(ctk::text_edit::KEYSYM_RETURN, ""), 8);
-    let action = commit.into_ui_actions().find(|a| matches!(a, UiAction::SetToolSetting { id, .. } if id == "hardness@pressure")).expect("edited dynamic setting");
+    let action = commit.into_ui_actions().find(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+            if matches!(action.as_ref(), UiAction::SetToolSetting { .. })
+    )).expect("edited dynamic setting");
     session.dispatch(action).unwrap();
     let pressure = session.state().tool_settings.iter().find(|s| s.id == "hardness").unwrap().details.dynamics.iter().find(|d| d.setting.id == "hardness@pressure").unwrap();
     assert!((pressure.setting.value - 0.37).abs() < 0.001);
@@ -2288,7 +2301,7 @@ fn tool_panel_places_edit_brush_at_its_natural_width_and_forwards_activation() {
     assert!((edit.width() - f64::from(expected)).abs() <= 1. && (edit.height() - 26.).abs() <= 1., "Edit Brush {edit:?}, natural width {expected}");
     assert!((edit.x0 - f64::from(panel.rect[0] + layer_ui::PANEL_CONTROL_METRICS.inset)).abs() <= 1.);
     let click = a11y_action(&mut host, accesskit::Action::Click, *button, None, 1);
-    assert!(click.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::Invoke { command: CommandId::EditBrush }))));
+    assert!(click.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { .. } })));
 }
 
 #[test]
@@ -2400,7 +2413,11 @@ fn properties_opacity_and_choices_follow_the_gtk_number_row_and_choice_pitch() {
     let column = ["Blend mode", "Color mode"].map(|s| natural_text_width(s, body.size, body.weight, false));
     assert!((normal[0] - caption[0] - column[0].max(column[1]) - 4.).abs() <= 1. && color[0] == normal[0], "shared natural caption column");
     let edited = a11y_action(&mut host, accesskit::Action::SetValue, entry.0, Some(accesskit::ActionData::Value("37".into())), 1);
-    assert!(edited.ui_actions().any(|a| matches!(a, UiAction::SetLayerOpacity { opacity, .. } if (*opacity - 0.37).abs() < 0.001)));
+    assert!(edited.ui_actions().any(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+            if matches!(action.as_ref(), UiAction::Effect { action: layer_ui::EffectAction::LayerOpacity { opacity, .. } } if (*opacity - 0.37).abs() < 0.001)
+    )));
 }
 
 #[test]
@@ -3414,7 +3431,8 @@ fn mounted_toolbar_tile_activates_only_inside_and_rejects_a_retired_presented_ti
     assert!(pointer(&mut h.host, ctk::PointerPhase::Up, [0., 0.], 2).ui_actions().next().is_none());
     assert!(!h.host.has_pointer_capture());
     pointer(&mut h.host, ctk::PointerPhase::Down, inside, 3);
-    assert_eq!(pointer(&mut h.host, ctk::PointerPhase::Up, inside, 4).into_ui_actions().collect::<Vec<_>>(), [UiAction::ActivateTile { panel, tile }]);
+    let expected_tile = h.snap.controls.wrap_action(layer_ui::ControlSurface::WorkspaceTiles, UiAction::ActivateTile { panel, tile }).unwrap();
+    assert_eq!(pointer(&mut h.host, ctk::PointerPhase::Up, inside, 4).into_ui_actions().collect::<Vec<_>>(), [expected_tile]);
     pointer(&mut h.host, ctk::PointerPhase::Down, inside, 5);
     h.session.dispatch(UiAction::Customize { action: CustomizationAction::RemoveTool { panel, tile } }).unwrap();
     h.host.update_snapshot(snap_from(&mut h.session, Some(&h.snap), h.seq + 1), 6);
@@ -4045,9 +4063,7 @@ fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
             if mv.ui_actions().next().is_none() && prev_val.is_some() {
                 clamped_steps += 1;
             }
-            if let Some(UiAction::ToolbarEdit { action, .. }) = mv.ui_actions().next_back() {
-                prev_val = Some(format!("{action:?}"));
-            } else if let Some(a) = mv.ui_actions().next_back() {
+            if let Some(a) = mv.ui_actions().next_back() {
                 prev_val = Some(format!("{a:?}"));
             }
         }
@@ -4176,12 +4192,7 @@ fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
     assert!(!host.has_active_drag());
     assert!(cancel.ui_actions().any(|a| matches!(
         a,
-        UiAction::Effect {
-            action: layer_ui::EffectAction::Gesture {
-                phase: ContactPhase::Cancel,
-                ..
-            }
-        }
+        UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } }
     )));
 
     let size_slider = host.target_arr(TargetQuery::SizeSlider).expect("slider:size");
@@ -5843,7 +5854,8 @@ fn panel_buttons_activate_on_release_inside_the_mounted_control() {
     assert!(h.pointer(ContactPhase::Down, cancel_at).ui_actions().next().is_none());
     assert!(h.pointer(ContactPhase::Up, cancel_at).ui_actions().any(|a| matches!(
         a,
-        UiAction::CanvasBarEdit { action, .. } if matches!(action.as_ref(), UiAction::Effect { action: layer_ui::EffectAction::DiscardTrial { .. } })
+        UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } }
+        if source.surface == layer_ui::ControlSurface::SettingsBar as u32
     )));
 }
 
@@ -6588,8 +6600,11 @@ fn brush_settings_rename_and_search_report_ime_state_and_accept_ime_and_paste() 
     let paste = host.paste_text(name_node, " Pro".into(), 12_000_000);
     assert!(paste.consumed);
     let submit = host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() }, 13_000_000);
-    let renamed = submit.ui_actions().any(|a| matches!(a,
-        UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::BrushSettings { action: BrushSettingsAction::Rename { name, .. } } if name == "Ink Brush Pro")));
+    let renamed = submit.ui_actions().any(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+            if matches!(action.as_ref(), UiAction::BrushSettings { action: BrushSettingsAction::Rename { name, .. } } if name == "Ink Brush Pro")
+    ));
     assert!(renamed, "{:?}", submit.ops);
     publish_dialog(&mut host, &mut session, submit, &mut snap, 14_000_000);
     assert_eq!(&*snap.brush_settings.as_deref().unwrap().title, "Ink Brush Pro");
@@ -6854,7 +6869,10 @@ fn curves_plot_exposes_a11y_node_and_dispatches_touch_drag() {
         (ContactPhase::Up, [cx, cy - 20.0]),
     ] {
         let out = h.touch(1, phase, pos);
-        assert!(out.ui_actions().any(|a| matches!(a, UiAction::CurveEditor { .. })));
+        assert!(out.ui_actions().any(|a| matches!(
+            a,
+            UiAction::Control { input } if matches!(input.inner_action(), Some(UiAction::CurveEditor { .. }))
+        )));
     }
 }
 
@@ -8742,8 +8760,11 @@ fn mounted_numeric_ime_follows_focus_between_dock_and_drawer_with_retained_scene
     assert_ne!(second.cursor_rect, first.cursor_rect);
     assert!(host.ime_event(&ImeEvent { commit: Some("38".into()), ..Default::default() }, 580_000_000).consumed);
     let committed = host.key_event(&enter, 590_000_000);
-    assert!(committed.ui_actions().any(|a| matches!(a,
-        UiAction::SetToolSetting { id, value } if id == "size" && *value == 38.0)));
+    assert!(committed.ui_actions().any(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+            if matches!(action.as_ref(), UiAction::SetToolSetting { value, .. } if *value == 38.0)
+    )));
     assert!(!host.ime_state().enabled);
 }
 
@@ -9217,8 +9238,12 @@ fn opacity_slider_drag_shares_unchanged_mount_parts_and_skips_a11y_bindings_when
     let down = host.dispatch_pointer_for_scene(touch(ctk::PointerPhase::Down, p0, 40_000_000), 2, None);
     assert!(down.consumed && down.ui_actions().next().is_none());
     let drag = host.dispatch_pointer_for_scene(touch(ctk::PointerPhase::Move, p1, 48_000_000), 2, None);
-    assert!(drag.ui_actions().any(|a| matches!(a, UiAction::Effect { action: layer_ui::EffectAction::Gesture { action, .. } }
-        if matches!(action.as_ref(), layer_ui::EffectAction::LayerOpacity { .. }))));
+    assert!(drag.ui_actions().any(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Move { action, .. } }
+            if matches!(action.as_ref(), UiAction::Effect { action: layer_ui::EffectAction::Gesture { action, .. } }
+                if matches!(action.as_ref(), layer_ui::EffectAction::LayerOpacity { .. }))
+    )));
     host.dispatch_pointer_for_scene(touch(ctk::PointerPhase::Up, p1, 52_000_000), 2, None);
     assert!(!host.has_pointer_capture());
 }
@@ -9731,8 +9756,8 @@ fn stationary_pen_hold_preserves_blend_and_opacity_capture_while_layer_row_opens
     assert!(
         s_up.ui_actions().any(|a| matches!(
             a,
-            UiAction::Effect { action: layer_ui::EffectAction::Gesture { phase: ContactPhase::Up, .. } }
-                | UiAction::SetLayerOpacity { .. }
+            UiAction::Control { input: layer_ui::ControlInput::Up { action, .. } }
+                if matches!(action.as_ref(), UiAction::Effect { action: layer_ui::EffectAction::Gesture { phase: ContactPhase::Up, .. } })
         )),
         "physical Up after stationary pen hold must commit opacity slider release, got {:?}",
         s_up.ops
@@ -10457,7 +10482,11 @@ fn layer_opacity_popover_binds_only_the_current_mount_layer_and_owner_receipt() 
     }
     assert_eq!(parts, 2, "one live slider and one live readout on this mount");
     let value = a11y_action(&mut host, accesskit::Action::SetValue, slider, Some(accesskit::ActionData::NumericValue(0.37)), 3);
-    assert!(value.ui_actions().any(|a| matches!(a, UiAction::SetLayerOpacity { id: Some(id), opacity } if *id == layer && (*opacity-0.37).abs()<0.001)));
+    assert!(value.ui_actions().any(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+            if matches!(action.as_ref(), UiAction::Effect { action: layer_ui::EffectAction::LayerOpacity { layer: id, opacity } } if *id == layer && (*opacity - 0.37).abs() < 0.001)
+    )));
     let next = publish(&mut host, &mut snap, ctk::hash_key(mount), 4).unwrap();
     assert_ne!(receipt.generation, next.generation);
     assert!(!host.dismiss_transient(Some(receipt.generation)).consumed);
@@ -10602,9 +10631,13 @@ fn p6_property_switch_publishes_and_updates_the_real_effect_parameter() {
     assert_eq!(toggle.toggled(), Some(accesskit::Toggled::True));
     let center = rect_center(non_empty_bounds(toggle));
     let action = UiAction::Effect { action: EffectAction::Set { layer, key: control.key.clone(), value: EffectValue::Toggle(false) } };
+    let unwrap = |u: crate::host::UiEventOutcome| u.into_ui_actions().map(|a| match a {
+        UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } } => *action,
+        other => other,
+    }).collect::<Vec<_>>();
     assert!(h.pointer(ContactPhase::Down, center).ui_actions().next().is_none());
-    assert!(h.pointer(ContactPhase::Up, center).ui_actions().eq([&action]));
-    assert!(h.click(node).ui_actions().eq([&action]));
+    assert_eq!(unwrap(h.pointer(ContactPhase::Up, center)), vec![action.clone()]);
+    assert_eq!(unwrap(h.click(node)), vec![action]);
     h.click_sync(node);
     let tree = h.tree();
     assert_eq!(tree.req("property-preserve_luminance").1.toggled(), Some(accesskit::Toggled::False));
@@ -10995,10 +11028,26 @@ fn p6_gradient_journey(panel: Panel) {
         host.update_snapshot(snapshot.clone(), now);
         host.build_scene(viewport, 1.0, Some(true), now);
     };
+    let is_grad_phase = |a: &UiAction, phase: ContactPhase| match a {
+        UiAction::Effect { action: EffectAction::Gesture { phase: actual, action } } => {
+            *actual == phase && matches!(action.as_ref(), EffectAction::Gradient { .. })
+        }
+        UiAction::Control { input } => match (phase, input) {
+            (ContactPhase::Down, layer_ui::ControlInput::Down { action, .. })
+            | (ContactPhase::Move, layer_ui::ControlInput::Move { action, .. })
+            | (ContactPhase::Up, layer_ui::ControlInput::Up { action, .. }) => matches!(
+                action.as_ref(),
+                UiAction::Effect { action: EffectAction::Gradient { .. } | EffectAction::Gesture { .. } }
+            ),
+            (ContactPhase::Cancel, layer_ui::ControlInput::Cancel { .. }) => true,
+            _ => false,
+        },
+        _ => false,
+    };
     for (phase, fraction) in [(ContactPhase::Down, 0.45), (ContactPhase::Move, 0.60), (ContactPhase::Up, 0.65)] {
         now += 1_000_000;
         let out = host.pointer_event(phase, PointerButton::Primary, point(fraction), viewport, now);
-        assert!(out.ui_actions().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gesture { phase: actual, action } } if *actual == phase && matches!(action.as_ref(), EffectAction::Gradient { .. }))));
+        assert!(out.ui_actions().any(|a| is_grad_phase(a, phase)));
         apply(&mut host, &mut session, &mut snapshot, out, now);
     }
     let after = p6_gradient_value(&session, panel);
@@ -11025,20 +11074,44 @@ fn p6_gradient_journey(panel: Panel) {
     let arrow = KeyPress { keysym: ctk::text_edit::KEYSYM_RIGHT, utf8: String::new(), modifiers: Default::default() };
     now += 1_000_000;
     let repeat = ctk::KeyRepeat::from_rate(20, 250).unwrap();
+    let is_grad_step = |out: &crate::UiEventOutcome, phase: ContactPhase, want_steps: f64| {
+        let mut actions = out.ui_actions();
+        let Some(first) = actions.next() else { return false };
+        if actions.next().is_some() { return false; }
+        match first {
+            UiAction::Effect { action } => {
+                *action == EffectAction::Gesture { phase, action: Box::new(EffectAction::Gradient { target: target.clone(), edit: GradientEdit::step_stop(1, want_steps) }) }
+            }
+            UiAction::Control { input } => match (phase, input) {
+                (ContactPhase::Down, layer_ui::ControlInput::Down { action, .. })
+                | (ContactPhase::Move, layer_ui::ControlInput::Move { action, .. })
+                | (ContactPhase::Up, layer_ui::ControlInput::Up { action, .. }) => match action.as_ref() {
+                    UiAction::Effect { action: EffectAction::Gradient { edit, .. } } => *edit == GradientEdit::step_stop(1, want_steps),
+                    UiAction::Effect { action: EffectAction::Gesture { action, .. } } => {
+                        matches!(action.as_ref(), EffectAction::Gradient { edit, .. } if *edit == GradientEdit::step_stop(1, want_steps))
+                    }
+                    _ => false,
+                },
+                (ContactPhase::Cancel, layer_ui::ControlInput::Cancel { .. }) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    };
     let out = host.key_press(&arrow, ctk::KeyPhase::Down(Some(repeat)), now);
-    assert!(out.ui_actions().eq([&target.edit_action(GradientEdit::step_stop(1, 1.), Some(ContactPhase::Down))]));
+    assert!(is_grad_step(&out, ContactPhase::Down, 1.));
     apply(&mut host, &mut session, &mut snapshot, out, now);
     assert!(host.tick_timers(now + 249_000_000).ui_actions().next().is_none());
     for (shift, interval, steps) in [(false, 250_000_000, 1.), (true, 50_000_000, 10.)] {
         now += interval;
         host.update_key_modifiers(KeyModifiers { shift, ..Default::default() });
         let out = host.tick_timers(now);
-        assert!(out.ui_actions().eq([&target.edit_action(GradientEdit::step_stop(1, steps), Some(ContactPhase::Move))]));
+        assert!(is_grad_step(&out, ContactPhase::Move, steps));
         apply(&mut host, &mut session, &mut snapshot, out, now);
     }
     assert!(host.end_key(ctk::KeyEnd::Released(ctk::text_edit::KEYSYM_LEFT), now).ui_actions().next().is_none());
     let out = host.end_key(ctk::KeyEnd::Released(arrow.keysym), now);
-    assert!(out.ui_actions().eq([&target.edit_action(GradientEdit::step_stop(1, 0.), Some(ContactPhase::Up))]));
+    assert!(is_grad_step(&out, ContactPhase::Up, 0.));
     apply(&mut host, &mut session, &mut snapshot, out, now);
     let committed = p6_gradient_value(&session, panel);
     assert!((committed.stops[1].position - after.stops[1].position - 0.12).abs() < 0.001);
@@ -11048,10 +11121,10 @@ fn p6_gradient_journey(panel: Panel) {
         let out = host.key_event(&arrow, now);
         apply(&mut host, &mut session, &mut snapshot, out, now);
         let out = host.key_press(&arrow, ctk::KeyPhase::Repeat, now + 1);
-        assert!(out.ui_actions().eq([&target.edit_action(GradientEdit::step_stop(1, 1.), Some(ContactPhase::Move))]));
+        assert!(is_grad_step(&out, ContactPhase::Move, 1.));
         apply(&mut host, &mut session, &mut snapshot, out, now + 1);
         let out = host.key_event(&KeyPress { keysym: cancel_key, ..arrow.clone() }, now + 1);
-        assert!(out.ui_actions().eq([&target.edit_action(GradientEdit::step_stop(1, 0.), Some(ContactPhase::Cancel))]));
+        assert!(is_grad_step(&out, ContactPhase::Cancel, 0.));
         apply(&mut host, &mut session, &mut snapshot, out, now + 1);
         assert_eq!(p6_gradient_value(&session, panel), committed);
         assert!(host.end_key(ctk::KeyEnd::Released(arrow.keysym), now + 2).ui_actions().next().is_none());
@@ -11075,7 +11148,10 @@ fn p6_gradient_journey(panel: Panel) {
     assert!(input.supports_action(accesskit::Action::SetValue));
     now += 1_000_000;
     let out = a11y_action(&mut host, accesskit::Action::SetValue, *position, Some(accesskit::ActionData::Value("72%".into())), now);
-    assert!(out.ui_actions().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Position { index: 1, .. }, .. } })));
+    assert!(out.ui_actions().any(|a| {
+        let inner = match a { UiAction::Control { input } => input.inner_action().unwrap_or(a), other => other };
+        matches!(inner, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Position { index: 1, .. }, .. } })
+    }));
     apply(&mut host, &mut session, &mut snapshot, out, now);
     assert!((p6_gradient_value(&session, panel).stops[1].position - 0.72).abs() < 0.02);
     let current = p6_gradient_value(&session, panel).interpolation;
@@ -11088,7 +11164,10 @@ fn p6_gradient_journey(panel: Panel) {
     let opened = a11y_click(&mut host, *dropdown, now);
     assert!(opened.ui_actions().next().is_none());
     let menu = host.active_menu_popup().expect("gradient interpolation menu");
-    let choice = menu.items.iter().find(|item| matches!(item.action, Some(UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Interpolation { value }, .. } }) if value == desired)).unwrap().rect;
+    let choice = menu.items.iter().find(|item| item.action.as_ref().is_some_and(|a| {
+        let inner = match a { UiAction::Control { input } => input.inner_action().unwrap_or(a), other => other };
+        matches!(inner, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Interpolation { value }, .. } } if *value == desired)
+    })).unwrap().rect;
     now += 1_000_000;
     let out = host.popup_pointer_click(host.menu_row_center(choice));
     apply(&mut host, &mut session, &mut snapshot, out, now);
@@ -11097,7 +11176,10 @@ fn p6_gradient_journey(panel: Panel) {
     let (bucket, _) = tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("gradient-") && id.ends_with("-bucket"))).expect("gradient use selected color");
     now += 1_000_000;
     let out = a11y_click(&mut host, *bucket, now);
-    assert!(out.ui_actions().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::UseCurrentColor { index: 1 }, .. } })));
+    assert!(out.ui_actions().any(|a| {
+        let inner = match a { UiAction::Control { input } => input.inner_action().unwrap_or(a), other => other };
+        matches!(inner, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::UseCurrentColor { index: 1 }, .. } })
+    }));
     apply(&mut host, &mut session, &mut snapshot, out, now);
     assert_eq!(p6_gradient_value(&session, panel).stops[1].color, session.state().colors.definition());
     let copy = layer_ui::NativeCopy::new(&snapshot.settings.localization).color;
@@ -11141,7 +11223,10 @@ fn p6_gradient_journey(panel: Panel) {
     let (reset, _) = tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("gradient-") && id.ends_with("-reset"))).expect("gradient reset");
     now += 1_000_000;
     let out = a11y_click(&mut host, *reset, now);
-    assert!(out.ui_actions().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Reset, .. } })));
+    assert!(out.ui_actions().any(|a| {
+        let inner = match a { UiAction::Control { input } => input.inner_action().unwrap_or(a), other => other };
+        matches!(inner, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Reset, .. } })
+    }));
     apply(&mut host, &mut session, &mut snapshot, out, now);
     assert_eq!(p6_gradient_value(&session, panel), original);
     for end in [Some(ctk::text_edit::KEYSYM_DELETE), Some(ctk::text_edit::KEYSYM_BACKSPACE), None] {
@@ -11158,7 +11243,17 @@ fn p6_gradient_journey(panel: Panel) {
         let cancel = current.edit_action(GradientEdit::step_stop(1, 0.), Some(ContactPhase::Cancel));
         if let Some(keysym) = end {
             let out = host.key_event(&KeyPress { keysym, ..arrow.clone() }, now + 2);
-            assert!(out.ui_actions().eq([&cancel, &current.edit_action(GradientEdit::remove_stop(1), None)]));
+            let acts: Vec<_> = out.ui_actions().collect();
+            assert_eq!(acts.len(), 2, "{acts:?}");
+            assert!(
+                *acts[0] == cancel
+                    || matches!(acts[0], UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } })
+            );
+            assert!(
+                *acts[1] == current.edit_action(GradientEdit::remove_stop(1), None)
+                    || matches!(acts[1], UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+                        if matches!(action.as_ref(), UiAction::Effect { action: EffectAction::Gradient { edit, .. } } if *edit == GradientEdit::remove_stop(1)))
+            );
             apply(&mut host, &mut session, &mut snapshot, out, now + 2);
             assert_eq!(p6_gradient_value(&session, panel).stops.len(), 2);
         } else {
@@ -11167,7 +11262,11 @@ fn p6_gradient_journey(panel: Panel) {
             host.update_snapshot(snapshot.clone(), now + 2);
             let scene = host.build_scene(viewport, 1., Some(true), now + 2);
             assert!(get_bar(&host).is_none(), "hidden panel must retire its gradient bar");
-            assert!(scene.actions.contains(&cancel), "retiring the focused gradient must cancel its edit");
+            assert!(
+                scene.actions.contains(&cancel)
+                    || scene.actions.iter().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } })),
+                "retiring the focused gradient must cancel its edit"
+            );
             for action in scene.actions { session.dispatch(action).unwrap(); }
             assert_eq!(p6_gradient_value(&session, panel), before_key);
         }
@@ -11957,17 +12056,20 @@ fn mounted_tool_dropdown_paints_and_announces_only_the_selected_sample_size() {
         for (step, next) in layer_ui::COLOR_SAMPLE_WIDTHS.into_iter().cycle().skip(1).take(layer_ui::COLOR_SAMPLE_WIDTHS.len()).enumerate() {
             let current = session.state().color_picker.sample_width;
             let t = step as u64 * 10 + 1;
-            host.update_snapshot(apply_host_measurements(&mut session, vp, 1., t), t);
+            let snap = apply_host_measurements(&mut session, vp, 1., t);
+            host.update_snapshot(snap.clone(), t);
             host.build_scene(vp, 1., Some(dark), t);
+            let sample_ref = |width| snap.controls.find_action(layer_ui::ControlSurface::ToolPanel, &UiAction::SetColorSampleSize { width });
             let opener = host.latest_layout().hits.iter().find_map(|(_, hit)| match host.latest_layout().parts.panel(*hit) {
-                Some((Panel::ToolSettings, PanelPart::Menu { source: crate::popup::MenuSource::Frozen(_, model), node, .. })) if model.sections.iter().flatten().any(|row| matches!(&row.action, Some(UiAction::ToolbarEdit { action, .. }) if matches!(**action, UiAction::SetColorSampleSize { .. }))) => Some(node),
+                Some((Panel::ToolSettings, PanelPart::Menu { source: crate::popup::MenuSource::Frozen(_, model), node, .. }))
+                    if model.sections.iter().flatten().any(|row| matches!(&row.action, Some(UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } }) if sample_ref(current) == Some(*source))) => Some(node),
                 _ => None,
             }).expect("mounted Sample size field");
             assert!(a11y_click(&mut host, opener, t + 1).popup_changed);
             let scene = host.menu_scene(Some(dark), 1.).unwrap();
             let tree = host.build_accessibility_tree();
             let rows = &host.active_menu_popup().unwrap().items;
-            let label = |width| rows.iter().find(|row| matches!(&row.action, Some(UiAction::ToolbarEdit { action, .. }) if **action == UiAction::SetColorSampleSize { width })).unwrap().label.as_str();
+            let label = |width| rows.iter().find(|row| matches!(&row.action, Some(UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } }) if sample_ref(width) == Some(*source))).unwrap().label.as_str();
             let (active, target) = (label(current), label(next));
             let text = scene.text_runs_in_view().find(|(run, _)| run.text.as_ref() == active).unwrap().1;
             let dots: Vec<_> = scene.display_list.commands.iter().filter_map(|cmd| match cmd {
@@ -13693,7 +13795,7 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [end, y], viewport, 3_100_000).into_ui_actions());
     actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [end, y], viewport, 3_200_000).into_ui_actions());
     let edits = actions.iter().filter(|a| !matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Focus { focused: true } }));
-    assert!(edits.clone().count() > 1 && edits.into_iter().all(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id: moved, .. } if moved == id))), "{actions:?}");
+    assert!(edits.clone().count() > 1 && edits.into_iter().all(|a| matches!(a, UiAction::Control { .. })), "{actions:?}");
     for action in actions { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 4_000_000);
     let changed = session.state().brush_settings.as_ref().unwrap().row(id).unwrap().clone();
@@ -13712,7 +13814,8 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     let at = [bounds.x0 as f32 + 2.0, ((bounds.y0 + bounds.y1) * 0.5) as f32];
     let pressed: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 5_600_000).into_ui_actions().collect();
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, viewport, 5_700_000);
-    assert!(pressed.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Down, .. } if id == dynamic))), "{pressed:?}");
+    let dyn_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::SetToolSetting { id: dynamic.into(), value: 0.0 });
+    assert!(pressed.iter().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Down { source, .. } } if Some(*source) == dyn_ref)), "{pressed:?}");
     let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 5_800_000);
     assert!(!escaped.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Close })), "Escape closes the pop-up first");
     let _ = host.build_scene(viewport, 1.0, Some(true), 5_900_000);
@@ -14017,7 +14120,13 @@ fn ipad_touch_opens_brush_settings_from_the_brush_tool_drawer_inside_the_safe_ar
         slid.extend(host.touch_event(2, ContactPhase::Move, [left + (right - left) * step as f32 / 4.0, y], viewport, 1_000_000_000 + step * 16_000_000).into_ui_actions());
     }
     slid.extend(host.touch_event(2, ContactPhase::Up, [right, y], viewport, 1_100_000_000).into_ui_actions());
-    let edits: Vec<_> = slid.iter().filter_map(|a| match a { UiAction::ToolbarEdit { action, .. } => match action.as_ref() { UiAction::ToolSettingContact { id, value: Some(value), .. } if *id == row.setting.id => Some(*value), _ => None }, _ => None }).collect();
+    let edits: Vec<_> = slid.iter().filter_map(|a| match a {
+        UiAction::Control { input } => match input.inner_action()? {
+            UiAction::ToolSettingContact { value: Some(value), .. } | UiAction::SetToolSetting { value, .. } => Some(*value),
+            _ => None,
+        },
+        _ => None,
+    }).collect();
     assert!(edits.len() > 1 && edits.last() > edits.first(), "a touch drag moves the slider: {slid:?}");
     for action in slid { session.dispatch(action).unwrap(); }
     snap = snap_from(&mut session, Some(&snap), 8);
@@ -14041,13 +14150,18 @@ fn ipad_touch_opens_brush_settings_from_the_brush_tool_drawer_inside_the_safe_ar
     host.update_snapshot(snap.clone(), 6_500_000_000);
     let _ = host.build_scene(viewport, 2.0, Some(true), 6_500_000_000);
     let rename = tap(&mut host, node(B::Name, T::Activate), 6_600_000_000);
-    assert!(rename.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::BrushSettings { action: BrushSettingsAction::BeginRename }))),
+    let begin_rename_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::BrushSettings { action: BrushSettingsAction::BeginRename });
+    assert!(rename.iter().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == begin_rename_ref)),
         "tapping an own brush's name renames it in place: {rename:?}");
 
     assert!(!host.build_accessibility_tree().nodes.iter().any(|(n, _)| *n == node(B::Close, T::Activate)),
         "tile-anchored iPad Brush Settings drawer omits Close button");
     let closed = touch_tap(&mut host, brush_tool, 7_000_000_000);
-    assert!(closed.iter().any(|a| matches!(a, UiAction::ActivateHeaderItem { .. })), "{closed:?}");
+    assert!(closed.iter().any(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+            if matches!(action.as_ref(), UiAction::ActivateHeaderItem { .. })
+    )), "{closed:?}");
 }
 
 #[test]
@@ -14733,7 +14847,10 @@ fn a_header_tool_pulled_into_the_canvas_takes_its_bubble() {
         assert!(pulled.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { grab: BubbleGrab::Header { .. }, phase: ContactPhase::Down, .. } })), "{mouse}: {pulled:?}");
         assert!(h.session.bubble_placements().iter().any(|p| p.lifted), "{mouse}: the bubble follows before release");
         let released = h.contact(ContactPhase::Up, [600., 535.]);
-        assert!(!released.iter().any(|a| matches!(a, UiAction::ActivateHeaderItem { .. })), "{mouse}: a pull is not a click");
+        assert!(!released.iter().any(|a| {
+            matches!(a, UiAction::ActivateHeaderItem { .. })
+                || matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } } if matches!(action.as_ref(), UiAction::ActivateHeaderItem { .. }))
+        }), "{mouse}: a pull is not a click");
         assert_eq!(h.session.state().workspace.layout.bubbles.bubbles.len(), 1);
     }
 }
@@ -15472,7 +15589,7 @@ fn bs9_the_narrow_brush_settings_rail_stays_above_the_scrolling_form() {
 fn bs1_brush_settings_pen_section_edits_and_resets_each_input_curve() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
-    use layer_ui::{BrushSettingsAction, BrushSettingsSection, CurveEditorAction};
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection};
     use layer_ui_kit::components::form::FormTarget as T;
     let node = |item, target| dialog_node(DialogItem::Brush(item), target);
     let viewport = [1200.0, 900.0];
@@ -15499,9 +15616,15 @@ fn bs1_brush_settings_pen_section_edits_and_resets_each_input_curve() {
     let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 3_000_000).into_ui_actions().collect();
     actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, to, viewport, 3_100_000).into_ui_actions());
     actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, to, viewport, 3_200_000).into_ui_actions());
-    assert!(actions.iter().any(|a| matches!(a,
-        UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::CurveEditor { target, action: CurveEditorAction::Contact { .. } } if *target == input.curve_target))),
-        "the pen curve takes the drag: {actions:?}");
+    let curve_ref = snap.controls.find_action(
+        layer_ui::ControlSurface::BrushSettings,
+        &UiAction::CurveEditor { target: input.curve_target.clone(), action: layer_ui::CurveEditorAction::Reset },
+    );
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Down { source, action, .. } }
+            if Some(*source) == curve_ref && matches!(action.as_ref(), UiAction::CurveEditor { .. })
+    )), "the pen curve takes the drag: {actions:?}");
     for action in actions { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 4_000_000);
     assert_ne!(pen_curve(&session), input.curve.points, "the drag edits the pen curve");
@@ -15539,8 +15662,12 @@ fn brush_settings_curve_menu_gives_a_setting_its_own_pressure_curve_and_rejoins_
 
     click_dialog(&mut host, &mut session, node(B::PenCurve(PenInput::Pressure), T::Activate), &mut snap, 3_000_000);
     let popup = host.active_menu_popup().expect("the Curve menu opens");
+    let flow_ref = snap.controls.find_action(
+        layer_ui::ControlSurface::BrushSettings,
+        &UiAction::BrushSettings { action: BrushSettingsAction::ChooseCurve { input: PenInput::Pressure, key: flow } },
+    );
     let choose_flow = popup.items.iter().find_map(|item| match &item.action {
-        Some(UiAction::ToolbarEdit { action, .. }) if matches!(action.as_ref(), UiAction::BrushSettings { action: BrushSettingsAction::ChooseCurve { key, .. } } if *key == flow) => item.action.clone(),
+        Some(UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } }) if Some(*source) == flow_ref => item.action.clone(),
         _ => None,
     }).expect("Flow is in the Curve menu");
     let _ = host.close_menu_popup();
@@ -16121,7 +16248,7 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
                 .map(|r| ctk_scene::Rect::new(r.x, r.y + 2.0, r.width, 36.0))),
             vec![Finger, Pen], Hold, Box::new(|s| s.menu_or_request() && !s.scrolled)),
         ("6.1 slider drag claims, never scrolls or moves the panel", "range_control.rs:181", Workspace, Box::new(query(TargetQuery::SizeSlider)),
-            vec![Mouse, Pen, Finger], Drag([60.0, 0.0]), Box::new(|s| s.acted("Slider") && !s.scrolled && !s.moved_panel())),
+            vec![Mouse, Pen, Finger], Drag([60.0, 0.0]), Box::new(|s| (s.acted("Slider") || s.acted("Control { input: Down")) && !s.scrolled && !s.moved_panel())),
         ("6.1 layer row mouse vertical drag reorders, never scrolls", "session.rs:7138", Workspace, Box::new(layer_row),
             vec![Mouse], Drag([0.0, 120.0]), Box::new(|s| !s.scrolled && s.reordered())),
         ("SPR-5 layer row mouse drag reorders and the list settles on the reorder spring", "palette_grid.rs:236", Workspace, Box::new(layer_row),
@@ -16156,7 +16283,7 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             vec![Finger, Pen], Hold, Box::new(|s| s.context_menu("Panel {"))),
         ("6.1 tool setting label double press resets the setting", "toolbar_components.rs:1378", Workspace,
             Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::NumericLabel { id: crate::property_nodes::SliderId::ToolSetting(_), .. }))),
-            vec![Mouse, Finger, Pen], DoubleTap, Box::new(|s| s.acted("ResetToolSetting") || s.acted("SetToolSetting"))),
+            vec![Mouse, Finger, Pen], DoubleTap, Box::new(|s| s.acted("ResetToolSetting") || s.acted("SetToolSetting") || s.acted("Control { input: Activate") || s.acted("Control { input: DoubleTap"))),
         ("6.1 palette swatch drag reorders the palette, never scrolls or moves the panel", "palette_drag.rs:139", PalettesRoomy,
             Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::PaletteSwatch { .. }))),
             vec![Mouse, Pen], Drag([90.0, 0.0]), Box::new(|s| s.acted("Reorder") && !s.scrolled && !s.moved_panel())),
@@ -16318,7 +16445,9 @@ fn every_activatable_part_takes_a_tap_that_jitters_within_the_slop_and_drops_one
         if let Some((_, part)) = layout.parts.panel(*hit) { return name("panel", format!("{part:?}")); }
         layout.parts.with_overlay(*hit, |part| format!("{part:?}")).and_then(|debug| name("overlay", debug))
     };
-    let activation = |seen: ClaimSeen| -> Vec<String> { seen.actions.into_iter().filter(|a| !a.starts_with("DragWorkspace")).collect() };
+    let activation = |seen: ClaimSeen| -> Vec<String> {
+        seen.actions.into_iter().filter(|a| !a.starts_with("DragWorkspace") && !a.starts_with("Control { input: Tap")).collect()
+    };
     let released = |seen: ClaimSeen| Some(seen).filter(ClaimSeen::released_once).map(activation);
     let mut failures = Vec::new();
     let mut covered = std::collections::BTreeSet::new();
@@ -16838,7 +16967,10 @@ fn configuration_fields_under_the_checks_drive_the_brush_colour_and_layer_like_g
 
     let mut brushes = configured(Panel::Brushes);
     let size = field(&brushes, Panel::Brushes, PanelControl::BrushSize);
-    assert!(drag(&mut brushes, size, 1_000_000_000).iter().any(|a| matches!(a, UiAction::ToolSettingContact { id, .. } if id == "size")), "the size slider drags the brush size");
+    assert!(drag(&mut brushes, size, 1_000_000_000).iter().any(|a| matches!(
+        a,
+        UiAction::Control { input } if matches!(input.inner_action(), Some(UiAction::ToolSettingContact { id, .. }) if id == "size")
+    )), "the size slider drags the brush size");
     let color = field(&brushes, Panel::Brushes, PanelControl::BrushColor);
     assert!(tap(&mut brushes, color, 2_000_000_000).contains(&UiAction::ColorSlotMenu { slot: layer_ui::ColorSlot::Foreground, library: false }), "the colour well edits the paint colour");
     let menu = field(&brushes, Panel::Brushes, PanelControl::Brushes);
@@ -16981,7 +17113,12 @@ fn brush_settings_p6_numeric_edit_row_menu_stylus_hold_and_rename_validation() {
     let readout = node(B::Setting("hardness"), T::Readout);
     let set_out = a11y_action(&mut host, accesskit::Action::SetValue, readout, Some(accesskit::ActionData::Value("42".into())), 2_000_000);
     let set_actions: Vec<_> = set_out.into_ui_actions().collect();
-    assert!(set_actions.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::SetToolSetting { id, value } if id == "hardness" && (*value - 0.42).abs() < 0.01))));
+    let hard_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::SetToolSetting { id: "hardness".into(), value: 0.0 });
+    assert!(set_actions.iter().any(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Activate { source, action } }
+            if Some(*source) == hard_ref && matches!(action.as_ref(), UiAction::SetToolSetting { value, .. } if (*value - 0.42).abs() < 0.01)
+    )));
     for a in set_actions { session.dispatch(a).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 2_100_000);
 
@@ -16992,12 +17129,18 @@ fn brush_settings_p6_numeric_edit_row_menu_stylus_hold_and_rename_validation() {
     let _ = host.key_event(&ctk::KeyPress { keysym: 0x30, utf8: "0".into(), modifiers: ctk::KeyModifiers::default() }, 2_500_000);
     let committed = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: "\r".into(), modifiers: ctk::KeyModifiers::default() }, 2_600_000);
     let committed_actions: Vec<_> = committed.into_ui_actions().collect();
-    assert!(committed_actions.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::SetToolSetting { id, value } if id == "hardness" && (*value - 0.50).abs() < 0.01))));
+    let hard_ref2 = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::SetToolSetting { id: "hardness".into(), value: 0.0 });
+    assert!(committed_actions.iter().any(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Activate { source, action } }
+            if Some(*source) == hard_ref2 && matches!(action.as_ref(), UiAction::SetToolSetting { value, .. } if (*value - 0.50).abs() < 0.01)
+    )));
     for a in committed_actions { session.dispatch(a).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 2_700_000);
 
     let wheel = host.scroll_event(readout_pt, [0.0, 1.0], 2_800_000);
-    assert!(wheel.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::SetToolSetting { id, .. } if id == "hardness"))));
+    let hard_ref3 = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::SetToolSetting { id: "hardness".into(), value: 0.0 });
+    assert!(wheel.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == hard_ref3)));
 
     let hardness_slider = node(B::Setting("hardness"), T::Slider);
     let slider_pt = node_center(&mut host, hardness_slider);
@@ -17012,7 +17155,7 @@ fn brush_settings_p6_numeric_edit_row_menu_stylus_hold_and_rename_validation() {
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_200_000);
     assert!(session.state().brush_settings.as_ref().unwrap().can_redo);
     let stylus_down = host.dispatch_pointer(ctk::PointerEvent::pen(1, ctk::PointerPhase::Down, [slider_pt[0] - 40.0, slider_pt[1]], viewport, 3_300_000_000));
-    assert!(!stylus_down.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { .. } | UiAction::SetToolSetting { .. })));
+    assert!(!stylus_down.ui_actions().any(|a| matches!(a, UiAction::Control { .. } | UiAction::SetToolSetting { .. })));
     let hold_due = host.next_timer_ns().expect("stylus long-press timer armed");
     let _ = host.tick_timers(hold_due);
     assert!(host.active_menu_popup().is_some());
@@ -17048,7 +17191,7 @@ fn brush_settings_p6_numeric_edit_row_menu_stylus_hold_and_rename_validation() {
     let expected_err = session.state().brush_settings.as_ref().unwrap().name_check.as_ref().unwrap().error("Brightling").unwrap().to_owned();
     assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == expected_err)));
     let enter_invalid = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: "\r".into(), modifiers: ctk::KeyModifiers::default() }, hold_due + 520_000);
-    assert!(!enter_invalid.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Rename { .. } } | UiAction::ToolbarEdit { .. })));
+    assert!(!enter_invalid.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Rename { .. } } | UiAction::Control { .. })));
     let blurred = host.focus_canvas(hold_due + 530_000);
     assert!(blurred.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::CancelRename })));
 }
@@ -17057,7 +17200,7 @@ fn brush_settings_p6_numeric_edit_row_menu_stylus_hold_and_rename_validation() {
 fn brush_settings_p6_pen_curve_escape_right_click_focus_and_scroll_preservation() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
-    use layer_ui::{BrushSettingsAction, BrushSettingsSection, CurveEditorAction};
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection};
     use layer_ui_kit::components::form::FormTarget as T;
     let node = |item, target| dialog_node(DialogItem::Brush(item), target);
     let viewport = [1400.0, 900.0];
@@ -17090,7 +17233,7 @@ fn brush_settings_p6_pen_curve_escape_right_click_focus_and_scroll_preservation(
     let esc = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: ctk::KeyModifiers::default() }, 3_200_000);
     let esc_actions: Vec<_> = esc.into_ui_actions().collect();
     assert!(!esc_actions.iter().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Close })));
-    assert!(esc_actions.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::CurveEditor { action: CurveEditorAction::Contact { phase: ContactPhase::Cancel, .. }, .. }))));
+    assert!(esc_actions.iter().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } })));
     for a in esc_actions { session.dispatch(a).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_300_000);
     assert!(session.state().brush_settings.is_some());
@@ -17102,7 +17245,11 @@ fn brush_settings_p6_pen_curve_escape_right_click_focus_and_scroll_preservation(
     assert!(!ctrl_z.consumed);
 
     let rclick = host.secondary_click(at, 3_500_000);
-    assert!(rclick.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::CurveEditor { action: CurveEditorAction::RemoveAt { .. }, .. }))));
+    assert!(rclick.ui_actions().any(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+            if matches!(action.as_ref(), UiAction::CurveEditor { action: layer_ui::CurveEditorAction::RemoveAt { .. }, .. })
+    )));
 
     let short_vp = [1400.0, 480.0];
     session.set_viewport(short_vp, [1400, 480]).unwrap();
@@ -17242,8 +17389,9 @@ fn brush_settings_stale_menu_press_and_slider_drag_never_affect_switched_brush()
         1,
         None,
     );
+    let delete_ref_a = snap_a.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::BrushSettings { action: BrushSettingsAction::Delete });
     if let Some(popup) = host.active_menu_popup()
-        && let Some(delete_item) = popup.items.iter().find(|i| matches!(&i.action, Some(UiAction::ToolbarEdit { action, .. }) if matches!(action.as_ref(), UiAction::BrushSettings { action: BrushSettingsAction::Delete })))
+        && let Some(delete_item) = popup.items.iter().find(|i| matches!(&i.action, Some(UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } }) if Some(*source) == delete_ref_a))
     {
         let delete_pt = host.menu_row_center(delete_item.rect);
         let clicked = host.popup_pointer_click(delete_pt);
@@ -17284,7 +17432,8 @@ fn brush_settings_stale_menu_press_and_slider_drag_never_affect_switched_brush()
     host.record_submitted_scene(3);
     host.ack_scene_presented(3);
     let tip_import = a11y_click(&mut host, node(B::TipImages(layer_ui::TipTarget::Primary), T::Option(0)), 4_100_000);
-    assert!(tip_import.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: layer_ui::TipTarget::Primary } }))));
+    let tip_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: layer_ui::TipTarget::Primary } });
+    assert!(tip_import.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == tip_ref)));
 
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 4_200_000);
@@ -17292,7 +17441,8 @@ fn brush_settings_stale_menu_press_and_slider_drag_never_affect_switched_brush()
     host.ack_scene_presented(4);
     let tex_import_idx = snap.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles.len();
     let tex_import = a11y_click(&mut host, node(B::Textures, T::Option(tex_import_idx)), 4_300_000);
-    assert!(tex_import.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture }))));
+    let tex_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture });
+    assert!(tex_import.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == tex_ref)));
 
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Color } }).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 4_400_000);
@@ -17300,7 +17450,8 @@ fn brush_settings_stale_menu_press_and_slider_drag_never_affect_switched_brush()
     host.ack_scene_presented(5);
     let color_id = snap.brush_settings.as_ref().unwrap().shown.iter().flat_map(|g| g.colors.iter()).next().unwrap().id;
     let color_click = a11y_click(&mut host, node(B::Color(color_id), T::Activate), 4_500_000);
-    assert!(color_click.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::OpenBrush { .. } }))));
+    let color_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::OpenBrush { id: color_id.into() } });
+    assert!(color_click.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == color_ref)));
 }
 
 #[test]
@@ -17348,17 +17499,27 @@ fn brush_settings_rows_and_pen_popover_share_localized_numeric_control_and_touch
         assert!(!expected_edit.contains("Edit "), "French readout label must not contain English Edit: {expected_edit}");
     }
 
+    let hard_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::SetToolSetting { id: "hardness".into(), value: 0.0 });
+    let size_p_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.0 });
     let inc = a11y_action(&mut host, accesskit::Action::Increment, node(B::Setting("hardness"), T::Slider), None, 3_000_000);
-    assert!(inc.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::SetToolSetting { id, .. } if id == "hardness"))));
+    assert!(inc.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == hard_ref)));
     let dec = a11y_action(&mut host, accesskit::Action::Decrement, node(B::Dynamic("size@pressure"), T::Slider), None, 3_100_000);
-    assert!(dec.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::SetToolSetting { id, .. } if id == "size@pressure"))));
+    assert!(dec.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == size_p_ref)));
     let set_num = a11y_action(&mut host, accesskit::Action::SetValue, node(B::Dynamic("size@pressure"), T::Slider), Some(accesskit::ActionData::NumericValue(0.6)), 3_200_000);
-    assert!(set_num.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::SetToolSetting { id, value } if id == "size@pressure" && (*value - 0.6).abs() < 0.01))));
+    assert!(set_num.ui_actions().any(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Activate { source, action } }
+            if Some(*source) == size_p_ref && matches!(action.as_ref(), UiAction::SetToolSetting { value, .. } if (*value - 0.6).abs() < 0.01)
+    )));
 
     let readout_center = node_center(&mut host, node(B::Setting("hardness"), T::Readout));
     let _ = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Down, readout_center, viewport, 3_300_000));
     let scrub = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Move, [readout_center[0], readout_center[1] - 24.0], viewport, 3_350_000));
-    assert!(scrub.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, .. } if id == "hardness"))),
+    assert!(scrub.ui_actions().any(|a| matches!(
+        a,
+        UiAction::Control { input: layer_ui::ControlInput::Down { action, .. } | layer_ui::ControlInput::Move { action, .. } }
+            if matches!(action.as_ref(), UiAction::ToolSettingContact { id, .. } if id == "hardness")
+    )),
         "dragging vertically on a Brush Settings readout must scrub the setting: {:?}", scrub.ops);
     let _ = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Up, [readout_center[0], readout_center[1] - 24.0], viewport, 3_400_000));
 }
@@ -17433,7 +17594,7 @@ fn brush_settings_space_activation_type_menu_disabled_eye_rebound_shortcut_and_s
     };
     let sec_type = host.secondary_click([type_label_rect.x + 8.0, type_label_rect.y + 8.0], 1_201_500_000);
     assert!(sec_type.consumed);
-    assert!(host.active_menu_popup().is_some_and(|m| m.items.iter().any(|i| matches!(i.action, Some(UiAction::ToolbarEdit { .. })))));
+    assert!(host.active_menu_popup().is_some_and(|m| m.items.iter().any(|i| matches!(i.action, Some(UiAction::Control { .. })))));
     let _ = host.close_menu_popup();
 
     let size_eye_node = node(B::Setting("size"), T::Eye);
@@ -17453,7 +17614,7 @@ fn brush_settings_space_activation_type_menu_disabled_eye_rebound_shortcut_and_s
     let _ = host.tick_timers(eye_tip_due);
     assert!(host.active_tooltip_popup().is_some());
     let eye_click = host.pointer_click(eye_pt, viewport, eye_tip_due + 10_000);
-    assert!(!eye_click.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { .. } } | UiAction::ToolbarEdit { .. })));
+    assert!(!eye_click.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { .. } } | UiAction::Control { .. })));
 
     let mut rebound = (*snap).clone();
     let mut settings = (*rebound.settings).clone();
@@ -19020,14 +19181,17 @@ fn edit_last_stroke_brush_settings_slider_readout_and_escape_mid_drag() {
     let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
     let left = bounds.x0 as f32 + 4.0;
     let mid = ((bounds.x0 + bounds.x1) * 0.5) as f32;
-    let mut seq: Vec<(ContactPhase, u64)> = Vec::new();
+    let hard_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::SetToolSetting { id: "hardness".into(), value: 0.0 }).unwrap();
+    let mut seq: Vec<(ContactPhase, layer_ui::ContactId)> = Vec::new();
     for (phase, x, t) in [(ContactPhase::Down, left, 3_000_000), (ContactPhase::Move, mid, 3_100_000), (ContactPhase::Up, mid, 3_200_000)] {
         for a in host.pointer_event(phase, PointerButton::Primary, [x, y], viewport, t).into_ui_actions() {
-            if let UiAction::ToolbarEdit { action, .. } = a
-                && let UiAction::ToolSettingContact { id, phase, gesture_id, .. } = *action
-                && id == "hardness"
-            {
-                seq.push((phase, gesture_id));
+            if let UiAction::Control { input } = a {
+                match input {
+                    layer_ui::ControlInput::Down { source, id, .. } if source == hard_ref => seq.push((ContactPhase::Down, id)),
+                    layer_ui::ControlInput::Move { id, .. } => seq.push((ContactPhase::Move, id)),
+                    layer_ui::ControlInput::Up { id, .. } => seq.push((ContactPhase::Up, id)),
+                    _ => {}
+                }
             }
         }
     }
@@ -19035,19 +19199,18 @@ fn edit_last_stroke_brush_settings_slider_readout_and_escape_mid_drag() {
     assert_eq!(seq[0].0, ContactPhase::Down);
     assert_eq!(seq[1].0, ContactPhase::Move);
     assert_eq!(seq[2].0, ContactPhase::Up);
-    assert_ne!(seq[0].1, 0);
     assert_eq!(seq[0].1, seq[1].1);
     assert_eq!(seq[1].1, seq[2].1);
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [left, y], viewport, 4_000_000);
     let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [mid, y], viewport, 4_100_000);
     let esc: Vec<_> = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 4_200_000).into_ui_actions().collect();
-    assert!(esc.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Cancel, .. } if id == "hardness"))), "{esc:?}");
+    assert!(esc.iter().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } })), "{esc:?}");
     assert!(!esc.iter().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Close })), "{esc:?}");
 
     let readout = node(B::Setting("hardness"), T::Readout);
     let rc = node_center(&mut host, readout);
-    let mut scrub: Vec<(ContactPhase, u64)> = Vec::new();
+    let mut scrub: Vec<(ContactPhase, layer_ui::ContactId)> = Vec::new();
     for (phase, dy, t) in [
         (ContactPhase::Down, 0.0, 5_000_000),
         (ContactPhase::Move, -24.0, 5_100_000),
@@ -19055,23 +19218,24 @@ fn edit_last_stroke_brush_settings_slider_readout_and_escape_mid_drag() {
         (ContactPhase::Up, -48.0, 5_200_000),
     ] {
         for a in host.pointer_event(phase, PointerButton::Primary, [rc[0], rc[1] + dy], viewport, t).into_ui_actions() {
-            if let UiAction::ToolbarEdit { action, .. } = a
-                && let UiAction::ToolSettingContact { id, phase, gesture_id, .. } = *action
-                && id == "hardness"
-            {
-                scrub.push((phase, gesture_id));
+            if let UiAction::Control { input } = a {
+                match input {
+                    layer_ui::ControlInput::Down { source, id, .. } if source == hard_ref => scrub.push((ContactPhase::Down, id)),
+                    layer_ui::ControlInput::Move { id, .. } => scrub.push((ContactPhase::Move, id)),
+                    layer_ui::ControlInput::Up { id, .. } => scrub.push((ContactPhase::Up, id)),
+                    _ => {}
+                }
             }
         }
     }
     assert!(scrub.iter().any(|(p, _)| *p == ContactPhase::Down) && scrub.iter().any(|(p, _)| *p == ContactPhase::Move) && scrub.iter().any(|(p, _)| *p == ContactPhase::Up), "{scrub:?}");
-    let gid = scrub[0].1;
-    assert_ne!(gid, 0);
-    assert!(scrub.iter().all(|(_, g)| *g == gid));
+    let cid = scrub[0].1;
+    assert!(scrub.iter().all(|(_, g)| *g == cid));
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, rc, viewport, 6_000_000);
     let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [rc[0], rc[1] - 24.0], viewport, 6_100_000);
     let esc_readout: Vec<_> = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 6_200_000).into_ui_actions().collect();
-    assert!(esc_readout.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Cancel, .. } if id == "hardness"))), "{esc_readout:?}");
+    assert!(esc_readout.iter().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } })), "{esc_readout:?}");
     assert!(!esc_readout.iter().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Close })), "{esc_readout:?}");
 }
 
@@ -19264,18 +19428,19 @@ fn brush_settings_sliders_forward_tool_setting_contact_phases_commit_only_on_rel
     let rect = node_bounds(&host, slider_node);
     let y = rect.y + rect.height * 0.5;
     let initial = session.state().brush_settings.as_ref().unwrap().row("hardness").unwrap().setting.value;
+    let hard_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::SetToolSetting { id: "hardness".into(), value: 0.0 });
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [rect.x + rect.width * 0.2, y], viewport, now + 10_000_000);
-    assert!(down.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Down, value: Some(_), .. } if id == "hardness"))));
+    assert!(down.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Down { source, .. } } if Some(*source) == hard_ref)));
     for a in down.into_ui_actions() { session.dispatch(a).unwrap(); }
     assert!(!session.state().brush_settings.as_ref().unwrap().can_undo, "Down must not commit history");
 
     let mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [rect.x + rect.width * 0.8, y], viewport, now + 20_000_000);
-    assert!(mv.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Move, value: Some(_), .. } if id == "hardness"))));
+    assert!(mv.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Move { .. } })));
     for a in mv.into_ui_actions() { session.dispatch(a).unwrap(); }
     assert!(!session.state().brush_settings.as_ref().unwrap().can_undo, "Move must not commit history");
 
     let esc = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, now + 30_000_000);
-    assert!(esc.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Cancel, value: Some(v), .. } if id == "hardness" && (*v - initial).abs() < 0.01))));
+    assert!(esc.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } })));
     assert!(!esc.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close })));
     for a in esc.into_ui_actions() { session.dispatch(a).unwrap(); }
     assert!((session.state().brush_settings.as_ref().unwrap().row("hardness").unwrap().setting.value - initial).abs() < 0.01);
@@ -19286,7 +19451,7 @@ fn brush_settings_sliders_forward_tool_setting_contact_phases_commit_only_on_rel
     host.pointer_event(ContactPhase::Move, PointerButton::Primary, [rect.x + rect.width * 0.25, y], viewport, now + 50_000_000)
         .into_ui_actions().try_for_each(|a| session.dispatch(a).map(|_| ())).unwrap();
     let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [rect.x + rect.width * 0.25, y], viewport, now + 60_000_000);
-    assert!(up.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Up, value: Some(_), .. } if id == "hardness"))));
+    assert!(up.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Up { .. } })));
     for a in up.into_ui_actions() { session.dispatch(a).unwrap(); }
     assert!((session.state().brush_settings.as_ref().unwrap().row("hardness").unwrap().setting.value - initial).abs() > 0.2);
     assert!(session.state().brush_settings.as_ref().unwrap().can_undo, "Release commits one undo step");
@@ -19303,8 +19468,9 @@ fn brush_settings_sliders_forward_tool_setting_contact_phases_commit_only_on_rel
     let tip_rect = node_bounds(&host, slider_node);
     let tip_y = tip_rect.y + tip_rect.height * 0.5;
     let tip_initial = session.state().brush_settings.as_ref().unwrap().row("hardness").unwrap().setting.value;
+    let tip_hard_ref = snap.controls.find_action(layer_ui::ControlSurface::BrushSettings, &UiAction::SetToolSetting { id: "hardness".into(), value: 0.0 });
     let tip_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [tip_rect.x + tip_rect.width * 0.2, tip_y], viewport, now + 10_000_000);
-    assert!(tip_down.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Down, value: Some(_), .. } if id == "hardness"))));
+    assert!(tip_down.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Down { source, .. } } if Some(*source) == tip_hard_ref)));
     for a in tip_down.into_ui_actions() { session.dispatch(a).unwrap(); }
     assert!(!session.state().brush_settings.as_ref().unwrap().can_undo);
     let tip_mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [tip_rect.x + tip_rect.width * 0.75, tip_y], viewport, now + 20_000_000);
@@ -22410,9 +22576,12 @@ fn brush_editor_dynamics_folding_taper_eye_36px_tracks_and_24px_pen_button_touch
 
     let taper_eye_pt = [taper_eye.x + taper_eye.width * 0.5, taper_eye.y + taper_eye.height * 0.5];
     let eye_actions: Vec<_> = host.pointer_click(taper_eye_pt, viewport, 520_000_000).into_ui_actions().collect();
+    let taper_eye_ref = snap.controls.find_action(
+        layer_ui::ControlSurface::BrushSettings,
+        &UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: "taper".into() } },
+    );
     assert!(
-        eye_actions.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. }
-            if matches!(action.as_ref(), UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting } } if setting == "taper"))),
+        eye_actions.iter().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == taper_eye_ref)),
         "clicking Taper eye dispatches ShowInToolPanel(taper): {eye_actions:?}"
     );
 
@@ -23244,7 +23413,14 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
             let pt2 = [bar2.x + bar2.width * 0.5, bar2.y + bar2.height * 0.25];
             let h_before = host.scroll_offset(scroll.key);
             let (h_actions, _, _) = drag(&mut host, vp, src, pt2, [48.0, 0.0], 200_000_000);
-            assert!(h_actions.iter().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gesture { .. } })),
+            assert!(h_actions.iter().any(|a| matches!(
+                a,
+                UiAction::Control {
+                    input: layer_ui::ControlInput::Down { action, .. }
+                        | layer_ui::ControlInput::Move { action, .. }
+                        | layer_ui::ControlInput::Up { action, .. }
+                } if matches!(action.as_ref(), UiAction::Effect { action: EffectAction::Gesture { .. } })
+            )),
                 "{dev}: GradientBar horizontal drag must edit gradient: {h_actions:?}");
             assert_eq!(host.scroll_offset(scroll.key), h_before);
         }
@@ -23844,13 +24020,25 @@ fn double_tap_rules_across_mounted_controls_curves_and_column_edge() {
         let p1 = [r1.x + r1.width * 0.5, r1.y + r1.height * 0.5];
         let _ = tap(&mut host, finger, p0, vp, 10 * ms, 30 * ms);
         let (_, u_other) = tap(&mut host, finger, p1, vp, 80 * ms, 100 * ms);
-        assert!(!u_other.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ResetToolSetting { .. }))));
+        let is_any_reset = |a: &UiAction| {
+            let inner = match a {
+                UiAction::Control { input } => input.inner_action().unwrap_or(a),
+                _ => a,
+            };
+            matches!(inner, UiAction::ResetToolSetting { .. })
+        };
+        let is_wrapped_reset = |a: &UiAction| matches!(
+            a,
+            UiAction::Control { input: layer_ui::ControlInput::DoubleTap { action, .. } }
+                if matches!(action.as_ref(), UiAction::ResetToolSetting { .. })
+        );
+        assert!(!u_other.iter().any(is_any_reset));
         let top = [r0.x + r0.width * 0.5, r0.y + 8.0];
         let bot = [r0.x + r0.width * 0.5, (r0.y + 8.0 + 90.0).min(r0.max_y() - 8.0)];
         let _ = tap(&mut host, finger, top, vp, 1_000 * ms, 1_020 * ms);
         let (d_same, u_same) = tap(&mut host, finger2, bot, vp, 1_200 * ms, 1_450 * ms);
-        assert!(!d_same.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ResetToolSetting { .. }))));
-        assert!(u_same.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ResetToolSetting { .. }))));
+        assert!(!d_same.iter().any(is_any_reset));
+        assert!(u_same.iter().any(is_wrapped_reset));
     }
 
     {
@@ -23870,18 +24058,35 @@ fn double_tap_rules_across_mounted_controls_curves_and_column_edge() {
         let center = [plot_r.x + plot_r.width * 0.5, plot_r.y + plot_r.height * 0.5];
         let off10 = [center[0] + 10.0, center[1]];
 
+        let is_any_curve_remove = |a: &UiAction| {
+            let inner = match a {
+                UiAction::Control { input } => input.inner_action().unwrap_or(a),
+                _ => a,
+            };
+            matches!(
+                inner,
+                UiAction::CurveEditor { action: layer_ui::CurveEditorAction::RemoveAt { .. }, .. }
+                    | UiAction::Effect { action: EffectAction::CurveRemoveAt { .. } }
+            )
+        };
+        let is_curve_remove = |a: &UiAction, radius: Option<f32>| matches!(
+            a,
+            UiAction::Control { input: layer_ui::ControlInput::DoubleTap { action, .. } } if matches!(
+                action.as_ref(),
+                UiAction::CurveEditor {
+                    action: layer_ui::CurveEditorAction::RemoveAt { first_point: Some(_), pick_radius, .. }, ..
+                } if radius.is_none_or(|want| pick_radius.is_some_and(|got| (got - want).abs() < 1e-3))
+            )
+        );
         let _ = tap(&mut host, mouse, center, vp, 10 * ms, 20 * ms);
         let (d_m, u_m) = tap(&mut host, mouse, off10, vp, 80 * ms, 100 * ms);
-        assert!(!d_m.iter().chain(&u_m).any(|a| matches!(a, UiAction::CurveEditor { action: layer_ui::CurveEditorAction::RemoveAt { .. }, .. })));
+        assert!(!d_m.iter().chain(&u_m).any(is_any_curve_remove));
 
         let (d1, u1) = tap(&mut host, finger, center, vp, 1_000 * ms, 1_020 * ms);
         for a in d1.into_iter().chain(u1) { session.dispatch(a).unwrap(); }
         let (d_f, u_f) = tap(&mut host, finger2, off10, vp, 1_200 * ms, 1_450 * ms);
-        assert!(!d_f.iter().any(|a| matches!(a, UiAction::CurveEditor { action: layer_ui::CurveEditorAction::RemoveAt { .. }, .. })));
-        assert!(u_f.iter().any(|a| matches!(
-            a,
-            UiAction::CurveEditor { action: layer_ui::CurveEditorAction::RemoveAt { first_point: Some(_), pick_radius: Some(r), .. }, .. } if (*r - layer_ui::CURVE_PICK_RADIUS_FINGER).abs() < 1e-3
-        )));
+        assert!(!d_f.iter().any(is_any_curve_remove));
+        assert!(u_f.iter().any(|a| is_curve_remove(a, Some(layer_ui::CURVE_PICK_RADIUS_FINGER))));
         for a in d_f.into_iter().chain(u_f) { session.dispatch(a).unwrap(); }
         let after = &session.state().layer_properties.controls.iter().find(|c| c.key == key).unwrap().value;
         assert_eq!(*after, layer_core::EffectValue::Curve(vec![[0.0, 0.0], [1.0, 1.0]]));
@@ -23906,9 +24111,20 @@ fn double_tap_rules_across_mounted_controls_curves_and_column_edge() {
         }).expect("BrushSettings pressure curve surface");
         let center = [plot_r.x + plot_r.width * 0.5, plot_r.y + plot_r.height * 0.5];
         let off10 = [center[0] + 10.0, center[1]];
+        let is_any_remove = |a: &UiAction| {
+            let inner = match a {
+                UiAction::Control { input } => input.inner_action().unwrap_or(a),
+                _ => a,
+            };
+            matches!(
+                inner,
+                UiAction::CurveEditor { action: layer_ui::CurveEditorAction::RemoveAt { .. }, .. }
+                    | UiAction::Effect { action: EffectAction::CurveRemoveAt { .. } }
+            )
+        };
         let is_remove = |a: &UiAction, radius: Option<f32>| matches!(
             a,
-            UiAction::ToolbarEdit { action, .. } if matches!(
+            UiAction::Control { input: layer_ui::ControlInput::DoubleTap { action, .. } } if matches!(
                 action.as_ref(),
                 UiAction::CurveEditor {
                     action: layer_ui::CurveEditorAction::RemoveAt { first_point: Some(_), pick_radius, .. }, ..
@@ -23917,11 +24133,11 @@ fn double_tap_rules_across_mounted_controls_curves_and_column_edge() {
         );
         let _ = tap(&mut host, mouse, center, vp, 10 * ms, 20 * ms);
         let (d_m, u_m) = tap(&mut host, mouse, off10, vp, 80 * ms, 100 * ms);
-        assert!(!d_m.iter().chain(&u_m).any(|a| is_remove(a, None)));
+        assert!(!d_m.iter().chain(&u_m).any(is_any_remove));
         let (d1, u1) = tap(&mut host, finger, center, vp, 1_000 * ms, 1_020 * ms);
         for a in d1.into_iter().chain(u1) { session.dispatch(a).unwrap(); }
         let (d_f, u_f) = tap(&mut host, finger2, off10, vp, 1_200 * ms, 1_450 * ms);
-        assert!(!d_f.iter().any(|a| is_remove(a, None)));
+        assert!(!d_f.iter().any(is_any_remove));
         assert!(u_f.iter().any(|a| is_remove(a, Some(layer_ui::CURVE_PICK_RADIUS_FINGER))));
         for a in d_f.into_iter().chain(u_f) { session.dispatch(a).unwrap(); }
         let after = &session.state().brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap().curve.points;

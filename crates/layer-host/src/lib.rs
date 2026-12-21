@@ -4924,16 +4924,21 @@ mod tests {
                     ToolOption::Property { layer, control, .. } if control.key == "sigma" => Some(*layer),
                     _ => None,
                 }).expect("sigma control");
-                host.dispatch(UiAction::CanvasBarEdit {
-                    context: bar.context,
-                    action: Box::new(UiAction::Effect {
+                let change = layer_ui::UiChange { revision: host.session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+                let controls = layer_ui::UiSnapshot::from_state(host.session.state(), change, 0)
+                    .publish_session(&mut host.session, change, 0)
+                    .controls;
+                let action = controls.wrap_action(
+                    layer_ui::ControlSurface::SettingsBar,
+                    UiAction::Effect {
                         action: EffectAction::Set {
                             layer,
                             key: "sigma".into(),
                             value: layer_core::EffectValue::Number(16.0),
                         },
-                    }),
-                }).unwrap();
+                    },
+                ).unwrap();
+                host.dispatch(action).unwrap();
                 settle(&mut host);
             }
             let preview = presented(&host, &probes);
@@ -4955,7 +4960,12 @@ mod tests {
                 ToolOption::Choice { items, .. } => items.first().map(|choice| choice.action.clone()),
                 _ => None,
             }).expect("apply button action");
-            host.dispatch(UiAction::CanvasBarEdit { context: bar.context, action: Box::new(apply) }).unwrap();
+                    let change = layer_ui::UiChange { revision: host.session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        let controls = layer_ui::UiSnapshot::from_state(host.session.state(), change, 0)
+            .publish_session(&mut host.session, change, 0)
+            .controls;
+        let apply_action = controls.wrap_action(layer_ui::ControlSurface::SettingsBar, apply).unwrap();
+        host.dispatch(apply_action).unwrap();
             settle(&mut host);
             assert!(!host.session.has_filter_trial(), "{effect} inverted={inverted}: trial committed");
             let applied = presented(&host, &probes);
@@ -5067,7 +5077,12 @@ mod tests {
             _ => None,
         }).expect("apply");
         let preview = presented(&host, &[Point { x: 256., y: 256. }, Point { x: 400., y: 256. }]);
-        host.dispatch(UiAction::CanvasBarEdit { context: bar.context, action: Box::new(apply) }).unwrap();
+                let change = layer_ui::UiChange { revision: host.session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        let controls = layer_ui::UiSnapshot::from_state(host.session.state(), change, 0)
+            .publish_session(&mut host.session, change, 0)
+            .controls;
+        let apply_action = controls.wrap_action(layer_ui::ControlSurface::SettingsBar, apply).unwrap();
+        host.dispatch(apply_action).unwrap();
         settle(&mut host);
         assert!(host.session.state().settings_bar.is_none(), "applying gradient_fill exits the trial");
         let applied = presented(&host, &[Point { x: 256., y: 256. }, Point { x: 400., y: 256. }]);

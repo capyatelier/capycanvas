@@ -5,7 +5,7 @@ use super::*;
 pub use layer_core::SelectionMode;
 use layer_core::{ Point, Selection};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SelectionTool {
     Rectangle,

@@ -45,5 +45,4 @@ toolbar-visible-color = Màu hiển thị
 toolbar-editing-layer = Đang sửa { $name }
 toolbar-editing-mask = Đang sửa mặt nạ { $name }
 toolbar-layer-count = { $count } lớp
-toolbar-stale-action = Thao tác này thuộc về vùng chọn hoặc phép biến đổi trước đó trên khung vẽ
 toolbar-edit-shape = Sửa hình dạng

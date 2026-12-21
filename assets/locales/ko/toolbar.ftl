@@ -45,5 +45,4 @@ toolbar-visible-color = 보이는 색상
 toolbar-editing-layer = { $name } 편집 중
 toolbar-editing-mask = { $name } 마스크 편집 중
 toolbar-layer-count = 레이어 { $count }개
-toolbar-stale-action = 이 동작은 이전 캔버스 선택 영역 또는 변형에 속합니다.
 toolbar-edit-shape = 도형 편집

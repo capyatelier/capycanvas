@@ -66,10 +66,6 @@ pub enum ToolPanelRow {
 }
 
 impl ToolPanelView {
-    pub fn edit(&self, action: UiAction) -> UiAction {
-        UiAction::ToolbarEdit { context: self.context, action: Box::new(action) }
-    }
-
     pub fn same_schema(&self, other: &Self) -> bool {
         self.context == other.context && self.rows.len() == other.rows.len()
             && self.rows.iter().zip(&other.rows).all(|(a, b)| a.same_schema(b))
@@ -125,23 +121,20 @@ impl ToolPanelRow {
 impl UiState {
     pub fn tool_settings_panel(&self) -> ToolPanelView {
         let context = self.toolbar_context();
-        let edit = |action: UiAction| UiAction::ToolbarEdit { context, action: Box::new(action) };
-        let items = |items: Vec<ToolSetItem>| items.into_iter().map(|mut item| { item.action = edit(item.action); item }).collect::<Vec<_>>();
         let choice_reset = |id: &str| self.changed_choices.iter().find(|(choice, ..)| *choice == id)
-            .map(|(_, tooltip, action)| ToolPanelReset { tooltip: tooltip.clone(), action: edit(action.clone()) });
+            .map(|(_, tooltip, action)| ToolPanelReset { tooltip: tooltip.clone(), action: action.clone() });
         let option = |option: &ToolOption| {
-            let mut option = option.clone();
-            let mut reset = None;
-            if let ToolOption::Choice { id, items: list, .. } | ToolOption::Checklist { id, items: list, .. } = &mut option {
-                *list = items(std::mem::take(list));
-                reset = choice_reset(id);
-            }
+            let option = option.clone();
+            let reset = match &option {
+                ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => choice_reset(id),
+                _ => None,
+            };
             ToolPanelRow::Option(option, reset)
         };
         let l = &self.localization;
         if self.layer_tools.tool.picks_color() {
             let mut choices: Vec<_> = self.color_picker.panel_choices(l)
-                .map(|(id, label, list)| ToolPanelChoice { id, label, items: items(list) }).collect();
+                .map(|(id, label, list)| ToolPanelChoice { id, label, items: list }).collect();
             let size = choices.pop();
             return ToolPanelView { context, rows: size.into_iter().map(|size| ToolPanelRow::Sampler { source: choices.pop(), size }).collect() };
         }
@@ -154,7 +147,7 @@ impl UiState {
             enabled: c.enabled, selected: c.selected,
             visible: c.enabled || !a.row().is_some_and(ToolActionRow::hides_disabled),
             changed: c.id == CommandId::EditBrush && self.brush_changed,
-            action: edit(UiAction::Invoke { command: c.id }),
+            action: UiAction::Invoke { command: c.id },
         };
         let compact = self.layer_tools.tool.selection_tool() == Some(SelectionTool::Tonal);
         let top_mode = |group: ToolActionGroup| group.segmented() && group != ToolActionGroup::ColorMixing;
@@ -172,7 +165,7 @@ impl UiState {
             setting: setting.clone(), entry,
             reset: (setting.details.changed && !crate::tool_settings::is_working_setting(setting.id)).then(|| ToolPanelReset {
                 tooltip: setting.details.default_tooltip.clone(),
-                action: edit(UiAction::BrushSettings { action: crate::BrushSettingsAction::ResetSetting { id: setting.id.into() } }),
+                action: UiAction::BrushSettings { action: crate::BrushSettingsAction::ResetSetting { id: setting.id.into() } },
             }),
         };
         let entries = self.setting_entries(self.tool_panel_settings(), compact);

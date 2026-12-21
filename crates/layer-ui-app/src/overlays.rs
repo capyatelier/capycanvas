@@ -215,7 +215,6 @@ fn canvas_bar_part(context: CanvasBarContext, target: CanvasBarTarget<'_>, enabl
 pub(crate) fn handle_canvas_pointer(
     ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent,
 ) -> Update<AppIntent> {
-    let state = ctx.state();
     let down = ev.phase == PointerPhase::Down;
     hit.and_then(|hit| ctx.parts().with_overlay(hit, |part| {
         if down && matches!(part, OverlayPart::CanvasBarAction { enabled: false, .. }
@@ -223,20 +222,31 @@ pub(crate) fn handle_canvas_pointer(
             return Update::consumed();
         }
         button_pointer_update(ev, || {
-            canvas_part_intent(state, ctx.hits(), part, hit).map_or_else(Update::consumed, Update::intent)
+            canvas_part_intent(ctx, part, hit).map_or_else(Update::consumed, Update::intent)
         })
     })).unwrap_or_else(|| if down { Update::ignored() } else { Update::ignored().with_release() })
 }
 
-pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits, part: &OverlayPart, hit: LocalHit) -> Option<AppIntent> {
-    let snap = state.snapshot.as_deref()?;
+pub(crate) fn canvas_part_intent(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) -> Option<AppIntent> {
+    let snap = ctx.snapshot()?;
     match part {
         OverlayPart::CanvasBarAction { context, action, enabled: true, .. }
-            if snap.canvas_bar_action(*context, action).is_some_and(|state| state.enabled) => {
-            Some(AppIntent::from(UiAction::CanvasBarEdit { context: *context, action: Box::new(action.clone()) }))
+            if snap.canvas_bar_action(*context, action).is_some_and(|state| state.enabled) =>
+        {
+            let surface = if snap.bar_view(layer_ui::CanvasBarSlot::Command).is_some_and(|b| b.context == *context) {
+                layer_ui::ControlSurface::CanvasBar
+            } else if snap.bar_view(layer_ui::CanvasBarSlot::Settings).is_some_and(|b| b.context == *context) {
+                layer_ui::ControlSurface::SettingsBar
+            } else {
+                return None;
+            };
+            let source = snap.controls.find_action(surface, action);
+            debug_assert!(source.is_some(), "enabled bar overlay action on {surface:?} has no live binding: {action:?}");
+            let live_ok = ctx.state().snapshot.as_deref().is_none_or(|live| live.canvas_bar_action(*context, action).is_some_and(|s| s.enabled));
+            source.filter(|s| live_ok && ctx.ref_is_live(*s)).map(|s| AppIntent::from(layer_ui::ControlInput::activate(s, action.clone())))
         }
         OverlayPart::CanvasBarMenu { context, id, enabled: true, .. } => {
-            let rect = hits.iter().find_map(|(rect, h)| (*h == hit).then_some(*rect))?;
+            let rect = ctx.rect_of(hit)?;
             Some(MenuSource::Published(AppPopupKey::CanvasBarMenu { context: *context, id: *id }).open(rect, Some((hit.mount, part.node()))))
         }
         OverlayPart::NoticeAction { notice_id, action_id, enabled: true } if snap.host.notice.as_ref()
@@ -761,8 +771,8 @@ fn popup_part_update(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) 
             _ => Update::consumed(),
         };
     }
-    if let P::CanvasBarAction { context, action, enabled: true, .. } = part {
-        return Update::intent(AppIntent::from(UiAction::CanvasBarEdit { context: *context, action: Box::new(action.clone()) }));
+    if let P::CanvasBarAction { enabled: true, .. } = part {
+        return canvas_part_intent(ctx, part, hit).map_or_else(Update::consumed, Update::intent);
     }
     if let P::Form(form) = part { return dialog_part_update(ctx, *form, hit); }
     if *part == P::DialogScrim && let Some(action) = state.snapshot.as_deref().and_then(OpenDialog::of).and_then(|dialog| dialog.dismiss_sheet()) {
@@ -770,7 +780,7 @@ fn popup_part_update(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) 
     }
     if state.snapshot.as_deref().is_some_and(modal_open) { return Update::consumed(); }
     if matches!(part, P::NoticeAction { .. }) {
-        return canvas_part_intent(state, ctx.hits(), part, hit).map_or_else(Update::consumed, Update::intent);
+        return canvas_part_intent(ctx, part, hit).map_or_else(Update::consumed, Update::intent);
     }
     let Some(search) = state.snapshot.as_deref().and_then(|s| s.command_search.as_ref().as_ref()) else { return Update::ignored() };
     match part {
@@ -789,12 +799,11 @@ fn overlay_hit(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<LocalHit> {
 }
 
 pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Update<AppIntent>> {
-    let state = ctx.state();
     let hit = overlay_hit(ctx, node)?;
     ctx.parts().with_overlay(hit, |part| match part {
         OverlayPart::CanvasBarAction { .. } | OverlayPart::CanvasBarMenu { .. } | OverlayPart::NoticeAction { .. } | OverlayPart::RestartCanvas
             | OverlayPart::CopyError | OverlayPart::WorkspaceStatusAction { .. } | OverlayPart::ImportCompareBack =>
-            canvas_part_intent(state, ctx.hits(), part, hit).map_or_else(Update::consumed, Update::intent),
+            canvas_part_intent(ctx, part, hit).map_or_else(Update::consumed, Update::intent),
         _ => popup_part_update(ctx, part, hit),
     })
 }
@@ -1523,7 +1532,7 @@ mod tests {
         assert!(up_outside.ops.is_empty());
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], BAR_READY_NS + 4_000));
         let up_inside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], BAR_READY_NS + 5_000));
-        assert!(up_inside.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::CanvasBarEdit { .. })))));
+        assert!(up_inside.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::Control { .. })))));
     }
 
     #[test]

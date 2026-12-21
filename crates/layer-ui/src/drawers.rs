@@ -32,7 +32,7 @@ pub enum PhoneDrawerAnchor {
     Tool(u32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DrawerAnchor {
     Phone { anchor: PhoneDrawerAnchor },

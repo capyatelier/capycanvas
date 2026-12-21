@@ -256,7 +256,69 @@ pub(crate) fn scoped_panel_node(secondary: Option<MountId>, base: NodeId) -> Nod
     secondary.map_or(base, |mount| keyed_node(base.0, mount))
 }
 
+pub(crate) fn panel_control_surface(slot: PanelSlot, panel: Panel, is_command_group: bool) -> Option<layer_ui::ControlSurface> {
+    match slot {
+        PanelSlot::SettingsBar => Some(layer_ui::ControlSurface::SettingsBar),
+        PanelSlot::SettingsBarPopover => Some(if is_command_group { layer_ui::ControlSurface::CanvasBar } else { layer_ui::ControlSurface::SettingsBar }),
+        _ => match panel {
+            Panel::ToolSettings => Some(layer_ui::ControlSurface::ToolPanel),
+            Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => Some(layer_ui::ControlSurface::Toolbar),
+            Panel::Properties => Some(layer_ui::ControlSurface::LayerProperties),
+            _ => None,
+        },
+    }
+}
+
+pub(crate) fn scope_control_action(
+    controls: &layer_ui::ControlOffers,
+    surface: layer_ui::ControlSurface,
+    action: layer_ui::UiAction,
+    enabled: bool,
+) -> layer_ui::UiAction {
+    if let Some(wrapped) = controls.wrap_action(surface, action.clone()) { return wrapped; }
+    debug_assert!(!enabled, "enabled control on {surface:?} has no live binding: {action:?}");
+    layer_ui::ControlInput::activate(layer_ui::ControlRef { revision: 0, surface: surface as u32, slot: 0 }, action)
+}
+
+pub(crate) fn scope_control_menu(
+    mut menu: layer_ui::ContextMenu,
+    scope: &impl Fn(layer_ui::UiAction) -> layer_ui::UiAction,
+) -> layer_ui::ContextMenu {
+    fn walk(sections: &mut [Vec<layer_ui::ContextMenuItem>], scope: &impl Fn(layer_ui::UiAction) -> layer_ui::UiAction) {
+        for item in sections.iter_mut().flatten() {
+            if let Some(action) = item.action.take() { item.action = item.enabled.then(|| scope(action)); }
+            if !item.sections.is_empty() { walk(&mut item.sections, scope); }
+        }
+    }
+    walk(&mut menu.sections, scope);
+    menu
+}
+
 impl<'a> PanelContentContext<'a> {
+    pub(crate) fn control_surface(&self) -> Option<layer_ui::ControlSurface> {
+        panel_control_surface(self.slot, self.panel, self.bar_editor_group.is_some())
+    }
+
+    pub(crate) fn scope_action(&self, action: layer_ui::UiAction, enabled: bool) -> layer_ui::UiAction {
+        let Some(surface) = self.control_surface() else { return action };
+        if matches!(
+            action,
+            layer_ui::UiAction::Control { .. } | layer_ui::UiAction::GradientColorMenu { .. }
+                | layer_ui::UiAction::PropertyColorMenu { .. } | layer_ui::UiAction::Customize { .. }
+                | layer_ui::UiAction::ImportReport { .. } | layer_ui::UiAction::Bubble { .. }
+                | layer_ui::UiAction::Effect { action: layer_ui::EffectAction::InsertAttached { .. } }
+                | layer_ui::UiAction::Phone { action: layer_ui::PhoneAction::Panel { .. } }
+        ) {
+            return action;
+        }
+        scope_control_action(&self.snapshot.controls, surface, action, enabled)
+    }
+
+    pub(crate) fn scope_menu(&self, menu: layer_ui::ContextMenu) -> layer_ui::ContextMenu {
+        if self.control_surface().is_none() { return menu; }
+        scope_control_menu(menu, &|a| self.scope_action(a, true))
+    }
+
     pub(crate) fn sliding_pages<R>(&mut self, (stack, page): (u64, u64), rect: Rect, vertical: bool, f: impl FnOnce(&mut Self) -> R) -> R {
         let pages = ctk::PageStack {
             stack, page: ctk::DialogPage { key: page, direction: std::cmp::Ordering::Equal, transform: TransformId::ROOT }, swipe: ctk::PageSwipe::Rest,
@@ -412,6 +474,29 @@ impl<'a> PanelContentContext<'a> {
         }
         self.paint.hit_raw(rect.translate(0.0, -sy), scroll_id, hit);
         Some(hit)
+    }
+    pub fn declare_disabled_slider(&mut self, id: &SliderId, rect: Rect, track: Rect, numeric: &NumericControl, value: f32) {
+        if !self.declares_a11y() { return; }
+        let node = self.scoped_node(slider_node_id(self.panel, id));
+        let (author, label, _) = slider_presentation(id, self.snapshot);
+        let slider_author = if author.is_empty() { String::new() } else { format!("{author}-slider") };
+        let spec = ctk::a11y::SliderA11ySpec {
+            author_id: &slider_author, label: &label, hit_rect: rect, track,
+            value: f64::from(value), min: numeric.min, max: numeric.max, step: numeric.step,
+        };
+        let mut slider = ctk::a11y::slider_node(&spec);
+        slider.set_value(numeric.compact_text(f64::from(value)));
+        slider.set_disabled();
+        for action in [
+            accesskit::Action::Focus,
+            accesskit::Action::SetValue,
+            accesskit::Action::Increment,
+            accesskit::Action::Decrement,
+            accesskit::Action::Click,
+        ] {
+            slider.remove_action(action);
+        }
+        self.declare_scrolled(None, node, spec.bounds(), || slider);
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mount_numeric_row(

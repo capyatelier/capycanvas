@@ -190,7 +190,7 @@ pub struct PhoneSliderPreviewMount<'a> {
 
 pub struct PhoneSlidersContent<'a> {
     pub layout: &'a PhoneLayout,
-    pub entries: [PhoneSliderMountEntry<'a>; 2],
+    pub entries: [Option<PhoneSliderMountEntry<'a>>; 2],
     pub root_transform: TransformId,
     pub effect: EffectId,
     pub preview: Option<PhoneSliderPreviewMount<'a>>,
@@ -208,6 +208,7 @@ pub struct PhoneGridNeighbor<'a> {
 pub struct PhoneBarContent<'a> {
     pub layout: &'a PhoneLayout,
     pub view: &'a PhoneBarView,
+    pub grid_offers: Option<&'a layer_ui::Offers>,
     pub reorder: Option<PhoneGridReorder>,
     pub grid_transform: Option<TransformId>,
     pub grid_offset: [f32; 2],
@@ -290,7 +291,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
                         continue;
                     }
                     out.record_damage(rect);
-                    let state = bind_grid_tile(out, &mut controls, &mut children, tile_view, rect)
+                    let state = bind_grid_tile(out, &mut controls, &mut children, content.grid_offers, tile_view, rect)
                         .with(Interaction::DISABLED, !tile_view.enabled);
                     super::paint_zen_button(
                         out,
@@ -326,10 +327,10 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
                 content.color_pair,
                 |out, index, tile_view, rect| {
                     if lifted == Some(index) {
-                        bind_grid_tile(out, &mut controls, &mut children, tile_view, rect)
+                        bind_grid_tile(out, &mut controls, &mut children, content.grid_offers, tile_view, rect)
                     } else {
                         out.with_hit_parent(Some(grid_node), |out| {
-                            bind_grid_tile(out, &mut controls, &mut children, tile_view, rect)
+                            bind_grid_tile(out, &mut controls, &mut children, content.grid_offers, tile_view, rect)
                         })
                     }
                 },
@@ -360,7 +361,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
     });
 
     out.set_base_rect(painted, false);
-    if out.declares_a11y() && !children.is_empty() {
+    if out.declares_a11y() && (!children.is_empty() || !a11y_rect.is_empty()) {
         let label = content.loc.text(MessageId::NATIVE_HEADER_APPLICATION_HEADER);
         out.a11y(Some(DRAWING_WORKSPACE_ROOT_NODE_ID), PHONE_BAR_NODE_ID, || {
             container_node(Role::Toolbar, "phone-bar", label.as_ref(), ak_rect(a11y_rect), children)
@@ -379,8 +380,8 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
     let layout = content.layout;
     let mut controls = ChromeMount::new(owner, mount);
     let viewport = Rect::from_size(layout.viewport);
-    let rects = content.entries.each_ref().map(|entry| entry.rect);
-    let fills = content.entries.each_ref().map(|entry| entry.fill);
+    let rects = content.entries.each_ref().map(|entry| entry.as_ref().map_or(Rect::ZERO, |e| e.rect));
+    let fills = content.entries.each_ref().map(|entry| entry.as_ref().map_or(0.0, |e| e.fill));
     let (active_layouts, default_rest_layouts) = phone_slider_layouts(layout, rects, fills);
     out.set_root_transform(content.root_transform);
 
@@ -388,6 +389,9 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
     out.with_transform(content.root_transform, |out| {
         out.with_effect(content.effect, |out| {
             for (index, entry) in content.entries.iter().enumerate() {
+                let Some(entry) = entry else {
+                    continue;
+                };
                 if entry.rect.is_empty() {
                     continue;
                 }
@@ -434,7 +438,7 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
         });
 
         if let Some(preview) = &content.preview
-            && let Some(entry) = content.entries.get(preview.index)
+            && let Some(Some(entry)) = content.entries.get(preview.index)
             && !entry.rect.is_empty()
         {
             let scope = out.begin_overlay();
@@ -468,15 +472,20 @@ fn bind_grid_tile<O: Copy + Eq + std::hash::Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>,
     controls: &mut ChromeMount<O, PhonePart>,
     children: &mut Vec<NodeId>,
+    grid_offers: Option<&layer_ui::Offers>,
     tile_view: &PhoneTileView,
     rect: Rect,
 ) -> Interaction {
     let has_variants = tile_view.tile.as_ref().is_some_and(|view| view.has_variants);
     let enabled = tile_view.enabled || has_variants;
+    let offered = grid_offers.is_some_and(|offers| offers.offers_phone_tile(tile_view.id));
+    if !offered {
+        return Interaction::NONE.with(Interaction::DISABLED, !enabled);
+    }
     let owner = controls.owner;
     let part = PhonePart::Tile(tile_view.id);
     controls
-        .button(part, enabled)
+        .button(part, true)
         .bind(out, owner, rect, ButtonParent::Children(children), || {
             match tile_view.kind {
                 PhoneTileKind::Capy => {
@@ -636,6 +645,7 @@ mod tests {
         let content = PhoneBarContent {
             layout: &layout,
             view: &view,
+            grid_offers: None,
             reorder: None,
             grid_transform: Some(grid_tx),
             grid_offset: [0.0, 0.0],
@@ -655,7 +665,7 @@ mod tests {
         let sliders_content = PhoneSlidersContent {
             layout: &layout,
             entries: [
-                PhoneSliderMountEntry {
+                Some(PhoneSliderMountEntry {
                     binding: ToolbarNumericBinding::BrushSize,
                     rect: size_rect,
                     rest_rect: size_rect,
@@ -665,8 +675,8 @@ mod tests {
                     title: "Size",
                     bookmarks: &[],
                     thumb_transform: TransformId::ROOT,
-                },
-                PhoneSliderMountEntry {
+                }),
+                Some(PhoneSliderMountEntry {
                     binding: ToolbarNumericBinding::BrushStrength,
                     rect: strength_rect,
                     rest_rect: strength_rect,
@@ -676,7 +686,7 @@ mod tests {
                     title: "Opacity",
                     bookmarks: &[],
                     thumb_transform: TransformId::ROOT,
-                },
+                }),
             ],
             root_transform: TransformId::ROOT,
             effect: EffectId::ROOT,
@@ -792,6 +802,7 @@ mod tests {
         let content = PhoneBarContent {
             layout: &portrait,
             view: &view,
+            grid_offers: None,
             reorder: None,
             grid_transform: None,
             grid_offset: [0.0, 0.0],
@@ -804,7 +815,7 @@ mod tests {
         let sliders_content = PhoneSlidersContent {
             layout: &portrait,
             entries: [
-                PhoneSliderMountEntry {
+                Some(PhoneSliderMountEntry {
                     binding: ToolbarNumericBinding::BrushSize,
                     rect: bounds_to_rect(portrait.size_active),
                     rest_rect: bounds_to_rect(portrait.size),
@@ -814,8 +825,8 @@ mod tests {
                     title: "Size",
                     bookmarks: &[],
                     thumb_transform: TransformId::ROOT,
-                },
-                PhoneSliderMountEntry {
+                }),
+                Some(PhoneSliderMountEntry {
                     binding: ToolbarNumericBinding::BrushStrength,
                     rect: bounds_to_rect(portrait.strength),
                     rest_rect: bounds_to_rect(portrait.strength),
@@ -825,7 +836,7 @@ mod tests {
                     title: "Opacity",
                     bookmarks: &[],
                     thumb_transform: TransformId::ROOT,
-                },
+                }),
             ],
             root_transform: TransformId::ROOT,
             effect: EffectId::ROOT,
@@ -925,7 +936,7 @@ mod tests {
             let sliders_content = PhoneSlidersContent {
                 layout: &layout,
                 entries: [
-                    PhoneSliderMountEntry {
+                    Some(PhoneSliderMountEntry {
                         binding: ToolbarNumericBinding::BrushSize,
                         rect: size_rect,
                         rest_rect: size_rect,
@@ -935,8 +946,8 @@ mod tests {
                         title: "Size",
                         bookmarks: &[],
                         thumb_transform: TransformId::ROOT,
-                    },
-                    PhoneSliderMountEntry {
+                    }),
+                    Some(PhoneSliderMountEntry {
                         binding: ToolbarNumericBinding::BrushStrength,
                         rect: strength_rect,
                         rest_rect: strength_rect,
@@ -946,7 +957,7 @@ mod tests {
                         title: "Opacity",
                         bookmarks: &[],
                         thumb_transform: TransformId::ROOT,
-                    },
+                    }),
                 ],
                 root_transform: TransformId::ROOT,
                 effect: EffectId::ROOT,
@@ -1028,6 +1039,7 @@ mod tests {
             let content = PhoneBarContent {
                 layout: &layout,
                 view: &view,
+                grid_offers: None,
                 reorder: None,
                 grid_transform: None,
                 grid_offset: [0.0, 0.0],
@@ -1130,6 +1142,7 @@ mod tests {
         let bar_content = PhoneBarContent {
             layout: &layout,
             view: &view,
+            grid_offers: None,
             reorder: None,
             grid_transform: None,
             grid_offset: [0.0, 0.0],
@@ -1142,7 +1155,7 @@ mod tests {
         let sliders_content = PhoneSlidersContent {
             layout: &layout,
             entries: [
-                PhoneSliderMountEntry {
+                Some(PhoneSliderMountEntry {
                     binding: ToolbarNumericBinding::BrushSize,
                     rect: size_rect,
                     rest_rect: size_rect,
@@ -1152,8 +1165,8 @@ mod tests {
                     title: "Size",
                     bookmarks: &[],
                     thumb_transform: TransformId::ROOT,
-                },
-                PhoneSliderMountEntry {
+                }),
+                Some(PhoneSliderMountEntry {
                     binding: ToolbarNumericBinding::BrushStrength,
                     rect: strength_rect,
                     rest_rect: strength_rect,
@@ -1163,7 +1176,7 @@ mod tests {
                     title: "Strength",
                     bookmarks: &[],
                     thumb_transform: TransformId::ROOT,
-                },
+                }),
             ],
             root_transform: TransformId::ROOT,
             effect: EffectId::ROOT,
@@ -1281,6 +1294,7 @@ mod tests {
         let content = PhoneBarContent {
             layout: &layout,
             view: &view,
+            grid_offers: None,
             reorder: None,
             grid_transform: None,
             grid_offset: [0.0, 0.0],
@@ -1358,6 +1372,7 @@ mod tests {
                 let frame_content = PhoneBarContent {
                     layout: self.layout,
                     view: self.view,
+                    grid_offers: None,
                     reorder: None,
                     grid_transform: Some(TransformId::press_slot(1)),
                     grid_offset: off,
@@ -1492,6 +1507,7 @@ mod tests {
                 let content = PhoneBarContent {
                     layout: &layout,
                     view: &view,
+                    grid_offers: None,
                     reorder: None,
                     grid_transform: None,
                     grid_offset: [0.0, 0.0],
@@ -1560,7 +1576,7 @@ mod tests {
             let active1 = bounds_to_rect(layout.slider_active_rect(1));
             for [r0, r1] in [[rest0, rest1], [active0, active1]] {
                 let entries = [
-                    PhoneSliderMountEntry {
+                    Some(PhoneSliderMountEntry {
                         binding: ToolbarNumericBinding::BrushSize,
                         rect: r0,
                         rest_rect: rest0,
@@ -1570,8 +1586,8 @@ mod tests {
                         title: "Size",
                         bookmarks: &[],
                         thumb_transform: TransformId::ROOT,
-                    },
-                    PhoneSliderMountEntry {
+                    }),
+                    Some(PhoneSliderMountEntry {
                         binding: ToolbarNumericBinding::BrushStrength,
                         rect: r1,
                         rest_rect: rest1,
@@ -1581,7 +1597,7 @@ mod tests {
                         title: "Strength",
                         bookmarks: &[],
                         thumb_transform: TransformId::ROOT,
-                    },
+                    }),
                 ];
                 let content = PhoneSlidersContent {
                     layout: &layout,

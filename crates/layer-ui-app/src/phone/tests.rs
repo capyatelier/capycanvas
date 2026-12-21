@@ -202,13 +202,16 @@ fn grid_tiles_tap_hold_context_2d_reorder_and_zen_corner() {
         let tool_tile = bar.tiles.iter().find(|t| matches!(t.kind, PhoneTileKind::Control(_))).expect("tool tile");
 
         let tool_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(tool_tile.id)).unwrap());
-        assert!(h.tap(tool_pt).iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::ActivateTile { id } } if *id == tool_tile.id)));
+        let tool_act = h.snap.controls.wrap_action(layer_ui::ControlSurface::PhoneGrid, UiAction::Phone { action: PhoneAction::ActivateTile { id: tool_tile.id } }).unwrap();
+        assert!(h.tap(tool_pt).contains(&tool_act));
 
         let capy_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(capy_tile.id)).unwrap());
-        assert!(h.tap(capy_pt).iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::ActivateTile { id } } if *id == capy_tile.id)));
+        let capy_act = h.snap.controls.wrap_action(layer_ui::ControlSurface::PhoneGrid, UiAction::Phone { action: PhoneAction::ActivateTile { id: capy_tile.id } }).unwrap();
+        assert!(h.tap(capy_pt).contains(&capy_act));
 
         let menu_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(menu_tile.id)).unwrap());
-        assert!(h.tap(menu_pt).iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::ActivateTile { id } } if *id == menu_tile.id)));
+        let menu_act = h.snap.controls.wrap_action(layer_ui::ControlSurface::PhoneGrid, UiAction::Phone { action: PhoneAction::ActivateTile { id: menu_tile.id } }).unwrap();
+        assert!(h.tap(menu_pt).contains(&menu_act));
 
         let _ = h.touch(2, PointerPhase::Down, tool_pt, 2);
         let due = h.host.next_timer_ns().expect("hold timer on removable tile");
@@ -402,7 +405,8 @@ fn phone_sheets_exclusivity_filter_footer_paint_more_and_insert_tools_preview() 
     let grid = h.layout().grid;
     assert!(h.host.target_rect(crate::TargetQuery::CommandSearch).unwrap().y > grid.y + grid.height - 1.0);
     let menu_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter().find(|t| t.kind == PhoneTileKind::Menu).unwrap().id;
-    assert!(h.tap(PhoneHarness::center(h.part_rect(PhonePart::Tile(menu_tile)).unwrap())).iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::ActivateTile { id } } if *id == menu_tile)));
+    let menu_act = h.snap.controls.wrap_action(layer_ui::ControlSurface::PhoneGrid, UiAction::Phone { action: PhoneAction::ActivateTile { id: menu_tile } }).unwrap();
+    assert!(h.tap(PhoneHarness::center(h.part_rect(PhonePart::Tile(menu_tile)).unwrap())).contains(&menu_act));
     h.apply([UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Close }]);
     h.apply([UiAction::Customize { action: CustomizationAction::CloseExpanded }]);
 
@@ -430,7 +434,7 @@ fn phone_sheets_exclusivity_filter_footer_paint_more_and_insert_tools_preview() 
         matches!(h.host.latest_layout().parts.phone_menu(*hit), Some(PhoneMenuPart::FooterAction(_))).then_some(*r)
     }).expect("filter try action rendered in covering menu sheet footer");
     let footer_acts = h.tap(PhoneHarness::center(footer_hit));
-    assert!(footer_acts.iter().any(|a| matches!(a, UiAction::CanvasBarEdit { .. })), "filter try footer dispatches CanvasBarEdit: {footer_acts:?}");
+    assert!(footer_acts.iter().any(|a| matches!(a, UiAction::Control { .. })), "filter try footer dispatches Control: {footer_acts:?}");
     h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
     h.apply(footer_acts);
 
@@ -1036,10 +1040,10 @@ fn edge_slider_rapid_regrab_during_peek_changes_value() {
     let _ = h.tap([track.x + track.width * 0.5, track.y + 4.0]);
     h.now += 100 * MS;
     let _ = h.frame();
-    let _ = h.touch(71, PointerPhase::Down, rest_thumb, 2);
+    let down: Vec<_> = h.touch(71, PointerPhase::Down, rest_thumb, 2).into_ui_actions().collect();
     let mv: Vec<_> = h.touch(71, PointerPhase::Move, [rest_thumb[0], rest_thumb[1] - 50.0], 16).into_ui_actions().collect();
     let up: Vec<_> = h.touch(71, PointerPhase::Up, [rest_thumb[0], rest_thumb[1] - 50.0], 16).into_ui_actions().collect();
-    h.apply(mv.into_iter().chain(up));
+    h.apply(down.into_iter().chain(mv).chain(up));
     assert!(h.snap.brush.brush.diameter > initial, "rapid re-grab during peek must adjust value immediately");
 }
 
@@ -1123,7 +1127,7 @@ fn steer7_sliders_gesture_inset_rail_grab_reorder_turn_and_midpoint_slots() {
     let m1 = h.touch(31, PointerPhase::Move, [away[0], away[1] - 36.0], 16);
     let u1 = h.touch(31, PointerPhase::Up, [away[0], away[1] - 36.0], 16);
     let drag_acts: Vec<_> = d1.into_ui_actions().chain(m1.into_ui_actions()).chain(u1.into_ui_actions()).collect();
-    assert!(drag_acts.iter().any(|a| matches!(a, UiAction::ToolbarEdit { .. })), "dragging after rail press updates brush setting immediately");
+    assert!(drag_acts.iter().any(|a| matches!(a, UiAction::Control { .. })), "dragging after rail press updates brush setting immediately");
     h.apply(drag_acts);
     assert!((h.snap.brush.brush.diameter - before).abs() > 0.01, "rail press + drag changes diameter");
 
@@ -1342,9 +1346,10 @@ fn steer7_unanchored_brush_settings_one_finger_drag_and_android_back_without_scr
     let ofd_r = ofd.part_rect(PhonePart::Tile(ofd_id)).expect("OneFingerDrag rect");
     let tap_acts = ofd.tap(PhoneHarness::center(ofd_r));
     assert!(ofd.host.active_menu_popup().is_none(), "OneFingerDrag tap does not open desktop popover");
+    let ofd_act = ofd.snap.controls.wrap_action(layer_ui::ControlSurface::PhoneGrid, UiAction::Phone { action: PhoneAction::ActivateTile { id: ofd_id } }).unwrap();
     assert!(
-        tap_acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::ActivateTile { id } } if *id == ofd_id)),
-        "OneFingerDrag tap routes through PhoneAction::ActivateTile: {tap_acts:?}"
+        tap_acts.contains(&ofd_act),
+        "OneFingerDrag tap routes through ControlInput: {tap_acts:?}"
     );
     ofd.apply(tap_acts);
     assert_eq!(ofd.snap.layout.phone.menu_navigation.current().page, Some(layer_ui::MenuPageId::OneFingerDrag));
@@ -1360,7 +1365,8 @@ fn steer7_unanchored_brush_settings_one_finger_drag_and_android_back_without_scr
         ofd.now + 10 * MS,
     );
     let key_acts: Vec<_> = enter.into_ui_actions().collect();
-    assert!(key_acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::ActivateTile { id } } if *id == ofd_id)));
+    let ofd_act_after = ofd.snap.controls.wrap_action(layer_ui::ControlSurface::PhoneGrid, UiAction::Phone { action: PhoneAction::ActivateTile { id: ofd_id } }).unwrap();
+    assert!(key_acts.contains(&ofd_act_after));
     ofd.apply(key_acts);
     assert_eq!(ofd.snap.layout.phone.menu_navigation.current().page, Some(layer_ui::MenuPageId::OneFingerDrag));
 
@@ -1688,11 +1694,11 @@ fn steer8_slider_cancel_vacant_reorder_append_and_popup_touch_cancel_clear() {
     let cancel_actions: Vec<_> = cancel_out.into_ui_actions().collect();
     let saw_cancel = cancel_actions.iter().any(|a| matches!(
         a,
-        UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ToolSettingContact { phase: layer_ui::ContactPhase::Cancel, value: Some(_), .. })
+        UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } }
     ));
     let saw_up = cancel_actions.iter().any(|a| matches!(
         a,
-        UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ToolSettingContact { phase: layer_ui::ContactPhase::Up, .. })
+        UiAction::Control { input: layer_ui::ControlInput::Up { .. } }
     ));
     assert!(saw_cancel && !saw_up, "thumb press then Cancel before slop emits Cancel with origin value and never Up: {cancel_actions:?}");
 
@@ -1775,7 +1781,7 @@ fn steer8_slider_cancel_vacant_reorder_append_and_popup_touch_cancel_clear() {
     pp.publish();
     let move2 = pp.touch(62, PointerPhase::Move, [sz_pt[0], sz_pt[1] - 60.0], 16);
     assert!(
-        move2.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { .. })),
+        move2.ui_actions().any(|a| matches!(a, UiAction::Control { input: layer_ui::ControlInput::Move { .. } })),
         "Size drag stays captured after snapshot publish following popup dismissal: {:?}",
         move2.ui_actions().collect::<Vec<_>>()
     );
@@ -2478,7 +2484,10 @@ fn steer10_menu_scroll_survives_tap_across_all_pages_and_brushes_layers_sheets()
     );
     let up_actions: Vec<_> = h.touch(71, PointerPhase::Up, visible_pt, 16).into_ui_actions().collect();
     assert!(
-        up_actions.iter().any(|a| is_fullscreen_row(Some(a))),
+        up_actions.iter().any(|a| match a {
+            UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } } => is_fullscreen_row(Some(action)),
+            other => is_fullscreen_row(Some(other)),
+        }),
         "tapping scrolled Full Screen activates Fullscreen, not ResetView: {up_actions:?}"
     );
     assert!((h.host.scroll_offset(menu_scroll_key) - scroll_y).abs() < 0.5, "scroll offset unchanged after release");
@@ -2531,7 +2540,10 @@ fn steer10_menu_scroll_survives_tap_across_all_pages_and_brushes_layers_sheets()
         let _ = ph.touch(72, PointerPhase::Down, pt, 4);
         let _ = ph.frame();
         assert!((ph.host.scroll_offset(menu_scroll_key) - off).abs() < 0.5, "route {:?} press preserved offset", route.name());
-        let acts: Vec<_> = ph.touch(72, PointerPhase::Up, pt, 16).into_ui_actions().collect();
+        let acts: Vec<_> = ph.touch(72, PointerPhase::Up, pt, 16).into_ui_actions().map(|a| match a {
+            UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } } => *action,
+            other => other,
+        }).collect();
         assert!(acts.contains(&expected), "route {:?} tapped scrolled item emitted {:?}, got {acts:?}", route.name(), expected);
         if stays_on_page {
             assert!((ph.host.scroll_offset(menu_scroll_key) - off).abs() < 0.5, "route {:?} offset unchanged after release", route.name());
@@ -2642,7 +2654,11 @@ fn steer10_web_phone_menu_footer_has_fullscreen_and_native_hosts_omit_it() {
         let fs_rect = h.menu_part_rect(PhoneMenuPart::Strip(fs_idx)).expect("Full Screen footer hit");
         let acts = h.tap(PhoneHarness::center(fs_rect));
         assert!(
-            acts.contains(&UiAction::Invoke { command: CommandId::Fullscreen }),
+            acts.iter().any(|a| matches!(
+                a,
+                UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+                    if action.as_ref() == &UiAction::Invoke { command: CommandId::Fullscreen }
+            )),
             "{platform:?}: footer Full Screen activates the same command as View -> Full Screen: {acts:?}"
         );
     }

@@ -543,7 +543,13 @@ impl BrushLibraryHost {
                 }
                 let tip = row.item.disabled_reason.as_deref().unwrap_or(&row.item.label);
                 let (hit, node) = mount.form_hit(form_part(picker_row_item(&row.key), FormTarget::Activate), tip);
-                let st = MountedButton { hit, node, enabled: row.item.enabled }
+                let offered = match &row.item.action {
+                    UiAction::ChooseToolVariant { anchor, .. } => frame_ctx.frame().snapshot.is_some_and(|s| {
+                        s.controls.find_action(layer_ui::ControlOffers::choose_variant_surface(*anchor), &row.item.action).is_some()
+                    }),
+                    _ => true,
+                };
+                let st = MountedButton { hit, node, enabled: row.item.enabled && offered }
                     .bind(out, owner, r, ButtonParent::Node(list_node), || picker_row_a11y(row, idx, r))
                     .with(Interaction::SELECTED, row.item.selected);
                 with_scroll_top_fade(out, r, vp, offset_y, |out| {
@@ -1155,7 +1161,7 @@ fn brush_row_a11y(row: &LibraryBrushRow, index: usize, total: usize, can_reorder
 }
 
 fn presented_snap<'a>(ctx: &'a CapyEventCtx<'_>) -> Option<&'a UiSnapshot> {
-    ctx.layout().snapshot.as_deref().or(ctx.state().snapshot.as_deref())
+    ctx.state().presented_snapshot(ctx.layout())
 }
 
 fn latest_snap<'a>(ctx: &'a CapyEventCtx<'_>) -> Option<&'a UiSnapshot> {
@@ -1172,7 +1178,11 @@ fn external_tool_set_chip_at(ctx: &CapyEventCtx<'_>, pos: [f32; 2]) -> Option<Se
         ctx.parts().with_panel(routed.target, |_, part| matches!(part, PanelPart::ToolChoice { .. })) == Some(true)
     })?;
     let (panel, PanelPart::ToolChoice { action, .. }) = ctx.parts().panel(routed.target)? else { return None };
-    snap.brush.tool_panels.view(panel, &snap.brush.tool_set).groups.iter().find(|g| g.action == action).and_then(|g| g.set_key())
+    let inner = match &action {
+        UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } } => action.as_ref(),
+        other => other,
+    };
+    snap.brush.tool_panels.view(panel, &snap.brush.tool_set).groups.iter().find(|g| &g.action == inner).and_then(|g| g.set_key())
 }
 
 fn open_library_menu(
@@ -1319,8 +1329,13 @@ pub(crate) fn activate_item(
             act(BrushLibraryAction::SelectDrawerPickerSet { key })
         }
         LibraryItem::ToolRow(_) | LibraryItem::FilterRow(_) => {
-            let row = view.drawer_picker.as_deref()?.rows.iter().find(|r| picker_row_item(&r.key) == item && r.item.enabled)?;
-            Some(Update::intent(AppIntent::from(row.item.action.clone())))
+            let row = ctx.snapshot()?.brush_settings.as_deref()?.drawer_picker.as_deref()?
+                .rows.iter().find(|r| picker_row_item(&r.key) == item && r.item.enabled)?;
+            let action = match &row.item.action {
+                UiAction::ChooseToolVariant { anchor, .. } => ctx.wrap_live_control(layer_ui::ControlOffers::choose_variant_surface(*anchor), row.item.action.clone())?,
+                other => other.clone(),
+            };
+            Some(Update::intent(AppIntent::from(action)))
         }
         LibraryItem::Search | LibraryItem::SetRename => None,
     }
@@ -2392,9 +2407,10 @@ mod tests {
             .and_then(|(_, n)| n.bounds())
             .expect("vector eraser mode 1 is on the settings bar");
         let mode_out = host.pointer_click([((mb.x0 + mb.x1) * 0.5) as f32, ((mb.y0 + mb.y1) * 0.5) as f32], viewport, 4_500_000_000);
+        let erase_ref = snap.controls.find_action(layer_ui::ControlSurface::SettingsBar, &UiAction::Invoke { command: CommandId::EraseWholePaths });
         assert!(mode_out.ui_actions().any(|a| matches!(
             a,
-            UiAction::CanvasBarEdit { action, .. } if matches!(**action, UiAction::Invoke { command: CommandId::EraseWholePaths })
+            UiAction::Control { input: layer_ui::ControlInput::Activate { source, .. } } if Some(*source) == erase_ref
         )));
 
         let body_style = layer_ui_kit::CAPY_METRICS.typography.body;
@@ -2556,7 +2572,11 @@ mod tests {
         let tree = host.build_accessibility_tree();
         let rect_b = node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Figure { shape: FigureShape::Rectangle }))), FormTarget::Activate).expect("Rectangle row");
         let click_rect = host.pointer_click([((rect_b.x0 + rect_b.x1) * 0.5) as f32, ((rect_b.y0 + rect_b.y1) * 0.5) as f32], viewport, 1_400_000_000);
-        assert!(click_rect.ui_actions().any(|a| matches!(a, UiAction::ChooseToolVariant { variant: ToolVariant::Figure { shape: FigureShape::Rectangle }, .. })));
+        assert!(click_rect.ui_actions().any(|a| matches!(
+            a,
+            UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+                if matches!(action.as_ref(), UiAction::ChooseToolVariant { variant: ToolVariant::Figure { shape: FigureShape::Rectangle }, .. })
+        )));
         for a in click_rect.into_ui_actions() { session.dispatch(a).unwrap(); }
 
         for (keysym, utf8, shape, t) in [
@@ -2580,7 +2600,8 @@ mod tests {
             );
             assert!(key_out.ui_actions().any(|a| matches!(
                 a,
-                UiAction::ChooseToolVariant { variant: ToolVariant::Figure { shape: picked }, .. } if *picked == shape
+                UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+                    if matches!(action.as_ref(), UiAction::ChooseToolVariant { variant: ToolVariant::Figure { shape: picked }, .. } if *picked == shape)
             )));
         }
 
@@ -2766,7 +2787,8 @@ mod tests {
             );
             assert!(key_out.ui_actions().any(|a| matches!(
                 a,
-                UiAction::ChooseToolVariant { variant: ToolVariant::Command { command }, .. } if *command == cmd
+                UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
+                    if matches!(action.as_ref(), UiAction::ChooseToolVariant { variant: ToolVariant::Command { command }, .. } if *command == cmd)
             )));
         }
 

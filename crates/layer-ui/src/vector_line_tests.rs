@@ -2173,7 +2173,7 @@ fn pen_and_eraser_settings_on_vector_layers_show_only_what_shapes_paths() {
     invoke(&mut s, CommandId::Eraser);
     assert_eq!(ids(&s), ["size"]);
     for action in [UiAction::SetToolSetting { id: "hardness".into(), value: 0.5 }, UiAction::ResetToolSetting { id: "spacing".into() }] {
-        assert!(s.dispatch(UiAction::ToolbarEdit { context: s.state.toolbar_context(), action: Box::new(action.clone()) }).is_err(), "{action:?} on a vector layer's eraser");
+        assert!(s.test_wrap_control(ControlSurface::ToolPanel, action.clone()).is_none(), "{action:?} on a vector layer's eraser");
     }
     layer(&mut s, LayerAction::AddMask { id: occurrence_token(handle), replace: false });
     layer(&mut s, LayerAction::Select { id: occurrence_token(handle), mask: true });
@@ -3573,8 +3573,8 @@ fn vector_canvas_bars_cover_selected_paths_and_points() {
     assert_eq!(cmds, [CommandId::EditPoints, CommandId::TransformFlipHorizontal, CommandId::DuplicateVectorPaths, CommandId::ClearSelected]);
 
     let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
-    let flat_actions: Vec<_> = more.sections.iter().flatten().flat_map(|item| {
-        item.action.iter().cloned().chain(item.sections.iter().flatten().filter_map(|sub| sub.action.clone()))
+    let flat_items: Vec<_> = more.sections.iter().flatten().flat_map(|item| {
+        std::iter::once(item).chain(item.sections.iter().flatten())
     }).collect();
     for expected in [
         CommandId::TransformFlipVertical, CommandId::TransformRotateLeft, CommandId::TransformRotateRight,
@@ -3582,7 +3582,16 @@ fn vector_canvas_bars_cover_selected_paths_and_points() {
         CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath,
         CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath, CommandId::SimplifyPaths,
     ] {
-        assert!(flat_actions.contains(&UiAction::Invoke { command: expected }), "More missing {expected:?}");
+        let cmd = s.command(expected);
+        let found = if cmd.enabled {
+            flat_items.iter().any(|item| matches!(
+                item.action.as_ref(),
+                Some(UiAction::Control { input }) if s.preview_control_action(input) == Some(&UiAction::Invoke { command: expected })
+            ))
+        } else {
+            flat_items.iter().any(|item| !item.enabled && item.action.is_none() && item.label.as_str() == cmd.label.as_ref())
+        };
+        assert!(found, "More missing {expected:?}");
     }
 
     let checkpoint = s.engine.checkpoint();
@@ -3594,8 +3603,8 @@ fn vector_canvas_bars_cover_selected_paths_and_points() {
     assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap().path_count(), 1);
 
     invoke(&mut s, CommandId::ScaleRotate);
-    let bar_ctx = s.state.canvas_bar.as_ref().unwrap().context;
-    s.dispatch(UiAction::CanvasBarEdit { context: bar_ctx, action: Box::new(UiAction::Invoke { command: CommandId::EditPoints }) }).unwrap();
+    let edit_points = s.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::EditPoints }).unwrap();
+    s.dispatch(edit_points).unwrap();
     let points_bar = s.state.canvas_bar.as_ref().expect("VectorPoints bar opens in EditPoints");
     assert_eq!(points_bar.context.kind, CanvasBarKind::VectorPoints);
     let point_cmds: Vec<_> = points_bar.items.iter().filter_map(|item| match &item.option {
@@ -3608,9 +3617,18 @@ fn vector_canvas_bars_cover_selected_paths_and_points() {
     assert!(points_bar.completion[0].accent);
 
     let pt_more = s.canvas_bar_menu(points_bar.context, points_bar.items.len()).unwrap();
-    let pt_actions: Vec<_> = pt_more.sections.iter().flatten().filter_map(|item| item.action.clone()).collect();
+    let pt_items: Vec<_> = pt_more.sections.iter().flatten().collect();
     for expected in [CommandId::SplitPath, CommandId::JoinPaths, CommandId::ClosePath, CommandId::ReversePath] {
-        assert!(pt_actions.contains(&UiAction::Invoke { command: expected }), "Points More missing {expected:?}");
+        let cmd = s.command(expected);
+        let found = if cmd.enabled {
+            pt_items.iter().any(|item| matches!(
+                item.action.as_ref(),
+                Some(UiAction::Control { input }) if s.preview_control_action(input) == Some(&UiAction::Invoke { command: expected })
+            ))
+        } else {
+            pt_items.iter().any(|item| !item.enabled && item.action.is_none() && item.label.as_str() == cmd.label.as_ref())
+        };
+        assert!(found, "Points More missing {expected:?}");
     }
 
     let mid = surface_at(&s, [250., 300.]);
@@ -3647,8 +3665,8 @@ fn vector_canvas_bars_cover_selected_paths_and_points() {
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.engine.checkpoint(), before_corner);
 
-    let done_ctx = s.state.canvas_bar.as_ref().unwrap().context;
-    s.dispatch(UiAction::CanvasBarEdit { context: done_ctx, action: Box::new(UiAction::Invoke { command: CommandId::Move }) }).unwrap();
+    let done = s.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::Move }).unwrap();
+    s.dispatch(done).unwrap();
     assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
     assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::VectorPaths));
 
@@ -3828,11 +3846,14 @@ fn familiar_color_size_and_live_shape_controls_restyle_selected_vector_paths() {
     assert_eq!(stroke_rgb(&path_by(&s, 1)), temp_picked, "temporary eyedropper recolors selection");
 
     let before_size = s.engine.checkpoint();
-    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Down, gesture_id: 0 } }).unwrap();
-    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 14. }).unwrap();
-    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 22. }).unwrap();
+    let size_slider = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+    let cid = UiSession::<Recorder>::test_contact_id(1);
+    let sz = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+    s.dispatch(ControlInput::down(size_slider, cid, 0, sz(ContactPhase::Down, None))).unwrap();
+    s.dispatch(ControlInput::moved(cid, sz(ContactPhase::Move, Some(14.)))).unwrap();
+    s.dispatch(ControlInput::moved(cid, sz(ContactPhase::Move, Some(22.)))).unwrap();
     assert_eq!(s.engine.checkpoint(), before_size, "size scrub previews before committing");
-    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Up, gesture_id: 0 } }).unwrap();
+    s.dispatch(ControlInput::up(cid, sz(ContactPhase::Up, None))).unwrap();
     assert_ne!(s.engine.checkpoint(), before_size);
     assert_eq!(path_by(&s, 1).style.strokes().last().unwrap().width, 22.);
     assert_eq!(path_by(&s, 3).style.strokes().last().unwrap().width, 22.);

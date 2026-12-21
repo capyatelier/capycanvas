@@ -65,10 +65,8 @@ pub(crate) fn action_panel(
 ) -> Option<Update<AppIntent>> {
     use {A11yBinding as B, LayerA11yKind as K};
     let mount = ctx.state().panels.mount_for(slot, panel)?;
-    let bar_ctx = slot.is_settings_bar()
-        .then(|| crate::panels::tool_settings::settings_bar_edit_context(ctx.state(), ctx.layout(), mount)).flatten();
     let binding = ctx.parts().a11y_binding(mount, req.target_node)?;
-    let update = match binding {
+    match binding {
         B::Action(act) if req.action == Action::Click => Some(action_update(act)),
         B::HdrIntensity(context) => {
             let snap = ctx.state().snapshot.as_deref()?;
@@ -107,7 +105,7 @@ pub(crate) fn action_panel(
                         crate::panels::PanelPart::BarReorderGrip { id, .. } => Some(*id),
                         _ => None,
                     }).flatten()?;
-                    let bar = ctx.state().snapshot.as_deref()?.bar_view(layer_ui::CanvasBarSlot::Settings)?;
+                    let bar = ctx.snapshot()?.bar_view(layer_ui::CanvasBarSlot::Settings)?;
                     let action = crate::panels::tool_settings::step_bar_entry(bar, id, delta)?;
                     Some(action_update(action).with_focus(req.target_node))
                 }
@@ -169,17 +167,20 @@ pub(crate) fn action_panel(
                     SliderAction::Step(step) => NumericOperation::Step { steps: f64::from(step) },
                 }
             };
+            let snap = ctx.snapshot_arc();
             let s = ctx.state_mut();
             let live = s.panels.optimistic_slider(id).unwrap_or(value);
             match numeric.resolve(f64::from(live), operation) {
-                Ok(next) => { let seq = s.next_action_seq(); Some(s.panels.set_direct_slider_value(id, next.value as f32, seq)) }
+                Ok(next) => {
+                    let seq = s.next_action_seq();
+                    Some(s.panels.set_direct_slider_value_for(mount, snap.as_deref(), id, next.value as f32, seq))
+                }
                 Err(_) if input => Some(Update::ignored()),
                 Err(_) => None,
             }
         }
         _ => None,
-    };
-    update.map(|u| crate::panels::tool_settings::wrap_settings_bar_update(bar_ctx, u))
+    }
 }
 
 fn live_layer(

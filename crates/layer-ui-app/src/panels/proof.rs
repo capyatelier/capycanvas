@@ -67,7 +67,7 @@ impl ProofPanel {
     }
 
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
-        let mut upd = cancel_slider_group(&mut self.sliders);
+        let mut upd = cancel_slider_group(&mut self.sliders, false);
         upd.merge(self.scroll.cancel_drag());
         self.last_part_click.clear();
         if let Some(drag) = self.dial_drag.take() {
@@ -278,8 +278,9 @@ mod tests {
         let mut panel = ProofPanel::default();
         let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
         let mut pctx = crate::panels::PanelEventCtx {
-            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, phone_active: false, snapshot: None,
+            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, phone_active: false, snapshot: None, live_snapshot: None,
             hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, outer_scroll: None, scale: 1.0, next_action_seq: &mut seq, bubbles: &mut bubbles,
+            control_surface: None,
         };
         let geom = ParameterDialGeometry::new(200.0).unwrap();
         let (arc_pt, dial_r, part) = (geom.arcs[0].point(0.5), Rect::new(0.0, 0.0, 200.0, 200.0), PanelPart::ProofDial { size: 200.0 });

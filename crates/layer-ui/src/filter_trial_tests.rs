@@ -1200,38 +1200,37 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
     try_filter(&mut s, "gaussian_blur");
     let bar = s.state.settings_bar.clone().unwrap();
     let layer = s.filter_trial.as_ref().unwrap().properties.layer.unwrap();
-    let scrub = |phase, val| UiAction::CanvasBarEdit {
-        context: bar.context,
-        action: Box::new(UiAction::Effect {
-            action: EffectAction::Gesture {
-                phase,
-                action: Box::new(EffectAction::Number {
-                    layer, key: "sigma".into(), operation: NumericOperation::Value { value: val },
-                }),
-            },
-        }),
+    let num = |val: f64| UiAction::Effect {
+        action: EffectAction::Number {
+            layer, key: "sigma".into(), operation: NumericOperation::Value { value: val },
+        },
     };
-    s.dispatch(scrub(ContactPhase::Down, 4.0)).unwrap();
-    s.dispatch(scrub(ContactPhase::Move, 14.0)).unwrap();
+    let sigma_ref = s.test_controls().find_action(ControlSurface::SettingsBar, &num(0.0)).unwrap();
+    let cid1 = UiSession::<Recorder>::test_contact_id(1);
+    s.dispatch(ControlInput::down(sigma_ref, cid1, 0, num(4.0))).unwrap();
+    s.dispatch(ControlInput::moved(cid1, num(14.0))).unwrap();
     s.frame(10, 10).unwrap();
     assert_eq!(s.filter_trial.as_ref().unwrap().draft().values[0], EffectValue::Number(14.0));
     assert_eq!(s.state.settings_bar.as_ref().unwrap().context, bar.context, "value move preserves bar generation");
-    s.dispatch(scrub(ContactPhase::Cancel, 4.0)).unwrap();
+    s.dispatch(ControlInput::cancel(cid1)).unwrap();
     assert_ne!(s.filter_trial.as_ref().unwrap().draft().values[0], EffectValue::Number(14.0));
 
-    s.dispatch(scrub(ContactPhase::Down, 9.0)).unwrap();
-    s.dispatch(scrub(ContactPhase::Up, 9.0)).unwrap();
+    let cid2 = UiSession::<Recorder>::test_contact_id(2);
+    s.dispatch(ControlInput::down(sigma_ref, cid2, 0, num(9.0))).unwrap();
+    s.dispatch(ControlInput::up(cid2, num(9.0))).unwrap();
     assert_eq!(s.filter_trial.as_ref().unwrap().draft().values[0], EffectValue::Number(9.0));
     let serial = trial_serial(&s);
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: s.state.settings_bar.as_ref().unwrap().context,
-        action: Box::new(UiAction::Effect { action: EffectAction::TrialScope { serial, scope: FilterScope::WholeImage } }),
-    }).unwrap();
+    let scope_action = s.test_wrap_control(
+        ControlSurface::SettingsBar,
+        UiAction::Effect { action: EffectAction::TrialScope { serial, scope: FilterScope::WholeImage } },
+    ).unwrap();
+    s.dispatch(scope_action).unwrap();
     assert_eq!(s.filter_trial.as_ref().unwrap().plan.scope, Some(FilterScope::WholeImage));
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: s.state.settings_bar.as_ref().unwrap().context,
-        action: Box::new(UiAction::Effect { action: EffectAction::ApplyTrial { serial } }),
-    }).unwrap();
+    let apply_action = s.test_wrap_control(
+        ControlSurface::SettingsBar,
+        UiAction::Effect { action: EffectAction::ApplyTrial { serial } },
+    ).unwrap();
+    s.dispatch(apply_action).unwrap();
     assert!(!s.has_filter_trial());
     assert!(s.engine.document().scene().order().iter().any(|&h| {
         s.engine.document().scene().effect(h).is_some_and(|e| e.program.id.as_ref() == "gaussian_blur")
@@ -1393,7 +1392,7 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
 fn fresh_trial_curves_contact_key_levels_drag_and_select_page_route_to_trial_editor() {
     let mut s = sketch_session();
     try_filter(&mut s, "curves");
-    let bar = s.state.settings_bar.clone().unwrap();
+    let _bar = s.state.settings_bar.clone().unwrap();
     let (layer, epoch, occ, curve_key) = {
         let t = s.filter_trial.as_ref().unwrap();
         let key = t.properties.controls.iter().find(|c| matches!(c.kind, PropertyKind::Curve)).unwrap().key.clone();
@@ -1407,20 +1406,25 @@ fn fresh_trial_curves_contact_key_levels_drag_and_select_page_route_to_trial_edi
         }
     };
     assert_eq!(curve_points(&s).len(), 2);
-    let curve_edit = |action: crate::CurveEditorAction| UiAction::CanvasBarEdit {
-        context: bar.context,
-        action: Box::new(UiAction::CurveEditor {
-            target: crate::CurveEditorTarget::Effect { layer, key: curve_key.clone() },
-            action,
+    let curve_target = crate::CurveEditorTarget::Effect { layer, key: curve_key.clone() };
+    let curve_action = |action| UiAction::CurveEditor { target: curve_target.clone(), action };
+    let curve_ref = s.test_controls().find_action(ControlSurface::SettingsBar, &curve_action(crate::CurveEditorAction::Reset)).unwrap();
+    let cid = UiSession::<Recorder>::test_contact_id(1);
+    let down = s.dispatch(ControlInput::down(
+        curve_ref,
+        cid,
+        0,
+        curve_action(crate::CurveEditorAction::Contact {
+            epoch, phase: ContactPhase::Down, point: [100., 50.], extent: [200., 200.], pick_radius: None,
         }),
-    };
-    let down = s.dispatch(curve_edit(crate::CurveEditorAction::Contact {
-        epoch, phase: ContactPhase::Down, point: [100., 50.], extent: [200., 200.], pick_radius: None,
-    })).unwrap();
+    )).unwrap();
     assert_eq!(down.regions & (regions::DOCUMENT | regions::LAYOUT), 0);
-    let up = s.dispatch(curve_edit(crate::CurveEditorAction::Contact {
-        epoch, phase: ContactPhase::Up, point: [100., 50.], extent: [200., 200.], pick_radius: None,
-    })).unwrap();
+    let up = s.dispatch(ControlInput::up(
+        cid,
+        curve_action(crate::CurveEditorAction::Contact {
+            epoch, phase: ContactPhase::Up, point: [100., 50.], extent: [200., 200.], pick_radius: None,
+        }),
+    )).unwrap();
     assert_eq!(up.regions & (regions::DOCUMENT | regions::LAYOUT), 0);
     let pts = curve_points(&s);
     assert_eq!(pts.len(), 3, "fresh Curves trial gains a knot before ✓: {pts:?}");
@@ -1428,47 +1432,51 @@ fn fresh_trial_curves_contact_key_levels_drag_and_select_page_route_to_trial_edi
     assert!((mid_y - 0.75).abs() < 0.05, "knot placed off diagonal: {pts:?}");
 
     let epoch_after = s.filter_trial.as_ref().unwrap().properties.epoch;
-    let key_down = s.dispatch(curve_edit(crate::CurveEditorAction::Key {
-        epoch: epoch_after, key_event: "ArrowUp".into(), pressed: true, repeat: false, modifiers: Modifiers::default(),
-    })).unwrap();
-    let key_up = s.dispatch(curve_edit(crate::CurveEditorAction::Key {
-        epoch: epoch_after, key_event: "ArrowUp".into(), pressed: false, repeat: false, modifiers: Modifiers::default(),
-    })).unwrap();
+    let curve_ref_after = s.test_controls().find_action(ControlSurface::SettingsBar, &curve_action(crate::CurveEditorAction::Reset)).unwrap();
+    let key_down = s.dispatch(ControlInput::activate(
+        curve_ref_after,
+        curve_action(crate::CurveEditorAction::Key {
+            epoch: epoch_after, key_event: "ArrowUp".into(), pressed: true, repeat: false, modifiers: Modifiers::default(),
+        }),
+    )).unwrap();
+    let key_up = s.dispatch(ControlInput::activate(
+        curve_ref_after,
+        curve_action(crate::CurveEditorAction::Key {
+            epoch: epoch_after, key_event: "ArrowUp".into(), pressed: false, repeat: false, modifiers: Modifiers::default(),
+        }),
+    )).unwrap();
     assert_eq!((key_down.regions | key_up.regions) & (regions::DOCUMENT | regions::LAYOUT), 0);
     assert!(curve_points(&s)[1][1] > mid_y, "ArrowUp moves selected knot on fresh trial");
 
-    let page_change = s.dispatch(UiAction::CanvasBarEdit {
-        context: s.state.settings_bar.as_ref().unwrap().context,
-        action: Box::new(UiAction::Effect { action: EffectAction::SelectPage { layer, page: "red".into() } }),
-    }).unwrap();
+    let page_action = s.test_wrap_control(
+        ControlSurface::SettingsBar,
+        UiAction::Effect { action: EffectAction::SelectPage { layer, page: "red".into() } },
+    ).unwrap();
+    let page_change = s.dispatch(page_action).unwrap();
     assert_eq!(page_change.regions & (regions::DOCUMENT | regions::LAYOUT), 0);
     assert_eq!(s.filter_trial.as_ref().unwrap().properties.page.as_deref(), Some("red"));
     let _ = s.discard_filter_trial();
 
     try_filter(&mut s, "levels");
-    let lbar = s.state.settings_bar.clone().unwrap();
     let (llayer, locc) = {
         let t = s.filter_trial.as_ref().unwrap();
         (t.properties.layer.unwrap(), t.plan.occurrence)
     };
-    let ldrag = |phase, value| UiAction::CanvasBarEdit {
-        context: lbar.context,
-        action: Box::new(UiAction::Effect {
-            action: EffectAction::Gesture {
-                phase,
-                action: Box::new(EffectAction::Set { layer: llayer, key: "gamma".into(), value: EffectValue::Number(value) }),
-            },
-        }),
+    let gamma_action = |value: f32| UiAction::Effect {
+        action: EffectAction::Set { layer: llayer, key: "gamma".into(), value: EffectValue::Number(value) },
     };
-    s.dispatch(ldrag(ContactPhase::Down, 1.0)).unwrap();
-    s.dispatch(ldrag(ContactPhase::Move, 1.8)).unwrap();
-    let lup = s.dispatch(ldrag(ContactPhase::Up, 1.8)).unwrap();
+    let gamma_ref = s.test_controls().find_action(ControlSurface::SettingsBar, &gamma_action(1.0)).unwrap();
+    let lcid = UiSession::<Recorder>::test_contact_id(2);
+    s.dispatch(ControlInput::down(gamma_ref, lcid, 0, gamma_action(1.0))).unwrap();
+    s.dispatch(ControlInput::moved(lcid, gamma_action(1.8))).unwrap();
+    let lup = s.dispatch(ControlInput::up(lcid, gamma_action(1.8))).unwrap();
     assert_eq!(lup.regions & (regions::DOCUMENT | regions::LAYOUT), 0);
     assert_eq!(s.filter_trial.as_ref().unwrap().candidate.scene().effect(locc).unwrap().value("gamma"), Some(&EffectValue::Number(1.8)));
-    let lpage = s.dispatch(UiAction::CanvasBarEdit {
-        context: s.state.settings_bar.as_ref().unwrap().context,
-        action: Box::new(UiAction::Effect { action: EffectAction::SelectPage { layer: llayer, page: "blue".into() } }),
-    }).unwrap();
+    let lpage_action = s.test_wrap_control(
+        ControlSurface::SettingsBar,
+        UiAction::Effect { action: EffectAction::SelectPage { layer: llayer, page: "blue".into() } },
+    ).unwrap();
+    let lpage = s.dispatch(lpage_action).unwrap();
     assert_eq!(lpage.regions & (regions::DOCUMENT | regions::LAYOUT), 0);
     assert_eq!(s.filter_trial.as_ref().unwrap().properties.page.as_deref(), Some("blue"));
 }
@@ -1478,7 +1486,7 @@ fn idle_trial_frames_canvas_motion_and_slider_samples_avoid_bar_rebuilds_and_unn
     let mut s = sketch_session();
     try_filter(&mut s, "gaussian_blur");
     let layer = s.filter_trial.as_ref().unwrap().properties.layer.unwrap();
-    let context = s.state.settings_bar.as_ref().unwrap().context;
+    let _context = s.state.settings_bar.as_ref().unwrap().context;
     s.frame(10, 10).unwrap();
 
     crate::session::test_support::FILTER_BAR_SOURCE_BUILDS.with(|c| c.set(0));
@@ -1498,21 +1506,17 @@ fn idle_trial_frames_canvas_motion_and_slider_samples_avoid_bar_rebuilds_and_unn
     let pen_builds = crate::session::test_support::FILTER_BAR_SOURCE_BUILDS.with(|c| c.get());
     assert_eq!(pen_builds, 0, "moving pen on canvas during a trial builds filter bar 0 times");
 
-    let scrub = |phase, value| UiAction::CanvasBarEdit {
-        context,
-        action: Box::new(UiAction::Effect {
-            action: EffectAction::Gesture {
-                phase,
-                action: Box::new(EffectAction::Number {
-                    layer, key: "sigma".into(), operation: NumericOperation::Value { value },
-                }),
-            },
-        }),
+    let num = |value: f64| UiAction::Effect {
+        action: EffectAction::Number {
+            layer, key: "sigma".into(), operation: NumericOperation::Value { value },
+        },
     };
-    s.dispatch(scrub(ContactPhase::Down, 4.0)).unwrap();
+    let sigma_ref = s.test_controls().find_action(ControlSurface::SettingsBar, &num(0.0)).unwrap();
+    let scid = UiSession::<Recorder>::test_contact_id(1);
+    s.dispatch(ControlInput::down(sigma_ref, scid, 0, num(4.0))).unwrap();
     s.frame(60, 60).unwrap();
     crate::session::test_support::FILTER_BAR_SOURCE_BUILDS.with(|c| c.set(0));
-    s.dispatch(scrub(ContactPhase::Move, 11.0)).unwrap();
+    s.dispatch(ControlInput::moved(scid, num(11.0))).unwrap();
     s.frame(61, 61).unwrap();
     let sample_builds = crate::session::test_support::FILTER_BAR_SOURCE_BUILDS.with(|c| c.get());
     assert!(sample_builds <= 1, "one slider sample builds bar at most once (got {sample_builds})");
@@ -1521,7 +1525,7 @@ fn idle_trial_frames_canvas_motion_and_slider_samples_avoid_bar_rebuilds_and_unn
         _ => None,
     });
     assert_eq!(sigma_val, Some(EffectValue::Number(11.0)), "patched bar carries live slider value");
-    s.dispatch(scrub(ContactPhase::Up, 11.0)).unwrap();
+    s.dispatch(ControlInput::up(scid, num(11.0))).unwrap();
     let _ = s.discard_filter_trial();
 
     try_filter(&mut s, "curves");
@@ -1701,13 +1705,11 @@ fn paint_and_photo_filters_panel_tries_on_drawing_on_desktop_and_phone() {
 
             let rev_before_slide = s.filter_trial.as_ref().unwrap().candidate.revision;
             let trial_layer = s.filter_trial.as_ref().unwrap().properties.layer.unwrap();
-            let bar_ctx = bar.context;
-            s.dispatch(UiAction::CanvasBarEdit {
-                context: bar_ctx,
-                action: Box::new(UiAction::Effect {
-                    action: EffectAction::Set { layer: trial_layer, key: "sigma".into(), value: EffectValue::Number(14.0) },
-                }),
-            }).unwrap();
+            let sigma_edit = s.test_wrap_control(
+                ControlSurface::SettingsBar,
+                UiAction::Effect { action: EffectAction::Set { layer: trial_layer, key: "sigma".into(), value: EffectValue::Number(14.0) } },
+            ).unwrap();
+            s.dispatch(sigma_edit).unwrap();
             assert!(s.filter_trial.as_ref().unwrap().candidate.revision > rev_before_slide, "slider changes preview picture");
             assert_eq!(s.engine.document().revision, before_doc.revision, "live doc stays untouched while trying");
 

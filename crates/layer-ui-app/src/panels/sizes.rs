@@ -3,7 +3,6 @@ use ctk_scene::Rect;
 use layer_ui::{
     MessageId, Panel, PanelControl, ToolbarNumericBinding, UiAction,
 };
-use layer_ui_kit::components::brush_slider::toolbar_binding_value;
 use layer_ui_kit::components::charts::{
     BrushSizeGrid, paint_size_preset_tile_flat,
 };
@@ -29,7 +28,9 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
     let (show_slider, show_presets) = sizes_visibility(ctx.snapshot);
     let grid = BrushSizeGrid::new(viewport.width, show_slider, show_presets, &m);
     let brush = &ctx.snapshot.brush;
-    let current = toolbar_binding_value(ToolbarNumericBinding::BrushSize, &brush.tool_settings, brush.brush.diameter, brush.brush.opacity);
+    let current = ToolbarNumericBinding::BrushSize
+        .bound_setting(&brush.tool_settings)
+        .map_or(brush.brush.diameter, |s| s.value);
     let numeric = ToolbarNumericBinding::BrushSize.numeric_in(&brush.tool_settings);
     let outline_label = ctx.snapshot.settings.localization.text(MessageId::RESOURCES_PATH_WIDTH);
     let size_label = brush.setting("size")

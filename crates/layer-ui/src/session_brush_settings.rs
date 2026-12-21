@@ -30,6 +30,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let tool = crate::brush_library::library_tool(self.state.library_faces.brush_memory_tool(preset, self.state.brush.tool));
                 let family = self.state.library_faces.brush_family(preset, self.state.brush.tool);
                 let was_open = self.brush_settings.is_some();
+                if !was_open {
+                    self.controls.bump_brush_settings_serial();
+                    extra_regions |= self.invalidate_controls(control_offers::SurfaceMask::BRUSH_SETTINGS);
+                }
                 let was_brush_drawer = self.state.customization.drawer.as_ref().is_some_and(ContentDrawer::is_brush);
                 let session = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
                 let anchored = session.anchored && was_brush_drawer;
@@ -67,6 +71,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.cancel_active_live_curve();
                 let was_anchored = self.brush_settings.as_ref().is_some_and(|s| s.anchored);
                 self.brush_settings = None;
+                extra_regions |= self.invalidate_controls(control_offers::SurfaceMask::BRUSH_SETTINGS);
                 if was_anchored && self.state.customization.drawer.as_ref().is_some_and(|d| d.is_picker()) {
                     self.state.customization.drawer = None;
                     extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
@@ -1641,7 +1646,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let input = BrushSettingsInput {
             preset,
             base_preset: self.state.brush.base,
-            toolbar_context: self.state.toolbar_context(),
             title: brush_title,
             set_label,
             name_check: session.naming.then(|| self.tools.name_check(preset, &self.state.localization)).flatten(),

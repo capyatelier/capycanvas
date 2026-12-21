@@ -2,11 +2,11 @@ use accesskit::{Action, NodeId, Role};
 use ctk::{Interaction, PointerEvent, PointerPhase, Update, hash_key};
 use ctk_scene::{CursorIcon, Radii, Rect, TextAlign};
 use layer_core::EffectValue;
-use layer_ui::{ContactPhase, GradientColorTarget, GradientDestination, GradientEdit, GradientStopContact, GradientTrack, MessageId, NumericControl, NumericOperation, PropertyControl, UiAction};
+use layer_ui::{ContactId, ContactPhase, GradientColorTarget, GradientDestination, GradientEdit, GradientStopContact, GradientTrack, MessageId, NumericControl, NumericOperation, PropertyControl, UiAction};
 use layer_ui_kit::components::{controls::{GradientBarGeometry, GradientEditorLayout, TextRole}, number_row::paint_numeric_readout};
 
 use crate::{SliderId, a11y::slider_input_node_id, inventory::ElementKind, panel_ctx::{PanelContentContext, resolve_slider_fill_and_text}, targets::A11yBinding};
-use super::{AppIntent, NumericPanelControls, PanelButtonOptions, PanelIcon, PanelEvent, PanelPart, PanelPartKey, bind_panel_button, paint_panel_icon_button, selected_choice_menu, paint_context_menu_button};
+use super::{AppIntent, NumericPanelControls, PanelButtonOptions, PanelIcon, PanelEvent, PanelEventCtx, PanelPart, PanelPartKey, bind_panel_button, paint_panel_icon_button, selected_choice_menu, paint_context_menu_button};
 
 const POLICY_GRADIENT_FAST_STEPS: f64 = 10.0;
 
@@ -20,11 +20,12 @@ struct StopDrag {
     origin: [f32; 2],
     dragged: bool,
     tap_color: Option<GradientColorTarget>,
+    control_contact: Option<ContactId>,
 }
 
 impl StopDrag {
-    fn contact(&self, phase: ContactPhase, x: f32) -> AppIntent {
-        self.target.edit_action(self.contact.moved_edit(x - self.origin[0]), Some(phase)).into()
+    fn contact_msg(&self, phase: ContactPhase, x: f32) -> AppIntent {
+        super::wrap_contact_tail(self.control_contact, phase, self.target.edit_action(self.contact.moved_edit(x - self.origin[0]), Some(phase)))
     }
 }
 
@@ -42,10 +43,10 @@ fn color_target(
     }
 }
 
-struct HeldStop { target: GradientDestination, index: usize, node: NodeId, key: ctk::HeldKey }
+struct HeldStop { target: GradientDestination, index: usize, node: NodeId, key: ctk::HeldKey, control_contact: Option<ContactId> }
 impl HeldStop {
     fn edit(&self, steps: f64, phase: ContactPhase) -> Update<AppIntent> {
-        Update::intent(self.target.edit_action(GradientEdit::step_stop(self.index, steps), Some(phase)).into())
+        Update::intent(super::wrap_contact_tail(self.control_contact, phase, self.target.edit_action(GradientEdit::step_stop(self.index, steps), Some(phase))))
     }
 }
 
@@ -67,15 +68,15 @@ impl GradientEditor {
     }
 
     pub fn cancel(&mut self) -> Update<AppIntent> {
-        self.drag.take().map_or_else(Update::ignored, |d| Update::intent(d.contact(ContactPhase::Cancel, d.origin[0])).with_release())
+        self.drag.take().map_or_else(Update::ignored, |d| Update::intent(d.contact_msg(ContactPhase::Cancel, d.origin[0])).with_release())
     }
 
-    pub fn pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect) -> Option<Update<AppIntent>> {
+    pub fn pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect, ctx: &PanelEventCtx<'_>) -> Option<Update<AppIntent>> {
         match event.phase {
             PointerPhase::Down => {
                 let Some(PanelPart::GradientBar { target, positions, can_add, node, tap_color, .. }) = part else { return None; };
                 let Some(contact) = GradientTrack::new(rect.width).begin(positions.iter().copied(), event.pos[0] - rect.x, *can_add) else { return Some(Update::consumed()); };
-                let intent = target.edit_action(contact.initial_edit(), Some(ContactPhase::Down)).into();
+                let (control_contact, intent) = super::begin_panel_contact(ctx, super::STREAM_GRADIENT, target.edit_action(contact.initial_edit(), Some(ContactPhase::Down)));
                 let tap_color = tap_color.as_ref()
                     .filter(|_| contact.existing_stop().is_some())
                     .map(|base| color_target(target, contact.index, base));
@@ -85,6 +86,7 @@ impl GradientEditor {
                     origin: event.pos,
                     dragged: false,
                     tap_color,
+                    control_contact,
                 });
                 let mut update = self.end_key(ctk::KeyEnd::Cancel).unwrap_or_default();
                 update.merge(Update::intent(intent).with_capture().with_focus(*node));
@@ -95,18 +97,18 @@ impl GradientEditor {
                     d.dragged = true;
                 }
                 if d.dragged || d.tap_color.is_none() {
-                    Update::intent(d.contact(ContactPhase::Move, event.pos[0]))
+                    Update::intent(d.contact_msg(ContactPhase::Move, event.pos[0]))
                 } else {
                     Update::consumed()
                 }
             }),
             PointerPhase::Up => self.drag.take().map(|mut d| {
                 if !d.dragged && let Some(color_target) = d.tap_color.take() {
-                    let mut update = Update::intent(d.contact(ContactPhase::Up, d.origin[0])).with_release();
+                    let mut update = Update::intent(d.contact_msg(ContactPhase::Up, d.origin[0])).with_release();
                     update.push_intent(UiAction::GradientColorMenu { target: color_target }.into());
                     update
                 } else {
-                    Update::intent(d.contact(ContactPhase::Up, event.pos[0])).with_release()
+                    Update::intent(d.contact_msg(ContactPhase::Up, event.pos[0])).with_release()
                 }
             }),
             PointerPhase::Cancel | PointerPhase::Leave => self.drag.is_some().then(|| self.cancel()),
@@ -120,8 +122,8 @@ impl GradientEditor {
         };
         match event {
             PanelEvent::KeyEnd(end) => self.end_key(*end),
-            PanelEvent::FocusLost(node) if self.held_key(*node).is_some() => self.end_key(ctk::KeyEnd::Cancel),
-            PanelEvent::Pointer { event, part, hit_rect, .. } => self.pointer(event, *part, *hit_rect),
+            PanelEvent::FocusLost(node, _) if self.held_key(*node).is_some() => self.end_key(ctk::KeyEnd::Cancel),
+            PanelEvent::Pointer { event, part, hit_rect, ctx } => self.pointer(event, *part, *hit_rect, ctx),
             PanelEvent::Key { key, .. } if key.keysym == KEYSYM_ESCAPE =>
                 self.end_key(ctk::KeyEnd::Cancel).or_else(|| self.dragging().then(|| self.cancel())),
             PanelEvent::Key { key, phase, now_ns, hit, ctx, .. } => {
@@ -141,7 +143,7 @@ impl GradientEditor {
                     match key.keysym {
                         KEYSYM_BACKSPACE | KEYSYM_DELETE => {
                             let mut update = self.end_key(ctk::KeyEnd::Cancel).unwrap_or_default();
-                            update.merge(Update::intent(target.edit_action(GradientEdit::remove_stop(*selected), None).into()));
+                            update.merge(Update::intent(super::scope_panel_intent(ctx, target.edit_action(GradientEdit::remove_stop(*selected), None))));
                             Some(update)
                         }
                         KEYSYM_LEFT | KEYSYM_RIGHT if !self.dragging() => {
@@ -150,9 +152,15 @@ impl GradientEditor {
                             match phase {
                                 ctk::KeyPhase::Down(repeat) => {
                                     let mut update = if live { Update::ignored() } else { self.end_key(ctk::KeyEnd::Cancel).unwrap_or_default() };
-                                    let held = HeldStop { target: target.clone(), index: *selected, node: *node, key: ctk::HeldKey::new(key, *repeat, *now_ns) };
-                                    update.merge(held.edit(steps, if live { ContactPhase::Move } else { ContactPhase::Down }));
-                                    self.held = Some(held);
+                                    if live {
+                                        let held = self.held.as_mut().unwrap();
+                                        held.key = ctk::HeldKey::new(key, *repeat, *now_ns);
+                                        update.merge(held.edit(steps, ContactPhase::Move));
+                                    } else {
+                                        let (control_contact, intent) = super::begin_panel_contact(ctx, super::STREAM_GRADIENT, target.edit_action(GradientEdit::step_stop(*selected, steps), Some(ContactPhase::Down)));
+                                        self.held = Some(HeldStop { target: target.clone(), index: *selected, node: *node, key: ctk::HeldKey::new(key, *repeat, *now_ns), control_contact });
+                                        update.merge(Update::intent(intent));
+                                    }
                                     Some(update)
                                 }
                                 ctk::KeyPhase::Repeat if live => {
@@ -246,6 +254,7 @@ impl GradientEditor {
                 Some(base) => UiAction::GradientColorMenu { target: color_target(target, i, base) },
                 None => target.edit_action(GradientEdit::Stop { index: Some(i), position: stop.position, color: None, remove: false }, None),
             };
+            let click_action = ctx.scope_action(click_action, true);
             ctx.bind_a11y(node, A11yBinding::Action(click_action));
             ctx.declare(Some(bar_node), node, || {
                 let readout = resolve_slider_fill_and_text(&NumericControl::percent(), stop.position).1;

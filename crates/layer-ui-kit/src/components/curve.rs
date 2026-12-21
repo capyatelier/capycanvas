@@ -52,7 +52,9 @@ pub fn curve_form_actions<I>(view: &CurveEditorView, event: &FormEvent<I>, tap: 
                 PointerPhase::Move => ContactPhase::Move,
                 PointerPhase::Up => {
                     if let Some(first) = double_first && tap.first.0 == epoch {
-                        return vec![curve_remove(rect, inset, epoch, start, Some(tap.first.1), Some(first), radius)];
+                        let prev_count = tap.first.1;
+                        tap.first = tap.pending;
+                        return vec![curve_remove(rect, inset, epoch, start, Some(prev_count), Some(first), radius)];
                     }
                     tap.first = tap.pending;
                     ContactPhase::Up

@@ -44,8 +44,8 @@ pub struct NoticeAction {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum HiddenBar { CanvasAction, ToolSettings }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HiddenBar { CanvasAction, ToolSettings }
 
 #[derive(Clone, Copy)]
 enum BarRestorePath {

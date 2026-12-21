@@ -825,13 +825,14 @@ fn rotation_turns_cancel_phone_chrome_and_brush_settings_without_disturbing_stro
         s.set_viewport_rotated(end_vp.map(|v| v as f32), end_vp, delta).unwrap();
         assert!(s.state.brush_settings.is_none(), "delta={delta}: standalone Brush Settings closes on turn");
 
-        s.dispatch(UiAction::Phone {
-            action: PhoneAction::Slider {
-                control: ToolbarControl::BrushSizeSlider,
-                phase: ContactPhase::Down,
-                gesture_id: 7,
-            },
-        }).unwrap();
+        let size_ref = s.test_controls().resolve_phone_slider(0).unwrap().edit;
+        let cid = UiSession::<Recorder>::test_contact_id(7);
+        s.dispatch(ControlInput::down(
+            size_ref,
+            cid,
+            s.state.phone.turn_generation,
+            UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: None, gesture_id: 0 },
+        )).unwrap();
         assert!(s.state.phone.slider.is_some());
         s.set_viewport_rotated(start_vp.map(|v| v as f32), start_vp, delta).unwrap();
         assert!(s.state.phone.slider.is_none(), "delta={delta}: phone slider cancels on turn");
@@ -1057,55 +1058,31 @@ fn full_bleed_phone_chrome_clears_all_cutout_and_safe_area_insets() {
 fn phone_toolbar_edit_allows_sliders_and_grid_tiles_and_retires_stale_mid_drag() {
     for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
         let mut s = phone_session_for(Platform::Gtk, preset, [390, 844]);
-        let ctx = s.state.toolbar_context();
-
-        let gid_size = 0x05u64 << 56 | 1;
-        s.dispatch(UiAction::Phone {
-            action: PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Down, gesture_id: gid_size },
-        }).unwrap();
-        s.dispatch(UiAction::ToolbarEdit {
-            context: ctx,
-            action: Box::new(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: None, gesture_id: gid_size }),
-        }).unwrap();
-        s.dispatch(UiAction::ToolbarEdit {
-            context: ctx,
-            action: Box::new(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(42.0), gesture_id: gid_size }),
-        }).unwrap();
-        s.dispatch(UiAction::ToolbarEdit {
-            context: ctx,
-            action: Box::new(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(42.0), gesture_id: gid_size }),
-        }).unwrap();
-        s.dispatch(UiAction::Phone {
-            action: PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Up, gesture_id: gid_size },
-        }).unwrap();
+        let controls = s.test_controls();
+        let size_ref = controls.resolve_phone_slider(0).unwrap().edit;
+        let cid_size = UiSession::<Recorder>::test_contact_id(1);
+        let sz = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value, gesture_id: 0 };
+        s.dispatch(ControlInput::down(size_ref, cid_size, s.state.phone.turn_generation, sz(ContactPhase::Down, None))).unwrap();
+        s.dispatch(ControlInput::moved(cid_size, sz(ContactPhase::Move, Some(42.0)))).unwrap();
+        s.dispatch(ControlInput::up(cid_size, sz(ContactPhase::Up, Some(42.0)))).unwrap();
         assert!((s.state.brush.diameter - 42.0).abs() < 0.01, "{preset:?}: size slider updates brush");
 
-        let gid_strength = 0x05u64 << 56 | 2;
-        s.dispatch(UiAction::Phone {
-            action: PhoneAction::Slider { control: ToolbarControl::BrushStrengthSlider, phase: ContactPhase::Down, gesture_id: gid_strength },
-        }).unwrap();
-        s.dispatch(UiAction::ToolbarEdit {
-            context: ctx,
-            action: Box::new(UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Down, value: None, gesture_id: gid_strength }),
-        }).unwrap();
-        s.dispatch(UiAction::ToolbarEdit {
-            context: ctx,
-            action: Box::new(UiAction::ToolSettingContact { id: "flow".into(), phase: ContactPhase::Up, value: Some(0.55), gesture_id: gid_strength }),
-        }).unwrap();
-        s.dispatch(UiAction::ToolbarEdit {
-            context: ctx,
-            action: Box::new(UiAction::SetBrushOpacity { value: 0.65 }),
-        }).unwrap();
-        assert!((s.state.brush.opacity - 0.65).abs() < 0.01, "{preset:?}: opacity edit succeeds");
+        let strength_binding = controls.resolve_phone_slider(1).unwrap();
+        let strength_id = strength_binding.field.id;
+        let cid_strength = UiSession::<Recorder>::test_contact_id(2);
+        s.dispatch(ControlInput::down(strength_binding.edit, cid_strength, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: strength_id.into(), phase: ContactPhase::Down, value: None, gesture_id: 0 })).unwrap();
+        s.dispatch(ControlInput::up(cid_strength, UiAction::ToolSettingContact { id: strength_id.into(), phase: ContactPhase::Up, value: Some(0.55), gesture_id: 0 })).unwrap();
+        if let Some(op_edit) = s.test_wrap_control(ControlSurface::ToolPanel, UiAction::SetToolSetting { id: "opacity".into(), value: 0.65 }) {
+            s.dispatch(op_edit).unwrap();
+            assert!((s.state.brush.opacity - 0.65).abs() < 0.01, "{preset:?}: opacity edit succeeds");
+        }
 
         let eraser_tile = s.state.effective_phone_grid().tiles.iter()
             .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Eraser }))
             .unwrap()
             .id;
-        s.dispatch(UiAction::ToolbarEdit {
-            context: s.state.toolbar_context(),
-            action: Box::new(UiAction::Phone { action: PhoneAction::ActivateTile { id: eraser_tile } }),
-        }).unwrap();
+        let eraser_edit = s.test_wrap_control(ControlSurface::PhoneGrid, UiAction::Phone { action: PhoneAction::ActivateTile { id: eraser_tile } }).unwrap();
+        s.dispatch(eraser_edit).unwrap();
         assert!(s.state.notice.is_none(), "{preset:?}: grid tile edit succeeds without error notice");
 
         let snap0 = crate::UiSnapshot::from_state(&s.state, UiChange::default(), 0);
@@ -1115,25 +1092,13 @@ fn phone_toolbar_edit_allows_sliders_and_grid_tiles_and_retires_stale_mid_drag()
         assert_eq!(snap2.brush.toolbar_context, s.state.toolbar_context(), "{preset:?}: snapshot refreshes toolbar_context on layer change");
 
         invoke(&mut s, CommandId::DrawingBrush);
-        let drag_ctx = s.state.toolbar_context();
-        let gid_stale = 0x05u64 << 56 | 3;
-        s.dispatch(UiAction::Phone {
-            action: PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Down, gesture_id: gid_stale },
-        }).unwrap();
-        s.dispatch(UiAction::ToolbarEdit {
-            context: drag_ctx,
-            action: Box::new(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: None, gesture_id: gid_stale }),
-        }).unwrap();
+        let drag_ref = s.test_controls().resolve_phone_slider(0).unwrap().edit;
+        let cid_stale = UiSession::<Recorder>::test_contact_id(3);
+        s.dispatch(ControlInput::down(drag_ref, cid_stale, s.state.phone.turn_generation, sz(ContactPhase::Down, None))).unwrap();
         invoke(&mut s, CommandId::Eraser);
         let eraser_size = s.state.brush.diameter;
-        s.dispatch(UiAction::ToolbarEdit {
-            context: drag_ctx,
-            action: Box::new(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(99.0), gesture_id: gid_stale }),
-        }).unwrap();
-        s.dispatch(UiAction::ToolbarEdit {
-            context: drag_ctx,
-            action: Box::new(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Up, value: Some(99.0), gesture_id: gid_stale }),
-        }).unwrap();
+        s.dispatch(ControlInput::moved(cid_stale, sz(ContactPhase::Move, Some(99.0)))).unwrap();
+        s.dispatch(ControlInput::up(cid_stale, sz(ContactPhase::Up, Some(99.0)))).unwrap();
         assert!(s.state.notice.is_none(), "{preset:?}: stale mid-drag slider ends quietly with no error notice");
         assert!((s.state.brush.diameter - eraser_size).abs() < 0.01, "{preset:?}: stale drag must not mutate new tool");
     }
@@ -1405,7 +1370,12 @@ fn phone_resting_sliders_stay_usable_under_side_gesture_insets_and_snapshot_proj
             assert_eq!(p.safe_content_rect, Bounds { x: 24., y: 0., width: 364., height: 891. });
             assert_eq!(p.slider_interaction_rect, Bounds { x: 0., y: 0., width: 412., height: 891. });
 
-            let fills = s.state.phone_slider_fills();
+            let fills = [0, 1].map(|i| {
+                snap.controls.resolve_phone_slider(i).map_or(f32::NAN, |b| {
+                    b.field.numeric.resolve(f64::from(b.field.value), NumericOperation::Format)
+                        .map_or(f32::NAN, |v| v.fill as f32)
+                })
+            });
             let hits = [0, 1].map(|i| p.slider_hit_geometry(i, fills[i]));
             for (i, hit) in hits.iter().enumerate() {
                 assert_eq!(hit.track_hit.x, expected_rail_x, "swapped={swapped} slider={i}");

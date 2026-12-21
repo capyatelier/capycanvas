@@ -95,7 +95,7 @@ pub enum LayerCanvasTool {
         kind: RulerKind,
     },
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegionSource {
     #[default]
@@ -103,6 +103,21 @@ pub enum RegionSource {
     Visible,
     Editing,
     Reference,
+}
+impl std::hash::Hash for LayerCanvasTool {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match *self {
+            Self::Selection { kind } => kind.hash(state),
+            Self::SelectColor { source } | Self::EncloseFill { source } | Self::PaintUnfilled { source } => source.hash(state),
+            Self::Region { fill, source } => { fill.hash(state); source.hash(state); }
+            Self::Gradient { shape } => shape.hash(state),
+            Self::Figure { shape, paint } => { shape.hash(state); std::mem::discriminant(&paint).hash(state); }
+            Self::Ruler { kind } => kind.hash(state),
+            Self::Paint | Self::Move | Self::EditPoints | Self::Transform | Self::Crop | Self::Select
+            | Self::LassoFill | Self::Hand | Self::Zoom | Self::RotateView | Self::PickVisible | Self::PickLayer => {}
+        }
+    }
 }
 impl LayerCanvasTool {
     pub fn encloses(self)->bool {matches!(self,Self::EncloseFill {..}|Self::PaintUnfilled {..})}

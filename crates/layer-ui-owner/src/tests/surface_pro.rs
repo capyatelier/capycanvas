@@ -94,7 +94,11 @@ fn recorded_surface_pro_contacts_activate_select_and_reveal_the_stored_rail_mode
                 _ => None,
             }).collect();
             for action in actions {
-                if matches!(action, UiAction::ActivateTile { .. } | UiAction::SelectPanelTab { .. }) { activations.push(action.clone()); }
+                let effective = match &action {
+                    UiAction::Control { input } => input.inner_action().unwrap_or(&action),
+                    other => other,
+                };
+                if matches!(effective, UiAction::ActivateTile { .. } | UiAction::SelectPanelTab { .. }) { activations.push(effective.clone()); }
                 let change = session.dispatch(action).unwrap();
                 seq += 1;
                 snap = snap.publish_session(&mut session, change, seq);
@@ -242,11 +246,15 @@ fn sketch_brush_slider_preview_bookmark_end_to_end_through_input_router() {
         assert_eq!(bm_hit.shape, ctk_scene::ShapeKind::Squircle);
         assert_eq!(bm_hit.radii, ctk_scene::Radii::uniform(expected_radius));
 
+        let is_bm = |a: &UiAction| matches!(
+            match a { UiAction::Control { input } => input.inner_action().unwrap_or(a), other => other },
+            UiAction::ToggleSliderBookmark { control: layer_ui::ToolbarControl::BrushSizeSlider }
+        );
         tap(&mut router, bm_center, 2);
         present(&mut last_scene);
         let fired = pump_actions(&mut session, &mut snap, &mut seq);
         present(&mut last_scene);
-        assert!(fired.contains(&UiAction::ToggleSliderBookmark { control: layer_ui::ToolbarControl::BrushSizeSlider }), "{platform:?} bookmark action");
+        assert!(fired.iter().any(is_bm), "{platform:?} bookmark action");
         let preset_key = snap.brush.brush.preset.to_string();
         assert_eq!(snap.settings.settings.slider_bookmarks.get(&preset_key).map_or(0, |b| b.values(&layer_ui::ToolbarNumericBinding::BrushSize).len()), 1, "{platform:?} published bookmark");
         assert!(last_scene.as_ref().unwrap().display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-minus-symbolic")), "{platform:?} repainted minus icon");
@@ -255,7 +263,7 @@ fn sketch_brush_slider_preview_bookmark_end_to_end_through_input_router() {
         present(&mut last_scene);
         let fired = pump_actions(&mut session, &mut snap, &mut seq);
         present(&mut last_scene);
-        assert!(fired.contains(&UiAction::ToggleSliderBookmark { control: layer_ui::ToolbarControl::BrushSizeSlider }), "{platform:?} unbookmark action");
+        assert!(fired.iter().any(is_bm), "{platform:?} unbookmark action");
         assert_eq!(snap.settings.settings.slider_bookmarks.get(&preset_key).map_or(0, |b| b.values(&layer_ui::ToolbarNumericBinding::BrushSize).len()), 0, "{platform:?} unbookmarked");
         assert!(last_scene.as_ref().unwrap().display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-plus-symbolic")), "{platform:?} repainted plus icon");
 

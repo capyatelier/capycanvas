@@ -383,6 +383,8 @@ impl<T> DoubleClickTracker<T> {
 
     pub fn is_pending(&self) -> bool { self.pending.is_some() }
 
+    pub fn has_last(&self) -> bool { self.last.is_some() }
+
     pub fn last_target(&self) -> Option<&T> { self.last.as_ref().map(|prev| &prev.target) }
 
     pub fn press(&mut self, target: T, event: &PointerEvent) {

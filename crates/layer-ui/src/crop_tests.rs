@@ -107,10 +107,9 @@ fn near_size(size: [f32; 2], expected: [f32; 2]) {
 
 fn crop_bar_choice(s: &mut UiSession<Recorder>, group: &str, command: CommandId) {
     let bar = s.state.canvas_bar.clone().expect("the crop bar");
+    let expected = s.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command }).expect("choice offer");
     let menu = s.canvas_bar_choice_menu(bar.context, group).expect("a bar dropdown");
-    let item = menu.sections.iter().flatten().find(|i| {
-        matches!(&i.action, Some(UiAction::CanvasBarEdit { action, .. }) if **action == UiAction::Invoke { command })
-    });
+    let item = menu.sections.iter().flatten().find(|i| i.action.as_ref() == Some(&expected));
     s.dispatch(item.expect("the choice").action.clone().unwrap()).unwrap();
     s.frame(20, 20).unwrap();
 }

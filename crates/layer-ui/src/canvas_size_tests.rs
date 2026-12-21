@@ -148,7 +148,10 @@ fn crop_canvas_to_selection_uses_the_coverage_bounds_and_refuses_inverted_select
     invoke(&mut s, CommandId::RectangleSelect);
     let bar = s.state.canvas_bar.clone().unwrap();
     let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
-    let item = more.sections.concat().into_iter().find(|i| i.action == Some(UiAction::Invoke { command: crop })).expect("Crop is in More");
+    let item = more.sections.concat().into_iter().find(|i| matches!(
+        i.action.as_ref(),
+        Some(UiAction::Control { input }) if s.preview_control_action(input) == Some(&UiAction::Invoke { command: crop })
+    )).expect("Crop is in More");
     assert_eq!(item.label, "Crop Canvas to Selection");
     let before = s.engine.document().clone();
     let screen = on_screen(&s, [150., 100.]);

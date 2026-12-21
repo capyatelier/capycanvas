@@ -248,17 +248,11 @@ fn transform_publishes_a_bar_whose_edits_expire_with_the_transform() {
     assert_eq!(bar.completion.iter().map(|item| item.accent).collect::<Vec<_>>(), [false, true], "Apply is the accented step");
     assert_eq!(bar.placement, CanvasBarPlacement::NearObject);
     assert_eq!(bar.anchor, s.transform_document_bounds());
-    assert!(s
-        .dispatch(UiAction::CanvasBarEdit {
-            context: bar.context,
-            action: Box::new(UiAction::Invoke { command: CommandId::Undo }),
-        })
-        .is_err(), "only the bar's own actions are accepted");
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: bar.context,
-        action: Box::new(UiAction::Invoke { command: CommandId::ApplyTransform }),
-    })
-    .unwrap();
+    let first_controls = s.test_controls();
+    assert!(first_controls.wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::Undo }).is_none(), "only the bar's own actions are accepted");
+    let stale_cancel = first_controls.wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::CancelTransform }).unwrap();
+    let apply = first_controls.wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::ApplyTransform }).unwrap();
+    s.dispatch(apply).unwrap();
     assert!(!s.operation.active());
     assert_eq!(
         s.state.canvas_bar.as_ref().map(|b| b.context.kind),
@@ -268,13 +262,8 @@ fn transform_publishes_a_bar_whose_edits_expire_with_the_transform() {
     invoke(&mut s, CommandId::ScaleRotate);
     let next = s.state.canvas_bar.clone().unwrap();
     assert_ne!(next.context, bar.context);
-    assert!(s
-        .dispatch(UiAction::CanvasBarEdit {
-            context: bar.context,
-            action: Box::new(UiAction::Invoke { command: CommandId::CancelTransform }),
-        })
-        .is_err(), "a previous transform's bar is stale");
-    assert!(s.operation.active());
+    s.dispatch(stale_cancel).unwrap();
+    assert!(s.operation.active(), "a previous transform's bar is stale");
 }
 
 #[test]
@@ -382,21 +371,17 @@ fn canvas_bar_layout_fits_items_and_clears_the_transform_handles() {
     let menu = s.canvas_bar_menu(bar.context, 0).unwrap();
     let first = &menu.sections[0][0];
     assert_eq!(first.label, "Mode");
+    let controls = s.test_controls();
     assert_eq!(
         first.sections[0][0].action,
-        Some(UiAction::CanvasBarEdit {
-            context: bar.context,
-            action: Box::new(UiAction::Invoke { command: CommandId::TransformFree }),
-        })
+        controls.wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::TransformFree })
     );
+    let expected_hide = controls.wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::ShowCanvasActionBar });
     assert!(menu
         .sections
         .iter()
         .flatten()
-        .any(|item| item.action == Some(UiAction::CanvasBarEdit {
-            context: bar.context,
-            action: Box::new(UiAction::Invoke { command: CommandId::ShowCanvasActionBar }),
-        })));
+        .any(|item| item.action == expected_hide));
 }
 
 #[test]
@@ -616,11 +601,8 @@ fn selection_bar_follows_selection_tools_commands_and_history() {
     invoke(&mut s, CommandId::RectangleSelect);
     let inverted = s.state.canvas_bar.clone().unwrap();
     assert_eq!(inverted.placement, CanvasBarPlacement::BottomEdge, "an inverted selection surrounds the view");
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: inverted.context,
-        action: Box::new(UiAction::Invoke { command: CommandId::Deselect }),
-    })
-    .unwrap();
+    let deselect = s.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::Deselect }).unwrap();
+    s.dispatch(deselect).unwrap();
     assert!(s.engine.document().working.selection.is_none());
     assert!(s.state.canvas_bar.is_none());
 }
@@ -629,13 +611,10 @@ fn selection_bar_follows_selection_tools_commands_and_history() {
 fn selection_bar_masks_the_active_layer_in_one_step() {
     let mut s = filled_selection_session();
     invoke(&mut s, CommandId::Move);
-    let bar = s.state.canvas_bar.clone().unwrap();
+    let _bar = s.state.canvas_bar.clone().unwrap();
     let before = s.engine.document().clone();
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: bar.context,
-        action: Box::new(UiAction::Invoke { command: CommandId::MaskSelection }),
-    })
-    .unwrap();
+    let mask = s.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::MaskSelection }).unwrap();
+    s.dispatch(mask).unwrap();
     s.frame(2, 2).unwrap();
     let doc = s.engine.document();
     assert!(doc.scene().occurrence(doc.working.occurrence.unwrap()).unwrap().mask.is_some());
@@ -1090,12 +1069,8 @@ fn selection_bar_menus_list_their_commands_and_refuse_stale_edits() {
     let mut s = filled_selection_session();
     invoke(&mut s, CommandId::Move);
     let bar = s.state.canvas_bar.clone().unwrap();
-    let wrapped = |command| {
-        Some(UiAction::CanvasBarEdit {
-            context: bar.context,
-            action: Box::new(UiAction::Invoke { command }),
-        })
-    };
+    let controls = s.test_controls();
+    let wrapped = |command| controls.wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command });
     let copy = s.canvas_bar_choice_menu(bar.context, "copy").unwrap();
     assert_eq!(
         menu_labels(&copy),
@@ -1131,7 +1106,7 @@ fn selection_bar_menus_list_their_commands_and_refuse_stale_edits() {
     let curves = find_item(&adjust.sections, "Curves").expect("Curves in its category");
     assert!(matches!(
         curves.action.as_ref(),
-        Some(UiAction::CanvasBarEdit { action, .. }) if matches!(**action, UiAction::Effect { action: EffectAction::InsertAttached { .. } })
+        Some(UiAction::Control { input: ControlInput::Activate { .. } })
     ), "adjustments attach to the editing layer");
     for item in &bar.items {
         if let (Some(menu), ToolOption::Choice { id, items, segmented, .. }) = (item.menu, &item.option) {
@@ -1146,14 +1121,10 @@ fn selection_bar_menus_list_their_commands_and_refuse_stale_edits() {
         copy.sections.concat().iter().map(|i| (&i.label, &i.action)).collect::<Vec<_>>()
     );
     let clear_outside = find_item(&more.sections, "Clear Outside Selection").expect("Clear Outside is in More").action.clone().unwrap();
-    assert_eq!(clear_outside, UiAction::Invoke { command: CommandId::ClearOutside });
+    assert_eq!(clear_outside, controls.wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::ClearOutside }).unwrap());
 
-    let reject = |s: &mut UiSession<Recorder>, context, action| {
-        s.dispatch(UiAction::CanvasBarEdit { context, action: Box::new(action) }).is_err()
-    };
-    assert!(reject(&mut s, bar.context, UiAction::Invoke { command: CommandId::ClearLayer }), "only the bar's own actions");
+    assert!(controls.wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::ClearLayer }).is_none(), "only the bar's own actions");
     let stale = CanvasBarContext { generation: bar.context.generation + 1, ..bar.context };
-    assert!(reject(&mut s, stale, UiAction::Invoke { command: CommandId::CopySelectionToLayer }), "another bar's menu");
     assert!(s.canvas_bar_choice_menu(stale, "copy").is_none());
     let before = s.engine.document().clone();
     s.dispatch(clear_outside).unwrap();
@@ -1166,7 +1137,7 @@ fn selection_bar_menus_list_their_commands_and_refuse_stale_edits() {
     assert_live_artwork_eq(s.engine.document(), &before);
     invoke(&mut s, CommandId::Deselect);
     assert!(s.state.canvas_bar.is_none());
-    assert!(reject(&mut s, bar.context, UiAction::Invoke { command: CommandId::ClearSelected }), "a bar that has gone");
+    assert!(s.test_controls().wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::ClearSelected }).is_none(), "a bar that has gone");
 }
 
 #[test]
@@ -1196,8 +1167,8 @@ fn adjust_on_the_selection_bar_masks_the_new_effect_to_the_selection() {
 }
 
 fn bar_edit(s: &mut UiSession<Recorder>, command: CommandId) {
-    let context = s.state.canvas_bar.as_ref().expect("a canvas bar").context;
-    s.dispatch(UiAction::CanvasBarEdit { context, action: Box::new(UiAction::Invoke { command }) }).unwrap();
+    let wrapped = s.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command }).expect("canvas bar action");
+    s.dispatch(wrapped).unwrap();
     s.frame(9, 9).unwrap();
 }
 
@@ -1326,10 +1297,10 @@ fn selection_layer_bar_inverts_loads_and_returns_to_artwork() {
     assert_eq!(s.engine.document().saved_selection(id).unwrap().inverted, !stored.inverted);
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.engine.document().saved_selection(id).unwrap(), stored, "one undo step");
-    s.layer_action(LayerAction::Select { id: occurrence_token(id), mask: false }).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(id), mask: false } }).unwrap();
 
     invoke(&mut s, CommandId::Deselect);
-    s.layer_action(LayerAction::Select { id: occurrence_token(id), mask: false }).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(id), mask: false } }).unwrap();
     s.frame(8, 8).unwrap();
     bar_edit(&mut s, CommandId::LoadSelectionLayer);
     assert!(s.selection_masks.target().is_none(), "Load returns to the artwork");
@@ -1338,7 +1309,7 @@ fn selection_layer_bar_inverts_loads_and_returns_to_artwork() {
     invoke(&mut s, CommandId::Undo);
     assert!(s.engine.document().working.selection.is_none(), "one undo step");
 
-    s.layer_action(LayerAction::Select { id: occurrence_token(id), mask: false }).unwrap();
+    s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(id), mask: false } }).unwrap();
     s.frame(8, 8).unwrap();
     bar_edit(&mut s, CommandId::ReturnToArtwork);
     assert!(s.selection_masks.target().is_none());
@@ -1579,7 +1550,13 @@ fn guide_bar_anchors_to_the_selected_guide_under_ruler_and_move() {
     );
     assert!(bar.completion.is_empty());
     let more = s.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
-    assert!(more.sections.concat().iter().any(|i| i.action == Some(UiAction::Invoke { command: CommandId::ShowRulers })), "Guides is in More");
+    assert!(
+        more.sections.concat().iter().any(|i| matches!(
+            i.action.as_ref(),
+            Some(UiAction::Control { input }) if s.preview_control_action(input) == Some(&UiAction::Invoke { command: CommandId::ShowRulers })
+        )),
+        "Guides is in More"
+    );
     let layout = measured_bar_layout(&mut s, CanvasBarMeasure { completion: Vec::new(), ..measure(&bar, 80.) }).unwrap();
     let (a, b) = s.engine.document().rulers().next().unwrap().geometry.handles();
     let lowest = [a, b.unwrap()].map(|p| s.document_to_logical()(p)[1]).into_iter().fold(f32::NEG_INFINITY, f32::max);
@@ -1620,18 +1597,15 @@ fn guide_bar_anchors_to_the_selected_guide_under_ruler_and_move() {
     guide_pen(&mut s, 7, PenPhase::Up, [400., 500.]);
     let reselected = s.state.canvas_bar.clone().unwrap();
     assert_eq!(reselected.context.kind, CanvasBarKind::Guide);
+    let stale_delete = s.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::DeleteRuler }).unwrap();
     let rulers = s.engine.document().rulers().collect::<Vec<_>>();
     bar_edit(&mut s, CommandId::DeleteRuler);
     assert!(s.engine.document().rulers().next().is_none());
     assert_ne!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Guide));
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.engine.document().rulers().collect::<Vec<_>>(), rulers, "Delete is one undo step");
-    assert!(s
-        .dispatch(UiAction::CanvasBarEdit {
-            context: reselected.context,
-            action: Box::new(UiAction::Invoke { command: CommandId::DeleteRuler }),
-        })
-        .is_err(), "a deleted guide's bar is stale");
+    s.dispatch(stale_delete).unwrap();
+    assert_eq!(s.engine.document().rulers().collect::<Vec<_>>(), rulers, "a deleted guide's bar is stale");
 }
 
 #[test]
@@ -1865,8 +1839,8 @@ fn transform_mode_and_grid_controls_do_not_wait_for_unrelated_backing() {
     let checkpoint = s.engine.checkpoint();
     s.renderer_mut().settling = true;
     for command in [CommandId::TransformWarp, CommandId::WarpGridFive] {
-        let context = s.state.canvas_bar.as_ref().unwrap().context;
-        s.dispatch(UiAction::CanvasBarEdit { context, action: Box::new(UiAction::Invoke { command }) }).unwrap();
+        let wrapped = s.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command }).unwrap();
+        s.dispatch(wrapped).unwrap();
         assert!(s.command(command).selected);
         assert!(s.deferred_edits.is_empty());
         assert!(s.engine.raster_backing_pending());

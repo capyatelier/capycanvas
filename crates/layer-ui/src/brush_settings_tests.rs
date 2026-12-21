@@ -149,10 +149,7 @@ fn working_size_flow_and_strength_edits_do_not_count_as_brush_changes() {
     let menu_enabled = |s: &UiSession<Recorder>, target: BrushSettingsAction| {
         let action = UiAction::BrushSettings { action: target };
         s.state.brush_settings.as_ref().unwrap().menu.sections.iter().flatten()
-            .find(|item| match item.action.as_ref() {
-                Some(UiAction::ToolbarEdit { action: inner, .. }) => inner.as_ref() == &action,
-                other => other == Some(&action),
-            })
+            .find(|item| item.action.as_ref() == Some(&action))
             .map(|item| item.enabled)
     };
     let tool_set_changed = |s: &UiSession<Recorder>, id: u32| {
@@ -248,8 +245,8 @@ fn blend_mode_and_overlap_choices_edit_the_brush_from_blending() {
     let overlap = choice(&s, "overlap");
     let ToolOption::Choice { items, .. } = &overlap.option else { unreachable!() };
     assert_eq!(items.iter().map(|item| (item.label.as_ref(), item.selected)).collect::<Vec<_>>(), [("Build up", true), ("Glaze", false), ("Maximum", false), ("Gradual", false)]);
-    let context = s.state.toolbar_context();
-    s.dispatch(UiAction::ToolbarEdit { context, action: Box::new(items[1].action.clone()) }).unwrap();
+    let pick = s.test_wrap_control(ControlSurface::BrushSettings, items[1].action.clone()).unwrap();
+    s.dispatch(pick).unwrap();
     assert_eq!(s.engine.configured_brush().rendering.accumulation, layer_core::BrushAccumulation::Uniform);
     assert!(choice(&s, "overlap").changed);
     s.dispatch(UiAction::SetToolSetting { id: "blend_mode".into(), value: 1. }).unwrap();
@@ -576,7 +573,8 @@ fn the_tip_order_choice_edits_through_the_hosts_toolbar_path() {
     s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::SetTipShape { target: crate::TipTarget::Primary, shape: crate::BrushTipShape::Images } }).unwrap();
     let order = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap().order.clone().expect("several images offer an order");
     let ToolOption::Choice { items, .. } = &order.option else { panic!("the order is a choice") };
-    s.dispatch(UiAction::ToolbarEdit { context: s.state.toolbar_context(), action: Box::new(items[2].action.clone()) }).unwrap();
+    let pick = s.test_wrap_control(ControlSurface::BrushSettings, items[2].action.clone()).unwrap();
+    s.dispatch(pick).unwrap();
     let order = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap().order.clone().unwrap();
     assert!(order.changed, "a dropdown choice reaches the brush");
 }
@@ -1394,6 +1392,11 @@ fn liquify_and_wet_paint_hide_stamp_controls_and_type_switch_drops_them() {
 
     let liquify = open_brush_settings(DefaultBrushPreset::LiquifyPush);
     let view = liquify.state.brush_settings.as_ref().unwrap();
+    let shows = |view: &BrushSettingsView, id: &str| {
+        view.sections.iter().flat_map(|group| &group.rows)
+            .any(|row| row.setting.id == id || row.setting.details.dynamics.iter().any(|dynamic| dynamic.setting.id == id))
+            || view.choice_or_order(id).is_some()
+    };
     for hidden in [
         "spacing_jitter",
         "count",
@@ -1408,7 +1411,7 @@ fn liquify_and_wet_paint_hide_stamp_controls_and_type_switch_drops_them() {
         "size_jitter",
         "rotation_jitter",
     ] {
-        assert!(!view.shows(hidden), "Liquify Push must hide {hidden}");
+        assert!(!shows(view, hidden), "Liquify Push must hide {hidden}");
     }
     assert!(view.tip_well.is_none());
     assert!(view.group(BrushSettingsSection::Color).is_none());
@@ -1429,7 +1432,7 @@ fn liquify_and_wet_paint_hide_stamp_controls_and_type_switch_drops_them() {
         "size_jitter",
         "rotation_jitter",
     ] {
-        assert!(!wet_view.shows(hidden), "Wet paint must hide {hidden}");
+        assert!(!shows(wet_view, hidden), "Wet paint must hide {hidden}");
     }
     assert!(wet_view.tip_well.is_none());
 
@@ -1439,7 +1442,7 @@ fn liquify_and_wet_paint_hide_stamp_controls_and_type_switch_drops_them() {
     let bristle = open_brush_settings(DefaultBrushPreset::BristlePaintbrush);
     let bristle_view = bristle.state.brush_settings.as_ref().unwrap();
     for hidden in ["hardness", "spacing", "roundness", "angle_follow", "size_jitter", "rotation_jitter", "count"] {
-        assert!(!bristle_view.shows(hidden), "Bristle must hide {hidden}");
+        assert!(!shows(bristle_view, hidden), "Bristle must hide {hidden}");
     }
 
     let mut spray = open_brush_settings(DefaultBrushPreset::Spray);
@@ -1452,7 +1455,7 @@ fn liquify_and_wet_paint_hide_stamp_controls_and_type_switch_drops_them() {
     assert_eq!(rebased.shape.count_jitter, 0.0);
     assert_eq!(rebased.shape.rotation_jitter, 0.0);
     let spray_view = spray.state.brush_settings.as_ref().unwrap();
-    assert!(!spray_view.shows("count") && !spray_view.shows("scatter_along") && !spray_view.shows("scatter_across"));
+    assert!(!shows(spray_view, "count") && !shows(spray_view, "scatter_along") && !shows(spray_view, "scatter_across"));
     let notice = spray.state.notice.as_ref().expect("Spray to Wet paint raises dropped-settings notice");
     for label in ["Count", "Scatter along", "Scatter across", "Spacing variation", "Count variation", "Rotation variation"] {
         assert!(notice.text.contains(label), "notice should name {label}: {}", notice.text);
@@ -2601,11 +2604,10 @@ fn watercolor_brush_shape_is_reachable_through_toolbar_options_on_every_platform
         assert_eq!(opt_items.iter().map(|i| (i.label.as_ref(), i.selected)).collect::<Vec<_>>(), expected, "{platform:?}");
 
         let rigger_action = opt_items.iter().find(|i| i.label.as_ref() == "Rigger").unwrap().action.clone();
-        s.dispatch(UiAction::ToolbarEdit {
-            context: s.state.toolbar_context(),
-            action: Box::new(rigger_action),
-        })
-        .unwrap_or_else(|err| panic!("{platform:?}: ToolbarEdit rejected watercolor_tip: {err}"));
+        let wrapped = s.test_wrap_control(ControlSurface::ToolPanel, rigger_action)
+            .unwrap_or_else(|| panic!("{platform:?}: watercolor_tip not offered"));
+        s.dispatch(wrapped)
+            .unwrap_or_else(|err| panic!("{platform:?}: control rejected watercolor_tip: {err}"));
         assert_eq!(s.engine.configured_brush().shape.watercolor_tip, WatercolorTip::Rigger, "{platform:?}");
         let (_, _, updated_items) = find_shape(&s.state.tool_options()).unwrap();
         assert!(updated_items.iter().any(|i| i.label.as_ref() == "Rigger" && i.selected), "{platform:?}");
@@ -2738,17 +2740,18 @@ fn stale_header_and_row_menu_actions_cannot_mutate_the_next_brush() {
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.45 }).unwrap();
     let view_a = s.state.brush_settings.clone().unwrap();
+    let controls_a = s.test_controls();
     let stale_header_actions: Vec<_> = view_a.menu.sections.iter().flatten()
         .filter(|item| item.enabled)
-        .filter_map(|item| item.action.clone())
+        .filter_map(|item| item.action.as_ref().and_then(|a| controls_a.wrap_action(ControlSurface::BrushSettings, a.clone())))
         .collect();
     let stale_row_actions: Vec<_> = view_a.row("spacing").unwrap().menu.iter()
-        .filter_map(|item| match item { crate::BrushRowMenuItem::Action { action, .. } => Some(action.clone()), _ => None })
+        .filter_map(|item| match item { crate::BrushRowMenuItem::Action { action, .. } => controls_a.wrap_action(ControlSurface::BrushSettings, action.clone()), _ => None })
         .collect();
-    let stale_slider = UiAction::ToolbarEdit {
-        context: s.state.toolbar_context(),
-        action: Box::new(UiAction::SetToolSetting { id: "spacing".into(), value: 0.9 }),
-    };
+    let stale_slider = controls_a.wrap_action(
+        ControlSurface::BrushSettings,
+        UiAction::SetToolSetting { id: "spacing".into(), value: 0.9 },
+    ).unwrap();
 
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
@@ -2758,7 +2761,7 @@ fn stale_header_and_row_menu_actions_cannot_mutate_the_next_brush() {
     assert_ne!(brush_a, brush_b);
 
     for stale in stale_header_actions.into_iter().chain(stale_row_actions).chain([stale_slider]) {
-        assert!(s.dispatch(stale).is_err());
+        s.dispatch(stale).unwrap();
     }
     assert_eq!(s.state.brush.preset, brush_b);
     assert!(s.tools.brushes.contains_key(&brush_b));
@@ -3034,7 +3037,8 @@ fn resetting_taper_from_brush_settings_restores_the_brush_default() {
             other => panic!("expected reset action, got {other:?}"),
         }
     };
-    assert!(matches!(&reset, UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ResetToolSetting { ref id } if id == "taper")), "{reset:?}");
+    assert!(matches!(&reset, UiAction::ResetToolSetting { id } if id == "taper"), "{reset:?}");
+    let reset = s.test_wrap_control(ControlSurface::BrushSettings, reset).unwrap();
     s.dispatch(reset).unwrap();
     assert_eq!(s.engine.configured_brush().taper.mode, layer_core::TaperMode::Auto);
     assert!(!s.state.brush_settings.as_ref().unwrap().choice_or_order("taper").unwrap().changed);

@@ -53,8 +53,7 @@ fn header_popup(snap: &UiSnapshot, geom: Option<&HeaderGeometry>, part: &HeaderP
     Some(MenuSource::Published(key))
 }
 
-fn control_enabled(s: &HostState, p: &HeaderPart) -> bool {
-    let Some(snap) = s.snapshot.as_deref() else { return false; };
+fn control_enabled(snap: &UiSnapshot, p: &HeaderPart) -> bool {
     match p {
         HeaderPart::WorkspaceSwitch { .. } | HeaderPart::WorkspaceCompact | HeaderPart::WorkspaceOptions => snap.layout.workspace_ready,
         HeaderPart::Item { id, item } => {
@@ -74,17 +73,16 @@ fn editor_action(snap: &UiSnapshot, p: &HeaderPart) -> Option<HeaderAction> {
     })
 }
 fn control_intent(ctx: &CapyEventCtx<'_>, p: &HeaderPart, hit: LocalHit, anchor: Rect) -> Option<AppIntent> {
-    let s = ctx.state();
     use HeaderPart as P;
-    let snap = s.snapshot.as_deref()?;
+    let snap = ctx.snapshot()?;
     if snap.customization.header_editing && matches!(p, P::Item { .. } | P::EditorChip(_)) { return None; }
     if let Some(action) = editor_action(snap, p) { return Some(AppIntent::from(action.action())); }
-    if !control_enabled(s, p) { return None; }
+    if !control_enabled(snap, p) { return None; }
     let opener = (hit.mount, Some(part_node(p)));
     if let P::Item { id, item: HeaderItem::Tool { .. } } = p && snap.header_items.iter().any(|item| item.id == *id && item.menu) {
         return crate::popup::tool_menu(snap, DrawerAnchor::Header { id: *id }, anchor, opener);
     }
-    if let Some(menu) = header_popup(snap, ctx.layout().header_geometry.as_deref(), p) {
+    if let Some(menu) = header_popup(snap, ctx.hit_layout().header_geometry.as_deref(), p) {
         return Some(menu.open(anchor, Some(opener)));
     }
     Some(match p {
@@ -93,7 +91,14 @@ fn control_intent(ctx: &CapyEventCtx<'_>, p: &HeaderPart, hit: LocalHit, anchor:
         P::WorkspaceSwitch { id } => AppIntent::from(UiAction::WorkspaceManager {
             command: WorkspaceCommand::Switch { id: id.clone() },
         }),
-        P::Item { id, item } => AppIntent::from(item.activation(*id)?),
+        P::Item { id, item } => {
+            let raw = item.activation(*id)?;
+            AppIntent::from(if matches!(raw, UiAction::ActivateHeaderItem { .. }) {
+                let source = ctx.snapshot()?.controls.find_action(layer_ui::ControlSurface::WorkspaceTiles, &raw)?;
+                if !ctx.ref_is_live(source) { return None; }
+                layer_ui::ControlInput::activate(source, raw)
+            } else { raw })
+        }
         P::ZenButton => AppIntent::from(UiAction::Invoke { command: CommandId::ZenMode }),
         _ => return None,
     })
@@ -161,6 +166,7 @@ impl HeaderComponent {
         let now_ns = drag.map_or(0, |_| inputs.read(|ctx| ctx.frame().now_ns));
         let tabs = inputs.read_ref(|ctx| ctx.frame().snapshot.map(|s| &s.document.tabs)).unwrap_or_default();
         let tools = inputs.read(|ctx| ctx.frame().snapshot.map(|s| s.header_items.clone()).unwrap_or_default());
+        let header_offers = inputs.read_ref(|ctx| ctx.frame().snapshot.and_then(|s| s.controls.surface(layer_ui::ControlSurface::WorkspaceTiles)));
         let color_pair = if tools.iter().any(|v| v.resolved_control == Some(layer_ui::ToolbarControl::Color)) {
             inputs.read(|ctx| {
                 let frame = ctx.frame();
@@ -174,7 +180,7 @@ impl HeaderComponent {
             model: header_model(layout, settings, &tabs,
                 inputs.read(|ctx| ctx.frame().snapshot.is_some_and(|s| s.customization.header_editing)),
                 inputs.read(|ctx| ctx.frame().snapshot.is_some_and(|s| s.workspace_switcher_options.is_some()))),
-            geometry, tools: &tools, color_pair, active_workspace: layout.workspace_id.as_deref(), workspace_ready: layout.workspace_ready,
+            geometry, tools: &tools, header_offers: header_offers.as_ref(), color_pair, active_workspace: layout.workspace_id.as_deref(), workspace_ready: layout.workspace_ready,
             workspace_fallback: if layout.workspace.layout.panel_group(layer_ui::Panel::Histogram).is_some() { layer_ui::MessageId::WORKSPACE_BUILTIN_PHOTOGRAPHER }
                 else if layout.workspace.layout.panel_group(layer_ui::Panel::Navigator).is_some() { layer_ui::MessageId::WORKSPACE_BUILTIN_ILLUSTRATOR }
                 else { layer_ui::MessageId::WORKSPACE_BUILTIN_PAINTER },
@@ -200,19 +206,26 @@ impl HeaderComponent {
         if let (Some(p), Some(hit)) = (part.as_ref(), hit)
             && !matches!(p, P::WindowControl(_) | P::DragRegion { .. })
         {
-            if down && !control_enabled(ctx.state(), p) { return Update::consumed(); }
-            let rect = if hit_rect.is_empty() { ctx.layout().find_header_rect(|part| part == p).unwrap_or(hit_rect) } else { hit_rect };
+            if down && !ctx.snapshot().is_some_and(|snap| control_enabled(snap, p)) { return Update::consumed(); }
+            let rect = if hit_rect.is_empty() { ctx.hit_layout().find_header_rect(|part| part == p).unwrap_or(hit_rect) } else { hit_rect };
             if matches!(p, P::MenuButton(_) | P::Overflow { .. } | P::WorkspaceCompact | P::WorkspaceOptions) {
                 return if down { control_intent(ctx, p, hit, rect).map_or_else(Update::consumed, Update::intent) } else { Update::consumed() };
             }
             return button_pointer_update(event, || {
-                let snap = ctx.state().snapshot.clone().filter(|snap| !snap.customization.header_editing);
-                let declared = match p {
-                    P::Item { id, .. } => snap.as_deref().and_then(|snap| snap.header_items.iter().find(|item| item.id == *id)?.double_click.as_ref())
-                        .map(|action| (DrawerAnchor::Header { id: *id }, action)),
-                    _ => None,
+                let snap = ctx.snapshot_arc().filter(|snap| !snap.customization.header_editing);
+                let (declared, fallback) = match p {
+                    P::Item { id, .. } => {
+                        let raw = UiAction::ActivateHeaderItem { id: *id };
+                        let fb = snap.as_deref()
+                            .and_then(|s| s.controls.find_action(layer_ui::ControlSurface::WorkspaceTiles, &raw))
+                            .map(|source| layer_ui::ControlInput::Activate { source, action: Box::new(raw) });
+                        let dc = snap.as_deref().and_then(|snap| snap.header_items.iter().find(|item| item.id == *id)?.double_click.as_ref())
+                            .map(|action| (DrawerAnchor::Header { id: *id }, action));
+                        (dc, fb)
+                    }
+                    _ => (None, None),
                 };
-                ctx.tool_click(declared, event).unwrap_or_else(|| control_intent(ctx, p, hit, rect).map_or_else(Update::consumed, Update::intent))
+                ctx.tool_click(layer_ui::ControlSurface::WorkspaceTiles, declared, fallback, event).unwrap_or_else(|| control_intent(ctx, p, hit, rect).map_or_else(Update::consumed, Update::intent))
             });
         }
         let is_drag = down && matches!(&part, Some(P::DragRegion { .. }));
@@ -334,7 +347,7 @@ pub(crate) fn window_title(snap: Option<&UiSnapshot>, loc: &Localizer) -> String
 }
 pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
     if req.action != Action::Click { return None; }
-    let (s, node) = (ctx.state(), req.target_node);
+    let node = req.target_node;
     if let Some((rect, hit, part)) = ctx.hits().iter().find_map(|(r, h)| {
         let p = ctx.parts().header(*h)?;
         (part_node(&p) == node).then_some((*r, *h, p))
@@ -344,7 +357,7 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
             _ => control_intent(ctx, &part, hit, rect).map_or_else(Update::ignored, Update::intent),
         });
     }
-    let snap = s.snapshot.as_deref()?;
+    let snap = ctx.snapshot()?;
     let [tab] = snap.document.tabs.as_slice() else { return None };
     (crate::a11y::drawing_tab_node_id(&tab.id) == node)
         .then(|| Update::intent(AppIntent::Session(SessionCommand::SelectDrawingTab(tab.id.clone()))))
@@ -1326,8 +1339,12 @@ mod tests {
         assert!(clicked.popup_changed);
         let popup = host.active_menu_popup().expect("overflow popup");
         assert!(matches!(&popup.kind, ctk::PopupKind::Menu { menu: AppPopupKey::HeaderOverflow { zone: actual }, .. } if *actual == zone));
-        let hidden = popup.items.iter().find(|item| item.enabled && matches!(&item.action, Some(UiAction::ActivateHeaderItem { id })
-            if snap.layout.workspace.layout.header.entry(*id).is_ok_and(|e| matches!(e.item, HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::FitCanvas } })))).expect("enabled hidden fit command");
+        let hidden = popup.items.iter().find(|item| item.enabled && matches!(
+            &item.action,
+            Some(UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } })
+                if matches!(action.as_ref(), UiAction::ActivateHeaderItem { id }
+                    if snap.layout.workspace.layout.header.entry(*id).is_ok_and(|e| matches!(e.item, HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::FitCanvas } })))
+        )).expect("enabled hidden fit command");
         let rect = hidden.rect;
         let selected = host.popup_pointer_click(host.menu_row_center(rect));
         let action = selected.into_ui_actions().next().expect("hidden header activation");

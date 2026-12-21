@@ -203,6 +203,8 @@ pub mod session_destination;
 mod workspace_session;
 pub use application_menu::{ApplicationLink, ApplicationMenu, MenuPageId, ZoomMenu, NAVIGATOR_COMMANDS};
 pub use workspace_session::{PreparedWorkspace, WorkspaceAccess};
+#[path = "control_offers.rs"]
+pub mod control_offers;
 #[path = "effects.rs"]
 pub(crate) mod effects;
 #[path = "filter_trial.rs"]
@@ -389,6 +391,7 @@ pub struct UiSession<R: CanvasRenderer> {
     drawer_pickers: std::collections::BTreeMap<DrawerPicker, tool_slots::DrawerPickerState>,
     pub(crate) brush_history: crate::brush_library::BrushWindowHistory,
     pub(crate) brush_op_queue: crate::session_gate::BrushOpQueue,
+    pub(crate) controls: control_offers::ControlOfferStore,
     edit_last_stroke: session_edit_last_stroke::EditLastStrokeSession,
     pending_brush_export: Option<crate::brush_pack::BrushExportTarget>,
     brush_pad: Option<crate::toolbar_preview::PadGeometry>,
@@ -713,6 +716,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             drawer_pickers: Default::default(),
             brush_history: Default::default(),
             brush_op_queue,
+            controls: Default::default(),
             edit_last_stroke: Default::default(),
             pending_brush_export: None,
             brush_pad: None,
@@ -871,6 +875,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         session.refresh_shortcuts(true);
         session.update_toolbar_context();
         let _ = session.update_settings_bar();
+        session.sync_phone_bound_sliders();
         session.engine.set_canvas_transition(layer_render::CanvasFade::WAITING);
         session.engine.flush_canvas_transition();
         Ok(session)
@@ -2999,41 +3004,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Ok(change)
     }
-    fn cancel_phone_slider(&mut self, gesture_id: Option<u64>) -> Result<(), String> {
-        let active_matches = self.edit_last_stroke.active_gesture.as_ref().is_some_and(|g| {
-            match gesture_id {
-                None => true,
-                Some(0) => g.legacy_zero,
-                Some(id) => !g.legacy_zero && g.gesture_id == id,
-            }
-        });
-        if self.edit_last_stroke.enabled && self.brush_editable() && active_matches {
-            self.cancel_active_live_slider();
-            self.state.phone.slider = None;
-            self.edit_last_stroke.phone_slider_gesture = 0;
-            self.refresh_brush_settings();
-            return Ok(());
-        }
-        let slider_matches = match gesture_id {
-            None => true,
-            Some(0) => self.edit_last_stroke.phone_slider_gesture == 0,
-            Some(id) => self.edit_last_stroke.phone_slider_gesture == id,
-        };
-        if !slider_matches {
-            return Ok(());
-        }
-        let old_gesture = std::mem::replace(&mut self.edit_last_stroke.phone_slider_gesture, 0);
-        if old_gesture != 0 {
-            self.edit_last_stroke.retire_gesture(old_gesture);
-        }
-        if let Some((control, value, context)) = self.state.phone.slider.take()
-            && context == self.state.toolbar_context()
-        {
-            let restored = self.dispatch(control.slider().ok_or("Not a slider")?.action(value))?;
-            self.defer_publication(restored);
-        }
-        Ok(())
-    }
     pub(crate) fn close_phone_sheet_for_tool_change(&mut self) -> u32 {
         let is_tool_sheet = self.state.customization.drawer.as_ref().is_some_and(|drawer| {
             matches!(drawer.anchor, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) })
@@ -3068,6 +3038,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.brush_settings = None;
             self.cancel_active_live_slider();
             self.cancel_active_live_curve();
+            extra |= self.invalidate_controls(control_offers::SurfaceMask::BRUSH_SETTINGS);
             extra |= regions::BRUSH | regions::COMMANDS;
         }
         if !keep_search && self.state.command_search.take().is_some() {
@@ -3608,6 +3579,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn dispatch_user_action(&mut self,action:UiAction)->Result<UiChange,String> {
+        if !matches!(action, UiAction::Control { .. }) && !action.admitted_without_control_offer() {
+            debug_assert!(false, "scene-drawn or contact action must enter via ControlInput: {action:?}");
+            return Err("scene-drawn or contact action requires ControlInput".into());
+        }
         let host_report=action.is_host_report();
         let timeout=matches!(action,UiAction::Notice {accept:false,..});
         match self.dispatch(action) {
@@ -3663,7 +3638,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             if matches!(action, UiAction::Invoke { command: CommandId::ZenMode }) && !self.gallery_shown {
                 self.state.phone.hidden = !self.state.phone.hidden;
-                let extra = self.close_phone_sheets_except(None);
+                let extra = self.close_phone_sheets_except(None)
+                    | self.invalidate_controls(control_offers::SurfaceMask::PHONE_GRID | control_offers::SurfaceMask::PHONE_RAILS);
+                self.sync_phone_bound_sliders();
                 self.refresh_chrome();
                 self.refresh_commands();
                 return Ok(self.changed(regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | extra, false));
@@ -3698,6 +3675,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let UiAction::CurveEditor { target: CurveEditorTarget::Effect { layer, key }, action } = action {
             return Ok(self.dispatch(UiAction::Effect { action: action.effect(layer, &key) })?);
+        }
+        if let UiAction::Control { input } = action {
+            return self.dispatch_control(input);
         }
         if !action.is_host_report() {
             self.engine.complete_liquify_momentum();
@@ -3745,64 +3725,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.cancel_filter_handle_drag() {
             regions |= regions::SETTINGS_BAR;
         }
+        regions |= self.cancel_all_control_edits();
         regions
-    }
-    pub(super) fn retire_stale_tool_setting_cancel(&mut self, action: &UiAction) -> Option<UiChange> {
-        let regions = match action {
-            UiAction::Effect { action: EffectAction::Gesture { phase: ContactPhase::Cancel, action } }
-                if matches!(action.as_ref(), EffectAction::Gradient { target: GradientDestination::Tool { .. }, .. }) =>
-            {
-                if self.cancel_tool_gradient_contact() {
-                    regions::DOCUMENT | regions::BRUSH | regions::SETTINGS_BAR
-                } else {
-                    0
-                }
-            }
-            UiAction::Effect {
-                action: EffectAction::Gesture { phase: ContactPhase::Cancel, .. }
-                    | EffectAction::CurveContact { phase: ContactPhase::Cancel, .. },
-            } => {
-                if self.effect_gesture.as_ref().is_some_and(effects::EffectGesture::is_trial)
-                    && self.cancel_effect_gesture().unwrap_or(false)
-                {
-                    regions::SETTINGS_BAR
-                } else {
-                    0
-                }
-            }
-            UiAction::ToolSettingContact {
-                id,
-                phase: phase @ (ContactPhase::Move | ContactPhase::Up | ContactPhase::Cancel),
-                gesture_id,
-                ..
-            } if *phase == ContactPhase::Cancel || *gesture_id != 0 => {
-                let mut regions = 0;
-                if *gesture_id != 0 {
-                    if self.edit_last_stroke.active_gesture.as_ref().is_some_and(|g| !g.legacy_zero && g.gesture_id == *gesture_id) {
-                        if self.cancel_active_live_slider() {
-                            regions |= regions::BRUSH;
-                        }
-                    } else if self.edit_last_stroke.active_tool_slider.as_ref().is_some_and(|c| !c.legacy_zero && c.gesture_id == *gesture_id) {
-                        if self.cancel_active_tool_slider() {
-                            regions |= regions::BRUSH | regions::DOCUMENT;
-                        }
-                    } else {
-                        self.edit_last_stroke.retire_gesture(*gesture_id);
-                        self.engine.cancel_live_edit_preview(Some(*gesture_id));
-                    }
-                    if self.edit_last_stroke.phone_slider_gesture == *gesture_id {
-                        self.edit_last_stroke.phone_slider_gesture = 0;
-                        self.state.phone.slider = None;
-                    }
-                }
-                if id == "size" && self.cancel_vector_width_scrub_for(*gesture_id) {
-                    regions |= regions::BRUSH | regions::DOCUMENT;
-                }
-                regions
-            }
-            _ => return None,
-        };
-        Some(if regions != 0 { self.changed(regions, true) } else { UiChange::default() })
     }
     fn dispatch_admitted_action(&mut self, action: UiAction, transforming: bool, cropping: bool, revision: u64) -> GateResult<UiChange> {
         if let UiAction::ScopedColorContact { scope, phase, action } = action {
@@ -3814,33 +3738,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let UiAction::CommandSearch { action } = action {
             return Ok(self.command_search_action(action)?);
         }
-        if let UiAction::ToolbarEdit { context, action } = action {
-            if context != self.state.toolbar_context()
-                || !(self.state.toolbar_edit_allowed(&action)
-                    || self.toolbar_binding_allowed(&action)
-                    || self.phone_toolbar_edit_allowed(&action))
-            {
-                if let Some(change) = self.retire_stale_tool_setting_cancel(&action) {
-                    return Ok(change);
-                }
-                return Err("This toolbar control belongs to a previous tool or edit target".into());
-            }
-            self.replace_gated_action((*action).clone());
-            return Ok(self.dispatch(*action)?);
-        }
         if let UiAction::MeasureCanvasBar { measure } = action {
             return Ok(self.measure_canvas_bar(measure)?);
         }
         if let UiAction::RevealCanvasBar { context, hold } = action {
             return Ok(self.reveal_canvas_bar(context, hold)?);
-        }
-        if let UiAction::CanvasBarEdit { context, action } = action {
-            self.replace_gated_action((*action).clone());
-            return Ok(self.canvas_bar_edit(context, *action)?);
-        }
-        if let UiAction::OpenCanvasBarEditor { context, group } = action {
-            self.validate_canvas_bar_editor(context, group)?;
-            return Ok(UiChange::default());
         }
         if let UiAction::ColorEdit { context, action } = action {
             let current = if matches!(&action, ColorAction::PickWheel { .. }) { self.color_wheel_context() } else { self.color_edit_context() };
@@ -4069,44 +3971,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.refresh_chrome();
                         return Ok(self.changed(HOST | LAYOUT | CUSTOMIZATION, false));
                     }
-                    PhoneAction::Slider { control, phase, gesture_id } => {
-                        let binding = control.slider().ok_or("Not a slider")?;
-                        if binding == ToolbarNumericBinding::BrushSize
-                            && let Some((regions, wake)) = self.edit_selected_vector_width(None, Some(phase), gesture_id)?
-                        {
-                            match phase {
-                                ContactPhase::Down => {
-                                    self.state.phone.slider = binding.field(&self.state)
-                                        .map(|field| (control, field.value, self.state.toolbar_context()));
-                                    self.edit_last_stroke.phone_slider_gesture = gesture_id;
-                                }
-                                ContactPhase::Cancel | ContactPhase::Up => {
-                                    if gesture_id == 0 || self.edit_last_stroke.phone_slider_gesture == gesture_id {
-                                        self.state.phone.slider = None;
-                                        self.edit_last_stroke.phone_slider_gesture = 0;
-                                    }
-                                }
-                                ContactPhase::Move => (),
-                            }
-                            return Ok(self.changed(regions, wake));
-                        }
-                        match phase {
-                            ContactPhase::Down => {
-                                self.state.phone.slider = binding.field(&self.state)
-                                    .map(|field| (control, field.value, self.state.toolbar_context()));
-                                self.edit_last_stroke.phone_slider_gesture = gesture_id;
-                            }
-                            ContactPhase::Cancel => self.cancel_phone_slider(Some(gesture_id))?,
-                            ContactPhase::Up => {
-                                if gesture_id == 0 || self.edit_last_stroke.phone_slider_gesture == gesture_id {
-                                    self.state.phone.slider = None;
-                                    self.edit_last_stroke.phone_slider_gesture = 0;
-                                }
-                            }
-                            ContactPhase::Move => (),
-                        }
-                        return Ok(self.changed(BRUSH, false));
-                    }
                     PhoneAction::Panel { panel } => {
                         self.state.workspace.layout.panel(panel)?;
                         cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
@@ -4138,7 +4002,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         match kind {
                             PhoneTileKind::Capy => {
                                 self.state.phone.hidden = !self.state.phone.hidden;
-                                cancelled |= self.close_phone_sheets_except(None);
+                                cancelled |= self.close_phone_sheets_except(None)
+                                    | self.invalidate_controls(control_offers::SurfaceMask::PHONE_GRID | control_offers::SurfaceMask::PHONE_RAILS);
+                                self.sync_phone_bound_sliders();
                             }
                             PhoneTileKind::Menu => {
                                 self.state.phone.menu = !self.state.phone.menu;
@@ -4223,7 +4089,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                             from_index,
                             target_index,
                         });
-                        return Ok(self.changed(LAYOUT | HOST, false));
+                        let invalid = self.invalidate_controls(
+                            control_offers::SurfaceMask::PHONE_GRID | control_offers::SurfaceMask::PHONE_RAILS,
+                        );
+                        return Ok(self.changed(LAYOUT | HOST | invalid, false));
                     }
                     PhoneAction::ClearPendingWorkspaceSwitch => {
                         return Ok(self.refuse_phone_workspace_switch());
@@ -4231,10 +4100,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     PhoneAction::RemoveTool { tile } => {
                         let preset = self.state.phone.preset;
                         self.try_mutate_session(|m| m.workspace.layout.remove_phone_tool(preset, tile))?;
+                        self.controls.bump_adoption_serial();
+                        cancelled |= self.invalidate_controls(control_offers::SurfaceMask::PHONE_GRID | control_offers::SurfaceMask::PHONE_RAILS);
                     }
                     PhoneAction::MoveTool { tile, before } => {
                         let preset = self.state.phone.preset;
                         self.try_mutate_session(|m| m.workspace.layout.move_phone_tool(preset, tile, before))?;
+                        self.controls.bump_adoption_serial();
+                        cancelled |= self.invalidate_controls(control_offers::SurfaceMask::PHONE_GRID | control_offers::SurfaceMask::PHONE_RAILS);
                     }
                     PhoneAction::InsertTools { before } => {
                         let preset = self.state.phone.preset;
@@ -4248,7 +4121,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     PhoneAction::Capy => {
                         self.state.phone.hidden = !self.state.phone.hidden;
-                        cancelled |= self.close_phone_sheets_except(None);
+                        cancelled |= self.close_phone_sheets_except(None)
+                            | self.invalidate_controls(control_offers::SurfaceMask::PHONE_GRID | control_offers::SurfaceMask::PHONE_RAILS);
+                        self.sync_phone_bound_sliders();
                     }
                     PhoneAction::Menu => {
                         self.state.phone.menu = !self.state.phone.menu;
@@ -4257,7 +4132,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     PhoneAction::SwapSides => {
                         self.state.settings.phone_swap_sides = !self.state.settings.phone_swap_sides;
                         self.state.phone.swapped = self.state.settings.phone_swap_sides;
-                        cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Menu));
+                        cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Menu))
+                            | self.invalidate_controls(control_offers::SurfaceMask::PHONE_GRID | control_offers::SurfaceMask::PHONE_RAILS);
                         save_settings = true;
                     }
                     PhoneAction::Metrics {
@@ -4410,7 +4286,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::Histogram { action } => { self.histogram_action(action)?; (HISTOGRAM, true) }
             UiAction::CommandSearch { .. } | UiAction::PenInput{..} => unreachable!("handled above"),
-            UiAction::MeasureCanvasBar { .. } | UiAction::RevealCanvasBar { .. } | UiAction::ToolbarEdit { .. } | UiAction::CanvasBarEdit { .. } | UiAction::OpenCanvasBarEditor { .. } | UiAction::ColorEdit { .. } | UiAction::ScopedColorContact { .. } | UiAction::Notice { .. } => {
+            UiAction::MeasureCanvasBar { .. } | UiAction::RevealCanvasBar { .. } | UiAction::Control { .. } | UiAction::ColorEdit { .. } | UiAction::ScopedColorContact { .. } | UiAction::Notice { .. } => {
                 unreachable!("validated before dispatch")
             }
             UiAction::ToggleSliderBookmark { control } => {
@@ -4899,6 +4775,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .is_some_and(|drawer| drawer.layer_properties == Some(true))) {
                     return Ok(UiChange::default());
                 }
+                let invalidates_controls = {
+                    use CustomizationAction as C;
+                    match &action {
+                        C::Header { .. } | C::SetPanelVisible { .. } | C::AddPanel { .. } | C::RestoreBuiltinToolbar { .. }
+                        | C::DuplicateToolbar { .. } | C::DeleteToolbar { .. } | C::ConfirmToolbar | C::RemoveTool { .. }
+                        | C::ConfirmTools | C::ShowAllControls { .. } | C::SetControlVisible { .. }
+                        | C::SetBarSettings { .. } | C::ResetBarSettings { .. } => true,
+                        C::ToggleLayerDrawerProperties | C::SetSettingsBarPosition { .. } | C::ToggleHeaderDrawer { .. }
+                        | C::SetToolOptionsStyle { .. } | C::SetSliderStyle { .. } | C::SetTileStyle { .. } | C::SetShowInZen { .. }
+                        | C::RenameToolbar { .. } | C::ManageToolbars | C::SelectManagedToolbar { .. } | C::CloseToolbarManager
+                        | C::ToolbarName { .. } | C::CancelToolbar | C::SetTabStyle { .. } | C::SetTabHidden { .. }
+                        | C::ToggleToolDrawer { .. } | C::SetColumnCollapsed { .. } | C::ToggleColumnDrawer { .. }
+                        | C::SetColumnDrawers { .. } | C::SetColumnAutoHide { .. } | C::ApplyColumnStack { .. }
+                        | C::CloseColumn { .. } | C::CloseExpanded | C::OpenControl { .. } | C::CloseControl
+                        | C::NewToolbar { .. } | C::InsertTools { .. } | C::PickerName { .. } | C::PickerSearch { .. }
+                        | C::PickerSelect { .. } | C::CancelTools => false,
+                    }
+                };
                 let is_bar_settings = matches!(
                     &action,
                     CustomizationAction::SetBarSettings { .. }
@@ -4947,6 +4841,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 })?;
                 if is_bar_settings && changed == 0 {
                     return Ok(UiChange::default());
+                }
+                let mut changed = changed;
+                if invalidates_controls && changed & LAYOUT != 0 {
+                    changed |= self.invalidate_workspace_controls(false);
                 }
                 (changed, false)
             }
@@ -5005,7 +4903,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.workspace_drag = None;
                 self.workspace_tab_drag = None;
                 self.state.customization = CustomizationState::default();
-                (LAYOUT | CUSTOMIZATION | BUBBLES | bubbles.regions, bubbles.canvas_wake)
+                let invalid = self.invalidate_workspace_controls(true);
+                (LAYOUT | CUSTOMIZATION | BUBBLES | bubbles.regions | invalid, bubbles.canvas_wake)
             }
             UiAction::FileDrop { id, intent } => {
                 if let Some(reason) = self.command_disabled_reason(intent.command()) { return Err(reason.into()); }
@@ -5329,32 +5228,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(self.dispatch(UiAction::SetToolSetting { id: setting.id.into(), value })?);
             }
             UiAction::ToolSettingContact { id, phase, value, gesture_id } => {
-                if id == "drying_time" {
-                    if !self.tool_setting_offered(&id) {
-                        return Err("This setting is not used by the selected tool".into());
-                    }
-                    let changed_drying = match value {
-                        Some(value) => self.set_watercolor_drying(value)?,
-                        None => false,
-                    };
-                    if phase == ContactPhase::Up {
-                        save_settings = true;
-                    }
-                    (if changed_drying || save_settings { BRUSH | SETTINGS } else { 0 }, false)
-                } else if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(value, Some(phase), gesture_id)? {
-                    return Ok(self.changed(regions, wake));
-                } else if id != "liquify_amount" {
-                    return self.handle_live_tool_setting_contact(id, phase, value, gesture_id);
-                } else {
-                    if phase != ContactPhase::Down && !self.liquify_preview_active() { return Ok(UiChange::default()); }
-                    if phase == ContactPhase::Down { self.liquify_contact(phase)?; }
-                    if let Some(value) = value.filter(|_| matches!(phase, ContactPhase::Move | ContactPhase::Up)) {
-                        self.adjust_liquify(value)?;
-                    }
-                    if phase != ContactPhase::Down { self.liquify_contact(phase)?; }
-                    return Ok(self.changed(BRUSH | if phase == ContactPhase::Move { 0 } else { COMMANDS }
-                        | if phase == ContactPhase::Up { DOCUMENT } else { 0 }, true));
-                }
+                return self.dispatch_tool_setting_contact(id, phase, value, gesture_id);
             }
             UiAction::SetToolSetting { id, value } => {
                 let (regions, wake, save) = self.apply_tool_setting(id, value, true)?;
@@ -5424,7 +5298,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.try_mutate_session(|m| {
                     m.workspace.layout.move_item(viewport, DockItem::Tile { panel, tile }, target)
                 })?;
-                (LAYOUT, false)
+                self.controls.bump_adoption_serial();
+                let invalid = self.invalidate_controls(control_offers::SurfaceMask::TOOLBAR | control_offers::SurfaceMask::WORKSPACE_TILES);
+                (LAYOUT | invalid, false)
             }
             UiAction::DragDivider {
                 id,
@@ -6312,8 +6188,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn cancel_phone_presentation(&mut self) -> Result<u32, String> {
-        self.cancel_phone_slider(None)?;
-        self.state.toolbar_context_generation += 1;
+        let control_dirty = self.cancel_controls_on_surface(ControlSurface::PhoneRails);
         self.state.phone.turn_generation = self.state.phone.turn_generation.wrapping_add(1);
         if let Some(pending) = self.state.phone.pending_workspace_switch.take() {
             self.state.phone.last_workspace_switch = Some(PhoneWorkspaceSwitchEvent {
@@ -6333,7 +6208,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.floating_resize = None;
         self.state.customization.column_drawers.clear();
         let closed = self.close_phone_sheets_except(None);
-        Ok(regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BUBBLES | regions::BRUSH | closed)
+        Ok(regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BUBBLES | regions::BRUSH | control_dirty | closed)
     }
 
     fn fit_initial_view(&mut self) -> bool {
@@ -7551,7 +7426,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let platform = self.state.platform;
                 self.try_mutate_session(|m| m.workspace.layout.reset_docking(platform))?;
-                let mut changed = LAYOUT;
+                let mut changed = LAYOUT | self.invalidate_workspace_controls(false);
                 if let Some(session) = self.brush_settings.as_mut() {
                     session.frame.bounds = None;
                     self.refresh_brush_settings();
@@ -7584,7 +7459,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.workspace_drag = None;
                 self.workspace_tab_drag = None;
                 self.interaction.keep_chrome_until_contact = self.state.workspace.zen_mode;
-                let mut changed = LAYOUT | CUSTOMIZATION | COMMANDS;
+                let mut changed = LAYOUT | CUSTOMIZATION | COMMANDS | self.invalidate_workspace_controls(false);
                 if let Some(session) = self.brush_settings.as_mut() {
                     session.frame.bounds = None;
                     self.refresh_brush_settings();
@@ -7956,57 +7831,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         tool_settings::shown(&self.state.tool_settings, target).cloned()
     }
 
-    fn bound_brush_setting(&self, id: &str) -> Option<ToolSetting> {
+    pub(crate) fn bound_brush_setting(&self, id: &str) -> Option<ToolSetting> {
         tool_settings::shown(&self.bound_brush_settings(), id).cloned()
-    }
-
-    fn toolbar_binding_allowed(&self, action: &UiAction) -> bool {
-        match action {
-            UiAction::SetToolSetting { id, .. } | UiAction::ResetToolSetting { id } | UiAction::ToolSettingContact { id, .. }
-                | UiAction::StepToolSetting { id, .. } => self.bound_brush_setting(id).is_some(),
-            UiAction::SetBrushOpacity { .. } => self.bound_brush_setting("opacity").is_some(),
-            UiAction::Invoke { command } => tool_settings::color_mixing(*command).is_some() && self.layer_interaction.tool == LayerCanvasTool::Paint
-                && tool_settings::color_mixing_available_for(self.state.brush.base, self.engine.configured_brush()),
-            _ => false,
-        }
-    }
-
-    fn phone_toolbar_edit_allowed(&self, action: &UiAction) -> bool {
-        let Some(phone) = self.phone_layout() else {
-            return false;
-        };
-        let grid = self.state.effective_phone_grid();
-        match action {
-            UiAction::Phone { action: PhoneAction::Tool { tile } | PhoneAction::ActivateTile { id: tile } } => {
-                grid.tiles.iter().any(|t| t.id == *tile)
-            }
-            UiAction::Phone { action: PhoneAction::Capy } => {
-                grid.tiles.iter().any(|t| t.kind == PhoneTileKind::Capy)
-            }
-            UiAction::Phone { action: PhoneAction::Menu } => {
-                grid.tiles.iter().any(|t| t.kind == PhoneTileKind::Menu)
-            }
-            UiAction::Phone { action: PhoneAction::Slider { control, .. } } => {
-                !phone.hidden && PhoneLayout::SLIDERS.contains(control)
-            }
-            UiAction::Phone { action: PhoneAction::Panel { panel } } => {
-                grid.tiles.iter().any(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Panel { panel: *panel }))
-            }
-            _ => grid.tiles.iter().any(|tile| {
-                let Some(control) = tile.kind.control() else {
-                    return false;
-                };
-                if control.action().as_ref() == Some(action) {
-                    return true;
-                }
-                if let ToolbarControl::ToolSlot { slot } = control {
-                    let variant = self.state.slot_variant(slot);
-                    return variant.control().action().as_ref() == Some(action)
-                        || *action == UiAction::Invoke { command: variant.command_in(&self.state.library_faces) };
-                }
-                false
-            }),
-        }
     }
 
     pub(super) fn apply_tool_setting(&mut self, id: String, value: f32, record_history: bool) -> GateResult<(u32, bool, bool)> {
@@ -8745,6 +8571,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if regions & (regions::DOCUMENT|regions::BRUSH)!=0 {self.prepare_region_tools();}
         self.update_shader_idle();
         self.update_toolbar_context();
+        self.sync_phone_bound_sliders();
         self.note_tool();
         if regions & regions::CAMERA != 0 {
             self.storage_activity.touch();self.canvas_bar_camera_moved();
@@ -8825,6 +8652,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             && self.refresh_canvas_bar_presentation(resolved_bar.as_ref(), bar_layout_changed) {
             regions |= regions::CANVAS_BAR_GEOMETRY;
         }
+        if regions & (regions::LAYOUT | regions::BRUSH | regions::CANVAS_BAR | regions::SETTINGS_BAR | regions::DOCUMENT) != 0 {
+            self.sync_phone_bound_sliders();
+        }
         if regions != 0 {
             self.state.revision += 1;
             if regions & !(regions::CAMERA | regions::COLOR_PREVIEW | regions::COMMAND_SEARCH | regions::CANVAS_BAR_GEOMETRY) != 0 {
@@ -8842,7 +8672,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             canvas_wake: canvas_wake || self.engine.backend().shaders_need_update(
                 self.engine.document(), self.engine.brush(), self.engine.transform_preview().is_some()),
             presentation_wake,
-            cancel_finger: None,
+            ..Default::default()
         })
     }
     pub fn defer_publication(&mut self, change: UiChange) {
@@ -8923,11 +8753,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.last_toolbar_context != Some(target) {
             self.last_toolbar_context = Some(target);
             self.state.toolbar_context_generation += 1;
+            let _ = self.invalidate_controls(
+                control_offers::SurfaceMask::PHONE_RAILS
+                    | control_offers::SurfaceMask::TOOLBAR
+                    | control_offers::SurfaceMask::TOOL_PANEL
+                    | control_offers::SurfaceMask::BRUSH_SETTINGS
+                    | control_offers::SurfaceMask::SETTINGS_BAR,
+            );
             self.state.phone.slider = None;
-            let old_gesture = std::mem::replace(&mut self.edit_last_stroke.phone_slider_gesture, 0);
-            if old_gesture != 0 {
-                self.edit_last_stroke.retire_gesture(old_gesture);
-            }
         }
     }
     fn refresh_commands(&mut self) -> bool {

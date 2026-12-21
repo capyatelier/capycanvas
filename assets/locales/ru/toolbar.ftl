@@ -50,5 +50,4 @@ toolbar-layer-count = { $count ->
     [many] { $count } слоёв
    *[other] { $count } слоя
     }
-toolbar-stale-action = Это действие относится к предыдущему выделению или трансформации холста
 toolbar-edit-shape = Изменить фигуру

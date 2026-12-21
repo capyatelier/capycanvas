@@ -188,7 +188,8 @@ fn panel_context_stamp(snap: &UiSnapshot, panel: layer_ui::Panel) -> u64 {
     let target = match panel {
         Panel::Layers => ctk::hash_key(layer),
         Panel::Properties => ctk::hash_key((snap.document.layer_properties.layer, snap.document.layer_properties.epoch)),
-        Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => snap.toolbar_context_generation,
+        Panel::ToolSettings => ctk::hash_key((snap.toolbar_context_generation, snap.controls.surface_revision(layer_ui::ControlSurface::ToolPanel))),
+        Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => ctk::hash_key((snap.toolbar_context_generation, snap.controls.surface_revision(layer_ui::ControlSurface::Toolbar))),
         _ => 0,
     };
     ctk::hash_key((snap.document.document_file.epoch, snap.layout.workspace_id.as_deref(), target))

@@ -7,10 +7,8 @@ fn check_choice_items(s: &mut UiSession<Recorder>, id: &str) {
     let ToolOption::Choice { items, .. } = &original else { panic!() };
     assert_eq!(items.iter().filter(|i| i.selected).count(), 1);
     for item in items {
-        s.dispatch(UiAction::ToolbarEdit {
-            context: s.state().toolbar_context(),
-            action: Box::new(item.action.clone()),
-        }).unwrap();
+        let wrapped = s.test_wrap_control(ControlSurface::Toolbar, item.action.clone()).unwrap();
+        s.dispatch(wrapped).unwrap();
         let current = choice(s.state());
         assert!(original.same_schema(&current));
         let ToolOption::Choice { items: selected, .. } = current else { panic!() };
@@ -75,18 +73,16 @@ fn toolbar_resets_use_tool_defaults_and_reject_stale_context() {
     let context = s.state().toolbar_context();
     s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 517. }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 0.42 }).unwrap();
-    s.dispatch(UiAction::ToolbarEdit {
-        context,
-        action: Box::new(UiAction::ResetToolSetting { id: "size".into() }),
-    }).unwrap();
+    let reset_size = s.test_wrap_control(ControlSurface::ToolPanel, UiAction::ResetToolSetting { id: "size".into() }).unwrap();
+    let reset_opacity = s.test_wrap_control(ControlSurface::Toolbar, UiAction::ResetToolSetting { id: "opacity".into() }).unwrap();
+    s.dispatch(reset_size).unwrap();
     assert_eq!(s.state().brush.diameter, original);
     assert_eq!(s.state().brush.opacity, 0.42);
     assert!(!s.tools.overrides.get(&context.brush).unwrap().contains_key("size"));
     s.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
-    assert!(s.dispatch(UiAction::ToolbarEdit {
-        context,
-        action: Box::new(UiAction::ResetToolSetting { id: "opacity".into() }),
-    }).is_err());
+    let fill_opacity = s.state().tool_settings.iter().find(|f| f.id == "opacity").unwrap().value;
+    s.dispatch(reset_opacity).unwrap();
+    assert_eq!(s.state().tool_settings.iter().find(|f| f.id == "opacity").unwrap().value, fill_opacity);
     let default = s.state().tool_settings.iter().find(|f| f.id == "tolerance").unwrap().value;
     s.dispatch(UiAction::SetToolSetting { id: "tolerance".into(), value: 0.72 }).unwrap();
     s.dispatch(UiAction::ResetToolSetting { id: "tolerance".into() }).unwrap();
@@ -103,12 +99,11 @@ fn toolbar_components_edit_shared_parameters_and_reject_obsolete_contexts() {
     let mut s = session(Platform::Gtk);
     let context = s.state().toolbar_context();
     let history = s.capture_workspace().unwrap().history;
+    let controls0 = s.test_controls();
+    let size_ref0 = controls0.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+    let set_size = |r, value| ControlInput::activate(r, UiAction::SetToolSetting { id: "size".into(), value });
     for value in [0.5, 27.3, 2048.0] {
-        s.dispatch(UiAction::ToolbarEdit {
-            context,
-            action: Box::new(UiAction::SetBrushSize { value }),
-        })
-        .unwrap();
+        s.dispatch(set_size(size_ref0, value)).unwrap();
         assert_eq!(s.state().brush.diameter, value);
         assert_eq!(
             s.state()
@@ -125,32 +120,19 @@ fn toolbar_components_edit_shared_parameters_and_reject_obsolete_contexts() {
             "value updates retain editors"
         );
     }
-    s.dispatch(UiAction::ToolbarEdit {
-        context,
-        action: Box::new(UiAction::SetBrushOpacity { value: 0.42 }),
-    })
-    .unwrap();
+    let opacity_edit = s.test_wrap_control(ControlSurface::Toolbar, UiAction::SetToolSetting { id: "opacity".into(), value: 0.42 }).unwrap();
+    s.dispatch(opacity_edit).unwrap();
     assert_eq!(s.state().brush.opacity, 0.42);
     assert_eq!(
         history,
         s.capture_workspace().unwrap().history,
         "numeric edits are not layout changes"
     );
-    assert!(
-        s.dispatch(UiAction::ToolbarEdit {
-            context,
-            action: Box::new(UiAction::SetBrushSize { value: f32::NAN })
-        })
-        .is_err()
-    );
+    assert!(s.dispatch(set_size(size_ref0, f32::NAN)).is_err());
     invoke(&mut s, CommandId::Eraser);
-    assert!(
-        s.dispatch(UiAction::ToolbarEdit {
-            context,
-            action: Box::new(UiAction::SetBrushSize { value: 17.0 })
-        })
-        .is_err()
-    );
+    let eraser_size = s.state().brush.diameter;
+    s.dispatch(set_size(size_ref0, 17.0)).unwrap();
+    assert_eq!(s.state().brush.diameter, eraser_size);
     s.dispatch(UiAction::SelectBrush { id: context.brush })
         .unwrap();
     assert_ne!(
@@ -158,24 +140,18 @@ fn toolbar_components_edit_shared_parameters_and_reject_obsolete_contexts() {
         s.state().toolbar_context(),
         "returning to the same brush does not revive a stale edit"
     );
-    assert!(
-        s.dispatch(UiAction::ToolbarEdit {
-            context: s.state().toolbar_context(),
-            action: Box::new(UiAction::Invoke {
-                command: CommandId::Undo
-            })
-        })
-        .is_err()
-    );
-    let context = s.state().toolbar_context();
+    let returned_size = s.state().brush.diameter;
+    s.dispatch(set_size(size_ref0, 17.0)).unwrap();
+    assert_eq!(s.state().brush.diameter, returned_size);
+    assert!(s.test_controls().wrap_action(ControlSurface::ToolPanel, UiAction::Invoke { command: CommandId::Undo }).is_none());
+    let fresh_ref = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
     let mut next = session(Platform::Gtk);
     next.inherit_window_state(&s).unwrap();
-    assert!(
-        next.dispatch(UiAction::ToolbarEdit {
-            context,
-            action: Box::new(UiAction::SetBrushSize { value: 17. })
-        })
-        .is_err(),
+    let next_before = next.state().brush.diameter;
+    next.dispatch(set_size(fresh_ref, 17.)).unwrap();
+    assert_eq!(
+        next.state().brush.diameter,
+        next_before,
         "replacing a document invalidates otherwise identical targets"
     );
     use layer_core::DefaultBrushPreset as P;
@@ -187,9 +163,10 @@ fn toolbar_components_edit_shared_parameters_and_reject_obsolete_contexts() {
         let field=binding.field(s.state()).unwrap();
         assert_eq!((field.id,field.label.as_ref()),(id,"Strength"),"{preset:?}");
         let context=s.state().toolbar_context();
+        let strength_ref = s.test_controls().resolve_toolbar_slider(binding).unwrap().edit;
         let opacity=s.engine.configured_brush().opacity;
         for value in [0.37,0.] {
-            s.dispatch(UiAction::ToolbarEdit {context,action:Box::new(binding.action(value))}).unwrap();
+            s.dispatch(ControlInput::activate(strength_ref, UiAction::SetToolSetting { id: id.into(), value })).unwrap();
             assert_eq!(binding.field(s.state()).unwrap().value,value,"{preset:?}");
             let brush=s.engine.configured_brush();
             assert_eq!(if id=="strength" {brush.deform.strength} else {brush.flow},value,"{preset:?}");
@@ -197,16 +174,15 @@ fn toolbar_components_edit_shared_parameters_and_reject_obsolete_contexts() {
             assert_eq!(context,s.state().toolbar_context());
         }
         for value in [f32::NAN,-0.01,1.01] {
-            assert!(s.dispatch(UiAction::ToolbarEdit {context,action:Box::new(binding.action(value))}).is_err());
+            assert!(s.dispatch(ControlInput::activate(strength_ref, UiAction::SetToolSetting { id: id.into(), value })).is_err());
             assert_eq!(binding.field(s.state()).unwrap().value,0.);
         }
     }
-    let context=s.state().toolbar_context();
+    let stale_strength = s.test_controls().resolve_toolbar_slider(binding).unwrap().edit;
     invoke(&mut s,CommandId::Fill);
     assert!(binding.field(s.state()).is_none());
-    for context in [context,s.state().toolbar_context()] {
-        assert!(s.dispatch(UiAction::ToolbarEdit {context,action:Box::new(binding.action(0.4))}).is_err());
-    }
+    assert!(s.test_controls().resolve_toolbar_slider(binding).is_none());
+    s.dispatch(ControlInput::activate(stale_strength, UiAction::SetToolSetting { id: "strength".into(), value: 0.4 })).unwrap();
 }
 
 #[test]
@@ -614,9 +590,8 @@ fn toolbar_choices_keep_independent_selections_and_disable_unavailable_sliders()
         .map(|item| (item.label.clone(), item.icon)).collect();
     assert_eq!(groups.len(), usize::from(!s.state().tool_set.groups.is_empty()));
     for preset in presets {
-        s.dispatch(UiAction::ToolbarEdit {
-            context: s.state().toolbar_context(), action: Box::new(preset.clone()),
-        }).unwrap();
+        let wrapped = s.test_wrap_control(ControlSurface::Toolbar, preset.clone()).unwrap();
+        s.dispatch(wrapped).unwrap();
         let state = s.state();
         assert_eq!(state.tool_set.groups.iter().filter(|item| item.selected)
             .map(|item| (item.label.clone(), item.icon)).collect::<Vec<_>>(), groups);
@@ -637,14 +612,7 @@ fn toolbar_choices_keep_independent_selections_and_disable_unavailable_sliders()
         check_choice_items(&mut s, id);
     }
     assert!(ToolbarNumericBinding::BrushSize.field(s.state()).is_none());
-    let context = s.state().toolbar_context();
-    assert!(
-        s.dispatch(UiAction::ToolbarEdit {
-            context,
-            action: Box::new(ToolbarNumericBinding::BrushSize.action(17.))
-        })
-        .is_err()
-    );
+    assert!(s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).is_none());
     key(&mut s, "Escape", true, false, false);
     invoke(&mut s, CommandId::AutoSelect);
     let options = s.state().tool_options();
@@ -1220,10 +1188,7 @@ fn slider_bookmarks_round_trip_follow_presets_and_reject_stale_editors() {
         value: 64.,
     })
     .unwrap();
-    let toggle = UiAction::ToolbarEdit {
-        context,
-        action: Box::new(UiAction::ToggleSliderBookmark { control }),
-    };
+    let toggle = s.test_wrap_control(ControlSurface::Toolbar, UiAction::ToggleSliderBookmark { control }).unwrap();
     s.dispatch(toggle.clone()).unwrap();
     let view = s.state().toolbar_component(control).unwrap();
     assert_eq!(view.bookmarks.len(), 1);
@@ -1231,8 +1196,8 @@ fn slider_bookmarks_round_trip_follow_presets_and_reject_stale_editors() {
     assert!(view.bookmarks[0].selected);
     let strength=ToolbarControl::BrushStrengthSlider;
     s.dispatch(strength.slider().unwrap().action(0.37)).unwrap();
-    s.dispatch(UiAction::ToolbarEdit {context,
-        action:Box::new(UiAction::ToggleSliderBookmark {control:strength})}).unwrap();
+    let toggle_strength = s.test_wrap_control(ControlSurface::Toolbar, UiAction::ToggleSliderBookmark { control: strength }).unwrap();
+    s.dispatch(toggle_strength).unwrap();
     for (control,value) in [(control,64.),(strength,0.37)] {
         let bookmarks=s.state().toolbar_component(control).unwrap().bookmarks;
         assert_eq!(bookmarks.len(),1);assert_eq!(bookmarks[0].value,value);
@@ -1271,7 +1236,9 @@ fn slider_bookmarks_round_trip_follow_presets_and_reject_stale_editors() {
             .is_empty()
     );
     s.dispatch(UiAction::SelectBrush { id: 2 }).unwrap();
-    assert!(s.dispatch(toggle).is_err());
+    let stale_change = s.dispatch(toggle).unwrap();
+    assert_eq!(stale_change.regions, 0);
+    assert!(s.state().notice.is_none());
     assert!(
         s.state()
             .toolbar_component(control)
@@ -1689,10 +1656,11 @@ fn toolbar_brush_metadata_updates_while_raster_backing_is_pending() {
             s.renderer_mut().settling = true;
             assert!(s.engine.raster_backing_pending());
             for value in [13.5, 62., 174.] {
-                let action = UiAction::SetToolSetting { id: "size".into(), value };
-                let action = if wrapped { UiAction::ToolbarEdit {
-                    context: s.state().toolbar_context(), action: Box::new(action),
-                } } else { action };
+                let action = if wrapped {
+                    s.test_wrap_control(ControlSurface::ToolPanel, UiAction::SetToolSetting { id: "size".into(), value }).unwrap()
+                } else {
+                    UiAction::SetToolSetting { id: "size".into(), value }
+                };
                 s.dispatch(action).unwrap();
                 assert_eq!(s.state().brush.diameter, value, "{platform:?}, wrapped={wrapped}");
                 assert_eq!(s.engine.configured_brush().diameter, value);
@@ -1943,23 +1911,14 @@ fn windows_and_apple_hosts_keep_stable_toolbar_option_schemas_during_scrubs() {
             let options_schema_before = normalized_component_schema(&options_before);
             let slider_schema_before = normalized_component_schema(&slider_before);
 
-            let context = s.state().toolbar_context();
-            let scrub = |s: &mut UiSession<Recorder>, value: f32| {
-                s.dispatch(UiAction::ToolbarEdit {
-                    context,
-                    action: Box::new(UiAction::ToolSettingContact {
-                        id: "size".into(),
-                        phase: ContactPhase::Down,
-                        value: Some(s.engine.configured_brush().diameter),
-                        gesture_id: 0,
-                    }),
-                })
-                .unwrap();
-                s.dispatch(UiAction::ToolbarEdit {
-                    context,
-                    action: Box::new(UiAction::SetToolSetting { id: "size".into(), value }),
-                })
-                .unwrap();
+            let size_ref = s.test_controls().resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().edit;
+            let mut next_cid = 1u64;
+            let mut scrub = |s: &mut UiSession<Recorder>, value: f32| {
+                let cid = UiSession::<Recorder>::test_contact_id(next_cid);
+                next_cid += 1;
+                let sz = |phase, value| UiAction::ToolSettingContact { id: "size".into(), phase, value: Some(value), gesture_id: 0 };
+                s.dispatch(ControlInput::down(size_ref, cid, 0, sz(ContactPhase::Down, s.engine.configured_brush().diameter))).unwrap();
+                s.dispatch(ControlInput::moved(cid, sz(ContactPhase::Move, value))).unwrap();
                 let options_mid = s.state().toolbar_component(ToolbarControl::TOOL_OPTIONS).unwrap();
                 let slider_mid = s.state().toolbar_component(ToolbarControl::BrushSizeSlider).unwrap();
                 assert_eq!(
@@ -1972,16 +1931,7 @@ fn windows_and_apple_hosts_keep_stable_toolbar_option_schemas_during_scrubs() {
                     slider_schema_before,
                     "{platform:?} {preset:?}: BrushSizeSlider schema changed on size={value}"
                 );
-                s.dispatch(UiAction::ToolbarEdit {
-                    context,
-                    action: Box::new(UiAction::ToolSettingContact {
-                        id: "size".into(),
-                        phase: ContactPhase::Up,
-                        value: Some(value),
-                        gesture_id: 0,
-                    }),
-                })
-                .unwrap();
+                s.dispatch(ControlInput::up(cid, sz(ContactPhase::Up, value))).unwrap();
             };
 
             let default_size = s.engine.configured_brush().diameter;

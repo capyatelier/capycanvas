@@ -8,7 +8,7 @@ use ctk_scene::{
 };
 use layer_ui::{
     Axis, BRUSH_THUMB_SHAPE, Edge, Localizer, NumericControl, NumericOperation, PhoneLayout,
-    Settings, SliderBookmark, TOOLBAR_SLIDER_PAINT, TileStyle, ToolSetting, ToolbarContext,
+    Settings, SliderBookmark, TOOLBAR_SLIDER_PAINT, TileStyle, ToolbarContext,
     ToolbarControl, ToolbarNumericBinding, ToolbarSliderStyle, slider_bookmark_value,
     slider_preview_layout, toolbar_slider_dragging, toolbar_slider_preview_placement,
     toolbar_slider_readout_metrics, toolbar_slider_scale, toolbar_slider_styled_layout,
@@ -1423,19 +1423,6 @@ pub fn paint_brush_slider_preview<T, O>(
         .paint_declared(ctx, theme);
 
     Some(BrushSliderPreviewLayout { card_rect: card, card_radius: preview.radius, card_shape, bookmark })
-}
-
-pub fn toolbar_binding_value(
-    binding: ToolbarNumericBinding,
-    tool_settings: &[ToolSetting],
-    diameter: f32,
-    opacity: f32,
-) -> f32 {
-    let fallback = match binding {
-        ToolbarNumericBinding::BrushSize => diameter,
-        ToolbarNumericBinding::BrushStrength => opacity,
-    };
-    binding.bound_setting(tool_settings).map_or(fallback, |setting| setting.value)
 }
 
 pub fn bookmark_values_for(

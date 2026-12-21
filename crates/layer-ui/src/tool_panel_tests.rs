@@ -24,17 +24,18 @@ fn tool_panel_signature(view: &ToolPanelView) -> Vec<String> {
     }).collect()
 }
 
-fn assert_tool_panel_actions_are_scoped(view: &ToolPanelView) {
-    let scoped = |action: &UiAction| matches!(action, UiAction::ToolbarEdit { context, .. } if *context == view.context);
+fn assert_tool_panel_actions_are_scoped(s: &mut UiSession<Recorder>, view: &ToolPanelView) {
+    let controls = s.test_controls();
+    let scoped = |action: &UiAction| controls.wrap_action(ControlSurface::ToolPanel, action.clone()).is_some();
     let items = |o: &ToolOption| match o {
-        ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } => items.iter().all(|i| scoped(&i.action)),
+        ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } => items.iter().filter(|i| i.enabled).all(|i| scoped(&i.action)),
         _ => true,
     };
     for row in &view.rows {
         let ok = match row {
-            ToolPanelRow::Modes { items, .. } | ToolPanelRow::Dropdown { items, .. } | ToolPanelRow::Segmented { items, .. } | ToolPanelRow::Buttons { items, .. } => items.iter().all(|i| scoped(&i.action)),
-            ToolPanelRow::Check(c) | ToolPanelRow::Button(c) => scoped(&c.action),
-            ToolPanelRow::Sampler { source, size } => source.iter().chain([size]).all(|c| c.items.iter().all(|i| scoped(&i.action))),
+            ToolPanelRow::Modes { items, .. } | ToolPanelRow::Dropdown { items, .. } | ToolPanelRow::Segmented { items, .. } | ToolPanelRow::Buttons { items, .. } => items.iter().filter(|i| i.enabled).all(|i| scoped(&i.action)),
+            ToolPanelRow::Check(c) | ToolPanelRow::Button(c) => !c.enabled || scoped(&c.action),
+            ToolPanelRow::Sampler { source, size } => source.iter().chain([size]).all(|c| c.items.iter().filter(|i| i.enabled).all(|i| scoped(&i.action))),
             ToolPanelRow::Option(o, _) => items(o),
             ToolPanelRow::Grid { choice, .. } => items(choice),
             _ => true,
@@ -71,7 +72,7 @@ fn tool_panel_declares_every_tool_row_in_host_order() {
         invoke(&mut s, command);
         s.frame(2, 2).unwrap();
         let view = s.state.tool_settings_panel();
-        assert_tool_panel_actions_are_scoped(&view);
+        assert_tool_panel_actions_are_scoped(&mut s, &view);
         let actual = tool_panel_signature(&view).join(" | ");
         if actual != expected { failures.push(format!("{name}: {actual}")); }
     }

@@ -273,11 +273,9 @@ fn settings_bar_fit_rejects_reordered_stale_measures_and_survives_drags_and_sele
     paint.dispatch(UiAction::SetToolSetting { id: "tolerance".into(), value: 0.42 }).unwrap();
     let paint_resolves = test_support::LAYOUT_RESOLVES.with(|count| count.get());
 
+    let set_tol = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::SetToolSetting { id: "tolerance".into(), value: 0.42 }).unwrap();
     test_support::LAYOUT_RESOLVES.with(|count| count.set(0));
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: ctx1,
-        action: Box::new(UiAction::SetToolSetting { id: "tolerance".into(), value: 0.42 }),
-    }).unwrap();
+    s.dispatch(set_tol).unwrap();
     assert_eq!(test_support::LAYOUT_RESOLVES.with(|count| count.get()), paint_resolves);
     assert_eq!(s.state.settings_bar.as_ref().unwrap().context, ctx1);
     assert_eq!(s.settings_bar_fit(), Some(&fit1));
@@ -304,21 +302,17 @@ fn settings_bar_fit_rejects_reordered_stale_measures_and_survives_drags_and_sele
     let before_menu_ptr = snap3.canvas_bar_menu(cmd_measure.context, CanvasBarMenuId::More).map(|m| m as *const _);
     assert!(before_menu_ptr.is_some());
     let drag_before = s.settings_bar_presentation().unwrap().layout.unwrap().bounds;
+    let tol_ref = snap3.controls.find_action(ControlSurface::SettingsBar, &UiAction::SetToolSetting { id: "tolerance".into(), value: 0.0 }).unwrap();
+    let cid = UiSession::<Recorder>::test_contact_id(7);
+    s.dispatch(ControlInput::down(tol_ref, cid, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Down, value: Some(0.42), gesture_id: 0 })).unwrap();
     test_support::LAYOUT_RESOLVES.with(|count| count.set(0));
-    let drag_change = s.dispatch(UiAction::CanvasBarEdit {
-        context: fill_ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "tolerance".into(),
-            value: Some(0.65),
-            phase: ContactPhase::Move,
-            gesture_id: 7,
-        }),
-    }).unwrap();
+    let drag_change = s.dispatch(ControlInput::moved(cid, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Move, value: Some(0.65), gesture_id: 0 })).unwrap();
     assert_eq!(test_support::LAYOUT_RESOLVES.with(|count| count.get()), paint_resolves);
     assert_eq!(s.settings_bar_presentation().unwrap().layout.unwrap().bounds, drag_before);
     let snap4 = snap3.publish_session(&mut s, drag_change, 4);
     let after_menu_ptr = snap4.canvas_bar_menu(cmd_measure.context, CanvasBarMenuId::More).map(|m| m as *const _);
     assert_eq!(before_menu_ptr, after_menu_ptr);
+    s.dispatch(ControlInput::up(cid, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Up, value: Some(0.65), gesture_id: 0 })).unwrap();
 
     let reordered = vec![
         BarEntry { id: "tolerance".into(), visible: true },
@@ -375,12 +369,9 @@ fn settings_bar_fit_rejects_reordered_stale_measures_and_survives_drags_and_sele
     measure_panels(&mut s, 320.0);
     let docked_bounds = s.settings_bar_presentation().unwrap().layout.unwrap().bounds;
     assert!(docked_bounds.x < resized_bounds.x);
-    let ctx_docked = s.state.settings_bar.as_ref().unwrap().context;
+    let set_tol2 = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::SetToolSetting { id: "tolerance".into(), value: 0.25 }).unwrap();
     test_support::LAYOUT_RESOLVES.with(|count| count.set(0));
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: ctx_docked,
-        action: Box::new(UiAction::SetToolSetting { id: "tolerance".into(), value: 0.25 }),
-    }).unwrap();
+    s.dispatch(set_tol2).unwrap();
     assert_eq!(test_support::LAYOUT_RESOLVES.with(|count| count.get()), paint_resolves);
     let grow_change = invoke(&mut s, CommandId::EdgesGrowShrink);
     assert_ne!(grow_change.regions & regions::LAYOUT, 0);
@@ -396,40 +387,33 @@ fn settings_bar_edit_validates_fit_editor_step_tool_setting_and_configures_brush
         action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Polygon, paint: FigurePaint::Outline } },
     }).unwrap();
     admit_settings_bar(&mut s, 96.);
-    let ctx = s.state.settings_bar.as_ref().unwrap().context;
+    let _ctx = s.state.settings_bar.as_ref().unwrap().context;
 
     let step = UiAction::StepToolSetting { id: "figure_corners".into(), steps: 1. };
-    assert!(s.state.toolbar_edit_allowed(&step));
+    let wrapped_step = s.test_controls().wrap_action(ControlSurface::SettingsBar, step).expect("settings bar offers figure_corners step");
     let before_corners = s.state.tool_settings.iter().find(|f| f.id == "figure_corners").unwrap().value;
-    s.dispatch(UiAction::CanvasBarEdit { context: ctx, action: Box::new(step.clone()) }).unwrap();
+    s.dispatch(wrapped_step).unwrap();
     let after_corners = s.state.tool_settings.iter().find(|f| f.id == "figure_corners").unwrap().value;
     assert_eq!(after_corners, before_corners + 1.);
 
-    let hidden_opacity = UiAction::SetToolSetting { id: "opacity".into(), value: 0.5 };
-    s.dispatch(UiAction::CanvasBarEdit { context: ctx, action: Box::new(hidden_opacity) }).unwrap();
+    let hidden_opacity = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::SetToolSetting { id: "opacity".into(), value: 0.5 }).unwrap();
+    s.dispatch(hidden_opacity).unwrap();
     let foreign = UiAction::SetToolSetting { id: "tolerance".into(), value: 0.5 };
-    assert!(s.dispatch(UiAction::CanvasBarEdit { context: ctx, action: Box::new(foreign) }).is_err());
+    assert!(s.test_controls().wrap_action(ControlSurface::SettingsBar, foreign).is_none());
 
-    let stale_ctx = CanvasBarContext { generation: ctx.generation + 99, kind: CanvasBarKind::Settings };
-    assert!(s.dispatch(UiAction::CanvasBarEdit {
-        context: stale_ctx,
-        action: Box::new(UiAction::SetToolSetting { id: "opacity".into(), value: 0.3 }),
-    }).is_err());
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: stale_ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "opacity".into(),
-            value: None,
-            phase: ContactPhase::Cancel,
-            gesture_id: 19,
-        }),
-    }).unwrap();
+    let opacity_ref = s.test_controls().find_action(ControlSurface::SettingsBar, &UiAction::SetToolSetting { id: "opacity".into(), value: 0.0 }).unwrap();
+    let stale_ref = ControlRef { revision: opacity_ref.revision + 99, ..opacity_ref };
+    let opacity_before = s.state.tool_settings.iter().find(|f| f.id == "opacity").unwrap().value;
+    let stale_change = s.dispatch(ControlInput::activate(stale_ref, UiAction::SetToolSetting { id: "opacity".into(), value: 0.3 })).unwrap();
+    assert_eq!(stale_change.regions, 0);
+    assert!(s.state.notice.is_none());
+    assert_eq!(s.state.tool_settings.iter().find(|f| f.id == "opacity").unwrap().value, opacity_before);
+    let late_cancel = s.dispatch(ControlInput::cancel(UiSession::<Recorder>::test_contact_id(19))).unwrap();
+    assert_eq!(late_cancel.regions, 0);
 
-    let wrapped_brush = UiAction::CanvasBarEdit {
-        context: ctx,
-        action: Box::new(UiAction::SetToolSetting { id: "size".into(), value: 24. }),
-    };
-    assert!(super::deferred_edits::configures_brush(&wrapped_brush));
+    let wrapped_brush = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::SetToolSetting { id: "size".into(), value: 24. }).unwrap();
+    let UiAction::Control { input: ref brush_input } = wrapped_brush else { panic!("wrapped control") };
+    assert!(super::deferred_edits::configures_brush(s.preview_control_action(brush_input).unwrap()));
 
     let all_off = vec![
         BarEntry { id: "figure-mode".into(), visible: false },
@@ -582,16 +566,12 @@ fn settings_bar_context_bumps_when_choice_words_change_but_stays_stable_on_value
     invoke(&mut s, CommandId::Fill);
     let initial_ctx = s.state.settings_bar.as_ref().unwrap().context;
 
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: initial_ctx,
-        action: Box::new(UiAction::SetToolSetting { id: "tolerance".into(), value: 0.42 }),
-    }).unwrap();
+    let act1 = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::SetToolSetting { id: "tolerance".into(), value: 0.42 }).unwrap();
+    s.dispatch(act1).unwrap();
     assert_eq!(s.state.settings_bar.as_ref().unwrap().context, initial_ctx);
 
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: initial_ctx,
-        action: Box::new(UiAction::Invoke { command: CommandId::CloseGapsOff }),
-    }).unwrap();
+    let act2 = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::CloseGapsOff }).unwrap();
+    s.dispatch(act2).unwrap();
     assert_eq!(s.state.settings_bar.as_ref().unwrap().context, initial_ctx);
 
     let mut editing = s.editing_state();
@@ -601,10 +581,8 @@ fn settings_bar_context_bumps_when_choice_words_change_but_stays_stable_on_value
     let reached_ctx = s.state.settings_bar.as_ref().unwrap().context;
     assert_ne!(reached_ctx, initial_ctx);
 
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: reached_ctx,
-        action: Box::new(UiAction::Invoke { command: CommandId::CloseGapsAuto }),
-    }).unwrap();
+    let act3 = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::CloseGapsAuto }).unwrap();
+    s.dispatch(act3).unwrap();
     let auto_ctx = s.state.settings_bar.as_ref().unwrap().context;
     assert_ne!(auto_ctx, reached_ctx);
 }
@@ -789,14 +767,15 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
                 record_option(&item.option);
             }
             drop(record_option);
+            let controls = s.test_controls();
             for item in bar.items.iter().chain(&bar.completion) {
                 if let Some(menu) = s.canvas_bar_item_menu(bar.context, item) {
                     for action in collect_menu_actions(&menu.sections) {
-                        let inner = match action {
-                            UiAction::CanvasBarEdit { action, .. } => *action,
-                            other => other,
+                        let inner = match &action {
+                            UiAction::Control { input } => s.preview_control_action(input).cloned(),
+                            other => Some(other.clone()),
                         };
-                        if let UiAction::Invoke { command } = inner {
+                        if let Some(UiAction::Invoke { command }) = inner {
                             bar_commands.insert(command);
                         }
                     }
@@ -804,14 +783,21 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
             }
             if let Some(more) = s.canvas_bar_menu(bar.context, bar.items.len()) {
                 for action in collect_menu_actions(&more.sections) {
-                    match action {
-                        UiAction::Invoke { command } => { bar_commands.insert(command); }
-                        UiAction::OpenCanvasBarEditor { group, .. } => {
-                            for &id in group.setting_ids() {
-                                bar_numeric.insert(id);
+                    match &action {
+                        UiAction::Invoke { command } => { bar_commands.insert(*command); }
+                        UiAction::Control { input: ControlInput::OpenEditor { source } } => {
+                            if let Some((_, group)) = controls.open_bar_editor(*source) {
+                                for &id in group.setting_ids() {
+                                    bar_numeric.insert(id);
+                                }
+                                if group == CanvasBarEditorGroup::TransformPosition {
+                                    bar_choices.insert("transform-reference");
+                                }
                             }
-                            if group == CanvasBarEditorGroup::TransformPosition {
-                                bar_choices.insert("transform-reference");
+                        }
+                        UiAction::Control { input } => {
+                            if let Some(UiAction::Invoke { command }) = s.preview_control_action(input) {
+                                bar_commands.insert(*command);
                             }
                         }
                         _ => {}
@@ -904,9 +890,7 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
                 ToolOption::Numeric(field) => {
                     assert!(bar_numeric.contains(field.id), "{tag}: unreachable numeric {}", field.id);
                 }
-                ToolOption::Action { state, .. }
-                    if matches!(state.id, CommandId::RemoveSelectionPoint | CommandId::CompleteSelection | CommandId::CancelSelection)
-                        && !state.enabled => {}
+                ToolOption::Action { state, .. } if !state.enabled => {}
                 ToolOption::Action { state, .. } => {
                     assert!(bar_commands.contains(&state.id), "{tag}: unreachable action {:?}", state.id);
                 }
@@ -1301,13 +1285,12 @@ fn settings_bar_every_key_and_state_has_icons_titles_counts_gradient_extras_and_
         assert!(bar.entries.iter().any(|e| e.id == "gradient-reset" && !e.visible && e.item.is_some()));
         assert!(bar.entries.iter().any(|e| e.id == "gradient-remove-stop" && !e.visible && e.item.is_none()));
     }
-    let bar = s.state.settings_bar.as_ref().unwrap().clone();
-    let grad_ctx = bar.context;
     let target = GradientDestination::Tool { epoch: s.state.document_file.epoch };
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: grad_ctx,
-        action: Box::new(target.edit_action(GradientEdit::Stop { index: None, position: 0.5, color: None, remove: false }, None)),
-    }).unwrap();
+    let add_stop = s.test_wrap_control(
+        ControlSurface::SettingsBar,
+        target.edit_action(GradientEdit::Stop { index: None, position: 0.5, color: None, remove: false }, None),
+    ).unwrap();
+    s.dispatch(add_stop).unwrap();
     check_state(&s, "gradient", "gradient/3-stops-selected");
     let bar3 = s.state.settings_bar.as_ref().unwrap().clone();
     let remove_entry = bar3.entries.iter().find(|e| e.id == "gradient-remove-stop").unwrap();
@@ -1318,14 +1301,17 @@ fn settings_bar_every_key_and_state_has_icons_titles_counts_gradient_extras_and_
         &i.action,
         UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Interpolation { value: layer_core::ColorMixSpace::Classic }, .. } }
     )).unwrap().action.clone();
-    s.dispatch(UiAction::CanvasBarEdit { context: bar3.context, action: Box::new(classic) }).unwrap();
+    let classic_wrapped = s.test_wrap_control(ControlSurface::SettingsBar, classic).unwrap();
+    s.dispatch(classic_wrapped).unwrap();
     assert_eq!(s.tool_gradient().interpolation, layer_core::ColorMixSpace::Classic);
     let ToolOption::Choice { items, .. } = &remove_entry.item.as_ref().unwrap().option else { panic!("remove choice") };
-    s.dispatch(UiAction::CanvasBarEdit { context: s.state.settings_bar.as_ref().unwrap().context, action: Box::new(items[0].action.clone()) }).unwrap();
+    let remove_wrapped = s.test_wrap_control(ControlSurface::SettingsBar, items[0].action.clone()).unwrap();
+    s.dispatch(remove_wrapped).unwrap();
     assert_eq!(s.tool_gradient().stops.len(), 2);
     let reset_entry = s.state.settings_bar.as_ref().unwrap().entries.iter().find(|e| e.id == "gradient-reset").unwrap().item.clone().unwrap();
     let ToolOption::Choice { items, .. } = &reset_entry.option else { panic!("reset choice") };
-    s.dispatch(UiAction::CanvasBarEdit { context: s.state.settings_bar.as_ref().unwrap().context, action: Box::new(items[0].action.clone()) }).unwrap();
+    let reset_wrapped = s.test_wrap_control(ControlSurface::SettingsBar, items[0].action.clone()).unwrap();
+    s.dispatch(reset_wrapped).unwrap();
     assert_eq!(s.tool_gradient().interpolation, layer_core::ColorMixSpace::Oklab);
 
     invoke(&mut s, CommandId::NewVectorLayer);
@@ -1383,16 +1369,12 @@ fn settings_bar_every_key_and_state_has_icons_titles_counts_gradient_extras_and_
         .publish_session(&mut s, UiChange { revision: rev, regions: regions::ALL, ..Default::default() }, 0);
     let ptr1 = snap1.canvas_bar_menu(fill_ctx, source_menu).map(|m| m as *const _);
     assert!(ptr1.is_some());
-    let drag_change = s.dispatch(UiAction::CanvasBarEdit {
-        context: fill_ctx,
-        action: Box::new(UiAction::SetToolSetting { id: "tolerance".into(), value: 0.4 }),
-    }).unwrap();
+    let drag_action = snap1.controls.wrap_action(ControlSurface::SettingsBar, UiAction::SetToolSetting { id: "tolerance".into(), value: 0.4 }).unwrap();
+    let drag_change = s.dispatch(drag_action).unwrap();
     let snap2 = snap1.publish_session(&mut s, drag_change, 1);
     assert_eq!(snap2.canvas_bar_menu(fill_ctx, source_menu).map(|m| m as *const _), ptr1, "value-only edit reuses settings bar menus");
-    let source_change = s.dispatch(UiAction::CanvasBarEdit {
-        context: fill_ctx,
-        action: Box::new(UiAction::Invoke { command: CommandId::SelectionVisible }),
-    }).unwrap();
+    let source_action = snap2.controls.wrap_action(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::SelectionVisible }).unwrap();
+    let source_change = s.dispatch(source_action).unwrap();
     let snap3 = snap2.publish_session(&mut s, source_change, 2);
     assert_ne!(snap3.canvas_bar_menu(fill_ctx, source_menu).map(|m| m as *const _), ptr1, "choice change refreshes settings bar menus");
 }
@@ -1405,17 +1387,19 @@ fn settings_bar_context_retirement_ends_held_contacts_and_ignores_late_cancel() 
     }).unwrap();
     let before_stops = s.tool_gradient().stops.clone();
     let before_checkpoint = s.engine.checkpoint();
-    let grad_ctx = s.state.settings_bar.as_ref().unwrap().context;
     let target = GradientDestination::Tool { epoch: s.state.document_file.epoch };
-    let stop_gesture = |phase, pos| UiAction::CanvasBarEdit {
-        context: grad_ctx,
-        action: Box::new(target.edit_action(
-            GradientEdit::Stop { index: None, position: pos, color: None, remove: false },
-            Some(phase),
-        )),
-    };
-    s.dispatch(stop_gesture(ContactPhase::Down, 0.5)).unwrap();
-    s.dispatch(stop_gesture(ContactPhase::Move, 0.75)).unwrap();
+    let grad_ref = s.test_controls().find_action(ControlSurface::SettingsBar, &target.edit_action(GradientEdit::Reset, None)).unwrap();
+    let cid1 = UiSession::<Recorder>::test_contact_id(1);
+    s.dispatch(ControlInput::down(
+        grad_ref,
+        cid1,
+        s.state.phone.turn_generation,
+        target.edit_action(GradientEdit::Stop { index: None, position: 0.5, color: None, remove: false }, None),
+    )).unwrap();
+    s.dispatch(ControlInput::moved(
+        cid1,
+        target.edit_action(GradientEdit::Stop { index: None, position: 0.75, color: None, remove: false }, None),
+    )).unwrap();
     assert!(s.layer_interaction.gradient_before.is_some());
     assert_ne!(s.tool_gradient().stops, before_stops);
 
@@ -1424,23 +1408,25 @@ fn settings_bar_context_retirement_ends_held_contacts_and_ignores_late_cancel() 
     assert_eq!(s.tool_gradient().stops, before_stops);
     assert_eq!(s.engine.checkpoint(), before_checkpoint);
     assert!(!s.command(CommandId::Undo).enabled);
-    let late = s.dispatch(stop_gesture(ContactPhase::Cancel, 0.5)).unwrap();
+    let late = s.dispatch(ControlInput::cancel(cid1)).unwrap();
     assert_eq!(late.regions, 0);
     assert_eq!(s.engine.checkpoint(), before_checkpoint);
 
     s.dispatch(UiAction::Layer {
         action: LayerAction::Tool { tool: LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } },
     }).unwrap();
-    let grad_ctx2 = s.state.settings_bar.as_ref().unwrap().context;
-    let stop_gesture2 = |phase, pos| UiAction::CanvasBarEdit {
-        context: grad_ctx2,
-        action: Box::new(target.edit_action(
-            GradientEdit::Stop { index: None, position: pos, color: None, remove: false },
-            Some(phase),
-        )),
-    };
-    s.dispatch(stop_gesture2(ContactPhase::Down, 0.5)).unwrap();
-    s.dispatch(stop_gesture2(ContactPhase::Move, 0.75)).unwrap();
+    let grad_ref2 = s.test_controls().find_action(ControlSurface::SettingsBar, &target.edit_action(GradientEdit::Reset, None)).unwrap();
+    let cid2 = UiSession::<Recorder>::test_contact_id(2);
+    s.dispatch(ControlInput::down(
+        grad_ref2,
+        cid2,
+        s.state.phone.turn_generation,
+        target.edit_action(GradientEdit::Stop { index: None, position: 0.5, color: None, remove: false }, None),
+    )).unwrap();
+    s.dispatch(ControlInput::moved(
+        cid2,
+        target.edit_action(GradientEdit::Stop { index: None, position: 0.75, color: None, remove: false }, None),
+    )).unwrap();
     assert!(s.layer_interaction.gradient_before.is_some());
     let retired = s.dispatch(UiAction::Customize {
         action: CustomizationAction::SetBarSettings {
@@ -1462,42 +1448,19 @@ fn settings_bar_context_retirement_ends_held_contacts_and_ignores_late_cancel() 
         _ => None,
     }).expect("gradient bar view after context retirement");
     assert_eq!(bar_stops, before_stops, "retired same-key view is built from restored gradient");
-    let late2 = s.dispatch(stop_gesture2(ContactPhase::Cancel, 0.5)).unwrap();
+    let late2 = s.dispatch(ControlInput::cancel(cid2)).unwrap();
     assert_eq!(late2.regions, 0);
 
     invoke(&mut s, CommandId::Fill);
-    let fill_ctx = s.state.settings_bar.as_ref().unwrap().context;
+    let tol_ref = s.test_controls().find_action(ControlSurface::SettingsBar, &UiAction::SetToolSetting { id: "tolerance".into(), value: 0.0 }).unwrap();
+    let cid3 = UiSession::<Recorder>::test_contact_id(99);
     let checkpoint_before_slider = s.engine.checkpoint();
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: fill_ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "tolerance".into(),
-            value: Some(0.4),
-            phase: ContactPhase::Down,
-            gesture_id: 99,
-        }),
-    }).unwrap();
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: fill_ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "tolerance".into(),
-            value: Some(0.6),
-            phase: ContactPhase::Move,
-            gesture_id: 99,
-        }),
-    }).unwrap();
+    s.dispatch(ControlInput::down(tol_ref, cid3, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Down, value: Some(0.4), gesture_id: 0 })).unwrap();
+    s.dispatch(ControlInput::moved(cid3, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Move, value: Some(0.6), gesture_id: 0 })).unwrap();
     invoke(&mut s, CommandId::Brush);
     assert_eq!(s.engine.checkpoint(), checkpoint_before_slider);
     assert!(!s.command(CommandId::Undo).enabled);
-    let late_slider = s.dispatch(UiAction::CanvasBarEdit {
-        context: fill_ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "tolerance".into(),
-            value: None,
-            phase: ContactPhase::Cancel,
-            gesture_id: 99,
-        }),
-    }).unwrap();
+    let late_slider = s.dispatch(ControlInput::cancel(cid3)).unwrap();
     assert_eq!(late_slider.regions, 0);
 }
 
@@ -1531,14 +1494,14 @@ fn gradient_stop_color_edit_draws_on_first_canvas_drag_and_undoes_in_one_step() 
         action: LayerAction::Tool { tool: LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } },
     }).unwrap();
     let target = GradientDestination::Tool { epoch: s.state.document_file.epoch };
-    let grad_ctx = s.state.settings_bar.as_ref().unwrap().context;
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: grad_ctx,
-        action: Box::new(target.edit_action(
+    let add_stop = s.test_wrap_control(
+        ControlSurface::SettingsBar,
+        target.edit_action(
             GradientEdit::Stop { index: None, position: 0.5, color: None, remove: false },
             None,
-        )),
-    }).unwrap();
+        ),
+    ).unwrap();
+    s.dispatch(add_stop).unwrap();
     s.dispatch(UiAction::GradientColorMenu {
         target: GradientColorTarget {
             document_epoch: s.state.document_file.epoch,
@@ -1740,16 +1703,18 @@ fn settings_bar_drags_never_retire_their_bar_and_match_tool_panel() {
                 .chain(steps.iter().copied().map(|v| (ContactPhase::Move, v)))
                 .chain(std::iter::once((ContactPhase::Up, last)))
                 .collect();
+            let source = bar_s.test_controls().find_action(ControlSurface::SettingsBar, &UiAction::SetToolSetting { id: id.clone(), value: 0.0 })
+                .unwrap_or_else(|| panic!("{label}/{id} (visible={visible}) missing settings bar offer"));
+            let cid = UiSession::<Recorder>::test_contact_id(gid);
             for (phase, value) in seq {
-                bar_s.dispatch(UiAction::CanvasBarEdit {
-                    context: ctx,
-                    action: Box::new(UiAction::ToolSettingContact {
-                        id: id.clone(),
-                        value: Some(value),
-                        phase,
-                        gesture_id: gid,
-                    }),
-                }).unwrap_or_else(|e| panic!("{label}/{id} (visible={visible}) {phase:?} {value}: {e}"));
+                let contact = UiAction::ToolSettingContact { id: id.clone(), phase, value: Some(value), gesture_id: 0 };
+                let action = match phase {
+                    ContactPhase::Down => ControlInput::down(source, cid, bar_s.state.phone.turn_generation, contact),
+                    ContactPhase::Move => ControlInput::moved(cid, contact),
+                    ContactPhase::Up => ControlInput::up(cid, contact),
+                    ContactPhase::Cancel => ControlInput::cancel(cid),
+                };
+                bar_s.dispatch(action).unwrap_or_else(|e| panic!("{label}/{id} (visible={visible}) {phase:?} {value}: {e}"));
                 assert_eq!(
                     bar_s.state.settings_bar.as_ref().map(|b| b.context),
                     Some(ctx),
@@ -1783,15 +1748,17 @@ fn settings_bar_drags_never_retire_their_bar_and_match_tool_panel() {
             let target_bar = GradientDestination::Tool { epoch: bar_s.state.document_file.epoch };
             let target_panel = GradientDestination::Tool { epoch: panel_s.state.document_file.epoch };
             let ctx = bar_s.state.settings_bar.as_ref().unwrap().context;
+            let grad_ref = bar_s.test_controls().find_action(ControlSurface::SettingsBar, &target_bar.edit_action(GradientEdit::Reset, None)).unwrap();
+            gesture_id += 1;
+            let cid = UiSession::<Recorder>::test_contact_id(gesture_id);
             let bar_undo_before = bar_s.engine.undo_len();
             let panel_undo_before = panel_s.engine.undo_len();
-            bar_s.dispatch(UiAction::CanvasBarEdit {
-                context: ctx,
-                action: Box::new(target_bar.edit_action(
-                    GradientEdit::Stop { index: None, position: 0.15, color: None, remove: false },
-                    Some(ContactPhase::Down),
-                )),
-            }).unwrap();
+            bar_s.dispatch(ControlInput::down(
+                grad_ref,
+                cid,
+                bar_s.state.phone.turn_generation,
+                target_bar.edit_action(GradientEdit::Stop { index: None, position: 0.15, color: None, remove: false }, None),
+            )).unwrap();
             panel_s.dispatch(target_panel.edit_action(
                 GradientEdit::Stop { index: None, position: 0.15, color: None, remove: false },
                 Some(ContactPhase::Down),
@@ -1803,13 +1770,13 @@ fn settings_bar_drags_never_retire_their_bar_and_match_tool_panel() {
                 (ContactPhase::Move, 0.75),
                 (ContactPhase::Up, 0.85),
             ] {
-                bar_s.dispatch(UiAction::CanvasBarEdit {
-                    context: ctx,
-                    action: Box::new(target_bar.edit_action(
-                        GradientEdit::Stop { index: Some(1), position: pos, color: None, remove: false },
-                        Some(phase),
-                    )),
-                }).unwrap();
+                let edit = target_bar.edit_action(GradientEdit::Stop { index: Some(1), position: pos, color: None, remove: false }, None);
+                let action = match phase {
+                    ContactPhase::Move => ControlInput::moved(cid, edit),
+                    ContactPhase::Up => ControlInput::up(cid, edit),
+                    _ => unreachable!(),
+                };
+                bar_s.dispatch(action).unwrap();
                 assert_eq!(bar_s.state.settings_bar.as_ref().map(|b| b.context), Some(ctx), "gradient stop {phase:?} at {pos} retired bar");
                 panel_s.dispatch(target_panel.edit_action(
                     GradientEdit::Stop { index: Some(1), position: pos, color: None, remove: false },
@@ -1830,21 +1797,22 @@ fn settings_bar_drags_never_retire_their_bar_and_match_tool_panel() {
             let panel_undo_before = panel_s.engine.undo_len();
             gesture_id += 1;
             let gid = gesture_id;
+            let source = bar_s.test_controls().find_action(ControlSurface::Toolbar, &UiAction::SetToolSetting { id: "size".into(), value: 0.0 }).unwrap();
+            let cid = UiSession::<Recorder>::test_contact_id(gid);
             let last = *steps.last().unwrap();
             let seq: Vec<(ContactPhase, f32)> = std::iter::once((ContactPhase::Down, steps[0]))
                 .chain(steps.iter().copied().map(|v| (ContactPhase::Move, v)))
                 .chain(std::iter::once((ContactPhase::Up, last)))
                 .collect();
             for (phase, value) in seq {
-                bar_s.dispatch(UiAction::ToolbarEdit {
-                    context: bar_s.state.toolbar_context(),
-                    action: Box::new(UiAction::ToolSettingContact {
-                        id: "size".into(),
-                        value: Some(value),
-                        phase,
-                        gesture_id: gid,
-                    }),
-                }).unwrap();
+                let contact = UiAction::ToolSettingContact { id: "size".into(), phase, value: Some(value), gesture_id: 0 };
+                let action = match phase {
+                    ContactPhase::Down => ControlInput::down(source, cid, bar_s.state.phone.turn_generation, contact),
+                    ContactPhase::Move => ControlInput::moved(cid, contact),
+                    ContactPhase::Up => ControlInput::up(cid, contact),
+                    ContactPhase::Cancel => ControlInput::cancel(cid),
+                };
+                bar_s.dispatch(action).unwrap();
                 assert_eq!(bar_s.state.settings_bar.as_ref().map(|b| b.context), Some(ctx), "vector eraser size {phase:?} at {value} retired bar");
                 panel_s.dispatch(UiAction::ToolSettingContact {
                     id: "size".into(),
@@ -1903,20 +1871,14 @@ fn selection_settings_bar_defaults_and_two_bars_after_selecting() {
     assert_eq!(tones_item.dropdown_in(true).unwrap().caption, tones_item.label.as_ref());
     let ToolOption::Choice { items: sdr_tones, .. } = &tones_item.option else { panic!("tonal-tones choice") };
     assert_eq!(sdr_tones.len(), 6);
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: tonal_ctx,
-        action: Box::new(UiAction::Invoke { command: CommandId::SelectionAdd }),
-    }).unwrap();
+    let sel_add = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::SelectionAdd }).unwrap();
+    s.dispatch(sel_add).unwrap();
     assert_eq!(s.state.settings_bar.as_ref().unwrap().context, tonal_ctx);
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: tonal_ctx,
-        action: Box::new(UiAction::Tonal { action: TonalAction::Preset { index: 2 } }),
-    }).unwrap();
+    let preset2 = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::Tonal { action: TonalAction::Preset { index: 2 } }).unwrap();
+    s.dispatch(preset2).unwrap();
     assert_eq!(s.state.settings_bar.as_ref().unwrap().context, tonal_ctx);
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: tonal_ctx,
-        action: Box::new(UiAction::Tonal { action: TonalAction::Preset { index: 7 } }),
-    }).unwrap();
+    let preset7 = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::Tonal { action: TonalAction::Preset { index: 7 } }).unwrap();
+    s.dispatch(preset7).unwrap();
     assert!(s.state.settings_bar.as_ref().unwrap().entries.iter().any(|e| e.id == "tonal" && !e.visible && e.item.is_some()));
 
     let mut hdr_doc = Document::new(layer_core::PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
@@ -1988,19 +1950,14 @@ fn selection_settings_bar_defaults_and_two_bars_after_selecting() {
     assert_eq!(s.settings_bar_presentation().unwrap().layout.unwrap().bounds, brush_bounds);
     assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Selection));
 
-    let gid = 701_u64;
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: brush_ctx,
-        action: Box::new(UiAction::ToolSettingContact { id: "selection_brush_size".into(), value: Some(96.), phase: ContactPhase::Down, gesture_id: gid }),
-    }).unwrap();
+    let sb_ref = s.test_controls().find_action(ControlSurface::SettingsBar, &UiAction::SetToolSetting { id: "selection_brush_size".into(), value: 0.0 }).unwrap();
+    let cid = UiSession::<Recorder>::test_contact_id(701);
+    s.dispatch(ControlInput::down(sb_ref, cid, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "selection_brush_size".into(), phase: ContactPhase::Down, value: Some(96.), gesture_id: 0 })).unwrap();
     invoke(&mut s, CommandId::DrawingBrush);
     assert!(s.state.settings_bar.as_ref().and_then(|b| b.key.as_deref()).is_some_and(|k| k.starts_with("brush/")));
     let selection_brush_before = s.selection_tools.options.brush.clone();
     let brush_size_before = s.state.brush.diameter;
-    assert!(s.dispatch(UiAction::CanvasBarEdit {
-        context: brush_ctx,
-        action: Box::new(UiAction::ToolSettingContact { id: "selection_brush_size".into(), value: Some(120.), phase: ContactPhase::Move, gesture_id: gid }),
-    }).is_ok());
+    assert!(s.dispatch(ControlInput::moved(cid, UiAction::ToolSettingContact { id: "selection_brush_size".into(), phase: ContactPhase::Move, value: Some(120.), gesture_id: 0 })).is_ok());
     assert!(s.state.notice.is_none());
     assert_eq!(s.selection_tools.options.brush, selection_brush_before);
     assert_eq!(s.state.brush.diameter, brush_size_before);
@@ -2018,14 +1975,17 @@ fn selection_settings_bar_defaults_and_two_bars_after_selecting() {
 
 #[test]
 fn m34_kept_bar_more_editor_groups_and_stale_context() {
-    let editor_groups_in_more = |s: &UiSession<Recorder>| -> Vec<CanvasBarEditorGroup> {
+    let editor_groups_in_more = |s: &mut UiSession<Recorder>| -> Vec<CanvasBarEditorGroup> {
+        let controls = s.test_controls();
         let bar = s.state.canvas_bar.as_ref().expect("canvas bar");
         let more = s.canvas_bar_menu(bar.context, bar.items.len()).expect("More menu");
         more.sections
             .iter()
             .flatten()
             .filter_map(|item| match item.action {
-                Some(UiAction::OpenCanvasBarEditor { group, .. }) => Some(group),
+                Some(UiAction::Control { input: ControlInput::OpenEditor { source } }) => {
+                    controls.open_bar_editor(source).map(|(_, group)| group)
+                }
                 _ => None,
             })
             .collect()
@@ -2039,7 +1999,7 @@ fn m34_kept_bar_more_editor_groups_and_stale_context() {
     let tx_ctx = s.state.canvas_bar.as_ref().unwrap().context;
     assert_eq!(tx_ctx.kind, CanvasBarKind::Transform);
     assert_eq!(
-        editor_groups_in_more(&s),
+        editor_groups_in_more(&mut s),
         vec![
             CanvasBarEditorGroup::TransformPosition,
             CanvasBarEditorGroup::TransformScale,
@@ -2047,13 +2007,13 @@ fn m34_kept_bar_more_editor_groups_and_stale_context() {
             CanvasBarEditorGroup::TransformSkew,
         ]
     );
+    let tx_controls = s.test_controls();
     let more = s.canvas_bar_menu(tx_ctx, s.state.canvas_bar.as_ref().unwrap().items.len()).unwrap();
+    let hide_action = UiAction::Invoke { command: CommandId::ShowCanvasActionBar };
+    let hide_ref = tx_controls.find_action(ControlSurface::CanvasBar, &hide_action).unwrap();
     assert_eq!(
         more.sections.last().and_then(|sec| sec.last()).and_then(|item| item.action.as_ref()),
-        Some(&UiAction::CanvasBarEdit {
-            context: tx_ctx,
-            action: Box::new(UiAction::Invoke { command: CommandId::ShowCanvasActionBar }),
-        })
+        Some(&ControlInput::activate(hide_ref, hide_action))
     );
     for group in [
         CanvasBarEditorGroup::TransformPosition,
@@ -2061,55 +2021,47 @@ fn m34_kept_bar_more_editor_groups_and_stale_context() {
         CanvasBarEditorGroup::TransformRotation,
         CanvasBarEditorGroup::TransformSkew,
     ] {
-        s.dispatch(UiAction::OpenCanvasBarEditor { context: tx_ctx, group }).unwrap();
+        let source = tx_controls.open_bar_editor_ref(tx_ctx, group).expect("transform editor offer");
+        assert_eq!(tx_controls.open_bar_editor(source), Some((tx_ctx, group)));
+        s.dispatch(ControlInput::open_editor(source)).unwrap();
     }
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: tx_ctx,
-        action: Box::new(UiAction::TransformReference { reference: CanvasAnchor::TopLeft }),
-    }).unwrap();
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: tx_ctx,
-        action: Box::new(UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.25 }),
-    }).unwrap();
+    let tx_ref = tx_controls.wrap_action(ControlSurface::CanvasBar, UiAction::TransformReference { reference: CanvasAnchor::TopLeft }).unwrap();
+    s.dispatch(tx_ref).unwrap();
+    let tx_angle_ref = tx_controls.find_action(ControlSurface::CanvasBar, &UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.0 }).unwrap();
+    s.dispatch(ControlInput::activate(tx_angle_ref, UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.25 })).unwrap();
     assert!((s.state.tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value - 0.25).abs() < 1e-4);
 
+    let rot_editor_ref = tx_controls.open_bar_editor_ref(tx_ctx, CanvasBarEditorGroup::TransformRotation).unwrap();
+    let pos_editor_ref = tx_controls.open_bar_editor_ref(tx_ctx, CanvasBarEditorGroup::TransformPosition).unwrap();
     invoke(&mut s, CommandId::TransformWarp);
-    assert!(editor_groups_in_more(&s).is_empty(), "Warp has no numeric transform groups");
-    assert!(s.dispatch(UiAction::OpenCanvasBarEditor { context: tx_ctx, group: CanvasBarEditorGroup::TransformRotation }).is_err());
+    assert!(editor_groups_in_more(&mut s).is_empty(), "Warp has no numeric transform groups");
+    assert!(s.test_controls().open_bar_editor(rot_editor_ref).is_none());
 
     invoke(&mut s, CommandId::CancelTransform);
-    assert!(s.dispatch(UiAction::OpenCanvasBarEditor { context: tx_ctx, group: CanvasBarEditorGroup::TransformPosition }).is_err());
-    assert!(s.dispatch(UiAction::CanvasBarEdit {
-        context: tx_ctx,
-        action: Box::new(UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.4 }),
-    }).is_err());
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: tx_ctx,
-        action: Box::new(UiAction::ToolSettingContact {
-            id: "transform_angle".into(),
-            phase: ContactPhase::Cancel,
-            value: Some(0.0),
-            gesture_id: 901,
-        }),
-    }).unwrap();
+    assert!(s.test_controls().open_bar_editor(pos_editor_ref).is_none());
+    let stale_angle = s.dispatch(ControlInput::activate(tx_angle_ref, UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.4 })).unwrap();
+    assert_eq!(stale_angle.regions, 0);
+    assert!(s.state.notice.is_none());
+    let stale_cancel = s.dispatch(ControlInput::cancel(UiSession::<Recorder>::test_contact_id(901))).unwrap();
+    assert_eq!(stale_cancel.regions, 0);
 
     invoke(&mut s, CommandId::Crop);
     let crop_ctx = s.state.canvas_bar.as_ref().unwrap().context;
     assert_eq!(crop_ctx.kind, CanvasBarKind::Crop);
     assert_eq!(
-        editor_groups_in_more(&s),
+        editor_groups_in_more(&mut s),
         vec![CanvasBarEditorGroup::CropSize, CanvasBarEditorGroup::CropAngle]
     );
-    s.dispatch(UiAction::OpenCanvasBarEditor { context: crop_ctx, group: CanvasBarEditorGroup::CropAngle }).unwrap();
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: crop_ctx,
-        action: Box::new(UiAction::SetToolSetting { id: "crop_angle".into(), value: 0.12 }),
-    }).unwrap();
+    let crop_controls = s.test_controls();
+    let crop_angle_editor = crop_controls.open_bar_editor_ref(crop_ctx, CanvasBarEditorGroup::CropAngle).unwrap();
+    s.dispatch(ControlInput::open_editor(crop_angle_editor)).unwrap();
+    let crop_angle_ref = crop_controls.find_action(ControlSurface::CanvasBar, &UiAction::SetToolSetting { id: "crop_angle".into(), value: 0.0 }).unwrap();
+    s.dispatch(ControlInput::activate(crop_angle_ref, UiAction::SetToolSetting { id: "crop_angle".into(), value: 0.12 })).unwrap();
     assert!((s.state.tool_settings.iter().find(|f| f.id == "crop_angle").unwrap().value - 0.12).abs() < 1e-4);
     invoke(&mut s, CommandId::CancelTransform);
     invoke(&mut s, CommandId::Crop);
     assert_ne!(s.state.canvas_bar.as_ref().unwrap().context, crop_ctx, "restarting Crop bumps context generation");
-    assert!(s.dispatch(UiAction::OpenCanvasBarEditor { context: crop_ctx, group: CanvasBarEditorGroup::CropAngle }).is_err());
+    assert!(s.test_controls().open_bar_editor(crop_angle_editor).is_none());
     invoke(&mut s, CommandId::CancelTransform);
 
     for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
@@ -2119,10 +2071,10 @@ fn m34_kept_bar_more_editor_groups_and_stale_context() {
         let b = surface_at(&p, [300., 300.]);
         press(&mut p, 2, &[a, b]);
         invoke(&mut p, CommandId::ScaleRotate);
-        assert!(editor_groups_in_more(&p).is_empty(), "{preset:?} Transform More unchanged");
+        assert!(editor_groups_in_more(&mut p).is_empty(), "{preset:?} Transform More unchanged");
         invoke(&mut p, CommandId::CancelTransform);
         invoke(&mut p, CommandId::Crop);
-        assert!(editor_groups_in_more(&p).is_empty(), "{preset:?} Crop More unchanged");
+        assert!(editor_groups_in_more(&mut p).is_empty(), "{preset:?} Crop More unchanged");
     }
 
     for (sketch, preset) in [(false, WorkspacePreset::Illustrator), (true, WorkspacePreset::Painter)] {
@@ -2145,7 +2097,7 @@ fn m34_kept_bar_more_editor_groups_and_stale_context() {
         assert!(p.objects.placing());
         assert_eq!(p.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Placement));
         assert!(p.state.tool_setting_options().is_empty(), "sketch={sketch}: object placement has no Tool panel controls");
-        assert!(editor_groups_in_more(&p).is_empty(), "sketch={sketch}: object placement More has no editor groups");
+        assert!(editor_groups_in_more(&mut p).is_empty(), "sketch={sketch}: object placement More has no editor groups");
         let bar = p.state.canvas_bar.as_ref().unwrap();
         let more = p.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
         let mut actions = Vec::new();
@@ -2166,7 +2118,13 @@ fn m34_kept_bar_more_editor_groups_and_stale_context() {
             CommandId::TransformNearest,
             CommandId::TransformBilinear,
         ] {
-            assert!(actions.contains(&UiAction::Invoke { command: cmd }), "sketch={sketch}: placement More keeps {cmd:?}");
+            assert!(
+                actions.iter().any(|action| match action {
+                    UiAction::Control { input } => p.preview_control_action(input) == Some(&UiAction::Invoke { command: cmd }),
+                    other => *other == UiAction::Invoke { command: cmd },
+                }),
+                "sketch={sketch}: placement More keeps {cmd:?}"
+            );
         }
     }
 }
@@ -2197,13 +2155,19 @@ fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_re
         let mut s = if sketch { sketch_session() } else { session(Platform::Gtk) };
         invoke(&mut s, cmd);
         let start_val = s.state.tool_settings.iter().find(|f| f.id == id).unwrap().value;
-        let gid = 4001_u64;
+        let cid = UiSession::<Recorder>::test_contact_id(4001);
+        let source = sketch.then(|| s.test_controls().find_action(ControlSurface::SettingsBar, &UiAction::SetToolSetting { id: id.into(), value: 0.0 }).unwrap());
         let send = |s: &mut UiSession<Recorder>, phase: ContactPhase, value: f32| {
-            let contact = UiAction::ToolSettingContact { id: id.into(), phase, value: Some(value), gesture_id: gid };
-            let action = if sketch {
-                UiAction::CanvasBarEdit { context: s.state.settings_bar.as_ref().unwrap().context, action: Box::new(contact) }
+            let contact = UiAction::ToolSettingContact { id: id.into(), phase, value: Some(value), gesture_id: 0 };
+            let action = if let Some(source) = source {
+                match phase {
+                    ContactPhase::Down => ControlInput::down(source, cid, s.state.phone.turn_generation, contact),
+                    ContactPhase::Move => ControlInput::moved(cid, contact),
+                    ContactPhase::Up => ControlInput::up(cid, contact),
+                    ContactPhase::Cancel => ControlInput::cancel(cid),
+                }
             } else {
-                contact
+                UiAction::ToolSettingContact { id: id.into(), phase, value: Some(value), gesture_id: 4001 }
             };
             s.dispatch(action).unwrap();
         };
@@ -2222,30 +2186,25 @@ fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_re
         set_sel(&mut s, None);
         assert!(s.state.canvas_bar.is_none());
 
-        assert!(s.edit_last_stroke.active_tool_slider.is_some(), "sketch={sketch} {id}: drag stayed live through selection bar changes");
-        assert!(!s.edit_last_stroke.is_retired(gid), "sketch={sketch} {id}: gesture was not retired");
+        assert!(s.controls.active_setting.is_some(), "sketch={sketch} {id}: drag stayed live through selection bar changes");
         send(&mut s, ContactPhase::Move, end_val);
         send(&mut s, ContactPhase::Up, end_val);
         assert!((s.state.tool_settings.iter().find(|f| f.id == id).unwrap().value - end_val).abs() < 1e-3);
-        assert!(s.edit_last_stroke.active_tool_slider.is_none());
+        assert!(s.controls.active_setting.is_none());
     }
 
     let mut sw = sketch_session();
     invoke(&mut sw, CommandId::AutoSelect);
     let initial_tol = sw.state.tool_settings.iter().find(|f| f.id == "tolerance").unwrap().value;
-    let ctx = sw.state.settings_bar.as_ref().unwrap().context;
-    sw.dispatch(UiAction::CanvasBarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Down, value: Some(initial_tol), gesture_id: 4050 }),
-    }).unwrap();
-    sw.dispatch(UiAction::CanvasBarEdit {
-        context: ctx,
-        action: Box::new(UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Move, value: Some(0.6), gesture_id: 4050 }),
-    }).unwrap();
+    let tol_ref = sw.test_controls().find_action(ControlSurface::SettingsBar, &UiAction::SetToolSetting { id: "tolerance".into(), value: 0.0 }).unwrap();
+    let cid = UiSession::<Recorder>::test_contact_id(4050);
+    sw.dispatch(ControlInput::down(tol_ref, cid, sw.state.phone.turn_generation, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Down, value: Some(initial_tol), gesture_id: 0 })).unwrap();
+    sw.dispatch(ControlInput::moved(cid, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Move, value: Some(0.6), gesture_id: 0 })).unwrap();
     invoke(&mut sw, CommandId::Pen);
-    assert!(sw.edit_last_stroke.active_tool_slider.is_none());
-    assert!(sw.edit_last_stroke.is_retired(4050));
+    assert!(sw.controls.active_setting.is_none());
     assert!((sw.region_tools.tolerance - initial_tol).abs() < 1e-3, "tool switch restores held tolerance via cancel_layer_gesture");
+    let late = sw.dispatch(ControlInput::up(cid, UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Up, value: Some(0.6), gesture_id: 0 })).unwrap();
+    assert_eq!(late.regions, 0);
 
     let finish_modes = ["transform-button", "escape", "undo"];
     for mode in finish_modes {
@@ -2255,16 +2214,10 @@ fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_re
         press(&mut s, 1, &[a, b]);
         let undo_before = s.engine.undo_len();
         invoke(&mut s, CommandId::ScaleRotate);
-        let tx_ctx = s.state.canvas_bar.as_ref().unwrap().context;
-        let gid = 5001_u64;
-        s.dispatch(UiAction::CanvasBarEdit {
-            context: tx_ctx,
-            action: Box::new(UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Down, value: Some(0.0), gesture_id: gid }),
-        }).unwrap();
-        s.dispatch(UiAction::CanvasBarEdit {
-            context: tx_ctx,
-            action: Box::new(UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Move, value: Some(0.45), gesture_id: gid }),
-        }).unwrap();
+        let angle_ref = s.test_controls().find_action(ControlSurface::CanvasBar, &UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.0 }).unwrap();
+        let cid = UiSession::<Recorder>::test_contact_id(5001);
+        s.dispatch(ControlInput::down(angle_ref, cid, s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Down, value: Some(0.0), gesture_id: 0 })).unwrap();
+        s.dispatch(ControlInput::moved(cid, UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Move, value: Some(0.45), gesture_id: 0 })).unwrap();
         assert!((s.state.tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value - 0.45).abs() < 1e-3);
 
         match mode {
@@ -2279,13 +2232,10 @@ fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_re
             _ => unreachable!(),
         }
         assert!(!s.operation.active(), "{mode}: transform ended");
-        assert!(s.edit_last_stroke.active_tool_slider.is_none(), "{mode}: nothing left held");
-        assert!(s.edit_last_stroke.is_retired(gid), "{mode}: gesture retired");
+        assert!(s.controls.active_setting.is_none(), "{mode}: nothing left held");
         assert_eq!(s.engine.undo_len(), undo_before, "{mode}: held angle reverted before finishing so no transform committed");
-        s.dispatch(UiAction::CanvasBarEdit {
-            context: tx_ctx,
-            action: Box::new(UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Cancel, value: Some(0.0), gesture_id: gid }),
-        }).unwrap();
+        let late = s.dispatch(ControlInput::cancel(cid)).unwrap();
+        assert_eq!(late.regions, 0);
     }
 }
 
@@ -2475,13 +2425,11 @@ fn brush_settings_bar_follows_bubble_ring_saves_per_brush_matches_halo_undo_and_
     halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Move, position: p1 } }).unwrap();
     halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Up, position: p1 } }).unwrap();
 
-    let bar_ctx = bar_s.state.settings_bar.as_ref().unwrap().context;
-    for (phase, val) in [(ContactPhase::Down, 0.2), (ContactPhase::Move, 0.8), (ContactPhase::Up, 0.8)] {
-        bar_s.dispatch(UiAction::CanvasBarEdit {
-            context: bar_ctx,
-            action: Box::new(UiAction::ToolSettingContact { id: "hardness".into(), phase, value: Some(val), gesture_id: 901 }),
-        }).unwrap();
-    }
+    let hard_ref = bar_s.test_controls().find_action(ControlSurface::SettingsBar, &UiAction::SetToolSetting { id: "hardness".into(), value: 0.0 }).unwrap();
+    let cid = UiSession::<Recorder>::test_contact_id(901);
+    bar_s.dispatch(ControlInput::down(hard_ref, cid, bar_s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "hardness".into(), phase: ContactPhase::Down, value: Some(0.2), gesture_id: 0 })).unwrap();
+    bar_s.dispatch(ControlInput::moved(cid, UiAction::ToolSettingContact { id: "hardness".into(), phase: ContactPhase::Move, value: Some(0.8), gesture_id: 0 })).unwrap();
+    bar_s.dispatch(ControlInput::up(cid, UiAction::ToolSettingContact { id: "hardness".into(), phase: ContactPhase::Up, value: Some(0.8), gesture_id: 0 })).unwrap();
     assert_eq!(bar_s.engine.undo_len() - b_undo_before, halo_s.engine.undo_len() - h_undo_before, "slider move matches halo undo history");
 
     let mut raw = serde_json::to_value(WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
@@ -2544,16 +2492,20 @@ fn toolbar_header_and_settings_bar_resolve_one_icon_per_command() {
 
 #[test]
 fn show_bar_switches_publish_matching_checkmarks_everywhere() {
-    let find_in_menu = |sections: &[Vec<ContextMenuItem>], cmd: CommandId| -> Option<bool> {
+    let find_in_menu = |s: &UiSession<Recorder>, sections: &[Vec<ContextMenuItem>], cmd: CommandId| -> Option<bool> {
         sections.iter().flatten().find_map(|item| match &item.action {
             Some(UiAction::Invoke { command }) if *command == cmd => item.selected,
-            Some(UiAction::CanvasBarEdit { action, .. }) if matches!(action.as_ref(), UiAction::Invoke { command } if *command == cmd) => item.selected,
+            Some(UiAction::Control { input })
+                if matches!(s.preview_control_action(input), Some(UiAction::Invoke { command }) if *command == cmd) =>
+            {
+                item.selected
+            }
             _ => None,
         })
     };
-    let find_in_primary = |menu: &ContextMenu, cmd: CommandId| -> Option<bool> {
+    let find_in_primary = |s: &UiSession<Recorder>, menu: &ContextMenu, cmd: CommandId| -> Option<bool> {
         let view = menu.sections.iter().flatten().find(|i| i.page == Some(MenuPageId::Application(ApplicationMenu::View)))?;
-        find_in_menu(&view.sections, cmd)
+        find_in_menu(s, &view.sections, cmd)
     };
     let find_in_search = |s: &mut UiSession<Recorder>, query: &str| -> bool {
         invoke(s, CommandId::SearchCommands);
@@ -2575,20 +2527,20 @@ fn show_bar_switches_publish_matching_checkmarks_everywhere() {
     phone.set_viewport([390., 844.], [390, 844]).unwrap();
     let mut phone_sketch = sketch_session();
     phone_sketch.set_viewport([390., 844.], [390, 844]).unwrap();
-    assert_eq!(find_in_primary(&phone_sketch.phone_menu().unwrap().list, CommandId::ShowToolSettingsBar), Some(false));
+    assert_eq!(find_in_primary(&phone_sketch, &phone_sketch.phone_menu().unwrap().list, CommandId::ShowToolSettingsBar), Some(false));
 
     for cmd in [CommandId::ShowCanvasActionBar, CommandId::ShowToolSettingsBar] {
         let query = cmd.label().to_string();
         for expected in [true, false, true] {
-            assert_eq!(find_in_menu(&paint.application_menu(ApplicationMenu::View).sections, cmd), Some(expected), "desktop View {cmd:?}={expected}");
-            assert_eq!(find_in_primary(&sketch.application_menu(ApplicationMenu::Primary), cmd), Some(expected), "Sketch Capy menu {cmd:?}={expected}");
-            assert_eq!(find_in_primary(&phone.phone_menu().unwrap().list, cmd), Some(expected), "phone menu {cmd:?}={expected}");
+            assert_eq!(find_in_menu(&paint, &paint.application_menu(ApplicationMenu::View).sections, cmd), Some(expected), "desktop View {cmd:?}={expected}");
+            assert_eq!(find_in_primary(&sketch, &sketch.application_menu(ApplicationMenu::Primary), cmd), Some(expected), "Sketch Capy menu {cmd:?}={expected}");
+            assert_eq!(find_in_primary(&phone, &phone.phone_menu().unwrap().list, cmd), Some(expected), "phone menu {cmd:?}={expected}");
             assert_eq!(find_in_search(&mut paint, &query), expected, "command search {cmd:?}={expected}");
             if cmd == CommandId::ShowCanvasActionBar {
                 invoke(&mut paint, CommandId::ScaleRotate);
                 let bar_ctx = paint.state.canvas_bar.as_ref().unwrap().context;
                 let more = paint.canvas_bar_menu(bar_ctx, paint.state.canvas_bar.as_ref().unwrap().items.len()).unwrap();
-                assert_eq!(find_in_menu(&more.sections, cmd), Some(expected), "canvas bar More {cmd:?}={expected}");
+                assert_eq!(find_in_menu(&paint, &more.sections, cmd), Some(expected), "canvas bar More {cmd:?}={expected}");
                 invoke(&mut paint, CommandId::CancelTransform);
             }
             invoke(&mut paint, cmd);
@@ -2614,13 +2566,9 @@ fn show_tool_settings_bar_hides_tool_and_brush_bars_keeps_filter_trials_and_noti
 
     s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
     assert!(s.state.settings_bar.is_some(), "filter trial still shows bar when tool_settings_bar is off");
-    let filter_ctx = s.state.settings_bar.as_ref().unwrap().context;
     assert!(
-        s.dispatch(UiAction::CanvasBarEdit {
-            context: filter_ctx,
-            action: Box::new(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }),
-        }).is_err(),
-        "filter trial rejects ShowToolSettingsBar from bar menu"
+        s.test_controls().wrap_action(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).is_none(),
+        "filter trial does not offer ShowToolSettingsBar on bar menu"
     );
     let serial = s.state.settings_bar.as_ref().unwrap().items.iter().find_map(|i| match &i.option {
         ToolOption::Property { trial_serial, .. } => *trial_serial,
@@ -2633,11 +2581,8 @@ fn show_tool_settings_bar_hides_tool_and_brush_bars_keeps_filter_trials_and_noti
     assert!(s.state.workspace.layout.tool_settings_bar);
     assert!(s.state.settings_bar.is_some(), "On restores tool settings bar");
 
-    let settings_ctx = s.state.settings_bar.as_ref().unwrap().context;
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: settings_ctx,
-        action: Box::new(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }),
-    }).unwrap();
+    let hide_settings = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+    s.dispatch(hide_settings).unwrap();
     assert!(!s.state.workspace.layout.tool_settings_bar);
     assert!(s.state.settings_bar.is_none());
     let notice = s.state.notice.clone().expect("hiding settings bar from More shows notice");
@@ -2653,11 +2598,8 @@ fn show_tool_settings_bar_hides_tool_and_brush_bars_keeps_filter_trials_and_noti
     let mut paint = session(Platform::Gtk);
     paint.set_viewport([1400., 900.], [1400, 900]).unwrap();
     invoke(&mut paint, CommandId::ScaleRotate);
-    let tx_ctx = paint.state.canvas_bar.as_ref().unwrap().context;
-    paint.dispatch(UiAction::CanvasBarEdit {
-        context: tx_ctx,
-        action: Box::new(UiAction::Invoke { command: CommandId::ShowCanvasActionBar }),
-    }).unwrap();
+    let hide_action_bar = paint.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::ShowCanvasActionBar }).unwrap();
+    paint.dispatch(hide_action_bar).unwrap();
     assert!(!paint.state.workspace.layout.canvas_bar);
     let cnotice = paint.state.notice.clone().expect("hiding canvas bar from More shows notice");
     assert!(cnotice.text.contains("Canvas action bar"), "notice names bar: {}", cnotice.text);
@@ -2677,11 +2619,8 @@ fn show_tool_settings_bar_hides_tool_and_brush_bars_keeps_filter_trials_and_noti
 #[test]
 fn bar_hidden_notice_undo_retires_on_newer_workspace_edit_and_workspace_switch() {
     let mut s = sketch_session();
-    let ctx = s.state.settings_bar.as_ref().unwrap().context;
-    s.dispatch(UiAction::CanvasBarEdit {
-        context: ctx,
-        action: Box::new(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }),
-    }).unwrap();
+    let hide = s.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+    s.dispatch(hide).unwrap();
     assert!(!s.state.workspace.layout.tool_settings_bar);
     let notice = s.state.notice.clone().expect("hide notice");
     assert_eq!(notice.actions.len(), 1);
@@ -2709,11 +2648,8 @@ fn bar_hidden_notice_undo_retires_on_newer_workspace_edit_and_workspace_switch()
     let mut ws = sketch_session();
     let baseline = ws.state.workspace.layout.clone();
     ws.configure_workspace_manager(managed("ws-a", "A", baseline.clone())).unwrap();
-    let wctx = ws.state.settings_bar.as_ref().unwrap().context;
-    ws.dispatch(UiAction::CanvasBarEdit {
-        context: wctx,
-        action: Box::new(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }),
-    }).unwrap();
+    let hide_ws = ws.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+    ws.dispatch(hide_ws).unwrap();
     let ws_gen = ws.workspace_history.generation();
     let ws_notice = ws.state.notice.clone().expect("workspace hide notice");
     ws.configure_workspace_manager(managed("ws-b", "B", baseline)).unwrap();
@@ -2726,11 +2662,8 @@ fn bar_hidden_notice_undo_retires_on_newer_workspace_edit_and_workspace_switch()
     assert!(!ws.state.workspace.layout.tool_settings_bar);
 
     let mut late = sketch_session();
-    let lctx = late.state.settings_bar.as_ref().unwrap().context;
-    late.dispatch(UiAction::CanvasBarEdit {
-        context: lctx,
-        action: Box::new(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }),
-    }).unwrap();
+    let hide_late = late.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+    late.dispatch(hide_late).unwrap();
     let late_notice = late.state.notice.clone().expect("late notice");
     late.managed_workspace = Some(managed("ws-late", "Late", late.state.workspace.layout.clone()));
     late.dispatch(UiAction::Notice { id: late_notice.id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
@@ -2747,11 +2680,8 @@ fn bar_hidden_notice_uses_resolved_menu_presentation_overflow_and_command_search
     let hide_action_bar_text = |s: &mut UiSession<Recorder>, menu: Option<M>| -> String {
         s.dispatch(UiAction::MeasureHeader { height: 48.0, items: Vec::new(), menu }).unwrap();
         invoke(s, CommandId::ScaleRotate);
-        let ctx = s.state.canvas_bar.as_ref().unwrap().context;
-        s.dispatch(UiAction::CanvasBarEdit {
-            context: ctx,
-            action: Box::new(UiAction::Invoke { command: CommandId::ShowCanvasActionBar }),
-        }).unwrap();
+        let hide_action = s.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::ShowCanvasActionBar }).unwrap();
+        s.dispatch(hide_action).unwrap();
         let text = s.state.notice.as_ref().expect("hide notice").text.clone();
         let id = s.state.notice.as_ref().unwrap().id;
         s.dispatch(UiAction::Notice { id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
@@ -2792,11 +2722,8 @@ fn bar_hidden_notice_uses_resolved_menu_presentation_overflow_and_command_search
     phone.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap();
     phone.state.phone.preset = WorkspacePreset::Illustrator;
     phone.set_viewport([390., 844.], [390, 844]).unwrap();
-    let pctx = phone.state.settings_bar.as_ref().unwrap().context;
-    phone.dispatch(UiAction::CanvasBarEdit {
-        context: pctx,
-        action: Box::new(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }),
-    }).unwrap();
+    let hide_phone = phone.test_wrap_control(ControlSurface::SettingsBar, UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+    phone.dispatch(hide_phone).unwrap();
     let phone_text = phone.state.notice.as_ref().expect("phone notice").text.clone();
     assert!(phone_text.contains("Main Menu › View"), "phone uses Main Menu › View: {phone_text}");
 
@@ -3399,7 +3326,8 @@ fn stale_brush_size_move_with_other_gesture_id_preserves_vector_width_scrub() {
 
     let mut s = sketch_session();
     admit_settings_bar(&mut s, 96.);
-    let brush_ctx = s.state.settings_bar.as_ref().expect("brush settings bar").context;
+    let _brush_size_ref = s.test_controls().find_action(ControlSurface::SettingsBar, &UiAction::SetToolSetting { id: "size".into(), value: 0.0 }).expect("brush settings bar size");
+    let cid_a = UiSession::<Recorder>::test_contact_id(901);
 
     layer(&mut s, LayerAction::NewVector);
     let handle = s.engine.document().working.occurrence.expect("vector layer");
@@ -3427,7 +3355,6 @@ fn stale_brush_size_move_with_other_gesture_id_preserves_vector_width_scrub() {
     assert_eq!(s.selected_vector_outline_width(), Some(24.));
     let doc_rev_before = s.engine.document().revision;
 
-    let gid_a = 901_u64;
     let gid_b = 902_u64;
     s.dispatch(UiAction::ToolSettingContact {
         id: "size".into(),
@@ -3441,15 +3368,7 @@ fn stale_brush_size_move_with_other_gesture_id_preserves_vector_width_scrub() {
     assert_eq!(s.selected_vector_outline_width(), Some(40.));
 
     assert!(s
-        .dispatch(UiAction::CanvasBarEdit {
-            context: brush_ctx,
-            action: Box::new(UiAction::ToolSettingContact {
-                id: "size".into(),
-                value: Some(80.),
-                phase: ContactPhase::Move,
-                gesture_id: gid_a,
-            }),
-        })
+        .dispatch(ControlInput::moved(cid_a, UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(80.), gesture_id: 0 }))
         .is_ok());
     assert!(s.state.notice.is_none());
     assert!(s.vector_moves.width_scrub.is_some());

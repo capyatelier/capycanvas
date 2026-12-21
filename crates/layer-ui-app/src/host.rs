@@ -340,6 +340,7 @@ pub(crate) struct HostState {
     pub(crate) closing_document: Option<(Arc<layer_ui::snapshot::DocumentSnapshot>, Arc<layer_ui::snapshot::DocumentSnapshot>)>,
     pub(crate) last_gallery_hero_key: u64,
     pub(crate) gallery_item_rects: RefCell<HashMap<u64, Rect>>,
+    pub(crate) has_presented_scene: bool,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -428,6 +429,7 @@ impl HostState {
             closing_document: None,
             last_gallery_hero_key: 0,
             gallery_item_rects: RefCell::new(HashMap::new()),
+            has_presented_scene: false,
         }
     }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {
@@ -508,6 +510,9 @@ impl HostState {
             .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll, self.workspace.zoom.scroll_mut(), self.phone.menu_nav.scroll_mut(), &mut self.phone.drawer_scroll]).find(|view| view.key() == key)
     }
     pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::offset_y) }
+    pub(crate) fn presented_snapshot<'a>(&'a self, layout: &'a LayoutTree) -> Option<&'a UiSnapshot> {
+        presented_snapshot_in(self.has_presented_scene, self.snapshot.as_deref(), layout)
+    }
     pub(crate) fn with_panel<R>(
         &mut self, layout: &LayoutTree, mount: MountId, scroll_offsets: &[ScrollHitOffset],
         f: impl FnOnce(&mut dyn PanelModule, &mut PanelEventCtx<'_>) -> R,
@@ -516,10 +521,12 @@ impl HostState {
         let area = crate::bubbles::bubble_work_area(self.snapshot.as_deref(), layout.resolved.as_deref(), layout.viewport);
         self.bubbles.interaction.set_work_area(area);
         let result = {
+            let snap = presented_snapshot_in(self.has_presented_scene, self.snapshot.as_deref(), layout);
             let is_primary = self.panels.is_primary(mount);
+            let control_surface = self.panels.control_surface_for(mount, snap);
             let outer_scroll = (self.panels.slot_for(mount) == Some(crate::hit::PanelSlot::Drawer(DrawerId::Phone)))
                 .then_some(&mut self.phone.drawer_scroll);
-            let mut ctx = panel_event_ctx(is_primary, self.snapshot.as_deref(), layout, mount, scroll_offsets, outer_scroll, &mut self.shell.next_action_seq, &mut self.bubbles.interaction);
+            let mut ctx = panel_event_ctx(is_primary, control_surface, snap, self.snapshot.as_deref(), layout, mount, scroll_offsets, outer_scroll, &mut self.shell.next_action_seq, &mut self.bubbles.interaction);
             f(self.panels.get_mut_by_mount(mount)?, &mut ctx)
         };
         let has_rename = self.panels.mount_has_inline_rename(mount);
@@ -614,7 +621,20 @@ impl<'a> CapyEventCtx<'a> {
     ) -> Self { Self { state, layout, origin, scroll_offsets, focused, focused_hit: None, now_ns } }
     pub(crate) fn layout(&self) -> &LayoutTree { &self.layout }
     pub(crate) fn layout_arc(&self) -> Arc<LayoutTree> { self.layout.clone() }
-    pub(crate) fn parts(&self) -> &ScenePartTables { &self.origin.as_deref().unwrap_or(&self.layout).parts }
+    pub(crate) fn hit_layout(&self) -> &LayoutTree { self.origin.as_deref().unwrap_or(&self.layout) }
+    pub(crate) fn snapshot(&self) -> Option<&UiSnapshot> { self.state.presented_snapshot(self.hit_layout()) }
+    pub(crate) fn snapshot_arc(&self) -> Option<Arc<UiSnapshot>> {
+        let layout = self.hit_layout();
+        if self.state.has_presented_scene || layout.snapshot.is_some() { layout.snapshot.clone() } else { self.state.snapshot.clone() }
+    }
+    pub(crate) fn ref_is_live(&self, source: layer_ui::ControlRef) -> bool {
+        self.state.snapshot.as_deref().is_none_or(|live| live.controls.has_ref(source))
+    }
+    pub(crate) fn wrap_live_control(&self, surface: layer_ui::ControlSurface, action: UiAction) -> Option<UiAction> {
+        let source = self.snapshot()?.controls.find_action(surface, &action)?;
+        self.ref_is_live(source).then(|| layer_ui::ControlInput::activate(source, action))
+    }
+    pub(crate) fn parts(&self) -> &ScenePartTables { &self.hit_layout().parts }
     pub(crate) fn hits(&self) -> &SceneHits { &self.layout.hits }
     pub(crate) fn rect_of(&self, hit: LocalHit) -> Option<Rect> { self.layout.hits.rect_of(self.scroll_offsets, &hit) }
 
@@ -623,19 +643,35 @@ impl<'a> CapyEventCtx<'a> {
     pub(crate) fn focused_hit(&self) -> Option<LocalHit> { self.focused_hit }
     pub(crate) fn focused(&self) -> Option<NodeId> { self.focused }
 
-    pub(crate) fn tool_click(&mut self, declared: Option<(layer_ui::DrawerAnchor, &UiAction)>, event: &ctk::PointerEvent) -> Option<ctk::Update<AppIntent>> {
-        let (_, action) = declared?;
-        event.is_double_click().then(|| ctk::Update::intent(AppIntent::from(action.clone())))
+    pub(crate) fn tool_click(
+        &mut self,
+        surface: layer_ui::ControlSurface,
+        declared: Option<(layer_ui::DrawerAnchor, &UiAction)>,
+        fallback: Option<layer_ui::ControlInput>,
+        event: &ctk::PointerEvent,
+    ) -> Option<ctk::Update<AppIntent>> {
+        let (anchor, raw) = declared?;
+        if !event.is_double_click() { return None; }
+        let source = self.snapshot()?.controls.surface(surface)?.find_tile_double_click(anchor, raw)?;
+        if !self.ref_is_live(source) { return None; }
+        Some(ctk::Update::intent(AppIntent::from(layer_ui::ControlInput::double_tap(source, raw.clone(), fallback))))
     }
 
     pub(crate) fn click_panel_hit(&mut self, hit: LocalHit, event: &ctk::PointerEvent) -> Option<ctk::Update<AppIntent>> {
-        let snap = self.state.snapshot.clone();
-        let declared = match self.parts().panel(hit) {
-            Some((panel, PanelPart::ToolbarTile { tile_id, control })) => snap.as_deref().and_then(|snap| snap.toolbar_tile(panel, tile_id, control))
-                .and_then(|view| Some((layer_ui::DrawerAnchor::Tile { panel, tile: tile_id }, view.double_click.as_ref()?))),
-            _ => None,
+        let snap = self.snapshot_arc();
+        let (declared, fallback) = match self.parts().panel(hit) {
+            Some((panel, PanelPart::ToolbarTile { tile_id, control })) => {
+                let raw = UiAction::ActivateTile { panel, tile: tile_id };
+                let fb = snap.as_deref()
+                    .and_then(|s| s.controls.find_action(layer_ui::ControlSurface::WorkspaceTiles, &raw))
+                    .map(|source| layer_ui::ControlInput::Activate { source, action: Box::new(raw) });
+                let dc = snap.as_deref().and_then(|snap| snap.toolbar_tile(panel, tile_id, control))
+                    .and_then(|view| Some((layer_ui::DrawerAnchor::Tile { panel, tile: tile_id }, view.double_click.as_ref()?)));
+                (dc, fb)
+            }
+            _ => (None, None),
         };
-        self.tool_click(declared, event).or_else(|| self.activate_panel_hit(hit))
+        self.tool_click(layer_ui::ControlSurface::WorkspaceTiles, declared, fallback, event).or_else(|| self.activate_panel_hit(hit))
     }
 
     pub(crate) fn activate_panel_hit(&mut self, hit: LocalHit) -> Option<ctk::Update<AppIntent>> {
@@ -653,21 +689,27 @@ impl<'a> CapyEventCtx<'a> {
         }
         let rect = self.layout.hits.visible_rect(self.scroll_offsets, |h| *h == hit)?;
         let (panel, part) = self.parts().panel(hit)?;
+        let snap = self.snapshot_arc()?;
         if panel == Panel::Layers && !crate::panels::layers::row_control_is_live(&part, self.state.snapshot.as_deref()?) {
             return Some(ctk::Update::ignored());
         }
         if let PanelPart::ToolbarTile { tile_id, control } = part {
-            let snap = self.state.snapshot.as_deref()?;
             let view = snap.toolbar_tile(panel, tile_id, control)?;
             if !view.enabled && !view.has_variants { return None; }
             if view.menu {
                 let node = crate::panel_ctx::scoped_panel_node((!self.state.panels.is_primary(hit.mount)).then_some(hit.mount),
                     a11y::toolbar_tile_node_id(panel, tile_id));
-                return crate::popup::tool_menu(snap, layer_ui::DrawerAnchor::Tile { panel, tile: tile_id }, rect, (hit.mount, Some(node)))
+                return crate::popup::tool_menu(&snap, layer_ui::DrawerAnchor::Tile { panel, tile: tile_id }, rect, (hit.mount, Some(node)))
                     .map(ctk::Update::intent);
             }
             if control.slider().is_none() {
-                return Some(ctk::Update::intent(AppIntent::from(UiAction::ActivateTile { panel, tile: tile_id })));
+                let raw = UiAction::ActivateTile { panel, tile: tile_id };
+                let Some(source) = snap.controls.find_action(layer_ui::ControlSurface::WorkspaceTiles, &raw) else {
+                    debug_assert!(false, "enabled toolbar tile ({panel:?}, {tile_id}) has no live binding");
+                    return Some(ctk::Update::consumed());
+                };
+                if !self.ref_is_live(source) { return Some(ctk::Update::consumed()); }
+                return Some(ctk::Update::intent(AppIntent::from(layer_ui::ControlInput::activate(source, raw))));
             }
         }
         self.activate_panel_part(hit.mount, &part, rect)
@@ -683,8 +725,7 @@ impl<'a> CapyEventCtx<'a> {
     }
 
     pub(crate) fn activate_panel_part(&mut self, mount: MountId, part: &PanelPart, rect: Rect) -> Option<ctk::Update<AppIntent>> {
-        let bar_ctx = crate::panels::tool_settings::settings_bar_edit_context(self.state, &self.layout, mount);
-        let update = match part {
+        match part {
             PanelPart::LayerBlendButton { document_id, layer_id, node } => {
                 let key = AppPopupKey::LayerBlend { document_id: document_id.clone(), layer_id: *layer_id, opener_mount: mount };
                 key.published_model(self.state.snapshot.as_deref()?).map(|_| ctk::Update::intent(
@@ -705,36 +746,41 @@ impl<'a> CapyEventCtx<'a> {
             }
             PanelPart::Menu { .. } => crate::panels::menu_part_update(part, rect, mount, self.state.snapshot.as_deref()?),
             other => other.button_action().cloned().map(|action| ctk::Update::intent(AppIntent::from(action))),
-        };
-        update.map(|u| crate::panels::tool_settings::wrap_settings_bar_update(bar_ctx, u))
+        }
     }
     pub(crate) fn now_ns(&self) -> u64 { self.now_ns }
     pub(crate) fn with_configuration_sliders(
         &mut self, mount: MountId,
         f: impl FnOnce(&mut crate::panels::AppSliderGroup, &mut PanelEventCtx<'_>) -> ctk::Update<AppIntent>,
     ) -> ctk::Update<AppIntent> {
+        let hit_layout = self.origin.as_deref().unwrap_or(&self.layout);
         let state = &mut *self.state;
-        let area = crate::bubbles::bubble_work_area(state.snapshot.as_deref(), self.layout.resolved.as_deref(), self.layout.viewport);
+        let area = crate::bubbles::bubble_work_area(state.snapshot.as_deref(), hit_layout.resolved.as_deref(), hit_layout.viewport);
         state.bubbles.interaction.set_work_area(area);
-        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), state.snapshot.as_deref(), &self.layout, mount, self.scroll_offsets, None, &mut state.shell.next_action_seq, &mut state.bubbles.interaction);
+        let snap = presented_snapshot_in(state.has_presented_scene, state.snapshot.as_deref(), hit_layout);
+        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), Some(layer_ui::ControlSurface::Toolbar), snap, state.snapshot.as_deref(), hit_layout, mount, self.scroll_offsets, None, &mut state.shell.next_action_seq, &mut state.bubbles.interaction);
         f(&mut state.configuration_sliders, &mut ctx)
     }
     pub(crate) fn with_panel(
         &mut self, mount: MountId,
         f: impl FnOnce(&mut dyn PanelModule, &mut PanelEventCtx<'_>) -> ctk::Update<AppIntent>,
     ) -> ctk::Update<AppIntent> {
-        self.state.with_panel(&self.layout, mount, self.scroll_offsets, f).unwrap_or_else(ctk::Update::ignored)
+        let hit_layout = self.origin.as_deref().unwrap_or(&self.layout);
+        self.state.with_panel(hit_layout, mount, self.scroll_offsets, f).unwrap_or_else(ctk::Update::ignored)
     }
+}
+fn presented_snapshot_in<'a>(has_presented_scene: bool, live: Option<&'a UiSnapshot>, layout: &'a LayoutTree) -> Option<&'a UiSnapshot> {
+    if has_presented_scene || layout.snapshot.is_some() { layout.snapshot.as_deref() } else { live }
 }
 #[allow(clippy::too_many_arguments)]
 fn panel_event_ctx<'a>(
-    is_primary: bool, snapshot: Option<&'a UiSnapshot>, layout: &'a LayoutTree, mount: MountId, scroll_offsets: &'a [ScrollHitOffset],
+    is_primary: bool, control_surface: Option<layer_ui::ControlSurface>, snapshot: Option<&'a UiSnapshot>, live_snapshot: Option<&'a UiSnapshot>, layout: &'a LayoutTree, mount: MountId, scroll_offsets: &'a [ScrollHitOffset],
     outer_scroll: Option<&'a mut ScrollView>,
     next_action_seq: &'a mut u64, bubbles: &'a mut layer_ui_kit::components::bubble::BubbleInteraction,
 ) -> PanelEventCtx<'a> {
     PanelEventCtx {
-        panel_mount: mount, is_primary, phone_active: layout.resolved.as_ref().is_some_and(|r| r.phone.is_some()),
-        snapshot, hits: &layout.hits, parts: &layout.parts, scroll_offsets,
+        panel_mount: mount, is_primary, control_surface, phone_active: layout.resolved.as_ref().is_some_and(|r| r.phone.is_some()),
+        snapshot, live_snapshot, hits: &layout.hits, parts: &layout.parts, scroll_offsets,
         scroll_bindings: &layout.scroll_bindings, outer_scroll, scale: layout.scale, next_action_seq, bubbles,
     }
 }
@@ -807,7 +853,10 @@ impl WorkspaceHost {
         self.ack_scene_presented_retaining(scene_seq, scene_seq);
     }
     pub fn ack_scene_presented_retaining(&mut self, scene_seq: u64, retain_from: u64) -> bool {
-        self.inputs.present(scene_seq, retain_from).is_some_and(|layout| self.sync_popup_viewport(layout.usable_viewport))
+        self.inputs.present(scene_seq, retain_from).is_some_and(|layout| {
+            self.state.has_presented_scene = true;
+            self.sync_popup_viewport(layout.usable_viewport)
+        })
     }
     pub fn ack_presented_scrolls(&mut self, scene_seq: u64, offsets: Arc<[(ScrollAreaKey, f32)]>) -> bool {
         if self.inputs.presented_seq() != scene_seq { return false; }
@@ -1065,11 +1114,7 @@ impl WorkspaceHost {
                 self.inputs.release();
             }
             if let Some(mount) = self.components.mount_id(&popover) {
-                let bar_ctx = crate::panels::tool_settings::settings_bar_edit_context(&self.state, &self.state.layout, mount);
-                let upd = crate::panels::tool_settings::wrap_settings_bar_update(
-                    bar_ctx,
-                    self.state.panels.cancel_settings_bar_popover(mount),
-                );
+                let upd = self.state.panels.cancel_settings_bar_popover(mount);
                 self.state.apply_update(&mut self.components, upd, &mut win);
             }
             self.merge_outcome(win, 0, &mut out);
@@ -1691,7 +1736,7 @@ impl WorkspaceHost {
         if let Some(out) = self.record_modifier_secondary_click(event.source, event.modifiers) {
             return merge_snapped_outcome(snapped, out);
         }
-        let geometry_seq = if snapped.is_some() { 0 } else { scene_seq };
+        let geometry_seq = if snapped.is_some() { 0 } else if scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
         let Some(layout) = self.input_layout_at(geometry_seq, if geometry_seq == 0 { None } else { captured }) else {
             return snapped.unwrap_or_default();
         };
@@ -2231,7 +2276,8 @@ impl WorkspaceHost {
     pub fn scroll_event_for_scene(&mut self, scroll: ScrollInput, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
         let now_ns = scroll.now_ns;
         let revealed = self.state.shell.observe_wheel(now_ns);
-        let Some(layout) = self.input_layout_at(scene_seq, captured) else { return UiEventOutcome { needs_rebuild: revealed, ..UiEventOutcome::default() }; };
+        let seq = if scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
+        let Some(layout) = self.input_layout_at(seq, if seq == 0 { None } else { captured }) else { return UiEventOutcome { needs_rebuild: revealed, ..UiEventOutcome::default() }; };
         let focused = self.components.focused_node();
         let win = ctk::dispatch_wheel(&mut self.components, &mut self.state, &layout.hits, &scroll, &self.scroll_offsets,
             |s, offsets| CapyEventCtx::with_layout(s, layout.clone(), offsets, focused, now_ns));
@@ -2427,7 +2473,7 @@ impl WorkspaceHost {
         let mut use_current_layout = snapped.is_some() || reversed_press;
         let geometry_seq = if use_current_layout || (!down && self.snapped_pointer_capture) {
             0
-        } else if down || scene_seq != 0 {
+        } else if scene_seq != 0 {
             scene_seq
         } else {
             self.inputs.presented_seq()
@@ -2462,7 +2508,7 @@ impl WorkspaceHost {
                         layout.parts.phone(routed.target),
                         Some(layer_ui_kit::components::header::phone::PhonePart::Slider(_) | layer_ui_kit::components::header::phone::PhonePart::SliderTrack(_))
                     ))
-                    || self.state.snapshot.as_deref().zip(layout.resolved.as_deref().and_then(|r| r.phone.as_ref()))
+                    || layout.snapshot.as_deref().zip(layout.resolved.as_deref().and_then(|r| r.phone.as_ref()))
                         .is_some_and(|(snap, phone)| self.state.phone.press_hits_slider(snap, phone, &event));
                 if !on_slider {
                     let reduced = self.state.motion.reduced_motion();
@@ -2519,7 +2565,7 @@ impl WorkspaceHost {
                 self.snapped_pointer_capture = true;
                 self.inputs.capture_for(lane, 0, layout.clone());
             } else {
-                self.inputs.capture_for(lane, scene_seq, layout.clone());
+                self.inputs.capture_for(lane, geometry_seq, layout.clone());
             }
         }
         self.prepend_chrome_contact(contact, &mut out);
@@ -2683,8 +2729,12 @@ impl WorkspaceHost {
                         out.needs_rebuild = true;
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action })));
                     }
-                    AppIntent::Session(crate::SessionCommand::Ui(UiAction::OpenCanvasBarEditor { context, group })) => {
-                        if self.state.panels.open_command_bar_editor(context, group) {
+                    AppIntent::Session(crate::SessionCommand::Ui(UiAction::Control {
+                        input: layer_ui::ControlInput::OpenEditor { source },
+                    })) => {
+                        if let Some((context, group)) = self.state.snapshot.as_deref().and_then(|s| s.controls.open_bar_editor(source))
+                            && self.state.panels.open_command_bar_editor(context, group)
+                        {
                             out.needs_rebuild = true;
                         }
                     }

@@ -556,7 +556,8 @@ fn eraser_drawer_vector_layer_exposes_and_switches_all_three_vector_eraser_modes
         let ToolOption::Choice { items, .. } = &bar.items[0].option else { panic!("expected vector-eraser-mode choice") };
         assert_eq!(items.len(), 3);
         let action = items.iter().find(|m| m.action == UiAction::Invoke { command: cmd }).unwrap().action.clone();
-        s.dispatch(UiAction::CanvasBarEdit { context: bar.context, action: Box::new(action) }).unwrap();
+        let wrapped = s.test_wrap_control(ControlSurface::SettingsBar, action).unwrap();
+        s.dispatch(wrapped).unwrap();
         assert_eq!(s.state().settings.vector_eraser, mode);
         let bar_after = s.state().settings_bar.as_ref().unwrap();
         let ToolOption::Choice { items: after, .. } = &bar_after.items[0].option else { panic!() };

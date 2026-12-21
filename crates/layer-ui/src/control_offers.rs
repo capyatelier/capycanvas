@@ -1,0 +1,1153 @@
+use super::*;
+use crate::*;
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_OFFER_REVISION: AtomicU64 = AtomicU64::new(1);
+fn alloc_offer_revision() -> u64 { NEXT_OFFER_REVISION.fetch_add(1, Ordering::Relaxed).max(1) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ControlRef { pub revision: u64, pub surface: u32, pub slot: u32 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContactId { pub stream: u64, pub serial: NonZeroU64 }
+
+impl ContactId {
+    pub const fn new(stream: u64, serial: NonZeroU64) -> Self { Self { stream, serial } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum ControlSurface {
+    PhoneGrid = 0, PhoneRails = 1, Toolbar = 2, ToolPanel = 3,
+    BrushSettings = 4, CanvasBar = 5, SettingsBar = 6, WorkspaceTiles = 7, LayerProperties = 8, PhoneMenu = 9,
+}
+
+impl ControlSurface {
+    pub const COUNT: usize = 10;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::PhoneGrid, Self::PhoneRails, Self::Toolbar, Self::ToolPanel,
+        Self::BrushSettings, Self::CanvasBar, Self::SettingsBar, Self::WorkspaceTiles, Self::LayerProperties, Self::PhoneMenu,
+    ];
+    pub const fn from_u32(v: u32) -> Option<Self> { if (v as usize) < Self::COUNT { Some(Self::ALL[v as usize]) } else { None } }
+    pub const fn index(self) -> usize { self as usize }
+    pub const fn bit(self) -> u32 { 1u32 << (self as u32) }
+}
+
+pub(crate) struct SurfaceMask;
+impl SurfaceMask {
+    pub const PHONE_GRID: u32 = ControlSurface::PhoneGrid.bit(); pub const PHONE_RAILS: u32 = ControlSurface::PhoneRails.bit();
+    pub const TOOLBAR: u32 = ControlSurface::Toolbar.bit(); pub const TOOL_PANEL: u32 = ControlSurface::ToolPanel.bit();
+    pub const BRUSH_SETTINGS: u32 = ControlSurface::BrushSettings.bit(); pub const CANVAS_BAR: u32 = ControlSurface::CanvasBar.bit();
+    pub const SETTINGS_BAR: u32 = ControlSurface::SettingsBar.bit(); pub const WORKSPACE_TILES: u32 = ControlSurface::WorkspaceTiles.bit();
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum ControlInput {
+    Activate { source: ControlRef, action: Box<UiAction> },
+    Tap { source: ControlRef },
+    DoubleTap { source: ControlRef, action: Box<UiAction>, fallback: Option<Box<ControlInput>> },
+    OpenEditor { source: ControlRef },
+    Down { source: ControlRef, id: ContactId, turn: u64, action: Box<UiAction> },
+    Move { id: ContactId, action: Box<UiAction> },
+    Up { id: ContactId, action: Box<UiAction> },
+    Cancel { id: ContactId },
+}
+
+impl ControlInput {
+    pub fn activate(source: ControlRef, action: UiAction) -> UiAction { UiAction::Control { input: Self::Activate { source, action: Box::new(action) } } }
+    pub fn tap(source: ControlRef) -> UiAction { UiAction::Control { input: Self::Tap { source } } }
+    pub fn double_tap(source: ControlRef, action: UiAction, fallback: Option<ControlInput>) -> UiAction {
+        UiAction::Control { input: Self::DoubleTap { source, action: Box::new(action), fallback: fallback.map(Box::new) } }
+    }
+    pub fn open_editor(source: ControlRef) -> UiAction { UiAction::Control { input: Self::OpenEditor { source } } }
+    pub fn down(source: ControlRef, id: ContactId, turn: u64, action: UiAction) -> UiAction { UiAction::Control { input: Self::Down { source, id, turn, action: Box::new(action) } } }
+    pub fn moved(id: ContactId, action: UiAction) -> UiAction { UiAction::Control { input: Self::Move { id, action: Box::new(action) } } }
+    pub fn up(id: ContactId, action: UiAction) -> UiAction { UiAction::Control { input: Self::Up { id, action: Box::new(action) } } }
+    pub fn cancel(id: ContactId) -> UiAction { UiAction::Control { input: Self::Cancel { id } } }
+    pub fn contact_id(&self) -> Option<ContactId> {
+        match self { Self::Down { id, .. } | Self::Move { id, .. } | Self::Up { id, .. } | Self::Cancel { id } => Some(*id), _ => None }
+    }
+    pub fn inner_action(&self) -> Option<&UiAction> {
+        match self {
+            Self::Activate { action, .. } | Self::DoubleTap { action, .. } | Self::Down { action, .. } | Self::Move { action, .. } | Self::Up { action, .. } => Some(action),
+            Self::Tap { .. } | Self::OpenEditor { .. } | Self::Cancel { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliderBinding {
+    pub binding: ToolbarNumericBinding, pub field: ToolSetting,
+    pub edit: ControlRef, pub step: ControlRef, pub reset: Option<ControlRef>, pub bookmark: Option<ControlRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ControlTarget {
+    PhoneGrid { adoption_serial: u64, document: u64, hidden: bool },
+    Toolbar { context: ToolbarContext, adoption_serial: u64 },
+    WorkspaceTiles { adoption_serial: u64, document: u64 },
+    BrushSettings { serial: u64, context: ToolbarContext },
+    CanvasBar {
+        context: CanvasBarContext, document: u64, layer: Option<u64>, mask: bool,
+        operation_serial: u64, crop_serial: u64,
+        snap: Option<(u64, u64, layer_core::authored::vector::ItemId)>,
+    },
+    SettingsBar { context: CanvasBarContext, toolbar: ToolbarContext, adoption_serial: u64 },
+    FilterBar { context: CanvasBarContext, trial_serial: u64, plan_generation: u64, editor_epoch: u64, page: Option<String>, bw_channel: u8 },
+    LayerProperties { document: u64, layer: Option<(u64, u64)> },
+    PhoneMenu { adoption_serial: u64, document: u64, route: PhoneMenuRoute },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TileMeaning {
+    Capy, Menu,
+    Control { control: ToolbarControl, transforming: bool, picking_color: bool },
+    ToolGroup { group: ToolControlGroup, variant: ToolVariant, activation: ToolVariant, picking_color: bool },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum OfferKind {
+    Action(UiAction),
+    Tile { anchor: DrawerAnchor, action: UiAction, meaning: TileMeaning, double_only: bool },
+    ToolVariant { action: UiAction, anchor: DrawerAnchor, group: ToolControlGroup },
+    HideBar(super::notices::HiddenBar, CommandId),
+    OpenBarEditor(CanvasBarContext, CanvasBarEditorGroup),
+}
+
+impl OfferKind {
+    fn template_action(&self) -> Option<&UiAction> {
+        match self {
+            Self::Action(a) | Self::Tile { action: a, .. } | Self::ToolVariant { action: a, .. } => Some(a),
+            Self::HideBar(_, _) | Self::OpenBarEditor(_, _) => None,
+        }
+    }
+    fn accepts(&self, action: &UiAction) -> bool {
+        match self {
+            Self::Action(template) => action.same_control(template),
+            Self::Tile { action: template, .. } | Self::ToolVariant { action: template, .. } => action == template,
+            Self::HideBar(_, cmd) => matches!(action, UiAction::Invoke { command } if command == cmd),
+            Self::OpenBarEditor(_, _) => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer { pub(crate) target: u32, pub(crate) kind: OfferKind }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offers { pub revision: u64, pub surface: u32, pub(crate) entries: Box<[Offer]>, pub(crate) targets: Box<[ControlTarget]> }
+
+impl Offers {
+    fn control_ref(&self, slot: usize) -> ControlRef { ControlRef { revision: self.revision, surface: self.surface, slot: slot as u32 } }
+    pub fn find_action(&self, action: &UiAction) -> Option<ControlRef> {
+        let single = |e: &Offer| !matches!(e.kind, OfferKind::Tile { double_only: true, .. });
+        self.entries.iter().position(|e| single(e) && e.kind.template_action() == Some(action))
+            .or_else(|| self.entries.iter().position(|e| single(e) && e.kind.accepts(action)))
+            .map(|slot| self.control_ref(slot))
+    }
+    pub fn find_tile_double_click(&self, anchor: DrawerAnchor, action: &UiAction) -> Option<ControlRef> {
+        self.entries.iter().position(|e| matches!(&e.kind, OfferKind::Tile { anchor: a, action: act, double_only: true, .. } if *a == anchor && act == action)).map(|s| self.control_ref(s))
+    }
+    pub fn offers_phone_tile(&self, id: u32) -> bool { self.find_action(&UiAction::Phone { action: PhoneAction::ActivateTile { id } }).is_some() }
+    pub fn offers_header_item(&self, id: u32) -> bool { self.find_action(&UiAction::ActivateHeaderItem { id }).is_some() }
+    pub(crate) fn wrap_action(&self, action: UiAction) -> Option<UiAction> {
+        (!action.is_contact_action()).then(|| self.find_action(&action).map(|s| ControlInput::activate(s, action))).flatten()
+    }
+    pub(crate) fn open_bar_editor_ref(&self, context: CanvasBarContext, group: CanvasBarEditorGroup) -> Option<ControlRef> {
+        self.entries.iter().position(|e| matches!(e.kind, OfferKind::OpenBarEditor(c, g) if c == context && g == group)).map(|s| self.control_ref(s))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControlOffers {
+    pub(crate) surfaces: [Option<Arc<Offers>>; ControlSurface::COUNT],
+    pub phone_sliders: [Option<SliderBinding>; 2],
+    pub toolbar_sliders: [Option<SliderBinding>; 2],
+}
+
+impl ControlOffers {
+    pub fn choose_variant_surface(anchor: DrawerAnchor) -> ControlSurface {
+        if matches!(anchor, DrawerAnchor::Phone { .. }) { ControlSurface::PhoneGrid } else { ControlSurface::WorkspaceTiles }
+    }
+    pub fn surface(&self, surface: ControlSurface) -> Option<&Offers> { self.surfaces[surface.index()].as_deref() }
+    pub fn surface_revision(&self, surface: ControlSurface) -> Option<u64> { self.surface(surface).map(|o| o.revision) }
+    pub fn resolve_phone_slider(&self, index: usize) -> Option<&SliderBinding> { self.phone_sliders.get(index)?.as_ref() }
+    pub fn resolve_toolbar_slider(&self, binding: ToolbarNumericBinding) -> Option<&SliderBinding> { self.toolbar_sliders[usize::from(binding == ToolbarNumericBinding::BrushStrength)].as_ref() }
+    pub fn find_action(&self, surface: ControlSurface, action: &UiAction) -> Option<ControlRef> { self.surface(surface)?.find_action(action) }
+    pub fn wrap_action(&self, surface: ControlSurface, action: UiAction) -> Option<UiAction> { self.surface(surface)?.wrap_action(action) }
+    pub fn has_ref(&self, source: ControlRef) -> bool {
+        ControlSurface::from_u32(source.surface)
+            .and_then(|s| self.surface(s))
+            .is_some_and(|o| o.revision == source.revision && (source.slot as usize) < o.entries.len())
+    }
+    pub fn open_bar_editor(&self, source: ControlRef) -> Option<(CanvasBarContext, CanvasBarEditorGroup)> {
+        let offers = self.surface(ControlSurface::from_u32(source.surface)?).filter(|o| o.revision == source.revision)?;
+        match offers.entries.get(source.slot as usize)?.kind { OfferKind::OpenBarEditor(c, g) => Some((c, g)), _ => None }
+    }
+    pub fn open_bar_editor_ref(&self, context: CanvasBarContext, group: CanvasBarEditorGroup) -> Option<ControlRef> {
+        self.surface(ControlSurface::CanvasBar)?.open_bar_editor_ref(context, group)
+    }
+}
+
+#[derive(Hash)]
+enum ActionControlKey<'a> {
+    ToolSetting(&'a str),
+    EffectProperty(u64, &'a str),
+    Gradient(&'a GradientDestination),
+    BrushCurve(crate::BrushCurveKey),
+    CalibrationCurve(u8),
+    Other,
+}
+
+fn action_control_key(action: &UiAction) -> ActionControlKey<'_> {
+    match action {
+        UiAction::ToolSettingContact { id, .. }
+        | UiAction::SetToolSetting { id, .. }
+        | UiAction::StepToolSetting { id, .. }
+        | UiAction::ResetToolSetting { id, .. }
+        | UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id } } => ActionControlKey::ToolSetting(id.as_str()),
+        UiAction::Effect { action } => {
+            let inner = match action { EffectAction::Gesture { action, .. } => action.as_ref(), other => other };
+            match inner {
+                EffectAction::Number { layer, key, .. }
+                | EffectAction::Set { layer, key, .. }
+                | EffectAction::Reset { layer, key }
+                | EffectAction::CurveContact { layer, key, .. }
+                | EffectAction::CurveRemoveAt { layer, key, .. }
+                | EffectAction::CurveKey { layer, key, .. }
+                | EffectAction::CurvePoint { layer, key, .. }
+                | EffectAction::CurveSelectPoint { layer, key, .. }
+                | EffectAction::CurveNumber { layer, key, .. } => ActionControlKey::EffectProperty(*layer, key.as_str()),
+                EffectAction::LayerOpacity { layer, .. } => ActionControlKey::EffectProperty(*layer, "opacity"),
+                EffectAction::Gradient { target, .. } => ActionControlKey::Gradient(target),
+                _ => ActionControlKey::Other,
+            }
+        }
+        UiAction::CurveEditor { target: CurveEditorTarget::Effect { layer, key }, .. } => ActionControlKey::EffectProperty(*layer, key.as_str()),
+        UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key }, .. } => ActionControlKey::BrushCurve(*key),
+        UiAction::CurveEditor { target: CurveEditorTarget::Pressure, .. } => ActionControlKey::CalibrationCurve(0),
+        UiAction::CurveEditor { target: CurveEditorTarget::Tilt, .. } => ActionControlKey::CalibrationCurve(1),
+        _ => ActionControlKey::Other,
+    }
+}
+
+fn requires_prior_tap(kind: &OfferKind, action: &UiAction) -> bool {
+    matches!(kind, OfferKind::Tile { double_only: true, .. })
+        || matches!(
+            action,
+            UiAction::DoubleClickTool { .. }
+                | UiAction::CurveEditor { action: CurveEditorAction::RemoveAt { first_point: Some(_), .. }, .. }
+                | UiAction::Effect { action: EffectAction::CurveRemoveAt { first_point: Some(_), .. } }
+        )
+}
+
+fn control_instance_key(surface: ControlSurface, target: &ControlTarget, kind: &OfferKind) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    surface.hash(&mut h);
+    target.hash(&mut h);
+    match kind {
+        OfferKind::Tile { anchor, meaning, .. } => { 1u8.hash(&mut h); anchor.hash(&mut h); meaning.hash(&mut h); }
+        OfferKind::Action(template) => { 2u8.hash(&mut h); action_control_key(template).hash(&mut h); }
+        OfferKind::ToolVariant { anchor, group, .. } => { 3u8.hash(&mut h); anchor.hash(&mut h); group.hash(&mut h); }
+        OfferKind::HideBar(_, cmd) => { 4u8.hash(&mut h); cmd.hash(&mut h); }
+        OfferKind::OpenBarEditor(ctx, grp) => { 5u8.hash(&mut h); ctx.hash(&mut h); std::mem::discriminant(grp).hash(&mut h); }
+    }
+    h.finish()
+}
+
+fn setting_template(id: &str) -> UiAction { UiAction::ToolSettingContact { id: id.into(), phase: ContactPhase::Down, value: None, gesture_id: 0 } }
+fn effect_number_template(layer: u64, key: &str) -> UiAction {
+    UiAction::Effect { action: EffectAction::Number { layer, key: key.into(), operation: NumericOperation::Value { value: 0.0 } } }
+}
+
+struct OfferBuilder { entries: Vec<Offer>, targets: Vec<ControlTarget> }
+
+impl OfferBuilder {
+    fn new() -> Self { Self { entries: Vec::new(), targets: Vec::new() } }
+    fn target(&mut self, target: ControlTarget) -> u32 {
+        if let Some(i) = self.targets.iter().position(|t| t == &target) { return i as u32; }
+        self.targets.push(target);
+        (self.targets.len() - 1) as u32
+    }
+    fn push_kind(&mut self, target: u32, kind: OfferKind) {
+        if !self.entries.iter().any(|e| e.target == target && e.kind == kind) { self.entries.push(Offer { target, kind }); }
+    }
+    fn push_tile(&mut self, target: u32, anchor: DrawerAnchor, action: UiAction, meaning: TileMeaning, double_click: Option<&UiAction>) {
+        self.push_kind(target, OfferKind::Tile { anchor, action, meaning, double_only: false });
+        if let Some(dc) = double_click { self.push_kind(target, OfferKind::Tile { anchor, action: dc.clone(), meaning, double_only: true }); }
+    }
+    fn push_action(&mut self, target: u32, action: UiAction) { self.push_kind(target, OfferKind::Action(action)); }
+    fn push_setting(&mut self, target: u32, id: &str) {
+        self.push_action(target, setting_template(id));
+        self.push_action(target, UiAction::StepToolSetting { id: id.into(), steps: 0.0 });
+        self.push_action(target, UiAction::ResetToolSetting { id: id.into() });
+    }
+    fn push_brush_setting(&mut self, target: u32, id: &str) {
+        self.push_setting(target, id);
+        self.push_action(target, UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: id.into() } });
+    }
+    fn push_brush_menu(&mut self, target: u32, menu: &[BrushRowMenuItem]) {
+        for item in menu { if let BrushRowMenuItem::Action { action, .. } = item { self.push_action(target, action.clone()); } }
+    }
+    fn push_brush_choice(&mut self, target: u32, choice: &crate::brush_settings::BrushSettingsChoice) {
+        self.push_option(target, &choice.option);
+        if let Some(id) = choice.id() {
+            self.push_action(target, UiAction::ResetToolSetting { id: id.into() });
+            if choice.in_tool_panel.is_some() { self.push_action(target, UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: id.into() } }); }
+        }
+        self.push_brush_menu(target, &choice.menu);
+    }
+    fn push_option(&mut self, target: u32, option: &ToolOption) {
+        match option {
+            ToolOption::Action { state, .. } if state.enabled => self.push_action(target, UiAction::Invoke { command: state.id }),
+            ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } => {
+                for item in items.iter().filter(|i| i.enabled) { self.push_action(target, item.action.clone()); }
+            }
+            ToolOption::Numeric(field) => self.push_setting(target, field.id),
+            ToolOption::Range { bounds, .. } => for field in bounds { self.push_setting(target, field.id); },
+            ToolOption::Gradient(c) if !c.disabled => if let Some(g) = &c.gradient {
+                self.push_action(target, UiAction::Effect { action: EffectAction::Gradient { target: g.destination.clone(), edit: GradientEdit::Reset } });
+            },
+            ToolOption::Property { layer, control, .. } if !control.disabled => self.push_property_control(target, *layer, control),
+            ToolOption::Levels(model) => for m in model.markers().into_iter().filter(|m| m.enabled) {
+                self.push_action(target, effect_number_template(model.layer, &m.key));
+                self.push_action(target, UiAction::Effect { action: EffectAction::Reset { layer: model.layer, key: m.key.clone() } });
+            },
+            _ => {}
+        }
+    }
+    fn push_property_control(&mut self, target: u32, layer: u64, control: &PropertyControl) {
+        let key = &control.key;
+        match &control.kind {
+            PropertyKind::Number { .. } => { self.push_action(target, effect_number_template(layer, key)); self.push_action(target, UiAction::Effect { action: EffectAction::Reset { layer, key: key.clone() } }); }
+            PropertyKind::Choice { .. } if control.paper.is_some() => self.push_action(target, UiAction::PaperPicker { action: PaperPickerAction::Open { layer } }),
+            PropertyKind::Choice { options } => for i in 0..options.len() { self.push_action(target, UiAction::Effect { action: EffectAction::Set { layer, key: key.clone(), value: layer_core::EffectValue::Choice(i as u32) } }); },
+            PropertyKind::Toggle => for v in [false, true] { self.push_action(target, UiAction::Effect { action: EffectAction::Set { layer, key: key.clone(), value: layer_core::EffectValue::Toggle(v) } }); },
+            PropertyKind::Color { .. } => self.push_action(target, UiAction::Effect { action: EffectAction::UseCurrentColor { layer, key: key.clone() } }),
+            PropertyKind::Curve => {
+                self.push_action(target, UiAction::CurveEditor { target: CurveEditorTarget::Effect { layer, key: key.clone() }, action: CurveEditorAction::Reset });
+                self.push_action(target, UiAction::Effect { action: EffectAction::Reset { layer, key: key.clone() } });
+            }
+            PropertyKind::Gradient => if let Some(g) = &control.gradient { self.push_action(target, UiAction::Effect { action: EffectAction::Gradient { target: g.destination.clone(), edit: GradientEdit::Reset } }); },
+        }
+    }
+    fn push_panel_number(&mut self, target: u32, n: &crate::tool_panel::ToolPanelNumber) {
+        self.push_setting(target, n.setting.id);
+        if let Some(reset) = &n.reset { self.push_action(target, reset.action.clone()); }
+        for d in &n.setting.details.dynamics { self.push_setting(target, d.setting.id); }
+    }
+    fn push_menu_sections(&mut self, target: u32, sections: &[Vec<ContextMenuItem>]) {
+        visit_enabled_menu_actions(sections, &mut |a| self.push_action(target, a.clone()));
+    }
+}
+
+fn visit_enabled_menu_actions(sections: &[Vec<ContextMenuItem>], f: &mut impl FnMut(&UiAction)) {
+    for item in sections.iter().flatten() {
+        if item.enabled && let Some(action) = &item.action { f(action); }
+        if !item.sections.is_empty() { visit_enabled_menu_actions(&item.sections, f); }
+    }
+}
+
+pub(crate) use super::session_edit_last_stroke::{ActiveSettingEdit, SettingEditKind};
+
+#[derive(Clone, PartialEq)]
+pub(crate) enum EffectEditKind {
+    ToolGradient,
+    EffectProperty { layer: u64, key: String, layer_opacity: bool, trial_serial: Option<u64> },
+    EffectCurve { layer: u64, key: String, trial_serial: Option<u64> },
+}
+
+pub(crate) struct ActiveEffectEdit { pub id: ContactId, pub surface: ControlSurface, pub tap_instance: u64, pub kind: EffectEditKind }
+pub(crate) struct ActiveBrushCurveEdit { pub id: ContactId, pub tap_instance: u64, pub target: CurveEditorTarget }
+
+pub(crate) struct ControlOfferStore {
+    pub adoption_serial: u64, pub brush_settings_serial: u64, pub crop_serial: u64,
+    pub surfaces: [Option<Arc<Offers>>; ControlSurface::COUNT],
+    revoked_mask: u32,
+    last_serial_by_stream: Vec<(u64, u64)>,
+    last_tap: Option<u64>,
+    pub active_setting: Option<ActiveSettingEdit>,
+    pub active_effect: Option<ActiveEffectEdit>,
+    pub active_brush_curve: Option<ActiveBrushCurveEdit>,
+}
+
+impl Default for ControlOfferStore {
+    fn default() -> Self {
+        Self {
+            adoption_serial: 1, brush_settings_serial: 0, crop_serial: 0, surfaces: Default::default(),
+            revoked_mask: u32::MAX, last_serial_by_stream: Vec::new(), last_tap: None, active_setting: None, active_effect: None, active_brush_curve: None,
+        }
+    }
+}
+
+impl ControlOfferStore {
+    pub fn bump_adoption_serial(&mut self) { self.adoption_serial = self.adoption_serial.wrapping_add(1).max(1); }
+    pub fn bump_brush_settings_serial(&mut self) { self.brush_settings_serial = self.brush_settings_serial.wrapping_add(1).max(1); }
+    pub fn bump_crop_serial(&mut self) { self.crop_serial = self.crop_serial.wrapping_add(1).max(1); }
+    pub(crate) fn has_active_setting(&self, id: ContactId) -> bool { self.active_setting.as_ref().is_some_and(|e| !e.legacy_zero && e.id == id) }
+    pub fn has_active_contact(&self, id: ContactId) -> bool {
+        self.has_active_setting(id) || self.active_effect.as_ref().is_some_and(|e| e.id == id) || self.active_brush_curve.as_ref().is_some_and(|e| e.id == id)
+    }
+    pub(crate) fn serial_acceptable(&self, id: ContactId) -> bool {
+        self.last_serial_by_stream.iter().find(|(s, _)| *s == id.stream).is_none_or(|(_, last)| id.serial.get() > *last)
+    }
+    pub(crate) fn record_contact(&mut self, id: ContactId) {
+        if let Some((_, last)) = self.last_serial_by_stream.iter_mut().find(|(s, _)| *s == id.stream) { *last = id.serial.get(); }
+        else { self.last_serial_by_stream.push((id.stream, id.serial.get())); }
+    }
+    pub fn offers(&self, surface: ControlSurface) -> Option<&Offers> { self.surfaces[surface.index()].as_deref() }
+    fn commit_surface(&mut self, surface: ControlSurface, builder: Option<OfferBuilder>) -> Option<Arc<Offers>> {
+        let (idx, bit) = (surface.index(), surface.bit());
+        let Some(builder) = builder else { self.surfaces[idx] = None; self.revoked_mask |= bit; return None; };
+        let (entries, targets) = (builder.entries.into_boxed_slice(), builder.targets.into_boxed_slice());
+        if self.revoked_mask & bit == 0 && let Some(prev) = &self.surfaces[idx] && prev.entries == entries && prev.targets == targets {
+            return Some(Arc::clone(prev));
+        }
+        let offers = Arc::new(Offers { revision: alloc_offer_revision(), surface: surface as u32, entries, targets });
+        self.surfaces[idx] = Some(Arc::clone(&offers));
+        self.revoked_mask &= !bit;
+        Some(offers)
+    }
+}
+
+fn slider_binding_from(offers: &Offers, binding: ToolbarNumericBinding, field: ToolSetting, with_bookmark: bool) -> SliderBinding {
+    let edit = offers.find_action(&setting_template(field.id)).expect("slider edit offer");
+    let step = offers.find_action(&UiAction::StepToolSetting { id: field.id.into(), steps: 0.0 }).expect("slider step offer");
+    let reset = offers.find_action(&UiAction::ResetToolSetting { id: field.id.into() });
+    let control = if binding == ToolbarNumericBinding::BrushSize { ToolbarControl::BrushSizeSlider } else { ToolbarControl::BrushStrengthSlider };
+    let bookmark = with_bookmark.then(|| offers.find_action(&UiAction::ToggleSliderBookmark { control })).flatten();
+    SliderBinding { binding, field, edit, step, reset, bookmark }
+}
+
+fn setting_parts(action: &UiAction) -> Option<(&str, Option<f32>)> {
+    match action {
+        UiAction::ToolSettingContact { id, value, .. } => Some((id.as_str(), *value)),
+        UiAction::SetToolSetting { id, value } => Some((id.as_str(), Some(*value))),
+        _ => None,
+    }
+}
+
+fn unwrap_effect_gesture(mut action: &EffectAction) -> &EffectAction {
+    while let EffectAction::Gesture { action: inner, .. } = action { action = inner.as_ref(); }
+    action
+}
+
+fn effect_edit_kind(action: &EffectAction, trial_serial: Option<u64>) -> Option<EffectEditKind> {
+    match unwrap_effect_gesture(action) {
+        EffectAction::Gradient { target: GradientDestination::Tool { .. }, .. } => Some(EffectEditKind::ToolGradient),
+        EffectAction::LayerOpacity { layer, .. } => Some(EffectEditKind::EffectProperty { layer: *layer, key: "opacity".into(), layer_opacity: true, trial_serial: None }),
+        EffectAction::Gradient { target: GradientDestination::Effect { layer, key, .. }, .. } | EffectAction::Set { layer, key, .. } | EffectAction::Number { layer, key, .. } => {
+            Some(EffectEditKind::EffectProperty { layer: *layer, key: key.clone(), layer_opacity: false, trial_serial })
+        }
+        EffectAction::CurveContact { layer, key, .. } => Some(EffectEditKind::EffectCurve { layer: *layer, key: key.clone(), trial_serial }),
+        _ => None,
+    }
+}
+
+fn effect_phase_action(phase: ContactPhase, action: UiAction) -> Option<EffectAction> {
+    match action {
+        UiAction::Effect { mut action } => {
+            while let EffectAction::Gesture { action: inner, .. } = action { action = *inner; }
+            match effect_edit_kind(&action, None)? {
+                EffectEditKind::ToolGradient | EffectEditKind::EffectProperty { .. } => Some(EffectAction::Gesture { phase, action: Box::new(action) }),
+                EffectEditKind::EffectCurve { .. } => Some(action),
+            }
+        }
+        UiAction::CurveEditor { target: CurveEditorTarget::Effect { layer, key }, action: action @ CurveEditorAction::Contact { .. } } => Some(action.effect(layer, &key)),
+        _ => None,
+    }
+}
+
+fn is_cancel_phase(action: &UiAction) -> bool {
+    match action {
+        UiAction::ToolSettingContact { phase: ContactPhase::Cancel, .. }
+        | UiAction::CurveEditor { action: CurveEditorAction::Contact { phase: ContactPhase::Cancel, .. }, .. } => true,
+        UiAction::Effect { action } => {
+            let mut cur = action;
+            loop {
+                match cur {
+                    EffectAction::Gesture { phase: ContactPhase::Cancel, .. }
+                    | EffectAction::CurveContact { phase: ContactPhase::Cancel, .. } => break true,
+                    EffectAction::Gesture { action: inner, .. } => cur = inner.as_ref(),
+                    _ => break false,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_contact_payload(action: &UiAction) -> bool {
+    if is_cancel_phase(action) { return false; }
+    match action {
+        UiAction::ToolSettingContact { .. } | UiAction::SetToolSetting { .. } => true,
+        UiAction::CurveEditor { action: CurveEditorAction::Contact { .. }, .. } => true,
+        UiAction::Effect { action } => matches!(
+            unwrap_effect_gesture(action),
+            EffectAction::Gradient { .. }
+                | EffectAction::LayerOpacity { .. }
+                | EffectAction::Set { .. }
+                | EffectAction::Number { .. }
+                | EffectAction::CurveContact { .. }
+        ),
+        _ => false,
+    }
+}
+
+fn unwrap_control_action(action: &UiAction) -> &UiAction {
+    match action { UiAction::Control { input: ControlInput::Activate { action, .. } } => action, other => other }
+}
+
+fn wrap_tool_menu_items(items: &mut [ContextMenuItem], controls: &ControlOffers) -> bool {
+    let mut changed = false;
+    for item in items {
+        if item.enabled && let Some(action) = item.action.as_ref() {
+            let raw = unwrap_control_action(action);
+            if let UiAction::ChooseToolVariant { anchor, .. } = raw {
+                match controls.wrap_action(ControlOffers::choose_variant_surface(*anchor), raw.clone()) {
+                    Some(wrapped) if item.action.as_ref() != Some(&wrapped) => { item.action = Some(wrapped); changed = true; }
+                    None => { item.enabled = false; item.action = None; changed = true; }
+                    _ => {}
+                }
+            }
+        }
+        for section in &mut item.sections { changed |= wrap_tool_menu_items(section, controls); }
+    }
+    changed
+}
+
+impl<R: layer_render::CanvasRenderer> UiSession<R> {
+    pub(crate) fn resolve_slider_field(&self, binding: ToolbarNumericBinding) -> Option<ToolSetting> {
+        (!self.state.toolbar_context().operation && !self.cropping()).then(|| binding.field(&self.state)).flatten()
+    }
+    pub(crate) fn phone_sliders_suppressed(&self) -> bool {
+        let filter_trial = self.state.settings_bar.as_ref().is_some_and(|b| b.key.as_deref().is_some_and(|k| k.starts_with("filter/")));
+        self.state.phone.hidden || PhoneLayout::sliders_suppressed(self.state.canvas_bar.as_ref().map(|b| b.context.kind), filter_trial)
+    }
+    fn resolve_slider_pair(&self) -> [Option<ToolSetting>; 2] {
+        [self.resolve_slider_field(ToolbarNumericBinding::BrushSize), self.resolve_slider_field(ToolbarNumericBinding::BrushStrength)]
+    }
+    pub(crate) fn bound_phone_sliders(&self) -> [bool; 2] {
+        if self.phone_sliders_suppressed() { [false, false] } else { self.resolve_slider_pair().map(|f| f.is_some()) }
+    }
+    pub(crate) fn sync_phone_bound_sliders(&mut self) { self.state.phone.bound_sliders = Some(self.bound_phone_sliders()); }
+
+    fn cancel_active_controls_in(&mut self, mask: u32) -> u32 {
+        let mut dirty = 0;
+        if self.controls.active_setting.as_ref().is_some_and(|e| mask & e.surface.bit() != 0) { dirty |= self.cancel_active_setting_edit(); }
+        if self.controls.active_effect.as_ref().is_some_and(|e| mask & e.surface.bit() != 0) { dirty |= self.cancel_active_effect_edit(); }
+        if mask & SurfaceMask::BRUSH_SETTINGS != 0 && self.controls.active_brush_curve.take().is_some() && self.cancel_active_live_curve() { dirty |= regions::BRUSH; }
+        dirty
+    }
+    pub(crate) fn invalidate_controls(&mut self, mask: u32) -> u32 {
+        self.controls.revoked_mask |= mask;
+        for s in ControlSurface::ALL { if mask & s.bit() != 0 { self.controls.surfaces[s.index()] = None; } }
+        self.cancel_active_controls_in(mask)
+    }
+    pub(crate) fn cancel_controls_on_surface(&mut self, surface: ControlSurface) -> u32 { self.cancel_active_controls_in(surface.bit()) }
+    pub(crate) fn cancel_all_control_edits(&mut self) -> u32 { self.cancel_active_controls_in(u32::MAX) }
+
+    fn tile_meaning_for_control(&self, control: ToolbarControl) -> TileMeaning {
+        let picking_color = self.state.layer_tools.tool.picks_color();
+        let fixed = self.state.workspace.layout.fixed_settings();
+        if let Some(group) = control.tool_group_in(fixed) {
+            return TileMeaning::ToolGroup { group, variant: self.group_variant(group), activation: self.group_activation(group), picking_color };
+        }
+        TileMeaning::Control {
+            control,
+            transforming: fixed && control == ToolbarControl::Command { command: CommandId::ScaleRotate } && self.transforming_or_placing(),
+            picking_color: control.selectable() && picking_color,
+        }
+    }
+
+    fn phone_tile_meaning(&self, kind: PhoneTileKind) -> TileMeaning {
+        match kind {
+            PhoneTileKind::Capy => TileMeaning::Capy,
+            PhoneTileKind::Menu => TileMeaning::Menu,
+            PhoneTileKind::Control(control) => self.tile_meaning_for_control(control),
+        }
+    }
+
+    fn live_anchor_meaning(&self, anchor: DrawerAnchor) -> Option<TileMeaning> {
+        match anchor {
+            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(id) } => Some(self.phone_tile_meaning(self.state.effective_phone_grid().tiles.iter().find(|t| t.id == id)?.kind)),
+            DrawerAnchor::Tile { panel, tile } => Some(self.tile_meaning_for_control(self.state.workspace.layout.panel(panel).ok()?.tiles().iter().find(|t| t.id == tile)?.control)),
+            DrawerAnchor::Header { id } => match self.state.workspace.layout.header.entry(id).ok()?.item { HeaderItem::Tool { control } => Some(self.tile_meaning_for_control(control)), _ => None },
+            _ => None,
+        }
+    }
+
+    fn push_variant_action(&self, builder: &mut OfferBuilder, target: u32, want_phone: bool, action: &UiAction) {
+        let raw = unwrap_control_action(action);
+        if let UiAction::ChooseToolVariant { anchor, .. } = raw
+            && matches!(anchor, DrawerAnchor::Phone { .. }) == want_phone
+            && let Some(group) = self.live_tool_group(*anchor)
+        {
+            builder.push_kind(target, OfferKind::ToolVariant { action: raw.clone(), anchor: *anchor, group });
+        }
+    }
+
+    fn push_variant_sources(&self, builder: &mut OfferBuilder, target: u32, want_phone: bool, next: &UiSnapshot) {
+        for (_, menu) in next.tool_menus.iter() {
+            visit_enabled_menu_actions(&menu.sections, &mut |a| self.push_variant_action(builder, target, want_phone, a));
+        }
+        if let Some(picker) = self.state.brush_settings.as_ref().and_then(|v| v.drawer_picker.as_ref()) {
+            for row in picker.rows.iter().filter(|r| r.item.enabled) { self.push_variant_action(builder, target, want_phone, &row.item.action); }
+        }
+        for view in [&next.brush.tool_set, &next.brush.tool_panels.tools, &next.brush.tool_panels.brush_sets, &next.brush.tool_panels.sculpt_sets] {
+            for item in view.groups.iter().chain(&view.subtools).filter(|i| i.enabled) { self.push_variant_action(builder, target, want_phone, item.tap_action()); }
+        }
+    }
+
+    fn build_phone_grid_offers(&self, next: &UiSnapshot) -> Option<OfferBuilder> {
+        self.phone_layout()?;
+        if self.state.phone.pending_workspace_switch.is_some() { return None; }
+        let mut builder = OfferBuilder::new();
+        let target = builder.target(ControlTarget::PhoneGrid { adoption_serial: self.controls.adoption_serial, document: self.state.document_file.epoch, hidden: self.state.phone.hidden });
+        let grid = self.state.effective_phone_grid();
+        for tile in self.state.phone_tiles_for_grid(&grid) {
+            if (!self.state.phone.hidden || tile.kind == PhoneTileKind::Capy) && (tile.enabled || tile.tile.as_ref().is_some_and(|v| v.has_variants)) {
+                builder.push_tile(target, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile.id) }, UiAction::Phone { action: PhoneAction::ActivateTile { id: tile.id } }, self.phone_tile_meaning(tile.kind), tile.tile.as_ref().and_then(|v| v.double_click.as_ref()));
+            }
+        }
+        if !self.state.phone.hidden { self.push_variant_sources(&mut builder, target, true, next); }
+        Some(builder)
+    }
+
+    fn build_phone_rails_offers(&self) -> (Option<OfferBuilder>, [Option<ToolSetting>; 2]) {
+        if self.phone_layout().is_none() || self.state.phone.pending_workspace_switch.is_some() || self.phone_sliders_suppressed() { return (None, [None, None]); }
+        let pair = self.resolve_slider_pair();
+        if pair[0].is_none() && pair[1].is_none() { return (None, pair); }
+        let mut builder = OfferBuilder::new();
+        let target = builder.target(ControlTarget::Toolbar { context: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial });
+        for field in pair.iter().flatten() { builder.push_setting(target, field.id); }
+        (Some(builder), pair)
+    }
+
+    fn build_toolbar_offers(&self) -> (Option<OfferBuilder>, [Option<ToolSetting>; 2]) {
+        let mut builder = OfferBuilder::new();
+        let tool_target = builder.target(ControlTarget::Toolbar { context: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial });
+        let pair = self.resolve_slider_pair();
+        for (binding, control, field) in [(ToolbarNumericBinding::BrushSize, ToolbarControl::BrushSizeSlider, &pair[0]), (ToolbarNumericBinding::BrushStrength, ToolbarControl::BrushStrengthSlider, &pair[1])] {
+            if let Some(field) = field {
+                builder.push_setting(tool_target, field.id);
+                if field.numeric.same_rules(&binding.numeric()) { builder.push_action(tool_target, UiAction::ToggleSliderBookmark { control }); }
+            }
+        }
+        for option in self.state.tool_options() { builder.push_option(tool_target, &option); }
+        if self.panel_configuration().is_some() {
+            for id in ["size", "opacity"] { if self.state.tool_settings.iter().any(|s| s.id == id) { builder.push_setting(tool_target, id); } }
+        }
+        (Some(builder), pair)
+    }
+
+    fn build_workspace_tiles_offers(&self, next: &UiSnapshot) -> Option<OfferBuilder> {
+        let mut builder = OfferBuilder::new();
+        let target = builder.target(ControlTarget::WorkspaceTiles { adoption_serial: self.controls.adoption_serial, document: self.state.document_file.epoch });
+        for panel in self.state.workspace.layout.panels.iter().filter(|p| matches!(p.id, Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_))) {
+            for tile in panel.tiles().iter().filter(|t| t.control != ToolbarControl::Divider && t.control.slider().is_none()) {
+                if let Some(v) = next.toolbar_tiles.get(&(panel.id, tile.id)).filter(|v| v.enabled || v.has_variants) {
+                    builder.push_tile(target, DrawerAnchor::Tile { panel: panel.id, tile: tile.id }, UiAction::ActivateTile { panel: panel.id, tile: tile.id }, self.tile_meaning_for_control(tile.control), v.double_click.as_ref());
+                }
+            }
+        }
+        for entry in self.state.workspace.layout.header.entries() {
+            if let HeaderItem::Tool { control } = entry.item && let Some(v) = next.header_items.iter().find(|v| v.id == entry.id && (v.enabled || v.has_variants)) {
+                builder.push_tile(target, DrawerAnchor::Header { id: entry.id }, UiAction::ActivateHeaderItem { id: entry.id }, self.tile_meaning_for_control(control), v.double_click.as_ref());
+            }
+        }
+        self.push_variant_sources(&mut builder, target, false, next);
+        Some(builder)
+    }
+
+    fn build_layer_properties_offers(&self) -> Option<OfferBuilder> {
+        let mut builder = OfferBuilder::new();
+        let doc_target = builder.target(ControlTarget::LayerProperties { document: self.state.document_file.epoch, layer: None });
+        for layer in &self.state.layers { builder.push_action(doc_target, UiAction::Effect { action: EffectAction::LayerOpacity { layer: layer.id, opacity: 0.0 } }); }
+        let props = &self.state.layer_properties;
+        if props.enabled && (props.layer.is_some() || !props.controls.is_empty()) {
+            let layer = props.layer.unwrap_or(0);
+            let prop_target = builder.target(ControlTarget::LayerProperties { document: self.state.document_file.epoch, layer: Some((layer, props.epoch)) });
+            for control in props.controls.iter().filter(|c| !c.disabled) { builder.push_property_control(prop_target, layer, control); }
+            for a in &props.actions { builder.push_action(prop_target, UiAction::Effect { action: a.action.clone() }); }
+            for part in props.header_parts() { if let Some((_, Some(menu))) = props.header_menu(part) { builder.push_menu_sections(prop_target, &menu.sections); } }
+        }
+        Some(builder)
+    }
+
+    fn build_phone_menu_offers(&self) -> Option<OfferBuilder> {
+        let menu = self.state.phone.menu.then(|| self.phone_menu()).flatten()?;
+        let route = self.state.phone.menu_navigation.current();
+        let mut builder = OfferBuilder::new();
+        let target = builder.target(ControlTarget::PhoneMenu { adoption_serial: self.controls.adoption_serial, document: self.state.document_file.epoch, route: route.clone() });
+        let wrap = |a: UiAction| UiAction::Phone { action: PhoneAction::MenuActivate { route: route.clone(), action: Box::new(a) } };
+        for i in menu.strip.iter().filter(|i| i.enabled) { if let Some(a) = &i.action { builder.push_action(target, a.clone()); } }
+        if route == PhoneMenuRoute::default() && let Some(sw) = &menu.switcher {
+            for c in sw.choices.iter().filter(|i| i.enabled) { if let Some(a) = &c.action { builder.push_action(target, wrap(a.clone())); } }
+        }
+        let mut list = menu.list;
+        list.sections.insert(0, Vec::new());
+        let mut pages = PhoneMenuNavigation::pages(&list);
+        pages.push(crate::phone::PhoneMenuPage { route: PhoneMenuRoute { page: Some(MenuPageId::OneFingerDrag), path: Vec::new() }, parent: Some(PhoneMenuRoute::default()), menu: menu.finger });
+        if let Some(page) = pages.into_iter().find(|p| p.route == route) {
+            for i in page.menu.sections.into_iter().flatten().filter(|i| i.enabled) { if let Some(a) = i.action { builder.push_action(target, wrap(a)); } }
+        }
+        Some(builder)
+    }
+
+    fn build_tool_panel_offers(&self, tool_panel: &ToolPanelView) -> Option<OfferBuilder> {
+        let mut builder = OfferBuilder::new();
+        let target = builder.target(ControlTarget::Toolbar { context: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial });
+        for row in &tool_panel.rows {
+            match row {
+                ToolPanelRow::Modes { items, .. } | ToolPanelRow::Buttons { items, .. } => for c in items.iter().filter(|c| c.enabled) { builder.push_action(target, c.action.clone()); },
+                ToolPanelRow::Sampler { source, size } => for item in source.iter().chain(std::iter::once(size)).flat_map(|c| &c.items) { builder.push_action(target, item.action.clone()); },
+                ToolPanelRow::Option(option, reset) => { builder.push_option(target, option); if let Some(reset) = reset { builder.push_action(target, reset.action.clone()); } }
+                ToolPanelRow::Number(n) => builder.push_panel_number(target, n),
+                ToolPanelRow::Range { bounds, .. } => for n in bounds { builder.push_panel_number(target, n); },
+                ToolPanelRow::Grid { choice, numbers } => { builder.push_option(target, choice); for n in numbers { builder.push_panel_number(target, n); } }
+                ToolPanelRow::Dropdown { items, reset, .. } | ToolPanelRow::Segmented { items, reset, .. } => {
+                    for c in items.iter().filter(|c| c.enabled) { builder.push_action(target, c.action.clone()); }
+                    if let Some(reset) = reset { builder.push_action(target, reset.action.clone()); }
+                }
+                ToolPanelRow::Check(cmd) | ToolPanelRow::Button(cmd) if cmd.enabled => builder.push_action(target, cmd.action.clone()),
+                ToolPanelRow::SelectMenu { .. } => builder.push_menu_sections(target, &self.selection_menu(SelectionMenu::Selection).sections),
+                ToolPanelRow::Check(_) | ToolPanelRow::Button(_) | ToolPanelRow::Heading { .. } => {}
+            }
+        }
+        Some(builder)
+    }
+
+    fn build_brush_settings_offers(&self) -> Option<OfferBuilder> {
+        let view = self.state.brush_settings.as_ref().filter(|v| v.available)?;
+        let mut builder = OfferBuilder::new();
+        let target = builder.target(ControlTarget::BrushSettings { serial: self.controls.brush_settings_serial, context: self.state.toolbar_context() });
+        let brush = |action| UiAction::BrushSettings { action };
+        let reset = |id: &str| brush(BrushSettingsAction::ResetSetting { id: id.into() });
+        for (enabled, action) in [
+            (view.can_undo, BrushSettingsAction::Undo), (view.can_redo, BrushSettingsAction::Redo),
+            (view.has_changes, BrushSettingsAction::ResetAll), (view.own, BrushSettingsAction::BeginRename),
+            (view.naming, BrushSettingsAction::Rename { id: view.preset, name: String::new() }),
+        ] {
+            if enabled { builder.push_action(target, brush(action)); }
+        }
+        builder.push_menu_sections(target, &view.menu.sections);
+        if let Some(kind) = &view.brush_type {
+            for o in &kind.options { builder.push_action(target, o.action.clone()); }
+            if kind.changed { builder.push_action(target, reset("brush_type")); }
+            builder.push_brush_menu(target, &kind.menu);
+        }
+        for group in view.shown.iter().chain(&view.sections) {
+            for row in &group.rows {
+                builder.push_brush_setting(target, row.setting.id);
+                if row.in_tool_panel.is_some() { builder.push_action(target, brush(BrushSettingsAction::ShowInToolPanel { setting: row.setting.id.into() })); }
+                builder.push_brush_menu(target, &row.menu);
+                for d in &row.setting.details.dynamics { builder.push_brush_setting(target, d.setting.id); }
+            }
+            for choice in &group.choices { builder.push_brush_choice(target, choice); }
+            for color in &group.colors {
+                builder.push_action(target, UiAction::ColorEditor { action: ColorEditorDialogAction::OpenBrush { id: color.id.into() } });
+                builder.push_action(target, reset(color.id));
+                builder.push_brush_menu(target, &color.menu);
+            }
+            for action in group.actions.iter().filter(|a| a.enabled) { builder.push_action(target, UiAction::Invoke { command: action.command }); }
+        }
+        for (tip_target, well) in [(crate::brush_settings::TipTarget::Primary, &view.tip_well), (crate::brush_settings::TipTarget::Second, &view.second_tip_well)] {
+            let Some(well) = well else { continue };
+            builder.push_action(target, reset(tip_target.setting_id()));
+            for a in well.shape_options.iter().filter(|o| o.enabled).map(|o| &o.action).chain(well.tiles.iter().map(|t| &t.action)).chain(well.import.iter().map(|i| &i.action)) {
+                builder.push_action(target, a.clone());
+            }
+            if let Some(order) = &well.order { builder.push_brush_choice(target, order); }
+            builder.push_brush_menu(target, &well.menu);
+        }
+        if let Some(tex) = &view.texture_well {
+            builder.push_action(target, reset("texture"));
+            for a in tex.tiles.iter().map(|t| &t.action).chain(tex.import.iter().map(|i| &i.action)) { builder.push_action(target, a.clone()); }
+            builder.push_brush_menu(target, &tex.menu);
+        }
+        for input in &view.pen.active {
+            builder.push_action(target, brush(BrushSettingsAction::TogglePenInput { input: input.input }));
+            builder.push_action(target, UiAction::CurveEditor { target: input.curve_target.clone(), action: CurveEditorAction::Reset });
+            for b in &input.bindings { builder.push_brush_setting(target, b.dynamic_id); builder.push_action(target, b.remove.clone()); }
+            for add in &input.addable { builder.push_action(target, add.action.clone()); }
+            if let Some(curves) = &input.curve_menu {
+                for a in curves.choices.iter().map(|c| &c.action).chain(curves.use_shared.iter().map(|s| &s.action)) { builder.push_action(target, a.clone()); }
+            }
+        }
+        for unused in &view.pen.unused { builder.push_action(target, unused.action.clone()); }
+        Some(builder)
+    }
+
+    fn canvas_bar_live_target(&self, context: CanvasBarContext) -> ControlTarget {
+        let tc = self.state.toolbar_context();
+        ControlTarget::CanvasBar {
+            context, document: tc.document, layer: tc.layer, mask: tc.mask,
+            operation_serial: if self.operation.active() { self.operation.serial() } else { 0 },
+            crop_serial: if self.cropping() { self.controls.crop_serial } else { 0 },
+            snap: (context.kind == CanvasBarKind::VectorSnap)
+                .then(|| self.active_recent_snap().map(|s| (s.revision, occurrence_token(s.layer), s.item)))
+                .flatten(),
+        }
+    }
+
+    fn push_bar_items<'a>(&self, builder: &mut OfferBuilder, target: u32, items: impl IntoIterator<Item = &'a CanvasBarItem>) {
+        for item in items {
+            builder.push_option(target, &item.option);
+            if let Some(menu) = item.menu { builder.push_menu_sections(target, &self.canvas_bar_menu_sections(menu)); }
+        }
+    }
+
+    fn build_canvas_bar_offers(&self) -> Option<OfferBuilder> {
+        let bar = self.state.canvas_bar.as_ref()?;
+        let mut builder = OfferBuilder::new();
+        let target = builder.target(self.canvas_bar_live_target(bar.context));
+        self.push_bar_items(&mut builder, target, bar.items.iter().chain(&bar.completion));
+        for section in self.canvas_bar_more_raw_sections(bar.context).into_iter().chain(self.canvas_bar_more_context_sections(bar.context.kind)) {
+            builder.push_menu_sections(target, &[section]);
+        }
+        builder.push_kind(target, OfferKind::HideBar(super::notices::HiddenBar::CanvasAction, CommandId::ShowCanvasActionBar));
+        if self.state.workspace.layout.fixed_settings() {
+            for &group in CanvasBarEditorGroup::for_bar_kind(bar.context.kind).iter().filter(|g| g.offered_in(&self.state)) {
+                builder.push_kind(target, OfferKind::OpenBarEditor(bar.context, group));
+                for &id in group.setting_ids() { builder.push_setting(target, id); }
+                if group == CanvasBarEditorGroup::TransformPosition {
+                    for opt in self.state.tool_extra.iter().filter(|o| matches!(o, ToolOption::Choice { id: "transform-reference", .. })) {
+                        builder.push_option(target, opt);
+                    }
+                }
+            }
+        }
+        Some(builder)
+    }
+
+    fn build_settings_bar_offers(&self) -> Option<OfferBuilder> {
+        let bar = self.state.settings_bar.as_ref()?;
+        let is_filter = bar.key.as_deref().is_some_and(|k| k.starts_with("filter/"));
+        let mut builder = OfferBuilder::new();
+        let target = if is_filter {
+            let trial = self.filter_trial.as_ref()?;
+            builder.target(ControlTarget::FilterBar {
+                context: bar.context, trial_serial: trial.serial, plan_generation: trial.plan_generation,
+                editor_epoch: trial.editor.epoch, page: trial.properties.page.clone(), bw_channel: trial.bw_channel,
+            })
+        } else {
+            builder.target(ControlTarget::SettingsBar { context: bar.context, toolbar: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial })
+        };
+        self.push_bar_items(&mut builder, target, bar.items.iter().chain(bar.entries.iter().filter_map(|e| e.item.as_ref())).chain(&bar.completion));
+        if !is_filter {
+            builder.push_kind(target, OfferKind::HideBar(super::notices::HiddenBar::ToolSettings, CommandId::ShowToolSettingsBar));
+            if bar.key.as_deref().is_some_and(|k| k.starts_with("brush/")) && self.command(CommandId::EditBrush).enabled {
+                builder.push_action(target, UiAction::Invoke { command: CommandId::EditBrush });
+            }
+        }
+        Some(builder)
+    }
+
+    pub(crate) fn sync_bar_offers(&mut self, slot: CanvasBarSlot) {
+        let (surface, builder) = match slot {
+            CanvasBarSlot::Command => (ControlSurface::CanvasBar, self.build_canvas_bar_offers()),
+            CanvasBarSlot::Settings => (ControlSurface::SettingsBar, self.build_settings_bar_offers()),
+        };
+        self.controls.commit_surface(surface, builder);
+    }
+
+    pub(crate) fn publish_controls(&mut self, next: &mut UiSnapshot) {
+        self.sync_phone_bound_sliders();
+        let bind = |offers: &Option<Arc<Offers>>, [s, k]: [Option<ToolSetting>; 2], bm: bool| match offers {
+            Some(o) => [s.map(|f| slider_binding_from(o, ToolbarNumericBinding::BrushSize, f, bm)), k.map(|f| slider_binding_from(o, ToolbarNumericBinding::BrushStrength, f, bm))],
+            None => [None, None],
+        };
+        let (pr, p_pair) = self.build_phone_rails_offers();
+        let (tb, t_pair) = self.build_toolbar_offers();
+        let builders = [
+            self.build_phone_grid_offers(next), pr, tb, self.build_tool_panel_offers(&next.tool_panel),
+            self.build_brush_settings_offers(), self.build_canvas_bar_offers(), self.build_settings_bar_offers(),
+            self.build_workspace_tiles_offers(next), self.build_layer_properties_offers(), self.build_phone_menu_offers(),
+        ];
+        let mut idx = 0;
+        let surfaces = builders.map(|b| { let s = ControlSurface::ALL[idx]; idx += 1; self.controls.commit_surface(s, b) });
+        let phone_sliders = bind(&surfaces[ControlSurface::PhoneRails.index()], p_pair, false);
+        let toolbar_sliders = bind(&surfaces[ControlSurface::Toolbar.index()], t_pair, true);
+        next.controls = ControlOffers { surfaces, phone_sliders, toolbar_sliders };
+        if !next.tool_menus.is_empty() {
+            let mut menus: Vec<_> = next.tool_menus.iter().cloned().collect();
+            let changed = menus.iter_mut().flat_map(|(_, m)| &mut m.sections).fold(false, |c, s| c | wrap_tool_menu_items(s, &next.controls));
+            if changed { next.tool_menus = menus.into(); }
+        }
+    }
+
+    fn target_is_live(&self, target: &ControlTarget) -> bool {
+        match target {
+            ControlTarget::PhoneGrid { adoption_serial, document, hidden } => self.phone_layout().is_some() && self.controls.adoption_serial == *adoption_serial && self.state.document_file.epoch == *document && self.state.phone.hidden == *hidden,
+            ControlTarget::Toolbar { context, adoption_serial } => self.state.toolbar_context() == *context && self.controls.adoption_serial == *adoption_serial,
+            ControlTarget::WorkspaceTiles { adoption_serial, document } => self.controls.adoption_serial == *adoption_serial && self.state.document_file.epoch == *document,
+            ControlTarget::BrushSettings { serial, context } => self.state.brush_settings.as_ref().is_some_and(|v| v.available) && self.controls.brush_settings_serial == *serial && self.state.toolbar_context() == *context,
+            ControlTarget::CanvasBar { context, .. } => self.state.canvas_bar.as_ref().is_some_and(|b| b.context == *context) && self.canvas_bar_live_target(*context) == *target,
+            ControlTarget::SettingsBar { context, toolbar, adoption_serial } => self.state.settings_bar.as_ref().is_some_and(|b| b.context == *context) && self.state.toolbar_context() == *toolbar && self.controls.adoption_serial == *adoption_serial,
+            ControlTarget::FilterBar { context, trial_serial, plan_generation, editor_epoch, page, bw_channel } => {
+                self.state.settings_bar.as_ref().is_some_and(|b| b.context == *context)
+                    && self.filter_trial.as_ref().is_some_and(|t| t.serial == *trial_serial && t.plan_generation == *plan_generation && t.editor.epoch == *editor_epoch && t.properties.page == *page && t.bw_channel == *bw_channel)
+            }
+            ControlTarget::LayerProperties { document, layer } => self.state.document_file.epoch == *document && layer.is_none_or(|(l, ep)| self.state.layer_properties.enabled && self.state.layer_properties.layer == Some(l) && self.state.layer_properties.epoch == ep),
+            ControlTarget::PhoneMenu { adoption_serial, document, route } => self.state.phone.menu && self.controls.adoption_serial == *adoption_serial && self.state.document_file.epoch == *document && self.state.phone.menu_navigation.current() == *route,
+        }
+    }
+
+    fn resolve_offer(&self, source: ControlRef) -> Option<(ControlSurface, OfferKind, Option<u64>, u64)> {
+        let surface = ControlSurface::from_u32(source.surface)?;
+        let offers = self.controls.surfaces[surface.index()].as_deref().filter(|o| o.revision == source.revision)?;
+        let offer = offers.entries.get(source.slot as usize)?;
+        let target = offers.targets.get(offer.target as usize).filter(|t| self.target_is_live(t))?;
+        match &offer.kind {
+            OfferKind::Tile { anchor, meaning, .. } if self.live_anchor_meaning(*anchor) != Some(*meaning) => return None,
+            OfferKind::ToolVariant { anchor, group, .. } if self.live_tool_group(*anchor) != Some(*group) => return None,
+            _ => {}
+        }
+        let trial_serial = match target { ControlTarget::FilterBar { trial_serial, .. } => Some(*trial_serial), _ => None };
+        let tap_instance = control_instance_key(surface, target, &offer.kind);
+        Some((surface, offer.kind.clone(), trial_serial, tap_instance))
+    }
+
+    fn resolve_down(&self, source: ControlRef, id: ContactId, turn: u64, action: &UiAction) -> Option<(ControlSurface, Option<u64>, u64)> {
+        (turn == self.state.phone.turn_generation && self.controls.serial_acceptable(id) && is_valid_contact_payload(action))
+            .then(|| self.resolve_offer(source).filter(|(_, k, _, _)| k.accepts(action)).map(|(s, _, ts, inst)| (s, ts, inst)))
+            .flatten()
+    }
+
+    pub(crate) fn preview_control_action<'a>(&self, input: &'a ControlInput) -> Option<&'a UiAction> {
+        match input {
+            ControlInput::Activate { source, action } => (!action.is_contact_action()).then(|| self.resolve_offer(*source).filter(|(_, k, _, _)| k.accepts(action)).map(|_| action.as_ref())).flatten(),
+            ControlInput::DoubleTap { source, action, fallback } => {
+                let (_, _, _, inst) = (!action.is_contact_action()).then(|| self.resolve_offer(*source).filter(|(_, k, _, _)| k.accepts(action))).flatten()?;
+                if self.controls.last_tap == Some(inst) { Some(action.as_ref()) }
+                else { fallback.as_deref().and_then(|fb| self.preview_control_action(fb)) }
+            }
+            ControlInput::Down { source, id, turn, action } => self.resolve_down(*source, *id, *turn, action).map(|_| action.as_ref()),
+            ControlInput::Move { id, action } | ControlInput::Up { id, action } => (self.controls.has_active_contact(*id) && is_valid_contact_payload(action)).then_some(action.as_ref()),
+            ControlInput::Tap { .. } | ControlInput::OpenEditor { .. } | ControlInput::Cancel { .. } => None,
+        }
+    }
+
+    fn note_admitted_control(&mut self) { self.engine.complete_liquify_momentum(); self.engine.backend_mut().shader_input(); }
+    fn prepare_or_defer_control(&mut self, original: &UiAction, action: &UiAction) -> GateResult<Option<UiChange>> {
+        if !self.rendering_suspended && !self.workspace_read_only() && !self.workspace_transition && self.applies_open_mode(action) { self.prepare_document_action()?; }
+        Ok(self.defer_control_action(original, action).then(|| self.changed(regions::BRUSH | regions::COMMANDS, true)))
+    }
+    fn mark_admitted(mut res: GateResult<UiChange>) -> GateResult<UiChange> { if let Ok(c) = &mut res { c.control_admitted = true; } res }
+
+    fn dispatch_admitted_control(&mut self, kind: OfferKind, action: UiAction, cancel_contact: Option<ContactId>) -> GateResult<UiChange> {
+        if matches!(kind, OfferKind::HideBar(_, _)) {
+            let OfferKind::HideBar(bar, _) = kind else { unreachable!() };
+            return Ok(self.hide_bar_from_menu(bar, action)?);
+        }
+        let mut extra_regions = 0;
+        let is_curve_remove = matches!(
+            &action,
+            UiAction::CurveEditor { action: CurveEditorAction::RemoveAt { .. }, .. }
+                | UiAction::Effect { action: EffectAction::CurveRemoveAt { .. } }
+        );
+        if is_curve_remove {
+            match &action {
+                UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { .. }, .. } => { self.controls.active_brush_curve = None; }
+                _ => { self.controls.active_effect = None; }
+            }
+        } else if let Some(id) = cancel_contact {
+            extra_regions |= self.cancel_control_edit(id)?.regions;
+        }
+        let mut change = self.dispatch(action)?;
+        change.regions |= extra_regions;
+        Ok(change)
+    }
+
+    pub(crate) fn dispatch_control(&mut self, input: ControlInput) -> GateResult<UiChange> {
+        let original = UiAction::Control { input: input.clone() };
+        match input {
+            ControlInput::Activate { source, action } => {
+                if action.is_contact_action() { self.controls.last_tap = None; return Ok(UiChange::default()); }
+                let Some((_, kind, _, tap_instance)) = self.resolve_offer(source).filter(|(_, k, _, _)| k.accepts(&action)) else {
+                    self.controls.last_tap = None;
+                    return Ok(UiChange::default());
+                };
+                if matches!(kind, OfferKind::OpenBarEditor(_, _)) { return Ok(UiChange::default()); }
+                let needs_prior = requires_prior_tap(&kind, &action);
+                if needs_prior && self.controls.last_tap != Some(tap_instance) {
+                    self.controls.last_tap = None;
+                    return Ok(UiChange::default());
+                }
+                let next_last_tap = (!needs_prior).then_some(tap_instance);
+                self.note_admitted_control();
+                if let Some(deferred) = self.prepare_or_defer_control(&original, &action)? {
+                    self.controls.last_tap = next_last_tap;
+                    return Self::mark_admitted(Ok(deferred));
+                }
+                self.controls.last_tap = next_last_tap;
+                Self::mark_admitted(self.dispatch_admitted_control(kind, *action, None))
+            }
+            ControlInput::Tap { source } => {
+                let Some((_, _, _, tap_instance)) = self.resolve_offer(source) else {
+                    self.controls.last_tap = None;
+                    return Ok(UiChange::default());
+                };
+                self.controls.last_tap = Some(tap_instance);
+                Self::mark_admitted(Ok(UiChange::default()))
+            }
+            ControlInput::DoubleTap { source, action, fallback } => {
+                if action.is_contact_action() { self.controls.last_tap = None; return Ok(UiChange::default()); }
+                let Some((_, kind, _, tap_instance)) = self.resolve_offer(source).filter(|(_, k, _, _)| k.accepts(&action)) else {
+                    self.controls.last_tap = None;
+                    return Ok(UiChange::default());
+                };
+                if matches!(kind, OfferKind::OpenBarEditor(_, _)) { return Ok(UiChange::default()); }
+                if let Some(id) = fallback.as_deref().and_then(ControlInput::contact_id) && self.has_deferred_contact(id) {
+                    self.note_admitted_control();
+                    self.defer_control_tail(original);
+                    return Self::mark_admitted(Ok(self.changed(regions::BRUSH | regions::COMMANDS, true)));
+                }
+                if self.controls.last_tap != Some(tap_instance) {
+                    self.controls.last_tap = None;
+                    return match fallback {
+                        Some(fb) => self.dispatch_control(*fb),
+                        None => Ok(UiChange::default()),
+                    };
+                }
+                self.controls.last_tap = None;
+                self.note_admitted_control();
+                if let Some(deferred) = self.prepare_or_defer_control(&original, &action)? { return Self::mark_admitted(Ok(deferred)); }
+                let cancel_contact = fallback.as_deref().and_then(ControlInput::contact_id);
+                Self::mark_admitted(self.dispatch_admitted_control(kind, *action, cancel_contact))
+            }
+            ControlInput::OpenEditor { .. } => Ok(UiChange::default()),
+            ControlInput::Down { source, id, turn, action } => {
+                let Some((surface, trial_serial, tap_instance)) = self.resolve_down(source, id, turn, &action) else {
+                    self.controls.last_tap = None;
+                    return Ok(UiChange::default());
+                };
+                if self.rendering_suspended && !Self::action_without_renderer(&action) { return Err(renderer_lifecycle::PAINTING_UNAVAILABLE.into()); }
+                if self.workspace_read_only() && !action.admitted_while_workspace_busy() { return Err(self.workspace_read_only_error().into()); }
+                self.note_admitted_control();
+                if let Some(deferred) = self.prepare_or_defer_control(&original, &action)? { return Self::mark_admitted(Ok(deferred)); }
+                self.end_holds_for_tool_choice(&action);
+                self.finish_liquify_contact(&action)?;
+                self.controls.record_contact(id);
+                Self::mark_admitted(self.begin_control_edit(surface, trial_serial, tap_instance, id, *action))
+            }
+            tail => {
+                let id = tail.contact_id().unwrap();
+                if tail.inner_action().is_some_and(|a| !is_valid_contact_payload(a)) { self.controls.last_tap = None; return Ok(UiChange::default()); }
+                if self.has_deferred_contact(id) {
+                    self.note_admitted_control();
+                    self.defer_control_tail(original);
+                    return Self::mark_admitted(Ok(self.changed(regions::BRUSH | regions::COMMANDS, true)));
+                }
+                if !self.controls.has_active_contact(id) {
+                    if !matches!(tail, ControlInput::Move { .. }) { self.controls.last_tap = None; }
+                    return Ok(UiChange::default());
+                }
+                self.note_admitted_control();
+                Self::mark_admitted(match tail {
+                    ControlInput::Move { id, action } => self.step_control_edit(id, false, *action),
+                    ControlInput::Up { id, action } => self.step_control_edit(id, true, *action),
+                    ControlInput::Cancel { id } => {
+                        self.controls.last_tap = None;
+                        self.cancel_control_edit(id)
+                    }
+                    _ => unreachable!(),
+                })
+            }
+        }
+    }
+
+    fn begin_control_edit(&mut self, surface: ControlSurface, trial_serial: Option<u64>, tap_instance: u64, id: ContactId, action: UiAction) -> GateResult<UiChange> {
+        if let Some((setting_id, value)) = setting_parts(&action) {
+            return self.begin_setting_edit(surface, setting_id.to_owned(), id, value, false, tap_instance);
+        }
+        if let UiAction::CurveEditor { target: target @ CurveEditorTarget::BrushInput { .. }, .. } = &action {
+            let target = target.clone();
+            if self.controls.active_brush_curve.take().is_some() { self.cancel_active_live_curve(); }
+            let change = self.dispatch(action)?;
+            self.controls.active_brush_curve = Some(ActiveBrushCurveEdit { id, tap_instance, target });
+            return Ok(change);
+        }
+        if let Some(effect) = effect_phase_action(ContactPhase::Down, action) && let Some(kind) = effect_edit_kind(&effect, trial_serial) {
+            self.cancel_active_effect_edit();
+            let change = self.dispatch(UiAction::Effect { action: effect })?;
+            self.controls.active_effect = Some(ActiveEffectEdit { id, surface, tap_instance, kind });
+            return Ok(change);
+        }
+        Ok(UiChange::default())
+    }
+
+    fn dispatch_effect_contact(&mut self, kind: &EffectEditKind, phase: ContactPhase, action: UiAction) -> GateResult<UiChange> {
+        let Some(eff) = effect_phase_action(phase, action) else { return Ok(UiChange::default()); };
+        let trial_serial = match kind {
+            EffectEditKind::EffectProperty { trial_serial, .. } | EffectEditKind::EffectCurve { trial_serial, .. } => *trial_serial,
+            EffectEditKind::ToolGradient => None,
+        };
+        if effect_edit_kind(&eff, trial_serial).as_ref() != Some(kind) { return Ok(UiChange::default()); }
+        Ok(self.dispatch(UiAction::Effect { action: eff })?)
+    }
+
+    fn step_control_edit(&mut self, id: ContactId, finish: bool, action: UiAction) -> GateResult<UiChange> {
+        if self.controls.has_active_setting(id) {
+            let tap_instance = self.controls.active_setting.as_ref().map(|e| e.tap_instance);
+            let value = setting_parts(&action).and_then(|(_, v)| v);
+            let res = if finish || setting_parts(&action).is_some() { self.step_setting_edit(finish, value) } else { Ok(UiChange::default()) };
+            if finish && res.is_ok() { self.controls.last_tap = tap_instance; }
+            return res;
+        }
+        let effect = if finish { self.controls.active_effect.take_if(|e| e.id == id).map(|e| (e.kind, e.tap_instance)) }
+            else { self.controls.active_effect.as_ref().filter(|e| e.id == id).map(|e| (e.kind.clone(), e.tap_instance)) };
+        if let Some((kind, tap_instance)) = effect {
+            let res = self.dispatch_effect_contact(&kind, if finish { ContactPhase::Up } else { ContactPhase::Move }, action);
+            if finish && res.is_ok() { self.controls.last_tap = Some(tap_instance); }
+            return res;
+        }
+        let matches_curve = |e: &ActiveBrushCurveEdit| e.id == id && matches!(&action, UiAction::CurveEditor { target, action: CurveEditorAction::Contact { .. } } if target == &e.target);
+        let curve = if finish { self.controls.active_brush_curve.take_if(|e| e.id == id).filter(matches_curve).map(|e| e.tap_instance) }
+            else { self.controls.active_brush_curve.as_ref().filter(|e| matches_curve(e)).map(|e| e.tap_instance) };
+        if let Some(tap_instance) = curve {
+            let res = Ok(self.dispatch(action)?);
+            if finish { self.controls.last_tap = Some(tap_instance); }
+            return res;
+        }
+        Ok(UiChange::default())
+    }
+
+    fn cancel_control_edit(&mut self, id: ContactId) -> GateResult<UiChange> {
+        let regions = if self.controls.has_active_setting(id) { self.cancel_active_setting_edit() }
+            else if self.controls.active_effect.as_ref().is_some_and(|e| e.id == id) { self.cancel_active_effect_edit() }
+            else if self.controls.active_brush_curve.take_if(|e| e.id == id).is_some() && self.cancel_active_live_curve() { regions::BRUSH }
+            else { 0 };
+        Ok(if regions != 0 { self.changed(regions, true) } else { UiChange::default() })
+    }
+
+    pub(crate) fn cancel_active_effect_edit(&mut self) -> u32 {
+        let Some(edit) = self.controls.active_effect.take() else { return 0; };
+        let (layer, key, layer_opacity, trial_serial) = match edit.kind {
+            EffectEditKind::ToolGradient => return if self.cancel_tool_gradient_contact() { regions::DOCUMENT | regions::BRUSH | regions::SETTINGS_BAR } else { 0 },
+            EffectEditKind::EffectProperty { layer, key, layer_opacity, trial_serial } => (layer, key, layer_opacity, trial_serial),
+            EffectEditKind::EffectCurve { layer, key, trial_serial } => (layer, key, false, trial_serial),
+        };
+        if self.effect_gesture.as_ref().is_some_and(|g| g.matches_target(layer, &key, layer_opacity, trial_serial)) && self.cancel_effect_gesture().unwrap_or(false) {
+            if layer_opacity { regions::DOCUMENT } else { regions::SETTINGS_BAR | regions::DOCUMENT }
+        } else { 0 }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_controls(&mut self) -> ControlOffers {
+        let change = UiChange { revision: self.state.revision, regions: regions::ALL, ..Default::default() };
+        UiSnapshot::from_state(&self.state, change, 0).publish_session(self, change, 0).controls
+    }
+    #[cfg(test)]
+    pub(crate) fn test_contact_id(serial: u64) -> ContactId { ContactId::new(1, NonZeroU64::new(serial.max(1)).unwrap()) }
+    #[cfg(test)]
+    pub(crate) fn test_wrap_control(&mut self, surface: ControlSurface, action: UiAction) -> Option<UiAction> {
+        self.test_controls().wrap_action(surface, action)
+    }
+}

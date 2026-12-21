@@ -249,19 +249,22 @@ mod selection_tools_checks {
         click(&mut s, [150., 160.]);
         assert!(items(&s).contains(&(CommandId::CompleteSelection, true)), "construction commands follow the path live");
         assert!(published(&s, CommandId::CompleteSelection), "Tool Options shows Finish once three points exist");
-        let edit = |command| UiAction::CanvasBarEdit { context: bar.context, action: Box::new(UiAction::Invoke { command }) };
+        let first_controls = s.test_controls();
+        let edit = |command| first_controls.wrap_action(ControlSurface::CanvasBar, UiAction::Invoke { command }).unwrap();
         s.dispatch(edit(CommandId::RemoveSelectionPoint)).unwrap();
         assert_eq!(s.layer_interaction.path.len(), 2);
         assert!(!published(&s, CommandId::CompleteSelection));
         click(&mut s, [120., 140.]);
-        s.dispatch(edit(CommandId::CompleteSelection)).unwrap();
+        let finish_bar = s.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::CompleteSelection }).unwrap();
+        s.dispatch(finish_bar).unwrap();
         s.frame(2, 2).unwrap();
         assert_eq!(s.engine.document().working.selection.as_ref().unwrap().contours()[0].len(), 3);
         assert!(s.state.canvas_bar.is_none() || s.state.canvas_bar.as_ref().unwrap().context.kind != CanvasBarKind::Polygon);
         click(&mut s, [40., 40.]);
-        let next = s.state.canvas_bar.clone().unwrap();
-        assert!(s.dispatch(edit(CommandId::CancelSelection)).is_err(), "the finished polygon's bar is stale");
-        s.dispatch(UiAction::CanvasBarEdit { context: next.context, action: Box::new(UiAction::Invoke { command: CommandId::CancelSelection }) }).unwrap();
+        s.dispatch(edit(CommandId::CancelSelection)).unwrap();
+        assert_eq!(s.layer_interaction.path.len(), 1, "the finished polygon's bar is stale");
+        let live_cancel = s.test_wrap_control(ControlSurface::CanvasBar, UiAction::Invoke { command: CommandId::CancelSelection }).unwrap();
+        s.dispatch(live_cancel).unwrap();
         assert!(s.layer_interaction.path.is_empty());
     }
     #[test]

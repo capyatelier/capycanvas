@@ -362,6 +362,16 @@ fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, li
     let node = choice.has_node.then(|| tool_node(ctx, NodeId((if choice.group() { TOOL_GROUP_BASE } else { BRUSH_ROW_BASE }) + choice.index as u64)));
     let grab = BubbleGrab::for_choice(&item.action);
     let mut mounted = false;
+    let resolved_action = if item.enabled {
+        let raw = item.tap_action().clone();
+        if let UiAction::ChooseToolVariant { anchor, .. } = &raw {
+            ctx.snapshot.controls.wrap_action(layer_ui::ControlOffers::choose_variant_surface(*anchor), raw)
+        } else {
+            Some(raw)
+        }
+    } else {
+        None
+    };
     if choice.visible && let Some(rect) = choice.rect {
         let state = ctx.interaction_for_action(key, node);
         let swatch = choice.preview().and_then(|id| {
@@ -370,9 +380,8 @@ fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, li
             ctx.shared.brush_swatch(id)
         });
         ctx.with_inventory(|paint, theme, record| choice.paint(paint, theme, state, swatch, record));
-        if item.enabled {
+        if let Some(action) = resolved_action.clone() {
             let source = match ctx.slot { PanelSlot::Group(id) => Some(ComponentKey::Group(id)), PanelSlot::Drawer(id) => Some(ComponentKey::Drawer(id)), _ => None };
-            let action = item.tap_action().clone();
             if let (Some(grab), Some(source)) = (grab, source) {
                 let part = PanelPart::ToolChoice { key, action, grab, source };
                 if let Some(node) = node {
@@ -383,7 +392,7 @@ fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, li
             } else { ctx.push_action_hit(rect, key, action); }
         }
         if let Some(tip) = item.disabled_reason.as_deref().or(item.tooltip.as_deref()) {
-            let tip_key = if item.enabled {
+            let tip_key = if resolved_action.is_some() {
                 PanelPartKey::Action(key)
             } else {
                 ctx.push_part_cursor(rect, CursorIcon::Default, PanelPart::Local { key });
@@ -394,7 +403,7 @@ fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, li
     }
     if choice.declares {
         let id = node.unwrap();
-        if item.enabled && !mounted { ctx.bind_a11y(id, A11yBinding::Action(item.tap_action().clone())); }
+        if let Some(action) = resolved_action && !mounted { ctx.bind_a11y(id, A11yBinding::Action(action)); }
         let parent = (!choice.group()).then_some(list_node);
         let loc = &ctx.snapshot.settings.localization;
         if let Some(rect) = choice.rect { ctx.declare_scrolled(parent, id, rect, || choice.node(loc, None)); }

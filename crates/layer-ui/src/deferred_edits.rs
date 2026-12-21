@@ -72,9 +72,6 @@ fn contact_key(event: &PenEvent) -> (u64, u64) {
 
 fn detaches_live_edit(action: &UiAction, live_enabled: bool) -> bool {
     match action {
-        UiAction::ToolbarEdit { action, .. } | UiAction::CanvasBarEdit { action, .. } => {
-            detaches_live_edit(action, live_enabled)
-        }
         action if held_actions::selects_tool(action) => true,
         UiAction::BrushLibrary {
             action: BrushLibraryAction::OpenBrush { .. }
@@ -124,24 +121,22 @@ fn detaches_live_edit(action: &UiAction, live_enabled: bool) -> bool {
 }
 
 pub(super) fn configures_brush(action: &UiAction) -> bool {
-    match action {
-        UiAction::ToolbarEdit { action, .. } | UiAction::CanvasBarEdit { action, .. } => configures_brush(action),
+    matches!(
+        action,
         UiAction::SetBrushSize { .. } | UiAction::SetBrushOpacity { .. } | UiAction::SetBrushStrength { .. }
             | UiAction::SetColor { .. } | UiAction::Color { .. } | UiAction::ColorEdit { .. } | UiAction::ColorContact { .. } | UiAction::ScopedColorContact { .. }
             | UiAction::SetToolSetting { .. } | UiAction::StepToolSetting { .. } | UiAction::ToolSettingContact { .. }
-            | UiAction::ResetToolSetting { .. } => true,
-        _ => false,
-    }
+            | UiAction::ResetToolSetting { .. }
+    )
 }
 
 fn edits_layers(action: &UiAction) -> bool {
-    matches!(action, UiAction::Layer { .. } | UiAction::SelectLayer { .. } | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. })
+    matches!(action, UiAction::Layer { .. } | UiAction::SelectLayer { .. } | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. } | UiAction::Effect { action: EffectAction::LayerOpacity { .. } })
         && !held_actions::selects_tool(action)
 }
 
 fn configures_transform(action: &UiAction) -> bool {
     match action {
-        UiAction::ToolbarEdit { action, .. } | UiAction::CanvasBarEdit { action, .. } => configures_transform(action),
         UiAction::Invoke { command } => matches!(transform_choice(*command), Some(TransformChoice::Mode(..) | TransformChoice::Cells(_))),
         _ => false,
     }
@@ -154,7 +149,6 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
     use CommandId::*;
     use WetUse::*;
     match action {
-        UiAction::ToolbarEdit { action, .. } | UiAction::CanvasBarEdit { action, .. } => wet_use(action),
         UiAction::Invoke { command: Copy | CopyMerged | CopyPixels | FlatAllAreas | StampVisible | CopySelectionToLayer } => Some(Reads),
         UiAction::Invoke { command } => (matches!(command, RasterizeLayer | ConvertToObject | Crop | CropFitContent | StraightenToGuide)
             || super::command_catalog::document_action(*command) && !matches!(command, SdrRendition | PreviewSdr | SoftProofSetup | SoftProof
@@ -217,7 +211,6 @@ fn wet_writes(document: &layer_core::Document, action: &UiAction) -> Option<Vec<
     };
     let (active, selected) = (document.working.occurrence.into_iter(), document.working.layer_selection.iter().copied());
     let layers: Vec<_> = match action {
-        UiAction::ToolbarEdit { action, .. } | UiAction::CanvasBarEdit { action, .. } => return wet_writes(document, action),
         UiAction::Invoke { command: command @ (MergeDown | MergeGroup | MergeVisible | FlattenImage) } => return merged(super::merges::merge_kind(document, *command)?),
         UiAction::Layer { action: LayerAction::Flatten } => return merged(layer_core::MergeKind::Flatten),
         UiAction::Invoke { command: Cut | ClearLayer | ClearSelected | ClearOutside | LiquifyAdjust | LiquifyReset } => active.chain(selected).collect(),
@@ -242,7 +235,6 @@ fn wet_writes(document: &layer_core::Document, action: &UiAction) -> Option<Vec<
 
 fn mode_command(action: &UiAction) -> Option<CommandId> {
     match action {
-        UiAction::CanvasBarEdit { action, .. } | UiAction::ToolbarEdit { action, .. } => mode_command(action),
         UiAction::Invoke { command } => Some(*command),
         _ => None,
     }
@@ -668,8 +660,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | UiAction::Effect { .. } | UiAction::FilterPicker { .. }
                 | UiAction::CanvasSize { .. } | UiAction::ImageSize { .. }
                 | UiAction::FrequencySeparation { .. } | UiAction::SimplifyPaths { .. } | UiAction::ChooseSnappedShape { .. } | UiAction::Tonal { .. }
-                | UiAction::TransformReference { .. } | UiAction::ToolbarEdit { .. }
-                | UiAction::CanvasBarEdit { .. })))
+                | UiAction::TransformReference { .. })))
             && !(self.deferred_edits.is_empty() && configures_brush && !detaches_live && !self.fill_waits_for_commit())
     }
     pub(super) fn provisional_history_state(&self) -> (bool, bool, layer_render::StampDisplay) {
@@ -778,22 +769,41 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (self.file_boundary_pending() && !held_actions::selects_tool(action) && !configures_brush(action))
     }
     pub fn defers(&self, action: &UiAction) -> bool {
+        if let UiAction::Control { input } = action {
+            return self
+                .preview_control_action(input)
+                .is_some_and(|preview| self.deferrable(preview) && self.edits_pending(preview));
+        }
         self.deferrable(action) && self.edits_pending(action)
     }
-    pub(super) fn defer_document_action(&mut self, action: &UiAction) -> bool {
-        if held_actions::selects_tool(action) { self.cancel_held_taps(); }
-        if !self.deferrable(action) { return false; }
-        if !configures_brush(action) { self.cancel_selection_contact(); }
-        let pending = self.edits_pending(action);
-        let capture = match if pending { Ok(None) } else { self.action_capture(action) } {
+    pub(crate) fn has_deferred_contact(&self, id: ContactId) -> bool {
+        self.deferred_edits.iter().any(|edit| {
+            !self.deferred_edit_retired(edit)
+                && matches!(&edit.input, EditInput::Action(UiAction::Control { input }) if input.contact_id() == Some(id))
+        })
+    }
+    pub(crate) fn defer_control_tail(&mut self, original: UiAction) {
+        self.defer_captured(EditInput::Action(original), None);
+        self.sync_stamp_display();
+        self.refresh_commands();
+    }
+    pub(crate) fn defer_control_action(&mut self, original: &UiAction, preview: &UiAction) -> bool {
+        if held_actions::selects_tool(preview) { self.cancel_held_taps(); }
+        if !self.deferrable(preview) { return false; }
+        if !configures_brush(preview) { self.cancel_selection_contact(); }
+        let pending = self.edits_pending(preview);
+        let capture = match if pending { Ok(None) } else { self.action_capture(preview) } {
             Ok(capture) => capture,
             Err(cause) => { self.notify(cause); return true; }
         };
         if !pending && capture.is_none() { return false; }
-        self.defer_captured(EditInput::Action(action.clone()), capture.map(|capture| (capture, None)));
+        self.defer_captured(EditInput::Action(original.clone()), capture.map(|capture| (capture, None)));
         self.sync_stamp_display();
         self.refresh_commands();
         true
+    }
+    pub(super) fn defer_document_action(&mut self, action: &UiAction) -> bool {
+        self.defer_control_action(action, action)
     }
     fn action_capture(&mut self, action: &UiAction) -> Result<Option<layer_engine::WetCapture>, String> {
         if let Some(command @ (CommandId::Undo | CommandId::Redo)) = mode_command(action) {
@@ -810,17 +820,27 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.document_file.close_ready || self.rendering_suspended
             || edit.drawing != (self.engine.document().owner, self.state.document_file.epoch)
     }
+    fn deferred_action_preview<'a>(&'a self, action: &'a UiAction) -> Option<&'a UiAction> {
+        match action {
+            UiAction::Control { input } => self.preview_control_action(input),
+            other => Some(other),
+        }
+    }
     fn deferred_edit_waits(&self, edit: &DeferredEdit) -> bool {
+        let preview = match &edit.input {
+            EditInput::Action(action) => self.deferred_action_preview(action),
+            EditInput::Pen { .. } => None,
+        };
         self.applying_mode() || (self.engine.raster_backing_pending()
-            && !matches!(&edit.input, EditInput::Action(action) if configures_transform(action) || configures_brush(action) || held_actions::selects_tool(action))
+            && !matches!(&edit.input, EditInput::Action(_) if preview.is_none_or(|action| configures_transform(action) || configures_brush(action) || held_actions::selects_tool(action)))
             && !matches!(&edit.input, EditInput::Pen { event, .. } if event.flags.contains(layer_engine::SampleFlags::CORRECTION))) || self.files.pending.is_some()
-            || matches!(&edit.input,EditInput::Action(_)) && self.fill_waits_for_commit()
+            || matches!(&edit.input, EditInput::Action(_)) && self.fill_waits_for_commit()
             || matches!(&edit.input, EditInput::Pen { event, .. } if starts_contact(event) && (self.engine.live_edit_settle_pending() || !self.contact_paint_ready(event)) || self.contact_waits_for_raster_backing(event))
             || edit.capture.is_some_and(|(capture, _)| self.engine.wet_capture(capture).is_none())
-            || matches!(&edit.input, EditInput::Action(UiAction::Invoke { command: CommandId::Undo | CommandId::Redo }) if self.engine.history_waits_for_wet())
+            || matches!(preview, Some(UiAction::Invoke { command: CommandId::Undo | CommandId::Redo }) if self.engine.history_waits_for_wet())
             || (self.engine.live_edit_settle_pending()
-                && matches!(&edit.input, EditInput::Action(action) if detaches_live_edit(action, self.edit_last_stroke.enabled)))
-            || (matches!(&edit.input, EditInput::Action(action) if !configures_brush(action))
+                && preview.is_some_and(|action| detaches_live_edit(action, self.edit_last_stroke.enabled)))
+            || (preview.is_some_and(|action| !configures_brush(action))
                 && (self.pen_contact || self.painted_selections.busy() || self.region_tools.publishing_edit()
                     || self.input_pending || self.engine.has_pending_input() || self.engine.has_active_stroke()))
     }

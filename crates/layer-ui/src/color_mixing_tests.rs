@@ -457,7 +457,10 @@ fn watercolor_toolbar_bindings_edit_live_settings_and_preserve_saved_legacy_over
     use layer_core::ColorMixSpace;
     let mut s = session(Platform::Gtk);
     s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
-    let bound = |s: &mut UiSession<Recorder>, action: UiAction| s.dispatch(UiAction::ToolbarEdit { context: s.state.toolbar_context(), action: Box::new(action) });
+    let bound = |s: &mut UiSession<Recorder>, action: UiAction| {
+        let wrapped = s.test_wrap_control(ControlSurface::Toolbar, action).ok_or_else(|| "unbound".to_string())?;
+        s.dispatch(wrapped)
+    };
     let live = ["watercolor_strength", "water_load", "pull", "watercolor_character_scale", "watercolor_edge_softness", "watercolor_capacity"];
     for hidden in ["wet_edge", "edge_width", "wet_flow", "dry_flow", "distance", "flow", "opacity", "dilution", "paint", "spacing", "size_jitter", "rotation_jitter", "hardness", "watercolor_character"] {
         assert!(!s.state.tool_settings.iter().any(|setting| setting.id == hidden), "{hidden}");
@@ -465,7 +468,7 @@ fn watercolor_toolbar_bindings_edit_live_settings_and_preserve_saved_legacy_over
     for id in live {
         assert!(s.state.tool_settings.iter().any(|setting| setting.id == id), "{id}");
     }
-    bound(&mut s, UiAction::Invoke { command: CommandId::ColorMixClassic }).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::ColorMixClassic }).unwrap();
     assert_eq!(s.engine.configured_brush().wet_mix.mix_space, ColorMixSpace::Classic);
     assert!(!s.state.tool_actions.iter().any(|action| action.group() == Some(ToolActionGroup::ColorMixing)));
 

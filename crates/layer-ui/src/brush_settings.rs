@@ -1586,11 +1586,6 @@ impl BrushSettingsView {
     pub fn color(&self, id: &str) -> Option<&BrushSettingsColor> {
         self.sections.iter().flat_map(|group| &group.colors).find(|color| color.id == id)
     }
-    pub(crate) fn shows(&self, id: &str) -> bool {
-        self.sections.iter().flat_map(|group| &group.rows)
-            .any(|row| row.setting.id == id || row.setting.details.dynamics.iter().any(|dynamic| dynamic.setting.id == id))
-            || self.choice_or_order(id).is_some()
-    }
 }
 
 impl BrushSettingsChoice {
@@ -1795,7 +1790,6 @@ fn brush_curve_view(
 pub(crate) struct BrushSettingsInput<'a> {
     pub preset: u32,
     pub base_preset: u32,
-    pub toolbar_context: crate::ToolbarContext,
     pub title: Arc<str>,
     pub set_label: Arc<str>,
     pub name_check: Option<BrushNameCheck>,
@@ -2052,8 +2046,7 @@ pub(crate) fn view(
     localizer: &Localizer,
 ) -> BrushSettingsView {
     let about = |id: &str| tool_settings::about(id).map_or_else(|| Arc::from(""), |about| localizer.text(about));
-    let scoped = |action: crate::UiAction| crate::UiAction::ToolbarEdit { context: input.toolbar_context, action: Box::new(action) };
-    let command = |label: MessageId, action| BrushRowMenuItem::Action { label: localizer.text(label), action: scoped(action) };
+    let command = |label: MessageId, action| BrushRowMenuItem::Action { label: localizer.text(label), action };
     let mut sections: Vec<BrushSettingsGroup> = Vec::new();
     let mut working_rows = Vec::new();
     let mut main_eye_rows = Vec::new();
@@ -2623,7 +2616,7 @@ pub(crate) fn view(
     };
     let item = |label, action, enabled| crate::ContextMenuItem {
         enabled,
-        ..crate::ContextMenuItem::command(localizer.text(label).to_string(), scoped(crate::UiAction::BrushSettings { action }))
+        ..crate::ContextMenuItem::command(localizer.text(label).to_string(), crate::UiAction::BrushSettings { action })
     };
     let menu = crate::ContextMenu { title: String::new(), sections: [
         vec![
@@ -2646,17 +2639,17 @@ pub(crate) fn view(
                 } else {
                     MessageId::BRUSH_LIBRARY_EXPORT_BRUSH
                 }).to_string(),
-                scoped(crate::UiAction::BrushLibrary {
+                crate::UiAction::BrushLibrary {
                     action: crate::BrushLibraryAction::RequestExport {
                         target: crate::brush_pack::BrushExportTarget::Brush { id: input.preset },
                     },
-                }),
+                },
             ),
             crate::brush_library::export_other_apps_menu(
                 crate::brush_pack::BrushExportTarget::Brush { id: input.preset },
                 true,
                 localizer,
-                scoped,
+                |action| action,
             ),
         ],
         vec![item(MessageId::BRUSH_SETTINGS_RESET_ALL, BrushSettingsAction::ResetAll, input.has_changes)],

@@ -678,6 +678,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.activate_brush_keeping_memory(native, true)?;
             if self.brush_settings.as_ref().is_some_and(|s| s.family == Some(crate::BrushSetFamily::Eraser)) {
                 self.brush_settings = None;
+                let _ = self.invalidate_controls(control_offers::SurfaceMask::BRUSH_SETTINGS);
             }
             return Ok(true);
         }
@@ -693,6 +694,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Ok(false)
     }
+    pub(crate) fn invalidate_workspace_controls(&mut self, include_brush: bool) -> u32 {
+        self.controls.bump_adoption_serial();
+        let mask = control_offers::SurfaceMask::PHONE_GRID | control_offers::SurfaceMask::PHONE_RAILS
+            | control_offers::SurfaceMask::TOOLBAR | control_offers::SurfaceMask::WORKSPACE_TILES
+            | if include_brush { control_offers::SurfaceMask::BRUSH_SETTINGS } else { 0 };
+        self.invalidate_controls(mask)
+    }
+
     pub fn restore_workspace_layout(&mut self, layout: &DockLayout, description: LayoutChange) -> Result<UiChange, String> {
         self.require_workspace_idle()?;
         layout.validate()?;
@@ -702,12 +711,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         next.open_default_columns(self.state.platform);
         next.adopt_runtime(&self.state.workspace.layout);
         self.sync_restore_workspace_layout(preview_original, next, description);
+        let invalid = self.invalidate_workspace_controls(false);
         self.state.customization = CustomizationState::default();
         let brush_changed = self.reconcile_eraser_for_layout(prior_library)?;
         let followed = self.follow_work_area();
         self.refresh_commands();
         Ok(self.changed(
-            regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | if brush_changed { regions::BRUSH } else { 0 },
+            regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | invalid | if brush_changed { regions::BRUSH } else { 0 },
             false,
         ).merged(followed))
     }
@@ -734,22 +744,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         next.open_default_columns(self.state.platform);
         next.adopt_runtime(&self.state.workspace.layout);
         self.sync_preview_workspace_layout(next);
+        let invalid = self.invalidate_workspace_controls(false);
         self.state.customization = CustomizationState::default();
         let followed = self.follow_work_area();
         self.refresh_commands();
         Ok(self.changed(
-            regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS,
+            regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | invalid,
             false,
         ).merged(followed))
     }
     pub fn cancel_workspace_layout_preview(&mut self) -> UiChange {
         if let Some(original) = self.workspace_preview.take() {
             self.sync_cancel_workspace_preview(original);
+            let invalid = self.invalidate_workspace_controls(false);
             self.state.customization = CustomizationState::default();
             let followed = self.follow_work_area();
             self.refresh_commands();
             return self.changed(
-                regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS,
+                regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | invalid,
                 false,
             ).merged(followed);
         }
@@ -762,7 +774,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.workspace_preview = None;
         let PreparedWorkspace { capture } = prepared;
         let working = capture.working;
-        self.state.toolbar_context_generation += 1;
+        let invalid = self.invalidate_workspace_controls(true);
         let mut layout = capture.history.layout().clone();
         layout.open_default_columns(self.state.platform);
         layout.adopt_runtime(&self.state.workspace.layout);
@@ -799,7 +811,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (_, followed) = self.sync_work_area();
         self.refresh_commands();
         Ok(self.changed(
-            regions::LAYOUT | regions::CUSTOMIZATION | regions::BRUSH | regions::COMMANDS | phone_closed | if followed { regions::CAMERA } else { 0 },
+            regions::LAYOUT | regions::CUSTOMIZATION | regions::BRUSH | regions::COMMANDS | phone_closed | invalid | if followed { regions::CAMERA } else { 0 },
             true,
         ))
     }

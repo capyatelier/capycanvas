@@ -10,7 +10,7 @@ pub struct ToolbarSliderStyle {
     pub expand: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolOptionsStyle {
     pub text: bool,
@@ -58,7 +58,7 @@ impl ToolbarControl {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ToolbarContext {
     pub generation: u64,
     pub document: u64,
@@ -119,7 +119,7 @@ impl ToolbarNumericBinding {
     }
     pub fn bound_setting<'a>(&self, settings: &'a [ToolSetting]) -> Option<&'a ToolSetting> {
         settings.iter().find(|field| match self {
-            Self::BrushSize => field.id == "size",
+            Self::BrushSize => matches!(field.id, "size" | "selection_brush_size" | "unfilled_size"),
             Self::BrushStrength => matches!(field.id, "flow" | "strength" | "watercolor_strength"),
         })
     }
@@ -420,77 +420,6 @@ impl UiState {
                 .tool_actions
                 .iter()
                 .any(|a| a.command == CommandId::ApplyTransform),
-        }
-    }
-    pub(crate) fn toolbar_edit_allowed(&self, action: &UiAction) -> bool {
-        let offered_choice = || {
-            self.tool_options().iter().chain(&self.tool_extra).any(|option| {
-                matches!(option, ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } if items.iter().any(|i| i.enabled && i.action == *action))
-            })
-        };
-        match action {
-            UiAction::Effect {action} => {
-                let action=if let crate::EffectAction::Gesture {action,..}=action {action.as_ref()} else {action};
-                matches!(action,crate::EffectAction::Gradient {target,..} if self.tool_extra.iter().any(|option|
-                    matches!(option,ToolOption::Gradient(control) if control.gradient.as_ref().is_some_and(|gradient|&gradient.destination==target))))
-            }
-            UiAction::Tonal { .. } | UiAction::TransformReference { .. } => self.tool_extra.iter().any(|o| matches!(o,ToolOption::Choice {items,..} if items.iter().any(|i| i.action==*action))),
-            UiAction::ToggleSliderBookmark { control } => control.slider()
-                .is_some_and(|binding| binding.field(self).is_some()),
-            UiAction::SetBrushSize { .. } => {
-                !self.toolbar_context().operation
-                    && (self.layer_tools.tool == LayerCanvasTool::Paint
-                        || matches!(
-                            self.layer_tools.tool,
-                            LayerCanvasTool::PaintUnfilled { .. }
-                                | LayerCanvasTool::Selection { kind: SelectionTool::Brush }
-                        )
-                        || crate::tool_settings::shown(&self.tool_settings, "size").is_some())
-            }
-            UiAction::SetBrushOpacity { .. } => {
-                !self.toolbar_context().operation
-                    && (self.layer_tools.tool == LayerCanvasTool::Paint
-                        || self.layer_tools.tool == LayerCanvasTool::Selection { kind: SelectionTool::Brush }
-                        || crate::tool_settings::shown(&self.tool_settings, "opacity").is_some())
-            }
-            UiAction::SetBrushStrength { .. } => ToolbarNumericBinding::BrushStrength.field(self).is_some(),
-            UiAction::BrushSettings { action } => {
-                use crate::BrushSettingsAction as B;
-                let available = self.brush_settings.as_ref().is_some_and(|view| view.available);
-                match action {
-                    B::SetTipOrder { target, .. } => self.brush_settings.as_ref().and_then(|view| view.well(*target)).is_some_and(|tip| tip.order.is_some()),
-                    B::ResetSetting { id } if crate::tool_settings::shown(&self.tool_settings, id).is_some() => true,
-                    B::Undo | B::Redo | B::Duplicate | B::SaveAsNew | B::BeginRename | B::Rename { .. } | B::UpdateDefault | B::Delete | B::ResetAll
-                    | B::ResetSetting { .. } | B::ShowInToolPanel { .. } | B::SetColor { .. }
-                    | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. } | B::OpenPenInput { .. } | B::TogglePenInput { .. }
-                    | B::ChooseCurve { .. } | B::UseSharedCurve { .. }
-                    | B::SetTipShape { .. } | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::ImportTip { .. }
-                    | B::SelectTextureImage { .. } | B::ImportTexture | B::SetType { .. } => available,
-                    _ => false,
-                }
-            }
-            UiAction::ColorEditor { action: crate::ColorEditorDialogAction::OpenBrush { .. } }
-            | UiAction::CurveEditor { target: crate::CurveEditorTarget::BrushInput { .. }, .. } => {
-                self.brush_settings.as_ref().is_some_and(|view| view.available)
-            }
-            UiAction::SetToolSetting { id, .. } | UiAction::StepToolSetting { id, .. } | UiAction::ResetToolSetting { id } | UiAction::ToolSettingContact { id, .. } => {
-                crate::tool_settings::shown(&self.tool_settings, id).is_some()
-                    || self.brush_settings.as_ref().is_some_and(|view| view.shows(id))
-                    || offered_choice()
-            }
-            UiAction::Invoke { command }
-                if self.tool_actions.iter().any(|a| a.command == *command) =>
-            {
-                true
-            }
-            _ => {
-                self.tool_set
-                    .groups
-                    .iter()
-                    .chain(&self.tool_set.subtools)
-                    .any(|i| i.action == *action)
-                    || offered_choice()
-            }
         }
     }
     pub fn tool_options(&self) -> Vec<ToolOption> {

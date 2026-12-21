@@ -48,5 +48,4 @@ toolbar-layer-count = { $count ->
     [one] { $count } capa
    *[other] { $count } capas
     }
-toolbar-stale-action = Esta acción corresponde a una selección o transformación anterior del lienzo
 toolbar-edit-shape = Editar forma

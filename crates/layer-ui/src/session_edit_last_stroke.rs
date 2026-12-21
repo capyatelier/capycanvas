@@ -8,7 +8,6 @@ use crate::brush_settings::{BrushSettingsAction, EditLastStrokeBar, TipTarget};
 
 const LAST_STROKE_OUTLINE_DURATION_NS: u64 = 450_000_000;
 const SESSION_GESTURE_PREFIX: u64 = 0x01 << 56;
-const RETIRED_GESTURES_CAP: usize = 64;
 
 type ResolvedMappingCurve = (
     layer_core::BrushTarget,
@@ -16,14 +15,23 @@ type ResolvedMappingCurve = (
     layer_core::BrushCurve,
 );
 
-pub(super) struct LiveSliderGesture {
-    pub gesture_id: u64,
+pub(crate) enum SettingEditKind {
+    LiveBrush {
+        preset: u32, stored_id: String, before_value: f32, latest_value: f32,
+        before_values: Box<crate::brush_settings::BrushValues>, engine_gesture_id: u64,
+    },
+    Setting { brush_preset: Option<u32>, before_value: f32 },
+    VectorWidth { engine_gesture_id: u64 },
+    Liquify,
+}
+
+pub(crate) struct ActiveSettingEdit {
+    pub id: ContactId,
     pub legacy_zero: bool,
-    pub stored_id: String,
-    pub preset: u32,
-    pub before_value: f32,
-    pub latest_value: f32,
-    pub before_values: crate::brush_settings::BrushValues,
+    pub surface: ControlSurface,
+    pub setting_id: String,
+    pub tap_instance: u64,
+    pub kind: SettingEditKind,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -34,21 +42,10 @@ pub(super) struct LastStrokeOutline {
     pub deadline_ns: u64,
 }
 
-pub(super) struct ToolSliderContact {
-    pub gesture_id: u64,
-    pub legacy_zero: bool,
-    pub id: String,
-    pub before_value: f32,
-}
-
 #[derive(Default)]
 pub(super) struct EditLastStrokeSession {
     pub enabled: bool,
-    pub active_gesture: Option<LiveSliderGesture>,
-    pub active_tool_slider: Option<ToolSliderContact>,
     pub active_curve_gesture: Option<u64>,
-    pub phone_slider_gesture: u64,
-    pub retired_gestures: std::collections::VecDeque<u64>,
     pub outline: Option<LastStrokeOutline>,
     pub last_outlined_generation: Option<u64>,
     pub contact_generation: u64,
@@ -60,20 +57,6 @@ impl EditLastStrokeSession {
     pub fn alloc_gesture_id(&mut self) -> u64 {
         self.next_gesture_id = self.next_gesture_id.wrapping_add(1).max(1) & 0x00ff_ffff_ffff_ffff;
         SESSION_GESTURE_PREFIX | self.next_gesture_id.max(1)
-    }
-
-    pub fn retire_gesture(&mut self, gesture_id: u64) {
-        if gesture_id == 0 || self.retired_gestures.contains(&gesture_id) {
-            return;
-        }
-        if self.retired_gestures.len() == RETIRED_GESTURES_CAP {
-            self.retired_gestures.pop_front();
-        }
-        self.retired_gestures.push_back(gesture_id);
-    }
-
-    pub fn is_retired(&self, gesture_id: u64) -> bool {
-        gesture_id != 0 && self.retired_gestures.contains(&gesture_id)
     }
 
     pub fn bump_contact_generation(&mut self) {
@@ -241,9 +224,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.disable_edit_last_stroke()
     }
 
+    pub(super) fn has_active_live_slider(&self) -> bool {
+        matches!(
+            self.controls.active_setting,
+            Some(control_offers::ActiveSettingEdit { kind: control_offers::SettingEditKind::LiveBrush { .. }, .. })
+        )
+    }
+
     pub(super) fn disable_edit_last_stroke(&mut self) -> u32 {
         if !self.edit_last_stroke.enabled
-            && self.edit_last_stroke.active_gesture.is_none()
+            && !self.has_active_live_slider()
             && self.edit_last_stroke.active_curve_gesture.is_none()
         {
             return 0;
@@ -617,15 +607,138 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
 
-    pub(super) fn cancel_active_live_slider(&mut self) -> bool {
-        let Some(gesture) = self.edit_last_stroke.active_gesture.take() else {
-            return false;
-        };
-        if !gesture.legacy_zero {
-            self.edit_last_stroke.retire_gesture(gesture.gesture_id);
+    pub(crate) fn start_live_brush_edit(
+        &mut self,
+        preset: u32,
+        stored_id: &str,
+        before_value: f32,
+        value: Option<f32>,
+        effective_id: u64,
+    ) -> Result<f32, String> {
+        let mut latest_value = before_value;
+        if let Some(v) = value {
+            self.apply_transient_brush_setting(stored_id, v)?;
+            latest_value = v;
         }
-        let preset = self.state.brush.preset;
-        if gesture.preset == preset
+        self.edit_last_stroke.outline = None;
+        if let Some(v) = value
+            && (v - before_value).abs() > f32::EPSILON
+            && self.engine.live_edit_preset_id() == Some(preset)
+        {
+            let base_preset = self.state.brush.base;
+            let resolved_curves = mapping_curves_from(self.engine.configured_brush());
+            let key = stored_id.to_owned();
+            let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
+                apply_setting_edits(base_preset, accepted, &[(key, v)], None, &resolved_curves)
+            }));
+            self.engine.preview_last_stroke(effective_id, edit);
+        }
+        self.refresh_tools();
+        Ok(latest_value)
+    }
+
+    pub(crate) fn move_live_brush_edit(
+        &mut self,
+        preset: u32,
+        stored_id: &str,
+        value: f32,
+        effective_id: u64,
+    ) -> Result<(), String> {
+        self.apply_transient_brush_setting(stored_id, value)?;
+        if self.engine.live_edit_preset_id() == Some(preset) {
+            let base_preset = self.state.brush.base;
+            let resolved_curves = mapping_curves_from(self.engine.configured_brush());
+            let key = stored_id.to_owned();
+            let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
+                apply_setting_edits(base_preset, accepted, &[(key, value)], None, &resolved_curves)
+            }));
+            self.engine.preview_last_stroke(effective_id, edit);
+        }
+        self.refresh_tools();
+        Ok(())
+    }
+
+    pub(crate) fn finish_live_brush_edit(
+        &mut self,
+        preset: u32,
+        stored_id: String,
+        before_value: f32,
+        final_value: f32,
+        before_values: crate::brush_settings::BrushValues,
+        effective_id: u64,
+    ) -> GateResult<UiChange> {
+        self.check_session_gate()?;
+        tool_settings::edit(
+            self.engine.configured_brush(),
+            &stored_id,
+            final_value,
+            &self.state.localization,
+        )?;
+        let space = self.engine.document().composition().color.space;
+        self.try_mutate_session(|m| {
+            m.tools
+                .set_override(preset, &stored_id, final_value, m.localization)
+        })?;
+        let mut brush = self.tools.brush_in(preset, space)?;
+        self.prepare_brush_tips(&mut brush, true)?;
+        self.state.brush.diameter = brush.diameter;
+        self.state.brush.opacity = brush.opacity;
+        self.engine.set_brush(brush).map_err(error)?;
+        if self.brush_settings.is_some() {
+            let after_values = self.tools.values(preset);
+            let brush_title = self
+                .tools
+                .label(preset, &self.state.localization)
+                .unwrap_or_default();
+            let setting_label = tool_settings::label_for(&stored_id, &self.state.localization)
+                .unwrap_or_else(|| Arc::from(stored_id.as_str()));
+            let mut args = fluent_bundle::FluentArgs::new();
+            args.set("name", brush_title.as_ref());
+            args.set("setting", setting_label.as_ref());
+            let label = self
+                .state
+                .localization
+                .format(MessageId::BRUSH_LIBRARY_STEP_SETTING, &args);
+            if let Some(step_id) = self.brush_history.record_values_step_with_working(
+                preset,
+                before_values,
+                after_values,
+                label,
+                true,
+            ) {
+                self.retire_brush_notice_unless(step_id);
+            }
+            if let Some(session) = self.brush_settings.as_mut() {
+                session.undo_focus = true;
+            }
+        }
+        self.apply_brush()?;
+        if (final_value - before_value).abs() > f32::EPSILON
+            || self.engine.live_edit_preview_active()
+        {
+            if self.engine.live_edit_preset_id() == Some(preset) {
+                let base_preset = self.state.brush.base;
+                let resolved_curves = mapping_curves_from(self.engine.configured_brush());
+                let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
+                    apply_setting_edits(
+                        base_preset,
+                        accepted,
+                        &[(stored_id, final_value)],
+                        None,
+                        &resolved_curves,
+                    )
+                }));
+                self.engine.settle_last_stroke(edit);
+            }
+        } else {
+            self.engine.cancel_live_edit_preview(Some(effective_id));
+        }
+        self.refresh_brush_settings();
+        Ok(self.changed(regions::BRUSH | regions::COMMANDS, true))
+    }
+
+    pub(crate) fn cancel_live_brush_edit(&mut self, preset: u32, effective_id: u64) {
+        if self.state.brush.preset == preset
             && let Ok(mut brush) = self
                 .tools
                 .brush_in(preset, self.engine.document().composition().color.space)
@@ -636,373 +749,217 @@ impl<R: CanvasRenderer> UiSession<R> {
             let _ = self.engine.set_brush(brush);
             let _ = self.apply_brush_inner(false);
         }
-        self.engine
-            .cancel_live_edit_preview(Some(gesture.gesture_id));
-        true
+        self.engine.cancel_live_edit_preview(Some(effective_id));
+    }
+
+    pub(super) fn cancel_active_live_slider(&mut self) -> bool {
+        if self.has_active_live_slider() {
+            let _ = self.cancel_active_setting_edit();
+            return true;
+        }
+        false
     }
 
     pub(super) fn cancel_active_tool_slider(&mut self) -> bool {
-        let Some(contact) = self.edit_last_stroke.active_tool_slider.take() else {
-            return false;
-        };
-        if !contact.legacy_zero {
-            self.edit_last_stroke.retire_gesture(contact.gesture_id);
+        if self.controls.active_setting.as_ref().is_some_and(|e| {
+            matches!(e.kind, SettingEditKind::Setting { brush_preset: None, .. })
+                && e.setting_id != "drying_time"
+        }) {
+            let _ = self.cancel_active_setting_edit();
+            return true;
         }
-        let _ = self.apply_tool_setting(contact.id, contact.before_value, false);
-        true
+        false
     }
 
-    fn handle_tool_slider_contact(
-        &mut self,
-        id: String,
-        phase: ContactPhase,
-        value: Option<f32>,
-        gesture_id: u64,
-    ) -> GateResult<UiChange> {
-        let matches_contact = |c: &ToolSliderContact| {
-            c.id == id && if gesture_id == 0 { c.legacy_zero } else { !c.legacy_zero && c.gesture_id == gesture_id }
-        };
+    pub(crate) fn dispatch_tool_setting_contact(&mut self, id: String, phase: ContactPhase, value: Option<f32>, gesture_id: u64) -> GateResult<UiChange> {
+        let legacy_zero = gesture_id == 0;
+        let cid = if legacy_zero { ContactId::new(u64::MAX, std::num::NonZeroU64::MIN) } else { ContactId::new(u64::MAX - (gesture_id >> 56), std::num::NonZeroU64::new(gesture_id).unwrap()) };
+        let matches = |e: &ActiveSettingEdit| e.setting_id == id && if legacy_zero { e.legacy_zero } else { !e.legacy_zero && e.id == cid };
         match phase {
             ContactPhase::Down => {
-                self.cancel_active_live_slider();
-                if self.edit_last_stroke.active_tool_slider.as_ref().is_some_and(|c| !matches_contact(c)) {
-                    self.cancel_active_tool_slider();
-                }
-                let before_value = self.state.tool_settings.iter().find(|s| s.id == id).map(|s| s.value);
-                let change = match value {
-                    Some(value) => self.dispatch(UiAction::SetToolSetting { id: id.clone(), value })?,
-                    None => {
-                        if !self.tool_setting_offered(&id) {
-                            return Err("This setting is not used by the selected tool".into());
-                        }
-                        UiChange::default()
-                    }
-                };
-                if let Some(before_value) = before_value {
-                    self.edit_last_stroke.active_tool_slider = Some(ToolSliderContact {
-                        gesture_id,
-                        legacy_zero: gesture_id == 0,
-                        id,
-                        before_value,
-                    });
-                }
-                Ok(change)
-            }
-            ContactPhase::Move => match value {
-                Some(value) => Ok(self.dispatch(UiAction::SetToolSetting { id, value })?),
-                None => Ok(UiChange::default()),
-            },
-            ContactPhase::Up => {
-                if self.edit_last_stroke.active_tool_slider.as_ref().is_some_and(matches_contact) {
-                    self.edit_last_stroke.active_tool_slider = None;
-                }
-                match value {
-                    Some(value) => Ok(self.dispatch(UiAction::SetToolSetting { id, value })?),
-                    None => Ok(UiChange::default()),
-                }
-            }
-            ContactPhase::Cancel => {
-                if gesture_id != 0 {
-                    self.edit_last_stroke.retire_gesture(gesture_id);
-                }
-                if gesture_id == 0 || self.edit_last_stroke.phone_slider_gesture == gesture_id {
-                    self.state.phone.slider = None;
-                    self.edit_last_stroke.phone_slider_gesture = 0;
-                }
-                if let Some(contact) = self.edit_last_stroke.active_tool_slider.take_if(|c| matches_contact(c)) {
-                    let (regions, wake, _) = self.apply_tool_setting(contact.id, contact.before_value, false)?;
-                    return Ok(self.changed(regions, wake));
-                }
-                match value {
-                    Some(value) => Ok(self.dispatch(UiAction::SetToolSetting { id, value })?),
-                    None => Ok(UiChange::default()),
-                }
-            }
-        }
-    }
-
-    pub(super) fn handle_live_tool_setting_contact(
-        &mut self,
-        id: String,
-        phase: ContactPhase,
-        value: Option<f32>,
-        gesture_id: u64,
-    ) -> GateResult<UiChange> {
-        if gesture_id != 0 && self.edit_last_stroke.is_retired(gesture_id) {
-            return Ok(UiChange::default());
-        }
-        let non_brush = id.starts_with("tonal_")
-            || id.starts_with("selection_")
-            || id.starts_with("transform_")
-            || id.starts_with("figure_")
-            || id.starts_with("crop_")
-            || (self.layer_interaction.tool.region().is_some() && id != "opacity");
-        if non_brush {
-            return self.handle_tool_slider_contact(id, phase, value, gesture_id);
-        }
-        if !self.edit_last_stroke.enabled || !self.brush_editable() {
-            self.cancel_active_live_slider();
-            if phase == ContactPhase::Cancel {
-                if gesture_id != 0 {
-                    self.edit_last_stroke.retire_gesture(gesture_id);
-                }
-                if gesture_id == 0 || self.edit_last_stroke.phone_slider_gesture == gesture_id {
-                    self.state.phone.slider = None;
-                    self.edit_last_stroke.phone_slider_gesture = 0;
-                }
-            }
-            if !self.brush_editable() {
-                return if let Some(value) = value {
-                    Ok(self.dispatch(UiAction::SetToolSetting { id, value })?)
-                } else {
-                    Ok(UiChange::default())
-                };
-            }
-            let record_history = phase == ContactPhase::Up;
-            return if let Some(value) = value {
-                let (mut regions, wake, _) = self.apply_tool_setting(id, value, record_history)?;
-                if self.refresh_commands() {
-                    regions |= regions::COMMANDS;
-                }
-                Ok(self.changed(regions, wake))
-            } else if record_history && self.brush_settings.is_some() {
-                let preset = self.state.brush.preset;
-                self.observe_brush_values(preset);
-                self.refresh_brush_settings();
-                let mut regions = regions::BRUSH;
-                if self.refresh_commands() {
-                    regions |= regions::COMMANDS;
-                }
-                Ok(self.changed(regions, false))
-            } else {
-                Ok(UiChange::default())
-            };
-        }
-        let preset = self.state.brush.preset;
-        let stored_id = tool_settings::stored(&id, self.engine.configured_brush()).to_owned();
-        let matches_gesture = |g: &LiveSliderGesture| {
-            g.preset == preset
-                && g.stored_id == stored_id
-                && if gesture_id == 0 {
-                    g.legacy_zero
-                } else {
-                    !g.legacy_zero && g.gesture_id == gesture_id
-                }
-        };
-        match phase {
-            ContactPhase::Down => {
-                if self.edit_last_stroke.is_retired(gesture_id) {
-                    return Ok(UiChange::default());
-                }
-                if !self.tool_setting_offered(&id) && self.bound_brush_setting(&id).is_none() {
+                if !legacy_zero && !self.controls.serial_acceptable(cid) { return Ok(UiChange::default()); }
+                if id != "liquify_amount" && !self.tool_setting_offered(&id) && self.bound_brush_setting(&id).is_none() {
                     return Err("This setting is not used by the selected tool".into());
                 }
-                self.cancel_active_live_slider();
-                let before_value = tool_settings::value(self.engine.configured_brush(), &stored_id)
-                    .ok_or("This setting is not used by the selected tool")?;
-                let legacy_zero = gesture_id == 0;
-                let effective_id = if legacy_zero {
-                    self.edit_last_stroke.alloc_gesture_id()
-                } else {
-                    gesture_id
-                };
-                let before_values = self.tools.values(preset);
-                let mut latest_value = before_value;
-                if let Some(v) = value {
-                    self.apply_transient_brush_setting(&stored_id, v)?;
-                    latest_value = v;
-                }
-                self.edit_last_stroke.outline = None;
-                self.edit_last_stroke.active_gesture = Some(LiveSliderGesture {
-                    gesture_id: effective_id,
-                    legacy_zero,
-                    stored_id: stored_id.clone(),
-                    preset,
-                    before_value,
-                    latest_value,
-                    before_values,
-                });
-                if let Some(v) = value
-                    && (v - before_value).abs() > f32::EPSILON
-                    && self.engine.live_edit_preset_id() == Some(preset)
-                {
-                    let base_preset = self.state.brush.base;
-                    let resolved_curves = mapping_curves_from(self.engine.configured_brush());
-                    let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
-                        apply_setting_edits(
-                            base_preset,
-                            accepted,
-                            &[(stored_id, v)],
-                            None,
-                            &resolved_curves,
-                        )
-                    }));
-                    self.engine.preview_last_stroke(effective_id, edit);
-                }
-                self.refresh_tools();
-                Ok(self.changed(regions::BRUSH, true))
+                if !legacy_zero { self.controls.record_contact(cid); }
+                self.begin_setting_edit(ControlSurface::Toolbar, id, cid, value, legacy_zero, 0)
             }
             ContactPhase::Move => {
-                let Some(value) = value else {
-                    return Ok(UiChange::default());
-                };
-                if self.edit_last_stroke.is_retired(gesture_id) {
-                    return Ok(UiChange::default());
-                }
-                let matches_active = self
-                    .edit_last_stroke
-                    .active_gesture
-                    .as_ref()
-                    .is_some_and(matches_gesture);
-                if !matches_active {
-                    if gesture_id == 0 {
-                        return self.handle_live_tool_setting_contact(
-                            id,
-                            ContactPhase::Down,
-                            Some(value),
-                            gesture_id,
-                        );
-                    }
-                    return Ok(UiChange::default());
-                }
-                let (stored_id, effective_id) = {
-                    let gesture = self.edit_last_stroke.active_gesture.as_mut().unwrap();
-                    gesture.latest_value = value;
-                    (gesture.stored_id.clone(), gesture.gesture_id)
-                };
-                self.apply_transient_brush_setting(&stored_id, value)?;
-                if self.engine.live_edit_preset_id() == Some(preset) {
-                    let base_preset = self.state.brush.base;
-                    let resolved_curves = mapping_curves_from(self.engine.configured_brush());
-                    let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
-                        apply_setting_edits(
-                            base_preset,
-                            accepted,
-                            &[(stored_id, value)],
-                            None,
-                            &resolved_curves,
-                        )
-                    }));
-                    self.engine.preview_last_stroke(effective_id, edit);
-                }
-                self.refresh_tools();
-                Ok(self.changed(regions::BRUSH, true))
+                if self.controls.active_setting.as_ref().is_some_and(matches) { return self.step_setting_edit(false, value); }
+                if legacy_zero && id != "liquify_amount" && value.is_some() { return self.dispatch_tool_setting_contact(id, ContactPhase::Down, value, 0); }
+                Ok(UiChange::default())
             }
             ContactPhase::Up => {
-                let matches_active = self
-                    .edit_last_stroke
-                    .active_gesture
-                    .as_ref()
-                    .is_some_and(matches_gesture);
-                let Some(gesture) = matches_active
-                    .then(|| self.edit_last_stroke.active_gesture.take())
-                    .flatten()
-                else {
-                    if gesture_id != 0 {
-                        return Ok(UiChange::default());
-                    }
-                    return if let Some(value) = value {
-                        Ok(self.dispatch(UiAction::SetToolSetting { id, value })?)
-                    } else {
-                        Ok(UiChange::default())
-                    };
-                };
-                let final_value = value.unwrap_or(gesture.latest_value);
-                let stored_id = gesture.stored_id;
-                self.check_session_gate()?;
-                tool_settings::edit(
-                    self.engine.configured_brush(),
-                    &stored_id,
-                    final_value,
-                    &self.state.localization,
-                )?;
-                let space = self.engine.document().composition().color.space;
-                self.try_mutate_session(|m| {
-                    m.tools
-                        .set_override(preset, &stored_id, final_value, m.localization)
-                })?;
-                let mut brush = self.tools.brush_in(preset, space)?;
-                self.prepare_brush_tips(&mut brush, true)?;
-                self.state.brush.diameter = brush.diameter;
-                self.state.brush.opacity = brush.opacity;
-                self.engine.set_brush(brush).map_err(error)?;
-                if self.brush_settings.is_some() {
-                    let after_values = self.tools.values(preset);
-                    let brush_title = self
-                        .tools
-                        .label(preset, &self.state.localization)
-                        .unwrap_or_default();
-                    let setting_label = tool_settings::label_for(&stored_id, &self.state.localization)
-                        .unwrap_or_else(|| Arc::from(stored_id.as_str()));
-                    let mut args = fluent_bundle::FluentArgs::new();
-                    args.set("name", brush_title.as_ref());
-                    args.set("setting", setting_label.as_ref());
-                    let label = self
-                        .state
-                        .localization
-                        .format(MessageId::BRUSH_LIBRARY_STEP_SETTING, &args);
-                    if let Some(step_id) = self.brush_history.record_values_step_with_working(
-                        preset,
-                        gesture.before_values,
-                        after_values,
-                        label,
-                        true,
-                    ) {
-                        self.retire_brush_notice_unless(step_id);
-                    }
-                    if let Some(session) = self.brush_settings.as_mut() {
-                        session.undo_focus = true;
-                    }
-                }
-                self.apply_brush()?;
-                if (final_value - gesture.before_value).abs() > f32::EPSILON
-                    || self.engine.live_edit_preview_active()
-                {
-                    if self.engine.live_edit_preset_id() == Some(preset) {
-                        let base_preset = self.state.brush.base;
-                        let resolved_curves = mapping_curves_from(self.engine.configured_brush());
-                        let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
-                            apply_setting_edits(
-                                base_preset,
-                                accepted,
-                                &[(stored_id, final_value)],
-                                None,
-                                &resolved_curves,
-                            )
-                        }));
-                        self.engine.settle_last_stroke(edit);
-                    }
-                } else {
-                    self.engine.cancel_live_edit_preview(Some(gesture.gesture_id));
-                }
-                self.refresh_brush_settings();
-                Ok(self.changed(regions::BRUSH | regions::COMMANDS, true))
+                if self.controls.active_setting.as_ref().is_some_and(matches) { return self.step_setting_edit(true, value); }
+                if legacy_zero && id != "liquify_amount" && let Some(v) = value { return Ok(self.dispatch(UiAction::SetToolSetting { id, value: v })?); }
+                Ok(UiChange::default())
             }
             ContactPhase::Cancel => {
-                let matches_active = self
-                    .edit_last_stroke
-                    .active_gesture
-                    .as_ref()
-                    .is_some_and(matches_gesture);
-                if gesture_id != 0 {
-                    self.edit_last_stroke.retire_gesture(gesture_id);
+                if self.controls.active_setting.as_ref().is_some_and(matches) {
+                    let r = self.cancel_active_setting_edit();
+                    return Ok(if r != 0 { self.changed(r, true) } else { UiChange::default() });
                 }
-                if matches_active
-                    || (gesture_id != 0 && self.edit_last_stroke.phone_slider_gesture == gesture_id)
-                    || (gesture_id == 0 && self.edit_last_stroke.phone_slider_gesture == 0)
-                {
-                    self.state.phone.slider = None;
-                    self.edit_last_stroke.phone_slider_gesture = 0;
+                if legacy_zero && self.controls.active_setting.is_none() && id != "liquify_amount" && let Some(v) = value {
+                    return Ok(self.dispatch(UiAction::SetToolSetting { id, value: v })?);
                 }
-                if !matches_active {
-                    if gesture_id != 0 {
-                        self.engine.cancel_live_edit_preview(Some(gesture_id));
+                Ok(UiChange::default())
+            }
+        }
+    }
+
+    pub(crate) fn begin_setting_edit(&mut self, surface: ControlSurface, setting_id: String, id: ContactId, initial_value: Option<f32>, legacy_zero: bool, tap_instance: u64) -> GateResult<UiChange> {
+        let _ = self.cancel_active_setting_edit();
+        let before = self.state.tool_settings.iter().find(|s| s.id == setting_id).map(|s| s.value)
+            .or_else(|| self.bound_brush_setting(&setting_id).map(|s| s.value));
+        let (kind, mut change) = if setting_id == "size" && (self.selected_vector_outline_width().is_some() || self.vector_moves.width_scrub.is_some()) {
+            let gid = self.edit_last_stroke.alloc_gesture_id();
+            let (r, wake) = self.edit_selected_vector_width(initial_value, Some(ContactPhase::Down), gid)?.unwrap_or((regions::BRUSH, false));
+            (SettingEditKind::VectorWidth { engine_gesture_id: gid }, self.changed(r, wake))
+        } else if setting_id == "liquify_amount" {
+            self.liquify_contact(ContactPhase::Down)?;
+            (SettingEditKind::Liquify, self.changed(regions::BRUSH | regions::COMMANDS, true))
+        } else {
+            let non_brush = setting_id == "drying_time"
+                || setting_id.starts_with("tonal_") || setting_id.starts_with("selection_")
+                || setting_id.starts_with("transform_") || setting_id.starts_with("figure_") || setting_id.starts_with("crop_")
+                || (self.layer_interaction.tool.region().is_some() && setting_id != "opacity")
+                || !self.brush_editable();
+            if !non_brush && self.edit_last_stroke.enabled {
+                let preset = self.state.brush.preset;
+                let stored_id = tool_settings::stored(&setting_id, self.engine.configured_brush()).to_owned();
+                let before_value = tool_settings::value(self.engine.configured_brush(), &stored_id).ok_or("This setting is not used by the selected tool")?;
+                let gid = self.edit_last_stroke.alloc_gesture_id();
+                let before_values = Box::new(self.tools.values(preset));
+                let latest_value = self.start_live_brush_edit(preset, &stored_id, before_value, initial_value, gid)?;
+                (SettingEditKind::LiveBrush { preset, stored_id, before_value, latest_value, before_values, engine_gesture_id: gid }, self.changed(regions::BRUSH, true))
+            } else {
+                let brush_preset = (!non_brush).then_some(self.state.brush.preset);
+                let before_value = brush_preset
+                    .and_then(|_| tool_settings::value(self.engine.configured_brush(), tool_settings::stored(&setting_id, self.engine.configured_brush())))
+                    .or(before).unwrap_or(0.0);
+                let change = match initial_value {
+                    Some(v) => {
+                        let (mut r, wake, _) = self.apply_tool_setting(setting_id.clone(), v, false)?;
+                        if brush_preset.is_some() && self.refresh_commands() { r |= regions::COMMANDS; }
+                        if r != 0 || wake { self.changed(r, wake) } else { UiChange::default() }
                     }
-                    return Ok(UiChange::default());
+                    None => UiChange::default(),
+                };
+                (SettingEditKind::Setting { brush_preset, before_value }, change)
+            }
+        };
+        if surface == ControlSurface::PhoneRails && let Some(before) = before {
+            let control = if self.resolve_slider_field(ToolbarNumericBinding::BrushSize).is_some_and(|f| f.id == setting_id) {
+                ToolbarControl::BrushSizeSlider
+            } else {
+                ToolbarControl::BrushStrengthSlider
+            };
+            self.state.phone.slider = Some((control, before, self.state.toolbar_context()));
+            if change.regions == 0 { change = self.changed(regions::BRUSH, false); }
+        }
+        self.controls.active_setting = Some(ActiveSettingEdit { id, legacy_zero, surface, setting_id, tap_instance, kind });
+        Ok(change)
+    }
+
+    pub(crate) fn step_setting_edit(&mut self, finish: bool, value: Option<f32>) -> GateResult<UiChange> {
+        if !finish {
+            let Some(v) = value else { return Ok(UiChange::default()); };
+            let setting_id = self.controls.active_setting.as_ref().unwrap().setting_id.clone();
+            return match &mut self.controls.active_setting.as_mut().unwrap().kind {
+                SettingEditKind::VectorWidth { engine_gesture_id } => {
+                    let gid = *engine_gesture_id;
+                    let (r, wake) = self.edit_selected_vector_width(Some(v), Some(ContactPhase::Move), gid)?.unwrap_or((0, false));
+                    Ok(self.changed(r, wake))
                 }
-                self.cancel_active_live_slider();
+                SettingEditKind::Liquify => {
+                    if !self.liquify_preview_active() { return Ok(UiChange::default()); }
+                    self.adjust_liquify(v)?;
+                    Ok(self.changed(regions::BRUSH, true))
+                }
+                SettingEditKind::LiveBrush { preset, stored_id, latest_value, engine_gesture_id, .. } => {
+                    *latest_value = v;
+                    let (preset, stored_id, gid) = (*preset, stored_id.clone(), *engine_gesture_id);
+                    self.move_live_brush_edit(preset, &stored_id, v, gid)?;
+                    Ok(self.changed(regions::BRUSH, true))
+                }
+                SettingEditKind::Setting { brush_preset, .. } => {
+                    let is_brush = brush_preset.is_some();
+                    let (mut r, wake, _) = self.apply_tool_setting(setting_id, v, false)?;
+                    if is_brush && self.refresh_commands() { r |= regions::COMMANDS; }
+                    Ok(if r != 0 || wake { self.changed(r, wake) } else { UiChange::default() })
+                }
+            };
+        }
+        let Some(edit) = self.controls.active_setting.take() else { return Ok(UiChange::default()); };
+        let cleared_rail = edit.surface == ControlSurface::PhoneRails && self.state.phone.slider.take().is_some();
+        match edit.kind {
+            SettingEditKind::VectorWidth { engine_gesture_id } => {
+                let (r, wake) = self.edit_selected_vector_width(value, Some(ContactPhase::Up), engine_gesture_id)?.unwrap_or((regions::BRUSH, false));
+                Ok(self.changed(r, wake))
+            }
+            SettingEditKind::Liquify => {
+                if !self.liquify_preview_active() {
+                    return Ok(if cleared_rail { self.changed(regions::BRUSH, false) } else { UiChange::default() });
+                }
+                if let Some(v) = value { self.adjust_liquify(v)?; }
+                self.liquify_contact(ContactPhase::Up)?;
+                Ok(self.changed(regions::BRUSH | regions::COMMANDS | regions::DOCUMENT, true))
+            }
+            SettingEditKind::LiveBrush { preset, stored_id, before_value, latest_value, before_values, engine_gesture_id } => {
+                self.finish_live_brush_edit(preset, stored_id, before_value, value.unwrap_or(latest_value), *before_values, engine_gesture_id)
+            }
+            SettingEditKind::Setting { brush_preset, before_value } => {
+                let is_drying = edit.setting_id == "drying_time";
+                match value {
+                    Some(v) => {
+                        let (mut r, wake, save) = self.apply_tool_setting(edit.setting_id, v, true)?;
+                        if save || (is_drying && self.state.settings.watercolor_drying != WatercolorDrying::timed(before_value)) {
+                            self.request_settings_save()?;
+                            r |= regions::HOST | regions::SETTINGS;
+                        }
+                        if brush_preset.is_some() && self.refresh_commands() { r |= regions::COMMANDS; }
+                        Ok(self.changed(r, wake))
+                    }
+                    None if brush_preset.is_some() && self.brush_settings.is_some() => {
+                        let preset = self.state.brush.preset;
+                        self.observe_brush_values(preset);
+                        self.refresh_brush_settings();
+                        let r = regions::BRUSH | if self.refresh_commands() { regions::COMMANDS } else { 0 };
+                        Ok(self.changed(r, false))
+                    }
+                    None => {
+                        if is_drying && self.state.settings.watercolor_drying != WatercolorDrying::timed(before_value) {
+                            self.request_settings_save()?;
+                            return Ok(self.changed(regions::BRUSH | regions::HOST | regions::SETTINGS, false));
+                        }
+                        Ok(if cleared_rail { self.changed(regions::BRUSH, false) } else { UiChange::default() })
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn cancel_active_setting_edit(&mut self) -> u32 {
+        let Some(edit) = self.controls.active_setting.take() else { return 0; };
+        if edit.surface == ControlSurface::PhoneRails { self.state.phone.slider = None; }
+        match edit.kind {
+            SettingEditKind::VectorWidth { engine_gesture_id } => {
+                if self.cancel_vector_width_scrub_for(engine_gesture_id) { regions::BRUSH | regions::DOCUMENT } else { regions::BRUSH }
+            }
+            SettingEditKind::Liquify => { let _ = self.liquify_contact(ContactPhase::Cancel); regions::BRUSH | regions::COMMANDS }
+            SettingEditKind::LiveBrush { preset, engine_gesture_id, .. } => {
+                self.cancel_live_brush_edit(preset, engine_gesture_id);
                 self.refresh_brush_settings();
-                Ok(self.changed(regions::BRUSH, true))
+                regions::BRUSH
+            }
+            SettingEditKind::Setting { brush_preset: Some(preset), before_value } => {
+                if self.state.brush.preset == preset { let _ = self.apply_tool_setting(edit.setting_id, before_value, false); }
+                regions::BRUSH
+            }
+            SettingEditKind::Setting { brush_preset: None, before_value } => {
+                let is_drying = edit.setting_id == "drying_time";
+                let _ = self.apply_tool_setting(edit.setting_id, before_value, false);
+                if is_drying { regions::BRUSH | regions::SETTINGS } else { regions::BRUSH | regions::DOCUMENT }
             }
         }
     }
@@ -1041,7 +998,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn arm_last_stroke_outline(&mut self) {
-        if !self.edit_last_stroke.enabled || self.edit_last_stroke.active_gesture.is_some() {
+        if !self.edit_last_stroke.enabled || self.has_active_live_slider() {
             return;
         }
         let Some((target_generation, target)) = self.engine.live_edit_target() else {
@@ -1124,7 +1081,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .live_edit_target()
                 .is_some_and(|(gen_id, _)| gen_id == outline.target_generation);
             if !self.edit_last_stroke.enabled
-                || self.edit_last_stroke.active_gesture.is_some()
+                || self.has_active_live_slider()
                 || !valid_target
                 || (outline.deadline_ns > 0 && now_ns >= outline.deadline_ns)
             {
@@ -1133,7 +1090,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         if self.edit_last_stroke.enabled
-            && self.edit_last_stroke.active_gesture.is_none()
+            && !self.has_active_live_slider()
             && let Some((target_generation, target)) = self.engine.live_edit_target()
             && self.edit_last_stroke.last_outlined_generation != Some(target_generation)
         {
@@ -1167,7 +1124,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn append_last_stroke_overlay(&self, segments: &mut Vec<layer_render::CursorSegment>) {
-        if !self.edit_last_stroke.enabled || self.edit_last_stroke.active_gesture.is_some() {
+        if !self.edit_last_stroke.enabled || self.has_active_live_slider() {
             return;
         }
         let Some(outline) = self.edit_last_stroke.outline else {

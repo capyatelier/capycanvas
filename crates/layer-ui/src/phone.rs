@@ -274,6 +274,8 @@ pub struct PhoneState {
     pub(crate) workspace_switch_seq: u64,
     #[serde(skip)]
     pub settings_bar_reference: Option<Box<crate::CanvasBarView>>,
+    #[serde(skip)]
+    pub(crate) bound_sliders: Option<[bool; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -297,12 +299,6 @@ pub enum PhoneAction {
     Picker { picker: crate::DrawerPicker },
     Drawing { id: u64, close: bool },
     SwapSides,
-    Slider {
-        control: ToolbarControl,
-        phase: crate::ContactPhase,
-        #[serde(default)]
-        gesture_id: u64,
-    },
     Metrics {
         native: [f32; 2],
         native_counts: [u32; 2],
@@ -419,7 +415,6 @@ impl crate::UiState {
     pub fn phone_slider_fills(&self) -> [f32; 2] {
         slider_fills(&self.tool_settings, self.brush.diameter, self.brush.opacity)
     }
-
     pub fn phone_tiles_for_grid(&self, grid: &PhoneGridLayout) -> Vec<PhoneTileView> {
         grid.tiles
             .iter()
@@ -590,6 +585,9 @@ impl PhoneState {
         self.insets[1].max(self.status_bar_reservation(landscape))
     }
 
+    pub fn bound_sliders(&self) -> [bool; 2] {
+        self.bound_sliders.unwrap_or([true, true])
+    }
     pub fn resolve(&self, layout: &DockLayout, viewport: [f32; 2]) -> Option<PhoneLayout> {
         if !self.platform.is_some_and(crate::Platform::presents_phone_layout) {
             return None;
@@ -619,6 +617,7 @@ impl PhoneState {
             self.movable,
             self.hidden,
             self.keyboard,
+            self.bound_sliders(),
         ))
     }
 }
@@ -1443,7 +1442,13 @@ impl PhoneLayout {
     }
 
     pub fn edge_mask_for_fills(&self, sliders_visible: bool, fills: [f32; 2]) -> PhoneEdgeMask {
-        let thumb_y = [0, 1].map(|i| self.slider_thumb_center_y(i, fills[i]).unwrap_or(f32::NAN));
+        let thumb_y = [0, 1].map(|i| {
+            fills[i]
+                .is_finite()
+                .then(|| self.slider_thumb_center_y(i, fills[i]))
+                .flatten()
+                .unwrap_or(f32::NAN)
+        });
         self.edge_mask(sliders_visible, thumb_y)
     }
 
@@ -1454,7 +1459,13 @@ impl PhoneLayout {
         fills: [f32; 2],
         scale: f32,
     ) -> Vec<Bounds> {
-        let thumb_y = [0, 1].map(|i| self.slider_thumb_center_y(i, fills[i]).unwrap_or(f32::NAN));
+        let thumb_y = [0, 1].map(|i| {
+            fills[i]
+                .is_finite()
+                .then(|| self.slider_thumb_center_y(i, fills[i]))
+                .flatten()
+                .unwrap_or(f32::NAN)
+        });
         self.android_exclusion_rects(blocked, sliders_visible, thumb_y, scale)
     }
 
@@ -1649,6 +1660,7 @@ impl PhoneLayout {
             movable,
             false,
             0.0,
+            [true, true],
         ))
     }
 
@@ -1668,6 +1680,7 @@ impl PhoneLayout {
         movable: bool,
         hidden: bool,
         keyboard: f32,
+        bound_sliders: [bool; 2],
     ) -> Self {
         let [w, h] = viewport;
         let landscape = w > h;
@@ -1851,8 +1864,13 @@ impl PhoneLayout {
         let slider_edge = if swapped { Edge::Left } else { Edge::Right };
         let sliders_peek = !landscape;
 
-        let min_pair_h = Self::SLIDER_MIN_LENGTH * 2.0 + Self::SLIDER_GAP;
-        let (size, strength, size_active, strength_active, slide_in_dx) = if hidden {
+        let active_sliders = usize::from(bound_sliders[0]) + usize::from(bound_sliders[1]);
+        let min_slider_h = if active_sliders == 2 {
+            Self::SLIDER_MIN_LENGTH * 2.0 + Self::SLIDER_GAP
+        } else {
+            Self::SLIDER_MIN_LENGTH
+        };
+        let (size, strength, size_active, strength_active, slide_in_dx) = if hidden || active_sliders == 0 {
             (Bounds::default(), Bounds::default(), Bounds::default(), Bounds::default(), 0.0)
         } else {
             let (rest_x, active_x) = if !landscape {
@@ -1898,25 +1916,37 @@ impl PhoneLayout {
             };
             let avail_h = (v_bottom - v_top).max(0.0);
             let horizontally_valid = if !landscape { true } else { clears_grid_horizontally };
-            if !horizontally_valid || avail_h < min_pair_h {
+            if !horizontally_valid || avail_h < min_slider_h {
                 (Bounds::default(), Bounds::default(), Bounds::default(), Bounds::default(), 0.0)
             } else {
                 let slider_len = ((avail_h - Self::SLIDER_GAP) * 0.5)
                     .floor()
                     .clamp(Self::SLIDER_MIN_LENGTH, Self::SLIDER_MAX_LENGTH);
-                let pair_h = slider_len * 2.0 + Self::SLIDER_GAP;
-                let ideal_top = (h - pair_h) * 0.5;
-                let pair_top = ideal_top.clamp(v_top, v_bottom - pair_h);
-                let size = Bounds { x: rest_x, y: pair_top, width: Self::SLIDER_WIDTH, height: slider_len };
-                let strength = Bounds {
-                    x: rest_x,
-                    y: pair_top + slider_len + Self::SLIDER_GAP,
-                    width: Self::SLIDER_WIDTH,
-                    height: slider_len,
-                };
-                let size_active = Bounds { x: active_x, ..size };
-                let strength_active = Bounds { x: active_x, ..strength };
-                (size, strength, size_active, strength_active, active_x - rest_x)
+                if active_sliders == 2 {
+                    let pair_h = slider_len * 2.0 + Self::SLIDER_GAP;
+                    let ideal_top = (h - pair_h) * 0.5;
+                    let pair_top = ideal_top.clamp(v_top, v_bottom - pair_h);
+                    let size = Bounds { x: rest_x, y: pair_top, width: Self::SLIDER_WIDTH, height: slider_len };
+                    let strength = Bounds {
+                        x: rest_x,
+                        y: pair_top + slider_len + Self::SLIDER_GAP,
+                        width: Self::SLIDER_WIDTH,
+                        height: slider_len,
+                    };
+                    let size_active = Bounds { x: active_x, ..size };
+                    let strength_active = Bounds { x: active_x, ..strength };
+                    (size, strength, size_active, strength_active, active_x - rest_x)
+                } else {
+                    let ideal_top = (h - slider_len) * 0.5;
+                    let top = ideal_top.clamp(v_top, v_bottom - slider_len);
+                    let rest = Bounds { x: rest_x, y: top, width: Self::SLIDER_WIDTH, height: slider_len };
+                    let active = Bounds { x: active_x, ..rest };
+                    if bound_sliders[0] {
+                        (rest, Bounds::default(), active, Bounds::default(), active_x - rest_x)
+                    } else {
+                        (Bounds::default(), rest, Bounds::default(), active, active_x - rest_x)
+                    }
+                }
             }
         };
 
@@ -1942,15 +1972,16 @@ impl PhoneLayout {
                     height: (bottom - top).max(1.0),
                 }
             } else {
+                let active_rail = if size.height > 0.0 { size } else { strength };
                 let left = if swapped {
-                    if sliders_shown { (size.x + size.width).max(cl) } else { cl }
+                    if sliders_shown { (active_rail.x + active_rail.width).max(cl) } else { cl }
                 } else {
                     (grid.x + grid.width).max(cl)
                 };
                 let right = if swapped {
                     (w - grid.x).max(cr)
                 } else if sliders_shown {
-                    (w - size.x).max(cr)
+                    (w - active_rail.x).max(cr)
                 } else {
                     cr
                 };
@@ -2024,13 +2055,13 @@ impl serde::Serialize for PhoneMenuNavigation {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct PhoneMenuPage {
+pub(crate) struct PhoneMenuPage {
     pub route: PhoneMenuRoute,
     pub parent: Option<PhoneMenuRoute>,
     pub menu: crate::ContextMenu,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PhoneMenuRoute {
     pub page: Option<crate::MenuPageId>,
     pub path: Vec<[u32; 2]>,
@@ -2079,7 +2110,7 @@ impl PhoneMenuNavigation {
         self.stack.len()
     }
 
-    fn pages(menu: &crate::ContextMenu) -> Vec<PhoneMenuPage> {
+    pub(crate) fn pages(menu: &crate::ContextMenu) -> Vec<PhoneMenuPage> {
         fn visit(menu: crate::ContextMenu, route: PhoneMenuRoute, parent: Option<PhoneMenuRoute>, out: &mut Vec<PhoneMenuPage>) {
             out.push(PhoneMenuPage { route: route.clone(), parent, menu: menu.clone() });
             for (s, section) in menu.sections.into_iter().enumerate() {

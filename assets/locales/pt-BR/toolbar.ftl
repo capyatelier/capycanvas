@@ -49,5 +49,4 @@ toolbar-layer-count = { $count ->
     [one] { $count } camada
    *[other] { $count } camadas
     }
-toolbar-stale-action = Esta ação pertence a uma seleção ou transformação anterior da tela
 toolbar-edit-shape = Editar forma

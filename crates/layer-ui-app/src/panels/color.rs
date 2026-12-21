@@ -227,7 +227,7 @@ impl PanelModule for ColorPanel {
                     let Some(PanelPart::ColorWheelStage { stage_size, wheel, shape, hdr_range, hdr_sensitive, context: Some(context) }) = part else {
                         return Update::ignored();
                     };
-                    let Some(live) = ctx.snapshot.and_then(|s| s.color_menu_context).map(|receipt| receipt.edit) else { return Update::ignored(); };
+                    let Some(live) = ctx.live_snapshot.and_then(|s| s.color_menu_context).map(|receipt| receipt.edit) else { return Update::ignored(); };
                     let context = *context;
                     let Some(drag) = ColorStageContact::hit([hit_rect.x, hit_rect.y], *stage_size, wheel.to_array(),
                         *shape, *hdr_range, *hdr_sensitive, event.pos) else {
@@ -255,7 +255,7 @@ impl PanelModule for ColorPanel {
                 }
                 PointerPhase::Up => {
                     if let Some((slot, expected)) = self.pressed_slot.take() {
-                        let live = ctx.snapshot.and_then(|s| s.color_menu_context).map(|receipt| receipt.edit);
+                        let live = ctx.live_snapshot.and_then(|s| s.color_menu_context).map(|receipt| receipt.edit);
                         let valid = live == Some(expected) && part.and_then(Self::editable_slot) == Some(slot);
                         if self.last_click.tap(event, valid).is_some() {
                             return Update::intent(AppIntent::from(UiAction::ColorSlotMenu { slot, library: false })).with_release();
@@ -276,7 +276,7 @@ impl PanelModule for ColorPanel {
             PanelEvent::SecondaryClick { event, part, hit_rect, ctx } => self.context_menu(part, hit_rect, Some(event.pos), ctx),
             PanelEvent::LongPress { event, part, hit_rect, ctx } => {
                 if let Some((_, expected)) = self.pressed_slot
-                    && !ctx.snapshot.and_then(|s| s.color_menu_context).is_some_and(|live| live.edit == expected)
+                    && !ctx.live_snapshot.and_then(|s| s.color_menu_context).is_some_and(|live| live.edit == expected)
                 {
                     return Update::ignored();
                 }
