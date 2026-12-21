@@ -472,6 +472,7 @@ fn a_first_prediction_over_saved_wetness_publishes_at_reduced_zoom_and_cancel_ke
         ink.radii = [48.; 2];
         ink.motion = [40., 10.];
         ink.material = [0.5, 0.8, 1., 0.8];
+        ink.contact = [1., 0., 0., 1.];
         let mut contact = batch(target(&layer));
         contact.style = DabStyle::for_brush(&layer_core::default_brush(preset), layer_core::StrokeTool::Brush);
         let simulated = contact.style.execution == layer_core::BrushExecution::Watercolor;
