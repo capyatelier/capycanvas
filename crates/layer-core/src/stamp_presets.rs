@@ -180,14 +180,28 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ..Default::default()
         }),
         P::Smoky => in_own_frame(|| BrushSnapshot {
-            tip: image(SOOT_NATURAL_TIP_ASSET),
+            tip: images(&[
+                SMARDEN_CRUMB_01_TIP_ASSET,
+                SMARDEN_CRUMB_02_TIP_ASSET,
+                SMARDEN_CRUMB_03_TIP_ASSET,
+                SMARDEN_CRUMB_04_TIP_ASSET,
+            ]),
             diameter: 90.,
             angle_radians: FRAC_PI_2,
-            flow: 0.7,
-            spacing: 0.04,
-            shape: along_stroke(0.04),
-            grain: tooth("rough", Subtract, 0.5, 0.35).map(|grain| BrushGrain { scale: 0.45, ..grain }),
-            mappings: Arc::from([flow(0.14, 1., 1.4), size(0.8, 1.1)]),
+            flow: 0.82,
+            spacing: 0.055,
+            shape: BrushShape { follow_direction: 1., ..flipped(0.15, 0.) },
+            grain: surface("rough", Subtract, 0.5, 0.48, 0., 0.38),
+            mappings: Arc::from([
+                flow(0.08, 1., 1.4),
+                size(0.68, 1.06),
+                added(pressure(BrushTarget::GrainDepth, 0.18, -0.08, 1.)),
+                BrushMapping { input_min: 0.42, input_max: 0.92, ..tilt(BrushTarget::Diameter, 1., 1.65) },
+                BrushMapping { input_min: 0.42, input_max: 0.92, ..tilt(BrushTarget::Flow, 1., 0.56) },
+                added(BrushMapping { input_min: 0.42, input_max: 0.92, ..tilt(BrushTarget::GrainDepth, 0., 0.32) }),
+                speed(BrushTarget::Flow, 1., 0.52, [120., 650.]),
+                added(speed(BrushTarget::GrainDepth, 0., 0.32, [120., 650.])),
+            ]),
             ..Default::default()
         }),
         P::PowderPastel => in_own_frame(|| BrushSnapshot {

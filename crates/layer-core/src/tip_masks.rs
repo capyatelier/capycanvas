@@ -156,6 +156,10 @@ image_tips! {
     PA5_NATURAL_GRAIN_05_TIP_ASSET = "pa5-natural-grain-05";
     PA5_NATURAL_GRAIN_06_TIP_ASSET = "pa5-natural-grain-06";
     PA5_NATURAL_GRAIN_07_TIP_ASSET = "pa5-natural-grain-07";
+    SMARDEN_CRUMB_01_TIP_ASSET = "smarden-crumb-01";
+    SMARDEN_CRUMB_02_TIP_ASSET = "smarden-crumb-02";
+    SMARDEN_CRUMB_03_TIP_ASSET = "smarden-crumb-03";
+    SMARDEN_CRUMB_04_TIP_ASSET = "smarden-crumb-04";
 }
 
 const BUILTIN_TIP_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/tip_previews.gray");

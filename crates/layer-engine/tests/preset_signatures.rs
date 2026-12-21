@@ -133,7 +133,7 @@ fn stock_presets_keep_their_dabs() {
         (DefaultBrushPreset::BulletTip, 204, 0x9852f3c2ecb2fa85u64),
         (DefaultBrushPreset::BrushNib, 210, 0x9de3df58ba3cc3d4u64),
         (DefaultBrushPreset::PaintMarker, 197, 0xa23fc0b6335ec56bu64),
-        (DefaultBrushPreset::Smoky, 50, 0xb9fd45f09ed598d4u64),
+        (DefaultBrushPreset::Smoky, 31, 0xb19838de6636b26du64),
         (DefaultBrushPreset::PowderPastel, 61, 0x156c32cb38f5c7edu64),
         (DefaultBrushPreset::OilStick, 94, 0x23c927e97586b64eu64),
         (DefaultBrushPreset::Scumble, 58, 0x11e3bc9a32c23b7du64),
