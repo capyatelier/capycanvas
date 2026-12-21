@@ -183,6 +183,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .into_iter()
                 .filter_map(|hold| {
                     let target = hold.actions.get(&category)?.clone();
+                    if target == crate::shortcuts::BRUSH_SIZE_DRAG && !self.can_drag_brush_size() { return None; }
                     let keys = parts(&hold.key);
                     keys.iter().all(|k| pressed.contains(k)).then(|| (keys, hold_token(&hold.key), target))
                 })
@@ -309,6 +310,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 UiAction::StepToolSetting { id, .. } => crate::tool_settings::shown(&self.state.tool_settings, id).is_some(),
                 _ => true,
             },
+            ShortcutAction::Navigate { mode: NavigationMode::BrushSize } => self.can_drag_brush_size(),
             ShortcutAction::Navigate { .. } | ShortcutAction::Hold { .. } | ShortcutAction::Momentary { .. } => true,
             ShortcutAction::Gallery { .. } => false,
         }
@@ -357,7 +359,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn settle_holds(&mut self) -> Result<Option<UiChange>, String> {
         let target = self.interaction.holds.last().map(|(_, action)| action.clone());
         let settled = target == self.interaction.held_tool && target.as_ref().is_none_or(|a| self.hold_active(a));
-        if (settled && self.interaction.restores.is_empty()) || self.picking_contact() || self.require_idle().is_err() || self.operation.active() {
+        if (settled && self.interaction.restores.is_empty()) || self.picking_contact()
+            || self.interaction.pointer.is_some_and(|pointer| pointer.navigation.is_some()) || self.require_idle().is_err() || self.operation.active() {
             return Ok(None);
         }
         let mut change = UiChange::default();

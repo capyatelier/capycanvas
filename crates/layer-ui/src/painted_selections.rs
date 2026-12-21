@@ -233,7 +233,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             .cursor(event)
         }
     }
-    pub(super) fn selection_stroke_active(&self)->bool {self.selection_brush_active() || matches!(self.layer_interaction.tool,LayerCanvasTool::PaintUnfilled {..})}
+    pub(super) fn draws_with_brush(tool: LayerCanvasTool) -> bool { tool == LayerCanvasTool::Paint || Self::strokes_selection(tool) }
+    fn strokes_selection(tool: LayerCanvasTool) -> bool {
+        tool.selection_tool() == Some(SelectionTool::Brush) || matches!(tool, LayerCanvasTool::PaintUnfilled {..})
+    }
+    pub(super) fn selection_stroke_active(&self) -> bool { Self::strokes_selection(self.layer_interaction.tool) }
     pub(super) fn selection_brush_active(&self) -> bool {
         self.layer_interaction.tool.selection_tool() == Some(SelectionTool::Brush)
     }

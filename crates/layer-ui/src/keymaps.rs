@@ -122,7 +122,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             ("D", "Photoshop resets black and white. Capy's D resets mask colors only."),
             ("Hold ~", "Photoshop erases with the current brush. Bind Erase while held to use Capy's eraser instead."),
             ("Shift+[ and Shift+]", "Capy has no brush hardness steps."),
-            ("Alt+right-drag", "Capy has no on-canvas brush resize drag."),
+            ("Alt+right-drag", "Capy resizes the brush with Ctrl+Alt+drag."),
         ],
     },
     KeymapPreset {
@@ -166,7 +166,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
         gestures: &[],
         differences: &[
             ("E", "Krita toggles the brush's erase mode. Capy's E selects the eraser; press B to return."),
-            ("Hold Shift and drag", "Capy has no on-canvas brush resize drag."),
+            ("Hold Shift and drag", "Capy resizes the brush with Ctrl+Alt+drag."),
             ("/", "Capy has no command to swap to the previous brush preset."),
             ("Ctrl+J", "With a selection, Capy copies only the selected pixels to the new layer, as Ctrl+Alt+J does in Krita. Without one it duplicates the layer."),
         ],
@@ -202,7 +202,6 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
         differences: &[
             ("G", "Clip Studio cycles fill and gradient tools. This keymap selects Fill."),
             ("C", "Capy has no transparent-color toggle."),
-            ("Hold Ctrl+Alt and drag", "Capy has no on-canvas brush resize drag."),
             ("[ and ]", "Clip Studio steps through preset sizes. Capy steps by the size setting's increment."),
             ("Ctrl+Shift+P", "Browsers reserve this command search chord. On the web, open search from the toolbar."),
         ],
@@ -352,7 +351,6 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             ("G, M and W", "Affinity cycles tool groups. This keymap selects Gradient, Rectangle select and Auto select; Fill stays on F."),
             ("Number keys", "Capy has no number-key opacity shortcuts."),
             ("Shift+[ and Shift+]", "Capy has no brush hardness steps."),
-            ("Ctrl+Alt+drag", "Capy has no on-canvas brush resize drag."),
         ],
     },
 ];

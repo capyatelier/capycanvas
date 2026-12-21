@@ -20,7 +20,7 @@ impl CanvasSystemCursor {
             (Some(NavigationMode::Zoom), _) => Self::ZoomIn,
             (Some(NavigationMode::ZoomOut), _) => Self::ZoomOut,
             (Some(NavigationMode::Rotate), _) => Self::Crosshair,
-            (None, true) => Self::EwResize,
+            (Some(NavigationMode::BrushSize), _) | (None, true) => Self::EwResize,
             (None, false) => Self::Hidden,
         }
     }
@@ -204,7 +204,6 @@ impl Cursor {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn view<R: CanvasRenderer>(
-        &self,
         renderer: &R,
         tip: &BrushTip,
         corner: f32,
@@ -216,12 +215,6 @@ impl Cursor {
         view: &mut CanvasCursor,
     ) {
         view.mode = marker;
-        if let Some(event) = self.event {
-            view.center = [
-                event.surface_position.x / scale,
-                event.surface_position.y / scale,
-            ];
-        }
         let [cx, cy] = view.center;
         if marker == CursorShape::Tool && let Some(marker) = layer_render::tool_cursor_marker(icon) {
             let [x, y] = layer_render::TOOL_CURSOR_HOTSPOTS[marker as usize - 7];

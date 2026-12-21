@@ -446,6 +446,7 @@ pub struct HoldKey {
     #[serde(default)]
     pub actions: std::collections::BTreeMap<ToolCategory, String>,
 }
+pub(crate) const BRUSH_SIZE_DRAG: &str = "canvas.brush_size";
 /// Commands that can be switched on only while a key or button is held.
 pub const MOMENTARY_COMMANDS: [CommandId; 8] = [
     CommandId::CloneSourceArm,
@@ -463,6 +464,7 @@ pub const ERASER_END_TOOLS: [CommandId; 6] =
 /// The held variant of a press action, if it has one.
 pub fn hold_id(target: &str) -> Option<String> {
     match target {
+        BRUSH_SIZE_DRAG => Some(target.into()),
         "command.Eyedropper" => Some("hold.eyedropper".into()),
         "command.Eraser" => Some("hold.eraser".into()),
         "command.Move" => Some("hold.move".into()),
@@ -476,6 +478,7 @@ pub fn hold_id(target: &str) -> Option<String> {
 /// The press action a held binding belongs to.
 pub fn hold_target(id: &str) -> Option<String> {
     match id {
+        BRUSH_SIZE_DRAG => Some(id.into()),
         "hold.eyedropper" => Some("command.Eyedropper".into()),
         "hold.eraser" => Some("command.Eraser".into()),
         "hold.move" => Some("command.Move".into()),
@@ -538,6 +541,11 @@ pub struct ShortcutDefinition {
     pub scope: BindingScope,
     /// Held variants name the press action they belong to.
     pub target: Option<String>,
+}
+impl ShortcutDefinition {
+    pub(crate) fn assignable(&self) -> bool {
+        self.target.as_ref().is_none_or(|target| *target == self.id)
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ShortcutRow {
@@ -763,6 +771,7 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         "canvas.rotate" => key(" ", false, true),
         "canvas.zoom_out" => return vec![KeyChord { key: " ".into(), command: false, shift: false, alt: true }, KeyChord { key: " ".into(), command: true, shift: false, alt: true }],
         "hold.eyedropper" | "hold.command.CloneSourceArm" => key("alt", false, false),
+        BRUSH_SIZE_DRAG => KeyChord { key: "alt".into(), command: true, shift: false, alt: false },
         "tool_setting.size.decrease" => key("[", false, false),
         "tool_setting.size.increase" => key("]", false, false),
         _ => return Vec::new(),
@@ -955,6 +964,17 @@ fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSec
     }));
     let held: Vec<_> = rows.iter().filter_map(|(definition, section)| held(definition, section)).collect();
     rows.extend(held);
+    rows.push((
+        ShortcutDefinition {
+            id: BRUSH_SIZE_DRAG.into(),
+            label: ShortcutLabel::Held(Box::new(ShortcutLabel::Message(MessageId::TOOL_SETTING_SIZE))),
+            action: ShortcutAction::Navigate { mode: crate::NavigationMode::BrushSize },
+            repeat: false,
+            scope: BindingScope::Canvas,
+            target: Some(BRUSH_SIZE_DRAG.into()),
+        },
+        ShortcutSection::Painting,
+    ));
     rows.extend(GalleryKey::ALL.map(|key| {
         (
             ShortcutDefinition { id: key.id().into(), label: key.label(), action: ShortcutAction::Gallery { key }, repeat: false, scope: BindingScope::Gallery, target: None },
@@ -1308,7 +1328,7 @@ impl Settings {
             if !GESTURE_TRIGGERS.iter().any(|t| t.id == trigger && t.held) {
                 return Err(l.text(MessageId::SHORTCUT_UNKNOWN_PEN_BUTTON).to_string());
             }
-            if actions.values().any(|id| !all.iter().any(|(d, _)| d.id == *id && d.target.is_none())) {
+            if actions.values().any(|id| !all.iter().any(|(d, _)| d.id == *id && d.assignable())) {
                 return Err(l.text(MessageId::SHORTCUT_UNKNOWN_PEN_BUTTON_ACTION).to_string());
             }
         }

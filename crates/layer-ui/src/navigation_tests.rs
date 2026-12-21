@@ -158,6 +158,127 @@ mod navigation_controls {
     }
 
     #[test]
+    fn ctrl_alt_drag_resizes_the_brush_from_its_size_and_keeps_the_view_and_drawing() {
+        for platform in Platform::ALL {
+            let mut s = session(platform);
+            let held = Modifiers { command: true, alt: true, shift: false };
+            let (camera, colors, tool) = (s.state.camera.clone(), s.state.colors.clone(), s.state.brush.preset);
+            let checkpoint = s.engine.checkpoint();
+            let start = brush_size(&s, "size");
+            modifier_keys(&mut s, held, true);
+            assert!(s.eyedropper.picking.previous.is_none());
+            let at = [400., 500.];
+            pointer(&mut s, ContactPhase::Down, at);
+            assert_eq!(brush_size(&s, "size"), start, "a press alone keeps the size");
+            pointer(&mut s, ContactPhase::Move, [480., 500.]);
+            let larger = brush_size(&s, "size");
+            assert!(larger > start);
+            let mut cursor = CanvasCursor::default();
+            s.cursor_input(Some(PenEvent { surface_position: layer_core::Point { x: 480., y: 500. }, ..event(&s, 1, PenPhase::Move, 1.) }));
+            s.update_canvas_cursor(&mut cursor);
+            assert!(!cursor.segments.is_empty(), "the brush outline shows the new size");
+            assert_eq!(cursor.center, at.map(|v| v / s.surface_scale()), "the outline stays where the drag began");
+            pointer(&mut s, ContactPhase::Move, [9000., 500.]);
+            pointer(&mut s, ContactPhase::Move, [340., 700.]);
+            let smaller = brush_size(&s, "size");
+            assert!(smaller < start);
+            pointer(&mut s, ContactPhase::Move, [480., 300.]);
+            assert_eq!(brush_size(&s, "size"), larger, "size follows the distance from the press, not the path");
+            pointer(&mut s, ContactPhase::Up, [480., 300.]);
+            modifier_keys(&mut s, held, false);
+            assert_eq!(brush_size(&s, "size"), larger);
+            modifier_keys(&mut s, held, true);
+            pointer(&mut s, ContactPhase::Down, at);
+            pointer(&mut s, ContactPhase::Move, [600., 500.]);
+            pointer(&mut s, ContactPhase::Cancel, [600., 500.]);
+            modifier_keys(&mut s, held, false);
+            assert_eq!(brush_size(&s, "size"), larger, "a cancelled drag restores the size");
+            same_view(&s.state.camera, &camera);
+            assert_eq!((s.state.colors.clone(), s.state.brush.preset), (colors, tool));
+            assert_eq!(s.engine.checkpoint(), checkpoint);
+            assert_eq!(s.renderer_mut().dabs, 0);
+            assert!(s.interaction.navigation.is_none() && s.interaction.restores.is_empty());
+        }
+    }
+
+    fn brush_size(s: &UiSession<Recorder>, id: &str) -> f32 { crate::tool_settings::shown(&s.state.tool_settings, id).unwrap().value }
+
+    #[test]
+    fn a_size_drag_ends_cleanly_when_its_keys_go_up_first_or_it_is_cancelled() {
+        for platform in Platform::ALL {
+            let held = Modifiers { command: true, alt: true, shift: false };
+            let primary = if platform.apple() { "Meta_L" } else { "Control_L" };
+            for keys in [[primary, "Alt_L"], ["Alt_L", primary]] {
+                let mut s = session(platform);
+                let start = brush_size(&s, "size");
+                for name in keys { key(&mut s, name, true, held); }
+                pointer(&mut s, ContactPhase::Down, [400., 500.]);
+                pointer(&mut s, ContactPhase::Move, [460., 500.]);
+                key(&mut s, keys[0], false, held);
+                pointer(&mut s, ContactPhase::Move, [480., 500.]);
+                let sized = brush_size(&s, "size");
+                assert!(sized > start, "{platform:?} {keys:?}");
+                pointer(&mut s, ContactPhase::Up, [480., 500.]);
+                key(&mut s, keys[1], false, Modifiers::default());
+                s.frame(1, 1).unwrap();
+                assert!(s.interaction.pointer.is_none() && s.interaction.navigation.is_none() && s.interaction.restores.is_empty());
+                assert!(s.eyedropper.picking.previous.is_none());
+                assert_eq!((s.layer_interaction.tool, brush_size(&s, "size")), (LayerCanvasTool::Paint, sized));
+            }
+            for blur in [false, true] {
+                let mut s = session(platform);
+                let start = brush_size(&s, "size");
+                modifier_keys(&mut s, held, true);
+                pointer(&mut s, ContactPhase::Down, [400., 500.]);
+                pointer(&mut s, ContactPhase::Move, [480., 500.]);
+                if blur { s.input(UiInput::Blur).unwrap(); } else {
+                    let reply = key(&mut s, "Escape", true, held);
+                    assert_eq!((reply.handled, reply.navigation_cursor), (true, Some(NavigationMode::BrushSize)));
+                }
+                assert_eq!(brush_size(&s, "size"), start, "{platform:?} blur {blur}");
+                assert!(s.interaction.pointer.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn size_drags_reach_every_brush_tool_and_the_largest_sizes_and_leave_other_tools_alone() {
+        for platform in Platform::ALL {
+            let held = Modifiers { command: true, alt: true, shift: false };
+            for (command, id) in [(CommandId::Eraser, "size"), (CommandId::SelectionBrush, "selection_brush_size"), (CommandId::PaintUnfilled, "unfilled_size")] {
+                let mut s = session(platform);
+                invoke(&mut s, command);
+                let start = brush_size(&s, id);
+                modifier_keys(&mut s, held, true);
+                pointer(&mut s, ContactPhase::Down, [400., 500.]);
+                pointer(&mut s, ContactPhase::Up, [480., 500.]);
+                modifier_keys(&mut s, held, false);
+                assert!(brush_size(&s, id) > start, "{platform:?} {command:?}");
+            }
+            for command in [CommandId::Lasso, CommandId::Fill, CommandId::Figure, CommandId::Move] {
+                let mut s = session(platform);
+                invoke(&mut s, command);
+                modifier_keys(&mut s, held, true);
+                assert_ne!(s.navigation_mode(), Some(NavigationMode::BrushSize), "{platform:?} {command:?}");
+                modifier_keys(&mut s, held, false);
+                s.state.settings.gestures = [("pen.button.primary".to_string(), "canvas.brush_size".to_string())].into();
+                s.input(UiInput::PenButton { button: PenButton::Primary, pressed: true }).unwrap();
+                assert_ne!(s.navigation_mode(), Some(NavigationMode::BrushSize), "{platform:?} {command:?} pen button");
+            }
+            let mut s = session(platform);
+            s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 5000. }).unwrap();
+            modifier_keys(&mut s, held, true);
+            pointer(&mut s, ContactPhase::Down, [400., 500.]);
+            pointer(&mut s, ContactPhase::Move, [399., 500.]);
+            assert!((4900.0..5000.).contains(&brush_size(&s, "size")), "{platform:?}: a small drag is a small change");
+            pointer(&mut s, ContactPhase::Move, [410., 500.]);
+            assert!(brush_size(&s, "size") > 5000.);
+            pointer(&mut s, ContactPhase::Up, [9000., 500.]);
+            assert_eq!(brush_size(&s, "size"), 10_000.);
+        }
+    }
+
+    #[test]
     fn zoom_commands_that_reach_the_limit_keep_the_nearest_canvas_point_still() {
         for platform in Platform::ALL {
             for (zoom, command, limit) in [(14., CommandId::ZoomIn, crate::camera::MAX_ZOOM), (0.012, CommandId::ZoomOut, crate::camera::MIN_ZOOM)] {

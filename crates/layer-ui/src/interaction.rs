@@ -272,6 +272,7 @@ pub enum NavigationMode {
     Zoom,
     ZoomOut,
     Rotate,
+    BrushSize,
 }
 
 #[derive(Clone, Copy)]
@@ -280,6 +281,7 @@ pub(crate) struct NavigationContact {
     pub origin: [f32; 2],
     pub dragged: bool,
     pub zoom: crate::ZoomToolSettings,
+    pub brush_size: Option<crate::session::brush_size_drag::BrushSizeDrag>,
 }
 
 #[derive(Clone, Copy)]

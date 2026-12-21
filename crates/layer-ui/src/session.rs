@@ -43,6 +43,8 @@ pub(crate) mod calibration;
 mod targeted_curve;
 #[path = "navigation.rs"]
 mod navigation;
+#[path = "brush_size_drag.rs"]
+pub(crate) mod brush_size_drag;
 #[path = "held_actions.rs"]
 mod held_actions;
 #[path = "color_history_session.rs"]
@@ -1171,11 +1173,18 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn update_canvas_cursor(&mut self, view: &mut CanvasCursor) -> bool {
         view.segments.clear();
         if self.eyedropper.picking.previous.is_some() { return false; }
-        let Some(event) = self.cursor.event else {
+        let Some(mut event) = self.cursor.event else {
             return false;
         };
+        let resizing = self.navigation_mode() == Some(NavigationMode::BrushSize);
+        if resizing {
+            event.phase = PenPhase::Hover;
+            if let Some([x, y]) = self.interaction.pointer.and_then(|p| p.navigation).map(|contact| contact.origin) {
+                event.surface_position = layer_core::Point { x, y };
+            }
+        }
         let erasing = self.state.brush.tool == Tool::Eraser || self.state.colors.transparent() || self.erasing_event(&event);
-        let painting = self.layer_interaction.tool == LayerCanvasTool::Paint || self.selection_stroke_active();
+        let painting = Self::draws_with_brush(self.layer_interaction.tool);
         let blocked = if self.selection_masks.target().is_some() { self.mask_brush_reason().is_some() }
             else { self.layer_interaction.tool.draws()
             && if painting {
@@ -1189,9 +1198,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     LayerCanvasTool::Figure { shape, .. } if self.figure_options.needs_path(shape) => self.state.colors.transparent(),
                     _ => false,
                 }) || self.engine.document().drawing_content().is_none() && !self.vector_tool_accepts() } };
-        if self.interaction.navigation.is_some()
+        if !resizing && (self.interaction.navigation.is_some() || self.interaction.pointer.is_some_and(|p| !p.paint))
+            || resizing && !painting
             || self.layer_interaction.tool.navigation().is_some()
-            || self.interaction.pointer.is_some_and(|p| !p.paint)
             || self.interaction.facts.popup_open
             || self.state.settings_open
             || self.touch.is_active() && !self.interaction.pointer.is_some_and(|p| self.finger.owns(p.id))
@@ -1199,14 +1208,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             return false;
         }
         let scale = self.surface_scale();
-        if blocked {
-            view.center = [event.surface_position.x / scale, event.surface_position.y / scale];
+        view.center = [event.surface_position.x / scale, event.surface_position.y / scale];
+        if blocked && !resizing {
             view.mode = CursorShape::Cross;
             view.cancel(scale);
             return true;
         }
         let screen = self.screen_pointer(&event);
         let marker = match self.state.settings.cursor_shape {
+            _ if resizing => CursorShape::None,
             CursorShape::Automatic if screen => CursorShape::None,
             CursorShape::Automatic => CursorShape::Tool,
             shape => shape,
@@ -1215,6 +1225,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let trim_eraser = self.vector_erasing_layer(self.erasing_event(&event)).is_some()
             && self.state.settings.vector_eraser == VectorEraser::ToIntersection;
         let outline = painting && !trim_eraser && match self.state.settings.brush_outline {
+            _ if resizing => true,
             BrushOutline::Always => true,
             BrushOutline::HideWhilePainting => !contact || erasing
                 || tools::is_retouching(self.state.brush.tool)
@@ -1239,7 +1250,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CursorShape::None if dabs.is_empty() && !screen => CursorShape::Sight,
             marker => marker,
         };
-        self.cursor.view(
+        cursor::Cursor::view(
             self.engine.backend(),
             if selection_brush { &layer_core::BrushTip::AnalyticEllipse } else { &self.engine.brush().tip },
             if selection_brush { 0. } else { self.engine.brush().contact.and_then(|c|c.dry).map_or(0.,|d|d.corner) },
@@ -1859,7 +1870,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if kind == PointerKind::Touch && phase == ContactPhase::Down
                     && self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch && p.id != id && p.navigation.is_some())
                 {
-                    self.interaction.pointer = None;
+                    let change = self.cancel_navigation_contact()?;
+                    reply.change = reply.change.merged(change);
                 }
                 let finger_pan = kind == PointerKind::Touch && self.finger_mode() == FingerDrawing::MoveCanvas;
                 let navigation_contact = kind == PointerKind::Touch && !finger_pan
@@ -1949,6 +1961,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     reply.change = self.changed(regions::DOCUMENT, true);
                 }
                 self.cursor_input(None);
+                let change = self.cancel_navigation_contact()?;
+                reply.change = reply.change.merged(change);
                 reply.cancel_paint |= self.interaction.pointer.take().is_some_and(|p| p.paint)
                     || self.input_pending
                     || self.engine.has_active_stroke();

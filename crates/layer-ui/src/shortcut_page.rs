@@ -352,7 +352,7 @@ pub(crate) fn set_pen_button_localized(settings: &mut Settings, platform: Platfo
     if !GESTURE_TRIGGERS.iter().any(|t| t.id == trigger && t.held) {
         return Err(l.text(MessageId::SHORTCUT_UNKNOWN_PEN_BUTTON).to_string());
     }
-    if !action.is_empty() && !definitions(platform).iter().any(|(d, _)| d.id == action && d.target.is_none()) {
+    if !action.is_empty() && !definitions(platform).iter().any(|(d, _)| d.id == action && d.assignable()) {
         return Err(l.text(MessageId::SHORTCUT_UNKNOWN_ACTION).to_string());
     }
     let mut actions = settings.pen_actions(trigger);
@@ -459,12 +459,16 @@ pub(crate) fn unify_modifier_localized(settings: &mut Settings, platform: Platfo
     set_modifier_localized(settings, platform, key, None, &most_common(&hold.actions), l)
 }
 
-pub(crate) fn rows_localized(settings: &Settings, platform: Platform, state: &ShortcutPageState, query: &str, l: &Localizer) -> Vec<ShortcutRow> {
-    let all = definitions(platform);
-    let mut presses: Vec<_> = all.iter().filter(|(d, _)| d.target.is_none()).collect();
-    presses.sort_by_key(|(definition, section)| {
+fn in_page_order(platform: Platform, shown: impl Fn(&ShortcutDefinition) -> bool) -> impl Iterator<Item = &'static (ShortcutDefinition, ShortcutSection)> {
+    let mut rows: Vec<_> = definitions(platform).iter().filter(|(d, _)| shown(d)).collect();
+    rows.sort_by_key(|(definition, section)| {
         (SHORTCUT_SECTIONS.iter().position(|s| s == section), !definition.id.starts_with("tools."))
     });
+    rows.into_iter()
+}
+
+pub(crate) fn rows_localized(settings: &Settings, platform: Platform, state: &ShortcutPageState, query: &str, l: &Localizer) -> Vec<ShortcutRow> {
+    let all = definitions(platform);
     let filtering = filtering(state, query);
     let single = crate::search::ascii_key_query(query.trim());
     let query = crate::search::normalize(query.trim());
@@ -480,8 +484,7 @@ pub(crate) fn rows_localized(settings: &Settings, platform: Platform, state: &Sh
             })
             .collect()
     };
-    presses
-        .into_iter()
+    in_page_order(platform, |d| d.target.is_none())
         .map(|(definition, section)| {
             let hold = hold_id(&definition.id);
             let keys = effective(&definition.id);
@@ -593,17 +596,15 @@ pub(crate) fn view_localized(
     let all = definitions(platform);
     let filtering = filtering(state, query);
     let triggers = trigger_rows(settings, platform, l);
-    let sections = |query: &str, action: &dyn Fn(&ShortcutRow, &ShortcutDefinition) -> Option<PickerAction>| {
+    let sections = |query: &str, action: &dyn Fn(&ShortcutDefinition) -> Option<PickerAction>| {
         let query = crate::search::normalize(query.trim());
         SHORTCUT_SECTIONS
             .iter()
             .filter(|section| **section != ShortcutSection::Gallery)
             .filter_map(|section| {
-                let actions: Vec<_> = rows
-                    .iter()
-                    .filter(|row| row.group == section.id())
-                    .filter_map(|row| all.iter().find(|(d, _)| d.id == row.id).map(|(d, _)| (row, d)))
-                    .filter_map(|(row, d)| action(row, d))
+                let actions: Vec<_> = in_page_order(platform, ShortcutDefinition::assignable)
+                    .filter(|(_, group)| group == section)
+                    .filter_map(|(d, _)| action(d))
                     .filter(|a| matches(&query, &format!("{} {} {} {}", section.localized_label(l), a.label, a.detail, all.iter().find(|(d, _)| d.id == a.id).map_or_else(String::new, |(d, _)| d.label.resolve(&Localizer::shared(UiLanguage::English))))))
                     .collect();
                 (!actions.is_empty()).then(|| PickerSection { title: section.localized_label(l), actions })
@@ -616,7 +617,7 @@ pub(crate) fn view_localized(
         let query = crate::search::normalize(query.trim());
         matches(&query, &nothing_label) || matches(&query, &canonical_nothing)
     };
-    let brush = |row: &ShortcutRow| (!row.subgroup.is_empty()).then(|| shortcut_brush_detail(l, row.subgroup.clone()));
+    let brush = |d: &ShortcutDefinition| brush_tool(d, l).filter(|tool| !tool.is_empty()).map(|tool| shortcut_brush_detail(l, tool));
     let modifier_picker = state.modifier_picker.as_ref().zip(state.picker.as_ref()).map(|((key, category), (_, picker_query))| {
         let hold = settings.hold_keys(platform).into_iter().find(|h| h.key == *key);
         let current = hold
@@ -638,12 +639,12 @@ pub(crate) fn view_localized(
             nothing: current.is_empty(),
             nothing_label: nothing_label.clone(),
             nothing_visible: nothing_visible(picker_query),
-            sections: sections(picker_query, &|row, d| {
+            sections: sections(picker_query, &|d| {
                 hold_id(&d.id)?;
                 Some(PickerAction {
                     id: d.id.clone(),
                     label: held_label(all, &d.id, l),
-                    detail: brush(row).unwrap_or_default(),
+                    detail: brush(d).unwrap_or_default(),
                     selected: d.id == current,
                 })
             }),
@@ -665,13 +666,13 @@ pub(crate) fn view_localized(
             nothing: current.is_empty(),
             nothing_label: nothing_label.clone(),
             nothing_visible: nothing_visible(picker_query),
-            sections: sections(picker_query, &|row, d| {
+            sections: sections(picker_query, &|d| {
                 let keys = settings.shortcut_label_localized(&d.id, platform, l);
                 let detail = if hold_id(&d.id).is_some() { Some(l.text(MessageId::SHORTCUT_HELD_MODE).to_string()) } else { (!keys.is_empty()).then_some(keys) };
                 Some(PickerAction {
                     id: d.id.clone(),
                     label: target_label(all, &d.id, l),
-                    detail: brush(row).into_iter().chain(detail).collect::<Vec<_>>().join(" · "),
+                    detail: brush(d).into_iter().chain(detail).collect::<Vec<_>>().join(" · "),
                     selected: d.id == current,
                 })
             }),
@@ -694,14 +695,15 @@ pub(crate) fn view_localized(
             nothing: current.is_empty(),
             nothing_label: nothing_label.clone(),
             nothing_visible: nothing_visible(picker_query),
-            sections: sections(picker_query, &|row, d| {
+            sections: sections(picker_query, &|d| {
                 let held = trigger.held.then(|| hold_id(&d.id)).flatten();
+                if d.target.is_some() && held.is_none() { return None; }
                 let keys = settings.shortcut_label_localized(&d.id, platform, l);
                 let mode = if held.is_some() { Some(l.text(MessageId::SHORTCUT_HELD_MODE).to_string()) } else { (!keys.is_empty()).then_some(keys) };
                 Some(PickerAction {
                     id: d.id.clone(),
                     label: d.label.resolve(l),
-                    detail: brush(row).into_iter().chain(mode).collect::<Vec<_>>().join(" · "),
+                    detail: brush(d).into_iter().chain(mode).collect::<Vec<_>>().join(" · "),
                     selected: d.id == current || held.as_deref() == Some(current),
                 })
             }),

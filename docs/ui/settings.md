@@ -189,7 +189,10 @@ and does nothing with selection tools, which keep their own Alt behavior, or
 with the Spot Healing Brush, which has no source to set. With a tool filter, the
 shortcuts page shows each modifier key's action for that kind of tool. Space
 pans, Ctrl+Space zooms, Alt+Space or Ctrl+Alt+Space zooms out, and Shift+Space
-rotates ([canvas navigation](shared-ui.md#drawing-and-navigation)). Any key or button can be a modifier key, alone or
+rotates ([canvas navigation](shared-ui.md#drawing-and-navigation)). With a tool that has a
+brush size, dragging with Ctrl+Alt held resizes the brush from its current size:
+right makes it larger, left smaller, and the outline stays where the drag began.
+Escape puts the size back. Any key or button can be a modifier key, alone or
 with Shift, Ctrl or Alt, including letters, F13–F24, gamepad and tablet pad
 buttons. Escape stays free to cancel recording. A key is either a shortcut or a
 modifier key, never both; recording one against the other offers Reassign, and

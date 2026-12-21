@@ -215,13 +215,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         crate::CanvasSystemCursor::new(self.navigation_mode(), self.state.fill_gesture.as_ref().is_some_and(|g| g.resize_cursor))
     }
     pub(super) fn begin_navigation(&mut self, button: PointerButton, origin: [f32; 2]) -> NavigationContact {
-        self.remember_view();
         self.interaction.navigation_tap = false;
         let mode = if button == PointerButton::Pan { NavigationMode::Pan }
             else { self.navigation_mode().unwrap_or_default() };
+        let brush_size = if mode == NavigationMode::BrushSize { self.begin_brush_size_drag() } else {
+            self.remember_view();
+            None
+        };
         let mut zoom = self.state.settings.zoom_tool;
         if self.interaction.modifiers.shift && !self.in_modifier_hold("shift") { zoom.drag = ZoomDrag::Area; }
-        NavigationContact { mode, origin, dragged: false, zoom }
+        NavigationContact { mode, origin, dragged: false, zoom, brush_size }
     }
     pub(super) fn release_navigation(&mut self, key: &str) -> Result<UiChange, String> {
         if self.interaction.navigation.as_ref().is_some_and(|(token, _)| token == key) {
@@ -236,6 +239,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn navigate_pointer(&mut self, contact: &mut NavigationContact, previous: [f32; 2],
         phase: ContactPhase, position: [f32; 2]) -> Result<UiChange, String> {
+        if contact.mode == NavigationMode::BrushSize { return self.drag_brush_size(contact, phase, position); }
         if phase == ContactPhase::Cancel { return Ok(self.changed(regions::CAMERA, true)); }
         if phase == ContactPhase::Down { return Ok(UiChange::default()); }
         let dpi = self.logical_viewport.map_or(1., |v| self.state.camera.viewport[0] as f32 / v[0]);
@@ -275,6 +279,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
                     self.navigation_gesture(center, center, 1., delta, true)
                 }
+                NavigationMode::BrushSize => Ok(UiChange::default()),
             };
         }
         if phase != ContactPhase::Up { return Ok(UiChange::default()); }
@@ -287,16 +292,28 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Ok(UiChange::default())
     }
+    pub(super) fn cancel_navigation_contact(&mut self) -> Result<UiChange, String> {
+        let Some(contact) = self.interaction.pointer.and_then(|pointer| pointer.navigation) else { return Ok(UiChange::default()) };
+        self.interaction.pointer = None;
+        let change = self.drag_brush_size(&contact, ContactPhase::Cancel, contact.origin)?;
+        Ok(change.merged(self.changed(regions::CAMERA, true)))
+    }
     pub(super) fn navigation_key(&mut self, key: &str, pressed: bool, reply: &mut InputReply) -> Result<bool, String> {
-        if let Some(pointer) = self.interaction.pointer
-            && pointer.navigation.is_some_and(|c| c.zoom.drag == ZoomDrag::Area && matches!(c.mode, NavigationMode::Zoom | NavigationMode::ZoomOut)) {
-                if key == "escape" {
-                    if pressed { self.interaction.pointer = None; reply.change = reply.change.merged(self.changed(regions::CAMERA, true)); }
-                    reply.handled = true;
-                    return Ok(true);
+        if let Some(contact) = self.interaction.pointer.and_then(|pointer| pointer.navigation) {
+            let area = contact.zoom.drag == ZoomDrag::Area && matches!(contact.mode, NavigationMode::Zoom | NavigationMode::ZoomOut);
+            if key == "escape" && (area || contact.brush_size.is_some()) {
+                if pressed {
+                    let change = self.cancel_navigation_contact()?;
+                    reply.change = reply.change.merged(change);
+                    self.settle_holds_into(reply)?;
+                    reply.navigation_cursor = self.navigation_mode();
+                    reply.pan_cursor = reply.navigation_cursor == Some(NavigationMode::Pan);
                 }
-                if key == " " { reply.handled = true; return Ok(true); }
+                reply.handled = true;
+                return Ok(true);
             }
+            if key == " " && area { reply.handled = true; return Ok(true); }
+        }
         if self.navigation_mode() != Some(NavigationMode::Pan) || !self.navigation_idle()
             || self.interaction.modifiers.command || self.interaction.modifiers.alt { return Ok(false); }
         let direction = match key {
