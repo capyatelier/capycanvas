@@ -15,6 +15,7 @@ pub struct KeymapPreset {
     pub app: &'static str,
     pub source: &'static str,
     pub links: &'static [&'static str],
+    pub wheel_zoom: bool,
     keys: &'static [(&'static str, &'static [&'static str])],
     pub gestures: &'static [(&'static str, &'static str)],
     pub differences: &'static [(&'static str, &'static str)],
@@ -65,23 +66,26 @@ pub(crate) fn preset(id: &str) -> Option<&'static ParsedPreset> {
 pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
     KeymapPreset {
         id: "capy",
-        revision: 5,
+        revision: 6,
         title: crate::APP_NAME,
         app: "CapyCanvas",
         source: "Capy Canvas defaults",
         links: &[],
+        wheel_zoom: false,
         keys: &[],
         gestures: &[],
         differences: &[],
     },
     KeymapPreset {
         id: "photoshop",
-        revision: 13,
+        revision: 14,
         title: "Photoshop Style",
         app: "Photoshop",
         source: "Adobe Photoshop default keyboard shortcuts, US layout, modern undo; checked 2026-09-25",
         links: &["https://helpx.adobe.com/content/dam/help/en/photoshop/using/default-keyboard-shortcuts/photoshop-keyboard-shortcuts.pdf"],
+        wheel_zoom: false,
         keys: &[
+            ("canvas.brush_size", &["primary+alt", "alt+mouse_right"]),
             ("command.ZoomIn", &["primary+=", "primary+shift++", "primary++"]),
             ("command.RotateLeft", &[]),
             ("command.RotateRight", &[]),
@@ -133,13 +137,12 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
         gestures: &[],
         differences: &[
             ("F", "Photoshop cycles three screen modes. Capy has one full-screen mode on F11."),
-            ("Alt+right-drag", "Capy resizes the brush with Ctrl+Alt+drag."),
             ("Two quick digits", "Photoshop sets an exact opacity from two quick digits. Capy sets 10% to 100% from each digit on its own."),
         ],
     },
     KeymapPreset {
         id: "krita",
-        revision: 6,
+        revision: 7,
         title: "Krita Style",
         app: "Krita",
         source: "Krita 5.3 manual default shortcuts, US layout; checked 2026-09-25",
@@ -148,7 +151,9 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             "https://docs.krita.org/en/reference_manual/main_menu/view_menu.html",
             "https://docs.krita.org/en/user_manual/introduction_from_other_software/introduction_from_photoshop.html",
         ],
+        wheel_zoom: true,
         keys: &[
+            ("canvas.brush_size", &["primary+alt", "shift"]),
             ("command.PasteAsNewImage", &["primary+shift+n"]),
             ("command.PasteAtCursor", &["primary+alt+v"]),
             ("command.NewWindow", &[]),
@@ -181,13 +186,12 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
         ],
         gestures: &[],
         differences: &[
-            ("Hold Shift and drag", "Capy resizes the brush with Ctrl+Alt+drag."),
             ("Ctrl+J", "With a selection, Capy copies only the selected pixels to the new layer, as Ctrl+Alt+J does in Krita. Without one it duplicates the layer."),
         ],
     },
     KeymapPreset {
         id: "clip-studio",
-        revision: 6,
+        revision: 7,
         title: "Clip Studio Paint Style",
         app: "Clip Studio Paint",
         source: "Clip Studio Paint manual shortcut lists, Studio Mode defaults; checked 2026-09-25",
@@ -196,7 +200,9 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             "https://help.clip-studio.com/en-us/manual_en/780_shortcuts/Menu_Shortcuts.htm",
             "https://help.clip-studio.com/en-us/manual_en/780_shortcuts/Optional_Shortcuts.htm",
         ],
+        wheel_zoom: true,
         keys: &[
+            ("hold.eyedropper", &["alt", "mouse_right"]),
             ("hold.move", &["control"]),
             ("command.Move", &["o", "k"]),
             ("command.Crop", &[]),
@@ -230,6 +236,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             "https://help.procreate.com/procreate/handbook/interface-gestures/keyboard",
             "https://help.procreate.com/procreate/handbook/interface-gestures/gestures",
         ],
+        wheel_zoom: false,
         keys: &[
             ("command.Lasso", &["s"]),
             ("tools.retouch", &[]),
@@ -254,6 +261,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             "https://gitlab.gnome.org/GNOME/gimp/-/tree/GIMP_3_2_6/app/actions",
             "https://gitlab.gnome.org/GNOME/gimp/-/tree/GIMP_3_2_6/app/tools",
         ],
+        wheel_zoom: false,
         keys: &[
             ("command.Redo", &["primary+y"]),
             ("command.SearchCommands", &["/"]),
@@ -330,6 +338,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
             "https://www.affinity.studio/help/workspace-shortcuts-workspace/",
             "https://www.affinity.studio/help/workspace-feature-finder/",
         ],
+        wheel_zoom: false,
         keys: &[
             ("command.Redo", &["primary+shift+z"]),
             ("command.SearchCommands", &["primary+alt+shift+f"]),
@@ -570,7 +579,11 @@ pub(crate) fn view(settings: &Settings, import: Option<&KeymapImport>, details: 
 }
 
 pub(crate) fn select(settings: &mut Settings, id: &str) -> Result<(), String> {
+    let previous = settings.keymap_preset().map_or(&KEYMAP_PRESETS[0], |p| p.preset);
     let preset = preset(id).ok_or("Unknown keymap")?.preset;
+    if settings.wheel_zoom == previous.wheel_zoom {
+        settings.wheel_zoom = preset.wheel_zoom;
+    }
     settings.keymap = (preset.id != KEYMAP_PRESETS[0].id).then(|| KeymapRef { id: preset.id.into(), revision: preset.revision });
     Ok(())
 }

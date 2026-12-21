@@ -59,6 +59,10 @@ impl PointerSource {
         !matches!(self, Self::Mouse { button } if !matches!(button, MouseButton::Primary))
     }
 
+    pub const fn is_secondary(self) -> bool {
+        matches!(self, Self::Mouse { button: MouseButton::Secondary })
+    }
+
     pub const fn pen_tool_id(self) -> Option<u64> {
         match self {
             Self::Pen { tool_id } => Some(tool_id),

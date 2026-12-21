@@ -78,6 +78,7 @@ shortcut-upper-side-button = Верхняя боковая кнопка
 shortcut-third-side-button = Третья боковая кнопка
 shortcut-list-and = { $rest } и { $last }
 shortcut-key-unavailable = Выберите другую клавишу для этого сочетания.
+shortcut-right-mouse-button = Правая кнопка
 shortcut-pad-button = Кнопка планшета { $button }
 shortcut-gamepad-button = Геймпад { $button }
 shortcut-volume-up = Увеличить громкость

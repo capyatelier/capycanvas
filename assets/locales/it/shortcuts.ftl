@@ -78,6 +78,7 @@ shortcut-upper-side-button = Pulsante laterale superiore
 shortcut-third-side-button = Terzo pulsante laterale
 shortcut-list-and = { $rest } e { $last }
 shortcut-key-unavailable = Scegli un altro tasto per questa scorciatoia.
+shortcut-right-mouse-button = Pulsante destro
 shortcut-pad-button = Pulsante tavoletta { $button }
 shortcut-gamepad-button = Gamepad { $button }
 shortcut-volume-up = Alza volume

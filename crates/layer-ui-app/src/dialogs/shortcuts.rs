@@ -950,4 +950,40 @@ mod tests {
         m.sync([preference(PreferenceAction::PageList)]);
         assert_eq!(m.click(D::Search, FormTarget::Activate), [preference(PreferenceAction::ToggleSearch { open: true })]);
     }
+
+    #[test]
+    fn right_click_records_in_modifier_capture() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        m.sync([preference(PreferenceAction::AddModifierKey)]);
+        m.settle();
+        let now_ns = m.t;
+        let event = |modifiers| ctk::SecondaryClickEvent {
+            source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary },
+            pos: [VIEWPORT[0] * 0.5, VIEWPORT[1] * 0.5],
+            modifiers,
+            now_ns,
+        };
+        let bare = m.host.secondary_click_for_scene(event(ctk::KeyModifiers::default()), 0, None);
+        assert!(bare.consumed);
+        let bare_actions: Vec<_> = bare.into_ui_actions().collect();
+        assert_eq!(
+            bare_actions,
+            [preference(PreferenceAction::RecordShortcut {
+                chord: KeyChord::new(layer_ui::RIGHT_MOUSE_BUTTON, layer_ui::Modifiers::default()),
+            })]
+        );
+        m.sync(bare_actions);
+        assert_eq!(m.view().capture.as_ref().unwrap().shortcut, "Right button");
+        let alt_click = m.host.secondary_click_for_scene(
+            event(ctk::KeyModifiers { alt: true, ..Default::default() }),
+            0,
+            None,
+        );
+        let alt_actions: Vec<_> = alt_click.into_ui_actions().collect();
+        m.sync(alt_actions);
+        let view = m.view();
+        let capture = view.capture.as_ref().unwrap();
+        assert_eq!(capture.shortcut, "Alt+Right button");
+        assert!(capture.error.is_none());
+    }
 }

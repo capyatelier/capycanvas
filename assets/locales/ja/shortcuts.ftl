@@ -78,6 +78,7 @@ shortcut-upper-side-button = 上のサイドボタン
 shortcut-third-side-button = 3つ目のサイドボタン
 shortcut-list-and = { $rest }と{ $last }
 shortcut-key-unavailable = このショートカットには、別のキーを選んでください。
+shortcut-right-mouse-button = 右ボタン
 shortcut-pad-button = パッドボタン { $button }
 shortcut-gamepad-button = ゲームパッド { $button }
 shortcut-volume-up = 音量を上げる

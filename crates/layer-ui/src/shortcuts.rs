@@ -5,6 +5,7 @@ use crate::localization::{Localizer, MessageId, UiLanguage, FluentArgs};
 
 use serde::{Deserialize, Serialize};
 pub(crate) const MAX_SHORTCUTS: usize = 4;
+pub const RIGHT_MOUSE_BUTTON: &str = "mouse_right";
 
 /// Native text editing is not the canvas keymap. Hosts execute these through
 /// their text editor; shared copy and standard shortcut hints live here.
@@ -173,6 +174,7 @@ impl KeyChord {
                 }));
         }
         Some(l.text(match key {
+            RIGHT_MOUSE_BUTTON => MessageId::SHORTCUT_RIGHT_MOUSE_BUTTON,
             "volumeup" => MessageId::SHORTCUT_VOLUME_UP,
             "volumedown" => MessageId::SHORTCUT_VOLUME_DOWN,
             "volumemute" => MessageId::SHORTCUT_MUTE,
@@ -188,12 +190,12 @@ impl KeyChord {
             "shift" => !self.shift,
             "alt" => !self.alt,
             "control" => !self.command,
-            "meta" => true,
+            "meta" | RIGHT_MOUSE_BUTTON => true,
             _ => self.validate().is_ok(),
         }
     }
     pub fn validate_for_localized(&self, held: bool, l: &Localizer) -> Result<(), String> {
-        if held && matches!(self.key.as_str(), "shift" | "control" | "alt") && !self.command && !self.shift && !self.alt {
+        if held && self.holdable() {
             return Ok(());
         }
         self.validate_localized(l)
@@ -231,6 +233,7 @@ impl KeyChord {
             || self.key.len() > 32
             || self.key != self.key.to_lowercase()
             || Self::modifier(&self.key)
+            || self.key == RIGHT_MOUSE_BUTTON
             || self.key == "escape"
         {
             return Err(l.text(MessageId::SHORTCUT_KEY_UNAVAILABLE).to_string());
@@ -433,7 +436,7 @@ pub const GESTURE_TRIGGERS: [GestureTrigger; 6] = [
     GestureTrigger { id: "touch.tap.2", label: MessageId::SHORTCUT_TWO_FINGER_TAP, default: "command.Undo", held: false },
     GestureTrigger { id: "touch.tap.3", label: MessageId::SHORTCUT_THREE_FINGER_TAP, default: "command.Redo", held: false },
     GestureTrigger { id: "touch.tap.4", label: MessageId::SHORTCUT_FOUR_FINGER_TAP, default: "command.ZenMode", held: false },
-    GestureTrigger { id: "pen.button.primary", label: MessageId::SHORTCUT_LOWER_SIDE_BUTTON, default: "", held: true },
+    GestureTrigger { id: "pen.button.primary", label: MessageId::SHORTCUT_LOWER_SIDE_BUTTON, default: "hold.eyedropper", held: true },
     GestureTrigger { id: "pen.button.secondary", label: MessageId::SHORTCUT_UPPER_SIDE_BUTTON, default: "", held: true },
     GestureTrigger { id: "pen.button.tertiary", label: MessageId::SHORTCUT_THIRD_SIDE_BUTTON, default: "", held: true },
 ];
@@ -449,6 +452,14 @@ pub struct HoldKey {
 const BRUSH_SIZE_DRAG: &str = "canvas.brush_size";
 const BRUSH_SIZE_FROM_SMALLEST: &str = "canvas.brush_size_from_smallest";
 pub(crate) const BRUSH_SIZE_DRAGS: [&str; 2] = [BRUSH_SIZE_DRAG, BRUSH_SIZE_FROM_SMALLEST];
+pub(crate) const BRUSH_SHIFT_CONTEXTS: [ToolCategory; 6] = [
+    ToolCategory::Drawing,
+    ToolCategory::Erasing,
+    ToolCategory::Blending,
+    ToolCategory::Warping,
+    ToolCategory::Retouching,
+    ToolCategory::FillGradient,
+];
 /// Commands that can be switched on only while a key or button is held.
 pub const MOMENTARY_COMMANDS: [CommandId; 8] = [
     CommandId::CloneSourceArm,
@@ -776,7 +787,7 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         "command.ExportDocument" => key("e", true, true),
         "command.CloseDocument" => key("w", true, false),
         "command.CloseWindow" => return vec![key("w", true, true), key("q", true, false)],
-        "canvas.pan" => key(" ", false, false),
+        "canvas.pan" => return vec![key(" ", false, false), key(RIGHT_MOUSE_BUTTON, false, false)],
         "canvas.zoom" => key(" ", true, false),
         "canvas.rotate" => key(" ", false, true),
         "canvas.zoom_out" => return vec![KeyChord { key: " ".into(), command: false, shift: false, alt: true }, KeyChord { key: " ".into(), command: true, shift: false, alt: true }],
@@ -1314,16 +1325,27 @@ impl Settings {
             let Some(target) = &definition.target else {
                 continue;
             };
-            let categories = match &definition.scope {
-                BindingScope::Tools { categories } => categories.clone(),
-                _ => crate::shortcut_page::CONTEXTS.to_vec(),
-            };
             for key in self.keys(&definition.id).into_iter().filter(KeyChord::holdable) {
+                let categories = match &definition.scope {
+                    BindingScope::Tools { categories }
+                        if !(key.key == RIGHT_MOUSE_BUTTON && definition.id == "hold.eyedropper") =>
+                    {
+                        categories.as_slice()
+                    }
+                    _ if definition.id == BRUSH_SIZE_DRAG
+                        && key.key == "shift"
+                        && !key.command
+                        && !key.alt =>
+                    {
+                        &BRUSH_SHIFT_CONTEXTS
+                    }
+                    _ => &crate::shortcut_page::CONTEXTS,
+                };
                 let index = table.iter().position(|h| h.key == key).unwrap_or_else(|| {
                     table.push(HoldKey { key, actions: Default::default() });
                     table.len() - 1
                 });
-                for category in &categories {
+                for category in categories {
                     table[index].actions.entry(*category).or_insert_with(|| target.clone());
                 }
             }

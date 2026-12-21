@@ -179,7 +179,9 @@ trackpad gestures; it preserves panning, pinch zoom and the Rotate tool.
 The footer's zoom and rotation menu contains the saved Snap rotation preference;
 see [canvas navigation](shared-ui.md#drawing-and-navigation) for its behavior.
 Ctrl-wheel still zooms and Shift-wheel pans
-horizontally. Shortcut styles do not change these navigation choices.
+horizontally. Choosing a shortcut style sets the mouse wheel choice when it still
+matches the previous style's default (Zoom for Krita and Clip Studio Paint styles,
+Pan for the others).
 
 ## Modifier keys
 
@@ -195,8 +197,12 @@ brush size, dragging with Ctrl+Alt held resizes the brush from its current size:
 right makes it larger, left smaller, and the outline stays where the drag began.
 Brush size (start from smallest) sets the size to the distance dragged instead,
 in any direction and at any zoom. Escape puts the size back. Any key or button
-can be a modifier key, alone or with Shift, Ctrl or Alt, including letters,
-F13–F24, gamepad and tablet pad buttons. Escape stays free to cancel recording. A key is either a shortcut or a
+can be a modifier key, alone or with Shift, Ctrl or Alt, including the right mouse
+button, letters, F13–F24, gamepad and tablet pad buttons. By default the right mouse
+button pans (and samples color in Clip Studio Paint Style); the middle button always
+pans. Pressing a right-button modifier applies the action and starts the contact
+together, and releasing ends it. A saved modifier table without a right-button entry
+keeps panning. Escape stays free to cancel recording. A key is either a shortcut or a
 modifier key, never both; recording one against the other offers Reassign, and
 recording an existing modifier key opens it.
 Hosts choose modifier actions through `OpenModifierPicker` and `ChooseAction`.
@@ -293,9 +299,9 @@ classes. Bluetooth support alone does not make a device compatible.
 ## Touch gestures and pen buttons
 
 The Touch page maps finger taps and Pen & Mouse maps pen side buttons to the same
-shortcut definitions. By default a two-finger tap undoes and a three-finger tap redoes.
-Four-finger taps and the lower and upper side buttons, plus a third on Linux, do
-nothing until chosen. An unbound side button stays with the tablet driver and the host's
+shortcut definitions. By default a two-finger tap undoes, a three-finger tap redoes, and the pen's lower
+side button samples color while held. Four-finger taps and the upper side button, plus
+a third on Linux, do nothing until chosen. An unbound side button stays with the tablet driver and the host's
 previous behavior. Tap overrides are stored under `gestures`, keyed by trigger ID.
 An empty value turns off a default.
 

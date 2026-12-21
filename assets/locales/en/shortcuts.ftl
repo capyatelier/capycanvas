@@ -78,6 +78,7 @@ shortcut-upper-side-button = Upper side button
 shortcut-third-side-button = Third side button
 shortcut-list-and = { $rest } and { $last }
 shortcut-key-unavailable = Choose another key for this shortcut.
+shortcut-right-mouse-button = Right button
 shortcut-pad-button = Pad button { $button }
 shortcut-gamepad-button = Gamepad { $button }
 shortcut-volume-up = Volume Up

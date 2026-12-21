@@ -287,7 +287,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.eyedropper.picking.consumed.retain(|&p| p != contact);
                 }
                 let active = self.eyedropper.picking.previous.is_some();
-                if !consumed && (!active || button != PointerButton::Primary) {
+                if !consumed && (!active || button != PointerButton::Primary || self.navigation_mode().is_some()) {
                     return Ok(None);
                 }
                 if phase == ContactPhase::Down && !consumed {

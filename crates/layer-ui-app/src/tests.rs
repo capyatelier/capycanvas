@@ -69,7 +69,12 @@ fn glass_transform_at(scene: &ctk_scene::SceneTransaction, bounds: ctk_scene::Re
 
 impl WorkspaceHost {
     pub(super) fn pointer_event(&mut self, phase: ContactPhase, button: PointerButton, pos: [f32; 2], vp: [f32; 2], now: u64) -> crate::UiEventOutcome {
-        let button = match button { PointerButton::Primary => ctk::MouseButton::Primary, PointerButton::Pan => ctk::MouseButton::Middle, PointerButton::Other => ctk::MouseButton::Other };
+        let button = match button {
+            PointerButton::Primary => ctk::MouseButton::Primary,
+            PointerButton::Secondary => ctk::MouseButton::Secondary,
+            PointerButton::Pan => ctk::MouseButton::Middle,
+            PointerButton::Other => ctk::MouseButton::Other,
+        };
         self.contact(ctk::PointerSource::Mouse { button }, phase, pos, vp, now)
     }
     pub(super) fn pointer_click(&mut self, pos: [f32; 2], vp: [f32; 2], now: u64) -> crate::UiEventOutcome {

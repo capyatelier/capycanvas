@@ -681,7 +681,8 @@ fn to_contact_phase(phase: PointerPhase) -> ContactPhase {
 fn to_pointer_button(button: MouseButton) -> PointerButton {
     match button {
         MouseButton::Primary => PointerButton::Primary,
-        MouseButton::Secondary | MouseButton::Middle => PointerButton::Pan,
+        MouseButton::Secondary => PointerButton::Secondary,
+        MouseButton::Middle => PointerButton::Pan,
         MouseButton::Other => PointerButton::Other,
     }
 }

@@ -78,6 +78,7 @@ shortcut-upper-side-button = Nút bên trên
 shortcut-third-side-button = Nút bên thứ ba
 shortcut-list-and = { $rest } và { $last }
 shortcut-key-unavailable = Chọn phím khác cho phím tắt này.
+shortcut-right-mouse-button = Nút phải
 shortcut-pad-button = Nút bảng vẽ { $button }
 shortcut-gamepad-button = Tay cầm { $button }
 shortcut-volume-up = Tăng âm lượng

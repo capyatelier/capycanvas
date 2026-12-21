@@ -802,14 +802,18 @@ fn pen_buttons_are_opt_in_and_use_the_hold_lifecycle() {
     let press = |s: &mut UiSession<Recorder>, button, pressed| {
         s.input(UiInput::PenButton { button, pressed }).unwrap()
     };
-    assert!(!press(&mut s, PenButton::Primary, true).handled, "unbound buttons stay with the driver");
-    assert!(!press(&mut s, PenButton::Primary, false).handled);
-    assert!(painting_with(&s, preset));
-    bind(&mut s, "pen.button.primary", "hold.eyedropper");
-    assert!(press(&mut s, PenButton::Primary, true).handled);
+    assert!(press(&mut s, PenButton::Primary, true).handled, "the lower side button samples color by default");
     assert!(sampling(&s));
     assert!(press(&mut s, PenButton::Primary, false).handled);
     assert!(painting_with(&s, preset));
+    assert!(!press(&mut s, PenButton::Secondary, true).handled, "unbound buttons stay with the driver");
+    assert!(!press(&mut s, PenButton::Secondary, false).handled);
+    assert!(painting_with(&s, preset));
+    bind(&mut s, "pen.button.primary", "canvas.pan");
+    assert!(press(&mut s, PenButton::Primary, true).handled);
+    assert!(!s.pointer_contact_paints(PointerKind::Pen, PointerButton::Primary, [500., 500.]), "choosing another action replaces the default");
+    assert!(press(&mut s, PenButton::Primary, false).handled);
+    bind(&mut s, "pen.button.primary", "hold.eyedropper");
 
     bind(&mut s, "pen.button.secondary", "canvas.pan");
     assert!(press(&mut s, PenButton::Secondary, true).handled);

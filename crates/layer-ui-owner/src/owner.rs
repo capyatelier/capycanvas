@@ -329,7 +329,7 @@ impl ModelMsg for OwnerMsg {
             OwnerMsg::Touch(touches) => touches.iter().any(|t| t.phase == ContactPhase::Down),
             OwnerMsg::Pointer {
                 phase: ContactPhase::Down,
-                button: PointerButton::Primary,
+                button: PointerButton::Primary | PointerButton::Secondary,
                 ..
             } => true,
             _ => false,

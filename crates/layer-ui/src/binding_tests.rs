@@ -18,11 +18,12 @@ fn every_tool_brush_and_mode_can_be_held_by_a_button_or_modifier_key() {
     assert!(!view.shortcuts.iter().any(|r| r.id.starts_with("hold.") || r.id == "canvas.pan"));
     assert_eq!(view.shortcuts.iter().find(|r| r.id == "command.Hand").unwrap().shortcut, "H");
     assert_eq!(view.shortcut_page.categories[0].id, "Modifier keys");
-    assert_eq!(view.shortcut_page.categories[0].count, 7);
+    assert_eq!(view.shortcut_page.categories[0].count, 8);
     assert!(!view.shortcuts.iter().any(|row| row.id == "canvas.brush_size"));
     let modifiers: Vec<_> = view.shortcut_page.modifiers.iter().map(|m| (m.label.as_str(), m.action.as_str(), m.detail.as_str())).collect();
     assert_eq!(modifiers, [
         ("Space", "Pan", ""),
+        ("Right button", "Pan", ""),
         ("Ctrl+Space", "Zoom", ""),
         ("Shift+Space", "Rotate view", ""),
         ("Alt", "Depends on the tool", "Set source · Sample color"),
@@ -314,16 +315,20 @@ fn set_source_holds_with_retouching_tools_and_is_listed_with_them() {
     let alt = s.state.settings.hold_keys(Platform::Gtk).into_iter().find(|h| h.key.key == "alt").unwrap();
     assert_eq!(alt.actions.get(&ToolCategory::Retouching).map(String::as_str), Some("command.CloneSourceArm"));
     assert_eq!(alt.actions.get(&ToolCategory::Drawing).map(String::as_str), Some("command.Eyedropper"));
+    assert_eq!(
+        s.state.settings.pen_actions("pen.button.primary").get(&ToolCategory::Drawing).map(String::as_str),
+        Some("command.Eyedropper")
+    );
     crate::shortcut_page::set_pen_button(
         &mut s.state.settings,
         Platform::Gtk,
-        "pen.button.primary",
+        "pen.button.secondary",
         Some(ToolCategory::Retouching),
         "command.CloneSourceArm",
     )
     .unwrap();
     s.state.settings.validate().unwrap();
-    let barrel = s.state.settings.pen_actions("pen.button.primary");
+    let barrel = s.state.settings.pen_actions("pen.button.secondary");
     assert_eq!(barrel.get(&ToolCategory::Retouching).map(String::as_str), Some("command.CloneSourceArm"));
     assert!(!barrel.contains_key(&ToolCategory::Drawing), "other tools keep the button unbound");
 
@@ -341,7 +346,7 @@ fn set_source_holds_with_retouching_tools_and_is_listed_with_them() {
     let view = s.preferences().unwrap();
     assert!(view.shortcuts.iter().any(|r| r.id == "command.CloneSourceArm"));
     assert!(view.shortcut_page.contexts.iter().any(|c| c.category == Some(ToolCategory::Retouching)));
-    let pen = view.shortcut_page.triggers.iter().find(|t| t.id == "pen.button.primary").unwrap();
+    let pen = view.shortcut_page.triggers.iter().find(|t| t.id == "pen.button.secondary").unwrap();
     assert!(pen.action.contains("source"), "{}", pen.action);
 }
 

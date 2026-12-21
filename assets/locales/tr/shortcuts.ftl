@@ -78,6 +78,7 @@ shortcut-upper-side-button = Üst yan düğme
 shortcut-third-side-button = Üçüncü yan düğme
 shortcut-list-and = { $rest } ve { $last }
 shortcut-key-unavailable = Bu kısayol için başka bir tuş seçin.
+shortcut-right-mouse-button = Sağ düğme
 shortcut-pad-button = Tablet düğmesi { $button }
 shortcut-gamepad-button = Oyun kumandası { $button }
 shortcut-volume-up = Sesi artır

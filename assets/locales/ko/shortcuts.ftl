@@ -78,6 +78,7 @@ shortcut-upper-side-button = 위쪽 측면 버튼
 shortcut-third-side-button = 세 번째 측면 버튼
 shortcut-list-and = { $rest } 및 { $last }
 shortcut-key-unavailable = 이 단축키에 다른 키를 선택하세요.
+shortcut-right-mouse-button = 오른쪽 버튼
 shortcut-pad-button = 패드 버튼 { $button }
 shortcut-gamepad-button = 게임패드 { $button }
 shortcut-volume-up = 음량 높이기

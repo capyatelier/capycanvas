@@ -78,6 +78,7 @@ shortcut-upper-side-button = Botão lateral superior
 shortcut-third-side-button = Terceiro botão lateral
 shortcut-list-and = { $rest } e { $last }
 shortcut-key-unavailable = Escolha outra tecla para este atalho.
+shortcut-right-mouse-button = Botão direito
 shortcut-pad-button = Botão { $button } da mesa digitalizadora
 shortcut-gamepad-button = Controle { $button }
 shortcut-volume-up = Aumentar volume

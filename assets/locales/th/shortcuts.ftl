@@ -78,6 +78,7 @@ shortcut-upper-side-button = ปุ่มด้านข้างบน
 shortcut-third-side-button = ปุ่มด้านข้างที่สาม
 shortcut-list-and = { $rest } และ { $last }
 shortcut-key-unavailable = เลือกแป้นอื่นสำหรับปุ่มลัดนี้
+shortcut-right-mouse-button = ปุ่มขวา
 shortcut-pad-button = ปุ่มแพด { $button }
 shortcut-gamepad-button = เกมแพด { $button }
 shortcut-volume-up = เพิ่มเสียง

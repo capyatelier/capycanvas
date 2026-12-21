@@ -78,6 +78,7 @@ shortcut-upper-side-button = Obere Seitentaste
 shortcut-third-side-button = Dritte Seitentaste
 shortcut-list-and = { $rest } und { $last }
 shortcut-key-unavailable = Eine andere Taste für dieses Tastenkürzel auswählen.
+shortcut-right-mouse-button = Rechte Maustaste
 shortcut-pad-button = Tabletttaste { $button }
 shortcut-gamepad-button = Gamepad { $button }
 shortcut-volume-up = Lauter

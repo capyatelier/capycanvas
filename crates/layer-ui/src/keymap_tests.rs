@@ -199,7 +199,7 @@ fn keymap_files_round_trip_with_a_preview() {
     s.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
     preference(&mut s, PreferenceAction::SelectKeymap { id: "clip-studio".into() });
     s.state.settings.shortcuts.insert(CommandId::Undo.shortcut_id(), vec![chord("volumedown", false, false, false)]);
-    s.state.settings.gestures.insert("pen.button.primary".into(), "hold.eyedropper".into());
+    s.state.settings.gestures.insert("pen.button.primary".into(), "canvas.pan".into());
     let exported = crate::keymaps::export(&s.state.settings);
     let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
     assert_eq!(value["format"], "capycanvas-keymap");
@@ -216,7 +216,7 @@ fn keymap_files_round_trip_with_a_preview() {
     assert_eq!(preview.title, "Clip Studio Paint Style");
     assert_eq!(preview.unavailable, ["command.FutureThing"]);
     assert!(preview.changed.iter().any(|c| c.starts_with("Undo:")), "{preview:?}");
-    assert!(preview.changed.iter().any(|c| c.starts_with("Lower side button: Nothing →")), "{preview:?}");
+    assert!(preview.changed.iter().any(|c| c.starts_with("Lower side button: Sample color while held →")), "{preview:?}");
     assert!(preview.changed.iter().any(|c| c.starts_with(&format!("{}: O → O / K", CommandId::Move.label()))), "{preview:?}");
     assert!(preview.added.iter().any(|c| c == "Paint with transparency: C"), "{preview:?}");
     assert!(preview.removed.iter().any(|c| c == "Redo: Volume Down"), "{preview:?}");
@@ -226,7 +226,7 @@ fn keymap_files_round_trip_with_a_preview() {
     assert_eq!(s.state.settings.keymap, before.keymap);
     assert_eq!(s.state.settings.keys(&CommandId::Undo.shortcut_id()), before.keys(&CommandId::Undo.shortcut_id()));
     assert!(!s.state.settings.keys(&CommandId::Redo.shortcut_id()).contains(&chord("volumedown", false, false, false)), "imported keys take their chords");
-    assert_eq!(s.state.settings.gesture_binding("pen.button.primary"), "hold.eyedropper");
+    assert_eq!(s.state.settings.gesture_binding("pen.button.primary"), "canvas.pan");
     for (text, error) in [
         ("{", "This isn't a Capy Canvas keymap"),
         (r#"{"format":"other","version":1}"#, "This isn't a Capy Canvas keymap"),
@@ -359,7 +359,7 @@ fn shortcut_page_categories_filters_and_key_search() {
     preference(&mut s, PreferenceAction::ShortcutShow { show: ShortcutShow::All });
 
     let triggers: Vec<_> = view.shortcut_page.triggers.iter().map(|t| (t.label.as_str(), t.action.as_str())).collect();
-    assert_eq!(triggers[0], ("Lower side button", "Nothing"), "pen buttons come first, beside the eraser end");
+    assert_eq!(triggers[0], ("Lower side button", "Sample color"), "pen buttons come first, beside the eraser end");
     assert_eq!(triggers[3], ("Two-finger tap", "Undo"));
     preference(&mut s, PreferenceAction::Search { query: "lower side".into() });
     let results = s.preferences().unwrap().search_results;
@@ -782,4 +782,30 @@ fn painting_shortcuts_match_every_preset_and_respect_user_overrides() {
     assert_eq!(bound(&custom, &chord("f6", false, false, false)).as_deref(), Some("command.ResetMaskColors"));
     assert_eq!(bound(&custom, &chord("/", false, false, false)).as_deref(), Some("command.FlipHorizontal"));
     assert!(custom.keys("tools.previous").is_empty());
+}
+
+#[test]
+fn selecting_a_keymap_updates_mouse_wheel_only_from_the_previous_default() {
+    let mut settings = Settings::default();
+    assert!(!settings.wheel_zoom);
+    crate::keymaps::select(&mut settings, "krita").unwrap();
+    assert!(settings.wheel_zoom, "Krita sets mouse wheel to zoom");
+    crate::keymaps::select(&mut settings, "photoshop").unwrap();
+    assert!(!settings.wheel_zoom, "switching back to a pan-wheel keymap restores pan");
+    crate::keymaps::select(&mut settings, "clip-studio").unwrap();
+    assert!(settings.wheel_zoom, "Clip Studio sets mouse wheel to zoom");
+    crate::keymaps::select(&mut settings, "photoshop").unwrap();
+    assert!(!settings.wheel_zoom);
+    settings.wheel_zoom = true;
+    crate::keymaps::select(&mut settings, "affinity").unwrap();
+    assert!(settings.wheel_zoom, "a custom wheel choice is kept when changing keymaps");
+    crate::keymaps::select(&mut settings, "krita").unwrap();
+    assert!(settings.wheel_zoom);
+    settings.wheel_zoom = false;
+    crate::keymaps::select(&mut settings, "krita").unwrap();
+    assert!(!settings.wheel_zoom, "re-selecting Krita keeps an explicit pan choice");
+    let ps = crate::keymaps::KEYMAP_PRESETS.iter().find(|p| p.id == "photoshop").unwrap();
+    assert!(!ps.differences.iter().any(|(trigger, _)| *trigger == "Alt+right-drag"));
+    let krita = crate::keymaps::KEYMAP_PRESETS.iter().find(|p| p.id == "krita").unwrap();
+    assert!(!krita.differences.iter().any(|(trigger, _)| *trigger == "Hold Shift and drag"));
 }

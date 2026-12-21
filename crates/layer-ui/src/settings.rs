@@ -1009,6 +1009,9 @@ pub enum PreferenceAction {
     ConfirmShortcut {
         replace: bool,
     },
+    RecordShortcut {
+        chord: KeyChord,
+    },
     CancelShortcut,
     ResetShortcut {
         id: String,
@@ -2206,6 +2209,9 @@ impl PreferencesState {
                     existing: false,
                     notice: String::new(),
                 });
+            }
+            PreferenceAction::RecordShortcut { chord } => {
+                self.record(settings, chord, platform, localizer);
             }
             PreferenceAction::CancelShortcut => self.capture = None,
             PreferenceAction::ConfirmShortcut { replace } => {

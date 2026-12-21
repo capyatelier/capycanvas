@@ -157,6 +157,7 @@ shortcut-list-and = { $rest } dan { $last }
 
 shortcut-key-unavailable = Pilih tombol lain untuk pintasan ini.
 
+shortcut-right-mouse-button = Tombol kanan
 shortcut-pad-button = Tombol pad { $button }
 
 shortcut-gamepad-button = Gamepad { $button }

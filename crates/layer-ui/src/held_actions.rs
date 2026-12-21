@@ -146,6 +146,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.interaction.navigation_tap = false;
         self.interaction.keys.clear();
         self.interaction.pressed.clear();
+        self.interaction.secondary_pointer = None;
         self.interaction.modifiers = Modifiers::default();
         let (mut change, _) = self.sync_modifier_keys(false)?;
         if let Some(key) = self.interaction.spring.as_ref().map(|spring| spring.key.clone()) {
@@ -397,6 +398,37 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(change) = self.settle_holds()? {
             reply.change = reply.change.merged(change);
         }
+        Ok(())
+    }
+
+    pub(super) fn secondary_hold_button(&self) -> PointerButton {
+        let matched = self.interaction.modifier_holds.iter().rev().find(|(token, _)| {
+            token.split('+').any(|part| part == crate::shortcuts::RIGHT_MOUSE_BUTTON)
+        });
+        if let Some((_, target)) = matched {
+            let view_toggle = crate::shortcuts::MOMENTARY_COMMANDS.iter().any(|command| {
+                *command != CommandId::CloneSourceArm && command.shortcut_id() == *target
+            });
+            return if view_toggle { PointerButton::Other } else { PointerButton::Primary };
+        }
+        let has_saved_right = self
+            .state
+            .settings
+            .hold_keys(self.state.platform)
+            .iter()
+            .any(|hold| hold.key.key == crate::shortcuts::RIGHT_MOUSE_BUTTON);
+        if has_saved_right { PointerButton::Other } else { PointerButton::Pan }
+    }
+
+    pub(super) fn release_secondary_pointer(&mut self, reply: &mut InputReply) -> Result<(), String> {
+        self.interaction.pressed.retain(|k| k != crate::shortcuts::RIGHT_MOUSE_BUTTON);
+        let allowed = !self.state.settings_open
+            && !self.interaction.facts.popup_open
+            && self.state.command_search.is_none();
+        let (change, changed) = self.sync_modifier_keys(allowed)?;
+        reply.change = reply.change.merged(change);
+        reply.handled |= changed;
+        self.settle_holds_into(reply)?;
         Ok(())
     }
 

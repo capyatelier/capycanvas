@@ -1631,8 +1631,28 @@ impl WorkspaceHost {
         let changed = self.close_menu_popup();
         UiEventOutcome { consumed: changed, needs_rebuild: changed, popup_changed: changed, a11y_changed: changed, ..Default::default() }
     }
+    fn record_modifier_secondary_click(&self, source: PointerSource, modifiers: KeyModifiers) -> Option<UiEventOutcome> {
+        if !source.is_secondary() {
+            return None;
+        }
+        let capture = self.state.snapshot.as_deref()?.preferences.as_ref().as_ref()?.capture.as_ref()?;
+        if capture.id != layer_ui::MODIFIER_CAPTURE {
+            return None;
+        }
+        let chord = layer_ui::KeyChord::new(layer_ui::RIGHT_MOUSE_BUTTON, crate::command_modifiers(modifiers));
+        Some(UiEventOutcome {
+            consumed: true,
+            ops: vec![ctk::OutcomeOp::Action(crate::SessionCommand::Ui(
+                UiAction::Preferences { action: layer_ui::PreferenceAction::RecordShortcut { chord } },
+            ))],
+            ..Default::default()
+        })
+    }
     pub fn secondary_click_for_scene(&mut self, event: SecondaryClickEvent, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
         let snapped = self.snap_screen_switch_and_rebuild(event.now_ns);
+        if let Some(out) = self.record_modifier_secondary_click(event.source, event.modifiers) {
+            return merge_snapped_outcome(snapped, out);
+        }
         let geometry_seq = if snapped.is_some() { 0 } else { scene_seq };
         let Some(layout) = self.input_layout_at(geometry_seq, if geometry_seq == 0 { None } else { captured }) else {
             return snapped.unwrap_or_default();
@@ -2343,6 +2363,9 @@ impl WorkspaceHost {
             None
         };
         let chrome = self.state.window_chrome.chrome();
+        if down && let Some(out) = self.record_modifier_secondary_click(event.source, event.modifiers) {
+            return merge_snapped_outcome(snapped, out);
+        }
         let lead_inset = if chrome.rtl { chrome.insets.safe_area.right } else { chrome.insets.safe_area.left };
         match self.edge_back.pointer(&event, self.gallery_edge_back_enabled(), chrome.rtl, lead_inset) {
             ctk::EdgeBackStep::Claimed => {

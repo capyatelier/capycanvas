@@ -1415,9 +1415,62 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if matches!(input,UiInput::Key {pressed:true,..}|UiInput::Pointer {phase:ContactPhase::Down,..}) {self.finish_fill_reveal();}
         self.fill_touch_input(&input);
+        let mut secondary_release = false;
+        if let UiInput::Pointer { id, phase, button, .. } = &mut input
+            && *button == PointerButton::Secondary
+        {
+            match *phase {
+                ContactPhase::Down => {
+                    let allowed = !self.state.settings_open
+                        && !self.interaction.facts.popup_open
+                        && self.state.command_search.is_none()
+                        && self.interaction.pointer.is_none()
+                        && !self.stroke_contact_held()
+                        && self.interaction.secondary_pointer.is_none();
+                    let effective = if allowed {
+                        let name = crate::shortcuts::RIGHT_MOUSE_BUTTON.to_string();
+                        if !self.interaction.pressed.contains(&name) {
+                            self.interaction.pressed.push(name);
+                        }
+                        let (change, changed) = self.sync_modifier_keys(true)?;
+                        reply.change = reply.change.merged(change);
+                        reply.handled |= changed;
+                        self.settle_holds_into(&mut reply)?;
+                        let effective = self.secondary_hold_button();
+                        self.interaction.secondary_pointer = Some((*id, effective));
+                        effective
+                    } else {
+                        PointerButton::Other
+                    };
+                    *button = effective;
+                }
+                ContactPhase::Move => {
+                    *button = self
+                        .interaction
+                        .secondary_pointer
+                        .filter(|(active, _)| *active == *id)
+                        .map_or(PointerButton::Other, |(_, effective)| effective);
+                }
+                ContactPhase::Up | ContactPhase::Cancel => {
+                    if let Some((_, effective)) = self
+                        .interaction
+                        .secondary_pointer
+                        .take_if(|(active, _)| *active == *id)
+                    {
+                        *button = effective;
+                        secondary_release = true;
+                    } else {
+                        *button = PointerButton::Other;
+                    }
+                }
+            }
+        }
         if let Some(change) = self.color_picker_input(&input)? {
             reply.handled = true;
-            reply.change = change;
+            reply.change = reply.change.merged(change);
+            if secondary_release {
+                self.release_secondary_pointer(&mut reply)?;
+            }
             return Ok(reply);
         }
         let mut released_chrome_pin = false;
@@ -2004,6 +2057,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.touch.clear();
             }
+        }
+        if secondary_release {
+            self.release_secondary_pointer(&mut reply)?;
         }
         if let Some((gesture, time_ns)) = gesture {
             self.perform_touch_gesture(gesture, time_ns, &mut reply)?;

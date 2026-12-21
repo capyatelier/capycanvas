@@ -419,7 +419,10 @@ fn scoped_bindings_conflict_whenever_their_tools_overlap() {
 fn settings_json_defaults_include_pan_and_modifier_bindings() {
     let settings: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
     assert_eq!(settings.keys("hold.eyedropper"), vec![KeyChord::new("alt", Modifiers::default())]);
-    assert_eq!(settings.keys("canvas.pan"), vec![KeyChord::new(" ", Modifiers::default())]);
+    assert_eq!(
+        settings.keys("canvas.pan"),
+        vec![KeyChord::new(" ", Modifiers::default()), KeyChord::new(crate::RIGHT_MOUSE_BUTTON, Modifiers::default())]
+    );
 }
 
 #[test]
@@ -551,5 +554,130 @@ fn brush_hardness_and_opacity_keys_step_set_and_ignore_unsupported_tools() {
         invoke(&mut p, CommandId::Hand);
         assert!(tap(&mut p, "4", Modifiers::default()).handled);
         assert!(p.state.notice.is_none());
+    }
+}
+
+#[test]
+fn right_mouse_button_runs_modifier_actions_and_falls_back_to_pan() {
+    let mouse = |s: &mut UiSession<Recorder>, phase, button, position| {
+        s.input(UiInput::Pointer { id: 1, phase, kind: PointerKind::Mouse, button, position, time_ns: 0 }).unwrap()
+    };
+    let select_keymap = |s: &mut UiSession<Recorder>, id: &str| {
+        let mut settings = s.state.settings.clone();
+        crate::keymaps::select(&mut settings, id).unwrap();
+        s.apply_settings(settings).unwrap();
+    };
+    let right_key = KeyChord::new(crate::RIGHT_MOUSE_BUTTON, Modifiers::default());
+    assert!(right_key.holdable());
+    assert!(right_key.validate_for(true).is_ok());
+    assert!(right_key.validate().is_err());
+
+    for platform in Platform::ALL {
+        let mut s = session(platform);
+        assert_eq!(right_key.label(platform), "Right button");
+        let before = s.state.camera.translation;
+        mouse(&mut s, ContactPhase::Down, PointerButton::Secondary, [300., 300.]);
+        mouse(&mut s, ContactPhase::Move, PointerButton::Secondary, [360., 320.]);
+        mouse(&mut s, ContactPhase::Up, PointerButton::Secondary, [360., 320.]);
+        assert_ne!(s.state.camera.translation, before, "{platform:?}: default right drag pans");
+
+        let mut legacy = s.state.settings.clone();
+        legacy.hold_keys = Some(vec![crate::HoldKey {
+            key: KeyChord::new("alt", Modifiers::default()),
+            actions: [(ToolCategory::Drawing, CommandId::Eyedropper.shortcut_id())].into_iter().collect(),
+        }]);
+        s.apply_settings(legacy).unwrap();
+        let before = s.state.camera.translation;
+        mouse(&mut s, ContactPhase::Down, PointerButton::Secondary, [300., 300.]);
+        mouse(&mut s, ContactPhase::Move, PointerButton::Secondary, [350., 300.]);
+        mouse(&mut s, ContactPhase::Up, PointerButton::Secondary, [350., 300.]);
+        assert_ne!(s.state.camera.translation, before, "{platform:?}: saved hold table without right button still pans");
+
+        let mut s = session(platform);
+        select_keymap(&mut s, "clip-studio");
+        let preset = s.state.brush.preset;
+        assert!(mouse(&mut s, ContactPhase::Down, PointerButton::Secondary, [200., 200.]).handled);
+        assert!(sampling(&s), "{platform:?}: Clip Studio right-click samples color");
+        mouse(&mut s, ContactPhase::Up, PointerButton::Secondary, [200., 200.]);
+        s.frame(1, 1).unwrap();
+        let req = s.engine.backend().sample_requests.last().unwrap().request_id;
+        s.engine.backend_mut().sample_reply = Some(layer_render::ColorSample { request_id: req, rgba: [0.2, 0.7, 0.3, 1.0] });
+        s.frame(2, 2).unwrap();
+        assert!(painting_with(&s, preset), "{platform:?}: releasing returns to the brush");
+        let before = s.state.camera.translation;
+        mouse(&mut s, ContactPhase::Down, PointerButton::Pan, [300., 300.]);
+        mouse(&mut s, ContactPhase::Move, PointerButton::Pan, [350., 300.]);
+        mouse(&mut s, ContactPhase::Up, PointerButton::Pan, [350., 300.]);
+        assert_ne!(s.state.camera.translation, before, "{platform:?}: middle button always pans");
+        invoke(&mut s, CommandId::Hand);
+        mouse(&mut s, ContactPhase::Down, PointerButton::Secondary, [200., 200.]);
+        assert!(sampling(&s), "{platform:?}: Clip Studio right-click samples from Hand tool too");
+        mouse(&mut s, ContactPhase::Up, PointerButton::Secondary, [200., 200.]);
+        s.frame(3, 3).unwrap();
+        let req = s.engine.backend().sample_requests.last().unwrap().request_id;
+        s.engine.backend_mut().sample_reply = Some(layer_render::ColorSample { request_id: req, rgba: [0.8, 0.1, 0.2, 1.0] });
+        s.frame(4, 4).unwrap();
+        assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Hand);
+
+        let mut s = session(platform);
+        select_keymap(&mut s, "photoshop");
+        let size_before = s.state.brush.diameter;
+        held_key(&mut s, "Alt_L", true, Modifiers::default());
+        assert!(sampling(&s));
+        mouse(&mut s, ContactPhase::Down, PointerButton::Secondary, [300., 300.]);
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::BrushSize), "{platform:?}: Photoshop Alt+right button resizes brush");
+        mouse(&mut s, ContactPhase::Move, PointerButton::Secondary, [420., 300.]);
+        mouse(&mut s, ContactPhase::Up, PointerButton::Secondary, [420., 300.]);
+        assert!(s.state.brush.diameter > size_before, "{platform:?}: Photoshop Alt+right drag changes size");
+        held_key(&mut s, "Alt_L", false, alt());
+        assert!(painting_with(&s, s.state.brush.preset));
+
+        let mut s = session(platform);
+        select_keymap(&mut s, "krita");
+        let size_before = s.state.brush.diameter;
+        held_key(&mut s, "Shift_L", true, Modifiers::default());
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::BrushSize), "{platform:?}: Krita Shift resizes brush");
+        mouse(&mut s, ContactPhase::Down, PointerButton::Primary, [300., 300.]);
+        mouse(&mut s, ContactPhase::Move, PointerButton::Primary, [420., 300.]);
+        mouse(&mut s, ContactPhase::Up, PointerButton::Primary, [420., 300.]);
+        assert!(s.state.brush.diameter > size_before);
+        let rot_before = s.state.camera.rotation;
+        held_key(&mut s, " ", true, Modifiers { shift: true, ..Modifiers::default() });
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::Rotate), "{platform:?}: Shift+Space still rotates in Krita");
+        mouse(&mut s, ContactPhase::Down, PointerButton::Primary, [400., 300.]);
+        mouse(&mut s, ContactPhase::Move, PointerButton::Primary, [400., 400.]);
+        mouse(&mut s, ContactPhase::Up, PointerButton::Primary, [400., 400.]);
+        assert_ne!(s.state.camera.rotation, rot_before);
+        held_key(&mut s, " ", false, Modifiers { shift: true, ..Modifiers::default() });
+        held_key(&mut s, "Shift_L", false, Modifiers::default());
+        invoke(&mut s, CommandId::SelectionBrush);
+        held_key(&mut s, "Shift_L", true, Modifiers::default());
+        assert_eq!(s.navigation_mode(), None, "{platform:?}: Selection Brush keeps Shift for adding in Krita");
+        held_key(&mut s, "Shift_L", false, Modifiers::default());
+    }
+
+    let mut s = session(Platform::Gtk);
+    type Check = fn(&mut UiSession<Recorder>, &InputReply);
+    let cases: [(&str, Check); 5] = [
+        ("command.Zoom", |s, _| assert_eq!(s.navigation_mode(), Some(NavigationMode::Zoom))),
+        ("command.RotateView", |s, _| assert_eq!(s.navigation_mode(), Some(NavigationMode::Rotate))),
+        ("command.Eraser", |s, reply| assert!(reply.paint && s.is_erasing())),
+        ("color.transparent", |s, reply| assert!(reply.paint && s.state.colors.slot == ColorSlot::Transparent)),
+        ("command.FlipHorizontal", |s, reply| assert!(!reply.paint && s.state.camera.flipped[0])),
+    ];
+    for (target, check) in cases {
+        let mut settings = s.state.settings.clone();
+        settings.hold_keys = Some(vec![crate::HoldKey {
+            key: right_key.clone(),
+            actions: [(ToolCategory::Drawing, target.into())].into_iter().collect(),
+        }]);
+        s.apply_settings(settings).unwrap();
+        let down = mouse(&mut s, ContactPhase::Down, PointerButton::Secondary, [300., 300.]);
+        check(&mut s, &down);
+        mouse(&mut s, ContactPhase::Up, PointerButton::Secondary, [300., 300.]);
+        assert_eq!(s.navigation_mode(), None, "{target}");
+        assert!(!s.is_erasing(), "{target}");
+        assert_eq!(s.state.colors.slot, ColorSlot::Foreground, "{target}");
+        assert!(!s.state.camera.flipped[0], "{target}");
     }
 }

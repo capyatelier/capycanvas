@@ -78,6 +78,7 @@ shortcut-upper-side-button = 上侧按钮
 shortcut-third-side-button = 第三侧按钮
 shortcut-list-and = { $rest }和{ $last }
 shortcut-key-unavailable = 请为此快捷键选择其他按键。
+shortcut-right-mouse-button = 右键
 shortcut-pad-button = 数位板按钮{ $button }
 shortcut-gamepad-button = 游戏手柄{ $button }
 shortcut-volume-up = 提高音量

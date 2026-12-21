@@ -123,6 +123,7 @@ impl From<ContactPhase> for contact_gestures::Phase {
 #[serde(rename_all = "snake_case")]
 pub enum PointerButton {
     Primary,
+    Secondary,
     Pan,
     Other,
 }
@@ -332,6 +333,7 @@ pub(crate) struct Interaction {
     pub facts: ChromeFacts,
     pub viewport: Option<[f32; 2]>,
     pub pointer: Option<PointerContact>,
+    pub secondary_pointer: Option<(u64, PointerButton)>,
     pub keys: std::collections::BTreeSet<String>,
     pub holds: Vec<(String, crate::UiAction)>,
     pub held_tool: Option<crate::UiAction>,
