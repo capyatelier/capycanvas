@@ -14,6 +14,7 @@ const PROPORTIONAL_LIMIT_WIDTHS: f32 = 50.;
 const MAX_HELD_CONTACTS: usize = 16384;
 const MAX_HELD_BYTES: usize = 4 << 20;
 const MAX_HELD_PAGES: usize = 256;
+const MAX_HELD_DRAWN_PAGES: usize = 32;
 const PREVIEW_RUN: usize = 32;
 const MAX_INSERTIONS: f32 = 64.;
 const SAVED: Resolution = Resolution { share: 0.02, minimum: 0.05, preview: None };
@@ -294,15 +295,17 @@ impl TaperPlan {
         let end = (self.lengths[1] <= 0. || last.pose.stroke_distance <= self.edge(length, cap))
             && (self.pooling <= 0.
                 || last.pose.stroke_distance <= length - self.pool_reach()
-                || window.front().is_some_and(|front| last.index < front));
+                || window.front().is_none_or(|front| last.index < front));
         start && end
     }
 
-    fn overfilled(&self, [records, tiles, pages]: [usize; 3]) -> bool {
-        records > 1
-            && (records > MAX_HELD_CONTACTS
-                || records * std::mem::size_of::<ContactRecord>() + tiles * std::mem::size_of::<Dab>() > MAX_HELD_BYTES
-                || pages > self.pages)
+    fn overfilled(&self, [records, tiles, pages, drawn]: [usize; 4]) -> bool {
+        let tile = layer_core::raster::TILE_SIZE as usize;
+        (self.exact && drawn > MAX_HELD_DRAWN_PAGES * tile * tile)
+            || records > 1
+                && (records > MAX_HELD_CONTACTS
+                    || records * std::mem::size_of::<ContactRecord>() + tiles * std::mem::size_of::<Dab>() > MAX_HELD_BYTES
+                    || pages > self.pages)
     }
 
     pub(super) fn pool_reach(&self) -> f32 {
@@ -512,26 +515,38 @@ impl Outline {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Footprint {
+    pages: [i32; 4],
+    area: usize,
+}
+
+impl Footprint {
+    fn of(dab: &Dab) -> Self {
+        let tile = layer_core::raster::TILE_SIZE as f32;
+        let bounds = dab.bounds();
+        if bounds.is_empty() {
+            return Self { pages: [0, 0, -1, -1], area: 0 };
+        }
+        Self {
+            pages: [bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y].map(|edge| (edge / tile).floor() as i32),
+            area: ((bounds.max.x - bounds.min.x) * (bounds.max.y - bounds.min.y)).ceil() as usize,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Window {
     records: VecDeque<(f32, u32, usize)>,
-    tiles: VecDeque<[i32; 4]>,
+    tiles: VecDeque<Footprint>,
     pages: HashMap<[i32; 2], u32>,
+    drawn: usize,
     cap: Option<Cap>,
 }
 
 impl Window {
     fn front(&self) -> Option<u32> {
         self.records.front().map(|(_, index, _)| *index)
-    }
-
-    fn tiles(dab: &Dab) -> [i32; 4] {
-        let tile = layer_core::raster::TILE_SIZE as f32;
-        let bounds = dab.bounds();
-        if bounds.is_empty() {
-            return [0, 0, -1, -1];
-        }
-        [bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y].map(|edge| (edge / tile).floor() as i32)
     }
 
     fn cover(&mut self, [x0, y0, x1, y1]: [i32; 4], added: bool) {
@@ -550,8 +565,9 @@ impl Window {
 }
 
 trait Allowance {
-    fn held(&self) -> [usize; 3];
-    fn add(&mut self, tiles: [i32; 4]);
+    fn held(&self) -> [usize; 4];
+    fn add(&mut self, footprint: Footprint);
+    fn first_from(&self, distance: f32) -> Option<u32>;
     fn enter(&mut self, record: (f32, u32, usize));
     fn leave(&mut self) -> Option<f32>;
     fn cap(&mut self) -> &mut Option<Cap>;
@@ -559,7 +575,7 @@ trait Allowance {
     fn push<'a>(&mut self, plan: &TaperPlan, record: &ContactRecord, dabs: impl IntoIterator<Item = &'a Dab>) {
         let mut count = 0;
         for dab in dabs {
-            self.add(Window::tiles(dab));
+            self.add(Footprint::of(dab));
             count += 1;
         }
         self.enter((record.pose.stroke_distance, record.index, count));
@@ -572,13 +588,18 @@ trait Allowance {
 }
 
 impl Allowance for Window {
-    fn held(&self) -> [usize; 3] {
-        [self.records.len(), self.tiles.len(), self.pages.len()]
+    fn held(&self) -> [usize; 4] {
+        [self.records.len(), self.tiles.len(), self.pages.len(), self.drawn]
     }
 
-    fn add(&mut self, tiles: [i32; 4]) {
-        self.cover(tiles, true);
-        self.tiles.push_back(tiles);
+    fn add(&mut self, footprint: Footprint) {
+        self.cover(footprint.pages, true);
+        self.drawn += footprint.area;
+        self.tiles.push_back(footprint);
+    }
+
+    fn first_from(&self, distance: f32) -> Option<u32> {
+        self.records.get(self.records.partition_point(|(at, _, _)| *at < distance)).map(|(_, index, _)| *index)
     }
 
     fn enter(&mut self, record: (f32, u32, usize)) {
@@ -588,8 +609,9 @@ impl Allowance for Window {
     fn leave(&mut self) -> Option<f32> {
         let (_, _, dabs) = self.records.pop_front().unwrap_or_default();
         for _ in 0..dabs {
-            if let Some(tiles) = self.tiles.pop_front() {
-                self.cover(tiles, false);
+            if let Some(footprint) = self.tiles.pop_front() {
+                self.cover(footprint.pages, false);
+                self.drawn -= footprint.area;
             }
         }
         self.records.front().map(|(distance, _, _)| *distance)
@@ -605,9 +627,10 @@ struct Speculation<'a> {
     left: usize,
     left_tiles: usize,
     records: VecDeque<(f32, u32, usize)>,
-    tiles: VecDeque<[i32; 4]>,
+    tiles: VecDeque<Footprint>,
     pages: HashMap<[i32; 2], i64>,
     covered: usize,
+    drawn: usize,
     cap: Option<Cap>,
 }
 
@@ -621,6 +644,7 @@ impl<'a> Speculation<'a> {
             tiles: VecDeque::new(),
             pages: HashMap::new(),
             covered: window.pages.len(),
+            drawn: window.drawn,
             cap: window.cap,
         }
     }
@@ -645,17 +669,26 @@ impl<'a> Speculation<'a> {
 }
 
 impl Allowance for Speculation<'_> {
-    fn held(&self) -> [usize; 3] {
+    fn held(&self) -> [usize; 4] {
         [
             self.window.records.len() - self.left + self.records.len(),
             self.window.tiles.len() - self.left_tiles + self.tiles.len(),
             self.covered,
+            self.drawn,
         ]
     }
 
-    fn add(&mut self, tiles: [i32; 4]) {
-        self.cover(tiles, 1);
-        self.tiles.push_back(tiles);
+    fn add(&mut self, footprint: Footprint) {
+        self.cover(footprint.pages, 1);
+        self.drawn += footprint.area;
+        self.tiles.push_back(footprint);
+    }
+
+    fn first_from(&self, distance: f32) -> Option<u32> {
+        let held = &self.window.records;
+        held.get(held.partition_point(|(at, _, _)| *at < distance).max(self.left))
+            .or_else(|| self.records.get(self.records.partition_point(|(at, _, _)| *at < distance)))
+            .map(|(_, index, _)| *index)
     }
 
     fn enter(&mut self, record: (f32, u32, usize)) {
@@ -666,15 +699,17 @@ impl Allowance for Speculation<'_> {
         if let Some(&(_, _, dabs)) = self.window.records.get(self.left) {
             self.left += 1;
             for _ in 0..dabs {
-                if let Some(&tiles) = self.window.tiles.get(self.left_tiles) {
+                if let Some(&footprint) = self.window.tiles.get(self.left_tiles) {
                     self.left_tiles += 1;
-                    self.cover(tiles, -1);
+                    self.cover(footprint.pages, -1);
+                    self.drawn -= footprint.area;
                 }
             }
         } else if let Some((_, _, dabs)) = self.records.pop_front() {
             for _ in 0..dabs {
-                if let Some(tiles) = self.tiles.pop_front() {
-                    self.cover(tiles, -1);
+                if let Some(footprint) = self.tiles.pop_front() {
+                    self.cover(footprint.pages, -1);
+                    self.drawn -= footprint.area;
                 }
             }
         }
@@ -700,21 +735,17 @@ pub(super) struct PoolStops {
 }
 
 impl PoolStops {
-    pub(super) fn note(&mut self, plan: &TaperPlan, record: &ContactRecord, floor: u32) {
+    fn note(&mut self, plan: &TaperPlan, record: &ContactRecord, held: &impl Allowance) {
         let pose = record.pose;
         if plan.pooling > 0. && pose.pool_dwell > self.dwell && pose.stroke_distance > 0. {
             let scale = plan.pool_scale(pose);
+            let floor = held.first_from(pose.stroke_distance - plan.pool_reach()).unwrap_or(record.index);
             match self.stops.last_mut() {
                 Some(stop) if stop.distance == pose.stroke_distance && stop.floor == floor => stop.scale = stop.scale.max(scale),
                 _ => self.stops.push(PoolStop { distance: pose.stroke_distance, scale, floor }),
             }
         }
         self.dwell = pose.pool_dwell;
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.stops.len()
     }
 
     fn drain_before(&mut self, distance: f32) {
@@ -841,7 +872,7 @@ impl HeldStroke {
             }
             if let Some(plan) = &generator.taper {
                 self.window.push(plan, record, self.dabs.range(dab.min(self.dabs.len())..(dab + copies).min(self.dabs.len())));
-                self.pool.note(plan, record, self.window.front().unwrap_or(record.index));
+                self.pool.note(plan, record, &self.window);
             }
             dab += copies;
         }
@@ -854,7 +885,7 @@ impl HeldStroke {
             let copies = usize::from(record.copies);
             held.outline.intervals.push(record.interval);
             held.window.push(plan, record, dabs.get(dab..dab + copies).unwrap_or_default());
-            held.pool.note(plan, record, held.window.front().unwrap_or(record.index));
+            held.pool.note(plan, record, &held.window);
             dab += copies;
         }
         held.records = records.into();
@@ -1062,7 +1093,7 @@ impl HeldStroke {
         for record in &tail {
             let copies = usize::from(record.copies);
             window.push(&plan, record, output.get(at..at + copies).unwrap_or_default());
-            pool.note(&plan, record, window.front().map_or(record.index, |(_, index, _)| index));
+            pool.note(&plan, record, &window);
             at += copies;
         }
         let pool_stops = pool.stops;

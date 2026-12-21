@@ -1265,11 +1265,8 @@ fn each_rest_is_one_pool_stop() {
     }
     generator.flush_contact(&brush, &mut dabs);
     let plan = generator.taper.unwrap();
-    let mut stops = super::taper::PoolStops::default();
-    for record in &generator.records {
-        stops.note(&plan, record, 0);
-    }
-    assert_eq!(stops.len(), 3, "{stops:?}");
+    let held = HeldStroke::holding(&plan, std::mem::take(&mut generator.records), &dabs);
+    assert_eq!(held.stops().len(), 3, "{:?}", held.stops());
 }
 
 #[test]
@@ -1478,6 +1475,64 @@ fn a_preview_press_that_overfills_the_window_leaves_the_evicted_contact_unflared
     assert_eq!(preview.len(), staged.len());
     assert_eq!(preview[0], staged[0], "the evicted first contact stays unflared in preview");
     assert_eq!(preview, staged);
+}
+
+#[test]
+fn a_pooled_pen_redraws_a_bounded_held_area_each_frame() {
+    let area = |dab: &Dab| {
+        let bounds = dab.bounds();
+        (bounds.max.x - bounds.min.x) * (bounds.max.y - bounds.min.y)
+    };
+    for diameter in [1024., 256.] {
+        let mut brush = pooled_wet_ink(0.);
+        brush.diameter = diameter;
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(65), &brush);
+        assert!(generator.begin_taper(&brush));
+        let (mut held, mut fed, mut worst) = (HeldStroke::default(), Vec::new(), 0f32);
+        for i in 0..1_440u32 {
+            let angle = i.min(1_200) as f32 / 1_200.;
+            let point = crate::test_support::point(2_000. + 1_500. * angle.cos(), 1_400. + 900. * angle.sin(), 1., i * 4_167);
+            generator.append(point, &brush, &mut fed);
+            held.stage(&mut generator, fed.drain(..), i + 1);
+            if i % 4 == 3 {
+                held.seal();
+                held.release(&generator, &brush, Release::Settled, |_| {});
+                let (mut tip, mut preview) = (generator.preview(), Vec::new());
+                held.present(&mut tip, &brush, 1., None, 0, &mut preview);
+                worst = worst.max(preview.iter().map(area).sum());
+            }
+        }
+        assert!(worst <= 4_194_304., "{diameter} px: one frame redraws {worst} px² of held contacts");
+    }
+}
+
+#[test]
+fn a_rest_flares_its_approach_alike_however_long_the_line_before_it() {
+    let brush = pooled_wet_ink(0.);
+    let flare = |prefix: Vec<StrokePoint>| {
+        let mut points = prefix;
+        let t0 = points.last().map_or(0, |last| last.elapsed_micros + 8_000);
+        let lead = (0..=44u32).map(|i| (100., -200. + 6. * i as f32)).chain((1..=83u32).map(|i| (100. + 6. * i as f32, 64.)));
+        points.extend(lead.enumerate().map(|(i, (x, y))| crate::test_support::point(x, y, 1., t0 + 8_000 * i as u32)));
+        let rest = points.last().unwrap().elapsed_micros;
+        points.extend((1..=60u32).map(|i| crate::test_support::point(598., 64., 1., rest + 16_000 * i)));
+        let stroke = layer_core::Stroke::new(
+            StrokeId(66),
+            layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+            layer_core::StrokeTool::Brush,
+            brush.clone(),
+            points,
+        )
+        .unwrap();
+        let mut dabs = Vec::new();
+        DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+        dabs.into_iter().filter(|dab| dab.center.y == 64. && dab.center.x >= 450.).map(|dab| (dab.center.x, dab.radii[0])).collect::<Vec<_>>()
+    };
+    let dense = (0..17_000u32).map(|i| crate::test_support::point(20. + 0.001 * i as f32, -600., if i % 2 == 0 { 1. } else { 0.25 }, 4_000 * i)).collect();
+    let (short, long) = (flare(Vec::new()), flare(dense));
+    assert!(short.len() > 3 && short.len() == long.len(), "{short:?} against {long:?}");
+    assert!(short.iter().zip(&long).all(|(a, b)| (a.0 - b.0).abs() < 1e-2 && (a.1 - b.1).abs() <= 1e-3 * a.1), "{short:?} against {long:?}");
 }
 
 #[test]

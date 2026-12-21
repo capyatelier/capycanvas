@@ -176,7 +176,11 @@ Each frame's accepted input is one slice. Slices are saved in order, in one batc
 per pass, once no later input can change them. Held work has one allowance, the
 constants at the top of `brush::taper`: 16,384 contacts, 4 MiB and 256 pages (or
 the pages one full-width contact covers, if more), with dab bounds deciding the
-pages. Once the newest contacts no longer fit it, the zones stop growing there: a
+pages. Lines that keep every contact at saved precision redraw all their held
+contacts each frame, so the bounds of those contacts may also add up to at most
+32 pages of area; a contact larger than that is not held, and wide pooled lines
+flare less of their approach.
+Once the newest contacts no longer fit it, the zones stop growing there: a
 line keeps the start and end lengths it had, its start is final, a Fixed taper
 has faded in, and an end shrinks to the contacts that fit. The point depends only
 on the contacts, so live drawing, the preview, rebuilds, corrections and replays
