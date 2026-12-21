@@ -226,18 +226,6 @@ impl NumberFieldState {
         field.pointer(event, true)
     }
 
-    fn begin_scrub(origin: f64, y: f32, fine: bool, moved: bool) -> Self {
-        Self::Scrubbing {
-            origin,
-            scrub_origin: origin,
-            base_y: y,
-            last_y: y,
-            current: origin,
-            fine,
-            drag: ScrubDrag { start_y: y, moved },
-        }
-    }
-
     pub fn begin_edit(
         &mut self,
         value: f64,
@@ -279,7 +267,15 @@ impl NumberFieldState {
                 if self.is_editing() {
                     return NumberFieldOutcome::EditingChanged;
                 }
-                *self = Self::begin_scrub(current_value, event.pos[1], event.modifiers.shift, false);
+                *self = Self::Scrubbing {
+                    origin: current_value,
+                    scrub_origin: current_value,
+                    base_y: event.pos[1],
+                    last_y: event.pos[1],
+                    current: current_value,
+                    fine: event.modifiers.shift,
+                    drag: ScrubDrag { start_y: event.pos[1], moved: false },
+                };
                 NumberFieldOutcome::Capture
             }
             PointerPhase::Move => {
@@ -559,7 +555,7 @@ struct ActiveRange<K, P> {
 }
 
 enum BarSliderPhase {
-    PendingNumber { down_pos: [f32; 2], rect: Rect, font_size: f32 },
+    PendingNumber { down_pos: [f32; 2] },
     Track(TrackDrag),
 }
 
@@ -845,7 +841,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             scale: spec.scale,
             origin,
             current: origin,
-            phase: BarSliderPhase::PendingNumber { down_pos: event.pos, rect: spec.rect, font_size: spec.font_size },
+            phase: BarSliderPhase::PendingNumber { down_pos: event.pos },
         };
         if !bar.on_number {
             active.start_track(event, &mut out);
@@ -854,24 +850,15 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         out
     }
 
-    fn continue_bar_slider(&mut self, event: &PointerEvent, scale: f32) -> Option<NumericControlsUpdate<K>> {
+    fn continue_bar_slider(&mut self, event: &PointerEvent) -> Option<NumericControlsUpdate<K>> {
         let mut active = self.bar_slider.take()?;
         let mut out = Update::consumed();
         match event.phase {
             PointerPhase::Move => {
                 self.bar_clicks.tap(event, false);
                 match &mut active.phase {
-                    BarSliderPhase::PendingNumber { down_pos, rect, font_size } => {
+                    BarSliderPhase::PendingNumber { down_pos } => {
                         if event.moved_past(*down_pos) {
-                            let down = *down_pos;
-                            if (event.pos[1] - down[1]).abs() > (event.pos[0] - down[0]).abs() {
-                                let state = NumberFieldState::begin_scrub(active.origin, down[1], event.modifiers.shift, true);
-                                self.field = Some(ActiveField {
-                                    id: active.id, state, policy: active.policy,
-                                    rect: *rect, font_size: *font_size, scrub_started: false,
-                                });
-                                return self.continue_field_pointer(event, scale);
-                            }
                             active.start_track(event, &mut out);
                             out.rebuild = true;
                         }
@@ -892,7 +879,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             PointerPhase::Up => {
                 let double = self.bar_clicks.tap(event, true).is_some();
                 match active.phase {
-                    BarSliderPhase::PendingNumber { down_pos, .. } => {
+                    BarSliderPhase::PendingNumber { down_pos } => {
                         if double {
                             let spec = NumericFieldBegin {
                                 id: active.id, rect: active.track, value: active.origin as f32,
@@ -902,7 +889,8 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
                             edit.capture = CaptureAction::Release;
                             return Some(edit.with_rebuild());
                         }
-                        let next = active.policy.value_at(active.origin, slider_fraction(active.track, false, down_pos));
+                        let pos = if event.moved_past(down_pos) { event.pos } else { down_pos };
+                        let next = active.policy.value_at(active.origin, slider_fraction(active.track, false, pos));
                         out.push_intent(NumericControlAction::DirectValue { id: active.id, value: next as f32 });
                     }
                     BarSliderPhase::Track(mut drag) => {
@@ -1130,7 +1118,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             }
             return Some(out);
         }
-        if let Some(out) = self.continue_bar_slider(event, scale) {
+        if let Some(out) = self.continue_bar_slider(event) {
             return Some(out);
         }
         self.continue_field_pointer(event, scale)
@@ -1645,20 +1633,40 @@ mod tests {
                 ));
 
                 if on_number {
-                    let mut drag_v: NumericControlsState<&str, LinearNumberPolicy> = NumericControlsState::new();
-                    let _ = drag_v.begin_field(spec(50.0, true), &make_ev(dev, PointerPhase::Down, [270.0, 23.0], 1_000_000));
-                    let mv = drag_v.continue_pointer(&make_ev(dev, PointerPhase::Move, [270.0, 3.0], 20_000_000), 1.0).unwrap();
-                    let uv = drag_v.continue_pointer(&make_ev(dev, PointerPhase::Up, [270.0, 3.0], 40_000_000), 1.0).unwrap();
-                    assert!(uv.releases_capture() && !drag_v.is_editing());
-                    assert!(matches!(
-                        mv.intents_vec().as_slice(),
-                        [
-                            NumericControlAction::SetValue { id: "tolerance", value: origin, phase: PointerPhase::Down, .. },
-                            NumericControlAction::SetValue { id: "tolerance", value: next, phase: PointerPhase::Move, .. },
-                        ] if (*origin - 50.0).abs() < 1e-2 && (*next - 55.0).abs() < 1e-2
-                    ), "vertical drag over number fine-adjusts from origin 50, got {:?}", mv.intents_vec());
+                    for (end, want) in [([270.0, 3.0], 85.0_f32), ([250.0, 3.0], 75.0_f32)] {
+                        let mut drag_v: NumericControlsState<&str, LinearNumberPolicy> = NumericControlsState::new();
+                        let _ = drag_v.begin_field(spec(50.0, true), &make_ev(dev, PointerPhase::Down, [270.0, 23.0], 1_000_000));
+                        let mv = drag_v.continue_pointer(&make_ev(dev, PointerPhase::Move, end, 20_000_000), 1.0).unwrap();
+                        let uv = drag_v.continue_pointer(&make_ev(dev, PointerPhase::Up, end, 40_000_000), 1.0).unwrap();
+                        assert!(mv.has_intents() && uv.releases_capture() && !drag_v.is_editing());
+                        assert!(matches!(
+                            uv.intents_vec().as_slice(),
+                            [NumericControlAction::SetValue { id: "tolerance", value, commit: true, .. }]
+                                if (*value - want).abs() < 1e-2
+                        ), "vertical/diagonal drag over number to {end:?} sets track x value {want}, got {:?} / {:?}", mv.intents_vec(), uv.intents_vec());
+                    }
                 }
             }
         }
+
+        let mut shift_drag: NumericControlsState<&str, LinearNumberPolicy> = NumericControlsState::new();
+        let shift = crate::KeyModifiers { shift: true, ..Default::default() };
+        let mut down = make_ev(Device::Mouse, PointerPhase::Down, [270.0, 23.0], 1_000_000);
+        down.modifiers = shift;
+        let _ = shift_drag.begin_field(spec(50.0, true), &down);
+        let mut mv1 = make_ev(Device::Mouse, PointerPhase::Move, [250.0, 23.0], 20_000_000);
+        mv1.modifiers = shift;
+        let _ = shift_drag.continue_pointer(&mv1, 1.0).unwrap();
+        let mut mv2 = make_ev(Device::Mouse, PointerPhase::Move, [210.0, 23.0], 30_000_000);
+        mv2.modifiers = shift;
+        let _ = shift_drag.continue_pointer(&mv2, 1.0).unwrap();
+        let mut up = make_ev(Device::Mouse, PointerPhase::Up, [210.0, 23.0], 40_000_000);
+        up.modifiers = shift;
+        let su = shift_drag.continue_pointer(&up, 1.0).unwrap();
+        assert!(matches!(
+            su.intents_vec().as_slice(),
+            [NumericControlAction::SetValue { id: "tolerance", value, commit: true, .. }]
+                if (*value - 70.0).abs() < 1e-2
+        ), "mouse shift drag still fine-adjusts at 0.25x gain, got {:?}", su.intents_vec());
     }
 }

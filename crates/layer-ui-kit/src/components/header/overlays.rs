@@ -63,7 +63,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
     pub fn gesture_offers(&self, source: ctk::PointerSource) -> Option<ctk::GestureOffers> {
         match self {
             Self::Form(FormPart { target: FormTarget::Grip(_), .. }) => Some(ctk::Pickup::Immediate.offers()),
-            Self::Form(FormPart { target: FormTarget::Slider, .. }) => crate::drag_roles::slider(source, false, false),
+            Self::Form(FormPart { target: FormTarget::Slider, .. }) => crate::drag_roles::slider(source, false),
             Self::Form(FormPart { target: FormTarget::Readout, .. }) => crate::drag_roles::readout(source, false),
             Self::Form(FormPart { target: FormTarget::Surface, .. }) => Some(ctk::GestureOffers::direct_surface()),
             Self::Form(_) => Some(ctk::GestureOffers::TAP_YIELDING_DRAGS),

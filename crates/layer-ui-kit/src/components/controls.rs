@@ -1545,30 +1545,16 @@ pub enum ToolNumberStyle {
     Inline,
     Compact { vertical: bool, icon: &'static str },
     Bar { icon: Option<&'static str> },
-    BarPaged { icon: Option<&'static str> },
     ColorTrack(layer_ui::ColorTrackKind),
-    ColorTrackPaged(layer_ui::ColorTrackKind),
 }
 
 impl ToolNumberStyle {
-    pub fn bar(icon: Option<&'static str>, paged: bool) -> Self {
-        if paged { Self::BarPaged { icon } } else { Self::Bar { icon } }
-    }
-
-    pub fn color_track(kind: layer_ui::ColorTrackKind, paged: bool) -> Self {
-        if paged { Self::ColorTrackPaged(kind) } else { Self::ColorTrack(kind) }
-    }
-
     pub fn is_bar(self) -> bool {
-        matches!(self, Self::Bar { .. } | Self::BarPaged { .. })
+        matches!(self, Self::Bar { .. })
     }
 
     pub fn is_color_track(self) -> bool {
-        matches!(self, Self::ColorTrack(_) | Self::ColorTrackPaged(_))
-    }
-
-    pub fn is_paged(self) -> bool {
-        matches!(self, Self::BarPaged { .. } | Self::ColorTrackPaged(_))
+        matches!(self, Self::ColorTrack(_))
     }
 }
 

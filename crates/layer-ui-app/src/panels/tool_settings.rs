@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use ctk::{
     ImeCursorState, Interaction,
     PointerPhase, ScrollAreaKey, ScrollView, SliderGroup,
@@ -19,9 +18,9 @@ use layer_ui_kit::components::form::{
     paint_reorder_feedback, paint_reorder_grip,
 };
 use layer_ui_kit::components::header::{
-    CanvasBarButtonDraw, canvas_bar_color_track_rects_in, canvas_bar_control_rect,
-    canvas_bar_control_rect_in, canvas_bar_count_rects, canvas_bar_tile_rect, canvas_bar_tone_rects, levels_t_for_x,
-    paint_bar_page_dots_in, paint_canvas_bar_button, paint_canvas_bar_caption,
+    CanvasBarButtonDraw, canvas_bar_color_track_rects, canvas_bar_control_rect,
+    canvas_bar_count_rects, canvas_bar_tile_rect, canvas_bar_tone_rects, levels_t_for_x,
+    paint_canvas_bar_button, paint_canvas_bar_caption,
     paint_canvas_bar_color_dot, paint_canvas_bar_color_swatch, paint_canvas_bar_levels_plot,
     paint_canvas_bar_separator, paint_canvas_bar_tone_swatch, paint_canvas_bar_track_pill,
 };
@@ -142,7 +141,6 @@ struct BarEntrySlot {
     bar: Rect,
     rect: Rect,
     compact: bool,
-    paged: bool,
     row_idx: usize,
 }
 
@@ -185,7 +183,6 @@ pub struct ToolSettingsPanel {
     captured_context: Option<layer_ui::CanvasBarContext>,
     bar_editor: ctk::Popover<BarPopoverTarget>,
     bar_drag: Option<(u64, OrderedListDrag)>,
-    active_pages: HashMap<u64, String>,
     dynamics: ctk::Popover<&'static str>,
     pub(crate) sliders: AppSliderGroup,
     pub(crate) scroll: ScrollView,
@@ -229,7 +226,6 @@ impl ToolSettingsPanel {
             captured_context: None,
             bar_editor: ctk::Popover::default(),
             bar_drag: None,
-            active_pages: HashMap::new(),
             dynamics: ctk::Popover::default(),
             sliders: SliderGroup::with_filter(|id| {
                 matches!(
@@ -275,22 +271,6 @@ impl ToolSettingsPanel {
         if active { self.captured_context = self.captured_context.or(presented); } else { self.captured_context = None; }
     }
 
-    pub(super) fn step_bar_page(&mut self, bar: &CanvasBarView, fit: &layer_ui::SettingsBarFit, delta: isize) -> bool {
-        let paged = fit.paged_group();
-        let (Some(key), len) = (bar.key.as_deref(), paged.len()) else { return false };
-        if len < 2 { return false; }
-        let next = (self.paged_index(bar, fit).unwrap_or(0) as isize + delta).rem_euclid(len as isize) as usize;
-        self.active_pages.insert(hash_key(key), paged[next].clone());
-        self.controls.revision = self.controls.revision.wrapping_add(1);
-        true
-    }
-    fn paged_index(&self, bar: &CanvasBarView, fit: &layer_ui::SettingsBarFit) -> Option<usize> {
-        let paged = fit.paged_group();
-        (paged.len() >= 2).then(|| bar.key.as_deref()
-            .and_then(|k| self.active_pages.get(&hash_key(k)))
-            .and_then(|id| paged.iter().position(|s| s == id)).unwrap_or(0))
-    }
-
     fn bind_published_bar_menu(
         ctx: &mut PanelContentContext<'_>,
         rect: Rect,
@@ -325,17 +305,10 @@ impl ToolSettingsPanel {
             CursorIcon::Grab
         };
         ctx.push_part_cursor(body, cursor, PanelPart::Local { key: SETTINGS_BAR_SURFACE_KEY });
-        let page = self.paged_index(bar, fit);
-        let paged_group = fit.paged_group();
         for (idx, entry) in fit.items.iter().enumerate() {
             let slot_rect = layer_ui_kit::bounds_to_rect(entry.bounds).translate(body.x, body.y);
-            let paged = page.filter(|_| paged_group.iter().any(|s| s == &entry.id));
-            let id = paged.map_or(entry.id.as_str(), |p| paged_group[p].as_str());
-            if let Some(item) = bar.items.iter().find(|i| i.setting_id() == Some(id)) {
-                self.paint_bar_entry(ctx, bar.context, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, paged: !ctx.settings_bar_floating && paged.is_some(), row_idx: idx }, item);
-            }
-            if let Some(p) = paged {
-                paint_bar_page_dots_in(&mut ctx.paint, ctx.theme, slot_rect, p, paged_group.len(), !ctx.settings_bar_floating);
+            if let Some(item) = bar.items.iter().find(|i| i.setting_id() == Some(entry.id.as_str())) {
+                self.paint_bar_entry(ctx, bar.context, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, row_idx: idx }, item);
             }
         }
         let more_r = layer_ui_kit::bounds_to_rect(fit.more).translate(body.x, body.y);
@@ -355,7 +328,7 @@ impl ToolSettingsPanel {
                 if item.separated {
                     paint_canvas_bar_separator(&mut ctx.paint, ctx.theme, slot_rect.x, slot_rect.y, slot_rect.height, 1.0);
                 }
-                self.paint_bar_entry(ctx, bar.context, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, paged: false, row_idx: fit.items.len() + idx }, item);
+                self.paint_bar_entry(ctx, bar.context, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, row_idx: fit.items.len() + idx }, item);
             }
         }
     }
@@ -671,13 +644,13 @@ impl ToolSettingsPanel {
             }
             (_, ToolOption::Numeric(setting)) => {
                 let icon = (face == Some(CanvasBarFace::ScalarGlyph)).then(|| item.icon.unwrap_or_else(|| layer_ui::tool_setting_icon(setting.id)));
-                self.controls.paint_field(ctx, None, row_idx, slot_rect, ToolField::Number(setting, ToolNumberStyle::bar(icon, slot.paged), None), None);
+                self.controls.paint_field(ctx, None, row_idx, slot_rect, ToolField::Number(setting, ToolNumberStyle::Bar { icon }, None), None);
             }
             (_, ToolOption::Range { label, bounds: [lo, hi], .. }) => {
-                self.controls.paint_field(ctx, None, row_idx, canvas_bar_control_rect_in(slot_rect, ctx.theme, slot.paged), ToolField::Range(label, [lo, hi], false), None);
+                self.controls.paint_field(ctx, None, row_idx, canvas_bar_control_rect(slot_rect, ctx.theme), ToolField::Range(label, [lo, hi], false), None);
             }
             (_, ToolOption::Gradient(control)) => {
-                self.gradient.paint_strip(ctx, GradientBarGeometry::inset(canvas_bar_control_rect_in(slot_rect, ctx.theme, slot.paged)), control, !control.disabled);
+                self.gradient.paint_strip(ctx, GradientBarGeometry::inset(canvas_bar_control_rect(slot_rect, ctx.theme)), control, !control.disabled);
             }
             (Some(CanvasBarFace::Caption), _) => {
                 paint_canvas_bar_caption(&mut ctx.paint, ctx.theme, slot_rect, &item.label);
@@ -705,14 +678,14 @@ impl ToolSettingsPanel {
             (Some(CanvasBarFace::ColorTrack(kind)), ToolOption::Property { layer, epoch, trial_serial, control, .. }) => {
                 let PropertyKind::Number { numeric } = &control.kind else { return };
                 let prop = super::properties::PropertyBinding { layer: *layer, epoch: *epoch, trial_serial: *trial_serial, control, enabled: !control.disabled };
-                let bound = prop.number(numeric, &control.label, ToolNumberStyle::color_track(kind, slot.paged), false);
+                let bound = prop.number(numeric, &control.label, ToolNumberStyle::ColorTrack(kind), false);
                 let (id, raw) = (bound.id.clone(), bound.value);
                 self.controls.paint_number(ctx, slot_rect, bound);
                 if prop.enabled && self.sliders.is_dragging() {
                     let (value, _, _, state) = ctx.slider_eval(&id, numeric, raw);
                     if state.is_pressed() {
                         let text = numeric.compact_text(f64::from(value));
-                        let track_r = canvas_bar_color_track_rects_in(slot_rect, ctx.theme, numeric, slot.paged).0;
+                        let track_r = canvas_bar_color_track_rects(slot_rect, ctx.theme, numeric).0;
                         let vp = Rect::from_size(ctx.viewport);
                         ctx.with_overlay(|ctx| {
                             paint_canvas_bar_track_pill(&mut ctx.paint, ctx.theme, bar_rect, track_r, vp, &control.label, &text);
@@ -728,7 +701,7 @@ impl ToolSettingsPanel {
                     PropertyKind::Number { numeric } => {
                         let icon = if face == Some(CanvasBarFace::ScalarGlyph) { item.icon.or(Some("settings")) } else { None };
                         let label = if item.label.is_empty() { control.label.as_str() } else { item.label.as_ref() };
-                        self.controls.paint_number(ctx, slot_rect, prop.number(numeric, label, ToolNumberStyle::bar(icon, slot.paged), false));
+                        self.controls.paint_number(ctx, slot_rect, prop.number(numeric, label, ToolNumberStyle::Bar { icon }, false));
                     }
                     PropertyKind::Toggle => {
                         let (on, action) = prop.toggle();
@@ -2497,36 +2470,36 @@ mod tests {
                 }).flatten()
             })
         };
-        let (first_id, first_rect) = find_bar_slider(&host).expect("paged slider on narrow bar");
-        let (_, width_before) = a11y_bounds(&mut host, "settings-bar").expect("narrow bar");
+        let (first_id, first_rect) = find_bar_slider(&host).expect("slider on narrow bar");
         let cx = first_rect.x + first_rect.width * 0.5;
         let cy = first_rect.y + first_rect.height * 0.5;
         let mut swipe_actions = Vec::new();
         swipe_actions.extend(host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, [cx, cy], narrow_vp, 600)).into_ui_actions());
         swipe_actions.extend(host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Move, [cx, cy - 30.0], narrow_vp, 616)).into_ui_actions());
         swipe_actions.extend(host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, [cx, cy - 34.0], narrow_vp, 632)).into_ui_actions());
-        assert!(swipe_actions.is_empty(), "vertical swipe pages without editing value: {swipe_actions:?}");
+        assert!(
+            swipe_actions.iter().any(|a| matches!(a, UiAction::CanvasBarEdit { action, .. } if matches!(**action, UiAction::ToolSettingContact { ref id, .. } if id == first_id))),
+            "vertical swipe edits the slider instead of paging: {swipe_actions:?}",
+        );
         rev += 1;
         let _ = host.build_scene(narrow_vp, 1.0, Some(true), rev);
-        let (second_id, second_rect) = find_bar_slider(&host).expect("second paged slider");
-        assert_ne!(first_id, second_id, "vertical swipe advances paged slider");
-        let (_, width_after) = a11y_bounds(&mut host, "settings-bar").expect("narrow bar after page");
-        assert!((width_before.width - width_after.width).abs() < 0.5, "bar width stays constant across pages");
+        let (after_v_id, after_v_rect) = find_bar_slider(&host).expect("slider after vertical swipe");
+        assert_eq!(after_v_id, first_id, "vertical swipe keeps the same slider mounted");
 
         let mut hdrag_actions = Vec::new();
-        let hcy = second_rect.y + second_rect.height * 0.5;
-        hdrag_actions.extend(host.dispatch_pointer(PointerEvent::touch(2, PointerPhase::Down, [second_rect.x + 10.0, hcy], narrow_vp, 700)).into_ui_actions());
-        hdrag_actions.extend(host.dispatch_pointer(PointerEvent::touch(2, PointerPhase::Move, [second_rect.x + 48.0, hcy], narrow_vp, 716)).into_ui_actions());
-        hdrag_actions.extend(host.dispatch_pointer(PointerEvent::touch(2, PointerPhase::Up, [second_rect.x + 48.0, hcy], narrow_vp, 732)).into_ui_actions());
-        assert!(hdrag_actions.iter().any(|a| matches!(a, UiAction::CanvasBarEdit { action, .. } if matches!(**action, UiAction::ToolSettingContact { ref id, .. } if id == second_id))), "horizontal drag edits active paged slider: {hdrag_actions:?}");
-        let (after_drag_id, _) = find_bar_slider(&host).expect("slider stays on active page after horizontal drag");
-        assert_eq!(after_drag_id, second_id);
+        let hcy = after_v_rect.y + after_v_rect.height * 0.5;
+        hdrag_actions.extend(host.dispatch_pointer(PointerEvent::touch(2, PointerPhase::Down, [after_v_rect.x + 10.0, hcy], narrow_vp, 700)).into_ui_actions());
+        hdrag_actions.extend(host.dispatch_pointer(PointerEvent::touch(2, PointerPhase::Move, [after_v_rect.x + 48.0, hcy], narrow_vp, 716)).into_ui_actions());
+        hdrag_actions.extend(host.dispatch_pointer(PointerEvent::touch(2, PointerPhase::Up, [after_v_rect.x + 48.0, hcy], narrow_vp, 732)).into_ui_actions());
+        assert!(hdrag_actions.iter().any(|a| matches!(a, UiAction::CanvasBarEdit { action, .. } if matches!(**action, UiAction::ToolSettingContact { ref id, .. } if id == first_id))), "horizontal drag edits slider: {hdrag_actions:?}");
+        let (after_drag_id, _) = find_bar_slider(&host).expect("slider stays mounted after horizontal drag");
+        assert_eq!(after_drag_id, first_id);
 
         let resized_vp = [410.0, 844.0];
         s.set_viewport(resized_vp, [410, 844]).unwrap();
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, resized_vp, []);
-        let (after_resize_id, _) = find_bar_slider(&host).expect("paged slider survives viewport resize");
-        assert_eq!(after_resize_id, second_id);
+        let (after_resize_id, _) = find_bar_slider(&host).expect("slider survives viewport resize");
+        assert_eq!(after_resize_id, first_id);
     }
 
     #[test]
@@ -3257,25 +3230,24 @@ mod tests {
             },
         ]);
         let fit = snap.settings_bar_fit.as_ref().as_ref().expect("phone tonal fit");
-        assert!(fit.paged_sliders.len() >= 2, "phone pages tonal range and softness: {fit:?}");
+        assert!(fit.more.width > 0.0, "phone tonal bar keeps More");
         assert!(fit.items.iter().any(|i| i.id == "tonal-tones" && i.compact), "narrow phone collapses tone strip to compact dropdown");
         let range_rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
             host.latest_layout().parts.with_panel(*hit, |_, part| {
                 matches!(part, PanelPart::NumericRange { .. }).then_some(*r)
             }).flatten()
-        }).expect("tonal range mounted on first page");
-        let cx = range_rect.x + range_rect.width * 0.5;
+        }).expect("tonal range mounted on bar");
+        let target_x = range_rect.x + range_rect.width * 0.25;
         let cy = range_rect.y + range_rect.height * 0.5;
-        let _ = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, [cx, cy], phone_vp, 200));
-        let _ = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Move, [cx, cy - 30.0], phone_vp, 216));
-        let _ = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, [cx, cy - 36.0], phone_vp, 232));
-        rev += 1;
-        let _ = host.build_scene(phone_vp, 1.0, Some(true), rev);
+        let down = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, [target_x, cy], phone_vp, 200));
+        let mv = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Move, [target_x, cy - 30.0], phone_vp, 216));
+        let up = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, [target_x, cy - 36.0], phone_vp, 232));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, phone_vp, down.into_ui_actions().chain(mv.into_ui_actions()).chain(up.into_ui_actions()));
         assert!(host.latest_layout().hits.iter().any(|(_, hit)| {
             host.latest_layout().parts.with_panel(*hit, |_, part| {
-                matches!(part, PanelPart::Slider { id: SliderId::ToolSetting("tonal_softness"), .. })
+                matches!(part, PanelPart::NumericRange { .. })
             }).unwrap_or(false)
-        }), "vertical swipe on tonal range pages to tonal_softness");
+        }), "vertical swipe keeps tonal range mounted instead of paging");
     }
 
     #[test]
@@ -3684,26 +3656,33 @@ mod tests {
             UiAction::Effect { action: EffectAction::TryFilter { effect: "selective_color".into() } },
         ]);
         let pfit = psnap.settings_bar_fit.as_ref().as_ref().expect("phone selective color fit");
-        assert_eq!(pfit.paged_upper.len(), 4, "phone pages all 4 paired tracks");
+        let shown_tracks: Vec<&str> = pfit.items.iter()
+            .filter(|i| i.id.starts_with("reds_"))
+            .map(|i| i.id.as_str())
+            .collect();
+        assert!(shown_tracks.contains(&"reds_cyan") && shown_tracks.len() < 4, "phone leaves selective color tracks that do not fit out of bar: {shown_tracks:?}");
+        assert!(pfit.more.width > 0.0, "phone selective color bar keeps More");
         assert!(pfit.items.iter().any(|i| i.id == "filter-page" && i.compact), "phone collapses 9 color dots");
         let first_track = phost.latest_layout().hits.iter().find_map(|(r, hit)| {
             phost.latest_layout().parts.with_panel(*hit, |_, part| match part {
                 PanelPart::Slider { id: SliderId::LayerProperty { key, .. }, .. } if key == "reds_cyan" => Some(*r),
                 _ => None,
             }).flatten()
-        }).expect("first paged upper track");
-        let cx = first_track.x + first_track.width * 0.5;
+        }).expect("first upper track");
+        let target_x = first_track.x + first_track.width * 0.85;
         let cy = first_track.y + first_track.height * 0.5;
-        let _ = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, [cx, cy], phone_vp, 500));
-        let _ = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Move, [cx, cy - 28.0], phone_vp, 516));
-        let _ = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, [cx, cy - 28.0], phone_vp, 532));
-        prev += 1;
-        let _ = phost.build_scene(phone_vp, 1.0, Some(false), prev);
-        assert!(phost.latest_layout().hits.iter().any(|(_, hit)| {
-            phost.latest_layout().parts.with_panel(*hit, |_, part| {
-                matches!(part, PanelPart::Slider { id: SliderId::LayerProperty { key, .. }, .. } if key == "reds_magenta")
-            }).unwrap_or(false)
-        }), "vertical swipe advances paged upper track from cyan to magenta");
+        let down = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, [target_x, cy], phone_vp, 500));
+        let mv = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Move, [target_x, cy - 28.0], phone_vp, 516));
+        let up = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, [target_x, cy - 28.0], phone_vp, 532));
+        sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, down.into_ui_actions().chain(mv.into_ui_actions()).chain(up.into_ui_actions()));
+        let cyan_val = psnap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().items.iter().find_map(|i| match &i.option {
+            ToolOption::Property { control, .. } if control.key == "reds_cyan" => match control.value {
+                layer_core::EffectValue::Number(v) => Some(v),
+                _ => None,
+            },
+            _ => None,
+        }).expect("reds_cyan value");
+        assert!(cyan_val > 0.3, "vertical swipe on selective color track moves reds_cyan from x position, got {cyan_val}");
     }
 
     #[test]
@@ -3932,7 +3911,7 @@ mod tests {
         let vu = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [nx, ny - 24.0], vp, 1_540_000_000));
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, vd.into_ui_actions().chain(vm.into_ui_actions()).chain(vu.into_ui_actions()));
         let after_vdrag = s.state().tool_settings.iter().find(|f| f.id == "tolerance").unwrap().value;
-        assert!(after_vdrag > after_type && after_vdrag < 0.65, "vertical drag over number fine-adjusts from {after_type}, got {after_vdrag}");
+        assert!(after_vdrag > 0.7, "vertical drag over number sets track x value instead of fine-adjusting from {after_type}, got {after_vdrag}");
 
         let (tol_track, _) = find_bar(&host, &tol_id);
         let elsewhere = Rect::new(tol_track.x + 12.0, tol_track.y, 16.0, tol_track.height);
@@ -4793,7 +4772,7 @@ mod tests {
     }
 
     #[test]
-    fn paged_floating_bar_vertical_swipe_steps_page_without_moving_bar_and_tablet_position_targets_are_touch_sized() {
+    fn narrow_floating_bar_vertical_swipes_move_slider_without_moving_bar_and_tablet_position_targets_are_touch_sized() {
         use layer_ui::SettingsBarPosition as P;
         let tablet_vp = [1024.0, 768.0];
         let mut ts = UiSession::blank_localized(
@@ -4853,31 +4832,98 @@ mod tests {
         ]);
         assert!(host.latest_layout().resolved.as_ref().is_some_and(|r| r.phone.is_none()), "narrow floating test must stay non-phone");
         let fit = snap.settings_bar_fit.as_ref().as_ref().expect("narrow floating fit").clone();
-        let paged = fit.paged_group();
-        assert!(paged.len() >= 2, "narrow floating hue_saturation bar must page sliders, got {paged:?}");
+        assert!(fit.items.iter().any(|i| i.id == "hue"), "hue stays on narrow bar: {:?}", fit.items);
+        assert!(!fit.items.iter().any(|i| i.id == "lightness"), "lightness that does not fit is left out: {:?}", fit.items);
+        assert!(fit.more.width > 0.0, "More button stays present when sliders are left out");
+        let (_, more_r) = a11y_bounds(&mut host, "settings-bar-more").expect("narrow floating more");
         let (_, bar_r) = a11y_bounds(&mut host, "settings-bar").expect("narrow floating bar");
-        let slot = fit.items.iter().find(|i| paged.iter().any(|p| p == &i.id)).expect("paged slider slot");
-        let start = [bar_r.x + slot.bounds.x + slot.bounds.width * 0.5, bar_r.y + slot.bounds.y + slot.bounds.height * 0.5];
-        let active_slider = |host: &WorkspaceHost| {
-            host.latest_layout().hits.iter().find_map(|(_, hit)| {
+        let mounted_sliders = |host: &WorkspaceHost| -> Vec<String> {
+            host.latest_layout().hits.iter().filter_map(|(_, hit)| {
                 host.latest_layout().parts.with_panel(*hit, |_, part| match part {
                     PanelPart::Slider { id: SliderId::LayerProperty { key, .. }, .. } => Some(key.clone()),
                     _ => None,
                 }).flatten()
-            })
+            }).collect()
         };
-        let before_slider = active_slider(&host).expect("mounted paged slider before swipe");
-        let _ = host.dispatch_pointer(PointerEvent::touch(7, PointerPhase::Down, start, narrow_vp, 100_000_000));
-        let _ = host.dispatch_pointer(PointerEvent::touch(7, PointerPhase::Move, [start[0], start[1] - 48.0], narrow_vp, 130_000_000));
-        let _ = host.build_scene(narrow_vp, 1.0, Some(true), 140_000_000);
-        let (_, during_swipe) = a11y_bounds(&mut host, "settings-bar").expect("bar bounds during swipe");
-        assert_eq!(during_swipe, bar_r, "vertical slider swipe must not drag the bar mid-swipe");
-        let up = host.dispatch_pointer(PointerEvent::touch(7, PointerPhase::Up, [start[0], start[1] - 48.0], narrow_vp, 160_000_000));
-        assert!(up.into_ui_actions().next().is_none(), "vertical slider swipe must emit no position edit");
-        let _ = host.build_scene(narrow_vp, 1.0, Some(true), 170_000_000);
-        assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomCenter, "vertical slider swipe must not move bar");
-        let after_slider = active_slider(&host).expect("mounted paged slider after swipe");
-        assert_ne!(before_slider, after_slider, "vertical swipe on paged non-phone bar must step page");
+        let hue_value = |snap: &UiSnapshot| {
+            snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().items.iter().find_map(|i| match &i.option {
+                ToolOption::Property { control, .. } if control.key == "hue" => match control.value {
+                    layer_core::EffectValue::Number(v) => Some(v),
+                    _ => None,
+                },
+                _ => None,
+            }).expect("hue value")
+        };
+        let before_sliders = mounted_sliders(&host);
+        let mut t = 100_000_000u64;
+        for (label, source, frac, expect_sign) in [
+            ("finger", ctk::PointerSource::Touch { id: 7 }, 0.25_f32, -1.0_f32),
+            ("pen", ctk::PointerSource::Pen { tool_id: 9 }, 0.75_f32, 1.0_f32),
+        ] {
+            let hue_r = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                    PanelPart::Slider { id: SliderId::LayerProperty { key, .. }, .. } if key == "hue" => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).expect("hue slider rect");
+            let start = [hue_r.x + hue_r.width * frac, hue_r.y + hue_r.height * 0.5];
+            let end = [start[0], start[1] - 48.0];
+            let down = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, start, narrow_vp, t));
+            let mv = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Move, end, narrow_vp, t + 30_000_000));
+            let _ = host.build_scene(narrow_vp, 1.0, Some(true), t + 40_000_000);
+            let (_, during_swipe) = a11y_bounds(&mut host, "settings-bar").expect("bar bounds during swipe");
+            assert_eq!(during_swipe, bar_r, "{label}: vertical slider swipe must not drag the bar mid-swipe");
+            let up = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, end, narrow_vp, t + 60_000_000));
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, down.into_ui_actions().chain(mv.into_ui_actions()).chain(up.into_ui_actions()));
+            assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomCenter, "{label}: vertical slider swipe must not move bar");
+            assert_eq!(mounted_sliders(&host), before_sliders, "{label}: vertical swipe must never step a page");
+            let val = hue_value(&snap);
+            assert!(val * expect_sign > 50.0, "{label}: vertical swipe at {frac} must move hue from x position, got {val}");
+            t += 200_000_000;
+        }
+        let open_more = click_center(&mut host, more_r, t);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, open_more.into_ui_actions());
+        assert!(a11y_bounds(&mut host, "settings-bar-eye-lightness").is_some(), "left-out lightness slider stays reachable in More");
+
+        let _ = s.discard_filter_trial();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, [
+            UiAction::Invoke { command: CommandId::Fill },
+            UiAction::SetToolSetting { id: "tolerance".into(), value: 0.25 },
+        ]);
+        let (_, fill_bar_r) = a11y_bounds(&mut host, "settings-bar").expect("narrow Fill bar");
+        for (label, source, dx) in [
+            ("finger", ctk::PointerSource::Touch { id: 8 }, 0.0_f32),
+            ("pen", ctk::PointerSource::Pen { tool_id: 10 }, -14.0_f32),
+        ] {
+            t += 200_000_000;
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, [
+                UiAction::SetToolSetting { id: "tolerance".into(), value: 0.25 },
+            ]);
+            let track_r = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                    PanelPart::Slider { id: SliderId::ToolSetting("tolerance"), surface: crate::panels::SliderSurface::Bar, .. } => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).expect("tolerance bar track");
+            let num_r = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                    PanelPart::NumericReadout { id: SliderId::ToolSetting("tolerance"), bar_track: Some(_), .. } => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).expect("tolerance bar number");
+            let start = [num_r.x + num_r.width * 0.5, num_r.y + num_r.height * 0.5];
+            let end = [start[0] + dx, start[1] - 48.0];
+            let want = ((end[0] - track_r.x) / track_r.width).clamp(0.0, 1.0);
+            let down = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, start, narrow_vp, t));
+            let mv = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Move, end, narrow_vp, t + 30_000_000));
+            let _ = host.build_scene(narrow_vp, 1.0, Some(true), t + 40_000_000);
+            let (_, during) = a11y_bounds(&mut host, "settings-bar").expect("Fill bar during swipe");
+            assert_eq!(during, fill_bar_r, "{label}: vertical swipe on bar number must not drag bar");
+            let up = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, end, narrow_vp, t + 60_000_000));
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, down.into_ui_actions().chain(mv.into_ui_actions()).chain(up.into_ui_actions()));
+            let tol = s.state().tool_settings.iter().find(|f| f.id == "tolerance").unwrap().value;
+            assert!((tol - want).abs() < 0.03, "{label}: vertical/diagonal swipe on bar number moves value to track x {want}, got {tol}");
+        }
     }
 
     #[test]

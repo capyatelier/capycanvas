@@ -13,9 +13,8 @@ use super::controls::{
     paint_canvas_bar_button, paint_separator,
 };
 use super::header::{
-    BAR_PAGE_DOT_STEP, CANVAS_BAR_GAP, CANVAS_BAR_HEIGHT_PX, CANVAS_BAR_TEXT_PAD_X,
-    CanvasBarControlSpec, bar_page_dots_width, canvas_bar_control_rect_in,
-    canvas_bar_fitted_footer_controls, paint_bar_page_dots, paint_bar_page_dots_retained,
+    BAR_CLEARANCE, CANVAS_BAR_GAP, CANVAS_BAR_HEIGHT_PX, CANVAS_BAR_TEXT_PAD_X,
+    CanvasBarControlSpec, canvas_bar_control_rect, canvas_bar_fitted_footer_controls,
     paint_canvas_bar_surface, paint_tile_face,
 };
 use super::surface::{dock_panel_shell, header_pill};
@@ -748,12 +747,85 @@ pub const WORKSPACE_NAME_BAR_FADE: ctk::Transition = ctk::Transition::new(
     CAPY_METRICS.motion.standard,
 );
 
+const WORKSPACE_NAME_DOT_SIZE: f32 = 3.0;
+const WORKSPACE_NAME_DOT_GAP: f32 = 2.5;
+const WORKSPACE_NAME_DOT_STEP: f32 = WORKSPACE_NAME_DOT_SIZE + WORKSPACE_NAME_DOT_GAP;
+const WORKSPACE_NAME_DOT_BOTTOM_INSET: f32 = 4.0;
+const WORKSPACE_NAME_TOP_INSET: f32 = 4.0;
+const WORKSPACE_NAME_DOT_TEXT_GAP: f32 = 3.0;
+
+fn workspace_name_dots_width(count: usize) -> f32 {
+    if count < 2 { 0.0 } else { count as f32 * WORKSPACE_NAME_DOT_SIZE + (count - 1) as f32 * WORKSPACE_NAME_DOT_GAP }
+}
+
+fn workspace_name_dots_rect(slot: Rect, count: usize) -> Rect {
+    if count < 2 { return Rect::ZERO; }
+    let width = workspace_name_dots_width(count);
+    let x = slot.x + (slot.width - width) * 0.5;
+    let y = slot.max_y() - WORKSPACE_NAME_DOT_BOTTOM_INSET - WORKSPACE_NAME_DOT_SIZE;
+    Rect::new(x, y, width, WORKSPACE_NAME_DOT_SIZE)
+}
+
+fn workspace_name_control_rect(slot: Rect, theme: &CapyTheme, paged: bool) -> Rect {
+    if !paged {
+        return canvas_bar_control_rect(slot, theme);
+    }
+    let avail_h = (slot.height
+        - WORKSPACE_NAME_TOP_INSET
+        - WORKSPACE_NAME_DOT_TEXT_GAP
+        - WORKSPACE_NAME_DOT_SIZE
+        - WORKSPACE_NAME_DOT_BOTTOM_INSET)
+        .max(0.0);
+    let h = theme.metrics.control_height.min(avail_h);
+    let bar_r = slot.height.min(CANVAS_BAR_HEIGHT_PX) * 0.5;
+    let pad_x = (bar_r - h * 0.5).max(BAR_CLEARANCE).min(slot.width * 0.25);
+    Rect::new(slot.x + pad_x, slot.y + WORKSPACE_NAME_TOP_INSET, (slot.width - pad_x * 2.0).max(0.0), h)
+}
+
+fn paint_workspace_name_dots<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, active: usize, count: usize) {
+    let dots = workspace_name_dots_rect(slot, count);
+    if dots.is_empty() { return; }
+    let mut x = dots.x;
+    for i in 0..count {
+        ctx.declare(Rect::new(x, dots.y, WORKSPACE_NAME_DOT_SIZE, WORKSPACE_NAME_DOT_SIZE))
+            .circle()
+            .fill(theme.palette.text.with_alpha(if i == active { 0.85 } else { 0.30 }))
+            .finish();
+        x += WORKSPACE_NAME_DOT_STEP;
+    }
+}
+
+fn paint_workspace_name_dots_retained<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    slot: Rect,
+    count: usize,
+    active_transform: TransformId,
+) {
+    let dots = workspace_name_dots_rect(slot, count);
+    if dots.is_empty() { return; }
+    let mut x = dots.x;
+    for _ in 0..count {
+        ctx.declare(Rect::new(x, dots.y, WORKSPACE_NAME_DOT_SIZE, WORKSPACE_NAME_DOT_SIZE))
+            .circle()
+            .fill(theme.palette.text.with_alpha(0.30))
+            .finish();
+        x += WORKSPACE_NAME_DOT_STEP;
+    }
+    ctx.with_transform(active_transform, |ctx| {
+        ctx.declare(Rect::new(dots.x, dots.y, WORKSPACE_NAME_DOT_SIZE, WORKSPACE_NAME_DOT_SIZE))
+            .circle()
+            .fill(theme.palette.text.with_alpha(0.85))
+            .finish();
+    });
+}
+
 pub fn workspace_name_label_step(bar: Rect, vertical: bool) -> f32 {
     if vertical { bar.height } else { bar.width }
 }
 
 pub const fn workspace_name_dot_step() -> f32 {
-    BAR_PAGE_DOT_STEP
+    WORKSPACE_NAME_DOT_STEP
 }
 
 pub fn workspace_name_label_offset(bar: Rect, cursor: f32, vertical: bool) -> f32 {
@@ -767,7 +839,7 @@ pub fn workspace_name_dot_offset(count: usize, cursor: f32) -> f32 {
 fn workspace_name_text_base(bar: Rect, theme: &CapyTheme, paged: bool) -> (Radii, Rect, Rect) {
     let m = &theme.metrics;
     let radii = Radii::uniform(bar.height.min(CANVAS_BAR_HEIGHT_PX) * 0.5);
-    let control = canvas_bar_control_rect_in(bar, theme, paged);
+    let control = workspace_name_control_rect(bar, theme, paged);
     let lh = m.typography.label.line_height.min(control.height);
     let base_text = Rect::new(
         control.x,
@@ -1052,7 +1124,7 @@ impl WorkspaceNameBarState {
             });
             self.measure_key = key;
         }
-        let dots_w = bar_page_dots_width(names.len());
+        let dots_w = workspace_name_dots_width(names.len());
         let width = (self.max_name_width.max(dots_w) + CANVAS_BAR_TEXT_PAD_X * 2.0)
             .max(WORKSPACE_NAME_BAR_MIN_WIDTH);
         let height = WORKSPACE_NAME_BAR_HEIGHT.min(area.height.max(0.0));
@@ -1104,7 +1176,7 @@ impl WorkspaceNameBarState {
                         .max_lines(Some(1))
                         .finish();
                 }
-                paint_bar_page_dots(ctx, theme, bar, dot_active, count);
+                paint_workspace_name_dots(ctx, theme, bar, dot_active, count);
             });
         });
         bar
@@ -1144,7 +1216,7 @@ impl WorkspaceNameBarState {
                     }
                 });
             });
-            paint_bar_page_dots_retained(ctx, theme, bar, count, dot_transform);
+            paint_workspace_name_dots_retained(ctx, theme, bar, count, dot_transform);
         });
         bar
     }
@@ -1797,8 +1869,8 @@ mod tests {
             state.paint_in_rect(ctx, &theme, shared_bar, &names, 0, 0.0, false, 1.0)
         });
         assert_eq!(painted_rect, shared_bar);
-        let expected_control = super::super::header::canvas_bar_paged_control_rect(shared_bar, &theme);
-        let expected_dots = super::super::header::canvas_bar_page_dots_rect(shared_bar, names.len());
+        let expected_control = workspace_name_control_rect(shared_bar, &theme, true);
+        let expected_dots = workspace_name_dots_rect(shared_bar, names.len());
         let text_run = shared_cmds.iter().find_map(|c| match c { DrawCmd::TextRun(r) => Some(r), _ => None }).expect("name text run");
         assert!(text_run.rect.y >= expected_control.y - 0.5 && text_run.rect.max_y() <= expected_control.max_y() + 0.5);
         let dot_ys: Vec<f32> = shared_cmds.iter().filter_map(|c| match c {

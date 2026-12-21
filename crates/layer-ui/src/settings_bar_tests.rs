@@ -665,9 +665,14 @@ fn settings_bar_publishes_hidden_entries_menus_custom_actions_and_reserves_wides
     assert_eq!(slider_count, 3, "at most three ordinary sliders fit on the bar; surplus stays in ⋮");
     assert!(!wide.items.iter().any(|e| e.id == "grain_depth"));
 
-    let phone = fit_settings_bar_in(&bar, &measure, 360., true);
-    assert!(phone.paged_sliders.len() >= 2);
-    assert_eq!(phone.items.iter().filter(|e| phone.paged_sliders.contains(&e.id)).count(), 1);
+    let shrunk = fit_settings_bar_in(&bar, &measure, 360., true);
+    let shrunk_sliders = shrunk.items.iter().filter(|e| matches!(e.id.as_str(), "opacity" | "tolerance" | "edge_offset" | "grain_depth")).count();
+    assert_eq!(shrunk_sliders, 3, "shrinking fits all three sliders on 360 px without paging: {:?}", shrunk.items);
+
+    let narrow = fit_settings_bar_in(&bar, &measure, 260., true);
+    let narrow_sliders = narrow.items.iter().filter(|e| matches!(e.id.as_str(), "opacity" | "tolerance" | "edge_offset" | "grain_depth")).count();
+    assert!((1..3).contains(&narrow_sliders), "narrow bar leaves sliders that do not fit out: {:?}", narrow.items);
+    assert!(narrow.more.width > 0., "More stays present when sliders are left out");
 
     s.dispatch(UiAction::Customize {
         action: CustomizationAction::ResetBarSettings { key: "fill".into() },

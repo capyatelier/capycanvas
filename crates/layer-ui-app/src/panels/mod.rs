@@ -948,12 +948,6 @@ impl PanelRegistry {
             p.sync_capture(presented);
         }
     }
-    pub(crate) fn step_settings_bar_page(&mut self, mount: MountId, bar: &layer_ui::CanvasBarView, fit: &layer_ui::SettingsBarFit, delta: isize) -> bool {
-        match self.instances.get_mut(&mount).map(|i| &mut i.body) {
-            Some(PanelBody::ToolSettings(p)) => p.step_bar_page(bar, fit, delta),
-            _ => false,
-        }
-    }
     pub(crate) fn is_primary(&self, mount: MountId) -> bool {
         self.instances.get(&mount).is_none_or(|i| i.is_primary)
     }

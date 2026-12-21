@@ -224,16 +224,6 @@ pub struct SettingsBarFit {
     pub items: Vec<FittedBarRect>,
     pub more: Bounds,
     pub completion: Vec<FittedBarRect>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paged_sliders: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paged_upper: Vec<String>,
-}
-
-impl SettingsBarFit {
-    pub fn paged_group(&self) -> &[String] {
-        if self.paged_upper.len() >= 2 { &self.paged_upper } else { &self.paged_sliders }
-    }
 }
 
 const MAX_ORDINARY_SLIDERS: usize = 3;
@@ -250,10 +240,6 @@ pub(crate) const fn max_two_row_settings_bar_height(phone: bool) -> f32 {
 
 fn is_ordinary_slider(face: CanvasBarFace) -> bool {
     matches!(face, CanvasBarFace::ScalarGlyph | CanvasBarFace::ScalarName)
-}
-
-fn is_pageable_bottom_slider(face: CanvasBarFace) -> bool {
-    matches!(face, CanvasBarFace::ScalarGlyph | CanvasBarFace::ScalarName | CanvasBarFace::ColorTrack(_))
 }
 
 pub fn fit_settings_bar_in(
@@ -330,28 +316,9 @@ pub fn fit_settings_bar_in(
         }
         total_w_for(slots, compact) <= inner_limit + 0.5
     };
-    let mut paged_sliders = Vec::new();
-    let page = |slots: &mut Vec<Slot<'_>>, paged: &mut Vec<String>| {
-        if !paged.is_empty() { return false; }
-        let ids: Vec<String> = slots.iter().filter(|s| is_pageable_bottom_slider(s.face)).map(|s| s.id.to_owned()).collect();
-        if ids.len() < 2 { return false; }
-        let chosen_id = ids[0].as_str();
-        let (max_nat, max_min) = slots.iter().filter(|s| is_pageable_bottom_slider(s.face))
-            .fold((0.0_f32, 0.0_f32), |(n, m), s| (n.max(s.natural), m.max(s.min)));
-        slots.retain(|s| !is_pageable_bottom_slider(s.face) || s.id == chosen_id);
-        if let Some(slot) = slots.iter_mut().find(|s| s.id == chosen_id) {
-            slot.natural = max_nat;
-            slot.min = max_min;
-            slot.width = max_nat;
-        }
-        *paged = ids;
-        true
-    };
-
-    if phone { page(&mut slots, &mut paged_sliders); }
     if !shrink(&mut slots, scope_compact) {
         let collapsed = slots.iter_mut().fold(false, |any, s| if s.compact_w.is_some() && !s.compact { s.compact = true; true } else { any });
-        if (!collapsed || !shrink(&mut slots, scope_compact)) && (!page(&mut slots, &mut paged_sliders) || !shrink(&mut slots, scope_compact)) {
+        if !collapsed || !shrink(&mut slots, scope_compact) {
             if scope_natural.is_some_and(|w| w > bottom_height) {
                 scope_compact = true;
             }
@@ -377,9 +344,7 @@ pub fn fit_settings_bar_in(
                             break;
                         }
                     }
-                    if is_pageable_bottom_slider(slots.pop().unwrap().face) {
-                        paged_sliders.clear();
-                    }
+                    slots.pop();
                 }
             }
         }
@@ -387,17 +352,6 @@ pub fn fit_settings_bar_in(
 
     let bottom_w = total_w_for(&slots, scope_compact);
     let mut items = Vec::with_capacity(upper_slots.len() + slots.len() + usize::from(scope_natural.is_some()));
-    let mut paged_upper = Vec::new();
-    let mut page_upper = |upper: &[UpperSlot<'_>]| {
-        let w = bottom_w.max(upper.iter().map(|u| u.natural).fold(0.0_f32, f32::max)).min(inner_limit).max(0.);
-        paged_upper = upper.iter().map(|u| u.id.to_owned()).collect();
-        items.push(FittedBarRect {
-            id: upper[0].id.into(),
-            bounds: Bounds { x: outer_padding, y: outer_padding, width: w, height: bottom_height },
-            compact: false,
-        });
-        (w, bottom_height)
-    };
     let (upper_w, upper_height) = if !has_upper {
         (0.0_f32, 0.0_f32)
     } else if upper_slots.len() == 1 && matches!(upper_slots[0].face, CanvasBarFace::LevelsPlot | CanvasBarFace::CurvePlot) {
@@ -412,39 +366,39 @@ pub fn fit_settings_bar_in(
         let w = bottom_w.max(u.natural).min(inner_limit).max(0.);
         items.push(FittedBarRect { id: u.id.into(), bounds: Bounds { x: outer_padding, y: outer_padding, width: w, height: h }, compact: false });
         (w, h)
-    } else if upper_slots.len() == 4 && upper_slots.iter().all(|u| matches!(u.face, CanvasBarFace::ColorTrack(_))) {
-        let pair_hgap = 12.0_f32;
-        if !phone && 2.0 * 136.0 + pair_hgap <= inner_limit {
-            let (sub_h, pair_vgap) = (26.0_f32, 4.0_f32);
-            let nat_pair = upper_slots.chunks(2).map(|c| c[0].natural + c[1].natural + pair_hgap).fold(0.0_f32, f32::max);
-            let w = bottom_w.max(nat_pair).min(inner_limit).max(0.);
-            let col_w = ((w - pair_hgap) * 0.5).max(0.).floor();
-            for (i, u) in upper_slots.iter().enumerate() {
-                let x = outer_padding + if i % 2 == 0 { 0. } else { w - col_w };
-                let y = outer_padding + (i / 2) as f32 * (sub_h + pair_vgap);
-                items.push(FittedBarRect { id: u.id.into(), bounds: Bounds { x, y, width: col_w, height: sub_h }, compact: false });
-            }
-            (w, sub_h * 2.0 + pair_vgap)
-        } else {
-            page_upper(&upper_slots)
+    } else if !phone
+        && upper_slots.len() == 4
+        && upper_slots.iter().all(|u| matches!(u.face, CanvasBarFace::ColorTrack(_)))
+        && 2.0 * 136.0 + 12.0 <= inner_limit
+    {
+        let (pair_hgap, sub_h, pair_vgap) = (12.0_f32, 26.0_f32, 4.0_f32);
+        let nat_pair = upper_slots.chunks(2).map(|c| c[0].natural + c[1].natural + pair_hgap).fold(0.0_f32, f32::max);
+        let w = bottom_w.max(nat_pair).min(inner_limit).max(0.);
+        let col_w = ((w - pair_hgap) * 0.5).max(0.).floor();
+        for (i, u) in upper_slots.iter().enumerate() {
+            let x = outer_padding + if i % 2 == 0 { 0. } else { w - col_w };
+            let y = outer_padding + (i / 2) as f32 * (sub_h + pair_vgap);
+            items.push(FittedBarRect { id: u.id.into(), bounds: Bounds { x, y, width: col_w, height: sub_h }, compact: false });
         }
+        (w, sub_h * 2.0 + pair_vgap)
     } else {
-        let n = upper_slots.len();
         let all_tracks = upper_slots.iter().all(|u| matches!(u.face, CanvasBarFace::ColorTrack(_)));
-        let can_fit_row = n == 1 || (!phone && (n as f32) * 108.0 + (n.saturating_sub(1) as f32) * gap <= inner_limit);
-        if all_tracks && !can_fit_row {
-            page_upper(&upper_slots)
-        } else {
-            let nat_sum = upper_slots.iter().map(|u| u.natural).sum::<f32>() + gap * (n.saturating_sub(1) as f32);
-            let w = bottom_w.max(nat_sum).min(inner_limit).max(0.);
-            let cell_w = ((w - gap * (n.saturating_sub(1) as f32)) / n as f32).max(0.).floor();
-            for (i, u) in upper_slots.iter().enumerate() {
-                let x = outer_padding + i as f32 * (cell_w + gap);
-                let width = if i + 1 == n { (outer_padding + w - x).max(0.) } else { cell_w };
-                items.push(FittedBarRect { id: u.id.into(), bounds: Bounds { x, y: outer_padding, width, height: bottom_height }, compact: false });
+        let mut n = upper_slots.len();
+        if all_tracks {
+            while n > 1 && n as f32 * 108.0 + (n - 1) as f32 * gap > inner_limit {
+                n -= 1;
             }
-            (w, bottom_height)
         }
+        let shown = &upper_slots[..n];
+        let nat_sum = shown.iter().map(|u| u.natural).sum::<f32>() + gap * (n.saturating_sub(1) as f32);
+        let w = bottom_w.max(nat_sum).min(inner_limit).max(0.);
+        let cell_w = ((w - gap * (n.saturating_sub(1) as f32)) / n as f32).max(0.).floor();
+        for (i, u) in shown.iter().enumerate() {
+            let x = outer_padding + i as f32 * (cell_w + gap);
+            let width = if i + 1 == n { (outer_padding + w - x).max(0.) } else { cell_w };
+            items.push(FittedBarRect { id: u.id.into(), bounds: Bounds { x, y: outer_padding, width, height: bottom_height }, compact: false });
+        }
+        (w, bottom_height)
     };
 
     let bottom_y = outer_padding + if has_upper { upper_height + row_gap } else { 0. };
@@ -481,7 +435,7 @@ pub fn fit_settings_bar_in(
 
     SettingsBarFit {
         size: [((right_cursor - outer_padding).max(inner_w) + 2. * outer_padding).ceil(), (bottom_y + bottom_height + outer_padding).ceil()],
-        items, more, completion, paged_sliders, paged_upper,
+        items, more, completion,
     }
 }
 

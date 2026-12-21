@@ -1283,14 +1283,17 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
         completion: vec![36.; sc_bar.completion.len()], more: 36., height: 36., gap: 2., padding: 0.,
     };
     let wide = fit_settings_bar_in(&sc_bar, &sc_measure, 900., false);
-    assert!(wide.paged_upper.is_empty(), "wide desktop lays out 2x2 selective color tracks");
-    assert_eq!(wide.items.iter().filter(|r| r.id.ends_with("_cyan") || r.id.ends_with("_magenta") || r.id.ends_with("_yellow") || r.id.ends_with("_black")).count(), 4);
+    let track_count = |fit: &SettingsBarFit| fit.items.iter().filter(|r| r.id.ends_with("_cyan") || r.id.ends_with("_magenta") || r.id.ends_with("_yellow") || r.id.ends_with("_black")).count();
+    assert_eq!(track_count(&wide), 4, "wide desktop lays out 2x2 selective color tracks");
     let narrow = fit_settings_bar_in(&sc_bar, &sc_measure, 300., true);
-    assert_eq!(narrow.paged_upper.len(), 4, "phone pages all 4 paired tracks");
+    assert_eq!(track_count(&narrow), 2, "phone leaves non-fitting selective color tracks out: {:?}", narrow.items);
+    assert!(narrow.more.width > 0., "phone selective color bar keeps More");
     assert!(narrow.items.iter().any(|r| r.id == "filter-page" && r.compact), "phone collapses 9 color dots to 1 menu");
     let last_narrow = narrow.completion.last().unwrap();
     assert!(last_narrow.bounds.x + last_narrow.bounds.width <= 300.5);
     let tight = fit_settings_bar_in(&sc_bar, &sc_measure, 220., true);
+    assert_eq!(track_count(&tight), 1, "tight width keeps one track and leaves the rest out");
+    assert!(tight.more.width > 0., "tight selective color bar keeps More");
     assert!(tight.items.iter().any(|r| r.id == "filter-scope" && r.compact), "tight width collapses scope to 1 menu");
     let last_tight = tight.completion.last().unwrap();
     assert!(last_tight.bounds.x + last_tight.bounds.width <= 220.5);

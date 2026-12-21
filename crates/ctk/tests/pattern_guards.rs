@@ -643,7 +643,7 @@ fn g21_drag_visuals_use_ctk_direct_manipulation_and_never_gate_on_owner_acks() {
 }
 
 const RAW_DRAG_ALLOW: [(&str, usize, &str); 1] = [
-    ("layer-ui-kit/src/drag_roles.rs", 26, "kit-defined named drag roles for Capy controls"),
+    ("layer-ui-kit/src/drag_roles.rs", 25, "kit-defined named drag roles for Capy controls"),
 ];
 
 const DIRECT_SURFACE_ALLOW: [(&str, usize, &str); 4] = [
@@ -676,7 +676,7 @@ fn g22_drag_claims_use_named_roles() {
     }
     assert_eq!(direct_surface_claim("Some(G::direct_surface())"), 1);
     for allowed in [
-        "R::slider(ev.source, *vertical, paged)?",
+        "R::slider(ev.source, *vertical)?",
         "R::readout(ev.source, bar_track.is_some())?",
         "R::plot_x(ev.source)?",
         "R::sheet_grip()",

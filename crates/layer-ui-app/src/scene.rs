@@ -107,7 +107,6 @@ impl Component for CapyComponent {
             .or_else(|| crate::overlays::dialog_swipe_claim(ctx, leaf, rect, ev))
             .or_else(|| crate::phone::phone_pager_claim(ctx, leaf, rect, ev))
             .or_else(|| crate::phone::phone_menu_swipe_claim(ctx, leaf, rect, ev))
-            .or_else(|| settings_bar_page_claim(ctx, leaf, rect, ev))
     }
     fn holds_for_context(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         let layout = ctx.layout();
@@ -270,21 +269,22 @@ impl Component for CapyComponent {
             };
         }
         layout.parts.with_panel(*hit, |panel, part| {
+            let in_settings_bar = ctx.state().panels.slot_for(hit.mount) == Some(PanelSlot::SettingsBar);
             let single = match part {
                 P::NumericLabel { .. } => G::TAP,
                 P::ScrollArea { .. } => G::NONE,
                 P::Slider { vertical, surface: crate::panels::SliderSurface::Track | crate::panels::SliderSurface::Bar, .. }
                 | P::NumericRange { vertical, .. } => {
-                    let paged = paged_bar_surface(ctx, hit.mount, ev.pos).is_some();
-                    R::slider(ev.source, *vertical, paged)?
+                    if in_settings_bar { R::bar_slider(ev.source)? } else { R::slider(ev.source, *vertical)? }
                 }
                 P::Slider { vertical, surface: crate::panels::SliderSurface::Scrub, .. } => {
-                    let paged = paged_bar_surface(ctx, hit.mount, ev.pos).is_some();
-                    R::scrub_slider(ev.source, *vertical, paged)?
+                    R::scrub_slider(ev.source, *vertical)?
                 }
                 P::NumericReadout { bar_track, .. } => {
                     if ctx.state().panels.is_editing_part(hit.mount, part, ctx.focused()) {
                         R::text_selection(ev.source)?
+                    } else if in_settings_bar && bar_track.is_some() {
+                        R::bar_slider(ev.source)?
                     } else {
                         R::readout(ev.source, bar_track.is_some())?
                     }
@@ -1837,58 +1837,6 @@ pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
     vec![ComponentKey::TransitionBackdrop, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Popups, ComponentKey::Launch, ComponentKey::WindowOutline]
 }
 
-fn paged_bar_surface(
-    ctx: &CapyEventCtx<'_>,
-    mount: ctk::MountId,
-    pos: [f32; 2],
-) -> Option<LocalHit> {
-    let (state, layout) = (ctx.state(), ctx.layout());
-    if state.panels.slot_for(mount) != Some(PanelSlot::SettingsBar) {
-        return None;
-    }
-    let surface = layout.parts.panel_hit(
-        mount,
-        &crate::panels::PanelPartKey::Local(crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY),
-    )?;
-    let bar_rect = ctx.rect_of(surface)?;
-    let bar = layout.snapshot.as_deref().and_then(|s| s.bar_view(layer_ui::CanvasBarSlot::Settings))?;
-    let fit = layout
-        .snapshot
-        .as_deref()
-        .and_then(|s| s.settings_bar_fit.as_ref().as_ref())
-        .or_else(|| state.reports.settings_bar_pending.as_ref().filter(|(k, _)| k.0 == bar.context).map(|(_, (_, fit))| fit))?;
-    let paged = fit.paged_group();
-    if paged.len() < 2 {
-        return None;
-    }
-    let in_paged_slot = fit.items.iter().any(|slot| {
-        paged.iter().any(|s| s == &slot.id)
-            && layer_ui_kit::bounds_to_rect(slot.bounds)
-                .translate(bar_rect.x, bar_rect.y)
-                .contains(pos)
-    });
-    in_paged_slot.then_some(surface)
-}
-
-fn settings_bar_page_claim(
-    ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &ctk::PointerEvent,
-) -> Option<ctk::DirectionalClaim<CapyComponent>> {
-    if leaf.owner != ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) { return None; }
-    let surface = paged_bar_surface(ctx, leaf.target.mount, ev.pos)?;
-    let (origin_y, owner, mount) = (ev.pos[1], leaf.owner, leaf.target.mount);
-    Some(ctk::DirectionalClaim { track: Box::new(move |ctx, ev, axis| {
-        if axis != ctk::GestureAxis::Vertical { return ctk::ClaimProgress::Declined; }
-        let snap = ctx.layout().snapshot.clone();
-        if let Some(bar) = snap.as_deref().and_then(|s| s.bar_view(layer_ui::CanvasBarSlot::Settings))
-            && let Some(fit) = snap.as_deref().and_then(|s| s.settings_bar_fit.as_ref().as_ref()).cloned()
-                .or_else(|| ctx.state().reports.settings_bar_pending.as_ref().filter(|(k, _)| k.0 == bar.context).map(|(_, (_, fit))| fit.clone()))
-        {
-            ctx.state_mut().panels.step_settings_bar_page(mount, bar, &fit, if ev.pos[1] < origin_y { 1 } else { -1 });
-        }
-        ctk::ClaimProgress::Accepted((RoutedHit { owner, target: surface }, rect))
-    }) })
-}
-
 fn settings_bar_translation(ctx: &CapyCtx<'_>) -> [f32; 2] {
     let Some((rect, _)) = ctx.frame().settings_bar else { return [0.0, 0.0] };
     ctx.state().settings_bar_motion.translation([rect.x, rect.y], ctx.frame().now_ns)
@@ -1909,9 +1857,7 @@ fn handle_settings_bar_drag(
     let prev_pos = ctx.state().settings_bar_motion.drag.as_ref().map(ctk::DirectDrag::target);
     let request = layout.snapshot.as_deref()
         .map(|snap| ctx.state().settings_bar_motion.request(snap.layout.workspace.layout.settings_bar_position, snap.acked_action_seq));
-    let paged_swipe = ev.gesture == Some(ctk::GestureIntent::Drag(ctk::GestureAxis::Vertical))
-        && paged_bar_surface(ctx, mount, ev.pos).is_some();
-    let start_rect = (!paged_swipe && ev.source.contact_device().is_some())
+    let start_rect = ev.source.contact_device().is_some()
         .then(|| down_hit.and_then(|h| layout.parts.panel_for_mount(mount, h)))
         .flatten()
         .and_then(|part| match part {

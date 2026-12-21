@@ -23451,7 +23451,7 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
                             r.edge_grab_at(c, kind, layer_ui::EdgeContact::Free).is_some()
                         }) { continue; }
                         let skip = match layout.parts.panel(*hit) {
-                            Some((_, PP::NumericReadout { .. } | PP::PaletteSwatch { .. } | PP::CurvePlot { .. } | PP::NumericDial { .. } | PP::NavigatorOverview | PP::BarReorderGrip { .. } | PP::ToolbarTile { .. })) => true,
+                            Some((_, PP::NumericReadout { bar_track: None, .. } | PP::PaletteSwatch { .. } | PP::CurvePlot { .. } | PP::NumericDial { .. } | PP::NavigatorOverview | PP::BarReorderGrip { .. } | PP::ToolbarTile { .. })) => true,
                             Some((_, PP::Slider { vertical, .. } | PP::NumericRange { vertical, .. })) => vertical == (scroll.axis == ctk::GestureAxis::Vertical),
                             Some((_, PP::LayerRow { geometry, .. })) => geometry.at_hit(*rect).grip.is_some_and(|g| g.contains(c)),
                             Some((_, PP::ColorWheelStage { wheel, stage_size, hdr_range, context, .. })) => context.is_some()

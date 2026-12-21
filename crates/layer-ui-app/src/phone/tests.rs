@@ -2667,8 +2667,16 @@ fn steer10_web_phone_menu_footer_has_fullscreen_and_native_hosts_omit_it() {
 #[test]
 fn steer10_bottom_tool_settings_bar_balanced_margins_and_tablet_unchanged() {
     use crate::panels::PanelPart;
-    use layer_ui_kit::components::header::{
-        canvas_bar_control_rect, canvas_bar_control_rect_in, canvas_bar_page_dots_rect,
+    use layer_ui_kit::components::header::canvas_bar_control_rect;
+
+    let count_page_dots = |cmds: &[DrawCmd], transforms: &ctk_scene::TransformTree, within: ctk_scene::Rect| {
+        cmds.iter().filter(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, transform, .. } if (rect.width - 3.0).abs() <= 0.25 && (rect.height - 3.0).abs() <= 0.25 => {
+                let [dx, dy] = world_translation(transforms, *transform);
+                within.contains(PhoneHarness::center(ctk_scene::Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height)))
+            }
+            _ => false,
+        }).count()
     };
 
     let mut ph = PhoneHarness::new(Platform::Android, [412.0, 891.0], 1.0, WorkspacePreset::Illustrator);
@@ -2678,44 +2686,21 @@ fn steer10_bottom_tool_settings_bar_balanced_margins_and_tablet_unchanged() {
         .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
         .expect("Paint phone settings bar rect");
     let fit = ph.snap.settings_bar_fit.as_ref().as_ref().expect("Paint phone settings bar fit");
-    let paged = fit.paged_group();
-    assert!(!paged.is_empty(), "Paint phone settings bar uses paged group");
-    let paged_entry = fit.items.iter().find(|e| paged.iter().any(|id| id == &e.id)).expect("paged entry");
-    let slot_rect = layer_ui_kit::bounds_to_rect(paged_entry.bounds).translate(bar_rect.x, bar_rect.y);
+    assert!(fit.more.width > 0.0, "phone settings bar keeps More");
+    assert_eq!(count_page_dots(&ph_built.scene.display_list.commands, &ph_built.scene.transforms, bar_rect), 0, "phone settings bar draws no page dots");
     let theme = layer_ui_kit::CapyTheme::light_default();
-    let dots_rect = canvas_bar_page_dots_rect(slot_rect, paged.len());
-    let ph_dots: Vec<ctk_scene::Rect> = ph_built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
-        DrawCmd::QuadSdf { rect, transform, .. } if (rect.width - 3.0).abs() <= 0.25 && (rect.height - 3.0).abs() <= 0.25 => {
-            let [dx, dy] = world_translation(&ph_built.scene.transforms, *transform);
-            let r = ctk_scene::Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
-            slot_rect.contains(PhoneHarness::center(r)).then_some(r)
-        }
-        _ => None,
-    }).collect();
-    assert_eq!(ph_dots.len(), paged.len(), "phone paged bar draws page dots: {ph_dots:?}");
-    for dot in &ph_dots {
-        assert!((dot.y - (slot_rect.max_y() - 7.0)).abs() <= 0.5, "phone dot y={:?} vs {}", dot.y, slot_rect.max_y() - 7.0);
-    }
     let slider_rect = ph.host.latest_layout().hits.iter().find_map(|(r, hit)| {
         ph.host.latest_layout().parts.with_panel(*hit, |panel, part| {
             (panel == Panel::ToolSettings && matches!(part, PanelPart::Slider { .. })).then_some(*r)
         }).flatten()
-    }).expect("mounted paged slider hit rect");
-    let left_inset = slider_rect.x - slot_rect.x;
-    let right_inset = slot_rect.max_x() - slider_rect.max_x();
-    assert!(left_inset > 1.0, "paged slider has positive left inset inside bar slot: {slider_rect:?} in {slot_rect:?}");
-    assert!(
-        (left_inset - right_inset).abs() <= 0.5,
-        "paged slider has equal horizontal insets: left={left_inset} right={right_inset}"
-    );
-    let top_inset = slider_rect.y - bar_rect.y;
-    let bottom_inset = bar_rect.max_y() - dots_rect.max_y();
-    assert!(
-        (top_inset - bottom_inset).abs() <= 1.0,
-        "paged slider top inset ({top_inset}) matches bottom inset to dots ({bottom_inset})"
-    );
+    }).expect("mounted phone bar slider hit rect");
+    let slot_rect = fit.items.iter()
+        .map(|e| layer_ui_kit::bounds_to_rect(e.bounds).translate(bar_rect.x, bar_rect.y))
+        .find(|s| !s.intersect(slider_rect).is_empty())
+        .expect("matching phone slider slot");
+    assert_eq!(slider_rect, canvas_bar_control_rect(slot_rect, &theme));
 
-    let assert_non_phone_bar = |label: &str, platform: Platform, vp: [f32; 2], try_filter: Option<&str>, expect_paged: bool, expected_w: Option<f32>| {
+    let assert_non_phone_bar = |label: &str, platform: Platform, vp: [f32; 2], try_filter: Option<&str>, expect_overflow: bool| {
         let mut session = test_session_with_preset(platform, [vp[0] as u32, vp[1] as u32], WorkspacePreset::Painter);
         if let Some(effect) = try_filter {
             session.dispatch(UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: effect.into() } }).unwrap();
@@ -2741,7 +2726,12 @@ fn steer10_bottom_tool_settings_bar_balanced_margins_and_tablet_unchanged() {
             .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
             .expect("non-phone settings bar rect");
         let fit = snap.settings_bar_fit.as_ref().as_ref().expect("non-phone settings bar fit");
-        assert_eq!(!fit.paged_group().is_empty(), expect_paged, "{label}: paged={expect_paged}");
+        let view = snap.bar_view(CanvasBarSlot::Settings).expect("non-phone bar view");
+        assert!(fit.more.width > 0.0, "{label}: More stays present");
+        assert_eq!(count_page_dots(&built.scene.display_list.commands, &built.scene.transforms, bar), 0, "{label}: non-phone bar draws no page dots");
+        if expect_overflow {
+            assert!(fit.items.len() < view.items.len(), "{label}: narrow bar leaves non-fitting items out");
+        }
         let expected_h = theme.metrics.control_height;
         let expected_pad_y = (bar.height - expected_h) * 0.5;
         let expected_pad_x = expected_pad_y.min(5.0);
@@ -2757,14 +2747,10 @@ fn steer10_bottom_tool_settings_bar_balanced_margins_and_tablet_unchanged() {
                 .find(|s| !s.intersect(*hit_r).is_empty())
                 .expect("matching bar slot");
             let expected = canvas_bar_control_rect(slot, &theme);
-            assert_eq!(canvas_bar_control_rect_in(slot, &theme, false), expected);
             assert!((hit_r.x - (slot.x + expected_pad_x)).abs() <= 0.5, "{label}: hit left pad {hit_r:?} in {slot:?}");
             assert!(((slot.max_x() - hit_r.max_x()) - expected_pad_x).abs() <= 0.5, "{label}: hit right pad {hit_r:?} in {slot:?}");
             assert!((hit_r.y - (slot.y + expected_pad_y)).abs() <= 0.5, "{label}: hit top pad {hit_r:?} in {slot:?}");
             assert!((hit_r.height - expected_h).abs() <= 0.5, "{label}: hit height {hit_r:?} vs {expected_h}");
-            if let Some(w) = expected_w {
-                assert!((hit_r.width - w).abs() <= 1.0, "{label}: hit width {} vs {w}", hit_r.width);
-            }
             let painted_quad = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
                 DrawCmd::QuadSdf { rect, radii, transform, .. } => {
                     let [dx, dy] = world_translation(&built.scene.transforms, *transform);
@@ -2783,37 +2769,12 @@ fn steer10_bottom_tool_settings_bar_balanced_margins_and_tablet_unchanged() {
                 painted_quad.1,
                 theme.metrics.radius.control,
             );
-            if expect_paged {
-                let dots: Vec<ctk_scene::Rect> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
-                    DrawCmd::QuadSdf { rect, transform, .. } if (rect.width - 3.0).abs() <= 0.25 && (rect.height - 3.0).abs() <= 0.25 => {
-                        let [dx, dy] = world_translation(&built.scene.transforms, *transform);
-                        let r = ctk_scene::Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
-                        slot.contains(PhoneHarness::center(r)).then_some(r)
-                    }
-                    _ => None,
-                }).collect();
-                assert_eq!(dots.len(), fit.paged_group().len(), "{label}: non-phone paged bar draws page dots");
-                let main_dot_y = slot.max_y() - 4.0;
-                for dot in &dots {
-                    assert!(
-                        (dot.y - main_dot_y).abs() <= 0.5,
-                        "{label}: page dot y={} must match main {} (slider max_y={})",
-                        dot.y,
-                        main_dot_y,
-                        hit_r.max_y(),
-                    );
-                    assert!(
-                        dot.y >= hit_r.max_y() + 0.5,
-                        "{label}: page dot {dot:?} must not overlap slider {hit_r:?}",
-                    );
-                }
-            }
         }
     };
-    assert_non_phone_bar("desktop-unpaged", Platform::Gtk, [1400.0, 900.0], None, false, None);
-    assert_non_phone_bar("tablet-unpaged", Platform::Android, [1280.0, 800.0], None, false, None);
-    assert_non_phone_bar("gtk-480x844-bloom-paged", Platform::Gtk, [480.0, 844.0], Some("bloom"), true, Some(149.0));
-    assert_non_phone_bar("android-600x800-halftone-paged", Platform::Android, [600.0, 800.0], Some("halftone"), true, Some(138.0));
+    assert_non_phone_bar("desktop", Platform::Gtk, [1400.0, 900.0], None, false);
+    assert_non_phone_bar("tablet", Platform::Android, [1280.0, 800.0], None, false);
+    assert_non_phone_bar("gtk-480x844-bloom", Platform::Gtk, [480.0, 844.0], Some("bloom"), true);
+    assert_non_phone_bar("android-600x800-halftone", Platform::Android, [600.0, 800.0], Some("halftone"), false);
 }
 
 #[test]
