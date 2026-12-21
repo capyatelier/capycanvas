@@ -215,11 +215,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let viewport = self.state.camera.viewport.map(|v| v as f32);
         let center = [viewport[0] / 2., viewport[1] / 2.];
         let speed = 1.5 * viewport[0].max(viewport[1]) * self.state.settings.pan_speed;
-        let to = [center[0] - pan[0] * speed, center[1] - pan[1] * speed];
+        self.navigation.free = None;
+        let from = self.zoom_anchor(center);
+        let to = [from[0] - pan[0] * speed, from[1] - pan[1] * speed];
         let scale = (zoom * 2. * self.state.settings.zoom_speed).exp();
-        self.state.camera.gesture(center, to, scale, 0.)?;
-        self.initial_fit = false;
-        self.sync_camera();
+        let mut camera = self.state.camera.clone();
+        camera.gesture(from, to, scale, 0.)?;
+        self.show_camera(camera, to);
         Ok(regions::CAMERA)
     }
 }

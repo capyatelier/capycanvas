@@ -128,7 +128,16 @@ pub(super) struct Navigation {
     pub quick_fit: Option<(Camera, layer_render::ViewState)>,
     pub pinch: Option<PinchAnimation>,
     pub rotation_snap: layer_core::RotationSnap,
+    pub free: Option<FreeView>,
 }
+
+pub(super) struct FreeView {
+    revision: u64,
+    zoom: f32,
+    translation: [f32; 2],
+}
+
+const VISIBLE_CANVAS_MARGIN: f32 = 64.;
 
 pub(super) fn command_mode(command: CommandId) -> Option<NavigationMode> {
     match command {
@@ -151,12 +160,47 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     pub fn begin_view_gesture(&mut self) {
+        self.navigation.free = None;
         if self.navigation_idle() { self.remember_view(); }
     }
     pub(super) fn remember_view(&mut self) {
+        self.navigation.free = None;
         self.navigation.rotation_snap.reset();
         self.touch.reset_rotation();
         self.navigation.previous = Some(ViewPosition::capture(&self.state.camera));
+    }
+    pub(super) fn free_camera(&self) -> Camera {
+        let mut camera = self.state.camera.clone();
+        if let Some(free) = self.navigation.free.as_ref().filter(|free| free.revision == camera.revision) {
+            camera.zoom = free.zoom;
+            camera.translation = free.translation;
+        }
+        camera
+    }
+    fn view_bounds(&self) -> crate::camera::ViewBounds {
+        crate::camera::ViewBounds {
+            document: self.engine.document().composition().size,
+            margin: VISIBLE_CANVAS_MARGIN * self.surface_scale(),
+        }
+    }
+    pub(super) fn keep_canvas_in_view(&mut self) -> bool {
+        if self.initial_fit { return false; }
+        let camera = &self.state.camera;
+        let shown = camera.bounded(self.view_bounds(), camera.work_area_center());
+        if shown == *camera { return false; }
+        self.state.camera = Camera { revision: shown.revision + 1, ..shown };
+        self.automatic_camera_revision += 1;
+        self.sync_camera();
+        true
+    }
+    pub(super) fn show_camera(&mut self, free: Camera, anchor: [f32; 2]) {
+        self.state.camera = free.bounded(self.view_bounds(), anchor);
+        self.navigation.free = Some(FreeView { revision: free.revision, zoom: free.zoom, translation: free.translation });
+        self.initial_fit = false;
+        self.sync_camera();
+    }
+    pub(super) fn zoom_anchor(&self, point: [f32; 2]) -> [f32; 2] {
+        self.free_camera().canvas_anchor(self.engine.document().composition().size, point)
     }
     pub fn navigation_mode(&self) -> Option<NavigationMode> {
         if let Some(mode) = self.interaction.pointer.and_then(|p| p.navigation.map(|n| n.mode)) { return Some(mode); }
@@ -205,15 +249,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if phase == ContactPhase::Up && !self.state.camera.zoom_locked
                     && (position[0] - contact.origin[0]).abs().min((position[1] - contact.origin[1]).abs()) > 3. * dpi {
-                    let camera = &mut self.state.camera;
+                    let mut camera = self.state.camera.clone();
                     let center = [(contact.origin[0] + position[0]) * 0.5, (contact.origin[1] + position[1]) * 0.5];
                     let point = camera.surface_to_document64(center.map(f64::from)).map(|v| v as f32);
                     let scale = (camera.work_area[2] / (position[0] - contact.origin[0]).abs().max(1.))
                         .min(camera.work_area[3] / (position[1] - contact.origin[1]).abs().max(1.));
                     camera.zoom = (camera.zoom * scale).clamp(MIN_ZOOM, MAX_ZOOM);
                     camera.center_on(point);
-                    self.initial_fit = false;
-                    self.sync_camera();
+                    self.show_camera(camera, center);
                 }
                 return Ok(self.changed(regions::CAMERA, true));
             }
@@ -222,7 +265,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 NavigationMode::Zoom | NavigationMode::ZoomOut => {
                     if contact.zoom.drag == ZoomDrag::ClickOnly { return Ok(UiChange::default()); }
                     let scale = (contact.zoom.direction.distance(from, position) / dpi * 0.01 * self.state.settings.zoom_speed).clamp(-10., 10.).exp();
-                    self.gesture(contact.origin, contact.origin, scale, 0.)
+                    let anchor = self.zoom_anchor(contact.origin);
+                    self.gesture(anchor, anchor, scale, 0.)
                 }
                 NavigationMode::Rotate => {
                     let center = self.state.camera.work_area_center();
@@ -237,8 +281,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if matches!(contact.mode, NavigationMode::Zoom | NavigationMode::ZoomOut) {
             if self.state.camera.zoom_locked { return Ok(UiChange::default()); }
             let scale = if contact.mode == NavigationMode::ZoomOut { 0.5_f32.sqrt() } else { 2_f32.sqrt() };
-            let to = if contact.zoom.center_clicked_point { self.state.camera.work_area_center() } else { contact.origin };
-            return self.gesture(contact.origin, to, scale, 0.);
+            let from = self.zoom_anchor(contact.origin);
+            let to = if contact.zoom.center_clicked_point { self.state.camera.work_area_center() } else { from };
+            return self.gesture(from, to, scale, 0.);
         }
         Ok(UiChange::default())
     }
@@ -345,8 +390,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             if selection.inverted { layer_core::Rect::from_extent(size) } else { selection.bounds() }
         }).filter(|bounds| !bounds.is_empty());
         let fit = self.canvas_fit();
-        let camera = &mut self.state.camera;
-        if let Some(position) = restored { position.restore(camera); }
+        let mut camera = self.state.camera.clone();
+        let mut anchor = camera.work_area_center();
+        if let Some(position) = restored { position.restore(&mut camera); }
         else {
             match command {
                 C::ResetView => { camera.rotation = 0.; camera.flipped = [false; 2]; camera.fit_document(size, fit); }
@@ -363,14 +409,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let step: f32 = if self.state.settings.keymap.as_ref().is_some_and(|p| p.id == "krita") { 15. } else { 5. };
                     let scale = match command { C::ZoomIn => 2_f32.sqrt(), C::ZoomOut => 0.5_f32.sqrt(), _ => 1. };
                     let rotation = match command { C::RotateLeft => -step.to_radians(), C::RotateRight => step.to_radians(), _ => 0. };
-                    let center = camera.work_area_center();
-                    camera.transform(center, center, scale, rotation)?;
+                    if scale != 1. { anchor = camera.canvas_anchor(size, anchor); }
+                    camera.transform(anchor, anchor, scale, rotation)?;
                 }
                 _ => {}
             }
         }
-        self.initial_fit = false;
-        self.sync_camera();
+        self.show_camera(camera, anchor);
         Ok(())
     }
 }

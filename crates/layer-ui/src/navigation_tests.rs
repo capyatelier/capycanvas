@@ -40,6 +40,193 @@ mod navigation_controls {
         s.frame(2, 2).unwrap();
     }
 
+    fn assert_canvas_shown(s: &UiSession<Recorder>, context: &str) {
+        let camera = &s.state.camera;
+        let [width, height] = s.engine.document().composition().size.map(f64::from);
+        let to_surface = layer_core::Affine64(camera.document_to_surface().map(f64::from));
+        let canvas = [[0., 0.], [width, 0.], [width, height], [0., height]].map(|corner| to_surface.map(corner));
+        let [x, y, w, h] = camera.work_area.map(f64::from);
+        let [across, down] = [w, h].map(|side| 63_f64.min(side / 2. - 1.));
+        let shown = [
+            [1., 0., -(x + across)], [-1., 0., x + w - across],
+            [0., 1., -(y + down)], [0., -1., y + h - down],
+        ].into_iter().fold(canvas.to_vec(), |shown, [a, b, c]| layer_core::clip_convex(&shown, |[u, v]| a * u + b * v + c));
+        assert!(!shown.is_empty(), "{context}: the canvas at {canvas:?} is not 64 px inside {:?}", camera.work_area);
+    }
+
+    fn pinch(s: &mut UiSession<Recorder>, path: &[[[f32; 2]; 2]]) {
+        for (id, position) in [(1, path[0][0]), (2, path[0][1])] { s.touch(id, PenPhase::Down, position); }
+        for step in &path[1..] {
+            for (id, position) in [(1, step[0]), (2, step[1])] { s.touch(id, PenPhase::Move, position); }
+        }
+        let last = path.last().unwrap();
+        for (id, position) in [(1, last[0]), (2, last[1])] { s.touch(id, PenPhase::Up, position); }
+    }
+
+    #[test]
+    fn a_pinch_ends_where_the_fingers_do_whatever_limits_it_crossed() {
+        for platform in Platform::ALL {
+            for (zoom, detour) in [
+                (0.05, [[490., 500.], [510., 500.]]),
+                (8., [[-4000., 500.], [5000., 500.]]),
+                (0.5, [[-9000., -9000.], [-8600., -9000.]]),
+                (2., [[300., 9000.], [700., 9000.]]),
+            ] {
+                let start = [[300., 500.], [700., 500.]];
+                let end = [[330., 460.], [690., 480.]];
+                let ended = |path: &[[[f32; 2]; 2]]| {
+                    let mut s = session(platform);
+                    s.state.settings.rotate_with_two_fingers = false;
+                    s.dispatch(UiAction::SetZoom { zoom }).unwrap();
+                    pinch(&mut s, path);
+                    assert_canvas_shown(&s, "after the pinch");
+                    s.state.camera.clone()
+                };
+                let (a, b) = (ended(&[start, end]), ended(&[start, detour, end]));
+                assert!((a.zoom / b.zoom - 1.).abs() < 1e-3, "{platform:?}: {} != {}", a.zoom, b.zoom);
+                for axis in 0..2 { assert!((a.translation[axis] - b.translation[axis]).abs() < 0.5, "{platform:?}: {a:?} != {b:?}"); }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_drag_stops_at_the_canvas_edge_and_returns_with_the_pointer() {
+        for platform in Platform::ALL {
+            for rotation in [0., 0.6] {
+                for far in [[9000., 500.], [-9000., 500.], [500., 9000.], [500., -9000.], [9000., -9000.]] {
+                    let mut s = session(platform);
+                    s.dispatch(UiAction::SetRotation { rotation }).unwrap();
+                    invoke(&mut s, CommandId::Hand);
+                    let start = s.state.camera.clone();
+                    pointer(&mut s, ContactPhase::Down, [500., 500.]);
+                    pointer(&mut s, ContactPhase::Move, far);
+                    assert_canvas_shown(&s, "during the drag");
+                    let edge = s.state.camera.clone();
+                    pointer(&mut s, ContactPhase::Move, [520., 490.]);
+                    for (axis, moved) in [20., -10.].into_iter().enumerate() {
+                        assert!((s.state.camera.translation[axis] - start.translation[axis] - moved).abs() < 0.01, "{platform:?} {rotation} {far:?}");
+                    }
+                    pointer(&mut s, ContactPhase::Move, far);
+                    pointer(&mut s, ContactPhase::Up, far);
+                    same_view(&s.state.camera, &edge);
+                    pointer(&mut s, ContactPhase::Down, [500., 500.]);
+                    let inward = [0, 1].map(|axis| 500. - (far[axis] - 500.).signum() * if far[axis] == 500. { 0. } else { 40. });
+                    pointer(&mut s, ContactPhase::Move, inward);
+                    assert!((0..2).all(|axis| (s.state.camera.translation[axis] - edge.translation[axis] - (inward[axis] - 500.)).abs() < 0.01),
+                        "{platform:?} {rotation} {far:?}: the next drag starts from the view on screen");
+                    pointer(&mut s, ContactPhase::Up, inward);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_keys_and_axes_never_send_the_canvas_out_of_the_window() {
+        for platform in Platform::ALL {
+            let mut s = session(platform);
+            invoke(&mut s, CommandId::ZoomOut);
+            invoke(&mut s, CommandId::ZoomOut);
+            invoke(&mut s, CommandId::ZoomOut);
+            let start = s.state.camera.clone();
+            for at in [[2., 2.], [998., 2.], [998., 998.], [2., 998.]] {
+                let before = s.state.camera.clone();
+                for _ in 0..12 {
+                    s.scroll(at, [0., -120.], 1., true, false).unwrap();
+                    assert_canvas_shown(&s, "zooming in beside the canvas");
+                }
+                assert!(s.state.camera.zoom > before.zoom * 4.);
+                for _ in 0..12 { s.scroll(at, [0., 120.], 1., true, false).unwrap(); }
+                assert!((s.state.camera.zoom / start.zoom - 1.).abs() < 1e-3);
+                assert_canvas_shown(&s, "zooming back out");
+            }
+            for delta in [[400., 0.], [-400., 0.], [0., 400.], [0., -400.]] {
+                for _ in 0..40 { s.scroll([500., 500.], delta, 1., false, false).unwrap(); }
+                assert_canvas_shown(&s, "wheel pan");
+                let edge = s.state.camera.clone();
+                s.scroll([500., 500.], delta.map(|v| -v / 10.), 1., false, false).unwrap();
+                assert_ne!(s.state.camera.translation, edge.translation, "{platform:?}: the first notch back moves the canvas");
+            }
+            for pan in [[1., 0.], [-1., 0.], [0., 1.], [0., -1.]] {
+                for step in 0..600 {
+                    s.input(UiInput::Axes { pan, zoom: 0. }).unwrap();
+                    s.frame(step * 16_000_000, step * 16_000_000).unwrap();
+                }
+                s.input(UiInput::Axes { pan: [0.; 2], zoom: 0. }).unwrap();
+                assert_canvas_shown(&s, "gamepad pan");
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_commands_that_reach_the_limit_keep_the_nearest_canvas_point_still() {
+        for platform in Platform::ALL {
+            for (zoom, command, limit) in [(14., CommandId::ZoomIn, crate::camera::MAX_ZOOM), (0.012, CommandId::ZoomOut, crate::camera::MIN_ZOOM)] {
+                let mut s = session(platform);
+                s.dispatch(UiAction::SetZoom { zoom }).unwrap();
+                for _ in 0..200 { s.scroll([500., 500.], [900., 0.], 1., false, false).unwrap(); }
+                let nearest = |s: &UiSession<Recorder>| s.state.camera.canvas_anchor(s.engine.document().composition().size, s.state.camera.work_area_center());
+                let before = nearest(&s);
+                invoke(&mut s, command);
+                assert_eq!(s.state.camera.zoom, limit);
+                let after = nearest(&s);
+                assert!((0..2).all(|axis| (after[axis] - before[axis]).abs() < 1.), "{platform:?} {command:?}: {before:?} became {after:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_smaller_window_keeps_the_canvas_reachable_and_leaves_a_visible_one_still() {
+        for platform in Platform::ALL {
+            let mut s = session(platform);
+            s.set_viewport([1000., 1000.], [1000, 1000]).unwrap();
+            invoke(&mut s, CommandId::Hand);
+            pointer(&mut s, ContactPhase::Down, [500., 500.]);
+            pointer(&mut s, ContactPhase::Up, [9000., 500.]);
+            let navigation = s.camera_navigation_revision();
+            s.set_viewport([600., 1000.], [600, 1000]).unwrap();
+            assert_canvas_shown(&s, "after the window shrinks");
+            assert_eq!(s.camera_navigation_revision(), navigation, "an automatic move is not the artist's");
+            invoke(&mut s, CommandId::FitCanvas);
+            let mut resized = s.state.camera.clone();
+            resized.resize_rotated([560, 1000], 0);
+            s.set_viewport([560., 1000.], [560, 1000]).unwrap();
+            assert_eq!(s.state.camera.translation, resized.translation, "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn a_rotated_window_or_a_hidden_phone_workspace_keeps_the_canvas_reachable() {
+        for platform in Platform::ALL {
+            let mut s = session(platform);
+            s.set_viewport([1000., 1000.], [1000, 1000]).unwrap();
+            for far in [-9000., 9000.] {
+                s.gesture([500., 500.], [500. + far, 500.], 1., 0.).unwrap();
+                s.set_viewport_rotated([1000., 1000.], [1000, 1000], 2).unwrap();
+                assert_canvas_shown(&s, "after half a turn");
+            }
+        }
+        let mut s = session(Platform::Android);
+        s.set_viewport([390., 844.], [390, 844]).unwrap();
+        s.dispatch(UiAction::Phone { action: crate::PhoneAction::Capy }).unwrap();
+        s.gesture([200., 400.], [9000., 400.], 1., 0.).unwrap();
+        s.set_viewport([200., 844.], [200, 844]).unwrap();
+        assert_canvas_shown(&s, "a narrower phone window");
+    }
+
+    #[test]
+    fn a_pinch_far_past_the_smallest_zoom_leaves_a_usable_view() {
+        for platform in Platform::ALL {
+            let mut s = session(platform);
+            s.begin_view_gesture();
+            s.gesture([500., 500.], [500., 500.], 1.4e-38, 0.).unwrap();
+            s.gesture([0., 0.], [0., 0.], 1., 0.).unwrap();
+            assert_canvas_shown(&s, "after an extreme pinch");
+            s.begin_view_gesture();
+            s.gesture([500., 500.], [500., 500.], 2., 0.).unwrap();
+            assert_eq!(s.state.camera.zoom, crate::camera::MIN_ZOOM * 2.);
+        }
+    }
+
     #[test]
     fn chrome_motion_follows_navigation_contacts_and_axes_not_view_commands() {
         for platform in Platform::ALL {

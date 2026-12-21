@@ -7,9 +7,16 @@ use serde::{Deserialize, Serialize};
 
 pub const MIN_ZOOM: f32 = 0.01;
 pub const MAX_ZOOM: f32 = 16.0;
+const ZOOM_OVERTRAVEL: f32 = 1024.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fit { WorkArea, Screen, Width, Fill }
+
+#[derive(Clone, Copy)]
+pub(crate) struct ViewBounds {
+    pub document: [u32; 2],
+    pub margin: f32,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Camera {
@@ -179,7 +186,7 @@ impl Camera {
         {
             return Err("Invalid camera gesture".into());
         }
-        let zoom = (self.zoom * scale).clamp(MIN_ZOOM, MAX_ZOOM);
+        let zoom = (self.zoom * scale).clamp(MIN_ZOOM / ZOOM_OVERTRAVEL, MAX_ZOOM * ZOOM_OVERTRAVEL);
         let scale = zoom / self.zoom;
         let (sin, cos) = rotation.sin_cos();
         let dx = self.translation[0] - from[0];
@@ -202,6 +209,54 @@ impl Camera {
         Ok(())
     }
 
+    pub(crate) fn bounded(&self, bounds: ViewBounds, anchor: [f32; 2]) -> Self {
+        let mut camera = self.clone();
+        camera.zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if camera.zoom != self.zoom {
+            let scale = camera.zoom / self.zoom;
+            for axis in 0..2 {
+                camera.translation[axis] = anchor[axis] + scale * (self.translation[axis] - anchor[axis]);
+            }
+        }
+        let shift = camera.shift_into_view(bounds);
+        for axis in 0..2 { camera.translation[axis] += shift[axis]; }
+        camera
+    }
+
+    fn shift_into_view(&self, bounds: ViewBounds) -> [f32; 2] {
+        let [x, y, width, height] = self.work_area;
+        let inset = [width, height].map(|size| bounds.margin.min(size * 0.5));
+        let low = [x + inset[0], y + inset[1]].map(f32::round);
+        let high = [(x + width - inset[0]).round().max(low[0]), (y + height - inset[1]).round().max(low[1])];
+        let area = [low, high].map(|corner| corner.map(f64::from));
+        let canvas = [[0.; 2], bounds.document.map(f64::from)];
+        let area_corners = corners(area);
+        let canvas_corners = corners(canvas).map(|point| self.document_to_surface64(point));
+        if overlaps(canvas_corners, area)
+            && overlaps(area_corners.map(|point| self.surface_to_document64(point)), canvas)
+        {
+            return [0.; 2];
+        }
+        let from_canvas = canvas_corners.map(|point| (point, nearest(area, point)));
+        let from_area = area_corners.map(|point| {
+            (self.document_to_surface64(nearest(canvas, self.surface_to_document64(point))), point)
+        });
+        from_canvas
+            .into_iter()
+            .chain(from_area)
+            .map(|(from, to)| [to[0] - from[0], to[1] - from[1]])
+            .min_by(|a, b| a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1])))
+            .unwrap_or_default()
+            .map(|value| value as f32)
+    }
+
+    pub(crate) fn canvas_anchor(&self, document: [u32; 2], point: [f32; 2]) -> [f32; 2] {
+        let position = self.surface_to_document64(point.map(f64::from));
+        let on_canvas = nearest([[0.; 2], document.map(f64::from)], position);
+        if on_canvas == position { return point; }
+        self.document_to_surface64(on_canvas).map(|value| value as f32)
+    }
+
     pub fn document_to_surface(&self) -> [f32; 6] {
         let (sin, cos) = self.rotation.sin_cos();
         let x = if self.flipped[0] {
@@ -222,6 +277,10 @@ impl Camera {
             self.translation[0],
             self.translation[1],
         ]
+    }
+
+    fn document_to_surface64(&self, point: [f64; 2]) -> [f64; 2] {
+        layer_core::Affine64(self.document_to_surface().map(f64::from)).map(point)
     }
 
     pub fn surface_to_document64(&self, [u, v]: [f64; 2]) -> [f64; 2] {
@@ -330,6 +389,18 @@ impl Camera {
     }
 }
 
+fn corners([[left, top], [right, bottom]]: [[f64; 2]; 2]) -> [[f64; 2]; 4] {
+    [[left, top], [right, top], [right, bottom], [left, bottom]]
+}
+
+fn overlaps(points: [[f64; 2]; 4], [low, high]: [[f64; 2]; 2]) -> bool {
+    (0..2).all(|axis| points.iter().any(|p| p[axis] >= low[axis]) && points.iter().any(|p| p[axis] <= high[axis]))
+}
+
+fn nearest([low, high]: [[f64; 2]; 2], point: [f64; 2]) -> [f64; 2] {
+    [0, 1].map(|axis| point[axis].clamp(low[axis], high[axis]))
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Navigation { #[default] Available, Active, Blocked }
 
@@ -355,17 +426,19 @@ impl TouchGesture {
         if !self.contacts.active() { self.navigation = Navigation::Available; }
         intent
     }
-    pub(crate) fn apply(&mut self, camera: &mut Camera, single_pan: bool, settings: &crate::Settings) -> bool {
-        if !self.contacts.active() || self.navigation == Navigation::Blocked { return false; }
+    pub(crate) fn apply(&mut self, camera: &mut Camera, single_pan: bool, settings: &crate::Settings) -> Option<[f32; 2]> {
+        if !self.contacts.active() || self.navigation == Navigation::Blocked { return None; }
         self.navigation = Navigation::Active;
         let Some(motion) = self.contacts.transform() else {
             if self.contacts.decided() == Some(contact_gestures::Intent::Transform) { self.reset_rotation(); }
-            return false;
+            return None;
         };
-        if self.contacts.repeat_fingers() == 1 { return single_pan && camera.gesture(motion.from, motion.to, 1., 0.).is_ok(); }
+        if self.contacts.repeat_fingers() == 1 {
+            return (single_pan && camera.gesture(motion.from, motion.to, 1., 0.).is_ok()).then_some(motion.to);
+        }
         camera.rotation_gesture(motion.from, motion.to, motion.scale,
             if settings.rotate_with_two_fingers { motion.rotation } else { 0. },
-            settings.rotate_with_two_fingers && settings.snap_rotation, &mut self.rotation).is_ok()
+            settings.rotate_with_two_fingers && settings.snap_rotation, &mut self.rotation).is_ok().then_some(motion.to)
     }
     pub fn update(&mut self, camera: &mut Camera, id: u64, phase: PenPhase, point: [f32; 2], single_pan: bool, settings: &crate::Settings) -> bool {
         let phase = match phase {
@@ -374,7 +447,7 @@ impl TouchGesture {
             PenPhase::Hover => return false,
         };
         self.sample(id, phase, point, 0, crate::TouchPolicy { slop: f32::EPSILON, ..Default::default() }, true);
-        self.apply(camera, single_pan, settings)
+        self.apply(camera, single_pan, settings).is_some()
     }
 }
 

@@ -2185,9 +2185,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn cancel_workspace_gesture_on_blur(&mut self) -> GateResult<UiChange> {
         self.mutate_session(|m| m.workspace_history.cancel(m.workspace))?;
-        self.sync_work_area();
+        let followed = self.follow_work_area();
         self.refresh_commands();
-        Ok(self.changed(regions::LAYOUT | regions::COMMANDS, false))
+        Ok(self.changed(regions::LAYOUT | regions::COMMANDS, false).merged(followed))
     }
 
     fn drag_workspace(
@@ -4410,9 +4410,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     if phase == ContactPhase::Down { self.remember_view(); }
                     let doc = self.engine.document();
-                    let camera = &mut self.state.camera;
+                    let mut camera = self.state.camera.clone();
                     let geometry =
-                        NavigatorGeometry::new(camera, [doc.composition().size[0], doc.composition().size[1]], viewport)
+                        NavigatorGeometry::new(&camera, [doc.composition().size[0], doc.composition().size[1]], viewport)
                             .ok_or("Invalid Navigator size")?;
                     let point = geometry.document_point(position);
                     if phase == ContactPhase::Down {
@@ -4421,7 +4421,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             let [x, y] = camera.work_area_center();
                             let center = camera.input_transform().map(layer_core::Point { x, y });
                             self.navigator_drag =
-                                Some(if geometry.in_work_area(camera, position) {
+                                Some(if geometry.in_work_area(&camera, position) {
                                     [center.x - point[0], center.y - point[1]]
                                 } else {
                                     [0.0; 2]
@@ -4430,8 +4430,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     if let Some(offset) = self.navigator_drag {
                         camera.center_on([point[0] + offset[0], point[1] + offset[1]]);
-                        self.initial_fit = false;
-                        self.sync_camera();
+                        let center = camera.work_area_center();
+                        self.show_camera(camera, center);
                         (CAMERA, true)
                     } else {
                         (0, false)
@@ -4446,9 +4446,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::SetZoom { zoom } => {
                 self.require_navigation_idle()?;
                 self.remember_view();
-                self.initial_fit = false;
-                self.state.camera.zoom_to(zoom)?;
-                self.sync_camera();
+                let mut camera = self.state.camera.clone();
+                camera.zoom_to(zoom)?;
+                let center = camera.work_area_center();
+                self.show_camera(camera, center);
                 (CAMERA, true)
             }
             UiAction::SetRotation { rotation } | UiAction::SetRotationFromSlider { rotation } => {
@@ -4457,9 +4458,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     layer_core::RotationSnap::snap(f64::from(rotation)) as f32
                 } else { rotation };
                 self.remember_view();
-                self.state.camera.rotate_to(rotation)?;
-                self.initial_fit = false;
-                self.sync_camera();
+                let mut camera = self.state.camera.clone();
+                camera.rotate_to(rotation)?;
+                let center = camera.work_area_center();
+                self.show_camera(camera, center);
                 (CAMERA, true)
             }
             UiAction::SetZoomLocked { locked } => {
@@ -6035,10 +6037,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.touch.sample(id, phase, point, 0, self.interaction.touch_policy, true);
         }
         let single_pan = self.layer_interaction.tool == LayerCanvasTool::Hand || self.finger_mode() == FingerDrawing::MoveCanvas;
-        if self.touch.apply(&mut self.state.camera, single_pan, &self.state.settings) {
+        let mut camera = self.free_camera();
+        if let Some(anchor) = self.touch.apply(&mut camera, single_pan, &self.state.settings) {
             self.finish_fill_reveal();
-            self.initial_fit = false;
-            self.sync_camera();
+            self.show_camera(camera, anchor);
             self.changed(regions::CAMERA, true)
         } else {
             self.changed(0, false)
@@ -6067,6 +6069,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if zoom || (self.state.settings.wheel_zoom && !horizontal) {
             if delta[1] == 0. || self.state.camera.zoom_locked { return Ok(self.changed(0, false)); }
             self.remember_view();
+            let anchor = self.zoom_anchor(anchor);
             let current = self.state.camera.zoom;
             let scale = (-delta[1] * 0.0015 * self.state.settings.zoom_speed)
                 .clamp((camera::MIN_ZOOM / current).ln(), (camera::MAX_ZOOM / current).ln()).exp();
@@ -6116,10 +6119,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.navigation_idle() || self.touch.contacts.suspends_navigation() {
             return Ok(self.changed(0, false));
         }
-        self.state.camera.rotation_gesture(from, to, scale, rotation,
+        let mut camera = self.free_camera();
+        camera.rotation_gesture(from, to, scale, rotation,
             snapping && self.state.settings.snap_rotation, &mut self.navigation.rotation_snap)?;
-        self.initial_fit = false;
-        self.sync_camera();
+        self.show_camera(camera, to);
         Ok(self.changed(regions::CAMERA, true))
     }
 
@@ -6180,6 +6183,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             event.surface_position.y *= new_scale / old_scale;
         }
         let (bounds_changed, followed) = self.sync_work_area();
+        let followed = self.keep_canvas_in_view() || followed;
         let brush_resized = self.brush_settings.is_some();
         if brush_resized {
             self.refresh_brush_settings();
@@ -6255,7 +6259,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let changed = self.state.camera.work_area != bounds;
         if changed { self.navigation.pinch = None; }
         self.state.camera.work_area = bounds;
-        (changed, changed && self.follow_restored_view())
+        let followed = changed && self.follow_restored_view();
+        (changed, changed && self.keep_canvas_in_view() || followed)
+    }
+
+    pub(super) fn follow_work_area(&mut self) -> UiChange {
+        let (_, followed) = self.sync_work_area();
+        self.changed(if followed { regions::CAMERA } else { 0 }, followed)
     }
 
     fn follow_restored_view(&mut self) -> bool {

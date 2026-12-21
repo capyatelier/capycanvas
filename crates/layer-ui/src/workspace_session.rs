@@ -307,14 +307,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             GateError::Failed(message) => message,
         })?;
         self.state.customization = CustomizationState::default();
-        self.sync_work_area();
+        let followed = self.follow_work_area();
         self.refresh_commands();
         Ok((
             panel,
             self.changed(
                 regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS,
                 false,
-            ),
+            ).merged(followed),
         ))
     }
     pub fn refuse_phone_workspace_switch(&mut self) -> UiChange {
@@ -704,12 +704,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.sync_restore_workspace_layout(preview_original, next, description);
         self.state.customization = CustomizationState::default();
         let brush_changed = self.reconcile_eraser_for_layout(prior_library)?;
-        self.sync_work_area();
+        let followed = self.follow_work_area();
         self.refresh_commands();
         Ok(self.changed(
             regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | if brush_changed { regions::BRUSH } else { 0 },
             false,
-        ))
+        ).merged(followed))
     }
 
     pub fn begin_workspace_layout_preview(&mut self) -> Result<(), String> {
@@ -735,23 +735,23 @@ impl<R: CanvasRenderer> UiSession<R> {
         next.adopt_runtime(&self.state.workspace.layout);
         self.sync_preview_workspace_layout(next);
         self.state.customization = CustomizationState::default();
-        self.sync_work_area();
+        let followed = self.follow_work_area();
         self.refresh_commands();
         Ok(self.changed(
             regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS,
             false,
-        ))
+        ).merged(followed))
     }
     pub fn cancel_workspace_layout_preview(&mut self) -> UiChange {
         if let Some(original) = self.workspace_preview.take() {
             self.sync_cancel_workspace_preview(original);
             self.state.customization = CustomizationState::default();
-            self.sync_work_area();
+            let followed = self.follow_work_area();
             self.refresh_commands();
             return self.changed(
                 regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS,
                 false,
-            );
+            ).merged(followed);
         }
         UiChange::default()
     }
