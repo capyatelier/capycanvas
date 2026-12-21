@@ -180,6 +180,7 @@ pub const TAB_BAR_HEIGHT: f32 = TILE_SIZE;
 pub const COLUMN_MAX_WIDTH: f32 = 800.;
 const PANEL_GRIP_HEIGHT: f32 = 20.0;
 const TOOLBAR_GRIP_SIZE: f32 = 20.0;
+pub const TOOLBAR_PADDING: f32 = 4.0;
 /// The slot a divider takes along a strip of tiles.
 pub const TOOLBAR_DIVIDER_SIZE: f32 = 8.0;
 /// A divider's line, centred across its strip, for toolbars, column groups and the canvas bar.

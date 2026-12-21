@@ -731,17 +731,18 @@ impl NumberRowLayout {
                 hit_rect: layout.row_track_hit(rect) };
         }
         let is_dial = kind == NumericKind::Dial;
-        let header_h = NUMBER_HEADER_HEIGHT.min(rect.height);
+        let header_h = m.control_height.min(rect.height);
+        let dial_size = m.drawer_scaled(NUMBER_DIAL_SIZE);
         let readout_col = if rect.width >= WIDE_ROW_MIN_WIDTH { NUMBER_TRACK_RIGHT_INSET }
             else { (rect.width * 0.42).clamp(READOUT_MIN_WIDTH.min(rect.width * 0.5), NUMBER_TRACK_RIGHT_INSET) };
-        let dial_reserve = if is_dial { NUMBER_DIAL_SIZE + m.spacing.sm } else { 0.0 };
+        let dial_reserve = if is_dial { dial_size + m.spacing.sm } else { 0.0 };
         let label_h = m.typography.body.line_height.min(header_h);
         let label_y = rect.y + (rect.height - label_h) * 0.5;
         let label_w = (rect.width - readout_col - dial_reserve - LABEL_GAP).max(12.0);
         let readout_y = rect.y + (rect.height - header_h) * 0.5;
         let readout_rect = Rect::new(rect.max_x() - readout_w, readout_y, readout_w, header_h);
         let dial_rect = is_dial.then(|| {
-            let side = NUMBER_DIAL_SIZE.min(rect.height);
+            let side = dial_size.min(rect.height);
             Rect::new(
                 (rect.max_x() - readout_col - side).max(rect.x),
                 rect.y + (rect.height - side) * 0.5,

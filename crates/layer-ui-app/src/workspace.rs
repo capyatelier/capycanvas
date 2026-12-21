@@ -1534,8 +1534,10 @@ mod tests {
             let claimed: Vec<_> = host.dispatch_pointer(event(Phase::Move, from[0] + inward * 32., t)).into_ui_actions().collect();
             assert!(claimed.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { .. } })), "the swipe opens the drawer");
             frame(&mut host, &mut session, &mut snapshot, claimed, t);
-            let full = crate::drawers::find_drawer(&snapshot, id).and_then(|drawer| crate::drawers::resolve_drawer_placement(drawer, &snapshot.layout_input, viewport,
-                crate::panels::color::hdr_paint(&snapshot), &layer_ui_kit::CAPY_METRICS, crate::drawers::content_measure(&snapshot))).map(|placement| placement.bounds.width).unwrap();
+            let full = crate::drawers::find_drawer(&snapshot, id).and_then(|drawer| crate::drawers::with_content_measure(&snapshot, |content| {
+                crate::drawers::resolve_drawer_placement(drawer, &snapshot.layout_input, viewport,
+                    crate::panels::color::hdr_paint(&snapshot), &layer_ui_kit::CAPY_METRICS, content)
+            })).map(|placement| placement.bounds.width).unwrap();
             let mut edges = Vec::new();
             for step in 1..=6 {
                 t += step_ms * 1_000_000;

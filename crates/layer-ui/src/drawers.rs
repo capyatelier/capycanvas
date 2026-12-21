@@ -162,7 +162,7 @@ impl DrawerScale {
     }
 
     pub fn corner_radius(self) -> f32 {
-        (SURFACE_RADIUS * self.0).round()
+        self.row_radius() + self.padding()
     }
 
     pub fn padding(self) -> f32 {
@@ -170,7 +170,7 @@ impl DrawerScale {
     }
 
     pub fn row_radius(self) -> f32 {
-        (self.corner_radius() - self.padding()).max(0.0)
+        (self.tile_height() * 0.5).round()
     }
 
     pub fn row_height(self) -> f32 {
@@ -551,8 +551,8 @@ impl DrawerSource {
         let b = container;
         let reach = (a.width.min(a.height) * 0.5).max(SURFACE_RADIUS);
         let [reach_x, reach_y] = match self.direction {
-            Edge::Top | Edge::Bottom => [reach, 0.5],
-            Edge::Left | Edge::Right => [0.5, reach],
+            Edge::Top | Edge::Bottom => [reach, TOOLBAR_PADDING + 0.5],
+            Edge::Left | Edge::Right => [TOOLBAR_PADDING + 0.5, reach],
         };
         let facing = match self.direction {
             Edge::Top => [true, true, false, false],
@@ -633,7 +633,7 @@ impl DrawerPlacement {
         if depth <= 0.0 || length <= 0.0 {
             return None;
         }
-        let corner_radius = self.corner_radius();
+        let corner_radius = self.corner_radius().min(b.width.min(b.height) * 0.5);
         let distances = [start - body_start, body_end - end];
         let radii = distances.map(|d| {
             (d - if attached { 0.0 } else { corner_radius }).clamp(0.0, WORKSPACE_SPACING.min(depth))
@@ -856,7 +856,7 @@ impl ContentDrawer {
     pub fn is_color(&self) -> bool {
         self.columns.iter().flatten().any(|&panel| matches!(panel, Panel::Color | Panel::Palettes))
     }
-    pub fn opener_scale(&self, layout: &DockLayout, resolved: &ResolvedLayout) -> Option<DrawerScale> {
+    pub fn tile_scale_in(&self, layout: &DockLayout, resolved: &ResolvedLayout) -> Option<DrawerScale> {
         match self.anchor {
             DrawerAnchor::Header { .. } => Some(DrawerScale::from_tile_height(layout.header.size.tile())),
             DrawerAnchor::Tile { panel, .. } => {
@@ -873,15 +873,8 @@ impl ContentDrawer {
             DrawerAnchor::Column { .. } | DrawerAnchor::Phone { .. } => None,
         }
     }
-    pub fn tile_scale_in(&self, layout: &DockLayout, resolved: &ResolvedLayout) -> Option<DrawerScale> {
-        (self.is_picker() || self.is_layers() || self.is_color())
-            .then(|| self.opener_scale(layout, resolved))
-            .flatten()
-    }
     pub fn tile_scale(&self, layout: &DockLayout, viewport: [f32; 2]) -> Option<DrawerScale> {
-        (self.is_picker() || self.is_layers() || self.is_color())
-            .then(|| self.opener_scale(layout, &layout.resolved(viewport)))
-            .flatten()
+        self.tile_scale_in(layout, &layout.resolved(viewport))
     }
     #[cfg(test)]
     pub(crate) fn for_control(control: ToolbarControl, anchor: DrawerAnchor) -> Result<Self, String> {
@@ -996,7 +989,10 @@ impl ContentDrawer {
                 let base = crate::PANEL_CONTROL_METRICS.drawer_layers_min_height + 2. * crate::PANEL_COMPOUND_SPACING;
                 scale.map_or(base, |s| (base * s.factor()).round())
             }
-            Panel::FilterTypes | Panel::Adjustments => crate::PANEL_CONTROL_METRICS.drawer_filters_min_height,
+            Panel::FilterTypes | Panel::Adjustments => {
+                let base = crate::PANEL_CONTROL_METRICS.drawer_filters_min_height;
+                scale.map_or(base, |s| (base * s.factor()).round())
+            }
             _ => 0.,
         }
     }
@@ -1010,8 +1006,10 @@ impl ContentDrawer {
             return vec![width];
         }
         if self.compact {
+            let k = scale.map_or(1.0, DrawerScale::factor);
             return self.columns.iter().map(|panels| {
-                if panels.contains(&Panel::ToolSettings) { 240. } else { 184. }
+                let base = if panels.contains(&Panel::ToolSettings) { 240. } else { 184. };
+                (base * k).round()
             }).collect();
         }
         let has_color = self.columns.iter().flatten().any(|&p| p == Panel::Color);
@@ -1025,7 +1023,8 @@ impl ContentDrawer {
                     scale.palettes_drawer_width()
                 }
             }
-            _ => Self::column_width(*panel, viewport_width),
+            (_, Some(scale)) => (Self::column_width(*panel, viewport_width) * scale.factor()).round(),
+            (_, None) => Self::column_width(*panel, viewport_width),
         };
         if let Some(tabs) = &self.tabs {
             return vec![
@@ -1415,7 +1414,8 @@ impl DrawerMeasure {
             return Some(placement);
         }
         if heights.len()!=self.placement.columns.len() || !heights.iter().copied().all(f32::is_finite) {return None;}
-        let bounds = self.bounds(heights.iter().copied().fold(TILE_SIZE, f32::max));
+        let min_height = self.placement.scale().map_or(TILE_SIZE, |s| s.corner_radius() * 2.0);
+        let bounds = self.bounds(heights.iter().copied().fold(min_height, f32::max));
         let mut placement=self.placement.clone();
         placement.bounds=bounds;
         for column in &mut placement.columns {column.height=bounds.height;}
@@ -2027,9 +2027,9 @@ mod tests {
         )
         .unwrap();
         for (size, expected_w, expected_row, expected_r, expected_thumb, expected_footer) in [
-            (HeaderSize::Small, 280.0, 40.0, 18.0, 30.0, 49.0),
-            (HeaderSize::Medium, 363.0, 48.0, 24.0, 40.0, 65.0),
-            (HeaderSize::Large, 437.0, 60.0, 30.0, 50.0, 81.0),
+            (HeaderSize::Small, 280.0, 40.0, 26.0, 30.0, 49.0),
+            (HeaderSize::Medium, 363.0, 48.0, 35.0, 40.0, 65.0),
+            (HeaderSize::Large, 437.0, 60.0, 43.0, 50.0, 81.0),
         ] {
             layout.header.size = size;
             let tile = size.tile();
@@ -2059,9 +2059,9 @@ mod tests {
         )
         .unwrap();
         for (style, expected_w, expected_row, expected_r, expected_thumb, expected_icon) in [
-            (TileStyle::Small, 280.0, 40.0, 18.0, 30.0, 16.0),
-            (TileStyle::Medium, 400.0, 54.0, 27.0, 45.0, 24.0),
-            (TileStyle::Large, 520.0, 72.0, 36.0, 60.0, 32.0),
+            (TileStyle::Small, 280.0, 40.0, 26.0, 30.0, 16.0),
+            (TileStyle::Medium, 400.0, 54.0, 39.0, 45.0, 24.0),
+            (TileStyle::Large, 520.0, 72.0, 52.0, 60.0, 32.0),
         ] {
             layout.set_tile_style(bar_id, style, VIEWPORT).unwrap();
             let scale = tile_drawer.tile_scale(&layout, VIEWPORT).expect("toolbar Layers scale");
@@ -2124,5 +2124,94 @@ mod tests {
         )
         .unwrap();
         assert!(phone_drawer.tile_scale(&paint, VIEWPORT).is_none());
+    }
+
+    #[test]
+    fn every_tile_and_header_opened_drawer_scales_concentrically_and_keeps_joins() {
+        let panels = [
+            Panel::FilterTypes,
+            Panel::ToolSettings,
+            Panel::Brushes,
+            Panel::Tools,
+            Panel::Sizes,
+            Panel::Navigator,
+            Panel::Proof,
+            Panel::Histogram,
+            Panel::Stats,
+            Panel::Layers,
+        ];
+        for (style, tile_h, expected_row_r, expected_pad, expected_outer) in [
+            (TileStyle::Small, 36.0_f32, 18.0_f32, 8.0_f32, 26.0_f32),
+            (TileStyle::Medium, 54.0, 27.0, 12.0, 39.0),
+            (TileStyle::Large, 72.0, 36.0, 16.0, 52.0),
+        ] {
+            let mut layout = DockLayout::default();
+            let controls: Vec<_> = panels.iter().map(|&panel| ToolbarControl::Panel { panel }).collect();
+            let bar = layout.add_toolbar(None, "Panels", &controls).unwrap();
+            layout.set_tile_style(bar, style, [1800.0, 1200.0]).unwrap();
+            let input = crate::LayoutResolveInput::new(&layout, None);
+            for (idx, &panel) in panels.iter().enumerate() {
+                let tile = layout.panel(bar).unwrap().tiles()[idx].id;
+                let drawer = ContentDrawer::for_tile(&layout, TileAnchor { panel: bar, tile }).unwrap();
+                let scale = drawer.tile_scale(&layout, [1800.0, 1200.0]).expect("toolbar tile scale");
+                assert_eq!(scale.row_height(), tile_h, "{style:?}/{panel:?}");
+                assert_eq!(scale.row_radius(), expected_row_r, "{style:?}/{panel:?}");
+                assert_eq!(scale.padding(), expected_pad, "{style:?}/{panel:?}");
+                assert_eq!(scale.corner_radius(), expected_outer, "{style:?}/{panel:?}");
+                assert_eq!(scale.corner_radius(), scale.row_radius() + scale.padding());
+                let placement = drawer.placement_in(&input, [1800.0, 1200.0], &[300.0], None).unwrap();
+                assert_eq!(placement.corner_radius(), expected_outer, "{style:?}/{panel:?}");
+                let conn = placement.connection().expect("drawer join");
+                assert!(conn.square_corners.iter().any(|&v| v), "{style:?}/{panel:?}");
+                assert_eq!(placement.source_corners(Bounds {
+                    x: placement.anchor.x - 4.0,
+                    y: placement.anchor.y - 4.0,
+                    width: placement.anchor.width + 8.0,
+                    height: placement.anchor.height + 8.0,
+                }), match placement.direction {
+                    Edge::Top => [true, true, false, false],
+                    Edge::Right => [false, true, true, false],
+                    Edge::Bottom => [false, false, true, true],
+                    Edge::Left => [true, false, false, true],
+                });
+            }
+        }
+        for (size, tile_h, expected_row_r, expected_pad, expected_outer) in [
+            (HeaderSize::Small, 36.0_f32, 18.0_f32, 8.0_f32, 26.0_f32),
+            (HeaderSize::Medium, 48.0, 24.0, 11.0, 35.0),
+            (HeaderSize::Large, 60.0, 30.0, 13.0, 43.0),
+        ] {
+            let mut layout = DockLayout::default();
+            layout.header.size = size;
+            layout.header.add(HeaderZone::Left, None, &[
+                HeaderItem::Tool { control: ToolbarControl::Panel { panel: Panel::FilterTypes } },
+                HeaderItem::Tool { control: ToolbarControl::Panel { panel: Panel::ToolSettings } },
+            ]).unwrap();
+            for panel in [Panel::FilterTypes, Panel::ToolSettings] {
+                let id = layout.header.entries().find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Panel { panel } }).unwrap().id;
+                layout.header_presentation = HeaderPresentation {
+                    height: tile_h + 12.0,
+                    items: vec![HeaderItemBounds { id, bounds: Bounds { x: 400.0, y: 6.0, width: tile_h, height: tile_h } }],
+                    menu: None,
+                };
+                let drawer = ContentDrawer::for_header(&layout, id).unwrap();
+                let scale = drawer.tile_scale(&layout, [1800.0, 1200.0]).expect("header tile scale");
+                assert_eq!(scale.row_height(), tile_h, "{size:?}/{panel:?}");
+                assert_eq!(scale.row_radius(), expected_row_r, "{size:?}/{panel:?}");
+                assert_eq!(scale.padding(), expected_pad, "{size:?}/{panel:?}");
+                assert_eq!(scale.corner_radius(), expected_outer, "{size:?}/{panel:?}");
+                let placement = drawer.placement(&layout, [1800.0, 1200.0], &[300.0]).unwrap();
+                assert_eq!(placement.corner_radius(), expected_outer, "{size:?}/{panel:?}");
+                let conn = placement.connection().expect("header drawer join");
+                assert_eq!(conn.square_corners, [true, false, false, false]);
+                let shifted = DrawerPlacement {
+                    bounds: Bounds { x: placement.anchor.x - (expected_outer + 3.0), ..placement.bounds },
+                    ..placement
+                };
+                let shifted_conn = shifted.connection().unwrap();
+                assert_eq!(shifted_conn.square_corners, [false; 4]);
+                assert_eq!(shifted_conn.radii, [3.0, 6.0]);
+            }
+        }
     }
 }

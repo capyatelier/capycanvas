@@ -75,7 +75,7 @@ fn chips_and_tiles() -> Vec<Row> {
         src!("chip.badge.height", "label.badge font .85em line + padding 0 (adw label line-height)", |_d| n(16.0), C, "pub const STATS_CHIP_HEIGHT: f32 = 16.0;", |_d| n(16.0)),
         src!("tile.preset.hover", ".dock-panel .size-preset:hover (flat 7%)", |_d| n(0.07), C, "c.text.with_alpha(0.06)", |_d| n(0.06)),
         src!("tile.preset.press", ".dock-panel .size-preset:active (flat 16%)", |_d| n(0.16), C, "c.text.with_alpha(0.12)", |_d| n(0.12)),
-        src!("tile.preset.radius", ".dock-panel .size-preset border-radius calc(var(--tile-radius)*fit)", |_d| n(fit(18.0)), C, ".radius(m.radius.surface)\n            .shape(ShapeKind::Squircle)\n            .finish();\n    }\n    let inset = layer_ui::BRUSH_SIZE_LABEL_INSET;", |d| n(d.theme.metrics.radius.surface * CORNER_FIT)),
+        src!("tile.preset.radius", ".dock-panel .size-preset border-radius calc(var(--tile-radius)*fit)", |_d| n(fit(18.0)), C, "let radius = if m.drawer.tile_scale.is_some() { m.drawer.row_radius } else { m.radius.surface };\n        ctx.declare(rect)\n            .fill(fill)\n            .radius(radius)\n            .shape(ShapeKind::Squircle)\n            .finish();", |d| n(d.theme.metrics.radius.surface * CORNER_FIT)),
         row!("tile.preset.selected", ".choice-grid button:checked / .size-preset selected var(--glass-selection)", |d| c(d.glass(d.pal.glass.selection)), |d| c(d.theme.palette.selection)),
         row!("tile.radius.small", ".toolbar-controls button.tile-button border-radius calc(var(--tile-radius)*fit) 18", |_d| n(fit(18.0)), |d| n(d.theme.metrics.tile_size * 0.5 * CORNER_FIT)),
         row!("tile.size", ".collapsed-column .tile-button min-width 36px", |_d| n(36.0), |d| n(d.theme.metrics.tile_size)),

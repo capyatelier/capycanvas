@@ -176,7 +176,7 @@ impl PanelPart {
     }
 }
 
-fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
+pub(crate) fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
     use layer_ui_kit::components::{
         charts::{AdjustmentsLayout, BrushSizeGrid, PalettePanelRects, ScopePanelRects, stats_content_height},
         controls::ToolSetLayout, panel_layout::ListPanel,

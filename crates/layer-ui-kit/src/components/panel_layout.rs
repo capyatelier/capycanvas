@@ -3,7 +3,7 @@ use ctk_scene::Rect;
 use layer_ui::{NAVIGATOR_COMMANDS, PanelScrollMeasurement};
 use crate::CapyMetrics;
 use crate::metrics::{adjustments, filter_types, layers, navigator, proof};
-use super::charts::{PROOF_SEGMENTED_HEIGHT, ProofPrintLayout};
+use super::charts::ProofPrintLayout;
 
 pub struct PanelMeasurementStyle {
     context: layer_ui::PanelMetricContext,
@@ -93,8 +93,16 @@ impl ListPanel {
         }))
     }
 
+    fn filter_row_metrics(m: &CapyMetrics) -> (f32, f32) {
+        m.drawer.tile_scale.map_or(
+            (filter_types::ROW_HEIGHT, m.spacing.xs),
+            |scale| (scale.row_height(), m.drawer.set_row_gap),
+        )
+    }
+
     pub fn filter_types_height(rows: usize, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
-        (2. * m.spacing.panel_inset + rows as f32 * (filter_types::ROW_HEIGHT + m.spacing.xs), None)
+        let (row_h, gap) = Self::filter_row_metrics(m);
+        (2. * m.spacing.panel_inset + rows as f32 * (row_h + gap), None)
     }
 
     pub fn navigator_height(width: f32, document: [u32; 2], m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
@@ -141,7 +149,8 @@ impl ListPanelLayout {
         place(self.content, Span::FILL, Span::start(m.spacing.md, m.typography.body.line_height))
     }
     pub fn filter_rows(&self, count: usize, m: &CapyMetrics) -> VirtualList {
-        VirtualList::new(count, filter_types::ROW_HEIGHT + m.spacing.xs, filter_types::ROW_HEIGHT)
+        let (row_h, gap) = ListPanel::filter_row_metrics(m);
+        VirtualList::new(count, row_h + gap, row_h)
     }
     pub fn navigator_buttons(&self, m: &CapyMetrics) -> impl Iterator<Item = Rect> {
         let grid = Grid::new(NAVIGATOR_COMMANDS.len(), self.controls.height).gap(m.spacing.sm, 0.0).min_cell(navigator::MIN_BUTTON_WIDTH);
@@ -211,29 +220,38 @@ pub struct ProofPanelLayout {
 
 impl ProofPanelLayout {
     pub fn natural_height(inner_width: f32, mode: layer_ui::ProofMode, has_status: bool, m: &CapyMetrics) -> f32 {
+        let pad = m.spacing.panel_inset;
+        let dial_max = m.drawer_scaled(proof::DIAL_MAX);
+        let sliders_extra = m.drawer_scaled(proof::MEASURE_SLIDERS_EXTRA);
         let content = match mode {
             layer_ui::ProofMode::Off => 0.,
-            layer_ui::ProofMode::Sdr => inner_width.clamp(proof::DIAL_MIN, proof::DIAL_MAX) + proof::MEASURE_SLIDERS_EXTRA,
+            layer_ui::ProofMode::Sdr => inner_width.clamp(proof::DIAL_MIN, dial_max) + sliders_extra,
             layer_ui::ProofMode::Print => ProofPrintLayout::height(m, has_status),
         };
-        proof::PAD * 2.0 + PROOF_SEGMENTED_HEIGHT + m.spacing.sm + content
+        pad * 2.0 + m.control_height + m.spacing.sm + content
     }
     pub fn new(body: Rect, m: &CapyMetrics) -> Option<Self> {
         if body.width < proof::MIN_BODY_WIDTH || body.height < Self::natural_height(body.width, layer_ui::ProofMode::Off, false, m) { return None; }
-        let across = Span::inset(proof::PAD, proof::MIN_AVAIL_WIDTH);
-        let modes = place(body, across, Span::start(proof::PAD, PROOF_SEGMENTED_HEIGHT));
-        let content = place(body, across, Span::Fill { before: proof::PAD + modes.height + m.spacing.sm, after: proof::PAD, min: 0.0 });
+        let pad = m.spacing.panel_inset;
+        let across = Span::inset(pad, proof::MIN_AVAIL_WIDTH);
+        let modes = place(body, across, Span::start(pad, m.control_height));
+        let content = place(body, across, Span::Fill { before: pad + modes.height + m.spacing.sm, after: pad, min: 0.0 });
         Some(Self { modes, content })
     }
     pub fn sdr(&self, m: &CapyMetrics) -> (Rect, impl Iterator<Item = Rect>) {
-        let sliders = self.content.height >= proof::SLIDERS_MIN_BODY_HEIGHT - PROOF_SEGMENTED_HEIGHT;
-        let reserve = if sliders { proof::SLIDERS_RESERVE_HEIGHT } else { 0.0 };
-        let size = self.content.width.min((self.content.height - reserve).max(proof::DIAL_MIN)).clamp(proof::DIAL_MIN, proof::DIAL_MAX);
+        let pad = m.spacing.panel_inset;
+        let dial_max = m.drawer_scaled(proof::DIAL_MAX);
+        let slider_h = m.drawer_scaled(proof::SLIDER_HEIGHT);
+        let reserve_h = m.drawer_scaled(proof::SLIDERS_RESERVE_HEIGHT);
+        let min_body_h = m.drawer_scaled(proof::SLIDERS_MIN_BODY_HEIGHT);
+        let sliders = self.content.height >= min_body_h - m.control_height;
+        let reserve = if sliders { reserve_h } else { 0.0 };
+        let size = self.content.width.min((self.content.height - reserve).max(proof::DIAL_MIN)).clamp(proof::DIAL_MIN, dial_max);
         let dial = place(self.content, Span::Center { size }, Span::start(0.0, size));
-        let available = self.content.max_y() + proof::PAD - m.spacing.sm;
-        let step = proof::SLIDER_HEIGHT + m.spacing.sm;
+        let available = self.content.max_y() + pad - m.spacing.sm;
+        let step = slider_h + m.spacing.sm;
         let rows = (0..).map(move |index| Rect::new(self.content.x, dial.max_y() + m.spacing.lg + index as f32 * step,
-            self.content.width, proof::SLIDER_HEIGHT)).take_while(move |r| sliders && r.max_y() <= available);
+            self.content.width, slider_h)).take_while(move |r| sliders && r.max_y() <= available);
         (dial, rows)
     }
 }

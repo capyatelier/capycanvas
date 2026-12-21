@@ -570,8 +570,6 @@ pub fn paint_toolbar_option_compact_number<T, O>(
         .finish();
 }
 
-const LIST_TEXT_SPAN: Span = Span::Fill { before: 32.0, after: 8.0, min: 16.0 };
-
 struct IconLabelRow<'a> {
     rect: Rect,
     icon_x: f32,
@@ -940,7 +938,7 @@ pub fn paint_tool_set_row_styled<T, O>(
             icon_sz: m.icon.lg,
             icon,
             icon_tint: fg,
-            text_x: Span::Fill { before: 32.0, after: 8.0 + dot_pad, min: 16.0 },
+            text_x: Span::Fill { before: m.spacing.lg + m.icon.lg + m.spacing.sm, after: m.spacing.lg + dot_pad, min: 16.0 },
             text_y: Span::Center { size: m.typography.header.line_height },
             label,
             text_style: m.typography.header,
@@ -1073,7 +1071,7 @@ pub fn paint_filter_type_row<T, O>(
             icon_sz: m.icon.md,
             icon,
             icon_tint: if selected { c.accent } else { c.text },
-            text_x: LIST_TEXT_SPAN,
+            text_x: Span::Fill { before: m.spacing.xl + m.icon.md + m.spacing.md, after: m.spacing.lg, min: 16.0 },
             text_y: Span::Center { size: m.typography.body.line_height },
             label,
             text_style: m.typography.body,
@@ -1327,6 +1325,11 @@ impl ToolSetLayout {
         m: &CapyMetrics,
         mut measure: impl FnMut(&str, TypeStyle) -> f32,
     ) -> Self {
+        let scaled = m.drawer.tile_scale.is_some();
+        let group_height = if scaled { m.drawer.set_row_height } else { pres.group_height };
+        let plain_height = if scaled { m.drawer.set_row_height } else { pres.plain_height };
+        let spacing = if scaled { m.drawer.set_row_gap } else { pres.spacing };
+        let gap = if scaled { m.spacing.md } else { pres.gap };
         let extra = m.icon.md + m.spacing.md * 2.0 + m.spacing.sm * 2.0;
         let has_plus = !pres.groups_are_rows && pres.groups.iter().any(|g| g.set_key().is_some());
         let mut natural: Vec<f32> = pres
@@ -1335,7 +1338,7 @@ impl ToolSetLayout {
             .map(|g| (measure(g.label.as_ref(), m.typography.body) + extra).max(m.control_height))
             .collect();
         if has_plus {
-            natural.push(crate::metrics::brush_library::PLUS_CHIP_WIDTH);
+            natural.push(if scaled { m.drawer.plus_chip_width } else { crate::metrics::brush_library::PLUS_CHIP_WIDTH });
         }
         let col_widths = tool_set_columns(width, &natural, pres.groups_are_rows);
         let col_count = col_widths.len().max(1);
@@ -1344,40 +1347,40 @@ impl ToolSetLayout {
         let groups_block_h = if total_chips == 0 {
             0.0
         } else {
-            group_rows as f32 * pres.group_height
-                + group_rows.saturating_sub(1) as f32 * pres.spacing
+            group_rows as f32 * group_height
+                + group_rows.saturating_sub(1) as f32 * spacing
         };
         let has_divider = total_chips > 0 && !pres.subtools.is_empty();
         let groups_h = if has_divider {
-            groups_block_h + pres.gap * 2.0 + m.spacing.separator
+            groups_block_h + gap * 2.0 + m.spacing.separator
         } else {
             groups_block_h
         };
         let count = pres.subtools.len();
         let preview_count = pres.subtools.iter().filter(|i| i.preview.is_some()).count();
         let plain_count = count - preview_count;
-        let gaps = count.saturating_sub(1) as f32 * pres.spacing;
+        let gaps = count.saturating_sub(1) as f32 * spacing;
         let sub_row_h = if preview_count > 0 {
             let [minimum, natural] = TOOL_PREVIEW_METRICS.heights(m.control_height);
-            let plain_h = plain_count as f32 * pres.plain_height;
+            let plain_h = plain_count as f32 * plain_height;
             available_height.map_or(natural, |height| {
                 ((height - groups_h - gaps - plain_h) / preview_count as f32).clamp(minimum, natural)
             })
         } else {
-            pres.plain_height
+            plain_height
         };
-        let sub_rows = SubRows::new(pres.subtools, sub_row_h, pres.plain_height, pres.spacing);
+        let sub_rows = SubRows::new(pres.subtools, sub_row_h, plain_height, spacing);
         Self {
             col_widths,
-            group_row_h: pres.group_height,
-            group_gap: pres.spacing,
+            group_row_h: group_height,
+            group_gap: spacing,
             groups_block_h,
             has_plus,
             has_divider,
-            divider_gap: pres.gap,
+            divider_gap: gap,
             groups_h,
             sub_row_h,
-            sub_stride: sub_row_h + pres.spacing,
+            sub_stride: sub_row_h + spacing,
             sub_count: count,
             sub_rows,
         }
@@ -1518,7 +1521,8 @@ impl<'a> ToolSetMounted<'a> {
             }
             if group && let Some((l, vp)) = geometry && l.has_plus && !l.col_widths.is_empty() {
                 let mut rect = l.group_cell_rect(self.content, items.len());
-                rect.width = crate::metrics::brush_library::PLUS_CHIP_WIDTH.min(rect.width);
+                let plus_w = if m.drawer.tile_scale.is_some() { m.drawer.plus_chip_width } else { crate::metrics::brush_library::PLUS_CHIP_WIDTH };
+                rect.width = plus_w.min(rect.width);
                 if declares || ctk::in_scroll_hit_range(rect.translate(0.0, -scroll_y), vp) {
                     visit(ToolSetPart::Plus(rect));
                 }
@@ -1573,20 +1577,21 @@ pub struct ToolSettingsList<'a> {
     rows: &'a [ToolPanelRow],
     width: f32,
     gap: f32,
+    metrics: &'a CapyMetrics,
 }
 
 impl<'a> ToolSettingsList<'a> {
-    pub fn viewport(body: Rect) -> Option<Rect> {
+    pub fn viewport(body: Rect, m: &CapyMetrics) -> Option<Rect> {
         (body.width >= tsm::MIN_BODY_SIZE && body.height >= tsm::MIN_BODY_SIZE).then(||
-            place(body, Span::inset(tsm::PAD, tsm::MIN_VIEWPORT_WIDTH), Span::inset(tsm::PAD, tsm::MIN_VIEWPORT_HEIGHT)))
+            place(body, Span::inset(m.spacing.panel_inset, tsm::MIN_VIEWPORT_WIDTH), Span::inset(m.spacing.panel_inset, tsm::MIN_VIEWPORT_HEIGHT)))
     }
 
-    pub fn new(rows: &'a [ToolPanelRow], width: f32, gap: f32) -> Self {
-        Self { rows, width, gap }
+    pub fn new(rows: &'a [ToolPanelRow], width: f32, metrics: &'a CapyMetrics) -> Self {
+        Self { rows, width, gap: metrics.spacing.sm, metrics }
     }
 
     fn row_extent(&self, row: &ToolPanelRow, top: f32) -> (f32, f32) {
-        let height = tool_row_height(row, self.width, self.gap);
+        let height = tool_row_height(row, self.width, self.metrics);
         (height, top + height + self.gap)
     }
 
@@ -1599,7 +1604,7 @@ impl<'a> ToolSettingsList<'a> {
         viewport: Rect,
     ) -> (Self, Rect, Option<(usize, &'a ToolPanelRow, Rect)>) {
         if self.height() <= viewport.height {
-            return (Self::new(self.rows, self.width, self.gap), viewport, None);
+            return (Self::new(self.rows, self.width, self.metrics), viewport, None);
         }
         let Some(footer_row) = self.rows.last().filter(|row| {
             matches!(
@@ -1610,12 +1615,12 @@ impl<'a> ToolSettingsList<'a> {
                 }
             )
         }) else {
-            return (Self::new(self.rows, self.width, self.gap), viewport, None);
+            return (Self::new(self.rows, self.width, self.metrics), viewport, None);
         };
-        let footer_h = tool_row_height(footer_row, viewport.width, self.gap);
+        let footer_h = tool_row_height(footer_row, viewport.width, self.metrics);
         let reserved = footer_h + self.gap;
-        if viewport.height <= reserved + tsm::CHECK_HEIGHT {
-            return (Self::new(self.rows, self.width, self.gap), viewport, None);
+        if viewport.height <= reserved + self.metrics.control_height {
+            return (Self::new(self.rows, self.width, self.metrics), viewport, None);
         }
         let scroll_rect = Rect::new(
             viewport.x,
@@ -1631,13 +1636,13 @@ impl<'a> ToolSettingsList<'a> {
         );
         let split = self.rows.len() - 1;
         (
-            Self::new(&self.rows[..split], scroll_rect.width, self.gap),
+            Self::new(&self.rows[..split], scroll_rect.width, self.metrics),
             scroll_rect,
             Some((split, footer_row, footer_rect)),
         )
     }
 
-    pub fn fields(&self, viewport: Rect, scroll: f32, m: &CapyMetrics, mut visit: impl FnMut(usize, Rect, ToolField<'a>)) {
+    pub fn fields(&self, viewport: Rect, scroll: f32, mut visit: impl FnMut(usize, Rect, ToolField<'a>)) {
         const OVERSCAN: f32 = 80.;
         let mut top = 0.;
         for (i, row) in self.rows.iter().enumerate() {
@@ -1645,7 +1650,7 @@ impl<'a> ToolSettingsList<'a> {
             let (height, next_top) = self.row_extent(row, top);
             if top + height >= scroll - OVERSCAN {
                 let rect = Rect::new(viewport.x, viewport.y + top, self.width, height);
-                place_tool_row(row, rect, m, |bounds, field| visit(i, bounds, field));
+                place_tool_row(row, rect, self.metrics, |bounds, field| visit(i, bounds, field));
             }
             top = next_top;
         }
@@ -1660,35 +1665,42 @@ fn number_style(entry: ToolPanelEntry) -> ToolNumberStyle {
     if entry == ToolPanelEntry::Slider { ToolNumberStyle::Panel } else { ToolNumberStyle::Inline }
 }
 
-pub fn tool_row_height(row: &ToolPanelRow, width: f32, gap: f32) -> f32 {
+pub fn tool_row_height(row: &ToolPanelRow, width: f32, m: &CapyMetrics) -> f32 {
     use ToolPanelRow as R;
+    let gap = m.spacing.sm;
+    let number_h = m.drawer_scaled(NUMBER_ROW_HEIGHT);
+    let range_h = m.drawer_scaled(RANGE_ROW_HEIGHT);
+    let btn_size = m.control_height;
+    let segmented_h = m.drawer_scaled(tsm::SEGMENTED_HEIGHT);
+    let choice_h = if m.drawer.tile_scale.is_some() { m.typography.label.line_height + btn_size } else { tsm::CHOICE_HEIGHT };
+    let measure_row_h = m.drawer_scaled(tsm::MEASURE_ROW_HEIGHT);
     match row {
         R::Heading { .. } => tsm::HEADING_HEIGHT,
-        R::Number(_) => NUMBER_ROW_HEIGHT,
-        R::Range { .. } => RANGE_ROW_HEIGHT,
+        R::Number(_) => number_h,
+        R::Range { .. } => range_h,
         R::Grid { choice: ToolOption::Choice { items, columns, .. }, numbers } => {
-            let grid_h = stacked(items.len().div_ceil(columns.unwrap_or(1).max(1) as usize).max(1), tsm::SEG_BTN_SIZE, gap);
-            let set_h = stacked(numbers.len(), NUMBER_ROW_HEIGHT, gap);
+            let grid_h = stacked(items.len().div_ceil(columns.unwrap_or(1).max(1) as usize).max(1), btn_size, gap);
+            let set_h = stacked(numbers.len(), number_h, gap);
             if width < MIN_BESIDE_WIDTH { grid_h + gap + set_h } else { grid_h.max(set_h) }
         }
         R::Grid { choice, .. } | R::Option(choice, _) => match choice {
-            ToolOption::Choice { labeled: true, segmented: true, .. } | ToolOption::Choice { segmented: true, columns: None, .. } => tsm::SEGMENTED_HEIGHT,
+            ToolOption::Choice { labeled: true, segmented: true, .. } | ToolOption::Choice { segmented: true, columns: None, .. } => segmented_h,
             ToolOption::Choice { columns: Some(cols), items, .. } =>
-                tsm::HEADING_HEIGHT + stacked(items.len().div_ceil((*cols).max(1) as usize).max(1), tsm::SEG_BTN_SIZE, gap),
-            ToolOption::Choice { .. } => tsm::CHOICE_HEIGHT,
+                tsm::HEADING_HEIGHT + stacked(items.len().div_ceil((*cols).max(1) as usize).max(1), btn_size, gap),
+            ToolOption::Choice { .. } => choice_h,
             ToolOption::Checklist { label, items, .. } =>
-                (if label.is_empty() { 0. } else { tsm::HEADING_HEIGHT + gap }) + stacked(items.len(), tsm::CHECK_HEIGHT, gap),
-            ToolOption::Gradient(_) => gradient_editor_height(&crate::CAPY_METRICS),
-            ToolOption::Numeric(_) => NUMBER_ROW_HEIGHT,
-            ToolOption::Range { .. } => RANGE_ROW_HEIGHT,
-            ToolOption::Action { .. } => tsm::CHECK_HEIGHT,
+                (if label.is_empty() { 0. } else { tsm::HEADING_HEIGHT + gap }) + stacked(items.len(), btn_size, gap),
+            ToolOption::Gradient(_) => gradient_editor_height(m),
+            ToolOption::Numeric(_) => number_h,
+            ToolOption::Range { .. } => range_h,
+            ToolOption::Action { .. } => btn_size,
             ToolOption::Property { .. } | ToolOption::Levels { .. } => 0.,
         },
-        R::Sampler { source, .. } => (1 + usize::from(source.is_some())) as f32 * tsm::MEASURE_ROW_HEIGHT - gap,
-        R::Modes { .. } | R::Buttons { .. } => tsm::SEGMENTED_HEIGHT,
-        R::SelectMenu { .. } => tsm::SEG_BTN_SIZE,
-        R::Dropdown { .. } | R::Segmented { .. } => tsm::CHOICE_HEIGHT,
-        R::Check(_) | R::Button(_) => tsm::CHECK_HEIGHT,
+        R::Sampler { source, .. } => (1 + usize::from(source.is_some())) as f32 * measure_row_h - gap,
+        R::Modes { .. } | R::Buttons { .. } => segmented_h,
+        R::SelectMenu { .. } => btn_size,
+        R::Dropdown { .. } | R::Segmented { .. } => choice_h,
+        R::Check(_) | R::Button(_) => btn_size,
     }
 }
 
@@ -1702,12 +1714,13 @@ pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mu
         Rect::new(rect.x, rect.y + m.typography.label.line_height, rect.width, height)
     };
     let segmented = ToolControlStyle::Segmented { vertical: false };
+    let btn_size = m.control_height;
     match row {
         R::Heading { text, .. } => field(place(rect, Span::FILL, Span::start(tsm::HEADING_TOP_OFFSET, m.typography.sm.line_height)), F::Text(text, TextRole::SectionHeading)),
         R::Number(n) => field(rect, F::Number(&n.setting, number_style(n.entry), n.reset.as_ref())),
         R::Range { label, bounds, .. } => field(rect, F::Range(label, [&bounds[0].setting, &bounds[1].setting], false)),
         R::Grid { choice: ToolOption::Choice { items, columns: Some(columns), .. }, numbers } => {
-            let (grid, slots) = beside_row_rects(rect, (*columns).max(1) as usize, items.len(), numbers.len(), m.spacing.sm, m.spacing.lg);
+            let (grid, slots) = beside_row_rects(rect, (*columns).max(1) as usize, items.len(), numbers.len(), m);
             field(grid, F::Buttons(ToolChoices::Items(items), ToolControlStyle::Grid { columns: *columns as usize }, 8));
             for (n, r) in numbers.iter().zip(slots) { field(r, F::Number(&n.setting, number_style(n.entry), n.reset.as_ref())); }
         }
@@ -1723,10 +1736,10 @@ pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mu
                     } else { rect };
                     (r, F::Buttons(choices, segmented, 4))
                 } else if let Some(columns) = columns {
-                    let height = (rect.height - m.typography.label.line_height).max(tsm::SEG_BTN_SIZE);
+                    let height = (rect.height - m.typography.label.line_height).max(btn_size);
                     (titled(&mut field, label, height, reset), F::Buttons(choices, ToolControlStyle::Grid { columns: *columns as usize }, 8))
                 } else {
-                    (titled(&mut field, label, tsm::SEG_BTN_SIZE, reset), F::Menu(label, choices, 5, CapyMenuButton::ChoiceField))
+                    (titled(&mut field, label, btn_size, reset), F::Menu(label, choices, 5, CapyMenuButton::ChoiceField))
                 };
                 field(r, control);
             }
@@ -1736,7 +1749,7 @@ pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mu
                     rect.y + tsm::HEADING_HEIGHT + m.spacing.sm
                 };
                 for (i, item) in items.iter().enumerate() {
-                    let r = Rect::new(rect.x, top + i as f32 * (tsm::CHECK_HEIGHT + m.spacing.sm), rect.width, tsm::CHECK_HEIGHT);
+                    let r = Rect::new(rect.x, top + i as f32 * (btn_size + m.spacing.sm), rect.width, btn_size);
                     field(r, F::Buttons(ToolChoices::One(ToolChoiceItem::Choice(item)), ToolControlStyle::Check { compact: false }, 1));
                 }
             }
@@ -1747,11 +1760,11 @@ pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mu
         R::Modes { items, .. } => field(rect, F::Buttons(ToolChoices::Panel(items), segmented, 7)),
         R::SelectMenu { label } => field(rect, F::SelectMenu(label)),
         R::Dropdown { label, items, reset, .. } => {
-            let r = titled(&mut field, label, tsm::SEG_BTN_SIZE, reset.as_ref());
+            let r = titled(&mut field, label, btn_size, reset.as_ref());
             field(r, F::Menu(label, ToolChoices::Panel(items), 6, CapyMenuButton::ChoiceField));
         }
         R::Segmented { label, items, reset, .. } => {
-            let r = titled(&mut field, label, tsm::SEG_BTN_SIZE, reset.as_ref());
+            let r = titled(&mut field, label, btn_size, reset.as_ref());
             field(r, F::Buttons(ToolChoices::Panel(items), segmented, 12));
         }
         R::Check(item) => field(rect, F::Buttons(ToolChoices::One(ToolChoiceItem::Panel(item)), ToolControlStyle::Check { compact: false }, 2)),
@@ -1839,7 +1852,8 @@ pub fn labeled_segmented_rects(
     count: usize,
     m: &CapyMetrics,
 ) -> (Rect, Rect) {
-    let seg_w = (count.max(1) as f32 * tsm::SEG_BTN_SIZE)
+    let btn_size = m.control_height;
+    let seg_w = (count.max(1) as f32 * btn_size)
         .min(rect.width * tsm::LABELED_SEG_MAX_RATIO);
     let lh = m.typography.body.line_height;
     let label_r = Rect::new(
@@ -1850,9 +1864,9 @@ pub fn labeled_segmented_rects(
     );
     let seg_r = Rect::new(
         rect.max_x() - seg_w,
-        rect.y + (rect.height - tsm::SEG_BTN_SIZE) * 0.5,
+        rect.y + (rect.height - btn_size) * 0.5,
         seg_w,
-        tsm::SEG_BTN_SIZE,
+        btn_size,
     );
     (label_r, seg_r)
 }
@@ -1862,35 +1876,37 @@ pub fn beside_row_rects(
     cols: usize,
     item_count: usize,
     setting_count: usize,
-    gap: f32,
-    spacing_lg: f32,
+    m: &CapyMetrics,
 ) -> (Rect, Vec<Rect>) {
     let cols = cols.max(1);
+    let gap = m.spacing.sm;
+    let btn_size = m.control_height;
+    let number_h = m.drawer_scaled(NUMBER_ROW_HEIGHT);
     let grid_rows = item_count.div_ceil(cols).max(1);
-    let grid_h = grid_rows as f32 * tsm::SEG_BTN_SIZE
+    let grid_h = grid_rows as f32 * btn_size
         + grid_rows.saturating_sub(1) as f32 * gap;
     if rect.width < MIN_BESIDE_WIDTH {
         let grid_r = Rect::new(rect.x, rect.y, rect.width, grid_h);
         let mut y = rect.y + grid_h + gap;
         let rows = (0..setting_count)
             .map(|_| {
-                let r = Rect::new(rect.x, y, rect.width, NUMBER_ROW_HEIGHT);
-                y += NUMBER_ROW_HEIGHT + gap;
+                let r = Rect::new(rect.x, y, rect.width, number_h);
+                y += number_h + gap;
                 r
             })
             .collect();
         return (grid_r, rows);
     }
-    let grid_w = (cols as f32 * tsm::SEG_BTN_SIZE + cols.saturating_sub(1) as f32 * gap)
+    let grid_w = (cols as f32 * btn_size + cols.saturating_sub(1) as f32 * gap)
         .min(rect.width * 0.5);
     let grid_r = Rect::new(rect.x, rect.y + (rect.height - grid_h).max(0.0) * 0.5, grid_w, grid_h);
-    let sx = grid_r.max_x() + spacing_lg;
+    let sx = grid_r.max_x() + m.spacing.lg;
     let sw = (rect.max_x() - sx).max(tsm::LABELED_SEG_LABEL_MIN_WIDTH);
     let mut y = rect.y;
     let rows = (0..setting_count)
         .map(|_| {
-            let r = Rect::new(sx, y, sw, NUMBER_ROW_HEIGHT);
-            y += NUMBER_ROW_HEIGHT + gap;
+            let r = Rect::new(sx, y, sw, number_h);
+            y += number_h + gap;
             r
         })
         .collect();
@@ -1904,8 +1920,8 @@ pub fn labeled_control_rows<'a, T, O, I: ExactSizeIterator<Item = &'a str>>(
     let font = theme.metrics.typography.body;
     let min = ctx.measure_text("0", font, None).width * PANEL_CONTROL_METRICS.label_width_chars as f32;
     let label_width = labels.map(|label| ctx.measure_text(label, font, None).width).fold(min, f32::max).min(viewport.width);
-    let height = PANEL_CONTROL_METRICS.control_height;
-    let spacing = layer_ui::PANEL_CONTROL_SPACING;
+    let height = theme.metrics.control_height;
+    let spacing = theme.metrics.spacing.sm;
     (0..count).map(move |i| {
         let y = viewport.y + i as f32 * (height + spacing);
         let label = Rect::new(viewport.x, y, label_width, height);

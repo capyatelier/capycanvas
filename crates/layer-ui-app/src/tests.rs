@@ -20938,7 +20938,7 @@ fn layers_drawer_reveal_compact_scale_deep_name_properties_targets_and_gestures(
         assert!(built.scene.display_list.commands.iter().any(|c| match c {
             DrawCmd::GlassPanel { rect, radii, transform, .. } => {
                 let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
-                (wr.width - layers_drawer_r.width).abs() < 1.0 && radii.0.iter().any(|&r| (r - 18.0).abs() < 0.01)
+                (wr.width - layers_drawer_r.width).abs() < 1.0 && radii.0.iter().any(|&r| (r - 26.0).abs() < 0.01)
             }
             _ => false,
         }));
@@ -20956,7 +20956,7 @@ fn layers_drawer_reveal_compact_scale_deep_name_properties_targets_and_gestures(
         assert!(built.scene.display_list.commands.iter().any(|c| match c {
             DrawCmd::GlassPanel { rect, radii, transform, .. } => {
                 let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
-                (wr.width - brush_drawer_r.width).abs() < 1.0 && radii.0.iter().any(|&r| (r - 18.0).abs() < 0.01)
+                (wr.width - brush_drawer_r.width).abs() < 1.0 && radii.0.iter().any(|&r| (r - 26.0).abs() < 0.01)
             }
             _ => false,
         }));
@@ -21473,7 +21473,7 @@ fn color_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() {
         let _ = host.build_scene(header_vp, 1.0, Some(dark), 900_000_000);
         let choice_id = format!("palette-choice-{}", snap.brush.color_library.active);
         let choice_r = author_bounds(&host, &choice_id);
-        assert_eq!(choice_r.height, scale.layer_action_button(), "header {header_size:?} palette choice row height");
+        assert_eq!(choice_r.height, scale.row_height(), "header {header_size:?} palette choice row height");
         let choice_click = host.pointer_click([choice_r.x + choice_r.width * 0.5, choice_r.y + choice_r.height * 0.5], header_vp, 950_000_000);
         assert!(
             choice_click.ui_actions().any(|a| matches!(a, UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::SelectPalette { .. } } })),
@@ -21741,7 +21741,7 @@ fn color_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() {
         }
         let browser_built = host.build_scene(toolbar_vp, 1.0, Some(true), 900_000_000);
         let choice_r = author_bounds(&host, &format!("palette-choice-{}", snap.brush.color_library.active));
-        assert_eq!(choice_r.height, 26.0, "standalone Small Palettes chooser rows must stay 26px");
+        assert_eq!(choice_r.height, 36.0, "standalone Small Palettes chooser rows match the 36px opener tile");
         let expected_search_r = layer_ui::squircle_radius(layer_ui::FIELD_METRICS.dialog_radius);
         let search_node = host.build_accessibility_tree().nodes.into_iter().find_map(|(_, n)| {
             (n.role() == accesskit::Role::SearchInput).then(|| n.bounds()).flatten()
@@ -21858,11 +21858,11 @@ fn color_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() {
                     let wr = world_rect_of_cmd(&cbuilt.scene, *rect, *transform);
                     (wr.x - cdrawer.x).abs() < 1.0
                         && (wr.width - cdrawer.width).abs() < 1.0
-                        && radii.0.iter().any(|&r| (r - 18.0).abs() < 0.01)
+                        && radii.0.iter().any(|&r| (r - 26.0).abs() < 0.01)
                 }
                 _ => false,
             }),
-            "compact Large toolbar Color drawer must downgrade to k=1 (18 px corners)"
+            "compact Large toolbar Color drawer must downgrade to k=1 (26 px corners)"
         );
     }
 
@@ -22564,4 +22564,160 @@ fn typing_a_filter_number_in_properties_commits_one_undo_step() {
     assert!((sigma_value(session.state()) - initial).abs() < 1e-3, "one undo restores prior sigma value");
     session.dispatch(UiAction::Invoke { command: CommandId::Redo }).unwrap();
     assert!((sigma_value(session.state()) - 12.0).abs() < 1e-3, "redo reapplies typed sigma value");
+}
+
+#[test]
+fn tile_and_header_opened_non_picker_drawers_paint_concentric_rows_without_clipping_or_overlap() {
+    use ctk_scene::Rect;
+    use layer_ui::{HeaderItem, HeaderSize, HeaderZone, TileStyle, ToolbarControl, WorkspaceState};
+
+    let viewport = [1800.0, 1200.0];
+    let inspect_list_drawer = |built: &crate::BuiltScene, drawer_r: Rect, opener_h: f32, expected_pad: f32, label: &str| {
+        let (drawer_idx, outer_r) = built.scene.display_list.commands.iter().enumerate().find_map(|(idx, c)| match c {
+            DrawCmd::GlassPanel { rect, radii, transform, .. } => {
+                let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                ((wr.x - drawer_r.x).abs() < 1.0 && (wr.width - drawer_r.width).abs() < 1.0)
+                    .then(|| (idx, radii.0.into_iter().fold(0.0_f32, f32::max)))
+            }
+            _ => None,
+        }).expect("painted drawer glass panel");
+        let drawer_cmds = &built.scene.display_list.commands[drawer_idx + 1..];
+        let (row_rect, row_r) = drawer_cmds.iter().find_map(|c| match c {
+            DrawCmd::QuadSdf { rect, radii, transform, .. } => {
+                let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                (wr.x > drawer_r.x && wr.max_x() < drawer_r.max_x()
+                    && wr.y > drawer_r.y && wr.max_y() < drawer_r.max_y()
+                    && (wr.height - opener_h).abs() < 1.0
+                    && radii.0[0] > 0.0)
+                    .then_some((wr, radii.0[0]))
+            }
+            _ => None,
+        }).unwrap_or_else(|| panic!("{label}: expected selected list row highlight at height {opener_h}"));
+        let gap = row_rect.x - drawer_r.x;
+        assert!((gap - expected_pad).abs() < 1.0, "{label}: gap {gap} != {expected_pad}");
+        assert!((row_r - opener_h * 0.5).abs() < 0.5, "{label}: row radius {row_r} != {}", opener_h * 0.5);
+        assert!(
+            (outer_r - (row_r + gap)).abs() < 0.5,
+            "{label}: outer radius {outer_r} must equal inner row radius {row_r} + gap {gap}"
+        );
+        let row_icons: Vec<Rect> = drawer_cmds.iter().filter_map(|c| match c {
+            DrawCmd::Icon { rect, transform, .. } => {
+                let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                (!wr.intersect(row_rect).is_empty()).then_some(wr)
+            }
+            _ => None,
+        }).collect();
+        let row_texts: Vec<Rect> = drawer_cmds.iter().filter_map(|c| match c {
+            DrawCmd::TextRun(run) => {
+                let wr = world_rect_of_cmd(&built.scene, run.rect, run.transform);
+                (!wr.intersect(row_rect).is_empty()).then_some(wr)
+            }
+            _ => None,
+        }).collect();
+        assert!(!row_icons.is_empty() && !row_texts.is_empty(), "{label}: row must paint icon and text");
+        for icon in &row_icons {
+            assert!(icon.y >= row_rect.y - 0.5 && icon.max_y() <= row_rect.max_y() + 0.5, "{label}: icon clips vertically: {icon:?} in {row_rect:?}");
+            for text in &row_texts {
+                assert!(icon.max_x() <= text.x + 0.5, "{label}: icon {icon:?} overlaps text {text:?}");
+                assert!(text.max_x() <= row_rect.max_x() + 0.5, "{label}: text clips right: {text:?} in {row_rect:?}");
+            }
+        }
+    };
+
+    for (style, expected_tile, expected_pad) in [
+        (TileStyle::Small, 36.0_f32, 8.0_f32),
+        (TileStyle::Medium, 54.0, 12.0),
+        (TileStyle::Large, 72.0, 16.0),
+    ] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1800, 1200], WorkspacePreset::Illustrator);
+        let mut layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+        let controls = [
+            ToolbarControl::Panel { panel: Panel::FilterTypes },
+            ToolbarControl::Panel { panel: Panel::ToolSettings },
+            ToolbarControl::Panel { panel: Panel::Sizes },
+            ToolbarControl::Panel { panel: Panel::Navigator },
+            ToolbarControl::Panel { panel: Panel::Proof },
+            ToolbarControl::Panel { panel: Panel::Histogram },
+            ToolbarControl::Panel { panel: Panel::Stats },
+        ];
+        let bar = layout.add_toolbar(None, "DrawerAudit", &controls).unwrap();
+        layout.set_tile_style(bar, style, viewport).unwrap();
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+        for (idx, control) in controls.iter().enumerate() {
+            let tile_id = snap.layout.workspace.layout.panel(bar).unwrap().tiles()[idx].id;
+            let tile_r = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+                Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == bar && t == tile_id => Some(*r),
+                _ => None,
+            }).expect("toolbar tile rect");
+            assert_eq!(tile_r.height, expected_tile);
+            let t = (idx as u64 + 1) * 1_000_000_000;
+            for a in host.pointer_click([tile_r.x + tile_r.width * 0.5, tile_r.y + tile_r.height * 0.5], viewport, t).into_ui_actions() {
+                session.dispatch(a).unwrap();
+            }
+            snap = apply_host_measurements(&mut session, viewport, 1.0, idx as u64 + 2);
+            host.update_snapshot(snap.clone(), t + 10_000_000);
+            let built = host.build_scene(viewport, 1.0, Some(true), t + 800_000_000);
+            let drawer_r = host.target_rect(TargetQuery::Drawer).expect("opened drawer");
+            let expected_outer = expected_tile * 0.5 + expected_pad;
+            let outer_r = built.scene.display_list.commands.iter().find_map(|c| match c {
+                DrawCmd::GlassPanel { rect, radii, transform, .. } => {
+                    let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                    ((wr.x - drawer_r.x).abs() < 1.0 && (wr.width - drawer_r.width).abs() < 1.0)
+                        .then(|| radii.0.into_iter().fold(0.0_f32, f32::max))
+                }
+                _ => None,
+            }).expect("drawer glass panel");
+            assert!(
+                (outer_r - expected_outer).abs() < 0.5,
+                "toolbar {style:?} {control:?}: outer {outer_r} != {expected_outer}"
+            );
+            if matches!(control, ToolbarControl::Panel { panel: Panel::FilterTypes }) {
+                inspect_list_drawer(&built, drawer_r, expected_tile, expected_pad, &format!("toolbar {style:?} FilterTypes"));
+            }
+            for a in host.pointer_click([tile_r.x + tile_r.width * 0.5, tile_r.y + tile_r.height * 0.5], viewport, t + 900_000_000).into_ui_actions() {
+                session.dispatch(a).unwrap();
+            }
+            snap = apply_host_measurements(&mut session, viewport, 1.0, idx as u64 + 100);
+            host.update_snapshot(snap.clone(), t + 910_000_000);
+            let _ = host.build_scene(viewport, 1.0, Some(true), t + 950_000_000);
+        }
+    }
+
+    for (header_size, expected_tile, expected_pad) in [
+        (HeaderSize::Small, 36.0_f32, 8.0_f32),
+        (HeaderSize::Medium, 48.0, 11.0),
+        (HeaderSize::Large, 60.0, 13.0),
+    ] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1800, 1200], WorkspacePreset::Illustrator);
+        let mut layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+        layout.header.size = header_size;
+        let control = ToolbarControl::Panel { panel: Panel::FilterTypes };
+        layout.header.add(HeaderZone::Left, None, &[HeaderItem::Tool { control }]).unwrap();
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let header_r = host.target_rect(TargetQuery::HeaderTool(control)).expect("header FilterTypes item");
+        assert_eq!(header_r.height, expected_tile);
+        for a in host.pointer_click([header_r.x + header_r.width * 0.5, header_r.y + header_r.height * 0.5], viewport, 100_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let built = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+        let drawer_r = host.target_rect(TargetQuery::Drawer).expect("header FilterTypes drawer");
+        inspect_list_drawer(&built, drawer_r, expected_tile, expected_pad, &format!("header {header_size:?} FilterTypes"));
+    }
 }

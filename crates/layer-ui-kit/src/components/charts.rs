@@ -1,4 +1,4 @@
-use ctk::{Border, Checkbox, Grid, Interaction, PaintCtx, Span, place, RingArcSpec, SegmentedControl, SegmentedItem, Separator, ToggleSwitch, visible_rows};
+use ctk::{Border, Button, Checkbox, Grid, Interaction, PaintCtx, Span, place, RingArcSpec, SegmentedControl, SegmentedItem, Separator, ToggleSwitch, visible_rows};
 use ctk_scene::{
     Color, Edges, FillStyle, GradientStop, GradientStops, IconId, PolylineVertex, Radii, Rect,
     ShapeKind, StrokeAlign, TextAlign, TextTruncate,
@@ -14,7 +14,7 @@ use layer_ui::{
 use crate::CapyMetrics;
 use crate::color_shaders::{ColorControlKind, color_control_cmd};
 use crate::metrics::{adjustments as am, properties as prm, sizes as sm, stats as stm};
-use crate::theme::{CapyCheckbox, CapyMenuButton, CapySeparator, CapyTheme};
+use crate::theme::{CapyButton, CapyCheckbox, CapyMenuButton, CapySeparator, CapyTheme};
 
 pub const SWATCH_TILE_RADIUS: f32 = layer_ui::PANEL_CONTROL_METRICS.control_radius;
 pub(crate) const PALETTE_TILE_HOVER_ALPHA: f32 = 0.08;
@@ -403,6 +403,8 @@ enum StatsSlot { Metric(usize), Plot, Divider, Heading, MemoryMetric(usize), Mem
 fn visit_stats_slots(stats: Option<&StatsView>, m: &CapyMetrics, rect: Rect, mut visit: impl FnMut(Rect, StatsSlot)) -> f32 {
     let (rows, chart_after) = stats.map_or((3, 2), |s| (s.rows.len(), s.chart_after_rows.min(s.rows.len())));
     let memory_rows = stats.map_or(&[][..], |s| s.memory.rows.as_slice());
+    let plot_h = m.drawer_scaled(stm::PLOT_HEIGHT);
+    let mem_bar_h = m.drawer_scaled(stm::MEM_BAR_HEIGHT);
     let line = m.typography.body.line_height;
     let group_gap = m.spacing.md;
     let mut y = rect.y;
@@ -411,7 +413,7 @@ fn visit_stats_slots(stats: Option<&StatsView>, m: &CapyMetrics, rect: Rect, mut
         y += height + gap;
     };
     for idx in 0..=rows {
-        if idx == chart_after { row(stm::PLOT_HEIGHT, group_gap, StatsSlot::Plot); }
+        if idx == chart_after { row(plot_h, group_gap, StatsSlot::Plot); }
         if idx < rows { row(line, group_gap, StatsSlot::Metric(idx)); }
     }
     row(m.spacing.separator, group_gap, StatsSlot::Divider);
@@ -420,7 +422,7 @@ fn visit_stats_slots(stats: Option<&StatsView>, m: &CapyMetrics, rect: Rect, mut
         let gap = if idx + 1 == memory_rows.len() { group_gap } else { m.spacing.lg };
         if metric.meter.is_some() {
             row(line, 3., StatsSlot::MemoryMetric(idx));
-            row(stm::MEM_BAR_HEIGHT, gap, StatsSlot::MemoryMeter(idx));
+            row(mem_bar_h, gap, StatsSlot::MemoryMeter(idx));
         } else {
             row(line, gap, StatsSlot::MemoryMetric(idx));
         }
@@ -463,10 +465,10 @@ impl BrushSizeGrid {
                 width
             })
         } else { 0.0 };
-        let tile = layer_ui::brush_size_tile([label_width, text.line_height]);
-        let gap = TileStyle::Small.gap();
+        let tile = layer_ui::brush_size_tile([label_width, text.line_height]).map(|v| metrics.drawer_scaled(v));
+        let gap = metrics.drawer_scaled(TileStyle::Small.gap());
         let grid = Grid::fixed_cells(width, tile, [gap, gap], None);
-        let slider_height = if slider { sm::SLIDER_HEIGHT } else { 0.0 };
+        let slider_height = if slider { metrics.drawer_scaled(sm::SLIDER_HEIGHT) } else { 0.0 };
         let top = slider_height + if slider && presets { metrics.spacing.md } else { 0.0 };
         Self { grid, presets, slider_height, top }
     }
@@ -634,7 +636,10 @@ impl PaletteCell<'_> {
 }
 
 pub fn palette_choice_rows(count: usize, m: &CapyMetrics) -> ctk::VirtualList {
-    let height = (m.typography.body.line_height.max(18.) + 2. * m.spacing.sm).max(m.control_height);
+    let height = m.drawer.tile_scale.map_or_else(
+        || (m.typography.body.line_height.max(18.) + 2. * m.spacing.sm).max(m.control_height),
+        layer_ui::DrawerScale::row_height,
+    );
     ctk::VirtualList::new(count, height, height)
 }
 
@@ -644,24 +649,36 @@ pub fn paint_palette_choice<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyThem
     palette: &layer_ui::ColorPalette, display: (f32, SdrRendition), state: Interaction,
 ) {
     let m = &theme.metrics;
-    let ink = paint_flat_button_background(ctx, theme, row, state);
-    let content = row.expand(-m.spacing.sm);
+    let ink = if m.drawer.tile_scale.is_some() {
+        Button::new(CapyButton::ListRow, row).state(state).paint(ctx, theme);
+        if state.contains(Interaction::DISABLED) {
+            theme.palette.secondary_text.with_alpha(0.42)
+        } else if state.contains(Interaction::SELECTED) {
+            theme.palette.accent
+        } else {
+            theme.palette.text
+        }
+    } else {
+        paint_flat_button_background(ctx, theme, row, state)
+    };
+    let pad_x = if m.drawer.tile_scale.is_some() { m.drawer.padding } else { m.spacing.sm };
+    let content = Rect::new(
+        row.x + pad_x,
+        row.y + m.spacing.sm,
+        (row.width - pad_x * 2.0).max(0.0),
+        (row.height - m.spacing.sm * 2.0).max(0.0),
+    );
     let colors = layer_ui::ColorLibrary::preview_colors(palette);
     let count = colors.len();
-    let scale = m.drawer.tile_scale.map_or(1.0, layer_ui::DrawerScale::factor);
-    let swatch_w = (12.0 * scale).round();
-    let swatch_h = (18.0 * scale).round().min(content.height);
+    let swatch_w = m.drawer_scaled(12.0);
+    let swatch_h = m.drawer_scaled(18.0).min(content.height);
     let width = (swatch_w * count as f32).min(content.width);
     let preview = place(content, Span::End { inset: 0., size: width }, Span::Center { size: swatch_h });
     let label = place(content, Span::Fill { before: 0., after: width + m.spacing.md, min: 0. },
         Span::Center { size: m.typography.body.line_height });
     ctx.declare(label).text(&palette.name[..], m.typography.body, ink, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
-    let preview_radii = if m.drawer.tile_scale.is_some() {
-        Radii::uniform((PALETTE_PREVIEW_RADIUS * scale).round())
-    } else {
-        Radii::uniform(PALETTE_PREVIEW_RADIUS)
-    };
+    let preview_radii = Radii::uniform(m.drawer_scaled(PALETTE_PREVIEW_RADIUS));
     ctx.with_clip(preview, preview_radii, |ctx| {
         for (index, color) in colors.enumerate() {
             let dx = width / count as f32;
@@ -1107,9 +1124,10 @@ fn adjustment_preview_height(width: f32, m: &CapyMetrics) -> f32 {
 
 impl<'a> AdjustmentsLayout<'a> {
     pub fn compute(items: &'a [AdjustmentChoice], show_headings: bool, width: f32, m: &CapyMetrics) -> Self {
+        let label_h = m.typography.header.line_height.max(m.icon.md);
         let card_height = adjustment_preview_height(width, m) + 2. * am::CARD_VERTICAL_PADDING
-            + m.spacing.sm + m.typography.header.line_height;
-        let heading_height = 2. * m.spacing.panel_inset + m.typography.header.line_height;
+            + m.spacing.sm + label_h;
+        let heading_height = 2. * m.spacing.panel_inset + label_h;
         let gap = m.spacing.xs;
         let headings = if show_headings && !items.is_empty() {
             1 + items.windows(2).filter(|pair| pair[0].category != pair[1].category).count()
@@ -1518,9 +1536,13 @@ pub struct ScopePanelRects {
 }
 
 impl ScopePanelRects {
+    fn chart_height(m: &CapyMetrics) -> f32 {
+        m.drawer_scaled(crate::metrics::histogram::CHART_HEIGHT)
+    }
+
     pub fn measured_height(m: &CapyMetrics, waveform: bool) -> f32 {
         let axis_row = if waveform { 0. } else { m.typography.body.line_height + m.spacing.sm };
-        m.spacing.panel_inset * 2. + m.control_height * 3. + crate::metrics::histogram::CHART_HEIGHT
+        m.spacing.panel_inset * 2. + m.control_height * 3. + Self::chart_height(m)
             + m.spacing.sm * 3. + axis_row
     }
 
@@ -1532,7 +1554,7 @@ impl ScopePanelRects {
         let content = place(body, Span::inset(pad, MIN_CONTENT_WIDTH), Span::FILL);
         let halves = Grid::new(2, m.control_height).gap(gap, 0.).min_cell(MIN_DROPDOWN_WIDTH);
         let menus = std::array::from_fn(|i| halves.cell(content.width, i).translate(content.x, body.y + pad));
-        let chart = Rect::new(content.x, menus[0].max_y() + gap, content.width, CHART_HEIGHT);
+        let chart = Rect::new(content.x, menus[0].max_y() + gap, content.width, Self::chart_height(m));
         let axis = if waveform { 0. } else { m.typography.body.line_height + gap };
         let logarithmic = Rect::new(content.x, chart.max_y() + gap + axis, content.width, m.control_height);
         let y = logarithmic.max_y() + gap;
@@ -2003,9 +2025,10 @@ pub fn paint_size_preset_tile_flat<T, O>(
         Color::TRANSPARENT
     };
     if fill.0[3] > 0.001 {
+        let radius = if m.drawer.tile_scale.is_some() { m.drawer.row_radius } else { m.radius.surface };
         ctx.declare(rect)
             .fill(fill)
-            .radius(m.radius.surface)
+            .radius(radius)
             .shape(ShapeKind::Squircle)
             .finish();
     }
@@ -2013,7 +2036,7 @@ pub fn paint_size_preset_tile_flat<T, O>(
     let label_h = m.typography.body.line_height;
     let r = diameter.min(rect.width) * 0.5;
     let cx = rect.x + rect.width * 0.5;
-    let cy = rect.y + layer_ui::BRUSH_SIZE_TILE[0] * 0.5;
+    let cy = rect.y + m.drawer_scaled(layer_ui::BRUSH_SIZE_TILE[0]) * 0.5;
     let circle = circle_rect(cx, cy, r);
     let stops = GradientStops::from_slice(&[
         GradientStop::new(0.4, c.text.0),
@@ -2052,9 +2075,10 @@ pub fn paint_adjustment_item_row<T, O>(
         Color::TRANSPARENT
     };
     if fill.0[3] > 0.001 {
+        let radius = if m.drawer.tile_scale.is_some() { m.drawer.row_radius } else { m.radius.sm };
         ctx.declare(rect)
             .fill(fill)
-            .radius(m.radius.sm)
+            .radius(radius)
             .shape(ShapeKind::Squircle)
             .finish();
     }
@@ -2065,8 +2089,8 @@ pub fn paint_adjustment_item_row<T, O>(
         ctx.declare(prev_r).image(texture, [0., 0., 1., 1.], Color::WHITE).finish();
     }
     let y = prev_r.max_y() + m.spacing.sm;
-    let height = m.typography.header.line_height;
     let icon_size = m.icon.md;
+    let height = m.typography.header.line_height.max(icon_size);
     let icon_r = Rect::new(inner_x, y + (height - icon_size) * 0.5, icon_size, icon_size);
     let ink = if selected { c.accent } else { c.text };
     ctx.declare(icon_r).icon_id(IconId::intern(&item.icon), ink, Some(icon_size)).finish();
@@ -2077,7 +2101,8 @@ pub fn paint_adjustment_item_row<T, O>(
         ctx.declare(mark).icon("layer-animation-symbolic", c.secondary_text, Some(size)).finish();
         tx = mark.max_x() + m.spacing.md;
     }
-    let text_r = Rect::new(tx, y, (inner_x + width - tx).max(0.), height);
+    let lh = m.typography.header.line_height;
+    let text_r = Rect::new(tx, y + (height - lh) * 0.5, (inner_x + width - tx).max(0.), lh);
     ctx.declare(text_r).text(item.label.clone(), m.typography.header, ink, TextAlign::End)
         .text_truncate(TextTruncate::Ellipsis).finish();
     (prev_r, icon_r, text_r)

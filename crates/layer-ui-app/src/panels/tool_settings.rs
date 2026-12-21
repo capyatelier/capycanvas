@@ -39,8 +39,8 @@ use crate::panels::{
     dispatch_standard_panel_event, paint_labeled_context_menu_button, paint_tool_choice_menu, paint_tool_controls,
 };
 
-fn tool_list(snapshot: &layer_ui::UiSnapshot, width: f32, gap: f32) -> ToolSettingsList<'_> {
-    ToolSettingsList::new(&snapshot.tool_panel.rows, width, gap)
+fn tool_list<'a>(snapshot: &'a layer_ui::UiSnapshot, width: f32, metrics: &'a layer_ui_kit::CapyMetrics) -> ToolSettingsList<'a> {
+    ToolSettingsList::new(&snapshot.tool_panel.rows, width, metrics)
 }
 
 pub(crate) fn choice_action(choice: ToolChoiceItem<'_>) -> UiAction {
@@ -366,7 +366,7 @@ impl ToolSettingsPanel {
         ctx.panel_clip = vp;
         let m = ctx.theme.metrics;
         let (width, content_width) = layer_ui_kit::components::number_row::PanelPopover::titled_width(vp);
-        let list = ToolSettingsList::new(&rows, content_width, m.spacing.sm);
+        let list = ToolSettingsList::new(&rows, content_width, &m);
         let title = group.label(&ctx.snapshot.settings.localization);
         let (surface, body) = layer_ui_kit::components::number_row::PanelPopover::titled(
             &mut ctx.paint, ctx.theme, opener, vp, &title, width, list.height(),
@@ -376,7 +376,7 @@ impl ToolSettingsPanel {
             ctx.bind_popover(surface.outline, opener, generation, BAR_EDITOR_SURFACE_KEY, true);
         }
         ctx.with_scroll(body, list.height(), |ctx, _| {
-            list.fields(Rect { height: list.height(), ..body }, 0.0, &m, |idx, r, field| {
+            list.fields(Rect { height: list.height(), ..body }, 0.0, |idx, r, field| {
                 self.controls.paint_field(ctx, None, idx, r, field, None);
             });
         });
@@ -852,7 +852,7 @@ impl ToolSettingsPanel {
 }
 
 pub(super) fn content_height(snapshot: &layer_ui::UiSnapshot, width: f32, metrics: &layer_ui_kit::CapyMetrics) -> f32 {
-    metrics.spacing.panel_inset * 2. + tool_list(snapshot, width, metrics.spacing.sm).height()
+    metrics.spacing.panel_inset * 2. + tool_list(snapshot, width, metrics).height()
 }
 
 impl PanelModule for ToolSettingsPanel {
@@ -878,14 +878,14 @@ impl PanelModule for ToolSettingsPanel {
             }
             _ => {}
         }
-        let Some(viewport) = ToolSettingsList::viewport(body) else { return };
         let m = ctx.theme.metrics;
+        let Some(viewport) = ToolSettingsList::viewport(body, &m) else { return };
         let (rows, scroll_viewport, footer) =
-            tool_list(ctx.snapshot, viewport.width, m.spacing.sm).split_pinned_footer(viewport);
+            tool_list(ctx.snapshot, viewport.width, &m).split_pinned_footer(viewport);
 
         let opener = ctx.with_scroll(scroll_viewport, rows.height(), |ctx, scope| {
             let mut opener = None;
-            rows.fields(scroll_viewport, scope.offset_y, &m, |idx, r, field| {
+            rows.fields(scroll_viewport, scope.offset_y, |idx, r, field| {
                 if let Some((id, anchor)) = self.controls.paint_field(ctx, None, idx, r, field, Some(&self.gradient))
                     && Some(id) == self.dynamics.open_key() {
                     let anchor = anchor.translate(0., -scope.offset_y);

@@ -569,7 +569,7 @@ fn color_picker_size_and_style_are_settings_and_navigator_stays_navigation() {
     let mut drawer = ContentDrawer::for_tile(&s.state.workspace.layout, anchor).unwrap();
     drawer.configure_picker(&s.state.workspace.layout);
     assert_eq!(drawer.columns, [vec![Panel::ToolSettings]]);
-    assert_eq!(drawer.placed_column_widths(&s.layout_resolve_input(), [1200., 800.]).unwrap(), [240.]);
+    assert_eq!(drawer.placed_column_widths(&s.layout_resolve_input(), [1200., 800.]).unwrap(), [360.]);
     assert_eq!(drawer.dismissal, DrawerDismissal::Explicit);
     s.state.customization.drawer = Some(drawer.clone());
     chrome(

@@ -1314,6 +1314,7 @@ impl CapyMetrics {
         let row_gap = (4.0 * k).round().max(2.0);
 
         self.control_height = scale.layer_action_button();
+        self.drawer_min_body_height = (self.drawer_min_body_height * k).round();
         self.layer_row_height = scale.layer_row_height();
         self.form.field_height = self.form.field_height.max(self.control_height);
         self.field.icon_size = icon;
@@ -1380,6 +1381,13 @@ impl CapyMetrics {
         match scale {
             Some(scale) => self.for_drawer(scale),
             None => self,
+        }
+    }
+
+    pub fn drawer_scaled(&self, length: f32) -> f32 {
+        match self.drawer.tile_scale {
+            Some(scale) => (length * scale.factor()).round(),
+            None => length,
         }
     }
 

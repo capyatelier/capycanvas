@@ -440,7 +440,7 @@ impl DrawerSurfaceGeometry {
         let rect = bounds_to_rect(placement.bounds);
         if rect.width < 1.0 || rect.height < 1.0 { return None; }
         let connection = placement.connection().filter(|c| !bounds_to_rect(c.bounds).is_empty());
-        let r = metrics.radius.surface;
+        let r = metrics.radius.surface.min(rect.width.min(rect.height) * 0.5);
         let radii = connection.map_or(Radii::uniform(r), |c| ctk::connected_radii(r, c.square_corners));
         Some(Self { rect, content: Rect::new(rect.x, rect.y, full.width, full.height), connection, radii })
     }
@@ -497,11 +497,14 @@ pub fn drawer_surface_with_style<T, O>(
     })
 }
 
+pub type DrawerPanelMeasure<'a> = &'a dyn Fn(Panel, f32, &CapyMetrics) -> (f32, Option<layer_ui::PanelScrollMeasurement>);
+
 #[derive(Clone, Copy, Default)]
 pub struct DrawerContentMeasure<'a> {
     pub properties: Option<&'a layer_ui::LayerPropertiesView>,
     pub palette_cells: Option<usize>,
     pub drawer_picker: Option<&'a layer_ui::DrawerPickerView>,
+    pub panel_measure: Option<DrawerPanelMeasure<'a>>,
 }
 
 fn drawer_body_height(
@@ -531,13 +534,13 @@ fn palettes_min_usable_height(col_width: f32, m: &CapyMetrics) -> f32 {
         + 4.0 * m.spacing.md
         + 2.0 * m.spacing.separator
         + footer;
-    let browser_one_row = m.spacing.panel_inset * 2.0
+    let browser_rows = m.spacing.panel_inset * 2.0
         + m.control_height
         + 3.0 * m.spacing.md
         + m.spacing.separator
         + footer
-        + super::charts::palette_choice_rows(1, m).height();
-    saved_one_row.max(browser_one_row)
+        + super::charts::palette_choice_rows(2, m).height();
+    saved_one_row.max(browser_rows)
 }
 
 fn color_column_min_height(col_width: f32, m: &CapyMetrics, has_color: bool, hdr: bool) -> f32 {
@@ -609,6 +612,31 @@ fn drawer_body_heights(
     placed_width: Option<f32>,
 ) -> [f32; 2] {
     let page = drawer.page_panel(panel);
+    let floor = drawer.body_minimum_height_for(panel, metrics.drawer.tile_scale);
+    if page != Panel::Color
+        && let (Some(scale), Some(measure)) = (metrics.drawer.tile_scale, content.panel_measure)
+    {
+        let width = placed_width.unwrap_or_else(|| match page {
+            Panel::Layers => scale.layers_drawer_width(),
+            Panel::Palettes => palettes_drawer_fallback_width(drawer, scale),
+            _ => (page.default_width(1280.0) * scale.factor()).round(),
+        });
+        let inner = (width - metrics.spacing.panel_inset * 2.0).max(crate::metrics::panel::DEFAULT_MEASURE_INNER_MIN);
+        let (natural, scroll) = measure(page, inner, metrics);
+        if natural > 0.0 {
+            let least = if page == Panel::Palettes {
+                let grid = super::charts::PalettePanelRects::grid(width, metrics);
+                scroll.map_or(natural, |s| {
+                    (s.fixed_height + grid.height_for_rows(layer_ui::PaletteGridLayout::VIEWPORT_MIN_ROWS) as f32).min(natural)
+                })
+            } else {
+                scroll
+                    .filter(|s| s.unit_height > 0.0)
+                    .map_or(natural, |s| (s.fixed_height + s.unit_height).min(natural))
+            };
+            return [least.min(natural).max(floor), natural.max(floor)];
+        }
+    }
     let [least, natural] = if page == Panel::Properties
         && let (Some(scale), Some(props)) = (metrics.drawer.tile_scale, content.properties)
     {
@@ -666,10 +694,9 @@ fn drawer_body_heights(
                         .min(scaled_natural);
                     return [scaled_least, scaled_natural];
                 }
-                [m.minimum_content_height(), m.content_height]
+                [metrics.drawer_scaled(m.minimum_content_height()), metrics.drawer_scaled(m.content_height)]
             })
     };
-    let floor = drawer.body_minimum_height_for(panel, metrics.drawer.tile_scale);
     [least.min(natural).max(floor), natural.max(floor)]
 }
 
@@ -1233,7 +1260,7 @@ mod tests {
             tab_widths: Default::default(),
         }];
         let input = layer_ui::LayoutResolveInput::from(layout);
-        let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), drawer_picker: None };
+        let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), drawer_picker: None, panel_measure: None };
         let placement = resolve_drawer_placement(&drawer, &input, [1600.0, 1200.0], false, &crate::CAPY_METRICS, content)
             .expect("Large Color drawer placement");
         let scale = layer_ui::DrawerScale::from_tile_height(72.0);
@@ -1265,7 +1292,7 @@ mod tests {
             compact: false,
         };
         let layout = DockLayout::default();
-        let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), drawer_picker: None };
+        let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), drawer_picker: None, panel_measure: None };
         let scale = layer_ui::DrawerScale::from_tile_height(72.0);
         let scaled_m = crate::CAPY_METRICS.for_drawer(scale);
         for height in [280.0_f32, 300.0, 304.0, 324.0, 348.0, 400.0, 460.0] {

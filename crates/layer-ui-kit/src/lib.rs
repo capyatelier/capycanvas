@@ -778,7 +778,10 @@ mod tests {
         for base in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let scaled = base.for_drawer(Some(layer_ui::DrawerScale::ONE));
             assert_eq!(scaled.metrics.spacing, base.metrics.spacing);
-            assert_eq!(scaled.metrics.radius, base.metrics.radius);
+            assert_eq!(scaled.metrics.radius, ctk::style::RadiusTokens { surface: 26.0, ..base.metrics.radius });
+            assert_eq!(scaled.metrics.drawer.row_radius, 18.0);
+            assert_eq!(scaled.metrics.drawer.padding, 8.0);
+            assert_eq!(scaled.metrics.radius.surface, scaled.metrics.drawer.row_radius + scaled.metrics.drawer.padding);
             assert_eq!(scaled.metrics.icon, base.metrics.icon);
             assert_eq!(scaled.metrics.control_height, base.metrics.control_height);
             assert_eq!(scaled.metrics.drawer.title, base.metrics.drawer.title);
@@ -805,18 +808,15 @@ mod tests {
             assert_eq!(scaled.metrics.drawer.palette_tile, base.metrics.drawer.palette_tile);
             assert_eq!(scaled.metrics.drawer.palette_gap, base.metrics.drawer.palette_gap);
             assert_eq!(scaled.metrics.drawer.palette_tile_inset, base.metrics.drawer.palette_tile_inset);
-            assert_eq!(
-                components::charts::palette_choice_rows(1, &scaled.metrics).height(),
-                components::charts::palette_choice_rows(1, &base.metrics).height(),
-            );
-            assert_eq!(components::charts::palette_choice_rows(1, &scaled.metrics).height(), 26.0);
+            assert_eq!(components::charts::palette_choice_rows(1, &base.metrics).height(), 26.0);
+            assert_eq!(components::charts::palette_choice_rows(1, &scaled.metrics).height(), 36.0);
             assert_eq!(
                 components::charts::palette_choice_rows(
                     1,
                     &base.for_drawer(Some(layer_ui::DrawerScale::from_factor(2.0))).metrics,
                 )
                 .height(),
-                52.0,
+                72.0,
             );
             assert_eq!(scaled.metrics.field, base.metrics.field);
             assert_eq!(
