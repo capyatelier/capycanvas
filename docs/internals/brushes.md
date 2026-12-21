@@ -155,7 +155,8 @@ While the pen is down, contacts that a later lift could still change are held:
 the last end length of the line and, for Proportional, the whole line until its
 start reaches 50 widths. A Fixed line is held until it reaches its start and end
 together, and at least 2 widths; after that its start is final as it is drawn.
-Ink with pooling widens as it slows and while it rests. When its size follows a
+Ink with pooling widens as it slows and while it rests; a contact wider than
+64 px slows and widens as a 64 px nib would. When its size follows a
 Pressure mapping, a rest also flares the 1.4 contact widths before it, so these
 lines hold that reach and keep every contact at saved precision, even with taper
 Off, and taper Off no longer draws them identically to an untapered line. A rest

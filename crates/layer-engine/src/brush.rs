@@ -38,6 +38,7 @@ use taper::{ContactRecord, TaperPlan, Transfer};
 const SPEED_FILTER_SECONDS: f32 = 0.015;
 const POOL_DWELL_MAX_SECONDS: f32 = 1.2;
 const POOL_DWELL_DECAY_SECONDS: f32 = 0.03;
+const POOL_NIB_DIAMETER: f32 = 64.0;
 const BARREL_TWIST_RESPONSE_SECONDS: f32 = 0.025;
 const MIN_DAB_DISTANCE: f32 = 0.25;
 const TAP_DISTANCE_PX: f32 = 1.;
@@ -3073,10 +3074,11 @@ fn pool_scale(pooling: f32, diameter: f32, pose: DynamicPoint) -> f32 {
     if !pose.speed_known {
         return 1.0;
     }
-    let widths_per_sec = pose.speed / diameter;
+    let nib = diameter.min(POOL_NIB_DIAMETER);
+    let widths_per_sec = pose.speed / nib;
     let move_t = (widths_per_sec / 6.0).clamp(0.0, 1.0);
     let slow = 1.0 - move_t * move_t * (3.0 - 2.0 * move_t);
-    let travel_t = ((pose.stroke_distance / diameter - 0.35) / 0.65).clamp(0.0, 1.0);
+    let travel_t = ((pose.stroke_distance / nib - 0.35) / 0.65).clamp(0.0, 1.0);
     let travel_gate = travel_t * travel_t * (3.0 - 2.0 * travel_t);
     let dwell = if pose.pool_dwell > 0.0 {
         ((1.0 - (-pose.pool_dwell / 0.35).exp()) / (1.0 - (-POOL_DWELL_MAX_SECONDS / 0.35_f32).exp())).clamp(0.0, 1.0)
@@ -3084,7 +3086,7 @@ fn pool_scale(pooling: f32, diameter: f32, pose: DynamicPoint) -> f32 {
         0.0
     };
     let slow_pool = 0.28 * slow * travel_gate;
-    1.0 + pooling * (slow_pool + 0.18 * dwell).max(layer_core::MAX_CONTACT_POOL_GROWTH * dwell)
+    1.0 + pooling * (nib / diameter) * (slow_pool + 0.18 * dwell).max(layer_core::MAX_CONTACT_POOL_GROWTH * dwell)
 }
 
 fn connect_contact(previous: Option<Dab>, dab: &mut Dab, heading: bool, carry_breakup: bool) {

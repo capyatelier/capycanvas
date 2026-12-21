@@ -1541,9 +1541,35 @@ fn a_rest_flares_its_approach_alike_however_long_the_line_before_it() {
 }
 
 #[test]
+fn a_wide_pooled_line_draws_its_size_at_hand_speed_and_rests_like_a_nib() {
+    let size = |dab: &Dab| dab.radii[0].max(dab.radii[1]);
+    for diameter in [38f32, 1024.] {
+        let mut brush = pooled_wet_ink(0.);
+        brush.diameter = diameter;
+        let mut points: Vec<_> = (0..=400u32).map(|i| crate::test_support::point(20. + 8. * i as f32, 1_000., 1., i * 10_000)).collect();
+        points.extend((1..=120u32).map(|i| crate::test_support::point(3_220., 1_000., 1., 4_000_000 + i * 8_000)));
+        let stroke = layer_core::Stroke::new(
+            StrokeId(67),
+            layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+            layer_core::StrokeTool::Brush,
+            brush.clone(),
+            points,
+        )
+        .unwrap();
+        let mut dabs = Vec::new();
+        DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+        let set = size(&dabs[0]);
+        let line = dabs.iter().filter(|dab| (20. + diameter..3_220. - 1.4 * diameter).contains(&dab.center.x)).map(size).fold(0f32, f32::max);
+        let rest = dabs.iter().map(size).fold(0f32, f32::max);
+        assert_eq!(line, set, "{diameter} px at 800 px/s draws its set size");
+        let nib = diameter.min(64.) * 0.5 * layer_core::MAX_CONTACT_POOL_GROWTH;
+        assert!(rest > set + 0.9 * nib && rest <= set + nib, "{diameter} px rests from {set} to {rest}, as a nib grows by {nib}");
+    }
+}
+
+#[test]
 fn the_stroke_bound_holds_a_fully_pooled_hard_tip() {
     let mut brush = pooled_wet_ink(0.);
-    brush.diameter = 128.;
     brush.hardness = 1.;
     brush.contact.as_mut().unwrap().edge_roughness = 0.;
     let mut points: Vec<_> = (0..=40u32).map(|i| crate::test_support::point(20. + 8. * i as f32, 200., 1., i * 8_000)).collect();
@@ -1559,7 +1585,7 @@ fn the_stroke_bound_holds_a_fully_pooled_hard_tip() {
     let mut dabs = Vec::new();
     DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
     let edge = dabs.iter().map(|dab| dab.radii[0].max(dab.radii[1])).fold(0f32, f32::max) * 1.12;
-    assert!(edge > 64. * 1.45 * 1.12, "the hold pools fully ({edge})");
+    assert!(edge > 32. * 1.45 * 1.12, "the hold pools fully ({edge})");
     assert!(edge <= brush.conservative_radius(), "{edge} fits {}", brush.conservative_radius());
 }
 
