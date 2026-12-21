@@ -171,6 +171,8 @@ pub fn header_clock_measured_width(text: &str, m: &CapyMetrics) -> f32 {
 
 const CAPTION_ALPHA: f32 = 0.80;
 pub(crate) const BATTERY_BOLT_STROKE: f32 = 1.75;
+const BATTERY_BOLT: [[f32; 2]; 7] = [[23.0, 2.0], [18.5, 8.0], [21.2, 8.0], [20.0, 12.0], [25.0, 5.9], [22.7, 5.9], [24.1, 2.0]];
+const BATTERY_BOLT_DIGIT_GAP: f32 = 1.0;
 const TAB_CLOSE_SIZE: f32 = 24.0;
 const TAB_CLOSE_ICON_SIZE: f32 = 16.0;
 const TAB_DIVIDER_HEIGHT_RATIO: f32 = 0.80;
@@ -800,40 +802,37 @@ impl BatteryGlyph {
                     .finish();
             });
         }
-        if self.battery.charging {
+        let digits_right = if self.battery.charging {
             let bolt_color = if c.dark { c.text } else { ink };
-            let pts = [
-                [23.0, 2.0],
-                [18.5, 8.0],
-                [21.2, 8.0],
-                [20.0, 12.0],
-                [25.0, 5.9],
-                [22.7, 5.9],
-                [24.1, 2.0],
-            ];
-            let verts: Vec<PolylineVertex> = pts
+            let verts: Vec<PolylineVertex> = BATTERY_BOLT
                 .iter()
                 .map(|&[px, py]| PolylineVertex::new(
                     [ox + px * scale, oy + py * scale], BATTERY_BOLT_STROKE * scale, bolt_color.0,
                 ))
                 .collect();
             ctx.polyline(verts, true);
+            let bolt_left = BATTERY_BOLT.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+            ox + (bolt_left - BATTERY_BOLT_STROKE * 0.5 - BATTERY_BOLT_DIGIT_GAP) * scale
         } else {
             let nub = Rect::new(ox + 23.0 * scale, oy + 5.0 * scale, 2.0 * scale, 4.0 * scale);
             ctx.declare(nub).radius(scale).fill(track).finish();
-        }
+            body.x + body.width
+        };
         let digits = if percent >= 100 { theme.metrics.display.battery_full } else { theme.metrics.display.battery };
-        let font_sz = digits.size * scale;
+        let label = format!("{percent}");
+        let digits_width = digits_right - body.x;
+        let natural = ctx.measure_styled_text(TextMeasureRequest::new(&label, TextStyle::new(digits.size * scale)
+            .with_weight(digits.weight).with_tabular_nums(true)).with_max_lines(Some(1))).width;
+        let font_sz = digits.size * scale * (digits_width / natural).min(1.0);
         let pct_style = TypeStyle {
             size: font_sz,
             line_height: (font_sz * 1.15).min(body.height),
             weight: digits.weight,
         };
-        let label = format!("{percent}");
         ctx.declare(Rect::new(
             body.x,
             body.y + (body.height - pct_style.line_height) * 0.5,
-            body.width,
+            digits_width,
             pct_style.line_height,
         ))
         .text(label, pct_style, ink, TextAlign::Center)
@@ -2409,6 +2408,31 @@ mod tests {
             c,
             DrawCmd::TextRun(run) if run.text.as_ref() == "82" && run.tabular_nums
         )));
+    }
+
+    #[test]
+    fn the_charging_bolt_never_overlaps_the_battery_percent() {
+        with_shared_measurer(|measurer| { measurer.fonts().wait_until_ready(); measurer.sync_fonts(); });
+        let theme = CapyTheme::dark_default();
+        for size in HeaderSize::ALL {
+            let rect = Rect::new(0.0, 0.0, size.tile(), size.height());
+            for percent in 1..=100 {
+                let cmds = capture_cmds([800.0, 600.0], |ctx| {
+                    paint_battery_glyph(ctx, &theme, rect, Battery { percent, charging: true, low: false }, size.icon() as f32);
+                });
+                let bolt = cmds.iter().find_map(|c| match c {
+                    DrawCmd::Polyline { vertices, .. } => Some(vertices.iter().map(|v| v.pos[0] - v.bounds_radius()).fold(f32::INFINITY, f32::min)),
+                    _ => None,
+                }).expect("the charging bolt");
+                let [run] = &cmds.iter().filter_map(|c| match c { DrawCmd::TextRun(run) => Some(run), _ => None }).collect::<Vec<_>>()[..] else {
+                    panic!("one percent label");
+                };
+                let width = with_shared_measurer(|cached| cached.measure(TextMeasureRequest::new(&run.text, TextStyle::new(run.font_size)
+                    .with_weight(run.font_weight).with_tabular_nums(true)).with_max_lines(Some(1))).width);
+                let right = run.rect.x + (run.rect.width + width) * 0.5;
+                assert!(width > 0.0 && right < bolt, "{size:?} {percent}%: the digits end at {right}, the bolt starts at {bolt}");
+            }
+        }
     }
 
     #[test]
