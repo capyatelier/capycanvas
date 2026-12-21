@@ -39,8 +39,12 @@ application on one shell each.
   `CapyTheme::press()`. Under reduced motion it shows the pressed tint instead.
 - **What a screen contains and how it reacts:** `layer-ui-app`.
 - **Pointer, touch and pen routing and gesture claims:** `ctk` and
-  `ctk-runtime`, never a per-screen branch on the device or phase. A control
-  that acts on its press, such as the color wheel, offers `GestureOffers::DIRECT`:
+  `ctk-runtime`, never a per-screen branch on the device or phase. Inside a
+  live overflowing scroll viewport, finger and pen drags scroll by default for
+  any child that does not claim that drag axis or direct manipulation, and a
+  winning scroll delivers no press, focus or edit to the child. A control
+  that acts on its press, such as the color wheel, offers
+  `GestureOffers::direct_surface()`:
   ctk delivers every press at once and keeps one-finger taps, drags and holds
   with it. A second finger cancels the press and makes the contacts a chord
   when it lands within the multi-tap window, or later when both fingers share
@@ -61,7 +65,7 @@ Window-free tests keep the layers apart. Run them with the crate you changed.
 
 | Test | Checks |
 | --- | --- |
-| `cargo test --locked -p ctk --test pattern_guards` | Only the resolver writes cursors, interaction state is derived instead of stored, phase and device branches live in ctk claims, screens declare no thresholds, deadlines, tweens or double-click timing, only `ctk::text_edit` reads the Ctrl and Command keys; shortcuts and text editing ask `KeyModifiers::primary`, `word` or `shortcut`, and every shell reports modifier changes as `KeyEvent::Modifiers`, from which `ctk::ModifierKeys` gives the app one press and release per held Shift, Ctrl, Alt or logo key. Each rule lists its allowed sites. |
+| `cargo test --locked -p ctk --test pattern_guards` | Only the resolver writes cursors, interaction state is derived instead of stored, phase and device branches live in ctk claims, screens declare no thresholds, deadlines, tweens or double-click timing, drag and direct claims use named kit roles (G22), only `ctk::text_edit` reads the Ctrl and Command keys; shortcuts and text editing ask `KeyModifiers::primary`, `word` or `shortcut`, and every shell reports modifier changes as `KeyEvent::Modifiers`, from which `ctk::ModifierKeys` gives the app one press and release per held Shift, Ctrl, Alt or logo key. Each rule lists its allowed sites. |
 | `cargo test --locked -p layer-ui-app --lib l0_workspace_crates_keep_ctk_shells_and_shared_policy_apart` | Shells never name the app, and timer, node-ID and reported-state sites stay within their allowance tables. |
 | `cargo test --locked -p layer-ui-kit --lib ui_boundary` and `cargo test --locked -p layer-ui-app --lib layer_ui_app_boundary_scan_forbids_raw_style_and_draw_cmds` | Components take colours, radii and metrics from tokens, and screens draw through components. |
 

@@ -564,6 +564,13 @@ impl PanelModule for LayersPanel {
     fn active_editor(&self, node: NodeId) -> Option<&TextField> {
         self.rename.active_editor(node).or_else(|| self.numbers.active_editor(node))
     }
+    fn is_editing_part(&self, part: &PanelPart, node: NodeId) -> bool {
+        match part {
+            PanelPart::LayerRenameInput { .. } => self.rename.active_editor(node).is_some(),
+            PanelPart::NumericReadout { id, .. } => self.numbers.is_editing_part(id, node),
+            _ => false,
+        }
+    }
     fn ime_state(&mut self) -> Option<ImeCursorState> {
         self.rename.ime_state().or_else(|| self.numbers.state.ime_state())
     }

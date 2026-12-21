@@ -269,6 +269,7 @@ pub(crate) trait PanelModule: Send {
     fn has_extra_interaction(&self) -> bool { false }
     fn held_key(&self, _node: NodeId) -> Option<&ctk::HeldKey> { None }
     fn active_editor(&self, _node: NodeId) -> Option<&TextField> { None }
+    fn is_editing_part(&self, _part: &PanelPart, _node: NodeId) -> bool { false }
     fn ime_state(&mut self) -> Option<ImeCursorState> { None }
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect);
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent>;
@@ -1055,6 +1056,12 @@ impl PanelRegistry {
         if let PanelBody::Layers(layers) = body && node == layers.rename_focus_node() && self.rename_owner != Some(mount) { return None; }
         body.as_module().active_editor(node)
     }
+    pub fn is_editing_part(&self, mount: MountId, part: &PanelPart, focused: Option<NodeId>) -> bool {
+        let Some(node) = focused else { return false };
+        let Some(body) = self.instances.get(&mount).map(|i| &i.body) else { return false };
+        if let PanelBody::Layers(layers) = body && node == layers.rename_focus_node() && self.rename_owner != Some(mount) { return false; }
+        body.as_module().is_editing_part(part, node)
+    }
     pub fn ime_state(&mut self, mount: MountId, node: NodeId) -> ImeCursorState {
         if self.active_editor(mount, node).is_none() { return ImeCursorState::default(); }
         self.instances.get_mut(&mount).and_then(|i| i.body.as_module_mut().ime_state()).unwrap_or_default()
@@ -1201,6 +1208,9 @@ impl NumericPanelControls {
         let id = self.state.editing_id()?;
         if Self::scoped(self.panel, self.secondary, id, true) != node { return None; }
         self.state.editor()
+    }
+    pub fn is_editing_part(&self, id: &SliderId, node: NodeId) -> bool {
+        self.state.editing_id() == Some(id) && self.active_editor(node).is_some()
     }
 
     pub fn slider_node(&self, id: &SliderId) -> NodeId { Self::scoped(self.panel, self.secondary, id, false) }

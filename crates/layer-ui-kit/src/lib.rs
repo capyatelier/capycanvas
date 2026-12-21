@@ -2,6 +2,7 @@
 
 pub mod color_shaders;
 pub mod components;
+pub mod drag_roles;
 pub mod icons;
 pub mod metrics;
 pub mod theme;

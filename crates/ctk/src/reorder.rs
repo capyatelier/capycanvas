@@ -58,7 +58,7 @@ pub enum Pickup { Immediate, Hold }
 impl Pickup {
     pub fn offers(self) -> GestureOffers {
         match self {
-            Self::Immediate => GestureOffers::TAP | GestureOffers::DRAG,
+            Self::Immediate => GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Both),
             Self::Hold => GestureOffers::TAP | GestureOffers::HOLD_DRAG,
         }
     }

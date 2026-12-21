@@ -56,7 +56,7 @@ const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 25] = [
     ("layer-ui-app/src/panels/tool_settings.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/toolbar.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/phone.rs", 9, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
-    ("layer-ui-app/src/scene.rs", 6, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/scene.rs", 3, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/workspace.rs", 11, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/zoom.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-kit/src/components/bubble/contact.rs", 7, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
@@ -641,5 +641,50 @@ fn g21_drag_visuals_use_ctk_direct_manipulation_and_never_gate_on_owner_acks() {
         "DirectSwipe::press((id, panel), origin, inward, 0.0, device_ns, now_ns)",
     ] {
         assert_eq!(drag_ack_or_raw_primitive(allowed), 0, "{allowed}");
+    }
+}
+
+const RAW_DRAG_ALLOW: [(&str, usize, &str); 1] = [
+    ("layer-ui-kit/src/drag_roles.rs", 26, "kit-defined named drag roles for Capy controls"),
+];
+
+const DIRECT_SURFACE_ALLOW: [(&str, usize, &str); 4] = [
+    ("layer-ui-app/src/phone.rs", 1, "phone floating slider thumb and track press directly"),
+    ("layer-ui-app/src/scene.rs", 4, "active regions of color wheel, curve/dial/navigator, proof dial and color stage"),
+    ("layer-ui-kit/src/components/bubble/contact.rs", 1, "active color/size/opacity bubble adjust hit"),
+    ("layer-ui-kit/src/components/header/overlays.rs", 1, "curve and picker form surfaces"),
+];
+
+fn raw_drag_claim(line: &str) -> usize {
+    count(line, &["GestureOffers::drag(", "G::drag(", "DragClaim::"])
+}
+
+fn direct_surface_claim(line: &str) -> usize {
+    count(line, &["direct_surface("])
+}
+
+#[test]
+fn g22_drag_claims_use_named_roles() {
+    let raw = scan_in(&APP_AND_KIT, raw_drag_claim);
+    assert_allowed("G22 raw DragClaim/GestureOffers::drag outside kit drag_roles; declare a named role instead", raw, &RAW_DRAG_ALLOW);
+    let direct = scan_in(&APP_AND_KIT, direct_surface_claim);
+    assert_allowed("G22 direct_surface claims are limited to named direct-manipulation resolvers", direct, &DIRECT_SURFACE_ALLOW);
+    for planted in [
+        "Some(GestureOffers::drag(DragClaim::Both))",
+        "G::TAP | G::drag(DragClaim::Horizontal)",
+        "let claim = DragClaim::Direct;",
+    ] {
+        assert!(raw_drag_claim(planted) > 0, "{planted}");
+    }
+    assert_eq!(direct_surface_claim("Some(G::direct_surface())"), 1);
+    for allowed in [
+        "R::slider(ev.source, *vertical, paged)?",
+        "R::readout(ev.source, bar_track.is_some())?",
+        "R::plot_x(ev.source)?",
+        "R::sheet_grip()",
+        "G::list_row(ev.source, grip, true)?",
+    ] {
+        assert_eq!(raw_drag_claim(allowed), 0, "{allowed}");
+        assert_eq!(direct_surface_claim(allowed), 0, "{allowed}");
     }
 }

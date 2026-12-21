@@ -16207,13 +16207,13 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
                 Box::new(|s| s.scrolled && s.actions.is_empty())));
         }
     }
-    rows.push(("P-14 tool settings slider row: a one-finger vertical drag scrolls the list and changes no value", "gtkrange.c", Workspace,
+    rows.push(("P-14 tool settings slider row: a one-finger or pen vertical drag scrolls the list and changes no value", "gtkrange.c", Workspace,
             Box::new(|h: &WorkspaceHost| {
                 let list = list(crate::panel_ctx::scroll_keys::TOOL_SETTINGS)(h)?;
                 let layout = h.latest_layout();
                 layout.hits.iter().find_map(|(rect, hit)| (inside(list, rect)
                     && matches!(layout.parts.panel(*hit), Some((_, PP::Slider { vertical: false, .. })))).then_some(*rect))
-            }), vec![Finger], Drag([0.0, -90.0]), Box::new(|s| s.scrolled && s.actions.is_empty())));
+            }), vec![Finger, Pen], Drag([0.0, -90.0]), Box::new(|s| s.scrolled && s.actions.is_empty())));
     let everywhere: Vec<(&str, ClaimScene, Find)> = vec![
         ("brushes list", Workspace, Box::new(query(TargetQuery::BrushesList))),
         ("tool settings list", Workspace, Box::new(list(crate::panel_ctx::scroll_keys::TOOL_SETTINGS))),
@@ -17266,7 +17266,7 @@ fn brush_settings_rows_and_pen_popover_share_localized_numeric_control_and_touch
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
     use layer_ui::BrushSettingsAction;
-    use layer_ui_kit::components::form::{FormPart, FormTarget as T};
+    use layer_ui_kit::components::form::FormTarget as T;
     let node = |item, target| dialog_node(DialogItem::Brush(item), target);
     let viewport = [1400.0, 900.0];
     let mut session = UiSession::blank_localized(DummyRenderer::default(), [1400, 900], Platform::Gtk, Localizer::shared(UiLanguage::French)).unwrap();
@@ -17313,9 +17313,12 @@ fn brush_settings_rows_and_pen_popover_share_localized_numeric_control_and_touch
     let set_num = a11y_action(&mut host, accesskit::Action::SetValue, node(B::Dynamic("size@pressure"), T::Slider), Some(accesskit::ActionData::NumericValue(0.6)), 3_200_000);
     assert!(set_num.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::SetToolSetting { id, value } if id == "size@pressure" && (*value - 0.6).abs() < 0.01))));
 
-    let part = crate::overlays::OverlayPart::Form(FormPart { item: DialogItem::Brush(B::Setting("hardness")), target: T::Readout });
-    let offers = part.gesture_offers(ctk::PointerSource::Touch { id: 1 }).expect("readout touch gesture offers");
-    assert_eq!(format!("{offers:?}"), format!("{:?}", ctk::GestureOffers::TAP | ctk::GestureOffers::VERTICAL));
+    let readout_center = node_center(&mut host, node(B::Setting("hardness"), T::Readout));
+    let _ = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Down, readout_center, viewport, 3_300_000));
+    let scrub = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Move, [readout_center[0], readout_center[1] - 24.0], viewport, 3_350_000));
+    assert!(scrub.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, .. } if id == "hardness"))),
+        "dragging vertically on a Brush Settings readout must scrub the setting: {:?}", scrub.ops);
+    let _ = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Up, [readout_center[0], readout_center[1] - 24.0], viewport, 3_400_000));
 }
 
 #[test]
@@ -22206,13 +22209,13 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     let dry = menu.items.iter().find(|item| item.label == "Dry media").expect("Dry media type item");
     let dry_pt = host.menu_row_center(dry.rect);
     let touch_t = menu_tip_due + 100_000_000;
-    let _ = host.popup_touch(77, ctk::PointerPhase::Down, dry_pt, touch_t);
+    let _ = host.popup_touch(ctk::PointerSource::Touch { id: 77 }, ctk::PointerPhase::Down, dry_pt, touch_t, touch_t);
     let hold_due = touch_t + ctk::LONG_PRESS_NS;
     let _ = host.tick_timers(hold_due);
     let hold_tip = host.active_tooltip_popup().expect("touch-hold shows Dry media tooltip");
     let ctk::PopupKind::Tooltip(dry_content) = &hold_tip.kind else { panic!("expected tooltip") };
     assert_eq!(dry_content.title.as_deref(), Some("Dry media"));
-    let release = host.popup_touch(77, ctk::PointerPhase::Up, dry_pt, hold_due + 20_000_000);
+    let release = host.popup_touch(ctk::PointerSource::Touch { id: 77 }, ctk::PointerPhase::Up, dry_pt, hold_due + 20_000_000, hold_due + 20_000_000);
     assert!(release.ops.is_empty(), "releasing touch hold on menu item must not choose the item");
     assert!(host.active_menu_popup().is_some(), "menu stays open after touch-hold tooltip");
     assert!(host.close_menu_popup());
@@ -23030,5 +23033,408 @@ fn menus_and_popovers_emit_the_same_glass_command_as_a_drawer() {
                 let _ = host.build_scene_with_theme(viewport, 1.0, theme, t);
             }
         }
+    }
+}
+
+#[test]
+fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_margins() {
+    use crate::dialogs::DialogItem;
+    use crate::overlays::OverlayPart as OP;
+    use crate::panels::PanelPart as PP;
+    use crate::workspace::WorkspacePart as W;
+    use layer_ui::EffectAction;
+    use layer_ui_kit::components::form::{FormPart, FormTarget as T};
+
+    let drag = |host: &mut WorkspaceHost, vp: [f32; 2], source: ctk::PointerSource, start: [f32; 2], delta: [f32; 2], t: u64| {
+        let focus_before = host.focused_a11y_node();
+        let mut actions = Vec::new();
+        let down = host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Down, start, vp, t));
+        actions.extend(down.ui_actions().cloned());
+        for step in 1..=8 {
+            let f = step as f32 / 8.0;
+            let pos = [start[0] + delta[0] * f, start[1] + delta[1] * f];
+            let mv = host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Move, pos, vp, t + step * 10_000_000));
+            actions.extend(mv.ui_actions().cloned());
+        }
+        let end = [start[0] + delta[0], start[1] + delta[1]];
+        let up = host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Up, end, vp, t + 100_000_000));
+        actions.extend(up.ui_actions().cloned());
+        (actions, focus_before, host.focused_a11y_node())
+    };
+    let sources = [
+        ("finger", ctk::PointerSource::Touch { id: 3 }),
+        ("pen", ctk::PointerSource::Pen { tool_id: 9 }),
+    ];
+
+    {
+        let vp = [1440.0, 560.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 560], WorkspacePreset::Illustrator);
+        p6_show_panel(&mut session, Panel::Stats);
+        let mut snap_val = (*apply_host_measurements(&mut session, vp, 1.0, 1)).clone();
+        snap_val.stats = Arc::new(Some(session.renderer_stats()));
+        let snap = Arc::new(snap_val);
+        for (dev, src) in sources {
+            let mut host = WorkspaceHost::new();
+            host.set_accessibility_active(true);
+            host.update_snapshot(snap.clone(), 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 0);
+            let scroll = host.direct_scroll_targets().into_iter()
+                .find(|s| s.key == crate::panel_ctx::scroll_keys::for_panel(Panel::Stats) && s.max_scroll_y > 10.0)
+                .expect("overflowing Diagnostics scroll");
+            let layout = host.latest_layout();
+            let row = layout.hits.iter().find_map(|(r, hit)| {
+                let c = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+                let in_vp = scroll.viewport_rect.contains(c);
+                let is_local = matches!(layout.parts.panel(*hit), Some((Panel::Stats, PP::Local { .. })));
+                let topmost = layout.hits.hit_path_for(c, &[], Some(src)).next().is_some_and(|(top, _)| top.target == *hit);
+                (in_vp && is_local && topmost).then_some(c)
+            }).expect("visible Diagnostics metric row with tip");
+            let before = host.scroll_offset(scroll.key);
+            let (actions, fb, fa) = drag(&mut host, vp, src, row, [0.0, -60.0], 1_000_000);
+            assert!(host.scroll_offset(scroll.key) > before + 10.0, "{dev}: Diagnostics metric row must scroll");
+            assert!(actions.is_empty(), "{dev}: Diagnostics drag emitted {actions:?}");
+            assert_eq!(fa, fb, "{dev}: Diagnostics scroll must not change focus");
+        }
+    }
+
+    {
+        let vp = [1440.0, 480.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 480], WorkspacePreset::Illustrator);
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        for (dev, src) in sources {
+            let mut host = WorkspaceHost::new();
+            host.set_accessibility_active(true);
+            host.update_snapshot(snap.clone(), 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 0);
+            let readout = host.target_rect(TargetQuery::CanvasViewInfo).expect("CanvasViewInfo");
+            let r_pt = [readout.x + readout.width * 0.5, readout.y + readout.height * 0.5];
+            let _ = host.pointer_click(r_pt, vp, 100);
+            let _ = host.build_scene(vp, 1.0, Some(true), 200);
+            let scroll = host.direct_scroll_targets().into_iter()
+                .find(|s| s.max_scroll_y > 10.0 && host.latest_layout().hits.iter().any(|(_, h)| host.latest_layout().parts.workspace(*h) == Some(W::ZoomScroll(s.key))))
+                .expect("overflowing ZoomScroll");
+            for (name, matcher) in [
+                ("ZoomItem", Box::new(|w: W| matches!(w, W::ZoomItem(_))) as Box<dyn Fn(W) -> bool>),
+                ("ZoomButton", Box::new(|w: W| matches!(w, W::ZoomButton(_))) as Box<dyn Fn(W) -> bool>),
+                ("ZoomField", Box::new(|w: W| matches!(w, W::ZoomField(crate::zoom::CameraField::Zoom))) as Box<dyn Fn(W) -> bool>),
+            ] {
+                let mut h2 = WorkspaceHost::new();
+                h2.set_accessibility_active(true);
+                h2.update_snapshot(snap.clone(), 0);
+                let _ = h2.build_scene(vp, 1.0, Some(true), 0);
+                let _ = h2.pointer_click(r_pt, vp, 100);
+                let _ = h2.build_scene(vp, 1.0, Some(true), 200);
+                let find_pt = |h: &WorkspaceHost| {
+                    let layout = h.latest_layout();
+                    layout.hits.iter().find_map(|(r, hit)| {
+                        let c = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+                        let ok = scroll.viewport_rect.contains(c)
+                            && layout.parts.workspace(*hit).is_some_and(&matcher)
+                            && layout.hits.hit_path_for(c, &[], Some(src)).next().is_some_and(|(top, _)| top.target == *hit);
+                        ok.then_some(c)
+                    })
+                };
+                if find_pt(&h2).is_none() {
+                    h2.sync_scroll_offset(scroll.key, scroll.max_scroll_y);
+                    let _ = h2.build_scene(vp, 1.0, Some(true), 300);
+                }
+                let pt = find_pt(&h2).unwrap_or_else(|| panic!("{dev}: visible {name} in overflowing ZoomScroll"));
+                let before = h2.scroll_offset(scroll.key);
+                let dy = if before < scroll.max_scroll_y - 20.0 { -48.0 } else { 48.0 };
+                let (actions, fb, fa) = drag(&mut h2, vp, src, pt, [0.0, dy], 1_000_000);
+                assert!((h2.scroll_offset(scroll.key) - before).abs() > 10.0, "{dev} {name}: vertical drag must scroll ZoomScroll");
+                assert!(actions.is_empty(), "{dev} {name}: vertical drag emitted {actions:?}");
+                assert_eq!(fa, fb);
+                if name == "ZoomField" {
+                    let mut h3 = WorkspaceHost::new();
+                    h3.set_accessibility_active(true);
+                    h3.update_snapshot(snap.clone(), 0);
+                    let _ = h3.build_scene(vp, 1.0, Some(true), 0);
+                    let _ = h3.pointer_click(r_pt, vp, 100);
+                    let _ = h3.build_scene(vp, 1.0, Some(true), 200);
+                    let pt2 = find_pt(&h3).expect("visible ZoomField for horizontal drag");
+                    let h_before = h3.scroll_offset(scroll.key);
+                    let (h_actions, _, _) = drag(&mut h3, vp, src, pt2, [48.0, 0.0], 200_000_000);
+                    assert!(h_actions.iter().any(|a| matches!(a, UiAction::SetZoom { .. })), "{dev}: horizontal drag on ZoomField must edit zoom: {h_actions:?}");
+                    assert_eq!(h3.scroll_offset(scroll.key), h_before);
+                }
+            }
+        }
+    }
+
+    {
+        let vp = [1440.0, 520.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 520], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "gradient_map".into() } }).unwrap();
+        p6_show_panel(&mut session, Panel::Properties);
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        for (dev, src) in sources {
+            let mut host = WorkspaceHost::new();
+            host.set_accessibility_active(true);
+            host.update_snapshot(snap.clone(), 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 0);
+            let scroll = host.direct_scroll_targets().into_iter()
+                .find(|s| s.key == crate::panel_ctx::scroll_keys::PROPERTIES && s.max_scroll_y > 10.0)
+                .expect("overflowing Properties scroll");
+            let bar = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Properties, PP::GradientBar { .. }))).then_some(*r)
+            }).expect("Properties GradientBar");
+            if !scroll.viewport_rect.contains([bar.x + bar.width * 0.5, bar.y + bar.height * 0.25]) {
+                let target_y = (bar.y - scroll.viewport_rect.y - 20.0).clamp(0.0, scroll.max_scroll_y);
+                host.sync_scroll_offset(scroll.key, target_y);
+                let _ = host.build_scene(vp, 1.0, Some(true), 100);
+            }
+            let bar = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Properties, PP::GradientBar { .. }))).then_some(*r)
+            }).expect("visible Properties GradientBar");
+            let pt = [bar.x + bar.width * 0.5, bar.y + bar.height * 0.25];
+            let before = host.scroll_offset(scroll.key);
+            let dir = if before < scroll.max_scroll_y - 20.0 { -48.0 } else { 48.0 };
+            let (actions, fb, fa) = drag(&mut host, vp, src, pt, [0.0, dir], 1_000_000);
+            assert!((host.scroll_offset(scroll.key) - before).abs() > 10.0, "{dev}: GradientBar vertical drag must scroll Properties");
+            assert!(actions.is_empty(), "{dev}: GradientBar vertical drag emitted {actions:?}");
+            assert_eq!(fa, fb, "{dev}: GradientBar scroll must not focus stop");
+            host.sync_scroll_offset(scroll.key, before);
+            let _ = host.build_scene(vp, 1.0, Some(true), 150_000_000);
+            let bar2 = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Properties, PP::GradientBar { .. }))).then_some(*r)
+            }).expect("visible Properties GradientBar for horizontal drag");
+            let pt2 = [bar2.x + bar2.width * 0.5, bar2.y + bar2.height * 0.25];
+            let h_before = host.scroll_offset(scroll.key);
+            let (h_actions, _, _) = drag(&mut host, vp, src, pt2, [48.0, 0.0], 200_000_000);
+            assert!(h_actions.iter().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gesture { .. } })),
+                "{dev}: GradientBar horizontal drag must edit gradient: {h_actions:?}");
+            assert_eq!(host.scroll_offset(scroll.key), h_before);
+        }
+    }
+
+    {
+        let vp = [390.0, 640.0];
+        let mut session = test_session_with_preset(Platform::Android, [390, 640], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        for (dev, src) in sources {
+            let mut host = WorkspaceHost::with_platform(Platform::Android);
+            host.set_accessibility_active(true);
+            host.update_snapshot(snap.clone(), 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 500_000_000);
+            let targets = host.direct_scroll_targets();
+            let h_scroll = targets.iter().find(|s| s.axis == ctk::GestureAxis::Horizontal && s.max_scroll_y > 10.0).copied();
+            let v_scroll = targets.iter().find(|s| s.axis == ctk::GestureAxis::Vertical && s.max_scroll_y > 10.0).copied();
+            if let (Some(hs), Some(vs)) = (h_scroll, v_scroll) {
+                let pt = [hs.viewport_rect.x + hs.viewport_rect.width * 0.5, hs.viewport_rect.y + hs.viewport_rect.height * 0.5];
+                if vs.viewport_rect.contains(pt) {
+                    let h0 = host.scroll_offset(hs.key);
+                    let v0 = host.scroll_offset(vs.key);
+                    let _ = drag(&mut host, vp, src, pt, [-48.0, 0.0], 600_000_000);
+                    assert!(host.scroll_offset(hs.key) > h0 + 5.0, "{dev}: horizontal drag on nested brush strip must scroll horizontally");
+                    assert_eq!(host.scroll_offset(vs.key), v0, "{dev}: horizontal strip drag must not scroll outer vertical form");
+                    let h1 = host.scroll_offset(hs.key);
+                    let _ = drag(&mut host, vp, src, pt, [0.0, -48.0], 800_000_000);
+                    assert!(host.scroll_offset(vs.key) > v0 + 5.0, "{dev}: vertical drag on nested brush strip must scroll outer vertical form");
+                    assert_eq!(host.scroll_offset(hs.key), h1, "{dev}: vertical drag must not scroll inner horizontal strip");
+                }
+            }
+        }
+    }
+
+    {
+        let vp = [390.0, 560.0];
+        let mut session = test_session_with_preset(Platform::Android, [390, 560], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::Phone { action: layer_ui::PhoneAction::Panel { panel: Panel::Color } }).unwrap();
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        for (dev, src) in sources {
+            let mut host = WorkspaceHost::with_platform(Platform::Android);
+            host.set_accessibility_active(true);
+            host.update_snapshot(snap.clone(), 0);
+            for step in 0..25 { let _ = host.build_scene(vp, 1.0, Some(true), step * 20_000_000); }
+            let scroll = host.direct_scroll_targets().into_iter()
+                .find(|s| s.key == crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key() && s.max_scroll_y > 10.0)
+                .expect("overflowing phone Color+Palettes drawer scroll");
+            let stage = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Color, PP::ColorWheelStage { .. }))).then_some(*r)
+            }).expect("ColorWheelStage in phone drawer");
+            let margin_pt = [stage.x + 2.0, stage.y + 2.0];
+            assert!(scroll.viewport_rect.contains(margin_pt));
+            let before = host.scroll_offset(scroll.key);
+            let (actions, _, _) = drag(&mut host, vp, src, margin_pt, [0.0, -48.0], 600_000_000);
+            assert!(host.scroll_offset(scroll.key) > before + 10.0, "{dev}: ColorWheelStage corner margin must scroll phone drawer");
+            assert!(actions.is_empty(), "{dev}: ColorWheelStage corner margin emitted {actions:?}");
+        }
+    }
+
+    {
+        let vp = [1440.0, 720.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
+        p6_show_panel(&mut session, Panel::Proof);
+        let mut snap_val = (*apply_host_measurements(&mut session, vp, 1.0, 1)).clone();
+        snap_val.is_float_document = true;
+        snap_val.proof_mode = layer_ui::ProofMode::Sdr;
+        let snap = Arc::new(snap_val);
+        for (dev, src) in sources {
+            let mut host = WorkspaceHost::new();
+            host.set_accessibility_active(true);
+            host.update_snapshot(snap.clone(), 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 0);
+            let (dial, size) = host.latest_layout().hits.iter().find_map(|(r, hit)| match host.latest_layout().parts.panel(*hit) {
+                Some((Panel::Proof, PP::ProofDial { size })) => Some((*r, size)),
+                _ => None,
+            }).expect("ProofDial");
+            let corner = [dial.x + 2.0, dial.y + 2.0];
+            assert!(layer_ui::proof_panel::sdr_dial_hit(size, [2.0, 2.0]).is_none());
+            let (corner_actions, _, _) = drag(&mut host, vp, src, corner, [0.0, -40.0], 10_000_000);
+            assert!(corner_actions.is_empty(), "{dev}: ProofDial corner margin must not emit ProofAction: {corner_actions:?}");
+            let active_local = [size * 0.5, size * 0.14];
+            assert!(layer_ui::proof_panel::sdr_dial_hit(size, active_local).is_some());
+            let active_pt = [dial.x + active_local[0], dial.y + active_local[1]];
+            let down = host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Down, active_pt, vp, 200_000_000));
+            assert!(down.ops.iter().any(|op| matches!(op, AppOutputOp::Action(crate::SessionCommand::Proof(_)))),
+                "{dev}: active ProofDial arc must act directly on Down");
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Cancel, active_pt, vp, 210_000_000));
+        }
+    }
+
+    {
+        let vp = [540.0, 440.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [540, 440], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::ColorSlotMenu { slot: layer_ui::ColorSlot::Foreground, library: false }).unwrap();
+        let request = session.state().requests.iter()
+            .find(|r| matches!(r.kind, layer_ui::HostRequestKind::ColorSlot { .. }))
+            .expect("color slot request").id;
+        session.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request } }).unwrap();
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        for (dev, src) in sources {
+            let mut host = WorkspaceHost::new();
+            host.set_accessibility_active(true);
+            host.update_snapshot(snap.clone(), 0);
+            for step in 0..20 { let _ = host.build_scene(vp, 1.0, Some(true), step * 20_000_000); }
+            let scroll = host.direct_scroll_targets().into_iter()
+                .find(|s| s.max_scroll_y > 10.0 && host.latest_layout().hits.iter().any(|(_, h)| {
+                    host.latest_layout().parts.with_overlay(*h, |p| matches!(p, OP::DialogBody(k) if *k == s.key)) == Some(true)
+                }))
+                .expect("overflowing ColorEditor dialog scroll");
+            let wheel = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_overlay(*hit, |p| matches!(p, OP::Form(FormPart { item: DialogItem::ColorWheel, target: T::Surface })))
+                    .filter(|ok| *ok).map(|_| *r)
+            }).expect("ColorEditor wheel surface");
+            let corner = [wheel.x + 2.0, wheel.y + 2.0];
+            assert!(scroll.viewport_rect.contains(corner), "wheel corner inside dialog viewport");
+            let before = host.scroll_offset(scroll.key);
+            let (actions, _, _) = drag(&mut host, vp, src, corner, [0.0, -48.0], 500_000_000);
+            assert!(host.scroll_offset(scroll.key) > before + 10.0, "{dev}: ColorEditor wheel margin must scroll dialog");
+            assert!(actions.is_empty(), "{dev}: ColorEditor wheel margin emitted {actions:?}");
+
+            let mut host2 = WorkspaceHost::new();
+            host2.set_accessibility_active(true);
+            host2.update_snapshot(snap.clone(), 0);
+            for step in 0..20 { let _ = host2.build_scene(vp, 1.0, Some(true), step * 20_000_000); }
+            host2.sync_scroll_offset(scroll.key, scroll.max_scroll_y);
+            let _ = host2.build_scene(vp, 1.0, Some(true), 420_000_000);
+            let scrub_rect = host2.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host2.latest_layout().parts.with_overlay(*hit, |p| matches!(p, OP::Form(FormPart { item: DialogItem::ColorValue(0, 0), target: T::Field })))
+                    .filter(|ok| *ok).map(|_| *r)
+            }).expect("ColorEditor scrub field");
+            let pt = [scrub_rect.x + scrub_rect.width * 0.5, scrub_rect.y + scrub_rect.height * 0.5];
+            let (actions, _, _) = drag(&mut host2, vp, src, pt, [0.0, -32.0], 500_000_000);
+            assert!(actions.iter().any(|a| matches!(a, UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Scrub { .. } } })),
+                "{dev}: unfocused FormValue::Scrub must scrub vertically: {actions:?}");
+
+            let hex_rect = host2.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host2.latest_layout().parts.with_overlay(*hit, |p| matches!(p, OP::Form(FormPart { item: DialogItem::ColorHex, target: T::Field })))
+                    .filter(|ok| *ok).map(|_| *r)
+            }).expect("ColorEditor hex field");
+            let hex_pt = [hex_rect.x + hex_rect.width * 0.5, hex_rect.y + hex_rect.height * 0.5];
+            let before_hex = host2.scroll_offset(scroll.key);
+            let (hex_drag, _, _) = drag(&mut host2, vp, src, hex_pt, [0.0, 48.0], 700_000_000);
+            assert!(host2.scroll_offset(scroll.key) < before_hex - 10.0, "{dev}: unfocused ordinary FormTarget::Field must scroll vertically");
+            assert!(hex_drag.is_empty());
+        }
+    }
+
+    {
+        let vp = [1440.0, 520.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 520], WorkspacePreset::Illustrator);
+        let group = session.state().workspace.layout.panel_group(Panel::Palettes).expect("palettes group");
+        session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Palettes }).unwrap();
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        for (dev, src) in sources {
+            let mut host = WorkspaceHost::new();
+            host.set_accessibility_active(true);
+            host.update_snapshot(snap.clone(), 0);
+            let _ = host.build_scene(vp, 1.0, Some(true), 0);
+            let sel_key = ctk::hash_key((11u8, 0u64));
+            let sel_btn = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Palettes, PP::LocalButton { key })) if key == sel_key).then_some(*r)
+            }).expect("Palettes selector button");
+            let _ = host.pointer_click([sel_btn.x + sel_btn.width * 0.5, sel_btn.y + sel_btn.height * 0.5], vp, 100);
+            let _ = host.build_scene(vp, 1.0, Some(true), 200);
+            let choice = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Palettes, PP::PaletteChoice(_)))).then_some(*r)
+            }).expect("PaletteChoice row");
+            let pt = [choice.x + choice.width * 0.5, choice.y + choice.height * 0.5];
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Down, pt, vp, 10_000_000));
+            let due = host.next_timer_ns().expect("PaletteChoice hold deadline");
+            let _ = host.tick_timers(due);
+            assert!(host.active_menu_popup().is_some(), "{dev}: PaletteChoice hold must open menu");
+            let up = host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Up, pt, vp, due + 10_000_000));
+            assert!(up.ui_actions().next().is_none());
+        }
+    }
+
+    {
+        let rig = claim_rig();
+        let mut probed_total = 0usize;
+        let mut failures = Vec::new();
+        for scene in [ClaimScene::Workspace, ClaimScene::Palettes, ClaimScene::Drawer] {
+            let base_host = rig.host(scene);
+            let vp = rig.scenes.iter().find(|(s, _, _)| *s == scene).unwrap().2;
+            let bindings: Vec<_> = base_host.direct_scroll_targets().into_iter().filter(|s| s.max_scroll_y > 20.0).collect();
+            for scroll in bindings {
+                let delta = match scroll.axis {
+                    ctk::GestureAxis::Vertical => [0.0, -64.0],
+                    ctk::GestureAxis::Horizontal => [-64.0, 0.0],
+                };
+                for (dev, src) in sources {
+                    let layout = base_host.latest_layout();
+                    let mut seen_kinds = std::collections::BTreeSet::new();
+                    for (rect, hit) in layout.hits.iter() {
+                        let c = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                        if !scroll.viewport_rect.contains(c) || rect.width < 4.0 || rect.height < 4.0 { continue; }
+                        let path: Vec<_> = layout.hits.hit_path_for(c, &[], Some(src)).collect();
+                        let Some((top, _)) = path.first() else { continue };
+                        if top.target != *hit { continue; }
+                        let under_this_scroll = path.iter().any(|(h, _)| layout.parts.scroll_key(h.target) == Some(scroll.key));
+                        if !under_this_scroll { continue; }
+                        if base_host.resolved_layout().is_some_and(|r| {
+                            let kind = if src.is_pen() { layer_ui::PointerKind::Pen } else { layer_ui::PointerKind::Touch };
+                            r.edge_grab_at(c, kind, layer_ui::EdgeContact::Free).is_some()
+                        }) { continue; }
+                        let skip = match layout.parts.panel(*hit) {
+                            Some((_, PP::NumericReadout { .. } | PP::PaletteSwatch { .. } | PP::CurvePlot { .. } | PP::NumericDial { .. } | PP::NavigatorOverview | PP::BarReorderGrip { .. } | PP::ToolbarTile { .. })) => true,
+                            Some((_, PP::Slider { vertical, .. } | PP::NumericRange { vertical, .. })) => vertical == (scroll.axis == ctk::GestureAxis::Vertical),
+                            Some((_, PP::LayerRow { geometry, .. })) => geometry.at_hit(*rect).grip.is_some_and(|g| g.contains(c)),
+                            Some((_, PP::ColorWheelStage { wheel, stage_size, hdr_range, context, .. })) => context.is_some()
+                                && layer_ui::ColorStageContact::owns_point(wheel.to_array(), stage_size, hdr_range.is_some(), [c[0] - rect.x, c[1] - rect.y]),
+                            Some((_, PP::ProofDial { size })) => layer_ui::proof_panel::sdr_dial_hit(size, [c[0] - rect.x, c[1] - rect.y]).is_some(),
+                            _ => false,
+                        };
+                        if skip { continue; }
+                        let label = format!("{:?}", layout.parts.panel(*hit).map(|(p, part)| format!("{p:?}::{}", format!("{part:?}").split(['{', '(']).next().unwrap_or(""))));
+                        if !seen_kinds.insert(label.clone()) { continue; }
+                        let mut host = rig.host(scene);
+                        let before = host.scroll_offset(scroll.key);
+                        let (actions, fb, fa) = drag(&mut host, vp, src, c, delta, 1_000_000);
+                        probed_total += 1;
+                        if host.scroll_offset(scroll.key) <= before + 5.0 || !actions.is_empty() || fa != fb || host.active_menu_popup().is_some() {
+                            failures.push(format!("{scene:?} {dev} {label}: scroll {before} -> {}, actions={actions:?}, focus {fb:?}->{fa:?}, menu={}",
+                                host.scroll_offset(scroll.key), host.active_menu_popup().is_some()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(probed_total >= 10, "generalized viewport probe must exercise real overflowing children, saw {probed_total}");
+        assert!(failures.is_empty(), "generalized viewport probe failures:\n{}", failures.join("\n"));
     }
 }

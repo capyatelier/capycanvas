@@ -124,6 +124,13 @@ impl<'a> ColorForm<'a> {
         Some((self.edit)(ColorEditorAction::Step { target: target(item)?, steps, speed: speed(modifiers) }))
     }
 
+    pub(super) fn owns_surface_point(&self, item: DialogItem, rect: Rect, point: [f32; 2]) -> bool {
+        let DialogItem::ColorWheel = item else { return true };
+        ColorPanelStage::bare(rect, self.view.hdr_range.is_some())
+            .and_then(|stage| stage.contact(&self.view.picker, self.view.hdr_range, point))
+            .is_some()
+    }
+
     pub(super) fn contact(&self, item: DialogItem, point: [f32; 2], start: [f32; 2], rect: Rect) -> Option<UiAction> {
         let DialogItem::ColorWheel = item else { return None };
         let stage = ColorPanelStage::bare(rect, self.view.hdr_range.is_some())?;

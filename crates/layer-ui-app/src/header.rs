@@ -1602,8 +1602,8 @@ mod tests {
             let ops = match device {
                 Device::Mouse => self.host.popup_pointer_click(at).ops,
                 Device::Finger => {
-                    let mut ops = self.host.popup_touch(9, PointerPhase::Down, at, self.ns).ops;
-                    ops.extend(self.host.popup_touch(9, PointerPhase::Up, at, self.ns + 1).ops);
+                    let mut ops = self.host.popup_touch(ctk::PointerSource::Touch { id: 9 }, PointerPhase::Down, at, self.ns, self.ns).ops;
+                    ops.extend(self.host.popup_touch(ctk::PointerSource::Touch { id: 9 }, PointerPhase::Up, at, self.ns + 1, self.ns + 1).ops);
                     ops
                 }
             };

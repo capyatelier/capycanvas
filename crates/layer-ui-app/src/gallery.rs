@@ -8,7 +8,7 @@ use ctk::text_edit::{
 };
 use ctk::widget::ScrollbarTrack;
 use ctk::{
-    GestureAxis, GestureOffers, Interaction, LocalHit, Pickup, PointerEvent, ReorderDrag,
+    GestureOffers, Interaction, LocalHit, Pickup, PointerEvent, ReorderDrag,
     ReorderStep, ScrollAreaKey, StableTransformPool, StackDropZone, TextFieldEvent, Update,
     button_pointer_update, grid_nav, hash_key,
 };
@@ -177,17 +177,26 @@ pub(crate) fn lifts_on_drag(gallery: Option<&GalleryView>, part: GalleryPart) ->
     gallery.and_then(|gallery| tile_pickup(gallery, part)) == Some(Pickup::Immediate)
 }
 
-pub(crate) fn gesture_offers(gallery: Option<&GalleryView>, part: GalleryPart) -> Option<GestureOffers> {
+pub(crate) fn gesture_offers(
+    gallery: Option<&GalleryView>,
+    part: GalleryPart,
+    source: ctk::PointerSource,
+    rename_focused: bool,
+) -> Option<GestureOffers> {
     if let Some(pickup) = gallery.and_then(|gallery| tile_pickup(gallery, part)) {
         return Some(pickup.offers());
     }
     match part {
         GalleryPart::Item(_) | GalleryPart::ItemTitle(_) => Some(GestureOffers::TAP | GestureOffers::HOLD),
-        GalleryPart::SidebarDivider => Some(GestureOffers::DRAG),
-        GalleryPart::Background => Some(GestureOffers::TAP | GestureOffers::scroll(GestureAxis::Vertical)),
-        GalleryPart::SidebarPanel => Some(GestureOffers::scroll(GestureAxis::Vertical)),
+        GalleryPart::SidebarDivider => Some(layer_ui_kit::drag_roles::sheet_grip()),
+        GalleryPart::Background => Some(GestureOffers::TAP),
+        GalleryPart::SidebarPanel => None,
         GalleryPart::DragRegion | GalleryPart::Scrollbar | GalleryPart::SidebarScrollbar => None,
-        GalleryPart::RenameField => Some(GestureOffers::TAP),
+        GalleryPart::RenameField => if rename_focused {
+            layer_ui_kit::drag_roles::text_selection(source)
+        } else {
+            Some(GestureOffers::TAP_YIELDING_DRAGS)
+        },
         _ => Some(GestureOffers::TAP_YIELDING_DRAGS),
     }
 }

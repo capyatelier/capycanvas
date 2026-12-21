@@ -162,28 +162,31 @@ impl Component for CapyComponent {
     }
     fn drag_claims(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> ctk::GestureOffers {
         use ctk::GestureOffers as G;
+        use layer_ui_kit::drag_roles as R;
         let layout = ctx.layout();
         if let Some(part) = layout.parts.header(*hit) {
             let editing = ctx.state().snapshot.as_ref().is_some_and(|s| s.customization.header_editing);
             return match part {
-                header::HeaderPart::DrawingTab { .. } | header::HeaderPart::DrawingTabCompact { .. } => G::HORIZONTAL,
+                header::HeaderPart::DrawingTab { .. } | header::HeaderPart::DrawingTabCompact { .. } => R::caption_axes(true),
                 header::HeaderPart::Item { item, .. } if !editing => {
                     let documents = ctx.state().snapshot.as_ref().map_or(0, |s| s.document.tabs.len());
                     match item.title_bar_role(documents) {
-                        layer_ui::TitleBarRole::Tabs => G::HORIZONTAL,
-                        layer_ui::TitleBarRole::Tear => G::DRAG,
+                        layer_ui::TitleBarRole::Tabs => R::caption_axes(true),
+                        layer_ui::TitleBarRole::Tear => R::caption_axes(false),
                         layer_ui::TitleBarRole::Control | layer_ui::TitleBarRole::TitleBar => G::NONE,
                     }
                 }
-                header::HeaderPart::Item { .. } | header::HeaderPart::EditorChip(_) if editing => G::DRAG,
+                header::HeaderPart::Item { .. } | header::HeaderPart::EditorChip(_) if editing => R::caption_axes(false),
                 _ => G::NONE,
             };
         }
-        if layout.parts.with_panel(*hit, |_, _| ()).is_some() { G::DRAG } else { G::NONE }
+        if layout.parts.with_panel(*hit, |_, _| ()).is_some() { R::caption_axes(false) } else { G::NONE }
     }
     fn gesture_offers(ctx: &CapyEventCtx<'_>, hit: &LocalHit, ev: &ctk::PointerEvent, rect: Rect) -> Option<ctk::GestureOffers> {
         use ctk::GestureOffers as G;
         use crate::panels::PanelPart as P;
+        use layer_ui_kit::components::form::FormTarget;
+        use layer_ui_kit::drag_roles as R;
         use workspace::WorkspacePart as W;
         if matches!(ev.source, ctk::PointerSource::Mouse { button } if button != ctk::MouseButton::Primary) { return None; }
         let layout = ctx.layout();
@@ -193,13 +196,16 @@ impl Component for CapyComponent {
             let phone = layout.resolved.as_ref().and_then(|r| r.phone.as_ref())?;
             return crate::phone::gesture_offers(ctx, part, ev, phone);
         }
-        if let Some(part) = layout.parts.gallery(*hit) { return crate::gallery::gesture_offers(layout.snapshot.as_deref().map(|snap| &*snap.gallery), part); }
+        if let Some(part) = layout.parts.gallery(*hit) {
+            let rename_focused = ctx.state().gallery_rename.focused_by(ctx.focused());
+            return crate::gallery::gesture_offers(layout.snapshot.as_deref().map(|snap| &*snap.gallery), part, ev.source, rename_focused);
+        }
         if let Some(part) = layout.parts.phone_menu(*hit) {
             use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
             return match part {
                 M::Outside => None,
-                M::Grip => Some(G::TAP | G::DRAG),
-                M::Page => Some(G::HORIZONTAL),
+                M::Grip => Some(R::sheet_grip()),
+                M::Page => Some(R::swipe_handle(ctk::GestureAxis::Horizontal)),
                 _ => Some(G::TAP_YIELDING_DRAGS),
             };
         }
@@ -212,17 +218,34 @@ impl Component for CapyComponent {
                         | crate::dialogs::DialogItem::Calibration(crate::calibration::CalibrationItem::Grip)
                 );
             if phone_grip {
-                return Some(G::TAP | G::DRAG);
+                return Some(R::sheet_grip());
             }
             if let Some(offers) = crate::brush_library::gesture_offers(ctx, part, ev, rect) {
                 return Some(offers);
+            }
+            let form_node = crate::overlays::OverlayPart::Form(part).node();
+            if matches!(part.target, FormTarget::Field | FormTarget::Readout)
+                && let Some(node) = form_node
+                && ctx.focused() == Some(node)
+                && ctx.state().has_active_form_editor(node)
+            {
+                return R::text_selection(ev.source);
+            }
+            if part.target == FormTarget::Field && ctx.state().form_is_scrub(&part.item) {
+                return R::readout(ev.source, false);
+            }
+            if part.target == FormTarget::Surface && part.item == crate::dialogs::DialogItem::ColorWheel {
+                let active = layout.snapshot.as_deref()
+                    .and_then(crate::dialogs::OpenDialog::of)
+                    .is_some_and(|dialog| dialog.owns_surface_point(part.item, rect, ev.pos));
+                return Some(if active { G::direct_surface() } else { G::NONE });
             }
         }
         if layout.resolved.as_ref().is_some_and(|r| r.phone.is_some())
             && layout.parts.with_overlay(*hit, |part| matches!(part, crate::overlays::OverlayPart::DialogCard)) == Some(true)
             && crate::phone::sheet_title_drag_hit(ctx.state(), layout, ev.pos, CAPY_METRICS.form.header_height)
         {
-            return Some(G::TAP | G::DRAG);
+            return Some(R::sheet_grip());
         }
         if let Some(offers) = layout.parts.with_overlay(*hit, |part| part.gesture_offers(ev.source)) { return offers; }
         if let Some(part) = layout.parts.header(*hit) {
@@ -238,50 +261,78 @@ impl Component for CapyComponent {
                 W::DrawerBody { id: DrawerId::Phone, .. }
                     if crate::phone::sheet_title_drag_hit(ctx.state(), layout, ev.pos, CAPY_METRICS.form.header_height) =>
                 {
-                    Some(G::TAP | G::DRAG)
+                    Some(R::sheet_grip())
                 }
-                W::PhoneDrawerScroll => Some(if ctk::allows_drag_scroll(ev.source) { G::scroll(ctk::GestureAxis::Vertical) } else { G::NONE }),
-                W::PhoneSheetGrip { .. } => Some(G::TAP | G::DRAG),
+                W::ZoomField(_) => R::plot_x(ev.source),
+                W::PhoneSheetGrip { .. } => Some(R::sheet_grip()),
                 W::PhoneSheetFilterAction { .. } => Some(G::TAP_YIELDING_DRAGS),
                 _ => None,
             };
         }
         layout.parts.with_panel(*hit, |panel, part| {
-            let axis = |vertical| if vertical { G::VERTICAL } else { G::HORIZONTAL };
-            let direct_touch = ev.source.is_touch();
             let single = match part {
                 P::NumericLabel { .. } => G::TAP,
-                P::ScrollArea { max_scroll_y, .. } => if *max_scroll_y > 0. && ctk::allows_drag_scroll(ev.source) { G::scroll(ctk::GestureAxis::Vertical) } else { G::NONE },
+                P::ScrollArea { .. } => G::NONE,
                 P::Slider { vertical, surface: crate::panels::SliderSurface::Track | crate::panels::SliderSurface::Bar, .. }
-                | P::NumericRange { vertical, .. }
-                    if direct_touch =>
-                {
+                | P::NumericRange { vertical, .. } => {
                     let paged = paged_bar_surface(ctx, hit.mount, ev.pos).is_some();
-                    G::TAP | if paged { G::DRAG } else { axis(*vertical) }
+                    R::slider(ev.source, *vertical, paged)?
                 }
-                P::NumericReadout { bar_track: Some(_), .. } if direct_touch => G::TAP | G::DRAG,
-                P::NumericReadout { .. } if direct_touch => G::TAP | G::VERTICAL,
-                P::LayerRow { geometry, .. } if direct_touch || ev.source.is_pen() => {
+                P::Slider { vertical, surface: crate::panels::SliderSurface::Scrub, .. } => {
+                    let paged = paged_bar_surface(ctx, hit.mount, ev.pos).is_some();
+                    R::scrub_slider(ev.source, *vertical, paged)?
+                }
+                P::NumericReadout { bar_track, .. } => {
+                    if ctx.state().panels.is_editing_part(hit.mount, part, ctx.focused()) {
+                        R::text_selection(ev.source)?
+                    } else {
+                        R::readout(ev.source, bar_track.is_some())?
+                    }
+                }
+                P::LayerRenameInput { .. } => {
+                    if ctx.state().panels.is_editing_part(hit.mount, part, ctx.focused()) {
+                        R::text_selection(ev.source)?
+                    } else {
+                        G::TAP_YIELDING_DRAGS
+                    }
+                }
+                P::Local { .. } if ctx.state().panels.is_editing_part(hit.mount, part, ctx.focused()) => {
+                    R::text_selection(ev.source)?
+                }
+                P::GradientBar { .. } | P::LevelsPlot { .. } => R::plot_x(ev.source)?,
+                P::CurvePlot { .. } | P::NumericDial { .. } | P::NavigatorOverview => G::direct_surface(),
+                P::ProofDial { size } => {
+                    if layer_ui::proof_panel::sdr_dial_hit(*size, [ev.pos[0] - rect.x, ev.pos[1] - rect.y]).is_some() {
+                        G::direct_surface()
+                    } else {
+                        G::NONE
+                    }
+                }
+                P::LayerRow { geometry, .. } => {
                     let grip = geometry.at_hit(rect).grip.is_some_and(|r| r.contains(ev.pos));
-                    G::TAP | G::HOLD | if grip { G::DRAG } else { G::HORIZONTAL }
+                    G::list_row(ev.source, grip, true)?
                 }
-                P::LayerSwipeAction { .. } if direct_touch || ev.source.is_pen() => G::TAP | G::HORIZONTAL,
+                P::LayerSwipeAction { .. } => G::swipe_action(ev.source)?,
                 P::ColorWheelStage { wheel, stage_size, hdr_range, context, .. } => {
                     if context.is_some() && layer_ui::ColorStageContact::owns_point(wheel.to_array(), *stage_size,
                         hdr_range.is_some(), [ev.pos[0] - rect.x, ev.pos[1] - rect.y]) {
-                        G::DIRECT | G::MULTI_TAP
+                        G::direct_surface() | G::MULTI_TAP
                     } else { G::NONE }
                 }
-                P::PaletteSwatch { .. } => G::TAP | G::HOLD | G::DRAG,
+                P::PaletteSwatch { .. } => G::TAP | G::HOLD | R::sheet_grip(),
+                P::PaletteChoice(_) => G::context_hold(ev.source)?,
+                p if panel == Panel::Color && crate::panels::color::ColorPanel::editable_slot(p).is_some() => {
+                    G::context_hold(ev.source)?
+                }
                 P::Local { key } if *key == crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY
                     && layout.resolved.as_ref().is_some_and(|r| r.phone.is_none()) => ctk::Pickup::Immediate.offers(),
                 P::LocalButton { key } if *key == crate::panels::tool_settings::SETTINGS_BAR_MORE_KEY
                     && layout.resolved.as_ref().is_some_and(|r| r.phone.is_none()) => ctk::Pickup::Immediate.offers(),
                 P::ToolbarTile { control, .. } if control.slider().is_none() =>
-                    ctk::Pickup::Hold.offers() | if layer_ui::BubbleSource::tears_without_hold(*control) { G::DRAG } else { G::NONE },
-                P::ToolChoice { .. } => G::TAP | G::DRAG_OR_SCROLL,
+                    ctk::Pickup::Hold.offers() | if layer_ui::BubbleSource::tears_without_hold(*control) { R::sheet_grip() } else { G::NONE },
+                P::ToolChoice { .. } => R::pull_out(),
                 P::BarReorderGrip { .. } => ctk::Pickup::Immediate.offers(),
-                p if (p.is_button() || matches!(p, P::Menu { .. })) && direct_touch => G::TAP_YIELDING_DRAGS,
+                p if p.is_button() || matches!(p, P::Menu { .. }) => R::button_in_scroll(ev.source)?,
                 _ => return None,
             };
             Some(if panel == Panel::Layers && matches!(part, P::LayerRow { .. } | P::ScrollArea { .. }) {

@@ -64,7 +64,7 @@ impl ColorPanel {
         Self { drag: None, last_click: DoubleClickTracker::new(), pressed_slot: None, pending_release_seq: None }
     }
 
-    fn editable_slot(part: &PanelPart) -> Option<ColorSlot> {
+    pub(crate) fn editable_slot(part: &PanelPart) -> Option<ColorSlot> {
         match part.button_action()? {
             UiAction::Color { action: ColorAction::Select { slot: slot @ (ColorSlot::Foreground | ColorSlot::Background) } } => Some(*slot),
             _ => None,
@@ -166,7 +166,12 @@ impl PanelModule for ColorPanel {
         }
 
         for item in stage.buttons(colors) {
-            let key = item.key();
+            let key = match item.kind {
+                ColorPanelButton::Swatch(ColorSlot::Foreground | ColorSlot::Background) => {
+                    ctk::hash_key((item.key(), snapshot.color_menu_context.map(|live| live.edit)))
+                }
+                _ => item.key(),
+            };
             let enabled = item.enabled(colors);
             let state = if !enabled { Interaction::DISABLED } else if item.circle() {
                 ctx.interaction_for_circle_action(key, None)
@@ -257,10 +262,12 @@ impl PanelModule for ColorPanel {
             },
             PanelEvent::SecondaryClick { event, part, hit_rect, ctx } => self.context_menu(part, hit_rect, Some(event.pos), ctx),
             PanelEvent::LongPress { event, part, hit_rect, ctx } => {
-                let Some((_, expected)) = self.pressed_slot else { return Update::ignored(); };
-                if ctx.snapshot.and_then(|s| s.color_menu_context).is_some_and(|live| live.edit == expected) {
-                    self.context_menu(part, hit_rect, Some(event.pos), ctx)
-                } else { Update::ignored() }
+                if let Some((_, expected)) = self.pressed_slot
+                    && !ctx.snapshot.and_then(|s| s.color_menu_context).is_some_and(|live| live.edit == expected)
+                {
+                    return Update::ignored();
+                }
+                self.context_menu(part, hit_rect, Some(event.pos), ctx)
             }
             PanelEvent::ContextMenu { part, anchor, ctx, .. } => self.context_menu(Some(part), anchor, None, ctx),
 

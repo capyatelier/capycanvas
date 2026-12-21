@@ -441,8 +441,14 @@ impl InputRouter {
         self.dispatch(RouterInput::PointerCancel { scale, time }, &mut *emit);
         let pens: Vec<_> = self.pen_captures.drain().collect();
         for (tool_id, (pos, target)) in pens {
-            if target == CaptureTarget::Ui {
-                self.deliver_ui_pointer(PointerPhase::Cancel, PointerSource::Pen { tool_id }, pos, KeyModifiers::default(), None, None, time.event_ns);
+            match target {
+                CaptureTarget::Ui => {
+                    self.deliver_ui_pointer(PointerPhase::Cancel, PointerSource::Pen { tool_id }, pos, KeyModifiers::default(), None, None, time.event_ns);
+                }
+                CaptureTarget::Menu { generation, rows_id, row } => {
+                    self.send_menu_contact(generation, rows_id, row, PointerSource::Pen { tool_id }, PointerPhase::Cancel, pos, time.event_ns);
+                }
+                _ => {}
             }
         }
         self.arbiter.end_pens();
@@ -825,22 +831,44 @@ impl InputRouter {
                 time,
             }),
             CaptureTarget::Menu { generation, rows_id, row } => {
-                if self.active_menu().is_some_and(|m| m.generation == generation) {
-                    self.note_ui_input(time.event_ns);
-                    self.ui_tx.send(ShellUiMsg::MenuGesture {
-                        generation,
-                        rows_id,
-                        gesture: PopupGesture::Touch {
-                            id,
-                            phase,
-                            row: (phase == PointerPhase::Down).then_some(row).flatten(),
-                            pos: position_logical,
-                        },
-                        input_ns: time.event_ns,
-                    });
-                }
+                self.send_menu_contact(
+                    generation,
+                    rows_id,
+                    row,
+                    PointerSource::Touch { id },
+                    phase,
+                    position_logical,
+                    time.event_ns,
+                );
             }
             CaptureTarget::EdgeBack | CaptureTarget::PopupDismissal | CaptureTarget::Suppressed => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_menu_contact(
+        &self,
+        generation: u64,
+        rows_id: u64,
+        row: Option<usize>,
+        source: PointerSource,
+        phase: PointerPhase,
+        pos: [f32; 2],
+        input_ns: u64,
+    ) {
+        if self.active_menu().is_some_and(|m| m.generation == generation) {
+            self.note_ui_input(input_ns);
+            self.ui_tx.send(ShellUiMsg::MenuGesture {
+                generation,
+                rows_id,
+                gesture: PopupGesture::Touch {
+                    source,
+                    phase,
+                    row: (phase == PointerPhase::Down).then_some(row).flatten(),
+                    pos,
+                },
+                input_ns,
+            });
         }
     }
 
@@ -1696,13 +1724,16 @@ impl InputRouter {
                         );
                         PenRoute::Ui
                     }
-                    CaptureTarget::Menu { generation, .. } => {
-                        if self.active_menu().is_some_and(|m| m.generation == generation) {
-                            self.ui_tx.send(ShellUiMsg::MenuPointerMotion {
-                                generation,
-                                position_logical,
-                            });
-                        }
+                    CaptureTarget::Menu { generation, rows_id, row } => {
+                        self.send_menu_contact(
+                            generation,
+                            rows_id,
+                            row,
+                            PointerSource::Pen { tool_id },
+                            PointerPhase::Move,
+                            position_logical,
+                            input_ns,
+                        );
                         PenRoute::Consumed
                     }
                     CaptureTarget::EdgeBack | CaptureTarget::PopupDismissal | CaptureTarget::Content | CaptureTarget::Suppressed => PenRoute::Consumed,
@@ -1730,25 +1761,40 @@ impl InputRouter {
                     }
                     return PenRoute::Content;
                 };
-                if target == CaptureTarget::Ui {
-                    let contact_phase = if phase == PenPhase::Cancel {
-                        self.pen_over_chrome = false;
-                        PointerPhase::Cancel
-                    } else {
-                        PointerPhase::Up
-                    };
-                    self.deliver_ui_pointer(
-                        contact_phase,
-                        PointerSource::Pen { tool_id },
-                        position_logical,
-                        modifiers,
-                        None,
-                        None,
-                        input_ns,
-                    );
-                    return PenRoute::Ui;
+                match target {
+                    CaptureTarget::Ui => {
+                        let contact_phase = if phase == PenPhase::Cancel {
+                            self.pen_over_chrome = false;
+                            PointerPhase::Cancel
+                        } else {
+                            PointerPhase::Up
+                        };
+                        self.deliver_ui_pointer(
+                            contact_phase,
+                            PointerSource::Pen { tool_id },
+                            position_logical,
+                            modifiers,
+                            None,
+                            None,
+                            input_ns,
+                        );
+                        PenRoute::Ui
+                    }
+                    CaptureTarget::Menu { generation, rows_id, row } => {
+                        let contact_phase = if phase == PenPhase::Cancel { PointerPhase::Cancel } else { PointerPhase::Up };
+                        self.send_menu_contact(
+                            generation,
+                            rows_id,
+                            row,
+                            PointerSource::Pen { tool_id },
+                            contact_phase,
+                            position_logical,
+                            input_ns,
+                        );
+                        PenRoute::Consumed
+                    }
+                    _ => PenRoute::Consumed,
                 }
-                PenRoute::Consumed
             }
             PenPhase::Down => {
                 if self.arbiter.on_pen_event(tool_id, PointerPhase::Down) {
@@ -1761,7 +1807,15 @@ impl InputRouter {
                         self.withdraw_content_hover(&mut emit);
                         self.pen_captures
                             .insert(tool_id, (position_logical, CaptureTarget::Menu { generation, rows_id, row }));
-                        self.send_menu_click(generation, rows_id, row, PointerSource::Pen { tool_id }, position_logical, input_ns);
+                        self.send_menu_contact(
+                            generation,
+                            rows_id,
+                            row,
+                            PointerSource::Pen { tool_id },
+                            PointerPhase::Down,
+                            position_logical,
+                            input_ns,
+                        );
                         return PenRoute::Consumed;
                     }
                     PressRoute::Dismiss { menu, transient } => {
@@ -3347,17 +3401,34 @@ mod tests {
         assert!(!to_content && pen_actions.is_empty());
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::MenuPointerClick {
+            ShellUiMsg::MenuGesture {
                 generation: 21,
                 rows_id: 5,
-                row: None,
-                source: PointerSource::Pen { tool_id: 77 },
-                position_logical: [32.0, 64.0],
-                input_ns: 41
+                gesture: PopupGesture::Touch {
+                    source: PointerSource::Pen { tool_id: 77 },
+                    phase: PointerPhase::Down,
+                    row: None,
+                    pos: [32.0, 64.0],
+                },
+                input_ns: 41,
             }
         ));
         let (to_content, _) = f.pen_with(77, PenPhase::Up, [32.0, 64.0], mods, None, 42);
         assert!(!to_content);
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::MenuGesture {
+                generation: 21,
+                rows_id: 5,
+                gesture: PopupGesture::Touch {
+                    source: PointerSource::Pen { tool_id: 77 },
+                    phase: PointerPhase::Up,
+                    row: None,
+                    pos: [32.0, 64.0],
+                },
+                input_ns: 42,
+            }
+        ));
         assert!(f.ui_rx.try_recv().is_err());
 
         f.send(RouterInput::PointerEnter {
@@ -3819,16 +3890,51 @@ mod tests {
         assert_eq!(f.pen(11, PenPhase::Down, [130.0, 65.0], 30), (false, vec![]));
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::MenuPointerClick { generation: 7, rows_id: 3, source: PointerSource::Pen { tool_id: 11 }, position_logical, .. }
-            if position_logical == [130.0, 65.0]
+            ShellUiMsg::MenuGesture {
+                generation: 7,
+                rows_id: 3,
+                gesture: PopupGesture::Touch {
+                    source: PointerSource::Pen { tool_id: 11 },
+                    phase: PointerPhase::Down,
+                    pos,
+                    ..
+                },
+                input_ns: 30,
+            }
+            if pos == [130.0, 65.0]
         ));
         assert_eq!(f.pen(11, PenPhase::Move, [135.0, 75.0], 40), (false, vec![]));
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::MenuPointerMotion { generation: 7, position_logical }
-            if position_logical == [135.0, 75.0]
+            ShellUiMsg::MenuGesture {
+                generation: 7,
+                rows_id: 3,
+                gesture: PopupGesture::Touch {
+                    source: PointerSource::Pen { tool_id: 11 },
+                    phase: PointerPhase::Move,
+                    pos,
+                    ..
+                },
+                input_ns: 40,
+            }
+            if pos == [135.0, 75.0]
         ));
         assert_eq!(f.pen(11, PenPhase::Up, [135.0, 75.0], 50), (false, vec![]));
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::MenuGesture {
+                generation: 7,
+                rows_id: 3,
+                gesture: PopupGesture::Touch {
+                    source: PointerSource::Pen { tool_id: 11 },
+                    phase: PointerPhase::Up,
+                    pos,
+                    ..
+                },
+                input_ns: 50,
+            }
+            if pos == [135.0, 75.0]
+        ));
         assert!(f.ui_rx.try_recv().is_err());
         assert!(f.router.active_menu().is_some_and(|m| m.generation == 7));
     }
@@ -3925,8 +4031,33 @@ mod tests {
         assert!(palm_outside.is_empty());
         assert!(f.router.active_menu().is_some_and(|m| m.generation == 9));
         assert_eq!(f.pen(7, PenPhase::Down, [140.0, 70.0], 100), (false, vec![]));
-        assert!(f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::MenuPointerClick { generation: 9, rows_id: 4, source: PointerSource::Pen { tool_id: 7 }, .. })));
+        assert!(f.ui_rx.try_iter().any(|m| matches!(
+            m,
+            ShellUiMsg::MenuGesture {
+                generation: 9,
+                rows_id: 4,
+                gesture: PopupGesture::Touch {
+                    source: PointerSource::Pen { tool_id: 7 },
+                    phase: PointerPhase::Down,
+                    ..
+                },
+                ..
+            }
+        )));
         assert_eq!(f.pen(7, PenPhase::Up, [140.0, 70.0], 110), (false, vec![]));
+        assert!(f.ui_rx.try_iter().any(|m| matches!(
+            m,
+            ShellUiMsg::MenuGesture {
+                generation: 9,
+                rows_id: 4,
+                gesture: PopupGesture::Touch {
+                    source: PointerSource::Pen { tool_id: 7 },
+                    phase: PointerPhase::Up,
+                    ..
+                },
+                ..
+            }
+        )));
         assert!(f.send(touch(3, PointerPhase::Up, [550.0, 450.0], 115)).is_empty());
         f.clear_menu();
 

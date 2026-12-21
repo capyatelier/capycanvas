@@ -889,7 +889,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         let previous_hit_parent = self.out.hits.active_parent;
         if self.interactive {
             let target = viewport_target(scroll_tx, max_scroll_y);
-            self.out.hits.push_scroll_viewport(viewport, scroll_id, target);
+            self.out.hits.push_scroll_viewport_marked(viewport, scroll_id, max_scroll_y > 0.0, target);
             self.out.hits.active_parent = Some(self.out.hits.len() - 1);
         }
         let prev_tx = std::mem::replace(&mut self.transform, scroll_tx);

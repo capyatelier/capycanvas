@@ -872,3 +872,482 @@ fn realistic_apple_pencil_tap_traces_always_activate_buttons() {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ParentedTarget {
+    OuterV,
+    InnerH,
+    InnerV,
+    PlainChild,
+    EagerChild,
+    HorizSlider,
+    VertSlider,
+    HoldableChild,
+    PullOutChild,
+    FittingV,
+    FittingEager,
+    UnkeyedV,
+    UnkeyedChild,
+    NoViewV,
+    NoViewChild,
+    LostParentChild,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ParentedEvent {
+    PlainTap,
+    EagerDown,
+    EagerTap,
+    SliderDown(f32),
+    SliderMove(f32),
+    HoldFired,
+    PullOutDown,
+}
+
+struct ParentedComponent {
+    outer_v: ScrollView,
+    inner_h: ScrollView,
+    inner_v: ScrollView,
+    fitting_v: ScrollView,
+    eager_downs: usize,
+}
+
+impl Default for ParentedComponent {
+    fn default() -> Self {
+        Self {
+            outer_v: ScrollView::new(ScrollAreaKey(10)),
+            inner_h: ScrollView::new(ScrollAreaKey(11)),
+            inner_v: ScrollView::new(ScrollAreaKey(12)),
+            fitting_v: ScrollView::new(ScrollAreaKey(13)),
+            eager_downs: 0,
+        }
+    }
+}
+
+struct ParentedCtx {
+    outer_v: ScrollBinding,
+    inner_h: ScrollBinding,
+    inner_v: ScrollBinding,
+    fitting_v: ScrollBinding,
+    no_view_v: ScrollBinding,
+}
+
+impl ParentedCtx {
+    fn new() -> Self {
+        let mut tree = ScrollTree::new();
+        let make = |tree: &mut ScrollTree, rect: Rect, max: f32, axis: contact_gestures::Axis| {
+            let content = match axis {
+                contact_gestures::Axis::Vertical => Size::new(rect.width, rect.height + max),
+                contact_gestures::Axis::Horizontal => Size::new(rect.width + max, rect.height),
+            };
+            let scroll_id = tree.push(ScrollNode {
+                offset: SyncedScrollOffset::new([0.0, 0.0]),
+                content_size: content,
+                viewport_size: Size::new(rect.width, rect.height),
+                transform: TransformId::ROOT,
+            });
+            ScrollBinding {
+                built_offset_y: 0.0,
+                scroll_id,
+                transform_id: TransformId::ROOT,
+                viewport_rect: rect,
+                max_scroll_y: max,
+                axis,
+            }
+        };
+        Self {
+            outer_v: make(&mut tree, Rect::new(0.0, 0.0, 300.0, 300.0), 400.0, contact_gestures::Axis::Vertical),
+            inner_h: make(&mut tree, Rect::new(10.0, 10.0, 260.0, 80.0), 300.0, contact_gestures::Axis::Horizontal),
+            inner_v: make(&mut tree, Rect::new(10.0, 100.0, 260.0, 80.0), 300.0, contact_gestures::Axis::Vertical),
+            fitting_v: make(&mut tree, Rect::new(320.0, 0.0, 120.0, 120.0), 0.0, contact_gestures::Axis::Vertical),
+            no_view_v: make(&mut tree, Rect::new(320.0, 140.0, 120.0, 120.0), 300.0, contact_gestures::Axis::Vertical),
+        }
+    }
+}
+
+impl Component for ParentedComponent {
+    type Key = u8;
+    type BuildCtx<'a> = ();
+    type EventCtx<'a> = ParentedCtx;
+    type Target = ParentedTarget;
+    type Msg = ParentedEvent;
+
+    fn key(&self) -> u8 { 0 }
+
+    fn scroll_area(ctx: &Self::EventCtx<'_>, target: &Self::Target) -> Option<ScrollBinding> {
+        match target {
+            ParentedTarget::OuterV => Some(ctx.outer_v),
+            ParentedTarget::InnerH => Some(ctx.inner_h),
+            ParentedTarget::InnerV => Some(ctx.inner_v),
+            ParentedTarget::FittingV => Some(ctx.fitting_v),
+            ParentedTarget::NoViewV => Some(ctx.no_view_v),
+            _ => None,
+        }
+    }
+
+    fn scroll_view<'a, 'b>(&'a mut self, _ctx: &'a mut Self::EventCtx<'b>, target: &Self::Target) -> Option<&'a mut ScrollView> {
+        match target {
+            ParentedTarget::OuterV => Some(&mut self.outer_v),
+            ParentedTarget::InnerH => Some(&mut self.inner_h),
+            ParentedTarget::InnerV => Some(&mut self.inner_v),
+            ParentedTarget::FittingV => Some(&mut self.fitting_v),
+            _ => None,
+        }
+    }
+
+    fn gesture_offers(_ctx: &Self::EventCtx<'_>, target: &Self::Target, ev: &PointerEvent, _rect: Rect) -> Option<GestureOffers> {
+        match target {
+            ParentedTarget::HorizSlider => GestureOffers::yielding_in_scroll(ev.source, GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Horizontal)),
+            ParentedTarget::VertSlider => GestureOffers::yielding_in_scroll(ev.source, GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Vertical)),
+            ParentedTarget::HoldableChild => GestureOffers::context_hold(ev.source),
+            ParentedTarget::PullOutChild => Some(GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::YieldingScroll)),
+            _ => None,
+        }
+    }
+
+    fn build(&mut self, _ctx: &mut BuildInputs<'_, '_, Self>, _out: &mut PaintCtx<'_, Self::Target, Self::Key>) {}
+
+    fn handle(
+        &mut self,
+        _ctx: &mut Self::EventCtx<'_>,
+        hit: Option<&RoutedHit<Self::Target, Self::Key>>,
+        _hit_rect: Rect,
+        input: ComponentInput<'_, Self::Target, Self::Key>,
+    ) -> Update<Self::Msg> {
+        let target = hit.map(|h| h.target);
+        match (target, input) {
+            (Some(ParentedTarget::PlainChild), ComponentInput::Pointer(ev, _)) => {
+                button_pointer_update(ev, || Update::intent(ParentedEvent::PlainTap))
+            }
+            (Some(ParentedTarget::EagerChild | ParentedTarget::FittingEager | ParentedTarget::UnkeyedChild | ParentedTarget::NoViewChild | ParentedTarget::LostParentChild), ComponentInput::Pointer(ev, _)) => match ev.phase {
+                PointerPhase::Down => {
+                    self.eager_downs += 1;
+                    Update::intent(ParentedEvent::EagerDown).with_capture()
+                }
+                PointerPhase::Move => Update::consumed(),
+                PointerPhase::Up => {
+                    let mut u = Update::consumed().with_release();
+                    if ev.activation().is_some() {
+                        u = u.with_intent(ParentedEvent::EagerTap);
+                    }
+                    u
+                }
+                PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            },
+            (Some(ParentedTarget::HorizSlider | ParentedTarget::VertSlider), ComponentInput::Pointer(ev, _)) => match ev.phase {
+                PointerPhase::Down => Update::intent(ParentedEvent::SliderDown(ev.pos[0])).with_capture(),
+                PointerPhase::Move => Update::intent(ParentedEvent::SliderMove(ev.pos[0])),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+            },
+            (Some(ParentedTarget::HoldableChild), ComponentInput::LongPress(_)) => Update::intent(ParentedEvent::HoldFired),
+            (Some(ParentedTarget::HoldableChild), ComponentInput::Pointer(ev, _)) => {
+                button_pointer_update(ev, || Update::intent(ParentedEvent::PlainTap))
+            }
+            (Some(ParentedTarget::PullOutChild), ComponentInput::Pointer(ev, _)) => match ev.phase {
+                PointerPhase::Down => Update::intent(ParentedEvent::PullOutDown).with_capture(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+                PointerPhase::Move => Update::consumed(),
+            },
+            _ => Update::ignored(),
+        }
+    }
+}
+
+fn entry(
+    parent: Option<usize>,
+    rect: Rect,
+    scroll_id: Option<ctk_scene::ScrollId>,
+    scroll_viewport: crate::hit::ScrollViewportMark,
+    target: ParentedTarget,
+) -> crate::hit::HitEntry<ParentedTarget> {
+    crate::hit::HitEntry {
+        parent,
+        rect,
+        radii: ctk_scene::Radii::ZERO,
+        mask: None,
+        window_part: None,
+        pointer_filter: ctk_scene::HitPointerFilter::All,
+        shape: ctk_scene::ShapeKind::Squircle,
+        cursor: ctk_scene::CursorIcon::Default.into(),
+        opaque: true,
+        scroll_id,
+        scroll_viewport,
+        targeting: crate::hit::HitTargeting::Any,
+        target,
+    }
+}
+
+fn build_parented_hits(ctx: &ParentedCtx, include_plain: bool) -> OwnedHits<ParentedTarget, u8> {
+    use crate::hit::ScrollViewportMark as M;
+    use ParentedTarget as T;
+    let mut entries = vec![
+        entry(None, ctx.outer_v.viewport_rect, Some(ctx.outer_v.scroll_id), M::Overflowing, T::OuterV),
+        entry(Some(0), ctx.inner_h.viewport_rect, Some(ctx.inner_h.scroll_id), M::Overflowing, T::InnerH),
+        entry(Some(1), Rect::new(20.0, 20.0, 100.0, 60.0), Some(ctx.inner_h.scroll_id), M::None, T::EagerChild),
+        entry(Some(1), Rect::new(130.0, 20.0, 120.0, 60.0), Some(ctx.inner_h.scroll_id), M::None, T::VertSlider),
+        entry(Some(0), ctx.inner_v.viewport_rect, Some(ctx.inner_v.scroll_id), M::Overflowing, T::InnerV),
+        entry(Some(4), Rect::new(20.0, 110.0, 100.0, 60.0), Some(ctx.inner_v.scroll_id), M::None, T::EagerChild),
+        entry(Some(0), Rect::new(20.0, 190.0, 80.0, 36.0), Some(ctx.outer_v.scroll_id), M::None, T::HorizSlider),
+        entry(Some(0), Rect::new(110.0, 190.0, 80.0, 36.0), Some(ctx.outer_v.scroll_id), M::None, T::HoldableChild),
+        entry(Some(0), Rect::new(200.0, 190.0, 80.0, 36.0), Some(ctx.outer_v.scroll_id), M::None, T::PullOutChild),
+        entry(None, ctx.fitting_v.viewport_rect, Some(ctx.fitting_v.scroll_id), M::Fitting, T::FittingV),
+        entry(Some(9), Rect::new(330.0, 20.0, 100.0, 60.0), Some(ctx.fitting_v.scroll_id), M::None, T::FittingEager),
+    ];
+    if include_plain {
+        entries.push(entry(Some(0), Rect::new(20.0, 240.0, 100.0, 40.0), Some(ctx.outer_v.scroll_id), M::None, T::PlainChild));
+        entries.push(entry(Some(0), Rect::new(140.0, 240.0, 100.0, 40.0), Some(ctx.outer_v.scroll_id), M::None, T::EagerChild));
+    }
+    let mut hits = OwnedHits::new();
+    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
+    hits
+}
+
+#[test]
+fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recovery() {
+    use ParentedEvent as E;
+    use PointerPhase::*;
+
+    let viewport = [600.0, 400.0];
+    let devices = [
+        ("finger", PointerSource::Touch { id: 1 }),
+        ("pen", PointerSource::Pen { tool_id: 7 }),
+    ];
+
+    let collect = |upd: Update<ParentedEvent>, out: &mut Vec<ParentedEvent>| {
+        for op in upd.ops {
+            if let UpdateOp::Intent(ev) = op {
+                out.push(ev);
+            }
+        }
+    };
+    let send = |c: &mut Components<ParentedComponent>, ctx: &mut ParentedCtx, hits: &OwnedHits<ParentedTarget, u8>, src: PointerSource, phase: PointerPhase, pos: [f32; 2], ns: u64, out: &mut Vec<ParentedEvent>| {
+        let ev = PointerEvent::from_source(src, phase, pos, viewport, ns);
+        let current = matches!(phase, PointerPhase::Down | PointerPhase::Move | PointerPhase::Up)
+            .then(|| hits.hit_test_owned_for(pos, src).map(|(_, owner, target, rect)| (RoutedHit { owner, target: *target }, rect)))
+            .flatten();
+        let (upd, _) = c.route_mounted_pointer(ctx, hits, &[], ev, current);
+        collect(upd, out);
+    };
+    let verify_next_tap = |label: &str, c: &mut Components<ParentedComponent>, ctx: &mut ParentedCtx, hits: &OwnedHits<ParentedTarget, u8>, src: PointerSource, t: u64| {
+        let mut events = Vec::new();
+        send(c, ctx, hits, src, Down, [70.0, 260.0], t, &mut events);
+        send(c, ctx, hits, src, Up, [70.0, 260.0], t + 20_000_000, &mut events);
+        assert_eq!(events, vec![E::PlainTap], "{label}: next tap must work");
+        assert!(!c.has_capture(), "{label}: balanced capture after next tap");
+    };
+
+    for (dev_name, src) in devices {
+        let mut ctx = ParentedCtx::new();
+        let hits = build_parented_hits(&ctx, true);
+
+        for (case, start, drag_to, want_outer, want_inner_h, want_inner_v, want_eager) in [
+            ("plain child scrolls outer V", [70.0, 260.0], [70.0, 210.0], 50.0, 0.0, 0.0, 0usize),
+            ("eager child scrolls outer V without Down", [190.0, 260.0], [190.0, 210.0], 50.0, 0.0, 0.0, 0),
+            ("nested H-in-V horizontal scrolls inner H", [70.0, 50.0], [20.0, 50.0], 0.0, 50.0, 0.0, 0),
+            ("nested H-in-V vertical scrolls outer V", [70.0, 50.0], [70.0, 10.0], 40.0, 0.0, 0.0, 0),
+            ("nested V-in-V vertical scrolls inner V before outer V", [70.0, 140.0], [70.0, 90.0], 0.0, 0.0, 50.0, 0),
+            ("horiz slider vertical drag scrolls outer V", [60.0, 208.0], [60.0, 158.0], 50.0, 0.0, 0.0, 0),
+            ("vert slider horiz drag scrolls inner H", [180.0, 50.0], [130.0, 50.0], 0.0, 50.0, 0.0, 0),
+            ("pull-out child vertical drag yields to outer V", [240.0, 208.0], [240.0, 158.0], 50.0, 0.0, 0.0, 0),
+        ] {
+            let mut c = Components::new();
+            c.push(ParentedComponent::default());
+            let mut events = Vec::new();
+            send(&mut c, &mut ctx, &hits, src, Down, start, 10_000_000, &mut events);
+            send(&mut c, &mut ctx, &hits, src, Move, drag_to, 30_000_000, &mut events);
+            {
+                let comp = c.get(&0).unwrap();
+                assert!((comp.outer_v.offset_y() - want_outer).abs() < 1.0, "{dev_name} {case}: outer_v={}", comp.outer_v.offset_y());
+                assert!((comp.inner_h.offset_y() - want_inner_h).abs() < 1.0, "{dev_name} {case}: inner_h={}", comp.inner_h.offset_y());
+                assert!((comp.inner_v.offset_y() - want_inner_v).abs() < 1.0, "{dev_name} {case}: inner_v={}", comp.inner_v.offset_y());
+            }
+            send(&mut c, &mut ctx, &hits, src, Up, drag_to, 50_000_000, &mut events);
+            let comp = c.get(&0).unwrap();
+            assert_eq!(comp.eager_downs, want_eager, "{dev_name} {case}: eager child received Down");
+            assert!(events.is_empty(), "{dev_name} {case}: losing child emitted {events:?}");
+            assert!(!c.has_capture(), "{dev_name} {case}: capture leaked");
+            verify_next_tap(&format!("{dev_name} {case}"), &mut c, &mut ctx, &hits, src, 200_000_000);
+        }
+
+        {
+            let mut c = Components::new();
+            c.push(ParentedComponent::default());
+            let mut events = Vec::new();
+            send(&mut c, &mut ctx, &hits, src, Down, [60.0, 208.0], 10_000_000, &mut events);
+            assert!(events.is_empty(), "{dev_name}: slider Down deferred in overflowing scroll");
+            send(&mut c, &mut ctx, &hits, src, Move, [80.0, 208.0], 30_000_000, &mut events);
+            send(&mut c, &mut ctx, &hits, src, Up, [80.0, 208.0], 50_000_000, &mut events);
+            let comp = c.get(&0).unwrap();
+            assert_eq!(events, vec![E::SliderDown(60.0), E::SliderMove(80.0)], "{dev_name}: slider must get origin Down then Move");
+            assert_eq!(comp.outer_v.offset_y(), 0.0);
+            assert!(!c.has_capture());
+        }
+
+        {
+            let mut c = Components::new();
+            c.push(ParentedComponent::default());
+            let mut events = Vec::new();
+            send(&mut c, &mut ctx, &hits, src, Down, [240.0, 208.0], 10_000_000, &mut events);
+            send(&mut c, &mut ctx, &hits, src, Move, [270.0, 208.0], 30_000_000, &mut events);
+            send(&mut c, &mut ctx, &hits, src, Up, [270.0, 208.0], 50_000_000, &mut events);
+            assert_eq!(events, vec![E::PullOutDown], "{dev_name}: pull-out horizontal drag");
+            assert_eq!(c.get(&0).unwrap().outer_v.offset_y(), 0.0);
+        }
+
+        {
+            let mut c = Components::new();
+            c.push(ParentedComponent::default());
+            let mut events = Vec::new();
+            send(&mut c, &mut ctx, &hits, src, Down, [380.0, 50.0], 10_000_000, &mut events);
+            assert_eq!(c.get(&0).unwrap().eager_downs, 1, "{dev_name}: fitting viewport keeps immediate Down");
+            send(&mut c, &mut ctx, &hits, src, Up, [380.0, 50.0], 30_000_000, &mut events);
+            assert_eq!(c.get(&0).unwrap().fitting_v.offset_y(), 0.0);
+            assert!(!c.has_capture());
+        }
+
+        {
+            let mut c = Components::new();
+            c.push(ParentedComponent::default());
+            let mut events = Vec::new();
+            send(&mut c, &mut ctx, &hits, src, Down, [190.0, 260.0], 10_000_000, &mut events);
+            assert_eq!(c.get(&0).unwrap().eager_downs, 0, "{dev_name}: eager Down deferred until tap");
+            send(&mut c, &mut ctx, &hits, src, Up, [190.0, 260.0], 30_000_000, &mut events);
+            assert_eq!(events, vec![E::EagerDown, E::EagerTap]);
+            assert!(!c.has_capture());
+        }
+
+        {
+            let mut c = Components::new();
+            c.push(ParentedComponent::default());
+            let mut events = Vec::new();
+            send(&mut c, &mut ctx, &hits, src, Down, [150.0, 208.0], 10_000_000, &mut events);
+            let due = c.next_timer_ns().expect("hold deadline");
+            let (tick_upd, _) = c.tick_gesture(&mut ctx, due);
+            collect(tick_upd, &mut events);
+            send(&mut c, &mut ctx, &hits, src, Up, [150.0, 208.0], due + 10_000_000, &mut events);
+            assert_eq!(events, vec![E::HoldFired], "{dev_name}: hold fires without tap");
+            assert_eq!(c.get(&0).unwrap().outer_v.offset_y(), 0.0);
+            verify_next_tap(&format!("{dev_name} hold"), &mut c, &mut ctx, &hits, src, due + 100_000_000);
+        }
+
+        {
+            let mut c = Components::new();
+            c.push(ParentedComponent::default());
+            let mut events = Vec::new();
+            send(&mut c, &mut ctx, &hits, src, Down, [190.0, 260.0], 10_000_000, &mut events);
+            send(&mut c, &mut ctx, &hits, src, Move, [190.0, 220.0], 20_000_000, &mut events);
+            send(&mut c, &mut ctx, &hits, src, Move, [190.0, 255.0], 30_000_000, &mut events);
+            send(&mut c, &mut ctx, &hits, src, Up, [190.0, 260.0], 40_000_000, &mut events);
+            assert_eq!(c.get(&0).unwrap().eager_downs, 0, "{dev_name}: reversal after slop never fires child Down");
+            assert!(events.is_empty());
+            verify_next_tap(&format!("{dev_name} reversal"), &mut c, &mut ctx, &hits, src, 200_000_000);
+        }
+
+        {
+            let mut c = Components::new();
+            c.push(ParentedComponent::default());
+            let mut events = Vec::new();
+            send(&mut c, &mut ctx, &hits, src, Down, [190.0, 260.0], 10_000_000, &mut events);
+            send(&mut c, &mut ctx, &hits, src, Up, [190.0, 220.0], 30_000_000, &mut events);
+            assert_eq!(c.get(&0).unwrap().eager_downs, 0, "{dev_name}: terminal movement on Up suppresses tap");
+            assert!(events.is_empty());
+            verify_next_tap(&format!("{dev_name} terminal-up"), &mut c, &mut ctx, &hits, src, 200_000_000);
+        }
+
+        {
+            let mut c = Components::new();
+            c.push(ParentedComponent::default());
+            let mut events = Vec::new();
+            send(&mut c, &mut ctx, &hits, src, Down, [70.0, 260.0], 10_000_000, &mut events);
+            let reduced = build_parented_hits(&ctx, false);
+            c.reconcile_long_press_target(&reduced);
+            send(&mut c, &mut ctx, &reduced, src, Up, [70.0, 260.0], 30_000_000, &mut events);
+            assert!(events.is_empty(), "{dev_name}: removed hit must not activate");
+            verify_next_tap(&format!("{dev_name} removed"), &mut c, &mut ctx, &hits, src, 200_000_000);
+
+            send(&mut c, &mut ctx, &hits, src, Down, [190.0, 260.0], 300_000_000, &mut events);
+            send(&mut c, &mut ctx, &hits, src, Move, [190.0, 220.0], 310_000_000, &mut events);
+            send(&mut c, &mut ctx, &hits, src, Cancel, [190.0, 220.0], 320_000_000, &mut events);
+            assert_eq!(c.get(&0).unwrap().eager_downs, 0);
+            assert!(!c.has_capture());
+            verify_next_tap(&format!("{dev_name} cancel"), &mut c, &mut ctx, &hits, src, 400_000_000);
+        }
+    }
+
+    {
+        let mut ctx = ParentedCtx::new();
+        let hits = build_parented_hits(&ctx, true);
+        let mut c = Components::new();
+        c.push(ParentedComponent::default());
+        let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+        let mut events = Vec::new();
+        send(&mut c, &mut ctx, &hits, mouse, Down, [190.0, 260.0], 10_000_000, &mut events);
+        assert_eq!(c.get(&0).unwrap().eager_downs, 1);
+        send(&mut c, &mut ctx, &hits, mouse, Move, [190.0, 200.0], 30_000_000, &mut events);
+        send(&mut c, &mut ctx, &hits, mouse, Up, [190.0, 200.0], 50_000_000, &mut events);
+        assert_eq!(c.get(&0).unwrap().outer_v.offset_y(), 0.0);
+        assert!(!c.has_capture());
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "overflowing scroll viewport bypassed drag-scroll arbitration")]
+fn debug_assert_catches_unkeyed_overflowing_viewport_bypass() {
+    use crate::hit::ScrollViewportMark as M;
+    let mut ctx = ParentedCtx::new();
+    let entries = vec![
+        entry(None, Rect::new(0.0, 0.0, 200.0, 200.0), Some(ctx.outer_v.scroll_id), M::Overflowing, ParentedTarget::UnkeyedV),
+        entry(Some(0), Rect::new(10.0, 10.0, 100.0, 40.0), Some(ctx.outer_v.scroll_id), M::None, ParentedTarget::UnkeyedChild),
+    ];
+    let mut hits = OwnedHits::new();
+    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
+    let mut c = Components::new();
+    c.push(ParentedComponent::default());
+    let ev = PointerEvent::touch(1, PointerPhase::Down, [50.0, 30.0], [600.0, 400.0], 10_000_000);
+    let current = hits.hit_test_owned_for(ev.pos, ev.source).map(|(_, o, t, r)| (RoutedHit { owner: o, target: *t }, r));
+    let _ = c.route_mounted_pointer(&mut ctx, &hits, &[], ev, current);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "lost its parent scroll viewport")]
+fn debug_assert_catches_lost_parent_overflowing_viewport() {
+    use crate::hit::ScrollViewportMark as M;
+    let mut ctx = ParentedCtx::new();
+    let entries = vec![
+        entry(None, ctx.outer_v.viewport_rect, Some(ctx.outer_v.scroll_id), M::Overflowing, ParentedTarget::OuterV),
+        entry(None, Rect::new(20.0, 20.0, 100.0, 40.0), Some(ctx.outer_v.scroll_id), M::None, ParentedTarget::LostParentChild),
+    ];
+    let mut hits = OwnedHits::new();
+    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
+    let mut c = Components::new();
+    c.push(ParentedComponent::default());
+    let ev = PointerEvent::touch(1, PointerPhase::Down, [50.0, 30.0], [600.0, 400.0], 10_000_000);
+    let current = hits.hit_test_owned_for(ev.pos, ev.source).map(|(_, o, t, r)| (RoutedHit { owner: o, target: *t }, r));
+    let _ = c.route_mounted_pointer(&mut ctx, &hits, &[], ev, current);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "winning scroll gesture has no ScrollView")]
+fn debug_assert_catches_winning_scroll_without_scroll_view() {
+    use crate::hit::ScrollViewportMark as M;
+    let mut ctx = ParentedCtx::new();
+    let entries = vec![
+        entry(None, ctx.no_view_v.viewport_rect, Some(ctx.no_view_v.scroll_id), M::Overflowing, ParentedTarget::NoViewV),
+        entry(Some(0), Rect::new(330.0, 160.0, 100.0, 40.0), Some(ctx.no_view_v.scroll_id), M::None, ParentedTarget::NoViewChild),
+    ];
+    let mut hits = OwnedHits::new();
+    hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
+    let mut c = Components::new();
+    c.push(ParentedComponent::default());
+    for (phase, pos, ns) in [
+        (PointerPhase::Down, [360.0, 180.0], 10_000_000),
+        (PointerPhase::Move, [360.0, 140.0], 30_000_000),
+    ] {
+        let ev = PointerEvent::touch(1, phase, pos, [600.0, 400.0], ns);
+        let current = hits.hit_test_owned_for(ev.pos, ev.source).map(|(_, o, t, r)| (RoutedHit { owner: o, target: *t }, r));
+        let _ = c.route_mounted_pointer(&mut ctx, &hits, &[], ev, current);
+    }
+}

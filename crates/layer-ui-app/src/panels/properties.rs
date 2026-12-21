@@ -210,6 +210,9 @@ impl PanelModule for PropertiesPanel {
     fn has_extra_interaction(&self) -> bool { self.curve_drag.is_some() || self.gradient.dragging() || self.numbers.state.has_active_drag() }
     fn held_key(&self, node: accesskit::NodeId) -> Option<&ctk::HeldKey> { self.gradient.held_key(node) }
     fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::TextField> { self.numbers.active_editor(node) }
+    fn is_editing_part(&self, part: &PanelPart, node: accesskit::NodeId) -> bool {
+        matches!(part, PanelPart::NumericReadout { id, .. } if self.numbers.is_editing_part(id, node))
+    }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.numbers.state.ime_state() }
 
 

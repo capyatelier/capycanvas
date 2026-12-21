@@ -78,8 +78,8 @@ impl BubbleInteraction {
         let chords = if bubble.view.kind == BubbleKind::Color { G::TRANSFORM | G::MULTI_TAP } else { G::TRANSFORM };
         match source {
             PointerSource::Mouse { .. } => None,
-            _ if hit.adjusts() => Some(G::DIRECT | chords),
-            _ => Some(G::TAP | G::DRAG | G::HOLD_DRAG | chords),
+            _ if hit.adjusts() => Some(G::direct_surface() | chords),
+            _ => Some(crate::drag_roles::sheet_grip() | G::HOLD_DRAG | chords),
         }
     }
 

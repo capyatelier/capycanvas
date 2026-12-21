@@ -1164,14 +1164,14 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.paste_text(node, text, now_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::MenuGesture { generation, rows_id, gesture, input_ns: _, now_ns } => {
+            AppInput::MenuGesture { generation, rows_id, gesture, input_ns, now_ns } => {
                 match gesture {
                     ctk_runtime::state::PopupGesture::Scroll { pos, delta_y } => {
                         let changed = self.host.menu_scroll(generation, rows_id, pos, delta_y);
                         AppDirty { rebuild: changed, a11y: changed }.into()
                     }
-                    ctk_runtime::state::PopupGesture::Touch { id, phase, row, pos } => {
-                        let out = self.host.menu_touch((generation, rows_id, row), id, phase, pos, now_ns);
+                    ctk_runtime::state::PopupGesture::Touch { source, phase, row, pos } => {
+                        let out = self.host.menu_touch((generation, rows_id, row), source, phase, pos, input_ns, now_ns);
                         self.convert_outcome(out, now_ns)
                     }
                 }

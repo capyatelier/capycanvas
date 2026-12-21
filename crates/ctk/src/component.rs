@@ -26,7 +26,7 @@ use crate::update::Update;
 use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding, ScrollbarTrack};
 
 mod gestures;
-pub use gestures::{ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers};
+pub use gestures::{ClaimProgress, ContactGesture, DirectionalClaim, DragClaim, GestureOffers};
 
 #[derive(Clone, Copy, Debug)]
 pub enum ComponentInput<'a, T = crate::LocalHit, K = crate::MountId> {
@@ -1291,12 +1291,15 @@ impl<C: Component> Components<C> {
                             hit_ref.map_or((None, Rect::ZERO), |(r, rect)| (Some(r), *rect));
                         let mut stopped = Update::ignored();
                         if let Some(r) = routed && let Some(b) = C::scroll_area(ctx, &r.target)
-                            && ev.gesture.is_none_or(|g| g == Intent::Drag(b.axis))
-                            && let Some(view) = entries[idx].scroll_view(ctx, &r.target) {
-                            view.on_binding(b);
-                            let update = view.handle_pointer(ev, Some((b.scroll_id, b.transform_id, b.max_scroll_y)));
-                            if update.consumed { return update; }
-                            stopped = update;
+                            && ev.gesture.is_none_or(|g| g == Intent::Drag(b.axis)) {
+                            let view = entries[idx].scroll_view(ctx, &r.target);
+                            debug_assert!(ev.gesture.is_none() || b.max_scroll_y <= 0.0 || view.is_some(), "winning scroll gesture has no ScrollView");
+                            if let Some(view) = view {
+                                view.on_binding(b);
+                                let update = view.handle_pointer(ev, Some((b.scroll_id, b.transform_id, b.max_scroll_y)));
+                                if update.consumed { return update; }
+                                stopped = update;
+                            }
                         }
                         let state = Interaction::PRESSED.with(Interaction::HOVER, !is_touch);
                         let mut handled = entries[idx].handle(ctx, routed, rect, ComponentInput::Pointer(ev, state));

@@ -124,6 +124,9 @@ impl PanelModule for ToolbarPanel {
     }
     fn held_key(&self, node: accesskit::NodeId) -> Option<&ctk::HeldKey> { self.gradient.held_key(node) }
     fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::TextField> { self.controls.active_editor(node) }
+    fn is_editing_part(&self, part: &PanelPart, node: accesskit::NodeId) -> bool {
+        matches!(part, PanelPart::NumericReadout { id, .. } if self.controls.is_editing_part(id, node))
+    }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
 
 

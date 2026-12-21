@@ -4,7 +4,7 @@ use std::sync::Arc;
 use accesskit::{Action, HasPopup, Node, NodeId, Role};
 use ctk_scene::{IconId, PopupOutline, PopupPointer, Rect, SceneTransaction, Size};
 
-use crate::{PointerPhase, ScrollExtent};
+use crate::{PointerPhase, PointerSource, ScrollExtent};
 use contact_gestures::{Axis, Contacts, Intent, Phase, Policy};
 use crate::a11y::{FocusPriority, TreeBuilder, ak_rect, set_click_enabled, toggled};
 use crate::mount::{MountId, MountRegistry};
@@ -509,7 +509,9 @@ pub enum MenuKeyOutcome<A> {
 
 #[derive(Clone, Debug)]
 struct MenuTouch {
+    source: PointerSource,
     origin_y: f32,
+    hold_due_ns: Option<u64>,
     target: Option<MenuTouchTarget>,
     contacts: Contacts,
 }
@@ -730,7 +732,7 @@ impl<M, A> PopupStack<M, A> {
         };
         let hold = self.touch.as_ref()
             .filter(|touch| touch.target.is_some_and(|target| target.has_tooltip))
-            .and_then(|touch| touch.contacts.repeat_deadline());
+            .and_then(|touch| touch.hold_due_ns);
         match (tip, hold) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1097,7 +1099,15 @@ impl<M, A> PopupStack<M, A> {
         }
     }
 
-    pub fn touch_menu(&mut self, contact: u64, phase: PointerPhase, world: [f32; 2], device_ns: u64, policy: Policy) -> Option<[f32; 2]> {
+    pub fn touch_menu(
+        &mut self,
+        source: PointerSource,
+        phase: PointerPhase,
+        world: [f32; 2],
+        device_ns: u64,
+        now_ns: u64,
+        policy: Policy,
+    ) -> Option<[f32; 2]> {
         if self.menus.is_empty() { return None; }
         if phase == PointerPhase::Down {
             if self.tooltip_from_menu {
@@ -1111,15 +1121,18 @@ impl<M, A> PopupStack<M, A> {
                     MenuTouchTarget { pane: pane.id, rows_id: pane.rows_id, row, start_scroll: pane.scroll_y, has_tooltip }
                 });
                 let mut contacts = Contacts::default();
-                contacts.contact(contact, Phase::Down, Some(world), device_ns, policy, true);
-                if !target.is_some_and(|target| target.has_tooltip) {
+                contacts.contact(0, Phase::Down, Some(world), device_ns, policy, true);
+                let hold_due_ns = if target.is_some_and(|target| target.has_tooltip) {
+                    Some(now_ns.saturating_add(policy.tap_ns()))
+                } else {
                     contacts.decline_hold();
-                }
-                self.touch = Some(MenuTouch { origin_y: world[1], target, contacts });
+                    None
+                };
+                self.touch = Some(MenuTouch { source, origin_y: world[1], hold_due_ns, target, contacts });
             }
             return None;
         }
-        if !self.touch.as_ref()?.contacts.only(contact) { return None; }
+        if self.touch.as_ref()?.source != source { return None; }
         let mut touch = self.touch.take()?;
         if matches!(phase, PointerPhase::Cancel | PointerPhase::Leave) { return None; }
         let pane = match touch.target {
@@ -1130,7 +1143,10 @@ impl<M, A> PopupStack<M, A> {
             None => None,
         };
         let phase = if phase == PointerPhase::Move { Phase::Move } else { Phase::Up };
-        touch.contacts.contact(contact, phase, Some(world), device_ns, policy, true);
+        touch.contacts.contact(0, phase, Some(world), device_ns, policy, true);
+        if touch.contacts.repeat_deadline().is_none() {
+            touch.hold_due_ns = None;
+        }
         if touch.contacts.decided() == Some(Intent::Drag(Axis::Vertical)) && let Some((level, target)) = pane {
             self.scroll_pane_to(level, target.start_scroll + touch.origin_y - world[1]);
         }
@@ -1237,8 +1253,12 @@ impl<M, A> PopupStack<M, A> {
     pub fn tick_tooltip(&mut self, now_ns: u64, style: &TooltipStyle) -> bool {
         let held_tip = self.touch.as_mut()
             .filter(|touch| touch.target.is_some_and(|target| target.has_tooltip)
-                && touch.contacts.repeat_deadline().is_some_and(|due| now_ns >= due))
-            .and_then(|touch| (touch.contacts.advance(now_ns) == Some(Intent::Hold)).then_some(touch.target?))
+                && touch.hold_due_ns.is_some_and(|due| now_ns >= due))
+            .and_then(|touch| {
+                touch.hold_due_ns = None;
+                let due_device = touch.contacts.repeat_deadline()?;
+                (touch.contacts.advance(due_device) == Some(Intent::Hold)).then_some(touch.target?)
+            })
             .and_then(|target| {
                 let level = self.visible_menus().find(|(_, pane)| pane.id == target.pane && pane.rows_id == target.rows_id).map(|(level, _)| level)?;
                 let row = target.row?;
@@ -1947,19 +1967,20 @@ mod tests {
         let at = pane.placement(viewport).rect;
         let start = [at.x + row.x + 10., at.y + row.y + row.height / 2.];
         assert_eq!(stack.hit_pane(start), Some((0, Some(2))));
-        stack.touch_menu(7, PointerPhase::Down, start, 1, Policy::logical(1.));
+        let finger = PointerSource::Touch { id: 7 };
+        stack.touch_menu(finger, PointerPhase::Down, start, 1, 1, Policy::logical(1.));
         let horizontal = [start[0] + 30., start[1] - 8.];
-        stack.touch_menu(7, PointerPhase::Move, horizontal, 2, Policy::logical(1.));
+        stack.touch_menu(finger, PointerPhase::Move, horizontal, 2, 2, Policy::logical(1.));
         let turn = [start[0], start[1] - 32.];
-        stack.touch_menu(7, PointerPhase::Move, turn, 3, Policy::logical(1.));
+        stack.touch_menu(finger, PointerPhase::Move, turn, 3, 3, Policy::logical(1.));
         assert_eq!(stack.root_menu().unwrap().scroll_y, 0.);
-        assert_eq!(stack.touch_menu(7, PointerPhase::Up, start, 4, Policy::logical(1.)), None);
-        stack.touch_menu(7, PointerPhase::Down, start, 5, Policy::logical(1.));
-        stack.touch_menu(7, PointerPhase::Move, turn, 6, Policy::logical(1.));
+        assert_eq!(stack.touch_menu(finger, PointerPhase::Up, start, 4, 4, Policy::logical(1.)), None);
+        stack.touch_menu(finger, PointerPhase::Down, start, 5, 5, Policy::logical(1.));
+        stack.touch_menu(finger, PointerPhase::Move, turn, 6, 6, Policy::logical(1.));
         assert_eq!(stack.root_menu().unwrap().scroll_y, 32.);
-        assert_eq!(stack.touch_menu(7, PointerPhase::Up, turn, 7, Policy::logical(1.)), None);
-        stack.touch_menu(7, PointerPhase::Down, start, 8, Policy::logical(1.));
-        assert_eq!(stack.touch_menu(7, PointerPhase::Up, start, 1_000_000_008, Policy::logical(1.)), Some(start));
+        assert_eq!(stack.touch_menu(finger, PointerPhase::Up, turn, 7, 7, Policy::logical(1.)), None);
+        stack.touch_menu(finger, PointerPhase::Down, start, 8, 8, Policy::logical(1.));
+        assert_eq!(stack.touch_menu(finger, PointerPhase::Up, start, 1_000_000_008, 1_000_000_008, Policy::logical(1.)), Some(start));
     }
 
     #[test]
@@ -2588,11 +2609,12 @@ mod tests {
         assert!(stack.tooltip().is_none());
 
         let policy = Policy::logical(1.0);
-        assert_eq!(stack.touch_menu(5, PointerPhase::Down, p0, 2_000_000_000, policy), None);
+        let finger = PointerSource::Touch { id: 5 };
+        assert_eq!(stack.touch_menu(finger, PointerPhase::Down, p0, 2_000_000_000, 2_000_000_000, policy), None);
         assert_eq!(stack.next_timer_ns(), Some(2_000_000_000 + policy.tap_ns()));
         assert!(stack.tick_tooltip(2_000_000_000 + policy.tap_ns(), &tip_style));
         assert!(matches!(&stack.tooltip().unwrap().kind, PopupKind::Tooltip(c) if c.title.as_deref() == Some("Stamp")));
-        assert_eq!(stack.touch_menu(5, PointerPhase::Up, p0, 2_000_000_000 + policy.tap_ns() + 50_000_000, policy), None);
+        assert_eq!(stack.touch_menu(finger, PointerPhase::Up, p0, 2_000_000_000 + policy.tap_ns() + 50_000_000, 2_000_000_000 + policy.tap_ns() + 50_000_000, policy), None);
         assert!(stack.tooltip().is_some());
         assert!(stack.top_menu().is_some());
 
@@ -2650,22 +2672,24 @@ mod tests {
             let (child_row, child_rect) = child_pane.rows[0];
             let child_pt = [child_rect.x + child_rect.width * 0.5, child_rect.y + child_rect.height * 0.5];
             assert!(stack.menu_matches_touch(presented.generation, child_pane.rows_id, PointerPhase::Down, Some(child_row), child_pt));
-            assert_eq!(stack.touch_menu(11, PointerPhase::Down, child_pt, 100, policy), None);
+            let f1 = PointerSource::Touch { id: 11 };
+            let f2 = PointerSource::Touch { id: 12 };
+            assert_eq!(stack.touch_menu(f1, PointerPhase::Down, child_pt, 100, 100, policy), None);
 
             assert!(stack.close_submenu());
             assert_eq!(stack.depth(), 1);
             assert!(stack.menu_matches_touch(presented.generation, child_pane.rows_id, end_phase, None, child_pt),
                 "{end_phase:?} must still reach touch_menu after child submenu closes");
-            assert_eq!(stack.touch_menu(11, end_phase, child_pt, 200, policy), None);
+            assert_eq!(stack.touch_menu(f1, end_phase, child_pt, 200, 200, policy), None);
 
             let parent_presented = stack.presented_menu().expect("parent still open");
             let parent_pane = &parent_presented.panes[0];
             let (parent_row, parent_rect) = parent_pane.rows[1];
             let parent_pt = [parent_rect.x + parent_rect.width * 0.5, parent_rect.y + parent_rect.height * 0.5];
             assert!(stack.menu_matches_touch(parent_presented.generation, parent_pane.rows_id, PointerPhase::Down, Some(parent_row), parent_pt));
-            assert_eq!(stack.touch_menu(12, PointerPhase::Down, parent_pt, 300, policy), None);
+            assert_eq!(stack.touch_menu(f2, PointerPhase::Down, parent_pt, 300, 300, policy), None);
             assert!(stack.menu_matches_touch(parent_presented.generation, parent_pane.rows_id, PointerPhase::Up, None, parent_pt));
-            assert_eq!(stack.touch_menu(12, PointerPhase::Up, parent_pt, 320, policy), Some(parent_pt),
+            assert_eq!(stack.touch_menu(f2, PointerPhase::Up, parent_pt, 320, 320, policy), Some(parent_pt),
                 "a tap on the parent menu must still activate after child {end_phase:?}");
         }
     }

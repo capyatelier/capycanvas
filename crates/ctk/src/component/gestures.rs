@@ -13,11 +13,25 @@ pub struct DirectionalClaim<C: Component> {
     pub track: Box<DirectionTracker<C>>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragClaim {
+    Horizontal,
+    Vertical,
+    Both,
+    YieldingScroll,
+    Direct,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GestureOffers(u16);
 impl GestureOffers {
+    const HORIZONTAL_BIT: u16 = 4;
+    const VERTICAL_BIT: u16 = 8;
+    const DRAG_BITS: u16 = Self::HORIZONTAL_BIT | Self::VERTICAL_BIT;
     const DRAG_AFTER_HOLD: u16 = 1 << 12;
-    const SCROLL_VIEWPORT: u16 = 1 << 9;
+    const SCROLL_H: u16 = 1 << 9;
+    const SCROLL_V: u16 = 1 << 14;
+    const SCROLL_MASK: u16 = Self::SCROLL_H | Self::SCROLL_V;
     const PREFER_SCROLL: u16 = 1 << 10;
     const NEEDS_COMPETITOR: u16 = 1 << 11;
     const PRESS: u16 = 1 << 13;
@@ -25,21 +39,56 @@ impl GestureOffers {
     pub const TAP: Self = Self(1);
     pub const HOLD: Self = Self(2);
     pub const HOLD_DRAG: Self = Self(Self::HOLD.0 | Self::DRAG_AFTER_HOLD);
-    pub const HORIZONTAL: Self = Self(4);
-    pub const VERTICAL: Self = Self(8);
-    pub const DRAG: Self = Self(12);
     pub const MULTI_TAP: Self = Self(16);
     pub const MULTI_HOLD: Self = Self(32);
     pub const TRANSFORM: Self = Self(64);
     pub const QUICK_PINCH: Self = Self(128);
     pub const SCRUB: Self = Self(256);
-    pub const DIRECT: Self = Self(Self::TAP.0 | Self::DRAG.0 | Self::PRESS);
     const CHORDS: u16 = Self::MULTI_TAP.0 | Self::MULTI_HOLD.0 | Self::TRANSFORM.0 | Self::QUICK_PINCH.0 | Self::SCRUB.0;
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    pub const fn drag(claim: DragClaim) -> Self {
+        match claim {
+            DragClaim::Horizontal => Self(Self::HORIZONTAL_BIT),
+            DragClaim::Vertical => Self(Self::VERTICAL_BIT),
+            DragClaim::Both => Self(Self::DRAG_BITS),
+            DragClaim::YieldingScroll => Self(Self::DRAG_BITS | Self::PREFER_SCROLL),
+            DragClaim::Direct => Self(Self::TAP.0 | Self::DRAG_BITS | Self::PRESS),
+        }
+    }
     pub const fn scroll(axis: Axis) -> Self {
-        Self(Self::SCROLL_VIEWPORT | match axis { Axis::Horizontal => Self::HORIZONTAL.0, Axis::Vertical => Self::VERTICAL.0 })
+        Self(match axis { Axis::Horizontal => Self::SCROLL_H, Axis::Vertical => Self::SCROLL_V })
+    }
+    pub const fn direct_surface() -> Self {
+        Self::drag(DragClaim::Direct)
+    }
+    pub const fn yielding_in_scroll(source: PointerSource, offers: Self) -> Option<Self> {
+        if crate::allows_drag_scroll(source) { Some(Self(offers.0 | Self::NEEDS_COMPETITOR)) } else { None }
+    }
+    pub const fn drag_control(source: PointerSource, offers: Self) -> Option<Self> {
+        if source.is_touch() { Some(offers) } else { Self::yielding_in_scroll(source, offers) }
+    }
+    pub const fn context_hold(source: PointerSource) -> Option<Self> {
+        if crate::allows_long_press(source) { Some(Self(Self::TAP.0 | Self::HOLD.0)) } else { None }
+    }
+    pub const fn list_row(source: PointerSource, grip: bool, swipe: bool) -> Option<Self> {
+        if !crate::allows_drag_scroll(source) { return None; }
+        let extra = if grip { Self::DRAG_BITS } else if swipe { Self::HORIZONTAL_BIT } else { 0 };
+        Some(Self(Self::TAP.0 | Self::HOLD.0 | extra))
+    }
+    pub const fn swipe_action(source: PointerSource) -> Option<Self> {
+        if crate::allows_drag_scroll(source) { Some(Self(Self::TAP.0 | Self::HORIZONTAL_BIT)) } else { None }
     }
     pub const TAP_YIELDING_DRAGS: Self = Self(Self::TAP.0 | Self::NEEDS_COMPETITOR);
-    pub const DRAG_OR_SCROLL: Self = Self(Self::DRAG.0 | Self::PREFER_SCROLL);
+    fn is_scroll_viewport(self) -> bool { self.0 & Self::SCROLL_MASK != 0 }
+    fn admits_scroll(self, intent: Intent) -> bool {
+        match intent {
+            Intent::Drag(Axis::Horizontal) => self.0 & Self::SCROLL_H != 0,
+            Intent::Drag(Axis::Vertical) => self.0 & Self::SCROLL_V != 0,
+            _ => false,
+        }
+    }
     fn offered<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, rect: Rect) -> Option<Self> {
         let hold = crate::allows_long_press(event.source) && C::holds_for_context(ctx, target);
         let tooltip_hold = event.source.is_touch() && !hold && C::holds_for_tooltip(ctx, target);
@@ -51,27 +100,30 @@ impl GestureOffers {
         } else {
             offers
         };
-        offers.map(|offers| if hold { offers | Self::HOLD_DRAG } else { offers })
+        offers.map(|offers| if hold { Self((offers.0 & !Self::NEEDS_COMPETITOR) | Self::HOLD_DRAG.0) } else { offers })
     }
-    fn competes_with_tap(self) -> bool { self.0 & (Self::DRAG.0 | Self::MULTI_TAP.0) != 0 }
+    fn competes_with_tap(self) -> bool { self.0 & (Self::DRAG_BITS | Self::SCROLL_MASK | Self::MULTI_TAP.0) != 0 }
     fn direct(self) -> bool { self.0 & Self::PRESS != 0 }
     fn chords(self) -> bool { self.0 & Self::CHORDS != 0 }
     fn only_chords(self) -> Self { Self(self.0 & Self::CHORDS) }
     fn yields_to_scroll(self, intent: Intent) -> bool {
         matches!(intent, Intent::Drag(_)) && self.0 & Self::PREFER_SCROLL != 0
     }
-    fn admits(self, intent: Intent, fingers: usize) -> bool {
+    fn admits_local(self, intent: Intent, fingers: usize) -> bool {
         self.0 & match intent {
-            Intent::Tap(1) => Self::TAP,
-            Intent::Tap(_) => Self::MULTI_TAP,
-            Intent::Hold if fingers == 1 => Self::HOLD,
-            Intent::Hold => Self::MULTI_HOLD,
-            Intent::Drag(Axis::Horizontal) => Self::HORIZONTAL,
-            Intent::Drag(Axis::Vertical) => Self::VERTICAL,
-            Intent::Transform => Self::TRANSFORM,
-            Intent::QuickPinch { .. } => Self::QUICK_PINCH,
-            Intent::Scrub => Self::SCRUB,
-        }.0 != 0
+            Intent::Tap(1) => Self::TAP.0,
+            Intent::Tap(_) => Self::MULTI_TAP.0,
+            Intent::Hold if fingers == 1 => Self::HOLD.0,
+            Intent::Hold => Self::MULTI_HOLD.0,
+            Intent::Drag(Axis::Horizontal) => Self::HORIZONTAL_BIT,
+            Intent::Drag(Axis::Vertical) => Self::VERTICAL_BIT,
+            Intent::Transform => Self::TRANSFORM.0,
+            Intent::QuickPinch { .. } => Self::QUICK_PINCH.0,
+            Intent::Scrub => Self::SCRUB.0,
+        } != 0
+    }
+    fn admits(self, intent: Intent, fingers: usize) -> bool {
+        self.admits_local(intent, fingers) || (fingers == 1 && self.admits_scroll(intent))
     }
 }
 impl std::ops::BitOr for GestureOffers {
@@ -185,6 +237,22 @@ impl<C: Component> MountedContacts<C> {
         hits.hit_path_for(event.pos, scrolls, Some(event.source)).map(|(hit, rect)| ((hit.clone(), rect),
             GestureOffers::offered::<C>(ctx, &hit.target, event, rect).unwrap_or(GestureOffers::NONE))).collect()
     }
+    fn path_with_scroll_meta(
+        ctx: &C::EventCtx<'_>,
+        hits: &OwnedHits<C::Target, C::Key>,
+        scrolls: &[crate::ScrollHitOffset],
+        event: &PointerEvent,
+    ) -> (OfferPath<C>, Vec<(Option<ctk_scene::ScrollId>, crate::hit::ScrollViewportMark)>)
+    where C::Target: Clone {
+        let mut path = Vec::new();
+        let mut meta = Vec::new();
+        for (_, hit, rect, sid, vp) in hits.hit_path_entries_for(event.pos, scrolls, Some(event.source)) {
+            let offers = GestureOffers::offered::<C>(ctx, &hit.target, event, rect).unwrap_or(GestureOffers::NONE);
+            path.push(((hit.clone(), rect), offers));
+            meta.push((sid, vp));
+        }
+        (path, meta)
+    }
     fn add(&mut self, ev: PointerEvent, path: OfferPath<C>) {
         self.paths.push(path);
         if self.down.is_none() { self.down = Some(ev); }
@@ -209,12 +277,15 @@ impl<C: Component> MountedContacts<C> {
     fn select(&mut self, intent: Intent) -> bool where C::Target: Clone + PartialEq {
         let Some(first) = self.paths.first() else { return false };
         let fingers = self.paths.len();
-        let scroll = matches!(intent, Intent::Drag(_)) && first.iter().any(|(_, offers)| offers.0 & GestureOffers::SCROLL_VIEWPORT != 0 && offers.admits(intent, fingers));
-        let found = first.iter().find(|((hit,_), offers)| offers.admits(intent, fingers)
-            && !(scroll && offers.yields_to_scroll(intent)) && self.paths[1..].iter()
-            .all(|path| path.iter().any(|((other,_), offers)| other == hit && offers.admits(intent, fingers))));
+        let has_scroll = fingers == 1 && first.iter().any(|(_, offers)| offers.admits_scroll(intent));
+        let found = first.iter().find(|((hit, _), offers)| {
+            let local = offers.admits_local(intent, fingers) && !(has_scroll && offers.yields_to_scroll(intent));
+            let scroll = fingers == 1 && offers.admits_scroll(intent);
+            (local || scroll) && self.paths[1..].iter()
+                .all(|path| path.iter().any(|((other, _), offers)| other == hit && offers.admits_local(intent, fingers)))
+        });
         self.hold_drag = intent == Intent::Hold && found.is_some_and(|(_, offers)| offers.0 & GestureOffers::DRAG_AFTER_HOLD != 0);
-        self.winner = found.map(|(hit,_)| (hit.clone(),intent));
+        self.winner = found.map(|(hit, _)| (hit.clone(), intent));
         self.suppressed = found.is_none();
         found.is_some()
     }
@@ -222,6 +293,42 @@ impl<C: Component> MountedContacts<C> {
 
 fn contact_id(source: PointerSource) -> u64 {
     match source { PointerSource::Touch { id } => id, _ => 0 }
+}
+
+#[cfg(debug_assertions)]
+fn assert_scroll_path_valid<C: Component>(
+    ctx: &C::EventCtx<'_>,
+    hits: &OwnedHits<C::Target, C::Key>,
+    path: &OfferPath<C>,
+    meta: &[(Option<ctk_scene::ScrollId>, crate::hit::ScrollViewportMark)],
+    has_scroll: bool,
+) {
+    let mut seen_viewports = Vec::new();
+    for (((hit, _), _), &(sid, vp)) in path.iter().zip(meta) {
+        if vp.is_viewport() {
+            if !has_scroll {
+                debug_assert!(
+                    !vp.is_overflowing(),
+                    "overflowing scroll viewport bypassed drag-scroll arbitration"
+                );
+                debug_assert!(
+                    C::scroll_area(ctx, &hit.target).is_none_or(|b| b.max_scroll_y <= 0.0),
+                    "live overflowing scroll binding bypassed drag-scroll arbitration"
+                );
+            }
+            if let Some(sid) = sid {
+                seen_viewports.push(sid);
+            }
+        }
+    }
+    for &(sid, vp) in meta {
+        if let Some(sid) = sid && !vp.is_viewport() && !seen_viewports.contains(&sid) {
+            debug_assert!(
+                !hits.has_overflowing_viewport_for(sid),
+                "hit inside overflowing scroll {sid:?} lost its parent scroll viewport"
+            );
+        }
+    }
 }
 
 fn contact_phase(phase: PointerPhase) -> Phase {
@@ -362,7 +469,7 @@ impl<C: Component> Components<C> {
                 self.captions[slot] = current.filter(|_| !event.source.is_touch() && !self.dispatcher.has_lane_capture(lane) && hits.caption_beneath(event.pos))
                     .map(|(leaf, rect)| {
                         let declared = GestureOffers::offered::<C>(ctx, &leaf.target, event, *rect).unwrap_or(GestureOffers::NONE);
-                        let directional = if C::directional_claim(ctx, leaf, *rect, event).is_some() { GestureOffers::DRAG } else { GestureOffers::NONE };
+                        let directional = if C::directional_claim(ctx, leaf, *rect, event).is_some() { GestureOffers::drag(DragClaim::Both) } else { GestureOffers::NONE };
                         CaptionHandle { origin: event.pos, grant: event.take_press_grant(), claims: declared | directional | C::drag_claims(ctx, &leaf.target) }
                     });
                 None
@@ -430,19 +537,35 @@ impl<C: Component> Components<C> {
             };
             let directional = C::directional_claim(ctx, leaf, *rect, &event);
             let ordinary = GestureOffers::offered::<C>(ctx, &leaf.target, &event, *rect);
-            if directional.is_none() && ordinary.is_none() { return self.route_pointer_with_hit_tracked(ctx, event, current); }
-            let mut path = MountedContacts::<C>::path_at(ctx, hits, scrolls, &event);
+            let drag_scroll_source = crate::allows_drag_scroll(event.source);
+            let (mut path, meta) = if directional.is_some() || ordinary.is_some() || drag_scroll_source {
+                MountedContacts::<C>::path_with_scroll_meta(ctx, hits, scrolls, &event)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let has_scroll = drag_scroll_source && path.iter().any(|(_, offers)| offers.is_scroll_viewport());
             if directional.is_none() && ordinary.is_some_and(GestureOffers::direct) { return self.press_directly(ctx, path, event, current); }
-            if ordinary.is_none() && let Some(first) = path.first_mut() { first.1 = GestureOffers::TAP | GestureOffers::DRAG; }
-            if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0) && directional.is_none() &&
-                !path.iter().any(|(_, offers)| offers.competes_with_tap()) {
+            #[cfg(debug_assertions)]
+            if drag_scroll_source {
+                assert_scroll_path_valid::<C>(ctx, hits, &path, &meta, has_scroll);
+            }
+            if directional.is_none() && ordinary.is_none() && !has_scroll {
+                return self.route_pointer_with_hit_tracked(ctx, event, current);
+            }
+            if ordinary.is_none() && let Some(first) = path.first_mut() {
+                first.1 = if has_scroll { GestureOffers::TAP } else { GestureOffers::TAP | GestureOffers::drag(DragClaim::Both) };
+            }
+            let has_competitor = directional.is_some()
+                || path.first().is_some_and(|(_, offers)| offers.0 & (GestureOffers::SCROLL_MASK | GestureOffers::MULTI_TAP.0 | GestureOffers::HOLD.0) != 0)
+                || path.iter().skip(1).any(|(_, offers)| offers.competes_with_tap());
+            if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0) && !has_competitor {
                 return self.route_pointer_with_hit_tracked(ctx, event, current);
             }
             let mut group = MountedContacts::new(event.source, self.gesture_policy);
             group.mouse_hold = C::holds_from_mouse(ctx, &leaf.target);
             group.directional = directional;
-            let scrolls = event.source.is_touch() && path.iter().any(|(_, offers)| offers.0 & (GestureOffers::SCROLL_VIEWPORT | GestureOffers::PREFER_SCROLL) != 0);
-            if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0 || (offers.0 & GestureOffers::TAP.0 != 0 && !scrolls)) {
+            let scrolls = drag_scroll_source && path.iter().any(|(_, offers)| offers.0 & (GestureOffers::SCROLL_MASK | GestureOffers::PREFER_SCROLL) != 0);
+            if path.first().is_some_and(|(_, offers)| (offers.0 & GestureOffers::NEEDS_COMPETITOR != 0 && offers.0 & GestureOffers::DRAG_BITS == 0) || (offers.0 & GestureOffers::TAP.0 != 0 && !scrolls)) {
                 group.press = Some((leaf.owner.clone(), leaf.target.clone()));
                 self.interaction.set_pressed_in(lane, group.press.clone());
             }

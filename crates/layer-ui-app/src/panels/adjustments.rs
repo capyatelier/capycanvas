@@ -52,6 +52,9 @@ impl AdjustmentsPanel {
 impl PanelModule for AdjustmentsPanel {
     fn extra_revision(&self) -> u64 { self.search.revision() }
     fn active_editor(&self, node: NodeId) -> Option<&ctk::TextField> { self.search.active_editor(node) }
+    fn is_editing_part(&self, part: &PanelPart, node: NodeId) -> bool {
+        matches!(part, PanelPart::Local { key } if self.search.matches_active(*key, node))
+    }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.search.ime_state() }
 
 

@@ -635,6 +635,11 @@ impl<'a> OpenDialog<'a> {
         self.color_form()?.step(item, steps, modifiers)
     }
 
+    pub(crate) fn owns_surface_point(&self, item: DialogItem, rect: Rect, point: [f32; 2]) -> bool {
+        if item != DialogItem::ColorWheel { return true; }
+        self.color_form().is_some_and(|form| form.owns_surface_point(item, rect, point))
+    }
+
     pub(crate) fn contact(&self, item: DialogItem, phase: PointerPhase, point: [f32; 2], start: [f32; 2], rect: Rect) -> Option<UiAction> {
         if !matches!(phase, PointerPhase::Down | PointerPhase::Move) { return None; }
         self.color_form()?.contact(item, point, start, rect)

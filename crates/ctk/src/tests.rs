@@ -440,7 +440,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
             cursor: CursorIcon::Default.into(),
             opaque: true,
             scroll_id: Some(local_scroll),
-            scroll_viewport: true,
+            scroll_viewport: crate::hit::ScrollViewportMark::Fitting,
             targeting: crate::hit::HitTargeting::Any,
             target: ToyHit::ScrollViewport,
         },
@@ -455,7 +455,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
             cursor: CursorIcon::Default.into(),
             opaque: true,
             scroll_id: Some(local_scroll),
-            scroll_viewport: false,
+            scroll_viewport: crate::hit::ScrollViewportMark::None,
             targeting: crate::hit::HitTargeting::Any,
             target: ToyHit::Row { id: 9 },
         },
@@ -3541,7 +3541,7 @@ fn pending_directional_claim_drains_each_contact_before_the_next_tap() {
         fn key(&self) -> u8 { 1 }
         fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
         fn gesture_offers(_: &usize, _: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
-            Some(GestureOffers::TAP | GestureOffers::DRAG)
+            Some(GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Both))
         }
         fn directional_claim(_: &usize, _: &RoutedHit<u8, u8>, _: Rect, _: &PointerEvent) -> Option<DirectionalClaim<Self>> {
             Some(DirectionalClaim { track: Box::new(|_, _, _| ClaimProgress::Pending) })
@@ -3784,8 +3784,8 @@ fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_c
         }
         fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
             Some(match *target {
-                DIAL => GestureOffers::DIRECT | GestureOffers::MULTI_TAP,
-                OTHER => GestureOffers::DIRECT | GestureOffers::MULTI_TAP | GestureOffers::TRANSFORM,
+                DIAL => GestureOffers::direct_surface() | GestureOffers::MULTI_TAP,
+                OTHER => GestureOffers::direct_surface() | GestureOffers::MULTI_TAP | GestureOffers::TRANSFORM,
                 _ => GestureOffers::HOLD | GestureOffers::TRANSFORM,
             })
         }
@@ -3933,8 +3933,8 @@ fn a_tapping_control_shows_its_press_at_once_yields_unclaimed_drags_to_its_ances
 
     let pressed = |components: &Components<Panel>| components.pressed().map(|(_, target)| *target);
     let (yielding, holding) = (GestureOffers::TAP_YIELDING_DRAGS, GestureOffers::TAP | GestureOffers::HOLD);
-    for (button, body, axis, drag_owner) in [(yielding, GestureOffers::DRAG, [1., 0.], BODY), (yielding, GestureOffers::scroll(contact_gestures::Axis::Vertical), [0., 1.], BODY),
-        (yielding, GestureOffers::NONE, [1., 0.], BUTTON), (holding, GestureOffers::DRAG, [1., 0.], BODY)] {
+    for (button, body, axis, drag_owner) in [(yielding, GestureOffers::drag(crate::DragClaim::Both), [1., 0.], BODY), (yielding, GestureOffers::scroll(contact_gestures::Axis::Vertical), [0., 1.], BODY),
+        (yielding, GestureOffers::NONE, [1., 0.], BUTTON), (holding, GestureOffers::drag(crate::DragClaim::Both), [1., 0.], BODY)] {
         let mut components = Components::new();
         components.push(Panel);
         let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200., 100.], 1., 0.);
@@ -4591,7 +4591,7 @@ fn contact_signal_and_press_surface_follow_tactile_press_rules() {
             match target {
                 Part::Scroll => Some(GestureOffers::scroll(contact_gestures::Axis::Vertical)),
                 Part::Item(0) => Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG),
-                Part::Item(1) => Some(GestureOffers::TAP | GestureOffers::DRAG),
+                Part::Item(1) => Some(GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Both)),
                 Part::PlainTap => event.source.is_touch().then_some(GestureOffers::TAP),
                 Part::Disabled => Some(GestureOffers::TAP),
                 Part::Item(_) => None,

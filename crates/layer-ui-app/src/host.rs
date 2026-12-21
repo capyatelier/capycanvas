@@ -474,6 +474,10 @@ impl HostState {
             (ComponentKey::Calibration, &self.calibration.form),
         ]
     }
+    pub(crate) fn has_active_form_editor(&self, node: NodeId) -> bool { self.form_field(node).is_some() }
+    pub(crate) fn form_is_scrub(&self, item: &crate::dialogs::DialogItem) -> bool {
+        self.dialogs.is_scrub(item) || self.brush_settings.form.is_scrub(item) || self.calibration.form.is_scrub(item)
+    }
     fn form_field(&self, node: NodeId) -> Option<(ComponentKey, &TextField)> {
         self.form_hosts().into_iter().find_map(|(owner, form)| form.focused(Some(node)).map(|field| (owner, field)))
             .or_else(|| self.brush_settings.library.active_field(node).map(|field| (ComponentKey::BrushSettings, field)))
@@ -1600,13 +1604,13 @@ impl WorkspaceHost {
     pub fn popup_scroll(&mut self, pos: [f32; 2], delta_y: f32) -> bool {
         self.state.popups.scroll_menu(pos, delta_y)
     }
-    pub fn menu_touch(&mut self, (generation, rows_id, row): (u64, u64, Option<usize>), id: u64, phase: PointerPhase, pos: [f32; 2], device_ns: u64) -> UiEventOutcome {
+    pub fn menu_touch(&mut self, (generation, rows_id, row): (u64, u64, Option<usize>), source: PointerSource, phase: PointerPhase, pos: [f32; 2], device_ns: u64, now_ns: u64) -> UiEventOutcome {
         if !self.state.popups.menu_matches_touch(generation, rows_id, phase, row, pos) { return UiEventOutcome::default(); }
-        self.popup_touch(id, phase, pos, device_ns)
+        self.popup_touch(source, phase, pos, device_ns, now_ns)
     }
-    pub fn popup_touch(&mut self, id: u64, phase: PointerPhase, pos: [f32; 2], device_ns: u64) -> UiEventOutcome {
+    pub fn popup_touch(&mut self, source: PointerSource, phase: PointerPhase, pos: [f32; 2], device_ns: u64, now_ns: u64) -> UiEventOutcome {
         let before = self.state.popups.content_rev();
-        if let Some(click) = self.state.popups.touch_menu(id, phase, pos, device_ns, self.components.gesture_policy()) { return self.popup_pointer_click(click); }
+        if let Some(click) = self.state.popups.touch_menu(source, phase, pos, device_ns, now_ns, self.components.gesture_policy()) { return self.popup_pointer_click(click); }
         let changed = before != self.state.popups.content_rev();
         UiEventOutcome { consumed: true, needs_rebuild: changed, popup_changed: changed, a11y_changed: changed, ..Default::default() }
     }

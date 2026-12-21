@@ -101,6 +101,19 @@ impl<T> ScrollBindings<T> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ScrollViewportMark {
+    #[default]
+    None,
+    Fitting,
+    Overflowing,
+}
+
+impl ScrollViewportMark {
+    pub(crate) const fn is_viewport(self) -> bool { !matches!(self, Self::None) }
+    pub(crate) const fn is_overflowing(self) -> bool { matches!(self, Self::Overflowing) }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HitEntry<T> {
     pub(crate) parent: Option<usize>,
@@ -113,7 +126,7 @@ pub(crate) struct HitEntry<T> {
     pub(crate) cursor: crate::HoverCursors,
     pub(crate) opaque: bool,
     pub(crate) scroll_id: Option<ScrollId>,
-    pub(crate) scroll_viewport: bool,
+    pub(crate) scroll_viewport: ScrollViewportMark,
     pub(crate) targeting: HitTargeting,
     pub(crate) target: T,
 }
@@ -122,7 +135,7 @@ pub(crate) struct HitEntry<T> {
 pub struct HitRegistry<T> {
     regions: HitRegionBuilder,
     cursors: Vec<crate::HoverCursors>,
-    scroll_viewports: Vec<bool>,
+    scroll_viewports: Vec<ScrollViewportMark>,
     targeting: Vec<HitTargeting>,
     targets: Vec<T>,
     parents: Vec<Option<usize>>,
@@ -242,7 +255,7 @@ impl<T> HitRegistry<T> {
         scroll_id: Option<ScrollId>,
         target: T,
     ) -> NodeId {
-        self.push_entry(rect, shape, radii, cursor, opaque, scroll_id, false, target)
+        self.push_entry(rect, shape, radii, cursor, opaque, scroll_id, ScrollViewportMark::None, target)
     }
 
     pub fn push_masked(&mut self, rect: Rect, mask: HitMask, cursor: impl Into<crate::HoverCursors>, scroll_id: Option<ScrollId>, target: T) -> NodeId {
@@ -266,6 +279,10 @@ impl<T> HitRegistry<T> {
     }
 
     pub fn push_scroll_viewport(&mut self, rect: Rect, scroll_id: ScrollId, target: T) -> NodeId {
+        self.push_scroll_viewport_marked(rect, scroll_id, false, target)
+    }
+
+    pub(crate) fn push_scroll_viewport_marked(&mut self, rect: Rect, scroll_id: ScrollId, overflowing: bool, target: T) -> NodeId {
         self.push_entry(
             rect,
             ShapeKind::Squircle,
@@ -273,7 +290,7 @@ impl<T> HitRegistry<T> {
             CursorIcon::Default,
             true,
             Some(scroll_id),
-            true,
+            if overflowing { ScrollViewportMark::Overflowing } else { ScrollViewportMark::Fitting },
             target,
         )
     }
@@ -287,7 +304,7 @@ impl<T> HitRegistry<T> {
         cursor: impl Into<crate::HoverCursors>,
         opaque: bool,
         scroll_id: Option<ScrollId>,
-        scroll_viewport: bool,
+        scroll_viewport: ScrollViewportMark,
         target: T,
     ) -> NodeId {
         let id = self.regions.push_shaped(rect, shape, radii, opaque, scroll_id);
@@ -364,9 +381,9 @@ impl<T> HitRegistry<T> {
             .zip(self.scroll_viewports.iter().zip(&self.targeting))
             .zip(self.targets.iter())
             .rev()
-            .find_map(|(((r, &cursor), (&is_vp, &targeting)), t)| {
+            .find_map(|(((r, &cursor), (&vp, &targeting)), t)| {
                 if !targeting.targets(mouse) || !r.pointer_filter.matches_touch(is_touch) { return None; }
-                let offset = r.scroll_id.filter(|_| !is_vp).map(|sid| scrolls.iter().find(|s| s.scroll_id == sid).map(|off| (off.viewport_rect, Some(off)))
+                let offset = r.scroll_id.filter(|_| !vp.is_viewport()).map(|sid| scrolls.iter().find(|s| s.scroll_id == sid).map(|off| (off.viewport_rect, Some(off)))
                     .or_else(|| self.scroll_viewports().find(|(id, ..)| *id == sid).map(|(_, viewport, _)| (viewport, None))));
                 let (rect, delta_y) = match offset.flatten() {
                     Some((viewport, _)) if !viewport.contains(point) => return None,
@@ -380,7 +397,7 @@ impl<T> HitRegistry<T> {
 
     fn scroll_viewports(&self) -> impl Iterator<Item = (ScrollId, Rect, &T)> {
         self.regions.iter().zip(&self.scroll_viewports).zip(&self.targets).filter_map(|((rect, &viewport), target)| {
-            viewport.then_some((rect.scroll_id?, rect.rect, target))
+            viewport.is_viewport().then_some((rect.scroll_id?, rect.rect, target))
         })
     }
 
@@ -399,10 +416,10 @@ impl<T> HitRegistry<T> {
             .regions
             .iter()
             .zip(self.scroll_viewports.iter().zip(&self.targeting))
-            .filter_map(|(r, (&is_vp, &targeting))| {
+            .filter_map(|(r, (&vp, &targeting))| {
                 if targeting == HitTargeting::Never { return None; }
                 let mut region = *r;
-                if !is_vp
+                if !vp.is_viewport()
                     && let Some(sid) = region.scroll_id
                     && let Some((_, vp)) = viewports.iter().rev().find(|(id, _)| *id == sid)
                 {
@@ -493,7 +510,7 @@ impl<T, O> OwnedHits<T, O> {
             CursorIcon::Default,
             opaque,
             scroll_id,
-            false,
+            ScrollViewportMark::None,
             RoutedHit { owner, target },
         )
     }
@@ -517,7 +534,7 @@ impl<T, O> OwnedHits<T, O> {
             cursor,
             opaque,
             scroll_id,
-            false,
+            ScrollViewportMark::None,
             RoutedHit { owner, target },
         )
     }
@@ -578,19 +595,32 @@ impl<T, O> OwnedHits<T, O> {
 
     pub fn hit_path_for<'a>(&'a self, point: [f32; 2], scrolls: &'a [ScrollHitOffset], source: Option<crate::PointerSource>)
         -> impl Iterator<Item = (&'a RoutedHit<T, O>, Rect)> + 'a {
+        self.hit_path_entries_for(point, scrolls, source).map(|(_, hit, rect, _, _)| (hit, rect))
+    }
+
+    pub(crate) fn hit_path_entries_for<'a>(&'a self, point: [f32; 2], scrolls: &'a [ScrollHitOffset], source: Option<crate::PointerSource>)
+        -> impl Iterator<Item = (usize, &'a RoutedHit<T, O>, Rect, Option<ScrollId>, ScrollViewportMark)> + 'a {
         let mut next = self.inner.hit_test_scrolled_with(point, scrolls, source, |id, _, rect, _, _| Some((self.inner.regions.index_of(id)?, rect)));
         std::iter::from_fn(move || {
             let (index, rect) = next.take()?;
+            let region = self.inner.regions.iter().as_slice()[index];
+            let vp = self.inner.scroll_viewports[index];
             if let Some(parent_index) = self.inner.parents[index] {
-                let region = self.inner.regions.iter().as_slice()[parent_index];
-                let bounds = region.scroll_id
-                    .filter(|_| !self.inner.scroll_viewports[parent_index])
+                let parent_region = self.inner.regions.iter().as_slice()[parent_index];
+                let bounds = parent_region.scroll_id
+                    .filter(|_| !self.inner.scroll_viewports[parent_index].is_viewport())
                     .and_then(|id| scrolls.iter().find(|offset| offset.scroll_id == id))
-                    .map_or(region.rect, |offset| offset.shift(region.rect));
+                    .map_or(parent_region.rect, |offset| offset.shift(parent_region.rect));
                 next = Some((parent_index, bounds));
             }
-            Some((&self.inner.targets[index], rect))
+            Some((index, &self.inner.targets[index], rect, region.scroll_id, vp))
         })
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn has_overflowing_viewport_for(&self, scroll_id: ScrollId) -> bool {
+        self.inner.regions.iter().zip(&self.inner.scroll_viewports)
+            .any(|(region, &vp)| vp.is_overflowing() && region.scroll_id == Some(scroll_id))
     }
 
     pub fn caption_at(&self, point: [f32; 2], scrolls: &[ScrollHitOffset], source: Option<crate::PointerSource>) -> bool {

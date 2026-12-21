@@ -814,3 +814,289 @@ fn menu_open_and_close_damage_stays_within_menu_bounds_without_full_redraw() {
         check_motion("more.close", false, &mut app, &mut glass, &mut scene_seq, &mut now_ns);
     }
 }
+
+#[test]
+fn pen_stream_through_router_and_owner_scrolls_taps_holds_and_recovers_in_menus() {
+    use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceClass, DeviceFeatures, InputDevice, PenPhase, PressButton, Sample, SampleFlags, ToolKind};
+    use ctk_runtime::lifecycle::Lifecycle;
+    use ctk_runtime::router::{ContactInput, InputRouter, InputTimestamp, RouterInput};
+    use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiMsg, ShellUiSender};
+
+    let vp = [1440., 900.];
+    let (_session, snap) = make_test_session_and_snap();
+
+    let open_blend = |now_ns: u64| {
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        app.set_accessibility_active(true);
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 0 });
+        let _ = app.build_scene(vp, 1., 1);
+        let r = app.host.target_rect(TargetQuery::LayerBlend).expect("LayerBlend");
+        let trigger = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+        for (phase, at) in [(ctk::PointerPhase::Down, 10), (ctk::PointerPhase::Up, 11)] {
+            app.handle_input(AppInput::Pointer {
+                phase,
+                source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+                pos: trigger, viewport: vp, modifiers: Default::default(), press_grant: None,
+                presentation: None, input_ns: at, now_ns: at, window_leave: false,
+            });
+        }
+        let settled = app.build_scene(vp, 1., now_ns);
+        let shared = Arc::new(RuntimeCore::default());
+        shared.ui.set_hit_regions(settled.scene.hit_regions.clone());
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let router = InputRouter::new(
+            Arc::clone(&shared),
+            CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
+            ShellUiSender::from_channel(ui_tx),
+        );
+        (app, shared, router, ui_rx, settled.scene.hit_regions.menu().expect("open blend menu").clone())
+    };
+
+    let pump = |ui_rx: &mpsc::Receiver<ShellUiMsg>, app: &mut CapyCtkApp, ui_now: u64| -> Vec<layer_ui::UiAction> {
+        let mut actions = Vec::new();
+        for msg in ui_rx.try_iter() {
+            let out = match msg {
+                ShellUiMsg::MenuGesture { generation, rows_id, gesture, input_ns } => {
+                    app.handle_input(AppInput::MenuGesture { generation, rows_id, gesture, input_ns, now_ns: ui_now })
+                }
+                ShellUiMsg::MenuPointerClick { generation, rows_id, row, source, position_logical, input_ns } => {
+                    app.handle_input(AppInput::MenuClick { generation, rows_id, row, source, pos: position_logical, now_ns: input_ns })
+                }
+                ShellUiMsg::MenuPointerMotion { generation, position_logical } => {
+                    app.handle_input(AppInput::MenuMotion { generation, pos: position_logical, now_ns: ui_now })
+                }
+                _ => continue,
+            };
+            for op in out.ops {
+                if let ctk_runtime::ui::OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, .. })) = op {
+                    actions.push(action);
+                }
+            }
+        }
+        actions
+    };
+
+    let send_pen = |router: &mut InputRouter, norm: &mut ContactNormalizer, samples: &[(PenPhase, [f32; 2], u64)]| {
+        let device = Arc::new(InputDevice {
+            id: 7,
+            class: DeviceClass::Pen,
+            identity: Default::default(),
+            axes: Axes::PRESSURE,
+            features: DeviceFeatures::default(),
+            buttons: 1,
+            tilt_frame: InputDevice::UPRIGHT_TILT,
+        });
+        let raw: Vec<Sample> = samples.iter().map(|&(phase, position, time_ns)| Sample {
+            position,
+            pressure: if matches!(phase, PenPhase::Down | PenPhase::Move) { 0.5 } else { 0.0 },
+            tilt: [0.; 2],
+            twist: 0.,
+            distance: 0.,
+            time_ns,
+            phase,
+            estimate: None,
+        }).collect();
+        let meta = BatchMeta::new(device, 7, ToolKind::Pen, SampleFlags::NONE, raw[0].time_ns)
+            .with_button(PressButton::Primary);
+        for batch in norm.normalize_real(meta, &raw) {
+            router.handle(RouterInput::Contact(ContactInput {
+                batch,
+                scale: 1.0,
+                modifiers: Default::default(),
+                press_grant: None,
+            }), |_| {});
+        }
+    };
+
+    let row_center = |menu: &ctk_scene::PresentedMenu, idx: usize| -> [f32; 2] {
+        let (_, r) = menu.panes[0].rows[idx];
+        [r.x + r.width * 0.5, r.y + r.height * 0.5]
+    };
+
+    let assert_next_tap_works = |label: &str, app: &mut CapyCtkApp, shared: &Arc<RuntimeCore>, router: &mut InputRouter, ui_rx: &mpsc::Receiver<ShellUiMsg>, t: u64| {
+        let built = app.build_scene(vp, 1., t);
+        let menu = built.scene.hit_regions.menu().expect("open menu for next tap").clone();
+        shared.ui.set_hit_regions(built.scene.hit_regions);
+        let pt = row_center(&menu, 2.min(menu.panes[0].rows.len() - 1));
+        let mut norm = ContactNormalizer::new();
+        send_pen(router, &mut norm, &[(PenPhase::Down, pt, t + 1_000_000)]);
+        assert!(pump(ui_rx, app, t + 1_000_000).is_empty(), "{label}: next pen Down must not click");
+        assert!(app.menu_live(), "{label}: menu must stay open on next pen Down");
+        send_pen(router, &mut norm, &[(PenPhase::Up, pt, t + 20_000_000)]);
+        let actions = pump(ui_rx, app, t + 20_000_000);
+        assert_eq!(actions.len(), 1, "{label}: next stationary pen tap must activate once: {actions:?}");
+        assert!(!app.menu_live(), "{label}: next tap closes menu");
+    };
+
+    {
+        let (mut app, _shared, mut router, ui_rx, menu) = open_blend(500_000_000);
+        let pt = row_center(&menu, 1);
+        let mut norm = ContactNormalizer::new();
+        send_pen(&mut router, &mut norm, &[(PenPhase::Down, pt, 600_000_000)]);
+        assert!(pump(&ui_rx, &mut app, 600_000_000).is_empty(), "pen Down on menu must not activate");
+        assert!(app.menu_live());
+        send_pen(&mut router, &mut norm, &[(PenPhase::Up, pt, 620_000_000)]);
+        assert_eq!(pump(&ui_rx, &mut app, 620_000_000).len(), 1, "stationary pen Up activates once");
+        assert!(!app.menu_live());
+    }
+
+    {
+        let (mut app, shared, mut router, ui_rx, menu) = open_blend(500_000_000);
+        let first_before = menu.panes[0].rows[0];
+        let pt = row_center(&menu, 1);
+        let mut norm = ContactNormalizer::new();
+        send_pen(&mut router, &mut norm, &[(PenPhase::Down, pt, 600_000_000)]);
+        assert!(pump(&ui_rx, &mut app, 600_000_000).is_empty());
+        send_pen(&mut router, &mut norm, &[(PenPhase::Move, [pt[0], pt[1] - 48.0], 620_000_000)]);
+        assert!(pump(&ui_rx, &mut app, 620_000_000).is_empty());
+        send_pen(&mut router, &mut norm, &[(PenPhase::Up, [pt[0], pt[1] - 48.0], 640_000_000)]);
+        assert!(pump(&ui_rx, &mut app, 640_000_000).is_empty());
+        assert!(app.menu_live(), "vertical pen scroll must keep menu open");
+        let after = app.build_scene(vp, 1., 650_000_000).scene.hit_regions.menu().expect("scrolled menu").clone();
+        assert_ne!(after.panes[0].rows[0], first_before, "tall menu must scroll under pen drag");
+        assert_next_tap_works("vertical scroll", &mut app, &shared, &mut router, &ui_rx, 700_000_000);
+    }
+
+    {
+        let (mut app, shared, mut router, ui_rx, menu) = open_blend(500_000_000);
+        let first_before = menu.panes[0].rows[0];
+        let pt = row_center(&menu, 1);
+        let mut norm = ContactNormalizer::new();
+        send_pen(&mut router, &mut norm, &[(PenPhase::Down, pt, 600_000_000)]);
+        let _ = pump(&ui_rx, &mut app, 600_000_000);
+        send_pen(&mut router, &mut norm, &[(PenPhase::Move, [pt[0] + 32.0, pt[1] - 4.0], 615_000_000)]);
+        let _ = pump(&ui_rx, &mut app, 615_000_000);
+        send_pen(&mut router, &mut norm, &[(PenPhase::Move, [pt[0], pt[1] - 48.0], 630_000_000)]);
+        let _ = pump(&ui_rx, &mut app, 630_000_000);
+        send_pen(&mut router, &mut norm, &[(PenPhase::Up, pt, 645_000_000)]);
+        assert!(pump(&ui_rx, &mut app, 645_000_000).is_empty());
+        let after = app.build_scene(vp, 1., 650_000_000).scene.hit_regions.menu().expect("unscrolled menu").clone();
+        assert_eq!(after.panes[0].rows[0], first_before, "horizontal lock must block vertical scroll");
+        assert_next_tap_works("horizontal turn", &mut app, &shared, &mut router, &ui_rx, 700_000_000);
+    }
+
+    for mode in ["cancel", "lost-focus"] {
+        let (mut app, shared, mut router, ui_rx, menu) = open_blend(500_000_000);
+        let pt = row_center(&menu, 1);
+        let mut norm = ContactNormalizer::new();
+        send_pen(&mut router, &mut norm, &[(PenPhase::Down, pt, 600_000_000)]);
+        let _ = pump(&ui_rx, &mut app, 600_000_000);
+        if mode == "cancel" {
+            send_pen(&mut router, &mut norm, &[(PenPhase::Cancel, pt, 620_000_000)]);
+        } else {
+            router.handle(RouterInput::Lifecycle {
+                state: Lifecycle::Inactive,
+                scale: 1.0,
+                time: InputTimestamp::same(620_000_000),
+            }, |_| {});
+            router.handle(RouterInput::Lifecycle {
+                state: Lifecycle::Active,
+                scale: 1.0,
+                time: InputTimestamp::same(625_000_000),
+            }, |_| {});
+        }
+        assert!(pump(&ui_rx, &mut app, 630_000_000).is_empty(), "{mode}: must emit no click");
+        assert!(app.menu_live(), "{mode}: menu stays open");
+        assert_next_tap_works(mode, &mut app, &shared, &mut router, &ui_rx, 700_000_000);
+    }
+
+    {
+        let (mut app, shared, mut router, ui_rx, menu) = open_blend(500_000_000);
+        let first_before = menu.panes[0].rows[0];
+        let pt = row_center(&menu, 1);
+        let mut norm = ContactNormalizer::new();
+        send_pen(&mut router, &mut norm, &[
+            (PenPhase::Down, pt, 600_000_000),
+            (PenPhase::Move, [pt[0], pt[1] - 40.0], 610_000_000),
+        ]);
+        assert!(pump(&ui_rx, &mut app, 610_000_000).is_empty());
+        send_pen(&mut router, &mut norm, &[(PenPhase::Up, [pt[0], pt[1] - 40.0], 620_000_000)]);
+        assert!(pump(&ui_rx, &mut app, 620_000_000).is_empty());
+        let after = app.build_scene(vp, 1., 650_000_000).scene.hit_regions.menu().expect("batched scrolled menu").clone();
+        assert_ne!(after.panes[0].rows[0], first_before, "batched Down+Move scrolls menu");
+        assert_next_tap_works("batched down+move", &mut app, &shared, &mut router, &ui_rx, 700_000_000);
+
+        let (mut app, shared, mut router, ui_rx, menu) = open_blend(500_000_000);
+        let first_before = menu.panes[0].rows[0];
+        let pt = row_center(&menu, 1);
+        let mut norm = ContactNormalizer::new();
+        send_pen(&mut router, &mut norm, &[(PenPhase::Down, pt, 600_000_000)]);
+        let _ = pump(&ui_rx, &mut app, 600_000_000);
+        send_pen(&mut router, &mut norm, &[(PenPhase::Up, [pt[0], pt[1] - 40.0], 620_000_000)]);
+        assert!(pump(&ui_rx, &mut app, 620_000_000).is_empty(), "travel past slop on Up suppresses tap");
+        let after = app.build_scene(vp, 1., 650_000_000).scene.hit_regions.menu().expect("unscrolled after travel-on-up").clone();
+        assert_eq!(after.panes[0].rows[0], first_before, "travel past slop on Up must not fabricate drag scroll");
+        assert_next_tap_works("travel-on-up", &mut app, &shared, &mut router, &ui_rx, 700_000_000);
+    }
+
+    {
+        let (mut app, shared, mut router, ui_rx, menu) = open_blend(500_000_000);
+        let pt = row_center(&menu, 1);
+        let mut norm = ContactNormalizer::new();
+        send_pen(&mut router, &mut norm, &[(PenPhase::Down, pt, 600_000_000)]);
+        assert!(pump(&ui_rx, &mut app, 600_000_000).is_empty());
+        let file_r = app.host.target_rect(TargetQuery::Menu(layer_ui::ApplicationMenu::File)).expect("File menu");
+        let file_pt = [file_r.x + file_r.width * 0.5, file_r.y + file_r.height * 0.5];
+        app.handle_input(AppInput::MenuDismissed { generation: menu.generation });
+        for (phase, at) in [(ctk::PointerPhase::Down, 610_000_000), (ctk::PointerPhase::Up, 611_000_000)] {
+            app.handle_input(AppInput::Pointer {
+                phase, source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+                pos: file_pt, viewport: vp, modifiers: Default::default(), press_grant: None,
+                presentation: None, input_ns: at, now_ns: at, window_leave: false,
+            });
+        }
+        send_pen(&mut router, &mut norm, &[(PenPhase::Up, pt, 620_000_000)]);
+        assert!(pump(&ui_rx, &mut app, 620_000_000).is_empty(), "stale pen Up after menu switch must not click");
+        assert_next_tap_works("replaced menu", &mut app, &shared, &mut router, &ui_rx, 700_000_000);
+    }
+
+    {
+        let (mut session, base_snap) = make_test_session_and_snap();
+        let c1 = session.dispatch(layer_ui::UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        let snap1 = base_snap.publish_session(&mut session, c1, 2);
+        let c2 = session.dispatch(layer_ui::UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
+        let snap2 = snap1.publish_session(&mut session, c2, 3);
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        app.set_accessibility_active(true);
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap2), now_ns: 0 });
+        let _ = app.build_scene(vp, 1., 1);
+        let tree = app.host.build_accessibility_tree();
+        let bounds = tree.nodes.iter()
+            .find(|(_, n)| n.has_popup() == Some(accesskit::HasPopup::Menu) && n.bounds().is_some()
+                && n.value().is_some_and(|v| v.contains("Stamp") || v.contains("Dry") || v.contains("Paint")))
+            .and_then(|(_, n)| n.bounds())
+            .expect("brush type menu button");
+        let trigger = [((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32];
+        for (phase, at) in [(ctk::PointerPhase::Down, 10), (ctk::PointerPhase::Up, 11)] {
+            app.handle_input(AppInput::Pointer {
+                phase, source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+                pos: trigger, viewport: vp, modifiers: Default::default(), press_grant: None,
+                presentation: None, input_ns: at, now_ns: at, window_leave: false,
+            });
+        }
+        let settled = app.build_scene(vp, 1., 50_000_000_000);
+        let menu = settled.scene.hit_regions.menu().expect("brush type menu").clone();
+        let shared = Arc::new(RuntimeCore::default());
+        shared.ui.set_hit_regions(settled.scene.hit_regions);
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(
+            Arc::clone(&shared),
+            CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
+            ShellUiSender::from_channel(ui_tx),
+        );
+        let pt = row_center(&menu, 0);
+        let mut norm = ContactNormalizer::new();
+        let ui_t = 50_000_000_000u64;
+        send_pen(&mut router, &mut norm, &[(PenPhase::Down, pt, 1_000_000)]);
+        assert!(pump(&ui_rx, &mut app, ui_t).is_empty());
+        let due = app.host.next_timer_ns().expect("hold timer scheduled in UI clock domain");
+        assert!(due >= ui_t && due <= ui_t + 2 * ctk::LONG_PRESS_NS, "deadline {due} must be in UI clock near {ui_t}");
+        let _ = app.host.tick_timers(due);
+        assert!(app.host.close_tooltip_popup(), "pen hold must open menu item tooltip");
+        send_pen(&mut router, &mut norm, &[(PenPhase::Up, pt, 1_000_000 + ctk::LONG_PRESS_NS + 20_000_000)]);
+        assert!(pump(&ui_rx, &mut app, due + 20_000_000).is_empty(), "releasing pen hold must not click");
+        assert!(app.menu_live(), "menu stays open after pen hold tooltip");
+    }
+}

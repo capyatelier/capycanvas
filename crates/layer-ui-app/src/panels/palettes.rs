@@ -287,6 +287,9 @@ impl PanelModule for PalettesPanel {
     fn extra_revision(&self) -> u64 { self.revision.wrapping_add(self.editor.revision()).wrapping_add(self.search.revision()) }
     fn has_extra_interaction(&self) -> bool { self.drag.is_some() }
     fn active_editor(&self, node: NodeId) -> Option<&ctk::TextField> { self.editor.active_editor(node).or_else(|| self.search.active_editor(node)) }
+    fn is_editing_part(&self, part: &PanelPart, node: NodeId) -> bool {
+        matches!(part, PanelPart::Local { key } if self.editor.matches_active(*key, node) || self.search.matches_active(*key, node))
+    }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.editor.ime_state().or_else(|| self.search.ime_state()) }
 
 

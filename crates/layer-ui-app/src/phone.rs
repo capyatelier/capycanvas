@@ -1050,13 +1050,13 @@ pub(crate) fn name_bar_visible(ctx: &CapyCtx<'_>) -> bool {
 fn phone_layout<'a>(ctx: &'a CapyCtx<'_>) -> Option<&'a PhoneLayout> { ctx.frame().resolved?.phone.as_ref() }
 
 pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: PhonePart, ev: &PointerEvent, layout: &PhoneLayout) -> Option<GestureOffers> {
-    let swipe = if layout.landscape { GestureOffers::VERTICAL } else { GestureOffers::HORIZONTAL };
+    let swipe = layer_ui_kit::drag_roles::swipe_handle(if layout.landscape { ctk::GestureAxis::Vertical } else { ctk::GestureAxis::Horizontal });
     match part {
         PhonePart::Tile(_) => Some(GestureOffers::TAP | GestureOffers::HOLD | GestureOffers::HOLD_DRAG | swipe),
         PhonePart::Grid => Some(GestureOffers::HOLD | swipe),
         PhonePart::Slider(_) | PhonePart::SliderTrack(_) => {
             let (layouts, rest) = slider_layout_pairs_in(&ctx.state().phone, ctx.state().snapshot.as_deref()?, layout, ctx.now_ns());
-            ctx.state().phone.sliders.hit_test_press(&layouts, &rest, ev.source, ev.pos, ctx.now_ns()).map(|_| GestureOffers::DIRECT)
+            ctx.state().phone.sliders.hit_test_press(&layouts, &rest, ev.source, ev.pos, ctx.now_ns()).map(|_| GestureOffers::direct_surface())
         }
         PhonePart::WindowControl(_) | PhonePart::Title => None,
     }

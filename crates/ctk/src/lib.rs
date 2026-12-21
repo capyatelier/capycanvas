@@ -41,7 +41,7 @@ pub use drag::{
     SheetTrackStep, SwipeClaimStart, SwipeDirection, directional_swipe_claim,
 };
 pub use component::{
-    BuildInputs, Component, ComponentInput, Components, Presence, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SCROLL_GESTURE_GAP_NS, SliderController, wheel_delta,
+    BuildInputs, Component, ComponentInput, Components, Presence, ClaimProgress, ContactGesture, DirectionalClaim, DragClaim, GestureOffers, ScrollController, ScrollView, SCROLL_GESTURE_GAP_NS, SliderController, wheel_delta,
     SliderGroup, SliderHit, controls_revision,
 };
 pub use coords::{

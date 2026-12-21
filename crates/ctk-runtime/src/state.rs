@@ -28,7 +28,7 @@ pub use ctk::PopupSlot;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PopupGesture {
     Scroll { pos: [f32; 2], delta_y: f32 },
-    Touch { id: u64, phase: PointerPhase, row: Option<usize>, pos: [f32; 2] },
+    Touch { source: PointerSource, phase: PointerPhase, row: Option<usize>, pos: [f32; 2] },
 }
 
 #[derive(Clone, Debug)]

@@ -3057,6 +3057,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     }
 
     pub fn field(&self, id: I) -> Option<&TextField> { self.fields.get(&id) }
+    pub fn is_scrub(&self, id: &I) -> bool { self.scrubs.contains(id) }
     pub fn slider_value(&self, id: I, value: f32) -> f32 { self.sliders.optimistic_value(&id).unwrap_or(value) }
 
     pub fn acknowledge(&mut self, acked_action_seq: u64) -> bool { self.sliders.reconcile(acked_action_seq) }

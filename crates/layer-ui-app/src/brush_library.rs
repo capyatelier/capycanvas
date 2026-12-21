@@ -1254,13 +1254,8 @@ pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>,
     let lib = view.library.as_deref()?;
     let set_fixed = |set| lib.sets.iter().position(|s| s.key == set).is_some_and(|i| i < fixed_set_prefix(lib));
     match item {
-        LibraryItem::Brush(_) if !allows_drag_scroll(ev.source) => Some(GestureOffers::TAP | GestureOffers::DRAG),
-        LibraryItem::Brush(_) => Some(GestureOffers::TAP | GestureOffers::HORIZONTAL | GestureOffers::HOLD_DRAG),
-        LibraryItem::Set(set) if set_fixed(set) && allows_drag_scroll(ev.source) && !view.narrow => Some(GestureOffers::TAP | GestureOffers::HORIZONTAL),
-        LibraryItem::Set(set) if set_fixed(set) => Some(GestureOffers::TAP),
-        LibraryItem::Set(_) if !allows_drag_scroll(ev.source) => Some(GestureOffers::TAP | GestureOffers::DRAG),
-        LibraryItem::Set(_) if view.narrow => Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG),
-        LibraryItem::Set(_) => Some(GestureOffers::TAP | GestureOffers::HORIZONTAL | GestureOffers::HOLD_DRAG),
+        LibraryItem::Brush(_) => Some(layer_ui_kit::drag_roles::hold_reorder_row(ev.source, true, true)),
+        LibraryItem::Set(set) => Some(layer_ui_kit::drag_roles::hold_reorder_row(ev.source, !set_fixed(set), !view.narrow)),
         _ => None,
     }
 }
