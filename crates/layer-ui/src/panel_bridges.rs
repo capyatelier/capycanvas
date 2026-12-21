@@ -174,45 +174,6 @@ pub struct PanelBridge {
     pub receivers: Vec<PanelBridgeReceiver>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PanelColumnMeasure {
-    pub column: u32,
-    pub bounds: Bounds,
-    pub content: Bounds,
-    pub icons: Vec<(Panel, Bounds)>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PanelBridgeMeasure {
-    pub groups: Vec<(u32, Bounds)>,
-    pub columns: Vec<PanelColumnMeasure>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct PanelColumnGeometry {
-    pub column: u32,
-    pub bounds: Bounds,
-    pub radii: [f32; 4],
-    pub icons: Vec<(Panel, [f32; 4])>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct PanelBridgePath {
-    pub group: u32,
-    pub column: u32,
-    pub commands: Vec<[f32;7]>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct PanelBridgeFrame {
-    pub paths: Vec<PanelBridgePath>,
-    pub groups: Vec<PanelBridgeReceiver>,
-    pub columns: Vec<PanelColumnGeometry>,
-    pub bridges: Vec<(u32, Panel, PanelBridge)>,
-}
-
 impl PanelBridge {
     pub fn width(&self) -> f32 {
         if self.direction == Edge::Right { self.plane - self.anchor.x - self.anchor.width }
@@ -225,54 +186,6 @@ fn bridge_plane(direction: Edge,bounds: Bounds) -> Option<f32> {
 }
 
 impl ResolvedLayout {
-    pub fn measured_panel_bridges(&self, measure: PanelBridgeMeasure) -> Result<PanelBridgeFrame, String> {
-        let valid = |b: Bounds| [b.x,b.y,b.width,b.height].into_iter().all(f32::is_finite) && b.width>=0. && b.height>=0.;
-        let mut groups = std::collections::HashSet::new();
-        let mut columns = std::collections::HashSet::new();
-        if measure.groups.iter().any(|(id,b)| !groups.insert(*id) || !valid(*b))
-            || measure.columns.iter().any(|c| !columns.insert(c.column) || !valid(c.bounds) || !valid(c.content)
-                || {let mut icons=std::collections::HashSet::new();c.icons.iter().any(|(panel,b)| !icons.insert(*panel) || !valid(*b))}) {
-            return Err("Invalid panel measurements".into());
-        }
-        let mut layout=Self {
-            phone: self.phone.clone(),
-            settings_bar_position: self.settings_bar_position,
-            measurement_requests:Vec::new(),
-            groups:self.groups.iter().filter(|g|groups.contains(&g.id)).cloned().collect(),
-            collapsed:self.collapsed.iter().filter(|c|columns.contains(&c.id)).cloned().collect(),
-            vector_surfaces:Vec::new(),dividers:Vec::new(),compact_edges:self.compact_edges.clone(),viewport:self.viewport,
-            tab_bar_height:self.tab_bar_height,work_area:self.work_area,status:self.status,
-        };
-        layout.groups.retain_mut(|group| {
-            let Some((_,bounds))=measure.groups.iter().find(|(id,_)|*id==group.id) else {return false;};
-            group.bounds = *bounds;bounds.width>0. && bounds.height>0.
-        });
-        layout.collapsed.retain_mut(|column| {
-            let Some(allocated)=measure.columns.iter().find(|c|c.column==column.id) else {return false;};
-            column.bounds=allocated.bounds;column.content=allocated.content;
-            for icon in column.groups.iter_mut().flat_map(|group|&mut group.icons) {
-                icon.bounds=allocated.icons.iter().find(|(panel,_)|*panel==icon.panel).map_or(Bounds::default(),|(_,bounds)|*bounds);
-            }
-            if let Some(open)=&mut column.open {
-                let receivers=layout.groups.iter().filter(|g|column.groups.iter().any(|c|c.group==g.id)).map(|g|g.bounds);
-                let Some(bounds)=receivers.reduce(|a,b| {
-                    let x=a.x.min(b.x);let y=a.y.min(b.y);
-                    Bounds{x,y,width:(a.x+a.width).max(b.x+b.width)-x,height:(a.y+a.height).max(b.y+b.height)-y}
-                }) else {column.open=None;return true;};
-                open.bounds=bounds;
-            }
-            true
-        });
-        let layout=layout.with_panel_bridges();
-        Ok(PanelBridgeFrame {
-            paths:panel_vector_keys(&layout).into_iter().map(|(group,column,key)|PanelBridgePath {group,column,commands:key.commands()}).collect(),
-            bridges:layout.panel_bridges(),
-            groups:layout.groups.iter().map(|g|PanelBridgeReceiver{group:g.id,bounds:g.bounds,radii:g.corner_radii}).collect(),
-            columns:layout.collapsed.iter().map(|c|PanelColumnGeometry{column:c.id,bounds:c.bounds,radii:c.corner_radii,
-                icons:c.groups.iter().flat_map(|g|&g.icons).map(|i|(i.panel,i.corner_radii)).collect()}).collect(),
-        })
-    }
-
     fn panel_bridge_receivers(&self,column: &CollapsedColumnPlacement,plane: f32,direction: Edge) -> Vec<PanelBridgeReceiver> {
         let mut receivers=self.groups.iter().filter(|target| {
             let x=if direction==Edge::Right {target.bounds.x} else {target.bounds.x+target.bounds.width};

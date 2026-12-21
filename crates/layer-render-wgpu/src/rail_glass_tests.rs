@@ -63,7 +63,6 @@ fn rail_glass_cpu_wgsl_validates_in_naga_for_all_output_formats() {
             include_str!("mapped_sample.wgsl"),
             include_str!("paper_shade.wgsl"),
             include_str!("present.wgsl"),
-            include_str!("panel_surface.wgsl"),
         ]
         .join("\n")
         .replace("resample.", "camera.mapped."),

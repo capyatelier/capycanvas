@@ -195,12 +195,10 @@ the grouping; that remains a real move with one undo step.
 
 | Entry point | Responsibility |
 | --- | --- |
-| [UI bridge projection](../../crates/layer-ui/src/panel_bridges.rs) | `ResolvedLayout::measured_panel_bridges` validates `PanelBridgeMeasure` and resolves native allocations into receiver IDs, radii, anchors and contour paths. The ctk app reads `ResolvedLayout::panel_bridges` and `vector_surfaces` directly through `PanelBridgeLayout::resolve` in [`layer-ui-kit`](../../crates/layer-ui-kit/src/components/surface.rs). |
-| [Outer profiles](../../crates/layer-render/src/panel_profile.rs) and [panel geometry](../../crates/layer-render/src/panel_geometry.rs) | Shared profile generation, attachment fields and vector projection. GPU and vector rendering use the same build-time profile table. |
-| [GPU surfaces](../../crates/layer-render-wgpu/src/panel_surface.rs) and [shader](../../crates/layer-render-wgpu/src/panel_surface.wgsl) | Shared fill, coverage and shadow preparation. Preserve background pipeline preparation and matching geometry revisions; dragging must not compile shaders or wait for GPU completion on the UI or input thread. |
+| [UI bridge projection](../../crates/layer-ui/src/panel_bridges.rs) | The ctk app reads `ResolvedLayout::panel_bridges` and `vector_surfaces` directly through `PanelBridgeLayout::resolve` in [`layer-ui-kit`](../../crates/layer-ui-kit/src/components/surface.rs). |
+| [Outer profiles](../../crates/layer-render/src/panel_profile.rs) and [panel geometry](../../crates/layer-render/src/panel_geometry.rs) | Shared profile generation, attachment fields and vector projection using the build-time profile table. |
 
-Shared regressions live in [column-stack tests](../../crates/layer-ui/src/column_stack_tests.rs)
-and [GPU surface tests](../../crates/layer-render-wgpu/src/panel_surface_tests.rs).
+Shared regressions live in [column-stack tests](../../crates/layer-ui/src/column_stack_tests.rs).
 
 ## Checks
 

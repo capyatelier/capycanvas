@@ -284,7 +284,6 @@ struct ChromePresentation {
     revision: u64,
     surround: [f32; 4],
     backdrops: Vec<layer_render_wgpu::BackdropRegion>,
-    panels: Vec<layer_render_wgpu::PanelSurface>,
     style: layer_render_wgpu::BackdropBlurStyle,
     backdrop_hold: bool,
     overviews: Vec<layer_render_wgpu::OverviewPlacement>,
@@ -1428,7 +1427,6 @@ pub struct RenderWorker {
     pub cursor: Vec<CursorSegment>,
     pub overviews: Vec<layer_render_wgpu::OverviewPlacement>,
     pub backdrops: Vec<layer_render_wgpu::BackdropRegion>,
-    pub panel_surfaces: Vec<layer_render_wgpu::PanelSurface>,
     pub backdrop_style: layer_render_wgpu::BackdropBlurStyle,
     pub backdrop_hold: bool,
     pub chrome: u64,
@@ -1464,7 +1462,7 @@ impl RenderWorker {
     }
     fn chrome_presentation(&self) -> ChromePresentation {
         ChromePresentation {revision:self.chrome,surround:self.surround,
-            backdrops:self.backdrops.clone(),panels:self.panel_surfaces.clone(),
+            backdrops:self.backdrops.clone(),
             style:self.backdrop_style,backdrop_hold:self.backdrop_hold,overviews:self.overviews.clone()}
     }
     pub fn launch_request_due(&self, frame: Option<u64>) -> bool {
@@ -1800,7 +1798,6 @@ impl RenderWorker {
             cursor: Vec::new(),
             overviews: Vec::new(),
             backdrops: Vec::new(),
-            panel_surfaces: Vec::new(),
             backdrop_style: Default::default(),
             backdrop_hold: false,
             chrome: 0,
@@ -4137,7 +4134,6 @@ impl Worker {
             self.surround = chrome.surround;
             self.presenter.set_backdrop(&self.renderer, &chrome.backdrops, chrome.style, chrome.backdrop_hold);
         }
-        self.presenter.set_panel_surfaces(&self.renderer, &chrome.panels);
         self.overviews.clone_from(&chrome.overviews);
         self.presenter.set_overviews(&self.renderer, &self.overviews);
         self.sync_navigator_visibility();
@@ -5131,7 +5127,6 @@ mod live_edit_presentation_tests {
                 revision: 0,
                 surround: [0.; 4],
                 backdrops: Vec::new(),
-                panels: Vec::new(),
                 style: Default::default(),
                 backdrop_hold: false,
                 overviews: Vec::new(),

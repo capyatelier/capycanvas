@@ -1349,15 +1349,6 @@ impl BackdropBlur {
         self.frames
     }
 
-    #[cfg(test)]
-    pub(crate) fn rail_cache_texture(&self) -> Option<wgpu::Texture> {
-        self.rail_cache.as_ref().map(|(tex, _)| tex.clone())
-    }
-
-    pub fn cached(&self) -> Option<(&wgpu::Texture, Affine)> {
-        self.cache.as_ref().map(|(texture,_)| (texture,self.planner.reprojection))
-    }
-
     fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
         crate::bindings::group(device, "backdrop blur", &self.layout, [
             wgpu::BindingResource::TextureView(view),

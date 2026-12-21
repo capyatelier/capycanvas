@@ -104,7 +104,7 @@ host guide describes.
 | Display caches, previews and contacts | Renderer `scene::scale::tests::display_oracle`: seeded host packet streams whose presented frames must match a level-0 reference render, or sit in a pending cell repaired within eight frames after any injected fault clears that never shows an older accepted state than it already showed, and whose renderer never waits with nothing outstanding while it differs; a case's `Fault` holds a compile, evicts sources, refuses cells, drops an encoder or moves the view at a seeded frame. Add a brush as one `Brush` constant and one case. |
 | Presentation and submission | The vendored wgpu-core surface tests with `RUSTFLAGS='--cfg wgpu_validate_locks'`, with and without the `trace` feature ([vendored crates](../../vendor/README.md)); renderer `submission::tests`. Measure navigation and brush rows separately. |
 | Pen tilt | Engine `projected_tilt` and `dry_pose_keys_use_physical_inclination_independent_of_azimuth`. |
-| Panels, bridges and squircles | Shared `panel_bridges::tests` and `divider_geometry_`; renderer `panel_surface::tests` and `panel_geometry::tests`. |
+| Panels, bridges and squircles | Shared `panel_bridges::tests` and `divider_geometry_`; renderer `panel_geometry::tests`. |
 
 Tab sizing: `cargo test --locked -p layer-ui tab_measurement_tests`.
 

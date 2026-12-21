@@ -12,6 +12,9 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 impl BackdropBlur {
     pub(crate) fn new(device: &crate::PipelineDevice, format: wgpu::TextureFormat) -> Self { Self::from_recipes(device, format, &Recipes::new(device, format, crate::SdrSurfaceColor::Srgb)) }
     fn interiors(&self) -> &[(PixelRect, InteriorFill)] { &self.interiors }
+    pub(crate) fn cache_texture(&self) -> Option<wgpu::Texture> {
+        self.rail_cache.as_ref().map(|(tex, _)| tex.clone()).or_else(|| self.cache.as_ref().map(|(tex, _)| tex.clone()))
+    }
 }
 
 fn texture(r: &WgpuRasterizer, size: [u32; 2]) -> wgpu::Texture {
@@ -258,7 +261,7 @@ fn zero_strength_regions_keep_blur_demand_without_composite_draws() {
     blur.encode(&r,&mut encoder,&mut uploads,[256,128],0,layer_core::Affine::IDENTITY,[0,0],false,None,|_, _, _|{},None,&mut repaint).unwrap();
     uploads.finish_raw(&encoder);
     r.queue().submit([encoder.finish()]);
-    assert!(blur.cached().is_some() && blur.frames()[0]==1,"panel consumers retain a prepared backdrop");
+    assert!(blur.cache.is_some() && blur.frames()[0]==1,"panel consumers retain a prepared backdrop");
     assert!(blur.edge_areas.is_empty(),"zero-alpha composites must not shade a bounding rectangle");
     assert!(blur.interiors().is_empty(),"blur demand is not an opaque occluder");
     assert!(!repaint.is_empty());

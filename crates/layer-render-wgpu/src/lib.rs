@@ -165,8 +165,6 @@ mod present_transition;
 pub use present_transition::HeldCanvas;
 mod backdrop_blur;
 pub use backdrop_blur::{BackdropBlurStyle, BackdropRegion};
-mod panel_surface;
-pub use panel_surface::{PanelSurface, PanelSurfaceGroup};
 mod present_picker;
 mod artwork;
 mod display_precision;

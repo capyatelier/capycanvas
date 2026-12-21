@@ -41,7 +41,7 @@ pub(super) fn viewport_shader(device: &crate::PipelineDevice, format: wgpu::Text
                 crate::view_color::hdr_shader(device.working_space(), color.primaries()),
                 concat!(include_str!("float_number.wgsl"), "\n", include_str!("guide_luminance.wgsl"), "\n", include_str!("hdr_view.wgsl")),
                 concat!(include_str!("tetrahedron.wgsl"), "\n", include_str!("proof_view.wgsl")),
-                [device.float_sampling_wgsl(), include_str!("area_sample.wgsl"), include_str!("mapped_sample.wgsl"), include_str!("paper_shade.wgsl"), include_str!("present.wgsl"), include_str!("panel_surface.wgsl")].join("\n").replace("resample.", "camera.mapped."),
+                [device.float_sampling_wgsl(), include_str!("area_sample.wgsl"), include_str!("mapped_sample.wgsl"), include_str!("paper_shade.wgsl"), include_str!("present.wgsl")].join("\n").replace("resample.", "camera.mapped."),
                 crate::view_color::checker_shader(),
                 include_str!("present_screen.wgsl")
             )
@@ -324,7 +324,6 @@ pub(super) struct Recipes {
     picker: std::sync::OnceLock<crate::Deferred<wgpu::RenderPipeline>>,
     screen: std::sync::OnceLock<crate::present_screen::Recipes>,
     backdrop: std::sync::OnceLock<crate::backdrop_blur::Recipes>,
-    panels: std::sync::OnceLock<crate::panel_surface::Recipes>,
     paper: std::sync::OnceLock<crate::Deferred<wgpu::RenderPipeline>>,
     plain: [std::sync::OnceLock<crate::Deferred<wgpu::RenderPipeline>>; 2],
     overviews: [std::sync::OnceLock<crate::Deferred<wgpu::RenderPipeline>>; 2],
@@ -451,8 +450,6 @@ pub struct ViewportPresenter {
     elevated_backdrops: Vec<ElevatedBackdropSlot>,
     elevated_source: ElevatedSource,
     still: Option<BackdropStill>,
-    panels: Option<crate::panel_surface::PanelSurfaces>,
-    panel_surfaces_changed: bool,
     source_camera: Option<[f32; CAMERA_FLOATS]>,
     sharp_camera: Option<[f32; CAMERA_FLOATS]>,
     sharp_camera_valid: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -890,7 +887,7 @@ impl Recipes {
             }),
             format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
         Self { transition: crate::present_transition::TransitionRecipes::new(device,format), pipeline, surround: surround_pipeline, cursor: cursor_pipeline, layout, shader, pipeline_layout, cursor_icons,
-            paper: Default::default(), plain: Default::default(), overviews: Default::default(), backdrop: Default::default(), panels: Default::default(), picker: Default::default(), screen: Default::default() }
+            paper: Default::default(), plain: Default::default(), overviews: Default::default(), backdrop: Default::default(), picker: Default::default(), screen: Default::default() }
     }
 }
 
@@ -1154,9 +1151,6 @@ impl ViewportPresenter {
         self.prepare_paper_lighting(renderer);
         renderer.compilation.prepare_all([&self.pipeline].into_iter().chain(self.recipes.paper.get()).chain([&self.surround_pipeline, &self.cursor_pipeline, &self.recipes.transition.pipeline]).chain(self.overview_pipeline.iter()).chain(self.recipes.overviews[1].get()).chain([&self.picker.pipeline]).chain(self.backdrop.iter().flat_map(|b|b.pipelines().chain(b.quarter_pipelines()))).chain(self.elevated_backdrops.iter().flat_map(|e|e.blur.pipelines().chain(e.blur.quarter_pipelines()))))
             .await.map_err(GpuRasterError::Effect)?;
-        if let Some(panels) = &self.panels {
-            renderer.compilation.prepare_all([&panels.pipeline,&panels.mask_pipeline]).await.map_err(GpuRasterError::Effect)?;
-        }
         renderer.compilation.prepare_all(renderer.scene_pipelines.scale_pipelines(wgpu::TextureFormat::Rgba32Float))
             .await.map_err(GpuRasterError::Effect)?;
         self.pipelines_ready(renderer);
@@ -1288,8 +1282,7 @@ impl ViewportPresenter {
         let ready = renderer.compilation.require(pipeline.into_iter().chain([&self.surround_pipeline,&self.cursor_pipeline,&self.recipes.transition.pipeline])
             .chain(self.overview_pipeline.iter().filter(|_| self.standalone_overview))
             .chain(self.backdrop.iter().flat_map(|backdrop|backdrop.pipelines()))
-            .chain(elevated.into_iter().flat_map(|e|e.blur.pipelines().chain(e.blur.quarter_pipelines())))
-            .chain(self.panels.iter().flat_map(|panels|[&panels.pipeline,&panels.mask_pipeline])),crate::startup::DOCUMENT);
+            .chain(elevated.into_iter().flat_map(|e|e.blur.pipelines().chain(e.blur.quarter_pipelines()))),crate::startup::DOCUMENT);
         for pipeline in self.overview_pipeline.iter().filter(|_| !overview)
             .chain(self.recipes.overviews[1].get().filter(|_| !self.standalone_overview)) {
             renderer.compilation.warm(pipeline, crate::startup::OTHER, renderer.compilation.generation());
@@ -1476,8 +1469,6 @@ impl ViewportPresenter {
             elevated_backdrops: Vec::new(),
             elevated_source: ElevatedSource::None,
             still: None,
-            panels: None,
-            panel_surfaces_changed: false,
             source_camera: None,
             sharp_camera: None,
             sharp_camera_valid: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1683,27 +1674,17 @@ impl ViewportPresenter {
                 .collect();
             self.set_elevated_backdrop(renderer, &layers, style, false);
         }
-        if let Some(panels) = &other.panels { self.set_panel_surfaces(renderer,panels.surfaces()); }
-    }
-
-    pub fn set_panel_surfaces(&mut self, renderer: &WgpuRasterizer, surfaces: &[crate::PanelSurface]) {
-        if surfaces.is_empty() && self.panels.is_none() { return; }
-        let panels=self.panels.get_or_insert_with(||crate::panel_surface::PanelSurfaces::from_recipes(&renderer.device,&self.uniform,self.recipes.panels.get_or_init(|| crate::panel_surface::Recipes::new(&renderer.device,&self.shader,self.format))));
-        self.panel_surfaces_changed |= panels.set(surfaces);
-        self.pipelines_ready(renderer);
     }
 
     pub fn prepare_chrome(&mut self, renderer: &WgpuRasterizer) -> bool {
         self.prepare_overviews(renderer);
         self.backdrop_blur(renderer);
-        self.panels.get_or_insert_with(||crate::panel_surface::PanelSurfaces::from_recipes(&renderer.device,&self.uniform,self.recipes.panels.get_or_init(|| crate::panel_surface::Recipes::new(&renderer.device,&self.shader,self.format))));
         if !self.pipelines_ready(renderer) {return false;}
         self.chrome_ready()
     }
 
     pub fn chrome_ready(&self) -> bool {
-        self.panels.as_ref().is_some_and(|panels|panels.ready())
-            && self.backdrop.as_ref().is_some_and(|backdrop|backdrop.pipelines().into_iter().all(crate::Deferred::ready))
+        self.backdrop.as_ref().is_some_and(|backdrop|backdrop.pipelines().into_iter().all(crate::Deferred::ready))
     }
 
     pub fn backdrop_frames(&self) -> [u64; 2] {
@@ -1720,7 +1701,7 @@ impl ViewportPresenter {
 
     #[cfg(test)]
     pub(crate) fn backdrop_cache_texture(&self) -> Option<wgpu::Texture> {
-        self.backdrop.as_ref().and_then(|b| b.rail_cache_texture().or_else(|| b.cached().map(|(tex, _)| tex.clone())))
+        self.backdrop.as_ref().and_then(|b| b.cache_texture())
     }
 
     pub fn elevated_backdrop_frames(&self) -> [u64; 2] {
@@ -1903,8 +1884,6 @@ impl ViewportPresenter {
             || previous.proof != self.proof_options
             || previous.screen != self.screen_options
             || self.overlays_changed
-            || self.panel_surfaces_changed
-            || self.panels.as_ref().is_some_and(|p|p.needs_refresh())
             || (renderer.presentation.showing && self.shade.changed(renderer))
             || self.picker.changed()
             || self.fill_reveal!=renderer.fill_reveal
@@ -3127,7 +3106,7 @@ impl ViewportPresenter {
                 || previous.screen != self.screen_options
                 || (previous.selection_revision != renderer.selection_paint_revision
                     && previous.selection_revision.wrapping_add(1) != renderer.selection_paint_revision);
-            let full = content || (self.fill_reveal!=renderer.fill_reveal && reveal_damage.is_none()) || bindings_changed || camera_changed || self.panel_surfaces_changed || self.panels.as_ref().is_some_and(|p|p.needs_refresh()) || (selection_changed && outline.is_none()) || self.presented_variant != Some((stand_in, lit));
+            let full = content || (self.fill_reveal!=renderer.fill_reveal && reveal_damage.is_none()) || bindings_changed || camera_changed || (selection_changed && outline.is_none()) || self.presented_variant != Some((stand_in, lit));
             let cursor =
                 crate::present_damage::cursor_bounds(&self.cursor_vertices, view, self.quarter_turns);
             let repaint = if full {
@@ -3278,9 +3257,6 @@ impl ViewportPresenter {
                 }
             }
         }
-        if !overview_only && let Some(panels)=self.panels.as_mut() {
-            panels.prepare(&renderer.device,&mut self.uploads,encoder,self.backdrop.as_ref().and_then(|b|b.cached()),[view.width_px,view.height_px],self.quarter_turns)?;
-        }
         let (regions, full) = if retained_regions {
             (regions, full)
         } else {
@@ -3394,7 +3370,7 @@ impl ViewportPresenter {
                 }
                 if let Some(backdrop) = &self.backdrop {
                     let coverage = self.overlay.as_ref()
-                        .filter(|_| self.panels.as_ref().is_none_or(|panels| panels.surfaces().is_empty()) && backdrop.chrome_ready())
+                        .filter(|_| backdrop.chrome_ready())
                         .map_or(&[][..], |overlay| overlay.coverage.as_slice());
                     let cutouts: Vec<_> = self.overviews.iter().map(|o| {
                         let pad = o[16] * 3. + 2.;
@@ -3404,10 +3380,6 @@ impl ViewportPresenter {
                     fused_interiors = fused;
                     backdrop.draw_ordered(&mut pass, *repaint, ordinary);
                     pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[0]);
-                }
-                if let Some(panels)=&self.panels {
-                    panels.draw(&mut pass);
-                    pass.set_bind_group(0,self.bind_group.as_ref().unwrap(),&[0]);
                 }
             }
             if renderer.presentation.navigator && !self.overviews.is_empty() && self.overview_pipeline.as_ref().is_some_and(crate::Deferred::ready) {
@@ -3475,7 +3447,6 @@ impl ViewportPresenter {
             self.history.proof=self.proof_options;
             self.history.screen=self.screen_options;
         }
-        if !overview_only { self.panel_surfaces_changed = false; }
         Ok(())
     }
 }
@@ -3938,10 +3909,6 @@ mod tests {
             let placement=OverviewPlacement {bounds:[16.,16.,32.,32.],clip:None,
                 work_area:[[0.,0.],[64.,0.],[64.,64.],[0.,64.]],outline_linear:[1.;3],scale:1.,opacity:1.};
             presenter.set_overviews(&r,&[placement]);
-            if !standalone {
-                presenter.set_panel_surfaces(&r,&[crate::PanelSurface {sidebar:[0.;4],sidebar_radii:[0.;4],plane:0.,bridge_width:0.,direction:1.,scale:1.,color:[0.;4],opacity:1.,anchors:vec![],
-                    groups:vec![crate::PanelSurfaceGroup {bounds:[8.,8.,48.,48.],radii:[0.;4],tab_bar:[0.;4],active_tab:[0.;4],tab_clip:[0.;4],color:[0.,1.,0.,1.],strip_color:[0.,1.,0.,1.],opacity:1.}]}]);
-            }
             pollster::block_on(presenter.prepare(&r)).unwrap();
             let (texture,target)=crate::create_target(r.device(),extent,format,"Navigator transition");
             let present=|presenter:&mut ViewportPresenter,r:&WgpuRasterizer| {
@@ -3977,7 +3944,7 @@ mod tests {
             }
             presenter.set_overviews(&r,&[OverviewPlacement {clip:Some([32.,16.,16.,32.]),..placement}]);
             let clipped=present(&mut presenter,&r);
-            assert_eq!(pixel(&clipped,24),if standalone {[0;4]}else{[0,255,0,255]});
+            assert_eq!(pixel(&clipped,24),if standalone {[0;4]}else{[0,0,255,255]});
             r.set_canvas_transition(Default::default());
             assert_eq!(pixel(&present(&mut presenter,&r),40),[0,0,255,255]);
             assert!(presenter.held.is_none());
