@@ -864,7 +864,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 117] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 132] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -935,6 +935,8 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 117] = [
     (layer_core::tip_masks::OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_02_TIP_ASSET, MessageId::BRUSH_PRESET_BRISTLE_DAB),
     (layer_core::tip_masks::OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_03_TIP_ASSET, MessageId::BRUSH_PRESET_BRISTLE_DAB),
     (layer_core::tip_masks::OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_04_TIP_ASSET, MessageId::BRUSH_PRESET_BRISTLE_DAB),
+    (layer_core::tip_masks::OIL_FINE_ROUND_NATURAL_01_TIP_ASSET, MessageId::BRUSH_PRESET_OIL_FINE_ROUND),
+    (layer_core::tip_masks::OIL_FINE_ROUND_NATURAL_02_TIP_ASSET, MessageId::BRUSH_PRESET_OIL_FINE_ROUND),
     (layer_core::tip_masks::OIL_GLAZE_NATURAL_01_TIP_ASSET, MessageId::BRUSH_PRESET_OIL_GLAZE),
     (layer_core::tip_masks::OIL_GLAZE_NATURAL_02_TIP_ASSET, MessageId::BRUSH_PRESET_OIL_GLAZE),
     (layer_core::tip_masks::SPRAY_CLOUD_01_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY_CAN),
@@ -982,6 +984,19 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 117] = [
     (layer_core::tip_masks::AIRBRUSH_MISTY_GRAIN_04_TIP_ASSET, MessageId::BRUSH_PRESET_MISTY_GRAIN),
     (layer_core::tip_masks::CLOTH_PAD_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_TEXTURED_SMEAR),
     (layer_core::tip_masks::SMEAR_COMB_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_STREAKY_SMEAR),
+    (layer_core::tip_masks::MIX_SPLIT_NATURAL_01_TIP_ASSET, MessageId::BRUSH_PRESET_SPLIT_PICKUP),
+    (layer_core::tip_masks::C5_NATURAL_GRAIN_01_TIP_ASSET, MessageId::BRUSH_PRESET_CHARCOAL_DUST),
+    (layer_core::tip_masks::C5_NATURAL_GRAIN_02_TIP_ASSET, MessageId::BRUSH_PRESET_CHARCOAL_DUST),
+    (layer_core::tip_masks::C5_NATURAL_GRAIN_03_TIP_ASSET, MessageId::BRUSH_PRESET_CHARCOAL_DUST),
+    (layer_core::tip_masks::C5_NATURAL_GRAIN_04_TIP_ASSET, MessageId::BRUSH_PRESET_CHARCOAL_DUST),
+    (layer_core::tip_masks::C5_NATURAL_GRAIN_05_TIP_ASSET, MessageId::BRUSH_PRESET_CHARCOAL_DUST),
+    (layer_core::tip_masks::PA5_NATURAL_GRAIN_01_TIP_ASSET, MessageId::BRUSH_PRESET_PASTEL_STIPPLE),
+    (layer_core::tip_masks::PA5_NATURAL_GRAIN_02_TIP_ASSET, MessageId::BRUSH_PRESET_PASTEL_STIPPLE),
+    (layer_core::tip_masks::PA5_NATURAL_GRAIN_03_TIP_ASSET, MessageId::BRUSH_PRESET_PASTEL_STIPPLE),
+    (layer_core::tip_masks::PA5_NATURAL_GRAIN_04_TIP_ASSET, MessageId::BRUSH_PRESET_PASTEL_STIPPLE),
+    (layer_core::tip_masks::PA5_NATURAL_GRAIN_05_TIP_ASSET, MessageId::BRUSH_PRESET_PASTEL_STIPPLE),
+    (layer_core::tip_masks::PA5_NATURAL_GRAIN_06_TIP_ASSET, MessageId::BRUSH_PRESET_PASTEL_STIPPLE),
+    (layer_core::tip_masks::PA5_NATURAL_GRAIN_07_TIP_ASSET, MessageId::BRUSH_PRESET_PASTEL_STIPPLE),
 ];
 
 fn builtin_tip_label(index: usize, localizer: &Localizer) -> Arc<str> {

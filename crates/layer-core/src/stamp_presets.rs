@@ -5,7 +5,7 @@ use crate::*;
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
-fn pressure(target: BrushTarget, light: f32, heavy: f32, power: f32) -> BrushMapping {
+pub(crate) fn pressure(target: BrushTarget, light: f32, heavy: f32, power: f32) -> BrushMapping {
     BrushMapping {
         target,
         output_bias: light,
@@ -15,19 +15,19 @@ fn pressure(target: BrushTarget, light: f32, heavy: f32, power: f32) -> BrushMap
     }
 }
 
-fn flow(light: f32, heavy: f32, power: f32) -> BrushMapping {
+pub(crate) fn flow(light: f32, heavy: f32, power: f32) -> BrushMapping {
     pressure(BrushTarget::Flow, light, heavy, power)
 }
 
-fn size(light: f32, heavy: f32) -> BrushMapping {
+pub(crate) fn size(light: f32, heavy: f32) -> BrushMapping {
     pressure(BrushTarget::Diameter, light, heavy, 1.)
 }
 
-fn speed(target: BrushTarget, slow: f32, fast: f32, range: [f32; 2]) -> BrushMapping {
+pub(crate) fn speed(target: BrushTarget, slow: f32, fast: f32, range: [f32; 2]) -> BrushMapping {
     BrushMapping { sensor: BrushSensor::Speed, input_min: range[0], input_max: range[1], ..pressure(target, slow, fast, 1.) }
 }
 
-fn tilt(target: BrushTarget, upright: f32, lean: f32) -> BrushMapping {
+pub(crate) fn tilt(target: BrushTarget, upright: f32, lean: f32) -> BrushMapping {
     BrushMapping { sensor: BrushSensor::TiltMagnitude, ..pressure(target, upright, lean, 1.) }
 }
 
@@ -471,6 +471,32 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             wet_mix: oil_load(0.65, 0.003, 0.94, 0.025),
             ..Default::default()
         }),
+        P::OilFineRound => in_own_frame(|| BrushSnapshot {
+            tip: images(&[OIL_FINE_ROUND_NATURAL_01_TIP_ASSET, OIL_FINE_ROUND_NATURAL_02_TIP_ASSET]),
+            second_tip: Some(BrushSecondTip::default()),
+            diameter: 22.,
+            aspect: 0.82,
+            angle_radians: FRAC_PI_2,
+            flow: 1.,
+            spacing: 0.055,
+            shape: tufts(0.005, 0.012),
+            path: BrushPath { spacing_offset_px: 0.56, ..Default::default() },
+            grain: surface("rough", GrainBlendMode::Multiply, 0., 0.53, 0.18, 0.37),
+            rendering: BrushRendering { accumulation: BrushAccumulation::Max, alpha_threshold: 0.18, ..Default::default() },
+            taper: BrushTaper { fixed_widths: [0., 1.2], pointiness: 0.72, ..Default::default() },
+            mappings: Arc::from([
+                pressure(BrushTarget::Diameter, 0.1, 1., 0.87),
+                flow(0.86, 1., 1.),
+                BrushMapping {
+                    sensor: BrushSensor::StrokeDistance,
+                    input_min: 130.,
+                    input_max: 550.,
+                    ..pressure(BrushTarget::Diameter, 1., 0.57, 1.3)
+                },
+            ]),
+            wet_mix: oil_load(0.7, 0.005, 0.92, 0.),
+            ..Default::default()
+        }),
         P::OilGlaze => in_own_frame(|| BrushSnapshot {
             tip: images(&[OIL_GLAZE_NATURAL_01_TIP_ASSET, OIL_GLAZE_NATURAL_02_TIP_ASSET]),
             second_tip: Some(BrushSecondTip::default()),
@@ -586,6 +612,64 @@ pub(crate) fn stamp_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             path: BrushPath { continuous_rate_hz: 18., ..Default::default() },
             mappings: Arc::from([pressure(BrushTarget::Diameter, 0.4, 1.04, 1.05), flow(0.24, 1., 1.22)]),
             ..Default::default()
+        }),
+        P::PaintMarkerChisel => in_own_frame(|| BrushSnapshot {
+            tip: image(CHISEL_FELT_TIP_ASSET),
+            diameter: 56.,
+            aspect: 3.,
+            angle_radians: 1.57,
+            hardness: 0.99,
+            flow: 1.,
+            spacing: 0.025,
+            shape: BrushShape { follow_tilt: 1., ..Default::default() },
+            mappings: Arc::from([pressure(BrushTarget::Diameter, 0.62, 1., 0.7), flow(0.85, 1., 1.), tilt(BrushTarget::Aspect, 1., 0.78)]),
+            ..Default::default()
+        }),
+        P::CharcoalDust => in_own_frame(|| BrushSnapshot {
+            tip: images(&[
+                C5_NATURAL_GRAIN_01_TIP_ASSET, C5_NATURAL_GRAIN_02_TIP_ASSET, C5_NATURAL_GRAIN_03_TIP_ASSET,
+                C5_NATURAL_GRAIN_04_TIP_ASSET, C5_NATURAL_GRAIN_05_TIP_ASSET,
+            ]),
+            diameter: 8.5,
+            hardness: 0.95,
+            flow: 0.97,
+            spacing: 2.,
+            grain: surface("ingres", GrainBlendMode::Multiply, 0.18, 0., 0., 1.),
+            shape: BrushShape { count: 6, count_jitter: 0.45, rotation_jitter: 1., size_jitter: 0.6, ..Default::default() },
+            path: BrushPath {
+                continuous_rate_hz: 12.,
+                jitter_across: 4.5,
+                jitter_along: 3.51,
+                particle_bias: 0.35,
+                scatter_radial: true,
+                spacing_jitter: 0.6,
+                ..Default::default()
+            },
+            mappings: Arc::from([
+                pressure(BrushTarget::Diameter, 0.5, 1., 0.7),
+                pressure(BrushTarget::Count, 0.27, 1., 1.05),
+                flow(0.45, 1., 1.),
+                tilt(BrushTarget::Aspect, 1., 1.45),
+                speed(BrushTarget::Flow, 1., 0.58, [110., 600.]),
+            ]),
+            ..Default::default()
+        }),
+        P::PastelStipple => in_own_frame(|| {
+            let dust = stamp_brush(P::CharcoalDust);
+            BrushSnapshot {
+                tip: images(&[
+                    PA5_NATURAL_GRAIN_01_TIP_ASSET, PA5_NATURAL_GRAIN_02_TIP_ASSET, PA5_NATURAL_GRAIN_03_TIP_ASSET,
+                    PA5_NATURAL_GRAIN_04_TIP_ASSET, PA5_NATURAL_GRAIN_05_TIP_ASSET, PA5_NATURAL_GRAIN_06_TIP_ASSET,
+                    PA5_NATURAL_GRAIN_07_TIP_ASSET,
+                ]),
+                diameter: 13.,
+                flow: 0.98,
+                spacing: 1.8,
+                grain: surface("pastel_paper", GrainBlendMode::Multiply, 0.1, 0., 0., 1.),
+                shape: BrushShape { count: 5, ..dust.shape },
+                path: BrushPath { continuous_rate_hz: 9., jitter_across: 2.2, jitter_along: 1.72, ..dust.path },
+                ..dust
+            }
         }),
         _ => unreachable!("not an image-tip brush"),
     }

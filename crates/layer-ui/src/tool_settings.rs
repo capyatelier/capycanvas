@@ -2270,7 +2270,7 @@ mod tests {
                 assert_eq!(value(&brush, TAPER).is_some(), shown, "{}", choice.label);
             }
         }
-        assert_eq!(tapering, 39);
+        assert_eq!(tapering, 44);
     }
 
     #[test]
@@ -2323,9 +2323,10 @@ mod tests {
     fn blender_profiles_reference_unique_bound_settings() {
         for choice in crate::brush_catalog() {
             let profile = crate::tools::control_profile(choice.id);
-            assert_eq!(profile.is_some(), crate::tools::tool(choice.id) == crate::Tool::Blend, "{}", choice.label);
+            let brush = default_brush(crate::preset(choice.id).unwrap());
+            let blends = crate::tools::tool(choice.id) == crate::Tool::Blend || crate::BrushType::of(&brush) == Some(crate::BrushType::Blender);
+            assert_eq!(profile.is_some(), blends, "{}", choice.label);
             if let Some(profile) = profile {
-                let brush = default_brush(crate::preset(choice.id).unwrap());
                 let mut ids = std::collections::HashSet::new();
                 for control in profile.0 {
                     assert!(ids.insert(control.setting), "{} repeats {}", choice.label, control.setting);

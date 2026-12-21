@@ -4,6 +4,7 @@ use crate::{
     BrushRendering, BrushSensor, BrushShape, BrushSnapshot, BrushTarget, BrushTip, BrushTransport,
     BrushWetMix, BlenderKind, BrushBlender, ColorMixSpace, LiquifyMode, WatercolorTip, WetTransparency,
 };
+use crate::stamp_presets::{flow, pressure, size, speed, tilt};
 use std::sync::Arc;
 
 pub const WATERCOLOR_TIP_TEXTURE_ASSET: &str = "builtin:brush-tip/watercolor-ragged-v1";
@@ -151,6 +152,7 @@ pub enum DefaultBrushPreset {
     ScatteredGouache = 118,
     AcrylicFan = 119,
     BristleDab = 120,
+    OilFineRound = 121,
     OilGlaze = 122,
     LeanOilWash = 123,
     HeavySplash = 124,
@@ -158,12 +160,22 @@ pub enum DefaultBrushPreset {
     SeaSponge = 126,
     ToothbrushSpray = 127,
     MistyGrain = 128,
+    PermanentFineMarker = 130,
+    PaintMarkerChisel = 131,
+    SplitPickup = 132,
+    CharcoalDust = 133,
+    CharcoalPalmRub = 134,
+    CharcoalPencil = 135,
+    PastelPencil = 136,
+    PastelStipple = 137,
+    FineDaggerAirbrush = 138,
+    BlottyInkFlooded = 139,
     HardEraser = 201,
     SoftEraser = 202,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 128] = [
+    pub const ALL: [Self; 139] = [
         Self::GPen, Self::Pencil, Self::Eraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
@@ -186,9 +198,11 @@ impl DefaultBrushPreset {
         Self::TexturedSmear, Self::CanvasSmear, Self::StreakySmear, Self::GouacheFlat, Self::AcrylicRound,
         Self::Scrub, Self::Spotter, Self::AllaPrima, Self::HogFlat, Self::Mongoose, Self::PaintingKnife,
         Self::InkSplash, Self::DryChiselMarker, Self::TeaGouacheWash, Self::CoffeeGouacheWash, Self::SoftLayeredGouache,
-        Self::DoubleLoadedAcrylicFlat, Self::ScatteredGouache, Self::AcrylicFan, Self::BristleDab,
+        Self::DoubleLoadedAcrylicFlat, Self::ScatteredGouache, Self::AcrylicFan, Self::BristleDab, Self::OilFineRound,
         Self::OilGlaze, Self::LeanOilWash, Self::HeavySplash, Self::FlicksFlecks, Self::SeaSponge,
-        Self::ToothbrushSpray, Self::MistyGrain,
+        Self::ToothbrushSpray, Self::MistyGrain, Self::PermanentFineMarker,
+        Self::PaintMarkerChisel, Self::SplitPickup, Self::CharcoalDust, Self::CharcoalPalmRub, Self::CharcoalPencil,
+        Self::PastelPencil, Self::PastelStipple, Self::FineDaggerAirbrush, Self::BlottyInkFlooded,
     ];
 }
 
@@ -202,6 +216,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::ColorLead | DefaultBrushPreset::Charcoal | DefaultBrushPreset::DeepCharcoal
         | DefaultBrushPreset::LightCharcoal | DefaultBrushPreset::Chalk | DefaultBrushPreset::PastelBlock
         | DefaultBrushPreset::Crayon => crate::contact_presets::dry_brush(preset),
+        DefaultBrushPreset::CharcoalPencil | DefaultBrushPreset::PastelPencil => crate::contact_presets::dry_pencil(preset),
         DefaultBrushPreset::BristlePaintbrush => crate::contact_presets::bristle_paintbrush(),
         DefaultBrushPreset::GPen
         | DefaultBrushPreset::MaruPen
@@ -216,7 +231,10 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::FlyingWhite
         | DefaultBrushPreset::WetInk
         | DefaultBrushPreset::BlottyInk
-        | DefaultBrushPreset::BrushedInk => crate::contact_presets::contact_brush(preset),
+        | DefaultBrushPreset::BrushedInk
+        | DefaultBrushPreset::PermanentFineMarker
+        | DefaultBrushPreset::FineDaggerAirbrush
+        | DefaultBrushPreset::BlottyInkFlooded => crate::contact_presets::contact_brush(preset),
         DefaultBrushPreset::DryChiselMarker | DefaultBrushPreset::LeanOilWash => crate::contact_presets::flat_contact(preset),
         DefaultBrushPreset::Sketcher | DefaultBrushPreset::Chisel | DefaultBrushPreset::BulletTip
         | DefaultBrushPreset::BrushNib | DefaultBrushPreset::PaintMarker | DefaultBrushPreset::Smoky
@@ -229,9 +247,10 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::TeaGouacheWash | DefaultBrushPreset::CoffeeGouacheWash
         | DefaultBrushPreset::SoftLayeredGouache | DefaultBrushPreset::DoubleLoadedAcrylicFlat
         | DefaultBrushPreset::ScatteredGouache | DefaultBrushPreset::AcrylicFan | DefaultBrushPreset::BristleDab
-        | DefaultBrushPreset::OilGlaze | DefaultBrushPreset::HeavySplash
+        | DefaultBrushPreset::OilFineRound | DefaultBrushPreset::OilGlaze | DefaultBrushPreset::HeavySplash
         | DefaultBrushPreset::FlicksFlecks | DefaultBrushPreset::SeaSponge | DefaultBrushPreset::ToothbrushSpray
-        | DefaultBrushPreset::MistyGrain => crate::stamp_presets::stamp_brush(preset),
+        | DefaultBrushPreset::MistyGrain | DefaultBrushPreset::PaintMarkerChisel | DefaultBrushPreset::CharcoalDust
+        | DefaultBrushPreset::PastelStipple => crate::stamp_presets::stamp_brush(preset),
         DefaultBrushPreset::Eraser => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
             diameter: 180.0,
@@ -445,6 +464,32 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         DefaultBrushPreset::CombBlender => in_own_frame(|| blender(BlenderKind::Comb, BlenderSpec { reach: 0.35, rate: 14.0, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })),
         DefaultBrushPreset::DitherBlender => in_own_frame(|| blender(BlenderKind::Dither, BlenderSpec { reach: 0.08, rate: 6.0, hardness: 0.9, ..BlenderSpec::BASE })),
         DefaultBrushPreset::WetBlender => wet_blender(0.85, 0.15, 0.0),
+        DefaultBrushPreset::SplitPickup => in_own_frame(|| BrushSnapshot {
+            tip: BrushTip::Mask(AssetId::from(crate::tip_masks::MIX_SPLIT_NATURAL_01_TIP_ASSET)),
+            diameter: 142.0,
+            hardness: 0.94,
+            flow: 0.92,
+            execution: BrushExecution::Wet,
+            wet_mix: BrushWetMix { amount_of_paint: 0.0, density: 0.96, attack: 0.82, pull: 0.93, mix_space: ColorMixSpace::Paint, ..BrushWetMix::default() },
+            shape: BrushShape { follow_tilt: 1.0, ..BrushShape::default() },
+            mappings: Arc::from([size(0.34, 1.0), pressure(BrushTarget::Pull, 0.48, 1.0, 1.0), tilt(BrushTarget::Aspect, 1.0, 0.75)]),
+            ..blender(BlenderKind::Soft, BlenderSpec::BASE)
+        }),
+        DefaultBrushPreset::CharcoalPalmRub => in_own_frame(|| BrushSnapshot {
+            diameter: 165.0,
+            aspect: 1.45,
+            flow: 0.82,
+            grain: Some(fixed_paper_grain("ingres", 1.0)),
+            shape: BrushShape { follow_tilt: 1.0, ..BrushShape::default() },
+            mappings: Arc::from([
+                size(0.56, 1.0),
+                flow(0.08, 1.0, 1.15),
+                tilt(BrushTarget::Aspect, 1.0, 1.35),
+                speed(BrushTarget::Flow, 1.0, 0.78, [110.0, 600.0]),
+            ]),
+            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.075, rate: 10.0, pull: 0.6, hardness: 0.58,
+                tip: Tip { pressure_gain: 0.74, engagement: 0.14, recess: 0.4 }, lift: 0.38, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })
+        }),
         DefaultBrushPreset::ColorMixer => in_own_frame(|| {
             let mut brush = wet_blender(0.3, 1.0, 0.0);
             brush.wet_mix.stretch = 0.6;
@@ -1242,9 +1287,9 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 128);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 139);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 128);
+        assert_eq!(unique.len(), 139);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
         let expected: [Row; 13] = [
@@ -1397,12 +1442,15 @@ mod tests {
             P::ScatteredGouache,
             P::AcrylicFan,
             P::BristleDab,
+            P::OilFineRound,
             P::OilGlaze,
             P::SoftBlender,
             P::GrainyBlender,
             P::BlendingKnife,
             P::BlendingStump,
             P::Tissue,
+            P::SplitPickup,
+            P::CharcoalPalmRub,
         ];
         let oklab = [
             P::Blur,

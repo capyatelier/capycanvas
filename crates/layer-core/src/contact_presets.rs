@@ -1,8 +1,9 @@
 //! Built-in media using the shared GPU contact model.
+use crate::stamp_presets::{flow, pressure, size, speed};
 use crate::*;
 use std::sync::Arc;
 
-pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 34] = [
+pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 39] = [
     DefaultBrushPreset::Pencil,
     DefaultBrushPreset::GrainPencil,
     DefaultBrushPreset::Woodless,
@@ -37,6 +38,11 @@ pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 34] = [
     DefaultBrushPreset::DryChiselMarker,
     DefaultBrushPreset::LeanOilWash,
     DefaultBrushPreset::HardEraser,
+    DefaultBrushPreset::PermanentFineMarker,
+    DefaultBrushPreset::CharcoalPencil,
+    DefaultBrushPreset::PastelPencil,
+    DefaultBrushPreset::FineDaggerAirbrush,
+    DefaultBrushPreset::BlottyInkFlooded,
 ];
 
 pub(crate) fn dry_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
@@ -314,6 +320,55 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             model.edge_relative = model.edge_scale / brush.diameter;
             model.pooling = 0.8;
         }
+        BlottyInkFlooded => {
+            let swept = |sensor, input: [f32; 2], target, start, end, power| BrushMapping {
+                sensor,
+                input_min: input[0],
+                input_max: input[1],
+                ..pressure(target, start, end, power)
+            };
+            brush.diameter = 54.0;
+            brush.hardness = 0.93;
+            brush.spacing = 0.1;
+            brush.shape = BrushShape { follow_tilt: 1.0, size_jitter: 0.1, ..Default::default() };
+            model.edge_roughness = 1.0;
+            model.edge_scale = 8.91;
+            model.edge_relative = 0.165;
+            model.pooling = 1.0;
+            brush.mappings = Arc::from([
+                pressure(BrushTarget::Diameter, 0.06, 1.0, 1.08),
+                swept(BrushSensor::Speed, [125.0, 680.0], BrushTarget::Diameter, 1.0, 0.65, 1.15),
+                swept(BrushSensor::TiltMagnitude, [0.2, 1.0], BrushTarget::Diameter, 1.0, 1.52, 1.25),
+                swept(BrushSensor::TiltMagnitude, [0.2, 1.0], BrushTarget::Aspect, 1.0, 1.42, 1.25),
+                swept(BrushSensor::StrokeDistance, [0.0, 720.0], BrushTarget::Diameter, 1.0, 0.67, 0.74),
+            ]);
+        }
+        PermanentFineMarker => {
+            brush.diameter = 8.0;
+            brush.flow = 0.98;
+            brush.rendering.blend_mode = BrushBlendMode::Multiply;
+            model.edge_roughness = 0.01;
+            model.edge_scale = 0.7;
+            model.fibers = 10.0;
+            model.pooling = 0.01;
+            brush.mappings = Arc::from([size(1.0, 1.0), flow(0.95, 1.05, 1.0), speed(BrushTarget::Diameter, 1.16, 1.0, [0.0, 85.0])]);
+        }
+        FineDaggerAirbrush => {
+            brush.color_rgba_linear = [0.04, 0.12, 0.42, 1.0];
+            brush.diameter = 62.0;
+            brush.flow = 0.91;
+            brush.opacity = 0.96;
+            brush.hardness = 0.23;
+            brush.spacing = 0.1;
+            brush.seed = 0x4149_5242;
+            model.pressure_gain = 1.0;
+            brush.mappings = Arc::from([
+                pressure(BrushTarget::Diameter, 0.035, 1.0, 0.94),
+                flow(0.4, 1.0, 0.75),
+                speed(BrushTarget::Flow, 1.0, 0.68, [110.0, 600.0]),
+                speed(BrushTarget::Diameter, 1.0, 0.58, [110.0, 600.0]),
+            ]);
+        }
         BrushedInk => {
             brush.diameter = 52.0;
             brush.hardness = 0.84;
@@ -329,6 +384,56 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
     }
     brush.contact = Some(model);
     brush
+}
+
+pub(crate) fn dry_pencil(preset: DefaultBrushPreset) -> BrushSnapshot {
+    let pose = |radii, relief| BrushDryPose { radii, relief };
+    let charcoal = BrushSnapshot {
+        diameter: 18.0,
+        color_rgba_linear: [0.014, 0.013, 0.012, 1.0],
+        flow: 0.98,
+        hardness: 1.0,
+        seed: 0x4452_594d,
+        grain: Some(crate::presets::fixed_paper_grain("ingres", 1.0)),
+        shape: BrushShape { follow_tilt: 1.0, ..Default::default() },
+        contact: Some(BrushContact {
+            paper: 0.48,
+            pressure_gain: 1.0,
+            dry: Some(BrushDryMedia {
+                poses: [pose([0.55, 0.55], [0.0, 0.15, 0.3]), pose([0.92, 0.66], [0.015, 0.17, 0.32]), pose([2.45, 0.87], [0.025, 0.09, 0.46])],
+                softness: 0.065,
+                loading: 0.65,
+                corner: 0.0,
+                relief_offset: 0.0,
+            }),
+            ..Default::default()
+        }),
+        mappings: Arc::from([size(0.44, 1.0), pressure(BrushTarget::Flow, 0.32, 1.0, 0.65), speed(BrushTarget::Flow, 1.0, 0.78, [110.0, 600.0])]),
+        ..Default::default()
+    };
+    match preset {
+        DefaultBrushPreset::CharcoalPencil => charcoal,
+        DefaultBrushPreset::PastelPencil => BrushSnapshot {
+            diameter: 22.0,
+            color_rgba_linear: [0.479, 0.051, 0.027, 1.0],
+            grain: Some(crate::presets::fixed_paper_grain("pastel_paper", 1.0)),
+            contact: Some(BrushContact {
+                paper: 0.48,
+                pressure_gain: 1.0,
+                dry: Some(BrushDryMedia {
+                    poses: [pose([0.57, 0.53], [0.02, 0.28, 0.04]), pose([0.92, 0.58], [0.035, 0.22, 0.17]), pose([2.24, 0.77], [0.035, 0.12, 0.3])],
+                    softness: 0.085,
+                    loading: 0.5,
+                    corner: 0.52,
+                    relief_offset: 0.0,
+                }),
+                ..Default::default()
+            }),
+            mappings: Arc::from([size(0.42, 1.0), pressure(BrushTarget::Flow, 0.38, 1.0, 0.7), speed(BrushTarget::Flow, 1.0, 0.73, [110.0, 600.0])]),
+            ..charcoal
+        },
+        _ => unreachable!("only the dry pencils use this contact"),
+    }
 }
 
 pub(crate) fn flat_contact(preset: DefaultBrushPreset) -> BrushSnapshot {

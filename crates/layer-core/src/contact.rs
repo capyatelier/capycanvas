@@ -264,7 +264,7 @@ mod tests {
         let blotty = crate::default_brush(DefaultBrushPreset::BlottyInk).contact.unwrap();
         assert_eq!([46., 92.].map(|size| blotty.resolved_edge_scale(size)), [8., 16.]);
         assert_eq!([0.5, 10., 28.].map(|size| blotty.resolved_edge_scale(size)), [5.; 3], "small pens keep blots a few pixels wide");
-        for preset in DefaultBrushPreset::ALL.into_iter().filter(|&preset| preset != DefaultBrushPreset::BlottyInk) {
+        for preset in DefaultBrushPreset::ALL.into_iter().filter(|preset| !matches!(preset, DefaultBrushPreset::BlottyInk | DefaultBrushPreset::BlottyInkFlooded)) {
             let Some(contact) = crate::default_brush(preset).contact else { continue };
             assert_eq!(contact.edge_relative, 0., "{preset:?}");
             assert_eq!([10., 46., 200.].map(|size| contact.resolved_edge_scale(size).to_bits()), [contact.edge_scale.to_bits(); 3], "{preset:?}");

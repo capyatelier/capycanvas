@@ -237,7 +237,7 @@ fn paint_groups_keep_all_blenders_at_their_origin() {
     let tile = tiles.iter().find(|tile| tile.control == ToolbarControl::ToolSlot { slot: ToolSlotId::Blend }).unwrap().id;
     let anchor = DrawerAnchor::Tile { panel: Panel::Toolbar, tile };
     s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }) }).unwrap();
-    let groups = [(ToolGroup::Blend, 10), (ToolGroup::WetPaint, 5), (ToolGroup::Effects, 7)];
+    let groups = [(ToolGroup::Blend, 10), (ToolGroup::WetPaint, 6), (ToolGroup::Effects, 7)];
     let variants = groups.map(|(group, _)| ToolVariant::BrushGroup { group });
     assert_eq!(slot_menu(&s, anchor).into_iter().map(|item| item.action.unwrap()).collect::<Vec<_>>(),
         variants.map(|variant| UiAction::ChooseToolVariant { anchor, variant }));
@@ -291,7 +291,7 @@ fn tool_group_presets_leave_pinned_brushes_as_leaf_controls() {
         let (mut s, panel, ids) = group_fixture(Platform::Gtk, &[control]);
         let anchor = DrawerAnchor::Tile { panel, tile: ids[0] };
         let menu = slot_menu(&s, anchor);
-        let count = match command { CommandId::Airbrush => 8, _ => tools::brush_ids().filter(|&id| tools::tool(id).command() == command).count() };
+        let count = match command { CommandId::Airbrush => 9, _ => tools::brush_ids().filter(|&id| tools::tool(id).command() == command).count() };
         assert_eq!(menu.len(), count);
         for item in menu {
             let Some(UiAction::ChooseToolVariant { variant: ToolVariant::BrushPreset { id }, .. }) = item.action else { panic!("single-medium groups publish brush presets") };

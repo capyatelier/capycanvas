@@ -20,7 +20,7 @@ fn mapped_fixed_zones_and_bounded_preview_chain() {
     assert!(kept.len() < 32 && kept.windows(2).all(|ij| ij[1] - ij[0] <= 32));
 }
 
-const STAMPS: [DefaultBrushPreset; 19] = [
+const STAMPS: [DefaultBrushPreset; 22] = [
     DefaultBrushPreset::Eraser,
     DefaultBrushPreset::SoftEraser,
     DefaultBrushPreset::Paintbrush,
@@ -40,6 +40,9 @@ const STAMPS: [DefaultBrushPreset; 19] = [
     DefaultBrushPreset::SeaSponge,
     DefaultBrushPreset::ToothbrushSpray,
     DefaultBrushPreset::MistyGrain,
+    DefaultBrushPreset::PaintMarkerChisel,
+    DefaultBrushPreset::CharcoalDust,
+    DefaultBrushPreset::PastelStipple,
 ];
 
 const MATERIALS: [DefaultBrushPreset; 3] = [
@@ -48,7 +51,7 @@ const MATERIALS: [DefaultBrushPreset; 3] = [
     DefaultBrushPreset::TransparentGlaze,
 ];
 
-const DRY: [DefaultBrushPreset; 13] = [
+const DRY: [DefaultBrushPreset; 15] = [
     DefaultBrushPreset::Pencil,
     DefaultBrushPreset::GrainPencil,
     DefaultBrushPreset::Woodless,
@@ -62,6 +65,8 @@ const DRY: [DefaultBrushPreset; 13] = [
     DefaultBrushPreset::Crayon,
     DefaultBrushPreset::Chalk,
     DefaultBrushPreset::PastelBlock,
+    DefaultBrushPreset::CharcoalPencil,
+    DefaultBrushPreset::PastelPencil,
 ];
 
 const INK: [DefaultBrushPreset; 14] = [
@@ -131,13 +136,15 @@ fn only_uniform_contact_and_dry_flow_brushes_taper() {
     for preset in layer_core::DefaultBrushPreset::ALL {
         let mut brush = layer_core::default_brush(preset);
         brush.taper = taper(TaperMode::Fixed, [2., 2.]);
+        let fixed = tapers(&brush);
+        brush.taper.mode = TaperMode::Off;
+        let pooled = tapers(&brush);
         assert_eq!(
-            tapers(&brush),
-            INK.contains(&preset) || MATERIALS.contains(&preset) || DRY.contains(&preset) || STAMPS.contains(&preset),
+            fixed,
+            INK.contains(&preset) || MATERIALS.contains(&preset) || DRY.contains(&preset) || STAMPS.contains(&preset) || pooled,
             "{preset:?}"
         );
-        brush.taper.mode = TaperMode::Off;
-        assert_eq!(tapers(&brush), brush.contact_pooling_active(), "{preset:?}");
+        assert_eq!(pooled, fixed && brush.contact_pooling_active(), "{preset:?}");
     }
     let mut uniform_dry = layer_core::default_brush(DefaultBrushPreset::Pencil);
     uniform_dry.rendering.accumulation = layer_core::BrushAccumulation::Uniform;

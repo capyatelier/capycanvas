@@ -19,10 +19,11 @@ pub fn generate(directory: &Path) -> Result<(), Box<dyn Error>> {
                 continue;
             }
             let preset = layer_ui::preset(choice.id)?;
-            let subtractive = default_brush(preset).execution == layer_core::BrushExecution::Watercolor;
+            let execution = default_brush(preset).execution;
+            let subtractive = execution == layer_core::BrushExecution::Watercolor;
             let tones = if subtractive { Tones::INK } else { Tones::of(theme) };
             let ([width, height], mut rgba) = match choice.group {
-                _ if choice.group.tool() == layer_ui::Tool::Blend => staged(|canvas| blender(canvas, preset, &tones))?,
+                _ if choice.group.tool() == layer_ui::Tool::Blend || execution == layer_core::BrushExecution::Smudge => staged(|canvas| blender(canvas, preset, &tones))?,
                 layer_ui::ToolGroup::Liquify => staged(|canvas| liquify(canvas, preset, &tones))?,
                 layer_ui::ToolGroup::Retouch => staged(|canvas| retouch(canvas, preset, &tones))?,
                 layer_ui::ToolGroup::Eraser => staged(|canvas| eraser(canvas, preset, &tones))?,
@@ -147,7 +148,7 @@ fn blender(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
     let shades = Shades::of(tones);
     let mut path = tube_scrub(150.0, 380.0, 16.0, 18.0);
     match preset {
-        Preset::BlendingStump | Preset::Tissue => {
+        Preset::BlendingStump | Preset::Tissue | Preset::CharcoalPalmRub => {
             let charcoal = if tones.strong[0] > 0.5 { shades.light } else { shades.dark };
             for row in 0..5 {
                 let rise = 22.0 - row as f32 * 11.0;

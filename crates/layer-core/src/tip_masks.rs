@@ -94,6 +94,8 @@ image_tips! {
     OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_02_TIP_ASSET = "oil-r3-rosette-radial-impressions-02";
     OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_03_TIP_ASSET = "oil-r3-rosette-radial-impressions-03";
     OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_04_TIP_ASSET = "oil-r3-rosette-radial-impressions-04";
+    OIL_FINE_ROUND_NATURAL_01_TIP_ASSET = "oil-fine-round-natural-01";
+    OIL_FINE_ROUND_NATURAL_02_TIP_ASSET = "oil-fine-round-natural-02";
     OIL_GLAZE_NATURAL_01_TIP_ASSET = "oil-glaze-natural-01";
     OIL_GLAZE_NATURAL_02_TIP_ASSET = "oil-glaze-natural-02";
     SPRAY_CLOUD_01_TIP_ASSET = "spray-cloud-01";
@@ -141,6 +143,19 @@ image_tips! {
     AIRBRUSH_MISTY_GRAIN_04_TIP_ASSET = "airbrush-misty-grain-04";
     CLOTH_PAD_NATURAL_TIP_ASSET = "cloth-pad-natural";
     SMEAR_COMB_NATURAL_TIP_ASSET = "smear-comb-natural";
+    MIX_SPLIT_NATURAL_01_TIP_ASSET = "mix-split-natural-01";
+    C5_NATURAL_GRAIN_01_TIP_ASSET = "c5-natural-grain-01";
+    C5_NATURAL_GRAIN_02_TIP_ASSET = "c5-natural-grain-02";
+    C5_NATURAL_GRAIN_03_TIP_ASSET = "c5-natural-grain-03";
+    C5_NATURAL_GRAIN_04_TIP_ASSET = "c5-natural-grain-04";
+    C5_NATURAL_GRAIN_05_TIP_ASSET = "c5-natural-grain-05";
+    PA5_NATURAL_GRAIN_01_TIP_ASSET = "pa5-natural-grain-01";
+    PA5_NATURAL_GRAIN_02_TIP_ASSET = "pa5-natural-grain-02";
+    PA5_NATURAL_GRAIN_03_TIP_ASSET = "pa5-natural-grain-03";
+    PA5_NATURAL_GRAIN_04_TIP_ASSET = "pa5-natural-grain-04";
+    PA5_NATURAL_GRAIN_05_TIP_ASSET = "pa5-natural-grain-05";
+    PA5_NATURAL_GRAIN_06_TIP_ASSET = "pa5-natural-grain-06";
+    PA5_NATURAL_GRAIN_07_TIP_ASSET = "pa5-natural-grain-07";
 }
 
 const BUILTIN_TIP_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/tip_previews.gray");

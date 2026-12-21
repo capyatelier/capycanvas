@@ -1322,6 +1322,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                     setup.taper.fixed_widths = [8.0, 8.0];
                     setup.taper.proportional_shares = [0.25, 0.25];
                 }
+                "angle_follow" if setup.contact.is_some_and(|contact| contact.dry.is_some()) => setup.shape.follow_tilt = 0.0,
                 _ => {}
             }
             let current = tool_settings::value(&setup, id).unwrap();

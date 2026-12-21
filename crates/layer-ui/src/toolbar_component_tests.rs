@@ -1501,7 +1501,7 @@ fn slider_stamp_plan_accepts_every_builtin_tool_context() {
         assert!(!request.dabs.is_empty() && request.dabs.len()<=64,"{}: {} contacts",choice.label,request.dabs.len());
         assert!((0.0..=1.0).contains(&request.style.opacity));
         assert_eq!((request.style.tip,request.style.execution),(brush.tip.clone(),brush.execution_class()));
-        let shape_only=matches!(crate::tools::tool(choice.id),Tool::Eraser|Tool::Blend|Tool::Liquify|Tool::Clone|Tool::Heal|Tool::SpotHeal);
+        let shape_only=matches!(crate::tools::tool(choice.id),Tool::Eraser|Tool::Blend|Tool::Liquify|Tool::Clone|Tool::Heal|Tool::SpotHeal)||brush.moves_paint_only();
         assert_eq!(request.shape_strength,strength.filter(|_|shape_only),"{}: tool semantics",choice.label);
         for dab in request.dabs {
             assert!(dab.radii.into_iter().all(|r|r>0.));

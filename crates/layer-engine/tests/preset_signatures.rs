@@ -160,6 +160,7 @@ fn stock_presets_keep_their_dabs() {
         (DefaultBrushPreset::ScatteredGouache, 8, 0x818208ff48d96fc4u64),
         (DefaultBrushPreset::AcrylicFan, 51, 0x689405b836a0f145u64),
         (DefaultBrushPreset::BristleDab, 8, 0x1e60fab387241239u64),
+        (DefaultBrushPreset::OilFineRound, 118, 0xdc98326e4cfc0ccdu64),
         (DefaultBrushPreset::OilGlaze, 63, 0xa8f9aa4fd7a46009u64),
         (DefaultBrushPreset::LeanOilWash, 114, 0xa8575d206c142fe5u64),
         (DefaultBrushPreset::HeavySplash, 4, 0xa24751ba6cf13f9du64),
@@ -167,6 +168,16 @@ fn stock_presets_keep_their_dabs() {
         (DefaultBrushPreset::SeaSponge, 7, 0xe2b84d2857deedd5u64),
         (DefaultBrushPreset::ToothbrushSpray, 7, 0xc9e623c2cc90afb9u64),
         (DefaultBrushPreset::MistyGrain, 13, 0x7845a751d36a3685u64),
+        (DefaultBrushPreset::PermanentFineMarker, 44, 0x2d2505bb119ddd01u64),
+        (DefaultBrushPreset::PaintMarkerChisel, 141, 0xac6916bf443bd886u64),
+        (DefaultBrushPreset::SplitPickup, 38, 0x1fef8589e65278f7u64),
+        (DefaultBrushPreset::CharcoalDust, 58, 0x3c112569f555c760u64),
+        (DefaultBrushPreset::CharcoalPalmRub, 32, 0x5ec211e85162405au64),
+        (DefaultBrushPreset::CharcoalPencil, 71, 0x2ac974f5770aafa0u64),
+        (DefaultBrushPreset::PastelPencil, 79, 0xc7216cc47541c91fu64),
+        (DefaultBrushPreset::PastelStipple, 32, 0x8cdb3caf16515b47u64),
+        (DefaultBrushPreset::FineDaggerAirbrush, 91, 0x876627688ce37f11u64),
+        (DefaultBrushPreset::BlottyInkFlooded, 87, 0x8761b812167b5c35u64),
     ];
     assert_eq!(expected.map(|x|x.0), DefaultBrushPreset::ALL);
     for (preset, count, hash) in expected {

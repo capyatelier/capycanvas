@@ -18522,7 +18522,7 @@ fn brush_library_drag_reorder_semantics_spring_load_timer_and_tear_off_recovery(
         session.dispatch(a).unwrap();
     }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
-    session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectSet { set: layer_ui::SetKey::Builtin(layer_ui::ToolGroup::Charcoal) } }).unwrap();
+    session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectSet { set: layer_ui::SetKey::Builtin(layer_ui::ToolGroup::Ink) } }).unwrap();
     let t0 = dialog_spring_ns(true);
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, t0 + 1_050_000);
 
