@@ -20,7 +20,7 @@ const TIMER_ALLOWANCES: &[(&str, usize, &str)] = &[
     ("crates/layer-ui-owner/src/owner.rs", 2, "the workspace controller's reported due time and its minimum spacing"),
     ("crates/layer-ui-owner/src/owner/recovery.rs", 1, "the recovery checkpoint interval"),
     ("crates/layer-ui-owner/src/owner/fixture.rs", 3, "OwnerFixture settle waits"),
-    ("crates/layer-ui-owner/src/system_status.rs", 1, "status refresh deadline floor"),
+    ("crates/layer-ui-owner/src/system_status.rs", 1, "next wall-clock minute"),
 ];
 const ID_ALLOWANCES: &[(&str, usize, &str)] = &[
     ("crates/layer-ui-kit/src/components/header/ids.rs", 34, "kit node ID bands"),

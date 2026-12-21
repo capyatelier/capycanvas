@@ -430,31 +430,57 @@ mod tests {
     }
 
     #[test]
-    fn clock_and_battery_are_hidden_outside_fullscreen_and_visible_with_status_in_fullscreen() {
+    fn clock_and_battery_show_in_full_screen_paint_and_photo_wherever_the_host_reports_them() {
+        use layer_ui::WorkspacePreset;
+        let full = SystemStatus { clock_text: Some("09:41".into()), battery: Some(Battery { percent: 76, charging: false, low: false }) };
+        let clock_only = SystemStatus { battery: None, ..full.clone() };
+        let platforms = [Platform::Gtk, Platform::Windows, Platform::Mac, Platform::Web, Platform::WebApple, Platform::Ios, Platform::Android];
+        for (platform, preset, width) in platforms.into_iter()
+            .flat_map(|p| WorkspacePreset::ALL.map(|w| (p, w)))
+            .flat_map(|(p, w)| [1024u32, 1180, 1366, 1600, 2560].map(|width| (p, w, width))) {
+            let mut session = crate::tests::test_session_with_preset(platform, [width, 900], preset);
+            let base = snapshot_of(&mut session);
+            let mut host = WorkspaceHost::new();
+            for (size, fullscreen, status) in HeaderSize::ALL.into_iter()
+                .flat_map(|size| [false, true].map(|fs| (size, fs)))
+                .flat_map(|(size, fs)| [&full, &clock_only].map(|st| (size, fs, st))) {
+                let case = format!("{platform:?} {} {width}px {size:?} full screen {fullscreen} battery {}", preset.name(), status.battery.is_some());
+                let mut snap = base.clone();
+                Arc::make_mut(&mut snap.layout).workspace.layout.header.size = size;
+                let snap = Arc::new(snap);
+                let chrome = WindowChromeState::from_flags(false, fullscreen, TiledEdges::default(), WindowCapabilities::default());
+                let in_bar = |item: HeaderItem| snap.layout.workspace.layout.header.projected_for(platform).entries().find(|e| e.item == item).map(|e| e.id);
+                let expected = |item: HeaderItem| fullscreen && preset != WorkspacePreset::Painter
+                    && (item == HeaderItem::Clock || status.battery.is_some());
+                let geometry = resolve_header_geometry_with_order(&snap, width as f32, chrome, &CAPY_METRICS, Some(status), Default::default());
+                host.update_snapshot(Arc::clone(&snap), 0);
+                host.set_window_chrome(chrome);
+                host.set_system_status(status.clone());
+                assert_eq!(host.system_status_visible(), fullscreen && preset != WorkspacePreset::Painter, "sampling, {case}");
+                let built = host.build_scene([width as f32, 900.0], 1.0, Some(true), 1_000);
+                let painted = |text: &str| built.scene.display_list.commands.iter()
+                    .any(|c| matches!(c, DrawCmd::TextRun(r) if r.text.as_ref() == text && r.tabular_nums));
+                for (item, text) in [(HeaderItem::Clock, "09:41"), (HeaderItem::Battery, "76")] {
+                    let placed = in_bar(item).is_some_and(|id| geometry.items.iter().any(|i| i.id == id));
+                    assert_eq!(placed, expected(item), "{item:?} placed, {case}");
+                    assert_eq!(painted(text), expected(item), "{item:?} painted, {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_screen_clock_and_battery_bounds_reach_the_document_once() {
         let mut session = make_session();
-        let mut snap = snapshot_of(&mut session);
-        let _ = Arc::make_mut(&mut snap.layout).workspace.layout.header.add(HeaderZone::Right, None, &[HeaderItem::Clock, HeaderItem::Battery]);
-        let snap = Arc::new(snap);
+        let snap = Arc::new(snapshot_of(&mut session));
         let status = SystemStatus { clock_text: Some("09:41".into()), battery: Some(Battery { percent: 76, charging: false, low: false }) };
         let projected = snap.layout.workspace.layout.header.projected_for(snap.settings.platform);
-        let clock_id = projected.entries().find(|e| e.item == HeaderItem::Clock).unwrap().id;
-        let bat_id = projected.entries().find(|e| e.item == HeaderItem::Battery).unwrap().id;
-
-        let normal_geom = resolve_header_geometry_with_order(&snap, 1400.0, WindowChromeState::default(), &CAPY_METRICS, Some(&status), Default::default());
-        assert!(!normal_geom.items.iter().any(|i| i.id == clock_id || i.id == bat_id));
-
-        let fs_chrome = WindowChromeState::from_flags(false, true, TiledEdges::default(), WindowCapabilities::default());
-        let fs_geom = resolve_header_geometry_with_order(&snap, 1400.0, fs_chrome, &CAPY_METRICS, Some(&status), Default::default());
-        assert!(fs_geom.items.iter().any(|i| i.id == clock_id));
-        assert!(fs_geom.items.iter().any(|i| i.id == bat_id));
-
+        let ids = [HeaderItem::Clock, HeaderItem::Battery].map(|item| projected.entries().find(|e| e.item == item).unwrap().id);
         let mut host = WorkspaceHost::new();
         host.update_snapshot(Arc::clone(&snap), 0);
-        host.set_window_chrome(fs_chrome);
+        host.set_window_chrome(WindowChromeState::from_flags(false, true, TiledEdges::default(), WindowCapabilities::default()));
         host.set_system_status(status);
         let built = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1_000);
-        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(r) if r.text.as_ref() == "09:41" && r.tabular_nums)));
-        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(r) if r.text.as_ref() == "76" && r.tabular_nums)));
         let items = built.actions.iter().find_map(|a| match a {
             UiAction::MeasureHeader { items, .. } => Some(items), _ => None,
         }).expect("the document receives the mounted fullscreen header bounds");
@@ -462,7 +488,7 @@ mod tests {
         host.ack_scene_presented(1);
         let frame = host.presented_layout().unwrap();
         let header = frame.header_geometry.as_ref().unwrap();
-        for id in [clock_id, bat_id] {
+        for id in ids {
             let mounted = header.items.iter().find(|item| item.id == id).unwrap();
             assert!(items.contains(mounted));
         }

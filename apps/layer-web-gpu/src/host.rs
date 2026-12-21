@@ -7,6 +7,9 @@ use layer_ui_owner::{
     CanvasHostInit, GalleryWatchGuard, GalleryWatchWake, GpuApp, HostServices, HostStore, OwnerMsg,
     SettingsStore,
 };
+use js_sys::Reflect;
+use layer_ui::{Battery, BatteryCharge, BatteryReading};
+use std::cell::RefCell;
 use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -41,9 +44,56 @@ impl WebHostServices {
     }
 }
 
+thread_local! {
+    static BATTERY: RefCell<Option<JsValue>> = const { RefCell::new(None) };
+}
+
+fn watch_battery() {
+    let navigator = Reflect::get(&js_sys::global(), &"navigator".into()).unwrap_or(JsValue::UNDEFINED);
+    let promise = Reflect::get(&navigator, &"getBattery".into())
+        .and_then(|get| get.dyn_into::<js_sys::Function>())
+        .and_then(|get| get.call0(&navigator))
+        .and_then(|promise| promise.dyn_into::<js_sys::Promise>());
+    let Ok(promise) = promise else { return };
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(manager) = wasm_bindgen_futures::JsFuture::from(promise).await {
+            BATTERY.with(|battery| *battery.borrow_mut() = Some(manager));
+        }
+    });
+}
+
+fn battery_reading(manager: &JsValue) -> Option<Battery> {
+    let value = |key: &str| Reflect::get(manager, &key.into()).ok();
+    let number = |key: &str| value(key)?.as_f64();
+    let (level, charging) = (number("level")?, value("charging")?.as_bool()?);
+    let reports_no_battery = charging && level >= 1.0
+        && number("chargingTime") == Some(0.0) && number("dischargingTime") == Some(f64::INFINITY);
+    if reports_no_battery {
+        return None;
+    }
+    Battery::from_readings(&[BatteryReading {
+        fraction: level,
+        full_wh: None,
+        charge: if charging { BatteryCharge::Charging } else { BatteryCharge::Discharging },
+        low: false,
+    }])
+}
+
+fn browser_clock() -> Option<String> {
+    let options = js_sys::Object::new();
+    Reflect::set(&options, &"hour".into(), &"numeric".into()).ok()?;
+    Reflect::set(&options, &"minute".into(), &"2-digit".into()).ok()?;
+    js_sys::Intl::DateTimeFormat::new(&js_sys::Array::new(), &options).format().call1(&JsValue::UNDEFINED, &js_sys::Date::new_0()).ok()?.as_string()
+}
+
 impl HostServices for WebHostServices {
     fn platform(&self) -> layer_ui::Platform {
         self.platform
+    }
+
+    fn system_status(&self) -> Option<layer_ui_owner::SystemStatus> {
+        let battery = BATTERY.with(|battery| battery.borrow().as_ref().and_then(battery_reading));
+        Some(layer_ui_owner::SystemStatus { clock_text: browser_clock(), battery })
     }
 
     fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {
@@ -152,6 +202,7 @@ pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
         KeyboardPlatform::Other => layer_ui::Platform::Web,
     };
     let services = WebHostServices { workspaces, platform: ui_platform };
+    watch_battery();
     if let Some(initialize) = services.client_method("initialize") {
         initialize.call1(&services.workspaces, &wasm_bindgen::module())?;
     }

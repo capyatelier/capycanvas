@@ -6,6 +6,10 @@ use std::time::Duration;
 
 pub(crate) type StatusSample = Option<(SystemStatus, Duration)>;
 
+fn until_next_minute(unix_ms: u64) -> Duration {
+    Duration::from_millis(60_000 - unix_ms % 60_000)
+}
+
 pub(crate) struct StatusSampler {
     schedule: StatusSchedule,
     lane: JobLane,
@@ -53,7 +57,10 @@ impl StatusSampler {
             StatusStep::At(deadline_ns) => Some(deadline_ns),
             StatusStep::Sample => {
                 let (services, owner) = (self.services.clone(), self.owner.clone());
-                self.lane.request(|| false, move || services.system_status(), move |outcome| {
+                self.lane.request(|| false, move || {
+                    let sampled_ms = crate::owner::wall_now_ms();
+                    services.system_status().map(|status| (status, until_next_minute(sampled_ms)))
+                }, move |outcome| {
                     owner.send(OwnerMsg::SystemStatusSampled(match outcome {
                         Outcome::Done(sample) => sample,
                         Outcome::Cancelled | Outcome::Failed(_) => None,
@@ -98,7 +105,7 @@ impl StatusSchedule {
             self.stopped = true;
             return None;
         };
-        self.due_ns = now_ns.saturating_add(delay.max(Duration::from_millis(1)).as_nanos().min(u128::from(u64::MAX)) as u64);
+        self.due_ns = now_ns.saturating_add(delay.as_nanos().min(u128::from(u64::MAX)) as u64);
         (self.last.as_ref() != Some(&status)).then(|| {
             self.last = Some(status.clone());
             status
@@ -109,6 +116,13 @@ impl StatusSchedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_samples_wake_on_the_next_wall_clock_minute() {
+        assert_eq!(until_next_minute(0), Duration::from_secs(60));
+        assert_eq!(until_next_minute(1_700_000_039_999), Duration::from_millis(1));
+        assert_eq!(until_next_minute(1_699_999_981_250), Duration::from_millis(58_750));
+    }
 
     #[test]
     fn samples_only_while_visible_without_live_ink_and_restarts_when_reopened() {

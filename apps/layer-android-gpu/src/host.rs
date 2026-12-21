@@ -226,6 +226,10 @@ impl HostServices for AndroidHostServices {
         ctk_android::set_starting_window_dark(theme == layer_ui::Theme::Dark);
     }
 
+    fn system_status(&self) -> Option<layer_ui_owner::SystemStatus> {
+        crate::system_status::read()
+    }
+
     fn gallery_backend(
         &self,
         roots: Option<&layer_host::StorageRoots>,
@@ -388,7 +392,7 @@ pub extern "system" fn Java_art_capycanvas_gpu_GpuActivity_launch<'local>(
         if RUNNING.swap(true, Ordering::AcqRel) {
             return;
         }
-        let launched = crate::system_memory::install(&mut env).and_then(|()| storage_roots(&mut env, &files, &no_backup, &cache, &storage_override)).and_then(|(roots, private_gallery_override)| {
+        let launched = crate::system_memory::install(&mut env).and_then(|()| crate::system_status::install(&mut env)).and_then(|()| storage_roots(&mut env, &files, &no_backup, &cache, &storage_override)).and_then(|(roots, private_gallery_override)| {
             let pkg = optional_jstring(&mut env, &package_name)?.unwrap_or_else(|| APP_ID.to_owned());
             let folder_override = optional_jstring(&mut env, &gallery_folder)?;
             let shared_gallery_folder = android_shared_folder_name(

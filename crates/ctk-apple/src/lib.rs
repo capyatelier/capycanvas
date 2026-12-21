@@ -5,6 +5,8 @@ mod appkit;
 #[cfg(target_vendor = "apple")]
 mod clock;
 #[cfg(target_vendor = "apple")]
+mod device_status;
+#[cfg(target_vendor = "apple")]
 mod errors;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod display;
@@ -57,6 +59,8 @@ pub use menu_role::MenuRole;
 pub use uikit::{is_ipad, run_app, terminate_app};
 #[cfg(target_vendor = "apple")]
 pub use clock::{thread_cpu_ms, uptime_ns};
+#[cfg(target_vendor = "apple")]
+pub use device_status::{InternalBattery, internal_battery, local_time_text};
 #[cfg(target_vendor = "apple")]
 pub use presented::{PresentationFeedback, PresentedSink};
 pub use display::{DisplayColor, DisplaySample};

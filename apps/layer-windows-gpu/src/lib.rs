@@ -41,7 +41,7 @@ mod host {
             Platform::Windows
         }
 
-        fn system_status(&self) -> Option<(layer_ui_owner::SystemStatus, Duration)> {
+        fn system_status(&self) -> Option<layer_ui_owner::SystemStatus> {
             use windows::{
                 Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS},
                 Win32::System::{Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS}, SystemInformation::GetLocalTime},
@@ -72,8 +72,7 @@ mod host {
                         low: power.BatteryFlag & (2 | 4) != 0,
                     }])
                 }).flatten();
-            let until_minute = 60_000 - u64::from(now.wSecond) * 1000 - u64::from(now.wMilliseconds);
-            Some((layer_ui_owner::SystemStatus { clock_text, battery }, Duration::from_millis(until_minute.max(1))))
+            Some(layer_ui_owner::SystemStatus { clock_text, battery })
         }
 
         fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {

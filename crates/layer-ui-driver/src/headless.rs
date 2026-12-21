@@ -411,6 +411,10 @@ impl HostServices for HeadlessHostServices {
         layer_linux_common::canvas::platform()
     }
 
+    fn system_status(&self) -> Option<layer_ui_owner::SystemStatus> {
+        None
+    }
+
     fn workspace_store(&self) -> Option<layer_ui_owner::HostStore> {
         self.workspaces_dir.as_deref().and_then(|dir| layer_ui_owner::HostStore::shared(dir).ok())
     }

@@ -153,7 +153,8 @@ toolkit reserves scrollbar width in scrolling overflow lists and dismisses the o
 popup before opening a tool menu. Overflow lists own input above docked panels
 and their resize handles. Resizing does not change the stored arrangement.
 Workspace choices compact to a menu when needed. Clock and battery items occupy space only in fullscreen,
-even when included in the saved bar. Both have editable placeholders in the
+even when included in the saved bar. Every host supplies the time; the battery
+appears where the system reports one, which on the web means Chromium-based browsers. Both have editable placeholders in the
 builder while windowed; battery also has a placeholder on devices without one.
 Fullscreen is a Web-only title-bar component. Native shells keep F11 and View → Full screen,
 but exclude the tile from their bar, overflow menus and palette, including when

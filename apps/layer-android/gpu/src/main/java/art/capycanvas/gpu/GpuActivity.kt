@@ -16,6 +16,7 @@ class GpuActivity : Activity() {
         super.onCreate(savedInstanceState)
         System.loadLibrary("layer_android_gpu")
         SystemMemory.attach(this)
+        SystemStatus.attach(this)
         val debuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         val storageOverride = if (debuggable) validatedSandboxPath(intent?.getStringExtra("capy_storage_dir")) else null
         val galleryFolder = if (debuggable) intent?.getStringExtra("capy_gallery_folder") else null

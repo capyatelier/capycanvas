@@ -229,6 +229,10 @@ impl HostServices for FixtureServices {
         CanvasPlatform::test()
     }
 
+    fn system_status(&self) -> Option<crate::SystemStatus> {
+        None
+    }
+
     fn workspace_store(&self) -> Option<layer_workspace::HostStore> {
         self.1.pass();
         self.2.and(self.0.as_ref()).and_then(|roots| layer_workspace::HostStore::shared(&roots.workspaces()).ok())

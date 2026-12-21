@@ -140,6 +140,22 @@ mod host {
             WindowControlOrder::from_decoration_layout("")
         }
 
+        fn system_status(&self) -> Option<layer_ui_owner::SystemStatus> {
+            let battery = ctk_apple::internal_battery().and_then(|power| layer_ui::Battery::from_readings(&[layer_ui::BatteryReading {
+                fraction: power.fraction,
+                full_wh: None,
+                charge: if power.charged {
+                    layer_ui::BatteryCharge::Full
+                } else if power.charging {
+                    layer_ui::BatteryCharge::Charging
+                } else {
+                    layer_ui::BatteryCharge::Discharging
+                },
+                low: power.low,
+            }]));
+            Some(layer_ui_owner::SystemStatus { clock_text: Some(ctk_apple::local_time_text()), battery })
+        }
+
         fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {
             canvas::platform()
         }

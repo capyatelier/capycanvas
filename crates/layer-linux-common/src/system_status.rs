@@ -8,8 +8,8 @@ pub fn twelve_hour(preference: Option<&str>, locale_format: &str) -> bool {
     }
 }
 
-pub fn local_clock(preference: Option<&str>) -> Option<(String, std::time::Duration)> {
-    use std::{ffi::CStr, mem::MaybeUninit, time::Duration};
+pub fn local_clock(preference: Option<&str>) -> Option<String> {
+    use std::{ffi::CStr, mem::MaybeUninit};
     unsafe {
         let sampled = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
         let now: libc::time_t = sampled.as_secs().try_into().ok()?;
@@ -34,8 +34,6 @@ pub fn local_clock(preference: Option<&str>) -> Option<(String, std::time::Durat
         };
         let clock = std::str::from_utf8(&text[..length]).ok()?.trim();
         if clock.is_empty() { return None; }
-        let clock = if twelve { clock.trim_start_matches('0') } else { clock };
-        let millis = sampled.as_millis();
-        Some((clock.to_owned(), Duration::from_millis((60_000 - millis % 60_000) as u64)))
+        Some(if twelve { clock.trim_start_matches('0') } else { clock }.to_owned())
     }
 }

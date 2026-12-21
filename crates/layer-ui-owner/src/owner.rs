@@ -60,7 +60,7 @@ use web_time::{SystemTime, UNIX_EPOCH};
 
 const WORKSPACE_TICK_SPACING: Duration = Duration::from_millis(250);
 
-fn wall_now_ms() -> u64 {
+pub(crate) fn wall_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -10125,6 +10125,7 @@ mod tests {
                 layer_canvas_host::platform::CanvasPlatform::test()
             }
             fn workspace_store(&self) -> Option<layer_workspace::HostStore> { None }
+            fn system_status(&self) -> Option<crate::SystemStatus> { None }
         }
         let payload = DefaultHost.workspace_import_payload(&file);
         assert_eq!(reads.load(Ordering::SeqCst), 0, "constructing workspace import payload must not read file");

@@ -269,7 +269,7 @@ pub trait HostServices: Send + Sync + 'static {
     fn workspace_owner(&self) -> layer_workspace::Owner {
         layer_workspace::Owner::fresh()
     }
-    fn system_status(&self) -> Option<(SystemStatus, std::time::Duration)> { None }
+    fn system_status(&self) -> Option<SystemStatus>;
     fn window_control_order(&self) -> Option<ctk::WindowControlOrder> { None }
     fn storage_roots(&self) -> Result<Option<layer_host::StorageRoots>, String> {
         Ok(None)

@@ -76,13 +76,12 @@ impl HostServices for LinuxHostServices {
         preferred_window_control_order()
     }
 
-    fn system_status(&self) -> Option<(layer_ui_owner::SystemStatus, std::time::Duration)> {
+    fn system_status(&self) -> Option<layer_ui_owner::SystemStatus> {
         let preference = portal_clock_preference();
-        let (clock, delay) = layer_linux_common::system_status::local_clock(preference.as_deref())?;
-        Some((layer_ui_owner::SystemStatus {
-            clock_text: Some(clock),
+        Some(layer_ui_owner::SystemStatus {
+            clock_text: Some(layer_linux_common::system_status::local_clock(preference.as_deref())?),
             battery: layer_linux_common::system_status::power::read(Path::new("/sys/class/power_supply")),
-        }, delay))
+        })
     }
 
     fn canvas_platform(&self) -> layer_linux_common::canvas::CanvasPlatform {
