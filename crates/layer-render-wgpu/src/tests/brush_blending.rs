@@ -1062,8 +1062,9 @@ fn engine_generated_opacity_keeps_later_opaque_pigment_changes_inside_the_stroke
         let mut canvas=Canvas::new(DocumentColor {depth:if space==BlendSpace::Linear {SampleDepth::F32} else {SampleDepth::U8},..Default::default()},space,None);
         if let Some(color)=background {canvas.fill(canvas.base,color);}
         let before=canvas.composite()[center];brush.opacity=opacity;
-        let mut style=DabStyle::for_brush(&brush,StrokeTool::Brush);assert_eq!(style.execution,BrushExecution::Dry);
-        style.wet_mix.dilution=1.;canvas.styled_stroke(7,style,&dabs,chunk);let actual=canvas.composite()[center];
+        let mut style=DabStyle::for_brush(&brush,StrokeTool::Brush);style.blend_space=space;
+        assert!(style.is_stamp() && !style.stamp_wet_mix(),"{space:?}: a dry stamp stroke");
+        canvas.styled_stroke(7,style.clone(),&dabs,chunk);let actual=canvas.composite()[center];
         let expected:[f64;4]=std::array::from_fn(|c|before[c]*(1.-f64::from(opacity))+
             if c==3 {f64::from(opacity)} else {
                 let color=f64::from(last.color_rgba_linear[c]);
@@ -1076,10 +1077,9 @@ fn engine_generated_opacity_keeps_later_opaque_pigment_changes_inside_the_stroke
             let mut preview=Canvas::new(DocumentColor {depth:if space==BlendSpace::Linear {SampleDepth::F32} else {SampleDepth::U8},..Default::default()},space,None);
             if let Some(color)=background {preview.fill(preview.base,color);}
             let send=|canvas:&mut Canvas,batch_dabs:&[Dab],kind,start,end| {
-                let mut style=DabStyle::for_brush(&brush,StrokeTool::Brush);style.blend_space=space;style.wet_mix.dilution=1.;
                 let damage=batch_dabs.iter().fold(Rect::EMPTY,|r,d|r.union(d.bounds()));
                 let batch=DabBatch {stroke_id:StrokeId(7),dab_count:batch_dabs.len() as u32,kind,stroke_start:start,stroke_end:end,
-                    ..crate::test_support::dab_batch(canvas.base,style,damage)};
+                    ..crate::test_support::dab_batch(canvas.base,style.clone(),damage)};
                 crate::test_support::submit_ready(&mut canvas.r, FramePacket {dabs:batch_dabs,dab_batches:std::slice::from_ref(&batch),
                     blend_space:space,..packet(canvas.document.scene(),canvas.extent)}).unwrap();
             };
@@ -1087,7 +1087,19 @@ fn engine_generated_opacity_keeps_later_opaque_pigment_changes_inside_the_stroke
             off_center.center = Point { x: 8.5, y: 8.5 };
             off_center.radii = [4.0, 4.0];
             send(&mut preview,&[first, off_center],DabBatchKind::Persistent,true,false);let committed=preview.pixels();
+            if background.is_none() {
+                let laid:[f64;4]=std::array::from_fn(|c| if c==3 {0.4} else {
+                    let color=f64::from(first.color_rgba_linear[c]);
+                    (if space==BlendSpace::Perceptual {RgbSpace::Srgb.encode(color)} else {color})*0.4
+                });
+                for c in 0..4 {assert!((committed[center][c]-laid[c]).abs()<if space==BlendSpace::Linear {0.00001} else {0.004},
+                    "{space:?}: the first pigment lays at the stroke's Opacity: {:?} vs {laid:?}",committed[center]);}
+            }
             send(&mut preview,&[last],DabBatchKind::Preview,false,false);let predicted=preview.pixels();
+            if background.is_none() {
+                assert!(predicted[center][0]<committed[center][0]-0.3 && (predicted[center][3]-0.4).abs()<0.004,
+                    "{space:?}: prediction repaints the first pigment at the same Opacity: {:?} after {:?}",predicted[center],committed[center]);
+            }
             for c in 0..4 {assert!((predicted[center][c]-actual[c]).abs()<0.00002,"{space:?}: pigment prediction {:?} vs {actual:?}",predicted[center]);}
             assert_eq!(preview.composite(),committed,"{space:?}: cancel pigment prediction");
             send(&mut preview,&[last],DabBatchKind::Persistent,false,true);
