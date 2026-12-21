@@ -334,7 +334,7 @@ fn split_cfg(list: &str) -> Vec<String> {
     items
 }
 
-fn browser_lines(path: &Path, modules: &mut Vec<PathBuf>) -> Vec<String> {
+fn cfg_lines(path: &Path, modules: &mut Vec<PathBuf>, keep_cfg: fn(&str) -> bool) -> Vec<String> {
     let text = std::fs::read_to_string(path).unwrap();
     let dir = if path.file_name().is_some_and(|name| name == "lib.rs" || name == "mod.rs" || name == "main.rs") {
         path.parent().unwrap().to_path_buf()
@@ -351,7 +351,7 @@ fn browser_lines(path: &Path, modules: &mut Vec<PathBuf>) -> Vec<String> {
             continue;
         }
         if let Some(predicate) = trimmed.strip_prefix("#[cfg(").and_then(|rest| rest.strip_suffix(")]")) {
-            excluded |= !browser_cfg(predicate);
+            excluded |= !keep_cfg(predicate);
             continue;
         }
         if let Some(file) = trimmed.strip_prefix("#[path").and_then(|rest| rest.split('"').nth(1)) {
@@ -386,7 +386,7 @@ fn g10_no_browser_turn_blocks_on_work_a_later_turn_does() {
         let source = root.join(krate).join("src");
         let mut modules = vec![if source.join("lib.rs").exists() { source.join("lib.rs") } else { source.join("main.rs") }];
         while let Some(file) = modules.pop() {
-            let hits: usize = browser_lines(&file, &mut modules).iter().map(|line| count(line, &BLOCKING_WAITS)).sum();
+            let hits: usize = cfg_lines(&file, &mut modules, browser_cfg).iter().map(|line| count(line, &BLOCKING_WAITS)).sum();
             if hits > 0 { found.insert(file.strip_prefix(root).unwrap().to_string_lossy().into_owned(), hits); }
         }
         let manifest = std::fs::read_to_string(root.join(krate).join("Cargo.toml")).unwrap();
@@ -684,5 +684,68 @@ fn g22_drag_claims_use_named_roles() {
     ] {
         assert_eq!(raw_drag_claim(allowed), 0, "{allowed}");
         assert_eq!(direct_surface_claim(allowed), 0, "{allowed}");
+    }
+}
+
+const ASSET_AND_PIPELINE_SCOPE: [&str; 10] = [
+    "layer-ui", "layer-ui-owner", "layer-ui-kit", "layer-ui-app", "layer-canvas-host",
+    "layer-core", "layer-host", "layer-render", "layer-render-wgpu", "ctk-render",
+];
+
+const ASSET_AND_PIPELINE_ALLOW: [(&str, usize, &str); 11] = [
+    ("layer-ui/src/paper_library.rs", 1, "stored_tip host storage helper"),
+    ("layer-core/src/tip_masks.rs", 1, "builtin_tip_pixels decodes embedded builtin tip PNGs"),
+    ("layer-host/src/papers.rs", 1, "host storage worker decodes stored tip PNGs"),
+    ("layer-host/src/brush_files/abr.rs", 1, "host ABR import worker decodes tip PNGs"),
+    ("layer-render-wgpu/src/builtin_masks.rs", 1, "builtin tip preparation traces mask_outline once"),
+    ("layer-render-wgpu/src/lib.rs", 2, "GPU worker traces MaskAsset::outline and copies raw prepare_asset rows"),
+    ("layer-render-wgpu/src/deferred.rs", 2, "native immediate pipeline compiler"),
+    ("layer-render-wgpu/src/pipeline_device.rs", 4, "native immediate pipeline device wrapper"),
+    ("layer-render-wgpu/src/present.rs", 1, "desktop rounded-window CornerMask pipeline"),
+    ("ctk-render/src/composed.rs", 1, "native immediate composed pipeline fallback"),
+    ("ctk-render/src/pipeline_host.rs", 1, "native ImmediatePipelines compiler"),
+];
+
+fn non_test_cfg(predicate: &str) -> bool {
+    let predicate = predicate.trim();
+    let args = |name: &str| predicate.strip_prefix(name).and_then(|r| r.strip_prefix('(')).and_then(|r| r.strip_suffix(')')).map(split_cfg);
+    if let Some(items) = args("all") { return items.iter().all(|item| non_test_cfg(item)); }
+    if let Some(items) = args("any") { return items.iter().any(|item| non_test_cfg(item)); }
+    !matches!(predicate, "test" | "feature = \"test-support\"")
+}
+
+fn asset_or_sync_pipeline_calls(line: &str) -> usize {
+    let code = line.split("//").next().unwrap_or(line).trim_start();
+    if code.starts_with("pub fn ") || code.starts_with("fn ") || code.starts_with("pub(crate) fn ") || code.starts_with("pub(super) fn ") { 0 }
+    else { count(code, &["decode_tip_png(", "mask_outline(", "copy_rows(", ".create_compute_pipeline(", "::create_compute_pipeline(", ".create_render_pipeline(", "::create_render_pipeline("]) }
+}
+
+#[test]
+fn g23_ui_owner_and_proxy_never_run_asset_cpu_work_or_sync_pipelines() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut found = BTreeMap::new();
+    for krate in ASSET_AND_PIPELINE_SCOPE {
+        let src = workspace.join(krate).join("src");
+        let mut modules = vec![if src.join("lib.rs").exists() { src.join("lib.rs") } else { src.join("main.rs") }];
+        while let Some(file) = modules.pop() {
+            let hits: usize = cfg_lines(&file, &mut modules, non_test_cfg).iter().map(|line| asset_or_sync_pipeline_calls(line)).sum();
+            if hits > 0 { found.insert(file.strip_prefix(workspace).unwrap().to_string_lossy().into_owned(), hits); }
+        }
+    }
+    assert_allowed("G23 decode_tip_png, mask_outline, copy_rows, or sync pipeline creation outside worker/preparation files", found, &ASSET_AND_PIPELINE_ALLOW);
+    for krate in ["layer-ui", "layer-ui-app"] {
+        let manifest = std::fs::read_to_string(workspace.join(krate).join("Cargo.toml")).unwrap();
+        let mut section = String::new();
+        for line in manifest.lines() {
+            if line.starts_with('[') { section = line.to_owned(); }
+            let dep_section = section == "[dependencies]" || (section.ends_with(".dependencies]") && !section.contains("dev-dependencies") && !section.contains("build-dependencies"));
+            assert!(!(dep_section && (line.starts_with("wgpu") || line.starts_with("layer-render-wgpu"))), "G23 {krate} must not depend on wgpu or layer-render-wgpu in {section}");
+        }
+    }
+    for planted in ["layer_core::tip_masks::decode_tip_png(b)?;", "layer_render::mask_outline(w, h, w, &p);", "ProjectAsset::copy_rows([w, h], fmt, w, b)?;", "device.create_compute_pipeline(&desc);", "device.create_render_pipeline(&desc);"] {
+        assert_eq!(asset_or_sync_pipeline_calls(planted), 1, "{planted}");
+    }
+    for allowed in ["device.create_compute_pipeline_async(&desc);", "device.create_render_pipeline_async(&desc);", "ProjectAsset::from_packed([w, h], fmt, pixels)?;", "pub fn decode_tip_png(bytes: &[u8]) -> Result<(), String> {"] {
+        assert_eq!(asset_or_sync_pipeline_calls(allowed), 0, "{allowed}");
     }
 }
