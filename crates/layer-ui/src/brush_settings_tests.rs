@@ -1328,8 +1328,8 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                 second.tip = layer_core::BrushTip::Mask(asset);
             }
             if id == tool_settings::TAPER {
-                setup.taper = setup.taper.for_input(false);
-                edited.taper = edited.taper.for_input(false);
+                setup.taper = setup.taper_for_input(false);
+                edited.taper = edited.taper_for_input(false);
             }
 
             let paints_without_path = edited.second_tip.as_ref().is_some_and(|second| id == "second_mode" && !second.mode.follows_path());

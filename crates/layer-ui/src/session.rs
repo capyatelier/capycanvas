@@ -13433,7 +13433,7 @@ mod tests {
         let mut active = original.clone();
         let [a, b, ..] = s.state.camera.document_to_surface();
         active.stabilization.input_scale = a.hypot(b);
-        active.taper = active.taper.for_input(true);
+        active.taper = active.taper_for_input(true);
         let enabled: Vec<_> = s.state.commands.iter().map(|c| c.enabled).collect();
         s.pen(event(&s, 1, PenPhase::Down, 1.0));
         s.frame(10_000_000, 18_000_000).unwrap();
@@ -13549,7 +13549,7 @@ mod tests {
         let mut active = original.clone();
         let [a, b, ..] = s.state.camera.document_to_surface();
         active.stabilization.input_scale = a.hypot(b);
-        active.taper = active.taper.for_input(true);
+        active.taper = active.taper_for_input(true);
         s.pen(event(&s, 1, PenPhase::Down, 1.0));
         s.frame(10_000_000, 18_000_000).unwrap();
         for (id, value) in [("flow", 0.35), ("spacing", 0.2), ("size_jitter", 0.3)] {

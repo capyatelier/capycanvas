@@ -504,7 +504,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             StampPurpose::Taper => {
                 brush.diameter = TAPER_PREVIEW_DIAMETER;
                 brush.stabilization.strength = 0.;
-                brush.taper = brush.taper.for_input(false);
+                brush.taper = brush.taper_for_input(false);
                 let length = taper_preview_widths(&brush.taper) * TAPER_PREVIEW_DIAMETER;
                 let mut step = 1f32;
                 loop {

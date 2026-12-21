@@ -741,7 +741,7 @@ pub(crate) fn resolve_live_brush_and_style(
     if let Some(bristles) = brush.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
         bristles.streak_rgba_linear = editable.contact.secondary_color_linear;
     }
-    brush.taper = brush.taper.for_input(editable.tool_is_pen);
+    brush.taper = brush.taper_for_input(editable.tool_is_pen);
     if !editable.effective_tilt
         && let Some(contact) = &mut brush.contact
     {

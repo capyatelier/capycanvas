@@ -1,5 +1,5 @@
 use super::taper::can_taper;
-use layer_core::{BrushSnapshot, BrushTarget, MAX_BRUSH_DIAMETER, OrderedStrokeContext, Point};
+use layer_core::{BrushSnapshot, BrushTarget, CONTACT_POOL_EDGE, MAX_BRUSH_DIAMETER, OrderedStrokeContext, Point};
 use layer_render::Dab;
 use std::collections::VecDeque;
 
@@ -26,7 +26,7 @@ impl BreakupResponse {
         let contact = brush.contact.unwrap();
         let diameter = OrderedStrokeContext::apply_diameter_scale(brush.resolved_diameter(), diameter_scale).max(0.01);
         let threshold = (contact.breakup_speed * diameter).max(1e-4);
-        let max_boundary = 1.0 + 0.75 * contact.edge_roughness + 0.12 * contact.pooling;
+        let max_boundary = 1.0 + 0.75 * contact.edge_roughness + CONTACT_POOL_EDGE * contact.pooling;
         let retain_diam = breakup_retain_diameters(brush, diameter_scale, diameter, max_boundary);
         Self {
             amount: contact.breakup,

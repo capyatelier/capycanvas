@@ -4172,7 +4172,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             && event.tilt_radians == [0.; 2]
             && brush.contact.is_some_and(|contact| contact.dry.is_some());
         let exact = event.flags.contains(SampleFlags::EXACT);
-        let taper = brush.taper.for_input(event.tool.is_pen() || exact);
+        let taper = brush.taper_for_input(event.tool.is_pen() || exact);
         let scale = input_scale.map(|scale| scale.max(f32::EPSILON));
         if !untilted
             && !exact
@@ -11239,7 +11239,7 @@ mod tests {
             let events: Vec<_> = circle(240).into_iter().map(|sample| PenEvent { tool, ..sample }).collect();
             draw_tapered(&mut engine, &mut input, &events, 4, |_, _| {});
             let expected = if tapered {
-                layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [5.; 2], pointiness: 0.5, ..auto }
+                layer_core::BrushTaper { mode: layer_core::TaperMode::Auto, fixed_widths: [5.; 2], pointiness: 0.5, ..auto }
             } else {
                 layer_core::BrushTaper { mode: layer_core::TaperMode::Off, ..auto }
             };
@@ -11250,89 +11250,195 @@ mod tests {
     }
 
     #[test]
-    fn ink_breakup_curved_landing_preview_prefixes_match_commit_dabs() {
-        let (mut input, mut engine) = engine("breakup-landing", 1024, 512);
-        let mut brush = default_brush(DefaultBrushPreset::Fude);
-        brush.diameter = 72.0;
-        brush.stabilization.strength = 0.25;
-        brush.taper = layer_core::BrushTaper {
-            mode: layer_core::TaperMode::Fixed,
-            fixed_widths: [6.0, 6.0],
-            ..Default::default()
-        };
-        brush.contact.as_mut().unwrap().breakup = 0.6;
-        brush.contact.as_mut().unwrap().breakup_speed = 8.0;
-        engine.set_brush(brush).unwrap();
-        engine
-            .set_instant_feedback(InstantFeedbackConfig {
-                enabled: true,
-                use_platform_prediction: false,
+    fn ink_breakup_and_pooling_curved_landing_preview_prefixes_match_commit_dabs() {
+        for (preset, breakup) in [
+            (DefaultBrushPreset::Fude, 0.6),
+            (DefaultBrushPreset::WetInk, 0.0),
+            (DefaultBrushPreset::WetInk, 0.6),
+        ] {
+            let (mut input, mut engine) = engine("breakup-landing", 1024, 512);
+            let mut brush = default_brush(preset);
+            brush.diameter = 72.0;
+            brush.stabilization.strength = 0.25;
+            brush.taper = layer_core::BrushTaper {
+                mode: layer_core::TaperMode::Fixed,
+                fixed_widths: [6.0, 6.0],
                 ..Default::default()
-            })
-            .unwrap();
-
-        let mut clock = 1_000_000_000u64;
-        for i in 0..=80usize {
-            let t = i as f32 / 80.0;
-            let pos = [80.0 + 480.0 * t, 256.0 + 40.0 * (std::f32::consts::TAU * t).sin()];
-            let pressure = 0.35 + 0.65 * (std::f32::consts::PI * t).sin().max(0.0);
-            if i > 0 {
-                clock += if i < 20 { 80_000_000 } else { 5_000_000 };
-            }
-            let phase = if i == 0 {
-                PenPhase::Down
-            } else if i == 80 {
-                PenPhase::Up
-            } else {
-                PenPhase::Move
             };
-            input
-                .push(PenEvent {
-                    device_id: 1,
-                    sequence: i as u64 + 1,
-                    timestamp_ns: clock,
-                    view_revision: 0,
-                    surface_position: Point { x: pos[0], y: pos[1] },
-                    pressure,
-                    tilt_radians: [0.0, 0.0],
-                    twist_radians: 0.0,
-                    distance: 0.0,
-                    phase,
-                    tool: ToolKind::Pen,
-                    flags: SampleFlags::PRIMARY,
+            brush.contact.as_mut().unwrap().breakup = breakup;
+            brush.contact.as_mut().unwrap().breakup_speed = 8.0;
+            engine.set_brush(brush).unwrap();
+            engine
+                .set_instant_feedback(InstantFeedbackConfig {
+                    enabled: true,
+                    use_platform_prediction: false,
+                    ..Default::default()
                 })
                 .unwrap();
-            if i % 4 == 3 {
-                engine.render_frame_for(clock, clock + 5_000_000).unwrap();
-            }
-        }
 
-        let mut landing_frames: Vec<(usize, Vec<layer_render::Dab>)> = Vec::new();
-        for _ in 0..200 {
-            clock += 5_000_000;
-            engine.render_frame_for(clock, clock + 5_000_000).unwrap();
-            if !engine.backend.preview.is_empty() {
-                landing_frames.push((engine.backend.persistent.len(), engine.backend.preview.clone()));
+            let mut clock = 1_000_000_000u64;
+            for i in 0..=80usize {
+                let t = i as f32 / 80.0;
+                let pos = [80.0 + 480.0 * t, 256.0 + 40.0 * (std::f32::consts::TAU * t).sin()];
+                let pressure = 0.35 + 0.65 * (std::f32::consts::PI * t).sin().max(0.0);
+                if i > 0 {
+                    clock += if i < 20 { 80_000_000 } else { 5_000_000 };
+                }
+                let phase = if i == 0 {
+                    PenPhase::Down
+                } else if i == 80 {
+                    PenPhase::Up
+                } else {
+                    PenPhase::Move
+                };
+                input
+                    .push(PenEvent {
+                        device_id: 1,
+                        sequence: i as u64 + 1,
+                        timestamp_ns: clock,
+                        view_revision: 0,
+                        surface_position: Point { x: pos[0], y: pos[1] },
+                        pressure,
+                        tilt_radians: [0.0, 0.0],
+                        twist_radians: 0.0,
+                        distance: 0.0,
+                        phase,
+                        tool: ToolKind::Pen,
+                        flags: SampleFlags::PRIMARY,
+                    })
+                    .unwrap();
+                if i % 4 == 3 {
+                    engine.render_frame_for(clock, clock + 5_000_000).unwrap();
+                }
             }
-            if !engine.has_pending_input() && !engine.has_pending_document_edits() && engine.backend.preview.is_empty() {
-                break;
+
+            let mut landing_frames: Vec<(usize, Vec<layer_render::Dab>)> = Vec::new();
+            for _ in 0..200 {
+                clock += 5_000_000;
+                engine.render_frame_for(clock, clock + 5_000_000).unwrap();
+                if !engine.backend.preview.is_empty() {
+                    landing_frames.push((engine.backend.persistent.len(), engine.backend.preview.clone()));
+                }
+                if !engine.has_pending_input() && !engine.has_pending_document_edits() && engine.backend.preview.is_empty() {
+                    break;
+                }
+            }
+            assert!(landing_frames.len() >= 2, "expected multiple revealed landing preview frames ({})", landing_frames.len());
+            let committed = &engine.backend.persistent;
+            assert!(!committed.is_empty());
+            for (idx, (persistent_len, preview)) in landing_frames.iter().enumerate() {
+                assert_eq!(
+                    *persistent_len + preview.len(),
+                    committed.len(),
+                    "{preset:?} breakup {breakup}: landing frame {idx}: preview + persistent count matches committed ({persistent_len} + {} vs {})",
+                    preview.len(),
+                    committed.len()
+                );
+                assert_eq!(
+                    preview.as_slice(),
+                    &committed[*persistent_len..],
+                    "{preset:?} breakup {breakup}: landing frame {idx}: revealed preview dabs must match committed dabs bit-for-bit"
+                );
             }
         }
-        assert!(landing_frames.len() >= 2, "expected multiple revealed landing preview frames ({})", landing_frames.len());
-        let committed = &engine.backend.persistent;
-        assert!(!committed.is_empty());
-        for (idx, (persistent_len, preview)) in landing_frames.iter().enumerate() {
-            assert_eq!(
-                *persistent_len + preview.len(),
-                committed.len(),
-                "landing frame {idx}: preview + persistent count matches committed ({persistent_len} + {} vs {})",
-                preview.len(),
-                committed.len()
-            );
-            assert_eq!(
-                preview.as_slice(),
-                &committed[*persistent_len..],
-                "landing frame {idx}: revealed preview dabs must match committed dabs bit-for-bit"
+    }
+
+    #[test]
+    fn auto_taper_speed_shaped_ends_match_replay_across_gestures() {
+        let auto = layer_core::BrushTaper { mode: layer_core::TaperMode::Auto, ..Default::default() };
+        for feedback in [false, true] {
+            let (mut input, mut engine) = tapered_engine(auto, feedback);
+            let make_mouse = |seq: u64, phase: PenPhase, x: f32, t_ns: u64| {
+                let mut e = event(seq, phase, x);
+                e.tool = ToolKind::Mouse;
+                e.surface_position.y = 512.0;
+                e.pressure = 1.0;
+                e.timestamp_ns = t_ns;
+                e
+            };
+            let flick: Vec<_> = (0..=48)
+                .map(|i| {
+                    let phase = if i == 0 { PenPhase::Down } else if i == 48 { PenPhase::Up } else { PenPhase::Move };
+                    make_mouse(i + 1, phase, 100.0 + i as f32 * 8.0, 1_000_000_000 + i * 6_000_000)
+                })
+                .collect();
+            let live_flick = draw_tapered(&mut engine, &mut input, &flick, 4, |_, _| {});
+            let flick_end_r = engine.backend.persistent.last().unwrap().radii[0];
+            assert_matches_replay(&mut engine, &live_flick);
+
+            let (mut input, mut engine) = tapered_engine(auto, feedback);
+            let mut stop: Vec<_> = (0..=48)
+                .map(|i| {
+                    let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+                    make_mouse(i + 1, phase, 100.0 + i as f32 * 8.0, 2_000_000_000 + i * 6_000_000)
+                })
+                .collect();
+            let tail = *stop.last().unwrap();
+            for step in 1..=4u64 {
+                let phase = if step == 4 { PenPhase::Up } else { PenPhase::Move };
+                stop.push(PenEvent {
+                    sequence: tail.sequence + step,
+                    phase,
+                    timestamp_ns: tail.timestamp_ns + step * 35_000_000,
+                    ..tail
+                });
+            }
+            let live_stop = draw_tapered(&mut engine, &mut input, &stop, 4, |_, _| {});
+            let stop_end_r = engine.backend.persistent.last().unwrap().radii[0];
+            assert_matches_replay(&mut engine, &live_stop);
+
+            assert!(flick_end_r < 2.5, "feedback={feedback}: mouse flick tapers sharply ({flick_end_r})");
+            assert!(stop_end_r > 8.5, "feedback={feedback}: mouse stop-then-lift keeps round cap ({stop_end_r})");
+        }
+    }
+
+    #[test]
+    fn wet_ink_live_mouse_stop_hold_flares_across_taper_slices_and_matches_replay() {
+        for feedback in [false, true] {
+            let (mut input, mut engine) = engine("wet-ink-live-pool", 1024, 1024);
+            let mut brush = default_brush(DefaultBrushPreset::WetInk);
+            brush.stabilization.strength = 0.1;
+            brush.taper.mode = layer_core::TaperMode::Auto;
+            engine.set_brush(brush).unwrap();
+            engine.set_instant_feedback(InstantFeedbackConfig { enabled: feedback, use_platform_prediction: false, ..Default::default() }).unwrap();
+            let mut stop: Vec<_> = (0..=48u64)
+                .map(|i| {
+                    let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+                    let mut e = event(i + 1, phase, 100.0 + i as f32 * 8.0);
+                    e.tool = ToolKind::Mouse;
+                    e.surface_position.y = 512.0;
+                    e.pressure = 1.0;
+                    e.timestamp_ns = 2_000_000_000 + i * 16_000_000;
+                    e
+                })
+                .collect();
+            let tail = *stop.last().unwrap();
+            for step in 1..=12u64 {
+                let phase = if step == 12 { PenPhase::Up } else { PenPhase::Move };
+                stop.push(PenEvent {
+                    sequence: tail.sequence + step,
+                    phase,
+                    timestamp_ns: tail.timestamp_ns + step * 35_000_000,
+                    ..tail
+                });
+            }
+            let live = draw_tapered(&mut engine, &mut input, &stop, 4, |_, _| {});
+            let body_r = engine.backend.persistent.iter()
+                .filter(|d| (260.0..340.0).contains(&d.center.x))
+                .map(|d| d.radii[0])
+                .fold(0.0_f32, f32::max);
+            let fillet_r = engine.backend.persistent.iter()
+                .filter(|d| (454.0..470.0).contains(&d.center.x))
+                .map(|d| d.radii[0])
+                .fold(0.0_f32, f32::max);
+            let peak_r = engine.backend.persistent.iter()
+                .filter(|d| d.center.x >= 478.0)
+                .map(|d| d.radii[0])
+                .fold(0.0_f32, f32::max);
+            assert_matches_replay(&mut engine, &live);
+            assert!(
+                fillet_r > body_r * 1.10 && peak_r > fillet_r,
+                "feedback={feedback}: live mouse stop-hold-lift must flare smoothly across slices: body={body_r} fillet={fillet_r} peak={peak_r}"
             );
         }
     }
@@ -11387,7 +11493,7 @@ mod tests {
         for (tool, tapered) in [(ToolKind::Pen, false), (ToolKind::Mouse, true), (ToolKind::Finger, true)] {
             let events: Vec<_> = circle(160).into_iter().map(|sample| PenEvent { tool, ..sample }).collect();
             draw_tapered(&mut auto_engine, &mut input, &events, 4, |_, _| {});
-            assert_eq!(auto_engine.completed_stroke.as_ref().unwrap().brush.taper.mode == layer_core::TaperMode::Fixed, tapered, "{tool:?}");
+            assert_eq!(auto_engine.completed_stroke.as_ref().unwrap().brush.taper.mode == layer_core::TaperMode::Auto, tapered, "{tool:?}");
         }
 
         for (correction, kept) in [((0.7, 20.), true), ((0.5, 22.), false)] {

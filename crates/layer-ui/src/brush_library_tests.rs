@@ -2206,6 +2206,43 @@ fn choosing_brush_from_mixed_set_activates_its_own_tool() {
 }
 
 #[test]
+fn copies_of_stock_brushes_keep_their_auto_taper_ends() {
+    for (preset, mode) in [(DefaultBrushPreset::Airbrush, layer_core::TaperMode::Fixed), (DefaultBrushPreset::GPen, layer_core::TaperMode::Auto)] {
+        let mut s = open_brush_library(preset);
+        brush_settings(&mut s, crate::BrushSettingsAction::Duplicate).unwrap();
+        let copy = s.state.brush.preset;
+        assert_ne!(copy, preset as u32);
+        let brush = s.tools.brush(copy).unwrap();
+        assert_eq!(brush.taper.mode, layer_core::TaperMode::Auto, "{preset:?}");
+        assert_eq!(brush.taper_for_input(false).mode, mode, "{preset:?}");
+    }
+}
+
+#[test]
+fn own_brush_options_keep_the_presets_auto_taper_ends() {
+    let options = layer_core::BrushOptions { screen_size: true, ..Default::default() };
+    for (preset, mode) in [(DefaultBrushPreset::Airbrush, layer_core::TaperMode::Fixed), (DefaultBrushPreset::GPen, layer_core::TaperMode::Auto)] {
+        let brush = crate::tools::ToolMemory::configured(
+            preset as u32,
+            crate::tools::defaults(preset),
+            &Default::default(),
+            None,
+            &Default::default(),
+            &Default::default(),
+            None,
+            Default::default(),
+            None,
+            Some(&options),
+            layer_core::color::RgbSpace::Srgb,
+        )
+        .unwrap();
+        assert!(brush.options.as_ref().is_some_and(|own| own.screen_size), "{preset:?}");
+        assert_eq!(brush.taper_for_input(false).mode, mode, "{preset:?}");
+        assert_eq!(brush.taper_for_input(true).mode, layer_core::TaperMode::Off, "{preset:?}");
+    }
+}
+
+#[test]
 fn duplicate_brush_lands_beside_its_source() {
     use crate::{BrushLibraryAction, BrushSettingsAction, ResolvedLibrary, SetKey};
 

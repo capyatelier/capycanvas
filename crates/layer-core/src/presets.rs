@@ -176,7 +176,7 @@ impl DefaultBrushPreset {
 /// Returns a complete immutable preset snapshot. Callers may override color,
 /// diameter, and opacity before beginning a stroke.
 pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
-    match preset {
+    let mut brush = match preset {
         DefaultBrushPreset::Pencil | DefaultBrushPreset::PointyPencil | DefaultBrushPreset::ShadingPencil
         | DefaultBrushPreset::GrainPencil | DefaultBrushPreset::Woodless | DefaultBrushPreset::Mechanical
         | DefaultBrushPreset::ColorLead | DefaultBrushPreset::Charcoal | DefaultBrushPreset::DeepCharcoal
@@ -765,7 +765,23 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 wet_mix: BrushWetMix { pull: 0.5, mix_space: ColorMixSpace::Paint, ..BrushWetMix::default() },
             })
         },
+    };
+    if matches!(
+        preset,
+        DefaultBrushPreset::Airbrush
+            | DefaultBrushPreset::DeepCharcoal
+            | DefaultBrushPreset::LightCharcoal
+            | DefaultBrushPreset::FlyingWhite
+            | DefaultBrushPreset::Sketcher
+            | DefaultBrushPreset::Smoky
+            | DefaultBrushPreset::PowderPastel
+            | DefaultBrushPreset::Scumble
+            | DefaultBrushPreset::SprayCan
+            | DefaultBrushPreset::Spatter
+    ) {
+        brush.fixed_auto_taper = true;
     }
+    brush
 }
 
 #[derive(Clone, Copy)]
@@ -1059,6 +1075,47 @@ const fn stroke_turn() -> BrushMapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ten_presets_keep_fixed_auto_ends_through_saved_brushes() {
+        use crate::{BrushOptions, BrushTaper, TaperMode};
+        let fixed = [
+            DefaultBrushPreset::Airbrush,
+            DefaultBrushPreset::DeepCharcoal,
+            DefaultBrushPreset::LightCharcoal,
+            DefaultBrushPreset::FlyingWhite,
+            DefaultBrushPreset::Sketcher,
+            DefaultBrushPreset::Smoky,
+            DefaultBrushPreset::PowderPastel,
+            DefaultBrushPreset::Scumble,
+            DefaultBrushPreset::SprayCan,
+            DefaultBrushPreset::Spatter,
+        ];
+        for preset in DefaultBrushPreset::ALL {
+            let mut brush = default_brush(preset);
+            brush.taper.mode = TaperMode::Auto;
+            let mode = if fixed.contains(&preset) { TaperMode::Fixed } else { TaperMode::Auto };
+            let expected = BrushTaper { mode, fixed_widths: [BrushTaper::AUTO_WIDTHS; 2], pointiness: BrushTaper::AUTO_POINTINESS, ..brush.taper };
+            assert_eq!(brush.taper_for_input(false), expected, "{preset:?}");
+            assert_eq!(brush.taper_for_input(true).mode, TaperMode::Off, "{preset:?}");
+            let read: BrushSnapshot = serde_json::from_slice(&serde_json::to_vec(&brush).unwrap()).unwrap();
+            assert_eq!(read.taper_for_input(false), expected, "{preset:?} after a JSON round trip");
+        }
+
+        let airbrush = default_brush(DefaultBrushPreset::Airbrush);
+        let own = BrushSnapshot {
+            taper: BrushTaper { mode: TaperMode::Auto, ..airbrush.taper },
+            options: Some(Arc::new(BrushOptions { screen_size: true, ..BrushOptions::default() })),
+            ..airbrush.clone()
+        };
+        assert_eq!(own.taper_for_input(false).mode, TaperMode::Fixed, "own options keep the preset's ends");
+        assert_eq!(airbrush.options, None);
+        let mut value = serde_json::to_value(&airbrush).unwrap();
+        value.as_object_mut().unwrap().remove("fixed_auto_taper");
+        let older: BrushSnapshot = serde_json::from_value(value).unwrap();
+        assert!(!older.fixed_auto_taper);
+        assert!(serde_json::to_value(BrushSnapshot::default()).unwrap().get("fixed_auto_taper").is_none());
+    }
 
     #[test]
     fn liquify_presets_use_their_modes_and_crystals_distorts() {

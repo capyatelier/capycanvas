@@ -7166,6 +7166,7 @@ mod tests {
     mod blenders;
     mod brush_blending;
     mod ink_breakup;
+    mod speed_ends;
     pub(crate) mod image_windows;
     mod pass_through;
     mod live_windows;

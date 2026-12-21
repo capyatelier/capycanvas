@@ -111,10 +111,14 @@ available for mouse and screenless tablets without adding input prediction lead.
 Taper narrows a line's ends. Auto, Off, Fixed and Proportional are one choice that
 opens the Taper section, between Smoothing and Tip. Brushes that can taper start at
 Auto; a saved choice wins.
-- Auto is decided at pen-down from the event's tool (`BrushTaper::for_input`): a
-  pen or its eraser draws with Off, and a mouse, finger or unknown tool with
-  Fixed ends of 5 widths at pointiness 0.5. The stroke keeps the resolved choice,
-  so replays never see Auto. Auto shows no sliders.
+- Auto is decided at pen-down from the event's tool
+  (`BrushSnapshot::taper_for_input`): a pen or its eraser draws with Off, and a
+  mouse, finger or unknown tool with ends of 5 widths at pointiness 0.5. The end
+  follows the lift speed in contact widths per second: a flick keeps the whole
+  end, a slow lift shortens it and a held stop ends round. The start keeps its
+  length. Presets that set `BrushSnapshot::fixed_auto_taper` resolve to Fixed
+  5/5 instead, whatever the painter's own options. The stroke keeps the resolved
+  choice. Auto shows no sliders.
 - Fixed measures each end in full line widths: the slider is logarithmic up
   to 50 and typed values reach 200 (`BrushTaper::MAX_FIXED_WIDTHS`).
 - Proportional measures each end as a share of the line (0–50 %), at most 50
@@ -151,6 +155,12 @@ While the pen is down, contacts that a later lift could still change are held:
 the last end length of the line and, for Proportional, the whole line until its
 start reaches 50 widths. A Fixed line is held until it reaches its start and end
 together, and at least 2 widths; after that its start is final as it is drawn.
+Ink with pooling widens as it slows and while it rests. When its size follows a
+Pressure mapping, a rest also flares the 1.4 contact widths before it, so these
+lines hold that reach and keep every contact at saved precision, even with taper
+Off, and taper Off no longer draws them identically to an untapered line. A rest
+counts once, when its contact is staged, and flares only the contacts that were
+still within the held allowance then.
 
 Held contacts are drawn in the preview, shaped as if the pen lifted at the visible
 tip, together with the tip's own contacts. The preview draws within half a screen
@@ -176,8 +186,8 @@ regenerate the stroke from its real samples and recorded release batch ends
 taper once, at release. Vector lines fit the shaped widths.
 
 When changing taper, keep:
-- taper Off byte-identical (compare the dabs of a fixed stroke set before and
-  after the change);
+- taper Off byte-identical for brushes without pooling (compare the dabs of a
+  fixed stroke set before and after the change);
 - live slices equal to the replay, batch for batch
   (`canvas::tests::live_taper_slices_match_the_replay_batch_for_batch`);
 - the `layer-render-wgpu` GPU check `taper_tests` passing.

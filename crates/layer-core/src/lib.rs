@@ -327,6 +327,8 @@ pub const MAX_BRUSH_DIAMETER: f32 = 32_768.0;
 pub const MAX_BRUSH_MAPPINGS: usize = 32;
 pub const MAX_BRUSH_SCATTER_DIAMETERS: f32 = 16.0;
 pub const SCATTER_DYNAMIC_DIAMETERS: f32 = 2.0;
+pub const MAX_CONTACT_POOL_GROWTH: f32 = 0.46;
+pub const CONTACT_POOL_EDGE: f32 = 0.12;
 pub const MAX_BRUSH_STAMP_COUNT: u8 = 100;
 pub const MAX_BRUSH_TIP_IMAGES: usize = 16;
 
@@ -986,11 +988,11 @@ impl BrushTaper {
     pub const AUTO_WIDTHS: f32 = 5.0;
     pub const AUTO_POINTINESS: f32 = 0.5;
 
-    pub fn for_input(self, pressure: bool) -> Self {
+    fn for_input(self, pressure: bool, fixed_auto: bool) -> Self {
         match self.mode {
             TaperMode::Auto if pressure => Self { mode: TaperMode::Off, ..self },
             TaperMode::Auto => Self {
-                mode: TaperMode::Fixed,
+                mode: if fixed_auto { TaperMode::Fixed } else { TaperMode::Auto },
                 fixed_widths: [Self::AUTO_WIDTHS; 2],
                 pointiness: Self::AUTO_POINTINESS,
                 ..self
@@ -1001,7 +1003,8 @@ impl BrushTaper {
 
     pub fn lengths(&self) -> Option<[f32; 2]> {
         match self.mode {
-            TaperMode::Off | TaperMode::Auto => None,
+            TaperMode::Off => None,
+            TaperMode::Auto => Some([Self::AUTO_WIDTHS; 2]),
             TaperMode::Fixed => Some(self.fixed_widths),
             TaperMode::Proportional => Some(self.proportional_shares),
         }
@@ -1463,6 +1466,8 @@ pub struct BrushSnapshot {
     pub curve_evaluator: CurveEvaluator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Arc<BrushOptions>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_auto_taper: bool,
     #[serde(skip)]
     pub natural_curves: Option<Arc<CompiledCurveSet>>,
     #[serde(skip)]
@@ -1500,6 +1505,7 @@ impl Default for BrushSnapshot {
             second_tip: None,
             curve_evaluator: CurveEvaluator::CapyResponse,
             options: None,
+            fixed_auto_taper: false,
             natural_curves: None,
             motion_kernels: PreparedMotionKernels::default(),
         }
@@ -1597,6 +1603,15 @@ impl BrushSnapshot {
     pub fn contact_breakup_active(&self) -> bool {
         self.contact.is_some_and(|contact| contact.breakup > 0.0)
             && self.supports_contact_breakup()
+    }
+
+    pub fn taper_for_input(&self, pressure: bool) -> BrushTaper {
+        self.taper.for_input(pressure, self.fixed_auto_taper)
+    }
+
+    pub fn contact_pooling_active(&self) -> bool {
+        self.contact.is_some_and(|contact| contact.pooling > 0.0)
+            && self.plain_dry_ink_contact()
     }
 
     pub fn draws_vector_lines(&self) -> bool {
@@ -1878,7 +1893,9 @@ impl BrushSnapshot {
             .min(MAX_BRUSH_SCATTER_DIAMETERS)
             .hypot(scatter[1].min(MAX_BRUSH_SCATTER_DIAMETERS))
             * extent;
-        let contact_extent = self.contact.and_then(|c| c.dry).map_or(1.5, |m|
+        let pooled = if self.contact_pooling_active() { self.contact.map_or(0.0, |c| c.pooling) } else { 0.0 };
+        let pool_edge = (1.0 + MAX_CONTACT_POOL_GROWTH * pooled) * (1.0 + CONTACT_POOL_EDGE * pooled);
+        let contact_extent = self.contact.and_then(|c| c.dry).map_or(1.5 * pool_edge, |m|
             m.poses.iter().flat_map(|p| p.radii).fold(1_f32, f32::max) * 1.5);
         let second = self.active_second_tip().filter(|second| second.mode.follows_path()).map_or(0.0, |second| second.reach(diameter));
         (shape_radius * contact_extent + scatter_radius + 2.0).max(second)

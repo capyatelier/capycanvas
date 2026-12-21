@@ -620,9 +620,9 @@ fn clip_studio_brushes_keep_correction_and_both_ends_off_when_they_turn_them_off
         layer_ui::ToolMemory::configured_for_export(brush.base_preset().unwrap() as u32, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap()
     };
     let (off, unsaid, starts) = (snapshot("Off"), snapshot("Unsaid"), snapshot("Starts"));
-    assert_eq!((off.stabilization.strength, off.taper.for_input(false).lengths()), (0.0, None));
+    assert_eq!((off.stabilization.strength, off.taper_for_input(false).lengths()), (0.0, None));
     assert!(unsaid.stabilization.strength > 0.0);
-    assert_eq!(unsaid.taper.for_input(false).lengths(), Some([BrushTaper::AUTO_WIDTHS; 2]));
+    assert_eq!(unsaid.taper_for_input(false).lengths(), Some([BrushTaper::AUTO_WIDTHS; 2]));
     assert_eq!(starts.stabilization.strength, unsaid.stabilization.strength);
     assert_eq!((starts.taper.mode, starts.taper.fixed_widths[0]), (TaperMode::Fixed, 0.75));
 }
@@ -1739,7 +1739,7 @@ fn clip_studio_ends_that_change_nothing_do_not_taper() {
     let ends = |name: &str| {
         let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
         let base = brush.base_preset().unwrap() as u32;
-        layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap().taper.for_input(false).lengths()
+        layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap().taper_for_input(false).lengths()
     };
     assert_eq!(ends("Nothing"), None);
     assert_eq!(ends("Truncated"), Some([BrushTaper::AUTO_WIDTHS; 2]));
