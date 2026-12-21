@@ -20833,6 +20833,79 @@ fn layers_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() 
 }
 
 #[test]
+fn layer_properties_slide_settles_without_list_footer_icons_from_a_still_pointer() {
+    use layer_ui::{HeaderSize, Panel, TileStyle, ToolbarControl, WorkspacePreset, WorkspaceState};
+    const FRAME: u64 = 16_666_667;
+    let viewport = [1440.0, 900.0];
+    let toggle = UiAction::Customize { action: CustomizationAction::ToggleLayerDrawerProperties };
+    for style in [Some(TileStyle::Small), Some(TileStyle::Medium), Some(TileStyle::Large), None] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let tile = style.map(|style| {
+            let bar = layout.add_toolbar(None, "Layers", &[ToolbarControl::Panel { panel: Panel::Layers }]).unwrap();
+            layout.set_tile_style(bar, style, viewport).unwrap();
+            (bar, layout.panel(bar).unwrap().tiles()[0].id)
+        });
+        layout.header.size = HeaderSize::Medium;
+        session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }) }).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1.0, 1), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 0);
+        let hit_rect = |host: &WorkspaceHost, wanted: &dyn Fn(Panel, &PanelPart) -> bool| host.latest_layout().hits.iter()
+            .find_map(|(r, h)| host.latest_layout().parts.panel(*h).filter(|(panel, part)| wanted(*panel, part)).map(|_| *r));
+        let opener = match tile {
+            Some((bar, tile)) => hit_rect(&host, &|panel, part| panel == bar && matches!(part, PanelPart::ToolbarTile { tile_id, .. } if *tile_id == tile)).unwrap(),
+            None => host.target_rect(TargetQuery::HeaderTool(ToolbarControl::Panel { panel: Panel::Layers })).unwrap(),
+        };
+        for a in host.pointer_click([opener.x + opener.width * 0.5, opener.y + opener.height * 0.5], viewport, 100_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let footer_names: Vec<&str> = snap.document.layer_tools.footer.iter().filter_map(|slot| slot.item.icon.as_deref()).chain(["layer-more-small-symbolic"]).collect();
+        let icons_on_screen = |scene: &ctk_scene::SceneTransaction| -> Vec<(String, ctk_scene::Rect, ctk_scene::Rect)> {
+            scene.display_list.commands.iter().filter_map(|cmd| {
+                let DrawCmd::Icon { icon, clip, .. } = cmd else { return None };
+                if !footer_names.contains(&icon.as_str()) { return None; }
+                let bounds = cmd.world_bounds(&scene.transforms);
+                let shown = clip.and_then(|id| scene.clips.resolved(id, &scene.transforms)).map_or(bounds, |(clip, _)| clip.intersect(bounds));
+                (!shown.is_empty()).then(|| (icon.as_str().to_owned(), bounds, shown))
+            }).collect()
+        };
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_000_000_000);
+        let disclosure = hit_rect(&host, &|_, part| matches!(part, PanelPart::Action { action, .. } if *action == toggle)).expect("Layer properties disclosure");
+        let press = [disclosure.x + disclosure.width * 0.5, disclosure.y + disclosure.height * 0.5];
+        let _ = host.pointer_hover(Some(press), 2_000_000_000);
+        let list = host.build_scene(viewport, 1.0, Some(false), 2_000_000_000);
+        let footer: Vec<(String, f32, f32)> = icons_on_screen(&list.scene).into_iter().map(|(name, bounds, _)| (name, bounds.x, bounds.width)).collect();
+        assert!(footer.len() > 4, "{style:?}: the list shows its footer buttons: {footer:?}");
+        let mut t = 2_400_000_000;
+        for a in host.pointer_click(press, viewport, t).into_ui_actions() { session.dispatch(a).unwrap(); }
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1.0, 3), t);
+        let mut built = host.build_scene(viewport, 1.0, Some(false), t);
+        assert!(hit_rect(&host, &|_, part| matches!(part, PanelPart::LayerFooterMore { .. })).is_none(), "{style:?}: the list footer stops taking input at the switch");
+        let mut compositor = ctk::CompositorMotionState::new();
+        compositor.sync_from(&built.motion);
+        let mut shown = built.scene.clone();
+        assert!(compositor.is_active(), "{style:?}: the properties page slides in on the compositor");
+        let mut settled_frames = 0;
+        for _ in 0..90 {
+            t += FRAME;
+            if built.animating {
+                built = host.build_scene(viewport, 1.0, Some(false), t);
+                compositor.sync_from(&built.motion);
+                shown = built.scene.clone();
+            }
+            let _ = compositor.apply_and_step(t, &mut shown);
+            if compositor.is_active() || built.animating { continue; }
+            settled_frames += 1;
+            let stale: Vec<_> = icons_on_screen(&shown).into_iter()
+                .filter(|(name, bounds, _)| footer.iter().any(|(n, x, w)| n == name && *x == bounds.x && *w == bounds.width)).collect();
+            assert!(stale.is_empty(), "{style:?}: list footer icons stay on screen after the properties slide settles: {stale:?}");
+        }
+        assert!(settled_frames > 30, "{style:?}: the slide settles");
+    }
+}
+
+#[test]
 fn layers_drawer_reveal_compact_scale_deep_name_properties_targets_and_gestures() {
     use ctk_scene::DrawCmd;
     use layer_ui::{

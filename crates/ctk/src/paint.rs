@@ -94,7 +94,7 @@ pub struct RetainedLayerScope(ctk_scene::RetainedLayer);
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintedRegion {
     commands: Vec<DrawCmd>, clips: Vec<ClipNode>, effects: Vec<(EffectId, f32)>, transforms: Vec<SubtreeTransform>,
-    base: TransformId, effect: EffectId,
+    base: TransformId, effect: EffectId, pub(crate) pane: Rect,
 }
 
 pub struct OverlayScope {
@@ -677,15 +677,15 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         transitions.sync_page_stack(stack, page, direction, self.now_ns, animate)
     }
 
-    pub(crate) fn record_page(&mut self, stack: u64, page: u64, start: usize) {
-        self.record_page_on(stack, page, start, self.transform);
+    pub(crate) fn record_page(&mut self, stack: u64, page: u64, start: usize, pane: Rect) {
+        self.record_page_on(stack, page, start, self.transform, pane);
     }
 
-    pub(crate) fn record_page_on(&mut self, stack: u64, page: u64, start: usize, base: TransformId) {
+    pub(crate) fn record_page_on(&mut self, stack: u64, page: u64, start: usize, base: TransformId, pane: Rect) {
         let Some(transitions) = self.transitions else { return };
         let region = PaintedRegion {
             commands: self.out.list.commands[start..].to_vec(), clips: self.out.clips.nodes().to_vec(), effects: self.out.effects.clone(),
-            transforms: self.out.transforms.clone(), base, effect: self.effect,
+            transforms: self.out.transforms.clone(), base, effect: self.effect, pane,
         };
         transitions.record_page(stack, page, Arc::new(region));
     }

@@ -310,6 +310,15 @@ impl<K: Eq + Hash> PageStack<'_, K> {
         if self.look.transition().vertical() { [0.0, offset] } else { [offset, 0.0] }
     }
 
+    fn travel(&self, leaving: Rect, pane: Rect, sign: f32) -> f32 {
+        let (lead, trail) = if self.look.transition().vertical() {
+            (leaving.max_y() - pane.y, pane.max_y() - leaving.y)
+        } else {
+            (leaving.max_x() - pane.x, pane.max_x() - leaving.x)
+        };
+        (if sign > 0.0 { lead } else { trail }).max(self.extent(pane))
+    }
+
     fn layer<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, role: &str, offset: f32) -> TransformId {
         let key = (self.key)(crate::hash_key((self.stack, role)));
         ctx.alloc_transform(self.pool, key, self.along(offset), [1.0; 2])
@@ -484,12 +493,16 @@ impl<K: Eq + Hash> PageStack<'_, K> {
             PageMotion::Slide { direction, progress, from_below, compositor } => {
                 let sign = if direction == std::cmp::Ordering::Greater { dir } else { -dir };
                 let old = if from_below { below.as_ref() } else { memory.leaving.as_ref() };
+                let travel = match (old, compositor) {
+                    (Some(region), Some(SlideCompositor::Transition { .. })) => self.travel(region.pane, pane, sign),
+                    _ => extent,
+                };
                 ctx.with_clip_id(clip, |ctx| {
                     if let Some(region) = old {
-                        let at = self.layer(ctx, "below", -sign * extent * progress);
+                        let at = self.layer(ctx, "below", -sign * travel * progress);
                         if let Some(comp) = compositor {
                             let ends = match comp {
-                                SlideCompositor::Transition { .. } => ([0.0, 0.0], self.along(-sign * extent)),
+                                SlideCompositor::Transition { .. } => ([0.0, 0.0], self.along(-sign * travel)),
                                 SlideCompositor::Settle(_) | SlideCompositor::Live => (
                                     if from_below { self.along(-dir * extent) } else { [0.0, 0.0] },
                                     self.along(dir),
@@ -500,16 +513,16 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                         self.replay_on(ctx, region, "below", at);
                     }
                 });
-                live_motion = compositor.map(|comp| (comp, sign, from_below));
-                Some(sign * extent * (1.0 - progress))
+                live_motion = compositor.map(|comp| (comp, sign * travel, from_below));
+                Some(sign * travel * (1.0 - progress))
             }
         };
         let start = ctx.command_count();
         let layer = live.map(|offset| {
             let layer = self.layer(ctx, "layer", offset);
-            if let Some((comp, sign, from_below)) = live_motion {
+            if let Some((comp, lead, from_below)) = live_motion {
                 let ends = match comp {
-                    SlideCompositor::Transition { .. } => (self.along(sign * extent), [0.0, 0.0]),
+                    SlideCompositor::Transition { .. } => (self.along(lead), [0.0, 0.0]),
                     SlideCompositor::Settle(_) | SlideCompositor::Live => (
                         if from_below { [0.0, 0.0] } else { self.along(-dir * extent) },
                         self.along(dir),
@@ -535,10 +548,10 @@ impl<K: Eq + Hash> PageStack<'_, K> {
         (ctx.transform, ctx.clip) = (scope.saved.0, scope.saved.1);
         ctx.set_entering(scope.saved.2);
         match scope.motion {
-            PageMotion::Rest => if !ctx.in_motion() { ctx.record_page(self.stack, self.page.key, scope.start); },
+            PageMotion::Rest => if !ctx.in_motion() { ctx.record_page(self.stack, self.page.key, scope.start, scope.pane); },
             PageMotion::Slide { compositor: Some(_), .. } => {
                 if !ctx.in_motion() && let Some(layer) = scope.layer {
-                    ctx.record_page_on(self.stack, self.page.key, scope.start, layer);
+                    ctx.record_page_on(self.stack, self.page.key, scope.start, layer, scope.pane);
                 }
             }
             PageMotion::Uncover(progress) => if let Some(leaving) = &scope.leaving {

@@ -5365,6 +5365,76 @@ fn page_stack_slide_opacity_fade_and_cached_translation_run_with_zero_rebuilds_a
 }
 
 #[test]
+fn page_stack_slide_settles_with_a_taller_or_wider_old_page_fully_out_of_a_smaller_pane() {
+    use crate::{
+        BuildInputs, Component, Components, CompositorMotionState, DialogPage, MotionTokens, PageStack,
+        PageSwipe, PaintCtx, PodDamageTracker, SceneAssembly, StableTransformPool, StackLook,
+    };
+    use ctk_scene::{Color, DrawCmd, Radii, Rect, TransformId, TransformTree};
+
+    const MS: u64 = 1_000_000;
+    const VIEWPORT: [f32; 2] = [480.0, 640.0];
+    const INKS: [Color; 2] = [Color([0.9, 0.1, 0.1, 1.0]), Color([0.1, 0.2, 0.9, 1.0])];
+
+    struct Pages { pool: StableTransformPool<u64>, vertical: bool }
+
+    impl Component for Pages {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = (u64, f32);
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+
+        fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+            let (page, extent) = *inputs.current_frame();
+            let pane = if self.vertical { Rect::new(20.0, 40.0, 400.0, extent) } else { Rect::new(20.0, 40.0, extent, 400.0) };
+            let stack = PageStack {
+                stack: 3, page: DialogPage { key: page, direction: std::cmp::Ordering::Equal, transform: TransformId::ROOT },
+                swipe: PageSwipe::Rest, look: StackLook::Slide { vertical: self.vertical, radii: Radii::ZERO }, pool: &self.pool, key: |k| k,
+            };
+            stack.paint(out, &MotionTokens::DEFAULT, pane, |ctx, _| ctx.declare(pane).fill(INKS[page as usize]).finish());
+        }
+    }
+
+    let on_screen = |scene: &ctk_scene::SceneTransaction, ink: Color| -> Vec<Rect> {
+        scene.display_list.commands.iter().filter_map(|cmd| {
+            let DrawCmd::QuadSdf { fill, clip, .. } = cmd else { return None };
+            if fill.iter().zip(ink.0).any(|(a, b)| (a - b).abs() > 1e-3) { return None; }
+            let bounds = cmd.world_bounds(&scene.transforms);
+            let shown = clip.and_then(|id| scene.clips.resolved(id, &scene.transforms)).map_or(bounds, |(clip, _)| clip.intersect(bounds));
+            (!shown.is_empty()).then_some(shown)
+        }).collect()
+    };
+
+    for vertical in [true, false] {
+        let mut comps = Components::new();
+        comps.push(Pages { pool: StableTransformPool::new(), vertical });
+        let mut damage = PodDamageTracker::new();
+        let mut motion = CompositorMotionState::new();
+        let mut build = |comps: &mut Components<Pages>, frame: (u64, f32), now_ns: u64| {
+            let mut assembly = SceneAssembly::new(TransformTree::new(), VIEWPORT, 1.0, 0.0);
+            comps.build_selected(&frame, (VIEWPORT, 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
+            let scene = assembly.finalize(VIEWPORT, 1, false, now_ns, &mut damage, &mut motion).0;
+            let mut compositor = CompositorMotionState::new();
+            compositor.sync_from(&motion);
+            (scene, compositor)
+        };
+        let _ = build(&mut comps, (0, 420.0), 0);
+        for (switch, (page, extent), old) in [(1000 * MS, (1, 180.0), 0usize), (2000 * MS, (0, 420.0), 1)] {
+            let (mut shown, mut compositor) = build(&mut comps, (page, extent), switch);
+            assert!(compositor.is_active(), "vertical {vertical}: page {page} slides on the compositor");
+            let _ = compositor.apply_and_step(switch + 1000 * MS, &mut shown);
+            assert!(!compositor.is_active());
+            assert_eq!(on_screen(&shown, INKS[old]), Vec::<Rect>::new(),
+                "vertical {vertical}: once the slide to page {page} settles without a rebuild, no part of page {old} stays inside the {extent} px pane");
+            assert_eq!(on_screen(&shown, INKS[page as usize]).len(), 1, "vertical {vertical}: page {page} is in place");
+        }
+    }
+}
+
+#[test]
 fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
