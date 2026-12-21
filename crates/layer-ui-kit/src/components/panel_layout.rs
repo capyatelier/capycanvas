@@ -100,9 +100,13 @@ impl ListPanel {
         )
     }
 
-    pub fn filter_types_height(rows: usize, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
+    pub fn filter_list_height(rows: usize, m: &CapyMetrics) -> f32 {
         let (row_h, gap) = Self::filter_row_metrics(m);
-        (2. * m.spacing.panel_inset + rows as f32 * (row_h + gap), None)
+        rows as f32 * row_h + rows.saturating_sub(1) as f32 * gap
+    }
+
+    pub fn filter_types_height(rows: usize, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
+        (2. * m.spacing.panel_inset + Self::filter_list_height(rows, m), None)
     }
 
     pub fn navigator_height(width: f32, document: [u32; 2], m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
@@ -232,7 +236,8 @@ impl ProofPanelLayout {
             layer_ui::ProofMode::Sdr => inner_width.clamp(proof::DIAL_MIN, dial_max) + sliders_extra,
             layer_ui::ProofMode::Print => ProofPrintLayout::height(m, has_status),
         };
-        pad * 2.0 + m.control_height + m.spacing.sm + content
+        let content_block = if content > 0.0 { m.spacing.sm + content } else { 0.0 };
+        pad * 2.0 + m.control_height + content_block
     }
     pub fn new(body: Rect, m: &CapyMetrics) -> Option<Self> {
         if body.width < proof::MIN_BODY_WIDTH || body.height < Self::natural_height(body.width, layer_ui::ProofMode::Off, false, m) { return None; }
@@ -262,10 +267,12 @@ impl ProofPanelLayout {
 
 #[cfg(test)]
 mod tests {
-    use super::{LayerPanelLayout, ProofPanelLayout};
+    use super::{LayerPanelLayout, ListPanel, ProofPanelLayout};
+    use crate::components::charts::ProofPrintLayout;
+    use crate::components::controls::ToolSettingsList;
     use crate::components::layer_row::LayerFooterSlots;
     use ctk_scene::Rect;
-    use layer_ui::{DrawerScale, HeaderSize, ProofMode, TileStyle};
+    use layer_ui::{DrawerScale, HeaderSize, ProofMode, TileStyle, ToolPanelRow};
 
     fn drawer_metrics_cases() -> Vec<(&'static str, crate::CapyMetrics)> {
         let base = crate::CapyTheme::dark_default().metrics;
@@ -318,6 +325,50 @@ mod tests {
                     let layout = ProofPanelLayout::new(body, &m).unwrap_or_else(|| panic!("{mode:?} at its measured {body:?} lays out nothing"));
                     assert!(layout.modes.intersect(body) == layout.modes && layout.content.max_y() <= body.max_y(), "{mode:?}: {:?} leaves {body:?}", layout.modes);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn measured_panel_heights_omit_trailing_row_gaps() {
+        let tool_rows = [
+            ToolPanelRow::Heading { id: "stroke", text: "Stroke".into() },
+            ToolPanelRow::SelectMenu { label: "Select".into() },
+        ];
+        for (name, m) in drawer_metrics_cases() {
+            let pad = m.spacing.panel_inset;
+
+            let (filter_h, _) = ListPanel::filter_types_height(5, &m);
+            let filter_body = Rect::new(0., 0., 240., filter_h);
+            let filter_panel = ListPanel::FilterTypes.layout(filter_body, &m).expect("filter types");
+            let filter_list = filter_panel.filter_rows(5, &m);
+            let first = filter_list.row(filter_panel.content.width, 0).translate(filter_panel.content.x, filter_panel.content.y);
+            let last = filter_list.row(filter_panel.content.width, 4).translate(filter_panel.content.x, filter_panel.content.y);
+            assert_eq!(first.x - filter_body.x, pad, "{name}: filter_types left");
+            assert_eq!(first.y - filter_body.y, pad, "{name}: filter_types top");
+            assert_eq!(filter_body.max_y() - last.max_y(), pad, "{name}: filter_types bottom");
+            assert_eq!(ListPanel::filter_list_height(5, &m), filter_panel.content.height, "{name}: filter_types scroll height");
+
+            let empty_ts = ToolSettingsList::new(&[], 240., &m);
+            assert_eq!(empty_ts.height(), 0., "{name}: empty tool settings height");
+            let ts = ToolSettingsList::new(&tool_rows, 240., &m);
+            let ts_body = Rect::new(0., 0., 240. + 2. * pad, 2. * pad + ts.height());
+            let ts_vp = ToolSettingsList::viewport(ts_body, &m).expect("tool settings viewport");
+            let mut last_y = 0.0_f32;
+            ts.fields(ts_vp, 0., |_, r, _| { last_y = last_y.max(r.max_y()); });
+            assert_eq!(ts_body.max_y() - last_y, pad, "{name}: tool settings bottom");
+
+            let off_body = Rect::new(0., 0., 264., ProofPanelLayout::natural_height(264., ProofMode::Off, false, &m));
+            let off_layout = ProofPanelLayout::new(off_body, &m).expect("proof off");
+            assert_eq!(off_layout.modes.y - off_body.y, pad, "{name}: proof off top");
+            assert_eq!(off_body.max_y() - off_layout.modes.max_y(), pad, "{name}: proof off bottom");
+
+            for has_status in [false, true] {
+                let print_body = Rect::new(0., 0., 264., ProofPanelLayout::natural_height(264., ProofMode::Print, has_status, &m));
+                let print_layout = ProofPanelLayout::new(print_body, &m).expect("proof print");
+                let print = ProofPrintLayout::compute(print_layout.content, &m, has_status);
+                let bottom_edge = print.status.map_or(print.rows[4].2.max_y(), |r| r.max_y());
+                assert_eq!(print_body.max_y() - bottom_edge, pad, "{name}: proof print bottom (status={has_status})");
             }
         }
     }

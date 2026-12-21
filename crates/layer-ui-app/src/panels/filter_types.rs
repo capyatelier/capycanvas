@@ -15,7 +15,7 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
     let list_vp = panel.content;
     let list = panel.filter_rows(categories.len(), &m);
     let active_cat = snapshot.document.filter_picker.category.as_deref();
-    ctx.with_scroll(list_vp, list.height(), |ctx, scope| {
+    ctx.with_scroll(list_vp, ListPanel::filter_list_height(categories.len(), &m), |ctx, scope| {
         for idx in list.rows(-scope.offset_y, list_vp.height) {
             let cat = &categories[idx];
             let r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y);

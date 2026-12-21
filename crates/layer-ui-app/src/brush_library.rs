@@ -564,7 +564,12 @@ impl BrushLibraryHost {
         let (pad, row_h, stride) = (dr.padding, dr.set_row_height, dr.set_row_height + dr.set_row_gap);
         let oy = self.sets_scroll.offset_y();
         self.pending_chip_reveal.set(false);
-        let area = scroll_area(frame_ctx, OverlayScroll::BrushLibrarySets, vp, pad * 2.0 + tp.sets.len() as f32 * stride);
+        let area = scroll_area(
+            frame_ctx,
+            OverlayScroll::BrushLibrarySets,
+            vp,
+            padded_stacked_height(tp.sets.len(), row_h, dr.set_row_gap, pad),
+        );
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibrarySets.key()));
         self.sets_scroll.paint_at(out, theme, area, oy, scroll_hit, |out, _| {
             let w = (vp.width - pad * 2.0).max(0.0);
@@ -893,7 +898,7 @@ impl BrushLibraryHost {
         if out.declares_a11y() {
             out.a11y_owned(Some(dialog), list_node, owner, || container_node(Role::List, "brush-library-list", title, ak_rect(vp), Vec::new()));
         }
-        let content_h = list.height() + pad * 2.0;
+        let content_h = padded_stacked_height(count, row_h, row_gap, pad);
         let target = selected_index.map(|i| (pad + i as f32 * (row_h + row_gap), row_h));
         let offset_y = reveal_scroll(
             self.pending_row_reveal.replace(false), &self.revealed_row_offset,
@@ -1904,6 +1909,10 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
     }
 }
 
+fn padded_stacked_height(count: usize, row_h: f32, gap: f32, pad: f32) -> f32 {
+    pad * 2.0 + count as f32 * row_h + count.saturating_sub(1) as f32 * gap
+}
+
 #[cfg(test)]
 mod tests {
     use ctk::text_edit::{ImeEvent, KEYSYM_RETURN, KeyModifiers, KeyPress};
@@ -2886,5 +2895,68 @@ mod tests {
             down.into_ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close })),
             "Close click from Library a11y bounds must activate Close after 50 ms spring advance (pt={close_pt:?})"
         );
+    }
+
+    #[test]
+    fn picker_drawer_scroll_lists_keep_bottom_inset_equal_to_side_inset() {
+        use crate::brush_settings::BrushItem;
+        use crate::dialogs::DialogItem;
+        use layer_ui::{DrawerPicker, HeaderItem, Panel, ToolbarControl};
+        use layer_ui_kit::components::form::FormPart;
+
+        let node_bounds = |host: &WorkspaceHost, item: DialogItem, target: FormTarget| {
+            let tree = host.build_accessibility_tree();
+            let nid = OverlayPart::Form(FormPart { item, target }).node()?;
+            tree.nodes.iter().find(|(id, _)| *id == nid).and_then(|(_, n)| n.bounds())
+        };
+
+        let vp = [1200.0_f32, 520.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 520], WorkspacePreset::Painter);
+        let filters_id = session.state().workspace.layout.header.entries().find_map(|e| match e.item {
+            HeaderItem::Tool { control: ToolbarControl::Panel { panel: Panel::Adjustments } } => Some(e.id),
+            _ => None,
+        }).unwrap();
+        let brush_id = session.state().workspace.layout.header.entries().find_map(|e| match e.item {
+            HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } } => Some(e.id),
+            _ => None,
+        }).unwrap();
+        let _ = apply_host_measurements(&mut session, vp, 1.0, 0);
+        session.dispatch(UiAction::ActivateHeaderItem { id: filters_id }).unwrap();
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        assert_eq!(snap.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters));
+        let last_set_key = snap.brush_settings.as_deref().unwrap().drawer_picker.as_deref().unwrap().sets.last().unwrap().key.clone();
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap, 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 1_000_000_000);
+        let sets_target = host.direct_scroll_targets().into_iter()
+            .find(|t| t.key == OverlayScroll::BrushLibrarySets.key())
+            .expect("sets scroll target");
+        assert!(sets_target.max_scroll_y > 0.0, "sets rail must scroll at short viewport");
+        host.sync_scroll_offset(sets_target.key, sets_target.max_scroll_y);
+        let _ = host.build_scene(vp, 1.0, Some(true), 1_050_000_000);
+        let last_set = node_bounds(&host, DialogItem::Brush(BrushItem::Library(super::picker_set_item(&last_set_key))), FormTarget::Activate)
+            .expect("last set row bounds");
+        let left_inset = last_set.x0 as f32 - sets_target.viewport_rect.x;
+        let bottom_inset = sets_target.viewport_rect.max_y() - last_set.y1 as f32;
+        assert!((bottom_inset - left_inset).abs() < 0.5, "picker sets bottom inset {bottom_inset} != side inset {left_inset}");
+
+        session.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
+        let brush_snap = apply_host_measurements(&mut session, vp, 1.0, 2);
+        let last_brush_id = brush_snap.brush_settings.as_deref().unwrap().library.as_deref().unwrap().brushes.last().unwrap().id;
+        host.update_snapshot(brush_snap, 1_100_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 2_000_000_000);
+        let rows_target = host.direct_scroll_targets().into_iter()
+            .find(|t| t.key == OverlayScroll::BrushLibraryRows.key())
+            .expect("rows scroll target");
+        assert!(rows_target.max_scroll_y > 0.0, "brush rows must scroll at short viewport");
+        host.sync_scroll_offset(rows_target.key, rows_target.max_scroll_y);
+        let _ = host.build_scene(vp, 1.0, Some(true), 2_050_000_000);
+        let last_brush = node_bounds(&host, DialogItem::Brush(BrushItem::Library(LibraryItem::Brush(last_brush_id))), FormTarget::Activate)
+            .expect("last brush row bounds");
+        let row_left = last_brush.x0 as f32 - rows_target.viewport_rect.x;
+        let row_bottom = rows_target.viewport_rect.max_y() - last_brush.y1 as f32;
+        assert!((row_bottom - row_left).abs() < 0.5, "brush rows bottom inset {row_bottom} != side inset {row_left}");
     }
 }

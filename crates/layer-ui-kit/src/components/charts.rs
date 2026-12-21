@@ -1072,8 +1072,11 @@ pub struct ProofPrintLayout {
 impl ProofPrintLayout {
     pub fn height(m: &CapyMetrics, has_status: bool) -> f32 {
         use layer_ui::proof_panel::PrintProofControl as C;
-        m.spacing.xs + C::ALL.len() as f32 * (m.control_height + m.spacing.sm)
-            + if has_status { m.typography.label.line_height * 2. + m.spacing.sm } else { 0. }
+        let count = C::ALL.len();
+        m.spacing.xs
+            + count as f32 * m.control_height
+            + count.saturating_sub(1) as f32 * m.spacing.sm
+            + if has_status { m.spacing.sm + m.typography.label.line_height * 2. } else { 0. }
     }
     pub fn compute(content: Rect, m: &CapyMetrics, has_status: bool) -> Self {
         use layer_ui::proof_panel::PrintProofControl as C;

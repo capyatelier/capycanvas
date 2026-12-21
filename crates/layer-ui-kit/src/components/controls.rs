@@ -1602,7 +1602,8 @@ impl<'a> ToolSettingsList<'a> {
     }
 
     pub fn height(&self) -> f32 {
-        self.rows.iter().fold(0., |top, row| self.row_extent(row, top).1)
+        let total = self.rows.iter().fold(0., |top, row| self.row_extent(row, top).1);
+        if self.rows.is_empty() { 0. } else { total - self.gap }
     }
 
     pub fn split_pinned_footer(
