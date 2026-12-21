@@ -1195,7 +1195,7 @@ impl WorkspaceHost {
                 true,
             );
             let motion = layer_ui_kit::CAPY_METRICS.motion.shared_element();
-            self.state.screen_switch.retarget_open_canvas(bounds.clip_rect, now_ns, motion);
+            self.state.screen_switch.retarget_open_canvas(bounds.hero_rect(self.state.transition_hero_presented.is_some()), now_ns, motion);
             self.state.transition_hero_canvas_bounds = Some(bounds);
         }
         self.state.screen_switch.note_primary_ready(now_ns);
@@ -1395,7 +1395,7 @@ impl WorkspaceHost {
                     return UiEventOutcome::default();
                 }
                 self.state.transition_hero_canvas_bounds = Some(bounds);
-                self.state.screen_switch.scrub_close(hero_key, bounds.clip_rect, tile_rect, ctk::ScrubSample { progress: 0.0, now_ns }, reduced, motion);
+                self.state.screen_switch.scrub_close(hero_key, bounds.hero_rect(self.state.transition_hero_presented.is_some()), tile_rect, ctk::ScrubSample { progress: 0.0, now_ns }, reduced, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
@@ -1404,7 +1404,7 @@ impl WorkspaceHost {
                     return UiEventOutcome::default();
                 }
                 self.state.transition_hero_canvas_bounds = Some(bounds);
-                self.state.screen_switch.scrub_close(hero_key, bounds.clip_rect, tile_rect, ctk::ScrubSample { progress, now_ns }, reduced, motion);
+                self.state.screen_switch.scrub_close(hero_key, bounds.hero_rect(self.state.transition_hero_presented.is_some()), tile_rect, ctk::ScrubSample { progress, now_ns }, reduced, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
@@ -1428,12 +1428,12 @@ impl WorkspaceHost {
                 }
                 if immediate {
                     self.state.next_close_reduced = true;
-                    self.state.screen_switch.begin_close(hero_key, bounds.clip_rect, tile_rect, true, now_ns, motion);
+                    self.state.screen_switch.begin_close(hero_key, bounds.hero_rect(self.state.transition_hero_presented.is_some()), tile_rect, true, now_ns, motion);
                 } else if self.state.screen_switch.is_scrubbing() {
                     self.state.screen_switch.commit_scrub(now_ns, motion);
                 } else {
                     self.state.transition_hero_canvas_bounds = Some(bounds);
-                    self.state.screen_switch.begin_close(hero_key, bounds.clip_rect, tile_rect, reduced, now_ns, motion);
+                    self.state.screen_switch.begin_close(hero_key, bounds.hero_rect(self.state.transition_hero_presented.is_some()), tile_rect, reduced, now_ns, motion);
                 }
                 self.state.pending_full_redraw = true;
                 UiEventOutcome {

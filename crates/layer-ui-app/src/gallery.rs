@@ -336,13 +336,14 @@ pub(crate) fn glass_still(state: &mut HostState, theme: &layer_ui_kit::CapyTheme
     };
     let key = hash_key((
         viewport.map(f32::to_bits), scale.to_bits(), theme.colors_fingerprint(), ctk::rect_bits(canvas.clip_rect), ctk::rect_bits(paper),
+        canvas.rotated_paper.map(|(r, a)| (ctk::rect_bits(r), a.to_bits())),
         images.whole, images.presented.map(|(texture, placed)| (texture, placed.map(f32::to_bits))),
         doc_aspect.map(f32::to_bits), backing.map(|color| color.0.map(f32::to_bits)),
     ));
     if state.glass_still.as_ref().is_none_or(|(drawn, _)| *drawn != key) {
         let scene = ctk::SceneAssembly::standalone(viewport, scale, |out| {
             layer_ui_kit::components::gallery::paint_transition_backdrop(out, theme, viewport);
-            paint_transition_hero(out, theme, canvas.clip_rect, 0.0, images, backing);
+            paint_transition_hero(out, theme, canvas.hero_rect(state.transition_hero_presented.is_some()), 0.0, images, backing);
         });
         state.glass_still = Some((key, Arc::new(ctk_scene::GlassStill { scene, paper })));
     }
@@ -418,7 +419,7 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: 
         .map(|r| r.scale_about_center(press_scale));
     let reduced_motion = state.reduced_motion_override.unwrap_or(snap.settings.reduced_motion);
     state.transition_hero_canvas_bounds = Some(bounds);
-    state.screen_switch.begin_open(key, tile_rect, bounds.clip_rect, reduced_motion, now_ns, CAPY_METRICS.motion.shared_element());
+    state.screen_switch.begin_open(key, tile_rect, bounds.hero_rect(state.transition_hero_presented.is_some()), reduced_motion, now_ns, CAPY_METRICS.motion.shared_element());
     state.pending_full_redraw = true;
 }
 
@@ -2233,6 +2234,237 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn gallery_open_zoom_ends_at_settled_camera_rotation_for_rotated_view_and_quarter_turned_display() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let image_corners = |rect: ctk_scene::Rect, rotation: ctk_scene::Rotation| {
+            let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            [
+                [rect.x, rect.y],
+                [rect.max_x(), rect.y],
+                [rect.max_x(), rect.max_y()],
+                [rect.x, rect.max_y()],
+            ]
+            .map(|corner| rotation.about(corner, center))
+        };
+        let camera_corners = |camera: &layer_ui::Camera, doc: [u32; 2], scale: f32| {
+            let [a, b, c, d, tx, ty] = camera.document_to_surface();
+            let (w, h) = (doc[0] as f32, doc[1] as f32);
+            [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
+                .map(|[x, y]| [(a * x + c * y + tx) / scale, (b * x + d * y + ty) / scale])
+        };
+        let corners_close = |actual: [[f32; 2]; 4], expected: [[f32; 2]; 4]| {
+            actual.into_iter().zip(expected).all(|(a, e)| (a[0] - e[0]).abs() <= 0.5 && (a[1] - e[1]).abs() <= 0.5)
+        };
+        let period = 16_666_667u64;
+        let doc = [1000u32, 1500u32];
+
+        let run_case = |label: &str, platform: Platform, viewport: [f32; 2], scale: f32,
+                        base: &UiSnapshot, item_index: usize, target: GalleryRef, view: GalleryView,
+                        loaded_base: &UiSnapshot, delayed_camera: Option<&UiSnapshot>| {
+            let thumb = crate::textures::TextureNamespace::GalleryThumb.texture(41);
+            let mut host = WorkspaceHost::with_platform(platform);
+            host.set_gallery_thumb(super::gallery_thumb_key(&target), 1, thumb, doc);
+            host.update_snapshot(gallery_snapshot(base, view.clone()), 0);
+            let _ = host.build_scene(viewport, scale, Some(true), 1_000_000_000);
+
+            let tap_at = 2_000_000_000u64;
+            let tile = gallery_part_rect(&host, GalleryPart::Item(item_index));
+            let out = host.pointer_click(rect_center(tile), viewport, tap_at);
+            assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::OpenDrawing { target: target.clone() }], "{label}");
+
+            let mut canvas_view = view.clone();
+            canvas_view.screen = ScreenMode::Canvas;
+            canvas_view.active_drawing = Some(target.clone());
+            canvas_view.active_canvas_size = Some(doc);
+            let settled_camera = delayed_camera.unwrap_or(loaded_base).camera.as_ref();
+
+            let mut saw_mid_rotation = false;
+            let mut last_hero: Option<(ctk_scene::Rect, ctk_scene::Rotation, Option<ctk_scene::ClipId>)> = None;
+            for n in 1..120u64 {
+                let at = tap_at + n * period;
+                if n == 1 {
+                    owner_answers(&mut host, loaded_base, canvas_view.clone(), at);
+                }
+                if n == 2 && let Some(updated) = delayed_camera {
+                    owner_answers(&mut host, updated, canvas_view.clone(), at);
+                }
+                if n == 6 {
+                    host.note_canvas_ready(at);
+                }
+                host.note_animation_tick();
+                let built = host.build_scene(viewport, scale, Some(true), at);
+                let sample = switch_sample(&host, at);
+                if let Some((rect, rotation, clip)) = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+                    ctk_scene::DrawCmd::Image { texture_id, rect, rotation, clip, .. } if texture_id == thumb => Some((rect, rotation, clip)),
+                    _ => None,
+                }) {
+                    if sample.hero_progress > 0.1 && sample.hero_progress < 0.9
+                        && rotation != ctk_scene::Rotation::IDENTITY
+                        && rotation != ctk_scene::Rotation::degrees(settled_camera.rotation.to_degrees())
+                    {
+                        saw_mid_rotation = true;
+                    }
+                    if sample.hero_opacity > 0.0 && sample.hero_progress == 0.0 {
+                        last_hero = Some((rect, rotation, clip));
+                    }
+                }
+                if !sample.active {
+                    break;
+                }
+            }
+            let (rect, rotation, clip) = last_hero.expect("sampled last transition frame");
+            let actual = image_corners(rect, rotation);
+            let expected = camera_corners(settled_camera, doc, scale);
+            assert!(
+                corners_close(actual, expected),
+                "{label}: last frame {rect:?} {rotation:?} lands at {actual:?}, settled camera lands at {expected:?}"
+            );
+            assert_eq!(clip, None, "{label}: rotated transition hero must not clip its corners to an axis-aligned box");
+            assert!(saw_mid_rotation, "{label}: open zoom must interpolate rotation mid-flight");
+        };
+
+        let make_drawing = |name: &str, tab: u64| {
+            let mut item = sample_drawing(name, true, false);
+            if let GalleryItem::Drawing(d) = &mut item {
+                d.canvas_size = Some(doc);
+                d.open_tab = Some(tab);
+            }
+            item
+        };
+
+        for (label, platform, preset, viewport, scale, angle_deg) in [
+            ("web phone rotated view", Platform::Web, WorkspacePreset::Painter, [390.0_f32, 844.0_f32], 2.0_f32, 35.0_f32),
+            ("desktop rotated view", Platform::Gtk, WorkspacePreset::Illustrator, [1280.0_f32, 800.0_f32], 1.0_f32, -52.0_f32),
+        ] {
+            let physical = viewport.map(|v| (v * scale).round() as u32);
+            let window = test_session_with_preset(platform, physical, preset);
+            let mut session = test_opened_drawing(&window, doc);
+            let _ = apply_host_measurements(&mut session, viewport, scale, 1);
+            session.dispatch(UiAction::SetRotation { rotation: angle_deg.to_radians() }).unwrap();
+            let base = snap_from(&mut session, None, 3);
+            let alpha = sample_ref("Alpha");
+            let view = GalleryView {
+                screen: ScreenMode::Gallery,
+                route: GalleryRoute::Root,
+                items: vec![make_drawing("Alpha", 1)],
+                active_drawing: Some(alpha.clone()),
+                active_canvas_size: Some(doc),
+                can_return_to_canvas: true,
+                ..GalleryView::default()
+            };
+            run_case(label, platform, viewport, scale, &base, 0, alpha, view, &base, None);
+        }
+
+        {
+            let (portrait, landscape, scale) = ([390.0_f32, 844.0_f32], [844.0_f32, 390.0_f32], 2.0_f32);
+            let window = test_session_with_preset(Platform::Web, [780, 1688], WorkspacePreset::Painter);
+            let mut session = test_opened_drawing(&window, doc);
+            let _ = apply_host_measurements(&mut session, portrait, scale, 1);
+            session.set_viewport_rotated(landscape, [1688, 780], 1).unwrap();
+            let rotated = apply_host_measurements(&mut session, landscape, scale, 2);
+            assert!((rotated.camera.rotation + std::f32::consts::FRAC_PI_2).abs() < 1.0e-4, "{:?}", rotated.camera);
+            let alpha = sample_ref("Alpha");
+            let view = GalleryView {
+                screen: ScreenMode::Gallery,
+                route: GalleryRoute::Root,
+                items: vec![make_drawing("Alpha", 1)],
+                active_drawing: Some(alpha.clone()),
+                active_canvas_size: Some(doc),
+                can_return_to_canvas: true,
+                ..GalleryView::default()
+            };
+            run_case("web phone quarter-turned display", Platform::Web, landscape, scale, &rotated, 0, alpha, view, &rotated, None);
+        }
+
+        {
+            let (viewport, scale) = ([390.0_f32, 844.0_f32], 2.0_f32);
+            let window = test_session_with_preset(Platform::Web, [780, 1688], WorkspacePreset::Painter);
+            let mut session_a = test_opened_drawing(&window, doc);
+            let base_a = apply_host_measurements(&mut session_a, viewport, scale, 1);
+            let mut session_b = test_opened_drawing(&window, doc);
+            let _ = apply_host_measurements(&mut session_b, viewport, scale, 1);
+            session_b.dispatch(UiAction::SetRotation { rotation: 42.0_f32.to_radians() }).unwrap();
+            let base_b = snap_from(&mut session_b, None, 3);
+            let alpha = sample_ref("Alpha");
+            let beta = sample_ref("Beta");
+            let view = GalleryView {
+                screen: ScreenMode::Gallery,
+                route: GalleryRoute::Root,
+                items: vec![make_drawing("Alpha", 1), make_drawing("Beta", 2)],
+                active_drawing: Some(alpha),
+                active_canvas_size: Some(doc),
+                can_return_to_canvas: true,
+                ..GalleryView::default()
+            };
+            run_case("web phone background rotated tab", Platform::Web, viewport, scale, &base_a, 1, beta, view, &base_a, Some(&base_b));
+        }
+
+        {
+            let (portrait, landscape, scale) = ([390.0_f32, 844.0_f32], [844.0_f32, 390.0_f32], 2.0_f32);
+            let window = test_session_with_preset(Platform::Web, [780, 1688], WorkspacePreset::Painter);
+            let mut session = test_opened_drawing(&window, doc);
+            let before = apply_host_measurements(&mut session, portrait, scale, 1);
+            session.set_viewport_rotated(landscape, [1688, 780], 1).unwrap();
+            let after = apply_host_measurements(&mut session, landscape, scale, 2);
+            let alpha = sample_ref("Alpha");
+            let thumb = crate::textures::TextureNamespace::GalleryThumb.texture(42);
+            let view = GalleryView {
+                screen: ScreenMode::Gallery,
+                route: GalleryRoute::Root,
+                items: vec![make_drawing("Alpha", 1)],
+                active_drawing: Some(alpha.clone()),
+                active_canvas_size: Some(doc),
+                can_return_to_canvas: true,
+                ..GalleryView::default()
+            };
+            let mut host = WorkspaceHost::with_platform(Platform::Web);
+            host.set_gallery_thumb(super::gallery_thumb_key(&alpha), 1, thumb, doc);
+            host.update_snapshot(gallery_snapshot(&before, view.clone()), 0);
+            let _ = host.build_scene(portrait, scale, Some(true), 1_000_000_000);
+            let tap_at = 2_000_000_000u64;
+            let tile = gallery_part_rect(&host, GalleryPart::Item(0));
+            let _ = host.pointer_click(rect_center(tile), portrait, tap_at);
+            let mut canvas_view = view;
+            canvas_view.screen = ScreenMode::Canvas;
+            let mut last_hero: Option<(ctk_scene::Rect, ctk_scene::Rotation)> = None;
+            for n in 1..120u64 {
+                let at = tap_at + n * period;
+                if n == 1 {
+                    owner_answers(&mut host, &before, canvas_view.clone(), at);
+                }
+                if n == 3 {
+                    owner_answers(&mut host, &after, canvas_view.clone(), at);
+                }
+                if n == 6 {
+                    host.note_canvas_ready(at);
+                }
+                let vp = if n >= 3 { landscape } else { portrait };
+                host.note_animation_tick();
+                let built = host.build_scene(vp, scale, Some(true), at);
+                let sample = switch_sample(&host, at);
+                if sample.hero_opacity > 0.0 && sample.hero_progress == 0.0
+                    && let Some(found) = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+                        ctk_scene::DrawCmd::Image { texture_id, rect, rotation, .. } if texture_id == thumb => Some((rect, rotation)),
+                        _ => None,
+                    })
+                {
+                    last_hero = Some(found);
+                }
+                if !sample.active {
+                    break;
+                }
+            }
+            let (rect, rotation) = last_hero.expect("mid-flight display rotation last frame");
+            let actual = image_corners(rect, rotation);
+            let expected = camera_corners(&after.camera, doc, scale);
+            assert!(
+                corners_close(actual, expected),
+                "web phone mid-flight quarter-turn: last frame {rect:?} {rotation:?} lands at {actual:?}, settled camera lands at {expected:?}"
+            );
         }
     }
 

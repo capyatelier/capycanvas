@@ -879,9 +879,9 @@ pub(crate) fn update_snapshot(
                     .map(|r| r.scale_about_center(press_scale));
                 state.transition_hero_canvas_bounds = Some(bounds);
                 if reversing_same && state.screen_switch.target() == ctk::ScreenTarget::Primary {
-                    state.screen_switch.retarget_open_canvas(bounds.clip_rect, now_ns, motion);
+                    state.screen_switch.retarget_open_canvas(bounds.hero_rect(state.transition_hero_presented.is_some()), now_ns, motion);
                 } else {
-                    state.screen_switch.begin_open(hero_key, tile_rect, bounds.clip_rect, reduced_motion, now_ns, motion);
+                    state.screen_switch.begin_open(hero_key, tile_rect, bounds.hero_rect(state.transition_hero_presented.is_some()), reduced_motion, now_ns, motion);
                 }
             }
             (Some(layer_ui::gallery::ScreenMode::Canvas), layer_ui::gallery::ScreenMode::Gallery) => {
@@ -918,7 +918,7 @@ pub(crate) fn update_snapshot(
                 let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false);
                 state.transition_hero_canvas_bounds = Some(bounds);
                 let close_reduced = reduced_motion || std::mem::take(&mut state.next_close_reduced);
-                state.screen_switch.begin_close(hero_key, bounds.clip_rect, tile_rect, close_reduced, now_ns, motion);
+                state.screen_switch.begin_close(hero_key, bounds.hero_rect(state.transition_hero_presented.is_some()), tile_rect, close_reduced, now_ns, motion);
                 if state.transition_hero_pending {
                     state.screen_switch.await_close_hero();
                 }
@@ -927,6 +927,13 @@ pub(crate) fn update_snapshot(
         }
         state.gallery_screen_last = Some(next_screen);
         state.pending_full_redraw = true;
+    } else if next_screen == layer_ui::gallery::ScreenMode::Canvas && state.screen_switch.has_layout_motion()
+        && state.screen_switch.target() == ctk::ScreenTarget::Primary && state.snapshot.as_deref().is_some_and(|prev| prev.camera != next.camera)
+    {
+        let bounds = gallery_canvas_bounds(state, Some(&next), state.layout.resolved.as_deref(), state.last_viewport, state.last_scale, true);
+        state.transition_hero_canvas_bounds = Some(bounds);
+        state.screen_switch.retarget_open_canvas(bounds.hero_rect(state.transition_hero_presented.is_some()), now_ns, CAPY_METRICS.motion.shared_element());
+        state.pending_full_redraw = true;
     }
     if let Some(open) = state.gallery_open.take_if(|open| {
         next.acked_action_seq >= open.ack_floor
@@ -934,7 +941,7 @@ pub(crate) fn update_snapshot(
             && next.gallery.opening.as_ref() != Some(&open.target)
     }) {
         let key = crate::textures::gallery_thumb_key(&open.target);
-        let canvas = state.transition_hero_canvas_bounds.map_or_else(|| Rect::from_size(state.last_viewport), |bounds| bounds.clip_rect);
+        let canvas = state.transition_hero_canvas_bounds.map_or_else(|| Rect::from_size(state.last_viewport), |b| b.hero_rect(state.transition_hero_presented.is_some()));
         let tile_rect = gallery_tile_paper_rect(state, Some(&next), state.layout.resolved.as_deref(), state.last_viewport, key, false, true);
         state.screen_switch.begin_close(key, canvas, tile_rect, reduced_motion, now_ns, CAPY_METRICS.motion.shared_element());
         state.pending_full_redraw = true;
@@ -974,11 +981,12 @@ pub(crate) fn build_scene_inner(
     let motion_tokens = CAPY_METRICS.motion.shared_element();
     if viewport != prev_viewport && state.screen_switch.has_layout_motion() {
         let hero_key = state.last_gallery_hero_key;
-        let bounds = gallery_canvas_bounds(state, snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, scale, false);
+        let use_live = snapshot.as_deref().is_some_and(|s| state.gallery_open.as_ref().is_none_or(|o| s.gallery.active_drawing.as_ref() == Some(&o.target)));
+        let bounds = gallery_canvas_bounds(state, snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, scale, use_live);
         let fallback_slot_zero = snapshot.as_deref().is_some_and(|s| s.gallery.active_drawing.is_none());
         let tile_rect = gallery_tile_paper_rect(state, snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, hero_key, fallback_slot_zero, false);
         state.transition_hero_canvas_bounds = Some(bounds);
-        state.screen_switch.retarget(tile_rect, bounds.clip_rect, now_ns, motion_tokens);
+        state.screen_switch.retarget(tile_rect, bounds.hero_rect(state.transition_hero_presented.is_some()), now_ns, motion_tokens);
     }
     let switch_sample = state.screen_switch.advance(now_ns, motion_tokens);
     if !switch_sample.active && let Some((_, latest)) = state.closing_document.take() && let Some(presented) = state.snapshot.as_mut() {
@@ -1479,6 +1487,7 @@ pub(crate) fn build_scene_inner(
                 state.transition_hero_canvas_bounds.map(|b| (
                     b.clip_rect.to_array().map(f32::to_bits),
                     b.paper_rect.map(|r| r.to_array().map(f32::to_bits)),
+                    b.rotated_paper.map(|(r, a)| (r.to_array().map(f32::to_bits), a.to_bits())),
                 )),
             ),
         ),

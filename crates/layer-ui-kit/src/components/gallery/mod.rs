@@ -957,6 +957,10 @@ pub fn paint_transition_backdrop<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &Cap
 pub struct CanvasHeroBounds {
     pub clip_rect: Rect,
     pub paper_rect: Option<Rect>,
+    pub rotated_paper: Option<(Rect, f32)>,
+}
+impl CanvasHeroBounds {
+    pub fn hero_rect(self, has_presented: bool) -> Rect { if has_presented { self.clip_rect } else { self.rotated_paper.map_or(self.clip_rect, |(r, _)| r) } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -987,6 +991,7 @@ pub fn canvas_hero_bounds(
             CanvasHeroBounds {
                 clip_rect: fallback,
                 paper_rect: Some(fallback),
+                rotated_paper: None,
             }
         })
 }
@@ -1020,6 +1025,7 @@ fn camera_hero_bounds(
         return Some(CanvasHeroBounds {
             clip_rect,
             paper_rect: Some(paper),
+            rotated_paper: None,
         });
     }
     let corners = [
@@ -1037,9 +1043,14 @@ fn camera_hero_bounds(
     if bbox.is_empty() || clip_rect.is_empty() {
         return None;
     }
+    let (pw, ph) = (a.hypot(b) * w / scale, c.hypot(d) * h / scale);
+    let angle = if det < 0.0 && camera.flipped[0] { (-b).atan2(-a) } else { b.atan2(a) }.to_degrees();
+    let rotated_paper = (pw > 0.0 && ph > 0.0 && angle.is_finite())
+        .then(|| (Rect::new((corners[0][0] + corners[3][0] - pw) * 0.5, (corners[0][1] + corners[3][1] - ph) * 0.5, pw, ph), angle));
     Some(CanvasHeroBounds {
         clip_rect,
         paper_rect: None,
+        rotated_paper,
     })
 }
 
@@ -1178,8 +1189,15 @@ pub fn paint_transition_hero<T, O>(
     if rect.is_empty() {
         return;
     }
-    let tokens = theme.gallery_tokens();
     let radii = Radii::uniform(radius.max(0.0));
+    if images.presented.is_none() && let Some((_, deg)) = images.canvas_bounds.and_then(|b| b.rotated_paper) {
+        let angle = deg * (1.0 - images.progress.clamp(0.0, 1.0));
+        for (tex, tint) in [backing.map(|c| (ctk_scene::WHITE_TEXTURE, c)), images.whole.map(|t| (t, ctk_scene::Color::WHITE))].into_iter().flatten() {
+            ctx.declare(rect).radii(radii).atlas_rotation(angle).image(tex, [0.0, 0.0, 1.0, 1.0], tint).finish();
+        }
+        return;
+    }
+    let tokens = theme.gallery_tokens();
     if let Some(backing) = backing {
         ctx.declare(rect)
             .shape(tokens.corner_shape)
