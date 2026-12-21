@@ -1152,6 +1152,52 @@ mod tests {
         let icon = inactive.scene.display_list.commands.iter().find_map(|cmd| match cmd {
             DrawCmd::Icon { rect, effect, .. } if on_disc(rect) => Some(inactive.scene.effects.effective_opacity(*effect)), _ => None }).unwrap();
         assert!(icon < 1.0, "the glyph dims in an inactive window: {icon}");
+
+        let breeze_vp = [1440.0, 900.0];
+        let breeze_order = ctk::WindowControlOrder::from_decoration_layout(":minimize,maximize,close").unwrap();
+        let breeze_chrome = WindowChromeState::from_flags(false, false, TiledEdges::default(), WindowCapabilities::default())
+            .with_conventions(ctk::WindowConventions {
+                corner_radius: ctk::BREEZE_WINDOW_CORNER_RADIUS,
+                controls: ctk::WindowControlShape::Breeze,
+                outline: true,
+            });
+        for dark in [false, true] {
+            let (mut bhost, snap) = make_host_with_tabs(1);
+            bhost.set_reduced_motion(true);
+            bhost.set_window_chrome(breeze_chrome);
+            bhost.set_window_control_order(breeze_order);
+            let corner = snap.layout.workspace.layout.header.size.tile() * 0.5;
+            let expected_radii = ctk_scene::Radii::new(0.0, 0.0, 0.0, corner);
+            let mut bseq = 0;
+            let mut bframe = |host: &mut WorkspaceHost, now| {
+                let scene = host.build_scene(breeze_vp, 1.0, Some(dark), now);
+                bseq += 1;
+                host.record_submitted_scene(bseq);
+                host.ack_scene_presented(bseq);
+                scene
+            };
+            let rest = bframe(&mut bhost, 1_000);
+            let group = WindowControlButton::ALL
+                .into_iter()
+                .map(|b| bhost.target_rect(TargetQuery::WindowControl(b)).expect("breeze control"))
+                .reduce(Rect::union)
+                .unwrap();
+            let close = bhost.target_rect(TargetQuery::WindowControl(WindowControlButton::Close)).unwrap();
+            let close_pt = [close.x + close.width * 0.5, close.y + close.height * 0.5];
+            let backing_radii = |scene: &crate::BuiltScene| {
+                scene.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+                    DrawCmd::GlassPanel { rect, radii, .. } if rect == group => Some(radii),
+                    _ => None,
+                })
+            };
+            assert_eq!(backing_radii(&rest), Some(expected_radii), "dark={dark} rest: breeze desktop backing radii");
+            let _ = bhost.pointer_hover(Some(close_pt), 2_000);
+            let hovered = bframe(&mut bhost, 3_000_000);
+            assert_eq!(backing_radii(&hovered), Some(expected_radii), "dark={dark} hover: breeze desktop backing radii");
+            let _ = bhost.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, close_pt, breeze_vp, 4_000_000));
+            let pressed = bframe(&mut bhost, 5_000_000);
+            assert_eq!(backing_radii(&pressed), Some(expected_radii), "dark={dark} press: breeze desktop backing radii");
+        }
     }
 
     #[test]

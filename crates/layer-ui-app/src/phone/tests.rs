@@ -4463,3 +4463,192 @@ fn review2220_note10_color_drawer_expanded_history_scrolls_from_gap_and_taps_sav
         }
     }
 }
+
+#[test]
+fn phone_disc_caption_buttons_match_desktop_backing_hover_and_press_in_light_and_dark() {
+    let order = ctk::WindowControlOrder::from_decoration_layout(":minimize,maximize,close").unwrap();
+    let mouse_src = PointerSource::Mouse { button: MouseButton::Primary };
+    let grant = |serial: u32| {
+        ctk::PressGrant::from_native_boundary(
+            ctk::PressAuthority::new(1, u64::from(serial)).with_native_serial(0, serial),
+        )
+    };
+    let present = |host: &mut WorkspaceHost,
+                   vp: [f32; 2],
+                   dark: bool,
+                   seq: &mut u64,
+                   pointer: Option<[f32; 2]>,
+                   now: &mut u64| {
+        *now += 16 * MS;
+        let mut built = host.build_scene(vp, 1.0, Some(dark), *now);
+        *seq += 1;
+        host.record_submitted_scene(*seq);
+        host.ack_scene_presented(*seq);
+        *now += MS;
+        let hover = host.presented_hover(
+            pointer.map(|pos| (pos, mouse_src, KeyModifiers::default())),
+            *now,
+        );
+        if hover.needs_rebuild {
+            *now += 16 * MS;
+            built = host.build_scene(vp, 1.0, Some(dark), *now);
+            *seq += 1;
+            host.record_submitted_scene(*seq);
+            host.ack_scene_presented(*seq);
+        }
+        built
+    };
+    let has_start_move = |out: &crate::host::UiEventOutcome| {
+        out.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(ctk::WindowCommand::StartMove(_))))
+    };
+    let has_close = |out: &crate::host::UiEventOutcome| {
+        out.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(ctk::WindowCommand::Close)))
+    };
+    let collect_button_visuals = |scene: &crate::BuiltScene, btn_rect: ctk_scene::Rect| {
+        let on_disc = |rect: ctk_scene::Rect| {
+            btn_rect.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) && rect.width < btn_rect.width
+        };
+        let glass = scene.scene.display_list.commands.iter().filter_map(|cmd| match *cmd {
+            DrawCmd::GlassPanel { rect, radii, shape, mode, tint, contrast, effect, .. } if on_disc(rect) => Some((
+                rect.width.to_bits(),
+                rect.height.to_bits(),
+                radii,
+                shape,
+                mode,
+                tint,
+                contrast,
+                scene.scene.effects.effective_opacity(effect).to_bits(),
+            )),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let fills = scene.scene.display_list.commands.iter().filter_map(|cmd| match *cmd {
+            DrawCmd::QuadSdf { rect, radii, shape, fill, effect, .. } if on_disc(rect) && fill[3] > 0.0 => Some((
+                rect.width.to_bits(),
+                rect.height.to_bits(),
+                radii,
+                shape,
+                fill.map(f32::to_bits),
+                scene.scene.effects.effective_opacity(effect).to_bits(),
+            )),
+            _ => None,
+        }).collect::<Vec<_>>();
+        (glass, fills)
+    };
+
+    for dark in [false, true] {
+        let mut desktop_session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
+        let desktop_snap = apply_host_measurements(&mut desktop_session, [1440.0, 900.0], 1.0, 1);
+        let mut desktop = WorkspaceHost::with_platform(Platform::Gtk);
+        desktop.set_reduced_motion(true);
+        desktop.set_window_chrome(ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default()));
+        desktop.set_window_control_order(order);
+        desktop.update_snapshot(desktop_snap, 0);
+        let (mut d_seq, mut d_now) = (0_u64, 0_u64);
+        let desktop_rest = present(&mut desktop, [1440.0, 900.0], dark, &mut d_seq, None, &mut d_now);
+        let d_close = desktop
+            .target_rect(crate::TargetQuery::WindowControl(ctk::WindowControlButton::Close))
+            .expect("desktop close rect");
+        let d_center = PhoneHarness::center(d_close);
+        let expected_rest = collect_button_visuals(&desktop_rest, d_close);
+        assert_eq!((expected_rest.0.len(), expected_rest.1.len()), (1, 0), "dark={dark}: desktop resting disc backing");
+
+        d_now += 10 * MS;
+        let _ = desktop.pointer_hover_with(Some(d_center), Some(mouse_src), KeyModifiers::default(), d_now);
+        let desktop_hover = present(&mut desktop, [1440.0, 900.0], dark, &mut d_seq, Some(d_center), &mut d_now);
+        let expected_hover = collect_button_visuals(&desktop_hover, d_close);
+        assert_eq!((expected_hover.0.len(), expected_hover.1.len()), (2, 0), "dark={dark}: desktop hover adds hover glass disc");
+        assert_ne!(expected_hover, expected_rest, "dark={dark}: desktop hover must differ from rest");
+
+        d_now += 10 * MS;
+        let _ = desktop.dispatch_pointer(
+            PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, d_center, [1440.0, 900.0], d_now)
+                .with_press_grant(Some(grant(1))),
+        );
+        let desktop_press = present(&mut desktop, [1440.0, 900.0], dark, &mut d_seq, Some(d_center), &mut d_now);
+        let expected_press = collect_button_visuals(&desktop_press, d_close);
+        assert_eq!((expected_press.0.len(), expected_press.1.len()), (1, 1), "dark={dark}: desktop press darkens resting glass disc");
+        assert_ne!(expected_press, expected_rest, "dark={dark}: desktop press must differ from rest");
+        assert_ne!(expected_press, expected_hover, "dark={dark}: desktop press must differ from hover");
+
+        let d_drag_to = [d_center[0], d_center[1] + 40.0];
+        d_now += 10 * MS;
+        let d_move = desktop.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, d_drag_to, [1440.0, 900.0], d_now));
+        d_now += 10 * MS;
+        let d_up = desktop.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, d_drag_to, [1440.0, 900.0], d_now));
+        assert!(has_start_move(&d_move), "dark={dark}: desktop press-drag from Close starts move");
+        assert!(!has_close(&d_move) && !has_close(&d_up), "dark={dark}: desktop press-drag from Close does not close");
+
+        for vp in [[390.0, 844.0], [844.0, 390.0]] {
+            let mut h = PhoneHarness::new(Platform::Gtk, vp, 1.0, WorkspacePreset::Painter);
+            h.dark = dark;
+            h.host.set_window_control_order(order);
+            h.settle();
+            let pill = layer_ui_kit::bounds_to_rect(h.layout().window_pill().expect("phone window pill"));
+            let mut p_seq = 0_u64;
+            let rest = present(&mut h.host, vp, dark, &mut p_seq, None, &mut h.now);
+
+            assert!(
+                !rest.scene.display_list.commands.iter().any(|cmd| matches!(*cmd, DrawCmd::GlassPanel { rect, .. } if rect == pill)),
+                "dark={dark} vp={vp:?}: no rounded-rect wrapper pill behind Disc controls"
+            );
+
+            for (idx, button) in ctk::WindowControlButton::ALL.into_iter().enumerate() {
+                let rect = h.part_rect(PhonePart::WindowControl(button)).expect("phone window button rect");
+                let center = PhoneHarness::center(rect);
+                assert_eq!(
+                    collect_button_visuals(&rest, rect),
+                    expected_rest,
+                    "dark={dark} vp={vp:?} {button:?}: resting circular glass must match desktop"
+                );
+
+                h.now += 10 * MS;
+                let _ = h.host.pointer_hover_with(Some(center), Some(mouse_src), KeyModifiers::default(), h.now);
+                let hovered = present(&mut h.host, vp, dark, &mut p_seq, Some(center), &mut h.now);
+                let hover_visuals = collect_button_visuals(&hovered, rect);
+                assert_eq!(
+                    hover_visuals,
+                    expected_hover,
+                    "dark={dark} vp={vp:?} {button:?}: hover disc glass must match desktop"
+                );
+                assert_ne!(hover_visuals, expected_rest, "dark={dark} vp={vp:?} {button:?}: hover must differ from rest");
+
+                h.now += 10 * MS;
+                let _ = h.host.dispatch_pointer(
+                    PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center, vp, h.now)
+                        .with_press_grant(Some(grant(10 + idx as u32))),
+                );
+                let pressed = present(&mut h.host, vp, dark, &mut p_seq, Some(center), &mut h.now);
+                let press_visuals = collect_button_visuals(&pressed, rect);
+                assert_eq!(
+                    press_visuals,
+                    expected_press,
+                    "dark={dark} vp={vp:?} {button:?}: press disc glass must match desktop"
+                );
+                assert_ne!(press_visuals, expected_rest, "dark={dark} vp={vp:?} {button:?}: press must differ from rest");
+                assert_ne!(press_visuals, expected_hover, "dark={dark} vp={vp:?} {button:?}: press must differ from hover");
+
+                if button == ctk::WindowControlButton::Close {
+                    let drag_to = [center[0], center[1] + 40.0];
+                    h.now += 10 * MS;
+                    let mv = h.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, drag_to, vp, h.now));
+                    h.now += 10 * MS;
+                    let up = h.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, drag_to, vp, h.now));
+                    assert!(has_start_move(&mv), "dark={dark} vp={vp:?}: phone press-drag from Close must match desktop StartMove");
+                    assert!(!has_close(&mv) && !has_close(&up), "dark={dark} vp={vp:?}: phone press-drag from Close must not close");
+                } else {
+                    h.now += 10 * MS;
+                    let _ = h.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Cancel, center, vp, h.now));
+                }
+
+                h.now += 10 * MS;
+                let _ = h.host.pointer_hover_with(None, Some(mouse_src), KeyModifiers::default(), h.now);
+                let after = present(&mut h.host, vp, dark, &mut p_seq, None, &mut h.now);
+                assert_eq!(
+                    collect_button_visuals(&after, rect),
+                    expected_rest,
+                    "dark={dark} vp={vp:?} {button:?}: leaving button returns to resting glass"
+                );
+            }
+        }
+    }
+}

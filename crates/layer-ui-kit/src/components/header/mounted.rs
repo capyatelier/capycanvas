@@ -137,30 +137,51 @@ fn disc_shape(theme: &CapyTheme) -> ShapeKind {
     theme.button_style(CapyButton::CircleIcon, ctk::SurfaceTone::Glass, Interaction::NONE).shape
 }
 
-fn glass_discs(f: &HeaderPaintFrame) -> bool {
-    f.chrome.control_shape == ctk::WindowControlShape::Disc && f.theme.palette.header_glass.is_some()
+fn glass_discs(theme: &CapyTheme, chrome: WindowChromeState) -> bool {
+    chrome.control_shape == ctk::WindowControlShape::Disc && theme.palette.header_glass.is_some()
 }
 
-fn paint_caption_backing<O: Copy + Eq + std::hash::Hash>(
-    out: &mut PaintCtx<'_, LocalHit, O>, f: &HeaderPaintFrame, size: HeaderSize,
+pub(super) fn paint_caption_backing<T, O>(
+    out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, chrome: WindowChromeState, viewport: [f32; 2],
+    size: HeaderSize, buttons: &[(WindowControlButton, Rect)], uniform_corners: bool,
 ) {
-    let layout = window_control_metrics(size).layout_ordered(f.viewport[0], f.chrome, f.window_control_order);
-    if f.chrome.control_shape == ctk::WindowControlShape::Disc {
-        if glass_discs(f) {
-            for &(button, rect) in layout.as_slice() {
-                let disc = window_control_disc(&f.theme, button, rect);
-                glass_surface(out, &f.theme, CapySurface::HeaderBar, disc, Radii::uniform(disc.width * 0.5), disc_shape(&f.theme), GlassMode::CanvasBlur);
+    if chrome.control_shape == ctk::WindowControlShape::Disc {
+        if glass_discs(theme, chrome) {
+            for &(button, rect) in buttons {
+                let disc = window_control_disc(theme, button, rect);
+                glass_surface(out, theme, CapySurface::HeaderBar, disc, Radii::uniform(disc.width * 0.5), disc_shape(theme), GlassMode::CanvasBlur);
             }
         }
         return;
     }
-    let mut groups = layout.as_slice().iter().map(|(_, rect)| *rect);
-    let Some(first) = groups.next() else { return };
-    let group = groups.fold(first, Rect::union);
+    let Some(group) = buttons.iter().map(|(_, r)| *r).reduce(Rect::union) else { return };
     let corner = size.tile() * 0.5;
-    let radii = if group.x <= 0.0 { Radii::new(0.0, 0.0, corner, 0.0) } else { Radii::new(0.0, 0.0, 0.0, corner) };
-    header_pill(out, &f.theme, CapySurface::HeaderBar, group,
-        ctk::concentric_window_radii(group, radii, f.viewport, f.chrome.outer_corner_radius));
+    let radii = if uniform_corners { Radii::uniform(corner.min(group.height * 0.5)) }
+        else if group.x <= 0.0 { Radii::new(0.0, 0.0, corner, 0.0) }
+        else { Radii::new(0.0, 0.0, 0.0, corner) };
+    header_pill(out, theme, CapySurface::HeaderBar, group,
+        ctk::concentric_window_radii(group, radii, viewport, chrome.outer_corner_radius));
+}
+
+pub(super) fn paint_caption_controls<T, O>(
+    out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, chrome: WindowChromeState, metrics: WindowControlMetrics,
+    buttons: &[(WindowControlButton, Rect)],
+    mut bind: impl FnMut(&mut PaintCtx<'_, T, O>, WindowControlButton, Rect) -> Interaction,
+) -> Rect {
+    let controls = WindowControls { class_standard: CapyWindowControl::Standard, class_close: CapyWindowControl::Close, metrics, viewport_width: 0.0, chrome };
+    let discs = glass_discs(theme, chrome);
+    out.with_tone(if discs { ctk::SurfaceTone::Glass } else { out.tone }, |out| {
+        buttons.iter().fold(Rect::ZERO, |bounds, &(button, rect)| {
+            let state = bind(out, button, rect);
+            if button == WindowControlButton::Maximize { out.mark_window_part(rect, ctk_scene::WindowPart::Maximize); }
+            if discs {
+                let disc = window_control_disc(theme, button, rect);
+                header_hover_glass(out, theme, disc, Radii::uniform(disc.width * 0.5), disc_shape(theme), state, Some(theme.metrics.motion.control_state()));
+            }
+            controls.paint_button(out, theme, button, rect, state);
+            union_non_empty(bounds, rect)
+        })
+    })
 }
 
 fn paint_window_controls<O: Copy + Eq + std::hash::Hash>(
@@ -168,21 +189,12 @@ fn paint_window_controls<O: Copy + Eq + std::hash::Hash>(
     size: HeaderSize, emit_hits: bool, loc: &Localizer, ch: &mut Vec<NodeId>,
 ) -> Rect {
     let labels = std::cell::LazyCell::new(|| window_control_labels(loc));
-    let controls_at = WindowControls {
-        class_standard: CapyWindowControl::Standard, class_close: CapyWindowControl::Close,
-        metrics: window_control_metrics(size), viewport_width: f.viewport[0], chrome: f.chrome,
-    };
-    let discs = glass_discs(f);
-    let tone = if discs { ctk::SurfaceTone::Glass } else { out.tone };
-    out.with_tone(tone, |out| controls_at.paint_ordered(out, &f.theme, f.window_control_order, |out, button, rect| {
-        let state = controls.bind_header(out, HeaderPart::WindowControl(button), rect, emit_hits.then_some(true), ch,
-            || ctk::a11y::action_button(labels.label_for(button, f.chrome.maximized), rect));
-        if discs {
-            let disc = window_control_disc(&f.theme, button, rect);
-            header_hover_glass(out, &f.theme, disc, Radii::uniform(disc.width * 0.5), disc_shape(&f.theme), state, Some(f.theme.metrics.motion.control_state()));
-        }
-        state
-    }))
+    let metrics = window_control_metrics(size);
+    let layout = metrics.layout_ordered(f.viewport[0], f.chrome, f.window_control_order);
+    paint_caption_controls(out, &f.theme, f.chrome, metrics, layout.as_slice(), |out, button, rect| {
+        controls.bind_header(out, HeaderPart::WindowControl(button), rect, emit_hits.then_some(true), ch,
+            || ctk::a11y::action_button(labels.label_for(button, f.chrome.maximized), rect))
+    })
 }
 
 pub fn header_tool_state(
@@ -243,7 +255,8 @@ pub fn mount_header<O: Copy + Eq + std::hash::Hash>(
         let i = m.header_fallback_inset;
         let fb = Rect::new(i, i, (f.viewport[0] - i * 2.0).max(FALLBACK_MIN_WIDTH), m.header_fallback_height);
         header_fallback_surface(out, &f.theme, fb);
-        paint_caption_backing(out, f, size);
+        let wc_layout = window_control_metrics(size).layout_ordered(f.viewport[0], f.chrome, f.window_control_order);
+        paint_caption_backing(out, &f.theme, f.chrome, f.viewport, size, wc_layout.as_slice(), false);
         let wc = paint_window_controls(&mut controls, out, f, size, true, &loc, &mut ch);
         union_non_empty(fb, wc)
     };
@@ -498,7 +511,8 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         ctk::PickupGhost { rect: bounds_to_rect(preview.held), removing: false }
             .paint(out, theme, |out, rect| super::editor::paint_chip(out, theme, source, rect, loc, Interaction::NONE));
     }
-    out.with_effect(f.zen_effect, |o| paint_caption_backing(o, f, size));
+    let wc_layout = window_control_metrics(size).layout_ordered(f.viewport[0], f.chrome, f.window_control_order);
+    out.with_effect(f.zen_effect, |o| paint_caption_backing(o, &f.theme, f.chrome, f.viewport, size, wc_layout.as_slice(), false));
     let wc = out.with_effect(f.zen_effect, |o| o.with_opacity(dim, |o| paint_window_controls(controls, o, f, size, !zen, loc, ch)));
     union_non_empty(union_bounds, wc)
 }

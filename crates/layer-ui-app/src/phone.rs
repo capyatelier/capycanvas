@@ -1058,8 +1058,7 @@ pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: PhonePart, ev: &Point
             let (layouts, rest) = slider_layout_pairs_in(&ctx.state().phone, ctx.state().snapshot.as_deref()?, layout, ctx.now_ns());
             ctx.state().phone.sliders.hit_test_press(&layouts, &rest, ev.source, ev.pos, ctx.now_ns()).map(|_| GestureOffers::DIRECT)
         }
-        PhonePart::WindowControl(_) => Some(GestureOffers::TAP),
-        PhonePart::Title => None,
+        PhonePart::WindowControl(_) | PhonePart::Title => None,
     }
 }
 

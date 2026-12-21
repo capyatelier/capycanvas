@@ -1,10 +1,10 @@
 use super::*;
 use super::ids::*;
-use super::mounted::{ChromeControl, ChromeMount, part_node};
+use super::mounted::{ChromeControl, ChromeMount, paint_caption_backing, paint_caption_controls, part_node};
 use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, toggle_button};
 use ctk::paint::ButtonParent;
-use ctk::{LocalHit, MountId, PartTable, WindowControls};
+use ctk::{LocalHit, MountId, PartTable};
 use ctk_scene::{CursorIcon, EffectId, ShapeKind, TransformId};
 use layer_ui::{
     Axis, Edge, PhoneBarView, PhoneLayout, PhoneTileKind, PhoneTileView, SliderBookmark,
@@ -15,8 +15,7 @@ use crate::components::brush_slider::{
     paint_brush_slider_preview, paint_phone_edge_slider_layout,
 };
 use crate::components::phone_sheet::{paint_phone_grid_content, phone_grid_radii};
-use crate::components::surface::header_pill;
-use crate::{CapySurface, CapyWindowControl, bounds_to_rect};
+use crate::bounds_to_rect;
 
 pub const PHONE_BAR_NODE_ID: NodeId = NodeId(80_600);
 const PHONE_PART_BASE: u64 = 80_700;
@@ -214,21 +213,15 @@ pub fn phone_window_control_metrics() -> WindowControlMetrics {
     window_control_metrics(HeaderSize::Medium)
 }
 
-pub fn phone_native_controls(
-    layout: &PhoneLayout,
-    order: WindowControlOrder,
-    chrome: WindowChromeState,
-) -> Vec<(WindowControlButton, Rect)> {
+fn phone_side_controls(layout: &PhoneLayout, order: WindowControlOrder, chrome: WindowChromeState) -> [Vec<(WindowControlButton, Rect)>; 2] {
     let metrics = phone_window_control_metrics();
-    (0..2)
-        .flat_map(|side| {
-            let group = layout
-                .native_control(side, 0)
-                .map(bounds_to_rect)
-                .unwrap_or(Rect::ZERO);
-            metrics.layout_side_in(side, group, chrome, order).as_slice().to_vec()
-        })
-        .collect()
+    std::array::from_fn(|side| layout.native_control(side, 0).map(bounds_to_rect).map_or_else(Vec::new, |group| {
+        metrics.layout_side_in(side, group, chrome, order).as_slice().to_vec()
+    }))
+}
+
+pub fn phone_native_controls(layout: &PhoneLayout, order: WindowControlOrder, chrome: WindowChromeState) -> Vec<(WindowControlButton, Rect)> {
+    phone_side_controls(layout, order, chrome).into_iter().flatten().collect()
 }
 
 pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
@@ -340,39 +333,21 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
         }
     }
 
-    for pill in layout.window_pills.into_iter().flatten().map(bounds_to_rect).filter(|r| !r.is_empty()) {
-        header_pill(out, theme, CapySurface::HeaderBar, pill, phone_grid_radii(pill, theme));
-        out.record_damage(pill);
-        if !content.chrome.fullscreen {
-            out.window_drag_hit(pill, controls.hit(PhonePart::Title));
+    let side_buttons = phone_side_controls(layout, content.window_control_order, content.chrome);
+    for (side, buttons) in side_buttons.iter().enumerate() {
+        if let Some(pill) = layout.window_pills[side].map(bounds_to_rect).filter(|r| !r.is_empty()) {
+            if !content.chrome.fullscreen { out.window_drag_hit(pill, controls.hit(PhonePart::Title)); }
+            (painted, a11y_rect) = (painted.union(pill), a11y_rect.union(pill));
         }
-        painted = painted.union(pill);
-        a11y_rect = a11y_rect.union(pill);
+        paint_caption_backing(out, theme, content.chrome, layout.viewport, HeaderSize::Medium, buttons, true);
     }
-
-    let window_controls = WindowControls {
-        class_standard: CapyWindowControl::Standard,
-        class_close: CapyWindowControl::Close,
-        metrics: phone_window_control_metrics(),
-        viewport_width: 0.0,
-        chrome: content.chrome,
-    };
-    let labels = window_control_labels(content.loc);
-    out.with_tone(ctk::SurfaceTone::Glass, |out| {
-        for (button, rect) in phone_native_controls(layout, content.window_control_order, content.chrome) {
-            let label = labels.label_for(button, content.chrome.maximized).to_owned();
-            let state = controls
-                .button(PhonePart::WindowControl(button), true)
-                .bind(out, owner, rect, ButtonParent::Children(&mut children), || {
-                    ctk::a11y::action_button(label, rect)
-                });
-            if button == WindowControlButton::Maximize {
-                out.mark_window_part(rect, ctk_scene::WindowPart::Maximize);
-            }
-            window_controls.paint_button(out, theme, button, rect, state);
-            painted = painted.union(rect);
-            a11y_rect = a11y_rect.union(rect);
-        }
+    let (labels, metrics, dim) = (std::cell::LazyCell::new(|| window_control_labels(content.loc)), phone_window_control_metrics(), theme.backdrop_content_opacity(out, "header"));
+    out.with_opacity(dim, |out| for buttons in &side_buttons {
+        let bounds = paint_caption_controls(out, theme, content.chrome, metrics, buttons, |out, button, rect| {
+            controls.button(PhonePart::WindowControl(button), true)
+                .bind(out, owner, rect, ButtonParent::Children(&mut children), || ctk::a11y::action_button(labels.label_for(button, content.chrome.maximized), rect))
+        });
+        (painted, a11y_rect) = (painted.union(bounds), a11y_rect.union(bounds));
     });
 
     out.set_base_rect(painted, false);
@@ -727,10 +702,22 @@ mod tests {
             *cmd,
             DrawCmd::GlassPanel { rect, transform, .. } if rect == n_grid_rect && transform == neighbor_tx
         )));
-        assert!(commands.iter().any(|cmd| matches!(
+        let close_rects: Vec<Rect> = phone_native_controls(&layout, WindowControlOrder::default(), WindowChromeState::default())
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
+        assert!(!close_rects.is_empty());
+        assert!(!commands.iter().any(|cmd| matches!(
             *cmd,
-            DrawCmd::GlassPanel { rect, transform, .. } if rect == pill_rect && transform == TransformId::ROOT
+            DrawCmd::GlassPanel { rect, .. } if rect == pill_rect
         )));
+        for cr in &close_rects {
+            assert!(commands.iter().any(|cmd| matches!(
+                *cmd,
+                DrawCmd::GlassPanel { rect, shape: ShapeKind::Circle, transform, .. }
+                    if transform == TransformId::ROOT && cr.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5])
+            )));
+        }
         assert!(commands.iter().any(|cmd| matches!(
             *cmd,
             DrawCmd::Polyline { transform, .. } if transform == TransformId::ROOT
@@ -739,15 +726,10 @@ mod tests {
             *cmd,
             DrawCmd::Polyline { transform, .. } if transform == grid_tx || transform == neighbor_tx
         )));
-        let close_rects: Vec<Rect> = phone_native_controls(&layout, WindowControlOrder::default(), WindowChromeState::default())
-            .into_iter()
-            .map(|(_, r)| r)
-            .collect();
-        assert!(!close_rects.is_empty());
         assert_eq!(close_rects[0].height, PhoneLayout::WINDOW_PILL_HEIGHT);
         assert!(parts.find_hit(MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL), |_| false).is_none());
         assert!(!commands.iter().any(|cmd| match *cmd {
-            DrawCmd::QuadSdf { rect, transform, .. } | DrawCmd::Icon { rect, transform, .. } => {
+            DrawCmd::GlassPanel { rect, transform, .. } | DrawCmd::QuadSdf { rect, transform, .. } | DrawCmd::Icon { rect, transform, .. } => {
                 (transform == grid_tx || transform == neighbor_tx)
                     && close_rects.iter().any(|cr| cr.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]))
             }
@@ -1056,20 +1038,39 @@ mod tests {
             comps.build_scene(&(), layout.viewport, 1.0, &mut target);
             let bar_parts = bar_parts_out.unwrap();
 
-            assert!(assembly.list.commands.iter().any(|cmd| matches!(
-                *cmd,
-                DrawCmd::GlassPanel { rect, transform, .. } if rect == left_pill && transform == TransformId::ROOT
-            )));
-            assert!(assembly.list.commands.iter().any(|cmd| matches!(
-                *cmd,
-                DrawCmd::GlassPanel { rect, transform, .. } if rect == right_pill && transform == TransformId::ROOT
-            )));
-
             let placed = phone_native_controls(&layout, order, chrome);
             assert_eq!(placed.len(), 3);
             assert_eq!(placed[0].0, WindowControlButton::Close);
             assert_eq!(placed[1].0, WindowControlButton::Minimize);
             assert_eq!(placed[2].0, WindowControlButton::Maximize);
+
+            if shape == ctk::WindowControlShape::Disc {
+                assert!(!assembly.list.commands.iter().any(|cmd| matches!(
+                    *cmd,
+                    DrawCmd::GlassPanel { rect, .. } if rect == left_pill || rect == right_pill
+                )));
+                for &(_, btn_rect) in &placed {
+                    assert!(assembly.list.commands.iter().any(|cmd| matches!(
+                        *cmd,
+                        DrawCmd::GlassPanel { rect, radii, shape: ShapeKind::Circle, mode: ctk_scene::GlassMode::CanvasBlur, transform, .. }
+                            if transform == TransformId::ROOT
+                                && btn_rect.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5])
+                                && (rect.width - rect.height).abs() < 0.01
+                                && radii == Radii::uniform(rect.width * 0.5)
+                    )));
+                }
+            } else {
+                let left_group = placed[0].1;
+                let right_group = placed[1].1.union(placed[2].1);
+                assert!(assembly.list.commands.iter().any(|cmd| matches!(
+                    *cmd,
+                    DrawCmd::GlassPanel { rect, transform, .. } if rect == left_group && transform == TransformId::ROOT
+                )));
+                assert!(assembly.list.commands.iter().any(|cmd| matches!(
+                    *cmd,
+                    DrawCmd::GlassPanel { rect, transform, .. } if rect == right_group && transform == TransformId::ROOT
+                )));
+            }
             assert!((placed[0].1.width - expected_btn_w).abs() < 0.01);
             assert!((placed[1].1.width - expected_btn_w).abs() < 0.01);
             assert!((placed[2].1.width - expected_btn_w).abs() < 0.01);
@@ -1411,5 +1412,117 @@ mod tests {
         let damaged = tx.dirty_rects.into_iter().fold(Rect::ZERO, Rect::union);
         assert!(damaged.x <= expected_active.x + 0.5 && damaged.max_x() >= expected_active.max_x() - 0.5, "damage {damaged:?} must cover active {expected_active:?}");
         assert!(damaged.x <= expected_neighbor.x + 0.5 && damaged.max_x() >= expected_neighbor.max_x() - 0.5, "damage {damaged:?} must cover neighbor {expected_neighbor:?}");
+    }
+
+    #[test]
+    fn phone_disc_window_controls_match_desktop_circular_glass_in_portrait_and_landscape() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let dock = DockLayout::default();
+        let chrome = WindowChromeState {
+            control_shape: ctk::WindowControlShape::Disc,
+            ..WindowChromeState::default()
+        };
+        let order = WindowControlOrder::from_decoration_layout(":minimize,maximize,close").unwrap();
+        let metrics = phone_window_control_metrics();
+        let native = metrics.side_widths(chrome, order);
+        let native_counts = order.side_counts(chrome).map(|c| c as u32);
+        let view = test_phone_bar_view(
+            vec![
+                sample_tile(1, PhoneTileKind::Capy, "capy"),
+                sample_tile(2, PhoneTileKind::Menu, "menu"),
+            ],
+            false,
+        );
+
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let desktop_vp = [1440.0, 900.0];
+            let header_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+            let frame = super::mounted::HeaderPaintFrame {
+                want_inventory: false,
+                theme,
+                viewport: desktop_vp,
+                chrome,
+                window_control_order: order,
+                system_status: SystemStatus::default(),
+                zen_effect: EffectId::ROOT,
+            };
+            let mut desktop_comps = ctk::Components::new();
+            desktop_comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
+                let _ = super::mounted::mount_header(ctx, 0, header_mount, &frame, None);
+            })));
+            let mut desktop_asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), desktop_vp, 1.0, 0.0);
+            let mut desktop_target = desktop_asm.splice_target();
+            desktop_comps.build_scene(&(), desktop_vp, 1.0, &mut desktop_target);
+            let desktop_layout = window_control_metrics(HeaderSize::Small).layout_ordered(desktop_vp[0], chrome, order);
+            let desktop_close = desktop_layout.as_slice().iter().find(|(b, _)| *b == WindowControlButton::Close).unwrap().1;
+            let (d_rect, d_radii, d_shape, d_mode, d_tint, d_contrast) = desktop_asm.list.commands.iter().find_map(|cmd| match *cmd {
+                DrawCmd::GlassPanel { rect, radii, shape, mode, tint, contrast, .. }
+                    if desktop_close.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) && rect.width < desktop_close.width =>
+                {
+                    Some((rect, radii, shape, mode, tint, contrast))
+                }
+                _ => None,
+            }).expect("desktop close circular glass backing");
+
+            for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+                let layout = PhoneLayout::resolve(
+                    &dock,
+                    WorkspacePreset::Painter,
+                    viewport,
+                    [0.0; 4],
+                    [0.0; 4],
+                    [0.0; 4],
+                    native,
+                    native_counts,
+                    false,
+                    true,
+                )
+                .expect("phone layout");
+                let pill = bounds_to_rect(layout.window_pill().expect("window pill"));
+                let bar_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+                let content = PhoneBarContent {
+                    layout: &layout,
+                    view: &view,
+                    reorder: None,
+                    grid_transform: None,
+                    grid_offset: [0.0, 0.0],
+                    neighbor_grid: None,
+                    color_pair: None,
+                    chrome,
+                    window_control_order: order,
+                    loc: &loc,
+                };
+                let mut comps = ctk::Components::new();
+                comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
+                    let _ = mount_phone_bar(ctx, 0, bar_mount, &theme, &content);
+                })));
+                let mut asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), viewport, 1.0, 0.0);
+                let mut target = asm.splice_target();
+                comps.build_scene(&(), viewport, 1.0, &mut target);
+
+                assert!(
+                    !asm.list.commands.iter().any(|cmd| matches!(*cmd, DrawCmd::GlassPanel { rect, .. } if rect == pill)),
+                    "vp={viewport:?}: Disc phone controls must not paint a rounded-rect wrapper pill"
+                );
+                for (button, btn_rect) in phone_native_controls(&layout, order, chrome) {
+                    let discs: Vec<_> = asm.list.commands.iter().filter_map(|cmd| match *cmd {
+                        DrawCmd::GlassPanel { rect, radii, shape, mode, tint, contrast, .. }
+                            if btn_rect.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) =>
+                        {
+                            Some((rect, radii, shape, mode, tint, contrast))
+                        }
+                        _ => None,
+                    }).collect();
+                    assert_eq!(discs.len(), 1, "vp={viewport:?} {button:?}: expected one circular backing disc");
+                    let (p_rect, p_radii, p_shape, p_mode, p_tint, p_contrast) = discs[0];
+                    assert!((p_rect.width - d_rect.width).abs() < 0.01 && (p_rect.height - d_rect.height).abs() < 0.01);
+                    assert_eq!(p_radii, d_radii);
+                    assert_eq!(p_shape, d_shape);
+                    assert_eq!(p_mode, d_mode);
+                    assert_eq!(p_tint, d_tint);
+                    assert_eq!(p_contrast, d_contrast);
+                }
+            }
+        }
     }
 }
