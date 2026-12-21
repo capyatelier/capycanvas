@@ -2536,7 +2536,21 @@ mod tests {
                 window_leave: false,
             }));
         }
+        let last_popup_open = || {
+            inbox
+                .try_iter()
+                .filter_map(|msg| match msg {
+                    OwnerMsg::Chrome { facts, .. } => Some(facts.popup_open),
+                    _ => None,
+                })
+                .last()
+        };
         render(&mut app, 4);
+        assert_eq!(
+            last_popup_open(),
+            Some(true),
+            "opening the menu tells the owner a popup is open"
+        );
         let generation = app
             .build_scene(viewport, 1., 4)
             .scene
@@ -2547,22 +2561,10 @@ mod tests {
         deliver(app.handle_input(AppInput::MenuDismissed { generation }));
         render(&mut app, 5);
         render(&mut app, 6);
-        let popup_open = inbox
-            .try_iter()
-            .filter_map(|msg| match msg {
-                OwnerMsg::Chrome { facts, .. } => Some(facts.popup_open),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
         assert_eq!(
-            popup_open.first(),
-            Some(&true),
-            "opening the menu tells the owner a popup is open"
-        );
-        assert_eq!(
-            popup_open.last(),
-            Some(&false),
-            "the owner learns the menu closed, so it stops treating canvas contacts as dismissals: {popup_open:?}"
+            last_popup_open(),
+            Some(false),
+            "the owner learns the menu closed, so it stops treating canvas contacts as dismissals"
         );
     }
 
