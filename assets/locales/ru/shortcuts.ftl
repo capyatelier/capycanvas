@@ -30,6 +30,7 @@ shortcut-alt = Alt
 shortcut-shift = Shift
 shortcut-space = Пробел
 shortcut-brush-size = Размер кисти { $value }
+shortcut-brush-size-from-smallest = Размер кисти (начиная с наименьшего)
 shortcut-brush-opacity = Непрозрачность кисти { $value }%
 shortcut-while-held = { $action } при удержании
 shortcut-modifier-key = клавиша-модификатор { $key }

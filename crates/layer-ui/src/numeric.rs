@@ -418,9 +418,9 @@ impl NumericControl {
     }
     pub(crate) fn moved_along_slider(&self, from: f64, distance: f64) -> f64 {
         if distance == 0. { return from; }
-        let value = self.unmapped(self.mapped(from) + distance * (self.mapped(self.soft_max) - self.mapped(self.soft_min)));
-        self.quantized(value, self.slider_resolution(value))
+        self.on_slider(self.unmapped(self.mapped(from) + distance * (self.mapped(self.soft_max) - self.mapped(self.soft_min))))
     }
+    pub(crate) fn on_slider(&self, value: f64) -> f64 { self.quantized(value, self.slider_resolution(value)) }
     pub fn position_matches_value(&self, position: f64, value: f64) -> bool {
         self.check().is_ok() && position.is_finite() && value.is_finite()
             && self.quantized(self.value_at_position(position), self.fine_resolution())

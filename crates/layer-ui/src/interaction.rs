@@ -275,6 +275,10 @@ pub enum NavigationMode {
     ZoomOut,
     Rotate,
     BrushSize,
+    BrushSizeFromSmallest,
+}
+impl NavigationMode {
+    pub(crate) const fn resizes_brush(self) -> bool { matches!(self, Self::BrushSize | Self::BrushSizeFromSmallest) }
 }
 
 #[derive(Clone, Copy)]

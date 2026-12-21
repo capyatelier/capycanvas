@@ -30,6 +30,7 @@ shortcut-alt = Alt
 shortcut-shift = Shift
 shortcut-space = 空白鍵
 shortcut-brush-size = 筆刷大小{ $value }
+shortcut-brush-size-from-smallest = 筆刷大小（從最小開始）
 shortcut-brush-opacity = 筆刷不透明度{ $value }%
 shortcut-while-held = 按住時{ $action }
 shortcut-modifier-key = 修飾鍵{ $key }

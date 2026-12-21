@@ -193,9 +193,10 @@ pans, Ctrl+Space zooms, Alt+Space or Ctrl+Alt+Space zooms out, and Shift+Space
 rotates ([canvas navigation](shared-ui.md#drawing-and-navigation)). With a tool that has a
 brush size, dragging with Ctrl+Alt held resizes the brush from its current size:
 right makes it larger, left smaller, and the outline stays where the drag began.
-Escape puts the size back. Any key or button can be a modifier key, alone or
-with Shift, Ctrl or Alt, including letters, F13–F24, gamepad and tablet pad
-buttons. Escape stays free to cancel recording. A key is either a shortcut or a
+Brush size (start from smallest) sets the size to the distance dragged instead,
+in any direction and at any zoom. Escape puts the size back. Any key or button
+can be a modifier key, alone or with Shift, Ctrl or Alt, including letters,
+F13–F24, gamepad and tablet pad buttons. Escape stays free to cancel recording. A key is either a shortcut or a
 modifier key, never both; recording one against the other offers Reassign, and
 recording an existing modifier key opens it.
 Hosts choose modifier actions through `OpenModifierPicker` and `ChooseAction`.

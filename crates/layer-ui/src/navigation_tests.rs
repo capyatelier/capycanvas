@@ -204,6 +204,39 @@ mod navigation_controls {
     fn brush_size(s: &UiSession<Recorder>, id: &str) -> f32 { crate::tool_settings::shown(&s.state.tool_settings, id).unwrap().value }
 
     #[test]
+    fn a_size_drag_chosen_to_start_from_the_smallest_ignores_the_current_size_direction_and_zoom() {
+        for platform in Platform::ALL {
+            let mut s = session(platform);
+            let held = Modifiers { command: true, alt: true, shift: false };
+            let key = crate::KeyChord { key: "alt".into(), command: true, shift: false, alt: false };
+            invoke(&mut s, CommandId::KeyboardShortcuts);
+            preference(&mut s, crate::PreferenceAction::OpenModifierPicker { key, category: None });
+            preference(&mut s, crate::PreferenceAction::ChooseAction { id: "canvas.brush_size_from_smallest".into() });
+            let row = s.preferences().unwrap().shortcut_page.modifiers.into_iter().find(|row| row.modified).unwrap();
+            assert_eq!(row.action, "Brush size (start from smallest)");
+            s.dispatch(UiAction::CloseSettings).unwrap();
+            let at = [400., 500.];
+            for (before, zoom) in [(50., 1.), (900., 0.25)] {
+                s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: before }).unwrap();
+                s.state.camera.zoom = zoom;
+                modifier_keys(&mut s, held, true);
+                pointer(&mut s, ContactPhase::Down, at);
+                assert_eq!(brush_size(&s, "size"), 0.5, "{platform:?}: the drag starts from the smallest size");
+                for to in [[500., 500.], [300., 500.], [400., 600.], [460., 420.]] {
+                    pointer(&mut s, ContactPhase::Move, to);
+                    assert_eq!(brush_size(&s, "size"), 100. / s.surface_scale(), "{platform:?} {before} {zoom} {to:?}");
+                }
+                pointer(&mut s, ContactPhase::Cancel, at);
+                assert_eq!(brush_size(&s, "size"), before, "{platform:?}: a cancelled drag restores the size");
+                pointer(&mut s, ContactPhase::Down, at);
+                pointer(&mut s, ContactPhase::Up, [430., 540.]);
+                modifier_keys(&mut s, held, false);
+                assert_eq!(brush_size(&s, "size"), 50. / s.surface_scale());
+            }
+        }
+    }
+
+    #[test]
     fn a_size_drag_ends_cleanly_when_its_keys_go_up_first_or_it_is_cancelled() {
         for platform in Platform::ALL {
             let held = Modifiers { command: true, alt: true, shift: false };

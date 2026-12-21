@@ -30,6 +30,7 @@ shortcut-alt = Alt
 shortcut-shift = Shift
 shortcut-space = Space
 shortcut-brush-size = ブラシサイズ { $value }
+shortcut-brush-size-from-smallest = ブラシサイズ（最小から開始）
 shortcut-brush-opacity = ブラシの不透明度 { $value }%
 shortcut-while-held = 押している間は「{ $action }」
 shortcut-modifier-key = 一時操作キー「{ $key }」

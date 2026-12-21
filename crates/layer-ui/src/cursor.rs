@@ -20,7 +20,7 @@ impl CanvasSystemCursor {
             (Some(NavigationMode::Zoom), _) => Self::ZoomIn,
             (Some(NavigationMode::ZoomOut), _) => Self::ZoomOut,
             (Some(NavigationMode::Rotate), _) => Self::Crosshair,
-            (Some(NavigationMode::BrushSize), _) | (None, true) => Self::EwResize,
+            (Some(NavigationMode::BrushSize | NavigationMode::BrushSizeFromSmallest), _) | (None, true) => Self::EwResize,
             (None, false) => Self::Hidden,
         }
     }

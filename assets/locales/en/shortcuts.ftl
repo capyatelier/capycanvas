@@ -30,6 +30,7 @@ shortcut-alt = Alt
 shortcut-shift = Shift
 shortcut-space = Space
 shortcut-brush-size = Brush size { $value }
+shortcut-brush-size-from-smallest = Brush size (start from smallest)
 shortcut-brush-opacity = Brush opacity { $value }%
 shortcut-while-held = { $action } while held
 shortcut-modifier-key = the modifier key { $key }

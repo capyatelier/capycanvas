@@ -30,6 +30,7 @@ shortcut-alt = Alt
 shortcut-shift = Shift
 shortcut-space = Phím cách
 shortcut-brush-size = Kích thước cọ { $value }
+shortcut-brush-size-from-smallest = Kích thước cọ (bắt đầu từ nhỏ nhất)
 shortcut-brush-opacity = Độ đục cọ { $value }%
 shortcut-while-held = { $action } khi giữ
 shortcut-modifier-key = phím bổ trợ { $key }

@@ -1176,7 +1176,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(mut event) = self.cursor.event else {
             return false;
         };
-        let resizing = self.navigation_mode() == Some(NavigationMode::BrushSize);
+        let resizing = self.navigation_mode().is_some_and(NavigationMode::resizes_brush);
         if resizing {
             event.phase = PenPhase::Hover;
             if let Some([x, y]) = self.interaction.pointer.and_then(|p| p.navigation).map(|contact| contact.origin) {

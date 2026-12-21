@@ -218,7 +218,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.interaction.navigation_tap = false;
         let mode = if button == PointerButton::Pan { NavigationMode::Pan }
             else { self.navigation_mode().unwrap_or_default() };
-        let brush_size = if mode == NavigationMode::BrushSize { self.begin_brush_size_drag() } else {
+        let brush_size = if mode.resizes_brush() { self.begin_brush_size_drag() } else {
             self.remember_view();
             None
         };
@@ -239,7 +239,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn navigate_pointer(&mut self, contact: &mut NavigationContact, previous: [f32; 2],
         phase: ContactPhase, position: [f32; 2]) -> Result<UiChange, String> {
-        if contact.mode == NavigationMode::BrushSize { return self.drag_brush_size(contact, phase, position); }
+        if contact.mode.resizes_brush() { return self.drag_brush_size(contact, phase, position); }
         if phase == ContactPhase::Cancel { return Ok(self.changed(regions::CAMERA, true)); }
         if phase == ContactPhase::Down { return Ok(UiChange::default()); }
         let dpi = self.logical_viewport.map_or(1., |v| self.state.camera.viewport[0] as f32 / v[0]);
@@ -279,7 +279,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
                     self.navigation_gesture(center, center, 1., delta, true)
                 }
-                NavigationMode::BrushSize => Ok(UiChange::default()),
+                NavigationMode::BrushSize | NavigationMode::BrushSizeFromSmallest => Ok(UiChange::default()),
             };
         }
         if phase != ContactPhase::Up { return Ok(UiChange::default()); }

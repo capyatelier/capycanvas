@@ -30,6 +30,7 @@ shortcut-alt = Alt
 shortcut-shift = Shift
 shortcut-space = Boşluk
 shortcut-brush-size = Fırça boyutu { $value }
+shortcut-brush-size-from-smallest = Fırça boyutu (en küçükten başla)
 shortcut-brush-opacity = Fırça opaklığı %{ $value }
 shortcut-while-held = Basılı tutulurken { $action }
 shortcut-modifier-key = { $key } değiştirici tuşu

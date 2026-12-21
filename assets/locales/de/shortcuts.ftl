@@ -30,6 +30,7 @@ shortcut-alt = Alt
 shortcut-shift = Umschalt
 shortcut-space = Leertaste
 shortcut-brush-size = Pinselgröße { $value }
+shortcut-brush-size-from-smallest = Pinselgröße (von der kleinsten Größe aus)
 shortcut-brush-opacity = Pinseldeckkraft { $value } %
 shortcut-while-held = { $action } bei gedrückter Taste
 shortcut-modifier-key = die Zusatztaste { $key }

@@ -30,6 +30,7 @@ shortcut-alt = Alt
 shortcut-shift = Shift
 shortcut-space = Space
 shortcut-brush-size = ขนาดพู่กัน { $value }
+shortcut-brush-size-from-smallest = ขนาดพู่กัน (เริ่มจากเล็กสุด)
 shortcut-brush-opacity = ความทึบพู่กัน { $value }%
 shortcut-while-held = { $action } ขณะกดค้าง
 shortcut-modifier-key = ปุ่มปรับแต่ง { $key }

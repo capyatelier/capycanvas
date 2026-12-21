@@ -34,11 +34,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn drag_brush_size(&mut self, contact: &NavigationContact, phase: ContactPhase, position: [f32; 2]) -> Result<UiChange, String> {
         let Some(drag) = contact.brush_size else { return Ok(UiChange::default()) };
         let value = match phase {
-            ContactPhase::Down | ContactPhase::Cancel => drag.before,
-            ContactPhase::Move | ContactPhase::Up => {
+            ContactPhase::Cancel => drag.before,
+            ContactPhase::Down | ContactPhase::Move | ContactPhase::Up => {
                 let Some(field) = self.brush_size_setting().filter(|field| field.id == drag.setting) else { return Ok(UiChange::default()) };
-                let travel = f64::from((position[0] - contact.origin[0]) / self.surface_scale());
-                field.numeric.moved_along_slider(f64::from(drag.before), travel / SLIDER_TRAVEL) as f32
+                let [x, y] = [0, 1].map(|axis| f64::from((position[axis] - contact.origin[axis]) / self.surface_scale()));
+                (if contact.mode == NavigationMode::BrushSizeFromSmallest { field.numeric.on_slider(x.hypot(y)) }
+                    else { field.numeric.moved_along_slider(f64::from(drag.before), x / SLIDER_TRAVEL) }) as f32
             }
         };
         self.dispatch(UiAction::ToolSettingContact { id: drag.setting.into(), phase, value: Some(value), gesture_id: drag.gesture_id })

@@ -61,6 +61,7 @@ shortcut-shift = Shift
 shortcut-space = Spasi
 
 shortcut-brush-size = Ukuran kuas { $value }
+shortcut-brush-size-from-smallest = Ukuran kuas (mulai dari yang terkecil)
 
 shortcut-brush-opacity = Opasitas kuas { $value }%
 

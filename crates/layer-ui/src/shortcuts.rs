@@ -446,7 +446,9 @@ pub struct HoldKey {
     #[serde(default)]
     pub actions: std::collections::BTreeMap<ToolCategory, String>,
 }
-pub(crate) const BRUSH_SIZE_DRAG: &str = "canvas.brush_size";
+const BRUSH_SIZE_DRAG: &str = "canvas.brush_size";
+const BRUSH_SIZE_FROM_SMALLEST: &str = "canvas.brush_size_from_smallest";
+pub(crate) const BRUSH_SIZE_DRAGS: [&str; 2] = [BRUSH_SIZE_DRAG, BRUSH_SIZE_FROM_SMALLEST];
 /// Commands that can be switched on only while a key or button is held.
 pub const MOMENTARY_COMMANDS: [CommandId; 8] = [
     CommandId::CloneSourceArm,
@@ -464,7 +466,7 @@ pub const ERASER_END_TOOLS: [CommandId; 6] =
 /// The held variant of a press action, if it has one.
 pub fn hold_id(target: &str) -> Option<String> {
     match target {
-        BRUSH_SIZE_DRAG => Some(target.into()),
+        BRUSH_SIZE_DRAG | BRUSH_SIZE_FROM_SMALLEST => Some(target.into()),
         "command.Eyedropper" => Some("hold.eyedropper".into()),
         "command.Eraser" => Some("hold.eraser".into()),
         "command.Move" => Some("hold.move".into()),
@@ -478,7 +480,7 @@ pub fn hold_id(target: &str) -> Option<String> {
 /// The press action a held binding belongs to.
 pub fn hold_target(id: &str) -> Option<String> {
     match id {
-        BRUSH_SIZE_DRAG => Some(id.into()),
+        BRUSH_SIZE_DRAG | BRUSH_SIZE_FROM_SMALLEST => Some(id.into()),
         "hold.eyedropper" => Some("command.Eyedropper".into()),
         "hold.eraser" => Some("command.Eraser".into()),
         "hold.move" => Some("command.Move".into()),
@@ -1014,17 +1016,20 @@ fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSec
     }));
     let held: Vec<_> = rows.iter().filter_map(|(definition, section)| held(definition, section)).collect();
     rows.extend(held);
-    rows.push((
+    rows.extend([
+        (BRUSH_SIZE_DRAG, MessageId::TOOL_SETTING_SIZE, crate::NavigationMode::BrushSize),
+        (BRUSH_SIZE_FROM_SMALLEST, MessageId::SHORTCUT_BRUSH_SIZE_FROM_SMALLEST, crate::NavigationMode::BrushSizeFromSmallest),
+    ].map(|(id, label, mode)| (
         ShortcutDefinition {
-            id: BRUSH_SIZE_DRAG.into(),
-            label: ShortcutLabel::Held(Box::new(ShortcutLabel::Message(MessageId::TOOL_SETTING_SIZE))),
-            action: ShortcutAction::Navigate { mode: crate::NavigationMode::BrushSize },
+            id: id.into(),
+            label: ShortcutLabel::Held(Box::new(ShortcutLabel::Message(label))),
+            action: ShortcutAction::Navigate { mode },
             repeat: false,
             scope: BindingScope::Canvas,
-            target: Some(BRUSH_SIZE_DRAG.into()),
+            target: Some(id.into()),
         },
         ShortcutSection::Painting,
-    ));
+    )));
     rows.extend(GalleryKey::ALL.map(|key| {
         (
             ShortcutDefinition { id: key.id().into(), label: key.label(), action: ShortcutAction::Gallery { key }, repeat: false, scope: BindingScope::Gallery, target: None },

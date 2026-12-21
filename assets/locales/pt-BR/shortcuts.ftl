@@ -30,6 +30,7 @@ shortcut-alt = Alt
 shortcut-shift = Shift
 shortcut-space = Espaço
 shortcut-brush-size = Tamanho do pincel { $value }
+shortcut-brush-size-from-smallest = Tamanho do pincel (começar do menor)
 shortcut-brush-opacity = Opacidade do pincel { $value }%
 shortcut-while-held = { $action } enquanto pressionado
 shortcut-modifier-key = a tecla modificadora { $key }

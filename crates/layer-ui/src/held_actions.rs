@@ -183,7 +183,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .into_iter()
                 .filter_map(|hold| {
                     let target = hold.actions.get(&category)?.clone();
-                    if target == crate::shortcuts::BRUSH_SIZE_DRAG && !self.can_drag_brush_size() { return None; }
+                    if crate::shortcuts::BRUSH_SIZE_DRAGS.contains(&target.as_str()) && !self.can_drag_brush_size() { return None; }
                     let keys = parts(&hold.key);
                     keys.iter().all(|k| pressed.contains(k)).then(|| (keys, hold_token(&hold.key), target))
                 })
@@ -314,7 +314,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 UiAction::Layer { action: LayerAction::SelectAdjacent { above } } => self.adjacent_layer_row(*above).is_some(),
                 _ => true,
             },
-            ShortcutAction::Navigate { mode: NavigationMode::BrushSize } => self.can_drag_brush_size(),
+            ShortcutAction::Navigate { mode } if mode.resizes_brush() => self.can_drag_brush_size(),
             ShortcutAction::Navigate { .. } | ShortcutAction::Hold { .. } | ShortcutAction::Momentary { .. } => true,
             ShortcutAction::Gallery { .. } => false,
         }

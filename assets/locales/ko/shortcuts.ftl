@@ -30,6 +30,7 @@ shortcut-alt = Alt
 shortcut-shift = Shift
 shortcut-space = Space
 shortcut-brush-size = 브러시 크기 { $value }
+shortcut-brush-size-from-smallest = 브러시 크기(최소 크기에서 시작)
 shortcut-brush-opacity = 브러시 불투명도 { $value }%
 shortcut-while-held = 누르는 동안 { $action }
 shortcut-modifier-key = 임시 동작 키 { $key }
