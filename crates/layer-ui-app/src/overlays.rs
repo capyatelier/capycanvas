@@ -147,7 +147,10 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let strip = picked.as_ref().map(|(strip, tip)| (strip, &**tip));
     let placement = strip.map(|_| inputs.read(|ctx| {
         let (state, frame) = (ctx.state(), ctx.frame());
-        let area = frame.resolved.map_or(Rect::new(0.0, 0.0, frame.viewport[0], frame.viewport[1]), |r| bounds_to_rect(r.work_area));
+        let area = frame.resolved.map_or(
+            Rect::new(0.0, 0.0, frame.viewport[0], frame.viewport[1]),
+            |r| bounds_to_rect(r.phone.as_ref().map_or(r.work_area, |p| p.clear_area)),
+        );
         let scale = state.last_scale.max(0.5);
         let avoid: Vec<[f32; 2]> = frame.snapshot.map(|s| [s.brush.color_picker.sample_point, s.brush.color_picker.loupe_point]).into_iter().flatten().flatten()
             .map(|p| p.map(|v| v / scale)).chain(state.retained_hover().map(|(pointer, ..)| pointer)).collect();
@@ -488,7 +491,10 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let viewport = inputs.read(|ctx| ctx.frame().viewport);
     let wa = inputs.read(|ctx| {
         let f = ctx.frame();
-        f.resolved.map_or(Bounds { x: 0., y: 0., width: f.viewport[0], height: f.viewport[1] }, |r| r.work_area)
+        f.resolved.map_or(
+            Bounds { x: 0., y: 0., width: f.viewport[0], height: f.viewport[1] },
+            |r| r.phone.as_ref().map_or(r.work_area, |p| p.clear_area),
+        )
     });
     let search = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.command_search.clone()));
     let pending = inputs.read(|ctx| pending_close_confirm(&ctx.frame().snapshot?.host.requests).map(|(id, heading)| (id, heading.to_owned())));

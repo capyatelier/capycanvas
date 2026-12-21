@@ -1976,4 +1976,76 @@ fn note10_landscape_matches_control_and_ignores_lingering_status_bar_inset() {
     assert_eq!(lingering.grid.y, 24.0, "Note 10 landscape grid must preserve 24 dp top gesture margin (not 12 or 36)");
 }
 
+#[test]
+fn phone_chrome_keyboard_does_not_shrink_camera_work_area_or_shift_command_search_pivot() {
+    let vp = [440u32, 956];
+    let safe = [0., 62., 0., 34.];
+    let cutout = [0., 62., 0., 0.];
+    let setup = |keyboard: f32, hidden: bool, size: [u32; 2], safe_edges: [f32; 4], cutout_edges: [f32; 4]| {
+        let mut s = phone_session_for(Platform::Ios, WorkspacePreset::Painter, size);
+        s.set_device_class(DeviceClass::Phone);
+        if hidden {
+            s.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+        }
+        s.dispatch(phone_metrics(size, cutout_edges, safe_edges, [0.; 4], [0.; 4], false, keyboard)).unwrap();
+        s
+    };
+
+    let unobstructed = setup(0.0, true, vp, safe, cutout);
+    let base_layout = unobstructed.phone_layout().unwrap();
+    assert_eq!(base_layout.work_area, Bounds { x: 0.0, y: 62.0, width: 440.0, height: 860.0 });
+    assert_eq!(unobstructed.state().camera.work_area, [0.0, 62.0, 440.0, 860.0]);
+    assert_eq!(unobstructed.state().camera.work_area_center(), [220.0, 492.0]);
+
+    let run_via_search = |s: &mut UiSession<Recorder>, query: &str| {
+        s.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+        s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Commit { text: query.into() } }).unwrap();
+    };
+    let mut base_zoom_in = setup(0.0, true, vp, safe, cutout);
+    run_via_search(&mut base_zoom_in, "Zoom in");
+    let mut base_zoom_out = setup(0.0, true, vp, safe, cutout);
+    run_via_search(&mut base_zoom_out, "Zoom out");
+    let mut base_fit = setup(0.0, true, vp, safe, cutout);
+    base_fit.dispatch(UiAction::Invoke { command: CommandId::ZoomIn }).unwrap();
+    run_via_search(&mut base_fit, "Fit canvas");
+
+    let mut with_kb = setup(318.0, true, vp, safe, cutout);
+    with_kb.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+    let kb_layout = with_kb.phone_layout().unwrap();
+    assert_eq!(kb_layout.clear_area, Bounds { x: 0.0, y: 62.0, width: 440.0, height: 576.0 });
+    assert_eq!(kb_layout.work_area, Bounds { x: 0.0, y: 62.0, width: 440.0, height: 860.0 });
+    assert_eq!(with_kb.state().camera.work_area, [0.0, 62.0, 440.0, 860.0]);
+    assert_eq!(with_kb.state().camera.work_area_center(), [220.0, 492.0]);
+
+    with_kb.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Commit { text: "Zoom in".into() } }).unwrap();
+    assert!(with_kb.state().command_search.is_none());
+    assert_eq!(with_kb.state().camera.zoom, base_zoom_in.state().camera.zoom);
+    assert_eq!(with_kb.state().camera.translation, base_zoom_in.state().camera.translation);
+    assert_eq!(with_kb.state().camera.work_area, base_zoom_in.state().camera.work_area);
+
+    let mut with_kb_out = setup(318.0, true, vp, safe, cutout);
+    run_via_search(&mut with_kb_out, "Zoom out");
+    assert_eq!(with_kb_out.state().camera.zoom, base_zoom_out.state().camera.zoom);
+    assert_eq!(with_kb_out.state().camera.translation, base_zoom_out.state().camera.translation);
+
+    let mut with_kb_fit = setup(318.0, true, vp, safe, cutout);
+    with_kb_fit.dispatch(UiAction::Invoke { command: CommandId::ZoomIn }).unwrap();
+    run_via_search(&mut with_kb_fit, "Fit canvas");
+    assert_eq!(with_kb_fit.state().camera.zoom, base_fit.state().camera.zoom);
+    assert_eq!(with_kb_fit.state().camera.translation, base_fit.state().camera.translation);
+
+    for (size, safe_edges, cutout_edges) in [
+        ([440u32, 956], [0., 62., 0., 34.], [0., 62., 0., 0.]),
+        ([956u32, 440], [62., 0., 0., 21.], [62., 0., 0., 0.]),
+    ] {
+        let base = setup(0.0, false, size, safe_edges, cutout_edges);
+        let kb = setup(318.0, false, size, safe_edges, cutout_edges);
+        let base_p = base.phone_layout().unwrap();
+        let kb_p = kb.phone_layout().unwrap();
+        assert!(kb_p.clear_area.height < base_p.clear_area.height, "{size:?}: clear_area must avoid soft keyboard");
+        assert_eq!(kb_p.work_area, base_p.work_area, "{size:?}: chrome keyboard must not shrink phone.work_area");
+        assert_eq!(kb.state().camera.work_area, base.state().camera.work_area, "{size:?}: chrome keyboard must not shrink camera.work_area");
+    }
+}
+
 include!("phone_restore_tests.rs");

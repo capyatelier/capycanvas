@@ -250,10 +250,10 @@ pub fn dialog_presentation_for_phone(
         DialogRole::Alert => DialogPresentation::Floating,
         DialogRole::CanvasPanel => DialogPresentation::CanvasPanel(
             phone
-                .work_area
+                .clear_area
                 .intersection(visible)
-                .filter(|area| area.height >= crate::HEADER_HEIGHT.min(phone.work_area.height))
-                .unwrap_or(phone.work_area),
+                .filter(|area| area.height >= crate::HEADER_HEIGHT.min(phone.clear_area.height))
+                .unwrap_or(phone.clear_area),
         ),
         DialogRole::Editor => {
             DialogPresentation::Page(phone.safe_content_rect.intersection(visible).unwrap_or_default())

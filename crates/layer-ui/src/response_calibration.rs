@@ -240,12 +240,12 @@ impl<R: EditableResponse> Calibration<R> {
 impl<R: layer_render::CanvasRenderer> UiSession<R> {
     pub(crate) fn response_calibration_area(&self, viewport: [f32; 2]) -> ResponseArea {
         let [left, right, height] = self.state.workspace.layout.titlebar_insets;
-        ResponseArea { bounds: self.phone_layout().map_or(Bounds { x: 0., y: 0., width: viewport[0], height: viewport[1] }, |phone| phone.work_area),
+        ResponseArea { bounds: self.phone_layout().map_or(Bounds { x: 0., y: 0., width: viewport[0], height: viewport[1] }, |phone| phone.clear_area),
             caption_buttons: [Bounds { x: 0., y: 0., width: left, height }, Bounds { x: viewport[0] - right, y: 0., width: right, height }] }
     }
     pub(crate) fn response_calibration_placement(&self,extent:[f32;2],viewport:[f32;2])->Option<Bounds> {
         if extent.iter().chain(&viewport).any(|v|!v.is_finite() || *v<=0.) {return None;}
-        if let Some(phone) = self.phone_layout() { return crate::DialogPresentation::CanvasPanel(phone.work_area).bounds(|| extent); }
+        if let Some(phone) = self.phone_layout() { return crate::DialogPresentation::CanvasPanel(phone.clear_area).bounds(|| extent); }
         let layout=self.layout(viewport);let mut area=layout.work_area;
         if layout.status.height>0. {area.height=area.height.min((layout.status.y-area.y).max(0.));}
         let mut obstacles:Vec<_>=layout.groups.iter().map(|g|g.bounds)

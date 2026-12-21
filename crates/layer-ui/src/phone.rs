@@ -1921,42 +1921,51 @@ impl PhoneLayout {
         };
 
         let sliders_shown = size.height > 0.0 || strength.height > 0.0;
-        let clear_area = if hidden {
-            safe_content_rect
-        } else if !landscape {
-            let peek = if sliders_shown { Self::SLIDER_PEEK } else { 0.0 };
-            let left = if slider_edge == Edge::Left { cl.max(peek) } else { cl };
-            let right = if slider_edge == Edge::Right { cr.max(peek) } else { cr };
-            let top = grid.y + grid.height;
-            let bottom = (h - cb.max(keyboard)).max(top + 1.0);
-            Bounds {
-                x: left,
-                y: top,
-                width: (w - left - right).max(1.0),
-                height: (bottom - top).max(1.0),
-            }
-        } else {
-            let left = if swapped {
-                if sliders_shown { (size.x + size.width).max(cl) } else { cl }
+        let area_for = |bottom_inset: f32| -> Bounds {
+            if hidden {
+                Bounds {
+                    x: cl,
+                    y: ct,
+                    width: (w - cl - cr).max(1.0),
+                    height: (h - ct - bottom_inset).max(1.0),
+                }
+            } else if !landscape {
+                let peek = if sliders_shown { Self::SLIDER_PEEK } else { 0.0 };
+                let left = if slider_edge == Edge::Left { cl.max(peek) } else { cl };
+                let right = if slider_edge == Edge::Right { cr.max(peek) } else { cr };
+                let top = grid.y + grid.height;
+                let bottom = (h - bottom_inset).max(top + 1.0);
+                Bounds {
+                    x: left,
+                    y: top,
+                    width: (w - left - right).max(1.0),
+                    height: (bottom - top).max(1.0),
+                }
             } else {
-                (grid.x + grid.width).max(cl)
-            };
-            let right = if swapped {
-                (w - grid.x).max(cr)
-            } else if sliders_shown {
-                (w - size.x).max(cr)
-            } else {
-                cr
-            };
-            let top = ct;
-            let bottom = (h - cb.max(keyboard)).max(top + 1.0);
-            Bounds {
-                x: left,
-                y: top,
-                width: (w - left - right).max(1.0),
-                height: (bottom - top).max(1.0),
+                let left = if swapped {
+                    if sliders_shown { (size.x + size.width).max(cl) } else { cl }
+                } else {
+                    (grid.x + grid.width).max(cl)
+                };
+                let right = if swapped {
+                    (w - grid.x).max(cr)
+                } else if sliders_shown {
+                    (w - size.x).max(cr)
+                } else {
+                    cr
+                };
+                let top = ct;
+                let bottom = (h - bottom_inset).max(top + 1.0);
+                Bounds {
+                    x: left,
+                    y: top,
+                    width: (w - left - right).max(1.0),
+                    height: (bottom - top).max(1.0),
+                }
             }
         };
+        let clear_area = area_for(cb.max(keyboard));
+        let work_area = area_for(cb);
 
         Self {
             viewport,
@@ -1994,7 +2003,7 @@ impl PhoneLayout {
             safe_content_rect,
             slider_interaction_rect,
             clear_area,
-            work_area: clear_area,
+            work_area,
         }
     }
 }

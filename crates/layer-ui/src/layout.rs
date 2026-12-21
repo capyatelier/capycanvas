@@ -1488,7 +1488,7 @@ impl<'a> LayoutResolveInput<'a> {
     }
     pub fn resolve(&self, viewport: [f32; 2]) -> ResolvedLayout {
         if let Some(phone) = self.phone_presentation(viewport) {
-            return ResolvedLayout { viewport, work_area: phone.clear_area,
+            return ResolvedLayout { viewport, work_area: phone.work_area,
                 phone: Some(phone),
                 settings_bar_position: SettingsBarPosition::BottomCenter,
                 vector_surfaces: Vec::new(), measurement_requests: Vec::new(), tab_bar_height: TAB_BAR_HEIGHT,

@@ -1297,8 +1297,9 @@ pub(crate) fn build_scene_inner(
             let b = |r: layer_ui::Bounds| [r.x.to_bits(), r.y.to_bits(), r.width.to_bits(), r.height.to_bits()];
             s.toolbars.iter().fold(hash_key((h, s.edge as u8, b(s.band))), |h, t| hash_key((h, b(*t))))
         });
-        let key = (bar.context, [resolved.work_area.x.to_bits(), resolved.work_area.y.to_bits(), resolved.work_area.width.to_bits(),
-            resolved.work_area.height.to_bits(), resolved.status.y.to_bits(), resolved.status.height.to_bits()], resolved.phone.is_some(), resolved.settings_bar_position, compact_hash);
+        let area = resolved.phone.as_ref().map_or(resolved.work_area, |p| p.bar_area());
+        let key = (bar.context, [area.x.to_bits(), area.y.to_bits(), area.width.to_bits(),
+            area.height.to_bits(), resolved.status.y.to_bits(), resolved.status.height.to_bits()], resolved.phone.is_some(), resolved.settings_bar_position, compact_hash);
         if state.reports.settings_bar_pending.as_ref().is_none_or(|(k, _)| *k != key) {
             state.reports.settings_bar_pending = Some((key, layer_ui::place_settings_bar(bar, measure, resolved)));
         }

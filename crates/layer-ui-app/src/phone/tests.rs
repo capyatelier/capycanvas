@@ -5579,3 +5579,67 @@ fn steer13e_portrait_zen_keeps_capy_button_and_icon_fixed_on_note10_and_iphone_s
     assert_eq!(se_b1.y, 28.0);
     assert_eq!(se_bi1, se_normal_icon_y);
 }
+
+#[test]
+fn phone_command_search_return_with_keyboard_open_zooms_around_unobstructed_center() {
+    use ctk::{EdgeInsets, KeyModifiers, KeyPress, WindowChromeState, WindowInsets};
+    use ctk::text_edit::KEYSYM_RETURN;
+    use layer_ui::DeviceClass;
+
+    let set_ios_chrome = |h: &mut PhoneHarness, keyboard_bottom: f32| {
+        let mut chrome = WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+        chrome.insets = WindowInsets {
+            safe_area: EdgeInsets { top: 62.0, bottom: 34.0, ..Default::default() },
+            cutout: EdgeInsets { top: 62.0, ..Default::default() },
+            system_bars: EdgeInsets { top: 62.0, ..Default::default() },
+            status_bar_top: 62.0,
+            keyboard: EdgeInsets { bottom: keyboard_bottom, ..Default::default() },
+            ..Default::default()
+        };
+        h.host.set_window_chrome(chrome);
+    };
+
+    let make_zen = || {
+        let mut h = PhoneHarness::new(Platform::Ios, [440.0, 956.0], 1.0, WorkspacePreset::Painter);
+        h.session.set_device_class(DeviceClass::Phone);
+        h.session.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+        h.publish();
+        set_ios_chrome(&mut h, 0.0);
+        h.settle();
+        h
+    };
+
+    let mut reference = make_zen();
+    reference.session.dispatch(UiAction::Invoke { command: CommandId::ZoomIn }).unwrap();
+    let expected_zoom = reference.session.state().camera.zoom;
+    let expected_translation = reference.session.state().camera.translation;
+    let expected_work_area = reference.session.state().camera.work_area;
+    assert_eq!(expected_work_area, [0.0, 62.0, 440.0, 860.0]);
+
+    let mut h = make_zen();
+    h.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+    set_ios_chrome(&mut h, 318.0);
+    h.settle();
+    assert_eq!(h.layout().clear_area, layer_ui::Bounds { x: 0.0, y: 62.0, width: 440.0, height: 576.0 });
+    assert_eq!(h.layout().work_area, layer_ui::Bounds { x: 0.0, y: 62.0, width: 440.0, height: 860.0 });
+    assert_eq!(h.session.state().camera.work_area, expected_work_area);
+
+    let search_rect = h.host.target_rect(crate::TargetQuery::CommandSearch).expect("Command Search input rect");
+    let _ = h.tap(PhoneHarness::center(search_rect));
+    let ime_out = h.host.ime_event(&ctk::ImeEvent { commit: Some("Zoom in".into()), ..Default::default() }, h.now);
+    h.apply(ime_out.into_ui_actions());
+    assert_eq!(h.snap.command_search.as_ref().as_ref().unwrap().query, "Zoom in");
+
+    let ret = KeyPress {
+        keysym: KEYSYM_RETURN,
+        utf8: String::new(),
+        modifiers: KeyModifiers { primary_modifier: ctk::PrimaryModifier::Command, ..KeyModifiers::default() },
+    };
+    let run = h.host.key_event(&ret, h.now);
+    assert!(run.consumed);
+    h.apply(run.into_ui_actions());
+    assert!(h.snap.command_search.is_none());
+    assert_eq!(h.session.state().camera.work_area, expected_work_area);
+    assert_eq!(h.session.state().camera.zoom, expected_zoom);
+    assert_eq!(h.session.state().camera.translation, expected_translation);
+}
