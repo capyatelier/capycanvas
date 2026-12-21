@@ -384,7 +384,7 @@ BSD-13|brush settings|unused input button|drag:30,0|adds that input|brush_settin
 BSD-14|brush settings|Show in Tool Panel eye|tap|shows the setting in the Tool panel|brush_settings.rs:1649/1654|brush|label:Always in the Tool panel|*
 BSD-15|brush settings|brush row menu item|tap|runs the brush action|brush_settings.rs:1684/1692|brushfull>tap@label:More|id:menu-duplicate|A:Duplicate
 BSD-16|brush settings|brush tip tile|tap|chooses the tip|brush_settings.rs:1791|stamp|label:Splatter|A:ToggleTipImage
-BSD-17|brush settings|add tip tile (+)|tap|adds a tip|brush_settings.rs:1802|stamp>scroll:0,300@label:Splatter|button:Import tip image|A:BrushSettings
+BSD-17|brush settings|add tip tile (+)|tap|adds a tip|brush_settings.rs:1802|stamp|button:Import tip image|A:BrushSettings
 BSD-18|brush settings|setting label|dtap|resets that setting|brush_settings.rs:1832|brushfull>tap@label:Tip>drag:-20,0@label:Roundness|label:Roundness+-80,-18|A:ResetSetting
 BSD-19|brush settings|setting row|hold|touch hold opens the row menu|brush_settings.rs:1845/1855|brushfull>tap@label:Tip>drag:-20,0@label:Roundness|label:Roundness|M
 BSD-20|brush settings|panel focus click|tap|focuses the panel|brush_settings.rs:698|brushfull|label:Engine|A:Focus

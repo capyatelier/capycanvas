@@ -342,19 +342,20 @@ pub(crate) struct PendingPaper {
     pub image: Option<Image>,
 }
 
-type BuiltinTipPreview = (&'static str, Arc<[u8]>);
+#[derive(Clone, Debug)]
+pub enum TilePixels {
+    Builtin(&'static [u8]),
+    Shared(Arc<[u8]>),
+}
 
-fn builtin_tip_previews() -> &'static [BuiltinTipPreview] {
-    static PREVIEWS: std::sync::OnceLock<Vec<BuiltinTipPreview>> = std::sync::OnceLock::new();
-    PREVIEWS.get_or_init(|| {
-        layer_core::tip_masks::BUILTIN_TIPS
-            .iter()
-            .filter_map(|&asset| {
-                let preview = layer_core::tip_masks::builtin_tip_preview(asset)?;
-                Some((asset, Arc::from(preview)))
-            })
-            .collect()
-    })
+impl std::ops::Deref for TilePixels {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Builtin(pixels) => pixels,
+            Self::Shared(pixels) => pixels,
+        }
+    }
 }
 
 pub(crate) enum BrushImportTarget {
@@ -606,16 +607,16 @@ impl PaperLibrary {
             .map(|(id, (w, h, pixels))| (id.clone(), *w, *h, pixels.clone()))
             .collect()
     }
-    pub fn tip_preview(&self, id: &str) -> Option<Arc<[u8]>> {
-        if let Some((_, preview)) = builtin_tip_previews().iter().find(|(asset, _)| *asset == id) {
-            return Some(preview.clone());
+    pub fn tip_preview(&self, id: &str) -> Option<TilePixels> {
+        if let Some(preview) = layer_core::tip_masks::builtin_tip_preview(id) {
+            return Some(TilePixels::Builtin(preview));
         }
         let raw = layer_core::tip_masks::tip_id_from_asset(id).unwrap_or(id);
         self.tip_entries
             .iter()
             .flatten()
             .find(|entry| entry.id == raw)
-            .map(|entry| entry.preview.clone())
+            .map(|entry| TilePixels::Shared(entry.preview.clone()))
     }
     pub fn image(&self, id: &str) -> Option<&Image> {
         self.images.iter().find(|(entry, _)| entry == id).map(|(_, image)| image)

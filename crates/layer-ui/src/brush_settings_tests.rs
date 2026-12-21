@@ -924,6 +924,7 @@ fn tip_well_round_image_images_import_undo_reset_and_save_work_end_to_end() {
     for tile in &tip.tiles {
         let preview = s.tip_preview(&tile.id).expect("built-in preview");
         assert_eq!(preview.len(), (tip.preview_size * tip.preview_size) as usize);
+        assert!(std::ptr::eq(&*preview, layer_core::tip_masks::builtin_tip_preview(&tile.id).unwrap()), "{} is lent, not copied", tile.id);
     }
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { target: crate::TipTarget::Primary, shape: BrushTipShape::Image } }).unwrap();
@@ -1274,7 +1275,8 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
             let style_row = style_only_setting(id)
                 || (id == "watercolor_strength" && setup.execution == layer_core::BrushExecution::Watercolor)
                 || (id == "grain_depth" && setup.contact.is_some())
-                || (id == "distortion" && setup.deform.mode == layer_core::LiquifyMode::Crystals);
+                || (id == "distortion" && setup.deform.mode == layer_core::LiquifyMode::Crystals)
+                || (id == "second_strength" && setup.second_tip.as_ref().is_some_and(|second| second.mode.paints_wet()));
             if style_row {
                 let style_before = layer_render::DabStyle::for_brush(&setup, stroke_tool);
                 let style_after = layer_render::DabStyle::for_brush(&edited, stroke_tool);
@@ -2494,7 +2496,7 @@ fn watercolor_selection_memory_brush_shape_choice_copy_reset_and_persist() {
 
     for (preset, expected_pull_scale) in [
         (DefaultBrushPreset::WatercolorGlaze, 0.5),
-        (DefaultBrushPreset::Charger, 5.0 / 6.0),
+        (DefaultBrushPreset::Charger, 0.68),
     ] {
         s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
         s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
@@ -3182,9 +3184,10 @@ fn taper_eye_and_panel_defaults_preserve_ring_defaults_and_saved_panel_lists() {
             let brush = s.engine.configured_brush();
             let defaults = tool_settings::panel_defaults(preset, brush, &s.state.tool_settings);
             let ring = tool_settings::ring_defaults(preset, brush, &s.state.tool_settings);
-            assert!(defaults.contains(&tool_settings::TAPER), "preset {preset} in {group:?} should default Taper on Main");
+            let tapers = layer_engine::can_taper(brush);
+            assert_eq!(defaults.contains(&tool_settings::TAPER), tapers, "preset {preset} in {group:?} defaults Taper on Main when it can taper");
             assert!(!ring.contains(&tool_settings::TAPER), "ring_defaults must not include Taper");
-            assert!(s.state.key_settings.as_ref().unwrap().contains(&tool_settings::TAPER));
+            assert_eq!(s.state.key_settings.as_ref().unwrap().contains(&tool_settings::TAPER), tapers);
         }
     }
     for (preset, expected) in [

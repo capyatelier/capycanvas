@@ -320,7 +320,7 @@ impl PackBrush {
         let PortableBrushRef::Builtin(base) = self.base else {
             return Err("Brush must be based on a built-in preset".into());
         };
-        validate_authored(base, tools::defaults(base), &self.settings, None, &self.colors, &self.curves, None, self.images(), self.brush_type, self.options.as_ref())
+        validate_authored(base, tools::baseline(base, [(&self.settings, self.images(), self.brush_type)]), &self.settings, None, &self.colors, &self.curves, None, self.images(), self.brush_type, self.options.as_ref())
             .map(|mut brush| {
                 brush.prepare_motion_kernels(None);
                 crate::tool_settings::settled(base as u32, brush)
@@ -408,7 +408,7 @@ impl BrushArchiveManifest {
             if let Some(PortableSetRef::Own(u)) = b.set && !set_uids.contains(&u) {
                 return Err(inv("Brush references a missing set"));
             }
-            let baseline = validate_authored(base, tools::defaults(base), &b.settings, None, &b.colors, &b.curves, None, b.images(), b.brush_type, b.options.as_ref()).map_err(ManifestError::Invalid)?;
+            let baseline = validate_authored(base, tools::baseline(base, [(&b.settings, b.images(), b.brush_type)]), &b.settings, None, &b.colors, &b.curves, None, b.images(), b.brush_type, b.options.as_ref()).map_err(ManifestError::Invalid)?;
             baselines.insert(b.uid, (base, baseline, &b.settings, &b.curves));
         }
         let check_set = |r: PortableSetRef| match r { PortableSetRef::Builtin(_) => Ok(()), PortableSetRef::Own(u) if set_uids.contains(&u) => Ok(()), _ => Err(inv("Manifest references an unknown set")) };
@@ -438,7 +438,7 @@ impl BrushArchiveManifest {
             check_brush(ov.target)?;
             if !ov_targets.insert(ov.target) { return Err(ManifestError::DuplicateBrushUid); }
             let (base, baseline, saved_s, saved_c) = match ov.target {
-                PortableBrushRef::Builtin(p) => (p, tools::defaults(p), None, &empty),
+                PortableBrushRef::Builtin(p) => (p, tools::baseline(p, [(&ov.settings, ov.images(), ov.brush_type)]), None, &empty),
                 PortableBrushRef::Own(u) => { let (b, s, sv, cv) = &baselines[&u]; (*b, s.clone(), Some(*sv), *cv) }
             };
             validate_authored(base, baseline, &ov.settings, saved_s, &ov.colors, &ov.curves,
@@ -517,7 +517,7 @@ impl ToolMemory {
         base: u32, settings: &BTreeMap<String, f32>, colors: &BTreeMap<String, RgbColor>,
         curves: &crate::CurveOverrides, images: SavedBrushImages, brush_type: Option<BrushType>,
     ) -> Result<layer_core::BrushSnapshot, String> {
-        Self::configured(base, tools::defaults(tools::preset(base)?), settings, None, colors, curves, None, images, brush_type, None, layer_core::color::RgbSpace::Srgb)
+        Self::configured(base, tools::baseline(tools::preset(base)?, [(settings, images, brush_type)]), settings, None, colors, curves, None, images, brush_type, None, layer_core::color::RgbSpace::Srgb)
             .map(|brush| crate::tool_settings::settled(base, brush))
     }
 

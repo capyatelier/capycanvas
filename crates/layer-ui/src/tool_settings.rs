@@ -339,7 +339,7 @@ pub(super) fn texture_strength_control() -> NumericControl {
 fn mask_primary(brush: &BrushSnapshot) -> &'static [&'static str] {
     if brush.wet_mix.pull > 0.0 {
         &["pull", "grain_depth"]
-    } else if brush.grain.is_some() {
+    } else if brush.grain.as_ref().is_some_and(|grain| grain.depth > 0.0) {
         &["grain_depth"]
     } else if brush.path.jitter_across > 0.0 {
         &["scatter_across", "spacing"]
@@ -362,7 +362,7 @@ fn default_primary(brush: &BrushSnapshot) -> &'static [&'static str] {
             BrushExecution::Watercolor => &["water_load"],
             BrushExecution::Smudge => &["pull", "spread"],
             BrushExecution::Liquify => &[],
-            _ if matches!(brush.tip, BrushTip::Mask(_)) => mask_primary(brush),
+            _ if brush.tip.is_mask() => mask_primary(brush),
             _ => &["hardness"],
         }
     }
@@ -2270,7 +2270,7 @@ mod tests {
                 assert_eq!(value(&brush, TAPER).is_some(), shown, "{}", choice.label);
             }
         }
-        assert_eq!(tapering, 34);
+        assert_eq!(tapering, 39);
     }
 
     #[test]

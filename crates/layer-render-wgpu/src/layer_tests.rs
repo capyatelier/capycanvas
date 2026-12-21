@@ -725,12 +725,21 @@ fn swept_contact_preview(mode: layer_core::color::LayerColorMode) {
     };
     for preset in layer_core::CONTACT_BRUSH_PRESETS {
         if mode != layer_core::color::LayerColorMode::FullColor { r = WgpuRasterizer::new_native_headless(DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 }).unwrap(); }
-        let mut base = dab(if mode == layer_core::color::LayerColorMode::TwoTone { [0.03, 0.01, 0.02, 0.8] } else { [0.7, 0.1, 0.2, 0.8] });
+        use layer_core::DefaultBrushPreset::{Eraser, HardEraser, SoftEraser};
+        let erases = matches!(preset, Eraser | HardEraser | SoftEraser);
+        let multiplies = preset_style(preset).rendering.blend_mode == layer_core::BrushBlendMode::Multiply;
+        let (base_color, ink_color) = match mode {
+            _ if erases => ([0.7, 0.1, 0.2, 1.], [0., 0., 0., 1.]),
+            layer_core::color::LayerColorMode::TwoTone if multiplies => ([1., 1., 1., 0.8], [0., 0., 0., 1.]),
+            layer_core::color::LayerColorMode::TwoTone => ([0.03, 0.01, 0.02, 0.8], [1., 1., 1., 0.7]),
+            _ => ([0.7, 0.1, 0.2, 0.8], [0.1, 0.3, 0.8, 0.7]),
+        };
+        let mut base = dab(base_color);
         base.center = Point { x: 512., y: 512. };
         base.radii = [900.; 2];
         let mut base_batch = batch(target(&document));
         base_batch.damage = base.bounds();
-        let mut first = dab(if mode == layer_core::color::LayerColorMode::TwoTone { [1., 1., 1., 0.7] } else { [0.1, 0.3, 0.8, 0.7] });
+        let mut first = dab(ink_color);
         first.center = Point { x: 260., y: 255. };
         first.radii = [9., 4.];
         first.previous = [0.6, 1.2, 0.8, 0.6];
@@ -739,7 +748,9 @@ fn swept_contact_preview(mode: layer_core::color::LayerColorMode) {
         first.previous_contact = [0.1, 0.2, 0., 0.3];
         let mut stroke = batch(target(&document));
         stroke.stroke_id = StrokeId(2);
-        stroke.style = preset_style(preset);
+        stroke.style = if erases {
+            DabStyle::for_brush(&layer_core::default_brush(preset), layer_core::StrokeTool::Eraser)
+        } else { preset_style(preset) };
         if let Some(dry) = stroke.style.contact.and_then(|c| c.dry) {
             let current = dry.pose(0.7).relief;
             let previous = dry.pose(0.2).relief;
@@ -756,13 +767,18 @@ fn swept_contact_preview(mode: layer_core::color::LayerColorMode) {
         render(&mut r, &[first, last], &[stroke.clone()], false);
         let committed = r.readback_srgb_rgba8().unwrap();
         assert!(original != committed, "{mode:?} {preset:?} must deposit");
+        for (x, y) in [(260, 255), (770, 790)].into_iter().filter(|_| erases) {
+            let i = (y * 1024 + x) * 4 + 3;
+            assert!(committed[i] < original[i], "{mode:?} {preset:?} must erase at ({x}, {y})");
+        }
         if mode != layer_core::color::LayerColorMode::FullColor { r = WgpuRasterizer::new_native_headless(DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 }).unwrap(); }
         render(&mut r, &[base], &[base_batch], true);
         stroke.kind = DabBatchKind::Preview;
         stroke.stroke_end = false;
         render(&mut r, &[first, last], &[stroke.clone()], false);
         let predicted = r.readback_srgb_rgba8().unwrap();
-        let maximum = predicted.iter().zip(&committed).map(|(a,b)|a.abs_diff(*b)).max().unwrap();
+        let maximum = predicted.chunks(4).zip(committed.chunks(4)).filter(|(p, c)| p[3] != 0 || c[3] != 0)
+            .flat_map(|(p, c)| p.iter().zip(c).map(|(a, b)| a.abs_diff(*b))).max().unwrap_or(0);
         assert!(maximum <= 1, "{mode:?} {preset:?}: predicted vs committed maximum error {maximum}");
         for (x,y) in [(512,512), (100,100), (950,950)] {
             let i = (y*1024+x)*4;

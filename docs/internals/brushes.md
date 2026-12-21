@@ -20,7 +20,7 @@ captured for a stroke. It includes the tip, spacing, sensor mappings, color and
 rendering behavior. Built-in definitions live in
 [`presets.rs`](../../crates/layer-core/src/presets.rs); shared tool controls expose
 the editable settings.
-Preset constructors share liquify settings, painter mappings and paper grain. Grain brushes read the drawing's [Paper](../development/paper.md); a preset sets only how strongly it catches the tooth. Deep Charcoal, Light Charcoal, Chalk and the Grainy Blender are the exceptions: their grain is their look, so each names a built-in paper with `fixed_paper_grain`. The image-tip brushes in [`stamp_presets.rs`](../../crates/layer-core/src/stamp_presets.rs) that catch a tooth name one too, except Design Pencil and Paint Marker, which read the drawing's.
+Preset constructors share liquify settings, painter mappings and paper grain. Grain brushes read the drawing's [Paper](../development/paper.md); a preset sets only how strongly it catches the tooth. Deep Charcoal, Light Charcoal, Chalk and the Grainy Blender are the exceptions: their grain is their look, so each names a built-in paper with `fixed_paper_grain`. The image-tip brushes in [`stamp_presets.rs`](../../crates/layer-core/src/stamp_presets.rs) that catch a tooth name one too, except Design Pencil, Paint Marker and Canvas Smear, which read the drawing's.
 
 Strength is the primary application control: pigment transfer for drawing,
 removal for erasing, mixing for smudging and deformation for Liquify. Painting

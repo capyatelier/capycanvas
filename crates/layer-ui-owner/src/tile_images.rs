@@ -4,6 +4,7 @@ use crate::owner_state::OwnerMsg;
 use ctk_runtime::platform::JobLane;
 use ctk_runtime::state::CompMsg;
 use layer_render::CanvasRenderer;
+use layer_ui::paper_library::TilePixels;
 use layer_ui::UiSession;
 use layer_ui_app::{TileImage, TileImageRequest};
 
@@ -21,9 +22,9 @@ impl TileImages {
         for req in requests {
             let key = req.key();
             let preview = match req.kind {
-                TileImage::Paper => session.paper_preview(&req.id),
+                TileImage::Paper => session.paper_preview(&req.id).map(TilePixels::Shared),
                 TileImage::BrushTip => session.tip_preview(&req.id),
-                TileImage::BrushTexture => session.texture_preview(&req.id),
+                TileImage::BrushTexture => session.texture_preview(&req.id).map(TilePixels::Shared),
             };
             let Some(preview) = preview.filter(|preview| preview.len() == (req.side * req.side) as usize) else { continue };
             let owner = self.owner.clone();

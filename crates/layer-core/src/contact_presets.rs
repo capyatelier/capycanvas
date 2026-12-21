@@ -2,7 +2,7 @@
 use crate::*;
 use std::sync::Arc;
 
-pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 31] = [
+pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 34] = [
     DefaultBrushPreset::Pencil,
     DefaultBrushPreset::GrainPencil,
     DefaultBrushPreset::Woodless,
@@ -34,6 +34,9 @@ pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 31] = [
     DefaultBrushPreset::DryScumble,
     DefaultBrushPreset::PastelBlock,
     DefaultBrushPreset::TransparentGlaze,
+    DefaultBrushPreset::DryChiselMarker,
+    DefaultBrushPreset::LeanOilWash,
+    DefaultBrushPreset::HardEraser,
 ];
 
 pub(crate) fn dry_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
@@ -231,13 +234,19 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             }]);
         }
         CalligraphyPen => {
-            brush.diameter = 38.0;
+            brush.diameter = 15.5;
             brush.aspect = 4.5;
             brush.angle_radians = -0.65;
             // A held, angled nib changes width with drawing direction.
             brush.shape.follow_direction = 0.0;
-            brush.hardness = 0.7;
+            brush.hardness = 0.95;
             model.edge_roughness = 0.03;
+            brush.mappings = Arc::from([BrushMapping {
+                curve: BrushCurve::LINEAR,
+                output_scale: 0.2,
+                output_bias: 0.8,
+                ..BrushMapping::pressure_size()
+            }]);
         }
         AntiquePen => {
             brush.diameter = 26.0;
@@ -320,6 +329,82 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
     }
     brush.contact = Some(model);
     brush
+}
+
+pub(crate) fn flat_contact(preset: DefaultBrushPreset) -> BrushSnapshot {
+    use DefaultBrushPreset::*;
+    let response = |sensor, target, input: [f32; 2], start: f32, end: f32| BrushMapping {
+        sensor,
+        target,
+        combine: BrushCombine::Multiply,
+        input_min: input[0],
+        input_max: input[1],
+        output_bias: start,
+        output_scale: end - start,
+        curve: BrushCurve::LINEAR,
+    };
+    let pressure = |target, light| response(BrushSensor::Pressure, target, [0.0, 1.0], light, 1.0);
+    let lean = |aspect| response(BrushSensor::TiltMagnitude, BrushTarget::Aspect, [0.0, 1.0], 1.0, aspect);
+    let speed = |input, flow| response(BrushSensor::Speed, BrushTarget::Flow, input, 1.0, flow);
+    let shape = BrushShape { follow_tilt: 1.0, ..Default::default() };
+    match preset {
+        DryChiselMarker => BrushSnapshot {
+            diameter: 46.0,
+            aspect: 3.4,
+            angle_radians: -0.7,
+            flow: 0.86,
+            opacity: 0.85,
+            hardness: 0.93,
+            spacing: 0.02,
+            shape,
+            grain: Some(crate::presets::fixed_paper_grain("bristol", 1.0)),
+            contact: Some(BrushContact {
+                depletion: 0.055,
+                edge_roughness: 0.065,
+                edge_scale: 1.7,
+                fiber_strength: 0.95,
+                fibers: 12.0,
+                paper: 0.63,
+                pressure_gain: 0.8,
+                ..Default::default()
+            }),
+            rendering: BrushRendering {
+                accumulation: BrushAccumulation::Uniform,
+                blend_mode: BrushBlendMode::Multiply,
+                ..Default::default()
+            },
+            mappings: Arc::from([pressure(BrushTarget::Diameter, 0.88), lean(0.77), speed([120.0, 600.0], 0.82)]),
+            ..Default::default()
+        },
+        LeanOilWash => BrushSnapshot {
+            diameter: 120.0,
+            aspect: 2.0,
+            flow: 0.94,
+            opacity: 0.67,
+            hardness: 0.91,
+            spacing: 0.035,
+            shape: BrushShape { rotation_jitter: 0.06, ..shape },
+            grain: Some(crate::presets::fixed_paper_grain("canvas", 1.0)),
+            contact: Some(BrushContact {
+                depletion: 0.012,
+                edge_roughness: 0.1,
+                edge_scale: 3.2,
+                fiber_strength: 0.38,
+                fibers: 13.0,
+                paper: 0.4,
+                pressure_gain: 0.86,
+                ..Default::default()
+            }),
+            mappings: Arc::from([
+                pressure(BrushTarget::Diameter, 0.48),
+                pressure(BrushTarget::Flow, 0.28),
+                speed([118.0, 650.0], 0.34),
+                lean(0.62),
+            ]),
+            ..Default::default()
+        },
+        _ => unreachable!("only flat contact media use this recipe"),
+    }
 }
 
 pub(crate) fn dry_material(preset: DefaultBrushPreset) -> BrushContact {

@@ -227,10 +227,12 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::FlyingWhite, MessageId::BRUSH_PRESET_FLYING_WHITE, ToolGroup::Ink),
     (DefaultBrushPreset::InkWash, MessageId::BRUSH_PRESET_INK_WASH, ToolGroup::Ink),
     (DefaultBrushPreset::WetInk, MessageId::BRUSH_PRESET_WET_INK, ToolGroup::Ink),
+    (DefaultBrushPreset::InkSplash, MessageId::BRUSH_PRESET_INK_SPLASH, ToolGroup::Ink),
     (DefaultBrushPreset::Chisel, MessageId::BRUSH_PRESET_CHISEL, ToolGroup::Marker),
     (DefaultBrushPreset::BulletTip, MessageId::BRUSH_PRESET_BULLET_TIP, ToolGroup::Marker),
     (DefaultBrushPreset::BrushNib, MessageId::BRUSH_PRESET_BRUSH_NIB, ToolGroup::Marker),
     (DefaultBrushPreset::PaintMarker, MessageId::BRUSH_PRESET_PAINT_MARKER, ToolGroup::Marker),
+    (DefaultBrushPreset::DryChiselMarker, MessageId::BRUSH_PRESET_DRY_CHISEL_MARKER, ToolGroup::Marker),
     (DefaultBrushPreset::Charcoal, MessageId::BRUSH_PRESET_CHARCOAL, ToolGroup::Charcoal),
     (DefaultBrushPreset::DeepCharcoal, MessageId::BRUSH_PRESET_DEEP_CHARCOAL, ToolGroup::Charcoal),
     (DefaultBrushPreset::LightCharcoal, MessageId::BRUSH_PRESET_LIGHT_CHARCOAL, ToolGroup::Charcoal),
@@ -305,6 +307,12 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
         MessageId::BRUSH_PRESET_DUAL_TEXTURE,
         ToolGroup::Paint,
     ),
+    (DefaultBrushPreset::TeaGouacheWash, MessageId::BRUSH_PRESET_TEA_GOUACHE_WASH, ToolGroup::Paint),
+    (DefaultBrushPreset::CoffeeGouacheWash, MessageId::BRUSH_PRESET_COFFEE_GOUACHE_WASH, ToolGroup::Paint),
+    (DefaultBrushPreset::SoftLayeredGouache, MessageId::BRUSH_PRESET_SOFT_LAYERED_GOUACHE, ToolGroup::Paint),
+    (DefaultBrushPreset::DoubleLoadedAcrylicFlat, MessageId::BRUSH_PRESET_DOUBLE_LOADED_ACRYLIC_FLAT, ToolGroup::Paint),
+    (DefaultBrushPreset::ScatteredGouache, MessageId::BRUSH_PRESET_SCATTERED_GOUACHE, ToolGroup::Paint),
+    (DefaultBrushPreset::AcrylicFan, MessageId::BRUSH_PRESET_ACRYLIC_FAN, ToolGroup::Paint),
     (DefaultBrushPreset::HogFlat, MessageId::BRUSH_PRESET_HOG_FLAT, ToolGroup::Oil),
     (DefaultBrushPreset::Mongoose, MessageId::BRUSH_PRESET_MONGOOSE, ToolGroup::Oil),
     (DefaultBrushPreset::AllaPrima, MessageId::BRUSH_PRESET_ALLA_PRIMA, ToolGroup::Oil),
@@ -318,6 +326,9 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     ),
     (DefaultBrushPreset::WetRound, MessageId::BRUSH_PRESET_WET_ROUND, ToolGroup::Oil),
     (DefaultBrushPreset::MixingBrush, MessageId::BRUSH_PRESET_MIXING_BRUSH, ToolGroup::Oil),
+    (DefaultBrushPreset::BristleDab, MessageId::BRUSH_PRESET_BRISTLE_DAB, ToolGroup::Oil),
+    (DefaultBrushPreset::OilGlaze, MessageId::BRUSH_PRESET_OIL_GLAZE, ToolGroup::Oil),
+    (DefaultBrushPreset::LeanOilWash, MessageId::BRUSH_PRESET_LEAN_OIL_WASH, ToolGroup::Oil),
     (DefaultBrushPreset::Eraser, MessageId::BRUSH_PRESET_ERASER, ToolGroup::Eraser),
     (DefaultBrushPreset::HardEraser, MessageId::BRUSH_PRESET_HARD_ERASER, ToolGroup::Eraser),
     (DefaultBrushPreset::SoftEraser, MessageId::BRUSH_PRESET_SOFT_ERASER, ToolGroup::Eraser),
@@ -329,6 +340,11 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::SprayCan, MessageId::BRUSH_PRESET_SPRAY_CAN, ToolGroup::Airbrush),
     (DefaultBrushPreset::Spatter, MessageId::BRUSH_PRESET_SPATTER, ToolGroup::Airbrush),
     (DefaultBrushPreset::Spray, MessageId::BRUSH_PRESET_SPRAY, ToolGroup::Airbrush),
+    (DefaultBrushPreset::HeavySplash, MessageId::BRUSH_PRESET_HEAVY_SPLASH, ToolGroup::Airbrush),
+    (DefaultBrushPreset::FlicksFlecks, MessageId::BRUSH_PRESET_FLICKS_FLECKS, ToolGroup::Airbrush),
+    (DefaultBrushPreset::SeaSponge, MessageId::BRUSH_PRESET_SEA_SPONGE, ToolGroup::Airbrush),
+    (DefaultBrushPreset::ToothbrushSpray, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY, ToolGroup::Airbrush),
+    (DefaultBrushPreset::MistyGrain, MessageId::BRUSH_PRESET_MISTY_GRAIN, ToolGroup::Airbrush),
     (DefaultBrushPreset::Smudge, MessageId::BRUSH_PRESET_SMUDGE, ToolGroup::Blend),
     (DefaultBrushPreset::SoftBlender, MessageId::BRUSH_PRESET_SOFT_BLENDER, ToolGroup::Blend),
     (DefaultBrushPreset::Blur, MessageId::BRUSH_PRESET_BLUR, ToolGroup::Blend),
@@ -487,13 +503,37 @@ pub fn preset(id: u32) -> Result<DefaultBrushPreset, String> {
         .ok_or_else(|| "Unknown brush".into())
 }
 const SMOOTHING: f32 = 0.1;
+const UNTAPERED_PRESETS: [DefaultBrushPreset; 5] = [
+    DefaultBrushPreset::CalligraphyPen,
+    DefaultBrushPreset::ScatteredGouache,
+    DefaultBrushPreset::AcrylicFan,
+    DefaultBrushPreset::HeavySplash,
+    DefaultBrushPreset::SeaSponge,
+];
 pub(crate) fn defaults(preset: DefaultBrushPreset) -> BrushSnapshot {
-    let mut brush = layer_core::default_brush(preset);
+    tool_defaults(preset, layer_core::default_brush(preset))
+}
+fn tool_defaults(preset: DefaultBrushPreset, mut brush: BrushSnapshot) -> BrushSnapshot {
     brush.stabilization.strength = SMOOTHING;
-    if layer_engine::can_taper(&brush) {
+    if layer_engine::can_taper(&brush) && !UNTAPERED_PRESETS.contains(&preset) {
         brush.taper.mode = layer_core::TaperMode::Auto;
     }
     brush
+}
+pub(crate) fn baseline<'a>(
+    preset: DefaultBrushPreset,
+    layers: impl IntoIterator<Item = (&'a BTreeMap<String, f32>, crate::SavedBrushImages<'a>, Option<crate::BrushType>)>,
+) -> BrushSnapshot {
+    let swept = defaults(preset);
+    let Some(stamp) = layer_core::stamp_baseline(preset).map(|brush| tool_defaults(preset, brush)) else { return swept };
+    let edits = |brush: &BrushSnapshot, key: &str| crate::tool_settings::supports(brush, key) || crate::tool_settings::supports_stored(brush, key);
+    let mut stamp_edit = false;
+    for (settings, images, brush_type) in layers {
+        if brush_type.is_some() { break; }
+        stamp_edit |= images.tip.is_some_and(|tip| *tip != crate::SavedBrushTip::Round) || images.second_tip.is_some()
+            || settings.keys().any(|key| !edits(&swept, key) && edits(&stamp, key));
+    }
+    if stamp_edit { stamp } else { swept }
 }
 pub(crate) fn group_presets(group: ToolGroup) -> impl Iterator<Item = u32> {
     active_presets().filter(move |preset| preset.2 == group).map(|preset| preset.0 as u32)
@@ -1761,7 +1801,7 @@ impl ToolMemory {
                 own.options = None;
             }
             if let Ok(base) = preset(own.base) {
-                let base_defaults = defaults(base);
+                let base_defaults = baseline(base, [(&own.settings, own.images(), own.brush_type)]);
                 if crate::BrushType::of(&base_defaults).is_none() {
                     own.brush_type = None;
                 }
@@ -1770,7 +1810,7 @@ impl ToolMemory {
             let natural = own.settings.get("curve_evaluator").copied() == Some(1.0);
             own.curves.retain(|&key, choice| crate::brush_settings::valid_curve_choice(key, choice, false, natural));
         }
-        self.brushes.retain(|&id, own| id >= OWN_BRUSH_FIRST && preset(own.base).is_ok_and(|base| Self::configured(own.base, defaults(base), &own.settings, None, &own.colors, &own.curves, None, own.images(), own.brush_type, own.options.as_ref(), layer_core::color::RgbSpace::Srgb).is_ok()));
+        self.brushes.retain(|&id, own| id >= OWN_BRUSH_FIRST && preset(own.base).is_ok_and(|base| Self::configured(own.base, baseline(base, [(&own.settings, own.images(), own.brush_type)]), &own.settings, None, &own.colors, &own.curves, None, own.images(), own.brush_type, own.options.as_ref(), layer_core::color::RgbSpace::Srgb).is_ok()));
         let live_brushes = &self.brushes;
         self.deleted.retain(|&id, &mut base| id >= OWN_BRUSH_FIRST && !live_brushes.contains_key(&id) && preset(base).is_ok());
         let deleted = &self.deleted;
@@ -2257,7 +2297,12 @@ impl ToolMemory {
         self.own_defaults(id, space, false)
     }
     fn own_defaults_raw(&self, id: u32, space: layer_core::color::RgbSpace, replace_character: bool) -> Result<BrushSnapshot, String> {
-        let mut base = defaults(self.base(id)?);
+        let empty = BTreeMap::new();
+        let live = (self.overrides.get(&id).unwrap_or(&empty),
+            crate::SavedBrushImages { tip: self.tips.get(&id), second_tip: self.second_tips.get(&id), texture: None },
+            self.brush_types.get(&id).copied());
+        let own = self.brushes.get(&id).map(|own| (&own.settings, own.images(), own.brush_type));
+        let mut base = baseline(self.base(id)?, own.into_iter().chain([live]));
         let transform = layer_core::color::RgbSpace::Srgb.linear_transform(space);
         for color in [&mut base.color_rgba_linear, &mut base.color_dynamics.secondary_color_rgba_linear] {
             let rgb = layer_core::color::rgb::apply(transform, [color[0] as f64, color[1] as f64, color[2] as f64]);
@@ -2490,7 +2535,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 112);
+        assert_eq!(PRESETS.len(), 128);
         assert_eq!(ToolGroup::ALL.len(), 16);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {
@@ -2568,6 +2613,7 @@ mod tests {
                 DefaultBrushPreset::FlyingWhite,
                 DefaultBrushPreset::InkWash,
                 DefaultBrushPreset::WetInk,
+                DefaultBrushPreset::InkSplash,
             ]
             .map(|p| p as u32)
         );
@@ -2598,6 +2644,7 @@ mod tests {
                 DefaultBrushPreset::BulletTip,
                 DefaultBrushPreset::BrushNib,
                 DefaultBrushPreset::PaintMarker,
+                DefaultBrushPreset::DryChiselMarker,
             ][..]),
             (ToolGroup::Paint, &[
                 DefaultBrushPreset::Bright,
@@ -2605,6 +2652,12 @@ mod tests {
                 DefaultBrushPreset::GouacheFlat,
                 DefaultBrushPreset::Scrub,
                 DefaultBrushPreset::Spotter,
+                DefaultBrushPreset::TeaGouacheWash,
+                DefaultBrushPreset::CoffeeGouacheWash,
+                DefaultBrushPreset::SoftLayeredGouache,
+                DefaultBrushPreset::DoubleLoadedAcrylicFlat,
+                DefaultBrushPreset::ScatteredGouache,
+                DefaultBrushPreset::AcrylicFan,
             ]),
             (ToolGroup::Oil, &[
                 DefaultBrushPreset::HogFlat,
@@ -2612,11 +2665,19 @@ mod tests {
                 DefaultBrushPreset::AllaPrima,
                 DefaultBrushPreset::Scumble,
                 DefaultBrushPreset::PaintingKnife,
+                DefaultBrushPreset::BristleDab,
+                DefaultBrushPreset::OilGlaze,
+                DefaultBrushPreset::LeanOilWash,
             ]),
             (ToolGroup::Airbrush, &[
                 DefaultBrushPreset::Airbrush,
                 DefaultBrushPreset::SprayCan,
                 DefaultBrushPreset::Spatter,
+                DefaultBrushPreset::HeavySplash,
+                DefaultBrushPreset::FlicksFlecks,
+                DefaultBrushPreset::SeaSponge,
+                DefaultBrushPreset::ToothbrushSpray,
+                DefaultBrushPreset::MistyGrain,
             ]),
         ] {
             assert!(group_presets(group).eq(brushes.iter().map(|&p| p as u32)), "{group:?}");

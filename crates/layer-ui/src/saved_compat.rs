@@ -348,7 +348,7 @@ fn complete_editing(english:&Localizer)->EditingState {
             editing.tools.set_override(id, "second_mode", f32::from(*mode as u8), english).unwrap();
             editing.tools.set_override(id, "second_follow", 1.0, english).unwrap();
             let configured = editing.tools.brush(id).unwrap();
-            for control in crate::tool_settings::controls(id, &configured, english).into_iter().filter(|control| control.id.starts_with("second_")) {
+            for control in crate::tool_settings::controls(id, &configured, english).into_iter().filter(|control| control.id.starts_with("second_") && !controls.iter().any(|set| set.id == control.id)) {
                 let value=if control.numeric.min as f32==control.value {control.numeric.max}else{control.numeric.min} as f32;
                 editing.tools.set_override(id,control.id,value,english).unwrap();
             }

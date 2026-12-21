@@ -2556,8 +2556,8 @@ fn brush_preview_rows_use_their_natural_height_in_a_fitted_drawer_and_minimum_in
         assert_eq!(rows[0].text.as_deref(), Some("G-Pen"));
         assert_eq!([rows[0].rect[1], rows[0].rect[3], rows[1].rect[1]], [first_y, row_height, first_y + row_height + 2.]);
         if drawer {
-            assert_eq!([panel.rect[1], panel.rect[2], panel.rect[3]], [84., 242., 671.]);
-            assert_eq!(rows.len(), 9);
+            assert_eq!([panel.rect[1], panel.rect[2], panel.rect[3]], [84., 242., 739.]);
+            assert_eq!(rows.len(), 10);
             assert_eq!(rows.last().unwrap().text.as_deref(), Some("New vector layer"));
             assert_eq!(rows.last().unwrap().rect[3], 44.);
             assert_eq!(rows.last().unwrap().rect[1] + rows.last().unwrap().rect[3] + layer_ui::PANEL_CONTENT_INSET, panel.rect[1] + panel.rect[3]);
@@ -12939,10 +12939,13 @@ fn a_fixed_second_tip_shape_keeps_its_reset_dot_usable() {
     for action in opened.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
     let area = node_bounds(&host, layer_ui_kit::components::header::ids::FloatingPanelId::BrushSettings.node());
-    let t = dialog_spring_ns(true) + 1_000_000;
-    host.scroll_event([area.x + area.width * 0.75, area.y + area.height * 0.7], [0.0, 5000.0], t);
-    host.build_scene([1200.0, 900.0], 1.0, Some(true), t + 500_000_000);
-    let tree = host.build_accessibility_tree();
+    let mut t = dialog_spring_ns(true) + 1_000_000;
+    let tree = std::iter::from_fn(|| {
+        host.scroll_event([area.x + area.width * 0.75, area.y + area.height * 0.7], [0.0, 200.0], t);
+        t += 500_000_000;
+        host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
+        Some(host.build_accessibility_tree())
+    }).take(40).find(|tree| tree.nodes.iter().any(|(id, _)| *id == node(T::Option(0)))).expect("scrolling reaches the second tip shapes");
     let disabled = |target| tree.nodes.iter().find(|(id, _)| *id == node(target)).map(|(_, n)| n.is_disabled());
     assert_eq!(disabled(T::Option(0)), Some(true), "the one fixed Image shape can't be tapped");
     assert_eq!(disabled(T::Reset), Some(false), "its reset dot still can");
@@ -17280,8 +17283,7 @@ fn brush_settings_stale_menu_press_and_slider_drag_never_affect_switched_brush()
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 4_000_000);
     host.record_submitted_scene(3);
     host.ack_scene_presented(3);
-    let tip_import_idx = snap.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap().tiles.len();
-    let tip_import = a11y_click(&mut host, node(B::TipImages(layer_ui::TipTarget::Primary), T::Option(tip_import_idx)), 4_100_000);
+    let tip_import = a11y_click(&mut host, node(B::TipImages(layer_ui::TipTarget::Primary), T::Option(0)), 4_100_000);
     assert!(tip_import.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: layer_ui::TipTarget::Primary } }))));
 
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Texture } }).unwrap();

@@ -858,7 +858,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "selection_feather" | "tonal_softness" => "feather",
         "tonal_lower" | "tonal_upper" => "tonal-select",
         "edge_offset" => "expand",
-        "strength" | "watercolor_strength" => "strength",
+        "strength" | "watercolor_strength" | "second_strength" => "strength",
         "distortion" => "distort",
         "momentum" => "motion-blur",
         "tolerance" => "color-select",

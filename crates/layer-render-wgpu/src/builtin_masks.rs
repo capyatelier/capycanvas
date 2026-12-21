@@ -90,7 +90,7 @@ pub(super) fn builtin_masks() -> impl Iterator<Item = (&'static str, Generate)> 
         let outline = std::sync::Arc::new(layer_render::mask_outline(width, height, width, &pixels));
         Ok(PreparedMask { width, height, pixels: pixels.into(), outline: Some(outline) })
     };
-    tables.into_iter().chain(layer_core::tip_masks::BUILTIN_TIPS.map(|asset| (asset, tip)))
+    tables.into_iter().chain(layer_core::tip_masks::BUILTIN_TIPS.iter().map(move |&asset| (asset, tip)))
 }
 
 #[cfg(test)]

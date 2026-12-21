@@ -17,6 +17,16 @@ macro_rules! image_tips {
         $(pub const $asset: &str = concat!("builtin:brush-tip/", $name, "-v1");)+
         const IMAGE_TIPS: &[(&str, &[u8])] =
             &[$(($asset, include_bytes!(concat!("../../../assets/brushes/tips/", $name, ".png")))),+];
+        pub const BUILTIN_TIPS: &[&str] = &[
+            ROUGH_BLOB_TIP_ASSET,
+            SPLATTER_TIP_ASSET,
+            BRISTLE_LINES_TIP_ASSET,
+            NARROW_ELLIPSE_TIP_ASSET,
+            LEAF_TIP_ASSET,
+            SCATTERED_DOTS_TIP_ASSET,
+            WATERCOLOR_TIP_TEXTURE_ASSET,
+            $($asset),+
+        ];
     };
 }
 
@@ -43,39 +53,95 @@ image_tips! {
     DRY_BRISTLES_TIP_ASSET = "dry-bristles";
     LOADED_BRISTLES_TIP_ASSET = "loaded-bristles";
     SMEAR_COMB_TIP_ASSET = "smear-comb";
+    SPLIT_LEAD_NATURAL_TIP_ASSET = "split-lead-natural";
+    INK_SPLASH_NATURAL_01_TIP_ASSET = "ink-splash-natural-01";
+    INK_SPLASH_NATURAL_02_TIP_ASSET = "ink-splash-natural-02";
+    INK_SPLASH_NATURAL_03_TIP_ASSET = "ink-splash-natural-03";
+    INK_SPLASH_NATURAL_04_TIP_ASSET = "ink-splash-natural-04";
+    INK_SPLASH_NATURAL_05_TIP_ASSET = "ink-splash-natural-05";
+    INK_SPLASH_NATURAL_06_TIP_ASSET = "ink-splash-natural-06";
+    CHISEL_FELT_NATURAL_TIP_ASSET = "chisel-felt-natural";
+    BULLET_FELT_NATURAL_TIP_ASSET = "bullet-felt-natural";
+    PAINT_FELT_NATURAL_TIP_ASSET = "paint-felt-natural";
+    SOOT_NATURAL_TIP_ASSET = "soot-natural";
+    WAX_STICK_NATURAL_TIP_ASSET = "wax-stick-natural";
+    GOUACHE_FLAT_NATURAL_TIP_ASSET = "gouache-flat-natural";
+    SMALL_DAB_NATURAL_TIP_ASSET = "small-dab-natural";
+    GOUACHE_FILBERT_FULL_01_TIP_ASSET = "gouache-filbert-full-01";
+    GOUACHE_FILBERT_FULL_02_TIP_ASSET = "gouache-filbert-full-02";
+    GOUACHE_FILBERT_FULL_03_TIP_ASSET = "gouache-filbert-full-03";
+    GOUACHE_FILBERT_FULL_04_TIP_ASSET = "gouache-filbert-full-04";
+    GOUACHE_SOFT_ORGANIC_01_TIP_ASSET = "gouache-soft-organic-01";
+    GOUACHE_SOFT_ORGANIC_02_TIP_ASSET = "gouache-soft-organic-02";
+    GOUACHE_SOFT_ORGANIC_03_TIP_ASSET = "gouache-soft-organic-03";
+    GOUACHE_SOFT_ORGANIC_04_TIP_ASSET = "gouache-soft-organic-04";
+    ACRYLIC_R2_PRESSED_FLAT_01_TIP_ASSET = "acrylic-r2-pressed-flat-01";
+    ACRYLIC_R2_PRESSED_FLAT_02_TIP_ASSET = "acrylic-r2-pressed-flat-02";
+    ACRYLIC_R2_PRESSED_FLAT_03_TIP_ASSET = "acrylic-r2-pressed-flat-03";
+    ACRYLIC_R2_PRESSED_FLAT_04_TIP_ASSET = "acrylic-r2-pressed-flat-04";
+    ACRYLIC_R2_TWO_COLOR_SOFT_THREADS_01_TIP_ASSET = "acrylic-r2-two-color-soft-threads-01";
+    GOUACHE_R3_UNEQUAL_TUFT_1_01_TIP_ASSET = "gouache-r3-unequal-tuft-1-01";
+    GOUACHE_R3_UNEQUAL_TUFT_2_01_TIP_ASSET = "gouache-r3-unequal-tuft-2-01";
+    GOUACHE_R3_UNEQUAL_TUFT_3_01_TIP_ASSET = "gouache-r3-unequal-tuft-3-01";
+    GOUACHE_R3_UNEQUAL_TUFT_4_01_TIP_ASSET = "gouache-r3-unequal-tuft-4-01";
+    ACRYLIC_FAN_NATURAL_01_TIP_ASSET = "acrylic-fan-natural-01";
+    ACRYLIC_FAN_NATURAL_02_TIP_ASSET = "acrylic-fan-natural-02";
+    FAN_PHYSICAL_R2_01_TIP_ASSET = "fan-physical-r2-01";
+    FAN_PHYSICAL_R2_02_TIP_ASSET = "fan-physical-r2-02";
+    SOFT_FLAT_NATURAL_TIP_ASSET = "soft-flat-natural";
+    LOADED_BRISTLES_NATURAL_TIP_ASSET = "loaded-bristles-natural";
+    OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_01_TIP_ASSET = "oil-r3-rosette-radial-impressions-01";
+    OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_02_TIP_ASSET = "oil-r3-rosette-radial-impressions-02";
+    OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_03_TIP_ASSET = "oil-r3-rosette-radial-impressions-03";
+    OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_04_TIP_ASSET = "oil-r3-rosette-radial-impressions-04";
+    OIL_GLAZE_NATURAL_01_TIP_ASSET = "oil-glaze-natural-01";
+    OIL_GLAZE_NATURAL_02_TIP_ASSET = "oil-glaze-natural-02";
+    SPRAY_CLOUD_01_TIP_ASSET = "spray-cloud-01";
+    SPRAY_CLOUD_02_TIP_ASSET = "spray-cloud-02";
+    SPRAY_CLOUD_03_TIP_ASSET = "spray-cloud-03";
+    SPRAY_CLOUD_04_TIP_ASSET = "spray-cloud-04";
+    SPRAY_CLOUD_05_TIP_ASSET = "spray-cloud-05";
+    SPRAY_CLOUD_06_TIP_ASSET = "spray-cloud-06";
+    SPRAY_CLOUD_07_TIP_ASSET = "spray-cloud-07";
+    SPRAY_CLOUD_08_TIP_ASSET = "spray-cloud-08";
+    HEAVY_SPLASH_NATURAL_01_TIP_ASSET = "heavy-splash-natural-01";
+    HEAVY_SPLASH_NATURAL_02_TIP_ASSET = "heavy-splash-natural-02";
+    HEAVY_SPLASH_NATURAL_03_TIP_ASSET = "heavy-splash-natural-03";
+    HEAVY_SPLASH_NATURAL_04_TIP_ASSET = "heavy-splash-natural-04";
+    HEAVY_SPLASH_NATURAL_05_TIP_ASSET = "heavy-splash-natural-05";
+    HEAVY_SPLASH_NATURAL_06_TIP_ASSET = "heavy-splash-natural-06";
+    HEAVY_SPLASH_NATURAL_07_TIP_ASSET = "heavy-splash-natural-07";
+    FLICKS_FLECKS_NATURAL_01_TIP_ASSET = "flicks-flecks-natural-01";
+    FLICKS_FLECKS_NATURAL_02_TIP_ASSET = "flicks-flecks-natural-02";
+    FLICKS_FLECKS_NATURAL_03_TIP_ASSET = "flicks-flecks-natural-03";
+    FLICKS_FLECKS_NATURAL_04_TIP_ASSET = "flicks-flecks-natural-04";
+    FLICKS_FLECKS_NATURAL_05_TIP_ASSET = "flicks-flecks-natural-05";
+    FLICKS_FLECKS_NATURAL_06_TIP_ASSET = "flicks-flecks-natural-06";
+    FLICKS_FLECKS_NATURAL_07_TIP_ASSET = "flicks-flecks-natural-07";
+    FLICKS_FLECKS_NATURAL_08_TIP_ASSET = "flicks-flecks-natural-08";
+    SEA_SPONGE_NATURAL_01_TIP_ASSET = "sea-sponge-natural-01";
+    SEA_SPONGE_NATURAL_02_TIP_ASSET = "sea-sponge-natural-02";
+    SEA_SPONGE_NATURAL_03_TIP_ASSET = "sea-sponge-natural-03";
+    SEA_SPONGE_NATURAL_04_TIP_ASSET = "sea-sponge-natural-04";
+    SEA_SPONGE_NATURAL_05_TIP_ASSET = "sea-sponge-natural-05";
+    SEA_SPONGE_NATURAL_06_TIP_ASSET = "sea-sponge-natural-06";
+    SEA_SPONGE_NATURAL_07_TIP_ASSET = "sea-sponge-natural-07";
+    SEA_SPONGE_NATURAL_08_TIP_ASSET = "sea-sponge-natural-08";
+    TOOTHBRUSH_NATURAL_01_TIP_ASSET = "toothbrush-natural-01";
+    TOOTHBRUSH_NATURAL_02_TIP_ASSET = "toothbrush-natural-02";
+    TOOTHBRUSH_NATURAL_03_TIP_ASSET = "toothbrush-natural-03";
+    TOOTHBRUSH_NATURAL_04_TIP_ASSET = "toothbrush-natural-04";
+    TOOTHBRUSH_NATURAL_05_TIP_ASSET = "toothbrush-natural-05";
+    TOOTHBRUSH_NATURAL_06_TIP_ASSET = "toothbrush-natural-06";
+    TOOTHBRUSH_NATURAL_07_TIP_ASSET = "toothbrush-natural-07";
+    TOOTHBRUSH_NATURAL_08_TIP_ASSET = "toothbrush-natural-08";
+    AIRBRUSH_MISTY_GRAIN_01_TIP_ASSET = "airbrush-misty-grain-01";
+    AIRBRUSH_MISTY_GRAIN_02_TIP_ASSET = "airbrush-misty-grain-02";
+    AIRBRUSH_MISTY_GRAIN_03_TIP_ASSET = "airbrush-misty-grain-03";
+    AIRBRUSH_MISTY_GRAIN_04_TIP_ASSET = "airbrush-misty-grain-04";
+    CLOTH_PAD_NATURAL_TIP_ASSET = "cloth-pad-natural";
+    SMEAR_COMB_NATURAL_TIP_ASSET = "smear-comb-natural";
 }
-
-pub const BUILTIN_TIPS: [&str; 29] = [
-    ROUGH_BLOB_TIP_ASSET,
-    SPLATTER_TIP_ASSET,
-    BRISTLE_LINES_TIP_ASSET,
-    NARROW_ELLIPSE_TIP_ASSET,
-    LEAF_TIP_ASSET,
-    SCATTERED_DOTS_TIP_ASSET,
-    WATERCOLOR_TIP_TEXTURE_ASSET,
-    SPLIT_LEAD_TIP_ASSET,
-    CHISEL_FELT_TIP_ASSET,
-    BULLET_FELT_TIP_ASSET,
-    INK_HAIRS_TIP_ASSET,
-    PAINT_FELT_TIP_ASSET,
-    SOOT_TIP_ASSET,
-    POWDER_CAKE_TIP_ASSET,
-    WAX_STICK_TIP_ASSET,
-    SCUMBLE_RAG_TIP_ASSET,
-    SPRAY_MIST_TIP_ASSET,
-    PAINT_DROPS_TIP_ASSET,
-    BRIGHT_BRISTLES_TIP_ASSET,
-    GOUACHE_FLAT_TIP_ASSET,
-    HOG_BRISTLES_TIP_ASSET,
-    SOFT_FLAT_TIP_ASSET,
-    ROUND_BRISTLES_TIP_ASSET,
-    KNIFE_EDGE_TIP_ASSET,
-    SMALL_DAB_TIP_ASSET,
-    CLOTH_PAD_TIP_ASSET,
-    DRY_BRISTLES_TIP_ASSET,
-    LOADED_BRISTLES_TIP_ASSET,
-    SMEAR_COMB_TIP_ASSET,
-];
 
 const BUILTIN_TIP_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/tip_previews.gray");
 

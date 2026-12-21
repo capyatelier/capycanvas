@@ -142,12 +142,28 @@ pub enum DefaultBrushPreset {
     HogFlat = 109,
     Mongoose = 110,
     PaintingKnife = 111,
+    InkSplash = 112,
+    DryChiselMarker = 113,
+    TeaGouacheWash = 114,
+    CoffeeGouacheWash = 115,
+    SoftLayeredGouache = 116,
+    DoubleLoadedAcrylicFlat = 117,
+    ScatteredGouache = 118,
+    AcrylicFan = 119,
+    BristleDab = 120,
+    OilGlaze = 122,
+    LeanOilWash = 123,
+    HeavySplash = 124,
+    FlicksFlecks = 125,
+    SeaSponge = 126,
+    ToothbrushSpray = 127,
+    MistyGrain = 128,
     HardEraser = 201,
     SoftEraser = 202,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 112] = [
+    pub const ALL: [Self; 128] = [
         Self::GPen, Self::Pencil, Self::Eraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
@@ -169,6 +185,10 @@ impl DefaultBrushPreset {
         Self::PowderPastel, Self::OilStick, Self::Scumble, Self::Bright, Self::SprayCan, Self::Spatter,
         Self::TexturedSmear, Self::CanvasSmear, Self::StreakySmear, Self::GouacheFlat, Self::AcrylicRound,
         Self::Scrub, Self::Spotter, Self::AllaPrima, Self::HogFlat, Self::Mongoose, Self::PaintingKnife,
+        Self::InkSplash, Self::DryChiselMarker, Self::TeaGouacheWash, Self::CoffeeGouacheWash, Self::SoftLayeredGouache,
+        Self::DoubleLoadedAcrylicFlat, Self::ScatteredGouache, Self::AcrylicFan, Self::BristleDab,
+        Self::OilGlaze, Self::LeanOilWash, Self::HeavySplash, Self::FlicksFlecks, Self::SeaSponge,
+        Self::ToothbrushSpray, Self::MistyGrain,
     ];
 }
 
@@ -197,6 +217,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::WetInk
         | DefaultBrushPreset::BlottyInk
         | DefaultBrushPreset::BrushedInk => crate::contact_presets::contact_brush(preset),
+        DefaultBrushPreset::DryChiselMarker | DefaultBrushPreset::LeanOilWash => crate::contact_presets::flat_contact(preset),
         DefaultBrushPreset::Sketcher | DefaultBrushPreset::Chisel | DefaultBrushPreset::BulletTip
         | DefaultBrushPreset::BrushNib | DefaultBrushPreset::PaintMarker | DefaultBrushPreset::Smoky
         | DefaultBrushPreset::PowderPastel | DefaultBrushPreset::OilStick | DefaultBrushPreset::Scumble
@@ -204,8 +225,14 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::TexturedSmear | DefaultBrushPreset::CanvasSmear | DefaultBrushPreset::StreakySmear
         | DefaultBrushPreset::GouacheFlat | DefaultBrushPreset::AcrylicRound | DefaultBrushPreset::Scrub
         | DefaultBrushPreset::Spotter | DefaultBrushPreset::AllaPrima | DefaultBrushPreset::HogFlat
-        | DefaultBrushPreset::Mongoose | DefaultBrushPreset::PaintingKnife => crate::stamp_presets::stamp_brush(preset),
-        DefaultBrushPreset::Eraser => BrushSnapshot {
+        | DefaultBrushPreset::Mongoose | DefaultBrushPreset::PaintingKnife | DefaultBrushPreset::InkSplash
+        | DefaultBrushPreset::TeaGouacheWash | DefaultBrushPreset::CoffeeGouacheWash
+        | DefaultBrushPreset::SoftLayeredGouache | DefaultBrushPreset::DoubleLoadedAcrylicFlat
+        | DefaultBrushPreset::ScatteredGouache | DefaultBrushPreset::AcrylicFan | DefaultBrushPreset::BristleDab
+        | DefaultBrushPreset::OilGlaze | DefaultBrushPreset::HeavySplash
+        | DefaultBrushPreset::FlicksFlecks | DefaultBrushPreset::SeaSponge | DefaultBrushPreset::ToothbrushSpray
+        | DefaultBrushPreset::MistyGrain => crate::stamp_presets::stamp_brush(preset),
+        DefaultBrushPreset::Eraser => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
             diameter: 180.0,
             opacity: 1.0,
@@ -214,8 +241,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             spacing: 0.08,
             seed: 0x4552_4153,
             ..BrushSnapshot::default()
-        },
-        DefaultBrushPreset::HardEraser => BrushSnapshot {
+        }),
+        DefaultBrushPreset::HardEraser => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
             diameter: 140.0,
             opacity: 1.0,
@@ -223,10 +250,15 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             flow: 1.0,
             spacing: 0.06,
             seed: 0x4845_5241,
+            contact: Some(BrushContact::default()),
+            rendering: BrushRendering {
+                accumulation: BrushAccumulation::Uniform,
+                ..BrushRendering::default()
+            },
             mappings: Arc::from([]),
             ..BrushSnapshot::default()
-        },
-        DefaultBrushPreset::SoftEraser => BrushSnapshot {
+        }),
+        DefaultBrushPreset::SoftEraser => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
             diameter: 200.0,
             opacity: 1.0,
@@ -236,8 +268,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             seed: 0x5345_5241,
             mappings: Arc::from([BrushMapping::pressure_size(), pressure_flow(0.08, 0.65)]),
             ..BrushSnapshot::default()
-        },
-        DefaultBrushPreset::Paintbrush => BrushSnapshot {
+        }),
+        DefaultBrushPreset::Paintbrush => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.12, 0.025, 0.012, 1.0],
             diameter: 92.0,
             opacity: 0.95,
@@ -267,8 +299,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 pressure_flow(0.18, 0.82),
             ]),
             ..BrushSnapshot::default()
-        },
-        DefaultBrushPreset::Airbrush => BrushSnapshot {
+        }),
+        DefaultBrushPreset::Airbrush => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.04, 0.12, 0.42, 1.0],
             diameter: 320.0,
             hardness: 0.05,
@@ -281,8 +313,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             },
             mappings: Arc::from([BrushMapping::pressure_size(), pressure_flow(0.08, 0.72)]),
             ..BrushSnapshot::default()
-        },
-        DefaultBrushPreset::Marker => BrushSnapshot {
+        }),
+        DefaultBrushPreset::Marker => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.72, 0.06, 0.16, 0.82],
             diameter: 180.0,
             hardness: 1.0,
@@ -295,8 +327,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ..Default::default()
             },
             ..BrushSnapshot::default()
-        },
-        DefaultBrushPreset::Spray => BrushSnapshot {
+        }),
+        DefaultBrushPreset::Spray => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.08, 0.38, 0.12, 1.0],
             diameter: 34.0,
             hardness: 0.65,
@@ -317,8 +349,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             },
             mappings: Arc::from([BrushMapping::pressure_size(), pressure_flow(0.1, 0.7)]),
             ..BrushSnapshot::default()
-        },
-        DefaultBrushPreset::DualTexture => BrushSnapshot {
+        }),
+        DefaultBrushPreset::DualTexture => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.08, 0.025, 0.42, 1.0],
             diameter: 80.0,
             flow: 0.7,
@@ -338,14 +370,14 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             },
             mappings: Arc::from([BrushMapping::pressure_size()]),
             ..BrushSnapshot::default()
-        },
-        DefaultBrushPreset::Smudge => BrushSnapshot {
+        }),
+        DefaultBrushPreset::Smudge => in_own_frame(|| BrushSnapshot {
             hardness: 0.42,
             flow: 0.72,
             mappings: Arc::from([BrushMapping::pressure_size()]),
             ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.05, rate: 40.0, pull: 0.95, paper: Some(1.0), tip: Tip::FINGER, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })
-        },
-        DefaultBrushPreset::WetRound => BrushSnapshot {
+        }),
+        DefaultBrushPreset::WetRound => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.015, 0.18, 0.52, 1.0],
             diameter: 240.0,
             hardness: 0.54,
@@ -371,54 +403,54 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             },
             mappings: Arc::from([BrushMapping::pressure_size(), pressure_flow(0.18, 0.72)]),
             ..BrushSnapshot::default()
-        },
-        DefaultBrushPreset::LiquifyPush => liquify(420.0, 0.34, 0.08, BrushDeform {
-            strength: 0.82, momentum: 0.28, ..Default::default()
         }),
-        DefaultBrushPreset::LiquifyTwirl | DefaultBrushPreset::LiquifyTwirlClockwise => liquify(620.0, 0.22, 0.22, BrushDeform {
+        DefaultBrushPreset::LiquifyPush => in_own_frame(|| liquify(420.0, 0.34, 0.08, BrushDeform {
+            strength: 0.82, momentum: 0.28, ..Default::default()
+        })),
+        DefaultBrushPreset::LiquifyTwirl | DefaultBrushPreset::LiquifyTwirlClockwise => in_own_frame(|| liquify(620.0, 0.22, 0.22, BrushDeform {
             mode: if preset == DefaultBrushPreset::LiquifyTwirl { LiquifyMode::TwirlCounterclockwise } else { LiquifyMode::TwirlClockwise },
             strength: 0.72, ..Default::default()
-        }),
-        DefaultBrushPreset::LiquifyPinch | DefaultBrushPreset::LiquifyExpand => liquify(520.0, 0.3, 0.16, BrushDeform {
+        })),
+        DefaultBrushPreset::LiquifyPinch | DefaultBrushPreset::LiquifyExpand => in_own_frame(|| liquify(520.0, 0.3, 0.16, BrushDeform {
             mode: if preset == DefaultBrushPreset::LiquifyPinch { LiquifyMode::Pinch } else { LiquifyMode::Expand },
             ..Default::default()
-        }),
-        DefaultBrushPreset::LiquifyCrystals => liquify(360.0, 0.4, 0.1, BrushDeform {
+        })),
+        DefaultBrushPreset::LiquifyCrystals => in_own_frame(|| liquify(360.0, 0.4, 0.1, BrushDeform {
             mode: LiquifyMode::Crystals, strength: 0.7, distortion: 0.6, ..Default::default()
-        }),
-        DefaultBrushPreset::SoftBlender => blender(BlenderKind::Soft, BlenderSpec { reach: 0.14, rate: 12.0, pull: 0.6, paper: Some(0.0), mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::Blur => blender(BlenderKind::Blur, BlenderSpec { reach: 0.24, rate: 14.0, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::Sharpen => blender(BlenderKind::Sharpen, BlenderSpec { reach: 0.06, rate: 3.0, character: 0.8, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::BristleBlender => blender(BlenderKind::Bristle,
-            BlenderSpec { reach: 0.03, rate: 30.0, pull: 0.85, character: 1.0, scale: 0.5, paper: Some(1.0), tip: Tip::BRUSH, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::GrainyBlender => BrushSnapshot {
+        })),
+        DefaultBrushPreset::SoftBlender => in_own_frame(|| blender(BlenderKind::Soft, BlenderSpec { reach: 0.14, rate: 12.0, pull: 0.6, paper: Some(0.0), mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })),
+        DefaultBrushPreset::Blur => in_own_frame(|| blender(BlenderKind::Blur, BlenderSpec { reach: 0.24, rate: 14.0, ..BlenderSpec::BASE })),
+        DefaultBrushPreset::Sharpen => in_own_frame(|| blender(BlenderKind::Sharpen, BlenderSpec { reach: 0.06, rate: 3.0, character: 0.8, ..BlenderSpec::BASE })),
+        DefaultBrushPreset::BristleBlender => in_own_frame(|| blender(BlenderKind::Bristle,
+            BlenderSpec { reach: 0.03, rate: 30.0, pull: 0.85, character: 1.0, scale: 0.5, paper: Some(1.0), tip: Tip::BRUSH, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })),
+        DefaultBrushPreset::GrainyBlender => in_own_frame(|| BrushSnapshot {
             grain: Some(fixed_paper_grain("coarse_sanded", 1.0)),
             ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.12, rate: 10.0, pull: 0.6, tip: Tip::GRAINY, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })
-        },
-        DefaultBrushPreset::TextureBlender => blender(BlenderKind::TextureKeeping,
-            BlenderSpec { reach: 0.18, rate: 4.0, pull: 0.4, character: 0.9, scale: 0.05, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::HueBlender => blender(BlenderKind::Hue, BlenderSpec { reach: 0.2, rate: 4.0, pull: 0.2, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::BlendingKnife => BrushSnapshot { aspect: 0.25, flow: 0.95,
+        }),
+        DefaultBrushPreset::TextureBlender => in_own_frame(|| blender(BlenderKind::TextureKeeping,
+            BlenderSpec { reach: 0.18, rate: 4.0, pull: 0.4, character: 0.9, scale: 0.05, ..BlenderSpec::BASE })),
+        DefaultBrushPreset::HueBlender => in_own_frame(|| blender(BlenderKind::Hue, BlenderSpec { reach: 0.2, rate: 4.0, pull: 0.2, ..BlenderSpec::BASE })),
+        DefaultBrushPreset::BlendingKnife => in_own_frame(|| BrushSnapshot { aspect: 0.25, flow: 0.95,
             shape: BrushShape { follow_direction: 1.0, ..BrushShape::default() },
             ..blender(BlenderKind::Knife, BlenderSpec { rate: 20.0, pull: 0.9, character: 0.5, scale: 0.15, hardness: 0.95,
-                paper: Some(1.0), tip: Tip::BLADE, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }) },
-        DefaultBrushPreset::BlendingStump => BrushSnapshot { diameter: 64.0,
-            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.18, rate: 30.0, pull: 0.75, hardness: 0.7, paper: Some(1.0), tip: Tip::STUMP, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }) },
-        DefaultBrushPreset::Tissue => BrushSnapshot { diameter: 160.0,
-            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.35, rate: 12.0, pull: 0.4, hardness: 0.1, paper: Some(1.0), tip: Tip::TISSUE, lift: 0.12, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }) },
-        DefaultBrushPreset::ScatterBlender => blender(BlenderKind::Scatter, BlenderSpec { reach: 0.2, rate: 3.0, pull: 0.2, character: 1.0, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::PainterlyBlender => blender(BlenderKind::Painterly, BlenderSpec { reach: 0.25, rate: 8.0, pull: 0.6, character: 2.0, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::CrystalBlender => blender(BlenderKind::Crystal, BlenderSpec { reach: 0.06, rate: 4.0, scale: 0.18, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::Marbling => blender(BlenderKind::Marbling, BlenderSpec { rate: 30.0, pull: 0.4, character: 1.0, scale: 0.45, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::CombBlender => blender(BlenderKind::Comb, BlenderSpec { reach: 0.35, rate: 14.0, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::DitherBlender => blender(BlenderKind::Dither, BlenderSpec { reach: 0.08, rate: 6.0, hardness: 0.9, ..BlenderSpec::BASE }),
+                paper: Some(1.0), tip: Tip::BLADE, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }) }),
+        DefaultBrushPreset::BlendingStump => in_own_frame(|| BrushSnapshot { diameter: 64.0,
+            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.18, rate: 30.0, pull: 0.75, hardness: 0.7, paper: Some(1.0), tip: Tip::STUMP, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }) }),
+        DefaultBrushPreset::Tissue => in_own_frame(|| BrushSnapshot { diameter: 160.0,
+            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.35, rate: 12.0, pull: 0.4, hardness: 0.1, paper: Some(1.0), tip: Tip::TISSUE, lift: 0.12, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }) }),
+        DefaultBrushPreset::ScatterBlender => in_own_frame(|| blender(BlenderKind::Scatter, BlenderSpec { reach: 0.2, rate: 3.0, pull: 0.2, character: 1.0, ..BlenderSpec::BASE })),
+        DefaultBrushPreset::PainterlyBlender => in_own_frame(|| blender(BlenderKind::Painterly, BlenderSpec { reach: 0.25, rate: 8.0, pull: 0.6, character: 2.0, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })),
+        DefaultBrushPreset::CrystalBlender => in_own_frame(|| blender(BlenderKind::Crystal, BlenderSpec { reach: 0.06, rate: 4.0, scale: 0.18, ..BlenderSpec::BASE })),
+        DefaultBrushPreset::Marbling => in_own_frame(|| blender(BlenderKind::Marbling, BlenderSpec { rate: 30.0, pull: 0.4, character: 1.0, scale: 0.45, ..BlenderSpec::BASE })),
+        DefaultBrushPreset::CombBlender => in_own_frame(|| blender(BlenderKind::Comb, BlenderSpec { reach: 0.35, rate: 14.0, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })),
+        DefaultBrushPreset::DitherBlender => in_own_frame(|| blender(BlenderKind::Dither, BlenderSpec { reach: 0.08, rate: 6.0, hardness: 0.9, ..BlenderSpec::BASE })),
         DefaultBrushPreset::WetBlender => wet_blender(0.85, 0.15, 0.0),
-        DefaultBrushPreset::ColorMixer => {
+        DefaultBrushPreset::ColorMixer => in_own_frame(|| {
             let mut brush = wet_blender(0.3, 1.0, 0.0);
             brush.wet_mix.stretch = 0.6;
             brush
-        }
-        DefaultBrushPreset::MixingBrush => {
+        }),
+        DefaultBrushPreset::MixingBrush => in_own_frame(|| {
             let mut brush = wet_blender(0.4, 0.0, 0.0);
             brush.color_rgba_linear = [0.9, 0.86, 0.78, 1.0];
             brush.hardness = 0.6;
@@ -427,17 +459,17 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.wet_mix.refill = 0.5;
             brush.mappings = Arc::from([pressure_flow(0.35, 0.65)]);
             brush
-        }
-        DefaultBrushPreset::LiquifyEdge => liquify(520., 0.3, 0.16, BrushDeform {
+        }),
+        DefaultBrushPreset::LiquifyEdge => in_own_frame(|| liquify(520., 0.3, 0.16, BrushDeform {
             mode: LiquifyMode::Edge, ..Default::default()
-        }),
-        DefaultBrushPreset::LiquifyReconstruct => liquify(420., 0.34, 0.12, BrushDeform {
+        })),
+        DefaultBrushPreset::LiquifyReconstruct => in_own_frame(|| liquify(420., 0.34, 0.12, BrushDeform {
             mode: LiquifyMode::Reconstruct, ..Default::default()
-        }),
+        })),
         DefaultBrushPreset::CloneStamp => retouching(BrushExecution::Clone, 160.0, 0.5),
         DefaultBrushPreset::HealingBrush => retouching(BrushExecution::Heal, 120.0, 0.5),
         DefaultBrushPreset::SpotHealingBrush => retouching(BrushExecution::SpotHeal, 60.0, 0.6),
-        DefaultBrushPreset::MultiplyGlaze => BrushSnapshot {
+        DefaultBrushPreset::MultiplyGlaze => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.12, 0.28, 0.72, 1.0],
             diameter: 80.0,
             hardness: 0.62,
@@ -449,8 +481,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             },
             mappings: Arc::from([BrushMapping::pressure_size(), pressure_flow(0.1, 0.72)]),
             ..BrushSnapshot::default()
-        },
-        DefaultBrushPreset::TexturedFlat => BrushSnapshot {
+        }),
+        DefaultBrushPreset::TexturedFlat => in_own_frame(|| BrushSnapshot {
             contact: Some(crate::contact_presets::dry_material(preset)),
             ..painter_brush(PainterBrushSpec {
                 diameter: 80.0,
@@ -464,8 +496,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 rendering: BrushRendering { accumulation: BrushAccumulation::Uniform, ..Default::default() },
                 wet_mix: BrushWetMix::default(),
             })
-        },
-        DefaultBrushPreset::DryScumble => BrushSnapshot {
+        }),
+        DefaultBrushPreset::DryScumble => in_own_frame(|| BrushSnapshot {
             contact: Some(crate::contact_presets::dry_material(preset)),
             diameter: 86.0,
             aspect: 0.72,
@@ -491,8 +523,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             },
             mappings: Arc::from([BrushMapping::pressure_size()]),
             ..Default::default()
-        },
-        DefaultBrushPreset::TransparentGlaze => BrushSnapshot {
+        }),
+        DefaultBrushPreset::TransparentGlaze => in_own_frame(|| BrushSnapshot {
             contact: Some(crate::contact_presets::dry_material(preset)),
             ..painter_brush(PainterBrushSpec {
                 diameter: 100.0,
@@ -506,8 +538,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 rendering: BrushRendering { accumulation: BrushAccumulation::Uniform, ..Default::default() },
                 wet_mix: BrushWetMix::default(),
             })
-        },
-        DefaultBrushPreset::OpaqueGouache => BrushSnapshot {
+        }),
+        DefaultBrushPreset::OpaqueGouache => in_own_frame(|| BrushSnapshot {
             tip: BrushTip::Mask(AssetId::from(ROUGH_BLOB_TIP_ASSET)),
             mappings: Arc::from([
                 BrushMapping { output_scale: 0.6, output_bias: 0.4, ..BrushMapping::pressure_size() },
@@ -526,8 +558,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 rendering: BrushRendering::default(),
                 wet_mix: BrushWetMix { dilution: 0.06, pull: 0.3, mix_space: ColorMixSpace::Paint, ..BrushWetMix::default() },
             })
-        },
-        DefaultBrushPreset::WatercolorWash => watercolor_brush(WatercolorBrushSpec {
+        }),
+        DefaultBrushPreset::WatercolorWash => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
             diameter: 64.0,
             follow_direction: 1.0,
@@ -541,8 +573,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ridge: 1.0,
             hair_drag: 1.0,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-        }),
-        DefaultBrushPreset::WetWatercolor => watercolor_brush(WatercolorBrushSpec {
+        })),
+        DefaultBrushPreset::WetWatercolor => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
             diameter: 80.0,
             follow_direction: 1.0,
@@ -556,8 +588,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ridge: 0.6,
             hair_drag: 1.0,
             conductance: WATERCOLOR_TRANSPORT_LONG_NARROW_ASSET,
-        }),
-        DefaultBrushPreset::WatercolorDetail => watercolor_brush(WatercolorBrushSpec {
+        })),
+        DefaultBrushPreset::WatercolorDetail => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
             diameter: 20.0,
             follow_direction: 1.0,
@@ -571,8 +603,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ridge: 0.5,
             hair_drag: 0.5,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-        }),
-        DefaultBrushPreset::FlatWash => watercolor_brush(WatercolorBrushSpec {
+        })),
+        DefaultBrushPreset::FlatWash => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Flat,
             diameter: 96.0,
             follow_direction: 0.0,
@@ -586,8 +618,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ridge: 0.8,
             hair_drag: 1.0,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-        }),
-        DefaultBrushPreset::Mop => watercolor_brush(WatercolorBrushSpec {
+        })),
+        DefaultBrushPreset::Mop => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Mop,
             diameter: 160.0,
             follow_direction: 1.0,
@@ -601,8 +633,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ridge: 0.3,
             hair_drag: 0.5,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-        }),
-        DefaultBrushPreset::Filbert => watercolor_brush(WatercolorBrushSpec {
+        })),
+        DefaultBrushPreset::Filbert => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Filbert,
             diameter: 110.0,
             follow_direction: 0.0,
@@ -616,8 +648,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ridge: 0.4,
             hair_drag: 1.0,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-        }),
-        DefaultBrushPreset::Rigger => watercolor_brush(WatercolorBrushSpec {
+        })),
+        DefaultBrushPreset::Rigger => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Rigger,
             diameter: 24.0,
             follow_direction: 1.0,
@@ -631,8 +663,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ridge: 0.5,
             hair_drag: 0.5,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-        }),
-        DefaultBrushPreset::WatercolorGlaze => watercolor_brush(WatercolorBrushSpec {
+        })),
+        DefaultBrushPreset::WatercolorGlaze => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
             diameter: 96.0,
             follow_direction: 1.0,
@@ -646,23 +678,36 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ridge: 0.3,
             hair_drag: 0.3,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
+        })),
+        DefaultBrushPreset::Charger => in_own_frame(|| {
+            let brush = watercolor_brush(WatercolorBrushSpec {
+                tip: WatercolorTip::Round,
+                diameter: 56.0,
+                follow_direction: 1.0,
+                hardness: 1.0,
+                water_load: 1.0,
+                strength: watercolor_strength(0.53),
+                capacity: 4.0,
+                pull: 0.0,
+                pull_scale: 0.68,
+                character: 1.12,
+                ridge: 0.8,
+                hair_drag: 0.5,
+                conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
+            });
+            BrushSnapshot {
+                transport: brush.transport.map(|transport| BrushTransport { wet_flow: 0.78, dry_flow: 0.1, distance: 21.0, ..transport }),
+                contact: brush.contact.map(|contact| BrushContact {
+                    edge_roughness: 0.68,
+                    edge_scale: 11.0,
+                    fibers: 18.0,
+                    pressure_gain: 0.4,
+                    ..contact
+                }),
+                ..brush
+            }
         }),
-        DefaultBrushPreset::Charger => watercolor_brush(WatercolorBrushSpec {
-            tip: WatercolorTip::Round,
-            diameter: 56.0,
-            follow_direction: 1.0,
-            hardness: 1.0,
-            water_load: 1.0,
-            strength: 0.62,
-            capacity: 3.0,
-            pull: 0.0,
-            pull_scale: 5.0 / 6.0,
-            character: 0.5,
-            ridge: 0.3,
-            hair_drag: 0.5,
-            conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-        }),
-        DefaultBrushPreset::ClearWater => watercolor_brush(WatercolorBrushSpec {
+        DefaultBrushPreset::ClearWater => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
             diameter: 64.0,
             follow_direction: 1.0,
@@ -676,8 +721,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ridge: 1.0,
             hair_drag: 1.0,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-        }),
-        DefaultBrushPreset::LiftingBrush => watercolor_brush(WatercolorBrushSpec {
+        })),
+        DefaultBrushPreset::LiftingBrush => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
             diameter: 64.0,
             follow_direction: 1.0,
@@ -691,8 +736,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ridge: 0.0,
             hair_drag: 1.0,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-        }),
-        DefaultBrushPreset::DryBrush => watercolor_brush(WatercolorBrushSpec {
+        })),
+        DefaultBrushPreset::DryBrush => in_own_frame(|| watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
             diameter: 80.0,
             follow_direction: 1.0,
@@ -706,8 +751,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ridge: 1.0,
             hair_drag: 1.0,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-        }),
-        DefaultBrushPreset::InkWash => BrushSnapshot {
+        })),
+        DefaultBrushPreset::InkWash => in_own_frame(|| BrushSnapshot {
             color_rgba_linear: [0.022, 0.022, 0.028, 1.0],
             ..watercolor_brush(WatercolorBrushSpec {
                 tip: WatercolorTip::Round,
@@ -724,8 +769,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 hair_drag: 0.0,
                 conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
             })
-        },
-        DefaultBrushPreset::LoadedOil => painter_brush(PainterBrushSpec {
+        }),
+        DefaultBrushPreset::LoadedOil => in_own_frame(|| painter_brush(PainterBrushSpec {
             diameter: 480.0,
             aspect: 0.56,
             flow: 0.74,
@@ -736,8 +781,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             grain: Some(paper_grain(0.72)),
             rendering: BrushRendering::default(),
             wet_mix: wet_mix(0.72, 0.38, 0.060, 0.22, 0.28, 0.12),
-        }),
-        DefaultBrushPreset::PaletteKnife => painter_brush(PainterBrushSpec {
+        })),
+        DefaultBrushPreset::PaletteKnife => in_own_frame(|| painter_brush(PainterBrushSpec {
             diameter: 560.0,
             aspect: 0.24,
             flow: 0.78,
@@ -748,8 +793,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             grain: Some(paper_grain(0.86)),
             rendering: BrushRendering::default(),
             wet_mix: wet_mix(0.82, 0.88, 0.025, 0.16, 0.18, 0.08),
-        }),
-        DefaultBrushPreset::NaturalBlender => BrushSnapshot {
+        })),
+        DefaultBrushPreset::NaturalBlender => in_own_frame(|| BrushSnapshot {
             blender: BrushBlender { kind: BlenderKind::Soft, reach: 0.12, rate: 16.0, character: 0.35, scale: 0.6,
                 cell_size: 1.0, pressure_gain: Tip::BRUSH.pressure_gain, engagement: Tip::BRUSH.engagement, recess: Tip::BRUSH.recess, lift: 0.0 },
             ..painter_brush(PainterBrushSpec {
@@ -764,7 +809,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 rendering: BrushRendering::default(),
                 wet_mix: BrushWetMix { pull: 0.5, mix_space: ColorMixSpace::Paint, ..BrushWetMix::default() },
             })
-        },
+        }),
     };
     if matches!(
         preset,
@@ -782,6 +827,15 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         brush.fixed_auto_taper = true;
     }
     brush
+}
+
+pub(crate) fn in_own_frame(build: impl FnOnce() -> BrushSnapshot) -> BrushSnapshot {
+    build()
+}
+
+pub fn stamp_baseline(preset: DefaultBrushPreset) -> Option<BrushSnapshot> {
+    (preset == DefaultBrushPreset::HardEraser)
+        .then(|| BrushSnapshot { contact: None, rendering: BrushRendering::default(), ..default_brush(preset) })
 }
 
 #[derive(Clone, Copy)]
@@ -1188,9 +1242,9 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 112);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 128);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 112);
+        assert_eq!(unique.len(), 128);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
         let expected: [Row; 13] = [
@@ -1205,7 +1259,7 @@ mod tests {
             (DefaultBrushPreset::ClearWater, 69, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.7, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0),
             (DefaultBrushPreset::LiftingBrush, 75, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.12, 0.0, 1.0, 1.5, 1.0, 0.0, 1.0),
             (DefaultBrushPreset::Filbert, 72, WatercolorTip::Filbert, 110.0, 0.0, 2.5, 0.75, 0.48, 1.0, 1.0, 0.8, 0.4, 1.0),
-            (DefaultBrushPreset::Charger, 74, WatercolorTip::Round, 56.0, 1.0, 4.0, 1.0, 0.62, 3.0, 0.5, 0.5, 0.3, 0.5),
+            (DefaultBrushPreset::Charger, 74, WatercolorTip::Round, 56.0, 1.0, 4.0, 1.0, watercolor_strength(0.53), 4.0, 0.408, 1.12, 0.8, 0.5),
             (DefaultBrushPreset::InkWash, 88, WatercolorTip::Round, 96.0, 1.0, 4.0, 0.75, 0.36, 3.0, 0.21, 0.0, 1.0, 0.0),
         ];
 
@@ -1241,9 +1295,16 @@ mod tests {
             assert!((resolved_pull - pull).abs() < 1e-5, "{preset:?}: {resolved_pull} vs {pull}");
 
             let contact = brush.contact.expect("watercolor contact");
-            assert_eq!(contact.fibers, 14.0, "{preset:?}");
-            assert_eq!(contact.edge_roughness, 0.2, "{preset:?}");
-            assert_eq!(contact.edge_scale, 24.0, "{preset:?}");
+            let (fibers, roughness, scale, gain, flows, distance) = if preset == DefaultBrushPreset::Charger {
+                (18.0, 0.68, 11.0, 0.4, (0.78, 0.1), 21.0)
+            } else {
+                (14.0, 0.2, 24.0, BrushContact::default().pressure_gain, (0.52, 0.16), 13.0)
+            };
+            assert_eq!(contact.fibers, fibers, "{preset:?}");
+            assert_eq!(contact.edge_roughness, roughness, "{preset:?}");
+            assert_eq!(contact.edge_scale, scale, "{preset:?}");
+            assert_eq!(contact.pressure_gain, gain, "{preset:?}");
+            assert_eq!((transport.wet_flow, transport.dry_flow, transport.distance), (flows.0, flows.1, distance), "{preset:?}");
             assert!((contact.fiber_strength / WATERCOLOR_FIBER_PER_CHARACTER - char_k).abs() < 1e-5, "{preset:?}");
             assert!((contact.ridge - ridge).abs() < 1e-5, "{preset:?}");
             assert!((contact.hair_drag - hair_drag).abs() < 1e-5, "{preset:?}");
@@ -1329,6 +1390,14 @@ mod tests {
             P::HogFlat,
             P::Mongoose,
             P::PaintingKnife,
+            P::TeaGouacheWash,
+            P::CoffeeGouacheWash,
+            P::SoftLayeredGouache,
+            P::DoubleLoadedAcrylicFlat,
+            P::ScatteredGouache,
+            P::AcrylicFan,
+            P::BristleDab,
+            P::OilGlaze,
             P::SoftBlender,
             P::GrainyBlender,
             P::BlendingKnife,

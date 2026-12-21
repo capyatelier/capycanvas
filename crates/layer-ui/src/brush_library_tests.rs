@@ -2970,7 +2970,7 @@ fn a_blotty_pen_remembered_in_the_ink_set_restores_in_the_pen_set_or_where_the_p
     let restored = EditingState::restore(&saved.to_string(), &english);
     restored.tools.validate().unwrap();
     assert_eq!(restored.tools.group(ToolGroup::Ink), blotty);
-    assert_eq!(ResolvedLibrary::of(&restored.tools).brushes_of(SetKey::Builtin(ToolGroup::Ink)), &ink);
+    assert_eq!(ResolvedLibrary::of(&restored.tools).brushes_of(SetKey::Builtin(ToolGroup::Ink)), [ink.as_slice(), &[DefaultBrushPreset::InkSplash as u32]].concat());
     let mut reopened = session(Platform::Gtk);
     reopened.restore_editing(restored).unwrap();
     assert_eq!(reopened.state.brush.preset, blotty);

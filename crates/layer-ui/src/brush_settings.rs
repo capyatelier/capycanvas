@@ -864,7 +864,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 29] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 117] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -894,7 +894,107 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 29] = [
     (layer_core::tip_masks::DRY_BRISTLES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_DRY_BRISTLES),
     (layer_core::tip_masks::LOADED_BRISTLES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_LOADED_BRISTLES),
     (layer_core::tip_masks::SMEAR_COMB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SMEAR_COMB),
+    (layer_core::tip_masks::SPLIT_LEAD_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_SKETCHER),
+    (layer_core::tip_masks::INK_SPLASH_NATURAL_01_TIP_ASSET, MessageId::BRUSH_PRESET_INK_SPLASH),
+    (layer_core::tip_masks::INK_SPLASH_NATURAL_02_TIP_ASSET, MessageId::BRUSH_PRESET_INK_SPLASH),
+    (layer_core::tip_masks::INK_SPLASH_NATURAL_03_TIP_ASSET, MessageId::BRUSH_PRESET_INK_SPLASH),
+    (layer_core::tip_masks::INK_SPLASH_NATURAL_04_TIP_ASSET, MessageId::BRUSH_PRESET_INK_SPLASH),
+    (layer_core::tip_masks::INK_SPLASH_NATURAL_05_TIP_ASSET, MessageId::BRUSH_PRESET_INK_SPLASH),
+    (layer_core::tip_masks::INK_SPLASH_NATURAL_06_TIP_ASSET, MessageId::BRUSH_PRESET_INK_SPLASH),
+    (layer_core::tip_masks::CHISEL_FELT_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_CHISEL),
+    (layer_core::tip_masks::BULLET_FELT_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_BULLET_TIP),
+    (layer_core::tip_masks::PAINT_FELT_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_PAINT_MARKER),
+    (layer_core::tip_masks::SOOT_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_SMOKY),
+    (layer_core::tip_masks::WAX_STICK_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_OIL_STICK),
+    (layer_core::tip_masks::GOUACHE_FLAT_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_GOUACHE_FLAT),
+    (layer_core::tip_masks::SMALL_DAB_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_SPOTTER),
+    (layer_core::tip_masks::GOUACHE_FILBERT_FULL_01_TIP_ASSET, MessageId::BRUSH_PRESET_TEA_GOUACHE_WASH),
+    (layer_core::tip_masks::GOUACHE_FILBERT_FULL_02_TIP_ASSET, MessageId::BRUSH_PRESET_TEA_GOUACHE_WASH),
+    (layer_core::tip_masks::GOUACHE_FILBERT_FULL_03_TIP_ASSET, MessageId::BRUSH_PRESET_TEA_GOUACHE_WASH),
+    (layer_core::tip_masks::GOUACHE_FILBERT_FULL_04_TIP_ASSET, MessageId::BRUSH_PRESET_TEA_GOUACHE_WASH),
+    (layer_core::tip_masks::GOUACHE_SOFT_ORGANIC_01_TIP_ASSET, MessageId::BRUSH_PRESET_SOFT_LAYERED_GOUACHE),
+    (layer_core::tip_masks::GOUACHE_SOFT_ORGANIC_02_TIP_ASSET, MessageId::BRUSH_PRESET_SOFT_LAYERED_GOUACHE),
+    (layer_core::tip_masks::GOUACHE_SOFT_ORGANIC_03_TIP_ASSET, MessageId::BRUSH_PRESET_SOFT_LAYERED_GOUACHE),
+    (layer_core::tip_masks::GOUACHE_SOFT_ORGANIC_04_TIP_ASSET, MessageId::BRUSH_PRESET_SOFT_LAYERED_GOUACHE),
+    (layer_core::tip_masks::ACRYLIC_R2_PRESSED_FLAT_01_TIP_ASSET, MessageId::BRUSH_PRESET_DOUBLE_LOADED_ACRYLIC_FLAT),
+    (layer_core::tip_masks::ACRYLIC_R2_PRESSED_FLAT_02_TIP_ASSET, MessageId::BRUSH_PRESET_DOUBLE_LOADED_ACRYLIC_FLAT),
+    (layer_core::tip_masks::ACRYLIC_R2_PRESSED_FLAT_03_TIP_ASSET, MessageId::BRUSH_PRESET_DOUBLE_LOADED_ACRYLIC_FLAT),
+    (layer_core::tip_masks::ACRYLIC_R2_PRESSED_FLAT_04_TIP_ASSET, MessageId::BRUSH_PRESET_DOUBLE_LOADED_ACRYLIC_FLAT),
+    (layer_core::tip_masks::ACRYLIC_R2_TWO_COLOR_SOFT_THREADS_01_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_TWO_COLOR_STREAKS),
+    (layer_core::tip_masks::GOUACHE_R3_UNEQUAL_TUFT_1_01_TIP_ASSET, MessageId::BRUSH_PRESET_SCATTERED_GOUACHE),
+    (layer_core::tip_masks::GOUACHE_R3_UNEQUAL_TUFT_2_01_TIP_ASSET, MessageId::BRUSH_PRESET_SCATTERED_GOUACHE),
+    (layer_core::tip_masks::GOUACHE_R3_UNEQUAL_TUFT_3_01_TIP_ASSET, MessageId::BRUSH_PRESET_SCATTERED_GOUACHE),
+    (layer_core::tip_masks::GOUACHE_R3_UNEQUAL_TUFT_4_01_TIP_ASSET, MessageId::BRUSH_PRESET_SCATTERED_GOUACHE),
+    (layer_core::tip_masks::ACRYLIC_FAN_NATURAL_01_TIP_ASSET, MessageId::BRUSH_PRESET_ACRYLIC_FAN),
+    (layer_core::tip_masks::ACRYLIC_FAN_NATURAL_02_TIP_ASSET, MessageId::BRUSH_PRESET_ACRYLIC_FAN),
+    (layer_core::tip_masks::FAN_PHYSICAL_R2_01_TIP_ASSET, MessageId::BRUSH_PRESET_ACRYLIC_FAN),
+    (layer_core::tip_masks::FAN_PHYSICAL_R2_02_TIP_ASSET, MessageId::BRUSH_PRESET_ACRYLIC_FAN),
+    (layer_core::tip_masks::SOFT_FLAT_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_MONGOOSE),
+    (layer_core::tip_masks::LOADED_BRISTLES_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_ALLA_PRIMA),
+    (layer_core::tip_masks::OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_01_TIP_ASSET, MessageId::BRUSH_PRESET_BRISTLE_DAB),
+    (layer_core::tip_masks::OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_02_TIP_ASSET, MessageId::BRUSH_PRESET_BRISTLE_DAB),
+    (layer_core::tip_masks::OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_03_TIP_ASSET, MessageId::BRUSH_PRESET_BRISTLE_DAB),
+    (layer_core::tip_masks::OIL_R3_ROSETTE_RADIAL_IMPRESSIONS_04_TIP_ASSET, MessageId::BRUSH_PRESET_BRISTLE_DAB),
+    (layer_core::tip_masks::OIL_GLAZE_NATURAL_01_TIP_ASSET, MessageId::BRUSH_PRESET_OIL_GLAZE),
+    (layer_core::tip_masks::OIL_GLAZE_NATURAL_02_TIP_ASSET, MessageId::BRUSH_PRESET_OIL_GLAZE),
+    (layer_core::tip_masks::SPRAY_CLOUD_01_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY_CAN),
+    (layer_core::tip_masks::SPRAY_CLOUD_02_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY_CAN),
+    (layer_core::tip_masks::SPRAY_CLOUD_03_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY_CAN),
+    (layer_core::tip_masks::SPRAY_CLOUD_04_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY_CAN),
+    (layer_core::tip_masks::SPRAY_CLOUD_05_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY_CAN),
+    (layer_core::tip_masks::SPRAY_CLOUD_06_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY_CAN),
+    (layer_core::tip_masks::SPRAY_CLOUD_07_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY_CAN),
+    (layer_core::tip_masks::SPRAY_CLOUD_08_TIP_ASSET, MessageId::BRUSH_PRESET_SPRAY_CAN),
+    (layer_core::tip_masks::HEAVY_SPLASH_NATURAL_01_TIP_ASSET, MessageId::BRUSH_PRESET_HEAVY_SPLASH),
+    (layer_core::tip_masks::HEAVY_SPLASH_NATURAL_02_TIP_ASSET, MessageId::BRUSH_PRESET_HEAVY_SPLASH),
+    (layer_core::tip_masks::HEAVY_SPLASH_NATURAL_03_TIP_ASSET, MessageId::BRUSH_PRESET_HEAVY_SPLASH),
+    (layer_core::tip_masks::HEAVY_SPLASH_NATURAL_04_TIP_ASSET, MessageId::BRUSH_PRESET_HEAVY_SPLASH),
+    (layer_core::tip_masks::HEAVY_SPLASH_NATURAL_05_TIP_ASSET, MessageId::BRUSH_PRESET_HEAVY_SPLASH),
+    (layer_core::tip_masks::HEAVY_SPLASH_NATURAL_06_TIP_ASSET, MessageId::BRUSH_PRESET_HEAVY_SPLASH),
+    (layer_core::tip_masks::HEAVY_SPLASH_NATURAL_07_TIP_ASSET, MessageId::BRUSH_PRESET_HEAVY_SPLASH),
+    (layer_core::tip_masks::FLICKS_FLECKS_NATURAL_01_TIP_ASSET, MessageId::BRUSH_PRESET_FLICKS_FLECKS),
+    (layer_core::tip_masks::FLICKS_FLECKS_NATURAL_02_TIP_ASSET, MessageId::BRUSH_PRESET_FLICKS_FLECKS),
+    (layer_core::tip_masks::FLICKS_FLECKS_NATURAL_03_TIP_ASSET, MessageId::BRUSH_PRESET_FLICKS_FLECKS),
+    (layer_core::tip_masks::FLICKS_FLECKS_NATURAL_04_TIP_ASSET, MessageId::BRUSH_PRESET_FLICKS_FLECKS),
+    (layer_core::tip_masks::FLICKS_FLECKS_NATURAL_05_TIP_ASSET, MessageId::BRUSH_PRESET_FLICKS_FLECKS),
+    (layer_core::tip_masks::FLICKS_FLECKS_NATURAL_06_TIP_ASSET, MessageId::BRUSH_PRESET_FLICKS_FLECKS),
+    (layer_core::tip_masks::FLICKS_FLECKS_NATURAL_07_TIP_ASSET, MessageId::BRUSH_PRESET_FLICKS_FLECKS),
+    (layer_core::tip_masks::FLICKS_FLECKS_NATURAL_08_TIP_ASSET, MessageId::BRUSH_PRESET_FLICKS_FLECKS),
+    (layer_core::tip_masks::SEA_SPONGE_NATURAL_01_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_NATURAL_02_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_NATURAL_03_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_NATURAL_04_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_NATURAL_05_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_NATURAL_06_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_NATURAL_07_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::SEA_SPONGE_NATURAL_08_TIP_ASSET, MessageId::BRUSH_PRESET_SEA_SPONGE),
+    (layer_core::tip_masks::TOOTHBRUSH_NATURAL_01_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_NATURAL_02_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_NATURAL_03_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_NATURAL_04_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_NATURAL_05_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_NATURAL_06_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_NATURAL_07_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::TOOTHBRUSH_NATURAL_08_TIP_ASSET, MessageId::BRUSH_PRESET_TOOTHBRUSH_SPRAY),
+    (layer_core::tip_masks::AIRBRUSH_MISTY_GRAIN_01_TIP_ASSET, MessageId::BRUSH_PRESET_MISTY_GRAIN),
+    (layer_core::tip_masks::AIRBRUSH_MISTY_GRAIN_02_TIP_ASSET, MessageId::BRUSH_PRESET_MISTY_GRAIN),
+    (layer_core::tip_masks::AIRBRUSH_MISTY_GRAIN_03_TIP_ASSET, MessageId::BRUSH_PRESET_MISTY_GRAIN),
+    (layer_core::tip_masks::AIRBRUSH_MISTY_GRAIN_04_TIP_ASSET, MessageId::BRUSH_PRESET_MISTY_GRAIN),
+    (layer_core::tip_masks::CLOTH_PAD_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_TEXTURED_SMEAR),
+    (layer_core::tip_masks::SMEAR_COMB_NATURAL_TIP_ASSET, MessageId::BRUSH_PRESET_STREAKY_SMEAR),
 ];
+
+fn builtin_tip_label(index: usize, localizer: &Localizer) -> Arc<str> {
+    let label = BUILTIN_TIP_CATALOG[index].1;
+    let siblings = |tips: &[(&str, MessageId)]| tips.iter().filter(|(_, other)| *other == label).count();
+    if siblings(&BUILTIN_TIP_CATALOG) < 2 {
+        return localizer.text(label);
+    }
+    let mut args = FluentArgs::new();
+    args.set("name", localizer.text(label).to_string());
+    args.set("number", siblings(&BUILTIN_TIP_CATALOG[..=index]));
+    Arc::from(localizer.format(MessageId::BRUSH_SETTINGS_TIP_NUMBERED, &args))
+}
 
 fn tip_order_label(order: layer_core::BrushTipOrder) -> MessageId {
     match order {
@@ -1858,16 +1958,9 @@ fn tip_well_view(
         };
         BrushTipTileView { id, label, selected, order_index, imported, action }
     };
-    let tiles = BUILTIN_TIP_CATALOG
-        .iter()
-        .map(|&(asset, label)| make_tile(Arc::from(asset), localizer.text(label), false))
-        .chain(input.tip_library.iter().map(|entry| {
-            make_tile(
-                Arc::from(layer_core::tip_masks::tip_asset_id(&entry.id)),
-                Arc::from(entry.name.as_str()),
-                true,
-            )
-        }))
+    let tiles = input.tip_library.iter()
+        .map(|entry| make_tile(Arc::from(layer_core::tip_masks::tip_asset_id(&entry.id)), Arc::from(entry.name.as_str()), true))
+        .chain(BUILTIN_TIP_CATALOG.iter().enumerate().map(|(index, &(asset, _))| make_tile(Arc::from(asset), builtin_tip_label(index, localizer), false)))
         .collect();
     let order = if shape == BrushTipShape::Images {
         let current_order = current_tip.order().unwrap_or_default();

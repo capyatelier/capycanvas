@@ -657,7 +657,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(bookmarks)
     }
 
-    pub fn tip_preview(&self, id: &str) -> Option<std::sync::Arc<[u8]>> {
+    pub fn tip_preview(&self, id: &str) -> Option<crate::paper_library::TilePixels> {
         self.papers.tip_preview(id)
     }
 

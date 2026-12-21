@@ -301,17 +301,13 @@ fn tip_well_blocks<'a>(host: &'a BrushSettingsHost, tip: &'a BrushTipWellView, t
         eye: None, reset: tip.shape_changed.then_some(&*tip.shape_default_tooltip), toggles: Vec::new(),
     }));
     if tip.shape != layer_ui::BrushTipShape::Round {
-        let mut entries: Vec<_> = tip.tiles.iter().map(|tile| {
+        let import = tip.import.iter().map(|import| (FormEntry { icon: Some("list-add-symbolic"), ..entry(&import.label) }, None));
+        let (entries, orders) = import.chain(tip.tiles.iter().map(|tile| {
             let image_key = crate::TileImage::BrushTip.key(&tile.id);
-            FormEntry {
+            (FormEntry {
                 selected: tile.selected, image: host.form.image(image_key), image_key: Some(image_key), mask: true, ..entry(&tile.label)
-            }
-        }).collect();
-        let mut orders: Vec<_> = tip.tiles.iter().map(|tile| tile.order_index).collect();
-        if let Some(import) = &tip.import {
-            entries.push(FormEntry { icon: Some("list-add-symbolic"), ..entry(&import.label) });
-            orders.push(None);
-        }
+            }, tile.order_index)
+        })).unzip();
         blocks.push(FormBlock::Well {
             id: item(BrushItem::TipImages(target)),
             entries,
@@ -921,10 +917,9 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::TipShape(target), T::Option(index)) => edit(&view.well(target)?.shape_options.get(index).filter(|option| option.enabled)?.action),
         (B::TipImages(target), T::Option(index)) => {
             let tip = view.well(target)?;
-            if index == tip.tiles.len() {
-                edit(&tip.import.as_ref()?.action)
-            } else {
-                edit(&tip.tiles.get(index)?.action)
+            match index.checked_sub(usize::from(tip.import.is_some())) {
+                Some(tile) => edit(&tip.tiles.get(tile)?.action),
+                None => edit(&tip.import.as_ref()?.action),
             }
         }
         (B::Textures, T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: "texture".into() }),
@@ -1011,7 +1006,10 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::TipShape(target), _) => &view.well(target)?.shape_description,
         (B::TipImages(target), T::Option(index)) => {
             let tip = view.well(target)?;
-            if index == tip.tiles.len() { &tip.import.as_ref()?.label } else { &tip.tiles.get(index)?.label }
+            match index.checked_sub(usize::from(tip.import.is_some())) {
+                Some(tile) => &tip.tiles.get(tile)?.label,
+                None => &tip.import.as_ref()?.label,
+            }
         }
         (B::TipImages(target), _) => &view.well(target)?.images_description,
         (B::Textures, T::Reset) => &view.texture_well.as_ref()?.default_tooltip,
