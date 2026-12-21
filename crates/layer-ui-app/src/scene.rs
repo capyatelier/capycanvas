@@ -1247,6 +1247,14 @@ pub(crate) fn build_scene_inner(
         static_component_keys()
     };
 
+    let is_phone = resolved_owned.as_deref().is_some_and(|r| r.phone.is_some());
+    let on_gallery = snapshot.as_deref().is_some_and(|s| s.gallery.screen == layer_ui::gallery::ScreenMode::Gallery);
+    let on_canvas = snapshot.as_deref().is_some_and(|s| s.gallery.screen == layer_ui::gallery::ScreenMode::Canvas);
+    let rail_covering = on_gallery || state.gallery_open.is_some() || switch_sample.active
+        || launch.is_some() || (theme.uses_glass() && !state.glass_ready);
+    let rail_ready = on_canvas && !rail_covering && switch_sample.target == ctk::ScreenTarget::Primary;
+    motion_settled |= state.phone.rail_reveal.sync(rail_covering, rail_ready, now_ns, reduced || !is_phone, CAPY_METRICS.motion.popup());
+
     let mut unmount_out = ctk::WindowOutcome::default();
     let (unmount_upd, unmount_tr) = {
         let mut ev_ctx = CapyEventCtx::new(state, &[], components.focused_node(), now_ns);
@@ -1451,7 +1459,19 @@ pub(crate) fn build_scene_inner(
     } else {
         phone_settings_bar_sheet_opacity * phone_settings_bar_fade_opacity
     };
-    let phone_sliders_effect = assembly.effects.push(Some(zen_effect), (1.0 - phone_sheet_progress).clamp(0.0, 1.0));
+    let phone_sliders_sheet_effect = assembly.effects.push(Some(zen_effect), (1.0 - phone_sheet_progress).clamp(0.0, 1.0));
+    let phone_sliders_reveal_at = state.phone.rail_reveal.fade_origin();
+    let phone_sliders_effect = assembly.effects.push(Some(phone_sliders_sheet_effect), if phone_sliders_reveal_at.is_some() { 0.0 } else { 1.0 });
+    let phone_sliders_damage = resolved_owned.as_deref().and_then(|r| r.phone.as_ref()).map_or(
+        ctk_scene::Rect::ZERO,
+        |phone| layer_ui_kit::components::header::phone::phone_sliders_damage_rect(phone, viewport),
+    );
+    if !zen_hidden && let Some(started_ns) = phone_sliders_reveal_at && !phone_sliders_damage.is_empty() {
+        assembly.declared_opacities.push(ctk::DeclaredOpacity {
+            key: hash_key("phone-sliders-reveal"), effect: phone_sliders_effect, from: 0.0, to: 1.0,
+            damage: phone_sliders_damage, transition: CAPY_METRICS.motion.menu().enter, started_ns,
+        });
+    }
     let phone_settings_bar_sheet_effect = assembly.effects.push(Some(zen_effect), phone_settings_bar_sheet_opacity);
     let phone_settings_bar_effect = assembly.effects.push(Some(phone_settings_bar_sheet_effect), phone_settings_bar_fade_opacity);
     if !zen_hidden
@@ -1630,6 +1650,13 @@ pub(crate) fn build_scene_inner(
         let list = Arc::make_mut(&mut scene.display_list);
         list.blur_levels = theme.palette.blur_levels;
         list.blur_offset = theme.palette.blur_offset;
+    }
+    let resolved_sliders_opacity = scene.effects.effective_opacity(phone_sliders_effect);
+    if (resolved_sliders_opacity - state.last_phone_sliders_opacity).abs() > f32::EPSILON {
+        state.last_phone_sliders_opacity = resolved_sliders_opacity;
+        if !phone_sliders_damage.is_empty() {
+            scroll_damage.push(phone_sliders_damage);
+        }
     }
     let resolved_settings_bar_opacity = scene.effects.effective_opacity(phone_settings_bar_effect);
     if (resolved_settings_bar_opacity - state.last_phone_settings_bar_opacity).abs() > f32::EPSILON {

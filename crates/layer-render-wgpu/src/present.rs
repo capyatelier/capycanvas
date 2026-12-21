@@ -587,17 +587,6 @@ pub(crate) fn sharp_rail_needs_realloc(current: [u32; 2], bucket: [u32; 2]) -> b
         || current[1] > bucket[1].saturating_add(64)
 }
 
-pub(crate) fn ui_only_fallbacks(
-    has_still: bool,
-    glass_fallbacks: &[(BackdropRegion, [f32; 4])],
-) -> Vec<(BackdropRegion, [f32; 4])> {
-    if has_still {
-        glass_fallbacks.iter().copied().filter(|(r, _)| r.is_rail()).collect()
-    } else {
-        glass_fallbacks.to_vec()
-    }
-}
-
 struct SharpRailCache {
     texture: wgpu::Texture,
     render_view: wgpu::TextureView,
@@ -2728,10 +2717,8 @@ impl ViewportPresenter {
         if let Some(backdrop)=&self.backdrop {
             if self.still.is_some() {
                 backdrop.draw_regions(&mut pass, bounds, backdrop.interiors_in(bounds));
-            }
-            let fallbacks = ui_only_fallbacks(self.still.is_some(), glass_fallbacks);
-            if !fallbacks.is_empty() {
-                backdrop.draw_fallbacks(renderer.device(),&mut pass,&fallbacks,self.quarter_turns,[size.width,size.height]);
+            } else if !glass_fallbacks.is_empty() {
+                backdrop.draw_fallbacks(renderer.device(),&mut pass,glass_fallbacks,self.quarter_turns,[size.width,size.height]);
             }
         }
         if let Some(overlay)=&self.overlay {

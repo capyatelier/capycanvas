@@ -7,7 +7,6 @@ use crate::backdrop_blur::{
 use crate::pixel_rect::PixelRect;
 use crate::present::{
     SharpRailPlan, SharpRailTracker, plan_sharp_rail_capture, sharp_rail_needs_realloc,
-    ui_only_fallbacks,
 };
 use crate::{BackdropBlurStyle, SdrSurfaceColor, TargetRetention, ViewportPresenter, WgpuRasterizer};
 use layer_core::authored::*;
@@ -815,58 +814,80 @@ fn rail_glass_cpu_blocker1d_retract_edit_reveal_invalidates_retained_rail_blur()
 }
 
 #[test]
-fn rail_glass_cpu_blocker3b_fallback_thumb_matches_live_superellipse_at_1516_222() {
-    let vp = [800.0f32, 360.0];
-    let scale = 2.0f32;
-    let dock = layer_ui::DockLayout::default();
-    let layout = layer_ui::PhoneLayout::resolve(
-        &dock,
-        layer_ui::WorkspacePreset::Painter,
-        vp,
-        [0.0; 4],
-        [0.0; 4],
-        [0.0; 4],
-        [0.0; 2],
-        [0; 2],
-        false,
-        false,
-    )
-    .expect("android 800x360 layout");
-    let size_rect = layout.slider_rect(0);
-    let sc = layer_ui::toolbar_slider_scale(size_rect.width);
-    let fill = layer_ui::NumericControl::brush_size()
-        .resolve(14.0, layer_ui::NumericOperation::Format)
-        .expect("14 px size")
-        .fill as f32;
-    let hit = layer_ui::PhoneLayout::edge_slider_hit_geometry(size_rect, size_rect, fill);
-    let cx = hit.travel_rect.x + hit.travel_rect.width * 0.5;
-    let cy = hit.thumb_center_y;
-
-    let p = [1516.5f32 / scale, 222.5f32 / scale];
-    let hs = [14.0 * sc, 6.0 * sc];
-    let v = [(p[0] - cx) / hs[0], (p[1] - cy) / hs[1]];
-    let e = (v[0].powi(4) + v[1].powi(4)).sqrt().sqrt();
-    let gx = v[0].powi(3) / (hs[0] * e.powi(3).max(1e-6));
-    let gy = v[1].powi(3) / (hs[1] * e.powi(3).max(1e-6));
-    let live_d = (e - 1.0) / gx.hypot(gy).max(1e-4);
-    let live_cov = (0.5 - live_d * scale).clamp(0.0, 1.0);
-
-    let r = 6.0 * sc;
-    let qx = (p[0] - cx).abs() - hs[0] + r;
-    let qy = (p[1] - cy).abs() - hs[1] + r;
-    let rbox_d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
-    let rbox_cov = (0.5 - rbox_d * scale).clamp(0.0, 1.0);
-
-    assert_eq!(live_cov, 1.0, "live 4th-power superellipse thumb at (1516, 222) must give coverage 1");
-    assert_eq!(rbox_cov, 0.0, "old round-ended rbox at (1516, 222) gave coverage 0");
-
+fn rail_glass_cpu_fallback_path_removed() {
     let wgsl = shader_source(wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb);
+    assert!(!wgsl.contains("RAIL_THUMB_SHAPE"));
+    assert!(!wgsl.contains("rail_knob_sd_geom"));
     let fb_body = wgsl.split("fn fallback_fragment(").nth(1).expect("fallback_fragment")
         .split("@fragment").next().expect("fallback_fragment end");
-    assert!(
-        fb_body.contains("rail_knob_sd_geom(") && !fb_body.contains("rail_sd_thumb_geom("),
-        "fallback_fragment must use live 4th-power superellipse thumb (rail_knob_sd_geom), not round-ended rbox:\n{fb_body}"
-    );
+    assert!(!fb_body.contains("-1.75") && !fb_body.contains("rail_sd_rail"));
+    let sh_body = wgsl.split("fn rail_shadow_fragment(").nth(1).expect("rail_shadow_fragment")
+        .split("@fragment").next().expect("rail_shadow_fragment end");
+    assert!(sh_body.contains("min(d0, d1) * px_per_dp < 0.5"));
+    assert!(!include_str!("present.rs").contains("ui_only_fallbacks"));
+}
+
+#[test]
+fn rail_glass_cpu_rim_partition_matches_main_at_alpha_one_and_fades_monotonically() {
+    let premul_over = |src_rgb: [f32; 3], src_a: f32, dst: [f32; 3]| -> [f32; 3] {
+        [0, 1, 2].map(|c| (src_rgb[c] + dst[c] * (1.0 - src_a)).clamp(0.0, 1.0))
+    };
+    let shadow_src = |c: [f32; 3], s: [f32; 3]| -> ([f32; 3], f32) {
+        let drop = [0, 1, 2].map(|i| (c[i] - s[i]).max(0.0));
+        let eff_a = (drop[0] / c[0].max(1e-6))
+            .max(drop[1] / c[1].max(1e-6))
+            .max(drop[2] / c[2].max(1e-6))
+            .clamp(0.0, 1.0);
+        let src = [0, 1, 2].map(|i| (s[i] - c[i] * (1.0 - eff_a)).max(0.0));
+        (src, eff_a)
+    };
+    let to_u8 = |rgb: [f32; 3]| rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let cases = [
+        ("light_flat", [0.92f32, 0.92, 0.92], [0.76, 0.76, 0.76], [0.80, 0.81, 0.83]),
+        ("dark_flat", [0.16, 0.16, 0.17], [0.12, 0.12, 0.13], [0.34, 0.35, 0.36]),
+        ("light_photo", [0.88, 0.72, 0.58], [0.71, 0.57, 0.45], [0.78, 0.69, 0.62]),
+        ("dark_photo", [0.28, 0.20, 0.16], [0.22, 0.15, 0.12], [0.46, 0.38, 0.35]),
+    ];
+    let d_samples = [-2.0f32, -0.5, -0.25, 0.0, 0.25, 0.49, 0.5, 1.0];
+    let eval_pass = |d_px: f32, alpha: f32, canvas: [f32; 3], shadow: [f32; 3], glass: [f32; 3], old_cutoff: bool| -> [f32; 3] {
+        let mut dst = canvas;
+        let run_shadow = if old_cutoff { d_px > -0.5 } else { d_px >= 0.5 };
+        if run_shadow {
+            let (src, eff_a) = shadow_src(canvas, shadow);
+            dst = premul_over(src.map(|v| v * alpha), eff_a * alpha, dst);
+        }
+        let cov = (0.5 - d_px).clamp(0.0, 1.0);
+        if cov > 0.0 {
+            let col = if d_px <= -0.5 {
+                glass
+            } else {
+                [0, 1, 2].map(|i| shadow[i] + (glass[i] - shadow[i]) * cov)
+            };
+            dst = premul_over(col.map(|v| v * alpha), alpha, dst);
+        }
+        dst
+    };
+    for (name, canvas, shadow, glass) in cases {
+        for d_px in d_samples {
+            let settled_old = eval_pass(d_px, 1.0, canvas, shadow, glass, true);
+            let settled_new = eval_pass(d_px, 1.0, canvas, shadow, glass, false);
+            assert_eq!(to_u8(settled_new), to_u8(settled_old), "{name} d_px={d_px}: alpha=1 must be bit-identical to main");
+            let mut prev_t = -1.0f32;
+            for alpha in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                let got = eval_pass(d_px, alpha, canvas, shadow, glass, false);
+                for c in 0..3 {
+                    let expected = canvas[c] + (settled_new[c] - canvas[c]) * alpha;
+                    assert!(
+                        (got[c] - expected).abs() < 1e-5,
+                        "{name} d_px={d_px} alpha={alpha} ch={c}: got={} expected={expected}",
+                        got[c]
+                    );
+                }
+                assert!(alpha > prev_t);
+                prev_t = alpha;
+            }
+        }
+    }
 }
 
 #[test]
@@ -896,23 +917,6 @@ fn rail_glass_cpu_blocker4_cross_fade_draws_both_outgoing_and_incoming_rail_pair
     assert_eq!(uniforms[1].params1[2], 2.0);
     assert!((uniforms[1].meta0[2] - 1.0).abs() < 1e-6);
     assert!((uniforms[1].meta1[2] - 1.0).abs() < 1e-6);
-}
-
-#[test]
-fn rail_glass_cpu_blocker5_ui_only_pass_over_still_draws_rail_fallbacks() {
-    let extent = [780u32, 1688u32];
-    let [r0, r1] = make_rail_pair(extent, 2.0, 390.0, 224.0, 428.0, [0.5, 0.5], false);
-    let panel = BackdropRegion::rounded([16., 16., 748., 96.], [12.; 4], BackdropRegion::SQUIRCLE);
-    let fallbacks = [
-        (panel, [0.2, 0.2, 0.2, 0.8]),
-        (r0, [0.52, 0.54, 0.58, 0.34]),
-        (r1, [0.52, 0.54, 0.58, 0.34]),
-    ];
-    let over_still = ui_only_fallbacks(true, &fallbacks);
-    let still_rails = over_still.iter().filter(|(r, _)| r.is_rail()).count();
-    assert_eq!(still_rails, 2, "UI-only pass over gallery still must still draw both rail fallbacks, got {still_rails}");
-    let no_still = ui_only_fallbacks(false, &fallbacks);
-    assert_eq!(no_still.len(), 3, "UI-only pass without still must draw all fallbacks including rails");
 }
 
 #[test]
@@ -1397,7 +1401,8 @@ fn create_target_with_non_srgb(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: views,
     });
     let render_view = tex.create_view(&Default::default());
@@ -2151,4 +2156,301 @@ fn gpu_rail_glass_cursor_and_size_preview_z_order() {
         }
     }
     assert!(checked_corner >= 400, "expected >= 400 pill lower-right pixels verified, got {checked_corner}");
+}
+
+#[test]
+fn gpu_rail_glass_settled_alpha_one_and_fade_monotonic() {
+    let extent = [780u32, 1688u32];
+    let scale = 2.0f32;
+    let vp_w_dp = extent[0] as f32 / scale;
+    let vp_h_dp = extent[1] as f32 / scale;
+    let top0 = (vp_h_dp - 396.0) * 0.5;
+    let top1 = top0 + 204.0;
+    let v = ViewState {
+        width_px: extent[0],
+        height_px: extent[1],
+        document_to_surface: [1., 0., 0., 1., 0., 0.],
+    };
+    type ScenePaint = fn(u32, u32) -> [u8; 4];
+    let scenes: [(&str, [f32; 4], ScenePaint); 4] = [
+        ("light_flat", [0.92, 0.92, 0.92, 1.0], |_, _| [228, 228, 228, 255]),
+        ("dark_flat", [0.10, 0.10, 0.11, 1.0], |_, _| [42, 43, 46, 255]),
+        ("light_photo", [0.92, 0.92, 0.92, 1.0], |x, y| {
+            let fx = x as f32 / 780.0;
+            let fy = y as f32 / 1688.0;
+            let band = (((x / 18) ^ (y / 22)) & 1) as f32;
+            [
+                (170.0 + 60.0 * fx + 18.0 * band).min(255.0) as u8,
+                (145.0 + 75.0 * (1.0 - fy) + 12.0 * band).min(255.0) as u8,
+                (125.0 + 95.0 * fx - 20.0 * band).clamp(0.0, 255.0) as u8,
+                255,
+            ]
+        }),
+        ("dark_photo", [0.10, 0.10, 0.11, 1.0], |x, y| {
+            let fx = x as f32 / 780.0;
+            let fy = y as f32 / 1688.0;
+            let band = (((x / 16) + (y / 20)) % 2) as f32;
+            [
+                (36.0 + 68.0 * fx + 24.0 * band) as u8,
+                (30.0 + 52.0 * (1.0 - fy) + 18.0 * band) as u8,
+                (44.0 + 70.0 * fy + 14.0 * band) as u8,
+                255,
+            ]
+        }),
+    ];
+
+    let srgb_to_lin = |v: f32| -> f32 {
+        let x = v / 255.0;
+        if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+    };
+    let lin_to_srgb = |x: f32| -> f32 {
+        let c = x.clamp(0.0, 1.0);
+        let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+        s * 255.0
+    };
+
+    for format in [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8UnormSrgb] {
+        let new_src = shader_source(format, SdrSurfaceColor::Srgb);
+        let main_src = new_src
+            .replace("min(d0, d1) * px_per_dp < 0.5", "min(d0, d1) * px_per_dp <= -0.5");
+        assert!(main_src.contains("min(d0, d1) * px_per_dp <= -0.5"));
+
+        for &(name, surround, paint) in &scenes {
+            let r = make_rasterizer(extent, paint);
+            let cx_dp = vp_w_dp - 28.0;
+            let base_rails = make_rail_pair(extent, scale, cx_dp, top0, top1, [0.55, 0.45], false);
+
+            let (bare_tex, bare_view, bare_sample_view) = create_target_with_non_srgb(r.device(), extent, format, "bare");
+            let mut bare_presenter = ViewportPresenter::for_surface(&r, format, SdrSurfaceColor::Srgb).unwrap();
+            pollster::block_on(bare_presenter.prepare(&r)).unwrap();
+            bare_presenter.present(&r, &bare_view, v, surround).unwrap();
+            let bare_bytes = crate::layer_tests::page_bytes(&r, &bare_tex);
+
+            let render_alpha = |alpha: f32| -> (Vec<u8>, Option<wgpu::Texture>) {
+                let mut rails = base_rails;
+                for reg in &mut rails {
+                    reg.shape[1] = alpha;
+                }
+                let (tex, view_out, _) = create_target_with_non_srgb(r.device(), extent, format, "fade");
+                let mut p = ViewportPresenter::for_surface(&r, format, SdrSurfaceColor::Srgb).unwrap();
+                p.set_backdrop(&r, &rails, BackdropBlurStyle::default(), false);
+                pollster::block_on(p.prepare(&r)).unwrap();
+                p.present(&r, &view_out, v, surround).unwrap();
+                let blur_tex = p.backdrop_cache_texture();
+                (crate::layer_tests::page_bytes(&r, &tex), blur_tex)
+            };
+
+            let (alpha0_bytes, _) = render_alpha(0.0);
+            assert_eq!(alpha0_bytes, bare_bytes, "{format:?} {name}: alpha=0 must leave live canvas bit-identical");
+
+            let (settled_bytes, blur_tex) = render_alpha(1.0);
+            let blur_tex = blur_tex.expect("rail blur cache populated");
+            let groups = compute_rail_groups(&base_rails, extent, 0);
+            assert_eq!(groups.len(), 1);
+            let strip = compute_rail_strip_rect(&groups, extent, extent, 0, RAIL_REFRACTION_MAX_PULL_DP).unwrap().0;
+            let uniforms = build_rail_uniforms(
+                &groups,
+                extent,
+                0,
+                PixelRect::new(0, 0, extent[0], extent[1]),
+                extent,
+                [blur_tex.size().width, blur_tex.size().height],
+            );
+
+            let device = r.device();
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("rail compare bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("rail compare pl"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
+            let u_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&uniforms[0] as *const crate::backdrop_blur::RailGlassUniform).cast::<u8>(),
+                    std::mem::size_of::<crate::backdrop_blur::RailGlassUniform>(),
+                )
+            };
+            let u_buf = wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor {
+                label: Some("rail compare u"),
+                contents: u_bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let blur_view = if format.is_srgb() {
+                blur_tex.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(format.remove_srgb_suffix()),
+                    ..Default::default()
+                })
+            } else {
+                blur_tex.create_view(&Default::default())
+            };
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rail compare bg"),
+                layout: &bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&blur_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&bare_sample_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: u_buf.as_entire_binding() },
+                ],
+            });
+            let run_shader = |src: &str, label: &str| -> Vec<u8> {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                });
+                let make_pipe = |entry: &str| {
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some(entry),
+                        layout: Some(&pl),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("rail_glass_vertex"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some(entry),
+                            compilation_options: Default::default(),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format,
+                                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                        }),
+                        primitive: Default::default(),
+                        depth_stencil: None,
+                        multisample: Default::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    })
+                };
+                let shadow_pipe = make_pipe("rail_shadow_fragment");
+                let glass_pipe = make_pipe("rail_glass_fragment");
+                let (out_tex, out_view, _) = create_target_with_non_srgb(device, extent, format, label);
+                let mut enc = device.create_command_encoder(&Default::default());
+                enc.copy_texture_to_texture(
+                    bare_tex.as_image_copy(),
+                    out_tex.as_image_copy(),
+                    wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+                );
+                {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some(label),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &out_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.set_pipeline(&shadow_pipe);
+                    pass.draw(0..6, 0..groups[0].quads.len() as u32);
+                    pass.set_pipeline(&glass_pipe);
+                    pass.draw(0..6, 0..groups[0].quads.len() as u32);
+                }
+                r.queue().submit([enc.finish()]);
+                crate::layer_tests::page_bytes(&r, &out_tex)
+            };
+
+            let new_settled_bytes = run_shader(&new_src, "new settled");
+            let main_settled_bytes = run_shader(&main_src, "main settled");
+            assert_eq!(
+                new_settled_bytes, main_settled_bytes,
+                "{format:?} {name}: settled alpha=1.0 rails must be pixel-identical to origin/main (max_diff={}/255)",
+                max_rgb_diff(&new_settled_bytes, &main_settled_bytes)
+            );
+            assert!(
+                max_rgb_diff(&settled_bytes, &main_settled_bytes) <= 1,
+                "{format:?} {name}: presenter alpha=1.0 rails must match origin/main within 1/255 (max_diff={}/255)",
+                max_rgb_diff(&settled_bytes, &main_settled_bytes)
+            );
+
+            let (alpha35_bytes, _) = render_alpha(0.35);
+            let (alpha70_bytes, _) = render_alpha(0.70);
+            let mut checked_changed = 0u32;
+            for py in strip.min_y()..strip.max_y() {
+                for px in strip.min_x()..strip.max_x() {
+                    let o = ((py * extent[0] + px) * 4) as usize;
+                    for c in 0..3 {
+                        let b0 = bare_bytes[o + c] as f32;
+                        let b1 = settled_bytes[o + c] as f32;
+                        let m35 = alpha35_bytes[o + c] as f32;
+                        let m70 = alpha70_bytes[o + c] as f32;
+                        let (exp35, exp70) = if format.is_srgb() {
+                            let l0 = srgb_to_lin(b0);
+                            let l1 = srgb_to_lin(b1);
+                            (lin_to_srgb(l0 + (l1 - l0) * 0.35), lin_to_srgb(l0 + (l1 - l0) * 0.70))
+                        } else {
+                            (b0 + (b1 - b0) * 0.35, b0 + (b1 - b0) * 0.70)
+                        };
+                        assert!(
+                            (m35 - exp35).abs() <= 2.0 && (m70 - exp70).abs() <= 2.0,
+                            "{format:?} {name} ({px},{py}) ch={c}: fade non-linear/halo (bare={b0} a35={m35} exp35={exp35:.1} a70={m70} exp70={exp70:.1} settled={b1})"
+                        );
+                        if (b1 - b0).abs() >= 10.0 {
+                            checked_changed += 1;
+                            let lo = b0.min(b1) - 1.0;
+                            let hi = b0.max(b1) + 1.0;
+                            assert!(
+                                (lo..=hi).contains(&m35) && (lo..=hi).contains(&m70),
+                                "{format:?} {name} ({px},{py}) ch={c}: fade overshot endpoints ({b0} -> {m35} -> {m70} -> {b1})"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(checked_changed > 500, "{format:?} {name}: expected > 500 active rail+shadow pixels verified, got {checked_changed}");
+        }
+    }
 }

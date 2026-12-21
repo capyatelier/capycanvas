@@ -295,6 +295,8 @@ pub(crate) struct HostState {
     pub(crate) calibration: crate::calibration::CalibrationHost,
     pub(crate) phone: crate::phone::PhoneHostState,
     pub(crate) last_phone_settings_bar_opacity: f32,
+    pub(crate) last_phone_sliders_opacity: f32,
+    pub(crate) glass_ready: bool,
     pub(crate) next_close_reduced: bool,
     pub(crate) reduced_motion_override: Option<bool>,
     pub(crate) system_status: SystemStatus,
@@ -381,6 +383,8 @@ impl HostState {
             calibration: Default::default(),
             phone: crate::phone::PhoneHostState::new(),
             last_phone_settings_bar_opacity: 1.0,
+            last_phone_sliders_opacity: 1.0,
+            glass_ready: true,
             next_close_reduced: false,
             reduced_motion_override: None,
             system_status: SystemStatus::default(),
@@ -1214,8 +1218,9 @@ impl WorkspaceHost {
     }
 
     pub fn note_glass_ready(&mut self, ready: bool, now_ns: u64) -> bool {
+        self.state.glass_ready = ready;
         self.state.screen_switch.set_chrome_ready(ready, now_ns);
-        self.state.screen_switch.is_animating()
+        self.state.screen_switch.is_animating() || (ready && self.state.phone.rail_reveal.is_withheld())
     }
 
     pub fn snap_screen_switch_for_input(&mut self) -> bool {

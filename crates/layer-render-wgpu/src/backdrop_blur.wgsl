@@ -476,19 +476,9 @@ fn fallback_vertex(
 @fragment
 fn fallback_fragment(in: Fallback) -> @location(0) vec4<f32> {
     let p = in.position.xy;
-    var shape_cov: f32;
-    if in.shape.x > -1.75 && in.shape.x < -1.25 {
-        let buf = vec2<f32>(1.0) / max(in.target_size.xy, vec2<f32>(1e-6));
-        let px_per_dp = max(in.shape.w, 0.1);
-        let dp = phys_to_logical_px(p, buf, u32(in.target_size.z)) / px_per_dp;
-        let sc = in.shape.z;
-        let d_rail = rail_sd_rail_geom(dp, in.radii, sc, in.target_size.w > 0.5);
-        let d_thumb = rail_knob_sd_geom(dp, in.radii, sc);
-        shape_cov = clamp(0.5 - min(d_rail, d_thumb) * px_per_dp, 0.0, 1.0);
-    } else {
-        shape_cov = region_coverage(p, in.bounds, in.radii, in.shape);
-    }
-    let coverage = shape_cov * clip_coverage(p, in.clip_rect, in.clip_radii) * in.shape.y;
+    let coverage = region_coverage(p, in.bounds, in.radii, in.shape)
+        * clip_coverage(p, in.clip_rect, in.clip_radii)
+        * in.shape.y;
     return vec4<f32>(backdrop_from_linear_srgb(sdr_decode(in.color.rgb, 0u)), 1.) * in.color.a * coverage;
 }
 
@@ -622,17 +612,14 @@ fn rail_glass_vertex(
     return RailGlassOut(vec4<f32>(pixel * rail_u.params0.xy * vec2<f32>(2., -2.) + vec2<f32>(-1., 1.), 0., 1.));
 }
 
-fn phys_to_logical_px(phys: vec2<f32>, buf: vec2<f32>, turns: u32) -> vec2<f32> {
-    switch turns % 4u {
+fn rail_phys_to_logical_px(phys: vec2<f32>) -> vec2<f32> {
+    let buf = rail_u.params1.xy;
+    switch u32(rail_u.params0.w) % 4u {
         case 1u: { return vec2<f32>(phys.y, buf.x - phys.x); }
         case 2u: { return buf - phys; }
         case 3u: { return vec2<f32>(buf.y - phys.y, phys.x); }
         default: { return phys; }
     }
-}
-
-fn rail_phys_to_logical_px(phys: vec2<f32>) -> vec2<f32> {
-    return phys_to_logical_px(phys, rail_u.params1.xy, u32(rail_u.params0.w));
 }
 
 fn rail_logical_px_to_phys(log_px: vec2<f32>) -> vec2<f32> {
@@ -727,8 +714,10 @@ fn rail_half_w(y: f32, i: u32) -> f32 {
     return mix(8.0 * sc, rail_wb(i), clamp((y - yt) / max(r.z - yt, 1e-4), 0.0, 1.0));
 }
 
-fn rail_sd_rail_geom(p: vec2<f32>, r: vec4<f32>, sc: f32, tapered: bool) -> f32 {
-    let wb = select(8.0 * sc, 2.5 * sc, tapered);
+fn rail_sd_rail(p: vec2<f32>, i: u32) -> f32 {
+    let r = rail_data(i);
+    let sc = rail_meta(i).x;
+    let wb = rail_wb(i);
     let yt = r.y + 3.0 * sc;
     let yb = r.z;
     let x = abs(p.x - r.x);
@@ -739,32 +728,6 @@ fn rail_sd_rail_geom(p: vec2<f32>, r: vec4<f32>, sc: f32, tapered: bool) -> f32 
         return rail_sd_ell(vec2<f32>(x, p.y - yb), vec2<f32>(wb, 3.0 * sc));
     }
     return x - mix(8.0 * sc, wb, clamp((p.y - yt) / max(yb - yt, 1e-4), 0.0, 1.0));
-}
-
-fn rail_knob_e_geom(p: vec2<f32>, c: vec2<f32>, sc: f32, thumb_shape: vec4<f32>) -> vec3<f32> {
-    let hs = thumb_shape.xy * sc;
-    let v = (p - c) / hs;
-    let exp_n = thumb_shape.w;
-    if abs(exp_n - 4.0) < 1e-4 {
-        let q4 = v * v * v * v;
-        let e = sqrt(sqrt(q4.x + q4.y));
-        let ge = v * v * v / (hs * max(e * e * e, 1e-6));
-        return vec3<f32>(e, ge);
-    }
-    let a = abs(v);
-    let e = pow(pow(a.x, exp_n) + pow(a.y, exp_n), 1.0 / exp_n);
-    let ge = sign(v) * pow(a, vec2<f32>(exp_n - 1.0)) / (hs * max(pow(e, exp_n - 1.0), 1e-6));
-    return vec3<f32>(e, ge);
-}
-
-fn rail_knob_sd_geom(p: vec2<f32>, r: vec4<f32>, sc: f32) -> f32 {
-    let k = rail_knob_e_geom(p, vec2<f32>(r.x, r.w), sc, RAIL_THUMB_SHAPE);
-    return (k.x - 1.0) / max(length(k.yz), 1e-4);
-}
-
-fn rail_sd_rail(p: vec2<f32>, i: u32) -> f32 {
-    let m = rail_meta(i);
-    return rail_sd_rail_geom(p, rail_data(i), m.x, m.y > 0.5);
 }
 
 fn rail_n(p: vec2<f32>, i: u32) -> vec2<f32> {
@@ -850,7 +813,19 @@ fn rail_scene_at(q: vec2<f32>) -> vec3<f32> {
 }
 
 fn rail_knob_e(p: vec2<f32>, i: u32) -> vec3<f32> {
-    return rail_knob_e_geom(p, rail_thumb_c(i), rail_meta(i).x, rail_u.thumb_shape);
+    let hs = rail_u.thumb_shape.xy * rail_meta(i).x;
+    let v = (p - rail_thumb_c(i)) / hs;
+    let exp_n = rail_u.thumb_shape.w;
+    if abs(exp_n - 4.0) < 1e-4 {
+        let q4 = v * v * v * v;
+        let e = sqrt(sqrt(q4.x + q4.y));
+        let ge = v * v * v / (hs * max(e * e * e, 1e-6));
+        return vec3<f32>(e, ge);
+    }
+    let a = abs(v);
+    let e = pow(pow(a.x, exp_n) + pow(a.y, exp_n), 1.0 / exp_n);
+    let ge = sign(v) * pow(a, vec2<f32>(exp_n - 1.0)) / (hs * max(pow(e, exp_n - 1.0), 1e-6));
+    return vec3<f32>(e, ge);
 }
 
 fn rail_thumb_layer_k(col: vec3<f32>, p: vec2<f32>, i: u32, k: vec3<f32>, d: f32) -> vec3<f32> {
@@ -979,7 +954,7 @@ fn rail_shadow_fragment(in: RailGlassOut) -> @location(0) vec4<f32> {
         let k1 = rail_knob_e(p, 1u);
         d1 = min(rail_sd_rail(p, 1u), (k1.x - 1.0) / max(length(k1.yz), 1e-4));
     }
-    if min(d0, d1) * px_per_dp <= -0.5 { return vec4<f32>(0.0); }
+    if min(d0, d1) * px_per_dp < 0.5 { return vec4<f32>(0.0); }
     let alpha = rail_mask_alpha(phys, two, d0, d1);
     if alpha <= 0.0 { return vec4<f32>(0.0); }
     let ds = rail_glass_sd(p - RAIL_SH_OFF);

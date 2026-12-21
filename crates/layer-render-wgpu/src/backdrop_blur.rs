@@ -936,13 +936,11 @@ pub(crate) fn shader_source(format: wgpu::TextureFormat, color: crate::SdrSurfac
     let output_linear = format.is_srgb() || matches!(color, crate::SdrSurfaceColor::ExtendedLinearSrgb | crate::SdrSurfaceColor::WindowsScrgb);
     let output_pq = color == crate::SdrSurfaceColor::Bt2100Pq;
     let white_scale = if color == crate::SdrSurfaceColor::WindowsScrgb { 2.5375 } else { 1. };
-    let ts = rail_thumb_shape_uniform();
     format!(
         "const OUTPUT_8BIT:bool={output_8bit};\nconst OUTPUT_SRGB:bool={};\nconst OUTPUT_P3:bool={output_p3};\n\
          const OUTPUT_LINEAR:bool={output_linear};\nconst OUTPUT_PQ:bool={output_pq};\nconst OUTPUT_WHITE_SCALE:f32={white_scale:.4};\n\
-         const RAIL_THUMB_SHAPE:vec4<f32>=vec4<f32>({:.4},{:.4},{:.4},{:.4});\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+         {}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         format.is_srgb(),
-        ts[0], ts[1], ts[2], ts[3],
         crate::view_color::transform("view_ui_rgb", layer_core::color::RgbSpace::Srgb, color.primaries()),
         crate::view_color::transform("view_ui_srgb", color.primaries(), layer_core::color::RgbSpace::Srgb),
         crate::view_color::matrix_shader("view_srgb_bt2020", layer_core::color::hdr::srgb_to_bt2020()),
@@ -1176,12 +1174,11 @@ impl BackdropBlur {
         let logical = if turns % 2 == 1 { [target[1] as f32, target[0] as f32] } else { target.map(|v| v as f32) };
         let inv_w = 1. / target[0].max(1) as f32;
         let inv_h = 1. / target[1].max(1) as f32;
-        let turns_f = (turns % 4) as f32;
         let instances: Vec<Fallback> = fallbacks.iter()
             .map(|(region, color)| Fallback {
                 region: region.rotated(turns, logical),
                 color: *color,
-                target: [inv_w, inv_h, turns_f, if region.is_rail() { region.contrast[0] } else { 0. }],
+                target: [inv_w, inv_h, 0., 0.],
             })
             .collect();
         let bytes = unsafe { std::slice::from_raw_parts(instances.as_ptr().cast::<u8>(), std::mem::size_of_val(instances.as_slice())) };

@@ -503,6 +503,27 @@ impl PhoneMenuSwipeHost {
     fn reset(&mut self) { self.track.snap_home(); (self.route, self.held_lane) = (None, None); }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum RailReveal { #[default] Settled, Withheld, Fading(ctk::PopupFade, u64) }
+
+impl RailReveal {
+    pub(crate) fn is_withheld(self) -> bool { matches!(self, Self::Withheld) }
+    pub(crate) fn is_fading(self) -> bool { matches!(self, Self::Fading(..)) }
+    pub(crate) fn fade_origin(self) -> Option<u64> { match self { Self::Fading(_, at) => Some(at), _ => None } }
+    pub(crate) fn sync(&mut self, covering: bool, ready: bool, now_ns: u64, instant: bool, motion: ctk::PopupMotion) -> bool {
+        if covering { *self = Self::Withheld; return false; }
+        match self {
+            Self::Settled => false,
+            Self::Withheld if !ready => false,
+            Self::Withheld => match ctk::PopupFade::enter(motion, instant, now_ns) {
+                Some(mut fade) => { fade.step(now_ns); *self = Self::Fading(fade, now_ns); false }
+                None => { *self = Self::Settled; true }
+            },
+            Self::Fading(fade, _) => if instant || !fade.step(now_ns) { *self = Self::Settled; true } else { false },
+        }
+    }
+}
+
 pub(crate) struct PhoneHostState {
     pub(crate) sheet: PhoneSheetHost,
     pub(crate) pager: PhonePagerHost,
@@ -510,6 +531,7 @@ pub(crate) struct PhoneHostState {
     pub(crate) menu_nav: ctk::InlineMenuNav,
     pub(crate) drawer_scroll: ScrollView,
     pub(crate) sliders: PhoneEdgeSliderController<ToolbarContext>,
+    pub(crate) rail_reveal: RailReveal,
     slider_optimistic: [Option<f32>; 2],
     slider_held_lane: Option<ContactLane>,
     reorder_held_lane: Option<ContactLane>,
@@ -540,6 +562,7 @@ impl PhoneHostState {
             menu_nav: ctk::InlineMenuNav::new(OverlayScroll::PhoneMenu.key()),
             drawer_scroll: ScrollView::new(OverlayScroll::PhoneDrawer.key()),
             sliders: PhoneEdgeSliderController::new(),
+            rail_reveal: RailReveal::Settled,
             slider_optimistic: [None; 2],
             slider_held_lane: None,
             reorder_held_lane: None,
@@ -650,6 +673,7 @@ impl PhoneHostState {
             || self.pager.track.settling(self.last_now_ns)
             || self.menu_swipe.track.settling(self.last_now_ns)
             || self.sliders.is_settling(self.last_now_ns)
+            || self.rail_reveal.is_fading()
     }
 
     pub(crate) fn last_now_ns(&self) -> u64 { self.last_now_ns }
@@ -777,7 +801,7 @@ impl PhoneHostState {
     }
 
     pub(crate) fn press_hits_slider(&self, snap: &UiSnapshot, phone: &PhoneLayout, ev: &PointerEvent) -> bool {
-        if !sliders_visible(snap, phone) { return false; }
+        if self.rail_reveal.is_withheld() || !sliders_visible(snap, phone) { return false; }
         let (layouts, rest) = slider_layout_pairs_in(self, snap, phone, ev.now_ns);
         self.sliders.hit_test_press(&layouts, &rest, ev.source, ev.pos, ev.now_ns).is_some()
     }
@@ -1064,7 +1088,8 @@ pub(crate) struct PhoneComponent {
 
 pub(crate) fn visible(ctx: &CapyCtx<'_>) -> bool { phone_layout(ctx).is_some() }
 pub(crate) fn sliders_component_visible(ctx: &CapyCtx<'_>) -> bool {
-    ctx.frame().snapshot.zip(phone_layout(ctx)).is_some_and(|(s, p)| s.phone_bar.is_some() && sliders_visible(s, p))
+    !ctx.state().phone.rail_reveal.is_withheld()
+        && ctx.frame().snapshot.zip(phone_layout(ctx)).is_some_and(|(s, p)| s.phone_bar.is_some() && sliders_visible(s, p))
 }
 pub(crate) fn name_bar_visible(ctx: &CapyCtx<'_>) -> bool {
     let (Some(snap), Some(layout)) = (ctx.frame().snapshot, phone_layout(ctx)) else { return false };

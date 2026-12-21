@@ -1047,8 +1047,6 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                     clip_radii,
                     mesh_id: 0,
                 });
-                out.fallbacks.push(GlassFallback { shape, color: [0.52, 0.54, 0.58, 0.34 * opacity] });
-                record_punch(&out.ink, &mut out.punches, cmd_idx, opacity, vis, true);
             }
         }
     }

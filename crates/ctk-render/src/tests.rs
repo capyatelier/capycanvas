@@ -4841,8 +4841,7 @@ fn classify_glass_resolves_glass_rail_transforms_opacity_and_skips_chrome_covera
 
     let cls = crate::classify_glass(&scene, extent);
     assert!(cls.punches.is_empty());
-    assert_eq!(cls.fallbacks.len(), 1);
-    assert!(matches!(cls.fallbacks[0].shape, crate::BackdropMaskShape::Rail { .. }));
+    assert!(cls.fallbacks.is_empty());
     assert!(cls.elevated.is_empty());
     assert_eq!(cls.masks.len(), 1);
     let mask = cls.masks[0];
@@ -4912,7 +4911,7 @@ fn classify_glass_clamps_docked_left_and_right_rails_to_viewport() {
 }
 
 #[test]
-fn classify_glass_cold_open_still_emits_rail_fallbacks_and_overlay_primitives() {
+fn classify_glass_rail_emits_no_fallbacks_or_punches_over_opaque_cover() {
     let sc = 40.0 / 36.0;
     let scale = 2.0;
     for vp in [[390.0, 844.0], [800.0, 360.0]] {
@@ -4948,36 +4947,14 @@ fn classify_glass_cold_open_still_emits_rail_fallbacks_and_overlay_primitives() 
         }
         let scene = empty_tx(list, ClipTree::new());
         let cls = crate::classify_glass(&scene, extent);
-        let rail_fallbacks: Vec<_> = cls
-            .fallbacks
+        let rail_masks = cls
+            .masks
             .iter()
-            .filter(|f| matches!(f.shape, crate::BackdropMaskShape::Rail { .. }))
-            .collect();
-        assert_eq!(rail_fallbacks.len(), 2, "vp={vp:?}: cold-open over still must emit 2 rail fallbacks, got {}", rail_fallbacks.len());
-        assert_eq!(cls.punches.len(), 2, "vp={vp:?}: cold-open over still must punch/tag both rails over opaque still, got {}", cls.punches.len());
-        let fallback_prims = crate::compositor::rail_overlay_fallback_primitives(
-            true,
-            1.0,
-            cx * scale,
-            [(top0 + 6.0 * sc) * scale, (top0 + 134.0) * scale],
-            (top0 + 70.0) * scale,
-            [14.0, 6.0],
-            sc * scale,
-        );
-        assert!(fallback_prims.is_some(), "vp={vp:?}: overlay must draw rail fallback when overlapping opaque still");
-        assert!(
-            crate::compositor::rail_overlay_fallback_primitives(
-                false,
-                1.0,
-                cx * scale,
-                [(top0 + 6.0 * sc) * scale, (top0 + 134.0) * scale],
-                (top0 + 70.0) * scale,
-                [14.0, 6.0],
-                sc * scale,
-            )
-            .is_none(),
-            "live canvas frame without opaque still behind rail must emit 0 overlay rail draws"
-        );
+            .filter(|m| matches!(m.shape, crate::BackdropMaskShape::Rail { .. }))
+            .count();
+        assert_eq!(rail_masks, 2);
+        assert!(!cls.fallbacks.iter().any(|f| matches!(f.shape, crate::BackdropMaskShape::Rail { .. })));
+        assert!(cls.punches.is_empty());
     }
 }
 
@@ -5005,10 +4982,6 @@ fn classify_glass_rail_bounds_follow_thumb_half_extents() {
     let wide = classify([20.0, 9.0]);
     assert!(((wide[2] - narrow[2]) - 24.0).abs() < 1e-3);
     assert!(((wide[3] - narrow[3]) - 12.0).abs() < 1e-3);
-    let (_, narrow_thumb) = crate::compositor::rail_overlay_fallback_primitives(true, 1.0, 240.0, [420.0, 764.0], 592.0, [14.0, 6.0], 2.0).unwrap();
-    let (_, wide_thumb) = crate::compositor::rail_overlay_fallback_primitives(true, 1.0, 240.0, [420.0, 764.0], 592.0, [20.0, 9.0], 2.0).unwrap();
-    assert!(((wide_thumb.width - narrow_thumb.width) - 24.0).abs() < 1e-3);
-    assert!(((wide_thumb.height - narrow_thumb.height) - 12.0).abs() < 1e-3);
 }
 
 #[test]

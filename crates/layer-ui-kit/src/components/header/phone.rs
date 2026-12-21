@@ -18,7 +18,16 @@ use crate::components::phone_sheet::{paint_phone_grid_content, phone_grid_radii}
 use crate::bounds_to_rect;
 
 pub const PHONE_BAR_NODE_ID: NodeId = NodeId(80_600);
+pub const PHONE_SLIDER_SHADOW_PAD: f32 = 21.0;
 const PHONE_PART_BASE: u64 = 80_700;
+
+pub fn phone_sliders_damage_rect(layout: &PhoneLayout, viewport: [f32; 2]) -> Rect {
+    let vp = Rect::from_size(viewport);
+    [0, 1].into_iter()
+        .map(|i| bounds_to_rect(layout.slider_rect(i)))
+        .filter(|r| !r.is_empty())
+        .fold(Rect::ZERO, |acc, r| acc.union(r.expand(PHONE_SLIDER_SHADOW_PAD).intersect(vp)))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhonePart {
@@ -420,7 +429,7 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
                     entry.thumb_transform,
                     state,
                 );
-                painted = painted.union(entry.rect.expand(21.0).intersect(viewport));
+                painted = painted.union(entry.rect.expand(PHONE_SLIDER_SHADOW_PAD).intersect(viewport));
             }
         });
 

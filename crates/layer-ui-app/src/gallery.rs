@@ -5581,40 +5581,323 @@ mod tests {
     }
 
     #[test]
-    fn opening_phone_rails_appear_on_still_until_canvas_is_ready() {
+    fn opening_phone_rails_withhold_until_live_canvas_then_fade_in() {
         layer_ui_kit::CapyTheme::install_ui_font();
+        let fade_ns = layer_ui_kit::CAPY_METRICS.motion.menu().enter.duration.as_nanos() as u64;
+        let glass_rails = |built: &crate::BuiltScene| -> Vec<f32> {
+            built.scene.display_list.commands.iter()
+                .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::GlassRail { .. }))
+                .map(|cmd| built.scene.effects.effective_opacity(cmd.effect()))
+                .collect()
+        };
+        let has_slider_a11y = |host: &mut WorkspaceHost| -> bool {
+            host.build_accessibility_tree().nodes.iter().any(|(_, node)| {
+                node.author_id().is_some_and(|id| id.starts_with("phone-slider-"))
+            })
+        };
+        let slider_hits = |host: &WorkspaceHost| -> usize {
+            host.latest_layout().parts.0.values().filter_map(|p| match &**p {
+                crate::targets::MountedParts::Phone(table) => Some(table.iter().filter(|(_, _, part)| {
+                    matches!(part, layer_ui_kit::components::header::phone::PhonePart::Slider(_) | layer_ui_kit::components::header::phone::PhonePart::SliderTrack(_))
+                }).count()),
+                _ => None,
+            }).sum()
+        };
+
         for viewport in [[390.0_f32, 844.0_f32], [800.0_f32, 360.0_f32]] {
             let mut session = test_session_with_preset(
                 Platform::Android,
                 [viewport[0] as u32 * 2, viewport[1] as u32 * 2],
                 WorkspacePreset::Painter,
             );
+            let _ = session.dispatch(UiAction::SetBrushStrength { value: 0.5 });
             let base = apply_host_measurements(&mut session, viewport, 2.0, 1);
+
             for dark in [false, true] {
-                let (mut host, tap_at) = tapped_open(&base, viewport, dark, false);
+                for reduced in [false, true] {
+                    let (mut host, tap_at) = tapped_open(&base, viewport, dark, reduced);
+                    host.note_glass_ready(false, tap_at);
+                    for ms in [60u64, 400, 600] {
+                        let built = host.build_scene(viewport, 2.0, Some(dark), tap_at + ms * 1_000_000);
+                        assert!(glass_rails(&built).is_empty(), "vp={viewport:?} dark={dark} reduced={reduced} {ms}ms: no rails before glass ready");
+                        assert_eq!(slider_hits(&host), 0);
+                        assert!(!has_slider_a11y(&mut host));
+                    }
+                    host.note_glass_ready(true, tap_at + 700_000_000);
+                    let still_frame = host.build_scene(viewport, 2.0, Some(dark), tap_at + 860_000_000);
+                    assert!(still_frame.hides_live_canvas && still_frame.glass_still.is_some());
+                    assert!(glass_rails(&still_frame).is_empty(), "vp={viewport:?} dark={dark} reduced={reduced}: rails must stay withheld on opening still");
+                    assert_eq!(slider_hits(&host), 0);
+                    assert!(!has_slider_a11y(&mut host));
+
+                    assert!(host.note_canvas_ready(tap_at + 870_000_000));
+                    let mut settled_at = None;
+                    for step in 1..200u64 {
+                        let t = tap_at + 870_000_000 + step * 10_000_000;
+                        let built = host.build_scene(viewport, 2.0, Some(dark), t);
+                        let sw = switch_sample(&host, t);
+                        if sw.active {
+                            assert!(glass_rails(&built).is_empty(), "vp={viewport:?} dark={dark} reduced={reduced} t={t}: rails must stay withheld while handoff cover dissolves");
+                            assert_eq!(slider_hits(&host), 0);
+                        } else {
+                            settled_at = Some((t, built));
+                            break;
+                        }
+                    }
+                    let (ready_t, first_ready) = settled_at.expect("handoff cover settles");
+                    assert!(first_ready.glass_still.is_none() && !first_ready.hides_live_canvas);
+                    let first_rails = glass_rails(&first_ready);
+                    assert_eq!(first_rails.len(), 2, "vp={viewport:?} dark={dark} reduced={reduced}: first ready frame mounts both rails");
+                    assert!(slider_hits(&host) > 0 && has_slider_a11y(&mut host));
+                    if reduced {
+                        assert_eq!(first_rails, vec![1.0, 1.0], "reduced motion draws rails at 1.0 on first ready frame");
+                    } else {
+                        assert_eq!(first_rails, vec![0.0, 0.0], "first ready frame starts rail fade at 0.0");
+                        assert!(first_ready.animating);
+                        let mid = host.build_scene(viewport, 2.0, Some(dark), ready_t + fade_ns / 2);
+                        let mid_rails = glass_rails(&mid);
+                        let expected_mid = layer_ui_kit::CAPY_METRICS.motion.menu().enter.curve.sample(0.5);
+                        assert_eq!(mid_rails.len(), 2);
+                        assert!((mid_rails[0] - expected_mid).abs() < 1e-3 && (mid_rails[1] - expected_mid).abs() < 1e-3, "mid fade {mid_rails:?} != {expected_mid}");
+                        let end = host.build_scene(viewport, 2.0, Some(dark), ready_t + fade_ns);
+                        assert_eq!(glass_rails(&end), vec![1.0, 1.0], "fade reaches 1.0 at menu/drawer duration end");
+                    }
+                }
+            }
+
+            for (transparency, high_contrast) in [
+                (layer_ui::Transparency::Off, false),
+                (layer_ui::Transparency::Medium, true),
+            ] {
+                let mut mode_snap = (*base).clone();
+                {
+                    let s = Arc::make_mut(&mut mode_snap.settings);
+                    s.settings.transparency = transparency;
+                    s.high_contrast = high_contrast;
+                    s.palette = s.settings.palette(s.theme, s.platform, None);
+                }
+                let snap = Arc::new(mode_snap);
+                let (mut host, tap_at) = tapped_open(&snap, viewport, false, false);
                 host.note_glass_ready(false, tap_at);
-                let _ = host.build_scene(viewport, 2.0, Some(dark), tap_at + 600_000_000);
-                host.note_glass_ready(true, tap_at + 700_000_000);
-                let shown = host.build_scene(viewport, 2.0, Some(dark), tap_at + 860_000_000);
-                assert!(shown.hides_live_canvas, "vp={viewport:?} dark={dark}");
-                assert!(shown.glass_still.is_some(), "vp={viewport:?} dark={dark}: still active at 860 ms");
-                let rails: Vec<f32> = shown
-                    .scene
-                    .display_list
-                    .commands
-                    .iter()
-                    .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::GlassRail { .. }))
-                    .map(|cmd| shown.scene.effects.effective_opacity(cmd.effect()))
-                    .collect();
-                assert_eq!(
-                    rails,
-                    vec![1.0, 1.0],
-                    "vp={viewport:?} dark={dark}: cold open at 860 ms over still must emit 2 full-strength GlassRails"
-                );
-                assert!(host.note_canvas_ready(tap_at + 870_000_000));
-                assert!(host.build_scene(viewport, 2.0, Some(dark), tap_at + 880_000_000).glass_still.is_none());
+                let _ = host.build_scene(viewport, 2.0, Some(false), tap_at + 400_000_000);
+                assert_eq!(slider_hits(&host), 0);
+                assert!(host.note_canvas_ready(tap_at + 450_000_000));
+                host.note_glass_ready(true, tap_at + 450_000_000);
+                let mut ready_t = None;
+                for step in 1..200u64 {
+                    let t = tap_at + 450_000_000 + step * 10_000_000;
+                    let _ = host.build_scene(viewport, 2.0, Some(false), t);
+                    if !switch_sample(&host, t).active {
+                        ready_t = Some(t);
+                        break;
+                    }
+                }
+                let ready_t = ready_t.expect("solid cover settles");
+                let solid_thumbs = |built: &crate::BuiltScene| -> Vec<f32> {
+                    built.scene.display_list.commands.iter()
+                        .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { shape: ctk_scene::ShapeKind::Superellipse, .. }))
+                        .map(|cmd| built.scene.effects.effective_opacity(cmd.effect()))
+                        .collect()
+                };
+                let start = host.build_scene(viewport, 2.0, Some(false), ready_t);
+                assert!(glass_rails(&start).is_empty());
+                assert!(solid_thumbs(&start).iter().all(|&a| a == 0.0) && solid_thumbs(&start).len() >= 2);
+                let done = host.build_scene(viewport, 2.0, Some(false), ready_t + fade_ns);
+                assert!(solid_thumbs(&done).iter().all(|&a| a == 1.0) && solid_thumbs(&done).len() >= 2);
             }
         }
+    }
+
+    #[test]
+    fn cold_launch_phone_rails_withhold_under_launch_cover_then_fade_in() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [390.0_f32, 844.0_f32];
+        let fade_ns = layer_ui_kit::CAPY_METRICS.motion.menu().enter.duration.as_nanos() as u64;
+        let reveal_ns = layer_ui::LAUNCH_REVEAL_MS * 1_000_000;
+        let mut session = test_session_with_preset(Platform::Android, [780, 1688], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, viewport, 2.0, 1);
+        let glass_rails = |built: &crate::BuiltScene| -> Vec<f32> {
+            built.scene.display_list.commands.iter()
+                .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::GlassRail { .. }))
+                .map(|cmd| built.scene.effects.effective_opacity(cmd.effect()))
+                .collect()
+        };
+
+        for reduced in [false, true] {
+            let mut host = WorkspaceHost::with_platform(Platform::Android);
+            host.set_reduced_motion(reduced);
+            let mut snap = (*base).clone();
+            snap.gallery = Arc::new(GalleryView {
+                screen: ScreenMode::Canvas,
+                active_drawing: Some(sample_ref("Alpha")),
+                ..GalleryView::default()
+            });
+            snap.launch = layer_ui::LaunchView { visible: true, finished: false, revealing: false, frame: None, progress: 0.4 };
+            host.note_glass_ready(false, 0);
+            host.update_snapshot(Arc::new(snap.clone()), 10_000_000);
+            let covered = host.build_scene(viewport, 2.0, Some(true), 20_000_000);
+            assert!(glass_rails(&covered).is_empty(), "reduced={reduced}: rails withheld while launch cover is opaque");
+
+            snap.launch = layer_ui::LaunchView { visible: false, finished: true, revealing: true, frame: None, progress: 1.0 };
+            host.update_snapshot(Arc::new(snap.clone()), 100_000_000);
+            if !reduced {
+                let revealing = host.build_scene(viewport, 2.0, Some(true), 100_000_000 + reveal_ns / 2);
+                assert!(glass_rails(&revealing).is_empty(), "rails withheld while launch cover fades out");
+            }
+            let cover_gone_t = 100_000_000 + reveal_ns + 10_000_000;
+            let waiting_glass = host.build_scene(viewport, 2.0, Some(true), cover_gone_t);
+            assert!(glass_rails(&waiting_glass).is_empty(), "reduced={reduced}: rails still wait while glass pipelines compile");
+
+            let ready_t = cover_gone_t + 50_000_000;
+            assert!(host.note_glass_ready(true, ready_t), "GlassReady(true) must trigger rebuild while rails are withheld");
+            let first = host.build_scene(viewport, 2.0, Some(true), ready_t);
+            if reduced {
+                assert_eq!(glass_rails(&first), vec![1.0, 1.0]);
+            } else {
+                assert_eq!(glass_rails(&first), vec![0.0, 0.0]);
+                let mid = host.build_scene(viewport, 2.0, Some(true), ready_t + fade_ns / 2);
+                assert!(glass_rails(&mid).iter().all(|&a| a > 0.1 && a < 0.99));
+                let end = host.build_scene(viewport, 2.0, Some(true), ready_t + fade_ns);
+                assert_eq!(glass_rails(&end), vec![1.0, 1.0]);
+            }
+        }
+
+        let mut solid_host = WorkspaceHost::with_platform(Platform::Android);
+        let mut solid_snap = (*base).clone();
+        {
+            let s = Arc::make_mut(&mut solid_snap.settings);
+            s.settings.transparency = layer_ui::Transparency::Off;
+            s.palette = s.settings.palette(s.theme, s.platform, None);
+        }
+        solid_snap.gallery = Arc::new(GalleryView {
+            screen: ScreenMode::Canvas,
+            active_drawing: Some(sample_ref("Alpha")),
+            ..GalleryView::default()
+        });
+        solid_snap.launch = layer_ui::LaunchView { visible: true, finished: false, revealing: false, frame: None, progress: 0.4 };
+        solid_host.note_glass_ready(false, 0);
+        solid_host.update_snapshot(Arc::new(solid_snap.clone()), 10_000_000);
+        let _ = solid_host.build_scene(viewport, 2.0, Some(true), 20_000_000);
+        solid_snap.launch = layer_ui::LaunchView::SETTLED;
+        solid_host.update_snapshot(Arc::new(solid_snap), 100_000_000);
+        let solid_first = solid_host.build_scene(viewport, 2.0, Some(true), 120_000_000);
+        let solid_thumbs = |built: &crate::BuiltScene| -> Vec<f32> {
+            built.scene.display_list.commands.iter()
+                .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { shape: ctk_scene::ShapeKind::Superellipse, .. }))
+                .map(|cmd| built.scene.effects.effective_opacity(cmd.effect()))
+                .collect()
+        };
+        assert!(solid_thumbs(&solid_first).iter().all(|&a| a == 0.0) && solid_thumbs(&solid_first).len() >= 2);
+        let solid_end = solid_host.build_scene(viewport, 2.0, Some(true), 120_000_000 + fade_ns);
+        assert!(solid_thumbs(&solid_end).iter().all(|&a| a == 1.0) && solid_thumbs(&solid_end).len() >= 2);
+
+        let mut no_cover_host = WorkspaceHost::with_platform(Platform::Android);
+        let mut no_cover_snap = (*base).clone();
+        no_cover_snap.gallery = Arc::new(GalleryView {
+            screen: ScreenMode::Canvas,
+            active_drawing: Some(sample_ref("Alpha")),
+            ..GalleryView::default()
+        });
+        no_cover_snap.launch = layer_ui::LaunchView::SETTLED;
+        no_cover_host.note_glass_ready(false, 0);
+        no_cover_host.update_snapshot(Arc::new(no_cover_snap), 10_000_000);
+        let waiting = no_cover_host.build_scene(viewport, 2.0, Some(true), 20_000_000);
+        assert!(glass_rails(&waiting).is_empty(), "cold launch without cover still withholds until glass is ready");
+        assert!(no_cover_host.note_glass_ready(true, 60_000_000));
+        let fade_start = no_cover_host.build_scene(viewport, 2.0, Some(true), 60_000_000);
+        assert_eq!(glass_rails(&fade_start), vec![0.0, 0.0]);
+        let fade_end = no_cover_host.build_scene(viewport, 2.0, Some(true), 60_000_000 + fade_ns);
+        assert_eq!(glass_rails(&fade_end), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn settled_phone_rails_keep_behavior_on_rotation_swap_theme_zen_and_reset_via_gallery() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let portrait = [390.0_f32, 844.0_f32];
+        let landscape = [844.0_f32, 390.0_f32];
+        let fade_ns = layer_ui_kit::CAPY_METRICS.motion.menu().enter.duration.as_nanos() as u64;
+        let mut session = test_session_with_preset(Platform::Android, [780, 1688], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, portrait, 2.0, 1);
+        let glass_rails = |built: &crate::BuiltScene| -> Vec<f32> {
+            built.scene.display_list.commands.iter()
+                .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::GlassRail { .. }))
+                .map(|cmd| built.scene.effects.effective_opacity(cmd.effect()))
+                .collect()
+        };
+
+        let (mut host, tap_at) = tapped_open(&base, portrait, false, false);
+        assert!(host.note_canvas_ready(tap_at + 600_000_000));
+        let mut t = tap_at + 600_000_000;
+        for _ in 0..200 {
+            t += 10_000_000;
+            let _ = host.build_scene(portrait, 2.0, Some(false), t);
+            if !switch_sample(&host, t).active {
+                break;
+            }
+        }
+        t += fade_ns;
+        assert_eq!(glass_rails(&host.build_scene(portrait, 2.0, Some(false), t)), vec![1.0, 1.0]);
+
+        t += 20_000_000;
+        assert_eq!(glass_rails(&host.build_scene(landscape, 2.0, Some(false), t)), vec![1.0, 1.0], "rotation must not re-withhold or re-fade rails");
+        t += 20_000_000;
+        assert_eq!(glass_rails(&host.build_scene(portrait, 2.0, Some(true), t)), vec![1.0, 1.0], "theme switch must not re-withhold or re-fade rails");
+
+        let mut swapped = (*base).clone();
+        swapped.gallery = Arc::new(GalleryView {
+            screen: ScreenMode::Canvas,
+            active_drawing: Some(sample_ref("Alpha")),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        });
+        Arc::make_mut(&mut swapped.layout).phone.swapped = true;
+        t += 20_000_000;
+        host.update_snapshot(Arc::new(swapped.clone()), t);
+        assert_eq!(glass_rails(&host.build_scene(portrait, 2.0, Some(true), t)), vec![1.0, 1.0], "swap sides must not re-withhold or re-fade rails");
+
+        let mut zen = swapped.clone();
+        Arc::make_mut(&mut zen.layout).workspace.zen_mode = true;
+        t += 20_000_000;
+        host.update_snapshot(Arc::new(zen), t);
+        let _ = host.build_scene(portrait, 2.0, Some(true), t + crate::host::ZEN_FADE_DURATION_NS);
+        t += crate::host::ZEN_FADE_DURATION_NS + 20_000_000;
+        host.update_snapshot(Arc::new(swapped.clone()), t);
+        let after_zen = host.build_scene(portrait, 2.0, Some(true), t + crate::host::ZEN_FADE_DURATION_NS);
+        assert_eq!(glass_rails(&after_zen), vec![1.0, 1.0], "Zen exit keeps normal Zen fade");
+
+        let mut to_gallery = swapped.clone();
+        to_gallery.gallery = Arc::new(GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![sample_drawing("Alpha", false, false)],
+            ..GalleryView::default()
+        });
+        t += crate::host::ZEN_FADE_DURATION_NS + 50_000_000;
+        host.update_snapshot(Arc::new(to_gallery), t);
+        for _ in 0..80 {
+            t += 16_000_000;
+            let _ = host.build_scene(portrait, 2.0, Some(true), t);
+            if host.is_gallery_settled() {
+                break;
+            }
+        }
+        assert!(host.is_gallery_settled());
+        let open_t = t + 20_000_000;
+        host.update_snapshot(Arc::new(swapped), open_t);
+        assert!(glass_rails(&host.build_scene(portrait, 2.0, Some(true), open_t + 50_000_000)).is_empty(), "reopening from gallery resets rail readiness");
+        assert!(host.note_canvas_ready(open_t + 600_000_000));
+        let mut t2 = open_t + 600_000_000;
+        let mut first = None;
+        for _ in 0..200 {
+            t2 += 10_000_000;
+            let built = host.build_scene(portrait, 2.0, Some(true), t2);
+            if !switch_sample(&host, t2).active {
+                first = Some(built);
+                break;
+            }
+        }
+        assert_eq!(glass_rails(&first.expect("second open settles")), vec![0.0, 0.0], "second open fades in from 0.0 again");
+        assert_eq!(glass_rails(&host.build_scene(portrait, 2.0, Some(true), t2 + fade_ns)), vec![1.0, 1.0]);
     }
 
     #[test]

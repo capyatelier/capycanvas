@@ -575,36 +575,6 @@ pub struct UiRenderer {
     total_allocs: u64,
 }
 
-pub fn rail_overlay_fallback_primitives(
-    has_punch: bool,
-    opacity: f32,
-    center_x_px: f32,
-    travel_y_px: [f32; 2],
-    thumb_y_px: f32,
-    thumb_half_extents: [f32; 2],
-    sc_px: f32,
-) -> Option<(Rect, Rect)> {
-    if !has_punch || opacity <= 0.0 || sc_px <= 0.0 {
-        return None;
-    }
-    let half_track = 8.0 * sc_px;
-    let track = Rect::from_min_max(
-        center_x_px - half_track,
-        travel_y_px[0] - 1.0 * sc_px,
-        center_x_px + half_track,
-        travel_y_px[1] + 3.0 * sc_px,
-    );
-    let hx = thumb_half_extents[0].max(0.0) * sc_px;
-    let hy = thumb_half_extents[1].max(0.0) * sc_px;
-    let thumb = Rect::new(
-        center_x_px - hx,
-        thumb_y_px - hy,
-        hx * 2.0,
-        hy * 2.0,
-    );
-    Some((track, thumb))
-}
-
 impl UiRenderer {
     pub fn new(
         device: &wgpu::Device,
@@ -2579,65 +2549,7 @@ impl UiRenderer {
                     self.push_batch(PipelineKind::Stroke, 0, start, 1, px_rect);
                 }
 
-                DrawCmd::GlassRail { center_x, travel_y, thumb_half_extents, scale: rail_scale, tapered, thumb_transform, transform, clip, effect, .. } => {
-                    let opacity = tx.effects.effective_opacity(*effect);
-                    let punch_overlap = main_pass.then(|| self.punch_overlap(cmd_idx)).flatten();
-                    let (off, wscale) = (device_offset(&tx.transforms, *transform, scale), tx.transforms.world_scale(*transform));
-                    let (thumb_off, thumb_wscale) = (device_offset(&tx.transforms, *thumb_transform, scale), tx.transforms.world_scale(*thumb_transform));
-                    let sc_px = rail_scale.max(0.0) * (wscale[0] + wscale[1]) * 0.5 * scale;
-                    let cx_px = (center_x * wscale[0] + off[0]) * scale;
-                    let t0 = (travel_y[0] * wscale[1] + off[1]) * scale;
-                    let t1 = (travel_y[1] * wscale[1] + off[1]) * scale;
-                    let (ty0_px, ty1_px) = (t0.min(t1), t0.max(t1));
-                    let thumb_y_px = (travel_y[1] * thumb_wscale[1] + thumb_off[1]) * scale;
-                    if let Some((track_rect, thumb_rect)) = rail_overlay_fallback_primitives(
-                        punch_overlap.is_some(),
-                        opacity,
-                        cx_px,
-                        [ty0_px, ty1_px],
-                        thumb_y_px,
-                        *thumb_half_extents,
-                        sc_px,
-                    ) {
-                        let track_fill = [0.52, 0.54, 0.58, 0.34 * opacity];
-                        let thumb_fill = [0.76, 0.78, 0.82, 0.48 * opacity];
-                        let border = [1.0, 1.0, 1.0, 0.24 * opacity];
-                        if let Some((clip_rect, clip_radii, px_rect)) =
-                            self.prepare_item_clip(cmd_idx, *clip, track_rect, track_rect.expand(1.5), target_extent, damage_cull)
-                        {
-                            let _ = self.pipelines.ensure_lazy(device, LazyKind::Polyline);
-                            let start = self.capsules.len() as u32;
-                            let top_r = 8.0 * sc_px;
-                            let bot_r = if *tapered { 2.5 * sc_px } else { 8.0 * sc_px };
-                            self.capsules.push(CapsuleInstance {
-                                endpoints: [cx_px, ty0_px + 3.0 * sc_px, cx_px, ty1_px],
-                                radii: [top_r, bot_r, 4.0 * sc_px, 3.0 * sc_px],
-                                color_a: track_fill,
-                                color_b: track_fill,
-                                clip_rect,
-                                clip_radii,
-                            });
-                            self.push_batch(PipelineKind::Polyline, 0, start, 1, px_rect);
-                        }
-                        let thumb_clip = resolve_cached_clip(&self.resolved_clips, *clip, thumb_rect);
-                        if !matches!(thumb_clip, ResolvedClip::Culled) {
-                            self.emit_quad_cmd(
-                                cmd_idx,
-                                thumb_rect,
-                                [0.0; 4],
-                                scale,
-                                ShapeKind::Superellipse,
-                                thumb_fill,
-                                border,
-                                thumb_clip,
-                                target_extent,
-                                damage_cull,
-                                QuadBlend::Normal,
-                                None,
-                            );
-                        }
-                    }
-                }
+                DrawCmd::GlassRail { .. } => {}
 
                 DrawCmd::ConcaveFillet { rect, radii, shape, fill, border_color, border_width, transform, clip, effect } => {
                     let opacity = tx.effects.effective_opacity(*effect);
