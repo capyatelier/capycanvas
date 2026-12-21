@@ -1740,12 +1740,12 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)]
     fn immersive_controller_overrides_match_system_overlay_policy() {
         let mtm = MainThreadMarker::new().expect("run UIKit controller tests on the main thread (--test-threads=1)");
         let controller = ImmersiveController::new(mtm);
         let vc: &UIViewController = &controller;
         let expected = SystemOverlayPolicy::for_idiom(device_idiom(UIDevice::currentDevice(mtm).userInterfaceIdiom()));
-        #[allow(deprecated)]
         let hides_status_bar = vc.prefersStatusBarHidden();
         assert_eq!(hides_status_bar, expected.prefers_status_bar_hidden);
         assert!(hides_status_bar);
@@ -1757,13 +1757,11 @@ mod tests {
         assert!(vc.respondsToSelector(sel!(viewDidAppear:)));
         assert_eq!(vc.preferredStatusBarUpdateAnimation(), UIStatusBarAnimation::Fade);
         assert_eq!(controller.set_system_bars(SystemBars { status_visible: true, light_icons: true }), Some(true));
-        #[allow(deprecated)]
         assert!(!vc.prefersStatusBarHidden());
         assert_eq!(vc.preferredStatusBarStyle(), UIStatusBarStyle::LightContent);
         assert_eq!(controller.set_system_bars(SystemBars { status_visible: true, light_icons: false }), Some(false));
         assert_eq!(vc.preferredStatusBarStyle(), UIStatusBarStyle::DarkContent);
         assert_eq!(controller.set_system_bars(SystemBars { status_visible: false, light_icons: false }), Some(true));
-        #[allow(deprecated)]
         assert!(vc.prefersStatusBarHidden());
         controller.refresh_system_overlays();
     }
