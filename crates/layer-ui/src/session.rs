@@ -1286,7 +1286,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .panel(anchor.panel)
                 .is_ok_and(|panel| {
                     panel.tiles().iter().any(|tile| {
-                        tile.id == anchor.tile && tile.control.has_drawer_in(self.state.workspace.layout.fixed_settings())
+                        tile.id == anchor.tile
+                            && !tile.control.is_component()
+                            && tile.control.has_drawer_in(self.state.workspace.layout.fixed_settings())
                     })
                 })
     }
@@ -1558,16 +1560,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                         matches!(drawer.anchor, DrawerAnchor::Phone { .. })
                             && phone.grid.contains(position[0], position[1])
                     })
-                    && !self
-                        .state
-                        .customization
-                        .drawer_placement(
-                            drawer,
-                            &self.layout_resolve_input(),
-                            viewport,
-                            &vec![0.0; drawer.columns.len()],
-                        )
-                        .is_some_and(|p| p.anchor.contains(position[0], position[1]))
+                    && (facts.opens_popup
+                        || !self
+                            .state
+                            .customization
+                            .drawer_placement(
+                                drawer,
+                                &self.layout_resolve_input(),
+                                viewport,
+                                &vec![0.0; drawer.columns.len()],
+                            )
+                            .is_some_and(|p| p.anchor.contains(position[0], position[1])))
                 {
                     let tile = self
                         .layout(viewport)
@@ -1583,10 +1586,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .find(|m| m.bounds.contains(position[0], position[1]))
                         .and_then(|m| self.state.workspace.layout.header.entry(m.id).ok());
                     let fixed_settings = self.state.workspace.layout.fixed_settings();
-                    let switches_header = matches!(drawer.anchor, DrawerAnchor::Header { .. })
+                    let switches_header = !facts.opens_popup
+                        && matches!(drawer.anchor, DrawerAnchor::Header { .. })
                         && header_item.is_some_and(|e| matches!(e.item, HeaderItem::Tool { control } if control.selectable() && control.has_drawer_in(fixed_settings)));
                     if !switches_header
-                        && !tile.is_some_and(|anchor| self.switches_toolbar_drawer(anchor))
+                        && (facts.opens_popup || !tile.is_some_and(|anchor| self.switches_toolbar_drawer(anchor)))
                     {
                         let filters_with_trial = drawer.picker == Some(DrawerPicker::Filters) && self.filter_trial.is_some();
                         reply.change = reply.change.merged(self.dispatch(UiAction::Customize {

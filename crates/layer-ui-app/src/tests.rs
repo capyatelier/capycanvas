@@ -5317,7 +5317,7 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
 
     let menu_out = host.secondary_click(drag_pt, 1_300_000_000);
     assert!(menu_out.consumed);
-    assert!(matches!(menu_out.ops.as_slice(), [AppOutputOp::WindowCommand(command)] if *command == ctk::WindowCommand::ShowWindowMenu { position: drag_pt }));
+    assert!(matches!(menu_out.ops_besides_chrome().as_slice(), [AppOutputOp::WindowCommand(command)] if *command == ctk::WindowCommand::ShowWindowMenu { position: drag_pt }));
 
     let on_button_secondary = host.secondary_click(close_c, 1_310_000_000);
     assert!(!on_button_secondary.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(_))));

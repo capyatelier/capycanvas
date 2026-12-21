@@ -1627,8 +1627,12 @@ impl WorkspaceHost {
         let (focused, now_ns) = (self.components.focused_node(), event.now_ns);
         let text_entry = layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets).and_then(|(routed, _)| self.components.focus().entries()
             .iter().find(|e| e.takes_text && LocalHit::probe(e.mount, e.part_key) == routed.target).map(|e| e.node));
+        let contact = self.chrome_contact(&layout, event.pos, layout.viewport);
         if let Some(node) = text_entry {
-            return merge_snapped_outcome(snapped, self.open_text_edit_menu(node, Rect::new(event.pos[0], event.pos[1], 1.0, 1.0), now_ns));
+            self.begin_chrome_contact(contact.as_ref());
+            let mut out = self.open_text_edit_menu(node, Rect::new(event.pos[0], event.pos[1], 1.0, 1.0), now_ns);
+            self.prepend_chrome_contact(contact, &mut out);
+            return merge_snapped_outcome(snapped, out);
         }
         let ctx_layout = layout.clone();
         let scrollbar_changed = self.state.shell.observe_input_device(event.source);
@@ -1638,7 +1642,10 @@ impl WorkspaceHost {
             |s, sc| CapyEventCtx::with_layout(s, ctx_layout, sc, focused, now_ns),
         );
         win.needs_rebuild |= scrollbar_changed;
-        merge_snapped_outcome(snapped, self.finish_outcome(win, now_ns))
+        self.begin_chrome_contact(contact.as_ref());
+        let mut out = self.finish_outcome(win, now_ns);
+        self.prepend_chrome_contact(contact, &mut out);
+        merge_snapped_outcome(snapped, out)
     }
     pub fn pointer_hover_with(
         &mut self, pos: Option<[f32; 2]>, source: Option<PointerSource>,
@@ -2384,6 +2391,9 @@ impl WorkspaceHost {
         } else { self.inputs.captured_for(lane).cloned() };
         let ctx_layout = layout.clone();
         let (now_ns, focused) = (event.now_ns, self.components.focused_node());
+        let contact = (down && !background_touch)
+            .then(|| self.chrome_contact(&layout, event_pos, event_viewport))
+            .flatten();
         let mut win = dispatch_pointer_event(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
             |_, state, ev, hit, out| {
@@ -2406,6 +2416,7 @@ impl WorkspaceHost {
         }
         win.needs_rebuild |= scrollbar_changed || peek_dismissed;
         if win.has_intents() { win.needs_rebuild = true; }
+        self.begin_chrome_contact(contact.as_ref());
         let mut out = self.finish_outcome(win, now_ns);
         if down && self.components.has_lane_capture(lane) && !had_capture {
             if use_current_layout {
@@ -2415,10 +2426,23 @@ impl WorkspaceHost {
                 self.inputs.capture_for(lane, scene_seq, layout.clone());
             }
         }
-        if down && !background_touch && let Some(contact) = self.chrome_contact(&layout, event_pos, event_viewport) {
+        self.prepend_chrome_contact(contact, &mut out);
+        merge_snapped_outcome(snapped, out)
+    }
+
+    fn begin_chrome_contact(&mut self, contact: Option<&SessionCommand>) {
+        if let Some(SessionCommand::Chrome { facts, .. }) = contact {
+            self.state.reports.popup_open = facts.popup_open;
+        }
+    }
+
+    fn prepend_chrome_contact(&self, contact: Option<SessionCommand>, out: &mut UiEventOutcome) {
+        if let Some(mut contact) = contact {
+            if let SessionCommand::Chrome { facts, .. } = &mut contact {
+                facts.opens_popup = !facts.popup_open && self.popup_open();
+            }
             out.ops.insert(0, AppOutputOp::Action(contact));
         }
-        merge_snapped_outcome(snapped, out)
     }
 
     pub(crate) fn popup_open(&self) -> bool {
@@ -2428,6 +2452,9 @@ impl WorkspaceHost {
 
     fn chrome_contact(&self, layout: &LayoutTree, position: [f32; 2], viewport: [f32; 2]) -> Option<SessionCommand> {
         let (hit, _) = layout.hits.routed_hit_scrolled(position, &self.scroll_offsets)?;
+        if !self.components.target_is_live(&hit.target) {
+            return None;
+        }
         if layout.parts.with_overlay(hit.target, |part| matches!(part, crate::overlays::OverlayPart::NoticeAction { .. })) == Some(true) {
             return None;
         }

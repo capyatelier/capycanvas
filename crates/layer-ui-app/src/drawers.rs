@@ -856,6 +856,7 @@ mod tests {
             let _ = session.adopt_workspace(prepared).unwrap();
             let _ = session.finish_workspace_startup();
             session.set_host_attention(true);
+            session.set_viewport(vp, [vp[0] as u32, vp[1] as u32]).unwrap();
             session.dispatch(UiAction::Customize {
                 action: CustomizationAction::SetTileStyle { panel: bar, style },
             }).unwrap();
@@ -914,6 +915,692 @@ mod tests {
             }).expect("hovered disclosure fill quad");
             assert_eq!(fill_radii, expected_radii, "{style:?}: disclosure fill radii");
         }
+    }
+
+    #[test]
+    fn outside_popup_openers_close_open_drawers_while_inside_and_open_popups_keep_them() {
+        use crate::{
+            header::HeaderPart,
+            hit::{ComponentKey, PanelSlot},
+            host::AppOutputOp,
+            overlays::OverlayPart,
+            panels::{PanelPart, SessionCommand},
+            popup::AppPopupKey,
+            workspace::WorkspacePart,
+        };
+        use ctk::{MouseButton, PointerEvent, PointerPhase, PointerSource};
+        use layer_ui::{
+            ApplicationMenu, CommandId, DockTarget, DrawerAnchor, DrawerDismissal, Edge, HeaderItem,
+            HeaderZone, LayerGesture, Panel, PhoneTileKind, TileAnchor, ToolbarControl,
+        };
+        use layer_ui_kit::components::header::phone::PhonePart;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum DrawerKind { Tile, TitleBar, Column }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum DesktopOpener {
+            Burger,
+            FileMenuLabel,
+            WorkspaceCompact,
+            WorkspaceOptions,
+            HeaderOverflow,
+            DrawingSelector,
+            HeaderToolMenu,
+            CanvasBarMenu,
+            SettingsBarMenu,
+            SettingsBarMore,
+            ToolbarToolMenu,
+            ToolbarToolOptionsMenu,
+            DockedPanelMenu,
+            DockedLayerBlend,
+            ContextMenu,
+            ZoomPopover,
+        }
+
+        let enrich = |session: &UiSession<StubRenderer>, snapshot: &mut Arc<UiSnapshot>| {
+            let s = Arc::make_mut(snapshot);
+            let layout = Arc::make_mut(&mut s.layout);
+            layout.workspace_ready = true;
+            layout.workspace_switcher = (0..3)
+                .map(|i| layer_ui::WorkspaceChoice { id: format!("ws-{i}"), name: format!("Space {i}") })
+                .collect();
+            layout.workspace_id = Some("ws-0".into());
+            let show = |id: &str| UiAction::WorkspaceManager {
+                command: layer_ui::WorkspaceCommand::ShowInSwitcher { id: id.into(), visible: true },
+            };
+            let menu = |title: &str, item: &str, action: UiAction| {
+                Some(Arc::new(layer_ui::ContextMenu {
+                    title: title.into(),
+                    sections: vec![vec![layer_ui::ContextMenuItem::command(item, action)]],
+                }))
+            };
+            s.workspace_switcher_menu = menu("Workspaces", "Space 2", show("ws-2"));
+            s.workspace_switcher_options = menu("Workspace options", "Space 2", show("ws-2"));
+            let labels: Vec<_> = (1..=10)
+                .map(|id| layer_ui::DocumentTabLabel {
+                    id,
+                    title: format!("Drawing {id}"),
+                    location: String::new(),
+                    uri: None,
+                    export_uri: None,
+                    modified: false,
+                })
+                .collect();
+            Arc::make_mut(&mut s.document).tabs = labels
+                .iter()
+                .map(|label| layer_ui::DocumentTab {
+                    id: label.id.to_string(),
+                    title: label.title.clone(),
+                    active: label.id == 1,
+                    modified: false,
+                    location: String::new(),
+                    width: 1024,
+                    height: 768,
+                })
+                .collect();
+            s.drawing_selector_menu = Some(Arc::new(
+                layer_ui::DrawingSelector::new(
+                    &labels,
+                    1,
+                    &session.command(CommandId::NewDocument),
+                    session.localization(),
+                )
+                .context_menu(),
+            ));
+        };
+
+        struct Harness {
+            session: UiSession<StubRenderer>,
+            host: WorkspaceHost,
+            snap: Arc<UiSnapshot>,
+            vp: [f32; 2],
+            seq: u64,
+            now: u64,
+            last_popup_fact: bool,
+            desktop: bool,
+        }
+
+        impl Harness {
+            fn publish(&mut self, enrich: &impl Fn(&UiSession<StubRenderer>, &mut Arc<UiSnapshot>)) {
+                self.seq += 1;
+                self.snap = snap(&mut self.session, Some(&self.snap), self.seq);
+                if self.desktop {
+                    enrich(&self.session, &mut self.snap);
+                }
+                self.host.update_snapshot(self.snap.clone(), self.now);
+            }
+
+            fn sync(&mut self, enrich: &impl Fn(&UiSession<StubRenderer>, &mut Arc<UiSnapshot>)) {
+                for _ in 0..6 {
+                    self.now += 20_000_000;
+                    let built = self.host.build_scene(self.vp, 1.0, Some(true), self.now);
+                    if let Some((_, facts, _)) = built.chrome {
+                        self.last_popup_fact = facts.popup_open;
+                    }
+                    let mut changed = false;
+                    for action in built.actions {
+                        if self.session.dispatch(action).is_ok() {
+                            changed = true;
+                        }
+                    }
+                    if !self.snap.customization.column_drawers.is_empty()
+                        && let Ok(change) = self.session.dispatch(super::measure_column_drawers_action(&self.snap, self.vp))
+                        && change.regions != 0
+                    {
+                        changed = true;
+                    }
+                    if !changed && let Some(due) = self.host.next_timer_ns() {
+                        self.now = self.now.max(due);
+                        for action in self.host.tick_timers(self.now).into_ui_actions() {
+                            if self.session.dispatch(action).is_ok() {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !changed { break; }
+                    self.publish(enrich);
+                }
+                self.now += 400_000_000;
+                for _ in 0..2 {
+                    self.now += 20_000_000;
+                    let built = self.host.build_scene(self.vp, 1.0, Some(true), self.now);
+                    if let Some((_, facts, _)) = built.chrome {
+                        self.last_popup_fact = facts.popup_open;
+                    }
+                }
+            }
+
+            fn apply_outcome(&mut self, out: crate::UiEventOutcome, enrich: &impl Fn(&UiSession<StubRenderer>, &mut Arc<UiSnapshot>)) {
+                for op in out.ops {
+                    match op {
+                        AppOutputOp::Action(SessionCommand::Ui(action)) => {
+                            let _ = self.session.dispatch(action);
+                        }
+                        AppOutputOp::Action(SessionCommand::Chrome { event, facts, viewport }) => {
+                            self.last_popup_fact = facts.popup_open;
+                            let _ = self.session.input(layer_ui::UiInput::Chrome { event, facts, viewport });
+                        }
+                        _ => {}
+                    }
+                }
+                self.publish(enrich);
+                let built = self.host.build_scene(self.vp, 1.0, Some(true), self.now);
+                if let Some((_, facts, _)) = built.chrome {
+                    self.last_popup_fact = facts.popup_open;
+                }
+            }
+
+            fn press(&mut self, pos: [f32; 2], phase: PointerPhase, enrich: &impl Fn(&UiSession<StubRenderer>, &mut Arc<UiSnapshot>)) {
+                self.now += 20_000_000;
+                let ev = PointerEvent::from_source(
+                    PointerSource::Mouse { button: MouseButton::Primary },
+                    phase,
+                    pos,
+                    self.vp,
+                    self.now,
+                );
+                let out = self.host.dispatch_pointer(ev);
+                self.apply_outcome(out, enrich);
+            }
+
+            fn click(&mut self, rect: ctk_scene::Rect, enrich: &impl Fn(&UiSession<StubRenderer>, &mut Arc<UiSnapshot>)) {
+                let pos = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                self.press(pos, PointerPhase::Down, enrich);
+                self.press(pos, PointerPhase::Up, enrich);
+            }
+
+            fn secondary_click(&mut self, rect: ctk_scene::Rect, enrich: &impl Fn(&UiSession<StubRenderer>, &mut Arc<UiSnapshot>)) {
+                self.now += 20_000_000;
+                let pos = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                let out = self.host.secondary_click_for_scene(
+                    ctk::SecondaryClickEvent {
+                        source: PointerSource::Mouse { button: MouseButton::Secondary },
+                        pos,
+                        modifiers: ctk::KeyModifiers::default(),
+                        now_ns: self.now,
+                    },
+                    0,
+                    None,
+                );
+                self.apply_outcome(out, enrich);
+            }
+
+            fn drawer_open(&self, kind: DrawerKind) -> bool {
+                match kind {
+                    DrawerKind::Tile | DrawerKind::TitleBar => self.session.state().customization.drawer.is_some(),
+                    DrawerKind::Column => !self.session.state().customization.column_drawers.is_empty(),
+                }
+            }
+        }
+
+        let setup_desktop = |kind: DrawerKind, opener: DesktopOpener, panel: Panel| -> Harness {
+            let mut vp = if opener == DesktopOpener::HeaderOverflow { [760.0, 900.0] } else { [1600.0, 1000.0] };
+            let mut session = UiSession::blank_localized(
+                StubRenderer,
+                [vp[0] as u32, vp[1] as u32],
+                Platform::Gtk,
+                Localizer::shared(UiLanguage::English),
+            ).unwrap();
+            let mut layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+            if matches!(opener, DesktopOpener::SettingsBarMenu | DesktopOpener::SettingsBarMore) {
+                layout.settings_presentation = Some(layer_ui::SettingsPresentation::FixedBar);
+                let _ = layout.set_panel_visible(Panel::ToolSettings, false);
+            }
+            layout.canvas_info.visible = true;
+            if matches!(opener, DesktopOpener::FileMenuLabel | DesktopOpener::WorkspaceCompact) {
+                for z in &mut layout.header.zones { z.retain(|e| e.item != HeaderItem::Menu); }
+                if !layout.header.entries().any(|e| e.item == HeaderItem::MenuLabels) {
+                    layout.header.add(HeaderZone::Left, None, &[HeaderItem::MenuLabels]).unwrap();
+                }
+            } else {
+                for z in &mut layout.header.zones { z.retain(|e| e.item != HeaderItem::MenuLabels); }
+                if !layout.header.entries().any(|e| e.item == HeaderItem::Menu) {
+                    layout.header.add(HeaderZone::Left, None, &[HeaderItem::Menu]).unwrap();
+                }
+            }
+            if !layout.header.entries().any(|e| e.item == HeaderItem::Workspaces) {
+                layout.header.add(HeaderZone::Right, None, &[HeaderItem::Workspaces]).unwrap();
+            }
+            if opener == DesktopOpener::HeaderToolMenu {
+                layout.header.add(HeaderZone::Left, None, &[HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::OneFingerDrag } }]).unwrap();
+            }
+            if opener == DesktopOpener::HeaderOverflow {
+                let extra = [
+                    CommandId::Undo, CommandId::Redo, CommandId::Cut, CommandId::Copy, CommandId::Fill,
+                    CommandId::ZoomIn, CommandId::ZoomOut, CommandId::FitCanvas, CommandId::ActualPixels,
+                ].map(|command| HeaderItem::Tool { control: ToolbarControl::Command { command } });
+                layout.header.add(HeaderZone::Right, None, &extra).unwrap();
+            }
+            let header_drawer_item = HeaderItem::Tool { control: ToolbarControl::Panel { panel } };
+            if kind == DrawerKind::TitleBar && !layout.header.entries().any(|e| e.item == header_drawer_item) {
+                layout.header.add(HeaderZone::Center, None, &[header_drawer_item]).unwrap();
+            }
+            let mut bar_controls = vec![
+                ToolbarControl::Panel { panel },
+                ToolbarControl::Command { command: CommandId::OneFingerDrag },
+            ];
+            if opener == DesktopOpener::ToolbarToolOptionsMenu {
+                bar_controls.push(ToolbarControl::TOOL_OPTIONS);
+            }
+            let bar = layout.add_toolbar(None, "AuditBar", &bar_controls).unwrap();
+            let bar_tile = layout.panel(bar).unwrap().tiles()[0].id;
+            if opener == DesktopOpener::DockedPanelMenu || (opener == DesktopOpener::DockedLayerBlend && kind == DrawerKind::Column) {
+                let left_group = layout.panel_group(Panel::ToolSettings)
+                    .or_else(|| layout.panel_group(Panel::Brushes))
+                    .expect("left docked group");
+                layout.add_panel_to_group(Panel::Histogram, left_group).unwrap();
+            }
+            if kind == DrawerKind::Column && layout.panel_group(panel).is_none() {
+                if let Some(group) = layout.panel_group(Panel::Layers)
+                    .or_else(|| layout.panel_group(Panel::Navigator))
+                    .or_else(|| layout.panel_group(Panel::Color))
+                {
+                    let _ = layout.add_panel_to_group(panel, group);
+                } else {
+                    let _ = layout.move_panel(vp, panel, DockTarget::Edge { edge: Edge::Right, outer: false });
+                }
+            }
+
+            let capture = WorkspaceCapture::from_template(&layout).unwrap();
+            let prepared = PreparedWorkspace::new(capture).unwrap();
+            let _ = session.adopt_workspace(prepared).unwrap();
+            let _ = session.finish_workspace_startup();
+            session.set_host_attention(true);
+            session.set_viewport(vp, [vp[0] as u32, vp[1] as u32]).unwrap();
+
+            if matches!(opener, DesktopOpener::SettingsBarMenu | DesktopOpener::SettingsBarMore | DesktopOpener::ToolbarToolOptionsMenu) {
+                session.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+            }
+            if opener == DesktopOpener::CanvasBarMenu {
+                session.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+                session.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+            }
+            if opener == DesktopOpener::DockedPanelMenu
+                && let Some(group) = session.state().workspace.layout.panel_group(Panel::Histogram)
+            {
+                session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Histogram }).unwrap();
+            }
+            if opener == DesktopOpener::DockedLayerBlend
+                && let Some(group) = session.state().workspace.layout.panel_group(Panel::Layers)
+            {
+                let _ = session.dispatch(UiAction::Customize {
+                    action: CustomizationAction::SetColumnCollapsed { group, collapsed: false },
+                });
+                session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Layers }).unwrap();
+            }
+
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            let mut s0 = snap(&mut session, None, 1);
+            enrich(&session, &mut s0);
+            if opener == DesktopOpener::WorkspaceCompact {
+                let ws_id = s0.layout.workspace.layout.header.entries()
+                    .find(|e| e.item == HeaderItem::Workspaces).unwrap().id;
+                vp[0] = (500..1600).step_by(20).map(|w| w as f32).find(|w| {
+                    let geom = crate::header::resolve_header_geometry(&s0, *w);
+                    geom.items.iter().any(|item| item.id == ws_id) && geom.compact.contains(&ws_id)
+                }).expect("width where Workspaces is compact");
+            }
+            host.update_snapshot(s0.clone(), 0);
+            let mut h = Harness { session, host, snap: s0, vp, seq: 1, now: 0, last_popup_fact: false, desktop: true };
+            h.sync(&enrich);
+
+            match kind {
+                DrawerKind::Tile => {
+                    h.session.dispatch(UiAction::Customize {
+                        action: CustomizationAction::ToggleToolDrawer { anchor: TileAnchor { panel: bar, tile: bar_tile } },
+                    }).unwrap();
+                    assert_eq!(h.session.state().customization.drawer.as_ref().unwrap().dismissal, DrawerDismissal::OutsideContact);
+                }
+                DrawerKind::TitleBar => {
+                    let id = h.session.state().workspace.layout.header.entries()
+                        .find(|e| e.item == header_drawer_item)
+                        .expect("header drawer item").id;
+                    h.session.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
+                    assert_eq!(h.session.state().customization.drawer.as_ref().unwrap().dismissal, DrawerDismissal::OutsideContact);
+                }
+                DrawerKind::Column => {
+                    let group = h.session.state().workspace.layout.panel_group(panel)
+                        .expect("column drawer group");
+                    h.session.dispatch(UiAction::Customize {
+                        action: CustomizationAction::SetColumnCollapsed { group, collapsed: true },
+                    }).unwrap();
+                    let column = h.session.state().workspace.layout.collapsed_column_for_group(group).unwrap();
+                    h.session.dispatch(UiAction::Customize {
+                        action: CustomizationAction::SetColumnDrawers { column, drawers: true },
+                    }).unwrap();
+                    h.session.dispatch(UiAction::Customize {
+                        action: CustomizationAction::SetColumnAutoHide { column, auto_hide: true },
+                    }).unwrap();
+                    h.session.dispatch(UiAction::Customize {
+                        action: CustomizationAction::ToggleColumnDrawer { group, panel },
+                    }).unwrap();
+                    assert_eq!(h.session.state().customization.column_drawers[0].dismissal, DrawerDismissal::OutsideContact);
+                }
+            }
+            h.publish(&enrich);
+            h.sync(&enrich);
+            assert!(h.drawer_open(kind), "{kind:?}/{opener:?}: drawer must start open");
+            assert!(!h.host.popup_open(), "{kind:?}/{opener:?}: no popup before press");
+            h
+        };
+
+        let find_desktop_opener = |h: &Harness, opener: DesktopOpener| -> ctk_scene::Rect {
+            let layout = h.host.latest_layout();
+            match opener {
+                DesktopOpener::Burger => layout.hits.iter().find_map(|(r, hit)| {
+                    matches!(layout.parts.header(*hit), Some(HeaderPart::MenuButton(ApplicationMenu::Primary))).then_some(*r)
+                }).expect("burger rect"),
+                DesktopOpener::FileMenuLabel => layout.hits.iter().find_map(|(r, hit)| {
+                    matches!(layout.parts.header(*hit), Some(HeaderPart::MenuButton(ApplicationMenu::File))).then_some(*r)
+                }).expect("File menu label rect"),
+                DesktopOpener::WorkspaceCompact => layout.hits.iter().find_map(|(r, hit)| {
+                    matches!(layout.parts.header(*hit), Some(HeaderPart::WorkspaceCompact)).then_some(*r)
+                }).expect("compact workspace switcher rect"),
+                DesktopOpener::WorkspaceOptions => layout.hits.iter().find_map(|(r, hit)| {
+                    matches!(layout.parts.header(*hit), Some(HeaderPart::WorkspaceOptions)).then_some(*r)
+                }).expect("workspace options rect"),
+                DesktopOpener::HeaderOverflow => layout.hits.iter().find_map(|(r, hit)| {
+                    matches!(layout.parts.header(*hit), Some(HeaderPart::Overflow { .. })).then_some(*r)
+                }).expect("header overflow rect"),
+                DesktopOpener::DrawingSelector => layout.hits.iter().find_map(|(r, hit)| {
+                    matches!(layout.parts.header(*hit), Some(HeaderPart::DrawingTabCompact { .. })).then_some(*r)
+                }).expect("compact drawing selector rect"),
+                DesktopOpener::HeaderToolMenu => layout.hits.iter().find_map(|(r, hit)| {
+                    matches!(layout.parts.header(*hit), Some(HeaderPart::Item { item: HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::OneFingerDrag } }, .. })).then_some(*r)
+                }).expect("header OneFingerDrag tool rect"),
+                DesktopOpener::CanvasBarMenu => layout.hits.iter().find_map(|(r, hit)| {
+                    (layout.parts.with_overlay(*hit, |p| matches!(p, OverlayPart::CanvasBarMenu { enabled: true, .. })) == Some(true)).then_some(*r)
+                }).expect("canvas bar menu button rect"),
+                DesktopOpener::SettingsBarMenu => layout.hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                    (matches!(owner, ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings))
+                        && matches!(layout.parts.panel(*hit)?.1, PanelPart::Menu { .. }))
+                    .then_some(*r)
+                }).expect("settings bar dropdown rect"),
+                DesktopOpener::SettingsBarMore => layout.hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                    (matches!(owner, ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings))
+                        && matches!(layout.parts.panel(*hit)?.1, PanelPart::LocalButton { key } if key == crate::panels::tool_settings::SETTINGS_BAR_MORE_KEY))
+                    .then_some(*r)
+                }).expect("settings bar more button rect"),
+                DesktopOpener::ToolbarToolMenu => layout.hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                    (matches!(owner, ComponentKey::Panel(PanelSlot::Group(_), _))
+                        && matches!(layout.parts.panel(*hit)?.1, PanelPart::ToolbarTile { control: ToolbarControl::Command { command: CommandId::OneFingerDrag }, .. }))
+                    .then_some(*r)
+                }).expect("toolbar OneFingerDrag tile rect"),
+                DesktopOpener::ToolbarToolOptionsMenu => layout.hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                    (matches!(owner, ComponentKey::Panel(PanelSlot::Group(_), Panel::CustomToolbar(_)))
+                        && matches!(layout.parts.panel(*hit)?.1, PanelPart::Menu { .. }))
+                    .then_some(*r)
+                }).expect("toolbar ToolOptions dropdown rect"),
+                DesktopOpener::DockedPanelMenu => layout.hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                    (matches!(owner, ComponentKey::Panel(PanelSlot::Group(_), Panel::Histogram))
+                        && matches!(layout.parts.panel(*hit)?.1, PanelPart::Menu { .. }))
+                    .then_some(*r)
+                }).expect("docked Histogram dropdown rect"),
+                DesktopOpener::DockedLayerBlend => layout.hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                    (matches!(owner, ComponentKey::Panel(PanelSlot::Group(_), Panel::Layers))
+                        && matches!(layout.parts.panel(*hit)?.1, PanelPart::LayerBlendButton { .. }))
+                    .then_some(*r)
+                }).expect("docked Layers blend button rect"),
+                DesktopOpener::ContextMenu => layout.hits.iter().find_map(|(r, hit)| {
+                    matches!(layout.parts.workspace(*hit), Some(WorkspacePart::PanelTab { panel: Panel::ToolSettings, .. })).then_some(*r)
+                }).expect("docked ToolSettings tab rect"),
+                DesktopOpener::ZoomPopover => layout.hits.iter().find_map(|(r, hit)| {
+                    matches!(layout.parts.workspace(*hit), Some(WorkspacePart::CanvasViewInfo)).then_some(*r)
+                }).expect("zoom readout pill rect"),
+            }
+        };
+
+        let openers = [
+            DesktopOpener::Burger,
+            DesktopOpener::FileMenuLabel,
+            DesktopOpener::WorkspaceCompact,
+            DesktopOpener::WorkspaceOptions,
+            DesktopOpener::HeaderOverflow,
+            DesktopOpener::DrawingSelector,
+            DesktopOpener::HeaderToolMenu,
+            DesktopOpener::CanvasBarMenu,
+            DesktopOpener::SettingsBarMenu,
+            DesktopOpener::SettingsBarMore,
+            DesktopOpener::ToolbarToolMenu,
+            DesktopOpener::ToolbarToolOptionsMenu,
+            DesktopOpener::DockedPanelMenu,
+            DesktopOpener::DockedLayerBlend,
+            DesktopOpener::ContextMenu,
+            DesktopOpener::ZoomPopover,
+        ];
+        for kind in [DrawerKind::Tile, DrawerKind::TitleBar, DrawerKind::Column] {
+            for opener in openers {
+                let panel = if opener == DesktopOpener::DockedLayerBlend { Panel::Histogram } else { Panel::Layers };
+                let mut h = setup_desktop(kind, opener, panel);
+                let rect = find_desktop_opener(&h, opener);
+                if opener == DesktopOpener::ContextMenu {
+                    h.secondary_click(rect, &enrich);
+                } else {
+                    h.click(rect, &enrich);
+                }
+                assert!(!h.drawer_open(kind), "{kind:?} x {opener:?}: outside popup opener must close open drawer");
+                assert!(h.host.popup_open(), "{kind:?} x {opener:?}: opener must open its popup");
+                assert!(h.last_popup_fact, "{kind:?} x {opener:?}: session must learn popup_open = true");
+            }
+        }
+
+        for kind in [DrawerKind::Tile, DrawerKind::TitleBar, DrawerKind::Column] {
+            let mut h = setup_desktop(kind, DesktopOpener::Burger, Panel::Layers);
+            let drawer_rect = match kind {
+                DrawerKind::Tile | DrawerKind::TitleBar => h.host.target_rect(TargetQuery::Drawer).expect("drawer rect"),
+                DrawerKind::Column => h.host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                    (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(_), Panel::Layers))
+                        && matches!(h.host.latest_layout().parts.panel(*hit)?.1, PanelPart::ScrollArea { .. }))
+                    .then_some(*r)
+                }).expect("column drawer scroll rect"),
+            };
+            h.click(ctk_scene::Rect::new(drawer_rect.x + drawer_rect.width * 0.5, drawer_rect.y + drawer_rect.height * 0.5, 2.0, 2.0), &enrich);
+            assert!(h.drawer_open(kind), "{kind:?}: press inside drawer keeps it open");
+
+            if let Some(conn) = h.host.latest_layout().drawers.iter().find_map(|d| d.outline().1) {
+                h.click(layer_ui_kit::bounds_to_rect(conn), &enrich);
+                assert!(h.drawer_open(kind), "{kind:?}: press on drawer connection keeps it open");
+            }
+
+            let blend_rect = h.host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(_), Panel::Layers))
+                    && matches!(h.host.latest_layout().parts.panel(*hit)?.1, PanelPart::LayerBlendButton { .. }))
+                .then_some(*r)
+            }).expect("drawer blend button");
+            h.click(blend_rect, &enrich);
+            assert!(h.drawer_open(kind), "{kind:?}: opening Layers blend dropdown keeps drawer open");
+            assert!(matches!(h.host.active_menu_popup().map(|m| &m.kind), Some(ctk::PopupKind::Menu { menu: AppPopupKey::LayerBlend { .. }, .. })), "{kind:?}: blend menu open");
+
+            let item_rect = h.host.active_menu_popup().unwrap().items.iter()
+                .find(|i| i.enabled && !i.heading && i.action.is_some())
+                .expect("enabled blend item").rect;
+            let pick = h.host.popup_pointer_click(h.host.menu_row_center(item_rect));
+            h.apply_outcome(pick, &enrich);
+            assert!(h.drawer_open(kind), "{kind:?}: clicking inside blend dropdown keeps drawer open");
+            assert!(!h.host.popup_open(), "{kind:?}: blend menu closed after pick");
+
+            h.click(blend_rect, &enrich);
+            assert!(h.host.popup_open(), "{kind:?}: blend menu reopened");
+            let burger_rect = find_desktop_opener(&h, DesktopOpener::Burger);
+            h.click(burger_rect, &enrich);
+            assert!(h.drawer_open(kind), "{kind:?}: press while blend menu is open only dismisses the menu, keeping drawer open");
+            assert!(!h.host.popup_open() && !h.last_popup_fact, "{kind:?}: blend menu dismissed and session notified");
+
+            let layer_id = h.session.state().layers[0].id;
+            let document_epoch = h.session.state().document_file.epoch;
+            let layers_mount = h.host.latest_layout().hits.iter_entries().find_map(|(_, _, owner, hit)| {
+                matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(_), Panel::Layers)).then_some(hit.mount)
+            }).expect("drawer layers mount");
+            h.session.dispatch(UiAction::LayerGesture {
+                document_epoch,
+                surface: ctk::hash_key(layers_mount),
+                gesture: LayerGesture::Opacity(layer_id),
+            }).unwrap();
+            h.publish(&enrich);
+            h.sync(&enrich);
+            assert!(h.host.popup_open(), "{kind:?}: opacity popover open");
+            let receipt = crate::panels::layers::opacity_receipt(&h.snap).expect("opacity receipt");
+            let popover_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                matches!(h.host.latest_layout().parts.panel(*hit), Some((Panel::Layers, PanelPart::Local { key })) if key == receipt).then_some(*r)
+            }).expect("opacity popover rect");
+            h.press([popover_rect.x + 6.0, popover_rect.y + 6.0], PointerPhase::Down, &enrich);
+            assert!(h.drawer_open(kind), "{kind:?}: press inside already-open opacity popover keeps drawer open");
+
+            let mut hist = setup_desktop(kind, DesktopOpener::Burger, Panel::Histogram);
+            let hist_menu = hist.host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(_), Panel::Histogram))
+                    && matches!(hist.host.latest_layout().parts.panel(*hit)?.1, PanelPart::Menu { .. }))
+                .then_some(*r)
+            }).expect("drawer Histogram dropdown");
+            hist.click(hist_menu, &enrich);
+            assert!(hist.drawer_open(kind), "{kind:?}: Down-opening dropdown inside drawer keeps drawer open");
+            assert!(hist.host.popup_open(), "{kind:?}: Histogram dropdown opened");
+
+            let mut pal = setup_desktop(kind, DesktopOpener::Burger, Panel::Palettes);
+            let swatch = pal.host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(_), Panel::Palettes))
+                    && matches!(pal.host.latest_layout().parts.panel(*hit)?.1, PanelPart::PaletteSwatch { .. }))
+                .then_some(*r)
+            }).expect("drawer palette swatch");
+            pal.secondary_click(swatch, &enrich);
+            assert!(pal.drawer_open(kind), "{kind:?}: secondary click inside drawer keeps drawer open");
+            assert!(pal.host.popup_open(), "{kind:?}: swatch context menu opened");
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum PhoneOpener { MenuTile, OneFingerDragTile, CanvasBarMenu, SettingsBarMenu }
+
+        for opener in [PhoneOpener::MenuTile, PhoneOpener::OneFingerDragTile, PhoneOpener::CanvasBarMenu, PhoneOpener::SettingsBarMenu] {
+            let vp = if matches!(opener, PhoneOpener::CanvasBarMenu | PhoneOpener::SettingsBarMenu) {
+                [1200.0_f32, 390.0_f32]
+            } else {
+                [844.0_f32, 390.0_f32]
+            };
+            let mut session = UiSession::blank_localized(
+                StubRenderer,
+                [vp[0] as u32, vp[1] as u32],
+                Platform::Android,
+                Localizer::shared(UiLanguage::English),
+            ).unwrap();
+            let mut layout = WorkspacePreset::Illustrator.layout(Platform::Android);
+            layout.phone_grid = Some(WorkspacePreset::Illustrator.phone_grid_from(1));
+            if matches!(opener, PhoneOpener::OneFingerDragTile) {
+                layout.insert_phone_tools(WorkspacePreset::Illustrator, None, &[ToolbarControl::Command { command: CommandId::OneFingerDrag }]).unwrap();
+            }
+            let capture = WorkspaceCapture::from_template(&layout).unwrap();
+            let prepared = PreparedWorkspace::new(capture).unwrap();
+            let _ = session.adopt_workspace(prepared).unwrap();
+            let _ = session.finish_workspace_startup();
+            session.set_host_attention(true);
+            session.set_viewport(vp, [vp[0] as u32, vp[1] as u32]).unwrap();
+            if matches!(opener, PhoneOpener::CanvasBarMenu) {
+                session.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+                session.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+            }
+            if matches!(opener, PhoneOpener::SettingsBarMenu) {
+                session.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+            }
+            let mut host = WorkspaceHost::with_platform(Platform::Android);
+            let s0 = snap(&mut session, None, 1);
+            host.update_snapshot(s0.clone(), 0);
+            let mut h = Harness { session, host, snap: s0, vp, seq: 1, now: 0, last_popup_fact: false, desktop: false };
+            h.sync(&enrich);
+
+            let layers_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+                .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Layers }))
+                .expect("phone Layers tile").id;
+            h.session.dispatch(UiAction::Phone { action: layer_ui::PhoneAction::ActivateTile { id: layers_tile } }).unwrap();
+            h.publish(&enrich);
+            h.sync(&enrich);
+            assert!(matches!(h.session.state().customization.drawer.as_ref().map(|d| (d.anchor, d.dismissal)), Some((DrawerAnchor::Phone { .. }, DrawerDismissal::OutsideContact))));
+
+            let rect = {
+                let layout = h.host.latest_layout();
+                match opener {
+                    PhoneOpener::MenuTile => {
+                        let id = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+                            .find(|t| t.kind == PhoneTileKind::Menu).unwrap().id;
+                        layout.hits.iter().find_map(|(r, hit)| (layout.parts.phone(*hit) == Some(PhonePart::Tile(id))).then_some(*r)).expect("phone menu tile")
+                    }
+                    PhoneOpener::OneFingerDragTile => {
+                        let id = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+                            .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::OneFingerDrag })).unwrap().id;
+                        layout.hits.iter().find_map(|(r, hit)| (layout.parts.phone(*hit) == Some(PhonePart::Tile(id))).then_some(*r)).expect("phone OneFingerDrag tile")
+                    }
+                    PhoneOpener::CanvasBarMenu => layout.hits.iter().find_map(|(r, hit)| {
+                        (layout.parts.with_overlay(*hit, |p| matches!(p, OverlayPart::CanvasBarMenu { enabled: true, .. })) == Some(true)).then_some(*r)
+                    }).expect("phone canvas bar menu"),
+                    PhoneOpener::SettingsBarMenu => layout.hits.iter_entries().find_map(|(r, _, owner, hit)| {
+                        (matches!(owner, ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings))
+                            && matches!(layout.parts.panel(*hit)?.1, PanelPart::Menu { .. }))
+                        .then_some(*r)
+                    }).expect("phone settings bar dropdown"),
+                }
+            };
+            h.click(rect, &enrich);
+            assert!(h.session.state().customization.drawer.is_none(), "Phone x {opener:?}: outside opener must close phone sheet");
+            match opener {
+                PhoneOpener::MenuTile | PhoneOpener::OneFingerDragTile => {
+                    assert!(h.session.state().phone.menu, "Phone x {opener:?}: phone menu must open");
+                }
+                PhoneOpener::CanvasBarMenu | PhoneOpener::SettingsBarMenu => {
+                    assert!(h.host.popup_open() && h.last_popup_fact, "Phone x {opener:?}: popup must open and report popup_open = true");
+                }
+            }
+        }
+
+        let vp = [844.0_f32, 390.0_f32];
+        let mut session = UiSession::blank_localized(StubRenderer, [844, 390], Platform::Android, Localizer::shared(UiLanguage::English)).unwrap();
+        let mut layout = WorkspacePreset::Illustrator.layout(Platform::Android);
+        layout.phone_grid = Some(WorkspacePreset::Illustrator.phone_grid_from(1));
+        let capture = WorkspaceCapture::from_template(&layout).unwrap();
+        let _ = session.adopt_workspace(PreparedWorkspace::new(capture).unwrap()).unwrap();
+        let _ = session.finish_workspace_startup();
+        session.set_host_attention(true);
+        session.set_viewport(vp, [vp[0] as u32, vp[1] as u32]).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Android);
+        let s0 = snap(&mut session, None, 1);
+        host.update_snapshot(s0.clone(), 0);
+        let mut ph = Harness { session, host, snap: s0, vp, seq: 1, now: 0, last_popup_fact: false, desktop: false };
+        ph.sync(&enrich);
+        let layers_tile = ph.snap.phone_bar.as_deref().unwrap().tiles.iter()
+            .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Layers })).unwrap().id;
+        ph.session.dispatch(UiAction::Phone { action: layer_ui::PhoneAction::ActivateTile { id: layers_tile } }).unwrap();
+        ph.publish(&enrich);
+        ph.sync(&enrich);
+        let sheet_scroll = ph.host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+            (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(_), Panel::Layers))
+                && matches!(ph.host.latest_layout().parts.panel(*hit)?.1, PanelPart::ScrollArea { .. }))
+            .then_some(*r)
+        }).expect("phone sheet scroll area");
+        ph.click(ctk_scene::Rect::new(sheet_scroll.x + sheet_scroll.width * 0.5, sheet_scroll.y + sheet_scroll.height * 0.5, 2.0, 2.0), &enrich);
+        assert!(ph.session.state().customization.drawer.is_some(), "Phone: press inside sheet keeps it open");
+
+        let phone_blend = ph.host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
+            (matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(_), Panel::Layers))
+                && matches!(ph.host.latest_layout().parts.panel(*hit)?.1, PanelPart::LayerBlendButton { .. }))
+            .then_some(*r)
+        }).expect("phone sheet blend button");
+        ph.click(phone_blend, &enrich);
+        assert!(ph.session.state().customization.drawer.is_some(), "Phone: opening blend dropdown keeps sheet open");
+        assert!(ph.host.popup_open(), "Phone: blend menu open");
+        let item_rect = ph.host.active_menu_popup().unwrap().items.iter()
+            .find(|i| i.enabled && !i.heading && i.action.is_some()).unwrap().rect;
+        let pick = ph.host.popup_pointer_click(ph.host.menu_row_center(item_rect));
+        ph.apply_outcome(pick, &enrich);
+        assert!(ph.session.state().customization.drawer.is_some(), "Phone: picking blend item keeps sheet open");
+
+        ph.click(phone_blend, &enrich);
+        assert!(ph.host.popup_open(), "Phone: blend menu reopened");
+        let menu_tile = ph.snap.phone_bar.as_deref().unwrap().tiles.iter()
+            .find(|t| t.kind == PhoneTileKind::Menu).unwrap().id;
+        let menu_rect = ph.host.latest_layout().hits.iter()
+            .find_map(|(r, hit)| (ph.host.latest_layout().parts.phone(*hit) == Some(PhonePart::Tile(menu_tile))).then_some(*r))
+            .expect("phone menu tile");
+        ph.click(menu_rect, &enrich);
+        assert!(ph.session.state().customization.drawer.is_some(), "Phone: press while blend menu is open keeps sheet open");
+        assert!(!ph.host.popup_open() && !ph.last_popup_fact, "Phone: blend menu dismissed and session notified");
     }
 
 }

@@ -134,6 +134,8 @@ pub struct ChromeFacts {
     /// Native tool-tile DND only. DragWorkspace owns its own Zen lifecycle.
     pub dragging: bool,
     pub popup_open: bool,
+    #[serde(default)]
+    pub opens_popup: bool,
     /// Actual animated columns from shared layout, for outside contact.
     #[serde(default)]
     pub expanded_panel: Option<crate::PanelExpansion>,
