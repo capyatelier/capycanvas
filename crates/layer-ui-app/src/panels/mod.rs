@@ -228,6 +228,7 @@ pub(crate) struct PanelEventCtx<'a> {
     pub panel_mount: MountId, pub is_primary: bool, pub phone_active: bool,
     pub snapshot: Option<&'a UiSnapshot>, pub hits: &'a SceneHits, pub parts: &'a ScenePartTables,
     pub scroll_offsets: &'a [ScrollHitOffset], pub scroll_bindings: &'a ScrollBindings,
+    pub outer_scroll: Option<&'a mut ScrollView>,
     pub scale: f32, pub double_click: ctk::DoubleClickPolicy, pub next_action_seq: &'a mut u64,
     pub bubbles: &'a mut layer_ui_kit::components::bubble::BubbleInteraction,
 }
@@ -657,6 +658,9 @@ impl PanelRegistry {
     }
     pub(crate) fn has_toolbar_contact(&self, mount: MountId) -> bool {
         self.instances.get(&mount).is_some_and(|i| matches!(&i.body, PanelBody::Toolbar(t) if t.has_toolbar_contact()))
+    }
+    pub(crate) fn palettes_history_expanded(&self, slot: PanelSlot) -> bool {
+        self.instances.values().any(|i| i.slot == slot && matches!(&i.body, PanelBody::Palettes(p) if p.history_expanded()))
     }
 
     pub(crate) fn invalidate_brush_context(&mut self) -> bool {

@@ -19,9 +19,9 @@ use layer_ui_kit::components::form::{
     paint_reorder_feedback, paint_reorder_grip,
 };
 use layer_ui_kit::components::header::{
-    CanvasBarButtonDraw, canvas_bar_color_track_rects, canvas_bar_control_rect,
-    canvas_bar_count_rects, canvas_bar_tile_rect, canvas_bar_tone_rects, levels_t_for_x,
-    paint_bar_page_dots, paint_canvas_bar_button, paint_canvas_bar_caption,
+    CanvasBarButtonDraw, canvas_bar_color_track_rects_in, canvas_bar_control_rect,
+    canvas_bar_control_rect_in, canvas_bar_count_rects, canvas_bar_tile_rect, canvas_bar_tone_rects, levels_t_for_x,
+    paint_bar_page_dots_in, paint_canvas_bar_button, paint_canvas_bar_caption,
     paint_canvas_bar_color_dot, paint_canvas_bar_color_swatch, paint_canvas_bar_levels_plot,
     paint_canvas_bar_separator, paint_canvas_bar_tone_swatch, paint_canvas_bar_track_pill,
 };
@@ -142,6 +142,7 @@ struct BarEntrySlot {
     bar: Rect,
     rect: Rect,
     compact: bool,
+    paged: bool,
     row_idx: usize,
 }
 
@@ -331,10 +332,10 @@ impl ToolSettingsPanel {
             let paged = page.filter(|_| paged_group.iter().any(|s| s == &entry.id));
             let id = paged.map_or(entry.id.as_str(), |p| paged_group[p].as_str());
             if let Some(item) = bar.items.iter().find(|i| i.setting_id() == Some(id)) {
-                self.paint_bar_entry(ctx, bar.context, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, row_idx: idx }, item);
+                self.paint_bar_entry(ctx, bar.context, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, paged: !ctx.settings_bar_floating && paged.is_some(), row_idx: idx }, item);
             }
             if let Some(p) = paged {
-                paint_bar_page_dots(&mut ctx.paint, ctx.theme, slot_rect, p, paged_group.len());
+                paint_bar_page_dots_in(&mut ctx.paint, ctx.theme, slot_rect, p, paged_group.len(), !ctx.settings_bar_floating);
             }
         }
         let more_r = layer_ui_kit::bounds_to_rect(fit.more).translate(body.x, body.y);
@@ -354,7 +355,7 @@ impl ToolSettingsPanel {
                 if item.separated {
                     paint_canvas_bar_separator(&mut ctx.paint, ctx.theme, slot_rect.x, slot_rect.y, slot_rect.height, 1.0);
                 }
-                self.paint_bar_entry(ctx, bar.context, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, row_idx: fit.items.len() + idx }, item);
+                self.paint_bar_entry(ctx, bar.context, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, paged: false, row_idx: fit.items.len() + idx }, item);
             }
         }
     }
@@ -670,13 +671,13 @@ impl ToolSettingsPanel {
             }
             (_, ToolOption::Numeric(setting)) => {
                 let icon = (face == Some(CanvasBarFace::ScalarGlyph)).then(|| item.icon.unwrap_or_else(|| layer_ui::tool_setting_icon(setting.id)));
-                self.controls.paint_field(ctx, None, row_idx, slot_rect, ToolField::Number(setting, ToolNumberStyle::Bar { icon }, None), None);
+                self.controls.paint_field(ctx, None, row_idx, slot_rect, ToolField::Number(setting, ToolNumberStyle::bar(icon, slot.paged), None), None);
             }
             (_, ToolOption::Range { label, bounds: [lo, hi], .. }) => {
-                self.controls.paint_field(ctx, None, row_idx, canvas_bar_control_rect(slot_rect, ctx.theme), ToolField::Range(label, [lo, hi], false), None);
+                self.controls.paint_field(ctx, None, row_idx, canvas_bar_control_rect_in(slot_rect, ctx.theme, slot.paged), ToolField::Range(label, [lo, hi], false), None);
             }
             (_, ToolOption::Gradient(control)) => {
-                self.gradient.paint_strip(ctx, GradientBarGeometry::inset(canvas_bar_control_rect(slot_rect, ctx.theme)), control, !control.disabled);
+                self.gradient.paint_strip(ctx, GradientBarGeometry::inset(canvas_bar_control_rect_in(slot_rect, ctx.theme, slot.paged)), control, !control.disabled);
             }
             (Some(CanvasBarFace::Caption), _) => {
                 paint_canvas_bar_caption(&mut ctx.paint, ctx.theme, slot_rect, &item.label);
@@ -704,14 +705,14 @@ impl ToolSettingsPanel {
             (Some(CanvasBarFace::ColorTrack(kind)), ToolOption::Property { layer, epoch, trial_serial, control, .. }) => {
                 let PropertyKind::Number { numeric } = &control.kind else { return };
                 let prop = super::properties::PropertyBinding { layer: *layer, epoch: *epoch, trial_serial: *trial_serial, control, enabled: !control.disabled };
-                let bound = prop.number(numeric, &control.label, ToolNumberStyle::ColorTrack(kind), false);
+                let bound = prop.number(numeric, &control.label, ToolNumberStyle::color_track(kind, slot.paged), false);
                 let (id, raw) = (bound.id.clone(), bound.value);
                 self.controls.paint_number(ctx, slot_rect, bound);
                 if prop.enabled && self.sliders.is_dragging() {
                     let (value, _, _, state) = ctx.slider_eval(&id, numeric, raw);
                     if state.is_pressed() {
                         let text = numeric.compact_text(f64::from(value));
-                        let track_r = canvas_bar_color_track_rects(slot_rect, ctx.theme, numeric).0;
+                        let track_r = canvas_bar_color_track_rects_in(slot_rect, ctx.theme, numeric, slot.paged).0;
                         let vp = Rect::from_size(ctx.viewport);
                         ctx.with_overlay(|ctx| {
                             paint_canvas_bar_track_pill(&mut ctx.paint, ctx.theme, bar_rect, track_r, vp, &control.label, &text);
@@ -727,7 +728,7 @@ impl ToolSettingsPanel {
                     PropertyKind::Number { numeric } => {
                         let icon = if face == Some(CanvasBarFace::ScalarGlyph) { item.icon.or(Some("settings")) } else { None };
                         let label = if item.label.is_empty() { control.label.as_str() } else { item.label.as_ref() };
-                        self.controls.paint_number(ctx, slot_rect, prop.number(numeric, label, ToolNumberStyle::Bar { icon }, false));
+                        self.controls.paint_number(ctx, slot_rect, prop.number(numeric, label, ToolNumberStyle::bar(icon, slot.paged), false));
                     }
                     PropertyKind::Toggle => {
                         let (on, action) = prop.toggle();
@@ -838,8 +839,10 @@ impl ToolSettingsPanel {
             out.consumed = true;
             out.rebuild = true;
         }
-        self.captured_context = None;
-        self.controls.revision = self.controls.revision.wrapping_add(1);
+        let had_capture = self.captured_context.take().is_some();
+        if had_capture || out.rebuild || out.consumed || !out.ops.is_empty() {
+            self.controls.revision = self.controls.revision.wrapping_add(1);
+        }
         out
     }
 
@@ -1394,7 +1397,7 @@ impl NumericPanelControls {
         let BoundNumber { id, label, tooltip, numeric, value, style, dynamics, reset, enabled } = control;
         let (value, fill, mut text, mut state) = ctx.slider_eval(&id, numeric, value);
         let compact = matches!(style, ToolNumberStyle::Compact { .. });
-        if compact || matches!(style, ToolNumberStyle::Bar { .. } | ToolNumberStyle::ColorTrack(_)) { text = numeric.compact_text(f64::from(value)); }
+        if compact || style.is_bar() || style.is_color_track() { text = numeric.compact_text(f64::from(value)); }
         let readout = ctx.scoped_node(slider_input_node_id(ctx.panel, &id));
         let part = PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value, bar_track: None };
         let editor = bind.then(|| self.state.editing_field(&id)).flatten();
@@ -1444,8 +1447,8 @@ impl NumericPanelControls {
             }
         }
         if !enabled || !bind { return None; }
-        let accessible = if matches!(style, ToolNumberStyle::Inline | ToolNumberStyle::Bar { .. } | ToolNumberStyle::ColorTrack(_)) { layout.hit_rect } else { track };
-        let is_bar = matches!(style, ToolNumberStyle::Bar { .. });
+        let accessible = if matches!(style, ToolNumberStyle::Inline) || style.is_bar() || style.is_color_track() { layout.hit_rect } else { track };
+        let is_bar = style.is_bar();
         let slider_part = layout.track_rect.map(|_| {
             let surface = if is_bar {
                 super::SliderSurface::Bar
@@ -1463,7 +1466,7 @@ impl NumericPanelControls {
         if layout.track_rect.is_some() {
             ctx.parts.declare_tip(&PanelPartKey::Slider(id.clone()), tooltip);
         }
-        if matches!(style, ToolNumberStyle::Bar { .. } | ToolNumberStyle::ColorTrack(_)) {
+        if style.is_bar() || style.is_color_track() {
             ctx.parts.declare_tip(&PanelPartKey::NumericReadout(id.clone()), tooltip);
         }
         if !layout.label_rect.is_empty() {

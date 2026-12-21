@@ -80,13 +80,25 @@ fn phone_grid_geometry_handles_portrait_landscape_swap_and_desktop_window_pill()
     assert!(p.empty_cells.is_empty());
     assert_eq!(p.tiles[0], Bounds { x: 12., y: 40., width: 48., height: 48. });
     assert_eq!(p.tiles[6], Bounds { x: 12., y: 90., width: 48., height: 48. });
-    assert_eq!(p.slider_edge, Edge::Left);
+    assert_eq!(p.slider_edge, Edge::Right);
     assert!(p.sliders_peek);
-    assert_eq!(p.size.x, -20.);
-    assert_eq!(p.size_active.x, 8.);
-    assert_eq!(p.strength.x, -20.);
-    assert_eq!(p.strength_active.x, 8.);
+    assert_eq!(p.size.x, 370.);
+    assert_eq!(p.size_active.x, 342.);
+    assert_eq!(p.strength.x, 370.);
+    assert_eq!(p.strength_active.x, 342.);
     assert_eq!(p.strength.y - (p.size.y + p.size.height), 12.);
+
+    s.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }).unwrap();
+    let p_swapped = s.phone_layout().unwrap();
+    assert!(!p_swapped.landscape && p_swapped.swapped);
+    assert_eq!(p_swapped.grid, Bounds { x: 12., y: 40., width: 298., height: 98. });
+    assert_eq!(p_swapped.slider_edge, Edge::Left);
+    assert!(p_swapped.sliders_peek);
+    assert_eq!(p_swapped.size.x, -20.);
+    assert_eq!(p_swapped.size_active.x, 8.);
+    assert_eq!(p_swapped.strength.x, -20.);
+    assert_eq!(p_swapped.strength_active.x, 8.);
+    s.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }).unwrap();
 
     s.set_viewport([844., 390.], [844, 390]).unwrap();
     s.dispatch(phone_metrics([844, 390], [32., 0., 0., 0.], [32., 0., 0., 0.], [44.; 4], [0.; 4], false, 0.)).unwrap();
@@ -266,6 +278,9 @@ fn android_exclusion_rects_follow_selective_claims_and_budget_table() {
 
     let mut short = phone_session_for(Platform::Android, WorkspacePreset::Painter, [240, 300]);
     short.dispatch(phone_metrics([240, 300], [0.; 4], [0.; 4], [0.; 4], [24., 0., 24., 0.], true, 0.)).unwrap();
+    let sp_default = short.phone_layout().unwrap();
+    assert!(!sp_default.landscape && sp_default.slider_edge == Edge::Right);
+    short.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }).unwrap();
     let sp = short.phone_layout().unwrap();
     assert!(!sp.landscape && sp.slider_edge == Edge::Left);
     assert!(sp.size.height > 0. && sp.size.height + sp.strength.height < 200.);
@@ -278,11 +293,13 @@ fn android_exclusion_rects_follow_selective_claims_and_budget_table() {
     let mut uncapped_thumb = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 844]);
     uncapped_thumb.dispatch(phone_metrics([390, 844], [0., 32., 0., 0.], [0., 32., 0., 0.], [0.; 4], [24., 0., 24., 0.], false, 0.)).unwrap();
     let up = uncapped_thumb.phone_layout().unwrap();
+    assert_eq!(up.slider_edge, Edge::Right);
     let near_top = up.size.y + 8.;
     let near_bot = up.strength.y + up.strength.height - 8.;
     let uncapped_rects = up.android_exclusion_rects(false, true, [near_top, near_bot], 1.0);
-    assert!(contains_point(&uncapped_rects, [10., up.size.y - 10.]), "uncapped claims 48 dp thumb band extending above rail start");
-    assert!(contains_point(&uncapped_rects, [10., up.strength.y + up.strength.height + 10.]), "uncapped claims 48 dp thumb band extending below rail end");
+    assert!(contains_point(&uncapped_rects, [380., up.size.y - 10.]), "uncapped claims 48 dp thumb band extending above rail start");
+    assert!(contains_point(&uncapped_rects, [380., up.strength.y + up.strength.height + 10.]), "uncapped claims 48 dp thumb band extending below rail end");
+    assert!(!contains_point(&uncapped_rects, [10., up.size.y + 20.]), "opposite left edge stays free for Back below grid");
 
     for scale in [2.0_f32, 2.625, 3.0] {
         let mut frac = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 844]);
@@ -659,9 +676,10 @@ fn phone_safe_area_and_short_windows_prevent_unsafe_or_overlapping_rails() {
     square.try_mutate_session(|m| m.workspace.layout.insert_phone_tools(WorkspacePreset::Painter, None, &extra)).unwrap();
     let p = square.phone_layout().unwrap();
     assert_eq!(p.tiles.len(), PhoneLayout::MAX_TILES);
-    assert_eq!(p.size, Bounds::default());
-    assert_eq!(p.strength, Bounds::default());
-    assert!(p.android_exclusion_rects(false, true, [160., 240.], 1.0).iter().all(|r| r.y >= p.grid.y - 0.5 && r.y + r.height <= p.grid.y + p.grid.height + 0.5));
+    assert_eq!(p.slider_edge, Edge::Right);
+    assert!(p.size.height >= 64. && p.strength.height >= 64.);
+    assert!(p.size_active.x >= p.grid.x + p.grid.width + PhoneLayout::CAMERA_MARGIN - 0.5);
+    assert!(p.strength.y + p.strength.height <= 320. - PhoneLayout::SIDE_MARGIN + 0.5);
 
     let short_land = phone_session_for(Platform::Android, WorkspacePreset::Painter, [800, 140]);
     let lp = short_land.phone_layout().unwrap();
@@ -672,9 +690,10 @@ fn phone_safe_area_and_short_windows_prevent_unsafe_or_overlapping_rails() {
     swapped_sq.try_mutate_session(|m| m.workspace.layout.insert_phone_tools(WorkspacePreset::Painter, None, &extra)).unwrap();
     swapped_sq.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }).unwrap();
     let sp = swapped_sq.phone_layout().unwrap();
-    assert!(sp.size.height >= 64. && sp.strength.height >= 64.);
-    assert!(sp.size_active.x >= sp.grid.x + sp.grid.width + PhoneLayout::CAMERA_MARGIN - 0.5);
-    assert!(sp.strength.y + sp.strength.height <= 320. - PhoneLayout::SIDE_MARGIN + 0.5);
+    assert_eq!(sp.slider_edge, Edge::Left);
+    assert_eq!(sp.size, Bounds::default());
+    assert_eq!(sp.strength, Bounds::default());
+    assert!(sp.android_exclusion_rects(false, true, [160., 240.], 1.0).iter().all(|r| r.y >= sp.grid.y - 0.5 && r.y + r.height <= sp.grid.y + sp.grid.height + 0.5));
 }
 
 #[test]
@@ -889,16 +908,19 @@ fn phone_sheet_policy_atomic_exclusivity_edge_mask_and_filter_coverage() {
     assert!(!PhoneLayout::sliders_suppressed(Some(CanvasBarKind::Guide), false));
 
     let thumbs = [p.size.y + 40., p.strength.y + 40.];
+    let slider_x = if p.slider_edge == Edge::Left { 10. } else { p.viewport[0] - 10. };
+    let other_x = if p.slider_edge == Edge::Left { p.viewport[0] - 10. } else { 10. };
     let visible_mask = p.edge_mask(true, thumbs);
-    assert!(visible_mask.blocks_point([10., thumbs[0]]));
+    assert!(visible_mask.blocks_point([slider_x, thumbs[0]]));
+    assert!(!visible_mask.blocks_point([other_x, thumbs[0]]));
     assert!(visible_mask.blocks_point([p.grid.x + 10., p.grid.y + 10.]));
     let hidden_mask = p.edge_mask(false, thumbs);
     assert_eq!(hidden_mask.rails, [Bounds::default(); 2]);
     assert_eq!(hidden_mask.thumbs, [Bounds::default(); 2]);
-    assert!(!hidden_mask.blocks_point([10., thumbs[0]]));
+    assert!(!hidden_mask.blocks_point([slider_x, thumbs[0]]));
     assert!(hidden_mask.blocks_point([p.grid.x + 10., p.grid.y + 10.]));
     let hidden_excl = p.android_exclusion_rects(false, false, thumbs, 2.0);
-    assert!(hidden_excl.iter().all(|r| !r.contains(10., thumbs[0])));
+    assert!(hidden_excl.iter().all(|r| !r.contains(slider_x, thumbs[0])));
 
     let filter_bar = Bounds { x: 20., y: 800., width: 350., height: 36. };
     assert!(p.filter_try_covered_by_sheet(menu_pol.layout.open, filter_bar));
@@ -1361,8 +1383,8 @@ fn phone_resting_sliders_stay_usable_under_side_gesture_insets_and_snapshot_proj
     let mut snap = crate::UiSnapshot::from_state(&s.state, UiChange::default(), 0);
 
     for (swapped, expected_rail_x, expected_thumb_x) in [
-        (false, 0.0_f32, 0.0_f32),
-        (true, 412.0 - PhoneLayout::SLIDER_PEEK, 412.0 - crate::PHONE_SLIDER_TOUCH_HIT),
+        (false, 412.0 - PhoneLayout::SLIDER_PEEK, 412.0 - crate::PHONE_SLIDER_TOUCH_HIT),
+        (true, 0.0_f32, 0.0_f32),
     ] {
         if s.state.phone.swapped != swapped {
             let ch = s.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }).unwrap();
@@ -1530,6 +1552,75 @@ fn phone_workspace_switch_reconciliation_commits_and_refuses_in_layer_ui() {
             outcome: PhoneWorkspaceSwitchOutcome::Refused,
         })
     );
+}
+
+#[test]
+fn web_phone_menu_footer_includes_fullscreen_with_view_menu_parity_and_native_hosts_omit_it() {
+    let find_fullscreen = |items: &[crate::ContextMenuItem]| {
+        items
+            .iter()
+            .find(|item| item.action == Some(UiAction::Invoke { command: CommandId::Fullscreen }))
+            .cloned()
+    };
+
+    for platform in [Platform::Web, Platform::WebApple] {
+        let mut s = phone_session_for(platform, WorkspacePreset::Painter, [390, 844]);
+        let view_menu = s.application_menu(ApplicationMenu::View);
+        let view_items: Vec<_> = view_menu.sections.into_iter().flatten().collect();
+        let view_fs = find_fullscreen(&view_items).expect("View menu contains Full Screen on web");
+
+        let strip = s.phone_menu().expect("phone menu").strip;
+        let strip_fs = find_fullscreen(&strip).expect("web phone menu footer contains Full Screen");
+        assert_eq!(strip_fs.action, view_fs.action);
+        assert_eq!(strip_fs.label, view_fs.label);
+        assert_eq!(strip_fs.enabled, view_fs.enabled);
+        assert_eq!(strip_fs.selected, Some(false));
+        assert_eq!(strip_fs.selected, view_fs.selected);
+        assert_eq!(strip_fs.icon.as_deref(), Some("layer-fullscreen-enter-symbolic"));
+        assert_eq!(strip_fs.tooltip.as_deref(), Some(view_fs.label.as_str()));
+
+        s.dispatch(strip_fs.action.clone().unwrap()).unwrap();
+        let req_id = s
+            .state
+            .requests
+            .iter()
+            .find_map(|req| matches!(req.kind, HostRequestKind::SetFullscreen { fullscreen: true }).then_some(req.id))
+            .expect("activating footer Full Screen requests fullscreen entry");
+        s.dispatch(UiAction::CompleteRequest { id: req_id, error: None }).unwrap();
+        s.dispatch(UiAction::WindowFullscreen { fullscreen: true }).unwrap();
+
+        let view_fs_on = find_fullscreen(
+            &s.application_menu(ApplicationMenu::View).sections.into_iter().flatten().collect::<Vec<_>>(),
+        )
+        .expect("View Full Screen active");
+        let strip_fs_on = find_fullscreen(&s.phone_menu().expect("phone menu").strip)
+            .expect("footer Full Screen active");
+        assert_eq!(strip_fs_on.selected, Some(true));
+        assert_eq!(strip_fs_on.selected, view_fs_on.selected);
+        assert_eq!(strip_fs_on.icon.as_deref(), Some("layer-fullscreen-exit-symbolic"));
+        assert_eq!(strip_fs_on.label, view_fs_on.label);
+
+        s.dispatch(strip_fs_on.action.clone().unwrap()).unwrap();
+        assert!(
+            s.state
+                .requests
+                .iter()
+                .any(|req| matches!(req.kind, HostRequestKind::SetFullscreen { fullscreen: false })),
+            "activating checked footer Full Screen requests fullscreen exit",
+        );
+    }
+
+    for platform in [Platform::Android, Platform::Ios, Platform::Gtk] {
+        let s = phone_session_for(platform, WorkspacePreset::Painter, [390, 844]);
+        let strip = s.phone_menu().expect("phone menu").strip;
+        assert!(
+            find_fullscreen(&strip).is_none(),
+            "{platform:?} phone menu footer must not contain Full Screen",
+        );
+    }
+    for platform in [Platform::Mac, Platform::Windows] {
+        assert!(!crate::phone::phone_menu_footer_commands(platform).contains(&CommandId::Fullscreen));
+    }
 }
 
 include!("phone_restore_tests.rs");

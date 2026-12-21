@@ -1963,7 +1963,7 @@ const DECAY_DROP: f32 = 0.15;
 pub fn scroll_settle_spec(max_scroll_y: f32, edge: crate::settle::Zone) -> crate::SettleSpec {
     crate::SettleSpec {
         free: [0.0, max_scroll_y.max(0.0)], below: edge, above: edge, detents: Vec::new(), snaps: crate::SnapPoints::Range,
-        spring: crate::settle::CAROUSEL_SPRING, fling_velocity: 0.0, deceleration: SCROLL_DECELERATION,
+        spring: crate::settle::CAROUSEL_SPRING, fling_velocity: 0.0, deceleration: SCROLL_DECELERATION, no_overshoot: false,
     }
 }
 

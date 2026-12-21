@@ -56,7 +56,6 @@ pub fn phone_slider_layout(layout: &PhoneLayout, rect: Rect, fill: f32) -> Phone
         rect,
         phone_slider_interaction_rect(layout),
         fill,
-        layout.slider_stretch_distance(),
     )
 }
 
@@ -195,6 +194,7 @@ pub struct PhoneGridNeighbor<'a> {
     pub tile_rects: &'a [Rect],
     pub color_pair: Option<ColorPair>,
     pub transform: TransformId,
+    pub offset: [f32; 2],
 }
 
 pub struct PhoneBarContent<'a> {
@@ -202,6 +202,7 @@ pub struct PhoneBarContent<'a> {
     pub view: &'a PhoneBarView,
     pub reorder: Option<PhoneGridReorder>,
     pub grid_transform: Option<TransformId>,
+    pub grid_offset: [f32; 2],
     pub neighbor_grid: Option<PhoneGridNeighbor<'a>>,
     pub color_pair: Option<ColorPair>,
     pub chrome: WindowChromeState,
@@ -242,9 +243,11 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
     let mut children = Vec::new();
 
     let mut painted = Rect::ZERO;
+    let mut a11y_rect = Rect::ZERO;
     if let Some(neighbor) = &content.neighbor_grid
         && !neighbor.grid_rect.is_empty()
     {
+        painted = painted.union(neighbor.grid_rect.translate(neighbor.offset[0], neighbor.offset[1]));
         out.with_transform(neighbor.transform, |out| {
             paint_phone_grid_content(
                 out,
@@ -264,7 +267,9 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
 
     let grid_rect = bounds_to_rect(layout.grid);
     if !grid_rect.is_empty() {
-        painted = painted.union(grid_rect);
+        let [gx, gy] = content.grid_offset;
+        painted = painted.union(grid_rect.translate(gx, gy));
+        a11y_rect = a11y_rect.union(grid_rect);
         let tile_rects = phone_grid_tile_rects(layout, content.view.tiles.len(), content.reorder);
         let lifted = content.reorder.map(|drag| drag.from).filter(|&i| i < tile_rects.len());
         let lifted_removing = content.reorder.is_some_and(|drag| drag.removing);
@@ -272,10 +277,31 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
             && let Some(&rect) = tile_rects.get(index)
             && !rect.is_empty()
         {
-            painted = painted.union(rect);
+            painted = painted.union(rect.translate(gx, gy));
+            a11y_rect = a11y_rect.union(rect);
         }
 
         let mut paint_active_grid = |out: &mut PaintCtx<'_, LocalHit, O>| {
+            if layout.hidden {
+                for (tile_view, &rect) in content.view.tiles.iter().zip(tile_rects.iter()) {
+                    if rect.is_empty() {
+                        continue;
+                    }
+                    out.record_damage(rect);
+                    let state = bind_grid_tile(out, &mut controls, &mut children, tile_view, rect)
+                        .with(Interaction::DISABLED, !tile_view.enabled);
+                    super::paint_zen_button(
+                        out,
+                        theme,
+                        rect,
+                        tile_view.icon.unwrap_or("menu"),
+                        layout.capy_icon,
+                        state,
+                        1.0,
+                    );
+                }
+                return;
+            }
             let grid_radii = phone_grid_radii(grid_rect, theme);
             let grid_hit = controls.hit(PhonePart::Grid);
             let grid_node = out.hit_unconditional_shaped(
@@ -321,6 +347,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
             out.window_drag_hit(pill, controls.hit(PhonePart::Title));
         }
         painted = painted.union(pill);
+        a11y_rect = a11y_rect.union(pill);
     }
 
     let window_controls = WindowControls {
@@ -344,6 +371,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
             }
             window_controls.paint_button(out, theme, button, rect, state);
             painted = painted.union(rect);
+            a11y_rect = a11y_rect.union(rect);
         }
     });
 
@@ -351,7 +379,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
     if out.declares_a11y() && !children.is_empty() {
         let label = content.loc.text(MessageId::NATIVE_HEADER_APPLICATION_HEADER);
         out.a11y(Some(DRAWING_WORKSPACE_ROOT_NODE_ID), PHONE_BAR_NODE_ID, || {
-            container_node(Role::Toolbar, "phone-bar", label.as_ref(), ak_rect(painted), children)
+            container_node(Role::Toolbar, "phone-bar", label.as_ref(), ak_rect(a11y_rect), children)
         });
     }
     controls.parts
@@ -552,6 +580,34 @@ mod tests {
         }
     }
 
+    fn test_phone_layout(viewport: [f32; 2], swapped: bool) -> PhoneLayout {
+        let dock = DockLayout::default();
+        PhoneLayout::resolve(
+            &dock,
+            WorkspacePreset::Painter,
+            viewport,
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 2],
+            [0; 2],
+            swapped,
+            false,
+        )
+        .expect("phone layout")
+    }
+
+    fn test_phone_bar_view(tiles: Vec<PhoneTileView>, tool_settings_bar: bool) -> PhoneBarView {
+        PhoneBarView {
+            tiles,
+            tools: Vec::new(),
+            capy: std::sync::Arc::from("Capy"),
+            menu: std::sync::Arc::from("Menu"),
+            tool_settings_bar,
+            settings_bar_reference: None,
+        }
+    }
+
     #[test]
     fn pager_grid_transform_isolates_grid_and_neighbor_from_sliders_and_window_controls() {
         let theme = CapyTheme::dark_default();
@@ -574,17 +630,14 @@ mod tests {
             false,
         )
         .expect("phone layout");
-        let view = PhoneBarView {
-            tiles: vec![
+        let view = test_phone_bar_view(
+            vec![
                 sample_tile(1, PhoneTileKind::Capy, "capy"),
                 sample_tile(2, PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush }), "tool-brush"),
                 sample_tile(3, PhoneTileKind::Menu, "menu"),
             ],
-            tools: Vec::new(),
-            capy: std::sync::Arc::from("Capy"),
-            menu: std::sync::Arc::from("Menu"),
-            tool_settings_bar: true,
-        };
+            true,
+        );
         let neighbor_tiles = vec![
             sample_tile(10, PhoneTileKind::Capy, "capy"),
             sample_tile(11, PhoneTileKind::Menu, "menu"),
@@ -601,12 +654,14 @@ mod tests {
             view: &view,
             reorder: None,
             grid_transform: Some(grid_tx),
+            grid_offset: [0.0, 0.0],
             neighbor_grid: Some(PhoneGridNeighbor {
                 grid_rect: bounds_to_rect(n_grid),
                 tiles: &neighbor_tiles,
                 tile_rects: &n_tile_rects,
                 color_pair: None,
                 transform: neighbor_tx,
+                offset: [390.0, 0.0],
             }),
             color_pair: None,
             chrome: WindowChromeState::default(),
@@ -722,17 +777,14 @@ mod tests {
             true,
         )
         .expect("portrait layout");
-        let view = PhoneBarView {
-            tiles: vec![
+        let view = test_phone_bar_view(
+            vec![
                 sample_tile(1, PhoneTileKind::Capy, "capy"),
                 sample_tile(2, PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush }), "tool-brush"),
                 sample_tile(3, PhoneTileKind::Menu, "menu"),
             ],
-            tools: Vec::new(),
-            capy: std::sync::Arc::from("Capy"),
-            menu: std::sync::Arc::from("Menu"),
-            tool_settings_bar: true,
-        };
+            true,
+        );
         let ghost = Rect::new(120.0, 140.0, 48.0, 48.0);
         let reordered = phone_grid_tile_rects(
             &portrait,
@@ -751,6 +803,7 @@ mod tests {
             view: &view,
             reorder: None,
             grid_transform: None,
+            grid_offset: [0.0, 0.0],
             neighbor_grid: None,
             color_pair: None,
             chrome: WindowChromeState::default(),
@@ -824,7 +877,9 @@ mod tests {
         assert_eq!(bar_parts.get(drag_hit.2.local), Some(&PhonePart::Title));
 
         assert_eq!(phone_sliders_translation(&portrait, 0.0), [0.0, 0.0]);
-        assert!(phone_sliders_translation(&portrait, 1.0)[0] < 0.0);
+        assert!(phone_sliders_translation(&portrait, 1.0)[0] > 0.0);
+        let portrait_swapped = test_phone_layout([390.0, 844.0], true);
+        assert!(phone_sliders_translation(&portrait_swapped, 1.0)[0] < 0.0);
 
         let landscape = PhoneLayout::resolve(
             &dock,
@@ -850,30 +905,17 @@ mod tests {
     #[test]
     fn portrait_side_gesture_inset_keeps_resting_track_and_thumb_touch_targets_usable() {
         let theme = CapyTheme::dark_default();
-        let dock = DockLayout::default();
         for swapped in [false, true] {
-            let mut layout = PhoneLayout::resolve(
-                &dock,
-                WorkspacePreset::Painter,
-                [390.0, 844.0],
-                [0.0; 4],
-                [0.0; 4],
-                [0.0; 4],
-                [0.0; 2],
-                [0; 2],
-                swapped,
-                false,
-            )
-            .expect("portrait layout");
+            let mut layout = test_phone_layout([390.0, 844.0], swapped);
             layout.gesture_insets = [24.0, 0.0, 24.0, 0.0];
             layout.safe_content_rect = layer_ui::Bounds { x: 24.0, y: 0.0, width: 342.0, height: 844.0 };
             layout.slider_interaction_rect = layer_ui::Bounds { x: 0.0, y: 0.0, width: 390.0, height: 844.0 };
             if swapped {
-                layout.size_active.x = 390.0 - 24.0 - PhoneLayout::SLIDER_WIDTH;
-                layout.strength_active.x = layout.size_active.x;
-            } else {
                 layout.size_active.x = 24.0;
                 layout.strength_active.x = 24.0;
+            } else {
+                layout.size_active.x = 390.0 - 24.0 - PhoneLayout::SLIDER_WIDTH;
+                layout.strength_active.x = layout.size_active.x;
             }
             let interaction = phone_slider_interaction_rect(&layout);
             assert_eq!(interaction.x, 0.0);
@@ -931,7 +973,7 @@ mod tests {
 
             let touch = ctk::PointerSource::Touch { id: 7 };
             let controller = crate::components::brush_slider::PhoneEdgeSliderController::<layer_ui::ToolbarContext>::new();
-            let visible_x = if swapped { 380.0 } else { 10.0 };
+            let visible_x = if swapped { 10.0 } else { 380.0 };
             let thumb_cy = active_layouts[0].drawn_thumb.y + active_layouts[0].drawn_thumb.height * 0.5;
             let thumb_pt = [visible_x, thumb_cy];
             let track_pt = [visible_x, size_rect.y + 8.0];
@@ -959,16 +1001,13 @@ mod tests {
         let dock = DockLayout::default();
         let order = WindowControlOrder::from_decoration_layout("close:minimize,maximize").expect("split order");
         let metrics = phone_window_control_metrics();
-        let view = PhoneBarView {
-            tiles: vec![
+        let view = test_phone_bar_view(
+            vec![
                 sample_tile(1, PhoneTileKind::Capy, "capy"),
                 sample_tile(2, PhoneTileKind::Menu, "menu"),
             ],
-            tools: Vec::new(),
-            capy: std::sync::Arc::from("Capy"),
-            menu: std::sync::Arc::from("Menu"),
-            tool_settings_bar: false,
-        };
+            false,
+        );
 
         for (shape, expected_btn_w, expected_spacing) in [
             (ctk::WindowControlShape::Disc, HeaderSize::Medium.tile(), WINDOW_CONTROL_SPACING),
@@ -1000,6 +1039,7 @@ mod tests {
                 view: &view,
                 reorder: None,
                 grid_transform: None,
+                grid_offset: [0.0, 0.0],
                 neighbor_grid: None,
                 color_pair: None,
                 chrome,
@@ -1057,30 +1097,14 @@ mod tests {
     fn phone_slider_accessibility_values_do_not_double_units() {
         let theme = CapyTheme::dark_default();
         let loc = Localizer::shared(UiLanguage::English);
-        let dock = DockLayout::default();
-        let layout = PhoneLayout::resolve(
-            &dock,
-            WorkspacePreset::Painter,
-            [390.0, 844.0],
-            [0.0; 4],
-            [0.0; 4],
-            [0.0; 4],
-            [0.0; 2],
-            [0; 2],
-            false,
-            false,
-        )
-        .expect("phone layout");
-        let view = PhoneBarView {
-            tiles: vec![
+        let layout = test_phone_layout([390.0, 844.0], false);
+        let view = test_phone_bar_view(
+            vec![
                 sample_tile(1, PhoneTileKind::Capy, "capy"),
                 sample_tile(2, PhoneTileKind::Menu, "menu"),
             ],
-            tools: Vec::new(),
-            capy: std::sync::Arc::from("Capy"),
-            menu: std::sync::Arc::from("Menu"),
-            tool_settings_bar: false,
-        };
+            false,
+        );
         let (size_fill, size_text) = crate::components::number_row::resolve_slider_fill_and_text(
             &ToolbarNumericBinding::BrushSize.numeric(),
             14.0,
@@ -1098,6 +1122,7 @@ mod tests {
             view: &view,
             reorder: None,
             grid_transform: None,
+            grid_offset: [0.0, 0.0],
             neighbor_grid: None,
             color_pair: None,
             chrome: WindowChromeState::default(),
@@ -1229,5 +1254,162 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn phone_zen_capy_button_matches_desktop_paint_zen_button_in_light_and_dark() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let mut layout = test_phone_layout([390.0, 844.0], false);
+        let zen_rect = Rect::new(PhoneLayout::SIDE_MARGIN, PhoneLayout::SIDE_MARGIN, PhoneLayout::TILE_SIZE, PhoneLayout::TILE_SIZE);
+        layout.hidden = true;
+        layout.grid = crate::theme::rect_to_bounds(zen_rect);
+        layout.tiles = vec![crate::theme::rect_to_bounds(zen_rect)];
+
+        let mut capy_tile = sample_tile(1, PhoneTileKind::Capy, "layer-capy-symbolic");
+        capy_tile.selected = true;
+        let view = test_phone_bar_view(vec![capy_tile], false);
+        let content = PhoneBarContent {
+            layout: &layout,
+            view: &view,
+            reorder: None,
+            grid_transform: None,
+            grid_offset: [0.0, 0.0],
+            neighbor_grid: None,
+            color_pair: None,
+            chrome: WindowChromeState::default(),
+            window_control_order: WindowControlOrder::default(),
+            loc: &loc,
+        };
+        let bar_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let (_, phone_cmds) = capture_local(layout.viewport, |ctx| {
+                let _ = mount_phone_bar(ctx, 0, bar_mount, &theme, &content);
+            });
+            let (_, desktop_cmds) = capture_local(layout.viewport, |ctx| {
+                super::paint_zen_button(
+                    ctx,
+                    &theme,
+                    zen_rect,
+                    "layer-capy-symbolic",
+                    layout.capy_icon,
+                    Interaction::default(),
+                    1.0,
+                );
+            });
+            assert_eq!(phone_cmds, desktop_cmds, "dark={}", theme.palette.dark);
+            assert!(phone_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { rect, .. } if *rect == zen_rect)));
+            let accent = theme.palette.accent.0;
+            let header_sel = theme.palette.header_selection.0;
+            assert!(!phone_cmds.iter().any(|cmd| matches!(
+                cmd,
+                DrawCmd::QuadSdf { fill, .. } if *fill == accent || *fill == header_sel
+            )));
+        }
+    }
+
+    #[test]
+    fn phone_bar_base_rect_covers_translated_active_and_neighbor_grids() {
+        let theme = CapyTheme::dark_default();
+        let loc = Localizer::shared(UiLanguage::English);
+        let layout = test_phone_layout([390.0, 844.0], false);
+        let view = test_phone_bar_view(
+            vec![
+                sample_tile(1, PhoneTileKind::Capy, "capy"),
+                sample_tile(2, PhoneTileKind::Menu, "menu"),
+            ],
+            true,
+        );
+        let grid_rect = bounds_to_rect(layout.grid);
+        let neighbor_rect = grid_rect;
+        let active_off = [-140.0, 0.0];
+        let neighbor_off = [250.0, 0.0];
+        let tile_rects: Vec<Rect> = layout.tiles.iter().take(2).copied().map(bounds_to_rect).collect();
+        struct OffsetProbe<'a> {
+            mount: MountId,
+            theme: &'a CapyTheme,
+            layout: &'a PhoneLayout,
+            view: &'a PhoneBarView,
+            tile_rects: &'a [Rect],
+            neighbor_rect: Rect,
+            loc: &'a Localizer,
+        }
+        impl ctk::Component for OffsetProbe<'_> {
+            type Key = u8;
+            type BuildCtx<'a> = ([f32; 2], [f32; 2]);
+            type EventCtx<'a> = ();
+            type Target = LocalHit;
+            type Msg = ();
+            fn key(&self) -> u8 { 0 }
+            fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
+                let (off, n_off) = inputs.read(|&(a, b)| ((a[0].to_bits(), a[1].to_bits()), (b[0].to_bits(), b[1].to_bits())));
+                let off = [f32::from_bits(off.0), f32::from_bits(off.1)];
+                let n_off = [f32::from_bits(n_off.0), f32::from_bits(n_off.1)];
+                let frame_content = PhoneBarContent {
+                    layout: self.layout,
+                    view: self.view,
+                    reorder: None,
+                    grid_transform: Some(TransformId::press_slot(1)),
+                    grid_offset: off,
+                    neighbor_grid: Some(PhoneGridNeighbor {
+                        grid_rect: self.neighbor_rect,
+                        tiles: &self.view.tiles,
+                        tile_rects: self.tile_rects,
+                        color_pair: None,
+                        transform: TransformId::press_slot(2),
+                        offset: n_off,
+                    }),
+                    color_pair: None,
+                    chrome: WindowChromeState::default(),
+                    window_control_order: WindowControlOrder::default(),
+                    loc: self.loc,
+                };
+                inputs.publish((out, self.mount, self.theme, &frame_content), |_, (out, mount, theme, content)| {
+                    let _ = mount_phone_bar(out, 0, mount, theme, content);
+                });
+            }
+        }
+        let bar_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+        let mut damage = ctk::PodDamageTracker::new();
+        let mut motion = ctk::CompositorMotionState::default();
+        let viewport = layout.viewport;
+        let mut comps = ctk::Components::new();
+        comps.push(OffsetProbe {
+            mount: bar_mount,
+            theme: &theme,
+            layout: &layout,
+            view: &view,
+            tile_rects: &tile_rects,
+            neighbor_rect,
+            loc: &loc,
+        });
+        let elevation = theme.metrics.elevation;
+        let run_frame = |comps: &mut ctk::Components<OffsetProbe<'_>>, offsets: ([f32; 2], [f32; 2]), damage: &mut ctk::PodDamageTracker, motion: &mut ctk::CompositorMotionState| {
+            damage.begin_frame();
+            let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), viewport, 1.0, 0.0);
+            {
+                let mut target = assembly.splice_target();
+                comps.build_selected(
+                    &offsets,
+                    (viewport, 1.0),
+                    0,
+                    &mut target,
+                    |_| true,
+                    |comp, subtree, translation| {
+                        damage.record_subtree(ctk::Component::key(comp), subtree, translation, &elevation, 0.0);
+                    },
+                );
+            }
+            assembly.finalize(viewport, 1, false, 0, damage, motion).0
+        };
+        let _ = run_frame(&mut comps, ([0.0, 0.0], [390.0, 0.0]), &mut damage, &mut motion);
+        let tx = run_frame(&mut comps, (active_off, neighbor_off), &mut damage, &mut motion);
+        let clip = Rect::from_size(viewport);
+        let expected_active = grid_rect.translate(active_off[0], active_off[1]).intersect(clip);
+        let expected_neighbor = neighbor_rect.translate(neighbor_off[0], neighbor_off[1]).intersect(clip);
+        assert!(!tx.full_redraw);
+        let damaged = tx.dirty_rects.into_iter().fold(Rect::ZERO, Rect::union);
+        assert!(damaged.x <= expected_active.x + 0.5 && damaged.max_x() >= expected_active.max_x() - 0.5, "damage {damaged:?} must cover active {expected_active:?}");
+        assert!(damaged.x <= expected_neighbor.x + 0.5 && damaged.max_x() >= expected_neighbor.max_x() - 0.5, "damage {damaged:?} must cover neighbor {expected_neighbor:?}");
     }
 }

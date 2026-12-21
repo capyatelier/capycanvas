@@ -202,6 +202,7 @@ pub enum NumberRowMode {
     Number,
     Compact { icon: &'static str },
     Bar { fill: f32, zero: Option<f32>, thumb: TransformId, icon: Option<&'static str> },
+    BarPaged { fill: f32, zero: Option<f32>, thumb: TransformId, icon: Option<&'static str> },
     ColorTrack { kind: layer_ui::ColorTrackKind, zero: Option<f32>, thumb: TransformId },
 }
 
@@ -216,7 +217,13 @@ impl NumberRowMode {
                 thumb,
                 icon,
             },
-            ToolNumberStyle::ColorTrack(kind) => Self::ColorTrack {
+            ToolNumberStyle::BarPaged { icon } => Self::BarPaged {
+                fill,
+                zero: (numeric.soft_min < 0.0 && numeric.soft_max > 0.0).then(|| resolve_slider_fill_and_text(numeric, 0.0).0),
+                thumb,
+                icon,
+            },
+            ToolNumberStyle::ColorTrack(kind) | ToolNumberStyle::ColorTrackPaged(kind) => Self::ColorTrack {
                 kind,
                 zero: (numeric.min < 0.0 && numeric.max > 0.0).then(|| resolve_slider_fill_and_text(numeric, 0.0).0),
                 thumb,
@@ -771,10 +778,10 @@ impl NumberRowLayout {
                 Self::panel(rect, theme, numeric.kind, width)
             }
             ToolNumberStyle::Compact { .. } => Self { label_rect: Rect::ZERO, readout_rect: rect, track_rect: Some(rect), hit_rect: rect, dial_rect: None },
-            ToolNumberStyle::Bar { icon } => {
+            ToolNumberStyle::Bar { icon } | ToolNumberStyle::BarPaged { icon } => {
                 let m = &theme.metrics;
                 let pad_x = m.spacing.md + m.spacing.xs;
-                let track = super::header::canvas_bar_control_rect(rect, theme);
+                let track = super::header::canvas_bar_control_rect_in(rect, theme, style.is_paged());
                 let min_lead = if icon.is_some() { pad_x + m.icon.md + m.spacing.sm } else { pad_x + m.spacing.lg };
                 let readout_rect = readout.map_or(track, |text| {
                     let ts = TextStyle::new(m.typography.label.size).with_weight(m.typography.label.weight).with_tabular_nums(true);
@@ -785,8 +792,8 @@ impl NumberRowLayout {
                 });
                 Self { label_rect: Rect::ZERO, readout_rect, track_rect: Some(track), hit_rect: track, dial_rect: None }
             }
-            ToolNumberStyle::ColorTrack(_) => {
-                let (strip_hit, readout_rect) = super::header::canvas_bar_color_track_rects(rect, theme, numeric);
+            ToolNumberStyle::ColorTrack(_) | ToolNumberStyle::ColorTrackPaged(_) => {
+                let (strip_hit, readout_rect) = super::header::canvas_bar_color_track_rects_in(rect, theme, numeric, style.is_paged());
                 let travel = super::header::color_track_travel_rect(strip_hit);
                 Self { label_rect: Rect::ZERO, readout_rect, track_rect: Some(travel), hit_rect: strip_hit, dial_rect: None }
             }
@@ -802,11 +809,17 @@ impl NumberRow<'_> {
         let idle_readout = if self.editor.is_none() { self.readout } else { "" };
         match self.mode {
             NumberRowMode::Compact { icon } => paint_toolbar_option_compact_number(ctx, theme, layout.hit_rect, icon, idle_readout, self.row_state),
-            NumberRowMode::Bar { fill, zero, thumb, icon } => {
+            NumberRowMode::Bar { fill, zero, thumb, icon }
+            | NumberRowMode::BarPaged { fill, zero, thumb, icon } => {
                 let (m, c) = (&theme.metrics, &theme.palette);
                 let disabled = self.row_state.contains(Interaction::DISABLED);
                 let track = layout.track_rect.expect("bar slider track");
-                let radii = Radii::uniform(m.radius.control.min(track.height * 0.5));
+                let radius = if matches!(self.mode, NumberRowMode::BarPaged { .. }) {
+                    track.height * 0.5
+                } else {
+                    m.radius.control.min(track.height * 0.5)
+                };
+                let radii = Radii::uniform(radius);
                 let style = theme.slider_style(self.slider, ctx.tone, self.row_state);
                 let trough_alpha = if theme.high_contrast { 0.12 } else { 0.08 };
                 let fill_alpha = if theme.high_contrast { 0.22 } else { 0.13 };
@@ -864,7 +877,7 @@ impl NumberRow<'_> {
         use super::ElementKind as E;
         match self.mode {
             NumberRowMode::Compact { .. } => record(E::Slider, rect, Some(self.readout)),
-            NumberRowMode::Bar { .. } | NumberRowMode::ColorTrack { .. } => record(E::Slider, self.layout.hit_rect, None),
+            NumberRowMode::Bar { .. } | NumberRowMode::BarPaged { .. } | NumberRowMode::ColorTrack { .. } => record(E::Slider, self.layout.hit_rect, None),
             NumberRowMode::Slider { .. } if self.layout.label_rect.is_empty() => record(E::Slider, self.layout.hit_rect, None),
             _ => record(E::Slider, rect, Some(self.label)),
         }
@@ -965,7 +978,7 @@ impl NumberRow<'_> {
                 }
             }
             NumberRowMode::Number => {}
-            NumberRowMode::Compact { .. } | NumberRowMode::Bar { .. } | NumberRowMode::ColorTrack { .. } => unreachable!(),
+            NumberRowMode::Compact { .. } | NumberRowMode::Bar { .. } | NumberRowMode::BarPaged { .. } | NumberRowMode::ColorTrack { .. } => unreachable!(),
         }
 
         layout
@@ -1385,5 +1398,116 @@ mod tests {
                 "100 % readout rect ({}) must fit measured width ({measured_w})", layout.readout_rect.width);
             assert!(cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "100 %")));
         }
+    }
+
+    #[test]
+    fn paged_bar_slider_balances_horizontal_and_vertical_margins_with_dots() {
+        let theme = CapyTheme::light_default();
+        let numeric = NumericControl::percent();
+        let slot = Rect::new(81.0, 843.0, 212.0, super::super::header::CANVAS_BAR_HEIGHT_PX);
+        let (layout, cmds) = capture([400.0, 900.0], |ctx| {
+            let layout = NumberRowLayout::for_control(
+                ctx,
+                &theme,
+                ToolNumberStyle::bar(None, true),
+                slot,
+                &numeric,
+                ("Texture strength", Some("100 %")),
+                Interaction::NONE,
+            );
+            NumberRow {
+                layout,
+                label: "Texture strength",
+                readout: "100 %",
+                mode: NumberRowMode::for_control(ToolNumberStyle::bar(None, true), &numeric, 1.0, 1.0, TransformId::ROOT),
+                slider: CapySlider::Labeled,
+                row_state: Interaction::NONE,
+                readout_state: Interaction::NONE,
+                editor: None,
+                invalid: false,
+            }.paint(ctx, &theme);
+            super::super::header::paint_bar_page_dots(ctx, &theme, slot, 0, 2);
+            layout
+        });
+        let track = layout.track_rect.expect("paged bar track");
+        let dots = super::super::header::canvas_bar_page_dots_rect(slot, 2);
+        assert_eq!(track.x - slot.x, slot.max_x() - track.max_x());
+        assert!((track.y - slot.y - (slot.max_y() - dots.max_y())).abs() <= 1.0);
+        assert!(track.max_y() < dots.y);
+        assert!(cmds.iter().any(|cmd| matches!(
+            cmd,
+            DrawCmd::QuadSdf { rect, radii, .. } if *rect == track && *radii == Radii::uniform(track.height * 0.5)
+        )));
+    }
+
+    #[test]
+    fn unpaged_bar_slider_pins_main_rect_radii_and_hit_bounds() {
+        let theme = CapyTheme::light_default();
+        let numeric = NumericControl::percent();
+        let slot = Rect::new(81.0, 843.0, 212.0, super::super::header::CANVAS_BAR_HEIGHT_PX);
+        let (layout, cmds) = capture([400.0, 900.0], |ctx| {
+            let style = ToolNumberStyle::bar(None, false);
+            let layout = NumberRowLayout::for_control(
+                ctx,
+                &theme,
+                style,
+                slot,
+                &numeric,
+                ("Texture strength", Some("100 %")),
+                Interaction::NONE,
+            );
+            NumberRow {
+                layout,
+                label: "Texture strength",
+                readout: "100 %",
+                mode: NumberRowMode::for_control(style, &numeric, 1.0, 1.0, TransformId::ROOT),
+                slider: CapySlider::Labeled,
+                row_state: Interaction::NONE,
+                readout_state: Interaction::NONE,
+                editor: None,
+                invalid: false,
+            }
+            .paint(ctx, &theme);
+            layout
+        });
+        let expected_track = Rect::new(slot.x + 5.0, slot.y + 5.0, slot.width - 10.0, 26.0);
+        assert_eq!(layout.track_rect, Some(expected_track));
+        assert_eq!(layout.hit_rect, expected_track);
+        let expected_radii = Radii::uniform(theme.metrics.radius.control.min(expected_track.height * 0.5));
+        assert!(cmds.iter().any(|cmd| matches!(
+            cmd,
+            DrawCmd::QuadSdf { rect, radii, .. } if *rect == expected_track && *radii == expected_radii
+        )));
+
+        let mut custom = theme;
+        custom.metrics.radius.control = 6.0;
+        let (_, custom_cmds) = capture([400.0, 900.0], |ctx| {
+            let style = ToolNumberStyle::bar(None, false);
+            let layout = NumberRowLayout::for_control(
+                ctx,
+                &custom,
+                style,
+                slot,
+                &numeric,
+                ("Texture strength", Some("100 %")),
+                Interaction::NONE,
+            );
+            NumberRow {
+                layout,
+                label: "Texture strength",
+                readout: "100 %",
+                mode: NumberRowMode::for_control(style, &numeric, 1.0, 1.0, TransformId::ROOT),
+                slider: CapySlider::Labeled,
+                row_state: Interaction::NONE,
+                readout_state: Interaction::NONE,
+                editor: None,
+                invalid: false,
+            }
+            .paint(ctx, &custom);
+        });
+        assert!(custom_cmds.iter().any(|cmd| matches!(
+            cmd,
+            DrawCmd::QuadSdf { rect, radii, .. } if *rect == expected_track && *radii == Radii::uniform(6.0)
+        )));
     }
 }

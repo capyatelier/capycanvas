@@ -129,7 +129,7 @@ layout. Content and toolbar panels use the same phone sheet path.
   its fading bar, and both keep the gray thumb. Edge sliders have no glass
   surround in any state (docked, popped out or dragging) and draw a subtle
   two-tone channel for contrast on any artwork.
-- **Portrait.** Sliders sit on the left edge (right edge with Swap Sides),
+- **Portrait.** Sliders sit on the right edge (left edge with Swap Sides),
   clipped down the middle by the screen edge so 20 px shows (`SLIDER_PEEK`).
   Pressing the rail or thumb springs the slider 28 px inward (`SLIDER_SLIDE_IN`,
   8 px from the edge, `edge_slider_in` ~0.18 s with no bounce) and shows the
@@ -142,13 +142,13 @@ layout. Content and toolbar panels use the same phone sheet path.
   edge after Swap Sides), 8 px from the edge (`SLIDER_EDGE_GAP`), fully on
   screen and stationary, with no glass surround in any state and the same
   floating glass brush preview card while dragging.
-- **Hit targets and fine control.** Any press on the rail or thumb grabs at
+- **Hit targets and drag.** Any press on the rail or thumb grabs at
   once and drags relative from the press (visible rail and 48 × 48 px touch
   target around the thumb for touch, or the drawn rail and thumb for pen and
   mouse); a stationary tap on the rail may peek. The rest of the edge stays
-  canvas so strokes can start near the edge. Moving inward blends linearly to
-  the full window extent over two tiles (`2 × tile`), and Size keeps its
-  logarithmic numeric curve.
+  canvas so strokes can start near the edge. The knob moves in 1:1 lockstep
+  with the finger along the rail at any distance from the edge, and Size keeps
+  its logarithmic numeric curve.
 - **Coordination.** When a sheet opens, sliders slide off their edge in step
   with the sheet and return as it closes. Filter tries, Transform and Crop also
   slide them away while active; Selection and other live paint bars keep them.
@@ -496,7 +496,7 @@ Layout History defer layout adoption until confirmation.
 
 - Toggled from **Swap Sides** in ☰'s icon strip and saved per installation
   (`phone_swap_sides`), independent of text direction.
-- **Portrait:** moves only the edge sliders to the right edge; the grid stays
+- **Portrait:** moves only the edge sliders to the left edge; the grid stays
   top-left.
 - **Landscape:** moves the grid to the top-right corner, the sliders to the
   left edge and sheets from the left; the tool settings bar stays centered.

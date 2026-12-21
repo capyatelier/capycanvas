@@ -274,7 +274,7 @@ impl ToolbarInteraction {
             let bookmarks = if numeric.same_rules(&tile.binding.numeric()) {
                 bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, tile.binding)
             } else { Vec::new() };
-            let change = self.brush_slider.begin(tile, numeric.clone(), context, event.pos, event.viewport, value, fill, hit_rect, geom, &bookmarks, &snap.settings.localization);
+            let change = self.brush_slider.begin(tile, numeric.clone(), context, event.pos, value, fill, geom, &bookmarks, &snap.settings.localization);
             self.preview_serial = self.preview_serial.wrapping_add(1);
             self.slider_gesture_id = super::alloc_slider_gesture_id();
             self.slider_setting_id = tile.binding.bound_setting(&snap.brush.tool_settings).map(|field| field.id);
@@ -298,10 +298,10 @@ impl ToolbarInteraction {
             let mut out = Update::consumed();
             let mut released = false;
             let change = match event.phase {
-                PointerPhase::Move => self.brush_slider.move_pointer(event.pos, event.viewport),
+                PointerPhase::Move => self.brush_slider.move_pointer(event.pos),
                 PointerPhase::Up => {
                     released = true;
-                    self.brush_slider.release(event.pos, event.viewport)
+                    self.brush_slider.release(event.pos)
                 }
                 _ => self.brush_slider.cancel(),
             };
@@ -1706,6 +1706,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn desktop_toolbar_brush_slider_moves_lockstep_200px_away_from_strip() {
+        let vp = [1440.0, 900.0];
+        let run_drag = |offset_x: f32| -> f32 {
+            let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], layer_ui::WorkspacePreset::Painter);
+            session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+            let all = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+            let snap = UiSnapshot::from_state(session.state(), all, 0).publish_session(&mut session, all, 0);
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_reduced_motion(true);
+            host.update_snapshot(Arc::new(snap), 0);
+            host.build_scene(vp, 1.0, Some(true), 0);
+
+            let rect = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+                matches!(
+                    host.latest_layout().parts.panel(*hit),
+                    Some((_, PanelPart::Slider { id: SliderId::ToolbarSize(_), .. }))
+                )
+                .then_some(*rect)
+            }).expect("painter preset mounts brush size slider");
+
+            let cx = rect.x + rect.width * 0.5;
+            let y0 = rect.y + rect.height * 0.6;
+            let y1 = rect.y + rect.height * 0.3;
+            let mut actions = Vec::new();
+            for (phase, pos, t) in [
+                (PointerPhase::Down, [cx, y0], 10),
+                (PointerPhase::Move, [cx + offset_x, y1], 20),
+                (PointerPhase::Up, [cx + offset_x, y1], 30),
+            ] {
+                actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, phase, pos, vp, t)).into_ui_actions());
+            }
+            for a in actions {
+                session.dispatch(a).unwrap();
+            }
+            session.state().brush.diameter
+        };
+
+        let on_strip = run_drag(0.0);
+        let away_200 = run_drag(200.0);
+        assert!((on_strip - away_200).abs() < 1e-3, "on_strip={on_strip} away_200={away_200}");
     }
 
     #[derive(Default)]

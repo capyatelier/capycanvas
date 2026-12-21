@@ -242,41 +242,70 @@ pub(super) fn observe_direct<C: Component>(group: &mut Option<MountedContacts<C>
 }
 
 impl<C: Component> Components<C> {
+    fn trigger_hold(
+        &mut self,
+        lane: ContactLane,
+        g: &mut MountedContacts<C>,
+        ctx: &mut C::EventCtx<'_>,
+        now_ns: u64,
+        device_ns: u64,
+    ) -> (Update<C::Msg>, CaptureTransition)
+    where
+        C::Target: Clone + PartialEq,
+    {
+        let mut out = (Update::ignored(), CaptureTransition::Unchanged);
+        let undecided = (g.hold_drag, g.suppressed);
+        g.select(Intent::Hold);
+        let mut declined = false;
+        if (!g.hold_drag || g.holds())
+            && let Some(((hit, rect), _)) = &g.winner
+            && self.target_is_live(&hit.target)
+        {
+            let ev = g.event(Intent::Hold, PointerPhase::Move, true, now_ns, device_ns);
+            let input = if g.paths.len() == 1
+                && let Some(down) = &g.down
+            {
+                let pos = g.recognizer.contact_position(contact_id(g.source)).unwrap_or(down.pos);
+                ComponentInput::LongPress(LongPressEvent { source: g.source, pos, modifiers: down.modifiers, now_ns })
+            } else {
+                ComponentInput::ContactGesture(&ev)
+            };
+            let update = self.route_input(&hit.owner, ctx, Some(hit), *rect, input);
+            declined = !update.consumed && update.ops.is_empty();
+            if g.direct && !declined {
+                let (cancel, transition) = self.cancel_lane_now(lane, ctx, now_ns);
+                out.0.merge(cancel);
+                if out.1 == CaptureTransition::Unchanged && transition != CaptureTransition::Unchanged {
+                    out.1 = transition;
+                }
+                g.direct = !g.hold_drag;
+            }
+            g.held = g.hold_drag && !declined;
+            if !declined {
+                out.0.merge(update);
+            }
+        }
+        if declined {
+            g.winner = None;
+            (g.hold_drag, g.suppressed) = undecided;
+            g.recognizer.decline_hold();
+        } else {
+            g.recognizer.advance(device_ns);
+            self.settle_press(lane, g);
+        }
+        out
+    }
+
     pub(crate) fn tick_gesture(&mut self, ctx: &mut C::EventCtx<'_>, now_ns: u64) -> (Update<C::Msg>, CaptureTransition)
     where C::Target: Clone + PartialEq {
         let mut out = (Update::ignored(), CaptureTransition::Unchanged);
         for lane in ContactLane::PRIORITY {
             let Some(mut g) = self.gestures[lane.index()].take() else { continue };
             if g.deadline().is_some_and(|due| now_ns >= due) {
-                let undecided = (g.hold_drag, g.suppressed);
-                g.select(Intent::Hold);
-                let mut declined = false;
-                if (!g.hold_drag || g.holds()) && let Some(((hit, rect), _)) = &g.winner && self.target_is_live(&hit.target) {
-                    let ev = g.event(Intent::Hold, PointerPhase::Move, true, now_ns, now_ns);
-                    let input = if g.paths.len() == 1 && let Some(down) = &g.down {
-                        let pos = g.recognizer.contact_position(contact_id(g.source)).unwrap_or(down.pos);
-                        ComponentInput::LongPress(LongPressEvent { source: g.source, pos, modifiers: down.modifiers, now_ns })
-                    } else { ComponentInput::ContactGesture(&ev) };
-                    let update = self.route_input(&hit.owner, ctx, Some(hit), *rect, input);
-                    declined = !update.consumed && update.ops.is_empty();
-                    if g.direct && !declined {
-                        let (cancel, transition) = self.cancel_lane_now(lane, ctx, now_ns);
-                        out.0.merge(cancel);
-                        if out.1 == CaptureTransition::Unchanged && transition != CaptureTransition::Unchanged {
-                            out.1 = transition;
-                        }
-                        g.direct = !g.hold_drag;
-                    }
-                    g.held = g.hold_drag && !declined;
-                    if !declined { out.0.merge(update); }
-                }
-                if declined {
-                    g.winner = None;
-                    (g.hold_drag, g.suppressed) = undecided;
-                    g.recognizer.decline_hold();
-                } else {
-                    g.recognizer.advance(now_ns);
-                    self.settle_press(lane, &mut g);
+                let (upd, tr) = self.trigger_hold(lane, &mut g, ctx, now_ns, now_ns);
+                out.0.merge(upd);
+                if out.1 == CaptureTransition::Unchanged && tr != CaptureTransition::Unchanged {
+                    out.1 = tr;
                 }
             }
             self.gestures[lane.index()] = Some(g);
@@ -464,9 +493,16 @@ impl<C: Component> Components<C> {
             g.suppressed = true;
             g.winner = None;
         }
-        if g.paths.len() == 1 && g.deadline().is_some_and(|deadline| deadline <= event.device_ns)
-            && g.paths[0].iter().any(|(_, offer)| offer.0 & GestureOffers::DRAG_AFTER_HOLD != 0)
-            && let Some(hold) = g.recognizer.advance(event.device_ns) { g.select(hold); }
+        if phase != Phase::Cancel
+            && g.paths.len() == 1
+            && g.deadline().is_some_and(|deadline| deadline <= event.device_ns)
+        {
+            let (hold_upd, hold_tr) = self.trigger_hold(lane, &mut g, ctx, event.now_ns, event.device_ns);
+            out.merge(hold_upd);
+            if transition == CaptureTransition::Unchanged && hold_tr != CaptureTransition::Unchanged {
+                transition = hold_tr;
+            }
+        }
         let decision = g.recognizer.contact(id,phase,Some(event.pos),event.device_ns,g.policy,!g.suppressed);
         let ended = !g.recognizer.active();
         let first = g.winner.is_none();

@@ -99,7 +99,7 @@ visitors:
   - rest in Sketch (6 × 1, no tool settings bar), Paint (6 × 2 with tool
     settings bar) and Photo (6 × 2 with Crop, Retouch, Gradient and Fill, and
     tool settings bar);
-  - swapped sides (portrait moves sliders to the right edge with grid top-left;
+  - swapped sides (portrait moves sliders to the left edge with grid top-left;
     landscape moves grid top-right, sliders left edge and sheets from the left);
   - Zen mode keeping Capy in the grid's top corner, and ☰ taking that corner
     when Capy has been removed;
@@ -109,7 +109,7 @@ visitors:
   - Size and Strength edge sliders: subtle two-tone channel with no glass
     surround in any state (docked, popped out or dragging), half-hidden in
     portrait, spring-in with the floating glass preview card beside the thumb
-    on rail or thumb press, relative drag from the press, inward fine control,
+    on rail or thumb press, relative 1:1 drag from the press,
     stationary rail tap peek, release retract; stationary on the opposite short
     edge in landscape;
   - ☰-only grid, automatic multi-row grids (such as 11 tiles with one empty

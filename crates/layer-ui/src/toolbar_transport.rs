@@ -52,7 +52,6 @@ pub enum ToolbarUiRequest {
     SliderDragging { moved: bool, delta: [f32; 2] },
     SliderPaint,
     SliderScale { cross: f32 },
-    SliderStretch { geometry: ToolbarSliderStretch, point: [f32; 2] },
     SliderPlacement { handle: Bounds, strip: Bounds, viewport: Bounds, axis: Axis, side: f32 },
     SliderReadout {
         style: TileStyle,
@@ -165,7 +164,6 @@ pub fn toolbar_ui(request: ToolbarUiRequest, localizer: &Localizer) -> Result<se
         ToolbarUiRequest::SliderDragging { moved, delta } => json!(toolbar_slider_dragging(moved, delta)),
         ToolbarUiRequest::SliderPaint => json!(TOOLBAR_SLIDER_PAINT),
         ToolbarUiRequest::SliderScale { cross } => json!(toolbar_slider_scale(cross)),
-        ToolbarUiRequest::SliderStretch { geometry, point } => json!(toolbar_slider_stretch(geometry, point)),
         ToolbarUiRequest::SliderPlacement { handle, strip, viewport, axis, side } => json!(toolbar_slider_preview_placement(handle, strip, viewport, axis, side)),
         ToolbarUiRequest::SliderReadout { style, axis, control, value } => {
             let text = control.compact_value(value);

@@ -142,6 +142,40 @@ impl PhoneHarness {
     }
 }
 
+struct SwitcherFixture {
+    choices: Vec<WorkspaceChoice>,
+    grids: BTreeMap<String, layer_ui::PhoneGridLayout>,
+    baselines: BTreeMap<&'static str, layer_ui::DockLayout>,
+}
+
+impl SwitcherFixture {
+    fn new(platform: Platform, entries: &[(&'static str, &'static str, WorkspacePreset)]) -> Self {
+        let choices = entries.iter().map(|&(id, name, _)| WorkspaceChoice { id: id.into(), name: name.into() }).collect();
+        let grids = entries.iter().enumerate()
+            .map(|(i, &(id, _, preset))| (id.to_owned(), preset.phone_grid_from(((i + 1) * 1000) as u32)))
+            .collect();
+        let baselines = entries.iter().map(|&(id, _, preset)| (id, preset.layout(platform))).collect();
+        Self { choices, grids, baselines }
+    }
+
+    fn activate(&self, h: &mut PhoneHarness, id: &str) {
+        let mut ws = h.session.state().workspace.clone();
+        ws.layout = self.baselines[id].clone();
+        ws.layout.phone_grid = None;
+        h.session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+        let name = self.choices.iter().find(|c| c.id == id).unwrap().name.clone();
+        h.session.configure_workspace_manager(ManagedWorkspace {
+            id: id.into(),
+            name,
+            baseline: self.baselines[id].clone(),
+            choices: self.choices.clone(),
+            switcher: self.choices.clone(),
+            switcher_phone_grids: self.grids.clone(),
+        }).unwrap();
+        h.publish();
+    }
+}
+
 fn to_bounds(r: ctk_scene::Rect) -> Bounds { Bounds { x: r.x, y: r.y, width: r.width, height: r.height } }
 
 fn text_runs(built: &crate::BuiltScene) -> Vec<String> {
@@ -456,8 +490,11 @@ fn iphone_editor_edge_back_mask_web_immediate_and_android_exclusions() {
     assert_eq!(insets, [0.0, 0.0]);
     let layout = ios.layout();
     assert!(blocked.iter().any(|r| r.contains([layout.grid.x + 8.0, layout.grid.y + 8.0])));
-    let slider_pt = [10.0, PhoneHarness::center(ios.part_rect(PhonePart::Slider(0)).unwrap())[1]];
+    let slider_x = if layout.slider_edge == layer_ui::Edge::Left { 10.0 } else { ios.viewport[0] - 10.0 };
+    let slider_pt = [slider_x, PhoneHarness::center(ios.part_rect(PhonePart::Slider(0)).unwrap())[1]];
     assert!(blocked.iter().any(|r| r.contains(slider_pt)), "visible slider is blocked from edge Back");
+    let other_pt = [ios.viewport[0] - slider_x, slider_pt[1]];
+    assert!(!blocked.iter().any(|r| r.contains(other_pt)), "opposite edge opposite slider stays open for edge Back");
 
     ios.apply([UiAction::Invoke { command: CommandId::Crop }]);
     let (_, crop_blocked) = ios.host.editor_edge_back().expect("iOS editor edge Back active during Crop");
@@ -1616,10 +1653,11 @@ fn steer8_settings_bar_compositor_opacity_fades_during_name_fade() {
     nb.now = wake + MS;
     let _ = nb.host.tick_timers(nb.now);
     let mut fade_built = nb.frame();
-    let settings_effect = glass_panels(&fade_built).into_iter()
-        .find(|(r, _)| (r.y - bar_rect.y).abs() <= 4.0 && (r.width - bar_rect.width).abs() <= 4.0)
-        .map(|(_, eff)| eff)
-        .expect("SettingsBar glass effect");
+    let settings_effect = fade_built.motion.declared_opacities().iter()
+        .find(|o| o.key == ctk::hash_key("phone-settings-bar-name-fade"))
+        .map(|o| o.effect)
+        .expect("SettingsBar compositor opacity fade");
+    let _ = bar_rect;
     let mut comp = ctk::CompositorMotionState::default();
     comp.sync_from(&fade_built.motion);
     let mut samples = Vec::new();
@@ -1816,37 +1854,12 @@ fn steer8_iphone_round_trip_pager_flings_followed_by_short_fast_flick_reaches_pa
         "builtin:workspace:illustrator",
         "builtin:workspace:photographer",
     );
-    let choices = vec![
-        WorkspaceChoice { id: id_sketch.into(), name: "Sketch".into() },
-        WorkspaceChoice { id: id_paint.into(), name: "Paint".into() },
-        WorkspaceChoice { id: id_photo.into(), name: "Photo".into() },
-    ];
-    let mut grids = BTreeMap::new();
-    grids.insert(id_sketch.into(), WorkspacePreset::Painter.phone_grid_from(1000));
-    grids.insert(id_paint.into(), WorkspacePreset::Illustrator.phone_grid_from(2000));
-    grids.insert(id_photo.into(), WorkspacePreset::Photographer.phone_grid_from(3000));
-    let baselines: BTreeMap<&str, layer_ui::DockLayout> = [
-        (id_sketch, WorkspacePreset::Painter.layout(Platform::Ios)),
-        (id_paint, WorkspacePreset::Illustrator.layout(Platform::Ios)),
-        (id_photo, WorkspacePreset::Photographer.layout(Platform::Ios)),
-    ].into_iter().collect();
-    let activate_ws = |h: &mut PhoneHarness, id: &str| {
-        let mut ws = h.session.state().workspace.clone();
-        ws.layout = baselines[id].clone();
-        ws.layout.phone_grid = None;
-        h.session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
-        let name = choices.iter().find(|c| c.id == id).unwrap().name.clone();
-        h.session.configure_workspace_manager(ManagedWorkspace {
-            id: id.into(),
-            name,
-            baseline: baselines[id].clone(),
-            choices: choices.clone(),
-            switcher: choices.clone(),
-            switcher_phone_grids: grids.clone(),
-        }).unwrap();
-        h.publish();
-    };
-    activate_ws(&mut h, id_sketch);
+    let switcher = SwitcherFixture::new(Platform::Ios, &[
+        (id_sketch, "Sketch", WorkspacePreset::Painter),
+        (id_paint, "Paint", WorkspacePreset::Illustrator),
+        (id_photo, "Photo", WorkspacePreset::Photographer),
+    ]);
+    switcher.activate(&mut h, id_sketch);
     h.settle();
     let _ = h.frame();
 
@@ -1882,7 +1895,7 @@ fn steer8_iphone_round_trip_pager_flings_followed_by_short_fast_flick_reaches_pa
         let req_id = h.snap.host.requests.iter().find_map(|r| {
             matches!(r.kind, layer_ui::HostRequestKind::Workspace { command: layer_ui::WorkspaceCommand::Switch { ref id } } if id == target).then_some(r.id)
         }).expect("pending workspace switch host request");
-        activate_ws(h, target);
+        switcher.activate(h, target);
         h.session.dispatch(UiAction::CompleteRequest { id: req_id, error: None }).unwrap();
         h.publish();
         let mut remaining = wait_ms;
@@ -1902,7 +1915,7 @@ fn steer8_iphone_round_trip_pager_flings_followed_by_short_fast_flick_reaches_pa
         ("name_bar_fade", 250u64, 1_600u64),
         ("rebased_overshoot", 100u64, 130u64),
     ] {
-        activate_ws(&mut h, id_sketch);
+        switcher.activate(&mut h, id_sketch);
         h.now += 2_500 * MS;
         let _ = h.host.tick_timers(h.now);
         let _ = h.frame();
@@ -2394,5 +2407,2059 @@ fn steer9_insert_tools_card_contains_first_row_and_landscape_splits_beside_form(
             visible_choices.len() >= 4,
             "swapped={swapped}: at least 4 choice rows fit fully inside landscape scroll viewport ({form_r:?}): {visible_choices:?}"
         );
+    }
+}
+
+#[test]
+fn steer10_menu_scroll_survives_tap_across_all_pages_and_brushes_layers_sheets() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use crate::overlays::OverlayPart;
+    use crate::panel_ctx::scroll_keys::OverlayScroll;
+    use crate::panels::PanelPart;
+    use layer_ui::{LayerAction, PhoneMenuRoute};
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+
+    let is_fullscreen_row = |a: Option<&UiAction>| matches!(
+        a,
+        Some(UiAction::Phone { action: PhoneAction::MenuActivate { action, .. } })
+            if matches!(**action, UiAction::Invoke { command: CommandId::Fullscreen })
+    );
+    let menu_scroll_key = OverlayScroll::PhoneMenu.key();
+    let mut h = PhoneHarness::new(Platform::Web, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    let view_route = h.snap.phone_menu.as_deref().unwrap().pages.iter()
+        .find(|p| p.sections.iter().flatten().any(|r| is_fullscreen_row(r.action.as_ref())))
+        .map(|p| p.id.clone())
+        .expect("View page containing Full Screen");
+    h.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: view_route.clone() } }]);
+    let built0 = h.frame();
+    let binding = *h.host.latest_layout().scroll_bindings.get(&menu_scroll_key).expect("View page scroll binding");
+    assert!(binding.max_scroll_y > 60.0, "View page overflows phone menu sheet: {}", binding.max_scroll_y);
+    assert!(
+        h.host.direct_scroll_targets().iter().any(|t| t.key == menu_scroll_key),
+        "OverlayScroll::PhoneMenu registered in direct_scroll_targets"
+    );
+
+    let view_page = h.snap.phone_menu.as_deref().unwrap().pages.iter().find(|p| p.id == view_route).expect("View page");
+    let fs_pos = view_page.sections.iter().enumerate().find_map(|(si, sec)| {
+        sec.iter().enumerate().find_map(|(ri, row)| is_fullscreen_row(row.action.as_ref()).then_some([si, ri]))
+    }).expect("Full Screen row in View page");
+    let scroll_y = binding.max_scroll_y;
+    let _ = h.host.sync_scroll_offset(menu_scroll_key, scroll_y);
+    let built_scrolled = h.frame();
+    let b_scrolled = *h.host.latest_layout().scroll_bindings.get(&menu_scroll_key).expect("scrolled binding");
+    let fs_rect = h.menu_part_rect(PhoneMenuPart::Row(fs_pos)).expect("Full Screen hit rect after scrolling");
+    assert!((h.host.scroll_offset(menu_scroll_key) - scroll_y).abs() < 0.5);
+    assert!(
+        (built_scrolled.scene.scrolls.get(b_scrolled.scroll_id).unwrap().offset.current()[1] - scroll_y).abs() < 0.5,
+        "emitted ScrollNode preserves offset_y={scroll_y}"
+    );
+    let visible_pt = [
+        fs_rect.x + fs_rect.width * 0.5,
+        fs_rect.y + fs_rect.height * 0.5 - (scroll_y - b_scrolled.built_offset_y),
+    ];
+    assert!(b_scrolled.viewport_rect.contains(visible_pt), "Full Screen visible point {visible_pt:?} inside {:?}", b_scrolled.viewport_rect);
+
+    let _ = h.touch(71, PointerPhase::Down, visible_pt, 4);
+    let built_down = h.frame();
+    let b_down = *h.host.latest_layout().scroll_bindings.get(&menu_scroll_key).expect("binding during press");
+    assert!((h.host.scroll_offset(menu_scroll_key) - scroll_y).abs() < 0.5, "press down must not reset View scroll offset");
+    assert!(
+        (built_down.scene.scrolls.get(b_down.scroll_id).unwrap().offset.current()[1] - scroll_y).abs() < 0.5,
+        "press feedback rebuild must not emit ScrollNode.offset_y == 0"
+    );
+    let up_actions: Vec<_> = h.touch(71, PointerPhase::Up, visible_pt, 16).into_ui_actions().collect();
+    assert!(
+        up_actions.iter().any(|a| is_fullscreen_row(Some(a))),
+        "tapping scrolled Full Screen activates Fullscreen, not ResetView: {up_actions:?}"
+    );
+    assert!((h.host.scroll_offset(menu_scroll_key) - scroll_y).abs() < 0.5, "scroll offset unchanged after release");
+    let _ = built0;
+
+    let mut wheel_h = PhoneHarness::new(Platform::Web, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    wheel_h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    wheel_h.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: view_route.clone() } }]);
+    let _built_w = wheel_h.frame();
+    let wb = *wheel_h.host.latest_layout().scroll_bindings.get(&menu_scroll_key).expect("wheel View binding");
+    let _ = wheel_h.host.scroll_event_for_scene(
+        ctk::ScrollInput::new(PhoneHarness::center(wb.viewport_rect), [0.0, scroll_y], wheel_h.now + 8 * MS),
+        0,
+        None,
+    );
+    let w_off = wheel_h.host.scroll_offset(menu_scroll_key);
+    assert!(w_off > 20.0, "wheel scroll moves View page: {w_off}");
+    let _ = wheel_h.frame();
+    assert!((wheel_h.host.scroll_offset(menu_scroll_key) - w_off).abs() < 0.5, "frame preserves wheel scroll offset");
+
+    let all_routes: Vec<PhoneMenuRoute> = h.snap.phone_menu.as_deref().unwrap().pages.iter().map(|p| p.id.clone()).collect();
+    let mut tested_menu_pages = 0usize;
+    for route in all_routes {
+        let mut ph = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+        ph.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        if route.page.is_some() || !route.path.is_empty() {
+            ph.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: route.clone() } }]);
+        }
+        let _ = ph.frame();
+        let Some(b) = ph.host.latest_layout().scroll_bindings.get(&menu_scroll_key).copied() else { continue };
+        if b.max_scroll_y <= 20.0 { continue; }
+        let off = b.max_scroll_y;
+        let _ = ph.host.sync_scroll_offset(menu_scroll_key, off);
+        assert!((ph.host.scroll_offset(menu_scroll_key) - off).abs() < 0.5);
+        let _ = ph.frame();
+        let b2 = *ph.host.latest_layout().scroll_bindings.get(&menu_scroll_key).expect("scrolled page binding");
+        let Some(page) = ph.snap.phone_menu.as_deref().and_then(|v| v.pages.iter().find(|p| p.id == route)) else { continue };
+        let target_row = page.sections.iter().enumerate().flat_map(|(si, sec)| {
+            sec.iter().enumerate().map(move |(ri, row)| ([si, ri], row))
+        }).rev().find_map(|(pos, row)| {
+            let expected = row.target.clone()
+                .map(|r| UiAction::Phone { action: PhoneAction::MenuSelect { route: r } })
+                .or_else(|| row.action.clone())?;
+            if !row.enabled { return None; }
+            let rect = ph.menu_part_rect(PhoneMenuPart::Row(pos))?;
+            let pt = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5 - (off - b2.built_offset_y)];
+            b2.viewport_rect.contains(pt).then_some((pt, expected, row.target.is_none()))
+        });
+        let Some((pt, expected, stays_on_page)) = target_row else { continue };
+        let _ = ph.touch(72, PointerPhase::Down, pt, 4);
+        let _ = ph.frame();
+        assert!((ph.host.scroll_offset(menu_scroll_key) - off).abs() < 0.5, "route {:?} press preserved offset", route.name());
+        let acts: Vec<_> = ph.touch(72, PointerPhase::Up, pt, 16).into_ui_actions().collect();
+        assert!(acts.contains(&expected), "route {:?} tapped scrolled item emitted {:?}, got {acts:?}", route.name(), expected);
+        if stays_on_page {
+            assert!((ph.host.scroll_offset(menu_scroll_key) - off).abs() < 0.5, "route {:?} offset unchanged after release", route.name());
+        }
+        tested_menu_pages += 1;
+    }
+    assert!(tested_menu_pages >= 2, "covered multiple scrollable Menu pages: {tested_menu_pages}");
+
+    let mut bh = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    let brush_tile = bh.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush })))
+        .map(|t| t.id).expect("DrawingBrush tile");
+    bh.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: brush_tile } }]);
+    let _ = bh.frame();
+    let brush_scroll = OverlayScroll::BrushLibraryRows.key();
+    let bb = *bh.host.latest_layout().scroll_bindings.get(&brush_scroll).expect("Brushes sheet scroll binding");
+    if bb.max_scroll_y > 20.0 {
+        let off = bb.max_scroll_y.min(120.0);
+        let _ = bh.host.sync_scroll_offset(brush_scroll, off);
+        assert!((bh.host.scroll_offset(brush_scroll) - off).abs() < 0.5);
+        let built_b = bh.frame();
+        let bb2 = *bh.host.latest_layout().scroll_bindings.get(&brush_scroll).expect("scrolled Brushes binding");
+        assert!((built_b.scene.scrolls.get(bb2.scroll_id).unwrap().offset.current()[1] - off).abs() < 0.5);
+        let (target_brush, brush_rect) = bh.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            let id = bh.host.latest_layout().parts.with_overlay(*hit, |p| match p {
+                OverlayPart::Form(FormPart { item: DialogItem::Brush(BrushItem::Library(LibraryItem::Brush(id))), target: FormTarget::Activate }) => Some(*id),
+                _ => None,
+            }).flatten()?;
+            let vis = ctk_scene::Rect::new(r.x, r.y - (off - bb2.built_offset_y), r.width, r.height);
+            (vis.y >= bb2.viewport_rect.y + 4.0 && vis.max_y() <= bb2.viewport_rect.max_y() - 4.0).then_some((id, vis))
+        }).expect("visible scrolled brush row");
+        let pt = PhoneHarness::center(brush_rect);
+        let _ = bh.touch(73, PointerPhase::Down, pt, 4);
+        let _ = bh.frame();
+        assert!((bh.host.scroll_offset(brush_scroll) - off).abs() < 0.5, "Brushes press preserved offset");
+        let acts: Vec<_> = bh.touch(73, PointerPhase::Up, pt, 16).into_ui_actions().collect();
+        assert!(
+            acts.iter().any(|a| matches!(a, UiAction::BrushLibrary { .. }) || matches!(a, UiAction::SelectBrush { .. })),
+            "Brushes scrolled tap activated brush {target_brush}: {acts:?}"
+        );
+        assert!((bh.host.scroll_offset(brush_scroll) - off).abs() < 0.5, "Brushes offset unchanged after release");
+    }
+
+    let mut lh = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    for _ in 0..14 {
+        lh.session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    }
+    lh.publish();
+    lh.settle();
+    let layers_tile = lh.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Layers })))
+        .map(|t| t.id).expect("Layers tile");
+    lh.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: layers_tile } }]);
+    let _ = lh.frame();
+    let (layers_scroll, lb) = lh.host.latest_layout().scroll_bindings.iter()
+        .find(|(_, b)| b.max_scroll_y > 40.0)
+        .map(|(k, b)| (*k, *b))
+        .expect("Layers sheet scroll binding");
+    let loff = lb.max_scroll_y.min(180.0);
+    let _ = lh.host.sync_scroll_offset(layers_scroll, loff);
+    assert!((lh.host.scroll_offset(layers_scroll) - loff).abs() < 0.5);
+    let built_l = lh.frame();
+    let lb2 = *lh.host.latest_layout().scroll_bindings.get(&layers_scroll).expect("scrolled Layers binding");
+    assert!((built_l.scene.scrolls.get(lb2.scroll_id).unwrap().offset.current()[1] - loff).abs() < 0.5);
+    let (target_layer, layer_rect) = lh.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        let id = lh.host.latest_layout().parts.with_panel(*hit, |panel, part| match (panel, part) {
+            (Panel::Layers, PanelPart::LayerRow { id, .. }) => Some(*id),
+            _ => None,
+        }).flatten()?;
+        let vis = ctk_scene::Rect::new(r.x, r.y - (loff - lb2.built_offset_y), r.width, r.height);
+        (vis.y >= lb2.viewport_rect.y + 4.0 && vis.max_y() <= lb2.viewport_rect.max_y() - 4.0).then_some((id, vis))
+    }).expect("visible scrolled layer row");
+    let lpt = PhoneHarness::center(layer_rect);
+    let _ = lh.touch(74, PointerPhase::Down, lpt, 4);
+    let _ = lh.frame();
+    assert!((lh.host.scroll_offset(layers_scroll) - loff).abs() < 0.5, "Layers press preserved offset");
+    let lacts: Vec<_> = lh.touch(74, PointerPhase::Up, lpt, 16).into_ui_actions().collect();
+    assert!(
+        lacts.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::SelectRow { id, .. } | LayerAction::Select { id, .. } } if *id == target_layer)),
+        "Layers scrolled tap selected layer {target_layer}: {lacts:?}"
+    );
+    assert!((lh.host.scroll_offset(layers_scroll) - loff).abs() < 0.5, "Layers offset unchanged after release");
+}
+
+#[test]
+fn steer10_web_phone_menu_footer_has_fullscreen_and_native_hosts_omit_it() {
+    for platform in [Platform::Web, Platform::WebApple] {
+        let mut h = PhoneHarness::new(platform, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+        h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        let _ = h.frame();
+        let view = h.snap.phone_menu.as_deref().expect("phone menu open");
+        let view_fs = view.pages.iter()
+            .flat_map(|p| p.sections.iter().flatten())
+            .find(|r| matches!(
+                r.action.as_ref(),
+                Some(UiAction::Phone { action: PhoneAction::MenuActivate { action, .. } })
+                    if matches!(**action, UiAction::Invoke { command: CommandId::Fullscreen })
+            ))
+            .expect("View -> Full Screen row");
+        let (fs_idx, fs_btn) = view.strip.iter().enumerate()
+            .find(|(_, item)| item.action == Some(UiAction::Invoke { command: CommandId::Fullscreen }))
+            .expect("Web phone Menu footer contains Full Screen");
+        assert_eq!(fs_btn.label, view_fs.label);
+        assert_eq!(fs_btn.selected, view_fs.selected);
+        assert_eq!(fs_btn.icon.as_deref(), Some("layer-fullscreen-enter-symbolic"));
+        let tip = layer_ui_kit::components::header::phone_menu::phone_menu_strip_tooltip(view, fs_idx);
+        assert_eq!(tip, Some(view_fs.label.as_str()));
+        let fs_rect = h.menu_part_rect(PhoneMenuPart::Strip(fs_idx)).expect("Full Screen footer hit");
+        let acts = h.tap(PhoneHarness::center(fs_rect));
+        assert!(
+            acts.contains(&UiAction::Invoke { command: CommandId::Fullscreen }),
+            "{platform:?}: footer Full Screen activates the same command as View -> Full Screen: {acts:?}"
+        );
+    }
+
+    for (platform, vp) in [
+        (Platform::Android, [390.0, 844.0]),
+        (Platform::Ios, [390.0, 844.0]),
+        (Platform::Gtk, [400.0, 844.0]),
+    ] {
+        let mut h = PhoneHarness::new(platform, vp, 1.0, WorkspacePreset::Illustrator);
+        h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        let _ = h.frame();
+        let view = h.snap.phone_menu.as_deref().expect("phone menu open");
+        assert!(
+            view.strip.iter().all(|item| item.action != Some(UiAction::Invoke { command: CommandId::Fullscreen })),
+            "{platform:?}: native host omits Full Screen from Menu root footer: {:?}",
+            view.strip.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn steer10_bottom_tool_settings_bar_balanced_margins_and_tablet_unchanged() {
+    use crate::panels::PanelPart;
+    use layer_ui_kit::components::header::{
+        canvas_bar_control_rect, canvas_bar_control_rect_in, canvas_bar_page_dots_rect,
+    };
+
+    let mut ph = PhoneHarness::new(Platform::Android, [412.0, 891.0], 1.0, WorkspacePreset::Illustrator);
+    let ph_built = ph.frame();
+    let bar_rect = ph.snap.bar_presentation(CanvasBarSlot::Settings)
+        .and_then(|p| p.layout)
+        .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
+        .expect("Paint phone settings bar rect");
+    let fit = ph.snap.settings_bar_fit.as_ref().as_ref().expect("Paint phone settings bar fit");
+    let paged = fit.paged_group();
+    assert!(!paged.is_empty(), "Paint phone settings bar uses paged group");
+    let paged_entry = fit.items.iter().find(|e| paged.iter().any(|id| id == &e.id)).expect("paged entry");
+    let slot_rect = layer_ui_kit::bounds_to_rect(paged_entry.bounds).translate(bar_rect.x, bar_rect.y);
+    let theme = layer_ui_kit::CapyTheme::light_default();
+    let dots_rect = canvas_bar_page_dots_rect(slot_rect, paged.len());
+    let ph_dots: Vec<ctk_scene::Rect> = ph_built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        DrawCmd::QuadSdf { rect, transform, .. } if (rect.width - 3.0).abs() <= 0.25 && (rect.height - 3.0).abs() <= 0.25 => {
+            let [dx, dy] = world_translation(&ph_built.scene.transforms, *transform);
+            let r = ctk_scene::Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
+            slot_rect.contains(PhoneHarness::center(r)).then_some(r)
+        }
+        _ => None,
+    }).collect();
+    assert_eq!(ph_dots.len(), paged.len(), "phone paged bar draws page dots: {ph_dots:?}");
+    for dot in &ph_dots {
+        assert!((dot.y - (slot_rect.max_y() - 7.0)).abs() <= 0.5, "phone dot y={:?} vs {}", dot.y, slot_rect.max_y() - 7.0);
+    }
+    let slider_rect = ph.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        ph.host.latest_layout().parts.with_panel(*hit, |panel, part| {
+            (panel == Panel::ToolSettings && matches!(part, PanelPart::Slider { .. })).then_some(*r)
+        }).flatten()
+    }).expect("mounted paged slider hit rect");
+    let left_inset = slider_rect.x - slot_rect.x;
+    let right_inset = slot_rect.max_x() - slider_rect.max_x();
+    assert!(left_inset > 1.0, "paged slider has positive left inset inside bar slot: {slider_rect:?} in {slot_rect:?}");
+    assert!(
+        (left_inset - right_inset).abs() <= 0.5,
+        "paged slider has equal horizontal insets: left={left_inset} right={right_inset}"
+    );
+    let top_inset = slider_rect.y - bar_rect.y;
+    let bottom_inset = bar_rect.max_y() - dots_rect.max_y();
+    assert!(
+        (top_inset - bottom_inset).abs() <= 1.0,
+        "paged slider top inset ({top_inset}) matches bottom inset to dots ({bottom_inset})"
+    );
+
+    let assert_non_phone_bar = |label: &str, platform: Platform, vp: [f32; 2], try_filter: Option<&str>, expect_paged: bool, expected_w: Option<f32>| {
+        let mut session = test_session_with_preset(platform, [vp[0] as u32, vp[1] as u32], WorkspacePreset::Painter);
+        if let Some(effect) = try_filter {
+            session.dispatch(UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: effect.into() } }).unwrap();
+        }
+        let mut snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.set_reduced_motion(true);
+        host.update_snapshot(snap.clone(), 0);
+        let (mut seq, mut now) = (2u64, 0u64);
+        let mut built = host.build_scene(vp, 1.0, Some(false), now);
+        for _ in 0..8 {
+            if built.actions.is_empty() { break; }
+            for a in built.actions { session.dispatch(a).unwrap(); }
+            seq += 1;
+            now += MS;
+            snap = snap_from(&mut session, Some(&snap), seq);
+            host.update_snapshot(snap.clone(), now);
+            built = host.build_scene(vp, 1.0, Some(false), now);
+        }
+        assert!(snap.layout.phone.resolve(&snap.layout.workspace.layout, vp).is_none(), "{label}: non-phone layout");
+        let bar = snap.bar_presentation(CanvasBarSlot::Settings)
+            .and_then(|p| p.layout)
+            .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
+            .expect("non-phone settings bar rect");
+        let fit = snap.settings_bar_fit.as_ref().as_ref().expect("non-phone settings bar fit");
+        assert_eq!(!fit.paged_group().is_empty(), expect_paged, "{label}: paged={expect_paged}");
+        let expected_h = theme.metrics.control_height;
+        let expected_pad_y = (bar.height - expected_h) * 0.5;
+        let expected_pad_x = expected_pad_y.min(5.0);
+        let slider_hits: Vec<ctk_scene::Rect> = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |panel, part| {
+                (panel == Panel::ToolSettings && matches!(part, PanelPart::Slider { .. })).then_some(*r)
+            }).flatten()
+        }).collect();
+        assert!(!slider_hits.is_empty(), "{label}: mounted bar sliders");
+        for hit_r in &slider_hits {
+            let slot = fit.items.iter()
+                .map(|e| layer_ui_kit::bounds_to_rect(e.bounds).translate(bar.x, bar.y))
+                .find(|s| !s.intersect(*hit_r).is_empty())
+                .expect("matching bar slot");
+            let expected = canvas_bar_control_rect(slot, &theme);
+            assert_eq!(canvas_bar_control_rect_in(slot, &theme, false), expected);
+            assert!((hit_r.x - (slot.x + expected_pad_x)).abs() <= 0.5, "{label}: hit left pad {hit_r:?} in {slot:?}");
+            assert!(((slot.max_x() - hit_r.max_x()) - expected_pad_x).abs() <= 0.5, "{label}: hit right pad {hit_r:?} in {slot:?}");
+            assert!((hit_r.y - (slot.y + expected_pad_y)).abs() <= 0.5, "{label}: hit top pad {hit_r:?} in {slot:?}");
+            assert!((hit_r.height - expected_h).abs() <= 0.5, "{label}: hit height {hit_r:?} vs {expected_h}");
+            if let Some(w) = expected_w {
+                assert!((hit_r.width - w).abs() <= 1.0, "{label}: hit width {} vs {w}", hit_r.width);
+            }
+            let painted_quad = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, radii, transform, .. } => {
+                    let [dx, dy] = world_translation(&built.scene.transforms, *transform);
+                    let r = ctk_scene::Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
+                    ((r.x - expected.x).abs() <= 0.5
+                        && (r.y - expected.y).abs() <= 0.5
+                        && (r.width - expected.width).abs() <= 0.5
+                        && (r.height - expected.height).abs() <= 0.5)
+                        .then_some((r, *radii))
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("{label}: painted slider quad matching main geometry {expected:?} (hit={hit_r:?})"));
+            assert!(
+                (painted_quad.1.0[0] - theme.metrics.radius.control).abs() <= 0.5,
+                "{label}: slider corner radius {:?} matches main control radius {}",
+                painted_quad.1,
+                theme.metrics.radius.control,
+            );
+            if expect_paged {
+                let dots: Vec<ctk_scene::Rect> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                    DrawCmd::QuadSdf { rect, transform, .. } if (rect.width - 3.0).abs() <= 0.25 && (rect.height - 3.0).abs() <= 0.25 => {
+                        let [dx, dy] = world_translation(&built.scene.transforms, *transform);
+                        let r = ctk_scene::Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
+                        slot.contains(PhoneHarness::center(r)).then_some(r)
+                    }
+                    _ => None,
+                }).collect();
+                assert_eq!(dots.len(), fit.paged_group().len(), "{label}: non-phone paged bar draws page dots");
+                let main_dot_y = slot.max_y() - 4.0;
+                for dot in &dots {
+                    assert!(
+                        (dot.y - main_dot_y).abs() <= 0.5,
+                        "{label}: page dot y={} must match main {} (slider max_y={})",
+                        dot.y,
+                        main_dot_y,
+                        hit_r.max_y(),
+                    );
+                    assert!(
+                        dot.y >= hit_r.max_y() + 0.5,
+                        "{label}: page dot {dot:?} must not overlap slider {hit_r:?}",
+                    );
+                }
+            }
+        }
+    };
+    assert_non_phone_bar("desktop-unpaged", Platform::Gtk, [1400.0, 900.0], None, false, None);
+    assert_non_phone_bar("tablet-unpaged", Platform::Android, [1280.0, 800.0], None, false, None);
+    assert_non_phone_bar("gtk-480x844-bloom-paged", Platform::Gtk, [480.0, 844.0], Some("bloom"), true, Some(149.0));
+    assert_non_phone_bar("android-600x800-halftone-paged", Platform::Android, [600.0, 800.0], Some("halftone"), true, Some(138.0));
+}
+
+#[test]
+fn steer10_workspace_swipe_monotonic_offscreen_exact_stride_and_zero_ghosting() {
+    let run_case = |vp: [f32; 2], start_preset: WorkspacePreset, dir: f32, late_commit: bool, fast_flick: bool| {
+        let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, start_preset);
+        h.host.set_reduced_motion(false);
+        let (id_sketch, id_paint) = ("builtin:workspace:painter", "builtin:workspace:illustrator");
+        let switcher = SwitcherFixture::new(Platform::Android, &[
+            (id_sketch, "Sketch", WorkspacePreset::Painter),
+            (id_paint, "Paint", WorkspacePreset::Illustrator),
+        ]);
+        let active_id = if start_preset == WorkspacePreset::Painter { id_sketch } else { id_paint };
+        let target_id = if start_preset == WorkspacePreset::Painter { id_paint } else { id_sketch };
+        let target_tiles = switcher.grids[target_id].tiles.len();
+        switcher.activate(&mut h, active_id);
+        h.settle();
+
+        let layout = h.layout();
+        let landscape = layout.landscape;
+        let axis = usize::from(landscape);
+        let stride = layer_ui_kit::components::phone_sheet::phone_pager_stride(&layout);
+        assert!((stride - vp[axis]).abs() < 0.5, "pager stride equals viewport page extent: {stride} vs {}", vp[axis]);
+        let base_grid = layer_ui_kit::bounds_to_rect(layout.grid);
+        let target_base_grid = layer_ui_kit::bounds_to_rect(layout.grid_for_count(target_tiles).2);
+        let start = PhoneHarness::center(base_grid);
+        let grid_panels = |built: &crate::BuiltScene| -> Vec<ctk_scene::Rect> {
+            built.scene.display_list.commands.iter().filter_map(|cmd| {
+                let DrawCmd::GlassPanel { rect, transform, .. } = cmd else { return None };
+                let matches_start = (rect.width - base_grid.width).abs() < 1.5 && (rect.height - base_grid.height).abs() < 1.5;
+                let matches_target = (rect.width - target_base_grid.width).abs() < 1.5 && (rect.height - target_base_grid.height).abs() < 1.5;
+                if !matches_start && !matches_target { return None; }
+                let [dx, dy] = world_translation(&built.scene.transforms, *transform);
+                Some(ctk_scene::Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height))
+            }).collect()
+        };
+
+        let mut committed = false;
+        let mut comp = ctk::CompositorMotionState::default();
+        let mut last_outgoing: Option<f32> = None;
+        let mut last_outgoing_rect: Option<ctk_scene::Rect> = None;
+        let mut outgoing_removed = false;
+        let mut prev_panels: Vec<ctk_scene::Rect> = Vec::new();
+        let mut check_frame = |h: &PhoneHarness, built: &crate::BuiltScene, committed_now: bool| {
+            assert!(
+                !comp.sync_from(&built.motion),
+                "pager commit must not trigger compositor cross-fade"
+            );
+            assert!(
+                built.motion.cross_fade_opacity(h.now).is_none(),
+                "pager commit must not trigger compositor cross-fade"
+            );
+            let panels = grid_panels(built);
+            assert!(panels.len() <= 2, "no grid layer drawn at two offsets in one frame: {panels:?}");
+            let (out_r, in_r) = match panels.len() {
+                1 if committed_now => (None, Some(panels[0])),
+                1 => (Some(panels[0]), None),
+                2 if committed_now => (Some(panels[0]), Some(panels[1])),
+                2 => (Some(panels[1]), Some(panels[0])),
+                _ => panic!("expected 1 or 2 grid panels, got {panels:?}"),
+            };
+            if let (Some(o), Some(i)) = (out_r, in_r) {
+                let o_off = if landscape { o.y - base_grid.y } else { o.x - base_grid.x };
+                let i_off = if landscape { i.y - target_base_grid.y } else { i.x - target_base_grid.x };
+                assert!(
+                    ((i_off - o_off).abs() - stride).abs() < 0.75,
+                    "outgoing ({o_off}) and incoming ({i_off}) differ by exact stride ({stride})"
+                );
+            }
+            if let Some(o) = out_r {
+                assert!(!outgoing_removed, "outgoing grid reappeared after removal: {o:?}");
+                let o_off = if landscape { o.y - base_grid.y } else { o.x - base_grid.x };
+                if let Some(prev) = last_outgoing {
+                    if dir < 0.0 {
+                        assert!(o_off <= prev + 0.05, "outgoing moved backward: prev={prev} cur={o_off}");
+                    } else {
+                        assert!(o_off >= prev - 0.05, "outgoing moved backward: prev={prev} cur={o_off}");
+                    }
+                }
+                last_outgoing = Some(o_off);
+                last_outgoing_rect = Some(o);
+            } else if let Some(prev_r) = last_outgoing_rect {
+                let off_screen = if dir < 0.0 {
+                    (if landscape { prev_r.max_y() } else { prev_r.max_x() }) <= 0.5
+                } else {
+                    (if landscape { prev_r.y } else { prev_r.x }) >= vp[axis] - 0.5
+                };
+                assert!(off_screen, "outgoing removed before strictly off screen: last={prev_r:?} vp={vp:?}");
+                outgoing_removed = true;
+            }
+            if !built.scene.full_redraw && panels != prev_panels {
+                let vp_rect = ctk_scene::Rect::from_size(vp);
+                for p in &panels {
+                    let vis = p.intersect(vp_rect);
+                    if !vis.is_empty() {
+                        assert_covers_rect(&built.scene.dirty_rects, vis, "pager frame dirty covers visible grid");
+                    }
+                }
+            }
+            prev_panels = panels;
+        };
+
+        let _ = h.touch(81, PointerPhase::Down, start, 0);
+        let drag_dist = if fast_flick { 90.0 } else { 150.0 };
+        let steps = if fast_flick { 3usize } else { 10usize };
+        let dt = 16u64;
+        for step in 1..=steps {
+            let frac = step as f32 / steps as f32;
+            let mut pt = start;
+            pt[axis] += dir * drag_dist * frac;
+            let _ = h.touch(81, PointerPhase::Move, pt, dt);
+            let built = h.host.build_scene(vp, 1.0, Some(false), h.now);
+            check_frame(&h, &built, committed);
+        }
+        let mut end = start;
+        end[axis] += dir * (drag_dist + if fast_flick { 40.0 } else { 12.8 });
+        let rel = h.touch(81, PointerPhase::Up, end, dt);
+        let switch_target = rel.ui_actions().find_map(|a| match a {
+            UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target } } => Some(target.clone()),
+            _ => None,
+        });
+        assert_eq!(switch_target.as_deref(), Some(target_id), "release commits workspace switch");
+        h.session.dispatch(UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target: target_id.into() } }).unwrap();
+        h.publish();
+
+        let commit_frame = if late_commit { 25usize } else { 1usize };
+        for frame_i in 0..45usize {
+            h.now += 16 * MS;
+            if frame_i == commit_frame && !committed {
+                let req_id = h.snap.host.requests.iter().find_map(|r| {
+                    matches!(r.kind, layer_ui::HostRequestKind::Workspace { command: layer_ui::WorkspaceCommand::Switch { ref id } } if id == target_id).then_some(r.id)
+                }).expect("pending workspace switch request");
+                switcher.activate(&mut h, target_id);
+                h.session.dispatch(UiAction::CompleteRequest { id: req_id, error: None }).unwrap();
+                h.publish();
+                committed = true;
+            }
+            let built = h.host.build_scene(vp, 1.0, Some(false), h.now);
+            check_frame(&h, &built, committed);
+        }
+        assert!(committed && outgoing_removed, "workspace switch completed and outgoing settled strictly off screen");
+    };
+
+    run_case([390.0, 844.0], WorkspacePreset::Painter, -1.0, false, false);
+    run_case([412.0, 891.0], WorkspacePreset::Illustrator, 1.0, true, true);
+    run_case([844.0, 390.0], WorkspacePreset::Painter, -1.0, false, false);
+}
+
+#[test]
+fn steer10_name_bar_matches_settings_bar_rect_and_crossfades_with_zero_rebuilds() {
+    for vp in [[412.0, 891.0], [390.0, 844.0], [844.0, 390.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+        h.host.set_reduced_motion(false);
+        h.configure_two_workspaces();
+        let _ = h.frame();
+        let settings_rect = h.snap.bar_presentation(CanvasBarSlot::Settings)
+            .and_then(|p| p.layout)
+            .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
+            .expect("Paint settings bar rect");
+
+        let grid = h.layout().grid;
+        let start = PhoneHarness::center(layer_ui_kit::bounds_to_rect(grid));
+        let mut dragged = start;
+        if h.layout().landscape { dragged[1] -= 32.0; } else { dragged[0] -= 32.0; }
+        let _ = h.touch(85, PointerPhase::Down, start, 2);
+        let _ = h.touch(85, PointerPhase::Move, dragged, 16);
+        let mut fade_in = h.frame();
+        let name_decl = fade_in.motion.declared_opacities().iter()
+            .find(|o| o.key == ctk::hash_key("phone-name-bar-fade"))
+            .copied()
+            .expect("name bar fade-in declaration");
+        let set_decl = fade_in.motion.declared_opacities().iter()
+            .find(|o| o.key == ctk::hash_key("phone-settings-bar-name-fade"))
+            .copied()
+            .expect("settings bar fade-out declaration");
+        assert_eq!(name_decl.started_ns, set_decl.started_ns, "crossfade starts on same timestamp in {vp:?}");
+        let name_glass = glass_panels(&fade_in).into_iter()
+            .find(|(_, eff)| *eff == name_decl.effect)
+            .map(|(r, _)| r)
+            .expect("PhoneNameBar glass rect during fade-in");
+        for (a, b) in [
+            (name_glass.x, settings_rect.x),
+            (name_glass.y, settings_rect.y),
+            (name_glass.width, settings_rect.width),
+            (name_glass.height, settings_rect.height),
+        ] {
+            assert!((a - b).abs() <= 0.5, "vp={vp:?}: name bar {name_glass:?} must equal settings bar {settings_rect:?}");
+        }
+        let mut comp = ctk::CompositorMotionState::default();
+        comp.sync_from(&fade_in.motion);
+        for dt_ms in [0u64, 16, 48, 96, 160, 260] {
+            let _ = comp.apply_and_step(name_decl.started_ns + dt_ms * MS, &mut fade_in.scene);
+            let n_op = fade_in.scene.effects.effective_opacity(name_decl.effect);
+            let s_op = fade_in.scene.effects.effective_opacity(set_decl.effect);
+            assert!(
+                (n_op + s_op - 1.0).abs() < 1e-4,
+                "vp={vp:?} fade-in dt={dt_ms}ms: name({n_op}) + settings({s_op}) must sum to 1"
+            );
+        }
+        let mut in_rebuilds = Vec::new();
+        for _ in 0..4 {
+            h.now += 16 * MS;
+            let (_, mounted) = crate::tests::capture_mounted_builds(|| h.host.build_scene(vp, 1.0, Some(false), h.now));
+            in_rebuilds.extend(mounted);
+        }
+        assert!(
+            !in_rebuilds.contains(&crate::hit::ComponentKey::PhoneNameBar)
+                && !in_rebuilds.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
+            "vp={vp:?}: zero rebuilds during fade-in: {in_rebuilds:?}"
+        );
+
+        let _ = h.touch(85, PointerPhase::Up, start, 16);
+        h.now += 800 * MS;
+        let _ = h.frame();
+        let wake = h.host.next_timer_ns().expect("name bar hold timer");
+        h.now = wake + MS;
+        let _ = h.host.tick_timers(h.now);
+        let mut fade_out = h.frame();
+        let name_out = fade_out.motion.declared_opacities().iter()
+            .find(|o| o.key == ctk::hash_key("phone-name-bar-fade"))
+            .copied()
+            .expect("name bar fade-out declaration");
+        let set_out = fade_out.motion.declared_opacities().iter()
+            .find(|o| o.key == ctk::hash_key("phone-settings-bar-name-fade"))
+            .copied()
+            .expect("settings bar fade-in declaration");
+        assert_eq!(name_out.started_ns, set_out.started_ns);
+        let name_out_glass = glass_panels(&fade_out).into_iter()
+            .find(|(_, eff)| *eff == name_out.effect)
+            .map(|(r, _)| r)
+            .expect("PhoneNameBar glass rect during fade-out");
+        for (a, b) in [
+            (name_out_glass.x, settings_rect.x),
+            (name_out_glass.y, settings_rect.y),
+            (name_out_glass.width, settings_rect.width),
+            (name_out_glass.height, settings_rect.height),
+        ] {
+            assert!((a - b).abs() <= 0.5, "vp={vp:?}: fade-out name bar {name_out_glass:?} must equal settings bar {settings_rect:?}");
+        }
+        let mut comp_out = ctk::CompositorMotionState::default();
+        comp_out.sync_from(&fade_out.motion);
+        for dt_ms in [0u64, 16, 48, 96, 160, 260] {
+            let _ = comp_out.apply_and_step(name_out.started_ns + dt_ms * MS, &mut fade_out.scene);
+            let n_op = fade_out.scene.effects.effective_opacity(name_out.effect);
+            let s_op = fade_out.scene.effects.effective_opacity(set_out.effect);
+            assert!(
+                (n_op + s_op - 1.0).abs() < 1e-4,
+                "vp={vp:?} fade-out dt={dt_ms}ms: name({n_op}) + settings({s_op}) must sum to 1"
+            );
+        }
+        let mut out_rebuilds = Vec::new();
+        for _ in 0..4 {
+            h.now += 16 * MS;
+            let (_, mounted) = crate::tests::capture_mounted_builds(|| h.host.build_scene(vp, 1.0, Some(false), h.now));
+            out_rebuilds.extend(mounted);
+        }
+        assert!(
+            !out_rebuilds.contains(&crate::hit::ComponentKey::PhoneNameBar)
+                && !out_rebuilds.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
+            "vp={vp:?}: zero rebuilds during fade-out: {out_rebuilds:?}"
+        );
+    }
+}
+
+#[test]
+fn steer10_phone_color_drawer_stacks_disjoint_grows_on_expand_and_keeps_history_inside() {
+    use crate::panels::PanelPart;
+
+    let collect_sections = |h: &PhoneHarness| {
+        let layout = h.host.latest_layout();
+        let mut wheel: Option<ctk_scene::Rect> = None;
+        let mut color_box = ctk_scene::Rect::ZERO;
+        let mut palettes_box = ctk_scene::Rect::ZERO;
+        let mut swatches = Vec::new();
+        let mut expand_btn: Option<ctk_scene::Rect> = None;
+        for (r, hit) in layout.hits.iter() {
+            if let Some((panel, part)) = layout.parts.panel(*hit) {
+                match panel {
+                    Panel::Color => {
+                        color_box = if color_box.is_empty() { *r } else { color_box.union(*r) };
+                        if matches!(part, PanelPart::ColorWheelStage { .. }) {
+                            wheel = Some(*r);
+                        }
+                    }
+                    Panel::Palettes => {
+                        palettes_box = if palettes_box.is_empty() { *r } else { palettes_box.union(*r) };
+                        if matches!(part, PanelPart::PaletteSwatch { .. }) {
+                            swatches.push(*r);
+                        }
+                        if matches!(part, PanelPart::LocalButton { key } if key == ctk::hash_key((10u8, 0u64))) {
+                            expand_btn = Some(*r);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let tree = h.host.build_accessibility_tree();
+        let readout = tree.nodes.iter().find_map(|(_, n)| {
+            (n.author_id() == Some("color-readout")).then(|| n.bounds()).flatten()
+                .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+        });
+        (wheel.expect("ColorWheelStage rect"), color_box, palettes_box, swatches, readout, expand_btn)
+    };
+
+    for vp in [[412.0, 891.0], [390.0, 844.0], [844.0, 390.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+        let color_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+            .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Color | ToolbarControl::Panel { panel: Panel::Color })))
+            .map(|t| t.id).expect("Color tile");
+        h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: color_tile } }]);
+        let _ = h.frame();
+        let (wheel_open, color_open, pal_open, swatches_open, readout_open, expand_btn) = collect_sections(&h);
+        assert!(!swatches_open.is_empty(), "vp={vp:?} open: palette swatches rendered");
+        assert!(
+            color_open.intersect(pal_open).is_empty(),
+            "vp={vp:?} open: Color ({color_open:?}) and Palettes ({pal_open:?}) must be disjoint"
+        );
+        if let Some(ro) = readout_open {
+            for sw in &swatches_open {
+                assert!(ro.intersect(*sw).is_empty(), "vp={vp:?} open: readout ({ro:?}) must not cover swatch ({sw:?})");
+            }
+        }
+
+        if vp == [412.0, 891.0] {
+            let center = PhoneHarness::center(wheel_open);
+            let down: Vec<_> = h.touch(86, PointerPhase::Down, center, 4).into_ui_actions().collect();
+            let up: Vec<_> = h.touch(86, PointerPhase::Up, center, 16).into_ui_actions().collect();
+            assert!(
+                down.iter().chain(&up).any(|a| matches!(a, UiAction::ScopedColorContact { .. })),
+                "tap at wheel center hits Color wheel: down={down:?} up={up:?}"
+            );
+            assert!(
+                down.iter().chain(&up).all(|a| !matches!(a, UiAction::Color { action: layer_ui::ColorAction::Library { .. } })),
+                "tap at wheel center must not pick a palette swatch: down={down:?} up={up:?}"
+            );
+
+            let built_before_exp = h.frame();
+            let wheel_quads = |built: &crate::BuiltScene, wheel: ctk_scene::Rect| -> Vec<[u32; 4]> {
+                built.scene.display_list.commands.iter().filter_map(|cmd| {
+                    let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return None };
+                    let [dx, dy] = world_translation(&built.scene.transforms, *transform);
+                    let q = ctk_scene::Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
+                    (!q.intersect(wheel).is_empty()).then_some(q.to_array().map(f32::to_bits))
+                }).collect()
+            };
+            let wheel_quads_before = wheel_quads(&built_before_exp, wheel_open);
+            let exp_r = expand_btn.expect("Expand color history button");
+            let _ = h.tap(PhoneHarness::center(exp_r));
+            let built_exp = h.frame();
+            let (wheel_after, color_after, pal_after, _, _, expand_after) = collect_sections(&h);
+            assert!(color_after.intersect(pal_after).is_empty(), "history expansion keeps Color and Palettes disjoint");
+            assert_eq!(
+                wheel_quads(&built_exp, wheel_after).len(),
+                wheel_quads_before.len(),
+                "expanding color history adds zero quads over Color wheel"
+            );
+            for cmd in &built_exp.scene.display_list.commands {
+                let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { continue };
+                let [dx, dy] = world_translation(&built_exp.scene.transforms, *transform);
+                let q = ctk_scene::Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
+                if q.width > 18.0 && q.width < 48.0 && q.height > 18.0 && q.height < 48.0 && q.y >= color_after.max_y() {
+                    assert!(
+                        q.y >= pal_after.y - 1.0 && q.max_y() <= pal_after.max_y() + 1.0,
+                        "expanded history tile ({q:?}) stays strictly inside Palettes ({pal_after:?})"
+                    );
+                }
+            }
+            let _ = h.tap(PhoneHarness::center(expand_after.expect("Collapse color history button")));
+            let _ = h.frame();
+        }
+
+        let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("Color sheet grip");
+        let _ = h.tap(PhoneHarness::center(grip));
+        h.now += 800 * MS;
+        let _ = h.frame();
+        let (wheel_exp, color_exp, pal_exp, swatches_exp, readout_exp, _) = collect_sections(&h);
+        assert!(!swatches_exp.is_empty(), "vp={vp:?} expanded: palette swatches rendered");
+        assert!(
+            color_exp.intersect(pal_exp).is_empty(),
+            "vp={vp:?} expanded: Color ({color_exp:?}) and Palettes ({pal_exp:?}) must be disjoint"
+        );
+        if let Some(ro) = readout_exp {
+            for sw in &swatches_exp {
+                assert!(ro.intersect(*sw).is_empty(), "vp={vp:?} expanded: readout ({ro:?}) must not cover swatch ({sw:?})");
+            }
+        }
+        if vp[1] > vp[0] {
+            assert!(wheel_exp.width > wheel_open.width + 10.0, "vp={vp:?}: expanding grows Color wheel ({} -> {})", wheel_open.width, wheel_exp.width);
+            assert!(pal_exp.height > pal_open.height + 10.0, "vp={vp:?}: expanding grows Palettes section ({} -> {})", pal_open.height, pal_exp.height);
+        }
+    }
+}
+
+#[test]
+fn steer10_phone_zen_capy_matches_desktop_zen_capy_glass_tokens() {
+    for dark in [false, true] {
+        let dvp = [1440.0, 900.0];
+        let mut dsession = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
+        dsession.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
+        let mut dsnap = apply_host_measurements(&mut dsession, dvp, 1.0, 1);
+        let mut dhost = WorkspaceHost::with_platform(Platform::Gtk);
+        dhost.set_reduced_motion(true);
+        dhost.update_snapshot(dsnap.clone(), 0);
+        let (mut dseq, mut dnow) = (2u64, 0u64);
+        let mut dbuilt = dhost.build_scene(dvp, 1.0, Some(dark), dnow);
+        for _ in 0..4 {
+            if dbuilt.actions.is_empty() { break; }
+            for a in dbuilt.actions { dsession.dispatch(a).unwrap(); }
+            dseq += 1;
+            dnow += MS;
+            dsnap = snap_from(&mut dsession, Some(&dsnap), dseq);
+            dhost.update_snapshot(dsnap.clone(), dnow);
+            dbuilt = dhost.build_scene(dvp, 1.0, Some(dark), dnow);
+        }
+        let d_zen_rect = dhost.latest_layout().hits.iter().find_map(|(r, hit)| {
+            (dhost.latest_layout().parts.header(*hit) == Some(crate::header::HeaderPart::ZenButton)).then_some(*r)
+        }).expect("desktop Zen Capy hit");
+        let d_glass = dbuilt.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::GlassPanel { rect, tint, border_color, mode, .. } if !rect.intersect(d_zen_rect).is_empty() => Some((*tint, *border_color, *mode)),
+            _ => None,
+        }).expect("desktop Zen Capy glass");
+        let d_icon_tint = dbuilt.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::Icon { rect, tint, .. } if !rect.intersect(d_zen_rect).is_empty() => Some(*tint),
+            _ => None,
+        }).expect("desktop Zen Capy icon");
+
+        let mut ph = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+        ph.dark = dark;
+        ph.apply([UiAction::Invoke { command: CommandId::ZenMode }]);
+        let pbuilt = ph.frame();
+        let capy_id = ph.snap.phone_bar.as_deref().unwrap().tiles.iter()
+            .find(|t| t.kind == PhoneTileKind::Capy)
+            .map(|t| t.id).expect("phone Zen Capy tile");
+        let p_zen_rect = ph.part_rect(PhonePart::Tile(capy_id)).expect("phone Zen Capy hit");
+        let p_glass = pbuilt.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::GlassPanel { rect, tint, border_color, mode, .. } if !rect.intersect(p_zen_rect).is_empty() => Some((*tint, *border_color, *mode)),
+            _ => None,
+        }).expect("phone Zen Capy glass");
+        let p_icon_tint = pbuilt.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::Icon { rect, tint, .. } if !rect.intersect(p_zen_rect).is_empty() => Some(*tint),
+            _ => None,
+        }).expect("phone Zen Capy icon");
+        assert_eq!(p_glass, d_glass, "dark={dark}: phone Zen Capy glass matches desktop Zen Capy");
+        assert_eq!(p_icon_tint, d_icon_tint, "dark={dark}: phone Zen Capy icon tint matches desktop Zen Capy");
+    }
+}
+
+#[test]
+fn steer10_phone_gallery_title_toggles_sidebar_and_desktop_title_does_not() {
+    use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind};
+    let sidebar_entry = || vec![GallerySidebarEntry {
+        label: "Capy Canvas".into(),
+        subtitle: None,
+        count: Some(1),
+        active: true,
+        unavailable: false,
+        depth: 0,
+        kind: GallerySidebarKind::Location { folder: None, removable: false },
+    }];
+
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    let mut gal_snap = (*h.snap).clone();
+    {
+        let g = Arc::make_mut(&mut gal_snap.gallery);
+        g.screen = ScreenMode::Gallery;
+        g.path = vec![layer_ui::gallery::GalleryPathSegment { label: "Capy Canvas".into(), link: None }];
+        g.sidebar = sidebar_entry();
+    }
+    h.snap = Arc::new(gal_snap);
+    h.host.update_snapshot(h.snap.clone(), h.now);
+    let _ = h.frame();
+    h.now += 500 * MS;
+    let built = h.frame();
+    assert!(h.host.is_gallery_settled());
+    assert!(!h.host.back_navigable());
+    let title_rect = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::TextRun(run) if run.text.as_ref() == "Capy Canvas" && run.rect.y < 120.0 => Some(run.rect),
+        _ => None,
+    }).expect("phone gallery 'Capy Canvas' header title text");
+    let capy_icon = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::Icon { rect, .. } if rect.y < 120.0 && rect.x < title_rect.x => Some(*rect),
+        _ => None,
+    }).expect("phone gallery Capy icon");
+    let title_center = PhoneHarness::center(title_rect);
+    assert!(title_center[0] > capy_icon.max_x() + 4.0, "title center {title_center:?} is distinct from Capy icon {capy_icon:?}");
+
+    let _ = h.tap(title_center);
+    let _ = h.frame();
+    assert!(h.host.back_navigable(), "tapping phone gallery 'Capy Canvas' title opens sidebar");
+    let _ = h.tap(title_center);
+    let _ = h.frame();
+    assert!(!h.host.back_navigable(), "tapping phone gallery 'Capy Canvas' title again closes sidebar");
+
+    let dvp = [1440.0, 900.0];
+    let mut dsession = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    let mut dsnap = apply_host_measurements(&mut dsession, dvp, 1.0, 1);
+    {
+        let g = Arc::make_mut(&mut Arc::make_mut(&mut dsnap).gallery);
+        g.screen = ScreenMode::Gallery;
+        g.path = vec![layer_ui::gallery::GalleryPathSegment { label: "Capy Canvas".into(), link: None }];
+        g.sidebar = sidebar_entry();
+    }
+    let mut dhost = WorkspaceHost::with_platform(Platform::Gtk);
+    dhost.set_reduced_motion(true);
+    dhost.update_snapshot(dsnap, 0);
+    let _ = dhost.build_scene(dvp, 1.0, Some(false), 16 * MS);
+    let dbuilt = dhost.build_scene(dvp, 1.0, Some(false), 500 * MS);
+    if let Some(d_title) = dbuilt.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::TextRun(run) if run.text.as_ref() == "Capy Canvas" && run.rect.y < 120.0 => Some(run.rect),
+        _ => None,
+    }) {
+        let capy_hit = dhost.latest_layout().hits.iter().find_map(|(r, hit)| {
+            (dhost.latest_layout().parts.gallery(*hit) == Some(layer_ui_kit::components::gallery::GalleryPart::Capy)).then_some(*r)
+        }).expect("desktop gallery Capy hit");
+        assert!(
+            !capy_hit.contains(PhoneHarness::center(d_title)),
+            "desktop gallery title center ({d_title:?}) is not bound to Capy sidebar toggle ({capy_hit:?})"
+        );
+    }
+}
+
+#[test]
+fn phone_edge_rail_moves_lockstep_200px_away_from_strip() {
+    let run_drag = |offset_x: f32| -> f32 {
+        let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+        let _ = h.frame();
+        let initial = h.session.state().brush.diameter;
+        let thumb = h.part_rect(PhonePart::Slider(0)).expect("phone size slider thumb");
+        let start = PhoneHarness::center(thumb);
+        let dir = if h.layout().slider_edge == layer_ui::Edge::Right { -1.0 } else { 1.0 };
+        let end = [start[0] + dir * offset_x, start[1] - 48.0];
+        let mut actions: Vec<UiAction> = h.touch(1, PointerPhase::Down, start, 10).into_ui_actions().collect();
+        actions.extend(h.touch(1, PointerPhase::Move, [start[0] + dir * offset_x, start[1]], 10).into_ui_actions());
+        actions.extend(h.touch(1, PointerPhase::Move, end, 10).into_ui_actions());
+        actions.extend(h.touch(1, PointerPhase::Up, end, 10).into_ui_actions());
+        h.apply(actions);
+        let next = h.session.state().brush.diameter;
+        assert!(next > initial, "drag up must increase size: {initial} -> {next}");
+        next
+    };
+
+    let on_strip = run_drag(0.0);
+    let away_200 = run_drag(200.0);
+    assert!((on_strip - away_200).abs() < 1e-3, "on_strip={on_strip} away_200={away_200}");
+}
+
+#[test]
+fn review10_name_bar_single_rect_keeps_both_faces_zero_rebuilds_and_compositor_sync() {
+    let rect_eq = |a: ctk_scene::Rect, b: ctk_scene::Rect, label: &str| {
+        for (x, y) in [(a.x, b.x), (a.y, b.y), (a.width, b.width), (a.height, b.height)] {
+            assert!((x - y).abs() <= 0.5, "{label}: {a:?} must equal {b:?}");
+        }
+    };
+    let (id_sketch, id_paint) = ("builtin:workspace:painter", "builtin:workspace:illustrator");
+
+    for vp in [[412.0, 891.0], [844.0, 390.0]] {
+        let switcher = SwitcherFixture::new(Platform::Android, &[
+            (id_sketch, "Sketch", WorkspacePreset::Painter),
+            (id_paint, "Paint", WorkspacePreset::Illustrator),
+        ]);
+        let mut paint_ref = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+        switcher.activate(&mut paint_ref, id_paint);
+        paint_ref.settle();
+        let _ = paint_ref.frame();
+        let expected_rect = paint_ref.snap.bar_presentation(CanvasBarSlot::Settings)
+            .and_then(|p| p.layout)
+            .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
+            .expect("reference Paint settings bar rect");
+
+        for (case_label, start_preset, start_id, target_id, dir) in [
+            ("Paint->Sketch", WorkspacePreset::Illustrator, id_paint, id_sketch, 1.0f32),
+            ("Sketch->Paint", WorkspacePreset::Painter, id_sketch, id_paint, -1.0f32),
+        ] {
+            let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, start_preset);
+            h.host.set_reduced_motion(false);
+            switcher.activate(&mut h, start_id);
+            h.settle();
+            let _ = h.frame();
+
+            let layout = h.layout();
+            let axis = usize::from(layout.landscape);
+            let start = PhoneHarness::center(layer_ui_kit::bounds_to_rect(layout.grid));
+            let mut comp = ctk::CompositorMotionState::default();
+            let _ = h.touch(91, PointerPhase::Down, start, 2);
+
+            let mut move_rebuilds = Vec::new();
+            let mut settings_move_rebuilds = Vec::new();
+            let mut cur = start;
+            for step in 1..=3usize {
+                cur[axis] += dir * 30.0;
+                let _ = h.touch(91, PointerPhase::Move, cur, 16);
+                let (mut built, mounted) = crate::tests::capture_mounted_builds(|| {
+                    h.host.build_scene(vp, 1.0, Some(false), h.now)
+                });
+                settings_move_rebuilds.extend(mounted.iter().filter(|k| {
+                    matches!(k, crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings))
+                }).cloned());
+                if step >= 2 {
+                    move_rebuilds.extend(mounted);
+                }
+                let _ = comp.sync_from(&built.motion);
+                let name_decl = built.motion.declared_opacities().iter()
+                    .find(|o| o.key == ctk::hash_key("phone-name-bar-fade"))
+                    .copied()
+                    .expect("name bar fade-in declaration during swipe");
+                let name_glass = glass_panels(&built).into_iter()
+                    .find(|(_, eff)| *eff == name_decl.effect)
+                    .map(|(r, _)| r)
+                    .expect("PhoneNameBar glass during move");
+                rect_eq(name_glass, expected_rect, &format!("{case_label} vp={vp:?} move {step}"));
+                if start_id == id_paint {
+                    let set_decl = built.motion.declared_opacities().iter()
+                        .find(|o| o.key == ctk::hash_key("phone-settings-bar-name-fade"))
+                        .copied()
+                        .expect("settings bar fade-out during Paint->Sketch move");
+                    let _ = comp.apply_and_step(h.now, &mut built.scene);
+                    let n_op = built.scene.effects.effective_opacity(name_decl.effect);
+                    let s_op = built.scene.effects.effective_opacity(set_decl.effect);
+                    assert!(
+                        (n_op + s_op - 1.0).abs() < 1e-3,
+                        "{case_label} vp={vp:?} move {step}: compositor opacities {n_op} + {s_op} != 1"
+                    );
+                }
+            }
+            assert!(
+                settings_move_rebuilds.is_empty(),
+                "{case_label} vp={vp:?}: zero SettingsBar rebuilds starting from Move 1: {settings_move_rebuilds:?}"
+            );
+            assert!(
+                !move_rebuilds.contains(&crate::hit::ComponentKey::PhoneNameBar)
+                    && !move_rebuilds.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
+                "{case_label} vp={vp:?}: zero rebuilds during moves 2..3: {move_rebuilds:?}"
+            );
+
+            let mut end = start;
+            end[axis] += dir * 130.0;
+            let rel = h.touch(91, PointerPhase::Up, end, 16);
+            let target = rel.ui_actions().find_map(|a| match a {
+                UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target } } => Some(target.clone()),
+                _ => None,
+            });
+            assert_eq!(target.as_deref(), Some(target_id), "{case_label} vp={vp:?}: release switches workspace");
+            h.session.dispatch(UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target: target_id.into() } }).unwrap();
+            h.publish();
+            let (built_rel, mounted_rel) = crate::tests::capture_mounted_builds(|| {
+                h.host.build_scene(vp, 1.0, Some(false), h.now)
+            });
+            let _ = comp.sync_from(&built_rel.motion);
+            assert!(
+                !mounted_rel.contains(&crate::hit::ComponentKey::PhoneNameBar)
+                    && !mounted_rel.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
+                "{case_label} vp={vp:?}: zero rebuilds of both faces on release: {mounted_rel:?}"
+            );
+
+            h.now += 32 * MS;
+            let req_id = h.snap.host.requests.iter().find_map(|r| {
+                matches!(r.kind, layer_ui::HostRequestKind::Workspace { command: layer_ui::WorkspaceCommand::Switch { ref id } } if id == target_id).then_some(r.id)
+            }).expect("pending workspace switch request");
+            switcher.activate(&mut h, target_id);
+            h.session.dispatch(UiAction::CompleteRequest { id: req_id, error: None }).unwrap();
+            h.publish();
+
+            let (mut built_ack, mounted_ack) = crate::tests::capture_mounted_builds(|| {
+                h.host.build_scene(vp, 1.0, Some(false), h.now)
+            });
+            let _ = comp.sync_from(&built_ack.motion);
+            assert!(
+                !mounted_ack.contains(&crate::hit::ComponentKey::PhoneNameBar)
+                    && !mounted_ack.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
+                "{case_label} vp={vp:?}: zero rebuilds of both faces on commit acknowledgement: {mounted_ack:?}"
+            );
+            let ack_name_decl = built_ack.motion.declared_opacities().iter()
+                .find(|o| o.key == ctk::hash_key("phone-name-bar-fade"))
+                .copied();
+            let ack_name_glass = glass_panels(&built_ack).into_iter()
+                .find(|(r, eff)| {
+                    ack_name_decl.is_some_and(|d| *eff == d.effect)
+                        || ((r.y - expected_rect.y).abs() <= 1.0 && (r.height - expected_rect.height).abs() <= 1.0)
+                })
+                .map(|(r, _)| r)
+                .expect("PhoneNameBar glass immediately after acknowledgement");
+            rect_eq(ack_name_glass, expected_rect, &format!("{case_label} vp={vp:?} post-ack"));
+
+            if start_id == id_paint {
+                let name_decl = ack_name_decl.expect("name bar still fading in at 32ms post-ack");
+                let set_decl = built_ack.motion.declared_opacities().iter()
+                    .find(|o| o.key == ctk::hash_key("phone-settings-bar-name-fade"))
+                    .copied()
+                    .expect("Paint->Sketch: SettingsBar stays alive through fade-out after Sketch acknowledgement");
+                for dt_ms in [0u64, 16, 48, 96, 160, 260] {
+                    let _ = comp.apply_and_step(name_decl.started_ns + dt_ms * MS, &mut built_ack.scene);
+                    let n_op = built_ack.scene.effects.effective_opacity(name_decl.effect);
+                    let s_op = built_ack.scene.effects.effective_opacity(set_decl.effect);
+                    assert!(
+                        (n_op + s_op - 1.0).abs() < 1e-3,
+                        "{case_label} vp={vp:?} post-ack dt={dt_ms}ms: compositor {n_op} + {s_op} != 1"
+                    );
+                }
+            }
+
+            let mut settle_rebuilds = Vec::new();
+            for _ in 0..30 {
+                h.now += 16 * MS;
+                let (built, mounted) = crate::tests::capture_mounted_builds(|| {
+                    h.host.build_scene(vp, 1.0, Some(false), h.now)
+                });
+                let _ = comp.sync_from(&built.motion);
+                settle_rebuilds.extend(mounted);
+            }
+            assert!(
+                !settle_rebuilds.contains(&crate::hit::ComponentKey::PhoneNameBar)
+                    && !settle_rebuilds.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
+                "{case_label} vp={vp:?}: zero rebuilds of both faces across settle: {settle_rebuilds:?}"
+            );
+
+            let wake = h.host.next_timer_ns().expect("name bar hold timer");
+            h.now = wake + MS;
+            let _ = h.host.tick_timers(h.now);
+            let mut fade_out = h.frame();
+            let _ = comp.sync_from(&fade_out.motion);
+            let name_out = fade_out.motion.declared_opacities().iter()
+                .find(|o| o.key == ctk::hash_key("phone-name-bar-fade"))
+                .copied()
+                .expect("name bar fade-out declaration");
+            let out_glass = glass_panels(&fade_out).into_iter()
+                .find(|(_, eff)| *eff == name_out.effect)
+                .map(|(r, _)| r)
+                .expect("PhoneNameBar glass during fade-out");
+            rect_eq(out_glass, expected_rect, &format!("{case_label} vp={vp:?} fade-out"));
+            if target_id == id_paint {
+                let set_out = fade_out.motion.declared_opacities().iter()
+                    .find(|o| o.key == ctk::hash_key("phone-settings-bar-name-fade"))
+                    .copied()
+                    .expect("Sketch->Paint: SettingsBar fades in during name fade-out");
+                for dt_ms in [0u64, 16, 48, 96, 160, 260] {
+                    let _ = comp.apply_and_step(name_out.started_ns + dt_ms * MS, &mut fade_out.scene);
+                    let n_op = fade_out.scene.effects.effective_opacity(name_out.effect);
+                    let s_op = fade_out.scene.effects.effective_opacity(set_out.effect);
+                    assert!(
+                        (n_op + s_op - 1.0).abs() < 1e-3,
+                        "{case_label} vp={vp:?} fade-out dt={dt_ms}ms: compositor {n_op} + {s_op} != 1"
+                    );
+                }
+            }
+            let mut out_rebuilds = Vec::new();
+            for _ in 0..4 {
+                h.now += 16 * MS;
+                let (_, mounted) = crate::tests::capture_mounted_builds(|| {
+                    h.host.build_scene(vp, 1.0, Some(false), h.now)
+                });
+                out_rebuilds.extend(mounted);
+            }
+            assert!(
+                !out_rebuilds.contains(&crate::hit::ComponentKey::PhoneNameBar)
+                    && !out_rebuilds.contains(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::SettingsBar, Panel::ToolSettings)),
+                "{case_label} vp={vp:?}: zero rebuilds of both faces during fade-out: {out_rebuilds:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn review10_short_phone_color_drawer_scrolls_and_reaches_saved_swatches() {
+    use crate::panel_ctx::scroll_keys;
+    use crate::panels::PanelPart;
+
+    for (vp, extra_colors) in [
+        ([320.0, 568.0], 0usize),
+        ([568.0, 320.0], 0usize),
+        ([640.0, 360.0], 45usize),
+    ] {
+        let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+        let palette_id = h.snap.brush.color_library.active;
+        for i in 0..extra_colors {
+            let color = layer_core::color::RgbColor::new(
+                layer_core::color::RgbSpace::Srgb,
+                [((i * 19) % 255) as f32 / 255.0, ((i * 53) % 255) as f32 / 255.0, ((i * 97) % 255) as f32 / 255.0, 1.0],
+            ).unwrap();
+            h.session.dispatch(UiAction::Color {
+                action: layer_ui::ColorAction::Library {
+                    action: layer_ui::ColorLibraryAction::Store {
+                        palette: palette_id,
+                        name: format!("Extra {i}"),
+                        color,
+                    },
+                },
+            }).unwrap();
+        }
+        if extra_colors > 0 {
+            h.publish();
+            h.settle();
+        }
+        let initial_count = h.snap.brush.color_library.active_palette().swatches.len();
+        let last_swatch_id = h.snap.brush.color_library.active_palette().swatches.last().expect("last swatch").id;
+
+        let color_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+            .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Color | ToolbarControl::Panel { panel: Panel::Color })))
+            .map(|t| t.id).expect("Color tile");
+        h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: color_tile } }]);
+        let _ = h.frame();
+
+        for stop in ["open", "expanded"] {
+            if stop == "expanded" {
+                let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("Color sheet grip");
+                let _ = h.tap(PhoneHarness::center(grip));
+                h.now += 800 * MS;
+                let _ = h.frame();
+            }
+            let drawer_key = scroll_keys::OverlayScroll::PhoneDrawer.key();
+            let palettes_key = scroll_keys::PALETTES;
+            let _ = h.host.sync_scroll_offset(drawer_key, 0.0);
+            let _ = h.host.sync_scroll_offset(palettes_key, 0.0);
+            let _ = h.frame();
+
+            let sheet_rect = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+                .expect("phone Color drawer sheet rect");
+            let layout = h.host.latest_layout();
+            let mut color_box = ctk_scene::Rect::ZERO;
+            let mut pal_box = ctk_scene::Rect::ZERO;
+            for (r, hit) in layout.hits.iter() {
+                if let Some((panel, _)) = layout.parts.panel(*hit) {
+                    match panel {
+                        Panel::Color => color_box = if color_box.is_empty() { *r } else { color_box.union(*r) },
+                        Panel::Palettes => pal_box = if pal_box.is_empty() { *r } else { pal_box.union(*r) },
+                        _ => {}
+                    }
+                }
+            }
+            if !color_box.is_empty() && !pal_box.is_empty() {
+                assert!(color_box.intersect(pal_box).is_empty(), "vp={vp:?} {stop}: Color and Palettes disjoint");
+            }
+
+            let swipe_up = |h: &mut PhoneHarness, id: u64, x: f32, y_start: f32, y_end: f32| {
+                let _ = h.touch(id, PointerPhase::Down, [x, y_start], 2);
+                for step in 1..=8 {
+                    let y = y_start + (y_end - y_start) * (step as f32 / 8.0);
+                    let _ = h.touch(id, PointerPhase::Move, [x, y], 16);
+                    let _ = h.host.build_scene(vp, 1.0, Some(false), h.now);
+                }
+                let _ = h.touch(id, PointerPhase::Up, [x, y_end], 16);
+                let _ = h.frame();
+            };
+            {
+                let start_layout = h.host.latest_layout();
+                let drawer_scrollable = start_layout.scroll_bindings.get(&drawer_key).is_some_and(|b| b.max_scroll_y > 0.5);
+                let pal_scrollable = start_layout.scroll_bindings.get(&palettes_key).is_some_and(|b| b.max_scroll_y > 0.5);
+                assert!(
+                    !(drawer_scrollable && pal_scrollable),
+                    "vp={vp:?} {stop}: at most one vertical scroll owner may be active (drawer={drawer_scrollable}, palettes={pal_scrollable})"
+                );
+            }
+            for pass in 0..4u64 {
+                swipe_up(&mut h, 100 + pass, sheet_rect.x + 3.0, sheet_rect.max_y() - 16.0, sheet_rect.y + 24.0);
+            }
+            for key in [drawer_key, palettes_key] {
+                if let Some(binding) = h.host.latest_layout().scroll_bindings.get(&key).copied()
+                    && binding.max_scroll_y > 0.5
+                {
+                    let _ = h.host.sync_scroll_offset(key, binding.max_scroll_y);
+                    let _ = h.frame();
+                }
+            }
+
+            let layout_end = h.host.latest_layout();
+            let drawer_binding = layout_end.scroll_bindings.get(&drawer_key).copied();
+            let active_clip = layout_end.scroll_bindings.get(&palettes_key)
+                .filter(|b| b.max_scroll_y > 0.5)
+                .or(drawer_binding.as_ref())
+                .map_or(sheet_rect, |b| b.viewport_rect.intersect(sheet_rect));
+            let last_swatch_rect = layout_end.hits.iter().find_map(|(r, hit)| {
+                let is_last = layout_end.parts.with_panel(*hit, |panel, part| {
+                    panel == Panel::Palettes
+                        && matches!(part, PanelPart::PaletteSwatch { id, .. } if *id == last_swatch_id)
+                }) == Some(true);
+                if !is_last { return None; }
+                let shown = r.intersect(active_clip);
+                (shown.width > 4.0 && shown.height > 4.0).then_some(shown)
+            }).unwrap_or_else(|| panic!(
+                "vp={vp:?} {stop} (count={initial_count}): last swatch id={last_swatch_id} must be visible inside {active_clip:?}"
+            ));
+
+            let acts = h.tap(PhoneHarness::center(last_swatch_rect));
+            assert!(
+                acts.iter().any(|a| matches!(
+                    a,
+                    UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Use { id } } }
+                        if *id == last_swatch_id
+                )),
+                "vp={vp:?} {stop} (count={initial_count}): tapping last swatch at {:?} selects id={last_swatch_id} (got {acts:?})",
+                last_swatch_rect,
+            );
+
+            if let Some(binding) = drawer_binding
+                && binding.max_scroll_y > 0.5
+            {
+                let _ = h.host.sync_scroll_offset(drawer_key, 0.0);
+                let _ = h.frame();
+                let before_count = h.snap.brush.color_library.active_palette().swatches.len();
+                let outside_pts = [
+                    [active_clip.x + 61.0, active_clip.max_y() + 12.0],
+                    [active_clip.x + 24.0, (active_clip.y - 12.0).max(0.0)],
+                    [69.0, 514.0],
+                ];
+                for pt in outside_pts {
+                    if pt[0] >= vp[0] || pt[1] >= vp[1] { continue; }
+                    let outside_acts = h.tap(pt);
+                    assert!(
+                        outside_acts.iter().all(|a| !matches!(
+                            a,
+                            UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Store { .. } } }
+                        )),
+                        "vp={vp:?} {stop}: tap at {pt:?} outside visible Add must not store swatch: {outside_acts:?}"
+                    );
+                    if !active_clip.contains(pt) {
+                        assert!(
+                            outside_acts.iter().all(|a| !matches!(
+                                a,
+                                UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Use { .. } } }
+                            )),
+                            "vp={vp:?} {stop}: tap at {pt:?} outside clip {active_clip:?} must not pick swatch: {outside_acts:?}"
+                        );
+                    }
+                }
+                assert_eq!(h.snap.brush.color_library.active_palette().swatches.len(), before_count);
+            }
+        }
+    }
+}
+
+#[test]
+fn steer10_portrait_sliders_default_right_and_follow_swap() {
+    use layer_ui::Edge;
+
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 2.0, WorkspacePreset::Painter);
+    h.set_insets(ctk::WindowInsets {
+        system_gestures: ctk::EdgeInsets { left: 24.0, right: 24.0, ..Default::default() },
+        system_bars_visible: false,
+        ..Default::default()
+    });
+    let _ = h.frame();
+
+    for (swapped, expected_edge) in [(false, Edge::Right), (true, Edge::Left)] {
+        if h.layout().swapped != swapped {
+            h.apply([UiAction::Phone { action: PhoneAction::SwapSides }]);
+            let _ = h.frame();
+        }
+        let layout = h.layout();
+        assert!(!layout.landscape && layout.swapped == swapped);
+        assert_eq!(layout.slider_edge, expected_edge);
+        assert!(layout.grid.x < layout.viewport[0] * 0.25, "portrait grid stays top-left (swapped={swapped})");
+
+        let thumb = h.part_rect(PhonePart::Slider(0)).expect("size slider thumb");
+        let mid_y = PhoneHarness::center(thumb)[1];
+        let edge_x = if expected_edge == Edge::Right { layout.viewport[0] - 10.0 } else { 10.0 };
+        let other_x = layout.viewport[0] - edge_x;
+        let excl = h.host.system_gesture_exclusions();
+        assert!(
+            excl.iter().any(|r| r.contains([edge_x, mid_y])),
+            "swapped={swapped}: exclusions cover slider edge at ({edge_x}, {mid_y}): {excl:?}"
+        );
+        assert!(
+            !excl.iter().any(|r| r.contains([other_x, mid_y])),
+            "swapped={swapped}: opposite edge stays open for Back at ({other_x}, {mid_y}): {excl:?}"
+        );
+
+        let start = PhoneHarness::center(thumb);
+        let _ = h.touch(95, PointerPhase::Down, start, 4);
+        let built = h.frame();
+        let preview_card = glass_panels(&built).into_iter()
+            .map(|(r, _)| r)
+            .find(|r| r.width >= 60.0 && r.height >= 60.0 && r.y > layout.grid.y + layout.grid.height)
+            .expect("brush preview card while pressing slider");
+        let strip_cx = PhoneHarness::center(thumb)[0];
+        let card_cx = PhoneHarness::center(preview_card)[0];
+        if expected_edge == Edge::Right {
+            assert!(card_cx < strip_cx, "swapped={swapped}: preview card {preview_card:?} opens left of right rail {thumb:?}");
+        } else {
+            assert!(card_cx > strip_cx, "swapped={swapped}: preview card {preview_card:?} opens right of left rail {thumb:?}");
+        }
+        let _ = h.touch(95, PointerPhase::Up, start, 16);
+        let _ = h.frame();
+    }
+
+    let mut land = PhoneHarness::new(Platform::Android, [844.0, 390.0], 2.0, WorkspacePreset::Painter);
+    assert!(land.layout().landscape && land.layout().slider_edge == Edge::Right);
+    land.apply([UiAction::Phone { action: PhoneAction::SwapSides }]);
+    assert!(land.layout().landscape && land.layout().slider_edge == Edge::Left);
+}
+
+#[test]
+fn review10c_cancelled_swipe_then_fill_shows_fill_immediately_and_pairs_width() {
+    let vp = [412.0, 891.0];
+    let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(false);
+    let (id_sketch, id_paint) = ("builtin:workspace:painter", "builtin:workspace:illustrator");
+    let switcher = SwitcherFixture::new(Platform::Android, &[
+        (id_sketch, "Sketch", WorkspacePreset::Painter),
+        (id_paint, "Paint", WorkspacePreset::Illustrator),
+    ]);
+    switcher.activate(&mut h, id_paint);
+    h.settle();
+    let _ = h.frame();
+
+    let brush_bar = h.snap.bar_presentation(CanvasBarSlot::Settings)
+        .and_then(|p| p.layout)
+        .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
+        .expect("Brush settings bar rect");
+    let start = PhoneHarness::center(layer_ui_kit::bounds_to_rect(h.layout().grid));
+    let _ = h.touch(101, PointerPhase::Down, start, 2);
+    let _ = h.touch(101, PointerPhase::Move, [start[0] + 18.0, start[1]], 16);
+    let _ = h.frame();
+    let _ = h.touch(101, PointerPhase::Move, start, 16);
+    let _ = h.frame();
+    let _ = h.touch(101, PointerPhase::Up, start, 16);
+    let _ = h.frame();
+
+    let fill_id = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: layer_ui::ToolSlotId::Fill })))
+        .map(|t| t.id)
+        .expect("Paint Fill tile");
+    let fill_rect = h.part_rect(PhonePart::Tile(fill_id)).expect("Fill tile hit rect");
+    let tap_acts = h.tap(PhoneHarness::center(fill_rect));
+    assert!(!tap_acts.is_empty(), "tapping Fill tile emits action");
+    h.apply(tap_acts);
+    let built_66 = h.frame();
+
+    let fill_bar = h.snap.bar_presentation(CanvasBarSlot::Settings)
+        .and_then(|p| p.layout)
+        .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
+        .expect("Fill settings bar rect");
+    assert!(
+        (fill_bar.width - brush_bar.width).abs() > 5.0,
+        "Fill bar {fill_bar:?} should differ in width from Brush bar {brush_bar:?}"
+    );
+    let runs_66 = text_runs(&built_66);
+    assert!(
+        runs_66.iter().any(|t| t.contains("Tolerance")),
+        "66ms after Fill tap must show Fill controls immediately, got {runs_66:?}"
+    );
+    assert!(
+        !runs_66.iter().any(|t| t.contains("Texture strength")),
+        "66ms after Fill tap must not keep stale Brush text, got {runs_66:?}"
+    );
+    let live_bar_hits = h.host.latest_layout().hits.iter().filter(|(_, hit)| {
+        h.host.latest_layout().parts.with_panel(**hit, |panel, _| panel == Panel::ToolSettings) == Some(true)
+    }).count();
+    assert!(live_bar_hits > 0, "Fill settings bar must expose live hit targets immediately");
+
+    let mut comp = ctk::CompositorMotionState::default();
+    let _ = comp.sync_from(&built_66.motion);
+    for _ in 0..25 {
+        h.now += 16 * MS;
+        let _ = h.host.build_scene(vp, 1.0, Some(false), h.now);
+    }
+    let wake = h.host.next_timer_ns().expect("name bar hold timer");
+    h.now = wake + MS;
+    let _ = h.host.tick_timers(h.now);
+    let fade_out = h.frame();
+    let name_out = fade_out.motion.declared_opacities().iter()
+        .find(|o| o.key == ctk::hash_key("phone-name-bar-fade"))
+        .copied()
+        .expect("name bar fade-out on return to Fill");
+    let name_glass = glass_panels(&fade_out).into_iter()
+        .find(|(_, eff)| *eff == name_out.effect)
+        .map(|(r, _)| r)
+        .expect("name bar glass on return to Fill");
+    assert!(
+        (name_glass.width - fill_bar.width).abs() <= 0.5 && (name_glass.height - fill_bar.height).abs() <= 0.5,
+        "name bar {name_glass:?} must match Fill settings bar {fill_bar:?} on return"
+    );
+}
+
+#[test]
+fn review10d_cancelled_swipe_then_crop_drops_stale_brush_bar_immediately() {
+    let (id_sketch, id_paint, id_photo) = (
+        "builtin:workspace:painter",
+        "builtin:workspace:illustrator",
+        "builtin:workspace:photographer",
+    );
+    let switcher = SwitcherFixture::new(Platform::Android, &[
+        (id_sketch, "Sketch", WorkspacePreset::Painter),
+        (id_paint, "Paint", WorkspacePreset::Illustrator),
+        (id_photo, "Photo", WorkspacePreset::Photographer),
+    ]);
+
+    for vp in [[412.0, 891.0], [844.0, 390.0]] {
+        for dark in [false, true] {
+            let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Photographer);
+            h.dark = dark;
+            h.host.set_reduced_motion(false);
+            switcher.activate(&mut h, id_photo);
+            h.settle();
+            let init = h.frame();
+            assert!(
+                text_runs(&init).iter().any(|t| t.contains("Texture strength")),
+                "vp={vp:?} dark={dark}: initial Photo Brush bar draws Texture strength: {:?}",
+                text_runs(&init),
+            );
+
+            let layout = h.layout();
+            let axis = usize::from(layout.landscape);
+            let start = PhoneHarness::center(layer_ui_kit::bounds_to_rect(layout.grid));
+            let mut moved = start;
+            moved[axis] += 18.0;
+
+            let _ = h.touch(111, PointerPhase::Down, start, 2);
+            let _ = h.touch(111, PointerPhase::Move, moved, 16);
+            let _ = h.host.build_scene(vp, 1.0, Some(dark), h.now);
+            let _ = h.touch(111, PointerPhase::Move, start, 16);
+            let _ = h.host.build_scene(vp, 1.0, Some(dark), h.now);
+            let _ = h.touch(111, PointerPhase::Up, start, 16);
+            let _ = h.host.build_scene(vp, 1.0, Some(dark), h.now);
+
+            let crop_id = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+                .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Crop })))
+                .map(|t| t.id)
+                .expect("Photo Crop tile");
+            let crop_rect = h.part_rect(PhonePart::Tile(crop_id)).expect("Crop tile hit rect");
+            let crop_pt = PhoneHarness::center(crop_rect);
+            let mut tap_acts: Vec<UiAction> = h.touch(112, PointerPhase::Down, crop_pt, 2).into_ui_actions().collect();
+            tap_acts.extend(h.touch(112, PointerPhase::Up, crop_pt, 14).into_ui_actions());
+            assert!(!tap_acts.is_empty(), "vp={vp:?} dark={dark}: tapping Crop tile emits action");
+            for a in tap_acts {
+                h.session.dispatch(a).unwrap();
+            }
+            h.publish();
+
+            let built_66 = h.host.build_scene(vp, 1.0, Some(dark), h.now);
+            let runs_66 = text_runs(&built_66);
+            assert!(
+                !runs_66.iter().any(|t| t.contains("Texture strength") || t == "100 %"),
+                "vp={vp:?} dark={dark} 66ms: stale brush labels must not draw after Crop activates, got {runs_66:?}"
+            );
+            for a in built_66.actions {
+                h.session.dispatch(a).unwrap();
+            }
+            h.publish();
+
+            h.settle();
+            let built_68 = h.host.build_scene(vp, 1.0, Some(dark), h.now);
+            let runs_68 = text_runs(&built_68);
+            assert!(
+                runs_68.iter().any(|t| t == "Free"),
+                "vp={vp:?} dark={dark} 68ms: Crop Free bar must be visible, got {runs_68:?}"
+            );
+            assert!(
+                !runs_68.iter().any(|t| t.contains("Texture strength") || t == "100 %"),
+                "vp={vp:?} dark={dark} 68ms: stale brush labels must not draw beside Crop Free, got {runs_68:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn review10c_palette_touch_vertical_reorder_and_invalid_drops_and_edge_scroll() {
+    use crate::panel_ctx::scroll_keys;
+    use crate::panels::PanelPart;
+
+    fn add_extra_colors(session: &mut UiSession<DummyRenderer>, count: usize) {
+        let palette_id = session.state().color_library.active;
+        for i in 0..count {
+            let color = layer_core::color::RgbColor::new(
+                layer_core::color::RgbSpace::Srgb,
+                [((i * 19) % 255) as f32 / 255.0, ((i * 53) % 255) as f32 / 255.0, ((i * 97) % 255) as f32 / 255.0, 1.0],
+            ).unwrap();
+            session.dispatch(UiAction::Color {
+                action: layer_ui::ColorAction::Library {
+                    action: layer_ui::ColorLibraryAction::Store {
+                        palette: palette_id,
+                        name: format!("Extra {i}"),
+                        color,
+                    },
+                },
+            }).unwrap();
+        }
+    }
+
+    let swatch_rects_by_id = |host: &WorkspaceHost| -> Vec<(u64, ctk_scene::Rect)> {
+        let layout = host.latest_layout();
+        let mut out: Vec<(u64, ctk_scene::Rect)> = layout.hits.iter().filter_map(|(r, hit)| {
+            layout.parts.with_panel(*hit, |panel, part| match (panel, part) {
+                (Panel::Palettes, PanelPart::PaletteSwatch { id, .. }) => Some((*id, *r)),
+                _ => None,
+            }).flatten()
+        }).collect();
+        out.sort_by(|a, b| a.1.y.total_cmp(&b.1.y).then_with(|| a.1.x.total_cmp(&b.1.x)));
+        out
+    };
+
+    {
+        let vp = [640.0, 360.0];
+        let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+        add_extra_colors(&mut h.session, 45);
+        h.publish();
+        h.settle();
+        let color_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+            .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Color | ToolbarControl::Panel { panel: Panel::Color })))
+            .map(|t| t.id).expect("Color tile");
+        h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: color_tile } }]);
+        let _ = h.frame();
+
+        let swatches = swatch_rects_by_id(&h.host);
+        let top_y = swatches[0].1.y;
+        let cols = swatches.iter().take_while(|(_, r)| (r.y - top_y).abs() < 2.0).count();
+        assert!(cols >= 6 && swatches.len() > cols, "640x360 stacked palette rows: cols={cols} total={}", swatches.len());
+        let (target_id, target_rect) = swatches[0];
+        let (drag_id, drag_rect) = swatches[cols];
+        let p0 = PhoneHarness::center(drag_rect);
+        let p1 = PhoneHarness::center(target_rect);
+        let drawer_key = scroll_keys::OverlayScroll::PhoneDrawer.key();
+
+        let mut acts: Vec<UiAction> = h.touch(201, PointerPhase::Down, p0, 2).into_ui_actions().collect();
+        for step in 1..=3 {
+            let t = step as f32 / 3.0;
+            let p = [p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t];
+            acts.extend(h.touch(201, PointerPhase::Move, p, 16).into_ui_actions());
+            let _ = h.frame();
+        }
+        acts.extend(h.touch(201, PointerPhase::Up, p1, 16).into_ui_actions());
+        assert_eq!(h.host.scroll_offset(drawer_key), 0.0, "640x360 vertical touch swatch drag must not scroll drawer");
+        assert!(
+            acts.iter().any(|a| matches!(
+                a,
+                UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Reorder { id, before, .. } } }
+                    if *id == drag_id && *before == Some(target_id)
+            )),
+            "640x360 vertical touch drag must reorder swatch {drag_id} before {target_id}, got {acts:?}"
+        );
+        h.apply(acts);
+        let _ = h.frame();
+        assert_eq!(h.snap.brush.color_library.active_palette().swatches[0].id, drag_id);
+
+        let before_order: Vec<u64> = h.snap.brush.color_library.active_palette().swatches.iter().map(|s| s.id).collect();
+        let first_rect = swatch_rects_by_id(&h.host)[0].1;
+        let wheel_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, part| {
+                (panel == Panel::Color && matches!(part, PanelPart::ColorWheelStage { .. })).then_some(*r)
+            }).flatten()
+        }).expect("Color wheel hit rect");
+        let wheel_center = PhoneHarness::center(wheel_rect);
+
+        let mouse_drag = |h: &mut PhoneHarness, from: [f32; 2], to: [f32; 2]| -> Vec<UiAction> {
+            let mut out = Vec::new();
+            let ev = |phase, pos, now| PointerEvent::from_source(
+                PointerSource::Mouse { button: ctk::MouseButton::Primary },
+                phase,
+                pos,
+                vp,
+                now,
+            ).with_device_ns(now);
+            h.now += 4 * MS;
+            out.extend(h.host.dispatch_pointer(ev(PointerPhase::Down, from, h.now)).into_ui_actions());
+            for step in 1..=3 {
+                h.now += 16 * MS;
+                let t = step as f32 / 3.0;
+                let p = [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t];
+                out.extend(h.host.dispatch_pointer(ev(PointerPhase::Move, p, h.now)).into_ui_actions());
+                let _ = h.frame();
+            }
+            h.now += 16 * MS;
+            out.extend(h.host.dispatch_pointer(ev(PointerPhase::Up, to, h.now)).into_ui_actions());
+            out
+        };
+
+        let wheel_acts = mouse_drag(&mut h, PhoneHarness::center(first_rect), wheel_center);
+        assert!(
+            wheel_acts.iter().all(|a| !matches!(a, UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Reorder { .. } } })),
+            "dropping swatch on Color wheel must be a no-op, got {wheel_acts:?}"
+        );
+        assert_eq!(h.snap.brush.color_library.active_palette().swatches.iter().map(|s| s.id).collect::<Vec<_>>(), before_order);
+
+        let touch_start = PhoneHarness::center(first_rect);
+        let mut touch_wheel = Vec::new();
+        touch_wheel.extend(h.touch(202, PointerPhase::Down, touch_start, 2).into_ui_actions());
+        touch_wheel.extend(h.touch(202, PointerPhase::Move, [touch_start[0] + 18.0, touch_start[1]], 16).into_ui_actions());
+        let _ = h.frame();
+        touch_wheel.extend(h.touch(202, PointerPhase::Move, wheel_center, 16).into_ui_actions());
+        let _ = h.frame();
+        touch_wheel.extend(h.touch(202, PointerPhase::Up, wheel_center, 16).into_ui_actions());
+        assert!(
+            touch_wheel.iter().all(|a| !matches!(a, UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Reorder { .. } } })),
+            "touch-dropping swatch on Color wheel must be a no-op, got {touch_wheel:?}"
+        );
+
+        let max_scroll = h.host.latest_layout().scroll_bindings.get(&drawer_key).expect("drawer scroll binding").max_scroll_y;
+        let _ = h.host.sync_scroll_offset(drawer_key, max_scroll);
+        let _ = h.frame();
+        let bottom_swatches = swatch_rects_by_id(&h.host);
+        let src_rect = bottom_swatches.last().expect("visible bottom swatch").1;
+        let footer_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, part| {
+                (panel == Panel::Palettes && matches!(part, PanelPart::PaletteName { .. })).then_some(*r)
+            }).flatten()
+        }).expect("Palette footer name hit rect");
+        let footer_acts = mouse_drag(&mut h, PhoneHarness::center(src_rect), PhoneHarness::center(footer_rect));
+        assert!(
+            footer_acts.iter().all(|a| !matches!(a, UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Reorder { .. } } })),
+            "dropping swatch on Palette footer must be a no-op, got {footer_acts:?}"
+        );
+    }
+
+    for (label, platform, vp) in [
+        ("gtk-1600x1000", Platform::Gtk, [1600.0, 1000.0]),
+        ("android-1280x800", Platform::Android, [1280.0, 800.0]),
+        ("ipad-768x1024", Platform::Ios, [768.0, 1024.0]),
+    ] {
+        let mut session = test_session_with_preset(platform, [vp[0] as u32, vp[1] as u32], WorkspacePreset::Illustrator);
+        add_extra_colors(&mut session, 45);
+        if let Some(group) = session.state().workspace.layout.panel_group(Panel::Palettes) {
+            session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Palettes }).unwrap();
+        }
+        let mut snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.set_reduced_motion(true);
+        host.update_snapshot(snap.clone(), 0);
+        let mut now = 0u64;
+        let mut seq = 2u64;
+        let mut built = host.build_scene(vp, 1.0, Some(false), now);
+        for _ in 0..6 {
+            if built.actions.is_empty() { break; }
+            for a in built.actions { session.dispatch(a).unwrap(); }
+            seq += 1;
+            now += MS;
+            snap = snap_from(&mut session, Some(&snap), seq);
+            host.update_snapshot(snap.clone(), now);
+            built = host.build_scene(vp, 1.0, Some(false), now);
+        }
+        let swatches = swatch_rects_by_id(&host);
+        let top_y = swatches[0].1.y;
+        let cols = swatches.iter().take_while(|(_, r)| (r.y - top_y).abs() < 2.0).count();
+        assert!(cols >= 4 && swatches.len() > cols, "{label}: docked Palettes swatches cols={cols} total={}", swatches.len());
+        let (target_id, target_rect) = swatches[0];
+        let (drag_id, drag_rect) = swatches[cols];
+        let p0 = PhoneHarness::center(drag_rect);
+        let p1 = PhoneHarness::center(target_rect);
+        let touch = |phase, pos, now| PointerEvent::from_source(
+            PointerSource::Touch { id: 301 },
+            phase,
+            pos,
+            vp,
+            now,
+        ).with_device_ns(now);
+        now += 4 * MS;
+        let mut acts: Vec<UiAction> = host.dispatch_pointer(touch(PointerPhase::Down, p0, now)).into_ui_actions().collect();
+        for step in 1..=3 {
+            now += 16 * MS;
+            let t = step as f32 / 3.0;
+            let p = [p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t];
+            acts.extend(host.dispatch_pointer(touch(PointerPhase::Move, p, now)).into_ui_actions());
+            let _ = host.build_scene(vp, 1.0, Some(false), now);
+        }
+        now += 16 * MS;
+        acts.extend(host.dispatch_pointer(touch(PointerPhase::Up, p1, now)).into_ui_actions());
+        assert_eq!(host.scroll_offset(scroll_keys::PALETTES), 0.0, "{label}: vertical touch swatch drag must not scroll docked Palettes");
+        assert!(
+            acts.iter().any(|a| matches!(
+                a,
+                UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Reorder { id, before, .. } } }
+                    if *id == drag_id && *before == Some(target_id)
+            )),
+            "{label}: docked Palettes vertical touch drag must reorder {drag_id} before {target_id}, got {acts:?}"
+        );
+    }
+
+    {
+        let vp = [320.0, 568.0];
+        let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+        add_extra_colors(&mut h.session, 45);
+        h.publish();
+        h.settle();
+        let color_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+            .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Color | ToolbarControl::Panel { panel: Panel::Color })))
+            .map(|t| t.id).expect("Color tile");
+        h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: color_tile } }]);
+        let _ = h.frame();
+
+        let drawer_key = scroll_keys::OverlayScroll::PhoneDrawer.key();
+        let _ = h.host.sync_scroll_offset(drawer_key, 245.0);
+        let _ = h.frame();
+        let start_offset = h.host.scroll_offset(drawer_key);
+        assert!((start_offset - 245.0).abs() <= 1.0, "starting outer offset={start_offset}");
+
+        let drawer_vp = h.host.latest_layout().scroll_bindings.get(&drawer_key).expect("drawer scroll binding").viewport_rect;
+        let swatches_start = swatch_rects_by_id(&h.host);
+        let (drag_id, drag_rect) = swatches_start.iter()
+            .copied()
+            .find(|(_, r)| r.y >= drawer_vp.y + 8.0 && r.max_y() <= drawer_vp.max_y() - 40.0)
+            .expect("visible swatch to drag at offset 245");
+        let p0 = PhoneHarness::center(drag_rect);
+        let edge_y = drawer_vp.max_y() - 2.0;
+        let ev = |phase, pos, now| PointerEvent::from_source(
+            PointerSource::Mouse { button: ctk::MouseButton::Primary },
+            phase,
+            pos,
+            vp,
+            now,
+        ).with_device_ns(now);
+        h.now += 4 * MS;
+        let _ = h.host.dispatch_pointer(ev(PointerPhase::Down, p0, h.now));
+        h.now += 16 * MS;
+        let _ = h.host.dispatch_pointer(ev(PointerPhase::Move, [p0[0], edge_y], h.now));
+        let _ = h.frame();
+        for frame in 0..18 {
+            h.now += 16 * MS;
+            let dx = if frame % 2 == 0 { 1.0 } else { 0.0 };
+            let _ = h.host.dispatch_pointer(ev(PointerPhase::Move, [p0[0] + dx, edge_y], h.now));
+            let _ = h.frame();
+        }
+        let scrolled_offset = h.host.scroll_offset(drawer_key);
+        assert!(
+            scrolled_offset > start_offset + 20.0,
+            "edge scroll must advance outer drawer scroll (start={start_offset}, after={scrolled_offset})"
+        );
+        assert_eq!(h.host.scroll_offset(scroll_keys::PALETTES), 0.0, "inner dormant palette scroll must stay at 0");
+
+        let layout_scrolled = h.host.latest_layout();
+        let binding = layout_scrolled.scroll_bindings.get(&drawer_key).expect("drawer scroll binding after edge scroll");
+        let scroll_shift = binding.built_offset_y - scrolled_offset;
+        let (geom_scrolled, release_rect) = layout_scrolled.hits.iter().filter_map(|(r, hit)| {
+            let geom = layout_scrolled.parts.with_panel(*hit, |panel, part| match (panel, part) {
+                (Panel::Palettes, PanelPart::PaletteSwatch { id, geometry, .. }) if *id != drag_id => Some(*geometry),
+                _ => None,
+            }).flatten()?;
+            let shown = r.translate(0.0, scroll_shift).intersect(drawer_vp);
+            (shown.height >= 20.0 && shown.y >= drawer_vp.y + 40.0 && shown.max_y() <= drawer_vp.max_y() - 40.0)
+                .then_some((geom, shown))
+        }).next().expect("visible target swatch after edge scroll");
+        let drop_pos = PhoneHarness::center(release_rect);
+        let mut live_geom = geom_scrolled;
+        live_geom.built_offset = scrolled_offset;
+        let expected_slot = live_geom.slot_at(drop_pos).expect("visual slot under release point");
+        h.now += 16 * MS;
+        let _ = h.host.dispatch_pointer(ev(PointerPhase::Move, drop_pos, h.now));
+        let _ = h.frame();
+        h.now += 16 * MS;
+        let drop_acts: Vec<UiAction> = h.host.dispatch_pointer(ev(PointerPhase::Up, drop_pos, h.now)).into_ui_actions().collect();
+        h.apply(drop_acts);
+        let landed_slot = h.snap.brush.color_library.active_palette().swatches.iter()
+            .position(|s| s.id == drag_id)
+            .expect("reordered swatch index");
+        assert_eq!(
+            landed_slot, expected_slot,
+            "edge-scrolled drop at {drop_pos:?} must land strictly on slot {expected_slot} under release point"
+        );
+    }
+}
+
+#[test]
+fn review2220_note10_color_drawer_expanded_history_scrolls_from_gap_and_taps_saved_color() {
+    use crate::panel_ctx::scroll_keys;
+    use crate::panels::PanelPart;
+
+    let expand_key = ctk::hash_key((10u8, 0u64));
+    for vp in [[411.0, 868.0], [868.0, 411.0]] {
+        for dark in [false, true] {
+            let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+            h.dark = dark;
+            h.settle();
+
+            let color_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+                .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Color | ToolbarControl::Panel { panel: Panel::Color })))
+                .map(|t| t.id).expect("Color tile");
+            h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: color_tile } }]);
+            let _ = h.frame();
+
+            let chevron = {
+                let layout = h.host.latest_layout();
+                layout.hits.iter().find_map(|(r, hit)| {
+                    (layout.parts.with_panel(*hit, |panel, part| {
+                        panel == Panel::Palettes && matches!(part, PanelPart::LocalButton { key } if *key == expand_key)
+                    }) == Some(true)).then_some(*r)
+                }).expect("history expand chevron")
+            };
+            let _ = h.tap(PhoneHarness::center(chevron));
+            let _ = h.frame();
+
+            let collapse_label = h.snap.settings.localization.text(layer_ui::MessageId::NATIVE_PALETTES_COLLAPSE_HISTORY);
+            let expanded_node = h.host.build_accessibility_tree().nodes.into_iter().any(|(_, node)| {
+                node.label() == Some(collapse_label.as_ref()) && node.toggled() == Some(accesskit::Toggled::True)
+            });
+            assert!(expanded_node, "vp={vp:?} dark={dark}: tapping chevron must expand history");
+
+            let drawer_key = scroll_keys::OverlayScroll::PhoneDrawer.key();
+            let palettes_key = scroll_keys::PALETTES;
+
+            for stop in ["open", "expanded"] {
+                if stop == "expanded" {
+                    let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
+                        .expect("Color sheet grip");
+                    let _ = h.tap(PhoneHarness::center(grip));
+                    h.now += 800 * MS;
+                    let _ = h.frame();
+                }
+                let _ = h.host.sync_scroll_offset(drawer_key, 0.0);
+                let _ = h.host.sync_scroll_offset(palettes_key, 0.0);
+                let _ = h.frame();
+
+                let sheet_rect = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+                    .expect("phone Color drawer sheet rect");
+                let layout = h.host.latest_layout();
+                let mut color_box = ctk_scene::Rect::ZERO;
+                let mut pal_box = ctk_scene::Rect::ZERO;
+                let mut swatch_vp = None;
+                let mut swatch_row_h = 0.0_f32;
+                let mut swatch_hits = Vec::new();
+                for (r, hit) in layout.hits.iter() {
+                    if let Some((panel, part)) = layout.parts.panel(*hit) {
+                        match panel {
+                            Panel::Color => color_box = if color_box.is_empty() { *r } else { color_box.union(*r) },
+                            Panel::Palettes => {
+                                pal_box = if pal_box.is_empty() { *r } else { pal_box.union(*r) };
+                                if let PanelPart::PaletteSwatch { id, geometry, .. } = part {
+                                    swatch_vp = Some(geometry.grid_rect);
+                                    swatch_row_h = geometry.grid.height_for_rows(1) as f32;
+                                    swatch_hits.push((id, *r));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                assert!(!color_box.is_empty() && !pal_box.is_empty(), "vp={vp:?} dark={dark} {stop}: both sections must render");
+                assert!(color_box.intersect(pal_box).is_empty(), "vp={vp:?} dark={dark} {stop}: Color and Palettes must not overlap");
+                let swatch_vp = swatch_vp.unwrap_or_else(|| panic!(
+                    "vp={vp:?} dark={dark} {stop}: saved-palette swatches missing with history expanded (color={color_box:?}, pal={pal_box:?})"
+                ));
+                assert!(
+                    swatch_vp.height >= swatch_row_h - 0.5 && !swatch_hits.is_empty(),
+                    "vp={vp:?} dark={dark} {stop}: saved-palette viewport must fit at least one row (vp={swatch_vp:?}, row={swatch_row_h})"
+                );
+                assert!(
+                    swatch_vp.intersect(color_box).is_empty(),
+                    "vp={vp:?} dark={dark} {stop}: saved-palette viewport must not overlap Color"
+                );
+
+                let drawer_binding = layout.scroll_bindings.get(&drawer_key).copied();
+                let pal_binding = layout.scroll_bindings.get(&palettes_key).copied();
+                let drawer_scrollable = drawer_binding.is_some_and(|b| b.max_scroll_y > 0.5);
+                let pal_scrollable = pal_binding.is_some_and(|b| b.max_scroll_y > 0.5);
+                assert!(
+                    !(drawer_scrollable && pal_scrollable),
+                    "vp={vp:?} dark={dark} {stop}: at most one vertical scroll owner active (drawer={drawer_scrollable}, pal={pal_scrollable})"
+                );
+                if stop == "open" {
+                    assert!(
+                        drawer_scrollable || pal_scrollable,
+                        "vp={vp:?} dark={dark} {stop}: overflowing expanded-history drawer must scroll"
+                    );
+                }
+
+                let active_scroll = if drawer_scrollable {
+                    Some((drawer_key, drawer_binding.unwrap()))
+                } else if pal_scrollable {
+                    Some((palettes_key, pal_binding.unwrap()))
+                } else {
+                    None
+                };
+                if let Some((scroll_key, binding)) = active_scroll {
+                    let vp_rect = binding.viewport_rect.intersect(sheet_rect);
+                    let (gap_x, y_start) = if scroll_key == palettes_key {
+                        let mut row0: Vec<_> = swatch_hits.iter()
+                            .map(|(_, r)| *r)
+                            .filter(|r| (r.y - swatch_vp.y).abs() < 2.0)
+                            .collect();
+                        row0.sort_by(|a, b| a.x.total_cmp(&b.x));
+                        assert!(row0.len() >= 2, "vp={vp:?} dark={dark} {stop}: need at least 2 swatch columns for gap");
+                        (
+                            0.5 * (row0[0].max_x() + row0[1].x),
+                            (vp_rect.max_y() - 16.0).max(vp_rect.y + 40.0).min(vp_rect.max_y() - 4.0),
+                        )
+                    } else if color_box.max_y() + 2.0 < pal_box.y {
+                        (
+                            vp_rect.x + vp_rect.width * 0.5,
+                            0.5 * (color_box.max_y() + pal_box.y),
+                        )
+                    } else {
+                        (
+                            (vp_rect.x + 3.0).min(vp_rect.max_x() - 3.0),
+                            (vp_rect.max_y() - 16.0).max(vp_rect.y + 40.0).min(vp_rect.max_y() - 4.0),
+                        )
+                    };
+                    let y_end = (vp_rect.y + 8.0).min(y_start - 40.0);
+                    assert!(
+                        swatch_hits.iter().all(|(_, r)| !r.contains([gap_x, y_start])),
+                        "vp={vp:?} dark={dark} {stop}: gap start ({gap_x}, {y_start}) must not land on a swatch"
+                    );
+                    let before = h.host.scroll_offset(scroll_key);
+                    for pass in 0..3u64 {
+                        let id = 400 + pass;
+                        let _ = h.touch(id, PointerPhase::Down, [gap_x, y_start], 2);
+                        for step in 1..=8 {
+                            let y = y_start + (y_end - y_start) * (step as f32 / 8.0);
+                            let _ = h.touch(id, PointerPhase::Move, [gap_x, y], 16);
+                            let _ = h.host.build_scene(vp, 1.0, Some(dark), h.now);
+                        }
+                        let _ = h.touch(id, PointerPhase::Up, [gap_x, y_end], 16);
+                        let _ = h.frame();
+                    }
+                    let after = h.host.scroll_offset(scroll_key);
+                    let min_delta = binding.max_scroll_y.min(10.0);
+                    assert!(
+                        after > before + min_delta * 0.5,
+                        "vp={vp:?} dark={dark} {stop}: gap drag at ({gap_x}, {y_start}->{y_end}) must scroll {scroll_key:?} (before={before}, after={after}, max={})",
+                        binding.max_scroll_y
+                    );
+                }
+
+                let layout_after = h.host.latest_layout();
+                let active_clip = active_scroll
+                    .map_or(sheet_rect, |(_, b)| b.viewport_rect.intersect(sheet_rect));
+                let color_before = h.snap.brush.colors.definition();
+                let active_selected = h.snap.brush.color_library.selected;
+                let (target_id, target_color, target_rect) = layout_after.hits.iter().filter_map(|(r, hit)| {
+                    let id = layout_after.parts.with_panel(*hit, |panel, part| match (panel, part) {
+                        (Panel::Palettes, PanelPart::PaletteSwatch { id, .. }) => Some(*id),
+                        _ => None,
+                    }).flatten()?;
+                    let swatch = h.snap.brush.color_library.active_palette().swatches.iter().find(|s| s.id == id)?;
+                    let shown = r.intersect(active_clip);
+                    (shown.width > 8.0 && shown.height > 8.0).then_some((id, swatch.color, shown))
+                }).find(|(id, color, _)| Some(*id) != active_selected && *color != color_before)
+                .unwrap_or_else(|| panic!(
+                    "vp={vp:?} dark={dark} {stop}: must have a tappable visible saved swatch with a distinct color inside {active_clip:?}"
+                ));
+
+                let acts = h.tap(PhoneHarness::center(target_rect));
+                assert!(
+                    acts.iter().any(|a| matches!(
+                        a,
+                        UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Use { id } } }
+                            if *id == target_id
+                    )),
+                    "vp={vp:?} dark={dark} {stop}: tapping visible saved swatch {target_id} at {target_rect:?} must select it (got {acts:?})"
+                );
+                h.apply(acts);
+                assert_eq!(
+                    h.snap.brush.color_library.selected,
+                    Some(target_id),
+                    "vp={vp:?} dark={dark} {stop}: active swatch must update to {target_id}"
+                );
+                assert_eq!(
+                    h.snap.brush.colors.definition(),
+                    target_color,
+                    "vp={vp:?} dark={dark} {stop}: tapping saved swatch must change active color"
+                );
+                assert_ne!(
+                    h.snap.brush.colors.definition(),
+                    color_before,
+                    "vp={vp:?} dark={dark} {stop}: active color must actually change"
+                );
+            }
+        }
     }
 }

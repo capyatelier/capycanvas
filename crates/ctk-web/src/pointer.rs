@@ -172,6 +172,7 @@ pub(crate) struct WebPointerNormalizer {
     active_flags: SampleFlags,
     hovering_pen: Option<i32>,
     touches: Vec<i32>,
+    touch_last_ns: Vec<(i32, u64)>,
 }
 
 impl WebPointerNormalizer {
@@ -184,6 +185,7 @@ impl WebPointerNormalizer {
             active_flags: SampleFlags::MEASURED_TILT,
             hovering_pen: None,
             touches: Vec::new(),
+            touch_last_ns: Vec::new(),
         }
     }
 
@@ -412,7 +414,26 @@ impl WebPointerNormalizer {
         None
     }
 
-    fn normalize_touch(&self, event: &RawWebPointerEvent) -> Vec<WebTouchSample> {
+    fn last_touch_ns(&self, pointer_id: i32) -> u64 {
+        self.touch_last_ns
+            .iter()
+            .find_map(|&(id, ns)| (id == pointer_id).then_some(ns))
+            .unwrap_or(0)
+    }
+
+    fn set_touch_last_ns(&mut self, pointer_id: i32, time_ns: u64) {
+        if let Some((_, ns)) = self.touch_last_ns.iter_mut().find(|(id, _)| *id == pointer_id) {
+            *ns = (*ns).max(time_ns);
+        } else {
+            self.touch_last_ns.push((pointer_id, time_ns));
+        }
+    }
+
+    fn clear_touch_last_ns(&mut self, pointer_id: i32) {
+        self.touch_last_ns.retain(|&(id, _)| id != pointer_id);
+    }
+
+    fn normalize_touch(&mut self, event: &RawWebPointerEvent) -> Vec<WebTouchSample> {
         let phase = match event.kind {
             WebPointerKind::Down => PointerPhase::Down,
             WebPointerKind::Move => PointerPhase::Move,
@@ -422,14 +443,25 @@ impl WebPointerNormalizer {
         };
         let pointer_id = event.sample.pointer_id;
         let pointer_type = event.sample.pointer_type.as_str();
+        let min_ns = if phase == PointerPhase::Down {
+            self.clear_touch_last_ns(pointer_id);
+            0
+        } else {
+            self.last_touch_ns(pointer_id)
+        };
         let parent_checked_ns = checked_event_ns(event.sample.time_stamp_ms)
-            .filter(|&ns| !is_foreign_clock(ns, event.sample.time_stamp_ms, event.receipt_ns));
+            .filter(|&ns| {
+                (event.sample.time_stamp_ms > 0.0 || event.receipt_ns <= ORIGIN_OFFSET_NS)
+                    && !is_foreign_clock(ns, event.sample.time_stamp_ms, event.receipt_ns)
+            });
         let parent_clock_valid = parent_checked_ns.is_some();
-        let parent_ns = parent_checked_ns.map_or(event.receipt_ns, |ns| ns.min(event.receipt_ns));
+        let parent_ns = parent_checked_ns
+            .map_or(event.receipt_ns, |ns| ns.min(event.receipt_ns))
+            .max(min_ns);
 
         let mut samples = Vec::new();
         if phase == PointerPhase::Move && !event.coalesced.is_empty() {
-            let mut last_ns = 0u64;
+            let mut last_ns = min_ns;
             for sub in &event.coalesced {
                 if sub.pointer_id != pointer_id || sub.pointer_type != pointer_type {
                     continue;
@@ -463,6 +495,11 @@ impl WebPointerNormalizer {
                 event_ns: parent_ns,
                 receipt_ns: event.receipt_ns,
             });
+        }
+        if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
+            self.clear_touch_last_ns(pointer_id);
+        } else if let Some(last) = samples.last() {
+            self.set_touch_last_ns(pointer_id, last.event_ns);
         }
         samples
     }
@@ -828,7 +865,7 @@ mod tests {
 
     #[test]
     fn touch_normalization_uses_client_origin_and_filters_mismatched_and_backwards_coalesced() {
-        let norm = pen_normalizer();
+        let mut norm = pen_normalizer();
         let event = RawWebPointerEvent {
             kind: WebPointerKind::Move,
             sample: raw_sample(11, "touch", [310.0, 274.0], 1, 0.5, 5020.0),
@@ -849,5 +886,287 @@ mod tests {
         assert_eq!(samples[0].position_logical, [290.0, 200.0]);
         assert_eq!(samples[1].position_logical, [300.0, 200.0]);
         assert!(samples[1].event_ns >= samples[0].event_ns);
+    }
+
+    #[test]
+    fn touch_hold_timestamps_stay_monotonic_across_jitter_and_lagging_browser_clocks() {
+        use ctk::{
+            BuildInputs, Component, ComponentInput, Components, GestureOffers, OwnedHits, PaintCtx, PointerEvent,
+            PointerSource, RoutedHit, Update, WindowShell, dispatch_pointer_event, dispatch_timers,
+        };
+        use ctk_scene::Rect;
+
+        #[derive(Default)]
+        struct Tile {
+            long_presses: usize,
+        }
+        impl Component for Tile {
+            type Key = u8;
+            type Target = u8;
+            type Msg = ();
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
+                Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG)
+            }
+            fn handle(
+                &mut self,
+                _: &mut (),
+                _: Option<&RoutedHit<u8, u8>>,
+                _: Rect,
+                input: ComponentInput<'_, u8, u8>,
+            ) -> Update<()> {
+                match input {
+                    ComponentInput::LongPress(_) => {
+                        self.long_presses += 1;
+                        Update::consumed()
+                    }
+                    _ => Update::ignored(),
+                }
+            }
+        }
+
+        let mut norm = pen_normalizer();
+        let receipt_down = checked_event_ns(10_000.0).unwrap();
+        let down = RawWebPointerEvent {
+            kind: WebPointerKind::Down,
+            sample: raw_sample(7, "touch", [100.0, 100.0], 1, 0.5, 10_000.5),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: receipt_down,
+        };
+        let down_samples = norm.normalize_touch(&down);
+        assert_eq!(down_samples.len(), 1);
+        assert_eq!(down_samples[0].event_ns, receipt_down);
+
+        let move_backwards = RawWebPointerEvent {
+            kind: WebPointerKind::Move,
+            sample: raw_sample(7, "touch", [100.2, 100.1], 1, 0.5, 9_999.8),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: vec![raw_sample(7, "touch", [100.1, 100.0], 1, 0.5, 9_999.5)],
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(10_004.0).unwrap(),
+        };
+        let move_samples = norm.normalize_touch(&move_backwards);
+        assert_eq!(move_samples.len(), 1);
+        assert!(move_samples[0].event_ns >= down_samples[0].event_ns);
+
+        let move_mixed_coalesced = RawWebPointerEvent {
+            kind: WebPointerKind::Move,
+            sample: raw_sample(7, "touch", [100.3, 100.2], 1, 0.5, 10_008.0),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: vec![
+                raw_sample(7, "touch", [100.2, 100.1], 1, 0.5, 9_999.9),
+                raw_sample(7, "touch", [100.3, 100.2], 1, 0.5, 10_008.0),
+            ],
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(10_009.0).unwrap(),
+        };
+        let mixed_samples = norm.normalize_touch(&move_mixed_coalesced);
+        assert_eq!(mixed_samples.len(), 1);
+        assert_eq!(mixed_samples[0].event_ns, checked_event_ns(10_008.0).unwrap());
+
+        let mut comps = Components::new();
+        comps.push(Tile::default());
+        let mut hits = OwnedHits::new();
+        hits.push(Rect::new(0.0, 0.0, 200.0, 200.0), true, None, 1, 1);
+        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+        for s in down_samples.into_iter().chain(move_samples).chain(mixed_samples) {
+            let ev = PointerEvent::from_source(
+                PointerSource::Touch { id: s.pointer_id as u64 },
+                s.phase,
+                s.position_logical,
+                [400.0, 800.0],
+                s.receipt_ns,
+            )
+            .with_device_ns(s.event_ns);
+            let _ = dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ());
+        }
+        let deadline = shell.next_timer_ns(&comps).expect("hold deadline must survive skewed move timestamps");
+        assert_eq!(deadline, receipt_down + ctk::LONG_PRESS_NS);
+        let tip = ctk::TooltipCatalog::tooltip_style(
+            &ctk::DefaultTheme::dark(),
+            ctk::DefaultClass,
+            ctk::SurfaceTone::Opaque,
+        );
+        let _ = dispatch_timers(&mut comps, &mut shell, deadline, &tip, |_| ());
+        assert_eq!(comps.iter().next().unwrap().long_presses, 1);
+
+        let zero_down = RawWebPointerEvent {
+            kind: WebPointerKind::Down,
+            sample: raw_sample(8, "touch", [50.0, 50.0], 1, 0.5, 0.0),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(800.0).unwrap(),
+        };
+        let zero_samples = norm.normalize_touch(&zero_down);
+        assert_eq!(zero_samples[0].event_ns, checked_event_ns(800.0).unwrap());
+
+        let foreign_down = RawWebPointerEvent {
+            kind: WebPointerKind::Down,
+            sample: raw_sample(9, "touch", [50.0, 50.0], 1, 0.5, 1_700_000_000_000.0),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(10_000.0).unwrap(),
+        };
+        let foreign_samples = norm.normalize_touch(&foreign_down);
+        assert_eq!(foreign_samples[0].event_ns, checked_event_ns(10_000.0).unwrap());
+    }
+
+    #[test]
+    fn web_touch_normalization_preserves_valid_lagged_event_times_and_coalesced_motion() {
+        use ctk::{
+            BuildInputs, Component, ComponentInput, Components, GestureOffers, OwnedHits, PaintCtx, PointerEvent,
+            PointerSource, RoutedHit, Update, WindowShell, button_pointer_update, dispatch_pointer_event,
+        };
+        use ctk_scene::Rect;
+
+        #[derive(Default)]
+        struct Tile {
+            long_presses: usize,
+            taps: usize,
+        }
+        impl Component for Tile {
+            type Key = u8;
+            type Target = u8;
+            type Msg = ();
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
+                Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG)
+            }
+            fn handle(
+                &mut self,
+                _: &mut (),
+                _: Option<&RoutedHit<u8, u8>>,
+                _: Rect,
+                input: ComponentInput<'_, u8, u8>,
+            ) -> Update<()> {
+                match input {
+                    ComponentInput::LongPress(_) => {
+                        self.long_presses += 1;
+                        Update::consumed()
+                    }
+                    ComponentInput::Pointer(ev, _) => button_pointer_update(ev, || {
+                        self.taps += 1;
+                        Update::consumed()
+                    }),
+                    _ => Update::ignored(),
+                }
+            }
+        }
+
+        let dispatch_samples = |samples: Vec<WebTouchSample>| -> (usize, usize) {
+            let mut comps = Components::new();
+            comps.push(Tile::default());
+            let mut hits = OwnedHits::new();
+            hits.push(Rect::new(0.0, 0.0, 200.0, 200.0), true, None, 1, 1);
+            let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+            for s in samples {
+                let ev = PointerEvent::from_source(
+                    PointerSource::Touch { id: s.pointer_id as u64 },
+                    s.phase,
+                    s.position_logical,
+                    [400.0, 800.0],
+                    s.receipt_ns,
+                )
+                .with_device_ns(s.event_ns);
+                let _ = dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ());
+            }
+            let tile = comps.iter().next().unwrap();
+            (tile.long_presses, tile.taps)
+        };
+
+        let mut norm = pen_normalizer();
+        let lagged_tap_down = RawWebPointerEvent {
+            kind: WebPointerKind::Down,
+            sample: raw_sample(1, "touch", [100.0, 100.0], 1, 0.5, 10_000.0),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(10_000.0).unwrap(),
+        };
+        let lagged_tap_up = RawWebPointerEvent {
+            kind: WebPointerKind::Up,
+            sample: raw_sample(1, "touch", [100.0, 100.0], 0, 0.0, 10_200.0),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(10_510.0).unwrap(),
+        };
+        let tap_down_s = norm.normalize_touch(&lagged_tap_down);
+        let tap_up_s = norm.normalize_touch(&lagged_tap_up);
+        assert_eq!(tap_up_s[0].event_ns - tap_down_s[0].event_ns, 200_000_000);
+        let (lp, taps) = dispatch_samples(tap_down_s.into_iter().chain(tap_up_s).collect());
+        assert_eq!((lp, taps), (0, 1));
+
+        let scroll_down = RawWebPointerEvent {
+            kind: WebPointerKind::Down,
+            sample: raw_sample(2, "touch", [100.0, 100.0], 1, 0.5, 10_000.0),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(10_000.0).unwrap(),
+        };
+        let scroll_move = RawWebPointerEvent {
+            kind: WebPointerKind::Move,
+            sample: raw_sample(2, "touch", [100.0, 140.0], 1, 0.5, 10_200.0),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: vec![
+                raw_sample(2, "touch", [100.0, 120.0], 1, 0.5, 10_150.0),
+                raw_sample(2, "touch", [100.0, 140.0], 1, 0.5, 10_200.0),
+            ],
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(10_510.0).unwrap(),
+        };
+        let scroll_down_s = norm.normalize_touch(&scroll_down);
+        let scroll_move_s = norm.normalize_touch(&scroll_move);
+        assert_eq!(scroll_move_s.len(), 2);
+        assert_eq!(scroll_move_s[0].event_ns, checked_event_ns(10_150.0).unwrap());
+        assert_eq!(scroll_move_s[1].event_ns, checked_event_ns(10_200.0).unwrap());
+        let (lp, _) = dispatch_samples(scroll_down_s.into_iter().chain(scroll_move_s).collect());
+        assert_eq!(lp, 0);
+
+        let delayed_down = RawWebPointerEvent {
+            kind: WebPointerKind::Down,
+            sample: raw_sample(3, "touch", [100.0, 100.0], 1, 0.5, 10_000.0),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(10_300.0).unwrap(),
+        };
+        let prompt_up = RawWebPointerEvent {
+            kind: WebPointerKind::Up,
+            sample: raw_sample(3, "touch", [100.0, 100.0], 0, 0.0, 10_501.0),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(10_501.0).unwrap(),
+        };
+        let delayed_down_s = norm.normalize_touch(&delayed_down);
+        let prompt_up_s = norm.normalize_touch(&prompt_up);
+        assert_eq!(prompt_up_s[0].event_ns - delayed_down_s[0].event_ns, 501_000_000);
+        let (lp, taps) = dispatch_samples(delayed_down_s.into_iter().chain(prompt_up_s).collect());
+        assert_eq!((lp, taps), (1, 0));
     }
 }

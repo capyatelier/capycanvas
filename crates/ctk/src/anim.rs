@@ -24,6 +24,12 @@ pub enum Curve {
     Smoothstep,
 }
 
+enum SpringSolution {
+    Critical { w: f32, d: f32, b: f32 },
+    Underdamped { zw: f32, wd: f32, d: f32, b: f32 },
+    Overdamped { r1: f32, r2: f32, c1: f32, c2: f32 },
+}
+
 impl Curve {
     pub const EASE_OUT_CUBIC: Self = Self::CubicBezier { x1: 1.0 / 3.0, y1: 1.0, x2: 2.0 / 3.0, y2: 1.0 };
     pub const EASE_OUT_QUAD: Self = Self::CubicBezier { x1: 0.25, y1: 0.46, x2: 0.45, y2: 0.94 };
@@ -76,25 +82,61 @@ impl Curve {
         Some(high)
     }
 
-    pub fn spring_state(self, displacement: f32, velocity: f32, seconds: f32) -> Option<(f32, f32)> {
+    fn spring_solution(self, displacement: f32, velocity: f32) -> Option<SpringSolution> {
         let Self::Spring { stiffness, damping, mass } = self else { return None };
-        let (d, v, t) = (displacement, velocity, seconds.max(0.0));
+        let (d, v) = (displacement, velocity);
         let w = (stiffness / mass.max(1e-3)).max(1e-6).sqrt();
         let z = damping / (2.0 * (stiffness * mass).max(1e-6).sqrt());
         Some(if (z - 1.0).abs() < 1e-3 {
-            let (b, e) = (v + w * d, (-w * t).exp());
-            ((d + b * t) * e, (v - w * b * t) * e)
+            SpringSolution::Critical { w, d, b: v + w * d }
         } else if z < 1.0 {
             let wd = w * (1.0 - z * z).sqrt();
-            let (b, e, (sin, cos)) = ((v + z * w * d) / wd, (-z * w * t).exp(), (wd * t).sin_cos());
-            ((d * cos + b * sin) * e, ((b * wd - z * w * d) * cos - (d * wd + z * w * b) * sin) * e)
+            SpringSolution::Underdamped { zw: z * w, wd, d, b: (v + z * w * d) / wd }
         } else {
             let r = w * (z * z - 1.0).sqrt();
             let (r1, r2) = (-z * w + r, -z * w - r);
             let c1 = (v - r2 * d) / (r1 - r2);
-            let (e1, e2) = ((r1 * t).exp(), (r2 * t).exp());
-            (c1 * e1 + (d - c1) * e2, c1 * r1 * e1 + (d - c1) * r2 * e2)
+            SpringSolution::Overdamped { r1, r2, c1, c2: d - c1 }
         })
+    }
+
+    pub fn spring_state(self, displacement: f32, velocity: f32, seconds: f32) -> Option<(f32, f32)> {
+        let t = seconds.max(0.0);
+        Some(match self.spring_solution(displacement, velocity)? {
+            SpringSolution::Critical { w, d, b } => {
+                let e = (-w * t).exp();
+                ((d + b * t) * e, (velocity - w * b * t) * e)
+            }
+            SpringSolution::Underdamped { zw, wd, d, b } => {
+                let (e, (sin, cos)) = ((-zw * t).exp(), (wd * t).sin_cos());
+                ((d * cos + b * sin) * e, ((b * wd - zw * d) * cos - (d * wd + zw * b) * sin) * e)
+            }
+            SpringSolution::Overdamped { r1, r2, c1, c2 } => {
+                let (e1, e2) = ((r1 * t).exp(), (r2 * t).exp());
+                (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
+            }
+        })
+    }
+
+    pub fn spring_first_zero(self, displacement: f32, velocity: f32) -> Option<f32> {
+        let solution = self.spring_solution(displacement, velocity)?;
+        if displacement == 0.0 { return Some(0.0); }
+        match solution {
+            SpringSolution::Critical { d, b, .. } => ((d > 0.0 && b < 0.0) || (d < 0.0 && b > 0.0)).then(|| -d / b),
+            SpringSolution::Underdamped { wd, d, b, .. } => {
+                let angle = if b == 0.0 {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    let raw = (-d / b).atan();
+                    if raw > 0.0 { raw } else { raw + std::f32::consts::PI }
+                };
+                Some(angle / wd)
+            }
+            SpringSolution::Overdamped { r1, r2, c1, c2 } => {
+                let ratio = if c1 == 0.0 { 0.0 } else { -c2 / c1 };
+                (ratio > 1.0).then(|| ratio.ln() / (r1 - r2))
+            }
+        }
     }
 
     pub fn sample(self, progress: f32) -> f32 {

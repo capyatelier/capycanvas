@@ -71,6 +71,7 @@ pub enum WorkspacePart {
     Divider { id: u32, band: bool, axis: Axis },
     FloatingResize { group: u32, edge: ResizeEdge },
     DrawerBody { id: crate::hit::DrawerId, transform_id: TransformId },
+    PhoneDrawerScroll,
     PhoneSheetGrip { id: crate::hit::DrawerId },
     PhoneSheetFilterAction { context: layer_ui::CanvasBarContext, target: layer_ui_kit::components::header::PhoneFooterTarget, enabled: bool },
     CanvasViewInfo,
@@ -94,6 +95,7 @@ impl WorkspacePart {
             Self::FloatingResize { group, edge } => hash_key((8u8, *group, std::mem::discriminant(edge))),
             Self::CanvasViewInfo => hash_key(10u8),
             Self::DrawerBody { id, .. } => hash_key((11u8, *id)),
+            Self::PhoneDrawerScroll => hash_key(19u8),
             Self::PhoneSheetGrip { id } => hash_key((17u8, *id)),
             Self::PhoneSheetFilterAction { context, target, .. } => hash_key((18u8, *context, *target)),
             Self::ZoomSurface => hash_key(13u8),
@@ -533,7 +535,7 @@ impl WorkspaceController {
                     }
                     cust(CA::ToggleColumnDrawer { group, panel })
                 }
-                Some(P::GroupBody { .. } | P::DrawerBody { .. } | P::PhoneSheetGrip { .. } | P::PhoneSheetFilterAction { .. } | P::CanvasViewInfo | P::ZoomSurface | P::ZoomScroll(_) | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
+                Some(P::GroupBody { .. } | P::DrawerBody { .. } | P::PhoneDrawerScroll | P::PhoneSheetGrip { .. } | P::PhoneSheetFilterAction { .. } | P::CanvasViewInfo | P::ZoomSurface | P::ZoomScroll(_) | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
                 None => Update::ignored(),
             },
             PointerPhase::Move | PointerPhase::Up => {

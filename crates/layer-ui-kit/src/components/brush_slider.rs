@@ -6,10 +6,9 @@ use ctk_scene::{
 use layer_ui::{
     Axis, Edge, Localizer, NumericControl, NumericOperation, PhoneLayout, Settings, SliderBookmark,
     TOOLBAR_SLIDER_PAINT, TileStyle, ToolSetting, ToolbarContext, ToolbarControl,
-    ToolbarNumericBinding, ToolbarSliderStretch, ToolbarSliderStyle, slider_bookmark_value,
-    slider_preview_layout, toolbar_slider_dragging, toolbar_slider_preview_placement,
-    toolbar_slider_readout_metrics, toolbar_slider_scale, toolbar_slider_stretch,
-    toolbar_slider_styled_layout,
+    ToolbarNumericBinding, ToolbarSliderStyle, slider_bookmark_value, slider_preview_layout,
+    toolbar_slider_dragging, toolbar_slider_preview_placement, toolbar_slider_readout_metrics,
+    toolbar_slider_scale, toolbar_slider_styled_layout,
 };
 
 use crate::theme::{CAPY_METRICS, CapyButton, CapyTheme, bounds_to_rect, rect_to_bounds};
@@ -34,7 +33,6 @@ pub struct BrushSliderGeometry {
     pub track_rect: Rect,
     pub travel_rect: Rect,
     pub show_value: bool,
-    pub stretch_distance: f32,
     pub vertical: bool,
     pub scale: f32,
 }
@@ -76,20 +74,17 @@ impl BrushSliderGeometry {
             track_rect,
             travel_rect,
             show_value: layout.show_value,
-            stretch_distance: layout.stretch_distance,
             vertical,
             scale,
         }
     }
 
     pub fn for_tile_hit(hit_rect: Rect, travel_rect: Rect, vertical: bool) -> Self {
-        let cross = if vertical { hit_rect.width } else { hit_rect.height };
         Self {
             cap_rect: Rect::ZERO,
             track_rect: hit_rect,
             travel_rect,
             show_value: false,
-            stretch_distance: cross * 4.0,
             vertical,
             scale: 1.0,
         }
@@ -118,47 +113,12 @@ impl BrushSliderGeometry {
         Rect::new(x + dx - width / 2., y + dy - height / 2., width, height)
     }
 
-    pub fn position_for_point(&self, strip_rect: Rect, viewport: [f32; 2], pos: [f32; 2]) -> f32 {
-        let stretch = if self.vertical {
-            ToolbarSliderStretch {
-                track: [self.travel_rect.max_y(), self.travel_rect.y],
-                band: [strip_rect.x, strip_rect.max_x()],
-                extent: viewport[1].max(1.0),
-                transition: self.stretch_distance.max(1.0),
-            }
-        } else {
-            ToolbarSliderStretch {
-                track: [self.travel_rect.x, self.travel_rect.max_x()],
-                band: [strip_rect.y, strip_rect.max_y()],
-                extent: viewport[0].max(1.0),
-                transition: self.stretch_distance.max(1.0),
-            }
-        };
-        let point = if self.vertical { [pos[1], pos[0]] } else { pos };
-        toolbar_slider_stretch(stretch, point)
-    }
-
-    pub fn raw_position_for_point(&self, pos: [f32; 2]) -> f32 {
+    pub fn position_for_point(&self, pos: [f32; 2]) -> f32 {
         if self.vertical {
             ((self.travel_rect.max_y() - pos[1]) / self.travel_rect.height.max(1.0)).clamp(0.0, 1.0)
         } else {
             ((pos[0] - self.travel_rect.x) / self.travel_rect.width.max(1.0)).clamp(0.0, 1.0)
         }
-    }
-
-    pub fn stretch_factor(&self, strip_rect: Rect, viewport: [f32; 2], pos: [f32; 2]) -> f32 {
-        let (band, extent) = if self.vertical {
-            ([strip_rect.x, strip_rect.max_x()], viewport[1].max(1.0))
-        } else {
-            ([strip_rect.y, strip_rect.max_y()], viewport[0].max(1.0))
-        };
-        let cross = if self.vertical { pos[0] } else { pos[1] };
-        let distance = (band[0] - cross).max(cross - band[1]).max(0.0);
-        let u = (distance / self.stretch_distance.max(1.0)).clamp(0.0, 1.0);
-        let t = u * u * (3.0 - 2.0 * u);
-        let travel = self.travel_length().max(1.0);
-        let spread = travel.max(extent);
-        (travel + (spread - travel) * t) / travel
     }
 }
 
@@ -185,7 +145,6 @@ pub struct BrushSliderContactSpec<K> {
     pub pos: [f32; 2],
     pub value: f32,
     pub fill: f32,
-    pub strip: Rect,
     pub geometry: BrushSliderGeometry,
 }
 
@@ -202,7 +161,6 @@ struct BrushSliderContact<K> {
     moved: bool,
     relative: bool,
     peek_on_tap: bool,
-    strip: Rect,
     geometry: BrushSliderGeometry,
 }
 
@@ -240,11 +198,11 @@ impl<K: Copy> BrushSliderState<K> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn begin(
-        &mut self, tile: BrushSliderTile, numeric: NumericControl, target: K, pos: [f32; 2], viewport: [f32; 2],
-        value: f32, fill: f32, strip: Rect, geometry: BrushSliderGeometry,
+        &mut self, tile: BrushSliderTile, numeric: NumericControl, target: K, pos: [f32; 2],
+        value: f32, fill: f32, geometry: BrushSliderGeometry,
         bookmarks: &[f32], loc: &Localizer,
     ) -> BrushSliderEvent {
-        let position = geometry.position_for_point(strip, viewport, pos);
+        let position = geometry.position_for_point(pos);
         let snapped = if numeric.same_rules(&tile.binding.numeric()) {
             slider_bookmark_value(tile.control(), bookmarks, f64::from(position),
                 f64::from(geometry.travel_length().max(1.0)), loc).unwrap_or(f64::from(value))
@@ -268,7 +226,6 @@ impl<K: Copy> BrushSliderState<K> {
             moved: false,
             relative: false,
             peek_on_tap: false,
-            strip,
             geometry,
         });
         BrushSliderEvent::Updated { value: next, fill, commit: false }
@@ -293,7 +250,6 @@ impl<K: Copy> BrushSliderState<K> {
             moved: false,
             relative: true,
             peek_on_tap,
-            strip: spec.strip,
             geometry: spec.geometry,
         });
     }
@@ -306,7 +262,7 @@ impl<K: Copy> BrushSliderState<K> {
         self.start_relative_contact(spec, true);
     }
 
-    pub fn move_pointer(&mut self, pos: [f32; 2], viewport: [f32; 2]) -> BrushSliderEvent {
+    pub fn move_pointer(&mut self, pos: [f32; 2]) -> BrushSliderEvent {
         let Some(c) = self.contact.as_mut() else { return BrushSliderEvent::None };
         c.moved = toolbar_slider_dragging(c.moved, [pos[0] - c.origin[0], pos[1] - c.origin[1]]);
         if !c.moved { return BrushSliderEvent::None; }
@@ -317,13 +273,11 @@ impl<K: Copy> BrushSliderState<K> {
                 pos[0] - c.last_pos[0]
             };
             c.last_pos = pos;
-            let stretch_length = c.geometry.travel_length().max(1.0)
-                * c.geometry.stretch_factor(c.strip, viewport, pos);
-            c.relative_fill = (c.relative_fill + step_along / stretch_length).clamp(0.0, 1.0);
+            c.relative_fill = (c.relative_fill + step_along / c.geometry.travel_length().max(1.0)).clamp(0.0, 1.0);
             c.relative_fill
         } else {
             c.last_pos = pos;
-            c.geometry.position_for_point(c.strip, viewport, pos)
+            c.geometry.position_for_point(pos)
         };
         let Ok(r) = c.numeric.resolve(f64::from(c.value), NumericOperation::Position { position: f64::from(position) })
             else { return BrushSliderEvent::None };
@@ -332,8 +286,8 @@ impl<K: Copy> BrushSliderState<K> {
         BrushSliderEvent::Updated { value: c.value, fill: c.fill, commit: false }
     }
 
-    pub fn release(&mut self, pos: [f32; 2], viewport: [f32; 2]) -> BrushSliderEvent {
-        self.move_pointer(pos, viewport);
+    pub fn release(&mut self, pos: [f32; 2]) -> BrushSliderEvent {
+        self.move_pointer(pos);
         let Some(c) = self.contact.take() else { return BrushSliderEvent::None };
         if c.relative {
             if !c.moved {
@@ -654,7 +608,6 @@ pub struct PhoneEdgeSliderSpec<'a> {
     pub safe_rect: Rect,
     pub binding: ToolbarNumericBinding,
     pub fill: f32,
-    pub stretch_distance: f32,
     pub bookmarks: &'a [SliderBookmark],
     pub thumb_transform: TransformId,
     pub state: Interaction,
@@ -669,17 +622,14 @@ pub struct PhoneEdgeSliderLayout {
 }
 
 impl PhoneEdgeSliderLayout {
-    pub fn compute(rect: Rect, safe_rect: Rect, fill: f32, stretch_distance: f32) -> Self {
-        let geometry = BrushSliderGeometry {
-            stretch_distance,
-            ..BrushSliderGeometry::compute(
-                rect,
-                Axis::Vertical,
-                TileStyle::Medium,
-                ToolbarSliderStyle::default(),
-                BrushSliderMount::Standalone,
-            )
-        };
+    pub fn compute(rect: Rect, safe_rect: Rect, fill: f32) -> Self {
+        let geometry = BrushSliderGeometry::compute(
+            rect,
+            Axis::Vertical,
+            TileStyle::Medium,
+            ToolbarSliderStyle::default(),
+            BrushSliderMount::Standalone,
+        );
         let hit = PhoneLayout::edge_slider_hit_geometry(
             crate::rect_to_bounds(rect),
             crate::rect_to_bounds(safe_rect),
@@ -901,19 +851,18 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
         self.begin_press(index, PhoneEdgeSliderHit::Thumb, spec, now_ns, reduced);
     }
 
-    pub fn move_pointer(&mut self, pos: [f32; 2], viewport: [f32; 2]) -> BrushSliderEvent {
-        self.slider.move_pointer(pos, viewport)
+    pub fn move_pointer(&mut self, pos: [f32; 2]) -> BrushSliderEvent {
+        self.slider.move_pointer(pos)
     }
 
     pub fn release(
         &mut self,
         pos: [f32; 2],
-        viewport: [f32; 2],
         now_ns: u64,
         reduced: bool,
     ) -> BrushSliderEvent {
         let active_idx = self.slider.target().map(|(tile, _)| tile.id as usize);
-        let event = self.slider.release(pos, viewport);
+        let event = self.slider.release(pos);
         if let Some(index) = active_idx.filter(|&i| i < 2) {
             if self.slider.preview_tile() == Some(index as u32) {
                 self.peek_deadline_ns[index] = Some(now_ns.saturating_add(PHONE_SLIDER_PEEK_HOLD_NS));
@@ -1136,7 +1085,6 @@ pub fn paint_phone_edge_slider<T, O>(
         spec.rect,
         spec.safe_rect,
         spec.fill,
-        spec.stretch_distance,
     );
     paint_phone_edge_slider_layout(
         ctx,
@@ -1375,9 +1323,8 @@ mod tests {
     }
 
     #[test]
-    fn brush_slider_slop_off_axis_stretch_and_bookmark_tap_snap() {
+    fn brush_slider_slop_off_axis_lockstep_and_bookmark_tap_snap() {
         let rect = Rect::new(8.0, 100.0, 36.0, 220.0);
-        let strip = Rect::new(0.0, 0.0, 48.0, 600.0);
         let geom = BrushSliderGeometry::compute(
             rect,
             Axis::Vertical,
@@ -1389,23 +1336,40 @@ mod tests {
         let mut state = BrushSliderState::new();
         let center = [26.0, geom.travel_rect.y + geom.travel_rect.height * 0.5];
         let down = state.begin(
-            BrushSliderTile { id: 1, binding: ToolbarNumericBinding::BrushSize }, ToolbarNumericBinding::BrushSize.numeric(), (), center, [1200.0, 800.0], 18.0, 0.35, strip, geom, &[], &loc,
+            BrushSliderTile { id: 1, binding: ToolbarNumericBinding::BrushSize }, ToolbarNumericBinding::BrushSize.numeric(), (), center, 18.0, 0.35, geom, &[], &loc,
         );
         assert!(matches!(down, BrushSliderEvent::Updated { value, commit: false, .. } if (value - 32.0).abs() < 1e-2));
-        assert_eq!(state.move_pointer([26.0, center[1] - 2.0], [1200.0, 800.0]), BrushSliderEvent::None);
-        assert!(matches!(
-            state.move_pointer([26.0, center[1] - 30.0], [1200.0, 800.0]),
-            BrushSliderEvent::Updated { commit: false, .. }
-        ));
+        assert_eq!(state.move_pointer([26.0, center[1] - 2.0]), BrushSliderEvent::None);
+        let on_strip = state.move_pointer([26.0, center[1] - 30.0]);
+        let BrushSliderEvent::Updated { value: on_val, fill: on_fill, commit: false } = on_strip else {
+            panic!("expected on-strip drag update: {on_strip:?}");
+        };
+        let away = state.move_pointer([226.0, center[1] - 30.0]);
+        assert_eq!(away, BrushSliderEvent::Updated { value: on_val, fill: on_fill, commit: false });
         let top = geom.travel_rect.y;
-        let near = geom.position_for_point(strip, [1200.0, 800.0], [26.0, top]);
-        let far = geom.position_for_point(strip, [1200.0, 800.0], [320.0, top]);
-        assert_eq!(near, 1.0);
-        assert!((far - (800.0 - top) / 800.0).abs() < 1e-3);
+        assert_eq!(geom.position_for_point([26.0, top]), 1.0);
+        assert_eq!(geom.position_for_point([226.0, top]), 1.0);
+        assert_eq!(
+            geom.position_for_point([26.0, center[1] - 30.0]),
+            geom.position_for_point([226.0, center[1] - 30.0]),
+        );
+
+        let hgeom = BrushSliderGeometry::compute(
+            Rect::new(100.0, 8.0, 220.0, 36.0),
+            Axis::Horizontal,
+            TileStyle::Small,
+            ToolbarSliderStyle { show_value: true, expand: false },
+            BrushSliderMount::Tile,
+        );
+        assert_eq!(
+            hgeom.position_for_point([hgeom.travel_rect.x + 60.0, 26.0]),
+            hgeom.position_for_point([hgeom.travel_rect.x + 60.0, 226.0]),
+        );
+
         assert_eq!(state.cancel(), BrushSliderEvent::Cancelled { origin_value: 18.0 });
-        state.begin(BrushSliderTile { id: 1, binding: ToolbarNumericBinding::BrushSize }, ToolbarNumericBinding::BrushSize.numeric(), (), center, [1200.0, 800.0], 18.0, 0.35,
-            strip, geom, &[], &loc);
-        assert!(matches!(state.release([26.0, center[1] - 30.0], [1200.0, 800.0]),
+        state.begin(BrushSliderTile { id: 1, binding: ToolbarNumericBinding::BrushSize }, ToolbarNumericBinding::BrushSize.numeric(), (), center, 18.0, 0.35,
+            geom, &[], &loc);
+        assert!(matches!(state.release([26.0, center[1] - 30.0]),
             BrushSliderEvent::Updated { value, commit: true, .. } if value > 32.0));
         assert!(!state.shows_preview(), "a final release past slop is a drag even if motion was coalesced");
 
@@ -1418,11 +1382,11 @@ mod tests {
             .fill as f32;
         let mark_y = geom.travel_rect.max_y() - geom.travel_rect.height * mark_fill;
         let down_snap = tap_state.begin(
-            BrushSliderTile { id: 2, binding: ToolbarNumericBinding::BrushSize }, ToolbarNumericBinding::BrushSize.numeric(), (), [26.0, mark_y + 4.0], [1200.0, 800.0],
-            10.0, 0.1, strip, geom, &[mark_val], &loc,
+            BrushSliderTile { id: 2, binding: ToolbarNumericBinding::BrushSize }, ToolbarNumericBinding::BrushSize.numeric(), (), [26.0, mark_y + 4.0],
+            10.0, 0.1, geom, &[mark_val], &loc,
         );
         assert!(matches!(down_snap, BrushSliderEvent::Updated { value, commit: false, .. } if (value - mark_val).abs() < 1e-3));
-        let snapped = tap_state.release([26.0, mark_y + 4.0], [1200.0, 800.0]);
+        let snapped = tap_state.release([26.0, mark_y + 4.0]);
         assert!(matches!(snapped, BrushSliderEvent::Updated { value, commit: true, .. } if (value - mark_val).abs() < 1e-3));
         assert!(tap_state.shows_preview());
     }
@@ -1713,20 +1677,15 @@ mod tests {
     }
 
     #[test]
-    fn relative_drag_keeps_value_on_press_applies_fine_control_stretch_and_supports_tap_peek() {
-        let viewport = [390.0, 844.0];
+    fn relative_drag_moves_lockstep_with_finger_at_any_distance_and_supports_tap_peek() {
         let rect = Rect::new(8.0, 220.0, 40.0, 192.0);
-        let strip = rect;
-        let geom = BrushSliderGeometry {
-            stretch_distance: 96.0,
-            ..BrushSliderGeometry::compute(
-                rect,
-                Axis::Vertical,
-                TileStyle::Medium,
-                ToolbarSliderStyle::default(),
-                BrushSliderMount::Standalone,
-            )
-        };
+        let geom = BrushSliderGeometry::compute(
+            rect,
+            Axis::Vertical,
+            TileStyle::Medium,
+            ToolbarSliderStyle::default(),
+            BrushSliderMount::Standalone,
+        );
         let numeric = ToolbarNumericBinding::BrushSize.numeric();
         let initial_value = 24.0_f32;
         let initial_fill = numeric.resolve(f64::from(initial_value), NumericOperation::Format).unwrap().fill as f32;
@@ -1740,16 +1699,15 @@ mod tests {
             pos: origin,
             value: initial_value,
             fill: initial_fill,
-            strip,
             geometry: geom,
         };
-        let mut state = BrushSliderState::new();
-        state.begin_relative(contact());
-        assert!(state.is_relative());
-        assert!(state.shows_preview());
-        assert_eq!(state.move_pointer([28.0, origin[1] - 2.0], viewport), BrushSliderEvent::None);
+        let mut on_strip = BrushSliderState::new();
+        on_strip.begin_relative(contact());
+        assert!(on_strip.is_relative());
+        assert!(on_strip.shows_preview());
+        assert_eq!(on_strip.move_pointer([28.0, origin[1] - 2.0]), BrushSliderEvent::None);
 
-        let near = state.move_pointer([28.0, origin[1] - 40.0], viewport);
+        let near = on_strip.move_pointer([28.0, origin[1] - 40.0]);
         let BrushSliderEvent::Updated { value: near_val, fill: near_fill, commit: false } = near else {
             panic!("expected relative update: {near:?}");
         };
@@ -1757,43 +1715,40 @@ mod tests {
         let expected_near = (initial_fill + 40.0 / geom.travel_length()).clamp(0.0, 1.0);
         assert!((near_fill - expected_near).abs() < 0.02, "{near_fill} vs {expected_near}");
 
-        assert!(geom.stretch_factor(strip, viewport, [28.0, origin[1]]) == 1.0);
-        assert!(geom.stretch_factor(strip, viewport, [220.0, origin[1]]) > 3.0);
-        let inward = state.move_pointer([220.0, origin[1] - 40.0], viewport);
-        let BrushSliderEvent::Updated { value: inward_val, fill: inward_fill, commit: false } = inward else {
-            panic!("expected unchanged update on purely inward motion: {inward:?}");
-        };
-        assert_eq!(inward_val, near_val);
-        assert_eq!(inward_fill, near_fill);
+        let inward = on_strip.move_pointer([228.0, origin[1] - 40.0]);
+        assert_eq!(inward, BrushSliderEvent::Updated { value: near_val, fill: near_fill, commit: false });
 
-        let fine = state.move_pointer([220.0, origin[1] - 80.0], viewport);
-        let BrushSliderEvent::Updated { value: fine_val, fill: fine_fill, commit: false } = fine else {
-            panic!("expected fine-control update: {fine:?}");
+        let away_step = on_strip.move_pointer([228.0, origin[1] - 80.0]);
+        let BrushSliderEvent::Updated { value: away_val, fill: away_fill, commit: false } = away_step else {
+            panic!("expected lockstep update at 200 px away: {away_step:?}");
         };
-        assert!(fine_val > near_val && fine_fill > near_fill);
-        let near_delta = near_fill - initial_fill;
-        let fine_delta = fine_fill - near_fill;
-        assert!(fine_delta > 0.0 && fine_delta < near_delta * 0.5, "{fine_delta} vs {near_delta}");
+        let expected_away = (initial_fill + 80.0 / geom.travel_length()).clamp(0.0, 1.0);
+        assert!((away_fill - expected_away).abs() < 0.02, "{away_fill} vs {expected_away}");
 
-        let committed = state.release([220.0, origin[1] - 80.0], viewport);
-        assert!(matches!(committed, BrushSliderEvent::Updated { value, commit: true, .. } if value == fine_val));
-        assert!(!state.shows_preview());
+        let mut direct = BrushSliderState::new();
+        direct.begin_relative(contact());
+        let direct_80 = direct.move_pointer([28.0, origin[1] - 80.0]);
+        assert_eq!(direct_80, BrushSliderEvent::Updated { value: away_val, fill: away_fill, commit: false });
+
+        let committed = on_strip.release([228.0, origin[1] - 80.0]);
+        assert!(matches!(committed, BrushSliderEvent::Updated { value, commit: true, .. } if value == away_val));
+        assert!(!on_strip.shows_preview());
 
         let mut tap = BrushSliderState::new();
         tap.begin_relative(contact());
-        assert_eq!(tap.release(origin, viewport), BrushSliderEvent::None);
+        assert_eq!(tap.release(origin), BrushSliderEvent::None);
         assert!(!tap.shows_preview());
 
         let mut rail = BrushSliderState::new();
         rail.begin_relative_rail(contact());
-        assert_eq!(rail.move_pointer([28.0, origin[1] - 1.0], viewport), BrushSliderEvent::None);
-        assert_eq!(rail.release([28.0, origin[1] - 1.0], viewport), BrushSliderEvent::None);
+        assert_eq!(rail.move_pointer([28.0, origin[1] - 1.0]), BrushSliderEvent::None);
+        assert_eq!(rail.release([28.0, origin[1] - 1.0]), BrushSliderEvent::None);
         assert_eq!(rail.preview_tile(), Some(tile.id));
 
         rail.begin_relative_rail(contact());
-        let dragged = rail.move_pointer([28.0, origin[1] - 30.0], viewport);
+        let dragged = rail.move_pointer([28.0, origin[1] - 30.0]);
         assert!(matches!(dragged, BrushSliderEvent::Updated { value, commit: false, .. } if value > initial_value));
-        let committed_rail = rail.release([28.0, origin[1] - 30.0], viewport);
+        let committed_rail = rail.release([28.0, origin[1] - 30.0]);
         assert!(matches!(committed_rail, BrushSliderEvent::Updated { value, commit: true, .. } if value > initial_value));
         assert_eq!(rail.preview_tile(), None);
     }
@@ -1813,7 +1768,6 @@ mod tests {
                     safe_rect,
                     binding: ToolbarNumericBinding::BrushSize,
                     fill: 0.5,
-                    stretch_distance: 96.0,
                     bookmarks: &[],
                     thumb_transform: TransformId::ROOT,
                     state: Interaction::default(),
@@ -1854,7 +1808,7 @@ mod tests {
         assert_eq!(rest_layout.track_peek_hit, Rect::new(0.0, 220.0, 20.0, 192.0));
 
         let inset_safe = Rect::new(24.0, 32.0, 342.0, 780.0);
-        let inset_layout = PhoneEdgeSliderLayout::compute(rest_rect, inset_safe, 0.5, 96.0);
+        let inset_layout = PhoneEdgeSliderLayout::compute(rest_rect, inset_safe, 0.5);
         assert!(inset_layout.touch_thumb_hit.x >= inset_safe.x);
 
         let active_rect = Rect::new(8.0, 220.0, 40.0, 192.0);
@@ -1867,7 +1821,6 @@ mod tests {
                     safe_rect,
                     binding: ToolbarNumericBinding::BrushStrength,
                     fill: 0.5,
-                    stretch_distance: 96.0,
                     bookmarks: &[],
                     thumb_transform: TransformId::ROOT,
                     state: Interaction::PRESSED,
@@ -1884,19 +1837,15 @@ mod tests {
     #[test]
     fn phone_edge_slider_controller_expires_and_dismisses_peeks_and_slides_off_for_sheets() {
         const MS: u64 = 1_000_000;
-        let viewport = [390.0, 844.0];
         let rest_rect = Rect::new(-20.0, 220.0, 40.0, 192.0);
         let active_rect = Rect::new(8.0, 220.0, 40.0, 192.0);
-        let geom = BrushSliderGeometry {
-            stretch_distance: 96.0,
-            ..BrushSliderGeometry::compute(
-                active_rect,
-                Axis::Vertical,
-                TileStyle::Medium,
-                ToolbarSliderStyle::default(),
-                BrushSliderMount::Standalone,
-            )
-        };
+        let geom = BrushSliderGeometry::compute(
+            active_rect,
+            Axis::Vertical,
+            TileStyle::Medium,
+            ToolbarSliderStyle::default(),
+            BrushSliderMount::Standalone,
+        );
         let numeric = ToolbarNumericBinding::BrushSize.numeric();
         let tile = BrushSliderTile { id: 0, binding: ToolbarNumericBinding::BrushSize };
         let origin = [10.0, 316.0];
@@ -1908,7 +1857,6 @@ mod tests {
             pos: origin,
             value: 24.0,
             fill: 0.5,
-            strip: active_rect,
             geometry: geom,
         };
         let mut ctrl = PhoneEdgeSliderController::<()>::new();
@@ -1920,13 +1868,13 @@ mod tests {
         ctrl.begin_relative(0, contact(), 100 * MS, false);
         assert!(ctrl.shows_preview(0, true, 0.0, 100 * MS));
         assert!(!ctrl.shows_preview(0, false, 0.0, 100 * MS));
-        assert_eq!(ctrl.release(origin, viewport, 150 * MS, false), BrushSliderEvent::None);
+        assert_eq!(ctrl.release(origin, 150 * MS, false), BrushSliderEvent::None);
         assert_eq!(ctrl.next_deadline_ns(), None);
         assert!(!ctrl.shows_preview(0, true, 0.0, 150 * MS));
         assert!(ctrl.reveal_progress(0, 750 * MS) < 0.01);
 
         ctrl.begin_press(0, PhoneEdgeSliderHit::Track, contact(), 1000 * MS, false);
-        assert_eq!(ctrl.release(origin, viewport, 1020 * MS, false), BrushSliderEvent::None);
+        assert_eq!(ctrl.release(origin, 1020 * MS, false), BrushSliderEvent::None);
         let deadline = ctrl.next_deadline_ns().expect("track tap arms peek deadline");
         assert_eq!(deadline, 1020 * MS + PHONE_SLIDER_PEEK_HOLD_NS);
         assert!(ctrl.shows_preview(0, true, 0.0, deadline - MS));
@@ -1939,15 +1887,15 @@ mod tests {
         let rail_away = [10.0, 240.0];
         let rail_away_contact = BrushSliderContactSpec { pos: rail_away, ..contact() };
         ctrl.begin_press(0, PhoneEdgeSliderHit::Track, rail_away_contact, 1500 * MS, false);
-        let rail_moved = ctrl.move_pointer([rail_away[0], rail_away[1] - 30.0], viewport);
+        let rail_moved = ctrl.move_pointer([rail_away[0], rail_away[1] - 30.0]);
         assert!(matches!(rail_moved, BrushSliderEvent::Updated { value, commit: false, .. } if value > 24.0));
-        let rail_done = ctrl.release([rail_away[0], rail_away[1] - 30.0], viewport, 1540 * MS, false);
+        let rail_done = ctrl.release([rail_away[0], rail_away[1] - 30.0], 1540 * MS, false);
         assert!(matches!(rail_done, BrushSliderEvent::Updated { value, commit: true, .. } if value > 24.0));
         assert_eq!(ctrl.next_deadline_ns(), None);
         assert!(!ctrl.shows_preview(0, true, 0.0, 1540 * MS));
 
         ctrl.begin_press(0, PhoneEdgeSliderHit::Track, contact(), 2000 * MS, true);
-        assert_eq!(ctrl.release(origin, viewport, 2020 * MS, true), BrushSliderEvent::None);
+        assert_eq!(ctrl.release(origin, 2020 * MS, true), BrushSliderEvent::None);
         assert!(ctrl.shows_preview(0, true, 0.0, 2020 * MS));
         assert_eq!(ctrl.reveal_progress(0, 2020 * MS), 1.0);
         assert_eq!(ctrl.rect(0, Edge::Left, rest_rect, active_rect, 0.0, 2020 * MS), active_rect);
@@ -1993,8 +1941,8 @@ mod tests {
         let safe_rect = Rect::from_size(viewport);
         let rest_rect = Rect::new(-20.0, 220.0, 40.0, 192.0);
         let active_rect = Rect::new(8.0, 220.0, 40.0, 192.0);
-        let empty_layout = PhoneEdgeSliderLayout::compute(Rect::ZERO, safe_rect, 0.0, 96.0);
-        let rest_layout = PhoneEdgeSliderLayout::compute(rest_rect, safe_rect, 0.5, 96.0);
+        let empty_layout = PhoneEdgeSliderLayout::compute(Rect::ZERO, safe_rect, 0.0);
+        let rest_layout = PhoneEdgeSliderLayout::compute(rest_rect, safe_rect, 0.5);
         let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
         let rest_thumb_pt = [
             (rest_layout.drawn_thumb.max_x() - 2.0).max(1.0),
@@ -2006,7 +1954,7 @@ mod tests {
         let tile = BrushSliderTile { id: 0, binding: ToolbarNumericBinding::BrushSize };
 
         let mut ctrl = PhoneEdgeSliderController::<()>::new();
-        let active_geom = PhoneEdgeSliderLayout::compute(active_rect, safe_rect, initial_fill, 96.0).geometry;
+        let active_geom = PhoneEdgeSliderLayout::compute(active_rect, safe_rect, initial_fill).geometry;
         ctrl.begin_relative(
             0,
             BrushSliderContactSpec {
@@ -2016,18 +1964,17 @@ mod tests {
                 pos: rest_thumb_pt,
                 value: initial_value,
                 fill: initial_fill,
-                strip: active_rect,
                 geometry: active_geom,
             },
             100 * MS,
             false,
         );
-        assert_eq!(ctrl.release(rest_thumb_pt, viewport, 140 * MS, false), BrushSliderEvent::None);
+        assert_eq!(ctrl.release(rest_thumb_pt, 140 * MS, false), BrushSliderEvent::None);
         assert_eq!(ctrl.next_deadline_ns(), None);
 
         let t2 = 220 * MS;
         let mid_rect = ctrl.rect(0, Edge::Left, rest_rect, active_rect, 0.0, t2);
-        let mid_layout = PhoneEdgeSliderLayout::compute(mid_rect, safe_rect, 0.5, 96.0);
+        let mid_layout = PhoneEdgeSliderLayout::compute(mid_rect, safe_rect, 0.5);
         assert!(mid_rect.x > rest_rect.x);
         assert_eq!(
             ctrl.hit_test_press(&[mid_layout, empty_layout], &[rest_layout, empty_layout], mouse, rest_thumb_pt, t2),
@@ -2042,16 +1989,15 @@ mod tests {
                 pos: rest_thumb_pt,
                 value: initial_value,
                 fill: initial_fill,
-                strip: active_rect,
                 geometry: active_geom,
             },
             t2,
             false,
         );
-        let moved = ctrl.move_pointer([rest_thumb_pt[0], rest_thumb_pt[1] - 40.0], viewport);
+        let moved = ctrl.move_pointer([rest_thumb_pt[0], rest_thumb_pt[1] - 40.0]);
         assert!(matches!(moved, BrushSliderEvent::Updated { value, commit: false, .. } if value > initial_value));
         assert!(matches!(
-            ctrl.release([rest_thumb_pt[0], rest_thumb_pt[1] - 40.0], viewport, t2 + 40 * MS, false),
+            ctrl.release([rest_thumb_pt[0], rest_thumb_pt[1] - 40.0], t2 + 40 * MS, false),
             BrushSliderEvent::Updated { commit: true, .. }
         ));
 
@@ -2066,16 +2012,15 @@ mod tests {
                 pos: rest_rail_pt,
                 value: initial_value,
                 fill: initial_fill,
-                strip: active_rect,
                 geometry: active_geom,
             },
             1000 * MS,
             true,
         );
-        assert_eq!(ctrl.release(rest_rail_pt, viewport, 1020 * MS, true), BrushSliderEvent::None);
+        assert_eq!(ctrl.release(rest_rail_pt, 1020 * MS, true), BrushSliderEvent::None);
         let t3 = 1200 * MS;
         let popped_rect = ctrl.rect(0, Edge::Left, rest_rect, active_rect, 0.0, t3);
-        let popped_layout = PhoneEdgeSliderLayout::compute(popped_rect, safe_rect, 0.5, 96.0);
+        let popped_layout = PhoneEdgeSliderLayout::compute(popped_rect, safe_rect, 0.5);
         assert_eq!(popped_rect, active_rect);
         assert_eq!(
             ctrl.hit_test_press(&[popped_layout, empty_layout], &[rest_layout, empty_layout], mouse, rest_rail_pt, t3),
@@ -2090,13 +2035,12 @@ mod tests {
                 pos: rest_rail_pt,
                 value: initial_value,
                 fill: initial_fill,
-                strip: active_rect,
                 geometry: active_geom,
             },
             t3,
             true,
         );
-        let moved2 = ctrl.move_pointer([rest_rail_pt[0], rest_rail_pt[1] - 40.0], viewport);
+        let moved2 = ctrl.move_pointer([rest_rail_pt[0], rest_rail_pt[1] - 40.0]);
         assert!(matches!(moved2, BrushSliderEvent::Updated { value, commit: false, .. } if value > initial_value));
     }
 
@@ -2107,7 +2051,7 @@ mod tests {
         let numeric = ToolbarNumericBinding::BrushSize.numeric();
         let initial = 24.0_f32;
         let initial_fill = crate::components::number_row::resolve_slider_fill_and_text(&numeric, initial).0;
-        let layout = PhoneEdgeSliderLayout::compute(rest_rect, safe_rect, initial_fill, 96.0);
+        let layout = PhoneEdgeSliderLayout::compute(rest_rect, safe_rect, initial_fill);
         let cy = layout.drawn_thumb.y + layout.drawn_thumb.height * 0.5;
         let mut ctrl = PhoneEdgeSliderController::<u8>::new();
 
@@ -2121,7 +2065,6 @@ mod tests {
                 pos: [10.0, cy],
                 value: initial,
                 fill: initial_fill,
-                strip: rest_rect,
                 geometry: layout.geometry,
             },
             100_000_000,
@@ -2330,7 +2273,6 @@ mod tests {
                             safe_rect,
                             binding,
                             fill: 0.5,
-                            stretch_distance: 96.0,
                             bookmarks: &[],
                             thumb_transform: TransformId::ROOT,
                             state: Interaction::default(),
@@ -2471,7 +2413,6 @@ mod tests {
                                     safe_rect,
                                     binding,
                                     fill: 0.5,
-                                    stretch_distance: 96.0,
                                     bookmarks: &[],
                                     thumb_transform: TransformId::ROOT,
                                     state: Interaction::default(),
@@ -2588,7 +2529,6 @@ mod tests {
                             safe_rect,
                             binding,
                             fill: 0.5,
-                            stretch_distance: 96.0,
                             bookmarks: &[],
                             thumb_transform: TransformId::ROOT,
                             state: Interaction::default(),

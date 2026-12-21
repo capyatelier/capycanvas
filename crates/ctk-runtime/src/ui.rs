@@ -1112,6 +1112,17 @@ impl<App: CtkApp> UiLoop<App> {
             }
         }
     }
+    fn dispatch_due_timer(&mut self, now_ns: u64) -> bool {
+        if let Some(deadline_ns) = self.app.next_timer_ns()
+            && now_ns >= deadline_ns
+        {
+            let out = self.app.handle_input(AppInput::TimerTick { now_ns });
+            self.dispatch_input_outcome(out, now_ns, 0);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl<App: CtkApp> ModelApp for UiLoop<App> {
@@ -1143,12 +1154,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             self.apply_notify_outcome(out);
         }
         let now_ns = self.shared.now_ns();
-        if let Some(deadline_ns) = self.app.next_timer_ns()
-            && now_ns >= deadline_ns
-        {
-            let out = self.app.handle_input(AppInput::TimerTick { now_ns });
-            self.dispatch_input_outcome(out, now_ns, 0);
-        }
+        let _ = self.dispatch_due_timer(now_ns);
         self.shared.ui.set_menu_live(self.app.menu_live());
     }
 
@@ -1177,6 +1183,9 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         if !self.shared.shell.lifecycle().presents() {
             self.answer_queries(now_ns);
             return;
+        }
+        if self.dispatch_due_timer(now_ns) {
+            self.shared.ui.set_menu_live(self.app.menu_live());
         }
         let mut dirty = std::mem::take(&mut self.dirty);
         let latest_input_ns = std::mem::take(&mut self.latest_input_ns);
@@ -3013,5 +3022,87 @@ pub(crate) mod tests {
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join();
+    }
+
+    #[test]
+    fn web_frame_scheduler_fires_ui_timer_on_first_frame_at_deadline_after_early_lead_wake() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct StepClock(Arc<AtomicU64>);
+        impl crate::platform::RuntimeClock for StepClock {
+            fn now_ns(&self) -> u64 {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+
+        let period_ns = 16_666_667u64;
+        let t0 = 11_000_000_000u64;
+        let clock_ns = Arc::new(AtomicU64::new(t0));
+        let shared = Arc::new(SharedState::<u32>::with_clock(Arc::new(StepClock(Arc::clone(&clock_ns)))));
+        let scheduler = crate::platform::FrameScheduler::new(Arc::new(|| {}));
+        let (id, waker) = scheduler.register(crate::platform::UI_STAGE);
+        let (raw_ui_tx, ui_rx) = mpsc::channel();
+        let ui_tx = UiSender::new(raw_ui_tx, waker.clone());
+        let pending_start = Arc::new(std::sync::Mutex::new(None));
+        let pending_start_slot = Arc::clone(&pending_start);
+        let ui_slot = crate::platform::LoopSlot::new(waker, move |start| {
+            *pending_start_slot.lock().unwrap() = Some(start);
+            struct Detached;
+            impl crate::platform::ShellJoin for Detached {
+                fn join(self: Box<Self>) {}
+            }
+            Ok(Box::new(Detached) as Box<dyn crate::platform::ShellJoin>)
+        });
+        let (raw_comp_tx, _comp_rx) = mpsc::channel();
+        let app = ToyApp::new();
+        let timer_ticks = Arc::clone(&app.timer_ticks);
+        let _handle = start_ui_loop(
+            ui_slot,
+            app,
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()),
+            Arc::new(RecordingShell::default()),
+            Arc::new(crate::services::UnsupportedServices::default()),
+        )
+        .unwrap();
+        scheduler.start(id, pending_start.lock().unwrap().take().unwrap());
+
+        let mut requests = crate::platform::FrameRequests::default();
+        let deadline = t0 + 500_000_000;
+        ui_tx
+            .send(UiMsg::App(ToyQuery::ArmTimer(Some(deadline)), Delivery::Inline))
+            .unwrap();
+        assert!(scheduler.deliver());
+
+        clock_ns.store(t0 + period_ns, Ordering::Release);
+        let due_by = requests.due_by(clock_ns.load(Ordering::Acquire), period_ns);
+        let next = scheduler.frame(due_by);
+        assert_eq!(next, Some(deadline));
+        let triggers = requests.arm(next, due_by, period_ns);
+        let wake_at = triggers
+            .iter()
+            .find_map(|t| match *t {
+                crate::platform::Trigger::Timer(at) => Some(at),
+                _ => None,
+            })
+            .expect("timer trigger armed");
+        assert_eq!(wake_at, deadline - period_ns);
+
+        let early_wake = wake_at + 1_000_000;
+        clock_ns.store(early_wake, Ordering::Release);
+        requests.timer_fired();
+        let wake_due_by = requests.due_by(early_wake, period_ns);
+        assert!(scheduler.handle_due(wake_due_by));
+        assert!(timer_ticks.lock().unwrap().is_empty());
+
+        clock_ns.store(deadline, Ordering::Release);
+        let frame_due_by = requests.due_by(deadline, period_ns);
+        let after = scheduler.frame(frame_due_by);
+        assert_eq!(after, None);
+        assert_eq!(timer_ticks.lock().unwrap().as_slice(), &[deadline]);
     }
 }

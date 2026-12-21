@@ -68,7 +68,7 @@ impl DragVelocity {
 
 pub fn free_spec(spring: SpringParams) -> SettleSpec {
     SettleSpec { free: [f32::MIN, f32::MAX], below: Zone::Free, above: Zone::Free, detents: Vec::new(), snaps: SnapPoints::Range,
-        spring, fling_velocity: 0.0, deceleration: 0.0 }
+        spring, fling_velocity: 0.0, deceleration: 0.0, no_overshoot: false }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,6 +122,7 @@ pub struct SettleSpec {
     pub spring: SpringParams,
     pub fling_velocity: f32,
     pub deceleration: f32,
+    pub no_overshoot: bool,
 }
 
 impl SettleSpec {
@@ -137,7 +138,13 @@ impl SettleSpec {
             spring,
             fling_velocity,
             deceleration: 0.0,
+            no_overshoot: false,
         }
+    }
+
+    pub fn no_overshoot(mut self) -> Self {
+        self.no_overshoot = true;
+        self
     }
 
     pub fn with_edges(self, below: Zone, above: Zone) -> Self {
@@ -196,16 +203,21 @@ impl SettleSpec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct SpringRun { from: f32, target: f32, velocity: f32, start_ns: u64, spring: Curve, settle_ns: u64 }
+struct SpringRun { from: f32, target: f32, velocity: f32, start_ns: u64, spring: Curve, settle_ns: u64, no_overshoot: bool }
 
 impl SpringRun {
     fn new(spring: Curve, from: f32, target: f32, velocity: f32, start_ns: u64) -> Self {
-        Self::with_epsilon(spring, from, target, velocity, start_ns, AnimProp::Translation.settle_tolerance().0)
+        Self::with_epsilon(spring, from, target, velocity, start_ns, AnimProp::Translation.settle_tolerance().0, false)
     }
 
-    fn with_epsilon(spring: Curve, from: f32, target: f32, velocity: f32, start_ns: u64, epsilon: f32) -> Self {
+    fn with_epsilon(spring: Curve, from: f32, target: f32, velocity: f32, start_ns: u64, epsilon: f32, no_overshoot: bool) -> Self {
         let settle = spring.spring_settle_from(from - target, velocity, epsilon).unwrap_or(0.0);
-        Self { from, target, velocity, start_ns, spring, settle_ns: (settle * 1e9) as u64 }
+        let mut settle_ns = (settle * 1e9) as u64;
+        if no_overshoot && let Some(zero) = spring.spring_first_zero(from - target, velocity) {
+            let zero_ns = if zero.is_finite() && zero >= 0.0 { (zero as f64 * 1e9).ceil() as u64 } else { u64::MAX };
+            settle_ns = settle_ns.min(zero_ns);
+        }
+        Self { from, target, velocity, start_ns, spring, settle_ns, no_overshoot }
     }
 
     fn end_ns(&self) -> u64 { self.start_ns.saturating_add(self.settle_ns) }
@@ -213,13 +225,25 @@ impl SpringRun {
     fn state(&self, now_ns: u64) -> (f32, f32) {
         let elapsed = now_ns.saturating_sub(self.start_ns);
         if elapsed >= self.settle_ns { return (self.target, 0.0); }
-        self.spring.spring_state(self.from - self.target, self.velocity, elapsed as f32 * 1e-9)
-            .map_or((self.target, 0.0), |(d, v)| (self.target + d, v))
+        let d0 = self.from - self.target;
+        if self.no_overshoot && elapsed == 0 { return (self.from, self.velocity); }
+        let Some((d, v)) = self.spring.spring_state(d0, self.velocity, elapsed as f32 * 1e-9) else {
+            return (self.target, 0.0);
+        };
+        if !self.no_overshoot { return (self.target + d, v); }
+        if (d0 > 0.0 && d <= 0.0) || (d0 < 0.0 && d >= 0.0) {
+            return (self.target, 0.0);
+        }
+        if (d0 > 0.0 && d > d0) || (d0 < 0.0 && d < d0) {
+            return (self.from, 0.0);
+        }
+        let (lo, hi) = (self.from.min(self.target), self.from.max(self.target));
+        ((self.target + d).clamp(lo, hi), v)
     }
 
     fn toward(&self, target: f32, now_ns: u64) -> Self {
         let (from, velocity) = self.state(now_ns);
-        Self::new(self.spring, from, target, carried_toward(from, target, velocity), now_ns)
+        Self::with_epsilon(self.spring, from, target, carried_toward(from, target, velocity), now_ns, AnimProp::Translation.settle_tolerance().0, self.no_overshoot)
     }
 }
 
@@ -283,7 +307,16 @@ impl DragSettle {
             return self.target();
         }
         let handoff = self.release_handoff(spec, raw, device_ns, now_ns);
-        self.settle_from(spec, handoff.from[0], handoff.velocity[0], handoff.start_ns, reduced)
+        let start_ns = if spec.no_overshoot
+            && spec
+                .target(handoff.from[0], handoff.velocity[0])
+                .is_some_and(|target| carried_toward(handoff.from[0], target, handoff.velocity[0]) == 0.0)
+        {
+            now_ns
+        } else {
+            handoff.start_ns
+        };
+        self.settle_from(spec, handoff.from[0], handoff.velocity[0], start_ns, reduced)
     }
 
     pub fn settle_from(&mut self, spec: &SettleSpec, offset: f32, velocity: f32, now_ns: u64, reduced: bool) -> f32 {
@@ -325,7 +358,8 @@ impl DragSettle {
 
     fn spring_with(&mut self, spec: &SettleSpec, [from, target]: [f32; 2], velocity: f32, now_ns: u64, reduced: bool, epsilon: f32) {
         let (spring, velocity) = spec.zone_at(from).rebound(spec.spring, from - target, velocity);
-        let run = SpringRun::with_epsilon(spring, from, target, velocity, now_ns, epsilon);
+        let velocity = if spec.no_overshoot { carried_toward(from, target, velocity) } else { velocity };
+        let run = SpringRun::with_epsilon(spring, from, target, velocity, now_ns, epsilon, spec.no_overshoot);
         self.phase = if reduced || run.settle_ns == 0 { Phase::Rest(target) } else { Phase::Spring(run) };
     }
 
@@ -886,7 +920,7 @@ mod tests {
     fn scroll() -> SettleSpec {
         let edge = Zone::Resist { max_travel: 600.0, stiffness: RUBBER_BAND };
         SettleSpec { free: [0.0, 1000.0], below: edge, above: edge, detents: Vec::new(), snaps: SnapPoints::Range,
-            spring: SpringParams::new(1.0, 0.5, 500.0), fling_velocity: 400.0, deceleration: 4.2 }
+            spring: SpringParams::new(1.0, 0.5, 500.0), fling_velocity: 400.0, deceleration: 4.2, no_overshoot: false }
     }
 
     fn snaps(points: Vec<f32>) -> SettleSpec { SettleSpec { snaps: SnapPoints::Points(points), ..scroll() } }
@@ -1282,5 +1316,133 @@ mod tests {
             assert!(track.progress(end, vp[0]) > 0.0, "{name}");
             assert_eq!(track.pointer_both_edges(&ev(crate::PointerPhase::Up, end, 120 * MS), true, [0.0, 0.0], blocked), want, "{name}");
         }
+    }
+
+    #[test]
+    fn no_overshoot_clamps_high_velocity_fling_at_stop_with_continuous_velocity_while_default_overshoots() {
+        let plain = SettleSpec::stops(vec![-390.0, 0.0, 390.0], CAROUSEL_SPRING, 300.0);
+        let clamped = plain.clone().no_overshoot();
+        let curve = CAROUSEL_SPRING.curve();
+        let start = 100 * MS;
+
+        for (from, velocity, stop) in [(-320.0f32, -4000.0f32, -390.0f32), (320.0f32, 4000.0f32, 390.0f32)] {
+            let mut plain_settle = DragSettle::at(from);
+            assert_eq!(plain_settle.settle_from(&plain, from, velocity, start, false), stop);
+            let mut plain_overshot = false;
+            for step in 1..=200u64 {
+                let sample = plain_settle.sample(start + step * MS);
+                if (stop < from && sample < stop - 1.0) || (stop > from && sample > stop + 1.0) {
+                    plain_overshot = true;
+                    break;
+                }
+            }
+            assert!(plain_overshot, "default CAROUSEL_SPRING fling must remain unchanged and overshoot {stop}");
+
+            let mut no_over = DragSettle::at(from);
+            assert_eq!(no_over.settle_from(&clamped, from, velocity, start, false), stop);
+            let zero_s = curve.spring_first_zero(from - stop, velocity).expect("fast fling crosses target");
+            let zero_ns = (zero_s as f64 * 1e9).ceil() as u64;
+            let end = start + zero_ns;
+            let (lo, hi) = (from.min(stop), from.max(stop));
+
+            assert_eq!(no_over.sample(start), from);
+            assert!((no_over.motion_velocity(start) - velocity).abs() < 1e-3);
+
+            let mut prev_pos = from;
+            let mut prev_vel = velocity;
+            let mut t = start + MS;
+            while t < end {
+                let dt = (t - start) as f32 * 1e-9;
+                let (exp_d, exp_v) = curve.spring_state(from - stop, velocity, dt).unwrap();
+                let pos = no_over.sample(t);
+                let vel = no_over.motion_velocity(t);
+                assert!(no_over.settling(t));
+                assert!(pos >= lo && pos <= hi, "out of bounds at dt={dt}: {pos} not in [{lo}, {hi}]");
+                if stop < from {
+                    assert!(pos <= prev_pos + 1e-5, "non-monotonic toward {stop}: {pos} > {prev_pos}");
+                } else {
+                    assert!(pos >= prev_pos - 1e-5, "non-monotonic toward {stop}: {pos} < {prev_pos}");
+                }
+                assert!((pos - (stop + exp_d)).abs() < 1e-3, "position mismatch before stop: {pos} vs {}", stop + exp_d);
+                assert!((vel - exp_v).abs() < 1e-2, "velocity mismatch before stop: {vel} vs {exp_v}");
+                assert!((vel - prev_vel).abs() < 250.0, "velocity jump before stop: {prev_vel} -> {vel}");
+                prev_pos = pos;
+                prev_vel = vel;
+                t += MS;
+            }
+
+            assert!(no_over.settling(end - 1));
+            let just_before = no_over.sample(end - 1);
+            assert!(just_before >= lo && just_before <= hi);
+            assert!(!no_over.settling(end));
+            assert_eq!(no_over.sample(end), stop);
+            assert_eq!(no_over.motion_velocity(end), 0.0);
+            assert!(no_over.finish(end));
+            assert!(!no_over.finish(end));
+        }
+
+        for (name, spring, from, vel, stop) in [
+            ("underdamped", SpringParams::new(0.5, 0.5, 500.0), -200.0f32, -1000.0f32, -390.0f32),
+            ("overdamped", SpringParams::new(1.5, 0.5, 500.0), -340.0f32, -6000.0f32, -390.0f32),
+        ] {
+            let spec = SettleSpec::stops(vec![-390.0, 0.0, 390.0], spring, 300.0).no_overshoot();
+            let zero_s = spring.curve().spring_first_zero(from - stop, vel).expect(name);
+            let zero_ns = (zero_s as f64 * 1e9).ceil() as u64;
+            let mut settle = DragSettle::at(from);
+            assert_eq!(settle.settle_from(&spec, from, vel, start, false), stop, "{name}");
+            let (lo, hi) = (from.min(stop), from.max(stop));
+            for step in 0..=80u64 {
+                let sample = settle.sample(start + step * MS);
+                assert!(sample >= lo && sample <= hi, "{name} overshot at {step}ms: {sample}");
+            }
+            assert!(!settle.settling(start + zero_ns), "{name} should finish at zero crossing");
+            assert_eq!(settle.sample(start + zero_ns), stop, "{name}");
+        }
+
+        let mut at_stop = DragSettle::at(-390.0);
+        assert_eq!(at_stop.settle_from(&clamped, -390.0, -2000.0, start, false), -390.0);
+        assert!(!at_stop.settling(start));
+        assert_eq!(at_stop.sample(start), -390.0);
+
+        let mut away = DragSettle::at(-50.0);
+        assert_eq!(away.settle_from(&clamped, -50.0, -200.0, start, false), 0.0);
+        for step in 0..=300u64 {
+            let sample = away.sample(start + step * MS);
+            assert!((-50.0..=0.0).contains(&sample), "velocity away from stop left bounds: {sample}");
+        }
+        assert_eq!(away.sample(start + 1_000 * MS), 0.0);
+    }
+
+    #[test]
+    fn no_overshoot_short_sub_fling_release_moves_toward_home_on_first_frame_without_pause() {
+        let spec = SettleSpec::stops(vec![-390.0, 0.0, 390.0], CAROUSEL_SPRING, 300.0).no_overshoot();
+        let t0 = 100 * MS;
+
+        let mut settle = DragSettle::at(0.0);
+        let _ = settle.press_at(t0, t0);
+        let _ = settle.drag_at(&spec, -10.0, t0 + 40 * MS, t0 + 40 * MS, false);
+        let release_ns = t0 + 41 * MS;
+        assert_eq!(settle.release_at(&spec, Some(-10.0), release_ns, release_ns, false), 0.0);
+        assert_eq!(settle.sample(release_ns), -10.0);
+        let s16 = settle.sample(release_ns + 16 * MS);
+        let s32 = settle.sample(release_ns + 32 * MS);
+        let s48 = settle.sample(release_ns + 48 * MS);
+        assert!(s16 > -10.0 && s16 < 0.0, "expected immediate return toward 0 at 16ms, got {s16}");
+        assert!(s32 > s16 && s48 > s32 && s48 <= 0.0, "expected monotonic return: {s16}, {s32}, {s48}");
+
+        let mut pos_settle = DragSettle::at(0.0);
+        let _ = pos_settle.press_at(t0, t0);
+        let _ = pos_settle.drag_at(&spec, 10.0, t0 + 40 * MS, t0 + 40 * MS, false);
+        assert_eq!(pos_settle.release_at(&spec, Some(10.0), release_ns, release_ns, false), 0.0);
+        let p16 = pos_settle.sample(release_ns + 16 * MS);
+        let p32 = pos_settle.sample(release_ns + 32 * MS);
+        assert!(p16 < 10.0 && p16 > 0.0, "expected immediate return toward 0 at 16ms, got {p16}");
+        assert!(p32 < p16 && p32 >= 0.0, "expected monotonic return: {p16}, {p32}");
+
+        let mut inward = DragSettle::at(-200.0);
+        assert_eq!(inward.settle_from(&spec, -200.0, -400.0, release_ns, false), -390.0);
+        assert!((inward.motion_velocity(release_ns) - -400.0).abs() < 1e-3);
+        let i16 = inward.sample(release_ns + 16 * MS);
+        assert!((-390.0..-200.0).contains(&i16));
     }
 }

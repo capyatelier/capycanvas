@@ -215,6 +215,8 @@ pub struct PhoneState {
     pub last_workspace_switch: Option<PhoneWorkspaceSwitchEvent>,
     #[serde(skip)]
     pub(crate) workspace_switch_seq: u64,
+    #[serde(skip)]
+    pub settings_bar_reference: Option<Box<crate::CanvasBarView>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -282,6 +284,8 @@ pub struct PhoneBarView {
     pub capy: std::sync::Arc<str>,
     pub menu: std::sync::Arc<str>,
     pub tool_settings_bar: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_bar_reference: Option<Box<crate::CanvasBarView>>,
 }
 
 impl crate::UiState {
@@ -294,12 +298,16 @@ impl crate::UiState {
         let grid = self.effective_phone_grid();
         let tiles = self.phone_tiles_for_grid(&grid);
         let tools = tiles.iter().filter_map(|tile| tile.tile.clone()).collect();
+        let settings_bar_reference = self.settings_bar.is_none()
+            .then(|| self.phone.settings_bar_reference.clone())
+            .flatten();
         Some(PhoneBarView {
             tiles,
             tools,
             capy: self.localization.text(crate::MessageId::WORKSPACE_HEADER_CAPY),
             menu: self.localization.text(crate::MessageId::MENU_MAIN_MENU),
             tool_settings_bar: grid.tool_settings_bar,
+            settings_bar_reference,
         })
     }
 
@@ -757,10 +765,6 @@ impl PhoneLayout {
     pub const ANDROID_EXCLUSION_BUDGET: f32 = 200.0;
     pub const ANDROID_THUMB_BAND: f32 = 48.0;
     pub const SLIDERS: [ToolbarControl; 2] = [ToolbarControl::BrushSizeSlider, ToolbarControl::BrushStrengthSlider];
-
-    pub fn slider_stretch_distance(&self) -> f32 {
-        2.0 * self.tile
-    }
 
     pub fn window_pill(&self) -> Option<Bounds> {
         self.window_pills[1].or(self.window_pills[0])
@@ -1658,13 +1662,7 @@ impl PhoneLayout {
             Self::pack_grid(count, max_cols, viewport, landscape, swapped, safe, content, window_pills)
         };
 
-        let slider_edge = if !landscape {
-            if swapped { Edge::Right } else { Edge::Left }
-        } else if swapped {
-            Edge::Left
-        } else {
-            Edge::Right
-        };
+        let slider_edge = if swapped { Edge::Left } else { Edge::Right };
         let sliders_peek = !landscape;
 
         let min_pair_h = Self::SLIDER_MIN_LENGTH * 2.0 + Self::SLIDER_GAP;
@@ -2146,8 +2144,9 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
             }
         }
         let list = crate::ContextMenu { title: primary.title.clone(), sections };
-        let commands = [crate::CommandId::Gallery, crate::CommandId::Settings]
-            .into_iter()
+        let commands = phone_menu_footer_commands(self.state().platform)
+            .iter()
+            .copied()
             .filter(|id| self.state().command_available(*id))
             .map(|id| {
                 let command = self.command(id);
@@ -2174,11 +2173,22 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
             Some(crate::UiAction::Phone { action: PhoneAction::MenuOpen { page: crate::MenuPageId::OneFingerDrag } }) => {
                 (Some("finger-draw"), None)
             }
-            Some(crate::UiAction::Invoke { command }) => (self.command(*command).icon, None),
+            Some(crate::UiAction::Invoke { command }) => (
+                self.command(*command).icon,
+                (*command == crate::CommandId::Fullscreen).then(|| self.command(*command).selected),
+            ),
             _ => (None, None),
         };
+        let tooltip = item.tooltip.or_else(|| match &item.action {
+            Some(crate::UiAction::Invoke { command }) => {
+                let tip = &self.command(*command).tooltip;
+                (!tip.is_empty()).then(|| tip.clone().into())
+            }
+            _ => (!item.label.is_empty()).then(|| item.label.clone().into()),
+        });
         crate::ContextMenuItem {
             icon: icon.map(|icon| format!("layer-{icon}-symbolic").into()),
+            tooltip,
             selected,
             ..item
         }
@@ -2214,6 +2224,14 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
             choices,
             options,
         })
+    }
+}
+
+pub(crate) fn phone_menu_footer_commands(platform: crate::Platform) -> &'static [crate::CommandId] {
+    if platform.web() {
+        &[crate::CommandId::Gallery, crate::CommandId::Settings, crate::CommandId::Fullscreen]
+    } else {
+        &[crate::CommandId::Gallery, crate::CommandId::Settings]
     }
 }
 

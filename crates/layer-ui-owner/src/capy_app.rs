@@ -5394,4 +5394,291 @@ mod tests {
         run_samples(7, &slow_samples, (520, [196.0, 94.0]), &mut now_ns, &mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, &mut router, &mut scene_seq);
         assert_eq!(snap.layout.workspace_id.as_deref(), Some("builtin:workspace:painter"));
     }
+
+    struct PhoneGalleryHarness {
+        clock_ns: Arc<std::sync::atomic::AtomicU64>,
+        scheduler: ctk_runtime::platform::FrameScheduler,
+        requests: ctk_runtime::platform::FrameRequests,
+        router: ctk_runtime::router::InputRouter,
+        action_rx: mpsc::Receiver<CapyAction>,
+        tile_center: [f32; 2],
+        expected_item: layer_ui::gallery::GalleryItemKey,
+        _handle: Box<dyn ctk_runtime::platform::ShellJoin>,
+    }
+
+    impl PhoneGalleryHarness {
+        const PERIOD_NS: u64 = 16_666_667;
+
+        fn web_ts(time_ms: f64) -> u64 {
+            ((time_ms + 1_000.0) * 1_000_000.0).round() as u64
+        }
+
+        fn new(platform: layer_ui::Platform, t0: u64) -> Self {
+            use ctk_runtime::platform::{FrameRequests, FrameScheduler, LoopSlot, RuntimeClock, ShellJoin, UI_STAGE};
+            use ctk_runtime::router::InputRouter;
+            use ctk_runtime::state::{
+                CompMsg, CompSender, Delivery, SharedState, ShellLayout, ShellUiSender, SurfaceSize, UiMsg, UiSender,
+            };
+            use ctk_runtime::ui::start_ui_loop;
+            use layer_ui::gallery::{
+                CloudState, FolderId, GalleryDrawing, GalleryEntryId, GalleryItem, GalleryItemKey, GalleryPathSegment,
+                GalleryRef, GalleryView, ScreenMode,
+            };
+            use layer_ui::{UiSnapshot, WorkspacePreset};
+            use layer_ui_app::TargetQuery;
+            use std::sync::atomic::AtomicU64;
+
+            struct StepClock(Arc<AtomicU64>);
+            impl RuntimeClock for StepClock {
+                fn now_ns(&self) -> u64 {
+                    self.0.load(Ordering::Acquire)
+                }
+            }
+            struct DetachedJoin;
+            impl ShellJoin for DetachedJoin {
+                fn join(self: Box<Self>) {}
+            }
+
+            let viewport = [390.0_f32, 844.0_f32];
+            let (_session, mut snap, _seq) =
+                measured_preset(viewport, platform, WorkspacePreset::initial(platform, true), 2.0);
+            let entry = GalleryRef {
+                folder: FolderId::primary(),
+                entry: GalleryEntryId::new("Sketch 1.capy").unwrap(),
+            };
+            let item = GalleryItem::Drawing(GalleryDrawing {
+                id: entry.clone(),
+                name: "Sketch 1".into(),
+                stack: None,
+                canvas_size: Some([1920, 1080]),
+                modified_ms: 1,
+                bytes: 1024,
+                cloud: CloudState::Local,
+                on_this_device: false,
+                open_tab: None,
+                deleted_ms: None,
+                original_stack: None,
+                has_import_report: false,
+                has_import_notes: false,
+                importing: false,
+            });
+            snap.gallery = Arc::new(GalleryView {
+                screen: ScreenMode::Gallery,
+                path: vec![GalleryPathSegment { label: "Drawings".into(), link: None }],
+                items: vec![item],
+                ..Default::default()
+            });
+            let expected_item = GalleryItemKey::Drawing { target: entry };
+            let clock_ns = Arc::new(AtomicU64::new(t0));
+            let shared = Arc::new(SharedState::<UiSnapshot>::with_clock(Arc::new(StepClock(
+                Arc::clone(&clock_ns),
+            ))));
+            let layout = ShellLayout {
+                geometry_epoch: 1,
+                size: SurfaceSize::Logical([viewport[0] as u32, viewport[1] as u32]),
+                scale: 2.0,
+                configured: true,
+                activated: true,
+                ..ShellLayout::default()
+            };
+            shared.shell.layout.store(Arc::new(layout.clone()));
+
+            let scheduler = FrameScheduler::new(Arc::new(|| {}));
+            let (id, waker) = scheduler.register(UI_STAGE);
+            let (raw_ui_tx, ui_rx) = mpsc::channel();
+            let ui_tx = UiSender::new(raw_ui_tx, waker.clone());
+            let pending_start = Arc::new(std::sync::Mutex::new(None));
+            let pending_start_slot = Arc::clone(&pending_start);
+            let ui_slot = LoopSlot::new(waker, move |start| {
+                *pending_start_slot.lock().unwrap() = Some(start);
+                Ok(Box::new(DetachedJoin) as Box<dyn ShellJoin>)
+            });
+            let (raw_comp_tx, comp_rx) = mpsc::channel();
+            let (action_tx, action_rx) = mpsc::channel();
+            let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+            let handle = start_ui_loop(
+                ui_slot,
+                CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default())),
+                Arc::clone(&shared),
+                ui_tx.clone(),
+                ui_rx,
+                CompSender::new(raw_comp_tx.clone(), Arc::new(TestNoopWaker)),
+                Box::new(|_, _, _| Box::new(TestNoopA11y)),
+                Arc::new(TestActionSink(action_tx)),
+                Arc::new(TestNoopShell),
+                Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+            )
+            .unwrap();
+            scheduler.start(id, pending_start.lock().unwrap().take().unwrap());
+
+            let router = InputRouter::new(
+                shared.runtime_core(),
+                CompSender::new(raw_comp_tx, Arc::new(TestNoopWaker)),
+                ShellUiSender::from_ui_tx(ui_tx.clone()),
+            );
+            let requests = FrameRequests::default();
+
+            ui_tx
+                .send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure::from_layout(&layout, 1, false, t0)))
+                .unwrap();
+            ui_tx.send(UiMsg::Snapshot(Arc::new(snap))).unwrap();
+            assert!(scheduler.deliver());
+            let _ = scheduler.frame(requests.due_by(t0, Self::PERIOD_NS));
+
+            let frame = comp_rx
+                .try_iter()
+                .filter_map(|msg| match msg {
+                    CompMsg::Scene { frame, .. } => Some(frame),
+                    _ => None,
+                })
+                .last()
+                .expect("initial gallery frame");
+            shared.ui.present_frame(&frame);
+            ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq }).unwrap();
+
+            let (reply_tx, reply_rx) = mpsc::channel();
+            ui_tx
+                .send(UiMsg::App(CapyUiEvent::QueryTarget(TargetQuery::GalleryItem(0), reply_tx), Delivery::AfterRender))
+                .unwrap();
+            assert!(scheduler.deliver());
+            let _ = scheduler.frame(requests.due_by(t0, Self::PERIOD_NS));
+            let tile_rect = reply_rx.recv().unwrap().expect("gallery tile rect");
+            let tile_center = [tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5];
+            action_rx.try_iter().for_each(drop);
+
+            Self {
+                clock_ns,
+                scheduler,
+                requests,
+                router,
+                action_rx,
+                tile_center,
+                expected_item,
+                _handle: handle,
+            }
+        }
+
+        fn send_touch(&mut self, phase: PointerPhase, pos: [f32; 2], event_ns: u64, receipt_ns: u64) {
+            use ctk_runtime::router::{InputTimestamp, RouterInput, TouchInput};
+            self.clock_ns.store(receipt_ns, Ordering::Release);
+            self.router.handle(
+                RouterInput::TouchSample {
+                    scale: 2.0,
+                    contact: TouchInput {
+                        slot: 1,
+                        phase,
+                        position_logical: Some(pos),
+                        press_grant: None,
+                        time: InputTimestamp::new(event_ns, receipt_ns),
+                    },
+                },
+                |_| {},
+            );
+            self.router.handle(RouterInput::TouchFrame, |_| {});
+            assert!(self.scheduler.deliver());
+        }
+
+        fn take_start_select(&self) -> Vec<layer_ui::gallery::GalleryItemKey> {
+            use layer_ui::gallery::GalleryAction;
+            self.action_rx
+                .try_iter()
+                .filter_map(|CapyAction(msg)| match msg {
+                    OwnerMsg::DispatchAsync {
+                        action: UiAction::Gallery { action: GalleryAction::StartSelecting { item } },
+                        ..
+                    } => Some(item),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn phone_gallery_touch_hold_starts_selecting_through_web_frame_scheduler_and_native_hosts() {
+        use ctk_runtime::platform::Trigger;
+        use layer_ui::Platform;
+
+        let ms = 1_000_000u64;
+        for (platform, send_late_jitter) in [
+            (Platform::Web, false),
+            (Platform::Web, true),
+            (Platform::Android, false),
+            (Platform::Ios, false),
+        ] {
+            let mut h = PhoneGalleryHarness::new(platform, PhoneGalleryHarness::web_ts(10_000.0));
+            let down_receipt_ns = PhoneGalleryHarness::web_ts(10_100.0);
+            let down_event_ns = PhoneGalleryHarness::web_ts(10_098.0);
+            h.send_touch(PointerPhase::Down, h.tile_center, down_event_ns, down_receipt_ns);
+            assert!(h.take_start_select().is_empty());
+
+            let raf1 = down_receipt_ns + PhoneGalleryHarness::PERIOD_NS;
+            h.clock_ns.store(raf1, Ordering::Release);
+            let due1 = h.requests.due_by(raf1, PhoneGalleryHarness::PERIOD_NS);
+            let next = h.scheduler.frame(due1);
+            let hold_deadline = down_event_ns + ctk::LONG_PRESS_NS;
+            assert_eq!(next, Some(hold_deadline));
+            let triggers = h.requests.arm(next, due1, PhoneGalleryHarness::PERIOD_NS);
+            let wake_at = triggers
+                .iter()
+                .find_map(|t| match *t {
+                    Trigger::Timer(at) => Some(at),
+                    _ => None,
+                })
+                .expect("hold wake timer");
+            assert_eq!(wake_at, hold_deadline - PhoneGalleryHarness::PERIOD_NS);
+
+            if send_late_jitter {
+                let jitter_ns = hold_deadline + 2 * ms;
+                h.send_touch(PointerPhase::Move, [h.tile_center[0] + 0.2, h.tile_center[1] + 0.1], jitter_ns, jitter_ns);
+                assert_eq!(h.take_start_select(), vec![h.expected_item.clone()]);
+            } else {
+                let early_wake = wake_at + ms;
+                h.clock_ns.store(early_wake, Ordering::Release);
+                h.requests.timer_fired();
+                assert!(h.scheduler.handle_due(h.requests.due_by(early_wake, PhoneGalleryHarness::PERIOD_NS)));
+                assert!(h.take_start_select().is_empty());
+
+                h.clock_ns.store(hold_deadline, Ordering::Release);
+                let _ = h.scheduler.frame(h.requests.due_by(hold_deadline, PhoneGalleryHarness::PERIOD_NS));
+                assert_eq!(h.take_start_select(), vec![h.expected_item.clone()]);
+            }
+        }
+    }
+
+    #[test]
+    fn web_touch_lag_repros_preserve_event_time_in_gallery_hold_recognition() {
+        use layer_ui::Platform;
+
+        let run_case = |events: &[(PointerPhase, [f32; 2], f64, f64)]| {
+            let mut h = PhoneGalleryHarness::new(Platform::Web, PhoneGalleryHarness::web_ts(9_000.0));
+            let origin = h.tile_center;
+            for &(phase, delta, event_ms, receipt_ms) in events {
+                h.send_touch(
+                    phase,
+                    [origin[0] + delta[0], origin[1] + delta[1]],
+                    PhoneGalleryHarness::web_ts(event_ms),
+                    PhoneGalleryHarness::web_ts(receipt_ms),
+                );
+            }
+            (h.take_start_select(), h.expected_item)
+        };
+
+        let (selected, _) = run_case(&[
+            (PointerPhase::Down, [0.0, 0.0], 10_000.0, 10_000.0),
+            (PointerPhase::Up, [0.0, 0.0], 10_200.0, 10_510.0),
+        ]);
+        assert!(selected.is_empty());
+
+        let (selected, _) = run_case(&[
+            (PointerPhase::Down, [0.0, 0.0], 10_000.0, 10_000.0),
+            (PointerPhase::Move, [0.0, 40.0], 10_200.0, 10_510.0),
+        ]);
+        assert!(selected.is_empty());
+
+        let (selected, expected) = run_case(&[
+            (PointerPhase::Down, [0.0, 0.0], 10_000.0, 10_300.0),
+            (PointerPhase::Up, [0.0, 0.0], 10_501.0, 10_501.0),
+        ]);
+        assert_eq!(selected, vec![expected]);
+    }
 }

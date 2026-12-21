@@ -503,6 +503,7 @@ pub type DrawerPanelMeasure<'a> = &'a dyn Fn(Panel, f32, &CapyMetrics) -> (f32, 
 pub struct DrawerContentMeasure<'a> {
     pub properties: Option<&'a layer_ui::LayerPropertiesView>,
     pub palette_cells: Option<usize>,
+    pub palette_history_expanded: bool,
     pub drawer_picker: Option<&'a layer_ui::DrawerPickerView>,
     pub panel_measure: Option<DrawerPanelMeasure<'a>>,
 }
@@ -526,11 +527,30 @@ fn palettes_drawer_fallback_width(drawer: &ContentDrawer, scale: layer_ui::Drawe
     }
 }
 
-fn palettes_min_usable_height(col_width: f32, m: &CapyMetrics) -> f32 {
+fn palettes_extra_history_height(col_width: f32, m: &CapyMetrics, history_expanded: bool) -> f32 {
+    if history_expanded {
+        3.0 * super::charts::PalettePanelRects::grid(col_width, m).pitch as f32
+    } else {
+        0.0
+    }
+}
+
+fn palettes_full_height(col_width: f32, m: &CapyMetrics, content: DrawerContentMeasure<'_>) -> f32 {
+    let grid = super::charts::PalettePanelRects::grid(col_width, m);
+    let cells = content.palette_cells.unwrap_or(1).max(1);
+    let rows = grid.rows_for_cells(cells).max(layer_ui::PaletteGridLayout::VIEWPORT_MIN_ROWS);
+    let (base, _) = super::charts::PalettePanelRects::measured_height_for_rows(grid, rows, m);
+    let extra_history = palettes_extra_history_height(col_width, m, content.palette_history_expanded);
+    (base + extra_history).max(palettes_min_usable_height(col_width, m, content.palette_history_expanded))
+}
+
+fn palettes_min_usable_height(col_width: f32, m: &CapyMetrics, history_expanded: bool) -> f32 {
     let footer = super::charts::PaletteInfoRects::height(m);
-    let row = super::charts::PalettePanelRects::grid(col_width, m).height_for_rows(1) as f32;
+    let grid = super::charts::PalettePanelRects::grid(col_width, m);
+    let hist_rows = if history_expanded { 4 } else { 1 };
     let saved_one_row = m.spacing.panel_inset * 2.0
-        + row * 2.0
+        + grid.height_for_rows(hist_rows) as f32
+        + grid.height_for_rows(1) as f32
         + 4.0 * m.spacing.md
         + 2.0 * m.spacing.separator
         + footer;
@@ -544,7 +564,7 @@ fn palettes_min_usable_height(col_width: f32, m: &CapyMetrics) -> f32 {
 }
 
 fn color_column_min_height(col_width: f32, m: &CapyMetrics, has_color: bool, hdr: bool) -> f32 {
-    let palettes = palettes_min_usable_height(col_width, m);
+    let palettes = palettes_min_usable_height(col_width, m, false);
     if has_color {
         layer_ui::ColorPanelLayout::height_for_width(0.0, hdr).minimum
             + 2.0 * m.spacing.panel_inset
@@ -603,6 +623,15 @@ pub fn drawer_content_scale(
     Some(layer_ui::DrawerScale::from_factor(fitted))
 }
 
+fn palettes_drawer_width(drawer: &ContentDrawer, metrics: &CapyMetrics, placed_width: Option<f32>) -> f32 {
+    placed_width.unwrap_or_else(|| {
+        metrics.drawer.tile_scale.map_or_else(
+            || layer_ui::DrawerScale::ONE.color_drawer_width(),
+            |scale| palettes_drawer_fallback_width(drawer, scale),
+        )
+    })
+}
+
 fn drawer_body_heights(
     drawer: &ContentDrawer,
     layout: &DockLayout,
@@ -645,9 +674,9 @@ fn drawer_body_heights(
         let h = super::charts::PropertyPanelLayout::measured_height(props, inner, metrics);
         [h, h]
     } else if page == Panel::Palettes
-        && let (Some(scale), Some(cells)) = (metrics.drawer.tile_scale, content.palette_cells)
+        && let Some(cells) = content.palette_cells
     {
-        let width = placed_width.unwrap_or_else(|| palettes_drawer_fallback_width(drawer, scale));
+        let width = palettes_drawer_width(drawer, metrics, placed_width);
         let grid = super::charts::PalettePanelRects::grid(width, metrics);
         let (scaled_natural, scaled_scroll) = super::charts::PalettePanelRects::measured_height(grid, cells, metrics);
         let scaled_least = (scaled_scroll.fixed_height
@@ -657,15 +686,24 @@ fn drawer_body_heights(
     } else {
         layout.measurements.iter().find(|m| m.panel == page && m.content_height > 0.0)
             .map_or_else(|| {
-                if page == Panel::Palettes && let Some(scale) = metrics.drawer.tile_scale {
-                    let width = placed_width.unwrap_or_else(|| palettes_drawer_fallback_width(drawer, scale));
+                if page == Panel::Palettes {
+                    let width = palettes_drawer_width(drawer, metrics, placed_width);
                     let grid = super::charts::PalettePanelRects::grid(width, metrics);
-                    let (h, _) = super::charts::PalettePanelRects::measured_height_for_rows(
+                    let (least, _) = super::charts::PalettePanelRects::measured_height_for_rows(
                         grid,
                         layer_ui::PaletteGridLayout::VIEWPORT_MIN_ROWS,
                         metrics,
                     );
-                    return [h, h];
+                    let (natural, _) = super::charts::PalettePanelRects::measured_height_for_rows(
+                        grid,
+                        if metrics.drawer.tile_scale.is_some() {
+                            layer_ui::PaletteGridLayout::VIEWPORT_MIN_ROWS
+                        } else {
+                            layer_ui::PaletteGridLayout::VIEWPORT_MAX_ROWS
+                        },
+                        metrics,
+                    );
+                    return [least, natural];
                 }
                 [metrics.drawer_min_body_height; 2]
             }, |m| {
@@ -697,7 +735,16 @@ fn drawer_body_heights(
                 [metrics.drawer_scaled(m.minimum_content_height()), metrics.drawer_scaled(m.content_height)]
             })
     };
-    [least.min(natural).max(floor), natural.max(floor)]
+    let extra_history = if page == Panel::Palettes {
+        palettes_extra_history_height(
+            palettes_drawer_width(drawer, metrics, placed_width),
+            metrics,
+            content.palette_history_expanded,
+        )
+    } else {
+        0.0
+    };
+    [(least + extra_history).min(natural + extra_history).max(floor), (natural + extra_history).max(floor)]
 }
 
 pub fn resolve_drawer_placement(
@@ -786,30 +833,216 @@ pub fn drawer_panel_bodies(
             },
         );
         columns.push(col);
-        if panels.is_empty() || col.width < 1.0 || col.height < 1.0 { continue; }
-        let body = |panel| drawer_body_height(drawer, layout, panel, m, content, Some(col.width));
-        let available = (col.height - m.spacing.sm * panels.len().saturating_sub(1) as f32).max(0.0);
-        let color = panels.contains(&Panel::Color).then(|| {
-            let [least, beside] = panels.iter().filter(|&&p| p != Panel::Color)
-                .map(|&p| drawer_body_heights(drawer, layout, p, m, content, Some(col.width))).fold([0.0; 2], |sum, h| [sum[0] + h[0], sum[1] + h[1]]);
-            let inset = 2.0 * m.spacing.panel_inset;
-            let wheel = layer_ui::ColorPanelLayout::fit_wheel_scaled(0.0, 0.0, 0.0, hdr, 128.0, m.drawer.tile_scale).map_or(0.0, |fit| fit.height.ceil() + inset);
-            let drawable = layer_ui::ColorPanelLayout::height_for_width(0.0, hdr).minimum + inset;
-            (beside, (available - beside).max(wheel.min(available - least)).max(drawable).min(available))
-        });
-        let total = panels.iter().map(|&p| body(p)).sum::<f32>().max(1.0);
-        let mut y = col.y;
-        for &panel in panels {
-            let height = match color {
-                None => available * body(panel) / total,
-                Some((_, color)) if panel == Panel::Color => color,
-                Some((beside, color)) => body(panel) * ((available - color) / beside.max(1.0)).min(1.0),
-            };
-            if height >= 1.0 { bodies.push((drawer.page_panel(panel), Rect::new(col.x, y, col.width, height))); }
-            y += height + m.spacing.sm;
-        }
+        stack_column_bodies(m, drawer, layout, col, panels, hdr, content, ColumnStackMode::Fixed, &mut bodies);
     }
     (columns, bodies)
+}
+
+const PHONE_COLOR_SIDE_BY_SIDE_MIN_WIDTH: f32 = 440.0;
+const PHONE_COLOR_MIN_PALETTES_WIDTH: f32 = 180.0;
+const PHONE_COLOR_SIDE_MAX_FRACTION: f32 = 0.55;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PhoneDrawerBodies {
+    pub columns: Vec<Rect>,
+    pub bodies: Vec<(Panel, Rect)>,
+    pub content_height: f32,
+}
+
+impl PhoneDrawerBodies {
+    pub fn needs_scroll(&self, content: Rect) -> bool {
+        self.content_height > content.height + 0.5
+    }
+
+    pub fn into_parts(self) -> (Vec<Rect>, Vec<(Panel, Rect)>) {
+        (self.columns, self.bodies)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ColumnStackMode {
+    Fixed,
+    PhoneScrollable,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stack_column_bodies(
+    m: &crate::CapyMetrics,
+    drawer: &ContentDrawer,
+    layout: &DockLayout,
+    col: Rect,
+    panels: &[Panel],
+    hdr: bool,
+    content: DrawerContentMeasure<'_>,
+    mode: ColumnStackMode,
+    bodies: &mut Vec<(Panel, Rect)>,
+) -> f32 {
+    if panels.is_empty() || col.width < 1.0 || col.height < 1.0 {
+        return col.height;
+    }
+    let gap = m.spacing.sm;
+    if matches!(mode, ColumnStackMode::PhoneScrollable) && panels.len() == 1 {
+        let panel = panels[0];
+        let page = drawer.page_panel(panel);
+        let h = if page == Panel::Palettes {
+            let min_h = palettes_min_usable_height(col.width, m, content.palette_history_expanded);
+            if col.height < min_h {
+                palettes_full_height(col.width, m, content)
+            } else {
+                col.height
+            }
+        } else {
+            col.height
+        };
+        bodies.push((page, Rect::new(col.x, col.y, col.width, h)));
+        return h;
+    }
+    let gaps = gap * panels.len().saturating_sub(1) as f32;
+    let available = (col.height - gaps).max(0.0);
+    let body = |panel| drawer_body_height(drawer, layout, panel, m, content, Some(col.width));
+    if panels.contains(&Panel::Color) {
+        let mut least = 0.0_f32;
+        let mut beside = 0.0_f32;
+        let mut usable_other = 0.0_f32;
+        let mut other_count = 0usize;
+        for &p in panels.iter().filter(|&&p| p != Panel::Color) {
+            let h = drawer_body_heights(drawer, layout, p, m, content, Some(col.width));
+            least += h[0];
+            beside += h[1];
+            let floor = if drawer.page_panel(p) == Panel::Palettes {
+                palettes_min_usable_height(col.width, m, content.palette_history_expanded).min(h[0])
+            } else {
+                h[0]
+            };
+            usable_other += floor;
+            other_count += 1;
+        }
+        let inset = 2.0 * m.spacing.panel_inset;
+        let wheel_128 = layer_ui::ColorPanelLayout::fit_wheel_scaled(0.0, 0.0, 0.0, hdr, 128.0, m.drawer.tile_scale)
+            .map_or(0.0, |fit| fit.height.ceil() + inset);
+        let (color_h, overflow) = match mode {
+            ColumnStackMode::Fixed => {
+                let drawable = layer_ui::ColorPanelLayout::height_for_width(0.0, hdr).minimum + inset;
+                ((available - beside).max(wheel_128.min(available - least)).max(drawable).min(available), false)
+            }
+            ColumnStackMode::PhoneScrollable => {
+                let inner_w = (col.width - inset).max(0.0);
+                let color_req = layer_ui::ColorPanelLayout::height_for_width(inner_w, hdr);
+                let color_max = color_req.natural + inset;
+                let color_min = (color_req.minimum + inset).min(color_max);
+                if available < color_min + usable_other {
+                    (color_min, true)
+                } else {
+                    let color_128 = if wheel_128 > 0.0 { wheel_128 } else { color_min }.clamp(color_min, color_max);
+                    let color_cap = (available - usable_other).max(color_min);
+                    let h = (available - beside)
+                        .min(color_max)
+                        .max(color_128.min((available - least).max(color_min)))
+                        .min(color_cap);
+                    (h, false)
+                }
+            }
+        };
+        let remaining = (available - color_h).max(0.0);
+        let mut y = col.y;
+        for &panel in panels {
+            let height = if panel == Panel::Color {
+                color_h
+            } else if overflow {
+                if drawer.page_panel(panel) == Panel::Palettes {
+                    palettes_full_height(col.width, m, content)
+                } else {
+                    drawer_body_heights(drawer, layout, panel, m, content, Some(col.width))[0]
+                }
+            } else if matches!(mode, ColumnStackMode::PhoneScrollable) && other_count == 1 {
+                remaining
+            } else if matches!(mode, ColumnStackMode::PhoneScrollable) {
+                remaining * body(panel) / beside.max(1.0)
+            } else {
+                body(panel) * (remaining / beside.max(1.0)).min(1.0)
+            };
+            if height >= 1.0 {
+                bodies.push((drawer.page_panel(panel), Rect::new(col.x, y, col.width, height)));
+            }
+            y += height + gap;
+        }
+        return if overflow { (y - gap - col.y).max(col.height) } else { col.height };
+    }
+    let total = panels.iter().map(|&p| body(p)).sum::<f32>().max(1.0);
+    let mut y = col.y;
+    for &panel in panels {
+        let height = available * body(panel) / total;
+        if height >= 1.0 {
+            bodies.push((drawer.page_panel(panel), Rect::new(col.x, y, col.width, height)));
+        }
+        y += height + gap;
+    }
+    col.height
+}
+
+pub fn phone_drawer_panel_bodies(
+    m: &crate::CapyMetrics,
+    drawer: &ContentDrawer,
+    layout: &DockLayout,
+    content: Rect,
+    landscape: bool,
+    hdr: bool,
+    measure: DrawerContentMeasure<'_>,
+) -> PhoneDrawerBodies {
+    if content.width < 1.0 || content.height < 1.0 {
+        return PhoneDrawerBodies::default();
+    }
+    if let Some([sets_w, tools_w]) = drawer.phone_sets_split_widths(content.width) {
+        let left = Rect::new(content.x, content.y, sets_w, content.height);
+        let right = Rect::new(content.x + sets_w + 1.0, content.y, tools_w, content.height);
+        let mut bodies = Vec::with_capacity(drawer.columns[0].len() + drawer.columns[1].len());
+        let h_left = stack_column_bodies(m, drawer, layout, left, &drawer.columns[0], hdr, measure, ColumnStackMode::PhoneScrollable, &mut bodies);
+        let h_right = stack_column_bodies(m, drawer, layout, right, &drawer.columns[1], hdr, measure, ColumnStackMode::PhoneScrollable, &mut bodies);
+        let content_height = h_left.max(h_right).max(content.height);
+        return PhoneDrawerBodies {
+            columns: vec![Rect { height: content_height, ..left }, Rect { height: content_height, ..right }],
+            bodies,
+            content_height,
+        };
+    }
+
+    let all_panels: Vec<Panel> = drawer.columns.iter().flatten().copied().collect();
+    if all_panels.is_empty() {
+        return PhoneDrawerBodies::default();
+    }
+    if all_panels.contains(&Panel::Color) {
+        let others: Vec<Panel> = all_panels.iter().copied().filter(|&p| p != Panel::Color).collect();
+        if landscape && content.width >= PHONE_COLOR_SIDE_BY_SIDE_MIN_WIDTH && !others.is_empty() {
+            let min_pal_w = PHONE_COLOR_MIN_PALETTES_WIDTH.min((content.width - 1.0) * 0.5);
+            let color_w = content
+                .height
+                .min((content.width - 1.0) * PHONE_COLOR_SIDE_MAX_FRACTION)
+                .min((content.width - 1.0 - min_pal_w).max(1.0))
+                .floor()
+                .max(1.0);
+            let pal_w = (content.width - 1.0 - color_w).max(1.0);
+            let left = Rect::new(content.x, content.y, color_w, content.height);
+            let right = Rect::new(content.x + color_w + 1.0, content.y, pal_w, content.height);
+            let mut bodies = Vec::with_capacity(all_panels.len());
+            bodies.push((drawer.page_panel(Panel::Color), left));
+            let h_right = stack_column_bodies(m, drawer, layout, right, &others, hdr, measure, ColumnStackMode::PhoneScrollable, &mut bodies);
+            let content_height = h_right.max(content.height);
+            return PhoneDrawerBodies {
+                columns: vec![Rect { height: content_height, ..left }, Rect { height: content_height, ..right }],
+                bodies,
+                content_height,
+            };
+        }
+    }
+
+    let mut bodies = Vec::with_capacity(all_panels.len());
+    let content_height = stack_column_bodies(m, drawer, layout, content, &all_panels, hdr, measure, ColumnStackMode::PhoneScrollable, &mut bodies)
+        .max(content.height);
+    PhoneDrawerBodies {
+        columns: vec![Rect { height: content_height, ..content }],
+        bodies,
+        content_height,
+    }
 }
 
 pub fn paint_drawer_columns<T, O>(
@@ -1262,7 +1495,7 @@ mod tests {
             tab_widths: Default::default(),
         }];
         let input = layer_ui::LayoutResolveInput::from(layout);
-        let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), drawer_picker: None, panel_measure: None };
+        let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), ..Default::default() };
         let placement = resolve_drawer_placement(&drawer, &input, [1600.0, 1200.0], false, &crate::CAPY_METRICS, content)
             .expect("Large Color drawer placement");
         let scale = layer_ui::DrawerScale::from_tile_height(72.0);
@@ -1294,7 +1527,7 @@ mod tests {
             compact: false,
         };
         let layout = DockLayout::default();
-        let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), drawer_picker: None, panel_measure: None };
+        let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), ..Default::default() };
         let scale = layer_ui::DrawerScale::from_tile_height(72.0);
         let scaled_m = crate::CAPY_METRICS.for_drawer(scale);
         for height in [280.0_f32, 300.0, 304.0, 324.0, 348.0, 400.0, 460.0] {
@@ -1453,5 +1686,347 @@ mod tests {
             .expect("Small Select placement");
         assert!((small.bounds.width - layer_ui::SELECT_DRAWER_WIDTH).abs() < 0.5);
         assert!((small.bounds.height - picker_drawer_height(&paint_rows, &crate::CAPY_METRICS.for_drawer(layer_ui::DrawerScale::ONE))).abs() < 0.5);
+    }
+
+    #[test]
+    fn phone_color_drawer_stacks_in_portrait_splits_in_wide_landscape_and_expands_without_overlap() {
+        use crate::components::charts::PalettePanelRects;
+        use crate::components::panel_layout::ColorPanelStage;
+        use crate::components::phone_sheet::EdgeSheetSample;
+        use layer_ui::{PhoneDrawerAnchor, PhoneLayout, PhoneSheetKind, WorkspacePreset};
+
+        let theme = CapyTheme::light_default();
+        let m = &theme.metrics;
+        let dock = DockLayout::default();
+        let drawer = ContentDrawer {
+            picker: None,
+            layer_properties: None,
+            tool_set: None,
+            sets_column: false,
+            anchor: DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(1) },
+            columns: vec![vec![Panel::Color], vec![Panel::Palettes]],
+            dismissal: layer_ui::DrawerDismissal::OutsideContact,
+            tabs: None,
+            compact: false,
+        };
+        let measure = DrawerContentMeasure {
+            palette_cells: Some(21),
+            ..Default::default()
+        };
+
+        for viewport in [[412.0, 891.0], [390.0, 844.0], [844.0, 390.0]] {
+            let phone = PhoneLayout::resolve(
+                &dock,
+                WorkspacePreset::Painter,
+                viewport,
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 2],
+                [0; 2],
+                false,
+                false,
+            )
+            .expect("phone layout");
+            let policy = phone.sheet_policy(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Tool(1)), None, false);
+            let open_ext = policy.stops[1];
+            let expanded_ext = *policy.stops.last().expect("expanded stop");
+            let open_content = EdgeSheetSample::from_policy(viewport, &policy, open_ext, 0.0, &theme).content_rect;
+            let expanded_content = EdgeSheetSample::from_policy(viewport, &policy, expanded_ext, 0.0, &theme).content_rect;
+
+            let mut wheel_sizes = Vec::new();
+            let mut palette_heights = Vec::new();
+
+            for (label, content) in [("open", open_content), ("expanded", expanded_content)] {
+                let layout_bodies = phone_drawer_panel_bodies(m, &drawer, &dock, content, phone.landscape, false, measure);
+                assert!(!layout_bodies.needs_scroll(content), "{viewport:?} {label}: normal phone must fit without scrolling");
+                let (columns, bodies) = layout_bodies.into_parts();
+                assert_eq!(bodies.len(), 2, "{viewport:?} {label}");
+                let color_r = bodies.iter().find(|(p, _)| *p == Panel::Color).expect("color rect").1;
+                let pal_r = bodies.iter().find(|(p, _)| *p == Panel::Palettes).expect("palettes rect").1;
+
+                assert!(color_r.intersect(pal_r).is_empty(), "{viewport:?} {label}: overlap color={color_r:?} pal={pal_r:?}");
+                for (name, r) in [("color", color_r), ("palettes", pal_r)] {
+                    assert!(r.x >= content.x - 0.5 && r.max_x() <= content.max_x() + 0.5, "{viewport:?} {label} {name} x out of {content:?}: {r:?}");
+                    assert!(r.y >= content.y - 0.5 && r.max_y() <= content.max_y() + 0.5, "{viewport:?} {label} {name} y out of {content:?}: {r:?}");
+                }
+
+                let stage = ColorPanelStage::fit(color_r, false, m).expect("color stage fits");
+                let wheel = stage.part(stage.layout.wheel);
+                let wheel_center = [wheel.x + wheel.width * 0.5, wheel.y + wheel.height * 0.5];
+                assert!(color_r.contains(wheel_center), "{viewport:?} {label}: wheel center outside color");
+                assert!(!pal_r.contains(wheel_center), "{viewport:?} {label}: wheel center overlapped by palettes");
+                wheel_sizes.push(stage.rect.width);
+                palette_heights.push(pal_r.height);
+
+                let grid = PalettePanelRects::grid(pal_r.width, m);
+                for hist_rows in [1usize, 4] {
+                    let prects = PalettePanelRects::compute(pal_r, hist_rows, grid, 21, [120.0, 96.0], m);
+                    for (part_name, part) in [
+                        ("history", prects.history),
+                        ("scroll_vp", prects.scroll_vp),
+                        ("selector", prects.sel_r),
+                        ("info_name", prects.info.name),
+                    ] {
+                        assert!(part.intersect(color_r).is_empty(), "{viewport:?} {label} hist={hist_rows} {part_name} overlaps color");
+                        assert!(part.y >= pal_r.y - 0.5 && part.max_y() <= pal_r.max_y() + 0.5, "{viewport:?} {label} hist={hist_rows} {part_name} leaves palettes: {part:?} vs {pal_r:?}");
+                    }
+                    assert!(prects.history.max_y() <= prects.scroll_divider.y + 0.5);
+                }
+
+                if phone.landscape && content.width >= PHONE_COLOR_SIDE_BY_SIDE_MIN_WIDTH {
+                    assert_eq!(columns.len(), 2, "{viewport:?} {label} wide landscape splits side-by-side");
+                    assert!(color_r.max_x() < pal_r.x);
+                } else {
+                    assert_eq!(columns.len(), 1, "{viewport:?} {label} stacks vertically");
+                    assert!(color_r.max_y() < pal_r.y);
+                }
+            }
+
+            assert!(wheel_sizes[1] > wheel_sizes[0] + 10.0, "{viewport:?}: expanding must grow wheel: {wheel_sizes:?}");
+            assert!(palette_heights[1] > palette_heights[0] + 10.0, "{viewport:?}: expanding must grow palettes: {palette_heights:?}");
+        }
+    }
+
+    #[test]
+    fn short_phone_color_drawer_scrolls_with_positive_palette_viewport_at_both_stops() {
+        use crate::components::charts::PalettePanelRects;
+        use crate::components::panel_layout::ColorPanelStage;
+        use crate::components::phone_sheet::EdgeSheetSample;
+        use layer_ui::{PhoneDrawerAnchor, PhoneLayout, PhoneSheetKind, WorkspacePreset};
+
+        let theme = CapyTheme::dark_default();
+        let m = &theme.metrics;
+        let dock = DockLayout::default();
+        let drawer = ContentDrawer {
+            picker: None,
+            layer_properties: None,
+            tool_set: None,
+            sets_column: false,
+            anchor: DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(1) },
+            columns: vec![vec![Panel::Color], vec![Panel::Palettes]],
+            dismissal: layer_ui::DrawerDismissal::OutsideContact,
+            tabs: None,
+            compact: false,
+        };
+        let measure = DrawerContentMeasure {
+            palette_cells: Some(21),
+            ..Default::default()
+        };
+
+        for (viewport, cells) in [([320.0, 568.0], 21usize), ([568.0, 320.0], 21), ([640.0, 360.0], 63)] {
+            let measure = DrawerContentMeasure {
+                palette_cells: Some(cells),
+                ..Default::default()
+            };
+            let phone = PhoneLayout::resolve(
+                &dock,
+                WorkspacePreset::Painter,
+                viewport,
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 2],
+                [0; 2],
+                false,
+                false,
+            )
+            .expect("short phone layout");
+            let policy = phone.sheet_policy(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Tool(1)), None, false);
+            let open_ext = policy.stops[1];
+            let expanded_ext = *policy.stops.last().expect("expanded stop");
+            let open_content = EdgeSheetSample::from_policy(viewport, &policy, open_ext, 0.0, &theme).content_rect;
+            let expanded_content = EdgeSheetSample::from_policy(viewport, &policy, expanded_ext, 0.0, &theme).content_rect;
+
+            for (label, content) in [("open", open_content), ("expanded", expanded_content)] {
+                let res = phone_drawer_panel_bodies(m, &drawer, &dock, content, phone.landscape, false, measure);
+                assert_eq!(res.bodies.len(), 2, "{viewport:?} {label}: both Color and Palettes must be laid out");
+                let color_r = res.bodies.iter().find(|(p, _)| *p == Panel::Color).expect("color rect").1;
+                let pal_r = res.bodies.iter().find(|(p, _)| *p == Panel::Palettes).expect("palettes rect").1;
+
+                assert!(color_r.intersect(pal_r).is_empty(), "{viewport:?} {label}: overlap color={color_r:?} pal={pal_r:?}");
+                assert!(color_r.height > 0.0 && pal_r.height > 0.0, "{viewport:?} {label}: zero body height");
+                assert!(ColorPanelStage::fit(color_r, false, m).is_some(), "{viewport:?} {label}: wheel must fit");
+
+                let grid = PalettePanelRects::grid(pal_r.width, m);
+                let unbounded = res.needs_scroll(content);
+                let prects = PalettePanelRects::compute_in(pal_r, 1, grid, cells, [120.0, 96.0], m, unbounded);
+                let min_h = if unbounded {
+                    grid.height_for_rows(grid.rows_for_cells(cells).max(1)) as f32
+                } else {
+                    grid.height_for_rows(1) as f32
+                };
+                assert!(
+                    prects.scroll_vp.height >= min_h - 0.5,
+                    "{viewport:?} {label}: swatch viewport must expose all rows when outer-scrolled: vp={:?} min_h={min_h} pal={pal_r:?}",
+                    prects.scroll_vp,
+                );
+                assert!(prects.scroll_vp.intersect(color_r).is_empty());
+                assert!(res.content_height >= pal_r.max_y() - content.y - 0.5);
+                if pal_r.max_y() > content.max_y() + 0.5 {
+                    assert!(res.needs_scroll(content), "{viewport:?} {label}: overflow must signal scroll");
+                }
+                for cell_idx in [0usize, cells - 1] {
+                    let cell = crate::theme::bounds_to_rect(grid.cell(cell_idx));
+                    assert!(cell.width > 0.0 && cell.height > 0.0);
+                }
+            }
+        }
+
+        let brush_drawer = ContentDrawer {
+            columns: vec![vec![Panel::BrushSets], vec![Panel::Tools]],
+            ..drawer.clone()
+        };
+        let split_content = Rect::new(0.0, 0.0, 320.0, 260.0);
+        let expected_widths = brush_drawer.phone_sets_split_widths(split_content.width).expect("sets split");
+        let split_res = phone_drawer_panel_bodies(m, &brush_drawer, &dock, split_content, false, false, measure);
+        assert_eq!(split_res.columns.len(), 2);
+        assert_eq!(split_res.columns[0].width, expected_widths[0]);
+        assert_eq!(split_res.columns[1].width, expected_widths[1]);
+
+        let expanded_measure = DrawerContentMeasure {
+            palette_cells: Some(18),
+            palette_history_expanded: true,
+            ..Default::default()
+        };
+        for viewport in [[411.0, 868.0], [868.0, 411.0]] {
+            let phone = PhoneLayout::resolve(
+                &dock,
+                WorkspacePreset::Illustrator,
+                viewport,
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 2],
+                [0; 2],
+                false,
+                false,
+            )
+            .expect("Note 10 phone layout");
+            let policy = phone.sheet_policy(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Tool(1)), None, false);
+            let open_content = EdgeSheetSample::from_policy(viewport, &policy, policy.stops[1], 0.0, &theme).content_rect;
+            let expanded_content = EdgeSheetSample::from_policy(viewport, &policy, *policy.stops.last().unwrap(), 0.0, &theme).content_rect;
+            for (label, content) in [("open", open_content), ("expanded", expanded_content)] {
+                let res = phone_drawer_panel_bodies(m, &drawer, &dock, content, phone.landscape, false, expanded_measure);
+                let color_r = res.bodies.iter().find(|(p, _)| *p == Panel::Color).expect("color rect").1;
+                let pal_r = res.bodies.iter().find(|(p, _)| *p == Panel::Palettes).expect("palettes rect").1;
+                assert!(color_r.intersect(pal_r).is_empty(), "{viewport:?} {label}: overlap");
+                let grid = PalettePanelRects::grid(pal_r.width, m);
+                let unbounded = res.needs_scroll(content);
+                let prects = PalettePanelRects::compute_in(pal_r, 4, grid, 18, [120.0, 96.0], m, unbounded);
+                assert!(
+                    prects.scroll_vp.height >= grid.height_for_rows(1) as f32 - 0.5,
+                    "{viewport:?} {label}: expanded history must keep >= 1 saved row (vp={:?}, pal={pal_r:?}, scroll={unbounded})",
+                    prects.scroll_vp,
+                );
+                if label == "open" {
+                    assert!(unbounded, "{viewport:?} {label}: overflowing expanded history must scroll stack");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_panel_phone_drawers_match_full_content_rect_without_scroll() {
+        use crate::components::charts::PalettePanelRects;
+        use crate::components::phone_sheet::EdgeSheetSample;
+        use layer_ui::{PhoneDrawerAnchor, PhoneLayout, PhoneSheetKind, WorkspacePreset};
+
+        let theme = CapyTheme::dark_default();
+        let m = &theme.metrics;
+        let dock = DockLayout::default();
+        let all_panels = [
+            Panel::Toolbar,
+            Panel::Commands,
+            Panel::Brushes,
+            Panel::BrushSets,
+            Panel::FilterTypes,
+            Panel::SculptSets,
+            Panel::Tools,
+            Panel::ToolSettings,
+            Panel::Color,
+            Panel::Palettes,
+            Panel::Sizes,
+            Panel::Layers,
+            Panel::Adjustments,
+            Panel::Properties,
+            Panel::Stats,
+            Panel::Navigator,
+            Panel::Proof,
+            Panel::Histogram,
+            Panel::Waveform,
+            Panel::CustomToolbar(1),
+        ];
+
+        for viewport in [[411.0, 868.0], [868.0, 411.0]] {
+            let phone = PhoneLayout::resolve(
+                &dock,
+                WorkspacePreset::Illustrator,
+                viewport,
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 2],
+                [0; 2],
+                false,
+                false,
+            )
+            .expect("Note 10 phone layout");
+            let policy = phone.sheet_policy(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Tool(1)), None, false);
+            let open_content = EdgeSheetSample::from_policy(viewport, &policy, policy.stops[1], 0.0, &theme).content_rect;
+            let expanded_content = EdgeSheetSample::from_policy(viewport, &policy, *policy.stops.last().unwrap(), 0.0, &theme).content_rect;
+
+            for (label, content) in [("open", open_content), ("expanded", expanded_content)] {
+                for &panel in &all_panels {
+                    let drawer = ContentDrawer {
+                        picker: None,
+                        layer_properties: None,
+                        tool_set: None,
+                        sets_column: false,
+                        anchor: DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(1) },
+                        columns: vec![vec![panel]],
+                        dismissal: layer_ui::DrawerDismissal::OutsideContact,
+                        tabs: None,
+                        compact: false,
+                    };
+                    for history_expanded in [false, true] {
+                        let measure = DrawerContentMeasure {
+                            palette_cells: Some(18),
+                            palette_history_expanded: history_expanded,
+                            ..Default::default()
+                        };
+                        let res = phone_drawer_panel_bodies(m, &drawer, &dock, content, phone.landscape, false, measure);
+                        assert_eq!(res.columns, vec![content], "{viewport:?} {label} {panel:?} exp={history_expanded}: single column");
+                        assert_eq!(res.bodies, vec![(panel, content)], "{viewport:?} {label} {panel:?} exp={history_expanded}: body == content");
+                        assert!(!res.needs_scroll(content), "{viewport:?} {label} {panel:?} exp={history_expanded}: no outer scroll");
+                    }
+                }
+            }
+        }
+
+        let palettes_only = ContentDrawer {
+            picker: None,
+            layer_properties: None,
+            tool_set: None,
+            sets_column: false,
+            anchor: DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(1) },
+            columns: vec![vec![Panel::Palettes]],
+            dismissal: layer_ui::DrawerDismissal::OutsideContact,
+            tabs: None,
+            compact: false,
+        };
+        let tight = Rect::new(0.0, 0.0, 320.0, 220.0);
+        let expanded_measure = DrawerContentMeasure {
+            palette_cells: Some(18),
+            palette_history_expanded: true,
+            ..Default::default()
+        };
+        let overflow = phone_drawer_panel_bodies(m, &palettes_only, &dock, tight, false, false, expanded_measure);
+        assert_eq!(overflow.columns.len(), 1);
+        assert!(overflow.needs_scroll(tight));
+        let pal_r = overflow.bodies[0].1;
+        let grid = PalettePanelRects::grid(pal_r.width, m);
+        let prects = PalettePanelRects::compute_in(pal_r, 4, grid, 18, [120.0, 96.0], m, true);
+        assert!(prects.scroll_vp.height >= grid.height_for_rows(1) as f32 - 0.5);
     }
 }

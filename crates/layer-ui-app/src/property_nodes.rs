@@ -32,4 +32,6 @@ pub(crate) enum PropertyTarget {
     PageLayer(u64),
     PhoneSheet,
     PhoneSliders,
+    PhoneNameBarLabel,
+    PhoneNameBarDot,
 }

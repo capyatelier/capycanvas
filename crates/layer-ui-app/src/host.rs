@@ -87,6 +87,8 @@ pub type ChromeChange = (layer_ui::ChromeEvent, layer_ui::ChromeFacts, [f32; 2])
 pub(crate) enum MeasuredSurface { Floating(FloatingPanelId), BrushPad, Phone, CanvasBar(layer_ui::CanvasBarSlot), BubbleCard }
 
 pub(crate) type SettingsBarPendingKey = (layer_ui::CanvasBarContext, [u32; 6], bool, layer_ui::SettingsBarPosition, u64);
+pub(crate) type SettingsBarRefMeasureKey = (Option<Arc<str>>, usize, [u32; 4]);
+pub(crate) type SettingsBarRefRectKey = (Option<Arc<str>>, usize, [u32; 4], [u32; 4], bool);
 
 pub(crate) type SettingsBarRequest = (layer_ui::SettingsBarPosition, u64);
 pub(crate) type SettingsBarGrab = ([f32; 2], bool, SettingsBarRequest);
@@ -196,6 +198,8 @@ pub(crate) struct SessionReports {
     pub(crate) surfaces: ctk::MeasuredSurfaces<MeasuredSurface, UiAction>,
     pub(crate) settings_bar_cache: Option<((layer_ui::CanvasBarContext, [u32; 4]), layer_ui::CanvasBarMeasure)>,
     pub(crate) settings_bar_pending: Option<(SettingsBarPendingKey, (layer_ui::CanvasBarLayout, layer_ui::SettingsBarFit))>,
+    pub(crate) settings_bar_ref_cache: Option<(SettingsBarRefMeasureKey, layer_ui::CanvasBarMeasure)>,
+    pub(crate) settings_bar_ref_rect: Option<(SettingsBarRefRectKey, Rect)>,
     popup_open: bool,
 }
 
@@ -488,14 +492,14 @@ impl HostState {
             .chain(self.brush_settings.form.scroll_views())
             .chain(self.brush_settings.library.scroll_views())
             .chain(self.calibration.form.scroll_views())
-            .chain([&self.configuration_scroll, &self.gallery_scroll, &self.gallery_sidebar_scroll, self.workspace.zoom.scroll()])
+            .chain([&self.configuration_scroll, &self.gallery_scroll, &self.gallery_sidebar_scroll, self.workspace.zoom.scroll(), self.phone.menu_nav.scroll(), &self.phone.drawer_scroll])
     }
     pub(crate) fn scroll_view_mut(&mut self, key: ScrollAreaKey) -> Option<&mut ScrollView> {
         self.panels.scroll_views_mut().chain(self.dialogs.scroll_views_mut())
             .chain(self.brush_settings.form.scroll_views_mut())
             .chain(self.brush_settings.library.scroll_views_mut())
             .chain(self.calibration.form.scroll_views_mut())
-            .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll, self.workspace.zoom.scroll_mut()]).find(|view| view.key() == key)
+            .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll, self.workspace.zoom.scroll_mut(), self.phone.menu_nav.scroll_mut(), &mut self.phone.drawer_scroll]).find(|view| view.key() == key)
     }
     pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::offset_y) }
     pub(crate) fn with_panel<R>(
@@ -506,7 +510,11 @@ impl HostState {
         let area = crate::bubbles::bubble_work_area(self.snapshot.as_deref(), layout.resolved.as_deref(), layout.viewport);
         self.bubbles.interaction.set_work_area(area);
         let result = {
-            let mut ctx = panel_event_ctx(self.panels.is_primary(mount), self.snapshot.as_deref(), layout, mount, scroll_offsets, self.window_chrome.chrome().double_click, &mut self.shell.next_action_seq, &mut self.bubbles.interaction);
+            let is_primary = self.panels.is_primary(mount);
+            let double_click = self.window_chrome.chrome().double_click;
+            let outer_scroll = (self.panels.slot_for(mount) == Some(crate::hit::PanelSlot::Drawer(DrawerId::Phone)))
+                .then_some(&mut self.phone.drawer_scroll);
+            let mut ctx = panel_event_ctx(is_primary, self.snapshot.as_deref(), layout, mount, scroll_offsets, outer_scroll, double_click, &mut self.shell.next_action_seq, &mut self.bubbles.interaction);
             f(self.panels.get_mut_by_mount(mount)?, &mut ctx)
         };
         let has_rename = self.panels.mount_has_inline_rename(mount);
@@ -554,6 +562,8 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) hero_effect: EffectId,
     pub(crate) hero_backing: Option<ctk_scene::Color>,
     pub(crate) settings_bar: Option<(Rect, &'a layer_ui::SettingsBarFit)>,
+    pub(crate) retiring_settings_bar: Option<(&'a UiSnapshot, Rect, &'a layer_ui::SettingsBarFit)>,
+    pub(crate) phone_name_bar_reference_rect: Option<Rect>,
     pub(crate) brush_loading_bar: Option<(Rect, Option<f32>)>,
     pub(crate) phone_sheet_progress: f32,
     pub(crate) phone_sliders_effect: EffectId,
@@ -701,7 +711,7 @@ impl<'a> CapyEventCtx<'a> {
         let state = &mut *self.state;
         let area = crate::bubbles::bubble_work_area(state.snapshot.as_deref(), self.layout.resolved.as_deref(), self.layout.viewport);
         state.bubbles.interaction.set_work_area(area);
-        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), state.snapshot.as_deref(), &self.layout, mount, self.scroll_offsets, state.window_chrome.chrome().double_click, &mut state.shell.next_action_seq, &mut state.bubbles.interaction);
+        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), state.snapshot.as_deref(), &self.layout, mount, self.scroll_offsets, None, state.window_chrome.chrome().double_click, &mut state.shell.next_action_seq, &mut state.bubbles.interaction);
         f(&mut state.configuration_sliders, &mut ctx)
     }
     pub(crate) fn with_panel(
@@ -714,12 +724,13 @@ impl<'a> CapyEventCtx<'a> {
 #[allow(clippy::too_many_arguments)]
 fn panel_event_ctx<'a>(
     is_primary: bool, snapshot: Option<&'a UiSnapshot>, layout: &'a LayoutTree, mount: MountId, scroll_offsets: &'a [ScrollHitOffset],
+    outer_scroll: Option<&'a mut ScrollView>,
     double_click: ctk::DoubleClickPolicy, next_action_seq: &'a mut u64, bubbles: &'a mut layer_ui_kit::components::bubble::BubbleInteraction,
 ) -> PanelEventCtx<'a> {
     PanelEventCtx {
         panel_mount: mount, is_primary, phone_active: layout.resolved.as_ref().is_some_and(|r| r.phone.is_some()),
         snapshot, hits: &layout.hits, parts: &layout.parts, scroll_offsets,
-        scroll_bindings: &layout.scroll_bindings, scale: layout.scale, double_click, next_action_seq, bubbles,
+        scroll_bindings: &layout.scroll_bindings, outer_scroll, scale: layout.scale, double_click, next_action_seq, bubbles,
     }
 }
 pub(crate) fn empty_event_ctx(state: &mut HostState) -> CapyEventCtx<'_> {

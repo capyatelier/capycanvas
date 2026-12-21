@@ -226,6 +226,7 @@ impl ScenePartTables {
             Part::Panel(_, PanelPart::ScrollArea { key, .. })
             | Part::Overlay(OverlayPart::DialogBody(key)) => Some(*key),
             Part::Workspace(WorkspacePart::ZoomScroll(key)) => Some(key),
+            Part::Workspace(WorkspacePart::PhoneDrawerScroll) => Some(crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key()),
             Part::PhoneMenu(PhoneMenuPart::Page) => Some(crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key()),
             Part::Gallery(GalleryPart::Background | GalleryPart::Item(_) | GalleryPart::ItemTitle(_) | GalleryPart::RenameField) => {
                 Some(layer_ui_kit::components::gallery::gallery_scroll_key())
@@ -390,6 +391,9 @@ fn text_tooltip_for(part: Part<'_>, snap: Option<&layer_ui::UiSnapshot>, loc: &L
             OverlayPart::Form(form) => crate::brush_settings::tooltip(snap?.brush_settings.as_deref()?, *form, loc),
             _ => None,
         },
+        Part::PhoneMenu(PhoneMenuPart::Strip(i)) => snap?.phone_menu.as_deref()
+            .and_then(|v| layer_ui_kit::components::header::phone_menu::phone_menu_strip_tooltip(v, i))
+            .map(str::to_owned),
         Part::Panel(panel, PanelPart::ToolbarTile { control, tile_id }) => snap?.toolbar_tile(panel, *tile_id, *control)
             .map(|view| view.disabled_reason.as_deref().unwrap_or(&view.tooltip).to_owned()),
         _ => None,

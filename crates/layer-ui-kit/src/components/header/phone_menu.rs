@@ -57,6 +57,14 @@ pub fn phone_menu_footer_height(view: &PhoneMenuView) -> f32 {
     if view.strip.is_empty() { 0.0 } else { PHONE_MENU_STRIP_HEIGHT }
 }
 
+pub fn phone_menu_strip_tooltip(view: &PhoneMenuView, index: usize) -> Option<&str> {
+    let item = view.strip.get(index)?;
+    item.tooltip
+        .as_deref()
+        .filter(|tip| !tip.is_empty())
+        .or_else(|| (!item.label.is_empty()).then_some(item.label.as_str()))
+}
+
 pub fn phone_menu_total_footer_height(
     view: &PhoneMenuView,
     filter_footer: Option<&CanvasBarView>,
@@ -477,11 +485,19 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                             let state = controls
                                 .button(PhoneMenuPart::Strip(index), item.enabled)
                                 .bind(out, owner, rect, ButtonParent::Children(&mut children), || {
-                                    if item.selected.is_some() {
+                                    let mut node = if item.selected.is_some() {
                                         ctk::a11y::toggle_button(name, item.label.as_str(), rect, selected, item.enabled)
                                     } else {
-                                        ctk::a11y::labeled_button(name, item.label.as_str(), rect)
+                                        let mut node = ctk::a11y::labeled_button(name, item.label.as_str(), rect);
+                                        if !item.enabled {
+                                            node.set_disabled();
+                                        }
+                                        node
+                                    };
+                                    if let Some(tip) = item.tooltip.as_deref().filter(|t| !t.is_empty() && *t != item.label.as_str()) {
+                                        node.set_description(tip);
                                     }
+                                    node
                                 })
                                 .with(Interaction::SELECTED, selected)
                                 .with(Interaction::DISABLED, !item.enabled);
@@ -587,33 +603,39 @@ mod tests {
         }
     }
 
-    #[test]
-    fn phone_menu_stacks_filter_footer_with_typed_actions_and_icons_above_strip_and_safe_padding() {
-        let theme = CapyTheme::dark_default();
+    fn phone_menu_test_layout(safe: [f32; 4], touch: [f32; 4]) -> PhoneLayout {
         let dock = DockLayout::default();
-        let layout = PhoneLayout::resolve(
+        PhoneLayout::resolve(
             &dock,
             WorkspacePreset::Painter,
             [390.0, 844.0],
-            [0.0, 0.0, 0.0, 34.0],
-            [0.0, 0.0, 0.0, 34.0],
-            [44.0; 4],
+            safe,
+            safe,
+            touch,
             [0.0, 0.0],
             [0, 0],
             false,
             false,
         )
-        .expect("phone layout");
-        let root_route = PhoneMenuRoute::default();
-        let view = PhoneMenuView {
+        .expect("phone layout")
+    }
+
+    fn phone_menu_root_view(
+        root_route: &PhoneMenuRoute,
+        row_label: &str,
+        row_icon: Option<&'static str>,
+        strip: Vec<ContextMenuItem>,
+        close_width: f32,
+    ) -> PhoneMenuView {
+        PhoneMenuView {
             pages: vec![PhoneMenuPageView {
                 id: root_route.clone(),
                 parent: None,
                 title: "Menu".to_owned(),
                 checks: false,
                 sections: vec![vec![PhoneMenuRow {
-                    label: "Layers".to_owned(),
-                    icon: Some(Arc::from("layers")),
+                    label: row_label.to_owned(),
+                    icon: row_icon.map(Arc::from),
                     selected: None,
                     action: None,
                     enabled: true,
@@ -627,7 +649,59 @@ mod tests {
                 }]],
             }],
             switcher: None,
-            strip: vec![ContextMenuItem {
+            strip,
+            close_width,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn phone_menu_test_content<'a>(
+        view: &'a PhoneMenuView,
+        sheet: EdgeSheetSample,
+        sheet_transform: Option<TransformId>,
+        filter_footer: Option<&'a CanvasBarView>,
+        route: &'a PhoneMenuRoute,
+        rtl: bool,
+        viewport: [f32; 2],
+        scroll: &'a ScrollView,
+        scrollbars: &'a ctk::ScrollbarReveal,
+        pool: &'a StableTransformPool<u64>,
+        scroll_key: u64,
+    ) -> PhoneMenuContent<'a, u64> {
+        PhoneMenuContent {
+            view,
+            sheet,
+            sheet_transform,
+            filter_footer,
+            open_footer_menu: None,
+            route,
+            page: ctk::DialogPage {
+                key: 1,
+                direction: std::cmp::Ordering::Equal,
+                transform: TransformId::ROOT,
+            },
+            page_swipe: ctk::PageSwipe::Rest,
+            rtl,
+            page_key: |k| k,
+            close_width: view.close_width,
+            viewport,
+            scroll,
+            scrollbars,
+            pool,
+            scroll_key,
+        }
+    }
+
+    #[test]
+    fn phone_menu_stacks_filter_footer_with_typed_actions_and_icons_above_strip_and_safe_padding() {
+        let theme = CapyTheme::dark_default();
+        let layout = phone_menu_test_layout([0.0, 0.0, 0.0, 34.0], [44.0; 4]);
+        let root_route = PhoneMenuRoute::default();
+        let view = phone_menu_root_view(
+            &root_route,
+            "Layers",
+            Some("layers"),
+            vec![ContextMenuItem {
                 page: None,
                 icon: Some(Arc::from("settings")),
                 label: "Settings".to_owned(),
@@ -640,8 +714,8 @@ mod tests {
                 bindings: Vec::new(),
                 sections: Vec::new(),
             }],
-            close_width: 40.0,
-        };
+            40.0,
+        );
         let filter_bar = CanvasBarView {
             context: CanvasBarContext { generation: 1, kind: CanvasBarKind::Settings },
             key: None,
@@ -703,28 +777,19 @@ mod tests {
         let pool: StableTransformPool<u64> = StableTransformPool::default();
         let sheet_tx = TransformId::press_slot(1);
         let mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
-        let content = PhoneMenuContent {
-            view: &view,
-            sheet: sample,
-            sheet_transform: Some(sheet_tx),
-            filter_footer: Some(&filter_bar),
-            open_footer_menu: None,
-            route: &root_route,
-            page: ctk::DialogPage {
-                key: 1,
-                direction: std::cmp::Ordering::Equal,
-                transform: TransformId::ROOT,
-            },
-            page_swipe: ctk::PageSwipe::Rest,
-            rtl: true,
-            page_key: |k| k,
-            close_width: 40.0,
-            viewport: layout.viewport,
-            scroll: &scroll,
-            scrollbars: &scrollbars,
-            pool: &pool,
-            scroll_key: 10,
-        };
+        let content = phone_menu_test_content(
+            &view,
+            sample,
+            Some(sheet_tx),
+            Some(&filter_bar),
+            &root_route,
+            true,
+            layout.viewport,
+            &scroll,
+            &scrollbars,
+            &pool,
+            10,
+        );
         let (parts, commands) = capture_local(layout.viewport, |ctx| {
             mount_phone_menu(ctx, 0, mount, &theme, &content, "Menu")
         });
@@ -745,5 +810,110 @@ mod tests {
             *cmd,
             DrawCmd::Icon { icon, transform, .. } if transform == sheet_tx && icon.as_str() == "object-select-symbolic"
         )));
+    }
+
+    #[test]
+    fn phone_menu_strip_renders_checked_state_icon_tooltip_and_a11y() {
+        let theme = CapyTheme::dark_default();
+        let layout = phone_menu_test_layout([0.0; 4], [0.0; 4]);
+        let root_route = PhoneMenuRoute::default();
+        let policy = layout.sheet_policy(PhoneSheetKind::Menu, None, false);
+        let open_extent = policy.stops[policy.initial_stop];
+        let scroll = ScrollView::new(ctk::ScrollAreaKey(2));
+        let scrollbars = ctk::ScrollbarReveal::default();
+        let pool: StableTransformPool<u64> = StableTransformPool::default();
+
+        let render = |checked: bool| {
+            let icon = if checked { "layer-fullscreen-exit-symbolic" } else { "layer-fullscreen-enter-symbolic" };
+            let view = phone_menu_root_view(
+                &root_route,
+                "View",
+                None,
+                vec![ContextMenuItem {
+                    page: None,
+                    icon: Some(Arc::from(icon)),
+                    label: "Full Screen".to_owned(),
+                    tooltip: Some(Arc::from("Full Screen")),
+                    selected: Some(checked),
+                    exclusive: false,
+                    action: Some(layer_ui::UiAction::Invoke { command: CommandId::Fullscreen }),
+                    enabled: true,
+                    hint: String::new(),
+                    bindings: Vec::new(),
+                    sections: Vec::new(),
+                }],
+                34.0,
+            );
+            assert_eq!(phone_menu_strip_tooltip(&view, 0), Some("Full Screen"));
+            let sample = EdgeSheetSample::from_policy(
+                layout.viewport,
+                &policy,
+                open_extent,
+                phone_menu_footer_height(&view),
+                &theme,
+            );
+            let mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+            let content = phone_menu_test_content(
+                &view,
+                sample,
+                None,
+                None,
+                &root_route,
+                false,
+                layout.viewport,
+                &scroll,
+                &scrollbars,
+                &pool,
+                11,
+            );
+            let mut comps = ctk::Components::new();
+            let mut parts = None;
+            comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
+                parts = Some(mount_phone_menu(ctx, 0, mount, &theme, &content, "Menu"));
+            })));
+            let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), layout.viewport, 1.0, 0.0);
+            let mut target = assembly.splice_target();
+            comps.build_scene(&(), layout.viewport, 1.0, &mut target);
+            let a11y = comps.build_accessibility(
+                &(),
+                ctk::TreeBuilder::new(DRAWING_WORKSPACE_ROOT_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID),
+                Node::new(Role::Window),
+            );
+            let strip_node = a11y
+                .nodes
+                .iter()
+                .find_map(|(id, node)| (*id == PhoneMenuPart::Strip(0).node()).then_some(node.clone()))
+                .expect("strip button a11y node");
+            (parts.unwrap(), assembly.list.commands, strip_node, mount)
+        };
+
+        let (off_parts, off_cmds, off_node, off_mount) = render(false);
+        let (on_parts, on_cmds, on_node, on_mount) = render(true);
+
+        assert!(off_parts.find_hit(off_mount, |p| *p == PhoneMenuPart::Strip(0)).is_some());
+        assert!(on_parts.find_hit(on_mount, |p| *p == PhoneMenuPart::Strip(0)).is_some());
+        assert_eq!(off_node.role(), Role::Button);
+        assert_eq!(off_node.label(), Some("Full Screen"));
+        assert_eq!(off_node.toggled(), Some(accesskit::Toggled::False));
+        assert_eq!(on_node.role(), Role::Button);
+        assert_eq!(on_node.label(), Some("Full Screen"));
+        assert_eq!(on_node.toggled(), Some(accesskit::Toggled::True));
+
+        assert!(off_cmds.iter().any(|cmd| matches!(
+            *cmd,
+            DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-fullscreen-enter-symbolic"
+        )));
+        assert!(on_cmds.iter().any(|cmd| matches!(
+            *cmd,
+            DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-fullscreen-exit-symbolic"
+        )));
+        let has_selected_fill = |cmds: &[DrawCmd]| {
+            cmds.iter().any(|cmd| matches!(
+                *cmd,
+                DrawCmd::QuadSdf { fill, .. } if fill == theme.palette.header_selection.0
+            ))
+        };
+        assert!(!has_selected_fill(&off_cmds));
+        assert!(has_selected_fill(&on_cmds));
     }
 }

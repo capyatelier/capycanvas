@@ -499,10 +499,12 @@ impl BrushSizeGrid {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaletteSwatchGeometry {
     pub viewport: Rect,
+    pub grid_rect: Rect,
     pub grid: PaletteGridLayout,
     pub scroll_id: ctk_scene::ScrollId,
     pub built_offset: f32,
     pub swatch_count: usize,
+    pub outer_scroll: bool,
 }
 
 impl PaletteSwatchGeometry {
@@ -510,13 +512,24 @@ impl PaletteSwatchGeometry {
         self.built_offset -= offsets.iter().find(|o| o.scroll_id == self.scroll_id).map_or(0., |o| o.delta_y);
         self
     }
+    pub fn in_outer_scroll(mut self, outer_viewport: Rect, outer_offset: f32) -> Self {
+        self.viewport = outer_viewport;
+        self.built_offset = outer_offset;
+        self.outer_scroll = true;
+        self
+    }
+    pub fn visible_grid(self) -> Rect {
+        let grid_h = self.grid.height_for_rows(self.grid.rows_for_cells(self.swatch_count + 1)) as f32;
+        Rect::new(self.grid_rect.x, self.grid_rect.y - self.built_offset, self.grid_rect.width, grid_h)
+            .intersect(self.viewport)
+    }
     pub fn max_scroll(self) -> f32 {
         (self.grid.height_for_rows(self.grid.rows_for_cells(self.swatch_count + 1)) as f32 - self.viewport.height).max(0.0)
     }
     pub fn slot_at(self, pos: [f32; 2]) -> Option<usize> {
-        if !self.viewport.contains(pos) { return None; }
-        let point = [pos[0] - self.viewport.x, pos[1] - self.viewport.y + self.built_offset];
-        Some(self.grid.slot_at(point, self.swatch_count + 1).unwrap_or(self.swatch_count))
+        if !self.visible_grid().contains(pos) { return None; }
+        let point = [pos[0] - self.grid_rect.x, pos[1] - (self.grid_rect.y - self.built_offset)];
+        self.grid.slot_at(point, self.swatch_count + 1)
     }
 }
 
@@ -568,7 +581,11 @@ impl PalettePanelRects {
         super::panel_layout::ListPanelLayout { controls, content: list, viewport: list }
     }
 
-    pub fn compute(body: Rect, hist_rows: usize, grid: PaletteGridLayout, swatches: usize, [selector, info]: [f32; 2], m: &CapyMetrics) -> Self {
+    pub fn compute(body: Rect, hist_rows: usize, grid: PaletteGridLayout, swatches: usize, widths: [f32; 2], m: &CapyMetrics) -> Self {
+        Self::compute_in(body, hist_rows, grid, swatches, widths, m, false)
+    }
+
+    pub fn compute_in(body: Rect, hist_rows: usize, grid: PaletteGridLayout, swatches: usize, [selector, info]: [f32; 2], m: &CapyMetrics, unbounded_grid: bool) -> Self {
         let pad = m.spacing.panel_inset;
         let (x, inner_w) = (body.x + pad, (body.width - pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH));
         let footer_height = PaletteInfoRects::height(m);
@@ -579,7 +596,12 @@ impl PalettePanelRects {
         let history = Rect::new(x, body.y + pad, inner_w, grid.height_for_rows(hist_rows.min(fitting)) as f32);
         let sep1_y = history.max_y() + m.spacing.md;
         let scroll_y = sep1_y + m.spacing.separator + m.spacing.md;
-        let scroll_height = (sep2_y - m.spacing.md - scroll_y).max(0.).min(grid.preferred_viewport_height(swatches) as f32);
+        let max_grid_h = if unbounded_grid {
+            grid.height_for_rows(grid.rows_for_cells(swatches).max(1)) as f32
+        } else {
+            grid.preferred_viewport_height(swatches) as f32
+        };
+        let scroll_height = (sep2_y - m.spacing.md - scroll_y).max(0.).min(max_grid_h);
         let scroll_vp = Rect::new(x, scroll_y, inner_w, scroll_height);
         let available = (inner_w - m.spacing.sm).max(0.);
         let min = crate::metrics::palettes::SELECTOR_MIN_WIDTH.min(available);
@@ -708,6 +730,7 @@ pub struct PalettePanelPaintSpec<'a> {
     pub localizer: &'a Localizer,
     pub expanded: bool,
     pub selector_state: Interaction,
+    pub unbounded_grid: bool,
 }
 
 impl<'a> PalettePanelPaint<'a> {
@@ -720,7 +743,7 @@ impl<'a> PalettePanelPaint<'a> {
         let detail = layer_ui::ColorLibrary::color_detail(spec.colors);
         let grid = PalettePanelRects::grid(body.width, m);
         let widths = PalettePanelRects::footer_widths(ctx, theme, &palette.name, &name, &detail, spec.selector_state);
-        let rects = PalettePanelRects::compute(body, Self::history_rows(spec.expanded), grid, palette.swatches.len() + 1, widths, m);
+        let rects = PalettePanelRects::compute_in(body, Self::history_rows(spec.expanded), grid, palette.swatches.len() + 1, widths, m, spec.unbounded_grid);
         Some(Self { rects, palette, name, detail, grid, history: &spec.library.history, expanded: spec.expanded, selected })
     }
 
@@ -746,7 +769,15 @@ impl<'a> PalettePanelPaint<'a> {
         (self.grid.height_for_rows(self.grid.rows_for_cells(self.palette.swatches.len() + 1)) as f32).max(self.rects.scroll_vp.height)
     }
     fn swatch_geometry(&self, scope: ctk::ScrollScope) -> PaletteSwatchGeometry {
-        PaletteSwatchGeometry { viewport: self.rects.scroll_vp, grid: self.grid, scroll_id: scope.scroll_id, built_offset: scope.offset_y, swatch_count: self.palette.swatches.len() }
+        PaletteSwatchGeometry {
+            viewport: self.rects.scroll_vp,
+            grid_rect: self.rects.scroll_vp,
+            grid: self.grid,
+            scroll_id: scope.scroll_id,
+            built_offset: scope.offset_y,
+            swatch_count: self.palette.swatches.len(),
+            outer_scroll: false,
+        }
     }
     pub fn saved_cells<'b>(&'b self, scope: ctk::ScrollScope, order: Option<&'b [u64]>) -> impl Iterator<Item = (Rect, PaletteCell<'a>)> + 'b {
         let geometry = self.swatch_geometry(scope);
@@ -3022,7 +3053,7 @@ mod tests {
         let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
         let _ = paint_with(|ctx, theme| {
             let plan = PalettePanelPaint::compute(ctx, theme, Rect::new(0., 0., 242., 278.), PalettePanelPaintSpec {
-                library: &library, colors: &colors, localizer: &loc, expanded: false, selector_state: Interaction::default(),
+                library: &library, colors: &colors, localizer: &loc, expanded: false, selector_state: Interaction::default(), unbounded_grid: false,
             }).unwrap();
             let pool = ctk::StableTransformPool::<u32>::new();
             let viewport = plan.rects.scroll_vp;
@@ -3148,10 +3179,12 @@ mod tests {
         });
         let geometry = PaletteSwatchGeometry {
             viewport: Rect::new(0.0, 0.0, 200.0, 200.0),
+            grid_rect: Rect::new(0.0, 0.0, 200.0, 200.0),
             grid: PaletteGridLayout::new(200),
             scroll_id,
             built_offset: 0.0,
             swatch_count: 1,
+            outer_scroll: false,
         };
 
         struct Probe<'a> {

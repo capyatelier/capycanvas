@@ -180,6 +180,7 @@ const TAB_CLOSE_ICON_SIZE: f32 = 16.0;
 const TAB_DIVIDER_HEIGHT_RATIO: f32 = 0.80;
 const TAB_DIVIDER_ALPHA: f32 = 0.15;
 const CANVAS_BAR_HEIGHT: f32 = 36.0;
+pub const CANVAS_BAR_HEIGHT_PX: f32 = CANVAS_BAR_HEIGHT;
 const CANVAS_BAR_CLEARANCE: f32 = 5.0;
 pub(super) const BAR_CLEARANCE: f32 = CANVAS_BAR_CLEARANCE;
 pub(crate) const CANVAS_BAR_GAP: f32 = layer_ui::TILE_GAP;
@@ -1299,6 +1300,27 @@ pub fn canvas_bar_control_rect(slot: Rect, theme: &CapyTheme) -> Rect {
     Rect::new(slot.x + pad, slot.y + pad, (slot.width - pad * 2.0).max(0.0), h)
 }
 
+pub fn canvas_bar_paged_control_rect(slot: Rect, theme: &CapyTheme) -> Rect {
+    let avail_h = (slot.height
+        - BAR_PAGED_TOP_INSET
+        - BAR_PAGED_DOT_GAP
+        - BAR_PAGE_DOT_SIZE
+        - BAR_PAGE_DOT_BOTTOM_INSET)
+        .max(0.0);
+    let h = theme.metrics.control_height.min(avail_h);
+    let bar_r = slot.height.min(CANVAS_BAR_HEIGHT) * 0.5;
+    let pad_x = (bar_r - h * 0.5).max(CANVAS_BAR_CLEARANCE).min(slot.width * 0.25);
+    Rect::new(slot.x + pad_x, slot.y + BAR_PAGED_TOP_INSET, (slot.width - pad_x * 2.0).max(0.0), h)
+}
+
+pub fn canvas_bar_control_rect_in(slot: Rect, theme: &CapyTheme, paged: bool) -> Rect {
+    if paged {
+        canvas_bar_paged_control_rect(slot, theme)
+    } else {
+        canvas_bar_control_rect(slot, theme)
+    }
+}
+
 pub fn canvas_bar_count_rects(slot: Rect, theme: &CapyTheme) -> (Rect, Rect, Rect) {
     let (side, h) = (slot.height, theme.metrics.control_height.min(slot.height));
     let dec = Rect::new(slot.x, slot.y, side, side);
@@ -1356,6 +1378,11 @@ pub fn paint_canvas_bar_tone_swatch<T, O>(
 
 const BAR_PAGE_DOT_SIZE: f32 = 3.0;
 const BAR_PAGE_DOT_GAP: f32 = 2.5;
+pub(crate) const BAR_PAGE_DOT_STEP: f32 = BAR_PAGE_DOT_SIZE + BAR_PAGE_DOT_GAP;
+const BAR_PAGE_DOT_CLASSIC_OFFSET: f32 = 4.0;
+const BAR_PAGE_DOT_BOTTOM_INSET: f32 = 4.0;
+const BAR_PAGED_TOP_INSET: f32 = 4.0;
+const BAR_PAGED_DOT_GAP: f32 = 3.0;
 
 pub(crate) fn bar_page_dots_width(count: usize) -> f32 {
     if count < 2 {
@@ -1365,18 +1392,74 @@ pub(crate) fn bar_page_dots_width(count: usize) -> f32 {
     }
 }
 
-pub fn paint_bar_page_dots<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, active: usize, count: usize) {
-    if count < 2 { return; }
-    let mut x = slot.x + (slot.width - bar_page_dots_width(count)) * 0.5;
-    let y = slot.max_y() - 4.0;
+pub fn canvas_bar_page_dots_rect_in(slot: Rect, count: usize, phone: bool) -> Rect {
+    if count < 2 {
+        return Rect::ZERO;
+    }
+    let width = bar_page_dots_width(count);
+    let x = slot.x + (slot.width - width) * 0.5;
+    let y = if phone {
+        slot.max_y() - BAR_PAGE_DOT_BOTTOM_INSET - BAR_PAGE_DOT_SIZE
+    } else {
+        slot.max_y() - BAR_PAGE_DOT_CLASSIC_OFFSET
+    };
+    Rect::new(x, y, width, BAR_PAGE_DOT_SIZE)
+}
+
+pub fn canvas_bar_page_dots_rect(slot: Rect, count: usize) -> Rect {
+    canvas_bar_page_dots_rect_in(slot, count, true)
+}
+
+pub fn paint_bar_page_dots_in<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, active: usize, count: usize, phone: bool) {
+    let dots = canvas_bar_page_dots_rect_in(slot, count, phone);
+    if dots.is_empty() { return; }
+    let mut x = dots.x;
     for i in 0..count {
-        ctx.declare(Rect::new(x, y, BAR_PAGE_DOT_SIZE, BAR_PAGE_DOT_SIZE)).circle().fill(theme.palette.text.with_alpha(if i == active { 0.85 } else { 0.30 })).finish();
-        x += BAR_PAGE_DOT_SIZE + BAR_PAGE_DOT_GAP;
+        ctx.declare(Rect::new(x, dots.y, BAR_PAGE_DOT_SIZE, BAR_PAGE_DOT_SIZE)).circle().fill(theme.palette.text.with_alpha(if i == active { 0.85 } else { 0.30 })).finish();
+        x += BAR_PAGE_DOT_STEP;
     }
 }
 
+pub fn paint_bar_page_dots<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, active: usize, count: usize) {
+    paint_bar_page_dots_in(ctx, theme, slot, active, count, true);
+}
+
+pub fn paint_bar_page_dots_retained<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    slot: Rect,
+    count: usize,
+    active_transform: ctk_scene::TransformId,
+) {
+    let dots = canvas_bar_page_dots_rect(slot, count);
+    if dots.is_empty() { return; }
+    let mut x = dots.x;
+    for _ in 0..count {
+        ctx.declare(Rect::new(x, dots.y, BAR_PAGE_DOT_SIZE, BAR_PAGE_DOT_SIZE))
+            .circle()
+            .fill(theme.palette.text.with_alpha(0.30))
+            .finish();
+        x += BAR_PAGE_DOT_STEP;
+    }
+    ctx.with_transform(active_transform, |ctx| {
+        ctx.declare(Rect::new(dots.x, dots.y, BAR_PAGE_DOT_SIZE, BAR_PAGE_DOT_SIZE))
+            .circle()
+            .fill(theme.palette.text.with_alpha(0.85))
+            .finish();
+    });
+}
+
 pub fn canvas_bar_color_track_rects(slot: Rect, theme: &CapyTheme, numeric: &layer_ui::NumericControl) -> (Rect, Rect) {
-    let bar = canvas_bar_control_rect(slot, theme);
+    canvas_bar_color_track_rects_in(slot, theme, numeric, false)
+}
+
+pub fn canvas_bar_color_track_rects_in(
+    slot: Rect,
+    theme: &CapyTheme,
+    numeric: &layer_ui::NumericControl,
+    paged: bool,
+) -> (Rect, Rect) {
+    let bar = canvas_bar_control_rect_in(slot, theme, paged);
     let m = &theme.metrics;
     let readout_w = with_shared_measurer(|cached| {
         let style = TextStyle::new(m.typography.label.size).with_weight(m.typography.label.weight).with_tabular_nums(true);
@@ -2758,6 +2841,43 @@ mod tests {
                     compact_rect.width,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn paged_canvas_bar_slider_and_dots_have_balanced_insets() {
+        let theme = CapyTheme::light_default();
+        let slot = Rect::new(81.0, 843.0, 212.0, CANVAS_BAR_HEIGHT);
+        let control = canvas_bar_paged_control_rect(slot, &theme);
+        let dots = canvas_bar_page_dots_rect(slot, 2);
+
+        let left_inset = control.x - slot.x;
+        let right_inset = slot.max_x() - control.max_x();
+        let top_inset = control.y - slot.y;
+        let bottom_inset = slot.max_y() - dots.max_y();
+
+        assert_eq!(left_inset, right_inset);
+        assert!(left_inset >= CANVAS_BAR_CLEARANCE);
+        assert!((top_inset - bottom_inset).abs() <= 1.0, "top={top_inset} bottom={bottom_inset}");
+        assert!(dots.y >= control.max_y() + 2.0, "slider={control:?} dots={dots:?}");
+        assert!((control.x + control.height * 0.5 - (slot.x + slot.height * 0.5)).abs() < 0.01);
+
+        let unpaged = canvas_bar_control_rect(slot, &theme);
+        assert_eq!(unpaged, Rect::new(slot.x + 5.0, slot.y + 5.0, slot.width - 10.0, 26.0));
+        assert_eq!(canvas_bar_control_rect_in(slot, &theme, false), unpaged);
+        assert_eq!(canvas_bar_control_rect_in(slot, &theme, true), control);
+
+        let cmds = capture_cmds([400.0, 900.0], |ctx| {
+            paint_bar_page_dots(ctx, &theme, slot, 0, 2);
+        });
+        let dot_rects: Vec<Rect> = cmds.iter().filter_map(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, .. } => Some(*rect),
+            _ => None,
+        }).collect();
+        assert_eq!(dot_rects.len(), 2);
+        for r in dot_rects {
+            assert_eq!(r.y, dots.y);
+            assert_eq!(r.max_y(), dots.max_y());
         }
     }
 }

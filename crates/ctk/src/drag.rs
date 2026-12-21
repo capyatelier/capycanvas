@@ -870,11 +870,13 @@ impl<K> PageSwipeTrack<K> {
         self.payload = None;
         self.committed = None;
         self.generation = self.generation.wrapping_add(1);
-        if reduced {
+        if reduced || (spec.no_overshoot && ((delta > 0.0 && rebased <= 0.0) || (delta < 0.0 && rebased >= 0.0))) {
             self.settle.snap(0.0);
         } else {
+            let mut rebased_spec = free_spec(spec.spring);
+            rebased_spec.no_overshoot = spec.no_overshoot;
             self.settle.snap(rebased);
-            self.settle.spring_to(&free_spec(spec.spring), rebased, 0.0, velocity, now_ns, false);
+            self.settle.spring_to(&rebased_spec, rebased, 0.0, velocity, now_ns, false);
         }
     }
 
@@ -1019,6 +1021,7 @@ mod tests {
             spring: SpringParams::new(1.0, 1.0, 500.0),
             fling_velocity: 120.0,
             deceleration: 0.0,
+            no_overshoot: false,
         };
         let mut swipe = DirectSwipe::press("drawer", 400.0, -1.0, 0.0, 0, 0);
         let p1 = swipe.drag(&spec, 340.0, 8 * MS, 8 * MS, false).unwrap();
@@ -1554,5 +1557,80 @@ mod tests {
         ));
         assert!(menu.finish(2_000 * MS));
         assert_ne!(menu.reuse_key(2_000 * MS), k_settle3);
+    }
+
+    #[test]
+    fn page_swipe_track_rebase_after_commit_respects_no_overshoot_without_crossing_zero() {
+        let stride = 390.0f32;
+        let spec = SettleSpec::stops(vec![-stride, 0.0, stride], crate::settle::CAROUSEL_SPRING, 300.0).no_overshoot();
+        let touch = |phase, x: f32, t: u64| {
+            PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [x, 400.0], [stride, 844.0], t).with_device_ns(t)
+        };
+
+        let mut track = PageSwipeTrack::<usize>::new();
+        track.press(0, 360.0, 1.0, 0, 0);
+        for step in 1..=6u64 {
+            let x = 360.0 - 50.0 * step as f32;
+            let t = step * 8 * MS;
+            assert_eq!(track.pointer(&spec, &touch(PointerPhase::Move, x, t), x, false), SwipeStep::Moved);
+        }
+        let release_ns = 56 * MS;
+        assert_eq!(
+            track.pointer(&spec, &touch(PointerPhase::Up, 20.0, release_ns), 20.0, false),
+            SwipeStep::Released { target: -stride, index: 0 }
+        );
+
+        let rebase_ns = release_ns + 4 * MS;
+        let before_pos = track.sample(rebase_ns);
+        let before_vel = track.settle().motion_velocity(rebase_ns);
+        assert!(before_pos < -300.0 && before_pos > -stride, "before_pos={before_pos}");
+        assert!(before_vel < -2500.0, "before_vel={before_vel}");
+
+        track.rebase_after_commit(stride, &spec, rebase_ns, false);
+        let rebased_start = before_pos + stride;
+        assert!((track.sample(rebase_ns) - rebased_start).abs() < 1e-3);
+        assert!((track.settle().motion_velocity(rebase_ns) - before_vel).abs() < 1e-2);
+
+        let mut prev = rebased_start;
+        let mut finished_at = None;
+        for step in 1..=200u64 {
+            let t = rebase_ns + step * MS;
+            let pos = track.sample(t);
+            assert!(pos >= 0.0 && pos <= rebased_start + 1e-4, "crossed bounds at {step}ms: {pos}");
+            assert!(pos <= prev + 1e-5, "non-monotonic after rebase at {step}ms: {pos} > {prev}");
+            prev = pos;
+            if !track.settling(t) {
+                finished_at = Some(t);
+                break;
+            }
+        }
+        let end = finished_at.expect("rebased no-overshoot settle completes");
+        assert_eq!(track.sample(end), 0.0);
+        assert_eq!(track.settle().motion_velocity(end), 0.0);
+        assert!(track.finish(end));
+
+        let mut already_at_stop = PageSwipeTrack::<usize>::new();
+        already_at_stop.press(0, 360.0, 1.0, 0, 0);
+        assert_eq!(already_at_stop.pointer(&spec, &touch(PointerPhase::Move, 60.0, 8 * MS), 60.0, false), SwipeStep::Moved);
+        assert_eq!(
+            already_at_stop.pointer(&spec, &touch(PointerPhase::Up, 10.0, 16 * MS), 10.0, false),
+            SwipeStep::Released { target: -stride, index: 0 }
+        );
+        let settled_ns = 500 * MS;
+        assert!(!already_at_stop.settling(settled_ns));
+        already_at_stop.rebase_after_commit(stride, &spec, settled_ns, false);
+        assert!(!already_at_stop.settling(settled_ns));
+        assert_eq!(already_at_stop.sample(settled_ns), 0.0);
+
+        let mut reverse_at_stop = PageSwipeTrack::<usize>::new();
+        reverse_at_stop.press(1, 30.0, 1.0, 0, 0);
+        assert_eq!(reverse_at_stop.pointer(&spec, &touch(PointerPhase::Move, 330.0, 8 * MS), 330.0, false), SwipeStep::Moved);
+        assert_eq!(
+            reverse_at_stop.pointer(&spec, &touch(PointerPhase::Up, 380.0, 16 * MS), 380.0, false),
+            SwipeStep::Released { target: stride, index: 2 }
+        );
+        reverse_at_stop.rebase_after_commit(-stride, &spec, settled_ns, false);
+        assert!(!reverse_at_stop.settling(settled_ns));
+        assert_eq!(reverse_at_stop.sample(settled_ns), 0.0);
     }
 }

@@ -552,6 +552,32 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     })
 }
 
+fn bind_capy_button<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut GalleryMount<O>,
+    hit_rect: Rect,
+    content: &GalleryScreenContent<'_>,
+    children: &mut Vec<NodeId>,
+) -> Interaction {
+    controls.bind_button(ctx, GalleryPart::Capy, hit_rect, true, children, || {
+        button_node("gallery-capy", content.a11y_root_label, hit_rect)
+    })
+}
+
+fn place_leading_capy(
+    children: &mut [NodeId],
+    parts: &mut Vec<(GalleryPart, Rect)>,
+    capy_child_slot: usize,
+    before: usize,
+    hit_rect: Rect,
+) {
+    let added = children.len().saturating_sub(before);
+    if added > 0 {
+        children[capy_child_slot..].rotate_right(added);
+    }
+    parts.insert(0, (GalleryPart::Capy, hit_rect));
+}
+
 fn paint_capy<O: Copy + Eq + std::hash::Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>,
     controls: &mut GalleryMount<O>,
@@ -561,14 +587,39 @@ fn paint_capy<O: Copy + Eq + std::hash::Hash>(
     content: &GalleryScreenContent<'_>,
     children: &mut Vec<NodeId>,
 ) {
-    let state = controls.bind_button(ctx, GalleryPart::Capy, hit_rect, true, children, || {
-        button_node("gallery-capy", content.a11y_root_label, hit_rect)
-    });
+    let state = bind_capy_button(ctx, controls, hit_rect, content, children);
     Button::new(CapyButton::Header, visual)
         .icon(content.zen_icon)
         .icon_size(gm::HEADER_SIZE.capy_icon() as f32)
         .state(state)
         .paint(ctx, theme);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_phone_capy_title<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut GalleryMount<O>,
+    theme: &CapyTheme,
+    crumbs: &BreadcrumbTokens,
+    hit_rect: Rect,
+    icon_visual: Rect,
+    title_rect: Rect,
+    title: &str,
+    rtl: bool,
+    content: &GalleryScreenContent<'_>,
+    children: &mut Vec<NodeId>,
+) {
+    let state = bind_capy_button(ctx, controls, hit_rect, content, children);
+    let visual = icon_visual.union(Rect::new(title_rect.x, icon_visual.y, title_rect.width, icon_visual.height));
+    Button::new(CapyButton::Header, visual)
+        .state(state)
+        .paint(ctx, theme);
+    let style = theme.button_style(CapyButton::Header, ctx.tone, state);
+    let icon_size = (gm::HEADER_SIZE.capy_icon() as f32).min(icon_visual.width).min(icon_visual.height);
+    ctx.declare(icon_visual)
+        .icon(content.zen_icon, style.icon_color, Some(icon_size))
+        .finish();
+    paint_folder_title(ctx, crumbs, title_rect, title, rtl);
 }
 
 fn paint_new<O: Copy + Eq + std::hash::Hash>(
@@ -674,6 +725,7 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
 
     let tile = gm::HEADER_SIZE.tile();
     let lead = row.take_lead(target, target, gm::PHONE_BAR_GAP);
+    let capy_child_slot = children.len();
     if content.nested {
         let back = if content.rtl { crate::CAPY_ICONS.submenu_arrow } else { crate::CAPY_ICONS.submenu_back };
         let state = controls.bind_button(ctx, GalleryPart::Back, lead, true, children, || {
@@ -681,10 +733,6 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
         });
         Button::new(CapyButton::Ghost, lead).icon(back).circle().state(state).paint(ctx, theme);
         parts.push((GalleryPart::Back, lead));
-    } else {
-        let visual = Rect::new(lead.x + (lead.width - tile) * 0.5, row.at(tile), tile, tile);
-        paint_capy(ctx, controls, theme, lead, visual, content, children);
-        parts.push((GalleryPart::Capy, lead));
     }
 
     let icons: [(bool, GalleryPart, &str, &'static str, &str); 3] = [
@@ -724,7 +772,13 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
 
     let (start, available) = row.free(gm::PHONE_BAR_GAP);
     let available = (available - gm::PHONE_BAR_GAP).max(0.0);
+    let icon_visual = Rect::new(lead.x + (lead.width - tile) * 0.5, row.at(tile), tile, tile);
     if let Some(heading) = content.selection_count_label {
+        if !content.nested {
+            let before = children.len();
+            paint_capy(ctx, controls, theme, lead, icon_visual, content, children);
+            place_leading_capy(children, &mut parts, capy_child_slot, before, lead);
+        }
         paint_heading(ctx, tokens, &row, start + if row.rtl { -gm::PHONE_TITLE_PAD_X } else { gm::PHONE_TITLE_PAD_X }, available - gm::PHONE_TITLE_PAD_X, heading);
         return parts;
     }
@@ -732,13 +786,39 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
     let title = content.path.last().map_or("", |crumb| crumb.label);
     let text_w = ctx.measure_text(title, crumbs.current, None).width.ceil();
     let width = (gm::PHONE_TITLE_PAD_X * 2.0 + text_w).min(available);
-    if width <= 0.0 {
+    let title_rect = (width > 0.0).then(|| {
+        let x = if row.rtl { start - width } else { start };
+        Rect::new(x, row.at(target), width, target)
+    });
+    if !content.nested {
+        let before = children.len();
+        let hit_rect = if let Some(title_rect) = title_rect {
+            let hit_rect = lead.union(title_rect);
+            paint_phone_capy_title(
+                ctx,
+                controls,
+                theme,
+                &crumbs,
+                hit_rect,
+                icon_visual,
+                title_rect,
+                title,
+                row.rtl,
+                content,
+                children,
+            );
+            hit_rect
+        } else {
+            paint_capy(ctx, controls, theme, lead, icon_visual, content, children);
+            lead
+        };
+        place_leading_capy(children, &mut parts, capy_child_slot, before, hit_rect);
         return parts;
     }
-    let x = if row.rtl { start - width } else { start };
-    let rect = Rect::new(x, row.at(target), width, target);
-    paint_folder_title(ctx, &crumbs, rect, title, row.rtl);
-    parts.push((GalleryPart::Folder, rect));
+    if let Some(rect) = title_rect {
+        paint_folder_title(ctx, &crumbs, rect, title, row.rtl);
+        parts.push((GalleryPart::Folder, rect));
+    }
     parts
 }
 

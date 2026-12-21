@@ -6,7 +6,7 @@ use layer_ui::{
     DrawerPlacement, Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::surface::{
-    DockTabFrame, DrawerContentMeasure, DrawerSurfaceGeometry, PanelShellNode, dock_tab_strip_rect, drawer_content_scale, drawer_panel_bodies, drawer_surface_clipped, paint_drawer_columns, panel_grip,
+    DockTabFrame, DrawerContentMeasure, DrawerSurfaceGeometry, PanelShellNode, dock_tab_strip_rect, drawer_content_scale, drawer_panel_bodies, drawer_surface_clipped, paint_drawer_columns, panel_grip, phone_drawer_panel_bodies,
 };
 use layer_ui_kit::{
     CAPY_METRICS,
@@ -36,6 +36,7 @@ pub(crate) fn with_content_measure<R>(snap: &UiSnapshot, f: impl FnOnce(DrawerCo
     f(DrawerContentMeasure {
         properties: Some(&snap.document.layer_properties),
         palette_cells: Some(snap.brush.color_library.active_palette().swatches.len() + 1),
+        palette_history_expanded: false,
         drawer_picker: snap.brush_settings.as_deref().and_then(|v| v.drawer_picker.as_deref()),
         panel_measure: Some(&measure),
     })
@@ -81,7 +82,7 @@ impl DrawerSwipe {
     pub(crate) fn panel(&self) -> Panel { self.swipe.payload.1 }
     fn spec(&self) -> ctk::SettleSpec {
         ctk::SettleSpec { free: [0.0, self.travel], below: ctk::settle::Zone::Locked, above: ctk::settle::Zone::Locked, detents: Vec::new(),
-            snaps: ctk::SnapPoints::Points(vec![0.0, self.travel]), spring: CAPY_METRICS.motion.navigation, fling_velocity: self.travel * 0.5, deceleration: 0.0 }
+            snaps: ctk::SnapPoints::Points(vec![0.0, self.travel]), spring: CAPY_METRICS.motion.navigation, fling_velocity: self.travel * 0.5, deceleration: 0.0, no_overshoot: false }
     }
     pub(crate) fn drag(&mut self, x: f32, device_ns: u64, now_ns: u64, reduced: bool) { let s = self.spec(); self.swipe.drag(&s, x, device_ns, now_ns, reduced); }
     pub(crate) fn release(&mut self, x: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> bool { let s = self.spec(); self.swipe.release(&s, x, device_ns, now_ns, reduced).unwrap_or(0.0) > 0.0 }
@@ -353,6 +354,8 @@ impl MountedDockSurface {
                 ctx.state().brush_settings.search_open,
                 ctx.state().brush_settings.library.search_open,
                 ctx.state().brush_settings.pad,
+                ctx.state().brush_settings.library.scroll_views().map(ctk::ScrollView::revision),
+                ctx.state().brush_settings.form.scroll_views().map(ctk::ScrollView::revision),
             ));
             Some((
                 s.revision,
@@ -368,6 +371,7 @@ impl MountedDockSurface {
         });
         let _theme = inputs.read(|ctx| ctx.frame().theme);
         let _scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
+        let _drawer_scroll_rev = inputs.read(|ctx| ctx.state().phone.drawer_scroll.revision());
         let _want_inventory = inputs.read(|ctx| ctx.frame().want_inventory);
         let _open_footer_menu = inputs.read(|ctx| crate::overlays::open_canvas_menu(ctx.state()));
         let _bs_form = inputs.read(|ctx| (
@@ -398,26 +402,44 @@ impl MountedDockSurface {
                         if drawer.is_picker() {
                             crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, TOOL_DRAWER_NODE_ID);
                         } else {
-                            let panels: Vec<Panel> = drawer.columns.iter().flatten().copied().collect();
-                            if panels.len() == 1 {
-                                let panel = drawer.page_panel(panels[0]);
-                                this.panel_output.inventory_panel(f.want_inventory && !presented.retiring, panel, content);
-                                paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, content, TOOL_DRAWER_NODE_ID, snapshot, None, None, &mut this.panel_output);
-                            } else {
-                                let placement = DrawerPlacement {
-                                    bounds: layer_ui_kit::rect_to_bounds(content), anchor: layer_ui_kit::rect_to_bounds(content),
-                                    direction: local.edge, columns: vec![Bounds { x: 0.0, y: 0.0, width: content.width, height: content.height }],
-                                    tab_presentations: Vec::new(), tile_scale: None, corner_radius: None,
-                                };
-                                if let Some(geometry) = DrawerSurfaceGeometry::resolve(&placement, placement.bounds, &theme.metrics) {
-                                    let bodies = with_content_measure(snapshot, |content| {
-                                        drawer_panel_bodies(&theme.metrics, drawer, &snapshot.layout.workspace.layout, &placement, &geometry, hdr_paint(snapshot), content)
-                                    });
-                                    paint_drawer_columns(out, theme, bodies, |out, panel, body| {
-                                        this.panel_output.inventory_panel(f.want_inventory && !presented.retiring, panel, body);
-                                        paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, body, TOOL_DRAWER_NODE_ID, snapshot, None, None, &mut this.panel_output);
-                                    });
+                            let bodies = with_content_measure(snapshot, |mut measure| {
+                                measure.palette_history_expanded = s.panels.palettes_history_expanded(PanelSlot::Drawer(DrawerId::Phone));
+                                phone_drawer_panel_bodies(
+                                    &theme.metrics, drawer, &snapshot.layout.workspace.layout, content,
+                                    phone.landscape, hdr_paint(snapshot), measure,
+                                )
+                            });
+                            if bodies.needs_scroll(content) {
+                                let scroll_key = crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key();
+                                let scroll_hit = crate::workspace::reg(&mut table, mount, WorkspacePart::PhoneDrawerScroll);
+                                let guard = out.begin_scroll(
+                                    &s.allocator,
+                                    ctk::ScrollSpec {
+                                        key: crate::property_nodes::PropertyTarget::Scroll(scroll_key),
+                                        viewport: content,
+                                        content_height: bodies.content_height,
+                                        offset_y: s.phone.drawer_scroll.offset_y(),
+                                        axis: ctk::GestureAxis::Vertical,
+                                    },
+                                    |_, _| scroll_hit,
+                                );
+                                out.stamp_owner(ComponentKey::Workspace);
+                                paint_drawer_columns(out, theme, bodies.into_parts(), |out, panel, body| {
+                                    this.panel_output.inventory_panel(f.want_inventory && !presented.retiring, panel, body);
+                                    paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, body, TOOL_DRAWER_NODE_ID, snapshot, None, None, &mut this.panel_output);
+                                });
+                                if let Some(pres) = f.scrollbars.presentation(scroll_key, s.phone.drawer_scroll.has_active_drag())
+                                    && guard.scope.max_scroll_y > 0.5
+                                {
+                                    let _ = out.end_scroll_with_bar(guard, content, content.max_x(), layer_ui_kit::CapyClass, ctk::Interaction::NONE, pres, theme);
+                                } else {
+                                    out.end_scroll(guard);
                                 }
+                            } else {
+                                paint_drawer_columns(out, theme, bodies.into_parts(), |out, panel, body| {
+                                    this.panel_output.inventory_panel(f.want_inventory && !presented.retiring, panel, body);
+                                    paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, body, TOOL_DRAWER_NODE_ID, snapshot, None, None, &mut this.panel_output);
+                                });
                             }
                         }
                         if let Some((bar, footer)) = filter_footer {

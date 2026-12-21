@@ -1054,6 +1054,22 @@ impl ContentDrawer {
         self.place(layout, viewport, heights, None)
     }
 
+    pub fn phone_sets_split_widths(&self, available: f32) -> Option<[f32; 2]> {
+        let is_sets = self.columns.len() == 2
+            && self.columns[0]
+                .iter()
+                .any(|p| matches!(p, Panel::BrushSets | Panel::SculptSets | Panel::FilterTypes));
+        if !is_sets {
+            return None;
+        }
+        let sets_w = (available * 0.36)
+            .round()
+            .clamp(104.0, 144.0)
+            .min((available - 1.0).max(1.0));
+        let tools_w = (available - sets_w - 1.0).max(1.0);
+        Some([sets_w, tools_w])
+    }
+
     pub fn placed_column_widths(&self, input: &crate::LayoutResolveInput<'_>, viewport: [f32; 2]) -> Option<Vec<f32>> {
         let phone_state = input.phone_state();
         let safe_area = std::array::from_fn::<f32, 4, _>(|side| phone_state.insets[side].max(phone_state.safe_area[side]));
@@ -1130,11 +1146,7 @@ impl ContentDrawer {
                 });
             }
             let color = self.columns.iter().position(|panels| panels.contains(&Panel::Color));
-            let sets_split = self.columns.len() == 2
-                && self.columns[0].iter().any(|p| matches!(p, Panel::BrushSets | Panel::SculptSets | Panel::FilterTypes));
-            let (widths, columns) = if sets_split {
-                let sets_w = (available * 0.36).round().clamp(104.0, 144.0).min((available - 1.0).max(1.0));
-                let tools_w = (available - sets_w - 1.0).max(1.0);
+            let (widths, columns) = if let Some([sets_w, tools_w]) = self.phone_sets_split_widths(available) {
                 (
                     vec![sets_w, tools_w],
                     vec![

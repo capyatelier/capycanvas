@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP};
 use ctk::{
-    AnimProp, ContactLane, DeclaredOpacity, DirectionalClaim, GestureAxis, GestureOffers,
+    ContactLane, DeclaredLiveTranslation, DirectionalClaim, GestureAxis, GestureOffers,
     Interaction, KeyPress, LocalHit, PageSwipeTrack, Pickup, PointerEvent, PointerPhase,
-    ReorderDrag, ReorderStep, RoutedHit, SettleSpec, SheetTrack, SheetTrackStep, SwipeClaimStart,
-    SwipeDirection, SwipeStep, Transition, Update, button_pointer_update, directional_swipe_claim,
-    drop_slot, hash_key,
+    ReorderDrag, ReorderStep, RoutedHit, ScrollView, SettleSpec, SheetTrack, SheetTrackStep,
+    SwipeClaimStart, SwipeDirection, SwipeStep, Update, button_pointer_update,
+    directional_swipe_claim, drop_slot, hash_key,
 };
 use ctk_scene::{GlassMode, Rect, TransformId};
 use layer_ui::{
@@ -34,10 +34,11 @@ use layer_ui_kit::components::header::phone_menu::{
 };
 use layer_ui_kit::components::header::{CanvasBarTarget, PhoneFooterTarget};
 use layer_ui_kit::components::phone_sheet::{
-    EDGE_SHEET_FILTER_FOOTER_HEIGHT, EdgeSheetRetainedKey, EdgeSheetSample,
+    EDGE_SHEET_FILTER_FOOTER_HEIGHT, EdgeSheetRetainedKey, EdgeSheetSample, NameBarFade,
     WORKSPACE_NAME_BAR_HEIGHT, WorkspaceNameBarState, edge_sheet_axis_sign,
     edge_sheet_filter_covered, edge_sheet_retained_key, paint_edge_sheet,
     phone_menu_swipe_settle_spec, phone_pager_axis, phone_pager_settle_spec, phone_pager_stride,
+    workspace_name_dot_offset, workspace_name_label_offset,
 };
 use layer_ui_kit::{CAPY_METRICS, CapyTheme, bounds_to_rect, rect_to_bounds};
 
@@ -346,6 +347,7 @@ pub(crate) struct PhonePagerHost {
     last_switch_seq: u64,
     pending: bool,
     pub(crate) name_bar: RefCell<WorkspaceNameBarState>,
+    retained_fade: Option<NameBarFade>,
     held_lane: Option<ContactLane>,
     axis: usize,
     stride: f32,
@@ -354,7 +356,15 @@ pub(crate) struct PhonePagerHost {
 }
 
 impl PhonePagerHost {
-    fn begin(&mut self, active: usize, count: usize, phone: &PhoneLayout, start: SwipeClaimStart) {
+    pub(crate) fn last_switch_seq(&self) -> u64 { self.last_switch_seq }
+    pub(crate) fn retained_fade(&self) -> Option<NameBarFade> { self.retained_fade }
+
+    pub(crate) fn cursor(&self, snap: Option<&UiSnapshot>, now_ns: u64) -> f32 {
+        let active = snap.and_then(|s| s.phone_workspace_index()).unwrap_or(self.last_active);
+        active as f32 + self.offset_pages(now_ns)
+    }
+
+    fn begin(&mut self, active: usize, count: usize, phone: &PhoneLayout, start: SwipeClaimStart, reduced: bool) {
         (self.axis, self.stride, self.last_count, self.last_active) = (
             phone_pager_axis(phone.landscape),
             phone_pager_stride(phone),
@@ -370,7 +380,11 @@ impl PhonePagerHost {
             (false, false) => initial,
         };
         self.track.press_from(active, start.origin[self.axis], 1.0, initial, start.device_ns, start.now_ns);
-        self.name_bar.borrow_mut().begin_swipe();
+        let mut bar = self.name_bar.borrow_mut();
+        bar.begin_swipe_at(start.now_ns, reduced);
+        if let Some(fade) = bar.active_fade() {
+            self.retained_fade = Some(fade);
+        }
     }
 
     fn drag(&mut self, count: usize, pos: [f32; 2], device_ns: u64, now_ns: u64, reduced: bool) {
@@ -447,7 +461,13 @@ impl PhonePagerHost {
             bar.arm_hold(now_ns);
         }
         let name_done = bar.step(now_ns, reduced);
-        (bar.opacity(now_ns, reduced), settled || name_done)
+        let opacity = bar.opacity(now_ns, reduced);
+        if let Some(fade) = bar.active_fade() {
+            self.retained_fade = Some(fade);
+        } else if !bar.is_visible(now_ns, reduced) {
+            self.retained_fade = None;
+        }
+        (opacity, settled || name_done)
     }
 
     fn offset_px(&self, now_ns: u64) -> f32 { PageSwipeTrack::sample(&self.track, now_ns) }
@@ -456,6 +476,7 @@ impl PhonePagerHost {
         self.track.snap_home();
         self.pending = false;
         self.held_lane = None;
+        self.retained_fade = None;
         self.name_bar.borrow_mut().hide();
     }
 }
@@ -486,11 +507,17 @@ pub(crate) struct PhoneHostState {
     pub(crate) sheet: PhoneSheetHost,
     pub(crate) pager: PhonePagerHost,
     menu_swipe: PhoneMenuSwipeHost,
+    pub(crate) menu_nav: ctk::InlineMenuNav,
+    pub(crate) drawer_scroll: ScrollView,
     pub(crate) sliders: PhoneEdgeSliderController<ToolbarContext>,
     slider_optimistic: [Option<f32>; 2],
     slider_held_lane: Option<ContactLane>,
     reorder_held_lane: Option<ContactLane>,
     reorder_cancel_gen: u64,
+    active_settings_bar: Option<(Arc<UiSnapshot>, Rect, layer_ui::SettingsBarFit)>,
+    retiring_settings_bar: Option<(Arc<UiSnapshot>, Rect, layer_ui::SettingsBarFit)>,
+    settings_bar_present_at_swipe: bool,
+    name_bar_viewport: [f32; 2],
     pub(crate) menu_list_width: Cell<f32>,
     pub(crate) tile_editing: bool,
     pub(crate) keyboard_focused: bool,
@@ -510,11 +537,17 @@ impl PhoneHostState {
             sheet: PhoneSheetHost::default(),
             pager: PhonePagerHost::default(),
             menu_swipe: PhoneMenuSwipeHost::default(),
+            menu_nav: ctk::InlineMenuNav::new(OverlayScroll::PhoneMenu.key()),
+            drawer_scroll: ScrollView::new(OverlayScroll::PhoneDrawer.key()),
             sliders: PhoneEdgeSliderController::new(),
             slider_optimistic: [None; 2],
             slider_held_lane: None,
             reorder_held_lane: None,
             reorder_cancel_gen: 0,
+            active_settings_bar: None,
+            retiring_settings_bar: None,
+            settings_bar_present_at_swipe: false,
+            name_bar_viewport: [0.0; 2],
             menu_list_width: Cell::new(0.0),
             tile_editing: false,
             keyboard_focused: false,
@@ -527,6 +560,85 @@ impl PhoneHostState {
             last_now_ns: 0,
             last_reduced: false,
         }
+    }
+
+    fn begin_pager(&mut self, active: usize, count: usize, phone: &PhoneLayout, start: SwipeClaimStart, reduced: bool) {
+        self.settings_bar_present_at_swipe = self.active_settings_bar.is_some();
+        self.name_bar_viewport = phone.viewport;
+        self.pager.begin(active, count, phone, start, reduced);
+    }
+
+    pub(crate) fn sync_settings_bar_retention(
+        &mut self,
+        snap: Option<&Arc<UiSnapshot>>,
+        live: Option<(Rect, &layer_ui::SettingsBarFit)>,
+        live_bar_rect: Option<Rect>,
+        phone: Option<&PhoneLayout>,
+        reduced: bool,
+    ) {
+        let Some(phone) = phone else {
+            self.active_settings_bar = None;
+            self.retiring_settings_bar = None;
+            self.settings_bar_present_at_swipe = false;
+            return;
+        };
+        if self.name_bar_viewport != [0.0; 2] && self.name_bar_viewport != phone.viewport {
+            self.name_bar_viewport = phone.viewport;
+            self.pager.reset();
+            self.retiring_settings_bar = None;
+            self.settings_bar_present_at_swipe = false;
+        }
+        if let Some(rect) = live_bar_rect.filter(|r| !r.is_empty())
+            && self.pager.name_bar.borrow().locked_rect().is_some()
+        {
+            self.pager.name_bar.borrow_mut().lock_rect(rect);
+        }
+        let raw_fade = (!reduced).then(|| self.pager.name_bar.borrow().settings_bar_fade()).flatten();
+        let fading_out = self.settings_bar_present_at_swipe && raw_fade.is_some_and(|f| f.to < f.from);
+        if let (Some(snap), Some((rect, fit))) = (snap, live) {
+            self.active_settings_bar = Some((snap.clone(), rect, fit.clone()));
+            self.retiring_settings_bar = None;
+        } else if fading_out {
+            if self.retiring_settings_bar.is_none() {
+                self.retiring_settings_bar = self.active_settings_bar.take();
+            }
+            if let (Some(next), Some((prev, _, _))) = (snap, self.retiring_settings_bar.as_ref())
+                && !settings_bar_still_current(prev, next)
+            {
+                self.retiring_settings_bar = None;
+                self.active_settings_bar = None;
+            }
+        } else {
+            self.active_settings_bar = None;
+            self.retiring_settings_bar = None;
+        }
+    }
+
+    pub(crate) fn retiring_settings_bar(&self) -> Option<(&UiSnapshot, Rect, &layer_ui::SettingsBarFit)> {
+        self.retiring_settings_bar.as_ref().map(|(s, r, f)| (s.as_ref(), *r, f))
+    }
+
+    pub(crate) fn settings_bar_name_fade(&self, has_live: bool, reduced: bool) -> Option<NameBarFade> {
+        let fade = (!reduced).then(|| self.pager.name_bar.borrow().settings_bar_fade()).flatten()?;
+        if fade.to < fade.from {
+            (self.settings_bar_present_at_swipe && (has_live || self.retiring_settings_bar.is_some())).then_some(fade)
+        } else {
+            has_live.then_some(fade)
+        }
+    }
+
+    pub(crate) fn settings_bar_resting_opacity(&self, now_ns: u64, reduced: bool) -> f32 {
+        let bar = self.pager.name_bar.borrow();
+        if !self.settings_bar_present_at_swipe && bar.active_fade().is_some_and(|f| f.to > f.from) {
+            0.0
+        } else {
+            bar.settings_bar_opacity(now_ns, reduced)
+        }
+    }
+
+    pub(crate) fn settings_bar_hidden_by_name_bar(&self, has_live: bool, now_ns: u64, reduced: bool) -> bool {
+        self.settings_bar_name_fade(has_live, reduced).is_none()
+            && self.settings_bar_resting_opacity(now_ns, reduced) <= f32::EPSILON
     }
 
     pub(crate) fn has_active_drag(&self) -> bool {
@@ -599,14 +711,29 @@ impl PhoneHostState {
             self.reorder_cancel_gen = self.reorder_cancel_gen.wrapping_add(1);
             self.tile_editing = false;
             self.pager.reset();
+            self.active_settings_bar = None;
+            self.retiring_settings_bar = None;
+            self.settings_bar_present_at_swipe = false;
             self.menu_swipe.reset();
             let _ = self.sliders.cancel(now_ns, reduced);
             (self.slider_optimistic, self.slider_held_lane) = ([None; 2], None);
         }
         (self.last_phone_active, self.last_landscape) = (active_phone, next_landscape);
+        let prev_drawer = prev.and_then(|p| active_sheet_in(p)).filter(|k| is_drawer_kind(*k));
+        let next_drawer = active_sheet_in(next).filter(|k| is_drawer_kind(*k));
+        if (next_drawer.is_some() && next_drawer != prev_drawer)
+            || (next_drawer.is_none() && self.sheet.retiring_kind().is_none())
+        {
+            self.drawer_scroll.sync_offset(0.0, None);
+        }
         self.sheet.sync_snapshot(prev, next, phone, kb, now_ns, reduced);
         self.pager.sync_snapshot(next, phone, now_ns, reduced);
-        if !menu_open(next) {
+        if menu_open(next) {
+            if prev.is_some_and(|p| !menu_open(p)) {
+                self.menu_nav.scroll_mut().sync_offset(0.0, None);
+            }
+            self.menu_nav.show_page(hash_key(next.layout.phone.menu_navigation.current().name()));
+        } else {
             if self.menu_swipe.track.is_held() { self.mark_lane(self.menu_swipe.held_lane); }
             self.menu_swipe.reset();
         }
@@ -639,6 +766,10 @@ impl PhoneHostState {
         let (sheet_progress, sheet_settled) = self.sheet.step(phone, kb, now_ns, reduced);
         let switch_pending = snap.is_some_and(|s| s.layout.phone.pending_workspace_switch.is_some());
         let (name_opacity, pager_settled) = self.pager.step(switch_pending, now_ns, reduced);
+        if !self.pager.name_bar.borrow().is_visible(now_ns, reduced) {
+            self.settings_bar_present_at_swipe = false;
+            self.retiring_settings_bar = None;
+        }
         let menu_settled = self.menu_swipe.step(now_ns);
         let visible = snap.zip(phone).is_some_and(|(s, p)| sliders_visible(s, p));
         let slider_settled = self.sliders.sync(visible, sheet_progress, now_ns, reduced);
@@ -650,6 +781,15 @@ impl PhoneHostState {
         let (layouts, rest) = slider_layout_pairs_in(self, snap, phone, ev.now_ns);
         self.sliders.hit_test_press(&layouts, &rest, ev.source, ev.pos, ev.now_ns).is_some()
     }
+}
+
+fn settings_bar_still_current(prev: &UiSnapshot, next: &UiSnapshot) -> bool {
+    let Some(prev_bar) = prev.bar_view(layer_ui::CanvasBarSlot::Settings) else { return false };
+    let Some(next_ref) = next.phone_bar.as_deref().and_then(|p| p.settings_bar_reference.as_deref()) else { return false };
+    next_ref.key == prev_bar.key
+        && next.brush.toolbar_context.tool == prev.brush.toolbar_context.tool
+        && next.brush.toolbar_context.operation == prev.brush.toolbar_context.operation
+        && next.brush.brush.tool == prev.brush.brush.tool
 }
 
 pub(crate) fn sheet_translation(ctx: &CapyCtx<'_>, pred: impl FnOnce(PhoneSheetKind) -> bool) -> [f32; 2] {
@@ -854,7 +994,7 @@ pub(crate) fn phone_pager_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHi
         let Some(active) = snap.phone_workspace_index() else { return false };
         let (count, state) = (snap.phone_workspace_pages.len(), ctx.state_mut());
         let reduced = state.motion.reduced_motion();
-        state.phone.pager.begin(active, count, &phone, start);
+        state.phone.begin_pager(active, count, &phone, start, reduced);
         state.phone.pager.drag(count, ev.pos, ev.device_ns, ev.now_ns, reduced);
         true
     })
@@ -905,7 +1045,7 @@ pub(crate) fn name_bar_visible(ctx: &CapyCtx<'_>) -> bool {
     let (Some(snap), Some(layout)) = (ctx.frame().snapshot, phone_layout(ctx)) else { return false };
     !layout.hidden && !snap.phone_workspace_pages.is_empty()
         && (ctx.frame().phone_name_bar_opacity > f32::EPSILON
-            || ctx.state().phone.pager.name_bar.borrow().fade_started_ns().is_some())
+            || ctx.state().phone.pager.name_bar.borrow().active_fade().is_some())
 }
 fn phone_layout<'a>(ctx: &'a CapyCtx<'_>) -> Option<&'a PhoneLayout> { ctx.frame().resolved?.phone.as_ref() }
 
@@ -937,13 +1077,13 @@ impl PhoneComponent {
         let color_pair = inputs.read(|ctx| ctx.frame().snapshot.map(|s| ColorPair::new(&s.brush.colors, s.display_headroom, s.sdr_rendition)));
         let pager_offset = f32::from_bits(inputs.read(|ctx| {
             let off = ctx.state().phone.pager.offset_px(ctx.frame().now_ns);
-            if off.abs() > 0.5 { off.to_bits() } else { 0 }
+            if off.abs() > f32::EPSILON { off.to_bits() } else { 0 }
         }));
         let _pages_key = inputs.read(|ctx| {
             ctx.frame().snapshot.map(|s| (Arc::as_ptr(&s.phone_workspace_pages) as *const () as usize, s.phone_workspace_pages.len()))
         });
         let neighbor_indices = inputs.read(move |ctx| {
-            if pager_offset.abs() <= 0.5 { return None; }
+            if pager_offset.abs() <= f32::EPSILON { return None; }
             let snap = ctx.frame().snapshot?;
             let active_idx = snap.phone_workspace_index()?;
             let neighbor_idx = if pager_offset < 0.0 {
@@ -965,26 +1105,27 @@ impl PhoneComponent {
             |ctx, (out, mount, layout, view, loc, theme, chrome, order, color_pair, pager_offset, neighbor_indices, reorder)| {
                 let allocator = &ctx.state().allocator;
                 let pager_tr = if layout.landscape { [0.0, pager_offset] } else { [pager_offset, 0.0] };
-                let grid_tx = (pager_offset.abs() > 0.5).then(|| {
+                let grid_tx = (pager_offset.abs() > f32::EPSILON).then(|| {
                     out.alloc_transform(allocator, PropertyTarget::Surface(PHONE_BAR_NODE_ID), pager_tr, [1.0, 1.0])
                 });
                 let neighbor_data = neighbor_indices.zip(ctx.frame().snapshot).and_then(|((active_idx, neighbor_idx), snap)| {
                     let page = snap.phone_workspace_pages.get(neighbor_idx)?;
                     let shift = pager_offset + if neighbor_idx > active_idx { 1.0 } else { -1.0 } * phone_pager_stride(&layout);
+                    let offset = if layout.landscape { [0.0, shift] } else { [shift, 0.0] };
                     let (_, _, n_grid, n_tiles, _) = layout.grid_for_count(page.tiles.len());
                     let n_tx = out.alloc_transform(
                         allocator,
                         PropertyTarget::PageLayer(hash_key("phone-pager-neighbor")),
-                        if layout.landscape { [0.0, shift] } else { [shift, 0.0] },
+                        offset,
                         [1.0, 1.0],
                     );
-                    Some((bounds_to_rect(n_grid), &page.tiles[..], n_tiles.into_iter().map(bounds_to_rect).collect::<Vec<_>>(), n_tx))
+                    Some((bounds_to_rect(n_grid), &page.tiles[..], n_tiles.into_iter().map(bounds_to_rect).collect::<Vec<_>>(), n_tx, offset))
                 });
-                let neighbor_grid = neighbor_data.as_ref().map(|(grid_rect, tiles, tile_rects, transform)| PhoneGridNeighbor {
-                    grid_rect: *grid_rect, tiles, tile_rects, color_pair, transform: *transform,
+                let neighbor_grid = neighbor_data.as_ref().map(|(grid_rect, tiles, tile_rects, transform, offset)| PhoneGridNeighbor {
+                    grid_rect: *grid_rect, tiles, tile_rects, color_pair, transform: *transform, offset: *offset,
                 });
                 let parts = mount_phone_bar(out, ComponentKey::Phone, mount, &theme, &PhoneBarContent {
-                    layout: &layout, view: &view, reorder, grid_transform: grid_tx, neighbor_grid,
+                    layout: &layout, view: &view, reorder, grid_transform: grid_tx, grid_offset: pager_tr, neighbor_grid,
                     color_pair, chrome, window_control_order: order, loc: loc.as_ref(),
                 });
                 ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Phone(parts));
@@ -1233,7 +1374,7 @@ impl PhoneSlidersComponent {
             let fill = resolve_slider_fill_and_text(&numeric, value).0;
             let (rest, active) = (bounds_to_rect(phone.slider_rect(index)), bounds_to_rect(phone.slider_active_rect(index)));
             let strip = if active.is_empty() { rest } else { active };
-            let spec = BrushSliderContactSpec { tile, numeric, target: context, pos: event.pos, value, fill, strip, geometry: phone_slider_geometry_in(phone, strip) };
+            let spec = BrushSliderContactSpec { tile, numeric, target: context, pos: event.pos, value, fill, geometry: phone_slider_geometry_in(phone, strip) };
             ctx.state_mut().phone.slider_held_lane = Some(ContactLane::of(event.source));
             let gid = ctx.state_mut().shell.next_action_seq();
             (self.slider_gesture_id, self.slider_setting_id) = (gid, setting_id);
@@ -1246,14 +1387,14 @@ impl PhoneSlidersComponent {
         let Some((tile, context)) = ctx.state().phone.sliders.target() else { return Update::ignored() };
         let (gid, sid, idx) = (self.slider_gesture_id, self.slider_setting_id, (tile.id as usize).min(1));
         let (result, released, cancelled) = match event.phase {
-            PointerPhase::Move => (ctx.state_mut().phone.sliders.move_pointer(event.pos, event.viewport), false, false),
+            PointerPhase::Move => (ctx.state_mut().phone.sliders.move_pointer(event.pos), false, false),
             PointerPhase::Up => {
                 ctx.state_mut().phone.slider_held_lane = None;
                 let double_click = ctx.state().window_chrome.chrome().double_click.for_source(event.source);
                 if let Some(id) = sid
                     && ctx.state_mut().phone.sliders.slider_mut().is_double_tap(event.pos, event.now_ns, double_click)
                 {
-                    let _ = ctx.state_mut().phone.sliders.release(event.pos, event.viewport, event.now_ns, reduced);
+                    let _ = ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, reduced);
                     ctx.state_mut().phone.slider_optimistic[idx] = None;
                     (self.slider_setting_id, self.slider_gesture_id) = (None, 0);
                     let mut out = Update::consumed().with_release().with_rebuild();
@@ -1264,7 +1405,7 @@ impl PhoneSlidersComponent {
                     }));
                     return out;
                 }
-                (ctx.state_mut().phone.sliders.release(event.pos, event.viewport, event.now_ns, reduced), true, false)
+                (ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, reduced), true, false)
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
                 ctx.state_mut().phone.slider_held_lane = None;
@@ -1301,48 +1442,101 @@ impl PhoneSlidersComponent {
     }
 }
 
+fn name_bar_label_key() -> u64 { hash_key("phone-name-bar-label") }
+fn name_bar_dot_key() -> u64 { hash_key("phone-name-bar-dot") }
+pub(crate) fn name_bar_fade_key() -> u64 { hash_key("phone-name-bar-fade") }
+pub(crate) fn settings_bar_name_fade_key() -> u64 { hash_key("phone-settings-bar-name-fade") }
+
+pub(crate) fn name_bar_live_scalar(ctx: &CapyCtx<'_>, key: u64) -> Option<f32> {
+    let phone = phone_layout(ctx)?;
+    let pager = &ctx.state().phone.pager;
+    let bar = pager.name_bar.borrow().locked_rect().or(ctx.frame().phone_name_bar_reference_rect)?;
+    let count = ctx.frame().snapshot.map_or(0, |s| s.phone_workspace_pages.len());
+    let cursor = pager.cursor(ctx.frame().snapshot, ctx.frame().now_ns);
+    if key == name_bar_label_key() {
+        Some(workspace_name_label_offset(bar, cursor, phone.landscape))
+    } else if key == name_bar_dot_key() {
+        Some(workspace_name_dot_offset(count, cursor))
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PhoneNameBarComponent;
 
 impl PhoneNameBarComponent {
     pub(crate) fn build(&mut self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
-        let Some((area, landscape)) = inputs.read(|ctx| phone_layout(ctx).map(|p| (bounds_to_rect(p.clear_area), p.landscape))) else { return };
-        let Some((_pages_ptr, page_count)) = inputs.read(|ctx| {
-            ctx.frame().snapshot.map(|s| (Arc::as_ptr(&s.phone_workspace_pages) as *const () as usize, s.phone_workspace_pages.len()))
+        let Some(landscape) = inputs.read(|ctx| phone_layout(ctx).map(|p| p.landscape)) else { return };
+        let Some((_names_hash, page_count)) = inputs.read(|ctx| {
+            let snap = ctx.frame().snapshot?;
+            let names_hash = snap.phone_workspace_pages.iter().fold(0u64, |h, p| hash_key((h, p.name.as_str())));
+            Some((names_hash, snap.phone_workspace_pages.len()))
         }) else { return };
         if page_count == 0 { return; }
-        let active = inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.phone_workspace_index()).unwrap_or(0));
         let theme = inputs.read(|ctx| ctx.frame().theme);
+        let viewport = inputs.read(|ctx| ctx.frame().viewport);
         let reduced = inputs.read(|ctx| ctx.state().motion.reduced_motion());
-        let fade_started = inputs.read(|ctx| ctx.state().phone.pager.name_bar.borrow().fade_started_ns());
-        let offset_pages = f32::from_bits(inputs.read(|ctx| {
-            let off = ctx.state().phone.pager.offset_pages(ctx.frame().now_ns);
-            if off.abs() > f32::EPSILON { off.to_bits() } else { 0 }
-        }));
+        let active_fade = inputs.read(|ctx| {
+            ctx.state().phone.pager.retained_fade().map(NameBarFade::key_bits)
+        });
+        let candidate_rect = inputs.read(|ctx| {
+            ctx.state().phone.pager.name_bar.borrow().locked_rect()
+                .or(ctx.frame().phone_name_bar_reference_rect)
+                .map(|r| r.to_array().map(f32::to_bits))
+        });
+        let fallback_area = inputs.read(move |ctx| {
+            candidate_rect.is_none().then(|| phone_layout(ctx).map(|p| bounds_to_rect(p.clear_area))).flatten()
+        });
         inputs.publish(
-            (out, area, landscape, active, theme, reduced, fade_started, offset_pages),
-            |ctx, (out, area, landscape, active, theme, reduced, fade_started, offset_pages)| {
+            (out, fallback_area, landscape, theme, viewport, reduced, active_fade, candidate_rect),
+            |ctx, (out, fallback_area, landscape, theme, viewport, reduced, active_fade, candidate_rect)| {
                 let Some(snap) = ctx.frame().snapshot else { return };
-                let name_bar_ref = &ctx.state().phone.pager.name_bar;
+                let pager = &ctx.state().phone.pager;
                 let names: Vec<&str> = snap.phone_workspace_pages.iter().map(|p| p.name.as_str()).collect();
-                let bar_rect = name_bar_ref.borrow_mut().place(area, &theme, &names);
+                let candidate = candidate_rect.map(|bits| Rect::from_array(bits.map(f32::from_bits)));
+                let area = fallback_area.unwrap_or(Rect::ZERO);
+                let bar_rect = pager.name_bar.borrow_mut().resolve_rect(candidate, area, &theme, &names);
                 if bar_rect.is_empty() { return; }
-                if let Some(started_ns) = fade_started.filter(|_| !reduced) {
-                    let effect = out.alloc_effect(1.0);
-                    out.declare_opacity(DeclaredOpacity {
-                        key: hash_key("phone-name-bar-fade"),
-                        effect,
-                        from: 1.0,
-                        to: 0.0,
-                        damage: bar_rect,
-                        transition: Transition::new(AnimProp::Opacity, CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.standard),
-                        started_ns,
-                    });
-                    out.with_effect(effect, |out| {
-                        let _ = name_bar_ref.borrow_mut().paint(out, &theme, area, &names, active, offset_pages, landscape, 1.0);
-                    });
+                let cursor = pager.cursor(Some(snap), ctx.frame().now_ns);
+                let label_off = workspace_name_label_offset(bar_rect, cursor, landscape);
+                let dot_off = workspace_name_dot_offset(names.len(), cursor);
+                let allocator = &ctx.state().allocator;
+                let label_tx = out.alloc_transform(
+                    allocator,
+                    PropertyTarget::PhoneNameBarLabel,
+                    if landscape { [0.0, label_off] } else { [label_off, 0.0] },
+                    [1.0, 1.0],
+                );
+                let dot_tx = out.alloc_transform(
+                    allocator,
+                    PropertyTarget::PhoneNameBarDot,
+                    [dot_off, 0.0],
+                    [1.0, 1.0],
+                );
+                out.declare_live_translation(DeclaredLiveTranslation {
+                    key: name_bar_label_key(),
+                    transform: label_tx,
+                    base: [0.0, 0.0],
+                    scale: if landscape { [0.0, 1.0] } else { [1.0, 0.0] },
+                    damage: bar_rect,
+                });
+                out.declare_live_translation(DeclaredLiveTranslation {
+                    key: name_bar_dot_key(),
+                    transform: dot_tx,
+                    base: [0.0, 0.0],
+                    scale: [1.0, 0.0],
+                    damage: bar_rect,
+                });
+                let paint = |out: &mut CapyPaintCtx<'_>| {
+                    let _ = pager.name_bar.borrow().paint_in_rect_retained(
+                        out, &theme, bar_rect, &names, landscape, label_tx, dot_tx,
+                    );
+                };
+                if let Some(fade_bits) = active_fade.filter(|_| !reduced) {
+                    NameBarFade::from_key_bits(fade_bits).declare(out, name_bar_fade_key(), bar_rect, viewport, paint);
                 } else {
-                    let _ = name_bar_ref.borrow_mut().paint(out, &theme, area, &names, active, offset_pages, landscape, 1.0);
+                    paint(out);
                 }
                 out.set_base_rect(bar_rect, false);
             },
@@ -1364,9 +1558,9 @@ fn activate_tile(ctx: &mut CapyEventCtx<'_>, tile_id: u32, hit: LocalHit, rect: 
     Update::intent(AppIntent::from(UiAction::Phone { action: PhoneAction::ActivateTile { id: tile_id } }))
 }
 
-pub(crate) struct PhoneMenuComponent { nav: ctk::InlineMenuNav, page: (u64, usize), direction: std::cmp::Ordering, carried: bool }
+pub(crate) struct PhoneMenuComponent { page: (u64, usize), direction: std::cmp::Ordering, carried: bool }
 impl Default for PhoneMenuComponent {
-    fn default() -> Self { Self { nav: ctk::InlineMenuNav::new(OverlayScroll::PhoneMenu.key()), page: (0, 0), direction: std::cmp::Ordering::Equal, carried: false } }
+    fn default() -> Self { Self { page: (0, 0), direction: std::cmp::Ordering::Equal, carried: false } }
 }
 
 pub(crate) fn menu_open(snap: &UiSnapshot) -> bool { snap.layout.phone.menu && snap.phone_menu.is_some() }
@@ -1397,6 +1591,7 @@ impl PhoneMenuComponent {
         let rtl = inputs.read(|ctx| ctx.frame().chrome.rtl);
         let scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
         let open_footer_menu = inputs.read(|ctx| crate::overlays::open_canvas_menu(ctx.state()));
+        let _scroll_rev = inputs.read(|ctx| ctx.state().phone.menu_nav.scroll().revision());
         let _swipe_key = inputs.read(|ctx| ctx.state().phone.menu_swipe.track.reuse_key(ctx.frame().now_ns));
         inputs.publish(
             (out, &mut *self, mount, layout, theme, viewport, rtl, scrollbars, open_footer_menu),
@@ -1414,7 +1609,6 @@ impl PhoneMenuComponent {
 
                 let (nav, route) = (&snap.layout.phone.menu_navigation, snap.layout.phone.menu_navigation.current());
                 let page = (hash_key(route.name()), nav.depth());
-                this.nav.show_page(page.0);
                 if page != this.page {
                     (this.carried, this.direction, this.page) = (state.phone.menu_swipe.track.committed() == Some(true), page.1.cmp(&this.page.1), page);
                 }
@@ -1433,7 +1627,7 @@ impl PhoneMenuComponent {
                             transform: state.allocator.id_for(PropertyTarget::DialogPage(layer_ui_kit::components::header::phone_menu::PHONE_MENU_NODE_ID)),
                         },
                         page_swipe, rtl, page_key: PropertyTarget::PageLayer, close_width: view.close_width, viewport,
-                        scroll: this.nav.scroll(), scrollbars: &scrollbars, pool: &state.allocator,
+                        scroll: state.phone.menu_nav.scroll(), scrollbars: &scrollbars, pool: &state.allocator,
                         scroll_key: PropertyTarget::Scroll(OverlayScroll::PhoneMenu.key()),
                     }, &label)
                 }));
@@ -1483,8 +1677,6 @@ impl PhoneMenuComponent {
             Some(part) => button_pointer_update(event, || menu_action(&snap, &route, part).map_or_else(Update::consumed, |a| Update::intent(AppIntent::from(a)).with_rebuild())),
         }
     }
-
-    pub(crate) fn scroll_mut(&mut self) -> &mut ctk::ScrollView { self.nav.scroll_mut() }
 
     pub(crate) fn key(&mut self, ctx: &CapyEventCtx<'_>, key: &KeyPress) -> Update<AppIntent> {
         let (Some(snap), Some(view)) = (ctx.state().snapshot.clone(), ctx.state().snapshot.as_deref().and_then(|s| s.phone_menu.as_deref())) else { return Update::ignored() };

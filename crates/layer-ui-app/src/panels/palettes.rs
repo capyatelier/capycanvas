@@ -80,6 +80,7 @@ impl PalettesPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self {
         Self { scroll: ScrollView::new(scroll_key), history_expanded: false, drag: None, name: None, editor: PanelTextInput::new(info_row_key(), ctk::TextFieldKind::Text), search: PanelTextInput::new(search_key(), ctk::TextFieldKind::Search), last_query: String::new(), pending_name: None, revision: 0 }
     }
+    pub(crate) fn history_expanded(&self) -> bool { self.history_expanded }
     pub(crate) fn rename_focus_node(&self) -> Option<NodeId> { self.editor.opened().then(|| self.editor.node()).flatten() }
     pub(crate) fn arm_context_name(&mut self, request: u64, id: u64, ack_floor: u64) -> bool {
         let Some(pending) = self.pending_name.as_mut().filter(|p| p.request == request && p.target.swatch == Some(id)) else { return false; };
@@ -214,7 +215,7 @@ impl PalettesPanel {
         });
     }
 
-    fn handle_pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, hit_rect: Rect, ctx: &PanelEventCtx<'_>) -> Option<Update<AppIntent>> {
+    fn handle_pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>) -> Option<Update<AppIntent>> {
         match event.phase {
             PointerPhase::Down => {
                 if matches!(part, Some(PanelPart::PaletteChoice(_))) {
@@ -241,23 +242,34 @@ impl PalettesPanel {
                 let (palette_id, swatch_id) = *drag.reorder.source();
                 match step? {
                     ctk::ReorderStep::Moved(pos) if drag.moved => {
-                        let max = drag.geom.max_scroll();
-                        let next = (self.scroll.offset_y() + drag.reorder.edge_scroll(drag.geom.viewport, event.now_ns)).clamp(0.0, max);
-                        if next != self.scroll.offset_y() {
-                            drag.geom.built_offset += next - self.scroll.offset_y();
-                            self.scroll.apply_offset(next, max, &mut update);
+                        let scroll = if drag.geom.outer_scroll {
+                            ctx.outer_scroll.as_deref_mut().unwrap_or(&mut self.scroll)
+                        } else {
+                            &mut self.scroll
+                        };
+                        let max = ctx.scroll_bindings.get(&scroll.key()).map_or_else(|| drag.geom.max_scroll(), |b| b.max_scroll_y);
+                        let prev = scroll.offset_y();
+                        let next = (prev + drag.reorder.edge_scroll(drag.geom.viewport, event.now_ns)).clamp(0.0, max);
+                        drag.geom.built_offset = next;
+                        if next != prev {
+                            scroll.apply_offset(next, max, &mut update);
                         }
                         let next_slot = drag.geom.slot_at(pos);
                         if std::mem::replace(&mut drag.over_slot, next_slot) == next_slot { return Some(update.with_consumed(true)); }
                     }
                     ctk::ReorderStep::Moved(_) => return Some(Update::consumed()),
                     ctk::ReorderStep::Dropped(pos) => {
+                        drag.geom.built_offset = if drag.geom.outer_scroll {
+                            ctx.outer_scroll.as_deref().map_or(drag.geom.built_offset, ScrollView::offset_y)
+                        } else {
+                            self.scroll.offset_y()
+                        };
                         let action = if drag.moved {
                             let library = library.filter(|library| library.active_swatch(palette_id, swatch_id).is_some());
                             (drag.geom.swatch_count > 1).then(|| drag.geom.slot_at(pos)).flatten()
                                 .and_then(|slot| library?.preview_reorder(palette_id, swatch_id, slot)?.action)
                         } else {
-                            library.filter(|_| drag.geom.viewport.contains(pos)).and_then(|library| swatch_use(library, palette_id, swatch_id))
+                            library.filter(|_| drag.geom.visible_grid().contains(pos)).and_then(|library| swatch_use(library, palette_id, swatch_id))
                         };
                         if let Some(action) = action { update.push_intent(AppIntent::from(UiAction::Color { action: ColorAction::Library { action } })); }
                         self.drag = None;
@@ -284,8 +296,9 @@ impl PanelModule for PalettesPanel {
         let (loc, colors, library) = (&snapshot.settings.localization, &snapshot.brush.colors, &snapshot.brush.color_library);
         let sel_k = palette_selector_key();
         let sel_st = ctx.interaction_for_part(&PanelPartKey::Local(sel_k), None);
+        let outer_scroll = ctx.paint.active_scroll();
         let Some(plan) = PalettePanelPaint::compute(&ctx.paint, ctx.theme, body, PalettePanelPaintSpec {
-            library, colors, localizer: loc, expanded: self.history_expanded, selector_state: sel_st,
+            library, colors, localizer: loc, expanded: self.history_expanded, selector_state: sel_st, unbounded_grid: outer_scroll.is_some(),
         }) else { return; };
         let rects = &plan.rects;
         let display = ctx.color_display();
@@ -301,7 +314,12 @@ impl PanelModule for PalettesPanel {
             let drag_cursor = if plan.palette.swatches.len() > 1 { ctk::CursorRole::Handle { lifted: self.drag.as_ref().is_some_and(|d| d.moved) }.icon() }
                 else { CursorIcon::Default };
             ctx.with_scroll(rects.scroll_vp, plan.scroll_height(), |ctx, scope| {
-                for (rect, cell) in plan.saved_cells(scope, reorder.as_deref()) {
+                for (rect, mut cell) in plan.saved_cells(scope, reorder.as_deref()) {
+                    if let Some(outer) = outer_scroll
+                        && let PaletteCell::Saved { ref mut geometry, .. } = cell
+                    {
+                        *geometry = geometry.in_outer_scroll(outer.viewport, outer.offset);
+                    }
                     paint_palette_cell(ctx, rect, cell, display, drag_cursor);
                 }
             });

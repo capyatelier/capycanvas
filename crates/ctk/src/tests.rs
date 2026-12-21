@@ -5667,3 +5667,140 @@ fn offscreen_focus_registration_applies_to_popovers_only_and_uses_scroll_binding
     let (_, start, size) = pop_entries[0].scroll_reveal.expect("horizontal scroll_reveal");
     assert_eq!((start, size), (240, 44), "scroll_reveal must use the horizontal scroll axis");
 }
+
+#[test]
+fn hold_drag_and_hold_targets_dispatch_long_press_when_move_or_up_beats_timer_tick() {
+    use crate::{
+        Component, ComponentInput, Components, GestureOffers, Pickup, ReorderDrag, ReorderStep,
+        WindowShell, dispatch_pointer_event, dispatch_timers,
+    };
+
+    const TILE: u8 = 1;
+    const TITLE: u8 = 2;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Event {
+        LongPress(u8),
+        Tap(u8),
+        DragMoved,
+        DragDropped,
+    }
+
+    #[derive(Default)]
+    struct GalleryMock {
+        drag: Option<ReorderDrag<u8>>,
+        events: Vec<Event>,
+    }
+
+    impl Component for GalleryMock {
+        type Key = u8;
+        type Target = u8;
+        type Msg = Event;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
+        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
+            match *target {
+                TILE => Some(Pickup::Hold.offers()),
+                TITLE => Some(GestureOffers::TAP | GestureOffers::HOLD),
+                _ => None,
+            }
+        }
+        fn handle(
+            &mut self,
+            _: &mut (),
+            hit: Option<&RoutedHit<u8, u8>>,
+            rect: Rect,
+            input: ComponentInput<'_, u8, u8>,
+        ) -> Update<Event> {
+            match input {
+                ComponentInput::LongPress(_) => {
+                    let target = hit.map_or(0, |h| h.target);
+                    self.events.push(Event::LongPress(target));
+                    Update::intent(Event::LongPress(target)).with_consumed(true)
+                }
+                ComponentInput::Pointer(event, _) => {
+                    if Pickup::Hold.lifts(event) {
+                        self.drag = Some(ReorderDrag::pickup(hit.map_or(0, |h| h.target), event, rect));
+                        return Update::consumed().with_capture();
+                    }
+                    if let Some(drag) = self.drag.as_mut() {
+                        let upd = drag.track(event, || 1);
+                        let mut out = Update::consumed();
+                        if upd.releases_capture() {
+                            out = out.with_release();
+                            self.drag = None;
+                        }
+                        for step in upd.intents_iter() {
+                            match step {
+                                ReorderStep::Moved(_) => {
+                                    self.events.push(Event::DragMoved);
+                                    out.push_intent(Event::DragMoved);
+                                }
+                                ReorderStep::Dropped(_) => {
+                                    self.events.push(Event::DragDropped);
+                                    out.push_intent(Event::DragDropped);
+                                }
+                                ReorderStep::Cancelled => {}
+                            }
+                        }
+                        return out;
+                    }
+                    let target = hit.map_or(0, |h| h.target);
+                    crate::button_pointer_update(event, || {
+                        self.events.push(Event::Tap(target));
+                        Update::intent(Event::Tap(target))
+                    })
+                }
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let vp = [390.0, 844.0];
+    let mut hits = OwnedHits::new();
+    hits.push(Rect::new(20.0, 20.0, 140.0, 140.0), true, None, 1, TILE);
+    hits.push(Rect::new(20.0, 170.0, 140.0, 32.0), true, None, 1, TITLE);
+    let tip = crate::style::TooltipCatalog::tooltip_style(
+        &crate::DefaultTheme::dark(),
+        crate::DefaultClass,
+        crate::SurfaceTone::Opaque,
+    );
+    let t0 = 1_000_000_000u64;
+    let ms = 1_000_000u64;
+
+    let mut comps = Components::new();
+    comps.push(GalleryMock::default());
+    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+    let send = |comps: &mut Components<GalleryMock>, shell: &mut WindowShell<(), (), u8, u8>, phase, pos, at| {
+        let ev = PointerEvent::touch(1, phase, pos, vp, at).with_device_ns(at);
+        dispatch_pointer_event(comps, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ())
+    };
+
+    let _ = send(&mut comps, &mut shell, PointerPhase::Down, [90.0, 90.0], t0);
+    let mv_out = send(&mut comps, &mut shell, PointerPhase::Move, [90.2, 90.1], t0 + crate::LONG_PRESS_NS + 5 * ms);
+    assert_eq!(mv_out.intents_vec(), vec![Event::LongPress(TILE)]);
+    assert_eq!(shell.next_timer_ns(&comps), None);
+    let tick_out = dispatch_timers(&mut comps, &mut shell, t0 + crate::LONG_PRESS_NS + 20 * ms, &tip, |_| ());
+    assert!(tick_out.intents_vec().is_empty());
+    let drag_out = send(&mut comps, &mut shell, PointerPhase::Move, [180.0, 90.0], t0 + crate::LONG_PRESS_NS + 60 * ms);
+    assert_eq!(drag_out.intents_vec(), vec![Event::DragMoved]);
+    let drop_out = send(&mut comps, &mut shell, PointerPhase::Up, [180.0, 90.0], t0 + crate::LONG_PRESS_NS + 90 * ms);
+    assert_eq!(drop_out.intents_vec(), vec![Event::DragDropped]);
+    assert_eq!(
+        comps.iter().next().unwrap().events,
+        vec![Event::LongPress(TILE), Event::DragMoved, Event::DragDropped]
+    );
+
+    for (target, pos) in [(TILE, [90.0, 90.0]), (TITLE, [90.0, 185.0])] {
+        let mut comps = Components::new();
+        comps.push(GalleryMock::default());
+        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+        let _ = send(&mut comps, &mut shell, PointerPhase::Down, pos, t0);
+        let up_out = send(&mut comps, &mut shell, PointerPhase::Up, pos, t0 + crate::LONG_PRESS_NS + 5 * ms);
+        assert_eq!(up_out.intents_vec(), vec![Event::LongPress(target)]);
+        assert_eq!(comps.iter().next().unwrap().events, vec![Event::LongPress(target)]);
+    }
+}

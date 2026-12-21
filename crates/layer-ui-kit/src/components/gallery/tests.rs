@@ -129,6 +129,11 @@ impl Bar {
     }
 
     fn mount_scene(&self, theme: &CapyTheme) -> (GalleryMountedLayout, SceneAssembly<LocalHit, u8>) {
+        let (out, assembly, _) = self.mount_scene_a11y(theme);
+        (out, assembly)
+    }
+
+    fn mount_scene_a11y(&self, theme: &CapyTheme) -> (GalleryMountedLayout, SceneAssembly<LocalHit, u8>, accesskit::TreeUpdate) {
         CapyTheme::install_ui_font();
         ctk::with_shared_measurer(|m| {
             m.fonts().wait_until_ready();
@@ -295,19 +300,28 @@ impl Bar {
             let mut assembly = SceneAssembly::new(TransformTree::new(), self.viewport, 1.0, 0.0);
             let mut target = assembly.splice_target();
             comps.build_scene(&(), self.viewport, 1.0, &mut target);
+            let mut tree = ctk::TreeBuilder::new(
+                crate::components::header::ids::ROOT_NODE_ID,
+                crate::components::header::ids::ROOT_NODE_ID,
+            );
+            tree.push_child(
+                crate::components::header::ids::ROOT_NODE_ID,
+                crate::components::header::ids::DRAWING_WORKSPACE_ROOT_NODE_ID,
+                accesskit::Node::new(accesskit::Role::GenericContainer),
+            );
+            let a11y = comps.build_accessibility(&(), tree, accesskit::Node::new(accesskit::Role::Window));
             drop(comps);
-            (out.expect("gallery mounted"), assembly, mounted_at)
+            (out.expect("gallery mounted"), assembly, a11y, mounted_at)
         };
-        let (out, assembly, mount) = build(None, None);
-        let (out, assembly) = match self.hover {
+        let (out, assembly, a11y, mount) = build(None, None);
+        match self.hover {
             Some(part) => {
-                let (hovered, assembly, again) = build(Some(part), mount);
+                let (hovered, assembly, a11y, again) = build(Some(part), mount);
                 assert_eq!(again, mount, "a fresh probe mounts at the same id");
-                (hovered, assembly)
+                (hovered, assembly, a11y)
             }
-            None => (out, assembly),
-        };
-        (out, assembly)
+            None => (out, assembly, a11y),
+        }
     }
 }
 
@@ -479,12 +493,17 @@ fn phone_gallery_bar_fits_360_with_large_targets() {
                 assert!((centre_y(*rect) - centre).abs() < 0.01, "{part:?} {rect:?}");
                 assert_eq!(rect.height, gm::PHONE_TOUCH_TARGET, "{part:?}");
             }
-            let expected = [GalleryPart::Folder, GalleryPart::SelectToggle, GalleryPart::More, GalleryPart::NewDrawing];
-            for part in expected {
+            for part in [GalleryPart::SelectToggle, GalleryPart::More, GalleryPart::NewDrawing] {
                 assert!(parts.iter().any(|(p, _)| *p == part), "{part:?} missing from {parts:?}");
             }
-            let leading = if path == ROOT { GalleryPart::Capy } else { GalleryPart::Back };
-            assert!(parts.iter().any(|(p, _)| *p == leading), "{path:?}");
+            if path == ROOT {
+                let capy = part_rect(parts, GalleryPart::Capy).expect("root phone Capy");
+                assert!(capy.width > gm::PHONE_TOUCH_TARGET, "root phone Capy covers title: {capy:?}");
+                assert!(part_rect(parts, GalleryPart::Folder).is_none(), "root phone merges title into Capy");
+            } else {
+                assert!(parts.iter().any(|(p, _)| *p == GalleryPart::Back), "{path:?}");
+                assert!(parts.iter().any(|(p, _)| *p == GalleryPart::Folder), "{path:?}");
+            }
             assert!(mounted.spec.bottom_bar.is_none());
         }
     }
@@ -1478,12 +1497,23 @@ fn capy_and_new_are_matching_flat_squircles_inset_alike_from_the_bar_ends() {
                 let top = mounted.spec.top_bar;
                 let capy = part_rect(&mounted.bar_parts, GalleryPart::Capy).expect("Capy");
                 let new = part_rect(&mounted.bar_parts, GalleryPart::NewDrawing).expect("+ New");
-                assert_eq!((capy.width, capy.height), (new.width, new.height), "phone={} {capy:?} {new:?}", bar.phone);
+                if bar.phone {
+                    assert_eq!(capy.height, new.height, "phone=true {capy:?} {new:?}");
+                    assert!(capy.width > new.width, "phone=true {capy:?} {new:?}");
+                } else {
+                    assert_eq!((capy.width, capy.height), (new.width, new.height), "phone=false {capy:?} {new:?}");
+                }
                 assert!(((capy.x - top.x) - (top.max_x() - new.max_x())).abs() < 0.01, "phone={} {capy:?} {new:?} in {top:?}", bar.phone);
-                for (part, hit) in [(GalleryPart::Capy, capy), (GalleryPart::NewDrawing, new)] {
+                let capy_zone = if bar.phone {
+                    let lead_inset = (new.width - tile) * 0.5;
+                    Rect::new(capy.x + lead_inset, capy.y + (capy.height - tile) * 0.5, capy.width - lead_inset, tile)
+                } else {
+                    zone(capy)
+                };
+                for (part, expected_zone) in [(GalleryPart::Capy, capy_zone), (GalleryPart::NewDrawing, zone(new))] {
                     let (_, hovered) = Bar { chrome_hidden, hover: Some(part), ..bar.clone_shape() }.mount_scene(&theme);
                     let shaded = hovered.list.commands.iter().find_map(|cmd| match cmd {
-                        DrawCmd::QuadSdf { rect, shape, radii, fill, .. } if same_rect(*rect, zone(hit)) && fill[3] > 0.0 => Some((*shape, *radii)),
+                        DrawCmd::QuadSdf { rect, shape, radii, fill, .. } if same_rect(*rect, expected_zone) && fill[3] > 0.0 => Some((*shape, *radii)),
                         _ => None,
                     });
                     assert_eq!(
@@ -2048,4 +2078,88 @@ fn gallery_press_shrinks_drawing_stack_and_importable_pictures_and_badges_while_
     );
     let update = hidden_comps.build_accessibility(&(), tree, accesskit::Node::new(accesskit::Role::Window));
     assert!(update.nodes.iter().any(|(_, n)| n.author_id() == Some("gallery-item-0-import-note")));
+}
+
+#[test]
+fn phone_root_capy_title_is_one_capy_button_while_desktop_title_stays_window_drag() {
+    let center = |r: Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for rtl in [false, true] {
+            for (name, bar) in [
+                ("portrait", Bar { rtl, ..Bar::phone(390.0, ROOT) }),
+                ("landscape", Bar { rtl, viewport: [844.0, 390.0], ..Bar::phone(844.0, ROOT) }),
+            ] {
+                let (mounted, assembly, a11y) = bar.mount_scene_a11y(&theme);
+                let top = mounted.spec.top_bar;
+                assert!(part_rect(&mounted.bar_parts, GalleryPart::Folder).is_none(), "{name} rtl={rtl}");
+                let capy = part_rect(&mounted.bar_parts, GalleryPart::Capy).expect("phone Capy");
+                let icon_rect = assembly
+                    .list
+                    .commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        DrawCmd::Icon { rect, icon, .. } if icon.as_str() == "capy-looking-up" && rect.intersect(top) == *rect => Some(*rect),
+                        _ => None,
+                    })
+                    .expect("Capy icon");
+                let title_rect = assembly
+                    .list
+                    .commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        DrawCmd::TextRun(run) if run.text.as_ref() == "Capy Canvas" && run.rect.intersect(top) == run.rect => Some(run.rect),
+                        _ => None,
+                    })
+                    .expect("Capy Canvas title");
+                let icon_pt = center(icon_rect);
+                let title_pt = center(title_rect);
+                assert!(capy.contains(icon_pt) && capy.contains(title_pt), "{name} rtl={rtl}: {capy:?} icon={icon_rect:?} title={title_rect:?}");
+                assert_eq!(assembly.hits.hit_test(icon_pt).map(|(_, h, _)| h.part_key), Some(GalleryPart::Capy.key()), "{name} rtl={rtl} icon hit");
+                assert_eq!(assembly.hits.hit_test(title_pt).map(|(_, h, _)| h.part_key), Some(GalleryPart::Capy.key()), "{name} rtl={rtl} title hit");
+
+                let capy_nodes: Vec<_> = a11y
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| node.author_id() == Some("gallery-capy"))
+                    .collect();
+                assert_eq!(capy_nodes.len(), 1, "{name} rtl={rtl}");
+                let node = &capy_nodes[0].1;
+                assert_eq!(node.role(), accesskit::Role::Button);
+                assert_eq!(node.label(), Some("Capy Canvas"));
+                let bounds = node.bounds().expect("capy a11y bounds");
+                assert!((bounds.x0 as f32 - capy.x).abs() < 0.01 && (bounds.x1 as f32 - capy.max_x()).abs() < 0.01);
+                assert!((bounds.y0 as f32 - capy.y).abs() < 0.01 && (bounds.y1 as f32 - capy.max_y()).abs() < 0.01);
+
+                let (_, hovered) = Bar { hover: Some(GalleryPart::Capy), ..bar.clone_shape() }.mount_scene(&theme);
+                let face = hovered
+                    .list
+                    .commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        DrawCmd::QuadSdf { rect, fill, .. } if fill[3] > 0.0 && rect.intersect(capy) == *rect => Some(*rect),
+                        _ => None,
+                    })
+                    .expect("unified hover fill");
+                assert!(face.contains(icon_pt) && face.contains(title_pt), "{name} rtl={rtl}: hover face {face:?} covers icon and title");
+            }
+
+            let desktop = Bar { rtl, plain_place: true, path: vec![("Capy Canvas", false)], ..Bar::desktop(1440.0, ROOT) };
+            let (mounted, assembly) = desktop.mount_scene(&theme);
+            let top = mounted.spec.top_bar;
+            let capy = part_rect(&mounted.bar_parts, GalleryPart::Capy).expect("desktop Capy");
+            assert_eq!(capy.width, gm::HEADER_SIZE.tile(), "desktop rtl={rtl}: Capy stays on icon tile");
+            let title_rect = assembly
+                .list
+                .commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    DrawCmd::TextRun(run) if run.text.as_ref() == "Capy Canvas" && run.rect.intersect(top) == run.rect => Some(run.rect),
+                    _ => None,
+                })
+                .expect("desktop title");
+            let title_pt = center(title_rect);
+            assert!(!capy.contains(title_pt), "desktop rtl={rtl}: Capy does not include title");
+            assert!(assembly.hits.caption_at(title_pt, &[], None), "desktop rtl={rtl}: title keeps window-drag behaviour");
+        }
+    }
 }

@@ -13,9 +13,10 @@ use super::controls::{
     paint_canvas_bar_button, paint_separator,
 };
 use super::header::{
-    CANVAS_BAR_GAP, CANVAS_BAR_TEXT_PAD_X, CanvasBarControlSpec, bar_page_dots_width,
-    canvas_bar_fitted_footer_controls, paint_bar_page_dots, paint_canvas_bar_surface,
-    paint_tile_face,
+    BAR_PAGE_DOT_STEP, CANVAS_BAR_GAP, CANVAS_BAR_HEIGHT_PX, CANVAS_BAR_TEXT_PAD_X,
+    CanvasBarControlSpec, bar_page_dots_width, canvas_bar_control_rect_in,
+    canvas_bar_fitted_footer_controls, paint_bar_page_dots, paint_bar_page_dots_retained,
+    paint_canvas_bar_surface, paint_tile_face,
 };
 use super::surface::{dock_panel_shell, header_pill};
 use crate::theme::{CAPY_METRICS, CapySeparator, CapySurface, CapyTheme, bounds_to_rect};
@@ -37,9 +38,8 @@ const ALERT_MIN_INNER_WIDTH: f32 = 80.0;
 const PAGER_MIN_STRIDE_PORTRAIT: f32 = 160.0;
 const PAGER_MIN_STRIDE_LANDSCAPE: f32 = 120.0;
 
-pub const WORKSPACE_NAME_BAR_HEIGHT: f32 = 40.0;
+pub const WORKSPACE_NAME_BAR_HEIGHT: f32 = CANVAS_BAR_HEIGHT_PX;
 const WORKSPACE_NAME_BAR_MIN_WIDTH: f32 = 96.0;
-const WORKSPACE_NAME_DOT_RESERVE: f32 = 6.0;
 const CAPY_ICON_RATIO: f32 = 440.0 / 512.0;
 
 const PHONE_GRID_UNDERLINE_WIDTH: f32 = 18.0;
@@ -70,9 +70,9 @@ pub const fn phone_pager_axis(landscape: bool) -> usize {
 
 pub fn phone_pager_stride(phone: &PhoneLayout) -> f32 {
     if phone.landscape {
-        (phone.grid.height + PhoneLayout::SIDE_MARGIN * 2.0).max(PAGER_MIN_STRIDE_LANDSCAPE)
+        phone.viewport[1].max(PAGER_MIN_STRIDE_LANDSCAPE)
     } else {
-        (phone.grid.width + PhoneLayout::SIDE_MARGIN * 2.0).max(PAGER_MIN_STRIDE_PORTRAIT)
+        phone.viewport[0].max(PAGER_MIN_STRIDE_PORTRAIT)
     }
 }
 
@@ -99,7 +99,7 @@ pub fn phone_pager_settle_spec(count: usize, active: usize, stride: f32) -> ctk:
     if neighbors.is_none_or(|n| n.previous.is_none()) {
         spec = spec.overshooting_above(band);
     }
-    spec
+    spec.no_overshoot()
 }
 
 pub fn phone_menu_swipe_settle_spec(width: f32) -> ctk::SettleSpec {
@@ -742,13 +742,102 @@ pub fn mount_edge_sheet_filter_footer_controls<O: Copy + Eq + std::hash::Hash>(
     });
 }
 
+pub const WORKSPACE_NAME_BAR_FADE: ctk::Transition = ctk::Transition::new(
+    ctk::AnimProp::Opacity,
+    CAPY_METRICS.motion.ease_out,
+    CAPY_METRICS.motion.standard,
+);
+
+pub fn workspace_name_label_step(bar: Rect, vertical: bool) -> f32 {
+    if vertical { bar.height } else { bar.width }
+}
+
+pub const fn workspace_name_dot_step() -> f32 {
+    BAR_PAGE_DOT_STEP
+}
+
+pub fn workspace_name_label_offset(bar: Rect, cursor: f32, vertical: bool) -> f32 {
+    -cursor * workspace_name_label_step(bar, vertical)
+}
+
+pub fn workspace_name_dot_offset(count: usize, cursor: f32) -> f32 {
+    cursor.clamp(0.0, count.saturating_sub(1) as f32) * workspace_name_dot_step()
+}
+
+fn workspace_name_text_base(bar: Rect, theme: &CapyTheme, paged: bool) -> (Radii, Rect, Rect) {
+    let m = &theme.metrics;
+    let radii = Radii::uniform(bar.height.min(CANVAS_BAR_HEIGHT_PX) * 0.5);
+    let control = canvas_bar_control_rect_in(bar, theme, paged);
+    let lh = m.typography.label.line_height.min(control.height);
+    let base_text = Rect::new(
+        control.x,
+        control.y + (control.height - lh) * 0.5,
+        control.width.max(8.0),
+        lh,
+    );
+    (radii, control, base_text)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NameBarFade {
+    pub started_ns: u64,
+    pub from: f32,
+    pub to: f32,
+}
+
+impl NameBarFade {
+    pub fn key_bits(self) -> (u64, u32, u32) {
+        (self.started_ns, self.from.to_bits(), self.to.to_bits())
+    }
+
+    pub fn from_key_bits((started_ns, from_bits, to_bits): (u64, u32, u32)) -> Self {
+        Self { started_ns, from: f32::from_bits(from_bits), to: f32::from_bits(to_bits) }
+    }
+
+    pub fn declared_opacity(
+        self,
+        key: u64,
+        effect: ctk_scene::EffectId,
+        rect: Rect,
+        viewport: [f32; 2],
+    ) -> ctk::DeclaredOpacity {
+        let damage = CAPY_METRICS
+            .elevation
+            .shadow_bounds(rect, false)
+            .intersect(Rect::from_size(viewport));
+        ctk::DeclaredOpacity {
+            key,
+            effect,
+            from: self.from,
+            to: self.to,
+            damage,
+            transition: WORKSPACE_NAME_BAR_FADE,
+            started_ns: self.started_ns,
+        }
+    }
+
+    pub fn declare<T, O>(
+        self,
+        out: &mut PaintCtx<'_, T, O>,
+        key: u64,
+        rect: Rect,
+        viewport: [f32; 2],
+        paint: impl FnOnce(&mut PaintCtx<'_, T, O>),
+    ) {
+        let effect = out.alloc_effect(self.from);
+        out.declare_opacity(self.declared_opacity(key, effect, rect, viewport));
+        out.with_effect(effect, paint);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum NameBarPhase {
     #[default]
     Hidden,
+    FadingIn { start_ns: u64, end_ns: u64, from_bits: u32, fade_out_at_ns: Option<u64> },
     Active,
     Holding { fade_start_ns: u64 },
-    Fading { fade_start_ns: u64, fade_end_ns: u64 },
+    FadingOut { start_ns: u64, end_ns: u64 },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -756,35 +845,114 @@ pub struct WorkspaceNameBarState {
     phase: NameBarPhase,
     measure_key: u64,
     max_name_width: f32,
+    locked_rect: Option<Rect>,
 }
 
 impl WorkspaceNameBarState {
     pub fn new() -> Self { Self::default() }
+    pub const fn fade_transition() -> ctk::Transition { WORKSPACE_NAME_BAR_FADE }
+    pub fn locked_rect(&self) -> Option<Rect> { self.locked_rect }
+    pub fn lock_rect(&mut self, rect: Rect) {
+        if !rect.is_empty() {
+            self.locked_rect = Some(rect);
+        }
+    }
+    pub fn resolve_rect(&mut self, candidate: Option<Rect>, area: Rect, theme: &CapyTheme, names: &[&str]) -> Rect {
+        if let Some(rect) = self.locked_rect.filter(|r| !r.is_empty()) {
+            return rect;
+        }
+        let rect = candidate
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| self.place(area, theme, names));
+        if self.phase != NameBarPhase::Hidden && !rect.is_empty() {
+            self.locked_rect = Some(rect);
+        }
+        rect
+    }
     pub fn begin_swipe(&mut self) { self.phase = NameBarPhase::Active; }
+    pub fn begin_swipe_at(&mut self, now_ns: u64, reduced: bool) {
+        let from = self.opacity(now_ns, reduced);
+        let fade_ns = Self::fade_duration_ns();
+        if reduced || fade_ns == 0 || from >= 1.0 - 1e-4 {
+            self.phase = NameBarPhase::Active;
+        } else {
+            self.phase = NameBarPhase::FadingIn {
+                start_ns: now_ns,
+                end_ns: now_ns.saturating_add(fade_ns),
+                from_bits: from.to_bits(),
+                fade_out_at_ns: None,
+            };
+        }
+    }
     pub fn arm_hold(&mut self, settle_ns: u64) {
         self.arm_hold_after_settle(settle_ns, CAPY_METRICS.phone_motion.name_bar_hold_ns);
     }
     pub fn arm_hold_after_settle(&mut self, settle_ns: u64, hold_ns: u64) {
-        self.phase = NameBarPhase::Holding { fade_start_ns: settle_ns.saturating_add(hold_ns) };
+        let fade_start_ns = settle_ns.saturating_add(hold_ns);
+        match self.phase {
+            NameBarPhase::FadingIn { start_ns, end_ns, from_bits, .. } if settle_ns < end_ns => {
+                self.phase = NameBarPhase::FadingIn {
+                    start_ns,
+                    end_ns,
+                    from_bits,
+                    fade_out_at_ns: Some(fade_start_ns.max(end_ns)),
+                };
+            }
+            _ => {
+                self.phase = NameBarPhase::Holding { fade_start_ns };
+            }
+        }
     }
-    pub fn hide(&mut self) { self.phase = NameBarPhase::Hidden; }
-    pub fn is_active(&self) -> bool { matches!(self.phase, NameBarPhase::Active) }
-    pub fn is_holding(&self) -> bool { matches!(self.phase, NameBarPhase::Holding { .. }) }
+    pub fn hide(&mut self) {
+        self.phase = NameBarPhase::Hidden;
+        self.locked_rect = None;
+    }
+    pub fn is_active(&self) -> bool {
+        matches!(self.phase, NameBarPhase::Active | NameBarPhase::FadingIn { fade_out_at_ns: None, .. })
+    }
+    pub fn is_holding(&self) -> bool {
+        matches!(self.phase, NameBarPhase::Holding { .. } | NameBarPhase::FadingIn { fade_out_at_ns: Some(_), .. })
+    }
 
-    fn fade_duration_ns() -> u64 { CAPY_METRICS.motion.standard.as_nanos() as u64 }
+    fn fade_duration_ns() -> u64 { Self::fade_transition().duration.as_nanos() as u64 }
 
     pub fn fade_started_ns(&self) -> Option<u64> {
         match self.phase {
-            NameBarPhase::Fading { fade_start_ns, .. } => Some(fade_start_ns),
+            NameBarPhase::FadingOut { start_ns, .. } => Some(start_ns),
             _ => None,
         }
+    }
+
+    pub fn active_fade(&self) -> Option<NameBarFade> {
+        match self.phase {
+            NameBarPhase::FadingIn { start_ns, from_bits, .. } => Some(NameBarFade {
+                started_ns: start_ns,
+                from: f32::from_bits(from_bits),
+                to: 1.0,
+            }),
+            NameBarPhase::FadingOut { start_ns, .. } => Some(NameBarFade {
+                started_ns: start_ns,
+                from: 1.0,
+                to: 0.0,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn settings_bar_fade(&self) -> Option<NameBarFade> {
+        self.active_fade().map(|fade| NameBarFade {
+            started_ns: fade.started_ns,
+            from: (1.0 - fade.from).clamp(0.0, 1.0),
+            to: (1.0 - fade.to).clamp(0.0, 1.0),
+        })
     }
 
     pub fn next_deadline_ns(&self) -> Option<u64> {
         match self.phase {
             NameBarPhase::Hidden | NameBarPhase::Active => None,
+            NameBarPhase::FadingIn { end_ns, .. } => Some(end_ns),
             NameBarPhase::Holding { fade_start_ns } => Some(fade_start_ns),
-            NameBarPhase::Fading { fade_end_ns, .. } => Some(fade_end_ns),
+            NameBarPhase::FadingOut { end_ns, .. } => Some(end_ns),
         }
     }
 
@@ -796,25 +964,42 @@ impl WorkspaceNameBarState {
         match self.phase {
             NameBarPhase::Hidden => 0.0,
             NameBarPhase::Active => 1.0,
-            NameBarPhase::Holding { fade_start_ns } | NameBarPhase::Fading { fade_start_ns, .. } => {
+            NameBarPhase::FadingIn { start_ns, end_ns, from_bits, .. } => {
+                if reduced || now_ns >= end_ns {
+                    return 1.0;
+                }
+                let from = f32::from_bits(from_bits).clamp(0.0, 1.0);
+                let eased = Self::fade_transition()
+                    .progress(now_ns.saturating_sub(start_ns))
+                    .unwrap_or(1.0);
+                (from + (1.0 - from) * eased).clamp(0.0, 1.0)
+            }
+            NameBarPhase::Holding { fade_start_ns } | NameBarPhase::FadingOut { start_ns: fade_start_ns, .. } => {
                 if now_ns < fade_start_ns { return 1.0; }
                 if reduced { return 0.0; }
-                let fade_ns = Self::fade_duration_ns();
-                let elapsed = now_ns.saturating_sub(fade_start_ns);
-                if fade_ns == 0 || elapsed >= fade_ns {
-                    0.0
-                } else {
-                    (1.0 - CAPY_METRICS.motion.ease_out.sample((elapsed as f32 / fade_ns as f32).clamp(0.0, 1.0))).clamp(0.0, 1.0)
-                }
+                let eased = Self::fade_transition()
+                    .progress(now_ns.saturating_sub(fade_start_ns))
+                    .unwrap_or(1.0);
+                (1.0 - eased).clamp(0.0, 1.0)
             }
         }
     }
 
-    pub fn is_visible(&self, now_ns: u64, reduced: bool) -> bool { self.opacity(now_ns, reduced) > 0.001 }
+    pub fn settings_bar_opacity(&self, now_ns: u64, reduced: bool) -> f32 {
+        (1.0 - self.opacity(now_ns, reduced)).clamp(0.0, 1.0)
+    }
+
+    pub fn is_visible(&self, now_ns: u64, reduced: bool) -> bool {
+        self.opacity(now_ns, reduced) > 0.001 || (!reduced && self.active_fade().is_some())
+    }
 
     pub fn is_fading(&self, now_ns: u64, reduced: bool) -> bool {
+        if reduced {
+            return false;
+        }
         match self.phase {
-            NameBarPhase::Holding { fade_start_ns } | NameBarPhase::Fading { fade_start_ns, .. } if !reduced => {
+            NameBarPhase::FadingIn { end_ns, .. } => now_ns < end_ns,
+            NameBarPhase::Holding { fade_start_ns } | NameBarPhase::FadingOut { start_ns: fade_start_ns, .. } => {
                 now_ns >= fade_start_ns && now_ns < fade_start_ns.saturating_add(Self::fade_duration_ns())
             }
             _ => false,
@@ -822,22 +1007,34 @@ impl WorkspaceNameBarState {
     }
 
     pub fn step(&mut self, now_ns: u64, reduced: bool) -> bool {
+        let mut changed = false;
+        if let NameBarPhase::FadingIn { end_ns, fade_out_at_ns, .. } = self.phase
+            && (reduced || now_ns >= end_ns)
+        {
+            self.phase = match fade_out_at_ns {
+                Some(fade_start_ns) => NameBarPhase::Holding { fade_start_ns },
+                None => NameBarPhase::Active,
+            };
+            changed = true;
+        }
         match self.phase {
             NameBarPhase::Holding { fade_start_ns } if now_ns >= fade_start_ns => {
                 let fade_ns = Self::fade_duration_ns();
-                let fade_end_ns = fade_start_ns.saturating_add(fade_ns);
-                if reduced || fade_ns == 0 || now_ns >= fade_end_ns {
+                let end_ns = fade_start_ns.saturating_add(fade_ns);
+                if reduced || fade_ns == 0 || now_ns >= end_ns {
                     self.phase = NameBarPhase::Hidden;
+                    self.locked_rect = None;
                 } else {
-                    self.phase = NameBarPhase::Fading { fade_start_ns, fade_end_ns };
+                    self.phase = NameBarPhase::FadingOut { start_ns: fade_start_ns, end_ns };
                 }
                 true
             }
-            NameBarPhase::Fading { fade_end_ns, .. } if reduced || now_ns >= fade_end_ns => {
+            NameBarPhase::FadingOut { end_ns, .. } if reduced || now_ns >= end_ns => {
                 self.phase = NameBarPhase::Hidden;
+                self.locked_rect = None;
                 true
             }
-            _ => false,
+            _ => changed,
         }
     }
 
@@ -855,28 +1052,32 @@ impl WorkspaceNameBarState {
             });
             self.measure_key = key;
         }
-        let margin = PhoneLayout::SIDE_MARGIN;
         let dots_w = bar_page_dots_width(names.len());
         let width = (self.max_name_width.max(dots_w) + CANVAS_BAR_TEXT_PAD_X * 2.0)
-            .max(WORKSPACE_NAME_BAR_MIN_WIDTH)
-            .min((area.width - margin * 2.0).max(0.0));
+            .max(WORKSPACE_NAME_BAR_MIN_WIDTH);
         let height = WORKSPACE_NAME_BAR_HEIGHT.min(area.height.max(0.0));
-        Rect::new(area.x + (area.width - width) * 0.5, (area.max_y() - margin - height).max(area.y), width, height)
+        let (placed, _) = layer_ui::place_canvas_bar(
+            crate::theme::rect_to_bounds(area),
+            &[],
+            None,
+            [width, height],
+            layer_ui::CanvasBarPlacement::BottomEdge,
+        );
+        bounds_to_rect(placed)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn paint<T, O>(
-        &mut self,
+    pub fn paint_in_rect<T, O>(
+        &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &CapyTheme,
-        area: Rect,
+        bar: Rect,
         names: &[&str],
         active: usize,
         offset_pages: f32,
         vertical: bool,
         opacity: f32,
     ) -> Rect {
-        let bar = self.place(area, theme, names);
         let opacity = opacity.clamp(0.0, 1.0);
         if opacity <= 0.001 || names.is_empty() || bar.is_empty() {
             return bar;
@@ -884,13 +1085,8 @@ impl WorkspaceNameBarState {
         let count = names.len();
         let active = active.min(count - 1);
         let (m, c) = (&theme.metrics, &theme.palette);
-        let radius = bar.height.min(m.tab_bar_height) * 0.5;
-        let radii = Radii::uniform(radius);
-        let lh = m.typography.label.line_height;
-        let text_h = (bar.height - if count >= 2 { WORKSPACE_NAME_DOT_RESERVE } else { 0.0 }).max(lh);
-        let text_w = (bar.width - CANVAS_BAR_TEXT_PAD_X * 2.0).max(8.0);
-        let base_text = Rect::new(bar.x + (bar.width - text_w) * 0.5, bar.y + (text_h - lh) * 0.5, text_w, lh);
-        let stride = if vertical { bar.height } else { bar.width };
+        let (radii, _control, base_text) = workspace_name_text_base(bar, theme, count >= 2);
+        let stride = workspace_name_label_step(bar, vertical);
         let cursor = active as f32 + offset_pages;
         let first = (cursor.floor() as isize).clamp(0, (count - 1) as isize) as usize;
         let last = (cursor.ceil() as isize).clamp(0, (count - 1) as isize) as usize;
@@ -912,6 +1108,61 @@ impl WorkspaceNameBarState {
             });
         });
         bar
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_in_rect_retained<T, O>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &CapyTheme,
+        bar: Rect,
+        names: &[&str],
+        vertical: bool,
+        label_transform: TransformId,
+        dot_transform: TransformId,
+    ) -> Rect {
+        if names.is_empty() || bar.is_empty() {
+            return bar;
+        }
+        let count = names.len();
+        let (m, c) = (&theme.metrics, &theme.palette);
+        let (radii, control, base_text) = workspace_name_text_base(bar, theme, count >= 2);
+        let step = workspace_name_label_step(bar, vertical);
+
+        paint_canvas_bar_surface(ctx, theme, bar);
+        ctx.with_clip(bar, radii, |ctx| {
+            ctx.with_clip(control, Radii::ZERO, |ctx| {
+                ctx.with_transform(label_transform, |ctx| {
+                    for (index, &name) in names.iter().enumerate() {
+                        let shift = index as f32 * step;
+                        let slot = if vertical { base_text.translate(0.0, shift) } else { base_text.translate(shift, 0.0) };
+                        ctx.declare(slot)
+                            .text(name, m.typography.label, c.text, TextAlign::Center)
+                            .text_truncate(TextTruncate::Ellipsis)
+                            .max_lines(Some(1))
+                            .finish();
+                    }
+                });
+            });
+            paint_bar_page_dots_retained(ctx, theme, bar, count, dot_transform);
+        });
+        bar
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint<T, O>(
+        &mut self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &CapyTheme,
+        area: Rect,
+        names: &[&str],
+        active: usize,
+        offset_pages: f32,
+        vertical: bool,
+        opacity: f32,
+    ) -> Rect {
+        let bar = self.place(area, theme, names);
+        self.paint_in_rect(ctx, theme, bar, names, active, offset_pages, vertical, opacity)
     }
 }
 
@@ -996,7 +1247,6 @@ pub fn paint_phone_grid_content<T, O>(
     if grid_rect.is_empty() { return Radii::ZERO; }
     let radii = phone_grid_radii(grid_rect, theme);
     header_pill(ctx, theme, CapySurface::HeaderBar, grid_rect, radii);
-    ctx.record_damage(grid_rect);
     let mut draw_one = |ctx: &mut PaintCtx<'_, T, O>, index: usize, tile: &PhoneTileView, rect: Rect, is_lifted: bool| {
         let state = state_for(ctx, index, tile, rect)
             .with(Interaction::SELECTED, tile.selected)
@@ -1537,9 +1787,125 @@ mod tests {
             state.paint(ctx, &theme, area, &names, 1, 0.25, false, 1.0)
         });
         assert_eq!(bar_rect.height, WORKSPACE_NAME_BAR_HEIGHT);
+        assert_eq!(bar_rect.height, super::super::header::CANVAS_BAR_HEIGHT_PX);
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { rect, .. } if *rect == bar_rect)));
         let texts: Vec<&str> = cmds.iter().filter_map(|c| match c { DrawCmd::TextRun(r) => Some(r.text.as_ref()), _ => None }).collect();
         assert!(texts.contains(&"Paint") && texts.contains(&"Photo"));
+
+        let shared_bar = Rect::new(81.0, 843.0, 250.0, super::super::header::CANVAS_BAR_HEIGHT_PX);
+        let (painted_rect, shared_cmds) = capture([412.0, 891.0], |ctx| {
+            state.paint_in_rect(ctx, &theme, shared_bar, &names, 0, 0.0, false, 1.0)
+        });
+        assert_eq!(painted_rect, shared_bar);
+        let expected_control = super::super::header::canvas_bar_paged_control_rect(shared_bar, &theme);
+        let expected_dots = super::super::header::canvas_bar_page_dots_rect(shared_bar, names.len());
+        let text_run = shared_cmds.iter().find_map(|c| match c { DrawCmd::TextRun(r) => Some(r), _ => None }).expect("name text run");
+        assert!(text_run.rect.y >= expected_control.y - 0.5 && text_run.rect.max_y() <= expected_control.max_y() + 0.5);
+        let dot_ys: Vec<f32> = shared_cmds.iter().filter_map(|c| match c {
+            DrawCmd::QuadSdf { rect, shape: ShapeKind::Circle, .. } => Some(rect.y),
+            _ => None,
+        }).collect();
+        assert_eq!(dot_ys.len(), names.len());
+        assert!(dot_ys.iter().all(|&y| (y - expected_dots.y).abs() < 0.01));
+
+        let mut cross = WorkspaceNameBarState::new();
+        let start_ns = 100 * MS;
+        cross.begin_swipe_at(start_ns, false);
+        assert!(cross.is_active());
+        assert_eq!(cross.active_fade().map(|f| f.started_ns), Some(start_ns));
+        assert!(cross.is_visible(start_ns, false));
+        let locked = cross.resolve_rect(Some(shared_bar), area, &theme, &names);
+        assert_eq!(locked, shared_bar);
+        assert_eq!(cross.resolve_rect(None, area, &theme, &names), shared_bar);
+        let label_tx = TransformId::press_slot(11);
+        let dot_tx = TransformId::press_slot(12);
+        let (ret_rect, ret_cmds) = capture([412.0, 891.0], |ctx| {
+            cross.paint_in_rect_retained(ctx, &theme, locked, &names, false, label_tx, dot_tx)
+        });
+        assert_eq!(ret_rect, locked);
+        let ret_texts: Vec<(&str, TransformId)> = ret_cmds.iter().filter_map(|c| match c {
+            DrawCmd::TextRun(r) => Some((r.text.as_ref(), r.transform)),
+            _ => None,
+        }).collect();
+        assert_eq!(ret_texts, vec![("Sketch", label_tx), ("Paint", label_tx), ("Photo", label_tx)]);
+        assert_eq!(
+            ret_cmds.iter().filter(|c| matches!(c, DrawCmd::QuadSdf { shape: ShapeKind::Circle, transform, .. } if *transform == dot_tx)).count(),
+            1
+        );
+        assert_eq!(workspace_name_label_offset(locked, 1.0, false), -locked.width);
+        assert_eq!(workspace_name_dot_offset(names.len(), 1.0), workspace_name_dot_step());
+        let fade_in_end = cross.next_deadline_ns().expect("fade-in end");
+        let in_fade = cross.active_fade().expect("active fade-in");
+        let set_in_fade = cross.settings_bar_fade().expect("settings fade-out");
+        assert!((in_fade.from + set_in_fade.from - 1.0).abs() < 1e-6);
+        assert!((in_fade.to + set_in_fade.to - 1.0).abs() < 1e-6);
+        assert_eq!(in_fade.started_ns, set_in_fade.started_ns);
+        for step in 0..=10 {
+            let t = start_ns + (fade_in_end - start_ns) * step / 10;
+            let sum = cross.opacity(t, false) + cross.settings_bar_opacity(t, false);
+            assert!((sum - 1.0).abs() < 1e-5, "fade-in step {step}: sum={sum}");
+        }
+        cross.arm_hold(start_ns + 50 * MS);
+        assert!(cross.is_holding());
+        assert!(cross.step(fade_in_end, false));
+        let hold_end = cross.next_deadline_ns().expect("hold end");
+        assert!(hold_end >= fade_in_end);
+        assert!(cross.step(hold_end, false));
+        let fade_out_end = cross.next_deadline_ns().expect("fade-out end");
+        let out_fade = cross.active_fade().expect("active fade-out");
+        let set_out_fade = cross.settings_bar_fade().expect("settings fade-in");
+        assert!((out_fade.from + set_out_fade.from - 1.0).abs() < 1e-6);
+        assert!((out_fade.to + set_out_fade.to - 1.0).abs() < 1e-6);
+        for step in 0..=10 {
+            let t = hold_end + (fade_out_end - hold_end) * step / 10;
+            let sum = cross.opacity(t, false) + cross.settings_bar_opacity(t, false);
+            assert!((sum - 1.0).abs() < 1e-5, "fade-out step {step}: sum={sum}");
+        }
+        let mid_out = hold_end + (fade_out_end - hold_end) / 2;
+        let expected_mid = cross.opacity(mid_out, false);
+        cross.begin_swipe_at(mid_out, false);
+        let rebound = cross.active_fade().expect("rebound fade-in");
+        assert!((rebound.from - expected_mid).abs() < 1e-5);
+        assert_eq!(rebound.to, 1.0);
+        let rebound_set = cross.settings_bar_fade().expect("rebound settings fade");
+        assert!((rebound.from + rebound_set.from - 1.0).abs() < 1e-5);
+        cross.hide();
+        assert_eq!(cross.locked_rect(), None);
+    }
+
+    #[test]
+    fn phone_pager_stride_spans_full_viewport_page_extent() {
+        let dock = layer_ui::DockLayout::default();
+        let portrait = PhoneLayout::resolve(
+            &dock,
+            layer_ui::WorkspacePreset::Painter,
+            [390.0, 844.0],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 2],
+            [0; 2],
+            false,
+            false,
+        )
+        .expect("portrait phone layout");
+        let landscape = PhoneLayout::resolve(
+            &dock,
+            layer_ui::WorkspacePreset::Painter,
+            [844.0, 390.0],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 2],
+            [0; 2],
+            false,
+            false,
+        )
+        .expect("landscape phone layout");
+        assert_eq!(phone_pager_stride(&portrait), 390.0);
+        assert_eq!(phone_pager_stride(&landscape), 390.0);
+        assert!(phone_pager_settle_spec(3, 1, 390.0).no_overshoot);
+        assert!(!phone_menu_swipe_settle_spec(390.0).no_overshoot);
     }
 
     #[test]

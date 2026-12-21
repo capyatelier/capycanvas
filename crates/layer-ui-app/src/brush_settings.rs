@@ -521,6 +521,8 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
             ctx.state().brush_settings.dynamics.open_key(),
             ctx.state().brush_settings.numeric.editing_id().copied(),
             ctx.state().brush_settings.form.has_contact(),
+            ctx.state().brush_settings.library.scroll_views().map(ctk::ScrollView::revision),
+            ctx.state().brush_settings.form.scroll_views().map(ctk::ScrollView::revision),
         ));
         inputs.publish((out, mount), |ctx, (out, mount)| {
             let (frame, state) = (ctx.frame(), ctx.state());

@@ -42,7 +42,7 @@ pub mod scroll_keys {
     pub const SIZES: ScrollAreaKey = ScrollAreaKey(7);
     pub const PROOF: ScrollAreaKey = ScrollAreaKey(8);
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum OverlayScroll { Dialog, WorkspacePrompt, PresetPrompt, KeymapImport, BrushSettings, BrushSettingsRail, BrushSettingsSections, BrushLibraryRows, BrushLibrarySets, BrushLibraryChips, Calibration, PhoneMenu, ShortcutSheet }
+    pub enum OverlayScroll { Dialog, WorkspacePrompt, PresetPrompt, KeymapImport, BrushSettings, BrushSettingsRail, BrushSettingsSections, BrushLibraryRows, BrushLibrarySets, BrushLibraryChips, Calibration, PhoneMenu, PhoneDrawer, ShortcutSheet }
     impl OverlayScroll {
         pub fn key(self) -> ScrollAreaKey { ScrollAreaKey(ctk::hash_key(self)) }
     }
@@ -120,10 +120,10 @@ pub(crate) fn paint_mounted_panel<'a>(
             snapshot, group, theme, drawers: f.drawers,
             optimistic_sdr: f.optimistic_sdr, scroll_state: None,
             slider_overrides: None, allocator: &s.allocator, a11y_parent,
-            output, panel_clip: body, viewport: f.viewport, usable_viewport: f.usable_viewport, scrollbars: f.scrollbars,
+            output, panel_clip: body, inner_content_clip: None, viewport: f.viewport, usable_viewport: f.usable_viewport, scrollbars: f.scrollbars,
             file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(), copied: s.copied,
             document_stand_in_texture: f.document_stand_in_texture,
-            settings_bar_fit: slot.is_settings_bar().then(|| f.settings_bar.map(|(_, fit)| fit)).flatten(),
+            settings_bar_fit: slot.is_settings_bar().then(|| f.retiring_settings_bar.map(|(_, _, fit)| fit).or_else(|| f.settings_bar.map(|(_, fit)| fit))).flatten(),
             settings_bar_floating: slot.is_settings_bar() && f.resolved.is_some_and(|r| r.phone.is_none()),
             bar_editor_generation: bar_editor.map(|(generation, _)| generation),
             bar_editor_group: bar_editor.and_then(|(_, target)| match target {
@@ -228,7 +228,7 @@ pub struct PanelContentContext<'a> {
     pub optimistic_sdr: Option<SdrRendition>, pub(crate) scroll_state: Option<&'a ScrollView>,
     pub(crate) slider_overrides: Option<&'a AppSliderGroup>, pub allocator: &'a StableTransformPool<PropertyTarget>,
     pub a11y_parent: NodeId, pub output: &'a mut PanelRenderOutput,
-    pub(crate) panel_clip: Rect, pub viewport: [f32; 2], pub(crate) usable_viewport: Rect, pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
+    pub(crate) panel_clip: Rect, pub(crate) inner_content_clip: Option<Rect>, pub viewport: [f32; 2], pub(crate) usable_viewport: Rect, pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
     pub(crate) file_drop: Option<layer_ui::LayerDropHint>,
     pub(crate) copied: Option<crate::panels::CopyTarget>,
     pub(crate) document_stand_in_texture: Option<u64>,
@@ -318,6 +318,14 @@ impl<'a> PanelContentContext<'a> {
     pub(crate) fn mount_control(&mut self, rect: Rect, part: PanelPart, spec: MountedControlSpec,
         shape: Option<ctk::paint::MountedHitShape>,
     ) -> Option<(LocalHit, Rect)> {
+        let rect = match self.inner_content_clip {
+            Some(clip) => {
+                let clipped = rect.intersect(clip);
+                if clipped.is_empty() { return None; }
+                clipped
+            }
+            None => rect,
+        };
         let in_popover_scroll = self.paint.in_popover_scroll();
         if !in_popover_scroll {
             self.paint.resolve_hit_rect(rect)?;
@@ -502,7 +510,12 @@ impl<'a> PanelContentContext<'a> {
         self.declare_scrolled(None, node, bounds, || declaration);
     }
     pub fn visible_clip(&self) -> Rect {
-        self.paint.active_scroll().map_or(self.panel_clip, |scroll| scroll.viewport)
+        match (self.paint.active_scroll(), self.inner_content_clip) {
+            (Some(scroll), Some(inner)) => scroll.shown(inner).intersect(scroll.viewport),
+            (Some(scroll), None) => scroll.viewport,
+            (None, Some(inner)) => self.panel_clip.intersect(inner),
+            (None, None) => self.panel_clip,
+        }
     }
     pub fn bind_popover(&mut self, outline: ctk_scene::PopupOutline, opener: Rect, generation: u64, key: u64, consume_outside: bool) {
         self.paint.record_damage(outline.bounds());
@@ -527,6 +540,23 @@ impl<'a> PanelContentContext<'a> {
     pub fn with_scroll_at<R>(
         &mut self, viewport: Rect, content_height: f32, offset_override: Option<f32>, f: impl FnOnce(&mut Self, ScrollScope) -> R,
     ) -> R {
+        if let Some(outer) = self.paint.active_scroll() {
+            let clip = self.paint.push_clip(self.paint.clip, viewport, Radii::ZERO, self.paint.transform);
+            let prev_clip = self.paint.clip.replace(clip);
+            let next_inner = self.inner_content_clip.map_or(viewport, |existing| existing.intersect(viewport));
+            let prev_inner = self.inner_content_clip.replace(next_inner);
+            let scope = ScrollScope {
+                scroll_id: outer.scroll_id,
+                transform: self.paint.transform,
+                clip,
+                offset_y: 0.0,
+                max_scroll_y: 0.0,
+            };
+            let res = f(self, scope);
+            self.inner_content_clip = prev_inner;
+            self.paint.clip = prev_clip;
+            return res;
+        }
         let scroll = self.scroll_state.expect("scrolling panels own a ScrollView");
         let (key, offset_y, mount, parts) = (scroll.key(), offset_override.unwrap_or_else(|| scroll.offset_y()), self.panel_mount, &mut *self.parts);
         let spec = ScrollSpec { key: PropertyTarget::Scroll(key), viewport, content_height, offset_y, axis: ctk::GestureAxis::Vertical };
