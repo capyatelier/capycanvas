@@ -283,7 +283,7 @@ fn caption_regions_answer_htcaption_while_controls_menus_and_the_resize_band_kee
     hits.push(Rect::new(100., 8., 120., 32.), true, None);
     let maximize = hits.push(Rect::new(560., 8., 32., 32.), true, None);
     hits.set_window_part(maximize, ctk_scene::WindowPart::Maximize);
-    window.shared.ui.publish_presented_hits(23, hits.build());
+    window.shared.ui.publish_presented_hits(23, hits.clone().build());
     assert_eq!(window.hit_test([400., 30.]), HTCAPTION);
     assert_eq!(window.hit_test([570., 20.]), HTMAXBUTTON);
     assert_eq!(window.hit_test([150., 30.]), HTCLIENT);
