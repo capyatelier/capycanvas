@@ -736,18 +736,19 @@ pub(crate) fn resolve_live_brush_and_style(
     if !is_live_edit_eligible(candidate_brush, editable.raw_tool, Some(editable.target)) {
         return None;
     }
-    let mut brush = candidate_brush.clone();
+    let exact = editable.stroke.ordered_context.is_some_and(|ctx| ctx.exact);
+    let mut brush = crate::canvas::resolve_input_brush(
+        candidate_brush,
+        editable.tool_is_pen,
+        exact,
+        editable.effective_tilt,
+        Some(editable.input_scale),
+    )
+    .into_owned();
     brush.color_rgba_linear = editable.contact.primary_color_linear;
     if let Some(bristles) = brush.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
         bristles.streak_rgba_linear = editable.contact.secondary_color_linear;
     }
-    brush.taper = brush.taper_for_input(editable.tool_is_pen);
-    if !editable.effective_tilt
-        && let Some(contact) = &mut brush.contact
-    {
-        contact.dry = contact.dry.map(layer_core::BrushDryMedia::without_tilt);
-    }
-    brush.stabilization.input_scale = editable.input_scale.max(f32::EPSILON);
     if editable.target.is_coverage() {
         brush = brush.normalized_for_mask();
         brush.color_rgba_linear = [1.0, 1.0, 1.0, editable.contact.primary_color_linear[3]];

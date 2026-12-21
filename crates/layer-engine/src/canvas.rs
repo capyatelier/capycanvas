@@ -341,6 +341,38 @@ fn plain_color(raster: &layer_core::raster::RasterRevision) -> bool {
         && data.tiles.keys().all(|key| key.plane == layer_core::raster::RasterPlane::Color))
 }
 
+pub(crate) fn resolve_input_brush(
+    brush: &BrushSnapshot,
+    pen: bool,
+    exact: bool,
+    tilted: bool,
+    input_scale: Option<f32>,
+) -> std::borrow::Cow<'_, BrushSnapshot> {
+    let untilted = !tilted && brush.contact.is_some_and(|contact| contact.dry.is_some());
+    let taper = brush.taper_for_input(pen || exact);
+    let scale = input_scale.map(|scale| scale.max(f32::EPSILON));
+    if !untilted
+        && !exact
+        && taper == brush.taper
+        && scale.is_none_or(|scale| scale == brush.stabilization.input_scale)
+    {
+        return std::borrow::Cow::Borrowed(brush);
+    }
+    let mut resolved = brush.clone();
+    resolved.taper = taper;
+    if untilted && let Some(contact) = &mut resolved.contact {
+        contact.dry = contact.dry.map(layer_core::BrushDryMedia::without_tilt);
+    }
+    if exact {
+        resolved.stabilization.strength = 0.0;
+        resolved.stabilization.pressure_smoothing = 0.0;
+    }
+    if let Some(scale) = scale {
+        resolved.stabilization.input_scale = scale;
+    }
+    std::borrow::Cow::Owned(resolved)
+}
+
 #[derive(Clone, Debug)]
 pub struct ScenePreview {
     pub above: layer_core::authored::OccurrenceHandle,
@@ -4168,32 +4200,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         event: &PenEvent,
         input_scale: Option<f32>,
     ) -> std::borrow::Cow<'a, BrushSnapshot> {
-        let untilted = !event.flags.contains(SampleFlags::MEASURED_TILT)
-            && event.tilt_radians == [0.; 2]
-            && brush.contact.is_some_and(|contact| contact.dry.is_some());
-        let exact = event.flags.contains(SampleFlags::EXACT);
-        let taper = brush.taper_for_input(event.tool.is_pen() || exact);
-        let scale = input_scale.map(|scale| scale.max(f32::EPSILON));
-        if !untilted
-            && !exact
-            && taper == brush.taper
-            && scale.is_none_or(|scale| scale == brush.stabilization.input_scale)
-        {
-            return std::borrow::Cow::Borrowed(brush);
-        }
-        let mut resolved = brush.clone();
-        resolved.taper = taper;
-        if untilted && let Some(contact) = &mut resolved.contact {
-            contact.dry = contact.dry.map(layer_core::BrushDryMedia::without_tilt);
-        }
-        if exact {
-            resolved.stabilization.strength = 0.0;
-            resolved.stabilization.pressure_smoothing = 0.0;
-        }
-        if let Some(scale) = scale {
-            resolved.stabilization.input_scale = scale;
-        }
-        std::borrow::Cow::Owned(resolved)
+        let tilted = event.flags.contains(SampleFlags::MEASURED_TILT) || event.tilt_radians != [0.; 2];
+        resolve_input_brush(brush, event.tool.is_pen(), event.flags.contains(SampleFlags::EXACT), tilted, input_scale)
     }
 
     fn input_brush(&self, event: &PenEvent) -> std::borrow::Cow<'_, BrushSnapshot> {
@@ -15874,6 +15882,66 @@ mod tests {
             engine.settle_last_stroke(crate::LiveBrushEdit::replace(brush)),
             crate::LiveEditSubmitResult::Declined(crate::LiveEditNotice::TooLong)
         );
+    }
+
+    #[test]
+    fn live_edit_redraws_an_exact_mouse_line_as_a_fresh_exact_line() {
+        let mut configured = default_brush(DefaultBrushPreset::GPen);
+        configured.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Auto, ..Default::default() };
+        configured.stabilization.strength = 0.5;
+        configured.stabilization.pressure_smoothing = 0.5;
+        let mut resized = configured.clone();
+        resized.diameter *= 1.5;
+        let draw = |brush: &BrushSnapshot, flags: SampleFlags| {
+            let (mut producer, mut engine) = engine("Exact line", 512, 256);
+            engine.set_brush(brush.clone()).unwrap();
+            engine.set_live_contact(Some(crate::LiveContactMetadata {
+                preset_id: 1,
+                contact_generation: 1,
+                primary_color_linear: brush.color_rgba_linear,
+                secondary_color_linear: brush.color_dynamics.secondary_color_rgba_linear,
+            }));
+            for i in 0..=40u64 {
+                let phase = match i {
+                    0 => PenPhase::Down,
+                    40 => PenPhase::Up,
+                    _ => PenPhase::Move,
+                };
+                let mut e = PenEvent { tool: ToolKind::Mouse, pressure: 1., flags, ..event(i + 1, phase, 40. + 10. * i as f32) };
+                e.surface_position.y = 128.;
+                e.timestamp_ns = 1_000_000_000 + i * 20_000_000;
+                producer.push(e).unwrap();
+                engine.capture_queued_contact(e);
+            }
+            for step in 0..16u64 {
+                render_live_frame(&mut engine, 1_800_000_000 + step * 25_000_000);
+                engine.poll_stamp_publication().unwrap();
+            }
+            assert!(matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+            engine
+        };
+        for flags in [SampleFlags::PRIMARY, SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::EXACT.0)] {
+            for edited in [&configured, &resized] {
+                let label = format!("exact {} at {} px", flags.contains(SampleFlags::EXACT), edited.diameter);
+                let mut engine = draw(&configured, flags);
+                assert_eq!(
+                    engine.settle_last_stroke(crate::LiveBrushEdit::replace(edited.clone())),
+                    crate::LiveEditSubmitResult::Accepted
+                );
+                engine.render_frame_at(2_400_000_000).unwrap();
+                let job = engine.take_live_edit_dab_job().expect("the settle redraws the stroke");
+                let settled = job.run().0.unwrap().0;
+                let fresh = draw(edited, flags);
+                let mut expected = Vec::new();
+                DabGenerator::generate(
+                    &fresh.live_edit.editable.as_ref().unwrap().stroke,
+                    fresh.document().composition().color.space,
+                    &mut expected,
+                );
+                assert_eq!(settled.len(), expected.len(), "{label}");
+                assert!(settled == expected, "{label}: the redrawn line differs from a fresh line");
+            }
+        }
     }
 
     #[test]
