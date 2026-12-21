@@ -92,7 +92,7 @@ impl Default for RegionTools {
             fill_areas:Default::default(),unfilled_size:32.,
             stop_at_colors: true,
             tolerance: 0.1,
-            texture_strength: 1.,
+            texture_strength: 0.,
             refinement: layer_render::RegionRefinement {
                 smooth_edges: true,
                 ..Default::default()

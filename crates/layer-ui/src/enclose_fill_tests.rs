@@ -845,7 +845,7 @@ mod enclose_fill_checks {
                 invoke(&mut s, command);
                 let field = s.state.tool_settings.iter().find(|field| field.id == "grain_depth").unwrap();
                 assert_eq!(field.label_id, MessageId::TOOL_SETTING_GRAIN_DEPTH);
-                assert_eq!((field.numeric.min, field.numeric.max, field.value), (0., 2., 1.));
+                assert_eq!((field.numeric.min, field.numeric.max, field.value), (0., 2., 0.));
                 for value in [0., 1., 2.] {
                     s.dispatch(UiAction::SetToolSetting { id: "grain_depth".into(), value }).unwrap();
                     assert_eq!(s.capture_fill_texture().strength, value);
@@ -858,7 +858,7 @@ mod enclose_fill_checks {
                 reopened.restore_editing(saved).unwrap();
                 assert_eq!(reopened.capture_fill_texture().strength, 2.);
                 s.dispatch(UiAction::ResetToolSetting { id: "grain_depth".into() }).unwrap();
-                assert_eq!(s.capture_fill_texture().strength, 1.);
+                assert_eq!(s.capture_fill_texture().strength, 0.);
             }
             invoke(&mut s, CommandId::Fill);
             s.dispatch(UiAction::SetToolSetting { id: "grain_depth".into(), value: 2. }).unwrap();
