@@ -1429,6 +1429,16 @@ impl<'a> LayoutResolveInput<'a> {
         self
     }
     pub fn phone_state(&self) -> crate::PhoneState { self.phone_state.clone() }
+    pub fn with_phone_insets(&self, live: crate::PhoneWindowInsets, viewport: [f32; 2]) -> LayoutResolveInput<'_> {
+        let mut phone_state = self.phone_state.clone();
+        phone_state.apply_window_insets(live, viewport);
+        LayoutResolveInput {
+            layout: std::borrow::Cow::Borrowed(self.layout.as_ref()),
+            phone_state,
+            zen_peek_edge: self.zen_peek_edge,
+            cache: self.cache.clone(),
+        }
+    }
     pub fn phone_presentation(&self, viewport: [f32; 2]) -> Option<crate::PhoneLayout> {
         self.phone_state.resolve(&self.layout, viewport)
     }

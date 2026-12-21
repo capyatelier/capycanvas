@@ -1351,6 +1351,12 @@ pub enum Delivery {
     AfterRender,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemBars {
+    pub status_visible: bool,
+    pub light_icons: bool,
+}
+
 pub enum ShellCmd {
     Minimize,
     Maximize,
@@ -1368,6 +1374,7 @@ pub enum ShellCmd {
     BackUnhandled,
     SetBackNavigable(bool),
     SetSystemGestureExclusions(Vec<Rect>),
+    SetSystemBars(SystemBars),
     RequestClose,
     CloseWindow,
     SetUnsavedWork(bool),

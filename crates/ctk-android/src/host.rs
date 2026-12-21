@@ -74,6 +74,7 @@ pub(crate) struct ViewState {
     pub(crate) corners_px: [f32; 4],
     pub(crate) system_gestures_px: [f32; 4],
     pub(crate) system_bars_visible: bool,
+    pub(crate) status_bar_top_px: f32,
 }
 
 pub(crate) enum ShellEvent {
@@ -482,6 +483,14 @@ impl Host {
 
     pub(crate) fn set_back_enabled(&self, enabled: bool) {
         self.call_static("setBackEnabled", "(Z)V", &[JValue::Bool(enabled.into())]);
+    }
+
+    pub(crate) fn set_system_bars(&self, bars: ctk_runtime::state::SystemBars) {
+        self.call_static(
+            "setSystemBars",
+            "(ZZ)V",
+            &[JValue::Bool(bars.status_visible.into()), JValue::Bool(bars.light_icons.into())],
+        );
     }
 
     pub(crate) fn set_system_gesture_exclusions(&self, rects: &[ctk_scene::Rect], scale: f64) {
@@ -895,6 +904,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeInsets(
     gesture_bottom: jfloat,
     gesture_left: jfloat,
     bars_visible: jboolean,
+    status_bar_top: jfloat,
 ) {
     crate::jni_entry((), || {
         if let Some(host) = HOST.get().filter(|host| host.current.admits(activity)) {
@@ -906,6 +916,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeInsets(
                 view.corners_px = [top_left, top_right, bottom_right, bottom_left];
                 view.system_gestures_px = [gesture_top, gesture_right, gesture_bottom, gesture_left];
                 view.system_bars_visible = bars_visible != 0;
+                view.status_bar_top_px = status_bar_top;
             });
         }
     })

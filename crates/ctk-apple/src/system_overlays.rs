@@ -40,8 +40,16 @@ impl DeferredEdges {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusBarStyle {
+    Default,
+    LightContent,
+    DarkContent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SystemOverlayPolicy {
     pub(crate) prefers_status_bar_hidden: bool,
+    pub(crate) preferred_status_bar_style: StatusBarStyle,
     pub(crate) prefers_home_indicator_auto_hidden: bool,
     pub(crate) deferred_screen_edges: DeferredEdges,
 }
@@ -50,6 +58,7 @@ impl SystemOverlayPolicy {
     pub(crate) const fn for_idiom(idiom: DeviceIdiom) -> Self {
         Self {
             prefers_status_bar_hidden: true,
+            preferred_status_bar_style: StatusBarStyle::Default,
             prefers_home_indicator_auto_hidden: true,
             deferred_screen_edges: match idiom {
                 DeviceIdiom::Pad => DeferredEdges::TOP,
@@ -57,16 +66,31 @@ impl SystemOverlayPolicy {
             },
         }
     }
+
+    pub(crate) const fn with_system_bars(self, bars: Option<ctk_runtime::state::SystemBars>) -> Self {
+        let Some(bars) = bars else { return self };
+        Self {
+            prefers_status_bar_hidden: !bars.status_visible,
+            preferred_status_bar_style: if bars.light_icons {
+                StatusBarStyle::LightContent
+            } else {
+                StatusBarStyle::DarkContent
+            },
+            ..self
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ctk_runtime::state::SystemBars;
 
     #[test]
     fn ipad_hides_system_overlays_and_defers_only_top_edge() {
         let policy = SystemOverlayPolicy::for_idiom(DeviceIdiom::Pad);
         assert!(policy.prefers_status_bar_hidden);
+        assert_eq!(policy.preferred_status_bar_style, StatusBarStyle::Default);
         assert!(policy.prefers_home_indicator_auto_hidden);
         assert_eq!(policy.deferred_screen_edges, DeferredEdges::TOP);
         assert!(policy.deferred_screen_edges.contains(DeferredEdges::TOP));
@@ -80,10 +104,34 @@ mod tests {
         for idiom in [DeviceIdiom::Other, DeviceIdiom::Unspecified] {
             let policy = SystemOverlayPolicy::for_idiom(idiom);
             assert!(policy.prefers_status_bar_hidden);
+            assert_eq!(policy.preferred_status_bar_style, StatusBarStyle::Default);
             assert!(policy.prefers_home_indicator_auto_hidden);
             assert!(policy.deferred_screen_edges.is_empty());
             assert_eq!(policy.deferred_screen_edges, DeferredEdges::NONE);
         }
+    }
+
+    #[test]
+    fn system_bars_override_status_bar_visibility_and_style_without_changing_edges() {
+        let phone = SystemOverlayPolicy::for_idiom(DeviceIdiom::Other);
+        let dark = phone.with_system_bars(Some(SystemBars { status_visible: true, light_icons: true }));
+        assert!(!dark.prefers_status_bar_hidden);
+        assert_eq!(dark.preferred_status_bar_style, StatusBarStyle::LightContent);
+        assert!(dark.prefers_home_indicator_auto_hidden);
+        assert_eq!(dark.deferred_screen_edges, DeferredEdges::NONE);
+
+        let light = phone.with_system_bars(Some(SystemBars { status_visible: true, light_icons: false }));
+        assert!(!light.prefers_status_bar_hidden);
+        assert_eq!(light.preferred_status_bar_style, StatusBarStyle::DarkContent);
+
+        let hidden = phone.with_system_bars(Some(SystemBars { status_visible: false, light_icons: true }));
+        assert!(hidden.prefers_status_bar_hidden);
+        assert_eq!(hidden.preferred_status_bar_style, StatusBarStyle::LightContent);
+
+        let ipad = SystemOverlayPolicy::for_idiom(DeviceIdiom::Pad)
+            .with_system_bars(Some(SystemBars { status_visible: false, light_icons: false }));
+        assert!(ipad.prefers_status_bar_hidden);
+        assert_eq!(ipad.deferred_screen_edges, DeferredEdges::TOP);
     }
 
     #[test]

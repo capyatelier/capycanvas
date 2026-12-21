@@ -1205,8 +1205,9 @@ pub(crate) fn build_scene_inner(
         scene_component_keys(state, snap, resolved_owned.as_deref().unwrap())
     } else if let Some(snap) = snapshot.as_ref() {
         let effective = opt_layout.as_ref().unwrap_or(&**snap.layout_input);
+        let live_insets = crate::phone::window_insets(state);
         let resolver = state.workspace.divider_resolver().unwrap_or(&snap.layout_input);
-        let mut resolved = resolver.with_layout(effective).resolve(viewport);
+        let mut resolved = resolver.with_layout(effective).with_phone_insets(live_insets, viewport).resolve(viewport);
         if resolved.phone.is_none() {
             header_geom = Some(Arc::new(resolve_header_geometry_with_order(
                 snap, viewport[0], chrome, &theme.metrics, Some(&state.system_status), state.window_control_order,
@@ -1755,7 +1756,7 @@ fn gallery_layout(
     let phone = resolved.is_some_and(|r| r.phone.is_some());
     layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_with_progress(
         viewport,
-        chrome.insets.header_clearance(),
+        crate::gallery::gallery_safe_area(viewport, chrome, resolved, snap),
         chrome.insets.keyboard.bottom,
         phone,
         chrome.rtl,

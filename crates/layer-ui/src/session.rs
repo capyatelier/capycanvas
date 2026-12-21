@@ -794,7 +794,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 reduced_motion: false,
                 high_contrast: false,
                 workspace,
-                phone: PhoneState { platform: Some(platform), ..Default::default() },
+                phone: PhoneState {
+                    platform: Some(platform),
+                    device_class: finger_input::FingerInput::new(platform).device,
+                    ..Default::default()
+                },
                 workspace_ready: false,
                 brush: BrushState {
                     preset: DefaultBrushPreset::Pencil as u32,
@@ -950,6 +954,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn set_gallery_shown(&mut self, shown: bool) {
         self.gallery_shown = shown;
+    }
+    pub fn gallery_shown(&self) -> bool {
+        self.gallery_shown
     }
     /// Transient host capability, independent of the user's saved preference.
     pub fn set_platform_prediction_available(&mut self, available: bool) -> UiChange {
@@ -4261,6 +4268,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         safe_area,
                         gesture_insets,
                         bars_visible,
+                        status_bar_top,
                         movable,
                         keyboard,
                     } => {
@@ -4270,7 +4278,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             .chain(&corners)
                             .chain(&safe_area)
                             .chain(&gesture_insets)
-                            .chain([&keyboard])
+                            .chain([&keyboard, &status_bar_top])
                             .any(|v| !v.is_finite() || *v < 0.)
                             || native_counts.iter().any(|n| *n > 4)
                         {
@@ -4278,19 +4286,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                         let before = self.phone_layout().map(|p| p.landscape);
                         let viewport = self.workspace_viewport();
-                        let movable = movable && self.finger.device == DeviceClass::Desktop;
-                        let state = &mut self.state.phone;
-                        if (
-                            state.native,
-                            state.native_counts,
-                            state.insets,
-                            state.corners,
-                            state.safe_area,
-                            state.gesture_insets,
-                            state.bars_visible,
-                            state.movable,
-                            state.keyboard,
-                        ) == (
+                        let metrics = crate::PhoneWindowMetrics {
                             native,
                             native_counts,
                             insets,
@@ -4298,22 +4294,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                             safe_area,
                             gesture_insets,
                             bars_visible,
+                            status_bar_top,
                             movable,
                             keyboard,
-                        ) {
+                        };
+                        if !self.state.phone.apply_window_metrics(metrics, viewport) {
                             return Ok(UiChange::default());
                         }
-                        state.keyboard_phone = (keyboard > 0.)
-                            .then(|| state.keyboard_phone.unwrap_or_else(|| crate::phone_window(viewport)));
-                        state.native = native;
-                        state.native_counts = native_counts;
-                        state.insets = insets;
-                        state.corners = corners;
-                        state.safe_area = safe_area;
-                        state.gesture_insets = gesture_insets;
-                        state.bars_visible = bars_visible;
-                        state.movable = movable;
-                        state.keyboard = keyboard;
                         if self.phone_layout().map(|p| p.landscape) != before {
                             cancelled = self.cancel_phone_presentation()?;
                         }

@@ -224,6 +224,7 @@ pub struct UiSnapshot {
     pub phone_turn_generation: u64,
     pub phone_editor_edge_back_enabled: bool,
     pub phone_exclusions_enabled: bool,
+    pub system_bars: crate::SystemBars,
     pub phone_edge_mask: crate::PhoneEdgeMask,
     pub phone_android_exclusions: Vec<crate::Bounds>,
     pub stroke_active: bool,
@@ -597,6 +598,13 @@ impl UiSnapshot {
             phone_turn_generation: state.phone.turn_generation,
             phone_editor_edge_back_enabled: state.platform.presents_editor_edge_back(),
             phone_exclusions_enabled: state.platform.reports_system_gesture_exclusions(),
+            system_bars: crate::SystemBars::for_phone(
+                state.platform,
+                state.phone.device_class,
+                None,
+                false,
+                state.theme,
+            ),
             phone_edge_mask: crate::PhoneEdgeMask::default(),
             phone_android_exclusions: Vec::new(),
             stroke_active: false,
@@ -838,6 +846,10 @@ impl UiSnapshot {
             phone_turn_generation: state.phone.turn_generation,
             phone_editor_edge_back_enabled: state.platform.presents_editor_edge_back(),
             phone_exclusions_enabled: state.platform.reports_system_gesture_exclusions(),
+            system_bars: crate::SystemBars {
+                status_visible: self.system_bars.status_visible,
+                light_icons: matches!(state.theme, crate::Theme::Dark),
+            },
             phone_edge_mask: self.phone_edge_mask,
             phone_android_exclusions: self.phone_android_exclusions.clone(),
             stroke_active: self.stroke_active,
@@ -1143,41 +1155,21 @@ impl UiSnapshot {
                 next.settings_bar_menus = Arc::from([]);
             }
         }
-        if let Some(phone) = session.phone_layout() {
-            let state = session.state();
-            let filter_trial = state
-                .settings_bar
-                .as_ref()
-                .is_some_and(|bar| bar.key.as_deref().is_some_and(|k| k.starts_with("filter/")));
-            let sliders_visible = !phone.hidden
-                && !crate::PhoneLayout::sliders_suppressed(
-                    state.canvas_bar.as_ref().map(|bar| bar.context.kind),
-                    filter_trial,
-                );
-            let fills = state.phone_slider_fills();
+        let phone = session.phone_layout();
+        next.system_bars = crate::SystemBars::for_phone(
+            next.settings.platform,
+            session.device_class(),
+            phone.as_ref(),
+            session.gallery_shown() || next.gallery.screen == crate::gallery::ScreenMode::Gallery,
+            next.settings.theme,
+        );
+        if let Some(phone) = phone {
+            let sliders_visible = next.phone_sliders_visible(&phone);
+            let fills = next.phone_slider_fills();
             next.phone_edge_mask = phone.edge_mask_for_fills(sliders_visible, fills);
             if next.phone_exclusions_enabled {
-                let blocked = next.active_phone_sheet.is_some()
-                    || next.settings_open
-                    || next.gallery.screen == crate::gallery::ScreenMode::Gallery
-                    || next.document.new_drawing.is_some()
-                    || next.tool_picker.is_some()
-                    || next.toolbar_manager.is_some()
-                    || next.panel_configuration.is_some()
-                    || next.toolbar_prompt.is_some()
-                    || next.export_dialog.is_some()
-                    || next.document_properties.is_some()
-                    || next.import_report.is_some()
-                    || next.import_prompt.is_some()
-                    || next.profile_manager.is_some()
-                    || next.source_dialog.is_some()
-                    || next.color_change_dialog.is_some()
-                    || next.color_editor.is_some()
-                    || next.palette_prompt.is_some()
-                    || next.paper_picker.is_some()
-                    || next.workspace_manager.as_ref().is_some_and(|w| w.page.is_some() || w.prompt.is_some());
                 next.phone_android_exclusions = phone.android_exclusion_rects_for_fills(
-                    blocked,
+                    next.phone_exclusions_blocked(),
                     sliders_visible,
                     fills,
                     session.surface_scale().max(0.5),
@@ -1192,6 +1184,49 @@ impl UiSnapshot {
             }
         }
         next
+    }
+
+    pub fn phone_slider_fills(&self) -> [f32; 2] {
+        crate::phone::slider_fills(
+            &self.brush.tool_settings,
+            self.brush.brush.diameter,
+            self.brush.brush.opacity,
+        )
+    }
+
+    pub fn phone_sliders_visible(&self, phone: &crate::PhoneLayout) -> bool {
+        let filter_trial = self
+            .settings_bar
+            .as_ref()
+            .as_ref()
+            .is_some_and(|bar| bar.key.as_deref().is_some_and(|k| k.starts_with("filter/")));
+        !phone.hidden
+            && !crate::PhoneLayout::sliders_suppressed(
+                self.canvas_bar.as_ref().as_ref().map(|bar| bar.context.kind),
+                filter_trial,
+            )
+    }
+
+    pub fn phone_exclusions_blocked(&self) -> bool {
+        self.active_phone_sheet.is_some()
+            || self.settings_open
+            || self.gallery.screen == crate::gallery::ScreenMode::Gallery
+            || self.document.new_drawing.is_some()
+            || self.tool_picker.is_some()
+            || self.toolbar_manager.is_some()
+            || self.panel_configuration.is_some()
+            || self.toolbar_prompt.is_some()
+            || self.export_dialog.is_some()
+            || self.document_properties.is_some()
+            || self.import_report.is_some()
+            || self.import_prompt.is_some()
+            || self.profile_manager.is_some()
+            || self.source_dialog.is_some()
+            || self.color_change_dialog.is_some()
+            || self.color_editor.is_some()
+            || self.palette_prompt.is_some()
+            || self.paper_picker.is_some()
+            || self.workspace_manager.as_ref().is_some_and(|w| w.page.is_some() || w.prompt.is_some())
     }
 }
 

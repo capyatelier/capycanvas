@@ -340,6 +340,10 @@ pub trait CtkApp: MaybeSend + 'static {
         Vec::new()
     }
 
+    fn system_bars(&self) -> Option<crate::state::SystemBars> {
+        None
+    }
+
     fn editor_edge_back(&self) -> Option<crate::state::EditorEdgeBack> {
         None
     }
@@ -606,6 +610,7 @@ pub fn start_ui_loop<App: CtkApp>(
             parent_platform: None,
             last_back_navigable: None,
             last_gesture_exclusions: Vec::new(),
+            last_system_bars: None,
             dirty: AppDirty::default(), repaint: false,
             a11y_activated: false,
             accessible_from: 0,
@@ -658,6 +663,7 @@ struct UiLoop<App: CtkApp> {
     parent_platform: Option<(u64, Arc<FramePlatform>)>,
     last_back_navigable: Option<bool>,
     last_gesture_exclusions: Vec<ctk_scene::Rect>,
+    last_system_bars: Option<crate::state::SystemBars>,
     dirty: AppDirty,
     repaint: bool,
     a11y_activated: bool,
@@ -1330,6 +1336,13 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             self.shell.send(ShellCmd::SetSystemGestureExclusions(gesture_exclusions));
         }
 
+        if let Some(system_bars) = self.app.system_bars()
+            && self.last_system_bars != Some(system_bars)
+        {
+            self.last_system_bars = Some(system_bars);
+            self.shell.send(ShellCmd::SetSystemBars(system_bars));
+        }
+
         if std::mem::take(&mut self.a11y_activated) {
             self.a11y_tracker.reset();
         }
@@ -1643,6 +1656,7 @@ pub(crate) mod tests {
         closed_popups: std::sync::Mutex<Vec<(PopupSlot, u64)>>,
         opened_popups: std::sync::Mutex<Vec<PopupOpenSpec>>,
         exclusions: std::sync::Mutex<Vec<Vec<Rect>>>,
+        system_bars: std::sync::Mutex<Vec<crate::state::SystemBars>>,
     }
 
     impl ShellHandle for RecordingShell {
@@ -1668,6 +1682,10 @@ pub(crate) mod tests {
                     self.exclusions.lock().unwrap().push(rects);
                     "exclusions"
                 }
+                ShellCmd::SetSystemBars(bars) => {
+                    self.system_bars.lock().unwrap().push(bars);
+                    "system_bars"
+                }
                 ShellCmd::RequestClose => "request_close",
                 ShellCmd::BackUnhandled => "back_unhandled",
                 _ => "other",
@@ -1682,6 +1700,7 @@ pub(crate) mod tests {
         Inline,
         SetCursor(CursorIcon),
         SetExclusions(Vec<Rect>),
+        SetSystemBars(Option<crate::state::SystemBars>),
         ArmTimer(Option<u64>),
         BoxRect(mpsc::Sender<Option<[f32; 4]>>),
         RelayoutTooltip(Rect),
@@ -1705,6 +1724,7 @@ pub(crate) mod tests {
         animating: bool,
         cursor: CursorIcon,
         exclusions: Vec<Rect>,
+        system_bars: Option<crate::state::SystemBars>,
         timer_deadline_ns: Option<u64>,
         timer_notify: Option<mpsc::Sender<u64>>,
     }
@@ -1727,6 +1747,7 @@ pub(crate) mod tests {
                 animating: false,
                 cursor: CursorIcon::Default,
                 exclusions: Vec::new(),
+                system_bars: None,
                 timer_deadline_ns: None,
                 timer_notify: None,
             }
@@ -1903,6 +1924,10 @@ pub(crate) mod tests {
                     self.exclusions = rects;
                     ("set_exclusions", NotifyOutcome::default())
                 }
+                AppEvent::Custom { query: ToyQuery::SetSystemBars(bars), .. } => {
+                    self.system_bars = bars;
+                    ("set_system_bars", NotifyOutcome::default())
+                }
                 AppEvent::Custom { query: ToyQuery::ArmTimer(deadline), .. } => {
                     self.timer_deadline_ns = deadline;
                     ("arm_timer", NotifyOutcome::default())
@@ -2029,6 +2054,10 @@ pub(crate) mod tests {
 
         fn system_gesture_exclusions(&self) -> Vec<Rect> {
             self.exclusions.clone()
+        }
+
+        fn system_bars(&self) -> Option<crate::state::SystemBars> {
+            self.system_bars
         }
     }
 
@@ -3019,6 +3048,48 @@ pub(crate) mod tests {
         ui_tx.send(UiMsg::App(ToyQuery::SetExclusions(Vec::new()), Delivery::Inline)).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         assert_eq!(*shell.exclusions.lock().unwrap(), vec![band, Vec::new()]);
+
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
+    }
+
+    #[test]
+    fn system_bars_send_only_on_change() {
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
+        let (raw_comp_tx, _comp_rx) = mpsc::channel();
+        let shell = Arc::new(RecordingShell::default());
+        let handle = start_ui_loop(
+            ui_slot,
+            ToyApp::new(),
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()),
+            shell.clone(),
+            Arc::new(crate::services::UnsupportedServices::default()),
+        )
+        .unwrap();
+
+        let _ = sync_ui_barrier(&ui_tx);
+        assert!(shell.system_bars.lock().unwrap().is_empty());
+
+        let portrait_dark = crate::state::SystemBars { status_visible: true, light_icons: true };
+        ui_tx.send(UiMsg::App(ToyQuery::SetSystemBars(Some(portrait_dark)), Delivery::Inline)).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        ui_tx.send(UiMsg::App(ToyQuery::SetSystemBars(Some(portrait_dark)), Delivery::Inline)).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(*shell.system_bars.lock().unwrap(), vec![portrait_dark]);
+
+        let portrait_light = crate::state::SystemBars { status_visible: true, light_icons: false };
+        ui_tx.send(UiMsg::App(ToyQuery::SetSystemBars(Some(portrait_light)), Delivery::Inline)).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let hidden = crate::state::SystemBars { status_visible: false, light_icons: false };
+        ui_tx.send(UiMsg::App(ToyQuery::SetSystemBars(Some(hidden)), Delivery::Inline)).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(*shell.system_bars.lock().unwrap(), vec![portrait_dark, portrait_light, hidden]);
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join();

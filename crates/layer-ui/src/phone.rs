@@ -185,16 +185,73 @@ pub struct PhoneWorkspaceSwitchEvent {
     pub outcome: PhoneWorkspaceSwitchOutcome,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemBars {
+    pub status_visible: bool,
+    pub light_icons: bool,
+}
+
+impl SystemBars {
+    pub fn for_phone(
+        platform: crate::Platform,
+        device_class: crate::DeviceClass,
+        phone: Option<&PhoneLayout>,
+        in_gallery: bool,
+        theme: crate::Theme,
+    ) -> Self {
+        let status_visible = platform.native_phone_system_bars()
+            && device_class == crate::DeviceClass::Phone
+            && phone.is_some_and(|p| !p.landscape && (in_gallery || !p.hidden));
+        Self {
+            status_visible,
+            light_icons: matches!(theme, crate::Theme::Dark),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhoneWindowInsets {
+    pub insets: [f32; 4],
+    pub corners: [f32; 4],
+    pub safe_area: [f32; 4],
+    pub gesture_insets: [f32; 4],
+    pub bars_visible: bool,
+    pub status_bar_top: f32,
+    pub keyboard: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhoneWindowMetrics {
+    pub native: [f32; 2],
+    pub native_counts: [u32; 2],
+    pub insets: [f32; 4],
+    pub corners: [f32; 4],
+    pub safe_area: [f32; 4],
+    pub gesture_insets: [f32; 4],
+    pub bars_visible: bool,
+    pub status_bar_top: f32,
+    pub movable: bool,
+    pub keyboard: f32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhoneState {
     pub(crate) platform: Option<crate::Platform>,
+    #[serde(skip)]
+    pub device_class: crate::DeviceClass,
     pub preset: WorkspacePreset,
     pub insets: [f32; 4],
     pub corners: [f32; 4],
     pub safe_area: [f32; 4],
     pub gesture_insets: [f32; 4],
     pub bars_visible: bool,
+    #[serde(skip)]
+    pub status_bar_top: f32,
+    #[serde(skip)]
+    pub(crate) portrait_status_bar: f32,
+    #[serde(skip)]
+    pub(crate) insets_landscape: bool,
     pub keyboard: f32,
     #[serde(skip)]
     pub(crate) keyboard_phone: Option<bool>,
@@ -259,6 +316,8 @@ pub enum PhoneAction {
         #[serde(default)]
         bars_visible: bool,
         #[serde(default)]
+        status_bar_top: f32,
+        #[serde(default)]
         movable: bool,
         #[serde(default)]
         keyboard: f32,
@@ -286,6 +345,30 @@ pub struct PhoneBarView {
     pub tool_settings_bar: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings_bar_reference: Option<Box<crate::CanvasBarView>>,
+}
+
+pub(crate) fn slider_fills(tool_settings: &[crate::ToolSetting], diameter: f32, opacity: f32) -> [f32; 2] {
+    [
+        crate::ToolbarNumericBinding::BrushSize,
+        crate::ToolbarNumericBinding::BrushStrength,
+    ]
+    .map(|binding| {
+        let fallback = match binding {
+            crate::ToolbarNumericBinding::BrushSize => diameter,
+            crate::ToolbarNumericBinding::BrushStrength => opacity,
+        };
+        let value = binding
+            .bound_setting(tool_settings)
+            .map_or(fallback, |setting| setting.value);
+        let numeric = binding.numeric_in(tool_settings);
+        match numeric.resolve(f64::from(value), crate::NumericOperation::Format) {
+            Ok(resolved) => resolved.fill as f32,
+            Err(_) => {
+                let span = (numeric.soft_max - numeric.soft_min).max(1e-6);
+                ((f64::from(value) - numeric.soft_min) / span).clamp(0.0, 1.0) as f32
+            }
+        }
+    })
 }
 
 impl crate::UiState {
@@ -334,27 +417,7 @@ impl crate::UiState {
     }
 
     pub fn phone_slider_fills(&self) -> [f32; 2] {
-        [
-            crate::ToolbarNumericBinding::BrushSize,
-            crate::ToolbarNumericBinding::BrushStrength,
-        ]
-        .map(|binding| {
-            let fallback = match binding {
-                crate::ToolbarNumericBinding::BrushSize => self.brush.diameter,
-                crate::ToolbarNumericBinding::BrushStrength => self.brush.opacity,
-            };
-            let value = binding
-                .bound_setting(&self.tool_settings)
-                .map_or(fallback, |setting| setting.value);
-            let numeric = binding.numeric_in(&self.tool_settings);
-            match numeric.resolve(f64::from(value), crate::NumericOperation::Format) {
-                Ok(resolved) => resolved.fill as f32,
-                Err(_) => {
-                    let span = (numeric.soft_max - numeric.soft_min).max(1e-6);
-                    ((f64::from(value) - numeric.soft_min) / span).clamp(0.0, 1.0) as f32
-                }
-            }
-        })
+        slider_fills(&self.tool_settings, self.brush.diameter, self.brush.opacity)
     }
 
     pub fn phone_tiles_for_grid(&self, grid: &PhoneGridLayout) -> Vec<PhoneTileView> {
@@ -413,8 +476,118 @@ impl crate::UiState {
 }
 
 impl PhoneState {
+    pub const IOS_STANDARD_STATUS_BAR_HEIGHT: f32 = 20.0;
+
     pub fn capy_caption(&self, _presented: bool, localization: &crate::Localizer) -> std::sync::Arc<str> {
         localization.text(crate::MessageId::WORKSPACE_HEADER_CAPY)
+    }
+
+    pub fn native_phone_bars(&self) -> bool {
+        self.platform.is_some_and(crate::Platform::native_phone_system_bars)
+            && self.device_class == crate::DeviceClass::Phone
+    }
+
+    pub fn apply_window_insets(&mut self, live: PhoneWindowInsets, viewport: [f32; 2]) -> bool {
+        let landscape = viewport[0] > viewport[1];
+        let next_portrait_bar = if !landscape && self.native_phone_bars() {
+            if live.status_bar_top > 0.0 {
+                live.status_bar_top
+            } else if live.safe_area[1] > 0.0 {
+                live.safe_area[1]
+            } else {
+                self.portrait_status_bar
+            }
+        } else {
+            self.portrait_status_bar
+        };
+        if (
+            self.insets,
+            self.corners,
+            self.safe_area,
+            self.gesture_insets,
+            self.bars_visible,
+            self.status_bar_top,
+            self.portrait_status_bar,
+            self.insets_landscape,
+            self.keyboard,
+        ) == (
+            live.insets,
+            live.corners,
+            live.safe_area,
+            live.gesture_insets,
+            live.bars_visible,
+            live.status_bar_top,
+            next_portrait_bar,
+            landscape,
+            live.keyboard,
+        ) {
+            return false;
+        }
+        self.keyboard_phone = (live.keyboard > 0.)
+            .then(|| self.keyboard_phone.unwrap_or_else(|| phone_window(viewport)));
+        self.insets = live.insets;
+        self.corners = live.corners;
+        self.safe_area = live.safe_area;
+        self.gesture_insets = live.gesture_insets;
+        self.bars_visible = live.bars_visible;
+        self.status_bar_top = live.status_bar_top;
+        self.portrait_status_bar = next_portrait_bar;
+        self.insets_landscape = landscape;
+        self.keyboard = live.keyboard;
+        true
+    }
+
+    pub fn apply_window_metrics(&mut self, metrics: PhoneWindowMetrics, viewport: [f32; 2]) -> bool {
+        let movable = metrics.movable && self.device_class == crate::DeviceClass::Desktop;
+        let chrome_changed = (self.native, self.native_counts, self.movable)
+            != (metrics.native, metrics.native_counts, movable);
+        let insets_changed = self.apply_window_insets(
+            PhoneWindowInsets {
+                insets: metrics.insets,
+                corners: metrics.corners,
+                safe_area: metrics.safe_area,
+                gesture_insets: metrics.gesture_insets,
+                bars_visible: metrics.bars_visible,
+                status_bar_top: metrics.status_bar_top,
+                keyboard: metrics.keyboard,
+            },
+            viewport,
+        );
+        if !chrome_changed && !insets_changed {
+            return false;
+        }
+        self.native = metrics.native;
+        self.native_counts = metrics.native_counts;
+        self.movable = movable;
+        true
+    }
+
+    pub fn status_bar_reservation(&self, landscape: bool) -> f32 {
+        if landscape || !self.native_phone_bars() {
+            return 0.0;
+        }
+        if !self.insets_landscape {
+            if self.status_bar_top > 0.0 {
+                return self.status_bar_top;
+            }
+            if self.safe_area[1] > 0.0 {
+                return self.safe_area[1];
+            }
+        }
+        if self.portrait_status_bar > 0.0 {
+            self.portrait_status_bar
+        } else if self.platform == Some(crate::Platform::Ios) {
+            Self::IOS_STANDARD_STATUS_BAR_HEIGHT
+        } else {
+            0.0
+        }
+    }
+
+    pub fn top_safe_inset(&self, landscape: bool) -> f32 {
+        if !self.native_phone_bars() {
+            return self.insets[1].max(self.safe_area[1]);
+        }
+        self.insets[1].max(self.status_bar_reservation(landscape))
     }
 
     pub fn resolve(&self, layout: &DockLayout, viewport: [f32; 2]) -> Option<PhoneLayout> {
@@ -424,15 +597,22 @@ impl PhoneState {
         if !self.keyboard_phone.unwrap_or_else(|| phone_window(viewport)) {
             return None;
         }
+        let landscape = viewport[0] > viewport[1];
         let grid = layout.effective_phone_grid(self.preset);
+        let status_bar_top = self.status_bar_reservation(landscape);
+        let mut safe_area = self.safe_area;
+        if self.native_phone_bars() {
+            safe_area[1] = self.top_safe_inset(landscape);
+        }
         Some(PhoneLayout::place(
             &grid,
             viewport,
             self.insets,
-            self.safe_area,
+            safe_area,
             self.corners,
             self.gesture_insets,
             self.bars_visible,
+            status_bar_top,
             self.native,
             self.native_counts,
             self.swapped,
@@ -672,6 +852,8 @@ pub struct PhoneLayout {
     pub gesture_insets: [f32; 4],
     #[serde(default)]
     pub bars_visible: bool,
+    #[serde(default)]
+    pub status_bar_top: f32,
     pub tile: f32,
     pub icon: f32,
     pub capy_icon: f32,
@@ -1460,6 +1642,7 @@ impl PhoneLayout {
             corners,
             [0.0; 4],
             false,
+            0.0,
             native,
             native_counts,
             swapped,
@@ -1474,10 +1657,11 @@ impl PhoneLayout {
         grid_layout: &PhoneGridLayout,
         viewport: [f32; 2],
         insets: [f32; 4],
-        safe_area: [f32; 4],
+        mut safe_area: [f32; 4],
         corners: [f32; 4],
         gesture_insets: [f32; 4],
         bars_visible: bool,
+        status_bar_top: f32,
         native: [f32; 2],
         native_counts: [u32; 2],
         swapped: bool,
@@ -1487,6 +1671,8 @@ impl PhoneLayout {
     ) -> Self {
         let [w, h] = viewport;
         let landscape = w > h;
+        let portrait_bar = if !landscape && status_bar_top.is_finite() { status_bar_top.max(0.0) } else { 0.0 };
+        safe_area[1] = safe_area[1].max(portrait_bar);
         let native_counts: [u32; 2] = std::array::from_fn(|side| if native[side] > 0. { native_counts[side] } else { 0 });
         let safe = effective_insets(insets, safe_area);
         let [safe_l, safe_t, safe_r, safe_b] = safe;
@@ -1783,6 +1969,7 @@ impl PhoneLayout {
             corners,
             gesture_insets,
             bars_visible,
+            status_bar_top: portrait_bar,
             tile: Self::TILE_SIZE,
             icon: crate::HeaderSize::Medium.icon() as f32,
             capy_icon: Self::TILE_SIZE * 440. / 512.,

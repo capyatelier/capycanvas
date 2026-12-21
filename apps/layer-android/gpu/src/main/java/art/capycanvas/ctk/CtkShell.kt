@@ -9,6 +9,7 @@ import android.content.ComponentCallbacks2
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
@@ -68,6 +69,8 @@ object CtkShell {
     private var backCallback: Any? = null
     private var backRegistered = false
     @Volatile private var backEnabled = true
+    @Volatile private var statusBarVisible = false
+    @Volatile private var statusBarLightIcons = false
     @Volatile private var textInput = TextInput(false, 0, 0, "", 0, 0, -1, -1)
 
     private class TextInput(
@@ -129,13 +132,13 @@ object CtkShell {
             addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             setOnApplyWindowInsetsListener { _, insets ->
                 val systemBars = insets.getInsets(WindowInsets.Type.systemBars())
+                val statusBarTop = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
                 val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
                 val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 val keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom.coerceAtLeast(0)
                 val corners = roundedCorners(activity, insets)
                 val gestures = insets.getInsets(WindowInsets.Type.systemGestures())
-                val barsVisible = insets.isVisible(WindowInsets.Type.statusBars()) ||
-                    insets.isVisible(WindowInsets.Type.navigationBars()) ||
+                val barsVisible = insets.isVisible(WindowInsets.Type.navigationBars()) ||
                     insets.isVisible(WindowInsets.Type.ime())
                 nativeInsets(
                     presence,
@@ -146,6 +149,7 @@ object CtkShell {
                     corners[0], corners[1], corners[2], corners[3],
                     gestures.top.toFloat(), gestures.right.toFloat(), gestures.bottom.toFloat(), gestures.left.toFloat(),
                     barsVisible,
+                    statusBarTop.toFloat(),
                 )
                 WindowInsets.CONSUMED
             }
@@ -155,12 +159,24 @@ object CtkShell {
         view.requestFocus()
         activity.window.apply {
             setDecorFitsSystemWindows(false)
+            @Suppress("DEPRECATION")
+            isStatusBarContrastEnforced = false
+            isNavigationBarContrastEnforced = false
+            if (Build.VERSION.SDK_INT < 35) {
+                @Suppress("DEPRECATION")
+                clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+                addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+                @Suppress("DEPRECATION")
+                statusBarColor = Color.TRANSPARENT
+                @Suppress("DEPRECATION")
+                navigationBarColor = Color.TRANSPARENT
+            }
             attributes = attributes.apply {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_SEAMLESS
             }
         }
-        hideSystemBars(activity)
+        applySystemBars(activity)
         activity.registerComponentCallbacks(object : ComponentCallbacks2 {
             override fun onTrimMemory(level: Int) = nativeTrimMemory(level)
             override fun onConfigurationChanged(configuration: android.content.res.Configuration) = Unit
@@ -253,10 +269,28 @@ object CtkShell {
         activity.runOnUiThread { activity.splashScreen.setSplashScreenTheme(theme) }
     }
 
-    private fun hideSystemBars(activity: Activity) {
+    @JvmStatic
+    fun setSystemBars(statusVisible: Boolean, lightIcons: Boolean) {
+        statusBarVisible = statusVisible
+        statusBarLightIcons = lightIcons
+        val activity = activity ?: return
+        activity.runOnUiThread { applySystemBars(activity) }
+    }
+
+    private fun applySystemBars(activity: Activity) {
+        @Suppress("DEPRECATION")
+        activity.window.isStatusBarContrastEnforced = false
+        activity.window.isNavigationBarContrastEnforced = false
         activity.window.insetsController?.apply {
-            hide(WindowInsets.Type.systemBars())
             systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            val appearance = if (statusBarLightIcons) 0 else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+            setSystemBarsAppearance(appearance, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS)
+            if (statusBarVisible) {
+                show(WindowInsets.Type.statusBars())
+            } else {
+                hide(WindowInsets.Type.statusBars())
+            }
+            hide(WindowInsets.Type.navigationBars())
         }
     }
 
@@ -279,7 +313,7 @@ object CtkShell {
     }
 
     fun focusChanged(activity: Activity, presence: Int, focused: Boolean) {
-        if (focused) hideSystemBars(activity)
+        if (focused) applySystemBars(activity)
         nativeFocusChanged(presence, focused)
     }
 
@@ -850,7 +884,7 @@ object CtkShell {
     @JvmStatic private external fun nativeLocalesChanged()
     @JvmStatic private external fun nativeLifecycle(presence: Int, callback: Int)
     @JvmStatic private external fun nativeTrimMemory(level: Int)
-    @JvmStatic private external fun nativeInsets(presence: Int, safeTop: Float, safeRight: Float, safeBottom: Float, safeLeft: Float, cutoutTop: Float, cutoutRight: Float, cutoutBottom: Float, cutoutLeft: Float, barsTop: Float, barsRight: Float, barsBottom: Float, barsLeft: Float, keyboard: Float, topLeft: Float, topRight: Float, bottomRight: Float, bottomLeft: Float, gestureTop: Float, gestureRight: Float, gestureBottom: Float, gestureLeft: Float, barsVisible: Boolean)
+    @JvmStatic private external fun nativeInsets(presence: Int, safeTop: Float, safeRight: Float, safeBottom: Float, safeLeft: Float, cutoutTop: Float, cutoutRight: Float, cutoutBottom: Float, cutoutLeft: Float, barsTop: Float, barsRight: Float, barsBottom: Float, barsLeft: Float, keyboard: Float, topLeft: Float, topRight: Float, bottomRight: Float, bottomLeft: Float, gestureTop: Float, gestureRight: Float, gestureBottom: Float, gestureLeft: Float, barsVisible: Boolean, statusBarTop: Float)
     @JvmStatic private external fun nativeBack()
     @JvmStatic private external fun nativeFocusChanged(presence: Int, focused: Boolean)
     @JvmStatic private external fun nativeBackGesture(phase: Int, progress: Float)

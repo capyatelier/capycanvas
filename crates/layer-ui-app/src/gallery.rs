@@ -482,6 +482,26 @@ fn aspect_of([width, height]: [u32; 2]) -> Option<f32> {
     (width > 0 && height > 0).then(|| width as f32 / height as f32)
 }
 
+pub(crate) fn gallery_safe_area(
+    viewport: [f32; 2],
+    chrome: ctk::WindowChromeState,
+    resolved: Option<&layer_ui::ResolvedLayout>,
+    snap: &layer_ui::UiSnapshot,
+) -> ctk::EdgeInsets {
+    let mut safe_area = chrome.insets.header_clearance();
+    if resolved.is_some_and(|r| r.phone.is_some())
+        && snap.layout.phone.native_phone_bars()
+    {
+        let landscape = viewport[0] > viewport[1];
+        let mut live_phone = snap.layout.phone.clone();
+        live_phone.apply_window_insets(crate::phone::window_insets_from(chrome), viewport);
+        safe_area.top = live_phone
+            .top_safe_inset(landscape)
+            .max(chrome.insets.titlebar_controls.top);
+    }
+    safe_area
+}
+
 fn desktop_gallery(platform: Platform, phone: bool) -> bool {
     !platform.touch_primary() && !phone
 }
@@ -713,7 +733,7 @@ impl GalleryScreenComponent {
         });
         let content = GalleryScreenContent {
             viewport: f.viewport,
-            safe_area: f.chrome.insets.header_clearance(),
+            safe_area: gallery_safe_area(f.viewport, f.chrome, f.resolved, snap),
             keyboard_height: f.chrome.insets.keyboard.bottom,
             phone,
             rtl,

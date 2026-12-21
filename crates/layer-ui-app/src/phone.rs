@@ -949,22 +949,47 @@ fn slider_value(snap: &UiSnapshot, bind: ToolbarNumericBinding) -> f32 {
 }
 fn slider_id(index: usize) -> SliderId { if index == 0 { SliderId::ToolbarSize(u32::MAX) } else { SliderId::ToolbarStrength(u32::MAX) } }
 
+pub(crate) fn window_insets_from(chrome: ctk::WindowChromeState) -> layer_ui::PhoneWindowInsets {
+    let edges = |e: ctk::EdgeInsets| [e.left, e.top, e.right, e.bottom];
+    let insets = chrome.insets;
+    let [safe, bars] = [insets.safe_area, insets.system_bars].map(edges);
+    layer_ui::PhoneWindowInsets {
+        insets: edges(insets.cutout),
+        corners: insets.corners.to_array(),
+        safe_area: std::array::from_fn(|s| safe[s].max(bars[s])),
+        gesture_insets: edges(insets.system_gestures),
+        bars_visible: insets.system_bars_visible,
+        status_bar_top: insets.status_bar_top.max(insets.system_bars.top),
+        keyboard: insets.keyboard.bottom,
+    }
+}
+
+pub(crate) fn window_insets(state: &HostState) -> layer_ui::PhoneWindowInsets {
+    window_insets_from(state.window_chrome.chrome())
+}
+
 pub(crate) fn metrics(state: &HostState, snap: &UiSnapshot) -> Option<UiAction> {
     let chrome = state.window_chrome.chrome();
-    let counts = state.window_control_order.side_counts(chrome).map(|c| c as u32);
+    let native_counts = state.window_control_order.side_counts(chrome).map(|c| c as u32);
     let native = phone_window_control_metrics().side_widths(chrome, state.window_control_order);
-    let edges = |e: ctk::EdgeInsets| [e.left, e.top, e.right, e.bottom];
-    let (insets, phone) = (chrome.insets, &snap.layout.phone);
-    let [safe, bars] = [insets.safe_area, insets.system_bars].map(edges);
-    let safe_area = std::array::from_fn(|s| safe[s].max(bars[s]));
-    let (gesture_insets, bars_visible, cutout, corners, movable, keyboard) = (
-        edges(insets.system_gestures), insets.system_bars_visible, edges(insets.cutout),
-        insets.corners.to_array(), !chrome.fullscreen, insets.keyboard.bottom,
-    );
-    let next = (native, counts, cutout, safe_area, gesture_insets, bars_visible, movable, keyboard, corners);
-    let cur = (phone.native, phone.native_counts, phone.insets, phone.safe_area, phone.gesture_insets, phone.bars_visible, phone.movable, phone.keyboard, phone.corners);
+    let movable = !chrome.fullscreen;
+    let m = window_insets(state);
+    let phone = &snap.layout.phone;
+    let next = (native, native_counts, m.insets, m.safe_area, m.gesture_insets, m.bars_visible, m.status_bar_top, movable, m.keyboard, m.corners);
+    let cur = (phone.native, phone.native_counts, phone.insets, phone.safe_area, phone.gesture_insets, phone.bars_visible, phone.status_bar_top, phone.movable, phone.keyboard, phone.corners);
     (next != cur).then_some(UiAction::Phone {
-        action: PhoneAction::Metrics { native, native_counts: counts, insets: cutout, corners, safe_area, gesture_insets, bars_visible, movable, keyboard },
+        action: PhoneAction::Metrics {
+            native,
+            native_counts,
+            insets: m.insets,
+            corners: m.corners,
+            safe_area: m.safe_area,
+            gesture_insets: m.gesture_insets,
+            bars_visible: m.bars_visible,
+            status_bar_top: m.status_bar_top,
+            movable,
+            keyboard: m.keyboard,
+        },
     })
 }
 

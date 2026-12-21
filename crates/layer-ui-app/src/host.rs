@@ -1284,7 +1284,8 @@ impl WorkspaceHost {
         }
         let phone = self.phone_layout()?;
         let insets = [phone.insets[0].max(phone.safe_area[0]), phone.insets[2].max(phone.safe_area[2])];
-        let blocked = snap.phone_edge_mask
+        let blocked = phone
+            .edge_mask_for_fills(snap.phone_sliders_visible(phone), snap.phone_slider_fills())
             .blocked_rects()
             .into_iter()
             .map(layer_ui_kit::bounds_to_rect)
@@ -1302,11 +1303,47 @@ impl WorkspaceHost {
         {
             return Vec::new();
         }
-        snap.phone_android_exclusions
-            .iter()
-            .copied()
+        let Some(resolved) = self.state.layout.resolved.as_deref() else {
+            return snap
+                .phone_android_exclusions
+                .iter()
+                .copied()
+                .map(layer_ui_kit::bounds_to_rect)
+                .collect();
+        };
+        let Some(phone) = resolved.phone.as_ref() else {
+            return Vec::new();
+        };
+        phone
+            .android_exclusion_rects_for_fills(
+                snap.phone_exclusions_blocked(),
+                snap.phone_sliders_visible(phone),
+                snap.phone_slider_fills(),
+                self.state.last_scale.max(0.5),
+            )
+            .into_iter()
             .map(layer_ui_kit::bounds_to_rect)
             .collect()
+    }
+
+    pub fn system_bars(&self, dark_override: Option<bool>) -> Option<layer_ui::SystemBars> {
+        let snap = self.state.snapshot.as_deref()?;
+        let dark = dark_override.unwrap_or(snap.settings.theme == Theme::Dark);
+        let theme = if dark { Theme::Dark } else { Theme::Light };
+        let phone = self.phone_layout();
+        if phone.is_none() && self.state.layout.resolved.is_none() {
+            return Some(layer_ui::SystemBars {
+                status_visible: snap.system_bars.status_visible,
+                light_icons: matches!(theme, Theme::Dark),
+            });
+        }
+        Some(layer_ui::SystemBars::for_phone(
+            snap.settings.platform,
+            snap.layout.phone.device_class,
+            phone,
+            snap.gallery.screen == layer_ui::gallery::ScreenMode::Gallery,
+            theme,
+        ))
     }
 
     fn phone_gallery_sidebar_open(&self) -> bool {

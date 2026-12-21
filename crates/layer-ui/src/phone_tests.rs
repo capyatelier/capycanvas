@@ -7,6 +7,9 @@ fn phone_session(viewport: [u32; 2]) -> UiSession<Recorder> {
 
 fn phone_session_for(platform: Platform, preset: WorkspacePreset, viewport: [u32; 2]) -> UiSession<Recorder> {
     let mut s = session(platform);
+    if crate::phone_window(viewport.map(|v| v as f32)) && platform.native_phone_system_bars() {
+        s.set_device_class(DeviceClass::Phone);
+    }
     s.mutate_session(|m| m.workspace.layout = preset.layout(platform)).unwrap();
     s.state.phone.preset = preset;
     s.set_viewport(viewport.map(|v| v as f32), viewport).unwrap();
@@ -31,6 +34,7 @@ fn phone_metrics(
             safe_area,
             gesture_insets,
             bars_visible,
+            status_bar_top: 0.,
             movable: false,
             keyboard,
         },
@@ -133,6 +137,7 @@ fn phone_grid_geometry_handles_portrait_landscape_swap_and_desktop_window_pill()
             safe_area: [0.; 4],
             gesture_insets: [0.; 4],
             bars_visible: false,
+            status_bar_top: 0.,
             movable: true,
             keyboard: 0.,
         },
@@ -1171,6 +1176,7 @@ fn phone_desktop_window_pill_clears_grid_and_zen_in_all_orders_and_orientations(
                 safe_area: [0.; 4],
                 gesture_insets: [0.; 4],
                 bars_visible: false,
+                status_bar_top: 0.,
                 movable: true,
                 keyboard: 0.,
             },
@@ -1621,6 +1627,353 @@ fn web_phone_menu_footer_includes_fullscreen_with_view_menu_parity_and_native_ho
     for platform in [Platform::Mac, Platform::Windows] {
         assert!(!crate::phone::phone_menu_footer_commands(platform).contains(&CommandId::Fullscreen));
     }
+}
+
+#[test]
+fn system_bars_policy_covers_phone_orientations_zen_gallery_themes_and_non_phone_hosts() {
+    use crate::SystemBars;
+
+    let snap_bars = |s: &mut UiSession<Recorder>| {
+        let base = crate::UiSnapshot::from_state(&s.state, UiChange::default(), 0);
+        base.publish_session(s, UiChange { regions: regions::ALL, ..Default::default() }, 1).system_bars
+    };
+
+    for platform in [Platform::Android, Platform::Ios] {
+        for vp in [[390, 844], [412, 891], [360, 800]] {
+            let mut s = phone_session_for(platform, WorkspacePreset::Painter, vp);
+            s.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: true, light_icons: true }, "{platform:?} {vp:?} dark portrait");
+
+            s.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: true, light_icons: false }, "{platform:?} {vp:?} light portrait");
+
+            s.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+            assert!(s.state.phone.hidden);
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: false, light_icons: false }, "{platform:?} {vp:?} zen light portrait");
+
+            s.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: false, light_icons: true }, "{platform:?} {vp:?} zen dark portrait");
+
+            s.set_gallery_shown(true);
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: true, light_icons: true }, "{platform:?} {vp:?} gallery dark portrait");
+
+            s.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: true, light_icons: false }, "{platform:?} {vp:?} gallery light portrait");
+
+            let land = [vp[1], vp[0]];
+            s.set_viewport(land.map(|v| v as f32), land).unwrap();
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: false, light_icons: false }, "{platform:?} {land:?} gallery landscape");
+
+            s.set_gallery_shown(false);
+            s.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+            assert!(!s.state.phone.hidden);
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: false, light_icons: false }, "{platform:?} {land:?} editor landscape");
+        }
+
+        for tablet_vp in [[1024, 768], [768, 1024], [375, 1024], [768, 1024]] {
+            let mut s = session(platform);
+            s.set_device_class(DeviceClass::Tablet);
+            s.set_viewport(tablet_vp.map(|v| v as f32), tablet_vp).unwrap();
+            s.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: false, light_icons: true }, "{platform:?} tablet {tablet_vp:?}");
+            s.set_gallery_shown(true);
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: false, light_icons: true }, "{platform:?} tablet gallery {tablet_vp:?}");
+        }
+    }
+
+    for platform in [Platform::Web, Platform::WebApple, Platform::Gtk, Platform::Mac, Platform::Windows] {
+        for vp in [[390, 844], [1280, 800]] {
+            let mut s = phone_session_for(platform, WorkspacePreset::Painter, vp);
+            s.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: false, light_icons: true }, "{platform:?} {vp:?} dark");
+            s.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: false, light_icons: false }, "{platform:?} {vp:?} light");
+            s.set_gallery_shown(true);
+            assert_eq!(snap_bars(&mut s), SystemBars { status_visible: false, light_icons: false }, "{platform:?} {vp:?} gallery");
+        }
+    }
+}
+
+#[test]
+fn portrait_status_bar_clears_all_phone_chrome_and_stays_stable_across_zen_and_rotation() {
+    let overlaps = |a: Bounds, b: Bounds| -> bool {
+        a.width > 0.0
+            && a.height > 0.0
+            && b.width > 0.0
+            && b.height > 0.0
+            && a.x < b.x + b.width - 0.01
+            && b.x < a.x + a.width - 0.01
+            && a.y < b.y + b.height - 0.01
+            && b.y < a.y + a.height - 0.01
+    };
+    let send_metrics = |s: &mut UiSession<Recorder>,
+                        vp: [u32; 2],
+                        insets: [f32; 4],
+                        safe_area: [f32; 4],
+                        corners: [f32; 4],
+                        gesture_insets: [f32; 4],
+                        bars_visible: bool,
+                        status_bar_top: f32| {
+        s.dispatch(UiAction::Phone {
+            action: PhoneAction::Metrics {
+                native: [0., 0.],
+                native_counts: [0, 0],
+                insets,
+                corners,
+                safe_area,
+                gesture_insets,
+                bars_visible,
+                status_bar_top,
+                movable: false,
+                keyboard: 0.,
+            },
+        })
+        .unwrap();
+        let _ = vp;
+    };
+
+    let cases = [
+        (Platform::Ios, [390u32, 844], [0., 54., 0., 0.], [0., 54., 0., 34.], [47.; 4], [0.; 4], 54.0_f32),
+        (Platform::Android, [412, 891], [0., 32., 0., 0.], [0., 36., 0., 24.], [38.; 4], [24., 0., 24., 0.], 36.0),
+        (Platform::Android, [360, 800], [0., 0., 0., 0.], [0., 28., 0., 16.], [24.; 4], [24., 0., 24., 0.], 28.0),
+    ];
+
+    for (platform, vp, cutout, safe, corners, gestures, bar_h) in cases {
+        let mut s = phone_session_for(platform, WorkspacePreset::Illustrator, vp);
+        send_metrics(&mut s, vp, cutout, safe, corners, gestures, true, bar_h);
+        let p = s.phone_layout().unwrap();
+        let status_band = Bounds { x: 0.0, y: 0.0, width: vp[0] as f32, height: bar_h };
+        assert_eq!(p.status_bar_top, bar_h);
+        assert!(p.grid.y >= bar_h + PhoneLayout::CAMERA_MARGIN - 0.01, "{platform:?} {vp:?}: grid overlaps status bar");
+        assert!(!overlaps(status_band, p.grid));
+        assert!(!overlaps(status_band, p.zen_corner));
+        assert!(!overlaps(status_band, p.size));
+        assert!(!overlaps(status_band, p.strength));
+        assert!(!overlaps(status_band, p.size_active));
+        assert!(!overlaps(status_band, p.strength_active));
+        assert!(!overlaps(status_band, p.bar_area()));
+        for (i, &tile) in p.tiles.iter().enumerate() {
+            assert!(!overlaps(status_band, tile), "{platform:?} {vp:?}: tile {i} overlaps status bar");
+        }
+        for tall in [false, true] {
+            let sheet = p.sheet_layout(tall);
+            assert!(!overlaps(status_band, sheet.open));
+            assert!(!overlaps(status_band, sheet.expanded));
+            assert!(!overlaps(status_band, sheet.full_bounds));
+        }
+        let fills = s.state.phone_slider_fills();
+        for rect in p.android_exclusion_rects_for_fills(false, true, fills, 2.0) {
+            assert!(rect.y >= bar_h - 0.01, "{platform:?} {vp:?}: exclusion rect {rect:?} intrudes into status bar {bar_h}");
+        }
+
+        let zen_before = p.zen_corner;
+        let grid_before = p.grid;
+        let safe_before = p.safe_content_rect;
+
+        s.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+        let hidden_safe = [safe[0], cutout[1], safe[2], safe[3]];
+        let hidden_bar_report = if platform == Platform::Android { bar_h } else { 0.0 };
+        send_metrics(&mut s, vp, cutout, hidden_safe, corners, gestures, false, hidden_bar_report);
+        let p_zen = s.phone_layout().unwrap();
+        assert_eq!(p_zen.status_bar_top, bar_h, "{platform:?} {vp:?}: portrait Zen keeps status bar reservation");
+        assert_eq!(p_zen.zen_corner, zen_before, "{platform:?} {vp:?}: Zen corner must not jolt when status bar hides");
+        assert_eq!((p_zen.grid.x, p_zen.grid.y), (grid_before.x, grid_before.y));
+        assert_eq!(p_zen.safe_content_rect, safe_before, "{platform:?} {vp:?}: safe rect must not jolt when status bar hides");
+        assert!(!overlaps(status_band, p_zen.zen_corner));
+
+        s.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+        send_metrics(&mut s, vp, cutout, safe, corners, gestures, true, bar_h);
+        assert_eq!(s.phone_layout().unwrap().grid, grid_before);
+        assert_eq!(s.phone_layout().unwrap().status_bar_top, bar_h);
+
+        let land_vp = [vp[1], vp[0]];
+        s.set_viewport(land_vp.map(|v| v as f32), land_vp).unwrap();
+        send_metrics(&mut s, land_vp, [cutout[1], 0., 0., 0.], [cutout[1], 0., 0., 0.], corners, gestures, false, 24.0);
+        let land = s.phone_layout().unwrap();
+        assert!(land.landscape);
+        assert_eq!(land.status_bar_top, 0.0);
+        assert_eq!(land.grid.y, PhoneLayout::SIDE_MARGIN);
+
+        s.set_viewport(vp.map(|v| v as f32), vp).unwrap();
+        let back_before_metrics = s.phone_layout().unwrap();
+        assert_eq!(back_before_metrics.status_bar_top, bar_h);
+        assert_eq!(back_before_metrics.grid.y, grid_before.y);
+    }
+
+    for (platform, vp) in [
+        (Platform::Gtk, [1400u32, 900]),
+        (Platform::Gtk, [390, 844]),
+        (Platform::Android, [1024, 768]),
+        (Platform::Android, [768, 1024]),
+        (Platform::Web, [390, 844]),
+        (Platform::WebApple, [390, 844]),
+    ] {
+        let mut a = phone_session_for(platform, WorkspacePreset::Painter, vp);
+        let mut b = phone_session_for(platform, WorkspacePreset::Painter, vp);
+        send_metrics(&mut a, vp, [0.; 4], [0.; 4], [0.; 4], [0.; 4], false, 0.0);
+        send_metrics(&mut b, vp, [0.; 4], [0.; 4], [0.; 4], [0.; 4], false, 48.0);
+        let la = a.layout(vp.map(|v| v as f32));
+        let lb = b.layout(vp.map(|v| v as f32));
+        assert_eq!(la.work_area, lb.work_area, "{platform:?} {vp:?} work_area must be unaffected by status_bar_top");
+        assert_eq!(la.groups, lb.groups, "{platform:?} {vp:?} groups must be unaffected by status_bar_top");
+        assert_eq!(la.phone, lb.phone, "{platform:?} {vp:?} phone must be unaffected by status_bar_top");
+        assert_eq!(a.phone_layout(), b.phone_layout(), "{platform:?} {vp:?} phone_layout must be unaffected by status_bar_top");
+    }
+}
+
+#[test]
+fn portrait_status_bar_shown_keeps_full_rail_back_swipe_exclusions() {
+    let mut s = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 844]);
+    s.set_device_class(DeviceClass::Phone);
+    s.set_viewport([390., 844.], [780, 1688]).unwrap();
+    let send = |s: &mut UiSession<Recorder>, safe_top: f32| {
+        s.dispatch(UiAction::Phone {
+            action: PhoneAction::Metrics {
+                native: [0., 0.],
+                native_counts: [0, 0],
+                insets: [0., 32., 0., 0.],
+                corners: [44.; 4],
+                safe_area: [0., safe_top, 0., 24.],
+                gesture_insets: [24., 0., 24., 0.],
+                bars_visible: false,
+                status_bar_top: 36.0,
+                movable: false,
+                keyboard: 0.,
+            },
+        })
+        .unwrap();
+    };
+    let fills = s.state.phone_slider_fills();
+    send(&mut s, 36.0);
+    let shown = s.phone_layout().unwrap();
+    let shown_rects = shown.android_exclusion_rects_for_fills(false, true, fills, 2.0);
+    send(&mut s, 32.0);
+    let hidden = s.phone_layout().unwrap();
+    let hidden_rects = hidden.android_exclusion_rects_for_fills(false, true, fills, 2.0);
+    assert_eq!(shown_rects, hidden_rects);
+    let right_span: f32 = shown_rects
+        .iter()
+        .filter(|r| r.x + r.width >= 389.0)
+        .map(|r| r.height)
+        .sum();
+    assert!(right_span >= 380.0, "right rail exclusion must stay uncapped (~384 dp), got {right_span}");
+    assert!(
+        shown_rects.iter().any(|r| r.contains(384.0, 250.0)),
+        "(384, 250) on Size rail must be excluded: {shown_rects:?}"
+    );
+    for rect in &shown_rects {
+        assert!(rect.y >= 36.0 - 0.01, "exclusion {rect:?} must stay below 36 dp status band");
+    }
+}
+
+#[test]
+fn landscape_and_zen_ignore_lingering_status_bar_inset_while_keeping_cutout_and_portrait_stability() {
+    let send_metrics = |s: &mut UiSession<Recorder>,
+                        insets: [f32; 4],
+                        safe_area: [f32; 4],
+                        gesture_insets: [f32; 4],
+                        bars_visible: bool,
+                        status_bar_top: f32| {
+        s.dispatch(UiAction::Phone {
+            action: PhoneAction::Metrics {
+                native: [0., 0.],
+                native_counts: [0, 0],
+                insets,
+                corners: [32.; 4],
+                safe_area,
+                gesture_insets,
+                bars_visible,
+                status_bar_top,
+                movable: false,
+                keyboard: 0.,
+            },
+        })
+        .unwrap();
+    };
+
+    for (platform, portrait, cutout_top, bar_h) in [
+        (Platform::Android, [412u32, 869], 32.0_f32, 36.0_f32),
+        (Platform::Ios, [390u32, 844], 54.0_f32, 54.0_f32),
+    ] {
+        let mut s = phone_session_for(platform, WorkspacePreset::Illustrator, portrait);
+        send_metrics(&mut s, [0., cutout_top, 0., 0.], [0., bar_h, 0., 24.], [24., bar_h, 24., 24.], false, bar_h);
+        let portrait_before = s.phone_layout().unwrap();
+        assert_eq!(portrait_before.status_bar_top, bar_h);
+
+        let landscape = [portrait[1], portrait[0]];
+        s.set_viewport(landscape.map(|v| v as f32), landscape).unwrap();
+        send_metrics(&mut s, [cutout_top, 0., 0., 0.], [cutout_top, 24., 0., 0.], [24., 24., 24., 0.], false, 24.0);
+        let land_lingering = s.phone_layout().unwrap();
+
+        let settled_bar = if platform == Platform::Android { 24.0 } else { 0.0 };
+        send_metrics(&mut s, [cutout_top, 0., 0., 0.], [cutout_top, 0., 0., 0.], [24., 24., 24., 0.], false, settled_bar);
+        let land_clean = s.phone_layout().unwrap();
+
+        assert_eq!(land_lingering, land_clean, "{platform:?}: lingering status inset in landscape must match clean landscape");
+        assert_eq!(land_lingering.status_bar_top, 0.0);
+        assert_eq!(land_lingering.safe_area[1], 0.0);
+        assert_eq!(land_lingering.grid.y, 24.0);
+
+        send_metrics(&mut s, [0., 28., 0., 0.], [0., 36., 0., 0.], [24., 24., 24., 0.], false, 36.0);
+        let land_cutout_lingering = s.phone_layout().unwrap();
+        send_metrics(&mut s, [0., 28., 0., 0.], [0., 28., 0., 0.], [24., 24., 24., 0.], false, settled_bar);
+        let land_cutout_clean = s.phone_layout().unwrap();
+        assert_eq!(land_cutout_lingering, land_cutout_clean, "{platform:?}: landscape top cutout stays while lingering bar is stripped");
+        assert_eq!(land_cutout_lingering.safe_area[1], 28.0);
+
+        s.set_viewport(portrait.map(|v| v as f32), portrait).unwrap();
+        send_metrics(&mut s, [0., cutout_top, 0., 0.], [0., bar_h, 0., 24.], [24., bar_h, 24., 24.], false, bar_h);
+        assert_eq!(s.phone_layout().unwrap(), portrait_before, "{platform:?}: landscape to portrait stays identical");
+
+        s.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+        let zen_lingering = s.phone_layout().unwrap();
+        let hidden_portrait_bar = if platform == Platform::Android { bar_h } else { 0.0 };
+        send_metrics(&mut s, [0., cutout_top, 0., 0.], [0., cutout_top, 0., 24.], [24., 0., 24., 24.], false, hidden_portrait_bar);
+        let zen_clean = s.phone_layout().unwrap();
+        assert_eq!(zen_lingering.zen_corner, portrait_before.zen_corner, "{platform:?}: Zen corner keeps portrait band");
+        assert_eq!(zen_clean.zen_corner, portrait_before.zen_corner, "{platform:?}: cleared Zen corner stays fixed");
+    }
+
+    let mut web = phone_session_for(Platform::Web, WorkspacePreset::Painter, [844, 390]);
+    send_metrics(&mut web, [0.; 4], [0., 24., 0., 0.], [0.; 4], false, 0.0);
+    assert_eq!(web.phone_layout().unwrap().safe_area[1], 24.0);
+}
+
+#[test]
+fn note10_landscape_matches_control_and_ignores_lingering_status_bar_inset() {
+    let cutout_side = 90.0_f32 / 2.625;
+    let send_metrics = |s: &mut UiSession<Recorder>, safe_top: f32, status_bar_top: f32| {
+        s.dispatch(UiAction::Phone {
+            action: PhoneAction::Metrics {
+                native: [0., 0.],
+                native_counts: [0, 0],
+                insets: [cutout_side, 0., 0., 0.],
+                corners: [32.; 4],
+                safe_area: [cutout_side, safe_top, 0., 0.],
+                gesture_insets: [24., 24., 24., 0.],
+                bars_visible: false,
+                status_bar_top,
+                movable: false,
+                keyboard: 0.,
+            },
+        })
+        .unwrap();
+    };
+
+    let mut s = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [869, 412]);
+    send_metrics(&mut s, 24.0, 24.0);
+    let lingering = s.phone_layout().unwrap();
+    send_metrics(&mut s, 0.0, 24.0);
+    let clean = s.phone_layout().unwrap();
+
+    let mut control = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [869, 412]);
+    control.set_device_class(DeviceClass::Tablet);
+    send_metrics(&mut control, 0.0, 0.0);
+    let expected = control.phone_layout().unwrap();
+
+    assert_eq!(lingering, expected, "Note 10 landscape with lingering status bar must match 4b70cc4a67 control");
+    assert_eq!(clean, expected, "Note 10 clean landscape must match 4b70cc4a67 control");
+    assert_eq!(lingering.grid.y, 24.0, "Note 10 landscape grid must preserve 24 dp top gesture margin (not 12 or 36)");
 }
 
 include!("phone_restore_tests.rs");

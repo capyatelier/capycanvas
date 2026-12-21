@@ -1676,6 +1676,13 @@ impl OwnerRuntime {
         if *snap.gallery != gallery {
             snap.gallery = Arc::new(gallery);
         }
+        snap.system_bars = layer_ui::SystemBars::for_phone(
+            snap.settings.platform,
+            self.session.device_class(),
+            self.session.phone_layout().as_ref(),
+            gallery_shown,
+            snap.settings.theme,
+        );
     }
 
     pub(super) fn publish_gallery_transition_now(&mut self) {

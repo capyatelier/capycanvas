@@ -1667,6 +1667,13 @@ impl CtkApp for CapyCtkApp {
     fn editor_edge_back(&self) -> Option<ctk_runtime::EditorEdgeBack> {
         self.host.editor_edge_back().map(|(insets, blocked)| ctk_runtime::EditorEdgeBack { insets, blocked })
     }
+
+    fn system_bars(&self) -> Option<ctk_runtime::SystemBars> {
+        self.host.system_bars(self.env_dark_override).map(|bars| ctk_runtime::SystemBars {
+            status_visible: bars.status_visible,
+            light_icons: bars.light_icons,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -5715,5 +5722,213 @@ mod tests {
         assert_eq!(region.shape, [BackdropRegion::RAIL_KIND, 0.75, sc, 2.0]);
         assert_eq!(region.contrast, [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(region.clip_rect, [0.0, 100.0, 780.0, 1400.0]);
+    }
+
+    #[test]
+    fn native_phone_system_bars_forward_through_ui_loop_and_gallery_clears_status_bar() {
+        use ctk::{EdgeInsets, WindowInsets};
+        use ctk_runtime::platform::ShellHandle;
+        use ctk_runtime::state::{CompSender, Delivery, SharedState, ShellCmd, ShellLayout, SystemBars, UiMsg};
+        use ctk_runtime::ui::start_ui_loop;
+        use layer_ui::gallery::ScreenMode;
+        use layer_ui::{DeviceClass, PhoneAction, Platform, Theme, UiAction, UiSnapshot, WorkspacePreset};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct BarsShell {
+            commands: Mutex<Vec<SystemBars>>,
+        }
+        impl BarsShell {
+            fn take(&self) -> Vec<SystemBars> {
+                std::mem::take(&mut *self.commands.lock().unwrap())
+            }
+        }
+        impl ShellHandle for BarsShell {
+            fn send(&self, cmd: ShellCmd) {
+                if let ShellCmd::SetSystemBars(bars) = cmd {
+                    self.commands.lock().unwrap().push(bars);
+                }
+            }
+            fn stop(&self) {}
+        }
+
+        let run_host = |platform: Platform, device: DeviceClass, initial_vp: [f32; 2], status_bar_top: f32| {
+            let (mut session, mut snap, mut seq) =
+                measured_preset(initial_vp, platform, WorkspacePreset::initial(platform, true), 1.0);
+            let ch_dev = session.set_device_class(device);
+            let ch = ch_dev.merged(session.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap());
+            seq += 1;
+            snap = snap.publish_session(&mut session, ch, seq);
+
+            let shared = Arc::new(SharedState::<UiSnapshot>::default());
+            let mut layout = ShellLayout {
+                geometry_epoch: 1,
+                size: SurfaceSize::Logical([initial_vp[0] as u32, initial_vp[1] as u32]),
+                configured: true,
+                insets: WindowInsets {
+                    safe_area: EdgeInsets { top: status_bar_top, bottom: 24.0, ..Default::default() },
+                    system_bars: EdgeInsets { top: status_bar_top, ..Default::default() },
+                    status_bar_top,
+                    system_bars_visible: status_bar_top > 0.0,
+                    ..Default::default()
+                },
+                ..ShellLayout::default()
+            };
+            shared.shell.layout.store(Arc::new(layout.clone()));
+            let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+            let (raw_comp_tx, _comp_rx) = mpsc::channel();
+            let (action_tx, _action_rx) = mpsc::channel();
+            let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+            let shell = Arc::new(BarsShell::default());
+            let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+            app.env_dark_override = None;
+            let handle = start_ui_loop(
+                ui_slot,
+                app,
+                Arc::clone(&shared),
+                ui_tx.clone(),
+                ui_rx,
+                CompSender::new(raw_comp_tx, Arc::new(TestNoopWaker)),
+                Box::new(|_, _, _| Box::new(TestNoopA11y)),
+                Arc::new(TestActionSink(action_tx)),
+                Arc::clone(&shell) as Arc<dyn ShellHandle>,
+                Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+            )
+            .unwrap();
+            let sync = || {
+                let (tx, rx) = mpsc::channel();
+                ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+                rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            };
+            ui_tx
+                .send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure::from_layout(&layout, 1, false, 0)))
+                .unwrap();
+            sync();
+            assert!(shell.take().is_empty(), "no SetSystemBars before snapshot");
+
+            ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+            sync();
+            let initial = shell.take();
+
+            let dispatch_and_sync = |session: &mut layer_ui::UiSession<TestDummyRenderer>,
+                                     snap: &mut UiSnapshot,
+                                     seq: &mut u64,
+                                     action: UiAction| {
+                let ch = session.dispatch(action).unwrap();
+                *seq += 1;
+                *snap = snap.clone().publish_session(session, ch, *seq);
+                ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+                sync();
+                shell.take()
+            };
+
+            let mut step_events = vec![initial];
+            if platform.native_phone_system_bars() && device == DeviceClass::Phone && initial_vp[0] < 480.0 {
+                step_events.push(dispatch_and_sync(&mut session, &mut snap, &mut seq, UiAction::SetTheme { theme: Some(Theme::Light) }));
+                step_events.push(dispatch_and_sync(&mut session, &mut snap, &mut seq, UiAction::Phone { action: PhoneAction::Capy }));
+
+                session.set_gallery_shown(true);
+                Arc::make_mut(&mut snap.gallery).screen = ScreenMode::Gallery;
+                seq += 1;
+                snap = snap.clone().publish_session(&mut session, layer_ui::UiChange { regions: layer_ui::regions::ALL, ..Default::default() }, seq);
+                ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+                sync();
+                step_events.push(shell.take());
+
+                layout.geometry_epoch += 1;
+                layout.size = SurfaceSize::Logical([initial_vp[1] as u32, initial_vp[0] as u32]);
+                shared.shell.layout.store(Arc::new(layout.clone()));
+                session.set_viewport([initial_vp[1], initial_vp[0]], [initial_vp[1] as u32, initial_vp[0] as u32]).unwrap();
+                seq += 1;
+                snap = snap.clone().publish_session(&mut session, layer_ui::UiChange { regions: layer_ui::regions::ALL, ..Default::default() }, seq);
+                ui_tx
+                    .send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure::from_layout(&layout, 2, false, 0)))
+                    .unwrap();
+                ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+                sync();
+                step_events.push(shell.take());
+
+                session.set_gallery_shown(false);
+                Arc::make_mut(&mut snap.gallery).screen = ScreenMode::Canvas;
+                seq += 1;
+                snap = snap.clone().publish_session(&mut session, layer_ui::UiChange { regions: layer_ui::regions::ALL, ..Default::default() }, seq);
+                ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+                sync();
+                step_events.push(shell.take());
+
+                step_events.push(dispatch_and_sync(&mut session, &mut snap, &mut seq, UiAction::Phone { action: PhoneAction::Capy }));
+
+                layout.geometry_epoch += 1;
+                layout.size = SurfaceSize::Logical([initial_vp[0] as u32, initial_vp[1] as u32]);
+                shared.shell.layout.store(Arc::new(layout.clone()));
+                session.set_viewport(initial_vp, [initial_vp[0] as u32, initial_vp[1] as u32]).unwrap();
+                seq += 1;
+                snap = snap.clone().publish_session(&mut session, layer_ui::UiChange { regions: layer_ui::regions::ALL, ..Default::default() }, seq);
+                ui_tx
+                    .send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure::from_layout(&layout, 3, false, 0)))
+                    .unwrap();
+                ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+                sync();
+                step_events.push(shell.take());
+            }
+
+            let _ = ui_tx.send(UiMsg::Shutdown);
+            handle.join();
+            step_events
+        };
+
+        for platform in [Platform::Android, Platform::Ios] {
+            let steps = run_host(platform, DeviceClass::Phone, [390.0, 844.0], 36.0);
+            assert_eq!(steps[0], vec![SystemBars { status_visible: true, light_icons: true }], "{platform:?} initial dark portrait");
+            assert_eq!(steps[1], vec![SystemBars { status_visible: true, light_icons: false }], "{platform:?} light portrait");
+            assert_eq!(steps[2], vec![SystemBars { status_visible: false, light_icons: false }], "{platform:?} zen portrait");
+            assert_eq!(steps[3], vec![SystemBars { status_visible: true, light_icons: false }], "{platform:?} gallery portrait");
+            assert_eq!(steps[4], vec![SystemBars { status_visible: false, light_icons: false }], "{platform:?} gallery landscape");
+            assert!(steps[5].is_empty(), "{platform:?} close gallery in landscape keeps hidden");
+            assert!(steps[6].is_empty(), "{platform:?} leave zen in landscape keeps hidden");
+            assert_eq!(steps[7], vec![SystemBars { status_visible: true, light_icons: false }], "{platform:?} rotate back to portrait");
+        }
+
+        for (platform, device, vp) in [
+            (Platform::Web, DeviceClass::Phone, [390.0, 844.0]),
+            (Platform::Android, DeviceClass::Tablet, [1024.0, 768.0]),
+            (Platform::Android, DeviceClass::Tablet, [375.0, 1024.0]),
+            (Platform::Ios, DeviceClass::Tablet, [768.0, 1024.0]),
+            (Platform::Ios, DeviceClass::Tablet, [375.0, 1024.0]),
+            (Platform::Gtk, DeviceClass::Desktop, [390.0, 844.0]),
+        ] {
+            let steps = run_host(platform, device, vp, 0.0);
+            assert_eq!(steps[0], vec![SystemBars { status_visible: false, light_icons: true }], "{platform:?} {device:?} {vp:?}");
+        }
+
+        let mut gallery_host = WorkspaceHost::with_platform(Platform::Android);
+        let (mut session, mut snap, mut seq) =
+            measured_preset([390.0, 844.0], Platform::Android, WorkspacePreset::Painter, 1.0);
+        let _ = session.set_device_class(DeviceClass::Phone);
+        session.set_gallery_shown(true);
+        Arc::make_mut(&mut snap.gallery).screen = ScreenMode::Gallery;
+        seq += 1;
+        snap = snap.publish_session(&mut session, layer_ui::UiChange { regions: layer_ui::regions::ALL, ..Default::default() }, seq);
+        let chrome = ctk::WindowChromeState {
+            insets: WindowInsets {
+                safe_area: EdgeInsets { top: 0.0, bottom: 24.0, ..Default::default() },
+                status_bar_top: 36.0,
+                system_bars_visible: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        gallery_host.set_window_chrome(chrome);
+        gallery_host.update_snapshot(Arc::new(snap), 1_000);
+        let built = gallery_host.build_scene([390.0, 844.0], 1.0, Some(true), 2_000);
+        let mut top_controls = 0usize;
+        for hit in built.scene.hit_regions.0.iter() {
+            if hit.rect.height > 0.0 && hit.rect.height <= 64.0 && hit.rect.y < 120.0 {
+                top_controls += 1;
+                assert!(hit.rect.y >= 36.0 - 0.01, "gallery top control {:?} overlaps 36px status bar", hit.rect);
+            }
+        }
+        assert!(top_controls >= 3, "expected gallery top bar controls below status bar, got {top_controls}");
     }
 }

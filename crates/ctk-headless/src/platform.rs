@@ -835,7 +835,10 @@ impl ShellBridge {
             ShellCmd::RequestClose => {
                 self.request_close();
             }
-            ShellCmd::BackUnhandled | ShellCmd::SetBackNavigable(_) | ShellCmd::SetSystemGestureExclusions(_) => {}
+            ShellCmd::BackUnhandled
+            | ShellCmd::SetBackNavigable(_)
+            | ShellCmd::SetSystemGestureExclusions(_)
+            | ShellCmd::SetSystemBars(_) => {}
             ShellCmd::CloseWindow => {
                 self.close_window();
             }

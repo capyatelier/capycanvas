@@ -115,7 +115,7 @@ impl Hash for CornerRadii {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WindowInsets {
     pub safe_area: EdgeInsets,
     pub titlebar_controls: EdgeInsets,
@@ -125,6 +125,21 @@ pub struct WindowInsets {
     pub system_gestures: EdgeInsets,
     pub corners: CornerRadii,
     pub system_bars_visible: bool,
+    pub status_bar_top: f32,
+}
+
+impl Hash for WindowInsets {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.safe_area.hash(state);
+        self.titlebar_controls.hash(state);
+        self.cutout.hash(state);
+        self.system_bars.hash(state);
+        self.keyboard.hash(state);
+        self.system_gestures.hash(state);
+        self.corners.hash(state);
+        self.system_bars_visible.hash(state);
+        self.status_bar_top.to_bits().hash(state);
+    }
 }
 
 impl WindowInsets {

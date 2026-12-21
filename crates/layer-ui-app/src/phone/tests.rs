@@ -4705,3 +4705,916 @@ fn phone_sliders_emit_glass_rails_with_parented_thumbs_and_respect_transparency_
         );
     }
 }
+
+#[test]
+fn steer13_first_scene_before_metrics_uses_live_geometry_for_ios_cold_start_and_android_rotation() {
+    use ctk::{EdgeInsets, WindowChromeState, WindowInsets};
+    use layer_ui::DeviceClass;
+    use layer_ui_kit::components::gallery::GalleryPart;
+
+    let first_tile_y = |h: &PhoneHarness| -> f32 {
+        h.host
+            .latest_layout()
+            .hits
+            .iter()
+            .filter_map(|(r, hit)| matches!(h.host.latest_layout().parts.phone(*hit), Some(PhonePart::Tile(_))).then_some(r.y))
+            .fold(f32::INFINITY, f32::min)
+    };
+    let gallery_top_y = |h: &PhoneHarness| -> f32 {
+        h.host
+            .latest_layout()
+            .hits
+            .iter()
+            .find_map(|(r, hit)| matches!(h.host.latest_layout().parts.gallery(*hit), Some(GalleryPart::NewDrawing)).then_some(r.y))
+            .expect("gallery NewDrawing hit rect")
+    };
+
+    for feed_visible_inset in [true, false] {
+        let mut ios = PhoneHarness::new(Platform::Ios, [667.0, 375.0], 1.0, WorkspacePreset::Painter);
+        ios.session.set_device_class(DeviceClass::Phone);
+        ios.publish();
+        ios.settle();
+        ios.apply([UiAction::Phone { action: PhoneAction::Capy }]);
+        assert!(ios.snap.layout.phone.hidden);
+
+        ios.viewport = [375.0, 667.0];
+        ios.session.set_viewport(ios.viewport, [375, 667]).unwrap();
+        ios.publish();
+        ios.settle();
+
+        ios.session.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+        ios.publish();
+        let mut chrome = WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+        if feed_visible_inset {
+            chrome.insets = WindowInsets {
+                safe_area: EdgeInsets { top: 20.0, ..Default::default() },
+                system_bars: EdgeInsets { top: 20.0, ..Default::default() },
+                status_bar_top: 20.0,
+                ..Default::default()
+            };
+        }
+        ios.host.set_window_chrome(chrome);
+        let first = ios.frame();
+        assert_eq!(first_tile_y(&ios), 28.0, "iOS cold start (feed_visible_inset={feed_visible_inset}) first canvas tile must clear 20pt bar before Metrics");
+        for action in first.actions {
+            ios.session.dispatch(action).unwrap();
+        }
+        ios.publish();
+        let _ = ios.frame();
+        assert_eq!(first_tile_y(&ios), 28.0, "iOS cold start (feed_visible_inset={feed_visible_inset}) canvas tile must not jump after Metrics");
+
+        let mut ios_gal = PhoneHarness::new(Platform::Ios, [667.0, 375.0], 1.0, WorkspacePreset::Painter);
+        ios_gal.session.set_device_class(DeviceClass::Phone);
+        ios_gal.publish();
+        ios_gal.settle();
+        ios_gal.apply([UiAction::Phone { action: PhoneAction::Capy }]);
+        ios_gal.viewport = [375.0, 667.0];
+        ios_gal.session.set_viewport(ios_gal.viewport, [375, 667]).unwrap();
+        ios_gal.publish();
+        ios_gal.settle();
+
+        ios_gal.session.set_gallery_shown(true);
+        ios_gal.publish();
+        Arc::make_mut(&mut Arc::make_mut(&mut ios_gal.snap).gallery).screen = ScreenMode::Gallery;
+        ios_gal.host.update_snapshot(ios_gal.snap.clone(), ios_gal.now);
+        ios_gal.host.set_window_chrome(chrome);
+        let gal_first = ios_gal.frame();
+        assert_eq!(gallery_top_y(&ios_gal), 22.0, "iOS cold start (feed_visible_inset={feed_visible_inset}) first gallery control must clear 20pt bar before Metrics");
+        for action in gal_first.actions {
+            ios_gal.session.dispatch(action).unwrap();
+        }
+        ios_gal.publish();
+        let _ = ios_gal.frame();
+        assert_eq!(gallery_top_y(&ios_gal), 22.0, "iOS cold start gallery control must not jump after Metrics");
+    }
+
+    let mut android = PhoneHarness::new(Platform::Android, [360.0, 800.0], 1.0, WorkspacePreset::Painter);
+    android.session.set_device_class(DeviceClass::Phone);
+    android.publish();
+    android.set_insets(WindowInsets {
+        safe_area: EdgeInsets { top: 24.0, ..Default::default() },
+        system_bars: EdgeInsets { top: 24.0, ..Default::default() },
+        status_bar_top: 24.0,
+        ..Default::default()
+    });
+    assert_eq!(first_tile_y(&android), 32.0);
+
+    android.viewport = [800.0, 360.0];
+    android.session.set_viewport(android.viewport, [800, 360]).unwrap();
+    android.publish();
+    let mut land_chrome = WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+    land_chrome.insets = WindowInsets {
+        status_bar_top: 24.0,
+        ..Default::default()
+    };
+    android.host.set_window_chrome(land_chrome);
+    let land_first = android.frame();
+    assert_eq!(first_tile_y(&android), 12.0, "Android 360x800 -> 800x360 first landscape grid must start at y=12 before Metrics");
+    for action in land_first.actions {
+        android.session.dispatch(action).unwrap();
+    }
+    android.publish();
+    let _ = android.frame();
+    assert_eq!(first_tile_y(&android), 12.0, "Android landscape grid must stay at y=12 after Metrics");
+}
+
+#[test]
+fn steer13_gallery_rotation_clears_stale_portrait_top_on_web_and_android_landscape() {
+    use ctk::{EdgeInsets, WindowChromeState, WindowInsets};
+    use layer_ui::DeviceClass;
+    use layer_ui_kit::components::gallery::GalleryPart;
+
+    let top_right_hit = |h: &PhoneHarness| -> [f32; 2] {
+        let r = h
+            .host
+            .latest_layout()
+            .hits
+            .iter()
+            .find_map(|(r, hit)| matches!(h.host.latest_layout().parts.gallery(*hit), Some(GalleryPart::NewDrawing)).then_some(*r))
+            .expect("gallery NewDrawing hit rect");
+        [r.x, r.y]
+    };
+
+    let mut web = PhoneHarness::new(Platform::Web, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    web.session.set_gallery_shown(true);
+    web.publish();
+    Arc::make_mut(&mut Arc::make_mut(&mut web.snap).gallery).screen = ScreenMode::Gallery;
+    web.host.update_snapshot(web.snap.clone(), web.now);
+    web.set_insets(WindowInsets {
+        safe_area: EdgeInsets { top: 47.0, ..Default::default() },
+        ..Default::default()
+    });
+    web.viewport = [844.0, 390.0];
+    web.session.set_viewport(web.viewport, [844, 390]).unwrap();
+    web.publish();
+    let mut web_land = WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+    web_land.insets = WindowInsets {
+        safe_area: EdgeInsets { left: 47.0, right: 47.0, ..Default::default() },
+        ..Default::default()
+    };
+    web.host.set_window_chrome(web_land);
+    let web_first = web.frame();
+    assert_eq!(top_right_hit(&web), [749.0, 2.0], "Web gallery rotation must clear stale top=47 immediately");
+    for action in web_first.actions {
+        web.session.dispatch(action).unwrap();
+    }
+    web.publish();
+    let _ = web.frame();
+    assert_eq!(top_right_hit(&web), [749.0, 2.0]);
+
+    let mut android = PhoneHarness::new(Platform::Android, [360.0, 800.0], 1.0, WorkspacePreset::Painter);
+    android.session.set_device_class(DeviceClass::Phone);
+    android.session.set_gallery_shown(true);
+    android.publish();
+    Arc::make_mut(&mut Arc::make_mut(&mut android.snap).gallery).screen = ScreenMode::Gallery;
+    android.host.update_snapshot(android.snap.clone(), android.now);
+    android.set_insets(WindowInsets {
+        safe_area: EdgeInsets { top: 24.0, ..Default::default() },
+        system_bars: EdgeInsets { top: 24.0, ..Default::default() },
+        status_bar_top: 24.0,
+        ..Default::default()
+    });
+    android.viewport = [800.0, 360.0];
+    android.session.set_viewport(android.viewport, [800, 360]).unwrap();
+    android.publish();
+    let mut and_land = WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+    and_land.insets = WindowInsets {
+        status_bar_top: 24.0,
+        ..Default::default()
+    };
+    android.host.set_window_chrome(and_land);
+    let and_first = android.frame();
+    assert_eq!(top_right_hit(&android)[1], 2.0, "Android gallery landscape must clear stale top=24 immediately");
+    for action in and_first.actions {
+        android.session.dispatch(action).unwrap();
+    }
+    android.publish();
+    let _ = android.frame();
+    assert_eq!(top_right_hit(&android)[1], 2.0);
+}
+
+#[test]
+fn steer13_tablet_never_shows_status_bar_at_narrow_split_view_widths() {
+    use layer_ui::DeviceClass;
+
+    for platform in [Platform::Ios, Platform::Android] {
+        let mut h = PhoneHarness::new(platform, [768.0, 1024.0], 1.0, WorkspacePreset::Painter);
+        h.session.set_device_class(DeviceClass::Tablet);
+        h.publish();
+        for vp in [[768.0_f32, 1024.0], [375.0, 1024.0], [768.0, 1024.0]] {
+            h.viewport = vp;
+            h.session.set_viewport(vp, vp.map(|v| v as u32)).unwrap();
+            h.publish();
+            let _ = h.frame();
+            assert!(!h.snap.system_bars.status_visible, "{platform:?} tablet snapshot at {vp:?} must hide status bar");
+            assert!(
+                !h.host.system_bars(None).unwrap().status_visible,
+                "{platform:?} tablet host at {vp:?} must hide status bar"
+            );
+        }
+    }
+}
+
+#[test]
+fn steer13b_android_exclusions_reflect_first_scene_live_insets_before_metrics() {
+    use ctk::{EdgeInsets, WindowChromeState, WindowInsets};
+    use layer_ui::DeviceClass;
+
+    let set_fullscreen_chrome = |h: &mut PhoneHarness, insets: WindowInsets| {
+        let mut chrome = WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+        chrome.insets = insets;
+        h.host.set_window_chrome(chrome);
+    };
+
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    h.session.set_device_class(DeviceClass::Phone);
+    h.publish();
+    let portrait_insets = WindowInsets {
+        safe_area: EdgeInsets { top: 36.0, ..Default::default() },
+        system_bars: EdgeInsets { top: 36.0, ..Default::default() },
+        system_gestures: EdgeInsets { left: 24.0, right: 24.0, ..Default::default() },
+        status_bar_top: 36.0,
+        system_bars_visible: false,
+        ..Default::default()
+    };
+    set_fullscreen_chrome(&mut h, portrait_insets);
+    h.settle();
+
+    h.viewport = [844.0, 390.0];
+    h.session.set_viewport(h.viewport, [844, 390]).unwrap();
+    h.publish();
+    set_fullscreen_chrome(
+        &mut h,
+        WindowInsets {
+            system_gestures: EdgeInsets { left: 16.0, right: 16.0, ..Default::default() },
+            system_bars_visible: false,
+            ..Default::default()
+        },
+    );
+    let land_first = h.frame();
+    let land_size = h.part_rect(PhonePart::SliderTrack(0)).expect("landscape Size rail hit rect");
+    let land_first_ex = h.host.system_gesture_exclusions();
+    let land_right_min_y = land_first_ex
+        .iter()
+        .filter(|r| r.x > 422.0)
+        .map(|r| r.y)
+        .fold(f32::INFINITY, f32::min);
+    assert_eq!(land_size.y, 32.0, "landscape Size rail starts at y=32");
+    assert_eq!(
+        land_right_min_y, 32.0,
+        "landscape first scene right exclusion must start at y=32 before Metrics, got {land_right_min_y} ({land_first_ex:?})"
+    );
+    for action in land_first.actions {
+        h.session.dispatch(action).unwrap();
+    }
+    h.publish();
+    let _ = h.frame();
+    assert_eq!(h.host.system_gesture_exclusions(), land_first_ex);
+}
+
+#[test]
+fn steer13b_android_exclusions_restore_full_coverage_when_nav_hides_before_metrics() {
+    use ctk::{EdgeInsets, WindowChromeState, WindowInsets};
+    use layer_ui::DeviceClass;
+
+    let set_fullscreen_chrome = |h: &mut PhoneHarness, insets: WindowInsets| {
+        let mut chrome = WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+        chrome.insets = insets;
+        h.host.set_window_chrome(chrome);
+    };
+
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    h.session.set_device_class(DeviceClass::Phone);
+    h.publish();
+    let portrait_insets = WindowInsets {
+        safe_area: EdgeInsets { top: 36.0, ..Default::default() },
+        system_bars: EdgeInsets { top: 36.0, ..Default::default() },
+        system_gestures: EdgeInsets { left: 24.0, right: 24.0, ..Default::default() },
+        status_bar_top: 36.0,
+        system_bars_visible: false,
+        ..Default::default()
+    };
+    let mut nav_shown = portrait_insets;
+    nav_shown.system_bars_visible = true;
+    set_fullscreen_chrome(&mut h, nav_shown);
+    h.settle();
+    let capped_cov: f32 = h
+        .host
+        .system_gesture_exclusions()
+        .iter()
+        .filter(|r| r.x > 195.0)
+        .map(|r| r.height)
+        .sum();
+    assert!(capped_cov <= 200.5, "revealed nav bar caps right exclusions to 200 dp, got {capped_cov}");
+
+    set_fullscreen_chrome(&mut h, portrait_insets);
+    let hide_first = h.frame();
+    let hide_first_ex = h.host.system_gesture_exclusions();
+    let hide_first_cov: f32 = hide_first_ex
+        .iter()
+        .filter(|r| r.x > 195.0)
+        .map(|r| r.height)
+        .sum();
+    assert!(
+        hide_first_cov >= 380.0,
+        "first scene after nav hides must restore full right coverage before Metrics, got {hide_first_cov} ({hide_first_ex:?})"
+    );
+    assert!(
+        hide_first_ex.iter().any(|r| r.contains([384.0, 250.0])),
+        "first scene after nav hides must protect (384,250) before Metrics, got {hide_first_ex:?}"
+    );
+    for r in &hide_first_ex {
+        assert!(r.y >= 36.0 - 0.01, "exclusion {r:?} intrudes into 36 dp status bar");
+    }
+    for action in hide_first.actions {
+        h.session.dispatch(action).unwrap();
+    }
+    h.publish();
+    let _ = h.frame();
+    assert_eq!(h.host.system_gesture_exclusions(), hide_first_ex);
+}
+
+#[test]
+fn steer13b_gallery_first_scene_uses_shrunk_portrait_bar_before_metrics() {
+    use ctk::{EdgeInsets, WindowChromeState, WindowInsets};
+    use layer_ui::DeviceClass;
+    use layer_ui_kit::components::gallery::GalleryPart;
+
+    let new_drawing_origin = |h: &PhoneHarness| -> [f32; 2] {
+        let r = h
+            .host
+            .latest_layout()
+            .hits
+            .iter()
+            .find_map(|(r, hit)| matches!(h.host.latest_layout().parts.gallery(*hit), Some(GalleryPart::NewDrawing)).then_some(*r))
+            .expect("gallery NewDrawing hit rect");
+        [r.x, r.y]
+    };
+
+    let mut h = PhoneHarness::new(Platform::Ios, [375.0, 667.0], 1.0, WorkspacePreset::Painter);
+    h.session.set_device_class(DeviceClass::Phone);
+    h.session.set_gallery_shown(true);
+    h.publish();
+    Arc::make_mut(&mut Arc::make_mut(&mut h.snap).gallery).screen = ScreenMode::Gallery;
+    h.host.update_snapshot(h.snap.clone(), h.now);
+    h.set_insets(WindowInsets {
+        safe_area: EdgeInsets { top: 40.0, ..Default::default() },
+        system_bars: EdgeInsets { top: 40.0, ..Default::default() },
+        status_bar_top: 40.0,
+        ..Default::default()
+    });
+    assert_eq!(new_drawing_origin(&h), [327.0, 42.0]);
+
+    h.viewport = [667.0, 375.0];
+    h.session.set_viewport(h.viewport, [667, 375]).unwrap();
+    h.publish();
+    Arc::make_mut(&mut Arc::make_mut(&mut h.snap).gallery).screen = ScreenMode::Gallery;
+    h.host.update_snapshot(h.snap.clone(), h.now);
+    h.set_insets(WindowInsets::default());
+
+    h.viewport = [375.0, 667.0];
+    h.session.set_viewport(h.viewport, [375, 667]).unwrap();
+    h.publish();
+    Arc::make_mut(&mut Arc::make_mut(&mut h.snap).gallery).screen = ScreenMode::Gallery;
+    h.host.update_snapshot(h.snap.clone(), h.now);
+    let mut shrunk = WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+    shrunk.insets = WindowInsets {
+        safe_area: EdgeInsets { top: 20.0, ..Default::default() },
+        system_bars: EdgeInsets { top: 20.0, ..Default::default() },
+        status_bar_top: 20.0,
+        ..Default::default()
+    };
+    h.host.set_window_chrome(shrunk);
+    let first = h.frame();
+    assert_eq!(
+        new_drawing_origin(&h),
+        [327.0, 22.0],
+        "first gallery scene after bar shrinks 40->20 must place New Drawing at (327,22) before Metrics"
+    );
+    for action in first.actions {
+        h.session.dispatch(action).unwrap();
+    }
+    h.publish();
+    Arc::make_mut(&mut Arc::make_mut(&mut h.snap).gallery).screen = ScreenMode::Gallery;
+    h.host.update_snapshot(h.snap.clone(), h.now);
+    let _ = h.frame();
+    assert_eq!(new_drawing_origin(&h), [327.0, 22.0]);
+}
+
+#[test]
+fn steer13b_portrait_zen_keeps_status_bar_reservation_without_jumping() {
+    use ctk::{EdgeInsets, WindowChromeState, WindowInsets};
+    use layer_ui::DeviceClass;
+
+    let zen_corner_y = |h: &PhoneHarness| -> f32 {
+        let layout = h.host.latest_layout();
+        let hits: Vec<_> = layout
+            .hits
+            .iter()
+            .filter_map(|(r, hit)| matches!(layout.parts.phone(*hit), Some(PhonePart::Tile(_))).then_some(*r))
+            .collect();
+        assert_eq!(hits.len(), 1, "Zen mode exposes only the Zen corner tile: {hits:?}");
+        hits[0].y
+    };
+
+    for measured_portrait_first in [false, true] {
+        let mut h = PhoneHarness::new(Platform::Ios, [375.0, 667.0], 1.0, WorkspacePreset::Painter);
+        h.session.set_device_class(DeviceClass::Phone);
+        h.publish();
+        if measured_portrait_first {
+            h.set_insets(WindowInsets {
+                safe_area: EdgeInsets { top: 20.0, ..Default::default() },
+                system_bars: EdgeInsets { top: 20.0, ..Default::default() },
+                status_bar_top: 20.0,
+                ..Default::default()
+            });
+            assert_eq!(h.layout().status_bar_top, 20.0);
+        }
+
+        h.viewport = [667.0, 375.0];
+        h.session.set_viewport(h.viewport, [667, 375]).unwrap();
+        h.publish();
+        h.set_insets(WindowInsets::default());
+
+        h.apply([UiAction::Phone { action: PhoneAction::Capy }]);
+        assert!(h.snap.layout.phone.hidden);
+
+        h.viewport = [375.0, 667.0];
+        h.session.set_viewport(h.viewport, [375, 667]).unwrap();
+        h.publish();
+        let zero_chrome = WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+        h.host.set_window_chrome(zero_chrome);
+        let first = h.frame();
+        assert!(!h.host.system_bars(None).unwrap().status_visible);
+        assert_eq!(
+            zen_corner_y(&h),
+            28.0,
+            "portrait Zen corner (measured_portrait_first={measured_portrait_first}) must keep 20pt bar reservation before Metrics"
+        );
+        for action in first.actions {
+            h.session.dispatch(action).unwrap();
+        }
+        h.publish();
+        let _ = h.frame();
+        assert!(!h.host.system_bars(None).unwrap().status_visible);
+        assert_eq!(
+            zen_corner_y(&h),
+            28.0,
+            "portrait Zen corner (measured_portrait_first={measured_portrait_first}) must keep 20pt bar reservation after Metrics"
+        );
+        assert_eq!(h.layout().status_bar_top, 20.0);
+    }
+}
+
+#[test]
+fn steer13c_portrait_to_landscape_ignores_lingering_status_bar_insets_on_canvas_and_gallery() {
+    use ctk::{EdgeInsets, WindowChromeState, WindowInsets};
+    use layer_ui::DeviceClass;
+    use layer_ui_kit::components::gallery::GalleryPart;
+
+    let set_fullscreen_chrome = |h: &mut PhoneHarness, insets: WindowInsets| {
+        let mut chrome = WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+        chrome.insets = insets;
+        h.host.set_window_chrome(chrome);
+    };
+    let tile_rects = |h: &PhoneHarness| -> Vec<ctk_scene::Rect> {
+        let layout = h.host.latest_layout();
+        layout
+            .hits
+            .iter()
+            .filter_map(|(r, hit)| matches!(layout.parts.phone(*hit), Some(PhonePart::Tile(_))).then_some(*r))
+            .collect()
+    };
+    let new_drawing_origin = |h: &PhoneHarness| -> [f32; 2] {
+        let r = h
+            .host
+            .latest_layout()
+            .hits
+            .iter()
+            .find_map(|(r, hit)| matches!(h.host.latest_layout().parts.gallery(*hit), Some(GalleryPart::NewDrawing)).then_some(*r))
+            .expect("gallery NewDrawing hit rect");
+        [r.x, r.y]
+    };
+
+    let mut h = PhoneHarness::new(Platform::Android, [412.0, 869.0], 1.0, WorkspacePreset::Painter);
+    h.session.set_device_class(DeviceClass::Phone);
+    h.publish();
+    let portrait_insets = WindowInsets {
+        safe_area: EdgeInsets { top: 36.0, bottom: 24.0, ..Default::default() },
+        cutout: EdgeInsets { top: 32.0, ..Default::default() },
+        system_bars: EdgeInsets { top: 36.0, ..Default::default() },
+        system_gestures: EdgeInsets { left: 24.0, top: 36.0, right: 24.0, bottom: 24.0 },
+        status_bar_top: 36.0,
+        system_bars_visible: false,
+        ..Default::default()
+    };
+    set_fullscreen_chrome(&mut h, portrait_insets);
+    h.settle();
+    let portrait_tiles_before = tile_rects(&h);
+
+    h.viewport = [869.0, 412.0];
+    h.session.set_viewport(h.viewport, [869, 412]).unwrap();
+    h.publish();
+    let lingering_land = WindowInsets {
+        safe_area: EdgeInsets { left: 32.0, top: 24.0, ..Default::default() },
+        cutout: EdgeInsets { left: 32.0, ..Default::default() },
+        system_bars: EdgeInsets { top: 24.0, ..Default::default() },
+        system_gestures: EdgeInsets { left: 24.0, top: 24.0, right: 24.0, bottom: 0.0 },
+        status_bar_top: 24.0,
+        system_bars_visible: false,
+        ..Default::default()
+    };
+    set_fullscreen_chrome(&mut h, lingering_land);
+    let land_first = h.frame();
+    let land_tiles_before_metrics = tile_rects(&h);
+    let land_size_before_metrics = h.part_rect(PhonePart::SliderTrack(0)).expect("landscape Size rail");
+    for action in land_first.actions {
+        h.session.dispatch(action).unwrap();
+    }
+    h.publish();
+    let _ = h.frame();
+    let land_tiles_lingering_settled = tile_rects(&h);
+
+    let clean_land = WindowInsets {
+        safe_area: EdgeInsets { left: 32.0, ..Default::default() },
+        cutout: EdgeInsets { left: 32.0, ..Default::default() },
+        system_bars: EdgeInsets::default(),
+        system_gestures: EdgeInsets { left: 24.0, top: 24.0, right: 24.0, bottom: 0.0 },
+        status_bar_top: 24.0,
+        system_bars_visible: false,
+        ..Default::default()
+    };
+    set_fullscreen_chrome(&mut h, clean_land);
+    h.settle();
+    let land_tiles_clean = tile_rects(&h);
+    let land_size_clean = h.part_rect(PhonePart::SliderTrack(0)).expect("clean landscape Size rail");
+
+    assert_eq!(
+        land_tiles_before_metrics, land_tiles_clean,
+        "first landscape frame with lingering status bar must not jump relative to clean landscape"
+    );
+    assert_eq!(
+        land_tiles_lingering_settled, land_tiles_clean,
+        "settled landscape frame with lingering status bar must not jump relative to clean landscape"
+    );
+    assert_eq!(land_tiles_clean[0].y, 24.0, "landscape top tile must keep 24 dp gesture margin");
+    assert_eq!(land_size_before_metrics, land_size_clean);
+
+    h.viewport = [412.0, 869.0];
+    h.session.set_viewport(h.viewport, [412, 869]).unwrap();
+    h.publish();
+    set_fullscreen_chrome(&mut h, portrait_insets);
+    let _ = h.frame();
+    assert_eq!(tile_rects(&h), portrait_tiles_before, "landscape back to portrait must stay identical");
+
+    let mut gal = PhoneHarness::new(Platform::Android, [412.0, 869.0], 1.0, WorkspacePreset::Painter);
+    gal.session.set_device_class(DeviceClass::Phone);
+    gal.session.set_gallery_shown(true);
+    gal.publish();
+    Arc::make_mut(&mut Arc::make_mut(&mut gal.snap).gallery).screen = ScreenMode::Gallery;
+    gal.host.update_snapshot(gal.snap.clone(), gal.now);
+    set_fullscreen_chrome(&mut gal, portrait_insets);
+    gal.settle();
+
+    gal.viewport = [869.0, 412.0];
+    gal.session.set_viewport(gal.viewport, [869, 412]).unwrap();
+    gal.publish();
+    Arc::make_mut(&mut Arc::make_mut(&mut gal.snap).gallery).screen = ScreenMode::Gallery;
+    gal.host.update_snapshot(gal.snap.clone(), gal.now);
+    set_fullscreen_chrome(&mut gal, lingering_land);
+    let _ = gal.frame();
+    let gal_lingering = new_drawing_origin(&gal);
+    set_fullscreen_chrome(&mut gal, clean_land);
+    gal.settle();
+    let gal_clean = new_drawing_origin(&gal);
+    assert_eq!(gal_lingering, gal_clean, "landscape gallery must ignore lingering status bar inset");
+    assert_eq!(gal_lingering[1], 2.0);
+}
+
+#[test]
+fn steer13d_ios_se_and_notched_zen_transitions_keep_button_and_icon_fixed() {
+    use ctk::{EdgeInsets, WindowChromeState, WindowInsets};
+    use layer_ui::DeviceClass;
+
+    let set_ios_insets = |h: &mut PhoneHarness, safe_top: f32, cutout_top: f32, status_h: f32, bottom: f32| {
+        let mut chrome = WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+        chrome.insets = WindowInsets {
+            safe_area: EdgeInsets { top: safe_top, bottom, ..Default::default() },
+            cutout: EdgeInsets { top: cutout_top, ..Default::default() },
+            system_bars: EdgeInsets { top: status_h, ..Default::default() },
+            status_bar_top: status_h,
+            ..Default::default()
+        };
+        h.host.set_window_chrome(chrome);
+    };
+    let zen_hit_and_icon_y = |h: &PhoneHarness, built: &crate::BuiltScene| -> (f32, f32, f32) {
+        let layout = h.host.latest_layout();
+        let hits: Vec<_> = layout
+            .hits
+            .iter()
+            .filter_map(|(r, hit)| matches!(layout.parts.phone(*hit), Some(PhonePart::Tile(_))).then_some(*r))
+            .collect();
+        assert_eq!(hits.len(), 1, "Zen mode exposes only the Zen corner tile: {hits:?}");
+        let hit_rect = hits[0];
+        let glass_y = built
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DrawCmd::GlassPanel { rect, .. } if !rect.intersect(hit_rect).is_empty() => Some(rect.y),
+                _ => None,
+            })
+            .expect("Zen glass button draw command");
+        let icon_y = built
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DrawCmd::Icon { rect, .. } if !rect.intersect(hit_rect).is_empty() => Some(rect.y),
+                _ => None,
+            })
+            .expect("Zen capy icon draw command");
+        (hit_rect.y, glass_y, icon_y)
+    };
+
+    for reduced in [false, true] {
+        for via_gallery in [false, true] {
+            let mut se = PhoneHarness::new(Platform::Ios, [375.0, 667.0], 1.0, WorkspacePreset::Painter);
+            se.host.set_reduced_motion(reduced);
+            se.session.set_device_class(DeviceClass::Phone);
+            se.publish();
+            set_ios_insets(&mut se, 20.0, 0.0, 20.0, 0.0);
+            se.settle();
+
+            se.session.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+            se.publish();
+            if via_gallery {
+                se.session.set_gallery_shown(true);
+                se.publish();
+                Arc::make_mut(&mut Arc::make_mut(&mut se.snap).gallery).screen = ScreenMode::Gallery;
+                se.host.update_snapshot(se.snap.clone(), se.now);
+                set_ios_insets(&mut se, 20.0, 0.0, 20.0, 0.0);
+                se.settle();
+                se.session.set_gallery_shown(false);
+                se.publish();
+                Arc::make_mut(&mut Arc::make_mut(&mut se.snap).gallery).screen = ScreenMode::Canvas;
+                se.host.update_snapshot(se.snap.clone(), se.now);
+            }
+
+            for (safe_top, status_h) in [(20.0, 20.0), (20.0, 0.0), (0.0, 0.0)] {
+                set_ios_insets(&mut se, safe_top, 0.0, status_h, 0.0);
+                let first = se.frame();
+                assert!(!se.host.system_bars(None).unwrap().status_visible);
+                assert_eq!(
+                    zen_hit_and_icon_y(&se, &first),
+                    (28.0, 28.0, 31.375),
+                    "iPhone SE Zen (reduced={reduced}, via_gallery={via_gallery}, safe_top={safe_top}, status_h={status_h}) must stay fixed at y=28 / icon 31.375 before Metrics"
+                );
+                for action in first.actions {
+                    se.session.dispatch(action).unwrap();
+                }
+                se.publish();
+                let after = se.frame();
+                assert!(!se.host.system_bars(None).unwrap().status_visible);
+                assert_eq!(
+                    zen_hit_and_icon_y(&se, &after),
+                    (28.0, 28.0, 31.375),
+                    "iPhone SE Zen (reduced={reduced}, via_gallery={via_gallery}, safe_top={safe_top}, status_h={status_h}) must stay fixed at y=28 / icon 31.375 after Metrics"
+                );
+            }
+
+            se.session.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+            se.publish();
+            set_ios_insets(&mut se, 20.0, 0.0, 20.0, 0.0);
+            let normal_after = se.frame();
+            assert!(se.host.system_bars(None).unwrap().status_visible);
+            let capy_id = se
+                .snap
+                .phone_bar
+                .as_deref()
+                .and_then(|bar| bar.tiles.iter().find(|t| t.kind == PhoneTileKind::Capy))
+                .expect("Capy tile")
+                .id;
+            let capy_rect = se.part_rect(PhonePart::Tile(capy_id)).expect("SE normal Capy tile");
+            assert_eq!(capy_rect.y, 28.0);
+            let _ = normal_after;
+        }
+    }
+
+    let mut se_rot = PhoneHarness::new(Platform::Ios, [375.0, 667.0], 1.0, WorkspacePreset::Painter);
+    se_rot.session.set_device_class(DeviceClass::Phone);
+    se_rot.publish();
+    set_ios_insets(&mut se_rot, 20.0, 0.0, 20.0, 0.0);
+    se_rot.settle();
+    se_rot.viewport = [667.0, 375.0];
+    se_rot.session.set_viewport(se_rot.viewport, [667, 375]).unwrap();
+    se_rot.publish();
+    set_ios_insets(&mut se_rot, 20.0, 0.0, 20.0, 0.0);
+    let _ = se_rot.frame();
+    let se_land_lingering_y = se_rot
+        .host
+        .latest_layout()
+        .hits
+        .iter()
+        .filter_map(|(r, hit)| matches!(se_rot.host.latest_layout().parts.phone(*hit), Some(PhonePart::Tile(_))).then_some(r.y))
+        .fold(f32::INFINITY, f32::min);
+    set_ios_insets(&mut se_rot, 0.0, 0.0, 0.0, 0.0);
+    se_rot.settle();
+    let se_land_clean_y = se_rot
+        .host
+        .latest_layout()
+        .hits
+        .iter()
+        .filter_map(|(r, hit)| matches!(se_rot.host.latest_layout().parts.phone(*hit), Some(PhonePart::Tile(_))).then_some(r.y))
+        .fold(f32::INFINITY, f32::min);
+    assert_eq!(se_land_lingering_y, se_land_clean_y);
+    assert_eq!(se_land_clean_y, 12.0);
+
+    for housing in [44.0_f32, 59.0] {
+        let mut notched = PhoneHarness::new(Platform::Ios, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+        notched.session.set_device_class(DeviceClass::Phone);
+        notched.publish();
+        set_ios_insets(&mut notched, housing, housing, housing, 34.0);
+        notched.settle();
+        notched.session.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+        notched.publish();
+        for status_h in [housing, 0.0] {
+            set_ios_insets(&mut notched, housing, housing, status_h, 34.0);
+            let built = notched.frame();
+            let expected_y = housing + PhoneLayout::CAMERA_MARGIN;
+            assert_eq!(
+                zen_hit_and_icon_y(&notched, &built),
+                (expected_y, expected_y, expected_y + 3.375),
+                "notched iPhone (housing={housing}, status_h={status_h}) must clear physical housing"
+            );
+            for action in built.actions {
+                notched.session.dispatch(action).unwrap();
+            }
+            notched.publish();
+        }
+    }
+}
+
+#[test]
+fn steer13e_portrait_zen_keeps_capy_button_and_icon_fixed_on_note10_and_iphone_se() {
+    use ctk::{EdgeInsets, WindowChromeState, WindowInsets};
+    use layer_ui::DeviceClass;
+
+    let cutout_top = 77.0_f32 / 2.625;
+    let status_top = 90.0_f32 / 2.625;
+    let gesture_top = 111.0_f32 / 2.625;
+
+    let set_chrome = |h: &mut PhoneHarness, safe_top: f32, bars_top: f32, g_top: f32| {
+        let mut chrome = WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+        chrome.insets = WindowInsets {
+            safe_area: EdgeInsets { top: safe_top, bottom: 24.0, ..Default::default() },
+            cutout: EdgeInsets { top: cutout_top, ..Default::default() },
+            system_bars: EdgeInsets { top: bars_top, ..Default::default() },
+            system_gestures: EdgeInsets { left: 24.0, top: g_top, right: 24.0, bottom: 24.0 },
+            status_bar_top: status_top,
+            system_bars_visible: false,
+            ..Default::default()
+        };
+        h.host.set_window_chrome(chrome);
+    };
+    let capy_rect_and_icon_y = |h: &PhoneHarness, built: &crate::BuiltScene| -> (ctk_scene::Rect, f32) {
+        let capy_id = h
+            .snap
+            .phone_bar
+            .as_deref()
+            .and_then(|bar| bar.tiles.iter().find(|t| t.kind == PhoneTileKind::Capy))
+            .expect("Capy tile")
+            .id;
+        let hit_rect = h.part_rect(PhonePart::Tile(capy_id)).expect("Capy tile hit rect");
+        let icon_y = built
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DrawCmd::Icon { rect, .. } if !rect.intersect(hit_rect).is_empty() => Some(rect.y),
+                _ => None,
+            })
+            .expect("Capy icon draw command");
+        (hit_rect, icon_y)
+    };
+    let zen_glass_y = |built: &crate::BuiltScene, hit_rect: ctk_scene::Rect| -> f32 {
+        built
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DrawCmd::GlassPanel { rect, .. } if !rect.intersect(hit_rect).is_empty() => Some(rect.y),
+                _ => None,
+            })
+            .expect("Zen glass button draw command")
+    };
+
+    let mut h = PhoneHarness::new(Platform::Android, [412.0, 869.0], 1.0, WorkspacePreset::Painter);
+    h.session.set_device_class(DeviceClass::Phone);
+    h.publish();
+    set_chrome(&mut h, status_top, status_top, gesture_top);
+    h.settle();
+    let normal_built = h.frame();
+    let (normal_rect, normal_icon_y) = capy_rect_and_icon_y(&h, &normal_built);
+    assert!(h.host.system_bars(None).unwrap().status_visible);
+
+    h.session.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+    h.publish();
+    assert!(!h.snap.system_bars.status_visible);
+
+    let expected_zen_icon_y = normal_rect.y + 3.375;
+    for (safe_top, bars_top, g_top) in [
+        (status_top, status_top, gesture_top),
+        (cutout_top, 0.0, gesture_top),
+        (cutout_top, 0.0, 0.0),
+    ] {
+        set_chrome(&mut h, safe_top, bars_top, g_top);
+        let first = h.frame();
+        let (r0, i0) = capy_rect_and_icon_y(&h, &first);
+        assert!((r0.y - normal_rect.y).abs() < 0.01, "Note 10 Zen before Metrics jumped: {} vs {}", r0.y, normal_rect.y);
+        assert!((i0 - expected_zen_icon_y).abs() < 0.01, "Note 10 Zen icon before Metrics jumped: {i0} vs {expected_zen_icon_y}");
+        assert!(!h.host.system_bars(None).unwrap().status_visible);
+        for action in first.actions {
+            h.session.dispatch(action).unwrap();
+        }
+        h.publish();
+        let after = h.frame();
+        let (r1, i1) = capy_rect_and_icon_y(&h, &after);
+        assert!((r1.y - normal_rect.y).abs() < 0.01, "Note 10 Zen after Metrics jumped: {} vs {}", r1.y, normal_rect.y);
+        assert!((i1 - expected_zen_icon_y).abs() < 0.01, "Note 10 Zen icon after Metrics jumped: {i1} vs {expected_zen_icon_y}");
+        assert!(!h.host.system_bars(None).unwrap().status_visible);
+    }
+
+    h.session.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+    h.publish();
+    set_chrome(&mut h, status_top, status_top, gesture_top);
+    let back_built = h.frame();
+    let (back_rect, back_icon_y) = capy_rect_and_icon_y(&h, &back_built);
+    assert!(h.host.system_bars(None).unwrap().status_visible);
+    assert!((back_rect.y - normal_rect.y).abs() < 0.01);
+    assert!((back_icon_y - normal_icon_y).abs() < 0.01);
+
+    let set_se_chrome = |h: &mut PhoneHarness, safe_top: f32, status_h: f32| {
+        let mut chrome = WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+        chrome.insets = WindowInsets {
+            safe_area: EdgeInsets { top: safe_top, ..Default::default() },
+            cutout: EdgeInsets::default(),
+            system_bars: EdgeInsets { top: status_h, ..Default::default() },
+            status_bar_top: status_h,
+            ..Default::default()
+        };
+        h.host.set_window_chrome(chrome);
+    };
+
+    let mut se = PhoneHarness::new(Platform::Ios, [375.0, 667.0], 1.0, WorkspacePreset::Painter);
+    se.session.set_device_class(DeviceClass::Phone);
+    se.publish();
+    set_se_chrome(&mut se, 20.0, 20.0);
+    se.settle();
+    let se_normal_built = se.frame();
+    let (se_normal_rect, se_normal_icon_y) = capy_rect_and_icon_y(&se, &se_normal_built);
+    assert!(se.host.system_bars(None).unwrap().status_visible);
+    assert_eq!(se_normal_rect.y, 28.0);
+
+    se.session.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+    se.publish();
+    set_se_chrome(&mut se, 0.0, 0.0);
+    let se_zen_first = se.frame();
+    let (se_z0, se_zi0) = capy_rect_and_icon_y(&se, &se_zen_first);
+    assert!(!se.host.system_bars(None).unwrap().status_visible);
+    assert_eq!(se_z0.y, 28.0);
+    assert_eq!(zen_glass_y(&se_zen_first, se_z0), 28.0);
+    assert_eq!(se_zi0, 31.375);
+    for action in se_zen_first.actions {
+        se.session.dispatch(action).unwrap();
+    }
+    se.publish();
+    let se_zen_after = se.frame();
+    let (se_z1, se_zi1) = capy_rect_and_icon_y(&se, &se_zen_after);
+    assert!(!se.host.system_bars(None).unwrap().status_visible);
+    assert_eq!(se_z1.y, 28.0);
+    assert_eq!(zen_glass_y(&se_zen_after, se_z1), 28.0);
+    assert_eq!(se_zi1, 31.375);
+
+    se.session.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+    se.publish();
+    set_se_chrome(&mut se, 20.0, 20.0);
+    let se_back_first = se.frame();
+    let (se_b0, se_bi0) = capy_rect_and_icon_y(&se, &se_back_first);
+    assert!(se.host.system_bars(None).unwrap().status_visible);
+    assert_eq!(se_b0.y, 28.0);
+    assert_eq!(se_bi0, se_normal_icon_y);
+    for action in se_back_first.actions {
+        se.session.dispatch(action).unwrap();
+    }
+    se.publish();
+    let se_back_after = se.frame();
+    let (se_b1, se_bi1) = capy_rect_and_icon_y(&se, &se_back_after);
+    assert!(se.host.system_bars(None).unwrap().status_visible);
+    assert_eq!(se_b1.y, 28.0);
+    assert_eq!(se_bi1, se_normal_icon_y);
+}

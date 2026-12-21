@@ -1356,7 +1356,10 @@ impl ShellState {
                     let ShellState { content, shared, .. } = &mut *state;
                     content.request_close(shared);
                 }
-                ShellCmd::BackUnhandled | ShellCmd::SetBackNavigable(_) | ShellCmd::SetSystemGestureExclusions(_) => {}
+                ShellCmd::BackUnhandled
+                | ShellCmd::SetBackNavigable(_)
+                | ShellCmd::SetSystemGestureExclusions(_)
+                | ShellCmd::SetSystemBars(_) => {}
                 ShellCmd::CloseWindow => {
                     let _ = unsafe { DestroyWindow(hwnd) };
                 }

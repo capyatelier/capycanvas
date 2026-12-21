@@ -265,7 +265,9 @@ pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
 fn popup_notice_placement(ctx: &CapyCtx<'_>) -> NoticePlacement {
     let f = ctx.frame();
     if f.canvas_chrome == ctk::Presence::Hidden {
-        let safe = f.chrome.insets.safe_area;
+        let safe = f
+            .snapshot
+            .map_or(f.chrome.insets.safe_area, |snap| crate::gallery::gallery_safe_area(f.viewport, f.chrome, f.resolved, snap));
         NoticePlacement::within(Bounds {
             x: safe.left,
             y: safe.top,

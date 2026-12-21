@@ -339,6 +339,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.gallery_shown = previous.gallery_shown;
         self.interaction.touch_policy = previous.interaction.touch_policy;
         self.finger.device = previous.finger.device;
+        self.state.phone.device_class = previous.finger.device;
         self.system_theme = previous.system_theme;
         self.system_accent = previous.system_accent;
         self.state.high_contrast = previous.state.high_contrast;

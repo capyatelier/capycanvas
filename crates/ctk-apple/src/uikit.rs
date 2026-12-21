@@ -7,7 +7,7 @@ use crate::gestures::{GesturePart, GestureStage, GestureStep, TrackpadGesture};
 use ctk_runtime::router::{ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource};
 use crate::pencil::{self, PencilInput, PencilTouch};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
-use crate::system_overlays::{DeferredEdges, DeviceIdiom, SystemOverlayPolicy};
+use crate::system_overlays::{DeferredEdges, DeviceIdiom, StatusBarStyle, SystemOverlayPolicy};
 use crate::pacing::FALLBACK_PERIOD_NS;
 use crate::text_input::{self, KeyCode};
 use ctk::{KeyModifiers, TextFieldKind};
@@ -15,11 +15,11 @@ use ctk_runtime::ime::ImeFocus;
 use std::ops::Range;
 use crate::vsync::{Vsync, VsyncTarget};
 use content_input::PenPhase;
-use ctk::{EdgeInsets, MouseButton, PointerPhase, WindowCapabilities, WindowInsets};
+use ctk::{EdgeInsets, MouseButton, PointerPhase, WindowCapabilities};
 use ctk_runtime::router::RouterInput;
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::{FormFactor, ShellLaunchConfig};
-use ctk_runtime::state::{DisplayRotation, FrameTarget, RefreshEstimate, ShellCmd};
+use ctk_runtime::state::{DisplayRotation, FrameTarget, RefreshEstimate, ShellCmd, SystemBars};
 use ctk_scene::CursorIcon;
 use objc2::Message;
 use objc2::rc::{Retained, Weak};
@@ -38,7 +38,7 @@ use objc2_ui_kit::{
     UIDevice, UIDocumentPickerDelegate, UIDocumentPickerViewController, UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction, UIScribbleInteraction, UIScribbleInteractionDelegate,
     UIApplication, UIApplicationDelegate, UICoordinateSpace, UIEvent, UIGestureRecognizerState,
     UIHoverGestureRecognizer, UIGestureRecognizer, UIPanGestureRecognizer, UIPinchGestureRecognizer, UIRectEdge, UIRotationGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
-    UISceneSession, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIUserInterfaceIdiom, UIView, UIViewAutoresizing,
+    UISceneSession, UIStatusBarAnimation, UIStatusBarStyle, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIUserInterfaceIdiom, UIView, UIViewAutoresizing,
     UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
     NSWritingDirection, UIKeyInput, UIKeyModifierFlags, UIKeyboardType, UIPress, UIPressesEvent, UIReturnKeyType,
     UITextAutocapitalizationType, UITextAutocorrectionType, UITextInput, UITextInputDelegate, UITextInputStringTokenizer,
@@ -945,6 +945,14 @@ fn ui_rect_edge(edges: DeferredEdges) -> UIRectEdge {
     rect_edge
 }
 
+fn ui_status_bar_style(style: StatusBarStyle) -> UIStatusBarStyle {
+    match style {
+        StatusBarStyle::Default => UIStatusBarStyle::Default,
+        StatusBarStyle::LightContent => UIStatusBarStyle::LightContent,
+        StatusBarStyle::DarkContent => UIStatusBarStyle::DarkContent,
+    }
+}
+
 fn is_rotation_transform(transform: CGAffineTransform) -> bool {
     transform.b.abs() > 1e-3
         || transform.c.abs() > 1e-3
@@ -953,16 +961,31 @@ fn is_rotation_transform(transform: CGAffineTransform) -> bool {
             && (transform.a * transform.d - transform.b * transform.c - 1.0).abs() < 1e-2)
 }
 
+struct ImmersiveIvars {
+    system_bars: Cell<Option<SystemBars>>,
+}
+
 define_class!(
     #[unsafe(super(UIViewController, UIResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "CtkAppleViewController"]
+    #[ivars = ImmersiveIvars]
     struct ImmersiveController;
 
     impl ImmersiveController {
         #[unsafe(method(prefersStatusBarHidden))]
         fn prefers_status_bar_hidden(&self) -> bool {
             self.overlay_policy().prefers_status_bar_hidden
+        }
+
+        #[unsafe(method(preferredStatusBarStyle))]
+        fn preferred_status_bar_style(&self) -> UIStatusBarStyle {
+            ui_status_bar_style(self.overlay_policy().preferred_status_bar_style)
+        }
+
+        #[unsafe(method(preferredStatusBarUpdateAnimation))]
+        fn preferred_status_bar_update_animation(&self) -> UIStatusBarAnimation {
+            UIStatusBarAnimation::Fade
         }
 
         #[unsafe(method(prefersHomeIndicatorAutoHidden))]
@@ -1047,17 +1070,41 @@ define_class!(
 
 impl ImmersiveController {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        unsafe { msg_send![Self::alloc(mtm), init] }
+        let this = Self::alloc(mtm).set_ivars(ImmersiveIvars { system_bars: Cell::new(None) });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn set_system_bars(&self, bars: SystemBars) -> Option<bool> {
+        let previous = self.ivars().system_bars.get();
+        if previous == Some(bars) {
+            return None;
+        }
+        self.ivars().system_bars.set(Some(bars));
+        Some(previous.map_or(bars.status_visible, |prev| prev.status_visible != bars.status_visible))
     }
 
     fn overlay_policy(&self) -> SystemOverlayPolicy {
         let trait_idiom = device_idiom(unsafe { self.traitCollection().userInterfaceIdiom() });
         let fallback = device_idiom(UIDevice::currentDevice(self.mtm()).userInterfaceIdiom());
         SystemOverlayPolicy::for_idiom(DeviceIdiom::resolve(trait_idiom, fallback))
+            .with_system_bars(self.ivars().system_bars.get())
     }
 
     fn refresh_system_overlays(&self) {
-        self.setNeedsStatusBarAppearanceUpdate();
+        self.refresh_system_overlays_animated(false);
+    }
+
+    fn refresh_system_overlays_animated(&self, animated: bool) {
+        let controller = self.retain();
+        let update = move || controller.setNeedsStatusBarAppearanceUpdate();
+        if animated {
+            let block = RcBlock::new(update);
+            let _: () = unsafe {
+                msg_send![objc2::class!(UIView), animateWithDuration: 0.2_f64, animations: &*block]
+            };
+        } else {
+            update();
+        }
         self.setNeedsUpdateOfHomeIndicatorAutoHidden();
         self.setNeedsUpdateOfScreenEdgesDeferringSystemGestures();
     }
@@ -1215,12 +1262,16 @@ impl UIKitWindow {
         self.last_rotation.get()
     }
 
-    fn cutout(&self, safe_area: EdgeInsets) -> EdgeInsets {
-        let Some(scene) = self.window.windowScene() else { return safe_area };
-        let bounds = scene.screen().bounds();
-        let phone = FormFactor::from_smallest_display_width(bounds.size.width.min(bounds.size.height) as f32) == FormFactor::Phone;
-        let orientation = self.interface_orientation().unwrap_or(1);
-        crate::insets::cutout(phone, orientation, safe_area)
+    fn status_bar_height(&self) -> f32 {
+        let Some(scene) = self.window.windowScene() else { return 0.0 };
+        let manager: Option<Retained<AnyObject>> = unsafe { msg_send![&*scene, statusBarManager] };
+        let Some(manager) = manager else { return 0.0 };
+        let frame: CGRect = unsafe { msg_send![&*manager, statusBarFrame] };
+        if frame.size.height.is_finite() && frame.size.height > 0.0 {
+            frame.size.height as f32
+        } else {
+            0.0
+        }
     }
 }
 
@@ -1242,11 +1293,27 @@ impl NativeWindow for UIKitWindow {
 
     fn window_state(&self) -> WindowState {
         let safe = self.view.safeAreaInsets();
+        let bounds = self.view.bounds();
+        let landscape = bounds.size.width > bounds.size.height;
         let edges = |top: f64, right: f64, bottom: f64, left: f64| EdgeInsets { top: top as f32, right: right as f32, bottom: bottom as f32, left: left as f32 };
         let safe_area = edges(safe.top, safe.right, safe.bottom, safe.left);
-        let keyboard = EdgeInsets { bottom: self.view.ivars().keyboard.get() as f32, ..EdgeInsets::default() };
+        let keyboard = self.view.ivars().keyboard.get() as f32;
+        let status_bar_h = self.status_bar_height();
+        let insets = match self.window.windowScene() {
+            Some(scene) => {
+                let screen = scene.screen().bounds();
+                let phone = FormFactor::from_smallest_display_width(screen.size.width.min(screen.size.height) as f32) == FormFactor::Phone;
+                let orientation = self.interface_orientation().unwrap_or(1);
+                crate::insets::uikit_window_insets(phone, orientation, landscape, safe_area, keyboard, status_bar_h)
+            }
+            None => {
+                let phone = FormFactor::from_smallest_display_width(bounds.size.width.min(bounds.size.height) as f32) == FormFactor::Phone;
+                let orientation = if landscape { 3 } else { 1 };
+                crate::insets::uikit_window_insets(phone, orientation, landscape, safe_area, keyboard, status_bar_h)
+            }
+        };
         WindowState {
-            insets: WindowInsets { safe_area, cutout: self.cutout(safe_area), keyboard, ..WindowInsets::default() },
+            insets,
             maximized: false,
             fullscreen: true,
             tiled: NATIVE_FRAME,
@@ -1255,7 +1322,16 @@ impl NativeWindow for UIKitWindow {
         }
     }
 
-    fn apply(&self, _command: &ShellCmd) {}
+    fn apply(&self, command: &ShellCmd) {
+        if let ShellCmd::SetSystemBars(bars) = *command
+            && let Some(visibility_changed) = self.input.controller.set_system_bars(bars)
+        {
+            self.input.controller.refresh_system_overlays_animated(true);
+            if visibility_changed {
+                shell::layout_changed();
+            }
+        }
+    }
 
     fn set_cursor(&self, _icon: CursorIcon) {}
 
@@ -1679,6 +1755,16 @@ mod tests {
         assert_eq!(deferred, ui_rect_edge(expected.deferred_screen_edges));
         assert!(!deferred.contains(UIRectEdge::Bottom));
         assert!(vc.respondsToSelector(sel!(viewDidAppear:)));
+        assert_eq!(vc.preferredStatusBarUpdateAnimation(), UIStatusBarAnimation::Fade);
+        assert_eq!(controller.set_system_bars(SystemBars { status_visible: true, light_icons: true }), Some(true));
+        #[allow(deprecated)]
+        assert!(!vc.prefersStatusBarHidden());
+        assert_eq!(vc.preferredStatusBarStyle(), UIStatusBarStyle::LightContent);
+        assert_eq!(controller.set_system_bars(SystemBars { status_visible: true, light_icons: false }), Some(false));
+        assert_eq!(vc.preferredStatusBarStyle(), UIStatusBarStyle::DarkContent);
+        assert_eq!(controller.set_system_bars(SystemBars { status_visible: false, light_icons: false }), Some(true));
+        #[allow(deprecated)]
+        assert!(vc.prefersStatusBarHidden());
         controller.refresh_system_overlays();
     }
 

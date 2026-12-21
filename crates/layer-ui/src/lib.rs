@@ -49,9 +49,10 @@ pub use phone::{
     PhoneGridLayout, PhoneGridTile, PhoneLayout, PhoneMenu, PhoneMenuClose, PhoneMenuEllipsis,
     PhoneMenuNavigation, PhoneMenuPageView, PhoneMenuRoute, PhoneMenuRow, PhoneMenuSwitcher,
     PhoneMenuView, PhonePagerNeighbors, PhonePagerPending, PhoneSheetKind, PhoneSheetLayout,
-    PhoneSheetPolicy, PhoneState, PhoneTileKind, PhoneTileView, PhoneWorkspaceSwitchEvent,
-    PhoneWorkspaceSwitchOutcome, phone_grid_cell_position, phone_grid_shape, phone_pager_eligible,
-    phone_pager_neighbors, phone_window,
+    PhoneSheetPolicy, PhoneState, PhoneTileKind, PhoneTileView, PhoneWindowInsets,
+    PhoneWindowMetrics, PhoneWorkspaceSwitchEvent, PhoneWorkspaceSwitchOutcome, SystemBars,
+    phone_grid_cell_position, phone_grid_shape, phone_pager_eligible, phone_pager_neighbors,
+    phone_window,
 };
 pub use document_tabs::{DocumentTabDrag, DocumentTabHit, DocumentTabSlide, DocumentTabs};
 mod document_sessions;

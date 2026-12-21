@@ -265,6 +265,7 @@ impl ShellState {
                     corners_px: self.view.corners_px,
                     system_gestures_px: self.view.system_gestures_px,
                     system_bars_visible: self.view.system_bars_visible,
+                    status_bar_top_px: self.view.status_bar_top_px,
                 },
                 scale,
             ),
@@ -323,6 +324,7 @@ impl ShellState {
                     self.last_exclusion_scale = scale;
                     self.host.set_system_gesture_exclusions(&self.last_exclusions, scale);
                 }
+                ShellCmd::SetSystemBars(bars) => self.host.set_system_bars(bars),
                 ShellCmd::Minimize
                 | ShellCmd::Maximize
                 | ShellCmd::Unmaximize
