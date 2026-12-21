@@ -476,6 +476,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         }.map(|()| { self.objects.changed = true; self.refresh_document(); }))
     }
     pub(super) fn object_tool(&mut self, tool: LayerCanvasTool) -> Result<(), String> {
+        if self.layer_interaction.tool != tool {
+            self.vector_moves.clear_click();
+            self.vector_points.clear_click();
+        }
         self.layer_interaction.tool = tool;
         self.state.layer_tools.tool = tool;
         self.layer_interaction.changed = true;

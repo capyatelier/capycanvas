@@ -3803,6 +3803,7 @@ impl OwnerLoopState {
             }
             OwnerMsg::CanvasGeometry { layout } => {
                 self.rt.shared.composed_chrome.set_canvas_idle(self.rt.is_canvas_idle() || self.rt.canvas_stopped);
+                self.rt.session.set_mouse_double_click_ns(layout.double_click.interval_ns);
                 if !layout.configured || self.rt.configured_geometry && layout.geometry_epoch <= self.rt.geometry_epoch { return; }
                 let scale = OutputScale::new(layout.scale);
                 let epoch_changed = self.rt.geometry_epoch != layout.geometry_epoch;
@@ -12756,5 +12757,34 @@ mod tests {
         assert_eq!(owner.state().camera.viewport, portrait);
         assert_eq!(owner.state().camera.zoom, base_camera.zoom);
         assert!(angle_matches(owner.state().camera.rotation, returned_camera.rotation - std::f32::consts::FRAC_PI_2));
+    }
+
+    #[test]
+    fn canvas_geometry_forwards_shell_mouse_double_click_interval_to_session() {
+        let size = [800u32, 600];
+        let mut owner = super::fixture::OwnerFixture::unconfigured(size);
+        assert_eq!(owner.session().mouse_double_click_ns(), None);
+        let send_layout = |owner: &mut super::fixture::OwnerFixture, epoch: u64, configured: bool, interval_ns: u64| {
+            owner.send(OwnerMsg::CanvasGeometry {
+                layout: Arc::new(ctk_runtime::state::ShellLayout {
+                    geometry_epoch: epoch,
+                    size: SurfaceSize::Logical(size),
+                    scale: 1.0,
+                    configured,
+                    double_click: ctk::DoubleClickPolicy { interval_ns, distance: 8.0 },
+                    ..Default::default()
+                }),
+            });
+            owner.deliver();
+        };
+
+        send_layout(&mut owner, 1, true, 420_000_000);
+        assert_eq!(owner.session().mouse_double_click_ns(), Some(420_000_000));
+
+        send_layout(&mut owner, 1, true, 600_000_000);
+        assert_eq!(owner.session().mouse_double_click_ns(), Some(600_000_000));
+
+        send_layout(&mut owner, 99, false, 510_000_000);
+        assert_eq!(owner.session().mouse_double_click_ns(), Some(510_000_000));
     }
 }

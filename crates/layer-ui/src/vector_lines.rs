@@ -297,7 +297,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let local = [point[0] - offset[0], point[1] - offset[1]];
                 let mode = self.state.settings.vector_eraser.mode();
                 let radius = if self.state.settings.vector_eraser == VectorEraser::ToIntersection {
-                    super::vector_moves::HIT_SLOP * self.document_per_surface_pixel()
+                    super::vector_moves::JOIN_TOLERANCE_PX * self.document_per_surface_pixel()
                 } else {
                     f64::from(self.engine.configured_brush().diameter).max(1.) * 0.5
                 };

@@ -4,8 +4,6 @@ use layer_engine::SampleFlags;
 use layer_render::CursorSegment;
 use std::sync::Arc;
 
-const CLOSE_REACH: f64 = 6.;
-
 #[derive(Clone)]
 struct Draft { layer: OccurrenceHandle, paint: Option<SourceTarget>, origin: [f64; 2], anchors: Vec<Anchor>, dragging: bool, handle_drag: bool, continues: Option<(PathItem, [f64; 2], bool)> }
 
@@ -69,7 +67,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             PenPhase::Down => {
                 if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
                 if self.vector_paths.draft.as_ref().is_some_and(|draft| draft.layer != layer) { self.cancel_vector_path(); }
-                let reach = CLOSE_REACH * self.document_per_surface_pixel();
+                let reach = self.vector_pick_reach(event.tool);
                 let near = |p: [f64; 2]| (p[0] - point[0]).hypot(p[1] - point[1]) <= reach;
                 let first = self.vector_paths.draft.as_ref().filter(|draft| draft.anchors.len() >= 2).map(|draft| draft.continues.as_ref().map_or(draft.anchors[0].point(), |(_, far, _)| *far));
                 if first.is_some_and(near) {
@@ -100,13 +98,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             PenPhase::Move | PenPhase::Up => {
                 let alt = self.interaction.modifiers.alt;
-                let reach = CLOSE_REACH * self.document_per_surface_pixel();
+                let threshold = self.vector_drag_threshold();
                 let Some(draft) = self.vector_paths.draft.as_mut().filter(|draft| draft.dragging) else { return Ok(true) };
                 draft.dragging = event.phase == PenPhase::Move;
                 let last = draft.anchors.last_mut().unwrap();
                 let at = last.point();
                 let out = [point[0] - at[0], point[1] - at[1]];
-                draft.handle_drag |= out[0].hypot(out[1]) > reach * 0.5;
+                draft.handle_drag |= out[0].hypot(out[1]) > threshold;
                 if draft.handle_drag {
                     *last = if alt { Anchor::new(at, last.in_handle(), out, AnchorKind::CORNER) } else { Anchor::new(at, [-out[0], -out[1]], out, AnchorKind::SYMMETRIC) };
                 }
@@ -240,7 +238,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let (Some(last), false, Some(event)) = (draft.anchors.last(), draft.dragging, self.cursor.event) {
             let to = self.state.camera.input_transform().map(event.surface_position);
             let raw = [f64::from(to.x) - ox, f64::from(to.y) - oy];
-            let reach = CLOSE_REACH * self.document_per_surface_pixel();
+            let reach = self.vector_pick_reach(event.tool);
             let close_target = (draft.anchors.len() >= 2).then(|| {
                 draft.continues.as_ref().map_or((draft.anchors[0].point(), draft.anchors[0].incoming()), |(_, far, _)| (*far, *far))
             });

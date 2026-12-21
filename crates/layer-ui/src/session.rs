@@ -383,6 +383,7 @@ pub struct UiSession<R: CanvasRenderer> {
     vector_moves: vector_moves::VectorMoves,
     vector_paths: vector_paths::VectorPaths,
     vector_points: vector_points::VectorPoints,
+    mouse_double_click_ns: Option<u64>,
     figure_options: figures::FigureOptions,
     brush_settings: Option<crate::brush_settings::BrushSettingsSession>,
     drawer_pickers: std::collections::BTreeMap<DrawerPicker, tool_slots::DrawerPickerState>,
@@ -706,6 +707,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             vector_moves: Default::default(),
             vector_paths: Default::default(),
             vector_points: Default::default(),
+            mouse_double_click_ns: None,
             figure_options: Default::default(),
             brush_settings: None,
             drawer_pickers: Default::default(),
@@ -2150,6 +2152,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(crate) fn surface_scale(&self) -> f32 {
         self.logical_viewport.map_or(1., |v| (self.state.camera.viewport[0] as f32 / v[0]).max(f32::EPSILON))
+    }
+    pub fn set_mouse_double_click_ns(&mut self, interval_ns: u64) {
+        self.mouse_double_click_ns = Some(interval_ns);
+    }
+    pub fn mouse_double_click_ns(&self) -> Option<u64> {
+        self.mouse_double_click_ns
     }
     pub(crate) fn document_scale(&self) -> f32 {
         self.state.camera.zoom / self.surface_scale()
