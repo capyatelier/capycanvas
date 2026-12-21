@@ -1573,6 +1573,7 @@ pub enum ColorSampleSource {
     Composite,
     /// Raw paint color, before layer opacity, masks and clipping.
     Source(SourceTarget),
+    TopLayer,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColorSampleArea {
@@ -1613,6 +1614,8 @@ pub struct ColorSampleRequest {
     /// Point sampling is exact. Transparent RGB has no weight.
     pub area: ColorSampleArea,
 }
+pub const LAYER_PICK_ALPHA: f32 = 0.05;
+
 #[derive(Clone, Copy, Debug)]
 pub struct ColorSample {
     pub request_id: u64,
@@ -1620,6 +1623,7 @@ pub struct ColorSample {
     /// Alpha zero means no paint at the requested point. View/output transforms
     /// never enter this sample.
     pub rgba: [f32; 4],
+    pub layer: Option<OccurrenceHandle>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

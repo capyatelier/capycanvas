@@ -25,6 +25,7 @@ shortcut-duplicate-layer = 레이어 복제
 shortcut-group-layers = 레이어 그룹화
 shortcut-select-layer-above = 위 레이어 선택
 shortcut-select-layer-below = 아래 레이어 선택
+shortcut-select-layer = 레이어 선택
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Shift

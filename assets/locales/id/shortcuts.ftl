@@ -51,6 +51,7 @@ shortcut-group-layers = Kelompokkan lapisan
 shortcut-select-layer-above = Pilih lapisan di atas
 
 shortcut-select-layer-below = Pilih lapisan di bawah
+shortcut-select-layer = Pilih lapisan
 
 shortcut-ctrl = Ctrl
 

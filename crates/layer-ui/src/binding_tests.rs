@@ -18,8 +18,8 @@ fn every_tool_brush_and_mode_can_be_held_by_a_button_or_modifier_key() {
     assert!(!view.shortcuts.iter().any(|r| r.id.starts_with("hold.") || r.id == "canvas.pan"));
     assert_eq!(view.shortcuts.iter().find(|r| r.id == "command.Hand").unwrap().shortcut, "H");
     assert_eq!(view.shortcut_page.categories[0].id, "Modifier keys");
-    assert_eq!(view.shortcut_page.categories[0].count, 8);
-    assert!(!view.shortcuts.iter().any(|row| row.id == "canvas.brush_size"));
+    assert_eq!(view.shortcut_page.categories[0].count, 9);
+    assert!(!view.shortcuts.iter().any(|row| row.id == "canvas.brush_size" || row.id == "canvas.pick_layer"));
     let modifiers: Vec<_> = view.shortcut_page.modifiers.iter().map(|m| (m.label.as_str(), m.action.as_str(), m.detail.as_str())).collect();
     assert_eq!(modifiers, [
         ("Space", "Pan", ""),
@@ -30,6 +30,7 @@ fn every_tool_brush_and_mode_can_be_held_by_a_button_or_modifier_key() {
         ("Alt+Space", "Zoom out", ""),
         ("Ctrl+Alt+Space", "Zoom out", ""),
         ("Ctrl+Alt", "Brush size", ""),
+        ("Ctrl+Shift", "Select layer", ""),
     ]);
 }
 

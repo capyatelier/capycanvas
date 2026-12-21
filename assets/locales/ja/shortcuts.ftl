@@ -25,6 +25,7 @@ shortcut-duplicate-layer = レイヤーを複製
 shortcut-group-layers = レイヤーをグループ化
 shortcut-select-layer-above = 上のレイヤーを選択
 shortcut-select-layer-below = 下のレイヤーを選択
+shortcut-select-layer = レイヤーを選択
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Shift

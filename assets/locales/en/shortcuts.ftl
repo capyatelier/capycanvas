@@ -25,6 +25,7 @@ shortcut-duplicate-layer = Duplicate layer
 shortcut-group-layers = Group layers
 shortcut-select-layer-above = Select layer above
 shortcut-select-layer-below = Select layer below
+shortcut-select-layer = Select layer
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Shift

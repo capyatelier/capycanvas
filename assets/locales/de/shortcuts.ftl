@@ -25,6 +25,7 @@ shortcut-duplicate-layer = Ebene duplizieren
 shortcut-group-layers = Ebenen gruppieren
 shortcut-select-layer-above = Ebene darüber auswählen
 shortcut-select-layer-below = Ebene darunter auswählen
+shortcut-select-layer = Ebene auswählen
 shortcut-ctrl = Strg
 shortcut-alt = Alt
 shortcut-shift = Umschalt

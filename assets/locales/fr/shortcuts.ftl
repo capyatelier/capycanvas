@@ -25,6 +25,7 @@ shortcut-duplicate-layer = Dupliquer le calque
 shortcut-group-layers = Regrouper les calques
 shortcut-select-layer-above = Sélectionner le calque supérieur
 shortcut-select-layer-below = Sélectionner le calque inférieur
+shortcut-select-layer = Sélectionner le calque
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Maj

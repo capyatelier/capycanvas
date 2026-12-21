@@ -199,7 +199,10 @@ The outline edge follows the pointer, changing the brush diameter by twice the
 horizontal drag divided by the zoom (one times the drag divided by the zoom in
 Krita Style). Brush size (start from smallest) starts from the smallest size and
 uses the straight drag distance in any direction at the same zoom-scaled rate.
-Escape puts the size back. Any key or button
+Escape puts the size back. Holding Ctrl+Shift and clicking picks the topmost
+visible layer whose pixels cover that point by at least 5% (Ctrl while using Move
+in Photoshop Style and Affinity Style; R in Krita Style, where Shift+Space still
+rotates). Any key or button
 can be a modifier key, alone or with Shift, Ctrl or Alt, including the right mouse
 button, letters, F13–F24, gamepad and tablet pad buttons. By default the right mouse
 button pans (and samples color in Clip Studio Paint Style); the middle button always

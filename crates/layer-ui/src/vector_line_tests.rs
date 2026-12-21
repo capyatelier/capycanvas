@@ -3809,7 +3809,7 @@ fn familiar_color_size_and_live_shape_controls_restyle_selected_vector_paths() {
     s.eyedropper.queue(layer_render::ColorSampleSource::Composite, [32, 32]);
     s.frame(10_000_000, 10_000_000).unwrap();
     let request = *s.renderer_mut().sample_requests.last().unwrap();
-    s.renderer_mut().sample_reply = Some(layer_render::ColorSample { request_id: request.request_id, rgba: picked_linear });
+    s.renderer_mut().sample_reply = Some(layer_render::ColorSample { request_id: request.request_id, rgba: picked_linear, layer: None });
     s.frame(20_000_000, 20_000_000).unwrap();
     assert_eq!(stroke_rgb(&path_by(&s, 1)), picked, "eyedropper recolors selection");
 
@@ -3820,7 +3820,7 @@ fn familiar_color_size_and_live_shape_controls_restyle_selected_vector_paths() {
     s.input(pointer_input(99, ContactPhase::Down, PointerKind::Pen, PointerButton::Primary, [p.x, p.y], 25)).unwrap();
     s.frame(30_000_000, 30_000_000).unwrap();
     let req2 = *s.renderer_mut().sample_requests.last().unwrap();
-    s.renderer_mut().sample_reply = Some(layer_render::ColorSample { request_id: req2.request_id, rgba: temp_linear });
+    s.renderer_mut().sample_reply = Some(layer_render::ColorSample { request_id: req2.request_id, rgba: temp_linear, layer: None });
     s.frame(40_000_000, 40_000_000).unwrap();
     s.input(pointer_input(99, ContactPhase::Up, PointerKind::Pen, PointerButton::Primary, [p.x, p.y], 45)).unwrap();
     s.frame(50_000_000, 50_000_000).unwrap();

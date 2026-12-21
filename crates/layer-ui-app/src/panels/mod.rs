@@ -766,7 +766,8 @@ impl PanelRegistry {
 
     pub(crate) fn sync_mounts(
         &mut self, mounts: &MountRegistry<ComponentKey>, keys: &[ComponentKey],
-        snapshot: Option<&UiSnapshot>, scale: f32, preferred_rename_mount: Option<MountId>, drawers: &[crate::drawers::PresentedDrawer],
+        snapshot: Option<&UiSnapshot>, scale: f32, preferred_rename_mount: Option<MountId>,
+        (drawers, resolved): (&[crate::drawers::PresentedDrawer], Option<&layer_ui::ResolvedLayout>),
     ) {
         let rename_requested = snapshot.is_some_and(|s| s.document.layer_tools.rename_layer.is_some());
         let had_layers = rename_requested && self.instances.values().any(|i| i.panel == Panel::Layers);
@@ -842,6 +843,17 @@ impl PanelRegistry {
             for instance in self.instances.values_mut() {
                 let PanelBody::Layers(layers) = &mut instance.body else { continue };
                 let (metrics, list) = match instance.slot {
+                    PanelSlot::Group(id) => (
+                        CAPY_METRICS,
+                        resolved.and_then(|res| res.groups.iter().find(|g| g.id == id)).map(|g| {
+                            let body = layer_ui_kit::components::surface::dock_body_rect(
+                                layer_ui_kit::bounds_to_rect(g.bounds),
+                                g.tabs_visible,
+                                &CAPY_METRICS,
+                            );
+                            layer_ui_kit::components::panel_layout::LayerPanelLayout::new(body, false, &CAPY_METRICS).list
+                        }),
+                    ),
                     PanelSlot::Bubble(id) => (
                         CAPY_METRICS,
                         snap.bubbles.iter().find(|bubble| bubble.view.id == id).and_then(|bubble| bubble.view.card.as_ref()).map(|card| {

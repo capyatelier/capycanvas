@@ -219,7 +219,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mode = if button == PointerButton::Pan { NavigationMode::Pan }
             else { self.navigation_mode().unwrap_or_default() };
         let brush_size = if mode.resizes_brush() { self.begin_brush_size_drag() } else {
-            self.remember_view();
+            if mode != NavigationMode::PickLayer { self.remember_view(); }
             None
         };
         let mut zoom = self.state.settings.zoom_tool;
@@ -240,6 +240,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn navigate_pointer(&mut self, contact: &mut NavigationContact, previous: [f32; 2],
         phase: ContactPhase, position: [f32; 2]) -> Result<UiChange, String> {
         if contact.mode.resizes_brush() { return self.drag_brush_size(contact, phase, position); }
+        if contact.mode == NavigationMode::PickLayer {
+            return Ok(if phase == ContactPhase::Up { self.request_layer_pick_at(position) } else { UiChange::default() });
+        }
         if phase == ContactPhase::Cancel { return Ok(self.changed(regions::CAMERA, true)); }
         if phase == ContactPhase::Down { return Ok(UiChange::default()); }
         let dpi = self.logical_viewport.map_or(1., |v| self.state.camera.viewport[0] as f32 / v[0]);
@@ -279,7 +282,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
                     self.navigation_gesture(center, center, 1., delta, true)
                 }
-                NavigationMode::BrushSize | NavigationMode::BrushSizeFromSmallest => Ok(UiChange::default()),
+                NavigationMode::BrushSize | NavigationMode::BrushSizeFromSmallest | NavigationMode::PickLayer => Ok(UiChange::default()),
             };
         }
         if phase != ContactPhase::Up { return Ok(UiChange::default()); }
@@ -291,6 +294,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             return self.gesture(from, to, scale, 0.);
         }
         Ok(UiChange::default())
+    }
+    fn request_layer_pick_at(&mut self, position: [f32; 2]) -> UiChange {
+        let [dx, dy] = self.state.camera.surface_to_document64(position.map(f64::from));
+        let [w, h] = self.engine.document().composition().size;
+        if dx.is_finite() && dy.is_finite() && dx >= 0. && dy >= 0. && dx < f64::from(w) && dy < f64::from(h) {
+            self.eyedropper.queue_layer_pick([dx.floor() as u32, dy.floor() as u32]);
+            return self.changed(0, true);
+        }
+        UiChange::default()
     }
     pub(super) fn cancel_navigation_contact(&mut self) -> Result<UiChange, String> {
         let Some(contact) = self.interaction.pointer.and_then(|pointer| pointer.navigation) else { return Ok(UiChange::default()) };

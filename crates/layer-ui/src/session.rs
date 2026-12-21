@@ -1934,7 +1934,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let finger_pan = kind == PointerKind::Touch && self.finger_mode() == FingerDrawing::MoveCanvas;
                 let navigation_contact = kind == PointerKind::Touch && !finger_pan
                     && phase == ContactPhase::Down && self.interaction.pointer.is_none() && !self.touch.is_active()
-                    && (matches!(self.navigation_mode(), Some(NavigationMode::Zoom | NavigationMode::ZoomOut | NavigationMode::Rotate))
+                    && (matches!(self.navigation_mode(), Some(NavigationMode::Zoom | NavigationMode::ZoomOut | NavigationMode::Rotate | NavigationMode::PickLayer))
                         || (self.finger_drawing() && self.navigation_mode().is_some()));
                 let transform_contact = kind == PointerKind::Touch
                     && (self.interaction.pointer.is_some_and(|contact| contact.id == id && contact.kind == kind)
@@ -6550,17 +6550,37 @@ impl<R: CanvasRenderer> UiSession<R> {
         changed |= self.poll_targeted_curve();
         let before_colors = self.vector_color_snapshot();
         if !self.engine.has_pending_document_edits()
-            && let Some(color) = self.eyedropper.poll(self.engine.backend_mut(), sample_space)? {
-            if self.eyedropper.picking.previous.is_some() {
-                self.state.color_picker.preview = Some(color);
-                changed |= regions::COLOR_PREVIEW;
-            } else if !self.eyedropper.preview_only {
-                let before = self.paint_before();
-                self.state.colors.set_color(color)?;
-                self.record_paint(before, false);
-                self.state.brush.color = self.state.colors.preview(self.state.colors.definition());
-                self.apply_brush()?;
-                changed |= regions::BRUSH;
+            && let Some(outcome) = self.eyedropper.poll(self.engine.backend_mut(), sample_space)?
+        {
+            match outcome {
+                crate::eyedropper::SampleOutcome::Color(color) => {
+                    if self.eyedropper.picking.previous.is_some() {
+                        self.state.color_picker.preview = Some(color);
+                        changed |= regions::COLOR_PREVIEW;
+                    } else if !self.eyedropper.preview_only {
+                        let before = self.paint_before();
+                        self.state.colors.set_color(color)?;
+                        self.record_paint(before, false);
+                        self.state.brush.color = self.state.colors.preview(self.state.colors.definition());
+                        self.apply_brush()?;
+                        changed |= regions::BRUSH;
+                    }
+                }
+                crate::eyedropper::SampleOutcome::Layer(Some(handle))
+                    if self.engine.document().scene().occurrence(handle).is_some()
+                        && self.require_idle().is_ok() =>
+                {
+                    let mut parent = self.engine.document().scene().parent(handle);
+                    while let Some(group) = parent {
+                        self.layer_interaction.collapsed.remove(&group);
+                        parent = self.engine.document().scene().parent(group);
+                    }
+                    self.layer_action(LayerAction::Select { id: occurrence_token(handle), mask: false })?;
+                    self.refresh_document();
+                    self.refresh_commands();
+                    changed |= regions::DOCUMENT | regions::BRUSH | regions::COMMANDS;
+                }
+                crate::eyedropper::SampleOutcome::Layer(_) => {}
             }
         }
         if self.eyedropper.calibration.is_none() && self.eyedropper.picking.previous.is_some() && !self.eyedropper.busy()
@@ -12923,14 +12943,14 @@ mod tests {
         assert_eq!(s.state.color_picker.sample_width, 5);
         assert!(s.dispatch(UiAction::SetColorSampleSize { width: 4 }).is_err());
         let color = s.state.colors.rgba();
-        s.renderer_mut().sample_reply = Some(ColorSample { request_id: old.request_id, rgba: [1.; 4] });
+        s.renderer_mut().sample_reply = Some(ColorSample { request_id: old.request_id, rgba: [1.; 4], layer: None });
         s.eyedropper.queue(ColorSampleSource::Composite, [32, 32]);
         s.frame(2, 2).unwrap();
         assert_eq!(s.state.colors.rgba(), color);
         let next = *s.renderer_mut().sample_requests.last().unwrap();
         assert_eq!(next.area, ColorSampleArea::Circle5);
         assert_ne!(next.request_id, old.request_id);
-        s.renderer_mut().sample_reply = Some(ColorSample { request_id: next.request_id, rgba: [0.25, 0.5, 0.75, 0.2] });
+        s.renderer_mut().sample_reply = Some(ColorSample { request_id: next.request_id, rgba: [0.25, 0.5, 0.75, 0.2], layer: None });
         s.frame(3, 3).unwrap();
         assert_eq!(s.state.colors.rgba(), color);
         assert!(s.state.color_picker.preview.is_some());

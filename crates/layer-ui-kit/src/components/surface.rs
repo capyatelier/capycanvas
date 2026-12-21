@@ -210,6 +210,14 @@ pub fn glass_surface<T, O>(
     ctx.glass_surface(rect, radii, shape, style, mode);
 }
 
+pub fn dock_body_rect(rect: Rect, tabs_visible: bool, metrics: &crate::CapyMetrics) -> Rect {
+    if tabs_visible {
+        Rect::new(rect.x, rect.y + metrics.tab_bar_height, rect.width, (rect.height - metrics.tab_bar_height).max(0.))
+    } else {
+        rect
+    }
+}
+
 pub fn dock_panel_shell<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, class: CapySurface,
     geometry: (Rect, Radii), mode: GlassMode, tabs_visible: bool, cutouts: &[ShadowCutout],
@@ -226,8 +234,7 @@ fn dock_panel_shell_with_style<T, O>(
         ctx.glass_surface_with_cutout(rect, radii, ShapeKind::Squircle, style, mode, cutouts);
         return rect;
     }
-    let tab_bar_height = theme.metrics.tab_bar_height;
-    let body_rect = Rect::new(rect.x, rect.y + tab_bar_height, rect.width, (rect.height - tab_bar_height).max(0.));
+    let body_rect = dock_body_rect(rect, true, &theme.metrics);
     ctx.record_damage(rect);
     let body_radii = Radii::new(0.0, 0.0, radii.0[2], radii.0[3]);
     if style.shadow.blur_radius > 0.0 && style.shadow.color.0[3] > 0.0 {

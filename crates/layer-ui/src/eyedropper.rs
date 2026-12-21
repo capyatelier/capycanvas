@@ -78,22 +78,28 @@ pub(crate) struct Eyedropper {
     pub preview_only: bool,
     pub sample: Option<RgbColor>,
     generation: u64,
+    layer_pick_id: Option<u64>,
     last: Option<(ColorSampleSource, [u32; 2])>,
     queued: Option<ColorSampleRequest>,
     pending: bool,
 }
+pub(crate) enum SampleOutcome {
+    Color(RgbColor),
+    Layer(Option<layer_core::OccurrenceHandle>),
+}
 impl Eyedropper {
     pub fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.layer_pick_id = None;
         self.last = None;
         self.sample = None;
         self.queued = None;
-        // Still drain an accepted request, but never apply its stale result.
     }
     pub fn queue(&mut self, source: ColorSampleSource, position: [u32; 2]) {
         if self.last == Some((source, position)) {
             return;
         }
+        self.layer_pick_id = None;
         self.sample = None;
         self.last = Some((source, position));
         self.queued = Some(ColorSampleRequest {
@@ -101,6 +107,18 @@ impl Eyedropper {
             source,
             position,
             area: self.area,
+        });
+    }
+    pub fn queue_layer_pick(&mut self, position: [u32; 2]) {
+        self.generation = self.generation.wrapping_add(1);
+        self.last = None;
+        self.sample = None;
+        self.layer_pick_id = Some(self.generation);
+        self.queued = Some(ColorSampleRequest {
+            request_id: self.generation,
+            source: ColorSampleSource::TopLayer,
+            position,
+            area: ColorSampleArea::Point,
         });
     }
     pub fn renderer_replaced(&mut self) {
@@ -114,22 +132,27 @@ impl Eyedropper {
         &mut self,
         renderer: &mut R,
         space: RgbSpace,
-    ) -> Result<Option<RgbColor>, String> {
+    ) -> Result<Option<SampleOutcome>, String> {
         if !self.busy() {
             return Ok(None);
         }
-        let mut color = None;
+        let mut outcome = None;
         if let Some(result) = renderer.take_color_sample() {
             self.pending = false;
             let sample = result.map_err(|e| e.to_string())?;
             if sample.request_id == self.generation {
-                self.sample = None;
-            }
-            if sample.request_id == self.generation && sample.rgba[3] > 0.0 {
-                let [r, g, b, _] = sample.rgba;
-                // Pick paint color, not the existing pixel's transparency.
-                // Samples are straight document-linear, including extended RGB.
-                color = Some(RgbColor::from_linear(space, [r, g, b, 1.])?);
+                if self.layer_pick_id == Some(sample.request_id) {
+                    self.layer_pick_id = None;
+                    outcome = Some(SampleOutcome::Layer(sample.layer));
+                } else {
+                    self.sample = None;
+                    if sample.rgba[3] > 0.0 {
+                        let [r, g, b, _] = sample.rgba;
+                        let color = RgbColor::from_linear(space, [r, g, b, 1.])?;
+                        self.sample = Some(color);
+                        outcome = Some(SampleOutcome::Color(color));
+                    }
+                }
             }
         }
         if !self.pending
@@ -141,10 +164,7 @@ impl Eyedropper {
             self.queued = None;
             self.pending = true;
         }
-        if let Some(color) = color {
-            self.sample = Some(color);
-        }
-        Ok(color)
+        Ok(outcome)
     }
 }
 

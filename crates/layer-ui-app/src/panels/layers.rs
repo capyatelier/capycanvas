@@ -1473,5 +1473,17 @@ mod tests {
         let _ = host.build_scene(VIEWPORT, 1., Some(false), now + 40);
         let after_scroll = host.scroll_offset(scroll_key);
         assert!(after_scroll > before_scroll, "touch drag starting on an eye must scroll the list: {before_scroll} -> {after_scroll}");
+
+        let bottom_handle = session.engine().document().scene().order().iter().rev()
+            .copied().find(|&h| !layer_core::paper::is_paper_layer(session.engine().document().scene(), h)).unwrap();
+        let scroll_before_pick = host.scroll_offset(scroll_key);
+        session.dispatch(UiAction::Layer {
+            action: LayerAction::Select { id: layer_ui::occurrence_token(bottom_handle), mask: false },
+        }).unwrap();
+        seq += 1;
+        snap = crate::tests::snap_from(&mut session, Some(&snap), seq);
+        now += 1_000_000;
+        present(&mut host, &snap, seq, now);
+        assert!(host.scroll_offset(scroll_key) > scroll_before_pick, "selecting a low layer scrolls the list to reveal it");
     }
 }

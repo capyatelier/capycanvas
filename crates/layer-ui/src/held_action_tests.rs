@@ -601,7 +601,7 @@ fn right_mouse_button_runs_modifier_actions_and_falls_back_to_pan() {
         mouse(&mut s, ContactPhase::Up, PointerButton::Secondary, [200., 200.]);
         s.frame(1, 1).unwrap();
         let req = s.engine.backend().sample_requests.last().unwrap().request_id;
-        s.engine.backend_mut().sample_reply = Some(layer_render::ColorSample { request_id: req, rgba: [0.2, 0.7, 0.3, 1.0] });
+        s.engine.backend_mut().sample_reply = Some(layer_render::ColorSample { request_id: req, rgba: [0.2, 0.7, 0.3, 1.0], layer: None });
         s.frame(2, 2).unwrap();
         assert!(painting_with(&s, preset), "{platform:?}: releasing returns to the brush");
         let before = s.state.camera.translation;
@@ -615,7 +615,7 @@ fn right_mouse_button_runs_modifier_actions_and_falls_back_to_pan() {
         mouse(&mut s, ContactPhase::Up, PointerButton::Secondary, [200., 200.]);
         s.frame(3, 3).unwrap();
         let req = s.engine.backend().sample_requests.last().unwrap().request_id;
-        s.engine.backend_mut().sample_reply = Some(layer_render::ColorSample { request_id: req, rgba: [0.8, 0.1, 0.2, 1.0] });
+        s.engine.backend_mut().sample_reply = Some(layer_render::ColorSample { request_id: req, rgba: [0.8, 0.1, 0.2, 1.0], layer: None });
         s.frame(4, 4).unwrap();
         assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Hand);
 
@@ -679,5 +679,175 @@ fn right_mouse_button_runs_modifier_actions_and_falls_back_to_pan() {
         assert!(!s.is_erasing(), "{target}");
         assert_eq!(s.state.colors.slot, ColorSlot::Foreground, "{target}");
         assert!(!s.state.camera.flipped[0], "{target}");
+    }
+}
+
+#[test]
+fn select_layer_from_canvas_uses_one_request_expands_folders_and_follows_keymaps() {
+    let mouse = |s: &mut UiSession<Recorder>, phase, button, position| {
+        s.input(pointer_input(1, phase, PointerKind::Mouse, button, position, 1_000_000_000)).unwrap()
+    };
+    let select_keymap = |s: &mut UiSession<Recorder>, id: &str| {
+        let mut settings = s.state.settings.clone();
+        crate::keymaps::select(&mut settings, id).unwrap();
+        s.apply_settings(settings).unwrap();
+    };
+    for platform in Platform::ALL {
+        let mut s = session(platform);
+        let primary = if platform.apple() { "Meta_L" } else { "Control_L" };
+        let bottom = s.engine.document().working.occurrence.unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::New { group: true, clipped: false } }).unwrap();
+        let group = s.engine.document().working.occurrence.unwrap();
+        invoke(&mut s, CommandId::AddLayer);
+        let nested = s.engine.document().working.occurrence.unwrap();
+        s.dispatch(UiAction::Layer {
+            action: LayerAction::Reparent { id: occurrence_token(nested), parent: Some(occurrence_token(group)), index: 0 },
+        }).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Lock { id: occurrence_token(nested), value: true } }).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Collapse { id: occurrence_token(group) } }).unwrap();
+        s.dispatch(UiAction::Layer { action: LayerAction::Select { id: occurrence_token(bottom), mask: false } }).unwrap();
+        assert!(s.layer_interaction.collapsed.contains(&group));
+
+        let checkpoint = s.engine.checkpoint();
+        let camera = s.state.camera.clone();
+        let cmd_shift = Modifiers { command: true, shift: true, alt: false };
+        held_key(&mut s, primary, true, Modifiers { command: true, ..Modifiers::default() });
+        held_key(&mut s, "Shift_L", true, cmd_shift);
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::PickLayer), "{platform:?}");
+        assert_eq!(s.canvas_system_cursor(), crate::CanvasSystemCursor::Crosshair);
+
+        let down = mouse(&mut s, ContactPhase::Down, PointerButton::Primary, [500., 500.]);
+        assert!(down.handled && !down.paint);
+        let up = mouse(&mut s, ContactPhase::Up, PointerButton::Primary, [500., 500.]);
+        assert!(up.handled && up.change.canvas_wake);
+        assert!(s.eyedropper.busy());
+        s.frame(1, 1).unwrap();
+        assert_eq!(s.engine.backend().sample_requests.len(), 1, "{platform:?}: one request per click");
+        let req = s.engine.backend().sample_requests[0];
+        assert_eq!(req.source, layer_render::ColorSampleSource::TopLayer);
+        assert_eq!(req.area, layer_render::ColorSampleArea::Point);
+        assert_eq!(req.position, [500, 500]);
+
+        s.engine.backend_mut().sample_reply = Some(layer_render::ColorSample {
+            request_id: req.request_id.wrapping_add(99),
+            rgba: [0.; 4],
+            layer: Some(nested),
+        });
+        s.frame(2, 2).unwrap();
+        assert_eq!(s.engine.document().working.occurrence, Some(bottom), "{platform:?}: stale reply ignored");
+
+        mouse(&mut s, ContactPhase::Down, PointerButton::Primary, [500., 500.]);
+        mouse(&mut s, ContactPhase::Cancel, PointerButton::Primary, [500., 500.]);
+        mouse(&mut s, ContactPhase::Down, PointerButton::Primary, [-50., -50.]);
+        mouse(&mut s, ContactPhase::Up, PointerButton::Primary, [-50., -50.]);
+        s.frame(3, 3).unwrap();
+        assert_eq!(s.engine.backend().sample_requests.len(), 1, "{platform:?}: cancel and outside clicks send nothing");
+
+        mouse(&mut s, ContactPhase::Down, PointerButton::Primary, [500., 500.]);
+        mouse(&mut s, ContactPhase::Up, PointerButton::Primary, [500., 500.]);
+        s.frame(4, 4).unwrap();
+        let req2 = *s.engine.backend().sample_requests.last().unwrap();
+        s.engine.backend_mut().sample_reply = Some(layer_render::ColorSample {
+            request_id: req2.request_id,
+            rgba: [0.; 4],
+            layer: None,
+        });
+        s.frame(5, 5).unwrap();
+        assert_eq!(s.engine.document().working.occurrence, Some(bottom), "{platform:?}: empty pick keeps active layer");
+
+        mouse(&mut s, ContactPhase::Down, PointerButton::Primary, [500., 500.]);
+        mouse(&mut s, ContactPhase::Up, PointerButton::Primary, [500., 500.]);
+        s.frame(6, 6).unwrap();
+        let req3 = *s.engine.backend().sample_requests.last().unwrap();
+        s.engine.backend_mut().sample_reply = Some(layer_render::ColorSample {
+            request_id: req3.request_id,
+            rgba: [0.; 4],
+            layer: Some(nested),
+        });
+        s.frame(7, 7).unwrap();
+        assert_eq!(s.engine.document().working.occurrence, Some(nested), "{platform:?}: selects locked nested layer");
+        assert!(!s.layer_interaction.collapsed.contains(&group), "{platform:?}: expands collapsed ancestor");
+        assert_eq!(s.state.layer_tools.editing_layer.as_ref().map(|l| l.id), Some(occurrence_token(nested)));
+        assert_eq!(s.engine.checkpoint(), checkpoint);
+        assert_eq!(s.state.camera.view(), camera.view());
+        assert_eq!(s.engine.backend().dabs, 0);
+
+        held_key(&mut s, "Shift_L", false, Modifiers { command: true, ..Modifiers::default() });
+        held_key(&mut s, primary, false, Modifiers::default());
+        invoke(&mut s, CommandId::Undo);
+        let undone = s.engine.checkpoint();
+        held_key(&mut s, primary, true, Modifiers { command: true, ..Modifiers::default() });
+        held_key(&mut s, "Shift_L", true, cmd_shift);
+        assert!(held_key(&mut s, "z", true, cmd_shift).handled, "{platform:?}: Ctrl+Shift+Z still redoes");
+        assert_ne!(s.engine.checkpoint(), undone);
+        held_key(&mut s, "z", false, cmd_shift);
+        held_key(&mut s, "Shift_L", false, Modifiers { command: true, ..Modifiers::default() });
+        held_key(&mut s, primary, false, Modifiers::default());
+
+        let mut settings = s.state.settings.clone();
+        settings.hold_keys = Some(vec![
+            crate::HoldKey {
+                key: KeyChord { key: crate::shortcuts::RIGHT_MOUSE_BUTTON.into(), command: false, shift: false, alt: false },
+                actions: [(ToolCategory::Drawing, crate::shortcuts::PICK_LAYER.into())].into_iter().collect(),
+            },
+            crate::HoldKey {
+                key: KeyChord { key: "control".into(), command: false, shift: false, alt: false },
+                actions: [(ToolCategory::Drawing, crate::shortcuts::PICK_LAYER.into())].into_iter().collect(),
+            },
+        ]);
+        s.apply_settings(settings).unwrap();
+        let before_reqs = s.engine.backend().sample_requests.len();
+        mouse(&mut s, ContactPhase::Down, PointerButton::Secondary, [500., 500.]);
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::PickLayer));
+        mouse(&mut s, ContactPhase::Up, PointerButton::Secondary, [500., 500.]);
+        s.frame(8, 8).unwrap();
+        assert_eq!(s.engine.backend().sample_requests.len(), before_reqs + 1, "{platform:?}: right-button bound to Select layer");
+        let req4 = *s.engine.backend().sample_requests.last().unwrap();
+        s.engine.backend_mut().sample_reply = Some(layer_render::ColorSample {
+            request_id: req4.request_id,
+            rgba: [0.; 4],
+            layer: None,
+        });
+        s.frame(9, 9).unwrap();
+
+        let before_reqs = s.engine.backend().sample_requests.len();
+        held_key(&mut s, "Control_L", true, Modifiers::default());
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::PickLayer), "{platform:?}: custom bare Ctrl works with brush");
+        mouse(&mut s, ContactPhase::Down, PointerButton::Primary, [500., 500.]);
+        mouse(&mut s, ContactPhase::Up, PointerButton::Primary, [500., 500.]);
+        held_key(&mut s, "Control_L", false, Modifiers::default());
+        s.frame(10, 10).unwrap();
+        assert_eq!(s.engine.backend().sample_requests.len(), before_reqs + 1, "{platform:?}: custom bare Ctrl sends pick request");
+
+        for preset in ["photoshop", "affinity"] {
+            let mut s = session(platform);
+            select_keymap(&mut s, preset);
+            held_key(&mut s, "Control_L", true, Modifiers::default());
+            assert_ne!(s.navigation_mode(), Some(NavigationMode::PickLayer), "{platform:?} {preset}: Brush Ctrl is not PickLayer");
+            if preset == "affinity" {
+                assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move, "{platform:?}: Affinity Brush Ctrl holds Move");
+            }
+            held_key(&mut s, "Control_L", false, Modifiers::default());
+            invoke(&mut s, CommandId::Move);
+            held_key(&mut s, "Control_L", true, Modifiers::default());
+            assert_eq!(s.navigation_mode(), Some(NavigationMode::PickLayer), "{platform:?} {preset}: Move Ctrl picks layer");
+            held_key(&mut s, "Control_L", false, Modifiers::default());
+            invoke(&mut s, CommandId::Crop);
+            held_key(&mut s, "Control_L", true, Modifiers::default());
+            assert_ne!(s.navigation_mode(), Some(NavigationMode::PickLayer), "{platform:?} {preset}: Crop keeps Ctrl free");
+            held_key(&mut s, "Control_L", false, Modifiers::default());
+        }
+
+        let mut s = session(platform);
+        select_keymap(&mut s, "krita");
+        held_key(&mut s, "r", true, Modifiers::default());
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::PickLayer), "{platform:?}: Krita R holds PickLayer");
+        held_key(&mut s, "r", false, Modifiers::default());
+        assert_ne!(s.layer_interaction.tool, LayerCanvasTool::RotateView, "{platform:?}: Krita R does not activate RotateView");
+        held_key(&mut s, "Shift_L", true, Modifiers { shift: true, ..Modifiers::default() });
+        held_key(&mut s, " ", true, Modifiers { shift: true, ..Modifiers::default() });
+        assert_eq!(s.navigation_mode(), Some(NavigationMode::Rotate), "{platform:?}: Krita Shift+Space still rotates");
+        held_key(&mut s, " ", false, Modifiers { shift: true, ..Modifiers::default() });
+        held_key(&mut s, "Shift_L", false, Modifiers::default());
     }
 }

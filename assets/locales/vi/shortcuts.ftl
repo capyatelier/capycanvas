@@ -25,6 +25,7 @@ shortcut-duplicate-layer = Nhân bản lớp
 shortcut-group-layers = Nhóm lớp
 shortcut-select-layer-above = Chọn lớp phía trên
 shortcut-select-layer-below = Chọn lớp phía dưới
+shortcut-select-layer = Chọn lớp
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Shift

@@ -3,7 +3,7 @@
 //! Source-backed pixels use the bounded working cache; no paint materialization
 //! or full-image readback is needed.
 use super::*;
-use layer_render::{ColorSample, ColorSampleRequest, ColorSampleSource};
+use layer_render::{ColorSample, ColorSampleRequest, ColorSampleSource, LAYER_PICK_ALPHA};
 
 pub(super) struct ColorSampler {
     capture: artwork::Capture,
@@ -36,6 +36,17 @@ impl ColorSampler {
         (self.rx, self.lease) = (None, None);
         Some(result)
     }
+    fn buffer(&mut self, device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
+        if self.buffer.as_ref().is_some_and(|b| b.size() < capacity) { self.buffer = None; }
+        let buffer = self.buffer.get_or_insert_with(|| device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bounded artwork color sample"),
+            size: capacity,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })).clone();
+        self.account();
+        buffer
+    }
 }
 impl WgpuRasterizer {
     pub fn color_sample_pending(&self) -> bool {
@@ -55,7 +66,7 @@ impl WgpuRasterizer {
         let frame=self.artwork_frame.clone();
         let sampled: Vec<_> = match request.source {
             ColorSampleSource::Source(id) => vec![id],
-            ColorSampleSource::Composite => frame.iter().flat_map(|frame| frame.scene.view().targets().collect::<Vec<_>>()).collect(),
+            ColorSampleSource::Composite | ColorSampleSource::TopLayer => frame.iter().flat_map(|frame| frame.scene.view().targets().collect::<Vec<_>>()).collect(),
         };
         self.color_sampler.lease = Some(self.wet.lease(sampled));
         let encoded = self.encode_color_sample(request, frame);
@@ -72,11 +83,99 @@ impl WgpuRasterizer {
         self.color_sampler.take()
     }
 
+    fn has_content_at(&self, view: layer_core::SceneView<'_>, handle: OccurrenceHandle, [x, y]: [u32; 2]) -> bool {
+        if let Some(target) = view.source_target(handle) {
+            let offset = view.target_offset(target);
+            let [lx, ly] = [i64::from(x) - offset[0], i64::from(y) - offset[1]];
+            let [lw, lh] = view.local_extent(handle);
+            if lx < 0 || ly < 0 || lx >= i64::from(lw) || ly >= i64::from(lh) { return false; }
+            if self.watercolor_style(target).is_some() || self.has_preview_layer(target) || self.has_stamp_overlay(target) { return true; }
+            let tile = [(lx as u32) / PAGE_SIZE, (ly as u32) / PAGE_SIZE];
+            return view.paint_base(target).is_some_and(|base| source_access::paint_base_contains(base, tile))
+                || self.paint_layers.iter().any(|l| l.id == target && l.pages.iter().any(|p| p.coordinate == tile))
+                || self.native_color_tile(target, tile).map_or(true, |blob| blob.is_some());
+        }
+        view.vector_layer(handle).is_none_or(|v| v.paths().next().is_some())
+    }
+
+    fn encode_layer_pick(&mut self, request: ColorSampleRequest, frame: Option<Arc<artwork::Frame>>) -> Result<bool, GpuRasterError> {
+        let (request_id, [x, y]) = (request.request_id, request.position);
+        let extent = frame.as_ref().map_or(self.document_extent, |frame| frame.scene.view().composition().size);
+        let Some(frame) = frame.filter(|_| x < extent[0] && y < extent[1]) else {
+            let (tx, rx) = crate::frame_demand::Delivery::channel(self.device.loss());
+            let _ = tx.send(Ok(ColorSample { request_id, rgba: [0.; 4], layer: None }));
+            self.color_sampler.rx = Some(rx);
+            return Ok(true);
+        };
+        let view = frame.scene.view().with_scope(&SceneScope::All);
+        let candidates: Vec<(OccurrenceHandle, f32)> = view.order().iter().copied().filter_map(|handle| {
+            let occ = view.occurrence(handle)?;
+            if !occ.is_artwork() || occ.kind() == layer_core::LayerKind::Group || !view.visible(handle)
+                || layer_core::paper::is_paper_layer(view, handle)
+                || view.effect(handle).is_some_and(|e| e.program.kind != layer_core::EffectKind::Generator) { return None; }
+            let ancestor_opacity = std::iter::successors(view.parent(handle), |&p| view.parent(p))
+                .fold(1.0_f32, |acc, ancestor| acc * view.occurrence(ancestor).map_or(1., |o| o.opacity));
+            (occ.opacity * ancestor_opacity >= LAYER_PICK_ALPHA && self.has_content_at(view, handle, [x, y]))
+                .then_some((handle, ancestor_opacity))
+        }).collect();
+        if candidates.is_empty() {
+            let (tx, rx) = crate::frame_demand::Delivery::channel(self.device.loss());
+            let _ = tx.send(Ok(ColorSample { request_id, rgba: [0.; 4], layer: None }));
+            self.color_sampler.rx = Some(rx);
+            return Ok(true);
+        }
+        let capacity = candidates.len() as u64 * 256;
+        let buffer = self.color_sampler.buffer(&self.device, capacity);
+        let mut encoder = crate::submission::CommandEncoder::new(&self.device, &wgpu::CommandEncoderDescriptor { label: Some("artwork layer pick") });
+        self.drain_image_decodes(&mut encoder)?;
+        encoder.clear_buffer(&buffer, 0, None);
+        let region = PixelRect::new(x, y, x + 1, y + 1);
+        for (index, &(handle, _)) in candidates.iter().enumerate() {
+            let scope = SceneScope::Reference(handle);
+            let packet = FramePacket { scene: frame.scene.view().with_scope(&scope), ..frame.packet(extent) };
+            let mut capture = mem::take(&mut self.color_sampler.capture);
+            let result = capture.region(self, packet, region, [1, 1], &mut encoder);
+            self.color_sampler.capture = capture;
+            self.color_sampler.account();
+            if matches!(result, Err(GpuRasterError::NotReady | GpuRasterError::Waiting(_) | GpuRasterError::NotPublished)) {
+                self.uploads.finish(&encoder);
+                encoder.submit(&self.queue);
+                self.color_sampler.waiting = Some((request, Some(frame)));
+                return Ok(true);
+            }
+            let texture = result?.texture;
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d::ZERO, ..texture.as_image_copy() },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout { offset: index as u64 * 256, bytes_per_row: Some(256), ..Default::default() },
+                },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+        }
+        self.uploads.finish(&encoder);
+        encoder.submit(&self.queue);
+        let (tx, rx) = crate::frame_demand::Delivery::channel(self.device.loss());
+        crate::raster::map_then(&self.device, None, &buffer, capacity, move |data| {
+            let layer = candidates.iter().enumerate().find_map(|(index, &(handle, ancestor_opacity))| {
+                let offset = index * 256;
+                let alpha = f32::from_ne_bytes(data[offset + 12..offset + 16].try_into().unwrap()) * ancestor_opacity;
+                (alpha >= LAYER_PICK_ALPHA).then_some(handle)
+            });
+            Ok(ColorSample { request_id, rgba: [0.; 4], layer })
+        }, move |result| { let _ = tx.send(result); });
+        self.color_sampler.rx = Some(rx);
+        Ok(true)
+    }
+
     fn encode_color_sample(&mut self, request: ColorSampleRequest, frame: Option<Arc<artwork::Frame>>)
         -> Result<bool, GpuRasterError> {
         if self.wash_work.is_some() {
             self.color_sampler.waiting = Some((request, frame));
             return Ok(true);
+        }
+        if request.source == ColorSampleSource::TopLayer {
+            return self.encode_layer_pick(request, frame);
         }
         let request_id = request.request_id;
         let [x, y] = request.position;
@@ -87,6 +186,7 @@ impl WgpuRasterizer {
             let _ = tx.send(Ok(ColorSample {
                 request_id,
                 rgba: [0.;4],
+                layer: None,
             }));
             self.color_sampler.rx = Some(rx);
             return Ok(true);
@@ -100,27 +200,7 @@ impl WgpuRasterizer {
         let count = width * (bottom - top);
         let stride = 16;
         let capacity = u64::from(count * stride).div_ceil(256) * 256;
-        if self
-            .color_sampler
-            .buffer
-            .as_ref()
-            .is_some_and(|b| b.size() < capacity)
-        {
-            self.color_sampler.buffer = None;
-        }
-        let buffer = self
-            .color_sampler
-            .buffer
-            .get_or_insert_with(|| {
-                self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("bounded artwork color sample"),
-                    size: capacity,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                })
-            })
-            .clone();
-        self.color_sampler.account();
+        let buffer = self.color_sampler.buffer(&self.device, capacity);
         let mut encoder = crate::submission::CommandEncoder::new(
             &self.device,
             &wgpu::CommandEncoderDescriptor {
@@ -175,6 +255,7 @@ impl WgpuRasterizer {
                         }
                         (result?.uncertified().texture, [tx * PAGE_SIZE, ty * PAGE_SIZE])
                     }
+                    ColorSampleSource::TopLayer => unreachable!(),
                 };
                 for row in y0..y1 {
                     encoder.copy_texture_to_buffer(
@@ -244,7 +325,7 @@ impl WgpuRasterizer {
                 } else {
                     [0.; 4]
                 };
-                Ok(ColorSample { request_id, rgba })
+                Ok(ColorSample { request_id, rgba, layer: None })
             },
             move |result| {
                 let _ = tx.send(result);
@@ -316,5 +397,66 @@ mod tests {
             if let Some(sample)=tick(&mut r,demand) {break sample;}
         };
         assert_eq!(sample.request_id,5);
+    }
+
+    #[test]
+    fn top_layer_pick_respects_order_masks_groups_locks_paper_and_alpha_threshold() {
+        use layer_core::{PortableId, authored::{Occurrence, OccurrenceContent}};
+        let extent = [128, 128];
+        let base_doc = layer_core::Document::new(
+            PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        let paper = base_doc.bottom_paper().unwrap();
+        let mut artwork = base_doc.artwork;
+        let make_paint = |artwork: &mut layer_core::Artwork, name: &str, f: fn(u32, u32) -> [u8; 4]| {
+            let (occ, target) = crate::test_support::add_paint(artwork, name, extent);
+            let SourceTarget::Paint(handle) = target else { unreachable!() };
+            artwork.paint.get_mut(handle).unwrap().base =
+                Some(layer_core::authored::PaintBase::new(layer_core::color::source::rgba8_source(extent, f).into()));
+            occ
+        };
+        let faint = make_paint(&mut artwork, "Faint", |x, _| if x < 64 { [255, 0, 0, 10] } else { [0; 4] });
+        let locked_top = make_paint(&mut artwork, "LockedTop", |x, y| if x < 64 && y < 64 { [0, 255, 0, 255] } else { [0; 4] });
+        artwork.occurrences.get_mut(locked_top).unwrap().locked = true;
+        let masked = make_paint(&mut artwork, "Masked", |_, _| [0, 0, 255, 255]);
+        let mut mask = layer_core::CoverageSnapshot::reveal_all(artwork.coverage.next_handle(), extent, [0; 2]);
+        let descriptor = artwork.compositions.get(artwork.root).unwrap().color.coverage_descriptor();
+        let mut mask_bytes = vec![255u8; descriptor.byte_len([PAGE_SIZE; 2]).unwrap()];
+        for y in 0..64usize {
+            for x in 64..128usize { mask_bytes[y * PAGE_SIZE as usize + x] = 0; }
+        }
+        let mask_data = Arc::new(layer_core::raster::RasterData {
+            tiles: [(layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Mask, coordinate: [0; 2] },
+                layer_core::raster::RasterTile::backed(layer_core::raster::TileBlob::encode(descriptor, &mask_bytes).unwrap()))].into(),
+            ..Default::default()
+        });
+        mask.source.raster = layer_core::raster::RasterRevision::backed((*mask_data).clone());
+        artwork.coverage.insert(PortableId::random(), mask.source).unwrap();
+        artwork.occurrences.get_mut(masked).unwrap().mask = Some(mask.use_);
+        let nested = make_paint(&mut artwork, "Nested", |x, y| if x >= 64 && y < 64 { [255, 255, 0, 255] } else { [0; 4] });
+        let group_stack = artwork.stacks.insert(PortableId::random(), layer_core::authored::Stack { entries: vec![nested] }).unwrap();
+        let group = artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Stack(group_stack), "Group")).unwrap();
+        let root = artwork.compositions.get(artwork.root).unwrap().result;
+        artwork.stacks.get_mut(root).unwrap().entries = vec![faint, locked_top, masked, group, paper];
+        let mut doc = layer_core::Document::from_artwork(artwork).unwrap();
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let frame = crate::test_support::packet(doc.scene(), extent);
+        crate::test_support::submit_settled(&mut r, frame);
+        let pick = |r: &mut WgpuRasterizer, position: [u32; 2], id: u64| {
+            crate::test_support::color_sample(r, ColorSampleRequest {
+                request_id: id, source: ColorSampleSource::TopLayer, position, area: layer_render::ColorSampleArea::Point,
+            }).layer
+        };
+        assert_eq!(pick(&mut r, [16, 16], 1), Some(locked_top));
+        assert_eq!(pick(&mut r, [80, 16], 2), Some(nested));
+        assert_eq!(pick(&mut r, [80, 96], 3), Some(masked));
+        assert_eq!(pick(&mut r, [16, 96], 4), Some(masked));
+        doc.artwork.occurrences.get_mut(masked).unwrap().visible = false;
+        let doc = layer_core::Document::from_artwork(doc.artwork).unwrap();
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc.scene(), extent));
+        assert_eq!(pick(&mut r, [80, 96], 5), None);
     }
 }

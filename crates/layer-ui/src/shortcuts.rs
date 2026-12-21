@@ -451,6 +451,7 @@ pub struct HoldKey {
 }
 const BRUSH_SIZE_DRAG: &str = "canvas.brush_size";
 const BRUSH_SIZE_FROM_SMALLEST: &str = "canvas.brush_size_from_smallest";
+pub(crate) const PICK_LAYER: &str = "canvas.pick_layer";
 pub(crate) const BRUSH_SIZE_DRAGS: [&str; 2] = [BRUSH_SIZE_DRAG, BRUSH_SIZE_FROM_SMALLEST];
 pub(crate) const BRUSH_SHIFT_CONTEXTS: [ToolCategory; 6] = [
     ToolCategory::Drawing,
@@ -460,6 +461,18 @@ pub(crate) const BRUSH_SHIFT_CONTEXTS: [ToolCategory; 6] = [
     ToolCategory::Retouching,
     ToolCategory::FillGradient,
 ];
+fn hold_key_contexts<'a>(definition: &'a ShortcutDefinition, key: &KeyChord) -> (&'a [ToolCategory], Option<&'static str>) {
+    let bare = !key.command && !key.shift && !key.alt;
+    match (definition.id.as_str(), key.key.as_str(), bare) {
+        ("hold.eyedropper", RIGHT_MOUSE_BUTTON, _) => (&crate::shortcut_page::CONTEXTS, None),
+        (BRUSH_SIZE_DRAG, "shift", true) => (&BRUSH_SHIFT_CONTEXTS, None),
+        (PICK_LAYER, "control", true) => (&[ToolCategory::MoveTransform], Some("command.Move")),
+        _ => match &definition.scope {
+            BindingScope::Tools { categories } => (categories.as_slice(), None),
+            _ => (&crate::shortcut_page::CONTEXTS, None),
+        },
+    }
+}
 /// Commands that can be switched on only while a key or button is held.
 pub const MOMENTARY_COMMANDS: [CommandId; 8] = [
     CommandId::CloneSourceArm,
@@ -477,7 +490,7 @@ pub const ERASER_END_TOOLS: [CommandId; 6] =
 /// The held variant of a press action, if it has one.
 pub fn hold_id(target: &str) -> Option<String> {
     match target {
-        BRUSH_SIZE_DRAG | BRUSH_SIZE_FROM_SMALLEST => Some(target.into()),
+        BRUSH_SIZE_DRAG | BRUSH_SIZE_FROM_SMALLEST | PICK_LAYER => Some(target.into()),
         "command.Eyedropper" => Some("hold.eyedropper".into()),
         "command.Eraser" => Some("hold.eraser".into()),
         "command.Move" => Some("hold.move".into()),
@@ -491,7 +504,7 @@ pub fn hold_id(target: &str) -> Option<String> {
 /// The press action a held binding belongs to.
 pub fn hold_target(id: &str) -> Option<String> {
     match id {
-        BRUSH_SIZE_DRAG | BRUSH_SIZE_FROM_SMALLEST => Some(id.into()),
+        BRUSH_SIZE_DRAG | BRUSH_SIZE_FROM_SMALLEST | PICK_LAYER => Some(id.into()),
         "hold.eyedropper" => Some("command.Eyedropper".into()),
         "hold.eraser" => Some("command.Eraser".into()),
         "hold.move" => Some("command.Move".into()),
@@ -793,6 +806,7 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         "canvas.zoom_out" => return vec![KeyChord { key: " ".into(), command: false, shift: false, alt: true }, KeyChord { key: " ".into(), command: true, shift: false, alt: true }],
         "hold.eyedropper" | "hold.command.CloneSourceArm" => key("alt", false, false),
         BRUSH_SIZE_DRAG => KeyChord { key: "alt".into(), command: true, shift: false, alt: false },
+        PICK_LAYER => KeyChord { key: "shift".into(), command: true, shift: false, alt: false },
         "tool_setting.size.decrease" => key("[", false, false),
         "tool_setting.size.increase" => key("]", false, false),
         "tool_setting.hardness.decrease" => return vec![key("[", false, true), key("{", false, true)],
@@ -1028,9 +1042,10 @@ fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSec
     let held: Vec<_> = rows.iter().filter_map(|(definition, section)| held(definition, section)).collect();
     rows.extend(held);
     rows.extend([
-        (BRUSH_SIZE_DRAG, MessageId::TOOL_SETTING_SIZE, crate::NavigationMode::BrushSize),
-        (BRUSH_SIZE_FROM_SMALLEST, MessageId::SHORTCUT_BRUSH_SIZE_FROM_SMALLEST, crate::NavigationMode::BrushSizeFromSmallest),
-    ].map(|(id, label, mode)| (
+        (BRUSH_SIZE_DRAG, MessageId::TOOL_SETTING_SIZE, crate::NavigationMode::BrushSize, ShortcutSection::Painting),
+        (BRUSH_SIZE_FROM_SMALLEST, MessageId::SHORTCUT_BRUSH_SIZE_FROM_SMALLEST, crate::NavigationMode::BrushSizeFromSmallest, ShortcutSection::Painting),
+        (PICK_LAYER, MessageId::SHORTCUT_SELECT_LAYER, crate::NavigationMode::PickLayer, ShortcutSection::Layer),
+    ].map(|(id, label, mode, section)| (
         ShortcutDefinition {
             id: id.into(),
             label: ShortcutLabel::Held(Box::new(ShortcutLabel::Message(label))),
@@ -1039,7 +1054,7 @@ fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSec
             scope: BindingScope::Canvas,
             target: Some(id.into()),
         },
-        ShortcutSection::Painting,
+        section,
     )));
     rows.extend(GalleryKey::ALL.map(|key| {
         (
@@ -1326,27 +1341,17 @@ impl Settings {
                 continue;
             };
             for key in self.keys(&definition.id).into_iter().filter(KeyChord::holdable) {
-                let categories = match &definition.scope {
-                    BindingScope::Tools { categories }
-                        if !(key.key == RIGHT_MOUSE_BUTTON && definition.id == "hold.eyedropper") =>
-                    {
-                        categories.as_slice()
-                    }
-                    _ if definition.id == BRUSH_SIZE_DRAG
-                        && key.key == "shift"
-                        && !key.command
-                        && !key.alt =>
-                    {
-                        &BRUSH_SHIFT_CONTEXTS
-                    }
-                    _ => &crate::shortcut_page::CONTEXTS,
-                };
+                let (categories, replaces) = hold_key_contexts(definition, &key);
                 let index = table.iter().position(|h| h.key == key).unwrap_or_else(|| {
                     table.push(HoldKey { key, actions: Default::default() });
                     table.len() - 1
                 });
                 for category in categories {
-                    table[index].actions.entry(*category).or_insert_with(|| target.clone());
+                    if replaces.is_some_and(|old| table[index].actions.get(category).is_some_and(|a| a == old)) {
+                        table[index].actions.insert(*category, target.clone());
+                    } else {
+                        table[index].actions.entry(*category).or_insert_with(|| target.clone());
+                    }
                 }
             }
         }

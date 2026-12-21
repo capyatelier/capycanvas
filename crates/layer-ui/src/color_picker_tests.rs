@@ -41,6 +41,7 @@ fn picker_reply(s: &mut UiSession<Recorder>, rgba: [f32; 4]) {
     s.renderer_mut().sample_reply = Some(layer_render::ColorSample {
         request_id: request.request_id,
         rgba,
+        layer: None,
     });
     s.frame(10, 10).unwrap();
 }
@@ -572,6 +573,7 @@ fn color_picker_motion_previews_without_starvation_and_press_rejects_old_readbac
     s.renderer_mut().sample_reply = Some(layer_render::ColorSample {
         request_id: first.request_id,
         rgba: [1., 0., 0., 1.],
+        layer: None,
     });
     s.frame(2, 2).unwrap();
     assert!(s.state.color_picker.preview.is_some());

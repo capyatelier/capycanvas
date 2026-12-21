@@ -1262,7 +1262,7 @@ pub(crate) fn build_scene_inner(
         crate::drawers::presented_drawers(state, snapshot.as_deref(), effective_layout, viewport, scale, now_ns).into()
     };
     state.panels.sync_mounts(
-        components.mounts(), &scene_keys, snapshot.as_deref(), scale, preferred_rename_mount, &drawers,
+        components.mounts(), &scene_keys, snapshot.as_deref(), scale, preferred_rename_mount, (&drawers, resolved_owned.as_deref()),
     );
     reconcile_rename_focus(components, prev_rename, state.panels.inline_rename_focus_node());
     if state.popups.is_opener_stale(components.mounts()) {

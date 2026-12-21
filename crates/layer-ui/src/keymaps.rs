@@ -67,7 +67,7 @@ pub(crate) fn preset(id: &str) -> Option<&'static ParsedPreset> {
 pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
     KeymapPreset {
         id: "capy",
-        revision: 6,
+        revision: 7,
         title: crate::APP_NAME,
         app: "CapyCanvas",
         source: "Capy Canvas defaults",
@@ -80,7 +80,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
     },
     KeymapPreset {
         id: "photoshop",
-        revision: 14,
+        revision: 15,
         title: "Photoshop Style",
         app: "Photoshop",
         source: "Adobe Photoshop default keyboard shortcuts, US layout, modern undo; checked 2026-09-25",
@@ -89,6 +89,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
         brush_size_drag_rate: 2.,
         keys: &[
             ("canvas.brush_size", &["primary+alt", "alt+mouse_right"]),
+            ("canvas.pick_layer", &["primary+shift", "control"]),
             ("command.ZoomIn", &["primary+=", "primary+shift++", "primary++"]),
             ("command.RotateLeft", &[]),
             ("command.RotateRight", &[]),
@@ -145,7 +146,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
     },
     KeymapPreset {
         id: "krita",
-        revision: 7,
+        revision: 8,
         title: "Krita Style",
         app: "Krita",
         source: "Krita 5.3 manual default shortcuts, US layout; checked 2026-09-25",
@@ -158,6 +159,8 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
         brush_size_drag_rate: 1.,
         keys: &[
             ("canvas.brush_size", &["primary+alt", "shift"]),
+            ("canvas.pick_layer", &["r"]),
+            ("command.RotateView", &[]),
             ("command.PasteAsNewImage", &["primary+shift+n"]),
             ("command.PasteAtCursor", &["primary+alt+v"]),
             ("command.NewWindow", &[]),
@@ -335,7 +338,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
     },
     KeymapPreset {
         id: "affinity",
-        revision: 9,
+        revision: 10,
         title: "Affinity Style",
         app: "Affinity",
         source: "Affinity Help Center shortcut lists, Pixel Studio, September 2026 release, Windows keys; checked 2026-09-26",
@@ -348,6 +351,7 @@ pub const KEYMAP_PRESETS: &[KeymapPreset] = &[
         wheel_zoom: false,
         brush_size_drag_rate: 2.,
         keys: &[
+            ("canvas.pick_layer", &["primary+shift", "control"]),
             ("command.Redo", &["primary+shift+z"]),
             ("command.SearchCommands", &["primary+alt+shift+f"]),
             ("command.ImportImage", &["primary+shift+m"]),

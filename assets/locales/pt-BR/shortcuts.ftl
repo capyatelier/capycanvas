@@ -25,6 +25,7 @@ shortcut-duplicate-layer = Duplicar camada
 shortcut-group-layers = Agrupar camadas
 shortcut-select-layer-above = Selecionar camada acima
 shortcut-select-layer-below = Selecionar camada abaixo
+shortcut-select-layer = Selecionar camada
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Shift

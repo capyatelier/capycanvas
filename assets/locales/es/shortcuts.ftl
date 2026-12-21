@@ -25,6 +25,7 @@ shortcut-duplicate-layer = Duplicar capa
 shortcut-group-layers = Agrupar capas
 shortcut-select-layer-above = Seleccionar capa superior
 shortcut-select-layer-below = Seleccionar capa inferior
+shortcut-select-layer = Seleccionar capa
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Mayús

@@ -408,6 +408,7 @@ fn portable_colors_follow_documents_workspaces_brushes_and_samples() {
         c.renderer_mut().sample_reply = Some(ColorSample {
             request_id: request.request_id,
             rgba: [-0.1, 1.2, 0.4, 0.00001],
+            layer: None,
         });
         c.frame(2, 2).unwrap();
         assert_eq!(c.state.colors.definition().space, space);

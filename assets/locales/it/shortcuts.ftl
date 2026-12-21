@@ -25,6 +25,7 @@ shortcut-duplicate-layer = Duplica livello
 shortcut-group-layers = Raggruppa livelli
 shortcut-select-layer-above = Seleziona livello sopra
 shortcut-select-layer-below = Seleziona livello sotto
+shortcut-select-layer = Seleziona livello
 shortcut-ctrl = Ctrl
 shortcut-alt = Alt
 shortcut-shift = Maiusc
