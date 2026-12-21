@@ -226,7 +226,7 @@ fn sketch_brush_slider_preview_bookmark_end_to_end_through_input_router() {
 
         let scene = last_scene.as_ref().expect("preview scene");
         let transient = scene.hit_regions.1.expect("brush slider preview nonmodal transient");
-        assert_eq!(transient.bounds.shape, ctk_scene::ShapeKind::Squircle);
+        assert_eq!(transient.bounds.shape, ctk_scene::ShapeKind::Superellipse);
         let expected_radius = layer_ui::TileStyle::Medium.corner_radius();
         assert_eq!(transient.bounds.radius, expected_radius);
         let card = transient.bounds.rect;

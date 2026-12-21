@@ -61,6 +61,7 @@ pub struct CustomDrawSpec<'a> {
     pub opacity: f32,
     pub clip_rect: [f32; 4],
     pub clip_radii: [f32; 4],
+    pub clip_shape: ctk_scene::ShapeKind,
     pub cmd: &'a CustomDraw,
 }
 

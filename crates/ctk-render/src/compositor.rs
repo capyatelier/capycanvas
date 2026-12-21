@@ -395,10 +395,48 @@ struct ShadowPatchEntry {
     last_used_frame: u64,
 }
 
+pub(crate) const fn normalize_clip_shape(shape: ShapeKind) -> ShapeKind {
+    match shape {
+        ShapeKind::Superellipse => ShapeKind::Superellipse,
+        ShapeKind::Squircle | ShapeKind::Circle => ShapeKind::Squircle,
+    }
+}
+
+pub(crate) const fn clip_shape_code(shape: ShapeKind) -> u32 {
+    match shape {
+        ShapeKind::Superellipse => 2,
+        ShapeKind::Squircle | ShapeKind::Circle => 0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ShaderClip {
+    pub(crate) rect: [f32; 4],
+    pub(crate) radii: [f32; 4],
+    pub(crate) shape: ShapeKind,
+}
+
+impl ShaderClip {
+    pub(crate) const UNCLIPPED: Self = Self {
+        rect: [0.0, 0.0, -1.0, -1.0],
+        radii: [0.0; 4],
+        shape: ShapeKind::Squircle,
+    };
+
+    pub(crate) const fn shape_code(self) -> u32 {
+        clip_shape_code(self.shape)
+    }
+
+    pub(crate) const fn shape_vec(self) -> [u32; 4] {
+        [self.shape_code(), 0, 0, 0]
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CachedClip {
     pub(crate) rect: Rect,
     pub(crate) radii: [f32; 4],
+    pub(crate) shape: ShapeKind,
     pub(crate) is_int: bool,
     pub(crate) safe_inner: Option<[f32; 4]>,
 }
@@ -445,23 +483,28 @@ pub(crate) enum ResolvedClip {
     Culled,
     Unclipped,
     Aabb([f32; 4]),
-    Rounded([f32; 4], [f32; 4], Option<[f32; 4]>),
+    Rounded([f32; 4], [f32; 4], ShapeKind, Option<[f32; 4]>),
 }
 
 impl ResolvedClip {
-    pub(crate) fn to_shader_clip(self) -> Option<([f32; 4], [f32; 4])> {
+    pub(crate) fn to_shader_clip(self) -> Option<ShaderClip> {
         match self {
             Self::Culled => None,
-            Self::Unclipped => Some(([0.0, 0.0, -1.0, -1.0], [0.0; 4])),
-            Self::Aabb(aabb) => Some((
-                [aabb[0], aabb[1], aabb[2] - aabb[0], aabb[3] - aabb[1]],
-                [0.0; 4],
-            )),
-            Self::Rounded(cr, cr_r, _) => Some((cr, cr_r)),
+            Self::Unclipped => Some(ShaderClip::UNCLIPPED),
+            Self::Aabb(aabb) => Some(ShaderClip {
+                rect: [aabb[0], aabb[1], aabb[2] - aabb[0], aabb[3] - aabb[1]],
+                radii: [0.0; 4],
+                shape: ShapeKind::Squircle,
+            }),
+            Self::Rounded(rect, radii, shape, _) => Some(ShaderClip {
+                rect,
+                radii,
+                shape: normalize_clip_shape(shape),
+            }),
         }
     }
 
-    fn atlas(self, rotation: ctk_scene::Rotation, rect: &mut Rect, uv: &mut [f32; 4]) -> Option<([f32; 4], [f32; 4])> {
+    fn atlas(self, rotation: ctk_scene::Rotation, rect: &mut Rect, uv: &mut [f32; 4]) -> Option<ShaderClip> {
         if rotation == ctk_scene::Rotation::IDENTITY && let Self::Aabb(aabb) = self {
             let (bounds, clipped_uv) = clip_uv_rect(rect.to_array(), *uv, aabb)?;
             *rect = Rect::from_array(bounds);
@@ -475,8 +518,8 @@ impl ResolvedClip {
         match self {
             Self::Unclipped => Some(b),
             Self::Aabb(aabb) => Some(intersect_box(b, aabb)),
-            Self::Rounded(_, _, Some(safe)) => Some(intersect_box(b, safe)),
-            Self::Rounded(_, _, None) | Self::Culled => None,
+            Self::Rounded(_, _, _, Some(safe)) => Some(intersect_box(b, safe)),
+            Self::Rounded(_, _, _, None) | Self::Culled => None,
         }
     }
 }
@@ -504,16 +547,17 @@ pub(crate) fn resolve_scene_clips(
     for cid in tx.clips.ids() {
         let entry = tx
             .clips
-            .resolved(cid, &tx.transforms)
-            .map(|(rect, radii)| {
+            .resolved_shaped(cid, &tx.transforms)
+            .map(|(rect, radii, shape)| {
                 let cr = match tx.clips.get(cid) {
                     Some(node) => device_pixels(&tx.transforms, node.transform, rect.scale(scale), scale),
                     None => snap_to_pixel_grid(rect.scale(scale)),
                 };
                 let r = radii.scale(scale).clamped(cr.width, cr.height).0;
                 let is_int = is_int_rect(cr);
-                let safe_inner = hollow_interior_rect(cr, r, 0.0, ShapeKind::Squircle, 1.0, 1.0);
-                CachedClip { rect: cr, radii: r, is_int, safe_inner }
+                let shape = normalize_clip_shape(shape);
+                let safe_inner = hollow_interior_rect(cr, r, 0.0, shape, 1.0, 1.0);
+                CachedClip { rect: cr, radii: r, shape, is_int, safe_inner }
             });
         out.push(entry);
     }
@@ -959,7 +1003,7 @@ impl UiRenderer {
     #[allow(clippy::too_many_arguments)]
     fn emit_path_quad_spans(
         &mut self, device: &wgpu::Device, path: &Arc<ctk_scene::display::PathMask>, crop_px: PixelRect, origin: [f32; 2],
-        factors: [f32; 2], rgb: [f32; 3], alpha: f32, clip_rect: [f32; 4], clip_radii: [f32; 4], blend: QuadBlend,
+        factors: [f32; 2], rgb: [f32; 3], alpha: f32, clip: ShaderClip, blend: QuadBlend,
     ) {
         if crop_px.is_empty() { return; }
         let crop = Rect::new(crop_px.x as f32, crop_px.y as f32, crop_px.width as f32, crop_px.height as f32);
@@ -970,7 +1014,8 @@ impl UiRenderer {
         for &(bounds, cov) in spans.iter() {
             self.quads.push(QuadInstance {
                 bounds: bounds.translate(crop.x, crop.y).to_array(), fill: [rgb[0], rgb[1], rgb[2], alpha * cov],
-                border_color: blend.border([0.0; 4]), clip_rect, clip_radii, ..Default::default()
+                border_color: blend.border([0.0; 4]), clip_rect: clip.rect, clip_radii: clip.radii, clip_shape: clip.shape_vec(),
+                ..Default::default()
             });
         }
         let pipe = if blend.punches() { PipelineKind::QuadSdfReplace } else { PipelineKind::QuadSdf };
@@ -983,11 +1028,12 @@ impl UiRenderer {
         outer_rect: Rect, r_px: [f32; 4], bw: f32, shape: ShapeKind, fill: [f32; 4], border_color: [f32; 4],
         target_extent: [u32; 2], damage_cull: Option<PixelRect>, blend: QuadBlend,
     ) {
-        let Some((clip_rect, clip_radii, px_rect)) = self.prepare_item_clip(cmd_idx, clip, px_bounds, outer_rect, target_extent, damage_cull) else { return };
+        let Some((sc, px_rect)) = self.prepare_item_clip(cmd_idx, clip, px_bounds, outer_rect, target_extent, damage_cull) else { return };
         let (lazy, pipe) = if blend.punches() { (LazyKind::ConcaveReplace, PipelineKind::ConcaveReplace) } else { (LazyKind::Concave, PipelineKind::Concave) };
         let _ = self.pipelines.ensure_lazy(device, lazy);
         let start = self.concaves.push_one(ConcaveInstance {
-            bounds: px_bounds.to_array(), radii: r_px, fill, border_color: blend.border(border_color), clip_rect, clip_radii, params: [bw, shape_param(shape), 1.0, 0.0],
+            bounds: px_bounds.to_array(), radii: r_px, fill, border_color: blend.border(border_color),
+            clip_rect: sc.rect, clip_radii: sc.radii, clip_shape: sc.shape_vec(), params: [bw, shape_param(shape), 1.0, 0.0],
         });
         self.push_batch(pipe, 0, start, 1, px_rect);
     }
@@ -1000,8 +1046,8 @@ impl UiRenderer {
         outer_rect: Rect,
         target_extent: [u32; 2],
         damage_cull: Option<PixelRect>,
-    ) -> Option<([f32; 4], [f32; 4], PixelRect)> {
-        let (clip_rect, clip_radii) = resolve_cached_clip(&self.resolved_clips, clip, clip_bounds).to_shader_clip()?;
+    ) -> Option<(ShaderClip, PixelRect)> {
+        let sc = resolve_cached_clip(&self.resolved_clips, clip, clip_bounds).to_shader_clip()?;
         let px_rect = outer_rect.to_pixel_rect(1.0, target_extent);
         if px_rect.is_empty()
             || damage_cull.is_some_and(|cull| px_rect.intersect(cull).is_empty())
@@ -1009,7 +1055,7 @@ impl UiRenderer {
         {
             return None;
         }
-        Some((clip_rect, clip_radii, px_rect))
+        Some((sc, px_rect))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1089,11 +1135,11 @@ impl UiRenderer {
             .max(clamped_r[3]);
         let has_border = bw_px > 0.0 && border_rgba[3] > 0.0;
 
-        let (clip_rect, clip_radii, mut aabb_clip) = match resolved_clip {
+        let (sc, mut aabb_clip) = match resolved_clip {
             ResolvedClip::Culled => return,
-            ResolvedClip::Unclipped => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], [0.0; 4]),
-            ResolvedClip::Aabb(aabb) => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], aabb),
-            ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r, [0.0; 4]),
+            ResolvedClip::Unclipped => (ShaderClip::UNCLIPPED, [0.0; 4]),
+            ResolvedClip::Aabb(aabb) => (ShaderClip::UNCLIPPED, aabb),
+            ResolvedClip::Rounded(rect, radii, shape, _) => (ShaderClip { rect, radii, shape: normalize_clip_shape(shape) }, [0.0; 4]),
         };
         if let Some(clip) = overlap {
             aabb_clip = if aabb_clip[2] > aabb_clip[0] {
@@ -1112,7 +1158,7 @@ impl UiRenderer {
             && !has_border
             && max_r <= 0.0
             && is_int_rect(px_bounds)
-            && !matches!(resolved_clip, ResolvedClip::Rounded(_, _, _))
+            && !matches!(resolved_clip, ResolvedClip::Rounded(..))
             && (!replace || fill_rgba[3] >= 0.999)
         {
             let mut solid = [
@@ -1185,8 +1231,9 @@ impl UiRenderer {
                 radii: clamped_r,
                 fill: fill_rgba,
                 border_color: border_rgba,
-                clip_rect,
-                clip_radii,
+                clip_rect: sc.rect,
+                clip_radii: sc.radii,
+                clip_shape: sc.shape_vec(),
                 params: [
                     bw_px,
                     shape_code,
@@ -1206,8 +1253,9 @@ impl UiRenderer {
                 radii: clamped_r,
                 fill: fill_rgba,
                 border_color: border_rgba,
-                clip_rect,
-                clip_radii,
+                clip_rect: sc.rect,
+                clip_radii: sc.radii,
+                clip_shape: sc.shape_vec(),
                 params: [
                     bw_px,
                     shape_code,
@@ -1322,6 +1370,7 @@ impl UiRenderer {
                 color: [1.0, 1.0, 1.0, 1.0],
                 clip_rect: [0.0, 0.0, -1.0, -1.0],
                 clip_radii: [0.0; 4],
+                clip_shape: [0; 4],
                 params: [
                     off_px[0],
                     off_px[1],
@@ -1338,11 +1387,11 @@ impl UiRenderer {
             entry
         };
 
-        let (clip_rect, clip_radii, aabb_clip) = match resolved_clip {
+        let (sc, aabb_clip) = match resolved_clip {
             ResolvedClip::Culled => return true,
-            ResolvedClip::Unclipped => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], None),
-            ResolvedClip::Aabb(aabb) => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], Some(aabb)),
-            ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r, None),
+            ResolvedClip::Unclipped => (ShaderClip::UNCLIPPED, None),
+            ResolvedClip::Aabb(aabb) => (ShaderClip::UNCLIPPED, Some(aabb)),
+            ResolvedClip::Rounded(rect, radii, shape, _) => (ShaderClip { rect, radii, shape: normalize_clip_shape(shape) }, None),
         };
 
         let inv = 1.0 / SHADOW_ATLAS_SIZE as f32;
@@ -1399,8 +1448,9 @@ impl UiRenderer {
                 bounds: [x0, y0, x1 - x0, y1 - y0],
                 uv: [u0 * inv, v0 * inv, u1 * inv, v1 * inv],
                 color: color_rgba,
-                clip_rect,
-                clip_radii,
+                clip_rect: sc.rect,
+                clip_radii: sc.radii,
+                clip_shape: sc.shape_vec(),
                 params: [0.0; 4],
             });
             group_bounds = group_bounds.union(r_slice);
@@ -1613,6 +1663,7 @@ impl UiRenderer {
             opacity: 1.0,
             clip_rect: [0.0, 0.0, -1.0, -1.0],
             clip_radii: [0.0; 4],
+            clip_shape: ShapeKind::Squircle,
             cmd,
         };
         let bake_index = self
@@ -1682,8 +1733,7 @@ impl UiRenderer {
         dest: Rect,
         [cw, ch]: [u32; 2],
         opacity: f32,
-        clip_rect: [f32; 4],
-        clip_radii: [f32; 4],
+        clip: ShaderClip,
         px_rect: PixelRect,
     ) {
         let start = self.images.len() as u32;
@@ -1698,8 +1748,9 @@ impl UiRenderer {
             ],
             tint: [1.0, 1.0, 1.0, opacity],
             radii: [-1.0, 0.0, 0.0, 0.0],
-            clip_rect,
-            clip_radii,
+            clip_rect: clip.rect,
+            clip_radii: clip.radii,
+            clip_shape: clip.shape_vec(),
         });
         self.push_batch(PipelineKind::CachedLayer, handle.id, start, 1, px_rect);
     }
@@ -2117,7 +2168,7 @@ impl UiRenderer {
                     let pixels = |rect| device_rect(&tx.transforms, *transform, rect, scale).scale(scale);
                     let body = pixels(outline.rect);
                     let bounds = pixels(outline.bounds());
-                    let Some((clip_rect, clip_radii, px)) = self.prepare_item_clip(cmd_idx, *clip, bounds, bounds.expand(1.), target_extent, damage_cull) else { continue; };
+                    let Some((sc, px)) = self.prepare_item_clip(cmd_idx, *clip, bounds, bounds.expand(1.), target_extent, damage_cull) else { continue; };
                     let shape_tail = outline.pointer.map_or([0.; 4], |pointer| {
                         let tail = pixels(pointer.bounds());
                         let cx = tail.x + tail.width/2. - body.x - body.width/2.;
@@ -2137,7 +2188,7 @@ impl UiRenderer {
                         self.quads.push(QuadInstance {
                             bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: [0., 0., 0., punch_strength],
                             border_color: [0., 0., 0., quad_fill[3]],
-                            clip_rect, clip_radii, params: [0., shape_param(outline.shape), 0., 1.],
+                            clip_rect: sc.rect, clip_radii: sc.radii, clip_shape: sc.shape_vec(), params: [0., shape_param(outline.shape), 0., 1.],
                             draw_rect: shape_tail, ..Default::default()
                         });
                         self.push_batch(PipelineKind::QuadSdfReplace, 0, start, 1, px);
@@ -2150,7 +2201,7 @@ impl UiRenderer {
                         self.quads.push(QuadInstance {
                             bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: fill_rgba,
                             border_color: border_rgba,
-                            clip_rect, clip_radii, params: [bw_px, shape_param(outline.shape), 0., 1.+f32::from(padding_box)],
+                            clip_rect: sc.rect, clip_radii: sc.radii, clip_shape: sc.shape_vec(), params: [bw_px, shape_param(outline.shape), 0., 1.+f32::from(padding_box)],
                             draw_rect: shape_tail, ..Default::default()
                         });
                         self.push_batch(PipelineKind::QuadSdf, 0, start, 1, px);
@@ -2161,8 +2212,8 @@ impl UiRenderer {
                     let clip = resolve_cached_clip(&self.resolved_clips, *clip, bounds);
                     let alpha = color[3] * tx.effects.effective_opacity(*effect);
                     if alpha <= 0. { continue; }
-                    let Some((clip_rect, _)) = clip.to_shader_clip() else { continue };
-                    let clipped = if clip_rect[2] < 0. { bounds } else { bounds.intersect(Rect::from_array(clip_rect).expand(1.)) };
+                    let Some(sc) = clip.to_shader_clip() else { continue };
+                    let clipped = if sc.rect[2] < 0. { bounds } else { bounds.intersect(Rect::from_array(sc.rect).expand(1.)) };
                     let pixels = clipped.to_pixel_rect(1., target_extent);
                     let visible = damage_cull.map_or(pixels, |damage| pixels.intersect(damage));
                     if visible.is_empty() || is_fully_occluded(
@@ -2265,9 +2316,9 @@ impl UiRenderer {
                         continue;
                     }
                     let _ = self.pipelines.ensure_lazy(device, LazyKind::ShadowSdf);
-                    let (clip_rect, clip_radii) = match resolved_clip {
-                        ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r),
-                        _ => ([0.0, 0.0, -1.0, -1.0], [0.0; 4]),
+                    let sc = match resolved_clip {
+                        ResolvedClip::Rounded(rect, radii, shape, _) => ShaderClip { rect, radii, shape: normalize_clip_shape(shape) },
+                        _ => ShaderClip::UNCLIPPED,
                     };
                     let (cutout_rect, cutout_radii, cutout_shape) = match cutout {
                         Some(c) => {
@@ -2285,8 +2336,9 @@ impl UiRenderer {
                         bounds: px_bounds.to_array(),
                         radii: r_px,
                         color: color_rgba,
-                        clip_rect,
-                        clip_radii,
+                        clip_rect: sc.rect,
+                        clip_radii: sc.radii,
+                        clip_shape: sc.shape_vec(),
                         params: [
                             off_px[0],
                             off_px[1],
@@ -2318,16 +2370,16 @@ impl UiRenderer {
                     let (punch_strength, tint) = if contrast.is_some() { (opacity * tint[3], [0.0; 4]) } else { (opacity, *tint) };
                     if opacity <= 0.0 || (tint[3] <= 0.0 && (punch_overlap.is_none() || punch_strength <= 0.0)) { continue; }
                     let world = device_rect(&tx.transforms, *transform, *rect, scale).scale(scale);
-                    let Some((clip_rect, clip_radii, visible)) = self.prepare_item_clip(
+                    let Some((sc, visible)) = self.prepare_item_clip(
                         cmd_idx, *clip, world, world.expand(1.), target_extent, damage_cull) else { continue };
                     let origin = device_rect(&tx.transforms, *transform, Rect::new(origin[0], origin[1], 0., 0.), scale).scale(scale);
                     let factors = tx.transforms.world_scale(*transform).map(|v| v * scale);
                     if let Some(overlap) = punch_overlap.filter(|_| punch_strength > 0.0) {
                         let punch_vis = visible.intersect(overlap.expand(1.5).to_pixel_rect(1.0, target_extent));
-                        self.emit_path_quad_spans(device, path, punch_vis, [origin.x, origin.y], factors, [0.0; 3], punch_strength, clip_rect, clip_radii, QuadBlend::Punch { tint: tint[3] });
+                        self.emit_path_quad_spans(device, path, punch_vis, [origin.x, origin.y], factors, [0.0; 3], punch_strength, sc, QuadBlend::Punch { tint: tint[3] });
                         if tint[3] <= 0.0 { continue; }
                     }
-                    self.emit_path_quad_spans(device, path, visible, [origin.x, origin.y], factors, [tint[0], tint[1], tint[2]], tint[3] * opacity, clip_rect, clip_radii, QuadBlend::Normal);
+                    self.emit_path_quad_spans(device, path, visible, [origin.x, origin.y], factors, [tint[0], tint[1], tint[2]], tint[3] * opacity, sc, QuadBlend::Normal);
                 }
                 DrawCmd::GlassPanel { rect, radii, shape, tint, border_color, border_width, contrast, transform, clip, effect, .. } => {
                     let opacity = tx.effects.effective_opacity(*effect);
@@ -2372,7 +2424,7 @@ impl UiRenderer {
                     let opacity = tx.effects.effective_opacity(fill.effect);
                     let px_bounds = surface_pixels(&tx.transforms, fill.transform, fill.rect, scale);
                     if opacity <= 0.0 || px_bounds.is_empty() { continue; }
-                    let Some((clip_rect, clip_radii, px_rect)) =
+                    let Some((sc, px_rect)) =
                         self.prepare_item_clip(cmd_idx, fill.clip, px_bounds, px_bounds.expand(1.5), target_extent, damage_cull)
                     else { continue };
                     let r_scale = avg_world_scale(&tx.transforms, fill.transform, scale);
@@ -2408,8 +2460,9 @@ impl UiRenderer {
                     let start = self.fills.push_one(FillInstance {
                         bounds: px_bounds.to_array(),
                         radii: fill.radii.scale(r_scale).0,
-                        clip_rect,
-                        clip_radii,
+                        clip_rect: sc.rect,
+                        clip_radii: sc.radii,
+                        clip_shape: sc.shape_vec(),
                         border_color: scale_alpha(fill.border_color, opacity),
                         fill_params,
                         params: [kind, stop_count, scaled_thickness(&tx.transforms, fill.transform, fill.border_width, scale), shape_param(fill.shape)],
@@ -2432,7 +2485,7 @@ impl UiRenderer {
                         StrokeAlign::Outside => (off_px, off_px + w_px),
                     };
                     let outer_rect = px_bounds.expand(d_hi.max(0.0) + 1.5);
-                    let Some((clip_rect, clip_radii, px_rect)) =
+                    let Some((sc, px_rect)) =
                         self.prepare_item_clip(cmd_idx, *clip, outer_rect, outer_rect, target_extent, damage_cull)
                     else { continue };
                     let _ = self.pipelines.ensure_lazy(device, LazyKind::Stroke);
@@ -2440,8 +2493,9 @@ impl UiRenderer {
                         bounds: px_bounds.to_array(),
                         radii: radii.scale(r_scale).0,
                         color: color_rgba,
-                        clip_rect,
-                        clip_radii,
+                        clip_rect: sc.rect,
+                        clip_radii: sc.radii,
+                        clip_shape: sc.shape_vec(),
                         params: [d_lo, d_hi, shape_param(*shape), 0.0],
                     });
                     self.push_batch(PipelineKind::Stroke, 0, start, 1, px_rect);
@@ -2509,7 +2563,7 @@ impl UiRenderer {
                     }
                     let span = r_outer + 1.5;
                     let outer_rect = Rect::new(cx - span, cy - span, span * 2.0, span * 2.0);
-                    let Some((clip_rect, clip_radii, px_rect)) = self.prepare_item_clip(
+                    let Some((sc, px_rect)) = self.prepare_item_clip(
                         cmd_idx,
                         *clip,
                         outer_rect,
@@ -2530,8 +2584,9 @@ impl UiRenderer {
                             bounds: arc_bounds,
                             radii: arc_radii,
                             color: [0.0, 0.0, 0.0, punch_strength],
-                            clip_rect,
-                            clip_radii,
+                            clip_rect: sc.rect,
+                            clip_radii: sc.radii,
+                            clip_shape: sc.shape_vec(),
                             params: [full_circle, f32::from(*round_caps), 0.0, 1.0],
                         });
                         self.push_batch(PipelineKind::StrokeReplace, 0, start, 1, px_rect);
@@ -2542,8 +2597,9 @@ impl UiRenderer {
                         bounds: arc_bounds,
                         radii: arc_radii,
                         color: color_rgba,
-                        clip_rect,
-                        clip_radii,
+                        clip_rect: sc.rect,
+                        clip_radii: sc.radii,
+                        clip_shape: sc.shape_vec(),
                         params: [full_circle, f32::from(*round_caps), 0.0, 1.0],
                     });
                     self.push_batch(PipelineKind::Stroke, 0, start, 1, px_rect);
@@ -2560,7 +2616,7 @@ impl UiRenderer {
                     if opacity <= 0.0 || (fill_rgba[3] <= 0.0 && (bw_px <= 0.0 || border_rgba[3] <= 0.0)) || px_bounds.is_empty() {
                         continue;
                     }
-                    let Some((clip_rect, clip_radii, px_rect)) =
+                    let Some((sc, px_rect)) =
                         self.prepare_item_clip(cmd_idx, *clip, px_bounds, px_bounds.expand(1.5), target_extent, damage_cull)
                     else { continue };
                     let _ = self.pipelines.ensure_lazy(device, LazyKind::Concave);
@@ -2569,8 +2625,9 @@ impl UiRenderer {
                         radii: radii.scale(r_scale).0,
                         fill: fill_rgba,
                         border_color: border_rgba,
-                        clip_rect,
-                        clip_radii,
+                        clip_rect: sc.rect,
+                        clip_radii: sc.radii,
+                        clip_shape: sc.shape_vec(),
                         params: [bw_px, shape_param(*shape), 0.0, 0.0],
                     });
                     self.push_batch(PipelineKind::Concave, 0, start, 1, px_rect);
@@ -2591,7 +2648,7 @@ impl UiRenderer {
                         let pad = v.bounds_radius() * r_scale + 1.5;
                         b.union(Rect::new(p[0] - pad, p[1] - pad, pad * 2.0, pad * 2.0))
                     });
-                    let Some((clip_rect, clip_radii, px_rect)) =
+                    let Some((sc, px_rect)) =
                         self.prepare_item_clip(cmd_idx, *clip, group_bounds, group_bounds, target_extent, damage_cull)
                     else { continue };
                     let _ = self.pipelines.ensure_lazy(device, LazyKind::Polyline);
@@ -2604,8 +2661,9 @@ impl UiRenderer {
                             radii: [ra, rb, da, db],
                             color_a: ca,
                             color_b: cb,
-                            clip_rect,
-                            clip_radii,
+                            clip_rect: sc.rect,
+                            clip_radii: sc.radii,
+                            clip_shape: sc.shape_vec(),
                         });
                     };
                     if vertices.len() == 1 {
@@ -2668,7 +2726,7 @@ impl UiRenderer {
                         let clip = if run_unclipped { ResolvedClip::Unclipped } else {
                             resolve_cached_clip(&self.resolved_clips, run.clip, ink)
                         };
-                        let Some((clip_rect, clip_radii)) = clip.atlas(rotation, &mut rect, &mut uv) else { continue };
+                        let Some(sc) = clip.atlas(rotation, &mut rect, &mut uv) else { continue };
                         let [cos_delta, sin] = rotation.shader_basis();
                         self.glyphs.push(GlyphInstance {
                             bounds: rect.to_array(),
@@ -2679,8 +2737,9 @@ impl UiRenderer {
                                 run.color[2],
                                 run.color[3] * opacity,
                             ],
-                            clip_rect,
-                            clip_radii,
+                            clip_rect: sc.rect,
+                            clip_radii: sc.radii,
+                            clip_shape: sc.shape_vec(),
                             params: [if cached.is_color { 1.0 } else { 0.0 }, cos_delta, sin, 0.0],
                         });
                         group_bounds = group_bounds.union(if rotation == ctk_scene::Rotation::IDENTITY { rect } else { ink });
@@ -2709,7 +2768,7 @@ impl UiRenderer {
                         continue;
                     }
                     let scaled = wscale != [1.0, 1.0];
-                    let Some((clip_rect, clip_radii)) = resolve_cached_clip(
+                    let Some(sc) = resolve_cached_clip(
                         &self.resolved_clips,
                         *clip,
                         Rect::new(0.0, 0.0, f32::MAX, f32::MAX),
@@ -2733,8 +2792,9 @@ impl UiRenderer {
                             bounds: glyph.to_array(),
                             uv: cached.uv,
                             color: [color[0], color[1], color[2], color[3] * opacity],
-                            clip_rect,
-                            clip_radii,
+                            clip_rect: sc.rect,
+                            clip_radii: sc.radii,
+                            clip_shape: sc.shape_vec(),
                             params: [
                                 if cached.is_color || g.is_color {
                                     1.0
@@ -2795,7 +2855,7 @@ impl UiRenderer {
                     }
                     let tint = if inked { &[1.0, 1.0, 1.0, tint[3]] } else { tint };
                     let mut uv = entry.uv;
-                    let Some((clip_rect, clip_radii)) = resolved_clip.atlas(*rotation, &mut px_bounds, &mut uv) else { continue };
+                    let Some(sc) = resolved_clip.atlas(*rotation, &mut px_bounds, &mut uv) else { continue };
                     let [cos_delta, sin] = rotation.shader_basis();
                     let start = self.images.len() as u32;
                     self.images.push(ImageInstance {
@@ -2804,8 +2864,9 @@ impl UiRenderer {
                         uv,
                         tint: [tint[0], tint[1], tint[2], tint[3] * opacity],
                         radii: [0.0; 4],
-                        clip_rect,
-                        clip_radii,
+                        clip_rect: sc.rect,
+                        clip_radii: sc.radii,
+                        clip_shape: sc.shape_vec(),
                     });
                     self.push_batch(PipelineKind::Image, entry.texture_id, start, 1, px_rect);
                 }
@@ -2840,7 +2901,7 @@ impl UiRenderer {
                         continue;
                     }
                     let r_scale = avg_world_scale(&tx.transforms, *transform, scale);
-                    let Some((clip_rect, clip_radii)) = resolved_clip.to_shader_clip() else {
+                    let Some(sc) = resolved_clip.to_shader_clip() else {
                         continue;
                     };
                     let [cos_delta, sin] = rotation.shader_basis();
@@ -2851,8 +2912,9 @@ impl UiRenderer {
                         uv: *uv,
                         tint: [tint[0], tint[1], tint[2], tint[3] * opacity],
                         radii: radii.scale(r_scale).0,
-                        clip_rect,
-                        clip_radii,
+                        clip_rect: sc.rect,
+                        clip_radii: sc.radii,
+                        clip_shape: sc.shape_vec(),
                     });
                     self.push_batch(PipelineKind::Image, *texture_id, start, 1, px_rect);
                 }
@@ -2910,7 +2972,7 @@ impl UiRenderer {
                     ) {
                         continue;
                     }
-                    let Some((clip_rect, clip_radii)) = resolved_clip.to_shader_clip() else {
+                    let Some(sc) = resolved_clip.to_shader_clip() else {
                         continue;
                     };
                     if let Some(key) = cache_key
@@ -2930,8 +2992,7 @@ impl UiRenderer {
                             Rect::new(px_bounds.x - wscale[0], px_bounds.y - wscale[1], cw as f32 * wscale[0], ch as f32 * wscale[1]),
                             [cw, ch],
                             opacity,
-                            clip_rect,
-                            clip_radii,
+                            sc,
                             px_rect,
                         );
                         continue;
@@ -2942,8 +3003,9 @@ impl UiRenderer {
                         px_bounds,
                         scale: r_scale,
                         opacity,
-                        clip_rect,
-                        clip_radii,
+                        clip_rect: sc.rect,
+                        clip_radii: sc.radii,
+                        clip_shape: sc.shape,
                         cmd: draw,
                     };
                     if let Some(node) = self.custom_nodes.get_mut(&draw.node) {
@@ -3396,6 +3458,9 @@ pub(crate) fn resolve_cached_clip(
     if vis.is_empty() {
         return ResolvedClip::Culled;
     }
+    if cached.shape == ShapeKind::Superellipse {
+        return ResolvedClip::Rounded(cr.to_array(), [0.0; 4], ShapeKind::Superellipse, None);
+    }
     let r = cached.radii;
     let touches_corner = (r[0] > 0.0 && vis.x < cr.x + r[0] + 1.0 && vis.y < cr.y + r[0] + 1.0)
         || (r[1] > 0.0 && vis.max_x() > cr.max_x() - r[1] - 1.0 && vis.y < cr.y + r[1] + 1.0)
@@ -3404,7 +3469,7 @@ pub(crate) fn resolve_cached_clip(
             && vis.max_y() > cr.max_y() - r[2] - 1.0)
         || (r[3] > 0.0 && vis.x < cr.x + r[3] + 1.0 && vis.max_y() > cr.max_y() - r[3] - 1.0);
     if touches_corner {
-        return ResolvedClip::Rounded(cr.to_array(), r, cached.safe_inner);
+        return ResolvedClip::Rounded(cr.to_array(), r, cached.shape, cached.safe_inner);
     }
     if cached.is_int {
         if item_px.x >= cr.x - 1e-3
@@ -3428,7 +3493,7 @@ pub(crate) fn resolve_cached_clip(
     {
         ResolvedClip::Unclipped
     } else {
-        ResolvedClip::Rounded(cr.to_array(), r, cached.safe_inner)
+        ResolvedClip::Rounded(cr.to_array(), r, cached.shape, cached.safe_inner)
     }
 }
 
@@ -3611,7 +3676,7 @@ struct LayerCmdPlacement {
     offset: [u32; 2],
     scale: [u32; 2],
     opacity: u32,
-    clip: Option<([u32; 4], [u32; 4])>,
+    clip: Option<([u32; 4], [u32; 4], ShapeKind)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3638,8 +3703,8 @@ fn cmd_placement(tx: &SceneTransaction, cmd: &DrawCmd, scale: f32) -> Option<Lay
             offset: device_offset(&tx.transforms, transform, scale).map(f32_key),
             scale: tx.transforms.world_scale(transform).map(f32_key),
             opacity: f32_key(opacity),
-            clip: cmd.clip().and_then(|id| tx.clips.resolved(id, &tx.transforms))
-                .map(|(r, rad)| (r.to_array().map(f32_key), rad.0.map(f32_key))),
+            clip: cmd.clip().and_then(|id| tx.clips.resolved_shaped(id, &tx.transforms))
+                .map(|(r, rad, shape)| (r.to_array().map(f32_key), rad.0.map(f32_key), shape)),
         }
     })
 }

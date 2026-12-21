@@ -16,10 +16,11 @@ pub struct BackdropRegion {
     pub probe: [f32; 4],
     pub clip_rect: [f32; 4],
     pub clip_radii: [f32; 4],
+    pub clip_shape: [u32; 4],
     pub mesh_id: u64,
 }
 
-const _: () = assert!(std::mem::offset_of!(BackdropRegion, mesh_id) == 128);
+const _: () = assert!(std::mem::offset_of!(BackdropRegion, mesh_id) == 144);
 
 impl BackdropRegion {
     pub fn triangle(points: [f32;6], exterior: u32) -> Self {
@@ -31,6 +32,8 @@ impl BackdropRegion {
     pub const SQUIRCLE: [f32; 4] = [4., 1., 0., 0.];
     pub const SUPERELLIPSE_KIND: f32 = -1.125;
     pub const RAIL_KIND: f32 = -1.5;
+    pub const CLIP_SQUIRCLE: u32 = 0;
+    pub const CLIP_SUPERELLIPSE: u32 = 2;
 
     pub fn superellipse(bounds: [f32; 4]) -> Self {
         Self { bounds, shape: [Self::SUPERELLIPSE_KIND, 1., 0., 0.], ..Default::default() }
@@ -88,6 +91,7 @@ impl BackdropRegion {
 
     pub fn with_probe(self, probe: [f32; 4]) -> Self { Self { probe, ..self } }
     pub fn with_clip(self, clip_rect: [f32; 4], clip_radii: [f32; 4]) -> Self { Self { clip_rect, clip_radii, ..self } }
+    pub fn with_clip_shape(self, clip_shape: u32) -> Self { Self { clip_shape: [clip_shape, 0, 0, 0], ..self } }
     pub fn with_mesh_id(self, mesh_id: u64) -> Self { Self { mesh_id, ..self } }
 
     fn has_contrast(&self) -> bool { self.shape[0] != -1. && !self.is_rail() && self.contrast_options[1] > 0. }
@@ -111,7 +115,7 @@ impl BackdropRegion {
         Self { bounds, radii: radii.map(|r| r * factor), shape, ..Default::default() }
     }
 
-    fn rotated(self, turns: u32, [width, height]: [f32; 2]) -> Self {
+    pub(crate) fn rotated(self, turns: u32, [width, height]: [f32; 2]) -> Self {
         let rot_pt = |x, y| match turns { 1 => [height - y, x], 2 => [width - x, height - y], 3 => [y, width - x], _ => [x, y] };
         let rot_rect = |[x, y, w, h]: [f32; 4]| match turns {
             1 => [height - y - h, x, h, w], 2 => [width - x - w, height - y - h, w, h], 3 => [y, width - x - w, h, w], _ => [x, y, w, h],
@@ -122,7 +126,7 @@ impl BackdropRegion {
         if self.shape[0] <= -2. {
             let (a, b, c) = (rot_pt(self.radii[0], self.radii[1]), rot_pt(self.radii[2], self.radii[3]), rot_pt(self.shape[2], self.shape[3]));
             let base = Self::triangle([a[0], a[1], b[0], b[1], c[0], c[1]], ((-self.shape[0] - 2.) * 8.).round() as u32);
-            return Self { shape: [base.shape[0], self.shape[1], base.shape[2], base.shape[3]], probe, clip_rect, clip_radii, ..base }
+            return Self { shape: [base.shape[0], self.shape[1], base.shape[2], base.shape[3]], probe, clip_rect, clip_radii, clip_shape: self.clip_shape, ..base }
                 .with_contrast(self.contrast, self.contrast_options).with_mesh_id(self.mesh_id);
         }
         let bounds = rot_rect(self.bounds);
@@ -155,14 +159,20 @@ const fn vattr(shader_location: u32, offset: usize) -> wgpu::VertexAttribute {
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: offset as u64, shader_location }
 }
 
-const EDGE_ATTRS: [wgpu::VertexAttribute; 9] = [
+const fn vattr_u32(shader_location: u32, offset: usize) -> wgpu::VertexAttribute {
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: offset as u64, shader_location }
+}
+
+const EDGE_ATTRS: [wgpu::VertexAttribute; 10] = [
     vattr(0, 0), vattr(1, 16), vattr(2, 32), vattr(3, 48), vattr(4, 64), vattr(5, 80), vattr(6, 96), vattr(7, 112),
-    vattr(8, std::mem::offset_of!(Edge, area)),
+    vattr_u32(8, std::mem::offset_of!(BackdropRegion, clip_shape)),
+    vattr(9, std::mem::offset_of!(Edge, area)),
 ];
 
-const FALLBACK_ATTRS: [wgpu::VertexAttribute; 10] = [
+const FALLBACK_ATTRS: [wgpu::VertexAttribute; 11] = [
     vattr(0, 0), vattr(1, 16), vattr(2, 32), vattr(3, 48), vattr(4, 64), vattr(5, 80), vattr(6, 96), vattr(7, 112),
-    vattr(8, std::mem::offset_of!(Fallback, color)), vattr(9, std::mem::offset_of!(Fallback, target)),
+    vattr_u32(8, std::mem::offset_of!(BackdropRegion, clip_shape)),
+    vattr(9, std::mem::offset_of!(Fallback, color)), vattr(10, std::mem::offset_of!(Fallback, target)),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -524,6 +534,7 @@ pub(crate) struct RailGlassUniform {
     pub(crate) quad0: [f32; 4],
     pub(crate) quad1: [f32; 4],
     pub(crate) thumb_shape: [f32; 4],
+    pub(crate) clip_shapes: [u32; 4],
 }
 
 fn build_rail_pair_uniform(
@@ -568,6 +579,7 @@ fn build_rail_pair_uniform(
         quad0: q0,
         quad1: q1,
         thumb_shape: rail_thumb_shape_uniform(),
+        clip_shapes: [r0.clip_shape[0], r1.clip_shape[0], 0, 0],
     }
 }
 
@@ -834,7 +846,7 @@ pub(crate) fn plan_rail_blur(
 
 const RAIL_UNIFORM_SIZE: u64 = std::mem::size_of::<RailGlassUniform>() as u64;
 const RAIL_UNIFORM_STRIDE: u64 = 256;
-const _: () = assert!(std::mem::size_of::<RailGlassUniform>() == 240);
+const _: () = assert!(std::mem::size_of::<RailGlassUniform>() == 256);
 const _: () = assert!(RAIL_UNIFORM_SIZE <= RAIL_UNIFORM_STRIDE);
 
 pub(crate) struct Recipes {
@@ -1521,7 +1533,7 @@ impl BackdropBlur {
             let mut whole = PixelRect::new(xs[0], ys[0], xs[5], ys[5]);
             let clip_safe = region.has_clip().then(|| {
                 whole = whole.intersect(rect_to_pixels(region.clip_rect, extent, 1.));
-                if region.clip_radii.iter().any(|r| *r < 0.) {
+                if region.clip_shape[0] == BackdropRegion::CLIP_SUPERELLIPSE || region.clip_radii.iter().any(|r| *r < 0.) {
                     return PixelRect::EMPTY;
                 }
                 let [cx, cy, cw, ch] = region.clip_rect;

@@ -92,7 +92,11 @@ fn mask_to_region(m: &ctk_render::BackdropMask) -> BackdropRegion {
     .with_probe(m.probe)
     .with_mesh_id(m.mesh_id);
     let r = if m.clip_rect[2] > 0. && m.clip_rect[3] > 0. {
-        r.with_clip(m.clip_rect, m.clip_radii)
+        let clip_shape = match m.clip_shape {
+            ctk_scene::ShapeKind::Superellipse => BackdropRegion::CLIP_SUPERELLIPSE,
+            ctk_scene::ShapeKind::Squircle | ctk_scene::ShapeKind::Circle => BackdropRegion::CLIP_SQUIRCLE,
+        };
+        r.with_clip(m.clip_rect, m.clip_radii).with_clip_shape(clip_shape)
     } else {
         r
     };

@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use crate::display::ShapeKind;
 use crate::geometry::{PixelRect, Radii, Rect};
 use crate::property::{ClipId, ClipTree, TransformTree};
 
@@ -8,7 +9,7 @@ pub(crate) const MAX_DAMAGE_HISTORY: usize = 8;
 #[derive(Clone, Debug, Default)]
 pub struct DamageTracker {
     history: VecDeque<Vec<PixelRect>>,
-    prev_clips: Vec<Option<(Rect, Radii)>>,
+    prev_clips: Vec<Option<(Rect, Radii, ShapeKind)>>,
     has_clip_snapshot: bool,
 }
 
@@ -27,7 +28,7 @@ impl DamageTracker {
 
     pub fn sync_clips(&mut self, clips: &ClipTree, transforms: &TransformTree) {
         self.prev_clips.clear();
-        self.prev_clips.extend(clips.ids().map(|cid| clips.resolved(cid, transforms)));
+        self.prev_clips.extend(clips.ids().map(|cid| clips.resolved_shaped(cid, transforms)));
         self.has_clip_snapshot = true;
     }
 
@@ -39,7 +40,7 @@ impl DamageTracker {
         for idx in 0..self.prev_clips.len().max(curr_len) {
             let prev = self.prev_clips.get(idx).copied().flatten();
             let curr = (idx < curr_len)
-                .then(|| clips.resolved(ClipId::from_index(idx), transforms))
+                .then(|| clips.resolved_shaped(ClipId::from_index(idx), transforms))
                 .flatten();
             if prev != curr {
                 return true;
@@ -64,12 +65,12 @@ impl DamageTracker {
         let mut changed = false;
         for idx in 0..self.prev_clips.len().max(curr_len) {
             let prev = self.prev_clips.get(idx).copied().flatten();
-            let curr = (idx < curr_len).then(|| clips.resolved(ClipId::from_index(idx), transforms)).flatten();
+            let curr = (idx < curr_len).then(|| clips.resolved_shaped(ClipId::from_index(idx), transforms)).flatten();
             if prev != curr {
                 changed = true;
                 let dirty = match (prev, curr) {
-                    (Some((a, _)), Some((b, _))) => a.union(b),
-                    (Some((a, _)), None) | (None, Some((a, _))) => a,
+                    (Some((a, _, _)), Some((b, _, _))) => a.union(b),
+                    (Some((a, _, _)), None) | (None, Some((a, _, _))) => a,
                     (None, None) => Rect::ZERO,
                 };
                 let px = dirty.expand(2.0).to_pixel_rect(scale, viewport).align_16(viewport);

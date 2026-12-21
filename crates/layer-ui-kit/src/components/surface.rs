@@ -271,6 +271,22 @@ pub fn bind_panel_shell<T, O: Clone>(
     Some(node)
 }
 
+pub fn header_pill_shaped<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    class: CapySurface,
+    rect: Rect,
+    radii: Radii,
+    shape: ShapeKind,
+) -> Option<Rect> {
+    let style = theme.surface_style(class, ctx.tone);
+    if style.tint.0[3] <= 0.0 && style.border.width <= 0.0 && style.shadow.blur_radius <= 0.0 {
+        return None;
+    }
+    ctx.glass_surface(rect, radii, shape, style, GlassMode::CanvasBlur);
+    Some(rect)
+}
+
 pub fn header_pill<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -278,12 +294,7 @@ pub fn header_pill<T, O>(
     rect: Rect,
     radii: Radii,
 ) -> Option<Rect> {
-    let style = theme.surface_style(class, ctx.tone);
-    if style.tint.0[3] <= 0.0 && style.border.width <= 0.0 && style.shadow.blur_radius <= 0.0 {
-        return None;
-    }
-    ctx.glass_surface(rect, radii, ShapeKind::Squircle, style, GlassMode::CanvasBlur);
-    Some(rect)
+    header_pill_shaped(ctx, theme, class, rect, radii, ShapeKind::Squircle)
 }
 
 pub fn header_hover_tint(theme: &CapyTheme) -> f32 {

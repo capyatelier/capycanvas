@@ -5189,6 +5189,7 @@ fn cold_gallery_frame_with_elevated_masks_waits_for_blur_pipelines_before_presen
         probe: [16.0, 16.0, 64.0, 64.0],
         clip_rect: [-1.0; 4],
         clip_radii: [0.0; 4],
+        clip_shape: [0; 4],
         mesh_id: 0,
     };
     *chrome.chrome.lock().unwrap() = Some(Arc::new(crate::composed::ComposedChromeState {

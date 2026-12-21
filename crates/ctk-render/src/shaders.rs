@@ -68,6 +68,7 @@ pub(crate) struct QuadInstance {
     pub(crate) border_color: [f32; 4],
     pub(crate) clip_rect: [f32; 4],
     pub(crate) clip_radii: [f32; 4],
+    pub(crate) clip_shape: [u32; 4],
     pub(crate) params: [f32; 4],
     pub(crate) draw_rect: [f32; 4],
     pub(crate) aabb_clip: [f32; 4],
@@ -81,6 +82,7 @@ pub(crate) struct ShadowInstance {
     pub(crate) color: [f32; 4],
     pub(crate) clip_rect: [f32; 4],
     pub(crate) clip_radii: [f32; 4],
+    pub(crate) clip_shape: [u32; 4],
     pub(crate) params: [f32; 4],
     pub(crate) hole_rect: [f32; 4],
     pub(crate) outer_rect: [f32; 4],
@@ -96,6 +98,7 @@ pub(crate) struct FillInstance {
     pub(crate) radii: [f32; 4],
     pub(crate) clip_rect: [f32; 4],
     pub(crate) clip_radii: [f32; 4],
+    pub(crate) clip_shape: [u32; 4],
     pub(crate) border_color: [f32; 4],
     pub(crate) fill_params: [f32; 4],
     pub(crate) params: [f32; 4],
@@ -112,6 +115,7 @@ pub(crate) struct StrokeInstance {
     pub(crate) color: [f32; 4],
     pub(crate) clip_rect: [f32; 4],
     pub(crate) clip_radii: [f32; 4],
+    pub(crate) clip_shape: [u32; 4],
     pub(crate) params: [f32; 4],
 }
 
@@ -124,6 +128,7 @@ pub(crate) struct ConcaveInstance {
     pub(crate) border_color: [f32; 4],
     pub(crate) clip_rect: [f32; 4],
     pub(crate) clip_radii: [f32; 4],
+    pub(crate) clip_shape: [u32; 4],
     pub(crate) params: [f32; 4],
 }
 
@@ -136,6 +141,7 @@ pub(crate) struct CapsuleInstance {
     pub(crate) color_b: [f32; 4],
     pub(crate) clip_rect: [f32; 4],
     pub(crate) clip_radii: [f32; 4],
+    pub(crate) clip_shape: [u32; 4],
 }
 
 #[repr(C)]
@@ -146,6 +152,7 @@ pub(crate) struct GlyphInstance {
     pub(crate) color: [f32; 4],
     pub(crate) clip_rect: [f32; 4],
     pub(crate) clip_radii: [f32; 4],
+    pub(crate) clip_shape: [u32; 4],
     pub(crate) params: [f32; 4],
 }
 
@@ -159,6 +166,7 @@ pub(crate) struct ImageInstance {
     pub(crate) radii: [f32; 4],
     pub(crate) clip_rect: [f32; 4],
     pub(crate) clip_radii: [f32; 4],
+    pub(crate) clip_shape: [u32; 4],
 }
 
 pub(crate) fn slice_as_bytes<T: Copy>(slice: &[T]) -> &[u8] {
@@ -558,9 +566,18 @@ fn ring_arc_sdf(local_p: vec2<f32>, shape_a: vec4<f32>, shape_b: vec4<f32>) -> f
     return d;
 }
 
-fn clip_cov(clip_p: vec2<f32>, packed: vec3<u32>, enabled: bool) -> f32 {
+fn clip_cov(clip_p: vec2<f32>, packed: vec3<u32>, enabled: bool, clip_shape: u32) -> f32 {
     if !enabled { return 1.0; }
-    return clamp(0.5 - packed_shape_sdf(clip_p, packed, 0u), 0.0, 1.0);
+    let half = unpack_half_u16(packed.x);
+    let radii = unpack_vec4_f16(packed.yz);
+    switch clip_shape {
+        case SHAPE_SUPERELLIPSE: {
+            return clamp(0.5 - local_shape_sdf(clip_p, half, vec4<f32>(0.0), SHAPE_SUPERELLIPSE), 0.0, 1.0);
+        }
+        default: {
+            return clamp(0.5 - local_shape_sdf(clip_p, half, radii, SHAPE_SQUIRCLE), 0.0, 1.0);
+        }
+    }
 }
 
 fn aa_cov(d: f32, half_w: f32) -> f32 {
@@ -596,6 +613,7 @@ struct QuadInstance {
     border_color: vec4<f32>,
     clip_rect: vec4<f32>,
     clip_radii: vec4<f32>,
+    clip_shape: vec4<u32>,
     params: vec4<f32>,
     draw_rect: vec4<f32>,
     aabb_clip: vec4<f32>,
@@ -634,6 +652,7 @@ struct QuadInstance {
     border_color: vec4<f32>,
     clip_rect: vec4<f32>,
     clip_radii: vec4<f32>,
+    clip_shape: vec4<u32>,
     params: vec4<f32>,
     draw_rect: vec4<f32>,
     aabb_clip: vec4<f32>,
@@ -716,10 +735,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         | (select(0u, 2u, has_clip))
         | (select(0u, 4u, has_border))
         | (select(0u, 8u, padding_box))
+        | ((inst.clip_shape.x & 3u) << 5u)
         | ((u32(round(clamp(inst.params.x, 0.0, 255.0) * 16.0)) & 0xfffu) << 16u);
-    let clip_half_xy = max(inst.clip_rect.zw, vec2<f32>(0.0)) * 0.5;
-    let clip_p = pixel - (inst.clip_rect.xy + clip_half_xy);
-    let clip_r = pnl_radii(inst.clip_rect, inst.clip_radii);
     return VertexOut(
         pixel_to_ndc(pixel),
         local_p,
@@ -735,12 +752,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
             pack2x16float(border.rg),
             pack2x16float(border.ba),
         ),
-        clip_p,
-        vec3<u32>(
-            pack_half_u16(clip_half_xy),
-            pack2x16float(clip_r.xy),
-            pack2x16float(clip_r.zw),
-        ),
+        shape_local(pixel, inst.clip_rect),
+        pack_shape(inst.clip_rect, inst.clip_radii),
         tail,
     );
 }
@@ -765,12 +778,7 @@ fn shade(in: VertexOut) -> vec4<f32> {
         }
     }
     let outer = clamp(0.5 - d, 0.0, 1.0);
-    var clip_alpha = 1.0;
-    if (flags & 2u) != 0u {
-        let clip_half = unpack_half_u16(in.clip_packed.x);
-        let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
-        clip_alpha = clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, 0u), 0.0, 1.0);
-    }
+    let clip_alpha = clip_cov(in.clip_p, in.clip_packed, (flags & 2u) != 0u, (flags >> 5u) & 3u);
     let fill = unpack_vec4_f16(in.colors_packed.xy);
     var out_color = fill;
     if (flags & 4u) != 0u {
@@ -803,7 +811,7 @@ fn fs_punch(in: VertexOut) -> @location(0) vec4<f32> { return punch(shade(in).a,
 
 const SHADOW_SDF_WGSL: &str = r#"
 struct ShadowInstance {
-    bounds: vec4<f32>, radii: vec4<f32>, color: vec4<f32>, clip_rect: vec4<f32>, clip_radii: vec4<f32>,
+    bounds: vec4<f32>, radii: vec4<f32>, color: vec4<f32>, clip_rect: vec4<f32>, clip_radii: vec4<f32>, clip_shape: vec4<u32>,
     params: vec4<f32>, hole_rect: vec4<f32>, outer_rect: vec4<f32>, cutout_rect: vec4<f32>, cutout_radii: vec4<f32>, extra: vec4<f32>,
 };
 
@@ -845,7 +853,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         | select(0u, 4u, inst.cutout_rect.z >= 0.0)
         | ((cutout_kind & 1u) << 3u)
         | (((shape_kind >> 1u) & 1u) << 4u)
-        | (((cutout_kind >> 1u) & 1u) << 5u);
+        | (((cutout_kind >> 1u) & 1u) << 5u)
+        | ((inst.clip_shape.x & 3u) << 6u);
     let col = vec4<f32>(encode_ui_rgb(inst.color.rgb), clamp(inst.color.a, 0.0, 1.0));
     let shape_p = pack_shape(inst.bounds, inst.radii);
     return VertexOut(
@@ -883,7 +892,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let shape_kind = (flags & 1u) | (((flags >> 4u) & 1u) << 1u);
     let half = unpack_half_u16(in.shape_packed.x);
     let radii = unpack_vec4_f16(in.shape_packed.yz);
-    var mask = shadow_panel_mask(in, half, radii, shape_kind) * clip_cov(in.clip_and_cutout_p.xy, in.clip_packed, (flags & 2u) != 0u);
+    var mask = shadow_panel_mask(in, half, radii, shape_kind)
+        * clip_cov(in.clip_and_cutout_p.xy, in.clip_packed, (flags & 2u) != 0u, (flags >> 6u) & 3u);
     if (flags & 4u) != 0u {
         let cutout_kind = ((flags >> 3u) & 1u) | (((flags >> 5u) & 1u) << 1u);
         let cutout_d = packed_shape_sdf(in.clip_and_cutout_p.zw, in.cutout_packed, cutout_kind);
@@ -910,7 +920,7 @@ fn fs_mask(in: VertexOut) -> @location(0) vec4<f32> {
 const GLYPH_WGSL: &str = r#"
 struct GlyphInstance {
     bounds: vec4<f32>, uv: vec4<f32>, color: vec4<f32>,
-    clip_rect: vec4<f32>, clip_radii: vec4<f32>, params: vec4<f32>,
+    clip_rect: vec4<f32>, clip_radii: vec4<f32>, clip_shape: vec4<u32>, params: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<GlyphInstance>;
@@ -931,7 +941,9 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let inst = instances[instance];
     let c = quad_corner(vertex);
     let pixel = atlas_pixel(inst.bounds, c, inst.params.yz);
-    let flags = select(0u, 1u, inst.params.x > 0.5) | select(0u, 2u, inst.clip_rect.z >= 0.0);
+    let flags = select(0u, 1u, inst.params.x > 0.5)
+        | select(0u, 2u, inst.clip_rect.z >= 0.0)
+        | ((inst.clip_shape.x & 3u) << 2u);
     let col = vec4<f32>(encode_ui_rgb(inst.color.rgb), clamp(inst.color.a, 0.0, 1.0));
     return VertexOut(
         pixel_to_ndc(pixel),
@@ -945,7 +957,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let flags = in.color_and_flags.z;
-    let clip = clip_cov(in.clip_p, in.clip_packed, (flags & 2u) != 0u);
+    let clip = clip_cov(in.clip_p, in.clip_packed, (flags & 2u) != 0u, (flags >> 2u) & 3u);
     let color_out = unpack_vec4_f16(in.color_and_flags.xy);
     if (flags & 1u) != 0u {
         return ui_premul_to_output(textureSampleLevel(color_atlas, atlas_sampler, in.uv, 0.0)) * (color_out.a * clip);
@@ -959,7 +971,7 @@ const IMAGE_WGSL: &str = r#"
 struct ImageInstance {
     rotation: vec4<f32>,
     bounds: vec4<f32>, uv: vec4<f32>, tint: vec4<f32>,
-    radii: vec4<f32>, clip_rect: vec4<f32>, clip_radii: vec4<f32>,
+    radii: vec4<f32>, clip_rect: vec4<f32>, clip_radii: vec4<f32>, clip_shape: vec4<u32>,
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<ImageInstance>;
@@ -989,7 +1001,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let upright = quad.xy + c * quad.zw;
     let cutout = inst.rotation.z > 0.5;
     let flags = select(0u, 1u, has_radii) | select(0u, 2u, inst.clip_rect.z >= 0.0)
-        | select(0u, 4u, raw_output) | select(0u, 8u, cutout);
+        | select(0u, 4u, raw_output) | select(0u, 8u, cutout) | ((inst.clip_shape.x & 3u) << 4u);
     let tint = vec4<f32>(inst.tint.rgb * inst.tint.a, inst.tint.a);
     return VertexOut(
         pixel_to_ndc(pixel),
@@ -1005,8 +1017,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let flags = in.tint_and_flags.z;
-    let cov = clip_cov(in.clip_p, in.clip_packed, (flags & 2u) != 0u)
-        * clip_cov(in.local_p, in.shape_packed, (flags & 1u) != 0u);
+    let cov = clip_cov(in.clip_p, in.clip_packed, (flags & 2u) != 0u, (flags >> 4u) & 3u)
+        * clip_cov(in.local_p, in.shape_packed, (flags & 1u) != 0u, SHAPE_SQUIRCLE);
     let tint = unpack_vec4_f16(in.tint_and_flags.xy);
     let sample = textureSampleLevel(image_tex, image_sampler, in.uv, 0.0);
     if (flags & 4u) != 0u { return sample * (tint.a * cov); }
@@ -1060,7 +1072,7 @@ fn fs_window_corner(in: CornerOut) -> @location(0) vec4<f32> {
 
 const FILL_WGSL: &str = r#"
 struct FillInstance {
-    bounds: vec4<f32>, radii: vec4<f32>, clip_rect: vec4<f32>, clip_radii: vec4<f32>,
+    bounds: vec4<f32>, radii: vec4<f32>, clip_rect: vec4<f32>, clip_radii: vec4<f32>, clip_shape: vec4<u32>,
     border_color: vec4<f32>, fill_params: vec4<f32>, params: vec4<f32>,
     stop_offsets_0: vec4<f32>, stop_offsets_1: vec4<f32>, stop_colors: array<vec4<f32>, 8>,
 };
@@ -1080,13 +1092,14 @@ struct VertexOut {
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
     let inst = instances[instance];
     let pixel = mix(inst.bounds.xy - vec2<f32>(1.0), inst.bounds.xy + inst.bounds.zw + vec2<f32>(1.0), quad_corner(vertex));
+    let clip_flags = select(0u, 1u, inst.clip_rect.z >= 0.0) | ((inst.clip_shape.x & 3u) << 1u);
     return VertexOut(
         pixel_to_ndc(pixel),
         shape_local(pixel, inst.bounds),
         pixel,
         shape_local(pixel, inst.clip_rect),
         instance,
-        vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), select(0u, 1u, inst.clip_rect.z >= 0.0)),
+        vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), clip_flags),
     );
 }
 
@@ -1119,7 +1132,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let fill_cfg = instances[idx].params;
     let shape_kind = u32(round(clamp(fill_cfg.w, 0.0, 2.0)));
     let d = local_shape_sdf(in.local_p, bounds.zw * 0.5, pnl_radii(bounds, instances[idx].radii), shape_kind);
-    let outer = clamp(0.5 - d, 0.0, 1.0) * clip_cov(in.clip_p, in.clip_packed.xyz, in.clip_packed.w != 0u);
+    let outer = clamp(0.5 - d, 0.0, 1.0)
+        * clip_cov(in.clip_p, in.clip_packed.xyz, (in.clip_packed.w & 1u) != 0u, (in.clip_packed.w >> 1u) & 3u);
     if outer <= 0.0 { discard; }
     let kind = u32(fill_cfg.x + 0.5);
     let fp = instances[idx].fill_params;
@@ -1147,7 +1161,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 const STROKE_WGSL: &str = r#"
 struct StrokeInstance {
     bounds: vec4<f32>, radii: vec4<f32>, color: vec4<f32>,
-    clip_rect: vec4<f32>, clip_radii: vec4<f32>, params: vec4<f32>,
+    clip_rect: vec4<f32>, clip_radii: vec4<f32>, clip_shape: vec4<u32>, params: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<StrokeInstance>;
@@ -1188,7 +1202,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let flags = select(0u, 1u, is_ring)
         | ((shape_kind & 1u) << 1u)
         | select(0u, 4u, inst.clip_rect.z >= 0.0)
-        | (((shape_kind >> 1u) & 1u) << 3u);
+        | (((shape_kind >> 1u) & 1u) << 3u)
+        | ((inst.clip_shape.x & 3u) << 4u);
     return VertexOut(
         pixel_to_ndc(pixel), local_p, shape_local(pixel, inst.clip_rect),
         shape_a, shape_b, ui_to_output(inst.color),
@@ -1207,7 +1222,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let d = local_shape_sdf(in.local_p, in.shape_a.xy, in.shape_b, shape_kind);
         cov = max(clamp(0.5 - (d - in.shape_a.w), 0.0, 1.0) - clamp(0.5 - (d - in.shape_a.z), 0.0, 1.0), 0.0);
     }
-    cov *= clip_cov(in.clip_p, in.clip_packed.xyz, (flags & 4u) != 0u);
+    cov *= clip_cov(in.clip_p, in.clip_packed.xyz, (flags & 4u) != 0u, (flags >> 4u) & 3u);
     if cov <= 0.0 { discard; }
     return in.color_out * cov;
 }
@@ -1216,7 +1231,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 const CONCAVE_WGSL: &str = r#"
 struct ConcaveInstance {
     bounds: vec4<f32>, radii: vec4<f32>, fill: vec4<f32>, border_color: vec4<f32>,
-    clip_rect: vec4<f32>, clip_radii: vec4<f32>, params: vec4<f32>,
+    clip_rect: vec4<f32>, clip_radii: vec4<f32>, clip_shape: vec4<u32>, params: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<ConcaveInstance>;
@@ -1245,7 +1260,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         | select(0u, 2u, inst.clip_rect.z >= 0.0)
         | select(0u, 4u, inst.params.x > 0.0 && border_out.a > 0.0)
         | select(0u, 8u, signed_mode)
-        | (((shape_kind >> 1u) & 1u) << 4u);
+        | (((shape_kind >> 1u) & 1u) << 4u)
+        | ((inst.clip_shape.x & 3u) << 5u);
     let radii = select(
         pnl_radii(inst.bounds, inst.radii),
         pnl_radii_signed(inst.bounds, inst.radii),
@@ -1285,7 +1301,7 @@ fn shade(in: VertexOut) -> vec4<f32> {
         d_outer = max(d_box, d_arc);
         d_border = d_arc;
     }
-    let clip = clip_cov(in.clip_p, in.clip_packed.xyz, (flags & 2u) != 0u);
+    let clip = clip_cov(in.clip_p, in.clip_packed.xyz, (flags & 2u) != 0u, (flags >> 5u) & 3u);
     let outer = clamp(0.5 - d_outer, 0.0, 1.0) * clip;
     if outer <= 0.0 { discard; }
     var out_color = in.fill_out;
@@ -1307,7 +1323,7 @@ fn fs_punch(in: VertexOut) -> @location(0) vec4<f32> { return punch(shade(in).a,
 const POLYLINE_WGSL: &str = r#"
 struct CapsuleInstance {
     endpoints: vec4<f32>, radii: vec4<f32>, color_a: vec4<f32>, color_b: vec4<f32>,
-    clip_rect: vec4<f32>, clip_radii: vec4<f32>,
+    clip_rect: vec4<f32>, clip_radii: vec4<f32>, clip_shape: vec4<u32>,
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<CapsuleInstance>;
@@ -1335,10 +1351,11 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let pad = max(ra, rb) + 1.5;
     let extent = max(inst.radii.xy, inst.radii.zw);
     let pixel = inst.endpoints.xy + dir * mix(-extent.x - 1.5, h + extent.y + 1.5, c.x) + vec2<f32>(-dir.y, dir.x) * mix(-pad, pad, c.y);
+    let clip_flags = select(0u, 1u, inst.clip_rect.z >= 0.0) | ((inst.clip_shape.x & 3u) << 1u);
     return VertexOut(
         pixel_to_ndc(pixel), pixel, shape_local(pixel, inst.clip_rect),
         inst.endpoints, inst.radii, ui_to_output(inst.color_a), ui_to_output(inst.color_b),
-        vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), select(0u, 1u, inst.clip_rect.z >= 0.0)),
+        vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), clip_flags),
     );
 }
 
@@ -1393,7 +1410,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         else if k > a * h { d = length(q - vec2<f32>(0.0, h)) - rb; }
         else { d = dot(q, vec2<f32>(a, b)) - ra; }
     }
-    let cov = aa_cov(d, mix(ra, rb, t)) * clip_cov(in.clip_p, in.clip_packed.xyz, in.clip_packed.w != 0u);
+    let cov = aa_cov(d, mix(ra, rb, t))
+        * clip_cov(in.clip_p, in.clip_packed.xyz, (in.clip_packed.w & 1u) != 0u, (in.clip_packed.w >> 1u) & 3u);
     if cov <= 0.0 { discard; }
     return mix(in.color_a_out, in.color_b_out, t) * cov;
 }

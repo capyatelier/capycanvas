@@ -609,6 +609,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         parent: None,
         rect: Rect::new(0.0, 0.0, 800.0, 600.0),
         radii: Radii::ZERO,
+        shape: ctk_scene::ShapeKind::Squircle,
         transform: TransformId::ROOT,
     });
     let mut scrolls = ScrollTree::new();
@@ -1279,6 +1280,7 @@ fn slider_and_control_widgets_paint_expected_commands_and_layouts() {
             parent: None,
             rect: Rect::new(0.0, 0.0, 400.0, 300.0),
             radii: Radii::ZERO,
+            shape: ctk_scene::ShapeKind::Squircle,
             transform: tx,
         });
         {

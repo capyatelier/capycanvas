@@ -459,10 +459,10 @@ fn paint_preview_overlay(
             ctx.paint.record_damage(strip_rect);
             ctx.paint.record_damage(pl.card_rect);
             let outline = ctk_scene::PopupOutline {
-                rect: pl.card_rect, radius: pl.card_radius, shape: ctk_scene::ShapeKind::Squircle, pointer: None,
+                rect: pl.card_rect, radius: pl.card_radius, shape: pl.card_shape, pointer: None,
             };
             ctx.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: outline, consume_outside: false });
-            ctx.push_part_shaped_cursor(pl.card_rect, ctk_scene::ShapeKind::Squircle, ctk_scene::Radii::uniform(pl.card_radius),
+            ctx.push_part_shaped_cursor(pl.card_rect, pl.card_shape, ctk_scene::Radii::uniform(pl.card_radius),
                 CursorIcon::Default, PanelPart::Local { key: BRUSH_PREVIEW_KEY });
             let label = ctx.snapshot.settings.localization.text(if bookmarked {
                 MessageId::WORKSPACE_TOOLBAR_REMOVE_BOOKMARK
@@ -1094,10 +1094,17 @@ mod tests {
                 assert!(bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, binding).is_empty(), "{platform:?}/{source:?}/{control:?} removed from published snapshot");
                 assert!(unbookmarked.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-plus-symbolic")), "{platform:?}/{source:?}/{control:?} flips back to plus");
 
-                let outer_corner = [bm_rect.max_x() - 1.0, bm_rect.y + 1.0];
-                assert!(host.latest_layout().hits.hit_test(outer_corner).is_none_or(|(_, hit, _)| {
+                let bm_outer_corner = [bm_rect.max_x() - 1.0, bm_rect.y + 1.0];
+                assert!(host.latest_layout().hits.hit_test(bm_outer_corner).is_none_or(|(_, hit, _)| {
+                    !matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::Action { action: UiAction::ToggleSliderBookmark { .. }, .. })))
+                }), "{control:?} bookmark squircle outer corner must not hit the bookmark button");
+                let card_rect = host.latest_layout().hits.iter().find_map(|(r, h)| {
+                    matches!(host.latest_layout().parts.panel(*h), Some((_, PanelPart::Local { key: BRUSH_PREVIEW_KEY }))).then_some(*r)
+                }).expect("preview card hit rect");
+                let card_outer_corner = [card_rect.max_x() - 1.0, card_rect.y + 1.0];
+                assert!(host.latest_layout().hits.hit_test(card_outer_corner).is_none_or(|(_, hit, _)| {
                     !matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::Action { action: UiAction::ToggleSliderBookmark { .. }, .. } | PanelPart::Local { key: BRUSH_PREVIEW_KEY })))
-                }), "{control:?} squircle outer corner must not hit the bookmark button or card");
+                }), "{control:?} card superellipse outer corner must not hit the bookmark button or card");
                 host.dismiss_transient(None);
                 build(&mut host, &mut now, &mut seq);
             }
@@ -1900,6 +1907,53 @@ mod tests {
         let on_strip = run_drag(0.0);
         let away_200 = run_drag(200.0);
         assert!((on_strip - away_200).abs() < 1e-3, "on_strip={on_strip} away_200={away_200}");
+    }
+
+    #[test]
+    fn desktop_brush_preview_uses_superellipse_outline_and_keeps_other_glass_squircle() {
+        use ctk_scene::{DrawCmd, ShapeKind};
+        let vp = [1440.0, 900.0];
+        let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], layer_ui::WorkspacePreset::Painter);
+        let all = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+        let snap = UiSnapshot::from_state(session.state(), all, 0).publish_session(&mut session, all, 0);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_reduced_motion(true);
+        host.update_snapshot(Arc::new(snap), 0);
+        host.build_scene(vp, 1.0, Some(false), 0);
+
+        let slider_rect = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+            matches!(
+                host.latest_layout().parts.panel(*hit),
+                Some((_, PanelPart::Slider { id: SliderId::ToolbarSize(_), .. }))
+            )
+            .then_some(*rect)
+        }).expect("painter preset mounts brush size slider");
+        let press_pos = [slider_rect.x + slider_rect.width * 0.5, slider_rect.y + slider_rect.height * 0.5];
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, press_pos, vp, 10));
+        let built = host.build_scene(vp, 1.0, Some(false), 20);
+
+        let transient = built.scene.hit_regions.1.as_ref().expect("brush preview publishes NonmodalTransient");
+        assert_eq!(transient.bounds.shape, ShapeKind::Superellipse);
+        let card = transient.bounds.rect;
+        assert!(card.width >= 180.0 && card.height >= 180.0, "preview card={card:?}");
+        assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(
+            *cmd,
+            DrawCmd::GlassPanel { rect, shape: ShapeKind::Superellipse, .. } if rect == card
+        )));
+        let fade_clip = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::FillQuad(fill) if fill.rect.x == card.x && fill.rect.y == card.y => fill.clip,
+            _ => None,
+        }).expect("preview header fade clip");
+        assert_eq!(
+            built.scene.clips.resolved_shaped(fade_clip, &built.scene.transforms).map(|(_, _, s)| s),
+            Some(ShapeKind::Superellipse),
+        );
+        let hit_region = built.scene.hit_regions.0.iter().find(|r| r.rect == card && r.shape == ShapeKind::Superellipse);
+        assert!(hit_region.is_some(), "preview shaped hit region must use ShapeKind::Superellipse");
+        assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(
+            *cmd,
+            DrawCmd::GlassPanel { rect, shape: ShapeKind::Squircle, .. } if rect != card
+        )), "non-preview chrome glass panels must stay ShapeKind::Squircle");
     }
 
     #[derive(Default)]

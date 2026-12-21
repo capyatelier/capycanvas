@@ -83,6 +83,7 @@ fn property_trees_update_without_rebuilding_display_list() {
         parent: None,
         rect: Rect::new(0.0, 0.0, 200.0, 300.0),
         radii: Radii::uniform(18.0),
+        shape: ShapeKind::Squircle,
         transform: panel_tx,
     });
 
@@ -207,12 +208,14 @@ fn tree_issued_ids_roots_splicing_and_custom_node_allocation() {
         parent: None,
         rect: Rect::new(0.0, 0.0, 100.0, 100.0),
         radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
         transform: TransformId::ROOT,
     });
     let c1 = sub_clips.push(ClipNode {
         parent: Some(c0),
         rect: Rect::new(10.0, 10.0, 50.0, 50.0),
         radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
         transform: TransformId::ROOT,
     });
     let mut dst_clips = ClipTree::new();
@@ -220,6 +223,7 @@ fn tree_issued_ids_roots_splicing_and_custom_node_allocation() {
         parent: None,
         rect: Rect::new(0.0, 0.0, 200.0, 200.0),
         radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
         transform: TransformId::ROOT,
     });
     let clip_offset = dst_clips.splice(sub_clips.nodes());
@@ -333,6 +337,7 @@ fn clip_tree_mutations_allocator_and_damage_diff() {
             parent: None,
             rect: Rect::new(10.0, 20.0, 100.0, 80.0),
             radii: Radii::uniform(8.0),
+            shape: ShapeKind::Squircle,
             transform: TransformId::ROOT,
         },
     );
@@ -464,7 +469,7 @@ fn text_runs_in_view_keep_logical_bounds_and_exclude_hidden_text() {
     let offset = frame.transforms.push(Some(TransformId::ROOT), [10., 20.], [1., 1.]);
     frame.transforms.resolve();
     let clip = frame.clips.push(ClipNode { parent: None, rect: Rect::new(0., 0., 50., 50.),
-        radii: Radii::ZERO, transform: TransformId::ROOT });
+        radii: Radii::ZERO, shape: ShapeKind::Squircle, transform: TransformId::ROOT });
     let hidden = frame.effects.push(Some(EffectId::ROOT), 0.);
     frame.effects.resolve();
     let list = std::sync::Arc::make_mut(&mut frame.display_list);
@@ -748,12 +753,14 @@ fn fixed_press_slots_sit_below_allocator_and_resolve_with_parent_and_child() {
         parent: None,
         rect: Rect::new(0.0, 0.0, 200.0, 300.0),
         radii: Radii::uniform(12.0),
+        shape: ShapeKind::Squircle,
         transform: parent,
     });
     let child_clip = clips.push(ClipNode {
         parent: Some(parent_clip),
         rect: Rect::new(50.0, 100.0, 100.0, 100.0),
         radii: Radii::uniform(10.0),
+        shape: ShapeKind::Squircle,
         transform: press_tx,
     });
 
@@ -981,4 +988,120 @@ fn superellipse_shape_matches_fourth_power_profile() {
     assert!(!crate::rect_contains_shape(rect, ShapeKind::Superellipse, Radii::ZERO, [12.0, 5.5]));
     assert!(!crate::rect_contains_shape(rect, ShapeKind::Superellipse, Radii::ZERO, [13.0, 4.5]));
     assert!(!crate::rect_contains_shape(rect, ShapeKind::Circle, Radii::uniform(6.0), [13.0, 3.75]));
+}
+
+#[test]
+fn clip_tree_and_damage_tracker_preserve_and_diff_clip_shape() {
+    let mut transforms = TransformTree::new();
+    transforms.resolve();
+    let mut clips = ClipTree::new();
+    let cid = clips.push(ClipNode {
+        parent: None,
+        rect: Rect::new(10.0, 20.0, 180.0, 180.0),
+        radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
+        transform: TransformId::ROOT,
+    });
+    assert_eq!(
+        clips.resolved_shaped(cid, &transforms),
+        Some((Rect::new(10.0, 20.0, 180.0, 180.0), Radii::ZERO, ShapeKind::Squircle)),
+    );
+    let mut damage = DamageTracker::new();
+    let mut dirty = Vec::new();
+    assert!(!damage.diff_clips(&clips, &transforms, 2.0, [800, 800], &mut dirty));
+    assert!(!damage.clips_changed(&clips, &transforms));
+    clips.get_mut(cid).unwrap().shape = ShapeKind::Superellipse;
+    assert_eq!(
+        clips.resolved_shaped(cid, &transforms),
+        Some((Rect::new(10.0, 20.0, 180.0, 180.0), Radii::ZERO, ShapeKind::Superellipse)),
+    );
+    assert!(damage.clips_changed(&clips, &transforms));
+    assert!(damage.diff_clips(&clips, &transforms, 2.0, [800, 800], &mut dirty));
+    assert!(!dirty.is_empty());
+    dirty.clear();
+    assert!(!damage.diff_clips(&clips, &transforms, 2.0, [800, 800], &mut dirty));
+    assert!(dirty.is_empty());
+}
+
+#[test]
+fn superellipse_popup_outline_excludes_corner_crescents_and_matches_input_rects() {
+    let origin = [10.0_f32, 20.0];
+    let rect = Rect::new(origin[0], origin[1], 258.0, 258.0);
+    for radius in [18.0_f32, 0.0] {
+        let outline = crate::PopupOutline {
+            rect,
+            radius,
+            shape: ShapeKind::Superellipse,
+            pointer: None,
+        };
+        let mut rects = Vec::new();
+        outline.input_rects(|r| rects.push(r));
+        let covered = |pt: [f32; 2]| rects.iter().any(|r| r.contains(pt));
+
+        let outside = [origin[0] + 5.0, origin[1] + 20.0];
+        let center = [origin[0] + 129.0, origin[1] + 129.0];
+        let top_mid = [origin[0] + 129.0, origin[1] + 5.0];
+        assert!(!outline.contains(outside), "r={radius}: corner crescent must be outside");
+        assert!(!covered(outside), "r={radius}: input_rects must not cover corner crescent");
+        assert!(outline.contains(center) && covered(center), "r={radius}: center must be inside");
+        assert!(outline.contains(top_mid) && covered(top_mid), "r={radius}: top midpoint must be inside");
+
+        for py in 0..258 {
+            for px in 0..258 {
+                let pt = [origin[0] + px as f32 + 0.5, origin[1] + py as f32 + 0.5];
+                assert_eq!(
+                    covered(pt),
+                    outline.contains(pt),
+                    "r={radius}: input_rects diverged from contains at {pt:?}",
+                );
+            }
+        }
+    }
+
+    let odd = crate::PopupOutline {
+        rect: Rect::new(5.0, 7.0, 257.0, 257.0),
+        radius: 18.0,
+        shape: ShapeKind::Superellipse,
+        pointer: None,
+    };
+    let mut odd_rects = Vec::new();
+    odd.input_rects(|r| odd_rects.push(r));
+    for py in 0..257 {
+        for px in 0..257 {
+            let pt = [5.0 + px as f32 + 0.5, 7.0 + py as f32 + 0.5];
+            assert_eq!(
+                odd_rects.iter().any(|r| r.contains(pt)),
+                odd.contains(pt),
+                "odd superellipse input_rects diverged at {pt:?}",
+            );
+        }
+    }
+
+    for (shape, corner_5_inside) in [(ShapeKind::Circle, false), (ShapeKind::Squircle, true)] {
+        let outline = crate::PopupOutline {
+            rect,
+            radius: 18.0,
+            shape,
+            pointer: None,
+        };
+        let mut rects = Vec::new();
+        outline.input_rects(|r| rects.push(r));
+        assert!(
+            rects.contains(&Rect::new(origin[0], origin[1] + 18.0, 258.0, 222.0)),
+            "{shape:?}: middle full-width rect must stay unchanged",
+        );
+        assert!(outline.contains([origin[0] + 5.0, origin[1] + 20.0]));
+        assert!(!outline.contains([origin[0] + 1.0, origin[1] + 1.0]));
+        assert_eq!(outline.contains([origin[0] + 5.0, origin[1] + 5.0]), corner_5_inside);
+        for py in 0..258 {
+            for px in 0..258 {
+                let pt = [origin[0] + px as f32 + 0.5, origin[1] + py as f32 + 0.5];
+                assert_eq!(
+                    rects.iter().any(|r| r.contains(pt)),
+                    outline.contains(pt),
+                    "{shape:?}: input_rects diverged from contains at {pt:?}",
+                );
+            }
+        }
+    }
 }

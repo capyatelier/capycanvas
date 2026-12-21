@@ -1,3 +1,4 @@
+use crate::display::ShapeKind;
 use crate::geometry::{Radii, Rect, Size};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -263,11 +264,18 @@ pub struct ClipNode {
     pub parent: Option<ClipId>,
     pub rect: Rect,
     pub radii: Radii,
+    pub shape: ShapeKind,
     pub transform: TransformId,
 }
 
 impl ClipNode {
-    const EMPTY: Self = Self { parent: None, rect: Rect::ZERO, radii: Radii::ZERO, transform: TransformId::ROOT };
+    const EMPTY: Self = Self {
+        parent: None,
+        rect: Rect::ZERO,
+        radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
+        transform: TransformId::ROOT,
+    };
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -315,6 +323,10 @@ impl ClipTree {
     }
 
     pub fn resolved(&self, id: ClipId, transforms: &TransformTree) -> Option<(Rect, Radii)> {
+        self.resolved_shaped(id, transforms).map(|(rect, radii, _)| (rect, radii))
+    }
+
+    pub fn resolved_shaped(&self, id: ClipId, transforms: &TransformTree) -> Option<(Rect, Radii, ShapeKind)> {
         let node = self.get(id)?;
         let mut rect = transforms.transform_rect(node.transform, node.rect);
         let radii = node.radii.scale(transforms.effective_scale(node.transform));
@@ -326,7 +338,7 @@ impl ClipTree {
             rect = rect.intersect(transforms.transform_rect(pnode.transform, pnode.rect));
             parent = pnode.parent;
         }
-        Some((rect, radii))
+        Some((rect, radii, node.shape))
     }
 
     pub fn len(&self) -> usize { self.nodes.len() }

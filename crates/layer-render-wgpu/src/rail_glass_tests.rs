@@ -93,6 +93,27 @@ fn rail_glass_cpu_thumb_shape_uniform_matches_shared_definition() {
 }
 
 #[test]
+fn rail_glass_cpu_explicit_clip_shape_preserves_non_negative_radii_and_rotation() {
+    let r0 = BackdropRegion::rail([0.0, 100.0, 80.0, 300.0], 20.0, [106.0, 286.0], 196.0, SC, 2.0, true)
+        .with_clip([0.0, 100.0, 80.0, 300.0], [0.0; 4])
+        .with_clip_shape(BackdropRegion::CLIP_SUPERELLIPSE);
+    let r1 = BackdropRegion::rail([0.0, 420.0, 80.0, 300.0], 20.0, [426.0, 606.0], 516.0, SC, 2.0, false)
+        .with_clip([0.0, 420.0, 80.0, 300.0], [12.0; 4]);
+    let groups = compute_rail_groups(&[r0, r1], [780, 1688], 0);
+    let uniforms = build_rail_uniforms(&groups, [780, 1688], 0, PixelRect::new(0, 100, 80, 620), [80, 620], [195, 422]);
+    assert_eq!(uniforms.len(), 1);
+    assert_eq!(uniforms[0].clip_shapes, [BackdropRegion::CLIP_SUPERELLIPSE, BackdropRegion::CLIP_SQUIRCLE, 0, 0]);
+    assert_eq!(uniforms[0].clip_radii0, [0.0; 4]);
+    assert_eq!(uniforms[0].clip_radii1, [12.0; 4]);
+    let tri = BackdropRegion::triangle([10.0, 10.0, 50.0, 10.0, 30.0, 40.0], 6)
+        .with_clip([0.0, 0.0, 100.0, 100.0], [8.0; 4])
+        .with_clip_shape(BackdropRegion::CLIP_SUPERELLIPSE)
+        .rotated(1, [400.0, 400.0]);
+    assert_eq!(tri.clip_shape[0], BackdropRegion::CLIP_SUPERELLIPSE);
+    assert_eq!(tri.clip_radii, [8.0; 4]);
+}
+
+#[test]
 fn rail_glass_cpu_region_rotation_and_midpoint_quad_split() {
     let logical = [780u32, 1688u32];
     let scale = 2.0f32;

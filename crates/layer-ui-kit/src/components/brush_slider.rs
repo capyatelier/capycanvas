@@ -3,8 +3,8 @@ use ctk::{
     TypeStyle,
 };
 use ctk_scene::{
-    Color, Edges, FillStyle, GlassMode, GradientStops, PolylineVertex, Radii, Rect, TextAlign,
-    TransformId,
+    Color, Edges, FillStyle, GlassMode, GradientStops, PolylineVertex, Radii, Rect, ShapeKind,
+    TextAlign, TransformId,
 };
 use layer_ui::{
     Axis, BRUSH_THUMB_SHAPE, Edge, Localizer, NumericControl, NumericOperation, PhoneLayout,
@@ -1189,7 +1189,66 @@ pub struct BrushSliderPreviewSpec<'a> {
 pub struct BrushSliderPreviewLayout {
     pub card_rect: Rect,
     pub card_radius: f32,
+    pub card_shape: ShapeKind,
     pub bookmark: PaintedButton,
+}
+
+fn superellipse_preview_insets(
+    card_w: f32,
+    card_h: f32,
+    tile: f32,
+    radius: f32,
+    spaced_slack: f32,
+    total_slack: f32,
+) -> (f32, f32, f32) {
+    let p = BRUSH_THUMB_SHAPE.exponent;
+    let k = 0.5 * (1.0 - 2.0_f32.powf(-1.0 / p));
+    let delta = (k * (card_w.min(card_h) - tile).max(0.0)).ceil();
+    let (dx_cap, dx_bm) = if spaced_slack >= 2.0 * delta {
+        (delta, delta)
+    } else {
+        let cap = delta.min((total_slack * 0.5).floor().max(0.0));
+        let bm = delta.min((total_slack - cap).floor().max(0.0));
+        (cap, bm)
+    };
+    let (a, b) = ((card_w * 0.5).max(1e-4), (card_h * 0.5).max(1e-4));
+    let mut dy = delta;
+    for i in 0..=32 {
+        let th = (i as f32 / 32.0) * std::f32::consts::FRAC_PI_2;
+        let rx = radius * th.cos().max(0.0).sqrt();
+        let ry = radius * th.sin().max(0.0).sqrt();
+        let qx = (a - dx_bm - radius + rx).max(0.0);
+        if qx >= a {
+            dy = dy.max((b - radius).ceil());
+            continue;
+        }
+        let qy_max = b * (1.0 - (qx / a).powf(p)).max(0.0).powf(1.0 / p);
+        dy = dy.max((b - qy_max - radius + ry).ceil());
+    }
+    (dx_cap, dx_bm, dy)
+}
+
+fn superellipse_fit_square(card_w: f32, card_h: f32, center_y: f32, max_d: f32) -> f32 {
+    let p = BRUSH_THUMB_SHAPE.exponent;
+    let (a, b) = ((card_w * 0.5).max(1e-4), (card_h * 0.5).max(1e-4));
+    let cy_off = (center_y - b).abs();
+    let inside = |d: f32| {
+        let half = d * 0.5;
+        (half / a).powf(p) + ((cy_off + half) / b).powf(p) <= 1.0
+    };
+    if inside(max_d) {
+        return max_d;
+    }
+    let (mut lo, mut hi) = (1.0_f32.min(max_d), max_d);
+    for _ in 0..12 {
+        let mid = (lo + hi) * 0.5;
+        if inside(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo.floor().max(1.0)
 }
 
 pub fn paint_brush_slider_preview<T, O>(
@@ -1234,6 +1293,17 @@ pub fn paint_brush_slider_preview<T, O>(
     let extra_w = (caption_w + m.spacing.xs - preview.caption.width).max(0.0).ceil();
     let card_w = preview.side + extra_w;
     let card_h = preview.side;
+    let spaced_slack = (card_w - (preview.caption.x + caption_w + m.spacing.xs + preview.bookmark.width)).max(0.0);
+    let total_slack = (card_w - (preview.caption.x + caption_w + preview.bookmark.width)).max(0.0);
+    let (dx_cap, dx_bm, dy) = superellipse_preview_insets(
+        card_w,
+        card_h,
+        preview.bookmark.width,
+        preview.radius,
+        spaced_slack,
+        total_slack,
+    );
+    let fitted = spec.control.slider().is_some_and(|b| b != ToolbarNumericBinding::BrushSize);
 
     let place_bounds = spec.free_rect.filter(|r| !r.is_empty()).unwrap_or(spec.viewport);
     let (direction, popup_bounds) = toolbar_slider_preview_placement(
@@ -1267,21 +1337,33 @@ pub fn paint_brush_slider_preview<T, O>(
         )
     };
     let card = Rect::new(x.clamp(x_min, x_max), popup_bounds.y.clamp(y_min, y_max), card_w, card_h);
-    let radii = Radii::uniform(preview.radius);
-    crate::components::surface::header_pill(
+    let card_shape = ShapeKind::Superellipse;
+    crate::components::surface::header_pill_shaped(
         ctx,
         theme,
         crate::theme::CapySurface::HeaderWorkspaces,
         card,
-        radii,
+        Radii::ZERO,
+        card_shape,
     );
     ctx.record_damage(card);
 
-    let mut vp = bounds_to_rect(preview.viewport).translate(card.x, card.y);
-    vp.width += extra_w;
-    let stamp = bounds_to_rect(preview.stamp).translate(card.x + extra_w * 0.5, card.y);
+    let stamp = if fitted {
+        let body_top = card.y + dy + preview.bookmark.height;
+        let body_h = (card.max_y() - 8.0 - body_top).max(1.0);
+        let max_d = preview.stamp.width.min((body_h - 8.0).max(1.0));
+        let d = superellipse_fit_square(card_w, card_h, body_top - card.y + body_h * 0.5, max_d);
+        Rect::new(
+            card.x + (card_w - d) * 0.5,
+            body_top + (body_h - d) * 0.5,
+            d,
+            d,
+        )
+    } else {
+        bounds_to_rect(preview.stamp).translate(card.x + extra_w * 0.5, card.y)
+    };
     if let Some((tex, _, _, _, _)) = spec.stamp_texture {
-        ctx.with_clip(vp, radii, |ctx| {
+        ctx.with_shaped_clip(card, Radii::ZERO, card_shape, |ctx| {
             ctx.declare(stamp)
                 .image(tex, [0.0, 0.0, 1.0, 1.0], c.text.with_alpha(preview.opacity))
                 .finish();
@@ -1289,14 +1371,14 @@ pub fn paint_brush_slider_preview<T, O>(
     }
 
     if preview.header_fade > 0.0 {
-        let fade_r = Rect::new(card.x, card.y, card.width, preview.header_fade.min(card.height));
+        let fade_r = Rect::new(card.x, card.y, card.width, (dy + preview.header_fade).min(card.height));
         let fade_base = ctk::SurfaceCatalog::surface_style(
             theme,
             crate::theme::CapySurface::HeaderWorkspaces,
             ctx.tone,
         )
         .tint;
-        ctx.with_clip(card, radii, |ctx| {
+        ctx.with_shaped_clip(card, Radii::ZERO, card_shape, |ctx| {
             ctx.declare(fade_r)
                 .fill_style(FillStyle::linear(
                     [0.0, 0.0],
@@ -1310,10 +1392,18 @@ pub fn paint_brush_slider_preview<T, O>(
         });
     }
 
+    let bm = Rect::new(
+        card.max_x() - preview.bookmark.width - dx_bm,
+        card.y + dy + preview.bookmark.y,
+        preview.bookmark.width,
+        preview.bookmark.height,
+    );
+    let cap_x = card.x + preview.caption.x + dx_cap;
+    let cap_w = (bm.x - cap_x - m.spacing.xs).max(caption_w).min((bm.x - cap_x).max(0.0));
     let cap = Rect::new(
-        card.x + preview.caption.x,
-        card.y + preview.caption.y,
-        preview.caption.width + extra_w,
+        cap_x,
+        card.y + dy + preview.caption.y,
+        cap_w,
         preview.caption.height,
     );
     let lh = m.typography.body.line_height;
@@ -1324,7 +1414,6 @@ pub fn paint_brush_slider_preview<T, O>(
         .max_lines(Some(1))
         .finish();
 
-    let bm = bounds_to_rect(preview.bookmark).translate(card.x + extra_w, card.y);
     let bm_icon = if spec.bookmarked { "layer-minus-symbolic" } else { "layer-plus-symbolic" };
     let bookmark = Button::new(CapyButton::ToggleChip, bm)
         .icon(bm_icon)
@@ -1333,7 +1422,7 @@ pub fn paint_brush_slider_preview<T, O>(
         .state(spec.bookmark_state.with(Interaction::SELECTED, spec.bookmarked))
         .paint_declared(ctx, theme);
 
-    Some(BrushSliderPreviewLayout { card_rect: card, card_radius: preview.radius, bookmark })
+    Some(BrushSliderPreviewLayout { card_rect: card, card_radius: preview.radius, card_shape, bookmark })
 }
 
 pub fn toolbar_binding_value(
@@ -2315,9 +2404,233 @@ mod tests {
         });
         assert!(cmds.iter().any(|cmd| matches!(
             cmd,
-            DrawCmd::GlassPanel { rect, mode: ctk_scene::GlassMode::CanvasBlur, .. }
+            DrawCmd::GlassPanel { rect, shape: ShapeKind::Superellipse, mode: ctk_scene::GlassMode::CanvasBlur, .. }
                 if *rect == preview_layout.card_rect
         )));
+    }
+
+    #[test]
+    fn brush_slider_preview_superellipse_shape_clips_and_clearances_hold_across_modes_and_layouts() {
+        use layer_ui::{Platform, Theme, Transparency};
+
+        let norm4 = |vx: f32, vy: f32| (vx.powi(4) + vy.powi(4)).powf(0.25);
+        let squircle_rrect_clearance = |pt: [f32; 2], r: Rect, rad: f32| -> f32 {
+            let hx = r.width * 0.5;
+            let hy = r.height * 0.5;
+            let qx = (pt[0] - (r.x + hx)).abs();
+            let qy = (pt[1] - (r.y + hy)).abs();
+            let dx = qx - hx + rad;
+            let dy = qy - hy + rad;
+            let sdf = if rad > 0.0 && dx > 0.0 && dy > 0.0 {
+                norm4(dx, dy) - rad
+            } else {
+                dx.max(dy) - rad
+            };
+            -sdf
+        };
+        let superellipse_clearance = |pt: [f32; 2], r: Rect| -> f32 {
+            let a = r.width * 0.5;
+            let b = r.height * 0.5;
+            let qx = (pt[0] - (r.x + a)).abs();
+            let qy = (pt[1] - (r.y + b)).abs();
+            let e = ((qx / a).powi(4) + (qy / b).powi(4)).powf(0.25);
+            let mut best = f32::MAX;
+            let steps = 400usize;
+            for i in 0..=steps {
+                let t = std::f32::consts::FRAC_PI_2 * (i as f32) / (steps as f32);
+                let cx = a * t.cos().max(0.0).sqrt();
+                let cy = b * t.sin().max(0.0).sqrt();
+                best = best.min((qx - cx).hypot(qy - cy));
+            }
+            if e <= 1.0 { best } else { -best }
+        };
+
+        let loc = Localizer::shared(UiLanguage::English);
+        let lh = CAPY_METRICS.typography.body.line_height;
+        let configs = [
+            ("desktop_sketch_size", ToolbarControl::BrushSizeSlider, TileStyle::Medium, 2048.0f32, [1440.0, 900.0], Rect::new(8.0, 120.0, 54.0, 258.0), Rect::new(12.0, 200.0, 28.0, 12.0), None),
+            ("desktop_sketch_strength", ToolbarControl::BrushStrengthSlider, TileStyle::Medium, 1.0, [1440.0, 900.0], Rect::new(8.0, 120.0, 54.0, 258.0), Rect::new(12.0, 200.0, 28.0, 12.0), None),
+            ("desktop_paint_size", ToolbarControl::BrushSizeSlider, TileStyle::Small, 2048.0, [1440.0, 900.0], Rect::new(8.0, 120.0, 36.0, 240.0), Rect::new(12.0, 200.0, 28.0, 12.0), None),
+            ("desktop_paint_strength", ToolbarControl::BrushStrengthSlider, TileStyle::Small, 1.0, [1440.0, 900.0], Rect::new(8.0, 120.0, 36.0, 240.0), Rect::new(12.0, 200.0, 28.0, 12.0), None),
+            ("desktop_small_min_strength", ToolbarControl::BrushStrengthSlider, TileStyle::Small, 1.0, [1440.0, 900.0], Rect::new(8.0, 120.0, 36.0, 160.0), Rect::new(12.0, 180.0, 28.0, 12.0), None),
+            ("desktop_large_strength", ToolbarControl::BrushStrengthSlider, TileStyle::Large, 1.0, [1440.0, 900.0], Rect::new(8.0, 120.0, 72.0, 220.0), Rect::new(22.0, 180.0, 28.0, 12.0), None),
+            ("phone_portrait_size", ToolbarControl::BrushSizeSlider, TileStyle::Medium, 2048.0, [390.0, 844.0], Rect::new(342.0, 220.0, 40.0, 192.0), Rect::new(348.0, 260.0, 28.0, 12.0), Some(Rect::new(8.0, 64.0, 374.0, 772.0))),
+            ("phone_portrait_strength", ToolbarControl::BrushStrengthSlider, TileStyle::Medium, 1.0, [390.0, 844.0], Rect::new(342.0, 424.0, 40.0, 192.0), Rect::new(348.0, 480.0, 28.0, 12.0), Some(Rect::new(8.0, 64.0, 374.0, 772.0))),
+            ("phone_landscape_size", ToolbarControl::BrushSizeSlider, TileStyle::Medium, 2048.0, [844.0, 390.0], Rect::new(796.0, 60.0, 40.0, 148.0), Rect::new(802.0, 90.0, 28.0, 12.0), Some(Rect::new(114.0, 52.0, 722.0, 330.0))),
+            ("phone_landscape_strength", ToolbarControl::BrushStrengthSlider, TileStyle::Medium, 1.0, [891.0, 412.0], Rect::new(843.0, 224.0, 40.0, 148.0), Rect::new(849.0, 250.0, 28.0, 12.0), Some(Rect::new(114.0, 64.0, 769.0, 336.0))),
+        ];
+        let modes = [
+            (Theme::Light, Transparency::Medium, false),
+            (Theme::Dark, Transparency::Medium, false),
+            (Theme::Light, Transparency::Off, false),
+            (Theme::Dark, Transparency::Off, true),
+        ];
+
+        for (mode_theme, transparency, high_contrast) in modes {
+            let settings = Settings { transparency, ..Default::default() };
+            let theme = CapyTheme::for_theme(&settings, mode_theme, Platform::Gtk).with_high_contrast(high_contrast);
+            for (name, control, tile_style, value, vp_size, strip, handle, free_rect) in configs {
+                let mut layout_out = None;
+                let scene = ctk::SceneAssembly::standalone(vp_size, 2.0, |ctx| {
+                    layout_out = paint_brush_slider_preview(
+                        ctx,
+                        &theme,
+                        &BrushSliderPreviewSpec {
+                            control,
+                            tile_style,
+                            axis: Axis::Vertical,
+                            value,
+                            handle_rect: handle,
+                            strip_rect: strip,
+                            viewport: Rect::from_size(vp_size),
+                            free_rect,
+                            stamp_texture: Some((77, 128, 128, 1.0, 1.0)),
+                            bookmarked: true,
+                            bookmark_state: Interaction::default(),
+                            localizer: &loc,
+                        },
+                    );
+                });
+                let pl = layout_out.expect("preview layout");
+                assert_eq!(pl.card_shape, ShapeKind::Superellipse, "{name}");
+                assert_eq!(pl.bookmark.shape, ShapeKind::Squircle, "{name} bookmark keeps squircle");
+
+                let card = pl.card_rect;
+                assert!(
+                    scene.display_list.commands.iter().any(|cmd| matches!(
+                        *cmd,
+                        DrawCmd::GlassPanel { rect, shape: ShapeKind::Superellipse, mode: GlassMode::CanvasBlur, border_width, .. }
+                            if rect == card && (!high_contrast || border_width > 0.0)
+                    )),
+                    "{name} {mode_theme:?}/{transparency:?}/hc={high_contrast} must emit Superellipse GlassPanel",
+                );
+
+                let image_clip = scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+                    DrawCmd::Image { texture_id: 77, clip, .. } => clip,
+                    _ => None,
+                }).expect("preview stamp image clip");
+                assert_eq!(
+                    scene.clips.resolved_shaped(image_clip, &scene.transforms),
+                    Some((card, Radii::ZERO, ShapeKind::Superellipse)),
+                    "{name} stamp clip must follow card superellipse",
+                );
+                if control == ToolbarControl::BrushSizeSlider {
+                    let fade_clip = scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                        DrawCmd::FillQuad(fill) => fill.clip,
+                        _ => None,
+                    }).expect("Size header fade clip");
+                    assert_eq!(
+                        scene.clips.resolved_shaped(fade_clip, &scene.transforms),
+                        Some((card, Radii::ZERO, ShapeKind::Superellipse)),
+                        "{name} header fade clip must follow card superellipse",
+                    );
+                }
+
+                let (text_rect, text_value) = scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::TextRun(run) => Some((run.rect, run.text.as_ref())),
+                    _ => None,
+                }).expect("preview caption");
+                let text_style = ctk_scene::TextStyle::from(theme.metrics.typography.body).with_tabular_nums(true);
+                let measure_w = |text: &str| {
+                    ctk::with_shared_measurer(|measurer| {
+                        measurer.measure(ctk_scene::TextMeasureRequest::new(text, text_style).with_max_lines(Some(1))).width.ceil()
+                    })
+                };
+                let measured_w = measure_w(text_value);
+                let binding = control.slider().unwrap();
+                let label = loc.text(if binding == ToolbarNumericBinding::BrushSize {
+                    layer_ui::MessageId::TOOL_CONTROL_GROUP_SIZE
+                } else {
+                    binding.label()
+                });
+                let widest_w = measured_w.max(measure_w(&format!(
+                    "{label}: {}",
+                    binding.numeric().compact_text(binding.numeric().max),
+                )));
+                assert!(text_rect.width >= widest_w, "{name}: caption {text_value:?} truncated ({} < {widest_w})", text_rect.width);
+
+                let tile = tile_style.size()[1];
+                let icon = tile * 4.0 / 9.0;
+                let inset = (tile - icon) * 0.5;
+                let base_preview = slider_preview_layout(control, tile_style, value, strip.height, 1.0, 1.0, &loc).unwrap();
+                let expected_extra_w = (widest_w + theme.metrics.spacing.xs - base_preview.caption.width).max(0.0).ceil();
+                assert_eq!(
+                    [card.width, card.height],
+                    [base_preview.side + expected_extra_w, base_preview.side],
+                    "{name}: card size must match main exactly without box-size growth",
+                );
+
+                let bm = pl.bookmark.rect;
+                let base_card = Rect::new(0.0, 0.0, card.width, card.height);
+                let bm_r = tile_style.corner_radius();
+                let today_cap_margin = squircle_rrect_clearance([inset, (tile - lh) * 0.5], base_card, bm_r);
+                let today_icon_margin = squircle_rrect_clearance([base_card.width - inset, inset], base_card, bm_r);
+
+                for corner in [
+                    [text_rect.x, text_rect.y],
+                    [text_rect.x + measured_w, text_rect.y],
+                    [text_rect.x, text_rect.max_y()],
+                    [text_rect.x + measured_w, text_rect.max_y()],
+                ] {
+                    let clearance = superellipse_clearance(corner, card);
+                    assert!(
+                        clearance >= today_cap_margin,
+                        "{name}: caption corner {corner:?} clearance {clearance:.2} < today {today_cap_margin:.2}",
+                    );
+                }
+                assert!(text_rect.max_x() <= bm.x, "{name}: caption rect overlaps bookmark chip");
+                assert!(text_rect.x + measured_w <= bm.x, "{name}: caption text overlaps bookmark chip");
+                let (bm_cx, bm_cy) = (bm.x + bm.width * 0.5, bm.y + bm.height * 0.5);
+                for i in 0..=32 {
+                    let th = std::f32::consts::FRAC_PI_2 * (i as f32) / 32.0;
+                    let rx = bm_r * th.cos().max(0.0).sqrt();
+                    let ry = bm_r * th.sin().max(0.0).sqrt();
+                    for pt in [[bm_cx + rx, bm_cy - ry], [bm_cx + rx, bm_cy + ry]] {
+                        let clearance = superellipse_clearance(pt, card);
+                        assert!(
+                            clearance >= 0.0,
+                            "{name}: bookmark squircle point {pt:?} outside superellipse ({clearance:.2} < 0.0)",
+                        );
+                    }
+                }
+                let icon_clearance = superellipse_clearance([bm.max_x() - inset, bm.y + inset], card);
+                assert!(
+                    icon_clearance >= today_icon_margin,
+                    "{name}: bookmark icon clearance {icon_clearance:.2} < today {today_icon_margin:.2}",
+                );
+                let arm = icon * 0.375;
+                let today_arm_margin = squircle_rrect_clearance([base_card.width - tile * 0.5 + arm, tile * 0.5], base_card, bm_r)
+                    .min(squircle_rrect_clearance([base_card.width - tile * 0.5, tile * 0.5 - arm], base_card, bm_r));
+                let arm_clearance = superellipse_clearance([bm_cx + arm, bm_cy], card)
+                    .min(superellipse_clearance([bm_cx, bm_cy - arm], card));
+                assert!(
+                    arm_clearance >= today_arm_margin,
+                    "{name}: bookmark plus arm clearance {arm_clearance:.2} < today {today_arm_margin:.2}",
+                );
+                if control == ToolbarControl::BrushStrengthSlider {
+                    let stamp_rect = scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+                        DrawCmd::Image { texture_id: 77, rect, .. } => Some(rect),
+                        _ => None,
+                    }).expect("Strength preview dab rect");
+                    assert!(stamp_rect.width > 0.0 && stamp_rect.y >= bm.max_y(), "{name}: Strength dab must sit below header");
+                    for corner in [
+                        [stamp_rect.x, stamp_rect.y],
+                        [stamp_rect.max_x(), stamp_rect.y],
+                        [stamp_rect.x, stamp_rect.max_y()],
+                        [stamp_rect.max_x(), stamp_rect.max_y()],
+                    ] {
+                        assert!(
+                            superellipse_clearance(corner, card) >= 0.0,
+                            "{name}: Strength dab corner {corner:?} outside superellipse",
+                        );
+                    }
+                }
+                if let Some(free) = free_rect {
+                    assert!(card.x >= free.x - 0.5 && card.max_x() <= free.max_x() + 0.5, "{name}: card {card:?} outside free {free:?}");
+                    assert!(card.y >= free.y - 0.5 && card.max_y() <= free.max_y() + 0.5, "{name}: card {card:?} outside free {free:?}");
+                }
+            }
+        }
     }
 
     #[test]

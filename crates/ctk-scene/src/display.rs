@@ -1232,23 +1232,24 @@ impl PopupOutline {
         }
     }
 
+    fn curve_band(&self) -> f32 {
+        match self.shape {
+            ShapeKind::Circle | ShapeKind::Squircle => self.radius,
+            ShapeKind::Superellipse => self.rect.height * 0.5,
+        }
+    }
+
     fn inset_at(&self, y: f32) -> f32 {
-        let r = self.radius;
-        let dy = r - (y - self.rect.y).min(self.rect.max_y() - y);
-        if dy <= 0. || r <= 0. { return 0.; }
-        let t = (dy / r).clamp(0., 1.);
-        let span = match self.shape {
-            ShapeKind::Circle => (1. - t*t).sqrt(),
-            ShapeKind::Squircle => (1. - t.powi(4)).sqrt().sqrt(),
-            ShapeKind::Superellipse => {
-                let ry = self.rect.height * 0.5;
-                let rx = self.rect.width * 0.5;
-                if ry <= 0. || rx <= 0. { return 0.; }
-                let u = ((y - (self.rect.y + ry)).abs() / ry).clamp(0., 1.);
-                return rx * (1. - (1. - u.powi(4)).sqrt().sqrt());
-            }
+        let band = self.curve_band();
+        let dy = band - (y - self.rect.y).min(self.rect.max_y() - y);
+        if dy <= 0. || band <= 0. { return 0.; }
+        let t = (dy / band).clamp(0., 1.);
+        let (rx, span) = match self.shape {
+            ShapeKind::Circle => (band, (1. - t*t).sqrt()),
+            ShapeKind::Squircle => (band, (1. - t.powi(4)).sqrt().sqrt()),
+            ShapeKind::Superellipse => ((self.rect.width * 0.5).max(0.), (1. - t.powi(4)).sqrt().sqrt()),
         };
-        r * (1. - span)
+        rx * (1. - span)
     }
 
     pub fn contains(&self, point: [f32; 2]) -> bool {
@@ -1259,8 +1260,9 @@ impl PopupOutline {
 
     pub fn input_rects(self, mut add: impl FnMut(Rect)) {
         let edge = |n: f32| (n - 0.5).ceil() as i32;
-        let middle_top = edge(self.rect.y + self.radius);
-        let middle_bottom = edge(self.rect.max_y() - self.radius);
+        let band = self.curve_band();
+        let middle_top = edge(self.rect.y + band);
+        let middle_bottom = edge(self.rect.max_y() - band);
         if middle_bottom > middle_top {
             add(Rect::new(self.rect.x, middle_top as f32, self.rect.width, (middle_bottom-middle_top) as f32));
         }

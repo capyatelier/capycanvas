@@ -2816,6 +2816,7 @@ mod tests {
         clip_moved.clips.push(ctk_scene::ClipNode {
             rect: Rect::new(0.0, 0.0, 100.0, 100.0),
             radii: ctk_scene::Radii::ZERO,
+            shape: ctk_scene::ShapeKind::Squircle,
             transform: ctk_scene::TransformId::ROOT,
             parent: None,
         });
@@ -2985,6 +2986,7 @@ mod tests {
             probe: [0.0; 4],
             clip_rect: [0.0; 4],
             clip_radii: [0.0; 4],
+            clip_shape: ctk_scene::ShapeKind::Squircle,
             mesh_id: 0,
         };
         let outgoing: Vec<_> = [

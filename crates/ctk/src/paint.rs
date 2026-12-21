@@ -642,7 +642,13 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn push_clip(
         &mut self, parent: Option<ClipId>, rect: Rect, radii: Radii, transform: TransformId,
     ) -> ClipId {
-        self.out.clips.push(ClipNode { parent, rect, radii, transform })
+        self.push_shaped_clip(parent, rect, radii, ShapeKind::Squircle, transform)
+    }
+
+    pub fn push_shaped_clip(
+        &mut self, parent: Option<ClipId>, rect: Rect, radii: Radii, shape: ShapeKind, transform: TransformId,
+    ) -> ClipId {
+        self.out.clips.push(ClipNode { parent, rect, radii, shape, transform })
     }
 
     pub fn hit_iter(&self) -> impl Iterator<Item = (&Rect, &T)> { self.out.hits.iter() }
@@ -766,7 +772,11 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn with_clip<R>(&mut self, rect: Rect, radii: Radii, f: impl FnOnce(&mut Self) -> R) -> R {
-        let clip_id = self.push_clip(self.clip, rect, radii, self.transform);
+        self.with_shaped_clip(rect, radii, ShapeKind::Squircle, f)
+    }
+
+    pub fn with_shaped_clip<R>(&mut self, rect: Rect, radii: Radii, shape: ShapeKind, f: impl FnOnce(&mut Self) -> R) -> R {
+        let clip_id = self.push_shaped_clip(self.clip, rect, radii, shape, self.transform);
         self.with_clip_id(Some(clip_id), f)
     }
 

@@ -201,7 +201,7 @@ impl UiRenderer {
         {
             return;
         }
-        let Some((clip_rect, clip_radii)) = resolved.to_shader_clip() else { return };
-        self.emit_cached_layer_blit(blit.handle, blit.dest, blit.extent, opacity, clip_rect, clip_radii, px_rect);
+        let Some(sc) = resolved.to_shader_clip() else { return };
+        self.emit_cached_layer_blit(blit.handle, blit.dest, blit.extent, opacity, sc, px_rect);
     }
 }

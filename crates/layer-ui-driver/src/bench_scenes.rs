@@ -267,6 +267,7 @@ pub fn g0_benchmark_scene(
         parent: None,
         rect: layers_rect,
         radii: Radii::uniform(surface_radius),
+        shape: ctk_scene::ShapeKind::Squircle,
         transform: moving_tx,
     });
 
@@ -414,6 +415,7 @@ pub fn g0_benchmark_scene(
         parent: None,
         rect: props_rect,
         radii: Radii::uniform(surface_radius),
+        shape: ctk_scene::ShapeKind::Squircle,
         transform: TransformId::ROOT,
     });
 

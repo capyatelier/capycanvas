@@ -1871,6 +1871,7 @@ fn aabb_clipped_quads_and_occluded_interiors_match_reference() {
         parent: None,
         rect: Rect::new(32.0, 32.0, 160.0, 160.0),
         radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
         transform: TransformId::ROOT,
     });
 
@@ -2782,6 +2783,7 @@ fn animated_rounded_clip_updates_damage_and_pixels_without_rebuilding_display_li
         parent: None,
         rect: Rect::new(16.0, 16.0, 96.0, 96.0),
         radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
         transform: TransformId::ROOT,
     });
 
@@ -4039,6 +4041,7 @@ fn scaled_dialog_surface_transforms_text_glyphs_icons_and_quads_rigidly_with_fra
             parent: None,
             rect: Rect::new(card.x + 12.0, card.y + 52.0, card.width - 24.0, card.height - 64.0),
             radii: Radii::uniform(12.0),
+            shape: ShapeKind::Squircle,
             transform: tx,
         });
         let mut list = DisplayList::new(Size::new(viewport[0], viewport[1]), scale);
@@ -4449,7 +4452,7 @@ fn composed_chrome_carries_strong_backdrop_across_many_publishes() {
         blur_levels: 3, blur_offset: 2.9,
         regions: vec![crate::BackdropMask {
             shape: crate::BackdropMaskShape::Rounded { bounds: [0., 0., 16., 16.], radii: [4.; 4], circle: false },
-            strength: 1.0, contrast: None, probe: [0., 0., 16., 16.], clip_rect: [0., 0., -1., -1.], clip_radii: [0.; 4], mesh_id: 0,
+            strength: 1.0, contrast: None, probe: [0., 0., 16., 16.], clip_rect: [0., 0., -1., -1.], clip_radii: [0.; 4], clip_shape: ctk_scene::ShapeKind::Squircle, mesh_id: 0,
         }],
         elevated: Vec::new(),
         still: None,
@@ -5005,4 +5008,85 @@ fn classify_glass_emits_superellipse_mask_for_superellipse_glass_panel() {
         cls.masks[0].shape,
         crate::BackdropMaskShape::Superellipse { bounds: [20.0, 40.0, 56.0, 24.0] },
     );
+}
+
+#[test]
+fn resolve_cached_clip_encodes_explicit_clip_shape_and_preserves_squircle_for_circle() {
+    let mut clips = ClipTree::new();
+    let super_clip = clips.push(ClipNode {
+        parent: None,
+        rect: Rect::new(20.0, 30.0, 200.0, 200.0),
+        radii: Radii::ZERO,
+        shape: ShapeKind::Superellipse,
+        transform: TransformId::ROOT,
+    });
+    let squircle_clip = clips.push(ClipNode {
+        parent: None,
+        rect: Rect::new(20.0, 30.0, 200.0, 200.0),
+        radii: Radii::uniform(12.0),
+        shape: ShapeKind::Squircle,
+        transform: TransformId::ROOT,
+    });
+    let circle_clip = clips.push(ClipNode {
+        parent: None,
+        rect: Rect::new(20.0, 30.0, 200.0, 200.0),
+        radii: Radii::uniform(12.0),
+        shape: ShapeKind::Circle,
+        transform: TransformId::ROOT,
+    });
+
+    let mut list = DisplayList::new(Size::new(300.0, 300.0), 2.0);
+    for clip_id in [super_clip, squircle_clip, circle_clip] {
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(20.0, 30.0, 200.0, 200.0),
+            radii: Radii::ZERO,
+            shape: ShapeKind::Superellipse,
+            tint: [1.0, 1.0, 1.0, 0.5],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            mode: GlassMode::CanvasBlur,
+            contrast: None,
+            transform: TransformId::ROOT,
+            clip: Some(clip_id),
+            effect: EffectId::ROOT,
+        });
+    }
+    let tx = empty_tx(list, clips);
+    let mut cached = Vec::new();
+    crate::compositor::resolve_scene_clips(&tx, 2.0, &mut cached);
+
+    let inside_item = Rect::new(100.0, 120.0, 120.0, 120.0);
+    let resolved_super = crate::compositor::resolve_cached_clip(&cached, Some(super_clip), inside_item);
+    assert!(matches!(
+        resolved_super,
+        crate::compositor::ResolvedClip::Rounded(_, [0.0, 0.0, 0.0, 0.0], ShapeKind::Superellipse, None)
+    ));
+    let sc_super = resolved_super.to_shader_clip().expect("superellipse shader clip");
+    assert_eq!(sc_super.rect, [40.0, 60.0, 400.0, 400.0]);
+    assert_eq!(sc_super.radii, [0.0; 4]);
+    assert_eq!(sc_super.shape, ShapeKind::Superellipse);
+    assert_eq!(sc_super.shape_code(), 2);
+    assert_eq!(sc_super.shape_vec(), [2, 0, 0, 0]);
+
+    let corner_item = Rect::new(40.0, 60.0, 120.0, 120.0);
+    let resolved_sq = crate::compositor::resolve_cached_clip(&cached, Some(squircle_clip), corner_item);
+    let resolved_ci = crate::compositor::resolve_cached_clip(&cached, Some(circle_clip), corner_item);
+    let sc_sq = resolved_sq.to_shader_clip().expect("squircle shader clip");
+    let sc_ci = resolved_ci.to_shader_clip().expect("circle shader clip");
+    assert_eq!(sc_sq, sc_ci);
+    assert_eq!(sc_sq.shape, ShapeKind::Squircle);
+    assert_eq!(sc_sq.shape_code(), 0);
+    assert_eq!(sc_sq.shape_vec(), [0, 0, 0, 0]);
+    assert_eq!(sc_sq.radii, [24.0; 4]);
+    assert!(sc_sq.radii.iter().all(|r| *r >= 0.0));
+    assert_eq!(cached[squircle_clip.index()].unwrap().safe_inner, cached[circle_clip.index()].unwrap().safe_inner);
+
+    let cls = crate::classify_glass(&tx, [600, 600]);
+    assert_eq!(cls.masks[0].clip_rect, [40.0, 60.0, 400.0, 400.0]);
+    assert_eq!(cls.masks[0].clip_radii, [0.0; 4]);
+    assert_eq!(cls.masks[0].clip_shape, ShapeKind::Superellipse);
+    assert_eq!(cls.masks[1].clip_radii, [24.0; 4]);
+    assert_eq!(cls.masks[1].clip_shape, ShapeKind::Squircle);
+    assert_eq!(cls.masks[2].clip_radii, [24.0; 4]);
+    assert_eq!(cls.masks[2].clip_shape, ShapeKind::Squircle);
 }

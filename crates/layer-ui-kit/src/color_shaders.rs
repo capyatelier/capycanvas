@@ -341,6 +341,7 @@ struct ColorControlInstance {
     params2: vec4<f32>,
     clip_rect: vec4<f32>,
     clip_radii: vec4<f32>,
+    clip_shape: vec4<f32>,
     flags: vec4<f32>,
 };
 
@@ -368,11 +369,9 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let t = (pixel - inst.bounds.xy) / max(inst.bounds.zw, vec2<f32>(1.0));
     let kind = u32(round(inst.flags.x)) & 7u;
     let has_clip = inst.clip_rect.z >= 0.0;
+    let clip_shape = u32(round(clamp(inst.clip_shape.x, 0.0, 2.0))) & 3u;
     let opacity_q = u32(round(clamp(inst.flags.y, 0.0, 1.0) * 255.0)) & 0xffu;
-    let flags = kind | select(0u, 8u, has_clip) | (opacity_q << 8u);
-    let clip_half_xy = max(inst.clip_rect.zw, vec2<f32>(0.0)) * 0.5;
-    let clip_p = pixel - (inst.clip_rect.xy + clip_half_xy);
-    let clip_r = pnl_radii(inst.clip_rect, inst.clip_radii);
+    let flags = kind | select(0u, 8u, has_clip) | (clip_shape << 4u) | (opacity_q << 8u);
     return VertexOut(
         pixel_to_ndc(pixel),
         vec4<f32>(local_p, t),
@@ -380,12 +379,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         inst.params0,
         inst.params1,
         inst.params2,
-        clip_p,
-        vec3<u32>(
-            pack_half_u16(clip_half_xy),
-            pack2x16float(clip_r.xy),
-            pack2x16float(clip_r.zw),
-        ),
+        shape_local(pixel, inst.clip_rect),
+        pack_shape(inst.clip_rect, inst.clip_radii),
         inst.flags.zw,
     );
 }
@@ -464,12 +459,7 @@ fn sd_triangle(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let half = unpack_half_u16(in.ctrl_info.x);
     let flags = in.ctrl_info.y;
-    var clip = 1.0;
-    if (flags & 8u) != 0u {
-        let clip_half = unpack_half_u16(in.clip_packed.x);
-        let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
-        clip = clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, SHAPE_SQUIRCLE), 0.0, 1.0);
-    }
+    let clip = clip_cov(in.clip_p, in.clip_packed, (flags & 8u) != 0u, (flags >> 4u) & 3u);
     let kind = flags & 7u;
     let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
 
@@ -625,6 +615,7 @@ struct GradientBarInstance {
     radii: vec4<f32>,
     clip_rect: vec4<f32>,
     clip_radii: vec4<f32>,
+    clip_shape: vec4<f32>,
 };
 
 struct GradientStopGpu {
@@ -655,11 +646,9 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let local_p = pixel - (inst.bounds.xy + half);
     let t = (pixel - inst.bounds.xy) / max(inst.bounds.zw, vec2<f32>(1.0));
     let has_clip = inst.clip_rect.z >= 0.0;
+    let clip_shape = u32(round(clamp(inst.clip_shape.x, 0.0, 2.0))) & 3u;
     let opacity_q = u32(round(clamp(inst.params1.w, 0.0, 1.0) * 255.0)) & 0xffu;
-    let flags = select(0u, 1u, has_clip) | (opacity_q << 8u);
-    let clip_half_xy = max(inst.clip_rect.zw, vec2<f32>(0.0)) * 0.5;
-    let clip_p = pixel - (inst.clip_rect.xy + clip_half_xy);
-    let clip_r = pnl_radii(inst.clip_rect, inst.clip_radii);
+    let flags = select(0u, 1u, has_clip) | (clip_shape << 1u) | (opacity_q << 8u);
     return VertexOut(
         pixel_to_ndc(pixel),
         vec4<f32>(local_p, t),
@@ -667,12 +656,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         inst.params0,
         inst.params1,
         inst.radii,
-        clip_p,
-        vec3<u32>(
-            pack_half_u16(clip_half_xy),
-            pack2x16float(clip_r.xy),
-            pack2x16float(clip_r.zw),
-        ),
+        shape_local(pixel, inst.clip_rect),
+        pack_shape(inst.clip_rect, inst.clip_radii),
     );
 }
 
@@ -680,12 +665,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let half = unpack_half_u16(in.ctrl_info.x);
     let flags = in.ctrl_info.y;
-    var clip = 1.0;
-    if (flags & 1u) != 0u {
-        let clip_half = unpack_half_u16(in.clip_packed.x);
-        let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
-        clip = clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, SHAPE_SQUIRCLE), 0.0, 1.0);
-    }
+    let clip = clip_cov(in.clip_p, in.clip_packed, (flags & 1u) != 0u, (flags >> 1u) & 3u);
     let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
     let pill_cov = clamp(0.5 - local_shape_sdf(in.local_p_and_t.xy, half, in.radii, SHAPE_SQUIRCLE), 0.0, 1.0);
     if pill_cov <= 0.0 {
@@ -824,10 +804,14 @@ impl<const N: usize> NodeBatch<N> {
     }
 }
 
+fn custom_clip_shape_code(shape: ctk_scene::ShapeKind) -> f32 {
+    if shape == ctk_scene::ShapeKind::Superellipse { 2.0 } else { 0.0 }
+}
+
 #[derive(Default)]
 pub struct ColorControlNode {
     pipelines: CustomPipelineSlot,
-    batch: NodeBatch<28>,
+    batch: NodeBatch<32>,
     upload_scratch: Vec<u8>,
 }
 
@@ -836,7 +820,7 @@ impl ColorControlNode {
         format!("{COLOR_CONTROL_COMMON_WGSL}\n{COLOR_CONTROL_WGSL}")
     }
 
-    fn build_instance(spec: &CustomDrawSpec<'_>) -> [f32; 28] {
+    fn build_instance(spec: &CustomDrawSpec<'_>) -> [f32; 32] {
         let mut p = spec.params::<ColorControlParams>().unwrap_or_default().0;
         let kind_id = spec.cmd.cache_group;
         match kind_id {
@@ -864,6 +848,7 @@ impl ColorControlNode {
             p[8], p[9], p[10], p[11],
             cr[0], cr[1], cr[2], cr[3],
             rd[0], rd[1], rd[2], rd[3],
+            custom_clip_shape_code(spec.clip_shape), 0.0, 0.0, 0.0,
             kind_id as f32, spec.opacity, 0.0, 0.0,
         ]
     }
@@ -964,7 +949,7 @@ impl CustomRenderNode for ColorControlNode {
 #[derive(Default)]
 pub struct GradientBarNode {
     pipelines: CustomPipelineSlot,
-    batch: NodeBatch<24>,
+    batch: NodeBatch<28>,
     bake_stops_buf: Option<CustomStorageBuffer>,
     direct_stops_buf: Option<CustomStorageBuffer>,
     bake_stops: Vec<[f32; 8]>,
@@ -1006,7 +991,7 @@ impl GradientBarNode {
         (offset, count)
     }
 
-    fn build_instance(spec: &CustomDrawSpec<'_>, out_stops: &mut Vec<[f32; 8]>) -> [f32; 24] {
+    fn build_instance(spec: &CustomDrawSpec<'_>, out_stops: &mut Vec<[f32; 8]>) -> [f32; 28] {
         let p = spec.params::<GradientBarParams>().unwrap_or_default();
         let (stop_offset, stop_count) =
             Self::decode_and_push_stops(spec.cmd.extra.as_deref(), p.interp_id, out_stops);
@@ -1022,6 +1007,7 @@ impl GradientBarNode {
             radii[0], radii[1], radii[2], radii[3],
             cr[0], cr[1], cr[2], cr[3],
             rd[0], rd[1], rd[2], rd[3],
+            custom_clip_shape_code(spec.clip_shape), 0.0, 0.0, 0.0,
         ]
     }
 }

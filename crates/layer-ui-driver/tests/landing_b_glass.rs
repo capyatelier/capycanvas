@@ -130,7 +130,11 @@ fn mask_to_region(m: &ctk_render::BackdropMask) -> BackdropRegion {
     .with_probe(m.probe)
     .with_mesh_id(m.mesh_id);
     let r = if m.clip_rect[2] > 0. && m.clip_rect[3] > 0. {
-        r.with_clip(m.clip_rect, m.clip_radii)
+        let clip_shape = match m.clip_shape {
+            ctk_scene::ShapeKind::Superellipse => BackdropRegion::CLIP_SUPERELLIPSE,
+            ctk_scene::ShapeKind::Squircle | ctk_scene::ShapeKind::Circle => BackdropRegion::CLIP_SQUIRCLE,
+        };
+        r.with_clip(m.clip_rect, m.clip_radii).with_clip_shape(clip_shape)
     } else {
         r
     };
@@ -1969,7 +1973,7 @@ fn recheck3_high2_high3_high4_half_label_pixel_preservation_and_image_fallback()
         let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
         transforms.resolve();
         let mut clips = ctk_scene::ClipTree::new();
-        let hidden_clip = clips.push(ctk_scene::ClipNode { parent: None, rect: Rect::new(32.0, 224.0, 48.0, 16.0), radii: Radii::ZERO, transform: TransformId::ROOT });
+        let hidden_clip = clips.push(ctk_scene::ClipNode { parent: None, rect: Rect::new(32.0, 224.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle, transform: TransformId::ROOT });
         let mut list = DisplayList::new(Size::new(320.0, 360.0), 1.0);
         list.push(DrawCmd::QuadSdf {
             rect: Rect::new(16.0, 16.0, 160.0, 320.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
@@ -2431,7 +2435,7 @@ fn recheck5_2c_missing_supplied_damage_falls_back_to_full_on_close_with_clip_and
         transforms.resolve();
         let mut clips = ClipTree::new();
         let panel_clip = with_clip.then(|| clips.push(ctk_scene::ClipNode {
-            parent: None, rect: Rect::new(112.0, 112.0, 160.0, 144.0), radii: Radii::ZERO, transform: TransformId::ROOT,
+            parent: None, rect: Rect::new(112.0, 112.0, 160.0, 144.0), radii: Radii::ZERO, shape: ShapeKind::Squircle, transform: TransformId::ROOT,
         }));
         let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
         list.push(DrawCmd::QuadSdf {
@@ -3440,7 +3444,7 @@ fn recheck4_c_d_e_f_h_main_planner_invariants() {
             let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
             transforms.resolve();
             let mut clips = ctk_scene::ClipTree::new();
-            let hidden_clip = clips.push(ctk_scene::ClipNode { parent: None, rect: Rect::new(32.0, 224.0, 48.0, 16.0), radii: Radii::ZERO, transform: TransformId::ROOT });
+            let hidden_clip = clips.push(ctk_scene::ClipNode { parent: None, rect: Rect::new(32.0, 224.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle, transform: TransformId::ROOT });
             let mut list = DisplayList::new(Size::new(320.0, 360.0), 1.0);
             list.corner_radius = corner_r;
             list.push(DrawCmd::QuadSdf {
