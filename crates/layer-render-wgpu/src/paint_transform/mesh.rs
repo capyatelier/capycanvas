@@ -530,7 +530,7 @@ const WINDOW_BYTES: u64 = 48;
 /// with a one-pixel border so the transform pass can difference neighbors.
 pub(crate) struct Pipelines {
     pub pipeline: Deferred<wgpu::RenderPipeline>,
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
 }
 pub(crate) struct Positions {
     pub(crate) pipelines: Arc<Pipelines>,

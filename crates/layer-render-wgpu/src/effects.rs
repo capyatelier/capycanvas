@@ -189,10 +189,10 @@ struct Instance {
 }
 type PipelineRecipe = (Vec<Arc<EffectProgram>>, Stage, Pipeline, bool);
 pub(super) struct Recipes {
-    layout: wgpu::BindGroupLayout,
-    pub masks: wgpu::BindGroupLayout,
-    pub outputs: Vec<wgpu::BindGroupLayout>,
-    pub sources: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
+    pub masks: crate::bindings::Layout,
+    pub outputs: Vec<crate::bindings::Layout>,
+    pub sources: crate::bindings::Layout,
     pipeline_layout: wgpu::PipelineLayout,
     compute_layout: Vec<wgpu::PipelineLayout>,
     pipelines: std::sync::Mutex<Vec<PipelineRecipe>>,

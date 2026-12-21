@@ -1174,49 +1174,6 @@ impl PhoneMotionTokens {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PhoneSliderChannelTokens {
-    pub backing_expand: f32,
-    pub backing_alpha_light: f32,
-    pub backing_alpha_dark: f32,
-    pub size_alpha_light: f32,
-    pub size_alpha_dark: f32,
-    pub strength_low_alpha_light: f32,
-    pub strength_high_alpha_light: f32,
-    pub strength_low_alpha_dark: f32,
-    pub strength_high_alpha_dark: f32,
-}
-
-impl PhoneSliderChannelTokens {
-    pub const DEFAULT: Self = Self {
-        backing_expand: 1.4,
-        backing_alpha_light: 0.64,
-        backing_alpha_dark: 0.70,
-        size_alpha_light: 0.46,
-        size_alpha_dark: 0.46,
-        strength_low_alpha_light: 0.40,
-        strength_high_alpha_light: 0.56,
-        strength_low_alpha_dark: 0.38,
-        strength_high_alpha_dark: 0.56,
-    };
-
-    pub const fn backing_alpha(self, dark: bool) -> f32 {
-        if dark { self.backing_alpha_dark } else { self.backing_alpha_light }
-    }
-
-    pub const fn size_alpha(self, dark: bool) -> f32 {
-        if dark { self.size_alpha_dark } else { self.size_alpha_light }
-    }
-
-    pub const fn strength_alphas(self, dark: bool) -> (f32, f32) {
-        if dark {
-            (self.strength_low_alpha_dark, self.strength_high_alpha_dark)
-        } else {
-            (self.strength_low_alpha_light, self.strength_high_alpha_light)
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CapyMetrics {
     pub typography: TypographyTokens,
     pub display: DisplayType,
@@ -1229,7 +1186,6 @@ pub struct CapyMetrics {
     pub elevation: ElevationTokens,
     pub motion: MotionTokens,
     pub phone_motion: PhoneMotionTokens,
-    pub phone_slider_channel: PhoneSliderChannelTokens,
     pub tab_bar_height: f32,
     pub tile_size: f32,
     pub tile_gap: f32,
@@ -1450,7 +1406,6 @@ impl CapyMetrics {
             },
             motion: MotionTokens { emphasized: Duration::from_millis(PANEL_EXPANSION_MS as u64), shared_element_radius: SURFACE_RADIUS, ..MotionTokens::DEFAULT },
             phone_motion: PhoneMotionTokens::DEFAULT,
-            phone_slider_channel: PhoneSliderChannelTokens::DEFAULT,
             tab_bar_height: TAB_BAR_HEIGHT,
             tile_size: TILE_SIZE,
             tile_gap: TILE_GAP,
@@ -1824,6 +1779,10 @@ impl CapyTheme {
     pub fn with_hdr_headroom(mut self, headroom: f32) -> Self {
         self.hdr_headroom = headroom.max(1.0);
         self
+    }
+
+    pub const fn uses_glass(&self) -> bool {
+        !self.high_contrast && self.palette.header_glass.is_some()
     }
 
     pub const fn with_backdrop(mut self, backdrop: Backdrop) -> Self {

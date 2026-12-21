@@ -17,7 +17,7 @@ pub use theme::{
     CAPY_ICONS, CAPY_METRICS, CapyButton, CapyCheckbox, CapyClass, CapyTextInput,
     CapyDialog, CapyMenu, CapyMenuButton, CapyMetrics, CapyPalette, DrawerMetrics, FormMetrics, CapySegmented, CapyToggle, CapySeparator, CapySlider, CapySurface,
     CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, GalleryTokens, PhoneMotionTokens,
-    PhoneSliderChannelTokens, ProgressStyle, UI_FONT,
+    ProgressStyle, UI_FONT,
     bounds_to_rect, color_from_glass, color_from_hex, contrast_ratio, contrast_ratio_luminance, hex_from_color, default_platform, linear_luminance, metric_style_tag,
     platform_tag, rect_to_bounds, relative_luminance, selected_if,
 };

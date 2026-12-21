@@ -5556,6 +5556,43 @@ mod tests {
     }
 
     #[test]
+    fn opening_phone_rails_appear_on_still_until_canvas_is_ready() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        for viewport in [[390.0_f32, 844.0_f32], [800.0_f32, 360.0_f32]] {
+            let mut session = test_session_with_preset(
+                Platform::Android,
+                [viewport[0] as u32 * 2, viewport[1] as u32 * 2],
+                WorkspacePreset::Painter,
+            );
+            let base = apply_host_measurements(&mut session, viewport, 2.0, 1);
+            for dark in [false, true] {
+                let (mut host, tap_at) = tapped_open(&base, viewport, dark, false);
+                host.note_glass_ready(false, tap_at);
+                let _ = host.build_scene(viewport, 2.0, Some(dark), tap_at + 600_000_000);
+                host.note_glass_ready(true, tap_at + 700_000_000);
+                let shown = host.build_scene(viewport, 2.0, Some(dark), tap_at + 860_000_000);
+                assert!(shown.hides_live_canvas, "vp={viewport:?} dark={dark}");
+                assert!(shown.glass_still.is_some(), "vp={viewport:?} dark={dark}: still active at 860 ms");
+                let rails: Vec<f32> = shown
+                    .scene
+                    .display_list
+                    .commands
+                    .iter()
+                    .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::GlassRail { .. }))
+                    .map(|cmd| shown.scene.effects.effective_opacity(cmd.effect()))
+                    .collect();
+                assert_eq!(
+                    rails,
+                    vec![1.0, 1.0],
+                    "vp={viewport:?} dark={dark}: cold open at 860 ms over still must emit 2 full-strength GlassRails"
+                );
+                assert!(host.note_canvas_ready(tap_at + 870_000_000));
+                assert!(host.build_scene(viewport, 2.0, Some(dark), tap_at + 880_000_000).glass_still.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn pressing_while_the_preview_dissolves_paints_on_the_canvas() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];

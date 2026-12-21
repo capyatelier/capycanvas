@@ -130,7 +130,7 @@ pub(super) struct MaskRenderer {
 pub(super) struct Pipelines {
     pub(super) brush: [Deferred<wgpu::RenderPipeline>; 4],
     pub(super) initialize: Deferred<wgpu::RenderPipeline>,
-    init_layout: wgpu::BindGroupLayout,
+    init_layout: crate::bindings::Layout,
     empty_selection: wgpu::Buffer,
 }
 impl MaskRenderer {
@@ -404,7 +404,7 @@ fn initialize_pages<K: Copy + Ord>(
     source: &layer_core::CoverageSource, selection: Option<&layer_core::Selection>, needed: std::collections::BTreeSet<[u32; 2]>, bounded: bool,
     device: &PipelineDevice, tier: &Arc<crate::residency::Tier>, encoder: &mut crate::submission::CommandEncoder,
     selections: &mut selection_clip::SelectionClip, initialize: &Deferred<wgpu::RenderPipeline>,
-    init_layout: &wgpu::BindGroupLayout, empty_selection: &wgpu::Buffer,
+    init_layout: &crate::bindings::Layout, empty_selection: &wgpu::Buffer,
 ) -> Result<(), GpuRasterError> {
     let extent = source.domain;
     let missing: Vec<_> = needed

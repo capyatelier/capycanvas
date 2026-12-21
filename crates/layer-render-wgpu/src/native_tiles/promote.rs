@@ -29,7 +29,7 @@ impl NativePromotionBatch {
 }
 
 pub struct NativePromoter {
-    layouts: Vec<wgpu::BindGroupLayout>,
+    layouts: Vec<crate::bindings::Layout>,
     pub(crate) pipelines: Vec<crate::Deferred<wgpu::ComputePipeline>>,
     tiles_per_dispatch: usize,
     full_region: wgpu::Buffer,

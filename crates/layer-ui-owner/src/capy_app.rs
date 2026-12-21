@@ -624,6 +624,9 @@ fn mask_shape_to_region(shape: ctk_render::BackdropMaskShape) -> BackdropRegion 
         ctk_render::BackdropMaskShape::Rounded { bounds, radii, circle } => BackdropRegion::rounded(bounds, radii, if circle { BackdropRegion::CIRCULAR } else { BackdropRegion::SQUIRCLE }),
         ctk_render::BackdropMaskShape::Triangle { points, exterior } => BackdropRegion::triangle(points, exterior),
         ctk_render::BackdropMaskShape::Arc { center, radius, band, start, sweep, round_caps } => BackdropRegion::arc(center, radius, band, start, sweep).with_round_caps(round_caps),
+        ctk_render::BackdropMaskShape::Rail { bounds, center_x_dp, travel_y_dp, thumb_y_dp, rail_scale, px_per_dp, tapered } => {
+            BackdropRegion::rail(bounds, center_x_dp, travel_y_dp, thumb_y_dp, rail_scale, px_per_dp, tapered)
+        }
     }
 }
 
@@ -5682,5 +5685,33 @@ mod tests {
             (PointerPhase::Up, [0.0, 0.0], 10_501.0, 10_501.0),
         ]);
         assert_eq!(selected, vec![expected]);
+    }
+
+    #[test]
+    fn mask_to_region_maps_glass_rail_and_preserves_clip_and_strength() {
+        let sc = 40.0 / 36.0;
+        let mask = ctk_render::BackdropMask {
+            shape: ctk_render::BackdropMaskShape::Rail {
+                bounds: [0.0, 350.0, 145.0, 480.0],
+                center_x_dp: 28.0,
+                travel_y_dp: [206.667, 385.333],
+                thumb_y_dp: 296.0,
+                rail_scale: sc,
+                px_per_dp: 2.0,
+                tapered: true,
+            },
+            strength: 0.75,
+            contrast: None,
+            probe: [0.0, 350.0, 145.0, 480.0],
+            clip_rect: [0.0, 100.0, 780.0, 1400.0],
+            clip_radii: [0.0; 4],
+            mesh_id: 0,
+        };
+        let region = mask_to_region(&mask);
+        assert_eq!(region.bounds, [0.0, 350.0, 145.0, 480.0]);
+        assert_eq!(region.radii, [28.0, 206.667, 385.333, 296.0]);
+        assert_eq!(region.shape, [BackdropRegion::RAIL_KIND, 0.75, sc, 2.0]);
+        assert_eq!(region.contrast, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(region.clip_rect, [0.0, 100.0, 780.0, 1400.0]);
     }
 }

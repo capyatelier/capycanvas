@@ -109,8 +109,8 @@ fn source() -> String {
 
 #[derive(Clone)]
 pub(crate) struct Pipelines {
-    pub records: wgpu::BindGroupLayout,
-    inputs: wgpu::BindGroupLayout,
+    pub records: crate::bindings::Layout,
+    inputs: crate::bindings::Layout,
     pub pipeline: Deferred<wgpu::ComputePipeline>,
 }
 impl Pipelines {

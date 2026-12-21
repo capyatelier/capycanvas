@@ -42,11 +42,11 @@ struct Prepared {
 }
 
 pub(super) struct SourceThumbnails {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     horizontal: Deferred<wgpu::ComputePipeline>,
     vertical: Deferred<wgpu::ComputePipeline>,
     display: Deferred<wgpu::RenderPipeline>,
-    display_layout: wgpu::BindGroupLayout,
+    display_layout: crate::bindings::Layout,
     display_parameters: wgpu::Buffer,
     parameters: wgpu::Buffer,
     rows: wgpu::Buffer,

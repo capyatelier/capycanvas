@@ -83,6 +83,9 @@ fn mask_to_region(m: &ctk_render::BackdropMask) -> BackdropRegion {
         BackdropMaskShape::Arc { center, radius, band, start, sweep, round_caps } => {
             BackdropRegion::arc(center, radius, band, start, sweep).with_round_caps(round_caps)
         }
+        BackdropMaskShape::Rail { bounds, center_x_dp, travel_y_dp, thumb_y_dp, rail_scale, px_per_dp, tapered } => {
+            BackdropRegion::rail(bounds, center_x_dp, travel_y_dp, thumb_y_dp, rail_scale, px_per_dp, tapered)
+        }
     }
     .with_strength(m.strength)
     .with_probe(m.probe)

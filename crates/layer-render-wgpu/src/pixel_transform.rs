@@ -123,9 +123,9 @@ pub(super) struct Kernels {
     compute: std::sync::Mutex<std::collections::HashMap<(Key, bool), Deferred<wgpu::ComputePipeline>>>,
     render_layout: wgpu::PipelineLayout,
     compute_layout: wgpu::PipelineLayout,
-    display_layout: wgpu::BindGroupLayout,
-    layout: wgpu::BindGroupLayout,
-    source_layout: wgpu::BindGroupLayout,
+    display_layout: crate::bindings::Layout,
+    layout: crate::bindings::Layout,
+    source_layout: crate::bindings::Layout,
     empty_selection: wgpu::Buffer,
     stride: u32,
 }

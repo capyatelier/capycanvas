@@ -61,7 +61,7 @@ const MAPPED: u8 = 2;
 const FAILED: u8 = 3;
 
 pub(crate) struct Recipes {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     pipeline: crate::deferred::Deferred<wgpu::ComputePipeline>,
 }
 pub(crate) struct ScreenCounter {

@@ -1701,7 +1701,60 @@ mod tests {
                         }
                         _ => false,
                     }).count();
-                    if expect_frost {
+                    if label == "phone" {
+                        let glass_rails: Vec<_> = scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                            DrawCmd::GlassRail { tapered, transform, thumb_transform, .. } => {
+                                Some((*tapered, *transform, *thumb_transform))
+                            }
+                            _ => None,
+                        }).collect();
+                        assert_eq!(
+                            glass_thumbs, 0,
+                            "phone dark={dark} {transparency:?} must not draw frosted GlassPanel thumbs on rails"
+                        );
+                        if expect_frost {
+                            assert_eq!(
+                                glass_rails.len(),
+                                2,
+                                "phone dark={dark} must emit two GlassRail commands, found {glass_rails:?}"
+                            );
+                            assert!(
+                                glass_rails[0].0 && !glass_rails[1].0,
+                                "phone dark={dark} must emit tapered Size rail then uniform Strength rail"
+                            );
+                            for &(_, root_tx, thumb_tx) in &glass_rails {
+                                assert_ne!(thumb_tx, ctk_scene::TransformId::ROOT);
+                                let thumb_node = scene.transforms.get(thumb_tx).expect("live phone thumb transform");
+                                assert_eq!(thumb_node.parent, Some(root_tx));
+                            }
+                        } else {
+                            assert_eq!(
+                                glass_rails.len(),
+                                0,
+                                "phone dark={dark} Transparency::Off must emit 0 GlassRail commands"
+                            );
+                            let solid_tracks = scene.display_list.commands.iter()
+                                .filter(|cmd| matches!(cmd, DrawCmd::Polyline { .. }))
+                                .count();
+                            assert!(
+                                solid_tracks >= 4,
+                                "phone dark={dark} Transparency::Off must draw solid fallback tracks, found {solid_tracks}"
+                            );
+                            let solid_thumbs = scene.display_list.commands.iter().filter(|cmd| match cmd {
+                                DrawCmd::QuadSdf { rect, fill, transform, .. } => {
+                                    *transform != ctk_scene::TransformId::ROOT
+                                        && fill[3] > 0.0
+                                        && rect.width.min(rect.height) <= 16.0
+                                        && rect.width.max(rect.height) <= 32.0
+                                }
+                                _ => false,
+                            }).count();
+                            assert!(
+                                solid_thumbs >= 2,
+                                "phone dark={dark} Transparency::Off must draw solid fallback thumbs, found {solid_thumbs}"
+                            );
+                        }
+                    } else if expect_frost {
                         assert!(glass_thumbs >= 2, "{label} dark={dark} must frost both brush size & strength knobs, found {glass_thumbs}");
                     } else {
                         assert_eq!(glass_thumbs, 0, "{label} dark={dark} Transparency::Off must keep knobs opaque");

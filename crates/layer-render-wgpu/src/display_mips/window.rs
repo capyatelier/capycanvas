@@ -2,7 +2,7 @@ use super::*;
 
 pub(crate) struct WindowPipelines {
     pub reduce: Pipelines,
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     pub half: Deferred<wgpu::ComputePipeline>,
 }
 impl WindowPipelines {

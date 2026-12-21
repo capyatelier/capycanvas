@@ -509,8 +509,8 @@ pub(super) struct Scene {
     output_bindings: RecentBindings<wgpu::TextureView>,
     mask_bindings: RecentBindings<([wgpu::TextureView; effects::MASK_SLOTS],wgpu::Buffer)>,
     effect_outputs: RecentBindings<(usize,[wgpu::TextureView; effects::MASK_SLOTS],wgpu::TextureView)>,
-    layout: wgpu::BindGroupLayout,
-    uniforms: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
+    uniforms: crate::bindings::Layout,
     buffer: wgpu::Buffer,
     binding: wgpu::BindGroup,
     reduction_binding: wgpu::BindGroup,
@@ -568,13 +568,13 @@ pub(super) struct Pipelines {
     pub scale: scale::Pipelines,
     pub resample: resample::Resample,
     pub fine_resample: resample::Resample,
-    uniforms: wgpu::BindGroupLayout,
-    layout: wgpu::BindGroupLayout,
+    uniforms: crate::bindings::Layout,
+    layout: crate::bindings::Layout,
     pub pipeline: [Deferred<wgpu::RenderPipeline>; FRAGMENTS.len()],
     pub source: sources::Pipelines,
-    pub constant: (wgpu::BindGroupLayout, wgpu::BindGroupLayout, Deferred<wgpu::ComputePipeline>),
+    pub constant: (crate::bindings::Layout, crate::bindings::Layout, Deferred<wgpu::ComputePipeline>),
     pub fold: fold::Pipelines,
-    edges: wgpu::BindGroupLayout,
+    edges: crate::bindings::Layout,
 }
 
 fn is_compute(job: &Job) -> bool {
@@ -3560,7 +3560,7 @@ fn texture_entry(binding: u32, device: &PipelineDevice) -> wgpu::BindGroupLayout
 }
 fn uniform_binding(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
+    layout: &crate::bindings::Layout,
     buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     crate::bindings::group(device, "scene uniform binding", layout, [
@@ -3734,7 +3734,7 @@ impl<'a, const B: usize, const V: usize> std::borrow::Borrow<dyn ResourceBinding
     fn borrow(&self) -> &(dyn ResourceBinding<B, V> + 'a) { self }
 }
 
-fn compute_source_binding(r: &WgpuRasterizer, layout: &wgpu::BindGroupLayout, sources: &[wgpu::TextureView; 4]) -> wgpu::BindGroup {
+fn compute_source_binding(r: &WgpuRasterizer, layout: &crate::bindings::Layout, sources: &[wgpu::TextureView; 4]) -> wgpu::BindGroup {
     crate::bindings::group(&r.device, "scene normal stack inputs", layout, [
         wgpu::BindingResource::TextureView(&sources[0]),
         wgpu::BindingResource::TextureView(&sources[1]),
@@ -3743,7 +3743,7 @@ fn compute_source_binding(r: &WgpuRasterizer, layout: &wgpu::BindGroupLayout, so
     ])
 }
 
-fn source_binding(r: &WgpuRasterizer, layout: &wgpu::BindGroupLayout, sources: &[wgpu::TextureView; 4], extra:bool) -> wgpu::BindGroup {
+fn source_binding(r: &WgpuRasterizer, layout: &crate::bindings::Layout, sources: &[wgpu::TextureView; 4], extra:bool) -> wgpu::BindGroup {
     let entries=[wgpu::BindGroupEntry {binding:0,resource:wgpu::BindingResource::TextureView(&sources[0])},
         wgpu::BindGroupEntry {binding:1,resource:wgpu::BindingResource::TextureView(&sources[1])},
         wgpu::BindGroupEntry {binding:2,resource:wgpu::BindingResource::Sampler(&r.sampler)},

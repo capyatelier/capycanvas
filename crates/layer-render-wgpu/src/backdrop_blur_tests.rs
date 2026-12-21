@@ -1779,7 +1779,7 @@ fn blur_interior_clipping_excludes_other_outlines_and_covers_each_region() {
         assert_eq!(owners, 1, "interior {rect:?} must not overlap any other region's outline");
     }
     let all_pieces: Vec<PixelRect> = blur.interiors.iter().map(|(r, _)| *r)
-        .chain(blur.edge_areas.iter().map(|(r, _)| *r))
+        .chain(blur.edge_areas.iter().map(|(r, _, _)| *r))
         .collect();
     for y in 0..extent[1] {
         for x in 0..extent[0] {

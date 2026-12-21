@@ -117,7 +117,7 @@ impl NativeScalarBatch {
 pub struct NativeScalarEncoder {
     in_place: bool,
     comparison_scratch: wgpu::Buffer,
-    layouts: Vec<wgpu::BindGroupLayout>,
+    layouts: Vec<crate::bindings::Layout>,
     pub(crate) pipelines: Vec<crate::Deferred<wgpu::ComputePipeline>>,
     tiles_per_dispatch: usize,
     full_parameters: wgpu::Buffer,

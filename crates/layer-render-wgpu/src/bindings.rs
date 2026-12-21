@@ -147,16 +147,113 @@ pub(super) fn buffer(
 pub(super) fn sampler(binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::SamplerBindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry { binding, visibility, ty: wgpu::BindingType::Sampler(ty), count: None }
 }
-pub(super) fn layout(device: &wgpu::Device, label: &str, entries: &[wgpu::BindGroupLayoutEntry]) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
+#[derive(Clone)]
+pub(crate) struct Layout {
+    raw: wgpu::BindGroupLayout,
+    slots: Box<[u32]>,
 }
-pub(super) fn group<'a>(
+
+impl std::ops::Deref for Layout {
+    type Target = wgpu::BindGroupLayout;
+
+    fn deref(&self) -> &Self::Target {
+        &self.raw
+    }
+}
+
+fn layout_slots(label: &str, entries: &[wgpu::BindGroupLayoutEntry]) -> Box<[u32]> {
+    let mut slots: Vec<u32> = entries.iter().map(|entry| entry.binding).collect();
+    slots.sort_unstable();
+    assert!(
+        slots.windows(2).all(|pair| pair[0] != pair[1]),
+        "bind group layout '{label}' contains duplicate binding numbers: {slots:?}"
+    );
+    slots.into_boxed_slice()
+}
+
+fn map_binding_slots<T>(label: &str, slots: &[u32], items: impl IntoIterator<Item = T>) -> Vec<(u32, T)> {
+    let mut iter = items.into_iter();
+    let mut mapped = Vec::with_capacity(slots.len());
+    for &binding in slots {
+        let item = iter.next().unwrap_or_else(|| {
+            panic!(
+                "bind group '{label}' received {} resource(s) for layout with {} slot(s) ({slots:?})",
+                mapped.len(),
+                slots.len()
+            )
+        });
+        mapped.push((binding, item));
+    }
+    assert!(
+        iter.next().is_none(),
+        "bind group '{label}' received more resources than layout's {} slot(s) ({slots:?})",
+        slots.len()
+    );
+    mapped
+}
+
+pub(crate) fn layout(device: &wgpu::Device, label: &str, entries: &[wgpu::BindGroupLayoutEntry]) -> Layout {
+    let slots = layout_slots(label, entries);
+    let raw = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries });
+    Layout { raw, slots }
+}
+
+pub(crate) fn group<'a>(
     device: &wgpu::Device,
     label: &str,
-    layout: &wgpu::BindGroupLayout,
+    layout: &Layout,
     resources: impl IntoIterator<Item = wgpu::BindingResource<'a>>,
 ) -> wgpu::BindGroup {
-    let entries: Vec<_> = (0..).zip(resources).map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource }).collect();
+    let entries: Vec<_> = map_binding_slots(label, &layout.slots, resources)
+        .into_iter()
+        .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+        .collect();
     #[cfg(test)] crate::scene::sources::gpu_object_created();
-    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries })
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout: &layout.raw, entries: &entries })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{layout_slots, map_binding_slots, sampler};
+
+    fn dummy_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+        sampler(binding, wgpu::ShaderStages::FRAGMENT, wgpu::SamplerBindingType::Filtering)
+    }
+
+    #[test]
+    fn sparse_slots_map_resources_to_declared_binding_numbers() {
+        let entries = [dummy_entry(0), dummy_entry(1), dummy_entry(3), dummy_entry(4)];
+        let slots = layout_slots("backdrop rail glass", &entries);
+        assert_eq!(&*slots, &[0, 1, 3, 4]);
+        let mapped = map_binding_slots("backdrop rail glass", &slots, ["blur", "samp", "sharp", "u"]);
+        assert_eq!(mapped, vec![(0, "blur"), (1, "samp"), (3, "sharp"), (4, "u")]);
+    }
+
+    #[test]
+    fn unsorted_layout_entries_normalize_to_ascending_binding_slots() {
+        let entries = [dummy_entry(10), dummy_entry(0), dummy_entry(4), dummy_entry(1)];
+        let slots = layout_slots("unsorted", &entries);
+        assert_eq!(&*slots, &[0, 1, 4, 10]);
+        let mapped = map_binding_slots("unsorted", &slots, ["b0", "b1", "b4", "b10"]);
+        assert_eq!(mapped, vec![(0, "b0"), (1, "b1"), (4, "b4"), (10, "b10")]);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate binding numbers")]
+    fn duplicate_layout_binding_numbers_panic() {
+        let entries = [dummy_entry(0), dummy_entry(3), dummy_entry(3)];
+        let _ = layout_slots("dup", &entries);
+    }
+
+    #[test]
+    #[should_panic(expected = "received 3 resource(s) for layout with 4 slot(s)")]
+    fn too_few_resources_panic() {
+        let _ = map_binding_slots("short", &[0, 1, 3, 4], ["a", "b", "c"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "received more resources than layout's 2 slot(s)")]
+    fn too_many_resources_panic() {
+        let _ = map_binding_slots("long", &[0, 2], ["a", "b", "c"]);
+    }
 }

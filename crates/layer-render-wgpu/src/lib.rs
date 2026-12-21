@@ -54,6 +54,8 @@ mod bristle_table;
 mod kernel_spirv;
 #[cfg(test)]
 mod wgsl_source_tests;
+#[cfg(test)]
+mod rail_glass_tests;
 mod color_sample;
 mod source_access;
 pub use source_access::pending_rasters;
@@ -898,7 +900,7 @@ impl PageSurface {
         }
     }
     fn discharge(&mut self) { self.charge = Arc::new(self.charge.tier().charge(0)); }
-    fn scene_output(&self, r: &WgpuRasterizer, layout: &wgpu::BindGroupLayout) -> &wgpu::BindGroup {
+    fn scene_output(&self, r: &WgpuRasterizer, layout: &bindings::Layout) -> &wgpu::BindGroup {
         self.scene_output.get_or_init(|| bindings::group(&r.device, "scene page output", layout,
             [wgpu::BindingResource::TextureView(&self.view)]))
     }
@@ -1012,7 +1014,7 @@ struct Pipelines {
     stamp: stamp::pipelines::StampPipelines,
     stroke_edge: Deferred<wgpu::RenderPipeline>,
     watercolor_composite: Deferred<wgpu::RenderPipeline>,
-    watercolor_compute: (wgpu::BindGroupLayout, Deferred<wgpu::ComputePipeline>),
+    watercolor_compute: (bindings::Layout, Deferred<wgpu::ComputePipeline>),
     export: Deferred<wgpu::RenderPipeline>,
 }
 
@@ -1213,11 +1215,11 @@ pub struct WgpuRasterizer {
     texture_sets: Vec<TextureSet>,
     sampler: wgpu::Sampler,
     brush_sampler: wgpu::Sampler,
-    style_layout: wgpu::BindGroupLayout,
-    float_texture_layout: wgpu::BindGroupLayout,
-    advanced_texture_layout: wgpu::BindGroupLayout,
-    target_layout: wgpu::BindGroupLayout,
-    material_layout: wgpu::BindGroupLayout,
+    style_layout: bindings::Layout,
+    float_texture_layout: bindings::Layout,
+    advanced_texture_layout: bindings::Layout,
+    target_layout: bindings::Layout,
+    material_layout: bindings::Layout,
     material_records: material_sources::TileRecords,
     brush_inputs:Option<scene::sources::AcceptedInputs>,
     held_brush:Option<raster::staging::HeldBrush>,
@@ -1233,8 +1235,8 @@ pub struct WgpuRasterizer {
     retouch: Option<Box<retouch_sources::RetouchSources>>,
     liquify: Option<Box<liquify::Liquify>>,
     liquify_sources: Option<liquify_sources::LiquifySources>,
-    edge_layout: wgpu::BindGroupLayout,
-    watercolor_layout: wgpu::BindGroupLayout,
+    edge_layout: bindings::Layout,
+    watercolor_layout: bindings::Layout,
     style_buffer: wgpu::Buffer,
     style_bind_group: wgpu::BindGroup,
     style_stride: u64,
@@ -6457,7 +6459,7 @@ fn dab_candidate_pixels(dab: Dab, extent: [u32; 2]) -> u64 {
     if rect.is_empty() { 0 } else { rect.area() }
 }
 
-fn create_style_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+fn create_style_layout(device: &wgpu::Device) -> bindings::Layout {
     bindings::layout(device, "layer style layout", &[bindings::buffer(
         0,
         wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
@@ -6467,14 +6469,14 @@ fn create_style_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     )])
 }
 
-fn create_texture_layout(device: &wgpu::Device, filterable: bool) -> wgpu::BindGroupLayout {
+fn create_texture_layout(device: &wgpu::Device, filterable: bool) -> bindings::Layout {
     bindings::layout(device, "layer sampled texture layout", &[
         bindings::texture(0, wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE, filterable),
         bindings::sampler(1, wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
     ])
 }
 
-fn create_advanced_texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+fn create_advanced_texture_layout(device: &wgpu::Device) -> bindings::Layout {
     let stages = wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
     let entries = (0..3).map(|binding| bindings::texture(binding, stages, true))
         .chain([bindings::sampler(3, stages, wgpu::SamplerBindingType::Filtering)])
@@ -6482,7 +6484,7 @@ fn create_advanced_texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayou
     bindings::layout(device, "layer advanced brush texture layout", &entries)
 }
 
-fn create_target_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+fn create_target_layout(device: &wgpu::Device) -> bindings::Layout {
     bindings::layout(device, "layer render target layout", &[
         bindings::buffer(
             0,
@@ -6501,7 +6503,7 @@ fn create_target_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     ])
 }
 
-fn create_material_layout(device: &PipelineDevice) -> wgpu::BindGroupLayout {
+fn create_material_layout(device: &PipelineDevice) -> bindings::Layout {
     let stages = wgpu::ShaderStages::COMPUTE;
     let storage = wgpu::BufferBindingType::Storage { read_only: true };
     let entries = (0..12).map(|binding| match binding {
@@ -6514,7 +6516,7 @@ fn create_material_layout(device: &PipelineDevice) -> wgpu::BindGroupLayout {
     bindings::layout(device, "layer material source neighborhood layout", &entries)
 }
 
-fn fragment_textures_layout(device: &wgpu::Device, count: u32, label: &str) -> wgpu::BindGroupLayout {
+fn fragment_textures_layout(device: &wgpu::Device, count: u32, label: &str) -> bindings::Layout {
     let entries = (0..count)
         .map(|binding| bindings::texture(binding, wgpu::ShaderStages::FRAGMENT, false))
         .collect::<Vec<_>>();
@@ -6541,7 +6543,7 @@ fn create_target_buffer(device: &wgpu::Device, stride: u64, capacity: usize) -> 
 
 fn create_style_bind_group(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
+    layout: &bindings::Layout,
     buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     bindings::group(device, "layer dynamic style binding", layout, [
@@ -6551,7 +6553,7 @@ fn create_style_bind_group(
 
 fn create_target_bind_group(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
+    layout: &bindings::Layout,
     buffer: &wgpu::Buffer,
     selection: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
@@ -6563,7 +6565,7 @@ fn create_target_bind_group(
 
 fn create_texture_bind_group(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
+    layout: &bindings::Layout,
     view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
     label: &'static str,
@@ -6576,7 +6578,7 @@ fn create_texture_bind_group(
 
 fn create_advanced_texture_bind_group(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
+    layout: &bindings::Layout,
     views: [&wgpu::TextureView; 3],
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
@@ -6584,7 +6586,7 @@ fn create_advanced_texture_bind_group(
     bindings::group(device, "layer advanced brush textures", layout, resources.chain([wgpu::BindingResource::Sampler(sampler)]))
 }
 
-fn create_material_inputs(device:&PipelineDevice,layout:&wgpu::BindGroupLayout,size:Option<NonZeroU64>,key:&bindings::MaterialKey)->wgpu::BindGroup {
+fn create_material_inputs(device:&PipelineDevice,layout:&bindings::Layout,size:Option<NonZeroU64>,key:&bindings::MaterialKey)->wgpu::BindGroup {
     let views:[&wgpu::TextureView;9]=std::array::from_fn(|i|&key.1[i]);
     create_material_bind_group(device,layout,&views,&key.0[0],&key.1[9],&key.1[10],
         wgpu::BindingResource::Buffer(wgpu::BufferBinding {buffer:&key.0[1],offset:0,size}))
@@ -6592,7 +6594,7 @@ fn create_material_inputs(device:&PipelineDevice,layout:&wgpu::BindGroupLayout,s
 
 fn create_material_bind_group(
     device: &PipelineDevice,
-    layout: &wgpu::BindGroupLayout,
+    layout: &bindings::Layout,
     views: &[&wgpu::TextureView],
     dabs: &wgpu::Buffer,
     coverage: &wgpu::TextureView,
@@ -6613,7 +6615,7 @@ fn create_material_bind_group(
 fn views_group<'a>(
     device: &wgpu::Device,
     label: &str,
-    layout: &wgpu::BindGroupLayout,
+    layout: &bindings::Layout,
     views: impl IntoIterator<Item = &'a wgpu::TextureView>,
 ) -> wgpu::BindGroup {
     bindings::group(device, label, layout, views.into_iter().map(wgpu::BindingResource::TextureView))
@@ -6660,7 +6662,7 @@ fn create_target(
 
 fn create_page_surface(
     device: &wgpu::Device,
-    texture_layout: &wgpu::BindGroupLayout,
+    texture_layout: &bindings::Layout,
     sampler: &wgpu::Sampler,
     extent: [u32; 2],
     format: wgpu::TextureFormat,
@@ -6672,7 +6674,7 @@ fn create_page_surface(
     page_surface(device, texture_layout, sampler, target, charge)
 }
 
-fn page_surface(device: &wgpu::Device, texture_layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler,
+fn page_surface(device: &wgpu::Device, texture_layout: &bindings::Layout, sampler: &wgpu::Sampler,
     (texture, view): (wgpu::Texture, wgpu::TextureView), charge: residency::Charge) -> PageSurface {
     let texture_bind_group = create_texture_bind_group(device, texture_layout, &view, sampler, "layer sparse surface binding");
     PageSurface {

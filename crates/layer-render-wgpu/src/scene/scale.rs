@@ -77,13 +77,13 @@ impl Damage {
 /// Device recipes survive level changes; display cache retirement drops pixels only.
 #[derive(Clone)]
 pub(crate) struct Pipelines {
-    records: wgpu::BindGroupLayout,
+    records: crate::bindings::Layout,
     pub full: OutputPipelines,
     pub half: OutputPipelines,
 }
 #[derive(Clone)]
 pub(crate) struct OutputPipelines {
-    inputs: wgpu::BindGroupLayout,
+    inputs: crate::bindings::Layout,
     pub reduce: Deferred<wgpu::ComputePipeline>,
     pub reduce_phased: Deferred<wgpu::ComputePipeline>,
     pub reduce_pair: Deferred<wgpu::ComputePipeline>,

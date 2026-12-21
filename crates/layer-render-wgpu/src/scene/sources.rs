@@ -2228,7 +2228,7 @@ fn rgb_settings(
 
 #[derive(Clone)]
 pub(crate) struct Pipelines {
-    layouts: [wgpu::BindGroupLayout; 2],
+    layouts: [crate::bindings::Layout; 2],
     pub pipeline: Deferred<wgpu::RenderPipeline>,
     pub integer: Deferred<wgpu::RenderPipeline>,
 }

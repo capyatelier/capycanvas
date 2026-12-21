@@ -1670,7 +1670,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             let out_cls = ctk_render::classify_glass(&outgoing, extent.physical);
             self.outgoing_masks = out_cls.masks.into_iter()
                 .chain(out_cls.elevated.into_iter().flat_map(|e| e.masks))
-                .map(|m| ctk_render::BackdropMask { mesh_id: if m.mesh_id != 0 { m.mesh_id | (1 << 63) } else { 0 }, ..m })
+                .map(tag_outgoing_mask)
                 .collect();
             self.driver.capture_outgoing(&self.device, &self.queue, &outgoing, extent.swapchain);
             self.motion.begin_cross_fade(frame_start_ns);
@@ -1714,12 +1714,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             .collect();
         let fallbacks = self.glass_classification.fallbacks.clone();
         let published_backdrop = chrome_backdrop_style.map(|style| {
-            let regions: Vec<_> = match cross_fade {
-                Some(a) if !self.outgoing_masks.is_empty() => self.outgoing_masks.iter()
-                    .map(|m| ctk_render::BackdropMask { strength: m.strength * a, ..*m })
-                    .chain(self.glass_classification.masks.iter().copied()).collect(),
-                _ => self.glass_classification.masks.clone(),
-            };
+            let regions = merge_cross_fade_masks(&self.outgoing_masks, &self.glass_classification.masks, cross_fade);
             let elevated = self.glass_classification.elevated.iter().map(|e| e.masks.clone()).collect();
             let next = ctk_render::ChromeBackdrop {
                 revision: style.revision, document: style.document, surround: style.surround,
@@ -1955,6 +1950,26 @@ fn register_popup_presentation_feedback(
                 opened_input_ns: pending.opened_input_ns,
                 presented_ns: pending.presented_fallback_ns,
             });
+    }
+}
+
+pub(crate) fn tag_outgoing_mask(m: ctk_render::BackdropMask) -> ctk_render::BackdropMask {
+    let tag = m.mesh_id != 0 || matches!(m.shape, ctk_render::BackdropMaskShape::Rail { .. });
+    ctk_render::BackdropMask { mesh_id: if tag { m.mesh_id | (1 << 63) } else { 0 }, ..m }
+}
+
+pub(crate) fn merge_cross_fade_masks(
+    outgoing: &[ctk_render::BackdropMask],
+    incoming: &[ctk_render::BackdropMask],
+    cross_fade: Option<f32>,
+) -> Vec<ctk_render::BackdropMask> {
+    match cross_fade {
+        Some(a) if !outgoing.is_empty() => outgoing
+            .iter()
+            .map(|m| ctk_render::BackdropMask { strength: m.strength * a, ..*m })
+            .chain(incoming.iter().copied())
+            .collect(),
+        _ => incoming.to_vec(),
     }
 }
 
@@ -2951,5 +2966,44 @@ mod tests {
         scene_first.on_scene(2, make_scene(240.0, 180.0, 1.0), 40);
         scene_first.on_configure(2, make_cfg(4, [240, 180], 1.0, 40));
         assert!(!scene_first.ready_to_render(), "retired gen 2 must reject stale Scene(2) and Configure(2)");
+    }
+
+    #[test]
+    fn cross_fade_tags_outgoing_rails_distinctly_from_incoming_rails() {
+        let make_rail = |cx: f32, ty0: f32, ty1: f32, tapered: bool| ctk_render::BackdropMask {
+            shape: ctk_render::BackdropMaskShape::Rail {
+                bounds: [cx * 2.0 - 70.0, ty0 * 2.0, 140.0, (ty1 - ty0) * 2.0],
+                center_x_dp: cx,
+                travel_y_dp: [ty0, ty1],
+                thumb_y_dp: (ty0 + ty1) * 0.5,
+                rail_scale: 40.0 / 36.0,
+                px_per_dp: 2.0,
+                tapered,
+            },
+            strength: 1.0,
+            contrast: None,
+            probe: [0.0; 4],
+            clip_rect: [0.0; 4],
+            clip_radii: [0.0; 4],
+            mesh_id: 0,
+        };
+        let outgoing: Vec<_> = [
+            make_rail(390.0, 230.0, 410.0, true),
+            make_rail(390.0, 434.0, 614.0, false),
+        ]
+        .into_iter()
+        .map(tag_outgoing_mask)
+        .collect();
+        let incoming = [
+            make_rail(390.0, 230.0, 410.0, true),
+            make_rail(390.0, 434.0, 614.0, false),
+        ];
+        assert!(outgoing.iter().all(|m| m.mesh_id != 0), "outgoing rails must carry distinct layer tag: {outgoing:?}");
+        let merged = merge_cross_fade_masks(&outgoing, &incoming, Some(0.0041));
+        let opacities: Vec<f32> = merged.iter().map(|m| m.strength).collect();
+        assert_eq!(opacities, vec![0.0041, 0.0041, 1.0, 1.0]);
+        assert_ne!(merged[0].mesh_id, merged[2].mesh_id);
+        assert_eq!(merged[0].mesh_id, merged[1].mesh_id);
+        assert_eq!(merged[2].mesh_id, merged[3].mesh_id);
     }
 }

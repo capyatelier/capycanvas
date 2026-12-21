@@ -5,7 +5,7 @@ use wgpu::util::DeviceExt;
 pub(crate) const SHADER: &str = concat!(include_str!("levels.wgsl"), "\n", include_str!("levels_count.wgsl"));
 
 pub(crate) struct LevelsPipeline {
-    layout:wgpu::BindGroupLayout,
+    layout:crate::bindings::Layout,
     measure: Deferred<wgpu::ComputePipeline>,
     count: Deferred<wgpu::ComputePipeline>,
     fold: Deferred<wgpu::ComputePipeline>,

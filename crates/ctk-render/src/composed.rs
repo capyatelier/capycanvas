@@ -30,6 +30,7 @@ pub enum BackdropMaskShape {
     Rounded { bounds: [f32; 4], radii: [f32; 4], circle: bool },
     Triangle { points: [f32; 6], exterior: u32 },
     Arc { center: [f32; 2], radius: f32, band: f32, start: f32, sweep: f32, round_caps: bool },
+    Rail { bounds: [f32; 4], center_x_dp: f32, travel_y_dp: [f32; 2], thumb_y_dp: f32, rail_scale: f32, px_per_dp: f32, tapered: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -173,6 +174,7 @@ pub fn chrome_coverage_range(scene: &SceneTransaction, range: std::ops::Range<us
     let end = range.end.min(scene.display_list.commands.len());
     let start = range.start.min(end);
     for cmd in &scene.display_list.commands[start..end] {
+        if matches!(cmd, DrawCmd::GlassRail { .. }) { continue; }
         let r = cmd.paint_world_bounds(&scene.transforms).expand(SHADOW_REACH).to_pixel_rect(scale, extent);
         if r.is_empty() { continue; }
         let tiles = |from: u32, len: u32| (from / COVERAGE_TILE) as usize..(from + len).div_ceil(COVERAGE_TILE) as usize;
@@ -1001,6 +1003,47 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                     record_punch(&out.ink, &mut out.punches, cmd_idx, strength, vis, true);
                 }
                 if contrast.is_none() && tint[3] * opacity > 0.0 { out.ink.push(vis); }
+            }
+            DrawCmd::GlassRail { center_x, travel_y, scale: rail_scale, tapered, thumb_transform, transform, clip, .. } => {
+                let (off, wscale) = (device_offset(&scene.transforms, *transform, scale), scene.transforms.world_scale(*transform));
+                let (thumb_off, thumb_wscale) = (device_offset(&scene.transforms, *thumb_transform, scale), scene.transforms.world_scale(*thumb_transform));
+                let sc_dp = rail_scale.max(0.0) * (wscale[0] + wscale[1]) * 0.5;
+                if sc_dp <= 0.0 { continue; }
+                let center_x_dp = center_x * wscale[0] + off[0];
+                let ty0 = travel_y[0] * wscale[1] + off[1];
+                let ty1 = travel_y[1] * wscale[1] + off[1];
+                let (ty0_dp, ty1_dp) = (ty0.min(ty1), ty0.max(ty1));
+                let thumb_y_dp = travel_y[1] * thumb_wscale[1] + thumb_off[1];
+                let half_w = 14.0 * sc_dp;
+                let cap_y = 6.0 * sc_dp;
+                let shadow_pad = 20.4;
+                let outer_px = Rect::from_min_max(
+                    (center_x_dp - half_w - shadow_pad) * scale - 1.0,
+                    (ty0_dp.min(thumb_y_dp) - cap_y - shadow_pad) * scale - 1.0,
+                    (center_x_dp + half_w + shadow_pad) * scale + 1.0,
+                    (ty1_dp.max(thumb_y_dp) + cap_y + shadow_pad) * scale + 1.0,
+                );
+                let Some((clip_rect, clip_radii, vis)) = resolve_clipped_px(&out.clips, *clip, outer_px, viewport) else { continue };
+                let shape = BackdropMaskShape::Rail {
+                    bounds: vis.to_array(),
+                    center_x_dp,
+                    travel_y_dp: [ty0_dp, ty1_dp],
+                    thumb_y_dp,
+                    rail_scale: sc_dp,
+                    px_per_dp: scale,
+                    tapered: *tapered,
+                };
+                push_layer_mask(out, layer, BackdropMask {
+                    shape,
+                    strength: opacity,
+                    contrast: None,
+                    probe: vis.to_array(),
+                    clip_rect,
+                    clip_radii,
+                    mesh_id: 0,
+                });
+                out.fallbacks.push(GlassFallback { shape, color: [0.52, 0.54, 0.58, 0.34 * opacity] });
+                record_punch(&out.ink, &mut out.punches, cmd_idx, opacity, vis, true);
             }
         }
     }

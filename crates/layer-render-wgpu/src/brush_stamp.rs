@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use wgpu::util::DeviceExt;
 
 pub(super) struct BrushStamps {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: Vec<(u32, Deferred<wgpu::ComputePipeline>)>,
     pending: Option<stamp::StampPreview>,

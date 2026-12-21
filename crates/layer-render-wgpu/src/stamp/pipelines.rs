@@ -809,20 +809,20 @@ fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize) -> Strin
 
 #[derive(Clone)]
 pub(crate) struct StampPipelines {
-    pub accum_data_layout: wgpu::BindGroupLayout,
-    pub accum_tex_layout: wgpu::BindGroupLayout,
-    pub resolve_layout: wgpu::BindGroupLayout,
-    pub resolve_half_layout: wgpu::BindGroupLayout,
-    pub resolve_mask_layout: wgpu::BindGroupLayout,
-    pub preview_data_layout: wgpu::BindGroupLayout,
-    pub preview_second_data_layout: wgpu::BindGroupLayout,
-    pub preview_tex_layout: wgpu::BindGroupLayout,
-    pub promote_layout: wgpu::BindGroupLayout,
-    pub promote_reduced_layout: wgpu::BindGroupLayout,
-    pub copy_slots_layout: wgpu::BindGroupLayout,
-    pub wet_seed_layout: wgpu::BindGroupLayout,
-    pub wet_pickup_layout: wgpu::BindGroupLayout,
-    pub wet_deposit_data_layout: wgpu::BindGroupLayout,
+    pub accum_data_layout: crate::bindings::Layout,
+    pub accum_tex_layout: crate::bindings::Layout,
+    pub resolve_layout: crate::bindings::Layout,
+    pub resolve_half_layout: crate::bindings::Layout,
+    pub resolve_mask_layout: crate::bindings::Layout,
+    pub preview_data_layout: crate::bindings::Layout,
+    pub preview_second_data_layout: crate::bindings::Layout,
+    pub preview_tex_layout: crate::bindings::Layout,
+    pub promote_layout: crate::bindings::Layout,
+    pub promote_reduced_layout: crate::bindings::Layout,
+    pub copy_slots_layout: crate::bindings::Layout,
+    pub wet_seed_layout: crate::bindings::Layout,
+    pub wet_pickup_layout: crate::bindings::Layout,
+    pub wet_deposit_data_layout: crate::bindings::Layout,
     pub accum: [[Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS]; StorageMode::COUNT],
     pub accum_color_fast: [Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS],
     pub accum_signed: Deferred<wgpu::ComputePipeline>,
@@ -855,7 +855,7 @@ pub(crate) struct StampPipelines {
 }
 
 impl StampPipelines {
-    fn make_resolve_layout(device: &PipelineDevice, label: &str, out_format: wgpu::TextureFormat) -> wgpu::BindGroupLayout {
+    fn make_resolve_layout(device: &PipelineDevice, label: &str, out_format: wgpu::TextureFormat) -> crate::bindings::Layout {
         bindings::layout(
             device,
             label,

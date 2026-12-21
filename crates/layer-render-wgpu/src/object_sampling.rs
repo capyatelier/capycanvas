@@ -32,9 +32,9 @@ pub fn prepare_nearest_coordinates(inverse:[f64;6],size:[u32;2],first:u32,count:
 
 #[derive(Clone)]
 pub(crate) struct ObjectSampler {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     empty_coordinates:wgpu::Buffer,
-    preview_layouts:[wgpu::BindGroupLayout;2],
+    preview_layouts:[crate::bindings::Layout;2],
     preview_uniform:wgpu::Buffer,
     pub denominator: Deferred<wgpu::ComputePipeline>,
     pub contribute: Deferred<wgpu::ComputePipeline>,

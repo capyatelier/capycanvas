@@ -24,7 +24,7 @@ impl CacheWrite {
         self.valid.clone()
     }
     pub fn recorded(&self)->bool {self.tracked.load(std::sync::atomic::Ordering::Acquire)}
-    fn guard(&self)->DiscardedCacheWrite {
+    pub(crate) fn guard(&self)->DiscardedCacheWrite {
         assert!(!self.tracked.swap(true,std::sync::atomic::Ordering::Relaxed));
         DiscardedCacheWrite(Some(self.valid.clone()))
     }
@@ -45,9 +45,9 @@ impl Drop for CacheWrite {
         }
     }
 }
-struct DiscardedCacheWrite(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+pub(crate) struct DiscardedCacheWrite(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
 impl DiscardedCacheWrite {
-    fn complete(mut self) {
+    pub(crate) fn complete(mut self) {
         self.0 = None;
     }
 }

@@ -5,7 +5,7 @@ pub(crate) struct Pipelines {
     entries: &'static [&'static str],
     dummy: wgpu::Buffer,
     texture: wgpu::TextureView,
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     pub(crate) pipelines: Vec<Deferred<wgpu::ComputePipeline>>,
 
 }

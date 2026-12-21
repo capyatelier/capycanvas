@@ -415,7 +415,7 @@ const COARSE_ENTRIES: [(&str, &[CBinding]); CoarseEntry::CarryReduceAct as usize
 ];
 
 pub(crate) struct CoarsePipelines {
-    layouts: Vec<wgpu::BindGroupLayout>,
+    layouts: Vec<crate::bindings::Layout>,
     pipelines: Vec<Deferred<wgpu::ComputePipeline>>,
 }
 

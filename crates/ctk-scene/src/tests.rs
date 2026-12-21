@@ -915,3 +915,42 @@ fn world_bounds_uses_effective_scale_and_matches_main_on_uniform_scale() {
         );
     }
 }
+
+#[test]
+fn glass_rail_bounds_and_transform_remap() {
+    let mut transforms = TransformTree::new();
+    let parent = transforms.push(None, [12.0, 4.0], [1.0, 1.0]);
+    let thumb = transforms.push(Some(parent), [0.0, -40.0], [1.0, 1.0]);
+    transforms.resolve();
+    let sc = 40.0 / 36.0;
+    let mut cmd = DrawCmd::GlassRail {
+        rect: Rect::new(-20.0, 100.0, 40.0, 192.0),
+        center_x: 0.0,
+        travel_y: [100.0 + 6.0 * sc, 292.0 - 6.0 * sc],
+        scale: sc,
+        tapered: true,
+        thumb_transform: thumb,
+        transform: parent,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    let bounds = cmd.world_bounds(&transforms);
+    assert!((bounds.x - (-20.0 + 12.0 - 21.0)).abs() < 1e-3);
+    assert!((bounds.max_x() - (20.0 + 12.0 + 21.0)).abs() < 1e-3);
+    assert!((bounds.y - (100.0 + 4.0 - 21.0)).abs() < 1e-3);
+    assert!((bounds.max_y() - (292.0 + 4.0 + 21.0)).abs() < 1e-3);
+
+    let mut scene = crate::SceneTransaction::empty(Size::new(390.0, 844.0), 2.0);
+    scene.transforms = transforms;
+    let mut extract = crate::SceneExtract::new(&scene, [10.0, 20.0], Size::new(100.0, 300.0));
+    extract.push(cmd.clone());
+    let extracted = extract.finish();
+    let DrawCmd::GlassRail { transform: et, thumb_transform: ett, .. } = &extracted.display_list.commands[0] else {
+        panic!("expected GlassRail");
+    };
+    assert_eq!(extracted.transforms.world_offset(*et), [2.0, -16.0]);
+    assert_eq!(extracted.transforms.world_offset(*ett), [2.0, -56.0]);
+
+    cmd.remap_transforms(|id| if id == thumb { TransformId::ROOT } else { id });
+    assert!(matches!(cmd, DrawCmd::GlassRail { thumb_transform, .. } if thumb_transform == TransformId::ROOT));
+}

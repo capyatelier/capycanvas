@@ -290,10 +290,10 @@ struct Dispatch {
 }
 
 pub(super) struct Pipelines {
-    map_layout: wgpu::BindGroupLayout,
-    color_layout: wgpu::BindGroupLayout,
-    map_sources: [wgpu::BindGroupLayout; 2],
-    color_sources: [wgpu::BindGroupLayout; 2],
+    map_layout: crate::bindings::Layout,
+    color_layout: crate::bindings::Layout,
+    map_sources: [crate::bindings::Layout; 2],
+    color_sources: [crate::bindings::Layout; 2],
     update: [Deferred<wgpu::ComputePipeline>; 16],
     pub reconstruct: [Deferred<wgpu::ComputePipeline>; 2],
     pub mips: display_mips::Pipelines,
@@ -391,9 +391,9 @@ impl Pipelines {
         };
         let map_sources = [9, 12].map(|count| inputs(true, count));
         let color_sources = [ORIGINAL_BINDINGS, WHOLE_BINDINGS].map(|count| inputs(false, count as u32));
-        let make = |label, output, inputs, code: String, entry, textures| {
-            let mut layouts = vec![Some(output), Some(&r.target_layout), Some(inputs)];
-            if textures { layouts.push(Some(&r.advanced_texture_layout)); }
+        let make = |label, output: &wgpu::BindGroupLayout, inputs: &wgpu::BindGroupLayout, code: String, entry, textures| {
+            let mut layouts = vec![Some(output), Some(&*r.target_layout), Some(inputs)];
+            if textures { layouts.push(Some(&*r.advanced_texture_layout)); }
             let layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label), bind_group_layouts: &layouts, immediate_size: 0,
             });

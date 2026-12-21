@@ -36,7 +36,7 @@ pub struct GpuFrameTimingStats {
 // in each marker pass. Created only when telemetry is enabled; its GPU overhead
 // is part of the measured span, and must be calibrated by the caller.
 pub(crate) struct MarkerPipeline {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     pub(crate) pipeline: crate::Deferred<wgpu::ComputePipeline>,
 }
 impl MarkerPipeline {

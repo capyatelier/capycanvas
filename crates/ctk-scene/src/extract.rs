@@ -36,8 +36,8 @@ impl<'a> SceneExtract<'a> {
     }
 
     pub fn push(&mut self, mut cmd: DrawCmd) {
-        let (transform, clip, effect) = cmd.properties_mut();
-        *transform = self.transform(*transform);
+        cmd.remap_transforms(|id| self.transform(id));
+        let (_, clip, effect) = cmd.properties_mut();
         *clip = clip.and_then(|id| self.clip(id));
         *effect = self.effect(*effect);
         Arc::make_mut(&mut self.scene.display_list).commands.push(cmd);

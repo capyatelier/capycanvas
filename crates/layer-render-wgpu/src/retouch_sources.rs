@@ -52,7 +52,7 @@ impl Page {
 }
 
 pub(super) struct Pipelines {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     gather: Deferred<wgpu::RenderPipeline>,
     copy: Deferred<wgpu::RenderPipeline>,
     heal: Arc<heal::Pipelines>,

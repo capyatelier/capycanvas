@@ -169,8 +169,13 @@ measured on low and mid tiers:
   seven modes do not. See the [Low](performance/low-tier.md#retained-map-liquify),
   [Mid](performance/mid-tier.md#retained-map-liquify) and
   [Top](performance/top-tier.md#retained-map-liquify) profiles.
-- Galaxy Note 10 phone chrome, the low-tier phone reference at 60 fps: not yet
-  measured on the ctk client.
+- Galaxy Note 10 phone chrome with liquid-glass edge rails, portrait, light,
+  12 MP photo at Fit, three trials, fps / worst p99 ms, main → rails: pan
+  59.70/16.85 → 59.65/16.90, pinch in 59.64/16.80 → 59.72/16.81, pinch out
+  59.76/16.79 → 59.77/16.88, Size rail drag 59.77/16.89 → 59.80/16.80. Swap
+  sides, drawers and menus hold 60 fps apart from single slow trials that also
+  occur on main. The Strength rail drag misses on both builds (about 45 fps,
+  50 ms p99). Landscape, dark and Transparency Off are not measured.
 
 The tier tables identify the exact frozen builds and measurement conditions.
 Exact GPU bounds queries on the top-tier 61 MP canvas take 95–135 ms for a

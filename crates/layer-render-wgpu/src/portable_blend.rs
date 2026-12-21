@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use wgpu::util::DeviceExt;
 
 pub(crate) struct Pipelines {
-    layouts: [wgpu::BindGroupLayout; 2],
+    layouts: [crate::bindings::Layout; 2],
     pub pipelines: [Deferred<wgpu::ComputePipeline>; 2],
 }
 impl Pipelines {

@@ -36,12 +36,12 @@ impl Work {
     pub(super) fn needed(&self) -> bool { self.destination().strong_count() != 0 }
 }
 pub(super) struct Recipes {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     pipelines: std::sync::Mutex<Vec<(Key, Deferred<wgpu::ComputePipeline>)>>,
 }
 pub(super) struct Preparation {
     recipes: Arc<Recipes>,
-    pub layout: wgpu::BindGroupLayout,
+    pub layout: crate::bindings::Layout,
     pub(super) pipelines: Vec<(Key, Deferred<wgpu::ComputePipeline>)>,
     pub pending: Vec<Work>,
     pub executions: u64,

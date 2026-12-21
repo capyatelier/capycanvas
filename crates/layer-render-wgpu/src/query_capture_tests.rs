@@ -7,7 +7,7 @@ const PIXELS: [[f32;4];3] = [[0.125,0.25,0.5,1.],[0.25,0.125,0.0625,0.5],[0.;4]]
 
 struct Oracle {
     pipeline: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     counts: wgpu::Buffer,
 }
 impl Oracle {

@@ -74,8 +74,8 @@ const STAGES: [&str; 25] = ["grain_bits", "distance_seeds", "jump_distance", "st
 
 pub(crate) struct Input<'a> {pub device:&'a PipelineDevice,pub mask:&'a wgpu::Buffer,pub paper:&'a wgpu::TextureView}
 pub(super) struct Lines {
-    layout: wgpu::BindGroupLayout,
-    colour_layout:wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
+    colour_layout:crate::bindings::Layout,
     colour:Deferred<wgpu::ComputePipeline>,
     pipelines: std::collections::HashMap<&'static str, Deferred<wgpu::ComputePipeline>>,
     scratch: Option<[wgpu::Buffer; 2]>,

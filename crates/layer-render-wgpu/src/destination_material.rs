@@ -346,14 +346,14 @@ type KernelKey = (u32, bool, u32, Taps, Entry, u8, bool, bool, bool, bool);
 
 #[derive(Clone)]
 pub(super) struct Pipelines {
-    layouts: [wgpu::BindGroupLayout; 3],
+    layouts: [crate::bindings::Layout; 3],
     kernels: std::collections::BTreeMap<KernelKey, Deferred<wgpu::ComputePipeline>>,
 }
 
 impl Pipelines {
     /// `shared` holds the target, material source and texture layouts;
     /// `layouts` the write-only color and color-with-coverage outputs.
-    pub fn new(device: &PipelineDevice, shared: [&wgpu::BindGroupLayout; 3], layouts: [wgpu::BindGroupLayout; 2]) -> Self {
+    pub fn new(device: &PipelineDevice, shared: [&wgpu::BindGroupLayout; 3], layouts: [crate::bindings::Layout; 2]) -> Self {
         let [color, coverage] = layouts;
         let layouts = [color, coverage, dry_material::dither_output_layout(device)];
         let pipeline_layouts: [_; 3] = std::array::from_fn(|outputs| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

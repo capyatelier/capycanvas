@@ -3,9 +3,12 @@
 use crate::{BackdropBlurStyle, BackdropRegion, GpuRasterError, SdrSurfaceColor, Uploads, WgpuRasterizer};
 use layer_render::{CanvasRenderer, CursorSegment, ViewState};
 
-pub(super) const CAMERA_SIZE: u64 = 656;
+pub(super) const CAMERA_SIZE: u64 = 672;
+const CAMERA_FLOATS: usize = 168;
 const SOURCE_CAMERA: u32 = 768;
 const CAPTURE_CAMERA: u32 = 1536;
+const SHARP_CAMERA: u32 = 2304;
+const SHARP_RAIL_IDLE_FRAMES: u64 = 8;
 
 /// The viewport shader for `format` and `color`. `paper` keeps the paper
 /// lighting code; `plain` leaves out selections, crop, proof, screen marks,
@@ -314,7 +317,7 @@ pub(super) struct Recipes {
     surround: crate::Deferred<wgpu::RenderPipeline>,
     transition: crate::present_transition::TransitionRecipes,
     cursor: crate::Deferred<wgpu::RenderPipeline>,
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
     cursor_icons: wgpu::BindGroup,
@@ -353,12 +356,12 @@ struct ChromeLayerOverlay {
 }
 
 impl ChromeLayerOverlay {
-    fn ensure_blur_group(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> &wgpu::BindGroup {
+    fn ensure_blur_group(&mut self, device: &wgpu::Device, layout: &crate::bindings::Layout) -> &wgpu::BindGroup {
         self.blur_group.get_or_insert_with(|| chrome_group(device, layout, &self.texture))
     }
 }
 
-fn chrome_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, texture: &wgpu::Texture) -> wgpu::BindGroup {
+fn chrome_group(device: &wgpu::Device, layout: &crate::bindings::Layout, texture: &wgpu::Texture) -> wgpu::BindGroup {
     crate::bindings::group(device, "backdrop chrome", layout, [wgpu::BindingResource::TextureView(&texture.create_view(&Default::default()))])
 }
 
@@ -385,7 +388,7 @@ pub struct ViewportPresenter {
     fill_reveal: Option<layer_render::FillReveal>,
     fill_before: Option<(u64,wgpu::TextureView)>,
     surround_pipeline: crate::Deferred<wgpu::RenderPipeline>,
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     uniform: wgpu::Buffer,
     proof_buffer: wgpu::Buffer,
     proof_uniform: wgpu::Buffer,
@@ -420,7 +423,7 @@ pub struct ViewportPresenter {
     cursor_buffer: wgpu::Buffer,
     cursor_vertices: Vec<CursorSegment>,
     uploads: Uploads,
-    camera_data: Option<[f32; 164]>,
+    camera_data: Option<[f32; CAMERA_FLOATS]>,
     quarter_turns: u32,
     retention: TargetRetention,
     overlay: Option<ChromeLayerOverlay>,
@@ -450,7 +453,11 @@ pub struct ViewportPresenter {
     still: Option<BackdropStill>,
     panels: Option<crate::panel_surface::PanelSurfaces>,
     panel_surfaces_changed: bool,
-    source_camera: Option<[f32; 164]>,
+    source_camera: Option<[f32; CAMERA_FLOATS]>,
+    sharp_camera: Option<[f32; CAMERA_FLOATS]>,
+    sharp_camera_valid: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    sharp_rail: Option<SharpRailCache>,
+    sharp_rail_frames: [u64; 2],
     presented_area: u64,
     shaded_area: u64,
     shader: wgpu::ShaderModule,
@@ -464,6 +471,207 @@ pub struct ViewportPresenter {
     overviews_changed: bool,
     standalone_overview: bool,
     corner_mask: Option<CornerMask>,
+}
+
+#[derive(Clone, PartialEq)]
+struct SharpRailCanvasSig {
+    camera: [f32; CAMERA_FLOATS],
+    hdr: [f32; 8],
+    proof: [u32; 4],
+    screen: [f32; 16],
+    held_alpha: layer_render::CanvasFade,
+    has_held: bool,
+    fill_reveal: Option<layer_render::FillReveal>,
+    presented_drawing: Option<crate::DrawingPresentation>,
+    variant: (bool, bool),
+    has_still: bool,
+    extent: [u32; 2],
+    quarter_turns: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SharpRailTracker {
+    pub(crate) valid_strip_rect: crate::pixel_rect::PixelRect,
+    pub(crate) last_need_strip: crate::pixel_rect::PixelRect,
+    pub(crate) pending_damage: Vec<crate::pixel_rect::PixelRect>,
+    pub(crate) bucket: [u32; 2],
+    pub(crate) idle_frames: u64,
+    pub(crate) has_cache: bool,
+}
+
+impl SharpRailTracker {
+    pub(crate) fn on_hidden(
+        &mut self,
+        sig_matches: bool,
+        content_damage: Option<&[crate::pixel_rect::PixelRect]>,
+    ) -> bool {
+        if !self.has_cache {
+            return false;
+        }
+        self.idle_frames = self.idle_frames.saturating_add(1);
+        if self.idle_frames >= SHARP_RAIL_IDLE_FRAMES {
+            *self = Self::default();
+            return true;
+        }
+        if !sig_matches || content_damage.is_none() {
+            self.valid_strip_rect = crate::pixel_rect::PixelRect::EMPTY;
+            self.pending_damage.clear();
+        } else if let Some(damage) = content_damage && !self.valid_strip_rect.is_empty() {
+            for hit in damage.iter().map(|d| d.intersect(self.valid_strip_rect)).filter(|r| !r.is_empty()) {
+                crate::present_damage::add_region(&mut self.pending_damage, hit);
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_visible(
+        &mut self,
+        sig_matches: bool,
+        content_damage: Option<&[crate::pixel_rect::PixelRect]>,
+        need_strip: crate::pixel_rect::PixelRect,
+        px_per_dp: f32,
+        extent: [u32; 2],
+        turns: u32,
+    ) -> (SharpRailPlan, bool) {
+        let pending = std::mem::take(&mut self.pending_damage);
+        let merged_damage: Vec<crate::pixel_rect::PixelRect>;
+        let effective_damage = match content_damage {
+            Some(damage) if !pending.is_empty() => {
+                let mut all = pending;
+                for &d in damage {
+                    crate::present_damage::add_region(&mut all, d);
+                }
+                merged_damage = all;
+                Some(merged_damage.as_slice())
+            }
+            other => other,
+        };
+        let cached_strip = (self.has_cache && !self.valid_strip_rect.is_empty()).then_some(self.valid_strip_rect);
+        let last_need = if self.has_cache { self.last_need_strip } else { crate::pixel_rect::PixelRect::EMPTY };
+        let plan = plan_sharp_rail_capture(
+            cached_strip,
+            last_need,
+            sig_matches && self.has_cache,
+            effective_damage,
+            need_strip,
+            px_per_dp,
+            extent,
+            turns,
+        );
+        let mut realloc = false;
+        match &plan {
+            SharpRailPlan::Reuse | SharpRailPlan::Partial { .. } => {
+                self.idle_frames = 0;
+                self.last_need_strip = need_strip;
+            }
+            SharpRailPlan::Full { strip, bucket } => {
+                realloc = !self.has_cache || sharp_rail_needs_realloc(self.bucket, *bucket);
+                if realloc {
+                    self.bucket = *bucket;
+                }
+                self.valid_strip_rect = *strip;
+                self.last_need_strip = need_strip;
+                self.idle_frames = 0;
+                self.has_cache = true;
+            }
+        }
+        (plan, realloc)
+    }
+}
+
+pub(crate) fn sharp_rail_needs_realloc(current: [u32; 2], bucket: [u32; 2]) -> bool {
+    current[0] < bucket[0]
+        || current[1] < bucket[1]
+        || current[0] > bucket[0].saturating_add(64)
+        || current[1] > bucket[1].saturating_add(64)
+}
+
+pub(crate) fn ui_only_fallbacks(
+    has_still: bool,
+    glass_fallbacks: &[(BackdropRegion, [f32; 4])],
+) -> Vec<(BackdropRegion, [f32; 4])> {
+    if has_still {
+        glass_fallbacks.iter().copied().filter(|(r, _)| r.is_rail()).collect()
+    } else {
+        glass_fallbacks.to_vec()
+    }
+}
+
+struct SharpRailCache {
+    texture: wgpu::Texture,
+    render_view: wgpu::TextureView,
+    sample_view: wgpu::TextureView,
+    tracker: SharpRailTracker,
+    sig: SharpRailCanvasSig,
+    valid: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SharpRailPlan {
+    Reuse,
+    Partial {
+        strip: crate::pixel_rect::PixelRect,
+        hits: Vec<crate::pixel_rect::PixelRect>,
+    },
+    Full {
+        strip: crate::pixel_rect::PixelRect,
+        bucket: [u32; 2],
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_sharp_rail_capture(
+    cached_strip: Option<crate::pixel_rect::PixelRect>,
+    last_need: crate::pixel_rect::PixelRect,
+    sig_matches: bool,
+    content_damage: Option<&[crate::pixel_rect::PixelRect]>,
+    need_strip: crate::pixel_rect::PixelRect,
+    px_per_dp: f32,
+    extent: [u32; 2],
+    turns: u32,
+) -> SharpRailPlan {
+    if sig_matches
+        && let Some(damage) = content_damage
+        && let Some(valid) = cached_strip
+        && valid.intersect(need_strip) == need_strip
+    {
+        let hits: Vec<crate::pixel_rect::PixelRect> = damage
+            .iter()
+            .map(|d| d.intersect(valid))
+            .filter(|r| !r.is_empty())
+            .collect();
+        return if hits.is_empty() {
+            SharpRailPlan::Reuse
+        } else {
+            SharpRailPlan::Partial { strip: valid, hits }
+        };
+    }
+    let capture = if sig_matches && content_damage.is_some() && cached_strip.is_some() && !last_need.is_empty() {
+        let pad = (36.0 * px_per_dp.max(0.1)).ceil() as u32;
+        let (a_lo, a_hi, b_lo, b_hi) = if turns.is_multiple_of(2) {
+            (need_strip.min_x(), need_strip.max_x(), last_need.min_x(), last_need.max_x())
+        } else {
+            (need_strip.min_y(), need_strip.max_y(), last_need.min_y(), last_need.max_y())
+        };
+        if a_lo.abs_diff(b_lo) <= pad && a_hi.abs_diff(b_hi) <= pad && !need_strip.intersect(last_need).is_empty() {
+            let expanded = if turns.is_multiple_of(2) {
+                crate::pixel_rect::PixelRect::new(need_strip.min_x().saturating_sub(pad), need_strip.min_y(), (need_strip.max_x() + pad).min(extent[0]), need_strip.max_y())
+            } else {
+                crate::pixel_rect::PixelRect::new(need_strip.min_x(), need_strip.min_y().saturating_sub(pad), need_strip.max_x(), (need_strip.max_y() + pad).min(extent[1]))
+            };
+            expanded.union(last_need).intersect(crate::pixel_rect::PixelRect::full(extent))
+        } else {
+            need_strip
+        }
+    } else {
+        need_strip
+    };
+    let bucket = [
+        capture.width().next_multiple_of(64).max(64),
+        capture.height().next_multiple_of(64).max(64),
+    ];
+    SharpRailPlan::Full { strip: capture, bucket }
 }
 
 const CORNER_MASK_SHADER: &str = r#"
@@ -1035,7 +1243,7 @@ impl ViewportPresenter {
         })
     }
 
-    fn frame_pipeline(&self, renderer: &WgpuRasterizer, lit: bool, camera: &[f32; 164]) -> Option<crate::Deferred<wgpu::RenderPipeline>> {
+    fn frame_pipeline(&self, renderer: &WgpuRasterizer, lit: bool, camera: &[f32; CAMERA_FLOATS]) -> Option<crate::Deferred<wgpu::RenderPipeline>> {
         let showing = renderer.presentation.showing && !self.standalone_overview;
         if !showing || !plain_frame(camera, self.proof_options, &self.screen_options) { return None; }
         let plain = self.plain_pipeline(renderer, lit);
@@ -1173,7 +1381,7 @@ impl ViewportPresenter {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport camera"),
-            size: CAPTURE_CAMERA as u64 + CAMERA_SIZE,
+            size: SHARP_CAMERA as u64 + CAMERA_SIZE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1282,6 +1490,10 @@ impl ViewportPresenter {
             panels: None,
             panel_surfaces_changed: false,
             source_camera: None,
+            sharp_camera: None,
+            sharp_camera_valid: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sharp_rail: None,
+            sharp_rail_frames: [0; 2],
             presented_area: 0,
             shaded_area: 0,
             shader,
@@ -1507,6 +1719,19 @@ impl ViewportPresenter {
 
     pub fn backdrop_frames(&self) -> [u64; 2] {
         self.backdrop.as_ref().map_or([0; 2], |b| b.frames())
+    }
+
+    pub fn sharp_rail_bytes(&self) -> u64 {
+        self.sharp_rail.as_ref().map_or(0, |s| crate::texture_bytes(&s.texture))
+    }
+
+    pub fn sharp_rail_frames(&self) -> [u64; 2] {
+        self.sharp_rail_frames
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdrop_cache_texture(&self) -> Option<wgpu::Texture> {
+        self.backdrop.as_ref().and_then(|b| b.rail_cache_texture().or_else(|| b.cached().map(|(tex, _)| tex.clone())))
     }
 
     pub fn elevated_backdrop_frames(&self) -> [u64; 2] {
@@ -1905,6 +2130,7 @@ impl ViewportPresenter {
         data[62] = 0.0;
         data[63] = 0.0;
         data[159] = 0.0;
+        data[164..168].fill(0.0);
         let bytes = unsafe {
             std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(&data))
         };
@@ -2189,6 +2415,276 @@ impl ViewportPresenter {
         Ok(began)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn encode_sharp_rails(
+        &mut self,
+        renderer: &WgpuRasterizer,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        artwork: crate::pixel_rect::PixelRect,
+        extent: [u32; 2],
+        camera_data: [f32; CAMERA_FLOATS],
+        fade: layer_render::CanvasFade,
+        bindings_changed: bool,
+        content_damage: Option<&[crate::pixel_rect::PixelRect]>,
+        stand_in: bool,
+        lit: bool,
+        began: &mut bool,
+        timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> Result<(), GpuRasterError> {
+        let sig = SharpRailCanvasSig {
+            camera: camera_data,
+            hdr: self.hdr_options,
+            proof: self.proof_options,
+            screen: self.screen_options,
+            held_alpha: fade,
+            has_held: self.held.is_some(),
+            fill_reveal: renderer.fill_reveal,
+            presented_drawing: Some(self.presentation_for_main(renderer)),
+            variant: (stand_in, lit),
+            has_still: self.still.is_some(),
+            extent,
+            quarter_turns: self.quarter_turns,
+        };
+        let strip_info = self
+            .backdrop
+            .as_ref()
+            .filter(|_| self.still.is_none())
+            .and_then(|b| b.rail_strip_rect());
+        let Some((raw_strip, px_per_dp)) = strip_info else {
+            if let Some(cache) = &mut self.sharp_rail {
+                let sig_matches = !bindings_changed && cache.sig == sig;
+                if cache.tracker.on_hidden(sig_matches, content_damage) {
+                    self.sharp_rail = None;
+                    if let Some(backdrop) = &mut self.backdrop {
+                        backdrop.clear_sharp_rail();
+                    }
+                }
+            }
+            return Ok(());
+        };
+        let need_strip = raw_strip.expand(2, extent);
+        let (mut tracker, sig_matches) = match &self.sharp_rail {
+            Some(cache) => {
+                let valid = cache.valid.load(std::sync::atomic::Ordering::Acquire);
+                let mut tracker = cache.tracker.clone();
+                if !valid {
+                    tracker.valid_strip_rect = crate::pixel_rect::PixelRect::EMPTY;
+                    tracker.pending_damage.clear();
+                }
+                (tracker, valid && !bindings_changed && cache.sig == sig)
+            }
+            None => (SharpRailTracker::default(), false),
+        };
+        let (plan, _) = tracker.plan_visible(
+            sig_matches,
+            content_damage,
+            need_strip,
+            px_per_dp,
+            extent,
+            self.quarter_turns,
+        );
+        let upload_sharp_camera = |uploads: &mut Uploads,
+                                   uniform: &wgpu::Buffer,
+                                   sharp_camera: &mut Option<[f32; CAMERA_FLOATS]>,
+                                   sharp_camera_valid: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+                                   held_draw: &mut Option<crate::present_transition::TransitionDraw>,
+                                   encoder: &mut wgpu::CommandEncoder,
+                                   strip: crate::pixel_rect::PixelRect|
+         -> Result<(), GpuRasterError> {
+            let mut sharp = camera_data;
+            sharp[11] = 0.0;
+            sharp[27] = 1.0;
+            sharp[164] = strip.min_x() as f32;
+            sharp[165] = strip.min_y() as f32;
+            sharp[166] = 0.0;
+            sharp[167] = 0.0;
+            if !sharp_camera_valid.load(std::sync::atomic::Ordering::Acquire) || *sharp_camera != Some(sharp) {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(sharp.as_ptr().cast::<u8>(), std::mem::size_of_val(&sharp))
+                };
+                let write = crate::submission::CacheWrite::shared(sharp_camera_valid.clone());
+                uploads.write_at(encoder, uniform, SHARP_CAMERA.into(), bytes)?;
+                *sharp_camera = Some(sharp);
+                sharp_camera_valid.store(true, std::sync::atomic::Ordering::Release);
+                write.track_raw(&uploads.device, encoder);
+            }
+            if let Some(draw) = held_draw.as_mut() {
+                draw.update_sharp(uploads, encoder, fade, [strip.min_x() as f32, strip.min_y() as f32])?;
+            }
+            Ok(())
+        };
+        let draw_strip_areas = |pass: &mut wgpu::RenderPass<'_>,
+                                bind_group: &wgpu::BindGroup,
+                                surround_pipeline: &wgpu::RenderPipeline,
+                                held_draw: Option<&crate::present_transition::TransitionDraw>,
+                                transition_recipes: &crate::present_transition::TransitionRecipes,
+                                strip: crate::pixel_rect::PixelRect,
+                                areas: &[crate::pixel_rect::PixelRect]| {
+            pass.set_viewport(0., 0., strip.width() as f32, strip.height() as f32, 0., 1.);
+            pass.set_bind_group(0, bind_group, &[SHARP_CAMERA]);
+            let (ox, oy) = (strip.min_x(), strip.min_y());
+            for area in areas {
+                let shaded = area.intersect(artwork);
+                for (part, pipe) in std::iter::once((shaded, pipeline))
+                    .chain(area.subtract(artwork).map(|part| (part, surround_pipeline)))
+                    .filter(|(part, _)| !part.is_empty())
+                {
+                    pass.set_pipeline(pipe);
+                    pass.set_scissor_rect(part.min_x() - ox, part.min_y() - oy, part.width(), part.height());
+                    pass.draw(0..3, 0..1);
+                }
+                if let Some(draw) = held_draw {
+                    pass.set_scissor_rect(area.min_x() - ox, area.min_y() - oy, area.width(), area.height());
+                    draw.draw(transition_recipes, pass, 3);
+                    pass.set_bind_group(0, bind_group, &[SHARP_CAMERA]);
+                }
+            }
+        };
+        let pass_ts = timestamps
+            .filter(|_| !*began)
+            .map(|t| wgpu::RenderPassTimestampWrites { end_of_pass_write_index: None, ..t.clone() });
+        match plan {
+            SharpRailPlan::Reuse => {
+                if let Some(cache) = &mut self.sharp_rail {
+                    cache.tracker = tracker;
+                }
+                self.sharp_rail_frames[1] += 1;
+            }
+            SharpRailPlan::Partial { strip, hits } => {
+                upload_sharp_camera(
+                    &mut self.uploads,
+                    &self.uniform,
+                    &mut self.sharp_camera,
+                    &self.sharp_camera_valid,
+                    &mut self.held_draw,
+                    encoder,
+                    strip,
+                )?;
+                let cache = self.sharp_rail.as_mut().unwrap();
+                let write = crate::submission::CacheWrite::shared(cache.valid.clone());
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sharp rail strip partial"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &cache.render_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: pass_ts,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if timestamps.is_some() && !*began {
+                    *began = true;
+                }
+                draw_strip_areas(
+                    &mut pass,
+                    self.bind_group.as_ref().unwrap(),
+                    &self.surround_pipeline,
+                    self.held_draw.as_ref(),
+                    &self.recipes.transition,
+                    strip,
+                    &hits,
+                );
+                drop(pass);
+                cache.tracker = tracker;
+                cache.valid.store(true, std::sync::atomic::Ordering::Release);
+                write.track_raw(&renderer.device, encoder);
+                self.sharp_rail_frames[0] += 1;
+            }
+            SharpRailPlan::Full { strip, bucket } => {
+                let raw_srgb = self.format.is_srgb() && self.color == SdrSurfaceColor::Srgb;
+                let alt = self.format.remove_srgb_suffix();
+                let view_formats: &[wgpu::TextureFormat] = if raw_srgb { &[alt] } else { &[] };
+                let need_alloc = self.sharp_rail.as_ref().is_none_or(|cache| {
+                    let sz = cache.texture.size();
+                    sharp_rail_needs_realloc([sz.width, sz.height], bucket) || cache.texture.format() != self.format
+                });
+                if need_alloc {
+                    let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("sharp rail strip"),
+                        size: wgpu::Extent3d { width: bucket[0], height: bucket[1], depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: self.format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats,
+                    });
+                    let render_view = texture.create_view(&Default::default());
+                    let sample_view = if raw_srgb {
+                        texture.create_view(&wgpu::TextureViewDescriptor { format: Some(alt), ..Default::default() })
+                    } else {
+                        texture.create_view(&Default::default())
+                    };
+                    self.sharp_rail = Some(SharpRailCache {
+                        texture,
+                        render_view,
+                        sample_view,
+                        tracker: tracker.clone(),
+                        sig: sig.clone(),
+                        valid: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    });
+                }
+                upload_sharp_camera(
+                    &mut self.uploads,
+                    &self.uniform,
+                    &mut self.sharp_camera,
+                    &self.sharp_camera_valid,
+                    &mut self.held_draw,
+                    encoder,
+                    strip,
+                )?;
+                let cache = self.sharp_rail.as_mut().unwrap();
+                let write = crate::submission::CacheWrite::shared(cache.valid.clone());
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sharp rail strip"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &cache.render_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: pass_ts,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if timestamps.is_some() && !*began {
+                    *began = true;
+                }
+                draw_strip_areas(
+                    &mut pass,
+                    self.bind_group.as_ref().unwrap(),
+                    &self.surround_pipeline,
+                    self.held_draw.as_ref(),
+                    &self.recipes.transition,
+                    strip,
+                    &[strip],
+                );
+                drop(pass);
+                cache.tracker = tracker;
+                cache.sig = sig;
+                cache.valid.store(true, std::sync::atomic::Ordering::Release);
+                write.track_raw(&renderer.device, encoder);
+                self.sharp_rail_frames[0] += 1;
+            }
+        }
+        if let (Some(backdrop), Some(cache)) = (self.backdrop.as_mut(), self.sharp_rail.as_ref()) {
+            backdrop.prepare_rails(
+                renderer.device(),
+                &mut self.uploads,
+                encoder,
+                &cache.texture,
+                &cache.sample_view,
+                cache.tracker.valid_strip_rect,
+            )?;
+        }
+        Ok(())
+    }
+
     fn draw_elevated(&self, pass: &mut wgpu::RenderPass, repaint: crate::pixel_rect::PixelRect) {
         for k in 0..self.elevated_backdrops.len().max(self.elevated_overlays.len()) {
             if let Some(slot) = self.elevated_backdrops.get(k) && !slot.blur.regions().is_empty() {
@@ -2232,8 +2728,10 @@ impl ViewportPresenter {
         if let Some(backdrop)=&self.backdrop {
             if self.still.is_some() {
                 backdrop.draw_regions(&mut pass, bounds, backdrop.interiors_in(bounds));
-            } else {
-                backdrop.draw_fallbacks(renderer.device(),&mut pass,glass_fallbacks,self.quarter_turns,[size.width,size.height]);
+            }
+            let fallbacks = ui_only_fallbacks(self.still.is_some(), glass_fallbacks);
+            if !fallbacks.is_empty() {
+                backdrop.draw_fallbacks(renderer.device(),&mut pass,&fallbacks,self.quarter_turns,[size.width,size.height]);
             }
         }
         if let Some(overlay)=&self.overlay {
@@ -2510,7 +3008,7 @@ impl ViewportPresenter {
         let overlay_color = overlay.map_or([0.;4],|o| o.color);
         let crop = renderer.crop_overlay.filter(|c| showing && c.to_crop.inverse().is_some());
         let [ca, cb, cc, cd, cx, cy] = crop.map_or([0.; 6], |c| c.to_crop.0);
-        let mut data = [0.; 164];
+        let mut data = [0.; CAMERA_FLOATS];
         data[..40].copy_from_slice(&[
             d / det,
             -b / det,
@@ -2767,10 +3265,26 @@ impl ViewportPresenter {
             pass.set_pipeline(pipeline);pass.set_bind_group(0,self.bind_group.as_ref().unwrap(),&[0]);pass.draw(0..3,0..1);drop(pass);
             self.fill_before=Some((reveal.transaction,target));
         }
+        let artwork = crate::present_damage::damage(crate::pixel_rect::PixelRect::full(self.document_extent), view, self.quarter_turns);
         if !overview_only {
             let mut glass_repaint = Vec::new();
             let changes = GlassChanges { content: content_damage.as_deref(), moved, base: &base_chrome_damage, elevated: &elevated_chrome_damage };
             began = self.encode_glass(renderer, encoder, view, Some(pipeline), false, changes, timestamp_writes.as_ref(), &mut glass_repaint)?;
+            self.encode_sharp_rails(
+                renderer,
+                encoder,
+                pipeline,
+                artwork,
+                extent,
+                data,
+                fade,
+                bindings_changed,
+                content_damage.as_deref(),
+                stand_in,
+                lit,
+                &mut began,
+                timestamp_writes.as_ref(),
+            )?;
             if !full {
                 for area in glass_repaint {
                     crate::present_damage::add_region(&mut regions, area);
@@ -2792,7 +3306,6 @@ impl ViewportPresenter {
         let regions: Vec<_> = regions.into_iter().map(|r| r.intersect(bounds)).filter(|r| !r.is_empty()).collect();
         self.presented_area = regions.iter().map(|r| r.area()).sum();
         self.shaded_area = 0;
-        let artwork = crate::present_damage::damage(crate::pixel_rect::PixelRect::full(self.document_extent), view, self.quarter_turns);
         crate::performance_trace::counter(c"Capy viewport regions", regions.len() as u64);
         let window = [extent[0].min(size.width), extent[1].min(size.height)];
         let (format, radius) = (self.format, self.corner_radius);
@@ -2881,6 +3394,10 @@ impl ViewportPresenter {
                 if shade.is_some_and(|(_, _, flash)| flash) {
                     renderer.paper_overlay_drawn.set(true);
                 }
+                if let Some(backdrop) = &self.backdrop && backdrop.has_rails() {
+                    backdrop.draw_rail_shadows(&mut pass, *repaint);
+                    pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[0]);
+                }
                 self.picker.draw(&mut pass);
                 if !self.cursor_vertices.is_empty() {
                     pass.set_pipeline(&self.cursor_pipeline);
@@ -2898,7 +3415,7 @@ impl ViewportPresenter {
                     }).collect();
                     let [ordinary, fused] = backdrop.partition_interiors(*repaint, coverage, &cutouts);
                     fused_interiors = fused;
-                    backdrop.draw_regions(&mut pass, *repaint, ordinary);
+                    backdrop.draw_ordered(&mut pass, *repaint, ordinary);
                     pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[0]);
                 }
                 if let Some(panels)=&self.panels {
@@ -2980,7 +3497,7 @@ fn lit_paper(renderer: &WgpuRasterizer) -> bool {
     renderer.paper_lighting.is_some() || renderer.paper_overlay.is_some()
 }
 
-fn plain_frame(camera: &[f32; 164], proof: [u32; 4], screen: &[f32; 16]) -> bool {
+fn plain_frame(camera: &[f32; CAMERA_FLOATS], proof: [u32; 4], screen: &[f32; 16]) -> bool {
     let [selection, saved_selection, crop] = [camera[18], camera[26], camera[39]];
     let [shadows, highlights, split, fill_reveal] = [camera[62], camera[63], camera[139], camera[159]];
     let proofing = proof[0] >= 2 && (proof[2] != 0 || proof[3] != 0);

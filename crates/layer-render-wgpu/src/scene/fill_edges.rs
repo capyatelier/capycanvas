@@ -55,7 +55,7 @@ impl Precision {
         Self {params}
     }
 }
-pub(super) fn layout(device:&PipelineDevice)->wgpu::BindGroupLayout {
+pub(super) fn layout(device:&PipelineDevice)->crate::bindings::Layout {
     crate::bindings::layout(device,"fill edge inputs",&[
         crate::bindings::texture(0,wgpu::ShaderStages::FRAGMENT,false),
         crate::bindings::buffer(1,wgpu::ShaderStages::FRAGMENT,wgpu::BufferBindingType::Storage {read_only:true},false,None),

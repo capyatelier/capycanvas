@@ -78,7 +78,7 @@ impl HeldCanvas {
 }
 
 pub(crate) struct TransitionRecipes {
-    pub layout:wgpu::BindGroupLayout,
+    pub layout:crate::bindings::Layout,
     pub pipeline:Deferred<wgpu::RenderPipeline>,
 }
 impl TransitionRecipes {
@@ -99,16 +99,17 @@ pub(crate) struct TransitionDraw {
     origin: [f32; 2],
     uniform: wgpu::Buffer,
     fade: Option<(layer_render::CanvasFade, f32)>,
+    sharp_fade: Option<(Option<f32>, [f32; 2])>,
 }
 impl TransitionDraw {
     pub fn new(device:&PipelineDevice,recipes:&TransitionRecipes,held:&HeldCanvas)->Self {
-        let uniform=device.create_buffer(&wgpu::BufferDescriptor {label:Some("held canvas fade"),size:528,usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+        let uniform=device.create_buffer(&wgpu::BufferDescriptor {label:Some("held canvas fade"),size:784,usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         let group=|view: &wgpu::TextureView| device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("held canvas"),layout:&recipes.layout,entries:&[
             wgpu::BindGroupEntry {binding:0,resource:wgpu::BindingResource::TextureView(view)},
             wgpu::BindGroupEntry {binding:1,resource:wgpu::BindingResource::Buffer(wgpu::BufferBinding {buffer:&uniform,offset:0,size:wgpu::BufferSize::new(16)})},
         ]});
         Self {canvas:held.canvas.as_ref().map(group),navigator:held.navigator.as_ref().map(|(view,_)|group(view)),
-            origin:held.navigator.as_ref().map_or([0.;2],|(_,rect)|[rect.min_x() as f32,rect.min_y() as f32]),uniform,fade:None}
+            origin:held.navigator.as_ref().map_or([0.;2],|(_,rect)|[rect.min_x() as f32,rect.min_y() as f32]),uniform,fade:None,sharp_fade:None}
     }
     pub fn update(&mut self,uploads:&mut Uploads,encoder:&mut wgpu::CommandEncoder,fade:layer_render::CanvasFade,backdrop_margin:f32)->Result<(),GpuRasterError> {
         if self.fade==Some((fade, backdrop_margin)) {return Ok(());}
@@ -119,12 +120,19 @@ impl TransitionDraw {
         }
         self.fade=Some((fade, backdrop_margin));Ok(())
     }
+    pub fn update_sharp(&mut self,uploads:&mut Uploads,encoder:&mut wgpu::CommandEncoder,fade:layer_render::CanvasFade,strip_origin:[f32;2])->Result<(),GpuRasterError> {
+        if self.sharp_fade==Some((fade.drawing, strip_origin)) {return Ok(());}
+        let values=[fade.drawing.unwrap_or(0.).clamp(0.,1.),1.,-strip_origin[0],-strip_origin[1]];
+        let bytes: [u8;16] = std::array::from_fn(|i| values[i/4].to_ne_bytes()[i%4]);
+        uploads.write_at(encoder,&self.uniform,768,&bytes)?;
+        self.sharp_fade=Some((fade.drawing, strip_origin));Ok(())
+    }
     pub fn draw(&self,recipes:&TransitionRecipes,pass:&mut wgpu::RenderPass<'_>,slot:u32) {
         let Some(group)=(if slot==2 {&self.navigator}else{&self.canvas}) else {return;};
         pass.set_pipeline(&recipes.pipeline);pass.set_bind_group(0,group,&[slot*256]);pass.draw(0..3,0..1);
     }
 }
-const SHADER:&str=r#"
+pub(crate) const SHADER:&str=r#"
 struct Uniform {alpha:f32, footprint:f32, origin:vec2<f32>}
 @group(0) @binding(0) var held:texture_2d<f32>;
 @group(0) @binding(1) var<uniform> fade:Uniform;

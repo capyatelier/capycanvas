@@ -238,8 +238,9 @@ impl<K> RetiredSurface<K> {
         let start = target.list.commands.len();
         for cmd in &self.commands {
             let mut cmd = cmd.clone();
-            let (t, c, e) = cmd.properties_mut();
-            (*t, *c, *e) = (transform(*t), c.map(|id| clip.rebase(id)), effect.rebase(*e));
+            cmd.remap_transforms(transform);
+            let (_, c, e) = cmd.properties_mut();
+            (*c, *e) = (c.map(|id| clip.rebase(id)), effect.rebase(*e));
             target.list.push(cmd);
         }
         if self.reserved_elevated && target.list.commands.len() > start {

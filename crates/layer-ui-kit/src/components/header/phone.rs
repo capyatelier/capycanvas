@@ -420,7 +420,7 @@ pub fn mount_phone_sliders<O: Copy + Eq + std::hash::Hash>(
                     entry.thumb_transform,
                     state,
                 );
-                painted = painted.union(a11y_rect);
+                painted = painted.union(entry.rect.expand(21.0).intersect(viewport));
             }
         });
 
@@ -720,11 +720,11 @@ mod tests {
         }
         assert!(commands.iter().any(|cmd| matches!(
             *cmd,
-            DrawCmd::Polyline { transform, .. } if transform == TransformId::ROOT
+            DrawCmd::GlassRail { transform, .. } if transform == TransformId::ROOT
         )));
         assert!(!commands.iter().any(|cmd| matches!(
             *cmd,
-            DrawCmd::Polyline { transform, .. } if transform == grid_tx || transform == neighbor_tx
+            DrawCmd::GlassRail { transform, .. } if transform == grid_tx || transform == neighbor_tx
         )));
         assert_eq!(close_rects[0].height, PhoneLayout::WINDOW_PILL_HEIGHT);
         assert!(parts.find_hit(MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL), |_| false).is_none());
@@ -1522,6 +1522,77 @@ mod tests {
                     assert_eq!(p_tint, d_tint);
                     assert_eq!(p_contrast, d_contrast);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn mount_phone_sliders_expands_painted_damage_bounds_for_rail_shadows_on_both_edges() {
+        let theme = CapyTheme::dark_default();
+        let dock = DockLayout::default();
+        let viewport = [390.0, 844.0];
+        for swapped in [false, true] {
+            let layout = PhoneLayout::resolve(
+                &dock,
+                WorkspacePreset::Painter,
+                viewport,
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 2],
+                [0; 2],
+                swapped,
+                false,
+            )
+            .expect("phone layout");
+            let rest0 = bounds_to_rect(layout.slider_rect(0));
+            let rest1 = bounds_to_rect(layout.slider_rect(1));
+            let active0 = bounds_to_rect(layout.slider_active_rect(0));
+            let active1 = bounds_to_rect(layout.slider_active_rect(1));
+            for [r0, r1] in [[rest0, rest1], [active0, active1]] {
+                let entries = [
+                    PhoneSliderMountEntry {
+                        binding: ToolbarNumericBinding::BrushSize,
+                        rect: r0,
+                        rest_rect: rest0,
+                        fill: 0.5,
+                        value: 24.0,
+                        value_text: "24",
+                        title: "Size",
+                        bookmarks: &[],
+                        thumb_transform: TransformId::ROOT,
+                    },
+                    PhoneSliderMountEntry {
+                        binding: ToolbarNumericBinding::BrushStrength,
+                        rect: r1,
+                        rest_rect: rest1,
+                        fill: 0.5,
+                        value: 100.0,
+                        value_text: "100%",
+                        title: "Strength",
+                        bookmarks: &[],
+                        thumb_transform: TransformId::ROOT,
+                    },
+                ];
+                let content = PhoneSlidersContent {
+                    layout: &layout,
+                    entries,
+                    root_transform: TransformId::ROOT,
+                    effect: EffectId::ROOT,
+                    preview: None,
+                };
+                let ((_, painted), _) = capture_local(viewport, |ctx| {
+                    mount_phone_sliders(
+                        ctx,
+                        0,
+                        MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL),
+                        &theme,
+                        &content,
+                    )
+                });
+                let vp = Rect::from_size(viewport);
+                let expected = r0.expand(21.0).intersect(vp).union(r1.expand(21.0).intersect(vp));
+                assert_eq!(painted, expected);
             }
         }
     }

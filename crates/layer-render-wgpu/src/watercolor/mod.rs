@@ -538,7 +538,7 @@ const COARSE_ONLY_ENTRIES: [Entry; 3] = [
 
 pub(crate) struct Pipelines {
     pitch: CellPitch,
-    layouts: Vec<wgpu::BindGroupLayout>,
+    layouts: Vec<crate::bindings::Layout>,
     pipelines: Vec<Deferred<wgpu::ComputePipeline>>,
     coarse: coarse::CoarsePipelines,
     required_kernels: Vec<Deferred<wgpu::ComputePipeline>>,
@@ -548,8 +548,8 @@ pub(crate) struct Pipelines {
     sampler: wgpu::Sampler,
     linear_clamp: wgpu::Sampler,
     gather: wgpu::Sampler,
-    selection: wgpu::BindGroupLayout,
-    page: wgpu::BindGroupLayout,
+    selection: crate::bindings::Layout,
+    page: crate::bindings::Layout,
     unselected: wgpu::Buffer,
     parity: [wgpu::Buffer; 2],
     batch_indices: wgpu::Buffer,
@@ -582,8 +582,8 @@ impl Pipelines {
         let page = crate::bindings::layout(device, "Watercolor page", &page_entries);
         let (layouts, pipelines): (Vec<_>, Vec<_>) = ENTRIES.iter().enumerate().map(|(index, &(name, bindings, selected))| {
             let layout = crate::bindings::layout(device, name, &bindings.iter().map(|b| b.entry()).collect::<Vec<_>>());
-            let second = if selected { Some(&selection) } else { (index == Entry::BakeSample as usize || index == Entry::BakeSamplePacked as usize).then_some(&page) };
-            let groups = [Some(&layout), second];
+            let second = if selected { Some(&*selection) } else { (index == Entry::BakeSample as usize || index == Entry::BakeSamplePacked as usize).then_some(&*page) };
+            let groups = [Some(&*layout), second];
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(name),
                 bind_group_layouts: &groups[..1 + usize::from(second.is_some())], immediate_size: 0 });
             (layout, Deferred::specialized(device, name, &pipeline_layout, &module, name, Vec::new()))

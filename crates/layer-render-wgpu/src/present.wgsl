@@ -22,6 +22,7 @@ struct Camera {
     levels: vec4<f32>,
     fill_reveal: vec4<f32>,
     stand_in: vec4<f32>,
+    strip_origin: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var moved: texture_2d<f32>;
@@ -368,7 +369,7 @@ fn encoded_view(shielded:bool)->bool {
 }
 @fragment fn fs_main(vertex: Vertex) -> @location(0) vec4<f32> {return surface_color(vertex);}
 @fragment fn fs_surround(vertex: Vertex) -> @location(0) vec4<f32> {
-    let surface = logical_surface(vertex.position.xy * camera.rotation.w - vec2<f32>(camera.viewport.w));
+    let surface = logical_surface(vertex.position.xy * camera.rotation.w + camera.strip_origin.xy - vec2<f32>(camera.viewport.w));
     return surround_color(vec2<f32>(dot(camera.inverse.xz, surface), dot(camera.inverse.yw, surface)) + camera.offset_document.xy);
 }
 fn surround_color(p: vec2<f32>) -> vec4<f32> {
@@ -382,7 +383,7 @@ fn surround_color(p: vec2<f32>) -> vec4<f32> {
 fn surface_color(vertex:Vertex)->vec4<f32> {
     let stand_in = camera.levels.y != 0.;
     let footprint = camera.rotation.w;
-    let phys = vertex.position.xy * footprint - vec2<f32>(camera.viewport.w);
+    let phys = vertex.position.xy * footprint + camera.strip_origin.xy - vec2<f32>(camera.viewport.w);
     let surface = logical_surface(phys);
     if !PLAIN && camera.fill_reveal.w!=0. && distance(surface,camera.fill_reveal.xy)>=camera.fill_reveal.z {
         return textureLoad(fill_before,clamp(vec2<i32>(phys),vec2<i32>(0),vec2<i32>(textureDimensions(fill_before))-vec2<i32>(1)),0);

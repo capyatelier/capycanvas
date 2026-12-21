@@ -35,14 +35,14 @@ const NONE: u32 = u32::MAX;
 enum CandidatePass { Gather, Score, Pick }
 
 pub(in crate::retouch_sources) struct Pipelines {
-    planes: wgpu::BindGroupLayout,
-    parameters: wgpu::BindGroupLayout,
-    pages: wgpu::BindGroupLayout,
-    candidate: wgpu::BindGroupLayout,
-    chosen: wgpu::BindGroupLayout,
+    planes: crate::bindings::Layout,
+    parameters: crate::bindings::Layout,
+    pages: crate::bindings::Layout,
+    candidate: crate::bindings::Layout,
+    chosen: crate::bindings::Layout,
     empty: wgpu::BindGroup,
-    apply_planes: wgpu::BindGroupLayout,
-    apply_pages: wgpu::BindGroupLayout,
+    apply_planes: crate::bindings::Layout,
+    apply_pages: crate::bindings::Layout,
     seed: Deferred<wgpu::ComputePipeline>,
     score: Deferred<wgpu::ComputePipeline>,
     pull: Deferred<wgpu::ComputePipeline>,

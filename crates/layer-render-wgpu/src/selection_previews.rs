@@ -21,7 +21,7 @@ impl SelectionPreviews {
     }
 }
 struct PreviewPipeline {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     merge: Deferred<wgpu::ComputePipeline>,
     thumbnail: Deferred<wgpu::RenderPipeline>,
 }

@@ -637,6 +637,17 @@ pub enum DrawCmd {
         clip: Option<ClipId>,
         effect: EffectId,
     },
+    GlassRail {
+        rect: Rect,
+        center_x: f32,
+        travel_y: [f32; 2],
+        scale: f32,
+        tapered: bool,
+        thumb_transform: TransformId,
+        transform: TransformId,
+        clip: Option<ClipId>,
+        effect: EffectId,
+    },
     ConcaveFillet {
         rect: Rect,
         radii: Radii,
@@ -702,6 +713,7 @@ macro_rules! command_properties {
             | Self::StrokeQuad { transform, clip, effect, .. }
             | Self::RingArc { transform, clip, effect, .. }
             | Self::GlassArc { transform, clip, effect, .. }
+            | Self::GlassRail { transform, clip, effect, .. }
             | Self::ConcaveFillet { transform, clip, effect, .. }
             | Self::StepArea { transform, clip, effect, .. }
             | Self::Polyline { transform, clip, effect, .. }
@@ -729,7 +741,7 @@ impl DrawCmd {
             Self::Polyline { vertices, .. } => {
                 *vertices = vertices.iter().map(|v| PolylineVertex { color: [v.color[0], v.color[1], v.color[2], v.color[3] * factor], ..*v }).collect();
             }
-            Self::Custom(_) => {}
+            Self::GlassRail { .. } | Self::Custom(_) => {}
         }
     }
 
@@ -740,6 +752,14 @@ impl DrawCmd {
 
     pub fn properties_mut(&mut self) -> (&mut TransformId, &mut Option<ClipId>, &mut EffectId) {
         command_properties!(self, &mut)
+    }
+
+    pub fn remap_transforms(&mut self, mut map: impl FnMut(TransformId) -> TransformId) {
+        let transform = self.properties_mut().0;
+        *transform = map(*transform);
+        if let Self::GlassRail { thumb_transform, .. } = self {
+            *thumb_transform = map(*thumb_transform);
+        }
     }
 
     pub fn transform(&self) -> TransformId { self.meta().0 }
@@ -766,6 +786,18 @@ impl DrawCmd {
             | Self::GlassArc { center, radius, thickness, align, .. } => {
                 let outer = stroke_expand(*thickness, radius.max(0.0), *align);
                 Rect::new(center[0] - outer, center[1] - outer, outer * 2.0, outer * 2.0)
+            }
+            Self::GlassRail { rect, center_x, travel_y, scale, .. } => {
+                let sc = scale.max(0.0);
+                let half_w = 14.0 * sc;
+                let cap_y = 6.0 * sc;
+                let glass = Rect::from_min_max(
+                    *center_x - half_w,
+                    travel_y[0].min(travel_y[1]) - cap_y,
+                    *center_x + half_w,
+                    travel_y[0].max(travel_y[1]) + cap_y,
+                );
+                rect.union(glass).expand(21.0)
             }
             Self::Polyline { vertices, .. } => vertices.iter().fold(Rect::ZERO, |b, v| {
                 let r = v.bounds_radius();

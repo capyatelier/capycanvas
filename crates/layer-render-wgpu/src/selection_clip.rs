@@ -24,7 +24,7 @@ pub(super) struct Pipelines {
     pub(super) crossings: Deferred<wgpu::ComputePipeline>,
     pub(super) fill: Deferred<wgpu::ComputePipeline>,
     pub(super) resample: Deferred<wgpu::ComputePipeline>,
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     no_positions: wgpu::TextureView,
 }
 impl std::ops::Deref for SelectionClip {

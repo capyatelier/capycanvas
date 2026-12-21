@@ -314,8 +314,8 @@ impl Kernels {
 #[derive(Clone)]
 pub(super) struct Pipelines {
     in_place: bool,
-    layouts: [wgpu::BindGroupLayout; 2],
-    gather_layout: wgpu::BindGroupLayout,
+    layouts: [crate::bindings::Layout; 2],
+    gather_layout: crate::bindings::Layout,
     pub kernels: Kernels,
     copy: [Deferred<wgpu::ComputePipeline>; 2],
     gather: Deferred<wgpu::ComputePipeline>,
@@ -352,7 +352,7 @@ fn storage_entry(binding: u32, format: wgpu::TextureFormat, read_write: bool) ->
 
 /// The style and page outputs of a destination kernel: color, then stroke
 /// coverage. In-place outputs also mark changed cells.
-pub(super) fn output_layouts(device: &PipelineDevice, in_place: bool) -> [wgpu::BindGroupLayout; 2] {
+pub(super) fn output_layouts(device: &PipelineDevice, in_place: bool) -> [crate::bindings::Layout; 2] {
     [false, true].map(|coverage| {
         let mut entries = vec![style_entry(), storage_entry(1, wgpu::TextureFormat::Rgba32Float, in_place)];
         entries.extend(coverage.then(|| storage_entry(2, wgpu::TextureFormat::R32Float, false)));
@@ -364,7 +364,7 @@ pub(super) fn output_layouts(device: &PipelineDevice, in_place: bool) -> [wgpu::
     })
 }
 
-pub(super) fn dither_output_layout(device: &PipelineDevice) -> wgpu::BindGroupLayout {
+pub(super) fn dither_output_layout(device: &PipelineDevice) -> crate::bindings::Layout {
     crate::bindings::layout(device, "dither material outputs", &[style_entry(),
         storage_entry(1, wgpu::TextureFormat::Rgba32Float, false),
         storage_entry(2, wgpu::TextureFormat::Rgba32Float, false)])
@@ -421,7 +421,7 @@ fn variant_flags() -> std::collections::BTreeSet<u32> {
 impl Pipelines {
     /// `shared` holds the target, material source and texture layouts;
     /// `outputs` the write-only output layouts.
-    pub fn new(device: &PipelineDevice, shared: [&wgpu::BindGroupLayout; 3], in_place: bool, outputs: &[wgpu::BindGroupLayout; 2]) -> Self {
+    pub fn new(device: &PipelineDevice, shared: [&wgpu::BindGroupLayout; 3], in_place: bool, outputs: &[crate::bindings::Layout; 2]) -> Self {
         let layouts = if in_place { output_layouts(device, true) } else { [outputs[0].clone(), outputs[1].clone()] };
         let gather_layout = crate::bindings::layout(device, "dry display inputs", &[style_entry(),
             storage_entry(4, wgpu::TextureFormat::Rgba32Float, false), storage_entry(5, wgpu::TextureFormat::R32Float, false),
@@ -496,7 +496,7 @@ impl Pipelines {
 
     /// Changed cells are marked only for a tracked page; every other in-place
     /// destination binds the disabled set.
-    pub fn gather_layout(&self)->&wgpu::BindGroupLayout {&self.gather_layout}
+    pub fn gather_layout(&self)->&crate::bindings::Layout {&self.gather_layout}
     pub fn output(&self,device:&PipelineDevice,style:&wgpu::Buffer,color:&resident::RasterWrite<'_,PageSurface>,
         coverage:Option<&resident::RasterWrite<'_,PageSurface>>,changed:Option<&wgpu::Buffer>)->wgpu::BindGroup {
         output_binding(device,style,&self.layouts[usize::from(coverage.is_some())],color,coverage,changed)

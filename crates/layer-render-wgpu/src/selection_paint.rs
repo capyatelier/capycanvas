@@ -13,7 +13,7 @@ pub(super) struct SelectionPainter {
     charge: crate::residency::Charge,
 }
 pub(super) struct Pipelines {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     pub(super) pipelines: [Deferred<wgpu::ComputePipeline>; 3],
 }
 impl std::ops::Deref for SelectionPainter {

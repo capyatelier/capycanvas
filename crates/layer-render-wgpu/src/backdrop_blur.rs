@@ -29,6 +29,25 @@ impl BackdropRegion {
     }
     pub const CIRCULAR: [f32; 4] = [2., 1., 0., 0.];
     pub const SQUIRCLE: [f32; 4] = [4., 1., 0., 0.];
+    pub const RAIL_KIND: f32 = -1.5;
+
+    pub fn rail(
+        bounds: [f32; 4],
+        center_x_dp: f32,
+        travel_y_dp: [f32; 2],
+        thumb_y_dp: f32,
+        rail_scale: f32,
+        px_per_dp: f32,
+        tapered: bool,
+    ) -> Self {
+        Self {
+            bounds,
+            radii: [center_x_dp, travel_y_dp[0], travel_y_dp[1], thumb_y_dp],
+            shape: [Self::RAIL_KIND, 1., rail_scale, px_per_dp],
+            contrast: [f32::from(tapered), 0., 0., 0.],
+            ..Default::default()
+        }
+    }
 
     pub fn color_bubble(center: [f32; 2], radius: f32, arc_radius: f32, cap: f32, angle: f32) -> Self {
         let half_width = radius.max(arc_radius * angle.cos() + cap);
@@ -66,10 +85,11 @@ impl BackdropRegion {
     pub fn with_clip(self, clip_rect: [f32; 4], clip_radii: [f32; 4]) -> Self { Self { clip_rect, clip_radii, ..self } }
     pub fn with_mesh_id(self, mesh_id: u64) -> Self { Self { mesh_id, ..self } }
 
-    fn has_contrast(&self) -> bool { self.shape[0] != -1. && self.contrast_options[1] > 0. }
+    fn has_contrast(&self) -> bool { self.shape[0] != -1. && !self.is_rail() && self.contrast_options[1] > 0. }
     fn probes(&self) -> bool { self.has_contrast() && self.contrast[3] != 0. && self.contrast_options[1] < 1.5 }
     fn surround_step(&self) -> bool { self.has_contrast() && is_surround_step(self.contrast_options) }
     fn is_arc(&self) -> bool { self.shape[0] > -0.75 && self.shape[0] < 0.5 }
+    pub(crate) fn is_rail(&self) -> bool { self.shape[0] > -1.75 && self.shape[0] < -1.25 }
     fn has_clip(&self) -> bool { self.clip_rect[2] > 0. && self.clip_rect[3] > 0. }
     fn clipped(&self, area: PixelRect, extent: [u32; 2]) -> PixelRect {
         if self.has_clip() { area.intersect(rect_to_pixels(self.clip_rect, extent, 0.)) } else { area }
@@ -105,6 +125,9 @@ impl BackdropRegion {
             let [x, y] = [self.shape[2], self.shape[3]];
             let axis = match turns { 1 => [-y, x], 2 => [-x, -y], 3 => [y, -x], _ => [x, y] };
             return Self { bounds, shape: [-1., self.shape[1], axis[0], axis[1]], probe, clip_rect, clip_radii, ..self };
+        }
+        if self.is_rail() {
+            return Self { bounds, probe, clip_rect, clip_radii, ..self };
         }
         if self.is_arc() {
             let [cx, cy, radius, half] = self.radii;
@@ -150,7 +173,7 @@ impl Default for BackdropBlurStyle {
 }
 
 impl BackdropBlurStyle {
-    fn reach(self) -> u32 {
+    pub(crate) fn reach(self) -> u32 {
         let levels = self.levels as f32;
         let down = (0.5 * self.offset + 1.) * (levels.exp2() - 4.);
         let up = (self.offset + 1.) * ((levels + 1.).exp2() - 8.);
@@ -211,6 +234,7 @@ const BODY_LAYERS: usize = 3;
 pub struct InteriorFill {
     body: Option<usize>,
     strength: f32,
+    order: usize,
 }
 
 type ContrastRule = [[f32; 4]; 2];
@@ -339,10 +363,470 @@ fn surface_rotation(turns: u32, [width, height]: [f32; 2]) -> Affine {
     }
 }
 
+fn rot_rect([x, y, w, h]: [f32; 4], turns: u32, [width, height]: [f32; 2]) -> [f32; 4] {
+    match turns % 4 {
+        1 => [height - y - h, x, h, w],
+        2 => [width - x - w, height - y - h, w, h],
+        3 => [y, width - x - w, h, w],
+        _ => [x, y, w, h],
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RailDrawGroup {
+    pub(crate) quads: Vec<(BackdropRegion, [f32; 4])>,
+    pub(crate) order: usize,
+}
+
+pub(crate) fn compute_rail_groups(
+    regions: &[BackdropRegion],
+    logical: [u32; 2],
+    turns: u32,
+) -> Vec<RailDrawGroup> {
+    if logical[0] == 0 || logical[1] == 0 {
+        return Vec::new();
+    }
+    let size = logical.map(|v| v as f32);
+    let turns = turns % 4;
+    let mut raw_groups: Vec<RailDrawGroup> = Vec::new();
+    let mut last_rail_idx: Option<usize> = None;
+    for (idx, r) in regions.iter().enumerate() {
+        if !r.is_rail() || r.shape[1] <= 0. {
+            continue;
+        }
+        let mut x0 = r.bounds[0].clamp(0., size[0]);
+        let mut y0 = r.bounds[1].clamp(0., size[1]);
+        let mut x1 = (r.bounds[0] + r.bounds[2]).clamp(0., size[0]);
+        let mut y1 = (r.bounds[1] + r.bounds[3]).clamp(0., size[1]);
+        if r.has_clip() {
+            x0 = x0.max(r.clip_rect[0]);
+            y0 = y0.max(r.clip_rect[1]);
+            x1 = x1.min(r.clip_rect[0] + r.clip_rect[2]);
+            y1 = y1.min(r.clip_rect[1] + r.clip_rect[3]);
+        }
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let adjacent = last_rail_idx.is_some_and(|prev| {
+            !regions[prev + 1..idx].iter().any(|other| !other.is_rail() && other.shape[1] > 0.)
+        });
+        let push_to_last = adjacent
+            && raw_groups
+                .last()
+                .is_some_and(|g| g.quads.len() < 2 && g.quads[0].0.mesh_id == r.mesh_id);
+        if push_to_last {
+            let last = raw_groups.last_mut().unwrap();
+            last.order = idx;
+            last.quads.push((*r, [x0, y0, x1, y1]));
+        } else {
+            raw_groups.push(RailDrawGroup { quads: vec![(*r, [x0, y0, x1, y1])], order: idx });
+        }
+        last_rail_idx = Some(idx);
+    }
+    raw_groups
+        .into_iter()
+        .filter_map(|RailDrawGroup { mut quads, order }| {
+            if quads.len() == 2 {
+                let (q0, q1) = (quads[0].1, quads[1].1);
+                let overlap_x = q0[0] < q1[2] && q1[0] < q0[2];
+                if overlap_x {
+                    let (top_i, bot_i) = if quads[0].0.radii[1] <= quads[1].0.radii[1] { (0, 1) } else { (1, 0) };
+                    let top = quads[top_i].0;
+                    let bot = quads[bot_i].0;
+                    let top_bot_dp = top.radii[2].max(top.radii[3]) + 6.0 * top.shape[2];
+                    let bot_top_dp = bot.radii[1].min(bot.radii[3]) - 6.0 * bot.shape[2];
+                    let mid_y = (0.5 * (top_bot_dp + bot_top_dp) * top.shape[3]).round().clamp(0., size[1]);
+                    quads[top_i].1[3] = quads[top_i].1[3].min(mid_y);
+                    quads[bot_i].1[1] = quads[bot_i].1[1].max(mid_y);
+                }
+            }
+            let quads: Vec<(BackdropRegion, [f32; 4])> = quads
+                .into_iter()
+                .filter(|&(_, [x0, y0, x1, y1])| x1 > x0 && y1 > y0)
+                .map(|(r, [x0, y0, x1, y1])| {
+                    let quad = rot_rect([x0, y0, x1 - x0, y1 - y0], turns, size);
+                    (r.rotated(turns, size), quad)
+                })
+                .collect();
+            (!quads.is_empty()).then_some(RailDrawGroup { quads, order })
+        })
+        .collect()
+}
+
+pub(crate) const RAIL_REFRACTION_MAX_PULL_DP: f32 = 16.4;
+
+pub(crate) fn rail_strip_margin_dp(max_pull_dp: f32) -> f32 {
+    (max_pull_dp - 2.0 * (8.0 * 40.0 / 36.0)).max(0.0) + 1.0
+}
+
+pub(crate) fn compute_rail_strip_rect(
+    rail_groups: &[RailDrawGroup],
+    logical: [u32; 2],
+    extent: [u32; 2],
+    turns: u32,
+    max_pull_dp: f32,
+) -> Option<(PixelRect, f32)> {
+    if rail_groups.is_empty() || logical[0] == 0 || logical[1] == 0 || extent[0] == 0 || extent[1] == 0 {
+        return None;
+    }
+    let size = logical.map(|v| v as f32);
+    let turns = turns % 4;
+    let margin_dp = rail_strip_margin_dp(max_pull_dp);
+    let mut union = PixelRect::EMPTY;
+    let mut max_scale = 0.0f32;
+    for &(region, quad) in rail_groups.iter().flat_map(|g| g.quads.iter()) {
+        union = union.union(rect_to_pixels(quad, extent, 0.));
+        let sc = region.shape[2];
+        let px_per_dp = region.shape[3].max(0.1);
+        max_scale = max_scale.max(px_per_dp);
+        let [cx, ty0, ty1, thumb_y] = region.radii;
+        let x0 = ((cx - 14.0 * sc - margin_dp) * px_per_dp).clamp(0., size[0]);
+        let y0 = ((ty0.min(thumb_y) - 6.0 * sc - margin_dp) * px_per_dp).clamp(0., size[1]);
+        let x1 = ((cx + 14.0 * sc + margin_dp) * px_per_dp).clamp(0., size[0]);
+        let y1 = ((ty1.max(thumb_y) + 6.0 * sc + margin_dp) * px_per_dp).clamp(0., size[1]);
+        if x1 > x0 && y1 > y0 {
+            let pull_quad = rot_rect([x0, y0, x1 - x0, y1 - y0], turns, size);
+            union = union.union(rect_to_pixels(pull_quad, extent, 0.));
+        }
+    }
+    (!union.is_empty()).then_some((union, max_scale.max(0.1)))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RailGlassUniform {
+    pub(crate) params0: [f32; 4],
+    pub(crate) params1: [f32; 4],
+    pub(crate) strip: [f32; 4],
+    pub(crate) blur_map: [f32; 4],
+    pub(crate) rail0: [f32; 4],
+    pub(crate) rail1: [f32; 4],
+    pub(crate) meta0: [f32; 4],
+    pub(crate) meta1: [f32; 4],
+    pub(crate) clip_rect0: [f32; 4],
+    pub(crate) clip_radii0: [f32; 4],
+    pub(crate) clip_rect1: [f32; 4],
+    pub(crate) clip_radii1: [f32; 4],
+    pub(crate) quad0: [f32; 4],
+    pub(crate) quad1: [f32; 4],
+}
+
+fn build_rail_pair_uniform(
+    pair: &[(BackdropRegion, [f32; 4])],
+    extent: [u32; 2],
+    turns: u32,
+    valid_strip: PixelRect,
+    sharp_size: [u32; 2],
+    quarter: [u32; 2],
+) -> RailGlassUniform {
+    let count = pair.len().min(2);
+    let (r0, q0) = pair[0];
+    let (r1, q1) = if count > 1 { pair[1] } else { (BackdropRegion::default(), [0.; 4]) };
+    RailGlassUniform {
+        params0: [
+            1. / extent[0].max(1) as f32,
+            1. / extent[1].max(1) as f32,
+            r0.shape[3].max(0.1),
+            turns as f32,
+        ],
+        params1: [extent[0] as f32, extent[1] as f32, count as f32, 0.],
+        strip: [
+            valid_strip.min_x() as f32,
+            valid_strip.min_y() as f32,
+            valid_strip.width() as f32,
+            valid_strip.height() as f32,
+        ],
+        blur_map: [
+            1. / sharp_size[0].max(1) as f32,
+            1. / sharp_size[1].max(1) as f32,
+            0.25 / quarter[0].max(1) as f32,
+            0.25 / quarter[1].max(1) as f32,
+        ],
+        rail0: r0.radii,
+        rail1: r1.radii,
+        meta0: [r0.shape[2], r0.contrast[0], r0.shape[1], 0.],
+        meta1: [r1.shape[2], r1.contrast[0], r1.shape[1], 0.],
+        clip_rect0: r0.clip_rect,
+        clip_radii0: r0.clip_radii,
+        clip_rect1: r1.clip_rect,
+        clip_radii1: r1.clip_radii,
+        quad0: q0,
+        quad1: q1,
+    }
+}
+
+pub(crate) fn build_rail_uniforms(
+    rail_groups: &[RailDrawGroup],
+    extent: [u32; 2],
+    turns: u32,
+    valid_strip: PixelRect,
+    sharp_size: [u32; 2],
+    quarter: [u32; 2],
+) -> Vec<RailGlassUniform> {
+    rail_groups
+        .iter()
+        .filter(|g| !g.quads.is_empty())
+        .map(|g| build_rail_pair_uniform(&g.quads, extent, turns, valid_strip, sharp_size, quarter))
+        .collect()
+}
+
+pub(crate) struct RailUniformCache {
+    uploaded: Arc<AtomicBool>,
+    data: Vec<RailGlassUniform>,
+}
+
+impl Default for RailUniformCache {
+    fn default() -> Self { Self::new() }
+}
+
+impl RailUniformCache {
+    pub(crate) fn new() -> Self {
+        Self { uploaded: Arc::new(AtomicBool::new(false)), data: Vec::new() }
+    }
+    pub(crate) fn clear(&mut self) {
+        self.uploaded.store(false, Ordering::Release);
+        self.data.clear();
+    }
+    pub(crate) fn needs_upload(&self, next: &[RailGlassUniform]) -> bool {
+        !self.uploaded.load(Ordering::Acquire) || self.data.as_slice() != next
+    }
+    pub(crate) fn begin_upload(&mut self, next: Vec<RailGlassUniform>) -> Option<crate::submission::CacheWrite> {
+        self.data = next;
+        let write = crate::submission::CacheWrite::shared(self.uploaded.clone());
+        self.uploaded.store(true, Ordering::Release);
+        Some(write)
+    }
+}
+
+pub(crate) struct BlurPlan {
+    pub(crate) reprojected: bool,
+    pub(crate) reprojection: Affine,
+    pub(crate) reproj_changed: bool,
+    pub(crate) work: Vec<PixelRect>,
+    pub(crate) fresh: Vec<PixelRect>,
+    pub(crate) cached: Vec<PixelRect>,
+    pub(crate) changed: Vec<PixelRect>,
+}
+
+impl BlurPlan {
+    fn reprojected(reprojection: Affine, reproj_changed: bool) -> Self {
+        Self {
+            reprojected: true, reprojection, reproj_changed,
+            work: Vec::new(), fresh: Vec::new(), cached: Vec::new(), changed: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BlurPlanner {
+    pub(crate) valid: Vec<PixelRect>,
+    pub(crate) held: Vec<PixelRect>,
+    pub(crate) moving: bool,
+    pub(crate) document: Option<Affine>,
+    pub(crate) reprojection: Affine,
+    pub(crate) age: u32,
+}
+
+impl BlurPlanner {
+    pub(crate) fn new() -> Self {
+        Self { reprojection: Affine::IDENTITY, ..Default::default() }
+    }
+
+    pub(crate) fn clear_all(&mut self) {
+        *self = Self::new();
+    }
+
+    pub(crate) fn covers(&self, extent: [u32; 2], relative: Affine, bounds: &[PixelRect]) -> bool {
+        let beyond = MOTION_SLACK as f32;
+        let [width, height] = extent.map(|v| v as f32);
+        bounds.iter().all(|b| {
+            let corners = [[b.min_x(), b.min_y()], [b.max_x(), b.min_y()], [b.min_x(), b.max_y()], [b.max_x(), b.max_y()]]
+                .map(|[x, y]| relative.map(Point { x: x as f32, y: y as f32 }));
+            let (x0, x1) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
+            let (y0, y1) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+            let low = |edge: u32| if edge == 0 { -beyond } else { edge as f32 };
+            let high = |edge: u32, end: f32| if edge as f32 == end { end + beyond } else { edge as f32 };
+            self.valid.iter().any(|v| {
+                x0 >= low(v.min_x()) && y0 >= low(v.min_y()) && x1 <= high(v.max_x(), width) && y1 <= high(v.max_y(), height)
+            })
+        })
+    }
+
+    fn work_for(extent: [u32; 2], dirty: &[PixelRect], margin: u32) -> Vec<PixelRect> {
+        let mut work: Vec<PixelRect> = Vec::new();
+        for rect in dirty {
+            let mut area = rect.expand(margin, extent);
+            while let Some(i) = work.iter().position(|o| {
+                !o.intersect(area).is_empty() && o.union(area).area() <= o.area() + area.area()
+            }) {
+                area = area.union(work.swap_remove(i));
+            }
+            work.push(area);
+        }
+        work
+    }
+
+    fn interior(extent: [u32; 2], reach: u32, work: PixelRect) -> PixelRect {
+        let [width, height] = extent;
+        PixelRect::new(
+            if work.min_x() == 0 { 0 } else { work.min_x() + reach },
+            if work.min_y() == 0 { 0 } else { work.min_y() + reach },
+            if work.max_x() == width { width } else { work.max_x().saturating_sub(reach) },
+            if work.max_y() == height { height } else { work.max_y().saturating_sub(reach) },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan(
+        &mut self,
+        extent: [u32; 2],
+        reach: u32,
+        document: Affine,
+        moved: bool,
+        admitted: bool,
+        hold: bool,
+        axes_changed: bool,
+        cached_surround: bool,
+        damage: Option<&[PixelRect]>,
+        bounds: &[PixelRect],
+    ) -> BlurPlan {
+        let settled = damage.is_some() && self.document.is_some_and(|d| d != document);
+        if damage.is_none() && moved && !admitted
+            && let Some(relative) = self
+                .document
+                .filter(|_| self.age + 1 < REFRESH_FRAMES)
+                .and_then(|cached| Some(document.inverse()?.then(cached)))
+                .filter(|&relative| self.covers(extent, relative, bounds))
+        {
+            self.age += 1;
+            self.moving = true;
+            self.reprojection = relative;
+            return BlurPlan::reprojected(relative, true);
+        }
+        if settled && hold && self.covers(extent, self.reprojection, bounds) {
+            return BlurPlan::reprojected(self.reprojection, false);
+        }
+        let damage = if settled { None } else { damage };
+        self.age = 0;
+        self.document = Some(document);
+        let reproj_changed = self.reprojection != Affine::IDENTITY;
+        if reproj_changed {
+            self.reprojection = Affine::IDENTITY;
+        }
+        let damage = match damage {
+            None => {
+                self.held.clear();
+                None
+            }
+            Some(damage) if hold => {
+                for rect in damage {
+                    merge(&mut self.held, *rect);
+                }
+                Some(Vec::new())
+            }
+            Some(damage) => {
+                let mut all = std::mem::take(&mut self.held);
+                all.extend_from_slice(damage);
+                Some(all)
+            }
+        };
+        let slack = if damage.is_none() && self.moving && !settled {
+            MOTION_SLACK
+        } else {
+            SLACK
+        };
+        self.moving = damage.is_none();
+        let old = if damage.is_some() && !(axes_changed && cached_surround) { std::mem::take(&mut self.valid) } else { Vec::new() };
+        let cached_before = |b: &PixelRect| old.iter().any(|v| contains(*v, *b));
+        let (local, stale): (Vec<PixelRect>, Vec<PixelRect>) = damage.into_iter().flatten().partition(|d| {
+            bounds.iter().any(|b| cached_before(b) && !d.expand(reach, extent).intersect(*b).is_empty())
+        });
+        let affected: Vec<PixelRect> = local
+            .iter()
+            .flat_map(|d| bounds.iter().map(move |b| d.expand(reach, extent).intersect(b.expand(2, extent))))
+            .filter(|a| !a.is_empty())
+            .collect();
+        let stale: Vec<PixelRect> = stale.iter().map(|d| d.expand(reach, extent)).collect();
+        let mut valid = Vec::with_capacity(old.len());
+        for v in &old {
+            if stale.iter().any(|d| !d.intersect(*v).is_empty()) {
+                valid.extend(bounds.iter().filter(|b| contains(*v, **b)).copied());
+            } else {
+                valid.push(*v);
+            }
+        }
+        let (cached, fresh): (Vec<PixelRect>, Vec<PixelRect>) = bounds.iter().partition(|b| valid.iter().any(|v| contains(*v, **b)));
+        let changed: Vec<PixelRect> = local.iter().map(|d| d.expand(reach, extent)).collect();
+        let whole = Self::work_for(extent, &fresh, reach + slack);
+        valid.extend(whole.iter().map(|w| Self::interior(extent, reach, *w)).filter(|v| !v.is_empty()));
+        valid.dedup();
+        self.valid = valid;
+        let work: Vec<PixelRect> = whole.into_iter().chain(Self::work_for(extent, &affected, reach)).collect();
+        BlurPlan {
+            reprojected: false,
+            reprojection: self.reprojection,
+            reproj_changed,
+            work,
+            fresh,
+            cached,
+            changed,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RailBlurState {
+    pub(crate) camera: Option<Affine>,
+    pub(crate) valid: Vec<PixelRect>,
+}
+
+impl RailBlurState {
+    pub(crate) fn clear(&mut self) {
+        self.camera = None;
+        self.valid.clear();
+    }
+}
+
+pub(crate) fn plan_rail_blur(
+    state: &mut RailBlurState,
+    has_cache: bool,
+    extent: [u32; 2],
+    reach: u32,
+    document: Affine,
+    damage: Option<&[PixelRect]>,
+    rail_blur_bounds: &[PixelRect],
+) -> Vec<PixelRect> {
+    if rail_blur_bounds.is_empty() {
+        state.clear();
+        return Vec::new();
+    }
+    if let Some(dmg) = damage {
+        state.valid.retain(|v| !dmg.iter().any(|d| !d.expand(reach, extent).intersect(*v).is_empty()));
+    }
+    let needs_refresh = !has_cache
+        || state.camera != Some(document)
+        || damage.is_none()
+        || rail_blur_bounds.iter().any(|b| !state.valid.iter().any(|v| contains(*v, *b)));
+    if !needs_refresh {
+        return Vec::new();
+    }
+    let work = BlurPlanner::work_for(extent, rail_blur_bounds, reach);
+    state.camera = Some(document);
+    state.valid = work.iter().map(|w| BlurPlanner::interior(extent, reach, *w)).filter(|v| !v.is_empty()).collect();
+    work
+}
+
+const RAIL_UNIFORM_SIZE: u64 = std::mem::size_of::<RailGlassUniform>() as u64;
+const RAIL_UNIFORM_STRIDE: u64 = 256;
+const _: () = assert!(std::mem::size_of::<RailGlassUniform>() == 224);
+const _: () = assert!(RAIL_UNIFORM_SIZE <= RAIL_UNIFORM_STRIDE);
+
 pub(crate) struct Recipes {
-    layout: wgpu::BindGroupLayout,
-    pub(crate) chrome_layout: wgpu::BindGroupLayout,
-    body_layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
+    pub(crate) chrome_layout: crate::bindings::Layout,
+    body_layout: crate::bindings::Layout,
+    rail_layout: crate::bindings::Layout,
+    raw_srgb_views: bool,
     sampler: wgpu::Sampler,
     down: crate::Deferred<wgpu::RenderPipeline>,
     up: crate::Deferred<wgpu::RenderPipeline>,
@@ -357,6 +841,8 @@ pub(crate) struct Recipes {
     region_contrast_quarter: crate::Deferred<wgpu::RenderPipeline>,
     up_bodies: Option<crate::Deferred<wgpu::RenderPipeline>>,
     fallback: crate::Deferred<wgpu::RenderPipeline>,
+    rail_shadow: crate::Deferred<wgpu::RenderPipeline>,
+    rail_glass: crate::Deferred<wgpu::RenderPipeline>,
 }
 
 #[repr(C)]
@@ -370,9 +856,11 @@ struct Fallback {
 pub(crate) struct BackdropBlur {
     style: BackdropBlurStyle,
     format: wgpu::TextureFormat,
-    layout: wgpu::BindGroupLayout,
-    chrome_layout: wgpu::BindGroupLayout,
-    body_layout: wgpu::BindGroupLayout,
+    raw_srgb_views: bool,
+    layout: crate::bindings::Layout,
+    chrome_layout: crate::bindings::Layout,
+    body_layout: crate::bindings::Layout,
+    rail_layout: crate::bindings::Layout,
     sampler: wgpu::Sampler,
     down: crate::Deferred<wgpu::RenderPipeline>,
     up: crate::Deferred<wgpu::RenderPipeline>,
@@ -387,32 +875,65 @@ pub(crate) struct BackdropBlur {
     region_contrast_quarter: crate::Deferred<wgpu::RenderPipeline>,
     up_bodies: Option<crate::Deferred<wgpu::RenderPipeline>>,
     fallback: crate::Deferred<wgpu::RenderPipeline>,
+    rail_shadow: crate::Deferred<wgpu::RenderPipeline>,
+    rail_glass: crate::Deferred<wgpu::RenderPipeline>,
     uniforms: wgpu::Buffer,
+    rail_uniform: wgpu::Buffer,
+    rail_uniform_capacity: usize,
+    rail_uniform_cache: RailUniformCache,
     passes: Vec<u8>,
     cache: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    rail_cache: Option<(wgpu::Texture, wgpu::TextureView)>,
+    rail_group: Option<(wgpu::Texture, wgpu::Texture, wgpu::BindGroup)>,
+    rail_groups: Vec<RailDrawGroup>,
     body: Option<(Vec<(wgpu::TextureView, wgpu::BindGroup)>, wgpu::BindGroup)>,
     body_rules: [Option<ContrastRule>; BODY_LAYERS],
     chrome_group: Option<(wgpu::Texture, wgpu::BindGroup)>,
     levels: Vec<(wgpu::Texture, wgpu::BindGroup)>,
     extent: [u32; 2],
+    logical: [u32; 2],
     turns: u32,
     regions: Vec<BackdropRegion>,
     placed: Vec<BackdropRegion>,
     drawn: Vec<(BackdropRegion, PixelRect)>,
     interiors: Vec<(PixelRect, InteriorFill)>,
     solid: Vec<PixelRect>,
-    valid: Vec<PixelRect>,
     hold: bool,
-    held: Vec<PixelRect>,
-    moving: bool,
-    document: Option<Affine>,
+    planner: BlurPlanner,
+    rail_blur: RailBlurState,
     paper_axes: [[f32; 4]; 2],
-    reprojection: Affine,
-    age: u32,
-    edge_areas: Vec<(PixelRect, bool)>,
+    edge_areas: Vec<(PixelRect, bool, usize)>,
     region_buffer: Option<wgpu::Buffer>,
     uploaded: Arc<AtomicBool>,
     frames: [u64; 2],
+}
+
+pub(crate) fn shader_source(format: wgpu::TextureFormat, color: crate::SdrSurfaceColor) -> String {
+    let output_8bit = matches!(
+        format,
+        wgpu::TextureFormat::Rgba8Unorm
+            | wgpu::TextureFormat::Bgra8Unorm
+            | wgpu::TextureFormat::Rgba8UnormSrgb
+            | wgpu::TextureFormat::Bgra8UnormSrgb
+    );
+    let output_p3 = color == crate::SdrSurfaceColor::DisplayP3;
+    let output_linear = format.is_srgb() || matches!(color, crate::SdrSurfaceColor::ExtendedLinearSrgb | crate::SdrSurfaceColor::WindowsScrgb);
+    let output_pq = color == crate::SdrSurfaceColor::Bt2100Pq;
+    let white_scale = if color == crate::SdrSurfaceColor::WindowsScrgb { 2.5375 } else { 1. };
+    format!(
+        "const OUTPUT_8BIT:bool={output_8bit};\nconst OUTPUT_SRGB:bool={};\nconst OUTPUT_P3:bool={output_p3};\n\
+         const OUTPUT_LINEAR:bool={output_linear};\nconst OUTPUT_PQ:bool={output_pq};\nconst OUTPUT_WHITE_SCALE:f32={white_scale:.4};\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        format.is_srgb(),
+        crate::view_color::transform("view_ui_rgb", layer_core::color::RgbSpace::Srgb, color.primaries()),
+        crate::view_color::transform("view_ui_srgb", color.primaries(), layer_core::color::RgbSpace::Srgb),
+        crate::view_color::matrix_shader("view_srgb_bt2020", layer_core::color::hdr::srgb_to_bt2020()),
+        crate::view_color::matrix_shader("view_bt2020_srgb", layer_core::color::hdr::bt2020_to_srgb()),
+        include_str!("sdr_color.wgsl"),
+        include_str!("pq.wgsl"),
+        include_str!("dither.wgsl"),
+        include_str!("../../../assets/shaders/glass-contrast.wgsl"),
+        include_str!("backdrop_blur.wgsl"),
+    )
 }
 
 impl Recipes {
@@ -424,29 +945,10 @@ impl Recipes {
                 | wgpu::TextureFormat::Rgba8UnormSrgb
                 | wgpu::TextureFormat::Bgra8UnormSrgb
         );
-        let output_p3 = color == crate::SdrSurfaceColor::DisplayP3;
-        let output_linear = format.is_srgb() || matches!(color, crate::SdrSurfaceColor::ExtendedLinearSrgb | crate::SdrSurfaceColor::WindowsScrgb);
-        let output_pq = color == crate::SdrSurfaceColor::Bt2100Pq;
-        let white_scale = if color == crate::SdrSurfaceColor::WindowsScrgb { 2.5375 } else { 1. };
+        let raw_srgb_views = format.is_srgb() && color == crate::SdrSurfaceColor::Srgb;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("backdrop blur"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "const OUTPUT_8BIT:bool={output_8bit};\nconst OUTPUT_SRGB:bool={};\nconst OUTPUT_P3:bool={output_p3};\n\
-                     const OUTPUT_LINEAR:bool={output_linear};\nconst OUTPUT_PQ:bool={output_pq};\nconst OUTPUT_WHITE_SCALE:f32={white_scale:.4};\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-                    format.is_srgb(),
-                    crate::view_color::transform("view_ui_rgb", layer_core::color::RgbSpace::Srgb, color.primaries()),
-                    crate::view_color::transform("view_ui_srgb", color.primaries(), layer_core::color::RgbSpace::Srgb),
-                    crate::view_color::matrix_shader("view_srgb_bt2020", layer_core::color::hdr::srgb_to_bt2020()),
-                    crate::view_color::matrix_shader("view_bt2020_srgb", layer_core::color::hdr::bt2020_to_srgb()),
-                    include_str!("sdr_color.wgsl"),
-                    include_str!("pq.wgsl"),
-                    include_str!("dither.wgsl"),
-                    include_str!("../../../assets/shaders/glass-contrast.wgsl"),
-                    include_str!("backdrop_blur.wgsl"),
-                )
-                .into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(shader_source(format, color).into()),
         });
         let layout = crate::bindings::layout(device, "backdrop blur", &[
             crate::bindings::texture(0, wgpu::ShaderStages::VERTEX_FRAGMENT, true),
@@ -469,6 +971,23 @@ impl Recipes {
         let body_layout = crate::bindings::layout(device, "backdrop contrast body", &[
             crate::bindings::texture_array(1, wgpu::ShaderStages::FRAGMENT, true),
         ]);
+        let rail_layout = crate::bindings::layout(device, "backdrop rail glass", &[
+            crate::bindings::texture(0, wgpu::ShaderStages::FRAGMENT, true),
+            crate::bindings::sampler(1, wgpu::ShaderStages::FRAGMENT, wgpu::SamplerBindingType::Filtering),
+            crate::bindings::texture(3, wgpu::ShaderStages::FRAGMENT, true),
+            crate::bindings::buffer(
+                4,
+                wgpu::ShaderStages::VERTEX_FRAGMENT,
+                wgpu::BufferBindingType::Uniform,
+                true,
+                wgpu::BufferSize::new(RAIL_UNIFORM_SIZE),
+            ),
+        ]);
+        let rail_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("backdrop rail glass"),
+            bind_group_layouts: &[Some(&rail_layout)],
+            immediate_size: 0,
+        });
         let contrast_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("backdrop contrast regions"),
             bind_group_layouts: &[Some(&layout), Some(&body_layout)],
@@ -581,10 +1100,49 @@ impl Recipes {
                 attributes: &FALLBACK_ATTRS,
             }),
             format, Some(keep_alpha));
-        Self { layout, chrome_layout, body_layout, down, up, fill, fill_faded, fill_quarter, fill_chrome, chrome_quarter, region, region_quarter, region_contrast, region_contrast_quarter, up_bodies, fallback, sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+        let rail_shadow = pipeline_in(
+            &rail_pipeline_layout,
+            "backdrop rail shadow",
+            "rail_glass_vertex",
+            "rail_shadow_fragment",
+            &[],
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        );
+        let rail_glass = pipeline_in(
+            &rail_pipeline_layout,
+            "backdrop rail glass",
+            "rail_glass_vertex",
+            "rail_glass_fragment",
+            &[],
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        );
+        Self { layout, chrome_layout, body_layout, rail_layout, raw_srgb_views, down, up, fill, fill_faded, fill_quarter, fill_chrome, chrome_quarter, region, region_quarter, region_contrast, region_contrast_quarter, up_bodies, fallback, rail_shadow, rail_glass, sampler: device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("backdrop blur"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
         }) }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrawStep {
+    NonRailRange(usize, usize),
+    RailGroup(usize),
+}
+
+pub(crate) fn build_draw_schedule(total_regions: usize, rail_group_orders: &[usize]) -> Vec<DrawStep> {
+    let mut steps = Vec::new();
+    let mut cursor = 0usize;
+    for (group_idx, &order) in rail_group_orders.iter().enumerate() {
+        let stop = order.min(total_regions);
+        if cursor < stop {
+            steps.push(DrawStep::NonRailRange(cursor, stop));
+        }
+        steps.push(DrawStep::RailGroup(group_idx));
+        cursor = cursor.max(stop);
+    }
+    if cursor < total_regions {
+        steps.push(DrawStep::NonRailRange(cursor, total_regions));
+    }
+    steps
 }
 
 impl BackdropBlur {
@@ -597,9 +1155,16 @@ impl BackdropBlur {
             return;
         }
         let logical = if turns % 2 == 1 { [target[1] as f32, target[0] as f32] } else { target.map(|v| v as f32) };
-        let scale = [1. / target[0].max(1) as f32, 1. / target[1].max(1) as f32, 0., 0.];
+        let inv_w = 1. / target[0].max(1) as f32;
+        let inv_h = 1. / target[1].max(1) as f32;
+        let turns_f = (turns % 4) as f32;
         let instances: Vec<Fallback> = fallbacks.iter()
-            .map(|(region, color)| Fallback { region: region.rotated(turns, logical), color: *color, target: scale }).collect();
+            .map(|(region, color)| Fallback {
+                region: region.rotated(turns, logical),
+                color: *color,
+                target: [inv_w, inv_h, turns_f, if region.is_rail() { region.contrast[0] } else { 0. }],
+            })
+            .collect();
         let bytes = unsafe { std::slice::from_raw_parts(instances.as_ptr().cast::<u8>(), std::mem::size_of_val(instances.as_slice())) };
         let buffer = wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor {
             label: Some("backdrop glass fallbacks"), contents: bytes, usage: wgpu::BufferUsages::VERTEX,
@@ -612,20 +1177,23 @@ impl BackdropBlur {
 
 impl BackdropBlur {
     pub fn pipelines(&self) -> impl Iterator<Item = &crate::Deferred<wgpu::RenderPipeline>> {
-        [&self.down, &self.up, &self.fill, &self.fill_faded, &self.region, &self.region_contrast, &self.fallback]
+        [&self.down, &self.up, &self.fill, &self.fill_faded, &self.region, &self.region_contrast, &self.fallback, &self.rail_shadow, &self.rail_glass]
             .into_iter().chain(self.fill_chrome.as_ref()).chain(self.up_bodies.as_ref())
     }
     pub fn quarter_pipelines(&self) -> [&crate::Deferred<wgpu::RenderPipeline>; 4] {
         [&self.fill_quarter, &self.region_quarter, &self.region_contrast_quarter, &self.chrome_quarter]
     }
     pub fn from_recipes(device: &crate::PipelineDevice, format: wgpu::TextureFormat, recipes: &Recipes) -> Self {
-        let Recipes { layout, chrome_layout, body_layout, sampler, down, up, fill, fill_faded, fill_quarter, fill_chrome, chrome_quarter, region, region_quarter, region_contrast, region_contrast_quarter, up_bodies, fallback } = recipes;
+        let Recipes { layout, chrome_layout, body_layout, rail_layout, raw_srgb_views, sampler, down, up, fill, fill_faded, fill_quarter, fill_chrome, chrome_quarter, region, region_quarter, region_contrast, region_contrast_quarter, up_bodies, fallback, rail_shadow, rail_glass } = recipes;
+        let rail_uniform_capacity = 2usize;
         Self {
             style: BackdropBlurStyle::default(),
             format,
+            raw_srgb_views: *raw_srgb_views,
             layout: layout.clone(),
             chrome_layout: chrome_layout.clone(),
             body_layout: body_layout.clone(),
+            rail_layout: rail_layout.clone(),
             sampler: sampler.clone(),
             down: down.clone(),
             up: up.clone(),
@@ -640,33 +1208,43 @@ impl BackdropBlur {
             region_contrast_quarter: region_contrast_quarter.clone(),
             up_bodies: up_bodies.clone(),
             fallback: fallback.clone(),
+            rail_shadow: rail_shadow.clone(),
+            rail_glass: rail_glass.clone(),
             uniforms: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("backdrop blur passes"),
                 size: PASS_STRIDE * PASS_SLOTS,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
+            rail_uniform: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("backdrop rail glass uniform"),
+                size: RAIL_UNIFORM_STRIDE * rail_uniform_capacity as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            rail_uniform_capacity,
+            rail_uniform_cache: RailUniformCache::new(),
             passes: Vec::new(),
             cache: None,
+            rail_cache: None,
+            rail_group: None,
+            rail_groups: Vec::new(),
             body: None,
             body_rules: [None; BODY_LAYERS],
             chrome_group: None,
             levels: Vec::new(),
             extent: [0; 2],
+            logical: [0; 2],
             turns: 0,
             regions: Vec::new(),
             placed: Vec::new(),
             drawn: Vec::new(),
             interiors: Vec::new(),
             solid: Vec::new(),
-            valid: Vec::new(),
             hold: false,
-            held: Vec::new(),
-            moving: false,
-            document: None,
+            planner: BlurPlanner::new(),
+            rail_blur: RailBlurState::default(),
             paper_axes: [[0.0; 4]; 2],
-            reprojection: Affine::IDENTITY,
-            age: 0,
             edge_areas: Vec::new(),
             region_buffer: None,
             uploaded: Arc::new(AtomicBool::new(false)),
@@ -691,7 +1269,8 @@ impl BackdropBlur {
         if self.style != style {
             self.style = style;
             self.levels.clear();
-            self.valid.clear();
+            self.planner.valid.clear();
+            self.rail_blur.clear();
             self.uploaded.store(false, Ordering::Release);
         }
     }
@@ -711,29 +1290,27 @@ impl BackdropBlur {
         let drained: Vec<PixelRect> = self.drawn.drain(..).map(|(_, b)| b).collect();
         self.interiors.clear();
         self.solid.clear();
-        self.valid.clear();
-        self.held.clear();
-        self.moving = false;
-        self.document = None;
-        self.reprojection = Affine::IDENTITY;
-        self.age = 0;
+        self.planner.clear_all();
+        self.rail_blur.clear();
+        self.rail_uniform_cache.clear();
         drained
     }
 
     pub fn texture_bytes(&self) -> u64 {
         let cache = self.cache.as_ref().map_or(0, |(tex, _)| crate::texture_bytes(tex));
+        let rail_cache = self.rail_cache.as_ref().map_or(0, |(tex, _)| crate::texture_bytes(tex));
         let body = self.body.as_ref().and_then(|(layers, _)| layers.first())
             .map_or(0, |(view, _)| crate::texture_bytes(view.texture()));
         let levels: u64 = self.levels.iter().map(|(tex, _)| crate::texture_bytes(tex)).sum();
-        cache + body + levels
+        cache + rail_cache + body + levels
     }
 
     pub fn needs_refresh(&self) -> bool {
-        !self.hold && !self.held.is_empty()
+        !self.hold && !self.planner.held.is_empty()
     }
 
     pub fn settling(&self) -> bool {
-        !self.hold && self.moving
+        !self.hold && self.planner.moving
     }
 
     pub fn solid(&self) -> &[PixelRect] {
@@ -744,8 +1321,13 @@ impl BackdropBlur {
         self.frames
     }
 
+    #[cfg(test)]
+    pub(crate) fn rail_cache_texture(&self) -> Option<wgpu::Texture> {
+        self.rail_cache.as_ref().map(|(tex, _)| tex.clone())
+    }
+
     pub fn cached(&self) -> Option<(&wgpu::Texture, Affine)> {
-        self.cache.as_ref().map(|(texture,_)| (texture,self.reprojection))
+        self.cache.as_ref().map(|(texture,_)| (texture,self.planner.reprojection))
     }
 
     fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -762,20 +1344,6 @@ impl BackdropBlur {
             .map(|r| (*r, r.clipped(rect_to_pixels(r.bounds, self.extent, 0.), self.extent)))
             .filter(|(_, b)| !b.is_empty())
             .collect()
-    }
-
-    fn work_for(&self, dirty: &[PixelRect], margin: u32) -> Vec<PixelRect> {
-        let mut work: Vec<PixelRect> = Vec::new();
-        for rect in dirty {
-            let mut area = rect.expand(margin, self.extent);
-            while let Some(i) = work.iter().position(|o| {
-                !o.intersect(area).is_empty() && o.union(area).area() <= o.area() + area.area()
-            }) {
-                area = area.union(work.swap_remove(i));
-            }
-            work.push(area);
-        }
-        work
     }
 
     fn interior(&self, work: PixelRect) -> PixelRect {
@@ -823,6 +1391,9 @@ impl BackdropBlur {
             let cache = texture(quarter);
             let group = self.bind(device, &cache.create_view(&Default::default()));
             self.cache = Some((cache, group));
+            self.rail_cache = None;
+            self.rail_group = None;
+            self.rail_blur.clear();
             let body = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("backdrop contrast bodies"),
                 size: wgpu::Extent3d { width: quarter[0], height: quarter[1], depth_or_array_layers: BODY_LAYERS as u32 },
@@ -841,11 +1412,9 @@ impl BackdropBlur {
                 (view, group)
             }).collect();
             let all = body.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("backdrop contrast bodies"),
-                layout: &self.body_layout,
-                entries: &[wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&all) }],
-            });
+            let group = crate::bindings::group(device, "backdrop contrast bodies", &self.body_layout, [
+                wgpu::BindingResource::TextureView(&all),
+            ]);
             self.body = Some((layers, group));
             self.levels = (2..=levels)
                 .map(|shift| {
@@ -854,7 +1423,7 @@ impl BackdropBlur {
                     (texture, group)
                 })
                 .collect();
-            self.valid.clear();
+            self.planner.valid.clear();
             self.uploaded.store(false, Ordering::Release);
         }
         if self.uploaded.load(Ordering::Acquire) {
@@ -863,7 +1432,7 @@ impl BackdropBlur {
         self.passes.resize(PASS_STRIDE as usize * (QUARTER_PASS_BASE as usize + 9), 0);
         self.passes.fill(0);
         let quarter = self.level_size(2);
-        let (offset, turns, reprojection, paper_axes, body_rules) = (self.style.offset, self.turns as f32, self.reprojection.0, self.paper_axes, self.body_rules);
+        let (offset, turns, reprojection, paper_axes, body_rules) = (self.style.offset, self.turns as f32, self.planner.reprojection.0, self.paper_axes, self.body_rules);
         let ext_f = [extent[0] as f32, extent[1] as f32];
         let write = |passes: &mut [u8], index: u32, target: [u32; 2], source: [u32; 2], uv_origin: [f32; 2], sample_map: [f32; 4], mirror: [f32; 4]| {
             let slot = &mut passes[index as usize * PASS_STRIDE as usize..];
@@ -915,14 +1484,15 @@ impl BackdropBlur {
         self.interiors.clear();
         self.solid.clear();
         let mut edges = Vec::with_capacity(8 * self.placed.len());
+        let mut edge_orders = Vec::with_capacity(8 * self.placed.len());
         let outlines: Vec<PixelRect> = self.placed.iter().map(|region| {
-            if region.shape[1] == 0. { return PixelRect::EMPTY; }
+            if region.shape[1] == 0. || region.is_rail() { return PixelRect::EMPTY; }
             let r = rect_to_pixels(region.bounds, extent, 1.);
             if region.has_clip() { r.intersect(rect_to_pixels(region.clip_rect, extent, 1.)) } else { r }
         }).collect();
         let (mut cross, mut rest, mut next_rest, mut free, mut kept) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (index, region) in self.placed.iter().enumerate() {
-            if region.shape[1] == 0. { continue; }
+            if region.shape[1] == 0. || region.is_rail() { continue; }
             let [x, y, w, h] = region.bounds;
             let round = region.radii.iter().fold(0f32, |a, b| a.max(*b)).ceil() + 1.;
             let lines = |start: f32, size: f32, max: u32| {
@@ -957,6 +1527,7 @@ impl BackdropBlur {
             if region.shape[1] >= 1. { self.solid.extend(&cross); }
             if cross.is_empty() || (region.has_contrast() && body.is_none()) {
                 edges.push(edge(whole));
+                edge_orders.push(index);
                 continue;
             }
             rest.clear();
@@ -976,13 +1547,16 @@ impl BackdropBlur {
                     }
                     std::mem::swap(&mut free, &mut kept);
                 }
-                self.interiors.extend(free.drain(..).map(|f| (f, InteriorFill { body, strength: region.shape[1] })));
+                self.interiors.extend(free.drain(..).map(|f| (f, InteriorFill { body, strength: region.shape[1], order: index })));
             }
-            edges.extend(rest.drain(..).map(edge));
+            for r in rest.drain(..) {
+                edges.push(edge(r));
+                edge_orders.push(index);
+            }
         }
-        self.edge_areas = edges.iter().map(|edge| {
+        self.edge_areas = edges.iter().zip(edge_orders).map(|(edge, order)| {
             let [x, y, w, h] = edge.area;
-            (PixelRect::new(x.floor() as u32, y.floor() as u32, (x + w).ceil() as u32, (y + h).ceil() as u32), edge.region.has_contrast())
+            (PixelRect::new(x.floor() as u32, y.floor() as u32, (x + w).ceil() as u32, (y + h).ceil() as u32), edge.region.has_contrast(), order)
         }).collect();
         if !edges.is_empty() {
             let bytes = unsafe {
@@ -1013,14 +1587,15 @@ impl BackdropBlur {
 
     fn fill_interiors(&self, pass: &mut wgpu::RenderPass, mut areas: Vec<(PixelRect, InteriorFill)>, dyn_offset: u32) {
         areas.sort_by(|(_, a), (_, b)| a.body.cmp(&b.body).then(a.strength.total_cmp(&b.strength)));
-        let mut bound = None;
+        let mut bound: Option<(Option<usize>, f32)> = None;
         for (area, fill) in areas {
-            if bound != Some(fill) {
+            let key = (fill.body, fill.strength);
+            if bound != Some(key) {
                 let Some(group) = self.interior_group(fill.body) else { continue };
                 pass.set_bind_group(0, group, &[dyn_offset]);
                 let strength = f64::from(fill.strength);
                 pass.set_blend_constant(wgpu::Color { r: strength, g: strength, b: strength, a: strength });
-                bound = Some(fill);
+                bound = Some(key);
             }
             pass.set_scissor_rect(area.min_x(), area.min_y(), area.width(), area.height());
             pass.draw(0..3, 0..1);
@@ -1063,7 +1638,7 @@ impl BackdropBlur {
         let allow_admit = self.up_bodies.is_some() && !self.hold && !moved;
         let admitted = assign_body_slots(&mut self.body_rules, &mut placed, allow_admit).contains(&true);
         if admitted {
-            self.valid.clear();
+            self.planner.valid.clear();
         }
         if placed != self.placed {
             self.placed = placed;
@@ -1075,122 +1650,176 @@ impl BackdropBlur {
             self.solid.clear();
             self.levels.clear();
             self.cache = None;
+            self.rail_cache = None;
+            self.rail_group = None;
+            self.rail_groups.clear();
+            self.rail_uniform_cache.clear();
             self.body = None;
-            self.valid.clear();
-            self.held.clear();
-            self.moving = false;
-            self.document = None;
+            self.planner.clear_all();
+            self.rail_blur.clear();
             self.paper_axes = [[0.0; 4]; 2];
             self.extent = [0; 2];
+            self.logical = [0; 2];
             return Ok(false);
         }
+        self.logical = logical;
+        self.rail_groups = compute_rail_groups(&self.regions, logical, turns);
         self.prepare(renderer.device(), uploads, encoder, extent)?;
         let drawn = self.placed_bounds();
         if self.drawn != drawn {
             repaint_changed_regions(&self.drawn, &drawn, repaint);
             self.drawn = drawn;
         }
-        let bounds: Vec<PixelRect> = self.drawn
-            .iter()
-            .map(|(r, b)| match r {
-                _ if r.probes() => b.union(rect_to_pixels(r.probe_rect(), extent, 1.)),
-                _ if r.mesh_id != 0 => *b,
-                _ => b.union(r.clipped(rect_to_pixels(r.probe_rect(), extent, 0.), extent)),
-            })
-            .collect();
+        let mut rail_blur_bounds = Vec::new();
+        let mut non_rail_bounds = Vec::new();
+        for (r, b) in &self.drawn {
+            if r.is_rail() {
+                let adapt_pad = (8.0 * r.shape[3]).ceil() as u32 + 2;
+                rail_blur_bounds.push(b.expand(adapt_pad, extent));
+            } else if r.probes() {
+                non_rail_bounds.push(b.union(rect_to_pixels(r.probe_rect(), extent, 1.)));
+            } else if r.mesh_id != 0 {
+                non_rail_bounds.push(*b);
+            } else {
+                non_rail_bounds.push(b.union(r.clipped(rect_to_pixels(r.probe_rect(), extent, 0.), extent)));
+            }
+        }
         let reach = self.style.reach();
         let document = camera.then(surface_rotation(turns, size));
-        let settled = damage.is_some() && self.document.is_some_and(|d| d != document);
-        if (damage.is_none() && moved && !admitted && self.reproject(uploads, encoder, document, &bounds)?)
-            || (settled && self.hold && self.covers(self.reprojection, &bounds))
-        {
-            self.frames[1] += 1;
-            return Ok(false);
-        }
-        let damage = if settled { None } else { damage };
-        self.age = 0;
-        self.document = Some(document);
         let paper_axes = paper_coverage_axes(document, document_extent, self.style.blur_half_width());
         let axes_changed = self.paper_axes != paper_axes;
-        let reproj_changed = self.reprojection != Affine::IDENTITY;
-        if axes_changed {
-            self.paper_axes = paper_axes;
-            self.patch_pass_field(PAPER_AXES_OFFSET as usize, paper_axes.as_flattened());
-        }
-        if reproj_changed {
-            self.reprojection = Affine::IDENTITY;
+        let cached_surround = self.body_rules.iter().any(|slot| slot.is_some_and(|[_, o]| is_surround_step(o)));
+        let had_main_reproj = self.planner.reprojection != Affine::IDENTITY;
+        let main_plan = if non_rail_bounds.is_empty() {
+            self.planner.clear_all();
+            None
+        } else {
+            Some(self.planner.plan(
+                extent,
+                reach,
+                document,
+                moved,
+                admitted,
+                self.hold,
+                axes_changed,
+                cached_surround,
+                damage,
+                &non_rail_bounds,
+            ))
+        };
+        let rail_work = plan_rail_blur(
+            &mut self.rail_blur,
+            self.rail_cache.is_some(),
+            extent,
+            reach,
+            document,
+            damage,
+            &rail_blur_bounds,
+        );
+        let mut wrote_timestamps = false;
+        let mut total_work_px = 0u64;
+        let mut report_work = false;
+        if let Some(plan) = main_plan {
+            if plan.reprojected {
+                if plan.reproj_changed {
+                    self.patch_pass_field(REPROJECTION_OFFSET as usize, &plan.reprojection.0);
+                    self.upload_passes(uploads, encoder)?;
+                }
+                self.frames[1] += 1;
+            } else {
+                if axes_changed {
+                    self.paper_axes = paper_axes;
+                    self.patch_pass_field(PAPER_AXES_OFFSET as usize, paper_axes.as_flattened());
+                }
+                if plan.reproj_changed {
+                    self.patch_pass_field(REPROJECTION_OFFSET as usize, &plan.reprojection.0);
+                }
+                if axes_changed || plan.reproj_changed {
+                    self.upload_passes(uploads, encoder)?;
+                }
+                report_work = true;
+                total_work_px += plan.work.iter().map(|r| r.area()).sum::<u64>();
+                if plan.work.is_empty() {
+                    if axes_changed {
+                        for (_, bounds) in self.drawn.iter().filter(|(r, _)| r.surround_step()) {
+                            if !repaint.contains(bounds) {
+                                repaint.push(*bounds);
+                            }
+                        }
+                    }
+                    self.frames[1] += 1;
+                } else {
+                    self.frames[0] += 1;
+                    let cache = &self.cache.as_ref().unwrap().0;
+                    self.compute(encoder, &plan.work, cache, true, &viewport, timestamps.clone());
+                    wrote_timestamps = timestamps.is_some();
+                    for b in plan.fresh {
+                        if !repaint.contains(&b) {
+                            repaint.push(b);
+                        }
+                    }
+                    repaint_changed_glass(&self.drawn, extent, &plan.cached, &plan.changed, repaint);
+                }
+            }
+        } else if had_main_reproj {
             self.patch_pass_field(REPROJECTION_OFFSET as usize, &Affine::IDENTITY.0);
-        }
-        if axes_changed || reproj_changed {
             self.upload_passes(uploads, encoder)?;
         }
-        let damage = match damage {
-            None => {
-                self.held.clear();
-                None
-            }
-            Some(damage) if self.hold => {
-                for rect in damage {
-                    merge(&mut self.held, *rect);
-                }
-                Some(Vec::new())
-            }
-            Some(damage) => {
-                let mut all = std::mem::take(&mut self.held);
-                all.extend_from_slice(damage);
-                Some(all)
-            }
-        };
-        let slack = if damage.is_none() && self.moving && !settled { MOTION_SLACK } else { SLACK };
-        self.moving = damage.is_none();
-        let cached_surround = self.body_rules.iter().any(|slot| slot.is_some_and(|[_, o]| is_surround_step(o)));
-        let old = if damage.is_some() && !(axes_changed && cached_surround) { std::mem::take(&mut self.valid) } else { Vec::new() };
-        let cached_before = |b: &PixelRect| old.iter().any(|v| contains(*v, *b));
-        let (local, stale): (Vec<PixelRect>, Vec<PixelRect>) = damage.into_iter().flatten().partition(|d| {
-            bounds.iter().any(|b| cached_before(b) && !d.expand(reach, extent).intersect(*b).is_empty())
-        });
-        let affected: Vec<PixelRect> = local
-            .iter()
-            .flat_map(|d| bounds.iter().map(move |b| d.expand(reach, extent).intersect(b.expand(2, extent))))
-            .filter(|a| !a.is_empty())
-            .collect();
-        let stale: Vec<PixelRect> = stale.iter().map(|d| d.expand(reach, extent)).collect();
-        let mut valid = Vec::with_capacity(old.len());
-        for v in &old {
-            if stale.iter().any(|d| !d.intersect(*v).is_empty()) {
-                valid.extend(bounds.iter().filter(|b| contains(*v, **b)).copied());
-            } else {
-                valid.push(*v);
-            }
-        }
-        let (cached, fresh): (Vec<PixelRect>, Vec<PixelRect>) = bounds.iter().partition(|b| valid.iter().any(|v| contains(*v, **b)));
-        let changed: Vec<PixelRect> = local.iter().map(|d| d.expand(reach, extent)).collect();
-        let whole = self.work_for(&fresh, reach + slack);
-        valid.extend(whole.iter().map(|w| self.interior(*w)).filter(|v| !v.is_empty()));
-        valid.dedup();
-        self.valid = valid;
-        let work: Vec<PixelRect> = whole.into_iter().chain(self.work_for(&affected, reach)).collect();
-        crate::performance_trace::counter(c"Capy backdrop work pixels", work.iter().map(|r| r.area()).sum());
-        if work.is_empty() {
-            if axes_changed {
-                for (_, bounds) in self.drawn.iter().filter(|(r, _)| r.surround_step()) {
-                    if !repaint.contains(bounds) {
-                        repaint.push(*bounds);
+        if !rail_blur_bounds.is_empty() {
+            self.ensure_rail_cache(renderer.device());
+            if !rail_work.is_empty() {
+                report_work = true;
+                total_work_px += rail_work.iter().map(|r| r.area()).sum::<u64>();
+                let rail_ts = if wrote_timestamps { None } else { timestamps.clone() };
+                let rail_cache = &self.rail_cache.as_ref().unwrap().0;
+                self.compute(encoder, &rail_work, rail_cache, false, &viewport, rail_ts.clone());
+                wrote_timestamps |= rail_ts.is_some();
+                for (_, drawn_bounds) in self.drawn.iter().filter(|(r, _)| r.is_rail()) {
+                    if !repaint.contains(drawn_bounds) {
+                        repaint.push(*drawn_bounds);
                     }
                 }
             }
-            self.frames[1] += 1;
-            return Ok(false);
+        } else {
+            self.rail_cache = None;
+            self.rail_group = None;
+            self.rail_uniform_cache.clear();
         }
-        self.frames[0] += 1;
-        self.compute(encoder, &work, viewport, timestamps.clone());
-        for b in fresh {
-            if !repaint.contains(&b) {
-                repaint.push(b);
-            }
+        if report_work {
+            crate::performance_trace::counter(c"Capy backdrop work pixels", total_work_px);
         }
-        repaint_changed_glass(&self.drawn, extent, &cached, &changed, repaint);
-        Ok(timestamps.is_some())
+        Ok(wrote_timestamps)
+    }
+
+    fn ensure_rail_cache(&mut self, device: &wgpu::Device) {
+        if self.rail_cache.is_some() {
+            return;
+        }
+        let quarter = self.level_size(2);
+        let format = self.format;
+        let alt = format.remove_srgb_suffix();
+        let views: &[wgpu::TextureFormat] = if self.raw_srgb_views { &[alt] } else { &[] };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("backdrop rail blur cache"),
+            size: wgpu::Extent3d {
+                width: quarter[0],
+                height: quarter[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: views,
+        });
+        let view = if self.raw_srgb_views {
+            tex.create_view(&wgpu::TextureViewDescriptor { format: Some(alt), ..Default::default() })
+        } else {
+            tex.create_view(&Default::default())
+        };
+        self.rail_cache = Some((tex, view));
+        self.rail_group = None;
     }
 
     fn patch_pass_field(&mut self, offset: usize, values: &[f32]) {
@@ -1209,46 +1838,13 @@ impl BackdropBlur {
         Ok(())
     }
 
-    fn covers(&self, relative: Affine, bounds: &[PixelRect]) -> bool {
-        let beyond = MOTION_SLACK as f32;
-        let [width, height] = self.extent.map(|v| v as f32);
-        bounds.iter().all(|b| {
-            let corners = [[b.min_x(), b.min_y()], [b.max_x(), b.min_y()], [b.min_x(), b.max_y()], [b.max_x(), b.max_y()]]
-                .map(|[x, y]| relative.map(Point { x: x as f32, y: y as f32 }));
-            let (x0, x1) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
-            let (y0, y1) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
-            let low = |edge: u32| if edge == 0 { -beyond } else { edge as f32 };
-            let high = |edge: u32, end: f32| if edge as f32 == end { end + beyond } else { edge as f32 };
-            self.valid.iter().any(|v| {
-                x0 >= low(v.min_x()) && y0 >= low(v.min_y()) && x1 <= high(v.max_x(), width) && y1 <= high(v.max_y(), height)
-            })
-        })
-    }
-
-    fn reproject(&mut self, uploads: &mut crate::Uploads, encoder: &mut wgpu::CommandEncoder, document: Affine, bounds: &[PixelRect]) -> Result<bool, crate::GpuRasterError> {
-        let Some(relative) = self
-            .document
-            .filter(|_| self.age + 1 < REFRESH_FRAMES)
-            .and_then(|cached| Some(document.inverse()?.then(cached)))
-        else {
-            return Ok(false);
-        };
-        if !self.covers(relative, bounds) {
-            return Ok(false);
-        }
-        self.age += 1;
-        self.moving = true;
-        self.reprojection = relative;
-        self.patch_pass_field(REPROJECTION_OFFSET as usize, &relative.0);
-        self.upload_passes(uploads, encoder)?;
-        Ok(true)
-    }
-
     fn compute(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         work: &[PixelRect],
-        viewport: impl Fn(&BackdropBlur, &mut wgpu::RenderPass, PixelRect),
+        target: &wgpu::Texture,
+        write_bodies: bool,
+        viewport: &impl Fn(&BackdropBlur, &mut wgpu::RenderPass, PixelRect),
         timestamps: Option<wgpu::RenderPassTimestampWrites>,
     ) {
         let levels = self.style.levels;
@@ -1314,14 +1910,13 @@ impl BackdropBlur {
             .filter(|i| !i.is_empty())
             .map(|i| i.expand(4, self.extent))
             .collect();
-        let cache = &self.cache.as_ref().unwrap().0;
         let load = if finished.contains(&PixelRect::full(self.extent)) { clear } else { wgpu::LoadOp::Load };
         match (&self.up_bodies, &self.body) {
-            (Some(up_bodies), Some((layers, _))) if self.body_rules.iter().any(Option::is_some) => {
+            (Some(up_bodies), Some((layers, _))) if write_bodies && self.body_rules.iter().any(Option::is_some) => {
                 let bodies: Vec<&wgpu::TextureView> = layers.iter().map(|(view, _)| view).collect();
-                pass(encoder, cache, &bodies, &finished, 2, load, None, &|p, _| filter(up_bodies, &level(3).1, levels - 1, p));
+                pass(encoder, target, &bodies, &finished, 2, load, None, &|p, _| filter(up_bodies, &level(3).1, levels - 1, p));
             }
-            _ => pass(encoder, cache, &[], &finished, 2, load, None, &|p, _| filter(&self.up, &level(3).1, levels - 1, p)),
+            _ => pass(encoder, target, &[], &finished, 2, load, None, &|p, _| filter(&self.up, &level(3).1, levels - 1, p)),
         }
     }
 
@@ -1360,7 +1955,11 @@ impl BackdropBlur {
         };
         let [mut ordinary, mut fused] = [Vec::new(), Vec::new()];
         for (interior, fill) in &self.interiors {
-            let fused_over = if fill.strength < 1. { &[] } else { fused_over };
+            let blocked_by_rail = self.rail_groups.iter().any(|g| {
+                g.order > fill.order
+                    && g.quads.iter().any(|&(_, q)| !rect_to_pixels(q, self.extent, 0.).intersect(*interior).is_empty())
+            });
+            let fused_over = if fill.strength < 1. || blocked_by_rail { &[] } else { fused_over };
             let mut rest = vec![interior.intersect(repaint)];
             rest.retain(|r| !r.is_empty());
             let mut covered = Vec::new();
@@ -1380,11 +1979,21 @@ impl BackdropBlur {
         [ordinary, fused]
     }
 
-    pub fn draw_regions(&self, pass: &mut wgpu::RenderPass, repaint: PixelRect, interiors: Vec<(PixelRect, InteriorFill)>) {
-        if self.drawn.is_empty() || self.cache.is_none() {
+    fn draw_non_rail_range(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        repaint: PixelRect,
+        interiors: &[(PixelRect, InteriorFill)],
+        range: std::ops::Range<usize>,
+    ) {
+        if self.drawn.is_empty() || self.cache.is_none() || range.is_empty() {
             return;
         }
-        let (faded, opaque): (Vec<_>, Vec<_>) = interiors.into_iter().partition(|(_, fill)| fill.strength < 1.);
+        let (faded, opaque): (Vec<_>, Vec<_>) = interiors
+            .iter()
+            .copied()
+            .filter(|(_, fill)| range.contains(&fill.order))
+            .partition(|(_, fill)| fill.strength < 1.);
         for (pipeline, interiors) in [(&self.fill, opaque), (&self.fill_faded, faded)] {
             if !interiors.is_empty() {
                 pass.set_pipeline(pipeline);
@@ -1394,7 +2003,11 @@ impl BackdropBlur {
         pass.set_bind_group(0, &self.cache.as_ref().unwrap().1, &[0]);
         pass.set_scissor_rect(repaint.min_x(), repaint.min_y(), repaint.width(), repaint.height());
         let Some(buffer) = self.region_buffer.as_ref() else { return };
-        let touches = |index: usize| self.edge_areas.get(index).is_some_and(|(area, _)| !area.intersect(repaint).is_empty());
+        let touches = |index: usize| {
+            self.edge_areas
+                .get(index)
+                .is_some_and(|(area, _, order)| range.contains(order) && !area.intersect(repaint).is_empty())
+        };
         let mut start = (0..self.edge_areas.len()).find(|index| touches(*index));
         if start.is_some() {
             pass.set_vertex_buffer(0, buffer.slice(..));
@@ -1402,7 +2015,9 @@ impl BackdropBlur {
         let mut bound = None;
         while let Some(first) = start {
             let contrast = self.edge_areas[first].1;
-            let end = (first..self.edge_areas.len()).find(|index| !touches(*index) || self.edge_areas[*index].1 != contrast).unwrap_or(self.edge_areas.len());
+            let end = (first..self.edge_areas.len())
+                .find(|index| !touches(*index) || self.edge_areas[*index].1 != contrast)
+                .unwrap_or(self.edge_areas.len());
             if bound != Some(contrast) {
                 pass.set_pipeline(if contrast { &self.region_contrast } else { &self.region });
                 if contrast && let Some((_, group)) = &self.body {
@@ -1412,6 +2027,24 @@ impl BackdropBlur {
             }
             pass.draw(0..6, first as u32..end as u32);
             start = (end..self.edge_areas.len()).find(|index| touches(*index));
+        }
+    }
+
+    pub fn draw_regions(&self, pass: &mut wgpu::RenderPass, repaint: PixelRect, interiors: Vec<(PixelRect, InteriorFill)>) {
+        self.draw_non_rail_range(pass, repaint, &interiors, 0..self.placed.len());
+    }
+
+    pub(crate) fn draw_ordered(&self, pass: &mut wgpu::RenderPass, repaint: PixelRect, interiors: Vec<(PixelRect, InteriorFill)>) {
+        if self.rail_groups.is_empty() {
+            self.draw_regions(pass, repaint, interiors);
+            return;
+        }
+        let orders: Vec<usize> = self.rail_groups.iter().map(|g| g.order).collect();
+        for step in build_draw_schedule(self.placed.len(), &orders) {
+            match step {
+                DrawStep::NonRailRange(lo, hi) => self.draw_non_rail_range(pass, repaint, &interiors, lo..hi),
+                DrawStep::RailGroup(idx) => self.draw_rail_group(pass, repaint, idx, &self.rail_glass),
+            }
         }
     }
 
@@ -1491,5 +2124,125 @@ impl BackdropBlur {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(1, chrome_group, &[]);
         self.fill_interiors(pass, areas, 0);
+    }
+
+    pub(crate) fn has_rails(&self) -> bool {
+        !self.rail_groups.is_empty()
+    }
+
+    pub(crate) fn rail_strip_rect(&self) -> Option<(PixelRect, f32)> {
+        compute_rail_strip_rect(
+            &self.rail_groups,
+            self.logical,
+            self.extent,
+            self.turns,
+            RAIL_REFRACTION_MAX_PULL_DP,
+        )
+    }
+
+    pub(crate) fn clear_sharp_rail(&mut self) {
+        self.rail_group = None;
+        self.rail_uniform_cache.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_rails(
+        &mut self,
+        device: &wgpu::Device,
+        uploads: &mut crate::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
+        sharp_tex: &wgpu::Texture,
+        sharp_view: &wgpu::TextureView,
+        valid_strip: PixelRect,
+    ) -> Result<(), crate::GpuRasterError> {
+        if self.rail_groups.is_empty() {
+            return Ok(());
+        }
+        let Some((cache_tex, cache_view)) = &self.rail_cache else {
+            return Ok(());
+        };
+        let quarter = self.level_size(2);
+        let sharp_size = sharp_tex.size();
+        let uniforms = build_rail_uniforms(
+            &self.rail_groups,
+            self.extent,
+            self.turns,
+            valid_strip,
+            [sharp_size.width, sharp_size.height],
+            quarter,
+        );
+        if uniforms.len() > self.rail_uniform_capacity {
+            let cap = uniforms.len().next_power_of_two();
+            self.rail_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("backdrop rail glass uniform"),
+                size: RAIL_UNIFORM_STRIDE * cap as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.rail_uniform_capacity = cap;
+            self.rail_group = None;
+            self.rail_uniform_cache.clear();
+        }
+        if self.rail_group.as_ref().is_none_or(|(c, s, _)| c != cache_tex || s != sharp_tex) {
+            let group = crate::bindings::group(device, "backdrop rail glass", &self.rail_layout, [
+                wgpu::BindingResource::TextureView(cache_view),
+                wgpu::BindingResource::Sampler(&self.sampler),
+                wgpu::BindingResource::TextureView(sharp_view),
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &self.rail_uniform,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(RAIL_UNIFORM_SIZE),
+                }),
+            ]);
+            self.rail_group = Some((cache_tex.clone(), sharp_tex.clone(), group));
+        }
+        if self.rail_uniform_cache.needs_upload(&uniforms) {
+            let stride = RAIL_UNIFORM_STRIDE as usize;
+            let size = std::mem::size_of::<RailGlassUniform>();
+            let mut packed = vec![0u8; uniforms.len() * stride];
+            for (i, u) in uniforms.iter().enumerate() {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts((u as *const RailGlassUniform).cast::<u8>(), size)
+                };
+                packed[i * stride..i * stride + size].copy_from_slice(bytes);
+            }
+            let write = self.rail_uniform_cache.begin_upload(uniforms);
+            uploads.write(encoder, &self.rail_uniform, &packed)?;
+            if let Some(write) = write {
+                write.track_raw(&uploads.device, encoder);
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_rail_group(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        repaint: PixelRect,
+        group_idx: usize,
+        pipeline: &crate::Deferred<wgpu::RenderPipeline>,
+    ) {
+        let Some(rail_group) = self.rail_groups.get(group_idx) else { return };
+        if rail_group.quads.is_empty() || !pipeline.ready() {
+            return;
+        }
+        let Some((_, _, group)) = &self.rail_group else { return };
+        let touches = rail_group
+            .quads
+            .iter()
+            .any(|&(_, q)| !rect_to_pixels(q, self.extent, 0.).intersect(repaint).is_empty());
+        if !touches {
+            return;
+        }
+        pass.set_scissor_rect(repaint.min_x(), repaint.min_y(), repaint.width(), repaint.height());
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[(group_idx as u32) * RAIL_UNIFORM_STRIDE as u32]);
+        pass.draw(0..6, 0..rail_group.quads.len() as u32);
+    }
+
+    pub(crate) fn draw_rail_shadows(&self, pass: &mut wgpu::RenderPass, repaint: PixelRect) {
+        for group_idx in 0..self.rail_groups.len() {
+            self.draw_rail_group(pass, repaint, group_idx, &self.rail_shadow);
+        }
     }
 }

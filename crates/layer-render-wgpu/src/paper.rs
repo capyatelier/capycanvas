@@ -29,7 +29,7 @@ pub(super) fn separated_color(scene: layer_core::authored::SceneView<'_>, workin
 }
 
 pub(super) struct ExportShade {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     pub(super) pipeline: Deferred<wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
 }
@@ -250,7 +250,7 @@ struct Programs {
 }
 
 struct SlopePrograms {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     slope: Deferred<wgpu::RenderPipeline>,
     mip: Deferred<wgpu::RenderPipeline>,
     height_mip: Deferred<wgpu::RenderPipeline>,
@@ -372,7 +372,7 @@ impl Bake {
 }
 
 pub(super) struct Recipes {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     pipeline_layout: wgpu::PipelineLayout,
     sampler: wgpu::Sampler,
     empty_image: wgpu::TextureView,
@@ -814,7 +814,7 @@ impl Papers {
         Ok(true)
     }
 
-    fn group(device: &PipelineDevice, layout: &wgpu::BindGroupLayout, parameters: &[f32; 20], data: &wgpu::Buffer,
+    fn group(device: &PipelineDevice, layout: &crate::bindings::Layout, parameters: &[f32; 20], data: &wgpu::Buffer,
         image: &wgpu::TextureView, sampler: &wgpu::Sampler) -> Result<wgpu::BindGroup, GpuRasterError> {
         let uniform = initialized_buffer(device, &wgpu::util::BufferInitDescriptor {
             label: Some("paper bake parameters"),

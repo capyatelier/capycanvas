@@ -23,8 +23,8 @@ pub(crate) struct Request<'a> {
 
 #[derive(Clone)]
 pub(crate) struct Resample {
-    layouts: [wgpu::BindGroupLayout; 2],
-    mesh_layout: wgpu::BindGroupLayout,
+    layouts: [crate::bindings::Layout; 2],
+    mesh_layout: crate::bindings::Layout,
     pub(super) sampler: wgpu::Sampler,
     meshes: [[Deferred<wgpu::RenderPipeline>; 6]; 2],
     areas: [Deferred<wgpu::ComputePipeline>; 2],

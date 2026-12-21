@@ -120,8 +120,8 @@ impl Plan {
 
 #[derive(Clone)]
 pub(super) struct Pipelines {
-    layout: wgpu::BindGroupLayout,
-    fused_layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
+    fused_layout: crate::bindings::Layout,
     pub reduce: Deferred<wgpu::ComputePipeline>,
     pub fused_reduce: Deferred<wgpu::ComputePipeline>,
 }

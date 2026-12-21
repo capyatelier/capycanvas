@@ -6,7 +6,7 @@ const WORDS: u64 = 1043;
 const SHARDS: u64 = 64;
 
 pub(crate) struct StatisticsPipeline {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     count: Deferred<wgpu::ComputePipeline>,
     fold: Deferred<wgpu::ComputePipeline>,
     resolve: Deferred<wgpu::ComputePipeline>,

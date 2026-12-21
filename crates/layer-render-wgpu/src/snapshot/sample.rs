@@ -3,7 +3,7 @@ use wgpu::util::DeviceExt;
 use layer_core::{ArtworkSample, ArtworkSampleRequest, ArtworkSource};
 
 pub(crate) struct SamplePipeline {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     measure: Deferred<wgpu::ComputePipeline>,
     accumulate: Deferred<wgpu::ComputePipeline>,
 }

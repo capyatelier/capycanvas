@@ -89,6 +89,16 @@ pub struct GlassArcSpec {
     pub round_caps: bool, pub align: StrokeAlign, pub tint: Color, pub contrast: Option<crate::style::ContrastFill>, pub mode: GlassMode,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassRailSpec {
+    pub rect: Rect,
+    pub center_x: f32,
+    pub travel_y: [f32; 2],
+    pub scale: f32,
+    pub tapered: bool,
+    pub thumb_transform: TransformId,
+}
+
 pub struct RetainedLayerScope(ctk_scene::RetainedLayer);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -709,8 +719,9 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         for &(parent, opacity) in &region.effects { self.out.effects.push((effect(parent), opacity)); }
         for cmd in &region.commands {
             let mut cmd = cmd.clone();
-            let (t, c, e) = cmd.properties_mut();
-            (*t, *c, *e) = (transform(*t), c.and_then(|id| clips.get(id.index()).copied()).or(self.clip), effect(*e));
+            cmd.remap_transforms(transform);
+            let (_, c, e) = cmd.properties_mut();
+            (*c, *e) = (c.and_then(|id| clips.get(id.index()).copied()).or(self.clip), effect(*e));
             self.out.list.push(cmd);
         }
     }
@@ -1228,6 +1239,20 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         });
     }
 
+    pub fn glass_rail(&mut self, s: GlassRailSpec) {
+        self.out.list.push(DrawCmd::GlassRail {
+            rect: s.rect,
+            center_x: s.center_x,
+            travel_y: s.travel_y,
+            scale: s.scale,
+            tapered: s.tapered,
+            thumb_transform: s.thumb_transform,
+            transform: self.transform,
+            clip: self.clip,
+            effect: self.effect,
+        });
+    }
+
     pub fn step_area(&mut self, rect: Rect, heights: impl Into<Arc<[f32]>>, color: Color) {
         self.out.list.push(DrawCmd::StepArea { rect, heights: heights.into(), color: color.0,
             transform: self.transform, clip: self.clip, effect: self.effect });
@@ -1576,5 +1601,28 @@ mod tests {
         let side_by_side = shadow_cutout_bands(&[cutout(60., 380., 10., 30.), cutout(10., 380., 10., 30.)], extent);
         assert_eq!(side_by_side.iter().map(|(band, c)| (band.map(|b| (b.x, b.max_x())), c.rect.x)).collect::<Vec<_>>(),
             vec![(Some((0., 40.)), 10.), (Some((40., 100.)), 60.)]);
+    }
+
+    #[test]
+    fn glass_rail_emits_command_and_stays_in_parent_surface() {
+        let pool = StableTransformPool::new();
+        let scene = crate::SceneAssembly::standalone([390.0, 844.0], 2.0, |ctx| {
+            let root = ctx.alloc_transform(&pool, "root", [8.0, 0.0], [1.0, 1.0]);
+            ctx.with_transform(root, |ctx| {
+                let thumb = ctx.alloc_transform(&pool, "thumb", [0.0, -50.0], [1.0, 1.0]);
+                ctx.glass_rail(GlassRailSpec {
+                    rect: Rect::new(-20.0, 200.0, 40.0, 192.0),
+                    center_x: 0.0,
+                    travel_y: [206.667, 385.333],
+                    scale: 40.0 / 36.0,
+                    tapered: true,
+                    thumb_transform: thumb,
+                });
+            });
+        });
+        assert!(matches!(
+            scene.display_list.commands.as_slice(),
+            [DrawCmd::GlassRail { tapered: true, .. }]
+        ));
     }
 }

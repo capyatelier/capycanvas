@@ -172,9 +172,9 @@ impl Pool {
 
 #[derive(Clone)]
 pub(crate) struct Kernel {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     pipeline: Deferred<wgpu::ComputePipeline>,
-    resample_layout: wgpu::BindGroupLayout,
+    resample_layout: crate::bindings::Layout,
     resample: Deferred<wgpu::ComputePipeline>,
 }
 const ALIGNMENT: u64 = 256;

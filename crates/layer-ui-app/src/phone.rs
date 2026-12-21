@@ -1282,11 +1282,18 @@ impl PhoneSlidersComponent {
                     let bind = values[i].0;
                     loc.text(if bind == ToolbarNumericBinding::BrushSize { MessageId::TOOL_CONTROL_GROUP_SIZE } else { bind.label() })
                 });
+                let root_transform = allocator.id_for(PropertyTarget::PhoneSliders);
                 let rects = ctx.state().phone.sliders.rects(&layout, 0.0, ctx.frame().now_ns);
                 let thumbs = [0, 1].map(|i| {
                     let fill = f32::from_bits(values[i].2);
                     let geom = phone_slider_geometry_in(&layout, rects[i]);
-                    out.alloc_transform(allocator, PropertyTarget::SliderThumb(mount, slider_id(i)), geom.thumb_offset(fill), [1.0, 1.0])
+                    out.alloc_transform_with_parent(
+                        allocator,
+                        PropertyTarget::SliderThumb(mount, slider_id(i)),
+                        Some(root_transform),
+                        geom.thumb_offset(fill),
+                        [1.0, 1.0],
+                    )
                 });
                 let entries = [0, 1].map(|i| PhoneSliderMountEntry {
                     binding: values[i].0,
@@ -1307,7 +1314,7 @@ impl PhoneSlidersComponent {
                 let (parts, _) = mount_phone_sliders(out, ComponentKey::PhoneSliders, mount, &theme, &PhoneSlidersContent {
                     layout: &layout,
                     entries,
-                    root_transform: allocator.id_for(PropertyTarget::PhoneSliders),
+                    root_transform,
                     effect: sliders_effect,
                     preview,
                 });

@@ -340,12 +340,12 @@ impl UiImageTarget {
 
 struct PreviewPipeline {
     bounds: Arc<BoundsPipeline>,
-    records: wgpu::BindGroupLayout,
-    write_bounds: wgpu::BindGroupLayout,
-    read_bounds: wgpu::BindGroupLayout,
+    records: crate::bindings::Layout,
+    write_bounds: crate::bindings::Layout,
+    read_bounds: crate::bindings::Layout,
     draw: Deferred<wgpu::RenderPipeline>,
     prepared: std::collections::VecDeque<PreparedPreview>,
-    reduce_layout: wgpu::BindGroupLayout,
+    reduce_layout: crate::bindings::Layout,
     reduce: Deferred<wgpu::ComputePipeline>,
     reduced: std::collections::VecDeque<ReducedLayer>,
     capture: artwork::Capture,
@@ -846,8 +846,8 @@ fn object_grid(extent: [u32; 2]) -> display_mips::Plan {
 
 
 pub(super) struct BoundsPipeline {
-    pub records: wgpu::BindGroupLayout,
-    pub write: wgpu::BindGroupLayout,
+    pub records: crate::bindings::Layout,
+    pub write: crate::bindings::Layout,
     pub measure: Deferred<wgpu::ComputePipeline>,
     empty_selection: wgpu::Buffer,
     sampler: wgpu::Sampler,

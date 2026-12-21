@@ -259,8 +259,8 @@ impl Job {
 }
 
 pub(super) struct SelectionRefiner {
-    layout: wgpu::BindGroupLayout,
-    bounds_layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
+    bounds_layout: crate::bindings::Layout,
     pipelines: [Deferred<wgpu::ComputePipeline>; 5],
     empty: wgpu::Buffer,
     no_scratch: wgpu::Buffer,

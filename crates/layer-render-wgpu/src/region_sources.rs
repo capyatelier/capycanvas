@@ -22,8 +22,8 @@ pub(super) struct RawRegions {
     capture: artwork::Capture,
     /// One capture per tile of a classification batch.
     captured: Vec<(wgpu::Texture, wgpu::TextureView)>,
-    layout: wgpu::BindGroupLayout,
-    cached_layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
+    cached_layout: crate::bindings::Layout,
     seed_pipeline: Deferred<wgpu::ComputePipeline>,
     tonal_pipeline: Deferred<wgpu::ComputePipeline>,
     tonal_cached_pipeline: Deferred<wgpu::ComputePipeline>,

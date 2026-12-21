@@ -724,7 +724,10 @@ fn retained_phone_sheets_menu_slide_and_name_bar_fade_do_not_rebuild_and_bound_d
         let moved = (cur_sheet.x - prev_sheet.x).abs() > 0.5 || (cur_sheet.y - prev_sheet.y).abs() > 0.5;
         let moved_union = prev_sheet.union(cur_sheet).intersect(vp_ls);
         let allowed = elev.shadow_bounds(prev_sheet.union(cur_sheet), false).expand(pad).intersect(vp_ls);
-        let sliders_band = ctk_scene::Rect::new(0.0, 0.0, 120.0, ls.viewport[1]);
+        let sliders_band = match ls.layout().slider_edge {
+            layer_ui::Edge::Right => ctk_scene::Rect::new(ls.viewport[0] - 120.0, 0.0, 120.0, ls.viewport[1]),
+            _ => ctk_scene::Rect::new(0.0, 0.0, 120.0, ls.viewport[1]),
+        };
         if moved && !moved_union.is_empty() {
             open_frames += 1;
             assert!(!built.scene.dirty_rects.is_empty(), "moving open frame must emit nonzero damage");
@@ -744,7 +747,10 @@ fn retained_phone_sheets_menu_slide_and_name_bar_fade_do_not_rebuild_and_bound_d
     ls.now += 1_000 * MS;
     let settled_open = ls.frame();
     let mut prev_close = sheet_glass_rect(&settled_open, ls_open_size).expect("settled landscape Brushes glass");
-    let sliders_band = ctk_scene::Rect::new(0.0, 0.0, 120.0, ls.viewport[1]);
+    let sliders_band = match ls.layout().slider_edge {
+        layer_ui::Edge::Right => ctk_scene::Rect::new(ls.viewport[0] - 120.0, 0.0, 120.0, ls.viewport[1]),
+        _ => ctk_scene::Rect::new(0.0, 0.0, 120.0, ls.viewport[1]),
+    };
     ls.apply([UiAction::Phone { action: PhoneAction::DismissSheet }]);
     let first_close = ls.frame();
     if let Some(r) = sheet_glass_rect(&first_close, ls_open_size) {
@@ -4650,5 +4656,52 @@ fn phone_disc_caption_buttons_match_desktop_backing_hover_and_press_in_light_and
                 );
             }
         }
+    }
+}
+
+#[test]
+fn phone_sliders_emit_glass_rails_with_parented_thumbs_and_respect_transparency_off_and_high_contrast() {
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Illustrator);
+        let built = h.frame();
+        let rails: Vec<_> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::GlassRail { tapered, transform, thumb_transform, .. } => Some((*tapered, *transform, *thumb_transform)),
+            _ => None,
+        }).collect();
+        assert_eq!(rails.len(), 2, "phone viewport {viewport:?} emits two GlassRail commands: {rails:?}");
+        assert!(rails[0].0 && !rails[1].0);
+        for &(_, root_tx, thumb_tx) in &rails {
+            let thumb_node = built.scene.transforms.get(thumb_tx).expect("thumb transform node");
+            assert_eq!(thumb_node.parent, Some(root_tx));
+        }
+
+        let mut off_snap = (*h.snap).clone();
+        {
+            let s = Arc::make_mut(&mut off_snap.settings);
+            s.settings.transparency = layer_ui::Transparency::Off;
+            s.palette = s.settings.palette(s.theme, s.platform, None);
+        }
+        h.snap = Arc::new(off_snap);
+        h.host.update_snapshot(h.snap.clone(), h.now);
+        let off_built = h.frame();
+        assert!(
+            !off_built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::GlassRail { .. })),
+            "Transparency::Off must not emit GlassRail on {viewport:?}"
+        );
+
+        let mut hc_snap = (*h.snap).clone();
+        {
+            let s = Arc::make_mut(&mut hc_snap.settings);
+            s.settings.transparency = layer_ui::Transparency::Medium;
+            s.high_contrast = true;
+            s.palette = s.settings.palette(s.theme, s.platform, None);
+        }
+        h.snap = Arc::new(hc_snap);
+        h.host.update_snapshot(h.snap.clone(), h.now);
+        let hc_built = h.frame();
+        assert!(
+            !hc_built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::GlassRail { .. })),
+            "HighContrast must not emit GlassRail on {viewport:?}"
+        );
     }
 }

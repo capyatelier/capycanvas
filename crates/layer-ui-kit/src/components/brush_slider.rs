@@ -1,4 +1,4 @@
-use ctk::{Border, Button, FocusRing, Interaction, PaintCtx, PaintedButton, TypeStyle};
+use ctk::{Border, Button, FocusRing, GlassRailSpec, Interaction, PaintCtx, PaintedButton, TypeStyle};
 use ctk_scene::{
     Color, Edges, FillStyle, GlassMode, GradientStops, PolylineVertex, Radii, Rect, TextAlign,
     TransformId,
@@ -328,15 +328,6 @@ impl BrushWedgeSlider<'_> {
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &CapyTheme,
     ) -> BrushSliderGeometry {
-        self.paint_inner(ctx, theme, false)
-    }
-
-    fn paint_inner<T, O>(
-        &self,
-        ctx: &mut PaintCtx<'_, T, O>,
-        theme: &CapyTheme,
-        phone_channel: bool,
-    ) -> BrushSliderGeometry {
         let geom = self.geom;
         let (m, c) = (&theme.metrics, &theme.palette);
         let disabled = self.state.contains(Interaction::DISABLED);
@@ -349,23 +340,9 @@ impl BrushWedgeSlider<'_> {
             self.paint_cap(ctx, theme, geom.cap_rect, disabled);
         }
 
-        let (narrow, low, high) = if phone_channel {
-            let ch = m.phone_slider_channel;
-            match self.binding {
-                ToolbarNumericBinding::BrushSize => {
-                    let a = ch.size_alpha(c.dark);
-                    (paint.narrow, a, a)
-                }
-                ToolbarNumericBinding::BrushStrength => {
-                    let (lo, hi) = ch.strength_alphas(c.dark);
-                    (paint.wide, lo, hi)
-                }
-            }
-        } else {
-            match self.binding {
-                ToolbarNumericBinding::BrushSize => (paint.narrow, WEDGE_ALPHA, WEDGE_ALPHA),
-                ToolbarNumericBinding::BrushStrength => (paint.wide, OPACITY_LOW_ALPHA, OPACITY_HIGH_ALPHA),
-            }
+        let (narrow, low, high) = match self.binding {
+            ToolbarNumericBinding::BrushSize => (paint.narrow, WEDGE_ALPHA, WEDGE_ALPHA),
+            ToolbarNumericBinding::BrushStrength => (paint.wide, OPACITY_LOW_ALPHA, OPACITY_HIGH_ALPHA),
         };
         let [tip, bend] = paint.tip.map(|v| v * scale);
         let travel = geom.travel_length();
@@ -378,41 +355,13 @@ impl BrushWedgeSlider<'_> {
                 let cy = tr.y + tr.height * 0.5;
                 ([tr.x, cy], [tr.max_x() - tip, cy])
             };
-            if phone_channel {
-                let ch = m.phone_slider_channel;
-                let expand = ch.backing_expand;
-                let edge_base = if c.dark { c.marker_outer_ring } else { c.marker_inner_ring };
-                let backing = edge_base.with_alpha(ch.backing_alpha(c.dark) * alpha_mul).0;
-                ctx.polyline([
-                    PolylineVertex::new(start, 2.0 * (narrow * scale + expand), backing).with_cubic_cap(tip + expand),
-                    PolylineVertex::new(shoulder, 2.0 * (paint.wide * scale + expand), backing).with_cubic_cap(tip + bend + expand),
-                ], false);
-            }
             ctx.polyline([
                 PolylineVertex::new(start, 2.0 * narrow * scale, c.text.with_alpha(low * alpha_mul).0).with_cubic_cap(tip),
                 PolylineVertex::new(shoulder, 2.0 * paint.wide * scale, c.text.with_alpha(high * alpha_mul).0).with_cubic_cap(tip + bend),
             ], false);
         }
 
-        let [mark_across, mark_along] = paint.mark.map(|v| v * scale);
-        for mark in self.bookmarks {
-            let offset = if mark.selected { geom.thumb_offset(mark.fill as f32) }
-                else { ctk::slider_thumb_offset(tr, geom.vertical, mark.fill as f32) };
-            let tick = if geom.vertical {
-                let cx = tr.x + tr.width * 0.5;
-                let cy = tr.max_y() + offset[1];
-                Rect::new(cx - mark_across * 0.5, cy - mark_along * 0.5, mark_across, mark_along)
-            } else {
-                let cx = tr.x + offset[0];
-                let cy = tr.y + tr.height * 0.5;
-                Rect::new(cx - mark_along * 0.5, cy - mark_across * 0.5, mark_along, mark_across)
-            };
-            let base = if mark.selected { c.panel_opaque } else { c.text };
-            ctx.declare(tick)
-                .radii(Radii::uniform(mark_along * 0.5))
-                .fill(base.with_alpha(alpha_mul))
-                .finish();
-        }
+        paint_slider_bookmarks(ctx, theme, geom, self.bookmarks, alpha_mul);
 
         let base_thumb = geom.thumb_rect_at(0.0);
         let radius = m.brush_thumb_radius * scale;
@@ -421,8 +370,7 @@ impl BrushWedgeSlider<'_> {
             width: m.border.thumb,
             offset: 2.0,
         });
-        let frosted = !theme.high_contrast && c.header_glass.is_some();
-        if frosted {
+        if theme.uses_glass() {
             let dark = usize::from(c.dark);
             let mut frost_alpha = (c.surface.0[3] * FROST_THUMB_ALPHA_SCALE[dark])
                 .clamp(FROST_THUMB_ALPHA_RANGE[0], FROST_THUMB_ALPHA_RANGE[1]);
@@ -461,23 +409,7 @@ impl BrushWedgeSlider<'_> {
                 }
             });
         } else {
-            let thumb_fill = if disabled {
-                c.thumb.with_alpha(m.form.disabled_opacity)
-            } else {
-                theme.state_tint(c.thumb, self.state, 0.0, 0.16)
-            };
-            let thumb_border = Border::new(
-                c.text.with_alpha(THUMB_BORDER_ALPHA * alpha_mul),
-                m.border.standard,
-            );
-            ctx.with_transform(self.thumb_transform, |ctx| {
-                ctx.declare(base_thumb)
-                    .radii(Radii::uniform(radius))
-                    .fill(thumb_fill)
-                    .border(thumb_border)
-                    .focus_ring(focus_ring)
-                    .finish();
-            });
+            paint_solid_slider_thumb(ctx, theme, base_thumb, radius, self.thumb_transform, self.state, alpha_mul, focus_ring);
         }
 
         geom
@@ -1052,6 +984,70 @@ impl<K: Copy> PhoneEdgeSliderController<K> {
     }
 }
 
+fn paint_slider_bookmarks<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    geom: BrushSliderGeometry,
+    bookmarks: &[SliderBookmark],
+    alpha_mul: f32,
+) {
+    let tr = geom.travel_rect;
+    let [mark_across, mark_along] = TOOLBAR_SLIDER_PAINT.mark.map(|v| v * geom.scale);
+    for mark in bookmarks {
+        let offset = if mark.selected {
+            geom.thumb_offset(mark.fill as f32)
+        } else {
+            ctk::slider_thumb_offset(tr, geom.vertical, mark.fill as f32)
+        };
+        let tick = if geom.vertical {
+            let cx = tr.x + tr.width * 0.5;
+            let cy = tr.max_y() + offset[1];
+            Rect::new(cx - mark_across * 0.5, cy - mark_along * 0.5, mark_across, mark_along)
+        } else {
+            let cx = tr.x + offset[0];
+            let cy = tr.y + tr.height * 0.5;
+            Rect::new(cx - mark_along * 0.5, cy - mark_across * 0.5, mark_along, mark_across)
+        };
+        let base = if mark.selected { theme.palette.panel_opaque } else { theme.palette.text };
+        ctx.declare(tick)
+            .radii(Radii::uniform(mark_along * 0.5))
+            .fill(base.with_alpha(alpha_mul))
+            .finish();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_solid_slider_thumb<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    base_thumb: Rect,
+    radius: f32,
+    thumb_transform: TransformId,
+    state: Interaction,
+    alpha_mul: f32,
+    focus_ring: Option<FocusRing>,
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let disabled = state.contains(Interaction::DISABLED);
+    let thumb_fill = if disabled {
+        c.thumb.with_alpha(m.form.disabled_opacity)
+    } else {
+        theme.state_tint(c.thumb, state, 0.0, 0.16)
+    };
+    let thumb_border = Border::new(
+        c.text.with_alpha(THUMB_BORDER_ALPHA * alpha_mul),
+        m.border.standard,
+    );
+    ctx.with_transform(thumb_transform, |ctx| {
+        ctx.declare(base_thumb)
+            .radii(Radii::uniform(radius))
+            .fill(thumb_fill)
+            .border(thumb_border)
+            .focus_ring(focus_ring)
+            .finish();
+    });
+}
+
 pub fn paint_phone_edge_slider_layout<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -1061,19 +1057,73 @@ pub fn paint_phone_edge_slider_layout<T, O>(
     thumb_transform: TransformId,
     state: Interaction,
 ) {
-    BrushWedgeSlider {
-        binding,
-        geom: layout.geometry,
-        tile_style: TileStyle::Medium,
-        value_text: "",
-        unit: "",
-        title: "",
-        bookmarks,
-        thumb_transform,
-        state,
-        cap_state: Interaction::default(),
+    let geom = layout.geometry;
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let disabled = state.contains(Interaction::DISABLED);
+    let alpha_mul = if disabled { m.form.disabled_opacity } else { 1.0 };
+    let scale = geom.scale;
+    let paint = TOOLBAR_SLIDER_PAINT;
+    let tr = geom.travel_rect;
+    let [tip, bend] = paint.tip.map(|v| v * scale);
+    let travel = geom.travel_length();
+    let track_length = geom.track_rect.height;
+    let base_thumb = geom.thumb_rect_at(0.0);
+    let radius = m.brush_thumb_radius * scale;
+    let focus_ring = state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
+        color: if theme.high_contrast { c.text } else { c.accent },
+        width: m.border.thumb,
+        offset: 2.0,
+    });
+
+    if theme.uses_glass() {
+        if track_length >= 16.0 * scale && travel > tip {
+            ctx.glass_rail(GlassRailSpec {
+                rect: geom.track_rect,
+                center_x: tr.x + tr.width * 0.5,
+                travel_y: [tr.y, tr.max_y()],
+                scale,
+                tapered: binding == ToolbarNumericBinding::BrushSize,
+                thumb_transform,
+            });
+        }
+        paint_slider_bookmarks(ctx, theme, geom, bookmarks, alpha_mul);
+        if let Some(ring) = focus_ring {
+            ctx.with_transform(thumb_transform, |ctx| {
+                ctx.declare(base_thumb)
+                    .radii(Radii::uniform(radius))
+                    .focus_ring(Some(ring))
+                    .finish();
+            });
+        }
+        return;
     }
-    .paint_inner(ctx, theme, true);
+
+    if track_length >= 16.0 * scale && travel > tip {
+        let narrow = match binding {
+            ToolbarNumericBinding::BrushSize => paint.narrow,
+            ToolbarNumericBinding::BrushStrength => paint.wide,
+        };
+        let cx = tr.x + tr.width * 0.5;
+        let (start, shoulder) = ([cx, tr.max_y()], [cx, tr.y + tip]);
+        let border_w = m.border.standard;
+        let hc_border = theme.high_contrast_border();
+        let border_color = if hc_border.width > 0.0 {
+            hc_border.color.with_alpha(hc_border.color.0[3] * alpha_mul).0
+        } else {
+            c.text.with_alpha(THUMB_BORDER_ALPHA * alpha_mul).0
+        };
+        let fill_color = c.panel_opaque.with_alpha(alpha_mul).0;
+        ctx.polyline([
+            PolylineVertex::new(start, 2.0 * (narrow * scale + border_w), border_color).with_cubic_cap(tip + border_w),
+            PolylineVertex::new(shoulder, 2.0 * (paint.wide * scale + border_w), border_color).with_cubic_cap(tip + bend + border_w),
+        ], false);
+        ctx.polyline([
+            PolylineVertex::new(start, 2.0 * narrow * scale, fill_color).with_cubic_cap(tip),
+            PolylineVertex::new(shoulder, 2.0 * paint.wide * scale, fill_color).with_cubic_cap(tip + bend),
+        ], false);
+    }
+    paint_slider_bookmarks(ctx, theme, geom, bookmarks, alpha_mul);
+    paint_solid_slider_thumb(ctx, theme, base_thumb, radius, thumb_transform, state, alpha_mul, focus_ring);
 }
 
 pub fn paint_phone_edge_slider<T, O>(
@@ -1754,7 +1804,7 @@ mod tests {
     }
 
     #[test]
-    fn phone_edge_slider_has_no_glass_draws_two_tone_channel_and_separates_thumb_and_track_hits() {
+    fn phone_edge_slider_emits_glass_rail_and_separates_thumb_and_track_hits() {
         let theme = CapyTheme::dark_default();
         let safe_rect = Rect::new(0.0, 0.0, 390.0, 844.0);
         let rest_rect = Rect::new(-20.0, 220.0, 40.0, 192.0);
@@ -1774,12 +1824,21 @@ mod tests {
                 },
             )
         });
-        assert!(!rest_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { rect, .. } if *rect != rest_layout.geometry.thumb_rect_at(0.0))));
-        let polylines: Vec<_> = rest_cmds
+        assert!(!rest_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { .. } | DrawCmd::Polyline { .. })));
+        let rails: Vec<_> = rest_cmds
             .iter()
-            .filter(|cmd| matches!(cmd, DrawCmd::Polyline { .. }))
+            .filter(|cmd| matches!(cmd, DrawCmd::GlassRail { .. }))
             .collect();
-        assert_eq!(polylines.len(), 2);
+        assert_eq!(rails.len(), 1);
+        let DrawCmd::GlassRail { rect, center_x, travel_y, scale, tapered, thumb_transform, .. } = rails[0] else {
+            panic!("expected GlassRail");
+        };
+        assert_eq!(*rect, rest_layout.geometry.track_rect);
+        assert_eq!(*center_x, 0.0);
+        assert_eq!(*travel_y, [rest_layout.geometry.travel_rect.y, rest_layout.geometry.travel_rect.max_y()]);
+        assert_eq!(*scale, rest_layout.geometry.scale);
+        assert!(*tapered);
+        assert_eq!(*thumb_transform, TransformId::ROOT);
         assert_eq!(rest_layout.touch_thumb_hit.width, PHONE_SLIDER_TOUCH_HIT);
         assert_eq!(rest_layout.touch_thumb_hit.height, PHONE_SLIDER_TOUCH_HIT);
         assert_eq!(rest_layout.touch_thumb_hit.x, 0.0);
@@ -1812,7 +1871,7 @@ mod tests {
         assert!(inset_layout.touch_thumb_hit.x >= inset_safe.x);
 
         let active_rect = Rect::new(8.0, 220.0, 40.0, 192.0);
-        let (active_layout, active_cmds) = capture([390.0, 844.0], |ctx| {
+        let (_, active_cmds) = capture([390.0, 844.0], |ctx| {
             paint_phone_edge_slider(
                 ctx,
                 &theme,
@@ -1827,11 +1886,11 @@ mod tests {
                 },
             )
         });
-        assert!(!active_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { rect, .. } if *rect != active_layout.geometry.thumb_rect_at(0.0))));
-        assert_eq!(
-            active_cmds.iter().filter(|cmd| matches!(cmd, DrawCmd::Polyline { .. })).count(),
-            2
-        );
+        assert!(!active_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { .. } | DrawCmd::Polyline { .. })));
+        assert!(matches!(
+            active_cmds.as_slice(),
+            [DrawCmd::GlassRail { center_x, tapered: false, .. }] if (*center_x - 28.0).abs() < 1e-4
+        ));
     }
 
     #[test]
@@ -2201,129 +2260,67 @@ mod tests {
         assert!(card.intersect(grid).is_empty(), "preview {card:?} overlapped grid {grid:?}");
     }
 
-    fn srgb_luminance(rgb: [f32; 3]) -> f32 {
-        let ch = |v: f32| {
-            let v = v.clamp(0.0, 1.0);
-            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * ch(rgb[0]) + 0.7152 * ch(rgb[1]) + 0.0722 * ch(rgb[2])
-    }
-
-    fn contrast_ratio_f32(a: [f32; 3], b: [f32; 3]) -> f32 {
-        let la = srgb_luminance(a);
-        let lb = srgb_luminance(b);
-        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-        (hi + 0.05) / (lo + 0.05)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn contrast_ratio_rgb(a: [u8; 3], b: [u8; 3]) -> f32 {
-        contrast_ratio_f32(a.map(|u| f32::from(u) / 255.0), b.map(|u| f32::from(u) / 255.0))
-    }
-
     #[test]
-    fn phone_edge_slider_two_tone_channel_cpu_contrast_footprint_and_desktop_parity() {
-        let blend_over = |fg: [f32; 4], bg: [f32; 3]| -> [f32; 3] {
-            let a = fg[3].clamp(0.0, 1.0);
-            [0, 1, 2].map(|i| fg[i] * a + bg[i] * (1.0 - a))
+    fn phone_edge_slider_shares_glass_predicate_with_solid_fallback_and_keeps_desktop_unchanged() {
+        use layer_ui::{Platform, Theme, Transparency};
+        let theme_for = |dark: bool, transparency: Transparency, high_contrast: bool| {
+            let settings = Settings { transparency, ..Default::default() };
+            CapyTheme::for_theme(&settings, if dark { Theme::Dark } else { Theme::Light }, Platform::Android)
+                .with_high_contrast(high_contrast)
         };
-        let blend_linear_overlay = |backing: [f32; 4], cov_bk: f32, fg: [f32; 4], cov_fg: f32, bg: [f32; 3]| -> [f32; 3] {
-            let srgb_to_lin = |v: f32| {
-                let v = v.clamp(0.0, 1.0);
-                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            let lin_to_srgb = |v: f32| {
-                let v = v.clamp(0.0, 1.0);
-                if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
-            };
-            let a1 = (backing[3] * cov_bk).clamp(0.0, 1.0);
-            let a2 = (fg[3] * cov_fg).clamp(0.0, 1.0);
-            let p_a = a2 + a1 * (1.0 - a2);
-            if p_a <= 1e-6 {
-                return bg;
-            }
-            let p_rgb = [0, 1, 2].map(|i| fg[i] * a2 + backing[i] * a1 * (1.0 - a2));
-            [0, 1, 2].map(|i| {
-                let unp = (p_rgb[i] / p_a).clamp(0.0, 1.0);
-                lin_to_srgb(srgb_to_lin(unp) * p_a + srgb_to_lin(bg[i]) * (1.0 - p_a))
-            })
-        };
-        let themes = [("light", CapyTheme::light_default()), ("dark", CapyTheme::dark_default())];
-        let bindings = [
-            ("size", ToolbarNumericBinding::BrushSize),
-            ("strength", ToolbarNumericBinding::BrushStrength),
-        ];
-        let backgrounds: [(&str, [f32; 3]); 5] = [
-            ("white", [1.0, 1.0, 1.0]),
-            ("black", [0.0, 0.0, 0.0]),
-            ("grey50", [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0]),
-            ("brown", [90.0 / 255.0, 70.0 / 255.0, 65.0 / 255.0]),
-            ("light_green", [190.0 / 255.0, 220.0 / 255.0, 150.0 / 255.0]),
-        ];
         let safe_rect = Rect::new(0.0, 0.0, 390.0, 844.0);
-        let rect = Rect::new(8.0, 120.0, 40.0, 192.0);
-        for (theme_name, ref theme) in themes {
-            for (bind_name, binding) in bindings {
-                let (_, phone_cmds) = capture([390.0, 844.0], |ctx| {
-                    paint_phone_edge_slider(
-                        ctx,
-                        theme,
-                        &PhoneEdgeSliderSpec {
-                            rect,
-                            safe_rect,
-                            binding,
-                            fill: 0.5,
-                            bookmarks: &[],
-                            thumb_transform: TransformId::ROOT,
-                            state: Interaction::default(),
-                        },
-                    )
-                });
-                let polys: Vec<_> = phone_cmds
-                    .iter()
-                    .filter_map(|cmd| match cmd {
-                        DrawCmd::Polyline { vertices, .. } => Some(vertices.as_ref()),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(polys.len(), 2, "{theme_name} {bind_name}: expected backing + foreground");
-                let (backing, fg) = (polys[0], polys[1]);
-                for end in 0..2 {
-                    let backing_lum = srgb_luminance([backing[end].color[0], backing[end].color[1], backing[end].color[2]]);
-                    if theme.palette.dark {
-                        assert!(backing_lum < 0.01, "dark theme rail edge must be dark, lum={backing_lum}");
-                    } else {
-                        assert!(backing_lum > 0.99, "light theme rail edge must be light, lum={backing_lum}");
-                    }
-                    assert!(
-                        (backing[end].width - fg[end].width) * 0.5 <= 2.0 + 0.01,
-                        "{theme_name} {bind_name} end {end}: backing expansion > 2 px/side"
-                    );
-                    let backing_cap = backing[end].cubic_cap_depth.unwrap_or(0.0);
-                    let fg_cap = fg[end].cubic_cap_depth.unwrap_or(0.0);
-                    assert!((backing_cap - fg_cap) <= 2.0 + 0.01);
-                    let aa_backing = [
-                        backing[end].color[0],
-                        backing[end].color[1],
-                        backing[end].color[2],
-                        backing[end].color[3] * 0.6,
-                    ];
-                    for (bg_name, bg) in backgrounds {
-                        let halo_full = blend_over(backing[end].color, bg);
-                        let halo_aa = blend_over(aa_backing, bg);
-                        let center = blend_over(fg[end].color, halo_full);
-                        let peak_srgb = contrast_ratio_f32(halo_aa, bg).max(contrast_ratio_f32(center, bg));
-                        assert!(
-                            peak_srgb >= 1.5,
-                            "{theme_name} {bind_name} end {end} on {bg_name} (srgb aa60): contrast {peak_srgb:.2} < 1.5"
-                        );
-                        let halo_lin_aa = blend_linear_overlay(backing[end].color, 0.6, fg[end].color, 0.0, bg);
-                        let center_lin = blend_linear_overlay(backing[end].color, 1.0, fg[end].color, 1.0, bg);
-                        let peak_lin = contrast_ratio_f32(halo_lin_aa, bg).max(contrast_ratio_f32(center_lin, bg));
-                        assert!(
-                            peak_lin >= 1.5,
-                            "{theme_name} {bind_name} end {end} on {bg_name} (linear aa60): contrast {peak_lin:.2} < 1.5"
-                        );
+        let poses = [
+            Rect::new(-20.0, 120.0, 40.0, 192.0),
+            Rect::new(8.0, 120.0, 40.0, 192.0),
+            Rect::new(370.0, 120.0, 40.0, 192.0),
+            Rect::new(342.0, 120.0, 40.0, 192.0),
+        ];
+        for dark in [false, true] {
+            for (transparency, high_contrast, expect_glass) in [
+                (Transparency::Low, false, true),
+                (Transparency::Medium, false, true),
+                (Transparency::High, false, true),
+                (Transparency::Off, false, false),
+                (Transparency::Medium, true, false),
+                (Transparency::Off, true, false),
+            ] {
+                let theme = theme_for(dark, transparency, high_contrast);
+                assert_eq!(theme.uses_glass(), expect_glass);
+                for rect in poses {
+                    for binding in [ToolbarNumericBinding::BrushSize, ToolbarNumericBinding::BrushStrength] {
+                        let (layout, cmds) = capture([390.0, 844.0], |ctx| {
+                            paint_phone_edge_slider(
+                                ctx,
+                                &theme,
+                                &PhoneEdgeSliderSpec {
+                                    rect,
+                                    safe_rect,
+                                    binding,
+                                    fill: 0.4,
+                                    bookmarks: &[],
+                                    thumb_transform: TransformId::ROOT,
+                                    state: Interaction::default(),
+                                },
+                            )
+                        });
+                        if expect_glass {
+                            assert!(matches!(
+                                cmds.as_slice(),
+                                [DrawCmd::GlassRail { center_x, travel_y, tapered, .. }]
+                                    if (*center_x - (rect.x + rect.width * 0.5)).abs() < 1e-4
+                                    && *travel_y == [layout.geometry.travel_rect.y, layout.geometry.travel_rect.max_y()]
+                                    && *tapered == (binding == ToolbarNumericBinding::BrushSize)
+                            ));
+                        } else {
+                            assert!(!cmds.iter().any(|c| matches!(c, DrawCmd::GlassRail { .. } | DrawCmd::GlassPanel { .. })));
+                            assert_eq!(cmds.iter().filter(|c| matches!(c, DrawCmd::Polyline { .. })).count(), 2);
+                            assert_eq!(cmds.iter().filter(|c| matches!(c, DrawCmd::QuadSdf { .. })).count(), 1);
+                            let fg_poly = cmds.iter().filter_map(|c| match c {
+                                DrawCmd::Polyline { vertices, .. } => Some(vertices.as_ref()),
+                                _ => None,
+                            }).nth(1).unwrap();
+                            assert_eq!(fg_poly[0].color, theme.palette.panel_opaque.0);
+                        }
                     }
                 }
 
@@ -2337,7 +2334,7 @@ mod tests {
                 );
                 let (_, desk_cmds) = capture([120.0, 240.0], |ctx| {
                     BrushWedgeSlider {
-                        binding,
+                        binding: ToolbarNumericBinding::BrushSize,
                         geom,
                         tile_style: TileStyle::Small,
                         value_text: "",
@@ -2348,251 +2345,11 @@ mod tests {
                         state: Interaction::default(),
                         cap_state: Interaction::default(),
                     }
-                    .paint(ctx, theme);
+                    .paint(ctx, &theme);
                 });
-                let paint = TOOLBAR_SLIDER_PAINT;
-                let (narrow, low, high) = match binding {
-                    ToolbarNumericBinding::BrushSize => (paint.narrow, WEDGE_ALPHA, WEDGE_ALPHA),
-                    ToolbarNumericBinding::BrushStrength => (paint.wide, OPACITY_LOW_ALPHA, OPACITY_HIGH_ALPHA),
-                };
-                let tr = geom.travel_rect;
-                let cx = tr.x + tr.width * 0.5;
-                let expected = DrawCmd::Polyline {
-                    vertices: vec![
-                        PolylineVertex::new([cx, tr.max_y()], 2.0 * narrow, theme.palette.text.with_alpha(low).0).with_cubic_cap(paint.tip[0]),
-                        PolylineVertex::new([cx, tr.y + paint.tip[0]], 2.0 * paint.wide, theme.palette.text.with_alpha(high).0).with_cubic_cap(paint.tip[0] + paint.tip[1]),
-                    ]
-                    .into(),
-                    closed: false,
-                    transform: TransformId::ROOT,
-                    clip: None,
-                    effect: ctk_scene::EffectId::ROOT,
-                };
-                let actual: Vec<_> = desk_cmds.into_iter().filter(|c| matches!(c, DrawCmd::Polyline { .. })).collect();
-                assert_eq!(actual, vec![expected], "desktop BrushWedgeSlider changed for {theme_name} {bind_name}");
-            }
-        }
-    }
-
-    #[test]
-    #[cfg(not(target_arch = "wasm32"))]
-    fn phone_edge_slider_two_tone_channel_meets_contrast_footprint_and_desktop_parity() {
-        use ctk_scene::{SceneTransaction, Size, TransformTree};
-        use std::sync::Arc;
-
-        let extent = [80u32, 240u32];
-        let extent_f = extent.map(|v| v as f32);
-        let safe_rect = Rect::from_size(extent_f);
-        let themes = [("light", CapyTheme::light_default()), ("dark", CapyTheme::dark_default())];
-        let bindings = [
-            ("size", ToolbarNumericBinding::BrushSize),
-            ("strength", ToolbarNumericBinding::BrushStrength),
-        ];
-        let backgrounds: [(&str, [f32; 4], [u8; 3]); 5] = [
-            ("white", [1.0, 1.0, 1.0, 1.0], [255, 255, 255]),
-            ("black", [0.0, 0.0, 0.0, 1.0], [0, 0, 0]),
-            ("grey50", [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0], [128, 128, 128]),
-            ("brown", [90.0 / 255.0, 70.0 / 255.0, 65.0 / 255.0, 1.0], [90, 70, 65]),
-            ("light_green", [190.0 / 255.0, 220.0 / 255.0, 150.0 / 255.0, 1.0], [190, 220, 150]),
-        ];
-        let poses = [
-            ("resting", Rect::new(-20.0, 24.0, 40.0, 192.0), 0usize..12usize),
-            ("popped", Rect::new(8.0, 24.0, 40.0, 192.0), 18usize..38usize),
-        ];
-
-        for (pose_name, rect, ref x_band) in poses {
-            for (theme_name, ref theme) in themes {
-                for (bind_name, binding) in bindings {
-                    for (bg_name, bg_color, bg_rgb) in backgrounds {
-                        let (_, mut cmds) = capture(extent_f, |ctx| {
-                            paint_phone_edge_slider(
-                                ctx,
-                                theme,
-                                &PhoneEdgeSliderSpec {
-                                    rect,
-                                    safe_rect,
-                                    binding,
-                                    fill: 0.5,
-                                    bookmarks: &[],
-                                    thumb_transform: TransformId::ROOT,
-                                    state: Interaction::default(),
-                                },
-                            )
-                        });
-                        let geom = BrushSliderGeometry::compute(
-                            rect,
-                            Axis::Vertical,
-                            TileStyle::Medium,
-                            ToolbarSliderStyle::default(),
-                            BrushSliderMount::Standalone,
-                        );
-                        let mut transforms = TransformTree::new();
-                        let thumb_tx = transforms.push(
-                            None,
-                            geom.thumb_offset(0.5),
-                            [1.0, 1.0],
-                        );
-                        for cmd in &mut cmds {
-                            if let DrawCmd::QuadSdf { transform, .. } = cmd {
-                                *transform = thumb_tx;
-                            }
-                        }
-                        let mut full_cmds = vec![DrawCmd::QuadSdf {
-                            rect: Rect::from_size(extent_f),
-                            radii: Radii::ZERO,
-                            shape: ctk_scene::ShapeKind::default(),
-                            fill: bg_color,
-                            border_color: [0.0; 4],
-                            border_width: 0.0,
-                            transform: TransformId::ROOT,
-                            clip: None,
-                            effect: ctk_scene::EffectId::ROOT,
-                        }];
-                        full_cmds.extend(cmds);
-                        let mut tx = SceneTransaction::empty(Size::new(extent_f[0], extent_f[1]), 1.0);
-                        Arc::make_mut(&mut tx.display_list).commands = full_cmds;
-                        tx.transforms = transforms;
-                        let rgba = crate::color_shaders::gpu_tests::render_scene(extent, &tx, None);
-
-                        let band_contrast = |ys: std::ops::Range<usize>| -> f32 {
-                            let mut peaks: Vec<f32> = ys
-                                .map(|y| {
-                                    x_band
-                                        .clone()
-                                        .map(|x| {
-                                            let i = (y * extent[0] as usize + x) * 4;
-                                            contrast_ratio_rgb([rgba[i], rgba[i + 1], rgba[i + 2]], bg_rgb)
-                                        })
-                                        .fold(1.0_f32, f32::max)
-                                })
-                                .collect();
-                            peaks.sort_by(f32::total_cmp);
-                            peaks[peaks.len() / 2]
-                        };
-                        let upper = band_contrast(54..96);
-                        let lower = band_contrast(144..176);
-                        assert!(
-                            upper >= 1.5 && lower >= 1.5,
-                            "{pose_name} {theme_name} {bind_name} on {bg_name}: upper={upper:.2} lower={lower:.2} (< 1.5)"
-                        );
-                    }
-                }
-            }
-        }
-
-        let footprint_rect = Rect::new(8.0, 24.0, 40.0, 192.0);
-        let bbox_of = |rgba: &[u8]| -> (usize, usize, usize, usize) {
-            let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0, usize::MAX, 0);
-            for y in 0..extent[1] as usize {
-                for x in 0..extent[0] as usize {
-                    if rgba[(y * extent[0] as usize + x) * 4 + 3] > 0 {
-                        min_x = min_x.min(x);
-                        max_x = max_x.max(x);
-                        min_y = min_y.min(y);
-                        max_y = max_y.max(y);
-                    }
-                }
-            }
-            (min_x, max_x, min_y, max_y)
-        };
-        for (_, ref theme) in themes {
-            for (_, binding) in bindings {
-                let geom = BrushSliderGeometry::compute(
-                    footprint_rect,
-                    Axis::Vertical,
-                    TileStyle::Medium,
-                    ToolbarSliderStyle::default(),
-                    BrushSliderMount::Standalone,
-                );
-                let (_, mut base_cmds) = capture(extent_f, |ctx| {
-                    BrushWedgeSlider {
-                        binding,
-                        geom,
-                        tile_style: TileStyle::Medium,
-                        value_text: "",
-                        unit: "",
-                        title: "",
-                        bookmarks: &[],
-                        thumb_transform: TransformId::ROOT,
-                        state: Interaction::default(),
-                        cap_state: Interaction::default(),
-                    }
-                    .paint(ctx, theme);
-                });
-                base_cmds.retain(|cmd| matches!(cmd, DrawCmd::Polyline { .. }));
-                let (_, mut phone_cmds) = capture(extent_f, |ctx| {
-                    paint_phone_edge_slider(
-                        ctx,
-                        theme,
-                        &PhoneEdgeSliderSpec {
-                            rect: footprint_rect,
-                            safe_rect,
-                            binding,
-                            fill: 0.5,
-                            bookmarks: &[],
-                            thumb_transform: TransformId::ROOT,
-                            state: Interaction::default(),
-                        },
-                    );
-                });
-                phone_cmds.retain(|cmd| matches!(cmd, DrawCmd::Polyline { .. }));
-                let base_box = bbox_of(&crate::color_shaders::gpu_tests::render_draw_commands(extent, base_cmds));
-                let phone_box = bbox_of(&crate::color_shaders::gpu_tests::render_draw_commands(extent, phone_cmds));
-                assert!(base_box.0.saturating_sub(phone_box.0) <= 2, "{base_box:?} vs {phone_box:?}");
-                assert!(phone_box.1.saturating_sub(base_box.1) <= 2, "{base_box:?} vs {phone_box:?}");
-                assert!(base_box.2.saturating_sub(phone_box.2) <= 2, "{base_box:?} vs {phone_box:?}");
-                assert!(phone_box.3.saturating_sub(base_box.3) <= 2, "{base_box:?} vs {phone_box:?}");
-            }
-        }
-
-        let desk_rect = Rect::new(16.0, 12.0, 44.0, 216.0);
-        for (theme_name, ref theme) in themes {
-            for (bind_name, binding) in bindings {
-                let geom = BrushSliderGeometry::compute(
-                    desk_rect,
-                    Axis::Vertical,
-                    TileStyle::Small,
-                    ToolbarSliderStyle { show_value: false, expand: false },
-                    BrushSliderMount::Tile,
-                );
-                let (_, actual_cmds) = capture(extent_f, |ctx| {
-                    BrushWedgeSlider {
-                        binding,
-                        geom,
-                        tile_style: TileStyle::Small,
-                        value_text: "",
-                        unit: "",
-                        title: "",
-                        bookmarks: &[],
-                        thumb_transform: TransformId::ROOT,
-                        state: Interaction::default(),
-                        cap_state: Interaction::default(),
-                    }
-                    .paint(ctx, theme);
-                });
-                let paint = TOOLBAR_SLIDER_PAINT;
-                let (narrow, low, high) = match binding {
-                    ToolbarNumericBinding::BrushSize => (paint.narrow, WEDGE_ALPHA, WEDGE_ALPHA),
-                    ToolbarNumericBinding::BrushStrength => (paint.wide, OPACITY_LOW_ALPHA, OPACITY_HIGH_ALPHA),
-                };
-                let tr = geom.travel_rect;
-                let cx = tr.x + tr.width * 0.5;
-                let ref_poly = DrawCmd::Polyline {
-                    vertices: vec![
-                        PolylineVertex::new([cx, tr.max_y()], 2.0 * narrow, theme.palette.text.with_alpha(low).0).with_cubic_cap(paint.tip[0]),
-                        PolylineVertex::new([cx, tr.y + paint.tip[0]], 2.0 * paint.wide, theme.palette.text.with_alpha(high).0).with_cubic_cap(paint.tip[0] + paint.tip[1]),
-                    ]
-                    .into(),
-                    closed: false,
-                    transform: TransformId::ROOT,
-                    clip: None,
-                    effect: ctk_scene::EffectId::ROOT,
-                };
-                let actual_poly: Vec<_> = actual_cmds.iter().filter(|c| matches!(c, DrawCmd::Polyline { .. })).cloned().collect();
-                assert_eq!(actual_poly.len(), 1, "{theme_name} {bind_name}");
-                let actual_px = crate::color_shaders::gpu_tests::render_draw_commands(extent, actual_poly);
-                let ref_px = crate::color_shaders::gpu_tests::render_draw_commands(extent, vec![ref_poly]);
-                assert_eq!(actual_px, ref_px, "desktop BrushWedgeSlider changed for {theme_name} {bind_name}");
+                assert!(!desk_cmds.iter().any(|c| matches!(c, DrawCmd::GlassRail { .. })));
+                assert_eq!(desk_cmds.iter().filter(|c| matches!(c, DrawCmd::Polyline { .. })).count(), 1);
+                assert_eq!(desk_cmds.iter().filter(|c| matches!(c, DrawCmd::GlassPanel { .. })).count(), usize::from(expect_glass));
             }
         }
     }

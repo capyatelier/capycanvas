@@ -90,7 +90,7 @@ pub use overlay::{
     ToastBanner, TooltipContent, TooltipPhase, TooltipPopup, TooltipRow, dialog_key, toast_banner_rect,
 };
 pub use paint::{
-    ActiveScroll, Element, GlassArcSpec, MotionContent, MotionStandIn, PaintCtx, RetainedLayerScope, RingArcSpec,
+    ActiveScroll, Element, GlassArcSpec, GlassRailSpec, MotionContent, MotionStandIn, PaintCtx, RetainedLayerScope, RingArcSpec,
     ScrollGuard, ScrollScope, ScrollSpec,
 };
 pub use placement::{Placement, PlacementAlign, PlacementRequest, PlacementSide, place_anchored};

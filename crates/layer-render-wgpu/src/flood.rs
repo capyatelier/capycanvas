@@ -14,7 +14,7 @@ const FLOOD_WINDOW: u32 = 512;
 const PARAMETER_BYTES: u64 = 96;
 
 pub(super) struct Flood {
-    layout: wgpu::BindGroupLayout,
+    layout: crate::bindings::Layout,
     pipelines: std::collections::HashMap<&'static str, Deferred<wgpu::ComputePipeline>>,
     labels: Option<wgpu::Buffer>,
     capacity: u64,
