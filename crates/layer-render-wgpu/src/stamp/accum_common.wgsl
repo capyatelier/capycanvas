@@ -1,9 +1,3 @@
-override ACCUM_ORDERED: bool = false;
-override ACCUM_SHARP: bool = false;
-override ACCUM_DIRECT: bool = false;
-
-fn grain_sharp(flags: u32) -> bool { return ACCUM_SHARP; }
-
 struct CompactDab {
     c_ax: vec4<f32>,
     ay_packed: vec4<u32>,
@@ -41,9 +35,7 @@ struct AccumUniform {
 @group(0) @binding(1) var<storage, read> jobs: array<TileJob>;
 @group(0) @binding(2) var<storage, read> dab_buf: array<vec4<u32>>;
 @group(1) @binding(0) var tip_tex: texture_2d_array<f32>;
-@group(1) @binding(1) var grain_tex: texture_2d<f32>;
 @group(1) @binding(2) var tip_sampler: sampler;
-@group(1) @binding(3) var grain_sampler: sampler;
 @group(1) @binding(4) var<uniform> frame: AccumUniform;
 
 fn load_compact_dab(i: u32) -> CompactDab {

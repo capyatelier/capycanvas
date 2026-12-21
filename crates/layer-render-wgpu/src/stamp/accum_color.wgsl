@@ -1,3 +1,4 @@
+override ACCUM_DIRECT: bool = false;
 override ACCUM_FAST: bool = false;
 
 fn sample_color_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {

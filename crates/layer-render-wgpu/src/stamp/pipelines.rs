@@ -516,6 +516,14 @@ fn direct_dither(a: u32, b: u32, c: u32) -> f32 {
 }
 "#;
 
+const ACCUM_GRAIN_OVERRIDES: &str = r#"
+override ACCUM_ORDERED: bool = false;
+override ACCUM_SHARP: bool = false;
+@group(1) @binding(1) var grain_tex: texture_2d<f32>;
+@group(1) @binding(3) var grain_sampler: sampler;
+fn grain_sharp(flags: u32) -> bool { return ACCUM_SHARP; }
+"#;
+
 const ACCUM_GRAIN_SAMPLE: &str = r#"
 fn sample_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {
     let p = world + frame.grain_tile.zw;
@@ -611,16 +619,37 @@ pub(crate) const RESOLVE_FAST_BIT: u16 = RESOLVE_ORDERED << 1;
 pub(crate) const RESOLVE_PACKED: u16 = RESOLVE_FAST_BIT << 1;
 const FAST_MODES: [StorageMode; 2] = [StorageMode::Scalar, StorageMode::ColorSdr];
 
+fn accum_mode_used(mode: StorageMode) -> usize {
+    match mode {
+        StorageMode::Scalar => ACCUM_ORDERED | ACCUM_SHARP,
+        StorageMode::ReducedSingle | StorageMode::ReducedAnchor4 => 0,
+        _ => ACCUM_VARIANTS - 1,
+    }
+}
+
+fn accum_constants(used: usize, variant: usize, fast: bool) -> Vec<(&'static str, f64)> {
+    let mut constants = Vec::new();
+    for (bit, name) in [
+        (ACCUM_ORDERED, "ACCUM_ORDERED"),
+        (ACCUM_SHARP, "ACCUM_SHARP"),
+        (ACCUM_DIRECT, "ACCUM_DIRECT"),
+    ] {
+        if used & bit != 0 && variant & bit != 0 {
+            constants.push((name, 1.0));
+        }
+    }
+    if fast {
+        constants.push(("ACCUM_FAST", 1.0));
+    }
+    constants
+}
+
 fn accum_variants(
     device: &PipelineDevice, label: String, layout: &wgpu::PipelineLayout,
     shader: &Deferred<wgpu::ShaderModule>, used: usize, fast: bool,
 ) -> [Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS] {
-    let flag = |v: usize, bit: usize| f64::from(u8::from(v & bit != 0));
     let built: Vec<_> = (0..=used).map(|v| {
-        let mut constants = vec![
-            ("ACCUM_ORDERED", flag(v, ACCUM_ORDERED)), ("ACCUM_SHARP", flag(v, ACCUM_SHARP)), ("ACCUM_DIRECT", flag(v, ACCUM_DIRECT)),
-        ];
-        if fast { constants.push(("ACCUM_FAST", 1.0)); }
+        let constants = accum_constants(used, v, fast);
         Deferred::specialized(device, format!("{label} {v}"), layout, shader, "main", constants)
     }).collect();
     std::array::from_fn(|v| built[v & used].clone())
@@ -631,8 +660,8 @@ fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode) -> String {
     let common = [include_str!("accum_common.wgsl"), include_str!("tip.wgsl")];
     match mode {
         StorageMode::Scalar => compose_wgsl(&[
-            &sel_g2, common[0], common[1], include_str!("grain.wgsl"), ACCUM_GRAIN_SAMPLE,
-            include_str!("accum_scalar.wgsl"),
+            &sel_g2, common[0], ACCUM_GRAIN_OVERRIDES, common[1], include_str!("grain.wgsl"),
+            ACCUM_GRAIN_SAMPLE, include_str!("accum_scalar.wgsl"),
         ]).into_owned(),
         StorageMode::ReducedSingle => {
             compose_wgsl(&[common[0], common[1], include_str!("accum_reduced_single.wgsl")]).into_owned()
@@ -648,8 +677,9 @@ fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode) -> String {
             };
             compose_wgsl(&[
                 &working_color::source(space), include_str!("../blend_codes.wgsl"),
-                include_str!("../blend_modes.wgsl"), &sel_g2, io, common[0], common[1],
-                include_str!("grain.wgsl"), DIRECT_PACK_WGSL, ACCUM_GRAIN_SAMPLE, include_str!("accum_color.wgsl"),
+                include_str!("../blend_modes.wgsl"), &sel_g2, io, common[0], ACCUM_GRAIN_OVERRIDES,
+                common[1], include_str!("grain.wgsl"), DIRECT_PACK_WGSL, ACCUM_GRAIN_SAMPLE,
+                include_str!("accum_color.wgsl"),
             ]).into_owned()
         }
     }
@@ -1106,11 +1136,7 @@ impl StampPipelines {
             Deferred::wgsl(device, "stamp accum", accum_wgsl(space, mode))
         });
         let accum = std::array::from_fn(|i| {
-            let used = match modes[i] {
-                StorageMode::Scalar => ACCUM_ORDERED | ACCUM_SHARP,
-                StorageMode::ReducedSingle | StorageMode::ReducedAnchor4 => 0,
-                _ => ACCUM_VARIANTS - 1,
-            };
+            let used = accum_mode_used(modes[i]);
             accum_variants(device, format!("stamp accum {:?}", modes[i]), &accum_pl_layout, &accum_shaders[i], used, false)
         });
         let accum_color_fast = accum_variants(
@@ -1475,6 +1501,116 @@ mod tests {
                     array_locals.is_empty(),
                     "wet_deposit variant {variant} ({space:?}) must not keep array locals: {array_locals:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_pipeline_constants_only_target_entry_point_overrides() {
+        use std::collections::BTreeSet;
+
+        let check = |label: &str, src: &str, constants: &[(&str, f64)]| {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{label}: parse failed: {e}"));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{label}: validate failed: {e}"));
+            let declared: BTreeSet<String> = module
+                .overrides
+                .iter()
+                .filter_map(|(_, o)| o.name.clone())
+                .collect();
+            let mut reachable = module.clone();
+            reachable.entry_points.retain(|ep| ep.name == "main");
+            assert_eq!(reachable.entry_points.len(), 1, "{label}: missing main");
+            naga::compact::compact(&mut reachable, naga::compact::KeepUnused::No);
+            let live: BTreeSet<String> = reachable
+                .overrides
+                .iter()
+                .filter_map(|(_, o)| o.name.clone())
+                .collect();
+            assert_eq!(
+                declared, live,
+                "{label}: shader declares overrides unreachable from main (declared={declared:?}, reachable={live:?})"
+            );
+            for &(name, _) in constants {
+                assert!(
+                    live.contains(name),
+                    "{label}: pipeline supplies override `{name}` not reachable from main (reachable={live:?})"
+                );
+            }
+            let map: naga::back::PipelineConstants = constants
+                .iter()
+                .map(|&(name, value)| (name.to_owned(), value))
+                .collect();
+            naga::back::pipeline_constants::process_overrides(
+                &module,
+                &info,
+                Some((naga::ShaderStage::Compute, "main")),
+                &map,
+            )
+            .unwrap_or_else(|e| panic!("{label}: process_overrides failed for {constants:?}: {e:?}"));
+        };
+
+        for mode in [
+            StorageMode::Scalar,
+            StorageMode::ColorSdr,
+            StorageMode::ColorHdr16,
+            StorageMode::ColorF32,
+            StorageMode::ReducedSingle,
+            StorageMode::ReducedAnchor4,
+        ] {
+            let src = accum_wgsl(layer_core::color::RgbSpace::Srgb, mode);
+            let used = accum_mode_used(mode);
+            for variant in 0..=used {
+                let constants = accum_constants(used, variant, false);
+                if mode.is_reduced() {
+                    assert!(
+                        constants.is_empty(),
+                        "{mode:?} {variant} must not supply pipeline constants: {constants:?}"
+                    );
+                }
+                if mode == StorageMode::Scalar {
+                    assert!(
+                        !constants.iter().any(|&(name, _)| name == "ACCUM_DIRECT"),
+                        "Scalar {variant} must not supply ACCUM_DIRECT: {constants:?}"
+                    );
+                }
+                check(&format!("stamp accum {mode:?} {variant}"), &src, &constants);
+            }
+        }
+        let color_sdr = accum_wgsl(layer_core::color::RgbSpace::Srgb, StorageMode::ColorSdr);
+        for variant in 0..=ACCUM_ORDERED {
+            let constants = accum_constants(ACCUM_ORDERED, variant, true);
+            check(&format!("stamp accum color fast {variant}"), &color_sdr, &constants);
+        }
+        check("stamp accum signed", &accum_signed_wgsl(), &[]);
+        let sampling = crate::pipeline_device::float_sampling_wgsl(true);
+        for out in [ResolveOut::Rgba32Float, ResolveOut::Rgba16Float] {
+            for mode in [
+                StorageMode::Scalar,
+                StorageMode::ColorSdr,
+                StorageMode::ColorHdr16,
+                StorageMode::ColorF32,
+                StorageMode::ReducedSingle,
+                StorageMode::ReducedAnchor4,
+            ] {
+                let src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, mode, out);
+                check(&format!("stamp resolve {mode:?}"), &src, &[]);
+            }
+            let f32_src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, StorageMode::ColorF32, out);
+            check("stamp resolve packed", &f32_src, &[("RESOLVE_ROUTE", 1.0)]);
+            check("stamp resolve direct", &f32_src, &[("RESOLVE_ROUTE", 3.0)]);
+            for mode in SECOND_MODES {
+                let src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, mode, out);
+                check(&format!("stamp resolve ordered {mode:?}"), &src, &[("RESOLVE_ROUTE", 2.0)]);
+            }
+            for mode in FAST_MODES {
+                let src = resolve_wgsl(layer_core::color::RgbSpace::Srgb, sampling, mode, out);
+                check(&format!("stamp resolve fast {mode:?}"), &src, &[("RESOLVE_FAST", 1.0)]);
             }
         }
     }
