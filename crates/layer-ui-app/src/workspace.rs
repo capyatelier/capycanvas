@@ -462,7 +462,21 @@ impl WorkspaceController {
         let target = hit.and_then(|h| layout.parts.workspace(h));
         let on_phone_grip = matches!(target, Some(P::PhoneSheetGrip { .. }))
             || (matches!(target, Some(P::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
-                && crate::phone::sheet_title_drag_hit(state, layout, ev.pos, layer_ui_kit::CAPY_METRICS.form.header_height));
+                && {
+                    let scaled_header = state.snapshot.as_deref().is_some_and(|s| {
+                        s.customization.drawer.as_ref().is_some_and(|d| {
+                            d.uses_phone_list_scale()
+                                && (!d.is_picker()
+                                    || s.brush_settings.as_deref().is_none_or(|v| v.page == layer_ui::LibraryPage::Library))
+                        })
+                    });
+                    let header_h = if scaled_header {
+                        layer_ui::PhoneLayout::drawer_scale().header_height()
+                    } else {
+                        layer_ui_kit::CAPY_METRICS.form.header_height
+                    };
+                    crate::phone::sheet_title_drag_hit(state, layout, ev.pos, header_h)
+                });
         if state.phone.sheet.is_held() || on_phone_grip {
             return crate::phone::handle_sheet_grip_pointer(state, layout, ev, on_phone_grip, false);
         }

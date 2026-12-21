@@ -42,8 +42,11 @@ divider lines grow across their allocated slot with the shared end insets.
   preview/card rows keep their height and take the same radius; Layers rows
   stay full width and square, at least 40px tall), padding is
   `(8 * k).round()` (8/12/16px; 8/11/13px title bar), and the drawer corner is
-  `row_radius + padding` (26/39/52px; 26/35/43px title bar). Column-rail and
-  phone drawers stay unscaled.
+  `row_radius + padding` (26/39/52px; 26/35/43px title bar). Phone slide-up
+  sheets share the 48px phone tile's 35px outer corner (or larger to follow
+  hardware screen corners) and single 11px padding, while scaling list rows and
+  headers only for list-row sheets (Brushes, Filters/Adjustments, Select,
+  Command search). Column-rail drawers stay unscaled.
 - **Panel controls** (buttons, entries, dropdowns, segmented choices and list
   highlights) use the shared 13px control radius. Compact panel content has one
   8px inset; the control radius is independent of that inset. Controls 26px tall

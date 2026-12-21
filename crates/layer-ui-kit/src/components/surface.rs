@@ -653,6 +653,15 @@ fn drawer_body_heights(
 ) -> [f32; 2] {
     let page = drawer.page_panel(panel);
     let floor = drawer.body_minimum_height_for(panel, metrics.drawer.tile_scale);
+    let extra_history = if page == Panel::Palettes {
+        palettes_extra_history_height(
+            palettes_drawer_width(drawer, metrics, placed_width),
+            metrics,
+            content.palette_history_expanded,
+        )
+    } else {
+        0.0
+    };
     if page != Panel::Color
         && let (Some(scale), Some(measure)) = (metrics.drawer.tile_scale, content.panel_measure)
     {
@@ -674,7 +683,7 @@ fn drawer_body_heights(
                     .filter(|s| s.unit_height > 0.0)
                     .map_or(natural, |s| (s.fixed_height + s.unit_height).min(natural))
             };
-            return [least.min(natural).max(floor), natural.max(floor)];
+            return [(least + extra_history).min(natural + extra_history).max(floor), (natural + extra_history).max(floor)];
         }
     }
     let [least, natural] = if page == Panel::Properties
@@ -745,15 +754,6 @@ fn drawer_body_heights(
                 }
                 [metrics.drawer_scaled(m.minimum_content_height()), metrics.drawer_scaled(m.content_height)]
             })
-    };
-    let extra_history = if page == Panel::Palettes {
-        palettes_extra_history_height(
-            palettes_drawer_width(drawer, metrics, placed_width),
-            metrics,
-            content.palette_history_expanded,
-        )
-    } else {
-        0.0
     };
     [(least + extra_history).min(natural + extra_history).max(floor), (natural + extra_history).max(floor)]
 }

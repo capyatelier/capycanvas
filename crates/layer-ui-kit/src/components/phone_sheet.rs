@@ -127,19 +127,25 @@ pub struct EdgeSheetSample {
     footer_height: f32,
 }
 
-fn grip_padding(edge: Edge, show_grip: bool) -> [f32; 4] {
-    if !show_grip {
-        return [0.0; 4];
-    }
-    match edge {
-        Edge::Bottom => [0.0, EDGE_SHEET_GRIP_HIT_DEPTH, 0.0, 0.0],
-        Edge::Top => [0.0, 0.0, 0.0, EDGE_SHEET_GRIP_HIT_DEPTH],
-        Edge::Right => [EDGE_SHEET_GRIP_HIT_DEPTH, 0.0, 0.0, 0.0],
-        Edge::Left => [0.0, 0.0, EDGE_SHEET_GRIP_HIT_DEPTH, 0.0],
-    }
-}
-
 impl EdgeSheetSample {
+    pub fn grip_band_hit(&self, band: f32) -> Option<Rect> {
+        let grip = self.grip_hit?;
+        let depth = band.max(0.0);
+        let clipped = match self.edge {
+            Edge::Bottom => Rect::new(grip.x, grip.y, grip.width, grip.height.min(depth)),
+            Edge::Top => {
+                let h = grip.height.min(depth);
+                Rect::new(grip.x, grip.max_y() - h, grip.width, h)
+            }
+            Edge::Right => Rect::new(grip.x, grip.y, grip.width.min(depth), grip.height),
+            Edge::Left => {
+                let w = grip.width.min(depth);
+                Rect::new(grip.max_x() - w, grip.y, w, grip.height)
+            }
+        };
+        (!clipped.is_empty()).then_some(clipped)
+    }
+
     pub fn closed_travel_for(edge: Edge, viewport: [f32; 2], open_rect: Rect) -> f32 {
         match edge {
             Edge::Bottom => (viewport[1] - open_rect.y).max(open_rect.height),
@@ -155,6 +161,16 @@ impl EdgeSheetSample {
 
     pub fn footer_height(&self) -> f32 {
         self.footer_height
+    }
+
+    pub fn scroll_bottom_extra(&self, content: Rect, theme: &CapyTheme) -> [f32; 2] {
+        let pad = theme.metrics.drawer.padding;
+        let row_r = theme.metrics.drawer.row_radius;
+        let margin = (self.open_rect.max_y() - content.max_y()).max(0.0);
+        [
+            (self.outer_radii.0[3] - row_r - margin - pad).max(0.0),
+            (self.outer_radii.0[2] - row_r - margin - pad).max(0.0),
+        ]
     }
 
     fn grip_rects(edge: Edge, r: Rect) -> (Rect, Rect) {
@@ -260,9 +276,7 @@ impl EdgeSheetSample {
         };
 
         let show_grip = show_grip && !full_page;
-        let safe_padding = if full_page { [0.0; 4] } else { policy.layout.content_padding.map(|v| v.max(0.0)) };
-        let grip_pad = grip_padding(edge, show_grip);
-        let effective_padding = std::array::from_fn(|i| safe_padding[i].max(grip_pad[i]));
+        let effective_padding = if full_page { [0.0; 4] } else { policy.layout.content_padding.map(|v| v.max(0.0)) };
         let surface_rect = frame_rect.translate(offset[0], offset[1]);
         let visible_rect = surface_rect.intersect(Rect::from_size(viewport));
         let (grip_rect, grip_hit) = if show_grip && !surface_rect.is_empty() {
@@ -555,9 +569,7 @@ pub fn sheet_inner_width(policy: &PhoneSheetPolicy, inset: f32) -> f32 {
     let pad_x = if policy.layout.full_page {
         0.0
     } else {
-        let grip = grip_padding(policy.edge, policy.show_grip);
-        policy.layout.content_padding[0].max(0.0).max(grip[0])
-            + policy.layout.content_padding[2].max(0.0).max(grip[2])
+        policy.layout.content_padding[0].max(0.0) + policy.layout.content_padding[2].max(0.0)
     };
     (outer - pad_x - inset * 2.0).max(ALERT_MIN_INNER_WIDTH)
 }
@@ -569,9 +581,7 @@ pub fn sheet_natural_extent(
     extra_margin: f32,
     _theme: &CapyTheme,
 ) -> f32 {
-    let safe = if policy.layout.full_page { [0.0; 4] } else { policy.layout.content_padding.map(|v| v.max(0.0)) };
-    let grip = grip_padding(policy.edge, policy.show_grip && !policy.layout.full_page);
-    let pad = std::array::from_fn::<f32, 4, _>(|i| safe[i].max(grip[i]));
+    let pad = if policy.layout.full_page { [0.0; 4] } else { policy.layout.content_padding.map(|v| v.max(0.0)) };
     match policy.edge {
         Edge::Left | Edge::Right => content_width + pad[0] + pad[2] + extra_margin,
         Edge::Bottom | Edge::Top => content_height + pad[1] + pad[3] + extra_margin,
@@ -620,6 +630,8 @@ pub fn paint_edge_sheet_filter_footer<T, O>(
     if footer.is_empty() {
         return;
     }
+    let unscaled = theme.without_drawer_scale();
+    let theme = &unscaled;
     let m = &theme.metrics;
     let pad_x = m.spacing.md;
     let avail_w = (footer.width - pad_x * 2.0).max(0.0);
@@ -1590,6 +1602,8 @@ mod tests {
     fn edge_sheet_sample_clears_gap_retains_frame_computes_corners_grip_and_alert() {
         let theme = CapyTheme::dark_default();
         let inner = theme.metrics.radius.surface;
+        let sheet_radius = PhoneLayout::drawer_scale().corner_radius();
+        let pad = PhoneLayout::drawer_scale().padding();
 
         let portrait = phone_layout([390.0, 844.0], [0.0, 0.0, 0.0, 34.0], [44.0; 4], false);
         let policy = portrait.sheet_policy(PhoneSheetKind::Menu, None, false);
@@ -1597,15 +1611,21 @@ mod tests {
         let open = EdgeSheetSample::from_policy(portrait.viewport, &policy, open_extent, 52.0, &theme);
         assert_eq!(open.edge, Edge::Bottom);
         assert_eq!(open.offset, [0.0, 0.0]);
-        assert_eq!(open.outer_radii, Radii::new(inner, inner, 36.0, 36.0));
+        assert_eq!(open.outer_radii, Radii::new(sheet_radius, sheet_radius, 36.0, 36.0));
         assert_eq!(open.inner_radii, Radii::uniform(inner));
-        assert_eq!(open.content_rect.y, open.open_rect.y + EDGE_SHEET_GRIP_HIT_DEPTH);
+        assert_eq!(open.content_rect.y, open.open_rect.y);
         let grip = open.grip_rect.expect("grip");
         assert_eq!([grip.width, grip.height], [EDGE_SHEET_GRIP_LENGTH, EDGE_SHEET_GRIP_THICKNESS]);
+        assert!((grip.y - open.open_rect.y - EDGE_SHEET_GRIP_INSET).abs() < 0.01);
+        assert!(grip.max_y() <= open.open_rect.y + pad);
         let hit = open.grip_hit.expect("grip hit");
         assert!(hit.contains([grip.x + grip.width * 0.5, grip.y + grip.height * 0.5]));
         assert!(hit.x > open.open_rect.x && hit.max_x() < open.open_rect.max_x());
-        assert!(open.content_rect.intersect(hit).is_empty());
+        assert_eq!(hit.height, EDGE_SHEET_GRIP_HIT_DEPTH);
+        let band = open.grip_band_hit(pad).expect("grip band hit");
+        assert_eq!(band.y, open.open_rect.y);
+        assert_eq!(band.height, pad);
+        assert!(band.contains([grip.x + grip.width * 0.5, grip.y + grip.height * 0.5]));
         assert_eq!(open.footer_rect.expect("footer").height, 52.0);
         assert!(open.content_rect.max_y() <= open.footer_rect.unwrap().y + 0.5);
 
@@ -1750,23 +1770,28 @@ mod tests {
             assert!(lc.visible_rect.is_empty(), "swapped={swapped} must clear gap at 0");
             let lo = EdgeSheetSample::from_policy(land.viewport, &lp, lp.stops[lp.initial_stop], 0.0, &theme);
             let lgrip = lo.grip_hit.expect("landscape grip hit");
-            assert!(lo.grip_rect.is_some());
-            assert!(lo.content_rect.intersect(lgrip).is_empty(), "swapped={swapped} content must not cover grip_hit");
+            let lpill = lo.grip_rect.expect("landscape grip pill");
+            let lband = lo.grip_band_hit(pad).expect("landscape grip band");
+            assert!(lband.contains([lpill.x + lpill.width * 0.5, lpill.y + lpill.height * 0.5]));
             assert_eq!(lo.content_rect.y, lo.open_rect.y);
             if swapped {
-                assert!(lo.content_rect.max_x() <= lo.open_rect.max_x() - EDGE_SHEET_GRIP_HIT_DEPTH + 0.5);
+                assert_eq!(lo.content_rect.max_x(), lo.open_rect.max_x());
+                assert_eq!(lgrip.max_x(), lo.open_rect.max_x());
+                assert_eq!(lband.width, pad);
             } else {
-                assert!(lo.content_rect.x >= lo.open_rect.x + EDGE_SHEET_GRIP_HIT_DEPTH - 0.5);
+                assert_eq!(lo.content_rect.x, lo.open_rect.x);
+                assert_eq!(lgrip.x, lo.open_rect.x);
+                assert_eq!(lband.width, pad);
             }
-            let expected_pad_x = lp.layout.content_padding[0].max(if !swapped { EDGE_SHEET_GRIP_HIT_DEPTH } else { 0.0 })
-                + lp.layout.content_padding[2].max(if swapped { EDGE_SHEET_GRIP_HIT_DEPTH } else { 0.0 });
+            let expected_pad_x = lp.layout.content_padding[0] + lp.layout.content_padding[2];
             assert_eq!(
                 sheet_natural_extent(&lp, 260.0, 500.0, 16.0, &theme),
                 260.0 + expected_pad_x + 16.0
             );
         }
-        assert!(
-            sheet_natural_extent(&policy, 260.0, 500.0, 16.0, &theme) >= 500.0 + EDGE_SHEET_GRIP_HIT_DEPTH
+        assert_eq!(
+            sheet_natural_extent(&policy, 260.0, 500.0, 16.0, &theme),
+            500.0 + policy.layout.content_padding[1] + policy.layout.content_padding[3] + 16.0
         );
 
         let updated_footer = open.with_footer_height(100.0);
@@ -1788,7 +1813,8 @@ mod tests {
         let top_open = EdgeSheetSample::from_policy([390.0, 844.0], &top_policy, 200.0, 0.0, &theme);
         assert_eq!(top_open.outer_radii, Radii::new(32.0, 32.0, inner, inner));
         assert!(top_open.grip_rect.expect("top grip").y > top_open.open_rect.y);
-        assert!(top_open.content_rect.intersect(top_open.grip_hit.expect("top grip hit")).is_empty());
+        assert_eq!(top_open.grip_hit.expect("top grip hit").max_y(), top_open.open_rect.max_y());
+        assert_eq!(top_open.grip_band_hit(pad).expect("top grip band").height, pad);
 
         let mut kb_policy = policy.clone();
         kb_policy.layout.corner_radii = [inner; 4];
@@ -2186,5 +2212,38 @@ mod tests {
         assert!(targets.contains(&super::super::header::PhoneFooterTarget::Command(CommandId::Crop)));
         assert!(targets.contains(&super::super::header::PhoneFooterTarget::Command(CommandId::DrawingBrush)));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(r) if r.text.as_ref() == "Layer")));
+    }
+
+    #[test]
+    fn scroll_bottom_extra_clears_larger_screen_following_corners_without_changing_concentric_ones() {
+        let theme = CapyTheme::dark_default().for_drawer(Some(PhoneLayout::drawer_scale()));
+        let base_policy = |corners: [f32; 4], safe: [f32; 4], viewport: [f32; 2]| {
+            let phone = phone_layout(viewport, safe, corners, false);
+            let policy = phone.sheet_policy(
+                PhoneSheetKind::Drawer(layer_ui::PhoneDrawerAnchor::Sheet),
+                None,
+                false,
+            );
+            (phone, policy)
+        };
+
+        let (phone_flat, policy_flat) = base_policy([0.0; 4], [0.0; 4], [390.0, 844.0]);
+        let flat = EdgeSheetSample::from_policy(phone_flat.viewport, &policy_flat, EdgeSheetSample::base_extent(&policy_flat), 0.0, &theme);
+        assert_eq!(flat.scroll_bottom_extra(flat.content_rect, &theme), [0.0, 0.0]);
+
+        let (phone_ios_no_safe, policy_ios_no_safe) = base_policy([55.0; 4], [0.0; 4], [390.0, 844.0]);
+        let ios_no_safe = EdgeSheetSample::from_policy(phone_ios_no_safe.viewport, &policy_ios_no_safe, EdgeSheetSample::base_extent(&policy_ios_no_safe), 0.0, &theme);
+        assert_eq!(ios_no_safe.scroll_bottom_extra(ios_no_safe.content_rect, &theme), [12.0, 12.0]);
+
+        let (phone_ios_port, policy_ios_port) = base_policy([55.0; 4], [0.0, 59.0, 0.0, 34.0], [390.0, 844.0]);
+        let ios_port = EdgeSheetSample::from_policy(phone_ios_port.viewport, &policy_ios_port, EdgeSheetSample::base_extent(&policy_ios_port), 0.0, &theme);
+        assert_eq!(ios_port.scroll_bottom_extra(ios_port.content_rect, &theme), [0.0, 0.0]);
+
+        let (phone_ios_land, policy_ios_land) = base_policy([55.0; 4], [59.0, 0.0, 59.0, 21.0], [844.0, 390.0]);
+        let ios_land = EdgeSheetSample::from_policy(phone_ios_land.viewport, &policy_ios_land, EdgeSheetSample::base_extent(&policy_ios_land), 0.0, &theme);
+        assert_eq!(ios_land.scroll_bottom_extra(ios_land.content_rect, &theme), [0.0, 10.0]);
+
+        let with_footer = EdgeSheetSample::from_policy(phone_ios_no_safe.viewport, &policy_ios_no_safe, EdgeSheetSample::base_extent(&policy_ios_no_safe), EDGE_SHEET_FILTER_FOOTER_HEIGHT, &theme);
+        assert_eq!(with_footer.scroll_bottom_extra(with_footer.content_rect, &theme), [0.0, 0.0]);
     }
 }

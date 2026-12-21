@@ -1403,7 +1403,7 @@ fn paint_floating_pad_toggle<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + H
 #[derive(Clone, Copy)]
 pub enum PanelHost {
     Floating { viewport: [f32; 2] },
-    Embedded { parent: NodeId },
+    Embedded { parent: NodeId, grip: Option<Rect> },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1412,7 +1412,7 @@ pub fn mount_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
 ) -> ctk::PartTable<OverlayPart<A, I>> {
     let dialog = match host {
         PanelHost::Floating { .. } => panel.id.node(),
-        PanelHost::Embedded { parent } => parent,
+        PanelHost::Embedded { parent, .. } => parent,
     };
     let m = &theme.metrics;
     let pane = PaneForms { side: panel.side.as_ref().map(|rail| &rail.form), rail: panel.side.as_ref().map(|rail| rail.width), rail_footer: panel.side.as_ref().and_then(|rail| rail.footer.as_ref()), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
@@ -1481,6 +1481,10 @@ where
     }).collect();
     let draggable_grip = matches!(host, PanelHost::Floating { .. });
     let grip = draggable_grip.then(|| controls.hit(OverlayPart::Form(panel.grip)));
+    let embedded_grip = match host {
+        PanelHost::Embedded { grip: Some(rect), .. } => Some((rect, controls.hit(OverlayPart::Form(panel.grip)))),
+        _ => None,
+    };
     let rename = panel.rename.map(|part| {
         let part = OverlayPart::<A, I>::Form(part);
         (part.node().expect("form parts have nodes"), controls.tipped_hit(part, panel.title_tooltip))
@@ -1499,7 +1503,7 @@ where
     let stack_id = panel.id.node();
     let dialog = match host {
         PanelHost::Floating { .. } => stack_id,
-        PanelHost::Embedded { parent } => parent,
+        PanelHost::Embedded { parent, .. } => parent,
     };
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
     let scrim = matches!(host, PanelHost::Floating { .. }).then(|| controls.hit(OverlayPart::DialogScrim));
@@ -1719,7 +1723,13 @@ where
                     && FloatingPanel::<I, K>::pad_fits_in(theme, panel.bounds);
                 let after_pad = if full_bleed {
                     if let Some(pad) = panel.pad.as_ref().filter(|_| show_pad) {
-                        let pad_inset_x = if m.drawer.tile_scale.is_some() { m.drawer.padding } else { 12.0 };
+                        let pad_inset_x = if m.drawer.tile_scale.is_some()
+                            || (m.drawer.padding - crate::CAPY_METRICS.drawer.padding).abs() > f32::EPSILON
+                        {
+                            m.drawer.padding
+                        } else {
+                            12.0
+                        };
                         let pad_area = Rect::new(
                             body_rect.x + pad_inset_x,
                             body_rect.y,
@@ -1801,6 +1811,10 @@ where
             let style = theme.dialog_style(class, out.tone, Interaction::NONE);
             out.hit_unconditional(panel.bounds, card);
             out.stamp_owner(owner);
+            if let Some((grip_rect, grip_hit)) = embedded_grip {
+                out.hit_unconditional_cursor(grip_rect, ctk_scene::CursorIcon::Grab, grip_hit);
+                out.stamp_owner(owner);
+            }
             paint_slot(out, &style, DialogSlot::Header, layout.header);
             paint_slot(out, &style, DialogSlot::Body, layout.body);
             if !footer.is_empty() && !layout.footer.is_empty() {
@@ -2030,7 +2044,7 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
                 area: rect,
                 width: rect.width,
                 align: DialogAlign::Fill,
-                inset: COMMAND_SEARCH_STYLE.inset as f32,
+                inset: if theme.metrics.drawer.tile_scale.is_some() { theme.metrics.drawer.padding } else { COMMAND_SEARCH_STYLE.inset as f32 },
                 gap: COMMAND_SEARCH_STYLE.gap as f32,
             },
             TransformId::ROOT,
@@ -2044,7 +2058,7 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
         loc.text(MessageId::NATIVE_SEARCH_TITLE), loc.text(MessageId::NATIVE_SEARCH_CLOSE_SEARCH),
         loc.text(MessageId::COMMANDS_COMMANDS), loc.text(MessageId::NATIVE_SEARCH_NO_MATCHES),
     );
-    let dialog = SearchDialog {
+    let mut dialog = SearchDialog {
         class: CapyDialog::Search,
         viewport,
         frame,
@@ -2080,6 +2094,9 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
             result_prefix: "command-result-",
         },
     };
+    if matches!(mode, SearchHostMode::Embedded { .. }) && theme.metrics.drawer.tile_scale.is_some() {
+        dialog.row_h = theme.metrics.drawer.set_row_height;
+    }
     let mut make_result = |index: usize| {
         let cmd = &search.results[index];
         let part = OverlayPart::CommandSearchResult(cmd.id.clone());

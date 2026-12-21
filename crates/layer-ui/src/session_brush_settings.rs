@@ -1445,7 +1445,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let narrow = !phone
                         && !drawer.picker.is_some_and(DrawerPicker::is_single_column)
                         && placed.bounds.width < brush_settings::BRUSH_SETTINGS_MIN_WIDTH;
-                    tile_scale = (!phone).then_some(placed.tile_scale).flatten();
+                    tile_scale = if phone && !is_library { None } else { placed.tile_scale };
                     let session = self.brush_settings.as_mut().unwrap();
                     session.frame.bounds = Some(placed.bounds);
                     session.narrow = narrow;
@@ -1458,6 +1458,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             session.frame.bounds = Some(bounds);
             session.narrow = narrow;
             session.phone = phone;
+        }
+        if is_library && self.brush_settings.as_ref().is_some_and(|session| session.phone) {
+            tile_scale = Some(crate::PhoneLayout::drawer_scale().factor());
         }
         let default_bounds = Bounds {
             x: 280.,

@@ -313,7 +313,7 @@ impl MountedDockSurface {
 
                     if drawer.is_picker() {
                         out.with_surface_motion(animating, |out| {
-                            crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, drawer_parent);
+                            crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, drawer_parent, None, [0.0; 2]);
                         });
                     } else {
                         let hdr = hdr_paint(snapshot);
@@ -385,7 +385,15 @@ impl MountedDockSurface {
             let Some(drawer) = find_drawer(snapshot, DrawerId::Phone) else { return };
             if drawer.tabs.is_none() { this.tabs.clear(); }
             let mut table = crate::targets::MountedParts::take_workspace(&s.parts_builder, mount);
-            let (theme, loc) = (&f.theme, &snapshot.settings.localization);
+            let list_scaled = drawer.uses_phone_list_scale()
+                && (!drawer.is_picker()
+                    || snapshot.brush_settings.as_deref().is_none_or(|v| v.page == layer_ui::LibraryPage::Library));
+            let drawer_theme = if list_scaled {
+                crate::phone::phone_drawer_theme(&f.theme)
+            } else {
+                crate::phone::phone_sheet_theme(&f.theme)
+            };
+            let (theme, loc) = (&drawer_theme, &snapshot.settings.localization);
             let open_menu = crate::overlays::open_canvas_menu(s);
             let (presented, ()) = crate::phone::paint_phone_sheet(
                 out, s, theme, phone, layer_ui::PhoneSheetKind::Drawer(anchor), snapshot, f.now_ns, true,
@@ -399,23 +407,38 @@ impl MountedDockSurface {
                     out.stamp_owner(ComponentKey::Workspace);
                     out.with_hit_parent(Some(body_region), |out| {
                         if drawer.is_picker() {
-                            crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, TOOL_DRAWER_NODE_ID);
+                            let bottom_clearance = if list_scaled {
+                                local.scroll_bottom_extra(content, theme)
+                            } else {
+                                [0.0; 2]
+                            };
+                            crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, TOOL_DRAWER_NODE_ID, local.grip_hit, bottom_clearance);
                         } else {
+                            let outer_inset = if list_scaled || drawer.is_layers() {
+                                0.0
+                            } else {
+                                (theme.metrics.drawer.padding - theme.metrics.spacing.panel_inset).max(0.0)
+                            };
+                            let panel_content = if outer_inset > 0.0 {
+                                content.inset(ctk_scene::Edges::all(outer_inset))
+                            } else {
+                                content
+                            };
                             let bodies = with_content_measure(snapshot, |mut measure| {
                                 measure.palette_history_expanded = s.panels.palettes_history_expanded(PanelSlot::Drawer(DrawerId::Phone));
                                 phone_drawer_panel_bodies(
-                                    &theme.metrics, drawer, &snapshot.layout.workspace.layout, content,
+                                    &theme.metrics, drawer, &snapshot.layout.workspace.layout, panel_content,
                                     phone.landscape, hdr_paint(snapshot), measure,
                                 )
                             });
-                            if bodies.needs_scroll(content) {
+                            if bodies.needs_scroll(panel_content) {
                                 let scroll_key = crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key();
                                 let scroll_hit = crate::workspace::reg(&mut table, mount, WorkspacePart::PhoneDrawerScroll);
                                 let guard = out.begin_scroll(
                                     &s.allocator,
                                     ctk::ScrollSpec {
                                         key: crate::property_nodes::PropertyTarget::Scroll(scroll_key),
-                                        viewport: content,
+                                        viewport: panel_content,
                                         content_height: bodies.content_height,
                                         offset_y: s.phone.drawer_scroll.offset_y(),
                                         axis: ctk::GestureAxis::Vertical,
@@ -430,7 +453,7 @@ impl MountedDockSurface {
                                 if let Some(pres) = f.scrollbars.presentation(scroll_key, s.phone.drawer_scroll.has_active_drag())
                                     && guard.scope.max_scroll_y > 0.5
                                 {
-                                    let _ = out.end_scroll_with_bar(guard, content, content.max_x(), layer_ui_kit::CapyClass, ctk::Interaction::NONE, pres, theme);
+                                    let _ = out.end_scroll_with_bar(guard, panel_content, panel_content.max_x(), layer_ui_kit::CapyClass, ctk::Interaction::NONE, pres, theme);
                                 } else {
                                     out.end_scroll(guard);
                                 }
@@ -463,7 +486,7 @@ impl MountedDockSurface {
                                 },
                             );
                         }
-                        if let Some(grip_hit) = crate::phone::clear_grip_hit(local) {
+                        if let Some(grip_hit) = local.grip_band_hit(theme.metrics.drawer.padding) {
                             let hit = crate::workspace::reg(&mut table, mount, WorkspacePart::PhoneSheetGrip { id: DrawerId::Phone });
                             out.hit_unconditional_cursor(grip_hit, CursorIcon::Grab, hit);
                             out.stamp_owner(ComponentKey::Workspace);

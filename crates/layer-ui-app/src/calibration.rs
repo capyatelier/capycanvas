@@ -152,25 +152,26 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
                     button(CalibrationItem::Cancel, &panel.cancel, CapyButton::Standard, true),
                     button(CalibrationItem::Apply, &panel.apply, CapyButton::Accent, calibration.tilt().is_none_or(|tilt| tilt.ready))] },
             };
-            let content_w = probe.form.natural_width(out, &frame.theme, probe.form_style);
-            let content_h = probe.natural_height(out, &frame.theme);
-            let natural = layer_ui_kit::components::phone_sheet::sheet_natural_extent(&base_policy, content_w, content_h, 0.0, &frame.theme);
+            let sheet_theme = crate::phone::phone_sheet_theme(&frame.theme);
+            let content_w = probe.form.natural_width(out, &sheet_theme, probe.form_style);
+            let content_h = probe.natural_height(out, &sheet_theme);
+            let natural = layer_ui_kit::components::phone_sheet::sheet_natural_extent(&base_policy, content_w, content_h, 0.0, &sheet_theme);
             let loc = &snap.settings.localization;
             let open_menu = crate::overlays::open_canvas_menu(state);
             let (presented, parts) = crate::phone::paint_phone_sheet(
-                out, state, &frame.theme, phone, layer_ui::PhoneSheetKind::Calibration, snap, frame.now_ns, true,
+                out, state, &sheet_theme, phone, layer_ui::PhoneSheetKind::Calibration, snap, frame.now_ns, true,
                 |out, _, local, content, filter_footer| {
                     out.pen_surface(content);
                     let embedded = FloatingPanel { bounds: content, ..probe };
                     let mut missing = Vec::new();
-                    let mut parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &frame.theme, &embedded, PanelHost::Embedded { parent: FloatingPanelId::Calibration.node() }, &mut missing);
+                    let mut parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &sheet_theme, &embedded, PanelHost::Embedded { parent: FloatingPanelId::Calibration.node(), grip: local.grip_hit }, &mut missing);
                     if let Some((bar, footer)) = filter_footer {
                         layer_ui_kit::components::header::overlays::mount_edge_sheet_filter_footer(
-                            out, &mut parts, ComponentKey::Calibration, mount, &frame.theme, footer, bar, open_menu,
+                            out, &mut parts, ComponentKey::Calibration, mount, &sheet_theme, footer, bar, open_menu,
                             FloatingPanelId::Calibration.node(), crate::phone::bind_phone_footer_part,
                         );
                     }
-                    if let Some(grip_hit) = crate::phone::clear_grip_hit(local) {
+                    if let Some(grip_hit) = local.grip_band_hit(sheet_theme.metrics.drawer.padding) {
                         let grip = OverlayPart::Form(part(CalibrationItem::Grip, FormTarget::Activate));
                         let hit = parts.register_hit(mount, grip.part_key(), grip);
                         out.hit_unconditional_cursor(grip_hit, ctk_scene::CursorIcon::Grab, hit);

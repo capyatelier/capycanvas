@@ -1095,6 +1095,7 @@ pub struct DrawerMetrics {
     pub palette_tile: i32,
     pub palette_gap: i32,
     pub palette_tile_inset: f32,
+    pub palette_swatches_flush: bool,
 }
 
 impl DrawerMetrics {
@@ -1134,6 +1135,7 @@ impl DrawerMetrics {
         palette_tile: layer_ui::PaletteGridLayout::TILE,
         palette_gap: layer_ui::PaletteGridLayout::GAP,
         palette_tile_inset: crate::components::charts::PALETTE_TILE_INSET,
+        palette_swatches_flush: false,
     };
 
     pub const fn layer_thumb_radius(self) -> f32 {
@@ -1295,6 +1297,7 @@ impl CapyMetrics {
         self.form.panel_nav_pad = [pad, self.form.panel_nav_pad[1]];
         self.form.nav_row_gap = row_gap;
         self.form.panel_rail_pad = [pad, pad];
+        self.form.chip_row_inset = pad;
         self.form.pad_radius = row_radius;
         self.form.panel_header_pad = [header_pad_y, pad, header_pad_y, pad];
         self.form.panel_header_button = [btn_visual, row_radius];
@@ -1329,6 +1332,7 @@ impl CapyMetrics {
             palette_tile: scale.palette_tile_size(),
             palette_gap: scale.palette_gap(),
             palette_tile_inset: (crate::components::charts::PALETTE_TILE_INSET * k).round(),
+            palette_swatches_flush: false,
         };
         self
     }
@@ -1338,6 +1342,16 @@ impl CapyMetrics {
             Some(scale) => self.for_drawer(scale),
             None => self,
         }
+    }
+
+    pub fn for_phone_sheet(mut self) -> Self {
+        let pad = layer_ui::PhoneLayout::drawer_scale().padding();
+        self.drawer.padding = pad;
+        self.drawer.layer_edge_inset = pad;
+        self.drawer.palette_swatches_flush = true;
+        self.form.chip_row_inset = pad;
+        self.form.panel_header_pad = [pad, pad, self.form.panel_header_pad[2], pad];
+        self
     }
 
     pub fn drawer_scaled(&self, length: f32) -> f32 {
@@ -1793,6 +1807,29 @@ impl CapyTheme {
     pub fn for_drawer(&self, scale: Option<layer_ui::DrawerScale>) -> Self {
         let Some(scale) = scale else { return *self };
         let metrics = self.metrics.for_drawer(scale);
+        Self {
+            tokens: Self::build_tokens(self.palette, metrics),
+            metrics,
+            ..*self
+        }
+    }
+
+    pub fn for_phone_sheet(&self) -> Self {
+        let metrics = self.metrics.for_phone_sheet();
+        Self {
+            tokens: Self::build_tokens(self.palette, metrics),
+            metrics,
+            ..*self
+        }
+    }
+
+    pub(crate) fn without_drawer_scale(&self) -> Self {
+        if self.metrics.drawer.tile_scale.is_none() {
+            return *self;
+        }
+        let mut metrics = CAPY_METRICS;
+        metrics.typography = self.metrics.typography;
+        metrics.display = self.metrics.display;
         Self {
             tokens: Self::build_tokens(self.palette, metrics),
             metrics,
@@ -2678,7 +2715,12 @@ impl MenuCatalog for CapyTheme {
         s.item_radius = squircle_radius(9.0);
         s.item_pad_x = 12.;
         s.arrow_outset = if class == CapyMenu::Phone { 2. } else { 0. };
-        if class == CapyMenu::Phone { s.gutter_gap = self.metrics.form.phone_gutter_gap; }
+        if class == CapyMenu::Phone {
+            s.gutter_gap = self.metrics.form.phone_gutter_gap;
+            let pad = layer_ui::PhoneLayout::drawer_scale().padding();
+            s.pad_x = pad;
+            s.pad_y = pad;
+        }
         s.shortcut_gap = 12.;
         s.text = m.typography.body;
         s.shortcut_text = m.typography.body;
@@ -2756,6 +2798,9 @@ impl DialogCatalog for CapyTheme {
             }
             if class == CapyDialog::Search {
                 s.radius = layer_ui::COMMAND_SEARCH_STYLE.radius as f32;
+                if self.metrics.drawer.tile_scale.is_some() {
+                    s.row_radius = self.metrics.drawer.row_radius;
+                }
                 let [offset, blur, alpha] = COMMAND_BAR_SHADOW;
                 s.shadows = [BoxShadow { color: self.palette.shadow.with_alpha(alpha), offset: [0.0, offset], blur, spread: 0.0 }; 3];
             }

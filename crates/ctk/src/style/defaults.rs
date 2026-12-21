@@ -444,7 +444,7 @@ impl DialogCatalog for DefaultTheme {
             gap: 12.0, response_height: 34.0,
             close_icon: t.icons.name(IconRole::WindowClose),
             close_fill, close_border: b_std, close_icon_color: self.fg(state.is_disabled()),
-            row_selected_fill: c.selection, row_selected_border: self.std_border(c.accent),
+            row_radius: 8.0, row_selected_fill: c.selection, row_selected_border: self.std_border(c.accent),
             row_text: Self::regular_sized(13.0, 18.0),
             row_text_color: c.text, row_disabled_color: c.secondary_text, check_icon: t.icons.name(IconRole::Check),
         }

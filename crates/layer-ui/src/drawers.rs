@@ -864,6 +864,10 @@ impl ContentDrawer {
     pub fn is_color(&self) -> bool {
         self.columns.iter().flatten().any(|&panel| matches!(panel, Panel::Color | Panel::Palettes))
     }
+    pub fn uses_phone_list_scale(&self) -> bool {
+        self.is_picker()
+            || self.columns.iter().flatten().any(|&panel| matches!(panel, Panel::Adjustments | Panel::FilterTypes))
+    }
     pub fn tile_scale_in(&self, layout: &DockLayout, resolved: &ResolvedLayout) -> Option<DrawerScale> {
         match self.anchor {
             DrawerAnchor::Header { .. } => Some(DrawerScale::from_tile_height(layout.header.size.tile())),
@@ -878,7 +882,8 @@ impl ContentDrawer {
                     .unwrap_or(TileStyle::Small);
                 Some(DrawerScale::from_tile_height(style.size()[1]))
             }
-            DrawerAnchor::Column { .. } | DrawerAnchor::Phone { .. } => None,
+            DrawerAnchor::Column { .. } => None,
+            DrawerAnchor::Phone { .. } => self.uses_phone_list_scale().then(PhoneLayout::drawer_scale),
         }
     }
     pub fn tile_scale(&self, layout: &DockLayout, viewport: [f32; 2]) -> Option<DrawerScale> {
@@ -1126,14 +1131,15 @@ impl ContentDrawer {
                     bounds
                 };
                 let widths = vec![available];
+                let scale = PhoneLayout::drawer_scale();
                 let placement = DrawerPlacement {
                     bounds,
                     anchor: Bounds::default(),
                     direction: sheet.edge,
                     columns: vec![Bounds { x: 0., y: 0., width: available, height: bounds.height }],
                     tab_presentations: Vec::new(),
-                    tile_scale: None,
-                    corner_radius: None,
+                    tile_scale: Some(scale.factor()),
+                    corner_radius: Some(scale.corner_radius()),
                 };
                 return Some(DrawerMeasure {
                     placement,
@@ -1165,14 +1171,15 @@ impl ContentDrawer {
                     .collect();
                 (widths, columns)
             };
+            let scale = PhoneLayout::drawer_scale();
             let placement = DrawerPlacement {
                 bounds,
                 anchor: Bounds::default(),
                 direction: sheet.edge,
                 columns,
                 tab_presentations: Vec::new(),
-                tile_scale: None,
-                corner_radius: None,
+                tile_scale: self.uses_phone_list_scale().then_some(scale.factor()),
+                corner_radius: Some(scale.corner_radius()),
             };
             return Some(DrawerMeasure {
                 placement,
@@ -2162,6 +2169,11 @@ mod tests {
         )
         .unwrap();
         assert!(phone_drawer.tile_scale(&paint, VIEWPORT).is_none());
+        let phone_brushes = ContentDrawer::for_picker(
+            DrawerPicker::Brush { family: crate::BrushSetFamily::Drawing },
+            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(phone_layers_tile) },
+        );
+        assert_eq!(phone_brushes.tile_scale(&paint, VIEWPORT), Some(PhoneLayout::drawer_scale()));
     }
 
     #[test]

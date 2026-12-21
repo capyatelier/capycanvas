@@ -22480,7 +22480,7 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     let _ = narrow_lib_host.build_scene(narrow_vp, 1.0, Some(true), 0);
     let built_narrow_closed = narrow_lib_host.build_scene(narrow_vp, 1.0, Some(true), 500_000_000);
     let (narrow_title, narrow_font) = title_run(&built_narrow_closed, "Brushes").expect("narrow Brushes title");
-    assert_eq!(narrow_font, 15.0);
+    assert_eq!(narrow_font, layer_ui_kit::CAPY_METRICS.for_drawer(layer_ui::PhoneLayout::drawer_scale()).drawer.title.size);
     let recent_rail_icon = built_narrow_closed.scene.display_list.commands.iter().find_map(|c| match c {
         DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "layer-star-symbolic" => {
             Some(world_rect_of_cmd(&built_narrow_closed.scene, *rect, *transform))
@@ -22876,10 +22876,11 @@ fn library_header_title_scales_aligns_truncates_and_places_search_beside_add() {
         let search_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
         let add_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Add), T::Activate));
         let close_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Close), T::Activate));
+        let phone_title_style = layer_ui_kit::CAPY_METRICS.for_drawer(layer_ui::PhoneLayout::drawer_scale()).drawer.title;
         let natural_w = ctk::with_shared_measurer(|m| {
-            m.measure(ctk_scene::TextMeasureRequest::new(long_title, layer_ui_kit::CAPY_METRICS.drawer.title.into())).width
+            m.measure(ctk_scene::TextMeasureRequest::new(long_title, phone_title_style.into())).width
         });
-        assert_eq!(size, 15.0);
+        assert_eq!(size, phone_title_style.size);
         assert_eq!(max_lines, Some(1));
         assert_eq!(truncate, TextTruncate::Ellipsis);
         assert!((title_r.x - recent_icon_r.x).abs() < 0.5, "320px phone title aligns with rail Recent icon");

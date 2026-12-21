@@ -947,6 +947,10 @@ impl PhoneLayout {
     pub const ANDROID_THUMB_BAND: f32 = 48.0;
     pub const SLIDERS: [ToolbarControl; 2] = [ToolbarControl::BrushSizeSlider, ToolbarControl::BrushStrengthSlider];
 
+    pub fn drawer_scale() -> crate::DrawerScale {
+        crate::DrawerScale::from_tile_height(Self::TILE_SIZE)
+    }
+
     pub fn window_pill(&self) -> Option<Bounds> {
         self.window_pills[1].or(self.window_pills[0])
     }
@@ -1209,10 +1213,13 @@ impl PhoneLayout {
             width: (w - cl - cr).max(1.0),
             height: (h - ct - cb.max(self.keyboard)).max(1.0),
         };
-        let inner = crate::SURFACE_RADIUS;
-        let outer = |r: f32| if r > 0.0 { (r - gap).max(0.0) } else { inner };
+        let scale = Self::drawer_scale();
+        let inner = scale.corner_radius();
+        let pad = scale.padding();
+        let outer = |r: f32| if r > 0.0 { (r - gap).max(inner) } else { inner };
+        let extra = |inset: f32| (inset - gap - pad).max(0.0);
         let [nw, ne, se, sw] = self.corners;
-        let bottom_pad = if self.keyboard > 0.0 { 0.0 } else { (cb - gap).max(0.0) };
+        let bottom_pad = if self.keyboard > 0.0 { 0.0 } else { extra(cb) };
         let sheet_edge_landscape = if self.swapped { Edge::Left } else { Edge::Right };
         let sheet_side = usize::from(sheet_edge_landscape == Edge::Right);
         let landscape_pill_clear = match self.window_pills[sheet_side] {
@@ -1234,7 +1241,7 @@ impl PhoneLayout {
             } else {
                 [inner, inner, outer(se), outer(sw)]
             };
-            let content_padding = [(cl - gap).max(0.0), 0.0, (cr - gap).max(0.0), bottom_pad];
+            let content_padding = [extra(cl), 0.0, extra(cr), bottom_pad];
             (
                 Edge::Bottom,
                 raw_expanded,
@@ -1262,11 +1269,11 @@ impl PhoneLayout {
                 (_, true) => [outer(nw), inner, 0.0, 0.0],
                 (_, false) => [outer(nw), inner, inner, outer(sw)],
             };
-            let top_pad = (ct - sheet_y).max(0.0);
+            let top_pad = (ct - sheet_y - pad).max(0.0);
             let content_padding = if edge == Edge::Right {
-                [0.0, top_pad, (cr - gap).max(0.0), bottom_pad]
+                [0.0, top_pad, extra(cr), bottom_pad]
             } else {
-                [(cl - gap).max(0.0), top_pad, 0.0, bottom_pad]
+                [extra(cl), top_pad, 0.0, bottom_pad]
             };
             (
                 edge,

@@ -952,23 +952,19 @@ pub(crate) fn handle_sheet_grip_pointer(state: &mut HostState, layout: &LayoutTr
     state.phone.sheet.handle_grip(phone, ev, on_grip, kb, reduced)
 }
 
-pub(crate) fn clear_grip_hit(local: &EdgeSheetSample) -> Option<Rect> {
-    let grip = local.grip_hit?;
-    let c = local.content_rect;
-    let clipped = match local.edge {
-        layer_ui::Edge::Bottom => Rect::new(grip.x, grip.y, grip.width, (c.y - grip.y).max(0.0)),
-        layer_ui::Edge::Top => Rect::new(grip.x, c.max_y().max(grip.y), grip.width, (grip.max_y() - c.max_y().max(grip.y)).max(0.0)),
-        layer_ui::Edge::Right => Rect::new(grip.x, grip.y, (c.x - grip.x).max(0.0), grip.height),
-        layer_ui::Edge::Left => Rect::new(c.max_x().max(grip.x), grip.y, (grip.max_x() - c.max_x().max(grip.x)).max(0.0), grip.height),
-    };
-    (!clipped.is_empty()).then_some(clipped)
+pub(crate) fn phone_drawer_theme(base: &CapyTheme) -> CapyTheme {
+    base.for_drawer(Some(PhoneLayout::drawer_scale()))
+}
+
+pub(crate) fn phone_sheet_theme(base: &CapyTheme) -> CapyTheme {
+    base.for_phone_sheet()
 }
 
 pub(crate) fn sheet_title_drag_hit(state: &HostState, layout: &LayoutTree, pos: [f32; 2], header_h: f32) -> bool {
     let Some(phone) = layout.resolved.as_ref().and_then(|r| r.phone.as_ref()) else { return false };
     let Some(kind) = state.phone.sheet.active() else { return false };
     let policy = state.phone.sheet.policy(phone, kind, state.phone.keyboard_focused);
-    let theme = state.frame_theme(None);
+    let theme = phone_sheet_theme(&state.frame_theme(None));
     let sample = EdgeSheetSample::from_policy_slide(
         phone.viewport, &policy, state.phone.sheet.slide_extent_for(&policy),
         SheetTrack::sample(&state.phone.sheet.track, state.phone.last_now_ns), 0.0, &theme,
@@ -1674,6 +1670,7 @@ impl PhoneMenuComponent {
             (out, &mut *self, mount, layout, theme, viewport, rtl, scrollbars, open_footer_menu),
             |ctx, (out, this, mount, layout, theme, viewport, rtl, scrollbars, open_footer_menu)| {
                 let (state, now_ns) = (ctx.state(), ctx.frame().now_ns);
+                let theme = phone_sheet_theme(&theme);
                 let Some(snap) = state.phone.sheet.retiring_snapshot(|k| k == PhoneSheetKind::Menu).or(ctx.frame().snapshot) else { return };
                 let Some(view) = snap.phone_menu.as_deref() else { return };
                 let try_bar = filter_try_bar(snap).filter(|_| {

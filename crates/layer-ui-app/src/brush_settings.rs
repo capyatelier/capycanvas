@@ -120,7 +120,7 @@ pub(crate) fn naming_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId
 
 pub(crate) fn initial_focus_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId> {
     let view = view(snap)?;
-    let fallback = if view.tile_scale.is_some() { BrushItem::SearchToggle } else { BrushItem::Close };
+    let fallback = if view.tile_scale.is_some() && !view.phone { BrushItem::SearchToggle } else { BrushItem::Close };
     if view.page == LibraryPage::Library {
         return BrushLibraryHost::initial_focus_node(view)
             .or_else(|| OverlayPart::Form(part(fallback, FormTarget::Activate)).node());
@@ -497,18 +497,29 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
             let (frame, state) = (ctx.frame(), ctx.state());
             let Some(phone) = frame.resolved.and_then(|r| r.phone.as_ref()) else { return };
             let Some(snap) = state.phone.sheet.retiring_snapshot(|k| k == layer_ui::PhoneSheetKind::BrushSettings).or(frame.snapshot) else { return };
+            let is_library = snap.brush_settings.as_deref().is_some_and(|v| v.page == LibraryPage::Library);
+            let sheet_theme = if is_library {
+                crate::phone::phone_drawer_theme(&frame.theme)
+            } else {
+                crate::phone::phone_sheet_theme(&frame.theme)
+            };
             let open_menu = crate::overlays::open_canvas_menu(state);
             let (presented, built) = crate::phone::paint_phone_sheet(
-                out, state, &frame.theme, phone, layer_ui::PhoneSheetKind::BrushSettings, snap, frame.now_ns, true,
+                out, state, &sheet_theme, phone, layer_ui::PhoneSheetKind::BrushSettings, snap, frame.now_ns, true,
                 |out, _, local, content, filter_footer| {
-                    let (mut parts, tile_requests) = paint_panel(ctx, snap, out, mount, &frame.theme, PanelHost::Embedded { parent: FloatingPanelId::BrushSettings.node() }, Some(content))?;
+                    let bottom_clearance = if is_library {
+                        local.scroll_bottom_extra(content, &sheet_theme)
+                    } else {
+                        [0.0; 2]
+                    };
+                    let (mut parts, tile_requests) = paint_panel(ctx, snap, out, mount, &sheet_theme, PanelHost::Embedded { parent: FloatingPanelId::BrushSettings.node(), grip: local.grip_hit }, Some(content), bottom_clearance)?;
                     if let Some((bar, footer)) = filter_footer {
                         layer_ui_kit::components::header::overlays::mount_edge_sheet_filter_footer(
-                            out, &mut parts, ComponentKey::BrushSettings, mount, &frame.theme, footer, bar, open_menu,
+                            out, &mut parts, ComponentKey::BrushSettings, mount, &sheet_theme, footer, bar, open_menu,
                             FloatingPanelId::BrushSettings.node(), crate::phone::bind_phone_footer_part,
                         );
                     }
-                    if let Some(grip_hit) = crate::phone::clear_grip_hit(local) {
+                    if let Some(grip_hit) = local.grip_band_hit(sheet_theme.metrics.drawer.padding) {
                         let grip = OverlayPart::Form(part(BrushItem::Grip, FormTarget::Activate));
                         let hit = parts.register_hit(mount, grip.part_key(), grip);
                         out.hit_unconditional_cursor(grip_hit, ctk_scene::CursorIcon::Grab, hit);
@@ -531,7 +542,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     let ctx = inputs.current_frame();
     let frame = ctx.frame();
     let Some(snap) = frame.snapshot else { return };
-    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, &frame.theme, PanelHost::Floating { viewport: frame.viewport }, None) else {
+    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, &frame.theme, PanelHost::Floating { viewport: frame.viewport }, None, [0.0; 2]) else {
         return;
     };
     inputs.publish((mount, parts, tile_requests), |ctx, (mount, parts, tile_requests)| {
@@ -540,6 +551,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_in_drawer(
     ctx: &CapyCtx<'_>,
     snap: &UiSnapshot,
@@ -547,15 +559,18 @@ pub(crate) fn build_in_drawer(
     theme: &layer_ui_kit::CapyTheme,
     rect: Rect,
     parent: accesskit::NodeId,
+    grip: Option<Rect>,
+    bottom_clearance: [f32; 2],
 ) {
     let Some(mount) = out.mount_id(&ComponentKey::BrushSettings) else { return };
-    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, theme, PanelHost::Embedded { parent }, Some(rect)) else {
+    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, theme, PanelHost::Embedded { parent, grip }, Some(rect), bottom_clearance) else {
         return;
     };
     ctx.state().requested_tile_images.borrow_mut().extend(tile_requests);
     ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_panel(
     ctx: &CapyCtx<'_>,
     snap: &UiSnapshot,
@@ -564,6 +579,7 @@ fn paint_panel(
     theme: &layer_ui_kit::CapyTheme,
     host: PanelHost,
     drawer_rect: Option<Rect>,
+    bottom_clearance: [f32; 2],
 ) -> Option<(ctk::PartTable<OverlayPart>, Vec<crate::TileImageRequest>)> {
     let (frame, state) = (ctx.frame(), ctx.state());
     let view = snap.brush_settings.as_deref()?;
@@ -631,7 +647,7 @@ fn paint_panel(
         if show_add {
             tools.push(tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true));
         }
-        if view.tile_scale.is_none() {
+        if view.tile_scale.is_none() || view.phone {
             tools.push(close);
         }
         let panel = FloatingPanel {
@@ -685,7 +701,7 @@ fn paint_panel(
             &panel,
             host,
             |out, body_mount, content, _| {
-                state.brush_settings.library.paint(ctx, out, body_mount, bounds, content, view, loc, theme);
+                state.brush_settings.library.paint(ctx, out, body_mount, bounds, content, view, loc, theme, bottom_clearance);
             },
         );
         return Some((parts, Vec::new()));
@@ -710,7 +726,7 @@ fn paint_panel(
     } else {
         Vec::new()
     };
-    if view.tile_scale.is_none() {
+    if view.tile_scale.is_none() || view.phone {
         tools.push(close);
     }
     let name_field = form.field(item(BrushItem::Name)).filter(|_| view.naming);
@@ -774,7 +790,7 @@ fn paint_panel(
     let mut parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::BrushSettings, mount, loc, theme, &panel, host, &mut missing);
     let pen_parent = match host {
         PanelHost::Floating { .. } => FloatingPanelId::BrushSettings.node(),
-        PanelHost::Embedded { parent } => parent,
+        PanelHost::Embedded { parent, .. } => parent,
     };
     if let Some(popover) = mount_pen_popover(ctx, out, &mut parts, mount, pen_parent, view)
         && matches!(host, PanelHost::Floating { .. })
@@ -1372,7 +1388,14 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
     if ctx.layout().resolved.as_ref().is_some_and(|r| r.phone.is_some()) {
         let on_grip = pressed.is_some_and(|part| part.item == item(BrushItem::Grip))
             || (pressed_card && {
-                let theme = ctx.state().frame_theme(None);
+                let scaled_header = view(ctx.snapshot())
+                    .is_some_and(|v| v.page == LibraryPage::Library && v.tile_scale.is_some());
+                let base = ctx.state().frame_theme(None);
+                let theme = if scaled_header {
+                    crate::phone::phone_drawer_theme(&base)
+                } else {
+                    crate::phone::phone_sheet_theme(&base)
+                };
                 let header_h = FloatingPanel::<DialogItem, PropertyTarget>::brush_header_height(&theme);
                 crate::phone::sheet_title_drag_hit(ctx.state(), ctx.layout(), ev.pos, header_h)
             });

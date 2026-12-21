@@ -64,9 +64,9 @@ impl LibraryDesktopLayout {
 pub struct LibraryPhoneLayout;
 
 impl LibraryPhoneLayout {
-    pub const SIDEBAR_FRACTION: f32 = 0.36;
-    pub const SIDEBAR_MIN: f32 = 104.0;
-    pub const SIDEBAR_MAX: f32 = 144.0;
+    pub const SIDEBAR_FRACTION: f32 = 0.40;
+    pub const SIDEBAR_MIN: f32 = 120.0;
+    pub const SIDEBAR_MAX: f32 = 156.0;
 
     pub fn compute(rect: Rect, _theme: &CapyTheme) -> LibraryDesktopLayout {
         let side_w = (rect.width * Self::SIDEBAR_FRACTION)
@@ -281,10 +281,10 @@ mod tests {
     fn phone_library_layout_uses_compact_two_columns_without_changing_desktop() {
         let theme = CapyTheme::dark_default();
         for (width, expected_side, expected_main) in [
-            (304.0_f32, 109.0_f32, 195.0_f32),
-            (374.0_f32, 135.0_f32, 239.0_f32),
-            (450.0_f32, 144.0_f32, 306.0_f32),
-            (240.0_f32, 104.0_f32, 136.0_f32),
+            (304.0_f32, 122.0_f32, 182.0_f32),
+            (374.0_f32, 150.0_f32, 224.0_f32),
+            (450.0_f32, 156.0_f32, 294.0_f32),
+            (240.0_f32, 120.0_f32, 120.0_f32),
         ] {
             let rect = Rect::new(8.0, 20.0, width, 360.0);
             let phone = LibraryPhoneLayout::compute(rect, &theme);

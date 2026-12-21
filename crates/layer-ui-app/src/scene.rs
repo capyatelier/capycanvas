@@ -242,7 +242,7 @@ impl Component for CapyComponent {
         }
         if layout.resolved.as_ref().is_some_and(|r| r.phone.is_some())
             && layout.parts.with_overlay(*hit, |part| matches!(part, crate::overlays::OverlayPart::DialogCard)) == Some(true)
-            && crate::phone::sheet_title_drag_hit(ctx.state(), layout, ev.pos, CAPY_METRICS.form.header_height)
+            && crate::phone::sheet_title_drag_hit(ctx.state(), layout, ev.pos, layer_ui::PhoneLayout::drawer_scale().header_height())
         {
             return Some(R::sheet_grip());
         }
@@ -258,7 +258,7 @@ impl Component for CapyComponent {
                 W::CollapsedColumnBody { .. } if ctk::allows_long_press(ev.source) => Some(G::TAP),
                 W::GroupBody { .. } | W::DrawerBody { id: DrawerId::Column { .. }, .. } => Some(G::NONE),
                 W::DrawerBody { id: DrawerId::Phone, .. }
-                    if crate::phone::sheet_title_drag_hit(ctx.state(), layout, ev.pos, CAPY_METRICS.form.header_height) =>
+                    if crate::phone::sheet_title_drag_hit(ctx.state(), layout, ev.pos, layer_ui::PhoneLayout::drawer_scale().header_height()) =>
                 {
                     Some(R::sheet_grip())
                 }

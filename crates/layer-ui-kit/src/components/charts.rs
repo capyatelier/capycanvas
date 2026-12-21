@@ -543,9 +543,13 @@ pub struct PalettePanelRects {
 }
 
 impl PalettePanelRects {
+    fn grid_outset(m: &CapyMetrics) -> f32 {
+        if m.drawer.palette_swatches_flush { m.drawer.palette_tile_inset } else { 0.0 }
+    }
     pub fn grid(body_width: f32, m: &CapyMetrics) -> PaletteGridLayout {
+        let grid_pad = m.spacing.panel_inset - Self::grid_outset(m);
         PaletteGridLayout::new_scaled(
-            (body_width - m.spacing.panel_inset * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH).round() as i32,
+            (body_width - grid_pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH).round() as i32,
             m.drawer.palette_tile,
             m.drawer.palette_gap,
         )
@@ -575,7 +579,8 @@ impl PalettePanelRects {
         [selector, info]
     }
     pub fn browser(&self, m: &CapyMetrics) -> super::panel_layout::ListPanelLayout {
-        let controls = place(self.history, Span::FILL, Span::start(0., m.control_height));
+        let header = Rect::new(self.history_divider.x, self.history.y, self.history_divider.width, self.history.height);
+        let controls = place(header, Span::FILL, Span::start(0., m.control_height));
         let top = controls.max_y() + m.spacing.md;
         let list = Rect::new(controls.x, top, controls.width, (self.scroll_divider.y - m.spacing.md - top).max(0.));
         super::panel_layout::ListPanelLayout { controls, content: list, viewport: list }
@@ -588,12 +593,14 @@ impl PalettePanelRects {
     pub fn compute_in(body: Rect, hist_rows: usize, grid: PaletteGridLayout, swatches: usize, [selector, info]: [f32; 2], m: &CapyMetrics, unbounded_grid: bool) -> Self {
         let pad = m.spacing.panel_inset;
         let (x, inner_w) = (body.x + pad, (body.width - pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH));
+        let grid_pad = pad - Self::grid_outset(m);
+        let (grid_x, grid_w) = (body.x + grid_pad, (body.width - grid_pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH));
         let footer_height = PaletteInfoRects::height(m);
         let foot_y = body.max_y() - pad - footer_height;
         let sep2_y = foot_y - m.spacing.md - m.spacing.separator;
         let history_room = sep2_y - 2.0 * m.spacing.md - m.spacing.separator - (body.y + pad);
         let fitting = ((history_room + grid.gap as f32) / grid.pitch as f32).floor().max(1.0) as usize;
-        let history = Rect::new(x, body.y + pad, inner_w, grid.height_for_rows(hist_rows.min(fitting)) as f32);
+        let history = Rect::new(grid_x, body.y + pad, grid_w, grid.height_for_rows(hist_rows.min(fitting)) as f32);
         let sep1_y = history.max_y() + m.spacing.md;
         let scroll_y = sep1_y + m.spacing.separator + m.spacing.md;
         let max_grid_h = if unbounded_grid {
@@ -602,7 +609,7 @@ impl PalettePanelRects {
             grid.preferred_viewport_height(swatches) as f32
         };
         let scroll_height = (sep2_y - m.spacing.md - scroll_y).max(0.).min(max_grid_h);
-        let scroll_vp = Rect::new(x, scroll_y, inner_w, scroll_height);
+        let scroll_vp = Rect::new(grid_x, scroll_y, grid_w, scroll_height);
         let available = (inner_w - m.spacing.sm).max(0.);
         let min = crate::metrics::palettes::SELECTOR_MIN_WIDTH.min(available);
         let max = (available - crate::metrics::palettes::INFO_MIN_WIDTH).max(min);

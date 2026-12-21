@@ -693,7 +693,12 @@ fn library_row_pad_y(theme: &CapyTheme) -> f32 {
 
 pub fn brush_library_row_height(theme: &CapyTheme, width: f32) -> f32 {
     let [frame_w, frame_h] = layer_ui::SWATCH_FRAME.map(|v| v as f32);
-    ((width - theme.metrics.drawer.padding * 2.0).max(16.0) * frame_h / frame_w + library_row_pad_y(theme) * 2.0).round()
+    let natural = ((width - theme.metrics.drawer.padding * 2.0).max(16.0) * frame_h / frame_w + library_row_pad_y(theme) * 2.0).round();
+    if theme.metrics.drawer.tile_scale.is_some() {
+        natural.max(theme.metrics.drawer.set_row_height)
+    } else {
+        natural
+    }
 }
 
 pub struct BrushLibraryRowSpec<'a> {
@@ -704,6 +709,7 @@ pub struct BrushLibraryRowSpec<'a> {
     pub chevron: Option<Interaction>,
     pub swipe_offset: f32,
     pub lifted: bool,
+    pub flush_horizontal: bool,
 }
 
 pub struct BrushPreviewRowSpec<'a> {
@@ -770,7 +776,8 @@ pub fn paint_brush_preview_row<T, O>(
             };
             let fg = c.text.with_alpha(content_alpha);
 
-            let (pad_x, pad_y) = (m.drawer.padding, library_row_pad_y(theme));
+            let flush_horizontal = lib.is_some_and(|l| l.flush_horizontal);
+            let (pad_x, pad_y) = (if flush_horizontal { 0.0 } else { m.drawer.padding }, library_row_pad_y(theme));
             let name_style = m.typography.body;
             let preview_w = (row_rect.width - pad_x * 2.0).max(16.0);
             let preview_rect = Rect::new(row_rect.x + pad_x, row_rect.y + pad_y, preview_w, (row_rect.height - pad_y * 2.0).max(8.0));
@@ -780,7 +787,14 @@ pub fn paint_brush_preview_row<T, O>(
                 if let BrushSwatchTexture::Filter(texture) = swatch {
                     let h = (label_band_y - preview_rect.y - m.spacing.xs).max(4.0);
                     let strip = Rect::new(preview_rect.x, preview_rect.y, preview_rect.width, h);
-                    ctx.declare(strip).radius(m.radius.xs).image(texture, [0., 0., 1., 1.], Color::WHITE.with_alpha(content_alpha)).finish();
+                    let paint_strip = |ctx: &mut PaintCtx<'_, T, O>| {
+                        ctx.declare(strip).radius(m.radius.xs).image(texture, [0., 0., 1., 1.], Color::WHITE.with_alpha(content_alpha)).finish();
+                    };
+                    if flush_horizontal && (row_fill.0[3] > 0.0 || accent_ring || theme.high_contrast) {
+                        ctx.with_clip(row_rect, Radii::uniform(m.drawer.row_radius), paint_strip);
+                    } else {
+                        paint_strip(ctx);
+                    }
                 } else if spec.erase_cutout {
                     swatch.paint_cutout(ctx, theme, preview_rect, [row_rect.y + m.spacing.xs, label_band_y], content_alpha);
                 } else {
@@ -2370,6 +2384,7 @@ mod tests {
                                     chevron: active.then_some(Interaction::NONE),
                                     swipe_offset: 0.0,
                                     lifted: false,
+                                    flush_horizontal: false,
                                 }),
                             },
                         )

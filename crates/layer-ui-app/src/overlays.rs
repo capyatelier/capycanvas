@@ -428,6 +428,11 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
                 paint_command_search_body,
             };
             let (state, now_ns) = (ctx.state(), ctx.frame().now_ns);
+            let theme = if kind == layer_ui::PhoneSheetKind::CommandSearch {
+                crate::phone::phone_drawer_theme(&theme)
+            } else {
+                crate::phone::phone_sheet_theme(&theme)
+            };
             let Some(snap) = state.phone.sheet.retiring_snapshot(|k| k == kind).or(ctx.frame().snapshot) else { return };
             let mut parts = ctk::PartTable::new();
             let mut missing = Vec::new();
@@ -441,11 +446,12 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
                         let grip_hit = overlay_reg(&mut parts, mount, OverlayPart::Form(FormPart { item: DialogItem::SheetGrip, target: FormTarget::Activate }));
                         let (presented, ()) = crate::phone::paint_phone_sheet(out, state, &theme, &phone, kind, snap, now_ns, true, |out, presented, local, content, filter_footer| {
                             out.hit_unconditional(local.open_rect, card_hit);
+                            if let Some(grip) = local.grip_hit && !presented.retiring { out.hit_unconditional(grip, grip_hit); }
                             paint_command_search_body(out, &mut parts, ComponentKey::Popups, mount, phone.viewport, content, (search, field), loc.as_ref(), &theme, presented.retiring);
                             if let Some((bar, footer)) = filter_footer {
                                 mount_edge_sheet_filter_footer(out, &mut parts, ComponentKey::Popups, mount, &theme, footer, bar, open_menu, a11y::COMMAND_BAR_NODE_ID, crate::phone::bind_phone_footer_part);
                             }
-                            if let Some(grip) = crate::phone::clear_grip_hit(local) && !presented.retiring { out.hit_unconditional(grip, grip_hit); }
+                            if let Some(grip) = local.grip_band_hit(theme.metrics.drawer.padding) && !presented.retiring { out.hit_unconditional(grip, grip_hit); }
                         });
                         if !presented.retiring {
                             let title = loc.text(layer_ui::MessageId::NATIVE_SEARCH_TITLE);
@@ -470,6 +476,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
                             let grip_hit = overlay_reg(&mut parts, mount, OverlayPart::Form(FormPart { item: DialogItem::SheetGrip, target: FormTarget::Activate }));
                             let (presented, ()) = crate::phone::paint_phone_sheet(out, state, &theme, &phone, kind, snap, now_ns, true, |out, presented, local, body, filter_footer| {
                                 out.hit_unconditional(local.open_rect, card_hit);
+                                if let Some(grip) = local.grip_hit && !presented.retiring { out.hit_unconditional(grip, grip_hit); }
                                 paint_canvas_panel_body(
                                     out, &mut parts, ComponentKey::Popups, mount, loc.as_ref(), &theme, dialog, page, &measured, body,
                                     (!presented.retiring).then_some(grip_hit), &mut missing,
@@ -477,7 +484,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
                                 if let Some((bar, footer)) = filter_footer {
                                     mount_edge_sheet_filter_footer(out, &mut parts, ComponentKey::Popups, mount, &theme, footer, bar, open_menu, dialog, crate::phone::bind_phone_footer_part);
                                 }
-                                if let Some(grip) = crate::phone::clear_grip_hit(local) && !presented.retiring { out.hit_unconditional(grip, grip_hit); }
+                                if let Some(grip) = local.grip_band_hit(theme.metrics.drawer.padding) && !presented.retiring { out.hit_unconditional(grip, grip_hit); }
                             });
                             if !presented.retiring {
                                 out.a11y_owned(Some(layer_ui_kit::components::header::ids::ROOT_NODE_ID), dialog, ComponentKey::Popups, || {

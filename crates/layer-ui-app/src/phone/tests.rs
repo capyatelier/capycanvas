@@ -3993,15 +3993,26 @@ fn review10c_palette_touch_vertical_reorder_and_invalid_drops_and_edge_scroll() 
         h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: color_tile } }]);
         let _ = h.frame();
 
+        let drawer_key = scroll_keys::OverlayScroll::PhoneDrawer.key();
+        let swatches_0 = swatch_rects_by_id(&h.host);
+        let top_y = swatches_0[0].1.y;
+        let cols = swatches_0.iter().take_while(|(_, r)| (r.y - top_y).abs() < 2.0).count();
+        assert!(cols >= 6 && swatches_0.len() > cols, "640x360 stacked palette rows: cols={cols} total={}", swatches_0.len());
+        let drawer_vp = h.host.latest_layout().scroll_bindings.get(&drawer_key).expect("drawer scroll binding").viewport_rect;
+        let row1_bottom = swatches_0[cols].1.max_y();
+        let start_scroll = if row1_bottom > drawer_vp.max_y() - 4.0 {
+            let needed = (row1_bottom - (drawer_vp.max_y() - 12.0)).max(0.0);
+            let _ = h.host.sync_scroll_offset(drawer_key, needed);
+            let _ = h.frame();
+            h.host.scroll_offset(drawer_key)
+        } else {
+            0.0
+        };
         let swatches = swatch_rects_by_id(&h.host);
-        let top_y = swatches[0].1.y;
-        let cols = swatches.iter().take_while(|(_, r)| (r.y - top_y).abs() < 2.0).count();
-        assert!(cols >= 6 && swatches.len() > cols, "640x360 stacked palette rows: cols={cols} total={}", swatches.len());
         let (target_id, target_rect) = swatches[0];
         let (drag_id, drag_rect) = swatches[cols];
         let p0 = PhoneHarness::center(drag_rect);
         let p1 = PhoneHarness::center(target_rect);
-        let drawer_key = scroll_keys::OverlayScroll::PhoneDrawer.key();
 
         let mut acts: Vec<UiAction> = h.touch(201, PointerPhase::Down, p0, 2).into_ui_actions().collect();
         for step in 1..=3 {
@@ -4011,7 +4022,7 @@ fn review10c_palette_touch_vertical_reorder_and_invalid_drops_and_edge_scroll() 
             let _ = h.frame();
         }
         acts.extend(h.touch(201, PointerPhase::Up, p1, 16).into_ui_actions());
-        assert_eq!(h.host.scroll_offset(drawer_key), 0.0, "640x360 vertical touch swatch drag must not scroll drawer");
+        assert!((h.host.scroll_offset(drawer_key) - start_scroll).abs() < 0.01, "640x360 vertical touch swatch drag must not scroll drawer");
         assert!(
             acts.iter().any(|a| matches!(
                 a,
@@ -5658,4 +5669,1395 @@ fn phone_command_search_return_with_keyboard_open_zooms_around_unobstructed_cent
     assert_eq!(h.session.state().camera.work_area, expected_work_area);
     assert_eq!(h.session.state().camera.zoom, expected_zoom);
     assert_eq!(h.session.state().camera.translation, expected_translation);
+}
+
+#[test]
+fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_sheets() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use crate::overlays::OverlayPart;
+    use layer_ui::{BrushSetFamily, DrawerPicker, HeaderSize};
+    use layer_ui_kit::components::charts::palette_choice_rows;
+    use layer_ui_kit::components::form::FormTarget;
+    use layer_ui_kit::components::panel_layout::ListPanel;
+    use layer_ui_kit::components::phone_sheet::{EDGE_SHEET_GRIP_INSET, EDGE_SHEET_GRIP_LENGTH, EDGE_SHEET_GRIP_THICKNESS};
+
+    let tablet_sketch_scale = layer_ui::DrawerScale::from_tile_height(HeaderSize::Medium.tile());
+    let expected_row_h = tablet_sketch_scale.row_height();
+    let expected_row_r = tablet_sketch_scale.row_radius();
+    let expected_pad = tablet_sketch_scale.padding();
+    let expected_outer_r = tablet_sketch_scale.corner_radius();
+    assert_eq!((expected_row_h, expected_row_r, expected_pad, expected_outer_r), (48.0, 24.0, 11.0, 35.0));
+
+    let sheet_glass = |built: &crate::BuiltScene, expected: ctk_scene::Rect| -> (ctk_scene::Rect, ctk_scene::Radii, ctk_scene::ShapeKind) {
+        built
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .filter_map(|cmd| match *cmd {
+                DrawCmd::GlassPanel { rect, radii, shape, .. }
+                    if (rect.x - expected.x).abs() <= 1.5
+                        && (rect.y - expected.y).abs() <= 1.5
+                        && (rect.width - expected.width).abs() <= 1.5
+                        && (rect.height - expected.height).abs() <= 1.5 =>
+                {
+                    Some((rect, radii, shape))
+                }
+                _ => None,
+            })
+            .next()
+            .unwrap_or_else(|| panic!("missing GlassPanel matching sheet rect {expected:?}"))
+    };
+
+    let grip_pill = |built: &crate::BuiltScene, sheet: ctk_scene::Rect, landscape: bool| -> ctk_scene::Rect {
+        let (ew, eh) = if landscape {
+            (EDGE_SHEET_GRIP_THICKNESS, EDGE_SHEET_GRIP_LENGTH)
+        } else {
+            (EDGE_SHEET_GRIP_LENGTH, EDGE_SHEET_GRIP_THICKNESS)
+        };
+        built
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match *cmd {
+                DrawCmd::QuadSdf { rect, .. }
+                    if (rect.width - ew).abs() <= 0.5
+                        && (rect.height - eh).abs() <= 0.5
+                        && sheet.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) =>
+                {
+                    Some(rect)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing grip pill inside {sheet:?} (landscape={landscape})"))
+    };
+
+    let quad_radius_for = |built: &crate::BuiltScene, target: ctk_scene::Rect| -> Option<f32> {
+        built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            DrawCmd::QuadSdf { rect, radii, .. }
+                if (rect.x - target.x).abs() <= 1.5
+                    && (rect.y - target.y).abs() <= 1.5
+                    && (rect.width - target.width).abs() <= 1.5
+                    && (rect.height - target.height).abs() <= 1.5 =>
+            {
+                Some(radii.0[0])
+            }
+            _ => None,
+        })
+    };
+
+    let hosts: [(&str, Platform, [f32; 2], ctk::EdgeInsets, ctk::CornerRadii); 6] = [
+        (
+            "no-corner-portrait",
+            Platform::Android,
+            [390.0, 844.0],
+            ctk::EdgeInsets::default(),
+            ctk::CornerRadii::default(),
+        ),
+        (
+            "no-corner-landscape",
+            Platform::Android,
+            [844.0, 390.0],
+            ctk::EdgeInsets::default(),
+            ctk::CornerRadii::default(),
+        ),
+        (
+            "iphone-portrait",
+            Platform::Ios,
+            [390.0, 844.0],
+            ctk::EdgeInsets { left: 0.0, top: 59.0, right: 0.0, bottom: 34.0 },
+            ctk::CornerRadii { top_left: 55.0, top_right: 55.0, bottom_right: 55.0, bottom_left: 55.0 },
+        ),
+        (
+            "iphone-landscape",
+            Platform::Ios,
+            [844.0, 390.0],
+            ctk::EdgeInsets { left: 59.0, top: 0.0, right: 59.0, bottom: 21.0 },
+            ctk::CornerRadii { top_left: 55.0, top_right: 55.0, bottom_right: 55.0, bottom_left: 55.0 },
+        ),
+        (
+            "android-portrait",
+            Platform::Android,
+            [412.0, 891.0],
+            ctk::EdgeInsets { left: 0.0, top: 28.0, right: 0.0, bottom: 24.0 },
+            ctk::CornerRadii { top_left: 32.0, top_right: 32.0, bottom_right: 32.0, bottom_left: 32.0 },
+        ),
+        (
+            "android-landscape",
+            Platform::Android,
+            [891.0, 412.0],
+            ctk::EdgeInsets { left: 28.0, top: 0.0, right: 28.0, bottom: 24.0 },
+            ctk::CornerRadii { top_left: 32.0, top_right: 32.0, bottom_right: 32.0, bottom_left: 32.0 },
+        ),
+    ];
+
+    for (host_name, platform, viewport, safe_area, corners) in hosts {
+        let landscape = viewport[0] > viewport[1];
+        let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+        h.set_insets(ctk::WindowInsets { safe_area, corners, ..Default::default() });
+        let phone = h.layout();
+        let gap = PhoneLayout::SHEET_EDGE_GAP;
+        assert_eq!(gap, 8.0);
+        let corner_arr = corners.to_array();
+        let outer_corner = |r: f32| if r > 0.0 { (r - gap).max(expected_outer_r) } else { expected_outer_r };
+        let expected_radii = if !landscape {
+            [expected_outer_r, expected_outer_r, outer_corner(corner_arr[2]), outer_corner(corner_arr[3])]
+        } else {
+            [expected_outer_r, outer_corner(corner_arr[1]), outer_corner(corner_arr[2]), expected_outer_r]
+        };
+        let expected_bottom_pad = expected_pad.max(safe_area.bottom - gap);
+        let expected_right_pad = expected_pad.max(safe_area.right - gap);
+        let expected_left_pad = if landscape {
+            expected_pad
+        } else {
+            expected_pad.max(safe_area.left - gap)
+        };
+
+        let check_sheet_frame = |name: &str, built: &crate::BuiltScene, tall: bool, expanded: bool| -> (ctk_scene::Rect, ctk_scene::Rect) {
+            let layout = phone.sheet_layout(tall);
+            let open = layer_ui_kit::bounds_to_rect(if expanded { layout.expanded } else { layout.open });
+            if !landscape {
+                assert!((open.x - gap).abs() <= 0.5, "{host_name}/{name}: left outer gap");
+                assert!(((viewport[0] - open.max_x()) - gap).abs() <= 0.5, "{host_name}/{name}: right outer gap");
+                assert!(((viewport[1] - open.max_y()) - gap).abs() <= 0.5, "{host_name}/{name}: bottom outer gap");
+            } else {
+                assert!(((viewport[0] - open.max_x()) - gap).abs() <= 0.5, "{host_name}/{name}: landscape right outer gap");
+                assert!(((viewport[1] - open.max_y()) - gap).abs() <= 0.5, "{host_name}/{name}: landscape bottom outer gap");
+            }
+            let (rect, radii, shape) = sheet_glass(built, open);
+            assert_eq!(shape, ctk_scene::ShapeKind::Squircle, "{host_name}/{name}: squircle shape");
+            assert_eq!(radii.0, expected_radii, "{host_name}/{name}: outer radii");
+            for r in radii.0 {
+                assert!(r >= expected_outer_r, "{host_name}/{name}: corner {r} < tablet Sketch {expected_outer_r}");
+            }
+            let pill = grip_pill(built, rect, landscape);
+            if !landscape {
+                assert!((pill.y - (rect.y + EDGE_SHEET_GRIP_INSET)).abs() <= 0.5, "{host_name}/{name}: portrait grip y");
+                assert!(pill.max_y() <= rect.y + expected_pad, "{host_name}/{name}: grip sits inside 11 px top padding");
+            } else {
+                assert!((pill.x - (rect.x + EDGE_SHEET_GRIP_INSET)).abs() <= 0.5, "{host_name}/{name}: landscape grip x");
+                assert!(pill.max_x() <= rect.x + expected_pad, "{host_name}/{name}: grip sits inside 11 px left padding");
+            }
+            let extra_b = layout.content_padding[3];
+            assert!(((extra_b + expected_pad) - expected_bottom_pad).abs() <= 0.5, "{host_name}/{name}: bottom total pad {} vs {}", extra_b + expected_pad, expected_bottom_pad);
+            let extra_r = layout.content_padding[2];
+            assert!(((extra_r + expected_pad) - expected_right_pad).abs() <= 0.5, "{host_name}/{name}: right total pad {} vs {}", extra_r + expected_pad, expected_right_pad);
+            let extra_l = layout.content_padding[0];
+            assert!(((extra_l + expected_pad) - expected_left_pad).abs() <= 0.5, "{host_name}/{name}: left total pad {} vs {}", extra_l + expected_pad, expected_left_pad);
+            (rect, pill)
+        };
+
+        h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]);
+        let built = h.frame();
+        let (sheet, _) = check_sheet_frame("Brushes", &built, false, false);
+        let active_set = h.snap.brush_settings.as_deref().and_then(|v| v.library.as_deref()).and_then(|l| l.active_set()).expect("active set");
+        let active_brush = h.snap.brush_settings.as_deref().and_then(|v| v.library.as_deref()).and_then(|l| l.brushes.iter().find(|b| b.active)).map(|b| b.id).expect("active brush");
+        let set_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Library(LibraryItem::Set(active_set))) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("active brush category row hit");
+        assert_eq!(set_rect.height, expected_row_h, "{host_name}/Brushes: category row height");
+        assert!((set_rect.x - (sheet.x + expected_left_pad)).abs() <= 0.5, "{host_name}/Brushes: category left pad {}", set_rect.x - sheet.x);
+        assert_eq!(quad_radius_for(&built, set_rect), Some(expected_row_r), "{host_name}/Brushes: category row radius");
+        let brush_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Library(LibraryItem::Brush(active_brush))) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("active brush preset row hit");
+        assert!(brush_rect.height >= expected_row_h, "{host_name}/Brushes: brush row height {}", brush_rect.height);
+        assert!(((sheet.max_x() - brush_rect.max_x()) - expected_right_pad).abs() <= 0.5, "{host_name}/Brushes: brush right pad {}", sheet.max_x() - brush_rect.max_x());
+        assert_eq!(quad_radius_for(&built, brush_rect), Some(expected_row_r), "{host_name}/Brushes: brush row radius");
+        let close_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Close) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("Brushes Close button");
+        assert!(close_rect.x >= sheet.x && close_rect.max_x() <= sheet.max_x() - expected_right_pad + 4.0, "{host_name}/Brushes: Close fits inside header");
+        assert!(close_rect.y >= sheet.y && close_rect.max_y() <= sheet.y + tablet_sketch_scale.header_height() + 1.0, "{host_name}/Brushes: Close inside 60 px header (not shifted by 18 px grip)");
+
+        h.apply([
+            UiAction::Invoke { command: CommandId::Lasso },
+            UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } },
+        ]);
+        let built = h.frame();
+        let (sheet, _) = check_sheet_frame("Select", &built, false, false);
+        let select_rows: Vec<(ctk_scene::Rect, bool)> = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            let p = h.host.latest_layout().parts.form_part(*hit)?;
+            let DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(variant))) = p.item else { return None };
+            if p.target != FormTarget::Activate { return None; }
+            let selected = h.snap.brush_settings.as_deref()
+                .and_then(|v| v.drawer_picker.as_deref())
+                .and_then(|tp| tp.rows.iter().find(|row| matches!(row.key, layer_ui::DrawerPickerRowKey::Tool { variant: v } if v == variant)))
+                .is_some_and(|row| row.item.selected);
+            Some((*r, selected))
+        }).collect();
+        let first_sel = select_rows.iter().map(|&(r, _)| r).min_by(|a, b| a.y.total_cmp(&b.y)).expect("Select rows");
+        assert_eq!(first_sel.height, expected_row_h, "{host_name}/Select: row height");
+        assert!((first_sel.x - (sheet.x + expected_left_pad)).abs() <= 0.5, "{host_name}/Select: left pad");
+        assert!(((sheet.max_x() - first_sel.max_x()) - expected_right_pad).abs() <= 0.5, "{host_name}/Select: right pad");
+        assert!((first_sel.y - (sheet.y + tablet_sketch_scale.header_height() + expected_pad)).abs() <= 0.5, "{host_name}/Select: first row top {}", first_sel.y - sheet.y);
+        let selected_sel = select_rows.iter().find_map(|&(r, sel)| sel.then_some(r)).expect("selected Select row");
+        assert_eq!(quad_radius_for(&built, selected_sel), Some(expected_row_r), "{host_name}/Select: selected row radius");
+        h.apply([UiAction::Invoke { command: CommandId::DrawingBrush }]);
+
+        h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]);
+        let built = h.frame();
+        let (sheet, _) = check_sheet_frame("Filters", &built, false, false);
+        let filter_set_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| matches!(p.item, DialogItem::Brush(BrushItem::Library(LibraryItem::FilterSet(_)))) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("Filters category row");
+        assert_eq!(filter_set_rect.height, expected_row_h, "{host_name}/Filters: category row height");
+        assert!((filter_set_rect.x - (sheet.x + expected_left_pad)).abs() <= 0.5, "{host_name}/Filters: left pad");
+        assert_eq!(quad_radius_for(&built, filter_set_rect), Some(expected_row_r), "{host_name}/Filters: selected category radius");
+
+        h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
+        let built = h.frame();
+        let (sheet, _) = check_sheet_frame("Layers", &built, false, false);
+        let layer_row = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |_, p| matches!(p, crate::panels::PanelPart::LayerRow { .. }))
+                .filter(|&ok| ok)
+                .map(|_| *r)
+        }).expect("Layers row hit");
+        let layers_layout = phone.sheet_layout(false);
+        let expected_layer_w = sheet.width - layers_layout.content_padding[0] - layers_layout.content_padding[2];
+        assert_eq!(layer_row.height, 40.0, "{host_name}/Layers: unscaled row height");
+        assert!((layer_row.width - expected_layer_w).abs() <= 1.0, "{host_name}/Layers: edge-to-edge width {} vs {expected_layer_w}", layer_row.width);
+        assert_eq!(quad_radius_for(&built, layer_row), Some(0.0), "{host_name}/Layers: full-bleed square row");
+        let layer_header = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |_, p| matches!(p, crate::panels::PanelPart::LayerBlendButton { .. }))
+                .filter(|&ok| ok)
+                .map(|_| *r)
+        }).next().expect("Layers blend button");
+        assert_eq!(layer_header.height, 26.0, "{host_name}/Layers: unscaled blend dropdown height");
+        assert!((layer_header.y - (sheet.y + expected_pad)).abs() <= 0.5, "{host_name}/Layers: header top {} vs {expected_pad}", layer_header.y - sheet.y);
+
+        h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
+        let built = h.frame();
+        let (sheet, _) = check_sheet_frame("Color", &built, false, false);
+        let color_top = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, _| panel == Panel::Color).filter(|&ok| ok).map(|_| r.y)
+        }).fold(f32::INFINITY, f32::min);
+        assert!(color_top >= sheet.y + expected_pad - 0.5 && color_top < sheet.y + expected_pad + 20.0, "{host_name}/Color: top {} relative to sheet {}", color_top - sheet.y, sheet.y);
+
+        h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::FilterTypes } }]);
+        let built = h.frame();
+        let (sheet, _) = check_sheet_frame("Adjustments/FilterTypes", &built, false, false);
+        let ft_rows: Vec<ctk_scene::Rect> = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, p| panel == Panel::FilterTypes && matches!(p, crate::panels::PanelPart::Action { .. }))
+                .filter(|&ok| ok)
+                .map(|_| *r)
+        }).collect();
+        let first_ft = ft_rows.iter().copied().min_by(|a, b| a.y.total_cmp(&b.y)).expect("FilterTypes rows");
+        assert_eq!(first_ft.height, expected_row_h, "{host_name}/FilterTypes: row height");
+        assert!((first_ft.x - (sheet.x + expected_left_pad)).abs() <= 0.5, "{host_name}/FilterTypes: left pad");
+        assert!(((sheet.max_x() - first_ft.max_x()) - expected_right_pad).abs() <= 0.5, "{host_name}/FilterTypes: right pad");
+        assert!((first_ft.y - (sheet.y + expected_pad)).abs() <= 0.5, "{host_name}/FilterTypes: top pad {}", first_ft.y - sheet.y);
+        let ft_actions = h.tap(PhoneHarness::center(first_ft));
+        h.apply(ft_actions);
+        let built_ft = h.frame();
+        assert_eq!(quad_radius_for(&built_ft, first_ft), Some(expected_row_r), "{host_name}/FilterTypes: selected row radius");
+
+        h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+        let built = h.frame();
+        let (sheet, _) = check_sheet_frame("BrushSettings", &built, true, false);
+        let bs_close = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Close) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("BrushSettings Close button");
+        assert_eq!(bs_close.height, 30.0, "{host_name}/BrushSettings: unscaled header button height");
+        assert!(
+            bs_close.y >= sheet.y + expected_pad && bs_close.max_y() <= sheet.y + 56.0,
+            "{host_name}/BrushSettings: header button {bs_close:?} inside unscaled 55 px header (sheet y={})",
+            sheet.y,
+        );
+
+        h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        let built = h.frame();
+        let (sheet, _) = check_sheet_frame("Menu", &built, false, false);
+        let menu_row = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.phone_menu(*hit)
+                .filter(|p| matches!(p, PhoneMenuPart::Row(_) | PhoneMenuPart::Switcher))
+                .map(|_| *r)
+        }).min_by(|a, b| a.y.total_cmp(&b.y)).expect("Menu first row");
+        assert_eq!(menu_row.height, 32.0, "{host_name}/Menu: unscaled row height");
+        assert!((menu_row.x - (sheet.x + expected_left_pad)).abs() <= 0.5, "{host_name}/Menu: left pad {}", menu_row.x - sheet.x);
+        assert!((menu_row.y - (sheet.y + expected_pad)).abs() <= 0.5, "{host_name}/Menu: top pad {}", menu_row.y - sheet.y);
+        assert!(((sheet.max_x() - menu_row.max_x()) - expected_right_pad).abs() <= 0.5, "{host_name}/Menu: right pad {}", sheet.max_x() - menu_row.max_x());
+        let menu_style = layer_ui_kit::components::header::phone_menu::phone_menu_style(&layer_ui_kit::CapyTheme::dark_default().for_phone_sheet());
+        assert_eq!(menu_style.row_height, 32.0, "{host_name}/Menu: style row height");
+        assert_eq!(menu_style.pad_x, expected_pad, "{host_name}/Menu: style pad_x");
+        assert_eq!(menu_style.pad_y, expected_pad, "{host_name}/Menu: style pad_y");
+        let press_row = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.phone_menu(*hit)
+                .filter(|p| matches!(p, PhoneMenuPart::Row(_)))
+                .map(|_| *r)
+        }).min_by(|a, b| a.y.total_cmp(&b.y)).expect("Menu pressable row");
+        let _ = h.touch(44, PointerPhase::Down, PhoneHarness::center(press_row), 2);
+        let pressed_menu = h.frame();
+        assert_eq!(quad_radius_for(&pressed_menu, press_row), Some(menu_style.item_radius), "{host_name}/Menu: painted row radius");
+        let _ = h.touch(44, PointerPhase::Cancel, PhoneHarness::center(press_row), 2);
+
+        h.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+        let built = h.frame();
+        let (sheet, _) = check_sheet_frame("CommandSearch", &built, false, true);
+        let input_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_overlay(*hit, |p| matches!(p, OverlayPart::CommandSearchInput))
+                .filter(|&ok| ok)
+                .map(|_| *r)
+        }).expect("CommandSearch input");
+        assert!((input_rect.x - (sheet.x + expected_left_pad)).abs() <= 0.5, "{host_name}/CommandSearch: left pad {}", input_rect.x - sheet.x);
+        assert!((input_rect.y - (sheet.y + expected_pad)).abs() <= 0.5, "{host_name}/CommandSearch: top pad {}", input_rect.y - sheet.y);
+        let search_row = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_overlay(*hit, |p| matches!(p, OverlayPart::CommandSearchResult(_)))
+                .filter(|&ok| ok)
+                .map(|_| *r)
+        }).min_by(|a, b| a.y.total_cmp(&b.y)).expect("CommandSearch first result row");
+        assert_eq!(search_row.height, expected_row_h, "{host_name}/CommandSearch: result row height");
+        assert!((search_row.x - (sheet.x + expected_left_pad)).abs() <= 0.5, "{host_name}/CommandSearch: row left pad");
+        assert!(((sheet.max_x() - search_row.max_x()) - expected_right_pad).abs() <= 0.5, "{host_name}/CommandSearch: row right pad");
+        assert_eq!(quad_radius_for(&built, search_row), Some(expected_row_r), "{host_name}/CommandSearch: selected result row radius");
+        h.apply([UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Close }]);
+    }
+
+    let scaled_theme = layer_ui_kit::CapyTheme::dark_default().for_drawer(Some(tablet_sketch_scale));
+    let pal_list = palette_choice_rows(3, &scaled_theme.metrics);
+    assert_eq!(pal_list.height(), expected_row_h * 3.0);
+    let adj_layout = ListPanel::Adjustments.layout(ctk_scene::Rect::new(0.0, 0.0, 374.0, 390.0), &scaled_theme.metrics).expect("Adjustments layout");
+    assert_eq!(adj_layout.content.x, expected_pad);
+}
+
+#[test]
+fn phone_sheet_header_drag_moves_sheet_while_header_buttons_keep_hits() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSetFamily, DrawerPicker};
+    use layer_ui_kit::components::form::FormTarget;
+
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        let landscape = viewport[0] > viewport[1];
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.host.set_reduced_motion(false);
+
+        h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        let _ = h.host.target_rect(crate::TargetQuery::Drawer).expect("Brushes drawer");
+
+        let search_btn = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::SearchToggle) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("Brushes Search button");
+        let _ = h.tap([search_btn.x + search_btn.width * 0.5, search_btn.y + 2.0]);
+        let _ = h.frame();
+        let search_field_visible = h.host.latest_layout().hits.iter().any(|(_, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .is_some_and(|p| p.item == DialogItem::Brush(BrushItem::Library(crate::brush_library::LibraryItem::Search)) && p.target == FormTarget::Field)
+        });
+        assert!(search_field_visible, "{viewport:?}: tapping Search header button top edge opens search");
+        let close_btn = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Close) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("Brushes Close button");
+        let close_actions = h.tap([close_btn.x + close_btn.width * 0.5, close_btn.y + 2.0]);
+        assert!(
+            close_actions.iter().any(|a| matches!(a, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close })),
+            "{viewport:?}: tapping Close header button top edge fires Close: {close_actions:?}"
+        );
+        h.apply(close_actions);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+
+        for offset_y in [15.0_f32, 30.0] {
+            h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]);
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+            let open = h.host.target_rect(crate::TargetQuery::Drawer).expect("reopened Brushes drawer");
+            let empty_header = [open.x + open.width * 0.5, open.y + offset_y];
+            let _ = h.touch(31, PointerPhase::Down, empty_header, 2);
+            let moved = if landscape { [empty_header[0] + 120.0, empty_header[1]] } else { [empty_header[0], empty_header[1] + 120.0] };
+            let up = if landscape { [empty_header[0] + 360.0, empty_header[1]] } else { [empty_header[0], empty_header[1] + 360.0] };
+            let _ = h.touch(31, PointerPhase::Move, moved, 10);
+            let header_drag: Vec<_> = h.touch(31, PointerPhase::Up, up, 10).into_ui_actions().collect();
+            assert!(
+                header_drag.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })),
+                "{viewport:?} (y+{offset_y}): dragging empty header space moves/dismisses Brushes sheet: {header_drag:?}"
+            );
+            h.apply(header_drag);
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+        }
+
+        h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        let bs_open = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(true).open);
+        let bs_close = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Close) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("BrushSettings Close button");
+        let bs_close_actions = h.tap(PhoneHarness::center(bs_close));
+        assert!(
+            bs_close_actions.iter().any(|a| matches!(a, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close })),
+            "{viewport:?}: tapping BrushSettings Close fires Close: {bs_close_actions:?}"
+        );
+        h.apply(bs_close_actions);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+
+        h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        let bs_header = [bs_open.x + 120.0_f32.min(bs_open.width * 0.35), bs_open.y + 24.0];
+        let _ = h.touch(32, PointerPhase::Down, bs_header, 2);
+        let bs_move = if landscape { [bs_header[0] + 120.0, bs_header[1]] } else { [bs_header[0], bs_header[1] + 120.0] };
+        let bs_up = if landscape { [bs_header[0] + 360.0, bs_header[1]] } else { [bs_header[0], bs_header[1] + 360.0] };
+        let _ = h.touch(32, PointerPhase::Move, bs_move, 10);
+        let bs_drag: Vec<_> = h.touch(32, PointerPhase::Up, bs_up, 10).into_ui_actions().collect();
+        assert!(
+            bs_drag.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })),
+            "{viewport:?}: dragging BrushSettings empty header moves/dismisses sheet: {bs_drag:?}"
+        );
+        h.apply(bs_drag);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+
+        for (label, open_action) in [
+            ("Menu", UiAction::Phone { action: PhoneAction::Menu }),
+            ("Color", UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }),
+            ("CommandSearch", UiAction::Invoke { command: CommandId::SearchCommands }),
+        ] {
+            h.apply([open_action]);
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+            let layout = h.layout().sheet_layout(false);
+            let rect = if label == "CommandSearch" {
+                layer_ui_kit::bounds_to_rect(layout.expanded)
+            } else {
+                layer_ui_kit::bounds_to_rect(layout.open)
+            };
+            let pill_pt = if landscape {
+                [rect.x + 5.5, rect.y + rect.height * 0.5]
+            } else {
+                [rect.x + rect.width * 0.5, rect.y + 5.5]
+            };
+            let _ = h.touch(33, PointerPhase::Down, pill_pt, 2);
+            let drag_m = if landscape { [pill_pt[0] + 120.0, pill_pt[1]] } else { [pill_pt[0], pill_pt[1] + 120.0] };
+            let drag_u = if landscape { [pill_pt[0] + 360.0, pill_pt[1]] } else { [pill_pt[0], pill_pt[1] + 360.0] };
+            let _ = h.touch(33, PointerPhase::Move, drag_m, 10);
+            let fling: Vec<_> = h.touch(33, PointerPhase::Up, drag_u, 10).into_ui_actions().collect();
+            assert!(
+                fling.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })),
+                "{viewport:?}/{label}: dragging directly on grip pill inside 11 px padding moves/dismisses sheet: {fling:?}"
+            );
+            h.apply(fling);
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+        }
+    }
+}
+
+#[test]
+fn tablet_desktop_and_web_drawers_remain_unchanged() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::HeaderItem;
+    use layer_ui_kit::components::form::FormTarget;
+
+    let cases = [
+        ("tablet-sketch-1024", Platform::Ios, [1024.0_f32, 768.0], WorkspacePreset::Painter, 35.0_f32, 11.0_f32, 48.0_f32, 24.0_f32),
+        ("tablet-sketch-1366", Platform::Android, [1366.0, 1024.0], WorkspacePreset::Painter, 35.0, 11.0, 48.0, 24.0),
+        ("tablet-paint-1024", Platform::Ios, [1024.0, 768.0], WorkspacePreset::Illustrator, 26.0, 8.0, 36.0, 18.0),
+        ("desktop-sketch-1440", Platform::Gtk, [1440.0, 900.0], WorkspacePreset::Painter, 35.0, 11.0, 48.0, 24.0),
+        ("web-paint-1280", Platform::Web, [1280.0, 800.0], WorkspacePreset::Illustrator, 26.0, 8.0, 36.0, 18.0),
+    ];
+
+    for (name, platform, vp, preset, expected_outer_r, expected_pad, expected_row_h, expected_row_r) in cases {
+        let mut session = test_session_with_preset(platform, vp.map(|v| v as u32), preset);
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.set_reduced_motion(true);
+        let snap0 = apply_host_measurements(&mut session, vp, 1.0, 1);
+        host.update_snapshot(snap0, 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+
+        let brush_header_id = session.state().workspace.layout.header.entries().find_map(|e| match e.item {
+            HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } } => Some(e.id),
+            _ => None,
+        });
+        let brush_header_id = match brush_header_id {
+            Some(id) => id,
+            None => {
+                let mut ws = session.state().workspace.clone();
+                ws.layout.header.add(
+                    layer_ui::HeaderZone::Left,
+                    None,
+                    &[HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } }],
+                ).unwrap();
+                session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+                let snap_added = apply_host_measurements(&mut session, vp, 1.0, 2);
+                host.update_snapshot(snap_added, 5 * MS);
+                let _ = host.build_scene(vp, 1.0, Some(true), 5 * MS);
+                session.state().workspace.layout.header.entries().find_map(|e| match e.item {
+                    HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } } => Some(e.id),
+                    _ => None,
+                }).expect("added header DrawingBrush")
+            }
+        };
+        session.dispatch(UiAction::ActivateHeaderItem { id: brush_header_id }).unwrap();
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 3);
+        host.update_snapshot(snap.clone(), 10 * MS);
+        let built = host.build_scene(vp, 1.0, Some(true), 10 * MS);
+
+        let drawer_rect = host.target_rect(crate::TargetQuery::Drawer).expect("non-phone Brushes drawer rect");
+        let (_, drawer_radii, drawer_shape) = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            DrawCmd::GlassPanel { rect, radii, shape, .. }
+                if (rect.x - drawer_rect.x).abs() <= 1.5
+                    && (rect.y - drawer_rect.y).abs() <= 1.5
+                    && (rect.width - drawer_rect.width).abs() <= 1.5
+                    && (rect.height - drawer_rect.height).abs() <= 1.5 =>
+            {
+                Some((rect, radii, shape))
+            }
+            _ => None,
+        }).expect("non-phone Brushes GlassPanel");
+        assert_eq!(drawer_shape, ctk_scene::ShapeKind::Squircle, "{name}");
+        assert!(drawer_radii.0.iter().any(|&r| (r - expected_outer_r).abs() <= 0.5), "{name}: outer radii {drawer_radii:?} vs {expected_outer_r}");
+        let active_set = snap.brush_settings.as_deref().and_then(|v| v.library.as_deref()).and_then(|l| l.active_set()).expect("active set");
+        let set_rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Library(LibraryItem::Set(active_set))) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("non-phone category row");
+        assert_eq!(set_rect.height, expected_row_h, "{name}: category row height");
+        assert!((set_rect.x - (drawer_rect.x + expected_pad)).abs() <= 0.5, "{name}: inner padding {}", set_rect.x - drawer_rect.x);
+        let row_r = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            DrawCmd::QuadSdf { rect, radii, .. }
+                if (rect.x - set_rect.x).abs() <= 1.5
+                    && (rect.y - set_rect.y).abs() <= 1.5
+                    && (rect.width - set_rect.width).abs() <= 1.5
+                    && (rect.height - set_rect.height).abs() <= 1.5 =>
+            {
+                Some(radii.0[0])
+            }
+            _ => None,
+        });
+        assert_eq!(row_r, Some(expected_row_r), "{name}: category row radius");
+    }
+
+    let mut tablet = test_session_with_preset(Platform::Ios, [1024, 768], WorkspacePreset::Painter);
+    let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    host.set_reduced_motion(true);
+    let snap0 = apply_host_measurements(&mut tablet, [1024.0, 768.0], 1.0, 1);
+    host.update_snapshot(snap0, 0);
+    let _ = host.build_scene([1024.0, 768.0], 1.0, Some(true), 0);
+    let layers_id = tablet.state().workspace.layout.header.entries().find_map(|e| match e.item {
+        HeaderItem::Tool { control: ToolbarControl::Panel { panel: Panel::Layers } } => Some(e.id),
+        _ => None,
+    }).expect("Sketch header Layers");
+    tablet.dispatch(UiAction::ActivateHeaderItem { id: layers_id }).unwrap();
+    let snap = apply_host_measurements(&mut tablet, [1024.0, 768.0], 1.0, 2);
+    host.update_snapshot(snap, 10 * MS);
+    let built = host.build_scene([1024.0, 768.0], 1.0, Some(true), 10 * MS);
+    let drawer_rect = host.target_rect(crate::TargetQuery::Drawer).expect("tablet Sketch Layers drawer");
+    let layer_row = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        host.latest_layout().parts.with_panel(*hit, |_, p| matches!(p, crate::panels::PanelPart::LayerRow { .. }))
+            .filter(|&ok| ok)
+            .map(|_| *r)
+    }).expect("tablet Layers row");
+    assert_eq!(layer_row.height, 48.0);
+    let layer_header_y = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+        host.latest_layout().parts.with_panel(*hit, |_, p| matches!(p, crate::panels::PanelPart::LayerBlendButton { .. }))
+            .filter(|&ok| ok)
+            .map(|_| r.y)
+    }).next().expect("tablet Layers blend button");
+    assert!((layer_header_y - (drawer_rect.y + 8.0)).abs() <= 1.0);
+    let layer_r = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+        DrawCmd::QuadSdf { rect, radii, .. } if (rect.y - layer_row.y).abs() <= 1.0 && (rect.height - layer_row.height).abs() <= 1.0 => Some(radii.0[0]),
+        _ => None,
+    });
+    assert_eq!(layer_r, Some(0.0));
+}
+
+#[test]
+fn phone_menu_keeps_main_content_sizes_and_never_truncates_switcher_labels_at_390_and_360() {
+    use ctk_scene::DrawCmd;
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart;
+
+    let fixture = SwitcherFixture::new(
+        Platform::Android,
+        &[
+            ("sketch", "Sketch", WorkspacePreset::Painter),
+            ("paint", "Paint", WorkspacePreset::Illustrator),
+            ("photo", "Photo", WorkspacePreset::Photographer),
+        ],
+    );
+    for (name, viewport) in [
+        ("portrait-390", [390.0_f32, 844.0]),
+        ("portrait-360", [360.0, 780.0]),
+        ("landscape-844", [844.0, 390.0]),
+    ] {
+        for dark in [true, false] {
+            let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+            h.dark = dark;
+            fixture.activate(&mut h, "sketch");
+            h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+            let built = h.frame();
+            let sheet_open = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+            let outer_radii = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+                DrawCmd::GlassPanel { rect, radii, .. }
+                    if (rect.width - sheet_open.width).abs() <= 1.5 && (rect.height - sheet_open.height).abs() <= 1.5 =>
+                {
+                    Some(radii)
+                }
+                _ => None,
+            }).expect("menu sheet GlassPanel");
+            assert_eq!(outer_radii.0, [35.0; 4], "{name} dark={dark}: outer corners");
+
+            let choice_rects: Vec<ctk_scene::Rect> = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+                h.host.latest_layout().parts.phone_menu(*hit)
+                    .filter(|p| matches!(p, PhoneMenuPart::SwitcherChoice(_)))
+                    .map(|_| *r)
+            }).collect();
+            assert_eq!(choice_rects.len(), 3, "{name} dark={dark}: three workspace choices");
+            for label in ["Sketch", "Paint", "Photo"] {
+                let run = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::TextRun(run) if run.text.as_ref() == label => Some(run),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("{name} dark={dark}: missing switcher label {label}"));
+                let natural_w = ctk::with_shared_measurer(|m| {
+                    m.measure(ctk_scene::TextMeasureRequest::new(label, run.style())).width
+                });
+                assert!(
+                    natural_w <= run.rect.width + 0.5,
+                    "{name} dark={dark}: switcher label '{label}' truncated: natural {natural_w:.1} > rect {:.1}",
+                    run.rect.width,
+                );
+            }
+
+            let row_rects: Vec<ctk_scene::Rect> = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+                h.host.latest_layout().parts.phone_menu(*hit)
+                    .filter(|p| matches!(p, PhoneMenuPart::Row(_)))
+                    .map(|_| *r)
+            }).collect();
+            assert!(row_rects.len() >= 6, "{name} dark={dark}: expected unscaled menu rows (~7), got {}", row_rects.len());
+            for row in &row_rects {
+                assert_eq!(row.height, 32.0, "{name} dark={dark}: unscaled 32 px menu row height");
+            }
+            let first_row = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+                h.host.latest_layout().parts.phone_menu(*hit)
+                    .filter(|p| matches!(p, PhoneMenuPart::Row(_) | PhoneMenuPart::Switcher))
+                    .map(|_| *r)
+            }).min_by(|a, b| a.y.total_cmp(&b.y)).expect("first menu row");
+            assert!((first_row.y - (sheet_open.y + 11.0)).abs() <= 0.5, "{name} dark={dark}: top pad {}", first_row.y - sheet_open.y);
+            assert!((first_row.x - (sheet_open.x + 11.0)).abs() <= 0.5, "{name} dark={dark}: left pad {}", first_row.x - sheet_open.x);
+
+            let strip_icons: Vec<f32> = built.scene.display_list.commands.iter().filter_map(|cmd| match *cmd {
+                DrawCmd::Icon { rect, .. } if rect.y >= sheet_open.max_y() - 56.0 => Some(rect.width.max(rect.height)),
+                _ => None,
+            }).collect();
+            assert!(!strip_icons.is_empty(), "{name} dark={dark}: menu footer strip icons");
+            for size in strip_icons {
+                assert!(size <= 20.5, "{name} dark={dark}: footer icon size {size} exceeds main 20 px");
+            }
+        }
+    }
+}
+
+#[test]
+fn phone_color_keeps_main_wheel_swatches_and_visible_landscape_footer_at_844x390() {
+    use ctk_scene::DrawCmd;
+    use layer_ui::ColorPanelLayout;
+
+    let wheel_diameter = |h: &PhoneHarness| -> f32 {
+        h.host.latest_layout().hits.iter().find_map(|(_, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
+                crate::panels::PanelPart::ColorWheelStage { wheel, .. } if panel == Panel::Color => Some(wheel.width),
+                _ => None,
+            }).flatten()
+        }).expect("painted ColorWheelStage")
+    };
+
+    for (name, platform, viewport, has_window_controls, expected_min_wheel) in [
+        ("portrait-390x844", Platform::Android, [390.0_f32, 844.0], false, ColorPanelLayout::new(168.0).unwrap().wheel[2]),
+        ("landscape-android-844x390", Platform::Android, [844.0, 390.0], false, ColorPanelLayout::new(154.0).unwrap().wheel[2]),
+        ("landscape-gtk-844x390", Platform::Gtk, [844.0, 390.0], true, ColorPanelLayout::new(128.0).unwrap().wheel[2]),
+    ] {
+        for dark in [true, false] {
+            let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+            h.dark = dark;
+            if !has_window_controls {
+                let caps = ctk::WindowCapabilities {
+                    window_menu: false,
+                    maximize: false,
+                    minimize: false,
+                    close: false,
+                };
+                h.host.set_window_chrome(ctk::WindowChromeState::from_flags(false, false, Default::default(), caps));
+                h.settle();
+            }
+            h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
+            let built = h.frame();
+            let sheet_open = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+            let outer_radii = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+                DrawCmd::GlassPanel { rect, radii, .. }
+                    if (rect.width - sheet_open.width).abs() <= 1.5 && (rect.height - sheet_open.height).abs() <= 1.5 =>
+                {
+                    Some(radii)
+                }
+                _ => None,
+            }).expect("Color sheet GlassPanel");
+            assert_eq!(outer_radii.0, [35.0; 4], "{name} dark={dark}: outer radii");
+
+            let wheel_d = wheel_diameter(&h);
+            assert!(
+                wheel_d >= expected_min_wheel - 0.5,
+                "{name} dark={dark}: wheel diameter {wheel_d:.1} < expected {expected_min_wheel:.1}",
+            );
+
+            let swatch = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
+                    panel == Panel::Palettes && matches!(p, crate::panels::PanelPart::PaletteSwatch { .. })
+                })
+                .filter(|&ok| ok)
+                .map(|_| *r)
+            }).expect("saved palette swatch");
+            let phone_sheet_m = layer_ui_kit::CAPY_METRICS.for_phone_sheet();
+            let pal_grid = layer_ui_kit::components::charts::PalettePanelRects::grid(
+                sheet_open.width - 6.0,
+                &phone_sheet_m,
+            );
+            let expected_swatch = (pal_grid.pitch - pal_grid.gap) as f32;
+            assert!(
+                (swatch.width - expected_swatch).abs() <= 1.5 && swatch.width <= 38.0,
+                "{name} dark={dark}: unscaled swatch width {} vs {expected_swatch}",
+                swatch.width,
+            );
+            assert!(
+                (swatch.height - expected_swatch).abs() <= 1.5 && swatch.height <= 38.0,
+                "{name} dark={dark}: unscaled swatch height {} vs {expected_swatch}",
+                swatch.height,
+            );
+            assert_eq!(pal_grid.columns, 10, "{name} dark={dark}: expected 10 unscaled palette columns");
+            assert!(
+                ((swatch.x + phone_sheet_m.drawer.palette_tile_inset) - (sheet_open.x + 11.0)).abs() <= 1.0,
+                "{name} dark={dark}: visible swatch left pad {}",
+                swatch.x + phone_sheet_m.drawer.palette_tile_inset - sheet_open.x,
+            );
+
+            let tree = h.host.build_accessibility_tree();
+            let chooser_bounds = tree.nodes.iter().find_map(|(_, n)| {
+                (n.author_id() == Some("palette-chooser")).then(|| n.bounds()).flatten()
+            }).expect("palette chooser a11y node");
+            let palette_chooser = ctk_scene::Rect::from_min_max(
+                chooser_bounds.x0 as f32,
+                chooser_bounds.y0 as f32,
+                chooser_bounds.x1 as f32,
+                chooser_bounds.y1 as f32,
+            );
+            assert_eq!(palette_chooser.height, 26.0, "{name} dark={dark}: unscaled 26 px footer chooser");
+            assert!(
+                palette_chooser.y >= sheet_open.y && palette_chooser.max_y() <= sheet_open.max_y() - 10.5,
+                "{name} dark={dark}: footer chooser {palette_chooser:?} must stay visible inside {sheet_open:?}",
+            );
+            let name_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
+                    panel == Panel::Palettes && matches!(p, crate::panels::PanelPart::PaletteName { .. })
+                })
+                .filter(|&ok| ok)
+                .map(|_| *r)
+            }).expect("palette color name footer");
+            assert!(
+                name_rect.y >= sheet_open.y && name_rect.max_y() <= sheet_open.max_y() - 10.0,
+                "{name} dark={dark}: color name {name_rect:?} must stay visible inside {sheet_open:?}",
+            );
+            let hex_run = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::TextRun(run) if run.text.starts_with('#') => Some(run.rect),
+                _ => None,
+            }).unwrap_or_else(|| panic!("{name} dark={dark}: missing hex footer readout"));
+            assert!(
+                hex_run.y >= sheet_open.y && hex_run.max_y() <= sheet_open.max_y() - 10.0,
+                "{name} dark={dark}: hex readout {hex_run:?} must stay visible inside {sheet_open:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn phone_brush_settings_and_tool_settings_keep_main_control_sizes_with_35px_corners_and_11px_padding() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use ctk_scene::DrawCmd;
+    use layer_ui::{BrushSetFamily, DrawerPicker};
+    use layer_ui_kit::components::form::FormTarget;
+
+    for viewport in [[390.0_f32, 844.0], [844.0, 390.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+
+        h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::ToolSettings } }]);
+        let built = h.frame();
+        let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+        let radii = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            DrawCmd::GlassPanel { rect, radii, .. }
+                if (rect.width - sheet.width).abs() <= 1.5 && (rect.height - sheet.height).abs() <= 1.5 => Some(radii),
+            _ => None,
+        }).expect("ToolSettings GlassPanel");
+        assert_eq!(radii.0, [35.0; 4], "{viewport:?}/ToolSettings: outer radii");
+        let ts_left = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
+                panel == Panel::ToolSettings && !matches!(p, crate::panels::PanelPart::ScrollArea { .. })
+            })
+            .filter(|&ok| ok)
+            .map(|_| r.x)
+        }).fold(f32::INFINITY, f32::min);
+        assert!((ts_left - (sheet.x + 11.0)).abs() <= 1.0, "{viewport:?}/ToolSettings: left pad {}", ts_left - sheet.x);
+        let ts_slider = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
+                panel == Panel::ToolSettings && matches!(p, crate::panels::PanelPart::Slider { .. })
+            })
+            .filter(|&ok| ok)
+            .map(|_| *r)
+        }).expect("ToolSettings slider");
+        assert!(ts_slider.height <= 28.0, "{viewport:?}/ToolSettings: unscaled slider height {}", ts_slider.height);
+
+        h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]);
+        let _ = h.frame();
+        let active_brush = h.snap.brush_settings.as_deref()
+            .and_then(|v| v.library.as_deref())
+            .and_then(|l| l.brushes.iter().find(|b| b.active))
+            .map(|b| b.id)
+            .expect("active brush");
+        let chev = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Library(LibraryItem::BrushChevron(active_brush))) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("brush chevron");
+        let actions = h.tap(PhoneHarness::center(chev));
+        h.apply(actions);
+        let built = h.frame();
+        assert_eq!(h.snap.brush_settings.as_deref().map(|v| v.page), Some(layer_ui::LibraryPage::Brush));
+        let back_btn = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Library(LibraryItem::Back)) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).expect("preset page Back button");
+        assert_eq!(back_btn.height, 30.0, "{viewport:?}/BrushPresetPage: unscaled header button");
+        assert!((back_btn.x - (sheet.x + 11.0)).abs() <= 1.0, "{viewport:?}/BrushPresetPage: left pad {}", back_btn.x - sheet.x);
+        let pad_rect = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            DrawCmd::QuadSdf { rect, .. } if (rect.width - (sheet.width - 22.0)).abs() <= 1.5 && rect.height >= 50.0 && rect.height <= 80.0 => Some(rect),
+            _ => None,
+        }).expect("preset page preview pad");
+        assert_eq!(pad_rect.height, 64.0, "{viewport:?}/BrushPresetPage: unscaled 64 px preview pad");
+    }
+}
+
+#[test]
+fn phone_list_drawers_clear_bottom_corners_at_scroll_end_for_brushes_filters_and_select() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use ctk_scene::DrawCmd;
+    use layer_ui::{BrushSetFamily, DrawerPicker};
+    use layer_ui_kit::components::form::FormTarget;
+
+    fn min_squircle_bottom_clearance(sheet: ctk_scene::Rect, outer_r: [f32; 4], row: ctk_scene::Rect, row_r: f32) -> f32 {
+        let mut best = (sheet.max_y() - row.max_y())
+            .min(row.x - sheet.x)
+            .min(sheet.max_x() - row.max_x());
+        let steps = 96usize;
+        let corner_dist = |r_out: f32, dx: f32, dy: f32| -> f32 {
+            let mut dmin = f32::INFINITY;
+            for i in 0..=steps {
+                let a = std::f32::consts::FRAC_PI_2 * (i as f32 / steps as f32);
+                let (sa, ca) = a.sin_cos();
+                let s_in = (ca.powi(4) + sa.powi(4)).powf(-0.25);
+                let px = dx + row_r - row_r * ca * s_in;
+                let py = dy + row_r - row_r * sa * s_in;
+                for j in 0..=steps {
+                    let b = std::f32::consts::FRAC_PI_2 * (j as f32 / steps as f32);
+                    let (sb, cb) = b.sin_cos();
+                    let s_out = (cb.powi(4) + sb.powi(4)).powf(-0.25);
+                    let qx = r_out - r_out * cb * s_out;
+                    let qy = r_out - r_out * sb * s_out;
+                    dmin = dmin.min((px - qx).hypot(py - qy));
+                }
+            }
+            dmin
+        };
+        if row.x - sheet.x < outer_r[3] {
+            best = best.min(corner_dist(outer_r[3], row.x - sheet.x, sheet.max_y() - row.max_y()));
+        }
+        if sheet.max_x() - row.max_x() < outer_r[2] {
+            best = best.min(corner_dist(outer_r[2], sheet.max_x() - row.max_x(), sheet.max_y() - row.max_y()));
+        }
+        best
+    }
+
+    let scroll_to_end = |h: &mut PhoneHarness, scroll_key: ctk::ScrollAreaKey| {
+        let binding = *h.host.latest_layout().scroll_bindings.get(&scroll_key).expect("scroll binding");
+        let max_scroll = binding.max_scroll_y;
+        assert!(max_scroll > 0.5, "list should scroll for bottom-corner scroll-end check");
+        let _ = h.host.sync_scroll_offset(scroll_key, max_scroll);
+        let _ = h.frame();
+        let after = *h.host.latest_layout().scroll_bindings.get(&scroll_key).expect("scroll binding after scroll");
+        assert!((after.built_offset_y - max_scroll).abs() <= 1.0, "expected scroll at end {max_scroll}, got {}", after.built_offset_y);
+    };
+
+    let hosts = [
+        ("portrait-flat", Platform::Android, [390.0_f32, 844.0], ctk::EdgeInsets::default(), ctk::CornerRadii::default()),
+        ("landscape-flat", Platform::Android, [844.0, 390.0], ctk::EdgeInsets::default(), ctk::CornerRadii::default()),
+        (
+            "portrait-iphone",
+            Platform::Ios,
+            [390.0, 844.0],
+            ctk::EdgeInsets { left: 0.0, top: 59.0, right: 0.0, bottom: 34.0 },
+            ctk::CornerRadii { top_left: 55.0, top_right: 55.0, bottom_right: 55.0, bottom_left: 55.0 },
+        ),
+        (
+            "landscape-iphone",
+            Platform::Ios,
+            [844.0, 390.0],
+            ctk::EdgeInsets { left: 59.0, top: 0.0, right: 59.0, bottom: 21.0 },
+            ctk::CornerRadii { top_left: 55.0, top_right: 55.0, bottom_right: 55.0, bottom_left: 55.0 },
+        ),
+        (
+            "portrait-iphone-no-safe",
+            Platform::Ios,
+            [390.0, 844.0],
+            ctk::EdgeInsets::default(),
+            ctk::CornerRadii { top_left: 55.0, top_right: 55.0, bottom_right: 55.0, bottom_left: 55.0 },
+        ),
+    ];
+
+    let row_r = PhoneLayout::drawer_scale().row_radius();
+    let pad = PhoneLayout::drawer_scale().padding();
+
+    for (host_name, platform, viewport, safe_area, corners) in hosts {
+        let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+        h.set_insets(ctk::WindowInsets { safe_area, corners, ..Default::default() });
+
+        let sheet_radii = |built: &crate::BuiltScene, open: ctk_scene::Rect| -> [f32; 4] {
+            built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+                DrawCmd::GlassPanel { rect, radii, .. }
+                    if (rect.width - open.width).abs() <= 1.5 && (rect.height - open.height).abs() <= 1.5 => Some(radii.0),
+                _ => None,
+            }).expect("sheet GlassPanel")
+        };
+
+        h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: BrushSetFamily::Drawing } } }]);
+        let built = h.frame();
+        let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+        let outer_r = sheet_radii(&built, sheet);
+        scroll_to_end(&mut h, crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibrarySets.key());
+        let last_brush_set = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Library(LibraryItem::NewSet)) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).next().expect("Brushes New Set row at scroll end");
+        let clearance = min_squircle_bottom_clearance(sheet, outer_r, last_brush_set, row_r);
+        assert!(clearance >= pad - 0.5, "{host_name}/Brushes-sets: clearance {clearance:.2} < {pad}");
+
+        let pen_set = h.snap.brush_settings.as_deref()
+            .and_then(|v| v.library.as_deref())
+            .and_then(|l| l.sets.iter().max_by_key(|s| s.count))
+            .map(|s| s.key)
+            .expect("largest brush set");
+        h.apply([UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::SelectSet { set: pen_set } }]);
+        let _ = h.frame();
+        scroll_to_end(&mut h, crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibraryRows.key());
+        let last_brush_row = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| matches!(p.item, DialogItem::Brush(BrushItem::Library(LibraryItem::Brush(_)))) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).max_by(|a, b| a.max_y().total_cmp(&b.max_y())).expect("Brushes last preset row at scroll end");
+        let clearance = min_squircle_bottom_clearance(sheet, outer_r, last_brush_row, row_r);
+        assert!(clearance >= pad - 0.5, "{host_name}/Brushes-rows: clearance {clearance:.2} < {pad}");
+
+        h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]);
+        let built = h.frame();
+        let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+        let outer_r = sheet_radii(&built, sheet);
+        scroll_to_end(&mut h, crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibrarySets.key());
+        let last_filter_set = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| matches!(p.item, DialogItem::Brush(BrushItem::Library(LibraryItem::FilterSet(_)))) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).max_by(|a, b| a.max_y().total_cmp(&b.max_y())).expect("Filters last category at scroll end");
+        let clearance = min_squircle_bottom_clearance(sheet, outer_r, last_filter_set, row_r);
+        assert!(clearance >= pad - 0.5, "{host_name}/Filters-sets: clearance {clearance:.2} < {pad}");
+
+        let color_cat_hit = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::Library(LibraryItem::FilterSet(ctk::hash_key("Color")))) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        });
+        if let Some(cat_r) = color_cat_hit {
+            let acts = h.tap(PhoneHarness::center(cat_r));
+            h.apply(acts);
+            let _ = h.frame();
+        }
+        scroll_to_end(&mut h, crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibraryRows.key());
+        let last_filter_row = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| matches!(p.item, DialogItem::Brush(BrushItem::Library(LibraryItem::FilterRow(_)))) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).max_by(|a, b| a.max_y().total_cmp(&b.max_y())).expect("Filters last row at scroll end");
+        let clearance = min_squircle_bottom_clearance(sheet, outer_r, last_filter_row, row_r);
+        assert!(clearance >= pad - 0.5, "{host_name}/Filters-rows: clearance {clearance:.2} < {pad}");
+
+        h.apply([
+            UiAction::Invoke { command: CommandId::Lasso },
+            UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } },
+        ]);
+        let built = h.frame();
+        let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+        let outer_r = sheet_radii(&built, sheet);
+        scroll_to_end(&mut h, crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibraryRows.key());
+        let last_select_row = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| matches!(p.item, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(_)))) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        }).max_by(|a, b| a.max_y().total_cmp(&b.max_y())).expect("Select last row at scroll end");
+        let clearance = min_squircle_bottom_clearance(sheet, outer_r, last_select_row, row_r);
+        assert!(clearance >= pad - 0.5, "{host_name}/Select: clearance {clearance:.2} < {pad}");
+    }
+}
+
+#[test]
+fn phone_color_swatches_align_flush_to_11px_padding_with_main_portrait_26px_and_landscape_27px() {
+    use ctk_scene::{DrawCmd, ShapeKind};
+    use layer_ui::HeaderItem;
+
+    let swatch_quads_inside = |built: &crate::BuiltScene, containers: &[ctk_scene::Rect]| -> Vec<ctk_scene::Rect> {
+        built.scene.display_list.commands.iter().filter_map(|cmd| match *cmd {
+            DrawCmd::QuadSdf { rect, shape: ShapeKind::Squircle, .. }
+                if rect.width >= 16.0 && rect.height >= 16.0
+                    && containers.iter().any(|c| {
+                        rect.x >= c.x - 0.5 && rect.max_x() <= c.max_x() + 0.5
+                            && rect.y >= c.y - 0.5 && rect.max_y() <= c.max_y() + 0.5
+                    }) => Some(rect),
+            DrawCmd::Custom(ref draw)
+                if layer_ui_kit::color_shaders::is_color_control_cmd(cmd, layer_ui_kit::color_shaders::ColorControlKind::HdrSwatch)
+                    && containers.iter().any(|c| {
+                        draw.rect.x >= c.x - 0.5 && draw.rect.max_x() <= c.max_x() + 0.5
+                            && draw.rect.y >= c.y - 0.5 && draw.rect.max_y() <= c.max_y() + 0.5
+                    }) => Some(draw.rect),
+            _ => None,
+        }).collect()
+    };
+
+    for (name, platform, viewport, has_window_controls, expected_h, expected_cols) in [
+        ("gtk-portrait", Platform::Gtk, [390.0_f32, 844.0], true, 26.0_f32, 10usize),
+        ("android-portrait", Platform::Android, [390.0, 844.0], false, 26.0, 10),
+        ("gtk-landscape", Platform::Gtk, [844.0, 390.0], true, 27.0, 10),
+        ("android-landscape", Platform::Android, [844.0, 390.0], false, 27.0, 10),
+    ] {
+        for dark in [true, false] {
+            let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+            h.dark = dark;
+            if !has_window_controls {
+                let caps = ctk::WindowCapabilities {
+                    window_menu: false,
+                    maximize: false,
+                    minimize: false,
+                    close: false,
+                };
+                h.host.set_window_chrome(ctk::WindowChromeState::from_flags(false, false, Default::default(), caps));
+                h.settle();
+            }
+            h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
+            let mut snap_with_history = h.snap.clone();
+            {
+                let snap_mut = std::sync::Arc::make_mut(&mut snap_with_history);
+                std::sync::Arc::make_mut(&mut snap_mut.brush).color_library.history = vec![
+                    layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.8, 0.2, 0.1, 1.0]).unwrap(),
+                    layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.5, 0.8, 1.0]).unwrap(),
+                ];
+                snap_mut.revision += 1;
+            }
+            h.snap = snap_with_history.clone();
+            h.host.update_snapshot(snap_with_history, h.now);
+            let built = h.frame();
+            let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+
+            let saved_hits: Vec<(ctk_scene::Rect, u64)> = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+                h.host.latest_layout().parts.with_panel(*hit, |panel, p| match p {
+                    crate::panels::PanelPart::PaletteSwatch { id, .. } if panel == Panel::Palettes => Some(*id),
+                    _ => None,
+                }).flatten().map(|id| (*r, id))
+            }).collect();
+            let hit_rects: Vec<ctk_scene::Rect> = saved_hits.iter().map(|&(r, _)| r).collect();
+            let fills = swatch_quads_inside(&built, &hit_rects);
+            assert!(!fills.is_empty(), "{name} dark={dark}: missing saved swatch fills");
+
+            let top_y = fills.iter().map(|r| r.y).fold(f32::INFINITY, f32::min);
+            let first_row: Vec<ctk_scene::Rect> = fills.iter().copied().filter(|r| (r.y - top_y).abs() <= 1.0).collect();
+            assert_eq!(first_row.len(), expected_cols, "{name} dark={dark}: saved swatch columns");
+
+            let min_x = first_row.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
+            let max_x = first_row.iter().map(|r| r.max_x()).fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (min_x - (sheet.x + 11.0)).abs() <= 0.5,
+                "{name} dark={dark}: swatch left gap {} != 11.0",
+                min_x - sheet.x,
+            );
+            assert!(
+                ((sheet.max_x() - max_x) - 11.0).abs() <= 0.5,
+                "{name} dark={dark}: swatch right gap {} != 11.0",
+                sheet.max_x() - max_x,
+            );
+            for r in &first_row {
+                assert!(
+                    (r.height - expected_h).abs() <= 0.5,
+                    "{name} dark={dark}: visible swatch height {} != {expected_h}",
+                    r.height,
+                );
+                assert!(
+                    r.width >= expected_h - 0.5 && r.width <= expected_h + 1.5,
+                    "{name} dark={dark}: visible swatch width {} vs {expected_h}",
+                    r.width,
+                );
+            }
+
+            let history_hits: Vec<ctk_scene::Rect> = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+                h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
+                    panel == Panel::Palettes
+                        && matches!(p, crate::panels::PanelPart::Action { action: UiAction::Color { action: layer_ui::ColorAction::Definition { .. } }, .. })
+                }).filter(|&ok| ok).map(|_| *r)
+            }).collect();
+            assert_eq!(history_hits.len(), 2, "{name} dark={dark}: expected 2 history swatches");
+            let history_fills = swatch_quads_inside(&built, &history_hits);
+            assert_eq!(history_fills.len(), 2, "{name} dark={dark}: missing history swatch fills");
+            let hist_min_x = history_fills.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
+            assert!(
+                (hist_min_x - (sheet.x + 11.0)).abs() <= 0.5,
+                "{name} dark={dark}: history swatch left gap {} != 11.0",
+                hist_min_x - sheet.x,
+            );
+            assert!(
+                (history_fills[0].height - expected_h).abs() <= 0.5,
+                "{name} dark={dark}: history swatch height {} != {expected_h}",
+                history_fills[0].height,
+            );
+
+            let left_hit = saved_hits.iter().copied().filter(|&(r, _)| (r.y - saved_hits[0].0.y).abs() <= 1.0)
+                .min_by(|a, b| a.0.x.total_cmp(&b.0.x)).unwrap();
+            let right_hit = saved_hits.iter().copied().filter(|&(r, _)| (r.y - saved_hits[0].0.y).abs() <= 1.0)
+                .max_by(|a, b| a.0.max_x().total_cmp(&b.0.max_x())).unwrap();
+            for (edge_label, hit_r, expected_id) in [("left", left_hit.0, left_hit.1), ("right", right_hit.0, right_hit.1)] {
+                let acts = h.tap(PhoneHarness::center(hit_r));
+                assert!(
+                    acts.iter().any(|a| matches!(
+                        a,
+                        UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Use { id } } }
+                            if *id == expected_id
+                    )),
+                    "{name} dark={dark}: tapping {edge_label} swatch must select id {expected_id}, got {acts:?}",
+                );
+            }
+            let hist_acts = h.tap(PhoneHarness::center(history_hits[0]));
+            assert!(
+                hist_acts.iter().any(|a| matches!(a, UiAction::Color { action: layer_ui::ColorAction::Definition { .. } })),
+                "{name} dark={dark}: tapping history swatch must pick its color, got {hist_acts:?}",
+            );
+        }
+    }
+
+    for (name, platform, vp) in [
+        ("tablet-1024", Platform::Ios, [1024.0_f32, 768.0]),
+        ("desktop-1440", Platform::Gtk, [1440.0, 900.0]),
+    ] {
+        let mut session = test_session_with_preset(platform, vp.map(|v| v as u32), WorkspacePreset::Painter);
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.set_reduced_motion(true);
+        let snap0 = apply_host_measurements(&mut session, vp, 1.0, 1);
+        host.update_snapshot(snap0, 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+        let color_id = session.state().workspace.layout.header.entries().find_map(|e| match e.item {
+            HeaderItem::Tool { control: ToolbarControl::Color } => Some(e.id),
+            _ => None,
+        }).expect("Sketch header Color");
+        session.dispatch(UiAction::ActivateHeaderItem { id: color_id }).unwrap();
+        let snap = apply_host_measurements(&mut session, vp, 1.0, 2);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap, 10 * MS);
+        let built = host.build_scene(vp, 1.0, Some(true), 10 * MS);
+        let tree = host.build_accessibility_tree();
+        let chooser_x = tree.nodes.iter().find_map(|(_, n)| {
+            (n.author_id() == Some("palette-chooser")).then(|| n.bounds()).flatten().map(|b| b.x0 as f32)
+        }).expect("non-phone palette chooser x");
+        let saved_hits: Vec<ctk_scene::Rect> = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |panel, p| {
+                panel == Panel::Palettes && matches!(p, crate::panels::PanelPart::PaletteSwatch { .. })
+            }).filter(|&ok| ok).map(|_| *r)
+        }).collect();
+        let fills = swatch_quads_inside(&built, &saved_hits);
+        let min_hit_x = saved_hits.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
+        let min_fill_x = fills.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
+        let scale = layer_ui::DrawerScale::from_tile_height(48.0);
+        let scaled_m = layer_ui_kit::CAPY_METRICS.for_drawer(scale);
+        assert!(!scaled_m.drawer.palette_swatches_flush, "{name}: non-phone drawer must not enable phone flush");
+        assert!(
+            ((min_fill_x - min_hit_x) - scaled_m.drawer.palette_tile_inset).abs() <= 0.5,
+            "{name}: non-phone swatch inset {} vs {}",
+            min_fill_x - min_hit_x,
+            scaled_m.drawer.palette_tile_inset,
+        );
+        assert!(
+            (min_hit_x - chooser_x).abs() <= 0.5,
+            "{name}: non-phone hit box must align to panel inset ({min_hit_x} vs {chooser_x})",
+        );
+    }
+}
+
+#[test]
+fn phone_filters_thumbnails_end_at_11px_padding_while_brushes_and_tablet_stay_unchanged() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use ctk_scene::DrawCmd;
+    use layer_ui::{DrawerPicker, HeaderItem};
+    use layer_ui_kit::components::form::FormTarget;
+
+    for (name, platform, viewport, has_window_controls) in [
+        ("gtk-portrait", Platform::Gtk, [390.0_f32, 844.0], true),
+        ("android-portrait", Platform::Android, [390.0, 844.0], false),
+        ("gtk-landscape", Platform::Gtk, [844.0, 390.0], true),
+        ("android-landscape", Platform::Android, [844.0, 390.0], false),
+    ] {
+        for dark in [true, false] {
+            let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+            h.dark = dark;
+            if !has_window_controls {
+                let caps = ctk::WindowCapabilities {
+                    window_menu: false,
+                    maximize: false,
+                    minimize: false,
+                    close: false,
+                };
+                h.host.set_window_chrome(ctk::WindowChromeState::from_flags(false, false, Default::default(), caps));
+                h.settle();
+            }
+            h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }]);
+            let filter_ids: Vec<String> = h.snap.brush_settings.as_deref()
+                .and_then(|v| v.drawer_picker.as_deref())
+                .map(|tp| tp.rows.iter().filter_map(|r| match &r.key {
+                    layer_ui::DrawerPickerRowKey::Filter { id } => Some(id.to_string()),
+                    _ => None,
+                }).collect())
+                .unwrap_or_default();
+            assert!(!filter_ids.is_empty(), "{name} dark={dark}: Filters rows");
+            let mut textures = std::collections::HashSet::new();
+            for (idx, id) in filter_ids.iter().enumerate() {
+                let tex = 91_000 + idx as u64;
+                h.host.set_filter_preview_texture(ctk::hash_key(id.as_str()), tex);
+                textures.insert(tex);
+            }
+            let built = h.frame();
+            let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+            let strips: Vec<ctk_scene::Rect> = built.scene.display_list.commands.iter().filter_map(|cmd| match *cmd {
+                DrawCmd::Image { texture_id, rect, .. } if textures.contains(&texture_id) => Some(rect),
+                _ => None,
+            }).collect();
+            assert!(!strips.is_empty(), "{name} dark={dark}: missing rendered Filter thumbnail strips");
+            let rightmost_max_x = strips.iter().map(|r| r.max_x()).fold(f32::NEG_INFINITY, f32::max);
+            let right_gap = sheet.max_x() - rightmost_max_x;
+            assert!(
+                (right_gap - 11.0).abs() <= 0.5,
+                "{name} dark={dark}: Filters right gap {right_gap:.2} != 11.0",
+            );
+
+            let first_row = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+                h.host.latest_layout().parts.form_part(*hit)
+                    .filter(|p| matches!(p.item, DialogItem::Brush(BrushItem::Library(LibraryItem::FilterRow(_)))) && p.target == FormTarget::Activate)
+                    .map(|_| *r)
+            }).min_by(|a, b| a.y.total_cmp(&b.y)).expect("first Filter row");
+            let acts = h.tap(PhoneHarness::center(first_row));
+            h.apply(acts);
+            let built_sel = h.frame();
+            let sel_strip = built_sel.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+                DrawCmd::Image { texture_id, rect, clip, .. }
+                    if textures.contains(&texture_id)
+                        && (rect.y - first_row.y).abs() <= 12.0 => Some((rect, clip)),
+                _ => None,
+            }).expect("selected Filter strip");
+            assert!(
+                ((sheet.max_x() - sel_strip.0.max_x()) - 11.0).abs() <= 0.5,
+                "{name} dark={dark}: selected Filter right gap {} != 11.0",
+                sheet.max_x() - sel_strip.0.max_x(),
+            );
+            assert!(sel_strip.1.is_some(), "{name} dark={dark}: highlighted Filter strip must clip to rounded row");
+        }
+    }
+
+    let mut phone_brushes = PhoneHarness::new(Platform::Gtk, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    phone_brushes.apply([UiAction::Invoke { command: CommandId::BrushLibrary }]);
+    let built_b = phone_brushes.frame();
+    let brush_row = phone_brushes.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+        phone_brushes.host.latest_layout().parts.form_part(*hit)
+            .filter(|p| matches!(p.item, DialogItem::Brush(BrushItem::Library(LibraryItem::Brush(_)))) && p.target == FormTarget::Activate)
+            .map(|_| *r)
+    }).min_by(|a, b| a.y.total_cmp(&b.y)).expect("phone Brush row");
+    let brush_label = built_b.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::TextRun(run) if run.rect.y >= brush_row.y && run.rect.max_y() <= brush_row.max_y() && run.rect.x >= brush_row.x => Some(run.rect),
+        _ => None,
+    }).expect("phone Brush row label");
+    assert!(
+        brush_row.max_x() - brush_label.max_x() >= 10.5,
+        "phone Brushes row must retain inner padding inside pill, got {}",
+        brush_row.max_x() - brush_label.max_x(),
+    );
+
+    let mut tablet = test_session_with_preset(Platform::Ios, [1024, 768], WorkspacePreset::Painter);
+    let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    host.set_reduced_motion(true);
+    let snap0 = apply_host_measurements(&mut tablet, [1024.0, 768.0], 1.0, 1);
+    host.update_snapshot(snap0, 0);
+    let _ = host.build_scene([1024.0, 768.0], 1.0, Some(true), 0);
+    let filters_id = tablet.state().workspace.layout.header.entries().find_map(|e| match e.item {
+        HeaderItem::Tool { control: ToolbarControl::Panel { panel: Panel::Adjustments } } => Some(e.id),
+        _ => None,
+    }).expect("tablet Sketch header Adjustments");
+    tablet.dispatch(UiAction::ActivateHeaderItem { id: filters_id }).unwrap();
+    let snap = apply_host_measurements(&mut tablet, [1024.0, 768.0], 1.0, 2);
+    let tablet_filter_ids: Vec<String> = snap.brush_settings.as_deref()
+        .and_then(|v| v.drawer_picker.as_deref())
+        .map(|tp| tp.rows.iter().filter_map(|r| match &r.key {
+            layer_ui::DrawerPickerRowKey::Filter { id } => Some(id.to_string()),
+            _ => None,
+        }).collect())
+        .unwrap_or_default();
+    let mut tablet_textures = std::collections::HashSet::new();
+    for (idx, id) in tablet_filter_ids.iter().enumerate() {
+        let tex = 92_000 + idx as u64;
+        host.set_filter_preview_texture(ctk::hash_key(id.as_str()), tex);
+        tablet_textures.insert(tex);
+    }
+    host.update_snapshot(snap, 10 * MS);
+    let built = host.build_scene([1024.0, 768.0], 1.0, Some(true), 10 * MS);
+    let tablet_row = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+        host.latest_layout().parts.form_part(*hit)
+            .filter(|p| matches!(p.item, DialogItem::Brush(BrushItem::Library(LibraryItem::FilterRow(_)))) && p.target == FormTarget::Activate)
+            .map(|_| *r)
+    }).min_by(|a, b| a.y.total_cmp(&b.y)).expect("tablet Filter row");
+    let tablet_strip = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+        DrawCmd::Image { texture_id, rect, .. }
+            if tablet_textures.contains(&texture_id) && (rect.y - tablet_row.y).abs() <= 12.0 => Some(rect),
+        _ => None,
+    }).expect("tablet Filter strip");
+    assert!(
+        ((tablet_row.max_x() - tablet_strip.max_x()) - 11.0).abs() <= 0.5,
+        "tablet Filters must keep origin/main inner pad_x=11, got {}",
+        tablet_row.max_x() - tablet_strip.max_x(),
+    );
 }

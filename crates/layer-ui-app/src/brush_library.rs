@@ -421,6 +421,7 @@ impl BrushLibraryHost {
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
         panel_bounds: Rect, rect: Rect, view: &BrushSettingsView, loc: &Localizer, theme: &CapyTheme,
+        bottom_clearance: [f32; 2],
     ) {
         self.mount.set(out.mount_id(&mount.owner()));
         self.panel_bounds.set(panel_bounds);
@@ -441,7 +442,7 @@ impl BrushLibraryHost {
         };
         if let Some(tp) = view.drawer_picker.as_deref() {
             if tp.picker.is_single_column() {
-                self.paint_single_column_picker(frame_ctx, out, mount, rect, tp, theme);
+                self.paint_single_column_picker(frame_ctx, out, mount, rect, tp, theme, bottom_clearance[0].max(bottom_clearance[1]));
                 return;
             }
             if let Some(vp) = strip_vp {
@@ -454,9 +455,9 @@ impl BrushLibraryHost {
                     |i, r| picker_set_a11y(&tp.sets[i], r),
                 );
             } else if let Some(vp) = sets_vp {
-                self.paint_picker_sets(frame_ctx, out, mount, vp, tp, theme);
+                self.paint_picker_sets(frame_ctx, out, mount, vp, tp, theme, bottom_clearance[0]);
             }
-            self.paint_picker_list(frame_ctx, out, mount, main, tp, loc, theme);
+            self.paint_picker_list(frame_ctx, out, mount, main, tp, loc, theme, view.phone, bottom_clearance[1]);
             return;
         }
         let Some(lib) = view.library.as_deref() else { return };
@@ -474,9 +475,9 @@ impl BrushLibraryHost {
                 |i, r| set_row_a11y(&lib.sets[i], i, lib.sets.len(), fixed, r, loc),
             );
         } else if let Some(vp) = sets_vp {
-            self.paint_desktop_sets(frame_ctx, out, mount, vp, lib, loc, theme);
+            self.paint_desktop_sets(frame_ctx, out, mount, vp, lib, loc, theme, bottom_clearance[0]);
         }
-        self.paint_main_pane(frame_ctx, out, mount, main, lib, loc, theme, narrow);
+        self.paint_main_pane(frame_ctx, out, mount, main, lib, loc, theme, narrow, bottom_clearance[1]);
         self.paint_drag_overlay(out, theme);
     }
 
@@ -500,6 +501,7 @@ impl BrushLibraryHost {
         vp: Rect,
         tp: &DrawerPickerView,
         theme: &CapyTheme,
+        bottom_extra: f32,
     ) {
         self.list_bounds.set(vp);
         self.pending_chip_reveal.set(false);
@@ -512,6 +514,7 @@ impl BrushLibraryHost {
             });
         }
         let layout = SingleColumnPickerLayout::compute(&tp.rows, &theme.metrics);
+        let content_h = layout.content_height + bottom_extra;
         let target = tp
             .rows
             .iter()
@@ -522,10 +525,10 @@ impl BrushLibraryHost {
             &self.revealed_row_offset,
             self.rows_scroll.offset_y(),
             vp.height,
-            layout.content_height,
+            content_h,
             target,
         );
-        let area = scroll_area(frame_ctx, OverlayScroll::BrushLibraryRows, vp, layout.content_height);
+        let area = scroll_area(frame_ctx, OverlayScroll::BrushLibraryRows, vp, content_h);
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibraryRows.key()));
         let pad = theme.metrics.drawer.padding;
         let row_w = (vp.width - pad * 2.0).max(0.0);
@@ -563,7 +566,7 @@ impl BrushLibraryHost {
     fn paint_picker_sets(
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
-        vp: Rect, tp: &DrawerPickerView, theme: &CapyTheme,
+        vp: Rect, tp: &DrawerPickerView, theme: &CapyTheme, bottom_extra: f32,
     ) {
         let dr = &theme.metrics.drawer;
         let (owner, dialog) = (mount.owner(), mount.dialog());
@@ -574,7 +577,7 @@ impl BrushLibraryHost {
             frame_ctx,
             OverlayScroll::BrushLibrarySets,
             vp,
-            padded_stacked_height(tp.sets.len(), row_h, dr.set_row_gap, pad),
+            padded_stacked_height(tp.sets.len(), row_h, dr.set_row_gap, pad) + bottom_extra,
         );
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibrarySets.key()));
         self.sets_scroll.paint_at(out, theme, area, oy, scroll_hit, |out, _| {
@@ -596,15 +599,16 @@ impl BrushLibraryHost {
     fn paint_picker_list(
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
-        vp: Rect, tp: &DrawerPickerView, loc: &Localizer, theme: &CapyTheme,
+        vp: Rect, tp: &DrawerPickerView, loc: &Localizer, theme: &CapyTheme, phone: bool, bottom_extra: f32,
     ) {
         let owner = mount.owner();
         let state = frame_ctx.state();
         let generation = frame_ctx.frame().snapshot.map_or(0, |s| s.brush.toolbar_context_generation);
         let empty_msg = loc.text(MessageId::TOOL_PICKER_NO_MATCHES);
         let selected = tp.rows.iter().position(|r| r.item.selected);
+        let flush_horizontal = phone && tp.picker == layer_ui::DrawerPicker::Filters;
         self.paint_virtual_list(
-            frame_ctx, out, mount, vp, theme, tp.set_title.as_ref(), &empty_msg, tp.rows.len(), selected,
+            frame_ctx, out, mount, vp, theme, tp.set_title.as_ref(), &empty_msg, tp.rows.len(), selected, bottom_extra,
             |out, mount, list_node, idx, r, oy| {
                 let row = &tp.rows[idx];
                 let swatch = match &row.key {
@@ -630,7 +634,7 @@ impl BrushLibraryHost {
                         unavailable: !row.item.enabled, state: st,
                         library: Some(BrushLibraryRowSpec {
                             subtitle: row.location.as_deref().unwrap_or(""), own: false, pinned: false,
-                            accent_ring: false, chevron: None, swipe_offset: 0.0, lifted: false,
+                            accent_ring: false, chevron: None, swipe_offset: 0.0, lifted: false, flush_horizontal,
                         }),
                     });
                 });
@@ -643,7 +647,7 @@ impl BrushLibraryHost {
     fn paint_desktop_sets(
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
-        vp: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme,
+        vp: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme, bottom_extra: f32,
     ) {
         let m = &theme.metrics;
         let pad_x = m.drawer.padding;
@@ -657,7 +661,7 @@ impl BrushLibraryHost {
         let recent_rel_y = top_pad + fixed as f32 * stride;
         let sets_rel_y = top_pad + (fixed + 1) as f32 * stride;
         let new_rel_y = top_pad + (lib.sets.len() + 1) as f32 * stride + row_gap;
-        let content_h = new_rel_y + row_h + m.drawer.padding;
+        let content_h = new_rel_y + row_h + m.drawer.padding + bottom_extra;
         self.pending_chip_reveal.set(false);
         let target = self.pending_set_reveal.take()
             .and_then(|t| lib.sets.iter().position(|s| s.key == t))
@@ -886,7 +890,7 @@ impl BrushLibraryHost {
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
         vp: Rect, theme: &CapyTheme, title: &str, empty_msg: &str,
-        count: usize, selected_index: Option<usize>,
+        count: usize, selected_index: Option<usize>, bottom_extra: f32,
         mut paint_row: impl FnMut(&mut CapyPaintCtx<'_>, &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>, NodeId, usize, Rect, f32),
         offscreen_a11y: impl Fn(usize, Rect) -> (Option<NodeId>, Rect, accesskit::Node),
     ) {
@@ -904,7 +908,7 @@ impl BrushLibraryHost {
         if out.declares_a11y() {
             out.a11y_owned(Some(dialog), list_node, owner, || container_node(Role::List, "brush-library-list", title, ak_rect(vp), Vec::new()));
         }
-        let content_h = padded_stacked_height(count, row_h, row_gap, pad);
+        let content_h = padded_stacked_height(count, row_h, row_gap, pad) + bottom_extra;
         let target = selected_index.map(|i| (pad + i as f32 * (row_h + row_gap), row_h));
         let offset_y = reveal_scroll(
             self.pending_row_reveal.replace(false), &self.revealed_row_offset,
@@ -927,7 +931,7 @@ impl BrushLibraryHost {
     fn paint_main_pane(
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
-        rect: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme, narrow: bool,
+        rect: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme, narrow: bool, bottom_extra: f32,
     ) {
         let layout = LibraryMainLayout::compute(
             rect,
@@ -939,14 +943,14 @@ impl BrushLibraryHost {
             self.paint_rename_field(out, mount, field_r, bar_r, lib, loc, theme);
         }
         layout.paint_divider(out, theme);
-        self.paint_brush_list(frame_ctx, out, mount, layout.list_viewport, lib, loc, theme);
+        self.paint_brush_list(frame_ctx, out, mount, layout.list_viewport, lib, loc, theme, bottom_extra);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn paint_brush_list(
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
-        vp: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme,
+        vp: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme, bottom_extra: f32,
     ) {
         let owner = mount.owner();
         let empty_msg = match &lib.source {
@@ -960,7 +964,7 @@ impl BrushLibraryHost {
         let (can_reorder, row_cursor) = (lib.active_set().is_some(), self.drag_cursor_default());
         let selected = lib.brushes.iter().position(|b| b.active);
         self.paint_virtual_list(
-            frame_ctx, out, mount, vp, theme, lib.set_title.as_ref(), &empty_msg, lib.brushes.len(), selected,
+            frame_ctx, out, mount, vp, theme, lib.set_title.as_ref(), &empty_msg, lib.brushes.len(), selected, bottom_extra,
             |out, mount, list_node, idx, row_r, offset_y| {
                 let row = &lib.brushes[idx];
                 let swatch = self.resolve_swatch(state, row.id, generation);
@@ -989,7 +993,7 @@ impl BrushLibraryHost {
                             subtitle: row.location.as_deref().unwrap_or(""), own: row.own, pinned: row.pinned,
                             accent_ring: row.highlighted,
                             chevron: (row.active && swipe_off == 0.0).then_some(chev_st),
-                            swipe_offset: swipe_off, lifted,
+                            swipe_offset: swipe_off, lifted, flush_horizontal: false,
                         }),
                     })
                 });

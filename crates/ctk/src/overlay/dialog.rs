@@ -1148,7 +1148,7 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
                         }
                         let SearchResult { label, shortcut, description, checked, enabled, hit: target, node: rid } = result_item(idx);
                         if idx == self.selected {
-                            ctx.declare(row).radius(8.0).fill(style.row_selected_fill).border(style.row_selected_border).finish();
+                            ctx.declare(row).radius(style.row_radius).fill(style.row_selected_fill).border(style.row_selected_border).finish();
                         }
                         let fg = if enabled { style.row_text_color } else { style.row_disabled_color };
                         let mut right = row.max_x() - 12.0;
@@ -1218,7 +1218,7 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
         ctx.hit(input_rect, self.input_hit);
         MountedFocus::Text.register(ctx, self.owner, self.input_hit, ids.input);
         ctx.declare(close_rect)
-            .radius(8.0).fill(style.close_fill).border(style.close_border)
+            .radius(style.row_radius.min(close_rect.height * 0.5)).fill(style.close_fill).border(style.close_border)
             .icon(style.close_icon, style.close_icon_color, Some(16.0))
             .finish();
         ctx.hit(close_rect, self.close_hit);

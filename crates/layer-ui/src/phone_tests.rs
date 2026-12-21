@@ -167,9 +167,8 @@ fn phone_sheet_stops_match_design_and_merge_or_fall_back_to_full_page() {
     assert_eq!(normal.open, Bounds { x: 8., y: 844. - 8. - 390., width: 374., height: 390. });
     assert_eq!(normal.expanded, Bounds { x: 8., y: 844. - 8. - 626., width: 374., height: 626. });
     assert_eq!(normal.stops, vec![0., 390., 626.]);
-    assert_eq!(normal.content_padding, [0., 0., 0., 16.]);
-    assert_eq!(normal.corner_radii[2], 36.);
-    assert_eq!(normal.corner_radii[3], 36.);
+    assert_eq!(normal.content_padding, [0., 0., 0., 5.]);
+    assert_eq!(normal.corner_radii, [35., 35., 36., 36.]);
 
     let tall = p.sheet_layout(true);
     assert_eq!(tall.open.height, 448.);
@@ -183,7 +182,7 @@ fn phone_sheet_stops_match_design_and_merge_or_fall_back_to_full_page() {
     assert_eq!(ls.edge, Edge::Right);
     assert_eq!(ls.open.width, 390.);
     assert_eq!(ls.expanded.width, 626.);
-    assert_eq!(ls.content_padding[2], 8.);
+    assert_eq!(ls.content_padding[2], 0.);
     assert_eq!(land.sheet_layout(true).open.width, 448.);
 
     s.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }).unwrap();
@@ -1038,10 +1037,18 @@ fn full_bleed_phone_chrome_clears_all_cutout_and_safe_area_insets() {
         assert_safe("strength_active", p.strength_active);
         assert_safe("bar_area", p.bar_area());
         assert_safe("clear_area", p.clear_area);
+        let pad = PhoneLayout::drawer_scale().padding();
         for tall in [false, true] {
             let sheet = p.sheet_layout(tall);
-            assert_safe("sheet_open_content", sheet.content_bounds(sheet.open));
-            assert_safe("sheet_expanded_content", sheet.content_bounds(sheet.expanded));
+            for (label, rect) in [("sheet_open_content", sheet.open), ("sheet_expanded_content", sheet.expanded)] {
+                let inner = sheet.content_bounds(rect);
+                assert_safe(label, Bounds {
+                    x: inner.x + pad,
+                    y: inner.y + pad,
+                    width: (inner.width - 2.0 * pad).max(0.0),
+                    height: (inner.height - 2.0 * pad).max(0.0),
+                });
+            }
         }
         if let crate::DialogPresentation::Page(page) = s.state.dialog_presentation(crate::DialogRole::Editor, [w, h]) {
             assert_safe("editor_dialog_page", page);

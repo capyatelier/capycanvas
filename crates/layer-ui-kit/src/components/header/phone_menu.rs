@@ -429,6 +429,11 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                     });
                 }
 
+                if let Some(grip_band) = layout.grip_band_hit(style.pad_y) {
+                    let hit = controls.hit(PhoneMenuPart::Grip);
+                    out.hit_unconditional(grip_band, hit);
+                }
+
                 if let Some(footer) = layout.footer_rect {
                     let mut strip_area = footer;
                     if let Some(bar) = filter_bar {
