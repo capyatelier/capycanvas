@@ -8,6 +8,13 @@
 
 use crate::BrushError;
 
+const MIN_EDGE_SCALE: f32 = 0.25;
+const MIN_BLOT_SIZE: f32 = 5.0;
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BrushDryPose {
     pub radii: [f32; 2],
@@ -116,6 +123,10 @@ pub struct BrushContact {
     pub edge_roughness: f32,
     /// Document-space size of edge irregularities, in pixels.
     pub edge_scale: f32,
+    /// Size of edge irregularities as a fraction of the brush size; above 0 it
+    /// replaces `edge_scale`.
+    #[serde(default, deserialize_with = "crate::deserialize_or_default", skip_serializing_if = "is_zero")]
+    pub edge_relative: f32,
     /// Strands across the brush's nominal diameter.
     pub fibers: f32,
     /// Strength of strand separation, 0 for an unbroken contact.
@@ -143,6 +154,7 @@ impl Default for BrushContact {
             pressure_gain: 0.65,
             edge_roughness: 0.0,
             edge_scale: 2.0,
+            edge_relative: 0.0,
             fibers: 24.0,
             fiber_strength: 0.0,
             pooling: 0.0,
@@ -155,6 +167,14 @@ impl Default for BrushContact {
 }
 
 impl BrushContact {
+    pub fn resolved_edge_scale(&self, diameter: f32) -> f32 {
+        if self.edge_relative > 0.0 {
+            (self.edge_relative * diameter).max(MIN_BLOT_SIZE)
+        } else {
+            self.edge_scale
+        }
+    }
+
     pub(crate) fn validate(self) -> Result<(), BrushError> {
         if let Some(dry) = self.dry {
             dry.validate()?;
@@ -170,6 +190,7 @@ impl BrushContact {
         let unit = [
             self.pressure_gain,
             self.edge_roughness,
+            self.edge_relative,
             self.fiber_strength,
             self.pooling,
             self.depletion,
@@ -179,7 +200,7 @@ impl BrushContact {
             .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
             || !self.paper.is_finite() || !(0.0..=if self.dry.is_some() { 3. } else { 1. }).contains(&self.paper)
             || !self.edge_scale.is_finite()
-            || !(0.25..=256.0).contains(&self.edge_scale)
+            || !(MIN_EDGE_SCALE..=256.0).contains(&self.edge_scale)
             || !self.fibers.is_finite()
             || !(1.0..=128.0).contains(&self.fibers)
             || !self.ridge.is_finite()
@@ -190,5 +211,35 @@ impl BrushContact {
             return Err(BrushError::InvalidAdvanced);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DefaultBrushPreset;
+
+    #[test]
+    fn blotty_pen_blots_follow_its_size_and_other_edges_stay_in_pixels() {
+        let blotty = crate::default_brush(DefaultBrushPreset::BlottyInk).contact.unwrap();
+        assert_eq!([46., 92.].map(|size| blotty.resolved_edge_scale(size)), [8., 16.]);
+        assert_eq!([0.5, 10., 28.].map(|size| blotty.resolved_edge_scale(size)), [5.; 3], "small pens keep blots a few pixels wide");
+        for preset in DefaultBrushPreset::ALL.into_iter().filter(|&preset| preset != DefaultBrushPreset::BlottyInk) {
+            let Some(contact) = crate::default_brush(preset).contact else { continue };
+            assert_eq!(contact.edge_relative, 0., "{preset:?}");
+            assert_eq!([10., 46., 200.].map(|size| contact.resolved_edge_scale(size).to_bits()), [contact.edge_scale.to_bits(); 3], "{preset:?}");
+        }
+        let mut saved = serde_json::to_value(blotty).unwrap();
+        saved.as_object_mut().unwrap().remove("edge_relative");
+        let read: BrushContact = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(read, BrushContact { edge_relative: 0., ..blotty });
+        assert!(serde_json::to_value(read).unwrap().get("edge_relative").is_none(), "fixed edges save as before");
+        for unreadable in [serde_json::Value::Null, "large".into(), serde_json::json!([0.2])] {
+            saved["edge_relative"] = unreadable;
+            saved["edge_scale"] = 3.5.into();
+            let read: BrushContact = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!((read.edge_relative, read.edge_scale), (0., 3.5));
+        }
+        assert!(BrushContact { edge_relative: 1.5, ..blotty }.validate().is_err());
     }
 }

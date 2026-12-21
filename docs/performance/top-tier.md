@@ -2035,7 +2035,7 @@ are kept separate from the 10 s comparison table below.
 | Eraser (3) | Simple | 2048 px | 49.7 updates/s (49.6–49.9); gap p99 46.0 ms | **Not met** |
 | Airbrush (5) | Simple | 2048 px | 59.7 updates/s (59.5–60.6); gap p99 30.9 ms | **Not met** |
 | Marker (7) | Complex | 1024 px | 117.67 updates/s (116.85–121.35); gap p99 16.1 ms | **Not met** |
-| Blotty Ink (33) | Complex | 1024 px | 117.8 updates/s (117.1–118.4); gap p99 17.0 ms | **Not met** |
+| Blotty Pen (33) | Complex | 1024 px | 117.8 updates/s (117.1–118.4); gap p99 17.0 ms | **Not met** |
 | Realistic Brushed Ink (34) | Complex | 1024 px | 112.5 updates/s (111.8–112.7); gap p99 18.3 ms | **Not met** |
 | Pastel Block (17) | Complex | 1024 px | 173.74–175.88 fresh updates/s; fresh gap p99 ≤13.36 ms | Meets measured writing pose; [dry media](#dry-media-contact-model) |
 | Paintbrush (4) | Complex | 1024 px | 72.08 updates/s (71.15–72.66); completion-gap p99 26.1 ms | **Not met**; [layer color modes](#layer-color-modes) |
@@ -2483,7 +2483,7 @@ removed. This synthetic canvas and Intel GPU do not qualify the reference tier.
 | Antique Pen | 86.51 to 76.13 | 21.177 to 17.302 |
 | Realistic Pen | 77.14 to 81.49 | 22.634 to 15.550 |
 | Wet Ink | 69.22 to 63.43 | 22.798 to 19.840 |
-| Blotty Ink | 56.48 to 54.76 | 29.510 to 28.630 |
+| Blotty Pen | 56.48 to 54.76 | 29.510 to 28.630 |
 | Brushed Ink | 49.90 to 51.83 | 37.071 to 28.716 |
 | Eraser | 89.60 to 86.69 | 16.751 to 16.384 |
 | Paintbrush | 49.62 to 48.92 | 41.654 to 28.601 |

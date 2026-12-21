@@ -2658,7 +2658,8 @@ Marker, Paintbrush, Textured Flat, Dry Scumble and Transparent Glaze were measur
 | Eraser (3) | Simple | 1024 px | 29.9 fresh updates/s (29.71–29.95); completion gap p99 44.67–45.06 ms | **Not met** |
 | Airbrush (5) | Simple | 1024 px | 18.12 → 20.87 completed and fresh updates/s; worst per-stroke completion and fresh gap p99 119.27 → 67.28 ms (2026-11-29, `b2e95db87` → `72e7f4930`, ABBA, 12 MP at Fit) | **Not met on either build** |
 | Marker (7) | Complex | 1024 px | 2.05 updates/s (1.90–2.20); gap p99 706.2 ms | **Not met** |
-| Blotty Ink (33) | Complex | 1024 px | 15.1 updates/s (15.0–15.1); gap p99 105.5 ms | **Not met** |
+| Blotty Pen (33), 46 px | Complex | 46 px | 160.81 → 160.73 completed and fresh updates/s; completed gap p99 11.93 → 10.71 ms (2026-12-21, `e613802c2e` → `9b3f1723a0`, ABBA, 4248 × 2832 photo at Fit, 240 Hz pen, pressure 1, tilt 50°) | **Met** on both builds |
+| Blotty Pen (33) | Complex | 1024 px | 29.58 → 29.24 updates/s; gap p99 60.31 → 67.77 ms (2026-12-21, `e613802c2e` → `9b3f1723a0`, ABBA, 4248 × 2832 photo at Fit, 240 Hz pen, pressure 1, tilt 50°) | **Not met on either build** |
 | Realistic Brushed Ink (34) | Complex | 1024 px | 14.3 updates/s (14.2–14.4); gap p99 178.0 ms | **Not met** |
 | Pastel Block (17) | Complex | 1024 px | 40° writing pose: 34.95–35.59 fresh updates/s; fresh gap p99 ≤107.44 ms | **Not met**; [physical tilt](#physical-tilt-response) |
 | Paintbrush (4) | Complex | 1024 px | 0.70 updates/s (0.70–0.70); completion-gap p99 2054.0 ms | **Not met**; [layer color modes](#layer-color-modes) |

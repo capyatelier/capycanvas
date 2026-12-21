@@ -127,7 +127,7 @@ impl StrokeRecord {
         let char_k = style.contact.map_or(1.0, |c| c.fiber_strength / 0.25);
         let fibers = style.contact.map_or(14.0, |c| c.fibers);
         let edge_rough = style.contact.map_or(0.2, |c| c.edge_roughness);
-        let edge_scale = style.contact.map_or(6.0, |c| (c.edge_scale / CELL_PIXELS as f32).max(0.5));
+        let edge_scale = style.contact.map_or(6.0, |c| (c.resolved_edge_scale(style.diameter) / CELL_PIXELS as f32).max(0.5));
         let ridge_k = style.contact.map_or(1.0, |c| c.ridge);
         let shear_k = style.contact.map_or(1.0, |c| c.hair_drag);
         let tip_shape = tip_shape_code(style.watercolor_tip);

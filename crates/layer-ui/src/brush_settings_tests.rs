@@ -386,6 +386,35 @@ fn stamp_texture_tip_and_blending_settings_edit_the_brush_only_where_they_apply(
 }
 
 #[test]
+fn blotty_pen_blots_and_blot_size_edit_save_and_travel_in_brush_files() {
+    let blotty = DefaultBrushPreset::BlottyInk as u32;
+    let mut s = open_brush_settings(DefaultBrushPreset::BlottyInk);
+    let row = |s: &UiSession<Recorder>, id: &str| s.state.brush_settings.as_ref().unwrap().row(id).cloned();
+    let (blots, size) = (row(&s, "edge_roughness").unwrap(), row(&s, "edge_size").unwrap());
+    assert_eq!((blots.setting.label.as_ref(), blots.default, blots.basic), ("Blots", 0.8, true));
+    assert_eq!((size.setting.label.as_ref(), size.default, size.basic), ("Blot size", 8. / 46., true));
+    for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::RoughGPen, DefaultBrushPreset::WetInk] {
+        let other = open_brush_settings(preset);
+        assert!(row(&other, "edge_roughness").is_none() && row(&other, "edge_size").is_none(), "{preset:?} keeps its fixed edges");
+    }
+
+    s.dispatch(UiAction::SetToolSetting { id: "edge_roughness".into(), value: 0. }).unwrap();
+    assert!(row(&s, "edge_size").is_some(), "Blot size stays while there are no blots");
+    s.dispatch(UiAction::SetToolSetting { id: "edge_roughness".into(), value: 0.35 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "edge_size".into(), value: 0.4 }).unwrap();
+    let contact = s.tools.brush(blotty).unwrap().contact.unwrap();
+    assert_eq!((contact.edge_roughness, contact.edge_relative), (0.35, 0.4));
+
+    let mut restored = session(Platform::Gtk);
+    restored.restore_editing(s.editing_state()).unwrap();
+    assert_eq!(restored.tools.brush(blotty).unwrap().contact, Some(contact));
+
+    let pack = s.tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id: blotty }, &Localizer::shared(UiLanguage::English)).unwrap();
+    let read = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&pack).unwrap()).unwrap();
+    assert_eq!(read.brushes[0].to_snapshot().unwrap().contact, Some(contact));
+}
+
+#[test]
 fn the_tool_panel_shows_key_settings_and_brush_settings_turns_others_on_for_that_brush() {
     use crate::BrushSettingsAction;
     let panel = |s: &UiSession<Recorder>| s.state.tool_panel_settings().map(|setting| setting.id).collect::<Vec<_>>();
@@ -1093,6 +1122,8 @@ fn style_only_setting(id: &str) -> bool {
             | "anti_aliasing"
             | "alpha_threshold"
             | "grain_scale"
+            | "edge_roughness"
+            | "edge_size"
             | "grain_rotation"
             | "grain_brightness"
             | "grain_contrast"

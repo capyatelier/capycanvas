@@ -2909,3 +2909,32 @@ fn retyping_brush_keeps_set_family_and_sculpt_always_opens() {
     assert!(resolved.set_in_family(resolved.set_of(restored.state.brush.preset).unwrap(), BrushSetFamily::Sculpt));
     assert_ne!(restored.state.brush.preset, smudge);
 }
+
+#[test]
+fn a_blotty_pen_remembered_in_the_ink_set_restores_in_the_pen_set_or_where_the_painter_put_it() {
+    use crate::{ResolvedLibrary, SetKey};
+    let english = Localizer::shared(UiLanguage::English);
+    let blotty = DefaultBrushPreset::BlottyInk as u32;
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::SelectBrush { id: blotty }).unwrap();
+    let mut saved = serde_json::to_value(s.editing_state()).unwrap();
+    saved["tools"]["groups"] = serde_json::to_value(std::collections::BTreeMap::from([(ToolGroup::Ink, blotty)])).unwrap();
+
+    let restored = EditingState::restore(&saved.to_string(), &english);
+    restored.tools.validate().unwrap();
+    assert_eq!(restored.tools.group(ToolGroup::Ink), DefaultBrushPreset::Fude as u32);
+    assert_eq!(ResolvedLibrary::of(&restored.tools).set_of(blotty), Some(SetKey::Builtin(ToolGroup::Pen)));
+    let mut reopened = session(Platform::Gtk);
+    reopened.restore_editing(restored).unwrap();
+    assert_eq!(reopened.state.brush.preset, blotty);
+
+    let ink = [DefaultBrushPreset::WetInk, DefaultBrushPreset::BlottyInk, DefaultBrushPreset::Fude, DefaultBrushPreset::FlyingWhite, DefaultBrushPreset::InkWash].map(|p| p as u32);
+    saved["tools"]["members"] = serde_json::to_value(std::collections::BTreeMap::from([(SetKey::Builtin(ToolGroup::Ink), ink.to_vec())])).unwrap();
+    let restored = EditingState::restore(&saved.to_string(), &english);
+    restored.tools.validate().unwrap();
+    assert_eq!(restored.tools.group(ToolGroup::Ink), blotty);
+    assert_eq!(ResolvedLibrary::of(&restored.tools).brushes_of(SetKey::Builtin(ToolGroup::Ink)), &ink);
+    let mut reopened = session(Platform::Gtk);
+    reopened.restore_editing(restored).unwrap();
+    assert_eq!(reopened.state.brush.preset, blotty);
+}

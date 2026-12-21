@@ -199,6 +199,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::MaruPen, MessageId::BRUSH_PRESET_MARU_PEN, ToolGroup::Pen),
     (DefaultBrushPreset::KaburaPen, MessageId::BRUSH_PRESET_KABURA_PEN, ToolGroup::Pen),
     (DefaultBrushPreset::RoughGPen, MessageId::BRUSH_PRESET_ROUGH_GPEN, ToolGroup::Pen),
+    (DefaultBrushPreset::BlottyInk, MessageId::BRUSH_PRESET_BLOTTY_INK, ToolGroup::Pen),
     (DefaultBrushPreset::Monoline, MessageId::BRUSH_PRESET_MONOLINE, ToolGroup::Pen),
     (DefaultBrushPreset::FountainPen, MessageId::BRUSH_PRESET_FOUNTAIN_PEN, ToolGroup::Pen),
     (
@@ -226,7 +227,6 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::FlyingWhite, MessageId::BRUSH_PRESET_FLYING_WHITE, ToolGroup::Ink),
     (DefaultBrushPreset::InkWash, MessageId::BRUSH_PRESET_INK_WASH, ToolGroup::Ink),
     (DefaultBrushPreset::WetInk, MessageId::BRUSH_PRESET_WET_INK, ToolGroup::Ink),
-    (DefaultBrushPreset::BlottyInk, MessageId::BRUSH_PRESET_BLOTTY_INK, ToolGroup::Ink),
     (DefaultBrushPreset::Chisel, MessageId::BRUSH_PRESET_CHISEL, ToolGroup::Marker),
     (DefaultBrushPreset::BulletTip, MessageId::BRUSH_PRESET_BULLET_TIP, ToolGroup::Marker),
     (DefaultBrushPreset::BrushNib, MessageId::BRUSH_PRESET_BRUSH_NIB, ToolGroup::Marker),
@@ -2550,6 +2550,7 @@ mod tests {
                 DefaultBrushPreset::MaruPen,
                 DefaultBrushPreset::KaburaPen,
                 DefaultBrushPreset::RoughGPen,
+                DefaultBrushPreset::BlottyInk,
                 DefaultBrushPreset::Monoline,
                 DefaultBrushPreset::FountainPen,
                 DefaultBrushPreset::CalligraphyPen,
@@ -2564,7 +2565,6 @@ mod tests {
                 DefaultBrushPreset::FlyingWhite,
                 DefaultBrushPreset::InkWash,
                 DefaultBrushPreset::WetInk,
-                DefaultBrushPreset::BlottyInk,
             ]
             .map(|p| p as u32)
         );

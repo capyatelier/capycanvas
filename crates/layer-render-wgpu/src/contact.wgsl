@@ -28,6 +28,22 @@ fn ink_strands(variation: f32, pressure: f32, load: f32, separation: f32) -> f32
     return mix(1.0, fibers, style.contact_b.z * (1.0 - pressure * 0.45) * separation) * mix(1.0, supply, style.contact_b.z);
 }
 
+const CRISP_INK_RADIUS: f32 = 11.0;
+const CONTACT_REACH: f32 = 1.45;
+const BLOT_EASING: f32 = 0.15;
+
+fn blots_within_reach(boundaries: vec2<f32>, aa: vec2<f32>) -> vec2<f32> {
+    let knee = CONTACT_REACH - aa - BLOT_EASING;
+    let eased = knee + BLOT_EASING * tanh((boundaries - knee) / BLOT_EASING);
+    return select(boundaries, eased, boundaries > knee);
+}
+
+fn edge_softness(hardness: f32, axes: vec2<f32>) -> f32 {
+    let softness = 1.0 - hardness;
+    if relative_blots() { return softness * min(1.0, CRISP_INK_RADIUS / max(axes.x, axes.y)); }
+    return softness;
+}
+
 fn contact_boundary(roughness: f32, pressure: f32) -> f32 {
     var boundary = 1.0;
     if contact_feature(4u, style.contact_a.w > 0.0) {
@@ -91,14 +107,14 @@ fn evolving_contact_prepared(
     }
     let local = rotate(world - mix(start, center, progress), orientation.x, -orientation.y) / axes;
     let radius = length(local);
-    if radius > 1.45 { return vec2<f32>(0.0); }
+    if radius > CONTACT_REACH { return vec2<f32>(0.0); }
     let input = mix(previous_sensors, sensors, progress);
     let pressure = clamp(input.x, 0.0, 1.0);
     let start_pressure = clamp(previous_sensors.x, 0.0, 1.0);
     let aa = contact_edge_aa(local, axes, radius);
 
-    let boundary = contact_boundary(field.x, pressure);
-    let boundaries = vec2<f32>(boundary, select(boundary, contact_boundary(field.x, start_pressure), contact_uniform()));
+    let rough_boundary = contact_boundary(field.x, pressure);
+    var boundaries = vec2<f32>(rough_boundary, select(rough_boundary, contact_boundary(field.x, start_pressure), contact_uniform()));
     let start_orientation = select(rotation, previous.zw / max(length(previous.zw), 0.00001),
         dot(previous.zw, previous.zw) > 0.00001);
     let start_axes = max(previous.xy, vec2<f32>(0.005));
@@ -106,7 +122,9 @@ fn evolving_contact_prepared(
     let start_radius = length(start_local);
     let radii_from = vec2<f32>(radius, start_radius);
     let edge_aa = vec2<f32>(aa, contact_edge_aa(start_local, start_axes, start_radius));
-    let feather = max(vec2<f32>(1.0 - hardness), edge_aa);
+    if relative_blots() { boundaries = blots_within_reach(boundaries, edge_aa); }
+    let boundary = boundaries.x;
+    let feather = max(vec2<f32>(edge_softness(hardness, axes), edge_softness(hardness, start_axes)), edge_aa);
     var edge = 1.0 - smoothstep(boundaries - feather, boundaries + edge_aa * 0.5, radii_from);
     if contact_feature(256u, style.contact_c.w > 0.5) {
         edge = clamp((boundaries - radii_from) / feather, vec2<f32>(0.0), vec2<f32>(1.0));

@@ -371,6 +371,10 @@ fn default_primary(brush: &BrushSnapshot) -> &'static [&'static str] {
 pub(crate) const LOG_SLIDER_OFFSET: f64 = 0.00886269125382811;
 const SMOOTHING_LOG_OFFSET: f64 = 0.03721178355562826;
 
+fn relative_edge(brush: &mut BrushSnapshot) -> Option<&mut layer_core::BrushContact> {
+    brush.contact.as_mut().filter(|c| c.edge_relative > 0.0)
+}
+
 fn blender_cell_size() -> NumericControl {
     let max = f64::from(layer_core::BLENDER_CELL_SIZE_LIMIT);
     NumericControl {
@@ -1116,6 +1120,8 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "stamp_hue_jitter"
             | "stamp_secondary_jitter"
             | "material_hardness"
+            | "edge_roughness"
+            | "edge_size"
             | "bristle_load"
             | "bristle_scale"
             | "paint"
@@ -1185,6 +1191,8 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "flip_x" => MessageId::TOOL_SETTING_ABOUT_FLIP_X,
         "flip_y" => MessageId::TOOL_SETTING_ABOUT_FLIP_Y,
         "material_hardness" => MessageId::TOOL_SETTING_ABOUT_MATERIAL_HARDNESS,
+        "edge_roughness" => MessageId::TOOL_SETTING_ABOUT_BLOTS,
+        "edge_size" => MessageId::TOOL_SETTING_ABOUT_BLOT_SIZE,
         "grain_depth" => MessageId::TOOL_SETTING_ABOUT_GRAIN_DEPTH,
         "grain_scale" => MessageId::TOOL_SETTING_ABOUT_GRAIN_SCALE,
         "grain_rotation" => MessageId::TOOL_SETTING_ABOUT_GRAIN_ROTATION,
@@ -1735,6 +1743,12 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("flip_x", MessageId::BRUSH_SETTINGS_FLIP_HORIZONTAL, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.flip_x_probability)).editor().neutral(0.0),
     Definition::field("flip_y", MessageId::BRUSH_SETTINGS_FLIP_VERTICAL, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.flip_y_probability)).editor().neutral(0.0),
     Definition::field("material_hardness", MessageId::TOOL_SETTING_MATERIAL_HARDNESS, Some(MessageId::TOOL_SETTING_GROUP_MATERIAL), NumericControl::percent, |b| b.contact.as_mut()?.dry.as_mut().map(|d| &mut d.loading)),
+    Definition::field("edge_roughness", MessageId::TOOL_SETTING_BLOTS, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| relative_edge(b).map(|c| &mut c.edge_roughness)),
+    Definition::field(
+        "edge_size", MessageId::TOOL_SETTING_BLOT_SIZE, Some(MessageId::TOOL_SETTING_GROUP_TIP),
+        || NumericControl { min: 0.02, soft_min: 0.02, max: 1., soft_max: 0.5, ..NumericControl::percent() },
+        |b| relative_edge(b).map(|c| &mut c.edge_relative),
+    ),
     Definition::field("grain_depth", MessageId::TOOL_SETTING_GRAIN_DEPTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| b.grain.as_mut().map(|g| &mut g.depth)),
     Definition::field(
         "grain_scale", MessageId::BRUSH_SETTINGS_TEXTURE_SCALE, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),

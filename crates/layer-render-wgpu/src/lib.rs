@@ -6358,8 +6358,9 @@ impl StyleGpu {
             }
             let paper = contact.paper * grain.map_or(1., |grain| grain.depth) * relief;
             result.contact_a = [1.0, paper, f32::from(contact.dry.is_some()), contact.edge_roughness];
+            let edge_scale = contact.resolved_edge_scale(style.diameter);
             result.contact_b = [
-                contact.edge_scale,
+                if contact.edge_relative > 0. { -edge_scale } else { edge_scale },
                 contact.fibers,
                 contact.fiber_strength,
                 contact.pooling,

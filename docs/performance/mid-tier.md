@@ -202,13 +202,13 @@ lifts mode, ABBA, six five-second gestures per arm, `ec3b77811` → candidate:
 | G-Pen 18 px, 10 widths | 224.29 → 224.78 | 16.51 → 16.40 | 152.58 → 152.17 | 26.49 → 25.87 |
 | G-Pen 100 px, 10 widths | 188.12 → 189.46 | 30.66 → 31.80 | 138.85 → 138.84 | 26.67 → 26.67 |
 | G-Pen 18 px, Off | 238.41 → 237.31 | 18.39 → 18.48 | 153.36 → 153.14 | 25.01 → 24.92 |
-| Blotty Ink 46 px, Proportional 25 % | 141.20 → 147.23 | 27.20 → 30.35 | 118.91 → 122.18 | 30.28 → 25.98 |
+| Blotty Pen 46 px, Proportional 25 % | 141.20 → 147.23 | 27.20 → 30.35 | 118.91 → 122.18 | 30.28 → 25.98 |
 
-Blotty Ink's longest gap ends at publication on both builds, and publication
+Blotty Pen's longest gap ends at publication on both builds, and publication
 costs the same (13.5 ms CPU, 18.1 ms GPU paint). Landing frames draw one preview
 instead of two (GPU 10.4 → 5.9 ms) and finish earlier, so every frame completes
 no later than on the control. Both builds miss the gap target in the 100 px and
-Blotty Ink rows.
+Blotty Pen rows.
 
 ### Pencils, pastels and Paint
 
@@ -1662,7 +1662,7 @@ simple brushes retain unqualified rows.
 | Eraser (3) | Simple | 2048 px | 7.1 updates/s (7.0–7.2); gap p99 174.5 ms | 1536 px unmeasured |
 | Airbrush (5) | Simple | 2048 px | 9.7 updates/s (9.7–9.9); gap p99 135.9 ms | 1536 px unmeasured |
 | Marker (7) | Complex | 1024 px | 8.74 updates/s (8.58–9.09); gap p99 297.8 ms | **Not met** |
-| Blotty Ink (33) | Complex | 1024 px | 20.1 updates/s (19.9–20.2); gap p99 90.2 ms | **Not met** |
+| Blotty Pen (33) | Complex | 1024 px | 20.1 updates/s (19.9–20.2); gap p99 90.2 ms | **Not met** |
 | Realistic Brushed Ink (34) | Complex | 1024 px | 19.6 updates/s (19.5–19.6); gap p99 136.3 ms | **Not met** |
 | Pastel Block (17) | Complex | 1024 px | 51.93–52.17 fresh updates/s; fresh gap p99 ≤24.83 ms | **Not met**; [dry media](#dry-media-contact-model) |
 | Paintbrush (4) | Complex | 1024 px | 5.19 updates/s (5.09–5.29); completion-gap p99 380.7 ms | **Not met**; [layer color modes](#layer-color-modes) |

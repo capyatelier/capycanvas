@@ -302,6 +302,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.hardness = 0.86;
             model.edge_roughness = 0.8;
             model.edge_scale = 8.0;
+            model.edge_relative = model.edge_scale / brush.diameter;
             model.pooling = 0.8;
         }
         BrushedInk => {

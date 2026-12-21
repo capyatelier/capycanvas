@@ -2,7 +2,7 @@ brush-preset-airbrush = Kuas Semprot Halus
 
 brush-preset-antique-pen = Pena Antik
 
-brush-preset-blotty-ink = Tinta Bercak
+brush-preset-blotty-ink = Pena Bercak
 
 brush-preset-bristle-paintbrush = Kuas Berbulu
 
@@ -360,6 +360,8 @@ zoom-tool-left-right = Kiri/kanan
 zoom-tool-up-down = Atas/bawah
 zoom-tool-center-on-click-tooltip = Pindahkan titik yang diklik ke tengah tampilan saat mengeklik untuk memperbesar atau memperkecil.
 tool-setting-material-hardness = Kekerasan bahan
+tool-setting-blots = Bercak
+tool-setting-blot-size = Ukuran bercak
 tool-setting-smoothing = Penghalusan
 tool-setting-group-blender = Pembaur
 brush-settings-title = Pengaturan Kuas
@@ -610,6 +612,8 @@ tool-setting-about-rotation-jitter = Memutar setiap tapukan dengan sudut acak.
 tool-setting-about-flip-x = Peluang tapukan dicerminkan dari kiri ke kanan.
 tool-setting-about-flip-y = Peluang tapukan dicerminkan dari atas ke bawah.
 tool-setting-about-material-hardness = Bahan yang lebih keras lebih peka terhadap tekanan.
+tool-setting-about-blots = Seberapa banyak tinta membercak di sepanjang tepi.
+tool-setting-about-blot-size = Ukuran bercak relatif terhadap ukuran kuas.
 tool-setting-about-grain-depth = Seberapa kuat kertas atau tekstur terlihat pada goresan.
 tool-setting-about-grain-scale = Memperbesar atau memperkecil pola tekstur.
 tool-setting-about-grain-rotation = Memutar pola tekstur.

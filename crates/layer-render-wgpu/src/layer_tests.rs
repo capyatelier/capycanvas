@@ -885,18 +885,25 @@ fn a_declare_pass_creates_no_bind_groups() {
 }
 
 fn render_ink(brush: &layer_core::BrushSnapshot, dabs: &[Dab]) -> Vec<u8> {
-    let extent = [256; 2];
+    render_ink_on([256; 2], brush, dabs)
+}
+
+fn render_ink_on(extent: [u32; 2], brush: &layer_core::BrushSnapshot, dabs: &[Dab]) -> Vec<u8> {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let document = paint_document(extent, "ink stroke");
-    let damage = Rect { min: Point { x: 0., y: 0. }, max: Point { x: 256., y: 256. } };
+    let damage = Rect { min: Point { x: 0., y: 0. }, max: Point { x: extent[0] as f32, y: extent[1] as f32 } };
     let style = DabStyle::for_brush(brush, layer_core::StrokeTool::Brush);
     let batches = [DabBatch { dab_count: dabs.len() as u32, ..crate::test_support::dab_batch(target(&document), style, damage) }];
     crate::test_support::submit_ready(&mut r, FramePacket { dabs, dab_batches: &batches, ..packet(document.scene(), extent) }).unwrap();
     r.readback_srgb_rgba8().unwrap()
 }
 
-fn ink_stroke(mut brush: layer_core::BrushSnapshot, segments: u32, path: impl Fn(f32) -> Point, pressure: impl Fn(f32) -> f32) -> Vec<u8> {
-    let document = paint_document([256; 2], "ink stroke");
+fn ink_stroke(brush: layer_core::BrushSnapshot, segments: u32, path: impl Fn(f32) -> Point, pressure: impl Fn(f32) -> f32) -> Vec<u8> {
+    ink_stroke_on([256; 2], brush, segments, path, pressure)
+}
+
+fn ink_stroke_on(extent: [u32; 2], mut brush: layer_core::BrushSnapshot, segments: u32, path: impl Fn(f32) -> Point, pressure: impl Fn(f32) -> f32) -> Vec<u8> {
+    let document = paint_document(extent, "ink stroke");
     brush.color_rgba_linear = [0., 0., 0., 1.];
     let points: Vec<_> = (0..=segments).map(|i| {
         let t = i as f32 / segments as f32;
@@ -908,7 +915,7 @@ fn ink_stroke(mut brush: layer_core::BrushSnapshot, segments: u32, path: impl Fn
     let stroke = layer_core::Stroke::new(StrokeId(1), target(&document), layer_core::StrokeTool::Brush, brush.clone(), points).unwrap();
     let mut dabs = Vec::new();
     layer_engine::DabGenerator::generate(&stroke, layer_core::color::DocumentColor::default().space, &mut dabs);
-    render_ink(&brush, &dabs)
+    render_ink_on(extent, &brush, &dabs)
 }
 
 #[test]
@@ -977,6 +984,84 @@ fn strand_ink_pressed_harder_mid_stroke_fills_in_at_once() {
     let pressed = difference(130..144);
     assert!(light > 8., "light pressure separates the strands: {light}");
     assert!(pressed < light * 0.25, "pressing harder fills the strands within half a diameter: {pressed} against {light}");
+}
+
+fn blotty_stroke(diameter: f32, relative: bool, path: impl Fn(f32) -> Point) -> Vec<u8> {
+    let mut brush = layer_core::BrushSnapshot { diameter, ..layer_core::default_brush(layer_core::DefaultBrushPreset::BlottyInk) };
+    if !relative { brush.contact.as_mut().unwrap().edge_relative = 0.; }
+    ink_stroke(brush, 96, path, |_| 1.)
+}
+
+fn alpha(pixels: &[u8], x: usize, y: usize) -> f32 {
+    f32::from(pixels[(y * 256 + x) * 4 + 3])
+}
+
+#[test]
+fn blotty_pen_covers_what_its_fixed_pixel_blots_covered_at_its_default_size() {
+    let across = |t: f32| Point { x: 8. + 240. * t, y: 128. };
+    let (relative, fixed) = (blotty_stroke(46., true, across), blotty_stroke(46., false, across));
+    let pixels = || (0..256usize).flat_map(|y| (0..256usize).map(move |x| (x, y)));
+    let inked = |p: &[u8]| pixels().filter(|&(x, y)| alpha(p, x, y) > 127.).count() as f32;
+    let shared = pixels().filter(|&(x, y)| alpha(&relative, x, y) > 127. && alpha(&fixed, x, y) > 127.).count() as f32;
+    let union = inked(&relative) + inked(&fixed) - shared;
+    assert!(shared > 0.95 * union, "at 46 px the relative blots share {shared} of {union} inked pixels with the fixed-pixel ones");
+}
+
+#[test]
+fn relative_blots_grow_with_the_brush_and_fixed_blots_keep_their_pixel_size() {
+    let difference = |relative: bool| {
+        let small = blotty_stroke(32., relative, |t| Point { x: 8. + 64. * t, y: 40. });
+        let large = blotty_stroke(96., relative, |t| Point { x: 24. + 192. * t, y: 120. });
+        let reduced = |x: usize, y: usize| (0..9).map(|i| alpha(&large, 3 * x + i % 3, 3 * y + i / 3)).sum::<f32>() / 9.;
+        let cells = || (0..80usize).flat_map(|y| (0..85usize).map(move |x| (x, y)));
+        cells().map(|(x, y)| (alpha(&small, x, y) - reduced(x, y)).abs()).sum::<f32>() / cells().count() as f32
+    };
+    let (relative, fixed) = (difference(true), difference(false));
+    assert!(3. * relative < fixed, "a three times larger brush draws its blots {relative} levels from the smaller one scaled up, against {fixed} for fixed blots");
+}
+
+fn upper_rim_width(pixels: &[u8], x: usize, center: usize) -> Option<usize> {
+    (alpha(pixels, x, 0) < 26. && alpha(pixels, x, center) > 229.)
+        .then(|| (0..center).filter(|&y| (25.5..229.5).contains(&alpha(pixels, x, y))).count())
+}
+
+fn median_upper_rim(pixels: &[u8], center: f32) -> usize {
+    let mut widths: Vec<usize> = (32..224).filter_map(|x| upper_rim_width(pixels, x, center as usize)).collect();
+    assert!(widths.len() > 144, "only {} of 192 columns cross both the 10 % and the 90 % ink levels", widths.len());
+    widths.sort_unstable();
+    widths[widths.len() / 2]
+}
+
+fn blotty(diameter: f32, roughness: f32, relative: f32) -> layer_core::BrushSnapshot {
+    let mut brush = layer_core::BrushSnapshot { diameter, ..layer_core::default_brush(layer_core::DefaultBrushPreset::BlottyInk) };
+    let contact = brush.contact.as_mut().unwrap();
+    (contact.edge_roughness, contact.edge_relative) = (roughness, relative);
+    brush
+}
+
+#[test]
+fn blotty_pen_rims_stay_crisp_from_the_smallest_blots_to_200_px() {
+    let stock = 8. / 46.;
+    let across = |y: f32| move |t: f32| Point { x: -60. + 376. * t, y };
+    for (diameter, y) in [(24., 128.), (54., 128.), (55., 128.), (200., 236.)] {
+        for (pressure, ramp) in [(1., 0.), (1., 0.6)] {
+            let rim = median_upper_rim(&ink_stroke(blotty(diameter, 0.8, stock), 96, across(y), |t| pressure - ramp * t), y);
+            assert!(rim <= 3, "a {diameter} px Blotty Pen rim takes {rim} px from 10 % to 90 % ink");
+        }
+    }
+    let fixed = median_upper_rim(&ink_stroke(blotty(200., 0.8, 0.), 96, across(236.), |_| 1.), 236.);
+    assert!(fixed > 3, "fixed-pixel blots keep their soft {fixed} px rim at 200 px");
+    let extreme = median_upper_rim(&ink_stroke(blotty(200., 1., 0.5), 96, across(236.), |t| 1. - 0.6 * t), 236.);
+    assert!(extreme <= 3, "the largest blots keep a {extreme} px rim");
+}
+
+#[test]
+fn the_largest_blots_ease_inside_the_contact_reach_instead_of_cutting_straight() {
+    let extent = [2304, 1024];
+    let pixels = ink_stroke_on(extent, blotty(200., 1., 0.5), 96, |t| Point { x: 1700. + 600. * t, y: 851. }, |_| 1.);
+    let alpha = |x: usize, y: usize| f32::from(pixels[(y * extent[0] as usize + x) * 4 + 3]);
+    let reached: Vec<usize> = (1973..1990).filter(|&x| alpha(x, 995) > 229.).collect();
+    assert!(reached.is_empty(), "blots fill to the 1.45 radius reach at x {reached:?}");
 }
 
 fn flat_nib_edge_softness(brush: layer_core::BrushSnapshot, pressure: [f32; 2]) -> Vec<(u8, usize)> {

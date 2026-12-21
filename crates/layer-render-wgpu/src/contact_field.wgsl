@@ -32,11 +32,39 @@ fn contact_paper(world: vec2<f32>) -> f32 {
     return 1.0;
 }
 
+const FINEST_BLOT: f32 = 2.0;
+const BLOT_OCTAVES: i32 = 6;
+
+fn relative_blots() -> bool {
+    return style.contact_b.x < 0.0;
+}
+
+fn ink_blots(world: vec2<f32>, size: f32) -> f32 {
+    var wavelength = size;
+    var weight = 0.7;
+    var offset = 0.0;
+    var sum = 0.0;
+    var total = 0.0;
+    for (var octave = 0; octave < BLOT_OCTAVES; octave++) {
+        sum += weight * contact_noise(world / wavelength + vec2<f32>(offset));
+        total += weight;
+        wavelength /= 2.17;
+        if wavelength < FINEST_BLOT { break; }
+        weight *= 0.3 / 0.7;
+        offset += 17.3;
+    }
+    return sum / total;
+}
+
 fn contact_field_with_paper(world: vec2<f32>, paper: f32) -> vec2<f32> {
     var field = vec2<f32>(0.5, paper);
     if contact_feature(4u, style.contact_a.w > 0.0) {
-        let p = world / style.contact_b.x;
-        field.x = contact_noise(p) * 0.7 + contact_noise(p * 2.17 + vec2<f32>(17.3)) * 0.3;
+        if relative_blots() {
+            field.x = ink_blots(world, -style.contact_b.x);
+        } else {
+            let p = world / style.contact_b.x;
+            field.x = contact_noise(p) * 0.7 + contact_noise(p * 2.17 + vec2<f32>(17.3)) * 0.3;
+        }
     }
     return field;
 }
