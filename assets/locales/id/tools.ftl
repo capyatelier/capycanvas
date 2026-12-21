@@ -260,6 +260,9 @@ tool-setting-bristle-load = Muatan cat
 tool-setting-bristle-scale = Skala bulu
 
 tool-setting-bristle-scale-tooltip = Ukuran tekstur bulu relatif terhadap ukuran kuas yang diatur
+tool-setting-bristle-groups = Gumpalan
+tool-setting-bristle-gap = Celah gumpalan
+tool-setting-bristle-stagger = Gumpalan tak rata
 
 tool-setting-dilution = Pengenceran
 tool-setting-charge = Muatan cat
@@ -633,6 +636,9 @@ tool-setting-about-tilt-gradation = Memudarkan ujung kuas ke satu sisi saat pena
 tool-setting-about-alpha-threshold = Memotong bagian samar setiap tapukan agar tepinya padat.
 tool-setting-about-bristle-scale = Seberapa berjauhan jejak bulu kuas.
 tool-setting-about-bristle-load = Seberapa banyak cat yang dibawa bulu kuas sebelum goresan mengering.
+tool-setting-about-bristle-groups = Berapa banyak gumpalan yang dibentuk bulu kuas. Pada 0, bulu tersebar merata.
+tool-setting-about-bristle-gap = Seberapa lebar celah kering di antara gumpalan. Menekan lebih kuat mempersempitnya.
+tool-setting-about-bristle-stagger = Seberapa tidak rata gumpalan menyentuh kertas saat sentuhan ringan.
 tool-setting-about-paint = Seberapa banyak warna segar yang dibawa kuas ke goresan.
 tool-setting-about-pull = Seberapa banyak warna yang diambil kuas dari kanvas.
 tool-setting-about-dilution = Mengencerkan cat agar lebih transparan.

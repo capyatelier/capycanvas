@@ -6211,6 +6211,7 @@ struct StyleGpu {
     color_mode: [f32; 4],
     grain_axes: [f32; 4],
     contact_d: [f32; 4],
+    bristle_clumps: [f32; 4],
 }
 
 fn layer_color_parameters(mode: layer_core::color::LayerColorMode, color: layer_core::color::DocumentColor) -> [f32; 4] {
@@ -6268,6 +6269,7 @@ impl StyleGpu {
             color_mode: [0.0; 4],
             grain_axes: [0.0; 4],
             contact_d: [0.0; 4],
+            bristle_clumps: [0.0; 4],
         }
     }
 
@@ -6359,6 +6361,7 @@ impl StyleGpu {
             if let Some(bristles) = contact.bristles {
                 result.bristles = [1., bristles.texture_scale, bristles.load, bristles.splay];
                 result.bristle_streak = bristles.streak_rgba_linear;
+                result.bristle_clumps = [f32::from(bristles.groups), bristles.gap, bristles.stagger, 0.];
             }
             let paper = contact.paper * grain.map_or(1., |grain| grain.depth) * relief;
             result.contact_a = [1.0, paper, f32::from(contact.dry.is_some()), contact.edge_roughness];
@@ -7359,7 +7362,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
     fn gpu_records_match_shader_layouts() {
         assert_eq!(mem::size_of::<Dab>(), 128);
         assert_eq!(mem::size_of::<DabGpu>(), 160);
-        assert_eq!(mem::size_of::<StyleGpu>(), 304);
+        assert_eq!(mem::size_of::<StyleGpu>(), 320);
         assert_eq!(mem::size_of::<TargetGpu>(), 32);
     }
 

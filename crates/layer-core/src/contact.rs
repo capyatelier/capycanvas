@@ -101,6 +101,28 @@ pub struct BrushBristles {
     /// ridges of paint show it. Painting tools load the color swatch that is
     /// not painting.
     pub streak_rgba_linear: [f32; 4],
+    /// Clumps the hairs gather into across the fan, 0 for evenly spread hairs.
+    #[serde(default, deserialize_with = "crate::deserialize_or_default", skip_serializing_if = "is_zero_count")]
+    pub groups: u8,
+    /// Share of each clump's width left dry at a light touch. Pressing narrows it.
+    #[serde(default, deserialize_with = "crate::deserialize_or_default", skip_serializing_if = "is_zero")]
+    pub gap: f32,
+    /// How unevenly the clumps reach the paper: light pressure lands only some of them.
+    #[serde(default, deserialize_with = "crate::deserialize_or_default", skip_serializing_if = "is_zero")]
+    pub stagger: f32,
+}
+
+impl BrushBristles {
+    pub const MAX_GROUPS: u8 = 12;
+    pub const MAX_GAP: f32 = 0.6;
+
+    pub fn clumped(self) -> bool {
+        self.groups > 0
+    }
+}
+
+fn is_zero_count(value: &u8) -> bool {
+    *value == 0
 }
 
 impl Default for BrushBristles {
@@ -110,6 +132,9 @@ impl Default for BrushBristles {
             splay: 0.65,
             load: 0.8,
             streak_rgba_linear: [0.02, 0.02, 0.018, 1.],
+            groups: 0,
+            gap: 0.,
+            stagger: 0.,
         }
     }
 }
@@ -191,8 +216,10 @@ impl BrushContact {
         }
         if let Some(b) = self.bristles
             && (!(0.25..=4.).contains(&b.texture_scale)
-                || [b.splay, b.load, b.streak_rgba_linear[3]].iter().any(|v| !(0.0..=1.0).contains(v))
-                || b.streak_rgba_linear[..3].iter().any(|v| !v.is_finite()))
+                || [b.splay, b.load, b.streak_rgba_linear[3], b.stagger].iter().any(|v| !(0.0..=1.0).contains(v))
+                || b.streak_rgba_linear[..3].iter().any(|v| !v.is_finite())
+                || b.groups > BrushBristles::MAX_GROUPS
+                || !(0.0..=BrushBristles::MAX_GAP).contains(&b.gap))
         {
             return Err(BrushError::InvalidAdvanced);
         }
@@ -254,5 +281,32 @@ mod tests {
             assert_eq!((read.edge_relative, read.edge_scale), (0., 3.5));
         }
         assert!(BrushContact { edge_relative: 1.5, ..blotty }.validate().is_err());
+    }
+
+    #[test]
+    fn bristles_saved_without_clumps_read_unchanged_and_clump_values_are_validated() {
+        let saved = r#"{"texture_scale":1.0,"splay":0.65,"load":0.8,"streak_rgba_linear":[0.02,0.02,0.018,1.0]}"#;
+        let read: BrushBristles = serde_json::from_str(saved).unwrap();
+        assert_eq!(read, BrushBristles::default());
+        assert_eq!(serde_json::to_string(&read).unwrap(), saved);
+        let clumped = BrushBristles { groups: 5, gap: 0.3, stagger: 0.6, ..Default::default() };
+        assert_eq!(serde_json::from_str::<BrushBristles>(&serde_json::to_string(&clumped).unwrap()).unwrap(), clumped);
+        let unreadable: BrushBristles = serde_json::from_str(
+            r#"{"texture_scale":1.0,"splay":0.65,"load":0.8,"streak_rgba_linear":[0.02,0.02,0.018,1.0],"groups":"many","gap":null,"stagger":-1}"#,
+        )
+        .unwrap();
+        assert_eq!((unreadable.groups, unreadable.gap), (0, 0.));
+        let contact = |bristles| BrushContact { bristles: Some(bristles), ..Default::default() };
+        assert!(contact(clumped).validate().is_ok());
+        assert!(contact(unreadable).validate().is_err(), "a negative stagger is refused");
+        for invalid in [
+            BrushBristles { groups: 13, ..clumped },
+            BrushBristles { gap: 0.61, ..clumped },
+            BrushBristles { gap: f32::NAN, ..clumped },
+            BrushBristles { stagger: 1.5, ..clumped },
+            BrushBristles { stagger: f32::INFINITY, ..clumped },
+        ] {
+            assert!(contact(invalid).validate().is_err(), "{invalid:?}");
+        }
     }
 }

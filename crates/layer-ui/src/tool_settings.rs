@@ -855,6 +855,19 @@ fn set_count(brush: &mut BrushSnapshot, value: f32) -> bool {
     true
 }
 
+fn get_bristle_groups(brush: &BrushSnapshot) -> Option<f32> {
+    brush.contact?.bristles.map(|b| f32::from(b.groups))
+}
+
+fn set_bristle_groups(brush: &mut BrushSnapshot, value: f32) -> bool {
+    let Some(bristles) = brush.contact.as_mut().and_then(|c| c.bristles.as_mut()) else { return false };
+    if value.fract() != 0.0 || !(0.0..=f32::from(layer_core::BrushBristles::MAX_GROUPS)).contains(&value) {
+        return false;
+    }
+    bristles.groups = value as u8;
+    true
+}
+
 fn get_fade_steps(brush: &BrushSnapshot) -> Option<f32> {
     Some(brush.path.fade_steps as f32)
 }
@@ -1216,6 +1229,9 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "alpha_threshold" => MessageId::TOOL_SETTING_ABOUT_ALPHA_THRESHOLD,
         "bristle_scale" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_SCALE,
         "bristle_load" | "watercolor_capacity" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_LOAD,
+        "bristle_groups" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_GROUPS,
+        "bristle_gap" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_GAP,
+        "bristle_stagger" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_STAGGER,
         "paint" | "watercolor_strength" => MessageId::TOOL_SETTING_ABOUT_PAINT,
         "pull" => MessageId::TOOL_SETTING_ABOUT_PULL,
         "dilution" => MessageId::TOOL_SETTING_ABOUT_DILUTION,
@@ -1820,6 +1836,26 @@ const DEFINITIONS: &[Definition] = &[
         |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.texture_scale),
     ),
     Definition::field("bristle_load", MessageId::TOOL_SETTING_BRISTLE_LOAD, Some(MessageId::TOOL_SETTING_GROUP_BRISTLES), NumericControl::percent, |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.load)),
+    Definition::custom(
+        "bristle_groups",
+        MessageId::TOOL_SETTING_BRISTLE_GROUPS,
+        Some(MessageId::TOOL_SETTING_GROUP_BRISTLES),
+        || NumericControl {
+            resolution: 1.0,
+            slider_snap: crate::NumericSliderSnap::Resolution,
+            ..NumericControl::number(0.0, f64::from(layer_core::BrushBristles::MAX_GROUPS), 1.0, 0)
+        },
+        get_bristle_groups,
+        set_bristle_groups,
+    ).editor().neutral(0.0),
+    Definition::field(
+        "bristle_gap",
+        MessageId::TOOL_SETTING_BRISTLE_GAP,
+        Some(MessageId::TOOL_SETTING_GROUP_BRISTLES),
+        || NumericControl { max: f64::from(layer_core::BrushBristles::MAX_GAP), soft_max: f64::from(layer_core::BrushBristles::MAX_GAP), ..NumericControl::percent() },
+        |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.gap),
+    ).editor().neutral(0.0),
+    Definition::field("bristle_stagger", MessageId::TOOL_SETTING_BRISTLE_STAGGER, Some(MessageId::TOOL_SETTING_GROUP_BRISTLES), NumericControl::percent, |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.stagger)).editor().neutral(0.0),
     Definition::field("paint", MessageId::TOOL_SETTING_PAINT, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (!b.is_stamp() && mixes_color(b)).then_some(&mut b.wet_mix.amount_of_paint)),
     Definition::field("dilution", MessageId::TOOL_SETTING_DILUTION, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| mixes_color(b).then_some(&mut b.wet_mix.dilution)),
     Definition::field("charge", MessageId::TOOL_SETTING_CHARGE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.wet_mix.charge)).editor().neutral(1.0),

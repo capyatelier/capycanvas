@@ -1137,6 +1137,8 @@ fn style_only_setting(id: &str) -> bool {
             | "material_hardness"
             | "bristle_scale"
             | "bristle_load"
+            | "bristle_gap"
+            | "bristle_stagger"
             | "paint"
             | "dilution"
             | "charge"
@@ -3281,4 +3283,53 @@ fn angle_follows_alone_decides_what_turns_the_tip() {
     let mut ordered = layer_core::default_brush(DefaultBrushPreset::HogFlat);
     ordered.stabilization.filter = layer_core::InputFilter::Ordered;
     assert!(!follows.options_for(&ordered).iter().any(|(value, _)| *value == 4), "the ordered stamp engine keeps turning the tip");
+}
+
+#[test]
+fn bristle_clump_settings_edit_in_the_bristles_section_and_survive_saved_state_and_brush_files() {
+    use crate::BrushSettingsSection;
+    let english = Localizer::shared(UiLanguage::English);
+    let preset = DefaultBrushPreset::BristlePaintbrush as u32;
+    let mut s = open_brush_settings(DefaultBrushPreset::BristlePaintbrush);
+    let view = s.state.brush_settings.as_ref().unwrap();
+    let section: Vec<_> = view.group(BrushSettingsSection::Bristles).unwrap().rows.iter().map(|row| row.setting.id).collect();
+    for id in ["bristle_groups", "bristle_gap", "bristle_stagger"] {
+        assert!(section.contains(&id), "{id} belongs with the bristles: {section:?}");
+        assert!(!view.row(id).unwrap().changed, "{id} starts at the stock value");
+    }
+    let clumps = [("bristle_groups", 5.), ("bristle_gap", 0.3), ("bristle_stagger", 0.6)];
+    for (id, value) in clumps {
+        s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
+    }
+    let edited = s.engine.configured_brush().contact.unwrap().bristles.unwrap();
+    assert_eq!((edited.groups, edited.gap, edited.stagger), (5, 0.3, 0.6));
+    assert!(s.dispatch(UiAction::SetToolSetting { id: "bristle_groups".into(), value: 2.5 }).is_err());
+
+    let saved: std::collections::BTreeMap<String, f32> = s.tools.overrides[&preset].clone();
+    assert!(clumps.iter().all(|(id, value)| saved.get(*id) == Some(value)), "{saved:?}");
+    let restored = EditingState::restore(&serde_json::to_string(&s.editing_state()).unwrap(), &english);
+    assert_eq!(restored.tools.overrides[&preset], saved);
+
+    let manifest = s.tools.capture_brush_pack(&crate::BrushExportTarget::Brush { id: preset }, &english).unwrap();
+    let parsed = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(clumps.iter().all(|(id, value)| parsed.brushes[0].settings.get(*id) == Some(value)), "{:?}", parsed.brushes[0].settings);
+    let unpacked = parsed.brushes[0].to_snapshot().unwrap().contact.unwrap().bristles.unwrap();
+    assert_eq!((unpacked.groups, unpacked.gap, unpacked.stagger), (5, 0.3, 0.6));
+
+    let mut malformed = serde_json::to_value(s.editing_state()).unwrap();
+    malformed["tools"]["overrides"][preset.to_string()]["bristle_gap"] = serde_json::json!("wide");
+    let mut reopened = session(Platform::Gtk);
+    reopened.restore_editing(EditingState::restore(&malformed.to_string(), &english)).unwrap();
+    reopened.select_brush(preset).unwrap();
+    let kept = reopened.engine.configured_brush().contact.unwrap().bristles.unwrap();
+    assert_eq!((kept.groups, kept.gap, kept.stagger), (5, 0., 0.6), "an unreadable gap falls back alone");
+
+    let bristles = |s: &UiSession<Recorder>| s.engine.configured_brush().contact.unwrap().bristles.unwrap();
+    for groups in [0., 5., 0.] {
+        s.dispatch(UiAction::SetToolSetting { id: "bristle_groups".into(), value: groups }).unwrap();
+        let edited = bristles(&s);
+        assert_eq!((edited.groups, edited.gap, edited.stagger), (groups as u8, 0.3, 0.6), "turning clumps off and on keeps their shape");
+    }
+    let stock = crate::ToolMemory::configured_for_export(preset, &Default::default(), &Default::default(), &Default::default(), Default::default(), None).unwrap();
+    assert_eq!(stock.contact.unwrap().bristles, Some(layer_core::BrushBristles::default()));
 }

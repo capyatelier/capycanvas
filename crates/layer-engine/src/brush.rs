@@ -225,6 +225,7 @@ pub struct DabGenerator {
     fan_roll: f32,
     fan_axis: [f32; 2],
     fan_heading: [f32; 2],
+    fan_travel: [f32; 2],
     fan_dragging: bool,
     fan_deepest: f32,
     fan_pressed: f32,
@@ -337,6 +338,7 @@ impl Default for DabGenerator {
             fan_roll: 0.,
             fan_axis: [0.; 2],
             fan_heading: [0.; 2],
+            fan_travel: [0.; 2],
             fan_dragging: false,
             fan_deepest: 0.,
             fan_pressed: 0.,
@@ -1825,7 +1827,7 @@ impl DabGenerator {
             self.place_stamp(last, brush, output, &mut damage);
         }
         if contact.bristles.is_some() {
-            damage = damage.union(self.lift_fan(output));
+            damage = damage.union(self.lift_fan(contact.bristles.is_some_and(|b| b.groups > 0), output));
         }
         damage
     }
@@ -2272,7 +2274,11 @@ impl DabGenerator {
             ],
             previous: [0.0; 4],
             contact: dry_relief.map_or([
-                shaped_pressure,
+                if brush.contact.and_then(|c| c.bristles).is_some_and(|b| b.clumped()) {
+                    fan_press(shaped_pressure, tilt)
+                } else {
+                    shaped_pressure
+                },
                 contact_tilt,
                 point.stroke_distance / resolved_diameter,
                 bleed.map_or((self.stroke_seed & 65535) as f32, |b| b.1),
@@ -2341,9 +2347,10 @@ impl DabGenerator {
         let fan_x = -azimuth_sin * roll_cos - lean_cos * azimuth_cos * roll_sin;
         let fan_y = azimuth_cos * roll_cos - lean_cos * azimuth_sin * roll_sin;
         let pressure = point.pressure.clamp(0., 1.);
+        let spread = if bristles.clumped() { fan_press(pressure, tilt) } else { pressure };
         let radius = diameter * 0.5;
         let width =
-            radius * fan_x.hypot(fan_y) * (1. - 0.5 * bristles.splay * (1. - pressure.sqrt()));
+            radius * fan_x.hypot(fan_y) * (1. - 0.5 * bristles.splay * (1. - spread.sqrt()));
         let depth = radius * (0.02 + 0.3 * pressure * pressure.sqrt() + 0.1 * tilt);
         (
             (-fan_x).atan2(fan_y),
@@ -2877,7 +2884,7 @@ impl DabGenerator {
 
     /// Spans commit the paint their trailing edge leaves behind. Lifting the fan
     /// commits what is still under it: the last pose, left where it is.
-    fn lift_fan(&mut self, output: &mut Vec<Dab>) -> Rect {
+    fn lift_fan(&mut self, clumped: bool, output: &mut Vec<Dab>) -> Rect {
         let Some(pose) = self.last_contact else {
             return Rect::EMPTY;
         };
@@ -2889,7 +2896,11 @@ impl DabGenerator {
         lift.previous = [pose.radii[0], pose.radii[1], pose.rotation[0], pose.rotation[1]];
         lift.previous_contact = pose.contact;
         let heading = heading_angle(pose.rotation, self.fan_heading);
-        lift.texture_sign = [if dragged { heading } else { hair_axis(heading) }; 2];
+        lift.texture_sign = match (dragged, clumped) {
+            (true, true) => [heading_angle(pose.rotation, self.fan_travel), heading],
+            (true, false) => [heading; 2],
+            (false, _) => [hair_axis(heading); 2],
+        };
         let streak = f32::from(u8::from(dragged));
         let pressed = if dragged { pose.material[2] } else { self.fan_pressed };
         lift.material = [FAN_LIFT, streak, pressed, streak];
@@ -2906,6 +2917,7 @@ impl DabGenerator {
         if step <= 0.0001 {
             return;
         }
+        self.fan_travel = motion;
         let retained = (-step / radii[1].max(radii[0] * 2.).max(4.)).exp();
         let doubled = [(motion[0] * motion[0] - motion[1] * motion[1]) / step, 2. * motion[0] * motion[1] / step];
         self.fan_axis = [self.fan_axis[0] * retained + doubled[0], self.fan_axis[1] * retained + doubled[1]];
@@ -3373,6 +3385,11 @@ fn catmull_rom(p0: Option<Point>, p1: Point, p2: Point, p3: Option<Point>, t: f3
 }
 
 fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+fn fan_press(pressure: f32, tilt: f32) -> f32 {
+    let pressure = pressure.clamp(0., 1.);
+    if tilt <= 0. { pressure } else { (pressure.powf(1.5) + tilt / 3.).powf(2. / 3.).min(1.) }
+}
 
 /// The travel direction as an angle from the fan's normal.
 fn heading_angle(normal: [f32; 2], travel: [f32; 2]) -> f32 {
@@ -4029,6 +4046,32 @@ mod tests {
     }
 
     #[test]
+    fn leaning_a_clumped_fan_bears_on_the_paper_like_pressing_it() {
+        let pose = |groups: u8, pressure: f32, tilt: [f32; 2]| {
+            let (mut brush, mut generator) = bristle_generator(false);
+            brush.contact.as_mut().unwrap().bristles.as_mut().unwrap().groups = groups;
+            let mut sample = point(0., pressure, 0);
+            sample.tilt = tilt;
+            generator.append(sample, &brush, &mut Vec::new());
+            generator.last_contact.unwrap()
+        };
+        let leans = [[0., 0.], [std::f32::consts::FRAC_PI_4, 0.], [1.22, 0.]];
+        let plain = leans.map(|tilt| pose(0, 0.2, tilt));
+        let clumped = leans.map(|tilt| pose(5, 0.2, tilt));
+        assert_eq!(clumped[0], plain[0], "without a lean clumps change nothing about the fan");
+        for (plain, clumped) in plain.iter().zip(&clumped) {
+            assert_eq!(plain.contact[0], 0.2, "an even fan keeps the pen pressure");
+            assert_eq!(clumped.radii[0], plain.radii[0], "the lean deepens both fans alike");
+        }
+        for pair in clumped.windows(2) {
+            assert!(pair[1].contact[0] > pair[0].contact[0] + 0.1, "leaning bears down harder: {:?}", clumped.map(|d| d.contact[0]));
+            assert!(pair[1].radii[1] > pair[0].radii[1], "and spreads the hairs");
+        }
+        assert!(clumped[2].contact[0] < 1., "a light lean never bears as hard as a full press");
+        assert_eq!(pose(5, 1., [1.22, 0.]).contact[0], 1.);
+    }
+
+    #[test]
     fn a_measured_barrel_sets_the_fan_while_an_unmeasured_one_faces_the_lean() {
         let pose = |twist: bool, tilt: [f32; 2], roll: f32| {
             let (brush, mut generator) = bristle_generator(twist);
@@ -4153,6 +4196,33 @@ mod tests {
         generator.finish(&brush, &mut tap);
         assert_eq!(tap.len(), 2);
         assert_eq!(tap[1].material[0], FAN_LIFT, "a tap lifts its imprint");
+    }
+
+    #[test]
+    fn a_fan_lifts_its_hair_tips_toward_its_last_travel_after_a_reversal() {
+        let lift_after = |path: &[f32]| {
+            let (mut brush, mut generator) = bristle_generator(true);
+            brush.diameter = 256.;
+            brush.contact.as_mut().unwrap().bristles.as_mut().unwrap().groups = 5;
+            let mut dabs = Vec::new();
+            for (i, &x) in path.iter().enumerate() {
+                generator.append(point(x, 0.7, i as u32 * 4_000), &brush, &mut dabs);
+            }
+            generator.finish(&brush, &mut dabs);
+            let lift = dabs.pop().unwrap();
+            assert_eq!(lift.material[..2], [FAN_LIFT, 1.]);
+            lift
+        };
+        let forward: Vec<f32> = (0..=16).map(|i| i as f32 * 16.).collect();
+        let reversed: Vec<f32> = forward.iter().copied().chain((1..=24).map(|i| 256. - i as f32 * 16.)).collect();
+        let stopped: Vec<f32> = reversed.iter().copied().chain([-128.; 6]).collect();
+        for (path, travel) in [(&forward, 1.), (&reversed, -1.), (&stopped, -1.)] {
+            let lift = lift_after(path);
+            let leaving = lift.texture_sign[0].cos() * lift.rotation[0] * travel;
+            assert!(leaving > 0.5, "the tips leave toward the last travel {travel}: {:?} {:?}", lift.texture_sign, lift.rotation);
+        }
+        assert!(lift_after(&reversed).texture_sign[1].cos() * lift_after(&forward).texture_sign[1].cos() > 0.,
+            "the streak axis keeps its sense through the reversal");
     }
 
     #[test]

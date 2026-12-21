@@ -101,6 +101,11 @@ fn coverage_source_with_relief(flags: u32, allow_relief: bool) -> Cow<'static, s
             if has(1) {include_str!("contact.wgsl")} else {include_str!("contact_absent.wgsl")},
             if has(1) && has(BREAKUP) {include_str!("contact_breakup.wgsl")} else {include_str!("contact_breakup_absent.wgsl")},&relief,
             if has(512) {include_str!("bristle.wgsl")} else {include_str!("bristle_absent.wgsl")},
+            match (has(512), has(1024)) {
+                (false, _) => "",
+                (true, true) => include_str!("bristle_clumps.wgsl"),
+                (true, false) => include_str!("bristle_clumps_absent.wgsl"),
+            },
             include_str!("brush_footprint.wgsl"),include_str!("brush_alpha.wgsl")])
     }
 }
@@ -338,6 +343,7 @@ pub(super) fn contact_flags(contact: Option<layer_core::BrushContact>) -> u32 {
         | (u32::from(c.linear_edge) << 8)
         | (u32::from(c.bristles.is_some()) << 9)
         | (u32::from(c.breakup > 0. && c.dry.is_none() && c.bristles.is_none()) << 17)
+        | (u32::from(c.bristles.is_some_and(|b| b.clumped())) << 10)
         | (u32::from(c.dry.is_some_and(|d|d.poses.iter().any(|p|p.relief[2]>0.000001))) << 11)
         | (u32::from(c.dry.is_some_and(|d|d.corner>0.)) << 12)
         | (u32::from(c.dry.is_some_and(|d|d.relief_offset!=0.)) << 15)
@@ -415,6 +421,7 @@ fn variant_flags() -> std::collections::BTreeSet<u32> {
     }
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 4096 == 0).map(|f| f | 32768));
     flags.extend(flags.clone().into_iter().filter(|f| f & 1 != 0 && f & 64 == 0 && f & 512 == 0).map(|f| f | BREAKUP));
+    flags.extend(flags.clone().into_iter().filter(|f| f & 512 != 0).map(|f| f | 1024));
     flags.extend(flags.clone().into_iter().map(|flags| flags | 128));
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 128 == 0).map(|f| f | AGGREGATE));
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 128 == 0).map(|f| f | COMPLETION));
@@ -1314,6 +1321,7 @@ mod tests {
         let completion = names(&[include_str!("relief_completion.wgsl")], &["relief_contact"]);
         let fine_completion = names(&[include_str!("relief_completion_fine.wgsl")], &["relief_contact"]);
         let bristle = names(&[include_str!("bristle.wgsl")], &["bristles_enabled", "bristle_footprint"]);
+        let clumps = names(&[include_str!("bristle_clumps.wgsl")], &["bristle_clump", "bristle_clump_held", "bristle_clump_tips"]);
         let clone = names(&[include_str!("retouch_sample.wgsl"), include_str!("material_clone.wgsl")], &["clone_source_at"]);
         let blend = names(&[include_str!("blend_modes.wgsl")], &["blend"]);
         let pointwise = names(&[include_str!("material_pointwise.wgsl")], &[]);
@@ -1335,6 +1343,7 @@ mod tests {
                 absent(&present, &completion, &what);
                 absent(&present, &fine_completion, &what);
                 if flags & 512 == 0 { absent(&present, &bristle, &what); }
+                if flags & 1024 == 0 { absent(&present, &clumps, &what); }
                 if operation != MaterialOperation::Clone { absent(&present, &clone, &what); }
                 if extra == AGGREGATE { absent(&present, &BTreeSet::from(["brush_selection".to_string()]), &what); }
                 absent(&present, &blend, &what);
@@ -1344,6 +1353,18 @@ mod tests {
                 absent(&present, &fine_completion, &format!("{preset:?} broad completion"));
             }
         }
+        let mut edited = layer_core::default_brush(layer_core::DefaultBrushPreset::BristlePaintbrush);
+        let fan = contact_flags(edited.contact) | 128;
+        edited.contact.as_mut().unwrap().bristles.as_mut().unwrap().groups = 5;
+        let clumped = contact_flags(edited.contact) | 128;
+        assert_ne!(clumped, fan, "clumps select their own kernel");
+        for entry in ["compute_color", "compute_coverage"] {
+            let reached = compiled(Entries::Kernel(Start::Stored, false), clumped, MaterialOperation::Coverage, entry);
+            assert!(clumps.is_subset(&reached), "{entry}: a clumped fan reaches its clumps");
+            let plain = compiled(Entries::Kernel(Start::Stored, false), fan, MaterialOperation::Coverage, entry);
+            absent(&plain, &clumps, &format!("{entry}: a plain fan"));
+        }
+        assert!(variant_flags().contains(&clumped), "a clumped fan has its own kernel");
         use crate::destination_material::{self as destination, Entry, Taps};
         let gathered = names(&[include_str!("material_gather.wgsl"), include_str!("reservoir_gather.wgsl")], &["pulled_pickup", "exchange_pickup", "footprint_tap"]);
         for flags in [0, 128, u32::MAX] {
@@ -1556,7 +1577,7 @@ mod tests {
             preset_contact_flags().into_iter().collect::<Vec<_>>(),
             vec![0x1, 0x5, 0xf, 0x15, 0x2b, 0x2d, 0x101, 0x203, 0x843, 0x1043, 0x8843]
         );
-        assert_eq!(variant_flags().len(), 138);
+        assert_eq!(variant_flags().len(), 140);
 
         let quartic_flags = contact_flags(layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil).contact);
         assert_ne!(quartic_flags & 2048, 0);

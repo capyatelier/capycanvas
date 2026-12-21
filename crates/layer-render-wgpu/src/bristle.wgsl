@@ -224,10 +224,11 @@ struct BristleTrack {
     engaged: f32,
     across: f32,
     along: f32,
+    clump: f32,
 }
 
 fn bristle_track(dab: Dab, pose: BristlePose, lens: BristleLens, closest: vec2<f32>, leaving: f32,
-    departure: vec2<f32>, origin: f32) -> BristleTrack {
+    departure: vec2<f32>, origin: f32, tips: f32) -> BristleTrack {
     var track: BristleTrack;
     track.origin = origin;
     track.pressure = lens.pressure;
@@ -243,6 +244,7 @@ fn bristle_track(dab: Dab, pose: BristlePose, lens: BristleLens, closest: vec2<f
     track.streaking = mix(dab.material.y, dab.material.w, leaving);
     track.across = clamp(departure.x, -1.0, 1.0) * left.half_width;
     track.along = departure.y * left.depth;
+    track.clump = bristle_clump(departure, left, dab.contact.w, select(dab.material.z, left.pressure, track.streaking > 0.5), tips);
     return track;
 }
 
@@ -287,7 +289,7 @@ fn bristle_material(track: BristleTrack, color: vec3<f32>, pressed: f32, paper: 
             select(pressed, track.pressure, streaking > 0.5));
     let wet = clamp((offered - threshold) / 0.03 + 0.5, 0.0, 1.0);
     let thickness = offered * wet;
-    deposit.opacity = smoothstep(0.03, 0.12, thickness);
+    deposit.opacity = smoothstep(0.03, 0.12, thickness) * track.clump;
     deposit.coverage = coverage;
     if deposit.opacity <= 0.0 { return deposit; }
 
@@ -303,14 +305,15 @@ fn bristle_material(track: BristleTrack, color: vec3<f32>, pressed: f32, paper: 
 fn bristle_lift(dab: Dab, pose: BristlePose, last: vec2<f32>, origin: f32, paper: f32) -> BristleDeposit {
     var deposit: BristleDeposit;
     let lens = bristle_lens(dab, pose, 1.0);
-    let margin = bristle_margin(last, lens, bristle_ragged(lens) * bristle_rough(last, lens, origin));
+    let tips = select(0.0, select(-1.0, 1.0, cos(dab.texture_sign.x) >= 0.0), dab.material.y > 0.5);
+    let margin = bristle_clump_tips(last, lens, bristle_margin(last, lens, bristle_ragged(lens) * bristle_rough(last, lens, origin)), tips);
     let coverage = select(clamp(margin + 0.5, 0.0, 1.0), 1.0, margin > 0.0);
     if coverage <= 0.0 { return deposit; }
-    let track = bristle_track(dab, pose, lens, last, 1.0, last, origin);
+    let track = bristle_track(dab, pose, lens, last, 1.0, last, origin, tips);
     return bristle_material(track, dab.color.rgb, dab.material.z, paper, coverage, margin);
 }
 
-fn bristle_paint(dab: Dab, world: vec2<f32>, paper: f32) -> BristleDeposit {
+fn bristle_paint(dab: Dab, world: vec2<f32>, paper: f32, prior: f32) -> BristleDeposit {
     var deposit: BristleDeposit;
     if style.bristles.z <= 0.0 { return deposit; }
     let start = dab.center - dab.motion;
@@ -341,20 +344,23 @@ fn bristle_paint(dab: Dab, world: vec2<f32>, paper: f32) -> BristleDeposit {
     lens_end.half_width = pose.half_width.y;
     lens_end.depth = pose.depth.y;
     lens_end.heading = pose.end_heading;
-    deposit.held = true;
     let edge_end = bristle_edge(last, lens_end);
     let ragged_end = bristle_ragged(lens_end);
-    let inside = bristle_short(edge_end, ragged_end);
-    deposit.coverage = clamp(inside + 0.5, 0.0, 1.0);
-    if inside > 0.0 { return deposit; }
-    let rough = bristle_rough(last, lens_end, origin);
-    if bristle_short(edge_end, vec2<f32>(0.0)) > 0.0 {
-        let held = bristle_short(edge_end, ragged_end * rough);
-        deposit.coverage = clamp(held + 0.5, 0.0, 1.0);
-        if held > 0.0 { return deposit; }
+    var held = bristle_short(edge_end, ragged_end);
+    var rough = 1.0;
+    if held <= 0.0 {
+        rough = bristle_rough(last, lens_end, origin);
+        if bristle_short(edge_end, vec2<f32>(0.0)) > 0.0 { held = bristle_short(edge_end, ragged_end * rough); }
     }
-    deposit.held = false;
-    deposit.coverage = 0.0;
+    if held > 0.0 {
+        deposit.held = true;
+        deposit.coverage = clamp(held + 0.5, 0.0, 1.0);
+        if deposit.coverage > prior {
+            deposit.coverage *= bristle_clump_held(last, lens_end, dab.contact.w,
+                select(dab.material.z, lens_end.pressure, dab.material.w > 0.5), prior / deposit.coverage);
+        }
+        return deposit;
+    }
     let first = vec2<f32>(bristle_cross(pose.start_normal, pose.offset) / pose.half_width.x,
         dot(pose.offset, pose.start_normal) / pose.depth.x);
     let clear = 1.0 + 0.5 / vec2<f32>(min(pose.half_width.x, pose.half_width.y), min(pose.depth.x, pose.depth.y));
@@ -389,11 +395,11 @@ fn bristle_paint(dab: Dab, world: vec2<f32>, paper: f32) -> BristleDeposit {
     let coverage = clamp(select(margin, max(margin, deepest), margin > 0.0) + 0.5, 0.0, 1.0);
     if coverage <= 0.0 { return deposit; }
     let leaving = clamp(inner.exit, 0.0, 1.0);
-    let track = bristle_track(dab, pose, lens, far.point, leaving, mix(first, last, leaving), origin);
+    let track = bristle_track(dab, pose, lens, far.point, leaving, mix(first, last, leaving), origin, 0.0);
     return bristle_material(track, dab.color.rgb, dab.material.z, paper, coverage, margin);
 }
 
 fn bristle_footprint(dab: Dab, world: vec2<f32>, paper: f32) -> f32 {
-    let paint = bristle_paint(dab, world, paper);
+    let paint = bristle_paint(dab, world, paper, 1.0);
     return select(paint.opacity * paint.coverage, 0.0, paint.held);
 }
