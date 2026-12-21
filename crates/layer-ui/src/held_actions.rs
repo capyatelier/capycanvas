@@ -357,7 +357,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn settle_holds(&mut self) -> Result<Option<UiChange>, String> {
         let target = self.interaction.holds.last().map(|(_, action)| action.clone());
         let settled = target == self.interaction.held_tool && target.as_ref().is_none_or(|a| self.hold_active(a));
-        if (settled && self.interaction.restores.is_empty()) || self.require_idle().is_err() || self.operation.active() {
+        if (settled && self.interaction.restores.is_empty()) || self.picking_contact() || self.require_idle().is_err() || self.operation.active() {
             return Ok(None);
         }
         let mut change = UiChange::default();

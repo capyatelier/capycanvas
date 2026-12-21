@@ -101,7 +101,7 @@ fn picker_cancellation_replies_release_zen_chrome_and_keep_capy() {
 }
 
 #[test]
-fn color_picker_mouse_press_and_pen_release_commit_without_a_stroke() {
+fn color_picker_drag_follows_the_pointer_and_commits_on_release_without_a_stroke() {
     for kind in [PointerKind::Mouse, PointerKind::Pen] {
         let mut s = session(Platform::Gtk);
         invoke(&mut s, CommandId::Eraser);
@@ -140,16 +140,14 @@ fn color_picker_mouse_press_and_pen_release_commit_without_a_stroke() {
             )
             .paint
         );
-        if kind == PointerKind::Pen {
-            s.frame(11, 11).unwrap();
-            assert_eq!(s.state.colors, original);
-            assert!(s.color_picker_overlay().is_some());
-            picker_pointer(&mut s, 1, ContactPhase::Move, kind, [400., 400.]);
-            s.frame(12, 12).unwrap();
-            picker_reply(&mut s, [0.8, 0.2, 0.1, 1.]);
-            assert_eq!(s.state.colors, original);
-            picker_pointer(&mut s, 1, ContactPhase::Up, kind, [400., 400.]);
-        }
+        s.frame(11, 11).unwrap();
+        assert_eq!(s.state.colors, original);
+        assert!(s.color_picker_overlay().is_some());
+        picker_pointer(&mut s, 1, ContactPhase::Move, kind, [400., 400.]);
+        s.frame(12, 12).unwrap();
+        picker_reply(&mut s, [0.8, 0.2, 0.1, 1.]);
+        assert_eq!(s.state.colors, original);
+        picker_pointer(&mut s, 1, ContactPhase::Up, kind, [400., 400.]);
         assert!(s.color_picker_overlay().is_none());
         s.frame(13, 13).unwrap();
         assert_eq!(s.state.layer_tools.tool, previous);
@@ -160,6 +158,39 @@ fn color_picker_mouse_press_and_pen_release_commit_without_a_stroke() {
         assert_eq!(s.renderer_mut().dabs, 0);
         assert_eq!(s.engine.document().revision, revision);
         assert!(s.state.color_picker.preview.is_none());
+    }
+}
+
+#[test]
+fn a_held_picker_takes_the_released_color_even_when_its_key_goes_up_first() {
+    for platform in Platform::ALL {
+        for kind in [PointerKind::Mouse, PointerKind::Pen] {
+            for key_first in [false, true] {
+                let mut s = session(platform);
+                let original = s.state.colors.clone();
+                let brush = s.engine.brush().clone();
+                key(&mut s, "Alt_L", true, false, false);
+                assert!(s.eyedropper.picking.previous.is_some());
+                picker_pointer(&mut s, 1, ContactPhase::Down, kind, [300., 300.]);
+                s.frame(1, 1).unwrap();
+                picker_reply(&mut s, [0.2, 0.4, 0.8, 1.]);
+                picker_pointer(&mut s, 1, ContactPhase::Move, kind, [420., 360.]);
+                if key_first { key(&mut s, "Alt_L", false, false, false); }
+                picker_pointer(&mut s, 1, ContactPhase::Up, kind, [420., 360.]);
+                if !key_first { key(&mut s, "Alt_L", false, false, false); }
+                s.frame(12, 12).unwrap();
+                let aim = s.state.camera.input_transform().map(layer_core::Point { x: 420., y: 360. });
+                assert_eq!(s.renderer_mut().sample_requests.last().unwrap().position, [aim.x.floor() as u32, aim.y.floor() as u32]);
+                picker_reply(&mut s, [0.8, 0.2, 0.1, 1.]);
+                s.frame(13, 13).unwrap();
+                let picked = s.state.colors.definition().linear_in(s.engine.document().composition().color.space).unwrap();
+                assert!(picked.iter().zip([0.8, 0.2, 0.1, 1.]).all(|(a, b)| (a - b).abs() < 1e-3), "{platform:?} {kind:?} key first {key_first}: {picked:?}");
+                assert_ne!(s.state.colors, original);
+                assert!(s.eyedropper.picking.previous.is_none() && s.interaction.restores.is_empty());
+                assert_eq!(s.engine.brush().diameter, brush.diameter);
+                assert_eq!(s.renderer_mut().dabs, 0);
+            }
+        }
     }
 }
 
@@ -186,8 +217,10 @@ fn color_picker_editor_picks_publish_the_sample_without_changing_paint_or_histor
         assert_eq!(s.state.color_picker.sample_point, Some(s.color_picker_overlay().unwrap().sample));
         assert_eq!(*s.state.preview_colors(), original);
         assert_eq!(s.color_picker_overlay().unwrap().original, draft.linear_in(space).unwrap());
-        let phase = if kind == PointerKind::Mouse { ContactPhase::Down } else { ContactPhase::Up };
-        picker_pointer(&mut s, 7, phase, kind, point);
+        if kind == PointerKind::Mouse {
+            picker_pointer(&mut s, 7, ContactPhase::Down, kind, point);
+        }
+        picker_pointer(&mut s, 7, ContactPhase::Up, kind, point);
         s.frame(2, 2).unwrap();
         assert!(!s.state.color_picker.editor);
         assert_eq!(s.state.color_picker.sample_point, None);
@@ -260,13 +293,9 @@ fn color_picker_keeps_selection_mask_colors_separate_from_artwork() {
         );
         let preview = s.state.preview_colors().into_owned();
         assert_ne!(preview, original);
-        picker_pointer(
-            &mut s,
-            1,
-            ContactPhase::Down,
-            PointerKind::Mouse,
-            [hover.surface_position.x, hover.surface_position.y],
-        );
+        for phase in [ContactPhase::Down, ContactPhase::Up] {
+            picker_pointer(&mut s, 1, phase, PointerKind::Mouse, [hover.surface_position.x, hover.surface_position.y]);
+        }
         s.frame(13, 13).unwrap();
         assert_eq!(s.state.display_colors(), &preview);
         assert_eq!(s.state.colors, artwork);

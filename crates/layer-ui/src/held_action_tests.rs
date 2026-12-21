@@ -205,6 +205,8 @@ fn holds_wait_for_an_active_stroke_to_finish() {
     held_key(&mut s, "Alt_L", false, alt());
     s.pen(event(&s, 6, PenPhase::Up, 1.));
     s.frame(7, 7).unwrap();
+    picker_reply(&mut s, [0.2, 0.4, 0.8, 1.]);
+    s.frame(11, 11).unwrap();
     assert!(painting_with(&s, preset));
 }
 
@@ -271,9 +273,11 @@ fn releasing_keys_preserves_contacts_and_settles_used_springs_after_the_stroke()
     held_key(&mut s, "Alt_L", true, Modifiers::default());
     assert!(!picker_pointer(&mut s, 9, ContactPhase::Down, PointerKind::Pen, [100., 100.]).paint);
     s.input(UiInput::ReleaseKeys).unwrap();
-    assert!(!sampling(&s));
     assert!(!picker_pointer(&mut s, 9, ContactPhase::Up, PointerKind::Pen, [110., 100.]).paint);
-    assert!(!s.engine.can_undo());
+    s.frame(5, 5).unwrap();
+    picker_reply(&mut s, [0.2, 0.4, 0.8, 1.]);
+    s.frame(11, 11).unwrap();
+    assert!(!sampling(&s) && !s.engine.can_undo());
 }
 
 #[test]

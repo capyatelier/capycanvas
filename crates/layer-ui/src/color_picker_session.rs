@@ -157,6 +157,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    pub(super) fn picking_contact(&self) -> bool {
+        let picking = &self.eyedropper.picking;
+        picking.previous.is_some()
+            && (picking.finishing || picking.touch.is_some() || picking.consumed.iter().any(|(kind, _)| *kind != PointerKind::Touch))
+    }
+
     fn finish_picker(&mut self, position: [f32; 2]) {
         if self.eyedropper.calibration.is_some() {
             self.eyedropper.picking.finishing = true;
@@ -321,7 +327,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             }
                         }
                     }
-                    PointerKind::Pen => match phase {
+                    PointerKind::Pen | PointerKind::Mouse => match phase {
                         ContactPhase::Down => self.picker_position(position),
                         ContactPhase::Move if consumed => self.picker_position(position),
                         ContactPhase::Up if consumed => self.finish_picker(position),
@@ -330,13 +336,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                         _ => (),
                     },
-                    PointerKind::Mouse => {
-                        if phase == ContactPhase::Down {
-                            self.finish_picker(position);
-                        } else if phase == ContactPhase::Cancel {
-                            self.cancel_picker();
-                        }
-                    }
                 }
             }
             _ => return Ok(None),
