@@ -463,6 +463,7 @@ impl ShellState {
             refresh_hz: self.vsync.timing.refresh_hz(),
             maximized: window.maximized,
             fullscreen: window.fullscreen,
+            browser_fullscreen: false,
             tiled: window.tiled,
             conventions: ctk::WindowConventions::default(),
             capabilities: window.capabilities,

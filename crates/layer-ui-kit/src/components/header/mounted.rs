@@ -426,7 +426,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             I::Menu | I::Settings | I::Fullscreen | I::Tool { .. } => {
                 let view = content.tools.iter().find(|view| view.id == id);
                 let (icon, enabled, selected, drawer_open, has_variants) = header_tool_state(item, view,
-                    fullscreen, content.settings_open, content.drawer.is_some_and(|(item, _)| item == id), open_menu);
+                    model.fullscreen, content.settings_open, content.drawer.is_some_and(|(item, _)| item == id), open_menu);
                 let part = if item == I::Menu { P::MenuButton(AM::Primary) } else { P::Item { id, item } };
                 let st = controls.bind_header(out, part, rect, live.then_some(enabled || has_variants), ch, || {
                     if item == I::Menu { return menu_button_node(loc, AM::Primary, rect); }

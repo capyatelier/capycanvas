@@ -661,6 +661,7 @@ impl ShellBridge {
             refresh_hz: self.clock.refresh_hz(),
             maximized: self.window.maximized,
             fullscreen: self.window.fullscreen(),
+            browser_fullscreen: false,
             tiled: TiledEdges::default(),
             conventions: ctk::WindowConventions::default(),
             capabilities: WindowCapabilities::default(),

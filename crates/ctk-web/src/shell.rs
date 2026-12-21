@@ -328,6 +328,10 @@ fn safe_area_probe(document: &web_sys::Document, root: &web_sys::HtmlElement) ->
     Some(probe)
 }
 
+fn browser_fullscreen_query() -> Option<web_sys::MediaQueryList> {
+    web_sys::window()?.match_media("(display-mode: fullscreen)").ok().flatten()
+}
+
 fn with_shell<R>(work: impl FnOnce(&mut WebShell) -> R) -> Option<R> {
     SHELL.with(|shell| shell.try_borrow_mut().ok()?.as_mut().map(work))
 }
@@ -355,6 +359,9 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
         on(root, name, WebShell::gesture);
     }
     on(document, "fullscreenchange", |shell, _| shell.sample_layout(None, true));
+    if let Some(query) = browser_fullscreen_query() {
+        on(&query, "change", |shell, _| shell.sample_layout(None, true));
+    }
     on(&window, "orientationchange", |shell, _| shell.schedule_layout_sample());
     if let Some(orientation) = js_sys::Reflect::get(&window, &"screen".into())
         .ok()
@@ -539,12 +546,14 @@ impl WebShell {
     fn publish_layout(&mut self) {
         self.serial = self.serial.wrapping_add(1).max(1);
         let document = web_sys::window().and_then(|window| window.document());
+        let fullscreen = document.as_ref().is_some_and(|document| document.fullscreen_element().is_some());
         let layout = ShellLayout {
             size: SurfaceSize::Physical(self.physical),
             scale: self.scale,
             refresh_hz: 1_000_000_000.0 / host::period_ns() as f64,
             maximized: true,
-            fullscreen: document.as_ref().is_some_and(|document| document.fullscreen_element().is_some()),
+            fullscreen,
+            browser_fullscreen: !fullscreen && browser_fullscreen_query().is_some_and(|query| query.matches()),
             insets: WindowInsets { safe_area: self.safe_area(), ..WindowInsets::default() },
             tiled: TiledEdges::default(),
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },

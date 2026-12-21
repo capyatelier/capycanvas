@@ -58,7 +58,7 @@ fn control_enabled(s: &HostState, p: &HeaderPart) -> bool {
     match p {
         HeaderPart::WorkspaceSwitch { .. } | HeaderPart::WorkspaceCompact | HeaderPart::WorkspaceOptions => snap.layout.workspace_ready,
         HeaderPart::Item { id, item } => {
-            let (_, enabled, _, _, variants) = header_tool_state(snap, *id, *item, s.window_chrome.chrome(), None);
+            let (_, enabled, _, _, variants) = header_tool_state(snap, *id, *item, None);
             enabled || variants
         }
         _ => true,
@@ -100,9 +100,9 @@ fn control_intent(ctx: &CapyEventCtx<'_>, p: &HeaderPart, hit: LocalHit, anchor:
 }
 
 fn header_tool_state(
-    snap: &UiSnapshot, id: u32, item: HeaderItem, chrome: WindowChromeState, open_menu: Option<ApplicationMenu>,
+    snap: &UiSnapshot, id: u32, item: HeaderItem, open_menu: Option<ApplicationMenu>,
 ) -> (&'static str, bool, bool, bool, bool) {
-    mounted::header_tool_state(item, snap.header_items.iter().find(|v| v.id == id), chrome.fullscreen || snap.layout.fullscreen,
+    mounted::header_tool_state(item, snap.header_items.iter().find(|v| v.id == id), snap.layout.fullscreen,
         snap.settings.settings_open, snap.customization.drawer.as_ref().is_some_and(|d| d.anchor == DrawerAnchor::Header { id }), open_menu)
 }
 
@@ -494,6 +494,24 @@ mod tests {
         }
         let again = host.build_scene([1400., 600.], 1., Some(true), 2_000);
         assert!(!again.actions.iter().any(|a| matches!(a, UiAction::MeasureHeader { .. })));
+    }
+
+    #[test]
+    fn browser_full_screen_shows_clock_and_battery_and_leaves_the_full_screen_button_to_the_app() {
+        let mut session = crate::tests::test_session_with_preset(Platform::Web, [1400, 900], layer_ui::WorkspacePreset::Illustrator);
+        let snap = Arc::new(snapshot_of(&mut session));
+        assert!(!snap.layout.fullscreen, "the browser, not the app, owns this full screen");
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(Arc::clone(&snap), 0);
+        host.set_window_chrome(WindowChromeState::from_flags(false, true, TiledEdges::default(), WindowCapabilities::default()));
+        host.set_system_status(SystemStatus { clock_text: Some("09:41".into()), battery: Some(Battery { percent: 76, charging: false, low: false }) });
+        assert!(host.system_status_visible());
+        let built = host.build_scene([1400.0, 900.0], 1.0, Some(true), 1_000);
+        let commands = &built.scene.display_list.commands;
+        let painted = |text: &str| commands.iter().any(|c| matches!(c, DrawCmd::TextRun(r) if r.text.as_ref() == text));
+        let icon = |name: &str| commands.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == name));
+        assert!(painted("09:41") && painted("76"), "the clock and battery show in browser full screen");
+        assert!(icon("fullscreen-enter") && !icon("fullscreen-exit"), "the button still enters the app's own full screen");
     }
 
     #[test]
@@ -1462,8 +1480,8 @@ mod tests {
         layout.fullscreen = true;
         let undo_id = snap.layout.workspace.layout.header.entries()
             .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Undo } }).unwrap().id;
-        assert_eq!(header_tool_state(&snap, 999, HeaderItem::Fullscreen, WindowChromeState::default(), None).0, "fullscreen-exit");
-        assert!(!header_tool_state(&snap, undo_id, HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Undo } }, WindowChromeState::default(), None).1);
+        assert_eq!(header_tool_state(&snap, 999, HeaderItem::Fullscreen, None).0, "fullscreen-exit");
+        assert!(!header_tool_state(&snap, undo_id, HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Undo } }, None).1);
 
         let mut drag = DocumentTabDragState::begin(
             "tab-1".into(), vec!["tab-1".into(), "tab-2".into()], [75.0, 18.0], Rect::new(0.0, 0.0, 300.0, 36.0), 6.0,

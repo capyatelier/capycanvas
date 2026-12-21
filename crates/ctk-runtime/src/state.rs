@@ -133,6 +133,7 @@ pub struct ShellLayout {
     pub refresh_hz: f64,
     pub maximized: bool,
     pub fullscreen: bool,
+    pub browser_fullscreen: bool,
     pub tiled: TiledEdges,
     pub conventions: WindowConventions,
     pub capabilities: WindowCapabilities,
@@ -154,7 +155,7 @@ impl ShellLayout {
     pub fn window_chrome(&self) -> WindowChromeState {
         WindowChromeState::from_flags(
             self.maximized,
-            self.fullscreen,
+            self.fullscreen || self.browser_fullscreen,
             self.tiled,
             self.capabilities,
         )
@@ -177,6 +178,7 @@ impl Default for ShellLayout {
             refresh_hz: 60.0,
             maximized: false,
             fullscreen: false,
+            browser_fullscreen: false,
             tiled: TiledEdges::default(),
             conventions: WindowConventions::default(),
             capabilities: WindowCapabilities::default(),
@@ -1481,6 +1483,10 @@ mod tests {
 
         layout.fullscreen = false;
         assert_eq!(layout.outer_corner_radius(), 15.0);
+
+        layout.browser_fullscreen = true;
+        assert!(layout.window_chrome().fullscreen);
+        assert_eq!(layout.outer_corner_radius(), 0.0);
     }
 
     #[test]

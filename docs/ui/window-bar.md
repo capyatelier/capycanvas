@@ -156,7 +156,9 @@ Workspace choices compact to a menu when needed. Clock and battery items occupy 
 even when included in the saved bar. Every host supplies the time; the battery
 appears where the system reports one, which on the web means Chromium-based browsers. Both have editable placeholders in the
 builder while windowed; battery also has a placeholder on devices without one.
-Fullscreen is a Web-only title-bar component. Native shells keep F11 and View → Full screen,
+Fullscreen is a Web-only title-bar component. Browser full screen (F11 or the browser menu) shows
+the clock and battery, but the button keeps entering and leaving the app's own full screen, because a
+page can't leave the browser's. Native shells keep F11 and View → Full screen,
 but exclude the tile from their bar, overflow menus and palette, including when
 loading a saved arrangement containing it. Other default controls stay aligned
 across hosts without replacing each workspace's distinct tools/panels.
