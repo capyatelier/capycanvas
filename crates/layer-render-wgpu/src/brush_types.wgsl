@@ -18,6 +18,7 @@ struct Style {
     bristle_streak: vec4<f32>,
     color_mode: vec4<f32>,
     grain_axes: vec4<f32>,
+    contact_d: vec4<f32>,
 }
 
 struct Dab {

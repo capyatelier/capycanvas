@@ -826,3 +826,7 @@ brush-settings-tip-cloth-pad = Tampon de tissu
 brush-settings-tip-dry-bristles = Soies sèches
 brush-settings-tip-loaded-bristles = Soies chargées
 brush-settings-tip-smear-comb = Peigne à étaler
+tool-setting-breakup = Rupture à sec
+tool-setting-breakup-speed = Vitesse de rupture
+tool-setting-about-breakup = Ouvre les traits rapides en stries sèches et manques.
+tool-setting-about-breakup-speed = Vitesse du geste à partir de laquelle le trait se rompt.

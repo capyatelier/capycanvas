@@ -842,3 +842,7 @@ brush-settings-tip-cloth-pad = Тканевый тампон
 brush-settings-tip-dry-bristles = Сухая щетина
 brush-settings-tip-loaded-bristles = Щетина с краской
 brush-settings-tip-smear-comb = Гребень для растушёвки
+tool-setting-breakup = Сухой разрыв
+tool-setting-breakup-speed = Скорость разрыва
+tool-setting-about-breakup = Разбивает быстрые штрихи на сухие полосы и пробелы.
+tool-setting-about-breakup-speed = Скорость движения пера, при которой штрих начинает рваться.

@@ -126,6 +126,7 @@ impl NaturalCurveTable {
         eq(knots) || eq(&normalize_natural_knots(knots))
     }
     pub fn sample(&self, x: f32) -> f32 { sample_natural_curve(&self.0.samples, x) }
+    pub(crate) fn samples(&self) -> &[f32] { &self.0.samples }
     pub fn shares_storage_with(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
 }
 

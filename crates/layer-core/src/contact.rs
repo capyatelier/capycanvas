@@ -8,6 +8,9 @@
 
 use crate::BrushError;
 
+pub const DEFAULT_BREAKUP_SPEED: f32 = 8.0;
+pub const MIN_BREAKUP_SPEED: f32 = 0.5;
+pub const MAX_BREAKUP_SPEED: f32 = 256.0;
 const MIN_EDGE_SCALE: f32 = 0.25;
 const MIN_BLOT_SIZE: f32 = 5.0;
 
@@ -143,6 +146,10 @@ pub struct BrushContact {
     pub ridge: f32,
     #[serde(default = "crate::default_one", deserialize_with = "crate::deserialize_or_one")]
     pub hair_drag: f32,
+    #[serde(default, deserialize_with = "crate::deserialize_or_default")]
+    pub breakup: f32,
+    #[serde(default = "crate::default_breakup_speed", deserialize_with = "crate::deserialize_or_breakup_speed")]
+    pub breakup_speed: f32,
 }
 
 impl Default for BrushContact {
@@ -162,6 +169,8 @@ impl Default for BrushContact {
             linear_edge: false,
             ridge: 1.0,
             hair_drag: 1.0,
+            breakup: 0.0,
+            breakup_speed: DEFAULT_BREAKUP_SPEED,
         }
     }
 }
@@ -194,6 +203,7 @@ impl BrushContact {
             self.fiber_strength,
             self.pooling,
             self.depletion,
+            self.breakup,
         ];
         if unit
             .iter()
@@ -207,6 +217,9 @@ impl BrushContact {
             || !(0.0..=4.0).contains(&self.ridge)
             || !self.hair_drag.is_finite()
             || !(0.0..=4.0).contains(&self.hair_drag)
+            || !self.breakup_speed.is_finite()
+            || !(MIN_BREAKUP_SPEED..=MAX_BREAKUP_SPEED).contains(&self.breakup_speed)
+            || (self.breakup > 0.0 && (self.dry.is_some() || self.bristles.is_some()))
         {
             return Err(BrushError::InvalidAdvanced);
         }

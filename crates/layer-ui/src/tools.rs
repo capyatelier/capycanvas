@@ -1082,8 +1082,11 @@ fn resolve_curves(
 }
 
 fn ordered_settings(values: &BTreeMap<String, f32>) -> impl Iterator<Item = (&String, &f32)> {
-    let scale = "watercolor_character_scale";
-    values.get_key_value(scale).into_iter().chain(values.iter().filter(move |(key, _)| key.as_str() != scale))
+    const FIRST: [&str; 3] = ["watercolor_character_scale", "input_filter", "amplitude_law"];
+    FIRST
+        .into_iter()
+        .filter_map(|key| values.get_key_value(key))
+        .chain(values.iter().filter(|(key, _)| !FIRST.contains(&key.as_str())))
 }
 
 impl ToolMemory {

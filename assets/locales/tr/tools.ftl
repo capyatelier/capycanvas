@@ -826,3 +826,7 @@ brush-settings-tip-cloth-pad = Bez ped
 brush-settings-tip-dry-bristles = Kuru kıllar
 brush-settings-tip-loaded-bristles = Boyalı kıllar
 brush-settings-tip-smear-comb = Yayma tarağı
+tool-setting-breakup = Kuru kopma
+tool-setting-breakup-speed = Kopma hızı
+tool-setting-about-breakup = Hızlı vuruşları kuru çizgilere ve boşluklara ayırır.
+tool-setting-about-breakup-speed = Vuruşun kopmaya başlaması için gereken hareket hızı.

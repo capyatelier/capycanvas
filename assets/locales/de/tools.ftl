@@ -826,3 +826,7 @@ brush-settings-tip-cloth-pad = Stoffballen
 brush-settings-tip-dry-bristles = Trockene Borsten
 brush-settings-tip-loaded-bristles = Volle Borsten
 brush-settings-tip-smear-comb = Wischkamm
+tool-setting-breakup = Aufreißen
+tool-setting-breakup-speed = Aufreißgeschwindigkeit
+tool-setting-about-breakup = Lässt schnelle Striche in trockene Streifen und Lücken aufreißen.
+tool-setting-about-breakup-speed = Wie schnell du malst, bevor der Strich aufreißt.

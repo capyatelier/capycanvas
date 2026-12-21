@@ -799,3 +799,7 @@ brush-settings-tip-cloth-pad = 布垫
 brush-settings-tip-dry-bristles = 干鬃毛
 brush-settings-tip-loaded-bristles = 饱蘸颜料的鬃毛
 brush-settings-tip-smear-comb = 涂抹梳
+tool-setting-breakup = 飞白
+tool-setting-breakup-speed = 飞白速度
+tool-setting-about-breakup = 快速运笔时笔触会断开成干涩丝纹和留白。
+tool-setting-about-breakup-speed = 运笔达到多快时开始出现飞白。

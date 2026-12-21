@@ -798,3 +798,7 @@ brush-settings-tip-cloth-pad = แผ่นผ้า
 brush-settings-tip-dry-bristles = ขนแปรงแห้ง
 brush-settings-tip-loaded-bristles = ขนแปรงชุ่มสี
 brush-settings-tip-smear-comb = หวีเกลี่ยสี
+tool-setting-breakup = เส้นแตกแห้ง
+tool-setting-breakup-speed = ความเร็วเส้นแตก
+tool-setting-about-breakup = ทำให้เส้นที่ลากเร็วแตกเป็นริ้วแห้งและช่องว่าง
+tool-setting-about-breakup-speed = ความเร็วในการลากก่อนที่เส้นจะเริ่มแตกแห้ง

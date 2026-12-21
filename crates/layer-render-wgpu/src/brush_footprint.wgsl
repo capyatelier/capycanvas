@@ -20,7 +20,7 @@ fn footprint_and_start(dab: Dab, world: vec2<f32>, field: vec2<f32>, held:f32, r
 fn evolving_contact(dab: Dab, world: vec2<f32>, field: vec2<f32>) -> vec2<f32> {
     return evolving_contact_prepared(world, dab.center, dab.radii, dab.rotation, dab.motion,
         dab.previous, dab.contact, dab.previous_contact, dab.hardness, field,
-        dab.metric, dab.invariants.xy);
+        dab.metric, dab.invariants.xy, dab.material, dab.texture_sign);
 }
 
 fn unbristled_footprint(dab: Dab, world: vec2<f32>, field: vec2<f32>) -> f32 {

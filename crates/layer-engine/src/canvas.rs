@@ -11250,6 +11250,94 @@ mod tests {
     }
 
     #[test]
+    fn ink_breakup_curved_landing_preview_prefixes_match_commit_dabs() {
+        let (mut input, mut engine) = engine("breakup-landing", 1024, 512);
+        let mut brush = default_brush(DefaultBrushPreset::Fude);
+        brush.diameter = 72.0;
+        brush.stabilization.strength = 0.25;
+        brush.taper = layer_core::BrushTaper {
+            mode: layer_core::TaperMode::Fixed,
+            fixed_widths: [6.0, 6.0],
+            ..Default::default()
+        };
+        brush.contact.as_mut().unwrap().breakup = 0.6;
+        brush.contact.as_mut().unwrap().breakup_speed = 8.0;
+        engine.set_brush(brush).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: true,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut clock = 1_000_000_000u64;
+        for i in 0..=80usize {
+            let t = i as f32 / 80.0;
+            let pos = [80.0 + 480.0 * t, 256.0 + 40.0 * (std::f32::consts::TAU * t).sin()];
+            let pressure = 0.35 + 0.65 * (std::f32::consts::PI * t).sin().max(0.0);
+            if i > 0 {
+                clock += if i < 20 { 80_000_000 } else { 5_000_000 };
+            }
+            let phase = if i == 0 {
+                PenPhase::Down
+            } else if i == 80 {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            input
+                .push(PenEvent {
+                    device_id: 1,
+                    sequence: i as u64 + 1,
+                    timestamp_ns: clock,
+                    view_revision: 0,
+                    surface_position: Point { x: pos[0], y: pos[1] },
+                    pressure,
+                    tilt_radians: [0.0, 0.0],
+                    twist_radians: 0.0,
+                    distance: 0.0,
+                    phase,
+                    tool: ToolKind::Pen,
+                    flags: SampleFlags::PRIMARY,
+                })
+                .unwrap();
+            if i % 4 == 3 {
+                engine.render_frame_for(clock, clock + 5_000_000).unwrap();
+            }
+        }
+
+        let mut landing_frames: Vec<(usize, Vec<layer_render::Dab>)> = Vec::new();
+        for _ in 0..200 {
+            clock += 5_000_000;
+            engine.render_frame_for(clock, clock + 5_000_000).unwrap();
+            if !engine.backend.preview.is_empty() {
+                landing_frames.push((engine.backend.persistent.len(), engine.backend.preview.clone()));
+            }
+            if !engine.has_pending_input() && !engine.has_pending_document_edits() && engine.backend.preview.is_empty() {
+                break;
+            }
+        }
+        assert!(landing_frames.len() >= 2, "expected multiple revealed landing preview frames ({})", landing_frames.len());
+        let committed = &engine.backend.persistent;
+        assert!(!committed.is_empty());
+        for (idx, (persistent_len, preview)) in landing_frames.iter().enumerate() {
+            assert_eq!(
+                *persistent_len + preview.len(),
+                committed.len(),
+                "landing frame {idx}: preview + persistent count matches committed ({persistent_len} + {} vs {})",
+                preview.len(),
+                committed.len()
+            );
+            assert_eq!(
+                preview.as_slice(),
+                &committed[*persistent_len..],
+                "landing frame {idx}: revealed preview dabs must match committed dabs bit-for-bit"
+            );
+        }
+    }
+
+    #[test]
     fn dry_live_taper_slices_match_replay_batch_for_batch_and_hold_across_rest() {
         for preset in [DefaultBrushPreset::Pencil, DefaultBrushPreset::PastelBlock] {
             for (feedback, widths) in [(false, [2., 3.]), (true, [2., 3.]), (true, [5., 0.])] {

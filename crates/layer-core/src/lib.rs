@@ -26,7 +26,10 @@ pub use image_metadata::{ImageResolution, PhotoMetadata, ResolutionUnit};
 mod brush_options;
 pub use brush_options::*;
 mod contact;
-pub use contact::{BrushBristles, BrushContact, BrushDryMedia, BrushDryPose};
+pub use contact::{
+    BrushBristles, BrushContact, BrushDryMedia, BrushDryPose,
+    DEFAULT_BREAKUP_SPEED, MAX_BREAKUP_SPEED, MIN_BREAKUP_SPEED,
+};
 mod contact_presets;
 pub use contact_presets::CONTACT_BRUSH_PRESETS;
 mod stamp_presets;
@@ -762,6 +765,17 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(serde_json::from_value(<serde_json::Value as serde::Deserialize>::deserialize(deserializer)?).unwrap_or(1.0))
+}
+
+pub(crate) fn default_breakup_speed() -> f32 {
+    DEFAULT_BREAKUP_SPEED
+}
+
+pub(crate) fn deserialize_or_breakup_speed<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(serde_json::from_value(<serde_json::Value as serde::Deserialize>::deserialize(deserializer)?).unwrap_or(DEFAULT_BREAKUP_SPEED))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
@@ -1534,7 +1548,10 @@ impl BrushSnapshot {
         }
         if let Some(contact) = self.contact {
             contact.validate()?;
-            if (contact.paper > 0.0 && self.grain.is_none()) || self.tip.is_mask() {
+            if (contact.paper > 0.0 && self.grain.is_none())
+                || self.tip.is_mask()
+                || (contact.breakup > 0.0 && !self.supports_contact_breakup())
+            {
                 return Err(BrushError::InvalidAdvanced);
             }
         }
@@ -1564,10 +1581,29 @@ impl BrushSnapshot {
         Ok(())
     }
 
+    pub fn plain_dry_ink_contact(&self) -> bool {
+        self.execution_class() == BrushExecution::Dry
+            && self.tip == BrushTip::AnalyticEllipse
+            && self.transport.is_none()
+            && self.contact.is_some_and(|contact| contact.dry.is_none() && contact.bristles.is_none())
+    }
+
+    pub fn supports_contact_breakup(&self) -> bool {
+        self.plain_dry_ink_contact()
+            && self.shape.amplitude_law == AmplitudeLaw::Symmetric
+            && self.stabilization.filter != InputFilter::Ordered
+    }
+
+    pub fn contact_breakup_active(&self) -> bool {
+        self.contact.is_some_and(|contact| contact.breakup > 0.0)
+            && self.supports_contact_breakup()
+    }
+
     pub fn draws_vector_lines(&self) -> bool {
         let Some(contact) = &self.contact else { return false };
         contact.bristles.is_none() && contact.dry.is_none() && contact.paper == 0. && contact.edge_roughness == 0.
             && contact.fiber_strength == 0. && contact.pooling == 0. && contact.depletion == 0.
+            && !self.contact_breakup_active()
             && self.tip == BrushTip::AnalyticEllipse && self.execution_class() == BrushExecution::Dry && self.grain.is_none()
             && self.hardness >= contact_presets::PEN_HARDNESS && self.flow >= contact_presets::PEN_FLOW
             && (self.aspect - 1.).abs() < 1e-3 && self.transport.is_none() && self.shape.count <= 1
@@ -1656,6 +1692,7 @@ impl BrushSnapshot {
             brush.grain = None;
             if let Some(contact) = &mut brush.contact {
                 contact.paper = 0.;
+                contact.breakup = 0.;
             }
             brush.rendering = Default::default();
         }
@@ -1868,6 +1905,14 @@ impl BrushSnapshot {
     }
 
     pub fn target_range(&self, target: BrushTarget) -> (f32, f32) {
+        self.target_range_impl(target, false, false)
+    }
+
+    pub fn mapped_target_range(&self, target: BrushTarget, tapered_diameter: bool) -> (f32, f32) {
+        self.target_range_impl(target, true, tapered_diameter)
+    }
+
+    fn target_range_impl(&self, target: BrushTarget, natural: bool, tapered_diameter: bool) -> (f32, f32) {
         let base = match target {
             BrushTarget::Diameter => self.resolved_diameter(),
             BrushTarget::Opacity => self.opacity,
@@ -1889,15 +1934,28 @@ impl BrushSnapshot {
             BrushTarget::Count => f32::from(self.shape.count),
         };
         let mut range = (base, base);
+        let natural_set = (natural && self.curve_evaluator == CurveEvaluator::NaturalTable)
+            .then_some(self.natural_curves.as_deref())
+            .flatten();
         for mapping in self
             .mappings
             .iter()
             .take(MAX_BRUSH_MAPPINGS)
             .filter(|item| item.target == target)
         {
+            let samples: &[f32] = if mapping.sensor == BrushSensor::Pressure
+                && let Some(set) = natural_set
+                && let Some(table) = ResponseChannel::for_pressure_target(target)
+                    .and_then(|ch| set.table(ch))
+                    .or_else(|| set.table(ResponseChannel::PressureOverall))
+            {
+                table.samples()
+            } else {
+                &mapping.curve.samples
+            };
             let mut curve_min = f32::INFINITY;
             let mut curve_max = f32::NEG_INFINITY;
-            for value in mapping.curve.samples {
+            for &value in samples {
                 if value.is_finite() {
                     curve_min = curve_min.min(value);
                     curve_max = curve_max.max(value);
@@ -1905,6 +1963,10 @@ impl BrushSnapshot {
             }
             if !curve_min.is_finite() {
                 continue;
+            }
+            if tapered_diameter && target == BrushTarget::Diameter && mapping.sensor == BrushSensor::Pressure {
+                curve_min = curve_min.min(0.0);
+                curve_max = curve_max.max(0.0);
             }
             let outputs = [
                 curve_min.mul_add(mapping.output_scale, mapping.output_bias),
@@ -4312,6 +4374,141 @@ mod tests {
         };
         ok_mask_stamp.validate().unwrap();
         default_brush(DefaultBrushPreset::WatercolorWash).normalized_for_mask().validate().unwrap();
+    }
+
+    #[test]
+    fn contact_breakup_defaults_validation_legality_and_vector_exclusion() {
+        let legacy: BrushContact = serde_json::from_str(
+            r#"{"bristles":null,"dry":null,"paper":0.0,"pressure_gain":0.65,"edge_roughness":0.1,"edge_scale":2.0,"fibers":24.0,"fiber_strength":0.0,"pooling":0.0,"depletion":0.0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.breakup, 0.0);
+        assert_eq!(legacy.breakup_speed, DEFAULT_BREAKUP_SPEED);
+
+        let malformed: BrushContact = serde_json::from_str(
+            r#"{"bristles":null,"dry":null,"paper":0.0,"pressure_gain":0.65,"edge_roughness":0.0,"edge_scale":2.0,"fibers":24.0,"fiber_strength":0.0,"pooling":0.0,"depletion":0.0,"breakup":"bad","breakup_speed":null}"#,
+        )
+        .unwrap();
+        assert_eq!(malformed.breakup, 0.0);
+        assert_eq!(malformed.breakup_speed, DEFAULT_BREAKUP_SPEED);
+
+        for preset in [
+            DefaultBrushPreset::FlyingWhite,
+            DefaultBrushPreset::Fude,
+            DefaultBrushPreset::RoughGPen,
+            DefaultBrushPreset::GPen,
+        ] {
+            let mut brush = default_brush(preset);
+            assert!(brush.plain_dry_ink_contact(), "{preset:?}");
+            assert!(!brush.contact_breakup_active(), "{preset:?}");
+            brush.contact.as_mut().unwrap().breakup = 0.6;
+            brush.contact.as_mut().unwrap().breakup_speed = 12.0;
+            assert!(brush.contact_breakup_active(), "{preset:?}");
+            brush.validate().unwrap();
+            let roundtrip: BrushSnapshot = serde_json::from_slice(&serde_json::to_vec(&brush).unwrap()).unwrap();
+            assert_eq!(roundtrip, brush);
+            let masked = brush.normalized_for_mask();
+            assert_eq!(masked.contact.unwrap().breakup, 0.0);
+            assert!(!masked.contact_breakup_active());
+            masked.validate().unwrap();
+        }
+
+        let mut gpen = default_brush(DefaultBrushPreset::GPen);
+        assert!(gpen.draws_vector_lines());
+        gpen.contact.as_mut().unwrap().breakup = 0.25;
+        assert!(!gpen.draws_vector_lines());
+
+        for bad_breakup in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            let mut brush = default_brush(DefaultBrushPreset::Fude);
+            brush.contact.as_mut().unwrap().breakup = bad_breakup;
+            assert_eq!(brush.validate(), Err(BrushError::InvalidAdvanced));
+        }
+        for bad_speed in [0.0, MIN_BREAKUP_SPEED * 0.5, MAX_BREAKUP_SPEED * 2.0, f32::NAN, f32::INFINITY] {
+            let mut brush = default_brush(DefaultBrushPreset::Fude);
+            brush.contact.as_mut().unwrap().breakup_speed = bad_speed;
+            assert_eq!(brush.validate(), Err(BrushError::InvalidAdvanced));
+        }
+
+        for preset in [
+            DefaultBrushPreset::Pencil,
+            DefaultBrushPreset::Charcoal,
+            DefaultBrushPreset::PastelBlock,
+            DefaultBrushPreset::BristlePaintbrush,
+            DefaultBrushPreset::WatercolorWash,
+        ] {
+            let mut brush = default_brush(preset);
+            assert!(!brush.plain_dry_ink_contact(), "{preset:?}");
+            brush.contact.as_mut().unwrap().breakup = 0.5;
+            assert!(!brush.contact_breakup_active(), "{preset:?}");
+            assert_eq!(brush.validate(), Err(BrushError::InvalidAdvanced), "{preset:?}");
+        }
+
+        let mut wet_contact = default_brush(DefaultBrushPreset::Fude);
+        wet_contact.wet_mix.pull = 0.3;
+        wet_contact.contact.as_mut().unwrap().breakup = 0.5;
+        assert!(!wet_contact.plain_dry_ink_contact());
+        assert_eq!(wet_contact.validate(), Err(BrushError::InvalidAdvanced));
+
+        let mut smudge_contact = default_brush(DefaultBrushPreset::Fude);
+        smudge_contact.execution = BrushExecution::Smudge;
+        smudge_contact.contact.as_mut().unwrap().breakup = 0.5;
+        assert_eq!(smudge_contact.validate(), Err(BrushError::InvalidAdvanced));
+
+        let mut mask_contact = default_brush(DefaultBrushPreset::Fude);
+        mask_contact.tip = BrushTip::Mask(AssetId::from("test:mask"));
+        mask_contact.contact.as_mut().unwrap().breakup = 0.5;
+        assert_eq!(mask_contact.validate(), Err(BrushError::InvalidAdvanced));
+
+        let mut transported = default_brush(DefaultBrushPreset::Fude);
+        transported.transport = default_brush(DefaultBrushPreset::WatercolorWash).transport;
+        transported.contact.as_mut().unwrap().breakup = 0.5;
+        assert_eq!(transported.validate(), Err(BrushError::InvalidAdvanced));
+
+        let mut one_sided = default_brush(DefaultBrushPreset::Fude);
+        one_sided.shape.amplitude_law = AmplitudeLaw::OneSided;
+        one_sided.contact.as_mut().unwrap().breakup_speed = 18.0;
+        assert!(!one_sided.supports_contact_breakup());
+        assert!(!one_sided.contact_breakup_active());
+        one_sided.validate().unwrap();
+        let one_sided_roundtrip: BrushSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&one_sided).unwrap()).unwrap();
+        assert_eq!(one_sided_roundtrip.contact.unwrap().breakup_speed, 18.0);
+        one_sided.contact.as_mut().unwrap().breakup = 0.6;
+        assert!(!one_sided.contact_breakup_active());
+        assert_eq!(one_sided.validate(), Err(BrushError::InvalidAdvanced));
+        let one_sided_stored: BrushSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&one_sided).unwrap()).unwrap();
+        assert_eq!(one_sided_stored.contact.unwrap().breakup, 0.6);
+        assert_eq!(one_sided_stored.contact.unwrap().breakup_speed, 18.0);
+
+        let mut ordered = default_brush(DefaultBrushPreset::Fude);
+        ordered.stabilization.filter = InputFilter::Ordered;
+        ordered.contact.as_mut().unwrap().breakup_speed = 16.0;
+        assert!(!ordered.supports_contact_breakup());
+        assert!(!ordered.contact_breakup_active());
+        ordered.validate().unwrap();
+        let ordered_roundtrip: BrushSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&ordered).unwrap()).unwrap();
+        assert_eq!(ordered_roundtrip.contact.unwrap().breakup_speed, 16.0);
+        ordered.contact.as_mut().unwrap().breakup = 0.6;
+        assert!(!ordered.contact_breakup_active());
+        assert_eq!(ordered.validate(), Err(BrushError::InvalidAdvanced));
+        let ordered_stored: BrushSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&ordered).unwrap()).unwrap();
+        assert_eq!(ordered_stored.contact.unwrap().breakup, 0.6);
+        assert_eq!(ordered_stored.contact.unwrap().breakup_speed, 16.0);
+
+        let mut gpen = default_brush(DefaultBrushPreset::GPen);
+        assert!(gpen.draws_vector_lines());
+        gpen.contact.as_mut().unwrap().breakup = 0.4;
+        assert!(!gpen.draws_vector_lines());
+        gpen.stabilization.filter = InputFilter::Ordered;
+        assert!(!gpen.contact_breakup_active());
+        assert!(gpen.draws_vector_lines());
+        gpen.stabilization.filter = InputFilter::Causal;
+        gpen.shape.amplitude_law = AmplitudeLaw::OneSided;
+        assert!(!gpen.contact_breakup_active());
+        assert!(gpen.draws_vector_lines());
     }
 
     #[test]

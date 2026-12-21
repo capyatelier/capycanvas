@@ -31,6 +31,7 @@ pub(super) const DISPLAY_INPUT_SETS: usize = 8;
 pub(super) fn display_set(coordinate: [u32; 2], sets: usize) -> usize {
     (coordinate[0] as usize % 4 + 4 * (coordinate[1] as usize % 2)) % sets
 }
+pub(super) const BREAKUP: u32 = 1 << 17;
 pub(super) const AGGREGATE: u32 = 8192;
 pub(super) const FINE_TIP: u32 = 16384;
 pub(super) const COMPLETION: u32 = 65536;
@@ -97,7 +98,8 @@ fn coverage_source_with_relief(flags: u32, allow_relief: bool) -> Cow<'static, s
         let relief = if allow_relief && has(64) { relief_source(flags) } else { include_str!("relief_absent.wgsl").into() };
         compose_wgsl(&[include_str!("brush_math.wgsl"),include_str!("paper_sample.wgsl"),include_str!("analytic_coverage.wgsl"),
             include_str!("brush_coverage.wgsl"),include_str!("contact_field.wgsl"),
-            if has(1) {include_str!("contact.wgsl")} else {include_str!("contact_absent.wgsl")},&relief,
+            if has(1) {include_str!("contact.wgsl")} else {include_str!("contact_absent.wgsl")},
+            if has(1) && has(BREAKUP) {include_str!("contact_breakup.wgsl")} else {include_str!("contact_breakup_absent.wgsl")},&relief,
             if has(512) {include_str!("bristle.wgsl")} else {include_str!("bristle_absent.wgsl")},
             include_str!("brush_footprint.wgsl"),include_str!("brush_alpha.wgsl")])
     }
@@ -319,7 +321,7 @@ pub(super) struct Pipelines {
     pub kernels: Kernels,
     copy: [Deferred<wgpu::ComputePipeline>; 2],
     gather: Deferred<wgpu::ComputePipeline>,
-    variants: std::collections::BTreeMap<u32, Kernels>,
+    pub(super) variants: std::collections::BTreeMap<u32, Kernels>,
     blended: Kernels,
 }
 
@@ -335,6 +337,7 @@ pub(super) fn contact_flags(contact: Option<layer_core::BrushContact>) -> u32 {
         | (u32::from(c.dry.is_some()) << 6)
         | (u32::from(c.linear_edge) << 8)
         | (u32::from(c.bristles.is_some()) << 9)
+        | (u32::from(c.breakup > 0. && c.dry.is_none() && c.bristles.is_none()) << 17)
         | (u32::from(c.dry.is_some_and(|d|d.poses.iter().any(|p|p.relief[2]>0.000001))) << 11)
         | (u32::from(c.dry.is_some_and(|d|d.corner>0.)) << 12)
         | (u32::from(c.dry.is_some_and(|d|d.relief_offset!=0.)) << 15)
@@ -411,6 +414,7 @@ fn variant_flags() -> std::collections::BTreeSet<u32> {
         }
     }
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 4096 == 0).map(|f| f | 32768));
+    flags.extend(flags.clone().into_iter().filter(|f| f & 1 != 0 && f & 64 == 0 && f & 512 == 0).map(|f| f | BREAKUP));
     flags.extend(flags.clone().into_iter().map(|flags| flags | 128));
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 128 == 0).map(|f| f | AGGREGATE));
     flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 128 == 0).map(|f| f | COMPLETION));
@@ -1552,6 +1556,48 @@ mod tests {
             preset_contact_flags().into_iter().collect::<Vec<_>>(),
             vec![0x1, 0x5, 0xf, 0x15, 0x2b, 0x2d, 0x101, 0x203, 0x843, 0x1043, 0x8843]
         );
-        assert_eq!(variant_flags().len(), 124);
+        assert_eq!(variant_flags().len(), 138);
+
+        let quartic_flags = contact_flags(layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil).contact);
+        assert_ne!(quartic_flags & 2048, 0);
+        assert_eq!(quartic_flags & BREAKUP, 0);
+
+        let fan_flags = contact_flags(layer_core::default_brush(layer_core::DefaultBrushPreset::BristlePaintbrush).contact);
+        assert_ne!(fan_flags & 512, 0);
+        assert_eq!(fan_flags & 1024, 0);
+        assert_eq!(fan_flags & BREAKUP, 0);
+
+        let mut ink = layer_core::default_brush(layer_core::DefaultBrushPreset::Fude);
+        ink.contact.as_mut().unwrap().breakup = 0.6;
+        let breakup_flags = contact_flags(ink.contact);
+        assert_ne!(breakup_flags & BREAKUP, 0);
+        assert_eq!(breakup_flags & 1024, 0);
+        assert_eq!(breakup_flags & 2048, 0);
+
+        let float_sampling = crate::pipeline_device::float_sampling_wgsl(false);
+        let clumped_fan_source = material_source(
+            layer_core::color::RgbSpace::Srgb,
+            float_sampling,
+            Entries::Kernel(Start::Sampled, false),
+            fan_flags | 1024 | 128,
+            MaterialOperation::Coverage,
+        );
+        assert!(!clumped_fan_source.contains("ink_breakup_factor"));
+        let quartic_source = material_source(
+            layer_core::color::RgbSpace::Srgb,
+            float_sampling,
+            Entries::Kernel(Start::Sampled, false),
+            quartic_flags,
+            MaterialOperation::Coverage,
+        );
+        assert!(!quartic_source.contains("ink_breakup_factor"));
+        let breakup_source = material_source(
+            layer_core::color::RgbSpace::Srgb,
+            float_sampling,
+            Entries::Kernel(Start::Sampled, false),
+            breakup_flags | 128,
+            MaterialOperation::Coverage,
+        );
+        assert!(breakup_source.contains("ink_breakup_factor"));
     }
 }

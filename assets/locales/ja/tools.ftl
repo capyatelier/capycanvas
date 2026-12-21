@@ -799,3 +799,7 @@ brush-settings-tip-cloth-pad = 布パッド
 brush-settings-tip-dry-bristles = 乾いた毛
 brush-settings-tip-loaded-bristles = 絵の具を含んだ毛
 brush-settings-tip-smear-comb = ぼかし用コーム
+tool-setting-breakup = かすれ
+tool-setting-breakup-speed = かすれ速度
+tool-setting-about-breakup = 速い運筆で線が乾いたかすれと隙間に割れます。
+tool-setting-about-breakup-speed = かすれが出始める運筆の速さです。

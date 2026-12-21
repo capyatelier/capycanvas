@@ -851,3 +851,63 @@ fn dry_taper_shapes_width_tone_completions_floors_and_body_matches_off() {
     }
     assert!(!held.capped(), "side-tilted 512 px dry contact does not cap immediately");
 }
+
+#[test]
+fn ink_breakup_held_preview_matches_released_dabs_across_48_cases() {
+    let mut compared = 0usize;
+    for preset in [DefaultBrushPreset::Fude, DefaultBrushPreset::FlyingWhite] {
+        for taper_cfg in [
+            BrushTaper { mode: TaperMode::Fixed, fixed_widths: [6.0, 6.0], ..BrushTaper::default() },
+            BrushTaper { mode: TaperMode::Proportional, proportional_shares: [0.25, 0.25], ..BrushTaper::default() },
+        ] {
+            for size_jitter in [0.0, 0.15] {
+                let mut brush = layer_core::default_brush(preset);
+                brush.diameter = 72.0;
+                brush.stabilization.strength = 0.0;
+                brush.shape.size_jitter = size_jitter;
+                brush.taper = taper_cfg;
+                brush.contact.as_mut().unwrap().breakup = 0.6;
+                brush.contact.as_mut().unwrap().breakup_speed = 8.0;
+
+                let (generator, held, count) = held_preview(&brush, 250.0);
+                let length = 25.0 * brush.diameter;
+                let radius = length / std::f32::consts::PI;
+
+                for extra_tail in [0u32, 6u32] {
+                    for scale in [0.1_f32, 1.0, 10.0] {
+                        let mut tip = generator.preview();
+                        let mut output = Vec::new();
+                        for extra in 1..=extra_tail {
+                            let idx = count + extra;
+                            let d = 2.0 * idx as f32;
+                            let pressure = 0.7 + 0.3 * (d / 250.0 * std::f32::consts::TAU).sin();
+                            let pt = crate::test_support::point(
+                                50.0 + radius * (d / radius).sin(),
+                                50.0 + radius * (1.0 - (d / radius).cos()),
+                                pressure,
+                                idx * 4_000,
+                            );
+                            tip.append(pt, &brush, &mut output);
+                        }
+                        tip.flush_contact(&brush, &mut output);
+                        let mut last = tip.clone();
+                        let mut release = held.clone();
+                        let mut released = Vec::new();
+                        release.stage(&mut last, output.iter().copied(), count + extra_tail + 2);
+                        release.seal();
+                        release.release(&last, &brush, Release::All, |slice| released.extend_from_slice(slice));
+
+                        held.present(&mut tip, &brush, scale, None, 0, &mut output);
+                        assert!(!released.is_empty(), "{preset:?} {taper_cfg:?} jitter={size_jitter} tail={extra_tail} scale={scale}");
+                        assert_eq!(
+                            output, released,
+                            "held preview mismatch for {preset:?} {taper_cfg:?} jitter={size_jitter} tail={extra_tail} scale={scale}"
+                        );
+                        compared += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(compared, 48);
+}

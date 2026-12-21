@@ -6210,6 +6210,7 @@ struct StyleGpu {
     bristle_streak: [f32; 4],
     color_mode: [f32; 4],
     grain_axes: [f32; 4],
+    contact_d: [f32; 4],
 }
 
 fn layer_color_parameters(mode: layer_core::color::LayerColorMode, color: layer_core::color::DocumentColor) -> [f32; 4] {
@@ -6266,6 +6267,7 @@ impl StyleGpu {
             bristle_streak: [0.0; 4],
             color_mode: [0.0; 4],
             grain_axes: [0.0; 4],
+            contact_d: [0.0; 4],
         }
     }
 
@@ -6373,6 +6375,7 @@ impl StyleGpu {
                 style.diameter,
                 f32::from(contact.linear_edge),
             ];
+            result.contact_d[3] = if style.contact_breakup_active() { contact.breakup } else { 0.0 };
             if let Some(dry) = contact.dry {
                 let hardness = 1. - (1. - dry.loading).powi(2);
                 result.material_a = [dry.corner, dry.softness.recip(), hardness, 0.];
@@ -7162,6 +7165,7 @@ mod tests {
     mod blend_space;
     mod blenders;
     mod brush_blending;
+    mod ink_breakup;
     pub(crate) mod image_windows;
     mod pass_through;
     mod live_windows;

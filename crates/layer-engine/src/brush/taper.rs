@@ -1,4 +1,4 @@
-use super::{completion, connect_contact, dry_radii, extend_strands, has_completions, random_variant, size_jitter, strand_diameter, supports_tip_variation, tip_diameter, DabGenerator, DynamicPoint, EvaluatedDab, Evaluation};
+use super::{completion, connect_contact, contact_diameter, dry_radii, extend_strands, has_completions, has_strands, incoming_heading, random_variant, size_jitter, supports_tip_variation, tip_diameter, BreakupHistory, BreakupResponse, DabGenerator, DynamicPoint, EvaluatedDab, Evaluation};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushCombine, BrushDryMedia, BrushExecution, BrushMapping, BrushSensor,
     BrushSnapshot, BrushTarget, Point, TaperMode, MAX_BRUSH_MAPPINGS,
@@ -36,6 +36,7 @@ pub(crate) struct TaperPlan {
     pub(super) full_width: f32,
     unit: f32,
     pages: usize,
+    breakup: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -192,6 +193,7 @@ impl TaperPlan {
             full_width,
             unit: brush.resolved_diameter(),
             pages: MAX_HELD_PAGES.max(Self::contact_pages(full_width * extent)),
+            breakup: brush.contact_breakup_active(),
         })
     }
 
@@ -408,10 +410,11 @@ struct Outline {
 }
 
 impl Outline {
-    fn push(&mut self, record: &ContactRecord, dab: Dab, unit: f32) {
+    fn push(&mut self, record: &ContactRecord, dab: Dab, unit: f32, breakup: bool) {
         let sequence = self.staged;
         self.staged += 1;
         self.multiple += usize::from(record.copies != 1);
+        if breakup { return; }
         let bucket = (record.pose.stroke_distance / unit).floor();
         let Some((anchor, anchor_bucket)) = self.anchor else {
             self.kept.push_back(sequence);
@@ -579,6 +582,7 @@ pub(crate) struct HeldStroke {
     dabs: VecDeque<Dab>,
     open: HeldSlice,
     previous: Option<(ContactRecord, Dab)>,
+    breakup_history: Option<Box<BreakupHistory>>,
     completion: Option<completion::Path>,
     outline: Outline,
     window: Window,
@@ -611,11 +615,12 @@ impl HeldStroke {
         self.open.dabs += self.dabs.len() - before;
         self.open.end = self.open.end.max(end);
         let unit = generator.taper.map_or(0.01, |plan| plan.unit);
+        let breakup = generator.taper.is_some_and(|plan| plan.breakup);
         let mut dab = before;
         for record in self.records.range(first..) {
             let copies = usize::from(record.copies);
             if let Some(&first_copy) = self.dabs.get(dab) {
-                self.outline.push(record, first_copy, unit);
+                self.outline.push(record, first_copy, unit, breakup);
             }
             if let Some(plan) = &generator.taper {
                 self.window.push(plan, record, self.dabs.range(dab.min(self.dabs.len())..(dab + copies).min(self.dabs.len())));
@@ -720,6 +725,8 @@ impl HeldStroke {
         let complete = has_completions(brush);
         let length = generator.modeled_length();
         let (profile, reach) = self.profile(&plan, &[], length, length);
+        let breakup_response = plan.breakup.then(|| generator.breakup_response(brush));
+        let mut breakup_history = plan.breakup.then(|| self.breakup_history.get_or_insert_with(|| Box::new(BreakupHistory::default())).as_mut());
         let (mut records_done, mut dabs_done, mut count, mut group_end, mut recorded) = (0, 0, 0, None, 0);
         let Scratch { records: owned, dabs: input, shaped, group } = &mut self.scratch;
         group.clear();
@@ -741,7 +748,7 @@ impl HeldStroke {
             input.clear();
             input.extend(self.dabs.range(dabs_done..dabs_done + slice.dabs));
             shaped.clear();
-            generator.shape(brush, &profile, owned, self.previous, input, false, SAVED, shaped);
+            generator.shape(brush, &profile, owned, self.previous, input, false, SAVED, breakup_response.zip(breakup_history.as_deref_mut()), shaped);
             self.previous = owned.last().copied().zip(shaped.last().copied()).or(self.previous);
             if complete {
                 let final_recorded = release == Release::All
@@ -786,10 +793,13 @@ impl HeldStroke {
         let (Some(plan), Some((_, mapping))) = (tip.taper, size_mapping(brush)) else {
             return;
         };
+        let breakup_response = plan.breakup.then(|| tip.breakup_response(brush));
+        let mut preview_history = plan.breakup.then(|| self.breakup_history.as_deref().cloned().unwrap_or_default());
+        let strands = has_strands(brush).then(|| contact_diameter(brush, tip.diameter_scale));
         let tail = std::mem::take(&mut tip.records);
         let chain = self.chain(&tail);
         if chain.len() == 0 {
-            Self::finish_present(output, start, 0, Vec::new(), self.previous, Vec::new(), strand_diameter(brush));
+            Self::finish_present(output, start, 0, Vec::new(), self.previous, Vec::new(), strands, breakup_response.zip(preview_history.as_mut()));
             if has_completions(brush) && let Some(mut path) = self.completion.clone() {
                 let mut preview = output.split_off(start);
                 complete_dabs(&mut path, &mut preview, true);
@@ -814,53 +824,62 @@ impl HeldStroke {
         let dab = |at: usize| if at < sealed_dabs { self.dabs[at] } else { output[start + at - sealed_dabs] };
         let visible = tip.modeled_length();
         let (profile, reach) = self.profile(&plan, &tail, real.unwrap_or(visible), visible);
-        let base = self.outline.staged - self.records.len() as u64;
-        let mut kept: Vec<usize> = self.outline.kept.iter().map(|sequence| (sequence - base) as usize).filter(|index| *index < held).collect();
-        kept.extend([0, held.saturating_sub(1)].into_iter().filter(|_| held > 0));
-        kept.extend(held..chain.len());
-        for zone in [0, 1].into_iter().filter(|zone| profile.zones[*zone] > 0.) {
-            kept.extend(samples().map(|progress| profile.distance(zone, progress)).filter(|target| target.is_finite()).map(|target| chain.nearest(target)));
-        }
-        let varies = varies(brush);
-        if varies {
-            kept.extend(0..chain.after(profile.distance(0, 1.)));
-            kept.extend(chain.after(profile.distance(1, 1.))..chain.len());
-        }
-        kept.sort_unstable();
-        kept.dedup();
-        if !varies {
-            let estimates: Vec<_> = kept
-                .iter()
-                .map(|&index| {
-                    let (current, original) = (self.reached(&reach, &chain, index), dab(first(index)));
-                    let jitter = size_jitter(brush, random_variant(current.copy_seed));
-                    let transfer = profile.transfer(current.pose.stroke_distance, current.peak, current.reach);
-                    transfer.map_or(original, |transfer| estimated(brush, mapping, &original, jitter, current.pose, Some(transfer)))
-                })
-                .collect();
-            kept = selection_by(
-                &estimates,
-                scale,
-                |position| (chain.get(kept[position]).pose.stroke_distance / plan.unit).floor(),
-                |_| THIN_SHARE,
-            )
-            .into_iter()
-            .map(|position| kept[position])
-            .collect();
-        }
-        let resolution = Resolution { share: PREVIEW_SHARE, minimum: 0.5 / scale.max(f32::EPSILON), preview: Some(scale.max(f32::EPSILON)) };
-        let contacts = |indices: &[usize]| -> (Vec<_>, Vec<_>) {
-            let dabs = indices.iter().flat_map(|&index| (first(index)..first(index) + usize::from(chain.get(index).copies)).map(dab));
-            (indices.iter().map(|&index| self.reached(&reach, &chain, index)).collect(), dabs.collect())
+        let resolution = if plan.breakup { SAVED } else { Resolution { share: PREVIEW_SHARE, minimum: 0.5 / scale.max(f32::EPSILON), preview: Some(scale.max(f32::EPSILON)) } };
+        let collect_contacts = |indices: &mut dyn Iterator<Item = usize>| -> (Vec<_>, Vec<_>) {
+            let (mut recs, mut dabs) = (Vec::new(), Vec::new());
+            for index in indices {
+                let base_dab = first(index);
+                dabs.extend((base_dab..base_dab + usize::from(chain.get(index).copies)).map(dab));
+                recs.push(self.reached(&reach, &chain, index));
+            }
+            (recs, dabs)
         };
-        let split = kept.partition_point(|index| *index < held);
-        let ((held_records, held_dabs), (tail_records, tail_dabs)) = (contacts(&kept[..split]), contacts(&kept[split..]));
+        let ((held_records, held_dabs), (tail_records, tail_dabs)) = if plan.breakup {
+            (collect_contacts(&mut (0..held)), collect_contacts(&mut (held..chain.len())))
+        } else {
+            let base = self.outline.staged - self.records.len() as u64;
+            let mut kept: Vec<usize> = self.outline.kept.iter().map(|sequence| (sequence - base) as usize).filter(|index| *index < held).collect();
+            kept.extend([0, held.saturating_sub(1)].into_iter().filter(|_| held > 0));
+            kept.extend(held..chain.len());
+            for zone in [0, 1].into_iter().filter(|zone| profile.zones[*zone] > 0.) {
+                kept.extend(samples().map(|progress| profile.distance(zone, progress)).filter(|target| target.is_finite()).map(|target| chain.nearest(target)));
+            }
+            let varies = varies(brush);
+            if varies {
+                kept.extend(0..chain.after(profile.distance(0, 1.)));
+                kept.extend(chain.after(profile.distance(1, 1.))..chain.len());
+            }
+            kept.sort_unstable();
+            kept.dedup();
+            if !varies {
+                let estimates: Vec<_> = kept
+                    .iter()
+                    .map(|&index| {
+                        let (current, original) = (self.reached(&reach, &chain, index), dab(first(index)));
+                        let jitter = size_jitter(brush, random_variant(current.copy_seed));
+                        let transfer = profile.transfer(current.pose.stroke_distance, current.peak, current.reach);
+                        transfer.map_or(original, |transfer| estimated(brush, mapping, &original, jitter, current.pose, Some(transfer)))
+                    })
+                    .collect();
+                kept = selection_by(
+                    &estimates,
+                    scale,
+                    |position| (chain.get(kept[position]).pose.stroke_distance / plan.unit).floor(),
+                    |_| THIN_SHARE,
+                )
+                .into_iter()
+                .map(|position| kept[position])
+                .collect();
+            }
+            let split = kept.partition_point(|index| *index < held);
+            (collect_contacts(&mut kept[..split].iter().copied()), collect_contacts(&mut kept[split..].iter().copied()))
+        };
         let mut shaped = Vec::new();
-        tip.shape(brush, &profile, &held_records, self.previous, &held_dabs, false, resolution, &mut shaped);
+        tip.shape(brush, &profile, &held_records, self.previous, &held_dabs, false, resolution, breakup_response.zip(preview_history.as_mut()), &mut shaped);
         let joint = held_records.last().copied().zip(shaped.last().copied()).or(self.previous);
         let mut body = Vec::new();
-        tip.shape(brush, &profile, &tail_records, joint, &tail_dabs, true, resolution, &mut body);
-        Self::finish_present(output, start, recorded, body, joint, shaped, strand_diameter(brush));
+        tip.shape(brush, &profile, &tail_records, joint, &tail_dabs, true, resolution, breakup_response.zip(preview_history.as_mut()), &mut body);
+        Self::finish_present(output, start, recorded, body, joint, shaped, strands, breakup_response.zip(preview_history.as_mut()));
         if has_completions(brush) {
             let mut path = self.completion.clone().unwrap_or_default();
             let mut preview = output.split_off(start);
@@ -869,22 +888,30 @@ impl HeldStroke {
         }
     }
 
-    fn finish_present(output: &mut Vec<Dab>, start: usize, recorded: usize, body: Vec<Dab>, joint: Option<(ContactRecord, Dab)>, held: Vec<Dab>, strands: Option<f32>) {
-        let shaped = body.len();
+    #[allow(clippy::too_many_arguments)]
+    fn finish_present(
+        output: &mut Vec<Dab>, start: usize, recorded: usize, body: Vec<Dab>,
+        joint: Option<(ContactRecord, Dab)>, held: Vec<Dab>, strands: Option<f32>,
+        mut breakup: Option<(BreakupResponse, &mut BreakupHistory)>,
+    ) {
+        let (carry_breakup, shaped) = (breakup.is_some(), body.len());
         output.splice(start..start + recorded, body);
         if let Some(mut link) = output[start..start + shaped].last().copied().or(joint.map(|(_, dab)| dab)) {
             for dab in &mut output[start + shaped..] {
+                let (incoming, p_start, p_end) = (incoming_heading(&link), dab.material[2], dab.material[1]);
+                let rest_override = carry_breakup && (p_start - link.material[1]).abs() > 1e-6;
                 *dab = Dab {
-                    center: dab.center,
-                    motion: dab.motion,
+                    center: dab.center, motion: dab.motion,
                     previous: [link.radii[0], link.radii[1], link.rotation[0], link.rotation[1]],
-                    previous_contact: link.contact,
-                    ..link
+                    previous_contact: link.contact, ..link
                 };
-                if let Some(diameter) = strands {
-                    extend_strands(link.motion, dab, diameter);
-                    link = *dab;
+                if carry_breakup {
+                    dab.material[2] = if rest_override { p_start } else { link.material[1] };
+                    if rest_override { dab.material[1] = p_end; }
                 }
+                if let Some(diameter) = strands { extend_strands(incoming, dab, diameter); }
+                if let Some((response, history)) = breakup.as_mut() { history.stamp_and_push(dab, *response); }
+                if strands.is_some() { link = *dab; }
             }
         }
         output.splice(start..start, held);
@@ -934,6 +961,7 @@ fn complete_dabs(path: &mut completion::Path, dabs: &mut Vec<Dab>, finish: bool)
     }
 }
 
+#[cfg(test)]
 pub(super) fn selection(dabs: &[Dab], scale: f32, share: impl Fn(&Dab) -> f32) -> Vec<usize> {
     selection_by(dabs, scale, |index| dabs[index].contact[2].floor(), share)
 }
@@ -958,16 +986,17 @@ fn selection_by(dabs: &[Dab], scale: f32, bucket: impl Fn(usize) -> f32, share: 
 }
 
 pub(crate) fn landing_preview(brush: &BrushSnapshot, dabs: &[Dab], scale: f32) -> Vec<Dab> {
-    if !tapers(brush) || varies(brush) || brush.contact.is_none() {
+    if !tapers(brush) || varies(brush) || brush.contact.is_none() || brush.contact_breakup_active() {
         return dabs.to_vec();
     }
+    let heading = has_strands(brush);
     let mut linked: Option<Dab> = None;
-    selection(dabs, scale, |_| PREVIEW_SHARE)
+    selection_by(dabs, scale, |index| dabs[index].contact[2].floor(), |_| PREVIEW_SHARE)
         .into_iter()
         .map(|index| {
             let mut dab = dabs[index];
             if linked.is_some() {
-                connect_contact(linked, &mut dab, strand_diameter(brush).is_some());
+                connect_contact(linked, &mut dab, heading, false);
             }
             linked = Some(dab);
             dab
@@ -1012,9 +1041,14 @@ impl DabGenerator {
         let complete = has_completions(brush);
         let (profile, records) = HeldStroke::holding(&plan, std::mem::take(&mut self.records), &dabs[start..]).profiled(&plan, self.modeled_length());
         let mut shaped = Vec::new();
+        let breakup_response = plan.breakup.then(|| self.breakup_response(brush));
+        let mut breakup_history = plan.breakup.then(BreakupHistory::default);
         if !records.iter().any(|record| profile.transfer(record.pose.stroke_distance, record.peak, record.reach).is_some())
-            || !self.shape(brush, &profile, &records, None, &dabs[start..], false, SAVED, &mut shaped)
+            || !self.shape(brush, &profile, &records, None, &dabs[start..], false, SAVED, breakup_response.zip(breakup_history.as_mut()), &mut shaped)
         {
+            if let Some((response, history)) = breakup_response.zip(breakup_history.as_mut()) {
+                for dab in &mut dabs[start..] { history.stamp_and_push(dab, response); }
+            }
             if complete && dabs.len() > start + 1 {
                 let mut completed = dabs.split_off(start);
                 complete_dabs(&mut completion::Path::default(), &mut completed, true);
@@ -1039,6 +1073,7 @@ impl DabGenerator {
         input: &[Dab],
         anchored: bool,
         resolution: Resolution,
+        mut breakup: Option<(BreakupResponse, &mut BreakupHistory)>,
         output: &mut Vec<Dab>,
     ) -> bool {
         if records.iter().map(|record| usize::from(record.copies)).sum::<usize>() != input.len() {
@@ -1048,13 +1083,17 @@ impl DabGenerator {
         let dry = brush.contact.is_some_and(|c| c.dry.is_some());
         let stamp = brush.is_stamp();
         let connected = brush.contact.is_some();
-        let heading = strand_diameter(brush).is_some();
+        let heading = has_strands(brush);
+        let carry_breakup = breakup.is_some();
         let shaped_dab = |e: &EvaluatedDab, s| if dry { e.dab } else { self.copy_contact(e, brush, s).0 };
-        let thinning = resolution.preview.zip(size_mapping(brush).map(|(_, mapping)| mapping));
+        let thinning = (!carry_breakup).then_some(resolution.preview).flatten()
+            .zip(size_mapping(brush).map(|(_, mapping)| mapping));
         let mut linked = previous.map(|(_, dab)| dab);
-        let mut push = |mut dab: Dab, output: &mut Vec<Dab>| {
+        let mut push = |mut dab: Dab, start_breakup: Option<f32>, output: &mut Vec<Dab>| {
             if connected {
-                connect_contact(linked, &mut dab, heading);
+                connect_contact(linked, &mut dab, heading, carry_breakup);
+                if carry_breakup && let Some(sb) = start_breakup { dab.material[2] = sb; }
+                if let Some((response, history)) = breakup.as_mut() { history.stamp_and_push(&mut dab, *response); }
             }
             linked = Some(dab);
             output.push(dab);
@@ -1129,21 +1168,28 @@ impl DabGenerator {
                         }
                         None => inserted,
                     };
+                    let mut pending_start = carry_breakup.then(|| record.pose.breakup_start()).flatten();
+                    let seg_start_b = pending_start.unwrap_or(last.material[1]);
                     for t in inserted {
-                        let pose = between(before.pose, record.pose, t);
+                        let mut pose = between(before.pose, record.pose, t);
+                        if carry_breakup { pose.clear_breakup_start(); }
                         let transfer = transfer_at(pose);
                         let evaluated = self.evaluate_variant(&mut Evaluation::default(), pose, brush, record.variant, record.index, transfer);
                         let mut inserted = shaped_dab(&evaluated, random_variant(record.copy_seed));
+                        if carry_breakup { inserted.material[1] = seg_start_b + (dab.material[1] - seg_start_b) * t; }
                         if anchored {
                             inserted.center = Point {
                                 x: last.center.x + (dab.center.x - last.center.x) * t,
                                 y: last.center.y + (dab.center.y - last.center.y) * t,
                             };
                         }
-                        push(inserted, output);
+                        push(inserted, pending_start.take(), output);
                     }
+                    previous = Some((*record, push(dab, pending_start, output)));
+                    continue;
                 }
-                previous = Some((*record, push(dab, output)));
+                let start_breakup = if carry_breakup && copy == 0 { record.pose.breakup_start() } else { None };
+                previous = Some((*record, push(dab, start_breakup, output)));
             }
         }
         true

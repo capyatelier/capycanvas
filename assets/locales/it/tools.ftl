@@ -826,3 +826,7 @@ brush-settings-tip-cloth-pad = Tampone di stoffa
 brush-settings-tip-dry-bristles = Setole asciutte
 brush-settings-tip-loaded-bristles = Setole cariche
 brush-settings-tip-smear-comb = Pettine per sfumare
+tool-setting-breakup = Tratto spezzato
+tool-setting-breakup-speed = Velocità di rottura
+tool-setting-about-breakup = Apre i tratti veloci in striature asciutte e vuoti.
+tool-setting-about-breakup-speed = Quanto velocemente muovi la penna prima che il tratto si spezzi.
