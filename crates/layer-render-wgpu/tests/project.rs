@@ -136,6 +136,13 @@ fn every_brush_preset_paints_survives_save_reopen_and_exact_undo_redo() {
     }
 }
 
+fn preset_rows() -> Vec<f32> {
+    const FIRST: f32 = 40.;
+    const STEP: f32 = 52.;
+    let count = ((SIZE[1] as f32 - FIRST) / STEP) as usize;
+    (0..count).map(|row| FIRST + row as f32 * STEP).collect()
+}
+
 fn dried(engine: &mut Engine, mut time: u64) -> u64 {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     support::settle(engine, time);
@@ -172,54 +179,57 @@ fn preset_history(masked: bool) {
         let edit = support::mask_edit(&initial, ink, mask);
         initial.apply(edit).unwrap();
     }
-    let (mut live, mut input) = engine(&initial);
-    if masked {
-        let mut working = live.document().working.clone();
-        let mask = live.document().scene().occurrence(working.occurrence.unwrap()).unwrap().mask.as_ref().unwrap().source;
-        working.target = Some(SourceTarget::Coverage(mask));
-        live.apply_edit(Edit::Working(working)).unwrap();
-    }
-    let mut before = image(&mut live, 0);
     use DefaultBrushPreset::*;
-    let presets = CONTACT_BRUSH_PRESETS.into_iter().chain([
+    let presets: Vec<_> = CONTACT_BRUSH_PRESETS.into_iter().chain([
         Paintbrush, Eraser, Airbrush, Marker, Spray, DualTexture, WetRound, MultiplyGlaze, OpaqueGouache, WatercolorWash, WetWatercolor,
         LoadedOil, PaletteKnife, Smudge, NaturalBlender, LiquifyPush, LiquifyTwirl,
         LiquifyTwirlClockwise, LiquifyPinch, LiquifyExpand, LiquifyCrystals,
-    ]);
-    let mut time = 0;
-    for (index, preset) in presets.enumerate() {
-        time += 100_000_000;
-        draw(
-            &mut live,
-            &mut input,
-            default_brush(preset),
-            [0.03, 0.02, 0.01, 0.8],
-            40. + (index % 4) as f32 * 52.,
-            time,
-        );
-        time = dried(&mut live, time + 80_000_000);
-        let expected = image(&mut live, time);
-        assert!(before != expected, "{preset:?} must leave a visible mark, masked={masked}");
-        let archive = support::package_bytes(live.document());
-        let decoded = support::reopen(&archive);
-        let (mut reopened, _) = engine(&decoded);
-        assert_eq!(
-            image(&mut reopened, time),
-            expected,
-            "{preset:?}: archive roundtrip"
-        );
-        let undone = navigate(&mut live, false, time + 81_000_000);
-        assert_eq!(
-            image(&mut live, undone),
-            before,
-            "{preset:?}: undo"
-        );
-        let redone = navigate(&mut live, true, undone + 1_000_000);
-        assert_eq!(
-            image(&mut live, redone),
-            expected,
-            "{preset:?}: redo"
-        );
-        before = expected;
+    ]).collect();
+    let rows = preset_rows();
+    for page in presets.chunks(rows.len()) {
+        let (mut live, mut input) = engine(&initial);
+        if masked {
+            let mut working = live.document().working.clone();
+            let mask = live.document().scene().occurrence(working.occurrence.unwrap()).unwrap().mask.as_ref().unwrap().source;
+            working.target = Some(SourceTarget::Coverage(mask));
+            live.apply_edit(Edit::Working(working)).unwrap();
+        }
+        let mut before = image(&mut live, 0);
+        let mut time = 0;
+        for (&preset, &y) in page.iter().zip(&rows) {
+            time += 100_000_000;
+            draw(
+                &mut live,
+                &mut input,
+                default_brush(preset),
+                [0.03, 0.02, 0.01, 0.8],
+                y,
+                time,
+            );
+            time = dried(&mut live, time + 80_000_000);
+            let expected = image(&mut live, time);
+            assert!(before != expected, "{preset:?} must leave a visible mark, masked={masked}");
+            let archive = support::package_bytes(live.document());
+            let decoded = support::reopen(&archive);
+            let (mut reopened, _) = engine(&decoded);
+            assert_eq!(
+                image(&mut reopened, time),
+                expected,
+                "{preset:?}: archive roundtrip"
+            );
+            let undone = navigate(&mut live, false, time + 81_000_000);
+            assert_eq!(
+                image(&mut live, undone),
+                before,
+                "{preset:?}: undo"
+            );
+            let redone = navigate(&mut live, true, undone + 1_000_000);
+            assert_eq!(
+                image(&mut live, redone),
+                expected,
+                "{preset:?}: redo"
+            );
+            before = expected;
+        }
     }
 }
