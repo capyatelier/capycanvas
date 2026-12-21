@@ -252,12 +252,12 @@ mod tests {
     #[test]
     fn list_rows_clear_removed_rows_at_once_and_clip_entering_rows_to_vacated_space() {
         const MS: u64 = 1_000_000;
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(ListHost { pool: StableTransformPool::default(), last: None });
         let mut damage = PodDamageTracker::new();
         let mut motion = CompositorMotionState::new();
         let mut paint = |items: &[(u64, f32, f32)], now_ns: u64| {
-            let mut assembly = SceneAssembly::new(TransformTree::new(), [240.0, 300.0], 1.0, 0.0);
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [240.0, 300.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             comps.build_selected(&items, ([240.0, 300.0], 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
             let scene = assembly.finalize([240.0, 300.0], 1, false, now_ns, &mut damage, &mut motion).0;
             let rows = comps.get(&1).unwrap().last.clone().unwrap();
@@ -307,13 +307,13 @@ mod tests {
     #[test]
     fn list_rows_reduced_motion_snaps_without_hiding_entering_rows() {
         const MS: u64 = 1_000_000;
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.set_reduced_motion(true);
         comps.push(ListHost { pool: StableTransformPool::default(), last: None });
         let mut damage = PodDamageTracker::new();
         let mut motion = CompositorMotionState::new();
         let mut paint = |items: &[(u64, f32, f32)], now_ns: u64| {
-            let mut assembly = SceneAssembly::new(TransformTree::new(), [240.0, 300.0], 1.0, 0.0);
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [240.0, 300.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             comps.build_selected(&items, ([240.0, 300.0], 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
             let scene = assembly.finalize([240.0, 300.0], 1, false, now_ns, &mut damage, &mut motion).0;
             let rows = comps.get(&1).unwrap().last.clone().unwrap();

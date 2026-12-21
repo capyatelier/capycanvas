@@ -264,9 +264,9 @@ mod tests {
         let mut composer = ImeComposer::default();
         composer.set_state(field.ime_state().unwrap());
         let underlines = |field: &TextField| {
-            let mut mounted = Components::new();
+            let mut mounted = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             mounted.push(MountedField(field, rect));
-            let mut assembly = SceneAssembly::new(TransformTree::new(), [200.0, 60.0], 1.0, 0.0);
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [200.0, 60.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             mounted.build_scene(&(), [200.0, 60.0], 1.0, &mut assembly.splice_target());
             assembly.list.commands.iter().filter(|command| matches!(command,
                 DrawCmd::QuadSdf { rect: quad, .. } if quad.y == rect.max_y() - 3.0 && quad.width > 1.0)).count()

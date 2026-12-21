@@ -577,10 +577,11 @@ pub struct PopupStack<M, A> {
     next_id: u64,
     menu_surface_id: u64,
     content_rev: u64,
+    corner_curve: ctk_scene::CornerCurve,
 }
 
-impl<M, A> Default for PopupStack<M, A> {
-    fn default() -> Self {
+impl<M, A> PopupStack<M, A> {
+    pub fn new(corner_curve: ctk_scene::CornerCurve) -> Self {
         Self {
             menus: Vec::new(),
             prefer_pages: false,
@@ -600,13 +601,12 @@ impl<M, A> Default for PopupStack<M, A> {
             next_id: 1,
             menu_surface_id: 0,
             content_rev: 1,
+            corner_curve,
         }
     }
-}
 
-impl<M, A> PopupStack<M, A> {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn corner_curve(&self) -> ctk_scene::CornerCurve {
+        self.corner_curve
     }
 
     pub fn set_viewport(&mut self, viewport: Rect)
@@ -957,11 +957,11 @@ impl<M, A> PopupStack<M, A> {
     }
 
     pub(crate) fn hit_pane(&self, world: [f32; 2]) -> Option<(usize, Option<usize>)> {
-        self.last_style.as_ref()?;
+        let curve = self.corner_curve;
         let (_, _, frames) = self.pane_frames(&self.menus, self.entrance, self.morph)?;
         frames.into_iter().rev().find_map(|frame| {
             let pane = &self.menus[frame.level];
-            frame.outline.transformed(frame.translation, frame.scale).contains(world).then(|| {
+            frame.outline.transformed(frame.translation, frame.scale).contains(world, curve).then(|| {
                 let inv = if frame.scale > 0.0 { 1.0 / frame.scale } else { 1.0 };
                 let local = [
                     (world[0] - frame.translation[0]) * inv - frame.placed.x,
@@ -1605,7 +1605,7 @@ impl<M, A> PopupStack<M, A> {
     where Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog + crate::style::TooltipCatalog {
         let crate::PopupSlot::Tooltip = slot;
         let tip = self.tooltip()?;
-        let mut scene = super::TooltipPopup { class: Default::default(), popup: tip, scale }.scene(theme);
+        let mut scene = super::TooltipPopup { class: Default::default(), popup: tip, scale }.scene(theme, self.corner_curve);
         if let Some(fade) = self.hint { fade.apply(&mut scene, tip.anchor_rect, tip.placed_rect(self.viewport())); }
         Some(scene)
     }
@@ -1647,7 +1647,7 @@ impl<M, A> PopupStack<M, A> {
             _ => (ctk_scene::TransformId::ROOT, ctk_scene::EffectId::ROOT),
         };
         let mut builder: crate::retained::SubtreeBuilder<(), ()> = crate::retained::SubtreeBuilder::new(
-            viewport, scale.max(0.5), false, crate::interaction::InteractionSnapshot::empty(),
+            viewport, scale.max(0.5), false, crate::interaction::InteractionSnapshot::empty(), self.corner_curve,
         );
         {
             let mut ctx = crate::paint::PaintCtx::from_builder(&mut builder);
@@ -1704,7 +1704,7 @@ impl<M, A> PopupStack<M, A> {
         Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog,
     {
         let vp = [self.viewport().max_x().max(1.0), self.viewport().max_y().max(1.0)];
-        let mut assembly = crate::SceneAssembly::<(), ()>::new(ctk_scene::TransformTree::new(), vp, scale, 0.0);
+        let mut assembly = crate::SceneAssembly::<(), ()>::new(ctk_scene::TransformTree::new(), vp, scale, 0.0, self.corner_curve);
         self.paint_menus_in_window(&mut assembly.splice_target(), vp, scale, class, theme, ((), ()))?;
         let (mut scene, _) = assembly.finalize(vp, 0, true, 0, &mut crate::PodDamageTracker::default(), &mut crate::CompositorMotionState::default());
         scene.hit_regions.4 = self.presented_menu();
@@ -1948,9 +1948,10 @@ mod tests {
             assert!(body.y >= vp.y + 8. && body.max_y() <= vp.max_y() - 8.);
             let p = surface.outline.pointer.unwrap();
             let point = [p.base[0], if y == vp.y { body.y - 2. } else { body.max_y() + 2. }];
-            assert!(surface.outline.contains(point) && surface.ink_bounds(&style).contains(point));
-            assert!(!surface.outline.contains([body.x + 0.5, body.y + 0.5]));
-            let spans = |pt| { let mut covered = false; surface.outline.input_rects(|r| covered |= r.contains(pt)); covered };
+            let curve = ctk_scene::CornerCurve::SQUIRCLE;
+            assert!(surface.outline.contains(point, curve) && surface.ink_bounds(&style).contains(point));
+            assert!(!surface.outline.contains([body.x + 0.5, body.y + 0.5], curve));
+            let spans = |pt| { let mut covered = false; surface.outline.input_rects(curve, |r| covered |= r.contains(pt)); covered };
             assert!(spans(point) && !spans([body.x + 0.5, body.y + 0.5]));
         }
     }
@@ -1959,7 +1960,7 @@ mod tests {
     fn popup_touch_keeps_its_first_axis_until_release() {
         let viewport = Rect::new(0., 0., 320., 240.);
         let style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
-        let mut stack = PopupStack::new();
+        let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(viewport);
         let rows = (0..40).map(|n| PopupItemSpec::command(format!("Row {n}"), Some(n))).collect();
         stack.open_menu((), "Menu".into(), vec![rows], Rect::new(0., 0., 20., 20.), &style, 1);
@@ -1996,7 +1997,7 @@ mod tests {
         style.surface.shadow = crate::Shadow { color: style.surface.tint, offset: [-13., -6.], blur_radius: 1. };
         let viewport = Rect::new(0., 0., 320., 180.);
         let anchor = Rect::new(2., 151., 26., 16.);
-        let mut menus = PopupStack::new();
+        let mut menus = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         menus.set_viewport(viewport);
         menus.open_menu((), "Menu".into(), vec![vec![PopupItemSpec::command("Open", Some(()))]], anchor, &style, 1);
         let pane = menus.root_menu().unwrap();
@@ -2020,7 +2021,7 @@ mod tests {
             ([pointer.base[0], pointer.bounds().max_y() - 2.], true),
             ([at.rect.max_x() + 3., at.rect.y + 15.], false),
         ] {
-            assert_eq!(scene.hit_regions.menu().unwrap().contains(point), inside);
+            assert_eq!(scene.hit_regions.menu().unwrap().contains(point, scene.hit_regions.corner_curve()), inside);
             assert_eq!(menus.hit_pane(point).is_some(), inside);
         }
     }
@@ -2032,7 +2033,7 @@ mod tests {
         let mut first = PopupItemSpec::command("First", Some(1));
         first.icon = Some(IconId::from_static("first"));
         let sections = vec![vec![first], vec![PopupItemSpec::command("Second", Some(2))]];
-        let mut stack = PopupStack::new();
+        let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(Rect::new(0., 0., 600., 400.));
         stack.open_menu((), "Menu".into(), sections, Rect::new(40., 40., 30., 20.), &style, 1);
         let menu = stack.root_menu().unwrap();
@@ -2059,7 +2060,7 @@ mod tests {
         let mut closing = PopupItemSpec::command("Closing check", Some(2));
         closing.selected = Some(crate::ChoiceIndicator::Check(true));
         let sections = || vec![vec![toggle.clone(), closing.clone(), PopupItemSpec::command("Plain", Some(3))]];
-        let mut stack = PopupStack::new();
+        let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(Rect::new(0., 0., 600., 400.));
         stack.open_menu((), "Menu".into(), sections(), Rect::new(40., 40., 30., 20.), &style, 1);
         let plain = stack.root_menu().unwrap().items.iter().map(|item| (item.rect.height, item.indicator_gutter)).collect::<Vec<_>>();
@@ -2078,7 +2079,7 @@ mod tests {
         style.anchor_align = PlacementAlign::Center;
         style.anchor_gap = 12.;
         style.has_pointer = true;
-        let mut stack = PopupStack::new();
+        let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(viewport);
         stack.open_menu((), "Menu".into(), vec![vec![PopupItemSpec::command("First", Some(()))]], anchor, &style, 1);
         let pane = stack.root_menu().unwrap();
@@ -2098,7 +2099,7 @@ mod tests {
             ([pointer.bounds().x + pointer.bounds().width / 2., anchor.y - 2.], true),
             ([at.rect.x + at.rect.width / 2., at.rect.y + 15.], true),
         ] {
-            assert_eq!(hits.menu().unwrap().contains(point), expected, "window menu at {point:?}");
+            assert_eq!(hits.menu().unwrap().contains(point, hits.corner_curve()), expected, "window menu at {point:?}");
             assert_eq!(stack.hit_pane(point).is_some(), expected, "routed input at {point:?}");
         }
         assert!(stack.pane_pointer(1, pane, at).is_none());
@@ -2111,7 +2112,7 @@ mod tests {
         let theme = DefaultTheme::dark();
         let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
         let viewport = Rect::new(0., 0., 300., 175.);
-        let mut stack = PopupStack::new();
+        let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(viewport);
         stack.open_menu((), "Menu".into(), vec![(0..12).map(|i| PopupItemSpec::command(i.to_string(), Some(i))).collect()],
             Rect::new(35., 6., 40., 12.), &style, 1);
@@ -2138,7 +2139,7 @@ mod tests {
         let theme = DefaultTheme::dark();
         let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
         let viewport = Rect::new(0., 0., 300., 175.);
-        let mut stack = PopupStack::new();
+        let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(viewport);
         stack.open_menu((), "Menu".into(), vec![(0..8).map(|i| PopupItemSpec::command(i.to_string(), Some(i))).collect()],
             Rect::new(35., 6., 40., 12.), &style, 1);
@@ -2166,7 +2167,7 @@ mod tests {
         frame.push_child(ids.root, canvas, Node::new(Role::Pane));
         frame.push_child(ids.root, dialog, Node::new(Role::Dialog));
         let mut frame = frame.finish_update(Node::new(Role::Window));
-        let mut menus = PopupStack::new();
+        let mut menus = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         let popup_tree = |menus: &PopupStack<(), ()>| ids.tree(menus, canvas, |item| item.label.clone());
         assert!(popup_tree(&menus).is_none());
         let style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
@@ -2208,7 +2209,7 @@ mod tests {
         };
         for reduced in [false, true] {
             for step in [16_666_667, 8_333_333, 23 * ms] {
-                let mut menus = PopupStack::<u8, ()>::new();
+                let mut menus = PopupStack::<u8, ()>::new(ctk_scene::CornerCurve::SQUIRCLE);
                 menus.set_viewport(Rect::new(0., 0., 1200., 800.));
                 menus.set_reduced_motion(reduced);
                 menus.open_menu(1, "File".into(), rows(&["New", "Open"]), Rect::new(100., 10., 40., 20.), &style, 0);
@@ -2266,7 +2267,7 @@ mod tests {
         let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
         let motion = crate::MotionTokens::DEFAULT.popup();
         let ms = 1_000_000;
-        let mut menus = PopupStack::<u8, ()>::new();
+        let mut menus = PopupStack::<u8, ()>::new(ctk_scene::CornerCurve::SQUIRCLE);
         menus.set_viewport(Rect::new(0., 0., 800., 600.));
         let root = |menus: &PopupStack<u8, ()>| {
             let scene = menus.menu_scene(DefaultClass, 1., &theme).unwrap();
@@ -2343,7 +2344,7 @@ mod tests {
         let ids = PopupA11yIds { root: NodeId(1), menu: NodeId(2), item_base: 300, tooltip: NodeId(4) };
         let style = DefaultTheme::light().tooltip_style(DefaultClass, SurfaceTone::Opaque);
         let viewport = Rect::new(0., 0., 1440., 900.);
-        let mut stack = PopupStack::<(), ()>::new();
+        let mut stack = PopupStack::<(), ()>::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(viewport);
         for anchor in [Rect::new(700., 535., 20., 24.), Rect::new(1372., 535., 20., 24.), Rect::new(6., 48., 36., 36.)] {
             stack.open_tooltip("Drag to move panel".into(), anchor, &style, 0);
@@ -2362,7 +2363,7 @@ mod tests {
     fn tooltip_anchor_motion_does_not_restart_the_same_tip() {
         use crate::style::{DefaultClass, DefaultTheme, SurfaceTone, TooltipCatalog};
         let style = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
-        let mut stack = PopupStack::<u64, u64>::new();
+        let mut stack = PopupStack::<u64, u64>::new(ctk_scene::CornerCurve::SQUIRCLE);
         let a = Rect::new(10., 20., 30., 20.);
         let b = a.translate(5., 0.);
         stack.derive_tooltip(Some(("Brush".into(), a)), false, &style, 1);
@@ -2397,7 +2398,7 @@ mod tests {
         let theme = DefaultTheme::dark();
         let menu_style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
         let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
-        let mut stack: PopupStack<&str, u32> = PopupStack::new();
+        let mut stack: PopupStack<&str, u32> = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
 
         assert!(!stack.derive_tooltip(Some(("Tip".into(), Rect::new(10.0, 20.0, 30.0, 20.0))), false, &tip_style, 1_000));
         assert!(stack.tooltip().is_none());
@@ -2481,7 +2482,7 @@ mod tests {
     fn a3_menu_items_carry_their_place_in_the_menu_and_their_shortcut() {
         let theme = DefaultTheme::dark();
         let menu_style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
-        let mut stack: PopupStack<&str, u32> = PopupStack::new();
+        let mut stack: PopupStack<&str, u32> = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(Rect::new(0.0, 0.0, 270.0, 700.0));
         let mut copy = PopupItemSpec::command("Copy", Some(1));
         copy.shortcut = Some("Ctrl+C".into());
@@ -2503,7 +2504,7 @@ mod tests {
     fn menu_handles_headings_per_section_gutter_keep_open_and_explicit_submenu_navigation() {
         let theme = DefaultTheme::dark();
         let menu_style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
-        let mut stack: PopupStack<&str, u32> = PopupStack::new();
+        let mut stack: PopupStack<&str, u32> = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         let vp = Rect::new(0.0, 0.0, 270.0, 700.0);
         stack.set_viewport(vp);
 
@@ -2583,7 +2584,7 @@ mod tests {
         let mut dry = PopupItemSpec::command("Dry media", Some(2u32));
         dry.tooltip = Some(TooltipContent::titled("Dry media", "Graphite simulation."));
         let plain = PopupItemSpec::command("Plain", Some(3u32));
-        let mut stack = PopupStack::new();
+        let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(viewport);
         stack.open_menu("type", "Type".into(), vec![vec![stamp, dry, plain]], Rect::new(40.0, 120.0, 36.0, 36.0), &menu_style, 10);
 
@@ -2628,7 +2629,7 @@ mod tests {
     fn wheel_scroll_before_click_rejects_mismatched_presented_row_until_next_present() {
         let theme = DefaultTheme::dark();
         let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
-        let mut stack = PopupStack::<u8, usize>::new();
+        let mut stack = PopupStack::<u8, usize>::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(Rect::new(0., 0., 800., 180.));
         stack.set_reduced_motion(true);
         let items: Vec<_> = (0..12).map(|i| PopupItemSpec::command(format!("Row {i}"), Some(i))).collect();
@@ -2659,7 +2660,7 @@ mod tests {
         let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
         let policy = Policy::logical(1.0);
         for end_phase in [PointerPhase::Up, PointerPhase::Cancel] {
-            let mut stack = PopupStack::<u8, usize>::new();
+            let mut stack = PopupStack::<u8, usize>::new(ctk_scene::CornerCurve::SQUIRCLE);
             stack.set_viewport(Rect::new(0., 0., 800., 600.));
             stack.set_reduced_motion(true);
             let mut sub = PopupItemSpec::command("Submenu", None);
@@ -2749,7 +2750,7 @@ mod tests {
         let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
         let ids = PopupA11yIds { root: NodeId(1), menu: NodeId(2), item_base: 300, tooltip: NodeId(4) };
 
-        let mut single: PopupStack<&str, u32> = PopupStack::new();
+        let mut single: PopupStack<&str, u32> = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         single.set_viewport(Rect::new(0.0, 0.0, 800.0, 600.0));
         single.set_reduced_motion(true);
         let copy = PopupItemSpec::command("Copy", Some(1));
@@ -2778,7 +2779,7 @@ mod tests {
         let activated = ids.handle_action(&mut single, copy_id, Action::Click, |a| a).unwrap();
         assert_eq!(activated.intents_iter().copied().collect::<Vec<_>>(), vec![1]);
 
-        let mut long: PopupStack<&str, usize> = PopupStack::new();
+        let mut long: PopupStack<&str, usize> = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         long.set_viewport(Rect::new(0.0, 0.0, 800.0, 160.0));
         long.set_reduced_motion(true);
         let items: Vec<_> = (0..12).map(|i| PopupItemSpec::command(format!("Row {i}"), Some(i))).collect();
@@ -2794,7 +2795,7 @@ mod tests {
         let scrolled = ids.handle_action(&mut long, *long_menu_id, Action::ScrollDown, |a| a).unwrap();
         assert!(scrolled.consumed && long.top_menu().unwrap().scroll_y > 0.0);
 
-        let mut cascade: PopupStack<&str, u32> = PopupStack::new();
+        let mut cascade: PopupStack<&str, u32> = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         cascade.set_viewport(Rect::new(0.0, 0.0, 800.0, 600.0));
         cascade.set_reduced_motion(true);
         let mut blur = PopupItemSpec::command("Blur", None);

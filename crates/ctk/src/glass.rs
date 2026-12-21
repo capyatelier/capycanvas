@@ -53,7 +53,7 @@ mod tests {
         use ctk_scene::DrawCmd;
 
         let mut builder: SubtreeBuilder<u32, u32> =
-            SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         {
             let mut ctx = crate::paint::PaintCtx::from_builder(&mut builder);
             SignedGlass {

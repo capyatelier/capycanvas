@@ -1250,7 +1250,7 @@ mod tests {
         let spacing = AlertSpacing { inset: 24.0, top: 32.0, heading_body: 10.0, before_child: [24.0, 18.0], before_responses: 21.0 };
         let alert = AlertContent { heading: "Save?", body: "Unsaved changes", responses: &responses, gap: 12.0, stacked: true, spacing, dialog: NodeId(10), owner: 7 };
         let frame = DialogFrame { area: Rect::new(0.0, 0.0, viewport[0], viewport[1]), width: 320.0, align: DialogAlign::Center, inset: 24.0, gap: 0.0 };
-        let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty());
+        let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut out);
         let style = theme.dialog_style(DefaultDialogClass::Modal, ctx.tone, Interaction::NONE);
         let layout = frame.layout(alert.heights(&ctx, &style, frame.content_width(), false));
@@ -1288,7 +1288,7 @@ mod tests {
 
         let mut search_field = TextField::new(TextFieldKind::Search);
         search_field.open("zoom", 13.0, 1.0);
-        let mut search_out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty());
+        let mut search_out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         SearchDialog {
             class: DefaultDialogClass::Search, viewport,
             frame: DialogFrame { area: Rect::new(120.0, 48.0, 560.0, 552.0), width: 560.0, align: DialogAlign::Top, inset: 12.0, gap: 8.0 },
@@ -1324,7 +1324,7 @@ mod tests {
         let surface = ctk_scene::TransformIdAllocator::new().alloc();
         let sample = |transitions: &RefCell<ControlTransitions<u8>>, now: u64| {
             transitions.borrow_mut().set_current_owner(Some(7));
-            let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty());
+            let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let mut ctx = PaintCtx::from_builder(&mut out).with_transitions(transitions, now);
             DialogSurface {
                 class: DefaultDialogClass::Modal, viewport, layout, role: Role::Dialog, author: "", label: "Preferences", description: "", parent: NodeId(1),
@@ -1374,7 +1374,7 @@ mod tests {
         let cover = StackCover::new(ctk_scene::Color::WHITE, shadow, dim, Radii::ZERO);
         let frame = |transitions: &RefCell<ControlTransitions<u8>>, transition: StackTransition, key: u64, direction: std::cmp::Ordering, now: u64| {
             transitions.borrow_mut().set_current_owner(Some(7));
-            let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([400.0, 300.0], 1.0, false, InteractionSnapshot::empty());
+            let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([400.0, 300.0], 1.0, false, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let mut ctx = PaintCtx::from_builder(&mut out).with_transitions(transitions, now);
             let stack = PageStack { stack: 1, page: DialogPage { key, direction, transform: TransformId::ROOT }, swipe: PageSwipe::Rest, look: transition.with_cover(cover), pool: &pool, key: |k| k };
             stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(Rect::new(10.0 * key as f32, 10.0, 50.0, 20.0)).fill(dim).finish());
@@ -1487,7 +1487,7 @@ mod tests {
         let build_stack = |page: u64, dir: std::cmp::Ordering, swipe: PageSwipe, now_ns: u64| {
             transitions.borrow_mut().step(now_ns, |_| {});
             transitions.borrow_mut().set_current_owner(Some(1));
-            let mut builder = crate::SubtreeBuilder::<(), u8>::new([400.0, 600.0], 1.0, false, crate::InteractionSnapshot::empty());
+            let mut builder = crate::SubtreeBuilder::<(), u8>::new([400.0, 600.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(&transitions, now_ns);
             let stack = PageStack {
                 stack: 7, page: DialogPage { key: page, direction: dir, transform: TransformId::ROOT },
@@ -1573,14 +1573,14 @@ mod tests {
                 }.paint(out, &theme, |_, _, _, _| {});
             }
         }
-        let mut comps = Components::<SheetComp>::new();
+        let mut comps = Components::<SheetComp>::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.sync_order(&[1], |_| SheetComp { pool: StableTransformPool::new() });
         let mut damage = crate::tree::PodDamageTracker::new();
         let mut comp_motion = crate::CompositorMotionState::new();
         let pull_pool = StableTransformPool::<u8>::new();
         let pull_tx = pull_pool.id_for(2);
         let mut build_sheet = |open: bool, pull: Option<DialogPull>, now_ns: u64| {
-            let mut assembly = SceneAssembly::<u8, u8>::new(ctk_scene::TransformTree::new(), [400.0, 600.0], 1.0, 0.0);
+            let mut assembly = SceneAssembly::<u8, u8>::new(ctk_scene::TransformTree::new(), [400.0, 600.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             let mut target = assembly.splice_target();
             comps.build_selected(&SheetCtx { open, pull }, ([400.0, 600.0], 1.0), now_ns, &mut target, |_| true, |_, _, _| {});
             assembly.finalize([400.0, 600.0], 1, true, now_ns, &mut damage, &mut comp_motion).0
@@ -1666,7 +1666,7 @@ mod tests {
             let look = transition.with_cover(StackCover::from_dialog(&style, transition, Radii::uniform(style.radius)));
             let run = |key: u64, dir: std::cmp::Ordering, now: u64| {
                 transitions.borrow_mut().set_current_owner(Some(7));
-                let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([500.0, 400.0], 1.0, false, InteractionSnapshot::empty());
+                let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([500.0, 400.0], 1.0, false, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
                 let mut ctx = PaintCtx::from_builder(&mut out).with_transitions(&transitions, now);
                 let stack = PageStack {
                     stack: 3, page: DialogPage { key, direction: dir, transform: TransformId::ROOT },
@@ -1735,7 +1735,7 @@ mod tests {
         let slide_look = StackLook::Slide { vertical: true, radii: Radii::ZERO };
         let run_slide = |key: u64, dir: std::cmp::Ordering, now: u64| {
             slide_transitions.borrow_mut().set_current_owner(Some(7));
-            let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([500.0, 400.0], 1.0, false, InteractionSnapshot::empty());
+            let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([500.0, 400.0], 1.0, false, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let mut ctx = PaintCtx::from_builder(&mut out).with_transitions(&slide_transitions, now);
             let stack = PageStack {
                 stack: 9, page: DialogPage { key, direction: dir, transform: TransformId::ROOT },
@@ -1789,12 +1789,12 @@ mod tests {
             }
         }
 
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(PageHost { pool: StableTransformPool::default() });
         let mut damage = PodDamageTracker::new();
         let mut motion = CompositorMotionState::new();
         let mut frame = |comps: &mut Components<PageHost>, page: u64, now_ns: u64| {
-            let mut assembly = SceneAssembly::new(TransformTree::new(), [320.0, 240.0], 1.0, 0.0);
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [320.0, 240.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             comps.build_selected(&page, ([320.0, 240.0], 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
             let (scene, _) = assembly.finalize([320.0, 240.0], 1, false, now_ns, &mut damage, &mut motion);
             let mut old_count = 0usize;
@@ -1847,7 +1847,7 @@ mod tests {
         let build_stack = |page: u64, dir: std::cmp::Ordering, swipe: PageSwipe, now_ns: u64| {
             transitions.borrow_mut().step(now_ns, |_| {});
             transitions.borrow_mut().set_current_owner(Some(1));
-            let mut builder = crate::SubtreeBuilder::<(), u8>::new([400.0, 600.0], 1.0, false, crate::InteractionSnapshot::empty());
+            let mut builder = crate::SubtreeBuilder::<(), u8>::new([400.0, 600.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(&transitions, now_ns);
             let stack = PageStack {
                 stack: 11,
@@ -1963,7 +1963,7 @@ mod tests {
         let build_stack = |stack_id: u64, page: u64, dir: std::cmp::Ordering, swipe: PageSwipe, now_ns: u64| {
             transitions.borrow_mut().step(now_ns, |_| {});
             transitions.borrow_mut().set_current_owner(Some(1));
-            let mut builder = crate::SubtreeBuilder::<(), u8>::new([400.0, 600.0], 1.0, false, crate::InteractionSnapshot::empty());
+            let mut builder = crate::SubtreeBuilder::<(), u8>::new([400.0, 600.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(&transitions, now_ns);
             let stack = PageStack {
                 stack: stack_id,
@@ -2068,7 +2068,7 @@ mod tests {
         let viewport = [390.0, 844.0];
         let mut search_field = TextField::new(TextFieldKind::Search);
         search_field.open("brush", 13.0, 1.0);
-        let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty());
+        let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let layout = SearchDialog {
             class: DefaultDialogClass::Search, viewport,
             frame: DialogFrame { area: Rect::new(16.0, 120.0, 358.0, 500.0), width: 358.0, align: DialogAlign::Fill, inset: 0.0, gap: 8.0 },
@@ -2152,7 +2152,7 @@ mod tests {
         let detail = "Menu: Edit › Undo";
 
         for (embedded, selected) in [(true, 0usize), (false, 0usize), (true, 5usize)] {
-            let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty());
+            let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let frame = DialogFrame {
                 area: Rect::new(12.0, 120.0, 366.0, 260.0),
                 width: 366.0,

@@ -48,6 +48,7 @@ pub struct PipelineHost {
     lane: Option<JobLane>,
     waker: Option<Arc<dyn LoopWaker>>,
     in_flight: Arc<AtomicUsize>,
+    corner_curve: ctk_scene::CornerCurve,
 }
 
 impl Default for PipelineHost {
@@ -58,7 +59,16 @@ impl Default for PipelineHost {
 
 impl PipelineHost {
     pub fn new(compiler: Arc<dyn PipelineCompiler>, lane: Option<JobLane>, waker: Option<Arc<dyn LoopWaker>>) -> Self {
-        Self { compiler, lane, waker, in_flight: Arc::default() }
+        Self { compiler, lane, waker, in_flight: Arc::default(), corner_curve: ctk_scene::CornerCurve::SQUIRCLE }
+    }
+
+    pub fn with_corner_curve(mut self, curve: ctk_scene::CornerCurve) -> Self {
+        self.corner_curve = curve;
+        self
+    }
+
+    pub fn corner_curve(&self) -> ctk_scene::CornerCurve {
+        self.corner_curve
     }
 
     pub(crate) fn compile(&self, device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor<'_>) -> CompiledPipeline {

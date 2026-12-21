@@ -350,7 +350,7 @@ pub(crate) fn glass_still(state: &mut HostState, theme: &layer_ui_kit::CapyTheme
         doc_aspect.map(f32::to_bits), backing.map(|color| color.0.map(f32::to_bits)),
     ));
     if state.glass_still.as_ref().is_none_or(|(drawn, _)| *drawn != key) {
-        let scene = ctk::SceneAssembly::standalone(viewport, scale, |out| {
+        let scene = ctk::SceneAssembly::standalone(viewport, scale, state.popups.corner_curve(), |out| {
             layer_ui_kit::components::gallery::paint_transition_backdrop(out, theme, viewport);
             paint_transition_hero(out, theme, canvas.hero_rect(state.transition_hero_presented.is_some()), 0.0, images, backing);
         });

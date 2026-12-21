@@ -17,8 +17,12 @@ mod selection;
 mod cursor_icons;
 mod filter_preparation;
 pub use filter_preparation::{FilterPreparation, PreparationKey};
+mod corner_curve;
 pub mod panel_geometry;
 mod panel_mesh;
+#[cfg(test)]
+mod panel_profile;
+pub use corner_curve::CAPY_CORNER_CURVE;
 pub use panel_mesh::{panel_mesh, panel_mesh_with_coverage};
 pub use cursor_icons::{TOOL_CURSOR_ICONS, TOOL_CURSOR_HOTSPOTS, tool_cursor_marker};
 pub use selection::{SelectionGradient, SelectionOverlay, SelectionPaint, SelectionPaintMode, SelectionPaintResult};
@@ -44,7 +48,7 @@ pub const BRUSH_THUMB_SHAPE: BrushThumbShape = BrushThumbShape {
     along: 12.0,
     across: 28.0,
     corner_radius: 6.0,
-    exponent: 4.0,
+    exponent: CAPY_CORNER_CURVE.exponent(),
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2584,6 +2588,61 @@ mod tests {
             assert_eq!(BRUSH_THUMB_SHAPE.corner_radius, BRUSH_THUMB_SHAPE.along * 0.5);
             assert_eq!(BRUSH_THUMB_SHAPE.exponent, 4.0);
             assert_eq!(BRUSH_THUMB_SHAPE.half_extents(), [14.0, 6.0]);
+        }
+
+        #[test]
+        fn numeric_panel_profile_table_matches_closed_form_fourth_power() {
+            fn arc4(u: f32, radius: f32) -> [f32; 2] {
+                let u2 = u * u;
+                let inner = (8.0 * u2 * u2 + 2.0 * radius.powi(4)).sqrt();
+                let value = (inner - 3.0 * u2).max(1e-12).sqrt();
+                [value, (-3.0 * u + 8.0 * u * u2 / inner) / value]
+            }
+            fn base4(u: f32, delta: f32) -> [f32; 2] {
+                let root = std::f32::consts::SQRT_2;
+                let radius = 1.0 / 3.0;
+                if delta == 0.0 { return [u, 1.0]; }
+                let mut center = [-radius, delta - radius];
+                let mut touch = [0.0, delta - radius];
+                if delta < 1.0 + radius {
+                    let sum = 1.0 + radius;
+                    let width = (sum.powi(4) - (sum - delta).powi(4)).max(0.0).sqrt().sqrt();
+                    center[0] = 1.0 - width;
+                    touch = [1.0 - width / sum, delta / sum];
+                }
+                if u <= (center[0] - delta) / root { return [u + root * delta, 1.0]; }
+                if u <= (touch[0] - touch[1]) / root {
+                    let a = arc4(u - (center[0] - center[1]) / root, radius);
+                    return [(center[0] + center[1]) / root + a[0], a[1]];
+                }
+                if delta >= 1.0 + radius && u < -1.0 / root { return [-u, -1.0]; }
+                if u < 1.0 / root { let a = arc4(u, 1.0); return [root - a[0], -a[1]]; }
+                [u, 1.0]
+            }
+            let numeric = crate::panel_profile::generate(display_geometry::CornerCurve::SQUIRCLE);
+            assert_eq!(numeric.len(), 257 * 512);
+            let mut max_err = 0.0_f32;
+            for y in 0..257 {
+                let delta = y as f32 / 64.0;
+                for x in 0..512 {
+                    let u = -5.0 + 8.0 * x as f32 / 511.0;
+                    let mut sum = [0.0; 2];
+                    let mut weight = 0.0;
+                    for i in 0..32 {
+                        let offset = -1.0 + 2.0 * (i as f32 + 0.5) / 32.0;
+                        let k = (1.0 - offset * offset).powi(2);
+                        let a = base4(u + offset / 12.0, delta);
+                        sum[0] += k * a[0];
+                        sum[1] += k * a[1];
+                        weight += k;
+                    }
+                    let closed = [sum[0] / weight, sum[1] / weight];
+                    let got = numeric[y * 512 + x];
+                    max_err = max_err.max((got[0] - closed[0]).abs()).max((got[1] - closed[1]).abs());
+                }
+            }
+            assert!(max_err <= 1e-6, "numeric panel profile diverged from closed-form n=4 by {max_err}");
+            assert_eq!(crate::panel_geometry::panel_profiles(), numeric.as_slice());
         }
     }
 

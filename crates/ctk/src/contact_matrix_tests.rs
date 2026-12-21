@@ -273,7 +273,7 @@ fn center(r: Rect) -> [f32; 2] {
 
 impl MatrixRig {
     fn new(modal: bool) -> Self {
-        let mut components = Components::new();
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         for owner in [
             MatrixOwner::Header,
             MatrixOwner::Toolbar,
@@ -285,7 +285,7 @@ impl MatrixRig {
         ] {
             components.push(MatrixComponent::new(owner));
         }
-        let mut hits = OwnedHits::new();
+        let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
         if modal {
             hits.push(MODAL_BACKDROP_RECT, true, None, MatrixOwner::Modal, MatrixTarget::ModalBackdrop);
             hits.push(MODAL_BTN_RECT, true, None, MatrixOwner::Modal, MatrixTarget::ModalButton);
@@ -299,8 +299,7 @@ impl MatrixRig {
         let mut shell = WindowShell::new(
             MatrixOwner::Header,
             MatrixOwner::Popup,
-            [MatrixTarget::WinMin, MatrixTarget::WinMax, MatrixTarget::WinClose],
-        );
+            [MatrixTarget::WinMin, MatrixTarget::WinMax, MatrixTarget::WinClose], ctk_scene::CornerCurve::SQUIRCLE);
         shell.popups.set_viewport(Rect::new(0.0, 0.0, 600.0, 400.0));
         Self {
             components,
@@ -1097,7 +1096,7 @@ fn build_parented_hits(ctx: &ParentedCtx, include_plain: bool) -> OwnedHits<Pare
         entries.push(entry(Some(0), Rect::new(20.0, 240.0, 100.0, 40.0), Some(ctx.outer_v.scroll_id), M::None, T::PlainChild));
         entries.push(entry(Some(0), Rect::new(140.0, 240.0, 100.0, 40.0), Some(ctx.outer_v.scroll_id), M::None, T::EagerChild));
     }
-    let mut hits = OwnedHits::new();
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
     hits
 }
@@ -1150,7 +1149,7 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
             ("vert slider horiz drag scrolls inner H", [180.0, 50.0], [130.0, 50.0], 0.0, 50.0, 0.0, 0),
             ("pull-out child vertical drag yields to outer V", [240.0, 208.0], [240.0, 158.0], 50.0, 0.0, 0.0, 0),
         ] {
-            let mut c = Components::new();
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             c.push(ParentedComponent::default());
             let mut events = Vec::new();
             send(&mut c, &mut ctx, &hits, src, Down, start, 10_000_000, &mut events);
@@ -1170,7 +1169,7 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
         }
 
         {
-            let mut c = Components::new();
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             c.push(ParentedComponent::default());
             let mut events = Vec::new();
             send(&mut c, &mut ctx, &hits, src, Down, [60.0, 208.0], 10_000_000, &mut events);
@@ -1184,7 +1183,7 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
         }
 
         {
-            let mut c = Components::new();
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             c.push(ParentedComponent::default());
             let mut events = Vec::new();
             send(&mut c, &mut ctx, &hits, src, Down, [240.0, 208.0], 10_000_000, &mut events);
@@ -1195,7 +1194,7 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
         }
 
         {
-            let mut c = Components::new();
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             c.push(ParentedComponent::default());
             let mut events = Vec::new();
             send(&mut c, &mut ctx, &hits, src, Down, [380.0, 50.0], 10_000_000, &mut events);
@@ -1206,7 +1205,7 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
         }
 
         {
-            let mut c = Components::new();
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             c.push(ParentedComponent::default());
             let mut events = Vec::new();
             send(&mut c, &mut ctx, &hits, src, Down, [190.0, 260.0], 10_000_000, &mut events);
@@ -1217,7 +1216,7 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
         }
 
         {
-            let mut c = Components::new();
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             c.push(ParentedComponent::default());
             let mut events = Vec::new();
             send(&mut c, &mut ctx, &hits, src, Down, [150.0, 208.0], 10_000_000, &mut events);
@@ -1231,7 +1230,7 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
         }
 
         {
-            let mut c = Components::new();
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             c.push(ParentedComponent::default());
             let mut events = Vec::new();
             send(&mut c, &mut ctx, &hits, src, Down, [190.0, 260.0], 10_000_000, &mut events);
@@ -1244,7 +1243,7 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
         }
 
         {
-            let mut c = Components::new();
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             c.push(ParentedComponent::default());
             let mut events = Vec::new();
             send(&mut c, &mut ctx, &hits, src, Down, [190.0, 260.0], 10_000_000, &mut events);
@@ -1255,7 +1254,7 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
         }
 
         {
-            let mut c = Components::new();
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             c.push(ParentedComponent::default());
             let mut events = Vec::new();
             send(&mut c, &mut ctx, &hits, src, Down, [70.0, 260.0], 10_000_000, &mut events);
@@ -1277,7 +1276,7 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
     {
         let mut ctx = ParentedCtx::new();
         let hits = build_parented_hits(&ctx, true);
-        let mut c = Components::new();
+        let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         c.push(ParentedComponent::default());
         let mouse = PointerSource::Mouse { button: MouseButton::Primary };
         let mut events = Vec::new();
@@ -1300,9 +1299,9 @@ fn debug_assert_catches_unkeyed_overflowing_viewport_bypass() {
         entry(None, Rect::new(0.0, 0.0, 200.0, 200.0), Some(ctx.outer_v.scroll_id), M::Overflowing, ParentedTarget::UnkeyedV),
         entry(Some(0), Rect::new(10.0, 10.0, 100.0, 40.0), Some(ctx.outer_v.scroll_id), M::None, ParentedTarget::UnkeyedChild),
     ];
-    let mut hits = OwnedHits::new();
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
-    let mut c = Components::new();
+    let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     c.push(ParentedComponent::default());
     let ev = PointerEvent::touch(1, PointerPhase::Down, [50.0, 30.0], [600.0, 400.0], 10_000_000);
     let current = hits.hit_test_owned_for(ev.pos, ev.source).map(|(_, o, t, r)| (RoutedHit { owner: o, target: *t }, r));
@@ -1319,9 +1318,9 @@ fn debug_assert_catches_lost_parent_overflowing_viewport() {
         entry(None, ctx.outer_v.viewport_rect, Some(ctx.outer_v.scroll_id), M::Overflowing, ParentedTarget::OuterV),
         entry(None, Rect::new(20.0, 20.0, 100.0, 40.0), Some(ctx.outer_v.scroll_id), M::None, ParentedTarget::LostParentChild),
     ];
-    let mut hits = OwnedHits::new();
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
-    let mut c = Components::new();
+    let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     c.push(ParentedComponent::default());
     let ev = PointerEvent::touch(1, PointerPhase::Down, [50.0, 30.0], [600.0, 400.0], 10_000_000);
     let current = hits.hit_test_owned_for(ev.pos, ev.source).map(|(_, o, t, r)| (RoutedHit { owner: o, target: *t }, r));
@@ -1338,9 +1337,9 @@ fn debug_assert_catches_winning_scroll_without_scroll_view() {
         entry(None, ctx.no_view_v.viewport_rect, Some(ctx.no_view_v.scroll_id), M::Overflowing, ParentedTarget::NoViewV),
         entry(Some(0), Rect::new(330.0, 160.0, 100.0, 40.0), Some(ctx.no_view_v.scroll_id), M::None, ParentedTarget::NoViewChild),
     ];
-    let mut hits = OwnedHits::new();
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.splice_entries(&entries, &[], |p| p, [0.0, 0.0], ctk_scene::ScrollOffset::default(), |_| 0);
-    let mut c = Components::new();
+    let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     c.push(ParentedComponent::default());
     for (phase, pos, ns) in [
         (PointerPhase::Down, [360.0, 180.0], 10_000_000),

@@ -386,7 +386,7 @@ enum ToyHit {
 
 #[test]
 fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry() {
-    let mut hits: OwnedHits<ToyHit, Owner> = OwnedHits::new();
+    let mut hits: OwnedHits<ToyHit, Owner> = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     assert!(hits.is_empty());
 
     let vp_rect = Rect::new(10.0, 20.0, 120.0, 100.0);
@@ -537,7 +537,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
     let tokens = Tokens::dark();
 
     let make_subtree = |rev: u64| -> RetainedSubtree<ToyHit, Owner> {
-        let mut builder: SubtreeBuilder<ToyHit, Owner> = SubtreeBuilder::new([800.0, 600.0], 1.0, true, crate::InteractionSnapshot::empty());
+        let mut builder: SubtreeBuilder<ToyHit, Owner> = SubtreeBuilder::new([800.0, 600.0], 1.0, true, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         builder.push_root_transform(root_tx);
         builder.transforms.push(SubtreeTransform {
             id: child_tx,
@@ -620,7 +620,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         transform: TransformId::ROOT,
     });
     let mut list = DisplayList::new(Size::new(800.0, 600.0), 1.0);
-    let mut hits: OwnedHits<ToyHit, Owner> = OwnedHits::new();
+    let mut hits: OwnedHits<ToyHit, Owner> = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
 
     let mut target = SubtreeSpliceTarget {
         transforms: &mut transforms,
@@ -1040,7 +1040,7 @@ fn splice_toy_scene(
     let mut clips = ClipTree::new();
     let mut scrolls = ScrollTree::new();
     let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
-    let mut hits = crate::OwnedHits::new();
+    let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     let mut target = crate::SubtreeSpliceTarget {
         transforms: &mut transforms,
         clips: &mut clips,
@@ -1066,7 +1066,7 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
     let mut alloc_tx = TransformTree::new();
     let btn_tx = alloc_tx.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
 
-    let mut host = crate::Components::new();
+    let mut host = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     host.push(ToyComponent::Button(ToyButton {
         rect: Rect::new(10.0, 10.0, 80.0, 30.0),
         tx: btn_tx,
@@ -1259,7 +1259,7 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
 #[test]
 fn a_content_block_keeps_presses_off_the_content_and_leaves_them_to_hits_beneath_even_from_an_inert_subtree() {
     let vp = [200.0, 100.0];
-    let mut builder = crate::retained::SubtreeBuilder::<u8, u8>::new(vp, 1.0, false, crate::interaction::InteractionSnapshot::empty());
+    let mut builder = crate::retained::SubtreeBuilder::<u8, u8>::new(vp, 1.0, false, crate::interaction::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
     {
         let mut ctx = crate::paint::PaintCtx::from_builder(&mut builder);
         ctx.hit(Rect::new(0.0, 0.0, 100.0, 100.0), 1);
@@ -1272,7 +1272,7 @@ fn a_content_block_keeps_presses_off_the_content_and_leaves_them_to_hits_beneath
         (true, [Some(1), Some(1), Some(3), None, None], [true, true, true, true, false]),
         (false, [None; 5], [false, true, true, true, false]),
     ] {
-        let mut assembly = crate::SceneAssembly::<u8, u8>::new(TransformTree::new(), vp, 1.0, 0.0);
+        let mut assembly = crate::SceneAssembly::<u8, u8>::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         subtree.splice_into([0.0, 0.0], false, takes_input, &mut assembly.splice_target(), |_| 9);
         let route = |p| assembly.hits.hit_test_owned(p).map(|(_, _, target, _)| *target);
         assert_eq!(points.map(route), routed, "takes_input={takes_input}: a content block leaves presses to the hits beneath it");
@@ -1301,7 +1301,7 @@ fn slider_and_control_widgets_paint_expected_commands_and_layouts() {
     let effect = effects.push(Some(EffectId::ROOT), 0.9);
     let paint_in = |f: &dyn Fn(&mut PaintCtx<'_, (), ()>)| {
         let mut out: SubtreeBuilder<(), ()> =
-            SubtreeBuilder::new([400.0, 300.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([400.0, 300.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let root_clip = out.clips.push(ClipNode {
             parent: None,
             rect: Rect::new(0.0, 0.0, 400.0, 300.0),
@@ -1489,7 +1489,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
     let paint_controls = |chrome: crate::WindowChromeState| {
         let buttons = metrics.buttons(1200.0, chrome);
         let mut out: SubtreeBuilder<crate::WindowControlButton, ()> =
-            SubtreeBuilder::new([1200.0, 800.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([1200.0, 800.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         {
             let mut ctx = PaintCtx::from_builder(&mut out);
             crate::WindowControls {
@@ -1567,7 +1567,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
         &menu_style,
         10,
     );
-    let menu_scene = MenuPopup { class: DefaultClass, popup: &menu, scale: 2.0 }.scene(&dark);
+    let menu_scene = MenuPopup { class: DefaultClass, popup: &menu, scale: 2.0 }.scene(&dark, ctk_scene::CornerCurve::SQUIRCLE);
     assert!(menu_scene.full_redraw);
     assert_eq!(menu_scene.display_list.scale, 2.0);
     let hits = &menu_scene.hit_regions;
@@ -1611,7 +1611,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
         &tip_style,
         20,
     );
-    let tooltip_scene = TooltipPopup { class: DefaultClass, popup: &tooltip, scale: 0.25 }.scene(&light);
+    let tooltip_scene = TooltipPopup { class: DefaultClass, popup: &tooltip, scale: 0.25 }.scene(&light, ctk_scene::CornerCurve::SQUIRCLE);
     assert_eq!(tooltip_scene.display_list.scale, 0.5);
     assert_eq!(tooltip_scene.display_list.commands.len(), 2);
     assert!(matches!(
@@ -1655,7 +1655,7 @@ fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
         }
     }
 
-    let mut host = crate::Components::new();
+    let mut host = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     host.push(DeclComp);
 
     let run_build = |host: &mut crate::Components<DeclComp>, ctx: &DeclCtx| {
@@ -1663,7 +1663,7 @@ fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
         let mut clips = ClipTree::new();
         let mut scrolls = ScrollTree::new();
         let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
-        let mut hits = crate::OwnedHits::new();
+        let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = crate::SubtreeSpliceTarget {
             transforms: &mut transforms,
             clips: &mut clips,
@@ -1728,7 +1728,7 @@ fn accessibility_nodes_are_built_only_while_accessibility_is_active() {
         }
     }
 
-    let mut host = crate::Components::new();
+    let mut host = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     let count = std::rc::Rc::new(Cell::new(0));
     host.push(DeclComp(count.clone()));
     let ctx = DeclCtx;
@@ -1737,7 +1737,7 @@ fn accessibility_nodes_are_built_only_while_accessibility_is_active() {
         let mut clips = ClipTree::new();
         let mut scrolls = ScrollTree::new();
         let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
-        let mut hits = crate::OwnedHits::new();
+        let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = crate::SubtreeSpliceTarget {
             transforms: &mut transforms,
             clips: &mut clips,
@@ -1783,7 +1783,7 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
     use accesskit::{Action, ActionRequest, Node, NodeId, Role};
     use ctk_scene::{ClipTree, DisplayList, ScrollTree, Size, TransformTree};
 
-    let mut host = crate::Components::new();
+    let mut host = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     let btn_rect = Rect::new(10.0, 10.0, 80.0, 30.0);
     let sl_rect = Rect::new(120.0, 10.0, 100.0, 30.0);
     host.push(ToyComponent::Button(ToyButton {
@@ -1816,7 +1816,7 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
     let mut clips = ClipTree::new();
     let mut scrolls = ScrollTree::new();
     let mut list = DisplayList::new(Size::new(300.0, 100.0), 1.0);
-    let mut hits = crate::OwnedHits::new();
+    let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     let mut target = crate::SubtreeSpliceTarget {
         transforms: &mut transforms,
         clips: &mut clips,
@@ -2013,7 +2013,7 @@ fn t7_long_text_scrolls_to_reveal_the_caret_and_clips_to_the_field() {
     field.place(Some(rect));
     field.open("a long layer name that overflows the field", 13.0, 1.0);
     let paint = |field: &crate::TextField| {
-        let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([120., 40.], 1.0, false, crate::InteractionSnapshot::empty());
+        let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([120., 40.], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut out);
         crate::TextFieldView { class: DefaultClass, field, rect, state: Interaction::FOCUSED, placeholder: None, invalid: false }.paint(&mut ctx, &theme);
         let run = out.list.commands.iter().find_map(|c| if let DrawCmd::TextRun(r) = c { Some(r.rect) } else { None }).unwrap();
@@ -2211,7 +2211,7 @@ fn mounted_text_input_uses_its_measured_line_for_static_and_editable_text() {
     let rect = Rect::new(2., 5., 120., 37.);
     let theme = DefaultTheme::dark();
     let style = theme.text_input_style(DefaultClass, crate::TextFieldKind::Text, SurfaceTone::Opaque, Interaction::NONE);
-    let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([160., 64.], 1.5, true, crate::InteractionSnapshot::empty());
+    let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([160., 64.], 1.5, true, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
     let mut ctx = PaintCtx::from_builder(&mut out);
     TextInput { class: DefaultClass, rect, text: "Opacity", placeholder: None, state: Interaction::NONE }.paint(&mut ctx, &theme);
     let mut field = crate::TextField::default();
@@ -2236,7 +2236,7 @@ fn paint_ctx_with_scroll_emits_widgets_and_offsets_hits_automatically() {
 
     let theme = DefaultTheme::dark();
     let pool = crate::StableTransformPool::<u32>::new();
-    let mut out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([300.0, 200.0], 1.0, true, crate::InteractionSnapshot::empty());
+    let mut out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([300.0, 200.0], 1.0, true, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
     let scroll_id = {
         let mut ctx = PaintCtx::from_builder(&mut out);
         let root_clip = ctx.push_clip(None, Rect::new(0.0, 0.0, 300.0, 200.0), Radii::ZERO, TransformId::ROOT);
@@ -2339,7 +2339,7 @@ fn a11y_slider_helpers_populate_bounds_and_actions() {
 
 #[test]
 fn scene_assembly_finalizes_damage_and_effects() {
-    let mut assembly = crate::SceneAssembly::<u32, u8>::new(TransformTree::new(), [400.0, 300.0], 1.0, 15.0);
+    let mut assembly = crate::SceneAssembly::<u32, u8>::new(TransformTree::new(), [400.0, 300.0], 1.0, 15.0, ctk_scene::CornerCurve::SQUIRCLE);
     assembly.hits.push(Rect::new(10.0, 10.0, 80.0, 40.0), true, None, 1u8, 42u32);
 
     let mut motion = CompositorMotionState::new();
@@ -2363,7 +2363,7 @@ fn mounted_scroll_viewports_preserve_paint_order_and_route_reused_keys_to_the_hi
     let upper = scrolls.push(ScrollNode { offset: SyncedScrollOffset::new([0.0, 20.0]), ..node });
     let idle = scrolls.push(ScrollNode { content_size: node.viewport_size, offset: SyncedScrollOffset::default(), ..node });
     let key = ScrollAreaKey(1);
-    let mut hits = crate::OwnedHits::new();
+    let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push_scroll_viewport(Rect::new(0., 0., 100., 100.), lower, 1, key);
     hits.push_scroll_viewport(Rect::new(50., 0., 100., 100.), upper, 2, key);
     hits.push_scroll_viewport(Rect::new(0., 0., 100., 100.), idle, 3, ScrollAreaKey(2));
@@ -2407,7 +2407,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
 
     let theme = DefaultTheme::dark();
     assert_eq!(crate::strip_natural_width(5.0, 2.0, 100.0, [40.0, 50.0]), 102.0);
-    let mut out: SubtreeBuilder<usize, ()> = SubtreeBuilder::new([400.0, 48.0], 1.0, false, crate::InteractionSnapshot::empty());
+    let mut out: SubtreeBuilder<usize, ()> = SubtreeBuilder::new([400.0, 48.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
     {
         let mut ctx = PaintCtx::from_builder(&mut out);
         MenuBar {
@@ -2477,7 +2477,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     );
     let sr = crate::connected_radii(12.0, [true, false, false, true]);
     assert_eq!(sr.0, [0.0, 12.0, 12.0, 0.0]);
-    let mut sheet: SubtreeBuilder<usize, ()> = SubtreeBuilder::new([400.0, 400.0], 1.0, false, crate::InteractionSnapshot::empty());
+    let mut sheet: SubtreeBuilder<usize, ()> = SubtreeBuilder::new([400.0, 400.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
     let mut bodies = 0usize;
     {
         let mut ctx = PaintCtx::from_builder(&mut sheet);
@@ -2506,14 +2506,13 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     assert_eq!(bodies, 2);
 
     let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
-        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
-    );
-    let mut comps = crate::Components::<ToyComponent>::new();
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)], ctk_scene::CornerCurve::SQUIRCLE);
+    let mut comps = crate::Components::<ToyComponent>::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(ToyComponent::Button(ToyButton {
         tx: TransformId::ROOT, rect: Rect::new(10.0, 10.0, 80.0, 24.0), node_id: accesskit::NodeId(2),
         builds: 0, a11y_calls: 0, pointer_calls: 0,
     }));
-    let mut hits = crate::OwnedHits::new();
+    let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push(Rect::new(10.0, 10.0, 80.0, 24.0), true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
     let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
     let mut tooltip_calls = 0usize;
@@ -2634,11 +2633,11 @@ fn retained_overlays_paint_and_hit_above_later_siblings() {
             }
         }
     }
-    let mut components = crate::Components::new();
+    let mut components = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     components.push(Surface(1));
     components.push(Surface(2));
     for _ in 0..2 {
-        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [80., 40.], 1., 0.);
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [80., 40.], 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
         components.build_scene(&(), [80., 40.], 1., &mut assembly.splice_target());
         assert!(matches!(assembly.list.commands.last(), Some(ctk_scene::DrawCmd::QuadSdf { rect, clip: None, .. })
             if *rect == Rect::new(20., 0., 20., 40.)));
@@ -2678,11 +2677,11 @@ fn hover_rebuilds_only_component_that_reads_interaction_and_ignores_empty_space(
             out.declare(self.rect).fill(fill).hit(self.target).finish();
         }
     }
-    let mut comps = crate::Components::new();
+    let mut comps = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(HoverComp { key: HoverKey::Left, rect: Rect::new(0.0, 0.0, 40.0, 40.0), target: HoverTarget(1), builds: 0 });
     comps.push(HoverComp { key: HoverKey::Right, rect: Rect::new(60.0, 0.0, 40.0, 40.0), target: HoverTarget(2), builds: 0 });
     let build = |c: &mut crate::Components<HoverComp>| {
-        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut splice = assembly.splice_target();
         c.build_scene(&(), [200.0, 100.0], 1.0, &mut splice);
         assembly.hits
@@ -2734,10 +2733,10 @@ fn a_captured_pointer_resting_where_its_owner_asks_for_a_tick_is_redelivered_unt
             }
         }
     }
-    let mut comps = crate::Components::new();
+    let mut comps = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(Edge { moves: Vec::new() });
-    let mut shell: crate::WindowShell<u8, u8, u8, Key> = crate::WindowShell::new(Key::Header, Key::Popups, [0, 0, 0]);
-    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+    let mut shell: crate::WindowShell<u8, u8, u8, Key> = crate::WindowShell::new(Key::Header, Key::Popups, [0, 0, 0], ctk_scene::CornerCurve::SQUIRCLE);
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
     comps.build_scene(&(), [200.0, 100.0], 1.0, &mut assembly.splice_target());
     let hits = assembly.hits;
     let mut send = |comps: &mut crate::Components<Edge>, phase, pos, now| {
@@ -2803,12 +2802,12 @@ fn pointer_press_rebuilds_only_interactive_component() {
         }
     }
 
-    let mut comps = crate::Components::new();
+    let mut comps = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(PressComp { key: PressKey::Interactive, rect: Rect::new(0.0, 0.0, 50.0, 50.0), reads: true });
     comps.push(PressComp { key: PressKey::Static, rect: Rect::new(60.0, 0.0, 50.0, 50.0), reads: false });
     let mut shell: crate::WindowShell<u8, u8, u8, PressKey> =
-        crate::WindowShell::new(PressKey::Header, PressKey::Popups, [0, 0, 0]);
-    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+        crate::WindowShell::new(PressKey::Header, PressKey::Popups, [0, 0, 0], ctk_scene::CornerCurve::SQUIRCLE);
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
     let mut splice = assembly.splice_target();
     comps.build_scene(&(), [200.0, 100.0], 1.0, &mut splice);
     let hits = assembly.hits;
@@ -2845,7 +2844,7 @@ fn pointer_press_rebuilds_only_interactive_component() {
     let touch_down = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch, |_, _, _, _, _| false, |_, _| ());
     assert!(touch_down.needs_rebuild);
     let build_fill = |comps: &mut crate::Components<PressComp>| {
-        let mut scene = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+        let mut scene = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         comps.build_scene(&(), [200.0, 100.0], 1.0, &mut scene.splice_target());
         scene.list.commands.iter().find_map(|cmd| match cmd {
             ctk_scene::DrawCmd::QuadSdf { rect, fill, .. } if rect.x == 0.0 => Some(*fill),
@@ -2903,10 +2902,10 @@ fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
         }
     }
 
-    let mut comps = crate::Components::new();
+    let mut comps = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(FocusComp { key: FocusKey::Static, node: NodeId(20), uses_interaction: false });
     comps.push(FocusComp { key: FocusKey::Interactive, node: NodeId(30), uses_interaction: true });
-    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
     let mut splice = assembly.splice_target();
     comps.build_scene(&(), [200.0, 100.0], 1.0, &mut splice);
     let _ = comps.build_accessibility(
@@ -2944,7 +2943,7 @@ fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
     assert_eq!(comps.focused_node(), Some(NodeId(20)), "unknown AT target must not steal live focus");
 
     let check_frame = |comps: &mut crate::Components<FocusComp>, revision, expected_fill| {
-        let mut scene = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+        let mut scene = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         comps.build_scene(&(), [200.0, 100.0], 1.0, &mut scene.splice_target());
         assert_eq!(comps.revision(&FocusKey::Interactive), Some(revision));
         let actual_fill = scene.list.commands.iter().rev().find_map(|command| match command {
@@ -2962,7 +2961,7 @@ fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
     check_frame(&mut comps, 3, [0.2; 4]);
 
     comps.sync_order(&[FocusKey::Static], |_| panic!("existing static component must be retained"));
-    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
     let mut splice = assembly.splice_target();
     comps.build_scene(&(), [200.0, 100.0], 1.0, &mut splice);
     let _ = comps.build_accessibility(&(), crate::TreeBuilder::new(NodeId(1), NodeId(1)), Node::new(Role::Window));
@@ -2976,10 +2975,9 @@ fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
 fn every_change_under_a_still_pointer_resolves_hover_and_cursor_to_a_fresh_hit_test() {
     use crate::{DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone, TooltipCatalog};
     let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
-        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
-    );
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)], ctk_scene::CornerCurve::SQUIRCLE);
     let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
-    let mut comps = crate::Components::<ToyComponent>::new();
+    let mut comps = crate::Components::<ToyComponent>::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(ToyComponent::Button(ToyButton {
         tx: TransformId::ROOT, rect, node_id: accesskit::NodeId(2), builds: 0, a11y_calls: 0, pointer_calls: 0,
     }));
@@ -2987,7 +2985,7 @@ fn every_change_under_a_still_pointer_resolves_hover_and_cursor_to_a_fresh_hit_t
     let tips = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
     let menu_style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::default());
     let hits_at = |at: Rect, cursor| {
-        let mut hits = crate::OwnedHits::new();
+        let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
         hits.push_shaped_cursor(at, ShapeKind::Squircle, Radii::ZERO, cursor, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
         hits
     };
@@ -3025,16 +3023,15 @@ fn every_change_under_a_still_pointer_resolves_hover_and_cursor_to_a_fresh_hit_t
 fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
     use crate::{DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone, TooltipCatalog};
     let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
-        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
-    );
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)], ctk_scene::CornerCurve::SQUIRCLE);
     let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
-    let mut comps = crate::Components::<ToyComponent>::new();
+    let mut comps = crate::Components::<ToyComponent>::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(ToyComponent::Button(ToyButton {
         tx: TransformId::ROOT, rect, node_id: accesskit::NodeId(2), builds: 0, a11y_calls: 0, pointer_calls: 0,
     }));
     let mouse = PointerSource::Mouse { button: MouseButton::Primary };
     let style = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
-    let mut presented = crate::OwnedHits::new();
+    let mut presented = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     presented.push_shaped_cursor(rect, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
     let sample = Some([20.0, 20.0]);
     shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &presented, false, sample, Some(mouse),
@@ -3043,7 +3040,7 @@ fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
     assert!(shell.popups.tick_tooltip(due, &style));
     let id = shell.popups.tooltip().unwrap().id;
 
-    let mut next = crate::OwnedHits::new();
+    let mut next = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     let moved = rect.translate(5., 0.);
     next.push_shaped_cursor(moved, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Text, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
     let unchanged = shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &presented, false, sample, Some(mouse),
@@ -3104,16 +3101,15 @@ fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
 fn a_held_press_keeps_its_parts_cursor_when_a_presented_frame_rederives_hover() {
     use crate::{DefaultClass, DefaultTheme, SurfaceTone, TooltipCatalog};
     let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
-        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
-    );
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)], ctk_scene::CornerCurve::SQUIRCLE);
     let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
-    let mut comps = crate::Components::<ToyComponent>::new();
+    let mut comps = crate::Components::<ToyComponent>::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(ToyComponent::Button(ToyButton {
         tx: TransformId::ROOT, rect, node_id: accesskit::NodeId(2), builds: 0, a11y_calls: 0, pointer_calls: 0,
     }));
     let mouse = PointerSource::Mouse { button: MouseButton::Primary };
     let style = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
-    let mut hits = crate::OwnedHits::new();
+    let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push_shaped_cursor(rect, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Pointer, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
     shell.set_canvas_cursor_hint(CursorIcon::Hidden);
     let mut hover = |shell: &mut crate::WindowShell<&str, u32, ToyTarget, ToyKey>, held: bool, pos: [f32; 2], now: u64| {
@@ -3131,14 +3127,13 @@ fn a_held_press_keeps_its_parts_cursor_when_a_presented_frame_rederives_hover() 
 fn each_pointer_device_keeps_its_own_cursor_decision() {
     use crate::{CursorDevice, DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone, TooltipCatalog};
     let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
-        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
-    );
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)], ctk_scene::CornerCurve::SQUIRCLE);
     let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
-    let mut comps = crate::Components::<ToyComponent>::new();
+    let mut comps = crate::Components::<ToyComponent>::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(ToyComponent::Button(ToyButton {
         tx: TransformId::ROOT, rect, node_id: accesskit::NodeId(2), builds: 0, a11y_calls: 0, pointer_calls: 0,
     }));
-    let mut hits = crate::OwnedHits::new();
+    let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push_shaped_cursor(rect, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Text, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
     let style = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
     let (mouse, pen) = (PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Pen { tool_id: 3 });
@@ -3253,9 +3248,9 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
     let menu_style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, crate::Interaction::NONE);
     let mut shell: WindowShell<u8, (), Part, Key> =
-        WindowShell::new(Key::Header, Key::Popups, [Part(90), Part(91), Part(92)]);
+        WindowShell::new(Key::Header, Key::Popups, [Part(90), Part(91), Part(92)], ctk_scene::CornerCurve::SQUIRCLE);
     let rect_a = Rect::new(10.0, 10.0, 80.0, 40.0);
-    let mut hits = crate::OwnedHits::new();
+    let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push_shaped_cursor(
         rect_a,
         ShapeKind::Squircle,
@@ -3267,7 +3262,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         Part(1),
     );
 
-    let mut comps = Components::new();
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(CaptureComp { key: Key::A, scroll: area_a, events: Vec::new() });
     comps.push(CaptureComp { key: Key::B, scroll: area_b, events: Vec::new() });
 
@@ -3378,7 +3373,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         |_, _| (),
     );
     assert!(shell.next_timer_ns(&comps).is_some());
-    let mut replaced_hits = OwnedHits::new();
+    let mut replaced_hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     replaced_hits.push(rect_a, true, None, Key::A, Part(2));
     assert!(comps.reconcile_long_press_target(&replaced_hits));
     assert_eq!(shell.next_timer_ns(&comps), None);
@@ -3494,8 +3489,8 @@ fn ignored_long_press_preserves_original_capture_through_physical_up() {
 
     for enroll in [false, true] {
         let mut shell: WindowShell<u8, (), Part, Key> =
-            WindowShell::new(Key::Header, Key::Popups, [Part(90), Part(91), Part(92)]);
-        let mut hits = crate::OwnedHits::new();
+            WindowShell::new(Key::Header, Key::Popups, [Part(90), Part(91), Part(92)], ctk_scene::CornerCurve::SQUIRCLE);
+        let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
         hits.push_shaped_cursor(
             Rect::new(10.0, 10.0, 80.0, 40.0),
             ShapeKind::Squircle,
@@ -3506,7 +3501,7 @@ fn ignored_long_press_preserves_original_capture_through_physical_up() {
             Key::Control,
             Part(1),
         );
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(DecliningComp { enroll });
 
         let _ = crate::dispatch_pointer_event(
@@ -3588,9 +3583,9 @@ fn pending_directional_claim_drains_each_contact_before_the_next_tap() {
         }
     }
 
-    let mut components = Components::new();
+    let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     components.push(Edge);
-    let mut hits = OwnedHits::new();
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push(Rect::new(0., 0., 200., 100.), true, None, 1, 1);
     let mut activations = 0;
     let route = |components: &mut Components<Edge>, activations: &mut usize, id, phase, x, time| {
@@ -3641,12 +3636,12 @@ fn a_claimed_capture_shows_the_claimed_targets_cursor_for_mouse_and_pen() {
         }
     }
 
-    let mut hits = OwnedHits::new();
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push_shaped_cursor(Rect::new(0., 0., 196., 100.), ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, 1, 1);
     hits.push_shaped_cursor(Rect::new(196., 0., 8., 100.), ShapeKind::Squircle, Radii::ZERO, CursorIcon::ColResize, true, None, 1, 2);
     for source in [PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Pen { tool_id: 3 }] {
-        let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
-        let mut components = Components::new();
+        let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92], ctk_scene::CornerCurve::SQUIRCLE);
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         components.push(Panel);
         for (phase, x, ns) in [(PointerPhase::Down, 20., 1_000_000), (PointerPhase::Move, 60., 20_000_000)] {
             let _ = crate::dispatch_pointer_event(&mut components, &hits, &mut shell, &[],
@@ -3688,7 +3683,7 @@ fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_droppin
     }
 
     let tile = Rect::new(0., 0., 40., 40.);
-    let mut hits = OwnedHits::new();
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push(tile, true, None, 1, 3);
     let route = |components: &mut Components<Tiles>, phase, x: f32, time| {
         let event = PointerEvent::mouse(MouseButton::Primary, phase, [x, 20.], [400., 100.], time);
@@ -3700,7 +3695,7 @@ fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_droppin
         (tiles.steps.clone(), tiles.ghost)
     };
 
-    let mut components = Components::new();
+    let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     components.push(Tiles::default());
     route(&mut components, PointerPhase::Down, 20., 1_000_000);
     route(&mut components, PointerPhase::Move, 60., 2_000_000);
@@ -3708,7 +3703,7 @@ fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_droppin
     assert!(tiles(&components).0.is_empty(), "movement before the hold never lifts the tile");
 
     for cancel in [false, true] {
-        let mut components = Components::new();
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         components.push(Tiles::default());
         route(&mut components, PointerPhase::Down, 20., 10_000_000);
         let _ = components.tick_gesture(&mut (), 10_000_000 + crate::LONG_PRESS_NS);
@@ -3769,9 +3764,9 @@ fn a_long_press_no_handler_takes_leaves_the_tap_to_activate_on_release() {
     }
 
     for (target, at) in [("button", [50., 50.]), ("tile", [150., 50.])] {
-        let mut components = Components::new();
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         components.push(Bar::default());
-        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [400., 400.], 1., 0.);
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [400., 400.], 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
         components.build_scene(&(), [400., 400.], 1., &mut assembly.splice_target());
         let route = |components: &mut Components<Bar>, phase, ms: u64| {
             let event = PointerEvent::touch(1, phase, at, [400., 400.], 1_000_000_000 + ms * 1_000_000);
@@ -3839,9 +3834,9 @@ fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_c
     type Mounted = (Components<Panel>, crate::SceneAssembly<u8, u8>);
     type Steps = Vec<(u64, PointerPhase, [f32; 2], u64)>;
     let mount = || {
-        let mut components = Components::new();
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         components.push(Panel::default());
-        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [400., 400.], 1., 0.);
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [400., 400.], 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
         components.build_scene(&(), [400., 400.], 1., &mut assembly.splice_target());
         (components, assembly)
     };
@@ -3914,7 +3909,7 @@ fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_c
     }
 
     let (mut components, assembly) = mount();
-    let mut shell: crate::WindowShell<u8, (), u8, u8> = crate::WindowShell::new(0, 0, [90, 91, 92]);
+    let mut shell: crate::WindowShell<u8, (), u8, u8> = crate::WindowShell::new(0, 0, [90, 91, 92], ctk_scene::CornerCurve::SQUIRCLE);
     for (source, phase, pos, ms) in [(PointerSource::Touch { id: 1 }, Down, margin, 0), (PointerSource::Pen { tool_id: 0 }, Down, dial, 20),
         (PointerSource::Pen { tool_id: 0 }, Up, dial, 40), (PointerSource::Touch { id: 1 }, Up, margin, 60),
         (PointerSource::Touch { id: 2 }, Down, dial, 900), (PointerSource::Touch { id: 2 }, Up, dial, 920)] {
@@ -3965,9 +3960,9 @@ fn a_tapping_control_shows_its_press_at_once_yields_unclaimed_drags_to_its_ances
     let (yielding, holding) = (GestureOffers::TAP_YIELDING_DRAGS, GestureOffers::TAP | GestureOffers::HOLD);
     for (button, body, axis, drag_owner) in [(yielding, GestureOffers::drag(crate::DragClaim::Both), [1., 0.], BODY), (yielding, GestureOffers::scroll(contact_gestures::Axis::Vertical), [0., 1.], BODY),
         (yielding, GestureOffers::NONE, [1., 0.], BUTTON), (holding, GestureOffers::drag(crate::DragClaim::Both), [1., 0.], BODY)] {
-        let mut components = Components::new();
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         components.push(Panel);
-        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200., 100.], 1., 0.);
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200., 100.], 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
         components.build_scene(&(), [200., 100.], 1., &mut assembly.splice_target());
         let mut probe = Probe { button, body, received: Vec::new() };
         let mut route = |components: &mut Components<Panel>, phase, travel: f32, ms: u64| {
@@ -4026,11 +4021,11 @@ fn mp6_a_mouse_reveals_the_hovered_scrollbar_until_two_seconds_after_its_last_mo
     let scroll = scrolls.push(ScrollNode { offset: SyncedScrollOffset::new([0.0, 0.0]), content_size: Size::new(100.0, 300.0),
         viewport_size: Size::new(100.0, 100.0), transform: TransformId::ROOT });
     let (key, other) = (ScrollAreaKey(1), ScrollAreaKey(2));
-    let mut hits = crate::OwnedHits::new();
+    let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push_scroll_viewport(Rect::new(0., 0., 100., 100.), scroll, 1, key);
     let areas = hits.scroll_bindings(&scrolls, |key| Some(*key));
-    let components = crate::Components::<ToyComponent>::new();
-    let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]).with_primary_input(PrimaryInput::Mouse);
+    let components = crate::Components::<ToyComponent>::new(ctk_scene::CornerCurve::SQUIRCLE);
+    let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92], ctk_scene::CornerCurve::SQUIRCLE).with_primary_input(PrimaryInput::Mouse);
     let mouse = Some(PointerSource::Mouse { button: MouseButton::Primary });
     assert_eq!(shell.scrollbars().presentation(key, false), Some(P::Overlay), "a resting window shows no indicator");
     shell.remember_hover(Some([20., 20.]), mouse, Default::default());
@@ -4052,14 +4047,14 @@ fn mp6_a_mouse_reveals_the_hovered_scrollbar_until_two_seconds_after_its_last_mo
 #[test]
 fn l15_a_touch_primary_shell_hides_scrollbars_until_a_mouse_is_seen() {
     use crate::{MouseButton, PointerSource, PrimaryInput, WindowShell};
-    let touch: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]).with_primary_input(PrimaryInput::Touch);
+    let touch: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92], ctk_scene::CornerCurve::SQUIRCLE).with_primary_input(PrimaryInput::Touch);
     let key = crate::ScrollAreaKey(1);
     assert_eq!((touch.mouse_input(), touch.scrollbars().presentation(key, false)), (Some(false), None), "a touch-first window starts without scrollbars");
     assert!(touch.scrollbars().presentation(key, true).is_some(), "a touch scroll reveals its scroller");
     let mut touch = touch;
     touch.observe_input_device(PointerSource::Mouse { button: MouseButton::Primary });
     assert!(touch.scrollbars().presentation(key, false).is_some(), "a mouse brings scrollbars back");
-    let unknown: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
+    let unknown: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92], ctk_scene::CornerCurve::SQUIRCLE);
     assert_eq!(unknown.mouse_input(), None, "a window without a declared primary input has observed none");
 }
 
@@ -4087,13 +4082,13 @@ fn a_part_activates_on_release_unless_it_declares_press_and_only_declared_handle
         }
     }
 
-    let mut hits = OwnedHits::new();
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     for (target, x) in [(1u8, 0.), (2, 100.), (3, 200.)] {
         hits.push_shaped_cursor(Rect::new(x, 0., 100., 100.), ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, 1, target);
     }
     let press = |path: &[(PointerPhase, f32)]| {
-        let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
-        let mut components = Components::new();
+        let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92], ctk_scene::CornerCurve::SQUIRCLE);
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         let seen = Seen::default();
         components.push(Probe(seen.clone()));
         for (step, (phase, x)) in path.iter().enumerate() {
@@ -4134,14 +4129,14 @@ fn a_mouse_press_holds_only_on_parts_that_declare_a_mouse_hold() {
         }
     }
 
-    let mut hits = OwnedHits::new();
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     for (target, x) in [(1u8, 0.), (2, 100.)] {
         hits.push_shaped_cursor(Rect::new(x, 0., 100., 100.), ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, 1, target);
     }
     for (x, expected) in [(50., vec![]), (150., vec![2u8])] {
         let held = Held::default();
-        let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
-        let mut components = Components::new();
+        let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92], ctk_scene::CornerCurve::SQUIRCLE);
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         components.push(Rows(held.clone()));
         let _ = crate::dispatch_pointer_event(&mut components, &hits, &mut shell, &[],
             PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [x, 50.], [400., 100.], 10_000_000), |_, _, _, _, _| false, |_, _| ());
@@ -4176,9 +4171,9 @@ fn a_hit_container_covers_its_children_without_being_a_target_and_children_must_
         }
     }
     let build = |escapes| {
-        let mut components = crate::Components::new();
+        let mut components = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         components.push(Bubble(escapes));
-        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [80., 40.], 1., 0.);
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [80., 40.], 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
         components.build_scene(&(), [80., 40.], 1., &mut assembly.splice_target());
         assembly
     };
@@ -4223,9 +4218,9 @@ fn the_wheel_goes_to_the_innermost_wheel_control_that_takes_it_then_the_innermos
     #[derive(Debug, PartialEq)]
     enum Took { Control, Area, Nothing }
     let wheel = |takes: bool, mut max: f32, y: f32| {
-        let mut components = crate::Components::new();
+        let mut components = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         components.push(Page { view: crate::ScrollView::new(crate::ScrollAreaKey(9)), takes });
-        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [100., 100.], 1., 0.);
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [100., 100.], 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
         components.build_scene(&(), [100., 100.], 1., &mut assembly.splice_target());
         match components.route_wheel(&mut max, &assembly.hits, &[], &crate::ScrollInput::new([50., y], [0., 30.], 1)) {
             Some(update) if update.ops.iter().any(|op| matches!(op, crate::UpdateOp::Effect(Effect::ScrollTo(crate::ScrollAreaKey(9), 30.)))) => Took::Area,
@@ -4252,8 +4247,8 @@ fn a_scheduled_deadline_wakes_the_window_once_fires_its_update_and_a_key_holds_o
         fn key(&self) -> u8 { 1 }
         fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
     }
-    let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
-    let mut components = Components::new();
+    let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92], ctk_scene::CornerCurve::SQUIRCLE);
+    let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     components.push(Quiet);
     let style = crate::TooltipCatalog::tooltip_style(&crate::DefaultTheme::dark(), crate::DefaultClass, crate::SurfaceTone::Opaque);
     components.schedule(7, Some((300, Update::intent(1))));
@@ -4275,7 +4270,7 @@ fn a_horizontal_scroll_offsets_hits_sideways_and_scrolls_by_wheel_and_drag_along
     use crate::{PaintCtx, SubtreeBuilder};
 
     let pool = crate::StableTransformPool::<u32>::new();
-    let mut out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([300.0, 200.0], 1.0, true, crate::InteractionSnapshot::empty());
+    let mut out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([300.0, 200.0], 1.0, true, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
     let scope = {
         let mut ctx = PaintCtx::from_builder(&mut out);
         ctx.with_scroll(&pool, crate::ScrollSpec { key: 1, viewport: Rect::new(0.0, 0.0, 200.0, 40.0), content_height: 500.0, offset_y: 60.0, axis: Axis::Horizontal },
@@ -4315,7 +4310,7 @@ fn horizontal_scroll_clips_and_projects_mounted_button_and_a11y_bounds() {
     let pool = crate::StableTransformPool::<u32>::new();
     let mount = crate::MountId::new(crate::WidgetId::next(), crate::MountGeneration::INITIAL);
     let mut out: SubtreeBuilder<crate::LocalHit, u8> =
-        SubtreeBuilder::new([300.0, 200.0], 1.0, true, crate::InteractionSnapshot::empty());
+        SubtreeBuilder::new([300.0, 200.0], 1.0, true, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
     let viewport = Rect::new(20.0, 10.0, 160.0, 34.0);
     let root = accesskit::NodeId(1);
     let partial_node = accesskit::NodeId(2);
@@ -4423,7 +4418,7 @@ fn acked_seq_holds_watermark_below_deferred_actions_until_they_settle() {
 #[test]
 fn button_paint_interactive_and_mounted_control_share_shaped_hit_geometry() {
     let theme = crate::DefaultTheme::dark();
-    let mut builder = SubtreeBuilder::<u32, u8>::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::default());
+    let mut builder = SubtreeBuilder::<u32, u8>::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::default(), ctk_scene::CornerCurve::SQUIRCLE);
     let mut ctx = crate::PaintCtx::from_builder(&mut builder);
     let sq = Rect::new(10.0, 10.0, 54.0, 54.0);
     crate::Button::new(crate::DefaultButtonClass::Standard, sq)
@@ -4448,7 +4443,7 @@ fn button_paint_interactive_and_mounted_control_share_shaped_hit_geometry() {
     assert_eq!(painted.radii, Radii::uniform(27.0));
     assert_eq!(painted.hit_shape(), crate::paint::MountedHitShape::Shaped(ShapeKind::Squircle, Radii::uniform(27.0)));
 
-    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0);
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
     let subtree = builder.finish_owned(1, 0u8);
     subtree.splice_into([0.0, 0.0], false, true, &mut assembly.splice_target(), |_| 0u8);
     let (scene, hits) = assembly.finalize([200.0, 200.0], 1, true, 0, &mut crate::PodDamageTracker::new(), &mut CompositorMotionState::new());
@@ -4468,14 +4463,14 @@ fn button_paint_interactive_and_mounted_control_share_shaped_hit_geometry() {
     assert_eq!(hits.hit_test([ci.x + 20.0, ci.y + 20.0]).map(|(_, t, _)| *t), Some(2));
     assert_eq!(hits.hit_test([ci.x + 1.0, ci.y + 1.0]), None);
 
-    let mut mb = SubtreeBuilder::<crate::LocalHit, u8>::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::default());
+    let mut mb = SubtreeBuilder::<crate::LocalHit, u8>::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::default(), ctk_scene::CornerCurve::SQUIRCLE);
     let mut mctx = crate::PaintCtx::from_builder(&mut mb);
     let local_hit = crate::LocalHit::probe(crate::MountId::new(crate::WidgetId::next(), crate::MountGeneration::INITIAL), 7);
     let spec = crate::paint::MountedFocus::Button.control(accesskit::NodeId(7), CursorIcon::Default);
     crate::paint::MountedControl { hit: local_hit, spec, shape: painted.hit_shape() }
         .bind(&mut mctx, 0u8, mounted_rect, Rect::new(0.0, 0.0, 200.0, 200.0))
         .expect("mounted shaped button");
-    let mut masm = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0);
+    let mut masm = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
     mb.finish_owned(1, 0u8).splice_into([0.0, 0.0], false, true, &mut masm.splice_target(), |_| 0u8);
     let (_, mhits) = masm.finalize([200.0, 200.0], 1, true, 0, &mut crate::PodDamageTracker::new(), &mut CompositorMotionState::new());
     assert_eq!(mhits.hit_test([mounted_rect.x + 27.0, mounted_rect.y + 27.0]).map(|(_, t, _)| *t), Some(local_hit));
@@ -4487,7 +4482,7 @@ fn surface_motion_scope_nests_stickily_and_substitutes_motion_stand_in() {
     use crate::{MotionStandIn, PaintCtx, SubtreeBuilder};
     use ctk_scene::{Color, DrawCmd, Radii, Rect};
 
-    let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty());
+    let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
     let rect = Rect::new(10.0, 20.0, 120.0, 90.0);
     let mut live_calls = 0usize;
     {
@@ -4545,7 +4540,7 @@ fn capture_displaced_subtree_flags_root_transform_moving() {
     use crate::{PaintCtx, StableTransformPool, SubtreeBuilder, SubtreeSpliceTarget};
     use ctk_scene::{ClipTree, DisplayList, EffectTree, ScrollTree, Size, TransformTree};
 
-    let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty());
+    let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
     let pool = StableTransformPool::new();
     let root = pool.id_for(1u32);
     out.push_root_transform(root);
@@ -4560,7 +4555,7 @@ fn capture_displaced_subtree_flags_root_transform_moving() {
         let mut effects = EffectTree::new();
         let mut scrolls = ScrollTree::new();
         let mut list = DisplayList::new(Size::new(200.0, 200.0), 1.0);
-        let mut hits = crate::OwnedHits::new();
+        let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = SubtreeSpliceTarget {
             transforms: &mut transforms, clips: &mut clips, effects: &mut effects, damage: &mut Vec::new(),
             scrolls: &mut scrolls, list: &mut list, hits: &mut hits, declared_scales: &mut Vec::new(),
@@ -4680,9 +4675,9 @@ fn contact_signal_and_press_surface_follow_tactile_press_rules() {
         }
     }
 
-    let mut comps = Components::new();
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(PressList { seen_pressed_tint: std::cell::Cell::new(false) });
-    let mut shell: WindowShell<(), (), Part, u8> = WindowShell::new(0, 0, [Part::Scroll; 3]);
+    let mut shell: WindowShell<(), (), Part, u8> = WindowShell::new(0, 0, [Part::Scroll; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let mut env = Env { accept_hold: false, show_item: true, item_disabled: false, version: 0 };
     let mut damage = PodDamageTracker::new();
     let mut ui_motion = CompositorMotionState::new();
@@ -4690,7 +4685,7 @@ fn contact_signal_and_press_surface_follow_tactile_press_rules() {
     let vp = [300.0, 300.0];
 
     let build = |comps: &mut Components<PressList>, env: &Env, damage: &mut PodDamageTracker, ui_motion: &mut CompositorMotionState, now_ns: u64, force_rebuild: bool| {
-        let mut assembly = SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         comps.build_selected(env, (vp, 1.0), now_ns, &mut assembly.splice_target(), |_| force_rebuild, |_, _, _| {});
         assembly.finalize(vp, 1, false, now_ns, damage, ui_motion)
     };
@@ -4879,9 +4874,9 @@ fn fixed_press_slots_isolate_new_stable_transforms_preserve_nested_children_and_
         }
     }
 
-    let mut comps = Components::new();
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(NestedHost { pool: StableTransformPool::new() });
-    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let mut env = Env { open_drawer: false, batch_press: 0 };
     let mut damage = PodDamageTracker::new();
     let mut ui_motion = CompositorMotionState::new();
@@ -4889,7 +4884,7 @@ fn fixed_press_slots_isolate_new_stable_transforms_preserve_nested_children_and_
 
     let build = |comps: &mut Components<NestedHost>, env: &Env, damage: &mut PodDamageTracker, ui_motion: &mut CompositorMotionState, now_ns: u64| {
         let tree = comps.get(&1).unwrap().pool.build_tree();
-        let mut assembly = SceneAssembly::new(tree, vp, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(tree, vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         comps.build_selected(env, (vp, 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
         assembly.finalize(vp, 1, false, now_ns, damage, ui_motion)
     };
@@ -4921,7 +4916,7 @@ fn fixed_press_slots_isolate_new_stable_transforms_preserve_nested_children_and_
     assert_eq!(ui_motion.declared_scales().len(), ctk_scene::PRESS_TRANSFORM_SLOTS);
     assert_eq!(capped.display_list.commands[ctk_scene::PRESS_TRANSFORM_SLOTS].transform(), TransformId::ROOT);
 
-    let standalone = SceneAssembly::standalone(vp, 1.0, |ctx| {
+    let standalone = SceneAssembly::standalone(vp, 1.0, ctk_scene::CornerCurve::SQUIRCLE, |ctx| {
         let r = Rect::new(0.0, 0.0, 40.0, 40.0);
         ctx.press_surface("standalone", r, Interaction::CONTACT, STYLE, |ctx, _| {
             ctx.declare(r).fill(Color::WHITE).finish();
@@ -5001,17 +4996,17 @@ fn press_keys_are_scoped_per_owner_and_reconcile_end_schedules_return_repaint() 
         }
     }
 
-    let mut comps = Components::new();
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(BrushOwner { id: 1, x: 10.0 });
     comps.push(BrushOwner { id: 2, x: 140.0 });
-    let mut shell: WindowShell<(), (), Part, u8> = WindowShell::new(0, 0, [Part::Scroll; 3]);
+    let mut shell: WindowShell<(), (), Part, u8> = WindowShell::new(0, 0, [Part::Scroll; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let mut env = Env { has_scroll: false };
     let mut damage = PodDamageTracker::new();
     let mut ui_motion = CompositorMotionState::new();
     let vp = [300.0, 140.0];
 
     let build = |comps: &mut Components<BrushOwner>, env: &Env, damage: &mut PodDamageTracker, ui_motion: &mut CompositorMotionState, now_ns: u64, force: bool| {
-        let mut assembly = SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         comps.build_selected(env, (vp, 1.0), now_ns, &mut assembly.splice_target(), |_| force, |_, _, _| {});
         assembly.finalize(vp, 1, false, now_ns, damage, ui_motion)
     };
@@ -5075,8 +5070,7 @@ fn press_keys_are_scoped_per_owner_and_reconcile_end_schedules_return_repaint() 
 #[test]
 fn fixed_capture_cursor_policy_applies_to_hovering_sources_only() {
     let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
-        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
-    );
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)], ctk_scene::CornerCurve::SQUIRCLE);
     let mouse = PointerSource::Mouse { button: MouseButton::Primary };
     let pen = PointerSource::Pen { tool_id: 1 };
     let touch = PointerSource::Touch { id: 1 };
@@ -5115,13 +5109,13 @@ fn fixed_capture_cursor_policy_applies_to_hovering_sources_only() {
 
 #[test]
 fn hit_touch_only_and_hit_non_touch_survive_retained_splicing() {
-    let mut b = SubtreeBuilder::<u8, u8>::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::default());
+    let mut b = SubtreeBuilder::<u8, u8>::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::default(), ctk_scene::CornerCurve::SQUIRCLE);
     {
         let mut ctx = crate::PaintCtx::from_builder(&mut b);
         ctx.hit_touch_only(Rect::new(0.0, 40.0, 48.0, 48.0), 1);
         ctx.hit_non_touch(Rect::new(0.0, 54.0, 20.0, 20.0), 2);
     }
-    let mut asm = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0);
+    let mut asm = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
     b.finish_owned(1, 0u8).splice_into([0.0, 0.0], false, true, &mut asm.splice_target(), |_| 0u8);
     let (scene, hits) = asm.finalize([200.0, 200.0], 1, true, 0, &mut crate::PodDamageTracker::new(), &mut CompositorMotionState::new());
 
@@ -5272,7 +5266,7 @@ fn page_stack_slide_opacity_fade_and_cached_translation_run_with_zero_rebuilds_a
     let sheet_builds = Rc::new(Cell::new(0));
     let sibling_builds = Rc::new(Cell::new(0));
 
-    let mut comps = Components::new();
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(Comp::Menu { pool: StableTransformPool::new(), builds: menu_builds.clone(), pane });
     comps.push(Comp::Badge { builds: badge_builds.clone(), rect: badge });
     comps.push(Comp::Sheet { pool: StableTransformPool::new(), builds: sheet_builds.clone(), rect: sheet_rect });
@@ -5285,7 +5279,7 @@ fn page_stack_slide_opacity_fade_and_cached_translation_run_with_zero_rebuilds_a
 
     let build_frame = |comps: &mut Components<Comp>, damage: &mut PodDamageTracker, ui_motion: &mut CompositorMotionState, comp_motion: &mut CompositorMotionState, env: Env, now_ns: u64, force_full: bool| {
         damage.begin_frame();
-        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         comps.build_selected(
             &env,
             (viewport, 1.0),
@@ -5439,12 +5433,12 @@ fn page_stack_slide_settles_with_a_taller_or_wider_old_page_fully_out_of_a_small
     };
 
     for vertical in [true, false] {
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(Pages { pool: StableTransformPool::new(), vertical });
         let mut damage = PodDamageTracker::new();
         let mut motion = CompositorMotionState::new();
         let mut build = |comps: &mut Components<Pages>, frame: (u64, f32), now_ns: u64| {
-            let mut assembly = SceneAssembly::new(TransformTree::new(), VIEWPORT, 1.0, 0.0);
+            let mut assembly = SceneAssembly::new(TransformTree::new(), VIEWPORT, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             comps.build_selected(&frame, (VIEWPORT, 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
             let scene = assembly.finalize(VIEWPORT, 1, false, now_ns, &mut damage, &mut motion).0;
             let mut compositor = CompositorMotionState::new();
@@ -5534,7 +5528,7 @@ fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() 
 
     let builds = Rc::new(Cell::new(0));
     let pool = Rc::new(StableTransformPool::<u64>::new());
-    let mut comps = Components::new();
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(MenuComp { pool: pool.clone(), builds: builds.clone(), pane });
     let elevation = Tokens::dark().elevation;
     let mut damage = PodDamageTracker::new();
@@ -5545,7 +5539,7 @@ fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() 
 
     let build_frame = |comps: &mut Components<MenuComp>, damage: &mut PodDamageTracker, ui_motion: &mut CompositorMotionState, comp_motion: &mut CompositorMotionState, env: &Env, force_full: bool| {
         damage.begin_frame();
-        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         comps.build_selected(
             env,
             (viewport, 1.0),
@@ -5666,7 +5660,7 @@ fn offscreen_focus_registration_applies_to_popovers_only_and_uses_scroll_binding
     let hit = LocalHit::probe(MountId::new(WidgetId::next(), MountGeneration::INITIAL), 7);
     let spec = MountedFocus::Button.control(accesskit::NodeId(99), ctk_scene::CursorIcon::Pointer);
 
-    let mut modal_tree: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new([400.0, 300.0], 1.0, false, crate::InteractionSnapshot::empty());
+    let mut modal_tree: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new([400.0, 300.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
     {
         let mut ctx = PaintCtx::from_builder(&mut modal_tree);
         ctx.with_focus_scope(FocusScopeId::modal(accesskit::NodeId(5)), FocusScopeKind::ModalDialog, |ctx| {
@@ -5681,7 +5675,7 @@ fn offscreen_focus_registration_applies_to_popovers_only_and_uses_scroll_binding
     modal_tree.finish(1, None, Rect::ZERO, false, |_| 1).emit_focus_entries_with(|entry, _| modal_entries.push(entry));
     assert!(modal_entries.is_empty(), "modal dialogs must not register offscreen controls early");
 
-    let mut pop_tree: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new([400.0, 300.0], 1.0, false, crate::InteractionSnapshot::empty());
+    let mut pop_tree: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new([400.0, 300.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
     {
         let mut ctx = PaintCtx::from_builder(&mut pop_tree);
         ctx.with_focus_scope(FocusScopeId::popover(11), FocusScopeKind::Popover, |ctx| {
@@ -5790,7 +5784,7 @@ fn hold_drag_and_hold_targets_dispatch_long_press_when_move_or_up_beats_timer_ti
     }
 
     let vp = [390.0, 844.0];
-    let mut hits = OwnedHits::new();
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push(Rect::new(20.0, 20.0, 140.0, 140.0), true, None, 1, TILE);
     hits.push(Rect::new(20.0, 170.0, 140.0, 32.0), true, None, 1, TITLE);
     let tip = crate::style::TooltipCatalog::tooltip_style(
@@ -5801,9 +5795,9 @@ fn hold_drag_and_hold_targets_dispatch_long_press_when_move_or_up_beats_timer_ti
     let t0 = 1_000_000_000u64;
     let ms = 1_000_000u64;
 
-    let mut comps = Components::new();
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(GalleryMock::default());
-    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
     let send = |comps: &mut Components<GalleryMock>, shell: &mut WindowShell<(), (), u8, u8>, phase, pos, at| {
         let ev = PointerEvent::touch(1, phase, pos, vp, at).with_device_ns(at);
         dispatch_pointer_event(comps, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ())
@@ -5825,9 +5819,9 @@ fn hold_drag_and_hold_targets_dispatch_long_press_when_move_or_up_beats_timer_ti
     );
 
     for (target, pos) in [(TILE, [90.0, 90.0]), (TITLE, [90.0, 185.0])] {
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(GalleryMock::default());
-        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let _ = send(&mut comps, &mut shell, PointerPhase::Down, pos, t0);
         let up_out = send(&mut comps, &mut shell, PointerPhase::Up, pos, t0 + crate::LONG_PRESS_NS + 5 * ms);
         assert_eq!(up_out.intents_vec(), vec![Event::LongPress(target)]);
@@ -5889,15 +5883,15 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
         }
     }
 
-    let mut hits = OwnedHits::new();
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push(Rect::new(0.0, 0.0, 300.0, 200.0), true, None, 1, 1);
     hits.push(Rect::new(320.0, 0.0, 200.0, 200.0), true, None, 1, 2);
     hits.push(Rect::new(0.0, 220.0, 200.0, 60.0), true, None, 1, 3);
 
     let run_pair = |policy: DoubleClickPolicy, vp: [f32; 2], s1: PointerSource, p1: [f32; 2], d1: u64, u1: u64, s2: PointerSource, p2: [f32; 2], d2: u64, u2: u64, ui_now: Option<u64>| -> Vec<ClickAct> {
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(TapMock);
-        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
         assert!(!shell.set_window_chrome(&mut comps, WindowChromeState { double_click: policy, ..Default::default() }));
         let mut send = |src, phase, pos, dev_ns| {
             let now = ui_now.unwrap_or(dev_ns);
@@ -5994,9 +5988,9 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
     );
 
     {
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(TapMock);
-        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
         let vp = [400.0, 800.0];
         let send = |comps: &mut Components<TapMock>, shell: &mut WindowShell<(), (), u8, u8>, src, phase, pos, t| {
             let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);

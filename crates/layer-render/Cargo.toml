@@ -7,8 +7,12 @@ description = "Minimal backend-neutral render packets for Layer"
 license.workspace = true
 
 [dependencies]
+display-geometry = { path = "../display-geometry" }
 layer-core = { path = "../layer-core" }
 web-time = "1.1.0"
+
+[build-dependencies]
+display-geometry = { path = "../display-geometry" }
 
 [lib]
 path = "src/lib.rs"

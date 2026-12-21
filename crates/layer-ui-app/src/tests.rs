@@ -2233,8 +2233,8 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     let body = first.bounds.rect;
     assert_eq!(body.width, 320., "280px native content plus the widget margins and padding");
     let toward = if body.y >= first.opener.max_y() { body.y - 2. } else { body.max_y() + 2. };
-    assert!(first.contains([pointer.x + pointer.width * 0.5, toward]));
-    assert!(!first.contains([body.x, body.y]));
+    assert!(first.contains([pointer.x + pointer.width * 0.5, toward], view.scene.hit_regions.corner_curve()));
+    assert!(!first.contains([body.x, body.y], view.scene.hit_regions.corner_curve()));
     assert!(body.x >= 6. && body.max_x() <= viewport[0] - 6.);
     host.record_submitted_scene(1);
     host.ack_scene_presented(1);
@@ -2253,7 +2253,7 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     }
     let field = popup_tree.nodes.iter().find(|(_, n)| n.author_id() == Some("tool-setting-hardness@pressure")).expect("editable pressure amount").1.bounds().unwrap();
     let point = [(field.x0 + field.x1) as f32 * 0.5, (field.y0 + field.y1) as f32 * 0.5];
-    assert!(first.bounds.contains(point) && click(&mut host, point, 4).consumed);
+    assert!(first.bounds.contains(point, view.scene.hit_regions.corner_curve()) && click(&mut host, point, 4).consumed);
     assert!(host.ime_state().enabled);
     let key = |sym, text: &str| KeyPress { keysym: sym, utf8: text.into(), modifiers: KeyModifiers::default() };
     host.key_event(&key(0x33, "3"), 6);
@@ -5112,7 +5112,7 @@ fn scroll_container_selection_matches_paint_order_and_skips_non_scrollable_overl
     let h3 = reg_scroll(keys[2], Panel::ToolSettings, crate::panel_ctx::scroll_keys::TOOL_SETTINGS, 0.0);
     let parts = crate::targets::ScenePartTables(parts.snapshot());
 
-    let mut hits = crate::hit::SceneHits::new();
+    let mut hits = crate::hit::SceneHits::new(layer_ui::CAPY_CORNER_CURVE);
     let shared_rect = ctk_scene::Rect::new(100.0, 100.0, 200.0, 300.0);
     hits.push_scroll_viewport(shared_rect, s1, keys[0], h1);
     hits.push_scroll_viewport(shared_rect, s2, keys[1], h2);
@@ -8486,9 +8486,9 @@ fn menu_bar_pointer_follows_each_opener_without_shifting_menu_rows() {
         assert!(scene.display_list.commands.iter().any(|c| matches!(c,
             ctk_scene::DrawCmd::Popover { outline, .. } if outline.pointer.is_some_and(|p| p.bounds().contains(point))
         )), "the actual popup scene must point to {opener}");
-        assert!(scene.hit_regions.menu().unwrap().contains(point));
+        assert!(scene.hit_regions.menu().unwrap().contains(point, scene.hit_regions.corner_curve()));
         let neighboring_opener = [point[0] + 35., point[1]];
-        assert!(!scene.hit_regions.menu().unwrap().contains(neighboring_opener), "the shadow must pass input to the neighboring opener");
+        assert!(!scene.hit_regions.menu().unwrap().contains(neighboring_opener, scene.hit_regions.corner_curve()), "the shadow must pass input to the neighboring opener");
         h.host.popup_pointer_motion(point, 0);
         let result = h.host.popup_pointer_click([body.x + row.x + 4., body.y + row.max_y() - 1.]);
         assert!(result.ui_actions().any(|a| *a == action));
@@ -10505,15 +10505,16 @@ fn layer_opacity_popover_binds_only_the_current_mount_layer_and_owner_receipt() 
     let receipt = publish(&mut host, &mut snap, ctk::hash_key(mount), 2).expect("matching mounted layer opens its opacity number");
     assert!(!receipt.consume_outside);
     let tree = host.build_accessibility_tree();
+    let curve = layer_ui::CAPY_CORNER_CURVE;
     let in_popup = |name| tree.nodes.iter().filter(move |(_, node)| node.author_id() == Some(name)
-        && node.bounds().is_some_and(|r| receipt.bounds.contains([((r.x0+r.x1)*0.5) as f32, ((r.y0+r.y1)*0.5) as f32])));
+        && node.bounds().is_some_and(|r| receipt.bounds.contains([((r.x0+r.x1)*0.5) as f32, ((r.y0+r.y1)*0.5) as f32], curve)));
     assert_eq!(in_popup("layer-opacity").count(), 1);
     let slider = in_popup("layer-opacity-slider").next().unwrap().0;
     let mut parts = 0;
     for (rect, hit) in host.latest_layout().hits.iter().filter(|(_, hit)| hit.mount == mount) {
         if matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::Slider { id: crate::SliderId::LayerOpacity(id), .. }
             | PanelPart::NumericReadout { id: crate::SliderId::LayerOpacity(id), .. })) if id == layer) {
-            assert!(receipt.bounds.contains([rect.x+rect.width*0.5, rect.y+rect.height*0.5]));
+            assert!(receipt.bounds.contains([rect.x+rect.width*0.5, rect.y+rect.height*0.5], curve));
             parts += 1;
         }
     }
@@ -21859,7 +21860,7 @@ fn color_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() {
             scale.corner_radius()
         );
         let expected_inner_h = add_r.height - 2.0 * scaled_m.drawer.palette_tile_inset;
-        let expected_add_radius = layer_ui::squircle_radius(scaled_m.radius.control * layer_ui::CORNER_FIT + 3.0);
+        let expected_add_radius = layer_ui::squircle_radius(scaled_m.radius.control * layer_ui::LEGACY_CSS_CORNER_FIT + 3.0);
         assert!(
             built.scene.display_list.commands.iter().any(|c| match c {
                 DrawCmd::QuadSdf { rect, radii, transform, .. } => {

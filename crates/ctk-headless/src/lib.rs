@@ -282,7 +282,7 @@ mod tests {
         use ctk_scene::{HitRegionBuilder, Rect};
 
         let shared = Arc::new(RuntimeCore::default());
-        let mut hits = HitRegionBuilder::new();
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
         hits.push(Rect::new(0.0, 0.0, 300.0, 300.0), true, None);
         shared.ui.set_hit_regions(hits.build());
         let (ready, controller, ui_rx, thread) = spawn_test_shell(shared);

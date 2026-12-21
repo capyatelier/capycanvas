@@ -179,8 +179,14 @@ fn scene_and_render_dependency_boundaries() {
     let packages = load_workspace_deps();
 
     assert!(
-        packages["ctk-scene"].normal.is_empty(),
-        "ctk-scene must have zero normal dependencies, found {:?}",
+        packages["display-geometry"].normal.is_empty(),
+        "display-geometry must have zero normal dependencies, found {:?}",
+        packages["display-geometry"].normal
+    );
+    assert_eq!(
+        packages["ctk-scene"].normal,
+        vec!["display-geometry".to_owned()],
+        "ctk-scene may depend only on display-geometry, found {:?}",
         packages["ctk-scene"].normal
     );
 

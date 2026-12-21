@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use accesskit::{Node, NodeId};
 use ctk_scene::{
-    ClipId, ClipNode, Color, CursorIcon, CustomDraw, DrawCmd, EffectId, FillQuad, FillStyle,
+    ClipId, ClipNode, Color, CornerCurve, CursorIcon, CustomDraw, DrawCmd, EffectId, FillQuad, FillStyle,
     FontFamilyKind, GlassContrast, GlassMode, IconId, PolylineVertex, Radii, Rect, ScrollId, ScrollNode,
     ShadowCutout, ShapeKind, Size, StrokeAlign, SyncedScrollOffset, TextAlign, TextMeasureRequest,
     TextRun, TextTruncate, TextWrap, TransformId,
@@ -283,6 +283,8 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             transitions: None, now_ns: 0, last_control_key: None, focus_scope: (crate::FocusScopeId::ROOT, crate::FocusScopeKind::Root), entering: false, surface_scale: 1.0,
         }
     }
+
+    pub fn corner_curve(&self) -> CornerCurve { self.out.hits.corner_curve() }
 
     pub fn with_measurer(mut self, measurer: &'a RefCell<CachedTextMeasurer>) -> Self {
         self.measurer = Some(measurer);
@@ -1625,7 +1627,7 @@ mod tests {
     #[test]
     fn glass_rail_emits_command_and_stays_in_parent_surface() {
         let pool = StableTransformPool::new();
-        let scene = crate::SceneAssembly::standalone([390.0, 844.0], 2.0, |ctx| {
+        let scene = crate::SceneAssembly::standalone([390.0, 844.0], 2.0, CornerCurve::SQUIRCLE, |ctx| {
             let root = ctx.alloc_transform(&pool, "root", [8.0, 0.0], [1.0, 1.0]);
             ctx.with_transform(root, |ctx| {
                 let thumb = ctx.alloc_transform(&pool, "thumb", [0.0, -50.0], [1.0, 1.0]);

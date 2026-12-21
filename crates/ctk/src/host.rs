@@ -191,10 +191,10 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
         self
     }
 
-    pub fn new(header_key: O, popup_key: O, window_controls: [T; 3]) -> Self {
+    pub fn new(header_key: O, popup_key: O, window_controls: [T; 3], corner_curve: ctk_scene::CornerCurve) -> Self {
         Self {
             motion: CompositorMotionState::new(),
-            popups: PopupStack::new(),
+            popups: PopupStack::new(corner_curve),
             window_chrome: WindowChromeInteraction::new(),
             epochs: ShellEpochs::default(),
             last_viewport: [1200.0, 900.0],

@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn double_click_arc_resets_the_proof_control() {
         let mut panel = ProofPanel::default();
-        let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
+        let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(layer_ui::CAPY_CORNER_CURVE), crate::targets::ScrollBindings::default());
         let mut pctx = crate::panels::PanelEventCtx {
             panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, phone_active: false, snapshot: None, live_snapshot: None,
             hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, outer_scroll: None, scale: 1.0, next_action_seq: &mut seq, bubbles: &mut bubbles,

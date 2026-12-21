@@ -196,7 +196,7 @@ mod tests {
             SegmentedItem { label: Some("RGB"), icon: None, selected: true, state: Interaction::NONE },
             SegmentedItem { label: Some("HSL"), icon: None, selected: false, state: Interaction::NONE },
         ];
-        let mut builder: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 40.0], 1.0, false, crate::InteractionSnapshot::empty());
+        let mut builder: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 40.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder);
         let mut seen = 0;
         SegmentedControl { class: DefaultClass, rect: Rect::new(0.0, 0.0, 160.0, 28.0), items: &items }
@@ -214,7 +214,7 @@ mod tests {
             SegmentedItem { label: Some("C"), icon: None, selected: false, state: Interaction::NONE },
         ];
         let mut builder: SubtreeBuilder<(), ()> =
-            SubtreeBuilder::new([200.0, 120.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([200.0, 120.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder);
         let mut rects = Vec::new();
         SegmentedControl { class: DefaultClass, rect: Rect::new(0.0, 0.0, 150.0, 26.0), items: &items }

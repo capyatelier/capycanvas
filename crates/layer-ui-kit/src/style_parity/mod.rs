@@ -110,7 +110,7 @@ impl Ctx {
 pub(super) type Get = fn(&Ctx) -> V;
 
 pub(super) fn n(v: f32) -> V { V::N(v) }
-pub(super) fn fit(px: f32) -> f32 { px * layer_ui::CORNER_FIT }
+pub(super) fn fit(px: f32) -> f32 { px * layer_ui::LEGACY_CSS_CORNER_FIT }
 pub(super) fn eff(radius: f32, shape: ctk_scene::ShapeKind) -> f32 {
     if shape == ctk_scene::ShapeKind::Squircle { fit(radius) } else { radius }
 }

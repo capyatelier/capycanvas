@@ -1,6 +1,6 @@
 use crate::motion::DirectScrollTarget;
 use ctk_scene::{
-    CursorIcon, HitMask, HitPointerFilter, HitRegionBuilder, HitTestRegions, NodeId, Radii, Rect, ScrollId, ScrollOffset,
+    CornerCurve, CursorIcon, HitMask, HitPointerFilter, HitRegionBuilder, HitTestRegions, NodeId, Radii, Rect, ScrollId, ScrollOffset,
     ShapeKind,
 };
 
@@ -152,10 +152,10 @@ impl HitTargeting {
     }
 }
 
-impl<T> Default for HitRegistry<T> {
-    fn default() -> Self {
+impl<T> HitRegistry<T> {
+    pub(crate) fn new(curve: CornerCurve) -> Self {
         Self {
-            regions: HitRegionBuilder::new(),
+            regions: HitRegionBuilder::new(curve),
             cursors: Vec::new(),
             scroll_viewports: Vec::new(),
             targeting: Vec::new(),
@@ -165,11 +165,9 @@ impl<T> Default for HitRegistry<T> {
             active_bounds: None,
         }
     }
-}
 
-impl<T> HitRegistry<T> {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn corner_curve(&self) -> CornerCurve {
+        self.regions.corner_curve()
     }
 
     pub fn clear(&mut self) {
@@ -363,7 +361,7 @@ impl<T> HitRegistry<T> {
             .zip(self.cursors.iter())
             .zip(self.targets.iter().zip(&self.targeting))
             .rev()
-            .find_map(|((r, &cursor), (t, targeting))| (targeting.targets(true) && r.contains(point)).then(|| f(r.id, &r.rect, cursor, t))?)
+            .find_map(|((r, &cursor), (t, targeting))| (targeting.targets(true) && r.contains(point, self.corner_curve())).then(|| f(r.id, &r.rect, cursor, t))?)
     }
 
     fn hit_test_scrolled_with<'a, R>(
@@ -390,7 +388,7 @@ impl<T> HitRegistry<T> {
                     Some((_, Some(off))) => (off.shift(r.rect), off.delta_y),
                     _ => (r.rect, 0.0),
                 };
-                r.contains_at(rect, point)
+                r.contains_at(rect, point, self.corner_curve())
                     .then(|| map(r.id, t, rect, cursor, delta_y))?
             })
     }
@@ -432,7 +430,7 @@ impl<T> HitRegistry<T> {
                 Some(region)
             })
             .collect();
-        HitTestRegions::from_vec(clipped)
+        HitTestRegions::from_vec(clipped).with_corner_curve(self.corner_curve())
     }
 }
 
@@ -445,12 +443,6 @@ pub struct RoutedHit<T, O> {
 #[derive(Clone, Debug)]
 pub struct OwnedHits<T, O> {
     inner: HitRegistry<RoutedHit<T, O>>,
-}
-
-impl<T, O> Default for OwnedHits<T, O> {
-    fn default() -> Self {
-        Self { inner: HitRegistry::new() }
-    }
 }
 
 impl<T, O> OwnedHits<T, O> {
@@ -467,8 +459,12 @@ impl<T, O> OwnedHits<T, O> {
         }).collect())
     }
 
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(curve: CornerCurve) -> Self {
+        Self { inner: HitRegistry::new(curve) }
+    }
+
+    pub fn corner_curve(&self) -> CornerCurve {
+        self.inner.corner_curve()
     }
 
     pub fn clear(&mut self) {
@@ -634,7 +630,7 @@ impl<T, O> OwnedHits<T, O> {
     }
 
     pub fn caption_beneath(&self, point: [f32; 2]) -> bool {
-        self.inner.regions.iter().any(|r| r.window_part == Some(ctk_scene::WindowPart::Caption) && r.contains(point))
+        self.inner.regions.iter().any(|r| r.window_part == Some(ctk_scene::WindowPart::Caption) && r.contains(point, self.inner.corner_curve()))
     }
 
     pub fn hit_test_owned(&self, point: [f32; 2]) -> Option<(NodeId, O, &T, Rect)>

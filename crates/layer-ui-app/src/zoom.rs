@@ -148,7 +148,7 @@ pub(crate) fn build(
             out.record_damage(popover.menu.surface.outline.bounds());
             popover.paint_surface(out);
             let surface = reg(table, mount, WorkspacePart::ZoomSurface);
-            popover.menu.surface.outline.input_rects(|rect| { out.hit_unconditional(rect, surface); });
+            popover.menu.surface.outline.input_rects(out.corner_curve(), |rect| { out.hit_unconditional(rect, surface); });
             let body = popover.menu.viewport;
             let scroll_key = zoom.scroll.key();
             let spec = ScrollSpec {

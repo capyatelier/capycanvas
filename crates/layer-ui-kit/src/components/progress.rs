@@ -105,9 +105,9 @@ mod tests {
         let rect = Rect::new(10.0, 20.0, 200.0, Progress::height(&theme, SurfaceTone::Opaque));
         let mounted = |amount| {
             let progress = Progress::for_request(&DocumentRequest::Open, &localization, amount);
-            let mut comps = Components::new();
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.push(Probe(Some(progress.clone()), rect));
-            let mut assembly = SceneAssembly::new(TransformTree::new(), [240.0, 80.0], 1.0, 0.0);
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [240.0, 80.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             comps.build_scene(&theme, [240.0, 80.0], 1.0, &mut assembly.splice_target());
             let title = assembly.list.commands.iter().find_map(|cmd| match cmd { DrawCmd::TextRun(run) => Some(run.text.to_string()), _ => None });
             assert_eq!(title.as_deref(), Some(localization.text(layer_ui::MessageId::COMMON_OPENING_FILES).as_ref()));

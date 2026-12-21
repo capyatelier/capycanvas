@@ -2265,11 +2265,11 @@ mod tests {
 
     fn capture_at_scale<R>(size: [f32; 2], scale: f32, f: impl FnOnce(&mut PaintCtx<'_, (), u8>) -> R) -> (R, Vec<DrawCmd>) {
         let mut out = None;
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(PaintProbe(Some(|ctx: &mut PaintCtx<'_, (), u8>| {
             out = Some(f(ctx));
         })));
-        let mut assembly = SceneAssembly::new(TransformTree::new(), size, scale, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), size, scale, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = assembly.splice_target();
         comps.build_scene(&(), size, scale, &mut target);
         (out.unwrap(), assembly.list.commands)
@@ -2712,10 +2712,10 @@ mod tests {
         }
 
         let run = |state: Interaction, reduced: bool| {
-            let mut comps = Components::new();
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.set_reduced_motion(reduced);
             comps.push(Probe { theme: &theme, choice: &choice, colors, tile, recorded: Default::default() });
-            let mut asm = SceneAssembly::new(TransformTree::new(), [120.0, 120.0], 1.0, 0.0);
+            let mut asm = SceneAssembly::new(TransformTree::new(), [120.0, 120.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             comps.build_selected(&state, ([120.0, 120.0], 1.0), 10_000_000, &mut asm.splice_target(), |_| true, |_, _, _| {});
             let mut motion = CompositorMotionState::new();
             let (scene, _) = asm.finalize([120.0, 120.0], 1, true, 10_000_000, &mut PodDamageTracker::new(), &mut motion);

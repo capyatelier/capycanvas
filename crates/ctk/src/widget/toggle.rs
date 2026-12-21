@@ -73,7 +73,7 @@ mod tests {
         assert_ne!(selected.track_fill, rest.track_fill);
         assert_ne!(disabled.knob_fill, rest.knob_fill);
 
-        let mut builder: SubtreeBuilder<(), ()> = SubtreeBuilder::new([100.0, 40.0], 1.0, false, crate::InteractionSnapshot::empty());
+        let mut builder: SubtreeBuilder<(), ()> = SubtreeBuilder::new([100.0, 40.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder);
         ToggleSwitch { class: DefaultClass, rect: Rect::new(4.0, 4.0, 40.0, 20.0), on: true, state: Interaction::NONE }
             .paint(&mut ctx, &theme);
@@ -85,7 +85,7 @@ mod tests {
         let theme = DefaultTheme::dark();
         let fast = theme.tokens.motion.fast.as_nanos() as u64;
         let paint = |transitions: &std::cell::RefCell<crate::ControlTransitions<u32>>, on: bool, now_ns: u64| {
-            let mut builder: SubtreeBuilder<(), u32> = SubtreeBuilder::new([100.0, 40.0], 1.0, false, crate::InteractionSnapshot::empty());
+            let mut builder: SubtreeBuilder<(), u32> = SubtreeBuilder::new([100.0, 40.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(transitions, now_ns);
             ctx.set_transition_key(7, Interaction::NONE);
             ToggleSwitch { class: DefaultClass, rect: Rect::new(4.0, 4.0, 40.0, 20.0), on, state: Interaction::NONE }.paint(&mut ctx, &theme);

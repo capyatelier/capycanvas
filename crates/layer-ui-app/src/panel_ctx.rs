@@ -637,7 +637,7 @@ impl<'a> PanelContentContext<'a> {
         self.paint.record_damage(outline.bounds());
         self.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: outline, consume_outside });
         let hit = self.register_part(PanelPart::Local { key });
-        outline.input_rects(|rect| self.paint.hit_raw_cursor(rect, None, CursorIcon::Default, hit));
+        outline.input_rects(self.paint.corner_curve(), |rect| self.paint.hit_raw_cursor(rect, None, CursorIcon::Default, hit));
     }
     pub fn with_overlay(&mut self, paint: impl FnOnce(&mut Self)) {
         let scope = self.paint.begin_overlay();

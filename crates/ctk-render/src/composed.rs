@@ -857,7 +857,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
     out.elevated.extend(splits.into_iter().map(|split_idx| ElevatedLayerMasks { split_idx, masks: Vec::new() }));
     let scale = scene.display_list.scale.max(0.1);
     let viewport = Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32);
-    resolve_scene_clips(scene, scale, &mut out.clips);
+    resolve_scene_clips(scene, scale, None, &mut out.clips);
     let (mut layer, mut covered) = (0usize, false);
 
     for (cmd_idx, cmd) in scene.display_list.commands.iter().enumerate() {

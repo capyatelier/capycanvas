@@ -52,11 +52,11 @@ impl<F: FnOnce(&mut ctk::PaintCtx<'_, (), u8>)> ctk::Component for PaintProbe<F>
 #[cfg(test)]
 pub(crate) fn capture<R>(size: [f32; 2], f: impl FnOnce(&mut ctk::PaintCtx<'_, (), u8>) -> R) -> (R, Vec<ctk_scene::DrawCmd>) {
     let mut out = None;
-    let mut comps = ctk::Components::new();
+    let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(PaintProbe(Some(|ctx: &mut ctk::PaintCtx<'_, (), u8>| {
         out = Some(f(ctx));
     })));
-    let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), size, 1.0, 0.0);
+    let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), size, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
     let mut target = assembly.splice_target();
     comps.build_scene(&(), size, 1.0, &mut target);
     (out.unwrap(), assembly.list.commands)

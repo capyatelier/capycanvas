@@ -83,7 +83,7 @@ mod tests {
         assert!(long[1] > short[1]);
         let rect = Rect::new(40.0, 200.0, long[0], long[1]);
         let mut out: SubtreeBuilder<(), ()> =
-            SubtreeBuilder::new([800.0, 600.0], 1.0, false, InteractionSnapshot::empty());
+            SubtreeBuilder::new([800.0, 600.0], 1.0, false, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         ToastBanner {
             class: DefaultToastClass::Info,
             rect,

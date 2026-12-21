@@ -26,15 +26,16 @@ where
     C::Target: Clone + Default + PartialEq + Hash,
 {
     pub fn new(components: impl IntoIterator<Item = C>, update: ComponentUpdate<C>) -> Self {
-        let mut mounted = Components::new();
+        let curve = ctk_scene::CornerCurve::SQUIRCLE;
+        let mut mounted = Components::new(curve);
         for component in components {
             mounted.push(component);
         }
         let controls = [C::Target::default(), C::Target::default(), C::Target::default()];
         Self {
             components: mounted,
-            shell: WindowShell::new(C::Key::default(), C::Key::default(), controls),
-            hits: OwnedHits::new(),
+            shell: WindowShell::new(C::Key::default(), C::Key::default(), controls, curve),
+            hits: OwnedHits::new(curve),
             damage: PodDamageTracker::default(),
             update,
             ui_font: None,
@@ -131,7 +132,7 @@ where
     }
 
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<()> {
-        let mut assembly = SceneAssembly::new(TransformTree::new(), vp, scale, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), vp, scale, 0.0, self.components.corner_curve());
         self.components.build_selected(&(), (vp, scale), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
         let mut motion = CompositorMotionState::new();
         let (scene, hits) = assembly.finalize(vp, 0, false, now_ns, &mut self.damage, &mut motion);

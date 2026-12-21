@@ -973,11 +973,11 @@ mod tests {
         assert_eq!(mixed_samples.len(), 1);
         assert_eq!(mixed_samples[0].event_ns, checked_event_ns(10_008.0).unwrap());
 
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(Tile::default());
-        let mut hits = OwnedHits::new();
+        let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
         hits.push(Rect::new(0.0, 0.0, 200.0, 200.0), true, None, 1, 1);
-        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
         for s in down_samples.into_iter().chain(move_samples).chain(mixed_samples) {
             let ev = PointerEvent::from_source(
                 PointerSource::Touch { id: s.pointer_id as u64 },
@@ -1071,11 +1071,11 @@ mod tests {
         }
 
         let dispatch_samples = |samples: Vec<WebTouchSample>| -> (usize, usize) {
-            let mut comps = Components::new();
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.push(Tile::default());
-            let mut hits = OwnedHits::new();
+            let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
             hits.push(Rect::new(0.0, 0.0, 200.0, 200.0), true, None, 1, 1);
-            let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+            let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
             for s in samples {
                 let ev = PointerEvent::from_source(
                     PointerSource::Touch { id: s.pointer_id as u64 },

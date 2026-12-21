@@ -6,7 +6,7 @@ use std::sync::{
 
 use etagere::{AtlasAllocator, size2};
 use ctk_scene::{
-    CustomDraw, CustomNodeId, CustomParams, DamageTracker, DrawCmd, FillStyle,
+    CornerCurve, CustomDraw, CustomNodeId, CustomParams, DamageTracker, DrawCmd, FillStyle,
     PixelRect, Radii, Rect, SceneTransaction, ShapeKind, StrokeAlign, f32_key,
 };
 
@@ -540,6 +540,7 @@ impl QuadBlend {
 pub(crate) fn resolve_scene_clips(
     tx: &SceneTransaction,
     scale: f32,
+    curve: Option<CornerCurve>,
     out: &mut Vec<Option<CachedClip>>,
 ) {
     out.clear();
@@ -556,7 +557,7 @@ pub(crate) fn resolve_scene_clips(
                 let r = radii.scale(scale).clamped(cr.width, cr.height).0;
                 let is_int = is_int_rect(cr);
                 let shape = normalize_clip_shape(shape);
-                let safe_inner = hollow_interior_rect(cr, r, 0.0, shape, 1.0, 1.0);
+                let safe_inner = curve.and_then(|c| hollow_interior_rect(cr, r, 0.0, shape, c, 1.0, 1.0));
                 CachedClip { rect: cr, radii: r, shape, is_int, safe_inner }
             });
         out.push(entry);
@@ -1212,6 +1213,7 @@ impl UiRenderer {
                     clamped_r,
                     if has_border { bw_px } else { 0.0 },
                     shape,
+                    self.pipelines.host.corner_curve(),
                     12.0,
                     512.0,
                 )
@@ -1536,7 +1538,7 @@ impl UiRenderer {
                 }
             }
             (false, false) => {
-                if let Some(hole) = hollow_interior_rect(px_bounds, r, 0.0, shape, 8.0, 128.0) {
+                if let Some(hole) = hollow_interior_rect(px_bounds, r, 0.0, shape, self.pipelines.host.corner_curve(), 8.0, 128.0) {
                     let hx0 = hole[0].clamp(sx0, sx3);
                     let hy0 = hole[1].clamp(sy0, sy3);
                     let hx1 = hole[2].clamp(sx0, sx3);
@@ -2035,7 +2037,8 @@ impl UiRenderer {
         self.batches.clear();
 
         let scale = tx.display_list.scale.max(0.1);
-        resolve_scene_clips(tx, scale, &mut self.resolved_clips);
+        let curve = self.pipelines.host.corner_curve();
+        resolve_scene_clips(tx, scale, Some(curve), &mut self.resolved_clips);
 
         let win_w = tx.display_list.viewport.width * scale;
         let win_h = tx.display_list.viewport.height * scale;
@@ -2087,6 +2090,7 @@ impl UiRenderer {
                     r_px,
                     bw_px,
                     *shape,
+                    curve,
                     16.0,
                     512.0,
                 )
@@ -2329,7 +2333,7 @@ impl UiRenderer {
                         None => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], ShapeKind::Squircle),
                     };
                     let hole_rect =
-                        hollow_interior_rect(px_bounds, r_px, 0.0, *shape, 4.0, 64.0)
+                        hollow_interior_rect(px_bounds, r_px, 0.0, *shape, curve, 4.0, 64.0)
                             .unwrap_or([0.0; 4]);
                     let start = self.shadows.len() as u32;
                     self.shadows.push(ShadowInstance {
@@ -3502,6 +3506,7 @@ fn hollow_interior_rect(
     radii: [f32; 4],
     border_px: f32,
     shape: ShapeKind,
+    curve: CornerCurve,
     min_dim: f32,
     min_area: f32,
 ) -> Option<[f32; 4]> {
@@ -3527,11 +3532,9 @@ fn hollow_interior_rect(
         }
     };
 
-    let corner_inset = if is_circle {
-        (0.293 * max_r + 0.71 * edge_pad).max(edge_pad)
-    } else {
-        (0.16 * max_r + 0.85 * edge_pad).max(edge_pad)
-    };
+    let active = if is_circle { CornerCurve::CIRCLE } else { curve };
+    let inset = active.safe_interior_inset();
+    let corner_inset = (inset * max_r + (1.0 - inset) * edge_pad).max(edge_pad);
     consider(
         (px_bounds.x + corner_inset).ceil(),
         (px_bounds.y + corner_inset).ceil(),

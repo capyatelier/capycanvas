@@ -154,8 +154,8 @@ impl<C: Copy, M, A> TooltipPopup<'_, C, M, A> {
         }
     }
 
-    pub fn scene<Th: TooltipCatalog<Class = C>>(&self, theme: &Th) -> SceneTransaction {
-        popup_scene(self.popup.logical_size, self.scale, |ctx, _| self.paint(ctx, theme))
+    pub fn scene<Th: TooltipCatalog<Class = C>>(&self, theme: &Th, curve: ctk_scene::CornerCurve) -> SceneTransaction {
+        popup_scene(self.popup.logical_size, self.scale, curve, |ctx, _| self.paint(ctx, theme))
     }
 }
 
@@ -184,7 +184,7 @@ mod tests {
         let placed = short.placed_rect(Rect::new(0.0, 0.0, 800.0, 600.0));
         assert!((placed.y - (anchor.max_y() + TOOLTIP_ANCHOR_GAP)).abs() < 0.01);
 
-        let scene = TooltipPopup { class: DefaultClass, popup: &long, scale: 1.0 }.scene(&theme);
+        let scene = TooltipPopup { class: DefaultClass, popup: &long, scale: 1.0 }.scene(&theme, ctk_scene::CornerCurve::SQUIRCLE);
         assert_eq!(scene.display_list.commands.len(), 2);
         assert!(matches!(&scene.display_list.commands[0], DrawCmd::QuadSdf { radii, .. } if radii.0[0] == style.radius));
         assert!(matches!(&scene.display_list.commands[1], DrawCmd::TextRun(run) if run.max_lines == Some(PLAIN_MAX_LINES)));
@@ -202,7 +202,7 @@ mod tests {
         assert!(rich.logical_size[1] as f32 > plain.logical_size[1] as f32 + 3.0 * style.text.line_height);
         assert!(rich.logical_size[0] as f32 <= style.max_width);
 
-        let scene = TooltipPopup { class: DefaultClass, popup: &rich, scale: 1.0 }.scene(&theme);
+        let scene = TooltipPopup { class: DefaultClass, popup: &rich, scale: 1.0 }.scene(&theme, ctk_scene::CornerCurve::SQUIRCLE);
         let runs: Vec<&TextRun> = scene.display_list.commands.iter().filter_map(|cmd| match cmd { DrawCmd::TextRun(run) => Some(run), _ => None }).collect();
         assert_eq!(runs.len(), 1 + 2 * rows.len());
         assert_eq!(runs[0].max_lines, None);
@@ -227,7 +227,7 @@ mod tests {
         let titled: PopupModel<&str, ()> = PopupModel::tooltip(2, content, Rect::ZERO, &style, 0);
         assert!(titled.logical_size[1] > plain.logical_size[1]);
         assert!(titled.logical_size[0] as f32 <= style.max_width);
-        let scene = TooltipPopup { class: DefaultClass, popup: &titled, scale: 1.0 }.scene(&theme);
+        let scene = TooltipPopup { class: DefaultClass, popup: &titled, scale: 1.0 }.scene(&theme, ctk_scene::CornerCurve::SQUIRCLE);
         let runs: Vec<&TextRun> = scene.display_list.commands.iter().filter_map(|cmd| match cmd { DrawCmd::TextRun(run) => Some(run), _ => None }).collect();
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].text.as_ref(), "Dry media");

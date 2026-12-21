@@ -783,7 +783,7 @@ mod tests {
         assert!(!host.latest_layout().hits.iter().any(|(r, _)| r.contains(canvas)));
         assert!(!transient.scene.hit_regions.opaque_at(canvas), "nonmodal preview must not steal canvas");
         let receipt = transient.scene.hit_regions.1.expect("nonmodal transient receipt");
-        assert!(!receipt.contains(canvas));
+        assert!(!receipt.contains(canvas, transient.scene.hit_regions.corner_curve()));
         assert!(host.dismiss_transient(Some(receipt.generation)).consumed);
         assert!(!host.dismiss_transient(Some(receipt.generation)).consumed);
         let settled = host.build_scene([1440.0, 900.0], 1.0, Some(true), 614_000_000);
@@ -1903,11 +1903,12 @@ mod tests {
             _ => None,
         }).expect("phone Transparency::Off Size superellipse thumb");
 
-        let solid_inside = ctk_scene::rect_contains_shape(solid_world, solid_shape, solid_radii, sample_dp);
+        let curve = off_scene.hit_regions.corner_curve();
+        let solid_inside = ctk_scene::rect_contains_shape(solid_world, solid_shape, solid_radii, sample_dp, curve);
         assert_eq!(solid_inside, glass_inside, "solid phone thumb matches live glass superellipse at {sample_px:?} px");
         assert!(!solid_inside, "sample {sample_px:?} px lies outside the 4th-power superellipse (e^4={glass_e4:.3})");
         assert!(
-            ctk_scene::rect_contains_shape(solid_world, ShapeKind::Squircle, Radii::uniform(layer_ui_kit::CAPY_METRICS.brush_thumb_radius * glass_sc), sample_dp),
+            ctk_scene::rect_contains_shape(solid_world, ShapeKind::Squircle, Radii::uniform(layer_ui_kit::CAPY_METRICS.brush_thumb_radius * glass_sc), sample_dp, curve),
             "corner-only squircle would falsely include {sample_px:?} px (solid_world={solid_world:?}, sample_dp={sample_dp:?}, e4={glass_e4:.3})",
         );
     }

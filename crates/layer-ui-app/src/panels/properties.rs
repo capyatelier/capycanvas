@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn pointer_leave_cancels_active_curve_drag_instead_of_wedging() {
         let mut panel = PropertiesPanel::new(ScrollAreaKey(3), None);
-        let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
+        let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(layer_ui::CAPY_CORNER_CURVE), crate::targets::ScrollBindings::default());
         let pctx = crate::panels::PanelEventCtx {
             panel_mount: ctk::MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL), is_primary: true, phone_active: false, snapshot: None, live_snapshot: None,
             hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, outer_scroll: None, scale: 1.0, next_action_seq: &mut seq, bubbles: &mut bubbles,

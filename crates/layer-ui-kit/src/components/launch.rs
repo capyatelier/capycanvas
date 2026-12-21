@@ -124,9 +124,9 @@ mod tests {
     }
 
     fn render_cover_revealing(theme: &CapyTheme, mark: LaunchMark, scale: f32, progress: f32, screen: layer_ui::gallery::ScreenMode) -> (Vec<u8>, [u32; 2], LaunchCoverLayout) {
-        let mut components = Components::new();
+        let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         components.push(Cover(mark, progress, screen));
-        let mut assembly = SceneAssembly::new(TransformTree::new(), VIEWPORT, scale, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), VIEWPORT, scale, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         components.build_scene(theme, VIEWPORT, scale, &mut assembly.splice_target());
         let extent = VIEWPORT.map(|side| (side * scale) as u32);
         let mut tx = SceneTransaction::empty(Size::new(VIEWPORT[0], VIEWPORT[1]), scale);

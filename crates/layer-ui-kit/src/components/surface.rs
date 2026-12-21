@@ -1306,11 +1306,11 @@ mod tests {
 
     fn capture<R>(size: [f32; 2], f: impl FnOnce(&mut PaintCtx<'_, (), u8>) -> R) -> (R, Vec<DrawCmd>) {
         let mut out = None;
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(PaintProbe(Some(|ctx: &mut PaintCtx<'_, (), u8>| {
             out = Some(f(ctx));
         })));
-        let mut assembly = SceneAssembly::new(TransformTree::new(), size, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), size, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = assembly.splice_target();
         comps.build_scene(&(), size, 1.0, &mut target);
         (out.unwrap(), assembly.list.commands)

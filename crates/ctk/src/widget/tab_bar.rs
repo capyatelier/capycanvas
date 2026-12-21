@@ -681,7 +681,7 @@ mod tests {
         assert_eq!(widths, vec![64.0, 72.0]);
 
         let mut builder: SubtreeBuilder<(), ()> =
-            SubtreeBuilder::new([240.0, 40.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([240.0, 40.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         TabBar {
             class: DefaultTabBarClass::Equal,
             rect: Rect::new(0.0, 0.0, 240.0, 28.0),
@@ -740,7 +740,7 @@ mod tests {
             hovered: Some((0u32, 0u32)),
             ..crate::InteractionSnapshot::empty()
         };
-        let mut builder: SubtreeBuilder<u32, u32> = SubtreeBuilder::new([320.0, 36.0], 1.0, false, snap);
+        let mut builder: SubtreeBuilder<u32, u32> = SubtreeBuilder::new([320.0, 36.0], 1.0, false, snap, ctk_scene::CornerCurve::SQUIRCLE);
         let allocation = DockTabBar {
             class: DefaultTabBarClass::Dock,
             rect: Rect::new(0.0, 0.0, 320.0, 36.0),
@@ -804,7 +804,7 @@ mod tests {
         assert!((grip_tint[3] - 0.65).abs() < 0.01);
 
         let subtree = builder.finish_owned(1, 0u32);
-        let mut assembly = crate::SceneAssembly::new(ctk_scene::TransformTree::new(), [320.0, 36.0], 1.0, 0.0);
+        let mut assembly = crate::SceneAssembly::new(ctk_scene::TransformTree::new(), [320.0, 36.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         subtree.splice_into([0.0, 0.0], false, true, &mut assembly.splice_target(), |_| 0u32);
         let pt = [grip_r.x + grip_r.width * 0.5, grip_r.y + grip_r.height * 0.5];
         assert_eq!(assembly.hits.hit_test(pt).map(|(_, t, _)| *t), Some(99));
@@ -843,7 +843,7 @@ mod tests {
         let items = [item("Layers", 92.0, true, [0, 0]), item("Color", 84.0, false, [6, 0]), item("Brushes", 88.0, false, [-6, 0])];
         let paint = |glass_mode, scroll_offset| {
             let snap = crate::InteractionSnapshot { hovered: Some((0u32, 2u32)), ..crate::InteractionSnapshot::empty() };
-            let mut builder: SubtreeBuilder<u32, u32> = SubtreeBuilder::new([200.0, 36.0], 1.0, false, snap);
+            let mut builder: SubtreeBuilder<u32, u32> = SubtreeBuilder::new([200.0, 36.0], 1.0, false, snap, ctk_scene::CornerCurve::SQUIRCLE);
             DockTabBar {
                 class: DefaultTabBarClass::Dock, rect: Rect::new(0.0, 0.0, 200.0, 36.0), radii: Radii::uniform(18.0),
                 top_radius: 18.0, foot_radius: TAB_FOOT_RADIUS, grip_size: [20.0, 24.0],
@@ -901,7 +901,7 @@ mod tests {
                 show_icon: true, show_name: true, hover_bottom: [0; 2], preview_dx: 0., dragged_x_w,
             });
         let theme = DefaultTheme::dark();
-        let mut builder = SubtreeBuilder::<u32, u32>::new([300., 36.], 1., false, crate::InteractionSnapshot::empty());
+        let mut builder = SubtreeBuilder::<u32, u32>::new([300., 36.], 1., false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let strip = Rect::new(0., 0., 300., 36.);
         let allocation = DockTabBar {
             class: DefaultTabBarClass::Dock, rect: strip, radii: Radii::uniform(18.),
@@ -952,7 +952,7 @@ mod tests {
             },
         ];
         let mut builder: SubtreeBuilder<u32, u32> =
-            SubtreeBuilder::new([160.0, 36.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([160.0, 36.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let allocation = DockTabBar {
             class: DefaultTabBarClass::Dock,
             rect: Rect::new(0.0, 0.0, 160.0, 36.0),
@@ -975,7 +975,7 @@ mod tests {
         assert_eq!(allocation.visible_tab(1).unwrap().max_x(), 140.0);
         assert_eq!(grip_r, Rect::new(140.0, 6.0, 20.0, 24.0));
         let subtree = builder.finish_owned(1, 0u32);
-        let mut assembly = crate::SceneAssembly::new(ctk_scene::TransformTree::new(), [160.0, 36.0], 1.0, 0.0);
+        let mut assembly = crate::SceneAssembly::new(ctk_scene::TransformTree::new(), [160.0, 36.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         subtree.splice_into([0.0, 0.0], false, true, &mut assembly.splice_target(), |_| 0u32);
         let pt = [grip_r.x + grip_r.width * 0.5, grip_r.y + grip_r.height * 0.5];
         assert_eq!(assembly.hits.hit_test(pt).map(|(_, t, _)| *t), Some(99));

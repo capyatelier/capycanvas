@@ -625,10 +625,7 @@ fn rail_glass_cpu_blocker2c_pan_and_pinch_thumb_blur_never_reads_stale_columns()
     let thumb_c = [hit.travel_rect.x + hit.travel_rect.width * 0.5, hit.thumb_center_y];
     let p_dp = [609.5f32 / scale, 400.5f32 / scale];
     let hs = [14.0 * sc, 6.0 * sc];
-    let v = [(p_dp[0] - thumb_c[0]) / hs[0], (p_dp[1] - thumb_c[1]) / hs[1]];
-    let e = (v[0].powi(4) + v[1].powi(4)).sqrt().sqrt();
-    let gx = v[0].powi(3) / (hs[0] * e.powi(3).max(1e-6));
-    let gy = v[1].powi(3) / (hs[1] * e.powi(3).max(1e-6));
+    let [_, gx, gy] = layer_render::CAPY_CORNER_CURVE.superellipse_e_grad([p_dp[0] - thumb_c[0], p_dp[1] - thumb_c[1]], hs);
     let glen = gx.hypot(gy).max(1e-5);
     let n2 = [gx / glen, gy / glen];
     let samples_phys = [
@@ -2163,7 +2160,7 @@ fn gpu_rail_glass_cursor_and_size_preview_z_order() {
         for px in corner_x0..=corner_x1 {
             let dx = ((px as f32 + 0.5) - (pill_x + pill_w - 20.0)).max(0.0) / 20.0;
             let dy = ((py as f32 + 0.5) - (pill_y + pill_h - 20.0)).max(0.0) / 20.0;
-            if dx.powi(4) + dy.powi(4) > 0.70 {
+            if layer_render::CAPY_CORNER_CURVE.norm(dx, dy) > 0.90 {
                 continue;
             }
             let idx = ((py * land_extent[0] + px) * 4) as usize;

@@ -1107,9 +1107,9 @@ mod tests {
 
     fn paint_with<F: FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme)>(f: F) -> Vec<DrawCmd> {
         let theme = CapyTheme::dark_default();
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(TestComp(Some(f)));
-        let mut asm = SceneAssembly::new(TransformTree::new(), [400.0, 400.0], 1.0, 0.0);
+        let mut asm = SceneAssembly::new(TransformTree::new(), [400.0, 400.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut splice = asm.splice_target();
         comps.build_scene(&theme, [400.0, 400.0], 1.0, &mut splice);
         asm.list.commands
@@ -1301,7 +1301,7 @@ mod tests {
         for dark in [false, true] {
             let theme = if dark { CapyTheme::dark_default() } else { CapyTheme::light_default() };
             let thumb = Rect::new(10.0, 4.0, lm::THUMB_SIZE, lm::THUMB_SIZE);
-            let mut comps = Components::new();
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.push(TestComp(Some(|ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
                 paint_layer_thumbnail(ctx, t, &LayerThumbSpec {
                     rect: thumb,
@@ -1316,7 +1316,7 @@ mod tests {
                     state: Interaction::default(),
                 });
             })));
-            let mut asm = SceneAssembly::new(TransformTree::new(), [400.0, 400.0], 1.0, 0.0);
+            let mut asm = SceneAssembly::new(TransformTree::new(), [400.0, 400.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             let mut splice = asm.splice_target();
             comps.build_scene(&theme, [400.0, 400.0], 1.0, &mut splice);
             let badge = layer_import_note_badge_rect(thumb);
@@ -1341,7 +1341,7 @@ mod tests {
         let r2 = Rect::new(110.0, 4.0, lm::THUMB_SIZE, lm::THUMB_SIZE);
 
         let run = |state: Interaction, reduced: bool| {
-            let mut comps = Components::new();
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.set_reduced_motion(reduced);
             comps.push(TestComp(Some(move |ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
                 paint_layer_thumbnail(ctx, t, &LayerThumbSpec {
@@ -1352,7 +1352,7 @@ mod tests {
                 paint_layer_mask_thumbnail(ctx, t, r1, Some(8), (1, LayerRowControl::Mask), false, false, state);
                 paint_paper_tile(ctx, t, r2, None, (1, LayerRowControl::Paper), false, state);
             })));
-            let mut asm = SceneAssembly::new(TransformTree::new(), [200.0, 80.0], 1.0, 0.0);
+            let mut asm = SceneAssembly::new(TransformTree::new(), [200.0, 80.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             comps.build_selected(&theme, ([200.0, 80.0], 1.0), 10_000_000, &mut asm.splice_target(), |_| true, |_, _, _| {});
             let mut motion = CompositorMotionState::new();
             let (scene, _) = asm.finalize([200.0, 80.0], 1, true, 10_000_000, &mut PodDamageTracker::new(), &mut motion);
@@ -1427,9 +1427,9 @@ mod tests {
             theme: &CapyTheme,
             paint: impl FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme),
         ) -> Option<(Radii, ctk_scene::ShapeKind)> {
-            let mut comps = Components::new();
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.push(TestComp(Some(paint)));
-            let mut asm = SceneAssembly::new(TransformTree::new(), [600.0, 600.0], 1.0, 0.0);
+            let mut asm = SceneAssembly::new(TransformTree::new(), [600.0, 600.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             let mut splice = asm.splice_target();
             comps.build_scene(theme, [600.0, 600.0], 1.0, &mut splice);
             asm.list.commands.into_iter().find_map(|cmd| match cmd {

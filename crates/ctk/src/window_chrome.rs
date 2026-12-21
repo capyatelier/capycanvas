@@ -777,7 +777,7 @@ mod tests {
 
         let paint = |chrome: WindowChromeState, states: [Interaction; 3], theme: &DefaultTheme| {
             let mut out: SubtreeBuilder<WindowControlButton, ()> =
-                SubtreeBuilder::new([1200.0, 800.0], 1.0, false, crate::InteractionSnapshot::empty());
+                SubtreeBuilder::new([1200.0, 800.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let mut ctx = PaintCtx::from_builder(&mut out);
             WindowControls {
                 class_standard: DefaultWindowControlClass::Standard,
@@ -956,7 +956,7 @@ mod tests {
         use crate::retained::SubtreeBuilder;
         use crate::style::{DefaultTheme, DefaultWindowControlClass};
         let theme = DefaultTheme::dark();
-        let mut out: SubtreeBuilder<WindowControlButton, ()> = SubtreeBuilder::new([1200.0, 800.0], 1.0, true, crate::InteractionSnapshot::empty());
+        let mut out: SubtreeBuilder<WindowControlButton, ()> = SubtreeBuilder::new([1200.0, 800.0], 1.0, true, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let bounds = {
             let mut ctx = PaintCtx::from_builder(&mut out);
             WindowControls {
@@ -1051,7 +1051,7 @@ mod tests {
 
         let theme = DefaultTheme::dark();
         let mut out: SubtreeBuilder<WindowControlButton, ()> =
-            SubtreeBuilder::new([1200.0, 800.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([1200.0, 800.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut out);
         WindowControls {
             class_standard: DefaultWindowControlClass::Standard,

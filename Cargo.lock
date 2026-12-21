@@ -925,6 +925,9 @@ dependencies = [
 [[package]]
 name = "ctk-scene"
 version = "1.2.0"
+dependencies = [
+ "display-geometry",
+]
 
 [[package]]
 name = "ctk-wayland"
@@ -2038,6 +2041,7 @@ dependencies = [
 name = "layer-render"
 version = "1.2.0"
 dependencies = [
+ "display-geometry",
  "layer-core",
  "web-time",
 ]

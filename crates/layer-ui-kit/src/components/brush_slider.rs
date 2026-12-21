@@ -3,7 +3,7 @@ use ctk::{
     TypeStyle,
 };
 use ctk_scene::{
-    Color, Edges, FillStyle, GlassMode, GradientStops, PolylineVertex, Radii, Rect, ShapeKind,
+    Color, CornerCurve, Edges, FillStyle, GlassMode, GradientStops, PolylineVertex, Radii, Rect, ShapeKind,
     TextAlign, TransformId,
 };
 use layer_ui::{
@@ -1200,9 +1200,9 @@ fn superellipse_preview_insets(
     radius: f32,
     spaced_slack: f32,
     total_slack: f32,
+    curve: CornerCurve,
 ) -> (f32, f32, f32) {
-    let p = BRUSH_THUMB_SHAPE.exponent;
-    let k = 0.5 * (1.0 - 2.0_f32.powf(-1.0 / p));
+    let k = 0.5 * curve.safe_interior_inset();
     let delta = (k * (card_w.min(card_h) - tile).max(0.0)).ceil();
     let (dx_cap, dx_bm) = if spaced_slack >= 2.0 * delta {
         (delta, delta)
@@ -1215,26 +1215,26 @@ fn superellipse_preview_insets(
     let mut dy = delta;
     for i in 0..=32 {
         let th = (i as f32 / 32.0) * std::f32::consts::FRAC_PI_2;
-        let rx = radius * th.cos().max(0.0).sqrt();
-        let ry = radius * th.sin().max(0.0).sqrt();
+        let [px, py] = curve.point_on_quadrant(th);
+        let rx = radius * px;
+        let ry = radius * py;
         let qx = (a - dx_bm - radius + rx).max(0.0);
         if qx >= a {
             dy = dy.max((b - radius).ceil());
             continue;
         }
-        let qy_max = b * (1.0 - (qx / a).powf(p)).max(0.0).powf(1.0 / p);
+        let qy_max = b * (1.0 - curve.inset_at(qx / a));
         dy = dy.max((b - qy_max - radius + ry).ceil());
     }
     (dx_cap, dx_bm, dy)
 }
 
-fn superellipse_fit_square(card_w: f32, card_h: f32, center_y: f32, max_d: f32) -> f32 {
-    let p = BRUSH_THUMB_SHAPE.exponent;
+fn superellipse_fit_square(card_w: f32, card_h: f32, center_y: f32, max_d: f32, curve: CornerCurve) -> f32 {
     let (a, b) = ((card_w * 0.5).max(1e-4), (card_h * 0.5).max(1e-4));
     let cy_off = (center_y - b).abs();
     let inside = |d: f32| {
         let half = d * 0.5;
-        (half / a).powf(p) + ((cy_off + half) / b).powf(p) <= 1.0
+        curve.contains_unit(half / a, (cy_off + half) / b)
     };
     if inside(max_d) {
         return max_d;
@@ -1302,6 +1302,7 @@ pub fn paint_brush_slider_preview<T, O>(
         preview.radius,
         spaced_slack,
         total_slack,
+        ctx.corner_curve(),
     );
     let fitted = spec.control.slider().is_some_and(|b| b != ToolbarNumericBinding::BrushSize);
 
@@ -1352,7 +1353,7 @@ pub fn paint_brush_slider_preview<T, O>(
         let body_top = card.y + dy + preview.bookmark.height;
         let body_h = (card.max_y() - 8.0 - body_top).max(1.0);
         let max_d = preview.stamp.width.min((body_h - 8.0).max(1.0));
-        let d = superellipse_fit_square(card_w, card_h, body_top - card.y + body_h * 0.5, max_d);
+        let d = superellipse_fit_square(card_w, card_h, body_top - card.y + body_h * 0.5, max_d, ctx.corner_curve());
         Rect::new(
             card.x + (card_w - d) * 0.5,
             body_top + (body_h - d) * 0.5,
@@ -1808,12 +1809,12 @@ mod tests {
                         };
                         for sample in [[13.0, 3.75], [12.0, 5.5], [13.0, 4.5], [0.0, 5.9], [13.9, 0.0], [0.0, 6.1], [14.1, 0.0]] {
                             assert_eq!(
-                                ctk_scene::rect_contains_shape(centered, ShapeKind::Superellipse, Radii::ZERO, sample),
+                                ctk_scene::rect_contains_shape(centered, ShapeKind::Superellipse, Radii::ZERO, sample, layer_ui::CAPY_CORNER_CURVE),
                                 phone_inside(sample[0], sample[1]),
                                 "desktop knob outline matches phone fourth-power superellipse at {sample:?}",
                             );
                         }
-                        assert!(ctk_scene::rect_contains_shape(centered, ShapeKind::Superellipse, Radii::ZERO, [13.0, 3.75]));
+                        assert!(ctk_scene::rect_contains_shape(centered, ShapeKind::Superellipse, Radii::ZERO, [13.0, 3.75], layer_ui::CAPY_CORNER_CURVE));
 
                         alphas.push(tint[3]);
                         let (_, pressed) = paint_slider(&glass, binding, axis, Interaction::PRESSED, &marks);
@@ -2417,33 +2418,26 @@ mod tests {
     fn brush_slider_preview_superellipse_shape_clips_and_clearances_hold_across_modes_and_layouts() {
         use layer_ui::{Platform, Theme, Transparency};
 
-        let norm4 = |vx: f32, vy: f32| (vx.powi(4) + vy.powi(4)).powf(0.25);
+        let curve = layer_ui::CAPY_CORNER_CURVE;
         let squircle_rrect_clearance = |pt: [f32; 2], r: Rect, rad: f32| -> f32 {
-            let hx = r.width * 0.5;
-            let hy = r.height * 0.5;
-            let qx = (pt[0] - (r.x + hx)).abs();
-            let qy = (pt[1] - (r.y + hy)).abs();
-            let dx = qx - hx + rad;
-            let dy = qy - hy + rad;
-            let sdf = if rad > 0.0 && dx > 0.0 && dy > 0.0 {
-                norm4(dx, dy) - rad
-            } else {
-                dx.max(dy) - rad
-            };
-            -sdf
+            let rad = Radii::uniform(rad).clamped(r.width, r.height).0[0];
+            let dx = (pt[0] - (r.x + r.width * 0.5)).abs() - r.width * 0.5 + rad;
+            let dy = (pt[1] - (r.y + r.height * 0.5)).abs() - r.height * 0.5 + rad;
+            -(if rad > 0.0 && dx > 0.0 && dy > 0.0 { curve.norm(dx, dy) - rad } else { dx.max(dy) - rad })
         };
         let superellipse_clearance = |pt: [f32; 2], r: Rect| -> f32 {
             let a = r.width * 0.5;
             let b = r.height * 0.5;
             let qx = (pt[0] - (r.x + a)).abs();
             let qy = (pt[1] - (r.y + b)).abs();
-            let e = ((qx / a).powi(4) + (qy / b).powi(4)).powf(0.25);
+            let e = curve.norm(qx / a, qy / b);
             let mut best = f32::MAX;
             let steps = 400usize;
             for i in 0..=steps {
                 let t = std::f32::consts::FRAC_PI_2 * (i as f32) / (steps as f32);
-                let cx = a * t.cos().max(0.0).sqrt();
-                let cy = b * t.sin().max(0.0).sqrt();
+                let [px, py] = curve.point_on_quadrant(t);
+                let cx = a * px;
+                let cy = b * py;
                 best = best.min((qx - cx).hypot(qy - cy));
             }
             if e <= 1.0 { best } else { -best }
@@ -2475,7 +2469,7 @@ mod tests {
             let theme = CapyTheme::for_theme(&settings, mode_theme, Platform::Gtk).with_high_contrast(high_contrast);
             for (name, control, tile_style, value, vp_size, strip, handle, free_rect) in configs {
                 let mut layout_out = None;
-                let scene = ctk::SceneAssembly::standalone(vp_size, 2.0, |ctx| {
+                let scene = ctk::SceneAssembly::standalone(vp_size, 2.0, curve, |ctx| {
                     layout_out = paint_brush_slider_preview(
                         ctx,
                         &theme,

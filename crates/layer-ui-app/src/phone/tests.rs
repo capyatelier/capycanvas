@@ -6617,20 +6617,19 @@ fn phone_list_drawers_clear_bottom_corners_at_scroll_end_for_brushes_filters_and
             .min(row.x - sheet.x)
             .min(sheet.max_x() - row.max_x());
         let steps = 96usize;
+        let curve = layer_ui::CAPY_CORNER_CURVE;
         let corner_dist = |r_out: f32, dx: f32, dy: f32| -> f32 {
             let mut dmin = f32::INFINITY;
             for i in 0..=steps {
                 let a = std::f32::consts::FRAC_PI_2 * (i as f32 / steps as f32);
-                let (sa, ca) = a.sin_cos();
-                let s_in = (ca.powi(4) + sa.powi(4)).powf(-0.25);
-                let px = dx + row_r - row_r * ca * s_in;
-                let py = dy + row_r - row_r * sa * s_in;
+                let [ux, uy] = curve.point_on_quadrant(a);
+                let px = dx + row_r - row_r * ux;
+                let py = dy + row_r - row_r * uy;
                 for j in 0..=steps {
                     let b = std::f32::consts::FRAC_PI_2 * (j as f32 / steps as f32);
-                    let (sb, cb) = b.sin_cos();
-                    let s_out = (cb.powi(4) + sb.powi(4)).powf(-0.25);
-                    let qx = r_out - r_out * cb * s_out;
-                    let qy = r_out - r_out * sb * s_out;
+                    let [vx, vy] = curve.point_on_quadrant(b);
+                    let qx = r_out - r_out * vx;
+                    let qy = r_out - r_out * vy;
                     dmin = dmin.min((px - qx).hypot(py - qy));
                 }
             }

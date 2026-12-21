@@ -364,11 +364,11 @@ pub struct SubtreeBuilder<T, O> {
 impl<T, O> SubtreeBuilder<T, O> {
     pub(crate) fn new(
         viewport: [f32; 2], scale: f32, declares_a11y: bool,
-        interaction: InteractionSnapshot<O, T>,
+        interaction: InteractionSnapshot<O, T>, curve: ctk_scene::CornerCurve,
     ) -> Self {
         Self {
             list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),
-            clips: ClipTree::new(), effects: Vec::new(), surfaces: Vec::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(),
+            clips: ClipTree::new(), effects: Vec::new(), surfaces: Vec::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(curve),
             hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), interaction, transforms: Vec::new(),
             declared_scales: Vec::new(),
             declared_translations: Vec::new(),
@@ -611,12 +611,13 @@ pub struct SceneAssembly<T, O> {
 impl<T, O> SceneAssembly<T, O> {
     pub fn new(
         transforms: TransformTree, viewport: [f32; 2], scale: f32, outer_corner_radius: f32,
+        curve: ctk_scene::CornerCurve,
     ) -> Self {
         let list = DisplayList::new(Size::new(viewport[0], viewport[1]), scale)
             .with_corner_radius(outer_corner_radius);
         Self {
             transforms, clips: ClipTree::new(), effects: EffectTree::new(),
-            scrolls: ScrollTree::new(), list, hits: OwnedHits::new(), damage: Vec::new(),
+            scrolls: ScrollTree::new(), list, hits: OwnedHits::new(curve), damage: Vec::new(),
             declared_scales: Vec::new(),
             declared_translations: Vec::new(),
             declared_settle_translations: Vec::new(),
@@ -699,10 +700,10 @@ impl<T, O> SceneAssembly<T, O> {
 }
 
 impl SceneAssembly<(), ()> {
-    pub fn standalone(viewport: [f32; 2], scale: f32, paint: impl FnOnce(&mut crate::PaintCtx<'_>)) -> SceneTransaction {
-        let mut out = SubtreeBuilder::new(viewport, scale, false, InteractionSnapshot::empty());
+    pub fn standalone(viewport: [f32; 2], scale: f32, curve: ctk_scene::CornerCurve, paint: impl FnOnce(&mut crate::PaintCtx<'_>)) -> SceneTransaction {
+        let mut out = SubtreeBuilder::new(viewport, scale, false, InteractionSnapshot::empty(), curve);
         paint(&mut crate::PaintCtx::from_builder(&mut out));
-        let mut assembly = Self::new(TransformTree::new(), viewport, scale, 0.0);
+        let mut assembly = Self::new(TransformTree::new(), viewport, scale, 0.0, curve);
         out.finish(0, None, Rect::from_size(viewport), false, |()| ())
             .splice_into([0.0; 2], false, false, &mut assembly.splice_target(), |()| ());
         assembly.finalize(viewport, 0, true, 0, &mut PodDamageTracker::default(), &mut CompositorMotionState::default()).0

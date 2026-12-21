@@ -28,7 +28,7 @@ fn rect(p: [f32;2],b: [f32;4],r: [f32;4]) -> f32 {
         (r[2],x+w-r[2],y+h-r[2],p[0]>x+w-r[2] && p[1]>y+h-r[2]),
         (r[3],x+r[3],y+h-r[3],p[0]<x+r[3] && p[1]>y+h-r[3]),
     ] {
-        if inside { let a=(p[0]-cx).powi(2);let b=(p[1]-cy).powi(2);field=field.max((a*a+b*b).sqrt().sqrt()-radius); }
+        if inside { field = field.max(crate::CAPY_CORNER_CURVE.norm(p[0] - cx, p[1] - cy) - radius); }
     }
     field
 }
@@ -347,7 +347,7 @@ pub fn panel_outline(b: [f32;4],radii: [f32;4],out: &mut Vec<[f32;7]>) {
     ] {
         let mut point=|t: f32| {
             let angle=(1.-(t*std::f32::consts::PI).cos())*std::f32::consts::FRAC_PI_4;
-            let a=angle.cos().max(0.).sqrt();let b=angle.sin().max(0.).sqrt();
+            let [a, b] = crate::CAPY_CORNER_CURVE.point_on_quadrant(angle);
             [center[0]+radius*(start[0]*a+end[0]*b),center[1]+radius*(start[1]*a+end[1]*b)]
         };
         let a=point(0.);let b=point(1.);

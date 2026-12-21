@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use ctk_scene::{
-    ClipNode, ClipTree, Color, CustomDraw, CustomNodeId, CustomParamData, CustomParams,
+    ClipNode, ClipTree, Color, CornerCurve, CustomDraw, CustomNodeId, CustomParamData, CustomParams,
     DisplayList, DrawCmd, EffectId, EffectTree, FillQuad, FillStyle, FontFamilyKind, GlassMode,
     GradientStop, GradientStops, HitTestRegions, IconId, ParamReader, ParamWriter, PolylineVertex,
     Radii, Rect, RetainedLayer, SceneTransaction, ScrollTree, ShadowCutout, ShapeKind, Size, StrokeAlign,
@@ -16,7 +16,6 @@ use crate::{
 };
 use crate::test_support::HeldPipelines;
 
-const CORNER_FIT: f32 = 0.54;
 const TEST_SURFACE_RADIUS: f32 = 18.0;
 
 fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneTransaction {
@@ -231,39 +230,6 @@ fn readback_rgba8(
     out
 }
 
-fn squircle_sdf_cpu(p: [f32; 2], bounds: [f32; 4], radii: [f32; 4]) -> f32 {
-    let norm = |vx: f32, vy: f32| -> f32 {
-        let qx = vx * vx;
-        let qy = vy * vy;
-        (qx * qx + qy * qy).sqrt().sqrt()
-    };
-    let half = [bounds[2] * 0.5, bounds[3] * 0.5];
-    let q = [p[0] - bounds[0] - half[0], p[1] - bounds[1] - half[1]];
-    let factors = [
-        bounds[2] / (radii[0] + radii[1]).max(0.0001),
-        bounds[2] / (radii[2] + radii[3]).max(0.0001),
-        bounds[3] / (radii[0] + radii[3]).max(0.0001),
-        bounds[3] / (radii[1] + radii[2]).max(0.0001),
-    ];
-    let f = factors.into_iter().fold(1.0_f32, f32::min);
-    let r = radii.map(|v| v.max(0.0) * f);
-    let mut field = (q[0].abs() - half[0]).max(q[1].abs() - half[1]);
-    let far = [bounds[0] + bounds[2], bounds[1] + bounds[3]];
-    if p[0] < bounds[0] + r[0] && p[1] < bounds[1] + r[0] {
-        field = field.max(norm(p[0] - bounds[0] - r[0], p[1] - bounds[1] - r[0]) - r[0]);
-    }
-    if p[0] > far[0] - r[1] && p[1] < bounds[1] + r[1] {
-        field = field.max(norm(p[0] - (far[0] - r[1]), p[1] - (bounds[1] + r[1])) - r[1]);
-    }
-    if p[0] > far[0] - r[2] && p[1] > far[1] - r[2] {
-        field = field.max(norm(p[0] - far[0] + r[2], p[1] - far[1] + r[2]) - r[2]);
-    }
-    if p[0] < bounds[0] + r[3] && p[1] > far[1] - r[3] {
-        field = field.max(norm(p[0] - (bounds[0] + r[3]), p[1] - (far[1] - r[3])) - r[3]);
-    }
-    field
-}
-
 #[test]
 fn incremental_damage_matches_full_redraw() {
     let (device, queue) = headless_device();
@@ -427,6 +393,23 @@ fn histogram_pixels_have_a_continuous_translucent_plateau_and_a_fractional_peak(
     }
 }
 
+fn test_rect_sdf(curve: CornerCurve, point: [f32; 2], bounds: [f32; 4], radii: [f32; 4]) -> f32 {
+    let r = Radii(radii).clamped(bounds[2], bounds[3]).0;
+    let [x, y, w, h] = bounds;
+    let mut d = ((point[0] - (x + w * 0.5)).abs() - w * 0.5).max((point[1] - (y + h * 0.5)).abs() - h * 0.5);
+    for (rad, cx, cy, in_corner) in [
+        (r[0], x + r[0], y + r[0], point[0] < x + r[0] && point[1] < y + r[0]),
+        (r[1], x + w - r[1], y + r[1], point[0] > x + w - r[1] && point[1] < y + r[1]),
+        (r[2], x + w - r[2], y + h - r[2], point[0] > x + w - r[2] && point[1] > y + h - r[2]),
+        (r[3], x + r[3], y + h - r[3], point[0] < x + r[3] && point[1] > y + h - r[3]),
+    ] {
+        if rad > 0.0 && in_corner {
+            d = d.max(curve.norm(point[0] - cx, point[1] - cy) - rad);
+        }
+    }
+    d
+}
+
 #[test]
 fn squircle_corners_match_superellipse_and_corner_fit() {
     let (device, queue) = headless_device();
@@ -481,14 +464,15 @@ fn squircle_corners_match_superellipse_and_corner_fit() {
                 rect.height * scale,
             ];
             let px_r = TEST_SURFACE_RADIUS * scale;
-            let fitted_r = px_r * CORNER_FIT;
+            let curve = CornerCurve::SQUIRCLE;
+            let fitted_r = px_r * curve.circle_fit();
 
             let mut max_err = 0i32;
             for y in 0..extent[1] {
                 for x in 0..extent[0] {
                     let px = x as f32 + 0.5;
                     let py = y as f32 + 0.5;
-                    let sdf = squircle_sdf_cpu([px, py], px_bounds, [px_r; 4]);
+                    let sdf = test_rect_sdf(curve, [px, py], px_bounds, [px_r; 4]);
                     let expected_cov = (0.5 - sdf).clamp(0.0, 1.0);
                     let expected_a = (expected_cov * 255.0).round() as i32;
                     let idx = ((y * extent[0] + x) * 4) as usize;
@@ -503,7 +487,7 @@ fn squircle_corners_match_superellipse_and_corner_fit() {
                         if circle_d > 0.6 {
                             assert_eq!(
                                 actual_a, 0,
-                                "squircle pixel ({x},{y}) escaped CORNER_FIT circle at scale {scale} dark={dark}"
+                                "squircle pixel ({x},{y}) escaped circle_fit at scale {scale} dark={dark}"
                             );
                         }
                     }
@@ -1284,9 +1268,9 @@ fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
         for y in 0..phys_extent[1] {
             for x in 0..phys_extent[0] {
                 let pt = [x as f32 + 0.5, y as f32 + 0.5];
-                let panel_d = squircle_sdf_cpu(pt, b, r_px);
+                let panel_d = test_rect_sdf(CornerCurve::SQUIRCLE, pt, b, r_px);
                 let mask = 1.0 - (0.5 - panel_d).clamp(0.0, 1.0);
-                let z = 2.0 * squircle_sdf_cpu(pt, sb, r_px) / blur_px;
+                let z = 2.0 * test_rect_sdf(CornerCurve::SQUIRCLE, pt, sb, r_px) / blur_px;
                 let t = 1.0 / (1.0 + 0.2316419 * z.abs());
                 let tail = 0.398_942_3 * (-0.5 * z * z).exp() * t
                     * (0.31938153 + t * (-0.35656378 + t * (1.7814779 + t * (-1.821256 + 1.3302744 * t))));
@@ -5053,7 +5037,7 @@ fn resolve_cached_clip_encodes_explicit_clip_shape_and_preserves_squircle_for_ci
     }
     let tx = empty_tx(list, clips);
     let mut cached = Vec::new();
-    crate::compositor::resolve_scene_clips(&tx, 2.0, &mut cached);
+    crate::compositor::resolve_scene_clips(&tx, 2.0, Some(CornerCurve::SQUIRCLE), &mut cached);
 
     let inside_item = Rect::new(100.0, 120.0, 120.0, 120.0);
     let resolved_super = crate::compositor::resolve_cached_clip(&cached, Some(super_clip), inside_item);

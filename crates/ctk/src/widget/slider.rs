@@ -374,7 +374,7 @@ mod tests {
         assert_ne!(disabled.bg_fill, rest.bg_fill);
 
         let mut builder: SubtreeBuilder<(), ()> =
-            SubtreeBuilder::new([300.0, 100.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([300.0, 100.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder);
         let layout = LabeledSlider {
             class: DefaultSliderClass::Labeled,

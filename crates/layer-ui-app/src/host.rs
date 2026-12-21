@@ -203,7 +203,7 @@ pub(crate) struct SessionReports {
     popup_open: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct LayoutTree {
     pub(crate) theme: Option<CapyTheme>,
     pub(crate) hits: Arc<SceneHits>,
@@ -226,6 +226,33 @@ pub(crate) struct LayoutTree {
     pub(crate) sampled_scroll_offsets: Option<Arc<[(ScrollAreaKey, f32)]>>,
     pub(crate) semantics: Option<Arc<ctk::component::SemanticLayout<ComponentKey>>>,
     pub(crate) menu_a11y: Option<Arc<TreeUpdate>>,
+}
+impl Default for LayoutTree {
+    fn default() -> Self {
+        Self {
+            theme: None,
+            hits: Arc::new(SceneHits::new(layer_ui::CAPY_CORNER_CURVE)),
+            parts: ScenePartTables::default(),
+            tabs: Arc::default(),
+            resolved: None,
+            bridges: Arc::default(),
+            drawers: Arc::default(),
+            expansion: None,
+            header_geometry: None,
+            optimistic_layout: None,
+            scroll_bindings: Arc::default(),
+            snapshot: None,
+            maximized: false,
+            copied: None,
+            zen_hidden: false,
+            scale: 0.0,
+            viewport: [0.0; 2],
+            usable_viewport: Rect::default(),
+            sampled_scroll_offsets: None,
+            semantics: None,
+            menu_a11y: None,
+        }
+    }
 }
 impl ctk::pointer::ContentGestureRegion for LayoutTree {
     fn content_revision(&self, point: [f32; 2]) -> Option<u64> {
@@ -364,9 +391,9 @@ impl HostState {
             || self.snapshot.as_ref().is_some_and(|s| s.progress.is_some())
     }
 
-    fn with_platform(platform: Platform, header_mount: MountId) -> Self {
+    fn with_platform(platform: Platform, header_mount: MountId, corner_curve: ctk_scene::CornerCurve) -> Self {
         let probes = window_control_probes(header_mount);
-        let shell = WindowShell::new(ComponentKey::Header, ComponentKey::Popups, probes);
+        let shell = WindowShell::new(ComponentKey::Header, ComponentKey::Popups, probes, corner_curve);
         let shell = if platform.touch_primary() { shell.with_primary_input(ctk::PrimaryInput::Touch) } else { shell };
         Self {
             shell,
@@ -825,13 +852,13 @@ pub(crate) fn usable_popup_rect(viewport: [f32; 2], insets: ctk::WindowInsets) -
 impl WorkspaceHost {
     pub fn new() -> Self { Self::with_platform(default_platform()) }
     pub fn with_platform(platform: Platform) -> Self {
-        let mut components = Components::new();
+        let mut components = Components::new(layer_ui::CAPY_CORNER_CURVE);
         components.set_fallback_focus(Some(a11y::DRAWING_CANVAS_NODE_ID));
         if platform.touch_primary() { components.focus_mut().set_primary_input(ctk::PrimaryInput::Touch); }
         let keys = scene::static_component_keys();
         components.sync_order(&keys, CapyComponent::from_key);
         let header_mount = components.mounts().get(&ComponentKey::Header).expect("header mounted");
-        let state = HostState::with_platform(platform, header_mount);
+        let state = HostState::with_platform(platform, header_mount, components.corner_curve());
         Self {
             state, components, damage: PodDamageTracker::new(),
             inputs: Default::default(), scroll_offsets: Vec::new(),

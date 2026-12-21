@@ -1329,7 +1329,7 @@ pub fn paint_palette_add_tile<T, O>(
     let ink = if disabled { c.secondary_text.with_alpha(0.42) } else { c.text };
     ctx.declare(inner)
         .fill(fill)
-        .radius(layer_ui::squircle_radius(m.radius.control * layer_ui::CORNER_FIT + PALETTE_ADD_RADIUS_EXTRA))
+        .radius(layer_ui::squircle_radius(m.radius.control * layer_ui::LEGACY_CSS_CORNER_FIT + PALETTE_ADD_RADIUS_EXTRA))
         .shape(ShapeKind::Squircle)
         .finish();
     ctx.declare(inner)
@@ -2484,11 +2484,11 @@ mod tests {
             assert_eq!(swap_item.rect.x - bg_item.rect.max_x(), gap, "k={k} swap gap");
 
             let paint_with_theme = |item: ColorPanelItem| {
-                let mut comps = Components::new();
+                let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
                 comps.push(TestComp(Some(|ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
                     item.paint(ctx, t, &colors, 0., SdrRendition::default(), false, Interaction::NONE);
                 })));
-                let mut asm = SceneAssembly::new(TransformTree::new(), [600., 600.], 1., 0.);
+                let mut asm = SceneAssembly::new(TransformTree::new(), [600., 600.], 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
                 let mut splice = asm.splice_target();
                 comps.build_scene(&theme, [600., 600.], 1., &mut splice);
                 asm.list.commands
@@ -2523,11 +2523,11 @@ mod tests {
             .unwrap();
             assert_eq!(stage.rect.width, stage_size);
             let readout = stage.buttons(&colors).into_iter().find(|i| matches!(i.kind, ColorPanelButton::Readout)).unwrap();
-            let mut comps = Components::new();
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.push(TestComp(Some(|ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
                 readout.paint(ctx, t, &colors, 0., SdrRendition::default(), false, Interaction::NONE);
             })));
-            let mut asm = SceneAssembly::new(TransformTree::new(), [600., 600.], 1., 0.);
+            let mut asm = SceneAssembly::new(TransformTree::new(), [600., 600.], 1., 0., ctk_scene::CornerCurve::SQUIRCLE);
             let mut splice = asm.splice_target();
             comps.build_scene(&large_theme, [600., 600.], 1., &mut splice);
             let label = colors.readout_label();
@@ -2712,13 +2712,13 @@ mod tests {
     fn held_wheel_frames(reduced: bool, held: ColorHeld, press_ms: u64) -> Vec<(u64, WheelFill, f32)> {
         let theme = CapyTheme::dark_default();
         let hold = std::rc::Rc::new(std::cell::Cell::new(None));
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.set_reduced_motion(reduced);
         comps.push(HeldWheel(hold.clone()));
         let before = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [1., 0., 0., 1.]).unwrap();
         (0..=1400).step_by(4).map(|ms| {
             hold.set((8..8 + press_ms).contains(&ms).then_some(layer_ui::ColorHold { before, held }));
-            let mut asm = SceneAssembly::new(TransformTree::new(), [400.0, 400.0], 1.0, 0.0);
+            let mut asm = SceneAssembly::new(TransformTree::new(), [400.0, 400.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             comps.build_selected(&theme, ([400.0, 400.0], 1.0), ms * 1_000_000, &mut asm.splice_target(), |_| true, |_, _, _| {});
             let fills = wheel_fills(asm.list.commands);
             (ms, fills[0], fills[fills.len() - 1].1)
@@ -2766,9 +2766,9 @@ mod tests {
 
     fn paint_with<F: FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme)>(f: F) -> Vec<DrawCmd> {
         let theme = CapyTheme::dark_default();
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(TestComp(Some(f)));
-        let mut asm = SceneAssembly::new(TransformTree::new(), [400.0, 400.0], 1.0, 0.0);
+        let mut asm = SceneAssembly::new(TransformTree::new(), [400.0, 400.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut splice = asm.splice_target();
         comps.build_scene(&theme, [400.0, 400.0], 1.0, &mut splice);
         asm.list.commands
@@ -3163,7 +3163,7 @@ mod tests {
             c,
             DrawCmd::QuadSdf { fill, radii, shape: ShapeKind::Squircle, .. }
                 if *fill == theme.palette.text_input_fill.0
-                    && *radii == Radii::uniform(layer_ui::squircle_radius(theme.metrics.radius.control * layer_ui::CORNER_FIT + PALETTE_ADD_RADIUS_EXTRA))
+                    && *radii == Radii::uniform(layer_ui::squircle_radius(theme.metrics.radius.control * layer_ui::LEGACY_CSS_CORNER_FIT + PALETTE_ADD_RADIUS_EXTRA))
         )));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, rect, .. } if icon.as_str() == "list-add-symbolic" && rect.width == 14.)));
     }
@@ -3224,10 +3224,10 @@ mod tests {
         }
 
         let run = |state: Interaction, reduced: bool| {
-            let mut comps = Components::new();
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.set_reduced_motion(reduced);
             comps.push(Probe { theme: &theme, saved: &saved, display, geometry });
-            let mut asm = SceneAssembly::new(TransformTree::new(), [240.0, 60.0], 1.0, 0.0);
+            let mut asm = SceneAssembly::new(TransformTree::new(), [240.0, 60.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             comps.build_selected(&state, ([240.0, 60.0], 1.0), 10_000_000, &mut asm.splice_target(), |_| true, |_, _, _| {});
             let mut motion = CompositorMotionState::new();
             let (scene, _) = asm.finalize([240.0, 60.0], 1, true, 10_000_000, &mut PodDamageTracker::new(), &mut motion);

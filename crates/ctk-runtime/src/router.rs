@@ -490,7 +490,7 @@ impl InputRouter {
 
     pub fn hits_ui_for(&self, pos: [f32; 2], is_touch: bool) -> bool {
         let snap = self.shared.ui.presented_hits.load();
-        self.active_menu_in(&snap).is_some_and(|m| m.contains(pos)) || snap.regions.opaque_at_for(pos, is_touch)
+        self.active_menu_in(&snap).is_some_and(|m| m.contains(pos, snap.regions.corner_curve())) || snap.regions.opaque_at_for(pos, is_touch)
     }
 
     pub fn window_part_at(&self, pos: [f32; 2]) -> Option<ctk_scene::WindowPart> {
@@ -504,12 +504,13 @@ impl InputRouter {
 
     fn classify_press(&self, pos: [f32; 2], is_touch: bool, allow_dismiss: bool, exempt_triggers: bool) -> PressRoute {
         self.shared.ui.classify_presented_scene(|snap| {
+            let curve = snap.regions.corner_curve();
             let menu = self.active_menu_in(snap);
-            if let Some(menu) = menu && let Some(pane) = menu.hit_pane(pos) {
+            if let Some(menu) = menu && let Some(pane) = menu.hit_pane(pos, curve) {
                 return (PressRoute::Menu { generation: menu.generation, rows_id: pane.rows_id, row: pane.hit_row(pos) }, false);
             }
             let transient = snap.regions.1
-                .filter(|r| allow_dismiss && self.dismissed_transient != Some(r.generation) && !r.contains(pos));
+                .filter(|r| allow_dismiss && self.dismissed_transient != Some(r.generation) && !r.contains(pos, curve));
             let dismiss_menu = allow_dismiss
                 .then(|| menu.filter(|_| !exempt_triggers || !snap.regions.popup_trigger_at(pos)).map(|m| m.generation))
                 .flatten();
@@ -554,9 +555,9 @@ impl InputRouter {
         (self.dismissed_menu != Some(menu.generation)).then_some(menu)
     }
 
-    fn active_menu(&self) -> Option<ctk_scene::PresentedMenu> {
+    fn active_menu(&self) -> Option<(ctk_scene::PresentedMenu, ctk_scene::CornerCurve)> {
         let snap = self.shared.ui.presented_hits.load();
-        self.active_menu_in(&snap).cloned()
+        self.active_menu_in(&snap).cloned().map(|menu| (menu, snap.regions.corner_curve()))
     }
 
     fn dismiss_menu(&mut self, generation: u64, input_ns: u64) {
@@ -856,7 +857,7 @@ impl InputRouter {
         pos: [f32; 2],
         input_ns: u64,
     ) {
-        if self.active_menu().is_some_and(|m| m.generation == generation) {
+        if self.active_menu().is_some_and(|(m, _)| m.generation == generation) {
             self.note_ui_input(input_ns);
             self.ui_tx.send(ShellUiMsg::MenuGesture {
                 generation,
@@ -1257,7 +1258,7 @@ impl InputRouter {
                 self.pointer_logical = position_logical;
                 *self.shared.telemetry.observed_pointer.lock().unwrap() = Some(position_logical);
                 if self.pointer_capture.is_none() {
-                    if let Some(menu) = self.active_menu() && menu.contains(position_logical) {
+                    if let Some((menu, curve)) = self.active_menu() && menu.contains(position_logical, curve) {
                         self.menu_hover(menu.generation, position_logical, &mut emit);
                     } else {
                         self.remember_hover(position_logical, PointerSource::Mouse { button: MouseButton::Primary }, KeyModifiers::default());
@@ -1275,7 +1276,7 @@ impl InputRouter {
                 self.pointer_logical = position_logical;
                 *self.shared.telemetry.observed_pointer.lock().unwrap() = Some(position_logical);
                 if let Some((CaptureTarget::Menu { generation, .. }, _)) = self.pointer_capture {
-                    if self.active_menu().is_some_and(|m| m.generation == generation) {
+                    if self.active_menu().is_some_and(|(m, _)| m.generation == generation) {
                         self.menu_hover(generation, position_logical, &mut emit);
                     }
                     return;
@@ -1311,7 +1312,7 @@ impl InputRouter {
                     Some((CaptureTarget::EdgeBack | CaptureTarget::Menu { .. } | CaptureTarget::PopupDismissal | CaptureTarget::Suppressed, _)) => {}
                     None => {
                         self.arbiter.observe_hover(Some(MOUSE_HOVER), true);
-                        if let Some(menu) = self.active_menu() && menu.contains(position_logical) {
+                        if let Some((menu, curve)) = self.active_menu() && menu.contains(position_logical, curve) {
                             self.menu_hover(menu.generation, position_logical, &mut emit);
                         } else {
                             self.hover_at(position_logical, scale, modifiers, time, &mut emit);
@@ -1380,7 +1381,7 @@ impl InputRouter {
                             }
                         }
                         CaptureTarget::PopupDismissal | CaptureTarget::Menu { .. } => {
-                            if let Some(menu) = self.active_menu() && menu.contains(pos) {
+                            if let Some((menu, curve)) = self.active_menu() && menu.contains(pos, curve) {
                                 self.menu_hover(menu.generation, pos, &mut emit);
                             } else {
                                 self.hover_at(pos, scale, modifiers, time, &mut emit);
@@ -1464,8 +1465,8 @@ impl InputRouter {
             } => {
                 let pos = position_logical.unwrap_or(self.pointer_logical);
                 let delta_logical = motion.ui_delta_logical(None);
-                if let Some(menu) = self.active_menu() {
-                    if let Some(pane) = menu.hit_pane(pos)
+                if let Some((menu, curve)) = self.active_menu() {
+                    if let Some(pane) = menu.hit_pane(pos, curve)
                         && delta_logical[1].is_finite()
                         && delta_logical[1] != 0.0
                     {
@@ -1868,7 +1869,7 @@ impl InputRouter {
                 if !self.arbiter.pen_active() {
                     self.arbiter.observe_hover(Some(PointerSource::Pen { tool_id }), true);
                 }
-                if let Some(menu) = self.active_menu() && menu.contains(position_logical) {
+                if let Some((menu, curve)) = self.active_menu() && menu.contains(position_logical, curve) {
                     self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
                     if self.pen_over_chrome {
                         self.pen_over_chrome = false;
@@ -2019,7 +2020,7 @@ mod tests {
     impl RouterFixture {
         fn new() -> Self {
             let shared = Arc::new(RuntimeCore::default());
-            let mut hit_builder = HitRegionBuilder::new();
+            let mut hit_builder = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
             hit_builder.push(Rect::new(0.0, 0.0, 300.0, 900.0), true, None);
             shared.ui.set_hit_regions(hit_builder.build());
             let (comp_tx, comp_rx) = mpsc::channel();
@@ -2474,7 +2475,7 @@ mod tests {
 
     fn present_header(shared: &RuntimeCore, scene_seq: u64, height: f32) {
         let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(800.0, 600.0), 1.0);
-        let mut regions = HitRegionBuilder::new();
+        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
         let header = regions.push(Rect::new(0.0, 0.0, 800.0, height), true, None);
         regions.set_window_part(header, ctk_scene::WindowPart::Caption);
         scene.hit_regions = regions.build();
@@ -2519,7 +2520,7 @@ mod tests {
         let wakes = Arc::new(Wakes(Default::default()));
         let (ui_tx, ui_rx) = ctk_loop::channel::<crate::state::UiMsg<(), ()>>(wakes.clone());
         let shared = Arc::new(RuntimeCore::default());
-        let mut chrome = HitRegionBuilder::new();
+        let mut chrome = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
         chrome.push(Rect::new(0.0, 0.0, 300.0, 900.0), true, None);
         shared.ui.set_hit_regions(chrome.build());
         let mut router = InputRouter::new(shared, CompSender::new(mpsc::channel().0, Arc::new(NoopWaker)), ShellUiSender::from_ui_tx(ui_tx));
@@ -2671,7 +2672,7 @@ mod tests {
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {
             position_logical: Some([100.0, 100.0]), ..
         }));
-        f.shared.ui.set_hit_regions(HitRegionBuilder::new().build());
+        f.shared.ui.set_hit_regions(HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
         let down = f.send(RouterInput::PointerButton {
             button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers,
             press_grant: None, time: InputTimestamp::same(20),
@@ -3639,7 +3640,7 @@ mod tests {
     #[test]
     fn circular_hit_region_corner_routes_to_content_and_center_routes_to_ui() {
         let mut f = RouterFixture::new();
-        let mut builder = HitRegionBuilder::new();
+        let mut builder = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
         builder.push_shaped(
             Rect::new(400.0, 400.0, 60.0, 60.0),
             ShapeKind::Circle,
@@ -3936,7 +3937,7 @@ mod tests {
             if pos == [135.0, 75.0]
         ));
         assert!(f.ui_rx.try_recv().is_err());
-        assert!(f.router.active_menu().is_some_and(|m| m.generation == 7));
+        assert!(f.router.active_menu().is_some_and(|(m, _)| m.generation == 7));
     }
 
     #[test]
@@ -4029,7 +4030,7 @@ mod tests {
         assert_eq!(f.pen(7, PenPhase::Hover, [140.0, 70.0], 90), (false, vec![]));
         let palm_outside = f.send(touch(3, PointerPhase::Down, [550.0, 450.0], 95));
         assert!(palm_outside.is_empty());
-        assert!(f.router.active_menu().is_some_and(|m| m.generation == 9));
+        assert!(f.router.active_menu().is_some_and(|(m, _)| m.generation == 9));
         assert_eq!(f.pen(7, PenPhase::Down, [140.0, 70.0], 100), (false, vec![]));
         assert!(f.ui_rx.try_iter().any(|m| matches!(
             m,
@@ -4224,7 +4225,7 @@ mod tests {
 
     fn present_phone_editor(shared: &RuntimeCore, scene_seq: u64, viewport: [f32; 2], edge_back: Option<crate::state::EditorEdgeBack>) {
         let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(viewport[0], viewport[1]), 1.0);
-        scene.hit_regions = HitRegionBuilder::new().build();
+        scene.hit_regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
         shared.ui.present_frame(&crate::state::Frame {
             content_gesture: None,
             editor_edge_back: edge_back,
@@ -4523,7 +4524,7 @@ mod tests {
     #[test]
     fn pointer_filter_routes_touch_halo_to_ui_and_pen_or_mouse_outside_thumb_to_content() {
         let mut f = RouterFixture::new();
-        let mut hits = HitRegionBuilder::new();
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
         let halo = hits.push(Rect::new(0.0, 200.0, 48.0, 48.0), true, None);
         hits.set_pointer_filter(halo, ctk_scene::HitPointerFilter::TouchOnly);
         let thumb = hits.push(Rect::new(0.0, 214.0, 20.0, 20.0), true, None);
@@ -4690,7 +4691,7 @@ mod tests {
         assert_eq!(f.pen(5, PenPhase::Down, [510.0, 400.0], 33), (true, vec![]));
         assert_eq!(f.pen(5, PenPhase::Up, [515.0, 400.0], 34), (true, vec![]));
 
-        let mut regions = HitRegionBuilder::new();
+        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
         let header = regions.push(Rect::new(0.0, 0.0, 800.0, 36.0), true, None);
         regions.set_window_part(header, ctk_scene::WindowPart::Caption);
         let mut built = regions.build();
@@ -4727,7 +4728,7 @@ mod tests {
         let mut f = RouterFixture::new();
         let mods = KeyModifiers::default();
         let publish_chain = |f: &mut RouterFixture, editor_gen, menu_gen| {
-            let mut regions = HitRegionBuilder::new().build();
+            let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
             regions.1 = Some(ctk_scene::NonmodalTransient {
                 generation: editor_gen,
                 opener: Rect::new(20.0, 20.0, 40.0, 40.0),
@@ -4764,7 +4765,7 @@ mod tests {
         assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::MenuDismissed { generation: 53 })));
         assert!(f.router.has_consuming_popup());
 
-        let mut regions = HitRegionBuilder::new();
+        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
         regions.push(Rect::new(300.0, 100.0, 80.0, 30.0), true, None);
         let mut built = regions.build();
         built.2 = Arc::from([Rect::new(300.0, 100.0, 80.0, 30.0)]);
@@ -4790,7 +4791,7 @@ mod tests {
     #[test]
     fn trackpad_pinch_over_live_menu_stays_blocked_until_dismissed() {
         let mut f = RouterFixture::new();
-        let mut regions = HitRegionBuilder::new().build();
+        let mut regions = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
         regions.4 = Some(ctk_scene::PresentedMenu {
             generation: 60,
             panes: Arc::from([ctk_scene::PresentedMenuPane {
@@ -4825,7 +4826,7 @@ mod tests {
     #[test]
     fn pressed_ui_control_pins_selected_snapshot_atomically_across_concurrent_present() {
         let mut f = RouterFixture::new();
-        let mut b1 = HitRegionBuilder::new();
+        let mut b1 = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
         b1.push(Rect::new(20.0, 20.0, 80.0, 40.0), true, None);
         f.shared.ui.publish_presented_hits(1, b1.build());
 
@@ -4834,7 +4835,7 @@ mod tests {
         let pub_shared = Arc::clone(&f.shared);
         let publisher = std::thread::spawn(move || {
             start_pub_rx.recv().unwrap();
-            let mut b2 = HitRegionBuilder::new();
+            let mut b2 = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
             b2.push(Rect::new(200.0, 20.0, 80.0, 40.0), true, None);
             pub_shared.ui.publish_presented_hits(2, b2.build());
             pub_done_tx.send(()).unwrap();
@@ -4867,7 +4868,7 @@ mod tests {
             press_grant: None,
             time: InputTimestamp::same(13),
         });
-        f.shared.ui.publish_presented_hits(3, HitRegionBuilder::new().build());
+        f.shared.ui.publish_presented_hits(3, HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
         assert_eq!(f.shared.ui.presentation().1, 1);
         f.shared.ui.unpin_scene(1, 1);
         let (latest2, retain2) = f.shared.ui.presentation();

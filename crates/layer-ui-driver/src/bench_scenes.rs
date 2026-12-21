@@ -47,7 +47,7 @@ pub fn g0_benchmark_scene(
     let effects = EffectTree::new();
     let scrolls = ScrollTree::new();
     let mut list = DisplayList::new(vp, scale);
-    let mut hit_regions = HitRegionBuilder::new();
+    let mut hit_regions = HitRegionBuilder::new(layer_ui::CAPY_CORNER_CURVE);
 
     let margin = 8.0_f32;
     let header_h = 44.0_f32;

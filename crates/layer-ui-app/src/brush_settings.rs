@@ -1661,7 +1661,7 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
         (hit, node, out.interaction_for_owned(&ComponentKey::BrushSettings, &hit, node))
     };
     let (surface, ..) = register(out, BrushItem::PenPopover, FormTarget::Activate);
-    popup.outline.input_rects(|rect| { out.hit_unconditional(rect, surface); });
+    popup.outline.input_rects(out.corner_curve(), |rect| { out.hit_unconditional(rect, surface); });
     let loc = &frame.frame().snapshot?.settings.localization;
     let clip = popup.outline.rect;
     for (index, dynamic) in row.setting.details.dynamics.iter().enumerate() {

@@ -281,6 +281,10 @@ pub trait CtkApp: MaybeSend + 'static {
         None
     }
 
+    fn corner_curve() -> ctk_scene::CornerCurve {
+        ctk_scene::CornerCurve::SQUIRCLE
+    }
+
     fn register_render_nodes(
         _device: &wgpu::Device,
         _queue: &wgpu::Queue,
@@ -703,7 +707,12 @@ impl<App: CtkApp> UiLoop<App> {
 
     fn resolve_popup_scene(&mut self, slot: PopupSlot, next: Option<PopupSurfaceSpec>, sc: f32, extra: Option<&FramePlatform>) -> Option<Arc<SceneTransaction>> {
         let spec = next?;
-        self.cached_popup_scene(slot, spec, extra).or_else(|| self.app.build_popup_scene(slot, sc).map(Arc::new))
+        self.cached_popup_scene(slot, spec, extra).or_else(|| {
+            self.app.build_popup_scene(slot, sc).map(|mut scene| {
+                scene.hit_regions = scene.hit_regions.with_corner_curve(App::corner_curve());
+                Arc::new(scene)
+            })
+        })
     }
 
     fn capture_platform(&mut self, sc: f32) -> Arc<FramePlatform> {
@@ -1208,7 +1217,8 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             let sc = self.scale.max(0.5) as f32;
             let build_start = web_time::Instant::now();
             if repaint && !dirty.rebuild { self.app.prepare_repaint(); }
-            let built = self.app.build_scene(vp, sc, now_ns);
+            let mut built = self.app.build_scene(vp, sc, now_ns);
+            built.scene.hit_regions = built.scene.hit_regions.with_corner_curve(App::corner_curve());
             let ui_build_ns = build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             self.shared.ui.set_menu_live(self.app.menu_live());
             for action in built.actions {
@@ -1405,7 +1415,7 @@ pub(crate) mod tests {
     #[test]
     fn wheel_coalescing_keeps_the_presented_target_and_releases_every_pin() {
         let shared = SharedState::<u32>::default();
-        let mut regions = ctk_scene::HitRegionBuilder::new();
+        let mut regions = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
         regions.push(Rect::new(0.0, 0.0, 20.0, 20.0), true, None);
         let regions = regions.build();
         let mut messages = Vec::new();
@@ -3175,5 +3185,159 @@ pub(crate) mod tests {
         let after = scheduler.frame(frame_due_by);
         assert_eq!(after, None);
         assert_eq!(timer_ticks.lock().unwrap().as_slice(), &[deadline]);
+    }
+
+    #[test]
+    fn app_corner_curve_drives_local_dispatch_published_regions_and_standalone_menu() {
+        use ctk::{
+            BuildInputs, Component, ComponentInput, Components, DefaultClass, DefaultTheme, MenuCatalog, MenuPopup,
+            MenuStyle, OwnedHits, PaintCtx, PodDamageTracker, PointerEvent, PointerPhase, PointerSource, PopupItemSpec,
+            PopupStack, SceneAssembly, SurfaceTone, UpdateOp, WindowShell, dispatch_pointer_event,
+        };
+        use ctk_scene::{CornerCurve, CursorIcon, Radii, Rect, ShapeKind, TransformTree};
+
+        struct Card { key: u8, rect: Rect, radii: Radii }
+        impl Component for Card {
+            type Key = u8;
+            type Target = u8;
+            type Msg = u8;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { self.key }
+            fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+                out.hit_unconditional_shaped(self.rect, ShapeKind::Squircle, self.radii, CursorIcon::Default, self.key);
+            }
+            fn handle(
+                &mut self,
+                _: &mut (),
+                hit: Option<&ctk::RoutedHit<u8, u8>>,
+                _: Rect,
+                input: ComponentInput<'_, u8, u8>,
+            ) -> ctk::Update<u8> {
+                if let (Some(h), ComponentInput::Pointer(ev, _)) = (hit, input)
+                    && ev.phase == PointerPhase::Down
+                {
+                    return ctk::Update::intent(h.target);
+                }
+                ctk::Update::ignored()
+            }
+        }
+
+        struct CurvedApp {
+            components: Components<Card>,
+            shell: WindowShell<(), (), u8, u8>,
+            hits: OwnedHits<u8, u8>,
+            damage: PodDamageTracker,
+            pressed: Vec<u8>,
+        }
+        impl CurvedApp {
+            fn new() -> Self {
+                let curve = Self::corner_curve();
+                let mut components = Components::new(curve);
+                components.push(Card { key: 1, rect: Rect::new(0.0, 0.0, 120.0, 120.0), radii: Radii::ZERO });
+                components.push(Card { key: 2, rect: Rect::new(0.0, 0.0, 80.0, 80.0), radii: Radii::uniform(18.0) });
+                Self {
+                    components,
+                    shell: WindowShell::new(0, 0, [0; 3], curve),
+                    hits: OwnedHits::new(curve),
+                    damage: PodDamageTracker::default(),
+                    pressed: Vec::new(),
+                }
+            }
+        }
+        impl CtkApp for CurvedApp {
+            type Snapshot = ();
+            type Action = ();
+            type Query = ();
+            fn corner_curve() -> CornerCurve { CornerCurve::new(2.75) }
+            fn initial_accessibility_tree(&self) -> accesskit::TreeUpdate { make_tree(0.0) }
+            fn build_a11y_tree(&mut self) -> accesskit::TreeUpdate { make_tree(0.0) }
+            fn notify(&mut self, _: AppEvent) -> NotifyOutcome { NotifyOutcome::default() }
+            fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<()> {
+                let mut assembly = SceneAssembly::new(TransformTree::new(), vp, scale, 0.0, Self::corner_curve());
+                self.components.build_selected(&(), (vp, scale), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
+                let mut motion = ctk::CompositorMotionState::new();
+                let (scene, hits) = assembly.finalize(vp, 0, true, now_ns, &mut self.damage, &mut motion);
+                self.hits = hits;
+                BuiltAppScene {
+                    scene, motion, actions: Vec::new(), effects: Vec::new(), direct_scroll_targets: Vec::new(),
+                    animating: false, content_gesture: None, chrome_backdrop: None, glass_still: None,
+                    hides_content: false, covers_canvas: false, ime_active: false, a11y_changed: false,
+                }
+            }
+            fn handle_input(&mut self, input: AppInput) -> InputOutcome {
+                if let AppInput::Pointer { phase, source, pos, viewport, now_ns, .. } = input {
+                    let ev = PointerEvent::from_source(source, phase, pos, viewport, now_ns);
+                    let outcome = dispatch_pointer_event(&mut self.components, &self.hits, &mut self.shell, &[], ev, |_, _, _, _, _| false, |_, _| ());
+                    for op in outcome.ops {
+                        if let UpdateOp::Intent(target) = op {
+                            self.pressed.push(target);
+                        }
+                    }
+                }
+                InputOutcome::default()
+            }
+        }
+
+        let corner = [3.5, 3.5];
+        let interior = [10.0, 10.0];
+        let top_rect = Rect::new(0.0, 0.0, 80.0, 80.0);
+        assert!(ctk_scene::rect_contains_shape(top_rect, ShapeKind::Squircle, Radii::uniform(18.0), corner, CornerCurve::SQUIRCLE));
+        assert!(!ctk_scene::rect_contains_shape(top_rect, ShapeKind::Squircle, Radii::uniform(18.0), corner, CurvedApp::corner_curve()));
+
+        let mut app = CurvedApp::new();
+        let built = app.build_scene([200.0, 200.0], 1.0, 1);
+        assert_eq!(built.scene.hit_regions.corner_curve(), CurvedApp::corner_curve());
+        let pub_corner = built.scene.hit_regions.hit_test(corner).expect("panel beneath corner");
+        let pub_interior = built.scene.hit_regions.hit_test(interior).expect("top card interior");
+        assert_eq!(pub_corner.rect, Rect::new(0.0, 0.0, 120.0, 120.0));
+        assert_eq!(pub_interior.rect, top_rect);
+
+        let press = |app: &mut CurvedApp, pos: [f32; 2], t: u64| {
+            app.handle_input(AppInput::Pointer {
+                phase: PointerPhase::Down, source: PointerSource::Mouse { button: ctk::MouseButton::Primary },
+                pos, viewport: [200.0, 200.0], modifiers: Default::default(), press_grant: None,
+                presentation: None, input_ns: t, now_ns: t, window_leave: false,
+            });
+            app.handle_input(AppInput::Pointer {
+                phase: PointerPhase::Up, source: PointerSource::Mouse { button: ctk::MouseButton::Primary },
+                pos, viewport: [200.0, 200.0], modifiers: Default::default(), press_grant: None,
+                presentation: None, input_ns: t + 1, now_ns: t + 1, window_leave: false,
+            });
+        };
+        press(&mut app, corner, 10);
+        press(&mut app, interior, 20);
+        assert_eq!(app.pressed, vec![1, 2], "local dispatch must reach panel beneath transparent 2.75 corner");
+
+        struct BigCornerTheme(DefaultTheme);
+        impl MenuCatalog for BigCornerTheme {
+            type Class = DefaultClass;
+            fn menu_style(&self, class: DefaultClass, tone: SurfaceTone, state: ctk::Interaction) -> MenuStyle {
+                let mut style = self.0.menu_style(class, tone, state);
+                style.surface.radius = 18.0;
+                style.min_width = 80.0;
+                style.max_width = 80.0;
+                style
+            }
+        }
+        impl ctk::ScrollbarCatalog for BigCornerTheme {
+            type Class = DefaultClass;
+            fn scrollbar_style(&self, class: DefaultClass, tone: SurfaceTone, state: ctk::Interaction) -> ctk::ScrollbarStyle {
+                self.0.scrollbar_style(class, tone, state)
+            }
+        }
+        let theme = BigCornerTheme(DefaultTheme::dark());
+        let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, ctk::Interaction::NONE);
+        let mut stack = PopupStack::new(CurvedApp::corner_curve());
+        stack.set_viewport(Rect::new(0.0, 0.0, 200.0, 200.0));
+        stack.open_menu("m", "M".into(), vec![vec![PopupItemSpec::command("A", Some(1u32)), PopupItemSpec::command("B", Some(2u32)), PopupItemSpec::command("C", Some(3u32))]], Rect::new(0.0, 0.0, 40.0, 20.0), &style, 0);
+        let popup = stack.root_menu().unwrap();
+        let menu_275 = MenuPopup { class: DefaultClass, popup, scale: 1.0 }.scene(&theme, CurvedApp::corner_curve());
+        let menu_4 = MenuPopup { class: DefaultClass, popup, scale: 1.0 }.scene(&theme, CornerCurve::SQUIRCLE);
+        assert!(!menu_275.hit_regions.opaque_at(corner), "standalone 2.75 menu must reject hit at transparent corner");
+        assert!(menu_275.hit_regions.opaque_at(interior), "standalone 2.75 menu must accept interior hit");
+        assert!(menu_4.hit_regions.opaque_at(corner), "standalone n=4 menu accepts same corner pixel");
+        let in_window_menu = stack.menu_scene(DefaultClass, 1.0, &theme).unwrap();
+        assert_eq!(in_window_menu.hit_regions.corner_curve(), CurvedApp::corner_curve());
     }
 }

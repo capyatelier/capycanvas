@@ -221,9 +221,9 @@ mod tests {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             for (radius, shape) in cases {
                 for scale in [1., 2.] {
-                    let mut components = Components::new();
+                    let mut components = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
                     components.push(Window(radius, shape));
-                    let mut assembly = SceneAssembly::new(TransformTree::new(), VIEWPORT, scale, radius);
+                    let mut assembly = SceneAssembly::new(TransformTree::new(), VIEWPORT, scale, radius, ctk_scene::CornerCurve::SQUIRCLE);
                     components.build_scene(&theme, VIEWPORT, scale, &mut assembly.splice_target());
                     let mut tx = SceneTransaction::empty(Size::new(VIEWPORT[0], VIEWPORT[1]), scale);
                     *std::sync::Arc::make_mut(&mut tx.display_list) = assembly.list;
@@ -265,7 +265,7 @@ mod tests {
             let mut style = theme.popup_menu_style(class, None);
             style.surface.border = ctk::Border::new(theme.palette.popover_border, 1.0);
             let anchor = Rect::new(53., 11., 61., 26.);
-            let mut menus = PopupStack::new();
+            let mut menus = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
             menus.set_viewport(Rect::new(0., 0., 300., 200.));
             menus.open_menu((), String::new(), vec![vec![PopupItemSpec::command("Open", Some(()))]], anchor, &style, 1);
             let cx = (anchor.x + anchor.width/2.).floor();
@@ -867,7 +867,7 @@ mod tests {
             content: ctk_scene::Rect::new(10.0, 20.0, 200.0, 180.0),
         };
         for tabs in [false, true] {
-            let scene = ctk::SceneAssembly::standalone([400.0, 400.0], 1.0, |ctx| {
+            let scene = ctk::SceneAssembly::standalone([400.0, 400.0], 1.0, ctk_scene::CornerCurve::SQUIRCLE, |ctx| {
                 let _ = components::surface::drawer_surface_with_style(
                     ctx, &theme, &geom, custom, Some(ctk_scene::GlassMode::ElevatedBlur), false, tabs, ctk_scene::TransformId::ROOT,
                 );
@@ -911,10 +911,10 @@ mod tests {
         let panel_style = theme.surface_style(CapySurface::Panel, SurfaceTone::Glass);
         assert!(panel_style.contrast.is_some());
         let rect = ctk_scene::Rect::new(20.0, 20.0, 160.0, 120.0);
-        let glass_scene = ctk::SceneAssembly::standalone([300.0, 300.0], 1.0, |ctx| {
+        let glass_scene = ctk::SceneAssembly::standalone([300.0, 300.0], 1.0, ctk_scene::CornerCurve::SQUIRCLE, |ctx| {
             ctx.glass_surface(rect, ctk_scene::Radii::uniform(panel_style.radius), ctk_scene::ShapeKind::Squircle, panel_style, ctk_scene::GlassMode::CanvasBlur);
         });
-        let popover_scene = ctk::SceneAssembly::standalone([300.0, 300.0], 1.0, |ctx| {
+        let popover_scene = ctk::SceneAssembly::standalone([300.0, 300.0], 1.0, ctk_scene::CornerCurve::SQUIRCLE, |ctx| {
             ctx.popover_glass(
                 ctk_scene::PopupOutline { rect, radius: panel_style.radius, shape: ctk_scene::ShapeKind::Squircle, pointer: None },
                 ctk_scene::BackgroundClip::PaddingBox,

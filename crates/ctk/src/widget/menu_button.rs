@@ -98,7 +98,7 @@ mod tests {
         assert_ne!(selected.fill, rest.fill);
         assert_ne!(disabled.text_color, rest.text_color);
 
-        let mut builder: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 40.0], 1.0, false, crate::InteractionSnapshot::empty());
+        let mut builder: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 40.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder);
         let layout = MenuButton {
             class: DefaultClass,

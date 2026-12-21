@@ -2874,7 +2874,7 @@ mod tests {
 
             let green = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [43.0 / 255.0, 188.0 / 255.0, 94.0 / 255.0, 1.0]).unwrap();
             let outside_dismiss = open_transient.or(Some(transient))
-                .filter(|t| !t.contains([450.0, 480.0]))
+                .filter(|t| !t.contains([450.0, 480.0], layer_ui::CAPY_CORNER_CURVE))
                 .map(|t| host.dismiss_transient(Some(t.generation)));
             sync_chrome(&mut s, &mut host, &mut snap, &mut rev, &mut facts, outside_dismiss.into_iter().collect(), vec![
                 UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Color { color: green } } },

@@ -2862,7 +2862,7 @@ mod tests {
         };
         let mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
         let mut parts: ctk::PartTable<OverlayPart<CommandId, ()>> = ctk::PartTable::new();
-        let mut comps = ctk::Components::new();
+        let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
             mount_edge_sheet_filter_footer(
                 ctx,
@@ -2885,7 +2885,7 @@ mod tests {
                 },
             );
         })));
-        let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), [390.0, 844.0], 1.0, 0.0);
+        let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), [390.0, 844.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = assembly.splice_target();
         comps.build_scene(&(), [390.0, 844.0], 1.0, &mut target);
 

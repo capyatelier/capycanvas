@@ -171,7 +171,7 @@ mod tests {
         let elevation = crate::style::Tokens::light().elevation;
         let (base, corner) = (Rect::new(8.0, 450.0, 395.0, 364.0), Rect::new(4.0, 814.0, 42.0, 16.0));
         let subtree = |revision: u64| {
-            let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([411.0, 869.0], 1.0, false, InteractionSnapshot::empty());
+            let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([411.0, 869.0], 1.0, false, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let mut ctx = crate::PaintCtx::from_builder(&mut out);
             ctx.set_base_rect(base, false);
             ctx.record_damage(corner);

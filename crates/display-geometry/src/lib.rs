@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod curve;
+pub use curve::CornerCurve;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OutputScale(f64);
 

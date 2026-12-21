@@ -1,6 +1,6 @@
 use crate::damage::MAX_DAMAGE_HISTORY;
 use crate::{
-    ClipNode, ClipTree, Color, CustomNodeId, DamageTracker, DisplayList, DrawCmd, Edges, EffectId,
+    ClipNode, ClipTree, Color, CornerCurve, CustomNodeId, DamageTracker, DisplayList, DrawCmd, Edges, EffectId,
     EffectTree, HitRegionBuilder, NodeId, OptimisticContact, PixelRect, Radii, Rect, ScrollNode,
     ScrollTree, ShapeKind, Size, SyncedScrollOffset, TransformId, TransformTree,
 };
@@ -148,7 +148,7 @@ fn synced_scroll_offset_reconciles_without_snapback() {
 
 #[test]
 fn optimistic_contact_holds_until_release_seq_acked() {
-    let mut hits = HitRegionBuilder::new();
+    let mut hits = HitRegionBuilder::new(CornerCurve::SQUIRCLE);
     let widget_id = hits.push(Rect::new(0.0, 0.0, 80.0, 30.0), true, None);
     let mut contact = OptimisticContact::begin(widget_id, 1, [12.0, 34.0], 0.25);
     contact.update(0.75);
@@ -171,7 +171,7 @@ fn hit_test_regions_returns_topmost_and_opaque_regions() {
         viewport_size: Size::new(300.0, 400.0),
         transform: TransformId::ROOT,
     });
-    let mut builder = HitRegionBuilder::new();
+    let mut builder = HitRegionBuilder::new(CornerCurve::SQUIRCLE);
     let id1 = builder.push(Rect::new(0.0, 0.0, 300.0, 400.0), true, Some(scroll_id));
     let id2 = builder.push(Rect::new(20.0, 20.0, 100.0, 40.0), true, None);
     let id3 = builder.push(Rect::new(500.0, 500.0, 80.0, 80.0), false, None);
@@ -630,7 +630,7 @@ fn new_draw_cmd_world_bounds_and_gradient_helpers() {
 #[test]
 fn masked_hit_region_excludes_the_circle_at_its_translated_rect() {
     let rect = Rect::new(20., 30., 100., 100.);
-    let mut builder = HitRegionBuilder::new();
+    let mut builder = HitRegionBuilder::new(CornerCurve::SQUIRCLE);
     let id = builder.push(rect, true, None);
     builder.set_mask(id, crate::HitMask::OutsideCircle { center: [100., 100.], radius: 80. });
     let regions = builder.build();
@@ -638,15 +638,15 @@ fn masked_hit_region_excludes_the_circle_at_its_translated_rect() {
     assert_eq!(regions.hit_test([116., 126.]), None);
     assert_eq!(regions.hit_test([19., 34.]), None);
     let region = regions.hit_test([24., 34.]).unwrap();
-    assert!(region.contains_at(rect.translate(50., -20.), [74., 14.]));
-    assert!(!region.contains_at(rect.translate(50., -20.), [166., 106.]));
+    assert!(region.contains_at(rect.translate(50., -20.), [74., 14.], crate::CornerCurve::SQUIRCLE));
+    assert!(!region.contains_at(rect.translate(50., -20.), [166., 106.], crate::CornerCurve::SQUIRCLE));
 }
 
 #[test]
 fn hit_regions_respect_circle_and_squircle_shapes_and_signed_radii() {
     use crate::{CursorIcon, GlassMode};
 
-    let mut builder = HitRegionBuilder::new();
+    let mut builder = HitRegionBuilder::new(CornerCurve::SQUIRCLE);
     let circle_id = builder.push_shaped(
         Rect::new(0.0, 0.0, 100.0, 100.0),
         ShapeKind::Circle,
@@ -701,7 +701,7 @@ fn hit_regions_respect_circle_and_squircle_shapes_and_signed_radii() {
 fn hit_regions_filter_touch_and_non_touch_sources() {
     use crate::HitPointerFilter;
 
-    let mut builder = HitRegionBuilder::new();
+    let mut builder = HitRegionBuilder::new(CornerCurve::SQUIRCLE);
     let halo_id = builder.push(Rect::new(0.0, 100.0, 48.0, 48.0), true, None);
     builder.set_pointer_filter(halo_id, HitPointerFilter::TouchOnly);
     let thumb_id = builder.push(Rect::new(0.0, 114.0, 20.0, 20.0), true, None);
@@ -984,10 +984,49 @@ fn glass_rail_bounds_and_transform_remap() {
 #[test]
 fn superellipse_shape_matches_fourth_power_profile() {
     let rect = Rect::new(-14.0, -6.0, 28.0, 12.0);
-    assert!(crate::rect_contains_shape(rect, ShapeKind::Superellipse, Radii::ZERO, [13.0, 3.75]));
-    assert!(!crate::rect_contains_shape(rect, ShapeKind::Superellipse, Radii::ZERO, [12.0, 5.5]));
-    assert!(!crate::rect_contains_shape(rect, ShapeKind::Superellipse, Radii::ZERO, [13.0, 4.5]));
-    assert!(!crate::rect_contains_shape(rect, ShapeKind::Circle, Radii::uniform(6.0), [13.0, 3.75]));
+    let curve = crate::CornerCurve::SQUIRCLE;
+    assert!(crate::rect_contains_shape(rect, ShapeKind::Superellipse, Radii::ZERO, [13.0, 3.75], curve));
+    assert!(!crate::rect_contains_shape(rect, ShapeKind::Superellipse, Radii::ZERO, [12.0, 5.5], curve));
+    assert!(!crate::rect_contains_shape(rect, ShapeKind::Superellipse, Radii::ZERO, [13.0, 4.5], curve));
+    assert!(!crate::rect_contains_shape(rect, ShapeKind::Circle, Radii::uniform(6.0), [13.0, 3.75], curve));
+}
+
+#[test]
+fn corner_curve_exact_math_holds_at_circle_2_75_and_squircle() {
+    use crate::{CornerCurve, PopupOutline};
+
+    let circle = CornerCurve::CIRCLE;
+    let mid = CornerCurve::new(2.75);
+    let squircle = CornerCurve::SQUIRCLE;
+
+    assert!((circle.safe_interior_inset() - (1.0 - std::f32::consts::FRAC_1_SQRT_2)).abs() < 1e-6);
+    assert!((circle.circle_fit() - 1.0).abs() < 1e-6);
+    assert!((squircle.safe_interior_inset() - (1.0 - 2.0_f32.powf(-0.25))).abs() < 1e-6);
+    assert!((squircle.circle_fit() - 0.5432136).abs() < 1e-5);
+    assert!((mid.safe_interior_inset() - (1.0 - 2.0_f32.powf(-1.0 / 2.75))).abs() < 1e-6);
+    assert!(circle.safe_interior_inset() > mid.safe_interior_inset());
+    assert!(mid.safe_interior_inset() > squircle.safe_interior_inset());
+
+    let corner_rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let radii = Radii::uniform(40.0);
+    for curve in [circle, mid, squircle] {
+        let diag = 40.0 * curve.safe_interior_inset();
+        assert!(crate::rect_contains_shape(corner_rect, ShapeKind::Squircle, radii, [diag + 0.05, diag + 0.05], curve));
+        assert!(!crate::rect_contains_shape(corner_rect, ShapeKind::Squircle, radii, [diag - 0.05, diag - 0.05], curve));
+
+        let outline = PopupOutline { rect: corner_rect, radius: 40.0, shape: ShapeKind::Squircle, pointer: None };
+        assert!(outline.contains([diag + 0.05, diag + 0.05], curve));
+        assert!(!outline.contains([diag - 0.05, diag - 0.05], curve));
+
+        let [px, py] = curve.point_on_quadrant(std::f32::consts::FRAC_PI_4);
+        assert!((curve.norm(px, py) - 1.0).abs() < 1e-6);
+        assert!((curve.superellipse_sdf([px * 14.0, py * 6.0], [14.0, 6.0])).abs() < 1e-5);
+    }
+
+    let between_275_and_4 = [40.0 * 0.19, 40.0 * 0.19];
+    assert!(crate::rect_contains_shape(corner_rect, ShapeKind::Squircle, radii, between_275_and_4, squircle));
+    assert!(!crate::rect_contains_shape(corner_rect, ShapeKind::Squircle, radii, between_275_and_4, mid));
+    assert!(!crate::rect_contains_shape(corner_rect, ShapeKind::Squircle, radii, between_275_and_4, circle));
 }
 
 #[test]
@@ -1025,6 +1064,7 @@ fn clip_tree_and_damage_tracker_preserve_and_diff_clip_shape() {
 
 #[test]
 fn superellipse_popup_outline_excludes_corner_crescents_and_matches_input_rects() {
+    let curve = crate::CornerCurve::SQUIRCLE;
     let origin = [10.0_f32, 20.0];
     let rect = Rect::new(origin[0], origin[1], 258.0, 258.0);
     for radius in [18.0_f32, 0.0] {
@@ -1035,23 +1075,23 @@ fn superellipse_popup_outline_excludes_corner_crescents_and_matches_input_rects(
             pointer: None,
         };
         let mut rects = Vec::new();
-        outline.input_rects(|r| rects.push(r));
+        outline.input_rects(curve, |r| rects.push(r));
         let covered = |pt: [f32; 2]| rects.iter().any(|r| r.contains(pt));
 
         let outside = [origin[0] + 5.0, origin[1] + 20.0];
         let center = [origin[0] + 129.0, origin[1] + 129.0];
         let top_mid = [origin[0] + 129.0, origin[1] + 5.0];
-        assert!(!outline.contains(outside), "r={radius}: corner crescent must be outside");
+        assert!(!outline.contains(outside, curve), "r={radius}: corner crescent must be outside");
         assert!(!covered(outside), "r={radius}: input_rects must not cover corner crescent");
-        assert!(outline.contains(center) && covered(center), "r={radius}: center must be inside");
-        assert!(outline.contains(top_mid) && covered(top_mid), "r={radius}: top midpoint must be inside");
+        assert!(outline.contains(center, curve) && covered(center), "r={radius}: center must be inside");
+        assert!(outline.contains(top_mid, curve) && covered(top_mid), "r={radius}: top midpoint must be inside");
 
         for py in 0..258 {
             for px in 0..258 {
                 let pt = [origin[0] + px as f32 + 0.5, origin[1] + py as f32 + 0.5];
                 assert_eq!(
                     covered(pt),
-                    outline.contains(pt),
+                    outline.contains(pt, curve),
                     "r={radius}: input_rects diverged from contains at {pt:?}",
                 );
             }
@@ -1065,13 +1105,13 @@ fn superellipse_popup_outline_excludes_corner_crescents_and_matches_input_rects(
         pointer: None,
     };
     let mut odd_rects = Vec::new();
-    odd.input_rects(|r| odd_rects.push(r));
+    odd.input_rects(curve, |r| odd_rects.push(r));
     for py in 0..257 {
         for px in 0..257 {
             let pt = [5.0 + px as f32 + 0.5, 7.0 + py as f32 + 0.5];
             assert_eq!(
                 odd_rects.iter().any(|r| r.contains(pt)),
-                odd.contains(pt),
+                odd.contains(pt, curve),
                 "odd superellipse input_rects diverged at {pt:?}",
             );
         }
@@ -1085,20 +1125,20 @@ fn superellipse_popup_outline_excludes_corner_crescents_and_matches_input_rects(
             pointer: None,
         };
         let mut rects = Vec::new();
-        outline.input_rects(|r| rects.push(r));
+        outline.input_rects(curve, |r| rects.push(r));
         assert!(
             rects.contains(&Rect::new(origin[0], origin[1] + 18.0, 258.0, 222.0)),
             "{shape:?}: middle full-width rect must stay unchanged",
         );
-        assert!(outline.contains([origin[0] + 5.0, origin[1] + 20.0]));
-        assert!(!outline.contains([origin[0] + 1.0, origin[1] + 1.0]));
-        assert_eq!(outline.contains([origin[0] + 5.0, origin[1] + 5.0]), corner_5_inside);
+        assert!(outline.contains([origin[0] + 5.0, origin[1] + 20.0], curve));
+        assert!(!outline.contains([origin[0] + 1.0, origin[1] + 1.0], curve));
+        assert_eq!(outline.contains([origin[0] + 5.0, origin[1] + 5.0], curve), corner_5_inside);
         for py in 0..258 {
             for px in 0..258 {
                 let pt = [origin[0] + px as f32 + 0.5, origin[1] + py as f32 + 0.5];
                 assert_eq!(
                     rects.iter().any(|r| r.contains(pt)),
-                    outline.contains(pt),
+                    outline.contains(pt, curve),
                     "{shape:?}: input_rects diverged from contains at {pt:?}",
                 );
             }

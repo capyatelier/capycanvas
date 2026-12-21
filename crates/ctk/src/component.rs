@@ -402,22 +402,23 @@ pub struct Components<C: Component> {
     a11y_owners: RefCell<Arc<NodeOwners<C::Key>>>,
     declares_a11y: bool,
     reconcile_repaint: bool,
-}
-
-impl<C: Component> Default for Components<C> {
-    fn default() -> Self { Self::new() }
+    corner_curve: ctk_scene::CornerCurve,
 }
 
 impl<C: Component> Components<C> {
-    pub fn new() -> Self {
+    pub fn new(corner_curve: ctk_scene::CornerCurve) -> Self {
         Self {
             entries: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
-            a11y_owners: RefCell::new(Arc::default()), declares_a11y: true, reconcile_repaint: false,
+            a11y_owners: RefCell::new(Arc::default()), declares_a11y: true, reconcile_repaint: false, corner_curve,
         }
+    }
+
+    pub fn corner_curve(&self) -> ctk_scene::CornerCurve {
+        self.corner_curve
     }
 
     pub fn gesture_policy(&self) -> contact_gestures::Policy { self.gesture_policy }
@@ -1029,6 +1030,7 @@ impl<C: Component> Components<C> {
             static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             VERIFY.get_or_init(|| std::env::var_os("CTK_VERIFY_RETAINED").is_some())
         };
+        debug_assert_eq!(target.hits.corner_curve(), self.corner_curve);
         self.transient = None;
         self.popup_triggers.clear();
         self.pen_surfaces.clear();
@@ -1068,7 +1070,7 @@ impl<C: Component> Components<C> {
                 let mut checks = cache.key.take().map_or_else(Vec::new, |input| input.reads);
                 checks.clear();
                 let mut inputs = BuildInputs { context: ctx, checks: &mut checks, reusable: true, verify: false };
-                let mut builder = SubtreeBuilder::new(viewport, scale, declares_a11y, interaction.snapshot(focus, |lane| self.dispatcher.shows_press_in(lane)));
+                let mut builder = SubtreeBuilder::new(viewport, scale, declares_a11y, interaction.snapshot(focus, |lane| self.dispatcher.shows_press_in(lane)), self.corner_curve);
                 transitions.borrow_mut().set_current_owner(Some(key.clone()));
                 let mut paint = PaintCtx::from_builder(&mut builder).with_mounts(&self.mounts).with_transitions(transitions, now_ns);
                 component.build(&mut inputs, &mut paint);
@@ -1088,7 +1090,7 @@ impl<C: Component> Components<C> {
                 if verify && !retained {
                     let mut checks = Vec::new();
                     let mut inputs = BuildInputs { context: ctx, checks: &mut checks, reusable: true, verify: true };
-                    let mut builder = SubtreeBuilder::new(viewport, scale, cache.subtree.declares_a11y(), interaction.snapshot(focus, |lane| self.dispatcher.shows_press_in(lane)));
+                    let mut builder = SubtreeBuilder::new(viewport, scale, cache.subtree.declares_a11y(), interaction.snapshot(focus, |lane| self.dispatcher.shows_press_in(lane)), self.corner_curve);
                     let preview_transitions = RefCell::new(transitions.borrow().clone());
                     preview_transitions.borrow_mut().set_current_owner(Some(key.clone()));
                     let mut paint = PaintCtx::from_builder(&mut builder).with_mounts(&self.mounts).with_transitions(&preview_transitions, now_ns);

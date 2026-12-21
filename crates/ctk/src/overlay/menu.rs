@@ -63,12 +63,13 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
         }
     }
 
-    pub fn scene<Th: MenuCatalog<Class = C>>(&self, theme: &Th) -> SceneTransaction {
-        popup_scene(self.popup.logical_size, self.scale, |ctx, hits| {
+    pub fn scene<Th: MenuCatalog<Class = C>>(&self, theme: &Th, curve: ctk_scene::CornerCurve) -> SceneTransaction {
+        popup_scene(self.popup.logical_size, self.scale, curve, |ctx, hits| {
             self.paint(ctx, theme);
             let [w,h] = self.popup.logical_size;
-            PopoverSurface::new(Rect::new(0., 0., w as f32, h as f32), None,
-                &theme.menu_style(self.class, ctx.tone, Interaction::NONE)).outline.input_rects(|rect| { hits.push(rect, true, None); });
+            let style = theme.menu_style(self.class, ctx.tone, Interaction::NONE);
+            PopoverSurface::new(Rect::new(0., 0., w as f32, h as f32), None, &style)
+                .outline.input_rects(ctx.corner_curve(), |rect| { hits.push(rect, true, None); });
         })
     }
 }
@@ -247,7 +248,7 @@ mod tests {
         let mut save = PopupItemSpec::command("Save", Some(1u32));
         save.shortcut = Some("Ctrl+S".into());
         save.selected = Some(crate::ChoiceIndicator::Check(true));
-        let mut stack = crate::PopupStack::new();
+        let mut stack = crate::PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(Rect::new(0.0, 0.0, 400.0, 300.0));
         stack.open_menu("file", "File".into(), vec![vec![save]], Rect::new(0.0, 0.0, 40.0, 24.0), &rest, 0);
         stack.hover_menu_item(Some((0, Some(0))));
@@ -256,7 +257,7 @@ mod tests {
             popup: stack.root_menu().unwrap(),
             scale: 1.0,
         }
-        .scene(&theme);
+        .scene(&theme, ctk_scene::CornerCurve::SQUIRCLE);
         assert!(scene.display_list.commands.len() >= 5);
         assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));
     }
@@ -279,7 +280,7 @@ mod tests {
         disabled.shortcut = Some("Ctrl+E".into());
         disabled.icon = Some(IconId::from_static("document-export"));
 
-        let mut stack = crate::PopupStack::new();
+        let mut stack = crate::PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         let viewport = Rect::new(0.0, 0.0, 400.0, 300.0);
         stack.set_viewport(viewport);
         stack.open_menu(
@@ -301,7 +302,7 @@ mod tests {
             popup: stack.root_menu().unwrap(),
             scale: 1.0,
         }
-        .scene(&light);
+        .scene(&light, ctk_scene::CornerCurve::SQUIRCLE);
 
         let surface_fill = scene.display_list.commands.iter().find_map(|c| match c {
             DrawCmd::Popover { fill, .. } => Some(*fill),

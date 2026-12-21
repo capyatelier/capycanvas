@@ -120,10 +120,10 @@ pub const PANEL_CONTROL_METRICS: PanelControlMetrics = PanelControlMetrics {
     switch_knob_margin: 1.,
 };
 
-pub const CORNER_FIT: f32 = 0.54;
+pub const LEGACY_CSS_CORNER_FIT: f32 = 0.54;
 
 pub const fn squircle_radius(css_radius: f32) -> f32 {
-    css_radius / CORNER_FIT
+    css_radius / LEGACY_CSS_CORNER_FIT
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]

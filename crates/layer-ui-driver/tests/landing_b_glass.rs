@@ -3822,7 +3822,7 @@ fn recheck5_medium_two_retired_menu_layers_keep_distinct_colors() {
     let mut driver = CompositorDriver::new(
         device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
     );
-    let mut host = Components::new();
+    let mut host = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     host.push(Parent { idx: 0, origin: [16.0, 16.0], color: [1.0, 0.0, 0.0, 1.0] });
     host.push(Parent { idx: 1, origin: [112.0, 16.0], color: [0.0, 0.0, 1.0, 1.0] });
     let mut damage = ctk::PodDamageTracker::new();
@@ -3833,7 +3833,7 @@ fn recheck5_medium_two_retired_menu_layers_keep_distinct_colors() {
         let tx0 = transforms.push(Some(TransformId::ROOT), [16.0, 16.0], [1.0, 1.0]);
         let tx1 = transforms.push(Some(TransformId::ROOT), [112.0, 16.0], [1.0, 1.0]);
         let ctx = Ctx { open, txs: [tx0, tx1] };
-        let mut assembly = SceneAssembly::new(transforms, vp, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(transforms, vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = assembly.splice_target();
         host.build_selected(&ctx, (vp, 1.0), now_ns, &mut target, |_| true, |_, _, _| {});
         assembly.finalize(vp, 1, true, now_ns, &mut damage, &mut motion).0
@@ -3904,7 +3904,7 @@ fn recheck6_same_local_key_retired_under_two_owners_never_aliases_later_layer_te
     let mut driver = CompositorDriver::new(
         device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
     );
-    let mut host = Components::new();
+    let mut host = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     host.push(Parent { idx: 0 });
     host.push(Parent { idx: 1 });
     let mut damage = ctk::PodDamageTracker::new();
@@ -3916,7 +3916,7 @@ fn recheck6_same_local_key_retired_under_two_owners_never_aliases_later_layer_te
         let tx1 = transforms.push(Some(TransformId::ROOT), [112.0, 16.0], [1.0, 1.0]);
         let tx_c = c_x.map(|x| transforms.push(Some(TransformId::ROOT), [x, 16.0], [1.0, 1.0]));
         let ctx = Ctx { open, origins: [[a_x, 16.0], [112.0, 16.0]], txs: [tx0, tx1] };
-        let mut assembly = SceneAssembly::new(transforms, vp, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(transforms, vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         {
             let mut target = assembly.splice_target();
             host.build_selected(&ctx, (vp, 1.0), now_ns, &mut target, |_| true, |_, _, _| {});

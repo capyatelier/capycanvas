@@ -80,7 +80,7 @@ mod tests {
         assert_ne!(selected.box_fill, rest.box_fill);
         assert_ne!(disabled.label_color, rest.label_color);
 
-        let mut builder: SubtreeBuilder<(), ()> = SubtreeBuilder::new([140.0, 32.0], 1.0, false, crate::InteractionSnapshot::empty());
+        let mut builder: SubtreeBuilder<(), ()> = SubtreeBuilder::new([140.0, 32.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder);
         Checkbox {
             class: DefaultClass,

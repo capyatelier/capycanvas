@@ -117,7 +117,7 @@ mod tests {
         assert_eq!(transforms.world_offset(tx), [10.0, 20.0]);
 
         let mut builder: SubtreeBuilder<(), ()> =
-            SubtreeBuilder::new([200.0, 100.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([200.0, 100.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder);
         ctx.with_transform(tx, |ctx| {
             ctx.declare(Rect::new(4.0, 6.0, 80.0, 28.0))

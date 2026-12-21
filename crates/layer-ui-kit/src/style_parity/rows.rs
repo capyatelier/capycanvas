@@ -2,7 +2,7 @@ use ctk::{ButtonCatalog, CheckboxCatalog, DialogCatalog, Interaction, MenuCatalo
 use ctk::style::ButtonStyle;
 use ctk::widget::TextFieldKind;
 use ctk_scene::{Color, ShapeKind};
-use layer_ui::{CORNER_FIT, UI_TEXT_PX};
+use layer_ui::{LEGACY_CSS_CORNER_FIT, UI_TEXT_PX};
 
 use super::{Ctx, Have, OWNER_BUBBLE_GLASS, OWNER_MENU_GLASS, OWNER_SQUIRCLE, OWNER_SWITCHER, Row, c, eff, n, s};
 use crate::theme::{CapyButton, CapyCheckbox, CapyDialog, CapyMenu, CapySegmented, CapySurface, CapyTabBar, CapyTextInput, CapyToggle};
@@ -64,23 +64,23 @@ fn buttons() -> Vec<Row> {
         row!("button.raised.rest.fill", ".dialog-footer > button rendered fill (GTK capture 216,216,219 light / 65,65,65 dark) = shared control fill over dialog bg", |d| c(d.over(d.hex(d.pal.settings), d.glass(d.pal.control_fill))), |d| c(btn(d, CapyButton::Raised, REST).fill)),
         row!("button.raised.hover.fill", ".dialog-footer > button:hover rendered fill (GTK capture 202,202,204 light / 71,71,71 dark; token values allow the ctk renderer offset)", |d| c(Color::from_rgb_u8(if d.dark { [69, 69, 69] } else { [204, 204, 205] }, 1.0)), |d| c(btn(d, CapyButton::Raised, HOVER).fill)),
         row!("button.raised.active.fill", ".dialog-footer > button:active rendered fill (GTK capture 162,162,165 light / 91,91,91 dark; token values allow the ctk renderer offset)", |d| c(Color::from_rgb_u8(if d.dark { [89, 89, 89] } else { [164, 164, 167] }, 1.0)), |d| c(btn(d, CapyButton::Raised, PRESS).fill)),
-        row!("button.raised.radius", ".dialog-footer > button border-radius var(--control-radius) 13*0.54", |_d| n(13.0 * CORNER_FIT), |d| n(eff(btn(d, CapyButton::Raised, REST).radius, btn(d, CapyButton::Raised, REST).shape))),
+        row!("button.raised.radius", ".dialog-footer > button border-radius var(--control-radius) 13*0.54", |_d| n(13.0 * LEGACY_CSS_CORNER_FIT), |d| n(eff(btn(d, CapyButton::Raised, REST).radius, btn(d, CapyButton::Raised, REST).shape))),
         row!("button.raised.pad_x", ".dialog-footer > button padding 0 16px", |_d| n(16.0), |d| n(btn(d, CapyButton::Raised, REST).pad_x)),
         row!("button.raised.weight", ".dialog-footer > button font-weight 500", |_d| n(500.0), |d| n(btn(d, CapyButton::Raised, REST).text.weight)),
         row!("button.raised.color", ".dialog-footer button color window-fg-color", |d| c(d.text()), |d| c(btn(d, CapyButton::Raised, REST).text_color)),
         row!("button.suggested.rest.fill", "dialog button.suggested-action background accent-bg-color", |d| c(d.hex(d.pal.accent)), |d| c(btn(d, CapyButton::Suggested, REST).fill)),
         row!("button.suggested.hover.fill", "button.suggested-action:hover image(10% currentColor)", |d| c(d.over(d.hex(d.pal.accent), d.hex(d.pal.accent_foreground).with_alpha(0.10))), |d| c(btn(d, CapyButton::Suggested, HOVER).fill)),
-        row!("button.suggested.radius", ".dialog-footer > button border-radius var(--control-radius)", |_d| n(13.0 * CORNER_FIT), |d| n(eff(btn(d, CapyButton::Suggested, REST).radius, btn(d, CapyButton::Suggested, REST).shape))),
+        row!("button.suggested.radius", ".dialog-footer > button border-radius var(--control-radius)", |_d| n(13.0 * LEGACY_CSS_CORNER_FIT), |d| n(eff(btn(d, CapyButton::Suggested, REST).radius, btn(d, CapyButton::Suggested, REST).shape))),
         row!("button.suggested.pad_x", ".dialog-footer > button padding 0 16px", |_d| n(16.0), |d| n(btn(d, CapyButton::Suggested, REST).pad_x)),
         row!("button.suggested.weight", ".dialog-footer > button font-weight 500", |_d| n(500.0), |d| n(btn(d, CapyButton::Suggested, REST).text.weight)),
         row!("button.alertcontrol.rest.fill", "dialog.alert sheet button adw 10% of dialog fg", |d| c(d.native_fg().with_alpha(d.native_fg().0[3] * 0.10)), |d| c(btn(d, CapyButton::AlertControl, REST).fill)),
         row!("button.alertcontrol.hover.fill", "dialog.alert sheet button:hover adw 15%", |d| c(d.native_fg().with_alpha(d.native_fg().0[3] * 0.15)), |d| c(btn(d, CapyButton::AlertControl, HOVER).fill)),
-        row!("button.alertcontrol.radius", ".dialog-footer > button border-radius var(--control-radius)", |_d| n(13.0 * CORNER_FIT), |d| n(eff(btn(d, CapyButton::AlertControl, REST).radius, btn(d, CapyButton::AlertControl, REST).shape))),
+        row!("button.alertcontrol.radius", ".dialog-footer > button border-radius var(--control-radius)", |_d| n(13.0 * LEGACY_CSS_CORNER_FIT), |d| n(eff(btn(d, CapyButton::AlertControl, REST).radius, btn(d, CapyButton::AlertControl, REST).shape))),
         row!("button.standard.rest.fill", "button.flat background transparent", |_d| c(ctk_scene::Color::TRANSPARENT), |d| c(btn(d, CapyButton::Standard, REST).fill)),
         row!("button.standard.hover.fill", "button.flat:hover color-mix(currentColor 7%)", |d| c(d.fg(0.07)), |d| c(btn(d, CapyButton::Standard, HOVER).fill)),
         row!("button.standard.active.fill", "button.flat:active color-mix(currentColor 16%)", |d| c(d.fg(0.16)), |d| c(btn(d, CapyButton::Standard, PRESS).fill)),
         row!("button.standard.checked.fill", "button.flat:checked color-mix(currentColor 10%) / .selection-modes button:checked var(--selection-bg)", |d| c(d.glass(d.pal.glass.selection)), |d| c(btn(d, CapyButton::Standard, SEL).fill)),
-        row!("button.standard.radius", ".dock-panel button border-radius var(--control-radius)", |_d| n(13.0 * CORNER_FIT), |d| n(eff(btn(d, CapyButton::Standard, REST).radius, btn(d, CapyButton::Standard, REST).shape))),
+        row!("button.standard.radius", ".dock-panel button border-radius var(--control-radius)", |_d| n(13.0 * LEGACY_CSS_CORNER_FIT), |d| n(eff(btn(d, CapyButton::Standard, REST).radius, btn(d, CapyButton::Standard, REST).shape))),
         row!("button.standard.pad_x", ".dock-panel button padding 0 var(--panel-field-padding)", |_d| n(6.0), |d| n(btn(d, CapyButton::Standard, REST).pad_x)),
         row!("button.standard.weight", "adw button font-weight bold (picker-dialog button 400)", |_d| n(400.0), |d| n(btn(d, CapyButton::Standard, REST).text.weight)),
         row!("button.standard.disabled.opacity", "adw button:disabled filter opacity(50%)", |d| c(d.text().with_alpha(0.5)), |d| c(btn(d, CapyButton::Standard, DIS).text_color)),
@@ -110,7 +110,7 @@ fn fields() -> Vec<Row> {
     vec![
         row!("field.panel.rest.fill", ".number-control entry.number-entry, .dock-panel entry background var(--input-bg)", |d| c(d.hex(d.pal.input)), |d| c(field(d, Field, Text, REST).fill)),
         row!("field.panel.height", ".dock-panel entry min-height var(--panel-control-height) 26", |_d| n(26.0), |d| n(field(d, Field, Text, REST).height)),
-        row!("field.panel.radius", ".number-control entry.number-entry border-radius var(--control-radius) 13*0.54", |_d| n(13.0 * CORNER_FIT), |d| n(eff(field(d, Field, Text, REST).radius, ShapeKind::Squircle))),
+        row!("field.panel.radius", ".number-control entry.number-entry border-radius var(--control-radius) 13*0.54", |_d| n(13.0 * LEGACY_CSS_CORNER_FIT), |d| n(eff(field(d, Field, Text, REST).radius, ShapeKind::Squircle))),
         row!("field.panel.pad_x", ".dock-panel .number-control entry.number-entry padding 0 6px", |_d| n(6.0), |d| n(field(d, Field, Text, REST).pad_x)),
         row!("field.panel.text.color", "window color var(--window-fg-color)", |d| c(d.text()), |d| c(field(d, Field, Text, REST).text_color)),
         row!("field.panel.text.size", "window, label, text font-size var(--ui-text-size)", |_d| n(UI_TEXT_PX), |d| n(field(d, Field, Text, REST).text.size)),
@@ -130,7 +130,7 @@ fn fields() -> Vec<Row> {
         row!("field.panel.hover.fill", "entry has no hover rule (adw entry)", |d| c(d.hex(d.pal.input)), |d| c(field(d, Field, Text, HOVER).fill)),
         row!("field.dialog.rest.fill", ".new-drawing-dialog entry color-mix(window-fg var(--field-fill-opacity) 7%)", |d| c(d.fg(0.07)), |d| c(field(d, Alert, Text, REST).fill)),
         row!("field.dialog.height", ".new-drawing-dialog entry min-height var(--field-height) 34", |_d| n(34.0), |d| n(field(d, Alert, Text, REST).height)),
-        row!("field.dialog.radius", ".new-drawing-dialog entry border-radius var(--control-radius) 13*0.54", |_d| n(13.0 * CORNER_FIT), |d| n(eff(field(d, Alert, Text, REST).radius, ShapeKind::Squircle))),
+        row!("field.dialog.radius", ".new-drawing-dialog entry border-radius var(--control-radius) 13*0.54", |_d| n(13.0 * LEGACY_CSS_CORNER_FIT), |d| n(eff(field(d, Alert, Text, REST).radius, ShapeKind::Squircle))),
         row!("field.dialog.pad_x", ".new-drawing-dialog entry padding 0 10px", |_d| n(10.0), |d| n(field(d, Alert, Text, REST).pad_x)),
         row!("field.dialog.text.color", "adw dialog sheet color window-fg-color", |d| c(d.text()), |d| c(field(d, Alert, Text, REST).text_color)),
         row!("field.dialog.focus.width", "entry:focus-within outline-width 2px", |_d| n(2.0), |d| n(field(d, Alert, Text, FOCUS).focus_ring.map_or(0.0, |r| r.width))),
@@ -191,18 +191,18 @@ fn surfaces() -> Vec<Row> {
     use CapySurface::*;
     vec![
         row!("surface.panel.tint", "window.glass .dock-panel background var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), |d| c(surface(d, Panel).tint)),
-        row!("surface.panel.radius", ".dock-panel border-radius var(--surface-radius) calc(18px*fit)", |_d| n(18.0 * CORNER_FIT), |d| n(eff(surface(d, Panel).radius, ShapeKind::Squircle))),
+        row!("surface.panel.radius", ".dock-panel border-radius var(--surface-radius) calc(18px*fit)", |_d| n(18.0 * LEGACY_CSS_CORNER_FIT), |d| n(eff(surface(d, Panel).radius, ShapeKind::Squircle))),
         row!("surface.panel.shadow.blur", ".dock-panel box-shadow 0 2px 8px alpha(black,.16)", |_d| n(8.0), |d| n(surface(d, Panel).shadow.blur_radius)),
         row!("surface.panel.shadow.offset", ".dock-panel box-shadow 0 2px", |_d| n(2.0), |d| n(surface(d, Panel).shadow.offset[1])),
         row!("surface.panel.shadow.alpha", ".dock-panel box-shadow alpha(black,.16)", |_d| n(0.16), |d| n(surface(d, Panel).shadow.color.0[3])),
         row!("surface.panel.border", ".dock-panel has no border", |_d| n(0.0), |d| n(surface(d, Panel).border.width)),
         row!("surface.headerbar.tint", ".window-bar .header-bar glass sets its own body; without a backdrop it shows the window background", |d| c(d.hex(d.pal.bg)), |d| c(without_backdrop(d, HeaderBar))),
         row!("surface.headerbar.shadow", ".window-bar .header-bar no shadow", |_d| n(0.0), |d| n(surface(d, HeaderBar).shadow.blur_radius)),
-        row!("surface.headerbar.radius", ".window-bar .header-bar border-radius var(--header-radius) 18*fit", |_d| n(18.0 * CORNER_FIT), |d| n(eff(surface(d, HeaderBar).radius, ShapeKind::Squircle))),
+        row!("surface.headerbar.radius", ".window-bar .header-bar border-radius var(--header-radius) 18*fit", |_d| n(18.0 * LEGACY_CSS_CORNER_FIT), |d| n(eff(surface(d, HeaderBar).radius, ShapeKind::Squircle))),
         row!("surface.headerdocumenttab.tint", "window.glass .document-tab.selected background var(--glass-document-tab)", |d| c(d.glass(d.pal.glass.document_tab)), |d| c(surface(d, HeaderDocumentTab).tint)),
         deliberate!("surface.headerworkspaces.tint", ".window-bar .workspace-switcher glass steps away from the text; without a backdrop it shows the tab bar", |d| c(d.hex(d.pal.tabbar)), OWNER_SWITCHER, |d| c(without_backdrop(d, HeaderWorkspaces))),
         row!("surface.zenbutton.tint", ".zen-capy glass sets its own body; without a backdrop it shows the window background", |d| c(d.hex(d.pal.bg)), |d| c(without_backdrop(d, HeaderBar))),
-        row!("surface.zenbutton.radius", ".zen-capy border-radius var(--header-radius)", |_d| n(18.0 * CORNER_FIT), |d| n(eff(surface(d, HeaderBar).radius, ShapeKind::Squircle))),
+        row!("surface.zenbutton.radius", ".zen-capy border-radius var(--header-radius)", |_d| n(18.0 * LEGACY_CSS_CORNER_FIT), |d| n(eff(surface(d, HeaderBar).radius, ShapeKind::Squircle))),
         row!("surface.collapsedcolumn.tint", "window.glass .dock-panel.collapsed-column background var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), |d| c(surface(d, CollapsedColumn).tint)),
         deliberate!("surface.bubbleface.tint", "window.glass .tool-bubble background-color var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), OWNER_BUBBLE_GLASS, |d| c(surface(d, BubbleFace).tint)),
         deliberate!("surface.bubbleselected.tint", "window.glass .tool-bubble.selected-tool glass-panel + image(--glass-selection)", |d| c(d.over(d.glass(d.pal.glass.panel), d.glass(d.pal.glass.selection))), OWNER_BUBBLE_GLASS, |d| c(surface(d, BubbleFaceSelected).tint)),
@@ -254,8 +254,8 @@ fn segmented() -> Vec<Row> {
     vec![
         row!("segmented.well.container.fill", ".picker-dialog .choice-well color-mix(window-fg var(--well-fill-opacity) 6%)", |d| c(d.fg(0.06)), |d| c(seg(d, Well, REST).container_fill)),
         row!("segmented.well.pad", ".picker-dialog .choice-well padding var(--well-pad) 4px", |_d| n(4.0), |d| n(seg(d, Well, REST).pad)),
-        row!("segmented.well.container.radius", ".choice-well border-radius calc(18px*fit)", |_d| n(18.0 * CORNER_FIT), |d| n(eff(seg(d, Well, REST).container_radius, ShapeKind::Squircle))),
-        row!("segmented.well.item.radius", ".choice-well button border-radius calc(13px*fit)", |_d| n(13.0 * CORNER_FIT), |d| n(eff(seg(d, Well, REST).item_radius, ShapeKind::Squircle))),
+        row!("segmented.well.container.radius", ".choice-well border-radius calc(18px*fit)", |_d| n(18.0 * LEGACY_CSS_CORNER_FIT), |d| n(eff(seg(d, Well, REST).container_radius, ShapeKind::Squircle))),
+        row!("segmented.well.item.radius", ".choice-well button border-radius calc(13px*fit)", |_d| n(13.0 * LEGACY_CSS_CORNER_FIT), |d| n(eff(seg(d, Well, REST).item_radius, ShapeKind::Squircle))),
         row!("segmented.well.item.selected.fill", ".choice-well button:checked background var(--header-selection)", |d| c(d.glass(d.pal.glass.header_selection)), |d| c(seg(d, Well, SEL).item_fill)),
         row!("segmented.well.item.selected.hover.fill", ".choice-well button:checked:hover:not(:active) var(--header-selection-hover)", |d| c(d.hex(d.pal.header_selection_hover)), |d| c(seg(d, Well, SEL | HOVER).item_fill)),
         row!("segmented.well.item.hover.fill", ".choice-well button:hover:not(:checked) image(alpha(window-fg,.08))", |d| c(d.text().with_alpha(0.08)), |d| c(seg(d, Well, HOVER).item_fill)),
@@ -265,7 +265,7 @@ fn segmented() -> Vec<Row> {
         row!("segmented.linked.selected.fill", ".selection-modes button:checked background var(--glass-selection)", |d| c(d.glass(d.pal.glass.selection)), |d| c(seg(d, Linked, SEL).item_fill)),
         row!("segmented.linked.hover.fill", ".selection-modes button:hover:not(:checked) image(alpha(window-fg,.08))", |d| c(d.text().with_alpha(0.08)), |d| c(seg(d, Linked, HOVER).item_fill)),
         row!("segmented.linked.active.fill", ".selection-modes button:active image(alpha(window-fg,.16))", |d| c(d.text().with_alpha(0.16)), |d| c(seg(d, Linked, PRESS).item_fill)),
-        row!("segmented.linked.item.radius", ".selection-modes > button:first-child border-radius var(--control-radius)", |_d| n(13.0 * CORNER_FIT), |d| n(eff(seg(d, Linked, REST).item_radius, ShapeKind::Squircle))),
+        row!("segmented.linked.item.radius", ".selection-modes > button:first-child border-radius var(--control-radius)", |_d| n(13.0 * LEGACY_CSS_CORNER_FIT), |d| n(eff(seg(d, Linked, REST).item_radius, ShapeKind::Squircle))),
         row!("segmented.linked.gap", ".selection-modes > button margin 0 (buttons touch)", |_d| n(0.0), |d| n(seg(d, Linked, REST).gap)),
         row!("segmented.linked.text.weight", "adw button font-weight bold", |_d| n(700.0), |d| n(seg(d, Linked, REST).text.weight)),
         row!("segmented.linked.disabled.fill", "button:disabled filter opacity(50%) over 10% fill", |d| c(d.text().with_alpha(0.05)), |d| c(seg(d, Linked, DIS).item_fill)),

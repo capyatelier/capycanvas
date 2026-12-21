@@ -943,7 +943,10 @@ fn open_ui_renderer<App: CtkApp>(
     prewarm: Option<&JobLane>,
     ui_tx: &UiSender<App::Snapshot, App::Query>,
 ) -> (UiRenderer, Vec<wgpu::Texture>, u64) {
-    let mut renderer = UiRenderer::with_pipeline_host(device, queue, ctk_render::CHROME_FORMAT, SurfaceColorSpace::Srgb, None, pipelines);
+    let mut renderer = UiRenderer::with_pipeline_host(
+        device, queue, ctk_render::CHROME_FORMAT, SurfaceColorSpace::Srgb, None,
+        pipelines.with_corner_curve(App::corner_curve()),
+    );
     renderer.set_clips_window(false);
     let mut font_epoch = 0;
     let resident_fonts = ctk::style::text_measure::shared_resident_fonts();
@@ -2578,7 +2581,7 @@ mod tests {
         let theme = DefaultTheme::default();
         let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
         let vp = ctk_scene::Rect::new(0.0, 0.0, 800.0, 600.0);
-        let mut stack = PopupStack::default();
+        let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(vp);
 
         stack.open_menu(

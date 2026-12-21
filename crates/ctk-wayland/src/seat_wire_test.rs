@@ -354,7 +354,7 @@ fn a_secondary_press_after_a_touch_down_on_chrome_waits_for_the_touch_that_came_
     let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Sources(mpsc::channel().0)));
     while server.devices.contains(&0) { server.request(); }
     let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-    let mut chrome = ctk_scene::HitRegionBuilder::new();
+    let mut chrome = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
     chrome.push(ctk_scene::Rect::new(0.0, 0.0, 300.0, 400.0), true, None);
     shell.shared.ui.set_hit_regions(chrome.build());
     let ms = (monotonic_ns() / 1_000_000) as u32;
@@ -650,7 +650,7 @@ fn frame_strip_and_resize_edge_presses_dismiss_open_menus_and_consuming_editors_
         }
     };
 
-    let mut menu_regions = ctk_scene::HitRegionBuilder::new().build();
+    let mut menu_regions = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
     menu_regions.4 = Some(ctk_scene::PresentedMenu {
         generation: 11,
         panes: Arc::from([ctk_scene::PresentedMenuPane {
@@ -676,7 +676,7 @@ fn frame_strip_and_resize_edge_presses_dismiss_open_menus_and_consuming_editors_
         "frame-strip mouse press must dismiss the open menu");
 
     let publish_editor = |generation| {
-        let mut regions = ctk_scene::HitRegionBuilder::new().build();
+        let mut regions = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build();
         regions.1 = Some(ctk_scene::NonmodalTransient {
             generation,
             opener: ctk_scene::Rect::new(200.0, 440.0, 40.0, 40.0),
@@ -841,7 +841,7 @@ fn motion_while_the_button_that_dismissed_a_menu_is_held_does_not_deliver_a_canc
 #[test]
 fn a_chrome_press_after_a_tap_that_dismisses_a_menu_keeps_its_move_grant() {
     let mut popups = PopupShell::new();
-    let mut chrome = ctk_scene::HitRegionBuilder::new();
+    let mut chrome = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
     chrome.push(ctk_scene::Rect::new(0.0, 0.0, 600.0, 40.0), true, None);
     popups.shell.shared.ui.set_hit_regions(chrome.build());
     popups.present_menu(8, ctk_scene::Rect::new(60., 60., 120., 120.));

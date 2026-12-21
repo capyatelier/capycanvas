@@ -172,17 +172,17 @@ mod tests {
     fn bar_slider_and_number_inside_scrolling_panel_scroll_on_vertical_finger_and_pen_drags() {
         let vp = [260.0, 120.0];
         let drag = |source: PointerSource, start: [f32; 2], delta: [f32; 2]| {
-            let mut comps = Components::new();
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.push(BarInScroll {
                 scroll: ScrollView::new(ScrollAreaKey(1)),
                 pool: StableTransformPool::new(),
                 binding: None,
             });
-            let mut assembly = SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0);
+            let mut assembly = SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             let mut target = assembly.splice_target();
             comps.build_scene(&(), vp, 1.0, &mut target);
             let binding = comps.iter().next().unwrap().binding.expect("scroll binding");
-            let mut state = TestState { binding, shell: WindowShell::new(0, 0, [Target::Scroll; 3]) };
+            let mut state = TestState { binding, shell: WindowShell::new(0, 0, [Target::Scroll; 3], ctk_scene::CornerCurve::SQUIRCLE) };
             let mut msgs = Vec::new();
             let mut send = |phase, pos, t| {
                 let ev = PointerEvent::from_source(source, phase, pos, vp, t);

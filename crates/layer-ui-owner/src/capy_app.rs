@@ -923,8 +923,9 @@ pub struct CapyCtkApp {
 
 impl CapyCtkApp {
     pub fn new(non_canvas_focus: Arc<AtomicBool>, owner: OwnerSender, chrome: Arc<CapyChrome>) -> Self {
+        let host = WorkspaceHost::new();
         Self {
-            host: WorkspaceHost::new(),
+            host,
             non_canvas_focus,
             status_visible: false,
             preview_token: 0,
@@ -1036,6 +1037,10 @@ impl CtkApp for CapyCtkApp {
 
     fn ui_font(&self) -> Option<&'static ctk::style::text_measure::BundledFontFamily> {
         Some(&layer_ui_kit::UI_FONT)
+    }
+
+    fn corner_curve() -> ctk_scene::CornerCurve {
+        layer_ui::CAPY_CORNER_CURVE
     }
 
     fn initial_accessibility_tree(&self) -> accesskit::TreeUpdate {
@@ -2118,7 +2123,7 @@ mod tests {
                 ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == label => {
                     let rect = scene.transforms.transform_rect(run.transform, run.rect);
                     let pt = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
-                    menu.contains(pt).then_some(pt)
+                    menu.contains(pt, scene.hit_regions.corner_curve()).then_some(pt)
                 }
                 _ => None,
             })
@@ -2751,7 +2756,7 @@ mod tests {
 
         let (viewport, scale) = ([1600., 1000.], 2.);
         let shared = Arc::new(RuntimeCore::default());
-        let mut chrome = ctk_scene::HitRegionBuilder::new();
+        let mut chrome = ctk_scene::HitRegionBuilder::new(CapyCtkApp::corner_curve());
         chrome.push(ctk_scene::Rect::new(0., 0., 300., 1000.), true, None);
         shared.ui.set_hit_regions(chrome.build());
         let (ui_tx, ui_rx) = mpsc::channel();
@@ -3038,7 +3043,7 @@ mod tests {
         let (_seq_preview, hits_preview) = take_latest_scene();
         let transient = hits_preview.scene.hit_regions.1.expect("actual stationary wedge opens the nonmodal preview");
         let canvas = [viewport[0] * 0.5, viewport[1] * 0.5];
-        assert!(!transient.contains(canvas) && !hits_preview.scene.hit_regions.opaque_at(canvas));
+        assert!(!transient.contains(canvas, hits_preview.scene.hit_regions.corner_curve()) && !hits_preview.scene.hit_regions.opaque_at(canvas));
         shared.ui.present_frame(&hits_preview);
         sync_only();
 

@@ -90,7 +90,7 @@ mod tests {
     fn keyboard_focused_menu_rows_show_the_libadwaita_fill_without_a_ring() {
         let theme = CapyTheme::default();
         let style = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::default());
-        let mut stack = ctk::PopupStack::default();
+        let mut stack = ctk::PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
         stack.set_viewport(Rect::new(0., 0., 400., 300.));
         stack.open_menu((), "Layer".into(), vec![vec![PopupItemSpec::command("New", Some(()))]], Rect::new(0., 0., 40., 24.), &style, 0);
         let key = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_HOME, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
@@ -109,7 +109,7 @@ mod tests {
         for (class, checked) in [(CapyMenu::Context, true), (CapyMenu::Button, true), (CapyMenu::ChoiceList, false)] {
             let style = theme.menu_style(class, SurfaceTone::Opaque, Interaction::default());
             let model = PopupModel::from_sections(1, (), "Blend Mode".into(), vec![vec![choice.clone()]], Rect::new(0., 0., 40., 24.), &style, 0);
-            let scene = MenuPopup { class, popup: &model, scale: 1. }.scene(&theme);
+            let scene = MenuPopup { class, popup: &model, scale: 1. }.scene(&theme, ctk_scene::CornerCurve::SQUIRCLE);
             let check = scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == style.check_icon));
             assert_eq!(check, checked, "{class:?}");
         }
@@ -140,7 +140,7 @@ mod tests {
                 heading: false, keep_open: false, has_submenu: false, submenu: Vec::new(), action: None,
             };
             let second = PopupItemSpec::command("Second", Some(1usize));
-            let mut stack = PopupStack::default();
+            let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
             stack.set_viewport(Rect::new(0., 0., 400., 300.));
             stack.open_menu(
                 (),
@@ -186,9 +186,9 @@ mod tests {
                         (self.0)(out);
                     }
                 }
-                let mut comps = ctk::Components::new();
+                let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
                 comps.push(Probe(paint_fn));
-                let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), [400., 300.], 1.0, 0.0);
+                let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), [400., 300.], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
                 let mut target = assembly.splice_target();
                 comps.build_scene(&(), [400., 300.], 1.0, &mut target);
                 assembly.list.commands

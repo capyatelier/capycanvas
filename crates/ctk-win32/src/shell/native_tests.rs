@@ -140,7 +140,7 @@ fn in_window_menu_routes_window_presses_and_nonmodal_panel_preserves_parent_capt
     let window = NativeWindow::new("ctk.test.nonmodal-paint-surface");
     let scale = window.shared.shell.layout.load().scale as f32;
     let point = |x: f32, y: f32| ((x * scale).round() as isize) | (((y * scale).round() as isize) << 16);
-    let mut hits = ctk_scene::HitRegionBuilder::new();
+    let mut hits = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push(Rect::new(10., 10., 400., 250.), true, None);
     let visible = Rect::new(60., 60., 120., 120.);
     let mut regions = hits.build();
@@ -242,7 +242,7 @@ fn recorded_surface_pro_button_tab_and_rail_use_the_hwnd_origin_and_monitor_dpi(
     let dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
     let scale = dpi / 96.;
     assert_eq!(window.shared.shell.layout.load().scale as f32, scale);
-    let mut hits = ctk_scene::HitRegionBuilder::new();
+    let mut hits = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
     for contact in &surface_pro::CONTACTS {
         let [x,y,w,h] = contact.bounds_px.map(|p| p as f32 / 2.);
         let [px, py] = contact.messages[0].3.map(|p| (p as f32 * dpi / 192.).round() as i32);
@@ -277,7 +277,7 @@ fn recorded_surface_pro_button_tab_and_rail_use_the_hwnd_origin_and_monitor_dpi(
 #[test]
 fn caption_regions_answer_htcaption_while_controls_menus_and_the_resize_band_keep_theirs() {
     let window = NativeWindow::new("ctk.test.caption-hit-test");
-    let mut hits = ctk_scene::HitRegionBuilder::new();
+    let mut hits = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
     let caption = hits.push(Rect::new(0., 0., 640., 48.), true, None);
     hits.set_window_part(caption, ctk_scene::WindowPart::Caption);
     hits.push(Rect::new(100., 8., 120., 32.), true, None);
@@ -399,7 +399,7 @@ fn touch_on_a_control_keeps_its_capture_and_a_window_move_handoff_follows_the_sc
     }
     const HELD: u32 = 0x6;
     let window = NativeWindow::new("ctk.test.contact-window-move");
-    let mut hits = ctk_scene::HitRegionBuilder::new();
+    let mut hits = ctk_scene::HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
     hits.push(Rect::new(100., 8., 120., 32.), true, None);
     window.shared.ui.publish_presented_hits(29, hits.build());
     let path = [[150., 24.], [160., 24.], [175., 26.], [190., 30.], [200., 90.], [205., 160.]].map(|p| window.screen_point(p));

@@ -566,11 +566,11 @@ mod tests {
         f: impl FnOnce(&mut PaintCtx<'_, LocalHit, u8>) -> R,
     ) -> (R, Vec<DrawCmd>) {
         let mut out = None;
-        let mut comps = ctk::Components::new();
+        let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
             out = Some(f(ctx));
         })));
-        let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), size, 1.0, 0.0);
+        let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), size, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = assembly.splice_target();
         comps.build_scene(&(), size, 1.0, &mut target);
         (out.unwrap(), assembly.list.commands)
@@ -871,12 +871,12 @@ mod tests {
                 &pool,
                 11,
             );
-            let mut comps = ctk::Components::new();
+            let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             let mut parts = None;
             comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
                 parts = Some(mount_phone_menu(ctx, 0, mount, &theme, &content, "Menu"));
             })));
-            let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), layout.viewport, 1.0, 0.0);
+            let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), layout.viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             let mut target = assembly.splice_target();
             comps.build_scene(&(), layout.viewport, 1.0, &mut target);
             let a11y = comps.build_accessibility(

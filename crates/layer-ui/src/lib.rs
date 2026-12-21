@@ -274,10 +274,11 @@ pub use layout::{
     NoticePlacement, PanelExpansion, PanelMeasurement, PanelScrollMeasurement, ResizeEdge, ResolvedLayout,
     SettingsBarPosition, SettingsPresentation, WorkspacePreset,
 };
+pub use layer_render::CAPY_CORNER_CURVE;
 pub use layout::{
     DropHint, COLUMN_MAX_WIDTH, BRUSH_SETS_MIN_WIDTH, LAYERS_MIN_WIDTH, LAYER_EDGE_INSET, PANEL_CONTENT_INSET,
     PANEL_CONTROL_SPACING, PANEL_GROUP_SPACING, PANEL_COMPOUND_SPACING, PanelKind, SURFACE_RADIUS, TAB_BAR_HEIGHT,
-    PanelControlMetrics, PANEL_CONTROL_METRICS, CORNER_FIT, FieldMetrics, FIELD_METRICS, squircle_radius,
+    PanelControlMetrics, PANEL_CONTROL_METRICS, LEGACY_CSS_CORNER_FIT, FieldMetrics, FIELD_METRICS, squircle_radius,
     SegmentedMetrics, SEGMENTED_METRICS, BoxedListMetrics, BOXED_LIST_METRICS,
     TILE_GAP, TILE_SIZE, TOOLBAR_DIVIDER_SIZE, DIVIDER_LENGTH, TOOLBAR_DIVIDER_INSET, TOOLBAR_PADDING,
     TOOL_PANEL_MIN_WIDTH, PANEL_MIN_WIDTH, TabHit, TileLayout, tile_layout, toolbar_content_height,

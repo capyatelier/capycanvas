@@ -31,7 +31,7 @@ mod tests {
 
     #[test]
     fn only_the_topmost_hit_and_its_ancestors_can_take_a_drop() {
-        let mut hits = OwnedHits::<u8, u8>::new();
+        let mut hits = OwnedHits::<u8, u8>::new(ctk_scene::CornerCurve::SQUIRCLE);
         hits.push(Rect::new(0., 0., 100., 100.), true, None, 0, 2);
         hits.push(Rect::new(0., 50., 100., 50.), true, None, 0, 1);
         let rows = |hit: &RoutedHit<u8, u8>| (hit.target == 2).then_some("row");

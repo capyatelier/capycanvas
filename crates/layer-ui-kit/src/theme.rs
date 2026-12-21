@@ -77,7 +77,7 @@ use layer_core::color::{RgbSpace, oklab, srgb_decode};
 use layer_ui::{
     BOXED_LIST_METRICS, Bounds, BoxedListMetrics, FIELD_METRICS, FieldMetrics, PANEL_CONTENT_INSET, SEGMENTED_METRICS, SegmentedMetrics, PANEL_CONTROL_METRICS, PANEL_EXPANSION_MS, Platform,
     SURFACE_RADIUS, Settings, TAB_BAR_HEIGHT, TILE_GAP, TILE_SIZE, TOOLBAR_SLIDER_PAINT, Theme, ThemePalette,
-    CORNER_FIT, UI_TEXT_PX, squircle_radius,
+    LEGACY_CSS_CORNER_FIT, UI_TEXT_PX, squircle_radius,
 };
 
 const ALERT_RADIUS: f32 = squircle_radius(18.0);
@@ -914,7 +914,7 @@ impl FormMetrics {
         switch_size: [46.0, 26.0],
         switch_knob: 20.0,
         field_height: FIELD_METRICS.dialog_height,
-        field_radius: PANEL_CONTROL_METRICS.control_radius * CORNER_FIT,
+        field_radius: PANEL_CONTROL_METRICS.control_radius * LEGACY_CSS_CORNER_FIT,
         dim_opacity: 0.55,
         affix_opacity: 0.62,
         disabled_opacity: FIELD_METRICS.disabled_opacity,
@@ -975,7 +975,7 @@ impl FormMetrics {
         phone_panel_radius: 16.0,
         pen_add_opacity: 0.45,
         utility_button: [24.0, 13.0],
-        affix_menu_radius: 13.0 - 2.0 / CORNER_FIT,
+        affix_menu_radius: 13.0 - 2.0 / LEGACY_CSS_CORNER_FIT,
         nested_fill: 0.5,
         button_row_height: 40.0,
         change_button: 20.0,

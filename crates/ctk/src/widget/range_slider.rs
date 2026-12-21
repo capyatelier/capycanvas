@@ -364,7 +364,7 @@ mod tests {
             style,
         };
         let mut builder: SubtreeBuilder<(), ()> =
-            SubtreeBuilder::new([200.0, 40.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([200.0, 40.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder);
         let layout = widget.paint(&mut ctx);
         assert!(layout.low_handle.max_x() < layout.high_handle.x);
@@ -414,7 +414,7 @@ mod tests {
             style,
         };
         let mut builder: SubtreeBuilder<(), ()> =
-            SubtreeBuilder::new([100.0, 140.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([100.0, 140.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder);
         let layout = widget.paint_axis(&mut ctx, true);
         assert!(layout.high_handle.max_y() < layout.low_handle.y);

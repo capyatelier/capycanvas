@@ -125,7 +125,7 @@ mod tests {
         assert_ne!(selected.thumb_fill, rest.thumb_fill);
         assert_ne!(disabled.thumb_fill, rest.thumb_fill);
 
-        let mut builder: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty());
+        let mut builder: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder);
         let thumb = Scrollbar {
             class: DefaultClass,
@@ -156,7 +156,7 @@ mod tests {
     }
 
     fn painted(theme: &Panel, transitions: &std::cell::RefCell<crate::ControlTransitions<u32>>, state: Interaction, shown: bool, now_ns: u64) -> Option<(Rect, f32)> {
-        let mut builder: SubtreeBuilder<(), u32> = SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty());
+        let mut builder: SubtreeBuilder<(), u32> = SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(transitions, now_ns);
         ctx.set_transition_key(9, state);
         let style = theme.scrollbar_style(DefaultClass, ctx.tone, state);

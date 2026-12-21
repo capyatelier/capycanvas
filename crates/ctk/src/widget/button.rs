@@ -444,7 +444,7 @@ mod tests {
         assert_ne!(disabled.text_color, rest.text_color);
 
         let mut builder: SubtreeBuilder<(), ()> =
-            SubtreeBuilder::new([200.0, 100.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([200.0, 100.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder);
         Button::new(DefaultButtonClass::Standard, Rect::new(10.0, 10.0, 80.0, 28.0))
             .label("Apply")

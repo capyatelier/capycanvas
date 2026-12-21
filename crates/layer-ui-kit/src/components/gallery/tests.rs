@@ -288,7 +288,7 @@ impl Bar {
         let build = |hover: Option<GalleryPart>, mount_hint: Option<ctk::MountId>| {
             let mut out = None;
             let mut mounted_at = None;
-            let mut comps = Components::new();
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             if let (Some(part), Some(mount)) = (hover, mount_hint) {
                 comps.set_hover(Some((0u8, LocalHit { mount, local: ctk::LocalHitId(0), part_key: part.key() })));
             }
@@ -297,7 +297,7 @@ impl Bar {
                 mounted_at = Some(mount);
                 out = Some(mount_gallery_screen(ctx, 0u8, mount, theme, &content).1);
             })));
-            let mut assembly = SceneAssembly::new(TransformTree::new(), self.viewport, 1.0, 0.0);
+            let mut assembly = SceneAssembly::new(TransformTree::new(), self.viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             let mut target = assembly.splice_target();
             comps.build_scene(&(), self.viewport, 1.0, &mut target);
             let mut tree = ctk::TreeBuilder::new(
@@ -885,13 +885,13 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     import_progress: None,
                 };
 
-                let mut comps = Components::new();
+                let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
                 comps.set_accessibility_active(true);
                 comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
                     let mount = ctx.mount_id(&0).expect("probe mount");
                     let _ = mount_gallery_screen(ctx, 0u8, mount, &theme, &content);
                 })));
-                let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+                let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
                 {
                     let mut target = assembly.splice_target();
                     comps.build_scene(&(), viewport, 1.0, &mut target);
@@ -1614,7 +1614,7 @@ fn paint_view_header(theme: &CapyTheme, chrome: WindowChromeState, viewport: [f3
             settings_open: false, zen_mode: false, zen_icon: "capy-looking-up", drawer: None, zen_hidden: false, open_menu: None };
         let mut content = Some(content);
         let mut mounted_at = None;
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.set_hover(hover.map(|hit| (0u8, hit)));
         comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
             let mount = ctx.mount_id(&0).expect("probe mount");
@@ -1623,7 +1623,7 @@ fn paint_view_header(theme: &CapyTheme, chrome: WindowChromeState, viewport: [f3
                 mounted::mount_header(ctx, 0u8, mount, &frame, Some(content));
             }
         })));
-        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = assembly.splice_target();
         comps.build_scene(&(), viewport, 1.0, &mut target);
         drop(comps);
@@ -1874,9 +1874,9 @@ fn transition_hero_targets_full_visible_window_extent_without_exterior_strips() 
         viewport: [f32; 2],
         f: impl FnMut(&mut PaintCtx<'_, LocalHit, u8>),
     ) -> SceneAssembly<LocalHit, u8> {
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(Probe(Some(f)));
-        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = assembly.splice_target();
         comps.build_scene(&(), viewport, 1.0, &mut target);
         drop(comps);
@@ -1998,12 +1998,12 @@ fn gallery_press_shrinks_drawing_stack_and_importable_pictures_and_badges_while_
         }
     }
 
-    let mut comps = Components::new();
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     comps.push(GalleryProbe { theme: &theme, content: &content, last: std::cell::RefCell::new(None) });
     let mut damage = ctk::PodDamageTracker::new();
     let mut motion = ctk::CompositorMotionState::new();
     let mut build = |comps: &mut Components<GalleryProbe<'_>>, now_ns: u64| {
-        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         comps.build_selected(&(), (viewport, 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
         let (scene, hits) = assembly.finalize(viewport, 1, true, now_ns, &mut damage, &mut motion);
         (scene, hits, motion.declared_scales().to_vec())
@@ -2057,7 +2057,7 @@ fn gallery_press_shrinks_drawing_stack_and_importable_pictures_and_badges_while_
     }
 
     let hidden_content = GalleryScreenContent { hidden_hero_index: Some(0), ..content };
-    let mut hidden_comps = Components::new();
+    let mut hidden_comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
     hidden_comps.push(GalleryProbe { theme: &theme, content: &hidden_content, last: std::cell::RefCell::new(None) });
     let (_, hidden_hits, _) = build(&mut hidden_comps, now);
     let r0 = rest_rects[0].2;

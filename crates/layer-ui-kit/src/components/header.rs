@@ -1862,10 +1862,10 @@ mod tests {
     }
 
     fn capture_cmds(viewport: [f32; 2], f: impl FnOnce(&mut PaintCtx<'_, ctk::LocalHit, u8>)) -> Vec<DrawCmd> {
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         let mut f = Some(f);
         comps.sync_order(&[1u8], |_| PaintHarness(f.take()));
-        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = assembly.splice_target();
         comps.build_scene(&(), viewport, 1.0, &mut target);
         assembly.list.commands

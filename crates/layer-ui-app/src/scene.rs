@@ -1068,8 +1068,9 @@ pub(crate) fn build_scene_inner(
     let prev_viewport = state.last_viewport;
     (state.last_viewport, state.last_scale) = (viewport, scale);
     let chrome = state.window_chrome.chrome();
-    let mut assembly =
-        SceneAssembly::new(state.allocator.build_tree(), viewport, scale, chrome.outer_corner_radius);
+    let mut assembly = SceneAssembly::new(
+        state.allocator.build_tree(), viewport, scale, chrome.outer_corner_radius, components.corner_curve(),
+    );
     let mut output = PanelRenderOutput::default();
 
     let mut snapshot = state.snapshot.clone();

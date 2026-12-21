@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn dial_paints_disc_and_radial_indicator() {
         let mut builder: SubtreeBuilder<(), ()> =
-            SubtreeBuilder::new([100.0, 100.0], 1.0, false, crate::InteractionSnapshot::empty());
+            SubtreeBuilder::new([100.0, 100.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let mut ctx = PaintCtx::from_builder(&mut builder);
         Dial {
             rect: Rect::new(10.0, 10.0, 28.0, 28.0),

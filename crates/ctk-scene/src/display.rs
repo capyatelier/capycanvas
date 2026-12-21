@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::CornerCurve;
 use crate::geometry::{FontFamilyKind, Radii, Rect, Size, TextStyle, TextWrap, fnv1a_bytes};
 use crate::property::{
     ClipId, ClipTree, EffectId, EffectTree, NodeId, ScrollId, ScrollTree, TransformId,
@@ -926,7 +927,7 @@ impl DisplayList {
     pub fn clear(&mut self) { self.commands.clear(); self.layers.clear(); }
 }
 
-pub fn rect_contains_shape(rect: Rect, shape: ShapeKind, radii: Radii, point: [f32; 2]) -> bool {
+pub fn rect_contains_shape(rect: Rect, shape: ShapeKind, radii: Radii, point: [f32; 2], curve: CornerCurve) -> bool {
     if !rect.contains(point) {
         return false;
     }
@@ -936,7 +937,7 @@ pub fn rect_contains_shape(rect: Rect, shape: ShapeKind, radii: Radii, point: [f
             let ry = rect.height * 0.5;
             let dx = (point[0] - (rect.x + rx)) / rx;
             let dy = (point[1] - (rect.y + ry)) / ry;
-            dx * dx + dy * dy <= 1.0
+            CornerCurve::CIRCLE.contains_unit(dx, dy)
         }
         ShapeKind::Superellipse => {
             let rx = rect.width * 0.5;
@@ -946,33 +947,26 @@ pub fn rect_contains_shape(rect: Rect, shape: ShapeKind, radii: Radii, point: [f
             }
             let dx = (point[0] - (rect.x + rx)) / rx;
             let dy = (point[1] - (rect.y + ry)) / ry;
-            let dx2 = dx * dx;
-            let dy2 = dy * dy;
-            dx2 * dx2 + dy2 * dy2 <= 1.0
+            curve.contains_unit(dx, dy)
         }
         ShapeKind::Squircle => {
             let [tl, tr, br, bl] = radii.clamped(rect.width, rect.height).0;
             if tl <= 0.0 && tr <= 0.0 && br <= 0.0 && bl <= 0.0 {
                 return true;
             }
-            let norm4 = |vx: f32, vy: f32| -> f32 {
-                let qx = vx * vx;
-                let qy = vy * vy;
-                (qx * qx + qy * qy).sqrt().sqrt()
-            };
             let max_x = rect.max_x();
             let max_y = rect.max_y();
             if tl > 0.0 && point[0] < rect.x + tl && point[1] < rect.y + tl {
-                return norm4(point[0] - (rect.x + tl), point[1] - (rect.y + tl)) <= tl;
+                return curve.norm(point[0] - (rect.x + tl), point[1] - (rect.y + tl)) <= tl;
             }
             if tr > 0.0 && point[0] > max_x - tr && point[1] < rect.y + tr {
-                return norm4(point[0] - (max_x - tr), point[1] - (rect.y + tr)) <= tr;
+                return curve.norm(point[0] - (max_x - tr), point[1] - (rect.y + tr)) <= tr;
             }
             if br > 0.0 && point[0] > max_x - br && point[1] > max_y - br {
-                return norm4(point[0] - (max_x - br), point[1] - (max_y - br)) <= br;
+                return curve.norm(point[0] - (max_x - br), point[1] - (max_y - br)) <= br;
             }
             if bl > 0.0 && point[0] < rect.x + bl && point[1] > max_y - bl {
-                return norm4(point[0] - (rect.x + bl), point[1] - (max_y - bl)) <= bl;
+                return curve.norm(point[0] - (rect.x + bl), point[1] - (max_y - bl)) <= bl;
             }
             true
         }
@@ -1068,22 +1062,24 @@ pub enum WindowPart {
 }
 
 impl HitRegion {
-    pub fn contains(&self, point: [f32; 2]) -> bool {
-        self.contains_at(self.rect, point)
+    pub fn contains(&self, point: [f32; 2], curve: CornerCurve) -> bool {
+        self.contains_at(self.rect, point, curve)
     }
 
-    pub fn contains_at(&self, rect: Rect, point: [f32; 2]) -> bool {
-        self.mask.map_or_else(|| rect_contains_shape(rect, self.shape, self.radii, point), |mask| mask.contains(rect, point))
+    pub fn contains_at(&self, rect: Rect, point: [f32; 2], curve: CornerCurve) -> bool {
+        self.mask.map_or_else(|| rect_contains_shape(rect, self.shape, self.radii, point, curve), |mask| mask.contains(rect, point))
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HitRegionBuilder {
     regions: Vec<HitRegion>,
+    curve: CornerCurve,
 }
 
 impl HitRegionBuilder {
-    pub fn new() -> Self { Self::default() }
+    pub fn new(curve: CornerCurve) -> Self { Self { regions: Vec::new(), curve } }
+    pub fn corner_curve(&self) -> CornerCurve { self.curve }
     pub fn clear(&mut self) { self.regions.clear(); }
     pub fn rect_at(&self, index: usize) -> Option<Rect> { self.regions.get(index).map(|region| region.rect) }
     pub fn set_rect_at(&mut self, index: usize, rect: Rect) { if let Some(region) = self.regions.get_mut(index) { region.rect = rect; } }
@@ -1148,7 +1144,7 @@ impl HitRegionBuilder {
     }
     pub fn iter(&self) -> std::slice::Iter<'_, HitRegion> { self.regions.iter() }
     pub fn drain(&mut self) -> Vec<HitRegion> { std::mem::take(&mut self.regions) }
-    pub fn build(self) -> HitTestRegions { HitTestRegions::from_vec(self.regions) }
+    pub fn build(self) -> HitTestRegions { HitTestRegions::from_vec(self.regions).with_corner_curve(self.curve) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1239,26 +1235,25 @@ impl PopupOutline {
         }
     }
 
-    fn inset_at(&self, y: f32) -> f32 {
+    fn inset_at(&self, y: f32, curve: CornerCurve) -> f32 {
         let band = self.curve_band();
         let dy = band - (y - self.rect.y).min(self.rect.max_y() - y);
         if dy <= 0. || band <= 0. { return 0.; }
         let t = (dy / band).clamp(0., 1.);
-        let (rx, span) = match self.shape {
-            ShapeKind::Circle => (band, (1. - t*t).sqrt()),
-            ShapeKind::Squircle => (band, (1. - t.powi(4)).sqrt().sqrt()),
-            ShapeKind::Superellipse => ((self.rect.width * 0.5).max(0.), (1. - t.powi(4)).sqrt().sqrt()),
-        };
-        rx * (1. - span)
+        match self.shape {
+            ShapeKind::Circle => band * CornerCurve::CIRCLE.inset_at(t),
+            ShapeKind::Squircle => band * curve.inset_at(t),
+            ShapeKind::Superellipse => (self.rect.width * 0.5).max(0.) * curve.inset_at(t),
+        }
     }
 
-    pub fn contains(&self, point: [f32; 2]) -> bool {
-        let dx = self.inset_at(point[1]);
+    pub fn contains(&self, point: [f32; 2], curve: CornerCurve) -> bool {
+        let dx = self.inset_at(point[1], curve);
         (self.rect.contains(point) && point[0] >= self.rect.x + dx && point[0] < self.rect.max_x() - dx)
             || self.pointer.is_some_and(|p| p.contains(point))
     }
 
-    pub fn input_rects(self, mut add: impl FnMut(Rect)) {
+    pub fn input_rects(self, curve: CornerCurve, mut add: impl FnMut(Rect)) {
         let edge = |n: f32| (n - 0.5).ceil() as i32;
         let band = self.curve_band();
         let middle_top = edge(self.rect.y + band);
@@ -1267,7 +1262,7 @@ impl PopupOutline {
             add(Rect::new(self.rect.x, middle_top as f32, self.rect.width, (middle_bottom-middle_top) as f32));
         }
         for y in (edge(self.rect.y)..middle_top).chain(middle_bottom..edge(self.rect.max_y())) {
-            let dx = self.inset_at(y as f32 + 0.5);
+            let dx = self.inset_at(y as f32 + 0.5, curve);
             let left = edge(self.rect.x + dx);
             let right = edge(self.rect.max_x() - dx);
             if right > left { add(Rect::new(left as f32, y as f32, (right-left) as f32, 1.)); }
@@ -1284,8 +1279,8 @@ pub struct NonmodalTransient {
     pub consume_outside: bool,
 }
 impl NonmodalTransient {
-    pub fn contains(&self, point: [f32; 2]) -> bool {
-        self.opener.contains(point) || self.bounds.contains(point)
+    pub fn contains(&self, point: [f32; 2], curve: CornerCurve) -> bool {
+        self.opener.contains(point) || self.bounds.contains(point, curve)
     }
     pub fn translated(self, x: f32, y: f32) -> Self {
         Self { opener: self.opener.translate(x, y), bounds: self.bounds.translated(x, y), ..self }
@@ -1313,12 +1308,12 @@ pub struct PresentedMenu {
 }
 
 impl PresentedMenu {
-    pub fn hit_pane(&self, point: [f32; 2]) -> Option<&PresentedMenuPane> {
-        self.panes.iter().rev().find(|pane| pane.outline.contains(point))
+    pub fn hit_pane(&self, point: [f32; 2], curve: CornerCurve) -> Option<&PresentedMenuPane> {
+        self.panes.iter().rev().find(|pane| pane.outline.contains(point, curve))
     }
 
-    pub fn contains(&self, point: [f32; 2]) -> bool {
-        self.hit_pane(point).is_some()
+    pub fn contains(&self, point: [f32; 2], curve: CornerCurve) -> bool {
+        self.hit_pane(point, curve).is_some()
     }
 }
 
@@ -1329,6 +1324,7 @@ pub struct HitTestRegions(
     pub Arc<[Rect]>,
     pub Arc<[Rect]>,
     pub Option<PresentedMenu>,
+    pub CornerCurve,
 );
 
 impl Default for HitTestRegions {
@@ -1336,24 +1332,28 @@ impl Default for HitTestRegions {
 }
 
 impl HitTestRegions {
-    pub fn from_vec(regions: Vec<HitRegion>) -> Self { Self(Arc::from(regions), None, Arc::from([]), Arc::from([]), None) }
+    pub fn from_vec(regions: Vec<HitRegion>) -> Self {
+        Self(Arc::from(regions), None, Arc::from([]), Arc::from([]), None, CornerCurve::SQUIRCLE)
+    }
+    pub fn with_corner_curve(mut self, curve: CornerCurve) -> Self { self.5 = curve; self }
+    pub fn corner_curve(&self) -> CornerCurve { self.5 }
     pub fn popup_trigger_at(&self, point: [f32; 2]) -> bool { self.2.iter().any(|r| r.contains(point)) }
     pub fn pen_surface_at(&self, point: [f32; 2]) -> bool { self.3.iter().any(|r| r.contains(point)) }
     pub fn menu(&self) -> Option<&PresentedMenu> { self.4.as_ref() }
     pub fn hit_test(&self, point: [f32; 2]) -> Option<&HitRegion> {
-        self.0.iter().rev().find(|r| r.contains(point))
+        self.0.iter().rev().find(|r| r.contains(point, self.5))
     }
     pub fn hit_test_for(&self, point: [f32; 2], is_touch: bool) -> Option<&HitRegion> {
-        self.0.iter().rev().find(|r| r.pointer_filter.matches_touch(is_touch) && r.contains(point))
+        self.0.iter().rev().find(|r| r.pointer_filter.matches_touch(is_touch) && r.contains(point, self.5))
     }
     pub fn opaque_at(&self, point: [f32; 2]) -> bool {
-        self.0.iter().rev().any(|r| r.opaque && r.contains(point))
+        self.0.iter().rev().any(|r| r.opaque && r.contains(point, self.5))
     }
     pub fn opaque_at_for(&self, point: [f32; 2], is_touch: bool) -> bool {
-        self.0.iter().rev().any(|r| r.opaque && r.pointer_filter.matches_touch(is_touch) && r.contains(point))
+        self.0.iter().rev().any(|r| r.opaque && r.pointer_filter.matches_touch(is_touch) && r.contains(point, self.5))
     }
     pub fn window_part_at(&self, point: [f32; 2]) -> Option<WindowPart> {
-        self.0.iter().rev().find(|r| r.opaque && r.contains(point)).and_then(|r| r.window_part)
+        self.0.iter().rev().find(|r| r.opaque && r.contains(point, self.5)).and_then(|r| r.window_part)
     }
     pub fn caption_band(&self) -> Option<f32> {
         self.0.iter()

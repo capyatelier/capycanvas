@@ -550,11 +550,11 @@ mod tests {
         f: impl FnOnce(&mut PaintCtx<'_, LocalHit, u8>) -> R,
     ) -> (R, Vec<DrawCmd>) {
         let mut out = None;
-        let mut comps = ctk::Components::new();
+        let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
             out = Some(f(ctx));
         })));
-        let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), size, 1.0, 0.0);
+        let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), size, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = assembly.splice_target();
         comps.build_scene(&(), size, 1.0, &mut target);
         (out.unwrap(), assembly.list.commands)
@@ -798,7 +798,7 @@ mod tests {
 
         let bar_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
         let slider_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
-        let mut comps = ctk::Components::new();
+        let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         let content = PhoneBarContent {
             layout: &portrait,
             view: &view,
@@ -852,7 +852,7 @@ mod tests {
             bar_parts_out = Some(mount_phone_bar(ctx, 0, bar_mount, &theme, &content));
             slider_parts_out = Some(mount_phone_sliders(ctx, 1, slider_mount, &theme, &sliders_content));
         })));
-        let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), portrait.viewport, 1.0, 0.0);
+        let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), portrait.viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         let mut target = assembly.splice_target();
         comps.build_scene(&(), portrait.viewport, 1.0, &mut target);
         let bar_parts = bar_parts_out.unwrap();
@@ -964,11 +964,11 @@ mod tests {
                 preview: None,
             };
             let mut slider_parts_out = None;
-            let mut comps = ctk::Components::new();
+            let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
                 slider_parts_out = Some(mount_phone_sliders(ctx, 1, slider_mount, &theme, &sliders_content));
             })));
-            let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), layout.viewport, 1.0, 0.0);
+            let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), layout.viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             let mut target = assembly.splice_target();
             comps.build_scene(&(), layout.viewport, 1.0, &mut target);
             let (slider_parts, _) = slider_parts_out.unwrap();
@@ -1050,11 +1050,11 @@ mod tests {
                 loc: &loc,
             };
             let mut bar_parts_out = None;
-            let mut comps = ctk::Components::new();
+            let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
                 bar_parts_out = Some(mount_phone_bar(ctx, 0, bar_mount, &theme, &content));
             })));
-            let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), layout.viewport, 1.0, 0.0);
+            let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), layout.viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             let mut target = assembly.splice_target();
             comps.build_scene(&(), layout.viewport, 1.0, &mut target);
             let bar_parts = bar_parts_out.unwrap();
@@ -1183,13 +1183,13 @@ mod tests {
             preview: None,
         };
 
-        let mut comps = ctk::Components::new();
+        let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.set_accessibility_active(true);
         comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
             let _ = mount_phone_bar(ctx, 0, bar_mount, &theme, &bar_content);
             let _ = mount_phone_sliders(ctx, 1, slider_mount, &theme, &sliders_content);
         })));
-        let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), layout.viewport, 1.0, 0.0);
+        let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), layout.viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
         {
             let mut target = assembly.splice_target();
             comps.build_scene(&(), layout.viewport, 1.0, &mut target);
@@ -1398,7 +1398,7 @@ mod tests {
         let mut damage = ctk::PodDamageTracker::new();
         let mut motion = ctk::CompositorMotionState::default();
         let viewport = layout.viewport;
-        let mut comps = ctk::Components::new();
+        let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(OffsetProbe {
             mount: bar_mount,
             theme: &theme,
@@ -1411,7 +1411,7 @@ mod tests {
         let elevation = theme.metrics.elevation;
         let run_frame = |comps: &mut ctk::Components<OffsetProbe<'_>>, offsets: ([f32; 2], [f32; 2]), damage: &mut ctk::PodDamageTracker, motion: &mut ctk::CompositorMotionState| {
             damage.begin_frame();
-            let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), viewport, 1.0, 0.0);
+            let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             {
                 let mut target = assembly.splice_target();
                 comps.build_selected(
@@ -1470,11 +1470,11 @@ mod tests {
                 system_status: SystemStatus::default(),
                 zen_effect: EffectId::ROOT,
             };
-            let mut desktop_comps = ctk::Components::new();
+            let mut desktop_comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             desktop_comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
                 let _ = super::mounted::mount_header(ctx, 0, header_mount, &frame, None);
             })));
-            let mut desktop_asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), desktop_vp, 1.0, 0.0);
+            let mut desktop_asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), desktop_vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             let mut desktop_target = desktop_asm.splice_target();
             desktop_comps.build_scene(&(), desktop_vp, 1.0, &mut desktop_target);
             let desktop_layout = window_control_metrics(HeaderSize::Small).layout_ordered(desktop_vp[0], chrome, order);
@@ -1517,11 +1517,11 @@ mod tests {
                     window_control_order: order,
                     loc: &loc,
                 };
-                let mut comps = ctk::Components::new();
+                let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
                 comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
                     let _ = mount_phone_bar(ctx, 0, bar_mount, &theme, &content);
                 })));
-                let mut asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), viewport, 1.0, 0.0);
+                let mut asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
                 let mut target = asm.splice_target();
                 comps.build_scene(&(), viewport, 1.0, &mut target);
 

@@ -268,7 +268,7 @@ fn sketch_brush_slider_preview_bookmark_end_to_end_through_input_router() {
         assert!(last_scene.as_ref().unwrap().display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-plus-symbolic")), "{platform:?} repainted plus icon");
 
         let outer_corner = [card.max_x() - 1.0, card.y + 1.0];
-        assert!(!transient.bounds.contains(outer_corner), "squircle transient outline excludes outer corner");
+        assert!(!transient.bounds.contains(outer_corner, last_scene.as_ref().unwrap().hit_regions.corner_curve()), "squircle transient outline excludes outer corner");
         assert!(last_scene.as_ref().unwrap().hit_regions.hit_test(outer_corner).is_none_or(|r| r.id != bm_hit.id), "squircle outer corner does not hit bookmark button");
 
         ui_tx.send(UiMsg::Shutdown).unwrap();

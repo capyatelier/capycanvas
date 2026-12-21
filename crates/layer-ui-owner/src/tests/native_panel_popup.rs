@@ -542,8 +542,9 @@ fn both_bar_more_editors_with_nested_dropdown_dismiss_and_consume_through_releas
     for (label, nested_settings) in [("settings-more + close-gaps", true), ("command-bar-more size", false)] {
         for end_with_cancel in [false, true] {
             let (mut owner_app, regions, editor_gen, menu_gen) = open_case(nested_settings);
-            assert!(!regions.1.unwrap().contains(outside), "{label}: test point must be outside the editor");
-            assert!(regions.menu().is_none_or(|m| !m.contains(outside)), "{label}: test point must be outside the menu");
+            let curve = regions.corner_curve();
+            assert!(!regions.1.unwrap().contains(outside, curve), "{label}: test point must be outside the editor");
+            assert!(regions.menu().is_none_or(|m| !m.contains(outside, curve)), "{label}: test point must be outside the menu");
             assert!(!regions.opaque_at(outside), "{label}: test point must be over the canvas");
             let shared = Arc::new(RuntimeCore::default());
             let (ui_tx, ui_rx) = mpsc::channel();

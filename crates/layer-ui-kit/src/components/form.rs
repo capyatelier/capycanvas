@@ -3364,8 +3364,8 @@ mod tests {
                 self.1 = self.0.iter().map(|(form, style, width)| form.layout(out, inputs.current_frame(), *width, *style)).collect();
             }
         }
-        let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0);
-        let mut comps = Components::new();
+        let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         let inline = |id, label, control| FormRow { id, label, description: "", control, enabled: true };
         let compact = Form { blocks: vec![
             row(6, "Width", FormControl::Switch(false)),
@@ -3445,8 +3445,8 @@ mod tests {
                 self.1 = Some(self.0.layout(out, inputs.current_frame(), 400.0, FormStyle::Sheet));
             }
         }
-        let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0);
-        let mut comps = Components::new();
+        let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(Probe(form, None));
         comps.build_scene(&theme, [800.0, 600.0], 1.0, &mut assembly.splice_target());
         let layout = comps.get(&0).and_then(|probe| probe.1.clone()).expect("probe built");
@@ -3478,8 +3478,8 @@ mod tests {
             }
         }
         let cards = |flat: bool| {
-            let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0);
-            let mut comps = Components::new();
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             comps.push(Probe(actions(flat), None));
             comps.build_scene(&theme, [800.0, 600.0], 1.0, &mut assembly.splice_target());
             comps.get(&0).and_then(|probe| probe.1.clone()).expect("probe built").cards.len()
@@ -3510,8 +3510,8 @@ mod tests {
                 self.1 = Some(self.0.layout(out, inputs.current_frame(), 567.0, FormStyle::Preferences));
             }
         }
-        let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0);
-        let mut comps = Components::new();
+        let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(Probe(form, None));
         comps.build_scene(&theme, [800.0, 600.0], 1.0, &mut assembly.splice_target());
         let layout = comps.get(&0).and_then(|probe| probe.1.clone()).expect("probe built");
@@ -3683,13 +3683,13 @@ mod tests {
             }
         }
 
-        let mut comps = Components::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
         comps.push(TestForm { theme: CapyTheme::default(), loc: layer_ui::Localizer::shared(layer_ui::UiLanguage::English), pool: ctk::StableTransformPool::default() });
         let mut damage = PodDamageTracker::new();
         let mut motion = CompositorMotionState::new();
 
         let mut paint_form = |open: bool, now_ns: u64| {
-            let mut assembly = SceneAssembly::new(TransformTree::new(), [rect.width, rect.height], 1.0, 0.0);
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [rect.width, rect.height], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             comps.build_selected(&open, ([rect.width, rect.height], 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
             assembly.finalize([rect.width, rect.height], 1, false, now_ns, &mut damage, &mut motion).0
         };
@@ -3937,7 +3937,7 @@ mod tests {
             ("landscape", [844.0, 390.0], land_form_r),
         ] {
             for scroll_y in [0.0_f32, 10.0, 2500.0, 6200.0] {
-                let mut comps = Components::new();
+                let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
                 comps.push(PickerProbe {
                     theme: &theme,
                     loc: &loc,
@@ -3946,7 +3946,7 @@ mod tests {
                     labels: &labels,
                     pool: ctk::StableTransformPool::default(),
                 });
-                let mut assembly = SceneAssembly::new(TransformTree::new(), vp, scale, 0.0);
+                let mut assembly = SceneAssembly::new(TransformTree::new(), vp, scale, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
                 comps.build_scene(&(), vp, scale, &mut assembly.splice_target());
                 let max_h = form_r.height + radius + 0.5;
                 for cmd in &assembly.list.commands {
