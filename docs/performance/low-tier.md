@@ -2161,7 +2161,7 @@ and [completion receipts](../../artifacts/watercolor-v91/prod/opt-phase2-device/
 | Brush at 512 px | Contact GPU ms/dab | New stroke-prefix completions/s | Gap p99 ms |
 |---|---:|---:|---:|
 | Round Wash | 70.87 → 28.49 | 0.40 → 0.70 | 4,093 → 1,938 |
-| Wet-in-Wet Round | 70.06 → 28.59 | 0.43 → 0.70 | 4,270 → 1,910 |
+| Wet Watercolor | 70.06 → 28.59 | 0.43 → 0.70 | 4,270 → 1,910 |
 
 ### Watercolor ridge and bristle displacement at 512 px
 
@@ -2172,7 +2172,7 @@ three trials.
 | Brush | Phase 2 | With the skip |
 | --- | ---: | ---: |
 | Round Wash | 28.36 (27.98–28.91) | 24.11 (23.78–24.70) |
-| Wet-in-Wet | 28.15 (28.02–28.40) | 23.96 (23.69–24.22) |
+| Wet Watercolor | 28.15 (28.02–28.40) | 23.96 (23.69–24.22) |
 
 ### Watercolor bake and composition at 512 px
 
@@ -2187,7 +2187,7 @@ fresh-document measurements omit the qualification recipe’s priming stroke and
 | Brush | Bake and reach, GPU ms/draw | Composition, GPU ms/draw | Completed updates/s |
 | --- | ---: | ---: | ---: |
 | Round Wash | 19.90 → 17.58 | 24.69 → 21.88 | 0.83 → 0.83 |
-| Wet-in-Wet | 20.71 → 17.43 | 23.10 → 21.45 | 0.80 → 0.80 |
+| Wet Watercolor | 20.71 → 17.43 | 23.10 → 21.45 | 0.80 → 0.80 |
 
 ### Watercolor dabs joined within a cell
 

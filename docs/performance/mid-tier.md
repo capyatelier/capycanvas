@@ -1290,7 +1290,7 @@ and [completion receipts](../../artifacts/watercolor-v91/prod/opt-phase2-device/
 | Brush at 512 px | Contact GPU ms/dab | New stroke-prefix completions/s | Gap p99 ms |
 |---|---:|---:|---:|
 | Round Wash | 26.66 → 13.59 | 0.90 → 1.40 | 1,722 → 1,160 |
-| Wet-in-Wet Round | 27.25 → 13.68 | 0.90 → 1.33 | 1,778 → 1,142 |
+| Wet Watercolor | 27.25 → 13.68 | 0.90 → 1.33 | 1,778 → 1,142 |
 
 ### Watercolor ridge and bristle displacement at 512 px
 
@@ -1301,7 +1301,7 @@ three trials.
 | Brush | Phase 2 | With the skip |
 | --- | ---: | ---: |
 | Round Wash | 13.20 (12.89–13.35) | 11.84 (11.80–11.91) |
-| Wet-in-Wet | 13.48 (13.42–13.56) | 10.72 (10.65–10.77) |
+| Wet Watercolor | 13.48 (13.42–13.56) | 10.72 (10.65–10.77) |
 
 ### Watercolor bake and composition at 512 px
 
@@ -1316,7 +1316,7 @@ fresh-document measurements omit the qualification recipe’s priming stroke and
 | Brush | Bake and reach, GPU ms/draw | Composition, GPU ms/draw | Completed updates/s |
 | --- | ---: | ---: | ---: |
 | Round Wash | 14.50 → 11.72 | 20.17 → 18.21 | 1.60 → 1.60 |
-| Wet-in-Wet | 13.27 → 12.06 | 18.99 → 19.05 | 1.60 → 1.53 |
+| Wet Watercolor | 13.27 → 12.06 | 18.99 → 19.05 | 1.60 → 1.53 |
 
 After the first second, both brushes completed 1.33 updates/s on both builds.
 One detailed Round Wash trial had a 7.3 s gap between renderer attempts.

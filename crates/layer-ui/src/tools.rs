@@ -2512,7 +2512,7 @@ mod tests {
             [
                 "Round Watercolor",
                 "Flat Watercolor",
-                "Wet-in-Wet Round",
+                "Wet Watercolor",
                 "Broad Wash",
                 "Detail Round",
                 "Glaze",

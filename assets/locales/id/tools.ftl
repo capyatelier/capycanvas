@@ -84,7 +84,7 @@ brush-preset-wet-ink = Tinta Basah
 
 brush-preset-wet-round = Kuas Bulat Basah
 
-brush-preset-wet-watercolor = Kuas Bulat Basah di Atas Basah
+brush-preset-wet-watercolor = Cat Air Basah
 brush-preset-watercolor-detail = Kuas Bulat Detail
 brush-preset-watercolor-glaze = Sapuan Tipis
 brush-preset-clear-water = Air Jernih
