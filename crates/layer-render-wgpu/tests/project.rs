@@ -148,6 +148,21 @@ fn dried(engine: &mut Engine, mut time: u64) -> u64 {
     time
 }
 
+fn navigate(engine: &mut Engine, redo: bool, mut time: u64) -> u64 {
+    let handoff = engine.history_handoff(redo);
+    if !handoff.is_empty() && let Some(capture) = engine.request_ending_capture(Some(&handoff), &[]).unwrap() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while engine.wet_capture(capture).is_none() {
+            assert!(std::time::Instant::now() < deadline, "the history handoff completes");
+            support::settle(engine, time);
+            time += 16_000_000;
+        }
+        engine.take_wet_capture(capture).unwrap().unwrap();
+    }
+    assert!(if redo { engine.redo() } else { engine.undo() }.unwrap());
+    time
+}
+
 fn preset_history(masked: bool) {
     let mut initial = fixture();
     if masked {
@@ -193,15 +208,15 @@ fn preset_history(masked: bool) {
             expected,
             "{preset:?}: archive roundtrip"
         );
-        assert!(live.undo().unwrap());
+        let undone = navigate(&mut live, false, time + 81_000_000);
         assert_eq!(
-            image(&mut live, time + 81_000_000),
+            image(&mut live, undone),
             before,
             "{preset:?}: undo"
         );
-        assert!(live.redo().unwrap());
+        let redone = navigate(&mut live, true, undone + 1_000_000);
         assert_eq!(
-            image(&mut live, time + 82_000_000),
+            image(&mut live, redone),
             expected,
             "{preset:?}: redo"
         );
