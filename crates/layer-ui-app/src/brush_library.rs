@@ -2421,6 +2421,7 @@ mod tests {
         let narrow_row_text_w = 340.0 - layer_ui_kit::CAPY_METRICS.drawer.padding * 4.0
             - layer_ui_kit::CAPY_METRICS.icon.md
             - layer_ui_kit::CAPY_METRICS.spacing.sm;
+        let _font_lock = crate::tests::lock_non_english_fonts();
         for lang in layer_ui::UiLanguage::ALL {
             let loc = layer_ui::Localizer::shared(lang);
             for cmd in [CommandId::EraseTouchedPart, CommandId::EraseWholePaths, CommandId::EraseToIntersection] {

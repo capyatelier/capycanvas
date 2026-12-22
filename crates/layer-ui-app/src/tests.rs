@@ -180,6 +180,39 @@ pub(super) fn test_session_for_viewport(platform: Platform, viewport: [u32; 2]) 
     test_session_with_preset(platform, viewport, WorkspacePreset::initial(platform, false))
 }
 
+static FONT_LOCALE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn sync_english_fonts() {
+    layer_ui_kit::CapyTheme::install_ui_font();
+    ctk::with_shared_measurer(|measurer| {
+        measurer.fonts().wait_until_ready();
+        measurer.fonts().set_locale(UiLanguage::English.tag());
+        measurer.sync_fonts();
+    });
+}
+
+pub(crate) fn lock_font_epoch() -> std::sync::RwLockReadGuard<'static, ()> {
+    let guard = FONT_LOCALE_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    sync_english_fonts();
+    guard
+}
+
+pub(crate) struct NonEnglishFontGuard(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+
+impl Drop for NonEnglishFontGuard {
+    fn drop(&mut self) {
+        let fonts = ctk::style::text_measure::shared_resident_fonts();
+        fonts.wait_idle();
+        fonts.set_locale(UiLanguage::English.tag());
+    }
+}
+
+pub(crate) fn lock_non_english_fonts() -> NonEnglishFontGuard {
+    let guard = FONT_LOCALE_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    sync_english_fonts();
+    NonEnglishFontGuard(guard)
+}
+
 pub(super) fn test_session_with_preset(platform: Platform, viewport: [u32; 2], preset: WorkspacePreset) -> UiSession<DummyRenderer> {
     let mut session = UiSession::blank_localized(
         DummyRenderer::default(),
@@ -3647,6 +3680,7 @@ pub(crate) fn capture_mounted_builds<T>(f: impl FnOnce() -> T) -> (T, Vec<crate:
 
 #[test]
 fn brush_only_publication_skips_unchanged_mounted_chrome_builds() {
+    let _font_lock = lock_font_epoch();
     let vp = [1600., 1000.];
     let mut session = test_session();
     let first = apply_host_measurements(&mut session, vp, 1., 0);
@@ -4350,6 +4384,7 @@ fn accessibility_nodes_declared_on_demand_match_an_always_declared_tree() {
 
 #[test]
 fn retained_subtrees_rebuild_only_affected_panels_on_document_opacity_change() {
+    let _font_lock = lock_font_epoch();
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();
     let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
@@ -4433,6 +4468,7 @@ fn retained_subtrees_rebuild_only_affected_panels_on_document_opacity_change() {
 
 #[test]
 fn single_slider_scrub_rebuilds_only_owning_panel_with_live_value() {
+    let _font_lock = lock_font_epoch();
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();
     let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
@@ -6058,6 +6094,7 @@ fn dimmed_tool_set_brushes_and_group_chips_show_their_reason_tooltips() {
 
 #[test]
 fn mounted_stats_recording_label_follows_workspace_language_in_ink_and_accessibility() {
+    let _font_lock = lock_non_english_fonts();
     use layer_ui::snapshot::RecordingPhase;
     let mut h = A11yHarness::windows();
     p6_show_panel(&mut h.session, Panel::Stats);
@@ -17509,6 +17546,7 @@ fn brush_settings_stale_menu_press_and_slider_drag_never_affect_switched_brush()
 
 #[test]
 fn brush_settings_rows_and_pen_popover_share_localized_numeric_control_and_touch_scrub() {
+    let _font_lock = lock_non_english_fonts();
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
     use layer_ui::BrushSettingsAction;
@@ -20598,6 +20636,7 @@ fn brush_drawer_chrome_edit_last_stroke_corner_switch_and_undo_controls_in_light
     let strip_w_400 = 400.0 - 2.0 * 12.0;
     let strip_inner_400 = strip_w_400 - 2.0 * 11.0;
     let strip_mid_400 = strip_w_400 * 0.5;
+    let _font_lock = lock_non_english_fonts();
     for lang in layer_ui::UiLanguage::ALL {
         let loc = layer_ui::Localizer::shared(lang);
         let label = CommandId::EditLastStroke.localized_label(&loc);

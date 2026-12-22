@@ -2286,6 +2286,7 @@ mod tests {
 
     #[test]
     fn settings_bar_no_blink_controls_wrapping_zen_and_rebuild_parity() {
+        let _font_lock = crate::tests::lock_font_epoch();
         let viewport = [1280.0, 800.0];
         let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
 

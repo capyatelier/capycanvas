@@ -688,6 +688,7 @@ fn sheet_glass_rect(built: &crate::BuiltScene, open_size: [f32; 2]) -> Option<ct
 
 #[test]
 fn retained_phone_sheets_menu_slide_and_name_bar_fade_do_not_rebuild_and_bound_damage() {
+    let _font_lock = crate::tests::lock_font_epoch();
     let box100 = ctk_scene::Rect::new(0.0, 0.0, 100.0, 100.0);
     let gap_strips = [
         ctk_scene::Rect::new(0.0, 0.0, 60.0, 100.0),
@@ -1413,6 +1414,7 @@ fn steer7_iphone_short_fast_pager_flick_commits_next_workspace() {
 
 #[test]
 fn steer8_search_monotonic_open_fixed_scrim_ime_preedit_and_window_notice() {
+    let _font_lock = crate::tests::lock_font_epoch();
     let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
     h.host.set_reduced_motion(false);
     let layout = h.layout();
@@ -2941,6 +2943,7 @@ fn steer10_workspace_swipe_monotonic_offscreen_exact_stride_and_zero_ghosting() 
 
 #[test]
 fn steer10_name_bar_matches_settings_bar_rect_and_crossfades_with_zero_rebuilds() {
+    let _font_lock = crate::tests::lock_font_epoch();
     for vp in [[412.0, 891.0], [390.0, 844.0], [844.0, 390.0]] {
         let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
         h.host.set_reduced_motion(false);
@@ -3344,6 +3347,7 @@ fn phone_edge_rail_moves_lockstep_200px_away_from_strip() {
 
 #[test]
 fn review10_name_bar_single_rect_keeps_both_faces_zero_rebuilds_and_compositor_sync() {
+    let _font_lock = crate::tests::lock_font_epoch();
     let rect_eq = |a: ctk_scene::Rect, b: ctk_scene::Rect, label: &str| {
         for (x, y) in [(a.x, b.x), (a.y, b.y), (a.width, b.width), (a.height, b.height)] {
             assert!((x - y).abs() <= 0.5, "{label}: {a:?} must equal {b:?}");
