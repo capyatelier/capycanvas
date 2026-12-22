@@ -2064,7 +2064,6 @@ fn mounted_menu_and_action_faces_follow_their_native_control_roles() {
             let snapshot = host.snapshot().unwrap();
             let palette = snapshot.settings.palette_for(if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light });
             let color = |t| layer_ui_kit::theme::color_from_glass(t).0;
-            let input = ctk_scene::Color::from_rgb_u8(palette.input.0, 1.).0;
             let face = |panel: &str, name: &str, kind, expected| {
                 let entry = inventory.panels[panel].elements.iter().find(|e| e.kind == kind && e.text.as_deref() == Some(name)).unwrap();
                 let bounds = ctk_scene::Rect::from_array(entry.rect);
@@ -2072,17 +2071,15 @@ fn mounted_menu_and_action_faces_follow_their_native_control_roles() {
                     DrawCmd::QuadSdf { fill, rect, transform, .. } if *fill == expected && world_rect_of_cmd(&built.scene, *rect, *transform) == bounds)),
                     "{panel} {name} must paint its control face at {bounds:?} ({expected:?})");
             };
-            for (panel, name) in [("Properties", "Normal"), ("Properties", "Full color")] {
-                face(panel, name, ElementKind::MenuButton, input);
-            }
             let window_fill = ctk_scene::Color::from_rgb_u8(palette.text.0, 0.10).0;
-            face("Layers", "Normal", ElementKind::MenuButton, window_fill);
-            face("Properties", "Add Filter", ElementKind::MenuButton, window_fill);
+            for (panel, name) in [("Properties", "Normal"), ("Properties", "Full color"), ("Layers", "Normal"), ("Properties", "Add Filter")] {
+                face(panel, name, ElementKind::MenuButton, window_fill);
+            }
             if preset == WorkspacePreset::Illustrator {
                 face("ToolSettings", "Edit Brush…", ElementKind::Button, color(palette.control_fill));
             } else {
                 for (panel, name) in [("Histogram", "Visible"), ("Histogram", "RGB"), ("Commands", "Pen"), ("Commands", "G-Pen")] {
-                    face(panel, name, ElementKind::MenuButton, input);
+                    face(panel, name, ElementKind::MenuButton, window_fill);
                 }
             }
         }
@@ -10325,6 +10322,10 @@ fn p6_properties_filter_button_opens_shared_menu_not_workspace_edit() {
     assert!(popup.items.iter().any(|i| menu.sections.iter().flatten().any(|s| i.label == s.label)));
     let (id, labels) = (popup.id, popup.items.iter().map(|row| row.label.clone()).collect::<Vec<_>>());
     assert!(matches!(&popup.kind, ctk::PopupKind::Menu { menu: crate::popup::AppPopupKey::PanelContext(_), .. }));
+    assert_eq!(popup.placement_align, ctk::PlacementAlign::Start, "Add Filter drops down like the blend mode list");
+    let button_rows = layer_ui_kit::CapyTheme::dark_default().popup_menu_style(layer_ui_kit::CapyMenu::Button, None).row_height;
+    assert!(popup.items.iter().all(|row| row.rect.height == button_rows), "Add Filter keeps its menu rows");
+    assert!(popup.items.iter().any(|row| row.icon.is_some()), "Add Filter keeps its category icons");
     let light = layer_ui_kit::CapyTheme::light_default();
     host.build_scene_with_theme([1600., 1000.], 1., light, 1_500_000);
     let scene = host.menu_scene(None, 1.).unwrap();

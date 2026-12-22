@@ -45,6 +45,7 @@ impl AppPopupKey {
         match self {
             Self::PanelContext(key) => key.popup,
             Self::WorkspaceOptions | Self::WorkspaceOptionsAt => layer_ui_kit::CapyMenu::Visibility,
+            Self::LayerBlend { .. } | Self::GalleryFiles => layer_ui_kit::CapyMenu::ChoiceList,
             Self::DialogValue(_) => layer_ui_kit::CapyMenu::Value,
             _ => Default::default(),
         }
@@ -205,6 +206,14 @@ mod tests {
     #[test]
     fn workspace_options_button_presents_like_gtk_menu_buttons() {
         assert_eq!(AppPopupKey::WorkspaceOptions.menu_target(), Some(MenuTarget::Button));
+    }
+
+    #[test]
+    fn layer_blend_and_gallery_file_dropdowns_open_as_choice_lists() {
+        let blend = AppPopupKey::LayerBlend { document_id: None, layer_id: 1, opener_mount: MountId::new(ctk::WidgetId::next(), Default::default()) };
+        for key in [blend, AppPopupKey::GalleryFiles] {
+            assert_eq!(key.menu_class(), layer_ui_kit::CapyMenu::ChoiceList, "{key:?}");
+        }
     }
 
     #[test]

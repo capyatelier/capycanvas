@@ -1717,7 +1717,7 @@ impl CapyTheme {
 
     pub fn popup_menu_style(&self, class: CapyMenu, presentation: Option<layer_ui::MenuPresentation>) -> MenuStyle {
         let mut style = self.menu_style(class, SurfaceTone::Opaque, Interaction::default());
-        if class == CapyMenu::ChoiceList {
+        if matches!(class, CapyMenu::ChoiceList | CapyMenu::Dropdown) {
             style.anchor_align = ctk::PlacementAlign::Start;
         } else if class == CapyMenu::Value {
             style.anchor_align = ctk::PlacementAlign::End;
@@ -2479,12 +2479,8 @@ impl MenuButtonCatalog for CapyTheme {
         }
         match class {
             CapyMenuButton::Standard | CapyMenuButton::AlertChoice | CapyMenuButton::ChoiceMenu | CapyMenuButton::ChoiceField | CapyMenuButton::VerticalChoice => {
-                if class != CapyMenuButton::Standard {
-                    let base = match class {
-                        CapyMenuButton::VerticalChoice => Color::TRANSPARENT,
-                        CapyMenuButton::AlertChoice => self.dialog_field_fill(),
-                        _ => c.text_input_fill,
-                    };
+                if matches!(class, CapyMenuButton::VerticalChoice | CapyMenuButton::AlertChoice) {
+                    let base = if class == CapyMenuButton::VerticalChoice { Color::TRANSPARENT } else { self.dialog_field_fill() };
                     s.fill = if dis { base.with_alpha(base.0[3] * m.field.disabled_opacity) } else { self.state_tint(base, state, 0.08, 0.16) };
                 }
                 s.text = m.typography.header;
@@ -2687,13 +2683,13 @@ impl SeparatorCatalog for CapyTheme {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CapyMenu { #[default] Context, Visibility, Button, ChoiceList, Value, Phone }
+pub enum CapyMenu { #[default] Context, Visibility, Button, ChoiceList, Dropdown, Value, Phone }
 
 impl CapyMenuButton {
     pub fn popup(self) -> CapyMenu {
         match self {
             Self::ChoiceField | Self::VerticalChoice => CapyMenu::ChoiceList,
-            Self::ChoiceMenu | Self::Standard | Self::AlertChoice | Self::PaletteSelector | Self::Flat | Self::Secondary => CapyMenu::Button,
+            Self::ChoiceMenu | Self::Standard | Self::AlertChoice | Self::PaletteSelector | Self::Flat | Self::Secondary => CapyMenu::Dropdown,
         }
     }
 }

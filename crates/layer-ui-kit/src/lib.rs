@@ -195,13 +195,28 @@ mod tests {
     }
 
     #[test]
+    fn panel_dropdowns_share_the_add_filter_fill_in_every_state() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            for state in [Interaction::NONE, Interaction::HOVER, Interaction::PRESSED, Interaction::SELECTED, Interaction::DISABLED] {
+                let fill = |class| theme.menu_button_style(class, SurfaceTone::Opaque, state).fill;
+                for class in [CapyMenuButton::ChoiceField, CapyMenuButton::ChoiceMenu] {
+                    assert_eq!(fill(class), fill(CapyMenuButton::Standard), "{class:?} {state:?} dark={}", theme.palette.dark);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dropdowns_and_submenus_share_one_gap_from_their_opener_while_pointer_menus_keep_room_for_the_arrow() {
         let theme = CapyTheme::light_default();
         let gap = theme.popup_menu_style(CapyMenu::ChoiceList, None).anchor_gap;
-        for class in [CapyMenu::Context, CapyMenu::Visibility, CapyMenu::ChoiceList, CapyMenu::Phone] {
+        for class in [CapyMenu::Context, CapyMenu::Visibility, CapyMenu::ChoiceList, CapyMenu::Dropdown, CapyMenu::Phone] {
             let style = theme.popup_menu_style(class, None);
             assert_eq!((style.anchor_gap, style.submenu_gap, style.has_pointer), (gap, gap, false), "{class:?}");
         }
+        let (dropdown, button) = (theme.popup_menu_style(CapyMenu::Dropdown, None), theme.popup_menu_style(CapyMenu::Button, None));
+        assert_eq!(dropdown.anchor_align, theme.popup_menu_style(CapyMenu::ChoiceList, None).anchor_align);
+        assert_eq!((dropdown.row_height, dropdown.label_list, dropdown.check_row.is_some(), dropdown.min_width), (button.row_height, button.label_list, button.check_row.is_some(), button.min_width));
         let pointer = theme.popup_menu_style(CapyMenu::Button, None);
         assert!(pointer.has_pointer && pointer.anchor_gap > gap && pointer.submenu_gap == gap);
     }
