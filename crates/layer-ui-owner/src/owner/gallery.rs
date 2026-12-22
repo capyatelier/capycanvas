@@ -3021,15 +3021,18 @@ impl OwnerRuntime {
     fn retire_last_gallery_tab_to_idle(&mut self, closing_tab: u64, keep_recovery: bool) {
         match layer_ui::startup_drawing(self.screen, &self.localization, self.memory_budget.clone()) {
             Ok(doc) => {
-                if let Err(error) = self.session.discard_closed_document(doc) {
-                    self.gallery.closing_hero = None;
-                    let _ = self.ui_tx.send(UiMsg::App(
-                        CapyUiEvent::TransitionHeroPending(false),
-                        Delivery::Inline,
-                    ));
-                    self.publish_document_close_reset();
-                    self.surface_host_error(error);
-                    return;
+                match self.session.discard_closed_document(doc) {
+                    Ok(change) => self.batch_regions |= change.regions,
+                    Err(error) => {
+                        self.gallery.closing_hero = None;
+                        let _ = self.ui_tx.send(UiMsg::App(
+                            CapyUiEvent::TransitionHeroPending(false),
+                            Delivery::Inline,
+                        ));
+                        self.publish_document_close_reset();
+                        self.surface_host_error(error);
+                        return;
+                    }
                 }
                 self.refresh_gallery_snapshot_gpu();
                 self.drawing_tabs.startup_replaceable = true;
@@ -10334,6 +10337,8 @@ mod tests {
             assert!(settle_until(&mut run1, |owner| {
                 owner.session().engine().document().artwork.paint.iter().count() == 2
             }));
+            run1.report_launch_presented();
+            run1.settle(64);
 
             backend.set_hold_writes(true);
             run1.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
@@ -18451,5 +18456,133 @@ mod tests {
         copy.owner.dispatch(UiAction::Gallery { action: copy_prompt_2.confirm });
         assert!(settle_until(&mut copy.owner, |_| std::fs::read(&copy.copy).is_ok_and(|bytes| bytes == b"CAPY-COPY")));
         assert_eq!(copy.chooser.chooser_requests().len(), 1);
+    }
+
+    #[test]
+    fn closing_last_gallery_drawing_keeps_gallery_unsuspended_for_sidebar_and_folder_clicks() {
+        let (dir, roots) = temp_roots("steer34-gallery-close-sidebar");
+        let mut owner = OwnerFixture::with_storage_detached([1280, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+
+        create_named_drawing(&mut owner, "Harbour", None);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.session().state().document_file.modified
+        }));
+        owner.report_launch_presented();
+        owner.settle(64);
+        assert!(owner.runtime().snapshot.launch.finished);
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                && !owner.runtime().gallery.state.drawings.is_empty()
+                && owner.runtime().gallery.in_flight_writes.is_empty()
+        }));
+
+        let harbour = owner.runtime().gallery.state.drawings[0].id.clone();
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::Stack { targets: vec![harbour], into_stack: Some("Studies".into()) },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.in_flight_writes.is_empty()
+                && owner.runtime().gallery.state.drawings.iter().all(|d| d.stack.as_deref() == Some("Studies"))
+        }));
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::EnterStack { name: "Studies".into() },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.route == GalleryRoute::Stack { name: "Studies".into() }
+        }));
+
+        let stacked = owner
+            .runtime()
+            .gallery
+            .state
+            .drawings
+            .iter()
+            .find(|d| d.name == "Harbour")
+            .unwrap()
+            .id
+            .clone();
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::OpenDrawing { target: stacked },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Canvas
+        }));
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                && !owner.runtime().snapshot.gallery.can_return_to_canvas
+                && owner.runtime().gallery.state.route == GalleryRoute::Stack { name: "Studies".into() }
+        }));
+
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        host.set_accessibility_active(true);
+        let snap = owner.runtime().shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        host.update_snapshot(snap, 1);
+        let _ = host.build_scene([1280.0, 800.0], 1.0, Some(false), 1);
+
+        let tree = host.build_accessibility_tree();
+        let studies_button = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == accesskit::Role::Button && node.label() == Some("Studies"))
+            .map(|(id, _)| *id)
+            .expect("Studies button in gallery accessibility tree");
+        let out = host.apply_accessibility_action(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: studies_button,
+                data: None,
+            },
+            2,
+        );
+        let actions: Vec<UiAction> = out
+            .ops
+            .into_iter()
+            .filter_map(|op| match op {
+                layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(action)) => Some(action),
+                _ => None,
+            })
+            .collect();
+        assert!(!actions.is_empty());
+        for action in actions {
+            owner.dispatch(action);
+        }
+        owner.settle(16);
+
+        let suspended = owner.canvas_stopped();
+        let launch_failed = owner.runtime().launch_readiness().failed;
+        let notice = owner.notice();
+        let host_error = owner.host_error();
+        let sidebar_hidden = owner.session().state().settings.gallery_sidebar_hidden;
+
+        owner.dispatch(UiAction::GallerySidebar { open: true });
+        owner.dispatch(UiAction::GallerySidebarWidth { width: 280.0 });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::SelectLocation { folder: None } });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.route == GalleryRoute::Root
+        }));
+        let reopen_notice = owner.notice();
+        let sidebar_width = owner.session().state().settings.gallery_sidebar_width;
+        let sidebar_reopened = !owner.session().state().settings.gallery_sidebar_hidden;
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(notice, None, "reclicking open folder must not show painting-unavailable notice");
+        assert_eq!(reopen_notice, None);
+        assert_eq!(host_error, None);
+        assert!(!suspended, "closing the last gallery drawing must not leave rendering_suspended set");
+        assert!(!launch_failed, "closing the last gallery drawing must not mark launch readiness failed");
+        assert!(sidebar_hidden);
+        assert!(sidebar_reopened);
+        assert_eq!(sidebar_width, Some(280.0));
     }
 }

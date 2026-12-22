@@ -283,6 +283,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cancel_effect_analyses();
     }
 
+    pub(super) fn finish_document_retirement(&mut self) {
+        self.disable_edit_last_stroke();
+        self.finish_parking_capture();
+        self.release_idle_document_buffers();
+        self.retire_renderer_work();
+        self.storage_activity.set_busy(false);
+        self.storage_activity.touch();
+        self.brush_op_queue = Default::default();
+    }
+
     pub fn park_document(&mut self) -> Result<layer_core::raster_storage::RetainedTiles, String> {
         self.clear_trial_effect_gesture();
         if !self.can_park_document() {
@@ -298,14 +308,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.defer_publication(blurred.change);
         self.end_color_contact();
         self.return_to_artwork()?;
-        self.disable_edit_last_stroke();
-        self.finish_parking_capture();
-        self.release_idle_document_buffers();
-        self.retire_renderer_work();
+        self.finish_document_retirement();
         self.rendering_suspended = true;
-        self.storage_activity.set_busy(false);self.storage_activity.touch();
         self.drawing_switch_pending = true;
-        self.brush_op_queue = Default::default();
         self.refresh_commands();
         Ok(tiles)
     }
@@ -1422,5 +1427,36 @@ mod tests {
         assert!(!s.engine.can_redo());
         assert!(!s.engine.session_capture_pending());
         assert!(s.capture_session().is_ok());
+    }
+
+    #[test]
+    fn discard_closed_document_keeps_live_renderer_unsuspended() {
+        let make_doc = || {
+            Document::new(
+                layer_core::PortableId::random(),
+                128,
+                128,
+                layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+            )
+        };
+        let mut s = UiSession::new(Recorder::default(), make_doc(), [128, 128], Platform::Gtk).unwrap();
+        s.frame(0, 0).unwrap();
+        s.request_document_close().unwrap();
+        assert!(s.state().document_file.close_ready);
+
+        s.discard_closed_document(make_doc()).unwrap();
+        assert!(!s.rendering_suspended());
+        assert!(!s.drawing_switch_pending);
+        s.dispatch(UiAction::GallerySidebar { open: false }).unwrap();
+        assert!(s.state().settings.gallery_sidebar_hidden);
+        s.dispatch(UiAction::GallerySidebarWidth { width: 280.0 }).unwrap();
+        assert_eq!(s.state().settings.gallery_sidebar_width, Some(280.0));
+        assert!(s.state().notice.is_none());
+
+        s.suspend_renderer().unwrap();
+        assert!(s.rendering_suspended());
+        s.discard_closed_document(make_doc()).unwrap();
+        assert!(s.rendering_suspended());
+        assert!(!s.drawing_switch_pending);
     }
 }

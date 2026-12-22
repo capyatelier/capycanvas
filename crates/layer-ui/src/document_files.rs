@@ -1671,10 +1671,17 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn discard_closed_document(&mut self, document: Document) -> Result<UiChange, String> {
-        let _ = self.park_document();
+        self.clear_trial_effect_gesture();
+        if let Ok(blurred) = self.input(UiInput::Blur) {
+            self.defer_publication(blurred.change);
+        }
+        self.end_color_contact();
+        let _ = self.return_to_artwork();
+        self.finish_document_retirement();
+        self.finish_closing_capture();
+        self.drawing_switch_pending = false;
         *self.asset_writer.lock().unwrap() = Default::default();
         self.engine.replace_document_idle(document);
-        self.disable_edit_last_stroke();
         let next_epoch = self.state.document_file.epoch.wrapping_add(1);
         self.files = DocumentFiles::default();
         self.files.startup = true;
