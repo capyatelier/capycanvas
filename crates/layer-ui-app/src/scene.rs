@@ -301,7 +301,7 @@ impl Component for CapyComponent {
                 }
                 P::GradientBar { .. } | P::LevelsPlot { .. } => R::plot_x(ev.source)?,
                 P::CurvePlot { .. } | P::NumericDial { .. } | P::NavigatorOverview => G::direct_surface(),
-                P::ProofDial { size } => {
+                P::ProofDial { size, .. } => {
                     if layer_ui::proof_panel::sdr_dial_hit(*size, [ev.pos[0] - rect.x, ev.pos[1] - rect.y]).is_some() {
                         G::direct_surface()
                     } else {

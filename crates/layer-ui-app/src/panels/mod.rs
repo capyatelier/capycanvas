@@ -95,7 +95,7 @@ pub(crate) enum PanelPart {
     PaletteSwatch { palette: u64, id: u64, geometry: layer_ui_kit::components::charts::PaletteSwatchGeometry },
     PaletteName { target: palettes::NameTarget }, PaletteChoice(u64),
     Menu { key: crate::popup::PanelMenuKey, source: crate::popup::MenuSource, node: NodeId }, Local { key: u64 }, LocalButton { key: u64 },
-    ProofMode { mode: layer_ui::ProofMode },
+    ProofMode { mode: layer_ui::ProofMode, document_epoch: u64 },
     Slider {
         id: SliderId, tx: TransformId, track_offset: Rect, surface: SliderSurface,
         vertical: bool, numeric: NumericControl, value: f32,
@@ -114,7 +114,7 @@ pub(crate) enum PanelPart {
         swipe: layer_ui::LayerSwipePolicy, right_swipe: Option<LayerAction>,
     },
     LayerSwipeAction { document: u64, id: u64, key: u64, swipe: layer_ui::LayerSwipePolicy, action: UiAction },
-    LayerRenameInput { id: u64 }, ProofDial { size: f32 }, NavigatorOverview,
+    LayerRenameInput { id: u64 }, ProofDial { size: f32, document_epoch: u64 }, NavigatorOverview,
     CurvePlot { layer_id: u64, key: String, label: String, epoch: u64, inset: f32, points: usize },
     LevelsPlot { model: Box<layer_ui::LevelsBarModel> },
     GradientBar {
@@ -151,7 +151,7 @@ impl PanelPart {
             Self::CircleAction { key, .. } => K::CircleAction(*key),
             Self::Menu { key, .. } => K::Menu(key.id),
             Self::Local { key } | Self::LocalButton { key } => K::Local(*key),
-            Self::ProofMode { mode } => K::Local(proof::mode_button_key(*mode)),
+            Self::ProofMode { mode, .. } => K::Local(proof::mode_button_key(*mode)),
             Self::PaletteChoice(id) => K::Local(hash_key(("palette-choice", *id))),
             Self::PaletteName { .. } => K::Local(palettes::info_row_key()),
             Self::Slider { id, .. } => K::Slider(id.clone()),
@@ -1529,8 +1529,8 @@ pub fn slider_msg_with_gesture(id: &SliderId, phase: ContactPhase, value: f32, g
             layer: *layer, key: key.clone(), operation: NumericOperation::Value { value: f64::from(value) },
         }),
         SliderId::GradientPosition { target, index } => gradient::position_action(target, *index, NumericOperation::Value { value: f64::from(value) }, Some(phase)),
-        SliderId::ProofNumber(key) => AppIntent::from(ProofAction::Number {
-            key: (*key).into(), value: f64::from(value), phase: Some(phase),
+        SliderId::ProofNumber { key, document_epoch } => AppIntent::from(ProofAction::Number {
+            key: (*key).into(), value: f64::from(value), phase: Some(phase), document_epoch: Some(*document_epoch),
         }),
     }
 }

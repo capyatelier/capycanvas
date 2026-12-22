@@ -46,7 +46,7 @@ fn proof_refusals_retain_real_producer_meanings_across_languages() {
     refusal(&mut s, result, json!("ProofChoosePrintProfile"));
     let result = s.set_sdr_rendition(SdrRendition::default());
     refusal(&mut s, result, json!("ProofHdrArtwork"));
-    let result = crate::proof_panel::apply(&mut s, crate::proof_panel::ProofAction::Number {key:"exposure".into(), value:f64::INFINITY, phase:None});
+    let result = crate::proof_panel::apply(&mut s, crate::proof_panel::ProofAction::Number {key:"exposure".into(), value:f64::INFINITY, phase:None, document_epoch:None});
     refusal(&mut s, result, json!("ProofInvalidValue"));
     s.select_proof_mode(crate::ProofMode::Print).unwrap();
     let job = ProofPreparation::panel(&s, recipe()).unwrap();

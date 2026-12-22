@@ -146,7 +146,7 @@ pub enum ContinuousKey {
     EffectLayerOpacity(u64),
     EffectNumber(u64, String),
     GradientStopMove(layer_ui::GradientDestination, usize),
-    ProofDial,
+    ProofDial(Option<u64>),
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -309,9 +309,9 @@ impl ModelMsg for OwnerMsg {
                     Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(key))
                 }),
             OwnerMsg::DispatchProofAsync {
-                action: ProofAction::Dial { phase: ContactPhase::Move, .. },
+                action: ProofAction::Dial { phase: ContactPhase::Move, document_epoch, .. },
                 ..
-            } => Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(ContinuousKey::ProofDial)),
+            } => Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(ContinuousKey::ProofDial(*document_epoch))),
             OwnerMsg::DispatchProofAsync { .. } => Coalesce::Ordered,
             OwnerMsg::RequestThumbnails(_) => Coalesce::MergeUntilBarrier(CoalesceKey::Thumbnails),
             OwnerMsg::RequestGalleryThumbs(_) => Coalesce::MergeUntilBarrier(CoalesceKey::GalleryThumbs),
@@ -5725,7 +5725,7 @@ mod tests {
         owner.worker.show_drawing();
         owner.settle(64);
         owner.send(OwnerMsg::DispatchProofAsync {
-            action: ProofAction::Mode { mode: layer_ui::ProofMode::Print },
+            action: ProofAction::Mode { mode: layer_ui::ProofMode::Print, document_epoch: Some(owner.session().state().document_file.epoch) },
             seq: 1,
             accepted_ns: owner.clock.now_ns(),
         });
@@ -13443,5 +13443,177 @@ mod tests {
                 .unwrap_or_else(|| panic!("compile did not start after deferred selection present: {:?}", h.log));
             assert!(present_pos < compile_pos);
         });
+    }
+
+    #[test]
+    fn queued_proof_actions_across_drawing_tab_switch_do_not_mutate_incoming_drawing() {
+        use ctk::{MouseButton, PointerEvent, PointerPhase};
+        use layer_core::color::{SampleDepth, hdr::SdrRendition};
+        use layer_ui::parameter_pad::ParameterDialGeometry;
+        use layer_ui::{CustomizationAction, NewDrawingAction, Panel, ProofMode};
+        use layer_ui_app::{AppOutputOp, SessionCommand, WorkspaceHost};
+
+        let viewport = [1200.0, 800.0];
+        let mut owner = super::fixture::OwnerFixture::with_storage_detached([1200, 800], None);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.report_launch_presented();
+        owner.settle(64);
+
+        let create_float_tab = |owner: &mut super::fixture::OwnerFixture, expected_tabs: usize| {
+            owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::NewDocument });
+            owner.turn();
+            let id = owner.session().new_drawing_view().unwrap().id;
+            owner.dispatch(UiAction::NewDrawing { id, action: NewDrawingAction::Depth { depth: SampleDepth::F16 } });
+            owner.dispatch(UiAction::NewDrawing { id, action: NewDrawingAction::Create });
+            for _ in 0..16 {
+                owner.turn();
+                if owner.runtime().drawing_tabs.order().len() >= expected_tabs
+                    && owner.session().engine().document().composition().color.depth == SampleDepth::F16
+                {
+                    break;
+                }
+            }
+            assert_eq!(owner.session().engine().document().composition().color.depth, SampleDepth::F16);
+        };
+
+        create_float_tab(&mut owner, 1);
+        let tab_a = owner.runtime().drawing_tabs.selected().to_string();
+        owner.dispatch(UiAction::Customize {
+            action: CustomizationAction::SetPanelVisible { panel: Panel::Proof, visible: true },
+        });
+        owner.turn();
+        let group = owner.session().state().workspace.layout.panel_group(Panel::Proof).unwrap();
+        owner.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Proof });
+        owner.send(OwnerMsg::DispatchProofAsync {
+            action: ProofAction::Mode { mode: ProofMode::Sdr, document_epoch: Some(owner.session().state().document_file.epoch) },
+            seq: 1,
+            accepted_ns: owner.clock.now_ns(),
+        });
+        owner.dispatch(UiAction::Layer {
+            action: layer_ui::LayerAction::New { group: false, clipped: false },
+        });
+        owner.settle(32);
+
+        create_float_tab(&mut owner, 2);
+        let tab_b = owner.runtime().drawing_tabs.selected().to_string();
+        assert_ne!(tab_a, tab_b);
+        let tab_b_epoch = owner.session().state().document_file.epoch;
+        owner.send(OwnerMsg::DispatchProofAsync {
+            action: ProofAction::Mode { mode: ProofMode::Sdr, document_epoch: Some(tab_b_epoch) },
+            seq: 2,
+            accepted_ns: owner.clock.now_ns(),
+        });
+        owner.settle(32);
+        let tab_b_sdr = SdrRendition { exposure: 0.6, highlight_color: 0.35, ..Default::default() };
+        owner.send(OwnerMsg::DispatchProofAsync {
+            action: ProofAction::Rendition { phase: ContactPhase::Down, recipe: tab_b_sdr, document_epoch: Some(tab_b_epoch) },
+            seq: 3,
+            accepted_ns: owner.clock.now_ns(),
+        });
+        owner.send(OwnerMsg::DispatchProofAsync {
+            action: ProofAction::Rendition { phase: ContactPhase::Up, recipe: tab_b_sdr, document_epoch: Some(tab_b_epoch) },
+            seq: 4,
+            accepted_ns: owner.clock.now_ns(),
+        });
+        owner.settle(32);
+        let tab_b_saved_sdr = owner.session().engine().document().output().sdr;
+        let tab_b_checkpoint = owner.session().engine().checkpoint();
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_a.clone()));
+        owner.settle(32);
+        owner.report_launch_presented();
+        owner.settle(32);
+        assert_eq!(owner.runtime().drawing_tabs.selected().to_string(), tab_a);
+
+        let snap_a = Arc::new(owner.runtime().snapshot.clone());
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(true);
+        host.set_proof_texture_ready(true);
+        let mut now = 10_000_000u64;
+        host.update_snapshot(snap_a, now);
+        let _ = host.build_scene(viewport, 1.0, Some(true), now);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+
+        let dial_rect = host.target_rect(layer_ui_app::TargetQuery::ProofDial).expect("ProofDial target");
+        let geom = ParameterDialGeometry::new(dial_rect.width).unwrap();
+        let arc_start = geom.arcs[0].point(0.5);
+        let arc_end = geom.arcs[0].point(0.15);
+        let dial_start = [dial_rect.x + arc_start[0], dial_rect.y + arc_start[1]];
+        let dial_end = [dial_rect.x + arc_end[0], dial_rect.y + arc_end[1]];
+        let reset_center = [
+            dial_rect.x + geom.reset[0] + geom.reset[2] * 0.5,
+            dial_rect.y + geom.reset[1] + geom.reset[3] * 0.5,
+        ];
+
+        let collect_proof = |out: layer_ui_app::UiEventOutcome| -> Vec<ProofAction> {
+            out.ops.into_iter().filter_map(|op| match op {
+                AppOutputOp::Action(SessionCommand::Proof(action)) => Some(action),
+                _ => None,
+            }).collect()
+        };
+        let send_mouse = |host: &mut WorkspaceHost, now: &mut u64, phase: PointerPhase, pos: [f32; 2], scene_seq: u64| {
+            *now += 16_000_000;
+            let ev = PointerEvent::mouse(MouseButton::Primary, phase, pos, viewport, *now).with_device_ns(*now);
+            host.dispatch_pointer_for_scene(ev, scene_seq, None)
+        };
+
+        let mut queued_from_a = Vec::new();
+        queued_from_a.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Down, dial_start, 1)));
+        queued_from_a.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Move, dial_end, 1)));
+        queued_from_a.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Up, dial_end, 1)));
+        queued_from_a.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Down, reset_center, 1)));
+        queued_from_a.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Up, reset_center, 1)));
+        assert!(queued_from_a.len() >= 4, "queued_from_a: {queued_from_a:?}");
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_b.clone()));
+        let mut seq = 100u64;
+        for action in queued_from_a {
+            seq += 1;
+            owner.send(OwnerMsg::DispatchProofAsync { action, seq, accepted_ns: owner.clock.now_ns() });
+        }
+        owner.settle(32);
+        owner.report_launch_presented();
+        owner.settle(32);
+
+        assert_eq!(owner.runtime().drawing_tabs.selected().to_string(), tab_b);
+        assert_eq!(owner.session().proof_panel_mode(), ProofMode::Sdr);
+        assert_eq!(owner.session().engine().document().output().sdr, tab_b_saved_sdr);
+        assert_eq!(owner.session().engine().checkpoint(), tab_b_checkpoint);
+
+        let snap_b = Arc::new(owner.runtime().snapshot.clone());
+        now += 16_000_000;
+        host.update_snapshot(snap_b, now);
+        let _ = host.build_scene(viewport, 1.0, Some(true), now);
+        host.record_submitted_scene(2);
+        host.ack_scene_presented(2);
+        let mut live_from_b = Vec::new();
+        live_from_b.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Down, dial_start, 2)));
+        live_from_b.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Move, dial_end, 2)));
+        live_from_b.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Up, dial_end, 2)));
+        assert!(live_from_b.len() >= 3);
+        for action in live_from_b {
+            seq += 1;
+            owner.send(OwnerMsg::DispatchProofAsync { action, seq, accepted_ns: owner.clock.now_ns() });
+        }
+        owner.settle(32);
+        assert_ne!(owner.session().engine().document().output().sdr, tab_b_saved_sdr);
+        assert_ne!(owner.session().engine().checkpoint(), tab_b_checkpoint);
+
+        let coalesced = coalesce(vec![
+            OwnerMsg::DispatchProofAsync {
+                action: ProofAction::Dial { phase: ContactPhase::Move, size: 200.0, origin: [10.0, 10.0], point: [20.0, 10.0], document_epoch: Some(1) },
+                seq: 1,
+                accepted_ns: 1,
+            },
+            OwnerMsg::DispatchProofAsync {
+                action: ProofAction::Dial { phase: ContactPhase::Move, size: 200.0, origin: [10.0, 10.0], point: [30.0, 10.0], document_epoch: Some(2) },
+                seq: 2,
+                accepted_ns: 2,
+            },
+        ]);
+        assert_eq!(coalesced.len(), 2);
     }
 }

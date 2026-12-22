@@ -28,12 +28,12 @@ pub(crate) fn mode_button_key(mode: ProofMode) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ProofDialDrag { rect: Rect, size: f32, part: u8, origin: [f32; 2], initial: SdrRendition, optimistic_recipe: SdrRendition }
+struct ProofDialDrag { rect: Rect, size: f32, part: u8, origin: [f32; 2], initial: SdrRendition, optimistic_recipe: SdrRendition, document_epoch: u64 }
 
 impl ProofDialDrag {
     fn local(&self, pos: [f32; 2]) -> [f32; 2] { [pos[0] - self.rect.x, pos[1] - self.rect.y] }
     fn dial_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppIntent {
-        AppIntent::from(ProofAction::Dial { phase, size: self.size, origin: self.local(self.origin), point })
+        AppIntent::from(ProofAction::Dial { phase, size: self.size, origin: self.local(self.origin), point, document_epoch: Some(self.document_epoch) })
     }
     fn advance(&mut self, pos: [f32; 2], phase: ContactPhase) -> (SdrRendition, AppIntent) {
         let pt = self.local(pos);
@@ -48,14 +48,15 @@ pub struct ProofPanel {
     dial_drag: Option<ProofDialDrag>,
     optimistic_sdr: ctk::OptimisticValue<SdrRendition>,
     last_part_click: DoubleClickTracker<u8>,
+    document_epoch: Option<u64>,
     revision: u64,
 }
 
 impl Default for ProofPanel { fn default() -> Self { Self::new(crate::panel_ctx::scroll_keys::PROOF) } }
 impl ProofPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self {
-        let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber(_)));
-        Self { sliders, scroll: ScrollView::new(scroll_key), dial_drag: None, optimistic_sdr: ctk::OptimisticValue::new(), last_part_click: DoubleClickTracker::new(), revision: 0 }
+        let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber { .. }));
+        Self { sliders, scroll: ScrollView::new(scroll_key), dial_drag: None, optimistic_sdr: ctk::OptimisticValue::new(), last_part_click: DoubleClickTracker::new(), document_epoch: None, revision: 0 }
     }
     pub(crate) fn optimistic_sdr(&self) -> Option<SdrRendition> { self.optimistic_sdr.get().copied() }
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
@@ -88,12 +89,13 @@ impl PanelModule for ProofPanel {
         let (m, snapshot) = (ctx.theme.metrics, ctx.snapshot);
         let loc = &snapshot.settings.localization;
         let Some(layout) = ProofPanelLayout::new(body, &m) else { return };
+        let document_epoch = snapshot.document.document_file.epoch;
         let mode = snapshot.proof_mode;
         let enabled = !snapshot.document.document_file.busy;
         let node_for = |mode| accesskit::NodeId(hash_key(("proof-mode", mode_button_key(mode))));
         let choices: Vec<_> = ProofMode::available(snapshot.is_float_document).iter().map(|&mode| {
             let node = ctx.scoped_node(node_for(mode));
-            let state = ctx.interaction_for(&PanelPart::ProofMode { mode }, Some(node)).with(ctk::Interaction::DISABLED, !enabled);
+            let state = ctx.interaction_for(&PanelPart::ProofMode { mode, document_epoch }, Some(node)).with(ctk::Interaction::DISABLED, !enabled);
             (mode, mode.label(loc), state)
         }).collect();
         let rects = paint_proof_mode_segmented(&mut ctx.paint, ctx.theme, layout.modes, &choices, mode);
@@ -102,7 +104,7 @@ impl PanelModule for ProofPanel {
             ctx.record(ElementKind::TextRun, rect, Some(&label));
             let node = ctx.scoped_node(node_for(choice));
             let author = ctx.declares_a11y().then(|| format!("proof-mode-{}", mode_button_key(choice)));
-            bind_button_target(ctx, rect, PanelPart::ProofMode { mode: choice }, node, &label, PanelButtonOptions {
+            bind_button_target(ctx, rect, PanelPart::ProofMode { mode: choice, document_epoch }, node, &label, PanelButtonOptions {
                 enabled, selected: Some(choice == mode), author_id: author.as_deref(), ..Default::default()
             });
         }
@@ -117,13 +119,13 @@ impl PanelModule for ProofPanel {
                     let recipe = effective_proof_recipe(ctx);
                     let spec = ProofDialSpec {
                         dial_rect, texture_id: crate::TextureNamespace::ProofDial.texture_base(), texture_ready: ctx.shared.proof_texture_ready,
-                        sdr: recipe, reset_state: ctx.interaction_for(&PanelPart::ProofDial { size: dial_size }, None),
+                        sdr: recipe, reset_state: ctx.interaction_for(&PanelPart::ProofDial { size: dial_size, document_epoch }, None),
                     };
                     ctx.with_inventory(|paint, theme, record| paint_proof_dial(paint, theme, &geom, &spec, record));
-                    ctx.push_part_cursor(dial_rect, CursorIcon::Default, PanelPart::ProofDial { size: dial_size });
+                    ctx.push_part_cursor(dial_rect, CursorIcon::Default, PanelPart::ProofDial { size: dial_size, document_epoch });
                     let values = [recipe.exposure, recipe.highlight_color];
                     for (((control, label), rect), value) in localized_number_controls(loc).into_iter().zip(sliders).zip(values) {
-                        ctx.numeric_slider(SliderId::ProofNumber(control.key), &label, &control.numeric, value, rect, true);
+                        ctx.numeric_slider(SliderId::ProofNumber { key: control.key, document_epoch }, &label, &control.numeric, value, rect, true);
                     }
                 }
                 ProofMode::Print => paint_print_controls(ctx, layout.content),
@@ -139,7 +141,7 @@ impl PanelModule for ProofPanel {
                 }
                 match event.phase {
                     PointerPhase::Down => {
-                        let Some(PanelPart::ProofDial { size }) = part else { return Update::ignored(); };
+                        let Some(PanelPart::ProofDial { size, document_epoch }) = part else { return Update::ignored(); };
                         let local = [event.pos[0] - hit_rect.x, event.pos[1] - hit_rect.y];
                         let Some(dp) = sdr_dial_hit(*size, local) else {
                             self.last_part_click.clear();
@@ -149,12 +151,12 @@ impl PanelModule for ProofPanel {
                         if dp == 3 {
                             self.last_part_click.clear();
                             let next = sdr_control(initial, dp, SdrControlEdit::Reset).unwrap_or(initial);
-                            let msg = AppIntent::from(ProofAction::Control { part: dp, edit: SdrControlEdit::Reset, phase: None });
+                            let msg = AppIntent::from(ProofAction::Control { part: dp, edit: SdrControlEdit::Reset, phase: None, document_epoch: Some(*document_epoch) });
                             return self.commit_dial(next, Some(ctx.alloc_action_seq()), msg);
                         }
                         self.last_part_click.press(dp, event);
                         let next = apply_proof_dial_point(initial, *size, dp, local);
-                        let drag = ProofDialDrag { rect: hit_rect, size: *size, part: dp, origin: event.pos, initial, optimistic_recipe: next };
+                        let drag = ProofDialDrag { rect: hit_rect, size: *size, part: dp, origin: event.pos, initial, optimistic_recipe: next, document_epoch: *document_epoch };
                         self.dial_drag = Some(drag);
                         self.commit_dial(next, None, drag.dial_msg(ContactPhase::Down, local)).with_capture()
                     }
@@ -169,7 +171,7 @@ impl PanelModule for ProofPanel {
                         if self.last_part_click.tap(event, true).is_some() {
                             let cancel = drag.dial_msg(ContactPhase::Cancel, drag.local(drag.origin));
                             let next = sdr_control(drag.initial, drag.part, SdrControlEdit::Reset).unwrap_or(drag.initial);
-                            let reset = AppIntent::from(ProofAction::Control { part: drag.part, edit: SdrControlEdit::Reset, phase: None });
+                            let reset = AppIntent::from(ProofAction::Control { part: drag.part, edit: SdrControlEdit::Reset, phase: None, document_epoch: Some(drag.document_epoch) });
                             let mut upd = Update::intent(cancel);
                             upd.merge(self.commit_dial(next, Some(ctx.alloc_action_seq()), reset));
                             return upd.with_release();
@@ -182,6 +184,15 @@ impl PanelModule for ProofPanel {
             }
 
             PanelEvent::Reconcile { snapshot, .. } => {
+                let epoch = snapshot.document.document_file.epoch;
+                if self.document_epoch.replace(epoch).is_some_and(|old| old != epoch) {
+                    let _ = self.cancel_interaction();
+                    let _ = self.sliders.discard_optimistic_where(|_| true);
+                    if self.optimistic_sdr.get().is_some() {
+                        self.optimistic_sdr.clear();
+                        self.bump();
+                    }
+                }
                 let _ = self.sliders.reconcile(snapshot.acked_action_seq);
                 if self.optimistic_sdr.reconcile(snapshot.acked_action_seq) {
                     self.bump();
@@ -262,9 +273,10 @@ fn apply_proof_dial_point(recipe: SdrRendition, size: f32, part: u8, point: [f32
 }
 
 fn effective_proof_recipe(ctx: &PanelContentContext<'_>) -> SdrRendition {
+    let document_epoch = ctx.snapshot.document.document_file.epoch;
     let mut recipe = ctx.optimistic_sdr.unwrap_or(ctx.snapshot.sdr_rendition);
-    recipe.exposure = ctx.slider_value(&SliderId::ProofNumber("exposure"), recipe.exposure);
-    recipe.highlight_color = ctx.slider_value(&SliderId::ProofNumber("highlight_color"), recipe.highlight_color);
+    recipe.exposure = ctx.slider_value(&SliderId::ProofNumber { key: "exposure", document_epoch }, recipe.exposure);
+    recipe.highlight_color = ctx.slider_value(&SliderId::ProofNumber { key: "highlight_color", document_epoch }, recipe.highlight_color);
     recipe
 }
 
@@ -283,7 +295,7 @@ mod tests {
             control_surface: None,
         };
         let geom = ParameterDialGeometry::new(200.0).unwrap();
-        let (arc_pt, dial_r, part) = (geom.arcs[0].point(0.5), Rect::new(0.0, 0.0, 200.0, 200.0), PanelPart::ProofDial { size: 200.0 });
+        let (arc_pt, dial_r, part) = (geom.arcs[0].point(0.5), Rect::new(0.0, 0.0, 200.0, 200.0), PanelPart::ProofDial { size: 200.0, document_epoch: 7 });
         for (phase, ts) in [(PointerPhase::Down, 1_000_000), (PointerPhase::Up, 10_000_000)] {
             let e = PointerEvent::mouse(MouseButton::Primary, phase, arc_pt, [400.0, 400.0], ts);
             let _ = panel.event(PanelEvent::Pointer { event: &e, part: Some(&part), hit_rect: dial_r, ctx: &mut pctx });
@@ -293,6 +305,6 @@ mod tests {
         assert!(!upd_down.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Proof(ProofAction::Control { edit: SdrControlEdit::Reset, .. }))))));
         let up2 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, arc_pt, [400.0, 400.0], 60_000_000);
         let upd = panel.event(PanelEvent::Pointer { event: &up2, part: Some(&part), hit_rect: dial_r, ctx: &mut pctx });
-        assert!(upd.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Proof(ProofAction::Control { part: 1, edit: SdrControlEdit::Reset, phase: None }))))));
+        assert!(upd.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Proof(ProofAction::Control { part: 1, edit: SdrControlEdit::Reset, phase: None, document_epoch: Some(7) }))))));
     }
 }

@@ -11,7 +11,7 @@ pub enum SliderId {
     LayerOpacity(u64),
     LayerProperty { layer: u64, key: String },
     GradientPosition { target: layer_ui::GradientDestination, index: usize },
-    ProofNumber(&'static str),
+    ProofNumber { key: &'static str, document_epoch: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

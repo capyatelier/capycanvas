@@ -5911,7 +5911,8 @@ fn panel_buttons_activate_on_release_inside_the_mounted_control() {
     assert!(h.pointer(ContactPhase::Down, mode_at).ops.iter().all(|op| !matches!(op, AppOutputOp::Action(SessionCommand::Proof(_)))));
     assert!(h.pointer(ContactPhase::Up, outside).ops.iter().all(|op| !matches!(op, AppOutputOp::Action(SessionCommand::Proof(_)))));
     assert!(h.pointer(ContactPhase::Down, mode_at).ops.iter().all(|op| !matches!(op, AppOutputOp::Action(SessionCommand::Proof(_)))));
-    let check_mode = |out: crate::UiEventOutcome| assert!(matches!(out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::Proof(layer_ui::proof_panel::ProofAction::Mode { mode: layer_ui::ProofMode::Print }))]));
+    let expected_epoch = h.session.state().document_file.epoch;
+    let check_mode = |out: crate::UiEventOutcome| assert!(matches!(out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::Proof(layer_ui::proof_panel::ProofAction::Mode { mode: layer_ui::ProofMode::Print, document_epoch: Some(epoch) }))] if *epoch == expected_epoch));
     check_mode(h.pointer(ContactPhase::Up, mode_at));
     check_mode(h.click(mode));
     h.focus(mode);
@@ -24053,7 +24054,7 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
             host.update_snapshot(snap.clone(), 0);
             let _ = host.build_scene(vp, 1.0, Some(true), 0);
             let (dial, size) = host.latest_layout().hits.iter().find_map(|(r, hit)| match host.latest_layout().parts.panel(*hit) {
-                Some((Panel::Proof, PP::ProofDial { size })) => Some((*r, size)),
+                Some((Panel::Proof, PP::ProofDial { size, .. })) => Some((*r, size)),
                 _ => None,
             }).expect("ProofDial");
             let corner = [dial.x + 2.0, dial.y + 2.0];
@@ -24192,7 +24193,7 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
                             Some((_, PP::LayerRow { geometry, .. })) => geometry.at_hit(*rect).grip.is_some_and(|g| g.contains(c)),
                             Some((_, PP::ColorWheelStage { wheel, stage_size, hdr_range, context, .. })) => context.is_some()
                                 && layer_ui::ColorStageContact::owns_point(wheel.to_array(), stage_size, hdr_range.is_some(), [c[0] - rect.x, c[1] - rect.y]),
-                            Some((_, PP::ProofDial { size })) => layer_ui::proof_panel::sdr_dial_hit(size, [c[0] - rect.x, c[1] - rect.y]).is_some(),
+                            Some((_, PP::ProofDial { size, .. })) => layer_ui::proof_panel::sdr_dial_hit(size, [c[0] - rect.x, c[1] - rect.y]).is_some(),
                             _ => false,
                         };
                         if skip { continue; }

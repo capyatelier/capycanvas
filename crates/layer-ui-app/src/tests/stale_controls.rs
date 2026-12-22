@@ -4121,3 +4121,167 @@ fn dimmed_desktop_sliders_match_active_brush_resolved_strength_and_size() {
         assert!(!phone.a11y_has_author("phone-slider-0") && !phone.a11y_has_author("phone-slider-1"));
     }
 }
+
+#[test]
+fn proof_panel_stale_actions_and_mid_drag_ticks_do_not_mutate_another_document() {
+    use layer_core::Document;
+    use layer_core::color::{SampleDepth, hdr::SdrRendition};
+    use layer_ui::parameter_pad::ParameterDialGeometry;
+    use layer_ui::proof_panel::{ProofAction, apply as apply_proof};
+    use layer_ui::{CustomizationAction, Panel, ProofMode};
+    use crate::{AppOutputOp, SessionCommand};
+
+    let viewport = [1600.0, 1200.0];
+    let make_float_session = || {
+        let mut document = Document::new(
+            layer_core::PortableId::random(),
+            64,
+            64,
+            layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+        );
+        document.artwork.compositions.get_mut(document.artwork.root).unwrap().color.depth = SampleDepth::F32;
+        let color = document.composition().color;
+        let mut session = UiSession::new(
+            DummyRenderer { color, telemetry: Default::default() },
+            document,
+            [1600, 1200],
+            Platform::Gtk,
+        ).unwrap();
+        let layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let capture = WorkspaceCapture::from_template(&layout).unwrap();
+        let _ = session.adopt_workspace(PreparedWorkspace::new(capture).unwrap()).unwrap();
+        let _ = session.finish_workspace_startup();
+        session.set_host_attention(true);
+        session.set_viewport(viewport, [1600, 1200]).unwrap();
+        session.dispatch(UiAction::Customize {
+            action: CustomizationAction::SetPanelVisible { panel: Panel::Proof, visible: true },
+        }).unwrap();
+        let group = session.state().workspace.layout.panel_group(Panel::Proof).unwrap();
+        session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Proof }).unwrap();
+        session.select_proof_mode(ProofMode::Sdr).unwrap();
+        session
+    };
+
+    let mut doc_a = make_float_session();
+    let mut doc_b = make_float_session();
+    doc_b.inherit_window_state(&doc_a).unwrap();
+    doc_b.select_proof_mode(ProofMode::Sdr).unwrap();
+    let non_default = SdrRendition { exposure: 0.5, highlight_color: 0.4, ..Default::default() };
+    doc_b.edit_sdr_rendition(ContactPhase::Down, non_default).unwrap();
+    doc_b.edit_sdr_rendition(ContactPhase::Up, non_default).unwrap();
+    let doc_b_sdr = doc_b.engine().document().output().sdr;
+    let doc_b_checkpoint = doc_b.engine().checkpoint();
+
+    let snap_a = apply_host_measurements(&mut doc_a, viewport, 1.0, 1);
+    let snap_b = apply_host_measurements(&mut doc_b, viewport, 1.0, 1);
+    assert_ne!(snap_a.document.document_file.epoch, snap_b.document.document_file.epoch);
+
+    let mut host = WorkspaceHost::new();
+    host.set_reduced_motion(true);
+    host.set_proof_texture_ready(true);
+    let mut now = 10 * MS;
+    host.update_snapshot(snap_a, now);
+    let _ = host.build_scene(viewport, 1.0, Some(true), now);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+
+    let collect_proof = |out: crate::UiEventOutcome| -> Vec<ProofAction> {
+        out.ops.into_iter().filter_map(|op| match op {
+            AppOutputOp::Action(SessionCommand::Proof(action)) => Some(action),
+            _ => None,
+        }).collect()
+    };
+    let send_mouse = |host: &mut WorkspaceHost, now: &mut u64, phase: PointerPhase, pos: [f32; 2], scene_seq: u64| {
+        *now += 16 * MS;
+        let ev = PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, viewport, *now).with_device_ns(*now);
+        host.dispatch_pointer_for_scene(ev, scene_seq, None)
+    };
+
+    let mode_print_rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        host.latest_layout().parts.with_panel(*hit, |panel, part| {
+            (panel == Panel::Proof && matches!(part, PanelPart::ProofMode { mode: ProofMode::Print, .. })).then_some(*r)
+        }).flatten()
+    }).expect("ProofMode::Print");
+    let (dial_rect, dial_size) = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
+            PanelPart::ProofDial { size, .. } if panel == Panel::Proof => Some((*r, *size)),
+            _ => None,
+        }).flatten()
+    }).expect("ProofDial");
+    let exposure_rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        host.latest_layout().parts.with_panel(*hit, |panel, part| {
+            (panel == Panel::Proof && matches!(part, PanelPart::Slider { .. })).then_some(*r)
+        }).flatten()
+    }).expect("Exposure slider");
+
+    let geom = ParameterDialGeometry::new(dial_size).unwrap();
+    let arc_start = geom.arcs[0].point(0.5);
+    let arc_end = geom.arcs[0].point(0.15);
+    let dial_start = [dial_rect.x + arc_start[0], dial_rect.y + arc_start[1]];
+    let dial_end = [dial_rect.x + arc_end[0], dial_rect.y + arc_end[1]];
+    let reset_center = [
+        dial_rect.x + geom.reset[0] + geom.reset[2] * 0.5,
+        dial_rect.y + geom.reset[1] + geom.reset[3] * 0.5,
+    ];
+    let slider_start = [exposure_rect.x + exposure_rect.width * 0.25, exposure_rect.y + exposure_rect.height * 0.5];
+    let slider_end = [exposure_rect.x + exposure_rect.width * 0.8, exposure_rect.y + exposure_rect.height * 0.5];
+
+    let mut stale_actions = Vec::new();
+    let mode_actions: Vec<_> = [PointerPhase::Down, PointerPhase::Up].into_iter()
+        .flat_map(|p| collect_proof(send_mouse(&mut host, &mut now, p, ReproHarness::center(mode_print_rect), 1)))
+        .collect();
+    assert!(mode_actions.iter().any(|a| matches!(a, ProofAction::Mode { mode: ProofMode::Print, .. })), "mode: {mode_actions:?}");
+    let dial_actions: Vec<_> = [(PointerPhase::Down, dial_start), (PointerPhase::Move, dial_end), (PointerPhase::Up, dial_end)].into_iter()
+        .flat_map(|(p, pos)| collect_proof(send_mouse(&mut host, &mut now, p, pos, 1)))
+        .collect();
+    assert!(dial_actions.iter().any(|a| matches!(a, ProofAction::Dial { phase: ContactPhase::Up, .. })), "dial: {dial_actions:?}");
+    let reset_actions: Vec<_> = [PointerPhase::Down, PointerPhase::Up].into_iter()
+        .flat_map(|p| collect_proof(send_mouse(&mut host, &mut now, p, reset_center, 1)))
+        .collect();
+    assert!(reset_actions.iter().any(|a| matches!(a, ProofAction::Control { part: 3, .. })), "reset: {reset_actions:?}");
+    let slider_actions: Vec<_> = [(PointerPhase::Down, slider_start), (PointerPhase::Move, slider_end), (PointerPhase::Up, slider_end)].into_iter()
+        .flat_map(|(p, pos)| collect_proof(send_mouse(&mut host, &mut now, p, pos, 1)))
+        .collect();
+    assert!(slider_actions.iter().any(|a| matches!(a, ProofAction::Number { .. })), "slider: {slider_actions:?}");
+    stale_actions.extend(mode_actions);
+    stale_actions.extend(dial_actions);
+    stale_actions.extend(reset_actions);
+    stale_actions.extend(slider_actions);
+
+    let down_before_switch = collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Down, dial_start, 1));
+    assert!(!down_before_switch.is_empty());
+    now += 16 * MS;
+    host.update_snapshot(snap_b, now);
+    let mv_after_switch = collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Move, dial_end, 1));
+    let up_after_switch = collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Up, dial_end, 1));
+    assert!(mv_after_switch.is_empty(), "mid-drag dial move after document epoch switch must not emit proof actions: {mv_after_switch:?}");
+    assert!(up_after_switch.is_empty(), "mid-drag dial release after document epoch switch must not emit proof actions: {up_after_switch:?}");
+
+    stale_actions.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Down, ReproHarness::center(mode_print_rect), 1)));
+    stale_actions.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Up, ReproHarness::center(mode_print_rect), 1)));
+
+    for action in stale_actions {
+        apply_proof(&mut doc_b, action).unwrap();
+    }
+    assert_eq!(doc_b.proof_panel_mode(), ProofMode::Sdr);
+    assert_eq!(doc_b.engine().document().output().sdr, doc_b_sdr);
+    assert_eq!(doc_b.engine().checkpoint(), doc_b_checkpoint);
+
+    now += 16 * MS;
+    let _ = host.build_scene(viewport, 1.0, Some(true), now);
+    host.record_submitted_scene(2);
+    host.ack_scene_presented(2);
+    let mut live_actions = Vec::new();
+    live_actions.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Down, dial_start, 2)));
+    live_actions.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Move, dial_end, 2)));
+    live_actions.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Up, dial_end, 2)));
+    live_actions.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Down, ReproHarness::center(mode_print_rect), 2)));
+    live_actions.extend(collect_proof(send_mouse(&mut host, &mut now, PointerPhase::Up, ReproHarness::center(mode_print_rect), 2)));
+    assert!(live_actions.len() >= 4);
+    for action in live_actions {
+        apply_proof(&mut doc_b, action).unwrap();
+    }
+    assert_eq!(doc_b.proof_panel_mode(), ProofMode::Print);
+    assert_ne!(doc_b.engine().document().output().sdr, doc_b_sdr);
+    assert_ne!(doc_b.engine().checkpoint(), doc_b_checkpoint);
+}

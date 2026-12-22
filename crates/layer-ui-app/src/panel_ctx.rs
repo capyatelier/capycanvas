@@ -760,6 +760,6 @@ fn slider_presentation(id: &SliderId, snap: &UiSnapshot) -> (String, String, boo
             let prefix = match target { layer_ui::GradientDestination::Tool { .. } => "gradient".into(), layer_ui::GradientDestination::Effect { key, .. } => format!("gradient-{key}") };
             (format!("{prefix}-position"), text(MessageId::TOOL_CONTROL_GROUP_POSITION), true)
         }
-        SliderId::ProofNumber(key) => (format!("proof-{key}"), layer_ui::proof_panel::number_label(key).map_or_else(|| (*key).to_owned(), text), false),
+        SliderId::ProofNumber { key, .. } => (format!("proof-{key}"), layer_ui::proof_panel::number_label(key).map_or_else(|| (*key).to_owned(), text), false),
     }
 }

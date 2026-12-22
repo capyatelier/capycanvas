@@ -8,11 +8,24 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProofAction {
     Reveal,
-    Number { key: String, value: f64, phase: Option<crate::ContactPhase> },
-    Control { part: u8, edit: SdrControlEdit, phase: Option<crate::ContactPhase> },
-    Dial { phase: crate::ContactPhase, size: f32, origin: [f32; 2], point: [f32; 2] },
-    Mode { mode: crate::ProofMode },
-    Rendition { phase: crate::ContactPhase, recipe: layer_core::color::hdr::SdrRendition },
+    Number { key: String, value: f64, phase: Option<crate::ContactPhase>, #[serde(default)] document_epoch: Option<u64> },
+    Control { part: u8, edit: SdrControlEdit, phase: Option<crate::ContactPhase>, #[serde(default)] document_epoch: Option<u64> },
+    Dial { phase: crate::ContactPhase, size: f32, origin: [f32; 2], point: [f32; 2], #[serde(default)] document_epoch: Option<u64> },
+    Mode { mode: crate::ProofMode, #[serde(default)] document_epoch: Option<u64> },
+    Rendition { phase: crate::ContactPhase, recipe: layer_core::color::hdr::SdrRendition, #[serde(default)] document_epoch: Option<u64> },
+}
+
+impl ProofAction {
+    pub fn document_epoch(&self) -> Option<u64> {
+        match self {
+            Self::Reveal => None,
+            Self::Number { document_epoch, .. }
+            | Self::Control { document_epoch, .. }
+            | Self::Dial { document_epoch, .. }
+            | Self::Mode { document_epoch, .. }
+            | Self::Rendition { document_epoch, .. } => *document_epoch,
+        }
+    }
 }
 
 /// Value policy shared with GTK; the host owns key repeat, capture and history phases.
@@ -48,9 +61,12 @@ pub fn sdr_control(mut recipe: layer_core::color::hdr::SdrRendition, part: u8, e
     Ok(recipe)
 }
 pub fn apply<R: layer_render::CanvasRenderer>(session: &mut crate::UiSession<R>, action: ProofAction) -> Result<crate::UiChange, crate::ColorFeatureError> {
+    if action.document_epoch().is_some_and(|epoch| epoch != session.state().document_file.epoch) {
+        return Ok(crate::UiChange::default());
+    }
     match action {
         ProofAction::Reveal => reveal(session).map_err(Into::into),
-        ProofAction::Number { key, value, phase } => {
+        ProofAction::Number { key, value, phase, .. } => {
             let mut recipe = session.effective_sdr_rendition();
             if !value.is_finite() { return Err(crate::ColorFeatureError::ProofInvalidValue); }
             match key.as_str() {
@@ -66,11 +82,11 @@ pub fn apply<R: layer_render::CanvasRenderer>(session: &mut crate::UiSession<R>,
             }
             commit_control(session, recipe, phase)
         }
-        ProofAction::Control { part, edit, phase } => {
+        ProofAction::Control { part, edit, phase, .. } => {
             let recipe = sdr_control(session.effective_sdr_rendition(), part, edit)?;
             commit_control(session, recipe, phase)
         }
-        ProofAction::Dial { phase, size, origin, point } => {
+        ProofAction::Dial { phase, size, origin, point, .. } => {
             if !origin.into_iter().chain(point).all(f32::is_finite) {
                 return Err("Invalid Proof contact".into());
             }
@@ -80,8 +96,8 @@ pub fn apply<R: layer_render::CanvasRenderer>(session: &mut crate::UiSession<R>,
             let recipe = sdr_dial_recipe(&geom, recipe, part, point)?;
             session.edit_sdr_rendition(phase, recipe)
         }
-        ProofAction::Mode { mode } => session.select_proof_mode(mode),
-        ProofAction::Rendition { phase, recipe } => session.edit_sdr_rendition(phase, recipe),
+        ProofAction::Mode { mode, .. } => session.select_proof_mode(mode),
+        ProofAction::Rendition { phase, recipe, .. } => session.edit_sdr_rendition(phase, recipe),
     }
 }
 

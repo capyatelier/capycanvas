@@ -822,7 +822,7 @@ impl<'a> CapyEventCtx<'a> {
             PanelPart::ToolbarTile { .. } | PanelPart::LocalButton { .. } | PanelPart::LayerFooterMore { .. } | PanelPart::LayerSwipeAction { .. } | PanelPart::PaletteChoice(_) | PanelPart::PaletteName { .. } | PanelPart::PaletteSwatch { .. } => Some(self.with_panel(mount, |v, ctx| v.event(
                 crate::panels::PanelEvent::Activate { part, hit_rect: rect, ctx }
             ))),
-            PanelPart::ProofMode { mode } => Some(ctk::Update::intent(AppIntent::from(ProofAction::Mode { mode: *mode }))),
+            PanelPart::ProofMode { mode, document_epoch } => Some(ctk::Update::intent(AppIntent::from(ProofAction::Mode { mode: *mode, document_epoch: Some(*document_epoch) }))),
             PanelPart::LayerRow { document, id, .. } => {
                 let snap = self.state.snapshot.as_ref()?;
                 if snap.document.document_file.epoch != *document { return None; }
