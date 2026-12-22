@@ -8632,7 +8632,7 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     let first = child.items[0].label.clone();
     let child_id = child.id;
     let child_bounds = child.placed_rect(Rect::new(0.0, 0.0, h.viewport[0], h.viewport[1]));
-    assert_eq!(child_bounds.max_x(), root_bounds.x);
+    assert_eq!(child_bounds.max_x() + layer_ui_kit::CapyTheme::light_default().popup_menu_style(layer_ui_kit::CapyMenu::Context, None).submenu_gap, root_bounds.x);
     let scene = h.host.menu_scene(Some(false), 1.0).unwrap();
     let labels: Vec<_> = scene.display_list.commands.iter().filter_map(|c| match c {
         ctk_scene::DrawCmd::TextRun(run) => Some(run.text.as_ref()),

@@ -116,7 +116,7 @@ impl PopoverSurface {
         let available = viewport.expand(-inset);
         let size = Size::new(size.width.min(available.width), size.height.min(available.height));
         let at = place_anchored(PlacementRequest::new(anchor, size, available)
-            .with_align(style.anchor_align).with_gap(style.anchor_gap));
+            .with_align(style.anchor_align).with_gap(anchored_gap(anchor, style)));
         Self::new(at.rect, menu_pointer(at, anchor, style), style)
     }
 
@@ -132,6 +132,11 @@ impl PopoverSurface {
     pub fn paint<T, O>(&self, ctx: &mut crate::PaintCtx<'_, T, O>, base: &MenuStyle) {
         ctx.popover_glass(self.outline, base.background_clip, base.surface, base.surface_glass);
     }
+}
+
+fn anchored_gap(anchor: Rect, style: &MenuStyle) -> f32 {
+    let point = anchor.width <= 1. && anchor.height <= 1.;
+    if point && !style.has_pointer { 0. } else { style.anchor_gap }
 }
 
 fn menu_pointer(placement: Placement, anchor: Rect, style: &MenuStyle) -> Option<PopupPointer> {
@@ -335,7 +340,7 @@ impl<M, A> PopupModel<M, A> {
             kind: PopupKind::Menu { menu, title },
             anchor_rect: normalize_anchor(anchor_rect),
             placement_side: PlacementSide::Bottom,
-            placement_gap: style.anchor_gap,
+            placement_gap: anchored_gap(normalize_anchor(anchor_rect), style),
             placement_align: style.anchor_align,
             logical_size: [width.ceil() as u32, height.ceil() as u32],
             natural_size: [width.ceil() as u32, height.ceil() as u32],
@@ -887,7 +892,7 @@ impl<M, A> PopupStack<M, A> {
         child.placement_side = if parent.placement_side == PlacementSide::Left {
             PlacementSide::Left
         } else { PlacementSide::Right };
-        child.placement_gap = 0.0;
+        child.placement_gap = style.submenu_gap;
         child.placement_align = PlacementAlign::Start;
         child.fit_viewport(viewport);
         let placement = child.placement(viewport);
@@ -2105,6 +2110,29 @@ mod tests {
         assert!(stack.pane_pointer(1, pane, at).is_none());
         style.has_pointer = false;
         assert!(menu_pointer(at, anchor, &style).is_none());
+    }
+
+    #[test]
+    fn widget_menus_and_submenus_keep_the_style_gap_while_contact_menus_open_at_the_point() {
+        let theme = DefaultTheme::dark();
+        let mut style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        (style.anchor_gap, style.submenu_gap) = (6., 6.);
+        let viewport = Rect::new(0., 0., 500., 400.);
+        let button = Rect::new(35., 6., 40., 20.);
+        let mut more = PopupItemSpec::command("More", None);
+        more.submenu = vec![vec![PopupItemSpec::command("Inner", Some(99))]];
+        let rows = || vec![vec![PopupItemSpec::command("First", Some(1)), more.clone()]];
+        let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
+        stack.set_viewport(viewport);
+        stack.open_menu((), "Menu".into(), rows(), button, &style, 1);
+        let at = stack.root_menu().unwrap().placed_rect(viewport);
+        assert_eq!(at.y, button.max_y() + 6.);
+        assert!(stack.open_submenu(1, &style, viewport, 2));
+        assert_eq!(stack.top_menu().unwrap().placed_rect(viewport).x, at.max_x() + 6.);
+        stack.dismiss_all();
+        let point = crate::overlay::pointer_anchor([200., 40.]);
+        stack.open_menu((), "Menu".into(), rows(), point, &style, 3);
+        assert_eq!(stack.root_menu().unwrap().placed_rect(viewport).y, point.max_y());
     }
 
     #[test]

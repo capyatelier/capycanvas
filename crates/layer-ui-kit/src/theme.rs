@@ -85,6 +85,8 @@ pub const FLAT_BUTTON_TINT: [f32; 2] = [0.07, 0.16];
 pub const LIST_ROW_TINT: [f32; 2] = [0.04, 0.08];
 const ADW_WINDOW_BG: [Color; 2] = [Color::rgba(0xfa as f32 / 255.0, 0xfa as f32 / 255.0, 0xfb as f32 / 255.0, 1.0), Color::rgba(0x22 as f32 / 255.0, 0x22 as f32 / 255.0, 0x26 as f32 / 255.0, 1.0)];
 const PILL_RADIUS: f32 = 999.0;
+const MENU_ANCHOR_GAP: f32 = 6.0;
+const MENU_POINTER_LENGTH: f32 = 12.0;
 const RAISED_FILL_ALPHA: [[f32; 2]; 2] = [[0.2255, 0.4216], [0.0905, 0.1910]];
 const BRUSH_SETTINGS_TROUGH_ALPHA: f32 = 0.12;
 const BRUSH_SETTINGS_HIGHLIGHT_ALPHA: f32 = 0.45;
@@ -1717,11 +1719,8 @@ impl CapyTheme {
         let mut style = self.menu_style(class, SurfaceTone::Opaque, Interaction::default());
         if class == CapyMenu::ChoiceList {
             style.anchor_align = ctk::PlacementAlign::Start;
-            style.anchor_gap = 6.;
         } else if class == CapyMenu::Button || presentation.is_some_and(|p| p.has_arrow) {
-            style.has_pointer = true;
-        } else {
-            style.anchor_gap = 0.;
+            (style.has_pointer, style.anchor_gap) = (true, MENU_POINTER_LENGTH);
         }
         style
     }
@@ -2707,7 +2706,7 @@ impl MenuCatalog for CapyTheme {
         s.surface_glass = Some(GlassMode::ElevatedBlur);
         s.background_clip = ctk_scene::BackgroundClip::PaddingBox;
         s.anchor_align = ctk::PlacementAlign::Center;
-        s.anchor_gap = 12.0;
+        (s.anchor_gap, s.submenu_gap) = (MENU_ANCHOR_GAP, MENU_ANCHOR_GAP);
         s.min_width = 122.0;
         s.max_width = 360.0;
         s.label_list = class == CapyMenu::ChoiceList;

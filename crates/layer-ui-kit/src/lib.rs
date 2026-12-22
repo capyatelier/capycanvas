@@ -195,6 +195,18 @@ mod tests {
     }
 
     #[test]
+    fn dropdowns_and_submenus_share_one_gap_from_their_opener_while_pointer_menus_keep_room_for_the_arrow() {
+        let theme = CapyTheme::light_default();
+        let gap = theme.popup_menu_style(CapyMenu::ChoiceList, None).anchor_gap;
+        for class in [CapyMenu::Context, CapyMenu::Visibility, CapyMenu::ChoiceList, CapyMenu::Phone] {
+            let style = theme.popup_menu_style(class, None);
+            assert_eq!((style.anchor_gap, style.submenu_gap, style.has_pointer), (gap, gap, false), "{class:?}");
+        }
+        let pointer = theme.popup_menu_style(CapyMenu::Button, None);
+        assert!(pointer.has_pointer && pointer.anchor_gap > gap && pointer.submenu_gap == gap);
+    }
+
+    #[test]
     fn popup_menu_uses_native_rows_foreground_and_anchored_outline_in_both_themes() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let style = theme.popup_menu_style(CapyMenu::Context, Some(layer_ui::MenuTarget::Button.presentation()));

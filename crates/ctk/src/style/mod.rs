@@ -524,7 +524,7 @@ pub trait SeparatorCatalog {
 pub struct MenuStyle {
     pub surface: GlassSurfaceStyle, pub surface_shape: ShapeKind, pub surface_glass: Option<ctk_scene::GlassMode>,
     pub pad_x: f32, pub pad_y: f32, pub row_height: f32, pub separator_height: f32, pub separator_color: Color,
-    pub anchor_align: crate::PlacementAlign, pub anchor_gap: f32, pub has_pointer: bool, pub background_clip: ctk_scene::BackgroundClip,
+    pub anchor_align: crate::PlacementAlign, pub anchor_gap: f32, pub submenu_gap: f32, pub has_pointer: bool, pub background_clip: ctk_scene::BackgroundClip,
     pub label_list: bool, pub item_pad_x: f32, pub shortcut_gap: f32, pub arrow_outset: f32, pub gutter_gap: f32,
     pub min_width: f32, pub max_width: f32, pub item_radius: f32, pub item_fill: Color,
     pub text_color: Color, pub shortcut_color: Color, pub icon_color: Color, pub submenu_color: Color, pub check_color: Color,
