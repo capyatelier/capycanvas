@@ -20,6 +20,11 @@ pub(crate) fn pressure(force: f64, maximum: f64) -> f32 {
     if maximum > 0. { (force / maximum) as f32 } else { 1. }
 }
 
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn uikit_roll(roll_angle: f64) -> f64 {
+    if roll_angle == 0.0 { 0.0 } else { (-roll_angle).rem_euclid(std::f64::consts::TAU) }
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn tablet_touch(location: [f64; 2], pressure: f32, tilt: [f64; 2], rotation_degrees: f64, time_ns: u64) -> PencilTouch {
     let lean = 1.55;
@@ -50,7 +55,7 @@ pub(crate) struct PencilTouch {
 }
 
 impl PencilTouch {
-    pub(crate) fn rolls(&self) -> bool {
+    fn rolls(&self) -> bool {
         (self.estimated | self.expecting) & ROLL != 0
     }
 
@@ -154,6 +159,7 @@ pub(crate) struct PencilInput {
     tool: ToolKind,
     contacts: HashMap<usize, Contact>,
     serials: u64,
+    roll_seen: bool,
     estimates: Estimates,
     normalizer: ContactNormalizer,
 }
@@ -166,7 +172,15 @@ impl Default for PencilInput {
             DeviceFeatures(DeviceFeatures::HISTORY.0 | DeviceFeatures::PREDICTION.0 | DeviceFeatures::ESTIMATES.0 | DeviceFeatures::HOVER.0),
             0,
         );
-        Self { device: Arc::new(device), tool: ToolKind::Pen, contacts: HashMap::new(), serials: 0, estimates: Estimates::default(), normalizer: ContactNormalizer::new() }
+        Self {
+            device: Arc::new(device),
+            tool: ToolKind::Pen,
+            contacts: HashMap::new(),
+            serials: 0,
+            roll_seen: false,
+            estimates: Estimates::default(),
+            normalizer: ContactNormalizer::new(),
+        }
     }
 }
 
@@ -198,6 +212,13 @@ impl PencilInput {
         }
     }
 
+    fn update_roll_seen(&mut self, touch: &PencilTouch) -> bool {
+        if touch.rolls() || touch.roll != 0.0 {
+            self.roll_seen = true;
+        }
+        self.roll_seen
+    }
+
     fn meta(&self, flags: SampleFlags, received_ns: u64) -> BatchMeta {
         BatchMeta::new(Arc::clone(&self.device), self.device.id, self.tool, flags, received_ns)
     }
@@ -211,10 +232,16 @@ impl PencilInput {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn touches(&mut self, key: usize, phase: PenPhase, coalesced: &[PencilTouch], predicted: &[PencilTouch], scale: f64,
         received_ns: u64, mut emit: impl FnMut(ContentBatch)) {
-        let Some(first) = coalesced.first() else { return };
+        if coalesced.is_empty() {
+            return;
+        }
         if phase == PenPhase::Down {
             self.serials += 1;
-            let twist = if first.rolls() { SampleFlags::BARREL_TWIST.0 } else { 0 };
+            let twist = if coalesced.iter().fold(self.roll_seen, |_, touch| self.update_roll_seen(touch)) {
+                SampleFlags::BARREL_TWIST.0
+            } else {
+                0
+            };
             self.contacts.insert(key, Contact { serial: self.serials, flags: SampleFlags(SampleFlags::MEASURED_TILT.0 | twist), last_ns: None });
         }
         let Some(mut contact) = self.contacts.remove(&key) else { return };
@@ -259,7 +286,8 @@ impl PencilInput {
 
     pub(crate) fn hover(&mut self, touch: &PencilTouch, scale: f64, received_ns: u64) -> Option<ContentBatch> {
         let sample = touch.sample(scale, PenPhase::Hover);
-        let meta = self.meta(SampleFlags::MEASURED_TILT, received_ns);
+        let twist = if self.update_roll_seen(touch) { SampleFlags::BARREL_TWIST.0 } else { 0 };
+        let meta = self.meta(SampleFlags(SampleFlags::MEASURED_TILT.0 | twist), received_ns);
         (!self.drawing()).then(|| self.normalizer.normalize_real_one(meta, sample)).flatten()
     }
 }
@@ -418,5 +446,27 @@ mod tests {
         send(&mut pencil, PenPhase::Cancel, &[touch(10., 30_100, None, 0)], &[]);
         assert!(pencil.update(&touch(10., 30_200, Some(50), 0), 150).is_none(), "a cancelled contact drops its pending estimates");
         assert!(!pencil.drawing());
+    }
+
+    #[test]
+    fn finalized_roll_without_estimate_bits_latches_barrel_twist_for_hover_and_strokes() {
+        assert_eq!(uikit_roll(0.0), 0.0);
+        assert!((uikit_roll(std::f64::consts::FRAC_PI_2) - 3.0 * std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!((uikit_roll(0.5) - uikit_roll(1.0) - 0.5).abs() < 1e-12);
+
+        let mut pencil = PencilInput::default();
+        let plain_hover = pencil.hover(&touch(10., 1_000, None, 0), 2., 10).unwrap();
+        assert!(!plain_hover.flags().contains(SampleFlags::BARREL_TWIST));
+        let plain_down = send(&mut pencil, PenPhase::Down, &[touch(10., 2_000, None, 0)], &[]);
+        assert!(!plain_down[0].flags().contains(SampleFlags::BARREL_TWIST));
+        send(&mut pencil, PenPhase::Up, &[touch(10., 3_000, None, 0)], &[]);
+
+        let rolled_hover = pencil.hover(&PencilTouch { roll: 1.25, ..touch(10., 4_000, None, 0) }, 2., 20).unwrap();
+        assert!(rolled_hover.flags().contains(SampleFlags::BARREL_TWIST));
+        assert!((rolled_hover.first().twist - 1.25).abs() < 1e-6);
+
+        let rolled_down = send(&mut pencil, PenPhase::Down, &[PencilTouch { roll: 0.75, ..touch(10., 5_000, None, 0) }], &[]);
+        assert!(rolled_down[0].flags().contains(SampleFlags::BARREL_TWIST));
+        assert!((rolled_down[0].first().twist - 0.75).abs() < 1e-6);
     }
 }

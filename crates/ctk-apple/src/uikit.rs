@@ -221,7 +221,7 @@ define_class!(
                 location: [point.x, point.y],
                 altitude: recognizer.altitudeAngle(),
                 azimuth: recognizer.azimuthAngleInView(Some(self)),
-                roll: if rolls { recognizer.rollAngle() } else { 0. },
+                roll: if rolls { pencil::uikit_roll(recognizer.rollAngle()) } else { 0. },
                 distance: recognizer.zOffset() as f32,
                 time_ns: received_ns,
                 ..PencilTouch::default()
@@ -708,7 +708,8 @@ impl CtkView {
             expecting: touch.estimatedPropertiesExpectingUpdates().0 as u8,
             ..PencilTouch::default()
         };
-        PencilTouch { roll: if observed.rolls() { touch.rollAngle() } else { 0. }, ..observed }
+        let rolls = touch.respondsToSelector(sel!(rollAngle));
+        PencilTouch { roll: if rolls { pencil::uikit_roll(touch.rollAngle()) } else { 0. }, ..observed }
     }
 
     fn route_pencil(&self, touch: &UITouch, event: Option<&UIEvent>, phase: PointerPhase) {
