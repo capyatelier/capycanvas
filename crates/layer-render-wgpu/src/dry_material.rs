@@ -1744,10 +1744,10 @@ mod tests {
     fn contact_presets_keep_the_specialized_variant_set_bounded() {
         assert_eq!(
             preset_contact_flags().into_iter().collect::<Vec<_>>(),
-            vec![0x1, 0x5, 0xf, 0x15, 0x2b, 0x2d, 0x2f, 0x101, 0x203, 0x843, 0x1043, 0x1843, 0x8843]
+            vec![0x1, 0x5, 0xf, 0x15, 0x2b, 0x2d, 0x2f, 0x35, 0x101, 0x203, 0x843, 0x1043, 0x1843, 0x8843]
         );
-        assert_eq!(variant_flags().len(), 144);
-        assert_eq!(variant_keys().filter(|&(_, blended)| blended).count(), 100);
+        assert_eq!(variant_flags().len(), 148);
+        assert_eq!(variant_keys().filter(|&(_, blended)| blended).count(), 104);
 
         let quartic_flags = contact_flags(layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil).contact);
         assert_ne!(quartic_flags & 2048, 0);

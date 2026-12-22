@@ -828,6 +828,7 @@ brush-preset-flicks-flecks = Traços e pontinhos
 brush-preset-sea-sponge = Esponja marinha
 brush-preset-toothbrush-spray = Borrifo de escova de dentes
 brush-preset-misty-grain = Grão enevoado
+brush-preset-flooded-reed-pen = Pena de junco encharcada
 brush-preset-permanent-fine-marker = Marcador permanente fino
 brush-preset-paint-marker-chisel = Marcador de tinta chanfrado
 brush-preset-split-pickup = Carga dividida

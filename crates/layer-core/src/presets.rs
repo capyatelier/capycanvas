@@ -160,6 +160,7 @@ pub enum DefaultBrushPreset {
     SeaSponge = 126,
     ToothbrushSpray = 127,
     MistyGrain = 128,
+    FloodedReedPen = 129,
     PermanentFineMarker = 130,
     PaintMarkerChisel = 131,
     SplitPickup = 132,
@@ -176,7 +177,7 @@ pub enum DefaultBrushPreset {
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 140] = [
+    pub const ALL: [Self; 141] = [
         Self::GPen, Self::Pencil, Self::Eraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
@@ -201,7 +202,7 @@ impl DefaultBrushPreset {
         Self::InkSplash, Self::DryChiselMarker, Self::TeaGouacheWash, Self::CoffeeGouacheWash, Self::SoftLayeredGouache,
         Self::DoubleLoadedAcrylicFlat, Self::ScatteredGouache, Self::AcrylicFan, Self::BristleDab, Self::OilFineRound,
         Self::OilGlaze, Self::LeanOilWash, Self::HeavySplash, Self::FlicksFlecks, Self::SeaSponge,
-        Self::ToothbrushSpray, Self::MistyGrain, Self::PermanentFineMarker,
+        Self::ToothbrushSpray, Self::MistyGrain, Self::FloodedReedPen, Self::PermanentFineMarker,
         Self::PaintMarkerChisel, Self::SplitPickup, Self::CharcoalDust, Self::CharcoalPalmRub, Self::CharcoalPencil,
         Self::PastelPencil, Self::PastelStipple, Self::FineDaggerAirbrush, Self::BlottyInkFlooded,
         Self::Drafting4H,
@@ -234,6 +235,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::WetInk
         | DefaultBrushPreset::BlottyInk
         | DefaultBrushPreset::BrushedInk
+        | DefaultBrushPreset::FloodedReedPen
         | DefaultBrushPreset::PermanentFineMarker
         | DefaultBrushPreset::FineDaggerAirbrush
         | DefaultBrushPreset::BlottyInkFlooded => crate::contact_presets::contact_brush(preset),
@@ -1311,9 +1313,9 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 140);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 141);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 140);
+        assert_eq!(unique.len(), 141);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
         let expected: [Row; 13] = [

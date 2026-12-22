@@ -771,6 +771,14 @@ fn swept_contact_preview(mode: layer_core::color::LayerColorMode) {
             let i = (y * 1024 + x) * 4 + 3;
             assert!(committed[i] < original[i], "{mode:?} {preset:?} must erase at ({x}, {y})");
         }
+        let committed = if stroke.style.rendering.edge_after_stroke {
+            if mode != layer_core::color::LayerColorMode::FullColor { r = WgpuRasterizer::new_native_headless(DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 }).unwrap(); }
+            render(&mut r, &[base], &[base_batch.clone()], true);
+            let mut before_pen_up = stroke.clone();
+            before_pen_up.stroke_end = false;
+            render(&mut r, &[first, last], &[before_pen_up], false);
+            r.readback_srgb_rgba8().unwrap()
+        } else { committed };
         if mode != layer_core::color::LayerColorMode::FullColor { r = WgpuRasterizer::new_native_headless(DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 }).unwrap(); }
         render(&mut r, &[base], &[base_batch], true);
         stroke.kind = DabBatchKind::Preview;

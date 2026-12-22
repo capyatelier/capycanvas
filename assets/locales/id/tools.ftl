@@ -963,6 +963,7 @@ brush-preset-flicks-flecks = Coretan & Bintik
 brush-preset-sea-sponge = Spons Laut
 brush-preset-toothbrush-spray = Semprotan Sikat Gigi
 brush-preset-misty-grain = Butiran Kabut
+brush-preset-flooded-reed-pen = Pena Buluh Basah
 brush-preset-permanent-fine-marker = Spidol Permanen Halus
 brush-preset-paint-marker-chisel = Spidol Cat Pahat
 brush-preset-split-pickup = Ambilan Warna Terbelah

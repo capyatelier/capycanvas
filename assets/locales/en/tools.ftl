@@ -828,6 +828,7 @@ brush-preset-flicks-flecks = Flicks & Flecks
 brush-preset-sea-sponge = Sea Sponge
 brush-preset-toothbrush-spray = Toothbrush Spray
 brush-preset-misty-grain = Misty Grain
+brush-preset-flooded-reed-pen = Flooded Reed Pen
 brush-preset-permanent-fine-marker = Permanent Fine Marker
 brush-preset-paint-marker-chisel = Paint Marker Chisel
 brush-preset-split-pickup = Split Pickup

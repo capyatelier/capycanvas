@@ -213,6 +213,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
         MessageId::BRUSH_PRESET_ANTIQUE_PEN,
         ToolGroup::Pen,
     ),
+    (DefaultBrushPreset::FloodedReedPen, MessageId::BRUSH_PRESET_FLOODED_REED_PEN, ToolGroup::Pen),
     (
         DefaultBrushPreset::RealisticPen,
         MessageId::BRUSH_PRESET_REALISTIC_PEN,
@@ -457,6 +458,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
             BlottyInk => p!(&["edge_roughness", "smoothing_strength"], &["edge_size", T]),
             FountainPen | AntiquePen => &profiles::STUB_PEN,
             CalligraphyPen => p!(&["angle", "roundness"], &[T]),
+            FloodedReedPen => p!(&["angle", "roundness"], &[]),
             Fude => p!(&["smoothing_strength"], &["roundness", "opacity", T]),
             FlyingWhite => p!(&["breakup", "smoothing_strength"], &["breakup_speed", "roundness", "opacity", T]),
             WetInk => p!(&["smoothing_strength", "hardness"], &["opacity", T]),
@@ -2636,7 +2638,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 140);
+        assert_eq!(PRESETS.len(), 141);
         assert_eq!(ToolGroup::ALL.len(), 16);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {
@@ -2705,6 +2707,7 @@ mod tests {
                 DefaultBrushPreset::FountainPen,
                 DefaultBrushPreset::CalligraphyPen,
                 DefaultBrushPreset::AntiquePen,
+                DefaultBrushPreset::FloodedReedPen,
             ]
             .map(|p| p as u32)
         );

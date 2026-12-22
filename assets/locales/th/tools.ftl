@@ -799,6 +799,7 @@ brush-preset-flicks-flecks = ปัดและจุดกระเซ็น
 brush-preset-sea-sponge = ฟองน้ำทะเล
 brush-preset-toothbrush-spray = สเปรย์แปรงสีฟัน
 brush-preset-misty-grain = เกรนหมอก
+brush-preset-flooded-reed-pen = ปากกาไม้อ้อหมึกชุ่ม
 brush-preset-permanent-fine-marker = มาร์กเกอร์ถาวรหัวเล็ก
 brush-preset-paint-marker-chisel = มาร์กเกอร์สีหัวตัด
 brush-preset-split-pickup = ตักสีแยกสองฝั่ง

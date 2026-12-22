@@ -827,6 +827,7 @@ brush-preset-flicks-flecks = Tratti e puntini
 brush-preset-sea-sponge = Spugna marina
 brush-preset-toothbrush-spray = Spruzzo con spazzolino
 brush-preset-misty-grain = Grana nebbiosa
+brush-preset-flooded-reed-pen = Penna di canna intrisa
 brush-preset-permanent-fine-marker = Pennarello indelebile fine
 brush-preset-paint-marker-chisel = Pennarello a vernice a scalpello
 brush-preset-split-pickup = Carico diviso

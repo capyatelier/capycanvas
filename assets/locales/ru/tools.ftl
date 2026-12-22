@@ -843,6 +843,7 @@ brush-preset-flicks-flecks = Штрихи и крапинки
 brush-preset-sea-sponge = Морская губка
 brush-preset-toothbrush-spray = Брызги зубной щёткой
 brush-preset-misty-grain = Туманное зерно
+brush-preset-flooded-reed-pen = Сочное тростниковое перо
 brush-preset-permanent-fine-marker = Тонкий перманентный маркер
 brush-preset-paint-marker-chisel = Скошенный маркер с краской
 brush-preset-split-pickup = Двойной набор краски

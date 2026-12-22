@@ -800,6 +800,7 @@ brush-preset-flicks-flecks = Nét hất và đốm
 brush-preset-sea-sponge = Bọt biển tự nhiên
 brush-preset-toothbrush-spray = Phun bàn chải đánh răng
 brush-preset-misty-grain = Hạt sương mù
+brush-preset-flooded-reed-pen = Bút sậy đẫm mực
 brush-preset-permanent-fine-marker = Bút dạ vĩnh cửu nét mảnh
 brush-preset-paint-marker-chisel = Bút sơn đầu vát
 brush-preset-split-pickup = Lấy màu tách đôi

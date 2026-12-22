@@ -3,7 +3,7 @@ use crate::stamp_presets::{flow, pressure, size, speed};
 use crate::*;
 use std::sync::Arc;
 
-pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 40] = [
+pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 41] = [
     DefaultBrushPreset::Pencil,
     DefaultBrushPreset::GrainPencil,
     DefaultBrushPreset::Woodless,
@@ -36,6 +36,7 @@ pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 40] = [
     DefaultBrushPreset::DryScumble,
     DefaultBrushPreset::PastelBlock,
     DefaultBrushPreset::TransparentGlaze,
+    DefaultBrushPreset::FloodedReedPen,
     DefaultBrushPreset::DryChiselMarker,
     DefaultBrushPreset::LeanOilWash,
     DefaultBrushPreset::HardEraser,
@@ -294,6 +295,43 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 output_bias: 0.8,
                 ..BrushMapping::pressure_size()
             }]);
+        }
+        FloodedReedPen => {
+            brush.diameter = 17.5;
+            brush.aspect = 2.7;
+            brush.angle_radians = -0.6;
+            brush.hardness = 0.88;
+            brush.spacing = 0.1;
+            model.edge_roughness = 0.56;
+            model.edge_scale = 2.6;
+            model.pooling = 1.0;
+            model.depletion = 0.0012;
+            brush.rendering = BrushRendering {
+                blend_mode: BrushBlendMode::Multiply,
+                edge_width: 2.6,
+                edge_after_stroke: true,
+                wet_edge: 0.85,
+                burnt_edge: 0.65,
+                ..brush.rendering
+            };
+            brush.mappings = Arc::from([
+                BrushMapping {
+                    curve: BrushCurve { samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(1.18)) },
+                    output_scale: 0.935,
+                    output_bias: 0.065,
+                    ..BrushMapping::pressure_size()
+                },
+                BrushMapping {
+                    sensor: BrushSensor::Speed,
+                    target: BrushTarget::Flow,
+                    input_min: 180.0,
+                    input_max: 800.0,
+                    curve: BrushCurve { samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(0.95)) },
+                    output_scale: -0.035,
+                    output_bias: 1.0,
+                    ..BrushMapping::pressure_size()
+                },
+            ]);
         }
         AntiquePen => {
             brush.diameter = 26.0;

@@ -827,6 +827,7 @@ brush-preset-flicks-flecks = Spritzer & Sprenkel
 brush-preset-sea-sponge = Naturschwamm
 brush-preset-toothbrush-spray = Zahnbürstenspritzer
 brush-preset-misty-grain = Körniger Nebel
+brush-preset-flooded-reed-pen = Getränkte Rohrfeder
 brush-preset-permanent-fine-marker = Feiner Permanentmarker
 brush-preset-paint-marker-chisel = Lackmarker mit Keilspitze
 brush-preset-split-pickup = Geteilte Farbaufnahme

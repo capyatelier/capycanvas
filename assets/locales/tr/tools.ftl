@@ -827,6 +827,7 @@ brush-preset-flicks-flecks = Fiske ve benekler
 brush-preset-sea-sponge = Deniz süngeri
 brush-preset-toothbrush-spray = Diş fırçası püskürtme
 brush-preset-misty-grain = Puslu gren
+brush-preset-flooded-reed-pen = Islak kamış kalem
 brush-preset-permanent-fine-marker = İnce kalıcı markör
 brush-preset-paint-marker-chisel = Kesik uçlu boya markörü
 brush-preset-split-pickup = İkili boya alımı

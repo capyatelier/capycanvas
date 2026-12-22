@@ -800,6 +800,7 @@ brush-preset-flicks-flecks = はねと斑点
 brush-preset-sea-sponge = 海綿スポンジ
 brush-preset-toothbrush-spray = 歯ブラシ飛沫
 brush-preset-misty-grain = 粒状の霧
+brush-preset-flooded-reed-pen = たっぷり葦ペン
 brush-preset-permanent-fine-marker = 細字油性マーカー
 brush-preset-paint-marker-chisel = 角芯ペイントマーカー
 brush-preset-split-pickup = 二色すくい

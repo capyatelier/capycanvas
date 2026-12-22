@@ -827,6 +827,7 @@ brush-preset-flicks-flecks = Trazos y motas
 brush-preset-sea-sponge = Esponja marina
 brush-preset-toothbrush-spray = Salpicado con cepillo de dientes
 brush-preset-misty-grain = Grano brumoso
+brush-preset-flooded-reed-pen = Pluma de caña empapada
 brush-preset-permanent-fine-marker = Rotulador permanente fino
 brush-preset-paint-marker-chisel = Rotulador de pintura biselado
 brush-preset-split-pickup = Carga dividida

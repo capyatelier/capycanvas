@@ -800,6 +800,7 @@ brush-preset-flicks-flecks = 튕김과 반점
 brush-preset-sea-sponge = 천연 해면
 brush-preset-toothbrush-spray = 칫솔 스프레이
 brush-preset-misty-grain = 안개 입자
+brush-preset-flooded-reed-pen = 흠뻑 젖은 갈대 펜
 brush-preset-permanent-fine-marker = 가는 유성 마커
 brush-preset-paint-marker-chisel = 사각 페인트 마커
 brush-preset-split-pickup = 나눠 묻히기

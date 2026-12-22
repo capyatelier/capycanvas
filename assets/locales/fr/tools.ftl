@@ -827,6 +827,7 @@ brush-preset-flicks-flecks = Traits et mouchetures
 brush-preset-sea-sponge = Éponge naturelle
 brush-preset-toothbrush-spray = Projection à la brosse à dents
 brush-preset-misty-grain = Grain brumeux
+brush-preset-flooded-reed-pen = Calame gorgé d’encre
 brush-preset-permanent-fine-marker = Marqueur permanent fin
 brush-preset-paint-marker-chisel = Marqueur peinture biseauté
 brush-preset-split-pickup = Charge partagée
