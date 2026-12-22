@@ -783,6 +783,11 @@ impl<C: Component> Components<C> {
     pub fn is_background_touch(&self, event: &PointerEvent) -> bool {
         event.source.is_touch() && self.has_pointer_lane_capture()
     }
+    pub fn is_exclusive_secondary_touch(&self, event: &PointerEvent) -> bool {
+        event.source.is_touch()
+            && self.dispatcher.has_exclusive_touch_capture()
+            && !self.dispatcher.matches_capture_in(ContactLane::Touch, event.source)
+    }
     pub fn captured_owner(&self) -> Option<C::Key> { self.dispatcher.captured_owner() }
     pub fn captured_owner_in(&self, lane: ContactLane) -> Option<C::Key> {
         self.dispatcher.captured_owner_in(lane)
@@ -1335,6 +1340,9 @@ impl<C: Component> Components<C> {
         &mut self, ctx: &mut C::EventCtx<'p>, hits_and_scrolls: Option<HitContext<'_, C>>, mounted: bool,
         event: PointerEvent, hit: Option<ComponentHit<C>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
+        if self.is_exclusive_secondary_touch(&event) {
+            return (Update::ignored(), CaptureTransition::Unchanged);
+        }
         let lane = ContactLane::of(event.source);
         let event = event.with_policy(self.gesture_policy).with_double_click(self.double_click).with_display_density(self.display_density);
         if let Some(drained) = self.consume_drained_tap(&event) { self.sync_contact(lane); return drained; }
@@ -1618,6 +1626,11 @@ impl<C: Component> Components<C> {
                 }
             },
         );
+        if is_down && event.source.is_touch() && matches!(transition, CaptureTransition::Started(..))
+            && hits_and_scrolls.is_some_and(|(hits, scrolls)| hits.exclusive_touch_at(event.pos, scrolls, Some(event.source)))
+        {
+            self.dispatcher.mark_touch_exclusive();
+        }
         if is_down && resp.requests_capture() && event.gesture.is_none()
             && let Some(hit) = hit.filter(|(routed, _)| crate::allows_long_press(event.source) || C::holds_from_mouse(ctx, &routed.target)) {
             let context = C::holds_for_context(ctx, &hit.0.target);

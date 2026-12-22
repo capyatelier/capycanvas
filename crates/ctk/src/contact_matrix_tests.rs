@@ -1116,6 +1116,7 @@ fn entry(
         mask: None,
         window_part: None,
         pointer_filter: ctk_scene::HitPointerFilter::All,
+        exclusive_touch: false,
         shape: ctk_scene::ShapeKind::Squircle,
         cursor: ctk_scene::CursorIcon::Default.into(),
         opaque: true,

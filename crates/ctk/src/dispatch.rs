@@ -824,6 +824,7 @@ pub(crate) struct ActiveCapture<K> {
     viewport: [f32; 2],
     modifiers: KeyModifiers,
     deferred_touch_press: bool,
+    exclusive_touch: bool,
 }
 
 impl<K> ActiveCapture<K> {
@@ -871,6 +872,20 @@ impl<K> InputDispatcher<K> {
 
     pub(crate) fn has_pointer_lane_capture(&self) -> bool {
         self.captures[ContactLane::Mouse.index()].is_some() || self.captures[ContactLane::Pen.index()].is_some()
+    }
+
+    pub(crate) fn has_exclusive_touch_capture(&self) -> bool {
+        self.captures[ContactLane::Touch.index()].as_ref().is_some_and(|c| c.exclusive_touch)
+    }
+
+    pub(crate) fn matches_capture_in(&self, lane: ContactLane, source: PointerSource) -> bool {
+        self.captures[lane.index()].as_ref().is_some_and(|c| c.source.matches_continuation(source))
+    }
+
+    pub(crate) fn mark_touch_exclusive(&mut self) {
+        if let Some(cap) = self.captures[ContactLane::Touch.index()].as_mut() {
+            cap.exclusive_touch = true;
+        }
     }
 
     pub(crate) fn shows_press_in(&self, lane: ContactLane) -> bool {
@@ -1022,6 +1037,7 @@ impl<K> InputDispatcher<K> {
                         owner, source: event.source, current: event.pos, viewport: event.viewport,
                         modifiers: event.modifiers,
                         deferred_touch_press: event.source.is_touch() && resp.capture == CaptureAction::Scroll,
+                        exclusive_touch: false,
                     });
                     CaptureTransition::Started(event.source, match resp.capture {
                         CaptureAction::FollowPointerCursor => CaptureCursorPolicy::UnderPointer,

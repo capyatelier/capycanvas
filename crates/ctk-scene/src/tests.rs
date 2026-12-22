@@ -723,6 +723,15 @@ fn hit_regions_filter_touch_and_non_touch_sources() {
     assert!(regions.opaque_at_for(inside_thumb, false));
     assert_eq!(regions.hit_test_for(inside_thumb, true).map(|r| r.id), Some(halo_id));
     assert_eq!(regions.hit_test_for(inside_thumb, false).map(|r| r.id), Some(thumb_id));
+
+    let mut excl = HitRegionBuilder::new(CornerCurve::SQUIRCLE);
+    let rail = excl.push(Rect::new(0.0, 0.0, 48.0, 200.0), true, None);
+    excl.set_exclusive_touch(rail);
+    let _sheet = excl.push(Rect::new(0.0, 120.0, 100.0, 100.0), true, None);
+    let built = excl.build();
+    assert!(built.exclusive_touch_at([24.0, 40.0]));
+    assert!(!built.exclusive_touch_at([24.0, 160.0]), "ordinary opaque region above exclusive region wins");
+    assert!(!built.exclusive_touch_at([80.0, 160.0]));
 }
 
 #[test]

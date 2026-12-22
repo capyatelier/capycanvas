@@ -1081,6 +1081,21 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.out.hits.mark_last_window_part(rect, part);
     }
 
+    pub fn hit_count(&self) -> usize {
+        self.out.hits.len()
+    }
+
+    pub fn mark_exclusive_touch_from(&mut self, start: usize) {
+        self.out.hits.mark_exclusive_touch_from(start);
+    }
+
+    pub fn with_exclusive_touch<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let start = self.out.hits.len();
+        let result = f(self);
+        self.out.hits.mark_exclusive_touch_from(start);
+        result
+    }
+
     pub fn hit_unconditional_cursor(&mut self, rect: Rect, cursor: CursorIcon, target: T) {
         self.last_control_key = None;
         self.out.hits.push_cursor(rect, cursor, true, None, target);

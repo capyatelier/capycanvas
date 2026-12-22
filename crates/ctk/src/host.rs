@@ -1013,8 +1013,8 @@ where
         .with_double_click(components.double_click_policy())
         .with_display_density(components.display_density());
     let lane = ContactLane::of(event.source);
-    let preserve_pointer_chrome = components.is_background_touch(&event);
     let down = event.phase == PointerPhase::Down;
+    let preserve_pointer_chrome = components.is_background_touch(&event) || components.is_exclusive_secondary_touch(&event);
     let needs_hit = down || (components.has_lane_capture(lane) && matches!(event.phase, PointerPhase::Move | PointerPhase::Up));
     let current = needs_hit.then(|| hits.hit_and_cursor(event.pos, scrolls, Some(event.source))).flatten();
     if down && current.is_some_and(|(h, _, _)| !components.target_is_live(&h.target)) { return out; }

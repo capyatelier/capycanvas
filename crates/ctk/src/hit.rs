@@ -123,6 +123,7 @@ pub(crate) struct HitEntry<T> {
     pub(crate) mask: Option<HitMask>,
     pub(crate) window_part: Option<ctk_scene::WindowPart>,
     pub(crate) pointer_filter: HitPointerFilter,
+    pub(crate) exclusive_touch: bool,
     pub(crate) cursor: crate::HoverCursors,
     pub(crate) opaque: bool,
     pub(crate) scroll_id: Option<ScrollId>,
@@ -276,6 +277,14 @@ impl<T> HitRegistry<T> {
         self.regions.set_pointer_filter(id, filter);
     }
 
+    pub fn set_exclusive_touch(&mut self, id: NodeId) {
+        self.regions.set_exclusive_touch(id);
+    }
+
+    pub(crate) fn mark_exclusive_touch_from(&mut self, start: usize) {
+        self.regions.mark_exclusive_touch_from(start);
+    }
+
     pub fn push_scroll_viewport(&mut self, rect: Rect, scroll_id: ScrollId, target: T) -> NodeId {
         self.push_scroll_viewport_marked(rect, scroll_id, false, target)
     }
@@ -337,6 +346,7 @@ impl<T> HitRegistry<T> {
                 mask: r.mask,
                 window_part: r.window_part,
                 pointer_filter: r.pointer_filter,
+                exclusive_touch: r.exclusive_touch,
                 cursor,
                 opaque: r.opaque,
                 scroll_id: r.scroll_id,
@@ -582,6 +592,9 @@ impl<T, O> OwnedHits<T, O> {
             if entry.pointer_filter != HitPointerFilter::All {
                 self.inner.regions.set_pointer_filter(id, entry.pointer_filter);
             }
+            if entry.exclusive_touch {
+                self.inner.regions.set_exclusive_touch(id);
+            }
         }
     }
 
@@ -627,6 +640,11 @@ impl<T, O> OwnedHits<T, O> {
     pub fn caption_at(&self, point: [f32; 2], scrolls: &[ScrollHitOffset], source: Option<crate::PointerSource>) -> bool {
         self.inner.hit_test_scrolled_with(point, scrolls, source, |id, _, _, _, _| self.inner.regions.index_of(id))
             .is_some_and(|index| self.inner.regions.iter().as_slice()[index].window_part == Some(ctk_scene::WindowPart::Caption))
+    }
+
+    pub fn exclusive_touch_at(&self, point: [f32; 2], scrolls: &[ScrollHitOffset], source: Option<crate::PointerSource>) -> bool {
+        self.inner.hit_test_scrolled_with(point, scrolls, source, |id, _, _, _, _| self.inner.regions.index_of(id))
+            .is_some_and(|index| self.inner.regions.iter().as_slice()[index].exclusive_touch)
     }
 
     pub fn caption_beneath(&self, point: [f32; 2]) -> bool {

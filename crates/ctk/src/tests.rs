@@ -516,6 +516,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
             mask: None,
             window_part: None,
             pointer_filter: ctk_scene::HitPointerFilter::All,
+            exclusive_touch: false,
             shape: ShapeKind::Squircle,
             cursor: CursorIcon::Default.into(),
             opaque: true,
@@ -531,6 +532,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
             mask: None,
             window_part: None,
             pointer_filter: ctk_scene::HitPointerFilter::All,
+            exclusive_touch: false,
             shape: ShapeKind::Squircle,
             cursor: CursorIcon::Default.into(),
             opaque: true,
@@ -7057,4 +7059,126 @@ fn gesture_group_transform_accumulates_reduced_motion_before_claiming() {
     assert_eq!(send(1, PointerPhase::Up, [100.0, 100.0], 40 * ms), vec![]);
     assert_eq!(send(2, PointerPhase::Move, [325.0, 100.0], 50 * ms), vec![(Intent::Transform, PointerPhase::Move, false)]);
     assert_eq!(send(2, PointerPhase::Up, [325.0, 100.0], 60 * ms), vec![(Intent::Transform, PointerPhase::Up, false)]);
+}
+
+#[test]
+fn exclusive_touch_ignores_second_finger_while_ordinary_controls_and_chords_keep_working() {
+    use crate::*;
+    use accesskit::NodeId;
+    use contact_gestures::Intent;
+    const RAIL: u8 = 1;
+    const SIBLING: u8 = 2;
+    const LAYER_ROW: u8 = 3;
+    const FOCUS_NODE: NodeId = NodeId(501);
+    const FALLBACK_NODE: NodeId = NodeId(502);
+
+    #[derive(Default)]
+    struct Rig {
+        events: Vec<(u8, &'static str)>,
+    }
+    impl Component for Rig {
+        type Key = u8;
+        type Target = u8;
+        type Msg = Intent;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            match *target {
+                RAIL | SIBLING => LeafOffers::gestures(GestureOffers::direct_surface()),
+                LAYER_ROW => LeafOffers::gestures(GestureOffers::TAP | GestureOffers::MULTI_TAP),
+                _ => LeafOffers::NONE,
+            }
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, u8, u8>) {
+            paint.with_exclusive_touch(|paint| {
+                paint.hit_raw(Rect::new(0.0, 0.0, 60.0, 200.0), None, RAIL);
+            });
+            paint.hit_raw(Rect::new(80.0, 0.0, 60.0, 60.0), None, SIBLING);
+            paint.hit_raw(Rect::new(160.0, 0.0, 200.0, 200.0), None, LAYER_ROW);
+            paint.register_focus(crate::FocusEntry {
+                node: FOCUS_NODE,
+                mount: paint.mount_id(&1).unwrap(),
+                part_key: 0,
+                scope: crate::FocusScopeId::ROOT,
+                takes_text: false,
+                takes_space: false,
+                scroll_reveal: None,
+            });
+        }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<Self::Msg> {
+            let t = hit.map_or(0, |h| h.target);
+            match input {
+                ComponentInput::Pointer(ev, _) => {
+                    let label = match ev.phase {
+                        PointerPhase::Down => "down",
+                        PointerPhase::Move => "move",
+                        PointerPhase::Up => "up",
+                        _ => "other",
+                    };
+                    self.events.push((t, label));
+                    if ev.phase == PointerPhase::Down && matches!(t, RAIL | SIBLING) {
+                        Update::consumed().with_capture()
+                    } else {
+                        Update::consumed()
+                    }
+                }
+                ComponentInput::ContactGesture(g) if g.phase == PointerPhase::Up => Update::intent(g.intent),
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let vp = [400.0, 300.0];
+    let ms = 1_000_000u64;
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.set_fallback_focus(Some(FALLBACK_NODE));
+    comps.push(Rig::default());
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+    comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+    let hits = assembly.hits;
+    comps.set_focus_with_modality(Some(FOCUS_NODE), true);
+    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let mut on_down_calls = 0usize;
+    let send = |comps: &mut Components<Rig>, shell: &mut WindowShell<(), (), u8, u8>, on_down_calls: &mut usize, id, phase, pos, t| {
+        let ev = PointerEvent::touch(id, phase, pos, vp, t).with_device_ns(t);
+        dispatch_pointer_event(
+            comps,
+            &hits,
+            shell,
+            &[],
+            ev,
+            |_, _, _, _, _| { *on_down_calls += 1; false },
+            |_, _| (),
+        ).intents_vec()
+    };
+
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 1, PointerPhase::Down, [30.0, 50.0], 10 * ms).is_empty());
+    assert_eq!(on_down_calls, 1);
+    comps.set_focus_with_modality(Some(FOCUS_NODE), true);
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 2, PointerPhase::Down, [110.0, 30.0], 20 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 2, PointerPhase::Down, [380.0, 280.0], 25 * ms).is_empty());
+    assert_eq!(on_down_calls, 1, "extra touch while exclusive rail holds capture must not run on_down");
+    assert_eq!(comps.focused_node(), Some(FOCUS_NODE), "extra touch must not move focus to fallback");
+    assert!(comps.focus_visible(), "extra touch must not clear focus_visible");
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 1, PointerPhase::Move, [30.0, 90.0], 30 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 2, PointerPhase::Up, [110.0, 30.0], 35 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 1, PointerPhase::Up, [30.0, 90.0], 40 * ms).is_empty());
+    assert_eq!(
+        comps.get(&1).unwrap().events,
+        vec![(RAIL, "down"), (RAIL, "move"), (RAIL, "up")],
+        "sibling must receive no events while exclusive rail holds touch capture",
+    );
+
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 10, PointerPhase::Down, [110.0, 30.0], 60 * ms).is_empty());
+    assert_eq!(on_down_calls, 2);
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 11, PointerPhase::Down, [380.0, 280.0], 70 * ms).is_empty());
+    assert_eq!(on_down_calls, 3, "ordinary non-exclusive control keeps existing routing for extra touches");
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 11, PointerPhase::Up, [380.0, 280.0], 75 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 10, PointerPhase::Up, [110.0, 30.0], 80 * ms).is_empty());
+
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 3, PointerPhase::Down, [180.0, 50.0], 100 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 4, PointerPhase::Down, [240.0, 50.0], 110 * ms).is_empty());
+    assert!(send(&mut comps, &mut shell, &mut on_down_calls, 3, PointerPhase::Up, [180.0, 50.0], 140 * ms).is_empty());
+    assert_eq!(send(&mut comps, &mut shell, &mut on_down_calls, 4, PointerPhase::Up, [240.0, 50.0], 150 * ms), vec![Intent::Tap(2)]);
 }
