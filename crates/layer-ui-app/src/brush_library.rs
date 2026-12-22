@@ -151,7 +151,6 @@ pub(crate) struct BrushLibraryHost {
     renaming_set: Option<SetKey>,
     brush_swipe: SwipeReveal<u32>,
     set_swipe: SwipeReveal<SetKey>,
-    visible_swatches: RefCell<Vec<u32>>,
     row_rects: RefCell<Vec<(usize, u32, Rect)>>,
     set_rects: RefCell<Vec<(usize, SetKey, Rect)>>,
     narrow_chips: RefCell<Option<NarrowChipCache>>,
@@ -184,7 +183,6 @@ impl Default for BrushLibraryHost {
             renaming_set: None,
             brush_swipe: SwipeReveal::default(),
             set_swipe: SwipeReveal::default(),
-            visible_swatches: RefCell::new(Vec::new()),
             row_rects: RefCell::new(Vec::new()),
             set_rects: RefCell::new(Vec::new()),
             narrow_chips: RefCell::new(None),
@@ -224,7 +222,6 @@ impl BrushLibraryHost {
             self.rows_scroll.sync_offset(offset, Some(max));
         }
     }
-    pub(crate) fn is_swatch_visible(&self, id: u32) -> bool { self.visible_swatches.borrow().contains(&id) }
     pub(crate) fn has_active_drag(&self) -> bool { self.drag.is_some() }
     pub(crate) fn search_field(&self) -> &TextField { &self.search }
 
@@ -296,7 +293,6 @@ impl BrushLibraryHost {
             self.rename.close();
             self.renaming_set = None;
             self.drag = None;
-            self.visible_swatches.borrow_mut().clear();
             let key = (tp.picker, tp.source.clone());
             if self.last_picker.as_ref() != Some(&key) {
                 if let Some(prev) = self.last_picker.take() {
@@ -372,7 +368,6 @@ impl BrushLibraryHost {
         self.rename.close();
         self.renaming_set = None;
         self.drag = None;
-        self.visible_swatches.borrow_mut().clear();
     }
 
     fn sync_search_state(&mut self, query: &str, reveal: bool, focused: Option<NodeId>, font_size: f32, scale: f32) {
@@ -428,7 +423,6 @@ impl BrushLibraryHost {
         self.list_bounds.set(Rect::ZERO);
         self.row_rects.borrow_mut().clear();
         self.set_rects.borrow_mut().clear();
-        self.visible_swatches.borrow_mut().clear();
         let narrow = view.narrow;
         let (main, strip_vp, sets_vp) = if narrow {
             let l = LibraryNarrowLayout::compute(rect, theme);
@@ -484,9 +478,8 @@ impl BrushLibraryHost {
     fn resolve_swatch(&self, state: &crate::host::HostState, id: u32, generation: u64)
         -> Option<layer_ui_kit::components::controls::BrushSwatchTexture>
     {
-        self.visible_swatches.borrow_mut().push(id);
         if state.panels.shared.brush_swatch_needs_request(id, generation) {
-            let mut reqs = state.requested_brush_swatches.borrow_mut();
+            let reqs = &mut state.demand.borrow_mut().requested_brush_swatches;
             if !reqs.contains(&id) { reqs.push(id); }
         }
         state.panels.shared.brush_swatch(id)
@@ -616,7 +609,7 @@ impl BrushLibraryHost {
                         layer_ui::tool_preview_id(*variant).and_then(|id| self.resolve_swatch(state, id, generation))
                     }
                     layer_ui::DrawerPickerRowKey::Filter { id } => {
-                        let mut reqs = state.requested_filter_previews.borrow_mut();
+                        let reqs = &mut state.demand.borrow_mut().requested_filter_previews;
                         if !reqs.contains(id) { reqs.push(id.clone()); }
                         state.panels.shared.filter_preview_texture(id).map(layer_ui_kit::components::controls::BrushSwatchTexture::Filter)
                     }
@@ -2566,7 +2559,8 @@ mod tests {
         let built = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
         let fill_preview_id = layer_ui::tool_preview_id(ToolVariant::Command { command: CommandId::Fill }).unwrap();
         assert!(built.panels.requested_brush_swatches.contains(&fill_preview_id), "Fill row requests bundled tool preview");
-        assert!(host.set_brush_swatch(fill_preview_id, 1, 7001, 400, 162));
+        host.set_brush_swatch(fill_preview_id, 1, 7001, 400, 162);
+        assert!(ctk::async_results::take_invalidation());
         let tree = host.build_accessibility_tree();
         let node_bounds = |tree: &accesskit::TreeUpdate, item: DialogItem, target: FormTarget| {
             let nid = OverlayPart::Form(FormPart { item, target }).node()?;

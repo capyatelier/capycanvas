@@ -3134,7 +3134,8 @@ mod tests {
         let prime_wf = photo_host.build_scene(vp, 1.0, Some(true), 0);
         let rev1 = prime_wf.panels.waveform_request.as_ref().and_then(|r| r.live()).expect("prime waveform request").revision;
         let stale_wf_tex = 0x5746_0001u64;
-        assert!(photo_host.set_waveform_texture(rev1, stale_wf_tex, 256, 128), "registering active waveform texture succeeds");
+        photo_host.set_waveform_texture(rev1, stale_wf_tex, 256, 128);
+        assert!(ctk::async_results::take_invalidation(), "registering active waveform texture succeeds");
 
         pseq += 1;
         psnap = snap(&mut photo, Some(&psnap), pseq);

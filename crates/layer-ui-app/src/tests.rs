@@ -1895,7 +1895,7 @@ fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
         });
     }
     let mut host = WorkspaceHost::new();
-    host.set_proof_texture_ready(true);
+    host.set_proof_texture_ready();
     let mut snap0 = (*snap_from(&mut session, None, 0)).clone();
     snap0.is_float_document = true;
     snap0.preview_sdr = true;
@@ -2771,7 +2771,7 @@ fn l1e_all_content_panels_render_real_elements_and_reflow_on_resize() {
         }
         let snap = apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 1);
         let mut host = WorkspaceHost::new();
-        host.set_proof_texture_ready(true);
+        host.set_proof_texture_ready();
         host.update_snapshot(snap, 0);
         let (_built, inv) = host.build_scene_with_inventory([1600.0, 1000.0], 1.0, Some(true), 0);
         let key = format!("{panel:?}");
@@ -14965,7 +14965,7 @@ fn paper_picker_shows_preview_tiles_applies_the_picked_paper_and_imports_through
     let first = view.picker.tiles.iter().find_map(|tile| tile.id.clone()).unwrap();
     assert!(session.shown_paper_ids().contains(&first), "the owner uploads previews for the shown tiles");
     let texture = crate::TextureNamespace::TileImage.texture_base() + 7;
-    assert!(host.set_tile_image(crate::TileImage::Paper.key(&first), texture));
+    host.set_tile_image(crate::TileImage::Paper.key(&first), texture);
     let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
     let tile = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
         ctk_scene::DrawCmd::Image { texture_id, rect, radii, .. } if *texture_id == texture => Some((*rect, *radii)),
@@ -15165,8 +15165,8 @@ fn brush_settings_tip_and_texture_tiles_show_their_uploaded_images_with_tips_in_
     let tip = view.tip_well.as_ref().unwrap().tiles[0].id.clone();
     let texture = view.texture_well.as_ref().unwrap().tiles[0].preview_key.clone();
     let (tip_texture, paper_texture) = (crate::TextureNamespace::TileImage.texture(3), crate::TextureNamespace::TileImage.texture(4));
-    assert!(host.set_tile_image(crate::TileImage::BrushTip.key(&tip), tip_texture));
-    assert!(host.set_tile_image(crate::TileImage::BrushTexture.key(&texture), paper_texture));
+    host.set_tile_image(crate::TileImage::BrushTip.key(&tip), tip_texture);
+    host.set_tile_image(crate::TileImage::BrushTexture.key(&texture), paper_texture);
     for (section, texture, mask) in [(BrushSettingsSection::Tip, tip_texture, true), (BrushSettingsSection::Texture, paper_texture, false)] {
         session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section } }).unwrap();
         snap = snap_from(&mut session, Some(&snap), 2);
@@ -18476,7 +18476,8 @@ fn brush_library_visible_only_swatch_demand_for_thousand_brush_library() {
     snap = snap_from(&mut session, Some(&snap), 2);
     host.update_snapshot(snap.clone(), 100);
     let built = host.build_scene(viewport, 1.0, Some(true), 100);
-    let initial_swatches: Vec<u32> = built.panels.requested_brush_swatches.iter().copied().filter(|id| *id >= layer_ui::OWN_BRUSH_FIRST).collect();
+    let initial_swatches: std::collections::HashSet<u32> = first.panels.requested_brush_swatches.iter().chain(&built.panels.requested_brush_swatches)
+        .copied().filter(|id| *id >= layer_ui::OWN_BRUSH_FIRST).collect();
     assert!(!initial_swatches.is_empty(), "visible library rows request swatches");
     assert!(initial_swatches.len() <= 20, "only visible rows request swatches, got {}", initial_swatches.len());
     assert!(!initial_swatches.contains(&ids[500]));

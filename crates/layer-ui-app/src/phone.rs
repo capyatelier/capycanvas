@@ -1604,7 +1604,7 @@ impl PhoneSlidersComponent {
             if !ctx.state().phone.sliders.shows_preview(idx, visible, ctx.frame().phone_sheet_progress) { return None; }
             let snap = ctx.frame().snapshot?;
             let generation = ctx.state().phone.slider_preview_generation(mount);
-            let stamp = ctx.state().panels.shared.toolbar_stamp.map(|(id, w, h, extent, _)| {
+            let stamp = ctx.state().panels.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _)| {
                 let scale = (snap.camera.viewport[0] as f32 / ctx.frame().viewport[0]).max(f32::EPSILON);
                 (id, w, h, extent.to_bits(), (snap.camera.zoom / scale).to_bits())
             });

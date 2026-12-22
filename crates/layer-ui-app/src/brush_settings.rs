@@ -49,7 +49,7 @@ pub(crate) struct BrushSettingsHost {
     pub(crate) form: FormHost<DialogItem>,
     pub(crate) library: BrushLibraryHost,
     pub(crate) numeric: NumericControlsState<BrushItem, NumericControlPolicy>,
-    pub(crate) pad: Option<u64>,
+    pub(crate) pad: ctk::AsyncResult<u64>,
     pub(crate) search_open: bool,
     mount: std::cell::Cell<Option<ctk::MountId>>,
     dynamics: ctk::Popover<&'static str>,
@@ -486,7 +486,6 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         let _bs_key = inputs.read(|ctx| (
             ctx.state().brush_settings.search_open,
             ctx.state().brush_settings.library.search_open,
-            ctx.state().brush_settings.pad,
             ctx.state().brush_settings.dynamics.open_key(),
             ctx.state().brush_settings.numeric.editing_id().copied(),
             ctx.state().brush_settings.form.has_contact(),
@@ -534,7 +533,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
                 });
             }
             let Some((parts, tile_requests)) = built else { return };
-            state.requested_tile_images.borrow_mut().extend(tile_requests);
+            state.demand.borrow_mut().requested_tile_images.extend(tile_requests);
             state.parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
         });
         return;
@@ -547,7 +546,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         return;
     };
     inputs.publish((mount, parts, tile_requests), |ctx, (mount, parts, tile_requests)| {
-        ctx.state().requested_tile_images.borrow_mut().extend(tile_requests);
+        ctx.state().demand.borrow_mut().requested_tile_images.extend(tile_requests);
         ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
     });
 }
@@ -567,7 +566,7 @@ pub(crate) fn build_in_drawer(
     let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, theme, PanelHost::Embedded { parent, grip }, Some(rect), bottom_clearance) else {
         return;
     };
-    ctx.state().requested_tile_images.borrow_mut().extend(tile_requests);
+    ctx.state().demand.borrow_mut().requested_tile_images.extend(tile_requests);
     ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
 }
 
@@ -770,7 +769,7 @@ fn paint_panel(
         scrollbars: frame.scrollbars,
         pad: (view.available && !(view.phone && view.edit_last_stroke.as_ref().is_some_and(|bar| bar.active)))
             .then_some(FloatingPad {
-                texture: state.brush_settings.pad,
+                texture: state.brush_settings.pad.get().copied(),
                 in_color: view.pad_in_color,
                 ground: view.pad_ground,
                 erase_cutout: frame.snapshot.is_some_and(|s| s.brush.brush.tool == layer_ui::Tool::Eraser),

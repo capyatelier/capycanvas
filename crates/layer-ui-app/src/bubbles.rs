@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use ctk::{LocalHit, PointerEvent, PointerPhase, Update};
 use layer_ui::{
     BubbleAction, BubbleAdjustment, BubbleCard, BubbleGrab, BubbleHit, BubblePresentation, ContactPhase, Panel, UiAction, UiSnapshot,
@@ -42,9 +40,9 @@ impl BubbleBinding for AppIntent {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct BubblesController {
-    stamp_textures: HashMap<u32, (u64, f32)>,
+    stamp_textures: ctk::AsyncResults<u32, (u64, f32)>,
     pub(crate) interaction: BubbleInteraction,
 }
 impl BubblesController {
@@ -54,11 +52,11 @@ impl BubblesController {
         let (measurement, properties_height) = crate::panels::measure_bubble_card(snap, card, metrics);
         (card.metrics != Some((measurement, properties_height))).then_some(UiAction::Bubble { action: BubbleAction::MeasureCard { id, measurement, properties_height } })
     }
-    pub fn set_stamp_preview(&mut self, bubble_id: u32, preview: Option<(u64, f32)>) -> bool {
+    pub fn set_stamp_preview(&mut self, bubble_id: u32, preview: Option<(u64, f32)>) {
         match preview {
-            Some(value) => self.stamp_textures.insert(bubble_id, value) != Some(value),
-            None => self.stamp_textures.remove(&bubble_id).is_some(),
-        }
+            Some(value) => self.stamp_textures.insert(bubble_id, value),
+            None => self.stamp_textures.remove(&bubble_id),
+        };
     }
     pub(crate) fn retain_stamp_previews(&mut self, snapshot: &UiSnapshot) {
         self.stamp_textures.retain(|id, _| snapshot.bubbles.iter().any(|b| b.view.id == *id && b.view.stamp.is_some()));
@@ -447,7 +445,8 @@ mod tests {
         let built = host.build_scene(vp, 1., Some(true), 0);
         assert!(built.panels.requested_brush_swatches.contains(&brush));
         let [w, h] = layer_ui_kit::components::controls::BrushSwatchTexture::BUNDLED_SIZE;
-        assert!(host.set_brush_swatch(brush, 1, 0x1234, w, h));
+        host.set_brush_swatch(brush, 1, 0x1234, w, h);
+        assert!(ctk::async_results::take_invalidation());
         for (i, dark) in [true, false, true].into_iter().enumerate() {
             let built = host.build_scene(vp, 1., Some(dark), i as u64 + 1);
             assert!(!built.panels.requested_brush_swatches.contains(&brush));
@@ -495,7 +494,8 @@ mod tests {
         let built = host.build_scene(vp, 1., Some(true), 0);
         let revision = s0.document.layers.iter().find(|current| current.id == layer).unwrap().paint_revision;
         assert!(built.panels.requested_thumbnails.contains(&(layer, revision, false)), "the face asks for its layer thumbnail");
-        assert!(host.set_layer_thumbnail(layer, false, revision, 0x5151));
+        host.set_layer_thumbnail(layer, false, revision, 0x5151);
+        assert!(ctk::async_results::take_invalidation());
         let built = host.build_scene(vp, 1., Some(true), 2);
         let commands = &built.scene.display_list.commands;
         assert!(commands.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 0x5151, .. })), "the face paints the thumbnail");
@@ -594,7 +594,8 @@ mod tests {
         }).expect("mounted thumbnail row");
         let rev = s1.document.layers.iter().find(|l| l.id == row_id).unwrap().paint_revision;
         assert!(built.panels.requested_thumbnails.contains(&(row_id, rev, false)));
-        assert!(host.set_layer_thumbnail(row_id, false, rev, 0x1234));
+        host.set_layer_thumbnail(row_id, false, rev, 0x1234);
+        assert!(ctk::async_results::take_invalidation());
         let built = host.build_scene(vp, 1., Some(true), 2);
         assert!(built.scene.display_list.commands.iter().any(|c| {
             let DrawCmd::Image { texture_id: 0x1234, rect, transform, .. } = c else { return false; };
@@ -946,7 +947,8 @@ mod tests {
         assert!(matches!(host.latest_layout().parts.bubble(*icon_hit), Some(super::BubblePart::Ring { id, ring_index: 0 }) if id == brush_id));
         let tex = 0x1234_u64;
         assert!(built.panels.requested_brush_swatches.contains(&1));
-        assert!(host.set_brush_swatch(1, 1, tex, 32, 8));
+        host.set_brush_swatch(1, 1, tex, 32, 8);
+        assert!(ctk::async_results::take_invalidation());
         let expected_h = 32. * layer_ui::SWATCH_FRAME[1] as f32 / layer_ui::SWATCH_FRAME[0] as f32;
         let matches_face_swatch = |c: &DrawCmd| matches!(*c,
             DrawCmd::Image { texture_id, rect, .. }
@@ -955,14 +957,17 @@ mod tests {
         );
         let preview = host.build_scene(vp, 1.0, Some(true), 100);
         assert!(preview.scene.display_list.commands.iter().any(matches_face_swatch), "idle brush bubble must use a real swatch texture receipt");
-        assert!(host.set_brush_swatch(2, 2, tex, 32, 8));
+        host.set_brush_swatch(2, 2, tex, 32, 8);
+        assert!(ctk::async_results::take_invalidation());
         assert_eq!(host.resident_brush_swatch_rev(1), None);
         let evicted = host.build_scene(vp, 1.0, Some(true), 200);
         assert!(evicted.panels.requested_brush_swatches.contains(&1));
         assert!(!evicted.scene.display_list.commands.iter().any(matches_face_swatch));
-        assert!(host.set_brush_swatch(1, 3, tex, 32, 8));
+        host.set_brush_swatch(1, 3, tex, 32, 8);
+        assert!(ctk::async_results::take_invalidation());
         assert_eq!(host.resident_brush_swatch_rev(1), Some(3));
-        assert!(!host.set_brush_swatch(1, 3, tex, 32, 8));
+        host.set_brush_swatch(1, 3, tex, 32, 8);
+        assert!(!ctk::async_results::take_invalidation());
         let restored = host.build_scene(vp, 1.0, Some(true), 300);
         assert!(!restored.panels.requested_brush_swatches.contains(&1));
         assert!(restored.scene.display_list.commands.iter().any(matches_face_swatch));

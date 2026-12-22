@@ -426,9 +426,8 @@ pub(crate) struct HostState {
     pub(crate) window_active: bool,
     pub(crate) configuration_scroll: ScrollView,
     pub(crate) configuration_sliders: crate::panels::AppSliderGroup,
-    pub(crate) requested_tile_images: RefCell<Vec<crate::TileImageRequest>>,
-    pub(crate) requested_brush_swatches: RefCell<Vec<u32>>,
-    pub(crate) requested_filter_previews: RefCell<Vec<std::sync::Arc<str>>>,
+    pub(crate) demand: RefCell<crate::panel_ctx::PanelRenderOutput>,
+    pub(crate) retained_demand: RefCell<HashMap<ComponentKey, crate::panel_ctx::PanelRenderOutput>>,
     pub(crate) screen_switch: ctk::ScreenSwitch,
     pub(crate) canvas_cursor: CursorIcon,
     pub(crate) gallery_screen_last: Option<layer_ui::gallery::ScreenMode>,
@@ -445,8 +444,8 @@ pub(crate) struct HostState {
     pub(crate) gallery_rename: TextField,
     pub(crate) gallery_rename_id: Option<u64>,
     pub(crate) gallery_rename_target: Option<layer_ui::gallery::RenameTarget>,
-    pub(crate) gallery_thumbs: HashMap<u64, (u64, u64, [u32; 2])>,
-    pub(crate) gallery_live_textures: HashMap<u64, u64>,
+    pub(crate) gallery_thumbs: ctk::AsyncResults<u64, (u64, u64, [u32; 2])>,
+    pub(crate) gallery_live_textures: ctk::AsyncResults<u64, u64>,
     pub(crate) transition_hero_presented: Option<(u64, [f32; 4])>,
     pub(crate) transition_hero_whole: Option<u64>,
     pub(crate) transition_hero_pending: bool,
@@ -465,6 +464,14 @@ impl DerefMut for HostState { fn deref_mut(&mut self) -> &mut CapyShell { &mut s
 impl AsMut<CapyShell> for HostState { fn as_mut(&mut self) -> &mut CapyShell { &mut self.shell } }
 
 impl HostState {
+    pub(crate) fn document_stand_in_texture(&self, snapshot: &UiSnapshot) -> Option<u64> {
+        snapshot.gallery.active_drawing.as_ref()
+            .map(crate::textures::gallery_thumb_key)
+            .filter(|&key| key != 0)
+            .and_then(|key| self.gallery_live_textures.get(&key).copied().or_else(|| self.gallery_thumbs.get(&key).map(|(_, tex, _)| *tex)))
+            .or(self.transition_hero_whole)
+    }
+
     pub(crate) fn file_drop_row(&self, snapshot: &UiSnapshot) -> Option<layer_ui::LayerDropHint> {
         let hint = self.file_drop.current().filter(|hint| hint.accepted)?;
         let layer_ui::FileDropTarget::Layer { id, fraction } = hint.target else { return None };
@@ -518,9 +525,8 @@ impl HostState {
             window_active: true,
             configuration_scroll: ScrollView::new(ScrollAreaKey(ctk::hash_key("panel-configuration"))),
             configuration_sliders: ctk::SliderGroup::with_filter(|id| matches!(id, crate::SliderId::Configuration(_))),
-            requested_tile_images: RefCell::new(Vec::new()),
-            requested_brush_swatches: RefCell::new(Vec::new()),
-            requested_filter_previews: RefCell::new(Vec::new()),
+            demand: RefCell::default(),
+            retained_demand: RefCell::default(),
             screen_switch: ctk::ScreenSwitch::new(ctk::ScreenTarget::Primary),
             canvas_cursor: CursorIcon::Default,
             gallery_screen_last: None,
@@ -537,8 +543,8 @@ impl HostState {
             gallery_rename: TextField::new(ctk::TextFieldKind::Text),
             gallery_rename_id: None,
             gallery_rename_target: None,
-            gallery_thumbs: HashMap::new(),
-            gallery_live_textures: HashMap::new(),
+            gallery_thumbs: ctk::AsyncResults::default(),
+            gallery_live_textures: ctk::AsyncResults::default(),
             transition_hero_presented: None,
             transition_hero_whole: None,
             transition_hero_pending: false,
@@ -685,7 +691,6 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) canvas_chrome: ctk::Presence,
     pub(crate) canvas_chrome_effect: EffectId,
     pub(crate) canvas_chrome_moving: bool,
-    pub(crate) document_stand_in_texture: Option<u64>,
     pub(crate) transition_backdrop: ctk::Presence,
     pub(crate) transition_backdrop_fill: bool,
     pub(crate) gallery_hidden_hero_index: Option<usize>,
@@ -1148,8 +1153,8 @@ impl WorkspaceHost {
     pub fn has_pointer_capture(&self) -> bool { self.components.has_capture() }
     pub fn peek_action_seq(&self) -> u64 { self.state.peek_action_seq() }
     pub fn next_action_seq(&mut self) -> u64 { self.state.next_action_seq() }
-    pub fn set_stamp_preview(&mut self, id: u32, tex: Option<(u64, f32)>) -> bool {
-        self.state.bubbles.set_stamp_preview(id, tex)
+    pub fn set_stamp_preview(&mut self, id: u32, tex: Option<(u64, f32)>) {
+        self.state.bubbles.set_stamp_preview(id, tex);
     }
     pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 { self.state.live_scroll_offset(key).unwrap_or(0.0) }
     pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
@@ -1310,48 +1315,51 @@ impl WorkspaceHost {
     pub fn close_menu_popup(&mut self) -> bool {
         close_menu_in(&mut self.components, &mut self.state, 0, &mut WindowOutcome::default())
     }
-    pub fn set_proof_texture_ready(&mut self, ready: bool) -> bool {
-        self.state.panels.set_proof_texture_ready(ready)
+    pub fn set_proof_texture_ready(&mut self) {
+        self.state.panels.set_proof_texture_ready();
     }
-    pub fn set_layer_thumbnail(&mut self, id: u64, mask: bool, rev: u64, tex: u64) -> bool {
-        self.state.panels.set_layer_thumbnail(id, mask, rev, tex)
+    pub fn set_layer_thumbnail(&mut self, id: u64, mask: bool, rev: u64, tex: u64) {
+        self.state.panels.set_layer_thumbnail(id, mask, rev, tex);
     }
-    pub fn filter_preview_texture(&self, id: &str) -> Option<u64> {
-        self.state.panels.shared.filter_preview_texture(id)
+    pub fn has_filter_preview_texture(&self, id: &str) -> bool {
+        self.state.panels.shared.filter_preview_textures.peek(&ctk::hash_key(id)).is_some()
     }
     pub fn set_filter_preview_texture(&mut self, id: u64, tex: u64) -> bool {
         let shared = &mut self.state.panels.shared;
-        shared.filter_preview_textures.retain(|key, existing| *key == id || *existing != tex);
-        shared.filter_preview_textures.insert(id, tex) != Some(tex)
+        let evicted = shared.filter_preview_textures.retain(|key, existing| *key == id || *existing != tex);
+        shared.filter_preview_textures.insert(id, tex) | evicted
     }
-    pub fn set_brush_pad(&mut self, texture: Option<u64>) -> bool {
-        std::mem::replace(&mut self.state.brush_settings.pad, texture) != texture
+    pub fn set_brush_pad(&mut self, texture: Option<u64>) {
+        self.state.brush_settings.pad.set(texture);
     }
-    pub fn set_toolbar_stamp(&mut self, stamp: Option<(u64, u32, u32, f32, f32)>) -> bool {
-        self.state.panels.set_toolbar_stamp(stamp)
+    pub fn set_toolbar_stamp(&mut self, stamp: Option<(u64, u32, u32, f32, f32)>) {
+        self.state.panels.set_toolbar_stamp(stamp);
+    }
+    pub fn claim_brush_swatch_requests(&mut self, requests: &mut Vec<u32>) {
+        let generation = self.state.snapshot.as_deref().map_or(0, |snap| snap.brush.toolbar_context_generation);
+        self.state.panels.claim_brush_swatch_requests(requests, generation);
+    }
+    pub fn release_brush_swatch_claims(&mut self, ids: &[u32]) {
+        self.state.panels.release_brush_swatch_claims(ids);
     }
     pub fn resident_brush_swatch_rev(&self, id: u32) -> Option<u64> {
         self.state.panels.shared.brush_swatch_revision(id)
     }
-    pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) -> bool {
-        let snapshot = self.state.snapshot.as_deref();
-        let library = &self.state.brush_settings.library;
-        self.state.panels.set_brush_swatch(id, rev, tex, width, height, |brush| {
-            library.is_swatch_visible(brush)
-                || snapshot.is_some_and(|snap| snap.bubbles.iter().flat_map(|b| b.view.brush_previews()).any(|id| id == brush))
-        })
+    pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) {
+        self.state.panels.set_brush_swatch(id, rev, tex, width, height);
     }
-    pub fn set_tile_image(&mut self, key: u64, tex: u64) -> bool {
-        self.state.dialogs.set_image(key, tex) | self.state.brush_settings.form.set_image(key, tex)
+    pub fn set_tile_image(&mut self, key: u64, tex: u64) {
+        self.state.dialogs.set_image(key, tex);
+        self.state.brush_settings.form.set_image(key, tex);
     }
 
     pub fn release_gallery_thumb(&mut self, texture: u64) {
         self.state.gallery_thumbs.retain(|_, (_, tex, _)| *tex != texture);
     }
 
-    pub fn set_gallery_thumb(&mut self, key: u64, stamp: u64, tex: u64, size: [u32; 2]) -> bool {
-        let changed = self.state.gallery_thumbs.insert(key, (stamp, tex, size)) != Some((stamp, tex, size));
-        let matches_current = self.state.gallery_live_textures.contains_key(&key) && self.state.snapshot.as_deref().is_some_and(|snap| {
+    pub fn set_gallery_thumb(&mut self, key: u64, stamp: u64, tex: u64, size: [u32; 2]) {
+        let mut changed = self.state.gallery_thumbs.insert(key, (stamp, tex, size));
+        let matches_current = self.state.gallery_live_textures.peek(&key).is_some() && self.state.snapshot.as_deref().is_some_and(|snap| {
             snap.gallery.items.iter().any(|item| match item {
                 layer_ui::gallery::GalleryItem::Drawing(d) => {
                     crate::textures::gallery_thumb_key(&d.id) == key
@@ -1361,23 +1369,21 @@ impl WorkspaceHost {
             })
         });
         if matches_current {
-            self.state.gallery_live_textures.remove(&key);
+            changed |= self.state.gallery_live_textures.remove(&key);
         }
         if changed {
             self.state.pending_full_redraw = true;
         }
-        changed
     }
 
-    pub fn set_gallery_live_texture(&mut self, key: u64, tex: Option<u64>) -> bool {
+    pub fn set_gallery_live_texture(&mut self, key: u64, tex: Option<u64>) {
         let changed = match tex {
-            Some(id) => self.state.gallery_live_textures.insert(key, id) != Some(id),
-            None => self.state.gallery_live_textures.remove(&key).is_some(),
+            Some(id) => self.state.gallery_live_textures.insert(key, id),
+            None => self.state.gallery_live_textures.remove(&key),
         };
         if changed {
             self.state.pending_full_redraw = true;
         }
-        changed
     }
 
     pub fn set_transition_hero_presented(&mut self, presented: Option<(u64, [f32; 4])>) -> bool {
@@ -1709,8 +1715,8 @@ impl WorkspaceHost {
         }
     }
 
-    pub fn set_waveform_texture(&mut self, rev: u64, tex: u64, width: u32, height: u32) -> bool {
-        self.state.panels.set_waveform_texture(rev, tex, width, height)
+    pub fn set_waveform_texture(&mut self, rev: u64, tex: u64, width: u32, height: u32) {
+        self.state.panels.set_waveform_texture(rev, tex, width, height);
     }
     pub fn set_system_status(&mut self, status: SystemStatus) -> bool {
         if self.state.system_status == status {

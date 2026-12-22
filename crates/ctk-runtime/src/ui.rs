@@ -623,6 +623,7 @@ pub fn start_ui_loop<App: CtkApp>(
             flow: ControlFlow::Continue(()),
             pending_queries: Vec::new(),
             pending_custom: Vec::new(),
+            async_rewake: false,
         };
         Some(Box::new(ModelLoop::new(ui, Inbox::new(rx, inbox_waker))) as Box<dyn LoopBody>)
     }))
@@ -677,6 +678,7 @@ struct UiLoop<App: CtkApp> {
     flow: ControlFlow<()>,
     pending_queries: Vec<App::Query>,
     pending_custom: Vec<App::Query>,
+    async_rewake: bool,
 }
 
 impl<App: CtkApp> UiLoop<App> {
@@ -1171,6 +1173,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         let now_ns = self.shared.now_ns();
         let _ = self.dispatch_due_timer(now_ns);
         self.shared.ui.set_menu_live(self.app.menu_live());
+        self.dirty.rebuild |= ctk::async_results::take_invalidation();
     }
 
     fn now_ns(&self) -> u64 {
@@ -1203,6 +1206,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             self.shared.ui.set_menu_live(self.app.menu_live());
         }
         let mut dirty = std::mem::take(&mut self.dirty);
+        dirty.rebuild |= ctk::async_results::take_invalidation();
         let latest_input_ns = std::mem::take(&mut self.latest_input_ns);
         if self.app.set_accessibility_active(self.a11y.is_active()) {
             self.accessible_from = self.scene_seq.wrapping_add(1).max(1);
@@ -1254,6 +1258,10 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             }
             if built.a11y_changed {
                 dirty.a11y = true;
+            }
+            if ctk::async_results::take_invalidation() {
+                self.dirty.rebuild = true;
+                self.async_rewake = true;
             }
         }
 
@@ -1373,6 +1381,9 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         let mut next = NextWake::after(now_ns);
         if let Some(deadline_ns) = self.app.next_timer_ns() {
             next.at(deadline_ns);
+        }
+        if std::mem::take(&mut self.async_rewake) {
+            next.at(now_ns);
         }
         next
     }

@@ -100,6 +100,7 @@ impl<'a, 'frame, C: Component> BuildInputs<'a, 'frame, C> {
 
 struct CacheInputs<C: Component> {
     reads: Vec<ReadCheck<C>>,
+    results: Vec<crate::async_results::ResultRead>,
     reusable: bool,
     interaction: Vec<(C::Key, u64)>,
     viewport: [f32; 2],
@@ -1133,15 +1134,16 @@ impl<C: Component> Components<C> {
             let retained = !rebuild(&key);
             let hit = !missing_a11y && cache.key.as_ref().is_some_and(|input|
                 input.viewport == viewport && input.scale == scale && input.font_epoch == font_epoch
-                    && !interaction_changed && (retained || (can_reuse && input.reusable && input.reads.iter().all(|check| check(ctx)))));
+                    && !interaction_changed && input.results.iter().all(crate::async_results::ResultRead::unchanged)
+                    && (retained || (can_reuse && input.reusable && input.reads.iter().all(|check| check(ctx)))));
             if !hit {
-                let mut checks = cache.key.take().map_or_else(Vec::new, |input| input.reads);
+                let (mut checks, results) = cache.key.take().map_or_else(Default::default, |input| (input.reads, input.results));
                 checks.clear();
                 let mut inputs = BuildInputs { context: ctx, checks: &mut checks, reusable: true, verify: false };
                 let mut builder = SubtreeBuilder::new(viewport, scale, declares_a11y, interaction.snapshot(focus, |lane| self.dispatcher.shows_press_in(lane)), self.corner_curve);
                 transitions.borrow_mut().set_current_owner(Some(key.clone()));
                 let mut paint = PaintCtx::from_builder(&mut builder).with_mounts(&self.mounts).with_transitions(transitions, now_ns);
-                component.build(&mut inputs, &mut paint);
+                let results = crate::async_results::recording_reads(results, || component.build(&mut inputs, &mut paint));
                 transitions.borrow_mut().set_current_owner(None);
                 let reusable = can_reuse && inputs.reusable;
                 let mut product = builder.finish_owned(cache.subtree.revision, key.clone());
@@ -1151,9 +1153,10 @@ impl<C: Component> Components<C> {
                     product.revision = product.revision.wrapping_add(1);
                     cache.subtree = product;
                 }
-                cache.key = Some(CacheInputs { reads: checks, reusable, viewport, scale, font_epoch,
+                cache.key = Some(CacheInputs { reads: checks, results, reusable, viewport, scale, font_epoch,
                     interaction: interaction.read_owners(&key, &cache.subtree) });
             } else {
+                if let Some(input) = &cache.key { crate::async_results::forward(&input.results); }
                 #[cfg(debug_assertions)]
                 if verify && !retained {
                     let mut checks = Vec::new();

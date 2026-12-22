@@ -8465,6 +8465,49 @@ mod tests {
     }
 
     #[test]
+    fn swatches_in_flight_when_the_drawing_tab_changes_are_handed_back_to_the_ui() {
+        let (dir, roots) = temp_roots("tab-switch-swatches");
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().gallery.state.listed
+        }));
+        create_named_drawing(&mut owner, "First", None);
+        let first_tab = owner.runtime().drawing_tabs.selected();
+        create_named_drawing(&mut owner, "Second", None);
+        let _ = owner.ui_messages();
+        let swatch = layer_core::DefaultBrushPreset::Pencil as u32;
+        owner.send(OwnerMsg::RequestBrushSwatches(vec![(swatch, None)]));
+        owner.send(OwnerMsg::SelectDrawingTab(first_tab.to_string()));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected() == first_tab));
+        let handed_back: Vec<u32> = owner.ui_messages().into_iter().flat_map(|msg| match msg {
+            UiMsg::App(CapyUiEvent::BrushSwatchesCancelled(ids), _) => ids,
+            _ => Vec::new(),
+        }).collect();
+        assert_eq!(handed_back, [swatch]);
+
+        let second_tab = owner.runtime().drawing_tabs.order().iter().find(|tab| **tab != first_tab).expect("second tab").to_string();
+        let deferred = layer_core::DefaultBrushPreset::Marker as u32;
+        owner.hold_lane("capy-pixels", true);
+        owner.send(OwnerMsg::RequestBrushSwatches(vec![(deferred, None)]));
+        owner.turn();
+        owner.send(OwnerMsg::Pointer { id: 1, phase: layer_ui::ContactPhase::Down, button: layer_ui::PointerButton::Primary, position_physical: [600.0, 400.0], time_ns: 1_000_000 });
+        owner.turn();
+        assert!(owner.session().engine().has_active_stroke(), "the stroke is under way while the swatch decodes");
+        owner.hold_lane("capy-pixels", false);
+        assert!(settle_until(&mut owner, |owner| !owner.runtime().thumbnails.deferred_uploads.is_empty()), "the decoded swatch waits for the stroke");
+        let _ = owner.ui_messages();
+        owner.send(OwnerMsg::SelectDrawingTab(second_tab.clone()));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected().to_string() == second_tab));
+        let handed_back: Vec<u32> = owner.ui_messages().into_iter().flat_map(|msg| match msg {
+            UiMsg::App(CapyUiEvent::BrushSwatchesCancelled(ids), _) => ids,
+            _ => Vec::new(),
+        }).collect();
+        assert_eq!(handed_back, [deferred], "a swatch upload the tab change drops goes back to the UI");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn switching_drawing_tabs_publishes_selected_tab_while_new_canvas_frame_is_pending() {
         let (dir, roots) = temp_roots("tab-switch-immediate");
         let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));

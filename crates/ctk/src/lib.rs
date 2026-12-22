@@ -2,6 +2,7 @@
 
 pub mod a11y;
 pub mod anim;
+pub mod async_results;
 pub mod component;
 pub mod coords;
 pub mod dispatch;
@@ -38,6 +39,7 @@ pub use contact_gestures::{
     Phase as GesturePhase, Policy as GesturePolicy,
 };
 pub use contact_gestures::{EdgeAxes, EdgeGrab, EdgeGrabProgress, EdgeReach, inward_edge_reach, outward_edge_reach};
+pub use async_results::{AsyncResult, AsyncResults};
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
 pub use settle::{DragGlide, DragSettle, DragVelocity, EdgeBackStep, EdgeBackTrack, EdgeReveal, GlideSpec, ReleaseHandoff, SettleSpec, SnapPoints, SwipeStep};
 pub use drag::{

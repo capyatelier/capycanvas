@@ -559,12 +559,15 @@ impl ThumbnailUploadQueue {
         }
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self) -> Vec<u32> {
         self.pending.clear();
         self.deferred.clear();
         self.uploaded.clear();
-        self.deferred_uploads.clear();
         self.last_submit_ns = 0;
+        self.deferred_uploads.drain(..).filter_map(|msg| match msg {
+            CompMsg::UploadTexture { key, .. } if key.namespace == layer_ui_app::TextureNamespace::BrushSwatch.id() => Some(key.id as u32),
+            _ => None,
+        }).collect()
     }
 
     fn enqueue(&mut self, reqs: Vec<(u64, u64, bool)>) {
@@ -3007,12 +3010,15 @@ impl OwnerRuntime {
         self.live_edit_dabs.reset_session();
         self.brush_preview.invalidate();
         self.brush_pad.invalidate();
-        self.brush_textures.reset_renderer();
+        let mut cancelled = self.brush_textures.reset_renderer();
+        cancelled.extend(self.thumbnails.clear());
+        if !cancelled.is_empty() {
+            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::BrushSwatchesCancelled(cancelled), Delivery::Inline));
+        }
         if let Ok(resized) = self.session.set_viewport(self.logical_viewport(), self.physical_extent()) {
             self.session.defer_publication(resized);
         }
         let _ = self.session.set_touch_policy(session_touch_policy(&self.system, self.scale.factor()));
-        self.thumbnails.clear();
         self.last_panel_batch = None;
         self.deferred_ui_snapshot = false;
         self.last_ui_notify_slot = 0;
@@ -13832,7 +13838,7 @@ mod tests {
         let snap_a = Arc::new(owner.runtime().snapshot.clone());
         let mut host = WorkspaceHost::new();
         host.set_reduced_motion(true);
-        host.set_proof_texture_ready(true);
+        host.set_proof_texture_ready();
         let mut now = 10_000_000u64;
         host.update_snapshot(snap_a, now);
         let _ = host.build_scene(viewport, 1.0, Some(true), now);

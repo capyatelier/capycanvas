@@ -583,7 +583,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         out
     });
     inputs.publish((mount, parts, tile_requests), |ctx, (mount, parts, tile_requests)| {
-        ctx.state().requested_tile_images.borrow_mut().extend(tile_requests);
+        ctx.state().demand.borrow_mut().requested_tile_images.extend(tile_requests);
         ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
     });
 }

@@ -637,6 +637,10 @@ impl Component for CapyComponent {
                 theme.paint_window_outline(out, viewport, chrome.outer_corner_radius, chrome.control_shape);
             }
         }
+        inputs.publish(self.key(), |ctx, key| {
+            let demand = std::mem::take(&mut *ctx.state().demand.borrow_mut());
+            ctx.state().retained_demand.borrow_mut().insert(key, demand);
+        });
     }
     #[cfg(debug_assertions)]
     fn verify_cached(&self, inputs: &mut BuildInputs<'_, '_>, out: &mut crate::retained::CapyPaintCtx<'_>) -> bool {
@@ -1073,17 +1077,17 @@ pub(crate) fn update_snapshot(
                     state.transition_hero_presented = None;
                     state.transition_hero_whole = state
                         .gallery_live_textures
-                        .get(&hero_key)
+                        .peek(&hero_key)
                         .copied()
-                        .or_else(|| state.gallery_thumbs.get(&hero_key).map(|(_, tex, _)| *tex));
+                        .or_else(|| state.gallery_thumbs.peek(&hero_key).map(|(_, tex, _)| *tex));
                 } else if state.transition_hero_whole != Some(live_whole_slot)
                     && state.transition_hero_presented.map(|(tex, _)| tex) != Some(live_presented_slot)
                 {
                     state.transition_hero_whole = state
                         .gallery_live_textures
-                        .get(&flown_key)
+                        .peek(&flown_key)
                         .copied()
-                        .or_else(|| state.gallery_thumbs.get(&flown_key).map(|(_, tex, _)| *tex));
+                        .or_else(|| state.gallery_thumbs.peek(&flown_key).map(|(_, tex, _)| *tex));
                 }
                 let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, already_open);
                 let press_scale = components.press_scale_at(&ComponentKey::Gallery, ("gallery-item", hero_key), now_ns);
@@ -1116,9 +1120,9 @@ pub(crate) fn update_snapshot(
                         state.transition_hero_presented = None;
                         state.transition_hero_whole = state
                             .gallery_live_textures
-                            .get(&hero_key)
+                            .peek(&hero_key)
                             .copied()
-                            .or_else(|| state.gallery_thumbs.get(&hero_key).map(|(_, tex, _)| *tex));
+                            .or_else(|| state.gallery_thumbs.peek(&hero_key).map(|(_, tex, _)| *tex));
                     }
                 }
                 let at_slot_zero = active.is_some_and(|active_ref| {
@@ -1542,12 +1546,6 @@ pub(crate) fn build_scene_inner(
     let expansion = if repaint.is_some() { state.layout.expansion.clone() } else {
         effective_layout.and_then(|layout| state.expansion.presented(layout, &theme, viewport, now_ns))
     };
-    let document_stand_in_texture = snapshot.as_deref()
-        .and_then(|s| s.gallery.active_drawing.as_ref())
-        .map(crate::textures::gallery_thumb_key)
-        .filter(|&k| k != 0)
-        .and_then(|k| state.gallery_live_textures.get(&k).copied().or_else(|| state.gallery_thumbs.get(&k).map(|(_, tex, _)| *tex)))
-        .or(state.transition_hero_whole);
     let mut splice_moved = Vec::new();
     if components.has_capture() {
         if let Some(resolved) = resolved_owned.as_deref().or(state.layout.resolved.as_deref())
@@ -1664,7 +1662,7 @@ pub(crate) fn build_scene_inner(
         zen_effect, zen_fading, zen_hidden, launch, optimistic_sdr, viewport, usable_viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
         gallery, gallery_effect, gallery_sidebar_progress, gallery_chrome_progress, gallery_sidebar_width, canvas_chrome, canvas_chrome_effect,
-        canvas_chrome_moving: switch_sample.has_layout_motion(), document_stand_in_texture,
+        canvas_chrome_moving: switch_sample.has_layout_motion(),
         transition_backdrop, transition_backdrop_fill,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_backing,
         settings_bar,
@@ -1697,6 +1695,7 @@ pub(crate) fn build_scene_inner(
             _ => (None, None),
         };
         if let Some(out) = panel_out { output.merge_from(out, tr, inventory.as_deref_mut()); }
+        if let Some(demand) = state.retained_demand.borrow().get(&comp.key()) { output.merge_from(demand, tr, None); }
         if let Some((group, allocation)) = tab_allocation {
             DockTabSnapshot::publish(&mut tabs, group, allocation);
             live_tab_groups.push(group);
@@ -1704,6 +1703,8 @@ pub(crate) fn build_scene_inner(
         damage.record_subtree(comp.key(), subtree, tr, &CAPY_METRICS.elevation, CAPY_METRICS.dirty_expand_pad);
     });
 
+    state.retained_demand.get_mut().retain(|key, _| components.mounts().get(key).is_some());
+    output.merge_from(&std::mem::take(state.demand.get_mut()), [0.0; 2], None);
     DockTabSnapshot::retain_live(&mut tabs, &live_tab_groups);
     state.workspace.tabs.finish_frame();
     let parts = crate::targets::ScenePartTables(state.parts_builder.snapshot());
@@ -1730,38 +1731,15 @@ pub(crate) fn build_scene_inner(
     state.panels.sync_pending_reveals();
     let revealed = state.command_search.sync_reveal();
     state.apply_update(components, revealed, &mut unmount_out);
-    for req in state.requested_tile_images.borrow_mut().drain(..) {
-        if !output.requested_tile_images.iter().any(|existing| existing.key() == req.key()) {
-            output.requested_tile_images.push(req);
-        }
-    }
+    let mut tile_keys = std::collections::HashSet::new();
+    output.requested_tile_images.retain(|req| tile_keys.insert(req.key()));
     let mut scroll_damage = Vec::new();
     if let Some(snap) = snapshot.as_deref() {
-        for id in state.requested_brush_swatches.borrow_mut().drain(..) {
-            if state.panels.shared.brush_swatch_needs_request(id, snap.brush.toolbar_context_generation)
-                && !output.requested_brush_swatches.contains(&id)
-            {
-                output.requested_brush_swatches.push(id);
-            }
-        }
-        for id in state.requested_filter_previews.borrow_mut().drain(..) {
-            if !output.requested_filter_previews.contains(&id) {
-                output.requested_filter_previews.push(id);
-            }
-        }
-        for id in snap.bubbles.iter().flat_map(|b| b.view.brush_previews()) {
-            if state.panels.shared.brush_swatch_needs_request(id, snap.brush.toolbar_context_generation)
-                && !output.requested_brush_swatches.contains(&id)
-            {
-                output.requested_brush_swatches.push(id);
-            }
-        }
-        if !output.requested_brush_swatches.is_empty() {
-            state.panels.mark_brush_swatches_requested(
-                &output.requested_brush_swatches,
-                snap.brush.toolbar_context_generation,
-            );
-        }
+        output.requested_brush_swatches.extend(snap.bubbles.iter().flat_map(|b| b.view.brush_previews()));
+        let mut swatches = std::collections::HashSet::new();
+        output.requested_brush_swatches.retain(|&id| {
+            swatches.insert(id) && state.panels.shared.brush_swatch_needs_request(id, snap.brush.toolbar_context_generation)
+        });
         match output.waveform_request.as_ref() {
             None => state.panels.shared.desired_waveform_key = None,
             Some(demand) => if let Some(source) = demand.live() {

@@ -4,12 +4,12 @@ pub mod sizes; pub mod stats; pub mod tool_set; pub mod tool_settings; pub mod t
 mod text_input;
 mod gradient;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use accesskit::NodeId;
 use ctk::{
-    ImeCursorState, ImeEvent, TextField, KeyModifiers, KeyPress, LongPressEvent, MountId,
+    AsyncResult, AsyncResults, ImeCursorState, ImeEvent, TextField, KeyModifiers, KeyPress, LongPressEvent, MountId,
     MountRegistry, NumericControlAction, NumericControlsUpdate, PointerEvent,
     PointerPhase, ScrollAreaKey, ScrollHitOffset, ScrollView, SecondaryClickEvent,
     SliderGroup, SliderHit, Update, controls_revision, hash_key,
@@ -510,21 +510,19 @@ pub fn handle_scrollbar_pointer(
 struct BrushSwatchImage { revision: u64, texture: u64, width: u32, height: u32 }
 
 #[derive(Default)]
-struct BrushSwatch { image: Option<BrushSwatchImage>, generation: Option<u64> }
-
-#[derive(Default)]
 pub struct PanelSharedData {
-    pub layer_thumbnails: HashMap<(u64, bool), (u64, u64)>,
-    brush_swatches: HashMap<u32, BrushSwatch>,
-    pub toolbar_stamp: Option<(u64, u32, u32, f32, f32)>,
-    pub filter_preview_textures: HashMap<u64, u64>,
-    pub waveform_texture: Option<(u64, u64, u32, u32)>,
+    pub layer_thumbnails: AsyncResults<(u64, bool), (u64, u64)>,
+    brush_swatches: AsyncResults<u32, BrushSwatchImage>,
+    brush_request_generations: HashMap<u32, u64>,
+    pub toolbar_stamp: AsyncResult<(u64, u32, u32, f32, f32)>,
+    pub filter_preview_textures: AsyncResults<u64, u64>,
+    pub waveform_texture: AsyncResult<(u64, u64, u32, u32)>,
     pub desired_waveform_key: Option<u64>,
-    pub proof_texture_ready: bool,
+    pub proof_texture: AsyncResult<()>,
 }
 
 impl PanelSharedData {
-    fn resident_brush_swatch(&self, id: u32) -> Option<BrushSwatchImage> { self.brush_swatches.get(&id)?.image }
+    fn resident_brush_swatch(&self, id: u32) -> Option<BrushSwatchImage> { self.brush_swatches.get(&id).copied() }
     pub(crate) fn brush_swatch(&self, id: u32) -> Option<BrushSwatchTexture> {
         let texture = self.resident_brush_swatch(id)?.texture;
         Some(if id < layer_ui::OWN_BRUSH_FIRST {
@@ -533,9 +531,10 @@ impl PanelSharedData {
             BrushSwatchTexture::Mask(texture)
         })
     }
-    pub(crate) fn brush_swatch_revision(&self, id: u32) -> Option<u64> { self.resident_brush_swatch(id).map(|i| i.revision) }
+    pub(crate) fn brush_swatch_revision(&self, id: u32) -> Option<u64> { self.brush_swatches.peek(&id).map(|i| i.revision) }
     pub(crate) fn brush_swatch_needs_request(&self, id: u32, generation: u64) -> bool {
-        self.brush_swatches.get(&id).is_none_or(|slot| slot.image.is_none() || id >= layer_ui::OWN_BRUSH_FIRST && slot.generation != Some(generation))
+        self.brush_swatches.peek(&id).is_none()
+            || id >= layer_ui::OWN_BRUSH_FIRST && self.brush_request_generations.get(&id) != Some(&generation)
     }
     pub fn filter_preview_texture(&self, id: &str) -> Option<u64> {
         self.filter_preview_textures.get(&ctk::hash_key(id)).copied()
@@ -1122,45 +1121,37 @@ impl PanelRegistry {
     pub(crate) fn set_inline_rename_text_for(&mut self, mount: MountId, text: &str) {
         if self.rename_owner == Some(mount) { self.set_inline_rename_text(text); }
     }
-    pub fn set_layer_thumbnail(&mut self, id: u64, mask: bool, rev: u64, tex: u64) -> bool {
-        self.shared.layer_thumbnails.insert((id, mask), (rev, tex)) != Some((rev, tex))
+    pub fn set_layer_thumbnail(&mut self, id: u64, mask: bool, rev: u64, tex: u64) {
+        self.shared.layer_thumbnails.insert((id, mask), (rev, tex));
     }
-    pub fn set_proof_texture_ready(&mut self, ready: bool) -> bool {
-        std::mem::replace(&mut self.shared.proof_texture_ready, ready) != ready
+    pub fn set_proof_texture_ready(&mut self) {
+        self.shared.proof_texture.set(Some(()));
     }
-    pub fn set_toolbar_stamp(&mut self, stamp: Option<(u64, u32, u32, f32, f32)>) -> bool {
-        std::mem::replace(&mut self.shared.toolbar_stamp, stamp) != stamp
+    pub fn set_toolbar_stamp(&mut self, stamp: Option<(u64, u32, u32, f32, f32)>) {
+        self.shared.toolbar_stamp.set(stamp);
     }
-    pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32, bubble_uses: impl Fn(u32) -> bool) -> bool {
-        let mut evicted_bubble = false;
-        self.shared.brush_swatches.retain(|&other, slot| {
-            if other == id { return true; }
-            slot.image.is_some_and(|image| {
-                if image.texture != tex { return true; }
-                evicted_bubble |= bubble_uses(other);
-                false
-            })
+    pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) {
+        let (swatches, claimed) = (&mut self.shared.brush_swatches, &mut self.shared.brush_request_generations);
+        swatches.retain(|&other, image| {
+            let kept = other == id || image.texture != tex;
+            if !kept { claimed.remove(&other); }
+            kept
         });
-        let next = BrushSwatchImage { revision: rev, texture: tex, width, height };
-        let changed = self.shared.brush_swatches.entry(id).or_default().image.replace(next) != Some(next);
-        evicted_bubble || (changed && (bubble_uses(id) || self.instances.values().any(|i| panel_uses_brush_swatches(i.panel))))
+        swatches.insert(id, BrushSwatchImage { revision: rev, texture: tex, width, height });
     }
-    pub fn mark_brush_swatches_requested(&mut self, ids: &[u32], generation: u64) {
-        for &id in ids { self.shared.brush_swatches.entry(id).or_default().generation = Some(generation); }
+    pub fn claim_brush_swatch_requests(&mut self, requests: &mut Vec<u32>, generation: u64) {
+        let demanded: HashSet<u32> = requests.iter().copied().collect();
+        let (claimed, resident) = (&mut self.shared.brush_request_generations, &self.shared.brush_swatches);
+        claimed.retain(|id, _| demanded.contains(id) || resident.peek(id).is_some());
+        requests.retain(|id| claimed.get(id) != Some(&generation));
+        for &id in requests.iter() { claimed.insert(id, generation); }
     }
-    pub fn set_waveform_texture(&mut self, rev: u64, tex: u64, width: u32, height: u32) -> bool {
-        if self.shared.desired_waveform_key != Some(rev) {
-            return false;
-        }
-        let next = Some((rev, tex, width, height));
-        let changed = std::mem::replace(&mut self.shared.waveform_texture, next) != next;
-        let has_consumer = self.instances.values().any(|i| i.panel == Panel::Waveform);
-        changed && has_consumer
+    pub fn release_brush_swatch_claims(&mut self, ids: &[u32]) {
+        for id in ids { self.shared.brush_request_generations.remove(id); }
     }
-}
-
-fn panel_uses_brush_swatches(panel: Panel) -> bool {
-    matches!(panel, Panel::Brushes | Panel::Tools | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_))
+    pub fn set_waveform_texture(&mut self, rev: u64, tex: u64, width: u32, height: u32) {
+        if self.shared.desired_waveform_key == Some(rev) { self.shared.waveform_texture.set(Some((rev, tex, width, height))); }
+    }
 }
 
 pub(crate) const STREAM_PHONE_SLIDER: u64 = 1;

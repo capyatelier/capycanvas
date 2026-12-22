@@ -824,3 +824,63 @@ fn g23_ui_owner_and_proxy_never_run_asset_cpu_work_or_sync_pipelines() {
         assert_eq!(asset_or_sync_pipeline_calls(allowed), 0, "{allowed}");
     }
 }
+
+const ASYNC_RESULT_WORDS: [&str; 13] = ["texture", "textures", "thumb", "thumbs", "thumbnail", "thumbnails", "swatch", "swatches", "image", "images", "stamp", "stamps", "pad"];
+
+fn untracked_async_result_store(line: &str) -> usize {
+    let field = line.trim_start_matches("pub(crate) ").trim_start_matches("pub ");
+    let Some((name, ty)) = field.split_once(": ") else { return 0 };
+    let ty = ty.trim_start_matches("std::collections::").trim_start_matches("RefCell<").trim_start_matches("std::collections::");
+    let map = ["HashMap<", "BTreeMap<"].iter().any(|kind| ty.starts_with(kind));
+    usize::from(map && !name.contains([' ', '(', '.', '=']) && name.split('_').any(|word| ASYNC_RESULT_WORDS.contains(&word)))
+}
+
+fn async_result_copy_or_readiness_field(line: &str) -> usize {
+    let field = line.trim_start_matches("pub(crate) ").trim_start_matches("pub ");
+    let Some((name, ty)) = field.split_once(": ") else { return 0 };
+    if name.contains([' ', '(', '.', '=', ',']) || !name.split('_').any(|word| ASYNC_RESULT_WORDS.contains(&word)) { return 0 }
+    let copied_id = ["Option<u64>", "Option<(u64", "Cell<Option<u64>>"].iter().any(|kind| ty.starts_with(kind));
+    usize::from(copied_id || name.ends_with("_ready") && ty.starts_with("bool"))
+}
+
+fn untracked_async_result_reads(line: &str) -> usize { count(line, &[".peek(&"]) }
+
+#[test]
+fn g24_async_results_reach_the_ui_through_ctk_async_results() {
+    let found = scan_in(&APP_AND_KIT, untracked_async_result_store);
+    assert!(found.is_empty(), "G24 keep textures, thumbnails, swatches, images and stamps that arrive from jobs in ctk::AsyncResults, \
+        so every component that paints one is rebuilt when it arrives: {found:?}");
+    for planted in ["pub layer_thumbnails: HashMap<(u64, bool), (u64, u64)>,", "brush_swatches: HashMap<u32, BrushSwatch>,",
+        "pub(crate) gallery_thumbs: std::collections::HashMap<u64, (u64, u64, [u32; 2])>,", "images: RefCell<HashMap<u64, u64>>,"] {
+        assert_eq!(untracked_async_result_store(planted), 1, "{planted}");
+    }
+    for allowed in ["pub layer_thumbnails: ctk::AsyncResults<(u64, bool), (u64, u64)>,", "brush_request_generations: HashMap<u32, u64>,",
+        "pub texture_id: Option<u64>,", "let images: HashMap<u64, u64> = HashMap::new();"] {
+        assert_eq!(untracked_async_result_store(allowed), 0, "{allowed}");
+    }
+    assert_allowed("G24 copied async result IDs and readiness flags", scan_in(&APP_AND_KIT, async_result_copy_or_readiness_field), &[
+        ("layer-ui-app/src/panel_ctx.rs", 1, "the navigator stand-in, resolved inside tracked panel paint"),
+        ("layer-ui-app/src/panels/palettes.rs", 1, "a colour swatch ID, not a texture"),
+        ("layer-ui-kit/src/components/brush_slider.rs", 1, "paint spec filled during tracked paint"),
+        ("layer-ui-kit/src/components/charts.rs", 4, "paint specs filled during tracked paint"),
+        ("layer-ui-kit/src/components/form.rs", 2, "tile paint spec and its image key"),
+        ("layer-ui-kit/src/components/header/overlays.rs", 1, "paint spec filled during tracked paint"),
+        ("layer-ui-kit/src/components/header/phone.rs", 1, "paint spec filled during tracked paint"),
+        ("layer-ui-kit/src/components/layer_row.rs", 2, "paint spec and paint arguments filled during tracked paint"),
+    ]);
+    for planted in ["pub(crate) proof_texture_ready: bool,", "pub(crate) document_stand_in_texture: Option<u64>,", "swatch_texture: Cell<Option<u64>>,",
+        "pub stamp_texture: Option<(u64, u32, u32, f32, f32)>,"] {
+        assert_eq!(async_result_copy_or_readiness_field(planted), 1, "{planted}");
+    }
+    for allowed in ["pub proof_texture: AsyncResult<()>,", "pub(crate) glass_ready: bool,", "let thumb: Option<u64> = None;"] {
+        assert_eq!(async_result_copy_or_readiness_field(allowed), 0, "{allowed}");
+    }
+    assert_allowed("G24 untracked async result reads", scan_in(&APP_AND_KIT, untracked_async_result_reads), &[
+        ("layer-ui-app/src/gallery.rs", 3, "canvas size and the open flight's picture, a snapshot declared in the hero frame key"),
+        ("layer-ui-app/src/host.rs", 2, "filter preview demand bookkeeping and the gallery thumb match check"),
+        ("layer-ui-app/src/panels/mod.rs", 2, "swatch revision and request bookkeeping"),
+        ("layer-ui-app/src/scene.rs", 6, "the transition hero picture, a snapshot declared in the hero frame key"),
+    ]);
+    assert_eq!(untracked_async_result_reads("self.state.gallery_thumbs.peek(&key).map(|(_, tex, _)| *tex)"), 1);
+    assert_eq!(untracked_async_result_reads("while let Some(next) = chars.peek() {"), 0);
+}

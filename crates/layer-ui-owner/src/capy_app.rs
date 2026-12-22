@@ -154,6 +154,7 @@ pub enum CapyUiEvent {
     TransitionHeroPending(bool),
     CanvasReady,
     GlassReady(bool),
+    BrushSwatchesCancelled(Vec<u32>),
     SnapScreenSwitch,
     SheetEdge(layer_ui::SheetEdgeSample),
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
@@ -1303,29 +1304,23 @@ impl CtkApp for CapyCtkApp {
                 NotifyOutcome::default()
             }
             AppEvent::TextureReady { key, texture_id } => {
-                let changed = match TextureNamespace::of(key.namespace) {
+                match TextureNamespace::of(key.namespace) {
                     Some(TextureNamespace::GalleryThumb) => self.host.set_gallery_thumb(
                         key.id, key.revision, texture_id, [(key.sub_id >> 32) as u32, key.sub_id as u32],
                     ),
                     Some(TextureNamespace::BrushStamp) if key.id == self.preview_token => {
                         let extent = f32::from_bits((key.sub_id >> 32) as u32);
                         let view_scale = f32::from_bits(key.sub_id as u32);
-                        let mut changed = false;
                         if self.preview_targets.0 {
-                            changed |= self.host.set_toolbar_stamp(Some((texture_id, (key.revision >> 32) as u32, key.revision as u32, extent, view_scale)));
+                            self.host.set_toolbar_stamp(Some((texture_id, (key.revision >> 32) as u32, key.revision as u32, extent, view_scale)));
                         }
                         if let Some(id) = self.preview_targets.1 {
-                            changed |= self.host.set_stamp_preview(id, Some((texture_id, extent)));
+                            self.host.set_stamp_preview(id, Some((texture_id, extent)));
                         }
-                        changed
                     }
-                    Some(TextureNamespace::BrushStamp) => false,
                     Some(TextureNamespace::StrokePad) if Some(key.id) == self.pad_token => self.host.set_brush_pad(Some(texture_id)),
-                    Some(TextureNamespace::StrokePad) => false,
                     Some(TextureNamespace::FilterPreview) => {
-                        let changed = self.host.set_filter_preview_texture(key.id, texture_id);
-                        self.filter_preview_dirty |= changed;
-                        changed
+                        self.filter_preview_dirty |= self.host.set_filter_preview_texture(key.id, texture_id);
                     }
                     Some(TextureNamespace::LayerThumb) => self.host.set_layer_thumbnail(
                         key.id,
@@ -1333,10 +1328,10 @@ impl CtkApp for CapyCtkApp {
                         key.revision,
                         texture_id,
                     ),
-                    Some(TextureNamespace::ProofDial) => self.host.set_proof_texture_ready(true),
+                    Some(TextureNamespace::ProofDial) => self.host.set_proof_texture_ready(),
                     Some(TextureNamespace::TileImage) => {
                         self.tile_image_inflight.remove(&key.id);
-                        self.host.set_tile_image(key.id, texture_id)
+                        self.host.set_tile_image(key.id, texture_id);
                     }
                     Some(TextureNamespace::BrushSwatch) => self.host.set_brush_swatch(
                         key.id as u32, key.revision, texture_id, (key.sub_id >> 32) as u32, key.sub_id as u32,
@@ -1347,9 +1342,9 @@ impl CtkApp for CapyCtkApp {
                         (key.sub_id >> 32) as u32,
                         key.sub_id as u32,
                     ),
-                    _ => false,
-                };
-                NotifyOutcome::rebuild(changed)
+                    _ => {}
+                }
+                NotifyOutcome::default()
             }
             AppEvent::ScrollOffsetSync { key, offset_y } => {
                 let changed = self.host.sync_scroll_offset(key, offset_y);
@@ -1424,10 +1419,10 @@ impl CtkApp for CapyCtkApp {
                         let out = self.host.dispatch_menu_action(action, now_ns);
                         return NotifyOutcome::from(self.convert_outcome(out, now_ns));
                     }
-                    CapyUiEvent::GalleryLiveTexture { key, texture } => AppDirty {
-                        rebuild: self.host.set_gallery_live_texture(key, texture),
-                        ..Default::default()
-                    },
+                    CapyUiEvent::GalleryLiveTexture { key, texture } => {
+                        self.host.set_gallery_live_texture(key, texture);
+                        AppDirty::default()
+                    }
                     CapyUiEvent::TransitionHeroPresented(presented) => AppDirty {
                         rebuild: self.host.set_transition_hero_presented(presented),
                         ..Default::default()
@@ -1444,6 +1439,10 @@ impl CtkApp for CapyCtkApp {
                         rebuild: self.host.note_canvas_ready(now_ns),
                         ..Default::default()
                     },
+                    CapyUiEvent::BrushSwatchesCancelled(ids) => {
+                        self.host.release_brush_swatch_claims(&ids);
+                        AppDirty { rebuild: true, ..Default::default() }
+                    }
                     CapyUiEvent::GlassReady(ready) => AppDirty {
                         rebuild: self.host.note_glass_ready(ready, now_ns),
                         ..Default::default()
@@ -1553,9 +1552,10 @@ impl CtkApp for CapyCtkApp {
             self.gallery_thumbs = thumbs;
             actions.push(CapyAction(OwnerMsg::RequestGalleryThumbs(self.gallery_thumbs.clone())));
         }
-        if !built.panels.requested_brush_swatches.is_empty() {
-            let requests = built.panels
-                .requested_brush_swatches
+        let mut swatches = built.panels.requested_brush_swatches;
+        self.host.claim_brush_swatch_requests(&mut swatches);
+        if !swatches.is_empty() {
+            let requests = swatches
                 .into_iter()
                 .map(|id| (id, self.host.resident_brush_swatch_rev(id)))
                 .collect();
@@ -1593,7 +1593,7 @@ impl CtkApp for CapyCtkApp {
         if self.filter_preview_dirty || self.filter_preview_demand.visible != visible {
             self.filter_preview_dirty = false;
             let demand = FilterPreviewDemand {
-                cached: visible.iter().filter(|id| self.host.filter_preview_texture(id).is_some()).cloned().collect(),
+                cached: visible.iter().filter(|id| self.host.has_filter_preview_texture(id)).cloned().collect(),
                 visible,
             };
             if demand != self.filter_preview_demand {
@@ -4209,39 +4209,102 @@ mod tests {
             Arc::new(CapyChrome::default()),
         );
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
-        let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
+        let shown = requested_swatches(app.build_scene([1400.0, 900.0], 1.0, 0));
+        let [a, b, ..] = shown[..] else { panic!("the scene shows two brush swatches: {shown:?}") };
 
-        let first = app.notify(AppEvent::TextureReady {
-            key: brush_swatch_key(1, 128, 32, 10),
+        let _ = ctk::async_results::take_invalidation();
+        let _ = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(a, 128, 32, 10),
             texture_id: TextureNamespace::BrushSwatch.texture_base(),
         });
-        assert!(first.dirty.rebuild);
-        let same = app.notify(AppEvent::TextureReady {
-            key: brush_swatch_key(1, 128, 32, 10),
+        assert!(ctk::async_results::take_invalidation(), "first");
+        let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
+        let _ = ctk::async_results::take_invalidation();
+        let _ = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(a, 128, 32, 10),
             texture_id: TextureNamespace::BrushSwatch.texture_base(),
         });
-        assert!(!same.dirty.rebuild);
-        let edited_same_size = app.notify(AppEvent::TextureReady {
-            key: brush_swatch_key(1, 128, 32, 11),
+        assert!(!ctk::async_results::take_invalidation(), "same");
+        let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
+        let _ = ctk::async_results::take_invalidation();
+        let _ = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(a, 128, 32, 11),
             texture_id: TextureNamespace::BrushSwatch.texture_base(),
         });
-        assert!(edited_same_size.dirty.rebuild);
-        let reused_slot = app.notify(AppEvent::TextureReady {
-            key: brush_swatch_key(2, 128, 32, 12),
+        assert!(ctk::async_results::take_invalidation(), "edited_same_size");
+        let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
+        let _ = ctk::async_results::take_invalidation();
+        let _ = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(b, 128, 32, 12),
             texture_id: TextureNamespace::BrushSwatch.texture_base(),
         });
-        assert!(reused_slot.dirty.rebuild);
-        let reuploaded_evicted = app.notify(AppEvent::TextureReady {
-            key: brush_swatch_key(1, 128, 32, 11),
+        assert!(ctk::async_results::take_invalidation(), "reused_slot");
+        let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
+        let _ = ctk::async_results::take_invalidation();
+        let _ = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(a, 128, 32, 11),
             texture_id: TextureNamespace::BrushSwatch.texture_base() + 1,
         });
-        assert!(reuploaded_evicted.dirty.rebuild);
+        assert!(ctk::async_results::take_invalidation(), "reuploaded_evicted");
+        let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
 
-        let wf_without_panel = app.notify(AppEvent::TextureReady {
+        let _ = ctk::async_results::take_invalidation();
+        let _ = app.notify(AppEvent::TextureReady {
             key: waveform_key(256, 256, k_data),
             texture_id: TextureNamespace::Waveform.texture_base(),
         });
-        assert!(!wf_without_panel.dirty.rebuild);
+        assert!(!ctk::async_results::take_invalidation(), "wf_without_panel");
+        let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
+    }
+
+    #[test]
+    fn phone_drawer_previews_delivered_through_notify_paint_on_the_next_frame() {
+        use layer_ui::{CommandId, DrawerPicker, Panel, PhoneAction, PhoneTileKind, ToolbarControl, UiAction, WorkspacePreset};
+        let viewport = [390.0, 844.0];
+        let (mut session, mut snap, mut seq) = measured_preset(viewport, Platform::Android, WorkspacePreset::Painter, 1.0);
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let tile = snap.phone_bar.as_deref().expect("phone bar").tiles.iter()
+            .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush }))
+            .map(|t| t.id).expect("brushes tile");
+        type Requested = fn(OwnerMsg) -> Vec<TextureKey>;
+        let journeys: [(&str, UiAction, Requested, u64); 3] = [
+            ("Brushes", UiAction::Phone { action: PhoneAction::ActivateTile { id: tile } }, |msg| match msg {
+                OwnerMsg::RequestBrushSwatches(requests) => requests.into_iter()
+                    .map(|(id, _)| brush_swatch_key(id, layer_ui_kit::components::controls::BrushSwatchTexture::BUNDLED_SIZE[0],
+                        layer_ui_kit::components::controls::BrushSwatchTexture::BUNDLED_SIZE[1], 1)).collect(),
+                _ => Vec::new(),
+            }, TextureNamespace::BrushSwatch.texture_base() + 3),
+            ("Filters", UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }, |msg| match msg {
+                OwnerMsg::SetFilterPreviewDemand(demand) => demand.visible.iter().map(|id| filter_preview_key(id)).collect(),
+                _ => Vec::new(),
+            }, TextureNamespace::FilterPreview.texture_base() + 3),
+            ("Layers", UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }, |msg| match msg {
+                OwnerMsg::RequestThumbnails(requests) => requests.into_iter().map(|(id, rev, mask)| layer_thumb_key(id, mask, rev)).collect(),
+                _ => Vec::new(),
+            }, TextureNamespace::LayerThumb.texture_base() + 3),
+        ];
+        let now = std::cell::Cell::new(1);
+        let frame = |app: &mut CapyCtkApp| { now.set(now.get() + 16_000_000); app.build_scene(viewport, 1.0, now.get()) };
+        for (journey, open, requested, texture) in journeys {
+            let c = session.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
+            seq += 1;
+            snap = snap.publish_session(&mut session, c, seq);
+            let c = session.dispatch(open).unwrap();
+            seq += 1;
+            snap = snap.publish_session(&mut session, c, seq);
+            let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: now.get() });
+            let wanted: Vec<TextureKey> = frame(&mut app).actions.into_iter().flat_map(|CapyAction(msg)| requested(msg)).collect();
+            assert!(!wanted.is_empty(), "{journey}: the open drawer asks for its previews");
+            let again: Vec<TextureKey> = frame(&mut app).actions.into_iter().flat_map(|CapyAction(msg)| requested(msg)).collect();
+            assert!(journey == "Layers" || !again.contains(&wanted[0]), "{journey}: a preview already asked for is not produced twice before it arrives");
+            let _ = ctk::async_results::take_invalidation();
+            let _ = app.notify(AppEvent::TextureReady { key: wanted[0], texture_id: texture });
+            assert!(ctk::async_results::take_invalidation(), "{journey}: the arriving preview asks for a frame");
+            let built = frame(&mut app);
+            assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == texture)),
+                "{journey}: the preview delivered through notify paints on the next frame without input");
+        }
     }
 
     #[test]
@@ -4260,11 +4323,12 @@ mod tests {
         let _ = app.build_scene([1400.0, 900.0], 1.0, 1);
         let token_a = app.pad_token.expect("pad token allocated for brush A");
         let tex_a = TextureNamespace::StrokePad.texture_base();
-        let ready_a = app.notify(AppEvent::TextureReady {
+        let _ = ctk::async_results::take_invalidation();
+        let _ = app.notify(AppEvent::TextureReady {
             key: TextureKey { namespace: TextureNamespace::StrokePad.id(), id: token_a, sub_id: 0, revision: 0 },
             texture_id: tex_a,
         });
-        assert!(ready_a.dirty.rebuild);
+        assert!(ctk::async_results::take_invalidation());
         let scene_a = app.build_scene([1400.0, 900.0], 1.0, 2);
         assert!(
             scene_a.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == tex_a)),
@@ -4283,17 +4347,19 @@ mod tests {
         let token_b = app.pad_token.expect("pad token allocated for brush B");
         assert_ne!(token_a, token_b);
 
-        let stale = app.notify(AppEvent::TextureReady {
+        let _ = ctk::async_results::take_invalidation();
+        let _ = app.notify(AppEvent::TextureReady {
             key: TextureKey { namespace: TextureNamespace::StrokePad.id(), id: token_a, sub_id: 0, revision: 0 },
             texture_id: tex_a,
         });
-        assert!(!stale.dirty.rebuild, "brush A's in-flight stroke mask must not land under brush B");
+        assert!(!ctk::async_results::take_invalidation(), "brush A's in-flight stroke mask must not land under brush B");
 
-        let fresh = app.notify(AppEvent::TextureReady {
+        let _ = ctk::async_results::take_invalidation();
+        let _ = app.notify(AppEvent::TextureReady {
             key: TextureKey { namespace: TextureNamespace::StrokePad.id(), id: token_b, sub_id: 0, revision: 0 },
             texture_id: tex_a + 1,
         });
-        assert!(fresh.dirty.rebuild, "brush B's stroke mask lands under brush B");
+        assert!(ctk::async_results::take_invalidation(), "brush B's stroke mask lands under brush B");
     }
 
     #[test]
@@ -4418,6 +4484,74 @@ mod tests {
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1_000_000_000 });
         let _ = app.build_scene(viewport, 1.0, 1_000_000_000);
         (app, snap)
+    }
+
+    fn requested_swatches(built: BuiltAppScene<CapyAction>) -> Vec<u32> {
+        built.actions.into_iter().flat_map(|CapyAction(msg)| match msg {
+            OwnerMsg::RequestBrushSwatches(requests) => requests.into_iter().map(|(id, _)| id).collect(),
+            _ => Vec::new(),
+        }).collect()
+    }
+
+    fn paints(built: &BuiltAppScene<CapyAction>, texture: u64) -> bool {
+        built.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == texture))
+    }
+
+    fn bundled_swatch(id: u32) -> TextureKey {
+        let [w, h] = layer_ui_kit::components::controls::BrushSwatchTexture::BUNDLED_SIZE;
+        brush_swatch_key(id, w, h, 1)
+    }
+
+    #[test]
+    fn swatches_first_shown_by_a_frame_snapped_for_a_press_are_asked_for_once_and_paint() {
+        use layer_ui::{ToolGroup, UiAction, gallery::ScreenMode};
+        let viewport = [1280.0, 860.0];
+        let (mut app, gallery) = single_drawing_app(viewport, ScreenMode::Gallery);
+        let (mut session, mut snap, seq) = measured_presentation_session(viewport);
+        snap.gallery = Arc::new(layer_ui::gallery::GalleryView { screen: ScreenMode::Canvas, ..(*gallery.gallery).clone() });
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 2_000_000_000 });
+        let opening = app.build_scene(viewport, 1.0, 2_000_000_000);
+        assert!(opening.animating);
+        let mut asked = requested_swatches(opening);
+        let tool = session.state().brush.tool;
+        let c = ToolGroup::ALL.into_iter().rev().filter(|group| group.tool() == tool)
+            .find_map(|group| session.dispatch(UiAction::SelectToolGroup { group }).ok()).expect("another group of the active tool");
+        let mut watercolor = snap.publish_session(&mut session, c, seq + 1);
+        watercolor.gallery = snap.gallery.clone();
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(watercolor), now_ns: 2_005_000_000 });
+        let _ = app.handle_input(AppInput::Pointer { phase: PointerPhase::Down, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
+            pos: [640.0, 430.0], viewport, modifiers: Default::default(), press_grant: None, presentation: None,
+            input_ns: 2_010_000_000, now_ns: 2_010_000_000, window_leave: false });
+        let next = requested_swatches(app.build_scene(viewport, 1.0, 2_020_000_000));
+        let shown = *next.iter().find(|id| !asked.contains(id)).expect("the frame after the snapped one asks for the swatches the snapped frame showed first");
+        asked.extend(next);
+        let texture = TextureNamespace::BrushSwatch.texture_base() + 7;
+        let _ = app.notify(AppEvent::TextureReady { key: bundled_swatch(shown), texture_id: texture });
+        let painted = app.build_scene(viewport, 1.0, 2_030_000_000);
+        assert!(paints(&painted, texture));
+        asked.extend(requested_swatches(painted));
+        asked.extend(requested_swatches(app.build_scene(viewport, 1.0, 2_040_000_000)));
+        assert_eq!(asked.iter().filter(|&&id| id == shown).count(), 1);
+    }
+
+    #[test]
+    fn a_shown_swatch_the_owner_drops_on_a_tab_change_is_asked_for_again_and_paints() {
+        let viewport = [1400.0, 900.0];
+        let (_session, snap, _) = measured_presentation_session(viewport);
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
+        let asked = requested_swatches(app.build_scene(viewport, 1.0, 1));
+        let shown = *asked.first().expect("the canvas shows brush swatches");
+        assert!(requested_swatches(app.build_scene(viewport, 1.0, 2)).is_empty());
+        let dropped = app.notify(AppEvent::Custom { query: CapyUiEvent::BrushSwatchesCancelled(asked.clone()), viewport, scale: 1.0, now_ns: 3 });
+        assert!(dropped.dirty.rebuild);
+        assert_eq!(requested_swatches(app.build_scene(viewport, 1.0, 4)), asked);
+        let texture = TextureNamespace::BrushSwatch.texture_base() + 7;
+        let _ = app.notify(AppEvent::TextureReady { key: bundled_swatch(shown), texture_id: texture });
+        let painted = app.build_scene(viewport, 1.0, 5);
+        assert!(paints(&painted, texture));
+        assert!(!requested_swatches(painted).contains(&shown));
     }
 
     #[test]

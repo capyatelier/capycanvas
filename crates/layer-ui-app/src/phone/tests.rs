@@ -10640,3 +10640,23 @@ fn steer37_landscape_preview_card_clears_sibling_rail_and_tapping_sibling_knob_s
         );
     }
 }
+
+#[test]
+fn a_reused_phone_drawer_keeps_asking_for_the_previews_it_shows() {
+    use layer_ui::DrawerPicker;
+    use crate::hit::{ComponentKey, DrawerId};
+    fn keeps_asking<K: PartialEq + std::fmt::Debug>(h: &mut PhoneHarness, open: UiAction, journey: &str, requested: impl Fn(&crate::BuiltScene) -> Vec<K>) {
+        h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+        h.apply([open]);
+        let wanted = requested(&h.frame());
+        assert!(!wanted.is_empty(), "{journey}: the drawer asks for previews");
+        let (idle, builds) = crate::tests::capture_mounted_builds(|| h.frame());
+        assert!(!builds.contains(&ComponentKey::Drawer(DrawerId::Phone)), "{journey}: an idle frame reuses the drawer: {builds:?}");
+        assert_eq!(requested(&idle), wanted, "{journey}: a reused drawer keeps asking for the previews it shows");
+    }
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    keeps_asking(&mut h, UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }, "Filters",
+        |built| built.panels.requested_filter_previews.clone());
+    keeps_asking(&mut h, UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }, "Layers",
+        |built| built.panels.requested_thumbnails.clone());
+}

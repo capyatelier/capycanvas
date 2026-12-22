@@ -68,9 +68,9 @@ impl BrushTextureUploads {
         Self { worker, owner, next_ticket: 0, swatches: HashMap::new(), previews: Default::default() }
     }
 
-    pub fn reset_renderer(&mut self) {
-        self.swatches.clear();
+    pub fn reset_renderer(&mut self) -> Vec<u32> {
         for slot in &mut self.previews { slot.set_token(slot.token); }
+        self.swatches.drain().map(|(id, _)| id).collect()
     }
 
     fn slot(&mut self, source: PreviewSource) -> &mut PreviewSlot { &mut self.previews[source as usize] }

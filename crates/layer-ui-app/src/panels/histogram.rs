@@ -42,9 +42,10 @@ fn paint_scope(ctx: &mut PanelContentContext<'_>, rects: ScopePanelRects, wavefo
     let chart_r = rects.chart;
     if waveform {
         let request = ctx.snapshot.waveform_request(ctx.theme.palette.dark);
-        let stand_in_tex = ctx.shared.waveform_texture.map(|(_, tex, ..)| tex);
+        let waveform_texture = ctx.shared.waveform_texture.get().copied();
+        let stand_in_tex = waveform_texture.map(|(_, tex, ..)| tex);
         let live_tex = request.as_ref().and_then(|source| {
-            ctx.shared.waveform_texture.filter(|(rev, ..)| *rev == source.revision).map(|(_, tex, ..)| tex)
+            waveform_texture.filter(|(rev, ..)| *rev == source.revision).map(|(_, tex, ..)| tex)
         });
         let tex = if ctx.paint.surface_in_motion() { stand_in_tex } else { live_tex };
         paint_waveform_chart(&mut ctx.paint, ctx.theme, chart_r, tex, &view.axis);

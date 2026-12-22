@@ -3020,7 +3020,7 @@ pub struct FormHost<I: Eq + Hash> {
     page: (u64, u8),
     rail_page: u64,
     direction: std::cmp::Ordering,
-    images: HashMap<u64, u64>,
+    images: ctk::AsyncResults<u64, u64>,
     scrubs: HashSet<I>,
     key_searches: HashSet<I>,
     key_searched: Option<I>,
@@ -3036,7 +3036,7 @@ impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
             fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), parent_scrolls: Vec::new(), drag: None, contact: None,
-            layer_scroll: page_scroll("form-layer", 0), strip_scroll: page_scroll("form-strip", 0), page: (0, 0), rail_page: 0, direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, swipe: None,
+            layer_scroll: page_scroll("form-layer", 0), strip_scroll: page_scroll("form-strip", 0), page: (0, 0), rail_page: 0, direction: std::cmp::Ordering::Equal, images: ctk::AsyncResults::default(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, swipe: None,
         }
     }
 }
@@ -3143,9 +3143,9 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
 
     pub fn image(&self, key: u64) -> Option<u64> { self.images.get(&key).copied() }
 
-    pub fn set_image(&mut self, key: u64, texture: u64) -> bool {
+    pub fn set_image(&mut self, key: u64, texture: u64) {
         self.images.retain(|other, existing| *other == key || *existing != texture);
-        self.images.insert(key, texture) != Some(texture)
+        self.images.insert(key, texture);
     }
     pub fn scroll(&self) -> &ScrollView { &self.scroll }
     pub fn scroll_views(&self) -> [&ScrollView; 3] { [&self.scroll, &self.layer_scroll, &self.strip_scroll] }

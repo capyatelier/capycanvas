@@ -4181,7 +4181,7 @@ fn proof_panel_stale_actions_and_mid_drag_ticks_do_not_mutate_another_document()
 
     let mut host = WorkspaceHost::new();
     host.set_reduced_motion(true);
-    host.set_proof_texture_ready(true);
+    host.set_proof_texture_ready();
     let mut now = 10 * MS;
     host.update_snapshot(snap_a, now);
     let _ = host.build_scene(viewport, 1.0, Some(true), now);

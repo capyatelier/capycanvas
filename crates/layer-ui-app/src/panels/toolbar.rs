@@ -513,7 +513,7 @@ fn paint_preview_overlay(
     show_bookmark: bool, bookmarked: bool, tile_style: layer_ui::TileStyle, axis: Axis,
     value: f32, handle_rect: Rect, strip_rect: Rect, opener: Rect, generation: u64,
 ) {
-    let stamp = ctx.shared.toolbar_stamp.map(|(id, w, h, extent, _)| {
+    let stamp = ctx.shared.toolbar_stamp.get().map(|&(id, w, h, extent, _)| {
         let camera = &ctx.snapshot.camera;
         let scale = (camera.viewport[0] as f32 / ctx.viewport[0]).max(f32::EPSILON);
         (id, w, h, extent, camera.zoom / scale)

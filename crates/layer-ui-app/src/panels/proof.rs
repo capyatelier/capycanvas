@@ -116,7 +116,7 @@ impl PanelModule for ProofPanel {
                     let Some(geom) = ParameterDialGeometry::new(dial_size) else { return };
                     let recipe = effective_proof_recipe(ctx);
                     let spec = ProofDialSpec {
-                        dial_rect, texture_id: crate::TextureNamespace::ProofDial.texture_base(), texture_ready: ctx.shared.proof_texture_ready,
+                        dial_rect, texture_id: crate::TextureNamespace::ProofDial.texture_base(), texture_ready: ctx.shared.proof_texture.get().is_some(),
                         sdr: recipe, reset_state: ctx.interaction_for(&PanelPart::ProofDial { size: dial_size, document_epoch }, None),
                     };
                     ctx.with_inventory(|paint, theme, record| paint_proof_dial(paint, theme, &geom, &spec, record));

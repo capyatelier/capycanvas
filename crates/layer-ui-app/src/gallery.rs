@@ -415,7 +415,7 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: 
         return;
     };
     let key = gallery_thumb_key(target);
-    let canvas_size = canvas_size.or_else(|| state.gallery_thumbs.get(&key).map(|(_, _, size)| *size));
+    let canvas_size = canvas_size.or_else(|| state.gallery_thumbs.peek(&key).map(|(_, _, size)| *size));
     let live_presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
     let live_whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
     let keep_live_hero = state.screen_switch.has_layout_motion()
@@ -424,8 +424,8 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: 
             || state.transition_hero_presented.map(|(tex, _)| tex) == Some(live_presented_slot));
     if !keep_live_hero {
         state.transition_hero_presented = None;
-        state.transition_hero_whole = state.gallery_live_textures.get(&key).copied()
-            .or_else(|| state.gallery_thumbs.get(&key).map(|(_, tex, _)| *tex));
+        state.transition_hero_whole = state.gallery_live_textures.peek(&key).copied()
+            .or_else(|| state.gallery_thumbs.peek(&key).map(|(_, tex, _)| *tex));
     }
     state.last_gallery_hero_key = key;
     state.gallery_open = Some(GalleryOpen { target: target.clone(), ack_floor, canvas_size });
@@ -858,7 +858,7 @@ impl GalleryScreenComponent {
         let visible = wanted.partition_point(|&(nearby, ..)| !nearby);
         self.output = PanelRenderOutput {
             gallery_thumbs: wanted.into_iter()
-                .filter(|(_, _, thumb)| !state.gallery_live_textures.contains_key(&gallery_thumb_key(&thumb.id)))
+                .filter(|(_, _, thumb)| state.gallery_live_textures.get(&gallery_thumb_key(&thumb.id)).is_none())
                 .take(visible.max(layer_ui::gallery::THUMB_PREFETCH_LIMIT))
                 .map(|(_, _, thumb)| thumb).collect(),
             ..PanelRenderOutput::default()

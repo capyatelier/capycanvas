@@ -2853,6 +2853,98 @@ fn hover_rebuilds_only_component_that_reads_interaction_and_ignores_empty_space(
 }
 
 #[test]
+fn retained_components_that_painted_an_async_result_rebuild_when_that_result_arrives() {
+    use ctk_scene::Color;
+    struct Previews { results: crate::AsyncResults<u8, Color>, revision: u64, parent_revision: u64 }
+    struct Tile { key: u8, builds: usize }
+    impl crate::Component for Tile {
+        type Key = u8;
+        type BuildCtx<'a> = Previews;
+        type EventCtx<'a> = ();
+        type Target = u8;
+        type Msg = ();
+        fn key(&self) -> u8 { self.key }
+        fn build(&mut self, inputs: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            self.builds += 1;
+            let _ = inputs.read(|ctx| ctx.revision);
+            inputs.publish((out, self.key), |ctx, (out, key)| {
+                let fill = ctx.results.get(&key).copied().unwrap_or(Color([0.2; 4]));
+                out.declare(Rect::new(f32::from(key) * 10.0, 0.0, 10.0, 10.0)).fill(fill).finish();
+            });
+        }
+    }
+    struct Parent { child: crate::Components<Tile>, builds: usize }
+    impl crate::Component for Parent {
+        type Key = u8;
+        type BuildCtx<'a> = Previews;
+        type EventCtx<'a> = ();
+        type Target = u8;
+        type Msg = ();
+        fn key(&self) -> u8 { 0 }
+        fn build(&mut self, inputs: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            self.builds += 1;
+            let _ = inputs.read(|ctx| ctx.parent_revision);
+            let child = &mut self.child;
+            inputs.publish((out, child), |ctx, (out, child)| {
+                let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [100.0, 100.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+                child.build_scene(ctx, [100.0, 100.0], 1.0, &mut assembly.splice_target());
+                for cmd in &assembly.list.commands {
+                    if let ctk_scene::DrawCmd::QuadSdf { rect, fill, .. } = cmd { out.declare(*rect).fill(Color(*fill)).finish(); }
+                }
+            });
+        }
+    }
+    let white = |list: &ctk_scene::DisplayList, x: f32| list.commands.iter().any(|cmd|
+        matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, fill, .. } if rect.x == x && *fill == Color::WHITE.0));
+    let build = |comps: &mut crate::Components<Parent>, previews: &Previews, rebuild: bool| {
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [100.0, 100.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_selected(previews, ([100.0, 100.0], 1.0), 0, &mut assembly.splice_target(), |_| rebuild, |_, _, _| {});
+        assembly.list
+    };
+    let builds = |comps: &crate::Components<Parent>| {
+        let parent = comps.get(&0).unwrap();
+        (parent.builds, parent.child.get(&1).unwrap().builds, parent.child.get(&2).unwrap().builds)
+    };
+    let mut child = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    child.push(Tile { key: 1, builds: 0 });
+    child.push(Tile { key: 2, builds: 0 });
+    let mut comps = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(Parent { child, builds: 0 });
+    let mut previews = Previews { results: crate::AsyncResults::default(), revision: 0, parent_revision: 0 };
+    let _ = crate::async_results::take_invalidation();
+    let _ = build(&mut comps, &previews, true);
+    let _ = build(&mut comps, &previews, true);
+    assert_eq!(builds(&comps), (1, 1, 1), "nothing changed: every subtree is reused");
+
+    previews.parent_revision = 1;
+    let _ = build(&mut comps, &previews, true);
+    assert_eq!(builds(&comps), (2, 1, 1), "only the parent rebuilds; both children hit their caches");
+    assert!(!crate::async_results::take_invalidation());
+
+    previews.results.insert(9, Color::WHITE);
+    assert!(!crate::async_results::take_invalidation(), "a result nobody painted asks for no frame");
+    let _ = build(&mut comps, &previews, true);
+    assert_eq!(builds(&comps), (2, 1, 1), "a key nobody read rebuilds nothing");
+
+    previews.results.insert(1, Color::WHITE);
+    assert!(crate::async_results::take_invalidation(), "an arriving result that was painted asks for a frame without a returned flag");
+    let list = build(&mut comps, &previews, false);
+    assert!(white(&list, 10.0), "the child read survives the parent-only rebuild and its cache hit, even on the retained shortcut");
+    assert_eq!(builds(&comps), (3, 2, 1), "only the child that read key 1 rebuilds");
+
+    previews.results.remove(&1);
+    assert!(crate::async_results::take_invalidation());
+    assert!(!white(&build(&mut comps, &previews, true), 10.0), "an evicted result unpaints");
+
+    previews.results = crate::AsyncResults::default();
+    assert!(crate::async_results::take_invalidation(), "dropping a store invalidates its readers");
+    previews.results.insert(2, Color::WHITE);
+    let list = build(&mut comps, &previews, true);
+    assert!(white(&list, 20.0), "readers rebind to the replacement store");
+    assert_eq!(builds(&comps).2, 2);
+}
+
+#[test]
 fn a_captured_pointer_resting_where_its_owner_asks_for_a_tick_is_redelivered_until_it_moves_away_or_lets_go() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     enum Key { Edge, Header, Popups }
