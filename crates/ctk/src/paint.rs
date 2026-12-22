@@ -323,6 +323,9 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub fn surface_scale(&self) -> f32 { self.surface_scale }
     pub fn in_popover_scroll(&self) -> bool { self.focus_scope.1 == crate::FocusScopeKind::Popover && self.scroll.is_some() }
+    pub fn scrolled_out(&self, rect: Rect) -> bool {
+        self.interactive && self.scroll.is_some_and(|sc| sc.shown(rect).intersect(sc.viewport).is_empty())
+    }
 
     pub fn measure_text(&self, text: &str, style: TypeStyle, max_width: Option<f32>) -> Size {
         let req = TextMeasureRequest::new(text, style.into()).with_max_width(max_width);

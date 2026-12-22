@@ -437,6 +437,8 @@ pub(crate) fn bind_button_target(
             |hit, world| (crate::targets::A11yBinding::PanelButton(hit), semantics(world)));
         ctx.parts.declare_tip(&key, label);
         if options.icon_only { ctx.parts.mark_icon_tip(&key); }
+    } else if ctx.paint.scrolled_out(rect) {
+        ctx.declare_scrolled(None, node, rect, || semantics(Rect::ZERO));
     } else if let Some((world, _)) = ctx.paint.resolve_hit_rect(rect) {
         let world = world.intersect(ctx.visible_clip());
         if !world.is_empty() { ctx.declare_scrolled(None, node, rect, || semantics(world)); }

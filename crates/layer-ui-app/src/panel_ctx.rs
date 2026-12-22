@@ -407,7 +407,7 @@ impl<'a> PanelContentContext<'a> {
             None => rect,
         };
         let in_popover_scroll = self.paint.in_popover_scroll();
-        if !in_popover_scroll {
+        if !in_popover_scroll && !(self.declares_a11y() && self.paint.scrolled_out(rect)) {
             self.paint.resolve_hit_rect(rect)?;
         }
         use ctk::paint::MountedHitShape;
@@ -422,13 +422,18 @@ impl<'a> PanelContentContext<'a> {
         semantics: impl FnOnce(LocalHit, Rect) -> (A11yBinding, Node),
     ) -> Option<Rect> {
         let node = spec.node;
-        let (hit, world) = self.mount_control(rect, part, spec, shape)?;
-        if self.declares_a11y() {
-            let (binding, declaration) = semantics(hit, world.intersect(self.visible_clip()));
-            self.bind_a11y(node, binding);
-            self.declare_scrolled(None, node, rect, || declaration);
+        let key = self.declares_a11y().then(|| part.key());
+        let mounted = self.mount_control(rect, part, spec, shape);
+        if let Some(key) = key {
+            let shown = mounted.map(|(hit, world)| (hit, world.intersect(self.visible_clip())))
+                .or_else(|| self.paint.scrolled_out(rect).then(|| self.parts.lookup_keyed(self.panel_mount, &key)).flatten().map(|hit| (hit, Rect::ZERO)));
+            if let Some((hit, world)) = shown {
+                let (binding, declaration) = semantics(hit, world);
+                self.bind_a11y(node, binding);
+                self.declare_scrolled(None, node, rect, || declaration);
+            }
         }
-        Some(world)
+        mounted.map(|(_, world)| world)
     }
     pub fn interaction_for_part(&mut self, key: &PanelPartKey, a11y_node: Option<NodeId>) -> Interaction {
         let probe = self.parts.lookup_keyed(self.panel_mount, key)

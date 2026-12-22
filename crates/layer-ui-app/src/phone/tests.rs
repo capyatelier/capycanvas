@@ -7349,13 +7349,14 @@ fn phone_settings_bar_more_opens_shared_panel_with_visibility_toggles_matching_t
     };
     let a11y_eye_rows = |host: &mut WorkspaceHost| {
         let tree = host.build_accessibility_tree();
-        let mut rows: Vec<(f32, String, String, Option<accesskit::Toggled>)> = tree.nodes.into_iter().filter_map(|(_, n)| {
+        let sibling_index: std::collections::HashMap<accesskit::NodeId, usize> = tree.nodes.iter()
+            .flat_map(|(_, n)| n.children().iter().enumerate().map(|(i, c)| (*c, i))).collect();
+        let mut rows: Vec<(usize, String, String, Option<accesskit::Toggled>)> = tree.nodes.into_iter().filter_map(|(id, n)| {
             let author = n.author_id()?;
             if !author.starts_with("settings-bar-eye-") { return None; }
-            let y = n.bounds().map_or(0.0, |b| b.y0 as f32);
-            Some((y, author.to_owned(), n.label().unwrap_or("").to_owned(), n.toggled()))
+            Some((sibling_index[&id], author.to_owned(), n.label().unwrap_or("").to_owned(), n.toggled()))
         }).collect();
-        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows.sort_by_key(|r| r.0);
         rows
     };
 
@@ -7545,6 +7546,53 @@ fn phone_settings_bar_more_opens_shared_panel_with_visibility_toggles_matching_t
             );
         }
     }
+}
+
+#[test]
+fn landscape_phone_settings_sheet_keeps_rows_below_the_fold_in_the_accessibility_tree() {
+    let eye_rows = |host: &mut WorkspaceHost| {
+        let tree = host.build_accessibility_tree();
+        let sibling_index: std::collections::HashMap<accesskit::NodeId, usize> = tree.nodes.iter()
+            .flat_map(|(_, n)| n.children().iter().enumerate().map(|(i, c)| (*c, i))).collect();
+        let mut rows: Vec<(usize, String, Option<ctk_scene::Rect>)> = tree.nodes.into_iter().filter_map(|(id, n)| {
+            let author = n.author_id()?.strip_prefix("settings-bar-eye-")?.to_owned();
+            let bounds = n.bounds().map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32));
+            Some((sibling_index[&id], author, bounds))
+        }).collect();
+        rows.sort_by_key(|r| r.0);
+        rows.into_iter().map(|(_, id, b)| (id, b)).collect::<Vec<_>>()
+    };
+    let mut h = PhoneHarness::new(Platform::Android, [844.0, 390.0], 1.0, WorkspacePreset::Illustrator);
+    h.apply([UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Filbert as u32 }]);
+    let _ = h.frame();
+    let more = h.host.build_accessibility_tree().nodes.into_iter()
+        .find_map(|(_, n)| (n.author_id() == Some("settings-bar-more")).then(|| n.bounds()).flatten())
+        .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+        .expect("phone settings-bar-more");
+    let acts = h.tap(PhoneHarness::center(more));
+    h.apply(acts);
+    let _ = h.frame();
+    let bar = h.snap.bar_view(CanvasBarSlot::Settings).unwrap();
+    assert_eq!(bar.items.len(), 2, "Filbert shows two controls on the bar");
+    let expected: Vec<String> = bar.entries.iter().filter(|e| e.item.is_some()).map(|e| e.id.clone()).collect();
+
+    let rows = eye_rows(&mut h.host);
+    assert_eq!(rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), expected, "every row is in the accessibility tree in order");
+    let (last, last_bounds) = rows.last().unwrap();
+    assert_eq!(*last_bounds, None, "{last} lies below the fold and has no bounds until scrolled into view");
+
+    let (key, binding) = h.host.latest_layout().scroll_bindings.iter().find(|(_, b)| b.max_scroll_y > 0.5)
+        .map(|(k, b)| (*k, *b)).expect("landscape sheet scrolls");
+    let _ = h.host.sync_scroll_offset(key, binding.max_scroll_y);
+    let _ = h.frame();
+    let rows = eye_rows(&mut h.host);
+    assert_eq!(rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), expected, "scrolling keeps every row in the tree");
+    let (last, last_bounds) = rows.last().unwrap();
+    let last_bounds = last_bounds.unwrap_or_else(|| panic!("{last} has bounds once scrolled into view"));
+    assert!(
+        last_bounds.y >= binding.viewport_rect.y && last_bounds.max_y() <= binding.viewport_rect.max_y(),
+        "{last} {last_bounds:?} is inside the sheet viewport {:?} at the end of the scroll", binding.viewport_rect,
+    );
 }
 
 #[test]
