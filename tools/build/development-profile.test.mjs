@@ -50,17 +50,22 @@ try {
 } catch (error) {
   if (!["ENOENT", "EACCES", "EROFS"].includes(error.code)) throw error;
 }
-for (const [target, profile, args] of [
-  [undefined, undefined, []],
-  ["custom target", "dev", ["--window-size=412x891", "a drawing.capy"]],
+for (const {name, target, profile, args = [], display, socket, sessionDisplay, sockets = [], expectedDisplay} of [
+  {name: "recover session display", sessionDisplay: "wayland-1", sockets: ["wayland-0", "wayland-1"], expectedDisplay: "wayland-1"},
+  {name: "preserve explicit display and build overrides", target: "custom target", profile: "dev",
+    args: ["--window-size=412x891", "a drawing.capy"], display: "private-display", sessionDisplay: "wayland-1",
+    sockets: ["wayland-1"], expectedDisplay: "private-display"},
+  {name: "use default socket without a session manager", sockets: ["wayland-0"], expectedDisplay: "wayland-0"},
+  {name: "preserve inherited socket", socket: "3", sessionDisplay: "wayland-1", sockets: ["wayland-1"]},
+  {name: "no Wayland socket", sessionDisplay: "wayland-1"},
 ]) {
-  test(`linux: target=${target || "default"}, profile=${profile || "default"}`, (t) => {
+  test(`linux: ${name}`, (t) => {
     const bin = mkdtempSync(join(tmpdir(), "capy-profile-"));
     t.after(() => rmSync(bin, { recursive: true, force: true }));
     const log = join(bin, "command.json");
     const editor = join(bin, "test editor");
     writeFileSync(editor, `#!${process.execPath}
-console.log(JSON.stringify(process.argv.slice(2)));
+console.log(JSON.stringify({args: process.argv.slice(2), display: process.env.WAYLAND_DISPLAY, socket: process.env.WAYLAND_SOCKET}));
 `, { mode: 0o755 });
     writeFileSync(join(bin, "cargo"), `#!${process.execPath}
 require("node:fs").writeFileSync(process.env.COMMAND_LOG,
@@ -70,11 +75,22 @@ for (const [name, executable] of [["layer-linux-gpu", ${JSON.stringify(editor)}]
 }
 console.log(JSON.stringify({ reason: "build-finished", success: true }));
 `, { mode: 0o755 });
-    const env = { ...process.env, PATH: `${bin}:/usr/bin:/bin`, COMMAND_LOG: log };
+    writeFileSync(join(bin, "systemctl"), `#!/bin/sh
+${sessionDisplay ? `printf '%s\\n' 'WAYLAND_DISPLAY=${sessionDisplay}'` : "exit 1"}
+`, { mode: 0o755 });
+    for (const name of sockets) {
+      const result = spawnSync("python3", ["-c", "import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])", join(bin, name)], { encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+    }
+    const env = { ...process.env, PATH: `${bin}:/usr/bin:/bin`, COMMAND_LOG: log, XDG_RUNTIME_DIR: bin };
     delete env.CARGO_TARGET_DIR;
     delete env.CAPY_RUST_PROFILE;
+    delete env.WAYLAND_DISPLAY;
+    delete env.WAYLAND_SOCKET;
     if (target) env.CARGO_TARGET_DIR = target;
     if (profile) env.CAPY_RUST_PROFILE = profile;
+    if (display) env.WAYLAND_DISPLAY = display;
+    if (socket) env.WAYLAND_SOCKET = socket;
     const result = spawnSync(join(root, "apps/layer-linux-gpu/run.sh"), args, {
       cwd: bin, env, encoding: "utf8",
     });
@@ -85,7 +101,7 @@ console.log(JSON.stringify({ reason: "build-finished", success: true }));
     assert.deepEqual(command.args, ["build", "--locked", "--profile", profile || "dev-perf",
       "-p", "layer-linux-gpu", "-p", "layer-linux-common", "--bin", "layer-linux-gpu", "--bin", "capy-photo-reader",
       "--message-format=json-render-diagnostics"]);
-    assert.deepEqual(JSON.parse(result.stdout), args);
+    assert.deepEqual(JSON.parse(result.stdout), {args, ...(expectedDisplay ? {display: expectedDisplay} : {}), ...(socket ? {socket} : {})});
   });
 }
 for (const [platform, profile, explicit, expected] of [

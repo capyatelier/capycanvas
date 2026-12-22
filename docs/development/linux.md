@@ -40,6 +40,8 @@ The script builds the editor and photo reader together and launches the editor
 from the path Cargo reports. It honors `CARGO_TARGET_DIR` when set. Otherwise,
 it uses `/mnt/localssd/<checkout-name>-target` when the SSD is writable and
 Cargo's normal build directory when it isn't.
+When the shell has no Wayland display set, the script uses the session's
+Wayland socket or the default `wayland-0` socket in `XDG_RUNTIME_DIR`.
 
 `--window-size=412x891` opens a phone-sized window. Sizes are logical pixels;
 both dimensions must be at least 280. The option sets the initial size and is
