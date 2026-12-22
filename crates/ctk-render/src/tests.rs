@@ -3927,6 +3927,26 @@ fn the_canvas_frame_composites_the_retained_ui_once_over_its_own_pixels() {
 }
 
 #[test]
+fn composed_chrome_overlay_reuses_compiled_pipeline_per_device_and_format() {
+    let (device, _) = headless_device();
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("overlay cache chrome"),
+        size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: crate::CHROME_FORMAT, usage: crate::CHROME_USAGE, view_formats: &[],
+    });
+    let chrome = crate::ComposedChrome::default();
+    let mut first = chrome.overlay(&device, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, 0);
+    let mut second = chrome.overlay(&device, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, 4);
+    let mut other_format = chrome.overlay(&device, wgpu::TextureFormat::Bgra8Unorm, SurfaceColorSpace::Srgb, 0);
+    let (p_first, _) = first.bind(&device, &texture).unwrap();
+    let (p_second, _) = second.bind(&device, &texture).unwrap();
+    let (p_other, _) = other_format.bind(&device, &texture).unwrap();
+    assert_eq!(p_first, p_second);
+    assert_ne!(p_first, p_other);
+}
+
+#[test]
 fn the_ui_renders_beside_the_frame_the_canvas_holds_and_waits_while_both_are_taken() {
     let (device, _) = headless_device();
     let image = |label| device.create_texture(&wgpu::TextureDescriptor {

@@ -243,6 +243,7 @@ impl CrossFade {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct TexelPipeline {
     layout: wgpu::BindGroupLayout,
     slot: Arc<PipelineSlot>,

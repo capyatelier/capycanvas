@@ -1673,6 +1673,12 @@ impl OwnerRuntime {
         let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
     }
 
+    fn publish_canvas_tab_swap(&mut self) {
+        if self.awaiting_document_frame.is_some() && !self.gallery.is_gallery_screen() && !self.gallery.awaits_launch_drawing() {
+            self.publish_gallery_transition_now();
+        }
+    }
+
     fn workspace_presentation_stale(&self) -> bool {
         let Some(view) = self.workspaces.as_ref().map(|workspace| &workspace.view) else { return false };
         self.snapshot.workspace_manager.as_deref() != Some(view).filter(|view| view.presented())
@@ -1747,6 +1753,11 @@ impl OwnerRuntime {
         self.services.on_launch_probe(probe);
     }
 
+    fn set_awaiting_document_frame(&mut self, baseline: Option<u64>) {
+        self.awaiting_document_frame = baseline;
+        self.shared.canvas_geometry.set_content_starting(baseline.is_some());
+    }
+
     fn maybe_complete_document_frame(&mut self) {
         let Some(baseline) = self.awaiting_document_frame else {
             return;
@@ -1760,7 +1771,7 @@ impl OwnerRuntime {
         {
             return;
         }
-        self.awaiting_document_frame = None;
+        self.set_awaiting_document_frame(None);
         let full_change = UiChange {
             revision: self.session.state().revision,
             regions: layer_ui::regions::ALL | std::mem::take(&mut self.pending_regions),
@@ -2060,6 +2071,7 @@ impl OwnerRuntime {
         };
         if switched {
             self.finish_active_session_swap()?;
+            self.publish_canvas_tab_swap();
         }
         self.publish_snapshot(change, SnapshotSource::Action);
         self.service_document_close();
@@ -2348,7 +2360,7 @@ impl OwnerRuntime {
         }
         self.needs_present = false;
         self.waiting_for_worker = false;
-        self.awaiting_document_frame = None;
+        self.set_awaiting_document_frame(None);
         let change = UiChange {
             revision: self.session.state().revision,
             regions: layer_ui::regions::HOST | layer_ui::regions::DOCUMENT | layer_ui::regions::COMMANDS | layer_ui::regions::BRUSH,
@@ -2998,9 +3010,9 @@ impl OwnerRuntime {
         self.snapshot = snap;
         let _ = self.sync_host_measurements();
         if self.configured_geometry {
-            self.awaiting_document_frame = Some(self.session.engine().metrics().frames);
+            self.set_awaiting_document_frame(Some(self.session.engine().metrics().frames));
         } else {
-            self.awaiting_document_frame = None;
+            self.set_awaiting_document_frame(None);
             self.sync_window_title();
             let arc = Arc::new(self.snapshot.clone());
             self.shared.model.snapshot.store(Arc::new(Some(arc.clone())));
@@ -3089,6 +3101,7 @@ impl OwnerRuntime {
                 self.flush_outgoing_gallery_tab(outgoing);
             }
             self.finish_active_session_swap()?;
+            self.publish_canvas_tab_swap();
         }
         Ok(())
     }
@@ -3135,6 +3148,7 @@ impl OwnerRuntime {
         if closed {
             self.requests.forget_file(closing);
             self.finish_active_session_swap()?;
+            self.publish_canvas_tab_swap();
             if keep_recovery {
                 self.checkpoint_recovery_soon();
             } else {

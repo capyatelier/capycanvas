@@ -198,12 +198,24 @@ impl Default for ShellLayout {
 pub struct CanvasGeometryGate {
     compositor: Mutex<Option<Arc<dyn LoopWaker>>>,
     content_ready: AtomicBool,
+    content_starting: AtomicBool,
     content_frames: AtomicUsize,
 }
 
 impl CanvasGeometryGate {
     pub(crate) fn set_compositor_waker(&self, waker: Arc<dyn LoopWaker>) {
         *self.compositor.lock().unwrap() = Some(waker);
+    }
+
+    fn wake_compositor(&self) {
+        self.content_ready.store(true, Ordering::Release);
+        if let Some(waker) = self.compositor.lock().unwrap().as_ref() { waker.wake(); }
+    }
+
+    pub fn set_content_starting(&self, starting: bool) {
+        if !self.content_starting.swap(starting, Ordering::AcqRel) && starting && self.content_frames.load(Ordering::Acquire) != 0 {
+            self.wake_compositor();
+        }
     }
 
     pub fn content_frame_queued(&self) {
@@ -213,15 +225,12 @@ impl CanvasGeometryGate {
     pub fn content_frames_submitted(&self, submitted: usize) {
         let before = self.content_frames.try_update(Ordering::AcqRel, Ordering::Acquire, |queued| Some(queued.saturating_sub(submitted)));
         if before.is_ok_and(|queued| queued != 0 && queued <= submitted) {
-            self.content_ready.store(true, Ordering::Release);
-            if let Some(waker) = self.compositor.lock().unwrap().as_ref() {
-                waker.wake();
-            }
+            self.wake_compositor();
         }
     }
 
     pub(crate) fn content_frame_due(&self) -> bool {
-        self.content_frames.load(Ordering::Acquire) != 0
+        !self.content_starting.load(Ordering::Acquire) && self.content_frames.load(Ordering::Acquire) != 0
     }
 
     pub(crate) fn take_content_ready(&self) -> bool {
@@ -1414,6 +1423,23 @@ mod tests {
         gate.content_frames_submitted(1);
         assert!(!gate.content_frame_due());
         assert!(!gate.take_content_ready(), "a report without a queued frame neither underflows nor wakes");
+    }
+
+    #[test]
+    fn content_starting_pauses_content_yield_until_first_frame_presents() {
+        let gate = CanvasGeometryGate::default();
+        gate.content_frame_queued();
+        assert!(gate.content_frame_due());
+        gate.set_content_starting(true);
+        assert!(!gate.content_frame_due());
+        assert!(gate.take_content_ready());
+        gate.content_frame_queued();
+        assert!(!gate.content_frame_due());
+        gate.set_content_starting(false);
+        assert!(gate.content_frame_due());
+        gate.content_frames_submitted(2);
+        assert!(!gate.content_frame_due());
+        assert!(gate.take_content_ready());
     }
 
     #[test]

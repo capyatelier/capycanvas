@@ -571,7 +571,7 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
 
     fn overlay(&self, device: &wgpu::Device, format: wgpu::TextureFormat, color: layer_render_wgpu::SdrSurfaceColor, quarter_turns: u32)
         -> Box<dyn layer_canvas_host::composed::ComposedOverlay> {
-        Box::new(UiOverlay(ctk_render::ChromeOverlay::new(device, format, chrome_space(color), quarter_turns)))
+        Box::new(UiOverlay(self.chrome.overlay(device, format, chrome_space(color), quarter_turns)))
     }
 
     fn canvas_gpu_opened(&self, adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) {

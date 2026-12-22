@@ -1676,7 +1676,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                 .map(tag_outgoing_mask)
                 .collect();
             self.driver.capture_outgoing(&self.device, &self.queue, &outgoing, extent.swapchain);
-            self.motion.begin_cross_fade(frame_start_ns);
+            self.motion.begin_cross_fade(frame_start_ns.saturating_sub(period_ns));
         }
         let cross_fade = self.motion.cross_fade_opacity(frame_start_ns);
         if cross_fade.is_none() {

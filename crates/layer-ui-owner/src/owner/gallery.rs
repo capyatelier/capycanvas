@@ -8261,6 +8261,37 @@ mod tests {
     }
 
     #[test]
+    fn switching_drawing_tabs_publishes_selected_tab_while_new_canvas_frame_is_pending() {
+        let (dir, roots) = temp_roots("tab-switch-immediate");
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().gallery.state.listed
+        }));
+        create_named_drawing(&mut owner, "First", None);
+        let first_tab = owner.runtime().drawing_tabs.selected();
+        create_named_drawing(&mut owner, "Second", None);
+        let second_tab = owner.runtime().drawing_tabs.selected();
+        assert_ne!(first_tab, second_tab);
+        let _ = owner.ui_messages();
+
+        owner.set_hold_presented(true);
+        owner.send(OwnerMsg::SelectDrawingTab(first_tab.to_string()));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected() == first_tab));
+        assert!(owner.runtime().awaiting_document_frame.is_some());
+        let first_id = first_tab.to_string();
+        let published_active = owner.ui_messages().into_iter().any(|msg| match msg {
+            UiMsg::Snapshot(snap) => snap.document.tabs.iter().any(|tab| tab.id == first_id && tab.active),
+            _ => false,
+        });
+        assert!(published_active);
+
+        owner.set_hold_presented(false);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().awaiting_document_frame.is_none()));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn new_drawing_dialog_placeholder_matches_saved_filename_across_listing_and_tabs() {
         let (dir, roots) = temp_roots("untitled-name-parity");
         let gallery_dir = roots.fallback_gallery();

@@ -458,8 +458,8 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
     );
     let tail: Vec<_> = published.lock().unwrap()[before_switch..].to_vec();
     assert!(
-        tail.iter().any(|(_, s)| s.len() == 2 && s[0] > 0.0 && s[0] < 1.0),
-        "cross-fade must prepend outgoing glass masks scaled by cross_fade_opacity: tail={tail:?}"
+        tail.first().is_some_and(|(_, s)| s.len() == 2 && s[0] > 0.0 && s[0] < 1.0),
+        "first cross-fade frame must step past 1.0 outgoing opacity: tail={tail:?}"
     );
     assert_eq!(tail.last().unwrap().1.len(), 1, "outgoing masks clear once cross-fade ends");
     drop(ctrl);

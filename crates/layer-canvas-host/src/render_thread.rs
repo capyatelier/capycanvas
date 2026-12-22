@@ -4284,7 +4284,9 @@ impl Worker {
         self.pending_present = presentation_needed(self.last_view, requested_present || self.chrome.changed() || self.geometry_changed,
             |view| self.presenter.needs_present(&self.renderer, view, self.surround));
         if self.pending_present {
-            self.last_canvas_draw = Some(web_time::Instant::now());
+            if self.renderer.has_presentable_frame() && self.renderer.showing_drawing() {
+                self.last_canvas_draw = Some(web_time::Instant::now());
+            }
             if self.host_frame().is_some() {
                 self.pending_aim = frame.aim;
             } else {

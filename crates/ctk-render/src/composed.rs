@@ -248,6 +248,7 @@ impl Default for CanvasGpuOpening {
     }
 }
 
+type OverlayPipelineCache = (wgpu::Device, Vec<((wgpu::TextureFormat, SurfaceColorSpace, u32), TexelPipeline)>);
 #[derive(Default)]
 pub struct ComposedChrome {
     composing: AtomicBool,
@@ -260,6 +261,7 @@ pub struct ComposedChrome {
     feedback_requester: Mutex<Option<FeedbackRequester>>,
     next_feedback: AtomicU64,
     canvas_gpu: Mutex<CanvasGpuOpening>,
+    overlay_pipelines: Mutex<Option<OverlayPipelineCache>>,
 }
 
 impl ComposedChrome {
@@ -423,6 +425,7 @@ impl ComposedChrome {
                 }
                 (CanvasGpuOpening::Opened(current), Ok(gpu)) if current.device != gpu.device => {
                     *current = gpu;
+                    *self.overlay_pipelines.lock().unwrap() = None;
                     let mut slots = self.slots.lock().unwrap();
                     slots.replace(Vec::new());
                     (slots.frame, slots.committed) = (None, 0);
@@ -563,6 +566,24 @@ impl ComposedChrome {
     pub fn present_with(&self, present: Present) {
         *self.present.lock().unwrap() = Some(present);
     }
+
+    pub fn overlay(&self, device: &wgpu::Device, format: wgpu::TextureFormat, space: SurfaceColorSpace, quarter_turns: u32) -> ChromeOverlay {
+        let key = (format, space, quarter_turns % 4);
+        if let Some((_, pipeline)) = self.overlay_pipelines.lock().unwrap().as_ref()
+            .filter(|(cached, _)| cached == device)
+            .and_then(|(_, entries)| entries.iter().find(|(k, _)| *k == key))
+        {
+            return ChromeOverlay::with_pipeline(pipeline.clone(), format, space, key.2);
+        }
+        let pipeline = ChromeOverlay::compile_pipeline(device, format, space, key.2);
+        let mut guard = self.overlay_pipelines.lock().unwrap();
+        let entries = match &mut *guard {
+            Some((cached, entries)) if cached == device => entries,
+            slot => &mut slot.insert((device.clone(), Vec::new())).1,
+        };
+        if !entries.iter().any(|(k, _)| *k == key) { entries.push((key, pipeline.clone())); }
+        ChromeOverlay::with_pipeline(pipeline, format, space, key.2)
+    }
 }
 
 struct CompiledAtOnce;
@@ -583,11 +604,18 @@ pub struct ChromeOverlay {
 }
 
 impl ChromeOverlay {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, space: SurfaceColorSpace, quarter_turns: u32) -> Self {
+    fn compile_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, space: SurfaceColorSpace, quarter_turns: u32) -> TexelPipeline {
         let host = PipelineHost::new(Arc::new(CompiledAtOnce), None, None);
         let source = crate::shaders::overlay_shader(format, space, quarter_turns);
-        let pipeline = TexelPipeline::new(device, &host, "UI over canvas", source, format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
-        Self { pipeline, base: VecDeque::new(), elevated: Vec::new(), format, space, quarter_turns }
+        TexelPipeline::new(device, &host, "UI over canvas", source, format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
+    }
+
+    fn with_pipeline(pipeline: TexelPipeline, format: wgpu::TextureFormat, space: SurfaceColorSpace, quarter_turns: u32) -> Self {
+        Self { pipeline, base: VecDeque::new(), elevated: Vec::new(), format, space, quarter_turns: quarter_turns % 4 }
+    }
+
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, space: SurfaceColorSpace, quarter_turns: u32) -> Self {
+        Self::with_pipeline(Self::compile_pipeline(device, format, space, quarter_turns), format, space, quarter_turns)
     }
 
     pub fn targets(&self, format: wgpu::TextureFormat, space: SurfaceColorSpace, quarter_turns: u32) -> bool {
