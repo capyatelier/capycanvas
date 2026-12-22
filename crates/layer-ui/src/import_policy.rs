@@ -1149,7 +1149,7 @@ mod tests {
         assert!(document.memory().storage().is_none());assert!(writer.resolve().unwrap().is_none());
     }
     fn photo_limits() -> layer_color::photo::DecodeLimits {
-        layer_color::photo::DecodeLimits::from_memory_budget(layer_color::photo::PhotoMemoryBudget::from_limit(layer_core::MemoryBudget::process().import_headroom_bytes()))
+        layer_color::photo::DecodeLimits::from_memory_budget(layer_color::photo::PhotoMemoryBudget::from_limit(16 << 20))
     }
     #[test]
     fn encoded_input_admission_uses_each_sources_budget_without_overflow() {
