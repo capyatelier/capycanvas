@@ -1307,7 +1307,11 @@ impl NumericPanelControls {
         self.revision = self.revision.wrapping_add(u64::from(upd.rebuild) + u64::from(upd.ime_changed));
         let (controls, turn) = (snap.map(|s| &s.controls), snap.map_or(0, |s| s.phone_turn_generation));
         upd.flat_map(|action| match action {
-            NumericControlAction::FocusEdit(id) => Update::ignored().with_focus(Self::scoped(panel, secondary, &id, true)),
+            NumericControlAction::FocusEdit(id) => {
+                let node = Self::scoped(panel, secondary, &id, true);
+                self.state.attach_editor(node);
+                Update::ignored().with_focus(node)
+            }
             NumericControlAction::ClearFocus => Update::ignored().with_focus(crate::a11y::DRAWING_CANVAS_NODE_ID),
             NumericControlAction::SetValue { id, value, phase, commit } => {
                 let contact = pointer_to_contact(phase);

@@ -334,29 +334,50 @@ impl NumberFieldState {
         key: &KeyPress,
         policy: &dyn NumberFieldPolicy,
     ) -> NumberFieldOutcome {
+        self.handle_key_with_effects(key, policy).0
+    }
+
+    pub(crate) fn handle_key_with_effects(
+        &mut self,
+        key: &KeyPress,
+        policy: &dyn NumberFieldPolicy,
+    ) -> (NumberFieldOutcome, Vec<crate::Effect>) {
         match self {
             Self::Scrubbing { origin, .. } if key.keysym == KEYSYM_ESCAPE => {
                 let restored = *origin;
                 *self = Self::Idle;
-                NumberFieldOutcome::Restored(restored)
+                (NumberFieldOutcome::Restored(restored), Vec::new())
             }
             Self::Scrubbing { .. } => {
                 self.rebase_fine(key.modifiers.shift);
-                NumberFieldOutcome::Ignored
+                (NumberFieldOutcome::Ignored, Vec::new())
             }
-            Self::Editing { field, origin, invalid } => match field.key(key).into_intents().next() {
-                Some(TextFieldEvent::Submitted(text)) => self.commit_text(&text, policy),
-                Some(TextFieldEvent::Cancelled) => {
-                    let restored = *origin;
-                    *self = Self::Idle;
-                    NumberFieldOutcome::Restored(restored)
+            Self::Editing { field, origin, invalid } => {
+                let update = field.key(key);
+                let mut effects = Vec::new();
+                let mut intent = None;
+                for op in update.ops {
+                    match op {
+                        UpdateOp::Effect(effect) => effects.push(effect),
+                        UpdateOp::Intent(event) if intent.is_none() => intent = Some(event),
+                        _ => {}
+                    }
                 }
-                _ => {
-                    *invalid = false;
-                    NumberFieldOutcome::EditingChanged
-                }
-            },
-            Self::Idle => NumberFieldOutcome::Ignored,
+                let outcome = match intent {
+                    Some(TextFieldEvent::Submitted(text)) => self.commit_text(&text, policy),
+                    Some(TextFieldEvent::Cancelled) => {
+                        let restored = *origin;
+                        *self = Self::Idle;
+                        NumberFieldOutcome::Restored(restored)
+                    }
+                    _ => {
+                        *invalid = false;
+                        NumberFieldOutcome::EditingChanged
+                    }
+                };
+                (outcome, effects)
+            }
+            Self::Idle => (NumberFieldOutcome::Ignored, Vec::new()),
         }
     }
 
@@ -655,6 +676,12 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
 
     pub fn editor(&self) -> Option<&TextField> {
         self.field.as_ref().and_then(|f| f.state.field())
+    }
+
+    pub fn attach_editor(&self, node: accesskit::NodeId) {
+        if let Some(field) = self.editor() {
+            field.set_node(node);
+        }
     }
 
     pub fn has_ime_preedit(&self) -> bool {
@@ -1217,13 +1244,15 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         if let Some(mut active) = self.field.take() {
             let was_editing = active.state.is_editing();
             let was_scrubbing = active.state.is_scrubbing();
-            match active.state.handle_key(key, &active.policy) {
+            let (outcome, effects) = active.state.handle_key_with_effects(key, &active.policy);
+            match outcome {
                 NumberFieldOutcome::Committed(val) => {
                     let mut out = Update::intent(NumericControlAction::DirectValue { id: active.id, value: val as f32 }).with_rebuild();
                     if was_editing {
                         numeric_focus(&mut out, NumericControlAction::ClearFocus);
                         out = out.with_ime_changed();
                     }
+                    for effect in effects { out = out.with_effect(effect); }
                     return Some(out);
                 }
                 NumberFieldOutcome::Restored(val) => {
@@ -1236,15 +1265,20 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
                     if active.scrub_started {
                         out.push_intent(NumericControlAction::SetValue { id: active.id, value: val as f32, phase: PointerPhase::Cancel, commit: true });
                     }
+                    for effect in effects { out = out.with_effect(effect); }
                     return Some(out);
                 }
                 NumberFieldOutcome::EditingChanged => {
                     self.field = Some(active);
-                    return Some(Update::consumed().with_ime_changed());
+                    let mut out = Update::consumed().with_ime_changed();
+                    for effect in effects { out = out.with_effect(effect); }
+                    return Some(out);
                 }
                 NumberFieldOutcome::InvalidInput => {
                     self.field = Some(active);
-                    return Some(Update::consumed().with_rebuild());
+                    let mut out = Update::consumed().with_rebuild();
+                    for effect in effects { out = out.with_effect(effect); }
+                    return Some(out);
                 }
                 _ => self.field = Some(active),
             }
@@ -1680,5 +1714,54 @@ mod tests {
             [NumericControlAction::SetValue { id: "tolerance", value, commit: true, .. }]
                 if (*value - 70.0).abs() < 1e-2
         ), "mouse shift drag still fine-adjusts at 0.25x gain, got {:?}", su.intents_vec());
+    }
+
+    #[test]
+    fn numeric_controls_clipboard_keys_emit_clipboard_effects() {
+        let mut ctrls = NumericControlsState::new();
+        let rect = Rect::new(0.0, 0.0, 80.0, 22.0);
+        let _ = ctrls.begin_keyboard_field(NumericFieldBegin {
+            id: "size",
+            rect,
+            value: 42.0,
+            font_size: 14.0,
+            scale: 1.0,
+            policy: LinearNumberPolicy::new(0.0, 100.0, 1.0, 0),
+            bar: None,
+        });
+        let node = accesskit::NodeId(77);
+        ctrls.attach_editor(node);
+        let primary = |ch: char| KeyPress {
+            keysym: u32::from(ch),
+            utf8: String::new(),
+            modifiers: KeyModifiers::press_primary(crate::PrimaryModifier::Control),
+        };
+        let copy = ctrls.handle_key(&primary('c')).expect("copy handled");
+        assert!(
+            copy.effects_vec().contains(&crate::Effect::WriteClipboardText("42".into())),
+            "numeric field Copy must emit WriteClipboardText, got {:?}",
+            copy.effects_vec()
+        );
+        let cut = ctrls.handle_key(&primary('x')).expect("cut handled");
+        assert!(
+            cut.effects_vec().contains(&crate::Effect::WriteClipboardText("42".into())),
+            "numeric field Cut must emit WriteClipboardText, got {:?}",
+            cut.effects_vec()
+        );
+        assert_eq!(ctrls.editor().unwrap().value(), "");
+        let paste = ctrls.handle_key(&primary('v')).expect("paste handled");
+        assert!(
+            paste.effects_vec().contains(&crate::Effect::ReadClipboardText(node)),
+            "numeric field Paste must emit ReadClipboardText(node), got {:?}",
+            paste.effects_vec()
+        );
+        let _ = ctrls.handle_ime(&ImeEvent { commit: Some("64".into()), ..ImeEvent::default() });
+        assert_eq!(ctrls.editor().unwrap().value(), "64");
+        let _ = ctrls.handle_key(&primary('z')).expect("undo handled");
+        assert_eq!(ctrls.editor().unwrap().value(), "");
+        let mut redo = primary('z');
+        redo.modifiers.shift = true;
+        let _ = ctrls.handle_key(&redo).expect("redo handled");
+        assert_eq!(ctrls.editor().unwrap().value(), "64");
     }
 }

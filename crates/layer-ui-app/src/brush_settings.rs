@@ -1105,7 +1105,10 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
     let snap = ctx.snapshot_arc();
     upd.flat_map(|action| match action {
         NumericControlAction::FocusEdit(brush_item) => match OverlayPart::Form(part(brush_item, FormTarget::Readout)).node() {
-            Some(node) => Update::consumed().with_focus(node),
+            Some(node) => {
+                ctx.state_mut().brush_settings.numeric.attach_editor(node);
+                Update::consumed().with_focus(node)
+            }
             None => Update::consumed(),
         },
         NumericControlAction::ClearFocus => match initial_focus_node(snap.as_deref()) {
