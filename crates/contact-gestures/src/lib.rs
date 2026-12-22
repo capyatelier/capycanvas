@@ -21,11 +21,6 @@ const SCRUB_WINDOW_NS: u64 = 2_000_000_000;
 const SCRUB_LEG_SLOP_SCALE: f32 = 2.0;
 const SCRUB_TRANSVERSE_SLOP_SCALE: f32 = 3.0;
 
-pub fn within_tap_slop(origin: [f32; 2], position: [f32; 2], slop: f32) -> bool {
-    let dist = (position[0] - origin[0]).hypot(position[1] - origin[1]);
-    dist.is_finite() && dist <= slop
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TapDevice { Mouse, Pen, Touch }
 
@@ -264,7 +259,6 @@ struct Chord {
     pair_origin: Option<[[f32; 2]; 2]>,
     pair_at_lift: Option<PairMotion>,
     pair_broken: bool,
-    post_lift_origin: Option<[f32; 2]>,
     scrub: Option<TouchScrub>,
     accum: TransformAccum,
 }
@@ -335,7 +329,6 @@ impl Contacts {
         self.chord.scrub = None;
         self.chord.pair_at_lift = None;
         self.chord.pair_broken = true;
-        self.chord.post_lift_origin = None;
         self.chord.accum = TransformAccum::default();
         self.completed_pair = None;
     }
@@ -404,7 +397,6 @@ impl Contacts {
             self.chord.scrub = None;
             self.chord.pair_at_lift = None;
             self.chord.pair_broken = true;
-            self.chord.post_lift_origin = None;
             if eligible && matches!(self.decided(), Some(Intent::Drag(_) | Intent::Transform)) {
                 self.chord.first_up_ns = Some(self.chord.first_up_ns.map_or(time_ns, |ns| ns.min(time_ns)));
             } else { self.cancel(); }
@@ -436,7 +428,7 @@ impl Contacts {
             }
         };
         if self.chord.moved { self.chord.hold_ns = None; }
-        if phase == Phase::Up { return self.up(index, pos, time_ns, policy, control.is_some()); }
+        if phase == Phase::Up { return self.up(index, time_ns, policy, control.is_some()); }
         if matches!(self.chord.disposition, Disposition::Rejected | Disposition::Accepted(Intent::Hold | Intent::Scrub)) { return None; }
         if self.points.len() == 3 && self.chord.scrub.is_some() {
             if self.chord.last_ns.saturating_sub(self.chord.first_ns) > SCRUB_WINDOW_NS {
@@ -473,13 +465,6 @@ impl Contacts {
             }
             return None;
         }
-        if self.chord.first_up_ns.is_some()
-            && let Some(lift_origin) = self.chord.post_lift_origin
-            && !within_tap_slop(lift_origin, pos, policy.slop)
-        {
-            self.chord.pair_at_lift = None;
-            self.chord.pair_broken = true;
-        }
         match self.chord.disposition {
             Disposition::Accepted(Intent::Transform | Intent::Drag(_)) => {
                 if control.is_some() && axis.is_none() { return None; }
@@ -509,7 +494,6 @@ impl Contacts {
         chord.last_down_ns = chord.last_down_ns.max(time_ns);
         chord.last_ns = chord.last_ns.max(time_ns);
         chord.accum = TransformAccum::default();
-        chord.post_lift_origin = None;
         if count > 2 || chord.first_up_ns.is_some() {
             chord.pair_at_lift = None;
             chord.pair_broken = true;
@@ -522,7 +506,7 @@ impl Contacts {
         chord.pair_origin = (!chord.pair_broken && chord.peak <= 2).then(|| positions(&self.points)).flatten();
         chord.scrub = (pending && chord.peak == 3 && chord.first_up_ns.is_none()).then(|| positions(&self.points)).flatten().map(TouchScrub::new);
     }
-    fn up(&mut self, index: usize, pos: [f32; 2], time_ns: u64, policy: Policy, control_tap: bool) -> Option<Intent> {
+    fn up(&mut self, index: usize, time_ns: u64, policy: Policy, control_tap: bool) -> Option<Intent> {
         if self.chord.first_up_ns.is_none() && !self.chord.pair_broken { self.chord.pair_at_lift = self.pair_motion(); }
         self.points.remove(index);
         let chord = &mut self.chord;
@@ -531,15 +515,6 @@ impl Contacts {
         chord.first_up_ns = Some(first_up);
         chord.hold_ns = None;
         chord.scrub = None;
-        if self.points.len() == 1 && chord.post_lift_origin.is_none() {
-            chord.post_lift_origin = Some(self.points[0].position);
-        } else if self.points.is_empty()
-            && let Some(lift_origin) = chord.post_lift_origin.take()
-            && !within_tap_slop(lift_origin, pos, policy.slop)
-        {
-            chord.pair_at_lift = None;
-            chord.pair_broken = true;
-        }
         if !self.points.is_empty() || !chord.timely() || !matches!(chord.disposition, Disposition::Pending | Disposition::Accepted(Intent::Transform)) {
             return None;
         }

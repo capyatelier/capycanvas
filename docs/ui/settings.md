@@ -361,8 +361,8 @@ little faster so both moves settle at about the same time. Both take
 100 to 400 ms. Reduced motion makes both moves instant.
 Other navigation leaves outward pinches as ordinary zoom. Both fingers must
 move, finish the pinch within 300 ms and lift within 100 ms of each other.
-Pans, cancellation, extra contacts and continued panning after lifting one
-finger cannot reset the view. Slow pinches retain ordinary navigation.
+Pans, cancellation and extra contacts cannot reset the view. Slow pinches
+retain ordinary navigation.
 
 Touch → Fingers includes separate **Quick pinch to fit** and
 **Reverse pinch to restore view** switches. Both start on and are saved with the

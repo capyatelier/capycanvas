@@ -9134,3 +9134,51 @@ fn edit_last_stroke_600_move_slider_drag_publication_parity() {
     assert!(oil_candidates > 1, "Oil Paint previews must be presented during the drag, before release: {oil_candidates}");
     assert!(oil_frames <= 600 && oil_presents <= 600, "Oil Paint published more frames than moves: frames={oil_frames} presents={oil_presents}");
 }
+
+#[test]
+fn fast_pinch_with_staggered_lifts_quick_pinches_to_fit() {
+    use ctk_headless::InputPhase;
+    let config = HeadlessAppConfig::default().with_initial_size([1600, 1000]).with_refresh_hz(120.)
+        .with_presentation_mode(PresentationMode::Manual).with_stepped_loops();
+    let headless = HeadlessApp::launch(config).unwrap();
+    let ready = headless.wait_ready(Duration::from_secs(240)).unwrap();
+    let [x, y] = rect_center(ready.work_area_logical.map(|v| v as f32));
+    let app = headless.app();
+    let mut vblank = headless.tick_vblank();
+    let mut failures = Vec::new();
+    for stagger_frames in [0usize, 1, 2, 3, 5, 7, 9, 11] {
+        app.dispatch(UiAction::SetRotation { rotation: std::f32::consts::FRAC_PI_2 }).unwrap();
+        app.dispatch(UiAction::Invoke { command: CommandId::FitCanvas }).unwrap();
+        let fit = quiesce(&headless);
+        app.dispatch(UiAction::SetRotation { rotation: 1.1 }).unwrap();
+        app.dispatch(UiAction::SetZoom { zoom: fit.camera_zoom * 6. }).unwrap();
+        let prior = quiesce(&headless);
+        let mut spread = [200f32, 200f32];
+        let touch = |slot: i32, phase, spread: f32| {
+            headless.inject(HeadlessEvent::Touch { slot, phase, position_logical: [x + if slot == 0 { -spread } else { spread }, y] });
+        };
+        touch(0, InputPhase::Down, spread[0]);
+        touch(1, InputPhase::Down, spread[1]);
+        vblank = refresh(&headless, vblank).0;
+        for _ in 0..12 {
+            spread = spread.map(|s| s - 10.);
+            touch(0, InputPhase::Move, spread[0]);
+            touch(1, InputPhase::Move, spread[1]);
+            vblank = refresh(&headless, vblank).0;
+        }
+        touch(0, InputPhase::Up, spread[0]);
+        for _ in 0..stagger_frames {
+            vblank = refresh(&headless, vblank).0;
+            spread[1] -= 10.;
+            touch(1, InputPhase::Move, spread[1]);
+        }
+        touch(1, InputPhase::Up, spread[1]);
+        for _ in 0..80 { vblank = refresh(&headless, vblank).0; }
+        let settled = quiesce(&headless);
+        if (settled.camera_zoom / fit.camera_zoom - 1.).abs() >= 1e-3 {
+            failures.push((stagger_frames, prior.camera_zoom, settled.camera_zoom));
+        }
+    }
+    headless.close();
+    assert!(failures.is_empty(), "fast pinch did not quick-pinch to fit, as (stagger frames, zoom before, settled zoom): {failures:?}");
+}

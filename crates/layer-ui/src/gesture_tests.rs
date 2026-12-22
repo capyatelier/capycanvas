@@ -367,6 +367,48 @@ fn quick_pinch_rejects_cancellation_extra_contacts_pan_and_staggered_release() {
     }
 }
 
+fn fast_pinch(s: &mut UiSession<Recorder>, outward: bool, start: u64, lifter: u64, stagger: u64, spacing: u64) {
+    let (near, far) = ([400f32, 600.], [200f32, 800.]);
+    let (from, to) = if outward { (near, far) } else { (far, near) };
+    let at = |id: u64, t: u64| [from[id as usize] + (to[id as usize] - from[id as usize]) * (t - start) as f32 / 152., 400.];
+    let lift = start + 152 + lifter * spacing;
+    let mut events = Vec::new();
+    for id in 0..2 {
+        let up = if id == lifter { lift } else { lift + stagger };
+        let mut t = start + id * spacing;
+        events.push((t, id, ContactPhase::Down));
+        while t + 8 < up { t += 8; events.push((t, id, ContactPhase::Move)); }
+        events.push((up, id, ContactPhase::Up));
+    }
+    events.sort_by_key(|&(t, id, _)| (t, id != lifter));
+    for (t, id, phase) in events { finger(s, 10 + id, phase, at(id, t), t); }
+}
+
+#[test]
+fn fast_pinches_fit_and_restore_while_the_last_finger_follows_through() {
+    let mut missed = Vec::new();
+    for spacing in [0, 4] {
+        for lifter in 0..2 {
+            for stagger in [0, 8, 16, 33, 50, 90, 120] {
+                let mut s = painted_session();
+                s.state.camera.rotate_to(0.7).unwrap();
+                let before = s.state.camera.view();
+                fast_pinch(&mut s, false, 0, lifter, stagger, spacing);
+                let fitted = s.animating_view();
+                pinch_frame(&mut s, 900);
+                fast_pinch(&mut s, true, 1000, lifter, stagger, spacing);
+                let restored = s.animating_view();
+                pinch_frame(&mut s, 1900);
+                let quick = stagger <= 100;
+                if fitted != quick || restored != quick || quick && s.state.camera.view() != before {
+                    missed.push(format!("spacing {spacing} lifter {lifter} stagger {stagger}: fit {fitted} restore {restored}"));
+                }
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
 #[test]
 fn held_fingers_repeat_history_and_release_never_adds_a_tap() {
     for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Mac, Platform::Ios, Platform::Windows] {
@@ -1728,8 +1770,9 @@ fn continuous_canvas_navigation_follows_three_fingers_and_single_finger_continua
     finger(&mut s, 11, ContactPhase::Move, [450., 400.], 70);
     finger(&mut s, 11, ContactPhase::Up, [450., 400.], 80);
     finger(&mut s, 10, ContactPhase::Move, [365., 400.], 90);
-    finger(&mut s, 10, ContactPhase::Up, [365., 400.], 100);
-    assert!(!s.animating_view(), "continued pan after first lift suppresses quick fit");
+    finger(&mut s, 10, ContactPhase::Move, [420., 400.], 170);
+    finger(&mut s, 10, ContactPhase::Up, [425., 400.], 181);
+    assert!(!s.animating_view(), "a pan continuing past 100 ms after the first lift does not quick-fit");
 
     let mut s = painted_session();
     let start_cam = s.state.camera.clone();

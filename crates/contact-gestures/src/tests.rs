@@ -357,8 +357,8 @@ fn canvas_transform_thresholds_reduction_and_scrub_priority() {
     pan_after_pinch.contact(2, Phase::Up, Some([450.0, 400.0]), 80 * ms, policy, true);
     pan_after_pinch.contact(1, Phase::Move, Some([362.0, 400.0]), 90 * ms, policy, true);
     assert!(pan_after_pinch.transform().is_some());
-    assert_eq!(pan_after_pinch.contact(1, Phase::Up, Some([362.0, 400.0]), 100 * ms, policy, true), None);
-    assert!(pan_after_pinch.released_pair().is_none(), "deliberate continued pan clears quick pinch");
+    pan_after_pinch.contact(1, Phase::Move, Some([420.0, 400.0]), 170 * ms, policy, true);
+    assert_eq!(pan_after_pinch.contact(1, Phase::Up, Some([425.0, 400.0]), 181 * ms, policy, true), None, "a pan past 100 ms after the first lift is not a quick pinch");
 
     let mut scrub = Contacts::default();
     for id in 0..3u64 { scrub.contact(id, Phase::Down, Some([300.0 + 80.0 * id as f32, 400.0]), (10 + id) * ms, policy, true); }
@@ -543,4 +543,35 @@ fn three_finger_scrub_uses_three_slop_transverse_limit_and_sticky_failure() {
         }
     }
     assert!(!joined_scrub, "third finger joining committed pair transform must never scrub");
+}
+
+#[test]
+fn a_fast_pinch_quick_pinches_while_the_last_finger_keeps_moving_after_the_first_lift() {
+    let policy = Policy::logical(1.);
+    let mut results = Vec::new();
+    for stagger_ms in [0u64, 8, 16, 24, 40, 56, 72, 90] {
+        let mut contacts = Contacts::default();
+        let ms = |t: u64| 1_000_000_000 + t * 1_000_000;
+        let mut xs = [300f32, 700.];
+        contacts.contact(1, Phase::Down, Some([xs[0], 400.]), ms(0), policy, true);
+        contacts.contact(2, Phase::Down, Some([xs[1], 400.]), ms(12), policy, true);
+        let mut t = 20;
+        for _ in 0..12 {
+            xs[0] += 10.;
+            xs[1] -= 10.;
+            contacts.contact(1, Phase::Move, Some([xs[0], 400.]), ms(t), policy, true);
+            contacts.contact(2, Phase::Move, Some([xs[1], 400.]), ms(t + 4), policy, true);
+            t += 8;
+        }
+        contacts.contact(1, Phase::Up, Some([xs[0], 400.]), ms(t), policy, true);
+        let lift = t;
+        while t + 8 <= lift + stagger_ms {
+            t += 8;
+            xs[1] -= 10.;
+            contacts.contact(2, Phase::Move, Some([xs[1], 400.]), ms(t), policy, true);
+        }
+        let last = contacts.contact(2, Phase::Up, Some([xs[1], 400.]), ms(lift + stagger_ms), policy, true);
+        results.push((stagger_ms, last));
+    }
+    assert!(results.iter().all(|(_, intent)| *intent == Some(Intent::QuickPinch { outward: false })), "{results:?}");
 }
