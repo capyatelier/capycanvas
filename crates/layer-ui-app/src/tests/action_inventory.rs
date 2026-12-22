@@ -536,7 +536,7 @@ fn locate_node(host: &WorkspaceHost, locator: &str) -> Option<(accesskit::NodeId
     let matches = |value: Option<&str>| value.is_some_and(|v| glob(pattern, v));
     let role = |node: &accesskit::Node| format!("{:?}", node.role());
     let inert = |node: &accesskit::Node| matches!(role(node).as_str(), "Group" | "GenericContainer" | "TabList" | "Toolbar" | "Label" | "TextRun" | "Image");
-    tree.nodes.iter().filter(|(_, node)| match kind {
+    tree.nodes.iter().filter(|(_, node)| node.bounds().is_some()).filter(|(_, node)| match kind {
         "id" => matches(node.author_id()),
         "any" => matches(node.label()),
         "slider" => role(node) == "Slider" && matches(node.label()),
