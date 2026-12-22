@@ -418,7 +418,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                         control: FormControl::Menu(&curves.selected), enabled: true }));
                 }
                 blocks.push(FormBlock::Curve { id: item(BrushItem::Curve(input.input)), square: true, readouts: None, reset: &input.curve.controls.reset_label,
-                    curve: CurveEditor { view: &input.curve, white: None, disabled: false, directions: None } });
+                    curve: CurveEditor { view: &input.curve, white: None, disabled: false, directions: None, histogram: &[] } });
                 if let Some(shared) = input.curve_menu.as_ref().and_then(|curves| curves.use_shared.as_ref()) {
                     blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::PenSharedCurve(input.input)), label: "", description: "",
                         control: FormControl::FlatAction(&shared.label), enabled: true }));

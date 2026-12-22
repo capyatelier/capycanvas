@@ -798,3 +798,23 @@ fn histogram_captured_source_serializes_compact_public_identity_without_records(
         assert!(compact.len()<80);assert!(!compact.contains("application"));assert!(!compact.contains("values"));
     }
 }
+
+#[test]
+fn histogram_logarithmic_action_syncs_tonal_histogram_across_polls() {
+    let mut s = tonal_histogram_session();
+    assert!(!s.state.histogram.logarithmic);
+    assert!(!s.state.tonal_histogram.logarithmic);
+
+    s.dispatch(UiAction::Histogram { action: HistogramAction::Logarithmic { enabled: true } }).unwrap();
+    assert!(s.state.histogram.logarithmic);
+    assert!(s.state.tonal_histogram.logarithmic);
+
+    s.frame(100_000_000, 100_000_000).unwrap();
+    assert!(s.state.tonal_histogram.logarithmic);
+
+    s.dispatch(UiAction::Histogram { action: HistogramAction::Logarithmic { enabled: false } }).unwrap();
+    assert!(!s.state.histogram.logarithmic);
+    assert!(!s.state.tonal_histogram.logarithmic);
+    s.frame(200_000_000, 200_000_000).unwrap();
+    assert!(!s.state.tonal_histogram.logarithmic);
+}

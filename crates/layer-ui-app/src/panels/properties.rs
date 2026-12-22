@@ -14,8 +14,8 @@ use layer_ui::{
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_contact, curve_key, curve_remove};
 use layer_ui_kit::components::charts::{
-    visit_property_controls, PropertyPanelLayout, PropertyControlRects, paint_property_import_note,
-    paint_property_toggle,
+    visit_property_controls, PropertyPanelLayout, PropertyControlRects, paint_property_histogram,
+    paint_property_import_note, paint_property_toggle,
 };
 use layer_ui_kit::components::controls::{TextRole, ToolNumberStyle};
 use super::tool_settings::BoundNumber;
@@ -104,7 +104,13 @@ impl<'a> PropertyBinding<'a> {
         author: String,
     ) -> bool {
         if let Some(view) = self.control.curve_editor() {
-            CurveEditor { view: &view, white, disabled: !self.enabled, directions: None }.paint(&mut ctx.paint, ctx.theme, rect);
+            let histogram = if self.trial_serial.is_none() {
+                ctx.snapshot.histograms.tonal_histogram.histogram_plot()
+            } else {
+                Vec::new()
+            };
+            CurveEditor { view: &view, white, disabled: !self.enabled, directions: None, histogram: &histogram }
+                .paint(&mut ctx.paint, ctx.theme, rect);
         }
         ctx.record(ElementKind::CustomDrawing, rect, Some(&self.control.label));
         if !self.enabled {
@@ -348,6 +354,12 @@ impl PanelModule for PropertiesPanel {
                     &note.dismiss_label,
                     PanelButtonOptions { author_id: Some("property-import-note-dismiss"), enabled: true, ..Default::default() },
                 );
+            }
+
+            if let Some(rect) = layout.histogram {
+                let series = snapshot.histograms.tonal_histogram.histogram_plot();
+                paint_property_histogram(&mut ctx.paint, ctx.theme, rect, &series, !props.enabled);
+                ctx.record(ElementKind::CustomDrawing, rect, None);
             }
 
             let mut curve_seq = 0;

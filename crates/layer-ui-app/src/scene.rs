@@ -856,6 +856,16 @@ pub(crate) fn update_snapshot(
     if reduced_motion { state.zen_opacity = target; }
     state.last_zen_mode = zen_now;
 
+    let search = next.command_search.as_ref().as_ref();
+    let param_key = search.and_then(|s| s.parameter.as_ref()).map(|p| p.id.as_str());
+    let init_q = search.and_then(|s| s.parameter.as_ref()).and_then(|p| p.parameter.as_ref())
+        .map(|pm| pm.text.as_str()).or_else(|| search.map(|s| s.query.as_str())).unwrap_or("");
+    state.command_search.sync(search.is_some(), param_key, init_q, CAPY_METRICS.typography.body.size);
+    if search.is_none() && components.focused_node() == Some(a11y::COMMAND_SEARCH_NODE_ID) {
+        components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID));
+        components.focus_mut().set_focused_takes_text(false);
+    }
+
     sync_drawer_transitions(state, &next, now_ns);
     let next_phone = (state.last_viewport[0] > 0.0 && state.last_viewport[1] > 0.0)
         .then(|| next.layout.phone.resolve(&next.layout.workspace.layout, state.last_viewport))
@@ -865,12 +875,6 @@ pub(crate) fn update_snapshot(
     state.phone.sync_snapshot(state.snapshot.as_ref(), &next, next_phone.as_ref(), kb_focused, popup_open, now_ns, reduced_motion);
     state.expansion.sync(next.panel_configuration.as_ref(), &next.layout.workspace.layout, now_ns, state.motion.reduced_motion());
     let _ = state.configuration_sliders.reconcile(next.acked_action_seq);
-
-    let search = next.command_search.as_ref().as_ref();
-    let param_key = search.and_then(|s| s.parameter.as_ref()).map(|p| p.id.as_str());
-    let init_q = search.and_then(|s| s.parameter.as_ref()).and_then(|p| p.parameter.as_ref())
-        .map(|pm| pm.text.as_str()).or_else(|| search.map(|s| s.query.as_str())).unwrap_or("");
-    state.command_search.sync(search.is_some(), param_key, init_q, CAPY_METRICS.typography.body.size);
     let dialog = crate::dialogs::OpenDialog::of(&next);
     let single_pane = crate::overlays::presentation(Some(&next), state.layout.resolved.as_deref(), state.last_viewport, layer_ui::DialogRole::Editor).single_pane();
     let values = dialog.as_ref().map(|dialog| dialog.field_values(single_pane)).unwrap_or_default();

@@ -73,6 +73,22 @@ pub struct CurveEditor<'a> {
     pub white: Option<f32>,
     pub disabled: bool,
     pub directions: Option<CurveDirections>,
+    pub histogram: &'a [(usize, Vec<f32>)],
+}
+
+pub(crate) fn paint_histogram_series<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    series: &[(usize, Vec<f32>)],
+    disabled: bool,
+) {
+    let alpha = if disabled { 0.16 } else if theme.palette.dark { 0.36 } else { 0.32 };
+    for (channel, bins) in series {
+        if bins.len() >= 2 && bins.iter().any(|&h| h > 0.0) {
+            ctx.step_area(rect, bins.clone(), theme.palette.histogram_colors[(*channel).min(3)].with_alpha(alpha));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -123,6 +139,7 @@ impl CurveEditor<'_> {
         if inner.width < 8.0 || inner.height < 8.0 {
             return;
         }
+        paint_histogram_series(ctx, theme, inner, self.histogram, self.disabled);
         let to_xy = |[gx, gy]: [f32; 2]| {
             [
                 inner.x + gx.clamp(0.0, 1.0) * inner.width,

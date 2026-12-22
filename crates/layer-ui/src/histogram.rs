@@ -289,7 +289,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             HistogramAction::Channel { index } if index < 5 => self.state.histogram.channel = index,
             HistogramAction::WaveformChannel { index } if index < 5 => self.state.waveform.channel = index,
             HistogramAction::WaveformLogarithmic { enabled } => self.state.waveform.logarithmic = enabled,
-            HistogramAction::Logarithmic { enabled } => self.state.histogram.logarithmic = enabled,
+            HistogramAction::Logarithmic { enabled } => {
+                self.state.histogram.logarithmic = enabled;
+                self.state.tonal_histogram.logarithmic = enabled;
+            }
             HistogramAction::Shadows { enabled } => self.state.histogram.shadows = enabled,
             HistogramAction::Highlights { enabled } => self.state.histogram.highlights = enabled,
             _ => return Err("Invalid histogram control".into()),
@@ -302,6 +305,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let l = &self.state.localization;
         let float = self.engine.document().composition().color.depth.is_float();
         self.state.histogram.refresh_copy(&mut self.histogram_captions[0],l,float);
+        self.state.tonal_histogram.logarithmic = self.state.histogram.logarithmic;
         self.state.tonal_histogram.refresh_copy(&mut self.histogram_captions[1],l,float);
         let waveform=&mut self.state.waveform;let histogram=&self.state.histogram;
         waveform.data=histogram.data.clone();waveform.source=histogram.source;
@@ -328,6 +332,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         view.channel = tonal.channel;
+        view.logarithmic = self.state.histogram.logarithmic;
         if tonal.demand && !task.settled && self.histogram.active {
             self.engine.backend_mut().cancel_snapshot();
             self.histogram.active = false;

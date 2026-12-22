@@ -2489,5 +2489,36 @@ fn phone_insert_effect_opens_properties_sheet_requests_tonal_histogram_and_clear
     assert_eq!(s.state.workspace.layout, before_layout, "phone effect insertion must not mutate docked layout");
 }
 
+#[test]
+fn phone_sheet_policy_sizes_portrait_drawer_to_natural_extent_without_changing_landscape() {
+    let mut s = phone_session_for(Platform::Android, WorkspacePreset::Photographer, [390, 844]);
+    let layout = s.phone_layout().unwrap();
+    let kind = PhoneSheetKind::Drawer(crate::PhoneDrawerAnchor::Sheet);
+    let base = layout.sheet_policy(kind, None, false);
+    assert_eq!(base.stops.len(), 3);
+    let normal_open = base.stops[1];
+    let normal_expanded = base.stops[2];
+
+    let snug = layout.sheet_policy(kind, Some(260.0), false);
+    assert_eq!(snug.stops, vec![0.0, 260.0]);
+    assert!(snug.layout.merged);
+    assert!(!snug.keyboard_retargets_expanded);
+    assert_eq!(snug.layout.open.height, 260.0);
+    assert_eq!(snug.layout.expanded.height, 260.0);
+
+    let mid_tall = normal_open + PhoneLayout::SHEET_STOP_MERGE + 40.0;
+    assert!(mid_tall < normal_expanded);
+    let capped = layout.sheet_policy(kind, Some(mid_tall), false);
+    assert_eq!(capped.stops, vec![0.0, normal_open, mid_tall]);
+    assert!(!capped.layout.merged);
+
+    s.set_viewport([844.0, 390.0], [1688, 780]).unwrap();
+    let land = s.phone_layout().unwrap();
+    let land_base = land.sheet_policy(kind, None, false);
+    let land_natural = land.sheet_policy(kind, Some(260.0), false);
+    assert_eq!(land_natural.stops, land_base.stops);
+    assert_eq!(land_natural.layout.open, land_base.layout.open);
+}
+
 
 include!("phone_restore_tests.rs");

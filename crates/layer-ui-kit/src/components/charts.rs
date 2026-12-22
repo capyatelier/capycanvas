@@ -120,25 +120,63 @@ pub fn snap_rect_inward(r: Rect, scale: f32) -> Rect {
 
 use layer_ui::PropertyHeaderPart;
 
-fn property_header_rows<'a>(width: f32, m: &CapyMetrics, parts: impl Iterator<Item = PropertyHeaderPart<'a>>,
-    mut visit: impl FnMut(PropertyHeaderPart<'a>, Rect)) -> usize {
+fn property_header_rows<'a>(
+    props: &'a LayerPropertiesView,
+    width: f32,
+    m: &CapyMetrics,
+    mut visit: impl FnMut(PropertyHeaderPart<'a>, Rect),
+) -> usize {
     let (mut x, mut rows) = (0.0, 0usize);
-    for part in parts {
+    let choice_metrics = m.choice_field_metrics();
+    let group_metrics = m.standard_menu_button_metrics();
+    for part in props.header_parts() {
         let desired = match part {
-            PropertyHeaderPart::Pages => (width * prm::PAGE_MENU_WIDTH_RATIO).clamp(prm::PAGE_MENU_MIN_WIDTH, prm::PAGE_MENU_MAX_WIDTH),
+            PropertyHeaderPart::Pages => {
+                let text_w = props.pages.iter()
+                    .map(|p| super::controls::measure_text_width_shared(&p.label, m.typography.header))
+                    .fold(0.0_f32, f32::max)
+                    .max(props.page.as_deref().map_or(0.0, |p| {
+                        super::controls::measure_text_width_shared(p, m.typography.header)
+                    }))
+                    .ceil();
+                choice_metrics.natural_width(false, text_w)
+            }
             PropertyHeaderPart::Resource => width,
-            PropertyHeaderPart::Group { label, .. } | PropertyHeaderPart::Command { label, .. } => {
-                let text = (label.chars().count() as f32 * prm::ACTION_BTN_CHAR_WIDTH + prm::ACTION_BTN_PAD_X)
-                    .clamp(prm::ACTION_BTN_MIN_WIDTH, prm::ACTION_BTN_MAX_WIDTH);
-                if matches!(part, PropertyHeaderPart::Group { .. }) { text + m.icon.sm } else { text }
+            PropertyHeaderPart::Group { label, .. } => {
+                let text_w = super::controls::measure_text_width_shared(label, m.typography.header).ceil();
+                group_metrics.natural_width(false, text_w)
+            }
+            PropertyHeaderPart::Command { label, .. } => {
+                super::controls::measure_text_width_shared(label, m.typography.caption).ceil() + m.spacing.md * 2.0
             }
         };
-        let w = desired.min(width);
+        let w = desired.ceil().min(width);
         if rows == 0 || x > 0.0 && x + w > width { x = 0.0; rows += 1; }
         visit(part, Rect::new(x, (rows - 1) as f32 * (m.control_height + m.spacing.sm), w, m.control_height));
         x += w + m.spacing.sm;
     }
     rows
+}
+
+pub fn paint_property_histogram<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    series: &[(usize, Vec<f32>)],
+    disabled: bool,
+) {
+    let c = &theme.palette;
+    let m = &theme.metrics;
+    ctx.declare(rect)
+        .fill(c.native_control_fill)
+        .radius(m.radius.sm)
+        .shape(ctk_scene::ShapeKind::Squircle)
+        .border(ctk::Border::new(c.border, 1.0))
+        .finish();
+    let inner = rect.inset(ctk_scene::Edges::all(4.0));
+    if inner.width >= 8.0 && inner.height >= 8.0 {
+        super::curve::paint_histogram_series(ctx, theme, inner, series, disabled);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -253,14 +291,30 @@ pub struct PropertyPanelLayout<'a> {
     pub add_filter: Option<Rect>,
     pub actions: Vec<(PropertyHeaderPart<'a>, Rect)>,
     pub import_note: Option<PropertyImportNoteRects>,
+    pub histogram: Option<Rect>,
     pub controls: Rect,
     pub choice_label_width: f32,
     pub content_height: f32,
 }
 impl<'a> PropertyPanelLayout<'a> {
     pub fn measured_height(props: &LayerPropertiesView, content_width: f32, m: &CapyMetrics) -> f32 {
-        let rows = property_header_rows(content_width, m, props.header_parts(), |_, _| {});
+        let rows = property_header_rows(props, content_width, m, |_, _| {});
         properties_content_height(props, content_width, m, rows)
+    }
+
+    pub fn phone_sheet_natural_height(
+        props: &LayerPropertiesView,
+        sheet_width: f32,
+        content_padding: [f32; 4],
+        footer_height: f32,
+        m: &CapyMetrics,
+    ) -> f32 {
+        let [pad_l, pad_t, pad_r, pad_b] = content_padding.map(|v| v.max(0.0));
+        let outer_inset = (m.drawer.padding - m.spacing.panel_inset).max(0.0);
+        let inner_w = (sheet_width - pad_l - pad_r - 2.0 * outer_inset - 2.0 * m.spacing.panel_inset)
+            .max(prm::MIN_VIEWPORT_SIZE);
+        let content_h = Self::measured_height(props, inner_w, m);
+        (content_h + 2.0 * outer_inset + pad_t + pad_b + footer_height.max(0.0)).ceil()
     }
 
     pub fn compute(viewport: Rect, props: &'a LayerPropertiesView, theme: &CapyTheme) -> Option<Self> {
@@ -278,7 +332,7 @@ impl<'a> PropertyPanelLayout<'a> {
         let row_step = m.control_height + m.spacing.sm;
         let actions_y = type_y + if layer_type.is_some() || add_filter.is_some() { row_step } else { 0. };
         let mut actions = Vec::new();
-        let action_rows = property_header_rows(content.width, m, props.header_parts(), |part, r| actions.push((part, r.translate(content.x, actions_y))));
+        let action_rows = property_header_rows(props, content.width, m, |part, r| actions.push((part, r.translate(content.x, actions_y))));
         let note_y = actions_y + action_rows as f32 * row_step;
         let (import_note, controls_y) = if let Some(note) = props.import_note.as_ref() {
             let pad = m.spacing.sm;
@@ -312,12 +366,18 @@ impl<'a> PropertyPanelLayout<'a> {
         } else {
             (None, note_y)
         };
+        let (histogram, controls_y) = if props.histogram {
+            let rect = Rect::new(content.x, controls_y, content.width, prm::LEVELS_HISTOGRAM_HEIGHT);
+            (Some(rect), rect.max_y() + m.spacing.sm)
+        } else {
+            (None, controls_y)
+        };
         let controls = Rect::new(content.x, controls_y, content.width, 0.);
         let content_height = properties_content_height(props, content.width, m, action_rows).max(viewport.height);
         let choice_label_width = props.controls.iter().filter(|c| matches!(c.kind, PropertyKind::Choice { .. }))
             .map(|c| super::controls::measure_text_width_shared(&c.label, m.typography.body).ceil())
             .fold(0., f32::max).min((content.width - m.control_height - m.spacing.sm).max(0.));
-        Some(Self { viewport, title, layer_type, add_filter, actions, import_note, controls, choice_label_width, content_height })
+        Some(Self { viewport, title, layer_type, add_filter, actions, import_note, histogram, controls, choice_label_width, content_height })
     }
 }
 
@@ -389,10 +449,12 @@ fn properties_content_height(props: &LayerPropertiesView, content_width: f32, m:
     let has_type = !props.layer_type.is_empty() || props.add_filter.is_some();
     let row_gap = m.spacing.sm;
     let note_height = props.import_note.as_ref().map_or(0.0, |note| property_import_note_height(note, content_width, m) + row_gap);
+    let hist_height = if props.histogram { prm::LEVELS_HISTOGRAM_HEIGHT + row_gap } else { 0.0 };
     let trailing_gap = if props.controls.last().is_some_and(|c| matches!(c.kind, PropertyKind::Curve | PropertyKind::Gradient)) { 0. } else { row_gap };
     2. * m.spacing.panel_inset + m.typography.title.line_height + row_gap
         + (m.control_height + row_gap) * (usize::from(has_type) + action_rows) as f32
         + note_height
+        + hist_height
         + visit_property_controls(props, m, Rect::ZERO, |_, _, _, _| {}) - trailing_gap
 }
 

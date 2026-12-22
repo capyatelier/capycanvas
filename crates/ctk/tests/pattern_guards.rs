@@ -97,9 +97,7 @@ const APP_TWEEN_ALLOW: [(&str, usize, &str); 2] = [
     ("layer-ui-app/src/workspace.rs", 2, "audit 6: drawer and progress tweens move onto ctk Transition"),
 ];
 
-const ESTIMATED_WIDTH_ALLOW: [(&str, usize, &str); 1] = [
-    ("layer-ui-kit/src/components/charts.rs", 1, "audit 8a: label widths come from measured text"),
-];
+const ESTIMATED_WIDTH_ALLOW: [(&str, usize, &str); 0] = [];
 
 const APP_AND_KIT: [&str; 2] = ["layer-ui-app", "layer-ui-kit"];
 

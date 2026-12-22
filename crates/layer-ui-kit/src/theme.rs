@@ -1394,6 +1394,17 @@ impl CapyMetrics {
             icon_gap: self.spacing.md, chevron_size: self.icon.md, text_gap: self.spacing.md }
     }
 
+    pub(crate) fn standard_menu_button_metrics(&self) -> ctk::style::MenuButtonMetrics {
+        ctk::style::MenuButtonMetrics {
+            pad_x: self.spacing.md,
+            icon_pad_x: self.spacing.md,
+            icon_size: self.icon.md,
+            icon_gap: self.spacing.sm,
+            chevron_size: self.icon.md,
+            text_gap: self.spacing.md,
+        }
+    }
+
     pub const DEFAULT: Self = {
         let base = Tokens::dark();
         let m = PANEL_CONTROL_METRICS;
@@ -2514,14 +2525,12 @@ impl MenuButtonCatalog for CapyTheme {
                 }
                 s.metrics.text_gap = m.spacing.sm;
                 if matches!(class, CapyMenuButton::ChoiceField | CapyMenuButton::ChoiceMenu) { s.metrics = m.choice_field_metrics(); }
-                if class == CapyMenuButton::AlertChoice {
+                if class == CapyMenuButton::Standard {
+                    s.metrics = m.standard_menu_button_metrics();
+                } else if class == CapyMenuButton::AlertChoice {
+                    s.metrics = m.standard_menu_button_metrics();
                     s.metrics.pad_x = m.form.alert_entry_pad;
                     s.metrics.icon_pad_x = m.form.alert_entry_pad;
-                }
-                if matches!(class, CapyMenuButton::Standard | CapyMenuButton::AlertChoice) {
-                    s.metrics.icon_size = m.icon.md;
-                    s.metrics.icon_gap = m.spacing.sm;
-                    s.metrics.text_gap = m.spacing.md;
                 }
             }
             CapyMenuButton::Secondary => {

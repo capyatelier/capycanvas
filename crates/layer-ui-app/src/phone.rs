@@ -105,6 +105,32 @@ impl Default for PhoneSheetHost {
     }
 }
 
+fn phone_properties_natural_extent(phone: &PhoneLayout, snap: &UiSnapshot) -> Option<f32> {
+    if phone.landscape {
+        return None;
+    }
+    let drawer = crate::drawers::find_drawer(snap, crate::hit::DrawerId::Phone)?;
+    if !matches!(drawer.anchor, layer_ui::DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet })
+        || drawer.columns.len() != 1
+        || drawer.columns[0].as_slice() != [layer_ui::Panel::Properties]
+    {
+        return None;
+    }
+    let base = phone.sheet_layout(false);
+    if base.full_page || base.edge != layer_ui::Edge::Bottom {
+        return None;
+    }
+    let metrics = CAPY_METRICS.for_phone_sheet();
+    let footer_h = if filter_try_bar(snap).is_some() { EDGE_SHEET_FILTER_FOOTER_HEIGHT } else { 0.0 };
+    Some(layer_ui_kit::components::charts::PropertyPanelLayout::phone_sheet_natural_height(
+        &snap.document.layer_properties,
+        base.open.width,
+        base.content_padding,
+        footer_h,
+        &metrics,
+    ))
+}
+
 impl PhoneSheetHost {
     pub(crate) fn active(&self) -> Option<PhoneSheetKind> { self.active }
     pub(crate) fn is_open(&self) -> bool { self.active.is_some() }
@@ -198,6 +224,15 @@ impl PhoneSheetHost {
         edge_sheet_filter_covered(&policy, slide_ext, live_ext, phone, filter_try_bar_bounds(snap, phone), theme)
     }
 
+    fn sync_properties_natural_open(&self, phone: &PhoneLayout, snap: &UiSnapshot) {
+        let sheet_drawer = PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet);
+        if let Some(ext) = phone_properties_natural_extent(phone, snap) {
+            self.natural_open.set(Some((sheet_drawer, ext)));
+        } else if self.natural_open.get().is_some_and(|(k, _)| k == sheet_drawer) {
+            self.natural_open.set(None);
+        }
+    }
+
     pub(crate) fn sync_snapshot(
         &mut self, prev: Option<&Arc<UiSnapshot>>, next: &UiSnapshot,
         phone: Option<&PhoneLayout>, kb: bool, now_ns: u64, reduced: bool,
@@ -209,7 +244,11 @@ impl PhoneSheetHost {
             self.last_stops.clear();
             return;
         };
-        match (self.active, active_sheet_in(next)) {
+        let next_active = active_sheet_in(next);
+        if next_active.is_some() {
+            self.sync_properties_natural_open(phone, next);
+        }
+        match (self.active, next_active) {
             (None, None) => {}
             (Some(old), None) => {
                 let policy = self.policy(phone, old, kb);
@@ -233,10 +272,10 @@ impl PhoneSheetHost {
                 let policy = self.policy(phone, new, next_kb);
                 let prev_started_expanded = prev_kind.is_some_and(|k| self.policy(phone, k, kb).starts_expanded);
                 (self.retiring, self.active) = (None, Some(new));
-                (self.last_kb_expanded, self.last_stops) = (next_kb && phone.keyboard > 0.0, policy.stops.clone());
+                (self.last_kb_expanded, self.last_stops) = (kb && phone.keyboard > 0.0, policy.stops.clone());
                 let max_stop = policy.stops.len().saturating_sub(1);
                 let open_ext = policy.stops.get(1).copied().unwrap_or(1.0);
-                let target = if prev_kind.is_none() || prev_started_expanded || policy.starts_expanded || self.last_kb_expanded {
+                let target = if prev_kind.is_none() || prev_started_expanded || policy.starts_expanded || (next_kb && phone.keyboard > 0.0) {
                     if prev_kind.is_none() && self.track.stop() == 0 && !self.track.settling(now_ns) {
                         self.track.snap_to(0, 0.0);
                     }
@@ -536,6 +575,27 @@ impl RailReveal {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PhoneSheetGeom {
+    viewport: [u32; 2],
+    insets: [u32; 4],
+    safe_area: [u32; 4],
+    gesture_insets: [u32; 4],
+    keyboard: u32,
+}
+
+impl PhoneSheetGeom {
+    fn of(phone: &PhoneLayout) -> Self {
+        Self {
+            viewport: phone.viewport.map(f32::to_bits),
+            insets: phone.insets.map(f32::to_bits),
+            safe_area: phone.safe_area.map(f32::to_bits),
+            gesture_insets: phone.gesture_insets.map(f32::to_bits),
+            keyboard: phone.keyboard.to_bits(),
+        }
+    }
+}
+
 pub(crate) struct PhoneHostState {
     pub(crate) sheet: PhoneSheetHost,
     pub(crate) pager: PhonePagerHost,
@@ -558,6 +618,7 @@ pub(crate) struct PhoneHostState {
     last_workspace_id: Option<String>,
     last_adoption_serial: u64,
     last_landscape: Option<bool>,
+    phone_sheet_geom: Option<PhoneSheetGeom>,
     last_turn_generation: u64,
     last_phone_active: bool,
     last_now_ns: u64,
@@ -588,6 +649,7 @@ impl PhoneHostState {
             last_workspace_id: None,
             last_adoption_serial: 0,
             last_landscape: None,
+            phone_sheet_geom: None,
             last_turn_generation: 0,
             last_phone_active: false,
             last_now_ns: 0,
@@ -719,7 +781,8 @@ impl PhoneHostState {
             let _ = self.sliders.cancel(now_ns, reduced);
             (self.slider_optimistic, self.slider_held_lane) = ([None; 2], None);
         }
-        (self.last_phone_active, self.last_landscape) = (active_phone, next_landscape);
+        (self.last_phone_active, self.last_landscape, self.phone_sheet_geom) =
+            (active_phone, next_landscape, phone.map(PhoneSheetGeom::of));
         let prev_drawer = prev.and_then(|p| active_sheet_in(p)).filter(|k| is_drawer_kind(*k));
         let next_drawer = active_sheet_in(next).filter(|k| is_drawer_kind(*k));
         if (next_drawer.is_some() && next_drawer != prev_drawer)
@@ -784,6 +847,15 @@ impl PhoneHostState {
                 || (phone.is_some() && phone.map(|p| p.landscape) != self.last_landscape))
         {
             self.sync_snapshot(None, snap, phone, kb, popup_open, now_ns, reduced);
+        }
+        if let (Some(snap), Some(phone)) = (snap, phone) {
+            let geom = PhoneSheetGeom::of(phone);
+            if self.phone_sheet_geom != Some(geom) {
+                self.phone_sheet_geom = Some(geom);
+                if self.sheet.active() == Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)) {
+                    self.sheet.sync_properties_natural_open(phone, snap);
+                }
+            }
         }
         let (sheet_progress, sheet_settled) = self.sheet.step(phone, kb, now_ns, reduced);
         let switch_pending = snap.is_some_and(|s| s.layout.phone.pending_workspace_switch.is_some());

@@ -8260,10 +8260,17 @@ fn phone_command_search_curves_opens_properties_sheet_and_handles_gestures() {
                     visible_sheet.width,
                 );
             } else {
+                let metrics = layer_ui_kit::CAPY_METRICS.for_phone_sheet();
+                let natural = layer_ui_kit::components::charts::PropertyPanelLayout::phone_sheet_natural_height(
+                    &h.snap.document.layer_properties,
+                    open_sheet.width,
+                    h.layout().sheet_layout(false).content_padding,
+                    0.0,
+                    &metrics,
+                ).min(open_sheet.height);
                 assert!(
-                    (visible_sheet.height - open_sheet.height).abs() <= 1.5,
-                    "{name} dark={dark}: Curves from Command Search should open at open stop height {} not {}",
-                    open_sheet.height,
+                    (visible_sheet.height - natural).abs() <= 1.5,
+                    "{name} dark={dark}: Curves from Command Search should open at content-sized stop height {natural} not {}",
                     visible_sheet.height,
                 );
             }
@@ -8299,9 +8306,9 @@ fn phone_command_search_curves_opens_properties_sheet_and_handles_gestures() {
             assert_eq!(h.snap.active_phone_sheet, Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
 
             let grip_start = if landscape {
-                [open_sheet.x + 5.0, open_sheet.y + open_sheet.height * 0.5]
+                [visible_sheet.x + 5.0, visible_sheet.y + visible_sheet.height * 0.5]
             } else {
-                [open_sheet.x + open_sheet.width * 0.5, open_sheet.y + 5.0]
+                [visible_sheet.x + visible_sheet.width * 0.5, visible_sheet.y + 5.0]
             };
             let grip_mid = if landscape { [grip_start[0] + 120.0, grip_start[1]] } else { [grip_start[0], grip_start[1] + 120.0] };
             let grip_end = if landscape { [grip_start[0] + 340.0, grip_start[1]] } else { [grip_start[0], grip_start[1] + 340.0] };
@@ -8401,10 +8408,17 @@ fn phone_command_search_curves_opens_properties_sheet_and_handles_gestures() {
     let kb_open = layer_ui_kit::bounds_to_rect(kb_h.layout().sheet_layout(false).open);
     let kb_body = kb_h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
         .expect("Curves body after keyboard Command Search");
+    let kb_metrics = layer_ui_kit::CAPY_METRICS.for_phone_sheet();
+    let kb_natural = layer_ui_kit::components::charts::PropertyPanelLayout::phone_sheet_natural_height(
+        &kb_h.snap.document.layer_properties,
+        kb_open.width,
+        kb_h.layout().sheet_layout(false).content_padding,
+        0.0,
+        &kb_metrics,
+    ).min(kb_open.height);
     assert!(
-        (kb_body.height - kb_open.height).abs() <= 1.5,
-        "Curves launched from keyboard-open Command Search must settle at open stop {} not {}",
-        kb_open.height,
+        (kb_body.height - kb_natural).abs() <= 1.5,
+        "Curves launched from keyboard-open Command Search must settle at content-sized stop {kb_natural} not {}",
         kb_body.height,
     );
 
@@ -8558,4 +8572,255 @@ fn phone_command_search_and_menu_neighbour_adjustments_open_properties_sheet() {
         h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
         let _ = h.frame();
     }
+}
+
+fn sample_tonal_histogram() -> std::sync::Arc<layer_core::color::histogram::Histogram> {
+    let mut data = layer_core::color::histogram::Histogram::new(layer_core::color::DocumentColor::default());
+    data.pixels = 10_000;
+    data.channels[0].bins[4] = 9_000;
+    data.channels[0].bins[128] = 90;
+    data.channels[1].bins[4] = 8_500;
+    data.channels[1].bins[160] = 120;
+    data.channels[2].bins[4] = 8_000;
+    data.channels[2].bins[96] = 60;
+    data.channels[3].bins[4] = 9_000;
+    data.channels[3].bins[128] = 100;
+    std::sync::Arc::new(data)
+}
+
+#[test]
+fn phone_curves_and_levels_render_tonal_histogram_and_follow_log_counts() {
+    use crate::panels::PanelPart;
+    use layer_ui::HistogramAction;
+
+    for (name, vp, scale) in [
+        ("390x844@2x", [390.0_f32, 844.0], 2.0_f32),
+        ("1280x2856@3x", [1280.0 / 3.0, 2856.0 / 3.0], 3.0),
+    ] {
+        for dark in [false, true] {
+            let mut h = PhoneHarness::new(Platform::Android, vp, scale, WorkspacePreset::Photographer);
+            h.dark = dark;
+            let _ = h.frame();
+
+            run_phone_command_search(&mut h, "Curves", "curves");
+
+            let mut snap_lin = h.snap.clone();
+            Arc::make_mut(&mut Arc::make_mut(&mut snap_lin).histograms).tonal_histogram.data = Some(sample_tonal_histogram());
+            Arc::make_mut(&mut snap_lin).revision += 1;
+            h.snap = snap_lin.clone();
+            h.host.update_snapshot(snap_lin, h.now);
+            let built_lin = h.frame();
+
+            let curve_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
+                    (panel == Panel::Properties && matches!(p, PanelPart::CurvePlot { .. })).then_some(*r)
+                }).flatten()
+            }).unwrap_or_else(|| panic!("{name} dark={dark}: missing CurvePlot"));
+
+            let step_areas_in = |built: &crate::BuiltScene, container: ctk_scene::Rect| -> Vec<(usize, ctk_scene::Rect, Vec<f32>)> {
+                built.scene.display_list.commands.iter().enumerate().filter_map(|(idx, cmd)| match cmd {
+                    DrawCmd::StepArea { rect, heights, .. }
+                        if rect.x >= container.x - 1.0 && rect.max_x() <= container.max_x() + 1.0
+                            && rect.y >= container.y - 1.0 && rect.max_y() <= container.max_y() + 1.0 =>
+                    {
+                        Some((idx, *rect, heights.to_vec()))
+                    }
+                    _ => None,
+                }).collect()
+            };
+
+            let lin_areas = step_areas_in(&built_lin, curve_rect);
+            assert!(
+                lin_areas.len() == 3,
+                "{name} dark={dark}: Curves must paint 3 RGB tonal histogram channels behind curve plot, got {}",
+                lin_areas.len(),
+            );
+            let first_polyline = built_lin.scene.display_list.commands.iter().enumerate().find_map(|(idx, cmd)| {
+                matches!(cmd, DrawCmd::Polyline { vertices, .. } if vertices.iter().any(|v| {
+                    v.pos[0] >= curve_rect.x && v.pos[0] <= curve_rect.max_x()
+                        && v.pos[1] >= curve_rect.y && v.pos[1] <= curve_rect.max_y()
+                })).then_some(idx)
+            }).expect("curve polyline");
+            assert!(
+                lin_areas.iter().all(|(idx, _, _)| *idx < first_polyline),
+                "{name} dark={dark}: tonal histogram must paint behind the curve line",
+            );
+
+            assert!(
+                !built_lin.scene.display_list.commands.iter().any(|cmd| match cmd {
+                    DrawCmd::TextRun(run) => run.text.as_ref() == "Log counts",
+                    _ => false,
+                }),
+                "{name} dark={dark}: Curves sheet must not add a Log counts toggle",
+            );
+
+            h.apply([UiAction::Histogram { action: HistogramAction::Logarithmic { enabled: true } }]);
+            assert!(
+                h.session.state().tonal_histogram.logarithmic,
+                "{name} dark={dark}: HistogramAction::Logarithmic must update tonal_histogram.logarithmic",
+            );
+            let mut snap_log = h.snap.clone();
+            Arc::make_mut(&mut Arc::make_mut(&mut snap_log).histograms).tonal_histogram.data = Some(sample_tonal_histogram());
+            Arc::make_mut(&mut snap_log).revision += 1;
+            h.snap = snap_log.clone();
+            h.host.update_snapshot(snap_log, h.now);
+            let built_log = h.frame();
+            let log_areas = step_areas_in(&built_log, curve_rect);
+            assert_eq!(log_areas.len(), 3);
+            assert!(
+                log_areas[0].2[128] > lin_areas[0].2[128] * 10.0,
+                "{name} dark={dark}: Log counts must boost midtone histogram bins ({} vs {})",
+                log_areas[0].2[128],
+                lin_areas[0].2[128],
+            );
+
+            h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+            let _ = h.frame();
+
+            run_phone_command_search(&mut h, "Levels", "levels");
+            let mut snap_lvl = h.snap.clone();
+            Arc::make_mut(&mut Arc::make_mut(&mut snap_lvl).histograms).tonal_histogram.data = Some(sample_tonal_histogram());
+            Arc::make_mut(&mut snap_lvl).revision += 1;
+            h.snap = snap_lvl.clone();
+            h.host.update_snapshot(snap_lvl, h.now);
+            let built_lvl = h.frame();
+            let sheet_body = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+                .expect("Levels sheet body");
+            let lvl_areas = step_areas_in(&built_lvl, sheet_body);
+            assert!(
+                !lvl_areas.is_empty(),
+                "{name} dark={dark}: Levels Properties sheet must paint tonal histogram",
+            );
+        }
+    }
+}
+
+#[test]
+fn phone_curves_sheet_ignores_stale_search_keyboard_and_sizes_to_content() {
+    use layer_ui::{CommandSearchAction, PhoneDrawerAnchor, PhoneSheetKind};
+
+    for (name, vp, scale, kb_h) in [
+        ("1280x2856@3x", [1280.0 / 3.0, 2856.0 / 3.0], 3.0_f32, 240.0_f32),
+        ("390x844@2x", [390.0_f32, 844.0], 2.0_f32, 180.0_f32),
+    ] {
+        for dark in [false, true] {
+            let mut h = PhoneHarness::new(Platform::Android, vp, scale, WorkspacePreset::Photographer);
+            h.dark = dark;
+            h.host.set_reduced_motion(false);
+            let _ = h.frame();
+
+            h.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+            h.set_insets(ctk::WindowInsets {
+                keyboard: ctk::EdgeInsets { bottom: kb_h, ..Default::default() },
+                ..Default::default()
+            });
+            let _ = h.frame();
+            let search_input = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                h.host.latest_layout().parts.with_overlay(*hit, |p| {
+                    matches!(p, crate::overlays::OverlayPart::CommandSearchInput).then_some(*r)
+                }).flatten()
+            }).expect("CommandSearch input rect");
+            let _ = h.tap(PhoneHarness::center(search_input));
+            let _ = h.frame();
+            assert!(h.host.text_input_active(), "{name} dark={dark}: CommandSearch input must have active text focus");
+
+            let ime_out = h.host.ime_event(&ctk::ImeEvent { commit: Some("Curves".into()), ..Default::default() }, h.now);
+            h.apply(ime_out.into_ui_actions());
+            let _ = h.frame();
+            assert!(h.host.text_input_active(), "{name} dark={dark}: CommandSearch input must still have text focus before commit");
+            let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() };
+            let commit_acts: Vec<UiAction> = h.host.key_event(&enter, h.now).into_ui_actions().collect();
+            assert!(
+                commit_acts.iter().any(|a| matches!(a, UiAction::CommandSearch { action: CommandSearchAction::Commit { .. } | CommandSearchAction::Execute { .. } })),
+                "{name} dark={dark}: Return in CommandSearch must commit: {commit_acts:?}",
+            );
+            h.apply(commit_acts);
+            let _ = h.frame();
+
+            h.set_insets(ctk::WindowInsets::default());
+            h.now += 1_000 * MS;
+            let built = h.frame();
+
+            assert_eq!(h.snap.active_phone_sheet, Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
+            let open_limit = h.layout().sheet_layout(false).open.height;
+            let expanded_limit = h.layout().sheet_layout(false).expanded.height;
+            let body = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+                .expect("Curves sheet DrawerBody");
+            let rgb_caption_bottom = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                DrawCmd::TextRun(run) if run.text.as_ref() == "RGB" && run.rect.y >= body.y => Some(run.rect.max_y()),
+                _ => None,
+            }).fold(body.y, f32::max);
+            let trailing_glass = body.max_y() - rgb_caption_bottom;
+            assert!(
+                body.height <= open_limit + 1.0,
+                "{name} dark={dark}: Curves sheet must not jump to expanded stop (body_h={:.1}, open={:.1}, expanded={:.1}, trailing_glass={:.1})",
+                body.height,
+                open_limit,
+                expanded_limit,
+                trailing_glass,
+            );
+            assert!(
+                trailing_glass <= 24.0,
+                "{name} dark={dark}: Curves sheet must size snugly to content with no empty glass below graph (body_h={:.1}, open={:.1}, trailing_glass={:.1})",
+                body.height,
+                open_limit,
+                trailing_glass,
+            );
+        }
+    }
+}
+
+#[test]
+fn phone_and_tablet_curves_header_buttons_measure_full_labels_without_truncation() {
+    let assert_full_labels = |label_ctx: &str, built: &crate::BuiltScene, container: ctk_scene::Rect| {
+        for expected in ["RGB", "Sample point", "Target adjustment"] {
+            let run = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::TextRun(run)
+                    if run.text.as_ref() == expected
+                        && run.rect.x >= container.x - 1.0
+                        && run.rect.max_x() <= container.max_x() + 1.0
+                        && run.rect.y >= container.y - 1.0
+                        && run.rect.max_y() <= container.max_y() + 1.0 =>
+                {
+                    Some(run)
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("{label_ctx}: missing header label {expected:?} inside {container:?}"));
+
+            let natural = ctk::with_shared_measurer(|m| {
+                m.measure(ctk_scene::TextMeasureRequest::new(expected, run.style()).with_max_lines(Some(1))).width
+            });
+            assert!(
+                run.rect.width + 0.5 >= natural,
+                "{label_ctx}: label {expected:?} truncated (rect.width={:.1} < natural={:.1})",
+                run.rect.width,
+                natural,
+            );
+        }
+    };
+
+    for (name, vp, scale) in [
+        ("phone-390x844@2x", [390.0_f32, 844.0], 2.0_f32),
+        ("phone-1280x2856@3x", [1280.0 / 3.0, 2856.0 / 3.0], 3.0),
+    ] {
+        let mut h = PhoneHarness::new(Platform::Android, vp, scale, WorkspacePreset::Photographer);
+        let _ = h.frame();
+        run_phone_command_search(&mut h, "Curves", "curves");
+        let built = h.frame();
+        let body = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+            .expect("phone Curves body");
+        assert_full_labels(name, &built, body);
+    }
+
+    let mut session = test_session_with_preset(Platform::Android, [1024, 768], WorkspacePreset::Photographer);
+    let snap = apply_host_measurements(&mut session, [1024.0, 768.0], 1.0, 1);
+    let mut host = WorkspaceHost::with_platform(Platform::Android);
+    host.set_reduced_motion(true);
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene([1024.0, 768.0], 1.0, Some(true), 1);
+    session.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "curves".into() } }).unwrap();
+    let snap2 = snap_from(&mut session, None, 2);
+    host.update_snapshot(snap2, 2);
+    let built_tablet = host.build_scene([1024.0, 768.0], 1.0, Some(true), 3);
+    assert_full_labels("tablet-1024x768", &built_tablet, ctk_scene::Rect::new(0.0, 0.0, 1024.0, 768.0));
 }

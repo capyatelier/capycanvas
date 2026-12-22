@@ -1355,26 +1355,44 @@ impl PhoneLayout {
         let starts_expanded = matches!(kind, PhoneSheetKind::CommandSearch);
         let show_grip = !matches!(kind, PhoneSheetKind::Alert);
         let mut layout = self.sheet_layout(tall);
-        if two_stop
-            && !layout.full_page
+        if !layout.full_page
             && let Some(natural) = natural_extent.filter(|v| v.is_finite() && *v > 0.0)
         {
-            let max_ext = layout.expanded_extent();
-            let open_ext = natural.clamp(Self::SHEET_MIN_EXPANDED.min(max_ext), max_ext);
-            let open = &mut layout.open;
-            match layout.edge {
-                Edge::Bottom => {
-                    open.y += open.height - open_ext;
-                    open.height = open_ext;
+            if two_stop {
+                let max_ext = layout.expanded_extent();
+                let open_ext = natural.clamp(Self::SHEET_MIN_EXPANDED.min(max_ext), max_ext);
+                let open = &mut layout.open;
+                match layout.edge {
+                    Edge::Bottom => {
+                        open.y += open.height - open_ext;
+                        open.height = open_ext;
+                    }
+                    Edge::Top => open.height = open_ext,
+                    Edge::Right => {
+                        open.x += open.width - open_ext;
+                        open.width = open_ext;
+                    }
+                    Edge::Left => open.width = open_ext,
                 }
-                Edge::Top => open.height = open_ext,
-                Edge::Right => {
-                    open.x += open.width - open_ext;
-                    open.width = open_ext;
-                }
-                Edge::Left => open.width = open_ext,
+                layout.stops = vec![0.0, open_ext];
+            } else if layout.edge == Edge::Bottom {
+                let max_ext = layout.expanded_extent();
+                let normal_open = layout.open_extent();
+                let cap = natural.clamp(Self::SHEET_MIN_EXPANDED.min(max_ext), max_ext);
+                let open_ext = normal_open.min(cap);
+                let merged = (cap - open_ext).abs() <= Self::SHEET_STOP_MERGE;
+                let expanded_ext = if merged { open_ext } else { cap };
+                layout.open.y += layout.open.height - open_ext;
+                layout.open.height = open_ext;
+                layout.expanded.y += layout.expanded.height - expanded_ext;
+                layout.expanded.height = expanded_ext;
+                layout.merged = merged;
+                layout.stops = if merged {
+                    vec![0.0, open_ext]
+                } else {
+                    vec![0.0, open_ext, expanded_ext]
+                };
             }
-            layout.stops = vec![0.0, open_ext];
         }
         let stops = if two_stop {
             vec![0.0, layout.open_extent()]

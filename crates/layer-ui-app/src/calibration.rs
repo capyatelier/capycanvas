@@ -100,7 +100,7 @@ fn form<'a>(calibration: Calibration<'a>) -> Form<'a, DialogItem> {
     }
     let blocks = vec![
         FormBlock::Curve { id: item(CalibrationItem::Curve), curve: CurveEditor { view: &panel.editor, white: None, disabled: false,
-            directions: tilt.map(|tilt| CurveDirections { input: tilt.input_direction, adjusted: tilt.adjusted_direction }) },
+            directions: tilt.map(|tilt| CurveDirections { input: tilt.input_direction, adjusted: tilt.adjusted_direction }), histogram: &[] },
             square: tilt.is_some(), readouts: None, reset: &panel.reset },
         FormBlock::Inline { cells: controls, spacing: CellSpacing::Group },
     ];
