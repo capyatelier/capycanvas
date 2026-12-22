@@ -167,7 +167,7 @@ fn layer_creation_obeys_locks_and_reveals_its_destination() {
     assert_eq!(s.engine.document(), &before);
     let menu = s.layer_menu(occurrence_token(child), false).unwrap();
     assert!(!menu.sections.iter().flatten().flat_map(|item| item.sections.iter().flatten())
-        .find(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::Duplicate { .. } }))).unwrap().enabled);
+        .find(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Layer { action: LayerAction::Duplicate { .. } }))).unwrap().enabled);
     layer(&mut s, LayerAction::Lock { id: occurrence_token(group), value: false });
     layer(&mut s, LayerAction::SelectAllLayers { selected: true });
     layer(&mut s, LayerAction::DeleteSelected);
@@ -402,7 +402,7 @@ fn layer_relationships_keep_collapsed_group_edges_and_offer_reversible_swipe_act
     assert_eq!(mode.selected, Some(false));
     assert!(crate::icon_ships(mode.icon.as_deref().unwrap()));
     assert!(mode.enabled);
-    assert_eq!(mode.action, Some(UiAction::Layer { action: swipe.clone() }));
+    assert_eq!(mode.action.as_ref().map(UiAction::unscoped), Some(&UiAction::Layer { action: swipe.clone() }));
     layer(&mut s, swipe);
     assert!(relationship_row(&s, group).pass_through);
     assert_eq!(relationship_row(&s, group).description, "Pass Through");

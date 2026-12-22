@@ -71,7 +71,7 @@ fn contact_key(event: &PenEvent) -> (u64, u64) {
 }
 
 fn detaches_live_edit(action: &UiAction, live_enabled: bool) -> bool {
-    match action {
+    match action.unscoped() {
         action if held_actions::selects_tool(action) => true,
         UiAction::BrushLibrary {
             action: BrushLibraryAction::OpenBrush { .. }
@@ -131,6 +131,7 @@ pub(super) fn configures_brush(action: &UiAction) -> bool {
 }
 
 fn edits_layers(action: &UiAction) -> bool {
+    let action = action.unscoped();
     matches!(action, UiAction::Layer { .. } | UiAction::SelectLayer { .. } | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. } | UiAction::Effect { action: EffectAction::LayerOpacity { .. } })
         && !held_actions::selects_tool(action)
 }
@@ -148,7 +149,7 @@ enum WetUse { Reads, Writes }
 fn wet_use(action: &UiAction) -> Option<WetUse> {
     use CommandId::*;
     use WetUse::*;
-    match action {
+    match action.unscoped() {
         UiAction::Invoke { command: Copy | CopyMerged | CopyPixels | FlatAllAreas | StampVisible | CopySelectionToLayer } => Some(Reads),
         UiAction::Invoke { command } => (matches!(command, RasterizeLayer | ConvertToObject | Crop | CropFitContent | StraightenToGuide)
             || super::command_catalog::document_action(*command) && !matches!(command, SdrRendition | PreviewSdr | SoftProofSetup | SoftProof
@@ -210,7 +211,7 @@ fn wet_writes(document: &layer_core::Document, action: &UiAction) -> Option<Vec<
         Some(targets.into_iter().collect())
     };
     let (active, selected) = (document.working.occurrence.into_iter(), document.working.layer_selection.iter().copied());
-    let layers: Vec<_> = match action {
+    let layers: Vec<_> = match action.unscoped() {
         UiAction::Invoke { command: command @ (MergeDown | MergeGroup | MergeVisible | FlattenImage) } => return merged(super::merges::merge_kind(document, *command)?),
         UiAction::Layer { action: LayerAction::Flatten } => return merged(layer_core::MergeKind::Flatten),
         UiAction::Invoke { command: Cut | ClearLayer | ClearSelected | ClearOutside | LiquifyAdjust | LiquifyReset } => active.chain(selected).collect(),
@@ -234,7 +235,7 @@ fn wet_writes(document: &layer_core::Document, action: &UiAction) -> Option<Vec<
 }
 
 fn mode_command(action: &UiAction) -> Option<CommandId> {
-    match action {
+    match action.unscoped() {
         UiAction::Invoke { command } => Some(*command),
         _ => None,
     }
@@ -639,6 +640,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         for edit in std::mem::take(&mut self.deferred_edits) { self.release_deferred(&edit); }
     }
     fn deferrable(&self, action: &UiAction) -> bool {
+        let action = action.unscoped();
         if self.mode_apply_pending() && matches!(mode_command(action), Some(CommandId::CancelTransform | CommandId::ResetTransform | CommandId::Undo)) { return false; }
         let configures_brush = configures_brush(action);
         let detaches_live = self.engine.live_edit_settle_pending()
@@ -753,6 +755,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn edits_pending(&self, action: &UiAction) -> bool {
+        let action = action.unscoped();
         let history = matches!(action, UiAction::Invoke { command: CommandId::Undo | CommandId::Redo });
         let workspace = matches!(action, UiAction::WorkspaceManager { .. });
         let applying = self.applying_mode() && self.applies_open_mode(action);

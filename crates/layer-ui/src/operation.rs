@@ -303,7 +303,7 @@ fn source_frame(doc: &Document, target: OccurrenceHandle) -> Rect {
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn applies_open_mode(&self, action: &UiAction) -> bool {
         if self.interaction.applying_hold { return false; }
-        match action {
+        match action.unscoped() {
             UiAction::Invoke { command: CommandId::ScaleRotate } | UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Transform } }
                 if self.operation.transforming() || self.objects.placing() => false,
             UiAction::Invoke { command: CommandId::Crop } | UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Crop } }

@@ -15,7 +15,7 @@ pub(crate) const POPUP_A11Y_IDS: PopupA11yIds = PopupA11yIds {
 
 pub(crate) fn popup_item_author_id(item: &AppPopupItemLayout) -> String {
     if item.has_submenu { return slugify_kebab("menu-", &item.label); }
-    match &item.action {
+    match item.action.as_ref().map(UiAction::unscoped) {
         Some(UiAction::Invoke { command }) => command_id_slug(*command),
         Some(UiAction::ColorSlotMenu { library, .. }) => {
             if *library { "color-swatch-palettes" } else { "color-swatch-edit" }.to_owned()

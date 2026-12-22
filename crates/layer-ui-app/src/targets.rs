@@ -82,8 +82,15 @@ impl crate::host::LayoutTree {
                 }));
                 let ((document_epoch, first), (other, last)) = (first?, second?);
                 if document_epoch != other { return None; }
+                let snap = self.snapshot.as_ref()?;
+                if snap.document.document_file.epoch != document_epoch { return None; }
                 let gesture = LayerGesture::recognized([first, last], event.intent, event.pair, event.policy.slop)?;
-                Some(UiAction::LayerGesture { document_epoch, surface: ctk::hash_key(mount), gesture })
+                Some(UiAction::LayerGesture {
+                    document_epoch,
+                    document_revision: Some(snap.document.document_file.revision),
+                    surface: ctk::hash_key(mount),
+                    gesture,
+                })
             }
             _ => None,
         }

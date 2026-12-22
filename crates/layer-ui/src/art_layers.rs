@@ -177,6 +177,7 @@ pub struct LayersView {
     pub opacity_popup: Option<u64>,
     pub opacity_surface: u64,
     pub opacity_generation: u64,
+    pub working_generation: u64,
     pub rename_layer: Option<u64>,
     pub controls: LayerControls,
     pub attachment: LayerAttachmentControl,
@@ -284,6 +285,33 @@ pub(super) fn swipe_actions(doc: &Document, id: OccurrenceHandle, layer: &Occurr
 enum NewContent { Paint, Group, Vector }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NewPlacement { Above, Clipped, Below, Under }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerEditTarget {
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_mask: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename_layer: Option<u64>,
+}
+impl LayerEditTarget {
+    pub fn document(epoch: u64) -> Self {
+        Self { epoch, working_generation: None, revision: None, quick_mask: None, rename_layer: None }
+    }
+    pub fn working(epoch: u64, working_generation: u64, quick_mask: bool) -> Self {
+        Self { epoch, working_generation: Some(working_generation), revision: None, quick_mask: Some(quick_mask), rename_layer: None }
+    }
+    pub fn drop(epoch: u64, revision: u64, working_generation: u64) -> Self {
+        Self { epoch, working_generation: Some(working_generation), revision: Some(revision), quick_mask: None, rename_layer: None }
+    }
+    pub fn rename(epoch: u64, layer: u64) -> Self {
+        Self { epoch, working_generation: None, revision: None, quick_mask: None, rename_layer: Some(layer) }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -578,6 +606,52 @@ impl LayerInteraction {
     }
 }
 impl<R: CanvasRenderer> UiSession<R> {
+    pub(super) fn layer_document_target(&self) -> LayerEditTarget {
+        LayerEditTarget::document(self.state.document_file.epoch)
+    }
+    pub(super) fn layer_working_target(&self) -> LayerEditTarget {
+        LayerEditTarget::working(
+            self.state.document_file.epoch,
+            self.engine.document().working.generation,
+            self.selection_masks.quick(),
+        )
+    }
+    pub(super) fn layer_target_is_live(&self, target: LayerEditTarget) -> bool {
+        self.state.document_file.epoch == target.epoch
+            && target.working_generation.is_none_or(|g| self.engine.document().working.generation == g)
+            && target.revision.is_none_or(|r| self.engine.document().revision == r)
+            && target.quick_mask.is_none_or(|q| self.selection_masks.quick() == q)
+            && target.rename_layer.is_none_or(|id| self.state.layer_tools.rename_layer == Some(id))
+    }
+    pub(super) fn stale_layer_edit(&self, action: &UiAction) -> bool {
+        match action {
+            UiAction::LayerEdit { target, .. } => !self.layer_target_is_live(*target),
+            UiAction::Phone { action: PhoneAction::MenuActivate { action, .. } } => self.stale_layer_edit(action),
+            _ => false,
+        }
+    }
+    pub(super) fn wrap_layer_action(&self, action: LayerAction) -> UiAction {
+        match action {
+            LayerAction::ColorMode { .. } | LayerAction::CloseOpacity { .. } | LayerAction::Tool { .. } => UiAction::Layer { action },
+            LayerAction::DeleteSelected
+            | LayerAction::Delete { id: 0 }
+            | LayerAction::DuplicateSelected
+            | LayerAction::GroupSelected
+            | LayerAction::SoloSelected
+            | LayerAction::ReferenceSelection
+            | LayerAction::FillSelection
+            | LayerAction::New { group: true, .. }
+            | LayerAction::New { clipped: true, .. }
+            | LayerAction::NewBelow
+            | LayerAction::Clear { .. }
+            | LayerAction::Lock { .. }
+            | LayerAction::Blend { .. }
+            | LayerAction::ToggleActiveAlphaLock
+            | LayerAction::ToggleActiveClip
+            | LayerAction::SelectAdjacent { .. } => UiAction::layer_edit(self.layer_working_target(), UiAction::Layer { action }),
+            _ => UiAction::layer_edit(self.layer_document_target(), UiAction::Layer { action }),
+        }
+    }
     pub(super) fn selected_layers(&self) -> &BTreeSet<OccurrenceHandle> {
         &self.engine.document().working.layer_selection
     }
@@ -1722,7 +1796,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         enabled,
                         ..ContextMenuItem::command(
                             super::effects::blend_label(*b, self.localization()).as_ref(),
-                            UiAction::Layer { action: LayerAction::Blend { id: occurrence_token(handle), value: b.code() } },
+                            self.wrap_layer_action(LayerAction::Blend { id: occurrence_token(handle), value: b.code() }),
                         ).radio(*b == current)
                     })
                     .collect()
@@ -1742,24 +1816,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tools = &self.state.layer_tools;
         let enabled = |id| self.published_command(id).enabled;
         let invoke = |command: CommandId| (UiAction::Invoke { command }, enabled(command));
+        let invoke_doc = |command: CommandId| (UiAction::layer_edit(self.layer_document_target(), UiAction::Invoke { command }), enabled(command));
         let add = enabled(CommandId::AddLayer);
         LayerFooterButton::ORDER.into_iter().map(|button| {
             let item = |label: Arc<str>, icon: &str, (action, enabled): (UiAction, bool)| ContextMenuItem { icon: Some(format!("layer-{icon}-symbolic").into()), enabled, ..ContextMenuItem::command(label.as_ref(), action) };
             let item = match button {
-                LayerFooterButton::NewLayer => item(l.text(MessageId::COMMAND_ADD_LAYER), "add-layer", (UiAction::Layer { action: A::New { group: false, clipped: false } }, add)),
-                LayerFooterButton::NewVectorLayer => item(l.text(MessageId::COMMAND_NEW_VECTOR_LAYER), "add-vector-layer", invoke(CommandId::NewVectorLayer)),
-                LayerFooterButton::NewGroup => item(l.text(MessageId::RESOURCES_LAYER_MENU_NEW_GROUP), "folder", (UiAction::Layer { action: A::New { group: true, clipped: false } }, add)),
-                LayerFooterButton::NewSelectionLayer => item(l.text(MessageId::COMMAND_NEW_SELECTION_LAYER), "selection-brush", invoke(CommandId::NewSelectionLayer)),
+                LayerFooterButton::NewLayer => item(l.text(MessageId::COMMAND_ADD_LAYER), "add-layer", (self.wrap_layer_action(A::New { group: false, clipped: false }), add)),
+                LayerFooterButton::NewVectorLayer => item(l.text(MessageId::COMMAND_NEW_VECTOR_LAYER), "add-vector-layer", invoke_doc(CommandId::NewVectorLayer)),
+                LayerFooterButton::NewGroup => item(l.text(MessageId::RESOURCES_LAYER_MENU_NEW_GROUP), "folder", (self.wrap_layer_action(A::New { group: true, clipped: false }), add)),
+                LayerFooterButton::NewSelectionLayer => item(l.text(MessageId::COMMAND_NEW_SELECTION_LAYER), "selection-brush", invoke_doc(CommandId::NewSelectionLayer)),
                 LayerFooterButton::AddMask => {
                     let id = tools.editing_layer.as_ref().map_or(0, |layer| layer.id);
-                    item(l.text(MessageId::RESOURCES_LAYER_MENU_ADD_MASK), "mask", (UiAction::Layer { action: A::AddMask { id, replace: false } }, tools.controls.mask && tools.editing_layer.is_some()))
+                    item(l.text(MessageId::RESOURCES_LAYER_MENU_ADD_MASK), "mask", (self.wrap_layer_action(A::AddMask { id, replace: false }), tools.controls.mask && tools.editing_layer.is_some()))
                 }
                 LayerFooterButton::AddFilter => ContextMenuItem {
                     icon: Some("layer-add-filter-symbolic".into()),
                     ..ContextMenuItem::submenu(l.text(MessageId::RESOURCES_LAYER_ADD_FILTER).as_ref(), tools.add_filter.clone().map(|menu| menu.sections).unwrap_or_default())
                 },
                 LayerFooterButton::ImportImage => item(l.text(MessageId::COMMAND_IMPORT_IMAGE), "image", invoke(CommandId::ImportImage)),
-                LayerFooterButton::Delete => item(l.text(MessageId::RESOURCES_LAYER_MENU_DELETE_SELECTED_LAYERS), "delete", (UiAction::Layer { action: A::DeleteSelected }, tools.can_delete)),
+                LayerFooterButton::Delete => item(l.text(MessageId::RESOURCES_LAYER_MENU_DELETE_SELECTED_LAYERS), "delete", (self.wrap_layer_action(A::DeleteSelected), tools.can_delete)),
             };
             LayerFooterSlot { button, min_width: button.min_width(), item }
         }).collect()
@@ -1795,7 +1870,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let parent = handle.and_then(|h| if scene.occurrence(h).is_some_and(|o| o.kind() == LayerKind::Group) { Some(h) } else { scene.parent(h) });
         let open = !parent.is_some_and(|p| doc.is_locked(p));
         let group = if self.selected_layers().len() > 1 { doc.group_layers_edit(&doc.layer_roots(self.selected_layers()), self.new_group_blend(), "").is_ok() } else { open };
-        let item = |label: std::sync::Arc<str>, action: A, enabled: bool| ContextMenuItem { enabled, ..ContextMenuItem::command(label.as_ref(), UiAction::Layer { action }) };
+        let item = |label: std::sync::Arc<str>, action: A, enabled: bool| ContextMenuItem { enabled, ..ContextMenuItem::command(label.as_ref(), self.wrap_layer_action(action)) };
         let mut sections = vec![vec![
             item(l.text(MessageId::COMMAND_ADD_LAYER), A::New { group: false, clipped: false }, open),
             item(l.text(MessageId::RESOURCES_LAYER_MENU_NEW_CLIPPING_LAYER), A::New { group: false, clipped: true }, open && handle.is_some_and(|h| scene.eligible_target(h))),
@@ -1806,7 +1881,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             sections.push(self.fill_layer_items());
             sections.push([CommandId::CopySelectionToLayer, CommandId::CutSelectionToLayer].map(|command| {
                 let state = self.published_command(command);
-                ContextMenuItem { enabled: state.enabled, ..ContextMenuItem::command(state.label.as_ref(), UiAction::Invoke { command }) }
+                ContextMenuItem { enabled: state.enabled, ..ContextMenuItem::command(state.label.as_ref(), UiAction::layer_edit(self.layer_working_target(), UiAction::Invoke { command })) }
             }).into());
         }
         ContextMenuItem::submenu(l.text(MessageId::RESOURCES_LAYER_MENU_NEW).as_ref(), sections)
@@ -1862,7 +1937,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 A::SoloSelected => !roots.is_empty() || doc.working.solo_visibility.is_some(),
                 _ => !locked,
             };
-            let mut item = ContextMenuItem::command(label, UiAction::Layer { action });
+            let mut item = ContextMenuItem::command(label, self.wrap_layer_action(action));
             item.enabled = enabled;
             item
         };
@@ -1879,7 +1954,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ContextMenuItem {
                 enabled: state.enabled,
                 selected: command.is_toggle().then_some(state.selected),
-                ..ContextMenuItem::command(label, UiAction::Invoke { command })
+                ..ContextMenuItem::command(label, UiAction::layer_edit(self.layer_working_target(), UiAction::Invoke { command }))
             }
         };
         let mask_selection = || {
@@ -2014,10 +2089,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 A::Lock { id, value: !l.locked },
                 l.locked,
             ));
-            if let Some(mode) = crate::layer_relationships::group_mode_menu(doc, handle, self.localization()) {
+            if let Some(mut mode) = crate::layer_relationships::group_mode_menu(doc, handle, self.localization()) {
+                mode.action = mode.action.map(|action| UiAction::layer_edit(self.layer_document_target(), action));
                 protection.push(mode);
             }
-            protection.push(crate::layer_relationships::attachment_control(doc, Some(handle), self.localization()).menu_item());
+            let mut attachment = crate::layer_relationships::attachment_control(doc, Some(handle), self.localization()).menu_item();
+            attachment.action = attachment.action.map(|action| UiAction::layer_edit(self.layer_document_target(), action));
+            protection.push(attachment);
             protection.push(if multiple {
                 item(self.localization().text(MessageId::RESOURCES_LAYER_MENU_USE_SELECTED_LAYERS_AS_REFERENCES).as_ref(), A::ReferenceSelection)
             } else {
@@ -2025,7 +2103,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             });
             if Some(handle) == doc.working.occurrence {
                 let state = self.published_command(CommandId::UseReferenceBelow);
-                let mut below = ContextMenuItem::command(state.label.as_ref(), UiAction::Invoke { command: state.id });
+                let mut below = ContextMenuItem::command(state.label.as_ref(), UiAction::layer_edit(self.layer_working_target(), UiAction::Invoke { command: state.id }));
                 below.enabled = state.enabled;
                 protection.push(below);
             }
@@ -2034,7 +2112,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 protection.push(item(self.localization().text(MessageId::COMMAND_RASTERIZE_SOURCE).as_ref(), A::RasterizeSource { id }));
                 if Some(handle) == doc.working.occurrence {
                     let state = self.published_command(CommandId::DiscardPaintEdits);
-                    let mut revert = ContextMenuItem::command(state.label.as_ref(), UiAction::Invoke { command: state.id });
+                    let mut revert = ContextMenuItem::command(state.label.as_ref(), UiAction::layer_edit(self.layer_working_target(), UiAction::Invoke { command: state.id }));
                     revert.enabled = state.enabled;
                     protection.push(revert);
                 }
@@ -2045,7 +2123,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if paint || clear.enabled {
                     destructive.push(ContextMenuItem {
                         enabled: clear.enabled,
-                        ..ContextMenuItem::command(clear.label.as_ref(), UiAction::Invoke { command: CommandId::ClearLayer })
+                        ..ContextMenuItem::command(clear.label.as_ref(), UiAction::layer_edit(self.layer_working_target(), UiAction::Invoke { command: CommandId::ClearLayer }))
                     });
                 }
             } else if paint {
@@ -2090,8 +2168,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if mask { sections.push(vec![ContextMenuItem::submenu(self.localization().text(MessageId::RESOURCES_LAYER_MENU_PIXEL_SELECTION).as_ref(),vec![self.coverage_menu_items(id,true)])]); }
         if l.kind() == LayerKind::Group {
             sections.insert(0, vec![
-                ContextMenuItem { enabled: !locked, ..ContextMenuItem::command(self.localization().text(MessageId::RESOURCES_LAYER_MENU_NEW_SELECTION_LAYER_IN_GROUP).as_ref(), UiAction::Selection { action: SelectionAction::NewLayer { parent: Some(id), save_current: false } }) },
-                ContextMenuItem { enabled: !locked && self.current_selection().is_some(), ..ContextMenuItem::command(self.localization().text(MessageId::RESOURCES_LAYER_MENU_SAVE_CURRENT_SELECTION_IN_GROUP).as_ref(), UiAction::Selection { action: SelectionAction::NewLayer { parent: Some(id), save_current: true } }) },
+                ContextMenuItem { enabled: !locked, ..ContextMenuItem::command(self.localization().text(MessageId::RESOURCES_LAYER_MENU_NEW_SELECTION_LAYER_IN_GROUP).as_ref(), UiAction::layer_edit(self.layer_document_target(), UiAction::Selection { action: SelectionAction::NewLayer { parent: Some(id), save_current: false } })) },
+                ContextMenuItem { enabled: !locked && self.current_selection().is_some(), ..ContextMenuItem::command(self.localization().text(MessageId::RESOURCES_LAYER_MENU_SAVE_CURRENT_SELECTION_IN_GROUP).as_ref(), UiAction::layer_edit(self.layer_working_target(), UiAction::Selection { action: SelectionAction::NewLayer { parent: Some(id), save_current: true } })) },
             ]);
         }
         Ok(sections)

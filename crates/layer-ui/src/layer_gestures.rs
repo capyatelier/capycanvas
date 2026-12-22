@@ -25,6 +25,7 @@ impl LayerGesture {
 #[derive(Default)]
 pub(crate) struct LayerTouches {
     pub epoch: u64,
+    pub revision: u64,
     contacts: contact_gestures::Contacts,
     rows: [Option<u64>; 2],
 }
@@ -38,10 +39,10 @@ impl LayerTouches {
     pub(super) fn advance(&mut self, now_ns: u64) -> Option<LayerGesture> {
         if self.pending() && self.contacts.advance(now_ns).is_some() { Some(LayerGesture::Contents(self.rows[0]?)) } else { None }
     }
-    pub(super) fn contact(&mut self, input: &UiInput, epoch: u64, policy: TouchPolicy) -> (bool, Option<LayerGesture>) {
+    pub(super) fn contact(&mut self, input: &UiInput, epoch: u64, revision: u64, policy: TouchPolicy) -> (bool, Option<LayerGesture>) {
         use contact_gestures::Intent;
         let UiInput::LayerTouch { surface, id, phase, position, row, time_ns } = *input else { return (false, None); };
-        if phase == ContactPhase::Down && !self.contacts.active() { self.epoch = epoch; self.rows = [None; 2]; }
+        if phase == ContactPhase::Down && !self.contacts.active() { self.epoch = epoch; self.revision = revision; self.rows = [None; 2]; }
         if !self.contacts.in_scope(surface, phase.into()) || (phase != ContactPhase::Down && self.contacts.contact_position(id).is_none()) {
             return (false, None);
         }
@@ -66,10 +67,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             *row = row.filter(|id| self.state.layers.iter().any(|layer| layer.id == *id));
         }
         let eligible = !self.workspace_transition && !self.workspace_read_only() && !self.state.settings_open && self.require_idle().is_ok();
-        let (handled, action) = self.layer_interaction.touches.contact(&input, self.state.document_file.epoch, self.interaction.touch_policy);
+        let (handled, action) = self.layer_interaction.touches.contact(&input, self.state.document_file.epoch, self.engine.document().revision, self.interaction.touch_policy);
         let mut change = UiChange::default();
         if !eligible { self.layer_interaction.touches.cancel(); }
-        if eligible && let Some(action) = action { change = self.perform_layer_gesture(self.layer_interaction.touches.epoch, self.layer_interaction.touches.contacts.scope(), action)?; }
+        if eligible && let Some(action) = action { change = self.perform_layer_gesture(self.layer_interaction.touches.epoch, Some(self.layer_interaction.touches.revision), self.layer_interaction.touches.contacts.scope(), action)?; }
         change.canvas_wake |= self.layer_interaction.touches.pending();
         Ok(InputReply { handled, change, ..Default::default() })
     }
@@ -79,15 +80,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.layer_interaction.touches.cancel();
         }
         let Some(action) = self.layer_interaction.touches.advance(now_ns) else { return Ok(0); };
-        Ok(self.perform_layer_gesture(self.layer_interaction.touches.epoch, self.layer_interaction.touches.contacts.scope(), action)?.regions)
+        Ok(self.perform_layer_gesture(self.layer_interaction.touches.epoch, Some(self.layer_interaction.touches.revision), self.layer_interaction.touches.contacts.scope(), action)?.regions)
     }
-    pub(super) fn perform_layer_gesture(&mut self, document_epoch: u64, surface: u64, gesture: LayerGesture) -> Result<UiChange, String> {
+    pub(super) fn perform_layer_gesture(&mut self, document_epoch: u64, document_revision: Option<u64>, surface: u64, gesture: LayerGesture) -> Result<UiChange, String> {
         if self.state.document_file.epoch != document_epoch || self.workspace_transition || self.workspace_read_only()
             || self.state.settings_open || self.require_idle().is_err() { return Ok(UiChange::default()); }
         let exists = |id| self.state.layers.iter().any(|row| row.id == id);
         let live = match gesture {
             LayerGesture::Opacity(id) | LayerGesture::Contents(id) => exists(id),
-            LayerGesture::Merge(first, last) => first != last && exists(first) && exists(last),
+            LayerGesture::Merge(first, last) => first != last && exists(first) && exists(last)
+                && document_revision.is_none_or(|rev| self.engine.document().revision == rev),
         };
         if !live { return Ok(UiChange::default()); }
         match gesture {

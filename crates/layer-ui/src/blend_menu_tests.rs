@@ -3,7 +3,7 @@ fn blend_items(menu: &[Vec<ContextMenuItem>]) -> Vec<Vec<(String, u32, bool)>> {
         .map(|section| {
             section
                 .iter()
-                .map(|item| match &item.action {
+                .map(|item| match item.action.as_ref().map(UiAction::unscoped) {
                     Some(UiAction::Layer { action: LayerAction::Blend { value, .. } }) => {
                         (item.label.clone(), *value, item.selected == Some(true))
                     }

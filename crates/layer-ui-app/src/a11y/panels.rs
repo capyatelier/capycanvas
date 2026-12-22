@@ -117,10 +117,14 @@ pub(crate) fn action_panel(
                 return Some(Update::ignored());
             };
             let id = layer.id;
-            let layer_act = |action| Some(action_update(UiAction::Layer { action }));
+            let scope = |action: UiAction| match action {
+                UiAction::Layer { .. } | UiAction::Selection { .. } => UiAction::layer_edit(layer_ui::LayerEditTarget::document(document), action),
+                other => other,
+            };
+            let layer_act = |action| Some(action_update(scope(UiAction::Layer { action })));
             match (kind, req.action) {
                 (K::Row, Action::Click) => layer_act(LayerAction::SelectRow { id, extend: false, toggle: false }),
-                (K::Control(control), Action::Click) => control.action(layer).map(action_update),
+                (K::Control(control), Action::Click) => control.action(layer).map(|a| action_update(scope(a))),
                 (K::Row | K::Control(layer_ui::LayerRowControl::Content | layer_ui::LayerRowControl::Mask), Action::ShowContextMenu) => {
                     let key = if kind == K::Control(layer_ui::LayerRowControl::Mask) {
                         crate::panels::PanelPartKey::Action(crate::panels::layers::mask_action_key(document, id))

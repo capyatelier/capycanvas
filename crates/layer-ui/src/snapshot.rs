@@ -996,6 +996,9 @@ impl UiSnapshot {
         }
         if self.application_menus.is_empty()
             || (mask & (regions::COMMANDS | regions::SETTINGS)) != 0
+            || self.document.document_file.epoch != next.document.document_file.epoch
+            || self.document.layer_tools.working_generation != next.document.layer_tools.working_generation
+            || self.document.layer_tools.quick_mask != next.document.layer_tools.quick_mask
         {
             let mut menus = Vec::with_capacity(crate::ApplicationMenu::ALL.len() + 1);
             for menu in crate::ApplicationMenu::ALL {

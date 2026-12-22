@@ -380,7 +380,7 @@ mod selection_pixel_checks {
             }
             let new = layer.sections[0][0].sections.concat();
             for command in [CommandId::CopySelectionToLayer, CommandId::CutSelectionToLayer] {
-                assert!(new.iter().any(|i| i.action == Some(UiAction::Invoke { command })), "Layer › New › {command:?}");
+                assert!(new.iter().any(|i| i.action.as_ref().map(UiAction::unscoped) == Some(&UiAction::Invoke { command })), "Layer › New › {command:?}");
             }
             assert_eq!(s.state.settings.keys(&CommandId::ClearOutside.shortcut_id()), [], "Clear Outside has no default");
         }

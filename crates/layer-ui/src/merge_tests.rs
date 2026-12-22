@@ -157,7 +157,7 @@ mod merge_checks {
         let commands = |menu: ContextMenu| {
             fn walk(items: &[ContextMenuItem], out: &mut Vec<(CommandId, bool)>) {
                 for item in items {
-                    if let Some(UiAction::Invoke { command }) = &item.action {
+                    if let Some(UiAction::Invoke { command }) = item.action.as_ref().map(UiAction::unscoped) {
                         out.push((*command, item.enabled));
                     }
                     for section in &item.sections {

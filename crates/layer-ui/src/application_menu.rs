@@ -115,7 +115,19 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let items: Vec<_> = self.effect_catalog.filters()
                     .iter()
                     .filter(|f| f.category == category.id && (standalone || f.program.kind == layer_core::EffectKind::Adjustment))
-                    .map(|f| ContextMenuItem { enabled, icon: Some(format!("layer-{}-symbolic", f.icon).into()), ..ContextMenuItem::command(effects::resource_label(f.label(), self.localization()).to_string(), UiAction::Effect { action: owner.filter(|_| f.program.kind == layer_core::EffectKind::Adjustment).map_or_else(|| EffectAction::Insert { effect: f.program.id.clone() }, |owner| EffectAction::InsertAttached { effect: f.program.id.clone(), owner: occurrence_token(owner), epoch: self.state.document_file.epoch }) }) })
+                    .map(|f| {
+                        let action = if let Some(owner) = owner.filter(|_| f.program.kind == layer_core::EffectKind::Adjustment) {
+                            UiAction::Effect { action: EffectAction::InsertAttached { effect: f.program.id.clone(), owner: occurrence_token(owner), epoch: self.state.document_file.epoch } }
+                        } else {
+                            let target = if f.program.id.as_ref() == layer_core::paper::PAPER_PROGRAM {
+                                self.layer_document_target()
+                            } else {
+                                self.layer_working_target()
+                            };
+                            UiAction::layer_edit(target, UiAction::Effect { action: EffectAction::Insert { effect: f.program.id.clone() } })
+                        };
+                        ContextMenuItem { enabled, icon: Some(format!("layer-{}-symbolic", f.icon).into()), ..ContextMenuItem::command(effects::resource_label(f.label(), self.localization()).to_string(), action) }
+                    })
                     .collect();
                 (!items.is_empty()).then(|| ContextMenuItem {
                     icon: Some(format!("layer-{}-symbolic", effects::category_icon(&category.id)).into()),
@@ -143,13 +155,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         [(MessageId::MENU_SOLID_COLOR_FILL, "solid_color"), (MessageId::MENU_GRADIENT_FILL, "gradient_fill"), (MessageId::RESOURCES_FILTER_PAPER, "paper")]
             .into_iter()
             .filter(|(_, id)| self.effect_catalog.get(id).is_some())
-            .map(|(label, id)| ContextMenuItem {
-                enabled,
-                ..ContextMenuItem::command(self.localization().text(label).to_string(), UiAction::Effect { action: EffectAction::Insert { effect: id.into() } })
+            .map(|(label, id)| {
+                let target = if id == layer_core::paper::PAPER_PROGRAM {
+                    self.layer_document_target()
+                } else {
+                    self.layer_working_target()
+                };
+                ContextMenuItem {
+                    enabled,
+                    ..ContextMenuItem::command(self.localization().text(label).to_string(), UiAction::layer_edit(target, UiAction::Effect { action: EffectAction::Insert { effect: id.into() } }))
+                }
             })
             .chain([ContextMenuItem {
                 enabled: dodge_burn.enabled,
-                ..ContextMenuItem::command(dodge_burn.label.to_string(), UiAction::Invoke { command: dodge_burn.id })
+                ..ContextMenuItem::command(dodge_burn.label.to_string(), UiAction::layer_edit(self.layer_working_target(), UiAction::Invoke { command: dodge_burn.id }))
             }])
             .collect()
     }

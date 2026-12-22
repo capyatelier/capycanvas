@@ -1282,13 +1282,13 @@ fn selection_layer_bar_inverts_loads_and_returns_to_artwork() {
     assert_eq!(bar_items(&bar.completion), [(CommandId::ReturnToArtwork, "Return to Artwork", false)]);
     let menu = s.layer_menu(occurrence_token(id), false).unwrap();
     assert_eq!(
-        find_item(&menu.sections, "Invert").and_then(|i| i.action.clone()),
-        Some(UiAction::Invoke { command: CommandId::InvertSelectionLayer }),
+        find_item(&menu.sections, "Invert").and_then(|i| i.action.as_ref().map(UiAction::unscoped)),
+        Some(&UiAction::Invoke { command: CommandId::InvertSelectionLayer }),
         "the edited layer's menu routes to the commands"
     );
     assert_eq!(
-        find_item(&menu.sections, "Load Selection").and_then(|i| i.sections.first()).map(|l| l[0].action.clone()),
-        Some(Some(UiAction::Invoke { command: CommandId::LoadSelectionLayer }))
+        find_item(&menu.sections, "Load Selection").and_then(|i| i.sections.first()).map(|l| l[0].action.as_ref().map(UiAction::unscoped)),
+        Some(Some(&UiAction::Invoke { command: CommandId::LoadSelectionLayer }))
     );
     let stored = s.engine.document().saved_selection(id).unwrap();
 
@@ -1348,7 +1348,7 @@ fn layer_mask_bar_inverts_disables_applies_and_edits_content() {
         ("Apply mask to layer", CommandId::ApplyLayerMask),
     ] {
         let item = find_item(&menu.sections, label).unwrap();
-        assert_eq!(item.action, Some(UiAction::Invoke { command }), "{label}");
+        assert_eq!(item.action.as_ref().map(UiAction::unscoped), Some(&UiAction::Invoke { command }), "{label}");
     }
     assert_eq!(find_item(&menu.sections, "Enable mask").unwrap().selected, Some(true));
 
@@ -1388,7 +1388,7 @@ fn layer_mask_bar_inverts_disables_applies_and_edits_content() {
     assert_eq!(s.command_disabled_reason(CommandId::EditLayerContent).as_deref(), Some("Already editing the layer content"));
     let content = s.layer_menu(occurrence_token(id), false).unwrap();
     let edit = find_item(&content.sections, "Edit mask").unwrap();
-    assert_eq!(edit.action, Some(UiAction::Invoke { command: CommandId::EditLayerMask }));
+    assert_eq!(edit.action.as_ref().map(UiAction::unscoped), Some(&UiAction::Invoke { command: CommandId::EditLayerMask }));
     invoke(&mut s, CommandId::EditLayerMask);
     assert!(matches!(s.engine.document().working.target, Some(layer_core::authored::SourceTarget::Coverage(_))));
     assert_eq!(s.engine.can_undo(), steps, "switching the target is navigation, not history");

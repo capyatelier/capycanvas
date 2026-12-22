@@ -868,11 +868,17 @@ impl<'a> CapyEventCtx<'a> {
             ))),
             PanelPart::ProofMode { mode } => Some(ctk::Update::intent(AppIntent::from(ProofAction::Mode { mode: *mode }))),
             PanelPart::LayerRow { document, id, .. } => {
+                let snap = self.state.snapshot.as_ref()?;
+                if snap.document.document_file.epoch != *document { return None; }
                 let row = crate::a11y::layer_row_node_id(mount, *document, *id);
                 let content = layer_ui::LayerRowControl::Content;
                 let action = if self.focused == Some(layer_ui_kit::components::layer_row::LayerRowSemantics::control(row, content)) {
-                    content.action(self.state.snapshot.as_ref()?.document.layers.iter().find(|l| l.id == *id)?)?
+                    content.action(snap.document.layers.iter().find(|l| l.id == *id)?)?
                 } else { UiAction::Layer { action: LayerAction::SelectRow { id: *id, extend: false, toggle: false } } };
+                let action = match action {
+                    UiAction::Layer { .. } | UiAction::Selection { .. } => UiAction::layer_edit(layer_ui::LayerEditTarget::document(*document), action),
+                    other => other,
+                };
                 Some(ctk::Update::intent(AppIntent::from(action)))
             }
             PanelPart::Menu { .. } => crate::panels::menu_part_update(part, rect, mount, self.state.snapshot.as_deref()?),
@@ -1807,7 +1813,8 @@ impl WorkspaceHost {
     fn record_popup_rename_invoker(&mut self, opener_mount: Option<MountId>, win: &WindowOutcome<AppIntent>) {
         if let Some(mount) = opener_mount && win.ops.iter().any(|op| matches!(
             op,
-            UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::Layer { action: LayerAction::BeginRename { .. } })))
+            UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(action)))
+                if matches!(action.unscoped(), UiAction::Layer { action: LayerAction::BeginRename { .. } })
         )) {
             self.state.panels.prefer_rename_mount(mount);
         }
@@ -2829,8 +2836,10 @@ impl WorkspaceHost {
                             out.a11y_changed = true;
                         }
                     }
-                    AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::Layer { action: LayerAction::BeginRename { .. } | LayerAction::Rename { .. } | LayerAction::CancelRename })) => {
-                        let target = if let UiAction::Layer { action: LayerAction::BeginRename { id } } = &a { Some(*id) } else { None };
+                    AppIntent::Session(crate::SessionCommand::Ui(a))
+                        if matches!(a.unscoped(), UiAction::Layer { action: LayerAction::BeginRename { .. } | LayerAction::Rename { .. } | LayerAction::CancelRename }) =>
+                    {
+                        let target = if let UiAction::Layer { action: LayerAction::BeginRename { id } } = a.unscoped() { Some(*id) } else { None };
                         self.state.panels.arm_layer_rename(target, self.ack_floor(out));
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
                     }

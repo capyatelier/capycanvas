@@ -258,7 +258,7 @@ mod selection_refine_checks {
         );
         let modify_menu = |menu: &ContextMenu| -> Vec<(String, Option<UiAction>, bool)> {
             let modify = menu.sections.iter().flatten().find(|i| i.label == "Modify").unwrap();
-            modify.sections[1].iter().map(|i| (i.label.clone(), i.action.clone(), i.enabled)).collect()
+            modify.sections[1].iter().map(|i| (i.label.clone(), i.action.as_ref().map(|a| a.unscoped().clone()), i.enabled)).collect()
         };
         let quick = modify_menu(&s.quick_mask_menu());
         assert_eq!(

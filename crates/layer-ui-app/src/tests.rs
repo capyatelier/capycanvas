@@ -3373,7 +3373,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
         105_000_000,
     );
     assert!(dbl.ui_actions().any(|a| matches!(
-        a,
+        a.unscoped(),
         UiAction::Layer {
             action: layer_ui::LayerAction::BeginRename { id }
         } if *id == first_id
@@ -3431,7 +3431,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
         140_000_000,
     );
     assert!(enter.ui_actions().any(|a| matches!(
-        a,
+        a.unscoped(),
         UiAction::Layer {
             action: layer_ui::LayerAction::Rename { id, name }
         } if *id == first_id && name == "日本"
@@ -4926,7 +4926,7 @@ fn wheel_scroll_under_44_px_updates_hit_testing_without_rebuild() {
     );
     assert!(
         up.ui_actions().any(|a| matches!(
-            a,
+            a.unscoped(),
             UiAction::Layer {
                 action: LayerAction::SelectRow { id, extend: false, toggle: false }
             } if *id == id1
@@ -5022,7 +5022,7 @@ fn layer_reorder_drag_paints_on_the_first_sample_even_without_a_drop_target() {
     assert!(movement.needs_rebuild);
     let _ = host.build_scene(viewport, 1.0, Some(true), 3);
     let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, end, viewport, 4);
-    assert!(up.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Drop { id: source, target: dest, .. } } if *source == id && *dest == target)));
+    assert!(up.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::Drop { id: source, target: dest, .. } } if *source == id && *dest == target)));
     assert!(!host.has_active_drag());
 }
 
@@ -6032,7 +6032,8 @@ fn mounted_layer_controls_sliders_and_stats_rows_show_their_declared_tooltips() 
     let center = |rect: ctk_scene::Rect| [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
     let layout = h.host.latest_layout();
     let (eye, hide) = layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
-        Some((Panel::Layers, PanelPart::Action { action: action @ UiAction::Layer { action: LayerAction::Visibility { value: false, .. } }, .. })) => Some((*rect, action)),
+        Some((Panel::Layers, PanelPart::Action { action, .. }))
+            if matches!(action.unscoped(), UiAction::Layer { action: LayerAction::Visibility { value: false, .. } }) => Some((*rect, action)),
         _ => None,
     }).expect("a visible layer's eye button");
     let opacity = h.host.target_rect(TargetQuery::LayerOpacitySlider).expect("layer opacity slider");
@@ -7749,10 +7750,10 @@ fn stationary_layer_name_double_click_updates_cursor_only_when_editor_is_present
         }
         assert!(snap.document.layers.iter().any(|layer| layer.id == id && layer.selected));
         let second_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 79_000_000);
-        assert!(!second_down.ui_actions().any(|action| matches!(action,
+        assert!(!second_down.ui_actions().any(|action| matches!(action.unscoped(),
             UiAction::Layer { action: LayerAction::BeginRename { .. } })));
         let second = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 80_000_000);
-        assert!(second.ui_actions().any(|action| matches!(action,
+        assert!(second.ui_actions().any(|action| matches!(action.unscoped(),
             UiAction::Layer { action: LayerAction::BeginRename { id: target } } if *target == id)));
         for action in second.into_ui_actions() { session.dispatch(action).unwrap(); seq += 1; }
         snap = snap_from(&mut session, Some(&snap), seq);
@@ -7876,7 +7877,7 @@ fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_foc
     );
     assert!(host.layer_rename_text().is_none());
     assert!(outside.ui_actions().any(|a| matches!(
-        a,
+        a.unscoped(),
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "Sketch"
     )));
 }
@@ -7923,7 +7924,7 @@ fn inline_rename_field_places_caret_drags_a_selection_types_and_submits() {
     let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() };
     let submitted = host.key_event(&enter, 3_000_000_000);
     assert!(host.layer_rename_text().is_none());
-    assert!(submitted.ui_actions().any(|a| matches!(a,
+    assert!(submitted.ui_actions().any(|a| matches!(a.unscoped(),
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer.id && name == "Blue Sky")));
 }
 
@@ -8143,7 +8144,7 @@ fn blend_escape_preserves_external_edit_and_invalidates_on_editing_switch_or_dis
         .sections
         .iter()
         .flatten()
-        .find_map(|item| match &item.action {
+        .find_map(|item| match item.action.as_ref().map(UiAction::unscoped) {
             Some(UiAction::Layer { action: LayerAction::Blend { value, .. } })
                 if item.label.eq_ignore_ascii_case("Multiply") =>
             {
@@ -8340,7 +8341,7 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
     assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
     assert!(host.layer_rename_text().is_none(), "AT Focus away must commit and end inline rename");
     assert!(at_focus.ui_actions().any(|a| matches!(
-        a,
+        a.unscoped(),
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "Ink"
     )));
 
@@ -8965,7 +8966,7 @@ fn stale_layer_a11y_visibility_node_tracks_stable_layer_id_across_reorder_and_re
     let before_rebuild = host.apply_accessibility_action(req.clone(), 11_000_000);
     assert!(
         before_rebuild.ui_actions().any(|a| matches!(
-            a, UiAction::Layer { action: LayerAction::Visibility { id, value } }
+            a.unscoped(), UiAction::Layer { action: LayerAction::Visibility { id, value } }
             if *id == target_layer && *value == !target_visible
         )),
         "stale node before rebuild must still target stable layer_id {target_layer}, got {:?}",
@@ -8976,7 +8977,7 @@ fn stale_layer_a11y_visibility_node_tracks_stable_layer_id_across_reorder_and_re
     let after_rebuild = host.apply_accessibility_action(req.clone(), 13_000_000);
     assert!(
         after_rebuild.ui_actions().any(|a| matches!(
-            a, UiAction::Layer { action: LayerAction::Visibility { id, value } }
+            a.unscoped(), UiAction::Layer { action: LayerAction::Visibility { id, value } }
             if *id == target_layer && *value == !target_visible
         )),
         "rebuilt tree must preserve stable node ID for layer {target_layer}, got {:?}",
@@ -9368,7 +9369,7 @@ fn snapshot_begin_rename_focuses_editor_for_ime_and_enter_commit() {
     );
     assert!(enter.consumed);
     assert!(enter.ui_actions().any(|a| matches!(
-        a,
+        a.unscoped(),
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "日本"
     )));
 }
@@ -9516,7 +9517,7 @@ fn stale_published_popup_a11y_node_after_layer_switch_and_reopen_emits_zero_acti
         5_000_000,
     );
     assert!(
-        live_out.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Blend { id, .. } } if *id == layer_1)),
+        live_out.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::Blend { id, .. } } if *id == layer_1)),
         "live popup AT node must emit blend action for layer 1, got {:?}",
         live_out.ops
     );
@@ -9739,7 +9740,7 @@ fn layer_row_context_menu_targets_invoked_unselected_row_via_secondary_click_and
         let clear_targets: Vec<u64> = popup
             .items
             .iter()
-            .filter_map(|i| match &i.action {
+            .filter_map(|i| match i.action.as_ref().map(UiAction::unscoped) {
                 Some(UiAction::Layer { action: LayerAction::Clear { id } }) => Some(*id),
                 _ => None,
             })
@@ -9747,7 +9748,7 @@ fn layer_row_context_menu_targets_invoked_unselected_row_via_secondary_click_and
         let delete_items: Vec<(u64, ctk_scene::Rect)> = popup
             .items
             .iter()
-            .filter_map(|i| match &i.action {
+            .filter_map(|i| match i.action.as_ref().map(UiAction::unscoped) {
                 Some(UiAction::Layer { action: LayerAction::Delete { id } }) => Some((*id, i.rect)),
                 _ => None,
             })
@@ -9760,7 +9761,7 @@ fn layer_row_context_menu_targets_invoked_unselected_row_via_secondary_click_and
         );
         assert!(
             !popup.items.iter().any(|i| matches!(
-                &i.action,
+                i.action.as_ref().map(UiAction::unscoped),
                 Some(UiAction::Layer { action: LayerAction::DeleteSelected })
             )),
             "unselected row menu must not offer DeleteSelected"
@@ -9781,7 +9782,7 @@ fn layer_row_context_menu_targets_invoked_unselected_row_via_secondary_click_and
     let _ = host.pen_event_with_tool(7, ContactPhase::Up, pt1, viewport, due + 1_000_000);
 
     let click_delete = host.popup_pointer_click(host.menu_row_center(delete_rect));
-    assert!(click_delete.ui_actions().eq([&UiAction::Layer { action: LayerAction::Delete { id: layer_1 } }]));
+    assert!(click_delete.ui_actions().map(UiAction::unscoped).eq([&UiAction::Layer { action: LayerAction::Delete { id: layer_1 } }]));
     for action in click_delete.into_ui_actions() {
         let _ = session.dispatch(action).unwrap();
     }
@@ -9898,7 +9899,7 @@ fn a11y_popup_activation_pops_menu_focus_scope_with_and_without_opener() {
     assert!(host.active_menu_popup().is_none());
     assert!(
         picked.ui_actions().any(|a| matches!(
-            a,
+            a.unscoped(),
             UiAction::Layer { action: LayerAction::Blend { id, .. } } if *id == layer_id
         )),
         "AT Multiply activation must emit blend action, got {:?}",
@@ -10128,7 +10129,7 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
     );
     assert!(enter.consumed && host.layer_rename_text().is_none() && !host.ime_state().enabled);
     assert!(enter.ui_actions().any(|a| matches!(
-        a,
+        a.unscoped(),
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "背景"
     )));
     for act in enter.into_ui_actions() {
@@ -10147,7 +10148,7 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drawer_pt, viewport, 760_000_000);
     let dbl = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drawer_pt, viewport, 770_000_000);
     assert!(dbl.ui_actions().any(|a| matches!(
-        a,
+        a.unscoped(),
         UiAction::Layer { action: LayerAction::BeginRename { id } } if *id == layer_id
     )));
     for act in dbl.into_ui_actions() {
@@ -10199,7 +10200,7 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
         790_000_000,
     );
     assert!(esc.consumed && host.layer_rename_text().is_none() && !host.ime_state().enabled);
-    assert!(esc.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::CancelRename })));
+    assert!(esc.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::CancelRename })));
     for act in esc.into_ui_actions() {
         let _ = session.dispatch(act).unwrap();
     }
@@ -10785,9 +10786,9 @@ fn p6_row_context_selects_clicked_nonactive_layer_and_rejects_stale_receipt() {
     assert!(host.update_snapshot(receipt.clone(), 2_000_000));
     let popup = host.active_menu_popup().expect("clicked layer context menu");
     assert!(popup.items.iter().any(|item| model.menu.sections.iter().flatten().any(|entry| item.label == entry.label)));
-    assert!(popup.items.iter().any(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::Delete { id } }) if id == target)));
-    assert!(popup.items.iter().any(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::Clear { id } }) if id == target)));
-    assert!(!popup.items.iter().any(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::DeleteSelected }))));
+    assert!(popup.items.iter().any(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Layer { action: LayerAction::Delete { id } }) if *id == target)));
+    assert!(popup.items.iter().any(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Layer { action: LayerAction::Clear { id } }) if *id == target)));
+    assert!(!popup.items.iter().any(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Layer { action: LayerAction::DeleteSelected }))));
     host.close_menu_popup();
     host.build_scene([1600.0, 1000.0], 1.0, Some(true), 3_000_000);
     let down = host.secondary_click(at, 4_000_000);
@@ -10807,10 +10808,10 @@ fn p6_row_context_selects_clicked_nonactive_layer_and_rejects_stale_receipt() {
     let snap = Arc::new(restored.publish_session(&mut session, change, host.next_action_seq()));
     host.update_snapshot(snap, 8_000_000);
     let popup = host.active_menu_popup().expect("live row menu after stale reply");
-    let delete = popup.items.iter().find(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::Delete { id } }) if id == target)).unwrap().rect;
+    let delete = popup.items.iter().find(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Layer { action: LayerAction::Delete { id } }) if *id == target)).unwrap().rect;
     let point = host.menu_row_center(delete);
     let result = host.popup_pointer_click(point);
-    assert!(result.ui_actions().eq([&UiAction::Layer { action: LayerAction::Delete { id: target } }]));
+    assert!(result.ui_actions().map(UiAction::unscoped).eq([&UiAction::Layer { action: LayerAction::Delete { id: target } }]));
     session.dispatch(result.into_ui_actions().next_back().unwrap()).unwrap();
     assert!(!session.state().layers.iter().any(|l| l.id == target));
     assert!(session.state().layers.iter().any(|l| l.id == active));
@@ -11055,8 +11056,8 @@ fn p6_layers_more_opens_the_selected_mask_context_not_application_menu() {
     host.update_snapshot(snap, 3_000_000);
     let popup = host.active_menu_popup().expect("mask context menu");
     assert_eq!(popup.anchor_rect, anchor, "pending footer layout must not replace the presented anchor");
-    assert!(popup.items.iter().any(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::DeleteMask { id: layer } }) if layer == id)));
-    assert!(!popup.items.iter().any(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::Delete { .. } }))));
+    assert!(popup.items.iter().any(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Layer { action: LayerAction::DeleteMask { id: layer } }) if *layer == id)));
+    assert!(!popup.items.iter().any(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Layer { action: LayerAction::Delete { .. } }))));
 }
 
 fn p6_gradient_control(session: &UiSession<DummyRenderer>, panel: Panel) -> layer_ui::PropertyControl {
@@ -11740,7 +11741,7 @@ fn mounted_layer_swipe_reveals_text_actions_fades_the_grip_and_settles_from_the_
     open(&mut host, 3, 1_100_000_000);
     present(&mut host, 1_101_000_000);
     present(&mut host, 1_501_000_000);
-    let (action_rect, action) = tray(&host).into_iter().find(|(_, a)| matches!(a,
+    let (action_rect, action) = tray(&host).into_iter().find(|(_, a)| matches!(a.unscoped(),
         UiAction::Layer { action: LayerAction::Duplicate { .. } })).unwrap();
     let p = [action_rect.x + action_rect.width * 0.5, action_rect.y + action_rect.height * 0.5];
     host.touch_event(4, ContactPhase::Down, p, viewport, 1_600_000_000);
@@ -11785,7 +11786,7 @@ fn mounted_layer_right_swipe_follows_the_finger_caps_and_springs_back_without_ov
     assert_eq!(shift(&host), cap, "the pull stops hard at one action width");
     let up = host.touch_event(1, ContactPhase::Up, [start[0] + 200., start[1]], viewport, 4_000_000);
     let toggles: Vec<_> = up.ui_actions().cloned().collect();
-    assert!(matches!(toggles.as_slice(), [UiAction::Layer { action: LayerAction::ToggleAlphaLock { .. } }]), "{toggles:?}");
+    assert!(matches!(toggles.iter().map(UiAction::unscoped).collect::<Vec<_>>().as_slice(), [UiAction::Layer { action: LayerAction::ToggleAlphaLock { .. } }]), "{toggles:?}");
     for action in toggles { session.dispatch(action).unwrap(); }
     host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 2), 4_000_000);
     let (mut previous, mut settled) = (cap, None);
@@ -18150,8 +18151,8 @@ fn touch_long_press_on_layers_footer_icon_shows_tooltip_without_acting() {
         let layout = host.latest_layout();
         layout.hits.iter().find_map(|(r, h)| {
             layout.parts.with_panel(*h, |panel, part| match part {
-                crate::panels::PanelPart::Action { action: UiAction::Invoke { command: CommandId::NewVectorLayer }, .. }
-                    if panel == Panel::Layers => Some(*r),
+                crate::panels::PanelPart::Action { action, .. }
+                    if panel == Panel::Layers && matches!(action.unscoped(), UiAction::Invoke { command: CommandId::NewVectorLayer }) => Some(*r),
                 _ => None,
             }).flatten()
         }).expect("New vector layer footer icon button")
@@ -18177,7 +18178,7 @@ fn touch_long_press_on_layers_footer_icon_shows_tooltip_without_acting() {
     assert!(host.active_tooltip_popup().is_none(), "next touch down dismisses the tooltip");
     assert!(tap_down.ui_actions().next().is_none());
     let tap_up = host.touch_event(2, ContactPhase::Up, pt, viewport, t1 + 40_000_000);
-    assert!(tap_up.ui_actions().any(|a| *a == UiAction::Invoke { command: CommandId::NewVectorLayer }), "quick tap still creates a vector layer");
+    assert!(tap_up.ui_actions().any(|a| *a.unscoped() == UiAction::Invoke { command: CommandId::NewVectorLayer }), "quick tap still creates a vector layer");
 }
 
 #[test]
@@ -21878,12 +21879,12 @@ fn layers_drawer_reveal_compact_scale_deep_name_properties_targets_and_gestures(
         assert!((eye_r.y - (row_r.y + 2.0)).abs() < 0.01);
         assert!((sel_r.y - (row_r.y + 2.0)).abs() < 0.01);
         let edge_click = host.pointer_click([eye_r.x + eye_r.width * 0.5, row_r.y + 1.0], viewport, 850_000_000);
-        assert!(edge_click.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::SelectRow { id, .. } } if *id == layer_id)));
-        assert!(!edge_click.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Visibility { .. } })));
+        assert!(edge_click.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::SelectRow { id, .. } } if *id == layer_id)));
+        assert!(!edge_click.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::Visibility { .. } })));
         let eye_click = host.pointer_click([eye_r.x + eye_r.width * 0.5, eye_r.y + 1.0], viewport, 900_000_000);
-        assert!(eye_click.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Visibility { id, .. } } if *id == layer_id)));
+        assert!(eye_click.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::Visibility { id, .. } } if *id == layer_id)));
         let sel_click = host.pointer_click([sel_r.x + sel_r.width * 0.5, sel_r.max_y() - 1.0], viewport, 950_000_000);
-        assert!(sel_click.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::ToggleSelection { id } } if *id == layer_id)));
+        assert!(sel_click.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::ToggleSelection { id } } if *id == layer_id)));
 
         session.dispatch(UiAction::SetLayerOpacity { id: Some(layer_id), opacity: 0.5 }).unwrap();
         snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
@@ -22010,7 +22011,7 @@ fn layers_drawer_reveal_compact_scale_deep_name_properties_targets_and_gestures(
         let _ = host.touch_event(14, ContactPhase::Move, end, viewport, 820_000_000);
         let body_up = host.touch_event(14, ContactPhase::Up, end, viewport, 830_000_000);
         assert!(
-            !body_up.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Drop { .. } })),
+            !body_up.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::Drop { .. } })),
             "touch drag off the grip must not reorder"
         );
         let start = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
@@ -22019,7 +22020,7 @@ fn layers_drawer_reveal_compact_scale_deep_name_properties_targets_and_gestures(
         let _ = host.build_scene(viewport, 1.0, Some(true), 860_000_000);
         let drop = host.touch_event(15, ContactPhase::Up, end, viewport, 870_000_000);
         assert!(
-            drop.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Drop { id, target, .. } } if *id == src_id && *target == dst_id)),
+            drop.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::Drop { id, target, .. } } if *id == src_id && *target == dst_id)),
             "touch grip drag on k=4/3 Layers row must dispatch Drop"
         );
         for a in drop.into_ui_actions() { session.dispatch(a).unwrap(); }
@@ -24348,8 +24349,8 @@ fn double_tap_rules_across_mounted_controls_curves_and_column_edge() {
         let right_title = [title.max_x() - 4.0, title.y + title.height * 0.5];
         let _ = tap(&mut host, mouse, left_title, vp, 10 * ms, 20 * ms);
         let (d2, u2) = tap(&mut host, mouse, right_title, vp, 500 * ms, 550 * ms);
-        assert!(!d2.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::BeginRename { .. } })));
-        assert!(u2.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::BeginRename { id } } if *id == layer_id)));
+        assert!(!d2.iter().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::BeginRename { .. } })));
+        assert!(u2.iter().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::BeginRename { id } } if *id == layer_id)));
     }
 
     {

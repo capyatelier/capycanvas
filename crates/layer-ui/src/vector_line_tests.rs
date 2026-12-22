@@ -1054,7 +1054,7 @@ fn the_layer_menu_offers_new_vector_layer_in_every_state() {
     let mut s = session(Platform::Gtk);
     let finds = |s: &UiSession<Recorder>| s.application_menu(ApplicationMenu::Layer).sections.iter().flatten()
         .flat_map(|item| item.sections.iter().flatten())
-        .find(|item| item.action == Some(UiAction::Layer { action: LayerAction::NewVector }))
+        .find(|item| item.action.as_ref().map(UiAction::unscoped) == Some(&UiAction::Layer { action: LayerAction::NewVector }))
         .map(|item| (item.label.clone(), item.enabled));
     let label = CommandId::NewVectorLayer.localized_label(s.localization()).to_string();
     assert_eq!(finds(&s), Some((label.clone(), true)));

@@ -2,7 +2,7 @@ use super::*;
 use crate::session::test_support::*;
 
 fn contact(t: &mut LayerTouches, id: u64, phase: ContactPhase, point: [f32; 2], row: u64, ms: u64) -> (bool, Option<LayerGesture>) {
-    t.contact(&UiInput::LayerTouch { surface: 1, id, phase, position: point, row: Some(row), time_ns: 1_000_000_000 + ms * 1_000_000 }, 1, TouchPolicy::default())
+    t.contact(&UiInput::LayerTouch { surface: 1, id, phase, position: point, row: Some(row), time_ns: 1_000_000_000 + ms * 1_000_000 }, 1, 1, TouchPolicy::default())
 }
 
 #[test]
@@ -49,8 +49,8 @@ fn layer_gestures_reject_cancel_extra_contacts_surfaces_and_drag_pickup() {
         match case {
             0 => { contact(&mut t, 1, ContactPhase::Cancel, [50., 50.], 10, 20); }
             1 => { contact(&mut t, 3, ContactPhase::Down, [150., 50.], 10, 20); }
-            2 => { t.contact(&UiInput::LayerTouch { surface: 2, id: 3, phase: ContactPhase::Down, position: [150., 50.], row: Some(10), time_ns: 1_020_000_000 }, 1, TouchPolicy::default()); }
-            3 => { t.contact(&UiInput::LayerTouch { surface: 1, id: 2, phase: ContactPhase::Move, position: [100., 50.], row: Some(10), time_ns: 1_020_000_000 }, 2, TouchPolicy::default()); }
+            2 => { t.contact(&UiInput::LayerTouch { surface: 2, id: 3, phase: ContactPhase::Down, position: [150., 50.], row: Some(10), time_ns: 1_020_000_000 }, 1, 1, TouchPolicy::default()); }
+            3 => { t.contact(&UiInput::LayerTouch { surface: 1, id: 2, phase: ContactPhase::Move, position: [100., 50.], row: Some(10), time_ns: 1_020_000_000 }, 2, 1, TouchPolicy::default()); }
             _ => (),
         }
         assert!(t.advance(1).is_none());
@@ -125,7 +125,7 @@ fn mounted_layer_gestures_reject_an_old_document_and_an_old_opacity_close() {
     let mut s = session(Platform::Gtk);
     let id = s.state.layers.iter().find(|layer| layer.editing).unwrap().id;
     let epoch = s.state.document_file.epoch;
-    let open = |document_epoch| UiAction::LayerGesture { document_epoch, surface: 7, gesture: LayerGesture::Opacity(id) };
+    let open = |document_epoch| UiAction::LayerGesture { document_epoch, document_revision: None, surface: 7, gesture: LayerGesture::Opacity(id) };
     s.dispatch(open(epoch.wrapping_add(1))).unwrap();
     assert!(s.state.layer_tools.opacity_popup.is_none());
     s.dispatch(open(epoch)).unwrap();
@@ -137,4 +137,29 @@ fn mounted_layer_gestures_reject_an_old_document_and_an_old_opacity_close() {
     assert_eq!(s.state.layer_tools.opacity_popup, Some(id));
     layer(&mut s, LayerAction::CloseOpacity { generation: Some(current) });
     assert!(s.state.layer_tools.opacity_popup.is_none());
+}
+
+#[test]
+fn steer23_g1_pinch_merge_drops_silently_when_layer_inserted_mid_pinch() {
+    let mut s = session(Platform::Gtk);
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    let top = s.state.layers[0].id;
+    let bottom = s.state.layers[1].id;
+    input(&mut s, 1, ContactPhase::Down, [50., 50.], top, 0);
+    input(&mut s, 2, ContactPhase::Down, [100., 250.], bottom, 10);
+    input(&mut s, 1, ContactPhase::Move, [65., 130.], top, 40);
+    input(&mut s, 2, ContactPhase::Move, [85., 170.], bottom, 50);
+
+    layer(&mut s, LayerAction::Select { id: bottom, mask: false });
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    let inserted = s.state.layers.iter().find(|l| l.editing).unwrap().id;
+    let before_ids: Vec<u64> = s.state.layers.iter().map(|l| l.id).collect();
+    let before_checkpoint = s.engine.checkpoint();
+
+    input(&mut s, 1, ContactPhase::Up, [65., 130.], top, 80);
+    input(&mut s, 2, ContactPhase::Up, [85., 170.], bottom, 90);
+
+    let after_ids: Vec<u64> = s.state.layers.iter().map(|l| l.id).collect();
+    assert_eq!(after_ids, before_ids, "inserted layer {inserted} must not be merged by stale pinch");
+    assert_eq!(s.engine.checkpoint(), before_checkpoint);
 }

@@ -2624,7 +2624,7 @@ fn steer10_menu_scroll_survives_tap_across_all_pages_and_brushes_layers_sheets()
     assert!((lh.host.scroll_offset(layers_scroll) - loff).abs() < 0.5, "Layers press preserved offset");
     let lacts: Vec<_> = lh.touch(74, PointerPhase::Up, lpt, 16).into_ui_actions().collect();
     assert!(
-        lacts.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::SelectRow { id, .. } | LayerAction::Select { id, .. } } if *id == target_layer)),
+        lacts.iter().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::SelectRow { id, .. } | LayerAction::Select { id, .. } } if *id == target_layer)),
         "Layers scrolled tap selected layer {target_layer}: {lacts:?}"
     );
     assert!((lh.host.scroll_offset(layers_scroll) - loff).abs() < 0.5, "Layers offset unchanged after release");

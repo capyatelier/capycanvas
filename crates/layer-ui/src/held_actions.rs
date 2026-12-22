@@ -14,7 +14,7 @@ fn hold_token(chord: &KeyChord) -> String {
 }
 
 pub(super) fn selects_tool(action: &UiAction) -> bool {
-    match action {
+    match action.unscoped() {
         UiAction::Invoke { command } => CommandId::TOOLS.contains(command),
         UiAction::Layer {
             action: LayerAction::Tool { .. },

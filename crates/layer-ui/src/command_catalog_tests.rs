@@ -596,7 +596,7 @@ fn changed_paths(before: &serde_json::Value, after: &serde_json::Value, path: St
 }
 
 fn menu_action<'a>(sections: &'a [Vec<ContextMenuItem>], action: &UiAction) -> Option<&'a ContextMenuItem> {
-    sections.iter().flatten().find_map(|item| if item.action.as_ref() == Some(action) { Some(item) } else { menu_action(&item.sections, action) })
+    sections.iter().flatten().find_map(|item| if item.action.as_ref().map(UiAction::unscoped) == Some(action.unscoped()) { Some(item) } else { menu_action(&item.sections, action) })
 }
 
 fn begin_stroke(s: &mut UiSession<Recorder>) {

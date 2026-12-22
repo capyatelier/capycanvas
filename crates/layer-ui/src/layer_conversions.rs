@@ -194,7 +194,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => return Vec::new(),
         };
         let state = self.published_command(command);
-        vec![ContextMenuItem { enabled: state.enabled, ..ContextMenuItem::command(state.label.to_string(), UiAction::Invoke { command }) }]
+        vec![ContextMenuItem { enabled: state.enabled, ..ContextMenuItem::command(state.label.to_string(), UiAction::layer_edit(self.layer_working_target(), UiAction::Invoke { command })) }]
     }
 }
 

@@ -162,7 +162,7 @@ fn paper_disables_every_way_to_add_a_mask() {
     assert!(!s.state.layer_tools.controls.mask, "the Layers mask button is off");
     fn adding_mask(sections: Vec<Vec<ContextMenuItem>>, into: &mut Vec<(String, bool)>) {
         for item in sections.into_iter().flatten() {
-            if matches!(item.action, Some(UiAction::Layer { action: LayerAction::AddMask { .. } | LayerAction::MaskSelection { .. } | LayerAction::PasteMask { .. } })) {
+            if matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Layer { action: LayerAction::AddMask { .. } | LayerAction::MaskSelection { .. } | LayerAction::PasteMask { .. } })) {
                 into.push((item.label.clone(), item.enabled));
             }
             adding_mask(item.sections, into);

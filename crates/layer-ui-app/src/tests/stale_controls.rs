@@ -3303,7 +3303,7 @@ fn review11e_valid_double_tap_pairs_across_all_control_families() {
     let _ = h.tap_scene(mouse, title_pt, 13);
     h.now += 80 * MS;
     let rename_acts = h.tap_scene(mouse, title_pt, 13);
-    assert!(rename_acts.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::BeginRename { id } } if *id == layer_id)), "layer title double-click must emit BeginRename: {rename_acts:?}");
+    assert!(rename_acts.iter().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::BeginRename { id } } if *id == layer_id)), "layer title double-click must emit BeginRename: {rename_acts:?}");
     for a in rename_acts { h.dispatch_user(a); }
 
     let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 960.0], WorkspacePreset::Illustrator);

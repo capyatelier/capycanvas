@@ -642,7 +642,7 @@ impl ShortcutCapture {
 /// Exact semantic aliases, shared by binding hints and command discovery.
 /// Tool variants with parameters only share hints; they are not aliases here.
 pub(crate) fn action_command(action: &UiAction) -> Option<CommandId> {
-    match action {
+    match action.unscoped() {
         UiAction::Invoke { command } => Some(*command),
         UiAction::Layer { action: LayerAction::FillSelection } => Some(CommandId::FillSelection),
         UiAction::Layer { action: LayerAction::Deselect } => Some(CommandId::Deselect),
@@ -654,7 +654,7 @@ pub(crate) fn action_command(action: &UiAction) -> Option<CommandId> {
 }
 
 pub(crate) fn tool_command(action: &UiAction) -> Option<CommandId> {
-    let UiAction::Layer { action: LayerAction::Tool { tool } } = action else {
+    let UiAction::Layer { action: LayerAction::Tool { tool } } = action.unscoped() else {
         return None;
     };
     Some(match tool {
@@ -1134,6 +1134,7 @@ impl Settings {
     /// Native menu equivalents use typed chords, never parsed display labels.
     pub fn action_keys(&self, action: &UiAction, platform: Platform) -> Vec<KeyChord> {
         fn canonical(action: &UiAction) -> UiAction {
+            let action = action.unscoped();
             action_command(action)
                 .or_else(|| tool_command(action))
                 .or_else(|| match action { UiAction::ChooseToolVariant { variant, .. } => Some(variant.command()), _ => None })

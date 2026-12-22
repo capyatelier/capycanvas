@@ -220,6 +220,7 @@ pub(super) struct CommandSearch {
 /// contract. Active-layer commands omit the ephemeral layer ID; toggles omit
 /// their next boolean value. Saved-selection and resource IDs remain explicit.
 pub(super) fn identity(action: &UiAction) -> String {
+    let action = action.unscoped();
     let mut value = serde_json::to_value(action).expect("serializable action");
     if let UiAction::Customize {
         action: CustomizationAction::SetPanelVisible { panel, .. },
@@ -390,7 +391,7 @@ fn entry(
 
 fn action_description(action: &UiAction, l: &Localizer) -> String {
     use CommandId::*;
-    match action {
+    match action.unscoped() {
         UiAction::Invoke { command } => match command {
             DrawingBrush => l.text(MessageId::COMMANDS_HELP_DRAWING_BRUSH).to_string(),
             Sculpt => l.text(MessageId::COMMANDS_HELP_SCULPT).to_string(),
@@ -590,6 +591,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let managed = self.managed_workspace.is_some();
         let artwork = !document.working.target.is_some_and(layer_core::SourceTarget::is_coverage);
         let alias = |action: UiAction| {
+            let action = action.unscoped().clone();
             let command = match &action {
                 UiAction::Layer { action: LayerAction::DeleteSelected } => CommandId::DeleteLayer,
                 UiAction::Layer { action: LayerAction::Delete { id } }
@@ -1331,6 +1333,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn action_disabled_reason(&self, action: &UiAction) -> String {
+        let action = action.unscoped();
         let l = self.localization();
         if let UiAction::Invoke { command } = action
             && let Some(reason) = self.command_disabled_reason(*command)

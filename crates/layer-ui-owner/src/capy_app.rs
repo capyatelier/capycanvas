@@ -2011,7 +2011,7 @@ mod tests {
             .iter()
             .flatten()
             .enumerate()
-            .filter_map(|(idx, item)| match &item.action {
+            .filter_map(|(idx, item)| match item.action.as_ref().map(UiAction::unscoped) {
                 Some(UiAction::Layer { action: LayerAction::Blend { value, .. } })
                     if *value != initial_blend && item.enabled =>
                 {
@@ -2173,7 +2173,7 @@ mod tests {
         sync_ui(&ui_tx);
         let acts_m = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(acts_m.iter().any(|a| matches!(
-            a, UiAction::Layer { action: LayerAction::Blend { id, value } }
+            a.unscoped(), UiAction::Layer { action: LayerAction::Blend { id, value } }
             if *id == target_layer && *value != initial_blend
         )));
         let accepted_m = session.state().layers.iter().find(|l| l.id == target_layer).unwrap().blend;
@@ -2209,7 +2209,7 @@ mod tests {
         sync_ui(&ui_tx);
         let acts_p = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(acts_p.iter().any(|a| matches!(
-            a, UiAction::Layer { action: LayerAction::Blend { id, value } }
+            a.unscoped(), UiAction::Layer { action: LayerAction::Blend { id, value } }
             if *id == target_layer && *value != initial_blend
         )));
         let c_undo = session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
@@ -2256,7 +2256,7 @@ mod tests {
         sync_ui(&ui_tx);
         let acts_k = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(acts_k.iter().any(|a| matches!(
-            a, UiAction::Layer { action: LayerAction::Blend { id, value } }
+            a.unscoped(), UiAction::Layer { action: LayerAction::Blend { id, value } }
             if *id == target_layer && *value != initial_blend
         )));
         let c_undo = session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
@@ -2974,7 +2974,7 @@ mod tests {
             .filter_map(|a| match a { CapyAction(OwnerMsg::DispatchAsync { action, .. }) => Some(action), _ => None })
             .collect();
         assert!(
-            before_ack.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } if *id == layer_a)),
+            before_ack.iter().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } if *id == layer_a)),
             "click before B presentation must select visible layer A ({layer_a}), got {before_ack:?}"
         );
 
@@ -2988,7 +2988,7 @@ mod tests {
             .filter_map(|a| match a { CapyAction(OwnerMsg::DispatchAsync { action, .. }) => Some(action), _ => None })
             .collect();
         assert!(
-            after_ack.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } if *id == layer_b)),
+            after_ack.iter().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } if *id == layer_b)),
             "click after B presentation must select layer B ({layer_b}), got {after_ack:?}"
         );
 
@@ -3178,7 +3178,10 @@ mod tests {
         for msg in staged { ui_tx.send(UiMsg::from(msg)).unwrap(); }
         sync();
         let selected: Vec<_> = action_rx.try_iter().filter_map(|a| match a {
-            CapyAction(OwnerMsg::DispatchAsync { action: UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } }, .. }) => Some(id),
+            CapyAction(OwnerMsg::DispatchAsync { action, .. }) => match action.unscoped() {
+                UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } => Some(*id),
+                _ => None,
+            },
             _ => None,
         }).collect();
         ui_tx.send(UiMsg::Shutdown).unwrap(); handle.join();
@@ -3329,11 +3332,11 @@ mod tests {
             .filter_map(|a| match a { CapyAction(OwnerMsg::DispatchAsync { action, .. }) => Some(action), _ => None })
             .collect();
         assert!(
-            delivered.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } if *id == layer_a)),
+            delivered.iter().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } if *id == layer_a)),
             "queued Down(A) overtaken by ScenePresented(B) must select layer A ({layer_a}), got {delivered:?}"
         );
         assert!(
-            !delivered.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } if *id == layer_b)),
+            !delivered.iter().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } if *id == layer_b)),
             "queued Down(A) must never select scene B's occupant ({layer_b}), got {delivered:?}"
         );
 

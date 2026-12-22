@@ -716,7 +716,7 @@ mod selection_tools_checks {
             .sections
             .iter()
             .flatten()
-            .find(|i| i.action == Some(UiAction::Invoke { command: CommandId::UseReferenceBelow }))
+            .find(|i| i.action.as_ref().map(UiAction::unscoped) == Some(&UiAction::Invoke { command: CommandId::UseReferenceBelow }))
             .expect("Layer Settings offers the command");
         assert!(item.enabled);
         assert!(

@@ -516,7 +516,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn action_without_renderer(action: &UiAction) -> bool {
-        match action {
+        match action.unscoped() {
             UiAction::Invoke { command } => Self::command_without_renderer(*command),
             UiAction::Gallery { .. } | UiAction::NewDrawing { .. } => true,
             UiAction::OpenSettings { .. } | UiAction::Preferences { .. } | UiAction::SetTheme { .. } => true,

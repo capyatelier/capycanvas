@@ -481,7 +481,7 @@ fn object_rows_use_ordinary_layer_selection_order_visibility_and_menus() {
     s.layer_action(LayerAction::SelectRow { id: occurrence_token(far_layer), extend: false, toggle: true }).unwrap();
     assert_eq!(selected(&s), [back, far].into());
     let menu = s.layer_menu_with(occurrence_token(far_layer), false, true).unwrap();
-    assert!(menu.sections.iter().flatten().any(|item| item.action == Some(UiAction::Layer { action: LayerAction::DeleteSelected }) && item.enabled));
+    assert!(menu.sections.iter().flatten().any(|item| item.action.as_ref().map(UiAction::unscoped) == Some(&UiAction::Layer { action: LayerAction::DeleteSelected }) && item.enabled));
 }
 
 #[test]

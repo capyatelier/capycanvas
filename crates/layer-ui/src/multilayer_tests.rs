@@ -866,7 +866,7 @@ fn top_level_clear_layer_acts_on_checked_rows_when_active_row_is_unchecked_and_p
     };
     let top_clear = find_clear(s.application_menu(ApplicationMenu::Layer));
     assert!(top_clear.enabled);
-    assert_eq!(top_clear.action, Some(UiAction::Invoke { command: CommandId::ClearLayer }));
+    assert_eq!(top_clear.action.as_ref().map(UiAction::unscoped), Some(&UiAction::Invoke { command: CommandId::ClearLayer }));
 
     let paint_rev = |s: &UiSession<Recorder>, id: OccurrenceHandle| {
         s.state.layers.iter().find(|row| row.id == occurrence_token(id)).unwrap().paint_revision
@@ -891,7 +891,7 @@ fn top_level_clear_layer_acts_on_checked_rows_when_active_row_is_unchecked_and_p
     assert_live_artwork_eq(s.engine.document(), &before);
 
     let blue_row_clear = find_clear(s.layer_menu(occurrence_token(blue), false).unwrap());
-    assert_eq!(blue_row_clear.action, Some(UiAction::Layer { action: LayerAction::Clear { id: occurrence_token(blue) } }));
+    assert_eq!(blue_row_clear.action.as_ref().map(UiAction::unscoped), Some(&UiAction::Layer { action: LayerAction::Clear { id: occurrence_token(blue) } }));
     s.dispatch(blue_row_clear.action.unwrap()).unwrap();
     assert!(s.engine.document().scene().paint_source(blue).unwrap().raster.is_empty(), "row context menu keeps the row rule for unchecked Blue");
     for kept in [yellow, green, red] {

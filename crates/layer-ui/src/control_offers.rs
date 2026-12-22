@@ -1000,6 +1000,10 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     self.controls.last_tap = None;
                     return Ok(UiChange::default());
                 }
+                if self.stale_layer_edit(&action) {
+                    self.controls.last_tap = None;
+                    return Ok(UiChange::default());
+                }
                 let next_last_tap = (!needs_prior).then_some(tap_instance);
                 self.note_admitted_control();
                 if let Some(deferred) = self.prepare_or_defer_control(&original, &action)? {

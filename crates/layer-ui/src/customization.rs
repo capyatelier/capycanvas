@@ -779,7 +779,7 @@ impl WorkspaceState {
     }
 }
 pub(crate) fn menu_keeps_open(action: &UiAction) -> bool {
-    matches!(action, UiAction::Bubble { action: BubbleAction::Option { .. } | BubbleAction::ToggleSliders { .. } | BubbleAction::ToggleRingSetting { .. } }
+    matches!(action.unscoped(), UiAction::Bubble { action: BubbleAction::Option { .. } | BubbleAction::ToggleSliders { .. } | BubbleAction::ToggleRingSetting { .. } }
         | UiAction::WorkspaceManager { command: crate::WorkspaceCommand::ShowInSwitcher { .. } }
         | UiAction::Phone { action: crate::PhoneAction::SwapSides | crate::PhoneAction::MenuOpen { .. } })
 }

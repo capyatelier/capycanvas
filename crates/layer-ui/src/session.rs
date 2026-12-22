@@ -186,7 +186,7 @@ pub(crate) use canvas_bar::brush_bar_key_id;
 pub use canvas_bar::{BRUSH_LOADING_MIN_SHOWN_NS, BRUSH_LOADING_SHOW_DELAY_NS, BrushLoadingView, CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_canvas_bar, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
 pub(crate) use canvas_bar::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height};
 pub use art_layers::{
-    GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for,
+    GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerEditTarget, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for,
 };
 #[path = "application_menu.rs"]
 mod application_menu;
@@ -3572,6 +3572,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn dispatch(&mut self, action: UiAction) -> Result<UiChange, String> {
+        if self.stale_layer_edit(&action) {
+            return Ok(UiChange::default());
+        }
         if !action.is_host_report() {self.storage_activity.touch();}
         self.sync_workspace_view();
         let before_colors = self.vector_color_snapshot();
@@ -3754,6 +3757,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         regions
     }
     fn dispatch_admitted_action(&mut self, action: UiAction, transforming: bool, cropping: bool, revision: u64) -> GateResult<UiChange> {
+        let action = match action {
+            UiAction::LayerEdit { target, action } => {
+                if !self.layer_target_is_live(target) {
+                    return Ok(UiChange::default());
+                }
+                *action
+            }
+            other => other,
+        };
         if let UiAction::ScopedColorContact { scope, phase, action } = action {
             return self.scoped_color_contact(scope, phase, action, |session, action| {
                 session.dispatch_admitted_action(UiAction::Color { action }, transforming, cropping, revision)
@@ -4336,7 +4348,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::Histogram { action } => { self.histogram_action(action)?; (HISTOGRAM, true) }
             UiAction::CommandSearch { .. } | UiAction::PenInput{..} => unreachable!("handled above"),
-            UiAction::MeasureCanvasBar { .. } | UiAction::RevealCanvasBar { .. } | UiAction::Control { .. } | UiAction::ColorEdit { .. } | UiAction::ScopedColorContact { .. } | UiAction::Notice { .. } => {
+            UiAction::MeasureCanvasBar { .. } | UiAction::RevealCanvasBar { .. } | UiAction::Control { .. } | UiAction::ColorEdit { .. } | UiAction::LayerEdit { .. } | UiAction::ScopedColorContact { .. } | UiAction::Notice { .. } => {
                 unreachable!("validated before dispatch")
             }
             UiAction::ToggleSliderBookmark { control } => {
@@ -4661,8 +4673,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     (DOCUMENT | BRUSH, true)
                 }
             }
-            UiAction::LayerGesture { document_epoch, surface, gesture } => {
-                return Ok(self.perform_layer_gesture(document_epoch, surface, gesture)?);
+            UiAction::LayerGesture { document_epoch, document_revision, surface, gesture } => {
+                return Ok(self.perform_layer_gesture(document_epoch, document_revision, surface, gesture)?);
             }
             UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(generation) } }
                 if self.state.layer_tools.opacity_generation != generation => return Ok(UiChange::default()),
@@ -9245,6 +9257,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             );
             self.refresh_layer_properties();
         }
+        self.state.layer_tools.working_generation = self.engine.document().working.generation;
         self.state.layer_tools.can_delete = self.can_delete_layer_rows(self.selected_layers());
         self.state.layer_tools.footer = self.layer_footer();
     }
@@ -9352,6 +9365,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_layer_properties();
         self.state.layer_tools.has_selection = self.current_selection().is_some();
         self.state.layer_tools.quick_mask = self.selection_masks.quick();
+        self.state.layer_tools.working_generation = self.engine.document().working.generation;
         self.state.layer_tools.vector_editing = self.editing_vector_layer().is_some();
         self.state.layer_tools.tool = self.layer_interaction.tool;
         let references = self.reference_selection();
@@ -16141,8 +16155,9 @@ mod tests {
         assert_eq!(filter.label, app.localization().text(MessageId::RESOURCES_LAYER_ADD_FILTER).as_ref());
         let clear_label = CommandId::ClearLayer.localized_label(app.localization());
         let row_clear = row.sections.iter_mut().flatten().find(|item| item.label == clear_label.as_ref()).unwrap();
-        assert_eq!(row_clear.action, Some(UiAction::Layer { action: LayerAction::Clear { id: occurrence_token(doc.working.occurrence.unwrap()) } }));
-        row_clear.action = Some(UiAction::Invoke { command: CommandId::ClearLayer });
+        let target = app.layer_working_target();
+        assert_eq!(row_clear.action, Some(UiAction::layer_edit(target, UiAction::Layer { action: LayerAction::Clear { id: occurrence_token(doc.working.occurrence.unwrap()) } })));
+        row_clear.action = Some(UiAction::layer_edit(target, UiAction::Invoke { command: CommandId::ClearLayer }));
         assert_eq!(serialize(app.application_menu(ApplicationMenu::Layer)), serialize(row));
         assert_eq!(
             serialize(app.application_menu(ApplicationMenu::Window)),

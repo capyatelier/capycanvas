@@ -418,10 +418,10 @@ fn fill_layers_start_from_the_current_color_and_mask_to_the_selection() {
 fn the_filter_menu_inserts_fill_generators_without_default_masks_on_every_host() {
     for platform in Platform::ALL {
         let mut s = session(platform);
-        let menu = s.application_menu(ApplicationMenu::Filter);
-        let fill = menu_item(&menu.sections, "Fill").unwrap();
-        assert!(menu_item(&menu.sections, "Curves").is_some());
+        assert!(menu_item(&s.application_menu(ApplicationMenu::Filter).sections, "Curves").is_some());
         for label in ["Solid Color", "Gradient Fill"] {
+            let menu = s.application_menu(ApplicationMenu::Filter);
+            let fill = menu_item(&menu.sections, "Fill").unwrap();
             let item = menu_item(&fill.sections, label).unwrap();
             assert!(item.enabled);
             let before = s.engine.document().clone();
@@ -696,7 +696,7 @@ fn unselected_row_context_menu_targets_only_that_row() {
     s.dispatch(UiAction::Layer { action: LayerAction::ToggleSelection { id: other } }).unwrap();
     assert!(s.selected_layers().len() > 1);
     let target = s.state.layers.iter().find(|l| l.id != current && l.id != other && l.can_rename && l.paper.is_none()).unwrap().id;
-    let row_actions = |menu: &ContextMenu| menu.sections.iter().flatten().filter_map(|item| item.action.clone()).collect::<Vec<_>>();
+    let row_actions = |menu: &ContextMenu| menu.sections.iter().flatten().filter_map(|item| item.action.as_ref().map(|a| a.unscoped().clone())).collect::<Vec<_>>();
     let single = s.layer_menu(target, false).unwrap();
     let actions = row_actions(&single);
     assert!(actions.contains(&UiAction::Layer { action: LayerAction::Delete { id: target } }));

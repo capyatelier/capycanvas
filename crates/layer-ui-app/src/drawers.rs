@@ -1732,6 +1732,7 @@ mod tests {
             }).expect("drawer layers mount");
             h.session.dispatch(UiAction::LayerGesture {
                 document_epoch,
+                document_revision: None,
                 surface: ctk::hash_key(layers_mount),
                 gesture: LayerGesture::Opacity(layer_id),
             }).unwrap();

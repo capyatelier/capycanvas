@@ -102,7 +102,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             .chain(&[CommandId::MergeVisible, CommandId::StampVisible, CommandId::FlattenImage])
             .map(|&command| {
                 let state = self.published_command(command);
-                ContextMenuItem { enabled: state.enabled, ..ContextMenuItem::command(state.label.to_string(), UiAction::Invoke { command }) }
+                let target = if matches!(command, CommandId::MergeDown | CommandId::MergeGroup) {
+                    self.layer_working_target()
+                } else {
+                    self.layer_document_target()
+                };
+                ContextMenuItem { enabled: state.enabled, ..ContextMenuItem::command(state.label.to_string(), UiAction::layer_edit(target, UiAction::Invoke { command })) }
             })
             .collect()
     }

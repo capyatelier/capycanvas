@@ -2196,7 +2196,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let context_sections = self.canvas_bar_more_context_sections(bar.context.kind);
         let menus: Vec<_> = bar.items.iter().filter_map(|item| item.menu).map(|menu| self.canvas_bar_menu_sections(menu)).collect();
         let offered: Vec<&UiAction> = menus.iter().flat_map(|sections| menu_actions(sections)).chain(menu_actions(&raw_extras)).collect();
-        let remaining = without_offered(context_sections, &|action| bar.action(bar.items.len(), action).is_some() || offered.contains(&action));
+        let remaining = without_offered(context_sections, &|action| {
+            let raw = action.unscoped();
+            bar.action(bar.items.len(), raw).is_some() || offered.iter().any(|item| item.unscoped() == raw)
+        });
         let mut sections = vec![overflow.collect::<Vec<_>>()];
         let editor_groups = self.canvas_bar_editor_group_items(bar.context);
         if !editor_groups.is_empty() {

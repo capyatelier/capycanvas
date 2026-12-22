@@ -340,7 +340,7 @@ impl Component for CapyComponent {
                     ctk::Pickup::Hold.offers() | if layer_ui::BubbleSource::tears_without_hold(*control) { R::sheet_grip() } else { G::NONE },
                 P::ToolChoice { .. } => R::pull_out(),
                 P::BarReorderGrip { .. } => ctk::Pickup::Immediate.offers(),
-                P::Action { action: layer_ui::UiAction::Layer { action: layer_ui::LayerAction::Visibility { id: 1.., .. } }, .. } => R::sweep_toggle(ev.source)?,
+                P::Action { action, .. } if matches!(action.unscoped(), layer_ui::UiAction::Layer { action: layer_ui::LayerAction::Visibility { id: 1.., .. } }) => R::sweep_toggle(ev.source)?,
                 p if p.is_button() || matches!(p, P::Menu { .. }) => R::button_in_scroll(ev.source)?,
                 _ => return None,
             };
@@ -722,7 +722,7 @@ impl CapyComponent {
                 }
                 let part = |h: Option<LocalHit>| h.and_then(|x| ctx.parts().panel_for_mount(mount, x));
                 match input {
-                    I::ContactGesture(event) => hit_target.and_then(|hit| ctx.layout().panel_gesture(mount, hit, event))
+                    I::ContactGesture(event) => hit_target.and_then(|hit| ctx.hit_layout().panel_gesture(mount, hit, event))
                         .map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action))),
                     I::Pointer(ev, interaction) => {
                         let over = interaction.is_hovered();

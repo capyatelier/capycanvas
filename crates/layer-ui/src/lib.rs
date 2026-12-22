@@ -233,7 +233,7 @@ pub use glass::{BlurStyle, GlassColor, GlassContrast, GlassPalette, Transparency
 mod workspace;
 mod workspace_manager_ui;
 mod workspace_manager_view;
-pub use session::{FillScope, FillGestureView, FillPillView, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for};
+pub use session::{FillScope, FillGestureView, FillPillView, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerEditTarget, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for};
 pub use workspace_manager_ui::{ManagedWorkspace, WorkspaceChoice, WorkspaceCommand};
 pub use workspace_manager_view::{WORKSPACE_TOOLBAR_PANES, FocusTarget, ManagerAction, ManagerButton, ManagerChoice, ManagerCopy, input_action as workspace_input_action, ManagerDetails, ManagerLayout, ManagerPage, ManagerPrompt,
     ManagerStatus, PackageKind, SwitcherEdit, WorkspaceInput, WorkspacePin, WorkspaceRow, WorkspaceView};
@@ -1896,7 +1896,17 @@ pub enum UiAction {
     ColorSlotMenu { slot: ColorSlot, library: bool },
     LayerContextMenu { request: u64, target: LayerContextTarget },
     LayerDropPreview { probe: LayerDropProbe },
-    LayerGesture { document_epoch: u64, surface: u64, gesture: LayerGesture },
+    LayerGesture {
+        document_epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        document_revision: Option<u64>,
+        surface: u64,
+        gesture: LayerGesture,
+    },
+    LayerEdit {
+        target: LayerEditTarget,
+        action: Box<UiAction>,
+    },
     PropertyColorMenu { target: PropertyColorTarget },
     PropertyColorValue { target: PropertyColorTarget, color: layer_core::color::RgbColor },
     GradientColorMenu { target: GradientColorTarget },
@@ -2236,6 +2246,15 @@ pub enum UiAction {
     CloseSettings,
 }
 impl UiAction {
+    pub fn layer_edit(target: LayerEditTarget, action: Self) -> Self {
+        Self::LayerEdit { target, action: Box::new(action) }
+    }
+    pub fn unscoped(&self) -> &Self {
+        match self {
+            Self::LayerEdit { action, .. } => action.unscoped(),
+            other => other,
+        }
+    }
     pub fn same_control(&self, offered: &Self) -> bool {
         use BrushSettingsAction as B;
         use EffectAction as E;
@@ -2287,7 +2306,7 @@ impl UiAction {
             | Self::SetGalleryAddedFolders { .. } | Self::SetGalleryLastView { .. } | Self::SetGalleryOrder { .. }
             | Self::SetGalleryFiles { .. } | Self::TextEdit { .. } | Self::DrawingTabOrder { .. } | Self::FileDrop { .. }
             | Self::ColorSlotMenu { .. } | Self::LayerContextMenu { .. } | Self::LayerDropPreview { .. }
-            | Self::LayerGesture { .. } | Self::PropertyColorMenu { .. } | Self::PropertyColorValue { .. }
+            | Self::LayerGesture { .. } | Self::LayerEdit { .. } | Self::PropertyColorMenu { .. } | Self::PropertyColorValue { .. }
             | Self::GradientColorMenu { .. } | Self::GradientColorValue { .. } | Self::PaletteCommand { .. }
             | Self::PressureCalibration { .. } | Self::TiltCalibration { .. } | Self::PenInput { .. }
             | Self::ChooseToolVariant { .. } | Self::Histogram { .. } | Self::PrintProof { .. } | Self::CommandSearch { .. }
@@ -2333,7 +2352,8 @@ impl UiAction {
                     target: CurveEditorTarget::BrushInput { .. } | CurveEditorTarget::Effect { .. },
                     action: CurveEditorAction::Contact { .. },
                 } => true,
-            Self::Phone { action: PhoneAction::MenuActivate { action, .. } } => action.is_contact_action(),
+            Self::Phone { action: PhoneAction::MenuActivate { action, .. } }
+            | Self::LayerEdit { action, .. } => action.is_contact_action(),
             _ => false,
         }
     }
@@ -2362,6 +2382,7 @@ impl UiAction {
             | Self::PaperPicker { .. } | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::OpenSettings { .. } | Self::Preferences { .. } | Self::CloseSettings
             | Self::ExportDialog { .. } | Self::RespondExportDialog { .. } | Self::RespondDocumentProperties { .. } | Self::ImportReport { .. } | Self::ImportPrompt { .. }
             | Self::SourceDialog { .. } | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } => true,
+            Self::LayerEdit { action, .. } => action.admitted_without_control_offer(),
             Self::Phone { action } => match action {
                 P::Capy | P::Menu | P::SettingsBar { .. } | P::MenuSelect { .. } | P::MenuBack { .. } | P::MenuOpen { .. } | P::DismissSheet { .. } | P::BeginWorkspaceSwitch { .. }
                 | P::ClearPendingWorkspaceSwitch | P::RemoveTool { .. } | P::InsertTools { .. } | P::MoveTool { .. } | P::Panel { .. } | P::Picker { .. }

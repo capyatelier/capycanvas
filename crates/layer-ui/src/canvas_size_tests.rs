@@ -262,12 +262,12 @@ fn active_layer_menu_keeps_typed_actions_and_literal_mask_names() {
     let id = occurrence_token(s.engine.document().working.occurrence.unwrap());
     let menu = s.layer_menu(id, false).unwrap();
     assert_eq!(menu.title, format!("レイヤー：{literal}"));
-    let new = menu.sections.iter().flatten().flat_map(|item| item.sections.iter().flatten()).find(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }))).unwrap();
+    let new = menu.sections.iter().flatten().flat_map(|item| item.sections.iter().flatten()).find(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }))).unwrap();
     assert_eq!(new.label, CommandId::AddLayer.localized_label(&localization).as_ref());
     s.dispatch(UiAction::Layer { action: LayerAction::AddMask { id, replace: false } }).unwrap();
     let menu = s.layer_menu(id, true).unwrap();
     assert_eq!(menu.title, format!("マスク：{literal}"));
-    assert!(menu.sections.iter().flatten().any(|item| matches!(item.action, Some(UiAction::Invoke { command: CommandId::EditLayerContent }))));
+    assert!(menu.sections.iter().flatten().any(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Invoke { command: CommandId::EditLayerContent }))));
     let index = ApplicationMenu::ALL.iter().position(|menu| *menu == ApplicationMenu::Layer).unwrap();
     let primary = s.header_view().primary_menu.unwrap();
     let on_open = s.application_menu(ApplicationMenu::Layer);
@@ -279,7 +279,7 @@ fn active_layer_menu_keeps_typed_actions_and_literal_mask_names() {
     let coverage = s.coverage_menu_items(id, true);
     assert_eq!(coverage.len(), 4);
     for (item, mode) in coverage.iter().zip([SelectionMode::New, SelectionMode::Add, SelectionMode::Subtract, SelectionMode::Intersect]) {
-        assert!(matches!(item.action, Some(UiAction::Selection { action: SelectionAction::LoadCoverage { id: target, mask: true, mode: actual } }) if target == id && actual == mode));
+        assert!(matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Selection { action: SelectionAction::LoadCoverage { id: target, mask: true, mode: actual } }) if *target == id && *actual == mode));
     }
 }
 
@@ -294,12 +294,12 @@ fn primary_layer_menu_follows_quick_mask_and_return_to_artwork() {
     let primary = session.header_view().primary_menu.unwrap();
     let direct = session.application_menu(ApplicationMenu::Layer);
     assert_eq!(serde_json::to_value(&primary.sections[0][index].sections).unwrap(), serde_json::to_value(&direct.sections).unwrap());
-    assert!(primary.sections[0][index].sections.iter().flatten().any(|item| matches!(item.action, Some(UiAction::Invoke { command: CommandId::ReturnToArtwork }))));
-    assert!(primary.sections[0][index].sections.iter().flatten().any(|item| matches!(item.action, Some(UiAction::Invoke { command: CommandId::SaveSelectionLayer }))));
+    assert!(primary.sections[0][index].sections.iter().flatten().any(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Invoke { command: CommandId::ReturnToArtwork }))));
+    assert!(primary.sections[0][index].sections.iter().flatten().any(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Invoke { command: CommandId::SaveSelectionLayer }))));
     invoke(&mut session, CommandId::ReturnToArtwork);
     assert!(!session.selection_masks.quick());
     let primary = session.header_view().primary_menu.unwrap();
     let direct = session.application_menu(ApplicationMenu::Layer);
     assert_eq!(serde_json::to_value(&primary.sections[0][index].sections).unwrap(), serde_json::to_value(&direct.sections).unwrap());
-    assert!(!primary.sections[0][index].sections.iter().flatten().any(|item| matches!(item.action, Some(UiAction::Invoke { command: CommandId::ReturnToArtwork }))));
+    assert!(!primary.sections[0][index].sections.iter().flatten().any(|item| matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Invoke { command: CommandId::ReturnToArtwork }))));
 }

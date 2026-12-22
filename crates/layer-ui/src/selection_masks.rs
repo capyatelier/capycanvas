@@ -193,7 +193,7 @@ impl SelectionMasks {
     }
 }
 
-fn load_selection_items(id: u64, localization: &Localizer) -> Vec<ContextMenuItem> {
+fn load_selection_items(id: u64, doc: LayerEditTarget, working: LayerEditTarget, localization: &Localizer) -> Vec<ContextMenuItem> {
     [
         (MessageId::RESOURCES_SELECTION_MENU_LOAD_SELECTION, SelectionMode::New, false),
         (MessageId::RESOURCES_SELECTION_MENU_ADD_TO_SELECTION, SelectionMode::Add, false),
@@ -203,7 +203,11 @@ fn load_selection_items(id: u64, localization: &Localizer) -> Vec<ContextMenuIte
     ]
     .into_iter()
     .map(|(label, mode, inverted)| {
-        ContextMenuItem::command(localization.text(label).as_ref(), UiAction::Selection { action: SelectionAction::LoadLayer { id, mode, inverted } })
+        let target = if mode == SelectionMode::New { doc } else { working };
+        ContextMenuItem::command(
+            localization.text(label).as_ref(),
+            UiAction::layer_edit(target, UiAction::Selection { action: SelectionAction::LoadLayer { id, mode, inverted } }),
+        )
     })
     .collect()
 }
@@ -218,7 +222,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn selection_command_item(&self, command: CommandId) -> ContextMenuItem {
         let state = self.published_command(command);
-        let mut item = ContextMenuItem::command(state.label.as_ref(), UiAction::Invoke { command });
+        let mut item = ContextMenuItem::command(state.label.as_ref(), UiAction::layer_edit(self.layer_working_target(), UiAction::Invoke { command }));
         item.enabled = state.enabled;
         item.selected = command.is_toggle().then_some(state.selected);
         item
@@ -231,12 +235,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             .map(|kind| {
                 let label = canvas_bar::short_label(kind.command(), self.localization());
                 match layer {
-                    None => ContextMenuItem { label: label.to_string(), ..self.selection_command_item(kind.command()) },
+                    None => {
+                        let state = self.published_command(kind.command());
+                        ContextMenuItem {
+                            enabled: state.enabled,
+                            ..ContextMenuItem::command(label.as_ref(), UiAction::Invoke { command: kind.command() })
+                        }
+                    }
                     Some(id) => ContextMenuItem {
                         enabled: self.published_idle_gates().document && !self.engine.document().is_locked(id),
                         ..ContextMenuItem::command(
                             label.as_ref(),
-                            UiAction::Selection { action: SelectionAction::BeginRefine { kind, layer: Some(occurrence_token(id)) } },
+                            UiAction::layer_edit(self.layer_document_target(), UiAction::Selection { action: SelectionAction::BeginRefine { kind, layer: Some(occurrence_token(id)) } }),
                         )
                     },
                 }
@@ -272,13 +282,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         let doc = self.engine.document();
         let layer = doc.scene().occurrence(id).ok_or("Unknown selection layer")?;
         let unlocked = !doc.is_locked(id);
-        let action = |label: &str, action, enabled| {
-            let mut item = ContextMenuItem::command(label, UiAction::Selection { action });
+        let action = |label: &str, action: SelectionAction, enabled| {
+            let target = match action {
+                SelectionAction::ReplaceLayer { .. } => self.layer_working_target(),
+                _ => self.layer_document_target(),
+            };
+            let mut item = ContextMenuItem::command(label, UiAction::layer_edit(target, UiAction::Selection { action }));
             item.enabled = enabled;
             item
         };
         let organize = |label: &str, action, enabled| {
-            let mut item = ContextMenuItem::command(label, UiAction::Layer { action });
+            let mut item = ContextMenuItem::command(label, self.wrap_layer_action(action));
             item.enabled = enabled;
             item
         };
@@ -289,10 +303,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             ContextMenuItem {
                 enabled: self.published_command(command).enabled,
-                ..ContextMenuItem::command(label, UiAction::Invoke { command })
+                ..ContextMenuItem::command(label, UiAction::layer_edit(self.layer_working_target(), UiAction::Invoke { command }))
             }
         };
-        let mut load = load_selection_items(occurrence_token(id), self.localization()).into_iter();
+        let mut load = load_selection_items(occurrence_token(id), self.layer_document_target(), self.layer_working_target(), self.localization()).into_iter();
         let load: Vec<_> = load
             .next()
             .map(|item| edited(self.localization().text(MessageId::RESOURCES_SELECTION_MENU_LOAD_SELECTION).as_ref(), CommandId::LoadSelectionLayer, item))
@@ -423,8 +437,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn replace_selection_menu_items(&self) -> Vec<ContextMenuItem> {
         let doc=self.engine.document();
+        let target = self.layer_working_target();
         doc.scene().order().iter().copied().filter(|h|matches!(doc.scene().source_target(*h),Some(SourceTarget::Selection(_)))).map(|id| {
-            let mut item=ContextMenuItem::command(self.saved_selection_label(id),UiAction::Selection {action:SelectionAction::ReplaceLayer {id:occurrence_token(id)}});
+            let mut item=ContextMenuItem::command(self.saved_selection_label(id),UiAction::layer_edit(target, UiAction::Selection {action:SelectionAction::ReplaceLayer {id:occurrence_token(id)}}));
             item.enabled=self.current_selection().is_some() && !doc.is_locked(id);item
         }).collect()
     }
@@ -438,8 +453,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn saved_selection_menu_items(&self) -> Vec<ContextMenuItem> {
         let scene=self.engine.document().scene();
+        let (doc, working) = (self.layer_document_target(), self.layer_working_target());
         scene.order().iter().copied().filter(|h|matches!(scene.source_target(*h),Some(SourceTarget::Selection(_)))).map(|id| {
-            ContextMenuItem::submenu(&self.saved_selection_label(id),vec![load_selection_items(occurrence_token(id),self.localization())])
+            ContextMenuItem::submenu(&self.saved_selection_label(id),vec![load_selection_items(occurrence_token(id),doc,working,self.localization())])
         }).collect()
     }
     pub(super) fn coverage_menu_items(&self, id: u64, mask: bool) -> Vec<ContextMenuItem> {
@@ -467,11 +483,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 SelectionMode::Intersect,
             ])
             .map(|(label, mode)| {
+                let target = if mode == SelectionMode::New { self.layer_document_target() } else { self.layer_working_target() };
                 ContextMenuItem::command(
                     self.localization().text(label).as_ref(),
-                    UiAction::Selection {
+                    UiAction::layer_edit(target, UiAction::Selection {
                         action: SelectionAction::LoadCoverage { id, mask, mode },
-                    },
+                    }),
                 )
             })
             .collect()
