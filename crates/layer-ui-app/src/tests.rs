@@ -6109,6 +6109,7 @@ fn mounted_stats_recording_label_follows_workspace_language_in_ink_and_accessibi
 
 #[test]
 fn mounted_stats_receive_a_late_renderer_sample_without_layout_changes_and_settle() {
+    let _font_lock = lock_font_epoch();
     let mut h = A11yHarness::windows();
     let mut hidden = (*h.snap).clone();
     assert!(!h.session.renderer_stats_visible());
