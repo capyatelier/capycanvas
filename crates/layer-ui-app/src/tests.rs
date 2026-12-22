@@ -13365,6 +13365,34 @@ fn panel_transparency_choices_are_inline_glass_circles_that_pick_a_level() {
 }
 
 #[test]
+fn settings_dropdowns_open_under_their_shown_value_with_the_shared_menu_gap() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceId, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let gap = layer_ui_kit::CapyTheme::light_default().popup_menu_style(layer_ui_kit::CapyMenu::Value, None).anchor_gap;
+    for id in [PreferenceId::Language, PreferenceId::Theme] {
+        let mut session = test_session();
+        session.dispatch(UiAction::OpenSettings { page: SettingsPage::Appearance }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+        let settled = dialog_spring_ns(true);
+        host.build_scene([1200.0, 900.0], 1.0, Some(true), settled);
+        let node = dialog_node(D::Preference(id), T::Activate);
+        let tree = host.build_accessibility_tree();
+        let row = tree.nodes.iter().find(|(n, _)| *n == node).and_then(|(_, n)| n.bounds()).expect("settings row");
+        click_dialog(&mut host, &mut session, node, &mut snap, settled + 1_000_000);
+        let popup = host.active_menu_popup().expect("settings menu");
+        let (anchor, placed) = (popup.anchor_rect, popup.placed_rect(ctk_scene::Rect::new(0.0, 0.0, 1200.0, 900.0)));
+        assert!(anchor.x > (row.x0 + row.x1) as f32 * 0.5 && anchor.max_x() < row.x1 as f32, "{id:?}: the menu opens from the value and arrow, not the whole row: {anchor:?} in {row:?}");
+        assert_eq!(placed.y, row.y1 as f32 + gap, "{id:?}");
+        assert!((placed.max_x() - anchor.max_x()).abs() <= 0.5, "{id:?}: {placed:?} ends with the value {anchor:?}");
+    }
+}
+
+#[test]
 fn settings_row_buttons_use_the_secondary_button_fill_in_both_themes() {
     use ctk::ButtonCatalog;
     use layer_ui::{SettingsPage, Theme};

@@ -22,7 +22,7 @@ use crate::components::panel_layout::ColorPanelStage;
 use crate::{CapyButton, CapyMenuButton, CapySegmented, CapyTextInput, CapyTheme, CapyToggle, FormMetrics};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Grip(usize), Surface, Slider, Reset, Row, Label, Eye, Pen, Readout }
+pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Grip(usize), Surface, Slider, Reset, Row, Label, Eye, Pen, Readout, Value }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FormPart<I> { pub item: I, pub target: FormTarget }
@@ -1832,6 +1832,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             }
             FormControl::Menu(value) | FormControl::MenuBelow(value) => {
                 let shown = if matches!(row.control, FormControl::Menu(_)) { *value } else { "" };
+                let icon = theme.metrics.icon.md;
+                let chevron = Rect::new(control.max_x() - icon, area.y + ((area.height - icon) * 0.5).round(), icon, icon);
+                let text = Rect::new(control.x, area.y + ((area.height - m.label.line_height) * 0.5).round(), (chevron.x - m.f.suffix_gap - control.x).max(0.0), m.label.line_height);
+                let value_x = text.max_x() - ctx.measure_text(shown, m.label, None).width.ceil().min(text.width);
+                let dropdown = Rect::new(value_x, area.y, chevron.max_x() - value_x, area.height);
+                if row.enabled { ctx.hit(dropdown, (binding.bind)(part(FormTarget::Value), "").0); }
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), area, row.enabled, MountedFocus::Button, |r| {
                     let mut node = named(Role::ComboBox, r);
                     node.set_value(*value);
@@ -1840,10 +1846,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 });
                 let tint = theme.state_tint(Color::TRANSPARENT, state, ROW_HOVER, ROW_PRESS);
                 if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).fill(tint).finish(); }
-                let icon = theme.metrics.icon.md;
-                let chevron = Rect::new(control.max_x() - icon, area.y + ((area.height - icon) * 0.5).round(), icon, icon);
                 ctx.declare(chevron).icon(theme.metrics.icons.dropdown_arrow, text_ink, Some(icon)).finish();
-                let text = Rect::new(control.x, area.y + ((area.height - m.label.line_height) * 0.5).round(), (chevron.x - m.f.suffix_gap - control.x).max(0.0), m.label.line_height);
                 ctx.declare(text).text(shown, m.label, text_ink, TextAlign::End).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
             }
             FormControl::Detail { value, next } => {

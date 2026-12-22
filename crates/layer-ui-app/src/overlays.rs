@@ -763,9 +763,12 @@ fn dialog_part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: L
 }
 
 fn open_dialog_menu(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit, node: Option<NodeId>, model: layer_ui::ContextMenu) -> Update<AppIntent> {
-    let anchor = ctx.rect_of(hit).unwrap_or_default();
-    let source = MenuSource::Frozen(AppPopupKey::Dialog(part.item), std::sync::Arc::new(model));
-    Update::intent(source.open(anchor, Some((hit.mount, node))))
+    let value = ctx.rect_of(LocalHit::probe(hit.mount, OverlayPart::Form(FormPart { target: FormTarget::Value, ..part }).part_key()));
+    let (anchor, key) = match value {
+        Some(value) => (value, AppPopupKey::DialogValue(part.item)),
+        None => (ctx.rect_of(hit).unwrap_or_default(), AppPopupKey::Dialog(part.item)),
+    };
+    Update::intent(MenuSource::Frozen(key, std::sync::Arc::new(model)).open(anchor, Some((hit.mount, node))))
 }
 
 fn popup_part_update(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) -> Update<AppIntent> {
@@ -988,7 +991,7 @@ fn menu_is_live(
         }),
         AppPopupKey::BrushLibrary { .. } => snap.brush_settings.as_ref().is_some_and(|view| view.page == layer_ui::LibraryPage::Library),
         AppPopupKey::Dialog(crate::dialogs::DialogItem::Brush(_)) => snap.brush_settings.is_some(),
-        AppPopupKey::Dialog(_) => OpenDialog::of(snap).is_some(),
+        AppPopupKey::Dialog(_) | AppPopupKey::DialogValue(_) => OpenDialog::of(snap).is_some(),
         AppPopupKey::GalleryItem { index } => {
             snap.gallery.screen == layer_ui::gallery::ScreenMode::Gallery && *index < snap.gallery.items.len()
         }

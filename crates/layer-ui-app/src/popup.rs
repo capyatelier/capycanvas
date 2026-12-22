@@ -19,6 +19,7 @@ pub enum AppPopupKey {
     BrushSettings { item: crate::brush_settings::BrushItem, preset: u32 },
     BrushLibrary { item: crate::brush_library::LibraryItem },
     Dialog(crate::dialogs::DialogItem),
+    DialogValue(crate::dialogs::DialogItem),
     GalleryItem { index: usize },
     GalleryMore,
     GalleryFiles,
@@ -44,6 +45,7 @@ impl AppPopupKey {
         match self {
             Self::PanelContext(key) => key.popup,
             Self::WorkspaceOptions | Self::WorkspaceOptionsAt => layer_ui_kit::CapyMenu::Visibility,
+            Self::DialogValue(_) => layer_ui_kit::CapyMenu::Value,
             _ => Default::default(),
         }
     }
@@ -56,7 +58,7 @@ impl AppPopupKey {
             Self::CanvasBarMenu { .. } => MenuTarget::CanvasBar,
             Self::ColorContext { target, .. } | Self::Context { target, .. } => MenuTarget::Customization { target: *target },
             Self::LayerContext { .. } => MenuTarget::LayerRow,
-            Self::PanelContext(_) | Self::BrushSettings { .. } | Self::BrushLibrary { .. } | Self::Dialog(_) | Self::GalleryItem { .. } | Self::GalleryMore | Self::GalleryFiles | Self::GalleryImport | Self::GalleryNew | Self::GalleryBulkMore | Self::GalleryEmpty | Self::GallerySidebar { .. } | Self::GalleryCapy | Self::GalleryPath | Self::TextEdit => return None,
+            Self::PanelContext(_) | Self::BrushSettings { .. } | Self::BrushLibrary { .. } | Self::Dialog(_) | Self::DialogValue(_) | Self::GalleryItem { .. } | Self::GalleryMore | Self::GalleryFiles | Self::GalleryImport | Self::GalleryNew | Self::GalleryBulkMore | Self::GalleryEmpty | Self::GallerySidebar { .. } | Self::GalleryCapy | Self::GalleryPath | Self::TextEdit => return None,
         })
     }
 

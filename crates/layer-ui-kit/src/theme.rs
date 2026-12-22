@@ -1719,6 +1719,8 @@ impl CapyTheme {
         let mut style = self.menu_style(class, SurfaceTone::Opaque, Interaction::default());
         if class == CapyMenu::ChoiceList {
             style.anchor_align = ctk::PlacementAlign::Start;
+        } else if class == CapyMenu::Value {
+            style.anchor_align = ctk::PlacementAlign::End;
         } else if class == CapyMenu::Button || presentation.is_some_and(|p| p.has_arrow) {
             (style.has_pointer, style.anchor_gap) = (true, MENU_POINTER_LENGTH);
         }
@@ -2685,7 +2687,7 @@ impl SeparatorCatalog for CapyTheme {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CapyMenu { #[default] Context, Visibility, Button, ChoiceList, Phone }
+pub enum CapyMenu { #[default] Context, Visibility, Button, ChoiceList, Value, Phone }
 
 impl CapyMenuButton {
     pub fn popup(self) -> CapyMenu {
@@ -2742,7 +2744,7 @@ impl MenuCatalog for CapyTheme {
         s.submenu_color = foreground.with_alpha(s.text_color.0[3] * 0.30);
         let mix = if state.is_disabled() { 0. } else if state.is_pressed() { 0.19 } else if state.is_hovered() { 0.10 } else { 0. };
         s.item_fill = foreground.with_alpha(foreground.0[3] * mix);
-        s.check_row = matches!(class, CapyMenu::Context | CapyMenu::Visibility).then(|| {
+        s.check_row = matches!(class, CapyMenu::Context | CapyMenu::Visibility | CapyMenu::Value).then(|| {
             let mut check = self.checkbox_style(CapyCheckbox::Dialog, tone, state);
             check.gap = m.form.check_gap;
             check.label_text = m.typography.body;
