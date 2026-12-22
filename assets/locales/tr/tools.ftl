@@ -837,6 +837,7 @@ brush-preset-pastel-pencil = Pastel kalem
 brush-preset-pastel-stipple = Pastel noktalama
 brush-preset-fine-dagger-airbrush = İnce hançer pistole
 brush-preset-blotty-ink-flooded = Lekeli mürekkep
+brush-preset-drafting-4h = 4H teknik kalem
 brush-settings-tip-split-lead = Yarık kalem ucu
 brush-settings-tip-chisel-felt = Kesik keçe
 brush-settings-tip-bullet-felt = Yuvarlak keçe

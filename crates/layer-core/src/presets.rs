@@ -170,12 +170,13 @@ pub enum DefaultBrushPreset {
     PastelStipple = 137,
     FineDaggerAirbrush = 138,
     BlottyInkFlooded = 139,
+    Drafting4H = 140,
     HardEraser = 201,
     SoftEraser = 202,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 139] = [
+    pub const ALL: [Self; 140] = [
         Self::GPen, Self::Pencil, Self::Eraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
@@ -203,6 +204,7 @@ impl DefaultBrushPreset {
         Self::ToothbrushSpray, Self::MistyGrain, Self::PermanentFineMarker,
         Self::PaintMarkerChisel, Self::SplitPickup, Self::CharcoalDust, Self::CharcoalPalmRub, Self::CharcoalPencil,
         Self::PastelPencil, Self::PastelStipple, Self::FineDaggerAirbrush, Self::BlottyInkFlooded,
+        Self::Drafting4H,
     ];
 }
 
@@ -213,9 +215,9 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
     let mut brush = match preset {
         DefaultBrushPreset::Pencil | DefaultBrushPreset::PointyPencil | DefaultBrushPreset::ShadingPencil
         | DefaultBrushPreset::GrainPencil | DefaultBrushPreset::Woodless | DefaultBrushPreset::Mechanical
-        | DefaultBrushPreset::ColorLead | DefaultBrushPreset::Charcoal | DefaultBrushPreset::DeepCharcoal
-        | DefaultBrushPreset::LightCharcoal | DefaultBrushPreset::Chalk | DefaultBrushPreset::PastelBlock
-        | DefaultBrushPreset::Crayon => crate::contact_presets::dry_brush(preset),
+        | DefaultBrushPreset::Drafting4H | DefaultBrushPreset::ColorLead | DefaultBrushPreset::Charcoal
+        | DefaultBrushPreset::DeepCharcoal | DefaultBrushPreset::LightCharcoal | DefaultBrushPreset::Chalk
+        | DefaultBrushPreset::PastelBlock | DefaultBrushPreset::Crayon => crate::contact_presets::dry_brush(preset),
         DefaultBrushPreset::CharcoalPencil | DefaultBrushPreset::PastelPencil => crate::contact_presets::dry_pencil(preset),
         DefaultBrushPreset::BristlePaintbrush => crate::contact_presets::bristle_paintbrush(),
         DefaultBrushPreset::GPen
@@ -1309,9 +1311,9 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 139);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 140);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 139);
+        assert_eq!(unique.len(), 140);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
         let expected: [Row; 13] = [

@@ -810,6 +810,7 @@ brush-preset-pastel-pencil = Bút chì phấn tiên
 brush-preset-pastel-stipple = Chấm phấn tiên
 brush-preset-fine-dagger-airbrush = Bút phun nét dao găm mảnh
 brush-preset-blotty-ink-flooded = Mực loang
+brush-preset-drafting-4h = Bút chì kỹ thuật 4H
 brush-settings-tip-split-lead = Ruột chì tách đôi
 brush-settings-tip-chisel-felt = Dạ đầu vát
 brush-settings-tip-bullet-felt = Dạ đầu tròn

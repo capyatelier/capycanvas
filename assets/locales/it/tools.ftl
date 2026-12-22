@@ -837,6 +837,7 @@ brush-preset-pastel-pencil = Matita pastello
 brush-preset-pastel-stipple = Puntinato a pastello
 brush-preset-fine-dagger-airbrush = Aerografo fine a pugnale
 brush-preset-blotty-ink-flooded = Inchiostro a macchie
+brush-preset-drafting-4h = Matita tecnica 4H
 brush-settings-tip-split-lead = Mina spaccata
 brush-settings-tip-chisel-felt = Feltro a scalpello
 brush-settings-tip-bullet-felt = Feltro tondo

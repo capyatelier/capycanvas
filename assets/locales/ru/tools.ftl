@@ -853,6 +853,7 @@ brush-preset-pastel-pencil = Пастельный карандаш
 brush-preset-pastel-stipple = Пастельный пунктир
 brush-preset-fine-dagger-airbrush = Тонкий аэрограф-кинжал
 brush-preset-blotty-ink-flooded = Пятнистая тушь
+brush-preset-drafting-4h = Чертёжный карандаш 4H
 brush-settings-tip-split-lead = Расщеплённый грифель
 brush-settings-tip-chisel-felt = Скошенный фетр
 brush-settings-tip-bullet-felt = Круглый фетр

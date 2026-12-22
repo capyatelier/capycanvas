@@ -973,6 +973,7 @@ brush-preset-pastel-pencil = Pensil Pastel
 brush-preset-pastel-stipple = Titik-titik Pastel
 brush-preset-fine-dagger-airbrush = Kuas Semprot Belati Tipis
 brush-preset-blotty-ink-flooded = Tinta Bercak
+brush-preset-drafting-4h = Pensil Teknik 4H
 brush-settings-tip-split-lead = Ujung pensil terbelah
 brush-settings-tip-chisel-felt = Flanel pahat
 brush-settings-tip-bullet-felt = Flanel bulat

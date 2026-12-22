@@ -810,6 +810,7 @@ brush-preset-pastel-pencil = 粉彩鉛筆
 brush-preset-pastel-stipple = 粉彩點描
 brush-preset-fine-dagger-airbrush = 細匕首噴槍
 brush-preset-blotty-ink-flooded = 斑駁墨水
+brush-preset-drafting-4h = 4H 繪圖鉛筆
 brush-settings-tip-split-lead = 分岔鉛芯
 brush-settings-tip-chisel-felt = 斜頭氈
 brush-settings-tip-bullet-felt = 圓頭氈

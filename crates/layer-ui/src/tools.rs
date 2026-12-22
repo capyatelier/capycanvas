@@ -183,6 +183,7 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::GrainPencil, MessageId::BRUSH_PRESET_GRAIN_PENCIL, ToolGroup::Pencil),
     (DefaultBrushPreset::Woodless, MessageId::BRUSH_PRESET_WOODLESS, ToolGroup::Pencil),
     (DefaultBrushPreset::Mechanical, MessageId::BRUSH_PRESET_MECHANICAL, ToolGroup::Pencil),
+    (DefaultBrushPreset::Drafting4H, MessageId::BRUSH_PRESET_DRAFTING_4H, ToolGroup::Pencil),
     (DefaultBrushPreset::ColorLead, MessageId::BRUSH_PRESET_COLOR_LEAD, ToolGroup::Pencil),
     (
         DefaultBrushPreset::PointyPencil,
@@ -448,6 +449,7 @@ pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static cr
         return match base {
             Pencil | GrainPencil | Woodless | ColorLead => &profiles::DRY_PENCIL,
             Mechanical => p!(&["smoothing_strength"], &["grain_depth", "material_hardness", T]),
+            Drafting4H => p!(&["smoothing_strength"], &["grain_depth", "material_hardness", "opacity", T]),
             PointyPencil => p!(&["smoothing_strength", "grain_depth"], &["material_hardness", T]),
             Sketcher => p!(&["grain_depth", "smoothing_strength"], &["angle", "grain_scale", T]),
             GPen | MaruPen | KaburaPen | Monoline => &profiles::LINE_PEN,
@@ -2634,7 +2636,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 139);
+        assert_eq!(PRESETS.len(), 140);
         assert_eq!(ToolGroup::ALL.len(), 16);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {
@@ -2684,6 +2686,7 @@ mod tests {
                 DefaultBrushPreset::GrainPencil,
                 DefaultBrushPreset::Woodless,
                 DefaultBrushPreset::Mechanical,
+                DefaultBrushPreset::Drafting4H,
                 DefaultBrushPreset::ColorLead,
                 DefaultBrushPreset::PointyPencil,
                 DefaultBrushPreset::Sketcher,

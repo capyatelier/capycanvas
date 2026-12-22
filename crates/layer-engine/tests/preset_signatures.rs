@@ -178,6 +178,7 @@ fn stock_presets_keep_their_dabs() {
         (DefaultBrushPreset::PastelStipple, 32, 0x8cdb3caf16515b47u64),
         (DefaultBrushPreset::FineDaggerAirbrush, 91, 0x876627688ce37f11u64),
         (DefaultBrushPreset::BlottyInkFlooded, 87, 0x8761b812167b5c35u64),
+        (DefaultBrushPreset::Drafting4H, 106, 0x55e457e4fce4c42du64),
     ];
     assert_eq!(expected.map(|x|x.0), DefaultBrushPreset::ALL);
     for (preset, count, hash) in expected {

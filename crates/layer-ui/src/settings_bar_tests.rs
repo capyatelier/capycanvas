@@ -3373,6 +3373,7 @@ pub(crate) fn audit_table() -> std::collections::BTreeMap<u32, (DefaultBrushPres
         (&[WatercolorDetail, Rigger], &["water_load", "smoothing_strength"], &["pull", "watercolor_edge_softness", "watercolor_capacity", "watercolor_character_scale"]),
         (&[Mop, Charger], &["water_load", "watercolor_capacity"], &["pull", "watercolor_edge_softness", "watercolor_character_scale"]),
         (&[Mechanical], &["smoothing_strength"], &["grain_depth", "material_hardness", "taper"]),
+        (&[Drafting4H], &["smoothing_strength"], &["grain_depth", "material_hardness", "opacity", "taper"]),
         (&[PointyPencil], &["smoothing_strength", "grain_depth"], &["material_hardness", "taper"]),
         (&[Sketcher], &["grain_depth", "smoothing_strength"], &["angle", "grain_scale", "taper"]),
         (&[RoughGPen], &["smoothing_strength"], &["breakup", "breakup_speed", "taper"]),

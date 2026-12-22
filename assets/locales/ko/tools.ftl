@@ -810,6 +810,7 @@ brush-preset-pastel-pencil = 파스텔 연필
 brush-preset-pastel-stipple = 파스텔 점묘
 brush-preset-fine-dagger-airbrush = 가는 단검 에어브러시
 brush-preset-blotty-ink-flooded = 번지는 잉크
+brush-preset-drafting-4h = 4H 제도 연필
 brush-settings-tip-split-lead = 갈라진 연필심
 brush-settings-tip-chisel-felt = 사각 펠트
 brush-settings-tip-bullet-felt = 둥근 펠트

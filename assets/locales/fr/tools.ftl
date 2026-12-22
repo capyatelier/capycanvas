@@ -837,6 +837,7 @@ brush-preset-pastel-pencil = Crayon pastel
 brush-preset-pastel-stipple = Pointillé au pastel
 brush-preset-fine-dagger-airbrush = Aérographe fin en dague
 brush-preset-blotty-ink-flooded = Encre tachetée
+brush-preset-drafting-4h = Crayon technique 4H
 brush-settings-tip-split-lead = Mine fendue
 brush-settings-tip-chisel-felt = Feutre biseauté
 brush-settings-tip-bullet-felt = Feutre rond

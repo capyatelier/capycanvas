@@ -3,11 +3,12 @@ use crate::stamp_presets::{flow, pressure, size, speed};
 use crate::*;
 use std::sync::Arc;
 
-pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 39] = [
+pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 40] = [
     DefaultBrushPreset::Pencil,
     DefaultBrushPreset::GrainPencil,
     DefaultBrushPreset::Woodless,
     DefaultBrushPreset::Mechanical,
+    DefaultBrushPreset::Drafting4H,
     DefaultBrushPreset::ColorLead,
     DefaultBrushPreset::PointyPencil,
     DefaultBrushPreset::ShadingPencil,
@@ -61,6 +62,9 @@ pub(crate) fn dry_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         Mechanical => (6., 0.68, 0.16, 0.60, 0.18, 0., [
             pose([0.8, 0.8], [0., 0.2, 0.]), pose([1., 0.85], [0., 0.2, 0.05]),
             pose([1.2, 0.9], [0.02, 0.2, 0.1])]),
+        Drafting4H => (6., 0.76, 0.28, 0.58, 0.14, 0., [
+            pose([0.78, 0.78], [0., 0.22, 0.02]), pose([1., 0.85], [0.006, 0.21, 0.08]),
+            pose([1.42, 0.92], [0.045, 0.2, 0.26])]),
         ColorLead => (26., 0.88, 0.55, 0.22, 0.20, 0., [
             pose([0.85, 0.85], [0., 0.35, 0.1]), pose([1., 0.95], [0., 0.22, 0.2]),
             pose([2.8, 1.15], [0.03, 0.1, 0.4])]),
@@ -101,6 +105,7 @@ pub(crate) fn dry_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         LightCharcoal => 0.60,
         Charcoal => 0.55,
         DeepCharcoal => 0.50,
+        Drafting4H => 0.42,
         Woodless => 0.40,
         GrainPencil => 0.25,
         PointyPencil => 0.10,
@@ -116,7 +121,23 @@ pub(crate) fn dry_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         Chalk => Some("cold_press"),
         _ => None,
     };
-    let opacity = if preset == Crayon { 0.88 } else { 1. };
+    let opacity = match preset {
+        Crayon => 0.88,
+        Drafting4H => 0.64,
+        _ => 1.,
+    };
+    let size_mapping = BrushMapping { output_scale: 1.-minimum_size, output_bias: minimum_size,
+        ..BrushMapping::pressure_size() };
+    let mappings = if preset == Drafting4H {
+        Arc::from([size_mapping, speed(BrushTarget::Flow, 1., 0.6, [100., 650.])])
+    } else {
+        Arc::from([size_mapping])
+    };
+    let taper = if preset == Drafting4H {
+        BrushTaper { mode: TaperMode::Auto, pointiness: 0.74, proportional_shares: [0.05, 0.24], ..Default::default() }
+    } else {
+        Default::default()
+    };
     BrushSnapshot {
         diameter, opacity, flow, hardness: 1., seed: 0x4452_594d,
         color_rgba_linear,
@@ -125,8 +146,8 @@ pub(crate) fn dry_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             dry: Some(BrushDryMedia { poses, softness, loading, corner,
                 relief_offset: if preset == PointyPencil { 0.65 } else { 0. } }), ..Default::default() }),
         rendering: BrushRendering { accumulation: BrushAccumulation::Flow, ..Default::default() },
-        mappings: Arc::from([BrushMapping { output_scale: 1.-minimum_size, output_bias: minimum_size,
-            ..BrushMapping::pressure_size() }]),
+        mappings,
+        taper,
         ..Default::default()
     }
 }

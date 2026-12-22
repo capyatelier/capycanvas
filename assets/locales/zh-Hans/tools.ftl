@@ -810,6 +810,7 @@ brush-preset-pastel-pencil = 色粉铅笔
 brush-preset-pastel-stipple = 色粉点彩
 brush-preset-fine-dagger-airbrush = 细匕首喷枪
 brush-preset-blotty-ink-flooded = 斑驳墨水
+brush-preset-drafting-4h = 4H 绘图铅笔
 brush-settings-tip-split-lead = 分叉铅芯
 brush-settings-tip-chisel-felt = 斜头毡
 brush-settings-tip-bullet-felt = 圆头毡

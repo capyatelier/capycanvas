@@ -838,6 +838,7 @@ brush-preset-pastel-pencil = Lápis pastel
 brush-preset-pastel-stipple = Pontilhado de pastel
 brush-preset-fine-dagger-airbrush = Aerógrafo fino em adaga
 brush-preset-blotty-ink-flooded = Tinta manchada
+brush-preset-drafting-4h = Lápis técnico 4H
 brush-settings-tip-split-lead = Grafite partido
 brush-settings-tip-chisel-felt = Feltro chanfrado
 brush-settings-tip-bullet-felt = Feltro redondo

@@ -838,6 +838,7 @@ brush-preset-pastel-pencil = Pastel Pencil
 brush-preset-pastel-stipple = Pastel Stipple
 brush-preset-fine-dagger-airbrush = Fine Dagger Airbrush
 brush-preset-blotty-ink-flooded = Blotty Ink
+brush-preset-drafting-4h = 4H Drafting
 brush-settings-tip-split-lead = Split pencil lead
 brush-settings-tip-chisel-felt = Chisel felt
 brush-settings-tip-bullet-felt = Round felt

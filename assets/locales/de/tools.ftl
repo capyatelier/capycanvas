@@ -837,6 +837,7 @@ brush-preset-pastel-pencil = Pastellstift
 brush-preset-pastel-stipple = Pastelltupfen
 brush-preset-fine-dagger-airbrush = Feiner Dolch-Airbrush
 brush-preset-blotty-ink-flooded = Klecksige Tinte
+brush-preset-drafting-4h = 4H-Zeichenstift
 brush-settings-tip-split-lead = Gespaltene Mine
 brush-settings-tip-chisel-felt = Filzkeil
 brush-settings-tip-bullet-felt = Runder Filz

@@ -52,11 +52,12 @@ const MATERIALS: [DefaultBrushPreset; 3] = [
     DefaultBrushPreset::TransparentGlaze,
 ];
 
-const DRY: [DefaultBrushPreset; 15] = [
+const DRY: [DefaultBrushPreset; 16] = [
     DefaultBrushPreset::Pencil,
     DefaultBrushPreset::GrainPencil,
     DefaultBrushPreset::Woodless,
     DefaultBrushPreset::Mechanical,
+    DefaultBrushPreset::Drafting4H,
     DefaultBrushPreset::ColorLead,
     DefaultBrushPreset::PointyPencil,
     DefaultBrushPreset::ShadingPencil,
@@ -1214,6 +1215,7 @@ fn dry_taper_shapes_width_tone_completions_floors_and_body_matches_off() {
     for preset in DRY {
         let mut off = layer_core::default_brush(preset);
         off.stabilization.strength = 0.;
+        off.taper.mode = TaperMode::Off;
         let mut on = off.clone();
         on.taper = taper(TaperMode::Fixed, [5., 5.]);
         let zone = 5. * off.diameter;

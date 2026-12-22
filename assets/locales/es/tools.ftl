@@ -837,6 +837,7 @@ brush-preset-pastel-pencil = Lápiz pastel
 brush-preset-pastel-stipple = Punteado de pastel
 brush-preset-fine-dagger-airbrush = Aerógrafo fino en daga
 brush-preset-blotty-ink-flooded = Tinta con manchas
+brush-preset-drafting-4h = Lápiz técnico 4H
 brush-settings-tip-split-lead = Mina partida
 brush-settings-tip-chisel-felt = Fieltro biselado
 brush-settings-tip-bullet-felt = Fieltro redondo

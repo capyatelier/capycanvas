@@ -810,6 +810,7 @@ brush-preset-pastel-pencil = パステル鉛筆
 brush-preset-pastel-stipple = パステル点描
 brush-preset-fine-dagger-airbrush = 細ダガーエアブラシ
 brush-preset-blotty-ink-flooded = にじみインク
+brush-preset-drafting-4h = 4H製図鉛筆
 brush-settings-tip-split-lead = 割れた鉛筆芯
 brush-settings-tip-chisel-felt = 角芯フェルト
 brush-settings-tip-bullet-felt = 丸芯フェルト

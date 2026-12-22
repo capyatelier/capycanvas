@@ -809,6 +809,7 @@ brush-preset-pastel-pencil = ดินสอพาสเทล
 brush-preset-pastel-stipple = จุดพาสเทล
 brush-preset-fine-dagger-airbrush = แอร์บรัชเส้นมีดเล็ก
 brush-preset-blotty-ink-flooded = หมึกแต้ม
+brush-preset-drafting-4h = ดินสอเขียนแบบ 4H
 brush-settings-tip-split-lead = ไส้ดินสอแยก
 brush-settings-tip-chisel-felt = สักหลาดปลายตัด
 brush-settings-tip-bullet-felt = สักหลาดปลายกลม
