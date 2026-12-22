@@ -2506,11 +2506,18 @@ fn phone_sheet_policy_sizes_portrait_drawer_to_natural_extent_without_changing_l
     assert_eq!(snug.layout.open.height, 260.0);
     assert_eq!(snug.layout.expanded.height, 260.0);
 
+    let very_short = layout.sheet_policy(kind, Some(48.0), false);
+    let min_ext = (2.0 * PhoneLayout::drawer_scale().corner_radius()).round();
+    assert_eq!(very_short.stops, vec![0.0, min_ext]);
+    assert!(very_short.layout.merged);
+
     let mid_tall = normal_open + PhoneLayout::SHEET_STOP_MERGE + 40.0;
     assert!(mid_tall < normal_expanded);
-    let capped = layout.sheet_policy(kind, Some(mid_tall), false);
-    assert_eq!(capped.stops, vec![0.0, normal_open, mid_tall]);
-    assert!(!capped.layout.merged);
+    let kept = layout.sheet_policy(kind, Some(mid_tall), false);
+    assert_eq!(kept.stops, base.stops);
+    assert_eq!(kept.layout.open, base.layout.open);
+    assert_eq!(kept.layout.expanded, base.layout.expanded);
+    assert!(!kept.layout.merged);
 
     s.set_viewport([844.0, 390.0], [1688, 780]).unwrap();
     let land = s.phone_layout().unwrap();

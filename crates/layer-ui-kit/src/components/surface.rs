@@ -757,6 +757,103 @@ fn drawer_body_heights(
     [(least + extra_history).min(natural + extra_history).max(floor), (natural + extra_history).max(floor)]
 }
 
+fn drawer_disclosure_footer_height(
+    drawer: &ContentDrawer,
+    metrics: &CapyMetrics,
+    content: DrawerContentMeasure<'_>,
+    width: Option<f32>,
+) -> f32 {
+    let Some(properties_open) = drawer.layer_properties else {
+        return 0.0;
+    };
+    match (content.properties, width) {
+        (Some(props), Some(width)) => super::layer_row::BubbleCardLayout::disclosure_footer_height(
+            width,
+            true,
+            properties_open,
+            &props.disclosure,
+            metrics,
+        ),
+        _ => drawer.footer_height_for(metrics.drawer.tile_scale),
+    }
+}
+
+fn phone_panel_natural_height(
+    drawer: &ContentDrawer,
+    layout: &DockLayout,
+    panel: Panel,
+    col_width: f32,
+    hdr: bool,
+    metrics: &CapyMetrics,
+    content: DrawerContentMeasure<'_>,
+) -> f32 {
+    let page = drawer.page_panel(panel);
+    if page == Panel::Color {
+        let inset = 2.0 * metrics.spacing.panel_inset;
+        return layer_ui::ColorPanelLayout::height_for_width((col_width - inset).max(0.0), hdr).natural + inset;
+    }
+    if page == Panel::Palettes {
+        return palettes_full_height(col_width, metrics, content);
+    }
+    if let Some(measure) = content.panel_measure {
+        let inner = (col_width - metrics.spacing.panel_inset * 2.0)
+            .max(crate::metrics::panel::DEFAULT_MEASURE_INNER_MIN);
+        let (height, _) = measure(page, inner, metrics);
+        if height > 0.0 {
+            return height;
+        }
+    }
+    drawer_body_height(drawer, layout, panel, metrics, content, Some(col_width))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn phone_drawer_natural_height(
+    drawer: &ContentDrawer,
+    layout: &DockLayout,
+    sheet_width: f32,
+    content_padding: [f32; 4],
+    footer_height: f32,
+    hdr: bool,
+    metrics: &CapyMetrics,
+    content: DrawerContentMeasure<'_>,
+) -> Option<f32> {
+    let [pad_l, pad_t, pad_r, pad_b] = content_padding.map(|v| v.max(0.0));
+    let sheet_inner_w = (sheet_width - pad_l - pad_r).max(1.0);
+    if let Some(picker) = drawer.picker {
+        if picker.is_single_column()
+            && let Some(view) = content.drawer_picker.filter(|v| v.picker == picker)
+        {
+            let height = super::brush_library::picker_drawer_height(&view.rows, metrics);
+            return Some((height + pad_t + pad_b + footer_height.max(0.0)).ceil());
+        }
+        return None;
+    }
+    let outer_inset = if drawer.uses_phone_list_scale() || drawer.is_layers() {
+        0.0
+    } else {
+        (metrics.drawer.padding - metrics.spacing.panel_inset).max(0.0)
+    };
+    let col_w = (sheet_inner_w - 2.0 * outer_inset).max(1.0);
+    let stack_height = |panels: &[Panel], width: f32| {
+        let sum: f32 = panels
+            .iter()
+            .map(|&p| phone_panel_natural_height(drawer, layout, p, width, hdr, metrics, content))
+            .sum();
+        sum + metrics.spacing.sm * panels.len().saturating_sub(1) as f32
+    };
+    let body_h = if let Some([sets_w, tools_w]) = drawer.phone_sets_split_widths(col_w) {
+        stack_height(&drawer.columns[0], sets_w).max(stack_height(&drawer.columns[1], tools_w))
+    } else {
+        let all_panels: Vec<Panel> = drawer.columns.iter().flatten().copied().collect();
+        if all_panels.is_empty() {
+            return None;
+        }
+        stack_height(&all_panels, col_w)
+    };
+    let disclosure_h = drawer_disclosure_footer_height(drawer, metrics, content, Some(col_w));
+    Some((body_h + disclosure_h + 2.0 * outer_inset + pad_t + pad_b + footer_height.max(0.0)).ceil())
+}
+
 pub fn resolve_drawer_placement(
     drawer: &ContentDrawer,
     input: &layer_ui::LayoutResolveInput<'_>,
@@ -784,20 +881,12 @@ pub fn resolve_drawer_placement(
     let metrics = &scaled;
     let tab_h = if drawer.tabs.is_some() { metrics.tab_bar_height } else { 0.0 };
     let placed_widths = drawer.placed_column_widths(input, viewport);
-    let footer_h = if let Some(properties_open) = drawer.layer_properties {
-        match (content.properties, placed_widths.as_ref().and_then(|w| w.first().copied())) {
-            (Some(props), Some(width)) => super::layer_row::BubbleCardLayout::disclosure_footer_height(
-                width,
-                true,
-                properties_open,
-                &props.disclosure,
-                metrics,
-            ),
-            _ => drawer.footer_height_for(scale),
-        }
-    } else {
-        0.0
-    };
+    let footer_h = drawer_disclosure_footer_height(
+        drawer,
+        metrics,
+        content,
+        placed_widths.as_ref().and_then(|w| w.first().copied()),
+    );
     let heights: Vec<_> = drawer.columns.iter().enumerate().map(|(col_idx, col)| {
         let placed_width = placed_widths.as_ref().and_then(|w| w.get(col_idx).copied());
         col.iter().map(|p| drawer_body_height(drawer, layout, *p, metrics, content, placed_width)).sum::<f32>()

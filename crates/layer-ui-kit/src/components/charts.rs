@@ -302,21 +302,6 @@ impl<'a> PropertyPanelLayout<'a> {
         properties_content_height(props, content_width, m, rows)
     }
 
-    pub fn phone_sheet_natural_height(
-        props: &LayerPropertiesView,
-        sheet_width: f32,
-        content_padding: [f32; 4],
-        footer_height: f32,
-        m: &CapyMetrics,
-    ) -> f32 {
-        let [pad_l, pad_t, pad_r, pad_b] = content_padding.map(|v| v.max(0.0));
-        let outer_inset = (m.drawer.padding - m.spacing.panel_inset).max(0.0);
-        let inner_w = (sheet_width - pad_l - pad_r - 2.0 * outer_inset - 2.0 * m.spacing.panel_inset)
-            .max(prm::MIN_VIEWPORT_SIZE);
-        let content_h = Self::measured_height(props, inner_w, m);
-        (content_h + 2.0 * outer_inset + pad_t + pad_b + footer_height.max(0.0)).ceil()
-    }
-
     pub fn compute(viewport: Rect, props: &'a LayerPropertiesView, theme: &CapyTheme) -> Option<Self> {
         let m = &theme.metrics;
         if viewport.width < prm::MIN_BODY_SIZE || viewport.height < prm::MIN_BODY_SIZE { return None; }

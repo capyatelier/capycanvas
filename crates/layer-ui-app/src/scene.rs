@@ -878,9 +878,12 @@ pub(crate) fn update_snapshot(
     let next_phone = (state.last_viewport[0] > 0.0 && state.last_viewport[1] > 0.0)
         .then(|| next.layout.phone.resolve(&next.layout.workspace.layout, state.last_viewport))
         .flatten();
-    let kb_focused = components.focus().focused_takes_text();
-    let popup_open = state.popups.top_menu().is_some();
-    state.phone.sync_snapshot(state.snapshot.as_ref(), &next, next_phone.as_ref(), kb_focused, popup_open, now_ns, reduced_motion);
+    let phone_flags = crate::phone::PhoneFrameFlags {
+        kb: components.focus().focused_takes_text(),
+        popup_open: state.popups.top_menu().is_some(),
+        palette_history_expanded: state.panels.palettes_history_expanded(PanelSlot::Drawer(DrawerId::Phone)),
+    };
+    state.phone.sync_snapshot(state.snapshot.as_ref(), &next, next_phone.as_ref(), phone_flags, now_ns, reduced_motion);
     state.expansion.sync(next.panel_configuration.as_ref(), &next.layout.workspace.layout, now_ns, state.motion.reduced_motion());
     let _ = state.configuration_sliders.reconcile(next.acked_action_seq);
     let dialog = crate::dialogs::OpenDialog::of(&next);
@@ -1249,8 +1252,11 @@ pub(crate) fn build_scene_inner(
     let (mut header_geom, mut resolved_owned, mut optimistic_sdr) = (None, None, None);
     let was_phone = state.layout.resolved.as_ref().map(|r| r.phone.is_some());
 
-    let kb_focused = components.focus().focused_takes_text();
-    let popup_open = state.popups.top_menu().is_some();
+    let phone_flags = crate::phone::PhoneFrameFlags {
+        kb: components.focus().focused_takes_text(),
+        popup_open: state.popups.top_menu().is_some(),
+        palette_history_expanded: state.panels.palettes_history_expanded(PanelSlot::Drawer(DrawerId::Phone)),
+    };
     let mut bridges = Default::default();
     let (mut phone_sheet_progress, mut phone_name_bar_opacity) = (0.0f32, 0.0f32);
     let scene_keys = if let (Some(_), Some(snap)) = (repaint, snapshot.as_ref()) {
@@ -1259,7 +1265,7 @@ pub(crate) fn build_scene_inner(
         bridges = state.layout.bridges.clone();
         optimistic_sdr = state.panels.optimistic_sdr();
         let phone = resolved_owned.as_deref().and_then(|r| r.phone.as_ref());
-        let (sp, nb, ps) = state.phone.step_frame(Some(snap), phone, kb_focused, popup_open, now_ns, reduced);
+        let (sp, nb, ps) = state.phone.step_frame(Some(snap), phone, phone_flags, now_ns, reduced);
         (phone_sheet_progress, phone_name_bar_opacity) = (sp, nb);
         motion_settled |= ps;
         scene_component_keys(state, snap, resolved_owned.as_deref().unwrap())
@@ -1292,11 +1298,11 @@ pub(crate) fn build_scene_inner(
         if resolved.phone.is_some()
             && state.phone.sheet.active() != crate::phone::active_sheet_in(snap)
         {
-            state.phone.sheet.sync_snapshot(state.snapshot.as_ref(), snap, resolved.phone.as_ref(), kb_focused, now_ns, reduced);
+            state.phone.sheet.sync_snapshot(state.snapshot.as_ref(), snap, resolved.phone.as_ref(), phone_flags, now_ns, reduced);
         } else if resolved.phone.is_none() && (state.phone.sheet.is_open() || state.phone.sheet.retiring_kind().is_some()) {
-            state.phone.sheet.sync_snapshot(state.snapshot.as_ref(), snap, None, kb_focused, now_ns, reduced);
+            state.phone.sheet.sync_snapshot(state.snapshot.as_ref(), snap, None, phone_flags, now_ns, reduced);
         }
-        let (sp, nb, ps) = state.phone.step_frame(Some(snap), resolved.phone.as_ref(), kb_focused, popup_open, now_ns, reduced);
+        let (sp, nb, ps) = state.phone.step_frame(Some(snap), resolved.phone.as_ref(), phone_flags, now_ns, reduced);
         (phone_sheet_progress, phone_name_bar_opacity) = (sp, nb);
         motion_settled |= ps;
         let keys = scene_component_keys(state, snap, &resolved);
@@ -1497,7 +1503,7 @@ pub(crate) fn build_scene_inner(
     let (phone_settings_bar_sheet_opacity, phone_settings_bar_fade_opacity) =
         if let Some(phone) = resolved_owned.as_deref().and_then(|r| r.phone.as_ref()) {
             let covered = settings_bar_rect.is_some_and(|rect| {
-                state.phone.sheet.current_visible_bounds(phone, kb_focused, &theme, now_ns).is_some_and(|sheet| {
+                state.phone.sheet.current_visible_bounds(phone, phone_flags.kb, &theme, now_ns).is_some_and(|sheet| {
                     phone.filter_try_covered_by_sheet(sheet, layer_ui_kit::rect_to_bounds(rect))
                 })
             });

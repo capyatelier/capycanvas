@@ -323,6 +323,10 @@ fn workspace_pager_swipes_settles_rubber_bands_springs_home_on_refusal_and_shows
 #[test]
 fn phone_sheet_stops_grip_drag_fling_tap_toggle_cancel_and_keyboard_expand() {
     let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    for _ in 0..10 {
+        h.session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    }
+    h.publish();
     h.host.set_reduced_motion(false);
     let layers_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
         .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Layers }))
@@ -5725,7 +5729,7 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
     let expected_outer_r = tablet_sketch_scale.corner_radius();
     assert_eq!((expected_row_h, expected_row_r, expected_pad, expected_outer_r), (48.0, 24.0, 11.0, 35.0));
 
-    let sheet_glass = |built: &crate::BuiltScene, expected: ctk_scene::Rect| -> (ctk_scene::Rect, ctk_scene::Radii, ctk_scene::ShapeKind) {
+    let sheet_glass = |built: &crate::BuiltScene, expected: ctk_scene::Rect, landscape: bool| -> (ctk_scene::Rect, ctk_scene::Radii, ctk_scene::ShapeKind) {
         built
             .scene
             .display_list
@@ -5733,17 +5737,25 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
             .iter()
             .filter_map(|cmd| match *cmd {
                 DrawCmd::GlassPanel { rect, radii, shape, .. }
-                    if (rect.x - expected.x).abs() <= 1.5
-                        && (rect.y - expected.y).abs() <= 1.5
-                        && (rect.width - expected.width).abs() <= 1.5
-                        && (rect.height - expected.height).abs() <= 1.5 =>
+                    if if landscape {
+                        (rect.x - expected.x).abs() <= 1.5
+                            && (rect.y - expected.y).abs() <= 1.5
+                            && (rect.width - expected.width).abs() <= 1.5
+                            && (rect.height - expected.height).abs() <= 1.5
+                    } else {
+                        (rect.x - expected.x).abs() <= 1.5
+                            && (rect.width - expected.width).abs() <= 1.5
+                            && (rect.max_y() - expected.max_y()).abs() <= 1.5
+                            && rect.height >= 64.0
+                            && rect.height <= expected.height + 1.5
+                    } =>
                 {
                     Some((rect, radii, shape))
                 }
                 _ => None,
             })
             .next()
-            .unwrap_or_else(|| panic!("missing GlassPanel matching sheet rect {expected:?}"))
+            .unwrap_or_else(|| panic!("missing GlassPanel matching sheet rect {expected:?} (landscape={landscape})"))
     };
 
     let grip_pill = |built: &crate::BuiltScene, sheet: ctk_scene::Rect, landscape: bool| -> ctk_scene::Rect {
@@ -5862,7 +5874,7 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
                 assert!(((viewport[0] - open.max_x()) - gap).abs() <= 0.5, "{host_name}/{name}: landscape right outer gap");
                 assert!(((viewport[1] - open.max_y()) - gap).abs() <= 0.5, "{host_name}/{name}: landscape bottom outer gap");
             }
-            let (rect, radii, shape) = sheet_glass(built, open);
+            let (rect, radii, shape) = sheet_glass(built, open, landscape);
             assert_eq!(shape, ctk_scene::ShapeKind::Squircle, "{host_name}/{name}: squircle shape");
             assert_eq!(radii.0, expected_radii, "{host_name}/{name}: outer radii");
             for r in radii.0 {
@@ -8260,17 +8272,12 @@ fn phone_command_search_curves_opens_properties_sheet_and_handles_gestures() {
                     visible_sheet.width,
                 );
             } else {
-                let metrics = layer_ui_kit::CAPY_METRICS.for_phone_sheet();
-                let natural = layer_ui_kit::components::charts::PropertyPanelLayout::phone_sheet_natural_height(
-                    &h.snap.document.layer_properties,
-                    open_sheet.width,
-                    h.layout().sheet_layout(false).content_padding,
-                    0.0,
-                    &metrics,
-                ).min(open_sheet.height);
+                let (_, natural) = super::phone_drawer_natural_extent(&h.layout(), &h.snap, false)
+                    .expect("portrait Curves natural extent");
+                let expected = natural.min(open_sheet.height);
                 assert!(
-                    (visible_sheet.height - natural).abs() <= 1.5,
-                    "{name} dark={dark}: Curves from Command Search should open at content-sized stop height {natural} not {}",
+                    (visible_sheet.height - expected).abs() <= 1.5,
+                    "{name} dark={dark}: Curves from Command Search should open at content-sized stop height {expected} not {}",
                     visible_sheet.height,
                 );
             }
@@ -8408,17 +8415,12 @@ fn phone_command_search_curves_opens_properties_sheet_and_handles_gestures() {
     let kb_open = layer_ui_kit::bounds_to_rect(kb_h.layout().sheet_layout(false).open);
     let kb_body = kb_h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
         .expect("Curves body after keyboard Command Search");
-    let kb_metrics = layer_ui_kit::CAPY_METRICS.for_phone_sheet();
-    let kb_natural = layer_ui_kit::components::charts::PropertyPanelLayout::phone_sheet_natural_height(
-        &kb_h.snap.document.layer_properties,
-        kb_open.width,
-        kb_h.layout().sheet_layout(false).content_padding,
-        0.0,
-        &kb_metrics,
-    ).min(kb_open.height);
+    let (_, kb_natural) = super::phone_drawer_natural_extent(&kb_h.layout(), &kb_h.snap, false)
+        .expect("keyboard-open Curves natural extent");
+    let kb_expected = kb_natural.min(kb_open.height);
     assert!(
-        (kb_body.height - kb_natural).abs() <= 1.5,
-        "Curves launched from keyboard-open Command Search must settle at content-sized stop {kb_natural} not {}",
+        (kb_body.height - kb_expected).abs() <= 1.5,
+        "Curves launched from keyboard-open Command Search must settle at content-sized stop {kb_expected} not {}",
         kb_body.height,
     );
 
@@ -8823,4 +8825,236 @@ fn phone_and_tablet_curves_header_buttons_measure_full_labels_without_truncation
     host.update_snapshot(snap2, 2);
     let built_tablet = host.build_scene([1024.0, 768.0], 1.0, Some(true), 3);
     assert_full_labels("tablet-1024x768", &built_tablet, ctk_scene::Rect::new(0.0, 0.0, 1024.0, 768.0));
+}
+
+#[test]
+fn phone_histogram_sheet_sizes_to_content_with_no_empty_glass() {
+    use layer_ui::{PhoneDrawerAnchor, PhoneSheetKind};
+
+    for (name, vp, scale) in [
+        ("390x844@2x", [390.0_f32, 844.0], 2.0_f32),
+        ("1280x2856@3x", [1280.0 / 3.0, 2856.0 / 3.0], 3.0),
+    ] {
+        for dark in [false, true] {
+            let mut h = PhoneHarness::new(Platform::Android, vp, scale, WorkspacePreset::Photographer);
+            h.dark = dark;
+            let _ = h.frame();
+            let normal_open = h.layout().sheet_layout(false).open.height;
+
+            h.apply([UiAction::Invoke { command: CommandId::Histogram }]);
+            let _ = h.frame();
+            assert_eq!(h.snap.active_phone_sheet, Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
+
+            let body = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+                .unwrap_or_else(|| panic!("{name} dark={dark}: missing Histogram sheet body"));
+            let lowest_control_y = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+                h.host.latest_layout().parts.with_panel(*hit, |panel, part| {
+                    panel == Panel::Histogram && matches!(part, crate::panels::PanelPart::Action { .. })
+                })
+                    .filter(|&ok| ok)
+                    .map(|_| r.max_y())
+            }).fold(0.0_f32, f32::max);
+            assert!(lowest_control_y > body.y, "{name} dark={dark}: Histogram controls must be mounted inside {body:?}");
+            let trailing_glass = body.max_y() - lowest_control_y;
+            assert!(
+                body.height < normal_open - 40.0 && trailing_glass <= 24.0,
+                "{name} dark={dark}: Histogram command sheet must fit content without empty glass (body_h={:.1}, normal_open={:.1}, trailing_glass={:.1})",
+                body.height,
+                normal_open,
+                trailing_glass,
+            );
+
+            h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+            let _ = h.frame();
+
+            h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Histogram } }]);
+            let _ = h.frame();
+            let menu_body = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+                .expect("menu Histogram sheet body");
+            assert!(
+                (menu_body.height - body.height).abs() <= 1.0,
+                "{name} dark={dark}: menu Panels Histogram height {:.1} must match command height {:.1}",
+                menu_body.height,
+                body.height,
+            );
+
+            h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+            let _ = h.frame();
+
+            h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
+            let picker_id = h.snap.tool_picker.as_ref().expect("phone Insert Tools picker").id;
+            h.apply([
+                UiAction::Customize {
+                    action: CustomizationAction::PickerSelect {
+                        id: picker_id,
+                        control: ToolbarControl::Panel { panel: Panel::Histogram },
+                        selected: true,
+                    },
+                },
+                UiAction::Customize { action: CustomizationAction::ConfirmTools { id: picker_id } },
+            ]);
+            let _ = h.frame();
+            let tile_id = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+                .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Histogram }))
+                .map(|t| t.id)
+                .expect("Histogram grid tile");
+            h.apply([UiAction::Phone { action: PhoneAction::Tool { tile: tile_id } }]);
+            let _ = h.frame();
+            assert_eq!(h.snap.active_phone_sheet, Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Tool(tile_id))));
+            let tile_body = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+                .expect("grid tile Histogram sheet body");
+            assert!(
+                (tile_body.height - body.height).abs() <= 1.0,
+                "{name} dark={dark}: grid tile Histogram height {:.1} must match command height {:.1}",
+                tile_body.height,
+                body.height,
+            );
+        }
+    }
+}
+
+#[test]
+fn phone_sheet_drawer_table_sizes_every_panel_by_shared_content_measure() {
+    use layer_ui::{DrawerPicker, PanelKind, PhoneDrawerAnchor, PhoneSheetKind};
+
+    let content_panels: Vec<Panel> = Panel::ALL.into_iter().filter(|p| p.kind() == PanelKind::Content).collect();
+    assert_eq!(content_panels.len(), 17);
+
+    let min_content = (2.0 * PhoneLayout::drawer_scale().corner_radius()).round();
+
+    for (vp_name, vp, scale) in [
+        ("390x844@2x", [390.0_f32, 844.0], 2.0_f32),
+        ("1280x2856@3x", [1280.0 / 3.0, 2856.0 / 3.0], 3.0),
+    ] {
+        let mut h = PhoneHarness::new(Platform::Android, vp, scale, WorkspacePreset::Photographer);
+        let _ = h.frame();
+        let check_current_drawer = |h: &mut PhoneHarness, label: &str| {
+            let _ = h.frame();
+            let drawer = h.snap.customization.drawer.as_ref()
+                .unwrap_or_else(|| panic!("{vp_name} {label}: expected phone drawer open"));
+            let body = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+                .unwrap_or_else(|| panic!("{vp_name} {label}: missing DrawerBody"));
+            let base = h.layout().sheet_layout(false);
+            let normal_open = base.open.height;
+            let base_stops = base.stops.clone();
+            let [pad_l, pad_t, pad_r, pad_b] = base.content_padding.map(|v| v.max(0.0));
+            let list_scaled = drawer.uses_phone_list_scale();
+            let metrics = if list_scaled {
+                layer_ui_kit::CAPY_METRICS.for_drawer(PhoneLayout::drawer_scale())
+            } else {
+                layer_ui_kit::CAPY_METRICS.for_phone_sheet()
+            };
+            let outer_inset = if list_scaled || drawer.is_layers() {
+                0.0
+            } else {
+                (metrics.drawer.padding - metrics.spacing.panel_inset).max(0.0)
+            };
+            let expected_natural = if let Some(picker) = drawer.picker {
+                if picker.is_single_column() {
+                    h.snap.brush_settings.as_deref()
+                        .and_then(|v| v.drawer_picker.as_deref())
+                        .filter(|v| v.picker == picker)
+                        .map(|v| (layer_ui_kit::components::brush_library::picker_drawer_height(&v.rows, &metrics) + pad_t + pad_b).ceil())
+                } else {
+                    None
+                }
+            } else {
+                let col_w = (base.open.width - pad_l - pad_r - 2.0 * outer_inset).max(1.0);
+                let inner_w = (col_w - 2.0 * metrics.spacing.panel_inset).max(layer_ui_kit::metrics::panel::DEFAULT_MEASURE_INNER_MIN);
+                let panels: Vec<Panel> = drawer.columns.iter().flatten().copied().collect();
+                let mut sum = 0.0_f32;
+                for &p in &panels {
+                    let page = drawer.page_panel(p);
+                    sum += if page == Panel::Color {
+                        let inset = 2.0 * metrics.spacing.panel_inset;
+                        layer_ui::ColorPanelLayout::height_for_width((col_w - inset).max(0.0), false).natural + inset
+                    } else if page == Panel::Palettes {
+                        let grid = layer_ui_kit::components::charts::PalettePanelRects::grid(col_w, &metrics);
+                        let cells = (h.snap.brush.color_library.active_palette().swatches.len() + 1).max(1);
+                        let rows = grid.rows_for_cells(cells).max(layer_ui::PaletteGridLayout::VIEWPORT_MIN_ROWS);
+                        let (bh, _) = layer_ui_kit::components::charts::PalettePanelRects::measured_height_for_rows(grid, rows, &metrics);
+                        bh
+                    } else {
+                        crate::panels::measure_panel(&h.snap, page, inner_w, &metrics).0
+                    };
+                }
+                sum += metrics.spacing.sm * panels.len().saturating_sub(1) as f32;
+                if let Some(props_open) = drawer.layer_properties {
+                    sum += layer_ui_kit::components::layer_row::BubbleCardLayout::disclosure_footer_height(
+                        col_w,
+                        true,
+                        props_open,
+                        &h.snap.document.layer_properties.disclosure,
+                        &metrics,
+                    );
+                }
+                Some((sum + 2.0 * outer_inset + pad_t + pad_b).ceil())
+            };
+
+            let phone = h.layout();
+            let policy = phone.sheet_policy(
+                PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet),
+                expected_natural,
+                false,
+            );
+            match expected_natural {
+                Some(nat) if nat <= normal_open => {
+                    let target = nat.clamp(min_content.min(base.expanded_extent()), normal_open);
+                    assert!(
+                        (body.height - target).abs() <= 2.0,
+                        "{vp_name} {label}: short panel (natural={nat:.1} <= open={normal_open:.1}) should size to {target:.1}, got {:.1}",
+                        body.height,
+                    );
+                    assert_eq!(policy.stops.len(), 2, "{vp_name} {label}: short panel should merge to 2 stops");
+                }
+                _ => {
+                    assert!(
+                        (body.height - normal_open).abs() <= 2.0,
+                        "{vp_name} {label}: tall panel (natural={expected_natural:?} > open={normal_open:.1}) should keep normal open stop {normal_open:.1}, got {:.1}",
+                        body.height,
+                    );
+                    assert_eq!(policy.stops, base_stops, "{vp_name} {label}: tall panel should keep base stops");
+                }
+            }
+        };
+
+        for &panel in &content_panels {
+            h.apply([UiAction::Phone { action: PhoneAction::Panel { panel } }]);
+            check_current_drawer(&mut h, &format!("Panel::{panel:?}"));
+        }
+
+        h.apply([UiAction::Invoke { command: CommandId::SoftProof }]);
+        assert_eq!(h.snap.proof_mode, layer_ui::ProofMode::Print);
+        check_current_drawer(&mut h, "Panel::Proof(Print)");
+
+        h.apply([UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "curves".into() } }]);
+        check_current_drawer(&mut h, "Properties(Curves)");
+
+        h.apply([UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "levels".into() } }]);
+        check_current_drawer(&mut h, "Properties(Levels)");
+
+        for _ in 0..10 {
+            h.session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        }
+        h.publish();
+        h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
+        check_current_drawer(&mut h, "Layers(12+ rows)");
+
+        let mut sketch = PhoneHarness::new(Platform::Android, vp, scale, WorkspacePreset::Painter);
+        let _ = sketch.frame();
+        for picker in [
+            DrawerPicker::Select,
+            DrawerPicker::Filters,
+            DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing },
+            DrawerPicker::FillAndShape,
+        ] {
+            sketch.apply([UiAction::Phone { action: PhoneAction::Picker { picker } }]);
+            assert_eq!(
+                sketch.snap.customization.drawer.as_ref().and_then(|d| d.picker),
+                Some(picker),
+                "{vp_name} Picker::{picker:?} must open in Sketch",
+            );
+            check_current_drawer(&mut sketch, &format!("Picker::{picker:?}"));
+        }
+    }
 }

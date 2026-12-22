@@ -105,30 +105,47 @@ impl Default for PhoneSheetHost {
     }
 }
 
-fn phone_properties_natural_extent(phone: &PhoneLayout, snap: &UiSnapshot) -> Option<f32> {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PhoneFrameFlags {
+    pub kb: bool,
+    pub popup_open: bool,
+    pub palette_history_expanded: bool,
+}
+
+fn phone_drawer_natural_extent(
+    phone: &PhoneLayout,
+    snap: &UiSnapshot,
+    palette_history_expanded: bool,
+) -> Option<(PhoneSheetKind, f32)> {
     if phone.landscape {
         return None;
     }
     let drawer = crate::drawers::find_drawer(snap, crate::hit::DrawerId::Phone)?;
-    if !matches!(drawer.anchor, layer_ui::DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet })
-        || drawer.columns.len() != 1
-        || drawer.columns[0].as_slice() != [layer_ui::Panel::Properties]
-    {
-        return None;
-    }
+    let layer_ui::DrawerAnchor::Phone { anchor } = drawer.anchor else { return None };
     let base = phone.sheet_layout(false);
     if base.full_page || base.edge != layer_ui::Edge::Bottom {
         return None;
     }
-    let metrics = CAPY_METRICS.for_phone_sheet();
+    let metrics = if drawer.uses_phone_list_scale() {
+        CAPY_METRICS.for_drawer(PhoneLayout::drawer_scale())
+    } else {
+        CAPY_METRICS.for_phone_sheet()
+    };
     let footer_h = if filter_try_bar(snap).is_some() { EDGE_SHEET_FILTER_FOOTER_HEIGHT } else { 0.0 };
-    Some(layer_ui_kit::components::charts::PropertyPanelLayout::phone_sheet_natural_height(
-        &snap.document.layer_properties,
-        base.open.width,
-        base.content_padding,
-        footer_h,
-        &metrics,
-    ))
+    let extent = crate::drawers::with_content_measure(snap, |mut measure| {
+        measure.palette_history_expanded = palette_history_expanded;
+        layer_ui_kit::components::surface::phone_drawer_natural_height(
+            drawer,
+            &snap.layout.workspace.layout,
+            base.open.width,
+            base.content_padding,
+            footer_h,
+            crate::panels::color::hdr_paint(snap),
+            &metrics,
+            measure,
+        )
+    })?;
+    Some((PhoneSheetKind::Drawer(anchor), extent))
 }
 
 impl PhoneSheetHost {
@@ -224,19 +241,19 @@ impl PhoneSheetHost {
         edge_sheet_filter_covered(&policy, slide_ext, live_ext, phone, filter_try_bar_bounds(snap, phone), theme)
     }
 
-    fn sync_properties_natural_open(&self, phone: &PhoneLayout, snap: &UiSnapshot) {
-        let sheet_drawer = PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet);
-        if let Some(ext) = phone_properties_natural_extent(phone, snap) {
-            self.natural_open.set(Some((sheet_drawer, ext)));
-        } else if self.natural_open.get().is_some_and(|(k, _)| k == sheet_drawer) {
+    fn sync_drawer_natural_open(&self, phone: &PhoneLayout, snap: &UiSnapshot, palette_history_expanded: bool) {
+        if let Some((kind, ext)) = phone_drawer_natural_extent(phone, snap, palette_history_expanded) {
+            self.natural_open.set(Some((kind, ext)));
+        } else if self.natural_open.get().is_some_and(|(k, _)| is_drawer_kind(k)) {
             self.natural_open.set(None);
         }
     }
 
     pub(crate) fn sync_snapshot(
         &mut self, prev: Option<&Arc<UiSnapshot>>, next: &UiSnapshot,
-        phone: Option<&PhoneLayout>, kb: bool, now_ns: u64, reduced: bool,
+        phone: Option<&PhoneLayout>, flags: PhoneFrameFlags, now_ns: u64, reduced: bool,
     ) {
+        let kb = flags.kb;
         let Some(phone) = phone else {
             (self.active, self.retiring, self.slide_extent, self.grip_sheet_serial) = (None, None, None, None);
             self.visible_bounds.set(None);
@@ -246,7 +263,7 @@ impl PhoneSheetHost {
         };
         let next_active = active_sheet_in(next);
         if next_active.is_some() {
-            self.sync_properties_natural_open(phone, next);
+            self.sync_drawer_natural_open(phone, next, flags.palette_history_expanded);
         }
         match (self.active, next_active) {
             (None, None) => {}
@@ -582,16 +599,18 @@ struct PhoneSheetGeom {
     safe_area: [u32; 4],
     gesture_insets: [u32; 4],
     keyboard: u32,
+    palette_history_expanded: bool,
 }
 
 impl PhoneSheetGeom {
-    fn of(phone: &PhoneLayout) -> Self {
+    fn of(phone: &PhoneLayout, palette_history_expanded: bool) -> Self {
         Self {
             viewport: phone.viewport.map(f32::to_bits),
             insets: phone.insets.map(f32::to_bits),
             safe_area: phone.safe_area.map(f32::to_bits),
             gesture_insets: phone.gesture_insets.map(f32::to_bits),
             keyboard: phone.keyboard.to_bits(),
+            palette_history_expanded,
         }
     }
 }
@@ -758,12 +777,11 @@ impl PhoneHostState {
         pager_changed || slider_changed
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync_snapshot(
         &mut self, prev: Option<&Arc<UiSnapshot>>, next: &UiSnapshot,
-        phone: Option<&PhoneLayout>, kb: bool, popup_open: bool, now_ns: u64, reduced: bool,
+        phone: Option<&PhoneLayout>, flags: PhoneFrameFlags, now_ns: u64, reduced: bool,
     ) {
-        (self.last_now_ns, self.last_reduced, self.keyboard_focused) = (now_ns, reduced, kb);
+        (self.last_now_ns, self.last_reduced, self.keyboard_focused) = (now_ns, reduced, flags.kb);
         let (active_phone, next_landscape) = (phone.is_some(), phone.map(|p| p.landscape));
         let turned = next.phone_turn_generation != self.last_turn_generation;
         self.last_turn_generation = next.phone_turn_generation;
@@ -781,8 +799,11 @@ impl PhoneHostState {
             let _ = self.sliders.cancel(now_ns, reduced);
             (self.slider_optimistic, self.slider_held_lane) = ([None; 2], None);
         }
-        (self.last_phone_active, self.last_landscape, self.phone_sheet_geom) =
-            (active_phone, next_landscape, phone.map(PhoneSheetGeom::of));
+        (self.last_phone_active, self.last_landscape, self.phone_sheet_geom) = (
+            active_phone,
+            next_landscape,
+            phone.map(|p| PhoneSheetGeom::of(p, flags.palette_history_expanded)),
+        );
         let prev_drawer = prev.and_then(|p| active_sheet_in(p)).filter(|k| is_drawer_kind(*k));
         let next_drawer = active_sheet_in(next).filter(|k| is_drawer_kind(*k));
         if (next_drawer.is_some() && next_drawer != prev_drawer)
@@ -790,7 +811,7 @@ impl PhoneHostState {
         {
             self.drawer_scroll.sync_offset(0.0, None);
         }
-        self.sheet.sync_snapshot(prev, next, phone, kb, now_ns, reduced);
+        self.sheet.sync_snapshot(prev, next, phone, flags, now_ns, reduced);
         self.pager.sync_snapshot(next, phone, now_ns, reduced);
         if menu_open(next) {
             if prev.is_some_and(|p| !menu_open(p)) {
@@ -809,7 +830,7 @@ impl PhoneHostState {
         }
         if let Some(phone) = phone
             && self.pager.track.is_held()
-            && !pager_eligible_parts(self, next, phone, popup_open)
+            && !pager_eligible_parts(self, next, phone, flags.popup_open)
         {
             self.mark_lane(self.pager.held_lane);
             self.pager.reset();
@@ -839,25 +860,25 @@ impl PhoneHostState {
     }
 
     pub(crate) fn step_frame(
-        &mut self, snap: Option<&UiSnapshot>, phone: Option<&PhoneLayout>, kb: bool, popup_open: bool, now_ns: u64, reduced: bool,
+        &mut self, snap: Option<&UiSnapshot>, phone: Option<&PhoneLayout>, flags: PhoneFrameFlags, now_ns: u64, reduced: bool,
     ) -> (f32, f32, bool) {
-        (self.last_now_ns, self.last_reduced, self.keyboard_focused) = (now_ns, reduced, kb);
+        (self.last_now_ns, self.last_reduced, self.keyboard_focused) = (now_ns, reduced, flags.kb);
         if let Some(snap) = snap
             && (phone.is_some() != self.last_phone_active
                 || (phone.is_some() && phone.map(|p| p.landscape) != self.last_landscape))
         {
-            self.sync_snapshot(None, snap, phone, kb, popup_open, now_ns, reduced);
+            self.sync_snapshot(None, snap, phone, flags, now_ns, reduced);
         }
         if let (Some(snap), Some(phone)) = (snap, phone) {
-            let geom = PhoneSheetGeom::of(phone);
+            let geom = PhoneSheetGeom::of(phone, flags.palette_history_expanded);
             if self.phone_sheet_geom != Some(geom) {
                 self.phone_sheet_geom = Some(geom);
-                if self.sheet.active() == Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)) {
-                    self.sheet.sync_properties_natural_open(phone, snap);
+                if self.sheet.active().is_some_and(is_drawer_kind) {
+                    self.sheet.sync_drawer_natural_open(phone, snap, flags.palette_history_expanded);
                 }
             }
         }
-        let (sheet_progress, sheet_settled) = self.sheet.step(phone, kb, now_ns, reduced);
+        let (sheet_progress, sheet_settled) = self.sheet.step(phone, flags.kb, now_ns, reduced);
         let switch_pending = snap.is_some_and(|s| s.layout.phone.pending_workspace_switch.is_some());
         let (name_opacity, pager_settled) = self.pager.step(switch_pending, now_ns, reduced);
         if !self.pager.name_bar.borrow().is_visible(now_ns, reduced) {
