@@ -523,7 +523,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn action_without_renderer(action: &UiAction) -> bool {
         match action.unscoped() {
             UiAction::Invoke { command } => Self::command_without_renderer(*command),
-            UiAction::Gallery { .. } | UiAction::OpenNewDrawing { .. } | UiAction::NewDrawing { .. } => true,
+            UiAction::Gallery { .. }
+            | UiAction::GallerySidebar { .. }
+            | UiAction::GallerySidebarWidth { .. }
+            | UiAction::OpenNewDrawing { .. }
+            | UiAction::NewDrawing { .. } => true,
             UiAction::OpenSettings { .. } | UiAction::Preferences { .. } | UiAction::SetTheme { .. } => true,
             UiAction::CanvasSize { action, .. } => *action == CanvasSizeAction::Cancel,
             UiAction::ImageSize { action, .. } => *action == ImageSizeAction::Cancel,
@@ -1458,5 +1462,35 @@ mod tests {
         s.discard_closed_document(make_doc()).unwrap();
         assert!(s.rendering_suspended());
         assert!(!s.drawing_switch_pending);
+    }
+
+    #[test]
+    fn suspended_renderer_still_allows_gallery_sidebar_actions() {
+        let mut s = UiSession::new(
+            Recorder::default(),
+            Document::new(
+                layer_core::PortableId::random(),
+                128,
+                128,
+                layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+            ),
+            [128, 128],
+            Platform::Gtk,
+        )
+        .unwrap();
+        s.frame(0, 0).unwrap();
+        s.suspend_renderer().unwrap();
+        assert!(s.rendering_suspended());
+
+        s.dispatch(UiAction::GallerySidebar { open: false }).unwrap();
+        assert!(s.state().settings.gallery_sidebar_hidden);
+        s.dispatch(UiAction::GallerySidebar { open: true }).unwrap();
+        assert!(!s.state().settings.gallery_sidebar_hidden);
+        s.dispatch(UiAction::GallerySidebarWidth { width: 280.0 }).unwrap();
+        assert_eq!(s.state().settings.gallery_sidebar_width, Some(280.0));
+        assert_eq!(
+            s.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap_err(),
+            PAINTING_UNAVAILABLE
+        );
     }
 }
