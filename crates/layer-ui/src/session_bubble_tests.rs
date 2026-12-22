@@ -2840,7 +2840,7 @@ fn dither_and_scatter_bubbles_expose_cell_size_and_preserve_edits_on_every_platf
             let bubble = view(&s, id);
             assert!(bubble.open);
             assert_eq!(s.engine.configured_brush().blender.reach, default_spread);
-            assert_eq!(bubble.rings.iter().map(|r| r.setting).collect::<Vec<_>>(), if preset == DefaultBrushPreset::ScatterBlender { vec!["spread", cell_id, "grit"] } else { vec!["spread", cell_id] });
+            assert_eq!(bubble.rings.iter().map(|r| r.setting).collect::<Vec<_>>(), vec!["spread", cell_id]);
             let spread = bubble.rings.iter().find(|r| r.setting == "spread").unwrap();
             if preset == DefaultBrushPreset::DitherBlender { assert!(spread.arc.point(0.5)[0] < 0.); }
             let ring = bubble.rings.iter().find(|r| r.setting == cell_id).unwrap().clone();
@@ -2892,18 +2892,18 @@ fn dither_and_scatter_bubbles_expose_cell_size_and_preserve_edits_on_every_platf
 
 fn blender_profiles() -> Vec<(DefaultBrushPreset, &'static [&'static str])> {
     use DefaultBrushPreset::*;
-    vec![
-        (Smudge, &["pull", "spread"]), (NaturalBlender, &["pull", "spread"]),
-        (SoftBlender, &["pull", "spread"]), (BlendingStump, &["pull", "spread"]), (Tissue, &["pull", "spread"]),
-        (Blur, &["spread"]), (GrainyBlender, &["spread", "grain_depth"]),
-        (BristleBlender, &["pull", "streaks", "spread"]), (BlendingKnife, &["pull", "streaks"]),
-        (TexturedSmear, &["pull"]), (CanvasSmear, &["pull", "grain_depth"]), (StreakySmear, &["pull"]), (HueBlender, &["blend_lightness", "spread"]),
-        (WetBlender, &["pull", "dilution", "average_pickup"]), (ColorMixer, &["pull", "average_pickup", "persistence"]),
-        (PainterlyBlender, &["spread", "stretch"]), (CombBlender, &["edge_keeping", "spread"]),
-        (ScatterBlender, &["spread", "scatter_cell_size", "grit"]), (Sharpen, &["sharpness", "spread"]),
-        (Marbling, &["swirl", "swirl_size"]), (CrystalBlender, &["cell_size", "stretch", "spread"]),
-        (DitherBlender, &["spread", "dither_cell_size"]),
+    let table = crate::session::tests::audit_table();
+    [
+        Smudge, NaturalBlender, SoftBlender, BlendingStump, Tissue, CharcoalPalmRub,
+        Blur, GrainyBlender, BristleBlender, BlendingKnife,
+        TexturedSmear, CanvasSmear, StreakySmear, HueBlender,
+        WetBlender, ColorMixer, SplitPickup,
+        PainterlyBlender, CombBlender, ScatterBlender, Sharpen,
+        Marbling, CrystalBlender, DitherBlender,
     ]
+    .into_iter()
+    .map(|preset| (preset, table[&(preset as u32)].1))
+    .collect()
 }
 
 #[test]
@@ -2959,7 +2959,7 @@ fn blender_hidden_pickup_and_persistence_values_survive_profile_projection_and_r
         assert_eq!(restored.state.tool_settings.iter().find(|c| c.id == "persistence").unwrap().value, 2.);
         restored.set_viewport(VIEW, [1200, 900]).unwrap();
         let id = take(&mut restored, brush(DefaultBrushPreset::WetBlender), FAR);
-        for setting in ["persistence", "size", "hardness"] {
+        for setting in ["average_pickup", "persistence", "size", "hardness"] {
             act(&mut restored, BubbleAction::ToggleRingSetting { brush: DefaultBrushPreset::WetBlender as u32, setting: setting.into() }).unwrap();
         }
         restored.dispatch(UiAction::SetToolSetting { id: "average_pickup".into(), value: 0. }).unwrap();

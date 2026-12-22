@@ -3214,8 +3214,34 @@ fn taper_eye_and_panel_defaults_preserve_ring_defaults_and_saved_panel_lists() {
             assert_eq!(s.state.key_settings.as_ref().unwrap().contains(&tool_settings::TAPER), tapers);
         }
     }
+
+    let calligraphy = DefaultBrushPreset::CalligraphyPen as u32;
+    s.select_brush(calligraphy).unwrap();
+    assert_eq!(tool_settings::ring_defaults(calligraphy, s.engine.configured_brush(), &s.state.tool_settings), ["angle", "roundness"]);
+    assert!(s.state.key_settings.as_ref().unwrap().contains(&tool_settings::TAPER));
+
+    for preset in [
+        DefaultBrushPreset::Fude,
+        DefaultBrushPreset::FlyingWhite,
+        DefaultBrushPreset::WetInk,
+        DefaultBrushPreset::BlottyInkFlooded,
+        DefaultBrushPreset::PermanentFineMarker,
+        DefaultBrushPreset::CharcoalPencil,
+        DefaultBrushPreset::PastelPencil,
+        DefaultBrushPreset::Airbrush,
+        DefaultBrushPreset::MistyGrain,
+        DefaultBrushPreset::FineDaggerAirbrush,
+    ] {
+        let id = preset as u32;
+        s.select_brush(id).unwrap();
+        let brush = s.engine.configured_brush();
+        assert!(layer_engine::can_taper(brush), "{preset:?} supports taper");
+        assert!(tool_settings::panel_defaults(id, brush, &s.state.tool_settings).contains(&tool_settings::TAPER), "{preset:?}");
+        assert!(s.state.key_settings.as_ref().unwrap().contains(&tool_settings::TAPER), "{preset:?}");
+        assert!(!tool_settings::ring_defaults(id, brush, &s.state.tool_settings).contains(&tool_settings::TAPER), "{preset:?}");
+    }
+
     for (preset, expected) in [
-        (DefaultBrushPreset::CalligraphyPen, &["taper", "roundness", "angle"][..]),
         (DefaultBrushPreset::Marker, &["taper", "roundness", "angle"][..]),
         (DefaultBrushPreset::Paintbrush, &["grain_depth"][..]),
         (DefaultBrushPreset::DualTexture, &["grain_depth"][..]),

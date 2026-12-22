@@ -950,10 +950,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             BubbleAction::ToggleRingSetting { brush, setting } => {
                 let snapshot = self.tools.brush(brush)?;
-                let controls = tool_settings::controls(self.tools.base_id(brush), &snapshot, self.localization());
+                let base = self.tools.base_id(brush);
+                let controls = tool_settings::controls(base, &snapshot, self.localization());
                 let mut shown = self.saved_ring(brush)
-                    .unwrap_or_else(|| tool_settings::ring_defaults(brush, &snapshot, &controls).into_iter().map(str::to_owned).collect());
-                let applicable = tool_settings::applicable(self.tools.base_id(brush), &snapshot, self.localization());
+                    .unwrap_or_else(|| tool_settings::ring_defaults(base, &snapshot, &controls).into_iter().map(str::to_owned).collect());
+                let applicable = tool_settings::applicable(base, &snapshot, self.localization());
                 let setting = tool_settings::shown(&applicable, &setting).ok_or("This setting is not used by the brush")?.id;
                 if let Some(index) = shown.iter().position(|id| *id == setting) {
                     shown.remove(index);
@@ -962,7 +963,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     return Err(self.localization().text(MessageId::WORKSPACE_BUBBLE_RING_FULL).to_string().into());
                 }
-                let base = self.tools.base_id(brush);
                 let source = BubbleSource::Control { control: ToolbarControl::Brush { id: base } };
                 self.edit_bubbles(LayoutChange::Bubble { action: LayoutPanelAction::Customized, source }, |layout| {
                     layout.bubbles.set_ring(base, shown);

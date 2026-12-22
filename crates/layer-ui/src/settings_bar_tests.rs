@@ -2381,20 +2381,20 @@ fn brush_settings_bar_follows_bubble_ring_saves_per_brush_matches_halo_undo_and_
     assert_eq!(bar_ids, ring_ids, "default bar matches bubble ring in exact order");
     assert!(!bar.entries.iter().any(|e| e.id == "edit_brush"), "EditBrush is in footer, not toggleable entries");
 
-    s.dispatch(UiAction::Bubble { action: BubbleAction::ToggleRingSetting { brush: preset, setting: "smoothing_strength".into() } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::ToggleRingSetting { brush: preset, setting: "hardness".into() } }).unwrap();
     let updated_ring: Vec<_> = s.brush_ring_settings().into_iter().map(|f| f.id).collect();
     let updated_bar: Vec<_> = s.state.settings_bar.as_ref().unwrap().items.iter().filter_map(|i| i.setting_id()).collect();
     assert_eq!(updated_bar, updated_ring, "bar follows bubble ring changes before bar has its own saved choice");
 
-    let custom_entries: Vec<BarEntry> = s.state.settings_bar.as_ref().unwrap().entries.iter().map(|e| BarEntry {
-        id: e.id.clone(),
-        visible: e.id == "size" || e.id == "hardness",
-    }).collect();
-    customize(&mut s, CustomizationAction::SetBarSettings { key: key.clone(), entries: custom_entries.clone() });
+    let custom_entries = vec![
+        BarEntry { id: "size".into(), visible: true },
+        BarEntry { id: "hardness".into(), visible: true },
+    ];
+    customize(&mut s, CustomizationAction::SetBarSettings { key: key.clone(), entries: custom_entries });
     let own_ids: Vec<_> = s.state.settings_bar.as_ref().unwrap().items.iter().filter_map(|i| i.setting_id()).collect();
     assert_eq!(own_ids, vec!["size", "hardness"]);
 
-    s.dispatch(UiAction::Bubble { action: BubbleAction::ToggleRingSetting { brush: preset, setting: "smoothing_strength".into() } }).unwrap();
+    s.dispatch(UiAction::Bubble { action: BubbleAction::ToggleRingSetting { brush: preset, setting: "hardness".into() } }).unwrap();
     let still_own: Vec<_> = s.state.settings_bar.as_ref().unwrap().items.iter().filter_map(|i| i.setting_id()).collect();
     assert_eq!(still_own, vec!["size", "hardness"], "own saved bar choice stops following ring changes");
 
@@ -2418,19 +2418,53 @@ fn brush_settings_bar_follows_bubble_ring_saves_per_brush_matches_halo_undo_and_
     }
     let bubble_id = halo_s.state.workspace.layout.bubbles.bubbles.last().unwrap().id;
     assert!(halo_s.halo().is_some(), "dragged brush bubble opens halo");
-    let ring = halo_s.bubbles().into_iter().find(|b| b.id == bubble_id).unwrap().rings.into_iter().find(|r| r.setting == "hardness").unwrap();
+    let ring = halo_s.bubbles().into_iter().find(|b| b.id == bubble_id).unwrap().rings.into_iter().find(|r| r.setting == "smoothing_strength").unwrap();
     let p0 = ring.arc.point(0.2);
     let p1 = ring.arc.point(0.8);
     halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Down, position: p0 } }).unwrap();
     halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Move, position: p1 } }).unwrap();
     halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Up, position: p1 } }).unwrap();
 
-    let hard_ref = bar_s.test_controls().find_action(ControlSurface::SettingsBar, &UiAction::SetToolSetting { id: "hardness".into(), value: 0.0 }).unwrap();
+    let smoothing_ref = bar_s.test_controls().find_action(ControlSurface::SettingsBar, &UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.0 }).unwrap();
     let cid = UiSession::<Recorder>::test_contact_id(901);
-    bar_s.dispatch(ControlInput::down(hard_ref, cid, bar_s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "hardness".into(), phase: ContactPhase::Down, value: Some(0.2), gesture_id: 0 })).unwrap();
-    bar_s.dispatch(ControlInput::moved(cid, UiAction::ToolSettingContact { id: "hardness".into(), phase: ContactPhase::Move, value: Some(0.8), gesture_id: 0 })).unwrap();
-    bar_s.dispatch(ControlInput::up(cid, UiAction::ToolSettingContact { id: "hardness".into(), phase: ContactPhase::Up, value: Some(0.8), gesture_id: 0 })).unwrap();
+    bar_s.dispatch(ControlInput::down(smoothing_ref, cid, bar_s.state.phone.turn_generation, UiAction::ToolSettingContact { id: "smoothing_strength".into(), phase: ContactPhase::Down, value: Some(0.2), gesture_id: 0 })).unwrap();
+    bar_s.dispatch(ControlInput::moved(cid, UiAction::ToolSettingContact { id: "smoothing_strength".into(), phase: ContactPhase::Move, value: Some(0.8), gesture_id: 0 })).unwrap();
+    bar_s.dispatch(ControlInput::up(cid, UiAction::ToolSettingContact { id: "smoothing_strength".into(), phase: ContactPhase::Up, value: Some(0.8), gesture_id: 0 })).unwrap();
     assert_eq!(bar_s.engine.undo_len() - b_undo_before, halo_s.engine.undo_len() - h_undo_before, "slider move matches halo undo history");
+
+    let oil = DefaultBrushPreset::HogFlat as u32;
+    let oil_key = format!("brush/{oil}");
+    s.dispatch(UiAction::SelectBrush { id: oil }).unwrap();
+    fn visible(s: &UiSession<Recorder>) -> Vec<&str> {
+        s.state.settings_bar.as_ref().unwrap().items.iter().filter_map(|i| i.setting_id()).collect()
+    }
+    let partial = vec![BarEntry { id: "pull".into(), visible: true }];
+    customize(&mut s, CustomizationAction::SetBarSettings { key: oil_key.clone(), entries: partial.clone() });
+    assert_eq!(visible(&s), vec!["pull"]);
+    assert!(s.state.settings_bar.as_ref().unwrap().entries.iter().any(|e| e.id == "charge" && !e.visible));
+    assert_eq!(s.state.workspace.layout.bar_settings.get(&oil_key), Some(&partial));
+
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Duplicate }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Close }).unwrap();
+    let copy = s.state.brush.preset;
+    assert_eq!(visible(&s), vec!["pull"], "copy inherits base saved bar");
+    assert!(!s.state.workspace.layout.bar_settings.contains_key(&format!("brush/{copy}")));
+    s.dispatch(UiAction::Bubble { action: BubbleAction::ToggleRingSetting { brush: copy, setting: "angle".into() } }).unwrap();
+    assert_eq!(
+        s.state.workspace.layout.bubbles.ring(oil),
+        Some(["pull", "charge", "angle"].map(String::from).as_slice()),
+        "first ring toggle on a copy seeds from its base brush defaults",
+    );
+
+    s.dispatch(UiAction::SelectBrush { id: oil }).unwrap();
+    let legacy_hidden = vec![BarEntry { id: "pull".into(), visible: false }];
+    customize(&mut s, CustomizationAction::SetBarSettings { key: oil_key.clone(), entries: legacy_hidden });
+    assert!(visible(&s).is_empty(), "old all-hidden list missing charge stays empty");
+    customize(&mut s, CustomizationAction::SetBarSettings { key: oil_key.clone(), entries: Vec::new() });
+    assert!(visible(&s).is_empty(), "empty saved list stays empty");
+    customize(&mut s, CustomizationAction::ResetBarSettings { key: oil_key });
+    assert_eq!(visible(&s), vec!["pull", "charge", "angle"]);
 
     let mut raw = serde_json::to_value(WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     raw["bar_settings"] = serde_json::json!({
@@ -3312,48 +3346,183 @@ fn sketch_corner_settings_bar_settles_once_and_survives_refreshes_and_resizes() 
 }
 
 
+pub(crate) fn audit_table() -> std::collections::BTreeMap<u32, (DefaultBrushPreset, &'static [&'static str], &'static [&'static str])> {
+    use DefaultBrushPreset::*;
+    let groups: &[(&[DefaultBrushPreset], &[&str], &[&str])] = &[
+        (&[Eraser, HardEraser, SoftEraser, SpotHealingBrush, HealingBrush, CloneStamp], &["hardness"], &["opacity"]),
+        (&[Charcoal, DeepCharcoal, LightCharcoal, Chalk, Crayon], &["grain_depth", "material_hardness"], &["opacity"]),
+        (&[LiquifyTwirl, LiquifyTwirlClockwise, LiquifyPinch, LiquifyExpand, LiquifyEdge], &["hardness", "timed_emission"], &["momentum", "distortion"]),
+        (&[Smudge, SoftBlender, BlendingStump, Tissue, NaturalBlender], &["pull", "spread"], &["streaks", "hardness", "grain_depth"]),
+        (&[InkSplash, Spatter, HeavySplash, FlicksFlecks, ToothbrushSpray], &["scatter_across", "spacing"], &["size_jitter", "scatter_along"]),
+        (&[Pencil, GrainPencil, Woodless, ColorLead], &["grain_depth", "material_hardness"], &["opacity", "taper"]),
+        (&[GPen, MaruPen, KaburaPen, Monoline], &["smoothing_strength"], &["taper"]),
+        (&[HogFlat, Mongoose, AllaPrima], &["pull", "charge"], &["attack", "charge_depletion", "angle"]),
+        (&[GouacheFlat, Scrub, SoftLayeredGouache], &["pull", "grain_depth"], &["charge", "dilution", "angle"]),
+        (&[FountainPen, AntiquePen], &["angle", "smoothing_strength"], &["roundness", "taper"]),
+        (&[CharcoalDust, PastelStipple], &["count", "scatter_across"], &["spacing", "timed_emission", "size_jitter", "grain_depth"]),
+        (&[TeaGouacheWash, CoffeeGouacheWash], &["dilution", "pull"], &["grain_depth", "charge", "charge_depletion"]),
+        (&[Smoky, PowderPastel], &["grain_depth"], &["grain_scale", "opacity"]),
+        (&[CharcoalPencil, PastelPencil], &["grain_depth", "smoothing_strength"], &["material_hardness", "opacity", "taper"]),
+        (&[BrushNib, PaintMarker], &["smoothing_strength"], &["grain_depth", "opacity"]),
+        (&[InkWash, WatercolorWash], &["water_load"], &["pull", "watercolor_edge_softness", "watercolor_capacity", "watercolor_character_scale"]),
+        (&[FlatWash, Filbert], &["water_load", "angle"], &["pull", "watercolor_edge_softness", "watercolor_capacity", "watercolor_character_scale", "roundness"]),
+        (&[WatercolorDetail, Rigger], &["water_load", "smoothing_strength"], &["pull", "watercolor_edge_softness", "watercolor_capacity", "watercolor_character_scale"]),
+        (&[Mop, Charger], &["water_load", "watercolor_capacity"], &["pull", "watercolor_edge_softness", "watercolor_character_scale"]),
+        (&[Mechanical], &["smoothing_strength"], &["grain_depth", "material_hardness", "taper"]),
+        (&[PointyPencil], &["smoothing_strength", "grain_depth"], &["material_hardness", "taper"]),
+        (&[Sketcher], &["grain_depth", "smoothing_strength"], &["angle", "grain_scale", "taper"]),
+        (&[RoughGPen], &["smoothing_strength"], &["breakup", "breakup_speed", "taper"]),
+        (&[BlottyInk], &["edge_roughness", "smoothing_strength"], &["edge_size", "taper"]),
+        (&[CalligraphyPen], &["angle", "roundness"], &["taper"]),
+        (&[Fude], &["smoothing_strength"], &["roundness", "opacity", "taper"]),
+        (&[FlyingWhite], &["breakup", "smoothing_strength"], &["breakup_speed", "roundness", "opacity", "taper"]),
+        (&[WetInk], &["smoothing_strength", "hardness"], &["opacity", "taper"]),
+        (&[BlottyInkFlooded], &["edge_roughness", "edge_size"], &["size_jitter", "opacity", "taper"]),
+        (&[Chisel], &["angle", "roundness"], &["grain_depth", "opacity"]),
+        (&[BulletTip], &["smoothing_strength"], &["opacity"]),
+        (&[DryChiselMarker], &["angle", "grain_depth"], &["roundness", "opacity", "breakup", "breakup_speed"]),
+        (&[PermanentFineMarker], &["smoothing_strength"], &["opacity", "taper"]),
+        (&[PaintMarkerChisel], &["angle", "roundness"], &["opacity"]),
+        (&[CharcoalPalmRub], &["pull", "spread"], &["grain_depth", "hardness"]),
+        (&[PastelBlock], &["grain_depth", "angle"], &["material_hardness", "roundness", "opacity"]),
+        (&[OilStick], &["pull", "grain_depth"], &["charge", "opacity"]),
+        (&[WetWatercolor], &["water_load", "watercolor_edge_softness"], &["pull", "watercolor_capacity", "watercolor_character_scale"]),
+        (&[WatercolorGlaze], &["water_load", "pull"], &["watercolor_edge_softness", "watercolor_capacity", "watercolor_character_scale"]),
+        (&[DryBrush], &["water_load", "watercolor_character_scale"], &["pull", "watercolor_edge_softness", "watercolor_capacity"]),
+        (&[ClearWater], &["water_load", "pull"], &["watercolor_edge_softness", "watercolor_capacity"]),
+        (&[LiftingBrush], &["pull", "water_load"], &["watercolor_edge_softness", "watercolor_capacity"]),
+        (&[Bright], &["pull", "angle"], &["charge", "attack", "roundness"]),
+        (&[AcrylicRound], &["pull", "charge"], &["attack", "charge_depletion"]),
+        (&[Spotter], &["pull", "smoothing_strength"], &["charge", "attack"]),
+        (&[DoubleLoadedAcrylicFlat], &["second_strength", "pull"], &["angle", "grain_depth", "charge"]),
+        (&[ScatteredGouache], &["scatter_across", "spacing"], &["grain_depth", "size_jitter", "rotation_jitter"]),
+        (&[AcrylicFan], &["angle", "grain_depth"], &["roundness", "spacing"]),
+        (&[Scumble], &["grain_depth", "angle"], &["spacing", "opacity"]),
+        (&[PaintingKnife], &["angle", "pull"], &["roundness", "charge", "grain_depth"]),
+        (&[BristleDab], &["spacing", "pull"], &["size_jitter", "rotation_jitter", "charge", "grain_depth"]),
+        (&[OilFineRound], &["pull", "smoothing_strength"], &["charge", "attack", "grain_depth"]),
+        (&[OilGlaze], &["dilution", "pull"], &["grain_depth", "charge", "opacity"]),
+        (&[LeanOilWash], &["angle", "grain_depth"], &["opacity", "roundness"]),
+        (&[Airbrush], &["hardness"], &["timed_emission", "opacity", "roundness", "taper"]),
+        (&[SprayCan], &["spacing", "timed_emission"], &["grain_depth", "scatter_across"]),
+        (&[SeaSponge], &["spacing", "size_jitter"], &["scatter_across", "grain_depth", "rotation_jitter"]),
+        (&[MistyGrain], &["grain_depth", "spacing"], &["timed_emission", "opacity", "grain_scale", "taper"]),
+        (&[FineDaggerAirbrush], &["hardness", "smoothing_strength"], &["opacity", "taper"]),
+        (&[Blur], &["spread"], &["hardness"]),
+        (&[GrainyBlender], &["spread", "grain_depth"], &["pull", "hardness"]),
+        (&[TexturedSmear], &["pull", "grain_depth"], &["grain_scale", "spacing"]),
+        (&[CanvasSmear], &["pull", "grain_depth"], &["grain_scale", "hardness"]),
+        (&[StreakySmear], &["pull", "angle"], &["roundness", "spacing"]),
+        (&[HueBlender], &["blend_lightness", "spread"], &["pull", "hardness"]),
+        (&[WetBlender], &["pull", "dilution"], &["average_pickup", "persistence", "paint", "pressure_refill"]),
+        (&[ColorMixer], &["pull", "average_pickup"], &["persistence", "paint", "dilution", "pressure_refill"]),
+        (&[BlendingKnife], &["pull", "streaks"], &["angle", "roundness", "grain_depth"]),
+        (&[BristleBlender], &["pull", "streaks"], &["spread", "grain_depth", "hardness"]),
+        (&[SplitPickup], &["pull", "average_pickup"], &["angle", "dilution", "roundness"]),
+        (&[PainterlyBlender], &["spread", "stretch"], &["pull", "hardness"]),
+        (&[CombBlender], &["edge_keeping", "spread"], &["hardness"]),
+        (&[ScatterBlender], &["spread", "scatter_cell_size"], &["grit", "pull", "hardness"]),
+        (&[Sharpen], &["sharpness", "spread"], &["hardness"]),
+        (&[Marbling], &["swirl", "swirl_size"], &["pull", "hardness"]),
+        (&[CrystalBlender], &["cell_size", "stretch"], &["spread", "hardness"]),
+        (&[DitherBlender], &["spread", "dither_cell_size"], &["hardness"]),
+        (&[LiquifyPush], &["hardness", "momentum"], &["distortion"]),
+        (&[LiquifyCrystals], &["distortion", "hardness"], &["momentum", "timed_emission"]),
+        (&[LiquifyReconstruct], &["hardness"], &["timed_emission"]),
+    ];
+    let mut table = std::collections::BTreeMap::new();
+    for &(presets, primary, extra) in groups {
+        for &preset in presets {
+            assert!(table.insert(preset as u32, (preset, primary, extra)).is_none(), "duplicate preset {preset:?}");
+        }
+    }
+    table
+}
+
 #[test]
 fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
     use layer_core::DefaultBrushPreset;
+    use std::collections::BTreeSet;
 
+    let expected_table = audit_table();
+    let catalog: Vec<_> = crate::tools::brush_catalog().map(|b| (b.id, b.label)).collect();
+    let catalog_ids: BTreeSet<u32> = catalog.iter().map(|(id, _)| *id).collect();
+    let table_ids: BTreeSet<u32> = expected_table.keys().copied().collect();
+    assert_eq!(table_ids, catalog_ids, "audit table must match active catalog 1-to-1");
+    assert_eq!(catalog.len(), catalog_ids.len(), "active catalog has no duplicates");
+
+    let dock: &[&str] = &["size", "flow", "strength", "watercolor_strength", "taper"];
     for (host, vp) in [("desktop", [1400.0, 900.0]), ("phone", [390.0, 844.0])] {
         let mut s = sketch_session();
         s.set_viewport(vp, [vp[0] as u32, vp[1] as u32]).unwrap();
         if host == "phone" && s.state.settings_bar.is_none() {
             s.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
         }
-        let presets: Vec<_> = crate::tools::brush_catalog().map(|b| (b.id, b.label)).collect();
-        assert!(!presets.is_empty());
-        let mut dots_only = Vec::new();
-        for (id, label) in presets {
+        for &(id, ref label) in &catalog {
+            let &(preset, expected_primary, expected_extra) = expected_table.get(&id).unwrap();
             s.dispatch(UiAction::SelectBrush { id }).unwrap();
-            let bar = s.state.settings_bar.clone().unwrap_or_else(|| panic!("{host} id={id} {label:?} hid the bar"));
-            if bar.items.is_empty() {
-                dots_only.push(format!("{host} id={id} {label:?}"));
-                continue;
-            }
-            admit_settings_bar(&mut s, 96.0);
-            let fit = s.settings_bar_fit().unwrap_or_else(|| panic!("{host} id={id} {label:?} missing fit"));
-            assert!(!fit.items.is_empty(), "{host} id={id} {label:?} fitted zero visible items");
-            assert!(fit.size[0] <= vp[0], "{host} id={id} {label:?} overflows width: {:?}", fit.size);
-        }
-        assert!(dots_only.is_empty(), "stock brushes with dots-only settings bar:\n{}", dots_only.join("\n"));
+            let bar = s.state.settings_bar.clone().unwrap_or_else(|| panic!("{host} id={id} {preset:?} ({label}) hid the bar"));
+            let ring_ids: Vec<&str> = s.brush_ring_settings().into_iter().map(|f| f.id).collect();
+            let bar_ids: Vec<&str> = bar.items.iter().filter_map(|i| i.setting_id()).collect();
 
-        for (preset, expected) in [
-            (DefaultBrushPreset::HogFlat, &["pull"][..]),
-            (DefaultBrushPreset::Bright, &["pull"][..]),
-            (DefaultBrushPreset::OilStick, &["pull", "grain_depth"][..]),
-            (DefaultBrushPreset::Sketcher, &["grain_depth"][..]),
-            (DefaultBrushPreset::SprayCan, &["spacing"][..]),
-            (DefaultBrushPreset::Spatter, &["scatter_across", "spacing"][..]),
-            (DefaultBrushPreset::BulletTip, &["smoothing_strength"][..]),
-            (DefaultBrushPreset::LiquifyReconstruct, &["smoothing_strength"][..]),
-        ] {
-            s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
-            let bar = s.state.settings_bar.as_ref().unwrap();
-            let ids: Vec<&str> = bar.entries.iter().filter(|e| e.visible).map(|e| e.id.as_str()).collect();
-            assert_eq!(ids, expected, "{host} {preset:?}");
-            assert_eq!(bar.items.len(), expected.len(), "{host} {preset:?}");
+            assert!(!ring_ids.is_empty() && ring_ids.len() <= 2, "{host} id={id} {preset:?} ring={ring_ids:?} expected={expected_primary:?}");
+            assert!(!bar_ids.is_empty() && bar_ids.len() <= 2, "{host} id={id} {preset:?} bar={bar_ids:?} expected={expected_primary:?}");
+            assert_eq!(ring_ids.iter().collect::<BTreeSet<_>>().len(), ring_ids.len(), "{host} id={id} {preset:?} duplicate ring={ring_ids:?}");
+            assert_eq!(bar_ids.iter().collect::<BTreeSet<_>>().len(), bar_ids.len(), "{host} id={id} {preset:?} duplicate bar={bar_ids:?}");
+            assert!(!ring_ids.iter().any(|x| dock.contains(x)), "{host} id={id} {preset:?} dock/taper in ring={ring_ids:?}");
+            assert!(!bar_ids.iter().any(|x| dock.contains(x)), "{host} id={id} {preset:?} dock/taper in bar={bar_ids:?}");
+            assert_eq!(ring_ids, expected_primary, "{host} id={id} {preset:?} ring actual={ring_ids:?} expected={expected_primary:?}");
+            assert_eq!(bar_ids, expected_primary, "{host} id={id} {preset:?} bar actual={bar_ids:?} expected={expected_primary:?}");
+
+            let visible_entries: Vec<_> = bar.entries.iter().filter(|e| e.visible).collect();
+            assert_eq!(visible_entries.len(), expected_primary.len(), "{host} id={id} {preset:?} visible entries={visible_entries:?}");
+            let mut seen_entry = BTreeSet::new();
+            for entry in &visible_entries {
+                assert!(seen_entry.insert(entry.id.as_str()), "{host} id={id} {preset:?} duplicate visible entry {}", entry.id);
+                assert_eq!(entry.item.as_ref().and_then(|i| i.setting_id()), Some(entry.id.as_str()), "{host} id={id} {preset:?} entry {} binding", entry.id);
+            }
+            assert_eq!(seen_entry, expected_primary.iter().copied().collect::<BTreeSet<_>>(), "{host} id={id} {preset:?}");
+
+            admit_settings_bar(&mut s, 96.0);
+            let fit = s.settings_bar_fit().unwrap_or_else(|| panic!("{host} id={id} {preset:?} missing fit"));
+            assert!(!fit.items.is_empty(), "{host} id={id} {preset:?} fitted zero visible items");
+            assert!(fit.size[0] <= vp[0], "{host} id={id} {preset:?} overflows width: {:?}", fit.size);
+
+            let fixed: &[&str] = match preset {
+                DefaultBrushPreset::ClearWater | DefaultBrushPreset::LiftingBrush => &["size", "drying_time", "smoothing_strength"],
+                DefaultBrushPreset::WatercolorWash | DefaultBrushPreset::FlatWash | DefaultBrushPreset::WetWatercolor
+                | DefaultBrushPreset::Mop | DefaultBrushPreset::WatercolorDetail | DefaultBrushPreset::WatercolorGlaze
+                | DefaultBrushPreset::DryBrush | DefaultBrushPreset::Rigger | DefaultBrushPreset::Filbert
+                | DefaultBrushPreset::Charger | DefaultBrushPreset::InkWash => &["size", "watercolor_strength", "drying_time", "smoothing_strength"],
+                DefaultBrushPreset::LiquifyPush | DefaultBrushPreset::LiquifyTwirl | DefaultBrushPreset::LiquifyTwirlClockwise
+                | DefaultBrushPreset::LiquifyPinch | DefaultBrushPreset::LiquifyExpand | DefaultBrushPreset::LiquifyCrystals
+                | DefaultBrushPreset::LiquifyEdge | DefaultBrushPreset::LiquifyReconstruct => &["size", "strength", "smoothing_strength"],
+                _ => &["size", "flow", "smoothing_strength"],
+            };
+            let offered: BTreeSet<&str> = s.state.tool_settings.iter().map(|c| c.id).collect();
+            for &need in fixed.iter().chain(expected_primary).chain(expected_extra) {
+                if need == "taper" {
+                    assert!(layer_engine::can_taper(s.engine.configured_brush()), "{host} id={id} {preset:?} expects taper");
+                } else {
+                    assert!(offered.contains(need), "{host} id={id} {preset:?} missing offered {need}: offered={offered:?}");
+                }
+            }
+            let expected_panel: BTreeSet<&str> = fixed.iter().chain(expected_primary).chain(expected_extra).copied().collect();
+            let actual_keys = s.state.key_settings.as_ref().unwrap();
+            let actual_key_set: BTreeSet<&str> = actual_keys.iter().copied().collect();
+            assert_eq!(actual_keys.len(), actual_key_set.len(), "{host} id={id} {preset:?} duplicate key_settings={actual_keys:?}");
+            assert_eq!(actual_key_set, expected_panel, "{host} id={id} {preset:?} key_settings actual={actual_key_set:?} expected={expected_panel:?}");
+
+            let panel = s.state.tool_settings_panel();
+            let panel_nums: Vec<&str> = panel.numbers().map(|n| n.setting.id).collect();
+            let panel_num_set: BTreeSet<&str> = panel_nums.iter().copied().collect();
+            let expected_nums: BTreeSet<&str> = expected_panel.iter().copied().filter(|&x| x != "taper").collect();
+            assert_eq!(panel_nums.len(), panel_num_set.len(), "{host} id={id} {preset:?} duplicate panel numbers={panel_nums:?}");
+            assert_eq!(panel_num_set, expected_nums, "{host} id={id} {preset:?} panel numbers actual={panel_num_set:?} expected={expected_nums:?}");
+            let has_taper_row = panel.rows.iter().any(|row| {
+                matches!(row, crate::ToolPanelRow::Option(crate::ToolOption::Choice { id: "taper", .. }, _))
+            });
+            assert_eq!(has_taper_row, expected_extra.contains(&"taper"), "{host} id={id} {preset:?} panel taper row");
         }
 
         s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::HogFlat as u32 }).unwrap();

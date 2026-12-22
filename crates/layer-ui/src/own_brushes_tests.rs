@@ -266,6 +266,15 @@ fn own_brushes_take_their_tool_set_controls_and_ring_from_their_base() {
     assert!(s.state.tool_panels.sculpt_sets.groups.iter().any(|item| item.selected));
     s.dispatch(UiAction::Bubble { action: crate::BubbleAction::ToggleRingSetting { brush: copy, setting: "size".into() } }).unwrap();
     assert!(s.state.workspace.layout.bubbles.ring(blender).is_some_and(|ring| ring.iter().any(|id| id == "size")), "an own brush's ring edits its base brush's ring");
+
+    s.dispatch(UiAction::SelectBrush { id: copy }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Open).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::SetType { brush_type: crate::BrushType::DryMedia }).unwrap();
+    assert_eq!(
+        tool_settings::ring_defaults(s.tools.base_id(copy), s.engine.configured_brush(), &s.state.tool_settings),
+        ["grain_depth", "material_hardness"],
+    );
+    assert!(s.state.key_settings.as_ref().unwrap().contains(&"opacity"));
 }
 
 #[test]

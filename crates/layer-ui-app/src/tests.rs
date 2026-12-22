@@ -2095,7 +2095,7 @@ fn mounted_native_ink_for_toolbar_values_matches_the_enabled_numeric_caption() {
         let palette = host.snapshot().unwrap().settings.palette_for(if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light });
         let expected = ctk_scene::Color::from_rgb_u8(palette.text.0, 1.).0;
         let ink = |label| frame.scene.text_runs_in_view().find(|(r, rect)| r.text.as_ref() == label && strip.contains([rect.x, rect.y])).unwrap().0.color;
-        for (label, value) in [("Brush size", "18 px"), ("Strength", "100 %"), ("Hardness", "96 %"), ("Smoothing", "10")] {
+        for (label, value) in [("Brush size", "18 px"), ("Strength", "100 %"), ("Smoothing", "10")] {
             assert_eq!(ink(label), expected, "{label}");
             assert_eq!(ink(value), expected, "{value}");
         }
@@ -2140,7 +2140,7 @@ fn mounted_pen_dynamics_distinguish_active_inputs_from_the_add_affordance() {
         let frame = host.build_scene_with_theme([1440., 900.], 1., theme, 1);
         let tree = host.build_accessibility_tree();
         for (id, icon, opacity, expected_w) in [("size", "layer-pen-pressure-symbolic", alpha, 20.),
-            ("flow", "layer-pen-symbolic", alpha * 0.45, 28.), ("hardness", "layer-pen-symbolic", alpha * 0.45, 28.)] {
+            ("flow", "layer-pen-symbolic", alpha * 0.45, 28.)] {
             let author = format!("tool-setting-inputs-{id}");
             let button = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(&author)).unwrap().1.bounds().unwrap();
             assert_eq!(button.width(), expected_w);
@@ -2248,7 +2248,7 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     let panel = &inv.panels["ToolSettings"];
     let tree = host.build_accessibility_tree();
     let mut inputs = Vec::new();
-    for (field, caption, expected_w) in [("Brush size", "Pressure", 20.), ("Strength", "Pen dynamics", 28.), ("Hardness", "Pen dynamics", 28.)] {
+    for (field, caption, expected_w) in [("Brush size", "Pressure", 20.), ("Strength", "Pen dynamics", 28.)] {
         let row = panel.elements.iter().find(|e| e.kind == ElementKind::Slider && e.text.as_deref() == Some(field)).unwrap_or_else(|| panic!("Missing {field} among {:?}", panel.elements.iter().filter(|e| e.kind == ElementKind::Slider).collect::<Vec<_>>())).rect;
         let (button, node) = tree.nodes.iter().find(|(_, node)| node.label() == Some(caption)
             && node.bounds().is_some_and(|b| b.y0 >= f64::from(row[1]) && b.y1 <= f64::from(row[1] + row[3]))).unwrap_or_else(|| panic!("{field} caption needs its {caption} button"));
@@ -2258,7 +2258,7 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
         inputs.push((*button, [(b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5]));
     }
     let viewport = [1440., 900.];
-    let (opener, point) = inputs[2];
+    let (opener, point) = inputs[1];
     let click = |host: &mut WorkspaceHost, point, t| {
         host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, t);
         host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 1)
@@ -2282,7 +2282,7 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     let presented = host.presented_layout().unwrap();
     let popup_tree = host.build_accessibility_tree();
     let fields = popup_tree.nodes.iter().filter(|(_, node)| node.author_id().is_some_and(
-        |id| id.starts_with("tool-setting-hardness@") && !id.ends_with("-slider")));
+        |id| id.starts_with("tool-setting-flow@") && !id.ends_with("-slider")));
     for (_, node) in fields {
         let bounds = node.bounds().unwrap();
         let center = [(bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5];
@@ -2292,7 +2292,7 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
             PanelPart::NumericReadout { id: crate::SliderId::ToolSetting(setting), .. })) if setting == name),
             "{name} at {center:?} is covered by another control");
     }
-    let field = popup_tree.nodes.iter().find(|(_, n)| n.author_id() == Some("tool-setting-hardness@pressure")).expect("editable pressure amount").1.bounds().unwrap();
+    let field = popup_tree.nodes.iter().find(|(_, n)| n.author_id() == Some("tool-setting-flow@pressure")).expect("editable pressure amount").1.bounds().unwrap();
     let point = [(field.x0 + field.x1) as f32 * 0.5, (field.y0 + field.y1) as f32 * 0.5];
     assert!(first.bounds.contains(point, view.scene.hit_regions.corner_curve()) && click(&mut host, point, 4).consumed);
     assert!(host.ime_state().enabled);
@@ -2303,10 +2303,10 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     let action = commit.into_ui_actions().find(|a| matches!(
         a,
         UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
-            if matches!(action.as_ref(), UiAction::SetToolSetting { .. })
+            if matches!(action.as_ref(), UiAction::SetToolSetting { id, .. } if id == "flow@pressure")
     )).expect("edited dynamic setting");
     session.dispatch(action).unwrap();
-    let pressure = session.state().tool_settings.iter().find(|s| s.id == "hardness").unwrap().details.dynamics.iter().find(|d| d.setting.id == "hardness@pressure").unwrap();
+    let pressure = session.state().tool_settings.iter().find(|s| s.id == "flow").unwrap().details.dynamics.iter().find(|d| d.setting.id == "flow@pressure").unwrap();
     assert!((pressure.setting.value - 0.37).abs() < 0.001);
     assert!(click(&mut host, point, 9).consumed && host.ime_state().enabled);
     host.key_event(&key(0x39, "9"), 11);
@@ -2405,7 +2405,6 @@ fn photo_inline_number_rows_reserve_natural_captions_full_units_and_bar_sliders(
     for (id, label, value, unit) in [
         ("size", "Brush size", "18 px", " px"),
         ("flow", "Strength", "100 %", " %"),
-        ("hardness", "Hardness", "96 %", " %"),
         ("smoothing_strength", "Smoothing", "10", ""),
     ] {
         let find = |suffix: &str| {

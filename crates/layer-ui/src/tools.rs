@@ -417,40 +417,124 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::CloneStamp, MessageId::BRUSH_PRESET_CLONE_STAMP, ToolGroup::Retouch),
 ];
 
-pub(crate) fn control_profile(id: u32) -> Option<&'static crate::tool_settings::profiles::ControlProfile> {
-    use crate::tool_settings::profiles::*;
+pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> &'static crate::tool_settings::profiles::ControlProfile {
+    use crate::tool_settings::profiles::{self, ControlProfile};
+    use crate::tool_settings::{TAPER as T, chisel};
     use DefaultBrushPreset::*;
-    Some(match preset(id).ok()? {
-        Smudge | SoftBlender | NaturalBlender | BlendingStump | Tissue | CharcoalPalmRub => &SOFT,
-        Blur => &BLUR,
-        GrainyBlender => &GRAINY,
-        BristleBlender => &BRISTLE,
-        BlendingKnife => &KNIFE,
-        TextureBlender => &TEXTURE,
-        TexturedSmear | StreakySmear => &SMEAR,
-        CanvasSmear => &WEAVE_SMEAR,
-        HueBlender => &HUE,
-        WetBlender | SplitPickup => &WET,
-        ColorMixer => &COLOR_MIXER,
-        PainterlyBlender => &PAINTERLY,
-        CombBlender => &COMB,
-        ScatterBlender => &SCATTER,
-        Sharpen => &SHARPEN,
-        Marbling => &MARBLING,
-        CrystalBlender => &CRYSTAL,
-        DitherBlender => &DITHER,
-        _ => return None,
-    })
-}
+    use layer_core::{BlenderKind, BrushExecution};
 
-pub(crate) fn control_profile_for(id: u32, brush: &BrushSnapshot) -> Option<&'static crate::tool_settings::profiles::ControlProfile> {
-    let base = preset(id).ok()?;
-    if crate::BrushType::of(&defaults(base)) == crate::BrushType::of(brush) {
-        control_profile(id)
-    } else if crate::BrushType::of(brush) == Some(crate::BrushType::Blender) {
-        Some(&crate::tool_settings::profiles::SOFT)
-    } else {
-        None
+    macro_rules! p {
+        ($primary:expr, $panel:expr) => {
+            &ControlProfile { primary: $primary, panel: $panel, sections: &[] }
+        };
+    }
+
+    if brush.execution == BrushExecution::Liquify {
+        return profiles::for_liquify(brush.deform.mode);
+    }
+    let matched = preset(id).ok().filter(|&base| {
+        let base_brush = defaults(base);
+        crate::BrushType::of(&base_brush) == crate::BrushType::of(brush) && base_brush.execution == brush.execution
+    });
+    if brush.execution == BrushExecution::Smudge {
+        return match (brush.blender.kind, matched) {
+            (BlenderKind::Soft, Some(GrainyBlender)) => &profiles::BLENDER_GRAINY,
+            (BlenderKind::Soft, Some(CharcoalPalmRub)) => &profiles::CHARCOAL_PALM_RUB,
+            (kind, _) => profiles::for_blender(kind),
+        };
+    }
+    if let Some(base) = matched {
+        let wc = || if chisel(brush) { &profiles::WATERCOLOR_CHISEL } else { &profiles::WATERCOLOR_ROUND };
+        return match base {
+            Pencil | GrainPencil | Woodless | ColorLead => &profiles::DRY_PENCIL,
+            Mechanical => p!(&["smoothing_strength"], &["grain_depth", "material_hardness", T]),
+            PointyPencil => p!(&["smoothing_strength", "grain_depth"], &["material_hardness", T]),
+            Sketcher => p!(&["grain_depth", "smoothing_strength"], &["angle", "grain_scale", T]),
+            GPen | MaruPen | KaburaPen | Monoline => &profiles::LINE_PEN,
+            RoughGPen => p!(&["smoothing_strength"], &["breakup", "breakup_speed", T]),
+            BlottyInk => p!(&["edge_roughness", "smoothing_strength"], &["edge_size", T]),
+            FountainPen | AntiquePen => &profiles::STUB_PEN,
+            CalligraphyPen => p!(&["angle", "roundness"], &[T]),
+            Fude => p!(&["smoothing_strength"], &["roundness", "opacity", T]),
+            FlyingWhite => p!(&["breakup", "smoothing_strength"], &["breakup_speed", "roundness", "opacity", T]),
+            WetInk => p!(&["smoothing_strength", "hardness"], &["opacity", T]),
+            BlottyInkFlooded => p!(&["edge_roughness", "edge_size"], &["size_jitter", "opacity", T]),
+            Chisel => p!(&["angle", "roundness"], &["grain_depth", "opacity"]),
+            BulletTip => p!(&["smoothing_strength"], &["opacity"]),
+            BrushNib | PaintMarker => &profiles::TEXTURED_MARKER,
+            DryChiselMarker => p!(&["angle", "grain_depth"], &["roundness", "opacity", "breakup", "breakup_speed"]),
+            PermanentFineMarker => p!(&["smoothing_strength"], &["opacity", T]),
+            PaintMarkerChisel => p!(&["angle", "roundness"], &["opacity"]),
+            Charcoal | DeepCharcoal | LightCharcoal | Chalk | Crayon => &profiles::DRY_BLOCK,
+            Smoky | PowderPastel => &profiles::POWDER_CAKE,
+            CharcoalDust | PastelStipple => &profiles::DRY_STIPPLE,
+            CharcoalPencil | PastelPencil => &profiles::DRY_LINER,
+            PastelBlock => p!(&["grain_depth", "angle"], &["material_hardness", "roundness", "opacity"]),
+            OilStick => p!(&["pull", "grain_depth"], &["charge", "opacity"]),
+            WatercolorWash | InkWash | FlatWash | Filbert => wc(),
+            WetWatercolor => p!(&["water_load", "watercolor_edge_softness"], &["pull", "watercolor_capacity", "watercolor_character_scale"]),
+            Mop | Charger => &profiles::WATERCOLOR_RESERVOIR,
+            WatercolorDetail | Rigger => &profiles::WATERCOLOR_LINER,
+            WatercolorGlaze => p!(&["water_load", "pull"], &["watercolor_edge_softness", "watercolor_capacity", "watercolor_character_scale"]),
+            DryBrush => p!(&["water_load", "watercolor_character_scale"], &["pull", "watercolor_edge_softness", "watercolor_capacity"]),
+            ClearWater => p!(&["water_load", "pull"], &["watercolor_edge_softness", "watercolor_capacity"]),
+            LiftingBrush => p!(&["pull", "water_load"], &["watercolor_edge_softness", "watercolor_capacity"]),
+            Bright => p!(&["pull", "angle"], &["charge", "attack", "roundness"]),
+            AcrylicRound => p!(&["pull", "charge"], &["attack", "charge_depletion"]),
+            GouacheFlat | Scrub | SoftLayeredGouache => &profiles::GOUACHE_BODY,
+            Spotter => p!(&["pull", "smoothing_strength"], &["charge", "attack"]),
+            TeaGouacheWash | CoffeeGouacheWash => &profiles::GOUACHE_WASH,
+            DoubleLoadedAcrylicFlat => p!(&["second_strength", "pull"], &["angle", "grain_depth", "charge"]),
+            ScatteredGouache => p!(&["scatter_across", "spacing"], &["grain_depth", "size_jitter", "rotation_jitter"]),
+            AcrylicFan => p!(&["angle", "grain_depth"], &["roundness", "spacing"]),
+            HogFlat | Mongoose | AllaPrima => &profiles::LOADED_OIL,
+            Scumble => p!(&["grain_depth", "angle"], &["spacing", "opacity"]),
+            PaintingKnife => p!(&["angle", "pull"], &["roundness", "charge", "grain_depth"]),
+            BristleDab => p!(&["spacing", "pull"], &["size_jitter", "rotation_jitter", "charge", "grain_depth"]),
+            OilFineRound => p!(&["pull", "smoothing_strength"], &["charge", "attack", "grain_depth"]),
+            OilGlaze => p!(&["dilution", "pull"], &["grain_depth", "charge", "opacity"]),
+            LeanOilWash => p!(&["angle", "grain_depth"], &["opacity", "roundness"]),
+            Eraser | HardEraser | SoftEraser | CloneStamp | HealingBrush | SpotHealingBrush => &profiles::HARDNESS_OPACITY,
+            Airbrush => p!(&["hardness"], &["timed_emission", "opacity", "roundness", T]),
+            SprayCan => p!(&["spacing", "timed_emission"], &["grain_depth", "scatter_across"]),
+            InkSplash | Spatter | HeavySplash | FlicksFlecks | ToothbrushSpray => &profiles::SCATTER_SPRAY,
+            SeaSponge => p!(&["spacing", "size_jitter"], &["scatter_across", "grain_depth", "rotation_jitter"]),
+            MistyGrain => p!(&["grain_depth", "spacing"], &["timed_emission", "opacity", "grain_scale", T]),
+            FineDaggerAirbrush => p!(&["hardness", "smoothing_strength"], &["opacity", T]),
+            TexturedSmear => p!(&["pull", "grain_depth"], &["grain_scale", "spacing"]),
+            CanvasSmear => p!(&["pull", "grain_depth"], &["grain_scale", "hardness"]),
+            StreakySmear => p!(&["pull", "angle"], &["roundness", "spacing"]),
+            WetBlender => &profiles::WET_BLENDER,
+            ColorMixer => &profiles::COLOR_MIXER,
+            SplitPickup => &profiles::SPLIT_PICKUP,
+            ShadingPencil => p!(&["grain_depth", "material_hardness"], &[T]),
+            RealisticPen | BrushedInk => p!(&["hardness"], &[T]),
+            Marker => p!(&["hardness"], &["roundness", "angle", T]),
+            Paintbrush | DualTexture => p!(&["hardness"], &["grain_depth"]),
+            OpaqueGouache => p!(&["pull", "grain_depth"], &[]),
+            Spray => p!(&["hardness"], &["count", "scatter_across"]),
+            MultiplyGlaze | TexturedFlat | DryScumble | TransparentGlaze => p!(&["hardness"], &[]),
+            BristlePaintbrush => &profiles::BRISTLE_CONTACT,
+            WetRound | LoadedOil | PaletteKnife | MixingBrush => &profiles::GENERIC_WET,
+            Smudge | SoftBlender | Blur | BristleBlender | GrainyBlender | ScatterBlender
+            | PainterlyBlender | CrystalBlender | Marbling | CombBlender | DitherBlender
+            | BlendingKnife | Sharpen | TextureBlender | HueBlender | BlendingStump
+            | Tissue | NaturalBlender | CharcoalPalmRub | LiquifyPush | LiquifyTwirl
+            | LiquifyTwirlClockwise | LiquifyPinch | LiquifyExpand | LiquifyCrystals
+            | LiquifyEdge | LiquifyReconstruct => unreachable!(),
+        };
+    }
+
+    match crate::BrushType::of(brush) {
+        Some(crate::BrushType::DryMedia) => &profiles::DRY_PENCIL,
+        Some(crate::BrushType::Ink) => &profiles::LINE_PEN,
+        Some(crate::BrushType::Bristle) => &profiles::BRISTLE_CONTACT,
+        Some(crate::BrushType::WetPaint) => &profiles::GENERIC_WET,
+        Some(crate::BrushType::Watercolor) if chisel(brush) => &profiles::WATERCOLOR_CHISEL,
+        Some(crate::BrushType::Watercolor) => &profiles::WATERCOLOR_ROUND,
+        Some(crate::BrushType::Stamp) if brush.tip.is_mask() => &profiles::GENERIC_MASK_STAMP,
+        Some(crate::BrushType::Stamp) | None => &profiles::HARDNESS_OPACITY,
+        Some(crate::BrushType::Blender | crate::BrushType::Liquify) => unreachable!(),
     }
 }
 
@@ -2719,13 +2803,29 @@ mod tests {
             defaults(DefaultBrushPreset::InkWash).execution,
             layer_core::BrushExecution::Watercolor
         );
-        for (preset, execution, profile) in [
-            (DefaultBrushPreset::SplitPickup, layer_core::BrushExecution::Wet, &crate::tool_settings::profiles::WET),
-            (DefaultBrushPreset::CharcoalPalmRub, layer_core::BrushExecution::Smudge, &crate::tool_settings::profiles::SOFT),
+        for (preset, execution, primary, panel) in [
+            (
+                DefaultBrushPreset::SplitPickup,
+                layer_core::BrushExecution::Wet,
+                &["pull", "average_pickup"][..],
+                &["angle", "dilution", "roundness"][..],
+            ),
+            (
+                DefaultBrushPreset::CharcoalPalmRub,
+                layer_core::BrushExecution::Smudge,
+                &["pull", "spread"][..],
+                &["grain_depth", "hardness"][..],
+            ),
         ] {
-            assert_eq!(defaults(preset).execution, execution, "{preset:?}");
-            assert!(control_profile(preset as u32).is_some_and(|p| p.0.iter().map(|c| c.setting).eq(profile.0.iter().map(|c| c.setting))), "{preset:?}");
+            let brush = defaults(preset);
+            assert_eq!(brush.execution, execution, "{preset:?}");
+            let profile = control_profile_for(preset as u32, &brush);
+            assert_eq!((profile.primary, profile.panel), (primary, panel), "{preset:?}");
         }
+        let converted = crate::brush_settings::rebase_brush_for_type(&defaults(DefaultBrushPreset::SplitPickup), crate::BrushType::DryMedia);
+        let converted_profile = control_profile_for(DefaultBrushPreset::SplitPickup as u32, &converted);
+        assert_eq!(converted_profile.primary, ["grain_depth", "material_hardness"]);
+        assert_eq!(converted_profile.panel, ["opacity", crate::tool_settings::TAPER]);
 
         let memory = ToolMemory::default();
         let resolved = crate::brush_library::ResolvedLibrary::of(&memory);

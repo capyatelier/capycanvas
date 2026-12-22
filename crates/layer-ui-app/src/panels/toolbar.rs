@@ -1548,13 +1548,13 @@ mod tests {
         host.set_reduced_motion(true);
         for dark in [false, true] {
             sync(&mut s, &mut host, vp, dark);
-            let hardness_r = find_bar_slider(&host, Panel::Commands, "hardness").expect("Photo Commands mounts Style A Bar hardness slider");
-            assert!(hardness_r.width >= 100.0 && (hardness_r.height - 26.0).abs() < 1.0, "Style A height 26px dark={dark}: {hardness_r:?}");
+            let smoothing_r = find_bar_slider(&host, Panel::Commands, "smoothing_strength").expect("Photo Commands mounts Style A Bar smoothing slider");
+            assert!(smoothing_r.width >= 100.0 && (smoothing_r.height - 26.0).abs() < 1.0, "Style A height 26px dark={dark}: {smoothing_r:?}");
         }
 
-        let hardness_r = find_bar_slider(&host, Panel::Commands, "hardness").unwrap();
-        let mid_y = hardness_r.y + hardness_r.height * 0.5;
-        let x0 = hardness_r.x + hardness_r.width * 0.25;
+        let smoothing_r = find_bar_slider(&host, Panel::Commands, "smoothing_strength").unwrap();
+        let mid_y = smoothing_r.y + smoothing_r.height * 0.5;
+        let x0 = smoothing_r.x + smoothing_r.width * 0.25;
         let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [x0, mid_y], vp, 100_000_000));
         let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [x0, mid_y], vp, 110_000_000));
         assert!(down.into_ui_actions().chain(up.into_ui_actions()).any(|a| matches!(
@@ -1572,7 +1572,7 @@ mod tests {
         )), "double click on Photo Tool Options bar slider resets via Toolbar ControlInput");
 
         let readout_r = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
-            let (Panel::Commands, PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("hardness"), bar_track: Some(_), .. }) =
+            let (Panel::Commands, PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("smoothing_strength"), bar_track: Some(_), .. }) =
                 host.latest_layout().parts.panel(*hit)? else { return None };
             Some(*rect)
         }).expect("Photo Commands bar slider readout carries bar_track");

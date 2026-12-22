@@ -1644,7 +1644,7 @@ mod tests {
         let (mut s, mut host) = build_host();
         let mut snapshot = Arc::new(snapshot_of(&mut s));
         for (revision, action) in [UiAction::Invoke { command: CommandId::Pen },
-            UiAction::SetToolSetting { id: "hardness".into(), value: 0.2 },
+            UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.5 },
             UiAction::SetToolSetting { id: "size".into(), value: 40. },
             UiAction::SetToolSetting { id: "flow".into(), value: 0.3 }].into_iter().enumerate() {
             let change = s.dispatch(action).unwrap();
@@ -1653,7 +1653,7 @@ mod tests {
         host.update_snapshot(snapshot.clone(), 20);
         host.build_scene([1440.0, 2400.0], 1.0, Some(true), 20);
         let resets: Vec<_> = snapshot.tool_panel.numbers().filter_map(|n| n.reset.as_ref().map(|reset| (n.setting.id, reset))).collect();
-        assert_eq!(resets.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ["hardness"]);
+        assert_eq!(resets.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ["smoothing_strength"]);
         let reset = snapshot.controls.wrap_action(layer_ui::ControlSurface::ToolPanel, resets[0].1.action.clone()).unwrap();
         let dot = host.latest_layout().hits.iter().find_map(|(r, hit)| host.latest_layout().parts
             .with_panel(*hit, |p, part| (p == Panel::ToolSettings && part.button_action() == Some(&reset)).then_some(*r)).flatten())
@@ -5186,9 +5186,9 @@ mod tests {
         };
 
         for (label, vp, preset, expected_before) in [
-            ("phone pen", [390.0f32, 844.0], DefaultBrushPreset::GPen, "hardness"),
+            ("phone pen", [390.0f32, 844.0], DefaultBrushPreset::GPen, "smoothing_strength"),
             ("phone blender", [390.0, 844.0], DefaultBrushPreset::Smudge, "pull"),
-            ("desktop pen", [1400.0, 900.0], DefaultBrushPreset::GPen, "hardness"),
+            ("desktop pen", [1400.0, 900.0], DefaultBrushPreset::GPen, "smoothing_strength"),
             ("desktop blender", [1400.0, 900.0], DefaultBrushPreset::Smudge, "pull"),
         ] {
             let phys = vp.map(|v| v as u32);

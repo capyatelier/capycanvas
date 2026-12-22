@@ -230,7 +230,7 @@ fn toolbar_options_follow_tools_and_preserve_completion_actions() {
     use layer_core::DefaultBrushPreset as P;
     for (preset, primary) in [
         (P::Pencil, vec!["size", "flow", "grain_depth", "material_hardness"]),
-        (P::GPen, vec!["size", "flow", "hardness"]),
+        (P::GPen, vec!["size", "flow", "smoothing_strength"]),
         (P::BristlePaintbrush, vec!["size", "flow", "bristle_load", "bristle_scale"]),
         (P::WetRound, vec!["size", "flow", "paint", "pull"]),
         (P::WatercolorWash, vec!["size", "watercolor_strength", "water_load"]),
@@ -373,10 +373,15 @@ fn toolbar_dry_settings_preserve_writing_size_and_default_pose_footprints() {
         s.dispatch(UiAction::SelectBrush {id:preset as u32}).unwrap();
         let fields=&s.state().tool_settings;
         let ids=fields.iter().map(|f|f.id).filter(|id| !crate::tool_settings::editor_only(id)).collect::<Vec<_>>();
-        assert_eq!(ids,["size","flow","grain_depth","material_hardness","smoothing_strength","angle","opacity"],"{preset:?}");
-        assert!(fields[..5].iter().all(|f|f.group_id.is_empty() && f.group.is_empty()));
-        assert_eq!(fields[4].label.as_ref(),"Smoothing");
-        assert_eq!(fields.iter().find(|f|f.id=="angle").unwrap().group_id,MessageId::TOOL_SETTING_GROUP_TIP.key());
+        let (expected_ids, ungrouped, angle_group) = match preset {
+            P::PointyPencil => (["size","flow","smoothing_strength","grain_depth","angle","material_hardness","opacity"], 4, MessageId::TOOL_SETTING_GROUP_TIP.key()),
+            P::PastelBlock => (["size","flow","grain_depth","angle","smoothing_strength","material_hardness","opacity"], 5, ""),
+            _ => (["size","flow","grain_depth","material_hardness","smoothing_strength","angle","opacity"], 5, MessageId::TOOL_SETTING_GROUP_TIP.key()),
+        };
+        assert_eq!(ids,expected_ids,"{preset:?}");
+        assert!(fields[..ungrouped].iter().all(|f|f.group_id.is_empty() && f.group.is_empty()),"{preset:?}");
+        assert_eq!(fields.iter().find(|f|f.id=="smoothing_strength").unwrap().label.as_ref(),"Smoothing");
+        assert_eq!(fields.iter().find(|f|f.id=="angle").unwrap().group_id,angle_group,"{preset:?}");
         assert_eq!(fields.iter().find(|f|f.id=="opacity").unwrap().group_id,MessageId::TOOL_SETTING_GROUP_BLENDING.key());
         assert_eq!(fields.iter().find(|f|f.id=="angle").unwrap().label.as_ref(),"Tip angle");
         assert_eq!(fields.iter().find(|f|f.id=="grain_depth").unwrap().numeric.max,2.);

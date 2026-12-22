@@ -328,44 +328,12 @@ impl Definition {
 const WATERCOLOR_HIDDEN: [&str; 9] =
     ["flow", "opacity", "dilution", "paint", "spacing", "size_jitter", "rotation_jitter", "hardness", "watercolor_character"];
 
-fn chisel(brush: &BrushSnapshot) -> bool {
+pub(crate) fn chisel(brush: &BrushSnapshot) -> bool {
     matches!(brush.shape.watercolor_tip, WatercolorTip::Flat | WatercolorTip::Filbert)
 }
 
 pub(super) fn texture_strength_control() -> NumericControl {
     NumericControl { max: 2., soft_max: 2., ..NumericControl::percent() }
-}
-
-fn mask_primary(brush: &BrushSnapshot) -> &'static [&'static str] {
-    if brush.wet_mix.pull > 0.0 {
-        &["pull", "grain_depth"]
-    } else if brush.grain.as_ref().is_some_and(|grain| grain.depth > 0.0) {
-        &["grain_depth"]
-    } else if brush.path.jitter_across > 0.0 {
-        &["scatter_across", "spacing"]
-    } else if brush.spacing >= 0.15 {
-        &["spacing"]
-    } else {
-        &[]
-    }
-}
-
-fn default_primary(brush: &BrushSnapshot) -> &'static [&'static str] {
-    if brush.contact.is_some_and(|c| c.dry.is_some()) {
-        &["grain_depth", "material_hardness"]
-    } else if brush.contact.is_some_and(|c| c.bristles.is_some()) {
-        &["bristle_load", "bristle_scale"]
-    } else {
-        match brush.execution {
-            BrushExecution::Wet => &["paint", "pull"],
-            BrushExecution::Watercolor if chisel(brush) => &["water_load", "angle"],
-            BrushExecution::Watercolor => &["water_load"],
-            BrushExecution::Smudge => &["pull", "spread"],
-            BrushExecution::Liquify => &[],
-            _ if brush.tip.is_mask() => mask_primary(brush),
-            _ => &["hardness"],
-        }
-    }
 }
 
 pub(crate) const LOG_SLIDER_OFFSET: f64 = 0.00886269125382811;
@@ -1162,10 +1130,7 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
     ) {
         return true;
     }
-    if default_primary(brush).contains(&id) {
-        return true;
-    }
-    crate::tools::control_profile_for(preset, brush).is_some_and(|p| p.primary().any(|primary| primary == id))
+    crate::tools::control_profile_for(preset, brush).primary_rank(id).is_some()
 }
 
 pub(crate) fn is_in_use(id: &str, brush: &BrushSnapshot) -> bool {
@@ -1391,16 +1356,15 @@ pub(crate) fn readable(id: &str) -> bool {
 }
 
 pub(crate) fn ring_defaults(preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
-    let shown = |id: &&str| controls.iter().any(|c| c.id == *id);
-    let mut ids: Vec<&'static str> = if let Some(profile) = crate::tools::control_profile_for(preset, brush) {
-        profile.primary().filter(shown).collect()
-    } else if brush.execution == BrushExecution::Liquify {
-        ["momentum", "distortion"].into_iter().find(shown).into_iter().collect()
-    } else {
-        default_primary(brush).iter().copied().filter(shown).collect()
-    };
-    if ids.is_empty() && shown(&"smoothing_strength") {
-        ids.push("smoothing_strength");
+    let profile = crate::tools::control_profile_for(preset, brush);
+    let offered = |id: &str| shown(controls, id).map(|setting| setting.id);
+    let mut ids: Vec<&'static str> = profile.primary.iter().filter_map(|&id| offered(id)).collect();
+    if ids.is_empty()
+        && let Some(id) = profile.panel.iter().copied().filter(|&id| id != TAPER)
+            .chain(["smoothing_strength", "opacity"])
+            .find_map(offered)
+    {
+        ids.push(id);
     }
     ids
 }
@@ -1556,27 +1520,16 @@ pub(crate) fn always_in_panel(id: &str) -> bool {
 }
 
 pub(crate) fn panel_defaults(preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
-    use layer_core::DefaultBrushPreset::*;
+    let profile = crate::tools::control_profile_for(preset, brush);
     let mut ids = ring_defaults(preset, brush, controls);
-    let mut add = |id: &'static str| {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    };
-    if let Ok(kind) = crate::tools::preset(preset) {
-        if matches!(crate::tools::group(preset), crate::ToolGroup::Pen | crate::ToolGroup::Pencil) && can_taper(brush) {
-            add(TAPER);
-        }
-        let extra: &[&str] = match kind {
-            CalligraphyPen | Marker => &["roundness", "angle"],
-            Paintbrush | DualTexture | OpaqueGouache => &["grain_depth"],
-            Spray => &["count", "scatter_across"],
-            _ => &[],
+    for &id in profile.panel {
+        let resolved = if id == TAPER {
+            can_taper(brush).then_some(TAPER)
+        } else {
+            shown(controls, id).map(|setting| setting.id)
         };
-        for &id in extra {
-            if let Some(setting) = shown(controls, id) {
-                add(setting.id);
-            }
+        if let Some(id) = resolved && !ids.contains(&id) {
+            ids.push(id);
         }
     }
     ids
@@ -2036,7 +1989,6 @@ pub(crate) fn applicable(preset: u32, brush: &BrushSnapshot, localizer: &Localiz
 
 fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bool) -> Vec<ToolSetting> {
     let profile = crate::tools::control_profile_for(preset, brush);
-    let primary = default_primary(brush);
     let mut controls = DEFINITIONS
         .iter()
         .enumerate()
@@ -2046,19 +1998,14 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             if brush.is_stamp() && is_stamp_mixing_setting(d.id) && !paints_color_for(preset, brush)
                 && !(d.id == "pull" && brush.moves_paint_only()) { return None; }
             let value = d.get(brush)?;
-            let placement = profile.and_then(|profile| profile.placement(d.id));
             let rank = match d.id {
                 "size" => Some(0),
                 "flow" | "strength" | "watercolor_strength" => Some(1),
-                id => if profile.is_some() {
-                    placement.and_then(|(i, place)| matches!(place, profiles::Placement::Primary).then_some(i + 2))
-                } else { primary.iter().position(|&p| p == id).map(|i| i + 2) },
+                id => profile.primary_rank(id).map(|i| i + 2),
             };
-            let group = if rank.is_some() { None } else { match placement {
-                Some((_, profiles::Placement::Section(group))) => Some(group),
-                _ => d.group,
-            } };
-            let order = rank.map_or((1, group_order(group.map_or("", MessageId::key)), placement.map_or(index, |(i, _)| i)),
+            let section = profile.section(d.id);
+            let group = if rank.is_some() { None } else { section.map(|(_, g)| g).or(d.group) };
+            let order = rank.map_or((1, group_order(group.map_or("", MessageId::key)), section.map_or(index, |(i, _)| i)),
                 |rank| (0, rank, 0));
             let id = row(d.id);
             let numeric = d.numeric(brush);
@@ -2322,48 +2269,88 @@ mod tests {
 
     #[test]
     fn blender_profiles_reference_unique_bound_settings() {
-        for choice in crate::brush_catalog() {
-            let profile = crate::tools::control_profile(choice.id);
-            let brush = default_brush(crate::preset(choice.id).unwrap());
-            let blends = crate::tools::tool(choice.id) == crate::Tool::Blend || crate::BrushType::of(&brush) == Some(crate::BrushType::Blender);
-            assert_eq!(profile.is_some(), blends, "{}", choice.label);
-            if let Some(profile) = profile {
-                let mut ids = std::collections::HashSet::new();
-                for control in profile.0 {
-                    assert!(ids.insert(control.setting), "{} repeats {}", choice.label, control.setting);
-                    assert!(value(&brush, control.setting).is_some(), "{} has no {} binding", choice.label, control.setting);
+        let english = Localizer::shared(UiLanguage::English);
+        for preset in DefaultBrushPreset::ALL {
+            let id = preset as u32;
+            let brush = default_brush(preset);
+            let profile = crate::tools::control_profile_for(id, &brush);
+            let offered: std::collections::HashSet<&str> = controls(id, &brush, &english).into_iter().map(|c| c.id).collect();
+            assert!(!profile.primary.is_empty(), "{preset:?} has no primaries");
+            assert!(profile.primary.len() <= crate::MAX_RING_SETTINGS, "{preset:?}");
+            if !crate::tools::is_retired(id) {
+                assert!(profile.primary.len() <= 2, "{preset:?} has >2 primaries: {:?}", profile.primary);
+            }
+            let mut ids = std::collections::HashSet::new();
+            for &setting in profile.primary {
+                assert!(setting != TAPER, "{preset:?} primary cannot contain taper");
+                assert!(ids.insert(setting), "{preset:?} repeats primary {setting}");
+                assert!(offered.contains(setting), "{preset:?} primary {setting} is not offered");
+                assert!(value(&brush, setting).is_some(), "{preset:?} has no {setting} binding");
+            }
+            for &setting in profile.panel {
+                assert!(ids.insert(setting), "{preset:?} repeats {setting}");
+                if setting == TAPER {
+                    assert!(can_taper(&brush), "{preset:?} panel lists taper without support");
+                } else {
+                    assert!(offered.contains(setting), "{preset:?} panel {setting} is not offered");
+                    assert!(value(&brush, setting).is_some(), "{preset:?} has no {setting} binding");
                 }
-                assert!(profile.primary().count() <= crate::MAX_RING_SETTINGS);
+            }
+            let mut section_ids = std::collections::HashSet::new();
+            for &(setting, _) in profile.sections {
+                assert!(section_ids.insert(setting), "{preset:?} repeats section {setting}");
+                assert!(!profile.primary.contains(&setting), "{preset:?} places primary {setting} in section");
+                assert!(value(&brush, setting).is_some(), "{preset:?} section has no {setting} binding");
             }
         }
+    }
+
+    #[test]
+    fn ring_defaults_fall_back_when_primaries_are_unavailable() {
+        let english = Localizer::shared(UiLanguage::English);
+        let airbrush = DefaultBrushPreset::Airbrush as u32;
+        let mut mask_airbrush = default_brush(DefaultBrushPreset::Airbrush);
+        mask_airbrush.tip = BrushTip::Mask(layer_core::AssetId::from(layer_core::ROUGH_BLOB_TIP_ASSET));
+        let ctrl = controls(airbrush, &mask_airbrush, &english);
+        assert_eq!(ring_defaults(airbrush, &mask_airbrush, &ctrl), ["timed_emission"]);
+        let smoothing_and_opacity: Vec<_> = ctrl.iter().filter(|c| matches!(c.id, "smoothing_strength" | "opacity")).cloned().collect();
+        let gpen = DefaultBrushPreset::GPen as u32;
+        let gpen_brush = default_brush(DefaultBrushPreset::GPen);
+        assert_eq!(ring_defaults(gpen, &gpen_brush, &smoothing_and_opacity), ["smoothing_strength"]);
+        let only_opacity: Vec<_> = ctrl.iter().filter(|c| c.id == "opacity").cloned().collect();
+        assert_eq!(ring_defaults(gpen, &gpen_brush, &only_opacity), ["opacity"]);
     }
 
     #[test]
     fn watercolor_shows_focused_controls_and_keeps_hidden_ones_applied() {
         let english = Localizer::shared(UiLanguage::English);
         let dead = ["wet_edge", "edge_width", "wet_flow", "dry_flow", "distance"];
-        for preset in [
-            DefaultBrushPreset::WatercolorWash,
-            DefaultBrushPreset::Mop,
-            DefaultBrushPreset::WatercolorDetail,
-            DefaultBrushPreset::WetWatercolor,
-            DefaultBrushPreset::FlatWash,
-            DefaultBrushPreset::WatercolorGlaze,
-            DefaultBrushPreset::DryBrush,
-            DefaultBrushPreset::Rigger,
-            DefaultBrushPreset::ClearWater,
-            DefaultBrushPreset::LiftingBrush,
-            DefaultBrushPreset::Filbert,
-            DefaultBrushPreset::Charger,
+        for (preset, expected_ring) in [
+            (DefaultBrushPreset::WatercolorWash, &["water_load"][..]),
+            (DefaultBrushPreset::Mop, &["water_load", "watercolor_capacity"][..]),
+            (DefaultBrushPreset::WatercolorDetail, &["water_load", "smoothing_strength"][..]),
+            (DefaultBrushPreset::WetWatercolor, &["water_load", "watercolor_edge_softness"][..]),
+            (DefaultBrushPreset::FlatWash, &["water_load", "angle"][..]),
+            (DefaultBrushPreset::WatercolorGlaze, &["water_load", "pull"][..]),
+            (DefaultBrushPreset::DryBrush, &["water_load", "watercolor_character_scale"][..]),
+            (DefaultBrushPreset::Rigger, &["water_load", "smoothing_strength"][..]),
+            (DefaultBrushPreset::ClearWater, &["water_load", "pull"][..]),
+            (DefaultBrushPreset::LiftingBrush, &["pull", "water_load"][..]),
+            (DefaultBrushPreset::Filbert, &["water_load", "angle"][..]),
+            (DefaultBrushPreset::Charger, &["water_load", "watercolor_capacity"][..]),
         ] {
             let brush = default_brush(preset);
             let colourless = matches!(preset, DefaultBrushPreset::ClearWater | DefaultBrushPreset::LiftingBrush);
             let chisel = matches!(preset, DefaultBrushPreset::FlatWash | DefaultBrushPreset::Filbert);
-            let shown: Vec<_> = controls(preset as u32, &brush, &english).into_iter().map(|control| control.id).collect();
-            let primary: Vec<_> = ["size", "watercolor_strength", "water_load", "angle"].into_iter()
-                .filter(|id| (*id != "watercolor_strength" || !colourless) && (*id != "angle" || chisel)).collect();
+            let ctrl = controls(preset as u32, &brush, &english);
+            let shown: Vec<_> = ctrl.iter().map(|control| control.id).collect();
+            let mut primary = vec!["size"];
+            if !colourless {
+                primary.push("watercolor_strength");
+            }
+            primary.extend_from_slice(expected_ring);
             assert_eq!(shown[..primary.len()], primary, "{preset:?}");
-            assert_eq!(ring_defaults(preset as u32, &brush, &controls(preset as u32, &brush, &english)), primary[1 + usize::from(!colourless)..], "{preset:?}");
+            assert_eq!(ring_defaults(preset as u32, &brush, &ctrl), expected_ring, "{preset:?}");
             for id in ["pull", "watercolor_character_scale", "watercolor_edge_softness", "watercolor_capacity", "smoothing_strength"] {
                 assert!(shown.contains(&id), "{preset:?} shows {id}");
             }
@@ -2392,6 +2379,17 @@ mod tests {
                 assert_eq!(updated.shape.watercolor_tip, tip);
             }
         }
+        let flat_id = DefaultBrushPreset::FlatWash as u32;
+        let flat = default_brush(DefaultBrushPreset::FlatWash);
+        let as_rigger = edit(&flat, "watercolor_tip", f32::from(WatercolorTip::Rigger as u8), &english).unwrap();
+        let rigger_ctrl = controls(flat_id, &as_rigger, &english);
+        assert!(!rigger_ctrl.iter().any(|c| c.id == "angle"));
+        assert_eq!(ring_defaults(flat_id, &as_rigger, &rigger_ctrl), ["water_load"]);
+        assert!(!panel_defaults(flat_id, &as_rigger, &rigger_ctrl).contains(&"roundness"));
+        let back_flat = edit(&as_rigger, "watercolor_tip", f32::from(WatercolorTip::Flat as u8), &english).unwrap();
+        let flat_ctrl = controls(flat_id, &back_flat, &english);
+        assert_eq!(ring_defaults(flat_id, &back_flat, &flat_ctrl), ["water_load", "angle"]);
+        assert!(panel_defaults(flat_id, &back_flat, &flat_ctrl).contains(&"roundness"));
         for preset in [DefaultBrushPreset::WetRound, DefaultBrushPreset::Smudge] {
             assert!(color_mixing_visible(&default_brush(preset)), "{preset:?} keeps Color mixing");
             assert!(!choice("watercolor_tip").unwrap().applies(&default_brush(preset)));
