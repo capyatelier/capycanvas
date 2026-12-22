@@ -22,8 +22,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   wide at Small tiles, widening by scaled icon and padding deltas for larger
   opener tiles and clamped to the window, full usable height, anchored with its
   connector to the opener) and the non-modal floating window
-  (`DialogIntent::canvas_panel(false)`, 560 px wide with 18 px `SURFACE_RADIUS`
-  corners, a 176 px sidebar, a 384 px settings column and no footer). Edits apply live. The floating Brushes
+  (`DialogIntent::canvas_panel(false)`, drawn at the Medium tile drawer's scale,
+  `DrawerScale::dialog()`: 596 px wide and up to 930 px tall within the window,
+  with 39 px corners, a 204 px sidebar of 54 px rows and no footer). Edits apply live. The floating Brushes
   window opens through the **Brushes…** command. Both pages and both hosts share
   one [glass](panel-transparency.md) surface with no sidebar fill, no vertical
   divider and no line under the header, and their pages slide side by side on it; only the selected row is highlighted, and scrolled rows fade out under
@@ -55,7 +56,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   Duplicate, Export… and Delete Set for own sets), matching long press and
   right-click, with inline rename in place on the set row; rows reorder without
   handles (plain drag with a mouse, hold-then-drag on touch and pen, stationary
-  hold opens the row menu). An 84 px preview strip spans the panel under the
+  hold opens the row menu). A preview strip (`DrawerScale::brush_preview_height`,
+  81 px in the floating window, 64 px unscaled) spans the panel under the
   header on the Settings page, with the quiet **Draw on the canvas to try** hint
   at the top left and the compact **Update last stroke** checkbox (or its status)
   at the bottom right of the strip (absent on the Brushes page);
@@ -235,7 +237,7 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   Phones present a narrow sheet (about 45% height in portrait, narrow side sheet
   in landscape) so the canvas stays drawable beside or above it, and switching
   between Library and Settings keeps the same drawer open.
-- **Preview strip.** The 84 px strip under the title bar has a soft tint of the
+- **Preview strip.** The strip under the title bar has a soft tint of the
   panel and no border. It renders the brush rows' sample stroke
   (`swatch_stroke`) in the rows' ink, or in its own colors for a brush that
   previews in color, at the brush's preview size through the brush preview

@@ -1933,7 +1933,9 @@ fn floating_brush_settings_places_drags_persists_per_workspace_and_adapts_to_nar
     let initial = s.state.brush_settings.clone().unwrap();
     assert_eq!(initial.dialog, crate::DialogIntent::canvas_panel(false));
     assert!(initial.available && !initial.narrow && !initial.phone);
-    assert_eq!((initial.bounds.width, initial.bounds.height), (crate::BRUSH_SETTINGS_WIDTH, crate::BRUSH_SETTINGS_HEIGHT));
+    let dialog = crate::DrawerScale::dialog();
+    assert_eq!((initial.tile_scale, initial.bounds.width), (Some(dialog.factor()), dialog.brush_drawer_width()));
+    assert!(initial.bounds.height > crate::BRUSH_SETTINGS_HEIGHT && initial.bounds.height <= dialog.brush_dialog_height(), "{:?}", initial.bounds);
     let work_area = s.layout([1440., 900.]).work_area;
     assert!(initial.bounds.y >= work_area.y, "opens below header bar: {:?} vs {:?}", initial.bounds, work_area);
 
@@ -1962,11 +1964,11 @@ fn floating_brush_settings_places_drags_persists_per_workspace_and_adapts_to_nar
     assert!(s.command(CommandId::EditBrush).enabled, "F5 can still close the shrunk panel");
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
     let expanded = s.state.brush_settings.as_ref().unwrap();
-    assert!(expanded.available && (expanded.bounds.height - crate::BRUSH_SETTINGS_HEIGHT).abs() <= 1.);
+    assert!(expanded.available && (expanded.bounds.height - initial.bounds.height).abs() <= 1.);
 
     s.set_viewport([580., 800.], [580, 800]).unwrap();
     let narrow = s.state.brush_settings.as_ref().unwrap();
-    assert!(narrow.narrow && !narrow.phone, "narrow free width switches sidebar to chip row: {narrow:?}");
+    assert!(narrow.narrow && !narrow.phone && narrow.tile_scale.is_none(), "narrow free width switches sidebar to chip row: {narrow:?}");
 
     s.set_viewport([412., 880.], [412, 880]).unwrap();
     assert!(s.state.brush_settings.is_none(), "crossing desktop-to-phone breakpoint cancels floating Brush Settings");
@@ -2996,10 +2998,10 @@ fn brush_settings_opens_centered_on_canvas_first_time_and_honors_saved_position(
     use crate::BrushSettingsAction;
     let mut s = session(Platform::Gtk);
     s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
-    s.set_viewport([1440., 900.], [1440, 900]).unwrap();
+    s.set_viewport([1440., 1200.], [1440, 1200]).unwrap();
     assert!(s.state.workspace.layout.brush_settings_position.is_none());
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
-    let canvas = s.layout([1440., 900.]).work_area;
+    let canvas = s.layout([1440., 1200.]).work_area;
     let bounds = s.state.brush_settings.as_ref().unwrap().bounds;
     let expected_x = (canvas.x + (canvas.width - bounds.width) * 0.5).round();
     let expected_y = (canvas.y + (canvas.height - bounds.height) * 0.5).round();

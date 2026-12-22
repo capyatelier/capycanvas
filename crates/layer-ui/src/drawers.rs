@@ -153,6 +153,10 @@ impl DrawerScale {
         Self::from_factor(tile_height / TILE_SIZE)
     }
 
+    pub fn dialog() -> Self {
+        Self::from_tile_height(TileStyle::Medium.size()[1])
+    }
+
     pub const fn factor(self) -> f32 {
         self.0
     }
@@ -199,6 +203,10 @@ impl DrawerScale {
 
     pub fn brush_sidebar_width(self) -> f32 {
         crate::BRUSH_SETTINGS_SIDEBAR_WIDTH + (self.icon_size() - 16.0) + 5.0 * (self.padding() - 8.0)
+    }
+
+    pub fn brush_dialog_height(self) -> f32 {
+        (crate::BRUSH_SETTINGS_HEIGHT * self.0).round()
     }
 
     pub fn brush_drawer_width(self) -> f32 {

@@ -1795,7 +1795,7 @@ fn anchored_brush_drawer_dismissal_changes_by_page_and_escape() {
     assert!(s.state.customization.drawer.is_none());
     let floating = s.state.brush_settings.as_ref().expect("floating brushes window");
     assert!(!floating.anchored);
-    assert_eq!(floating.tile_scale, None);
+    assert_eq!(floating.tile_scale, Some(crate::DrawerScale::dialog().factor()));
     assert_eq!(floating.page, LibraryPage::Library);
     assert!(s.brush_settings.as_ref().unwrap().focused);
 }

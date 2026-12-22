@@ -79,7 +79,6 @@ use layer_ui::{
     LEGACY_CSS_CORNER_FIT, UI_TEXT_PX, squircle_radius,
 };
 
-const ALERT_RADIUS: f32 = squircle_radius(18.0);
 const BODY_LINE_SCALE: f32 = 1.4;
 pub const FLAT_BUTTON_TINT: [f32; 2] = [0.07, 0.16];
 pub const LIST_ROW_TINT: [f32; 2] = [0.04, 0.08];
@@ -1521,7 +1520,7 @@ pub const CAPY_METRICS: CapyMetrics = CapyMetrics::DEFAULT;
 pub struct CapyClass;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapyTextInput { #[default] Field, Page, Alert, Picker, Spin }
+pub enum CapyTextInput { #[default] Field, Page, Alert, Picker, Spin, CommandBar }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CapyButton {
@@ -2572,19 +2571,21 @@ impl TextInputCatalog for CapyTheme {
         let dim = |color: Color| if disabled { color.with_alpha(color.0[3] * f.disabled_opacity) } else { color };
         let dialog = matches!(class, CapyTextInput::Page | CapyTextInput::Alert | CapyTextInput::Picker) || kind == TextFieldKind::Search;
         let fill = match class {
-            CapyTextInput::Field => c.text_input_fill,
+            CapyTextInput::Field | CapyTextInput::CommandBar => c.text_input_fill,
             CapyTextInput::Page => self.page_control_fill(),
             CapyTextInput::Alert => self.dialog_field_fill(),
             CapyTextInput::Picker => self.picker_field_fill(),
             CapyTextInput::Spin => Color::TRANSPARENT,
         };
-        let ink = if matches!(class, CapyTextInput::Field | CapyTextInput::Alert | CapyTextInput::Picker) { c.text } else { c.view_foreground };
+        let ink = if matches!(class, CapyTextInput::Field | CapyTextInput::CommandBar | CapyTextInput::Alert | CapyTextInput::Picker) { c.text } else { c.view_foreground };
         let [red, green, blue] = f.error_color.map(|channel| channel as f32 / 255.0);
         TextInputStyle {
             fill: dim(fill),
             border: self.high_contrast_border(),
             error_border: Border::new(Color::rgba(red, green, blue, 1.0), f.error_width),
-            radius: if dialog && !matches!(class, CapyTextInput::Alert | CapyTextInput::Picker) {
+            radius: if class == CapyTextInput::CommandBar {
+                m.drawer.row_radius
+            } else if dialog && !matches!(class, CapyTextInput::Alert | CapyTextInput::Picker) {
                 squircle_radius(f.dialog_radius)
             } else {
                 m.radius.control
@@ -2603,8 +2604,9 @@ impl TextInputCatalog for CapyTheme {
                 CapyTextInput::Spin => m.form.spin_pad,
                 CapyTextInput::Page => m.form.entry_pad,
                 CapyTextInput::Alert | CapyTextInput::Picker => m.form.alert_entry_pad,
+                CapyTextInput::CommandBar => PANEL_CONTROL_METRICS.field_padding.max((m.drawer.set_row_height - f.icon_size) * 0.5),
             },
-            height: if dialog { f.dialog_height } else { m.control_height },
+            height: if class == CapyTextInput::CommandBar { m.drawer.set_row_height } else if dialog { f.dialog_height } else { m.control_height },
             focus_ring: (class != CapyTextInput::Spin).then(|| self.field_focus_ring(state)).flatten(),
             transition: Some(m.motion.control_state()),
         }
@@ -2811,11 +2813,12 @@ impl DialogCatalog for CapyTheme {
         use DefaultDialogClass::{Modal, Search};
         let dc = if class == CapyDialog::Search { Search } else { Modal };
         let mut s = self.ctk_base().dialog_style(dc, tone, state);
+        let dialog_radius = layer_ui::DrawerScale::dialog().corner_radius();
         if matches!(class, CapyDialog::Search | CapyDialog::Floating | CapyDialog::FloatingSheet) {
             (s.surface_fill, s.glass) = (self.palette.surface, Some(GlassMode::ElevatedBlur));
             s.surface_border = self.std_border(self.palette.popover_border);
             if class == CapyDialog::Floating {
-                s.radius = self.metrics.radius.surface;
+                s.radius = if self.metrics.drawer.tile_scale.is_some() { self.metrics.radius.surface } else { dialog_radius };
             }
             if class == CapyDialog::FloatingSheet {
                 s.radius = if self.metrics.drawer.tile_scale.is_some() {
@@ -2825,10 +2828,12 @@ impl DialogCatalog for CapyTheme {
                 };
             }
             if class == CapyDialog::Search {
-                s.radius = layer_ui::COMMAND_SEARCH_STYLE.radius as f32;
+                s.radius = dialog_radius;
                 if self.metrics.drawer.tile_scale.is_some() {
-                    s.row_radius = self.metrics.drawer.row_radius;
+                    (s.row_radius, s.row_selected_border, s.row_text) = (self.metrics.drawer.row_radius, Border::NONE, self.metrics.typography.body);
                 }
+                let close = self.button_style(CapyButton::Header, tone, state);
+                (s.close_fill, s.close_border, s.close_icon_color) = (close.fill, close.border, close.icon_color);
                 let [offset, blur, alpha] = COMMAND_BAR_SHADOW;
                 s.shadows = [BoxShadow { color: self.palette.shadow.with_alpha(alpha), offset: [0.0, offset], blur, spread: 0.0 }; 3];
             }
@@ -2849,7 +2854,7 @@ impl DialogCatalog for CapyTheme {
         s.surface_fill = self.palette.settings;
         s.surface_border = self.high_contrast_border();
         let alert = matches!(class, CapyDialog::Alert | CapyDialog::Sheet);
-        s.radius = if alert { ALERT_RADIUS } else { self.metrics.form.dialog_radius };
+        s.radius = dialog_radius;
         if alert {
             s.response_height = self.metrics.form.response_height;
             let t = &self.metrics.typography;

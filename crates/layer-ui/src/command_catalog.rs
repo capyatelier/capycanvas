@@ -26,15 +26,13 @@ use std::sync::Arc;
 
 
 
-/// Shared rhythm for native search surfaces; toolkit themes supply colors,
-/// typography and motion. Touch hosts may increase row_height.
+/// Shared placement for native search surfaces; toolkit themes supply colors,
+/// typography, motion and the row grid.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct CommandSearchStyle {
     pub width: i32,
     pub inset: i32,
     pub gap: i32,
-    pub row_height: i32,
-    pub radius: i32,
     pub top_min: i32,
     pub top_max: i32,
 }
@@ -42,11 +40,11 @@ pub const COMMAND_SEARCH_STYLE: CommandSearchStyle = CommandSearchStyle {
     width: 560,
     inset: 12,
     gap: 8,
-    row_height: 44,
-    radius: 12,
     top_min: 48,
     top_max: 192,
 };
+
+pub const COMMAND_SEARCH_RESULT_LIMIT: usize = 8;
 
 impl CommandSearchStyle {
     pub fn placement(&self, viewport: [f32; 2], work_area: crate::Bounds, phone: bool) -> crate::Bounds {
@@ -1501,7 +1499,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .then_with(|| ad.label.cmp(&bd.label))
                 .then_with(|| ad.id.cmp(&bd.id))
         });
-        let limit = if terms.trim().is_empty() { 5 } else { 8 };
+        let limit = if terms.trim().is_empty() { 5 } else { COMMAND_SEARCH_RESULT_LIMIT };
         if let Some(view) = &mut self.state.command_search {
             view.results = matches
                 .into_iter()

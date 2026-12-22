@@ -2717,7 +2717,7 @@ mod tests {
                 h.latest_layout().hits.iter().find_map(|(r, hit)| h.latest_layout().parts.with_overlay(*hit, |p| matches!(p, crate::overlays::OverlayPart::Form(f) if f.item == crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::Grip) && f.target == layer_ui_kit::components::form::FormTarget::Activate)).unwrap_or(false).then_some(*r)).expect("brush settings grip")
             };
             let bs_grip = grip_rect(&host);
-            let grip_pt = [bs_grip.x + 12.0, bs_grip.y + bs_grip.height * 0.5];
+            let grip_pt = [bs_grip.x + 6.0, bs_grip.y + bs_grip.height * 0.5];
             drag_and_assert(&format!("brush-settings-floating-{name}"), &mut host, device, grip_pt, [20., 14.], [18., 12.], &|h| {
                 let r = grip_rect(h);
                 [r.x, r.y]

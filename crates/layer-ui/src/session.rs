@@ -192,7 +192,7 @@ pub use art_layers::{
 mod application_menu;
 #[path = "command_catalog.rs"]
 mod command_catalog;
-pub use command_catalog::{COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
+pub use command_catalog::{COMMAND_SEARCH_RESULT_LIMIT, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
 #[path = "document_files.rs"]
 mod document_files;
 #[path = "session_recovery.rs"]

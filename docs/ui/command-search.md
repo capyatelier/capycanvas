@@ -65,9 +65,15 @@ Numeric entries show their name, current value and hard input range, formatted
 by the shared numeric schema. The footer never repeats basic keyboard
 navigation.
 
-`CommandSearchStyle` also carries the 12px corner radius and the placement
-rule: the bar opens one-fifth down the visible workspace, clamped to 48–192px
-(`CommandSearchStyle::top`), anchored independently of the result count. Web
+The floating bar uses the Medium tile drawer grid (`DrawerScale::dialog()`):
+39px corners, 12px padding, and a search field and result rows 54px tall with
+27px corners and 6px gaps; the selected row is a fill without an outline and the
+close button fills the field row's end square.
+`CommandSearchStyle` carries the placement rule: the bar opens one-fifth down
+the visible workspace, clamped to 48–192px
+(`CommandSearchStyle::top`), anchored independently of the result count. When
+eight results would not fit below that top with 12px to spare, the floating bar
+opens higher, down to 48px. Web
 and Android apply it to the height left visible by the on-screen keyboard;
 their compact layouts (below 600px/dp wide) keep a 16px edge margin. Escape
 returns from parameter entry to the query, then dismisses. Reopening starts

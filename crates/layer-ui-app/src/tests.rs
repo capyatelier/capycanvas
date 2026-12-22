@@ -13052,6 +13052,87 @@ fn pen_response_windows_and_the_command_bar_are_glass_in_both_themes() {
 }
 
 #[test]
+fn floating_dialogs_take_the_medium_drawer_corner_and_grid() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::calibration::CalibrationItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::FormTarget as T;
+    use layer_ui_kit::components::header::ids::{COMMAND_BAR_NODE_ID, COMMAND_SEARCH_CLOSE_NODE_ID, COMMAND_SEARCH_NODE_ID, FloatingPanelId, page_dialog_node};
+    const MS: u64 = 1_000_000;
+    let medium = medium_tile_drawer();
+    let viewport = [1440.0, 960.0];
+    for (command, window) in [(CommandId::EditBrush, FloatingPanelId::BrushSettings.node()), (CommandId::PenPressure, FloatingPanelId::Calibration.node()),
+        (CommandId::SearchCommands, COMMAND_BAR_NODE_ID), (CommandId::Settings, page_dialog_node(0))] {
+        let mut session = test_session();
+        session.dispatch(UiAction::Invoke { command }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(&mut session, None, 1);
+        for now in [MS, 600 * MS, 1200 * MS] {
+            host.update_snapshot(snap.clone(), now);
+            for action in host.build_scene(viewport, 1.0, Some(false), now).actions { session.dispatch(action).unwrap(); }
+            snap = snap_from(&mut session, Some(&snap), now + 1);
+        }
+        let scene = host.build_scene(viewport, 1.0, Some(false), 1800 * MS).scene;
+        let rect = node_bounds(&host, window);
+        let corners: Vec<f32> = scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::GlassPanel { radii, .. } | DrawCmd::QuadSdf { radii, .. } => {
+                let bounds = cmd.world_bounds(&scene.transforms);
+                ((bounds.x - rect.x).abs() < 1.0 && (bounds.y - rect.y).abs() < 1.0 && (bounds.width - rect.width).abs() < 1.0).then_some(radii.0[0])
+            }
+            _ => None,
+        }).collect();
+        assert!(corners.contains(&medium.corner_radius()), "{command:?} window {rect:?} corners {corners:?}");
+        match command {
+            CommandId::EditBrush => {
+                assert_eq!(rect.width, medium.brush_drawer_width());
+                assert_eq!(node_bounds(&host, dialog_node(DialogItem::Brush(B::Sections), T::Option(0))).height, medium.row_height());
+            }
+            CommandId::PenPressure => {
+                let apply = node_bounds(&host, dialog_node(DialogItem::Calibration(CalibrationItem::Apply), T::Activate));
+                assert!(rect.max_x() - apply.max_x() >= medium.padding() && rect.max_y() - apply.max_y() >= medium.padding(), "Apply {apply:?} clears the corner of {rect:?}");
+            }
+            CommandId::SearchCommands => {
+                let (field, close) = (node_bounds(&host, COMMAND_SEARCH_NODE_ID), node_bounds(&host, COMMAND_SEARCH_CLOSE_NODE_ID));
+                assert_eq!((field.y - rect.y, field.height), (medium.padding(), medium.row_height()));
+                assert_eq!([close.width, close.height, rect.max_x() - close.max_x()], [medium.row_height(), medium.row_height(), medium.padding()]);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_short_window_opens_the_command_bar_higher_so_every_result_is_reachable() {
+    use layer_ui::CommandSearchAction;
+    use layer_ui_kit::components::header::ids::COMMAND_BAR_NODE_ID;
+    const MS: u64 = 1_000_000;
+    let viewport = [1280.0, 720.0];
+    let mut session = test_session();
+    session.set_viewport(viewport, [1280, 720]).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+    session.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Search { text: "e".into() } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    for now in [MS, 600 * MS, 1200 * MS] {
+        host.update_snapshot(snap.clone(), now);
+        for action in host.build_scene(viewport, 1.0, Some(false), now).actions { session.dispatch(action).unwrap(); }
+        snap = snap_from(&mut session, Some(&snap), now + 1);
+    }
+    let _ = host.build_scene(viewport, 1.0, Some(false), 1800 * MS);
+    let search = snap.command_search.as_ref().as_ref().expect("the command bar is open");
+    assert_eq!(search.results.len(), layer_ui::COMMAND_SEARCH_RESULT_LIMIT);
+    assert!(!search.detail.is_empty(), "the bar shows the selected command's description");
+    let bar = node_bounds(&host, COMMAND_BAR_NODE_ID);
+    assert!(bar.max_y() <= viewport[1] - medium_tile_drawer().padding(), "{bar:?}");
+    for result in &search.results {
+        let row = node_bounds(&host, crate::overlays::OverlayPart::CommandSearchResult(result.id.clone()).node().unwrap());
+        assert!(row.height > 0.0 && row.max_y() <= bar.max_y(), "{} at {row:?} in {bar:?}", result.label);
+    }
+}
+
+#[test]
 fn brush_pages_slide_side_by_side_on_glass_in_the_floating_window_and_the_drawer() {
     use crate::property_nodes::PropertyTarget;
     use layer_ui::{BrushLibraryAction, LibraryPage};
@@ -13098,6 +13179,10 @@ fn brush_pages_slide_side_by_side_on_glass_in_the_floating_window_and_the_drawer
             check(&mut host, now, "resting page");
         }
     }
+}
+
+fn medium_tile_drawer() -> layer_ui::DrawerScale {
+    layer_ui::DrawerScale::from_tile_height(layer_ui::TileStyle::Medium.size()[1])
 }
 
 fn node_bounds(host: &WorkspaceHost, node: accesskit::NodeId) -> ctk_scene::Rect {
@@ -13952,7 +14037,7 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
         .expect("the mounted panel reports its extent").clone();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
     let pad = built.actions.iter().find_map(|a| match a { UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size, .. } } => Some(*size), _ => None });
-    assert!(pad.is_some_and(|[w, h]| w > 200.0 && h == layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT), "the panel sizes its stroke pad: {pad:?}");
+    assert!(pad.is_some_and(|[w, h]| w > 200.0 && h == medium_tile_drawer().brush_preview_height()), "the panel sizes its stroke pad: {pad:?}");
     session.dispatch(measure).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 2_000_000);
     let view = session.state().brush_settings.clone().unwrap();
@@ -15826,7 +15911,7 @@ fn uc5_every_icon_the_workspace_and_preferences_paint_is_in_the_bundle() {
 }
 
 #[test]
-fn bs8_the_wide_brush_settings_rail_is_gtks_fixed_sidebar_pane() {
+fn bs8_the_wide_brush_settings_rail_is_the_medium_drawer_rail() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
     use layer_ui::BrushSettingsAction;
@@ -15848,8 +15933,8 @@ fn bs8_the_wide_brush_settings_rail_is_gtks_fixed_sidebar_pane() {
     let entry = layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part|
         (*part == crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item: DialogItem::Brush(B::Sections), target: T::Option(0) })).then_some(*rect)).flatten())
         .expect("a section entry");
-    let margin = layer_ui_kit::CapyTheme::light_default().metrics.form.nav_row_margin;
-    assert!((entry.width - (layer_ui::BRUSH_SETTINGS_SIDEBAR_WIDTH - margin * 2.0)).abs() < 0.5, "sections fill GTK's 176 px rail: {entry:?}");
+    let medium = medium_tile_drawer();
+    assert!((entry.width - (medium.brush_sidebar_width() - medium.padding() * 2.0)).abs() < 0.5, "sections fill the Medium drawer rail: {entry:?}");
 }
 
 #[test]
@@ -19826,7 +19911,7 @@ fn floating_brushes_command_opens_window_with_close_while_tile_drawer_omits_clos
     host.update_snapshot(snap.clone(), now);
     let _ = host.build_scene(viewport, 1.0, Some(true), now + 10_000_000);
     assert!(snap.customization.drawer.is_none());
-    assert!(snap.brush_settings.as_ref().is_some_and(|v| !v.anchored && v.tile_scale.is_none() && v.page == LibraryPage::Library));
+    assert!(snap.brush_settings.as_ref().is_some_and(|v| !v.anchored && v.tile_scale == Some(medium_tile_drawer().factor()) && v.page == LibraryPage::Library));
     let floating_tree = A11yTree(host.build_accessibility_tree());
     assert!(floating_tree.0.nodes.iter().any(|(id, _)| *id == close_node));
     assert!(floating_tree.has_ancestor_prefix(close_node, "floating-panel"));
@@ -21283,9 +21368,10 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
     let floating_lib = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap();
     let floating_set_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(floating_lib.sets[0].key))), T::Activate));
     let floating_brush_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(floating_lib.brushes[0].id))), T::Activate));
-    assert_eq!(snap.brush_settings.as_ref().unwrap().bounds.width, layer_ui::BRUSH_SETTINGS_WIDTH);
-    assert_eq!(floating_set_r.height, layer_ui_kit::metrics::brush_library::SET_ROW_HEIGHT);
-    assert_eq!(floating_brush_r.height, layer_ui_kit::components::controls::brush_library_row_height(&layer_ui_kit::CapyTheme::dark_default(), floating_brush_r.width));
+    let medium = medium_tile_drawer();
+    assert_eq!(snap.brush_settings.as_ref().unwrap().bounds.width, medium.brush_drawer_width());
+    assert_eq!(floating_set_r.height, medium.row_height());
+    assert_eq!(floating_brush_r.height, layer_ui_kit::components::controls::brush_library_row_height(&layer_ui_kit::CapyTheme::dark_default().for_drawer(Some(medium)), floating_brush_r.width));
 }
 
 #[test]
@@ -23000,7 +23086,7 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     let _ = float_host.build_scene(viewport, 1.0, Some(true), 0);
     let built_float = float_host.build_scene(viewport, 1.0, Some(true), 500_000_000);
     let (float_title, float_font) = title_run(&built_float, "Brushes").expect("floating Brushes title");
-    assert_eq!(float_font, 15.0);
+    assert_eq!(float_font, 23.0);
     let float_toggle_pt = node_center(&mut float_host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
     let _ = float_host.pointer_click(float_toggle_pt, viewport, 510_000_000);
     let built_float_open = float_host.build_scene(viewport, 1.0, Some(true), 520_000_000);
@@ -23017,11 +23103,11 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
                 let wr = world_rect_of_cmd(&built_float.scene, *rect, *transform);
                 (wr.width - float_bounds.width).abs() < 1.0
                     && (wr.height - float_bounds.height).abs() < 1.0
-                    && (radii.0[0] - layer_ui::SURFACE_RADIUS).abs() < 0.01
+                    && (radii.0[0] - medium_tile_drawer().corner_radius()).abs() < 0.01
             }
             _ => false,
         }),
-        "floating Brushes window must use SURFACE_RADIUS (18)"
+        "floating Brushes window must take the Medium drawer corner"
     );
     let title_drag = [float_title.x + 12.0, float_title.y + float_title.height * 0.5];
     let _ = float_host.pointer_event(ContactPhase::Down, PointerButton::Primary, title_drag, viewport, 600_000_000);
@@ -23274,7 +23360,7 @@ fn library_header_title_scales_aligns_truncates_and_places_search_beside_add() {
     };
 
     let viewport = [1600.0, 960.0];
-    let check_wide = |built: &crate::BuiltScene, host: &WorkspaceHost, expected_title: &str, expected_size: f32, scaled: bool, panel_x: f32, pad: f32, a11y_author: &str| {
+    let check_wide = |built: &crate::BuiltScene, host: &WorkspaceHost, expected_title: &str, expected_size: f32, anchored: bool, panel_x: f32, pad: f32, a11y_author: &str| {
         let (title_r, size, weight, max_lines, truncate) = find_text(built, expected_title)
             .unwrap_or_else(|| panic!("expected title {expected_title:?} at size {expected_size}"));
         let sidebar_icon = find_icon(built, "layer-star-symbolic").expect("sidebar Recent icon");
@@ -23290,7 +23376,7 @@ fn library_header_title_scales_aligns_truncates_and_places_search_beside_add() {
         assert!(search_r.max_x() <= add_r.x + 0.01 && search_r.intersect(add_r).is_empty(), "search left of + without overlap");
         assert!(add_r.x - search_r.max_x() <= 8.0, "search directly left of +");
         assert!(title_r.max_x() < search_r.x, "title ends before search: title={title_r:?} search={search_r:?}");
-        if scaled {
+        if anchored {
             assert!(search_r.height >= 44.0 && add_r.height >= 44.0, "scaled header hit height >= 44: search={search_r:?} add={add_r:?}");
         } else {
             let close_r = node_bounds(host, dialog_node(DialogItem::Brush(B::Close), T::Activate));
@@ -23406,7 +23492,7 @@ fn library_header_title_scales_aligns_truncates_and_places_search_beside_add() {
         let _ = host.build_scene(viewport, 1.0, Some(true), 0);
         let built = host.build_scene(viewport, 1.0, Some(true), 500_000_000);
         let panel_x = snap.brush_settings.as_ref().unwrap().bounds.x;
-        check_wide(&built, &host, "Brushes", 15.0, false, panel_x, layer_ui_kit::CAPY_METRICS.drawer.padding, "floating-panel");
+        check_wide(&built, &host, "Brushes", 23.0, false, panel_x, medium_tile_drawer().padding(), "floating-panel");
         let search_node = dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate);
         let add_node = dialog_node(DialogItem::Brush(B::Add), T::Activate);
         let close_node = dialog_node(DialogItem::Brush(B::Close), T::Activate);

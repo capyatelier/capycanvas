@@ -2276,7 +2276,7 @@ mod tests {
         snap = apply_host_measurements(&mut session, viewport, 1.0, 4);
         let view = snap.brush_settings.as_deref().unwrap();
         assert!(!view.anchored, "NewBrushSet opens floating Brushes window");
-        assert!(view.bounds.height <= 620.0, "floating Brushes height must be <= 620: {:?}", view.bounds);
+        assert!(view.bounds.height <= layer_ui::DrawerScale::dialog().brush_dialog_height(), "floating Brushes height must fit the dialog height: {:?}", view.bounds);
         host.update_snapshot(snap.clone(), 1_600_000_000);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_650_000_000);
 

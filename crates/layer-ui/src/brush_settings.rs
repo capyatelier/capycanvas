@@ -1606,6 +1606,12 @@ impl BrushSettingsView {
     pub fn color(&self, id: &str) -> Option<&BrushSettingsColor> {
         self.sections.iter().flat_map(|group| &group.colors).find(|color| color.id == id)
     }
+    pub fn drawer_scale(&self) -> Option<crate::DrawerScale> {
+        self.tile_scale.map(crate::DrawerScale::from_factor)
+    }
+    pub fn closes_from_header(&self) -> bool {
+        !self.anchored || self.phone || self.tile_scale.is_none()
+    }
 }
 
 impl BrushSettingsChoice {

@@ -120,7 +120,7 @@ pub(crate) fn naming_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId
 
 pub(crate) fn initial_focus_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId> {
     let view = view(snap)?;
-    let fallback = if view.tile_scale.is_some() && !view.phone { BrushItem::SearchToggle } else { BrushItem::Close };
+    let fallback = if view.closes_from_header() { BrushItem::Close } else { BrushItem::SearchToggle };
     if view.page == LibraryPage::Library {
         return BrushLibraryHost::initial_focus_node(view)
             .or_else(|| OverlayPart::Form(part(fallback, FormTarget::Activate)).node());
@@ -542,7 +542,8 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     let ctx = inputs.current_frame();
     let frame = ctx.frame();
     let Some(snap) = frame.snapshot else { return };
-    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, &frame.theme, PanelHost::Floating { viewport: frame.viewport }, None, [0.0; 2]) else {
+    let theme = frame.theme.for_drawer(snap.brush_settings.as_deref().and_then(layer_ui::BrushSettingsView::drawer_scale));
+    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, &theme, PanelHost::Floating { viewport: frame.viewport }, None, [0.0; 2]) else {
         return;
     };
     inputs.publish((mount, parts, tile_requests), |ctx, (mount, parts, tile_requests)| {
@@ -647,7 +648,7 @@ fn paint_panel(
         if show_add {
             tools.push(tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true));
         }
-        if view.tile_scale.is_none() || view.phone {
+        if view.closes_from_header() {
             tools.push(close);
         }
         let panel = FloatingPanel {
@@ -726,7 +727,7 @@ fn paint_panel(
     } else {
         Vec::new()
     };
-    if view.tile_scale.is_none() || view.phone {
+    if view.closes_from_header() {
         tools.push(close);
     }
     let name_field = form.field(item(BrushItem::Name)).filter(|_| view.naming);
@@ -821,7 +822,7 @@ pub(crate) fn measure(snap: Option<&UiSnapshot>, viewport: [f32; 2], theme: &lay
     let extent = if view.page == LibraryPage::Library || view.available {
         [layer_ui::BRUSH_SETTINGS_WIDTH, layer_ui::BRUSH_SETTINGS_HEIGHT]
     } else {
-        FloatingPanel::<DialogItem, PropertyTarget>::collapsed_extent(theme, view.bounds.width)
+        FloatingPanel::<DialogItem, PropertyTarget>::collapsed_extent(&theme.for_drawer(view.drawer_scale()), view.bounds.width)
     };
     Some(brush(BrushSettingsAction::Measure { extent, viewport }))
 }
@@ -832,7 +833,7 @@ pub(crate) fn pad_size(snap: Option<&UiSnapshot>, scale: f32, theme: &layer_ui_k
             && view.available
             && !(view.phone && view.edit_last_stroke.as_ref().is_some_and(|bar| bar.active))
     })?;
-    let drawer_theme = theme.for_drawer(view.tile_scale.map(layer_ui::DrawerScale::from_factor));
+    let drawer_theme = theme.for_drawer(view.drawer_scale());
     let pad = FloatingPanel::<DialogItem, PropertyTarget>::pad_rect(
         &drawer_theme,
         layer_ui_kit::bounds_to_rect(view.bounds),

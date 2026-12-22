@@ -3432,7 +3432,7 @@ mod tests {
         assert!(compact.cards.is_empty());
         assert_eq!(compact.slots.iter().map(|slot| [slot.area.y, slot.area.height]).collect::<Vec<_>>()[..2], [[0.0, 26.0], [38.0, 34.0]]);
         let alert = theme.dialog_style(crate::CapyDialog::Alert, ctk::SurfaceTone::Opaque, Interaction::NONE);
-        assert_eq!((alert.radius, alert.response_height), (layer_ui::squircle_radius(18.0), 44.0));
+        assert_eq!((alert.radius, alert.response_height), (layer_ui::DrawerScale::dialog().corner_radius(), 44.0));
         let sheet_areas: Vec<[f32; 2]> = sheet.slots.iter().map(|slot| [slot.area.y, slot.area.height]).collect();
         assert_eq!(sheet_areas, [[0.0, 55.0], [67.0, 142.0], [221.0, 55.0]]);
         assert_eq!(sheet.slots[1].area.x, 0.0);
@@ -3443,7 +3443,7 @@ mod tests {
             [(false, [false, false]), (false, [true, false]), (true, [false, true]), (false, [false, false]), (false, [true, true])]);
         assert_eq!(layout.height, 267.0);
         let style = theme.dialog_style(crate::CapyDialog::Modal, ctk::SurfaceTone::Opaque, Interaction::NONE);
-        assert_eq!((style.radius, style.surface_fill, style.heading.weight), (layer_ui::squircle_radius(15.0), theme.palette.settings, 700.0));
+        assert_eq!((style.radius, style.surface_fill, style.heading.weight), (layer_ui::DrawerScale::dialog().corner_radius(), theme.palette.settings, 700.0));
         assert_eq!(style.shadows.map(|s| (s.blur, s.spread)), [(14.0, 2.0), (5.0, 2.0), (0.0, 1.0)]);
         let switch = theme.toggle_style(CapyToggle::Row, ctk::SurfaceTone::Opaque, Interaction::NONE);
         assert_eq!((switch.width, switch.height, switch.knob_diameter, switch.knob_shadow.blur), (46.0, 26.0, 20.0, 4.0));

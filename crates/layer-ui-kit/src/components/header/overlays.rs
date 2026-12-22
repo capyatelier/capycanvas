@@ -604,9 +604,10 @@ impl<I, K> FloatingPanel<'_, I, K> {
         brush_header_height_for(&theme.metrics)
     }
 
-    fn frame(theme: &CapyTheme, bounds: Rect, full_bleed: bool) -> DialogFrame {
+    fn frame(&self, theme: &CapyTheme, bounds: Rect) -> DialogFrame {
         let m = &theme.metrics;
-        let (inset, gap) = if full_bleed { (0.0, 0.0) } else { (m.spacing.lg, m.spacing.md) };
+        let inset = if self.narrow || m.drawer.tile_scale.is_some() { m.spacing.lg } else { m.spacing.lg.max(layer_ui::DrawerScale::dialog().padding()) };
+        let (inset, gap) = if self.is_full_bleed() { (0.0, 0.0) } else { (inset, m.spacing.md) };
         DialogFrame { area: bounds, width: bounds.width, align: DialogAlign::Fill, inset, gap }
     }
 
@@ -639,7 +640,7 @@ impl<I, K> FloatingPanel<'_, I, K> {
     }
 
     pub fn collapsed_extent(theme: &CapyTheme, width: f32) -> [f32; 2] {
-        [width.max(FLOATING_PANEL_MIN_WIDTH), Self::header_height(theme) + theme.metrics.spacing.lg * 2.0]
+        [width.max(FLOATING_PANEL_MIN_WIDTH), Self::brush_header_height(theme)]
     }
 
     fn is_full_bleed(&self) -> bool {
@@ -666,7 +667,7 @@ impl<I, K> FloatingPanel<'_, I, K> {
         } else {
             0.0
         };
-        let mut frame = Self::frame(theme, Rect::new(0.0, 0.0, self.bounds.width, f32::MAX), full_bleed);
+        let mut frame = self.frame(theme, Rect::new(0.0, 0.0, self.bounds.width, f32::MAX));
         frame.align = DialogAlign::Top;
         let width = frame.layout([header, 0.0, footer]).body.width;
         frame.layout([header, pad_extra + self.form.height(ctx, theme, width, self.form_style), footer]).card.height
@@ -1319,17 +1320,24 @@ const PAD_OVERLAY_INSET_X: f32 = 11.0;
 const PAD_OVERLAY_INSET_Y: f32 = 6.0;
 const PAD_OVERLAY_GAP: f32 = 6.0;
 
+fn pad_overlay_inset(theme: &CapyTheme) -> [f32; 2] {
+    let radius = theme.metrics.form.pad_radius;
+    [PAD_OVERLAY_INSET_X.max((radius * 0.5).round()), PAD_OVERLAY_INSET_Y.max((radius * 0.25).round())]
+}
+
 fn pad_hint_rect(theme: &CapyTheme, area: Rect, text_w: f32) -> Rect {
-    let max_w = (area.width - PAD_OVERLAY_INSET_X * 2.0).max(0.0);
-    Rect::new(area.x + PAD_OVERLAY_INSET_X, area.y + PAD_OVERLAY_INSET_Y, text_w.min(max_w), theme.metrics.typography.caption.line_height)
+    let [inset_x, inset_y] = pad_overlay_inset(theme);
+    let max_w = (area.width - inset_x * 2.0).max(0.0);
+    Rect::new(area.x + inset_x, area.y + inset_y, text_w.min(max_w), theme.metrics.typography.caption.line_height)
 }
 
 fn pad_toggle_rect(theme: &CapyTheme, area: Rect, text_w: f32) -> Rect {
+    let [inset_x, inset_y] = pad_overlay_inset(theme);
     let box_sz = theme.metrics.histogram_checkbox_size;
-    let max_w = (area.width - PAD_OVERLAY_INSET_X * 2.0).max(0.0);
+    let max_w = (area.width - inset_x * 2.0).max(0.0);
     let content_h = box_sz.max(theme.metrics.typography.caption.line_height);
     let content_w = (box_sz + PAD_OVERLAY_GAP + text_w).min(max_w);
-    Rect::new(area.max_x() - PAD_OVERLAY_INSET_X - content_w, area.max_y() - PAD_OVERLAY_INSET_Y - content_h, content_w, content_h)
+    Rect::new(area.max_x() - inset_x - content_w, area.max_y() - inset_y - content_h, content_w, content_h)
 }
 
 fn paint_floating_pad<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, area: Rect, pad: &FloatingPad<'_>) {
@@ -1388,8 +1396,9 @@ fn paint_floating_pad_toggle<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + H
     let toggle_overlay = OverlayPart::Form(bar.toggle);
     let toggle_node = toggle_overlay.node().expect("toggle bar checkbox has a node");
     let toggle_hit = controls.hit(toggle_overlay);
-    let hit_w = (content_w + PAD_OVERLAY_INSET_X).max(44.0).min(area.width);
-    let hit_h = (content_h + PAD_OVERLAY_INSET_Y).max(44.0).min(area.height);
+    let [inset_x, inset_y] = pad_overlay_inset(theme);
+    let hit_w = (content_w + inset_x).max(44.0).min(area.width);
+    let hit_h = (content_h + inset_y).max(44.0).min(area.height);
     let toggle_hit_rect = Rect::new((area.max_x() - hit_w).max(area.x), (area.max_y() - hit_h).max(area.y), hit_w, hit_h);
     let state = ctk::paint::MountedButton { hit: toggle_hit, node: toggle_node, enabled: true }
         .bind(ctx, owner, toggle_hit_rect, ctk::paint::ButtonParent::Node(dialog), || {
@@ -1493,7 +1502,7 @@ where
     let full_bleed = panel.is_full_bleed();
     let header_height = if full_bleed { FloatingPanel::<I, K>::brush_header_height(theme) } else { FloatingPanel::<I, K>::header_height(theme) };
     let [header_slot, footer_height] = panel.slots(theme);
-    let layout = FloatingPanel::<I, K>::frame(theme, panel.bounds, full_bleed).layout([header_slot, panel.bounds.height, footer_height]);
+    let layout = panel.frame(theme, panel.bounds).layout([header_slot, panel.bounds.height, footer_height]);
     let footer: Vec<_> = panel.footer.buttons.iter().map(|button| {
         let part = OverlayPart::Form(button.item);
         DialogResponse { label: button.label, class: button.class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
@@ -1830,7 +1839,7 @@ where
                 .text(error, err_style, theme.palette.destructive, ctk_scene::TextAlign::Start).max_lines(None).finish();
         }
     };
-    let class = if panel.narrow { CapyDialog::FloatingSheet } else { CapyDialog::Floating };
+    let class = if panel.narrow && matches!(host, PanelHost::Embedded { .. }) { CapyDialog::FloatingSheet } else { CapyDialog::Floating };
     match host {
         PanelHost::Floating { viewport } => {
             DialogSurface {
@@ -2044,6 +2053,8 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     Some(bar_rect)
 }
 
+const PHONE_SEARCH_ROW_GAP: f32 = 2.0;
+
 enum SearchHostMode {
     Floating { viewport: [f32; 2], placed: Rect, transform: TransformId },
     Embedded { viewport: [f32; 2], rect: Rect, retiring: bool },
@@ -2060,28 +2071,26 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     theme: &CapyTheme,
     mode: SearchHostMode,
 ) {
-    let (viewport, frame, transform) = match mode {
-        SearchHostMode::Floating { viewport, placed, transform } => (
-            viewport,
-            DialogFrame {
-                area: placed,
-                width: placed.width,
-                align: DialogAlign::Top,
-                inset: COMMAND_SEARCH_STYLE.inset as f32,
-                gap: COMMAND_SEARCH_STYLE.gap as f32,
-            },
-            transform,
-        ),
+    let dialog_theme;
+    let (theme, viewport, frame, transform, row_gap) = match mode {
+        SearchHostMode::Floating { viewport, placed, transform } => {
+            dialog_theme = theme.for_drawer(Some(layer_ui::DrawerScale::dialog()));
+            let d = &dialog_theme.metrics.drawer;
+            let frame = DialogFrame { area: placed, width: placed.width, align: DialogAlign::Top, inset: d.padding, gap: d.set_row_gap };
+            (&dialog_theme, viewport, frame, transform, d.set_row_gap)
+        }
         SearchHostMode::Embedded { viewport, rect, .. } => (
+            theme,
             viewport,
             DialogFrame {
                 area: rect,
                 width: rect.width,
                 align: DialogAlign::Fill,
-                inset: if theme.metrics.drawer.tile_scale.is_some() { theme.metrics.drawer.padding } else { COMMAND_SEARCH_STYLE.inset as f32 },
+                inset: theme.metrics.drawer.padding,
                 gap: COMMAND_SEARCH_STYLE.gap as f32,
             },
             TransformId::ROOT,
+            PHONE_SEARCH_ROW_GAP,
         ),
     };
     let default_in = loc.text(MessageId::NATIVE_SEARCH_SEARCH_COMMANDS);
@@ -2096,7 +2105,9 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
         class: CapyDialog::Search,
         viewport,
         frame,
-        row_h: COMMAND_SEARCH_STYLE.row_height as f32,
+        row_h: theme.metrics.drawer.set_row_height,
+        row_gap,
+        field_class: if matches!(mode, SearchHostMode::Floating { .. }) { CapyTextInput::CommandBar } else { CapyTextInput::Field },
         field,
         unit: search.parameter.as_ref().and_then(|p| p.parameter.as_ref()).map_or("", |p| p.numeric.unit.as_str()),
         detail: &search.detail,
@@ -2128,8 +2139,12 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
             result_prefix: "command-result-",
         },
     };
-    if matches!(mode, SearchHostMode::Embedded { .. }) && theme.metrics.drawer.tile_scale.is_some() {
-        dialog.row_h = theme.metrics.drawer.set_row_height;
+    if matches!(mode, SearchHostMode::Floating { .. }) {
+        let (area, margin) = (dialog.frame.area, theme.metrics.drawer.padding);
+        dialog.frame.area.height = (area.height - margin).max(0.0);
+        let lift = dialog.layout_for(out, theme, layer_ui::COMMAND_SEARCH_RESULT_LIMIT, true).body_overflow
+            .min(area.y - COMMAND_SEARCH_STYLE.top_min as f32).max(0.0);
+        dialog.frame.area = Rect::new(area.x, area.y - lift, area.width, (area.height - margin).max(0.0) + lift);
     }
     let mut make_result = |index: usize| {
         let cmd = &search.results[index];

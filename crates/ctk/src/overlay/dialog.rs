@@ -11,7 +11,7 @@ use crate::interaction::Interaction;
 use crate::mount::LocalHit;
 use crate::paint::{ButtonParent, MountedButton, MountedFocus, PaintCtx};
 use crate::paint::ScrollSpec;
-use crate::style::{Border, ButtonCatalog, DialogCatalog, DialogStyle, ScrollbarCatalog, TextInputCatalog, TypeStyle};
+use crate::style::{Border, ButtonCatalog, DialogCatalog, DialogStyle, ScrollbarCatalog, TextInputCatalog, TextInputStyle, TypeStyle};
 use crate::tree::StableTransformPool;
 use crate::text_edit::{
     KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB, KEYSYM_UP, ImeEvent, KeyPress,
@@ -1006,11 +1006,13 @@ pub struct SearchResult<S> {
     pub node: NodeId,
 }
 
-pub struct SearchDialog<'a, C, O> {
+pub struct SearchDialog<'a, C, F, O> {
     pub class: C,
+    pub field_class: F,
     pub viewport: [f32; 2],
     pub frame: DialogFrame,
     pub row_h: f32,
+    pub row_gap: f32,
     pub field: &'a TextField,
     pub unit: &'a str,
     pub detail: &'a str,
@@ -1032,24 +1034,36 @@ pub struct SearchDialog<'a, C, O> {
     pub ids: SearchDialogIds<'a>,
 }
 
-const SEARCH_ROW_GAP: f32 = 2.0;
 const SEARCH_CHECK_SIZE: f32 = 16.0;
 
-impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
-    pub fn layout<Th: DialogCatalog<Class = C> + TextInputCatalog>(
+impl<C: Copy, F: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, F, O> {
+    pub fn layout<Th: DialogCatalog<Class = C> + TextInputCatalog<Class = F>>(
         &self,
         ctx: &PaintCtx<'_, LocalHit, O>,
         theme: &Th,
     ) -> DialogLayout {
-        let rows = if self.show_results { self.result_count } else { 0 };
+        self.layout_for(ctx, theme, if self.show_results { self.result_count } else { 0 }, !self.detail.is_empty())
+    }
+
+    pub fn layout_for<Th: DialogCatalog<Class = C> + TextInputCatalog<Class = F>>(
+        &self,
+        ctx: &PaintCtx<'_, LocalHit, O>,
+        theme: &Th,
+        rows: usize,
+        detail: bool,
+    ) -> DialogLayout {
         let empty = self.show_results && rows == 0 && !self.empty.is_empty();
-        let rows_h = if empty { self.row_h } else { (rows as f32 * (self.row_h + SEARCH_ROW_GAP) - SEARCH_ROW_GAP).max(0.0) };
-        let detail_h = if self.detail.is_empty() { 0.0 } else { theme.dialog_style(self.class, ctx.tone, Interaction::NONE).body.line_height };
-        let bar_h = theme.text_input_style(<Th as TextInputCatalog>::Class::default(), TextFieldKind::Search, ctx.tone, Interaction::FOCUSED).height;
+        let rows_h = if empty { self.row_h } else { (rows as f32 * (self.row_h + self.row_gap) - self.row_gap).max(0.0) };
+        let detail_h = if detail { theme.dialog_style(self.class, ctx.tone, Interaction::NONE).body.line_height } else { 0.0 };
+        let bar_h = self.field_style(ctx, theme).height;
         self.frame.layout([bar_h, rows_h, detail_h])
     }
 
-    pub fn paint<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog>(
+    fn field_style<Th: TextInputCatalog<Class = F>>(&self, ctx: &PaintCtx<'_, LocalHit, O>, theme: &Th) -> TextInputStyle {
+        theme.text_input_style(self.field_class, TextFieldKind::Search, ctx.tone, Interaction::FOCUSED)
+    }
+
+    pub fn paint<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog<Class = F>>(
         self,
         ctx: &mut PaintCtx<'_, LocalHit, O>,
         theme: &Th,
@@ -1069,7 +1083,7 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
         });
     }
 
-    pub fn paint_embedded<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog>(
+    pub fn paint_embedded<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog<Class = F>>(
         &self,
         ctx: &mut PaintCtx<'_, LocalHit, O>,
         theme: &Th,
@@ -1089,7 +1103,7 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
         layout
     }
 
-    pub fn paint_body<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog>(
+    pub fn paint_body<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog<Class = F>>(
         &self,
         ctx: &mut PaintCtx<'_, LocalHit, O>,
         theme: &Th,
@@ -1112,7 +1126,7 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
         }
     }
 
-    fn paint_slot<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog>(
+    fn paint_slot<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog<Class = F>>(
         &self,
         ctx: &mut PaintCtx<'_, LocalHit, O>,
         theme: &Th,
@@ -1141,9 +1155,9 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
                 let mut result_ids = Vec::new();
                 let mut bounds = Rect::ZERO;
                 let line = style.row_text.line_height;
-                let step = self.row_h + SEARCH_ROW_GAP;
+                let step = self.row_h + self.row_gap;
                 let fit = if step > 0.0 && layout.body.height + 1e-3 >= self.row_h {
-                    ((layout.body.height + SEARCH_ROW_GAP + 1e-3) / step).floor() as usize
+                    ((layout.body.height + self.row_gap + 1e-3) / step).floor() as usize
                 } else {
                     0
                 };
@@ -1211,10 +1225,11 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
         }
     }
 
-    fn paint_bar<Th: DialogCatalog<Class = C> + TextInputCatalog>(
+    fn paint_bar<Th: DialogCatalog<Class = C> + TextInputCatalog<Class = F>>(
         &self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &Th, style: &DialogStyle, rect: Rect,
     ) {
         let ids = &self.ids;
+        let icon_size = self.field_style(ctx, theme).icon.map_or(SEARCH_CHECK_SIZE, |(_, size)| size);
         let close_rect = Rect::new(rect.max_x() - rect.height, rect.y, rect.height, rect.height);
         let unit_width = if self.unit.is_empty() { 0.0 } else { ctx.measure_text(self.unit, style.body, None).width.ceil() + self.frame.gap };
         let input_rect = Rect::new(rect.x, rect.y, (close_rect.x - self.frame.gap - unit_width - rect.x).max(80.0), rect.height);
@@ -1224,16 +1239,17 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
                 .text(self.unit, style.body, style.row_disabled_color, TextAlign::Start).max_lines(Some(1)).finish();
         }
         TextFieldView {
-            class: <Th as TextInputCatalog>::Class::default(), field: self.field, rect: input_rect,
+            class: self.field_class, field: self.field, rect: input_rect,
             state: Interaction::FOCUSED, placeholder: Some(self.placeholder).filter(|text| !text.is_empty()), invalid: false,
         }.paint(ctx, theme);
         self.field.set_node(ids.input);
         self.field.place(Some(input_rect));
         ctx.hit(input_rect, self.input_hit);
         MountedFocus::Text.register(ctx, self.owner, self.input_hit, ids.input);
+        let close = theme.dialog_style(self.class, ctx.tone, ctx.interaction_for_owned(&self.owner, &self.close_hit, Some(ids.close)));
         ctx.declare(close_rect)
-            .radius(style.row_radius.min(close_rect.height * 0.5)).fill(style.close_fill).border(style.close_border)
-            .icon(style.close_icon, style.close_icon_color, Some(16.0))
+            .radius(close.row_radius.min(close_rect.height * 0.5)).fill(close.close_fill).border(close.close_border)
+            .icon(close.close_icon, close.close_icon_color, Some(icon_size))
             .finish();
         ctx.hit(close_rect, self.close_hit);
         if !ctx.declares_a11y() { return; }
@@ -1304,9 +1320,9 @@ mod tests {
         search_field.open("zoom", 13.0, 1.0);
         let mut search_out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         SearchDialog {
-            class: DefaultDialogClass::Search, viewport,
+            class: DefaultDialogClass::Search, field_class: Default::default(), viewport,
             frame: DialogFrame { area: Rect::new(120.0, 48.0, 560.0, 552.0), width: 560.0, align: DialogAlign::Top, inset: 12.0, gap: 8.0 },
-            row_h: 32.0, field: &search_field, unit: "px", detail: "Zooms the canvas in", empty: "No matches", dialog_title: "Search", input_label: "Query", placeholder: "Search",
+            row_h: 32.0, row_gap: 2.0, field: &search_field, unit: "px", detail: "Zooms the canvas in", empty: "No matches", dialog_title: "Search", input_label: "Query", placeholder: "Search",
             close_label: "Close", results_label: "Results", selected: 0, show_results: true, result_count: 1,
             scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: hit(6), owner: 7, transform: TransformId::ROOT,
             ids: SearchDialogIds {
@@ -2084,9 +2100,9 @@ mod tests {
         search_field.open("brush", 13.0, 1.0);
         let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
         let layout = SearchDialog {
-            class: DefaultDialogClass::Search, viewport,
+            class: DefaultDialogClass::Search, field_class: Default::default(), viewport,
             frame: DialogFrame { area: Rect::new(16.0, 120.0, 358.0, 500.0), width: 358.0, align: DialogAlign::Fill, inset: 0.0, gap: 8.0 },
-            row_h: 36.0, field: &search_field, unit: "", detail: "Switches to Brush", empty: "No matches",
+            row_h: 36.0, row_gap: 2.0, field: &search_field, unit: "", detail: "Switches to Brush", empty: "No matches",
             dialog_title: "Search", input_label: "Query", placeholder: "Search",
             close_label: "Close", results_label: "Results", selected: 0, show_results: true, result_count: 2,
             scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: hit(6), owner: 7, transform: TransformId::ROOT,
@@ -2175,10 +2191,11 @@ mod tests {
                 gap: 8.0,
             };
             let dialog = SearchDialog {
-                class: DefaultDialogClass::Search,
+                class: DefaultDialogClass::Search, field_class: Default::default(),
                 viewport,
                 frame,
                 row_h: 44.0,
+                row_gap: 2.0,
                 field: &search_field,
                 unit: "",
                 detail,

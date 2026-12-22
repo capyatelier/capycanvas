@@ -389,7 +389,7 @@ BSD-18|brush settings|setting label|dtap|resets that setting|brush_settings.rs:1
 BSD-19|brush settings|setting row|hold|touch hold opens the row menu|brush_settings.rs:1845/1855|brushfull>tap@label:Tip>drag:-20,0@label:Roundness|label:Roundness|M
 BSD-20|brush settings|panel focus click|tap|focuses the panel|brush_settings.rs:698|brushfull|label:Engine|A:Focus
 BSD-21|brush settings|floating panel header drag|drag:60,40|moves the panel|brush_settings.rs:725/735/759|brush|id:floating-panel|*
-BSD-22|brush settings|brush name|tap|renames the brush in place|brush_settings.rs:791/799/805|ownbrush|id:floating-panel+-229,-275|A:BeginRename & O:input:Pencil Copy
+BSD-22|brush settings|brush name|tap|renames the brush in place|brush_settings.rs:791/799/805|ownbrush|button:Pencil Copy@1|A:BeginRename & O:input:Pencil Copy
 BSD-23|brush settings|Escape|key:Escape|closes the panel or cancels the rename|brush_settings.rs:815|brushfull>tap@label:More>tap@id:menu-duplicate|-|A:CancelRename & X:input:Pencil Copy
 BSD-24|brush settings|Pen dynamics button|tap|opens the pen dynamics popover|brush_settings.rs:1547|brushfull>tap@label:Tip|label:Pen dynamics@1|O:slider:Tilt
 BSD-25|brush settings|section chip row in a narrow window|scroll:0,120|the wheel scrolls the chips sideways|brush_settings.rs:431|brushnarrow|label:Tip|P:ScrollTo

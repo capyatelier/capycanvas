@@ -53,7 +53,10 @@ divider lines grow across their allocated slot with the shared end insets.
   sheets share the 48px phone tile's 35px outer corner (or larger to follow
   hardware screen corners) and single 11px padding, while scaling list rows and
   headers only for list-row sheets (Brushes, Filters/Adjustments, Select,
-  Command search). Column-rail drawers stay unscaled.
+  Command search). Column-rail drawers stay unscaled. Floating dialogs (the
+  brush editor, settings, pickers, alerts, canvas panels and command search)
+  take the Medium drawer corner, 39px (`DrawerScale::dialog()`); the floating
+  brush editor and command search also use its rows and padding.
 - **Panel controls** (buttons, entries, dropdowns, segmented choices and list
   highlights) use the shared 13px control radius. Compact panel content has one
   8px inset; the control radius is independent of that inset. Controls 26px tall

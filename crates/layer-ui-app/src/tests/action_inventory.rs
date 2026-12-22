@@ -669,7 +669,7 @@ fn bs_hdr_the_brush_settings_header_keeps_every_slot_fixed_across_brush_type_and
         let first = slots(&rig);
         let panel = rig.session.state().brush_settings.as_ref().unwrap().bounds;
         assert!(
-            first.3[0].x1 as f32 <= panel.x + layer_ui::BRUSH_SETTINGS_SIDEBAR_WIDTH + 1.0
+            first.3[0].x1 as f32 <= panel.x + layer_ui::DrawerScale::dialog().brush_sidebar_width() + 1.0
                 && first.3[0].y0 as f32 > panel.y + 55.0
                 && first.3[0].y1 as f32 <= panel.y + panel.height + 1.0,
             "Type sits at the bottom of the editor sidebar: {:?} in {panel:?}",
