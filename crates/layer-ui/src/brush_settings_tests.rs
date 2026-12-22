@@ -733,7 +733,7 @@ fn the_preview_strip_asks_for_colour_when_a_second_tip_shades_dry_paint() {
 }
 
 #[test]
-fn a_wet_preview_strip_lays_the_themes_secondary_grey_and_follows_theme_switches() {
+fn a_wet_preview_strip_lays_the_switch_track_shade_and_follows_theme_switches() {
     use crate::BrushSettingsAction;
     let preset = DefaultBrushPreset::ALL.into_iter()
         .find(|&preset| {
@@ -744,9 +744,10 @@ fn a_wet_preview_strip_lays_the_themes_secondary_grey_and_follows_theme_switches
     let mut s = pad_session(preset);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
     assert!(s.state.brush_settings.as_ref().unwrap().pad_ground, "the strip shows its ground under wet paint");
-    for (theme, grey) in [(crate::Theme::Light, 102), (crate::Theme::Dark, 188), (crate::Theme::Light, 102)] {
+    for (theme, ground) in [(crate::Theme::Light, [0., 0., 0., 0.12]), (crate::Theme::Dark, [0.15; 4]), (crate::Theme::Light, [0., 0., 0., 0.12])] {
         s.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
-        assert_eq!(pad_request(&mut s).colored_ground, Some(crate::HexColor([grey; 3]).linear()), "{theme:?}");
+        let laid = pad_request(&mut s).colored_ground.expect("a ground under wet paint");
+        assert!(laid.iter().zip(ground).all(|(a, b)| (a - b).abs() < 1e-6), "{theme:?}: {laid:?}");
     }
 }
 

@@ -20661,7 +20661,7 @@ fn brush_drawer_header_search_on_both_pages_across_mouse_pen_finger_and_keyboard
 }
 
 #[test]
-fn the_wet_preview_strip_hint_takes_the_grounds_contrasting_ink_over_the_left_half_in_light_and_dark() {
+fn the_wet_preview_strip_hint_takes_the_text_colour_over_the_left_half_in_light_and_dark() {
     use layer_ui_kit::components::header::overlays::FloatingPanel;
     let viewport = [1400.0, 900.0];
     for dark in [false, true] {
@@ -20695,11 +20695,10 @@ fn the_wet_preview_strip_hint_takes_the_grounds_contrasting_ink_over_the_left_ha
             _ => None,
         }).collect();
         assert_eq!(hints.len(), 2, "dark={dark}: the hint is drawn once per half: {hints:?}");
-        let ground_ink = if dark { [46u8, 46, 50] } else { [255; 3] }.map(|c| f32::from(c) / 255.);
+        let ground_ink = if dark { [250u8, 250, 251] } else { [46, 46, 50] }.map(|c| f32::from(c) / 255.);
         let palette = &drawer_theme.palette;
-        assert_eq!(palette.brush_pad_ground_text.0, [ground_ink[0], ground_ink[1], ground_ink[2], 1.], "dark={dark}");
         let (painted, clear) = (hints[0], hints[1]);
-        assert_eq!(painted.0, palette.brush_pad_ground_text.0, "dark={dark}: inverted over the ground");
+        assert_eq!(painted.0, [ground_ink[0], ground_ink[1], ground_ink[2], 1.], "dark={dark}: text colour over the ground");
         assert_eq!(clear.0, palette.secondary_text.0, "dark={dark}: secondary text past the ground");
         assert!((painted.1.max_x() - split).abs() < 0.5 && painted.1.x <= pad.x + 0.5, "dark={dark}: {painted:?} vs {pad:?}");
         assert!((clear.1.x - split).abs() < 0.5 && clear.1.max_x() >= pad.max_x() - 0.5, "dark={dark}: {clear:?} vs {pad:?}");

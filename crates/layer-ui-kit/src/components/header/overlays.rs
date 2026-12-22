@@ -1360,7 +1360,7 @@ fn paint_floating_pad<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme,
                 let split = area.x + area.width * 0.5;
                 let painted = Rect::new(area.x, area.y, split - area.x, area.height);
                 let clear = Rect::new(split, area.y, area.max_x() - split, area.height);
-                ctx.with_clip(painted, ctk_scene::Radii::ZERO, |ctx| hint(ctx, theme.palette.brush_pad_ground_text));
+                ctx.with_clip(painted, ctk_scene::Radii::ZERO, |ctx| hint(ctx, theme.palette.text));
                 ctx.with_clip(clear, ctk_scene::Radii::ZERO, |ctx| hint(ctx, theme.palette.secondary_text));
             } else {
                 hint(ctx, theme.palette.secondary_text);

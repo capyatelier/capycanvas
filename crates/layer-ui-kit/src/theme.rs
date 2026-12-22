@@ -465,7 +465,6 @@ pub struct CapyPalette {
     pub layer_mask_backdrop: Color,
     pub paper_tile_fill: Color,
     pub brush_pad_fill: Color,
-    pub brush_pad_ground_text: Color,
     pub brush_ink: Color,
     pub eraser_band: Color,
     pub pickup_accent: Color,
@@ -574,7 +573,6 @@ impl CapyPalette {
             layer_mask_backdrop: view,
             paper_tile_fill: card,
             brush_pad_fill: BRUSH_PAD_TINT[dark as usize],
-            brush_pad_ground_text: color_from_hex(palette.brush_pad_ground().contrasting(), 1.0),
             brush_ink: BRUSH_INK[dark as usize],
             eraser_band: ERASER_BAND[dark as usize],
             pickup_accent: PICKUP_ACCENT,
@@ -665,7 +663,6 @@ impl CapyPalette {
             layer_mask_backdrop: c.surface_strip,
             paper_tile_fill: c.surface,
             brush_pad_fill: BRUSH_PAD_TINT[c.dark as usize],
-            brush_pad_ground_text: c.surface,
             brush_ink: BRUSH_INK[c.dark as usize],
             eraser_band: ERASER_BAND[c.dark as usize],
             pickup_accent: PICKUP_ACCENT,
@@ -746,7 +743,7 @@ impl CapyPalette {
             self.checker_light, self.checker_dark, self.swipe_destructive_fill,
             self.settings, self.sidebar, self.sidebar_backdrop, self.sidebar_border, self.card_shade, self.card_ring,
             self.card_shadow, self.card_far_shadow, self.dialog_highlight,
-            self.brush_ink, self.eraser_band, self.brush_pad_fill, self.brush_pad_ground_text, self.pickup_accent, self.pickup_removal, self.calibration_curve, self.header_zone,
+            self.brush_ink, self.eraser_band, self.brush_pad_fill, self.pickup_accent, self.pickup_removal, self.calibration_curve, self.header_zone,
             self.proof_arcs[0], self.proof_arcs[1],
         ];
         hash_key((self.dark, colors.map(|c| c.0.map(f32::to_bits)), self.header_glass.map(|glass| glass.key())))

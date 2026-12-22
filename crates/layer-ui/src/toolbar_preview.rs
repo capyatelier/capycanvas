@@ -652,7 +652,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(pad) = self.brush_pad() else { return Ok(None) };
         let context = self.state().toolbar_context();
         let preview = self.tools.preview_of(self.state().brush.preset)?;
-        let ground = self.state().palette.brush_pad_ground().linear();
+        let ground = self.state().palette.brush_pad_ground().linear_premultiplied();
         let key = self.preview_key_with(StampPurpose::Pad, self.shown_brush(), Some(pad.stamp(preview, ground)));
         self.stamp_for(context, key, known_request, self.state().brush.tool)
     }

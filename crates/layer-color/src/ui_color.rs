@@ -110,6 +110,11 @@ impl GlassColor {
         });
         Self([r, g, b, alpha])
     }
+    pub fn linear_premultiplied(self) -> [f32; 4] {
+        let [r, g, b, a] = self.0;
+        let [r, g, b] = [r, g, b].map(|v| layer_core::color::srgb_decode(v) * a);
+        [r, g, b, a]
+    }
     pub fn composite(self, under: [f32; 3]) -> [f32; 3] {
         let [r, g, b, a] = self.0;
         let color = [r, g, b];

@@ -315,8 +315,9 @@ impl LaunchColors {
     }
 }
 impl ThemePalette {
-    pub fn brush_pad_ground(self) -> HexColor {
-        self.settings_secondary
+    pub fn brush_pad_ground(self) -> crate::GlassColor {
+        let [r, g, b] = self.button.0.map(|v| f32::from(v) / 255.);
+        crate::GlassColor([r, g, b, self.controls.switch_track.0[3]])
     }
     pub fn histogram_colors(self) -> [HexColor; 4] {
         if self.text.oklab()[0] > self.panel.oklab()[0] {

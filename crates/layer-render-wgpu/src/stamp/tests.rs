@@ -12027,6 +12027,7 @@ fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
     use layer_core::color::source::rgba8_source;
     use layer_core::{BrushWetMix, ColorMixSpace};
     const GROUND: [f32; 4] = [0.02, 0.12, 0.85, 1.0];
+    const SHADE: [f32; 4] = [0.15; 4];
 
     let extent = [128u32, 64u32];
     let ground_srgb = [0, 1, 2].map(|c| (RgbSpace::Srgb.encode(f64::from(GROUND[c])).clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -12038,7 +12039,7 @@ fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
 
-    let render_pair = |r: &mut WgpuRasterizer, req_id: u64, mix: ColorMixSpace, dilution: f32| -> (Vec<[u8; 4]>, Vec<[u8; 4]>) {
+    let render_pair = |r: &mut WgpuRasterizer, req_id: u64, mix: ColorMixSpace, dilution: f32, ground: [f32; 4]| -> (Vec<[u8; 4]>, Vec<[u8; 4]>) {
         let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
         brush.diameter = 24.0;
         brush.opacity = 1.0;
@@ -12089,7 +12090,7 @@ fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
             bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
             shape_strength: None,
             size: extent,
-            colored_ground: Some(GROUND),
+            colored_ground: Some(ground),
         };
         while !r.request_brush_stamp(req_id, &req).unwrap() {
             r.advance_papers(true, None).unwrap();
@@ -12103,10 +12104,13 @@ fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
         (canvas_rgba, strip_rgba)
     };
 
-    let (paint_canvas, paint_strip) = render_pair(&mut r, 201, ColorMixSpace::Paint, 0.5);
-    let (lin_canvas, lin_strip) = render_pair(&mut r, 202, ColorMixSpace::LinearRgb, 0.5);
-    let (_, dil_low_strip) = render_pair(&mut r, 203, ColorMixSpace::Paint, 0.15);
-    let (_, dil_high_strip) = render_pair(&mut r, 204, ColorMixSpace::Paint, 0.85);
+    let (paint_canvas, paint_strip) = render_pair(&mut r, 201, ColorMixSpace::Paint, 0.5, GROUND);
+    let (lin_canvas, lin_strip) = render_pair(&mut r, 202, ColorMixSpace::LinearRgb, 0.5, GROUND);
+    let (_, dil_low_strip) = render_pair(&mut r, 203, ColorMixSpace::Paint, 0.15, GROUND);
+    let (_, dil_high_strip) = render_pair(&mut r, 204, ColorMixSpace::Paint, 0.85, GROUND);
+    let (_, shade_strip) = render_pair(&mut r, 205, ColorMixSpace::Paint, 0.5, SHADE);
+    assert_eq!(shade_strip[2 * extent[0] as usize + 2], [38; 4], "a translucent ground stays translucent and premultiplied");
+    assert_eq!(shade_strip[3 * extent[0] as usize - 3], [0; 4], "the right half stays clear under a translucent ground");
 
     let idx = 32 * extent[0] as usize + 32;
     let painted = paint_strip[2 * extent[0] as usize + 2];

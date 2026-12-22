@@ -249,8 +249,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   `PadSize` also reports where that text sits, and the stroke keeps 2 px clear
   of it: moved up or down at full size when that clears it, otherwise flattened
   into the band between the two texts, still full width. Wet paint renders in
-  colour over the theme's secondary text grey on the left half, where the hint
-  takes that grey's contrasting text colour (`brush_pad_ground`); a second tip
+  colour over the theme's switch-track shade on the left half (the button ink at
+  switch-track opacity, so it sits on the glass like a switch track), where the
+  hint takes the theme's text colour (`brush_pad_ground`); a second tip
   that shades (Tone, or Relief and Gloss lit from 225°) renders in colour on a
   clear strip, and other brushes tint with the brush colour, or neutral ink for
   brushes that only shape or move paint.
