@@ -1666,10 +1666,10 @@ impl<M, A> PopupStack<M, A> {
                             frame.level + 1 == menus.len() && popup.keyboard_focus(),
                         );
                         if popup.natural_size[1] > popup.logical_size[1] {
-                            crate::Scrollbar {
+                            ctx.with_shaped_clip(pane, frame.outline.radii(), frame.outline.shape, |ctx| crate::Scrollbar {
                                 class: Default::default(), viewport: pane, content_height: popup.natural_size[1] as f32,
                                 offset_y: popup.scroll_y, state: crate::Interaction::NONE,
-                            }.paint(ctx, theme, crate::widget::ScrollbarPresentation::Always);
+                            }.paint(ctx, theme, crate::widget::ScrollbarPresentation::Always));
                         }
                     }
                 });
@@ -1934,7 +1934,7 @@ fn visible_panes<M, A>(menus: &[PopupModel<M, A>]) -> impl DoubleEndedIterator<I
 mod tests {
     use super::*;
     use crate::interaction::Interaction;
-    use crate::style::{DefaultClass, DefaultTheme, SurfaceTone, TextMeasureCache, TooltipCatalog};
+    use crate::style::{DefaultClass, DefaultTheme, ScrollbarCatalog, SurfaceTone, TextMeasureCache, TooltipCatalog};
     use crate::text_edit::KeyModifiers;
     use ctk_scene::TextMeasurer;
 
@@ -2133,6 +2133,26 @@ mod tests {
         let point = crate::overlay::pointer_anchor([200., 40.]);
         stack.open_menu((), "Menu".into(), rows(), point, &style, 3);
         assert_eq!(stack.root_menu().unwrap().placed_rect(viewport).y, point.max_y());
+    }
+
+    #[test]
+    fn a_scrolling_menu_clips_its_scrollbar_to_the_rounded_outline() {
+        let theme = DefaultTheme::dark();
+        let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let viewport = Rect::new(0., 0., 300., 175.);
+        let mut stack = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
+        stack.set_viewport(viewport);
+        stack.open_menu((), "Menu".into(), vec![(0..12).map(|i| PopupItemSpec::command(i.to_string(), Some(i))).collect()],
+            Rect::new(35., 6., 40., 12.), &style, 1);
+        let scene = stack.menu_scene(DefaultClass, 1., &theme).unwrap();
+        let thumb_fill = theme.scrollbar_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE).thumb_fill.0;
+        let thumb_clip = scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::QuadSdf { fill, clip, .. } if *fill == thumb_fill => Some(*clip),
+            _ => None,
+        }).expect("scrollbar thumb");
+        let outline = stack.presented_menu().unwrap().panes[0].outline;
+        let clip = scene.clips.resolved(thumb_clip.expect("scrollbar clipped to the menu"), &scene.transforms).unwrap();
+        assert_eq!(clip, (outline.rect, outline.radii()));
     }
 
     #[test]
