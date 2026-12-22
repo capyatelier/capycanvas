@@ -1,14 +1,49 @@
 use crate::anim::{AnimProp, Curve, SpringParams};
 
-const COAST_STOP_VELOCITY: f32 = 8.0;
-const RELEASE_WINDOW_NS: u64 = 50_000_000;
 const RELEASE_LEAD_MAX_NS: u64 = 25_000_000;
 const RELEASE_MOVE_EPSILON: f32 = 1e-4;
+const VELOCITY_SAMPLES: usize = 20;
+const VELOCITY_HORIZON_NS: u64 = 100_000_000;
+const VELOCITY_STOPPED_NS: u64 = 40_000_000;
+const SCROLL_FLING_MIN: f32 = 50.0;
+const SPLINE_DECELERATION: f64 = 0.015 * 9.80665 * 39.37 * 160.0 * 0.84;
+const SPLINE: [f64; 101] = spline_positions();
 pub const RUBBER_BAND: f32 = 0.55;
 pub const TRACKPAD_RUBBER_BAND: f32 = 0.075;
 const ELASTIC_AMPLITUDE: f32 = 0.31;
 const ELASTIC_RATE: f32 = 20.0 / 1.6;
 pub const CAROUSEL_SPRING: SpringParams = SpringParams::new(1.0, 0.5, 500.0);
+
+const fn spline_positions() -> [f64; 101] {
+    const fn cubic(a: f64, b: f64, s: f64) -> f64 { 3.0 * s * (1.0 - s) * ((1.0 - s) * a + s * b) + s * s * s }
+    let mut table = [1.0; 101];
+    let mut index = 1;
+    while index < 100 {
+        let (mut low, mut high, mut step) = (0.0, 1.0, 0);
+        while step < 64 {
+            let mid = (low + high) * 0.5;
+            if cubic(0.175, 0.35, mid) < index as f64 / 100.0 { low = mid } else { high = mid }
+            step += 1;
+        }
+        table[index] = cubic(0.5, 1.0, (low + high) * 0.5);
+        index += 1;
+    }
+    table[0] = 0.0;
+    table
+}
+
+fn spline_at(progress: f64) -> (f64, f64) {
+    if progress >= 1.0 { return (1.0, 0.0); }
+    let at = progress.max(0.0) * 100.0;
+    let index = (at as usize).min(99);
+    let step = SPLINE[index + 1] - SPLINE[index];
+    (SPLINE[index] + (at - index as f64) * step, step * 100.0)
+}
+
+fn spline_progress(fraction: f64) -> f64 {
+    let index = SPLINE.partition_point(|at| *at <= fraction).clamp(1, 100) - 1;
+    (index as f64 + (fraction - SPLINE[index]) / (SPLINE[index + 1] - SPLINE[index])) / 100.0
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReleaseHandoff {
@@ -18,57 +53,73 @@ pub struct ReleaseHandoff {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct DragVelocity {
-    position: [f32; 2],
-    device_ns: u64,
-    velocity: [f32; 2],
-    has_sample: bool,
+pub struct DragVelocity<const N: usize> {
+    times: [u64; VELOCITY_SAMPLES],
+    positions: [[f32; N]; VELOCITY_SAMPLES],
+    len: usize,
+    next: usize,
 }
 
-impl DragVelocity {
-    fn start(position: [f32; 2], device_ns: u64) -> Self {
-        Self { position, device_ns, velocity: [0.0; 2], has_sample: false }
+impl<const N: usize> Default for DragVelocity<N> {
+    fn default() -> Self { Self { times: [0; VELOCITY_SAMPLES], positions: [[0.0; N]; VELOCITY_SAMPLES], len: 0, next: 0 } }
+}
+
+impl<const N: usize> DragVelocity<N> {
+    fn start(position: [f32; N], device_ns: u64) -> Self {
+        let mut velocity = Self::default();
+        velocity.move_to(position, device_ns);
+        velocity
     }
 
-    fn move_to(&mut self, position: [f32; 2], device_ns: u64) -> [f32; 2] {
-        let dt = device_ns.saturating_sub(self.device_ns);
-        if dt > 0 {
-            let inst = [0, 1].map(|axis| (position[axis] - self.position[axis]) * 1e9 / dt as f32);
-            self.velocity = if self.has_sample {
-                [0, 1].map(|axis| self.velocity[axis] * 0.4 + inst[axis] * 0.6)
-            } else {
-                inst
-            };
-            self.position = position;
-            self.device_ns = device_ns;
-            self.has_sample = true;
-        }
-        self.velocity
+    fn newest(&self, back: usize) -> (u64, [f32; N]) {
+        let index = (self.next + VELOCITY_SAMPLES - 1 - back) % VELOCITY_SAMPLES;
+        (self.times[index], self.positions[index])
     }
 
-    fn velocity_at(&self, device_ns: u64) -> [f32; 2] {
-        if !self.has_sample || device_ns.saturating_sub(self.device_ns) > RELEASE_WINDOW_NS {
-            [0.0; 2]
-        } else {
-            self.velocity
+    fn move_to(&mut self, position: [f32; N], device_ns: u64) {
+        let last = (self.len > 0).then(|| self.newest(0).0);
+        if last == Some(device_ns) {
+            (self.next, self.len) = ((self.next + VELOCITY_SAMPLES - 1) % VELOCITY_SAMPLES, self.len - 1);
+        } else if last.is_some_and(|last| device_ns < last || device_ns - last > VELOCITY_STOPPED_NS) {
+            self.len = 0;
         }
+        (self.times[self.next], self.positions[self.next]) = (device_ns, position);
+        (self.next, self.len) = ((self.next + 1) % VELOCITY_SAMPLES, (self.len + 1).min(VELOCITY_SAMPLES));
     }
 
-    fn release(&mut self, next: Option<[f32; 2]>, shown: [f32; 2], device_ns: u64, now_ns: u64) -> ReleaseHandoff {
-        if let Some(pos) = next && (pos[0] - shown[0]).hypot(pos[1] - shown[1]) > RELEASE_MOVE_EPSILON {
-            self.move_to(pos, device_ns);
-            return ReleaseHandoff { from: pos, velocity: self.velocity_at(device_ns), start_ns: now_ns };
-        }
+    pub(crate) fn velocity_at(&self, device_ns: u64) -> [f32; N] {
+        let (newest_ns, newest) = self.newest(0);
+        if self.len == 0 || device_ns < newest_ns || device_ns - newest_ns > VELOCITY_STOPPED_NS { return [0.0; N]; }
+        let count = (0..self.len).take_while(|&back| newest_ns - self.newest(back).0 <= VELOCITY_HORIZON_NS).count();
+        let samples = || (0..count).map(|back| { let (ns, at) = self.newest(back); (-((newest_ns - ns) as f64) * 1e-9, at) });
+        let n = count as f64;
+        let (mean_t, mean_t2) = samples().fold((0.0, 0.0), |(t1, t2), (t, _)| (t1 + t / n, t2 + t * t / n));
+        std::array::from_fn(|axis| {
+            let offset = |at: [f32; N]| at[axis] as f64 - newest[axis] as f64;
+            let mean_x = samples().map(|(_, at)| offset(at) / n).sum::<f64>();
+            let [tt, tt2, t2t2, tx, t2x] = samples().fold([0.0; 5], |sums, (t, at)| {
+                let (t, t2, x) = (t - mean_t, t * t - mean_t2, offset(at) - mean_x);
+                [sums[0] + t * t, sums[1] + t * t2, sums[2] + t2 * t2, sums[3] + t * x, sums[4] + t2 * x]
+            });
+            let velocity = if count == 2 { tx / tt } else { (tx * t2t2 - t2x * tt2) / (tt * t2t2 - tt2 * tt2) };
+            if count >= 2 && velocity.is_finite() { velocity as f32 } else { 0.0 }
+        })
+    }
+
+    fn release(&self, next: Option<[f32; N]>, shown: [f32; N], device_ns: u64, now_ns: u64) -> ReleaseHandoff {
+        let pad = |values: [f32; N]| [0, 1].map(|axis| values.get(axis).copied().unwrap_or(0.0));
         let velocity = self.velocity_at(device_ns);
-        let moving = velocity[0].hypot(velocity[1]) > 0.0;
-        let lead = if moving { device_ns.saturating_sub(self.device_ns).min(RELEASE_LEAD_MAX_NS) } else { 0 };
-        ReleaseHandoff { from: shown, velocity, start_ns: now_ns.saturating_sub(lead) }
+        if let Some(pos) = next && pos.iter().zip(shown).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt() > RELEASE_MOVE_EPSILON {
+            return ReleaseHandoff { from: pad(pos), velocity: pad(velocity), start_ns: now_ns };
+        }
+        let lead = if velocity.iter().any(|v| *v != 0.0) { device_ns.saturating_sub(self.newest(0).0).min(RELEASE_LEAD_MAX_NS) } else { 0 };
+        ReleaseHandoff { from: pad(shown), velocity: pad(velocity), start_ns: now_ns.saturating_sub(lead) }
     }
 }
 
 pub fn free_spec(spring: SpringParams) -> SettleSpec {
     SettleSpec { free: [f32::MIN, f32::MAX], below: Zone::Free, above: Zone::Free, detents: Vec::new(), snaps: SnapPoints::Range,
-        spring, fling_velocity: 0.0, deceleration: 0.0, no_overshoot: false }
+        spring, fling_velocity: 0.0, no_overshoot: false }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,7 +161,7 @@ impl Detent {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum SnapPoints { Range, Points(Vec<f32>) }
+pub enum SnapPoints { Range, Scroll, Points(Vec<f32>) }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettleSpec {
@@ -121,7 +172,6 @@ pub struct SettleSpec {
     pub snaps: SnapPoints,
     pub spring: SpringParams,
     pub fling_velocity: f32,
-    pub deceleration: f32,
     pub no_overshoot: bool,
 }
 
@@ -137,7 +187,6 @@ impl SettleSpec {
             snaps: SnapPoints::Points(points),
             spring,
             fling_velocity,
-            deceleration: 0.0,
             no_overshoot: false,
         }
     }
@@ -182,8 +231,6 @@ impl SettleSpec {
 
     fn clamp(&self, offset: f32) -> f32 { let [low, high] = self.edges(); offset.clamp(low, high) }
 
-    fn edge_zone(&self, edge: f32) -> Zone { if edge <= self.edges()[0] { self.below } else { self.above } }
-
     fn zone_at(&self, offset: f32) -> Zone {
         let [low, high] = self.edges();
         if offset > high { self.above } else if offset < low { self.below } else { Zone::Free }
@@ -191,7 +238,7 @@ impl SettleSpec {
 
     pub fn target(&self, offset: f32, velocity: f32) -> Option<f32> {
         match &self.snaps {
-            SnapPoints::Range => (self.clamp(offset) != offset).then(|| self.clamp(offset)),
+            SnapPoints::Range | SnapPoints::Scroll => (self.clamp(offset) != offset).then(|| self.clamp(offset)),
             SnapPoints::Points(points) => {
                 let nearest = || points.iter().copied().min_by(|a, b| (a - offset).abs().total_cmp(&(b - offset).abs()));
                 if velocity.abs() < self.fling_velocity { return nearest(); }
@@ -252,61 +299,55 @@ fn carried_toward(from: f32, target: f32, velocity: f32) -> f32 { if (target - f
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     Rest(f32),
-    Held { offset: f32 },
+    Held { offset: f32, at_ns: u64 },
     Spring(SpringRun),
-    Coast { from: f32, velocity: f32, start_ns: u64, deceleration: f32, stop_ns: u64, edge: Option<(u64, f32, f32, Curve)> },
+    Coast { from: f32, distance: f32, start_ns: u64, duration_ns: u64, edge: Option<(u64, f32, f32, Curve)> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DragSettle { phase: Phase, committed: Option<Detent>, finger: DragVelocity }
+pub struct DragSettle { phase: Phase, committed: Option<Detent> }
 
 impl Default for DragSettle {
     fn default() -> Self { Self::at(0.0) }
 }
 
 impl DragSettle {
-    pub fn at(offset: f32) -> Self { Self { phase: Phase::Rest(offset), committed: None, finger: DragVelocity::start([offset, 0.0], 0) } }
+    pub fn at(offset: f32) -> Self { Self { phase: Phase::Rest(offset), committed: None } }
 
     pub fn is_held(&self) -> bool { matches!(self.phase, Phase::Held { .. }) }
     pub fn committed(&self) -> Option<Detent> { self.committed }
 
-    pub fn press_at(&mut self, device_ns: u64, now_ns: u64) -> f32 {
+    pub fn press_at(&mut self, finger: &mut DragVelocity<1>, device_ns: u64, now_ns: u64) -> f32 {
         let offset = self.sample(now_ns);
-        (self.phase, self.committed, self.finger) = (Phase::Held { offset }, None, DragVelocity::start([offset, 0.0], device_ns));
+        (self.phase, self.committed, *finger) = (Phase::Held { offset, at_ns: now_ns }, None, DragVelocity::start([offset], device_ns));
         offset
     }
 
-    pub fn drag_at(&mut self, spec: &SettleSpec, raw: f32, device_ns: u64, now_ns: u64, reduced: bool) -> f32 {
+    pub fn drag_at(&mut self, finger: &mut DragVelocity<1>, spec: &SettleSpec, raw: f32, device_ns: u64, now_ns: u64, reduced: bool) -> f32 {
         let shown = spec.present(raw);
-        let velocity = self.finger.move_to([shown, 0.0], device_ns)[0];
+        finger.move_to([shown], device_ns);
         if let Some(detent) = self.committed {
             if !detent.released(raw) { return self.target(); }
             self.committed = None;
         } else if let Some(detent) = spec.detents.iter().copied().find(|detent| detent.crossed(raw)) {
             self.committed = Some(detent);
-            self.spring_to(spec, self.sample(now_ns), detent.target, velocity, now_ns, reduced);
+            self.spring_to(spec, self.sample(now_ns), detent.target, finger.velocity_at(device_ns)[0], now_ns, reduced);
             return detent.target;
         }
-        self.phase = Phase::Held { offset: shown };
+        self.phase = Phase::Held { offset: shown, at_ns: now_ns };
         shown
     }
 
-    pub fn velocity(&self, device_ns: u64) -> f32 {
-        self.finger.velocity_at(device_ns)[0]
+    pub fn release_handoff(&self, finger: &DragVelocity<1>, spec: &SettleSpec, raw: Option<f32>, device_ns: u64, now_ns: u64) -> ReleaseHandoff {
+        finger.release(raw.map(|value| [spec.present(value)]), [self.sample(now_ns)], device_ns, now_ns)
     }
 
-    pub fn release_handoff(&mut self, spec: &SettleSpec, raw: Option<f32>, device_ns: u64, now_ns: u64) -> ReleaseHandoff {
-        let shown = self.sample(now_ns);
-        let next = raw.map(|value| [spec.present(value), 0.0]);
-        self.finger.release(next, [shown, 0.0], device_ns, now_ns)
-    }
-
-    pub fn release_at(&mut self, spec: &SettleSpec, raw: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> f32 {
+    pub fn release_at(&mut self, finger: &DragVelocity<1>, spec: &SettleSpec, raw: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> f32 {
         if self.committed.take().is_some() {
             if reduced { self.phase = Phase::Rest(self.target()); }
             return self.target();
         }
-        let handoff = self.release_handoff(spec, raw, device_ns, now_ns);
+        let handoff = self.release_handoff(finger, spec, raw, device_ns, now_ns);
         let start_ns = if spec.no_overshoot
             && spec
                 .target(handoff.from[0], handoff.velocity[0])
@@ -323,33 +364,30 @@ impl DragSettle {
         self.committed = None;
         match spec.target(offset, velocity) {
             Some(target) => self.spring_to(spec, offset, target, velocity, now_ns, reduced),
-            None if spec.snaps == SnapPoints::Range => self.fling(spec, offset, velocity, now_ns, reduced),
+            None if spec.snaps == SnapPoints::Scroll && velocity.abs() > SCROLL_FLING_MIN => self.fling(spec, offset, velocity, now_ns, reduced),
             None => self.phase = Phase::Rest(offset),
         }
         self.target()
     }
 
     pub fn fling(&mut self, spec: &SettleSpec, from: f32, velocity: f32, now_ns: u64, reduced: bool) {
-        if velocity.abs() < COAST_STOP_VELOCITY || spec.deceleration <= 0.0 {
-            self.phase = Phase::Rest(spec.clamp(from));
+        if let Some(target) = spec.target(from, velocity) { return self.spring_to(spec, from, target, velocity, now_ns, reduced); }
+        let rate = 0.78f64.ln() / 0.9f64.ln();
+        let decay = (0.35 * velocity.abs() as f64 / SPLINE_DECELERATION).ln() / (rate - 1.0);
+        let (duration, distance) = (decay.exp(), (SPLINE_DECELERATION * (rate * decay).exp()).copysign(velocity as f64));
+        let duration_ns = (duration * 1e9) as u64;
+        if duration_ns == 0 {
+            self.phase = Phase::Rest(from);
             return;
         }
-        let k = spec.deceleration;
-        let stop_ns = now_ns + ((velocity.abs() / COAST_STOP_VELOCITY).ln() / k * 1e9) as u64;
-        let rest = from + velocity / k * (1.0 - COAST_STOP_VELOCITY / velocity.abs());
-        let edge = spec.edges().into_iter().zip([-velocity, velocity])
-            .filter(|&(edge, outward)| ((edge - from) * velocity > 0.0 || edge == from && outward > 0.0) && (rest - edge) * velocity > 0.0)
-            .find_map(|(edge, _)| {
-                let decay = 1.0 - (edge - from) * k / velocity;
-                (decay > 0.0 && decay <= 1.0).then(|| {
-                    let at = -decay.ln() / k;
-                    let zone = spec.edge_zone(edge);
-                    let (spring, carried) = zone.rebound(spec.spring, 0.0, velocity * decay);
-                    let carried = if reduced || zone == Zone::Locked { 0.0 } else { carried };
-                    (now_ns + (at * 1e9) as u64, edge, carried, spring)
-                })
-            });
-        self.phase = Phase::Coast { from, velocity, start_ns: now_ns, deceleration: k, stop_ns, edge };
+        let (edge, zone) = if distance > 0.0 { (spec.edges()[1], spec.above) } else { (spec.edges()[0], spec.below) };
+        let edge = ((from as f64 + distance - edge as f64) * distance > 0.0).then(|| {
+            let progress = spline_progress((edge - from) as f64 / distance);
+            let (spring, carried) = zone.rebound(spec.spring, 0.0, (distance / duration * spline_at(progress).1) as f32);
+            let carried = if reduced || zone == Zone::Locked { 0.0 } else { carried };
+            (now_ns + (progress * duration * 1e9) as u64, edge, carried, spring)
+        });
+        self.phase = Phase::Coast { from, distance: distance as f32, start_ns: now_ns, duration_ns, edge };
     }
 
     pub fn spring_to(&mut self, spec: &SettleSpec, from: f32, target: f32, velocity: f32, now_ns: u64, reduced: bool) {
@@ -363,22 +401,22 @@ impl DragSettle {
         self.phase = if reduced || run.settle_ns == 0 { Phase::Rest(target) } else { Phase::Spring(run) };
     }
 
-    pub fn retarget(&mut self, spec: &SettleSpec, target: f32, now_ns: u64, reduced: bool) {
-        self.retarget_with_epsilon(spec, target, now_ns, reduced, AnimProp::Translation.settle_tolerance().0);
+    pub fn retarget(&mut self, finger: Option<&DragVelocity<1>>, spec: &SettleSpec, target: f32, now_ns: u64, reduced: bool) {
+        self.retarget_with_epsilon(finger, spec, target, now_ns, reduced, AnimProp::Translation.settle_tolerance().0);
     }
 
-    fn retarget_with_epsilon(&mut self, spec: &SettleSpec, target: f32, now_ns: u64, reduced: bool, epsilon: f32) {
+    fn retarget_with_epsilon(&mut self, finger: Option<&DragVelocity<1>>, spec: &SettleSpec, target: f32, now_ns: u64, reduced: bool, epsilon: f32) {
         self.committed = None;
         if self.target() == target && !self.is_held() {
             if reduced { self.phase = Phase::Rest(target); }
             return;
         }
-        let (from, velocity, start_ns) = if self.is_held() {
-            let shown = self.sample(now_ns);
-            let handoff = self.finger.release(None, [shown, 0.0], now_ns, now_ns);
-            (handoff.from[0], handoff.velocity[0], handoff.start_ns)
-        } else {
-            (self.sample(now_ns), self.motion_velocity(now_ns), now_ns)
+        let (from, velocity, start_ns) = match (finger, self.phase) {
+            (Some(finger), Phase::Held { offset, at_ns }) => {
+                let handoff = finger.release(None, [offset], finger.newest(0).0 + now_ns.saturating_sub(at_ns), now_ns);
+                (handoff.from[0], handoff.velocity[0], handoff.start_ns)
+            }
+            _ => (self.sample(now_ns), self.motion_velocity(now_ns), now_ns),
         };
         let carried = carried_toward(from, target, velocity);
         let start_ns = if carried != 0.0 { start_ns } else { now_ns };
@@ -391,10 +429,9 @@ impl DragSettle {
     }
 
     pub fn reduced(mut self) -> Self {
-        match self.phase {
+        match &mut self.phase {
             Phase::Spring(run) => self.phase = Phase::Rest(run.target),
-            Phase::Coast { edge: Some((at, edge, _, spring)), from, velocity, start_ns, deceleration, stop_ns } =>
-                self.phase = Phase::Coast { edge: Some((at, edge, 0.0, spring)), from, velocity, start_ns, deceleration, stop_ns },
+            Phase::Coast { edge: Some((_, _, carried, _)), .. } => *carried = 0.0,
             _ => {}
         }
         self
@@ -408,8 +445,8 @@ impl DragSettle {
             Phase::Spring(run) => run.state(now_ns).1,
             Phase::Coast { edge: Some((at, _, carried, spring)), .. } if now_ns >= at =>
                 spring.spring_state(0.0, carried, (now_ns - at) as f32 * 1e-9).map_or(0.0, |(_, v)| v),
-            Phase::Coast { velocity, start_ns, deceleration, stop_ns, .. } =>
-                if now_ns >= stop_ns { 0.0 } else { velocity * (-deceleration * now_ns.saturating_sub(start_ns) as f32 * 1e-9).exp() },
+            Phase::Coast { distance, start_ns, duration_ns, .. } =>
+                (distance as f64 * 1e9 / duration_ns as f64 * spline_at(now_ns.saturating_sub(start_ns) as f64 / duration_ns as f64).1) as f32,
         }
     }
 
@@ -418,7 +455,7 @@ impl DragSettle {
             Phase::Rest(offset) | Phase::Held { offset, .. } => offset,
             Phase::Spring(run) => run.target,
             Phase::Coast { edge: Some((_, edge, _, _)), .. } => edge,
-            Phase::Coast { from, velocity, deceleration, .. } => from + velocity / deceleration * (1.0 - COAST_STOP_VELOCITY / velocity.abs()),
+            Phase::Coast { from, distance, .. } => from + distance,
         }
     }
 
@@ -430,7 +467,7 @@ impl DragSettle {
                 let (epsilon, _) = AnimProp::Translation.settle_tolerance();
                 now_ns < at + (spring.spring_settle_from(0.0, velocity, epsilon).unwrap_or(0.0) * 1e9) as u64
             }
-            Phase::Coast { stop_ns, .. } => now_ns < stop_ns,
+            Phase::Coast { start_ns, duration_ns, .. } => now_ns < start_ns + duration_ns,
         }
     }
 
@@ -438,15 +475,14 @@ impl DragSettle {
         match self.phase {
             Phase::Rest(offset) | Phase::Held { offset, .. } => offset,
             Phase::Spring(run) => run.state(now_ns).0,
-            Phase::Coast { from, velocity, start_ns, deceleration, stop_ns, edge } => {
+            Phase::Coast { from, distance, start_ns, duration_ns, edge } => {
                 if let Some((at, edge, edge_velocity, spring)) = edge && now_ns >= at {
                     let (epsilon, _) = AnimProp::Translation.settle_tolerance();
                     let t = (now_ns - at) as f32 * 1e-9;
                     let settle = spring.spring_settle_from(0.0, edge_velocity, epsilon).unwrap_or(0.0);
                     return if t >= settle { edge } else { edge + spring.spring_state(0.0, edge_velocity, t).map_or(0.0, |(d, _)| d) };
                 }
-                let t = (now_ns.min(stop_ns).saturating_sub(start_ns)) as f32 * 1e-9;
-                from + velocity / deceleration * (1.0 - (-deceleration * t).exp())
+                (from as f64 + distance as f64 * spline_at(now_ns.saturating_sub(start_ns) as f64 / duration_ns as f64).0) as f32
             }
         }
     }
@@ -505,7 +541,7 @@ enum GlidePhase {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DragGlide {
     phase: GlidePhase,
-    finger: DragVelocity,
+    finger: DragVelocity<2>,
 }
 
 impl DragGlide {
@@ -534,7 +570,9 @@ impl DragGlide {
         let shown = spec.clamp(self.sample(now_ns));
         let next = raw.map(|point| spec.clamp(point));
         let mut handoff = self.finger.release(next, shown, device_ns, now_ns);
-        handoff.velocity = if reduced { [0.0; 2] } else { spec.cap_velocity(handoff.velocity) };
+        let held = self.finger.newest(0).1;
+        let pinned = |axis: usize| spec.bounds.is_some_and(|[lo, hi]| held[axis] <= lo[axis] || held[axis] >= hi[axis]);
+        handoff.velocity = if reduced { [0.0; 2] } else { spec.cap_velocity([0, 1].map(|axis| if pinned(axis) { 0.0 } else { handoff.velocity[axis] })) };
         self.glide_from(spec, handoff.from, handoff.velocity, handoff.start_ns, reduced);
         handoff
     }
@@ -714,6 +752,7 @@ impl EdgeReveal {
         self.open = open;
         let target = if open { 1.0 } else { 0.0 };
         self.settle.retarget_with_epsilon(
+            None,
             &free_spec(spring),
             target,
             now_ns,
@@ -748,8 +787,8 @@ pub enum EdgeBackStep {
 enum EdgeBackState {
     #[default]
     Idle,
-    Armed { id: u64, origin: [f32; 2], rtl: bool, velocity: DragVelocity },
-    Claimed { id: u64, origin: [f32; 2], rtl: bool, velocity: DragVelocity },
+    Armed { id: u64, origin: [f32; 2], rtl: bool, velocity: DragVelocity<1> },
+    Claimed { id: u64, origin: [f32; 2], rtl: bool, velocity: DragVelocity<1> },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -841,7 +880,7 @@ impl EdgeBackTrack {
                         id,
                         origin: event.pos,
                         rtl,
-                        velocity: DragVelocity::start(event.pos, event.device_ns),
+                        velocity: DragVelocity::start([event.pos[0]], event.device_ns),
                     };
                     EdgeBackStep::Tracking
                 } else {
@@ -858,7 +897,7 @@ impl EdgeBackTrack {
                         self.state = EdgeBackState::Idle;
                         return EdgeBackStep::Ignored;
                     }
-                    velocity.move_to(event.pos, event.device_ns);
+                    velocity.move_to([event.pos[0]], event.device_ns);
                     let inward = if rtl { origin[0] - event.pos[0] } else { event.pos[0] - origin[0] };
                     let dy = (event.pos[1] - origin[1]).abs();
                     if inward >= EDGE_BACK_SLOP && inward > dy * 1.2 {
@@ -873,7 +912,7 @@ impl EdgeBackTrack {
                     }
                 }
                 EdgeBackState::Claimed { id, origin, rtl, mut velocity } => {
-                    velocity.move_to(event.pos, event.device_ns);
+                    velocity.move_to([event.pos[0]], event.device_ns);
                     self.state = EdgeBackState::Claimed { id, origin, rtl, velocity };
                     EdgeBackStep::Dragging
                 }
@@ -887,9 +926,8 @@ impl EdgeBackTrack {
                     self.state = EdgeBackState::Idle;
                     EdgeBackStep::Ignored
                 }
-                EdgeBackState::Claimed { origin, rtl, mut velocity, .. } => {
+                EdgeBackState::Claimed { origin, rtl, velocity, .. } => {
                     self.state = EdgeBackState::Idle;
-                    velocity.move_to(event.pos, event.device_ns);
                     let inward = if rtl { origin[0] - event.pos[0] } else { event.pos[0] - origin[0] };
                     let speed = velocity.velocity_at(event.device_ns)[0] * if rtl { -1.0 } else { 1.0 };
                     let committed = enabled && (inward >= EDGE_BACK_COMMIT || (inward >= EDGE_BACK_SLOP && speed >= EDGE_BACK_FLING_VELOCITY));
@@ -919,8 +957,8 @@ mod tests {
 
     fn scroll() -> SettleSpec {
         let edge = Zone::Resist { max_travel: 600.0, stiffness: RUBBER_BAND };
-        SettleSpec { free: [0.0, 1000.0], below: edge, above: edge, detents: Vec::new(), snaps: SnapPoints::Range,
-            spring: SpringParams::new(1.0, 0.5, 500.0), fling_velocity: 400.0, deceleration: 4.2, no_overshoot: false }
+        SettleSpec { free: [0.0, 1000.0], below: edge, above: edge, detents: Vec::new(), snaps: SnapPoints::Scroll,
+            spring: SpringParams::new(1.0, 0.5, 500.0), fling_velocity: 400.0, no_overshoot: false }
     }
 
     fn snaps(points: Vec<f32>) -> SettleSpec { SettleSpec { snaps: SnapPoints::Points(points), ..scroll() } }
@@ -968,13 +1006,13 @@ mod tests {
         assert_eq!(spec.target(70.0, -600.0), Some(0.0));
         assert_eq!(spec.target(100.0, 600.0), Some(200.0));
         assert_eq!(spec.target(260.0, 600.0), Some(200.0), "past the last snap a fling settles on it");
-        let mut settle = DragSettle::at(0.0);
-        settle.press_at(0, 0);
+        let (mut settle, mut finger) = (DragSettle::at(0.0), DragVelocity::default());
+        settle.press_at(&mut finger, 0, 0);
         for (i, at) in [10.0, 22.0, 34.0].iter().enumerate() {
             let t = (i as u64 + 1) * 10 * MS;
-            settle.drag_at(&spec, *at, t, t, false);
+            settle.drag_at(&mut finger, &spec, *at, t, t, false);
         }
-        assert_eq!(settle.release_at(&spec, None, 31 * MS, 31 * MS, false), 80.0, "the drag's own velocity picks the snap");
+        assert_eq!(settle.release_at(&finger, &spec, None, 31 * MS, 31 * MS, false), 80.0, "the drag's own velocity picks the snap");
     }
 
     #[test]
@@ -992,6 +1030,112 @@ mod tests {
             paths.push([30, 90, 160].map(|t| { let mut probe = DragSettle::at(0.0); probe.spring_to(&spec, 30.0, 80.0, 900.0, 0, false); probe.sample(t * MS) }));
         }
         assert!(paths.windows(2).all(|pair| pair[0] == pair[1]), "the spring is solved from elapsed time");
+    }
+
+    fn tracked(samples: &[(f32, u64)], now_ms: Option<u64>) -> (DragSettle, DragVelocity<1>) {
+        let spec = free_spec(SpringParams::new(1.0, 1.0, 500.0));
+        let (mut settle, mut finger) = (DragSettle::at(samples[0].0), DragVelocity::default());
+        settle.press_at(&mut finger, samples[0].1 * MS, samples[0].1 * MS);
+        for &(at, ms) in &samples[1..] { settle.drag_at(&mut finger, &spec, at, ms * MS, now_ms.unwrap_or(ms) * MS, false); }
+        (settle, finger)
+    }
+
+    #[test]
+    fn release_velocity_fits_a_quadratic_to_the_newest_20_samples_within_100_ms_and_forgets_a_pause_over_40_ms() {
+        let speed = |samples: &[(f32, u64)], at_ms: u64| tracked(samples, None).1.velocity_at(at_ms * MS)[0];
+        let close = |got: f32, want: f32| (got - want).abs() < 1e-2;
+        let line: Vec<(f32, u64)> = (0..6).map(|i| (5.0 * i as f32, 8 * i as u64)).collect();
+        let back: Vec<(f32, u64)> = line.iter().map(|&(at, ms)| (-at, ms)).collect();
+        assert!(close(speed(&line, 40), 625.0) && close(speed(&back, 40), -625.0), "{} {}", speed(&line, 40), speed(&back, 40));
+        assert!(close(tracked(&line, Some(40)).1.velocity_at(40 * MS)[0], 625.0), "moves read in one UI tick keep their device times");
+        let quadratic = speed(&[(0.0, 0), (1.0, 10), (4.0, 20)], 20);
+        assert!(close(quadratic, 400.0), "0, 1, 4 pt at 0, 10, 20 ms is 400 pt/s at the newest sample, not {quadratic}");
+        let reversal = speed(&[(0.0, 0), (16.0, 10), (24.0, 20), (24.0, 30), (16.0, 40), (0.0, 50)], 50);
+        assert!(close(reversal, -2000.0), "a reversal reports the newest direction: {reversal}");
+        let repeated = speed(&[(0.0, 0), (5.0, 10), (7.0, 10), (14.0, 20)], 20);
+        assert!(close(repeated, 700.0), "a repeated device time replaces its position: {repeated}");
+        let ramp = |count: u64| -> Vec<(f32, u64)> { [(30.0, 0)].into_iter().chain((1..count).map(|ms| (ms as f32, ms))).collect() };
+        assert!(close(speed(&ramp(21), 20), 1000.0) && !close(speed(&ramp(20), 19), 1000.0), "only the newest 20 samples count");
+        let aged = |shift: u64| -> Vec<(f32, u64)> { [(30.0, 0)].into_iter().chain((1..=10).map(|i| ((10 * i + shift) as f32, 10 * i + shift))).collect() };
+        assert!(!close(speed(&aged(0), 100), 1000.0) && close(speed(&aged(1), 101), 1000.0), "a sample 100 ms old counts and 101 ms old does not");
+        let paused = |gap: u64| speed(&[(0.0, 0), (10.0, 10), (20.0, 20), (30.0, 20 + gap), (40.0, 30 + gap)], 30 + gap);
+        assert!(!close(paused(40), 1000.0) && close(paused(41), 1000.0), "a move over 40 ms after the last starts the history again");
+        let (_, moving) = tracked(&[(0.0, 0), (10.0, 10), (20.0, 20)], None);
+        assert!(close(moving.velocity_at(60 * MS)[0], 1000.0) && moving.velocity_at(61 * MS) == [0.0], "a lift over 40 ms after the last move carries nothing");
+        assert_eq!(moving.velocity_at(19 * MS), [0.0], "a lift before the last move is not a release");
+        assert_eq!(speed(&[(5.0, 0), (5.0, 10), (5.0, 20)], 20), 0.0);
+
+        let spec = free_spec(SpringParams::new(1.0, 1.0, 500.0));
+        let (settle, finger) = tracked(&[(0.0, 0), (10.0, 10), (20.0, 20)], None);
+        let lifted = settle.release_handoff(&finger, &spec, Some(70.0), 28 * MS, 30 * MS);
+        assert!(lifted.from == [70.0, 0.0] && lifted.start_ns == 30 * MS && close(lifted.velocity[0], 1000.0), "a moved lift starts there now at the moves' speed: {lifted:?}");
+        let resting = settle.release_handoff(&finger, &spec, Some(20.0), 28 * MS, 30 * MS);
+        assert!(resting.from == [20.0, 0.0] && resting.start_ns == 22 * MS && close(resting.velocity[0], 1000.0), "{resting:?}");
+        let (settle, finger) = tracked(&[(5.0, 0), (5.0, 10)], None);
+        let still = settle.release_handoff(&finger, &spec, None, 12 * MS, 14 * MS);
+        assert_eq!((still.velocity, still.start_ns), ([0.0; 2], 14 * MS));
+
+        let mut glide = DragGlide::at([0.0, 0.0]);
+        glide.press_at(0, 0);
+        glide.drag_at(&GlideSpec::FREE, [1.0, -1.0], 10 * MS, 10 * MS);
+        glide.drag_at(&GlideSpec::FREE, [4.0, -4.0], 20 * MS, 20 * MS);
+        let thrown = glide.release_at(&GlideSpec::FREE, None, 20 * MS, 20 * MS, false);
+        assert!(close(thrown.velocity[0], 400.0) && close(thrown.velocity[1], -400.0), "a 2D glide uses the same fit: {thrown:?}");
+        let walled = GlideSpec { bounds: Some([[0.0, 0.0], [100.0, 1000.0]]), deceleration: 5.0, max_speed: 3200.0, stop_speed: 12.0, rebound: 0.25 };
+        let mut pinned = DragGlide::at([40.0, 0.0]);
+        pinned.press_at(0, 0);
+        for i in 1..=6u64 { pinned.drag_at(&walled, [40.0 + 30.0 * i as f32, 10.0 * i as f32], 16 * i * MS, 16 * i * MS); }
+        let released = pinned.release_at(&walled, Some([220.0, 70.0]), 112 * MS, 112 * MS, false);
+        assert!(released.velocity[0] == 0.0 && close(released.velocity[1], 625.0), "a glide held against a bound keeps only its free axis: {released:?}");
+        for up in [100.0, 101.0] {
+            let mut thrown = DragGlide::at([89.0, 0.0]);
+            thrown.press_at(0, 0);
+            thrown.drag_at(&walled, [99.0, 0.0], 10 * MS, 10 * MS);
+            let hit = thrown.release_at(&walled, Some([up, 0.0]), 12 * MS, 12 * MS, false);
+            assert!(close(hit.velocity[0], 1000.0) && thrown.is_moving(), "a lift at {up} hits the bound and rebounds: {hit:?}");
+        }
+
+        let (mut sheet, mut finger) = (DragSettle::at(100.0), DragVelocity::default());
+        sheet.press_at(&mut finger, 0, 1_000 * MS);
+        sheet.drag_at(&mut finger, &spec, 90.0, 10 * MS, 1_010 * MS, false);
+        sheet.retarget(Some(&finger), &spec, 0.0, 1_010 * MS, false);
+        assert!(close(sheet.motion_velocity(1_010 * MS), -1000.0), "closing a held sheet keeps its speed: {}", sheet.motion_velocity(1_010 * MS));
+    }
+
+    #[test]
+    fn a_scroll_release_coasts_on_androids_spline_for_its_distance_and_lifetime_at_any_frame_rate() {
+        let spec = crate::component::scroll_settle_spec(100_000.0, Zone::Resist { max_travel: 400.0, stiffness: RUBBER_BAND });
+        let runway = 50_000.0;
+        for (speed, distance, lifetime_ns, mid_at, mid_speed) in [
+            (300.0, 24.024, 228_800_263u64, 20.7046, 71.8632), (1000.0, 194.3136, 555_181_775, 167.465, 239.544),
+            (2000.0, 647.3988, 924_855_398, 557.9468, 479.0879), (4000.0, 2156.9521, 1_540_680_089, 1858.9231, 958.1759),
+            (8000.0, 7186.363, 2_566_558_126, 6193.413, 1916.352),
+        ] {
+            for sign in [1.0f32, -1.0] {
+                let case = format!("{} pt/s", sign * speed);
+                let mut settle = DragSettle::at(runway);
+                let target = settle.settle_from(&spec, runway, sign * speed, 0, false);
+                assert!((target - runway - sign * distance).abs() < 0.01, "{case} travels {distance} pt, not {}", target - runway);
+                assert!(settle.settling(lifetime_ns - 100_000) && !settle.settling(lifetime_ns + 100_000), "{case} lasts {lifetime_ns} ns");
+                let mid = lifetime_ns * 505 / 1000;
+                assert!((settle.sample(mid) - runway - sign * mid_at).abs() < 0.02, "{case} at 50.5 %: {}", settle.sample(mid) - runway);
+                assert!((settle.motion_velocity(mid) - sign * mid_speed).abs() < 0.05, "{case} at 50.5 %: {} pt/s", settle.motion_velocity(mid));
+                assert_eq!((settle.sample(lifetime_ns + 1), settle.motion_velocity(lifetime_ns + 1)), (target, 0.0), "{case} stops exactly at its target");
+                let shown = settle.sample(mid);
+                assert_eq!(settle.press_at(&mut DragVelocity::default(), mid, mid), shown, "{case}: a regrab takes the shown position");
+            }
+        }
+        let mut slow = DragSettle::at(runway);
+        assert!(slow.settle_from(&spec, runway, 50.0, 0, false) == runway && !slow.is_moving(), "50 pt/s does not coast");
+        assert!((slow.settle_from(&spec, runway, -51.0, 0, false) - runway + 1.1079).abs() < 0.01 && slow.is_moving(), "51 pt/s coasts");
+        for frames in rates() {
+            let mut settle = DragSettle::at(1000.0);
+            settle.settle_from(&spec, 1000.0, 1000.0, 0, false);
+            let (end, path) = run(&mut settle, &frames, 0);
+            let longest = frames.iter().copied().max().unwrap();
+            assert!(end >= 555_181_775 && end - 555_181_775 <= longest, "the coast ends after 555.2 ms, not {end} ns");
+            assert!(path[0] > 1000.0 && path.windows(2).all(|pair| pair[1] >= pair[0]) && *path.last().unwrap() == settle.target(), "{path:?}");
+        }
     }
 
     #[test]
@@ -1012,15 +1156,24 @@ mod tests {
         let mut inside = DragSettle::at(100.0);
         inside.fling(&spec, 100.0, 300.0, 0, false);
         assert!(inside.target() < 1000.0 && (inside.sample(10_000 * MS) - inside.target()).abs() < 1e-3, "a fling that stops short coasts to rest");
+        let edge = crate::component::scroll_settle_spec(1000.0, Zone::Resist { max_travel: 600.0, stiffness: RUBBER_BAND });
+        let mut hit = DragSettle::at(900.0);
+        hit.fling(&edge, 900.0, 3000.0, 0, false);
+        let crossing = 33_449_869;
+        assert!(hit.sample(crossing - 2_000) < 1000.0 && hit.sample(crossing + 2_000) > 1000.0, "the coast reaches the end 33.45 ms in");
+        assert!((hit.motion_velocity(crossing) - 2974.67).abs() < 0.5, "it carries the spline's speed at the end into the rebound: {}", hit.motion_velocity(crossing));
+        let mut outward = DragSettle::at(1000.0);
+        outward.fling(&edge, 1000.0, 500.0, 0, false);
+        assert!((outward.motion_velocity(0) - 499.776).abs() < 0.05 && outward.target() == 1000.0, "a launch at the end rebounds at once: {}", outward.motion_velocity(0));
     }
 
     #[test]
     fn a_column_gives_a_little_below_its_minimum_commits_closed_at_the_crossover_mid_drag_and_reopens_only_past_its_hysteresis() {
         let spec = column();
-        let mut settle = DragSettle::at(300.0);
-        settle.press_at(0, 0);
+        let (mut settle, mut finger) = (DragSettle::at(300.0), DragVelocity::default());
+        settle.press_at(&mut finger, 0, 0);
         let mut t = 0;
-        let mut drag = |settle: &mut DragSettle, raw: f32| { t += 8 * MS; (settle.drag_at(&spec, raw, t, t, false), t) };
+        let mut drag = |settle: &mut DragSettle, raw: f32| { t += 8 * MS; (settle.drag_at(&mut finger, &spec, raw, t, t, false), t) };
         let gives: Vec<f32> = [240.0, 220.0, 190.0, 160.0, 151.0].iter().map(|raw| 240.0 - drag(&mut settle, *raw).0).collect();
         assert!(gives.windows(2).all(|pair| pair[1] > pair[0]) && gives.iter().all(|give| *give < 16.0), "a heavy, limited give below the minimum: {gives:?}");
         assert_eq!(settle.committed(), None);
@@ -1031,16 +1184,16 @@ mod tests {
         let (reopened, _) = drag(&mut settle, 205.0);
         assert!(settle.committed().is_none() && reopened > 220.0, "dragging back past the hysteresis point reopens it: {reopened}");
         let (_, at) = drag(&mut settle, 140.0);
-        assert_eq!(settle.release_at(&spec, None, at + MS, at + MS, false), 0.0, "a release while committed closes it");
+        assert_eq!(settle.release_at(&finger, &spec, None, at + MS, at + MS, false), 0.0, "a release while committed closes it");
     }
 
     #[test]
     fn low_motion_snaps_releases_and_edge_overshoot_while_a_drag_still_follows_the_finger() {
         let spec = scroll();
-        let mut settle = DragSettle::at(0.0);
-        settle.press_at(0, 0);
-        assert!(settle.drag_at(&spec, -150.0, 10 * MS, 10 * MS, true) < 0.0, "overdrag still shows under low motion");
-        assert_eq!(settle.release_at(&spec, None, 11 * MS, 11 * MS, true), 0.0);
+        let (mut settle, mut finger) = (DragSettle::at(0.0), DragVelocity::default());
+        settle.press_at(&mut finger, 0, 0);
+        assert!(settle.drag_at(&mut finger, &spec, -150.0, 10 * MS, 10 * MS, true) < 0.0, "overdrag still shows under low motion");
+        assert_eq!(settle.release_at(&finger, &spec, None, 11 * MS, 11 * MS, true), 0.0);
         assert_eq!((settle.sample(11 * MS), settle.settling(11 * MS)), (0.0, false));
         settle.fling(&spec, 900.0, 3000.0, 20 * MS, true);
         let path: Vec<f32> = (0..200).map(|i| settle.sample(20 * MS + i * 5 * MS)).collect();
@@ -1072,18 +1225,18 @@ mod tests {
         let now_base = 1_000 * MS;
         for frame_ns in [16_666_667u64, 8_333_333u64] {
             let scroll_spec = scroll();
-            let mut settle = DragSettle::at(200.0);
-            settle.press_at(dev_base, now_base);
+            let (mut settle, mut finger) = (DragSettle::at(200.0), DragVelocity::default());
+            settle.press_at(&mut finger, dev_base, now_base);
             let step = 20.0 * (frame_ns as f32 / 16_666_667.0);
             let mut pos = 200.0;
             for i in 1..=6u64 {
                 pos += step;
-                let shown = settle.drag_at(&scroll_spec, pos, dev_base + i * frame_ns, now_base + i * frame_ns, false);
+                let shown = settle.drag_at(&mut finger, &scroll_spec, pos, dev_base + i * frame_ns, now_base + i * frame_ns, false);
                 assert!((shown - pos).abs() < 1e-3);
             }
             let up_dev = dev_base + 7 * frame_ns;
             let up_now = now_base + 7 * frame_ns;
-            let handoff = settle.release_handoff(&scroll_spec, Some(pos), up_dev, up_now);
+            let handoff = settle.release_handoff(&finger, &scroll_spec, Some(pos), up_dev, up_now);
             assert!((handoff.velocity[0] - 1200.0).abs() < 2.0, "duplicate-pos Up keeps full speed: {handoff:?}");
             settle.settle_from(&scroll_spec, handoff.from[0], handoff.velocity[0], handoff.start_ns, false);
             let post: Vec<f32> = (0..120).map(|i| settle.sample(up_now + i * frame_ns)).collect();
@@ -1222,7 +1375,6 @@ mod tests {
         assert_eq!(spec.free, [0.0, 360.0]);
         assert_eq!(spec.below, Zone::Locked);
         assert_eq!(spec.above, Zone::Locked);
-        assert_eq!(spec.deceleration, 0.0);
         assert_eq!(spec.snaps, SnapPoints::Points(vec![0.0, 140.0, 360.0]));
         for (value, expected) in [(-10.0, 0), (0.0, 0), (69.0, 0), (71.0, 1), (140.0, 1), (249.0, 1), (251.0, 2), (500.0, 2)] {
             assert_eq!(spec.stop_index(value), expected, "{value}");
@@ -1419,10 +1571,11 @@ mod tests {
         let t0 = 100 * MS;
 
         let mut settle = DragSettle::at(0.0);
-        let _ = settle.press_at(t0, t0);
-        let _ = settle.drag_at(&spec, -10.0, t0 + 40 * MS, t0 + 40 * MS, false);
+        let mut finger = DragVelocity::default();
+        let _ = settle.press_at(&mut finger, t0, t0);
+        let _ = settle.drag_at(&mut finger, &spec, -10.0, t0 + 40 * MS, t0 + 40 * MS, false);
         let release_ns = t0 + 41 * MS;
-        assert_eq!(settle.release_at(&spec, Some(-10.0), release_ns, release_ns, false), 0.0);
+        assert_eq!(settle.release_at(&finger, &spec, Some(-10.0), release_ns, release_ns, false), 0.0);
         assert_eq!(settle.sample(release_ns), -10.0);
         let s16 = settle.sample(release_ns + 16 * MS);
         let s32 = settle.sample(release_ns + 32 * MS);
@@ -1431,9 +1584,9 @@ mod tests {
         assert!(s32 > s16 && s48 > s32 && s48 <= 0.0, "expected monotonic return: {s16}, {s32}, {s48}");
 
         let mut pos_settle = DragSettle::at(0.0);
-        let _ = pos_settle.press_at(t0, t0);
-        let _ = pos_settle.drag_at(&spec, 10.0, t0 + 40 * MS, t0 + 40 * MS, false);
-        assert_eq!(pos_settle.release_at(&spec, Some(10.0), release_ns, release_ns, false), 0.0);
+        let _ = pos_settle.press_at(&mut finger, t0, t0);
+        let _ = pos_settle.drag_at(&mut finger, &spec, 10.0, t0 + 40 * MS, t0 + 40 * MS, false);
+        assert_eq!(pos_settle.release_at(&finger, &spec, Some(10.0), release_ns, release_ns, false), 0.0);
         let p16 = pos_settle.sample(release_ns + 16 * MS);
         let p32 = pos_settle.sample(release_ns + 32 * MS);
         assert!(p16 < 10.0 && p16 > 0.0, "expected immediate return toward 0 at 16ms, got {p16}");

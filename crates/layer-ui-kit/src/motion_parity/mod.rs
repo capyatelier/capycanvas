@@ -22,7 +22,6 @@ pub(super) enum Reference {
 pub(super) enum Ctk {
     Spring(SpringParams),
     Tween(Curve, f32),
-    Decay(f32),
     Loop(f32),
 }
 
@@ -98,7 +97,6 @@ fn ctk_at(curve: Ctk, seconds: f32) -> f32 {
     match curve {
         Ctk::Spring(params) => 1.0 - params.curve().spring_state(1.0, 0.0, seconds).map_or(0.0, |(displacement, _)| displacement),
         Ctk::Tween(curve, ms) => if ms <= 0.0 { 1.0 } else { curve.sample((seconds * 1000.0 / ms).clamp(0.0, 1.0)) },
-        Ctk::Decay(per_second) => 1.0 - (-per_second * seconds).exp(),
         Ctk::Loop(ms) => (seconds * 1000.0 / ms).fract(),
     }
 }
@@ -112,7 +110,6 @@ pub(super) fn mismatch(want: &Want, have: &Have) -> Option<String> {
         (Reference::Spring { damping, mass, stiffness }, Ctk::Spring(params)) =>
             (damping - params.damping_ratio).abs() <= 0.005 && ((stiffness / mass) / (params.stiffness / params.mass) - 1.0).abs() <= 0.01,
         (Reference::Timed { ms, .. } | Reference::Smooth { ms } | Reference::Loop { ms }, Ctk::Tween(_, have) | Ctk::Loop(have)) => (ms - have).abs() <= 1.0,
-        (Reference::Decay { per_second }, Ctk::Decay(have)) => (per_second / have - 1.0).abs() <= 0.01,
         _ => false,
     };
     if !exact || worst.0 > 0.01 { why.push(format!("curve {:?} vs {:?} differs by {:.2} at {:.0} ms", want.curve, have.curve, worst.0, worst.1 * 1000.0)); }
@@ -135,7 +132,7 @@ fn known(disposition: &str, ids: &[&str], exclusions: &[&str]) -> bool {
 }
 
 const PINNED_FAILING: usize = 0;
-const PINNED_DELIBERATE: usize = 6;
+const PINNED_DELIBERATE: usize = 7;
 
 #[test]
 fn every_gtk_animation_row_matches_ctk_motion_or_is_pinned() {

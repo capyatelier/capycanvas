@@ -9085,3 +9085,23 @@ fn phone_sheet_drawer_table_sizes_every_panel_by_shared_content_measure() {
         }
     }
 }
+
+#[test]
+fn a_submenu_regrab_during_its_return_starts_from_the_shown_page_and_a_slow_nudge_stays() {
+    const MS: u64 = 1_000_000;
+    let width = 366.0;
+    let spec = layer_ui_kit::components::phone_sheet::phone_menu_swipe_settle_spec(width);
+    let route = layer_ui::PhoneMenuRoute { page: None, path: Vec::new() };
+    let touch = |phase, x: f32, ms: u64| PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [x, 400.0], [390.0, 844.0], ms * MS).with_device_ns(ms * MS);
+    let start = |x: f32, ms: u64| ctk::SwipeClaimStart { origin: [x, 400.0], lane: ctk::ContactLane::Touch, device_ns: ms * MS, now_ns: ms * MS };
+    let mut swipe = super::PhoneMenuSwipeHost::default();
+    swipe.begin(1, route.clone(), 1, width, false, start(100.0, 0));
+    for (x, ms) in [(160.0, 16), (124.0, 32)] { swipe.track.pointer(&spec, &touch(PointerPhase::Move, x, ms), x, false); }
+    swipe.track.pointer(&spec, &touch(PointerPhase::Up, 120.0, 48), 120.0, false);
+    let shown = swipe.track.sample(144 * MS).clamp(0.0, width);
+    swipe.begin(1, route, 1, width, false, start(200.0, 144));
+    assert_eq!(swipe.track.sample(144 * MS), shown, "a regrab takes the page where it shows");
+    swipe.track.pointer(&spec, &touch(PointerPhase::Move, 210.0, 184), 210.0, false);
+    swipe.track.pointer(&spec, &touch(PointerPhase::Up, 210.0, 192), 210.0, false);
+    assert_ne!(swipe.track.committed(), Some(true), "a slow 10 pt nudge does not go back");
+}

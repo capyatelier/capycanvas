@@ -251,6 +251,30 @@ fn touch_scroll_velocity_follows_device_times_when_moves_arrive_in_one_ui_tick()
 }
 
 #[test]
+fn a_touch_scroll_flick_faster_than_8000_pt_per_s_is_bounded_once_and_coasts_androids_distance() {
+    let area = ScrollAreaKey(44);
+    let mut transforms = TransformTree::new();
+    let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let mut scrolls = ScrollTree::new();
+    let sid = scrolls.push(ScrollNode {
+        offset: SyncedScrollOffset::default(),
+        content_size: Size::new(200.0, 40_200.0),
+        viewport_size: Size::new(200.0, 200.0),
+        transform: tx,
+    });
+    let touch = |phase, y: f32, ms: u64| PointerEvent::touch(1, phase, [50.0, y], [200.0, 200.0], ms * 1_000_000);
+    let mut scroll = ScrollController::new(area);
+    let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Down, 1000.0, 0), Some((sid, tx, 40_000.0)));
+    for step in 1..=6u64 {
+        let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Move, 1000.0 - 100.0 * step as f32, 10 * step), Some((sid, tx, 40_000.0)));
+    }
+    let up = scroll.handle_pointer::<()>(&touch(PointerPhase::Up, 400.0, 66), Some((sid, tx, 40_000.0)));
+    let fling = up.effects_iter().find_map(|effect| match effect { Effect::StartFling(fling) => Some(*fling), _ => None }).expect("a flick coasts");
+    assert_eq!(fling.velocity_y, 8000.0, "a 10000 pt/s flick is bounded to 8000 pt/s");
+    assert!((fling.settle.target() - 600.0 - 7186.363).abs() < 0.01, "and coasts 7186.36 pt: {}", fling.settle.target() - 600.0);
+}
+
+#[test]
 fn presented_scroll_moves_hit_offset_and_descendant_pixels_together() {
     let mut transforms = TransformTree::new();
     let group_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
@@ -5630,8 +5654,8 @@ fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() 
         scene
     };
 
-    for rtl in [false, true] {
-        let base_t = if rtl { 5_000 * MS } else { 0 };
+    for (pass, (rtl, release_frames)) in [(false, 4u64), (true, 4), (false, 5), (true, 5)].into_iter().enumerate() {
+        let base_t = pass as u64 * 5_000 * MS;
         let mut env = Env {
             page: 1,
             dir: std::cmp::Ordering::Equal,
@@ -5679,7 +5703,7 @@ fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() 
         assert!((still.transforms.get(pool.id_for(layer_key)).unwrap().translation[0] - sign * 190.0).abs() < 1e-2);
         assert!(still.dirty_rects.is_empty());
 
-        let release_ns = t0 + 4 * 16 * MS;
+        let release_ns = t0 + release_frames * 16 * MS;
         let release_x = start_x + sign * 200.0;
         let up = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Up, [release_x, 550.0], viewport, release_ns).with_device_ns(release_ns);
         assert_eq!(env.track.borrow_mut().pointer(&spec, &up, release_x, false), SwipeStep::Released { target: pane.width, index: 1 });

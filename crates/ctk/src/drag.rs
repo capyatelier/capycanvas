@@ -2,7 +2,7 @@ use ctk_scene::Rect;
 use crate::dispatch::{PointerEvent, PointerPhase, PointerSource};
 use crate::reorder::{PullOut, PullStep};
 use crate::anim::SpringParams;
-use crate::settle::{DragGlide, DragSettle, GlideSpec, ReleaseHandoff, SettleSpec, SwipeStep, free_spec};
+use crate::settle::{DragGlide, DragSettle, DragVelocity, GlideSpec, ReleaseHandoff, SettleSpec, SwipeStep, free_spec};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DirectStep { Down, Move, Up(ReleaseHandoff), Cancel }
@@ -399,6 +399,7 @@ pub struct DirectSwipe<K> {
     start: f32,
     sign: f32,
     settle: DragSettle,
+    finger: DragVelocity<1>,
 }
 
 impl<K> DirectSwipe<K> {
@@ -415,10 +416,10 @@ impl<K> DirectSwipe<K> {
         device_ns: u64,
         now_ns: u64,
     ) -> Self {
-        let mut settle = DragSettle::at(initial);
-        let shown = settle.press_at(device_ns, now_ns);
+        let (mut settle, mut finger) = (DragSettle::at(initial), DragVelocity::default());
+        let shown = settle.press_at(&mut finger, device_ns, now_ns);
         let sign = if sign < 0.0 { -1.0 } else { 1.0 };
-        Self { payload, origin: SwipeOrigin::Pending { press: origin, shown }, start: cancel_target, sign, settle }
+        Self { payload, origin: SwipeOrigin::Pending { press: origin, shown }, start: cancel_target, sign, settle, finger }
     }
 
     pub fn accepts_source(source: PointerSource) -> bool { source.is_touch() }
@@ -444,14 +445,14 @@ impl<K> DirectSwipe<K> {
 
     pub fn drag(&mut self, spec: &SettleSpec, along: f32, device_ns: u64, now_ns: u64, reduced: bool) -> Option<f32> {
         let origin = self.resolve_origin(spec)?;
-        Some(self.settle.drag_at(spec, (along - origin) * self.sign, device_ns, now_ns, reduced))
+        Some(self.settle.drag_at(&mut self.finger, spec, (along - origin) * self.sign, device_ns, now_ns, reduced))
     }
 
     pub fn release(&mut self, spec: &SettleSpec, along: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> Option<f32> {
         let origin = self.resolve_origin(spec)?;
         self.origin = SwipeOrigin::Released;
         let raw = along.map(|value| (value - origin) * self.sign);
-        Some(self.settle.release_at(spec, raw, device_ns, now_ns, reduced))
+        Some(self.settle.release_at(&self.finger, spec, raw, device_ns, now_ns, reduced))
     }
 
     pub fn cancel(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) -> f32 {
@@ -550,7 +551,8 @@ impl<K> SheetTrack<K> {
     }
 
     pub fn animate_to(&mut self, stop: usize, target: f32, spring: SpringParams, now_ns: u64, reduced: bool) {
-        if let Some(swipe) = self.swipe.take() {
+        let swipe = self.swipe.take();
+        if let Some(swipe) = &swipe {
             self.settle = swipe.settle();
         }
         self.contact = None;
@@ -559,7 +561,7 @@ impl<K> SheetTrack<K> {
         if reduced {
             self.settle.snap(target);
         } else {
-            self.settle.retarget(&free_spec(spring), target, now_ns, false);
+            self.settle.retarget(swipe.as_ref().map(|swipe| &swipe.finger), &free_spec(spring), target, now_ns, false);
         }
     }
 
@@ -857,7 +859,7 @@ impl<K> PageSwipeTrack<K> {
             self.settle.snap(from);
             self.settle.spring_to(spec, from, 0.0, 0.0, now_ns, false);
         } else {
-            self.settle.retarget(spec, 0.0, now_ns, false);
+            self.settle.retarget(None, spec, 0.0, now_ns, false);
         }
     }
 
@@ -1020,7 +1022,6 @@ mod tests {
             snaps: SnapPoints::Points(vec![0.0, 240.0]),
             spring: SpringParams::new(1.0, 1.0, 500.0),
             fling_velocity: 120.0,
-            deceleration: 0.0,
             no_overshoot: false,
         };
         let mut swipe = DirectSwipe::press("drawer", 400.0, -1.0, 0.0, 0, 0);
@@ -1223,13 +1224,13 @@ mod tests {
         let mut swipe = DirectSwipe::press((), 500.0, -1.0, 336.0, 0, 0);
         let zero_move = swipe.drag(&spec, 500.0, 16 * MS, 16 * MS, false).unwrap();
         assert!((zero_move - 336.0).abs() < 1e-3, "zero movement must stay at 336, got {zero_move}");
-        assert!(swipe.settle().velocity(16 * MS).abs() < 1e-2);
+        assert!(swipe.finger.velocity_at(16 * MS)[0].abs() < 1e-2);
 
         let outward = swipe.drag(&spec, 480.0, 32 * MS, 32 * MS, false).unwrap();
         assert!(outward > 336.0 && outward < 352.0, "outward drag moves smoothly past 336: {outward}");
-        let expected_v = (outward - 336.0) / 0.016 * 0.6;
-        let measured_v = swipe.settle().velocity(32 * MS);
-        assert!((measured_v - expected_v).abs() < 1.0 && measured_v < 200.0, "velocity uses display coordinates: {measured_v} vs {expected_v}");
+        let expected_v = (outward - 336.0) / 0.016 * 1.5;
+        let measured_v = swipe.finger.velocity_at(32 * MS)[0];
+        assert!((measured_v - expected_v).abs() < 1.0, "velocity fits display coordinates: {measured_v} vs {expected_v}");
 
         let back = swipe.drag(&spec, 500.0, 48 * MS, 48 * MS, false).unwrap();
         assert!((back - 336.0).abs() < 1e-3, "{back}");

@@ -44,7 +44,7 @@ enum ToolSetDrop {
 pub struct ToolSetPanel {
     panel: Panel,
     pub(crate) scroll: ScrollView,
-    press: Option<ChoicePress>,
+    press: Option<Box<ChoicePress>>,
     last_selected: Option<u32>,
     pending_reveal: Cell<Option<u32>>,
     reveal_offset: Cell<Option<(f32, f32)>>,
@@ -167,10 +167,10 @@ impl PanelModule for ToolSetPanel {
                         let Some((_, bounds)) = ctx.hits.hit_path(event.pos, ctx.scroll_offsets).find(|(r, _)| r.owner == *source) {
                         let (kind, label) = choice_drag_info(self.panel, ctx.snapshot, action, *grab);
                         ctx.bubbles.press_pull(*grab, event, bounds);
-                        self.press = Some(ChoicePress {
+                        self.press = Some(Box::new(ChoicePress {
                             grab: *grab, reorder: ctk::ReorderDrag::pickup(kind, event, hit_rect), choice_key: *key,
                             source: *source, label, panel_bounds: bounds, pulled: false, internal_drag: false, drop: None,
-                        });
+                        }));
                         return Update::consumed().with_capture();
                     }
                 }

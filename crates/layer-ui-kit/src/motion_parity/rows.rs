@@ -76,7 +76,7 @@ fn bubble(name: &'static str) -> super::Have {
 }
 fn scrollbar_slider() -> super::Have { let t = crate::theme::SCROLLBAR_SLIDER; have(tween(t.curve, t.duration), T::Size) }
 fn scrollbar_fade() -> super::Have { let t = crate::theme::SCROLLBAR_FADE; have(tween(t.curve, t.duration), T::Opacity) }
-fn kinetic() -> super::Have { have(Ctk::Decay(source_number("ctk/src/component.rs", "SCROLL_DECELERATION")), T::Position) }
+fn kinetic() -> super::Have { have(Ctk::Tween(Curve::CubicBezier { x1: 0.175, y1: 0.5, x2: 0.35, y2: 1.0 }, 555.2), T::Position) }
 fn overshoot() -> super::Have { have(spring(ctk::settle::CAROUSEL_SPRING), T::Position) }
 fn pulse() -> super::Have { have(Ctk::Loop(source_number("layer-ui-kit/src/components/progress.rs", "PULSE_PERIOD_NS") / 1e6), T::Position) }
 fn menu_item() -> super::Have {
@@ -167,7 +167,7 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "progress.spinner", gtk: "files/proof.rs:504 (GtkSpinner, _spinner.scss:12 spin 1s linear infinite)", trigger: "Proof is working",
             want: want(R::Loop { ms: 1000.0 }, T::Position), ctk: C::Ctk("layer-ui-kit progress PULSE_PERIOD_NS", pulse) },
         Row { id: "scroll.kinetic", gtk: "gtkscrolledwindow.c:182 (DECELERATION_FRICTION 4)", trigger: "fling a list", want: want(R::Decay { per_second: 4.0 }, T::Position),
-            ctk: C::Ctk("ctk component.rs SCROLL_DECELERATION", kinetic) },
+            ctk: C::Deliberate("owner 12-22: Android OverScroller fling spline, 555 ms at 1000 pt/s", kinetic) },
         Row { id: "scroll.overshoot", gtk: "gtkscrolledwindow.c:181,183, gtkkineticscrolling.c:44-52 (critically damped, k = 20^2 / 4)", trigger: "fling or drag past a list end",
             want: with(want(adw(1.0, 1.0, 100.0), T::Position), Pivot::None, true, Reduced::Snap), ctk: C::Deliberate(OWNER_SPRINGS, || super::Have { overshoot: true, ..overshoot() }) },
         Row { id: "scrollbar.slider", gtk: "_scrolling.scss:4,8,18 (all 200 ms linear: slider grows on hover)", trigger: "hover a scrollbar", want: want(timed(200.0, LINEAR), T::Size),

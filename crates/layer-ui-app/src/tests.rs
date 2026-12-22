@@ -1842,7 +1842,8 @@ fn a_finger_or_pen_fling_into_a_list_end_carries_on_screen_into_the_overshoot_an
         assert!(drag.iter().all(|(shown, live, rebuilt)| (live - shown).abs() < 0.01 && (rebuilt - shown).abs() < 0.01), "pen {pen}: {drag:?}");
         let path = list.release(120.0, &mut t);
         let frames: Vec<f32> = [drag[5].1].into_iter().chain(path.iter().copied()).collect();
-        assert!(frames.windows(2).all(|pair| (pair[1] - pair[0]).abs() < 4000.0 * 0.0084 + 1.0), "pen {pen}: the fling continues from the release: {frames:?}");
+        let launch = 20.0 / 0.008;
+        assert!(frames.windows(2).all(|pair| (pair[1] - pair[0]).abs() < launch * 0.0084 + 1.0), "pen {pen}: the fling continues from the release: {frames:?}");
         let low = frames.iter().copied().fold(f32::MAX, f32::min);
         assert!(low < -1.0, "pen {pen}: the fling's speed carries past the top edge: {frames:?}");
         let at = frames.iter().position(|y| *y == low).unwrap();

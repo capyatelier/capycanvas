@@ -86,7 +86,7 @@ impl DrawerSwipe {
     pub(crate) fn panel(&self) -> Panel { self.swipe.payload.1 }
     fn spec(&self) -> ctk::SettleSpec {
         ctk::SettleSpec { free: [0.0, self.travel], below: ctk::settle::Zone::Locked, above: ctk::settle::Zone::Locked, detents: Vec::new(),
-            snaps: ctk::SnapPoints::Points(vec![0.0, self.travel]), spring: CAPY_METRICS.motion.navigation, fling_velocity: self.travel * 0.5, deceleration: 0.0, no_overshoot: false }
+            snaps: ctk::SnapPoints::Points(vec![0.0, self.travel]), spring: CAPY_METRICS.motion.navigation, fling_velocity: self.travel * 0.5, no_overshoot: false }
     }
     pub(crate) fn drag(&mut self, x: f32, device_ns: u64, now_ns: u64, reduced: bool) { let s = self.spec(); self.swipe.drag(&s, x, device_ns, now_ns, reduced); }
     pub(crate) fn release(&mut self, x: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> bool { let s = self.spec(); self.swipe.release(&s, x, device_ns, now_ns, reduced).unwrap_or(0.0) > 0.0 }

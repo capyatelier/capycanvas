@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::{Arc, OnceLock}};
 
-use ctk::{AnimProp, DragSettle, Lerp, PaintCtx, SettleSpec, SnapPoints, SpringParams, StyleTweens, Transition};
+use ctk::{AnimProp, DragSettle, DragVelocity, Lerp, PaintCtx, SettleSpec, SnapPoints, SpringParams, StyleTweens, Transition};
 use ctk::settle::{RUBBER_BAND, Zone};
 use ctk::widget::tab_bar::{DockTabAllocation, TabSlideTracker};
 use layer_ui::{Bounds, Edge, GroupPlacement, Panel, ResolvedLayout, TabHit, WORKSPACE_SPACING};
@@ -13,7 +13,7 @@ const COLUMN_SPRING: SpringParams = SpringParams::new(1.0, 1.0, 1000.0);
 
 fn column_give_spec() -> SettleSpec {
     SettleSpec { free: [0.0, f32::MAX], below: Zone::Resist { max_travel: COLUMN_GIVE, stiffness: RUBBER_BAND }, above: Zone::Free,
-        detents: Vec::new(), snaps: SnapPoints::Range, spring: COLUMN_SPRING, fling_velocity: 0.0, deceleration: 0.0, no_overshoot: false }
+        detents: Vec::new(), snaps: SnapPoints::Range, spring: COLUMN_SPRING, fling_velocity: 0.0, no_overshoot: false }
 }
 
 fn trimmed(bounds: Bounds, edge: Edge, by: f32) -> Bounds {
@@ -25,7 +25,7 @@ fn trimmed(bounds: Bounds, edge: Edge, by: f32) -> Bounds {
 pub struct ColumnGive { pub groups: Vec<u32>, pub moving_edge: Edge, pub under: f32 }
 
 #[derive(Clone, Debug, Default)]
-struct GiveMotion { settle: DragSettle, groups: Vec<u32>, edge: Option<Edge> }
+struct GiveMotion { settle: DragSettle, finger: DragVelocity<1>, groups: Vec<u32>, edge: Option<Edge> }
 
 #[derive(Debug, Default)]
 pub struct DockTabSnapshot {
@@ -151,11 +151,11 @@ impl DockLayoutMotion {
         let spec = column_give_spec();
         match give {
             Some(ColumnGive { groups, moving_edge, under }) => {
-                if !self.give.settle.is_held() { self.give.settle.press_at(now_ns, now_ns); }
-                self.give.settle.drag_at(&spec, -under, now_ns, now_ns, reduced);
+                if !self.give.settle.is_held() { self.give.settle.press_at(&mut self.give.finger, now_ns, now_ns); }
+                self.give.settle.drag_at(&mut self.give.finger, &spec, -under, now_ns, now_ns, reduced);
                 (self.give.groups, self.give.edge) = (groups, Some(moving_edge));
             }
-            None if self.give.settle.is_held() => { self.give.settle.release_at(&spec, None, now_ns, now_ns, reduced); }
+            None if self.give.settle.is_held() => { self.give.settle.release_at(&self.give.finger, &spec, None, now_ns, now_ns, reduced); }
             None => { self.give.settle.finish(now_ns); }
         }
     }

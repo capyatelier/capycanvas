@@ -310,6 +310,7 @@ pub struct ControlTransitions<O> {
     values: HashMap<u64, ValueMotion>,
     value_targets: HashMap<u64, f32>,
     settles: HashMap<u64, crate::DragSettle>,
+    fingers: HashMap<u64, crate::DragVelocity<1>>,
     surfaces: StyleTweens<u64, SurfaceFrame>,
     presses: HashMap<u64, PressEntry>,
     pub(crate) retiring: HashMap<u64, SurfaceFrame>,
@@ -333,6 +334,7 @@ impl<O> Default for ControlTransitions<O> {
             values: HashMap::new(),
             value_targets: HashMap::new(),
             settles: HashMap::new(),
+            fingers: HashMap::new(),
             surfaces: StyleTweens::new(),
             presses: HashMap::new(),
             retiring: HashMap::new(),
@@ -365,6 +367,7 @@ impl<O: Clone> ControlTransitions<O> {
             self.tweens.clear();
             self.values.clear();
             self.settles.clear();
+            self.fingers.clear();
             self.surfaces.clear();
             self.presses.clear();
             self.active_owners.clear();
@@ -379,6 +382,7 @@ impl<O: Clone> ControlTransitions<O> {
             self.values.clear();
             self.value_targets.clear();
             self.settles.clear();
+            self.fingers.clear();
             self.rings.clear();
             self.lists.clear();
             self.pages.clear();
@@ -527,6 +531,7 @@ impl<O: Clone> ControlTransitions<O> {
                 self.value_targets.remove(key);
                 self.values.remove(key);
                 self.settles.remove(key);
+                self.fingers.remove(key);
                 self.rings.remove(key);
                 self.lists.remove(key);
                 self.pages.remove(key);
@@ -592,10 +597,11 @@ impl<O: Clone> ControlTransitions<O> {
         let settle = self.settles.entry(key).or_insert_with(|| crate::DragSettle::at(target));
         let spec = crate::settle::free_spec(spring);
         if held {
-            if !settle.is_held() { settle.press_at(now_ns, now_ns); }
-            settle.drag_at(&spec, target, now_ns, now_ns, reduced);
+            let finger = self.fingers.entry(key).or_default();
+            if !settle.is_held() { settle.press_at(finger, now_ns, now_ns); }
+            settle.drag_at(finger, &spec, target, now_ns, now_ns, reduced);
         } else {
-            settle.retarget(&spec, target, now_ns, reduced);
+            settle.retarget(self.fingers.remove(&key).as_ref(), &spec, target, now_ns, reduced);
         }
         if settle.settling(now_ns) { self.active_owners.insert(key, owner.clone()); }
         settle.sample(now_ns)

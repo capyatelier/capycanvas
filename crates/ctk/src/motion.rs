@@ -47,6 +47,7 @@ pub struct DeclaredSettleTranslation {
     pub transform: TransformId,
     pub base: [f32; 2],
     pub scale: [f32; 2],
+    pub range: [f32; 2],
     pub damage: Rect,
     pub settle: crate::DragSettle,
 }
@@ -131,6 +132,7 @@ enum TranslationDriver {
     Settle {
         base: [f32; 2],
         scale: [f32; 2],
+        range: [f32; 2],
         settle: crate::DragSettle,
     },
 }
@@ -160,9 +162,9 @@ impl LiveTranslation {
                     None => (to, false),
                 }
             }
-            TranslationDriver::Settle { base, scale, settle } => {
+            TranslationDriver::Settle { base, scale, range, settle } => {
                 let active = settle.settling(now_ns);
-                let value = if active { settle.sample(now_ns) } else { settle.target() };
+                let value = if active { settle.sample(now_ns) } else { settle.target() }.clamp(range[0], range[1]);
                 ([base[0] + scale[0] * value, base[1] + scale[1] * value], active)
             }
         }
@@ -523,6 +525,7 @@ impl CompositorMotionState {
                 let driver = TranslationDriver::Settle {
                     base: decl.base,
                     scale: decl.scale,
+                    range: decl.range,
                     settle: decl.settle,
                 };
                 if let Some(existing) = prev_translations.iter().find(|t| t.key == decl.key && t.driver == driver) {
@@ -532,7 +535,7 @@ impl CompositorMotionState {
                     next.applied = false;
                     self.live_translations.push(next);
                 } else if decl.settle.is_moving() {
-                    let v = decl.settle.target();
+                    let v = decl.settle.target().clamp(decl.range[0], decl.range[1]);
                     let last_bounds = prev_translations.iter().find(|t| t.key == decl.key).and_then(|t| t.last_bounds);
                     self.live_translations.push(LiveTranslation {
                         key: decl.key,
@@ -1139,6 +1142,32 @@ mod tests {
         assert_eq!(path.first().copied(), Some(0.0), "low motion snaps an overdrag back to the edge at once");
     }
 
+    #[test]
+    fn a_coast_or_rebound_follows_a_resized_range_from_where_it_shows_and_rests_inside_it() {
+        let edge = crate::settle::Zone::Resist { max_travel: 400.0, stiffness: crate::settle::RUBBER_BAND };
+        for (from, speed, resize_ms, max) in [(500.0, 1000.0, 96, 550.0), (500.0, 1000.0, 96, 2000.0), (900.0, 3000.0, 64, 1100.0), (900.0, 3000.0, 64, 990.0)] {
+            let case = format!("from {from} at {speed} pt/s, resized to {max} after {resize_ms} ms");
+            let mut scene = SceneTransaction::empty(ctk_scene::Size::new(200.0, 400.0), 1.0);
+            let transform = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+            let scroll_id = scene.scrolls.push(ctk_scene::ScrollNode {
+                offset: ctk_scene::SyncedScrollOffset::default(), content_size: ctk_scene::Size::new(200.0, 1400.0),
+                viewport_size: ctk_scene::Size::new(200.0, 400.0), transform,
+            });
+            let mut settle = crate::DragSettle::at(from);
+            settle.settle_from(&crate::component::scroll_settle_spec(1000.0, edge), from, speed, 0, false);
+            let mut comp = CompositorMotionState::new();
+            comp.start_scroll_fling(ScrollFlingAnim { key: ScrollAreaKey(9), scroll_id, transform, offset_y: from, velocity_y: speed, max_scroll_y: 1000.0, edge, settle, settled_max: 1000.0 });
+            let (mut now, mut path) = (0, vec![from]);
+            while comp.is_active() && now < 5_000 * MS {
+                now += 8 * MS;
+                if now == resize_ms * MS { comp.rebind_scroll_fling(ScrollAreaKey(9), scroll_id, transform, max); }
+                path.extend(comp.apply_and_step(now, &mut scene).scroll_updates.iter().map(|(_, y)| *y));
+            }
+            assert!(!comp.is_active() && path.windows(2).all(|pair| (pair[1] - pair[0]).abs() < speed * 0.008 + 1.0), "{case}: no jump: {path:?}");
+            assert!((0.0..=max).contains(path.last().unwrap()), "{case}: it rests inside the new range: {path:?}");
+        }
+    }
+
     struct TouchpadRig {
         scene: SceneTransaction,
         binding: crate::widget::scrollbar::ScrollBinding,
@@ -1240,7 +1269,7 @@ mod tests {
     #[test]
     fn platform_momentum_reaching_the_end_overshoots_and_returns_on_appkits_rebound() {
         let frame = 8_333_333;
-        for (speed, peak, back) in [(1000.0, 9.1234, 0.4506), (2500.0, 22.8085, 0.5381), (5000.0, 36.4936, 0.5820)] {
+        for (speed, peak, back) in [(1000.0, 9.1234, 0.4506), (2500.0, 22.8085, 0.5381), (5000.0, 45.617, 0.6026)] {
             let delta = speed / 125.0;
             let mut rig = TouchpadRig::at(1000.0 - 10.0 * delta);
             rig.stream(crate::ScrollGesture::Momentum, &[delta; 10], 0, 8);
@@ -1249,13 +1278,42 @@ mod tests {
             let (fling, path) = rig.glide(&effects, 80 * MS, frame);
             assert!(matches!(fling.edge, crate::settle::Zone::Elastic { .. }), "{speed}: {:?}", fling.edge);
             let top = path.iter().copied().fold(f32::MIN, f32::max) - 1000.0;
-            assert!((top - peak).abs() < 0.01 * peak, "{speed} px/s, capped at 4000, peaks 0.31 v / (12.5 e) = {peak} past the end, not {top}");
+            assert!((top - peak).abs() < 0.01 * peak, "{speed} px/s, bounded at 8000, peaks 0.31 v / (12.5 e) = {peak} past the end, not {top}");
             let after = path.iter().position(|y| *y - 1000.0 == top).unwrap();
             let within = path[after..].iter().position(|y| *y - 1000.0 <= 0.5).unwrap() + after + 1;
             let since_impact = (80 * MS + within as u64 * frame - 72 * MS) as f32 * 1e-9;
             assert!((back..back + frame as f32 * 1e-9 + 1e-3).contains(&since_impact), "{speed}: back within half a pixel {back} s after the impact, not {since_impact} s");
             assert!(path[after..].iter().all(|y| *y >= 1000.0 - 0.25) && *path.last().unwrap() == 1000.0, "{speed}: no bounce back past the end: {path:?}");
         }
+    }
+
+    #[test]
+    fn platform_momentum_crossing_the_end_rebounds_from_it_at_its_own_speed_and_never_coasts_back() {
+        let mut rig = TouchpadRig::at(954.0);
+        assert_eq!(rig.stream(crate::ScrollGesture::Momentum, &[24.0, 16.0, 4.0], 0, 10), [978.0, 994.0, 998.0]);
+        let effects = rig.send(crate::ScrollGesture::Momentum, 3.0, 30);
+        let (fling, path) = rig.glide(&effects, 30 * MS, 8_333_333);
+        assert!(fling.velocity_y > 0.0 && path.iter().all(|y| *y >= 998.0) && path.iter().any(|y| *y > 1000.0) && *path.last().unwrap() == 1000.0,
+            "the stream hits the end at its own speed and rebounds: {fling:?} {path:?}");
+        assert!(rig.send(crate::ScrollGesture::Momentum, 2.0, 40).iter().all(|e| !matches!(e, Effect::StartFling(_))), "the rest of the stream is spent");
+    }
+
+    #[test]
+    fn momentum_past_a_stretched_end_or_in_one_tick_rebounds_only_outward() {
+        let mut stretched = TouchpadRig::at(990.0);
+        stretched.send(crate::ScrollGesture::Held, 30.0, 0);
+        stretched.send(crate::ScrollGesture::Held, 10.0, 10);
+        let effects = stretched.send(crate::ScrollGesture::Momentum, -10.0, 20);
+        let (_, path) = stretched.glide(&effects, 20 * MS, 8_333_333);
+        assert!(path.iter().all(|y| *y >= 1000.0 - 0.25) && *path.last().unwrap() == 1000.0, "an inward tail does not pull a stretched list inside: {path:?}");
+
+        let mut merged = TouchpadRig::at(976.0);
+        assert_eq!(merged.stream(crate::ScrollGesture::Momentum, &[8.0, 8.0], 0, 8), [984.0, 992.0]);
+        merged.send(crate::ScrollGesture::Momentum, 8.0, 24);
+        let effects = merged.send(crate::ScrollGesture::Momentum, 8.0, 24);
+        let (_, path) = merged.glide(&effects, 24 * MS, 8_333_333);
+        let top = path.iter().copied().fold(f32::MIN, f32::max) - 1000.0;
+        assert!(top > 1.0 && *path.last().unwrap() == 1000.0, "deltas sharing a time still carry their speed into the rebound: {top} {path:?}");
     }
 
     #[test]

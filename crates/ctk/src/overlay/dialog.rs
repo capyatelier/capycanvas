@@ -372,6 +372,7 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                     transform: target.1,
                     base: ends.0,
                     scale: ends.1,
+                    range: [0.0, self.extent(pane)],
                     damage: pane,
                     settle,
                 });
@@ -442,7 +443,7 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                 let now_ns = ctx.now_ns();
                 let held = settle.is_held();
                 let settling = !held && settle.settling(now_ns);
-                let offset = if held || settling { settle.sample(now_ns) } else { settle.target() };
+                let offset = if held { settle.sample(now_ns) } else if settling { settle.sample(now_ns).clamp(0.0, extent) } else { settle.target() };
                 let covered = 1.0 - offset / extent;
                 let compositor = if held {
                     Some(SlideCompositor::Live)

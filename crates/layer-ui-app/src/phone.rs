@@ -559,8 +559,9 @@ struct PhoneMenuSwipeHost {
 
 impl PhoneMenuSwipeHost {
     fn begin(&mut self, key: u64, route: PhoneMenuRoute, menu_serial: u64, width: f32, rtl: bool, start: SwipeClaimStart) {
-        let initial = PageSwipeTrack::sample(&self.track, start.now_ns);
-        (self.route, self.menu_serial, self.width, self.held_lane) = (Some(route), Some(menu_serial), width.max(1.0), Some(start.lane));
+        let width = width.max(1.0);
+        let initial = PageSwipeTrack::sample(&self.track, start.now_ns).clamp(0.0, width);
+        (self.route, self.menu_serial, self.width, self.held_lane) = (Some(route), Some(menu_serial), width, Some(start.lane));
         self.track.press_from(key, start.origin[0], SwipeDirection::from_rtl_back(rtl).sign(), initial, start.device_ns, start.now_ns);
     }
     fn step(&mut self, now_ns: u64) -> bool {
