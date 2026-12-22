@@ -6964,9 +6964,9 @@ fn phone_color_swatches_align_flush_to_11px_padding_with_main_portrait_26px_and_
         host.update_snapshot(snap, 10 * MS);
         let built = host.build_scene(vp, 1.0, Some(true), 10 * MS);
         let tree = host.build_accessibility_tree();
-        let chooser_x = tree.nodes.iter().find_map(|(_, n)| {
-            (n.author_id() == Some("palette-chooser")).then(|| n.bounds()).flatten().map(|b| b.x0 as f32)
-        }).expect("non-phone palette chooser x");
+        let wheel_x = tree.nodes.iter().find_map(|(_, n)| {
+            (n.role() == accesskit::Role::ColorWell).then(|| n.bounds()).flatten().map(|b| b.x0 as f32)
+        }).expect("non-phone color wheel x");
         let saved_hits: Vec<ctk_scene::Rect> = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
             host.latest_layout().parts.with_panel(*hit, |panel, p| {
                 panel == Panel::Palettes && matches!(p, crate::panels::PanelPart::PaletteSwatch { .. })
@@ -6985,8 +6985,8 @@ fn phone_color_swatches_align_flush_to_11px_padding_with_main_portrait_26px_and_
             scaled_m.drawer.palette_tile_inset,
         );
         assert!(
-            (min_hit_x - chooser_x).abs() <= 0.5,
-            "{name}: non-phone hit box must align to panel inset ({min_hit_x} vs {chooser_x})",
+            (min_fill_x - wheel_x).abs() <= 1.0,
+            "{name}: Color drawer painted swatches must align to painted wheel ({min_fill_x} vs {wheel_x})",
         );
     }
 }

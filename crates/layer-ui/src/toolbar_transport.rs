@@ -197,7 +197,7 @@ pub fn toolbar_ui(request: ToolbarUiRequest, localizer: &Localizer) -> Result<se
             ToolbarUiRequest::Style {style: tool_choice_style(labeled, style)}, localizer
         )?,
         ToolbarUiRequest::DrawerSourceCorners { anchor, direction, container } => json!(
-            DrawerPlacement {tab_presentations:Vec::new(), bounds: anchor, anchor, direction, columns: Vec::new(), tile_scale: None, corner_radius: None }.source_corners(container)
+            DrawerPlacement {tab_presentations:Vec::new(), bounds: anchor, anchor, direction, columns: Vec::new(), tile_scale: None, corner_radius: None, color: None }.source_corners(container)
         ),
     })
 }

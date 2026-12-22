@@ -545,13 +545,22 @@ impl PalettePanelRects {
     fn grid_outset(m: &CapyMetrics) -> f32 {
         if m.drawer.palette_swatches_flush { m.drawer.palette_tile_inset } else { 0.0 }
     }
+    pub fn grid_span(body_width: f32, m: &CapyMetrics) -> (f32, f32) {
+        let pad = m.spacing.panel_inset;
+        if let Some(wheel_w) = m.drawer.palette_swatch_span {
+            let max_w = (body_width - pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH);
+            let grid_w = (wheel_w + m.drawer.palette_tile_inset * 2.0)
+                .min(max_w)
+                .max(crate::metrics::palettes::MIN_INNER_WIDTH.min(max_w));
+            return (((body_width - grid_w) * 0.5).round(), grid_w);
+        }
+        let grid_pad = pad - Self::grid_outset(m);
+        (grid_pad, (body_width - grid_pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH))
+    }
     pub fn grid(body_width: f32, m: &CapyMetrics) -> PaletteGridLayout {
-        let grid_pad = m.spacing.panel_inset - Self::grid_outset(m);
-        PaletteGridLayout::new_scaled(
-            (body_width - grid_pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH).round() as i32,
-            m.drawer.palette_tile,
-            m.drawer.palette_gap,
-        )
+        let (_, grid_w) = Self::grid_span(body_width, m);
+        let grid = if m.drawer.palette_swatch_span.is_some() { PaletteGridLayout::paired } else { PaletteGridLayout::new_scaled };
+        grid(grid_w.round() as i32, m.drawer.palette_tile, m.drawer.palette_gap)
     }
     pub fn measured_height(grid: PaletteGridLayout, count: usize, m: &CapyMetrics) -> (f32, layer_ui::PanelScrollMeasurement) {
         let rows = grid.rows_for_cells(count).clamp(PaletteGridLayout::VIEWPORT_MIN_ROWS, PaletteGridLayout::VIEWPORT_MAX_ROWS);
@@ -592,8 +601,8 @@ impl PalettePanelRects {
     pub fn compute_in(body: Rect, hist_rows: usize, grid: PaletteGridLayout, swatches: usize, [selector, info]: [f32; 2], m: &CapyMetrics, unbounded_grid: bool) -> Self {
         let pad = m.spacing.panel_inset;
         let (x, inner_w) = (body.x + pad, (body.width - pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH));
-        let grid_pad = pad - Self::grid_outset(m);
-        let (grid_x, grid_w) = (body.x + grid_pad, (body.width - grid_pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH));
+        let (grid_off, grid_w) = Self::grid_span(body.width, m);
+        let grid_x = body.x + grid_off;
         let footer_height = PaletteInfoRects::height(m);
         let foot_y = body.max_y() - pad - footer_height;
         let sep2_y = foot_y - m.spacing.md - m.spacing.separator;

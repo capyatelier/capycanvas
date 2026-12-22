@@ -16,10 +16,17 @@ impl PaletteGridLayout {
         Self::new_scaled(width, Self::TILE, Self::GAP)
     }
     pub fn new_scaled(width: i32, tile: i32, gap: i32) -> Self {
+        Self::with_min_columns(width, tile, gap, |_| if tile > Self::TILE { 4 } else { 6 })
+    }
+    pub fn paired(width: i32, tile: i32, gap: i32) -> Self {
+        let min_pitch = ((tile.max(1) as f32 * 0.8).floor() as i32 + gap.max(1)).max(gap.max(1) + 1);
+        Self::with_min_columns(width, tile, gap, |width| (if tile > Self::TILE { 4 } else { 6 }).min(((width + gap.max(1)) / min_pitch).max(1)))
+    }
+    fn with_min_columns(width: i32, tile: i32, gap: i32, min_columns: impl FnOnce(i32) -> i32) -> Self {
         let width = width.max(1);
         let gap = gap.max(1);
         let tile = tile.max(1);
-        let min_columns = if tile > Self::TILE { 4 } else { 6 };
+        let min_columns = min_columns(width);
         let columns = (((width + gap) as f32 / (tile + gap) as f32).round() as i32)
             .max(min_columns)
             .min(((width + gap) / (gap + 1)).max(1));

@@ -7,7 +7,7 @@ use layer_ui::{
 };
 use layer_ui_kit::components::surface::{
     DockTabFrame, DrawerContentMeasure, DrawerSurfaceGeometry, PanelShellNode, PhoneDrawerRects,
-    PhoneDrawerScrollMode, dock_tab_strip_rect, drawer_column_divider, drawer_content_scale,
+    PhoneDrawerScrollMode, dock_tab_strip_rect, drawer_column_divider,
     drawer_panel_bodies, drawer_surface_clipped, paint_drawer_columns, panel_grip,
     phone_drawer_panel_bodies,
 };
@@ -48,8 +48,9 @@ pub(crate) fn panel_body(drawers: &[PresentedDrawer], snap: &UiSnapshot, id: Dra
     let drawer = find_drawer(snap, id)?;
     let frame = drawers.iter().find(|d| d.anchor == drawer.anchor)?;
     let hdr = hdr_paint(snap);
-    let scale = drawer_content_scale(drawer, &frame.placement, &frame.geometry, hdr, &CAPY_METRICS);
-    let metrics = CAPY_METRICS.for_drawer_opt(scale);
+    let metrics = CAPY_METRICS
+        .for_drawer_opt(frame.placement.scale())
+        .with_palette_swatch_span(frame.placement.color.map(|c| c.wheel_width));
     let (_, bodies) = with_content_measure(snap, |content| {
         drawer_panel_bodies(&metrics, drawer, &snap.layout.workspace.layout, &frame.placement, &frame.geometry, hdr, content)
     });
@@ -321,8 +322,9 @@ impl MountedDockSurface {
                         });
                     } else {
                         let hdr = hdr_paint(snapshot);
-                        let panel_scale = drawer_content_scale(drawer, placement, geometry, hdr, &CAPY_METRICS);
-                        let panel_theme = base_theme.for_drawer(panel_scale);
+                        let panel_theme = base_theme
+                            .for_drawer(placement.scale())
+                            .with_palette_swatch_span(placement.color.map(|c| c.wheel_width));
                         let bodies = with_content_measure(snapshot, |content| {
                             drawer_panel_bodies(&panel_theme.metrics, drawer, &snapshot.layout.workspace.layout,
                                 placement, geometry, hdr, content)

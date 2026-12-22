@@ -7,6 +7,7 @@ fn layer_drawer_frames_resize_retained_pages_and_bridge_together() {
         columns: vec![Bounds {x:0., y:0., width:280., height:300.}],
         tile_scale: None,
         corner_radius: None,
+        color: None,
     };
     let to = DrawerPlacement {tab_presentations:Vec::new(),
         bounds: Bounds {height:700., ..from.bounds},

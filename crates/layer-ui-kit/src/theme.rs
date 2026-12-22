@@ -1103,6 +1103,7 @@ pub struct DrawerMetrics {
     pub palette_gap: i32,
     pub palette_tile_inset: f32,
     pub palette_swatches_flush: bool,
+    pub palette_swatch_span: Option<f32>,
 }
 
 impl DrawerMetrics {
@@ -1143,6 +1144,7 @@ impl DrawerMetrics {
         palette_gap: layer_ui::PaletteGridLayout::GAP,
         palette_tile_inset: crate::components::charts::PALETTE_TILE_INSET,
         palette_swatches_flush: false,
+        palette_swatch_span: None,
     };
 
     pub const fn layer_thumb_radius(self) -> f32 {
@@ -1340,7 +1342,13 @@ impl CapyMetrics {
             palette_gap: scale.palette_gap(),
             palette_tile_inset: (crate::components::charts::PALETTE_TILE_INSET * k).round(),
             palette_swatches_flush: false,
+            palette_swatch_span: None,
         };
+        self
+    }
+
+    pub fn with_palette_swatch_span(mut self, span: Option<f32>) -> Self {
+        self.drawer.palette_swatch_span = span;
         self
     }
 
@@ -1818,6 +1826,14 @@ impl CapyTheme {
             metrics,
             ..*self
         }
+    }
+
+    pub fn with_palette_swatch_span(&self, span: Option<f32>) -> Self {
+        if self.metrics.drawer.palette_swatch_span == span {
+            return *self;
+        }
+        let metrics = self.metrics.with_palette_swatch_span(span);
+        Self { metrics, ..*self }
     }
 
     pub fn for_phone_sheet(&self) -> Self {

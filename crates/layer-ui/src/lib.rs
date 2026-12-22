@@ -199,7 +199,7 @@ mod panel_bridges;
 pub use panel_bridges::{PackedContourCommand, PanelBridge, PanelBridgeReceiver, PanelVectorSurface, PanelVectorCache};
 pub use drawers::{
     ColumnDrawerMeasurement, ContentDrawer, DrawerAnchor, PhoneDrawerAnchor, DrawerConnection, DrawerDismissal,
-    DrawerFrameQuery, DrawerFrame, DrawerColorMeasure, DrawerMenuMeasurement, DrawerMeasure, DrawerPicker, DrawerPlacement, DrawerScale, DrawerSource, DrawerTabs, DrawerTileMeasurement, SELECT_DRAWER_WIDTH, TileAnchor, drawer_frame,
+    DrawerFrameQuery, DrawerFrame, DrawerColorBudget, DrawerColorLayout, DrawerColorMeasure, DrawerColorMetrics, DrawerMenuMeasurement, DrawerMeasure, DrawerPicker, DrawerPlacement, DrawerScale, DrawerSource, DrawerTabs, DrawerTileMeasurement, SELECT_DRAWER_WIDTH, TileAnchor, drawer_frame,
 };
 mod interaction;
 mod layout;

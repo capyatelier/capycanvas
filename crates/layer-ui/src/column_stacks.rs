@@ -443,6 +443,7 @@ impl DockLayout {
                             columns: Vec::new(),
                             tile_scale: None,
                             corner_radius: None,
+                            color: None,
                         }
                         .connection()
                         .map(|connection| (g.active, connection))

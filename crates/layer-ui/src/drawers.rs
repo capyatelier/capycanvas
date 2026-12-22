@@ -319,6 +319,33 @@ impl DrawerScale {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DrawerColorLayout {
+    pub wheel_width: f32,
+    pub body_height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawerColorMetrics {
+    pub panel_inset: f32,
+    pub spacing_sm: f32,
+    pub spacing_md: f32,
+    pub separator: f32,
+    pub control_height: f32,
+    pub body_line_height: f32,
+    pub caption_height: f32,
+    pub palette_tile_inset: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawerColorBudget {
+    pub hdr: bool,
+    pub palette_cells: usize,
+    pub palette_history_expanded: bool,
+    pub extra_fixed_height: f32,
+    pub metrics: DrawerColorMetrics,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DrawerPlacement {
     pub bounds: Bounds,
@@ -332,6 +359,8 @@ pub struct DrawerPlacement {
     pub tile_scale: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corner_radius: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<DrawerColorLayout>,
 }
 
 #[derive(Deserialize)]
@@ -388,6 +417,7 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
                     tab_presentations: Vec::new(),
                     tile_scale: None,
                     corner_radius: None,
+                    color: None,
                 }
             })
         } else {
@@ -861,6 +891,9 @@ impl ContentDrawer {
     pub fn is_layers(&self) -> bool {
         self.columns.iter().flatten().any(|&panel| panel == Panel::Layers)
     }
+    pub fn paired_color_column(&self) -> Option<usize> {
+        self.columns.iter().position(|panels| panels.contains(&Panel::Color) && panels.contains(&Panel::Palettes))
+    }
     pub fn is_color(&self) -> bool {
         self.columns.iter().flatten().any(|&panel| matches!(panel, Panel::Color | Panel::Palettes))
     }
@@ -1085,6 +1118,16 @@ impl ContentDrawer {
         Some(measure.placement.columns.into_iter().map(|c| c.width).collect())
     }
 
+    pub fn paired_color_placement_in(&self, input: &crate::LayoutResolveInput<'_>, viewport: [f32; 2], heights: &[f32], budget: &DrawerColorBudget) -> Option<DrawerPlacement> {
+        let column = self.paired_color_column()?;
+        let phone_state = input.phone_state();
+        let safe_area = std::array::from_fn::<f32, 4, _>(|side| phone_state.insets[side].max(phone_state.safe_area[side]));
+        let mut measure = self.measure_with_safe_area(input, viewport, None, input.phone_presentation(viewport), safe_area)?;
+        let mut heights = heights.to_vec();
+        measure.fit_color_drawer(&mut heights, column, budget);
+        measure.placement(&heights)
+    }
+
     pub fn placement_in(&self, input: &crate::LayoutResolveInput<'_>, viewport: [f32; 2], heights: &[f32], color: Option<&DrawerColorMeasure>) -> Option<DrawerPlacement> {
         let phone_state = input.phone_state();
         let safe_area = std::array::from_fn::<f32, 4, _>(|side| phone_state.insets[side].max(phone_state.safe_area[side]));
@@ -1140,6 +1183,7 @@ impl ContentDrawer {
                     tab_presentations: Vec::new(),
                     tile_scale: Some(scale.factor()),
                     corner_radius: Some(scale.corner_radius()),
+                    color: None,
                 };
                 return Some(DrawerMeasure {
                     placement,
@@ -1180,6 +1224,7 @@ impl ContentDrawer {
                 tab_presentations: Vec::new(),
                 tile_scale: self.uses_phone_list_scale().then_some(scale.factor()),
                 corner_radius: Some(scale.corner_radius()),
+                color: None,
             };
             return Some(DrawerMeasure {
                 placement,
@@ -1275,7 +1320,7 @@ impl ContentDrawer {
             }
         }
         let mut available = layout.free_area(viewport);
-        if self.is_picker() && safe_area.iter().any(|&v| v > 0.0) {
+        if (self.is_picker() || self.paired_color_column().is_some()) && safe_area.iter().any(|&v| v > 0.0) {
             let [left, top, right, bottom] = safe_area;
             let safe = Bounds {
                 x: left,
@@ -1363,6 +1408,7 @@ impl ContentDrawer {
                 tab_presentations:self.tabs.as_ref().map_or_else(Vec::new,|tabs|layout.tab_presentations(tabs.group,bounds.width)),
                 tile_scale: tile_scale.map(DrawerScale::factor),
                 corner_radius,
+                color: None,
             },
             color: self.columns.iter().position(|panels| panels.contains(&Panel::Color)),
             clearance,
@@ -1398,6 +1444,150 @@ impl DrawerMeasure {
         let fit = self.color_fit(heights, fixed_height, hdr)?;
         heights[column] = fit.height.ceil() + fixed_height;
         Some(fit)
+    }
+    pub fn fit_color_drawer(&mut self, heights: &mut [f32], column: usize, budget: &DrawerColorBudget) -> Option<crate::ColorPanelFit> {
+        struct Candidate {
+            scale: Option<DrawerScale>,
+            stage: f32,
+            col_width: f32,
+            color_h: f32,
+            chrome: f32,
+            palettes_min: f32,
+            palettes_min_1_row: f32,
+            palettes_pref: f32,
+            layout: crate::ColorPanelLayout,
+        }
+        impl Candidate {
+            fn total(&self, palettes: f32) -> f32 { self.chrome + self.color_h + palettes }
+        }
+        if self.color != Some(column) || self.phone.is_some() || heights.len() != self.placement.columns.len() {
+            return None;
+        }
+        let preferred_w = self.placement.columns[column].width;
+        let others = self.placement.columns.iter().enumerate().filter(|&(i, _)| i != column).map(|(_, c)| c.width + 1.0).sum::<f32>();
+        let max_w = (self.available.width - others).max(preferred_w);
+        let avail_h = self.bounds(f32::MAX).height;
+        if !(preferred_w >= 1.0 && avail_h >= 1.0 && max_w.is_finite() && avail_h.is_finite()) {
+            return None;
+        }
+        let base_scale = self.placement.scale();
+        let unit_scale = base_scale.map(|_| DrawerScale::ONE);
+        let m = &budget.metrics;
+        let min_stage = crate::ColorPanelLayout::stage_for_wheel(128.0)?.ceil() as u32;
+        let eval = |stage: u32, scale: Option<DrawerScale>| -> Option<Candidate> {
+            let k = scale.map_or(1.0, DrawerScale::factor);
+            let pad = scale.map_or(m.panel_inset, DrawerScale::padding);
+            let stage_f = stage as f32;
+            let col_width = stage_f + 2.0 * pad;
+            if col_width > max_w + 0.01 {
+                return None;
+            }
+            let layout = if budget.hdr {
+                crate::ColorPanelLayout::with_hdr_scaled(stage_f, scale)?
+            } else {
+                crate::ColorPanelLayout::new_scaled(stage_f, scale)?
+            };
+            let spacing_md = scale.map_or(m.spacing_md, DrawerScale::layer_gap_md);
+            let control_h = scale.map_or(m.control_height, DrawerScale::layer_action_button);
+            let tile = scale.map_or(crate::PaletteGridLayout::TILE, DrawerScale::palette_tile_size);
+            let gap = scale.map_or(crate::PaletteGridLayout::GAP, DrawerScale::palette_gap);
+            let footer_h = control_h + m.caption_height;
+            let choice_row_h = scale.map_or_else(
+                || (m.body_line_height.max(18.0) + 2.0 * (m.spacing_sm * k).round()).max(control_h),
+                DrawerScale::row_height,
+            );
+            let grid_w = (layout.wheel[2] + 2.0 * (m.palette_tile_inset * k).round()).round() as i32;
+            let grid = crate::PaletteGridLayout::paired(grid_w, tile, gap);
+            let hist_rows = if budget.palette_history_expanded { 4 } else { 1 };
+            let pref_rows = grid
+                .rows_for_cells(budget.palette_cells.max(1))
+                .clamp(crate::PaletteGridLayout::VIEWPORT_MIN_ROWS, crate::PaletteGridLayout::VIEWPORT_MAX_ROWS);
+            let saved_base = pad * 2.0 + grid.height_for_rows(hist_rows) as f32 + 4.0 * spacing_md + 2.0 * m.separator + footer_h;
+            let browser_base = pad * 2.0 + control_h + 3.0 * spacing_md + m.separator + footer_h;
+            let saved_one_row = saved_base + grid.height_for_rows(1) as f32;
+            let palettes_min = saved_one_row.max(browser_base + 2.0 * choice_row_h);
+            Some(Candidate {
+                scale,
+                stage: stage_f,
+                col_width,
+                color_h: layout.height().max(stage_f).ceil() + 2.0 * pad,
+                chrome: budget.extra_fixed_height + (m.spacing_sm * k).round(),
+                palettes_min,
+                palettes_min_1_row: saved_one_row.max(browser_base + choice_row_h),
+                palettes_pref: (saved_base + grid.height_for_rows(pref_rows) as f32).max(palettes_min),
+                layout,
+            })
+        };
+        let max_stage = |scale: Option<DrawerScale>| -> u32 {
+            let pad = scale.map_or(m.panel_inset, DrawerScale::padding);
+            let natural_w = scale.map_or(ContentDrawer::color_width(), DrawerScale::color_drawer_width);
+            (preferred_w.min(natural_w) - 2.0 * pad).floor().max(0.0) as u32
+        };
+        let tile_steps = base_scale.filter(|s| s.factor() > 1.0).into_iter().flat_map(|s| (TILE_SIZE as u32..=s.tile_height().round() as u32).rev());
+        let shrinking_scales = tile_steps.filter_map(|th| {
+            let base = base_scale?;
+            let s = DrawerScale::from_tile_height(th as f32);
+            let s = if s.factor() > base.factor() { base } else { s };
+            Some((max_stage(Some(s)), Some(s)))
+        });
+        let unit_max = max_stage(unit_scale);
+        let candidates = std::iter::once((max_stage(base_scale), base_scale))
+            .chain(shrinking_scales)
+            .filter(|&(stage, _)| stage >= min_stage)
+            .chain((min_stage..=unit_max.max(min_stage)).rev().map(|stage| (stage, unit_scale)))
+            .chain((128..min_stage).rev().map(|stage| (stage, unit_scale)));
+        let mut last_key = None;
+        let mut natural_height = None;
+        let (mut chosen, mut min_fit, mut one_row_fit, mut smallest) = (None, None, None, None);
+        for key in candidates {
+            if last_key == Some(key) {
+                continue;
+            }
+            last_key = Some(key);
+            if key.0 < min_stage && (min_fit.is_some() || one_row_fit.is_some()) {
+                break;
+            }
+            let Some(c) = eval(key.0, key.1) else { continue };
+            natural_height.get_or_insert(c.layout.height().max(c.stage));
+            if key.0 >= min_stage && c.total(c.palettes_pref) <= avail_h + 0.01 {
+                let h = c.total(c.palettes_pref);
+                chosen = Some((c, h));
+                break;
+            }
+            if key.0 >= min_stage && c.total(c.palettes_min) <= avail_h + 0.01 {
+                if min_fit.is_none() {
+                    let h = c.total((avail_h - c.chrome - c.color_h).clamp(c.palettes_min, c.palettes_pref));
+                    min_fit = Some((c, h));
+                }
+            } else if key.0 <= min_stage && key.1 == unit_scale && c.total(c.palettes_min_1_row) <= avail_h + 0.01 {
+                if one_row_fit.is_none() {
+                    let h = avail_h.min(c.total(c.palettes_min));
+                    one_row_fit = Some((c, h));
+                }
+            } else {
+                smallest = Some(c);
+            }
+        }
+        let (chosen, total_h) = chosen.or(min_fit).or(one_row_fit).or_else(|| smallest.map(|c| {
+            let h = c.total(c.palettes_min);
+            (c, h)
+        }))?;
+        self.placement.columns[column].width = chosen.col_width;
+        let mut x = 0.0;
+        for col in &mut self.placement.columns {
+            col.x = x;
+            x += col.width + 1.0;
+        }
+        self.placement.bounds.width = (x - 1.0).max(0.0);
+        self.placement.tile_scale = chosen.scale.map(DrawerScale::factor);
+        self.placement.color = Some(DrawerColorLayout { wheel_width: chosen.layout.wheel[2], body_height: chosen.color_h });
+        heights[column] = total_h;
+        Some(crate::ColorPanelFit {
+            size: chosen.stage,
+            height: chosen.layout.height().max(chosen.stage),
+            natural_height: natural_height.unwrap_or(chosen.stage),
+            layout: chosen.layout,
+        })
     }
     pub(crate) fn phone_layout(&self) -> Option<&crate::PhoneLayout> { self.phone.as_ref().map(|(phone, _, _)| phone) }
     pub fn color_fit(&self, heights: &[f32], fixed_height: f32, hdr: bool) -> Option<crate::ColorPanelFit> {
@@ -1916,6 +2106,7 @@ mod tests {
                     columns: vec![],
                     tile_scale: None,
                     corner_radius: None,
+                    color: None,
                 };
                 let facing = match direction {
                     Edge::Top => [true, true, false, false],

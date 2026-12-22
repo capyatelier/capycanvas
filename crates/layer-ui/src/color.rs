@@ -1500,17 +1500,16 @@ impl ColorPanelLayout {
         Some(ColorPanelFit { size, height: layout.height().max(size), natural_height, layout })
     }
     pub fn stage_for_wheel(wheel: f32) -> Option<f32> {
-        if !wheel.is_finite() || wheel < Self::new(128.)?.wheel[2] { return None; }
-        let (mut low, mut high) = (128., wheel + 40.);
-        for _ in 0..24 {
-            let mid = (low + high) * 0.5;
-            if Self::new(mid)?.wheel[2] < wheel { low = mid; } else { high = mid; }
-        }
-        Some(high)
+        const MIN_WHEEL: f32 = 92.0;
+        if !wheel.is_finite() || wheel < MIN_WHEEL { return None; }
+        Some(if wheel >= 148.0 { wheel + 28.0 } else { (6.0 * wheel + 344.0) / 7.0 })
     }
     fn channel_radius(size: f32) -> f32 { (size - 28.) * 0.49 + 6. }
-    fn wheel_inset(size: f32) -> f32 {
+    pub fn wheel_inset(size: f32) -> f32 {
         14. + ((176. - size) / 12.).clamp(0., 4.)
+    }
+    pub fn wheel_diameter(stage: f32) -> f32 {
+        (stage - 2.0 * Self::wheel_inset(stage)).max(0.0)
     }
     pub fn readout_hit_radius(width: f32) -> f32 {
         let size = width * 2.;
