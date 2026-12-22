@@ -14,6 +14,7 @@ const SIDEBAR_PAD_Y: f32 = 10.0;
 const LOCATION_ROW_H: f32 = 46.0;
 const NESTED_ROW_H: f32 = 34.0;
 const ACTION_ROW_H: f32 = 36.0;
+const ROW_RADIUS: f32 = ACTION_ROW_H * 0.5;
 const ROW_GAP: f32 = 4.0;
 const DISCLOSURE_SLOT: f32 = 24.0;
 const NESTED_INDENT: f32 = 20.0;
@@ -274,11 +275,12 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
     });
     let drop_target = content.sidebar_drop_target == Some(index);
     Button::new(CapyButton::ListRow, row)
+        .radius(ROW_RADIUS)
         .state(state.with(Interaction::SELECTED, item.active || drop_target))
         .paint(ctx, theme);
     if drop_target {
         ctx.declare(row)
-            .radius(m.radius.control)
+            .radius(ROW_RADIUS)
             .border(tokens.card_selected_border)
             .finish();
     }

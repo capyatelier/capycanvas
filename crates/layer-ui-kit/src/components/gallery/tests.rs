@@ -1022,6 +1022,22 @@ fn selected_sidebar_row_uses_the_selection_tint_with_readable_text_in_both_theme
 }
 
 #[test]
+fn every_sidebar_row_rounds_its_corners_by_half_the_recently_deleted_row_height() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for hover in [GalleryPart::SidebarEntry(0), GalleryPart::SidebarTrash] {
+            let (mounted, assembly) = Bar { sidebar_progress: 1.0, hover: Some(hover), ..Bar::desktop(1440.0, ROOT) }.mount_scene(&theme);
+            let trash = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarTrash).expect("Recently deleted row");
+            let row = part_rect(&mounted.sidebar_parts, hover).expect("sidebar row");
+            let radii = assembly.list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, fill, radii, .. } if same_rect(*rect, row) && fill[3] > 0.0 => Some(*radii),
+                _ => None,
+            }).expect("row fill");
+            assert_eq!(radii, ctk_scene::Radii::uniform(trash.height * 0.5), "{hover:?} dark={}", theme.palette.dark);
+        }
+    }
+}
+
+#[test]
 fn gallery_bar_draws_no_window_controls_where_the_host_cannot_close_the_window() {
     let browser = WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false };
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
