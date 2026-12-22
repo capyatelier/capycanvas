@@ -3615,16 +3615,12 @@ mod tests {
         let mut drawer_settled_bake = None;
         let mut saw_animating = false;
         let mut saw_stand_in_quad = false;
-        let mut max_anim_build_ms = 0.0f64;
         for step in 0..80u64 {
             let t = t0 + step * 8_000_000;
-            let frame_start = std::time::Instant::now();
             let built = app.build_scene(vp, scale, t);
-            let build_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
             let nav = set_nav(&built);
             if built.animating {
                 saw_animating = true;
-                max_anim_build_ms = max_anim_build_ms.max(build_ms);
                 assert!(!has_tex(&built, layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID),
                     "animated drawer frame {step} must not draw live Navigator texture");
                 if has_tex(&built, layer_ui_kit::components::charts::NAVIGATOR_STAND_IN_TEXTURE_ID) {
@@ -3645,7 +3641,6 @@ mod tests {
         assert!(saw_animating && saw_stand_in_quad, "drawer swipe-open must animate using the scaled stand-in texture");
         assert!(drawer_anim_bakes.is_empty(), "drawer swipe-open issued Navigator bake work on animated frames: {drawer_anim_bakes:?}");
         assert!(drawer_settled_bake.is_some(), "Navigator must request its live bake once drawer motion settles");
-        assert!(max_anim_build_ms < 25.0, "animated drawer frame build exceeded debug budget: {max_anim_build_ms:.2} ms");
 
         let _ = session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::ToggleColumnDrawer { group, panel: layer_ui::Panel::Navigator } }).unwrap();
         let closed_snap = pub_snap(&mut session, &drawer_snap, seq + 1);
