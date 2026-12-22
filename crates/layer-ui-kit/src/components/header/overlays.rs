@@ -1213,9 +1213,15 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
                 &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images), top_fade: false });
         }));
         if !chrome.plain && page.scroll.offset_y() > 0.0 {
+            let sep = theme.metrics.spacing.separator;
+            ctx.declare(Rect::new(body.x, body.y, body.width, sep))
+                .fill(theme.header_edge_rule(style.surface_fill))
+                .finish();
             let bar = Rect::new(pane.x, pane.y, pane.width, header);
-            let raised = [BoxShadow { color: c.raised_bar, offset: [0.0, 1.0], blur: 0.0, spread: 0.0 }, BoxShadow { color: c.raised_bar, offset: [0.0, 2.0], blur: 4.0, spread: 0.0 }];
-            ctx.with_clip(Rect::new(body.x, body.y, body.width, theme.metrics.spacing.sm), Radii::ZERO, |ctx| ctx.box_shadows(bar, Radii::ZERO, &raised));
+            let shadow = [BoxShadow { color: c.raised_bar, offset: [0.0, 2.0], blur: 4.0, spread: 0.0 }];
+            ctx.with_clip(Rect::new(body.x, body.y + sep, body.width, theme.metrics.spacing.sm), Radii::ZERO, |ctx| {
+                ctx.box_shadows(bar, Radii::ZERO, &shadow);
+            });
         }
     };
     match page.stack {

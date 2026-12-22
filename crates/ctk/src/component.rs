@@ -2104,6 +2104,7 @@ pub struct ScrollView {
     overshoot: f32,
     built_offset_y: f32,
     rebuild_threshold: f32,
+    rebuild_at_zero: bool,
     drag: Option<ScrollDragState>,
     precise: Option<PreciseScroll>,
     thumb_drag: Option<ThumbDragState>,
@@ -2117,8 +2118,18 @@ impl ScrollView {
     pub fn new(key: ScrollAreaKey) -> Self {
         Self {
             key, offset_y: 0.0, overshoot: 0.0, built_offset_y: 0.0,
-            rebuild_threshold: 44.0, drag: None, precise: None, thumb_drag: None, revision: 0, bound: None,
+            rebuild_threshold: 44.0, rebuild_at_zero: false, drag: None, precise: None, thumb_drag: None, revision: 0, bound: None,
         }
+    }
+
+    pub fn with_zero_crossing_rebuild(mut self) -> Self {
+        self.rebuild_at_zero = true;
+        self
+    }
+
+    fn needs_rebuild_at(&self, clamped: f32) -> bool {
+        (clamped - self.built_offset_y).abs() >= self.rebuild_threshold
+            || (self.rebuild_at_zero && (self.built_offset_y > 0.0) != (clamped > 0.0))
     }
 
     pub fn viewport(&self) -> Rect { self.bound.map_or(Rect::ZERO, |b| b.viewport_rect) }
@@ -2140,7 +2151,7 @@ impl ScrollView {
         let clamped = max_scroll_y.map_or(offset_y.max(0.0), |m| offset_y.clamp(0.0, m.max(0.0)));
         self.offset_y = clamped;
         self.overshoot = if self.drag.is_some() || self.follows_scroll() { 0.0 } else { offset_y - clamped };
-        let needs_rebuild = (clamped - self.built_offset_y).abs() >= self.rebuild_threshold;
+        let needs_rebuild = self.needs_rebuild_at(clamped);
         if needs_rebuild { self.revision = self.revision.wrapping_add(1); }
         needs_rebuild
     }
@@ -2390,7 +2401,8 @@ impl ScrollView {
 
     fn show_held<Msg>(&mut self, shown: f32, max_scroll_y: f32, resp: &mut Update<Msg>) {
         self.offset_y = shown;
-        let needs_rebuild = (shown.clamp(0.0, max_scroll_y.max(0.0)) - self.built_offset_y).abs() >= self.rebuild_threshold;
+        let clamped = shown.clamp(0.0, max_scroll_y.max(0.0));
+        let needs_rebuild = self.needs_rebuild_at(clamped);
         if needs_rebuild { self.revision = self.revision.wrapping_add(1); }
         resp.push_effect(Effect::ScrollTo(self.key, shown));
         resp.rebuild |= needs_rebuild;

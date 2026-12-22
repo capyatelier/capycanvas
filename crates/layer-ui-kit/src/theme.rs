@@ -1878,6 +1878,11 @@ impl CapyTheme {
         ctk::Lerp::lerp(1.0, BACKDROP_CONTENT_OPACITY, self.backdrop_amount(ctx, part))
     }
 
+    pub fn header_edge_rule(&self, surface: Color) -> Color {
+        let line = if self.high_contrast { self.palette.border } else { self.palette.raised_bar };
+        alpha_over(surface.with_alpha(1.0), line, line.0[3])
+    }
+
     pub fn with_high_contrast(mut self, high_contrast: bool) -> Self {
         self.high_contrast = high_contrast;
         let defaults = FormMetrics::ADWAITA;

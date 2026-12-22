@@ -3003,7 +3003,9 @@ impl<I: Eq + Hash> Default for FormHost<I> {
     }
 }
 
-fn page_scroll(role: &str, page: u64) -> ScrollView { ScrollView::new(ScrollAreaKey(ctk::hash_key((role, page)))) }
+fn page_scroll(role: &str, page: u64) -> ScrollView {
+    ScrollView::new(ScrollAreaKey(ctk::hash_key((role, page)))).with_zero_crossing_rebuild()
+}
 
 fn focused_in<I: Copy>(fields: &mut HashMap<I, TextField>, focused: Option<NodeId>) -> Option<(I, &mut TextField)> {
     fields.iter_mut().find(|(_, field)| field.focused_by(focused)).map(|(id, field)| (*id, field))

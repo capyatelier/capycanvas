@@ -700,6 +700,162 @@ mod tests {
     }
 
     #[test]
+    fn settings_header_edge_rule_and_shadow_track_zero_crossings_without_forced_builds() {
+        for dark in [false, true] {
+            let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+            let build = |m: &mut Mounted| {
+                m.t += 1_000_000;
+                m.host.build_scene(m.viewport, 1.0, Some(dark), m.t)
+            };
+            let inspect = |built: &crate::BuiltScene, body: ctk_scene::Rect| {
+                let mut rule_idx = None;
+                let mut shadow_idx = None;
+                let mut has_flat_shadow = false;
+                let mut last_body_text = None;
+                for (i, cmd) in built.scene.display_list.commands.iter().enumerate() {
+                    match cmd {
+                        ctk_scene::DrawCmd::TextRun(run) => {
+                            if let Some(clip) = run.clip.and_then(|id| built.scene.clips.get(id))
+                                && (clip.rect.y - body.y).abs() < 1.0
+                                && (clip.rect.x - body.x).abs() < 1.0
+                            {
+                                last_body_text = Some(i);
+                            }
+                        }
+                        ctk_scene::DrawCmd::QuadSdf { rect, fill, border_width, .. }
+                            if *border_width == 0.0
+                                && (rect.y - body.y).abs() < 0.5
+                                && (rect.height - 1.0).abs() < 0.5
+                                && (rect.width - body.width).abs() < 1.0
+                                && fill[3] >= 0.999 =>
+                        {
+                            rule_idx = Some(i);
+                        }
+                        ctk_scene::DrawCmd::ShadowSdf { offset: [0.0, 1.0], blur_radius: 0.0, spread: 0.0, .. } => {
+                            has_flat_shadow = true;
+                        }
+                        ctk_scene::DrawCmd::ShadowSdf { offset: [0.0, 2.0], blur_radius: 4.0, spread: 0.0, clip, .. } => {
+                            let clip_rect = built.scene.clips.get(clip.expect("shadow clip id")).expect("shadow clip").rect;
+                            assert!(clip_rect.y >= body.y + 0.9, "dark={dark}: shadow must clip below the 1 px solid rule ({} vs {})", clip_rect.y, body.y);
+                            shadow_idx = Some(i);
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(!has_flat_shadow, "dark={dark}: translucent 1 px shadow must be replaced by a solid rule");
+                (rule_idx, shadow_idx, last_body_text)
+            };
+
+            let mut built = build(&mut m);
+            let card = m.sheet();
+            let target = m.host.direct_scroll_targets().into_iter()
+                .find(|t| {
+                    t.max_scroll_y > 100.0
+                        && t.viewport_rect.x >= card.x - 1.0
+                        && t.viewport_rect.max_x() <= card.max_x() + 1.0
+                        && t.viewport_rect.y >= card.y - 1.0
+                        && t.viewport_rect.max_y() <= card.max_y() + 1.0
+                })
+                .expect("settings scroll target");
+            let body = target.viewport_rect;
+            let pt = [body.x + body.width * 0.5, body.y + body.height * 0.5];
+            assert_eq!(inspect(&built, body).0, None, "dark={dark}: no rule at offset 0");
+            assert_eq!(inspect(&built, body).1, None, "dark={dark}: no shadow at offset 0");
+
+            m.t += 1_000_000;
+            let down12 = m.host.scroll_event(pt, [0.0, 12.0], m.t);
+            assert!(down12.needs_rebuild, "dark={dark}: 0 -> 12 must trigger rebuild without forced build");
+            built = build(&mut m);
+            let (rule, shadow, text) = inspect(&built, body);
+            assert!(rule.is_some() && shadow.is_some(), "dark={dark}: 0 -> 12 shows solid rule and separate shadow");
+            assert!(rule.unwrap() > text.unwrap_or(0), "dark={dark}: solid rule paints after scrolled body text");
+
+            m.t += 1_000_000;
+            let down24 = m.host.scroll_event(pt, [0.0, 12.0], m.t);
+            assert!(!down24.needs_rebuild, "dark={dark}: 12 -> 24 stays positive below threshold without extra rebuild");
+
+            m.t += 1_000_000;
+            let back0 = m.host.scroll_event(pt, [0.0, -24.0], m.t);
+            assert!(back0.needs_rebuild, "dark={dark}: 24 -> 0 must trigger rebuild without forced build");
+            built = build(&mut m);
+            assert_eq!(inspect(&built, body).0, None, "dark={dark}: 12 -> 0 clears solid rule");
+            assert_eq!(inspect(&built, body).1, None, "dark={dark}: 12 -> 0 clears shadow");
+
+            m.t += 1_000_000;
+            let _ = m.host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Down, pt, m.viewport, m.t));
+            let mut drag_rebuilt = false;
+            for step in 1..=3 {
+                m.t += 8_000_000;
+                let mv = m.host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Move, [pt[0], pt[1] - step as f32 * 8.0], m.viewport, m.t));
+                if mv.needs_rebuild {
+                    drag_rebuilt = true;
+                    built = build(&mut m);
+                }
+            }
+            assert!(drag_rebuilt, "dark={dark}: touch drag past zero must trigger rebuild via show_held");
+            assert!(inspect(&built, body).0.is_some(), "dark={dark}: touch drag shows solid rule");
+            let mut drag_back_rebuilt = false;
+            for step in (0..=2).rev() {
+                m.t += 8_000_000;
+                let mv = m.host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Move, [pt[0], pt[1] - step as f32 * 8.0], m.viewport, m.t));
+                if mv.needs_rebuild {
+                    drag_back_rebuilt = true;
+                    built = build(&mut m);
+                }
+            }
+            assert!(drag_back_rebuilt, "dark={dark}: touch drag back to zero must trigger rebuild via show_held");
+            assert_eq!(inspect(&built, body).0, None, "dark={dark}: touch drag back to zero clears solid rule");
+            m.t += 8_000_000;
+            let up = m.host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Up, pt, m.viewport, m.t));
+            if up.needs_rebuild { let _ = build(&mut m); }
+
+            m.t += 20_000_000;
+            let big = m.host.scroll_event(pt, [0.0, 180.0], m.t);
+            assert!(big.needs_rebuild, "dark={dark}: large scroll must trigger rebuild");
+            built = build(&mut m);
+            let (rule, shadow, text) = inspect(&built, body);
+            assert!(rule.is_some() && shadow.is_some() && text.is_some(), "dark={dark}: large scroll keeps solid rule and shadow over scrolled text");
+            assert!(rule.unwrap() > text.unwrap(), "dark={dark}: solid rule paints above bright scrolled text");
+
+            m.t += 10_000_000;
+            let _ = m.host.dispatch_pointer(ctk::PointerEvent::touch(2, ctk::PointerPhase::Down, pt, m.viewport, m.t));
+            for step in 1..=3 {
+                m.t += 8_000_000;
+                let mv = m.host.dispatch_pointer(ctk::PointerEvent::touch(2, ctk::PointerPhase::Move, [pt[0], pt[1] + step as f32 * 45.0], m.viewport, m.t));
+                if mv.needs_rebuild { built = build(&mut m); }
+            }
+            m.t += 8_000_000;
+            let up = m.host.dispatch_pointer(ctk::PointerEvent::touch(2, ctk::PointerPhase::Up, [pt[0], pt[1] + 150.0], m.viewport, m.t));
+            let fling = up.ops.iter().find_map(|op| match op {
+                crate::AppOutputOp::Effect(ctk::Effect::StartFling(f)) => Some(*f),
+                _ => None,
+            });
+            if up.needs_rebuild { built = build(&mut m); }
+            if let Some(fling) = fling {
+                let mut motion = ctk::CompositorMotionState::new();
+                motion.start_scroll_fling(fling);
+                let mut scene = built.scene.clone();
+                let mut crossed = false;
+                for _ in 0..240 {
+                    m.t += 16_000_000;
+                    let step = motion.apply_and_step(m.t, &mut scene);
+                    for (key, offset_y) in step.scroll_updates {
+                        if m.host.sync_scroll_offset(key, offset_y) {
+                            built = build(&mut m);
+                            scene = built.scene.clone();
+                            if offset_y <= 0.0 { crossed = true; }
+                        }
+                    }
+                    if !step.any_active { break; }
+                }
+                assert!(crossed || inspect(&built, body).0.is_none(), "dark={dark}: fling crossing zero rebuilds without forced build");
+            }
+            assert_eq!(inspect(&built, body).0, None, "dark={dark}: fling back to zero clears solid rule");
+            assert_eq!(inspect(&built, body).1, None, "dark={dark}: fling back to zero clears shadow");
+        }
+    }
+
+    #[test]
     fn d11_the_action_picker_search_stays_pinned_while_its_list_scrolls() {
         let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
         m.sync([preference(PreferenceAction::OpenActionPicker { trigger: "touch.tap.2".into() })]);
