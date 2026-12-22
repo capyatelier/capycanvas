@@ -788,6 +788,416 @@ fn the_preview_does_not_grow_with_the_held_length() {
     assert!(drawn[1] <= 2 * drawn[0], "{drawn:?} preview dabs for {held:?} held contacts");
 }
 
+fn stamp_radius_along_dir(dab: &Dab, dx: f32, dy: f32, dist: f32) -> f32 {
+    if dist <= f32::EPSILON { return dab.radii[0].min(dab.radii[1]); }
+    let (ux, uy) = (dx / dist, dy / dist);
+    let lx = dab.rotation[0] * ux + dab.rotation[1] * uy;
+    let ly = -dab.rotation[1] * ux + dab.rotation[0] * uy;
+    1. / (lx / dab.radii[0].max(f32::EPSILON)).hypot(ly / dab.radii[1].max(f32::EPSILON))
+}
+
+fn check_stamp_gapless(label: &str, preview: &[Dab], staged: &[Dab]) {
+    assert!(!preview.is_empty(), "{label}: empty preview");
+    assert_eq!(preview.first().unwrap().center, staged.first().unwrap().center, "{label}: keeps start");
+    assert_eq!(preview.last().unwrap().center, staged.last().unwrap().center, "{label}: keeps end");
+    let mut cursor = 0usize;
+    let indices: Vec<usize> = preview
+        .iter()
+        .map(|dab| {
+            let found = staged[cursor..].iter().position(|s| s.center == dab.center).unwrap_or_else(|| panic!("{label}: preview dab {:?} missing after {cursor}", dab.center));
+            cursor += found;
+            let idx = cursor;
+            cursor += 1;
+            idx
+        })
+        .collect();
+    for (pair, idx_pair) in preview.windows(2).zip(indices.windows(2)) {
+        let (dx, dy) = (pair[1].center.x - pair[0].center.x, pair[1].center.y - pair[0].center.y);
+        let dist = dx.hypot(dy);
+        let sum_r = stamp_radius_along_dir(&pair[0], dx, dy, dist) + stamp_radius_along_dir(&pair[1], dx, dy, dist);
+        if idx_pair[1] > idx_pair[0] + 1 {
+            assert!(dist <= 0.501 * sum_r + 1e-3, "{label}: skipped gap {dist} > 0.501 * {sum_r}");
+        }
+        assert!(dist < sum_r, "{label}: empty gap {dist} >= {sum_r}");
+    }
+}
+
+fn analytic_stamp_alpha(dabs: &[Dab], x: f32, y: f32) -> f32 {
+    let mut alpha = 0f32;
+    for dab in dabs {
+        let (dx, dy) = (x - dab.center.x, y - dab.center.y);
+        let lx = (dab.rotation[0] * dx + dab.rotation[1] * dy) / dab.radii[0].max(0.005);
+        let ly = (-dab.rotation[1] * dx + dab.rotation[0] * dy) / dab.radii[1].max(0.005);
+        let r2 = lx * lx + ly * ly;
+        if r2 >= 1. { continue; }
+        let edge = (1. - dab.hardness.clamp(0., 1.)).max(1. / dab.radii[0].min(dab.radii[1]).max(0.005));
+        let solid = (1. - edge).max(0.);
+        let cov = if r2 <= solid * solid { 1. } else { ((1. - r2.sqrt()) / edge).clamp(0., 1.) };
+        let a = (cov * dab.flow * dab.color_rgba_linear[3]).clamp(0., 1.);
+        alpha += a * (1. - alpha);
+    }
+    alpha
+}
+
+fn unit_ctx() -> layer_core::OrderedStrokeContext {
+    layer_core::OrderedStrokeContext::for_view(true, 1., 1.)
+}
+
+fn raw_stamp(mut brush: BrushSnapshot, cfg: BrushTaper) -> BrushSnapshot {
+    brush.stabilization.strength = 0.;
+    brush.stabilization.pressure_smoothing = 0.;
+    brush.taper = cfg;
+    brush
+}
+
+fn opaque_round(diameter: f32, spacing: f32, cfg: BrushTaper) -> BrushSnapshot {
+    raw_stamp(BrushSnapshot { diameter, spacing, hardness: 0.9, flow: 1.0, ..BrushSnapshot::default() }, cfg)
+}
+
+fn assert_alpha_close(label: &str, preview: &[Dab], staged: &[Dab], pts: &[(f32, f32)], tol: f32) {
+    for &(x, y) in pts {
+        let p_a = analytic_stamp_alpha(preview, x, y);
+        let s_a = analytic_stamp_alpha(staged, x, y);
+        assert!((p_a - s_a).abs() <= tol, "{label} at ({x},{y}): preview {p_a:.3} vs release {s_a:.3}");
+    }
+}
+
+fn run_held_stamp(
+    brush: &BrushSnapshot,
+    ctx: layer_core::OrderedStrokeContext,
+    points: &[StrokePoint],
+    tail: &[StrokePoint],
+    release_every: Option<usize>,
+) -> (HeldStroke, Vec<Dab>, Vec<Dab>, Vec<Dab>) {
+    let mut generator = DabGenerator::new(RgbSpace::Srgb);
+    generator.reset_for_stroke_with_context(StrokeId(71), brush, ctx);
+    assert!(generator.begin_taper(brush));
+    let (mut held, mut fed, mut released) = (HeldStroke::default(), Vec::new(), Vec::new());
+    for (index, &point) in points.iter().enumerate() {
+        generator.append(point, brush, &mut fed);
+        held.stage(&mut generator, fed.drain(..), index as u32 + 1);
+        if release_every.is_some_and(|every| (index + 1) % every == 0) {
+            held.seal();
+            held.release(&generator, brush, Release::Settled, |slice| released.extend_from_slice(slice));
+        }
+    }
+    held.seal();
+    let (preview, staged) = preview_and_staged(brush, &generator, &held, tail, (points.len() + tail.len()) as u32 + 1);
+    (held, preview, staged, released)
+}
+
+#[test]
+fn a_held_stamp_preview_covers_its_line_without_gaps_at_any_pressure() {
+    for (cfg, release_every) in [
+        (taper(TaperMode::Proportional, [0.1, 0.1]), None),
+        (taper(TaperMode::Fixed, [3., 3.]), Some(4)),
+    ] {
+        for pressure in [0.25, 0.4, 1.0] {
+            let brush = opaque_round(64., 0.12, cfg);
+            let label = format!("opaque {:?} p={pressure}", brush.taper.mode);
+            let (held, preview, staged, released) = run_held_stamp(&brush, unit_ctx(), &line(640., |_| pressure), &[], release_every);
+            assert_eq!(!released.is_empty(), release_every.is_some(), "{label}");
+            assert!(!held.capped(), "{label}");
+            assert!(staged.len() > 10 && preview.len() < staged.len(), "{label}: {} of {}", preview.len(), staged.len());
+            check_stamp_gapless(&label, &preview, &staged);
+        }
+    }
+
+    for pressure in [0.4, 1.0] {
+        let eraser = raw_stamp(layer_core::default_brush(DefaultBrushPreset::Eraser), taper(TaperMode::Fixed, [5., 5.]));
+        let (held, preview, staged, _) = run_held_stamp(&eraser, unit_ctx(), &line(1720., |_| pressure), &[], Some(4));
+        assert!(!held.capped(), "Eraser p={pressure} stays uncapped");
+        assert!(preview.len() * 2 < staged.len(), "Eraser p={pressure}: thinned {} of {}", preview.len(), staged.len());
+        check_stamp_gapless(&format!("Eraser p={pressure}"), &preview, &staged);
+    }
+
+    for preset in [DefaultBrushPreset::Marker, DefaultBrushPreset::Paintbrush] {
+        let brush = raw_stamp(layer_core::default_brush(preset), taper(TaperMode::Proportional, [0.1, 0.1]));
+        let (_, preview, staged, _) = run_held_stamp(&brush, unit_ctx(), &line(800., |_| 0.4), &[], None);
+        check_stamp_gapless(&format!("{preset:?}"), &preview, &staged);
+        let max_staged_flow = staged.iter().map(|d| d.flow).fold(0f32, f32::max);
+        assert!(preview.iter().all(|d| d.flow <= max_staged_flow + 1e-5), "{preset:?}: Max accumulation leaves flow unboosted");
+    }
+}
+
+#[test]
+fn a_held_stamp_preview_with_screen_size_lock_stays_gapless() {
+    let mut brush = opaque_round(128., 1. / 16., taper(TaperMode::Fixed, [5., 5.]));
+    brush.options = Some(std::sync::Arc::new(layer_core::BrushOptions { screen_size: true, ..Default::default() }));
+    brush.taper.pointiness = 0.5;
+    let ctx = layer_core::OrderedStrokeContext::for_view(true, 4., 1.);
+    let (held, preview, staged, _) = run_held_stamp(&brush, ctx, &line(48., |_| 1.), &[], None);
+    assert!(!held.capped());
+    assert!(staged.len() >= 20, "staged dabs: {}", staged.len());
+    assert!(preview.len() * 3 < staged.len() * 2, "screen_size=true thins: {} of {}", preview.len(), staged.len());
+    check_stamp_gapless("screen_size=true zoom=4", &preview, &staged);
+}
+
+#[test]
+fn a_held_stamp_preview_never_bypasses_span_on_narrow_bends_or_scatter() {
+    let bend_brush = opaque_round(128., 0.05, taper(TaperMode::Proportional, [0.15, 0.15]));
+    let mut bend_pts = Vec::new();
+    for i in 0..=40u32 {
+        let p = if i < 20 { 0.18 } else if i <= 26 { 0.08 } else { 0.95 };
+        bend_pts.push(crate::test_support::point(i as f32 * 2., 0., p, i * 4_000));
+    }
+    for i in 1..=40u32 {
+        bend_pts.push(crate::test_support::point(80., i as f32 * 2., 0.95, (40 + i) * 4_000));
+    }
+    let split = bend_pts.len() - 8;
+    let (_, bend_preview, bend_staged, _) = run_held_stamp(&bend_brush, unit_ctx(), &bend_pts[..split], &bend_pts[split..], None);
+    assert!(bend_preview.len() * 2 < bend_staged.len(), "bend control thins: {} of {}", bend_preview.len(), bend_staged.len());
+    check_stamp_gapless("narrow-dip corner + tail", &bend_preview, &bend_staged);
+    let near_corner = bend_preview.iter().map(|d| (d.center.x - 80.).hypot(d.center.y)).fold(f32::INFINITY, f32::min);
+    assert!(near_corner <= 6., "corner preserved within 6 px ({near_corner})");
+
+    let control = opaque_round(64., 0.10, taper(TaperMode::Fixed, [2., 2.]));
+    let scatter_pts = line(640., |_| 0.8);
+    let (_, ctrl_preview, ctrl_staged, _) = run_held_stamp(&control, unit_ctx(), &scatter_pts, &[], None);
+    assert!(ctrl_preview.len() * 2 < ctrl_staged.len(), "scatter control thins: {} of {}", ctrl_preview.len(), ctrl_staged.len());
+    let scattered = BrushSnapshot {
+        path: layer_core::BrushPath { jitter_along: 0.5, jitter_across: 0.6, ..Default::default() },
+        ..control
+    };
+    let (_, scatter_preview, scatter_staged, _) = run_held_stamp(&scattered, unit_ctx(), &scatter_pts, &[], None);
+    assert_eq!(scatter_preview.len(), scatter_staged.len(), "scattered stamp keeps every source group across body and taper");
+}
+
+#[test]
+fn held_stamp_flow_matches_release_off_axis_and_keeps_hard_translucent_rings_out() {
+    for pressure in [0.4, 1.0] {
+        let mut airbrush = raw_stamp(layer_core::default_brush(DefaultBrushPreset::Airbrush), taper(TaperMode::Fixed, [5., 5.]));
+        airbrush.diameter = 1024.;
+        let (held, preview, staged, _) = run_held_stamp(&airbrush, unit_ctx(), &line(1720., |_| pressure), &[], Some(4));
+        assert!(!held.capped(), "Airbrush 1024 p={pressure} stays uncapped");
+        assert!(preview.len() <= 14 && preview.len() < staged.len(), "Airbrush 1024 p={pressure}: {} of {}", preview.len(), staged.len());
+        check_stamp_gapless(&format!("Airbrush 1024 p={pressure}"), &preview, &staged);
+        let mid_idx = preview.len() / 2;
+        let x0 = preview[mid_idx].center.x;
+        let step = (preview[mid_idx + 1].center.x - x0).max(1.);
+        let r = preview[mid_idx].radii[0];
+        for y_frac in [0.0, 0.35, 0.60] {
+            let y = y_frac * r;
+            let pts: Vec<_> = [0.0, 0.25, 0.5, 0.75].into_iter().map(|phase| (x0 + phase * step, y)).collect();
+            assert_alpha_close(&format!("Airbrush p={pressure} y={y_frac}R"), &preview, &staged, &pts, 0.08);
+            let alphas: Vec<f32> = pts.iter().map(|&(x, y)| analytic_stamp_alpha(&preview, x, y)).collect();
+            let ripple = alphas.iter().copied().fold(0f32, f32::max) - alphas.iter().copied().fold(1f32, f32::min);
+            assert!(ripple <= 0.08, "Airbrush p={pressure} y={y_frac}R ripple {ripple:.3}");
+        }
+    }
+
+    let hard_low = raw_stamp(
+        BrushSnapshot { diameter: 240., hardness: 0.85, flow: 0.20, spacing: 0.08, ..BrushSnapshot::default() },
+        taper(TaperMode::Fixed, [3., 3.]),
+    );
+    let (hl_held, hl_preview, hl_staged, _) = run_held_stamp(&hard_low, unit_ctx(), &line(1000., |_| 1.0), &[], None);
+    assert!(!hl_held.capped(), "keep-all hard translucent Flow stays uncapped past 32 drawn pages");
+    assert_eq!(hl_preview, hl_staged, "hard translucent Flow matches release dab-for-dab");
+    let r = hl_staged[hl_staged.len() / 2].radii[0];
+    let hl_pts: Vec<_> = [0.0, 0.5].into_iter().flat_map(|yf| [0.0, 0.25, 0.5, 0.75].into_iter().map(move |p| (500. + p * r, yf * r))).collect();
+    assert_alpha_close("hard low-flow", &hl_preview, &hl_staged, &hl_pts, 0.01);
+
+    let mut smoky = raw_stamp(layer_core::default_brush(DefaultBrushPreset::Smoky), taper(TaperMode::Fixed, [3., 3.]));
+    smoky.diameter = 240.;
+    let (sm_held, sm_preview, sm_staged, _) = run_held_stamp(&smoky, unit_ctx(), &line(1000., |_| 1.0), &[], None);
+    assert!(!sm_held.capped(), "non-analytic Flow stays uncapped past 32 drawn pages");
+    assert_eq!(sm_preview, sm_staged, "non-analytic Flow matches release dab-for-dab");
+
+    let soft_full = raw_stamp(
+        BrushSnapshot { diameter: 128., spacing: 0.125, hardness: 0.0, flow: 1.0, ..BrushSnapshot::default() },
+        taper(TaperMode::Fixed, [2., 2.]),
+    );
+    let (sf_held, sf_preview, sf_staged, _) = run_held_stamp(&soft_full, unit_ctx(), &line(1024., |_| 1.0), &[], None);
+    assert!(!sf_held.capped(), "soft full-flow stays uncapped");
+    assert_alpha_close("soft full-flow", &sf_preview, &sf_staged, &[(544., 0.), (512., 32.)], 0.01);
+    assert_eq!(sf_preview, sf_staged, "soft full-flow matches release dab-for-dab");
+
+    let mut tilt_hard = opaque_round(80., 0.10, taper(TaperMode::Fixed, [2., 2.]));
+    tilt_hard.shape.tilt_gradation = 1.0;
+    let upright_pts = line(640., |_| 1.0);
+    let (_, up_preview, up_staged, _) = run_held_stamp(&tilt_hard, unit_ctx(), &upright_pts, &[], None);
+    assert!(up_preview.len() * 2 < up_staged.len(), "upright tilt-gradation hard stamp still thins");
+    let tilted_pts: Vec<_> = upright_pts.into_iter().map(|mut p| { p.tilt = [0.8, 0.0]; p }).collect();
+    let (_, tf_preview, tf_staged, _) = run_held_stamp(&tilt_hard, unit_ctx(), &tilted_pts, &[], None);
+    assert_eq!(tf_preview.len(), tf_staged.len(), "tilted marks with active tilt_fade stay at source density");
+}
+
+#[test]
+fn held_stamp_flow_respects_alpha_clamp_and_preserves_changing_copies_and_materials() {
+    let clamped = raw_stamp(
+        BrushSnapshot { diameter: 120., hardness: 0.05, flow: 1.0, spacing: 0.06, color_rgba_linear: [0.1, 0.2, 0.8, 0.2], ..BrushSnapshot::default() },
+        taper(TaperMode::Fixed, [3., 3.]),
+    );
+    let pts = line(960., |_| 1.0);
+    let check_pts = [(420., 0.), (450., 0.), (480., 0.), (510., 0.)];
+    let (_, clamp_preview, clamp_staged, _) = run_held_stamp(&clamped, unit_ctx(), &pts, &[], None);
+    assert_eq!(clamp_preview.len(), clamp_staged.len(), "alpha=0.2 flow=1.0 cannot thin without losing dose");
+    assert_alpha_close("alpha clamp", &clamp_preview, &clamp_staged, &check_pts, 0.01);
+
+    let bounded = BrushSnapshot { flow: 0.05, ..clamped };
+    let (_, b_preview, b_staged, _) = run_held_stamp(&bounded, unit_ctx(), &pts, &[], None);
+    assert!(b_preview.len() * 2 < b_staged.len(), "alpha=0.2 flow=0.05 still thins ({} of {})", b_preview.len(), b_staged.len());
+    assert!(b_preview.iter().all(|d| d.flow <= 1.0), "boosted flow never exceeds 1.0");
+    check_stamp_gapless("alpha=0.2 flow=0.05", &b_preview, &b_staged);
+    assert_alpha_close("bounded alpha=0.2", &b_preview, &b_staged, &check_pts, 0.08);
+
+    for (label, base_flow) in [("tilt flow bump from zero", 0.0f32), ("tilt flow bump near zero", 0.001f32)] {
+        let mut tilt_flow = raw_stamp(
+            BrushSnapshot { diameter: 100., hardness: 0.05, flow: 1.0, spacing: 0.01, ..BrushSnapshot::default() },
+            taper(TaperMode::Fixed, [2., 2.]),
+        );
+        let mut maps = tilt_flow.mappings.to_vec();
+        maps.push(layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::TiltMagnitude,
+            target: layer_core::BrushTarget::Flow,
+            combine: layer_core::BrushCombine::Replace,
+            input_min: 0.,
+            input_max: 1.,
+            output_scale: 0.019 - base_flow,
+            output_bias: base_flow,
+            curve: layer_core::BrushCurve::LINEAR,
+        });
+        tilt_flow.mappings = maps.into();
+        let bump_pts: Vec<_> = (0..=600u32)
+            .map(|i| {
+                let x = i as f32;
+                let mut p = crate::test_support::point(x, 0., 1., i * 2_000);
+                if (289..=319).contains(&i) { p.tilt = [1.2, 0.]; }
+                p
+            })
+            .collect();
+        let (_, tb_preview, tb_staged, _) = run_held_stamp(&tilt_flow, unit_ctx(), &bump_pts, &[], None);
+        let release_mid = analytic_stamp_alpha(&tb_staged, 304., 0.);
+        assert!(release_mid > 0.33, "{label}: release midpoint {release_mid:.3}");
+        assert_alpha_close(label, &tb_preview, &tb_staged, &[(288., 0.), (304., 0.), (320., 0.)], 0.08);
+    }
+
+    let mut multi = raw_stamp(
+        BrushSnapshot { diameter: 80., hardness: 0.05, flow: 0.12, spacing: 0.08, ..BrushSnapshot::default() },
+        taper(TaperMode::Fixed, [2., 2.]),
+    );
+    let mut mappings = multi.mappings.to_vec();
+    mappings.push(layer_core::BrushMapping {
+        sensor: layer_core::BrushSensor::Pressure,
+        target: layer_core::BrushTarget::Count,
+        combine: layer_core::BrushCombine::Replace,
+        input_min: 0.6,
+        input_max: 0.9,
+        output_scale: 7.,
+        output_bias: 1.,
+        curve: layer_core::BrushCurve::LINEAR,
+    });
+    multi.mappings = mappings.into();
+    let pulse_pts = line(800., |t| if (0.48..=0.52).contains(&t) { 0.95 } else { 0.35 });
+    let (_, m_preview, m_staged, _) = run_held_stamp(&multi, unit_ctx(), &pulse_pts, &[], None);
+    let in_pulse = |dabs: &[Dab]| dabs.iter().filter(|d| (380. ..= 420.).contains(&d.center.x)).count();
+    assert_eq!(in_pulse(&m_preview), in_pulse(&m_staged), "changing-copies burst preserves every multi-copy group");
+    assert_alpha_close("changing-copies pulse", &m_preview, &m_staged, &[(400., 0.)], 0.08);
+
+    let mut hue_brush = opaque_round(80., 0.08, taper(TaperMode::Fixed, [2., 2.]));
+    hue_brush.color_rgba_linear = [0.9, 0.1, 0.1, 1.0];
+    let mut hue_maps = hue_brush.mappings.to_vec();
+    hue_maps.push(layer_core::BrushMapping {
+        sensor: layer_core::BrushSensor::Pressure,
+        target: layer_core::BrushTarget::Hue,
+        combine: layer_core::BrushCombine::Add,
+        input_min: 0.,
+        input_max: 1.,
+        output_scale: 0.5,
+        output_bias: 0.,
+        curve: layer_core::BrushCurve::LINEAR,
+    });
+    hue_brush.mappings = hue_maps.into();
+    let hue_pts = line(800., |t| if (0.49..=0.51).contains(&t) { 1.0 } else { 0.4 });
+    let (_, h_preview, _, _) = run_held_stamp(&hue_brush, unit_ctx(), &hue_pts, &[], None);
+    assert!(
+        h_preview.iter().any(|d| (385. ..= 415.).contains(&d.center.x) && d.color_rgba_linear[2] > 0.4),
+        "color-shifted body mark survives thinning"
+    );
+}
+
+#[test]
+fn held_stamp_preview_stays_stable_across_settled_drain_and_crossings() {
+    let mut soft = raw_stamp(layer_core::default_brush(DefaultBrushPreset::SoftEraser), taper(TaperMode::Fixed, [2., 2.]));
+    soft.diameter = 100.;
+    let drain_pts = line(1200., |_| 0.6);
+    let mut generator = DabGenerator::new(RgbSpace::Srgb);
+    generator.reset_for_stroke_with_context(StrokeId(73), &soft, unit_ctx());
+    assert!(generator.begin_taper(&soft));
+    let (mut held, mut fed, mut persisted) = (HeldStroke::default(), Vec::new(), Vec::new());
+    for (index, &point) in drain_pts.iter().enumerate() {
+        generator.append(point, &soft, &mut fed);
+        held.stage(&mut generator, fed.drain(..), index as u32 + 1);
+        if index == 220 { held.seal(); }
+    }
+    held.seal();
+    let end = drain_pts.len() as u32 + 1;
+    let (before_preview, _) = preview_and_staged(&soft, &generator, &held, &[], end);
+    held.release(&generator, &soft, Release::Settled, |slice| persisted.extend_from_slice(slice));
+    assert!(!persisted.is_empty(), "first slice settles and drains");
+    let (after_preview, after_staged) = preview_and_staged(&soft, &generator, &held, &[], end);
+    let cut_x = persisted.last().unwrap().center.x;
+    let end_zone_x = after_preview.last().unwrap().center.x - 240.;
+    let interior = |dabs: &[Dab]| -> Vec<(f32, f32, f32)> {
+        dabs.iter()
+            .filter(|d| d.center.x > cut_x + 120. && d.center.x < end_zone_x)
+            .map(|d| (d.center.x, d.radii[0], d.flow))
+            .collect()
+    };
+    let (before_mid, after_mid) = (interior(&before_preview), interior(&after_preview));
+    assert!(before_mid.len() >= 5, "interior has pinned body anchors: {}", before_mid.len());
+    assert_eq!(after_mid, before_mid, "unaffected body anchors keep exact position, radius and flow across settled drain");
+
+    let joint_dist = (after_preview[0].center.x - cut_x).hypot(after_preview[0].center.y - persisted.last().unwrap().center.y);
+    let joint_sum_r = persisted.last().unwrap().radii[0] + after_preview[0].radii[0];
+    assert!(joint_dist <= 0.501 * joint_sum_r + 1e-3, "no gap across persisted/preview joint ({joint_dist} vs {joint_sum_r})");
+
+    let mut combined_preview = persisted.clone();
+    combined_preview.extend_from_slice(&after_preview);
+    let mut combined_release = persisted.clone();
+    combined_release.extend_from_slice(&after_staged);
+    assert_alpha_close("drain joint", &combined_preview, &combined_release, &[(cut_x - 30., 0.), (cut_x, 0.), (cut_x + 30., 0.), (cut_x + 80., 0.)], 0.08);
+
+    let mut fig_brush = raw_stamp(layer_core::default_brush(DefaultBrushPreset::Airbrush), taper(TaperMode::Fixed, [2., 2.]));
+    fig_brush.diameter = 120.;
+    let fig_pts: Vec<_> = (0..=240u32)
+        .map(|i| {
+            let t = i as f32 / 240. * std::f32::consts::TAU;
+            crate::test_support::point(300. + 140. * t.sin(), 300. + 140. * (2. * t).sin() * 0.5, 0.7, i * 4_000)
+        })
+        .collect();
+    let fig_split = fig_pts.len() - 12;
+    let (_, fig_preview, fig_staged, _) = run_held_stamp(&fig_brush, unit_ctx(), &fig_pts[..fig_split], &fig_pts[fig_split..], None);
+    check_stamp_gapless("figure-8 + tail", &fig_preview, &fig_staged);
+    let near_crossing: Vec<usize> = fig_preview
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| (d.center.x - 300.).hypot(d.center.y - 300.) <= 45.)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        near_crossing.first().is_some_and(|&a| near_crossing.last().is_some_and(|&b| b > a + 4)),
+        "both branches of figure-8 traverse the crossing: {near_crossing:?}"
+    );
+    assert_alpha_close("figure-8 crossing", &fig_preview, &fig_staged, &[(300., 300.)], 0.08);
+    let (cross_p, lobe_p) = (analytic_stamp_alpha(&fig_preview, 300., 300.), analytic_stamp_alpha(&fig_preview, 440., 300.));
+    assert!(cross_p > lobe_p + 0.05, "figure-8 crossing accumulates both branches ({cross_p:.3} vs lobe {lobe_p:.3})");
+
+    let mut retrace_pts = Vec::new();
+    for i in 0..=140u32 {
+        retrace_pts.push(crate::test_support::point(i as f32 * 3., 0., 0.35, i * 4_000));
+    }
+    for i in 1..=110u32 {
+        retrace_pts.push(crate::test_support::point(420. - i as f32 * 3., 0., 0.95, (140 + i) * 4_000));
+    }
+    let ret_split = retrace_pts.len() - 12;
+    let (_, ret_preview, ret_staged, _) = run_held_stamp(&soft, unit_ctx(), &retrace_pts[..ret_split], &retrace_pts[ret_split..], None);
+    check_stamp_gapless("pressure retrace + tail", &ret_preview, &ret_staged);
+    let near_turn = ret_preview.iter().map(|d| (d.center.x - 420.).abs()).fold(f32::INFINITY, f32::min);
+    assert!(near_turn <= 6., "retrace turnaround preserved within 6 px ({near_turn})");
+    assert_alpha_close("retrace", &ret_preview, &ret_staged, &[(180., 0.), (260., 0.), (340., 0.)], 0.08);
+}
+
 #[test]
 fn dry_taper_shapes_width_tone_completions_floors_and_body_matches_off() {
     for preset in DRY {

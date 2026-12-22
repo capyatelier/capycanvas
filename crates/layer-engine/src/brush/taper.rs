@@ -21,6 +21,11 @@ const SAVED: Resolution = Resolution { share: 0.02, minimum: 0.05, preview: None
 const PATH_SHARE: f32 = 0.02;
 const THIN_SHARE: f32 = 0.02;
 const PREVIEW_SHARE: f32 = 0.04;
+const STAMP_STEP: f32 = 0.50;
+const SOFT_FLOW_MAX_HARDNESS: f32 = 0.25;
+const HARD_OPAQUE_MIN_HARDNESS: f32 = 0.85;
+const SOFT_FLOW_MAX_DOSE: f32 = 0.58;
+const SPAN_DOSE_TOL: f32 = 0.04;
 const FIRST_SAMPLE: f32 = 1e-4;
 const SAMPLE_RATIO: f32 = 1.5;
 const BLUNTEST: f32 = 0.12;
@@ -46,8 +51,70 @@ pub(crate) struct TaperPlan {
     unit: f32,
     contact_unit: f32,
     pages: usize,
+    stamp: Option<StampThin>,
     breakup: bool,
     exact: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StampThin { flow: bool, analytic: bool, dab_grain: bool, keep_all: bool }
+
+fn dab_dose(dab: &Dab) -> f32 { (dab.flow * dab.color_rgba_linear[3]).clamp(0., 1.) }
+fn span_dose(dose: f32, span: usize) -> f32 { 1. - (1. - dose).powf(span as f32) }
+
+impl StampThin {
+    fn new(brush: &BrushSnapshot) -> Self {
+        let (acc, analytic) = (brush.rendering.accumulation, brush.tip == layer_core::BrushTip::AnalyticEllipse);
+        let flow = acc == BrushAccumulation::Flow;
+        let grain = brush.grain.as_ref();
+        let dab_grain = grain.is_some_and(|g| g.placement != layer_core::GrainPlacement::PerStroke);
+        let has = |t| brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).any(|m| m.target == t);
+        let base_dose = (brush.flow * brush.color_rgba_linear[3]).clamp(0., 1.);
+        let var_dose = has(BrushTarget::Flow) || has(BrushTarget::Opacity)
+            || brush.path.falloff_distance > 0. || brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided;
+        let (min_d, max_d) = if var_dose { (0., 1.) } else { (base_dose, base_dose) };
+        let soft_cap = if has(BrushTarget::Opacity) { SOFT_FLOW_MAX_DOSE } else { brush.color_rgba_linear[3].clamp(0., 1.).min(SOFT_FLOW_MAX_DOSE) };
+        let can_soft = analytic && (brush.hardness <= SOFT_FLOW_MAX_HARDNESS || has(BrushTarget::Hardness)) && (min_d == 0. || span_dose(min_d, 2) <= soft_cap + 1e-6);
+        let can_hard = analytic && (brush.hardness >= HARD_OPAQUE_MIN_HARDNESS || has(BrushTarget::Hardness)) && max_d >= 1. - 1e-4;
+        let always_multi = brush.shape.count != 1 && brush.shape.count_jitter == 0. && !has(BrushTarget::Count);
+        let keep_all = varies(brush) || always_multi || grain.is_some_and(|g| g.placement == layer_core::GrainPlacement::Moving)
+            || (!flow && acc != BrushAccumulation::Max)
+            || (flow && (!analytic || (dab_grain && grain.is_some_and(|g| g.depth > 0.) && !has(BrushTarget::GrainDepth)) || (!can_soft && !can_hard)));
+        Self { flow, analytic, dab_grain, keep_all }
+    }
+
+    fn unmodulated(self, d: &Dab) -> bool { (!self.dab_grain || d.material[0] <= 0.) && d.previous_contact[0] == 0. && d.previous_contact[1] == 0. }
+    fn opaque_hard(self, d: &Dab) -> bool { self.analytic && self.unmodulated(d) && d.hardness >= HARD_OPAQUE_MIN_HARDNESS && dab_dose(d) >= 1. - 1e-4 }
+    fn soft_flow(self, d: &Dab) -> bool { self.analytic && self.unmodulated(d) && d.hardness <= SOFT_FLOW_MAX_HARDNESS }
+
+    fn skippable(self, dab: &Dab, copies: u8) -> bool {
+        if self.keep_all || copies != 1 || dab.previous_contact[0] != 0. || dab.previous_contact[1] != 0. { return false; }
+        if !self.flow || self.opaque_hard(dab) { return true; }
+        if !self.soft_flow(dab) { return false; }
+        let dose = dab_dose(dab);
+        dose == 0. || span_dose(dose, 2) <= dab.color_rgba_linear[3].clamp(0., 1.).min(SOFT_FLOW_MAX_DOSE) + 1e-6
+    }
+
+    fn pair_fits(self, (a, ad, ac): (Dab, f32, u8), (b, bd, bc): (Dab, f32, u8), span: usize) -> bool {
+        if !self.skippable(&a, ac) || !self.skippable(&b, bc) || !stamp_fits(&a, &b, (bd - ad).max(0.)) { return false; }
+        let (da, db) = (dab_dose(&a), dab_dose(&b));
+        if span > 1 && (da > 0.) != (db > 0.) { return false; }
+        if self.flow && span > 1 && !(self.opaque_hard(&a) && self.opaque_hard(&b)) {
+            let fits = |d: &Dab, dose: f32| self.soft_flow(d) && (dose == 0. || span_dose(dose, span) <= d.color_rgba_linear[3].clamp(0., 1.).min(SOFT_FLOW_MAX_DOSE) + 1e-6);
+            if !fits(&a, da) || !fits(&b, db) || (span_dose(da, span) - span_dose(db, span)).abs() > 2. * SPAN_DOSE_TOL { return false; }
+        }
+        same_look(&a, &a, &b, 0., 0.05)
+    }
+
+    fn inner_ok(self, (a, b): (&Dab, &Dab), mid: &Dab, copies: u8, span: usize, scale: f32) -> bool {
+        let (da, db, dm) = (dab_dose(a), dab_dose(b), dab_dose(mid));
+        self.skippable(mid, copies) && (dm > 0.) == (da > 0.)
+            && redundant_at(a, b, mid, scale, PREVIEW_SHARE).is_some_and(|t| {
+                same_look(a, b, mid, t, 0.02)
+                    && (!self.flow || span <= 1 || (self.opaque_hard(a) && self.opaque_hard(b) && self.opaque_hard(mid))
+                        || (span_dose(dm, span) - span_dose(da + (db - da) * t, span)).abs() <= SPAN_DOSE_TOL)
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -220,6 +287,7 @@ impl TaperPlan {
             unit: brush.resolved_diameter(),
             contact_unit: contact_diameter(brush, diameter_scale),
             pages: MAX_HELD_PAGES.max(Self::contact_pages(full_width * extent)),
+            stamp: brush.contact.is_none().then(|| StampThin::new(brush)),
             breakup: brush.contact_breakup_active(),
             exact: brush.contact_breakup_active() || pooling > 0.,
         })
@@ -469,36 +537,48 @@ impl Maxima {
 struct Outline {
     staged: u64,
     kept: VecDeque<u64>,
-    anchor: Option<(Dab, f32)>,
-    run: Vec<(Dab, f32)>,
+    anchor: Option<(Dab, f32, u64, u8)>,
+    run: Vec<(Dab, f32, u8)>,
     multiple: usize,
     intervals: Maxima,
 }
 
 impl Outline {
-    fn push(&mut self, record: &ContactRecord, dab: Dab, unit: f32, exact: bool) {
+    fn push(&mut self, record: &ContactRecord, dab: Dab, unit: f32, stamp: Option<StampThin>, exact: bool) {
         let sequence = self.staged;
         self.staged += 1;
         self.multiple += usize::from(record.copies != 1);
-        if exact { return; }
-        let bucket = (record.pose.stroke_distance / unit).floor();
-        let Some((anchor, anchor_bucket)) = self.anchor else {
+        if exact || stamp.is_some_and(|s| s.keep_all) { return; }
+        let mark = if stamp.is_some() { record.pose.stroke_distance } else { (record.pose.stroke_distance / unit).floor() };
+        let node = (dab, mark, sequence, record.copies);
+        let Some(anchor) = self.anchor else {
             self.kept.push_back(sequence);
-            self.anchor = Some((dab, bucket));
+            self.anchor = Some(node);
             return;
         };
-        if let Some(&(latest, latest_bucket)) = self.run.last() {
-            let before_bucket = self.run.len().checked_sub(2).map_or(anchor_bucket, |index| self.run[index].1);
-            let fits = self.run.len() < PREVIEW_RUN
-                && latest_bucket == before_bucket
-                && self.run.iter().all(|(inner, _)| redundant(&anchor, &dab, inner, f32::INFINITY, PATH_SHARE));
+        if let Some(&latest) = self.run.last() {
+            let before_mark = self.run.len().checked_sub(2).map_or(anchor.1, |index| self.run[index].1);
+            let fits = self.run.len() < PREVIEW_RUN && match stamp {
+                Some(s) => {
+                    let span = (sequence - anchor.2) as usize;
+                    s.pair_fits((anchor.0, anchor.1, anchor.3), (dab, mark, record.copies), span)
+                        && self.run.iter().all(|&(inner, _, copies)| s.inner_ok((&anchor.0, &dab), &inner, copies, span, f32::INFINITY))
+                }
+                None => latest.1 == before_mark && self.run.iter().all(|(inner, _, _)| redundant_at(&anchor.0, &dab, inner, f32::INFINITY, PATH_SHARE).is_some()),
+            };
             if !fits {
                 self.kept.push_back(sequence - 1);
-                self.anchor = Some((latest, latest_bucket));
+                self.anchor = Some((latest.0, latest.1, sequence - 1, latest.2));
                 self.run.clear();
             }
         }
-        self.run.push((dab, bucket));
+        if stamp.is_some_and(|s| !s.skippable(&dab, record.copies) || !s.skippable(&self.anchor.unwrap().0, self.anchor.unwrap().3)) {
+            if self.kept.back() != Some(&sequence) { self.kept.push_back(sequence); }
+            self.anchor = Some(node);
+            self.run.clear();
+            return;
+        }
+        self.run.push((dab, mark, record.copies));
     }
 
     fn drain(&mut self, drained: impl Iterator<Item = ContactRecord>, remaining: usize) {
@@ -863,12 +943,13 @@ impl HeldStroke {
         self.open.dabs += self.dabs.len() - before;
         self.open.end = self.open.end.max(end);
         let unit = generator.taper.map_or(0.01, |plan| plan.unit);
+        let stamp = generator.taper.and_then(|plan| plan.stamp);
         let exact = generator.taper.is_some_and(|plan| plan.exact);
         let mut dab = before;
         for record in self.records.range(first..) {
             let copies = usize::from(record.copies);
             if let Some(&first_copy) = self.dabs.get(dab) {
-                self.outline.push(record, first_copy, unit, exact);
+                self.outline.push(record, first_copy, unit, stamp, exact);
             }
             if let Some(plan) = &generator.taper {
                 self.window.push(plan, record, self.dabs.range(dab.min(self.dabs.len())..(dab + copies).min(self.dabs.len())));
@@ -1108,7 +1189,8 @@ impl HeldStroke {
             }
             (recs, dabs)
         };
-        let ((held_records, held_dabs), (tail_records, tail_dabs)) = if plan.exact {
+        let mut stamp_indices = Vec::new();
+        let ((held_records, held_dabs), (tail_records, tail_dabs)) = if plan.exact || plan.stamp.is_some_and(|s| s.keep_all) {
             (collect_contacts(&mut (0..held)), collect_contacts(&mut (held..chain.len())))
         } else {
             let base = self.outline.staged - self.records.len() as u64;
@@ -1127,27 +1209,46 @@ impl HeldStroke {
             kept.sort_unstable();
             kept.dedup();
             if !varies {
-                let estimates: Vec<_> = kept
-                    .iter()
-                    .map(|&index| {
-                        let (current, original) = (self.reached(&reach, &chain, index), dab(first(index)));
-                        let jitter = size_jitter(brush, random_variant(current.copy_seed));
-                        let transfer = profile.transfer(current.pose.stroke_distance, current.peak, current.reach);
-                        transfer.map_or(original, |transfer| estimated(brush, mapping, &original, jitter, current.pose, Some(transfer)))
-                    })
-                    .collect();
-                kept = selection_by(
-                    &estimates,
-                    scale,
-                    |position| (chain.get(kept[position]).pose.stroke_distance / plan.unit).floor(),
-                    |_| THIN_SHARE,
-                )
-                .into_iter()
-                .map(|position| kept[position])
-                .collect();
+                let eval = |index: usize| {
+                    let (current, original) = (self.reached(&reach, &chain, index), dab(first(index)));
+                    let transfer = profile.transfer(current.pose.stroke_distance, current.peak, current.reach);
+                    let shaped = transfer.map_or(original, |transfer| if plan.stamp.is_some() {
+                        let evaluated = tip.evaluate_variant(&mut Evaluation::default(), current.pose, brush, current.variant, current.index, Some(transfer));
+                        let mut dab = tip.finish_stamp_copy(brush, Some(&evaluated), &current, original, 0);
+                        if index >= held { dab.center = original.center; }
+                        dab
+                    } else {
+                        estimated(brush, mapping, &original, size_jitter(brush, random_variant(current.copy_seed)), current.pose, Some(transfer))
+                    });
+                    (shaped, transfer.is_some())
+                };
+                let mut list: Vec<(usize, Dab, bool)> = Vec::with_capacity(kept.len());
+                for index in kept {
+                    let (shaped, tapered) = eval(index);
+                    if let Some(stamp) = plan.stamp
+                        && let Some(&(prev, prev_dab, _)) = list.last()
+                        && index > prev + 1
+                        && !stamp.pair_fits((prev_dab, chain.distance(prev), chain.get(prev).copies), (shaped, chain.distance(index), chain.get(index).copies), index - prev)
+                    {
+                        list.extend((prev + 1..index).map(|inner| (inner, eval(inner).0, false)));
+                    }
+                    list.push((index, shaped, plan.stamp.is_some() && index < held && !tapered && self.outline.kept.binary_search(&(base + index as u64)).is_ok()));
+                }
+                kept = selection_by(list.len(), |a, m, e| match plan.stamp {
+                    Some(stamp) => {
+                        let ((ia, da, _), (im, dm, pin), (ie, de, _)) = (list[a], list[m], list[e]);
+                        let span = ie - ia;
+                        !pin && stamp.pair_fits((da, chain.distance(ia), chain.get(ia).copies), (de, chain.distance(ie), chain.get(ie).copies), span)
+                            && stamp.inner_ok((&da, &de), &dm, chain.get(im).copies, span, scale)
+                    }
+                    None => (chain.distance(list[m].0) / plan.unit).floor() == (chain.distance(list[m - 1].0) / plan.unit).floor()
+                        && redundant_at(&list[a].1, &list[e].1, &list[m].1, scale, THIN_SHARE).is_some(),
+                }).into_iter().map(|pos| list[pos].0).collect();
             }
             let split = kept.partition_point(|index| *index < held);
-            (collect_contacts(&mut kept[..split].iter().copied()), collect_contacts(&mut kept[split..].iter().copied()))
+            let collected = (collect_contacts(&mut kept[..split].iter().copied()), collect_contacts(&mut kept[split..].iter().copied()));
+            if plan.stamp.is_some_and(|s| s.flow && s.analytic && !s.keep_all) { stamp_indices = kept; }
+            collected
         };
         let mut shaped = Vec::new();
         tip.shape(brush, &profile, &held_records, self.previous, &held_dabs, false, resolution, &pool_stops, breakup_response.zip(preview_history.as_mut()), &mut shaped);
@@ -1155,6 +1256,7 @@ impl HeldStroke {
         let mut body = Vec::new();
         tip.shape(brush, &profile, &tail_records, joint, &tail_dabs, true, resolution, &pool_stops, breakup_response.zip(preview_history.as_mut()), &mut body);
         Self::finish_present(output, start, recorded, body, joint, shaped, strands, breakup_response.zip(preview_history.as_mut()));
+        if !stamp_indices.is_empty() { compensate_stamp_flow(&chain, &stamp_indices, &mut output[start..]); }
         if has_completions(brush) {
             let mut path = self.completion.clone().unwrap_or_default();
             let mut preview = output.split_off(start);
@@ -1212,7 +1314,7 @@ fn varies(brush: &BrushSnapshot) -> bool {
                 })))
 }
 
-fn redundant(from: &Dab, to: &Dab, dab: &Dab, scale: f32, share: f32) -> bool {
+fn redundant_at(from: &Dab, to: &Dab, dab: &Dab, scale: f32, share: f32) -> Option<f32> {
     let along = [to.center.x - from.center.x, to.center.y - from.center.y];
     let length = along[0] * along[0] + along[1] * along[1];
     let t = if length > 0. {
@@ -1223,10 +1325,46 @@ fn redundant(from: &Dab, to: &Dab, dab: &Dab, scale: f32, share: f32) -> bool {
     let mix = |a: f32, b: f32| a + (b - a) * t;
     let tolerance = (0.5 / scale.max(f32::EPSILON)).max(share * dab.radii[0].min(dab.radii[1]));
     let offset = (dab.center.x - mix(from.center.x, to.center.x)).hypot(dab.center.y - mix(from.center.y, to.center.y));
-    offset + (dab.radii[0] - mix(from.radii[0], to.radii[0])).abs().max((dab.radii[1] - mix(from.radii[1], to.radii[1])).abs())
+    (offset + (dab.radii[0] - mix(from.radii[0], to.radii[0])).abs().max((dab.radii[1] - mix(from.radii[1], to.radii[1])).abs())
         <= tolerance
         && (dab.contact[0] - mix(from.contact[0], to.contact[0])).abs() <= 0.02
-        && (dab.rotation[0] - mix(from.rotation[0], to.rotation[0])).abs().max((dab.rotation[1] - mix(from.rotation[1], to.rotation[1])).abs()) <= 0.02
+        && (dab.rotation[0] - mix(from.rotation[0], to.rotation[0])).abs().max((dab.rotation[1] - mix(from.rotation[1], to.rotation[1])).abs()) <= 0.02)
+        .then_some(t)
+}
+
+fn same_look(a: &Dab, b: &Dab, dab: &Dab, t: f32, tol: f32) -> bool {
+    let mix = |x: f32, y: f32| x + (y - x) * t;
+    dab.previous[3] == a.previous[3] && dab.texture_sign == a.texture_sign
+        && (dab.flow - mix(a.flow, b.flow)).abs() <= tol && (dab.hardness - mix(a.hardness, b.hardness)).abs() <= tol
+        && (dab.material[0] - mix(a.material[0], b.material[0])).abs() <= tol
+        && (0..4).all(|i| (dab.color_rgba_linear[i] - mix(a.color_rgba_linear[i], b.color_rgba_linear[i])).abs() <= tol)
+}
+
+fn stamp_fits(a: &Dab, b: &Dab, arc: f32) -> bool {
+    let (dx, dy) = (b.center.x - a.center.x, b.center.y - a.center.y);
+    let dist = dx.hypot(dy);
+    let radius = |d: &Dab| {
+        if dist <= f32::EPSILON { return d.radii[0].min(d.radii[1]); }
+        let (ux, uy) = (dx / dist, dy / dist);
+        let denom = ((d.rotation[0] * ux + d.rotation[1] * uy) / d.radii[0].max(f32::EPSILON))
+            .hypot((-d.rotation[1] * ux + d.rotation[0] * uy) / d.radii[1].max(f32::EPSILON));
+        if denom > 0. { 1. / denom } else { d.radii[0].min(d.radii[1]) }
+    };
+    arc.max(dist) <= STAMP_STEP * (radius(a) + radius(b))
+}
+
+fn compensate_stamp_flow(chain: &Chain<'_>, kept: &[usize], dabs: &mut [Dab]) {
+    let mut offset = 0;
+    for (pos, &index) in kept.iter().enumerate() {
+        let copies = usize::from(chain.get(index).copies);
+        let weight = 0.5 * (if pos > 0 { index - kept[pos - 1] } else { 1 } + if pos + 1 < kept.len() { kept[pos + 1] - index } else { 1 }) as f32;
+        if copies == 1 && weight > 1. && let Some(dab) = dabs.get_mut(offset) && dab.hardness <= SOFT_FLOW_MAX_HARDNESS {
+            let alpha = dab.color_rgba_linear[3].clamp(0., 1.);
+            let dose = (dab.flow * alpha).clamp(0., 1.);
+            if alpha > 0. && dose > 0. && dose < 1. { dab.flow = ((1. - (1. - dose).powf(weight)) / alpha).clamp(0., 1.); }
+        }
+        offset += copies;
+    }
 }
 
 fn complete_dabs(path: &mut completion::Path, dabs: &mut Vec<Dab>, finish: bool) {
@@ -1242,20 +1380,18 @@ fn complete_dabs(path: &mut completion::Path, dabs: &mut Vec<Dab>, finish: bool)
 
 #[cfg(test)]
 pub(super) fn selection(dabs: &[Dab], scale: f32, share: impl Fn(&Dab) -> f32) -> Vec<usize> {
-    selection_by(dabs, scale, |index| dabs[index].contact[2].floor(), share)
+    selection_by(dabs.len(), |a, m, e| dabs[m].contact[2].floor() == dabs[m - 1].contact[2].floor() && redundant_at(&dabs[a], &dabs[e], &dabs[m], scale, share(&dabs[m])).is_some())
 }
 
-fn selection_by(dabs: &[Dab], scale: f32, bucket: impl Fn(usize) -> f32, share: impl Fn(&Dab) -> f32) -> Vec<usize> {
-    let anchored = |index: usize| index > 0 && bucket(index) != bucket(index - 1);
-    let mut kept = Vec::with_capacity(dabs.len().min(64));
+fn selection_by(len: usize, may_skip: impl Fn(usize, usize, usize) -> bool) -> Vec<usize> {
+    let mut kept = Vec::with_capacity(len.min(64));
     let mut anchor = 0;
-    while anchor < dabs.len() {
+    while anchor < len {
         kept.push(anchor);
         let mut next = anchor + 1;
-        while next + 1 < dabs.len()
+        while next + 1 < len
             && next + 1 - anchor <= PREVIEW_RUN
-            && !anchored(next)
-            && (anchor + 1..=next).all(|index| redundant(&dabs[anchor], &dabs[next + 1], &dabs[index], scale, share(&dabs[index])))
+            && (anchor + 1..=next).all(|middle| may_skip(anchor, middle, next + 1))
         {
             next += 1;
         }
@@ -1270,7 +1406,7 @@ pub(crate) fn landing_preview(brush: &BrushSnapshot, dabs: &[Dab], scale: f32) -
     }
     let heading = has_strands(brush);
     let mut linked: Option<Dab> = None;
-    selection_by(dabs, scale, |index| dabs[index].contact[2].floor(), |_| PREVIEW_SHARE)
+    selection_by(dabs.len(), |a, m, e| dabs[m].contact[2].floor() == dabs[m - 1].contact[2].floor() && redundant_at(&dabs[a], &dabs[e], &dabs[m], scale, PREVIEW_SHARE).is_some())
         .into_iter()
         .map(|index| {
             let mut dab = dabs[index];
@@ -1348,6 +1484,18 @@ impl DabGenerator {
         true
     }
 
+    fn finish_stamp_copy(&self, brush: &BrushSnapshot, evaluated: Option<&EvaluatedDab>, record: &ContactRecord, original: Dab, copy: u32) -> Dab {
+        let copy_seed = super::stamp_dab_seed(self.stroke_seed, record.index, copy + 1);
+        let mut dab = evaluated.map_or(original, |evaluated| self.copy_contact(evaluated, brush, copy_seed).0);
+        dab.previous_contact = super::pack_stamp_dab_metadata(
+            evaluated.map_or([original.previous_contact[0], original.previous_contact[1]], |e| e.tilt_fade),
+            evaluated.map_or(original.previous_contact[2], |e| e.direction_radians),
+            brush.resolved_diameter(),
+        );
+        dab.previous[3] = super::stamp_tip_index(&brush.tip, record.index, copy, copy_seed) as f32;
+        dab
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn shape(
         &self,
@@ -1412,27 +1560,14 @@ impl DabGenerator {
             let mut seed = record.copy_seed;
             let mult = pool_fillet_mult(record.pose, record.index);
             for (copy, original) in input.by_ref().take(record.copies.into()).enumerate() {
-                let copy_seed = if stamp {
-                    super::stamp_dab_seed(self.stroke_seed, record.index, copy as u32 + 1)
+                let mut dab = if stamp {
+                    self.finish_stamp_copy(brush, evaluated.as_ref(), record, *original, copy as u32)
                 } else {
                     seed = random_variant(seed);
-                    seed
+                    evaluated.as_ref().map_or(*original, |evaluated| shaped_dab(evaluated, seed))
                 };
-                let mut dab = evaluated.as_ref().map_or(*original, |evaluated| shaped_dab(evaluated, copy_seed));
-                if mult > 1.0 {
-                    dab.radii = dab.radii.map(|radius| radius * mult);
-                }
-                if stamp {
-                    dab.previous_contact = super::pack_stamp_dab_metadata(
-                        evaluated.as_ref().map_or([original.previous_contact[0], original.previous_contact[1]], |e| e.tilt_fade),
-                        evaluated.as_ref().map_or(original.previous_contact[2], |e| e.direction_radians),
-                        brush.resolved_diameter(),
-                    );
-                    dab.previous[3] = super::stamp_tip_index(&brush.tip, record.index, copy as u32, copy_seed) as f32;
-                }
-                if anchored {
-                    dab.center = original.center;
-                }
+                if mult > 1.0 { dab.radii = dab.radii.map(|radius| radius * mult); }
+                if anchored { dab.center = original.center; }
                 if connected && copy == 0 && let Some((before, last)) = previous {
                     let (from, to) = (before.pose.stroke_distance, record.pose.stroke_distance);
                     let transfer_at = |pose: DynamicPoint| {
@@ -1490,7 +1625,7 @@ impl DabGenerator {
                                 };
                                 (distance / profile.plan.unit).floor()
                             };
-                            selection_by(&candidates, scale, bucket, |_| PREVIEW_SHARE)
+                            selection_by(candidates.len(), |a, m, e| bucket(m) == bucket(m - 1) && redundant_at(&candidates[a], &candidates[e], &candidates[m], scale, PREVIEW_SHARE).is_some())
                                 .into_iter()
                                 .filter(|&index| index > 0 && index <= inserted.len())
                                 .map(|index| inserted[index - 1])

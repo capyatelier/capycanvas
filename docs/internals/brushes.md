@@ -164,14 +164,20 @@ counts once, when its contact is staged, and flares only the contacts that were
 still within the held allowance then.
 
 Held contacts are drawn in the preview, shaped as if the pen lifted at the visible
-tip, together with the tip's own contacts. The preview draws within half a screen
-pixel or 4 % of the width, and its work per frame follows the contacts it draws,
-not the held length: the path's kept contacts are chosen once as contacts arrive,
-fixed points along the end's outline are added each frame, and only those are
-shaped. Contacts are kept per brush width along the stroke, so the chain does not
-change as the held start moves. Brushes whose contacts vary in size or position at
-random keep every tapered contact, because the contacts added before each one
-share its random values.
+tip, together with the tip's own contacts. For contact brushes the preview draws
+within half a screen pixel or 4 % of the width, and its work per frame follows
+the contacts it draws, not the held length: the path's kept contacts are chosen
+once as contacts arrive, fixed points along the end's outline are added each
+frame, and only those are shaped. Contacts are kept per brush width along the
+stroke, so the chain does not change as the held start moves. Stamp brushes
+instead thin interchangeable single-copy marks to half their drawn ellipse
+diameter along travel (re-exposing pairs that shrink under taper), keeping
+scattered, multi-copy, materially distinct, modulated, non-analytic Flow, and
+non-hard or high-dose translucent Flow marks at source density; thinned soft
+analytic Flow stamps scale dab flow within their dab alpha ceiling to
+approximate release density while held. Brushes whose
+contacts vary in size or position at random keep every tapered contact, because
+the contacts added before each one share its random values.
 
 Each frame's accepted input is one slice. Slices are saved in order, in one batch
 per pass, once no later input can change them. Held work has one allowance, the
