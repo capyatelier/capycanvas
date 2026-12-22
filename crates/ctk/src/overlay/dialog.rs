@@ -600,7 +600,17 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
         self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
+        slot: impl FnMut(&mut PaintCtx<'_, T, O>, &DialogStyle, DialogSlot, Rect),
+    ) {
+        self.paint_with_adornment(ctx, theme, slot, |_, _| {});
+    }
+
+    pub fn paint_with_adornment<Th: DialogCatalog<Class = C>>(
+        self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &Th,
         mut slot: impl FnMut(&mut PaintCtx<'_, T, O>, &DialogStyle, DialogSlot, Rect),
+        adornment: impl FnOnce(&mut PaintCtx<'_, T, O>, &DialogStyle),
     ) {
         let style = theme.dialog_style(self.class, ctx.tone, Interaction::NONE);
         let screen = Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]);
@@ -649,6 +659,7 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
             if style.highlight.0[3] > 0.0 {
                 ctx.declare(card).radius(style.radius).shape(style.shape).border(Border::new(style.highlight, 1.0)).finish();
             }
+            adornment(ctx, &style);
         }));
         ctx.a11y_owned(Some(self.parent), self.dialog, self.owner, || {
             let mut node = container_node(self.role, self.author, self.label, ak_rect(card), Vec::new());

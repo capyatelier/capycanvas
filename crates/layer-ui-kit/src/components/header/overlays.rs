@@ -1536,6 +1536,7 @@ where
     let scrim = matches!(host, PanelHost::Floating { .. }).then(|| controls.hit(OverlayPart::DialogScrim));
     let card = controls.hit(OverlayPart::DialogCard);
     let mut body = Some(body);
+    let name_error_anchor = std::cell::Cell::new(None::<(Rect, Rect)>);
     let mut paint_slot = |ctx: &mut PaintCtx<'_, LocalHit, O>, style: &DialogStyle, slot: DialogSlot, rect: Rect| match slot {
         DialogSlot::Header => {
             if !full_bleed
@@ -1705,19 +1706,8 @@ where
                         field.set_node(node);
                         field.place(world);
                         ctk::TextFieldView { class: CapyTextInput::Field, field, rect: field_rect, state, placeholder: None, invalid }.paint(ctx, theme);
-                        if let Some(error) = panel.name_error {
-                            let err_style = m.typography.caption;
-                            let max_w = (rect.width - (field_rect.x - rect.x)).clamp(160.0, 300.0);
-                            let measured = ctx.measure_text(error, err_style, Some((max_w - 16.0).max(40.0)));
-                            let pill = Rect::new(field_rect.x, field_rect.max_y() + 4.0, (measured.width.ceil() + 16.0).min(max_w), measured.height.ceil() + 8.0);
-                            let radius = m.form.name_error_radius;
-                            ctx.box_shadows(pill, Radii::uniform(radius), &[
-                                BoxShadow { color: theme.palette.shadow.with_alpha(0.18), offset: [0.0, 1.0], blur: 5.0, spread: 0.0 },
-                            ]);
-                            ctx.declare(pill).radii(Radii::uniform(radius)).fill(theme.palette.card)
-                                .border(ctk::Border::new(theme.palette.destructive, 1.0)).finish();
-                            ctx.declare(Rect::new(pill.x + 8.0, pill.y + 4.0, (pill.width - 16.0).max(0.0), measured.height.ceil()))
-                                .text(error, err_style, theme.palette.destructive, ctk_scene::TextAlign::Start).max_lines(None).finish();
+                        if panel.name_error.is_some() {
+                            name_error_anchor.set(Some((rect, field_rect)));
                         }
                         if ctx.declares_a11y() {
                             ctx.a11y_owned(Some(dialog), node, owner, || field.accessibility("", panel.title, field_rect, invalid));
@@ -1824,6 +1814,22 @@ where
         }
         DialogSlot::Footer => DialogFooter { responses: &footer, lead: panel.footer.lead, gap: m.spacing.md, dialog, owner }.paint(ctx, theme, style, rect),
     };
+    let paint_adornments = |ctx: &mut PaintCtx<'_, LocalHit, O>| {
+        if let (Some(error), Some((header_rect, field_rect))) = (panel.name_error, name_error_anchor.get()) {
+            let err_style = m.typography.caption;
+            let max_w = (header_rect.width - (field_rect.x - header_rect.x)).clamp(160.0, 300.0);
+            let measured = ctx.measure_text(error, err_style, Some((max_w - 16.0).max(40.0)));
+            let pill = Rect::new(field_rect.x, field_rect.max_y() + 4.0, (measured.width.ceil() + 16.0).min(max_w), measured.height.ceil() + 8.0);
+            let radius = m.form.name_error_radius;
+            ctx.box_shadows(pill, Radii::uniform(radius), &[
+                BoxShadow { color: theme.palette.shadow.with_alpha(0.18), offset: [0.0, 1.0], blur: 5.0, spread: 0.0 },
+            ]);
+            ctx.declare(pill).radii(Radii::uniform(radius)).fill(theme.palette.card)
+                .border(ctk::Border::new(theme.palette.destructive, 1.0)).finish();
+            ctx.declare(Rect::new(pill.x + 8.0, pill.y + 4.0, (pill.width - 16.0).max(0.0), measured.height.ceil()))
+                .text(error, err_style, theme.palette.destructive, ctk_scene::TextAlign::Start).max_lines(None).finish();
+        }
+    };
     let class = if panel.narrow { CapyDialog::FloatingSheet } else { CapyDialog::Floating };
     match host {
         PanelHost::Floating { viewport } => {
@@ -1831,7 +1837,7 @@ where
                 class, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
                 parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: panel.modal,
                 scrim: scrim.expect("floating panel scrim"), card, owner, motion: panel.motion,
-            }.paint(out, theme, paint_slot);
+            }.paint_with_adornment(out, theme, paint_slot, |ctx, _| paint_adornments(ctx));
             out.set_base_rect(panel.bounds, false);
         }
         PanelHost::Embedded { .. } => {
@@ -1847,6 +1853,7 @@ where
             if !footer.is_empty() && !layout.footer.is_empty() {
                 paint_slot(out, &style, DialogSlot::Footer, layout.footer);
             }
+            paint_adornments(out);
             out.stamp_owner(owner);
         }
     }
@@ -2920,5 +2927,135 @@ mod tests {
         assert!(parts.find_hit(mount, |p| matches!(p, OverlayPart::CanvasBarAction { action: CommandId::Undo, .. })).is_none());
         assert!(parts.find_hit(mount, |p| matches!(p, OverlayPart::CanvasBarAction { .. })).is_none());
         let _ = Localizer::shared(UiLanguage::English);
+    }
+
+    #[test]
+    fn brush_name_error_pill_paints_after_body_in_floating_and_embedded_hosts_without_changing_focus_order() {
+        let vp = [1200.0, 800.0];
+        let bounds = Rect::new(100.0, 80.0, 420.0, 460.0);
+        let err_text = "Name already exists";
+        let body_fill = ctk_scene::Color::rgba(0.25, 0.5, 0.75, 1.0);
+        let mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            for floating in [true, false] {
+                let run = |error: Option<&str>| {
+                    let pool = StableTransformPool::<u64>::default();
+                    let scroll = ScrollView::new(ctk::ScrollAreaKey(1));
+                    let scrollbars = ctk::ScrollbarReveal::default();
+                    let mut field = ctk::TextField::new(ctk::TextFieldKind::Text);
+                    field.open("Ink", 14.0, 1.0);
+                    let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+                    comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
+                        let panel = FloatingPanel {
+                            id: a11y::FloatingPanelId::BrushSettings,
+                            bounds,
+                            narrow: false,
+                            modal: floating,
+                            start: None,
+                            eyebrow: "Brush",
+                            title: "Ink",
+                            title_tooltip: "",
+                            title_part: None,
+                            name: Some((FormPart { item: 1u8, target: crate::components::form::FormTarget::Field }, &field)),
+                            name_error: error,
+                            rename: None,
+                            search: None,
+                            search_clear: None,
+                            grip: FormPart { item: 2u8, target: crate::components::form::FormTarget::Activate },
+                            tools: vec![PageButton {
+                                item: FormPart { item: 3u8, target: crate::components::form::FormTarget::Activate },
+                                label: "Close",
+                                icon: None,
+                                class: CapyButton::Header,
+                                kind: PageButtonKind::Close,
+                                enabled: true,
+                            }],
+                            tool_rule_before: None,
+                            side: None,
+                            form: Form { blocks: Vec::new() },
+                            form_style: FormStyle::Panel,
+                            scroll: &scroll,
+                            rail_scroll: None,
+                            strip: None,
+                            pool: &pool,
+                            scroll_key: 1u64,
+                            slider_key: |k| k,
+                            scrollbars: &scrollbars,
+                            pad: None,
+                            toggle_bar: None,
+                            motion: DialogMotion {
+                                transform: ctk_scene::TransformId::ROOT,
+                                present: ctk::Presented::Floating,
+                                pull: None,
+                            },
+                            page: DialogPage {
+                                key: 0,
+                                direction: std::cmp::Ordering::Equal,
+                                transform: ctk_scene::TransformId::ROOT,
+                            },
+                            stack: None,
+                            footer: PanelFooter {
+                                buttons: vec![PageButton {
+                                    item: FormPart { item: 4u8, target: crate::components::form::FormTarget::Activate },
+                                    label: "Done",
+                                    icon: None,
+                                    class: CapyButton::Accent,
+                                    kind: PageButtonKind::Text,
+                                    enabled: true,
+                                }],
+                                lead: 0,
+                            },
+                        };
+                        let host = if floating {
+                            PanelHost::Floating { viewport: vp }
+                        } else {
+                            PanelHost::Embedded { parent: a11y::ROOT_NODE_ID, grip: None }
+                        };
+                        let _ = mount_panel_with_body::<u8, u8, u8, u64, _>(
+                            ctx, 0, mount, &theme, &panel, host,
+                            |ctx, body_mount, content, _| {
+                                ctx.declare(content).fill(body_fill).finish();
+                                let (hit, node) = body_mount.form_hit(
+                                    FormPart { item: 5u8, target: crate::components::form::FormTarget::Activate },
+                                    "Body action",
+                                );
+                                let btn = Rect::new(content.x + 8.0, content.y + 8.0, 80.0, 28.0);
+                                let _ = ctk::paint::MountedButton { hit, node, enabled: true }.bind(
+                                    ctx, body_mount.owner(), btn, ctk::paint::ButtonParent::Node(body_mount.dialog()),
+                                    || ctk::a11y::action_button("Body action", btn),
+                                );
+                            },
+                        );
+                    })));
+                    let mut asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+                    let mut target = asm.splice_target();
+                    comps.build_scene(&(), vp, 1.0, &mut target);
+                    let focus_nodes: Vec<_> = comps.focus().entries().iter().map(|e| e.node).collect();
+                    (asm.list.commands, focus_nodes)
+                };
+
+                let (cmds, focus_with_err) = run(Some(err_text));
+                let (_, focus_without_err) = run(None);
+                assert_eq!(focus_with_err, focus_without_err, "floating={floating}: error adornment must preserve focus order");
+                assert!(focus_with_err.len() >= 3, "floating={floating}: header, body, and footer focus entries must register");
+
+                let body_idx = cmds.iter().position(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { fill, .. } if *fill == body_fill.0))
+                    .expect("body fill quad");
+                let footer_idx = cmds.iter().position(|cmd| matches!(cmd, ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == "Done"))
+                    .expect("footer text");
+                let pill_quad = cmds.iter().enumerate().find_map(|(i, cmd)| match cmd {
+                    ctk_scene::DrawCmd::QuadSdf { rect, fill, border_color, border_width, .. }
+                        if *fill == theme.palette.card.0 && *border_color == theme.palette.destructive.0 && *border_width == 1.0 => Some((i, *rect)),
+                    _ => None,
+                }).expect("error pill quad");
+                let pill_text_idx = cmds.iter().position(|cmd| matches!(cmd, ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == err_text))
+                    .expect("error pill text");
+                let body_rect = match cmds[body_idx] { ctk_scene::DrawCmd::QuadSdf { rect, .. } => rect, _ => unreachable!() };
+                assert!(pill_quad.1.max_y() > body_rect.y, "floating={floating}: error pill protrudes over body");
+                assert!(pill_quad.0 > body_idx && pill_quad.0 > footer_idx, "floating={floating}: error pill quad ({}) must paint after body ({body_idx}) and footer ({footer_idx})", pill_quad.0);
+                assert!(pill_text_idx > pill_quad.0, "floating={floating}: error pill text must paint above its pill");
+            }
+        }
     }
 }
