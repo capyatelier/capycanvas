@@ -82,6 +82,7 @@ struct Bar {
     sidebar_expanded: bool,
     sidebar_folders: usize,
     sidebar_scroll_y: f32,
+    sidebar_scrollbar: Option<ctk::widget::ScrollbarPresentation>,
     scroll_y: f32,
     chrome_hidden: bool,
     hover: Option<GalleryPart>,
@@ -107,6 +108,7 @@ impl Bar {
             sidebar_expanded: true,
             sidebar_folders: 1,
             sidebar_scroll_y: 0.0,
+            sidebar_scrollbar: None,
             scroll_y: 0.0,
             chrome_hidden: false,
             hover: None,
@@ -275,7 +277,7 @@ impl Bar {
             scroll_key: ScrollAreaKey(1),
             scroll_offset_y: self.scroll_y,
             scrollbar_presentation: None,
-            sidebar_scrollbar_presentation: None,
+            sidebar_scrollbar_presentation: self.sidebar_scrollbar,
             scroll_transforms: &pool,
             a11y_root_label: "Capy Canvas",
             a11y_grid_label: "Capy Canvas",
@@ -1191,6 +1193,51 @@ fn add_folder_follows_the_last_row_and_sticks_to_the_list_bottom_only_on_overflo
     let last_bottom = part_rect(&bottom.sidebar_parts, last).expect("scrolling to the end shows the last row");
     assert!((stuck.y - last_bottom.max_y() - 4.0).abs() < 0.01, "at the end Add folder follows the last row: {last_bottom:?} {stuck:?}");
     assert!(part_rect(&bottom.sidebar_parts, GalleryPart::SidebarEntry(0)).is_none(), "the first row scrolls away");
+}
+
+#[test]
+fn sidebar_scrollbar_reserves_add_folder_band_through_final_offset() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let base = Bar {
+            sidebar_progress: 1.0,
+            sidebar_folders: 40,
+            sidebar_scrollbar: Some(ctk::widget::ScrollbarPresentation::Always),
+            ..Bar::desktop(1440.0, ROOT)
+        };
+        let (top_m, _) = base.clone_shape().mount_scene(&theme);
+        let top_track = top_m.sidebar_scrollbar_track.expect("overflowing sidebar scrollbar");
+        let max_scroll = top_track.max_offset;
+        assert!(max_scroll > 50.0, "expected overflowing sidebar scroll range");
+        let add = part_rect(&top_m.sidebar_parts, GalleryPart::SidebarAddFolder).expect("Add folder");
+        let add_band_top = add.y - 8.0;
+
+        for scroll_y in [0.0, (max_scroll - 1.0).max(0.0), max_scroll] {
+            let (mounted, asm) = Bar { sidebar_scroll_y: scroll_y, ..base.clone_shape() }.mount_scene(&theme);
+            let track = mounted.sidebar_scrollbar_track.expect("sidebar scrollbar track");
+            let thumb = track.thumb(scroll_y);
+            assert_eq!(track.trough, top_track.trough, "scroll_y={scroll_y}: scrollbar trough must not jump when stuck flips");
+            assert!(
+                track.trough.max_y() <= add_band_top + 0.01,
+                "scroll_y={scroll_y}: scrollbar trough bottom {} enters Add folder band ({add_band_top})",
+                track.trough.max_y(),
+            );
+            assert!(
+                thumb.max_y() <= add_band_top + 0.01,
+                "scroll_y={scroll_y}: scrollbar thumb bottom {} enters Add folder band ({add_band_top})",
+                thumb.max_y(),
+            );
+            let painted_thumb = asm.list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, .. }
+                    if (rect.x - thumb.x).abs() < 0.5 && (rect.width - thumb.width).abs() < 0.5 && rect.height >= 10.0 => Some(*rect),
+                _ => None,
+            }).expect("painted sidebar scrollbar thumb");
+            assert!(
+                painted_thumb.max_y() <= add_band_top + 0.01,
+                "scroll_y={scroll_y}: painted thumb bottom {} enters Add folder band ({add_band_top})",
+                painted_thumb.max_y(),
+            );
+        }
+    }
 }
 
 #[test]

@@ -176,7 +176,8 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
         let scrollbar_track = match content.sidebar_scrollbar_presentation.filter(|_| guard.scope.max_scroll_y > 0.5) {
             Some(presentation) => {
                 let edge = settled.max_x() - if content.rtl || scrim.is_some() { line } else { gm::SIDEBAR_DIVIDER_REACH };
-                let viewport = Rect::new(list.x, list.y, (edge - list.x).max(0.0), list.height);
+                let track_h = add.map_or(list.height, |(_, item)| (list.height - item.height() - SIDEBAR_PAD_Y * 2.0).max(0.0));
+                let viewport = Rect::new(list.x, list.y, (edge - list.x).max(0.0), track_h);
                 let track = ctx.end_scroll_with_bar(guard, viewport, edge, CapyClass, scrollbar_state, presentation, theme);
                 if let Some(track) = track {
                     ctx.scrollbar_hit(track, scrollbar_hit);
