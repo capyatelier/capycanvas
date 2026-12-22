@@ -177,6 +177,24 @@ mod tests {
     }
 
     #[test]
+    fn text_buttons_are_capsules_while_icon_buttons_keep_their_class_radius() {
+        use ctk_scene::{Radii, Rect};
+        let theme = CapyTheme::light_default();
+        let (text, icon) = (Rect::new(10.0, 10.0, 120.0, 34.0), Rect::new(10.0, 10.0, 34.0, 34.0));
+        for class in [CapyButton::Standard, CapyButton::Accent, CapyButton::Destructive, CapyButton::Ghost, CapyButton::GhostDestructive,
+            CapyButton::Raised, CapyButton::Secondary, CapyButton::SecondaryDestructive, CapyButton::AlertControl, CapyButton::Suggested,
+            CapyButton::Response, CapyButton::ResponseSuggested, CapyButton::PanelAction, CapyButton::CompactAction] {
+            let (labelled, _) = components::capture([200.0, 60.0], |ctx| ctk::Button::new(class, text).label("Cancel").paint_declared(ctx, &theme));
+            assert_eq!(labelled.radii, Radii::uniform(17.0), "{class:?} text button");
+            let (iconic, _) = components::capture([200.0, 60.0], |ctx| ctk::Button::new(class, icon).icon("list-add-symbolic").paint_declared(ctx, &theme));
+            let radius = theme.button_style(class, SurfaceTone::Opaque, Interaction::NONE).radius.min(17.0);
+            assert_eq!(iconic.radii, Radii::uniform(radius), "{class:?} icon button");
+        }
+        let dropdown = theme.menu_button_style(CapyMenuButton::Secondary, SurfaceTone::Opaque, Interaction::NONE);
+        assert!(dropdown.radius >= text.height * 0.5, "the gallery file dropdown matches its pill neighbours");
+    }
+
+    #[test]
     fn popup_menu_uses_native_rows_foreground_and_anchored_outline_in_both_themes() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let style = theme.popup_menu_style(CapyMenu::Context, Some(layer_ui::MenuTarget::Button.presentation()));

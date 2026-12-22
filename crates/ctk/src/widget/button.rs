@@ -77,10 +77,13 @@ impl<'a, C: Copy> Button<'a, C> {
         let style = theme.button_style(self.class, ctx.tone, self.state);
         let fill = ctx.transition_fill(style.fill, style.transition);
         let shape = self.shape_override.unwrap_or(style.shape);
-        let radius = self
-            .radius_override
-            .unwrap_or(style.radius)
-            .min(self.rect.width.min(self.rect.height) * 0.5);
+        let half = self.rect.width.min(self.rect.height) * 0.5;
+        let radius = match self.radius_override {
+            Some(radius) => radius,
+            None if style.pill && self.label.is_some() => half,
+            None => style.radius,
+        }
+        .min(half);
         let radii = Radii::uniform(radius);
         ctx.declare(self.rect)
             .shape(shape)

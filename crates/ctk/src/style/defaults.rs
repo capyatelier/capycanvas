@@ -136,7 +136,7 @@ impl ButtonCatalog for DefaultTheme {
         }
         ButtonStyle {
             fill, border, focus_ring: self.focus_ring(state),
-            radius: t.radius.control, shape: ShapeKind::Squircle,
+            radius: t.radius.control, pill: false, shape: ShapeKind::Squircle,
             text_color, icon_color: text_color, text: t.typography.label,
             icon_size: t.icon.md, pad_x: t.spacing.lg, gap: t.spacing.md,
             transition: self.control_transition(),

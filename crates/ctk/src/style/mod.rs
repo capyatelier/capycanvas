@@ -366,7 +366,7 @@ impl Default for Tokens { fn default() -> Self { Self::dark() } }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ButtonStyle {
     pub fill: Color, pub border: Border, pub focus_ring: Option<FocusRing>,
-    pub radius: f32, pub shape: ShapeKind, pub text_color: Color, pub icon_color: Color,
+    pub radius: f32, pub pill: bool, pub shape: ShapeKind, pub text_color: Color, pub icon_color: Color,
     pub text: TypeStyle, pub icon_size: f32, pub pad_x: f32, pub gap: f32,
     pub transition: Option<Transition>,
 }

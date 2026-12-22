@@ -2060,6 +2060,7 @@ impl ButtonCatalog for CapyTheme {
             border: self.high_contrast_border(),
             focus_ring: self.focus_ring(state),
             radius: m.radius.control,
+            pill: true,
             shape: ShapeKind::Squircle,
             text_color: c.text,
             icon_color: c.text,
@@ -2505,7 +2506,7 @@ impl MenuButtonCatalog for CapyTheme {
             }
             CapyMenuButton::Secondary => {
                 let button = self.button_style(CapyButton::Secondary, tone, state);
-                (s.fill, s.text, s.text_color, s.radius) = (button.fill, button.text, button.text_color, button.radius);
+                (s.fill, s.text, s.text_color, s.radius) = (button.fill, button.text, button.text_color, PILL_RADIUS);
                 (s.metrics.pad_x, s.metrics.icon_pad_x) = (button.pad_x, button.pad_x);
                 s.dropdown_icon = "layer-chevron-down-symbolic";
                 s.chevron_color = s.text_color;
