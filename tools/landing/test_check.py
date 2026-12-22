@@ -132,6 +132,13 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(check.thread_budget(12, 25, 4), 1)
         self.assertEqual(check.thread_budget(8, 0, 4), 4)
 
+    def test_only_suites_on_the_software_adapter_lift_the_cargo_config_cap(self):
+        self.assertEqual(check.thread_cap(False, True, 4), check.SOFTWARE_THREAD_CAP)
+        self.assertEqual(check.thread_cap(True, True, 4), 4)
+        self.assertEqual(check.thread_cap(False, False, 4), 4)
+        self.assertEqual(check.thread_budget(192, 2, check.thread_cap(False, True, 4)), 24)
+        self.assertEqual(check.thread_budget(192, 20, check.thread_cap(False, True, 4)), 9)
+
     def test_cargo_config_environment_follows_cargo_precedence(self):
         config = 'other = "x"\n[env]\nRUST_TEST_THREADS = "4"\nFORCED = { value = "1", force = true }\nKEPT = "config"\n'
         self.assertEqual(check.cargo_environment(config, {"KEPT": "caller", "FORCED": "0"}),

@@ -44,6 +44,7 @@ SUITES = {
     "layer-host": Suite(lib=True, gpu=True),
     "layer-render-wgpu": Suite(lib=True, gpu=True),
 }
+SOFTWARE_THREAD_CAP = 24
 TARGET_CHECKS = {
     "wasm32-unknown-unknown": ("check", "-p", "layer-web-gpu"),
     "aarch64-apple-ios": ("clippy", "-p", "ctk-apple", "--", "-D", "warnings"),
@@ -56,6 +57,10 @@ ICD_VARIABLES = ("VK_DRIVER_FILES", "VK_ICD_FILENAMES")
 DOC_FENCE = re.compile(r"^\s*//[/!]\s*```", re.MULTILINE)
 FETCH_SECONDS = 60
 LAND_ROUNDS = 3
+
+
+def suite(name):
+    return SUITES.get(name, Suite())
 
 
 @dataclass(frozen=True)
@@ -148,7 +153,7 @@ def unpinned(repo, workspace, sha):
 
 
 def runnable(system):
-    return [name for name, suite in SUITES.items() if system in suite.hosts and not suite.gpu]
+    return [name for name, row in SUITES.items() if system in row.hosts and not row.gpu]
 
 
 def narrowed(affected, system):
@@ -192,6 +197,10 @@ def thread_budget(cpus, binaries, cap):
     return max(1, min(cap, cpus // max(1, binaries)))
 
 
+def thread_cap(gpu, on_software, configured):
+    return SOFTWARE_THREAD_CAP if on_software and not gpu else configured
+
+
 def test_binaries(package, lines):
     found = []
     for line in lines:
@@ -226,12 +235,12 @@ def separate(results, known):
 
 
 def selection_arguments(name):
-    features = SUITES.get(name, Suite()).features
+    features = suite(name).features
     return ["-p", name, *(["--features", ",".join(features)] if features else [])]
 
 
 def libtest_arguments(name, filters):
-    return [*filters, *(argument for skip in SUITES.get(name, Suite()).skips for argument in ("--skip", skip))]
+    return [*filters, *(argument for skip in suite(name).skips for argument in ("--skip", skip))]
 
 
 def logged(command, log, cwd, env):
@@ -251,7 +260,9 @@ class Gate:
         config = Path(repo, ".cargo/config.toml")
         self.env = dict(os.environ, CARGO_TERM_COLOR="never",
                         **cargo_environment(config.read_text() if config.exists() else "", os.environ))
-        self.software = dict(self.env, **software_adapter(platform.system(), self.env, SOFTWARE_ICD))
+        adapter = software_adapter(platform.system(), self.env, SOFTWARE_ICD)
+        self.software = dict(self.env, **adapter)
+        self.on_software = bool(adapter)
         self.checks = {}
         self.started = time.monotonic()
 
@@ -268,7 +279,7 @@ class Gate:
     def build(self, name):
         log = self.logs / f"{name}-build.log"
         command = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics",
-                   *selection_arguments(name), *(["--lib"] if SUITES.get(name, Suite()).lib else [])]
+                   *selection_arguments(name), *(["--lib"] if suite(name).lib else [])]
         result = subprocess.run(command, cwd=self.repo, env=self.env, capture_output=True, text=True)
         log.write_text(result.stderr)
         self.checks[f"build {name}"] = "fail" if result.returncode else "pass"
@@ -280,7 +291,7 @@ class Gate:
         return test_binaries(name, result.stdout.splitlines())
 
     def environment(self, name):
-        return self.env if SUITES.get(name, Suite()).gpu else self.software
+        return self.env if suite(name).gpu else self.software
 
     def doc(self, name, filters):
         log = self.logs / f"{name}-doc.log"
@@ -316,10 +327,10 @@ class Gate:
         if gpu_suites_allowed(platform.system(), self.env):
             return packages
         for name in packages:
-            if SUITES.get(name, Suite()).gpu:
+            if suite(name).gpu:
                 self.checks[name] = "skipped"
                 say(f"skip {name}: GPU suite; run it under tools/gpu-pick run test --")
-        return [name for name in packages if not SUITES.get(name, Suite()).gpu]
+        return [name for name in packages if not suite(name).gpu]
 
     def run(self, packages, filters, gates):
         say(f"checking {self.sha} in {self.repo}, logs in {self.logs}")
@@ -336,17 +347,21 @@ class Gate:
             binaries += built
         say(f"built {len(binaries)} test binaries ({time.monotonic() - started:.0f}s)")
         outcomes = [self.doc(name, filters) for name in packages
-                    if not SUITES.get(name, Suite()).lib and has_doc_tests(self.repo / self.workspace.dirs[name])]
+                    if not suite(name).lib and has_doc_tests(self.repo / self.workspace.dirs[name])]
         if gates:
             self.targets()
         if not self.pinned("tree changed during the build"):
             return None
         cpus = os.cpu_count() or 1
-        threads = thread_budget(cpus, len(binaries), int(self.env.get("RUST_TEST_THREADS", cpus)))
-        say(f"running {len(binaries)} test binaries at once, {threads} test threads each")
+        configured = int(self.env.get("RUST_TEST_THREADS", cpus))
+        threads = {gpu: thread_budget(cpus, len(binaries), thread_cap(gpu, self.on_software, configured))
+                   for gpu in (False, True)}
+        say(f"running {len(binaries)} test binaries at once, {threads[False]} test threads each for suites on "
+            f"{adapter_path(self.software)}, {threads[True]} for GPU suites")
         started = time.monotonic()
         with ThreadPoolExecutor(max_workers=max(1, len(binaries))) as pool:
-            outcomes += pool.map(lambda binary: self.test(binary, threads, filters), binaries)
+            outcomes += pool.map(lambda binary: self.test(binary, threads[suite(binary.package).gpu], filters),
+                                 binaries)
         say(f"ran tests ({time.monotonic() - started:.0f}s)")
         results = {name: {"passed": 0, "failures": [], "logs": []} for name in packages}
         for name, label, status, log in outcomes:
