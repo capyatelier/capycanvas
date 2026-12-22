@@ -22299,6 +22299,10 @@ fn color_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() {
     phone_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 2);
     phone_host.update_snapshot(phone_snap.clone(), 100_000_000);
     let _ = phone_host.build_scene(phone_vp, 1.0, Some(true), 800_000_000);
+    let drawer_scroll_key = crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key();
+    let max_scroll = phone_host.latest_layout().scroll_bindings.get(&drawer_scroll_key).expect("phone Color scroll binding").max_scroll_y;
+    let _ = phone_host.sync_scroll_offset(drawer_scroll_key, max_scroll);
+    let _ = phone_host.build_scene(phone_vp, 1.0, Some(true), 816_000_000);
     assert_eq!(author_bounds(&phone_host, "palette-chooser").height, 26.0);
     assert!(palette_add_rect(&phone_host).height <= 38.0);
 }

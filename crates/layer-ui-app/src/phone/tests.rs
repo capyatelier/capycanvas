@@ -3103,12 +3103,13 @@ fn steer10_phone_color_drawer_stacks_disjoint_grows_on_expand_and_keeps_history_
             .map(|t| t.id).expect("Color tile");
         h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: color_tile } }]);
         let _ = h.frame();
-        let (wheel_open, color_open, pal_open, swatches_open, readout_open, expand_btn) = collect_sections(&h);
-        assert!(!swatches_open.is_empty(), "vp={vp:?} open: palette swatches rendered");
-        assert!(
-            color_open.intersect(pal_open).is_empty(),
-            "vp={vp:?} open: Color ({color_open:?}) and Palettes ({pal_open:?}) must be disjoint"
-        );
+        let (wheel_open, color_open, pal_open, swatches_open, readout_open, _) = collect_sections(&h);
+        if !pal_open.is_empty() {
+            assert!(
+                color_open.intersect(pal_open).is_empty(),
+                "vp={vp:?} open: Color ({color_open:?}) and Palettes ({pal_open:?}) must be disjoint"
+            );
+        }
         if let Some(ro) = readout_open {
             for sw in &swatches_open {
                 assert!(ro.intersect(*sw).is_empty(), "vp={vp:?} open: readout ({ro:?}) must not cover swatch ({sw:?})");
@@ -3127,7 +3128,30 @@ fn steer10_phone_color_drawer_stacks_disjoint_grows_on_expand_and_keeps_history_
                 down.iter().chain(&up).all(|a| !matches!(a, UiAction::Color { action: layer_ui::ColorAction::Library { .. } })),
                 "tap at wheel center must not pick a palette swatch: down={down:?} up={up:?}"
             );
+        }
 
+        let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("Color sheet grip");
+        let _ = h.tap(PhoneHarness::center(grip));
+        h.now += 800 * MS;
+        let _ = h.frame();
+        let (wheel_exp, color_exp, pal_exp, swatches_exp, readout_exp, expand_btn_exp) = collect_sections(&h);
+        assert!(!swatches_exp.is_empty(), "vp={vp:?} expanded: palette swatches rendered");
+        assert!(
+            color_exp.intersect(pal_exp).is_empty(),
+            "vp={vp:?} expanded: Color ({color_exp:?}) and Palettes ({pal_exp:?}) must be disjoint"
+        );
+        if let Some(ro) = readout_exp {
+            for sw in &swatches_exp {
+                assert!(ro.intersect(*sw).is_empty(), "vp={vp:?} expanded: readout ({ro:?}) must not cover swatch ({sw:?})");
+            }
+        }
+        assert!(
+            (wheel_exp.width - wheel_open.width).abs() < 0.5,
+            "vp={vp:?}: expanding must keep Color wheel size constant ({} vs {})",
+            wheel_open.width,
+            wheel_exp.width
+        );
+        if vp == [412.0, 891.0] {
             let built_before_exp = h.frame();
             let wheel_quads = |built: &crate::BuiltScene, wheel: ctk_scene::Rect| -> Vec<[u32; 4]> {
                 built.scene.display_list.commands.iter().filter_map(|cmd| {
@@ -3137,8 +3161,8 @@ fn steer10_phone_color_drawer_stacks_disjoint_grows_on_expand_and_keeps_history_
                     (!q.intersect(wheel).is_empty()).then_some(q.to_array().map(f32::to_bits))
                 }).collect()
             };
-            let wheel_quads_before = wheel_quads(&built_before_exp, wheel_open);
-            let exp_r = expand_btn.expect("Expand color history button");
+            let wheel_quads_before = wheel_quads(&built_before_exp, wheel_exp);
+            let exp_r = expand_btn_exp.expect("Expand color history button");
             let _ = h.tap(PhoneHarness::center(exp_r));
             let built_exp = h.frame();
             let (wheel_after, color_after, pal_after, _, _, expand_after) = collect_sections(&h);
@@ -3161,26 +3185,6 @@ fn steer10_phone_color_drawer_stacks_disjoint_grows_on_expand_and_keeps_history_
             }
             let _ = h.tap(PhoneHarness::center(expand_after.expect("Collapse color history button")));
             let _ = h.frame();
-        }
-
-        let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("Color sheet grip");
-        let _ = h.tap(PhoneHarness::center(grip));
-        h.now += 800 * MS;
-        let _ = h.frame();
-        let (wheel_exp, color_exp, pal_exp, swatches_exp, readout_exp, _) = collect_sections(&h);
-        assert!(!swatches_exp.is_empty(), "vp={vp:?} expanded: palette swatches rendered");
-        assert!(
-            color_exp.intersect(pal_exp).is_empty(),
-            "vp={vp:?} expanded: Color ({color_exp:?}) and Palettes ({pal_exp:?}) must be disjoint"
-        );
-        if let Some(ro) = readout_exp {
-            for sw in &swatches_exp {
-                assert!(ro.intersect(*sw).is_empty(), "vp={vp:?} expanded: readout ({ro:?}) must not cover swatch ({sw:?})");
-            }
-        }
-        if vp[1] > vp[0] {
-            assert!(wheel_exp.width > wheel_open.width + 10.0, "vp={vp:?}: expanding grows Color wheel ({} -> {})", wheel_open.width, wheel_exp.width);
-            assert!(pal_exp.height > pal_open.height + 10.0, "vp={vp:?}: expanding grows Palettes section ({} -> {})", pal_open.height, pal_exp.height);
         }
     }
 }
@@ -3593,7 +3597,8 @@ fn review10_short_phone_color_drawer_scrolls_and_reaches_saved_swatches() {
         h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: color_tile } }]);
         let _ = h.frame();
 
-        for stop in ["open", "expanded"] {
+        let stops: &[&str] = if vp[0] > vp[1] { &["expanded"] } else { &["open", "expanded"] };
+        for &stop in stops {
             if stop == "expanded" {
                 let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("Color sheet grip");
                 let _ = h.tap(PhoneHarness::center(grip));
@@ -3982,7 +3987,7 @@ fn review10c_palette_touch_vertical_reorder_and_invalid_drops_and_edge_scroll() 
     };
 
     {
-        let vp = [640.0, 360.0];
+        let vp = [390.0, 844.0];
         let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
         add_extra_colors(&mut h.session, 45);
         h.publish();
@@ -3992,12 +3997,17 @@ fn review10c_palette_touch_vertical_reorder_and_invalid_drops_and_edge_scroll() 
             .map(|t| t.id).expect("Color tile");
         h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: color_tile } }]);
         let _ = h.frame();
+        let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
+            .expect("Color sheet grip");
+        let _ = h.tap(PhoneHarness::center(grip));
+        h.now += 800 * MS;
+        let _ = h.frame();
 
         let drawer_key = scroll_keys::OverlayScroll::PhoneDrawer.key();
         let swatches_0 = swatch_rects_by_id(&h.host);
         let top_y = swatches_0[0].1.y;
         let cols = swatches_0.iter().take_while(|(_, r)| (r.y - top_y).abs() < 2.0).count();
-        assert!(cols >= 6 && swatches_0.len() > cols, "640x360 stacked palette rows: cols={cols} total={}", swatches_0.len());
+        assert!(cols >= 6 && swatches_0.len() > cols, "390x844 stacked palette rows: cols={cols} total={}", swatches_0.len());
         let drawer_vp = h.host.latest_layout().scroll_bindings.get(&drawer_key).expect("drawer scroll binding").viewport_rect;
         let row1_bottom = swatches_0[cols].1.max_y();
         let start_scroll = if row1_bottom > drawer_vp.max_y() - 4.0 {
@@ -4180,17 +4190,17 @@ fn review10c_palette_touch_vertical_reorder_and_invalid_drops_and_edge_scroll() 
         let _ = h.frame();
 
         let drawer_key = scroll_keys::OverlayScroll::PhoneDrawer.key();
-        let _ = h.host.sync_scroll_offset(drawer_key, 245.0);
+        let _ = h.host.sync_scroll_offset(drawer_key, 360.0);
         let _ = h.frame();
         let start_offset = h.host.scroll_offset(drawer_key);
-        assert!((start_offset - 245.0).abs() <= 1.0, "starting outer offset={start_offset}");
+        assert!((start_offset - 360.0).abs() <= 1.0, "starting outer offset={start_offset}");
 
         let drawer_vp = h.host.latest_layout().scroll_bindings.get(&drawer_key).expect("drawer scroll binding").viewport_rect;
         let swatches_start = swatch_rects_by_id(&h.host);
         let (drag_id, drag_rect) = swatches_start.iter()
             .copied()
             .find(|(_, r)| r.y >= drawer_vp.y + 8.0 && r.max_y() <= drawer_vp.max_y() - 40.0)
-            .expect("visible swatch to drag at offset 245");
+            .expect("visible swatch to drag at offset 360");
         let p0 = PhoneHarness::center(drag_rect);
         let edge_y = drawer_vp.max_y() - 2.0;
         let ev = |phase, pos, now| PointerEvent::from_source(
@@ -4268,6 +4278,12 @@ fn review2220_note10_color_drawer_expanded_history_scrolls_from_gap_and_taps_sav
             h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: color_tile } }]);
             let _ = h.frame();
 
+            let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
+                .expect("Color sheet grip");
+            let _ = h.tap(PhoneHarness::center(grip));
+            h.now += 800 * MS;
+            let _ = h.frame();
+
             let chevron = {
                 let layout = h.host.latest_layout();
                 layout.hits.iter().find_map(|(r, hit)| {
@@ -4288,8 +4304,9 @@ fn review2220_note10_color_drawer_expanded_history_scrolls_from_gap_and_taps_sav
             let drawer_key = scroll_keys::OverlayScroll::PhoneDrawer.key();
             let palettes_key = scroll_keys::PALETTES;
 
-            for stop in ["open", "expanded"] {
-                if stop == "expanded" {
+            let stops: &[&str] = if vp[0] > vp[1] { &["expanded"] } else { &["expanded", "open"] };
+            for &stop in stops {
+                if stop == "open" {
                     let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
                         .expect("Color sheet grip");
                     let _ = h.tap(PhoneHarness::center(grip));
@@ -4326,17 +4343,21 @@ fn review2220_note10_color_drawer_expanded_history_scrolls_from_gap_and_taps_sav
                 }
                 assert!(!color_box.is_empty() && !pal_box.is_empty(), "vp={vp:?} dark={dark} {stop}: both sections must render");
                 assert!(color_box.intersect(pal_box).is_empty(), "vp={vp:?} dark={dark} {stop}: Color and Palettes must not overlap");
-                let swatch_vp = swatch_vp.unwrap_or_else(|| panic!(
-                    "vp={vp:?} dark={dark} {stop}: saved-palette swatches missing with history expanded (color={color_box:?}, pal={pal_box:?})"
-                ));
-                assert!(
-                    swatch_vp.height >= swatch_row_h - 0.5 && !swatch_hits.is_empty(),
-                    "vp={vp:?} dark={dark} {stop}: saved-palette viewport must fit at least one row (vp={swatch_vp:?}, row={swatch_row_h})"
-                );
-                assert!(
-                    swatch_vp.intersect(color_box).is_empty(),
-                    "vp={vp:?} dark={dark} {stop}: saved-palette viewport must not overlap Color"
-                );
+                if let Some(swatch_vp) = swatch_vp {
+                    assert!(
+                        swatch_vp.height >= swatch_row_h - 0.5 && !swatch_hits.is_empty(),
+                        "vp={vp:?} dark={dark} {stop}: saved-palette viewport must fit at least one row (vp={swatch_vp:?}, row={swatch_row_h})"
+                    );
+                    assert!(
+                        swatch_vp.intersect(color_box).is_empty(),
+                        "vp={vp:?} dark={dark} {stop}: saved-palette viewport must not overlap Color"
+                    );
+                } else {
+                    assert!(
+                        stop == "open" && vp[1] > vp[0],
+                        "vp={vp:?} dark={dark} {stop}: saved-palette swatches missing with history expanded (color={color_box:?}, pal={pal_box:?})"
+                    );
+                }
 
                 let drawer_binding = layout.scroll_bindings.get(&drawer_key).copied();
                 let pal_binding = layout.scroll_bindings.get(&palettes_key).copied();
@@ -4363,6 +4384,7 @@ fn review2220_note10_color_drawer_expanded_history_scrolls_from_gap_and_taps_sav
                 if let Some((scroll_key, binding)) = active_scroll {
                     let vp_rect = binding.viewport_rect.intersect(sheet_rect);
                     let (gap_x, y_start) = if scroll_key == palettes_key {
+                        let swatch_vp = swatch_vp.expect("palettes scroll viewport");
                         let mut row0: Vec<_> = swatch_hits.iter()
                             .map(|(_, r)| *r)
                             .filter(|r| (r.y - swatch_vp.y).abs() < 2.0)
@@ -4373,7 +4395,7 @@ fn review2220_note10_color_drawer_expanded_history_scrolls_from_gap_and_taps_sav
                             0.5 * (row0[0].max_x() + row0[1].x),
                             (vp_rect.max_y() - 16.0).max(vp_rect.y + 40.0).min(vp_rect.max_y() - 4.0),
                         )
-                    } else if color_box.max_y() + 2.0 < pal_box.y {
+                    } else if color_box.max_y() + 2.0 < pal_box.y && pal_box.y < vp_rect.max_y() {
                         (
                             vp_rect.x + vp_rect.width * 0.5,
                             0.5 * (color_box.max_y() + pal_box.y),
@@ -6387,10 +6409,10 @@ fn phone_color_keeps_main_wheel_swatches_and_visible_landscape_footer_at_844x390
         }).expect("painted ColorWheelStage")
     };
 
-    for (name, platform, viewport, has_window_controls, expected_min_wheel) in [
-        ("portrait-390x844", Platform::Android, [390.0_f32, 844.0], false, ColorPanelLayout::new(168.0).unwrap().wheel[2]),
-        ("landscape-android-844x390", Platform::Android, [844.0, 390.0], false, ColorPanelLayout::new(154.0).unwrap().wheel[2]),
-        ("landscape-gtk-844x390", Platform::Gtk, [844.0, 390.0], true, ColorPanelLayout::new(128.0).unwrap().wheel[2]),
+    for (name, platform, viewport, has_window_controls) in [
+        ("portrait-390x844", Platform::Android, [390.0_f32, 844.0], false),
+        ("landscape-android-844x390", Platform::Android, [844.0, 390.0], false),
+        ("landscape-gtk-844x390", Platform::Gtk, [844.0, 390.0], true),
     ] {
         for dark in [true, false] {
             let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
@@ -6406,9 +6428,9 @@ fn phone_color_keeps_main_wheel_swatches_and_visible_landscape_footer_at_844x390
                 h.settle();
             }
             h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
-            let built = h.frame();
+            let built_open = h.frame();
             let sheet_open = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
-            let outer_radii = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            let outer_radii = built_open.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
                 DrawCmd::GlassPanel { rect, radii, .. }
                     if (rect.width - sheet_open.width).abs() <= 1.5 && (rect.height - sheet_open.height).abs() <= 1.5 =>
                 {
@@ -6418,11 +6440,26 @@ fn phone_color_keeps_main_wheel_swatches_and_visible_landscape_footer_at_844x390
             }).expect("Color sheet GlassPanel");
             assert_eq!(outer_radii.0, [35.0; 4], "{name} dark={dark}: outer radii");
 
+            let phone_sheet_m = layer_ui_kit::CAPY_METRICS.for_phone_sheet();
+            let stage_side = (if viewport[0] > viewport[1] {
+                sheet_open.height
+            } else {
+                sheet_open.width
+            }) - 2.0 * phone_sheet_m.drawer.padding;
+            let expected_min_wheel = ColorPanelLayout::new(stage_side).unwrap().wheel[2];
             let wheel_d = wheel_diameter(&h);
             assert!(
                 wheel_d >= expected_min_wheel - 0.5,
                 "{name} dark={dark}: wheel diameter {wheel_d:.1} < expected {expected_min_wheel:.1}",
             );
+
+            let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
+                .expect("Color sheet grip");
+            let _ = h.tap(PhoneHarness::center(grip));
+            h.now += 800 * MS;
+            let built = h.frame();
+            let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).expanded);
+            assert!((wheel_diameter(&h) - wheel_d).abs() < 0.5, "{name} dark={dark}: wheel size unchanged on expand");
 
             let swatch = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
                 h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
@@ -6431,11 +6468,13 @@ fn phone_color_keeps_main_wheel_swatches_and_visible_landscape_footer_at_844x390
                 .filter(|&ok| ok)
                 .map(|_| *r)
             }).expect("saved palette swatch");
-            let phone_sheet_m = layer_ui_kit::CAPY_METRICS.for_phone_sheet();
-            let pal_grid = layer_ui_kit::components::charts::PalettePanelRects::grid(
-                sheet_open.width - 6.0,
-                &phone_sheet_m,
-            );
+            let outer_inset = (phone_sheet_m.drawer.padding - phone_sheet_m.spacing.panel_inset).max(0.0);
+            let pal_width = if viewport[0] > viewport[1] {
+                sheet.width - sheet_open.width - 1.0
+            } else {
+                sheet.width - 2.0 * outer_inset
+            };
+            let pal_grid = layer_ui_kit::components::charts::PalettePanelRects::grid(pal_width, &phone_sheet_m);
             let expected_swatch = (pal_grid.pitch - pal_grid.gap) as f32;
             assert!(
                 (swatch.width - expected_swatch).abs() <= 1.5 && swatch.width <= 38.0,
@@ -6447,12 +6486,15 @@ fn phone_color_keeps_main_wheel_swatches_and_visible_landscape_footer_at_844x390
                 "{name} dark={dark}: unscaled swatch height {} vs {expected_swatch}",
                 swatch.height,
             );
-            assert_eq!(pal_grid.columns, 10, "{name} dark={dark}: expected 10 unscaled palette columns");
-            assert!(
-                ((swatch.x + phone_sheet_m.drawer.palette_tile_inset) - (sheet_open.x + 11.0)).abs() <= 1.0,
-                "{name} dark={dark}: visible swatch left pad {}",
-                swatch.x + phone_sheet_m.drawer.palette_tile_inset - sheet_open.x,
-            );
+            let expected_cols = if viewport[1] > viewport[0] { 10 } else { 8 };
+            assert_eq!(pal_grid.columns, expected_cols, "{name} dark={dark}: expected {expected_cols} unscaled palette columns");
+            if viewport[1] > viewport[0] {
+                assert!(
+                    ((swatch.x + phone_sheet_m.drawer.palette_tile_inset) - (sheet.x + 11.0)).abs() <= 1.0,
+                    "{name} dark={dark}: visible swatch left pad {}",
+                    swatch.x + phone_sheet_m.drawer.palette_tile_inset - sheet.x,
+                );
+            }
 
             let tree = h.host.build_accessibility_tree();
             let chooser_bounds = tree.nodes.iter().find_map(|(_, n)| {
@@ -6466,8 +6508,8 @@ fn phone_color_keeps_main_wheel_swatches_and_visible_landscape_footer_at_844x390
             );
             assert_eq!(palette_chooser.height, 26.0, "{name} dark={dark}: unscaled 26 px footer chooser");
             assert!(
-                palette_chooser.y >= sheet_open.y && palette_chooser.max_y() <= sheet_open.max_y() - 10.5,
-                "{name} dark={dark}: footer chooser {palette_chooser:?} must stay visible inside {sheet_open:?}",
+                palette_chooser.y >= sheet.y && palette_chooser.max_y() <= sheet.max_y() - 10.5,
+                "{name} dark={dark}: footer chooser {palette_chooser:?} must stay visible inside {sheet:?}",
             );
             let name_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
                 h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
@@ -6477,16 +6519,16 @@ fn phone_color_keeps_main_wheel_swatches_and_visible_landscape_footer_at_844x390
                 .map(|_| *r)
             }).expect("palette color name footer");
             assert!(
-                name_rect.y >= sheet_open.y && name_rect.max_y() <= sheet_open.max_y() - 10.0,
-                "{name} dark={dark}: color name {name_rect:?} must stay visible inside {sheet_open:?}",
+                name_rect.y >= sheet.y && name_rect.max_y() <= sheet.max_y() - 10.0,
+                "{name} dark={dark}: color name {name_rect:?} must stay visible inside {sheet:?}",
             );
             let hex_run = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
                 DrawCmd::TextRun(run) if run.text.starts_with('#') => Some(run.rect),
                 _ => None,
             }).unwrap_or_else(|| panic!("{name} dark={dark}: missing hex footer readout"));
             assert!(
-                hex_run.y >= sheet_open.y && hex_run.max_y() <= sheet_open.max_y() - 10.0,
-                "{name} dark={dark}: hex readout {hex_run:?} must stay visible inside {sheet_open:?}",
+                hex_run.y >= sheet.y && hex_run.max_y() <= sheet.max_y() - 10.0,
+                "{name} dark={dark}: hex readout {hex_run:?} must stay visible inside {sheet:?}",
             );
         }
     }
@@ -6759,8 +6801,8 @@ fn phone_color_swatches_align_flush_to_11px_padding_with_main_portrait_26px_and_
     for (name, platform, viewport, has_window_controls, expected_h, expected_cols) in [
         ("gtk-portrait", Platform::Gtk, [390.0_f32, 844.0], true, 26.0_f32, 10usize),
         ("android-portrait", Platform::Android, [390.0, 844.0], false, 26.0, 10),
-        ("gtk-landscape", Platform::Gtk, [844.0, 390.0], true, 27.0, 10),
-        ("android-landscape", Platform::Android, [844.0, 390.0], false, 27.0, 10),
+        ("gtk-landscape", Platform::Gtk, [844.0, 390.0], true, 28.0, 8),
+        ("android-landscape", Platform::Android, [844.0, 390.0], false, 28.0, 8),
     ] {
         for dark in [true, false] {
             let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
@@ -6787,8 +6829,13 @@ fn phone_color_swatches_align_flush_to_11px_padding_with_main_portrait_26px_and_
             }
             h.snap = snap_with_history.clone();
             h.host.update_snapshot(snap_with_history, h.now);
+            let _ = h.frame();
+            let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
+                .expect("Color sheet grip");
+            let _ = h.tap(PhoneHarness::center(grip));
+            h.now += 800 * MS;
             let built = h.frame();
-            let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+            let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).expanded);
 
             let saved_hits: Vec<(ctk_scene::Rect, u64)> = h.host.latest_layout().hits.iter().filter_map(|(r, hit)| {
                 h.host.latest_layout().parts.with_panel(*hit, |panel, p| match p {
@@ -6806,11 +6853,16 @@ fn phone_color_swatches_align_flush_to_11px_padding_with_main_portrait_26px_and_
 
             let min_x = first_row.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
             let max_x = first_row.iter().map(|r| r.max_x()).fold(f32::NEG_INFINITY, f32::max);
-            assert!(
-                (min_x - (sheet.x + 11.0)).abs() <= 0.5,
-                "{name} dark={dark}: swatch left gap {} != 11.0",
-                min_x - sheet.x,
-            );
+            if viewport[1] > viewport[0] {
+                assert!(
+                    (min_x - (sheet.x + 11.0)).abs() <= 0.5,
+                    "{name} dark={dark}: swatch left gap {} != 11.0",
+                    min_x - sheet.x,
+                );
+            } else {
+                let (_, wheel_local, _) = color_sheet_snapshot(&built);
+                assert!(min_x > sheet.x + wheel_local.max_x(), "{name} dark={dark}: landscape swatches must sit right of wheel");
+            }
             assert!(
                 ((sheet.max_x() - max_x) - 11.0).abs() <= 0.5,
                 "{name} dark={dark}: swatch right gap {} != 11.0",
@@ -6839,11 +6891,18 @@ fn phone_color_swatches_align_flush_to_11px_padding_with_main_portrait_26px_and_
             let history_fills = swatch_quads_inside(&built, &history_hits);
             assert_eq!(history_fills.len(), 2, "{name} dark={dark}: missing history swatch fills");
             let hist_min_x = history_fills.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
-            assert!(
-                (hist_min_x - (sheet.x + 11.0)).abs() <= 0.5,
-                "{name} dark={dark}: history swatch left gap {} != 11.0",
-                hist_min_x - sheet.x,
-            );
+            if viewport[1] > viewport[0] {
+                assert!(
+                    (hist_min_x - (sheet.x + 11.0)).abs() <= 0.5,
+                    "{name} dark={dark}: history swatch left gap {} != 11.0",
+                    hist_min_x - sheet.x,
+                );
+            } else {
+                assert!(
+                    (hist_min_x - min_x).abs() <= 0.5,
+                    "{name} dark={dark}: landscape history left {hist_min_x} must align with saved swatch left {min_x}",
+                );
+            }
             assert!(
                 (history_fills[0].height - expected_h).abs() <= 0.5,
                 "{name} dark={dark}: history swatch height {} != {expected_h}",
@@ -7059,5 +7118,215 @@ fn phone_filters_thumbnails_end_at_11px_padding_while_brushes_and_tablet_stay_un
         ((tablet_row.max_x() - tablet_strip.max_x()) - 11.0).abs() <= 0.5,
         "tablet Filters must keep origin/main inner pad_x=11, got {}",
         tablet_row.max_x() - tablet_strip.max_x(),
+    );
+}
+
+fn transform_descends_from(
+    transforms: &ctk_scene::TransformTree,
+    mut id: ctk_scene::TransformId,
+    ancestor: ctk_scene::TransformId,
+) -> bool {
+    loop {
+        if id == ancestor {
+            return true;
+        }
+        let Some(node) = transforms.get(id) else {
+            return false;
+        };
+        let Some(parent) = node.parent else {
+            return false;
+        };
+        id = parent;
+    }
+}
+
+fn color_sheet_snapshot(built: &crate::BuiltScene) -> (ctk_scene::Rect, ctk_scene::Rect, Vec<(String, ctk_scene::Rect)>) {
+    let (sheet_tx, sheet_world) = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::GlassPanel { rect, transform, .. } if rect.width >= 200.0 && rect.height >= 200.0 => {
+            let [dx, dy] = world_translation(&built.scene.transforms, *transform);
+            Some((*transform, rect.translate(dx, dy)))
+        }
+        _ => None,
+    }).expect("Color sheet GlassPanel");
+    let wheel_local = built.scene.display_list.commands.iter().find_map(|cmd| {
+        let DrawCmd::Custom(draw) = cmd else { return None };
+        if !layer_ui_kit::color_shaders::is_color_control_cmd(cmd, layer_ui_kit::color_shaders::ColorControlKind::Wheel) {
+            return None;
+        }
+        let [dx, dy] = world_translation(&built.scene.transforms, draw.transform);
+        Some(draw.rect.translate(dx - sheet_world.x, dy - sheet_world.y))
+    }).expect("Color wheel draw command");
+    let texts: Vec<(String, ctk_scene::Rect)> = built.scene.display_list.commands.iter().filter_map(|cmd| {
+        let DrawCmd::TextRun(run) = cmd else { return None };
+        if !transform_descends_from(&built.scene.transforms, run.transform, sheet_tx) {
+            return None;
+        }
+        let [dx, dy] = world_translation(&built.scene.transforms, run.transform);
+        Some((run.text.to_string(), run.rect.translate(dx - sheet_world.x, dy - sheet_world.y)))
+    }).collect();
+    (sheet_world, wheel_local, texts)
+}
+
+fn assert_color_drawer_travel_invariance(name: &str, vp: [f32; 2], swapped: bool) {
+    let assert_rect_eq = |a: ctk_scene::Rect, b: ctk_scene::Rect, label: &str| {
+        for (x, y) in [(a.x, b.x), (a.y, b.y), (a.width, b.width), (a.height, b.height)] {
+            assert!((x - y).abs() <= 0.05, "{label}: {a:?} != {b:?}");
+        }
+    };
+
+    let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(false);
+    if swapped {
+        h.apply([UiAction::Phone { action: PhoneAction::SwapSides }]);
+    }
+    h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
+    h.now += 1_000 * MS;
+    let base_built = h.frame();
+    let phone = h.layout();
+    let policy = phone.sheet_policy(
+        layer_ui::PhoneSheetKind::Drawer(layer_ui::PhoneDrawerAnchor::Sheet),
+        None,
+        false,
+    );
+    let open_ext = policy.stops[1];
+    let expanded_ext = *policy.stops.last().expect("expanded stop");
+    let (axis, sign) = layer_ui_kit::components::phone_sheet::edge_sheet_axis_sign(policy.edge);
+
+    let (_, base_wheel, base_texts) = color_sheet_snapshot(&base_built);
+    assert!(base_texts.len() >= 6, "{name}: expected wheel ring labels and palette text, got {base_texts:?}");
+    assert!(
+        base_texts.iter().any(|(t, _)| t.starts_with('#')),
+        "{name}: expected hex footer text in Color drawer: {base_texts:?}"
+    );
+
+    if !phone.landscape {
+        let content_w = policy.layout.open.width - 2.0 * layer_ui::PhoneLayout::drawer_scale().padding();
+        let ring_margin = content_w - layer_ui::ColorPanelLayout::new(content_w).expect("color layout").wheel[2];
+        assert!(
+            base_wheel.width >= content_w - ring_margin - 0.5,
+            "{name}: portrait wheel diameter {} < content_width ({content_w}) - ring_label_margin ({ring_margin})",
+            base_wheel.width
+        );
+    }
+
+    let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
+        .expect("Color sheet grip");
+    let start = PhoneHarness::center(grip);
+    let _ = h.touch(251, PointerPhase::Down, start, 2);
+    let _ = h.frame();
+
+    let travels = [
+        ("0.75", open_ext * 0.75),
+        ("0.50", open_ext * 0.50),
+        ("0.25", open_ext * 0.25),
+        ("1.00", open_ext),
+        ("mid", (open_ext + expanded_ext) * 0.5),
+        ("expanded", expanded_ext),
+        ("overshoot", expanded_ext + 120.0),
+    ];
+
+    for (label, target_ext) in travels {
+        let mut pos = start;
+        pos[axis] += sign * (target_ext - open_ext);
+        let _ = h.touch(251, PointerPhase::Move, pos, 16);
+        let built = h.frame();
+        let (_, wheel, texts) = color_sheet_snapshot(&built);
+        assert_rect_eq(wheel, base_wheel, &format!("{name} travel={label} wheel"));
+        assert_eq!(
+            texts.len(),
+            base_texts.len(),
+            "{name} travel={label}: text run count changed ({} vs {})",
+            texts.len(),
+            base_texts.len()
+        );
+        for (idx, ((t, r), (bt, br))) in texts.iter().zip(&base_texts).enumerate() {
+            assert_eq!(t, bt, "{name} travel={label} text[{idx}] changed");
+            assert_rect_eq(*r, *br, &format!("{name} travel={label} text[{idx}]={t:?}"));
+        }
+        if phone.landscape {
+            let hex_rect = texts.iter().find_map(|(t, r)| t.starts_with('#').then_some(*r))
+                .expect("landscape hex text");
+            assert!(
+                hex_rect.x > wheel.max_x(),
+                "{name} travel={label}: landscape palette hex {hex_rect:?} must start right of wheel {wheel:?}"
+            );
+            if label == "mid" {
+                let leaked = h.host.latest_layout().hits.iter().any(|(_, hit)| {
+                    h.host.latest_layout().parts.with_panel(*hit, |panel, _| panel == Panel::Palettes) == Some(true)
+                });
+                assert!(!leaked, "{name} travel={label}: partially clipped landscape side column must not expose hits outside sheet");
+            }
+        }
+    }
+    let _ = h.touch(251, PointerPhase::Cancel, start, 16);
+}
+
+#[test]
+fn steer25_color_drawer_portrait_full_width_and_travel_invariant() {
+    assert_color_drawer_travel_invariance("portrait-390x844", [390.0, 844.0], false);
+}
+
+#[test]
+fn steer25_color_drawer_landscape_side_palettes_and_travel_invariant() {
+    assert_color_drawer_travel_invariance("landscape-844x390", [844.0, 390.0], false);
+    assert_color_drawer_travel_invariance("landscape-844x390-swapped", [844.0, 390.0], true);
+}
+
+#[test]
+fn steer25_color_drawer_scroll_reaches_hex_footer_portrait_and_independent_side_landscape() {
+    use crate::panel_ctx::scroll_keys;
+
+    let mut pt = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    pt.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
+    let built_open = pt.frame();
+    let drawer_key = scroll_keys::OverlayScroll::PhoneDrawer.key();
+    let binding = *pt.host.latest_layout().scroll_bindings.get(&drawer_key).expect("portrait Color scroll binding");
+    assert!(binding.max_scroll_y > 0.5, "portrait Color at open stop must scroll: {binding:?}");
+
+    let (sheet_open, _, texts_open) = color_sheet_snapshot(&built_open);
+    let hex_open_y = texts_open.iter().find_map(|(t, r)| t.starts_with('#').then_some(sheet_open.y + r.max_y()))
+        .expect("portrait hex text at open");
+    assert!(hex_open_y > sheet_open.max_y(), "hex footer starts below fold at open: {hex_open_y} vs {}", sheet_open.max_y());
+
+    let _ = pt.host.sync_scroll_offset(drawer_key, binding.max_scroll_y);
+    let built_end = pt.frame();
+    let (sheet_end, _, texts_end) = color_sheet_snapshot(&built_end);
+    let hex_end = texts_end.iter().find_map(|(t, r)| t.starts_with('#').then_some(r.translate(sheet_end.x, sheet_end.y)))
+        .expect("portrait hex text at scroll end");
+    assert!(
+        hex_end.y >= sheet_end.y && hex_end.max_y() <= sheet_end.max_y() + 0.5,
+        "scrolling portrait Color must bring hex footer {hex_end:?} inside visible sheet {sheet_end:?}"
+    );
+
+    let mut ls = PhoneHarness::new(Platform::Gtk, [844.0, 290.0], 1.0, WorkspacePreset::Illustrator);
+    ls.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
+    let _ = ls.frame();
+    let grip = ls.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
+        .expect("landscape Color grip");
+    let _ = ls.tap(PhoneHarness::center(grip));
+    ls.now += 800 * MS;
+    let _ = ls.frame();
+
+    let expand_key = ctk::hash_key((10u8, 0u64));
+    let chevron = ls.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        (ls.host.latest_layout().parts.with_panel(*hit, |panel, part| {
+            panel == Panel::Palettes && matches!(part, crate::panels::PanelPart::LocalButton { key } if *key == expand_key)
+        }) == Some(true)).then_some(*r)
+    }).expect("landscape history expand chevron");
+    let _ = ls.tap(PhoneHarness::center(chevron));
+    let before = ls.frame();
+    let ls_binding = *ls.host.latest_layout().scroll_bindings.get(&drawer_key).expect("landscape side scroll binding");
+    assert!(ls_binding.max_scroll_y > 0.5, "overflowing landscape side column must scroll: {ls_binding:?}");
+    let (_, wheel_before, _) = color_sheet_snapshot(&before);
+
+    let _ = ls.host.sync_scroll_offset(drawer_key, ls_binding.max_scroll_y);
+    let after = ls.frame();
+    let (sheet_after, wheel_after, texts_after) = color_sheet_snapshot(&after);
+    assert_eq!(wheel_after, wheel_before, "scrolling landscape side column must not move the Color wheel");
+    let ls_hex = texts_after.iter().find_map(|(t, r)| t.starts_with('#').then_some(r.translate(sheet_after.x, sheet_after.y)))
+        .expect("landscape hex text at scroll end");
+    assert!(
+        ls_hex.y >= sheet_after.y && ls_hex.max_y() <= sheet_after.max_y() + 0.5,
+        "scrolling landscape side column must bring hex footer {ls_hex:?} inside visible sheet {sheet_after:?}"
     );
 }

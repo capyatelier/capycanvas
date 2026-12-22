@@ -6,7 +6,10 @@ use layer_ui::{
     DrawerPlacement, Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::surface::{
-    DockTabFrame, DrawerContentMeasure, DrawerSurfaceGeometry, PanelShellNode, dock_tab_strip_rect, drawer_content_scale, drawer_panel_bodies, drawer_surface_clipped, paint_drawer_columns, panel_grip, phone_drawer_panel_bodies,
+    DockTabFrame, DrawerContentMeasure, DrawerSurfaceGeometry, PanelShellNode, PhoneDrawerRects,
+    PhoneDrawerScrollMode, dock_tab_strip_rect, drawer_column_divider, drawer_content_scale,
+    drawer_panel_bodies, drawer_surface_clipped, paint_drawer_columns, panel_grip,
+    phone_drawer_panel_bodies,
 };
 use layer_ui_kit::{
     CAPY_METRICS,
@@ -423,49 +426,97 @@ impl MountedDockSurface {
                             } else {
                                 (theme.metrics.drawer.padding - theme.metrics.spacing.panel_inset).max(0.0)
                             };
-                            let panel_content = if outer_inset > 0.0 {
-                                content.inset(ctk_scene::Edges::all(outer_inset))
-                            } else {
-                                content
-                            };
+                            let drawer_rects = PhoneDrawerRects::from_sheet(local, outer_inset);
+                            let panel_content = drawer_rects.visible;
                             let bodies = with_content_measure(snapshot, |mut measure| {
                                 measure.palette_history_expanded = s.panels.palettes_history_expanded(PanelSlot::Drawer(DrawerId::Phone));
                                 phone_drawer_panel_bodies(
-                                    &theme.metrics, drawer, &snapshot.layout.workspace.layout, panel_content,
+                                    &theme.metrics, drawer, &snapshot.layout.workspace.layout, drawer_rects,
                                     phone.landscape, hdr_paint(snapshot), measure,
                                 )
                             });
-                            if bodies.needs_scroll(panel_content) {
-                                let scroll_key = crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key();
-                                let scroll_hit = crate::workspace::reg(&mut table, mount, WorkspacePart::PhoneDrawerScroll);
+                            let clip_to_visible = bodies.clip_to_visible;
+                            let scroll_mode = bodies.scroll;
+                            let scroll_key = crate::panel_ctx::scroll_keys::OverlayScroll::PhoneDrawer.key();
+                            let paint_scrolled = |out: &mut CapyPaintCtx<'_>, table: &mut ctk::PartTable<WorkspacePart>, viewport: ctk_scene::Rect, content_height: f32, paint_inner: &mut dyn FnMut(&mut CapyPaintCtx<'_>)| {
+                                let scroll_hit = crate::workspace::reg(table, mount, WorkspacePart::PhoneDrawerScroll);
                                 let guard = out.begin_scroll(
                                     &s.allocator,
                                     ctk::ScrollSpec {
                                         key: crate::property_nodes::PropertyTarget::Scroll(scroll_key),
-                                        viewport: panel_content,
-                                        content_height: bodies.content_height,
+                                        viewport,
+                                        content_height,
                                         offset_y: s.phone.drawer_scroll.offset_y(),
                                         axis: ctk::GestureAxis::Vertical,
                                     },
                                     |_, _| scroll_hit,
                                 );
                                 out.stamp_owner(ComponentKey::Workspace);
-                                paint_drawer_columns(out, theme, bodies.into_parts(), |out, panel, body| {
-                                    this.panel_output.inventory_panel(f.want_inventory && !presented.retiring, panel, body);
-                                    paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, body, TOOL_DRAWER_NODE_ID, snapshot, None, None, &mut this.panel_output);
-                                });
+                                paint_inner(out);
                                 if let Some(pres) = f.scrollbars.presentation(scroll_key, s.phone.drawer_scroll.has_active_drag())
                                     && guard.scope.max_scroll_y > 0.5
                                 {
-                                    let _ = out.end_scroll_with_bar(guard, panel_content, panel_content.max_x(), layer_ui_kit::CapyClass, ctk::Interaction::NONE, pres, theme);
+                                    let _ = out.end_scroll_with_bar(guard, viewport, viewport.max_x(), layer_ui_kit::CapyClass, ctk::Interaction::NONE, pres, theme);
                                 } else {
                                     out.end_scroll(guard);
                                 }
-                            } else {
-                                paint_drawer_columns(out, theme, bodies.into_parts(), |out, panel, body| {
-                                    this.panel_output.inventory_panel(f.want_inventory && !presented.retiring, panel, body);
-                                    paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, body, TOOL_DRAWER_NODE_ID, snapshot, None, None, &mut this.panel_output);
+                            };
+                            let paint_body = |out: &mut CapyPaintCtx<'_>, panel_output: &mut crate::panel_ctx::PanelRenderOutput, panel: Panel, body: ctk_scene::Rect| {
+                                panel_output.inventory_panel(f.want_inventory && !presented.retiring, panel, body);
+                                paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, body, TOOL_DRAWER_NODE_ID, snapshot, None, None, panel_output);
+                            };
+                            let paint_drawer_bodies = |out: &mut CapyPaintCtx<'_>, table: &mut ctk::PartTable<WorkspacePart>, panel_output: &mut crate::panel_ctx::PanelRenderOutput| {
+                                if clip_to_visible && bodies.columns.len() == 2 {
+                                    let side_col = bodies.columns[1];
+                                    let side_visible = side_col.x >= panel_content.x - 0.5 && side_col.max_x() <= panel_content.max_x() + 0.5;
+                                    let (columns, panel_bodies) = bodies.into_parts();
+                                    let (primary, secondary): (Vec<_>, Vec<_>) = panel_bodies
+                                        .into_iter()
+                                        .partition(|(_, body)| body.x < side_col.x - 0.5);
+                                    for (panel, body) in primary {
+                                        paint_body(out, panel_output, panel, body);
+                                    }
+                                    for col in columns.iter().skip(1) {
+                                        drawer_column_divider(out, theme, col.x, col.y, col.height);
+                                    }
+                                    out.with_interactive(side_visible, |out| out.with_accessibility(side_visible, |out| match scroll_mode {
+                                        PhoneDrawerScrollMode::SideColumn { viewport, content_height, .. } => {
+                                            paint_scrolled(out, table, viewport, content_height, &mut |out| {
+                                                for &(panel, body) in &secondary {
+                                                    paint_body(out, panel_output, panel, body);
+                                                }
+                                            });
+                                        }
+                                        _ => {
+                                            for (panel, body) in secondary {
+                                                paint_body(out, panel_output, panel, body);
+                                            }
+                                        }
+                                    }));
+                                } else {
+                                    match scroll_mode {
+                                        PhoneDrawerScrollMode::WholeColumn { viewport, content_height } => {
+                                            let parts = bodies.into_parts();
+                                            paint_scrolled(out, table, viewport, content_height, &mut |out| {
+                                                paint_drawer_columns(out, theme, parts.clone(), |out, panel, body| {
+                                                    paint_body(out, panel_output, panel, body);
+                                                });
+                                            });
+                                        }
+                                        _ => {
+                                            paint_drawer_columns(out, theme, bodies.into_parts(), |out, panel, body| {
+                                                paint_body(out, panel_output, panel, body);
+                                            });
+                                        }
+                                    }
+                                }
+                            };
+                            if clip_to_visible {
+                                out.with_clip(panel_content, ctk_scene::Radii::ZERO, |out| {
+                                    paint_drawer_bodies(out, &mut table, &mut this.panel_output);
                                 });
+                            } else {
+                                paint_drawer_bodies(out, &mut table, &mut this.panel_output);
                             }
                         }
                         if let Some((bar, footer)) = filter_footer {

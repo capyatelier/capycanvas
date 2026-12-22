@@ -117,6 +117,8 @@ pub struct EdgeSheetSample {
     pub grip_rect: Option<Rect>,
     pub grip_hit: Option<Rect>,
     pub content_rect: Rect,
+    pub open_content_rect: Rect,
+    pub layout_content_rect: Rect,
     pub footer_rect: Option<Rect>,
     pub inner_radii: Radii,
     pub outer_radii: Radii,
@@ -125,6 +127,8 @@ pub struct EdgeSheetSample {
     pub offset: [f32; 2],
     effective_padding: [f32; 4],
     footer_height: f32,
+    open_frame_size: [f32; 2],
+    expanded_frame_size: [f32; 2],
 }
 
 impl EdgeSheetSample {
@@ -286,6 +290,28 @@ impl EdgeSheetSample {
             (None, None)
         };
         let (content_rect, footer_rect) = Self::split_body(surface_rect, effective_padding, footer_height);
+        let (open_frame_size, expanded_frame_size) = if full_page {
+            let full = bounds_to_rect(policy.layout.full_bounds);
+            ([full.width, full.height], [full.width, full.height])
+        } else if matches!(policy.kind, layer_ui::PhoneSheetKind::Alert) {
+            ([base_rect.width, base_rect.height], [base_rect.width, base_rect.height])
+        } else {
+            let open = bounds_to_rect(policy.layout.open);
+            let expanded = if policy.two_stop { open } else { bounds_to_rect(policy.layout.expanded) };
+            ([open.width, open.height], [expanded.width, expanded.height])
+        };
+        let open_content_rect = Self::fixed_body_rect(
+            [content_rect.x, content_rect.y],
+            open_frame_size,
+            effective_padding,
+            footer_height,
+        );
+        let layout_content_rect = Self::fixed_body_rect(
+            [content_rect.x, content_rect.y],
+            expanded_frame_size,
+            effective_padding,
+            footer_height,
+        );
 
         Self {
             edge,
@@ -294,6 +320,8 @@ impl EdgeSheetSample {
             grip_rect,
             grip_hit,
             content_rect,
+            open_content_rect,
+            layout_content_rect,
             footer_rect,
             inner_radii,
             outer_radii,
@@ -302,7 +330,18 @@ impl EdgeSheetSample {
             offset,
             effective_padding,
             footer_height: footer_height.max(0.0),
+            open_frame_size,
+            expanded_frame_size,
         }
+    }
+
+    fn fixed_body_rect(origin: [f32; 2], frame_size: [f32; 2], padding: [f32; 4], footer_height: f32) -> Rect {
+        let (body, _) = Self::split_body(
+            Rect::new(0.0, 0.0, frame_size[0], frame_size[1]),
+            padding,
+            footer_height,
+        );
+        Rect::new(origin[0], origin[1], body.width, body.height)
     }
 
     fn split_body(r: Rect, padding: [f32; 4], footer_height: f32) -> (Rect, Option<Rect>) {
@@ -479,7 +518,19 @@ impl EdgeSheetSample {
             return *self;
         }
         let (content_rect, footer_rect) = Self::split_body(self.surface_rect(), self.effective_padding, footer_height);
-        Self { content_rect, footer_rect, footer_height, ..*self }
+        let open_content_rect = Self::fixed_body_rect(
+            [content_rect.x, content_rect.y],
+            self.open_frame_size,
+            self.effective_padding,
+            footer_height,
+        );
+        let layout_content_rect = Self::fixed_body_rect(
+            [content_rect.x, content_rect.y],
+            self.expanded_frame_size,
+            self.effective_padding,
+            footer_height,
+        );
+        Self { content_rect, open_content_rect, layout_content_rect, footer_rect, footer_height, ..*self }
     }
 
     fn local_untranslated(&self) -> Self {
@@ -488,6 +539,8 @@ impl EdgeSheetSample {
             grip_rect: self.grip_rect.map(|r| r.translate(dx, dy)),
             grip_hit: self.grip_hit.map(|r| r.translate(dx, dy)),
             content_rect: self.content_rect.translate(dx, dy),
+            open_content_rect: self.open_content_rect.translate(dx, dy),
+            layout_content_rect: self.layout_content_rect.translate(dx, dy),
             footer_rect: self.footer_rect.map(|r| r.translate(dx, dy)),
             offset: [0.0, 0.0],
             ..*self
@@ -2245,5 +2298,49 @@ mod tests {
 
         let with_footer = EdgeSheetSample::from_policy(phone_ios_no_safe.viewport, &policy_ios_no_safe, EdgeSheetSample::base_extent(&policy_ios_no_safe), EDGE_SHEET_FILTER_FOOTER_HEIGHT, &theme);
         assert_eq!(with_footer.scroll_bottom_extra(with_footer.content_rect, &theme), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn edge_sheet_policy_content_rects_are_invariant_across_all_travels_and_overshoot() {
+        let theme = CapyTheme::dark_default();
+        for (viewport, swapped) in [
+            ([390.0, 844.0], false),
+            ([844.0, 390.0], false),
+            ([844.0, 390.0], true),
+        ] {
+            let layout = phone_layout(viewport, [0.0; 4], [0.0; 4], swapped);
+            let policy = layout.sheet_policy(
+                PhoneSheetKind::Drawer(layer_ui::PhoneDrawerAnchor::Sheet),
+                None,
+                false,
+            );
+            let open_ext = policy.stops[1];
+            let expanded_ext = *policy.stops.last().expect("expanded stop");
+            let base = EdgeSheetSample::from_policy(viewport, &policy, open_ext, 0.0, &theme);
+            let base_surface = base.surface_rect();
+            let base_open_local = base.open_content_rect.translate(-base_surface.x, -base_surface.y);
+            let base_layout_local = base.layout_content_rect.translate(-base_surface.x, -base_surface.y);
+            assert_eq!(base.open_content_rect, base.content_rect);
+            assert!(base_layout_local.width >= base_open_local.width && base_layout_local.height >= base_open_local.height);
+
+            for travel in [
+                0.0,
+                open_ext * 0.25,
+                open_ext * 0.5,
+                open_ext * 0.75,
+                open_ext,
+                (open_ext + expanded_ext) * 0.5,
+                expanded_ext,
+                expanded_ext + 60.0,
+            ] {
+                let sample = EdgeSheetSample::from_policy(viewport, &policy, travel, 0.0, &theme);
+                let surf = sample.surface_rect();
+                assert_eq!(sample.open_content_rect.translate(-surf.x, -surf.y), base_open_local);
+                assert_eq!(sample.layout_content_rect.translate(-surf.x, -surf.y), base_layout_local);
+                let local = sample.local_untranslated();
+                assert_eq!(local.open_content_rect.translate(-local.open_rect.x, -local.open_rect.y), base_open_local);
+                assert_eq!(local.layout_content_rect.translate(-local.open_rect.x, -local.open_rect.y), base_layout_local);
+            }
+        }
     }
 }
