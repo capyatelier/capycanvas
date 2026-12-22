@@ -2323,7 +2323,7 @@ mod tests {
         let menu = layer_ui::ApplicationMenu::Edit;
         let edit = query_rect(&ui_tx, TargetQuery::Menu(menu));
         let opener = [edit.x + edit.width * 0.5, edit.y + edit.height * 0.5];
-        router.handle(RouterInput::PointerEnter { position_logical: opener }, |_| {});
+        router.handle(RouterInput::PointerEnter { position_logical: opener, scale: 1.0, modifiers: mods, time: InputTimestamp::same(325) }, |_| {});
         for pressed in [true, false] {
             router.handle(RouterInput::PointerButton {
                 button: MouseButton::Primary, pressed, scale: 1.0, modifiers: mods,

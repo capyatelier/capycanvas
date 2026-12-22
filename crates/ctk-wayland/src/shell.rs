@@ -3263,6 +3263,9 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 state.route_input(
                     RouterInput::PointerEnter {
                         position_logical: [surface_x as f32, surface_y as f32],
+                        scale: state.scale as f32,
+                        modifiers: state.current_modifiers(),
+                        time: InputTimestamp::same(monotonic_ns()),
                     },
                     conn,
                 );

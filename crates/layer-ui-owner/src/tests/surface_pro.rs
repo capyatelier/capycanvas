@@ -378,7 +378,7 @@ fn settings_bar_router_leave_springs_to_nearest_slot_while_true_cancels_revert()
     assert_eq!(session.state().workspace.layout.settings_bar_position, P::TopLeft);
 
     ts += 8_000_000;
-    router.handle(RouterInput::PointerEnter { position_logical: [1200.0, 800.0] }, |_| {});
+    router.handle(RouterInput::PointerEnter { position_logical: [1200.0, 800.0], scale, modifiers: Default::default(), time: InputTimestamp::same(ts) }, |_| {});
     router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(ts) }, |_| {});
     present();
     assert!(pump_actions(&mut session, &mut snap, &mut seq).is_empty(), "later release after leave does nothing");

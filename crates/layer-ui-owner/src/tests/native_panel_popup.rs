@@ -338,7 +338,7 @@ fn wheeled_menu_rejects_stale_router_click_before_present_and_runs_new_row_after
     );
     let mods = ctk::KeyModifiers::default();
     let route_click = |router: &mut InputRouter, ui_rx: &mpsc::Receiver<ShellUiMsg>, app: &mut CapyCtkApp, now_ns: u64| {
-        router.handle(RouterInput::PointerEnter { position_logical: pos }, |_| {});
+        router.handle(RouterInput::PointerEnter { position_logical: pos, scale: 1., modifiers: mods, time: InputTimestamp::same(now_ns) }, |_| {});
         router.handle(RouterInput::PointerButton {
             button: ctk::MouseButton::Primary, pressed: true, scale: 1., modifiers: mods,
             press_grant: None, time: InputTimestamp::same(now_ns),
@@ -569,7 +569,7 @@ fn both_bar_more_editors_with_nested_dropdown_dismiss_and_consume_through_releas
 
             publish(&shared);
             let mut actions = Vec::new();
-            router.handle(RouterInput::PointerEnter { position_logical: outside }, |a| actions.push(a));
+            router.handle(RouterInput::PointerEnter { position_logical: outside, scale: 1., modifiers: mods, time: InputTimestamp::same(10) }, |a| actions.push(a));
             router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1., modifiers: mods, press_grant: None, time: InputTimestamp::same(10) }, |a| actions.push(a));
             router.handle(RouterInput::PointerMove { buttons: None, position_logical: [outside[0] + 12., outside[1]], scale: 1., modifiers: mods, time: InputTimestamp::same(11) }, |a| actions.push(a));
             if end_with_cancel {

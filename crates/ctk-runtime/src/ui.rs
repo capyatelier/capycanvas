@@ -2998,7 +2998,7 @@ pub(crate) mod tests {
         let _ = sync_ui_barrier(&ui_tx);
         for pt in [[20.0, 10.0], [400.0, 300.0]] {
             let mut actions = Vec::new();
-            router.handle(RouterInput::PointerEnter { position_logical: pt }, |action| actions.push(action));
+            router.handle(RouterInput::PointerEnter { position_logical: pt, scale: 1.0, modifiers: KeyModifiers::default(), time: InputTimestamp::same(19) }, |action| actions.push(action));
             router.handle(RouterInput::PointerButton {
                 button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: KeyModifiers::default(),
                 press_grant: None, time: InputTimestamp::same(20),

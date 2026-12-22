@@ -207,6 +207,9 @@ pub enum RouterInput {
     },
     PointerEnter {
         position_logical: [f32; 2],
+        scale: f32,
+        modifiers: KeyModifiers,
+        time: InputTimestamp,
     },
     PointerMove {
         buttons: Option<MouseButtons>,
@@ -1252,18 +1255,8 @@ impl InputRouter {
         match input {
             RouterInput::Contact(contact) => self.route_contact(contact, &mut emit),
             RouterInput::ContactLeave { contact, time_ns } => self.pen_leave(contact, time_ns, &mut emit),
-            RouterInput::PointerEnter {
-                position_logical,
-            } => {
-                self.pointer_logical = position_logical;
-                *self.shared.telemetry.observed_pointer.lock().unwrap() = Some(position_logical);
-                if self.pointer_capture.is_none() {
-                    if let Some((menu, curve)) = self.active_menu() && menu.contains(position_logical, curve) {
-                        self.menu_hover(menu.generation, position_logical, &mut emit);
-                    } else {
-                        self.remember_hover(position_logical, PointerSource::Mouse { button: MouseButton::Primary }, KeyModifiers::default());
-                    }
-                }
+            RouterInput::PointerEnter { position_logical, scale, modifiers, time } => {
+                self.dispatch(RouterInput::PointerMove { buttons: None, position_logical, scale, modifiers, time }, emit);
             }
             RouterInput::PointerMove {
                 buttons,
@@ -2009,6 +2002,10 @@ mod tests {
         }).collect()
     }
 
+    fn pointer_enter(position_logical: [f32; 2]) -> RouterInput {
+        RouterInput::PointerEnter { position_logical, scale: 1.0, modifiers: KeyModifiers::default(), time: InputTimestamp::same(0) }
+    }
+
     struct RouterFixture {
         shared: Arc<RuntimeCore>,
         router: InputRouter,
@@ -2228,7 +2225,8 @@ mod tests {
             f.shared.ui.publish_presented_hits(generation, regions);
         };
         publish(&mut f, 10);
-        f.send(RouterInput::PointerEnter { position_logical: [250.0, 80.0] });
+        f.send(pointer_enter([250.0, 80.0]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { position_logical: Some([250.0, 80.0]), .. }));
         assert!(f.send(RouterInput::PointerButton {
             button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods,
             press_grant: Some(test_grant(42)), time: InputTimestamp::same(20),
@@ -2272,6 +2270,27 @@ mod tests {
         }));
         assert!(f.ui_rx.try_recv().is_err(), "stale presented generation must not dismiss twice");
         assert_eq!(f.pen(9, PenPhase::Up, [500.0, 80.0], 44), (true, vec![]));
+    }
+
+    #[test]
+    fn entering_the_window_hovers_what_is_under_the_pointer_without_motion() {
+        let modifiers = KeyModifiers { shift: true, ..Default::default() };
+        let source = PointerSource::Mouse { button: MouseButton::Primary };
+        let time = InputTimestamp::new(10, 11);
+        for at in [[100.0, 400.0], [500.0, 400.0]] {
+            let mut f = RouterFixture::new();
+            let actions = f.send(RouterInput::PointerEnter { position_logical: at, scale: 2.0, modifiers, time });
+            assert_eq!(f.shared.shell.hover_sample(), Some(PointerHoverSample { pos: at, source, modifiers }));
+            let ui: Vec<_> = f.ui_rx.try_iter().collect();
+            if at[0] < 300.0 {
+                assert!(matches!(ui.as_slice(), [ShellUiMsg::PointerHover { position_logical: Some(pos), source: Some(PointerSource::Mouse { .. }), input_ns: 10, .. }] if *pos == at),
+                    "entering over a control hovers it at once");
+                assert!(actions.is_empty());
+            } else {
+                assert!(ui.is_empty(), "the canvas hover sends no UI work");
+                assert_eq!(actions, [RouterAction::ContentPointerHover(Some(([1000.0, 800.0], 11)))], "entering over the canvas shows its hover at once");
+            }
+        }
     }
 
     #[test]
@@ -2338,7 +2357,7 @@ mod tests {
         } };
         f.send(sample(1, PointerPhase::Down, Some([110.0, 82.0]), 10));
         f.send(RouterInput::TouchFrame);
-        f.send(RouterInput::PointerEnter { position_logical: [110.0, 50.0] });
+        f.send(pointer_enter([110.0, 50.0]));
         f.send(sample(1, PointerPhase::Up, None, 20));
         f.send(RouterInput::TouchFrame);
         f.send(sample(2, PointerPhase::Down, Some([110.0, 110.0]), 30));
@@ -2415,7 +2434,7 @@ mod tests {
                 assert_eq!(content, [PointerPhase::Cancel], "{name}: canvas leave sends a cancel");
             }
             assert!(!f.router.has_pointer_capture(), "{name}");
-            f.send(RouterInput::PointerEnter { position_logical: at });
+            f.send(pointer_enter(at));
             let released = f.send(button(false, 40));
             assert!(!released.iter().any(|action| matches!(action, RouterAction::ContentPointer { .. })), "{name}: the later release reaches nothing");
             assert!(!f.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::Pointer { .. })), "{name}: the later release activates nothing");
@@ -2620,8 +2639,8 @@ mod tests {
             }, false),
             ("pen contact", false, pen(PenPhase::Down), true),
             ("pen leave", false, RouterInput::ContactLeave { contact: 9, time_ns: 30 }, false),
-            ("pointer enter", false, RouterInput::PointerEnter { position_logical: [500.0, 500.0] }, false),
-            ("pointer enter on a live menu", true, RouterInput::PointerEnter { position_logical: [120.0, 60.0] }, true),
+            ("pointer enter", false, pointer_enter([500.0, 500.0]), true),
+            ("pointer enter on a live menu", true, pointer_enter([120.0, 60.0]), true),
             ("pointer motion", false, RouterInput::PointerMove { buttons: None, position_logical: [500.0, 500.0], scale: 1.0, modifiers, time }, true),
             ("pointer leave", false, RouterInput::PointerLeave { scale: 1.0, time_ns: 30 }, false),
             ("pointer cancel", false, RouterInput::PointerCancel { scale: 1.0, time }, false),
@@ -3046,7 +3065,7 @@ mod tests {
             press_grant: None, time: InputTimestamp::same(10),
         };
         let withdrawn = || RouterInput::PointerCancel { scale: 2.0, time: InputTimestamp::same(20) };
-        let enter = |x| RouterInput::PointerEnter { position_logical: [x, 75.0] };
+        let enter = |x| pointer_enter([x, 75.0]);
         f.send(enter(350.0));
         f.send(button(true));
         f.send(RouterInput::Pinch {
@@ -3213,7 +3232,7 @@ mod tests {
         for (next, late_up) in [(None, false), (None, true), (Some(22), false)] {
             let mut f = RouterFixture::new();
             let rect = Rect::new(200.0, 40.0, 120.0, 100.0);
-            let enter = || RouterInput::PointerEnter { position_logical: [250.0, 80.0] };
+            let enter = || pointer_enter([250.0, 80.0]);
             let button = |pressed, ns| RouterInput::PointerButton {
                 button: MouseButton::Primary, pressed, scale: 1.0, modifiers: KeyModifiers::default(),
                 press_grant: None, time: InputTimestamp::same(ns),
@@ -3264,7 +3283,8 @@ mod tests {
         let button = |pressed, ns| RouterInput::PointerButton {
             button: MouseButton::Primary, pressed, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(ns),
         };
-        f.send(RouterInput::PointerEnter { position_logical: [20.0, 10.0] });
+        f.send(pointer_enter([20.0, 10.0]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { position_logical: Some([20.0, 10.0]), .. }));
         assert!(f.send(button(true, 10)).is_empty());
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Pointer { phase: PointerPhase::Down, position_logical: [20.0, 10.0], .. }));
         f.send(button(false, 11));
@@ -3280,7 +3300,8 @@ mod tests {
             "the finger's press reaches the UI, which switches to its menu");
         let _ = f.send(finger(PointerPhase::Up, 13));
         while f.ui_rx.try_recv().is_ok() {}
-        f.send(RouterInput::PointerEnter { position_logical: [100.0, 200.0] });
+        f.send(pointer_enter([100.0, 200.0]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { position_logical: Some([100.0, 200.0]), .. }));
         assert!(f.send(button(true, 14)).is_empty());
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::MenuDismissed { generation: 7 }));
     }
@@ -3335,9 +3356,7 @@ mod tests {
         assert!(f.ui_rx.try_recv().is_err());
 
         f.publish_menu(21, Rect::new(20.0, 10.0, 140.0, 100.0), 5);
-        f.send(RouterInput::PointerEnter {
-            position_logical: [40.0, 20.0],
-        });
+        f.send(pointer_enter([40.0, 20.0]));
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::MenuPointerMotion {
@@ -3432,9 +3451,8 @@ mod tests {
         ));
         assert!(f.ui_rx.try_recv().is_err());
 
-        f.send(RouterInput::PointerEnter {
-            position_logical: [450.0, 80.0],
-        });
+        f.send(pointer_enter([450.0, 80.0]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { position_logical: Some([450.0, 80.0]), .. }));
         let actions = f.send(RouterInput::PointerButton {
             button: MouseButton::Primary,
             pressed: true,
@@ -3443,7 +3461,7 @@ mod tests {
             press_grant: None,
             time: InputTimestamp::same(50),
         });
-        assert!(actions.is_empty());
+        assert_eq!(actions, [RouterAction::ContentPointerHover(None)], "the dismissing press only withdraws the canvas hover");
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::MenuDismissed {
@@ -4654,11 +4672,11 @@ mod tests {
             f.shared.ui.publish_presented_hits(generation, regions);
         };
         publish_consuming(&mut f, 30);
-        f.send(RouterInput::PointerEnter { position_logical: [500.0, 400.0] });
+        f.send(pointer_enter([500.0, 400.0]));
         assert!(!f.router.try_secondary_click(PointerSource::Mouse { button: MouseButton::Secondary }, Some([500.0, 400.0]), mods, 10, |_| {}));
-        assert!(f.send(RouterInput::PointerButton {
+        assert_eq!(f.send(RouterInput::PointerButton {
             button: MouseButton::Secondary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(11),
-        }).is_empty());
+        }), [RouterAction::ContentPointerHover(None)], "the dismissing press only withdraws the canvas hover");
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::TransientDismissed { generation: 30, input_ns: 11 }));
         assert!(f.ui_rx.try_recv().is_err());
         assert!(f.send(RouterInput::PointerMove { buttons: None, position_logical: [510.0, 400.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(12) }).is_empty());
@@ -4720,7 +4738,8 @@ mod tests {
             position_logical: Some([600.0, 400.0]), scale: 1.0, motion: ScrollMotion::pixels(ScrollSource::Wheel, [0.0, 18.0]), modifiers: mods, time_ns: 41,
         }).is_empty(), "outside wheel does not scroll canvas while a menu is open");
         assert!(f.ui_rx.try_recv().is_err());
-        f.send(RouterInput::PointerEnter { position_logical: [300.0, 10.0] });
+        f.send(pointer_enter([300.0, 10.0]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { position_logical: Some([300.0, 10.0]), .. }));
         assert!(!f.send(RouterInput::PointerButton {
             button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods, press_grant: None, time: InputTimestamp::same(42),
         }).iter().any(|a| matches!(a, RouterAction::ContentPointer { .. })));
@@ -4865,7 +4884,7 @@ mod tests {
         assert_eq!(retain_from, 1, "frame 1 remains retained across frame 2 publication until unpinned");
         assert!(pinned_snap.regions.opaque_at([50.0, 40.0]));
 
-        f.send(RouterInput::PointerEnter { position_logical: [240.0, 40.0] });
+        f.send(pointer_enter([240.0, 40.0]));
         f.send(RouterInput::PointerButton {
             button: MouseButton::Primary,
             pressed: true,
