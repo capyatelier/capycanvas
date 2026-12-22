@@ -6,7 +6,7 @@ use layer_render::CanvasRenderer;
 use layer_ui::{ColorFeatureError, UiChange, UiSession, proof_panel::{PrintProofEdit, PrintProofRevision, PrintProofSettings, PrintProofView}, proof_workflow::{ProofPreparation, ProofView}};
 
 use crate::{OwnerMsg, OwnerSender};
-use ctk_runtime::platform::JobLane;
+use ctk_runtime::platform::{Outcome, WorkerLane};
 
 struct Job {
     owner: u64,
@@ -14,8 +14,21 @@ struct Job {
     preparation: ProofPreparation,
 }
 
+fn finish_proof_lut(lut: Arc<layer_color::ProofLut>, preparation: &ProofPreparation, library: Option<&std::path::Path>)
+    -> Result<(Arc<layer_color::ProofLut>, bool), ColorFeatureError> {
+    let preserved = preparation.replaced().is_some();
+    layer_host::profiles::preserve_replaced_proof(library, preparation.replaced(), &preparation.recipe)?;
+    Ok((lut, preserved && library.is_some()))
+}
+
+fn deliver_prepared(sender: &OwnerSender, ticket: u64, job: Job, result: Result<(Arc<layer_color::ProofLut>, bool), ColorFeatureError>) {
+    sender.send(OwnerMsg::ProofPrepared(Box::new(crate::owner_state::PreparedProof {
+        ticket, owner: job.owner, edit: job.edit, preparation: job.preparation, result,
+    })));
+}
+
 pub(crate) struct ProofWork {
-    worker: JobLane,
+    worker: Result<WorkerLane, String>,
     sender: OwnerSender,
     owner: Option<u64>,
     epoch: u64,
@@ -33,7 +46,7 @@ pub(crate) struct ProofWork {
 }
 
 impl ProofWork {
-    pub(crate) fn new(worker: JobLane, sender: OwnerSender, library: Option<std::path::PathBuf>) -> Self {
+    pub(crate) fn new(worker: Result<WorkerLane, String>, sender: OwnerSender, library: Option<std::path::PathBuf>) -> Self {
         Self { worker, sender, library, owner: None, epoch: 0, saved: None, draft: Default::default(), view: Default::default(),
             active: None, queued: None, serial: 0, uploaded: None, upload_serial: 0, revision: 0, error: None }
     }
@@ -108,17 +121,29 @@ impl ProofWork {
         let worker_cancelled = cancelled.clone();
         let sender = self.sender.clone();
         let library = self.library.clone();
-        if self.worker.run(move || {
-            let result = job.preparation.build(|| worker_cancelled.load(Ordering::Acquire)).and_then(|lut| {
-                let preserved = job.preparation.replaced().is_some();
-                layer_host::profiles::preserve_replaced_proof(library.as_deref(), job.preparation.replaced(), &job.preparation.recipe)?;
-                Ok((lut, preserved && library.is_some()))
-            });
-            sender.send(OwnerMsg::ProofPrepared(Box::new(crate::owner_state::PreparedProof { ticket, owner: job.owner, edit: job.edit, preparation: job.preparation, result })));
-        }) {
-            self.active = Some((ticket, cancelled));
-        } else {
-            self.error = Some(ColorFeatureError::Diagnostic("Proof preparation worker stopped".into()));
+        match &self.worker {
+            Ok(lane) => match layer_ui::proof_workflow::encode_proof_worker_request(job.preparation.space(), &job.preparation.recipe) {
+                Ok(request) => {
+                    self.active = Some((ticket, cancelled));
+                    let (space, decode_cancelled) = (job.preparation.space(), worker_cancelled.clone());
+                    lane.request(move || worker_cancelled.load(Ordering::Acquire), layer_ui::proof_workflow::proof_lut_worker_job, request, move |outcome| {
+                        let result = match outcome {
+                            Outcome::Done(_) if decode_cancelled.load(Ordering::Acquire) => Err(ColorFeatureError::ProofCancelled),
+                            Outcome::Done(bytes) => layer_ui::proof_workflow::decode_proof_lut_reply(space, &bytes)
+                                .map_err(ColorFeatureError::Diagnostic)
+                                .and_then(|lut| finish_proof_lut(lut, &job.preparation, library.as_deref())),
+                            Outcome::Cancelled => Err(ColorFeatureError::ProofCancelled),
+                            Outcome::Failed(error) => Err(ColorFeatureError::Diagnostic(error)),
+                        };
+                        deliver_prepared(&sender, ticket, job, result);
+                    });
+                }
+                Err(error) => { self.active = Some((ticket, cancelled)); deliver_prepared(&sender, ticket, job, Err(error)); }
+            },
+            Err(error) => {
+                self.active = Some((ticket, cancelled));
+                deliver_prepared(&sender, ticket, job, Err(ColorFeatureError::Diagnostic(error.clone())));
+            }
         }
     }
 

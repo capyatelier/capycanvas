@@ -99,15 +99,12 @@ impl ProofPreparation {
     pub fn space(&self) -> RgbSpace {
         self.original.space
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn build(
         &self,
         cancelled: impl Fn() -> bool,
     ) -> Result<Arc<layer_color::ProofLut>, ColorFeatureError> {
-        self.recipe.validate()?;
-        if cancelled() {
-            return Err(ColorFeatureError::ProofCancelled);
-        }
-        layer_color::ProofLut::build(self.space(), &self.recipe, cancelled).map(Arc::new).map_err(Into::into)
+        build_proof_lut(self.space(), &self.recipe, cancelled).map(Arc::new)
     }
     pub fn validate<R: CanvasRenderer>(&self, s: &UiSession<R>) -> Result<(), ColorFeatureError> {
         self.recipe.validate()?;
@@ -177,6 +174,82 @@ impl ProofPreparation {
             })
         }
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProofWorkerRequest {
+    space: RgbSpace,
+    recipe: ProofRecipe<Option<RgbSpace>>,
+}
+
+fn build_proof_lut(space: RgbSpace, recipe: &ProofRecipe, cancelled: impl Fn() -> bool) -> Result<layer_color::ProofLut, ColorFeatureError> {
+    recipe.validate()?;
+    if cancelled() { return Err(ColorFeatureError::ProofCancelled); }
+    layer_color::ProofLut::build(space, recipe, cancelled).map_err(Into::into)
+}
+
+pub fn encode_proof_worker_request(space: RgbSpace, recipe: &ProofRecipe) -> Result<Vec<u8>, ColorFeatureError> {
+    recipe.validate()?;
+    let (profile, icc) = match &recipe.profile {
+        ColorProfile::Builtin(builtin) => (Some(*builtin), &[][..]),
+        ColorProfile::Icc(bytes) => (None, bytes.as_ref()),
+    };
+    let header = serde_json::to_vec(&ProofWorkerRequest { space, recipe: recipe.clone().with_profile(profile) })
+        .map_err(|error| ColorFeatureError::Diagnostic(error.to_string()))?;
+    let header_len = u32::try_from(header.len()).map_err(|_| ColorFeatureError::Diagnostic("Proof worker request header overflow".into()))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(4 + header.len() + icc.len()).map_err(|_| ColorFeatureError::Diagnostic("Not enough memory for the proof preview".into()))?;
+    bytes.extend_from_slice(&header_len.to_le_bytes());
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(icc);
+    Ok(bytes)
+}
+
+pub fn proof_lut_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
+    if input.len() < 4 { return Err("Invalid proof worker request".into()); }
+    let header_len = u32::from_le_bytes(input[0..4].try_into().unwrap()) as usize;
+    let icc_start = 4usize.checked_add(header_len).filter(|&end| end <= input.len()).ok_or_else(|| "Invalid proof worker request".to_owned())?;
+    let request: ProofWorkerRequest = serde_json::from_slice(&input[4..icc_start]).map_err(|error| error.to_string())?;
+    let icc = &input[icc_start..];
+    let profile = match request.recipe.profile {
+        Some(builtin) if icc.is_empty() => ColorProfile::Builtin(builtin),
+        None if !icc.is_empty() && icc.len() <= layer_core::color::source::MAX_PROFILE_BYTES => ColorProfile::Icc(icc.to_vec().into()),
+        _ => return Err("Invalid proof worker profile".into()),
+    };
+    let recipe = request.recipe.with_profile(profile);
+    recipe.validate().map_err(String::from)?;
+    let lut = build_proof_lut(request.space, &recipe, || false).map_err(|error| match error {
+        ColorFeatureError::Diagnostic(detail) => detail,
+        other => format!("{other:?}"),
+    })?;
+    let mut output = Vec::new();
+    output.try_reserve_exact(8 + lut.byte_len()).map_err(|_| "Not enough memory for the proof preview".to_owned())?;
+    output.extend_from_slice(&lut.edge().to_le_bytes());
+    output.extend_from_slice(&[u8::from(lut.dark_grid()), 0, 0, 0]);
+    for sample in lut.samples() {
+        for value in sample { output.extend_from_slice(&value.to_le_bytes()); }
+    }
+    Ok(output)
+}
+
+pub fn decode_proof_lut_reply(space: RgbSpace, bytes: &[u8]) -> Result<Arc<layer_color::ProofLut>, String> {
+    if bytes.len() < 8 { return Err("Invalid proof worker reply".into()); }
+    let edge = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let dark_grid = match bytes[4] { 0 => false, 1 => true, _ => return Err("Invalid proof worker reply".into()) };
+    if bytes[5..8] != [0, 0, 0] || !matches!(edge, 65 | 129) || (dark_grid && edge != 129) {
+        return Err("Invalid proof worker sample dimensions".into());
+    }
+    let count = (edge as usize).pow(3);
+    let payload = &bytes[8..];
+    let (chunks, remainder) = payload.as_chunks::<20>();
+    if !remainder.is_empty() || chunks.len() != count { return Err("Invalid proof worker sample dimensions".into()); }
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(count).map_err(|_| "Not enough memory for the proof preview".to_owned())?;
+    for chunk in chunks {
+        let (floats, _) = chunk.as_chunks::<4>();
+        samples.push(std::array::from_fn(|i| f32::from_le_bytes(floats[i])));
+    }
+    layer_color::ProofLut::from_worker_samples(space, edge, dark_grid, samples.into_boxed_slice()).map(Arc::new)
 }
 
 #[derive(Default)]
@@ -414,6 +487,27 @@ mod copy_tests {
             session.set_localization(Localizer::shared(language));
             assert_eq!(view.observe(&session).error.as_deref(), Some(literal));
         }
+    }
+
+    #[test]
+    fn proof_worker_job_roundtrips_bit_exact_lut_and_rejects_corrupt_replies() {
+        let mut recipe = ProofRecipe::new("Adobe RGB".into(), ColorProfile::Builtin(RgbSpace::AdobeRgb));
+        recipe.simulate_paper = true;
+        recipe.simulate_black_ink = true;
+        let expected = layer_color::ProofLut::build(RgbSpace::Srgb, &recipe, || false).unwrap();
+        let request = encode_proof_worker_request(RgbSpace::Srgb, &recipe).unwrap();
+        let reply = proof_lut_worker_job(request).unwrap();
+        let decoded = decode_proof_lut_reply(RgbSpace::Srgb, &reply).unwrap();
+        assert_eq!(decoded.space(), expected.space());
+        assert_eq!(decoded.edge(), expected.edge());
+        assert_eq!(decoded.dark_grid(), expected.dark_grid());
+        assert!(decoded.samples().iter().zip(expected.samples()).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+        assert!(decode_proof_lut_reply(RgbSpace::Srgb, &reply[..7]).is_err());
+        assert!(decode_proof_lut_reply(RgbSpace::Srgb, &reply[..reply.len() - 4]).is_err());
+        let mut bad_nan = reply.clone();
+        bad_nan[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(decode_proof_lut_reply(RgbSpace::Srgb, &bad_nan).is_err());
+        assert!(proof_lut_worker_job(vec![1, 2]).is_err());
     }
 }
 

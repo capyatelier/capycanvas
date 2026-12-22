@@ -3492,8 +3492,9 @@ impl OwnerRuntime {
         let status_lane = init.loop_host.job_lane("capy-status")?;
         let requests = HostRequests::new(init.loop_host.as_ref(), file_work.clone(), owner_tx.clone(), comp_tx.clone(), init.services.clone(),
             init.platform.clone())?;
+        let proof_worker = init.loop_host.worker_lane("capy-live-edit");
         let live_edit_worker = if cfg!(target_arch = "wasm32") {
-            init.loop_host.worker_lane("capy-live-edit").ok()
+            proof_worker.as_ref().ok().cloned()
         } else {
             None
         };
@@ -3564,7 +3565,7 @@ impl OwnerRuntime {
             brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
             filter_previews: FilterPreviewUpload::new(owner_tx.clone(), pixel_work.clone()),
             tile_images: crate::tile_images::TileImages::new(pixel_work.clone(), owner_tx.clone()),
-            proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone(),
+            proof: crate::proof_work::ProofWork::new(proof_worker, owner_tx.clone(),
                 init.services.storage_roots().ok().flatten().map(|roots| roots.color_profiles())),
             requests,
             live_edit_dabs,
@@ -5658,7 +5659,7 @@ mod tests {
         struct NoopWaker;
         impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
         let (sender, rx) = owner_channel(Arc::new(NoopWaker));
-        let mut work = crate::proof_work::ProofWork::new(crate::test_job_lane(), sender, None);
+        let mut work = crate::proof_work::ProofWork::new(ctk_runtime::platform::ThreadLoopHost::default().worker_lane("test-proof"), sender, None);
         let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
             Localizer::shared(UiLanguage::English)).unwrap();
         session.select_proof_mode(layer_ui::ProofMode::Print).unwrap();
@@ -5693,6 +5694,137 @@ mod tests {
         session.set_proof_recipe(Some(replacement.clone())).unwrap();
         work.complete(&mut session, 11, receive()).unwrap();
         assert_eq!(session.engine().document().output().proof.as_ref(), Some(&replacement), "stale preparation cannot replace a newer saved recipe");
+    }
+
+    fn dispatch_print_proof(owner: &mut super::fixture::OwnerFixture, edit: layer_ui::proof_panel::PrintProofEdit) {
+        let document_epoch = owner.session().state().document_file.epoch;
+        let drawing = Some(owner.runtime().drawing_tabs.selected().to_string());
+        owner.dispatch(UiAction::PrintProof { document_epoch, drawing, edit });
+    }
+
+    fn ready_web_proof_fixture(mut owner: super::fixture::OwnerFixture) -> super::fixture::OwnerFixture {
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.send(OwnerMsg::DispatchProofAsync {
+            action: ProofAction::Mode { mode: layer_ui::ProofMode::Print },
+            seq: 1,
+            accepted_ns: owner.clock.now_ns(),
+        });
+        owner.settle(64);
+        assert_eq!(owner.session().proof_panel_mode(), layer_ui::ProofMode::Print);
+        owner
+    }
+
+    fn wait_proof_idle(owner: &mut super::fixture::OwnerFixture, mut on_turn: impl FnMut(&super::fixture::OwnerFixture)) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            owner.turn();
+            on_turn(owner);
+            if !owner.runtime().snapshot.proof_print.busy {
+                owner.turn();
+                on_turn(owner);
+                if !owner.runtime().snapshot.proof_print.busy { break; }
+            }
+            assert!(std::time::Instant::now() < deadline, "proof work never settled");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn web_proof_change_builds_lut_on_worker_matching_direct_build_without_page_lane_work() {
+        use layer_core::color::RgbSpace;
+        use layer_ui::proof_panel::PrintProofEdit as E;
+        let mut owner = ready_web_proof_fixture(super::fixture::OwnerFixture::web([1200, 800]));
+        let before_page = owner.browser_lane_jobs("capy-pixels");
+        let before_worker = owner.worker_lane_jobs("capy-live-edit");
+        dispatch_print_proof(&mut owner, E::Profile { space: RgbSpace::AdobeRgb });
+        wait_proof_idle(&mut owner, |_| {});
+        assert_eq!(owner.browser_lane_jobs("capy-pixels"), before_page);
+        assert_eq!(owner.worker_lane_jobs("capy-live-edit"), before_worker + 1);
+        let recipe = owner.session().engine().document().output().proof.clone().unwrap();
+        assert_eq!(recipe.profile, layer_core::color::ColorProfile::Builtin(RgbSpace::AdobeRgb));
+        let lut = owner.worker.proof_lut().unwrap();
+        let expected = layer_color::ProofLut::build(owner.session().engine().document().composition().color.space, &recipe, || false).unwrap();
+        assert_eq!(lut.space(), expected.space());
+        assert_eq!(lut.edge(), expected.edge());
+        assert_eq!(lut.dark_grid(), expected.dark_grid());
+        assert!(lut.samples().iter().zip(expected.samples()).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+    }
+
+    #[test]
+    fn web_proof_supersede_drops_stale_worker_result_and_installs_latest_profile() {
+        use layer_core::color::{ColorProfile, RenderingIntent, RgbSpace};
+        use layer_ui::proof_panel::PrintProofEdit as E;
+        let mut owner = ready_web_proof_fixture(super::fixture::OwnerFixture::web([1200, 800]));
+        let before_page = owner.browser_lane_jobs("capy-pixels");
+        let before_worker = owner.worker_lane_jobs("capy-live-edit");
+        owner.hold_lane("capy-live-edit", true);
+        dispatch_print_proof(&mut owner, E::Profile { space: RgbSpace::AdobeRgb });
+        owner.turn();
+        assert!(owner.runtime().snapshot.proof_print.busy);
+        dispatch_print_proof(&mut owner, E::Profile { space: RgbSpace::ProPhoto });
+        dispatch_print_proof(&mut owner, E::Intent { value: RenderingIntent::Perceptual });
+        owner.turn();
+        assert!(owner.session().engine().document().output().proof.is_none());
+        owner.hold_lane("capy-live-edit", false);
+        let mut saw_adobe = false;
+        wait_proof_idle(&mut owner, |owner| {
+            if owner.session().engine().document().output().proof.as_ref().is_some_and(|p| p.profile == ColorProfile::Builtin(RgbSpace::AdobeRgb)) {
+                saw_adobe = true;
+            }
+        });
+        assert!(!saw_adobe);
+        assert_eq!(owner.browser_lane_jobs("capy-pixels"), before_page);
+        assert_eq!(owner.worker_lane_jobs("capy-live-edit"), before_worker + 2);
+        let recipe = owner.session().engine().document().output().proof.clone().unwrap();
+        assert_eq!(recipe.profile, ColorProfile::Builtin(RgbSpace::ProPhoto));
+        assert_eq!(recipe.conversion.intent, RenderingIntent::Perceptual);
+        assert!(owner.runtime().snapshot.proof_print.error.is_none());
+        let lut = owner.worker.proof_lut().unwrap();
+        let expected = layer_color::ProofLut::build(owner.session().engine().document().composition().color.space, &recipe, || false).unwrap();
+        assert!(lut.samples().iter().zip(expected.samples()).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+    }
+
+    #[test]
+    fn web_proof_reports_error_without_inline_fallback_when_worker_is_missing_or_fails() {
+        use layer_core::color::{ColorProfile, ProofRecipe, RgbSpace};
+        use layer_ui::proof_panel::PrintProofEdit as E;
+        let mut owner = ready_web_proof_fixture(super::fixture::OwnerFixture::web_without_workers([1200, 800]));
+        let before_page = owner.browser_lane_jobs("capy-pixels");
+        dispatch_print_proof(&mut owner, E::Profile { space: RgbSpace::AdobeRgb });
+        wait_proof_idle(&mut owner, |_| {});
+        assert_eq!(owner.browser_lane_jobs("capy-pixels"), before_page);
+        assert!(owner.session().engine().document().output().proof.is_none());
+        assert!(owner.worker.proof_lut().is_none());
+        assert_eq!(owner.runtime().snapshot.proof_print.error.as_deref(), Some("Simulated browser worker unavailable"));
+
+        struct FailingWorker;
+        impl ctk_runtime::platform::WorkerRunner for FailingWorker {
+            fn submit(&self, _: ctk_runtime::platform::WorkerJob, _: Vec<u8>, done: Box<dyn FnOnce(Outcome<Vec<u8>>) + Send>) {
+                done(Outcome::Failed("worker crashed".into()));
+            }
+        }
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let (sender, rx) = owner_channel(Arc::new(NoopWaker));
+        let mut work = crate::proof_work::ProofWork::new(Ok(Arc::new(FailingWorker)), sender, None);
+        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Web, Localizer::shared(UiLanguage::English)).unwrap();
+        session.select_proof_mode(layer_ui::ProofMode::Print).unwrap();
+        work.edit(&session, 1, E::Profile { space: RgbSpace::AdobeRgb });
+        let OwnerMsg::ProofPrepared(receipt) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() else { panic!("expected proof receipt") };
+        work.complete(&mut session, 1, *receipt).unwrap();
+        assert!(session.engine().document().output().proof.is_none());
+
+        let mut sync_owner = super::fixture::OwnerFixture::web_without_workers([1200, 800]);
+        sync_owner.app_mut().rt.session.set_proof_recipe(Some(ProofRecipe::new("Adobe RGB".into(), ColorProfile::Builtin(RgbSpace::AdobeRgb)))).unwrap();
+        let before_sync_page = sync_owner.browser_lane_jobs("capy-pixels");
+        let mut sync_owner = ready_web_proof_fixture(sync_owner);
+        wait_proof_idle(&mut sync_owner, |_| {});
+        assert_eq!(sync_owner.browser_lane_jobs("capy-pixels"), before_sync_page);
+        assert!(sync_owner.worker.proof_lut().is_none());
+        assert_eq!(sync_owner.runtime().snapshot.proof_print.error.as_deref(), Some("Simulated browser worker unavailable"));
     }
 
     #[test]

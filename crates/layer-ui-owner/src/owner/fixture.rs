@@ -143,19 +143,42 @@ impl StorageGate {
 }
 
 #[derive(Default)]
-struct BrowserJobs { jobs: Mutex<std::collections::VecDeque<ctk_runtime::platform::Job>>, spawned: Mutex<std::collections::VecDeque<ctk_runtime::platform::AsyncJob>> }
+struct BrowserJobs {
+    jobs: Mutex<std::collections::VecDeque<ctk_runtime::platform::Job>>,
+    spawned: Mutex<std::collections::VecDeque<ctk_runtime::platform::AsyncJob>>,
+    counts: Mutex<std::collections::BTreeMap<String, usize>>,
+}
 
-struct BrowserLane(Arc<BrowserJobs>);
+struct BrowserLane(Arc<BrowserJobs>, String);
 
 impl ctk_runtime::platform::JobRunner for BrowserLane {
     fn submit(&self, job: ctk_runtime::platform::Job) -> bool {
+        *self.0.counts.lock().unwrap().entry(self.1.clone()).or_default() += 1;
         self.0.jobs.lock().unwrap().push_back(job);
         true
     }
 
     fn spawn(&self, job: ctk_runtime::platform::AsyncJob) -> bool {
+        *self.0.counts.lock().unwrap().entry(self.1.clone()).or_default() += 1;
         self.0.spawned.lock().unwrap().push_back(job);
         true
+    }
+}
+
+struct HeldWorker(ctk_runtime::platform::WorkerLane, Arc<StorageGate>, Arc<std::sync::atomic::AtomicUsize>);
+
+impl ctk_runtime::platform::WorkerRunner for HeldWorker {
+    fn submit(&self, job: ctk_runtime::platform::WorkerJob, input: Vec<u8>, done: Box<dyn FnOnce(Outcome<Vec<u8>>) + Send>) {
+        self.2.fetch_add(1, Ordering::AcqRel);
+        let gate = self.1.clone();
+        self.0.submit(job, input, Box::new(move |outcome| {
+            gate.pass();
+            done(outcome);
+        }));
+    }
+
+    fn cancel(&self) {
+        self.0.cancel();
     }
 }
 
@@ -167,11 +190,22 @@ impl std::task::Wake for Woken {
 
 struct BrowserTask { future: ctk_runtime::platform::LocalFuture, woken: Arc<Woken> }
 
-struct HeldLanes { inner: ctk_runtime::platform::ThreadLoopHost, gates: Mutex<std::collections::BTreeMap<String, Arc<StorageGate>>>, browser: Option<Arc<BrowserJobs>>, browser_lanes: Option<&'static [&'static str]> }
+struct HeldLanes {
+    inner: ctk_runtime::platform::ThreadLoopHost,
+    gates: Mutex<std::collections::BTreeMap<String, Arc<StorageGate>>>,
+    worker_counts: Mutex<std::collections::BTreeMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
+    browser: Option<Arc<BrowserJobs>>,
+    browser_lanes: Option<&'static [&'static str]>,
+    fail_workers: bool,
+}
 
 impl HeldLanes {
     fn gate(&self, name: &str) -> Arc<StorageGate> {
         self.gates.lock().unwrap().entry(name.to_owned()).or_insert_with(|| Arc::new(StorageGate::new())).clone()
+    }
+
+    fn worker_count(&self, name: &str) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.worker_counts.lock().unwrap().entry(name.to_owned()).or_default().clone()
     }
 }
 
@@ -179,8 +213,14 @@ impl ctk_runtime::platform::LoopHost for HeldLanes {
     fn clock(&self) -> Arc<dyn ctk_runtime::platform::RuntimeClock> { self.inner.clock() }
     fn register(&self, stage: ctk_runtime::platform::LoopStage, name: &'static str) -> Result<ctk_runtime::platform::LoopSlot, String> { self.inner.register(stage, name) }
     fn job_lane(&self, name: &str) -> Result<ctk_runtime::platform::JobLane, String> {
-        if let Some(browser) = &self.browser && self.browser_lanes.is_none_or(|lanes| lanes.contains(&name)) { return Ok(ctk_runtime::platform::serial_lane(Arc::new(BrowserLane(browser.clone())))); }
+        if let Some(browser) = &self.browser && self.browser_lanes.is_none_or(|lanes| lanes.contains(&name)) {
+            return Ok(ctk_runtime::platform::serial_lane(Arc::new(BrowserLane(browser.clone(), name.to_owned()))));
+        }
         Ok(Arc::new(HeldLane(self.inner.job_lane(name)?, self.gate(name))))
+    }
+    fn worker_lane(&self, name: &str) -> Result<ctk_runtime::platform::WorkerLane, String> {
+        if self.fail_workers { return Err("Simulated browser worker unavailable".into()); }
+        Ok(Arc::new(HeldWorker(self.inner.worker_lane(name)?, self.gate(name), self.worker_count(name))))
     }
     fn exit_signal(&self) -> (ctk_runtime::platform::ExitNotice, Box<dyn ctk_runtime::platform::ShellJoin>) { self.inner.exit_signal() }
 }
@@ -295,6 +335,7 @@ struct StartOptions {
     starter_drawings: &'static [layer_ui::gallery::StarterDrawing],
     browser_lanes: Option<&'static [&'static str]>,
     unconfigured: bool,
+    fail_workers: bool,
 }
 
 impl OwnerFixture {
@@ -320,6 +361,14 @@ impl OwnerFixture {
 
     pub(super) fn browser(initial_logical: [u32; 2]) -> Self {
         Self::start(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), None, Some(Arc::default()))
+    }
+
+    pub(super) fn web(initial_logical: [u32; 2]) -> Self {
+        Self::start(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(layer_ui::Platform::Web), Some(Arc::default()))
+    }
+
+    pub(super) fn web_without_workers(initial_logical: [u32; 2]) -> Self {
+        Self::start_with(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(layer_ui::Platform::Web), Some(Arc::default()), StartOptions { fail_workers: true, ..Default::default() })
     }
 
     pub(super) fn released(platform: layer_ui::Platform, storage: layer_host::StorageRoots) -> Self {
@@ -477,7 +526,7 @@ impl OwnerFixture {
         browser: Option<Arc<BrowserJobs>>,
         options: StartOptions,
     ) -> Self {
-        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder, photo_layers_decoder, photo_preview_decoder, starter_drawings, browser_lanes, unconfigured } = options;
+        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder, photo_layers_decoder, photo_preview_decoder, starter_drawings, browser_lanes, unconfigured, fail_workers } = options;
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(runtime_clock.unwrap_or_else(|| clock.clone())));
@@ -510,7 +559,7 @@ impl OwnerFixture {
         );
         let platform = platform_services;
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
-        let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), browser, browser_lanes });
+        let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), worker_counts: Default::default(), browser, browser_lanes, fail_workers });
         for name in &held_lanes {
             lanes.gate(name).set(true);
         }
@@ -586,6 +635,14 @@ impl OwnerFixture {
     }
 
     pub(super) fn browser_tasks(&self) -> usize { self.tasks.len() }
+
+    pub(super) fn browser_lane_jobs(&self, name: &str) -> usize {
+        self.lanes.browser.as_ref().and_then(|browser| browser.counts.lock().unwrap().get(name).copied()).unwrap_or(0)
+    }
+
+    pub(super) fn worker_lane_jobs(&self, name: &str) -> usize {
+        self.lanes.worker_count(name).load(Ordering::Acquire)
+    }
 
     pub(super) fn turn(&mut self) {
         self.clock.advance_frame();

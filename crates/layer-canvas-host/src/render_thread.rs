@@ -1687,7 +1687,7 @@ impl RenderWorker {
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
             startup_generation: 0, startup_generations: Vec::new(), launch_requests: Vec::new(), pending_launch: None, hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, held_contexts: None,
-            held_snapshots: None, publishes_backing: false, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None,
+            held_snapshots: None, publishes_backing: false, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None, proof_lut: None,
         };
         (worker, detached)
     }
@@ -2664,6 +2664,7 @@ pub struct DetachedWorker {
     live_frames: Option<Vec<detached_test_support::LoggedPacket>>,
     held_live_outcomes: VecDeque<layer_render::LiveEditOutcome>,
     held_frames: Option<Vec<Frame>>,
+    proof_lut: Option<Arc<layer_color::ProofLut>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2702,6 +2703,10 @@ impl DetachedWorker {
                     None => self.finish_frame(*frame),
                 },
                 Command::HdrView(rendition) => self.hdr_views.push(rendition),
+                Command::Proof(lut, _, _, reply) => {
+                    self.proof_lut = lut;
+                    reply.send(Ok(()));
+                }
                 Command::Hidden(hidden) => self.hidden = hidden,
                 _ => {}
             }
@@ -2740,6 +2745,9 @@ impl DetachedWorker {
     pub fn artwork_captures(&self) -> usize { self.artwork_captures }
     pub fn take_startup_generations(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.startup_generations)
+    }
+    pub fn proof_lut(&self) -> Option<Arc<layer_color::ProofLut>> {
+        self.proof_lut.clone()
     }
     pub fn take_launch_requests(&mut self) -> Vec<Option<u64>> {
         std::mem::take(&mut self.launch_requests)

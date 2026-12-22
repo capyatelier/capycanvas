@@ -764,8 +764,9 @@ const ASSET_AND_PIPELINE_SCOPE: [&str; 10] = [
     "layer-core", "layer-host", "layer-render", "layer-render-wgpu", "ctk-render",
 ];
 
-const ASSET_AND_PIPELINE_ALLOW: [(&str, usize, &str); 11] = [
+const ASSET_AND_PIPELINE_ALLOW: [(&str, usize, &str); 12] = [
     ("layer-ui/src/paper_library.rs", 1, "stored_tip host storage helper"),
+    ("layer-ui/src/proof_workflow.rs", 1, "native ProofPreparation::build and web worker proof_lut_worker_job"),
     ("layer-core/src/tip_masks.rs", 1, "builtin_tip_pixels decodes embedded builtin tip PNGs"),
     ("layer-host/src/papers.rs", 1, "host storage worker decodes stored tip PNGs"),
     ("layer-host/src/brush_files/abr.rs", 1, "host ABR import worker decodes tip PNGs"),
@@ -789,7 +790,7 @@ fn non_test_cfg(predicate: &str) -> bool {
 fn asset_or_sync_pipeline_calls(line: &str) -> usize {
     let code = line.split("//").next().unwrap_or(line).trim_start();
     if code.starts_with("pub fn ") || code.starts_with("fn ") || code.starts_with("pub(crate) fn ") || code.starts_with("pub(super) fn ") { 0 }
-    else { count(code, &["decode_tip_png(", "mask_outline(", "copy_rows(", ".create_compute_pipeline(", "::create_compute_pipeline(", ".create_render_pipeline(", "::create_render_pipeline("]) }
+    else { count(code, &["decode_tip_png(", "mask_outline(", "copy_rows(", ".create_compute_pipeline(", "::create_compute_pipeline(", ".create_render_pipeline(", "::create_render_pipeline(", "ProofLut::build(", "proof_lut_worker_job("]) }
 }
 
 #[test]
@@ -804,7 +805,16 @@ fn g23_ui_owner_and_proxy_never_run_asset_cpu_work_or_sync_pipelines() {
             if hits > 0 { found.insert(file.strip_prefix(workspace).unwrap().to_string_lossy().into_owned(), hits); }
         }
     }
-    assert_allowed("G23 decode_tip_png, mask_outline, copy_rows, or sync pipeline creation outside worker/preparation files", found, &ASSET_AND_PIPELINE_ALLOW);
+    assert_allowed("G23 decode_tip_png, mask_outline, copy_rows, ProofLut::build, or sync pipeline creation outside worker/preparation files", found, &ASSET_AND_PIPELINE_ALLOW);
+    let mut owner_proof = BTreeMap::new();
+    let owner_src = workspace.join("layer-ui-owner/src");
+    let mut owner_modules = vec![owner_src.join("lib.rs")];
+    while let Some(file) = owner_modules.pop() {
+        let hits: usize = cfg_lines(&file, &mut owner_modules, non_test_cfg).iter()
+            .map(|line| count(line, &["ProofLut::build(", "proof_lut_worker_job(", ".preparation.build(", "ProofPreparation::build("])).sum();
+        if hits > 0 { owner_proof.insert(file.strip_prefix(workspace).unwrap().to_string_lossy().into_owned(), hits); }
+    }
+    assert!(owner_proof.is_empty(), "G23 layer-ui-owner must build proof LUTs only through WorkerLane: {owner_proof:?}");
     for krate in ["layer-ui", "layer-ui-app"] {
         let manifest = std::fs::read_to_string(workspace.join(krate).join("Cargo.toml")).unwrap();
         let mut section = String::new();
@@ -814,10 +824,10 @@ fn g23_ui_owner_and_proxy_never_run_asset_cpu_work_or_sync_pipelines() {
             assert!(!(dep_section && (line.starts_with("wgpu") || line.starts_with("layer-render-wgpu"))), "G23 {krate} must not depend on wgpu or layer-render-wgpu in {section}");
         }
     }
-    for planted in ["layer_core::tip_masks::decode_tip_png(b)?;", "layer_render::mask_outline(w, h, w, &p);", "ProjectAsset::copy_rows([w, h], fmt, w, b)?;", "device.create_compute_pipeline(&desc);", "device.create_render_pipeline(&desc);"] {
+    for planted in ["layer_core::tip_masks::decode_tip_png(b)?;", "layer_render::mask_outline(w, h, w, &p);", "ProjectAsset::copy_rows([w, h], fmt, w, b)?;", "device.create_compute_pipeline(&desc);", "device.create_render_pipeline(&desc);", "layer_color::ProofLut::build(space, &recipe, cancelled)?;", "proof_lut_worker_job(request)?;"] {
         assert_eq!(asset_or_sync_pipeline_calls(planted), 1, "{planted}");
     }
-    for allowed in ["device.create_compute_pipeline_async(&desc);", "device.create_render_pipeline_async(&desc);", "ProjectAsset::from_packed([w, h], fmt, pixels)?;", "pub fn decode_tip_png(bytes: &[u8]) -> Result<(), String> {"] {
+    for allowed in ["device.create_compute_pipeline_async(&desc);", "device.create_render_pipeline_async(&desc);", "ProjectAsset::from_packed([w, h], fmt, pixels)?;", "pub fn decode_tip_png(bytes: &[u8]) -> Result<(), String> {", "layer_color::ProofLut::from_worker_samples(space, edge, dark, samples)?;", "lane.request(cancelled, proof_lut_worker_job, request, done);"] {
         assert_eq!(asset_or_sync_pipeline_calls(allowed), 0, "{allowed}");
     }
 }
