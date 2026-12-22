@@ -470,6 +470,7 @@ impl ShellState {
             activated: true,
             configured: true,
             double_click: self.native.double_click(),
+            display_density: self.native.display_density(),
             insets: window.insets,
             display_id: 0,
             rotation: window.rotation(),

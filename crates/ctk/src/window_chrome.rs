@@ -1,5 +1,6 @@
 use std::hash::{Hash, Hasher};
 
+use crate::coords::DisplayDensity;
 use crate::dispatch::{DoubleClickPolicy, PointerEvent, PointerPhase};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
@@ -160,6 +161,7 @@ pub struct WindowChromeState {
     pub outer_corner_radius: f32,
     pub capabilities: WindowCapabilities,
     pub double_click: DoubleClickPolicy,
+    pub display_density: DisplayDensity,
     pub insets: WindowInsets,
     pub rtl: bool,
     pub control_shape: WindowControlShape,
@@ -186,6 +188,7 @@ impl Default for WindowChromeState {
             outer_corner_radius: FLOATING_WINDOW_CORNER_RADIUS,
             capabilities: WindowCapabilities::default(),
             double_click: DoubleClickPolicy::default(),
+            display_density: DisplayDensity::DEFAULT,
             insets: WindowInsets::default(),
             rtl: false,
             control_shape: WindowControlShape::Disc,
@@ -205,7 +208,9 @@ impl WindowChromeState {
         };
         Self {
             maximized, fullscreen, outer_corner_radius, capabilities,
-            double_click: DoubleClickPolicy::default(), insets: WindowInsets::default(),
+            double_click: DoubleClickPolicy::default(),
+            display_density: DisplayDensity::DEFAULT,
+            insets: WindowInsets::default(),
             rtl: false, control_shape: WindowControlShape::Disc, outline: false,
         }
     }
@@ -218,6 +223,10 @@ impl WindowChromeState {
 
     pub fn with_double_click(self, double_click: DoubleClickPolicy) -> Self {
         Self { double_click, ..self }
+    }
+
+    pub const fn with_display_density(self, display_density: DisplayDensity) -> Self {
+        Self { display_density, ..self }
     }
 
     pub const fn with_insets(self, insets: WindowInsets) -> Self {
@@ -524,10 +533,16 @@ impl WindowChromeInteraction {
     pub fn chrome(&self) -> WindowChromeState { self.chrome }
 
     pub fn set_chrome(&mut self, chrome: WindowChromeState) -> bool {
-        let changed = WindowChromeState { double_click: self.chrome.double_click, insets: self.chrome.insets, ..chrome } != self.chrome;
+        let changed = WindowChromeState {
+            double_click: self.chrome.double_click,
+            display_density: self.chrome.display_density,
+            insets: self.chrome.insets,
+            ..chrome
+        } != self.chrome;
         let insets = self.chrome.insets != chrome.insets;
         if changed { self.chrome = chrome; }
         self.chrome.double_click = chrome.double_click;
+        self.chrome.display_density = chrome.display_density;
         self.chrome.insets = chrome.insets;
         changed || insets
     }

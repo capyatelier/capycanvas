@@ -8,8 +8,9 @@ use layer_ui::{
     ToolOptionsStyle, ToolbarContext, ToolbarControl, ToolbarNumericBinding, UiAction,
 };
 use layer_ui_kit::components::brush_slider::{
-    BrushSliderEvent, BrushSliderGeometry, BrushSliderMount, BrushSliderTile, BrushSliderPreviewSpec, BrushSliderState,
-    BrushWedgeSlider, bookmark_values_for, paint_brush_slider_preview, slider_bookmarks_for,
+    BrushSliderContactSpec, BrushSliderEvent, BrushSliderGeometry, BrushSliderMount, BrushSliderTile,
+    BrushSliderPreviewSpec, BrushSliderState, BrushWedgeSlider, bookmark_values_for,
+    paint_brush_slider_preview, slider_bookmarks_for,
 };
 use layer_ui_kit::components::controls::{
     CanvasBarButtonDraw, ToolOptionsSlot, ToolbarButton, paint_canvas_bar_button,
@@ -256,14 +257,30 @@ impl ToolbarInteraction {
             let bookmarks = if numeric.same_rules(&tile.binding.numeric()) {
                 bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, tile.binding)
             } else { Vec::new() };
-            let change = self.brush_slider.begin(tile, numeric.clone(), context, event.pos, value, fill, geom, &bookmarks, &snap.settings.localization);
+            let spec = BrushSliderContactSpec {
+                tile,
+                numeric: numeric.clone(),
+                target: context,
+                pos: event.pos,
+                value,
+                fill,
+                geometry: geom,
+            };
+            let change = self.brush_slider.begin_contact(
+                spec,
+                event.source,
+                event.display_density,
+                false,
+                &bookmarks,
+                &snap.settings.localization,
+            );
             self.preview_serial = self.preview_serial.wrapping_add(1);
             let setting_id = bound.field.id;
             let contact_id = super::alloc_contact_id(super::STREAM_TOOLBAR_SLIDER);
             self.active_contact = Some((contact_id, setting_id));
             let initial = match change {
                 BrushSliderEvent::Updated { value: next, .. } => Some(next),
-                _ => Some(value),
+                _ => None,
             };
             let mut out = Update::consumed().with_capture().with_rebuild();
             let down_msg = AppIntent::from(ControlInput::down(
@@ -286,6 +303,7 @@ impl ToolbarInteraction {
                     return Some(out);
                 }
                 _ => {
+                    self.bump_rev();
                     out.push_intent(down_msg);
                 }
             }
@@ -1998,6 +2016,250 @@ mod tests {
             *cmd,
             DrawCmd::GlassPanel { rect, shape: ShapeKind::Squircle, .. } if rect != card
         )), "non-preview chrome glass panels must stay ShapeKind::Squircle");
+    }
+
+    #[test]
+    fn steer36_docked_brush_sliders_grab_zone_finger_relative_vs_snap_and_exact_pointer_at_two_densities() {
+        use ctk::{DisplayDensity, PointerSource, WindowChromeState};
+        use layer_ui::{ControlInput, PreferenceAction, PreferenceId, PreferenceValue, WorkspacePreset};
+
+        let densities = [
+            ("note10", DisplayDensity::from_android_dpi(401.0, 401.0, 2.625)),
+            ("desktop96", DisplayDensity::default()),
+        ];
+
+        let setup_vertical = |vp: [f32; 2], density: DisplayDensity, transparency_choice: u32, high_contrast: bool| {
+            let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [vp[0] as u32, vp[1] as u32], WorkspacePreset::Painter);
+            session.dispatch(UiAction::Preferences {
+                action: PreferenceAction::Edit { id: PreferenceId::Transparency, value: PreferenceValue::Choice(transparency_choice) },
+            }).unwrap();
+            session.dispatch(UiAction::SystemContrastChanged { high_contrast }).unwrap();
+            session.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 84.0 }).unwrap();
+            let snap_of = |s: &mut UiSession<crate::tests::DummyRenderer>| {
+                let all = UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() };
+                Arc::new(UiSnapshot::from_state(s.state(), all, 0).publish_session(s, all, 0))
+            };
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_reduced_motion(true);
+            host.set_window_chrome(WindowChromeState::default().with_display_density(density));
+            host.update_snapshot(snap_of(&mut session), 0);
+            host.build_scene(vp, 1.0, Some(true), 0);
+            let (rect, track_offset, numeric) = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                match host.latest_layout().parts.panel(*hit) {
+                    Some((_, PanelPart::Slider { id: SliderId::ToolbarSize(_), track_offset, vertical: true, numeric, .. })) => {
+                        Some((*r, track_offset, numeric.clone()))
+                    }
+                    _ => None,
+                }
+            }).expect("mounted vertical brush size rail");
+            let geom = BrushSliderGeometry::for_tile_hit(rect, track_offset.translate(rect.x, rect.y), true);
+            let fill = resolve_slider_fill_and_text(&numeric, session.state().brush.diameter).0;
+            let thumb = geom.thumb_rect_at(fill);
+            let cx = rect.x + rect.width * 0.5;
+            let knob_y = thumb.y + thumb.height * 0.5;
+            (session, host, numeric, geom, cx, knob_y)
+        };
+
+        let knob_along = |numeric: &layer_ui::NumericControl, geom: BrushSliderGeometry, value: f32| {
+            let fill = resolve_slider_fill_and_text(numeric, value).0;
+            let r = geom.thumb_rect_at(fill);
+            if geom.vertical { r.y + r.height * 0.5 } else { r.x + r.width * 0.5 }
+        };
+
+        let publish = |session: &mut UiSession<crate::tests::DummyRenderer>, host: &mut WorkspaceHost, vp: [f32; 2], now: u64| {
+            let all = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+            let snap = Arc::new(UiSnapshot::from_state(session.state(), all, 0).publish_session(session, all, 0));
+            host.update_snapshot(snap, now);
+            host.build_scene(vp, 1.0, Some(true), now)
+        };
+
+        for (d_name, density) in densities {
+            let px_4mm = density.mm_to_logical_px(4.0);
+            let px_12mm = density.mm_to_logical_px(12.0);
+            let px_2mm = density.mm_to_logical_px(2.0);
+
+            for (vp_name, vp, tr_choice, hc) in [
+                ("tablet_glass", [1024.0f32, 768.0], 2u32, false),
+                ("desktop_glass", [1440.0f32, 900.0], 2u32, false),
+                ("tablet_opaque", [1024.0f32, 768.0], 0u32, false),
+                ("tablet_hc", [1024.0f32, 768.0], 2u32, true),
+            ] {
+                let (mut session, mut host, numeric, geom, cx, knob_y) = setup_vertical(vp, density, tr_choice, hc);
+                let start_val = session.state().brush.diameter;
+                let press_pos = [cx, knob_y - px_4mm];
+                let down = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, press_pos, vp, 10));
+                for a in down.into_ui_actions() { session.dispatch(a).unwrap(); }
+                let _ = publish(&mut session, &mut host, vp, 12);
+                assert!(
+                    (session.state().brush.diameter - start_val).abs() < 1e-3,
+                    "{d_name}/{vp_name}: docked 4 mm finger press must keep value without jumping (got {}, start {start_val})",
+                    session.state().brush.diameter,
+                );
+                let drag_delta = 20.0_f32;
+                let move_pos = [cx, press_pos[1] - drag_delta];
+                let mv = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Move, move_pos, vp, 26));
+                let up = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, move_pos, vp, 42));
+                for a in mv.into_ui_actions().chain(up.into_ui_actions()) { session.dispatch(a).unwrap(); }
+                let moved_y = knob_along(&numeric, geom, session.state().brush.diameter);
+                assert!(
+                    (moved_y - (knob_y - drag_delta)).abs() <= 2.5,
+                    "{d_name}/{vp_name}: docked 4 mm finger drag must keep offset (moved_y={moved_y:.2}, expected {:.2}, finger={:.2})",
+                    knob_y - drag_delta,
+                    move_pos[1],
+                );
+
+                let (mut session, mut host, numeric, geom, cx, knob_y) = setup_vertical(vp, density, tr_choice, hc);
+                let press_pos = [cx, knob_y - px_12mm];
+                let down_acts: Vec<_> = host.dispatch_pointer(PointerEvent::touch(2, PointerPhase::Down, press_pos, vp, 10)).into_ui_actions().collect();
+                let down_cid = down_acts.iter().find_map(|a| match a {
+                    UiAction::Control { input: ControlInput::Down { id, .. } } => Some(*id),
+                    _ => None,
+                }).expect("docked ControlInput::Down");
+                for a in down_acts { session.dispatch(a).unwrap(); }
+                let built = publish(&mut session, &mut host, vp, 12);
+                assert!(built.panels.requested_toolbar_stamp, "{d_name}/{vp_name}: 12 mm finger press opens preview card");
+                let snapped_y = knob_along(&numeric, geom, session.state().brush.diameter);
+                assert!(
+                    (snapped_y - press_pos[1]).abs() <= 2.5,
+                    "{d_name}/{vp_name}: docked 12 mm finger press must snap under finger (snapped_y={snapped_y:.2}, press_y={:.2})",
+                    press_pos[1],
+                );
+                let move_pos = [cx, press_pos[1] + 18.0];
+                let mv_acts: Vec<_> = host.dispatch_pointer(PointerEvent::touch(2, PointerPhase::Move, move_pos, vp, 26)).into_ui_actions().collect();
+                let up_acts: Vec<_> = host.dispatch_pointer(PointerEvent::touch(2, PointerPhase::Up, move_pos, vp, 42)).into_ui_actions().collect();
+                assert!(mv_acts.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Move { id, .. } } if *id == down_cid)));
+                assert!(up_acts.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Up { id, .. } } if *id == down_cid)));
+                for a in mv_acts.into_iter().chain(up_acts) { session.dispatch(a).unwrap(); }
+                let followed_y = knob_along(&numeric, geom, session.state().brush.diameter);
+                assert!(
+                    (followed_y - move_pos[1]).abs() <= 2.5,
+                    "{d_name}/{vp_name}: docked 12 mm finger drag must follow with offset 0 (followed_y={followed_y:.2}, finger_y={:.2})",
+                    move_pos[1],
+                );
+
+                for (src_name, source) in [
+                    ("mouse", PointerSource::Mouse { button: MouseButton::Primary }),
+                    ("pen", PointerSource::Pen { tool_id: 5 }),
+                ] {
+                    for (dist_name, dist_px) in [("2mm", px_2mm), ("12mm", px_12mm)] {
+                        let (mut session, mut host, numeric, geom, cx, knob_y) = setup_vertical(vp, density, tr_choice, hc);
+                        let press_pos = [cx, knob_y - dist_px];
+                        let down = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, press_pos, vp, 10));
+                        for a in down.into_ui_actions() { session.dispatch(a).unwrap(); }
+                        let snapped_y = knob_along(&numeric, geom, session.state().brush.diameter);
+                        assert!(
+                            (snapped_y - press_pos[1]).abs() <= 2.5,
+                            "{d_name}/{vp_name}/{src_name}/{dist_name}: exact source must snap at press (snapped_y={snapped_y:.2}, press_y={:.2})",
+                            press_pos[1],
+                        );
+                        let move_pos = [cx, press_pos[1] - 18.0];
+                        let mv = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Move, move_pos, vp, 26));
+                        let up = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, move_pos, vp, 42));
+                        for a in mv.into_ui_actions().chain(up.into_ui_actions()) { session.dispatch(a).unwrap(); }
+                        let moved_y = knob_along(&numeric, geom, session.state().brush.diameter);
+                        assert!(
+                            (moved_y - move_pos[1]).abs() <= 2.5,
+                            "{d_name}/{vp_name}/{src_name}/{dist_name}: exact source must follow with offset 0 (moved_y={moved_y:.2}, target_y={:.2})",
+                            move_pos[1],
+                        );
+                    }
+                }
+            }
+
+            let setup_horizontal = |density: DisplayDensity, start_size: f32| {
+                let mut session = UiSession::blank_localized(
+                    TestRenderer, [1440, 900], Platform::Gtk, Localizer::shared(UiLanguage::English),
+                ).unwrap();
+                let mut layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
+                let panel = Panel::Commands;
+                let ids: Vec<_> = layout.panel(panel).unwrap().tiles().iter().map(|tile| tile.id).collect();
+                for id in ids { layout.remove_tool(panel, id).unwrap(); }
+                layout.insert_tools(panel, None, &[ToolbarControl::BrushSizeSlider, ToolbarControl::Color]).unwrap();
+                let capture = layer_ui::WorkspaceCapture::from_template(&layout).unwrap();
+                session.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
+                let _ = session.finish_workspace_startup();
+                session.set_host_attention(true);
+                session.dispatch(UiAction::SetToolSetting { id: "size".into(), value: start_size }).unwrap();
+                let all = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+                let snap = Arc::new(UiSnapshot::from_state(session.state(), all, 0).publish_session(&mut session, all, 0));
+                let vp = [1440.0f32, 900.0];
+                let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+                host.set_reduced_motion(true);
+                host.set_window_chrome(WindowChromeState::default().with_display_density(density));
+                host.update_snapshot(snap, 1);
+                host.build_scene(vp, 1.0, Some(false), 1);
+                let (rect, track_offset, numeric) = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                    host.latest_layout().parts.with_panel(*hit, |p, part| match part {
+                        PanelPart::Slider { id: SliderId::ToolbarSize(_), track_offset, vertical: false, numeric, .. } if p == panel => {
+                            Some((*r, *track_offset, numeric.clone()))
+                        }
+                        _ => None,
+                    }).flatten()
+                }).expect("horizontal docked brush rail");
+                let geom = BrushSliderGeometry::for_tile_hit(rect, track_offset.translate(rect.x, rect.y), false);
+                let cy = rect.y + rect.height * 0.5;
+                let knob_x = knob_along(&numeric, geom, session.state().brush.diameter);
+                (session, host, numeric, geom, cy, knob_x, vp)
+            };
+
+            let (mut session, mut host, numeric, geom, cy, knob_x, vp) = setup_horizontal(density, 10.0);
+            let start_val = session.state().brush.diameter;
+            let p4 = [knob_x + px_4mm, cy];
+            let d = host.dispatch_pointer(PointerEvent::touch(40, PointerPhase::Down, p4, vp, 10));
+            for a in d.into_ui_actions() { session.dispatch(a).unwrap(); }
+            assert!((session.state().brush.diameter - start_val).abs() < 1e-3, "{d_name}/horizontal: 4 mm finger press stays relative");
+            let m4 = [p4[0] + 18.0, cy];
+            let mv = host.dispatch_pointer(PointerEvent::touch(40, PointerPhase::Move, m4, vp, 26));
+            let up = host.dispatch_pointer(PointerEvent::touch(40, PointerPhase::Up, m4, vp, 42));
+            for a in mv.into_ui_actions().chain(up.into_ui_actions()) { session.dispatch(a).unwrap(); }
+            assert!((knob_along(&numeric, geom, session.state().brush.diameter) - (knob_x + 18.0)).abs() <= 2.5, "{d_name}/horizontal: 4 mm finger drag keeps offset");
+
+            let (mut session, mut host, numeric, geom, cy, knob_x, vp) = setup_horizontal(density, 10.0);
+            let p12 = [knob_x + px_12mm, cy];
+            let d = host.dispatch_pointer(PointerEvent::touch(41, PointerPhase::Down, p12, vp, 60));
+            for a in d.into_ui_actions() { session.dispatch(a).unwrap(); }
+            let snapped_x = knob_along(&numeric, geom, session.state().brush.diameter);
+            assert!((snapped_x - p12[0]).abs() <= 2.5, "{d_name}/horizontal: 12 mm finger press snaps (snapped_x={snapped_x:.2}, p12={:.2}, max_x={:.2})", p12[0], geom.travel_rect.max_x());
+            let m12 = [p12[0] + 14.0, cy];
+            let mv = host.dispatch_pointer(PointerEvent::touch(41, PointerPhase::Move, m12, vp, 76));
+            let up = host.dispatch_pointer(PointerEvent::touch(41, PointerPhase::Up, m12, vp, 92));
+            for a in mv.into_ui_actions().chain(up.into_ui_actions()) { session.dispatch(a).unwrap(); }
+            assert!((knob_along(&numeric, geom, session.state().brush.diameter) - m12[0]).abs() <= 2.5, "{d_name}/horizontal: 12 mm drag follows offset 0");
+
+            for (src_name, source) in [
+                ("mouse", PointerSource::Mouse { button: MouseButton::Primary }),
+                ("pen", PointerSource::Pen { tool_id: 9 }),
+            ] {
+                for (dist_name, dist_px) in [("2mm", px_2mm), ("12mm", px_12mm)] {
+                    let (mut session, mut host, numeric, geom, cy, knob_x, vp) = setup_horizontal(density, 10.0);
+                    let pt = [knob_x + dist_px, cy];
+                    let d = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, pt, vp, 10));
+                    for a in d.into_ui_actions() { session.dispatch(a).unwrap(); }
+                    let snapped_x = knob_along(&numeric, geom, session.state().brush.diameter);
+                    assert!((snapped_x - pt[0]).abs() <= 2.5, "{d_name}/horizontal/{src_name}/{dist_name}: exact snap");
+                    let u = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, pt, vp, 26));
+                    for a in u.into_ui_actions() { session.dispatch(a).unwrap(); }
+                }
+            }
+        }
+
+        let vp = [1440.0f32, 900.0];
+        let (mut session, mut host, numeric, geom, cx, knob_y) = setup_vertical(vp, DisplayDensity::default(), 2, false);
+        session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+        let _ = publish(&mut session, &mut host, vp, 5);
+        session.dispatch(UiAction::Invoke { command: CommandId::EditLastStroke }).unwrap();
+        assert!(session.command(CommandId::EditLastStroke).selected);
+        let _ = publish(&mut session, &mut host, vp, 6);
+        let px_12mm = DisplayDensity::default().mm_to_logical_px(12.0);
+        let press_pos = [cx, knob_y - px_12mm];
+        let move_pos = [cx, press_pos[1] - 16.0];
+        let d_acts: Vec<_> = host.dispatch_pointer(PointerEvent::touch(50, PointerPhase::Down, press_pos, vp, 10)).into_ui_actions().collect();
+        for a in d_acts { session.dispatch(a).unwrap(); }
+        let m_acts: Vec<_> = host.dispatch_pointer(PointerEvent::touch(50, PointerPhase::Move, move_pos, vp, 26)).into_ui_actions().collect();
+        let u_acts: Vec<_> = host.dispatch_pointer(PointerEvent::touch(50, PointerPhase::Up, move_pos, vp, 42)).into_ui_actions().collect();
+        for a in m_acts.into_iter().chain(u_acts) { session.dispatch(a).unwrap(); }
+        assert!((knob_along(&numeric, geom, session.state().brush.diameter) - move_pos[1]).abs() <= 2.5);
+        assert!(session.command(CommandId::EditLastStroke).selected);
     }
 
     #[derive(Default)]

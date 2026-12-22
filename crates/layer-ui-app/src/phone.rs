@@ -1220,7 +1220,11 @@ pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: PhonePart, ev: &Point
                 return ctk::LeafOffers::NONE;
             };
             let tap = snap.controls.resolve_phone_slider(index).and_then(|bound| {
-                bound.reset.map(|_| ctk::TapBinding::CONTROL.keyed(ctk::hash_key(("phone-slider", index, snap.brush.toolbar_context, snap.phone_turn_generation, bound.field.id))))
+                let value = ctx.state().phone.slider_optimistic[index].unwrap_or(bound.field.value);
+                let fill = resolve_slider_fill_and_text(&bound.field.numeric, value).0;
+                (bound.reset.is_some()
+                    && layouts[index].is_press_on_knob(&rest[index], fill, ev.source, ev.display_density, ev.pos))
+                    .then(|| ctk::TapBinding::CONTROL.keyed(ctk::hash_key(("phone-slider", index, snap.brush.toolbar_context, snap.phone_turn_generation, bound.field.id))))
             });
             ctk::LeafOffers { gestures: Some(GestureOffers::direct_surface()), tap }
         }
@@ -1554,6 +1558,7 @@ impl PhoneSlidersComponent {
                 return Update::ignored();
             }
             if event.is_double_click() && let Some(reset_ref) = bound.reset {
+                let _ = ctx.state_mut().phone.sliders.dismiss_peek(event.now_ns, reduced);
                 ctx.state_mut().phone.slider_optimistic[index] = None;
                 return Update::intent(AppIntent::from(ControlInput::double_tap(
                     reset_ref,
@@ -1566,13 +1571,25 @@ impl PhoneSlidersComponent {
             let fill = resolve_slider_fill_and_text(&numeric, value).0;
             let (rest, active) = (bounds_to_rect(phone.slider_rect(index)), bounds_to_rect(phone.slider_active_rect(index)));
             let strip = if active.is_empty() { rest } else { active };
+            let bookmarks = if numeric.same_rules(&bind.numeric()) {
+                layer_ui_kit::components::brush_slider::bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, bind)
+            } else { Vec::new() };
             let spec = BrushSliderContactSpec { tile, numeric, target: snap.brush.toolbar_context, pos: event.pos, value, fill, geometry: phone_slider_geometry_in(&phone, strip) };
             ctx.state_mut().phone.slider_held_lane = Some(ContactLane::of(event.source));
             let contact_id = crate::panels::alloc_contact_id(crate::panels::STREAM_PHONE_SLIDER);
             self.active_contact = Some((contact_id, setting_id, bound.reset));
-            ctx.state_mut().phone.sliders.begin_press(index, hit_kind, spec, event.now_ns, reduced);
+            let change = ctx.state_mut().phone.sliders.begin_press(
+                index, hit_kind, phone.sliders_peek, spec, event.source, event.display_density, &bookmarks, &snap.settings.localization, event.now_ns, reduced,
+            );
+            let initial = match change {
+                BrushSliderEvent::Updated { value: next, .. } => {
+                    ctx.state_mut().phone.slider_optimistic[index] = Some(next);
+                    Some(next)
+                }
+                _ => None,
+            };
             let mut out = Update::consumed().with_capture().with_rebuild();
-            out.push_intent(AppIntent::from(ControlInput::down(bound.edit, contact_id, snap.phone_turn_generation, phone_contact(setting_id, ContactPhase::Down, None))));
+            out.push_intent(AppIntent::from(ControlInput::down(bound.edit, contact_id, snap.phone_turn_generation, phone_contact(setting_id, ContactPhase::Down, initial))));
             return out;
         }
 
@@ -1588,9 +1605,14 @@ impl PhoneSlidersComponent {
                 ctx.state_mut().phone.slider_held_lane = None;
                 let dragged = matches!(ctx.state_mut().phone.sliders.move_pointer(event.pos), BrushSliderEvent::Updated { .. });
                 if !dragged && let Some((contact_id, setting_id, Some(reset_ref))) = contact && event.is_double_click() {
-                    let _ = ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, reduced);
+                    let release = ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, reduced);
+                    let _ = ctx.state_mut().phone.sliders.dismiss_peek(event.now_ns, reduced);
                     (ctx.state_mut().phone.slider_optimistic[idx], self.active_contact) = (None, None);
-                    let fallback = ControlInput::Up { id: contact_id, action: Box::new(phone_contact(setting_id, ContactPhase::Up, None)) };
+                    let fallback_value = match release {
+                        BrushSliderEvent::Updated { value, .. } => Some(value),
+                        _ => None,
+                    };
+                    let fallback = ControlInput::Up { id: contact_id, action: Box::new(phone_contact(setting_id, ContactPhase::Up, fallback_value)) };
                     return Update::intent(AppIntent::from(ControlInput::double_tap(
                         reset_ref, UiAction::ResetToolSetting { id: setting_id.into() }, Some(fallback),
                     ))).with_release().with_rebuild();

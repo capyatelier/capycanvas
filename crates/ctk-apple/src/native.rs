@@ -1,6 +1,6 @@
 use crate::shell::WindowState;
 use crate::layers::LayerTree;
-use ctk::DoubleClickPolicy;
+use ctk::{DisplayDensity, DoubleClickPolicy};
 #[cfg(target_os = "macos")]
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::services::{Completion, FileChoice, FileChooserRequest};
@@ -19,6 +19,9 @@ pub(crate) trait NativeWindow {
     fn window_state(&self) -> WindowState;
     fn double_click(&self) -> DoubleClickPolicy {
         DoubleClickPolicy::default()
+    }
+    fn display_density(&self) -> DisplayDensity {
+        DisplayDensity::DEFAULT
     }
     fn apply(&self, command: &ShellCmd);
     fn set_cursor(&self, icon: CursorIcon);

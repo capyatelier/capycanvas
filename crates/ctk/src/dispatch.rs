@@ -99,6 +99,7 @@ pub struct PointerEvent {
     pub now_ns: u64,
     pub policy: contact_gestures::Policy,
     pub double_click: DoubleClickPolicy,
+    pub display_density: crate::DisplayDensity,
     window_leave: bool,
     activation: Option<Activation>,
     container: Option<ContainerDrag>,
@@ -175,6 +176,7 @@ impl PointerEvent {
             device_ns: now_ns, gesture: None,
             now_ns, policy: contact_gestures::Policy::logical(1.),
             double_click: DoubleClickPolicy { interval_ns: DEFAULT_DOUBLE_CLICK_NS, distance: DEFAULT_DOUBLE_CLICK_DIST },
+            display_density: crate::DisplayDensity::DEFAULT,
             window_leave: false, activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None,
         }
     }
@@ -239,6 +241,11 @@ impl PointerEvent {
 
     pub const fn with_double_click(mut self, policy: DoubleClickPolicy) -> Self {
         self.double_click = policy;
+        self
+    }
+
+    pub const fn with_display_density(mut self, density: crate::DisplayDensity) -> Self {
+        self.display_density = density;
         self
     }
 
@@ -323,7 +330,7 @@ impl PointerEvent {
             modifiers: self.modifiers,
             press_grant: Cell::new(None),
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
-            policy: self.policy, double_click: self.double_click, window_leave: false,
+            policy: self.policy, double_click: self.double_click, display_density: self.display_density, window_leave: false,
             activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None,
         }
     }

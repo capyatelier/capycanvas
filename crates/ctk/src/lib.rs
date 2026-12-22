@@ -48,7 +48,7 @@ pub use component::{
     SliderGroup, SliderHit, controls_revision,
 };
 pub use coords::{
-    ControlLocal, OutputScale, PhysicalPx, Point, PopupLocal, TextScale, WindowLogical,
+    ControlLocal, DisplayDensity, OutputScale, PhysicalPx, Point, PopupLocal, TextScale, WindowLogical,
 };
 pub use dispatch::{
     CONTROL_DOUBLE_TAP_DIST, CaptureCursorPolicy, CaptureTransition, ContactArbiter, ContactDevice, ContactLane,

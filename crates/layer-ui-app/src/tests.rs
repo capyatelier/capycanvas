@@ -24743,10 +24743,14 @@ fn double_tap_rules_across_mounted_controls_curves_and_column_edge() {
         let slider_rect = |idx: usize| host.latest_layout().hits.iter().find_map(|(r, hit)| {
             matches!(host.latest_layout().parts.phone(*hit), Some(layer_ui_kit::components::header::phone::PhonePart::SliderTrack(i)) if i == idx).then_some(*r)
         });
+        let thumb_rect = |idx: usize| host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            matches!(host.latest_layout().parts.phone(*hit), Some(layer_ui_kit::components::header::phone::PhonePart::Slider(i)) if i == idx).then_some(*r)
+        });
         let r0 = slider_rect(0).expect("phone size slider track");
-        let r1 = slider_rect(1).expect("phone opacity slider track");
-        let p0 = [r0.x + r0.width * 0.5, r0.y + r0.height * 0.5];
-        let p1 = [r1.x + r1.width * 0.5, r1.y + r1.height * 0.5];
+        let k0 = thumb_rect(0).expect("phone size slider knob");
+        let k1 = thumb_rect(1).expect("phone opacity slider knob");
+        let p0 = [k0.x + k0.width * 0.5, k0.y + k0.height * 0.5];
+        let p1 = [k1.x + k1.width * 0.5, k1.y + k1.height * 0.5];
         let _ = tap(&mut host, finger, p0, vp, 10 * ms, 30 * ms);
         let (_, u_other) = tap(&mut host, finger, p1, vp, 80 * ms, 100 * ms);
         let is_any_reset = |a: &UiAction| {
@@ -24765,7 +24769,12 @@ fn double_tap_rules_across_mounted_controls_curves_and_column_edge() {
         let top = [r0.x + r0.width * 0.5, r0.y + 8.0];
         let bot = [r0.x + r0.width * 0.5, (r0.y + 8.0 + 90.0).min(r0.max_y() - 8.0)];
         let _ = tap(&mut host, finger, top, vp, 1_000 * ms, 1_020 * ms);
-        let (d_same, u_same) = tap(&mut host, finger2, bot, vp, 1_200 * ms, 1_450 * ms);
+        let (d_far, u_far) = tap(&mut host, finger2, bot, vp, 1_200 * ms, 1_250 * ms);
+        assert!(!d_far.iter().chain(&u_far).any(is_any_reset));
+        let knob_a = [k0.x + k0.width * 0.5, k0.y + k0.height * 0.5 - 4.0];
+        let knob_b = [k0.x + k0.width * 0.5, k0.y + k0.height * 0.5 + 4.0];
+        let _ = tap(&mut host, finger, knob_a, vp, 2_000 * ms, 2_020 * ms);
+        let (d_same, u_same) = tap(&mut host, finger2, knob_b, vp, 2_200 * ms, 2_450 * ms);
         assert!(d_same.iter().any(is_wrapped_reset));
         assert!(!u_same.iter().any(is_any_reset));
     }

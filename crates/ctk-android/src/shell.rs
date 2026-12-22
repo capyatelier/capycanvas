@@ -270,6 +270,7 @@ impl ShellState {
                 scale,
             ),
             screen: Some(ScreenMetrics { extent: physical, ppi: None }),
+            display_density: ctk::DisplayDensity::from_android_dpi(self.view.xdpi, self.view.ydpi, scale),
             ..ShellLayout::default()
         };
         let configure = SurfaceConfigure::from_layout(&layout, self.configure_serial, false, input_ns);

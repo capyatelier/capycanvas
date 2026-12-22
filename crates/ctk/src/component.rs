@@ -428,6 +428,7 @@ pub struct Components<C: Component> {
     dispatcher: InputDispatcher<C::Key>,
     gesture_policy: contact_gestures::Policy,
     double_click: DoubleClickPolicy,
+    display_density: crate::DisplayDensity,
     gestures: [Option<gestures::MountedContacts<C>>; ContactLane::COUNT],
     captions: [Option<gestures::CaptionHandle>; ContactLane::COUNT],
     arbiter: ContactArbiter,
@@ -449,7 +450,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true, reconcile_repaint: false, corner_curve,
         }
@@ -466,6 +467,10 @@ impl<C: Component> Components<C> {
     pub fn double_click_policy(&self) -> DoubleClickPolicy { self.double_click }
 
     pub fn set_double_click_policy(&mut self, policy: DoubleClickPolicy) { self.double_click = policy; }
+
+    pub fn display_density(&self) -> crate::DisplayDensity { self.display_density }
+
+    pub fn set_display_density(&mut self, density: crate::DisplayDensity) { self.display_density = density; }
 
     pub fn clear_double_click(&mut self) { self.interaction.clicks.clear(); }
 
@@ -1331,7 +1336,7 @@ impl<C: Component> Components<C> {
         event: PointerEvent, hit: Option<ComponentHit<C>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
-        let event = event.with_policy(self.gesture_policy).with_double_click(self.double_click);
+        let event = event.with_policy(self.gesture_policy).with_double_click(self.double_click).with_display_density(self.display_density);
         if let Some(drained) = self.consume_drained_tap(&event) { self.sync_contact(lane); return drained; }
         let raw = (event.source, event.phase, event.pos, event.device_ns);
         let out = match self.observe_raw_tap(ctx, event, hit.as_ref()) {
@@ -1470,7 +1475,7 @@ impl<C: Component> Components<C> {
         event: PointerEvent, hit: Option<ComponentHit<C>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
-        let event = event.with_policy(self.gesture_policy).with_double_click(self.double_click);
+        let event = event.with_policy(self.gesture_policy).with_double_click(self.double_click).with_display_density(self.display_density);
         let is_down = event.phase == PointerPhase::Down;
         let prev_focused = self.focus.focused();
         let prev_takes_text = self.focus.focused_takes_text();

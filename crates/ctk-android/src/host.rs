@@ -62,6 +62,8 @@ impl Drop for NativeWindow {
 pub(crate) struct ViewState {
     pub(crate) physical: [u32; 2],
     pub(crate) density: f32,
+    pub(crate) xdpi: f32,
+    pub(crate) ydpi: f32,
     pub(crate) smallest_display_dp: f32,
     pub(crate) refresh_hz: f32,
     pub(crate) visible: bool,
@@ -714,6 +716,8 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeConfigure(
     width: jint,
     height: jint,
     density: jfloat,
+    xdpi: jfloat,
+    ydpi: jfloat,
     smallest_display_dp: jfloat,
     refresh_hz: jfloat,
     visible: jboolean,
@@ -730,6 +734,8 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeConfigure(
                 view.physical = [width as u32, height as u32];
             }
             view.density = density;
+            view.xdpi = xdpi;
+            view.ydpi = ydpi;
             view.smallest_display_dp = smallest_display_dp;
             view.refresh_hz = refresh_hz;
             view.visible = visible != 0;

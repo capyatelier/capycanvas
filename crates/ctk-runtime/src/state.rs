@@ -7,7 +7,7 @@ use crate::services::DropInput;
 pub use ctk_loop::{ChannelSender, channel};
 use arc_swap::ArcSwap;
 use ctk::{
-    CompositorMotionState, DirectScrollTarget, DoubleClickPolicy, ImeCursorState, ImeEvent,
+    CompositorMotionState, DirectScrollTarget, DisplayDensity, DoubleClickPolicy, ImeCursorState, ImeEvent,
     KeyModifiers, PointerPhase, PointerSource, PressGrant, ScrollAreaKey,
     ScrollFlingAnim, TiledEdges, WindowCapabilities, WindowChromeState, WindowConventions, WindowInsets, select_scrollable_index,
 };
@@ -138,6 +138,7 @@ pub struct ShellLayout {
     pub conventions: WindowConventions,
     pub capabilities: WindowCapabilities,
     pub double_click: DoubleClickPolicy,
+    pub display_density: DisplayDensity,
     pub activated: bool,
     pub configured: bool,
     pub insets: WindowInsets,
@@ -161,6 +162,7 @@ impl ShellLayout {
         )
         .with_conventions(self.conventions)
         .with_double_click(self.double_click)
+        .with_display_density(self.display_density)
         .with_insets(self.insets)
     }
 
@@ -183,6 +185,7 @@ impl Default for ShellLayout {
             conventions: WindowConventions::default(),
             capabilities: WindowCapabilities::default(),
             double_click: DoubleClickPolicy::default(),
+            display_density: DisplayDensity::DEFAULT,
             activated: false,
             configured: false,
             insets: WindowInsets::default(),

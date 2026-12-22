@@ -429,6 +429,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
     {
         let changed = self.window_chrome.set_chrome(chrome);
         components.set_double_click_policy(chrome.double_click);
+        components.set_display_density(chrome.display_density);
         if changed {
             let (hk, wc) = (&self.header_key, &self.window_controls);
             components.clear_interaction_if(|k, t| {
@@ -1007,7 +1008,10 @@ where
         }
         PointerAdmission::Allow => {}
     }
-    let event = event.with_policy(components.gesture_policy()).with_double_click(components.double_click_policy());
+    let event = event
+        .with_policy(components.gesture_policy())
+        .with_double_click(components.double_click_policy())
+        .with_display_density(components.display_density());
     let lane = ContactLane::of(event.source);
     let preserve_pointer_chrome = components.is_background_touch(&event);
     let down = event.phase == PointerPhase::Down;

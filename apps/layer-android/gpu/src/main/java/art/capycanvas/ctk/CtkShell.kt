@@ -330,6 +330,8 @@ object CtkShell {
         private var lastPublishedHeight = 0
         private var lastPublishedRotation = -1
         private var lastPublishedDensity = 0f
+        private var lastPublishedXdpi = 0f
+        private var lastPublishedYdpi = 0f
         private var lastPublishedRefreshHz = 0f
         private var pendingDisplayCheck = false
         private var transformListening = false
@@ -425,17 +427,24 @@ object CtkShell {
             lastPublishedHeight = 0
             lastPublishedRotation = -1
             lastPublishedDensity = 0f
+            lastPublishedXdpi = 0f
+            lastPublishedYdpi = 0f
             lastPublishedRefreshHz = 0f
-            val current = nativeConfigure(presence, 0, 0, resources.displayMetrics.density, smallestDisplayDp(this), display?.refreshRate ?: 60f, false, lastTransformHint, lastRotation)
+            val metrics = resources.displayMetrics
+            val current = nativeConfigure(presence, 0, 0, metrics.density, metrics.xdpi, metrics.ydpi, smallestDisplayDp(this), display?.refreshRate ?: 60f, false, lastTransformHint, lastRotation)
             if (current) layers?.let { detached -> SurfaceControl.Transaction().apply { detached.forEach { reparent(it, null) } }.apply() }
         }
 
         private fun configure(w: Int, h: Int, transformHint: Int, rotation: Int) {
             if (!surfaceAlive || w <= 0 || h <= 0) return
-            val density = resources.displayMetrics.density
+            val metrics = resources.displayMetrics
+            val density = metrics.density
+            val xdpi = metrics.xdpi
+            val ydpi = metrics.ydpi
             val refreshHz = display?.refreshRate ?: 60f
             if (w == lastPublishedWidth && h == lastPublishedHeight && rotation == lastPublishedRotation
-                && transformHint == lastTransformHint && density == lastPublishedDensity && refreshHz == lastPublishedRefreshHz
+                && transformHint == lastTransformHint && density == lastPublishedDensity
+                && xdpi == lastPublishedXdpi && ydpi == lastPublishedYdpi && refreshHz == lastPublishedRefreshHz
             ) {
                 return
             }
@@ -443,10 +452,12 @@ object CtkShell {
             lastPublishedHeight = h
             lastPublishedRotation = rotation
             lastPublishedDensity = density
+            lastPublishedXdpi = xdpi
+            lastPublishedYdpi = ydpi
             lastPublishedRefreshHz = refreshHz
             lastTransformHint = transformHint
             lastRotation = rotation
-            nativeConfigure(presence, w, h, density, smallestDisplayDp(this), refreshHz, true, transformHint, rotation)
+            nativeConfigure(presence, w, h, density, xdpi, ydpi, smallestDisplayDp(this), refreshHz, true, transformHint, rotation)
         }
 
         private fun listenForTransform() {
@@ -890,7 +901,7 @@ object CtkShell {
     }
 
     @JvmStatic private external fun nativeAttach(surfaces: Array<Surface>)
-    @JvmStatic private external fun nativeConfigure(presence: Int, width: Int, height: Int, density: Float, smallestDisplayDp: Float, refreshHz: Float, visible: Boolean, transformHint: Int, rotation: Int): Boolean
+    @JvmStatic private external fun nativeConfigure(presence: Int, width: Int, height: Int, density: Float, xdpi: Float, ydpi: Float, smallestDisplayDp: Float, refreshHz: Float, visible: Boolean, transformHint: Int, rotation: Int): Boolean
     @JvmStatic private external fun nativeMotion(event: MotionEvent, predicted: Boolean, predictionAvailable: Boolean)
     @JvmStatic private external fun nativeDrag(action: Int, x: Float, y: Float, mimeTypes: Array<String>): Boolean
     @JvmStatic private external fun nativeAccessibilityNode(view: View, virtualViewId: Int): AccessibilityNodeInfo?

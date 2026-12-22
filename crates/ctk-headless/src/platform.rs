@@ -666,6 +666,7 @@ impl ShellBridge {
             conventions: ctk::WindowConventions::default(),
             capabilities: WindowCapabilities::default(),
             double_click: ctk::DoubleClickPolicy::default(),
+            display_density: ctk::DisplayDensity::DEFAULT,
             activated: self.window.activated,
             configured: self.window.configured,
             insets: self.window.insets,

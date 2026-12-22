@@ -1291,6 +1291,18 @@ impl NativeWindow for UIKitWindow {
         unsafe { self.view.traitCollection().displayScale() }.max(1.0)
     }
 
+    fn display_density(&self) -> ctk::DisplayDensity {
+        let idiom = DeviceIdiom::resolve(
+            device_idiom(unsafe { self.view.traitCollection().userInterfaceIdiom() }),
+            device_idiom(UIDevice::currentDevice(self.view.mtm()).userInterfaceIdiom()),
+        );
+        let ppi = match idiom {
+            DeviceIdiom::Pad => ctk::DisplayDensity::IOS_PAD_LOGICAL_PPI,
+            _ => ctk::DisplayDensity::IOS_PHONE_LOGICAL_PPI,
+        };
+        ctk::DisplayDensity::from_logical_ppi(ppi)
+    }
+
     fn window_state(&self) -> WindowState {
         let safe = self.view.safeAreaInsets();
         let bounds = self.view.bounds();

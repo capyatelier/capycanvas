@@ -561,6 +561,7 @@ impl WebShell {
             configured: true,
             rotation: self.rotation,
             screen: crate::browser::screen_metrics(self.scale),
+            display_density: ctk::DisplayDensity::from_logical_ppi(ctk::DisplayDensity::WEB_LOGICAL_PPI),
             ..ShellLayout::default()
         };
         self.input.link.publish_layout(layout, self.serial, false, now_ns());

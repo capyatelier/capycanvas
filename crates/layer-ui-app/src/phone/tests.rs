@@ -468,13 +468,18 @@ fn edge_sliders_relative_scrub_tap_peek_dismissal_and_keyboard() {
         let peek_pt = [track.x + track.width * 0.5, track.y + 4.0];
         let peek_acts = h.tap(peek_pt);
         h.apply(peek_acts);
-        assert!((h.snap.brush.brush.diameter - initial_diameter).abs() < 0.01, "track tap peek must not change diameter");
-        let due = h.host.next_timer_ns().expect("tap peek hold timer scheduled");
-        assert!(due >= h.now && due <= h.now + PHONE_SLIDER_PEEK_HOLD_NS + 100 * MS);
-        h.now = due + MS;
-        let _ = h.host.tick_timers(h.now);
-        let _ = h.frame();
-        assert!(h.host.next_timer_ns().is_none(), "tap peek clears cleanly after hold deadline");
+        if h.layout().sliders_peek {
+            assert!((h.snap.brush.brush.diameter - initial_diameter).abs() < 0.01, "track tap peek must not change diameter");
+            let due = h.host.next_timer_ns().expect("tap peek hold timer scheduled");
+            assert!(due >= h.now && due <= h.now + PHONE_SLIDER_PEEK_HOLD_NS + 100 * MS);
+            h.now = due + MS;
+            let _ = h.host.tick_timers(h.now);
+            let _ = h.frame();
+            assert!(h.host.next_timer_ns().is_none(), "tap peek clears cleanly after hold deadline");
+        } else {
+            assert!(h.snap.brush.brush.diameter > initial_diameter, "always-visible landscape rail track tap snaps immediately");
+            h.apply([UiAction::SetToolSetting { id: "size".into(), value: initial_diameter }]);
+        }
 
         let start = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size thumb hit"));
         let down_acts: Vec<_> = h.touch(50, PointerPhase::Down, start, 2).into_ui_actions().collect();
@@ -9104,4 +9109,675 @@ fn a_submenu_regrab_during_its_return_starts_from_the_shown_page_and_a_slow_nudg
     swipe.track.pointer(&spec, &touch(PointerPhase::Move, 210.0, 184), 210.0, false);
     swipe.track.pointer(&spec, &touch(PointerPhase::Up, 210.0, 192), 210.0, false);
     assert_ne!(swipe.track.committed(), Some(true), "a slow 10 pt nudge does not go back");
+}
+
+#[test]
+fn steer36_phone_edge_sliders_grab_zone_finger_relative_vs_snap_and_exact_pointer_at_two_densities() {
+    use ctk::{DisplayDensity, WindowChromeState};
+    use layer_ui::{ControlInput, PreferenceAction, PreferenceId, PreferenceValue};
+
+    let densities = [
+        ("note10", DisplayDensity::from_android_dpi(401.0, 401.0, 2.625)),
+        ("desktop96", DisplayDensity::default()),
+    ];
+    let themes = [
+        ("glass", 2u32, false),
+        ("opaque", 0u32, false),
+        ("high_contrast", 2u32, true),
+    ];
+
+    let setup = |density: DisplayDensity, transparency_choice: u32, high_contrast: bool| {
+        let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+        h.host.set_window_chrome(
+            WindowChromeState::from_flags(false, false, Default::default(), Default::default())
+                .with_display_density(density),
+        );
+        h.apply([
+            UiAction::Preferences {
+                action: PreferenceAction::Edit {
+                    id: PreferenceId::Transparency,
+                    value: PreferenceValue::Choice(transparency_choice),
+                },
+            },
+            UiAction::SystemContrastChanged { high_contrast },
+            UiAction::SetToolSetting { id: "size".into(), value: 84.0 },
+        ]);
+        let numeric = h.snap.controls.resolve_phone_slider(0).expect("size rail").field.numeric.clone();
+        let geom = layer_ui_kit::components::header::phone::phone_slider_geometry(&h.layout(), 0);
+        let fill = crate::panel_ctx::resolve_slider_fill_and_text(&numeric, h.snap.brush.brush.diameter).0;
+        let thumb = geom.thumb_rect_at(fill);
+        let track = h.part_rect(PhonePart::SliderTrack(0)).expect("size rail track");
+        let press_x = track.x + track.width * 0.5;
+        let knob_y = thumb.y + thumb.height * 0.5;
+        (h, numeric, geom, press_x, knob_y)
+    };
+
+    let knob_y_for = |numeric: &layer_ui::NumericControl, geom: layer_ui_kit::components::brush_slider::BrushSliderGeometry, value: f32| {
+        let fill = crate::panel_ctx::resolve_slider_fill_and_text(numeric, value).0;
+        let r = geom.thumb_rect_at(fill);
+        r.y + r.height * 0.5
+    };
+
+    for (d_name, density) in densities {
+        let px_4mm = density.mm_to_logical_px(4.0);
+        let px_12mm = density.mm_to_logical_px(12.0);
+        let px_2mm = density.mm_to_logical_px(2.0);
+        assert!(px_4mm < density.mm_to_logical_px(5.0) && px_12mm > density.mm_to_logical_px(5.0));
+
+        for (t_name, tr_choice, hc) in themes {
+            let (mut h, numeric, geom, press_x, knob_y) = setup(density, tr_choice, hc);
+            let start_val = h.snap.brush.brush.diameter;
+            let press_pos = [press_x, knob_y - px_4mm];
+            let down: Vec<_> = h.touch(10, PointerPhase::Down, press_pos, 2).into_ui_actions().collect();
+            h.apply(down);
+            assert!(
+                (h.snap.brush.brush.diameter - start_val).abs() < 1e-3,
+                "{d_name}/{t_name}: finger press at 4 mm must stay relative without jumping (got {}, start {start_val})",
+                h.snap.brush.brush.diameter,
+            );
+            let drag_delta = 20.0_f32;
+            let move_pos = [press_x, press_pos[1] - drag_delta];
+            let mv: Vec<_> = h.touch(10, PointerPhase::Move, move_pos, 16).into_ui_actions().collect();
+            let up: Vec<_> = h.touch(10, PointerPhase::Up, move_pos, 16).into_ui_actions().collect();
+            h.apply(mv.into_iter().chain(up));
+            let moved_knob_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+            assert!(
+                (moved_knob_y - (knob_y - drag_delta)).abs() <= 2.5,
+                "{d_name}/{t_name}: 4 mm finger drag must keep offset (moved_knob_y={moved_knob_y:.2}, expected {:.2}, finger={:.2})",
+                knob_y - drag_delta,
+                move_pos[1],
+            );
+
+            let (mut h, numeric, geom, press_x, knob_y) = setup(density, tr_choice, hc);
+            let peek_pt = [press_x, geom.travel_rect.y + 4.0];
+            let peek_acts = h.tap(peek_pt);
+            h.apply(peek_acts);
+            assert!(h.host.next_timer_ns().is_some(), "{d_name}/{t_name}: initial track tap reveals rail");
+            let press_pos = [press_x, knob_y - px_12mm];
+            let down: Vec<_> = h.touch(11, PointerPhase::Down, press_pos, 2).into_ui_actions().collect();
+            let down_cid = down.iter().find_map(|a| match a {
+                UiAction::Control { input: ControlInput::Down { id, .. } } => Some(*id),
+                _ => None,
+            }).expect("ControlInput::Down on 12 mm press");
+            let built_during_press = h.frame();
+            assert!(built_during_press.panels.requested_toolbar_stamp, "{d_name}/{t_name}: 12 mm finger press opens preview bubble");
+            h.apply(down);
+            let snapped_knob_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+            assert!(
+                (snapped_knob_y - press_pos[1]).abs() <= 2.5,
+                "{d_name}/{t_name}: revealed 12 mm finger press must snap knob under finger (snapped_y={snapped_knob_y:.2}, press_y={:.2})",
+                press_pos[1],
+            );
+            let move_pos = [press_x, press_pos[1] + 18.0];
+            let mv: Vec<_> = h.touch(11, PointerPhase::Move, move_pos, 16).into_ui_actions().collect();
+            let up: Vec<_> = h.touch(11, PointerPhase::Up, move_pos, 16).into_ui_actions().collect();
+            assert!(mv.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Move { id, .. } } if *id == down_cid)));
+            assert!(up.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Up { id, .. } } if *id == down_cid)));
+            h.apply(mv.into_iter().chain(up));
+            let followed_knob_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+            assert!(
+                (followed_knob_y - move_pos[1]).abs() <= 2.5,
+                "{d_name}/{t_name}: after 12 mm snap, finger drag must follow with offset 0 (knob_y={followed_knob_y:.2}, finger_y={:.2})",
+                move_pos[1],
+            );
+
+            for (src_name, source) in [
+                ("mouse", PointerSource::Mouse { button: MouseButton::Primary }),
+                ("pen", PointerSource::Pen { tool_id: 7 }),
+            ] {
+                for (dist_name, dist_px) in [("2mm", px_2mm), ("12mm", px_12mm)] {
+                    let (mut h, numeric, geom, press_x, knob_y) = setup(density, tr_choice, hc);
+                    let press_pos = [press_x, knob_y - dist_px];
+                    h.now += 2 * MS;
+                    let ev_down = PointerEvent::from_source(source, PointerPhase::Down, press_pos, h.viewport, h.now).with_device_ns(h.now);
+                    let down: Vec<_> = h.host.dispatch_pointer(ev_down).into_ui_actions().collect();
+                    h.apply(down);
+                    let snapped_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+                    assert!(
+                        (snapped_y - press_pos[1]).abs() <= 2.5,
+                        "{d_name}/{t_name}/{src_name}/{dist_name}: exact source must snap at press (snapped_y={snapped_y:.2}, press_y={:.2})",
+                        press_pos[1],
+                    );
+                    let move_pos = [press_x, press_pos[1] - 18.0];
+                    h.now += 16 * MS;
+                    let ev_mv = PointerEvent::from_source(source, PointerPhase::Move, move_pos, h.viewport, h.now).with_device_ns(h.now);
+                    let mv: Vec<_> = h.host.dispatch_pointer(ev_mv).into_ui_actions().collect();
+                    h.now += 16 * MS;
+                    let ev_up = PointerEvent::from_source(source, PointerPhase::Up, move_pos, h.viewport, h.now).with_device_ns(h.now);
+                    let up: Vec<_> = h.host.dispatch_pointer(ev_up).into_ui_actions().collect();
+                    h.apply(mv.into_iter().chain(up));
+                    let moved_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+                    assert!(
+                        (moved_y - move_pos[1]).abs() <= 2.5,
+                        "{d_name}/{t_name}/{src_name}/{dist_name}: exact source must follow with offset 0 (moved_y={moved_y:.2}, target_y={:.2})",
+                        move_pos[1],
+                    );
+                }
+            }
+        }
+
+        for (label, source_pair, dist_px, reveal_first) in [
+            ("touch_inside_5mm", (PointerSource::Touch { id: 21 }, PointerSource::Touch { id: 22 }), px_2mm, false),
+            ("touch_revealed_inside_5mm", (PointerSource::Touch { id: 23 }, PointerSource::Touch { id: 24 }), px_2mm, true),
+            ("mouse_on_knob", (PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Mouse { button: MouseButton::Primary }), 0.0, false),
+            ("pen_on_knob", (PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }), 0.0, false),
+        ] {
+            let (mut h, _, geom, press_x, knob_y) = setup(density, 2, false);
+            if reveal_first {
+                let peek_acts = h.tap([press_x, geom.travel_rect.y + 4.0]);
+                h.apply(peek_acts);
+                h.now += 600 * MS;
+            }
+            let default_size = {
+                let mut ref_h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+                ref_h.apply([UiAction::ResetToolSetting { id: "size".into() }]);
+                ref_h.snap.brush.brush.diameter
+            };
+            assert!((h.snap.brush.brush.diameter - default_size).abs() > 1.0);
+            let pt = [press_x, knob_y - dist_px];
+            h.now += 2 * MS;
+            let t1_d: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source_pair.0, PointerPhase::Down, pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+            h.now += 16 * MS;
+            let t1_u: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source_pair.0, PointerPhase::Up, pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+            h.apply(t1_d.into_iter().chain(t1_u));
+            h.now += 80 * MS;
+            let t2_d: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source_pair.1, PointerPhase::Down, pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+            h.now += 16 * MS;
+            let t2_u: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source_pair.1, PointerPhase::Up, pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+            h.apply(t2_d.into_iter().chain(t2_u));
+            assert!(
+                (h.snap.brush.brush.diameter - default_size).abs() < 1e-2,
+                "{d_name}/{label}: double-tap reset must restore default size {default_size}, got {}",
+                h.snap.brush.brush.diameter,
+            );
+            assert!(
+                h.host.next_timer_ns().is_none(),
+                "{d_name}/{label}: double-tap reset must dismiss peek timer",
+            );
+            assert!(
+                !h.frame().panels.requested_toolbar_stamp,
+                "{d_name}/{label}: double-tap reset must dismiss preview bubble",
+            );
+        }
+
+        let (mut h, _, geom, press_x, knob_y) = setup(density, 2, false);
+        let peek_acts = h.tap([press_x, geom.travel_rect.y + 4.0]);
+        h.apply(peek_acts);
+        let start_val = h.snap.brush.brush.diameter;
+        let pt = [press_x, knob_y - px_12mm];
+        let down: Vec<_> = h.touch(31, PointerPhase::Down, pt, 2).into_ui_actions().collect();
+        let cancel: Vec<_> = h.touch(31, PointerPhase::Cancel, pt, 8).into_ui_actions().collect();
+        assert!(cancel.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Cancel { .. } })));
+        assert!(!cancel.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Up { .. } })));
+        h.apply(down.into_iter().chain(cancel));
+        assert!(
+            (h.snap.brush.brush.diameter - start_val).abs() < 1e-3,
+            "{d_name}: cancel after 12 mm snap must restore start value {start_val}, got {}",
+            h.snap.brush.brush.diameter,
+        );
+    }
+}
+
+#[test]
+fn steer36_hidden_phone_rail_finger_tap_peeks_and_drag_snaps_past_slop() {
+    use ctk::{DisplayDensity, WindowChromeState};
+    use layer_ui::ControlInput;
+
+    let densities = [
+        ("note10", DisplayDensity::from_android_dpi(401.0, 401.0, 2.625)),
+        ("desktop96", DisplayDensity::default()),
+    ];
+    let knob_y_for = |numeric: &layer_ui::NumericControl, geom: layer_ui_kit::components::brush_slider::BrushSliderGeometry, value: f32| {
+        let fill = crate::panel_ctx::resolve_slider_fill_and_text(numeric, value).0;
+        let r = geom.thumb_rect_at(fill);
+        r.y + r.height * 0.5
+    };
+    let setup = |density: DisplayDensity| {
+        let mut h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+        h.host.set_window_chrome(
+            WindowChromeState::from_flags(false, false, Default::default(), Default::default())
+                .with_display_density(density),
+        );
+        h.apply([UiAction::SetToolSetting { id: "size".into(), value: 84.0 }]);
+        let numeric = h.snap.controls.resolve_phone_slider(0).expect("size rail").field.numeric.clone();
+        let geom = layer_ui_kit::components::header::phone::phone_slider_geometry(&h.layout(), 0);
+        let knob_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+        let track = h.part_rect(PhonePart::SliderTrack(0)).expect("size rail track");
+        let press_x = track.x + track.width * 0.5;
+        (h, numeric, geom, press_x, knob_y)
+    };
+
+    for (d_name, density) in densities {
+        let px_15mm = density.mm_to_logical_px(15.0);
+
+        let (mut h, _, _, press_x, knob_y) = setup(density);
+        let start_val = h.snap.brush.brush.diameter;
+        let tap_pt = [press_x, knob_y - px_15mm];
+        let tap_d: Vec<_> = h.touch(61, PointerPhase::Down, tap_pt, 2).into_ui_actions().collect();
+        let tap_u: Vec<_> = h.touch(61, PointerPhase::Up, tap_pt, 16).into_ui_actions().collect();
+        h.apply(tap_d.into_iter().chain(tap_u));
+        assert!(
+            (h.snap.brush.brush.diameter - start_val).abs() < 1e-3,
+            "{d_name}: hidden rail finger tap 15 mm away must leave diameter unchanged (got {}, start {start_val})",
+            h.snap.brush.brush.diameter,
+        );
+        assert!(h.host.next_timer_ns().is_some(), "{d_name}: hidden rail finger tap 15 mm away must arm peek timer");
+        assert!(h.frame().panels.requested_toolbar_stamp, "{d_name}: hidden rail finger tap 15 mm away must reveal preview");
+
+        let (mut h, numeric, geom, press_x, knob_y) = setup(density);
+        let start_val = h.snap.brush.brush.diameter;
+        let press_pt = [press_x, knob_y - px_15mm];
+        let down: Vec<_> = h.touch(62, PointerPhase::Down, press_pt, 2).into_ui_actions().collect();
+        let down_cid = down.iter().find_map(|a| match a {
+            UiAction::Control { input: ControlInput::Down { id, .. } } => Some(*id),
+            _ => None,
+        }).expect("ControlInput::Down on hidden 15 mm press");
+        h.apply(down);
+        assert!(
+            (h.snap.brush.brush.diameter - start_val).abs() < 1e-3,
+            "{d_name}: hidden rail 15 mm finger Down must not jump value before drag slop (got {}, start {start_val})",
+            h.snap.brush.brush.diameter,
+        );
+
+        let sub_slop = [press_x, press_pt[1] + 1.5];
+        let mv_sub: Vec<_> = h.touch(62, PointerPhase::Move, sub_slop, 10).into_ui_actions().collect();
+        h.apply(mv_sub);
+        assert!(
+            (h.snap.brush.brush.diameter - start_val).abs() < 1e-3,
+            "{d_name}: hidden rail 15 mm move within slop must not change value yet",
+        );
+
+        let drag_1 = [press_x, press_pt[1] + 12.0];
+        let mv_1: Vec<_> = h.touch(62, PointerPhase::Move, drag_1, 16).into_ui_actions().collect();
+        assert!(mv_1.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Move { id, .. } } if *id == down_cid)));
+        h.apply(mv_1);
+        let snapped_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+        assert!(
+            (snapped_y - drag_1[1]).abs() <= 2.5,
+            "{d_name}: hidden rail 15 mm drag past slop must snap knob under finger (snapped_y={snapped_y:.2}, finger_y={:.2})",
+            drag_1[1],
+        );
+
+        let drag_2 = [press_x, press_pt[1] + 28.0];
+        let mv_2: Vec<_> = h.touch(62, PointerPhase::Move, drag_2, 16).into_ui_actions().collect();
+        let up: Vec<_> = h.touch(62, PointerPhase::Up, drag_2, 16).into_ui_actions().collect();
+        assert!(up.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Up { id, .. } } if *id == down_cid)));
+        h.apply(mv_2.into_iter().chain(up));
+        let followed_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+        assert!(
+            (followed_y - drag_2[1]).abs() <= 2.5,
+            "{d_name}: hidden rail 15 mm drag must continue following with offset 0 (followed_y={followed_y:.2}, finger_y={:.2})",
+            drag_2[1],
+        );
+    }
+}
+
+#[test]
+fn steer36_landscape_phone_rail_snaps_at_press_without_waiting_for_peek() {
+    use ctk::{DisplayDensity, WindowChromeState};
+    use layer_ui::{ControlInput, PreferenceAction, PreferenceId, PreferenceValue};
+
+    let densities = [
+        ("note10", DisplayDensity::from_android_dpi(401.0, 401.0, 2.625)),
+        ("desktop96", DisplayDensity::default()),
+    ];
+    let themes = [
+        ("glass", 2u32, false),
+        ("opaque", 0u32, false),
+        ("high_contrast", 2u32, true),
+    ];
+
+    let knob_y_for = |numeric: &layer_ui::NumericControl, geom: layer_ui_kit::components::brush_slider::BrushSliderGeometry, value: f32| {
+        let fill = crate::panel_ctx::resolve_slider_fill_and_text(numeric, value).0;
+        let r = geom.thumb_rect_at(fill);
+        r.y + r.height * 0.5
+    };
+    let setup = |density: DisplayDensity, transparency_choice: u32, high_contrast: bool| {
+        let mut h = PhoneHarness::new(Platform::Android, [869.0, 411.0], 1.0, WorkspacePreset::Painter);
+        h.host.set_window_chrome(
+            WindowChromeState::from_flags(false, false, Default::default(), Default::default())
+                .with_display_density(density),
+        );
+        h.apply([
+            UiAction::Preferences {
+                action: PreferenceAction::Edit {
+                    id: PreferenceId::Transparency,
+                    value: PreferenceValue::Choice(transparency_choice),
+                },
+            },
+            UiAction::SystemContrastChanged { high_contrast },
+            UiAction::SetToolSetting { id: "size".into(), value: 12.0 },
+        ]);
+        assert!(!h.layout().sliders_peek, "landscape phone rails must not rest peeking");
+        let numeric = h.snap.controls.resolve_phone_slider(0).expect("landscape size rail").field.numeric.clone();
+        let geom = layer_ui_kit::components::header::phone::phone_slider_geometry(&h.layout(), 0);
+        let knob_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+        let track = h.part_rect(PhonePart::SliderTrack(0)).expect("landscape size rail track");
+        let press_x = track.x + track.width * 0.5;
+        (h, numeric, geom, press_x, knob_y)
+    };
+
+    for (d_name, density) in densities {
+        let px_2mm = density.mm_to_logical_px(2.0);
+        let px_4mm = density.mm_to_logical_px(4.0);
+        let px_12mm = density.mm_to_logical_px(12.0);
+        let px_15mm = density.mm_to_logical_px(15.0);
+
+        for (t_name, tr_choice, hc) in themes {
+            let (mut h, numeric, geom, press_x, knob_y) = setup(density, tr_choice, hc);
+            let start_val = h.snap.brush.brush.diameter;
+            let press_pos = [press_x, knob_y - px_15mm];
+            assert!(
+                press_pos[1] >= geom.travel_rect.y + 4.0 && press_pos[1] <= geom.travel_rect.max_y() - 4.0,
+                "{d_name}/{t_name}: 15 mm press must stay within landscape travel rect (press_y={:.2}, travel={:?})",
+                press_pos[1],
+                geom.travel_rect,
+            );
+            let down: Vec<_> = h.touch(71, PointerPhase::Down, press_pos, 2).into_ui_actions().collect();
+            let down_cid = down.iter().find_map(|a| match a {
+                UiAction::Control { input: ControlInput::Down { id, .. } } => Some(*id),
+                _ => None,
+            }).expect("ControlInput::Down on landscape 15 mm press");
+            h.apply(down);
+            assert!(
+                (h.snap.brush.brush.diameter - start_val).abs() > 1.0,
+                "{d_name}/{t_name}: landscape 15 mm finger press must change diameter at Down (got {}, start {start_val})",
+                h.snap.brush.brush.diameter,
+            );
+            let snapped_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+            assert!(
+                (snapped_y - press_pos[1]).abs() <= 2.5,
+                "{d_name}/{t_name}: landscape 15 mm finger press must snap knob at Down (snapped_y={snapped_y:.2}, press_y={:.2})",
+                press_pos[1],
+            );
+            let move_pos = [press_x, press_pos[1] + 18.0];
+            let mv: Vec<_> = h.touch(71, PointerPhase::Move, move_pos, 16).into_ui_actions().collect();
+            let up: Vec<_> = h.touch(71, PointerPhase::Up, move_pos, 16).into_ui_actions().collect();
+            assert!(mv.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Move { id, .. } } if *id == down_cid)));
+            assert!(up.iter().any(|a| matches!(a, UiAction::Control { input: ControlInput::Up { id, .. } } if *id == down_cid)));
+            h.apply(mv.into_iter().chain(up));
+            let followed_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+            assert!(
+                (followed_y - move_pos[1]).abs() <= 2.5,
+                "{d_name}/{t_name}: landscape 15 mm drag must follow with offset 0 (followed_y={followed_y:.2}, finger_y={:.2})",
+                move_pos[1],
+            );
+
+            let (mut h, numeric, geom, press_x, knob_y) = setup(density, tr_choice, hc);
+            let start_val = h.snap.brush.brush.diameter;
+            let tap_pos = [press_x, knob_y - px_15mm];
+            let tap_d: Vec<_> = h.touch(72, PointerPhase::Down, tap_pos, 2).into_ui_actions().collect();
+            let tap_u: Vec<_> = h.touch(72, PointerPhase::Up, tap_pos, 16).into_ui_actions().collect();
+            h.apply(tap_d.into_iter().chain(tap_u));
+            assert!(
+                (h.snap.brush.brush.diameter - start_val).abs() > 1.0,
+                "{d_name}/{t_name}: stationary landscape 15 mm finger tap must snap and commit (got {}, start {start_val})",
+                h.snap.brush.brush.diameter,
+            );
+            let tapped_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+            assert!(
+                (tapped_y - tap_pos[1]).abs() <= 2.5,
+                "{d_name}/{t_name}: stationary landscape 15 mm finger tap must align knob (tapped_y={tapped_y:.2}, tap_y={:.2})",
+                tap_pos[1],
+            );
+
+            let (mut h, numeric, geom, press_x, knob_y) = setup(density, tr_choice, hc);
+            let start_val = h.snap.brush.brush.diameter;
+            let near_pos = [press_x, knob_y - px_4mm];
+            let down: Vec<_> = h.touch(73, PointerPhase::Down, near_pos, 2).into_ui_actions().collect();
+            h.apply(down);
+            assert!(
+                (h.snap.brush.brush.diameter - start_val).abs() < 1e-3,
+                "{d_name}/{t_name}: landscape 4 mm finger press must stay relative at Down (got {}, start {start_val})",
+                h.snap.brush.brush.diameter,
+            );
+            let drag_delta = 20.0_f32;
+            let move_pos = [press_x, near_pos[1] - drag_delta];
+            let mv: Vec<_> = h.touch(73, PointerPhase::Move, move_pos, 16).into_ui_actions().collect();
+            let up: Vec<_> = h.touch(73, PointerPhase::Up, move_pos, 16).into_ui_actions().collect();
+            h.apply(mv.into_iter().chain(up));
+            let moved_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+            assert!(
+                (moved_y - (knob_y - drag_delta)).abs() <= 2.5,
+                "{d_name}/{t_name}: landscape 4 mm finger drag must keep offset (moved_y={moved_y:.2}, expected {:.2})",
+                knob_y - drag_delta,
+            );
+
+            for (src_name, source) in [
+                ("mouse", PointerSource::Mouse { button: MouseButton::Primary }),
+                ("pen", PointerSource::Pen { tool_id: 7 }),
+            ] {
+                for (dist_name, dist_px) in [("2mm", px_2mm), ("12mm", px_12mm)] {
+                    let (mut h, numeric, geom, press_x, knob_y) = setup(density, tr_choice, hc);
+                    let press_pos = [press_x, knob_y - dist_px];
+                    h.now += 2 * MS;
+                    let d: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, press_pos, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+                    h.apply(d);
+                    let snapped_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+                    assert!(
+                        (snapped_y - press_pos[1]).abs() <= 2.5,
+                        "{d_name}/{t_name}/{src_name}/{dist_name}: landscape exact press must snap at Down (snapped_y={snapped_y:.2}, press_y={:.2})",
+                        press_pos[1],
+                    );
+                    let move_pos = [press_x, press_pos[1] - 18.0];
+                    h.now += 16 * MS;
+                    let m: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Move, move_pos, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+                    h.now += 16 * MS;
+                    let u: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, move_pos, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+                    h.apply(m.into_iter().chain(u));
+                    let moved_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+                    assert!(
+                        (moved_y - move_pos[1]).abs() <= 2.5,
+                        "{d_name}/{t_name}/{src_name}/{dist_name}: landscape exact drag must follow with offset 0 (moved_y={moved_y:.2}, target_y={:.2})",
+                        move_pos[1],
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn steer36_phone_double_tap_reset_requires_knob_press() {
+    use ctk::{DisplayDensity, WindowChromeState};
+
+    let note10 = DisplayDensity::from_android_dpi(401.0, 401.0, 2.625);
+    let desktop = DisplayDensity::default();
+    let default_size = {
+        let mut ref_h = PhoneHarness::new(Platform::Android, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+        ref_h.apply([UiAction::ResetToolSetting { id: "size".into() }]);
+        ref_h.snap.brush.brush.diameter
+    };
+    let knob_y_for = |numeric: &layer_ui::NumericControl, geom: layer_ui_kit::components::brush_slider::BrushSliderGeometry, value: f32| {
+        let fill = crate::panel_ctx::resolve_slider_fill_and_text(numeric, value).0;
+        let r = geom.thumb_rect_at(fill);
+        r.y + r.height * 0.5
+    };
+    let setup_with = |viewport: [f32; 2], density: DisplayDensity, initial_size: f32| {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.host.set_window_chrome(
+            WindowChromeState::from_flags(false, false, Default::default(), Default::default())
+                .with_display_density(density),
+        );
+        h.apply([UiAction::SetToolSetting { id: "size".into(), value: initial_size }]);
+        let numeric = h.snap.controls.resolve_phone_slider(0).expect("size rail").field.numeric.clone();
+        let fill = crate::panel_ctx::resolve_slider_fill_and_text(&numeric, h.snap.brush.brush.diameter).0;
+        let slider_layout = layer_ui_kit::components::header::phone::phone_slider_layout(
+            &h.layout(),
+            layer_ui_kit::bounds_to_rect(h.layout().slider_rect(0)),
+            fill,
+        );
+        let geom = slider_layout.geometry;
+        let knob_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+        let track = h.part_rect(PhonePart::SliderTrack(0)).expect("size rail track");
+        let press_x = track.x + track.width * 0.5;
+        (h, numeric, slider_layout, geom, press_x, knob_y)
+    };
+
+    for (reveal_kind, use_near_track) in [("far_track_reveal", false), ("near_5mm_track_reveal", true)] {
+        let (mut h, numeric, slider_layout, geom, press_x, knob_y) = setup_with([411.0, 869.0], note10, 84.0);
+        assert!((h.snap.brush.brush.diameter - default_size).abs() > 1.0);
+        let far_y = if knob_y - 84.0 >= geom.travel_rect.y + 4.0 { knob_y - 84.0 } else { knob_y + 84.0 };
+        assert!(far_y >= geom.travel_rect.y + 4.0 && far_y <= geom.travel_rect.max_y() - 4.0);
+        let reveal_pt = if use_near_track {
+            let off = slider_layout.touch_thumb_hit.height * 0.5 + 2.0;
+            assert!(off < note10.mm_to_logical_px(5.0), "note10 5 mm must exceed touch thumb half-height");
+            let pt = [press_x, knob_y - off];
+            assert!(!slider_layout.touch_thumb_hit.contains(pt));
+            assert!(slider_layout.track_peek_hit.contains(pt));
+            pt
+        } else {
+            [press_x, far_y]
+        };
+        let t1_d: Vec<_> = h.touch(81, PointerPhase::Down, reveal_pt, 2).into_ui_actions().collect();
+        let t1_u: Vec<_> = h.touch(81, PointerPhase::Up, reveal_pt, 16).into_ui_actions().collect();
+        h.apply(t1_d.into_iter().chain(t1_u));
+        assert!(h.host.next_timer_ns().is_some(), "{reveal_kind}: initial track tap must peek rail");
+        assert!((h.snap.brush.brush.diameter - 84.0).abs() < 1e-3, "{reveal_kind}: reveal tap must leave size unchanged");
+
+        let far_pt = [press_x, far_y];
+        let t2_d: Vec<_> = h.touch(82, PointerPhase::Down, far_pt, 100).into_ui_actions().collect();
+        h.apply(t2_d);
+        assert!(
+            (h.snap.brush.brush.diameter - default_size).abs() > 1.0,
+            "{reveal_kind}: far press 84 dp away within double-tap time must NOT reset to default {default_size}, got {}",
+            h.snap.brush.brush.diameter,
+        );
+        let snapped_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+        assert!(
+            (snapped_y - far_pt[1]).abs() <= 2.5,
+            "{reveal_kind}: far press 84 dp away must snap knob at Down (snapped_y={snapped_y:.2}, far_y={:.2})",
+            far_pt[1],
+        );
+        let drag_pt = [press_x, far_pt[1] + 20.0];
+        let t2_m: Vec<_> = h.touch(82, PointerPhase::Move, drag_pt, 16).into_ui_actions().collect();
+        let t2_u: Vec<_> = h.touch(82, PointerPhase::Up, drag_pt, 16).into_ui_actions().collect();
+        h.apply(t2_m.into_iter().chain(t2_u));
+        let followed_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+        assert!(
+            (followed_y - drag_pt[1]).abs() <= 2.5,
+            "{reveal_kind}: drag after far snap must follow with offset 0 (followed_y={followed_y:.2}, drag_y={:.2})",
+            drag_pt[1],
+        );
+    }
+
+    {
+        let (mut h, numeric, _, geom, press_x, knob_y) = setup_with([411.0, 869.0], note10, 84.0);
+        let far_y = if knob_y - 84.0 >= geom.travel_rect.y + 4.0 { knob_y - 84.0 } else { knob_y + 84.0 };
+        let t1_d: Vec<_> = h.touch(83, PointerPhase::Down, [press_x, far_y], 2).into_ui_actions().collect();
+        let t1_u: Vec<_> = h.touch(83, PointerPhase::Up, [press_x, far_y], 16).into_ui_actions().collect();
+        h.apply(t1_d.into_iter().chain(t1_u));
+        let knob_pt = [press_x, knob_y];
+        let t2_d: Vec<_> = h.touch(84, PointerPhase::Down, knob_pt, 100).into_ui_actions().collect();
+        h.apply(t2_d);
+        assert!(
+            (h.snap.brush.brush.diameter - 84.0).abs() < 1e-3,
+            "far track reveal tap followed 100 ms later by pressing knob must NOT reset (got {})",
+            h.snap.brush.brush.diameter,
+        );
+        let drag_pt = [press_x, knob_y - 24.0];
+        let t2_m: Vec<_> = h.touch(84, PointerPhase::Move, drag_pt, 16).into_ui_actions().collect();
+        let t2_u: Vec<_> = h.touch(84, PointerPhase::Up, drag_pt, 16).into_ui_actions().collect();
+        h.apply(t2_m.into_iter().chain(t2_u));
+        let moved_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+        assert!(
+            (moved_y - drag_pt[1]).abs() <= 2.5,
+            "knob drag after far track reveal must drag smoothly (moved_y={moved_y:.2}, target_y={:.2})",
+            drag_pt[1],
+        );
+    }
+
+    for (src_name, source) in [
+        ("mouse", PointerSource::Mouse { button: MouseButton::Primary }),
+        ("pen", PointerSource::Pen { tool_id: 7 }),
+    ] {
+        let (mut h, numeric, slider_layout, geom, press_x, knob_y) = setup_with([411.0, 869.0], note10, 84.0);
+        let on_knob = [press_x, knob_y];
+        let off_knob = [press_x, knob_y - 25.0];
+        assert!(slider_layout.drawn_thumb.contains(on_knob));
+        assert!(!slider_layout.drawn_thumb.contains(off_knob));
+        assert!(slider_layout.track_peek_hit.contains(off_knob));
+
+        h.now += 2 * MS;
+        let t1_d: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, on_knob, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+        h.now += 16 * MS;
+        let t1_u: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, on_knob, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+        h.apply(t1_d.into_iter().chain(t1_u));
+
+        h.now += 100 * MS;
+        let t2_d: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, off_knob, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+        h.now += 16 * MS;
+        let t2_u: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, off_knob, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+        h.apply(t2_d.into_iter().chain(t2_u));
+
+        assert!(
+            (h.snap.brush.brush.diameter - default_size).abs() > 1.0,
+            "{src_name}: tap on drawn_thumb then press 25 dp off drawn_thumb must NOT reset to default {default_size}, got {}",
+            h.snap.brush.brush.diameter,
+        );
+        let snapped_y = knob_y_for(&numeric, geom, h.snap.brush.brush.diameter);
+        assert!(
+            (snapped_y - off_knob[1]).abs() <= 2.5,
+            "{src_name}: second press off drawn_thumb must snap to press point (snapped_y={snapped_y:.2}, off_y={:.2})",
+            off_knob[1],
+        );
+    }
+
+    for (d_name, density) in [("note10", note10), ("desktop96", desktop)] {
+        let px_2mm = density.mm_to_logical_px(2.0);
+        let cases = [
+            ("touch_hidden_2mm", [411.0, 869.0], (PointerSource::Touch { id: 91 }, PointerSource::Touch { id: 92 }), px_2mm, false),
+            ("touch_revealed_2mm", [411.0, 869.0], (PointerSource::Touch { id: 93 }, PointerSource::Touch { id: 94 }), px_2mm, true),
+            ("touch_landscape_2mm", [869.0, 411.0], (PointerSource::Touch { id: 95 }, PointerSource::Touch { id: 96 }), px_2mm, false),
+            ("mouse_on_knob", [411.0, 869.0], (PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Mouse { button: MouseButton::Primary }), 0.0, false),
+            ("pen_on_knob", [411.0, 869.0], (PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }), 0.0, false),
+        ];
+        for (label, vp, source_pair, dist_px, reveal_first) in cases {
+            let (mut h, _, _, geom, press_x, knob_y) = setup_with(vp, density, 84.0);
+            if reveal_first {
+                let peek_acts = h.tap([press_x, geom.travel_rect.y + 4.0]);
+                h.apply(peek_acts);
+                h.now += 600 * MS;
+            }
+            let pt = [press_x, knob_y - dist_px];
+            h.now += 2 * MS;
+            let t1_d: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source_pair.0, PointerPhase::Down, pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+            h.now += 16 * MS;
+            let t1_u: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source_pair.0, PointerPhase::Up, pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+            h.apply(t1_d.into_iter().chain(t1_u));
+            h.now += 80 * MS;
+            let t2_d: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source_pair.1, PointerPhase::Down, pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+            h.now += 16 * MS;
+            let t2_u: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(source_pair.1, PointerPhase::Up, pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
+            h.apply(t2_d.into_iter().chain(t2_u));
+            assert!(
+                (h.snap.brush.brush.diameter - default_size).abs() < 1e-2,
+                "{d_name}/{label}: on-knob double-tap must reset to default {default_size}, got {}",
+                h.snap.brush.brush.diameter,
+            );
+            assert!(h.host.next_timer_ns().is_none(), "{d_name}/{label}: on-knob double-tap reset must dismiss peek timer");
+            assert!(!h.frame().panels.requested_toolbar_stamp, "{d_name}/{label}: on-knob double-tap reset must dismiss preview bubble");
+        }
+    }
+
+    {
+        let (mut h, _, slider_layout, _, press_x, knob_y) = setup_with([411.0, 869.0], note10, 84.0);
+        let off = slider_layout.touch_thumb_hit.height * 0.5 + 2.0;
+        let pt = [press_x, knob_y - off];
+        assert!(!slider_layout.touch_thumb_hit.contains(pt) && off < note10.mm_to_logical_px(5.0));
+        let t1_d: Vec<_> = h.touch(97, PointerPhase::Down, pt, 2).into_ui_actions().collect();
+        let t1_u: Vec<_> = h.touch(97, PointerPhase::Up, pt, 16).into_ui_actions().collect();
+        h.apply(t1_d.into_iter().chain(t1_u));
+        assert!(h.host.next_timer_ns().is_some(), "note10 4.5 mm track tap arms peek timer before Down2 reset");
+        let t2_d: Vec<_> = h.touch(98, PointerPhase::Down, pt, 80).into_ui_actions().collect();
+        let t2_u: Vec<_> = h.touch(98, PointerPhase::Up, pt, 16).into_ui_actions().collect();
+        h.apply(t2_d.into_iter().chain(t2_u));
+        assert!(
+            (h.snap.brush.brush.diameter - default_size).abs() < 1e-2,
+            "note10 4.5 mm grab-zone double-tap must reset to default {default_size}, got {}",
+            h.snap.brush.brush.diameter,
+        );
+        assert!(h.host.next_timer_ns().is_none(), "note10 4.5 mm Down2 reset must dismiss peek timer");
+        assert!(!h.frame().panels.requested_toolbar_stamp, "note10 4.5 mm Down2 reset must dismiss preview bubble");
+    }
 }
