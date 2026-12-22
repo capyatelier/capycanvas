@@ -530,7 +530,14 @@ impl<R:CanvasRenderer> UiSession<R> {
     }
     pub(in crate::session) fn set_reduced_motion(&mut self, reduced: bool) -> Result<u32, String> {
         let changed = std::mem::replace(&mut self.state.reduced_motion, reduced) != reduced;
-        if reduced { self.finish_fill_reveal(); }
+        self.engine.set_reduced_motion(reduced);
+        if reduced {
+            self.finish_fill_reveal();
+            if self.canvas_transition.finish_navigator() {
+                self.engine.set_canvas_transition(layer_render::CanvasFade::default());
+                self.engine.flush_canvas_transition();
+            }
+        }
         Ok(self.publish_fill_gesture()? | if changed { regions::SETTINGS } else { 0 })
     }
     pub(in crate::session) fn advance_fill_gesture(&mut self,now_ns:u64)->Result<u32,String> {

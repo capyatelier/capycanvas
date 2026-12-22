@@ -1218,6 +1218,7 @@ pub struct WgpuRasterizer {
     background_frame: bool,
     presentation: DrawingPresentation,
     canvas_transition: layer_render::CanvasFade,
+    tab_switch_fading: bool,
     warm: Option<warm::Warm>,
     artwork_revision: u64,
     composite_damage: [PixelRect; PUBLISHED_REVISIONS],
@@ -1678,6 +1679,7 @@ impl WgpuRasterizer {
             background_frame: false,
             presentation: DrawingPresentation::default(),
             canvas_transition: Default::default(),
+            tab_switch_fading: false,
             warm: None,
             artwork_revision: 0,
             composite_damage: [PixelRect::EMPTY; PUBLISHED_REVISIONS],
@@ -3732,6 +3734,7 @@ impl WgpuRasterizer {
     pub fn lane_generation(&self) -> u64 { self.memory.lane_generation() }
     pub fn set_gpu_clock(&mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) { self.wash_budget.set_clock(clock); }
     pub(crate) fn now_ns(&self) -> u64 { (self.runtime)() }
+    pub fn set_tab_switch_fading(&mut self, fading: bool) { self.tab_switch_fading = fading; }
     pub fn set_preparation_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.compilation.set_wake(wake.clone());
         #[cfg(not(target_arch = "wasm32"))]
@@ -4850,7 +4853,7 @@ impl WgpuRasterizer {
         self.fill_preview_shown.as_ref().filter(|(_,receipt)|!receipt.discarded()).map(|(key,_)|*key)
     }
     fn retained_transition_frame(&self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> bool {
-        self.settling.is_none() && self.canvas_transition.drawing.is_some() && self.presentation.showing && (self.presentation.navigator || !self.navigator.is_visible()) && !self.analysis_dirty
+        self.settling.is_none() && (self.canvas_transition.drawing.is_some() || self.tab_switch_fading) && self.presentation.showing && (self.presentation.navigator || !self.navigator.is_visible()) && !self.analysis_dirty
             && self.empty_artwork_frame(packet, preview)
             && self.document_damage.is_empty()
     }

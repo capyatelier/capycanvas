@@ -1248,11 +1248,12 @@ fn retire_session_for_switch(
 ) -> (Option<CanvasTransition>, StartGate) {
     let discarded = session.discard_filter_trial();
     session.defer_publication(discarded);
+    let reduced_motion = session.state().reduced_motion;
     let transition = session
         .engine()
         .backend()
         .switch_extent()
-        .map(|extent| CanvasTransition::with_intent(extent, intent));
+        .map(|extent| CanvasTransition::with_intent(extent, intent).with_reduced_motion(reduced_motion));
     let retirement = if let Some(transition) = &transition {
         session.renderer_mut().stop_for_switch(transition.clone())
     } else {
@@ -5546,15 +5547,19 @@ mod tests {
     }
 
     #[test]
-    fn owner_query_reports_frames_busy_while_the_drawing_fades_in() {
+    fn owner_query_reports_frames_busy_while_navigator_fades_in_and_stays_idle_for_drawing_only() {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         owner.worker.show_drawing();
         owner.turn();
         owner.turn();
-        assert_eq!(owner.frame_demand(), Demand::Animate, "the drawing fades in");
-        assert!(!owner.runtime().query().frames_idle, "the owner is not idle while the drawing fades in");
+        assert_eq!(owner.frame_demand(), Demand::Wait, "presenter owns the drawing fade");
+        assert!(owner.runtime().query().frames_idle, "drawing visibility alone does not animate the owner");
+        owner.worker.show_navigator();
+        owner.turn();
+        assert_eq!(owner.frame_demand(), Demand::Animate, "the navigator fades in");
+        assert!(!owner.runtime().query().frames_idle, "the owner is not idle while the navigator fades in");
         owner.settle(64);
         assert!(owner.runtime().query().frames_idle, "the finished fade leaves the owner idle");
     }
@@ -12810,6 +12815,9 @@ mod tests {
                 if step == 0 || settle {
                     h.owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
                     h.owner.worker.show_drawing();
+                    if !settle {
+                        h.owner.worker.show_navigator();
+                    }
                 }
                 if settle && h.owner.session().engine().backend().startup.complete
                     && h.owner.frame_demand() == Demand::Wait

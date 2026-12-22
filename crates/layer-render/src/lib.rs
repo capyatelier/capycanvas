@@ -2048,6 +2048,17 @@ pub fn remap_document_colors(
     }
 }
 
+pub const CANVAS_FADE_NS: u64 = 150_000_000;
+
+pub fn canvas_fade_alpha(started_ns: u64, now_ns: u64) -> Option<f32> {
+    let elapsed = now_ns.saturating_sub(started_ns);
+    if elapsed >= CANVAS_FADE_NS {
+        return None;
+    }
+    let progress = elapsed as f32 / CANVAS_FADE_NS as f32;
+    Some((1. - progress).powi(3))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CanvasFade {
     pub drawing: Option<f32>,
@@ -2055,6 +2066,7 @@ pub struct CanvasFade {
 }
 impl CanvasFade {
     pub const WAITING: Self = Self {drawing:Some(1.),navigator:Some(1.)};
+    pub const WAITING_NAVIGATOR: Self = Self {drawing:None,navigator:Some(1.)};
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2205,6 +2217,7 @@ pub trait CanvasRenderer {
     fn follows_contact(&self) -> bool { false }
     fn set_canvas_transition(&mut self, _fade: CanvasFade) {}
     fn flush_canvas_transition(&mut self) {}
+    fn set_reduced_motion(&mut self, _reduced: bool) {}
     /// A retouching stroke whose source was not ready while the pen was down.
     /// It must be replayed once, after contact ends. Each stroke is reported
     /// once; renderers without retouch sources report none.

@@ -11,6 +11,9 @@ struct Pass {
     paper_y: vec4<f32>,
     sample_map: vec4<f32>,
     mirror: vec4<f32>,
+    held_paper_x: array<vec4<f32>, 4>,
+    held_paper_y: array<vec4<f32>, 4>,
+    held_paper_weights: vec4<f32>,
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -240,18 +243,24 @@ fn region_contrast_vertex(
     var direction = contrast_direction(bounds, probe, radii, shape, contrast, options);
     var paper_t = vec2<f32>(0.0);
     if options.y > 2.5 && options.y < 3.5 {
-        let half = vec2<f32>(pass_data.paper_x.w, pass_data.paper_y.w);
-        let t00 = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(area.xy, 1.0), pass_data.paper_x, pass_data.paper_y);
-        let t10 = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(area.xy + vec2<f32>(area.z, 0.0), 1.0), pass_data.paper_x, pass_data.paper_y);
-        let t01 = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(area.xy + vec2<f32>(0.0, area.w), 1.0), pass_data.paper_x, pass_data.paper_y);
-        let t11 = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(area.xy + area.zw, 1.0), pass_data.paper_x, pass_data.paper_y);
-        let state = glass_contrast_paper_quad_state(t00, t10, t01, t11, half);
-        if state == 0 {
-            options.y = 2.0;
-        } else if state == 2 {
-            options.y = 1.0;
-            options.z = 0.0;
-            direction = 0.0;
+        let w = pass_data.held_paper_weights;
+        if w.x + w.y + w.z + w.w <= 0.0 {
+            let half = vec2<f32>(pass_data.paper_x.w, pass_data.paper_y.w);
+            let t00 = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(area.xy, 1.0), pass_data.paper_x, pass_data.paper_y);
+            let t10 = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(area.xy + vec2<f32>(area.z, 0.0), 1.0), pass_data.paper_x, pass_data.paper_y);
+            let t01 = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(area.xy + vec2<f32>(0.0, area.w), 1.0), pass_data.paper_x, pass_data.paper_y);
+            let t11 = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(area.xy + area.zw, 1.0), pass_data.paper_x, pass_data.paper_y);
+            let state = glass_contrast_paper_quad_state(t00, t10, t01, t11, half);
+            if state == 0 {
+                options.y = 2.0;
+            } else if state == 2 {
+                options.y = 1.0;
+                options.z = 0.0;
+                direction = 0.0;
+            } else {
+                let pixel = region_pixel(index, area);
+                paper_t = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(pixel, 1.0), pass_data.paper_x, pass_data.paper_y);
+            }
         } else {
             let pixel = region_pixel(index, area);
             paper_t = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(pixel, 1.0), pass_data.paper_x, pass_data.paper_y);
@@ -394,6 +403,26 @@ fn contrast_output(blurred: vec4<f32>, rule: vec4<f32>, options: vec4<f32>, dire
     return backdrop_from_linear_srgb(glass_contrast_body(backdrop, rule, options.x, options.z, direction, step_weight, glass_contrast_limit(rule, options.w)));
 }
 
+fn surround_step_weight_blended(p: vec2<f32>, pt: vec2<f32>, reproject: bool) -> f32 {
+    let weights = pass_data.held_paper_weights;
+    let held_sum = weights.x + weights.y + weights.z + weights.w;
+    if held_sum <= 0.0 {
+        return glass_contrast_surround_weight_t(pt, vec2<f32>(pass_data.paper_x.w, pass_data.paper_y.w));
+    }
+    let pixel = select(p, pass_data.reprojection * vec3<f32>(p, 1.0), reproject);
+    var w = max(1.0 - held_sum, 0.0) * glass_contrast_surround_weight_t(pt, vec2<f32>(pass_data.paper_x.w, pass_data.paper_y.w));
+    for (var i = 0u; i < 4u; i += 1u) {
+        let wi = weights[i];
+        if wi > 0.0 {
+            let hx = pass_data.held_paper_x[i];
+            let hy = pass_data.held_paper_y[i];
+            let held_pt = glass_contrast_paper_t(pixel, hx, hy);
+            w += wi * glass_contrast_surround_weight_t(held_pt, vec2<f32>(hx.w, hy.w));
+        }
+    }
+    return w;
+}
+
 @fragment
 fn region_contrast_fragment(in: ContrastRegion) -> @location(0) vec4<f32> {
     let p = in.position.xy;
@@ -406,7 +435,7 @@ fn region_contrast_fragment(in: ContrastRegion) -> @location(0) vec4<f32> {
     } else {
         var step_weight = 1.0;
         if in.contrast_options.y > 2.5 {
-            step_weight = glass_contrast_surround_weight_t(in.paper_t, vec2<f32>(pass_data.paper_x.w, pass_data.paper_y.w));
+            step_weight = surround_step_weight_blended(p, in.paper_t, true);
         }
         rgb = contrast_output(tap(uv), in.contrast, in.contrast_options, in.direction, step_weight);
     }
@@ -430,7 +459,7 @@ fn contrast_body_of(blurred: vec4<f32>, slot: u32, pixel: vec2<f32>) -> vec4<f32
     var step_weight = 1.0;
     if options.y > 2.5 {
         let pt = glass_contrast_paper_t(pixel, pass_data.paper_x, pass_data.paper_y);
-        step_weight = glass_contrast_surround_weight_t(pt, vec2<f32>(pass_data.paper_x.w, pass_data.paper_y.w));
+        step_weight = surround_step_weight_blended(pixel, pt, false);
     }
     return vec4<f32>(contrast_output(blurred, rule, options, direction, step_weight) * blurred.a, blurred.a);
 }
@@ -556,8 +585,9 @@ fn region_contrast_fragment_quarter(in: ContrastRegion) -> @location(0) vec4<f32
     } else {
         var step_weight = 1.0;
         if in.contrast_options.y > 2.5 {
-            let pt = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(p, 1.0), pass_data.paper_x, pass_data.paper_y);
-            step_weight = glass_contrast_surround_weight_t(pt, vec2<f32>(pass_data.paper_x.w, pass_data.paper_y.w));
+            let pixel = pass_data.reprojection * vec3<f32>(p, 1.0);
+            let pt = glass_contrast_paper_t(pixel, pass_data.paper_x, pass_data.paper_y);
+            step_weight = surround_step_weight_blended(pixel, pt, false);
         }
         rgb = contrast_output(tap(uv), in.contrast, in.contrast_options, in.direction, step_weight);
     }

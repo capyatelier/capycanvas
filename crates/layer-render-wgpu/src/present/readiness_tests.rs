@@ -85,6 +85,7 @@ fn a_shown_navigator_never_holds_canvas_frames_and_appears_once_its_pipeline_com
     presenter
         .encode(&r, &mut encoder, &target, view, [0.; 4])
         .unwrap();
+    presenter.commit_present(true);
     let cold_drawn = presenter.history.overviews.len();
     let idle_while_cold = !presenter.needs_present(&r, view, [0.; 4]);
     pollster::block_on(r.compilation.prepare_all([&overview])).unwrap();
@@ -92,6 +93,7 @@ fn a_shown_navigator_never_holds_canvas_frames_and_appears_once_its_pipeline_com
     presenter
         .encode(&r, &mut encoder, &target, view, [0.; 4])
         .unwrap();
+    presenter.commit_present(true);
     let compiled_drawn = presenter.history.overviews.len();
     drop(encoder);
     drop(presenter);
@@ -217,6 +219,7 @@ fn first_lit_frame_gates_its_variant_without_idle_frames_from_any_warm_class() {
     let (_, target) = crate::create_target(renderer.device(), [128; 2], wgpu::TextureFormat::Rgba8UnormSrgb, "first lit viewport variant");
     let mut encoder = renderer.device.create_command_encoder(&Default::default());
     presenter.encode(&renderer, &mut encoder, &target, crate::test_support::view([128; 2]), [0.; 4]).unwrap();
+    presenter.commit_present(true);
     assert!(presenter.paper_lighting_drawn());
     assert_eq!(presenter.last_artwork_pipeline.as_ref(), Some(paper.compile()));
     assert!(crate::compile::tests::requested(&renderer.compilation, &presenter.pipeline, crate::startup::ANTICIPATED)
@@ -383,6 +386,7 @@ fn optional_picker_completion_repaints_without_parking_the_canvas() {
     let view = crate::test_support::view([64; 2]);
     let mut encoder = r.device.create_command_encoder(&Default::default());
     presenter.encode(&r, &mut encoder, &target, view, [0.; 4]).unwrap();
+    presenter.commit_present(true);
     assert!(presenter.history.valid());
     assert!(!presenter.picker.pipeline.ready());
     assert!(!presenter.needs_present(&r, view, [0.; 4]), "a cold optional picker must allow an idle canvas");
@@ -397,6 +401,7 @@ fn optional_picker_completion_repaints_without_parking_the_canvas() {
     assert_eq!(wakes.load(Ordering::Relaxed), 1);
     assert!(presenter.needs_present(&r, view, [0.; 4]), "the newly ready picker must repaint");
     presenter.encode(&r, &mut encoder, &target, view, [0.; 4]).unwrap();
+    presenter.commit_present(true);
     assert!(!presenter.needs_present(&r, view, [0.; 4]));
     r.queue.submit([encoder.finish()]);
 }
@@ -426,7 +431,7 @@ fn held_rail_ui_encode_leaves_cold_surround_pipeline_uncompiled() {
         Some(held_view),
         None,
     );
-    held.document_extent = extent;
+    held.papers[0].document_extent = extent;
     presenter.adopt_held(Some(held));
 
     let make_rail = |thumb_y: f32| {

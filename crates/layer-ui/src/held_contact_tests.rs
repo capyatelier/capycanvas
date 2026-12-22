@@ -785,7 +785,7 @@ fn a_deferred_edit_wakes_on_the_first_poll_when_the_backend_scan_publishes_its_r
     s.frame(2, 2).unwrap();
     assert!(s.deferred_edits.is_empty());
     assert_eq!(s.engine.document().scene().occurrence(layer).unwrap().opacity, 0.5);
-    s.renderer_mut().showing_drawing = true;
+    s.renderer_mut().showing_navigator = true;
     s.begin_canvas_transition();
     s.frame(1_000_000_000, 1_000_000_000).unwrap();
     s.renderer_mut().pending_root_publishes_on_scan.set(true);

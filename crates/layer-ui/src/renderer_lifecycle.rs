@@ -350,6 +350,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.high_contrast = previous.state.high_contrast;
         if self.state.reduced_motion != previous.state.reduced_motion {
             self.set_reduced_motion(previous.state.reduced_motion)?;
+        } else {
+            self.engine.set_reduced_motion(self.state.reduced_motion);
         }
         self.state.phone = PhoneState {
             menu: false,

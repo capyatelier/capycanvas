@@ -969,6 +969,7 @@ fn backdrop_blur_cost() {
         let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
         let present = measure(&r, iterations, |encoder, i| {
             presenter.encode(&r, encoder, &target, camera(200. + (i % 2) as f32), surround).unwrap();
+            presenter.commit_present(true);
         });
         let regions = layout(scale, extent);
         let area: f32 = regions.iter().map(|r| r.bounds[2] * r.bounds[3]).sum();
@@ -979,14 +980,17 @@ fn backdrop_blur_cost() {
             let moving = measure(&r, iterations, |encoder, i| {
                 let start = std::time::Instant::now();
                 presenter.encode(&r, encoder, &target, camera(200. + 400. * (i % 2) as f32), surround).unwrap();
+                presenter.commit_present(true);
                 cpu.push(start.elapsed().as_secs_f64() * 1000.);
             });
             cpu.sort_by(f64::total_cmp);
             let moved = measure(&r, iterations, |encoder, i| {
                 presenter.encode(&r, encoder, &target, camera(200. + i as f32), surround).unwrap();
+                presenter.commit_present(true);
             });
             let cached = measure(&r, iterations, |encoder, _| {
                 presenter.encode(&r, encoder, &target, camera(200.), surround).unwrap();
+                presenter.commit_present(true);
             });
             let bar = region([extent[0] as f32 * 0.4, extent[1] as f32 * 0.8, 360. * scale, 44. * scale], [14. * scale; 4]);
             let with_bar: Vec<_> = regions.iter().copied().chain([bar]).collect();
@@ -996,6 +1000,7 @@ fn backdrop_blur_cost() {
             let toggled = measure(&r, iterations, |encoder, i| {
                 retained.set_backdrop(&r, if i % 2 == 0 { &with_bar } else { &regions }, style, false);
                 retained.encode(&r, encoder, &target, camera(200.), surround).unwrap();
+                retained.commit_present(true);
             });
             eprintln!(
                 "{extent:?} @{scale}x glass {:.0}% of surface, reach {}px, levels {} offset {}: viewport median {:.4} ms p95 {:.4}; with glass, recomputing camera median {:.4} ms p95 {:.4} (CPU encode {:.4} ms), moved blur median {:.4} ms, cached median {:.4} ms p95 {:.4}, retained bar shown or hidden median {:.4} ms p95 {:.4}",
@@ -2532,4 +2537,226 @@ fn encode_ui_on_bucketed_surface_preserves_edges_crossfade_rails_elevated_and_he
         max_rgb_delta(nav_left_2, nav_want) <= 3.0 && nav_left_2[2] > nav_left_2[0] + 100.0,
         "frame 2 held navigator must stay visible above navigator panel glass: got={nav_left_2:.1?} want={nav_want:.1?}"
     );
+}
+
+#[test]
+fn tab_switch_crossfade_transitions_surround_step_paper_coverage_across_sizes_and_rotations() {
+    use crate::layer_tests::placement::{paint_document, set_source};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let size = [256u32, 256];
+    let dark_surround = [0.025, 0.025, 0.025, 1.0];
+    let doc_a_size = [112u32, 256];
+    let doc_b_size = [256u32, 112];
+    let view_a = ViewState { width_px: size[0], height_px: size[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let view_b = ViewState { width_px: size[0], height_px: size[1], document_to_surface: [1., 0., 0., 1., 0., 144.] };
+
+    let mut doc_a = paint_document(doc_a_size, "portrait-red");
+    set_source(&mut doc_a, layer_core::color::source::rgba8_source(doc_a_size, |_, _| [220, 48, 48, 255]));
+    let mut doc_b = paint_document(doc_b_size, "landscape-blue");
+    set_source(&mut doc_b, layer_core::color::source::rgba8_source(doc_b_size, |_, _| [48, 72, 220, 255]));
+
+    let switcher_top = BackdropRegion::rounded([16., 16., 224., 64.], [8.; 4], BackdropRegion::SQUIRCLE)
+        .with_contrast([0.985383, -0.32, 0.32, 0.0], [0.6, 3., 0., 0.]);
+    let switcher_bottom = BackdropRegion::rounded([16., 176., 224., 64.], [8.; 4], BackdropRegion::SQUIRCLE)
+        .with_contrast([0.985383, -0.32, 0.32, 0.0], [0.6, 3., 0., 0.]);
+    let regions = [switcher_top, switcher_bottom];
+
+    let sample_logical = |bytes: &[u8], turns: u32, [lx, ly, lw, lh]: [u32; 4]| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0.0f32;
+        for y in ly..ly + lh {
+            for x in lx..lx + lw {
+                let (px, py) = match turns % 4 {
+                    1 => (size[1] - 1 - y, x),
+                    2 => (size[0] - 1 - x, size[1] - 1 - y),
+                    3 => (y, size[0] - 1 - x),
+                    _ => (x, y),
+                };
+                let idx = ((py * size[0] + px) * 4) as usize;
+                for c in 0..3 {
+                    sum[c] += bytes[idx + c] as f32;
+                }
+                count += 1.0;
+            }
+        }
+        sum.map(|v| v / count)
+    };
+
+    for turns in [0u32, 1] {
+        for hold in [false, true] {
+            let now = std::sync::Arc::new(AtomicU64::new(1_000_000_000));
+            let clock = now.clone();
+            let mut r = WgpuRasterizer::new_native_headless(doc_a.composition().color).unwrap();
+            r.set_runtime_clock(std::sync::Arc::new(move || clock.load(Ordering::Acquire)));
+
+            crate::test_support::submit_settled(&mut r, FramePacket { view: view_a, ..crate::test_support::packet(doc_a.scene(), doc_a_size) });
+            let mut ref_a = ViewportPresenter::for_renderer(&r, FORMAT);
+            ref_a.set_surface_rotation(turns);
+            ref_a.set_backdrop(&r, &regions, Default::default(), hold);
+            pollster::block_on(ref_a.prepare(&r)).unwrap();
+            let surf_a = texture(&r, size);
+            let view_surf_a = surf_a.create_view(&Default::default());
+            ref_a.present(&r, &view_surf_a, view_a, dark_surround).unwrap();
+            let bytes_a = crate::layer_tests::page_bytes(&r, &surf_a);
+            let held_a = ref_a.capture_held(r.device(), r.queue()).unwrap().with_crossfade_distinct(true);
+
+            crate::test_support::submit_settled(&mut r, FramePacket { view: view_b, ..crate::test_support::packet(doc_b.scene(), doc_b_size) });
+            let mut ref_b = ViewportPresenter::for_renderer(&r, FORMAT);
+            ref_b.set_surface_rotation(turns);
+            ref_b.set_backdrop(&r, &regions, Default::default(), hold);
+            pollster::block_on(ref_b.prepare(&r)).unwrap();
+            let surf_b = texture(&r, size);
+            let view_surf_b = surf_b.create_view(&Default::default());
+            ref_b.present(&r, &view_surf_b, view_b, dark_surround).unwrap();
+            let bytes_b = crate::layer_tests::page_bytes(&r, &surf_b);
+
+            let mut fade_p = ViewportPresenter::for_renderer(&r, FORMAT);
+            fade_p.set_surface_rotation(turns);
+            fade_p.set_backdrop(&r, &regions, Default::default(), hold);
+            fade_p.adopt_held(Some(held_a));
+            pollster::block_on(fade_p.prepare(&r)).unwrap();
+            let surf_f = texture(&r, size);
+            let view_surf_f = surf_f.create_view(&Default::default());
+
+            fade_p.present(&r, &view_surf_f, view_b, dark_surround).unwrap();
+            let bytes_t0 = crate::layer_tests::page_bytes(&r, &surf_f);
+
+            now.store(1_050_000_000, Ordering::Release);
+            fade_p.present(&r, &view_surf_f, view_b, dark_surround).unwrap();
+            let bytes_mid = crate::layer_tests::page_bytes(&r, &surf_f);
+
+            now.store(1_150_000_000, Ordering::Release);
+            fade_p.present(&r, &view_surf_f, view_b, dark_surround).unwrap();
+            let bytes_end = crate::layer_tests::page_bytes(&r, &surf_f);
+
+            for (label, box_rect) in [
+                ("a-only-paper (top-left)", [28, 32, 40, 32]),
+                ("b-only-paper (bottom-right)", [160, 192, 48, 32]),
+                ("surround-only (top-right)", [160, 32, 48, 32]),
+            ] {
+                let pa = sample_logical(&bytes_a, turns, box_rect);
+                let pb = sample_logical(&bytes_b, turns, box_rect);
+                let p0 = sample_logical(&bytes_t0, turns, box_rect);
+                let pm = sample_logical(&bytes_mid, turns, box_rect);
+                let pe = sample_logical(&bytes_end, turns, box_rect);
+                for c in 0..3 {
+                    assert!(
+                        (p0[c] - pa[c]).abs() <= 2.5,
+                        "turns={turns} hold={hold} {label} t=0 must use A paper mask on live route: t0={p0:.1?} ref_a={pa:.1?}"
+                    );
+                    assert!(
+                        (pe[c] - pb[c]).abs() <= 2.5,
+                        "turns={turns} hold={hold} {label} t=150ms must match pure B paper mask: end={pe:.1?} ref_b={pb:.1?}"
+                    );
+                }
+                if label != "surround-only (top-right)" {
+                    let dist_a_b: f32 = (0..3).map(|c| (pa[c] - pb[c]).abs()).sum();
+                    let dist_m_a: f32 = (0..3).map(|c| (pm[c] - pa[c]).abs()).sum();
+                    let dist_m_b: f32 = (0..3).map(|c| (pm[c] - pb[c]).abs()).sum();
+                    assert!(
+                        dist_a_b > 40.0 && dist_m_a > 10.0 && dist_m_b > 10.0,
+                        "turns={turns} hold={hold} {label} mid-fade must transition paper coverage smoothly: a={pa:.1?} mid={pm:.1?} b={pb:.1?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tab_switch_retarget_a_to_b_to_c_preserves_committed_surround_step_coverage() {
+    use crate::layer_tests::placement::{paint_document, set_source};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let size = [256u32, 256];
+    let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
+    let light_surround = [decode(184), decode(184), decode(184), 1.0];
+    let doc_a_size = [112u32, 256];
+    let doc_bc_size = [256u32, 112];
+    let view_a = ViewState { width_px: size[0], height_px: size[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let view_bc = ViewState { width_px: size[0], height_px: size[1], document_to_surface: [1., 0., 0., 1., 0., 144.] };
+
+    let mut doc_a = paint_document(doc_a_size, "retarget-portrait-a");
+    set_source(&mut doc_a, layer_core::color::source::rgba8_source(doc_a_size, |_, _| [184, 184, 184, 255]));
+    let mut doc_b = paint_document(doc_bc_size, "retarget-landscape-b");
+    set_source(&mut doc_b, layer_core::color::source::rgba8_source(doc_bc_size, |_, _| [48, 72, 220, 255]));
+    let mut doc_c = paint_document(doc_bc_size, "retarget-landscape-c");
+    set_source(&mut doc_c, layer_core::color::source::rgba8_source(doc_bc_size, |_, _| [48, 200, 72, 255]));
+
+    let switcher_top = BackdropRegion::rounded([16., 16., 224., 64.], [8.; 4], BackdropRegion::SQUIRCLE)
+        .with_contrast([0.302748, 0.32, 0.32, -0.0812], [0.6, 3., 0., 0.]);
+    let regions = [switcher_top];
+    let a_only_box = [28u32, 32, 40, 24];
+
+    for hold in [false, true] {
+        let now = std::sync::Arc::new(AtomicU64::new(1_000_000_000));
+        let clock = now.clone();
+        let mut r = WgpuRasterizer::new_native_headless(doc_a.composition().color).unwrap();
+        r.set_runtime_clock(std::sync::Arc::new(move || clock.load(Ordering::Acquire)));
+
+        crate::test_support::submit_settled(&mut r, FramePacket { view: view_a, ..crate::test_support::packet(doc_a.scene(), doc_a_size) });
+        let mut ref_a = ViewportPresenter::for_renderer(&r, FORMAT);
+        ref_a.set_backdrop(&r, &regions, Default::default(), hold);
+        pollster::block_on(ref_a.prepare(&r)).unwrap();
+        let surf_a = texture(&r, size);
+        ref_a.present(&r, &surf_a.create_view(&Default::default()), view_a, light_surround).unwrap();
+        let held_a = ref_a.capture_held(r.device(), r.queue()).unwrap().with_crossfade_distinct(true);
+
+        crate::test_support::submit_settled(&mut r, FramePacket { view: view_bc, ..crate::test_support::packet(doc_b.scene(), doc_bc_size) });
+        let mut p_b = ViewportPresenter::for_renderer(&r, FORMAT);
+        p_b.set_backdrop(&r, &regions, Default::default(), hold);
+        p_b.adopt_held(Some(held_a));
+        pollster::block_on(p_b.prepare(&r)).unwrap();
+        let surf_b = texture(&r, size);
+        let view_surf_b = surf_b.create_view(&Default::default());
+        p_b.present(&r, &view_surf_b, view_bc, light_surround).unwrap();
+        now.store(1_050_000_000, Ordering::Release);
+        p_b.present(&r, &view_surf_b, view_bc, light_surround).unwrap();
+        let mid_ab = sample_rgb_box(&crate::layer_tests::page_bytes(&r, &surf_b), size[0], a_only_box);
+        let held_ab = p_b.capture_held(r.device(), r.queue()).unwrap().with_crossfade_distinct(true);
+
+        crate::test_support::submit_settled(&mut r, FramePacket { view: view_bc, ..crate::test_support::packet(doc_c.scene(), doc_bc_size) });
+        let mut ref_c = ViewportPresenter::for_renderer(&r, FORMAT);
+        ref_c.set_backdrop(&r, &regions, Default::default(), hold);
+        pollster::block_on(ref_c.prepare(&r)).unwrap();
+        let surf_ref_c = texture(&r, size);
+        ref_c.present(&r, &surf_ref_c.create_view(&Default::default()), view_bc, light_surround).unwrap();
+        let pure_c = sample_rgb_box(&crate::layer_tests::page_bytes(&r, &surf_ref_c), size[0], a_only_box);
+        assert!(
+            max_rgb_delta(mid_ab, pure_c) >= 4.0,
+            "hold={hold}: mid A->B surround step must be visibly distinct from pure C: mid_ab={mid_ab:.1?} pure_c={pure_c:.1?}"
+        );
+
+        let mut p_c = ViewportPresenter::for_renderer(&r, FORMAT);
+        p_c.set_backdrop(&r, &regions, Default::default(), hold);
+        p_c.adopt_held(Some(held_ab));
+        pollster::block_on(p_c.prepare(&r)).unwrap();
+        let surf_c = texture(&r, size);
+        let view_surf_c = surf_c.create_view(&Default::default());
+
+        let mut ui_enc = r.device().create_command_encoder(&Default::default());
+        p_c.encode_ui(&r, &mut ui_enc, &view_surf_c, view_bc, true, &[]).unwrap();
+        r.submit_commands([ui_enc.finish()]);
+        let ui_handoff = sample_rgb_box(&crate::layer_tests::page_bytes(&r, &surf_c), size[0], a_only_box);
+        assert!(
+            max_rgb_delta(ui_handoff, mid_ab) <= 1.5,
+            "hold={hold}: held UI frame on A->B->C must preserve committed 19/27 surround weight: got={ui_handoff:.1?} want={mid_ab:.1?} pure_c={pure_c:.1?}"
+        );
+
+        p_c.present(&r, &view_surf_c, view_bc, light_surround).unwrap();
+        let c_t0 = sample_rgb_box(&crate::layer_tests::page_bytes(&r, &surf_c), size[0], a_only_box);
+        assert!(
+            max_rgb_delta(c_t0, mid_ab) <= 1.5,
+            "hold={hold}: A->B->C t=0 must not jump surround-step glass: got={c_t0:.1?} want={mid_ab:.1?} pure_c={pure_c:.1?}"
+        );
+
+        now.store(1_200_000_000, Ordering::Release);
+        p_c.present(&r, &view_surf_c, view_bc, light_surround).unwrap();
+        let c_end = sample_rgb_box(&crate::layer_tests::page_bytes(&r, &surf_c), size[0], a_only_box);
+        assert!(
+            max_rgb_delta(c_end, pure_c) <= 1.5,
+            "hold={hold}: A->B->C end must match pure C: got={c_end:.1?} want={pure_c:.1?}"
+        );
+    }
 }

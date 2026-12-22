@@ -884,7 +884,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         session.update_toolbar_context();
         let _ = session.update_settings_bar();
         session.sync_phone_bound_sliders();
-        session.engine.set_canvas_transition(layer_render::CanvasFade::WAITING);
+        session.engine.set_canvas_transition(layer_render::CanvasFade::WAITING_NAVIGATOR);
         session.engine.flush_canvas_transition();
         Ok(session)
     }

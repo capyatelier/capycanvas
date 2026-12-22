@@ -32,9 +32,10 @@ pub struct HeldCanvas {
     pub(crate) canvas: Option<wgpu::TextureView>,
     pub(crate) navigator: Option<(wgpu::TextureView, crate::pixel_rect::PixelRect)>,
     pub(crate) size: [u32; 2],
-    pub(crate) document_to_surface: [f32; 6],
-    pub(crate) document_extent: [u32; 2],
+    pub(crate) papers: [crate::backdrop_blur::HeldPaperLayer; crate::backdrop_blur::MAX_HELD_PAPERS],
+    pub(crate) paper_count: usize,
     pub(crate) quarter_turns: u32,
+    pub(crate) crossfade_distinct: bool,
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) encoding: SdrSurfaceColor,
     pub(crate) device: wgpu::Device,
@@ -60,20 +61,105 @@ impl HeldCanvas {
         document: Option<layer_core::PortableId>,
         canvas: Option<wgpu::TextureView>, navigator: Option<(wgpu::TextureView, crate::pixel_rect::PixelRect)>) -> Self {
         let bytes = canvas.iter().chain(navigator.iter().map(|(view,_)| view)).map(|view| crate::texture_bytes(view.texture())).sum();
-        Self {document,canvas,navigator,size,document_to_surface:[1.,0.,0.,1.,0.,0.],document_extent:[0,0],quarter_turns:0,format,encoding,device:(**device).clone(),
-            shown:Arc::new(Shown(Arc::new(Charge::new(bytes,&device.transient_display,device.transient_memory.clone()))))}
+        Self {
+            document,
+            canvas,
+            navigator,
+            size,
+            papers: [crate::backdrop_blur::HeldPaperLayer {
+                document_to_surface: [1., 0., 0., 1., 0., 0.],
+                document_extent: [0, 0],
+                weight: 1.0,
+            }; crate::backdrop_blur::MAX_HELD_PAPERS],
+            paper_count: 1,
+            quarter_turns: 0,
+            crossfade_distinct: false,
+            format,
+            encoding,
+            device: (**device).clone(),
+            shown: Arc::new(Shown(Arc::new(Charge::new(bytes, &device.transient_display, device.transient_memory.clone())))),
+        }
     }
-    pub(crate) fn with_paper(mut self, document_to_surface: [f32; 6], document_extent: [u32; 2], quarter_turns: u32) -> Self {
-        self.document_to_surface = document_to_surface;
-        self.document_extent = document_extent;
+    pub(crate) fn with_blended_papers(
+        mut self,
+        layers: [crate::backdrop_blur::HeldPaperLayer; crate::backdrop_blur::MAX_HELD_PAPERS],
+        count: usize,
+        quarter_turns: u32,
+    ) -> Self {
+        self.papers = layers;
+        self.paper_count = count.clamp(1, crate::backdrop_blur::MAX_HELD_PAPERS);
         self.quarter_turns = quarter_turns;
+        self
+    }
+    pub(crate) fn combine_papers(
+        current_transform: [f32; 6],
+        current_extent: [u32; 2],
+        old: Option<&Self>,
+        old_alpha: Option<f32>,
+    ) -> ([crate::backdrop_blur::HeldPaperLayer; crate::backdrop_blur::MAX_HELD_PAPERS], usize) {
+        use crate::backdrop_blur::{HeldPaperLayer, MAX_HELD_PAPERS};
+        let alpha = old_alpha.unwrap_or(0.0).clamp(0.0, 1.0);
+        if alpha >= 1.0 && let Some(prev) = old {
+            return (prev.papers, prev.paper_count.clamp(1, MAX_HELD_PAPERS));
+        }
+        let mut combined = Vec::with_capacity(MAX_HELD_PAPERS + 1);
+        if 1.0 - alpha > 0.0 {
+            combined.push(HeldPaperLayer {
+                document_to_surface: current_transform,
+                document_extent: current_extent,
+                weight: 1.0 - alpha,
+            });
+        }
+        if alpha > 0.0 && let Some(prev) = old {
+            for layer in &prev.papers[..prev.paper_count.min(MAX_HELD_PAPERS)] {
+                let w = layer.weight * alpha;
+                if w <= 0.0 {
+                    continue;
+                }
+                if let Some(existing) = combined.iter_mut().find(|entry| {
+                    entry.document_to_surface == layer.document_to_surface
+                        && entry.document_extent == layer.document_extent
+                }) {
+                    existing.weight += w;
+                } else {
+                    combined.push(HeldPaperLayer { weight: w, ..*layer });
+                }
+            }
+        }
+        if combined.is_empty() {
+            combined.push(HeldPaperLayer {
+                document_to_surface: current_transform,
+                document_extent: current_extent,
+                weight: 1.0,
+            });
+        }
+        combined.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+        combined.truncate(MAX_HELD_PAPERS);
+        let sum: f32 = combined.iter().map(|entry| entry.weight).sum();
+        if sum > 0.0 {
+            for entry in &mut combined {
+                entry.weight /= sum;
+            }
+        }
+        let mut out = [HeldPaperLayer::default(); MAX_HELD_PAPERS];
+        let count = combined.len().min(MAX_HELD_PAPERS);
+        for (dst, src) in out.iter_mut().zip(combined.into_iter().take(count)) {
+            *dst = src;
+        }
+        (out, count)
+    }
+    pub(crate) fn paper_layers(&self) -> &[crate::backdrop_blur::HeldPaperLayer] {
+        &self.papers[..self.paper_count.min(crate::backdrop_blur::MAX_HELD_PAPERS)]
+    }
+    pub fn with_crossfade_distinct(mut self, enabled: bool) -> Self {
+        self.crossfade_distinct = enabled;
         self
     }
     pub fn canvas_texture(&self) -> Option<wgpu::Texture> {
         self.canvas.as_ref().map(|view| view.texture().clone())
     }
     pub(crate) fn covers(&self, document: Option<(u64, layer_core::PortableId)>, showing: bool) -> bool {
-        !showing || self.document.is_none_or(|held| document.is_some_and(|(_, current)| current == held))
+        !showing || self.crossfade_distinct || self.document.is_none_or(|held| document.is_some_and(|(_, current)| current == held))
     }
     pub(crate) fn compatible(&self, device:&PipelineDevice,size:[u32;2],format:wgpu::TextureFormat,encoding:SdrSurfaceColor,quarter_turns:u32)->bool {
         self.device == **device && self.size == size && self.format == format && self.encoding == encoding && self.quarter_turns == quarter_turns
@@ -119,6 +205,10 @@ impl TransitionDraw {
         ]});
         Self {canvas:held.canvas.as_ref().map(group),navigator:held.navigator.as_ref().map(|(view,_)|group(view)),
             origin:held.navigator.as_ref().map_or([0.;2],|(_,rect)|[rect.min_x() as f32,rect.min_y() as f32]),uniform,fade:None,sharp_fade:None}
+    }
+    pub fn invalidate(&mut self) {
+        self.fade = None;
+        self.sharp_fade = None;
     }
     pub fn update(&mut self,uploads:&mut Uploads,encoder:&mut wgpu::CommandEncoder,fade:layer_render::CanvasFade,backdrop_margin:f32)->Result<(),GpuRasterError> {
         if self.fade==Some((fade, backdrop_margin)) {return Ok(());}

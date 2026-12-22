@@ -55,13 +55,23 @@ pub struct FrameClock {
     presentations: Mutex<VecDeque<(u64, u64)>>,
     next_presentation: AtomicU64,
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    worker_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 impl FrameClock {
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         *self.wake.lock().unwrap() = Some(wake);
     }
+    pub fn set_worker_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.worker_wake.lock().unwrap() = Some(wake);
+    }
     fn wake(&self) {
         let wake = self.wake.lock().unwrap().clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+    fn wake_worker(&self) {
+        let wake = self.worker_wake.lock().unwrap().clone();
         if let Some(wake) = wake {
             wake();
         }
@@ -155,14 +165,21 @@ impl FrameClock {
         self.release(|_| true);
     }
     fn release(&self, done: impl Fn(&(u64, u64)) -> bool) {
-        let admitted = {
+        let (owner_admitted, worker_idle) = {
             let mut presentations = self.presentations.lock().unwrap();
             let before = presentations.len();
             presentations.retain(|presentation| !done(presentation));
-            presentations.len() < before && presentations.len() <= QUEUED_INK_FRAMES
+            let after = presentations.len();
+            (
+                before > QUEUED_INK_FRAMES && after <= QUEUED_INK_FRAMES,
+                before > 0 && after == 0,
+            )
         };
-        if admitted {
+        if owner_admitted {
             self.wake();
+        }
+        if worker_idle {
+            self.wake_worker();
         }
     }
     fn resolved(&self, frame: &FrameFeedback) {
@@ -756,5 +773,37 @@ mod clock_tests {
         clock.release_presentations();
         assert!(clock.admits_frame(0, 2, start + 5 * period), "teardown releases every waiting frame");
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn single_ink_feedback_wakes_worker_without_spurious_owner_wake() {
+        let clock = FrameClock::default();
+        let period: u64 = 8_333_333;
+        clock.set_present_timing(PresentTiming::for_surface(wgpu::PresentMode::Fifo, InkPresentation::RetainedOnArrival));
+        clock.observe(period, period);
+        let owner_wakes = Arc::new(AtomicU64::new(0));
+        let worker_wakes = Arc::new(AtomicU64::new(0));
+        let o = Arc::clone(&owner_wakes);
+        let w = Arc::clone(&worker_wakes);
+        clock.set_wake(Arc::new(move || { o.fetch_add(1, Ordering::Relaxed); }));
+        clock.set_worker_wake(Arc::new(move || { w.fetch_add(1, Ordering::Relaxed); }));
+
+        let start = 10 * period;
+        let p1 = clock.presenting(start, true);
+        assert!(p1 > 0 && clock.presentation_pending());
+        clock.presented(start + period, period, &FrameFeedback { target_ns: start + period, presentation: p1, ..FrameFeedback::default() });
+        assert!(!clock.presentation_pending());
+        assert_eq!(worker_wakes.load(Ordering::Relaxed), 1, "feedback clearing presentation_pending must wake worker immediately");
+        assert_eq!(owner_wakes.load(Ordering::Relaxed), 0, "single static-camera presentation feedback must not spuriously wake owner");
+
+        let p2 = clock.presenting(start + 2 * period, true);
+        let p3 = clock.presenting(start + 3 * period, true);
+        assert!(!clock.admits_frame(0, 2, start + 3 * period));
+        clock.presented(start + 4 * period, period, &FrameFeedback { target_ns: start + 4 * period, presentation: p2, ..FrameFeedback::default() });
+        assert_eq!(owner_wakes.load(Ordering::Relaxed), 1, "unblocking owner backpressure must wake owner");
+        assert_eq!(worker_wakes.load(Ordering::Relaxed), 1, "worker still has one pending presentation");
+        clock.presented(start + 5 * period, period, &FrameFeedback { target_ns: start + 5 * period, presentation: p3, ..FrameFeedback::default() });
+        assert_eq!(owner_wakes.load(Ordering::Relaxed), 1, "clearing the remaining non-blocking presentation must not wake owner again");
+        assert_eq!(worker_wakes.load(Ordering::Relaxed), 2, "clearing the final pending presentation must wake worker");
     }
 }

@@ -74,6 +74,10 @@ impl Picker {
             [d[0] - radius, d[1] - radius, radius * 2., radius * 2.]
         })
     }
+    pub fn invalidate(&mut self) {
+        self.dirty = self.data.is_some();
+    }
+
     pub fn upload(
         &mut self,
         uploads: &mut Uploads,

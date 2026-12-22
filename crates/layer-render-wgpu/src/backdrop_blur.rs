@@ -305,13 +305,46 @@ fn merge(rects: &mut Vec<PixelRect>, mut rect: PixelRect) {
     rects.push(rect);
 }
 
-const PASS_STRIDE: u64 = 256;
-const PASS_SIZE: u64 = 224;
+const PASS_STRIDE: u64 = 512;
+const PASS_SIZE: u64 = 368;
 const QUARTER_PASS_BASE: u32 = 10;
 const QUARTER_PASS_CENTER: u32 = QUARTER_PASS_BASE + 4;
 const PASS_SLOTS: u64 = 20;
 const REPROJECTION_OFFSET: u64 = 32;
 const PAPER_AXES_OFFSET: u64 = 160;
+const HELD_PAPER_OFFSET: u64 = 224;
+pub(crate) const MAX_HELD_PAPERS: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct HeldPaperLayer {
+    pub document_to_surface: [f32; 6],
+    pub document_extent: [u32; 2],
+    pub weight: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct HeldPaper {
+    pub layers: [HeldPaperLayer; MAX_HELD_PAPERS],
+    pub count: usize,
+}
+
+impl HeldPaper {
+    pub(crate) fn scaled(layers: &[HeldPaperLayer], alpha: f32) -> Option<Self> {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.0 || layers.is_empty() {
+            return None;
+        }
+        let mut out = Self::default();
+        for layer in layers.iter().take(MAX_HELD_PAPERS) {
+            let weight = layer.weight * alpha;
+            if weight > 0.0 {
+                out.layers[out.count] = HeldPaperLayer { weight, ..*layer };
+                out.count += 1;
+            }
+        }
+        (out.count > 0).then_some(out)
+    }
+}
 const SLACK: u32 = 96;
 const MOTION_SLACK: u32 = 48;
 const REFRESH_FRAMES: u32 = 4;
@@ -777,7 +810,7 @@ impl BlurPlanner {
         } else {
             SLACK
         };
-        self.moving = damage.is_none();
+        self.moving = moved && damage.is_none();
         let old = if damage.is_some() && !(axes_changed && cached_surround) { std::mem::take(&mut self.valid) } else { Vec::new() };
         let cached_before = |b: &PixelRect| old.iter().any(|v| contains(*v, *b));
         let (local, stale): (Vec<PixelRect>, Vec<PixelRect>) = damage.into_iter().flatten().partition(|d| {
@@ -944,6 +977,8 @@ pub(crate) struct BackdropBlur {
     planner: BlurPlanner,
     rail_blur: RailBlurState,
     paper_axes: [[f32; 4]; 2],
+    held_paper: [[f32; 4]; 9],
+    pending_held_paper: Option<HeldPaper>,
     edge_areas: Vec<(PixelRect, bool, usize)>,
     region_buffer: Option<wgpu::Buffer>,
     uploaded: Arc<AtomicBool>,
@@ -1288,6 +1323,8 @@ impl BackdropBlur {
             planner: BlurPlanner::new(),
             rail_blur: RailBlurState::default(),
             paper_axes: [[0.0; 4]; 2],
+            held_paper: [[0.0; 4]; 9],
+            pending_held_paper: None,
             edge_areas: Vec::new(),
             region_buffer: None,
             uploaded: Arc::new(AtomicBool::new(false)),
@@ -1466,7 +1503,7 @@ impl BackdropBlur {
         self.passes.resize(PASS_STRIDE as usize * (QUARTER_PASS_BASE as usize + 9), 0);
         self.passes.fill(0);
         let quarter = self.level_size(2);
-        let (offset, turns, reprojection, paper_axes, body_rules) = (self.style.offset, self.turns as f32, self.planner.reprojection.0, self.paper_axes, self.body_rules);
+        let (offset, turns, reprojection, paper_axes, held_paper, body_rules) = (self.style.offset, self.turns as f32, self.planner.reprojection.0, self.paper_axes, self.held_paper, self.body_rules);
         let ext_f = [extent[0] as f32, extent[1] as f32];
         let write = |passes: &mut [u8], index: u32, target: [u32; 2], source: [u32; 2], uv_origin: [f32; 2], sample_map: [f32; 4], mirror: [f32; 4]| {
             let slot = &mut passes[index as usize * PASS_STRIDE as usize..];
@@ -1486,7 +1523,8 @@ impl BackdropBlur {
             .chain(body_rules.iter().flat_map(|rule| rule.unwrap_or([[0.; 4]; 2])).flatten())
             .chain(paper_axes.into_iter().flatten())
             .chain(sample_map)
-            .chain(mirror);
+            .chain(mirror)
+            .chain(held_paper.into_iter().flatten());
             for (dst, v) in slot.as_chunks_mut::<4>().0.iter_mut().zip(values) {
                 *dst = v.to_ne_bytes();
             }
@@ -1645,6 +1683,10 @@ impl BackdropBlur {
             .collect()
     }
 
+    pub(crate) fn set_held_paper(&mut self, held_paper: Option<HeldPaper>) {
+        self.pending_held_paper = held_paper;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -1692,6 +1734,7 @@ impl BackdropBlur {
             self.planner.clear_all();
             self.rail_blur.clear();
             self.paper_axes = [[0.0; 4]; 2];
+            self.held_paper = [[0.0; 4]; 9];
             self.extent = [0; 2];
             self.logical = [0; 2];
             return Ok(false);
@@ -1721,7 +1764,20 @@ impl BackdropBlur {
         let reach = self.style.reach();
         let document = camera.then(surface_rotation(turns, size));
         let paper_axes = paper_coverage_axes(document, document_extent, self.style.blur_half_width());
-        let axes_changed = self.paper_axes != paper_axes;
+        let mut held_paper = [[0.0; 4]; 9];
+        if let Some(held) = self.pending_held_paper {
+            for (i, layer) in held.layers[..held.count.min(MAX_HELD_PAPERS)].iter().enumerate() {
+                if layer.weight <= 0.0 {
+                    continue;
+                }
+                let held_doc = Affine(layer.document_to_surface).then(surface_rotation(turns, size));
+                let [hx, hy] = paper_coverage_axes(held_doc, layer.document_extent, self.style.blur_half_width());
+                held_paper[i] = hx;
+                held_paper[MAX_HELD_PAPERS + i] = hy;
+                held_paper[2 * MAX_HELD_PAPERS][i] = layer.weight.clamp(0.0, 1.0);
+            }
+        }
+        let axes_changed = self.paper_axes != paper_axes || self.held_paper != held_paper;
         let cached_surround = self.body_rules.iter().any(|slot| slot.is_some_and(|[_, o]| is_surround_step(o)));
         let had_main_reproj = self.planner.reprojection != Affine::IDENTITY;
         let main_plan = if non_rail_bounds.is_empty() {
@@ -1763,7 +1819,9 @@ impl BackdropBlur {
             } else {
                 if axes_changed {
                     self.paper_axes = paper_axes;
+                    self.held_paper = held_paper;
                     self.patch_pass_field(PAPER_AXES_OFFSET as usize, paper_axes.as_flattened());
+                    self.patch_pass_field(HELD_PAPER_OFFSET as usize, held_paper.as_flattened());
                 }
                 if plan.reproj_changed {
                     self.patch_pass_field(REPROJECTION_OFFSET as usize, &plan.reprojection.0);

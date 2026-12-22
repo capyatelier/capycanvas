@@ -886,6 +886,7 @@ impl OwnerFixture {
     pub(super) fn settle(&mut self, max_turns: usize) -> usize {
         (1..=max_turns).find(|_| {
             self.turn();
+            self.deliver();
             self.frame_demand() == Demand::Wait
         }).unwrap_or_else(|| panic!("the owner still wants frames after {max_turns} turns: {:?}", self.frame_demand()))
     }

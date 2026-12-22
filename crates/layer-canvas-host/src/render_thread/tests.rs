@@ -1554,6 +1554,7 @@ fn canvas_transition_coalesces_into_submitted_frame_without_extra_command() {
     };
     let _ = drain();
     report.showing_drawing.store(true, Ordering::Release);
+    report.showing_navigator.store(true, Ordering::Release);
     session.frame(1_000_000_000, 1_000_000_000).unwrap();
     let _ = drain();
 
@@ -1563,7 +1564,7 @@ fn canvas_transition_coalesces_into_submitted_frame_without_extra_command() {
     assert!(!backpressured.iter().any(|command| matches!(command, Command::Frame(..))));
     assert!(backpressured.iter().any(|command| matches!(
         command,
-        Command::CanvasTransition(fade) if fade.drawing.is_some_and(|a| (a - 8. / 27.).abs() < 1e-6)
+        Command::CanvasTransition(fade) if fade.drawing.is_none() && fade.navigator.is_some_and(|a| (a - 8. / 27.).abs() < 1e-6)
     )));
     in_flight.store(0, Ordering::Release);
 
@@ -1597,8 +1598,8 @@ fn canvas_transition_coalesces_into_submitted_frame_without_extra_command() {
     assert_eq!(
         frames[0].canvas_transition,
         layer_render::CanvasFade {
-            drawing: Some(0.125),
-            navigator: Some(1.),
+            drawing: None,
+            navigator: Some(0.125),
         }
     );
 
@@ -1627,13 +1628,6 @@ fn canvas_transition_coalesces_into_submitted_frame_without_extra_command() {
     nav_report.showing_drawing.store(true, Ordering::Release);
     nav_session.frame(1_000_000_000, 1_000_000_000).unwrap();
     let _ = drain_nav();
-    nav_session.frame(1_150_000_000, 1_150_000_000).unwrap();
-    let done = drain_nav();
-    assert!(done.iter().any(|command| matches!(
-        command,
-        Command::Frame(frame, _) if frame.canvas_transition.drawing.is_none()
-    )));
-    assert!(!done.iter().any(|command| matches!(command, Command::CanvasTransition(..))));
     nav_report.showing_navigator.store(true, Ordering::Release);
     nav_session.frame(1_200_000_000, 1_200_000_000).unwrap();
     let _ = drain_nav();
@@ -2977,7 +2971,7 @@ fn an_idle_sdr_worker_holding_a_color_candidate_past_its_timeout_wakes_on_the_de
     owner.prepare_color(document, EvaluationContext::default(), layer_core::BrushSnapshot::default(), view).unwrap();
     let Ok(Command::PrepareColor(request)) = commands.try_recv() else { panic!("the owner sends its color request") };
     worker.prepare_color(*request, false);
-    assert_eq!(worker.revisit(worker.stamp()), Some(61_000_000_000), "an otherwise idle SDR worker revisits at the candidate's timeout on its runtime clock");
+    assert_eq!(worker.revisit(worker.stamp(), false), Some(61_000_000_000), "an otherwise idle SDR worker revisits at the candidate's timeout on its runtime clock");
     runtime.store(61_000_000_000, Ordering::Release);
     worker.advance_color();
     assert_eq!(owner.poll_prepared_color(), Some(Err("Color renderer preparation timed out".into())), "the deadline's wake alone fails the request");
@@ -6021,7 +6015,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
     std::thread::sleep(Duration::from_millis(12));
     let stamp = worker.stamp();
     assert!(
-        worker.chrome_quiet_due_at(stamp) || worker.revisit(stamp).is_some(),
+        worker.chrome_quiet_due_at(stamp) || worker.revisit(stamp, false).is_some(),
         "crossing the two-refresh boundary between flush and idle must keep a wake for the final chrome update"
     );
     assert!(worker.chrome_quiet_due_at(stamp));
@@ -6029,7 +6023,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
     assert_eq!(worker.shown_chrome, final_rev, "servicing once must present the final chrome revision");
     assert!(worker.deferred_chrome_deadline.is_none());
     let after = worker.stamp();
-    assert!(!worker.chrome_quiet_due_at(after) && worker.revisit(after).is_none());
+    assert!(!worker.chrome_quiet_due_at(after) && worker.revisit(after, false).is_none());
 
     worker.inherited_surface = true;
     worker.last_view = None;
@@ -6041,7 +6035,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
     assert!(worker.deferred_chrome_deadline.is_none());
     let held_stamp = worker.stamp();
     assert!(
-        !worker.chrome_quiet_due_at(held_stamp) && worker.revisit(held_stamp).is_none(),
+        !worker.chrome_quiet_due_at(held_stamp) && worker.revisit(held_stamp, false).is_none(),
         "surface holds must not spin on expired chrome quiet timers"
     );
 
@@ -6074,7 +6068,7 @@ fn idle_sdr_worker_services_final_chrome_across_quiet_boundary_without_spinning_
     assert!(worker.deferred_chrome_deadline.is_none());
     let compile_stamp = worker.stamp();
     assert!(
-        !worker.chrome_quiet_due_at(compile_stamp) && worker.revisit(compile_stamp).is_none(),
+        !worker.chrome_quiet_due_at(compile_stamp) && worker.revisit(compile_stamp, false).is_none(),
         "compile waits must not spin on expired chrome quiet timers"
     );
     drop(_batch);
@@ -6342,4 +6336,826 @@ fn rapid_a_to_b_to_a_within_50ms_never_presents_black_or_flat_glass_during_initi
         );
     }
     w_a2.stop();
+}
+
+
+#[test]
+fn tab_switch_fade_paces_60_90_120_hz_through_idle_coalesces_input_and_emits_no_fade_host_demand() {
+    let color = layer_core::color::DocumentColor::default();
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let extent = [64u32, 64];
+    let make_doc = |rgb: [u8; 4]| {
+        let mut doc = layer_core::Document::new(
+            layer_core::PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let SourceTarget::Paint(paint) = doc.scene().source_target(doc.scene().order()[0]).unwrap() else { unreachable!() };
+        doc.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent, move |_, _| rgb).into(),
+        ));
+        doc
+    };
+    let doc_a = make_doc([240, 20, 20, 255]);
+    let doc_b = make_doc([20, 40, 240, 255]);
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let geom = Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. };
+
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+        &CanvasPlatform::test().create_instance(),
+        &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+    ))
+    .unwrap();
+    let mut seed_r = *gpu.factory.rasterizer(color).unwrap();
+    fn make_packet<'a>(doc: &'a layer_core::Document, view: ViewState, extent: [u32; 2]) -> FramePacket<'a> {
+        FramePacket {
+            time_seconds: 0.,
+            view,
+            document_extent: extent,
+            scene: doc.scene(),
+            inspect_mask: None,
+            selection_overlays: None,
+            dabs: &[],
+            dab_batches: &[],
+            restore_rasters: &[],
+            stamp_publication: None,
+            reset_layers: true,
+            commit_rasters: true,
+            composite_all: true,
+            blend_space: Default::default(),
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !seed_r.showing_drawing() {
+        assert!(std::time::Instant::now() < deadline);
+        if seed_r.can_submit() {
+            let _ = seed_r.submit_when_ready(make_packet(&doc_a, view, extent), None);
+        }
+        seed_r.wait_idle().unwrap();
+    }
+    let held_for = |format: wgpu::TextureFormat, color_enc: layer_render_wgpu::SdrSurfaceColor| {
+        let mut seed_presenter = layer_render_wgpu::ViewportPresenter::for_surface(&seed_r, format, color_enc).unwrap();
+        pollster::block_on(seed_presenter.prepare(&seed_r)).unwrap();
+        let seed_tex = seed_r.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("pace-seed"),
+            size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        seed_presenter.present(&seed_r, &seed_tex.create_view(&Default::default()), view, [0.; 4]).unwrap();
+        seed_presenter.capture_held(seed_r.device(), seed_r.queue()).unwrap()
+    };
+
+    for (hz, min_ticks, max_ticks) in [(60u32, 9usize, 11usize), (90, 13, 16), (120, 17, 20)] {
+        let now = Arc::new(AtomicU64::new(1_000_000_000));
+        let (presented_tx, presented_rx) = mpsc::channel();
+        let parent = QuietParent(presented_tx, Arc::default(), Arc::default(), false, Arc::default(), Arc::default());
+        let (owner, _commands, _chrome, _reply) = channels(color);
+        let report = owner.report.clone();
+        let mut worker = pollster::block_on(Worker::new(
+            WorkerHost {
+                platform: CanvasPlatform::test(),
+                parent: Box::new(parent),
+                transition: None,
+                chrome: None,
+                runtime: Arc::new(SetClock(now.clone())),
+            },
+            Arc::new(NoopWake),
+            Arc::default(),
+            Arc::new(ChromeStatus::new(0)),
+            WorkerSlots { report: report.clone(), ..WorkerSlots::default() },
+            color,
+            &localization,
+        ))
+        .unwrap();
+        worker.chrome = visible_chrome();
+        worker.display_rate_hz = hz;
+        worker.set_view(view, geom).unwrap();
+        let held_a = held_for(worker.config.format, worker.view_color.surface());
+        worker.presenter.adopt_held(Some(held_a.with_crossfade_distinct(true)));
+        let mut first = true;
+        while !worker.renderer.showing_drawing() || !worker.renderer.settled() {
+            if worker.renderer.can_submit() {
+                let mut pkt = make_packet(&doc_b, view, extent);
+                if !first {
+                    pkt.reset_layers = false;
+                    pkt.composite_all = false;
+                }
+                first = false;
+                let _ = worker.renderer.submit_when_ready(pkt, None);
+            }
+            worker.renderer.wait_idle().unwrap();
+        }
+        while !worker.presenter.prepare_chrome(&worker.renderer) {
+            worker.renderer.drive_shader_compilation();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+        assert!(presented_rx.try_recv().is_ok(), "{hz}Hz: initial fade frame must present");
+        assert!(worker.presenter.tab_switch_fading());
+        let _ = worker.publish_demand(&report, worker.stamp());
+        assert!(
+            !report.pending_work.load(Ordering::Acquire) && report.due.lock().unwrap().is_none(),
+            "{hz}Hz: fade must not emit host demand"
+        );
+
+        let mut fade_presents = 0usize;
+        let mut guard = 0usize;
+        while let Some(next_ns) = worker.revisit(worker.stamp(), false) {
+            let cur = now.load(Ordering::Acquire);
+            assert!(next_ns > cur, "{hz}Hz: revisit must return strictly future deadline: {next_ns} <= {cur}");
+            now.store(next_ns, Ordering::Release);
+            worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+            assert!(presented_rx.try_recv().is_ok(), "{hz}Hz: deadline wake must present a frame");
+            fade_presents += 1;
+            let _ = worker.publish_demand(&report, worker.stamp());
+            assert!(
+                !report.pending_work.load(Ordering::Acquire) && report.due.lock().unwrap().is_none(),
+                "{hz}Hz tick {fade_presents}: fade-only tick must not publish host demand"
+            );
+            guard += 1;
+            assert!(guard < 40, "{hz}Hz: fade did not settle");
+        }
+        assert!(
+            (min_ticks..=max_ticks).contains(&fade_presents),
+            "{hz}Hz: expected {min_ticks}..={max_ticks} fade ticks, got {fade_presents}"
+        );
+        assert!(!worker.presenter.tab_switch_fading(), "{hz}Hz: fade must be finished");
+        assert!(report.settled.load(Ordering::Acquire), "{hz}Hz: worker must settle after final pure-B frame");
+        now.fetch_add(50_000_000, Ordering::AcqRel);
+        worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+        assert!(presented_rx.try_recv().is_err(), "{hz}Hz: pure B must be presented only once");
+    }
+
+    let now = Arc::new(AtomicU64::new(5_000_000_000));
+    let (presented_tx, presented_rx) = mpsc::channel();
+    let parent = QuietParent(presented_tx, Arc::default(), Arc::default(), false, Arc::default(), Arc::default());
+    let (owner, _commands, _chrome, _reply) = channels(color);
+    let report = owner.report.clone();
+    let mut worker = pollster::block_on(Worker::new(
+        WorkerHost {
+            platform: CanvasPlatform::test(),
+            parent: Box::new(parent),
+            transition: None,
+            chrome: None,
+            runtime: Arc::new(SetClock(now.clone())),
+        },
+        Arc::new(NoopWake),
+        Arc::default(),
+        Arc::new(ChromeStatus::new(0)),
+        WorkerSlots { report: report.clone(), ..WorkerSlots::default() },
+        color,
+        &localization,
+    ))
+    .unwrap();
+    worker.chrome = visible_chrome();
+    worker.display_rate_hz = 60;
+    worker.set_view(view, geom).unwrap();
+    let held_a = held_for(worker.config.format, worker.view_color.surface());
+    worker.presenter.adopt_held(Some(held_a.clone().with_crossfade_distinct(true)));
+    while !worker.renderer.showing_drawing() {
+        if worker.renderer.can_submit() {
+            let _ = worker.renderer.submit_when_ready(solid_packet(&doc_b, view, extent), None);
+        }
+        worker.renderer.wait_idle().unwrap();
+    }
+    while !worker.presenter.prepare_chrome(&worker.renderer) {
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_ok());
+
+    let period = worker.fade_period_ns();
+    now.store(5_000_000_000 + period / 2, Ordering::Release);
+    worker.pending_present = true;
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_ok(), "input frame coalesced with fade must present");
+    let shifted = worker.revisit(worker.stamp(), false).expect("coalesced fade keeps pacing");
+    assert_eq!(
+        shifted,
+        5_000_000_000 + period / 2 + period,
+        "input present must shift next fade deadline by one period from the coalesced present"
+    );
+
+    now.store(5_090_000_000, Ordering::Release);
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_ok(), "missed ticks must coalesce into a single present");
+    assert!(presented_rx.try_recv().is_err());
+    let after_skip = worker.revisit(worker.stamp(), false).expect("fade continues after skipped ticks");
+    assert_eq!(after_skip, 5_090_000_000 + period);
+
+    now.store(5_300_000_000, Ordering::Release);
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_ok(), "jumping past end presents pure B once");
+    assert!(!worker.presenter.tab_switch_fading());
+    assert_eq!(worker.revisit(worker.stamp(), false), None);
+
+    let host_clock = BrowserWorkerClock::new(6_000_000_000, 16_666_667);
+    host_clock.begin(6_000_000_000, true);
+    let (h_tx, h_rx) = mpsc::channel();
+    let h_parent = QuietParent(h_tx, Arc::default(), Arc::default(), false, Arc::default(), Arc::default());
+    let mut h_worker = pollster::block_on(Worker::new(
+        WorkerHost {
+            platform: CanvasPlatform::test(),
+            parent: Box::new(h_parent),
+            transition: None,
+            chrome: None,
+            runtime: host_clock.clone(),
+        },
+        Arc::new(NoopWake),
+        Arc::default(),
+        Arc::new(ChromeStatus::new(0)),
+        WorkerSlots { report: report.clone(), ..WorkerSlots::default() },
+        color,
+        &localization,
+    ))
+    .unwrap();
+    h_worker.chrome = visible_chrome();
+    h_worker.set_view(view, geom).unwrap();
+    h_worker.presenter.adopt_held(Some(held_a.with_crossfade_distinct(true)));
+    while !h_worker.renderer.showing_drawing() {
+        if h_worker.renderer.can_submit() {
+            let _ = h_worker.renderer.submit_when_ready(make_packet(&doc_b, view, extent), None);
+        }
+        h_worker.renderer.wait_idle().unwrap();
+    }
+    while !h_worker.presenter.prepare_chrome(&h_worker.renderer) {
+        h_worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h_worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(h_rx.try_recv().is_ok());
+    assert!(h_worker.host_present_spent());
+    let wake_ns = h_worker.revisit(h_worker.stamp(), false).expect("host-paced fade requests next serial");
+    assert_eq!(wake_ns, 6_000_000_001);
+    h_worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(h_rx.try_recv().is_err(), "spent host serial must not double-present");
+    host_clock.begin(6_016_000_000, true);
+    h_worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(h_rx.try_recv().is_ok(), "next active host serial presents even with slight early jitter");
+}
+
+#[test]
+fn tab_switch_fade_suppresses_deadlines_when_blocked_hidden_detached_or_unready_and_wakes_on_reduced_motion_and_gallery() {
+    use crate::composed::ComposedChromeState;
+    assert!(
+        !Command::ReducedMotion(true).waits_behind_a_held_frame(),
+        "Command::ReducedMotion must pass through the initial hold"
+    );
+
+    let color = layer_core::color::DocumentColor::default();
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let extent = [64u32, 64];
+    let make_doc = |rgb: [u8; 4]| {
+        let mut doc = layer_core::Document::new(
+            layer_core::PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let SourceTarget::Paint(paint) = doc.scene().source_target(doc.scene().order()[0]).unwrap() else { unreachable!() };
+        doc.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent, move |_, _| rgb).into(),
+        ));
+        doc
+    };
+    let doc_a = make_doc([240, 20, 20, 255]);
+    let doc_b = make_doc([20, 40, 240, 255]);
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let geom = Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. };
+
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+        &CanvasPlatform::test().create_instance(),
+        &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+    ))
+    .unwrap();
+    let chrome_tex = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("fade-gate-chrome"),
+        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT,
+        usage: COMPOSED_USAGE | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let chrome = Arc::new(PublishedLayer::default());
+    *chrome.chrome.lock().unwrap() = Some(Arc::new(ComposedChromeState {
+        revision: 1,
+        surround: [0.025, 0.025, 0.025, 1.0],
+        still: None,
+        style: Default::default(),
+        backdrops: Vec::new(),
+        elevated_backdrops: Vec::new(),
+    }));
+    chrome.publish(&chrome_tex, 0);
+
+    let mut seed_r = *gpu.factory.rasterizer(color).unwrap();
+    fn make_packet<'a>(doc: &'a layer_core::Document, view: ViewState, extent: [u32; 2]) -> FramePacket<'a> {
+        FramePacket {
+            time_seconds: 0.,
+            view,
+            document_extent: extent,
+            scene: doc.scene(),
+            inspect_mask: None,
+            selection_overlays: None,
+            dabs: &[],
+            dab_batches: &[],
+            restore_rasters: &[],
+            stamp_publication: None,
+            reset_layers: true,
+            commit_rasters: true,
+            composite_all: true,
+            blend_space: Default::default(),
+        }
+    }
+    while !seed_r.showing_drawing() {
+        if seed_r.can_submit() {
+            let _ = seed_r.submit_when_ready(make_packet(&doc_a, view, extent), None);
+        }
+        seed_r.wait_idle().unwrap();
+    }
+    struct DetachableParent(QuietParent, Arc<AtomicBool>);
+    struct DetachableSurface(Box<dyn CanvasSurface>, Arc<AtomicBool>);
+    impl CanvasSurface for DetachableSurface {
+        fn compositor_gpu(&mut self) -> Result<Option<String>, String> { self.0.compositor_gpu() }
+        fn target(&self) -> wgpu::SurfaceTargetUnsafe { self.0.target() }
+        fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { self.0.describe_hdr() }
+        fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { self.0.compositor_describes_wide_color() }
+        fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { self.0.describe_sdr() }
+        fn offscreen_format(&self) -> Option<wgpu::TextureFormat> { self.0.offscreen_format() }
+        fn on_offscreen_frame(&mut self, d: &wgpu::Device, q: &wgpu::Queue, t: &wgpu::Texture, e: [u32; 2]) { self.0.on_offscreen_frame(d, q, t, e); }
+        fn on_offscreen_present(&mut self, e: [u32; 2]) { self.0.on_offscreen_present(e); }
+        fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { self.0.screen_color() }
+        fn feedback_pending(&self) -> bool { self.0.feedback_pending() }
+        fn watching_display(&self) -> bool { self.0.watching_display() }
+        fn set_clock(&mut self, c: Arc<FrameClock>) { self.0.set_clock(c); }
+        fn has_viewport(&self) -> bool { self.0.has_viewport() }
+        fn attached(&self) -> bool { self.1.load(Ordering::Acquire) }
+        fn geometry(&mut self, g: Geometry) -> bool { self.0.geometry(g) }
+        fn dispatch(&mut self) -> Result<(), String> { self.0.dispatch() }
+        fn synchronize(&mut self) -> Result<(), String> { self.0.synchronize() }
+        fn present_attached(&self, p: &mut dyn FnMut()) -> bool { self.0.present_attached(p) }
+        fn initial_commit(&self) { self.0.initial_commit(); }
+        fn take_initial_commit(&mut self) -> bool { self.0.take_initial_commit() }
+        fn launch_frame(&self, c: Arc<LaunchCompletion>) { self.0.launch_frame(c); }
+        fn feedback(&mut self, i: u64, f: FrameFeedback) { self.0.feedback(i, f); }
+        fn set_viewport_crop(&mut self, e: [u32; 2], s: OutputScale) { self.0.set_viewport_crop(e, s); }
+    }
+    impl CanvasParent for DetachableParent {
+        fn create_surface(&self, clock: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+            Ok(Box::new(DetachableSurface(self.0.create_surface(clock)?, self.1.clone())))
+        }
+    }
+
+    let now = Arc::new(AtomicU64::new(1_000_000_000));
+    let attached = Arc::new(AtomicBool::new(true));
+    let (presented_tx, presented_rx) = mpsc::channel();
+    let parent = DetachableParent(
+        QuietParent(presented_tx, Arc::default(), Arc::default(), false, Arc::default(), Arc::default()),
+        attached.clone(),
+    );
+    let (owner, _commands, _chrome, _reply) = channels(color);
+    let report = owner.report.clone();
+    let mut worker = pollster::block_on(Worker::new(
+        WorkerHost {
+            platform: CanvasPlatform::test(),
+            parent: Box::new(parent),
+            transition: None,
+            chrome: Some(chrome.clone()),
+            runtime: Arc::new(SetClock(now.clone())),
+        },
+        Arc::new(NoopWake),
+        Arc::default(),
+        Arc::new(ChromeStatus::new(0)),
+        WorkerSlots { report: report.clone(), ..WorkerSlots::default() },
+        color,
+        &localization,
+    ))
+    .unwrap();
+    let mut seed_presenter = layer_render_wgpu::ViewportPresenter::for_surface(
+        &seed_r,
+        worker.config.format,
+        worker.view_color.surface(),
+    )
+    .unwrap();
+    pollster::block_on(seed_presenter.prepare(&seed_r)).unwrap();
+    let seed_tex = seed_r.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("gate-seed"),
+        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: worker.config.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    seed_presenter.present(&seed_r, &seed_tex.create_view(&Default::default()), view, [0.; 4]).unwrap();
+    let held_a = seed_presenter.capture_held(seed_r.device(), seed_r.queue()).unwrap();
+    worker.chrome = visible_chrome();
+    worker.display_rate_hz = 60;
+    worker.set_view(view, geom).unwrap();
+    worker.presenter.adopt_held(Some(held_a.clone().with_crossfade_distinct(true)));
+    while !worker.renderer.showing_drawing() {
+        if worker.renderer.can_submit() {
+            let _ = worker.renderer.submit_when_ready(solid_packet(&doc_b, view, extent), None);
+        }
+        worker.renderer.wait_idle().unwrap();
+    }
+    while !worker.presenter.prepare_chrome(&worker.renderer) {
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_ok());
+    assert!(worker.presenter.tab_switch_fading());
+    assert!(worker.revisit(worker.stamp(), false).is_some());
+
+    now.store(1_050_000_000, Ordering::Release);
+    assert_eq!(
+        worker.revisit(worker.stamp(), true),
+        None,
+        "blocked pending frame must suppress expired fade revisit so classify cannot spin"
+    );
+    let blocked_facts = WorkerFacts {
+        work: worker.fade_tick_due_at(1_050_000_000, true),
+        submission: false,
+        head: Head::Held(Input::Decode),
+        visible: true,
+        presenting: false,
+        polls: [None, worker.revisit(worker.stamp(), true)],
+    };
+    assert_eq!(
+        layer_render_wgpu::classify(&DemandState::worker(1_050_000_000, Outlook::default(), blocked_facts)),
+        Demand::Blocked(Input::Decode),
+        "blocked frame during active fade must park Blocked, not spin Runnable"
+    );
+
+    worker.hidden = true;
+    assert_eq!(worker.revisit(worker.stamp(), false), None, "hidden worker must suppress fade deadline");
+    worker.hidden = false;
+
+    attached.store(false, Ordering::Release);
+    assert_eq!(worker.revisit(worker.stamp(), false), None, "detached surface must suppress fade deadline");
+    attached.store(true, Ordering::Release);
+
+    worker.clock.set_present_timing(PresentTiming::VsyncOnArrival);
+    let pending_id = worker.clock.presenting(1_050_000_000, true);
+    assert!(pending_id > 0 && worker.clock.presentation_pending());
+    assert_eq!(
+        worker.revisit(worker.stamp(), false),
+        None,
+        "native presentation backpressure must suppress fade deadline"
+    );
+    worker.clock.release_presentations();
+
+    let doc_b_reloaded = layer_core::Document::from_artwork(doc_b.artwork.clone()).unwrap();
+    worker
+        .renderer
+        .prepare_startup(&doc_b_reloaded, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), false)
+        .unwrap();
+    assert!(!worker.renderer.showing_drawing());
+    assert!(
+        !worker.canvas_handoff_ready(),
+        "temporary loss of showing_drawing mid-fade must block Canvas path to preserve blended surface"
+    );
+    let latest_chrome = chrome.latest().unwrap();
+    assert!(
+        matches!(worker.ui_alone_plan(&latest_chrome, true), UiAlonePlan::HoldSurface),
+        "temporary loss of readiness mid-fade must HoldSurface instead of flashing held A"
+    );
+    assert_eq!(worker.revisit(worker.stamp(), false), None, "unready mid-fade must not arm timer");
+
+    while !worker.renderer.showing_drawing() {
+        if worker.renderer.can_submit() {
+            let _ = worker.renderer.submit_when_ready(make_packet(&doc_b_reloaded, view, extent), None);
+        }
+        worker.renderer.wait_idle().unwrap();
+    }
+    assert!(worker.presenter.set_reduced_motion(true));
+    worker.sync_tab_switch_fading();
+    worker.pending_present |= worker.last_view.is_some_and(|v| worker.presenter.needs_present(&worker.renderer, v, worker.surround));
+    assert!(worker.pending_present, "mid-fade reduced motion toggle must mark pending_present");
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_ok());
+    assert!(!worker.presenter.tab_switch_fading());
+
+    now.store(2_000_000_000, Ordering::Release);
+    worker.presenter.set_reduced_motion(false);
+    worker.presenter.adopt_held(Some(held_a.with_crossfade_distinct(true)));
+    worker.pending_present = true;
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_ok());
+    assert!(worker.presenter.tab_switch_fading());
+    chrome.idle.store(true, Ordering::Release);
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(!worker.presenter.tab_switch_fading(), "Gallery/idle mid-fade must cancel fade");
+    assert_eq!(worker.revisit(worker.stamp(), false), None);
+}
+
+fn solid_paint_doc(extent: [u32; 2], rgb: [u8; 4]) -> layer_core::Document {
+    let mut doc = layer_core::Document::new(
+        layer_core::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+    );
+    let SourceTarget::Paint(paint) = doc.scene().source_target(doc.scene().order()[0]).unwrap() else { unreachable!() };
+    doc.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::PaintBase::new(
+        layer_core::color::source::rgba8_source(extent, move |_, _| rgb).into(),
+    ));
+    doc
+}
+
+fn solid_packet<'a>(doc: &'a layer_core::Document, view: ViewState, extent: [u32; 2]) -> FramePacket<'a> {
+    FramePacket {
+        time_seconds: 0.,
+        view,
+        document_extent: extent,
+        scene: doc.scene(),
+        inspect_mask: None,
+        selection_overlays: None,
+        dabs: &[],
+        dab_batches: &[],
+        restore_rasters: &[],
+        stamp_publication: None,
+        reset_layers: true,
+        commit_rasters: true,
+        composite_all: true,
+        blend_space: Default::default(),
+    }
+}
+
+#[test]
+fn fade_with_glass_panel_settles_without_second_pure_b_present_and_gates_expired_settle_deadlines() {
+    use layer_render_wgpu::{Demand, DemandState, Head, Input, Outlook, WorkerFacts};
+
+    let extent = [128u32, 128];
+    let doc_a = solid_paint_doc(extent, [220, 32, 32, 255]);
+    let doc_b = solid_paint_doc(extent, [32, 80, 220, 255]);
+    let color = doc_a.composition().color;
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let geom = Geometry { epoch: 1, position: [0, 0], scale: OutputScale::new(1.0), corner_radius: 0.0 };
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let panel = [layer_render_wgpu::BackdropRegion::rounded([16., 16., 64., 64.], [8.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE)];
+
+    let now = Arc::new(AtomicU64::new(1_000_000_000));
+    let (presented_tx, presented_rx) = mpsc::channel();
+    let parent = QuietParent(presented_tx, Arc::default(), Arc::default(), false, Arc::default(), Arc::default());
+    let (owner, _commands, _chrome, _reply) = channels(color);
+    let report = owner.report.clone();
+    let mut worker = pollster::block_on(Worker::new(
+        WorkerHost {
+            platform: CanvasPlatform::test(),
+            parent: Box::new(parent),
+            transition: None,
+            chrome: None,
+            runtime: Arc::new(SetClock(now.clone())),
+        },
+        Arc::new(NoopWake),
+        Arc::default(),
+        Arc::new(ChromeStatus::new(0)),
+        WorkerSlots { report: report.clone(), ..WorkerSlots::default() },
+        color,
+        &localization,
+    ))
+    .unwrap();
+    worker.chrome = visible_chrome();
+    worker.display_rate_hz = 60;
+    worker.set_view(view, geom).unwrap();
+    worker.presenter.set_backdrop(&worker.renderer, &panel, Default::default(), false);
+
+    let held_a = {
+        while !worker.renderer.showing_drawing() {
+            if worker.renderer.can_submit() {
+                let _ = worker.renderer.submit_when_ready(solid_packet(&doc_a, view, extent), None);
+            }
+            worker.renderer.wait_idle().unwrap();
+        }
+        let mut seed_presenter = layer_render_wgpu::ViewportPresenter::for_surface(
+            &worker.renderer,
+            worker.config.format,
+            worker.view_color.surface(),
+        )
+        .unwrap();
+        pollster::block_on(seed_presenter.prepare(&worker.renderer)).unwrap();
+        let surf2 = worker.renderer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("held-a-same-dev"),
+            size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: worker.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target2 = surf2.create_view(&Default::default());
+        seed_presenter.present(&worker.renderer, &target2, view, [0., 0., 0., 1.]).unwrap();
+        seed_presenter.capture_held(worker.renderer.device(), worker.renderer.queue()).unwrap()
+    };
+    while !worker.presenter.prepare_chrome(&worker.renderer) {
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let mut submitted_b = false;
+    while !submitted_b || !worker.renderer.showing_drawing() {
+        if worker.renderer.can_submit()
+            && matches!(
+                worker.renderer.submit_when_ready(solid_packet(&doc_b, view, extent), None),
+                std::task::Poll::Ready(Ok(_))
+            )
+        {
+            submitted_b = true;
+        }
+        worker.renderer.wait_idle().unwrap();
+    }
+    worker.renderer.wait_idle().unwrap();
+    worker.presenter.adopt_held(Some(held_a.with_crossfade_distinct(true)));
+    worker.pending_present = true;
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_ok());
+    assert!(worker.presenter.tab_switch_fading());
+    assert!(!worker.presenter.backdrop_settling(), "fade invalidation must not mark glass as camera-moving");
+
+    let mut guard = 0usize;
+    while let Some(next_ns) = worker.revisit(worker.stamp(), false) {
+        now.store(next_ns, Ordering::Release);
+        worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+        assert!(presented_rx.try_recv().is_ok());
+        guard += 1;
+        assert!(guard < 40, "fade with glass panel must finish cleanly");
+    }
+    assert!(!worker.presenter.tab_switch_fading(), "fade must finish");
+    assert!(!worker.presenter.backdrop_settling(), "pure B must not owe a glass settle pass");
+    assert!(!worker.pending_present, "pure B must clear pending_present");
+    assert!(!worker.chrome_unshown() && !worker.chrome.changed());
+
+    worker.presented_at = Some(web_time::Instant::now() - Duration::from_secs(1));
+    let stamp = worker.stamp();
+    assert_eq!(worker.revisit(stamp, false), None, "pure B with glass panel must have no settle deadline");
+    let idle_facts = WorkerFacts {
+        work: worker.fade_tick_due_at(stamp.ns, false),
+        submission: false,
+        head: Head::Absent,
+        visible: true,
+        presenting: false,
+        polls: [None, worker.revisit(stamp, false)],
+    };
+    assert_eq!(
+        layer_render_wgpu::classify(&DemandState::worker(stamp.ns, Outlook::default(), idle_facts)),
+        Demand::Idle,
+        "worker must go idle after pure B with glass panel"
+    );
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_err(), "pure B must not be presented a second time");
+
+    let panned = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 4., 0.] };
+    worker.set_view(panned, geom).unwrap();
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_ok());
+    assert!(worker.presenter.backdrop_settling(), "camera pan must still request glass settle");
+    worker.presented_at = Some(web_time::Instant::now() - Duration::from_secs(1));
+    let blocked_stamp = worker.stamp();
+    assert_eq!(
+        worker.revisit(blocked_stamp, true),
+        None,
+        "expired glass settle deadline must be suppressed while a pending frame is blocked"
+    );
+    let blocked_facts = WorkerFacts {
+        work: false,
+        submission: false,
+        head: Head::Held(Input::Decode),
+        visible: true,
+        presenting: false,
+        polls: [None, worker.revisit(blocked_stamp, true)],
+    };
+    assert_eq!(
+        layer_render_wgpu::classify(&DemandState::worker(blocked_stamp.ns, Outlook::default(), blocked_facts)),
+        Demand::Blocked(Input::Decode),
+        "decode-blocked pending frame with expired glass settle must park Blocked, not spin Runnable"
+    );
+}
+
+#[test]
+fn invalidated_live_preview_excludes_expired_fade_tick_until_replacement_commits_rasters() {
+    use layer_render_wgpu::{Demand, DemandState, Head, Outlook, WorkerFacts};
+
+    let extent = [128u32, 128];
+    let doc_a = solid_paint_doc(extent, [220, 32, 32, 255]);
+    let doc_b = solid_paint_doc(extent, [32, 80, 220, 255]);
+    let color = doc_a.composition().color;
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let geom = Geometry { epoch: 1, position: [0, 0], scale: OutputScale::new(1.0), corner_radius: 0.0 };
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+
+    let now = Arc::new(AtomicU64::new(1_000_000_000));
+    let (presented_tx, presented_rx) = mpsc::channel();
+    let parent = QuietParent(presented_tx, Arc::default(), Arc::default(), false, Arc::default(), Arc::default());
+    let (owner, _commands, _chrome, _reply) = channels(color);
+    let report = owner.report.clone();
+    let mut worker = pollster::block_on(Worker::new(
+        WorkerHost {
+            platform: CanvasPlatform::test(),
+            parent: Box::new(parent),
+            transition: None,
+            chrome: None,
+            runtime: Arc::new(SetClock(now.clone())),
+        },
+        Arc::new(NoopWake),
+        Arc::default(),
+        Arc::new(ChromeStatus::new(0)),
+        WorkerSlots { report: report.clone(), ..WorkerSlots::default() },
+        color,
+        &localization,
+    ))
+    .unwrap();
+    worker.chrome = visible_chrome();
+    worker.display_rate_hz = 60;
+    worker.set_view(view, geom).unwrap();
+    while !worker.renderer.showing_drawing() {
+        if worker.renderer.can_submit() {
+            let _ = worker.renderer.submit_when_ready(solid_packet(&doc_a, view, extent), None);
+        }
+        worker.renderer.wait_idle().unwrap();
+    }
+    let mut seed_presenter = layer_render_wgpu::ViewportPresenter::for_surface(
+        &worker.renderer,
+        worker.config.format,
+        worker.view_color.surface(),
+    )
+    .unwrap();
+    pollster::block_on(seed_presenter.prepare(&worker.renderer)).unwrap();
+    let surf = worker.renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("held-a-live-preview"),
+        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: worker.config.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target = surf.create_view(&Default::default());
+    seed_presenter.present(&worker.renderer, &target, view, [0., 0., 0., 1.]).unwrap();
+    let held_a = seed_presenter.capture_held(worker.renderer.device(), worker.renderer.queue()).unwrap();
+    while !worker.presenter.prepare_chrome(&worker.renderer) {
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let mut submitted_b = false;
+    while !submitted_b || !worker.renderer.showing_drawing() {
+        if worker.renderer.can_submit()
+            && matches!(
+                worker.renderer.submit_when_ready(solid_packet(&doc_b, view, extent), None),
+                std::task::Poll::Ready(Ok(_))
+            )
+        {
+            submitted_b = true;
+        }
+        worker.renderer.wait_idle().unwrap();
+    }
+    worker.renderer.wait_idle().unwrap();
+    worker.presenter.adopt_held(Some(held_a.with_crossfade_distinct(true)));
+    worker.pending_present = true;
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_ok());
+    assert!(worker.presenter.tab_switch_fading());
+
+    worker.rendered_live_preview = Some(layer_core::StrokeId(9));
+    report.invalidated_live_attempt.store(9, Ordering::Release);
+    now.fetch_add(50_000_000, Ordering::AcqRel);
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_err(), "invalidated live preview must not present");
+
+    let stamp = worker.stamp();
+    assert!(!worker.fade_tick_due_at(stamp.ns, false), "invalidated live preview must exclude expired fade tick");
+    assert_eq!(worker.revisit(stamp, false), None, "invalidated live preview must not schedule fade revisit");
+    let facts = WorkerFacts {
+        work: worker.fade_tick_due_at(stamp.ns, false),
+        submission: false,
+        head: Head::Absent,
+        visible: true,
+        presenting: worker.pending_present,
+        polls: [None, worker.revisit(stamp, false)],
+    };
+    assert_eq!(
+        layer_render_wgpu::classify(&DemandState::worker(stamp.ns, Outlook::default(), facts)),
+        Demand::Idle,
+        "worker must go idle while invalidated live preview awaits replacement"
+    );
+
+    worker.rendered_live_preview = None;
+    assert!(worker.fade_tick_due_at(stamp.ns, false), "fade scheduling must resume once replacement commits rasters");
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_ok(), "resumed fade must present after replacement commits");
 }

@@ -65,7 +65,9 @@ impl VariantFixture {
     fn encode(&self, presenter: &mut ViewportPresenter) -> wgpu::SubmissionIndex {
         let mut encoder = self.renderer.device.create_command_encoder(&Default::default());
         presenter.encode(&self.renderer, &mut encoder, &self.target, self.view, [0.; 4]).unwrap();
-        self.renderer.queue.submit([encoder.finish()])
+        let submission = self.renderer.queue.submit([encoder.finish()]);
+        presenter.commit_present(true);
+        submission
     }
 
     fn complete(&self, submission: wgpu::SubmissionIndex) {

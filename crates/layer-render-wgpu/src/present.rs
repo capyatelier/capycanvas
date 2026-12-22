@@ -381,6 +381,31 @@ struct SharpRailArtworkSource<'a> {
     bindings_changed: bool,
 }
 
+struct PendingPresentCommit {
+    view: (ViewState, [f32; 4], u32, f32),
+    last_artwork_pipeline: Option<wgpu::RenderPipeline>,
+    bind_group: Option<wgpu::BindGroup>,
+    camera_data: [f32; CAMERA_FLOATS],
+    document_extent: [u32; 2],
+    shade_data: Option<[f32; 24]>,
+    overviews: Vec<[f32; 21]>,
+    held_navigator_visible: bool,
+    fade: layer_render::CanvasFade,
+    overview_buffer: Option<wgpu::Buffer>,
+    drawing: crate::DrawingPresentation,
+    scene_preview: bool,
+    selection_overlay: Option<layer_render::SelectionOverlay>,
+    variant: (bool, bool),
+    fill_reveal: Option<layer_render::FillReveal>,
+    overview_only: bool,
+    started_ns: Option<u64>,
+    drop_held: bool,
+    drop_canvas: bool,
+    drop_navigator: bool,
+    capture_before: bool,
+    retained_current: bool,
+}
+
 struct GlassChanges<'a> {
     content: Option<&'a [crate::pixel_rect::PixelRect]>,
     moved: bool,
@@ -446,11 +471,20 @@ pub struct ViewportPresenter {
     presented_drawing: Option<crate::DrawingPresentation>,
     presented_scene_preview: bool,
     last_artwork_pipeline: Option<wgpu::RenderPipeline>,
+    committed_bind_group: Option<wgpu::BindGroup>,
+    committed_camera_data: Option<[f32; CAMERA_FLOATS]>,
+    committed_document_extent: [u32; 2],
+    committed_shade_data: Option<[f32; 24]>,
+    committed_overviews: Vec<[f32; 21]>,
+    committed_held_navigator: bool,
     transition_device: crate::PipelineDevice,
     held: Option<crate::HeldCanvas>,
     held_draw: Option<crate::present_transition::TransitionDraw>,
     held_generation: u64,
     held_alpha: layer_render::CanvasFade,
+    held_fade_started_ns: Option<u64>,
+    reduced_motion: bool,
+    pending_commit: Option<PendingPresentCommit>,
     presented_overview_buffer: Option<wgpu::Buffer>,
     presented_selection_overlay: Option<layer_render::SelectionOverlay>,
     presented_motion: Option<([f32; 24], crate::pixel_rect::DocRect, u64)>,
@@ -970,12 +1004,13 @@ impl ViewportPresenter {
             ]
         });
         if options != self.hdr_options {
-            renderer.queue.write_buffer(
-                &self.hdr_uniform,
-                0,
+            self.hdr_uniform = immutable_uniform(
+                renderer.device(),
+                "HDR viewing options",
                 options.map(f32::to_ne_bytes).as_flattened(),
             );
             self.hdr_options = options;
+            self.bind_group = None;
         }
         Ok(())
     }
@@ -1014,19 +1049,16 @@ impl ViewportPresenter {
 
     /// Explicit viewport captures share immutable samples and the same viewing
     /// options; they do not allocate another LUT. Export never calls this path.
-    pub fn inherit_proof(&mut self, renderer: &WgpuRasterizer, source: &Self) {
+    pub fn inherit_proof(&mut self, _renderer: &WgpuRasterizer, source: &Self) {
         if self.local_buffer != source.local_buffer {
             self.local_buffer = source.local_buffer.clone();
             self.gpu_local_guide = source.gpu_local_guide.clone();
             self.bind_group = None;
         }
-        if self.hdr_options != source.hdr_options {
-            renderer.queue.write_buffer(
-                &self.hdr_uniform,
-                0,
-                source.hdr_options.map(f32::to_ne_bytes).as_flattened(),
-            );
+        if self.hdr_uniform != source.hdr_uniform || self.hdr_options != source.hdr_options {
+            self.hdr_uniform = source.hdr_uniform.clone();
             self.hdr_options = source.hdr_options;
+            self.bind_group = None;
         }
         if self.proof_buffer == source.proof_buffer && self.proof_uniform == source.proof_uniform {
             self.proof_options = source.proof_options;
@@ -1105,8 +1137,13 @@ impl ViewportPresenter {
             ]
         });
         if self.proof_options != options {
-            renderer.queue.write_buffer(&self.proof_uniform, 0, options.map(u32::to_ne_bytes).as_flattened());
+            self.proof_uniform = immutable_uniform(
+                renderer.device(),
+                "proof viewing options",
+                options.map(u32::to_ne_bytes).as_flattened(),
+            );
             self.proof_options = options;
+            self.bind_group = None;
         }
         Ok(())
     }
@@ -1207,6 +1244,7 @@ impl ViewportPresenter {
             layout:wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(stride),rows_per_image:None},
         },texture.size());
         renderer.submit_commands([encoder.finish()]);
+        self.commit_present(true);
         let device=renderer.device.clone();
         Ok(async move {
             let bytes=crate::raster::read_mapped(&device,&buffer).await.map_err(GpuRasterError::MapFailed)?;
@@ -1402,18 +1440,8 @@ impl ViewportPresenter {
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             }),
-            proof_uniform: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("proof viewing options"),
-                size: 16,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            hdr_uniform: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("HDR viewing options"),
-                size: 32,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
+            proof_uniform: immutable_uniform(device, "proof viewing options", &[0u8; 16]),
+            hdr_uniform: immutable_uniform(device, "HDR viewing options", &[0u8; 32]),
             hdr_options: [0.; 8],
             screen_uniform: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("screen gamut check"),
@@ -1466,11 +1494,20 @@ impl ViewportPresenter {
             presented_drawing: None,
             presented_scene_preview: false,
             last_artwork_pipeline: None,
+            committed_bind_group: None,
+            committed_camera_data: None,
+            committed_document_extent: [0; 2],
+            committed_shade_data: None,
+            committed_overviews: Vec::new(),
+            committed_held_navigator: false,
             transition_device: device.for_resource(),
             held: None,
             held_draw: None,
             held_generation: 0,
             held_alpha: Default::default(),
+            held_fade_started_ns: None,
+            reduced_motion: false,
+            pending_commit: None,
             presented_overview_buffer: None,
             presented_view: None,
             presented_selection_overlay: None,
@@ -1723,17 +1760,123 @@ impl ViewportPresenter {
         })
     }
 
+    pub fn set_reduced_motion(&mut self, reduced: bool) -> bool {
+        let changed = self.reduced_motion != reduced;
+        self.reduced_motion = reduced;
+        changed
+    }
+
+    pub fn tab_switch_fade_started(&self) -> bool {
+        self.held_fade_started_ns.is_some()
+    }
+
+    pub fn tab_switch_fade_end_ns(&self) -> Option<u64> {
+        if self.reduced_motion {
+            return None;
+        }
+        let held = self.held.as_ref().filter(|h| h.crossfade_distinct && h.canvas.is_some())?;
+        let _ = held;
+        self.held_fade_started_ns.map(|started| started.saturating_add(layer_render::CANVAS_FADE_NS))
+    }
+
+    pub fn tab_switch_fading(&self) -> bool {
+        self.tab_switch_fade_end_ns().is_some()
+    }
+
+    fn invalidate_unsubmitted_uploads(&mut self) {
+        self.history.invalidate();
+        self.camera_data = None;
+        self.source_camera = None;
+        self.shade.drawn = None;
+        self.overviews_changed = !self.overviews.is_empty();
+        self.picker.invalidate();
+        if let Some(retained) = &mut self.retained_image {
+            retained.current = false;
+        }
+        if let Some(draw) = &mut self.held_draw {
+            draw.invalidate();
+        }
+    }
+
+    pub fn commit_present(&mut self, presented: bool) {
+        let Some(commit) = self.pending_commit.take() else {
+            if !presented {
+                self.invalidate_unsubmitted_uploads();
+            }
+            return;
+        };
+        if !presented {
+            self.invalidate_unsubmitted_uploads();
+            return;
+        }
+        if let Some(retained) = &mut self.retained_image {
+            retained.current = commit.retained_current;
+        }
+        self.presented_view = Some(commit.view);
+        if let Some(pipeline) = commit.last_artwork_pipeline {
+            self.last_artwork_pipeline = Some(pipeline);
+        }
+        self.committed_bind_group = commit.bind_group;
+        self.committed_camera_data = Some(commit.camera_data);
+        self.committed_document_extent = commit.document_extent;
+        self.committed_shade_data = commit.shade_data;
+        self.committed_overviews = commit.overviews;
+        self.committed_held_navigator = commit.held_navigator_visible;
+        self.held_alpha = commit.fade;
+        self.held_fade_started_ns = commit.started_ns;
+        self.presented_overview_buffer = commit.overview_buffer;
+        self.presented_drawing = Some(commit.drawing);
+        self.presented_scene_preview = commit.scene_preview;
+        self.presented_selection_overlay = commit.selection_overlay;
+        self.presented_variant = Some(commit.variant);
+        if !commit.overview_only {
+            self.fill_reveal = commit.fill_reveal;
+        }
+        if commit.capture_before {
+            self.bind_group = None;
+        }
+        self.overlays_changed = false;
+        if commit.drop_held {
+            self.held = None;
+            self.held_draw = None;
+            self.held_fade_started_ns = None;
+        } else if let Some(held) = &mut self.held {
+            if commit.drop_canvas {
+                held.canvas = None;
+                self.held_fade_started_ns = None;
+            }
+            if commit.drop_navigator {
+                held.navigator = None;
+            }
+            if commit.drop_canvas || commit.drop_navigator {
+                self.held_draw = None;
+            }
+            if held.canvas.is_none() && held.navigator.is_none() {
+                self.held = None;
+                self.held_fade_started_ns = None;
+            }
+        }
+    }
+
     pub fn clear_held(&mut self, clear_presented: bool) {
-        if self.held.is_some() || self.held_draw.is_some() {
+        self.pending_commit = None;
+        if self.held.is_some() || self.held_draw.is_some() || self.held_fade_started_ns.is_some() {
             self.held = None;
             self.held_draw = None;
             self.held_alpha = Default::default();
+            self.held_fade_started_ns = None;
             self.history.invalidate();
         }
         if clear_presented {
             self.presented_drawing = None;
             self.presented_view = None;
             self.last_artwork_pipeline = None;
+            self.committed_bind_group = None;
+            self.committed_camera_data = None;
+            self.committed_document_extent = [0; 2];
+            self.committed_shade_data = None;
+            self.committed_overviews.clear();
+            self.committed_held_navigator = false;
             self.history.invalidate();
         }
     }
@@ -1956,7 +2099,7 @@ impl ViewportPresenter {
         let geometry=page.as_ref().map_or(&self.disabled_local_buffer,|page|page.geometry());
         let previous = &self.history;
         !previous.valid()
-            || (self.held_alpha != self.transition_alpha(renderer))
+            || (self.held_alpha != self.transition_alpha(renderer, view))
             || self.presented_drawing != Some(self.presentation_for_main(renderer))
             || self.presented_view != Some((view, surround_linear, self.quarter_turns, self.corner_radius))
             || self.presented_selection_overlay != renderer.selection_overlay
@@ -2004,8 +2147,11 @@ impl ViewportPresenter {
                 label: Some("viewport presentation"),
             });
         self.encode(renderer, &mut encoder, target, view, surround_linear)?;
-        let submitted = renderer.device.submit(&renderer.queue,[encoder.finish()])
-            .ok_or_else(||GpuRasterError::WaitFailed("GPU device service retired".into()))?;
+        let Some(submitted) = renderer.device.submit(&renderer.queue,[encoder.finish()]) else {
+            self.commit_present(false);
+            return Err(GpuRasterError::WaitFailed("GPU device service retired".into()));
+        };
+        self.commit_present(true);
         if let Some(timer) = &mut self.timing {
             timer.submitted(renderer.queue());
         }
@@ -2044,22 +2190,82 @@ impl ViewportPresenter {
         let Some((view,_,rotation,_)) = self.presented_view else {
             return self.held.take();
         };
+        let old_held = self.held.take();
+        self.held_fade_started_ns = None;
+        let old_canvas_alpha = self.held_alpha.drawing.filter(|&a| a > 0. && old_held.as_ref().is_some_and(|h| h.canvas.is_some()));
+        let old_nav_alpha = self.held_alpha.navigator.filter(|&a| a > 0. && old_held.as_ref().is_some_and(|h| h.navigator.is_some()));
         let size=Self::buffer_extent(view,rotation);
         let bounds=crate::pixel_rect::PixelRect::full(size);
-        let rect=self.history.overviews.iter().map(|p|Self::overview_rect(p,view,rotation)).fold(crate::pixel_rect::PixelRect::EMPTY,|a,b|a.union(b)).intersect(bounds);
+        let rect=self.committed_overviews.iter().map(|p|Self::overview_rect(p,view,rotation)).fold(crate::pixel_rect::PixelRect::EMPTY,|a,b|a.union(b)).intersect(bounds);
+        let committed_group = self.committed_bind_group.as_ref();
+        let committed_camera = self.committed_camera_data;
         let navigator_bindings=(drawing.navigator && !rect.is_empty()).then(|| {
             self.overview_pipeline.as_ref().and_then(|_|self.recipes.overviews[1].get()).filter(|pipeline|pipeline.ready())
-                .zip(self.presented_overview_buffer.as_ref()).zip(self.bind_group.as_ref())
+                .zip(self.presented_overview_buffer.as_ref()).zip(committed_group).zip(committed_camera)
         }).flatten();
-        let canvas_bindings=(!self.standalone_overview).then(||self.last_artwork_pipeline.as_ref().zip(self.bind_group.as_ref())).flatten();
-        if canvas_bindings.is_none() && navigator_bindings.is_none() {return self.held.take();}
+        let canvas_bindings=(!self.standalone_overview)
+            .then(||self.last_artwork_pipeline.as_ref().zip(committed_group).zip(committed_camera))
+            .flatten();
+        if canvas_bindings.is_none() && navigator_bindings.is_none() {
+            self.held_draw = None;
+            return old_held;
+        }
+        if let Some(camera) = committed_camera {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(camera.as_ptr().cast::<u8>(), std::mem::size_of_val(&camera))
+            };
+            let _ = self.uploads.write_at(encoder, &self.uniform, CAPTURE_CAMERA.into(), bytes);
+        }
+        if self.shade.drawn != self.committed_shade_data {
+            let bytes: Vec<u8> = self.committed_shade_data.unwrap_or([0.; 24]).iter().flat_map(|v| v.to_ne_bytes()).collect();
+            let _ = self.uploads.write(encoder, &self.shade.uniform, &bytes);
+            self.shade.drawn = self.committed_shade_data;
+        }
+        if let Some((((_, buffer), _), _)) = navigator_bindings && !self.committed_overviews.is_empty() {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    self.committed_overviews.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(self.committed_overviews.as_slice()),
+                )
+            };
+            let _ = self.uploads.write(encoder, buffer, bytes);
+            self.overviews_changed = true;
+        }
+        let blend_draw = if (old_canvas_alpha.is_some() || (navigator_bindings.is_some() && old_nav_alpha.is_some()))
+            && self.recipes.transition.pipeline.ready()
+            && let Some(old) = old_held.as_ref()
+        {
+            let draw = self.held_draw.get_or_insert_with(|| {
+                crate::present_transition::TransitionDraw::new(&self.transition_device, &self.recipes.transition, old)
+            });
+            draw.invalidate();
+            let _ = draw.update(&mut self.uploads, encoder, self.held_alpha, 0.);
+            old.retain_until_complete(&self.transition_device, encoder);
+            self.held_draw.take()
+        } else {
+            self.held_draw = None;
+            None
+        };
+        self.uploads.finish_raw(encoder);
         let scratch=crate::HeldCanvas::texture(&self.transition_device,size,self.format);
-        let navigator=if let Some(((pipeline,buffer),group))=navigator_bindings {
+        let navigator=if let Some((((pipeline,buffer),group),_))=navigator_bindings {
             crate::HeldCanvas::capture(encoder,&scratch,|pass| {
-                pass.set_pipeline(pipeline);pass.set_bind_group(0,group,&[0]);
+                pass.set_pipeline(pipeline);pass.set_bind_group(0,group,&[CAPTURE_CAMERA]);
                 pass.set_vertex_buffer(0,buffer.slice(..));
                 pass.set_scissor_rect(rect.min_x(),rect.min_y(),rect.width(),rect.height());
-                pass.draw(0..6,0..self.history.overviews.len() as u32);
+                pass.draw(0..6,0..self.committed_overviews.len() as u32);
+                if old_nav_alpha.is_some()
+                    && let (Some(draw), Some((_, old_rect))) = (&blend_draw, old_held.as_ref().and_then(|h| h.navigator.as_ref()))
+                {
+                    for placement in &self.committed_overviews {
+                        let clip = crate::present_damage::surface_bounds([placement[17], placement[18], placement[19], placement[20]], view, rotation);
+                        let area = old_rect.intersect(clip).intersect(rect);
+                        if !area.is_empty() {
+                            pass.set_scissor_rect(area.min_x(), area.min_y(), area.width(), area.height());
+                            draw.draw(&self.recipes.transition, pass, 2);
+                        }
+                    }
+                }
             });
             if self.standalone_overview {Some((scratch.clone(),bounds))}
             else {
@@ -2070,15 +2276,38 @@ impl ViewportPresenter {
                     wgpu::Extent3d {width:rect.width(),height:rect.height(),depth_or_array_layers:1});
                 Some((image,rect))
             }
+        } else if old_nav_alpha.is_some() && self.committed_held_navigator {
+            old_held.as_ref().and_then(|h| h.navigator.clone())
         } else {None};
-        let canvas=if let Some((pipeline,group))=canvas_bindings {
+        let canvas=if let Some(((pipeline,group),_))=canvas_bindings {
             crate::HeldCanvas::capture(encoder,&scratch,|pass| {
-                pass.set_pipeline(pipeline);pass.set_bind_group(0,group,&[0]);pass.draw(0..3,0..1);
+                pass.set_pipeline(pipeline);pass.set_bind_group(0,group,&[CAPTURE_CAMERA]);pass.draw(0..3,0..1);
+                if old_canvas_alpha.is_some() && let Some(draw) = &blend_draw {
+                    draw.draw(&self.recipes.transition, pass, 0);
+                }
             });
             Some(scratch)
         } else {None};
-        let held=crate::HeldCanvas::new(&self.transition_device,size,self.format,self.color,drawing.document.map(|(_,id)|id),canvas,navigator)
-            .with_paper(view.document_to_surface,self.document_extent,rotation);
+        let (paper_layers, paper_count) = crate::HeldCanvas::combine_papers(
+            view.document_to_surface,
+            self.committed_document_extent,
+            old_held.as_ref(),
+            old_canvas_alpha,
+        );
+        let paper_turns = if old_canvas_alpha == Some(1.0) && let Some(old) = old_held.as_ref() {
+            old.quarter_turns
+        } else {
+            rotation
+        };
+        let captured_doc = if old_canvas_alpha == Some(1.0) {
+            old_held.as_ref().and_then(|old| old.document)
+        } else if old_canvas_alpha.is_some() {
+            None
+        } else {
+            drawing.document.map(|(_,id)|id)
+        };
+        let held=crate::HeldCanvas::new(&self.transition_device,size,self.format,self.color,captured_doc,canvas,navigator)
+            .with_blended_papers(paper_layers, paper_count, paper_turns);
         held.retain_until_complete(&self.transition_device,encoder);
         Some(held)
     }
@@ -2253,6 +2482,7 @@ impl ViewportPresenter {
 
     fn clear_transient_bindings(&mut self) {
         self.bind_group = None;
+        self.committed_bind_group = None;
         self.composite_view = None;
         self.coarse_view = None;
         self.next_view = None;
@@ -2274,10 +2504,14 @@ impl ViewportPresenter {
                 label: Some("viewport presentation"),
             });
         self.encode_content_with_page(renderer, &mut encoder, target, view, surround_linear, false, override_page)?;
-        let submitted = renderer
+        let Some(submitted) = renderer
             .device
             .submit(&renderer.queue, [encoder.finish()])
-            .ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?;
+        else {
+            self.commit_present(false);
+            return Err(GpuRasterError::WaitFailed("GPU device service retired".into()));
+        };
+        self.commit_present(true);
         if let Some(timer) = &mut self.timing {
             timer.submitted(renderer.queue());
         }
@@ -2382,30 +2616,32 @@ impl ViewportPresenter {
     fn buffer_extent(view:ViewState, quarter_turns:u32)->[u32;2] {
         if quarter_turns.is_multiple_of(2) {[view.width_px,view.height_px]} else {[view.height_px,view.width_px]}
     }
-    fn release_stale_held(&mut self, renderer:&WgpuRasterizer, view:ViewState, showing:bool) {
-        let size=Self::buffer_extent(view,self.quarter_turns);
-        if self.held.as_ref().is_some_and(|held|!held.compatible(&renderer.device,size,self.format,self.color,self.quarter_turns) || !held.covers(renderer.presentation.document,showing)) {
-            self.held=None;self.held_draw=None;
-        }
-    }
     #[allow(clippy::too_many_arguments)]
     fn encode_glass(&mut self, renderer: &WgpuRasterizer, encoder: &mut wgpu::CommandEncoder, view: ViewState, artwork: Option<&wgpu::RenderPipeline>,
-        draw_held: bool, changes: GlassChanges<'_>, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, repaint: &mut Vec<crate::pixel_rect::PixelRect>) -> Result<bool, GpuRasterError> {
+        held_alpha: Option<f32>, changes: GlassChanges<'_>, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, repaint: &mut Vec<crate::pixel_rect::PixelRect>) -> Result<bool, GpuRasterError> {
         let Self { backdrop, elevated_backdrops, glass_source, overlay, elevated_overlays, still, uploads, recipes, held, held_draw, held_generation, bind_group, quarter_turns, document_extent, .. } = self;
-        let has_held = draw_held && held_draw.is_some();
-        let (camera, extent, moved, content) = match still {
+        let held_alpha = held_alpha.filter(|&a| a > 0.0 && held_draw.is_some());
+        let has_held = held_alpha.is_some();
+        let (camera, extent, moved, content, held_paper) = match still {
             Some(still) => {
                 let [x, y, width, height] = still.paper;
-                (layer_core::Affine([width, 0., 0., height, x, y]), [1, 1], false, std::mem::replace(&mut still.blurred, true).then_some(&[][..]))
+                (layer_core::Affine([width, 0., 0., height, x, y]), [1, 1], false, std::mem::replace(&mut still.blurred, true).then_some(&[][..]), None)
             }
-            None if artwork.is_none() && has_held => {
+            None if has_held && held_alpha.is_some_and(|a| a >= 1.0) && held.as_ref().is_none_or(|h| h.paper_layers().len() == 1) => {
                 let (camera, extent) = held.as_ref().map_or(
                     (layer_core::Affine(view.document_to_surface), *document_extent),
-                    |h| (layer_core::Affine(h.document_to_surface), h.document_extent),
+                    |h| {
+                        let first = h.paper_layers()[0];
+                        (layer_core::Affine(first.document_to_surface), first.document_extent)
+                    },
                 );
-                (camera, extent, false, changes.content)
+                (camera, extent, false, changes.content, None)
             }
-            None => (layer_core::Affine(view.document_to_surface), *document_extent, changes.moved, changes.content),
+            None if has_held && let (Some(alpha), Some(h)) = (held_alpha, held.as_ref()) => {
+                let blend_paper = crate::backdrop_blur::HeldPaper::scaled(h.paper_layers(), alpha);
+                (layer_core::Affine(view.document_to_surface), *document_extent, false, changes.content, blend_paper)
+            }
+            None => (layer_core::Affine(view.document_to_surface), *document_extent, changes.moved, changes.content, None),
         };
         let size = [view.width_px, view.height_px];
         let timestamps = |began: bool| timestamps.filter(|_| !began).map(|t| wgpu::RenderPassTimestampWrites { end_of_pass_write_index: None, ..t.clone() });
@@ -2416,7 +2652,7 @@ impl ViewportPresenter {
                 pass.set_pipeline(artwork);
                 pass.set_bind_group(0, group, &[SOURCE_CAMERA]);
                 pass.draw(0..3, 0..1);
-                if let Some(draw) = &held_draw { draw.draw(&recipes.transition, pass, 1); }
+                if has_held && let Some(draw) = &held_draw { draw.draw(&recipes.transition, pass, 1); }
             } else if has_held && let Some(draw) = &held_draw {
                 draw.draw(&recipes.transition, pass, 1);
             }
@@ -2436,6 +2672,7 @@ impl ViewportPresenter {
         let base_content = (!source_changed).then_some(content).flatten();
         let mut began = false;
         if has_base_picture && let Some(backdrop) = backdrop.as_mut() {
+            backdrop.set_held_paper(held_paper);
             began = backdrop.encode(renderer, encoder, uploads, size, *quarter_turns, camera, extent, moved, base_content,
                 |blur, pass, _| picture(blur, pass), timestamps(false), repaint)?;
             crate::performance_trace::counter(c"Capy viewport glass pixels", repaint.iter().map(|r| r.area()).sum());
@@ -2455,6 +2692,7 @@ impl ViewportPresenter {
             let slot = &mut rest[0];
             slot.idle_frames = 0;
             let mut glass = Vec::new();
+            slot.blur.set_held_paper(held_paper);
             began |= slot.blur.encode(renderer, encoder, uploads, size, *quarter_turns, camera, extent, false, stacked.as_deref(),
                 |blur, pass, area| {
                     picture(blur, pass);
@@ -2494,13 +2732,14 @@ impl ViewportPresenter {
         timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>,
     ) -> Result<(), GpuRasterError> {
         let bindings_changed = artwork_source.is_some_and(|s| s.bindings_changed);
+        let draw_held = fade.drawing.is_some_and(|a| a > 0.) && self.held_draw.is_some();
         let sig = SharpRailCanvasSig {
             camera: artwork_source.map_or([0.0; CAMERA_FLOATS], |s| s.camera),
             hdr: self.hdr_options,
             proof: self.proof_options,
             screen: self.screen_options,
             held_alpha: fade,
-            has_held: self.held.is_some(),
+            has_held: draw_held,
             held_generation: self.held_generation,
             has_artwork: artwork_source.is_some(),
             fill_reveal: artwork_source.and(renderer.fill_reveal),
@@ -2575,7 +2814,7 @@ impl ViewportPresenter {
                     write.track_raw(&uploads.device, encoder);
                 }
             }
-            if let Some(draw) = held_draw.as_mut() {
+            if draw_held && let Some(draw) = held_draw.as_mut() {
                 draw.update_sharp(uploads, encoder, fade, [strip.min_x() as f32, strip.min_y() as f32])?;
             }
             Ok(())
@@ -2654,7 +2893,7 @@ impl ViewportPresenter {
                 draw_strip_areas(
                     &mut pass,
                     self.bind_group.as_ref(),
-                    self.held_draw.as_ref(),
+                    draw_held.then_some(self.held_draw.as_ref()).flatten(),
                     &self.recipes.transition,
                     strip,
                     &hits,
@@ -2729,7 +2968,7 @@ impl ViewportPresenter {
                 draw_strip_areas(
                     &mut pass,
                     self.bind_group.as_ref(),
-                    self.held_draw.as_ref(),
+                    draw_held.then_some(self.held_draw.as_ref()).flatten(),
                     &self.recipes.transition,
                     strip,
                     &[strip],
@@ -2780,7 +3019,7 @@ impl ViewportPresenter {
         self.retired_elevated_damage.clear();
         if draw_base_glass || !self.elevated_backdrops.is_empty() {
             let content = self.still.is_none().then_some(&[][..]);
-            self.encode_glass(renderer, encoder, view, None, held.is_some(), GlassChanges { content, moved: false, base: &base, elevated: &elevated }, None, &mut Vec::new())?;
+            self.encode_glass(renderer, encoder, view, None, held.is_some().then_some(1.0), GlassChanges { content, moved: false, base: &base, elevated: &elevated }, None, &mut Vec::new())?;
         } else {
             self.glass_source = GlassSource::None;
         }
@@ -2844,9 +3083,17 @@ impl ViewportPresenter {
     }
     fn prepare_held(&mut self, renderer:&WgpuRasterizer, encoder:&mut wgpu::CommandEncoder, view:ViewState)->Result<Option<Option<crate::pixel_rect::PixelRect>>,GpuRasterError> {
         let presented=self.presented_drawing.is_some_and(|drawing|drawing.showing && drawing.document==renderer.presentation.document);
-        self.release_stale_held(renderer,view,presented);
+        let size = Self::buffer_extent(view, self.quarter_turns);
+        if self.held_fade_started_ns.is_some() {
+            return Ok(None);
+        }
         let margin = self.backdrop_margin().unwrap_or(0) as f32;
-        let Some(held)=self.held.as_ref().filter(|held|held.canvas.is_some() && self.recipes.transition.pipeline.ready()) else {return Ok(None);};
+        let Some(held)=self.held.as_ref().filter(|held| {
+            held.canvas.is_some()
+                && held.compatible(&renderer.device, size, self.format, self.color, self.quarter_turns)
+                && held.covers(renderer.presentation.document, presented)
+                && self.recipes.transition.pipeline.ready()
+        }) else {return Ok(None);};
         let draw=self.held_draw.get_or_insert_with(||crate::present_transition::TransitionDraw::new(&renderer.device,&self.recipes.transition,held));
         let uploaded=draw.update(&mut self.uploads,encoder,layer_render::CanvasFade {drawing:Some(1.),navigator:held.navigator.as_ref().map(|_|1.)},margin);
         self.uploads.finish_raw(encoder);
@@ -2856,19 +3103,72 @@ impl ViewportPresenter {
     }
     pub fn adopt_held(&mut self, held:Option<crate::HeldCanvas>) {
         self.held=held.filter(|held|held.device==*self.transition_device && held.format==self.format && held.encoding==self.color);
-        self.held_draw=None;self.held_generation=self.held_generation.wrapping_add(1).max(1);self.history.invalidate();
+        self.held_draw=None;
+        self.held_fade_started_ns=None;
+        self.pending_commit=None;
+        self.held_generation=self.held_generation.wrapping_add(1).max(1);
+        self.history.invalidate();
     }
 
     fn overview_view(extent: [u32;2]) -> ViewState {
         ViewState {width_px:extent[0],height_px:extent[1],document_to_surface:[1.,0.,0.,1.,0.,0.]}
     }
 
-    fn transition_alpha(&self, renderer: &WgpuRasterizer) -> layer_render::CanvasFade {
-        let held = self.held.as_ref().filter(|held| held.covers(renderer.presentation.document, renderer.presentation.showing));
-        layer_render::CanvasFade {
-            drawing:held.and_then(|held|held.canvas.as_ref()).map(|_|if renderer.presentation.showing {renderer.canvas_transition.drawing.unwrap_or(0.)}else{1.}),
-            navigator:held.and_then(|held|held.navigator.as_ref()).map(|_|if renderer.presentation.navigator {renderer.canvas_transition.navigator.unwrap_or(0.)}else{1.}),
+    fn sample_transition(&self, renderer: &WgpuRasterizer, view: ViewState) -> (layer_render::CanvasFade, Option<u64>, bool, bool, bool) {
+        let now_ns = renderer.now_ns();
+        let size = Self::buffer_extent(view, self.quarter_turns);
+        let Some(held) = self.held.as_ref() else {
+            return (layer_render::CanvasFade::default(), None, false, false, false);
+        };
+        if !held.compatible(&renderer.device, size, self.format, self.color, self.quarter_turns)
+            || !held.covers(renderer.presentation.document, renderer.presentation.showing)
+        {
+            return (layer_render::CanvasFade::default(), None, true, true, true);
         }
+        let showing = renderer.presentation.showing;
+        let (drawing, next_started_ns, drop_canvas) = if held.canvas.is_none() {
+            (None, None, false)
+        } else if held.crossfade_distinct {
+            if !showing {
+                (Some(1.0), self.held_fade_started_ns, false)
+            } else {
+                let same_doc = held.document.is_some()
+                    && renderer.presentation.document.is_some_and(|(_, current)| Some(current) == held.document);
+                if self.reduced_motion || same_doc {
+                    (None, None, true)
+                } else {
+                    let started = self.held_fade_started_ns.unwrap_or(now_ns);
+                    match layer_render::canvas_fade_alpha(started, now_ns) {
+                        Some(alpha) => (Some(alpha), Some(started), false),
+                        None => (None, None, true),
+                    }
+                }
+            }
+        } else if showing {
+            match renderer.canvas_transition.drawing {
+                Some(alpha) => (Some(alpha), None, false),
+                None => (None, None, true),
+            }
+        } else {
+            (Some(1.0), None, false)
+        };
+        let (navigator, drop_navigator) = if held.navigator.is_none() {
+            (None, false)
+        } else if self.overviews.is_empty() {
+            (None, true)
+        } else if renderer.presentation.navigator {
+            match renderer.canvas_transition.navigator {
+                Some(alpha) => (Some(alpha), false),
+                None => (None, true),
+            }
+        } else {
+            (Some(1.0), false)
+        };
+        (layer_render::CanvasFade { drawing, navigator }, next_started_ns, false, drop_canvas, drop_navigator)
+    }
+
+    fn transition_alpha(&self, renderer: &WgpuRasterizer, view: ViewState) -> layer_render::CanvasFade {
+        self.sample_transition(renderer, view).0
     }
 
     fn drawn_overviews(&self) -> &[[f32; 21]] {
@@ -2890,7 +3190,7 @@ impl ViewportPresenter {
         let navigator=renderer.navigator.view().unwrap_or(&renderer.empty_view);
         !previous.valid()
             || self.presented_drawing!=Some(renderer.presentation)
-            || self.held_alpha!=self.transition_alpha(renderer)
+            || self.held_alpha!=self.transition_alpha(renderer, Self::overview_view(extent))
             || self.presented_view!=Some((Self::overview_view(extent),[0.;4],self.quarter_turns,self.corner_radius))
             || previous.navigator_revision!=renderer.navigator.revision
             || previous.hdr!=self.hdr_options || previous.proof!=self.proof_options || previous.screen!=self.screen_options
@@ -2918,8 +3218,11 @@ impl ViewportPresenter {
             [0.; 4],
             true,
         )?;
-        renderer.device.submit(&renderer.queue,[encoder.finish()])
-            .ok_or_else(||GpuRasterError::WaitFailed("GPU device service retired".into()))?;
+        if renderer.device.submit(&renderer.queue,[encoder.finish()]).is_none() {
+            self.commit_present(false);
+            return Err(GpuRasterError::WaitFailed("GPU device service retired".into()));
+        }
+        self.commit_present(true);
         if let Some(timer) = &mut self.timing {
             timer.submitted(renderer.queue());
         }
@@ -2978,6 +3281,9 @@ impl ViewportPresenter {
         override_page: Option<crate::scene::scale::PresentedPage<'_>>,
     ) -> Result<(), GpuRasterError> {
         if !self.pipelines_ready(renderer) { return Ok(()); }
+        if self.pending_commit.take().is_some() {
+            self.invalidate_unsubmitted_uploads();
+        }
         let page = override_page.or_else(|| renderer.presentation_page(Some(view)));
         let (stand_in, lit, pipeline) = self.bound_viewport_for_page(renderer, page.as_ref());
         let pipeline = pipeline.clone();
@@ -2986,17 +3292,10 @@ impl ViewportPresenter {
             let held=self.capture_into(encoder);
             self.adopt_held(held);
         }
-        self.release_stale_held(renderer,view,renderer.presentation.showing);
-        if let Some(held)=&mut self.held {
-            let drop_canvas=held.canvas.is_some() && renderer.presentation.showing && renderer.canvas_transition.drawing.is_none();
-            let drop_navigator=held.navigator.is_some() && (self.overviews.is_empty() || renderer.presentation.navigator && renderer.canvas_transition.navigator.is_none());
-            if drop_canvas {held.canvas=None;}
-            if drop_navigator {held.navigator=None;}
-            if drop_canvas || drop_navigator {self.held_draw=None;}
-            if held.canvas.is_none() && held.navigator.is_none() {self.held=None;}
-        }
-        let fade=self.transition_alpha(renderer);
-        if let Some(held)=&self.held {
+        let (fade, next_started_ns, drop_held, drop_canvas, drop_navigator) = self.sample_transition(renderer, view);
+        let draw_held_canvas = fade.drawing.is_some_and(|a| a > 0.) && self.held.as_ref().is_some_and(|h| h.canvas.is_some());
+        let draw_held_navigator = fade.navigator.is_some_and(|a| a > 0.) && self.held.as_ref().is_some_and(|h| h.navigator.is_some());
+        if (draw_held_canvas || draw_held_navigator) && let Some(held) = &self.held {
             let margin = self.backdrop_margin().unwrap_or(0) as f32;
             let draw=self.held_draw.get_or_insert_with(||crate::present_transition::TransitionDraw::new(&renderer.device,&self.recipes.transition,held));
             draw.update(&mut self.uploads,encoder,fade,margin)?;
@@ -3226,7 +3525,7 @@ impl ViewportPresenter {
                 .filter(|_| previous.outline_revision.wrapping_add(1) == renderer.display_selection_revision);
             let artwork = renderer.composite_damage_since(previous.revision);
             let content = !previous.valid() || artwork.is_none()
-                || self.held_alpha != self.transition_alpha(renderer)
+                || self.held_alpha != fade
                 || self.held_alpha != layer_render::CanvasFade::default() && self.held.is_none()
                 || self.presented_drawing != Some(self.presentation_for_main(renderer))
                 || previous.hdr != self.hdr_options
@@ -3363,7 +3662,7 @@ impl ViewportPresenter {
         if !overview_only {
             let mut glass_repaint = Vec::new();
             let changes = GlassChanges { content: content_damage.as_deref(), moved, base: &base_chrome_damage, elevated: &elevated_chrome_damage };
-            began = self.encode_glass(renderer, encoder, view, Some(pipeline), false, changes, timestamp_writes.as_ref(), &mut glass_repaint)?;
+            began = self.encode_glass(renderer, encoder, view, Some(pipeline), draw_held_canvas.then_some(fade.drawing).flatten(), changes, timestamp_writes.as_ref(), &mut glass_repaint)?;
             self.encode_sharp_rails(
                 renderer,
                 encoder,
@@ -3481,7 +3780,7 @@ impl ViewportPresenter {
                     }
                 }
                 pass.set_scissor_rect(repaint.min_x(), repaint.min_y(), repaint.width(), repaint.height());
-                if let Some(draw)=&self.held_draw {
+                if draw_held_canvas && let Some(draw)=&self.held_draw {
                     draw.draw(&self.recipes.transition,&mut pass,0);
                     pass.set_bind_group(0,self.bind_group.as_ref().unwrap(),&[0]);
                 }
@@ -3518,7 +3817,7 @@ impl ViewportPresenter {
                 pass.set_vertex_buffer(0, self.overview_buffer.as_ref().unwrap().slice(..));
                 pass.draw(0..6, 0..self.overviews.len() as u32);
             }
-            if let (Some(draw),Some((_,rect)))=(&self.held_draw,self.held.as_ref().and_then(|held|held.navigator.as_ref())) {
+            if draw_held_navigator && let (Some(draw),Some((_,rect)))=(&self.held_draw,self.held.as_ref().and_then(|held|held.navigator.as_ref())) {
                 for placement in &self.overviews {
                     let clip=crate::present_damage::surface_bounds([placement[17],placement[18],placement[19],placement[20]],view,self.quarter_turns);
                     let area=rect.intersect(clip).intersect(*repaint);
@@ -3556,20 +3855,30 @@ impl ViewportPresenter {
         if let Some((texture, _)) = &image {
             encoder.copy_texture_to_texture(texture.as_image_copy(), target.texture().as_image_copy(), texture.size());
         }
-        if let Some(retained) = &mut self.retained_image {
-            retained.current = image.is_some();
-        }
-        self.presented_view = Some((view, surround_linear, self.quarter_turns, self.corner_radius));
-        if showing {self.last_artwork_pipeline=Some((**pipeline).clone());}
-        self.held_alpha=fade;
-        self.presented_overview_buffer=self.overview_buffer.clone();
-        self.presented_drawing = Some(if overview_only { renderer.presentation } else { self.presentation_for_main(renderer) });
-        self.presented_scene_preview = renderer.artwork_frame.as_ref().is_some_and(|frame| frame.scene_preview);
-        self.presented_selection_overlay = renderer.selection_overlay;
-        self.presented_variant = Some((stand_in, lit));
-        if !overview_only {self.fill_reveal=renderer.fill_reveal;}
-        if capture_before.is_some() {self.bind_group=None;}
-        self.overlays_changed = false;
+        self.pending_commit = Some(PendingPresentCommit {
+            view: (view, surround_linear, self.quarter_turns, self.corner_radius),
+            last_artwork_pipeline: showing.then(|| (**pipeline).clone()),
+            bind_group: self.bind_group.clone(),
+            camera_data: data,
+            document_extent: self.document_extent,
+            shade_data,
+            overviews: self.drawn_overviews().to_vec(),
+            held_navigator_visible: draw_held_navigator && !self.overviews.is_empty(),
+            fade,
+            overview_buffer: self.overview_buffer.clone(),
+            drawing: if overview_only { renderer.presentation } else { self.presentation_for_main(renderer) },
+            scene_preview: renderer.artwork_frame.as_ref().is_some_and(|frame| frame.scene_preview),
+            selection_overlay: renderer.selection_overlay,
+            variant: (stand_in, lit),
+            fill_reveal: renderer.fill_reveal,
+            overview_only,
+            started_ns: next_started_ns,
+            drop_held,
+            drop_canvas,
+            drop_navigator,
+            capture_before: capture_before.is_some(),
+            retained_current: image.is_some(),
+        });
         if overview_only {
             self.history.overviews = self.drawn_overviews().to_vec();
             self.history.drawn(&renderer.device,encoder);
@@ -3580,6 +3889,18 @@ impl ViewportPresenter {
         }
         Ok(())
     }
+}
+
+fn immutable_uniform(device: &wgpu::Device, label: &'static str, bytes: &[u8]) -> wgpu::Buffer {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: bytes.len() as u64,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: true,
+    });
+    buffer.slice(..).get_mapped_range_mut().expect("mapped immutable uniform").copy_from_slice(bytes);
+    buffer.unmap();
+    buffer
 }
 
 fn lit_paper(renderer: &WgpuRasterizer) -> bool {
@@ -4631,5 +4952,571 @@ mod tests {
         assert_eq!(&crate::layer_tests::page_bytes(&r, &tex2)[..4], &[0, 0, 255, 255]);
         assert!(switched_presenter.held.is_none());
         assert_eq!(switched_presenter.presented_canvas_frame().unwrap().document, doc_b.scene().artwork().id);
+    }
+
+    #[test]
+    fn tab_switch_crossfade_commits_on_success_retargets_mid_fade_carries_navigator_crop_and_honors_reduced_motion() {
+        use crate::layer_tests::placement::{paint_document, set_source};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let extent = [64; 2];
+        let mut doc_a = paint_document(extent, "red tab");
+        set_source(&mut doc_a, layer_core::color::source::rgba8_source(extent, |_, _| [255, 0, 0, 255]));
+        let mut doc_b = paint_document(extent, "blue tab");
+        set_source(&mut doc_b, layer_core::color::source::rgba8_source(extent, |_, _| [0, 0, 255, 255]));
+        let mut doc_c = paint_document(extent, "green tab");
+        set_source(&mut doc_c, layer_core::color::source::rgba8_source(extent, |_, _| [0, 255, 0, 255]));
+
+        let now = std::sync::Arc::new(AtomicU64::new(1_000_000_000));
+        let clock = now.clone();
+        let mut r = WgpuRasterizer::new_native_headless(doc_a.composition().color).unwrap();
+        r.set_runtime_clock(std::sync::Arc::new(move || clock.load(Ordering::Acquire)));
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let view = crate::test_support::view(extent);
+        let surround = [0.0, 0.0, 0.0, 1.0];
+        let placement = OverviewPlacement {
+            bounds: [16., 16., 32., 32.],
+            clip: None,
+            work_area: [[0., 0.], [64., 0.], [64., 64.], [0., 64.]],
+            outline_linear: [1.; 3],
+            scale: 1.,
+            opacity: 1.,
+        };
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_a.scene(), extent));
+        let mut p_a = ViewportPresenter::for_renderer(&r, format);
+        p_a.set_overviews(&r, &[placement]);
+        pollster::block_on(p_a.prepare(&r)).unwrap();
+        let (tex_a, target_a) = crate::create_target(r.device(), extent, format, "tab a");
+        p_a.present(&r, &target_a, view, surround).unwrap();
+        let held_a = p_a.capture_held(r.device(), r.queue()).unwrap();
+        assert!(held_a.canvas.is_some() && held_a.navigator.is_some());
+        drop(tex_a);
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_b.scene(), extent));
+        r.set_canvas_transition(layer_render::CanvasFade::WAITING_NAVIGATOR);
+
+        let mut p_b = ViewportPresenter::for_renderer(&r, format);
+        p_b.set_target_retention(TargetRetention::Copied);
+        p_b.adopt_held(Some(held_a.clone().with_crossfade_distinct(true)));
+        pollster::block_on(p_b.prepare(&r)).unwrap();
+        let (tex_b, target_b) = crate::create_target(r.device(), extent, format, "tab b");
+
+        let mut failed_enc = r.device().create_command_encoder(&Default::default());
+        p_b.encode(&r, &mut failed_enc, &target_b, view, surround).unwrap();
+        drop(failed_enc);
+        p_b.commit_present(false);
+        assert!(!p_b.tab_switch_fade_started(), "failed first present must not start fade clock");
+        assert!(p_b.presented_drawing.is_none(), "failed first present must not commit presented_drawing");
+        assert!(p_b.held.is_some(), "failed first present must keep held A");
+        let forwarded_after_fail = p_b.capture_held(r.device(), r.queue()).unwrap();
+        assert_eq!(forwarded_after_fail.document, Some(doc_a.scene().artwork().id), "capture after failed B must forward pure A");
+        p_b.adopt_held(Some(forwarded_after_fail.with_crossfade_distinct(true)));
+
+        now.store(1_050_000_000, Ordering::Release);
+        p_b.present(&r, &target_b, view, surround).unwrap();
+        assert!(p_b.tab_switch_fade_started());
+        assert_eq!(p_b.tab_switch_fade_end_ns(), Some(1_200_000_000));
+        assert_eq!(&crate::layer_tests::page_bytes(&r, &tex_b)[..4], &[255, 0, 0, 255]);
+
+        now.store(1_125_000_000, Ordering::Release);
+        p_b.present(&r, &target_b, view, surround).unwrap();
+        let mid_bytes = crate::layer_tests::page_bytes(&r, &tex_b);
+        for (actual, expected) in mid_bytes[..4].iter().zip([32u8, 0, 223, 255]) {
+            assert!(actual.abs_diff(expected) <= 2, "mid-fade pixel {:?} vs {expected}", &mid_bytes[..4]);
+        }
+        let mut ui_enc = r.device().create_command_encoder(&Default::default());
+        assert!(
+            p_b.prepare_held(&r, &mut ui_enc, view).unwrap().is_none(),
+            "prepare_held must not reset alpha to 1.0 once fade has started"
+        );
+        drop(ui_enc);
+
+        now.store(1_200_000_000, Ordering::Release);
+        let mut failed_final = r.device().create_command_encoder(&Default::default());
+        p_b.encode(&r, &mut failed_final, &target_b, view, surround).unwrap();
+        drop(failed_final);
+        p_b.commit_present(false);
+        assert!(p_b.held.is_some(), "failed final present must not retire held");
+        p_b.present(&r, &target_b, view, surround).unwrap();
+        assert_eq!(&crate::layer_tests::page_bytes(&r, &tex_b)[..4], &[0, 0, 255, 255]);
+        assert!(p_b.held.is_none() && !p_b.tab_switch_fading());
+
+        now.store(2_000_000_000, Ordering::Release);
+        let mut p_mid = ViewportPresenter::for_renderer(&r, format);
+        p_mid.adopt_held(Some(held_a.clone().with_crossfade_distinct(true)));
+        pollster::block_on(p_mid.prepare(&r)).unwrap();
+        p_mid.present(&r, &target_b, view, surround).unwrap();
+        now.store(2_050_000_000, Ordering::Release);
+        p_mid.present(&r, &target_b, view, surround).unwrap();
+        let committed_blend = <[u8; 4]>::try_from(&crate::layer_tests::page_bytes(&r, &tex_b)[..4]).unwrap();
+        assert!(committed_blend[0] > 60 && committed_blend[2] > 160, "expected committed A/B blend: {committed_blend:?}");
+        let held_blend = p_mid.capture_held(r.device(), r.queue()).unwrap();
+        assert!(held_blend.document.is_none(), "blended capture must not claim pure document identity");
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_c.scene(), extent));
+        let mut p_c = ViewportPresenter::for_renderer(&r, format);
+        p_c.adopt_held(Some(held_blend.clone().with_crossfade_distinct(true)));
+        pollster::block_on(p_c.prepare(&r)).unwrap();
+        let (tex_c, target_c) = crate::create_target(r.device(), extent, format, "tab c");
+        p_c.present(&r, &target_c, view, surround).unwrap();
+        let c_start = <[u8; 4]>::try_from(&crate::layer_tests::page_bytes(&r, &tex_c)[..4]).unwrap();
+        for (a, b) in c_start.iter().zip(committed_blend) {
+            assert!(a.abs_diff(b) <= 2, "A->B->C must start from committed blend: got {c_start:?} want {committed_blend:?}");
+        }
+        now.store(2_200_000_000, Ordering::Release);
+        p_c.present(&r, &target_c, view, surround).unwrap();
+        assert_eq!(&crate::layer_tests::page_bytes(&r, &tex_c)[..4], &[0, 255, 0, 255]);
+        assert!(p_c.held.is_none());
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_a.scene(), extent));
+        now.store(3_000_000_000, Ordering::Release);
+        let mut p_back = ViewportPresenter::for_renderer(&r, format);
+        p_back.adopt_held(Some(held_blend.with_crossfade_distinct(true)));
+        pollster::block_on(p_back.prepare(&r)).unwrap();
+        let (tex_back, target_back) = crate::create_target(r.device(), extent, format, "tab a back");
+        p_back.present(&r, &target_back, view, surround).unwrap();
+        let back_start = <[u8; 4]>::try_from(&crate::layer_tests::page_bytes(&r, &tex_back)[..4]).unwrap();
+        for (a, b) in back_start.iter().zip(committed_blend) {
+            assert!(a.abs_diff(b) <= 2, "A->B->A must start from committed blend: got {back_start:?} want {committed_blend:?}");
+        }
+        now.store(3_075_000_000, Ordering::Release);
+        p_back.present(&r, &target_back, view, surround).unwrap();
+        let back_mid = <[u8; 4]>::try_from(&crate::layer_tests::page_bytes(&r, &tex_back)[..4]).unwrap();
+        assert!(back_mid[0] > back_start[0] + 100 && back_mid[2] > 10 && back_mid[2] < back_start[2], "A->B->A mid-fade must blend smoothly back to A: {back_mid:?}");
+        now.store(3_150_000_000, Ordering::Release);
+        p_back.present(&r, &target_back, view, surround).unwrap();
+        assert_eq!(&crate::layer_tests::page_bytes(&r, &tex_back)[..4], &[255, 0, 0, 255]);
+        assert!(p_back.held.is_none());
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_b.scene(), extent));
+        r.presentation.navigator = false;
+        r.set_canvas_transition(layer_render::CanvasFade::WAITING_NAVIGATOR);
+        now.store(4_000_000_000, Ordering::Release);
+        let mut p_nav = ViewportPresenter::for_renderer(&r, format);
+        p_nav.set_overviews(&r, &[placement]);
+        p_nav.adopt_held(Some(held_a.clone().with_crossfade_distinct(true)));
+        pollster::block_on(p_nav.prepare(&r)).unwrap();
+        p_nav.present(&r, &target_b, view, surround).unwrap();
+        let carried = p_nav.capture_held(r.device(), r.queue()).unwrap();
+        assert!(
+            carried.navigator.is_some(),
+            "capture_into must carry A's embedded Navigator crop even when B has no navigator_bindings"
+        );
+        drop(carried);
+
+        r.presentation.navigator = true;
+        now.store(5_000_000_000, Ordering::Release);
+        let mut p_rm = ViewportPresenter::for_renderer(&r, format);
+        p_rm.set_reduced_motion(true);
+        p_rm.adopt_held(Some(held_a.clone().with_crossfade_distinct(true)));
+        pollster::block_on(p_rm.prepare(&r)).unwrap();
+        r.presentation.showing = false;
+        p_rm.present(&r, &target_b, view, surround).unwrap();
+        assert_eq!(&crate::layer_tests::page_bytes(&r, &tex_b)[..4], &[255, 0, 0, 255], "reduced motion holds A while B is not showing");
+        r.presentation.showing = true;
+        p_rm.present(&r, &target_b, view, surround).unwrap();
+        assert_eq!(&crate::layer_tests::page_bytes(&r, &tex_b)[..4], &[0, 0, 255, 255], "reduced motion cuts immediately once B shows");
+        assert!(p_rm.held.is_none());
+
+        now.store(6_000_000_000, Ordering::Release);
+        let mut p_toggle = ViewportPresenter::for_renderer(&r, format);
+        p_toggle.adopt_held(Some(held_a.with_crossfade_distinct(true)));
+        pollster::block_on(p_toggle.prepare(&r)).unwrap();
+        p_toggle.present(&r, &target_b, view, surround).unwrap();
+        now.store(6_050_000_000, Ordering::Release);
+        p_toggle.present(&r, &target_b, view, surround).unwrap();
+        assert!(p_toggle.tab_switch_fading());
+        assert!(p_toggle.set_reduced_motion(true));
+        assert!(p_toggle.needs_present(&r, view, surround), "enabling reduced motion mid-fade must request final frame");
+        p_toggle.present(&r, &target_b, view, surround).unwrap();
+        assert_eq!(&crate::layer_tests::page_bytes(&r, &tex_b)[..4], &[0, 0, 255, 255]);
+        assert!(p_toggle.held.is_none() && !p_toggle.tab_switch_fading());
+        r.device().poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(r.device.transient_display.used(), 0);
+    }
+
+    #[test]
+    fn rejected_pan_and_resize_preserve_committed_capture_and_held_canvas() {
+        use crate::layer_tests::placement::{paint_document, set_source};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let extent = [128u32, 64];
+        let resized = [160u32, 64];
+        let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let panned = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., -64., 0.] };
+        let resized_view = ViewState { width_px: resized[0], height_px: resized[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let surround = [0., 0., 0., 1.];
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+
+        let mut doc_a = paint_document(extent, "retarget-a");
+        set_source(&mut doc_a, layer_core::color::source::rgba8_source(extent, |_, _| [255, 0, 0, 255]));
+        let mut doc_b = paint_document(extent, "retarget-b-split");
+        set_source(
+            &mut doc_b,
+            layer_core::color::source::rgba8_source(extent, |x, _| {
+                if x < extent[0] / 2 { [0, 0, 255, 255] } else { [0, 255, 0, 255] }
+            }),
+        );
+        let mut doc_c = paint_document(extent, "retarget-c");
+        set_source(&mut doc_c, layer_core::color::source::rgba8_source(extent, |_, _| [255, 255, 0, 255]));
+
+        let now = std::sync::Arc::new(AtomicU64::new(1_000_000_000));
+        let clock = now.clone();
+        let mut r = WgpuRasterizer::new_native_headless(doc_a.composition().color).unwrap();
+        r.set_runtime_clock(std::sync::Arc::new(move || clock.load(Ordering::Acquire)));
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_a.scene(), extent));
+        let mut p_a = ViewportPresenter::for_renderer(&r, format);
+        pollster::block_on(p_a.prepare(&r)).unwrap();
+        let (_tex_a, target_a) = crate::create_target(r.device(), extent, format, "retarget a");
+        p_a.present(&r, &target_a, view, surround).unwrap();
+        let held_a = p_a.capture_held(r.device(), r.queue()).unwrap();
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_b.scene(), extent));
+        let pixel_at = |bytes: &[u8], width: u32, x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * width + x) * 4) as usize;
+            [bytes[idx], bytes[idx + 1], bytes[idx + 2], bytes[idx + 3]]
+        };
+
+        let mut p_pan = ViewportPresenter::for_renderer(&r, format);
+        p_pan.adopt_held(Some(held_a.clone().with_crossfade_distinct(true)));
+        pollster::block_on(p_pan.prepare(&r)).unwrap();
+        let (tex_b, target_b) = crate::create_target(r.device(), extent, format, "retarget b");
+        p_pan.present(&r, &target_b, view, surround).unwrap();
+        now.store(1_050_000_000, Ordering::Release);
+        p_pan.present(&r, &target_b, view, surround).unwrap();
+        let committed_left = pixel_at(&crate::layer_tests::page_bytes(&r, &tex_b), extent[0], 16, 32);
+        assert!(committed_left[2] > 160 && committed_left[1] < 5, "committed pan_0 left half must blend blue+red: {committed_left:?}");
+
+        now.store(1_075_000_000, Ordering::Release);
+        let mut rej_enc = r.device().create_command_encoder(&Default::default());
+        p_pan.encode(&r, &mut rej_enc, &target_b, panned, surround).unwrap();
+        r.submit_commands([rej_enc.finish()]);
+        p_pan.commit_present(false);
+
+        let captured_after_pan = p_pan.capture_held(r.device(), r.queue()).unwrap();
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_c.scene(), extent));
+        let mut p_c = ViewportPresenter::for_renderer(&r, format);
+        p_c.adopt_held(Some(captured_after_pan.with_crossfade_distinct(true)));
+        pollster::block_on(p_c.prepare(&r)).unwrap();
+        let (tex_c, target_c) = crate::create_target(r.device(), extent, format, "retarget c");
+        p_c.present(&r, &target_c, view, surround).unwrap();
+        let handoff_left = pixel_at(&crate::layer_tests::page_bytes(&r, &tex_c), extent[0], 16, 32);
+        for (got, want) in handoff_left.iter().zip(committed_left) {
+            assert!(
+                got.abs_diff(want) <= 2,
+                "capture after rejected submitted pan must match committed view (not unpresented green pan): got={handoff_left:?} want={committed_left:?}"
+            );
+        }
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_b.scene(), extent));
+        now.store(2_000_000_000, Ordering::Release);
+        let mut p_resize = ViewportPresenter::for_renderer(&r, format);
+        p_resize.adopt_held(Some(held_a.with_crossfade_distinct(true)));
+        pollster::block_on(p_resize.prepare(&r)).unwrap();
+        p_resize.present(&r, &target_b, view, surround).unwrap();
+        now.store(2_050_000_000, Ordering::Release);
+        p_resize.present(&r, &target_b, view, surround).unwrap();
+
+        let (_tex_big, target_big) = crate::create_target(r.device(), resized, format, "retarget resized");
+        now.store(2_075_000_000, Ordering::Release);
+        let mut resize_enc = r.device().create_command_encoder(&Default::default());
+        p_resize.encode(&r, &mut resize_enc, &target_big, resized_view, surround).unwrap();
+        r.submit_commands([resize_enc.finish()]);
+        p_resize.commit_present(false);
+        assert!(p_resize.held.is_some() && p_resize.tab_switch_fading(), "rejected resize must not retire held A");
+        let captured_after_resize = p_resize.capture_held(r.device(), r.queue()).unwrap();
+        assert!(captured_after_resize.document.is_none(), "capture after rejected resize must preserve committed A/B blend");
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_c.scene(), extent));
+        let mut p_c2 = ViewportPresenter::for_renderer(&r, format);
+        p_c2.adopt_held(Some(captured_after_resize.with_crossfade_distinct(true)));
+        pollster::block_on(p_c2.prepare(&r)).unwrap();
+        p_c2.present(&r, &target_c, view, surround).unwrap();
+        let resize_handoff_left = pixel_at(&crate::layer_tests::page_bytes(&r, &tex_c), extent[0], 16, 32);
+        for (got, want) in resize_handoff_left.iter().zip(committed_left) {
+            assert!(
+                got.abs_diff(want) <= 2,
+                "capture after rejected resize must match committed blend: got={resize_handoff_left:?} want={committed_left:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn returning_to_a_after_b_first_frame_preserves_a_identity_and_shows_fresh_ink_immediately() {
+        use crate::layer_tests::placement::{paint_document, set_source};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let extent = [64u32, 64];
+        let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let surround = [0., 0., 0., 1.];
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+
+        let mut doc_a = paint_document(extent, "return-a");
+        let doc_a_id = doc_a.scene().artwork().id;
+        set_source(&mut doc_a, layer_core::color::source::rgba8_source(extent, |_, _| [255, 0, 0, 255]));
+        let mut doc_b = paint_document(extent, "return-b");
+        set_source(&mut doc_b, layer_core::color::source::rgba8_source(extent, |_, _| [0, 0, 255, 255]));
+
+        let now = std::sync::Arc::new(AtomicU64::new(1_000_000_000));
+        let clock = now.clone();
+        let mut r = WgpuRasterizer::new_native_headless(doc_a.composition().color).unwrap();
+        r.set_runtime_clock(std::sync::Arc::new(move || clock.load(Ordering::Acquire)));
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_a.scene(), extent));
+        let mut p_a = ViewportPresenter::for_renderer(&r, format);
+        p_a.set_surface_rotation(1);
+        pollster::block_on(p_a.prepare(&r)).unwrap();
+        let (_tex_a, target_a) = crate::create_target(r.device(), extent, format, "return a");
+        p_a.present(&r, &target_a, view, surround).unwrap();
+        let held_a = p_a.capture_held(r.device(), r.queue()).unwrap();
+        assert_eq!(held_a.document, Some(doc_a_id));
+        assert_eq!(held_a.quarter_turns, 1);
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_b.scene(), extent));
+        let mut p_b = ViewportPresenter::for_renderer(&r, format);
+        p_b.set_surface_rotation(1);
+        p_b.adopt_held(Some(held_a.with_crossfade_distinct(true)));
+        pollster::block_on(p_b.prepare(&r)).unwrap();
+        let (tex_b, target_b) = crate::create_target(r.device(), extent, format, "return b");
+        p_b.present(&r, &target_b, view, surround).unwrap();
+        assert!(p_b.tab_switch_fading());
+        assert_eq!(&crate::layer_tests::page_bytes(&r, &tex_b)[..4], &[255, 0, 0, 255]);
+
+        let held_back = p_b.capture_held(r.device(), r.queue()).unwrap();
+        assert_eq!(
+            held_back.document,
+            Some(doc_a_id),
+            "capture at B first frame (weight 1.0 A) must preserve A document identity"
+        );
+        assert_eq!(held_back.quarter_turns, 1, "capture at weight 1.0 must preserve old rotation");
+
+        set_source(&mut doc_a, layer_core::color::source::rgba8_source(extent, |_, _| [0, 255, 0, 255]));
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_a.scene(), extent));
+        let mut p_a2 = ViewportPresenter::for_renderer(&r, format);
+        p_a2.set_surface_rotation(1);
+        p_a2.adopt_held(Some(held_back.with_crossfade_distinct(true)));
+        pollster::block_on(p_a2.prepare(&r)).unwrap();
+        let (tex_a2, target_a2) = crate::create_target(r.device(), extent, format, "return a2");
+        p_a2.present(&r, &target_a2, view, surround).unwrap();
+        assert_eq!(
+            &crate::layer_tests::page_bytes(&r, &tex_a2)[..4],
+            &[0, 255, 0, 255],
+            "returning to A after B first frame must show fresh ink immediately instead of fading old A over it"
+        );
+        assert!(!p_a2.tab_switch_fading(), "returning to A at weight 1.0 must not arm a redundant fade");
+        assert!(p_a2.held.is_none());
+    }
+
+    #[test]
+    fn rejected_proof_and_hdr_toggles_preserve_committed_capture_blend() {
+        use crate::layer_tests::placement::{paint_document, set_source};
+        use layer_core::color::{
+            ColorProfile, DocumentColor, ProofRecipe, RgbSpace, SampleDepth, hdr::SdrRendition,
+            source::{SourceBuilder, SourceChannels, SourceInterpretation},
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let extent = [64u32, 64];
+        let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let surround = [0., 0., 0., 1.];
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+
+        let p3_color = DocumentColor { space: RgbSpace::DisplayP3, depth: SampleDepth::F32 };
+        let make_p3_doc = |label: &str, rgba: [u8; 4]| {
+            let mut doc = paint_document(extent, label);
+            let root = doc.artwork.root;
+            doc.artwork.compositions.get_mut(root).unwrap().color = p3_color;
+            let mut builder = SourceBuilder::new(
+                extent,
+                SourceInterpretation {
+                    channels: SourceChannels::Rgba,
+                    depth: SampleDepth::U8,
+                    profile: ColorProfile::Builtin(RgbSpace::DisplayP3),
+                    profile_assumed: false,
+                },
+                layer_core::ProjectLimits::default().asset_bytes as usize,
+            )
+            .unwrap();
+            let row: Vec<u8> = (0..extent[0]).flat_map(|_| rgba).collect();
+            for _ in 0..extent[1] {
+                builder.push_row(&row).unwrap();
+            }
+            set_source(&mut doc, std::sync::Arc::new(builder.finish().unwrap()));
+            doc
+        };
+        let doc_a = make_p3_doc("proof-a", [220, 0, 0, 255]);
+        let doc_b = make_p3_doc("proof-b", [0, 255, 0, 255]);
+        let doc_c = make_p3_doc("proof-c", [0, 0, 220, 255]);
+
+        let now = std::sync::Arc::new(AtomicU64::new(1_000_000_000));
+        let clock = now.clone();
+        let mut r = WgpuRasterizer::new_native_headless(p3_color).unwrap();
+        r.set_runtime_clock(std::sync::Arc::new(move || clock.load(Ordering::Acquire)));
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_a.scene(), extent));
+        let mut p_a = ViewportPresenter::for_renderer(&r, format);
+        pollster::block_on(p_a.prepare(&r)).unwrap();
+        let (_tex_a, target_a) = crate::create_target(r.device(), extent, format, "proof a");
+        p_a.present(&r, &target_a, view, surround).unwrap();
+        let held_a = p_a.capture_held(r.device(), r.queue()).unwrap();
+
+        let lut = std::sync::Arc::new(
+            layer_color::ProofLut::build(
+                RgbSpace::DisplayP3,
+                &ProofRecipe::new("sRGB gamut".into(), ColorProfile::Builtin(RgbSpace::Srgb)),
+                || false,
+            )
+            .unwrap(),
+        );
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_b.scene(), extent));
+        let mut p_ref_off = ViewportPresenter::for_renderer(&r, format);
+        p_ref_off.adopt_held(Some(held_a.clone().with_crossfade_distinct(true)));
+        pollster::block_on(p_ref_off.prepare(&r)).unwrap();
+        let (tex_ref, target_ref) = crate::create_target(r.device(), extent, format, "proof ref");
+        p_ref_off.present(&r, &target_ref, view, surround).unwrap();
+        now.store(1_050_000_000, Ordering::Release);
+        p_ref_off.present(&r, &target_ref, view, surround).unwrap();
+        let unproofed_mid = <[u8; 4]>::try_from(&crate::layer_tests::page_bytes(&r, &tex_ref)[..4]).unwrap();
+
+        now.store(2_000_000_000, Ordering::Release);
+        let mut p_proof = ViewportPresenter::for_renderer(&r, format);
+        p_proof.set_proof(&r, Some(lut.clone()), true, true).unwrap();
+        p_proof.adopt_held(Some(held_a.clone().with_crossfade_distinct(true)));
+        pollster::block_on(p_proof.prepare(&r)).unwrap();
+        let (tex_b, target_b) = crate::create_target(r.device(), extent, format, "proof b");
+        p_proof.present(&r, &target_b, view, surround).unwrap();
+        now.store(2_050_000_000, Ordering::Release);
+        p_proof.present(&r, &target_b, view, surround).unwrap();
+        let proofed_mid = <[u8; 4]>::try_from(&crate::layer_tests::page_bytes(&r, &tex_b)[..4]).unwrap();
+        assert!(
+            proofed_mid.iter().zip(unproofed_mid).map(|(a, b)| a.abs_diff(b)).max().unwrap() >= 20,
+            "proof+gamut must visibly change mid-fade B pixels: proofed={proofed_mid:?} unproofed={unproofed_mid:?}"
+        );
+
+        p_proof.set_proof(&r, Some(lut), false, false).unwrap();
+        now.store(2_075_000_000, Ordering::Release);
+        let mut rej_enc = r.device().create_command_encoder(&Default::default());
+        p_proof.encode(&r, &mut rej_enc, &target_b, view, surround).unwrap();
+        r.submit_commands([rej_enc.finish()]);
+        p_proof.commit_present(false);
+
+        let held_after_proof_reject = p_proof.capture_held(r.device(), r.queue()).unwrap();
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_c.scene(), extent));
+        let mut p_c = ViewportPresenter::for_renderer(&r, format);
+        p_c.adopt_held(Some(held_after_proof_reject.with_crossfade_distinct(true)));
+        pollster::block_on(p_c.prepare(&r)).unwrap();
+        let (tex_c, target_c) = crate::create_target(r.device(), extent, format, "proof c");
+        p_c.present(&r, &target_c, view, surround).unwrap();
+        let c_proof_start = <[u8; 4]>::try_from(&crate::layer_tests::page_bytes(&r, &tex_c)[..4]).unwrap();
+        for (got, want) in c_proof_start.iter().zip(proofed_mid) {
+            assert!(
+                got.abs_diff(want) <= 2,
+                "rejected proof toggle must not overwrite committed capture uniform: got={c_proof_start:?} want={proofed_mid:?} unproofed={unproofed_mid:?}"
+            );
+        }
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_b.scene(), extent));
+        now.store(3_000_000_000, Ordering::Release);
+        let mut p_hdr = ViewportPresenter::for_renderer(&r, format);
+        p_hdr.set_hdr_view(&r, Some(SdrRendition { exposure: -3.0, ..Default::default() }), 1.0).unwrap();
+        p_hdr.adopt_held(Some(held_a.with_crossfade_distinct(true)));
+        pollster::block_on(p_hdr.prepare(&r)).unwrap();
+        p_hdr.present(&r, &target_b, view, surround).unwrap();
+        now.store(3_050_000_000, Ordering::Release);
+        p_hdr.present(&r, &target_b, view, surround).unwrap();
+        let hdr_mid = <[u8; 4]>::try_from(&crate::layer_tests::page_bytes(&r, &tex_b)[..4]).unwrap();
+        assert!(
+            hdr_mid.iter().zip(unproofed_mid).map(|(a, b)| a.abs_diff(b)).max().unwrap() >= 20,
+            "HDR rendition must visibly darken mid-fade B: hdr={hdr_mid:?} default={unproofed_mid:?}"
+        );
+
+        p_hdr.set_hdr_view(&r, Some(SdrRendition { exposure: 2.0, ..Default::default() }), 1.0).unwrap();
+        now.store(3_075_000_000, Ordering::Release);
+        let mut rej_hdr = r.device().create_command_encoder(&Default::default());
+        p_hdr.encode(&r, &mut rej_hdr, &target_b, view, surround).unwrap();
+        r.submit_commands([rej_hdr.finish()]);
+        p_hdr.commit_present(false);
+
+        let held_after_hdr_reject = p_hdr.capture_held(r.device(), r.queue()).unwrap();
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_c.scene(), extent));
+        let mut p_c2 = ViewportPresenter::for_renderer(&r, format);
+        p_c2.adopt_held(Some(held_after_hdr_reject.with_crossfade_distinct(true)));
+        pollster::block_on(p_c2.prepare(&r)).unwrap();
+        p_c2.present(&r, &target_c, view, surround).unwrap();
+        let c_hdr_start = <[u8; 4]>::try_from(&crate::layer_tests::page_bytes(&r, &tex_c)[..4]).unwrap();
+        for (got, want) in c_hdr_start.iter().zip(hdr_mid) {
+            assert!(
+                got.abs_diff(want) <= 2,
+                "rejected HDR toggle must not overwrite committed capture uniform: got={c_hdr_start:?} want={hdr_mid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_overview_clear_preserves_committed_held_navigator_crop() {
+        use crate::layer_tests::placement::{paint_document, set_source};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let extent = [64u32, 64];
+        let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let surround = [0., 0., 0., 1.];
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let placement = OverviewPlacement {
+            bounds: [8., 8., 24., 24.],
+            clip: None,
+            work_area: [[0., 0.], [64., 0.], [64., 64.], [0., 64.]],
+            outline_linear: [1.; 3],
+            scale: 1.,
+            opacity: 1.,
+        };
+
+        let mut doc_a = paint_document(extent, "nav-a");
+        set_source(&mut doc_a, layer_core::color::source::rgba8_source(extent, |_, _| [255, 0, 0, 255]));
+        let mut doc_b = paint_document(extent, "nav-b");
+        set_source(&mut doc_b, layer_core::color::source::rgba8_source(extent, |_, _| [0, 0, 255, 255]));
+
+        let now = std::sync::Arc::new(AtomicU64::new(1_000_000_000));
+        let clock = now.clone();
+        let mut r = WgpuRasterizer::new_native_headless(doc_a.composition().color).unwrap();
+        r.set_runtime_clock(std::sync::Arc::new(move || clock.load(Ordering::Acquire)));
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_a.scene(), extent));
+        let mut p_a = ViewportPresenter::for_renderer(&r, format);
+        p_a.set_overviews(&r, &[placement]);
+        pollster::block_on(p_a.prepare(&r)).unwrap();
+        let (_tex_a, target_a) = crate::create_target(r.device(), extent, format, "nav a");
+        p_a.present(&r, &target_a, view, surround).unwrap();
+        let held_a = p_a.capture_held(r.device(), r.queue()).unwrap();
+        assert!(held_a.navigator.is_some());
+
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_b.scene(), extent));
+        r.presentation.navigator = false;
+        r.set_canvas_transition(layer_render::CanvasFade::WAITING_NAVIGATOR);
+        let mut p_b = ViewportPresenter::for_renderer(&r, format);
+        p_b.set_overviews(&r, &[placement]);
+        p_b.adopt_held(Some(held_a.with_crossfade_distinct(true)));
+        pollster::block_on(p_b.prepare(&r)).unwrap();
+        let (_tex_b, target_b) = crate::create_target(r.device(), extent, format, "nav b");
+        p_b.present(&r, &target_b, view, surround).unwrap();
+
+        p_b.set_overviews(&r, &[]);
+        now.store(1_050_000_000, Ordering::Release);
+        let mut rej_enc = r.device().create_command_encoder(&Default::default());
+        p_b.encode(&r, &mut rej_enc, &target_b, view, surround).unwrap();
+        r.submit_commands([rej_enc.finish()]);
+        p_b.commit_present(false);
+
+        let carried = p_b.capture_held(r.device(), r.queue()).unwrap();
+        assert!(
+            carried.navigator.is_some(),
+            "rejected frame with cleared placements must preserve committed A navigator crop"
+        );
+        p_b.adopt_held(Some(carried.with_crossfade_distinct(true)));
+        p_b.present(&r, &target_b, view, surround).unwrap();
+        let after_commit_clear = p_b.capture_held(r.device(), r.queue()).unwrap();
+        assert!(
+            after_commit_clear.navigator.is_none(),
+            "committed frame with cleared placements must drop navigator crop"
+        );
     }
 }

@@ -973,6 +973,7 @@ pub struct CanvasTransition {
     state: Arc<std::sync::Mutex<TransitionState>>,
     extent: [u32; 2],
     intent: CanvasSwitchIntent,
+    reduced_motion: bool,
 }
 #[derive(Default)]
 struct TransitionState {
@@ -1055,7 +1056,12 @@ impl CanvasTransition {
     pub fn with_intent(extent: [u32; 2], intent: CanvasSwitchIntent) -> Self {
         Self { extent, intent, ..Default::default() }
     }
+    pub fn with_reduced_motion(mut self, reduced: bool) -> Self {
+        self.reduced_motion = reduced;
+        self
+    }
     pub fn intent(&self) -> CanvasSwitchIntent { self.intent }
+    pub fn reduced_motion(&self) -> bool { self.reduced_motion }
     fn listen(&self, commands: ChannelSender<Command>) {
         let mut state = self.state.lock().unwrap();
         if state.ready { let _ = commands.send(Command::Wake); }
@@ -1099,6 +1105,7 @@ enum Command {
     CaptureContext(ContextRequest),
     CaptureArtwork(ArtworkCaptureReply),
     CanvasTransition(layer_render::CanvasFade),
+    ReducedMotion(bool),
     Hidden(bool),
     Proof(Option<Arc<layer_color::ProofLut>>, bool, bool, ProofReply),
     HdrView(Option<layer_core::color::hdr::SdrRendition>),
@@ -1165,7 +1172,7 @@ impl Command {
         matches!(self, Self::Thumbnail(..) | Self::QuickMaskThumbnail(_) | Self::BrushStamp(..) | Self::EffectValidation(_) | Self::Navigator(_))
     }
     fn waits_behind_a_held_frame(&self) -> bool {
-        !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::Hidden(_) | Self::Wake | Self::PreparationReady)
+        !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::ReducedMotion(_) | Self::Hidden(_) | Self::Wake | Self::PreparationReady)
     }
     fn presentation(&self) -> Option<&Presentation> {
         match self {
@@ -1398,6 +1405,7 @@ pub struct RenderWorker {
     fill_reveal: Option<layer_render::FillReveal>,
     canvas_transition: layer_render::CanvasFade,
     canvas_transition_dirty: bool,
+    reduced_motion: bool,
     moving_layer: Option<OccurrenceHandle>,
     moving_pixels: Vec<(SourceTarget, layer_core::Selection)>,
     initialized: bool,
@@ -1641,6 +1649,8 @@ impl RenderWorker {
         let (mut renderer, receiver, chrome_requests, reply) = Self::channels(platform, color, wake.clone(), waker.clone());
         let (clock_wake, clock_status) = (wake.clone(), renderer.presented_chrome.clone());
         renderer.clock.set_wake(Arc::new(move || wake_canvas(&clock_wake, &clock_status)));
+        let worker_clock_waker = waker.clone();
+        renderer.clock.set_worker_wake(Arc::new(move || worker_clock_waker.wake()));
         renderer.parent = lease;
         renderer.transition = transition.clone();
         if let Some(chrome) = &chrome {
@@ -1790,6 +1800,7 @@ impl RenderWorker {
             fill_reveal: None,
             canvas_transition: Default::default(),
             canvas_transition_dirty: false,
+            reduced_motion: false,
             moving_layer: None,
             moving_pixels: Vec::new(),
             initialized: false,
@@ -2320,6 +2331,11 @@ impl CanvasRenderer for RenderWorker {
             let _ = self.send(Command::CanvasTransition(self.canvas_transition));
         }
     }
+    fn set_reduced_motion(&mut self, reduced: bool) {
+        if self.reduced_motion != reduced && self.send(Command::ReducedMotion(reduced)).is_ok() {
+            self.reduced_motion = reduced;
+        }
+    }
     fn prepare_moving_layer(&mut self, layer: Option<OccurrenceHandle>) {
         if self.moving_layer != layer && self.send(Command::MovingLayer(layer)).is_ok() {
             self.moving_layer = layer;
@@ -2796,6 +2812,9 @@ impl DetachedWorker {
         self.report.presented_whole.store(true, Ordering::Release);
         self.report.glass_ready.store(true, Ordering::Release);
     }
+    pub fn show_navigator(&self) {
+        self.report.showing_navigator.store(true, Ordering::Release);
+    }
     pub fn set_drawing_whole(&self, whole: bool) {
         self.report.presented_whole.store(whole, Ordering::Release);
     }
@@ -2896,6 +2915,8 @@ struct Worker {
     awaiting_switch_handoff: bool,
     inherited_surface: bool,
     inherited_extent: Option<[u32; 2]>,
+    last_fade_present_ns: Option<u64>,
+    display_rate_hz: u32,
     preparation: Option<Arc<PreparationSignal>>,
     captures: VecDeque<PendingCapture>,
     capture_flights: VecDeque<CaptureFlight>,
@@ -3278,16 +3299,18 @@ impl Worker {
                     let now = stamp.ns;
                     let quiet = last_canvas_frame.saturating_add(CANVAS_QUIET.as_nanos() as u64);
                     let optional = !pending_thumbnails.is_empty() && !frame_admissible && quiet > now;
+                    let frames_pending = !pending_frames.is_empty();
                     let facts = WorkerFacts {
                         work: reserve || matches!(idle, PreparationCommand::Ready) || self.captures_runnable()
                             || context_capture.is_none() && thumbnail_ready && thumbnail_progress && !pending_thumbnails.is_empty()
-                            || self.chrome_quiet_due_at(stamp),
+                            || self.chrome_quiet_due_at(stamp)
+                            || self.fade_tick_due_at(now, frames_pending),
                         submission: self.renderer.has_pending_submission(),
                         head: pending_frames.front().map_or(Head::Absent, |frame| self.head(frame, &startup_progress, context_capture.is_some())),
                         visible: !self.hidden && self.host_frame().is_none_or(|frame| frame.visible),
                         presenting: (self.pending_present && !self.host_present_spent()) || !report.glass_ready.load(Ordering::Acquire) || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
                             || self.child.feedback_pending() || self.clock.presentation_pending() || self.launch_frame.submitted,
-                        polls: [optional.then_some(quiet), self.revisit(stamp)],
+                        polls: [optional.then_some(quiet), self.revisit(stamp, frames_pending)],
                     };
                     demand = layer_render_wgpu::classify(&DemandState::worker(now, outlook, facts));
                     command_streak = 0;
@@ -3411,7 +3434,10 @@ impl Worker {
                     self.renderer.cancel_active_stamp(target, stroke_id);
                 }
                 Command::EndWash(target, pending) => self.renderer.end_wash(target, pending),
-                Command::DisplayRate(hertz) => self.renderer.set_display_rate(hertz),
+                Command::DisplayRate(hertz) => {
+                    self.display_rate_hz = hertz;
+                    self.renderer.set_display_rate(hertz);
+                }
                 Command::WatercolorEvaporation(evaporation) => self.renderer.set_watercolor_evaporation(evaporation),
                 Command::Regions(regions)=>self.renderer.prepare_regions(regions.as_ref()),
                 Command::RetireStrokeSources => self.renderer.retire_stroke_sources(),
@@ -3568,6 +3594,14 @@ impl Worker {
                         self.presenter.needs_present(&self.renderer, view, self.surround)
                     });
                 }
+                Command::ReducedMotion(reduced) => {
+                    if self.presenter.set_reduced_motion(reduced) {
+                        self.sync_tab_switch_fading();
+                        self.pending_present |= self.last_view.is_some_and(|view| {
+                            self.presenter.needs_present(&self.renderer, view, self.surround)
+                        });
+                    }
+                }
                 Command::Hidden(hidden) => {
                     if hidden { self.clock.release_presentations(); }
                     self.hidden = hidden;
@@ -3643,11 +3677,13 @@ impl Worker {
     ) -> Result<Self, String> {
         let requested_intent = transition.as_ref().map(CanvasTransition::intent);
         let requested_extent = transition.as_ref().map(|t| t.extent).filter(|[w, h]| *w > 0 && *h > 0);
+        let requested_reduced_motion = transition.as_ref().is_some_and(CanvasTransition::reduced_motion);
         let (mut child, inherited, held, transition, presented_serial, awaiting_switch_handoff, inherited_surface, inherited_extent) =
             match transition.as_ref().map(CanvasTransition::take) {
                 Some(Some(Some(NativeTransition { extent, surface, mut child, held, intent, presented_serial, .. }))) => {
                     child.set_clock(clock.clone());
                     let inherited_extent = Some(extent).filter(|[w, h]| *w > 0 && *h > 0).or(requested_extent);
+                    let held = held.map(|h| h.with_crossfade_distinct(intent == CanvasSwitchIntent::TabSwitch));
                     (child, Some(surface), held, None, presented_serial, intent.captures_held(), true, inherited_extent)
                 }
                 Some(None) => (
@@ -3774,7 +3810,9 @@ impl Worker {
         renderer.drive_shader_compilation();
         renderer.configure_ui_previews(view_color.space()).map_err(error)?;
         let mut presenter = workspace_presenter(&renderer, config.format, hdr_encoding.unwrap_or_else(|| view_color.surface()))?;
+        presenter.set_reduced_motion(requested_reduced_motion);
         presenter.adopt_held(held);
+        renderer.set_tab_switch_fading(presenter.tab_switch_fading());
         clock.set_present_timing(PresentTiming::for_surface(config.present_mode, platform.ink));
         Ok(Self {
             clock,
@@ -3785,6 +3823,8 @@ impl Worker {
             awaiting_switch_handoff,
             inherited_surface,
             inherited_extent,
+            last_fade_present_ns: None,
+            display_rate_hz: 0,
             watch: gpu.watch,
             device_failure: None,
             preparation:None,captures:VecDeque::new(),capture_flights:VecDeque::new(),capture_front_waits:false,preparation_wake:None,
@@ -3879,19 +3919,32 @@ impl Worker {
     fn host_present_spent(&self) -> bool {
         self.host_frame().is_some_and(|frame| !frame.active || self.presented_serial == Some(frame.serial))
     }
+    fn sync_tab_switch_fading(&mut self) {
+        let fading = self.presenter.tab_switch_fading();
+        self.renderer.set_tab_switch_fading(fading);
+        if !fading {
+            self.last_fade_present_ns = None;
+        }
+    }
     fn canvas_handoff_ready(&self) -> bool {
         self.renderer.has_presentable_frame()
-            && (!(self.awaiting_switch_handoff || self.inherited_surface) || self.renderer.showing_drawing())
+            && (!(self.awaiting_switch_handoff || self.inherited_surface || self.presenter.tab_switch_fade_started())
+                || self.renderer.showing_drawing())
     }
     fn cancel_held_for_hidden_or_idle(&mut self, canvas_idle: bool) {
         self.presenter.clear_held(canvas_idle);
         self.awaiting_switch_handoff = false;
+        self.sync_tab_switch_fading();
     }
     fn holds_ui_surface(&self, frame: &ComposedFrame, draw_held: bool) -> bool {
         if frame.self_contained_ui() {
             return false;
         }
-        if draw_held && (self.chrome.first == FirstChrome::Submitted || self.presented_view.is_some()) {
+        if draw_held
+            && (self.presenter.tab_switch_fade_started()
+                || self.chrome.first == FirstChrome::Submitted
+                || self.presented_view.is_some())
+        {
             return true;
         }
         let has_compatible_held = draw_held
@@ -3926,6 +3979,77 @@ impl Worker {
             return UiAlonePlan::WaitCompile;
         }
         UiAlonePlan::Draw { draw_held_base: has_compatible_held }
+    }
+    fn fade_period_ns(&self) -> u64 {
+        self.host_frame()
+            .map(|frame| frame.period_ns)
+            .or_else(|| self.clock.refresh())
+            .or_else(|| (self.display_rate_hz > 0).then(|| 1_000_000_000 / u64::from(self.display_rate_hz)))
+            .unwrap_or_else(|| self.clock.period())
+            .max(1_000_000)
+    }
+    fn next_fade_target_ns(&self) -> Option<u64> {
+        let end = self.presenter.tab_switch_fade_end_ns()?;
+        let period = self.fade_period_ns();
+        let base = self
+            .last_fade_present_ns
+            .unwrap_or_else(|| end.saturating_sub(layer_render::CANVAS_FADE_NS));
+        let next = base.saturating_add(period);
+        Some(if base < end { next.min(end) } else { next })
+    }
+    fn composed_canvas_presentable(&self) -> bool {
+        let Some(chrome) = self.composed_chrome() else { return true; };
+        let Some(frame) = chrome.latest() else { return false; };
+        matches!(self.composed_present(chrome.as_ref(), &frame), ComposedPresent::Canvas(_))
+    }
+    fn settle_actionable(&self, frames_pending: bool) -> bool {
+        !frames_pending
+            && !self.pending_present
+            && !self.hidden
+            && self.host_frame().is_none_or(|frame| frame.visible)
+            && self.child.attached()
+            && self.canvas_shown()
+            && self.last_view.is_some()
+            && self.canvas_handoff_ready()
+            && !self.live_preview_invalidated()
+            && self.transition.is_none()
+            && self.chrome.can_present()
+            && self.presenter.pipelines_ready(&self.renderer)
+            && self.presenter.chrome_ready()
+            && self.composed_canvas_presentable()
+    }
+    fn fade_tick_actionable(&self, frames_pending: bool) -> bool {
+        self.presenter.tab_switch_fading()
+            && self.renderer.showing_drawing()
+            && !self.renderer.has_pending_submission()
+            && !self.clock.presentation_pending()
+            && self.settle_actionable(frames_pending)
+    }
+    fn fade_tick_due_at(&self, now: u64, frames_pending: bool) -> bool {
+        if !self.fade_tick_actionable(frames_pending) {
+            return false;
+        }
+        if self.host_frame().is_some() {
+            !self.host_present_spent() && self.last_fade_present_ns.is_none_or(|last| now > last)
+        } else {
+            self.next_fade_target_ns().is_some_and(|target| target <= now)
+        }
+    }
+    fn tab_switch_fade_deadline(&self, stamp: Stamp, frames_pending: bool) -> Option<u64> {
+        if !self.fade_tick_actionable(frames_pending) {
+            return None;
+        }
+        let target = self.next_fade_target_ns()?;
+        let at = if let Some(frame) = self.host_frame() {
+            if self.host_present_spent() {
+                frame.next_wake_ns(stamp.ns)
+            } else {
+                target
+            }
+        } else {
+            target
+        };
+        (at > stamp.ns).then_some(at)
     }
     fn present_owed(&self) -> bool {
         if self.live_preview_invalidated() {
@@ -4025,7 +4149,7 @@ impl Worker {
     /// idle canvas when it newly does. A retouching stroke that missed its
     /// source is kept for the session to replay.
     fn stamp(&self) -> Stamp { Stamp::at(self.runtime.now_ns()) }
-    fn revisit(&self, stamp: Stamp) -> Option<u64> {
+    fn revisit(&self, stamp: Stamp, frames_pending: bool) -> Option<u64> {
         let screen = if self.hdr_encoding.is_some() { Some(stamp.after(Duration::from_millis(100))) }
             else if self.child.watching_display() { Some(stamp.after(SCREEN_CHECK_DELAY)) }
             else { None };
@@ -4036,8 +4160,9 @@ impl Worker {
             .chain(self.color_deadline())
             .chain(self.elevated_idle_deadline_ns)
             .chain(deferred)
+            .chain(self.tab_switch_fade_deadline(stamp, frames_pending))
             .chain(self.chrome_quiet_deadline(stamp).map(clamp))
-            .chain(self.ink_settle_deadline().into_iter().chain(self.glass_settle_deadline()).map(|due| clamp(stamp.ns(due))))
+            .chain(self.ink_settle_deadline(frames_pending).into_iter().chain(self.glass_settle_deadline(frames_pending)).map(|due| clamp(stamp.ns(due))))
             .min()
     }
     fn publish_presented(&mut self, report: &FrameReport) -> bool {
@@ -4097,7 +4222,7 @@ impl Worker {
         let demand = WgpuRasterizer::host_demand(outlook, stamp);
         let renderer_settled = demand != FrameDemand::Work && !settling && self.renderer.settled();
         let settled = renderer_settled
-            && (self.hidden || !self.pending_present && !self.presenter.backdrop_settling() && !self.chrome_unshown() && !self.chrome.changed());
+            && (self.hidden || !self.pending_present && !self.presenter.backdrop_settling() && !self.presenter.tab_switch_fading() && !self.chrome_unshown() && !self.chrome.changed());
         report.settled.store(settled, Ordering::Release);
         if !report.renderer_settled.swap(renderer_settled, Ordering::AcqRel) && renderer_settled {
             wake_canvas(&self.wake, &self.presented_chrome);
@@ -4547,14 +4672,19 @@ impl Worker {
         self.composed_chrome().is_none_or(|chrome| !chrome.canvas_hidden() && !chrome.canvas_idle())
     }
 
-    fn ink_settle_deadline(&self) -> Option<web_time::Instant> {
-        (self.chrome.can_present() && self.presentation.settling() && self.renderer.showing_drawing() && self.canvas_shown())
-            .then_some(self.presented_at?).map(|presented| presented + INK_SETTLE)
+    fn ink_settle_deadline(&self, frames_pending: bool) -> Option<web_time::Instant> {
+        (self.settle_actionable(frames_pending)
+            && !self.chrome_unshown()
+            && self.presentation.settling()
+            && self.renderer.showing_drawing())
+            .then_some(self.presented_at?)
+            .map(|presented| presented + INK_SETTLE)
     }
 
-    fn glass_settle_deadline(&self) -> Option<web_time::Instant> {
-        (self.chrome.can_present() && self.presenter.backdrop_settling())
-            .then_some(self.presented_at?).map(|presented| presented + self.canvas_quiet_after())
+    fn glass_settle_deadline(&self, frames_pending: bool) -> Option<web_time::Instant> {
+        (self.settle_actionable(frames_pending) && self.presenter.backdrop_settling())
+            .then_some(self.presented_at?)
+            .map(|presented| presented + self.canvas_quiet_after())
     }
 
     fn update_elevated_idle(&mut self) {
@@ -4577,11 +4707,14 @@ impl Worker {
             return;
         }
         let now = web_time::Instant::now();
-        if !self.chrome_unshown() && self.ink_settle_deadline().is_some_and(|due| due <= now) {
+        if self.ink_settle_deadline(frames_pending).is_some_and(|due| due <= now) {
             self.presentation.settle();
             self.pending_present = true;
         }
-        self.pending_present |= self.glass_settle_deadline().is_some_and(|due| due <= now);
+        self.pending_present |= self.glass_settle_deadline(frames_pending).is_some_and(|due| due <= now);
+        if self.fade_tick_due_at(self.runtime.now_ns(), frames_pending) {
+            self.pending_present = true;
+        }
     }
 
     fn presents_chrome_alone(&self) -> bool {
@@ -4712,12 +4845,17 @@ impl Worker {
                 self.awaiting_switch_handoff = native.intent.captures_held();
                 self.inherited_surface = true;
                 self.inherited_extent = Some(native.extent).filter(|[w, h]| *w > 0 && *h > 0).or(self.inherited_extent);
-                self.presenter.adopt_held(native.held);
+                self.presenter.adopt_held(
+                    native.held.map(|h| h.with_crossfade_distinct(native.intent == CanvasSwitchIntent::TabSwitch)),
+                );
+                self.last_fade_present_ns = None;
+                self.sync_tab_switch_fading();
                 self.presented_serial = self.presented_serial.max(native.presented_serial);
             } else {
                 self.awaiting_switch_handoff = false;
                 self.inherited_surface = false;
                 self.inherited_extent = None;
+                self.sync_tab_switch_fading();
             }
         }
         if self.host_present_spent() || self.drop_invalidated_live_preview() {
@@ -4950,16 +5088,10 @@ impl Worker {
             timing.mark(1);
         }
         if self.drop_invalidated_live_preview() {
+            self.presenter.commit_present(false);
             return Ok(());
         }
         self.renderer.submit_commands([commands]);
-        if let Ok(mut slot) = self.presented.lock() {
-            *slot = self.presenter.presented_canvas_frame().map(|frame| PresentedCanvas {
-                device: self.renderer.device().clone(),
-                queue: self.renderer.queue().clone(),
-                frame,
-            });
-        }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(timing) = &timing {
             timing.mark(2);
@@ -5025,6 +5157,20 @@ impl Worker {
                 true
             }
         };
+        self.presenter.commit_present(presented);
+        self.sync_tab_switch_fading();
+        if presented {
+            if self.presenter.tab_switch_fading() {
+                self.last_fade_present_ns = Some(self.runtime.now_ns());
+            }
+            if let Ok(mut slot) = self.presented.lock() {
+                *slot = self.presenter.presented_canvas_frame().map(|frame| PresentedCanvas {
+                    device: self.renderer.device().clone(),
+                    queue: self.renderer.queue().clone(),
+                    frame,
+                });
+            }
+        }
         if let Some(frame) = &readiness {
             self.clock.frame_handed(frame, presented);
         }
