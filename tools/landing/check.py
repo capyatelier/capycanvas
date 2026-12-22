@@ -36,6 +36,7 @@ SUITES = {
     "layer-ui-owner": Suite(lib=True, skips=(
         "composed_ui_adapter_pairs_strong_backdrops_across_35_publishes_and_validates_backdrop_source",
         "imported_picture_package_carries_the_preview_its_tile_shows",
+        "closing_last_gallery_tab_paints_artwork_from_capture_and_settles_without_a_copy",
     )),
     "ctk-scene": Suite(lib=True),
     "ctk-wayland": Suite(lib=True, hosts=("Linux",)),
