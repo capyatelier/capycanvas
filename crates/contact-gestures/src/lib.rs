@@ -19,7 +19,7 @@ pub const CHORD_NS: u64 = CHORD_MS as u64 * 1_000_000;
 pub const DEFAULT_DOUBLE_CLICK_NS: u64 = 350_000_000;
 const SCRUB_WINDOW_NS: u64 = 2_000_000_000;
 const SCRUB_LEG_SLOP_SCALE: f32 = 2.0;
-const SCRUB_TRANSVERSE_SLOP_SCALE: f32 = 2.0;
+const SCRUB_TRANSVERSE_SLOP_SCALE: f32 = 3.0;
 
 pub fn within_tap_slop(origin: [f32; 2], position: [f32; 2], slop: f32) -> bool {
     let dist = (position[0] - origin[0]).hypot(position[1] - origin[1]);

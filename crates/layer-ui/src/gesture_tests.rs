@@ -585,7 +585,9 @@ fn scrub_requires_three_fingers_coherent_travel_and_two_full_reversals() {
         (3, vec![[60., 0.], [120., 0.], [180., 0.]]),
         (3, vec![[60., 0.], [0., 0.]]),
         (3, vec![[10., 0.], [-10., 0.], [10., 0.]]),
+        (3, vec![[15., 0.], [0., 0.], [15., 0.]]),
         (3, vec![[60., 0.], [57., 0.], [63., 0.], [60., 0.]]),
+        (3, vec![[60., 0.], [30., 25.], [0., 0.], [60., 0.]]),
         (3, vec![[60., 0.], [60., 60.], [0., 60.], [0., 0.], [60., 0.]]),
     ] {
         let mut s = painted_session();
@@ -666,6 +668,198 @@ fn scrub_respects_layer_locks_and_native_touch_slop() {
     }
     let doc = s.engine.document();
     assert!(doc.target_operations(doc.working.target.unwrap()).unwrap().is_empty());
+
+    for (dy, expect_clear) in [(120., true), (121., false)] {
+        let mut s = painted_session();
+        s.set_touch_policy(TouchPolicy { hold_ms: 400, slop: 40., ..Default::default() }).unwrap();
+        let painted = s.engine.document().clone();
+        let painted_cp = s.engine.checkpoint();
+        let camera = s.state.camera.view();
+        scrub_contacts(&mut s, ContactPhase::Down, [0.; 2], 0, 3);
+        scrub_contacts(&mut s, ContactPhase::Move, [100., 0.], 100, 3);
+        finger(&mut s, 10, ContactPhase::Move, [350., 400. + dy], 150);
+        scrub_contacts(&mut s, ContactPhase::Move, [0., 0.], 200, 3);
+        scrub_contacts(&mut s, ContactPhase::Move, [100., 0.], 300, 3);
+        scrub_contacts(&mut s, ContactPhase::Up, [100., 0.], 400, 3);
+        let cleared = s.engine.checkpoint() != painted_cp
+            && s.engine.document().target_operations(s.engine.document().working.target.unwrap()).unwrap().is_empty();
+        assert_eq!(cleared, expect_clear, "scaled slop=40 dy={dy}");
+        if expect_clear {
+            assert_eq!(s.state.camera.view(), camera);
+            invoke(&mut s, CommandId::Undo);
+            assert_live_artwork_eq(s.engine.document(), &painted);
+        } else {
+            assert_live_artwork_eq(s.engine.document(), &painted);
+        }
+    }
+}
+
+#[test]
+fn scrub_transverse_three_slop_allowance_sticky_rejection_and_guard_cases() {
+    let is_cleared = |s: &UiSession<Recorder>, painted_cp: u64| {
+        s.engine.checkpoint() != painted_cp
+            && s.engine.document().target_operations(s.engine.document().working.target.unwrap()).unwrap().is_empty()
+    };
+
+    for (dy, expect_clear) in [(20., true), (24., true), (24.05, false)] {
+        let mut s = painted_session();
+        let painted = s.engine.document().clone();
+        let painted_cp = s.engine.checkpoint();
+        let camera = s.state.camera.view();
+        scrub_contacts(&mut s, ContactPhase::Down, [0.; 2], 0, 3);
+        scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 100, 3);
+        assert_ne!(s.state.camera.view(), camera, "provisional view moves while scrubbing");
+        finger(&mut s, 10, ContactPhase::Move, [330., 400. + dy], 150);
+        scrub_contacts(&mut s, ContactPhase::Move, [0., 0.], 200, 3);
+        scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 300, 3);
+        assert_eq!(is_cleared(&s, painted_cp), expect_clear, "horizontal dy={dy}");
+        if expect_clear {
+            assert_eq!(s.state.camera.view(), camera, "completed scrub restores starting camera");
+            let cp = s.engine.checkpoint();
+            scrub_contacts(&mut s, ContactPhase::Move, [0., 0.], 350, 3);
+            scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 400, 3);
+            scrub_contacts(&mut s, ContactPhase::Up, [60., 0.], 450, 3);
+            assert_eq!(s.engine.checkpoint(), cp, "single clear per contact group");
+            assert_eq!(s.state.camera.view(), camera, "survivors cannot pan after clear");
+            invoke(&mut s, CommandId::Undo);
+            assert_live_artwork_eq(s.engine.document(), &painted);
+        } else {
+            scrub_contacts(&mut s, ContactPhase::Up, [60., 0.], 450, 3);
+            assert_live_artwork_eq(s.engine.document(), &painted);
+            assert_ne!(s.state.camera.view(), camera, "rejected scrub keeps provisional navigation");
+        }
+    }
+
+    for degrees in [30.0_f32, 135.0_f32] {
+        let angle = degrees.to_radians();
+        let axis = [angle.cos(), angle.sin()];
+        let perp = [-axis[1], axis[0]];
+        let along = |d: f32, p: f32| [axis[0] * d + perp[0] * p, axis[1] * d + perp[1] * p];
+        for (perp_d, expect_clear) in [(20., true), (23.9, true), (24.5, false)] {
+            let mut s = painted_session();
+            let painted = s.engine.document().clone();
+            let painted_cp = s.engine.checkpoint();
+            let camera = s.state.camera.view();
+            scrub_contacts(&mut s, ContactPhase::Down, [0.; 2], 0, 3);
+            scrub_contacts(&mut s, ContactPhase::Move, along(60., 0.), 100, 3);
+            let drift = along(30., perp_d);
+            finger(&mut s, 10, ContactPhase::Move, [300. + drift[0], 400. + drift[1]], 150);
+            scrub_contacts(&mut s, ContactPhase::Move, [0.; 2], 200, 3);
+            scrub_contacts(&mut s, ContactPhase::Move, along(60., 0.), 300, 3);
+            scrub_contacts(&mut s, ContactPhase::Up, along(60., 0.), 400, 3);
+            assert_eq!(is_cleared(&s, painted_cp), expect_clear, "rotated {degrees}deg perp={perp_d}");
+            if expect_clear {
+                assert_eq!(s.state.camera.view(), camera);
+                invoke(&mut s, CommandId::Undo);
+                assert_live_artwork_eq(s.engine.document(), &painted);
+            } else {
+                assert_live_artwork_eq(s.engine.document(), &painted);
+            }
+        }
+    }
+
+    for (dy, expect_clear) in [(36., true), (36.1, false)] {
+        let mut s = painted_session();
+        s.set_touch_policy(TouchPolicy { hold_ms: 400, slop: 12., ..Default::default() }).unwrap();
+        let painted = s.engine.document().clone();
+        let painted_cp = s.engine.checkpoint();
+        let camera = s.state.camera.view();
+        scrub_contacts(&mut s, ContactPhase::Down, [0.; 2], 0, 3);
+        scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 100, 3);
+        finger(&mut s, 10, ContactPhase::Move, [330., 400. + dy], 150);
+        scrub_contacts(&mut s, ContactPhase::Move, [0., 0.], 200, 3);
+        scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 300, 3);
+        scrub_contacts(&mut s, ContactPhase::Up, [60., 0.], 400, 3);
+        assert_eq!(is_cleared(&s, painted_cp), expect_clear, "scaled slop=12 dy={dy}");
+        if expect_clear {
+            assert_eq!(s.state.camera.view(), camera);
+            invoke(&mut s, CommandId::Undo);
+            assert_live_artwork_eq(s.engine.document(), &painted);
+        } else {
+            assert_live_artwork_eq(s.engine.document(), &painted);
+        }
+    }
+
+    for (leg, expect_clear) in [(15., false), (16., true)] {
+        let mut s = painted_session();
+        let painted = s.engine.document().clone();
+        let painted_cp = s.engine.checkpoint();
+        scrub_contacts(&mut s, ContactPhase::Down, [0.; 2], 0, 3);
+        scrub_contacts(&mut s, ContactPhase::Move, [leg, 0.], 100, 3);
+        scrub_contacts(&mut s, ContactPhase::Move, [0., 0.], 200, 3);
+        scrub_contacts(&mut s, ContactPhase::Move, [leg, 0.], 300, 3);
+        scrub_contacts(&mut s, ContactPhase::Up, [leg, 0.], 400, 3);
+        assert_eq!(is_cleared(&s, painted_cp), expect_clear, "leg={leg}");
+        if !expect_clear { assert_live_artwork_eq(s.engine.document(), &painted); }
+    }
+
+    let mut late = painted_session();
+    let painted = late.engine.document().clone();
+    scrub_contacts(&mut late, ContactPhase::Down, [0.; 2], 0, 3);
+    scrub_contacts(&mut late, ContactPhase::Move, [60., 0.], 100, 3);
+    finger(&mut late, 10, ContactPhase::Move, [330., 420.], 150);
+    scrub_contacts(&mut late, ContactPhase::Move, [0., 0.], 250, 3);
+    scrub_contacts(&mut late, ContactPhase::Move, [60., 0.], 2001, 3);
+    scrub_contacts(&mut late, ContactPhase::Up, [60., 0.], 2050, 3);
+    assert_live_artwork_eq(late.engine.document(), &painted);
+
+    let mut locked = painted_session();
+    layer(&mut locked, LayerAction::Lock { id: 1, value: true });
+    let painted = locked.engine.document().clone();
+    let camera = locked.state.camera.view();
+    scrub_contacts(&mut locked, ContactPhase::Down, [0.; 2], 0, 3);
+    scrub_contacts(&mut locked, ContactPhase::Move, [60., 0.], 100, 3);
+    finger(&mut locked, 10, ContactPhase::Move, [330., 420.], 150);
+    scrub_contacts(&mut locked, ContactPhase::Move, [0., 0.], 200, 3);
+    scrub_contacts(&mut locked, ContactPhase::Move, [60., 0.], 300, 3);
+    scrub_contacts(&mut locked, ContactPhase::Up, [60., 0.], 400, 3);
+    assert_eq!(locked.engine.document(), &painted);
+    assert_eq!(locked.state.camera.view(), camera);
+
+    for extra_kind in [0u8, 1] {
+        let mut s = painted_session();
+        let painted = s.engine.document().clone();
+        scrub_contacts(&mut s, ContactPhase::Down, [0.; 2], 0, 3);
+        scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 100, 3);
+        if extra_kind == 0 {
+            finger(&mut s, 13, ContactPhase::Down, [540., 400.], 120);
+            finger(&mut s, 13, ContactPhase::Up, [540., 400.], 130);
+            finger(&mut s, 10, ContactPhase::Move, [330., 420.], 150);
+            scrub_contacts(&mut s, ContactPhase::Move, [0., 0.], 200, 3);
+            scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 300, 3);
+            scrub_contacts(&mut s, ContactPhase::Up, [60., 0.], 400, 3);
+        } else {
+            finger(&mut s, 10, ContactPhase::Up, [360., 400.], 120);
+            finger(&mut s, 13, ContactPhase::Down, [360., 400.], 130);
+            for (t, dx) in [(200, 0.), (300, 60.)] {
+                finger(&mut s, 13, ContactPhase::Move, [300. + dx, 400.], t);
+                finger(&mut s, 11, ContactPhase::Move, [380. + dx, 400.], t);
+                finger(&mut s, 12, ContactPhase::Move, [460. + dx, 400.], t);
+            }
+            finger(&mut s, 13, ContactPhase::Up, [360., 400.], 400);
+            finger(&mut s, 11, ContactPhase::Up, [440., 400.], 400);
+            finger(&mut s, 12, ContactPhase::Up, [520., 400.], 400);
+        }
+        assert_live_artwork_eq(s.engine.document(), &painted);
+    }
+
+    let mut active_pair = painted_session();
+    let painted = active_pair.engine.document().clone();
+    finger(&mut active_pair, 10, ContactPhase::Down, [300., 400.], 0);
+    finger(&mut active_pair, 11, ContactPhase::Down, [380., 400.], 10);
+    finger(&mut active_pair, 10, ContactPhase::Move, [330., 400.], 50);
+    finger(&mut active_pair, 11, ContactPhase::Move, [410., 400.], 50);
+    finger(&mut active_pair, 12, ContactPhase::Down, [460., 400.], 80);
+    for (step, dx) in [60., 0., 60.].into_iter().enumerate() {
+        let t = 150 + step as u64 * 100;
+        finger(&mut active_pair, 10, ContactPhase::Move, [330. + dx, 400.], t);
+        finger(&mut active_pair, 11, ContactPhase::Move, [410. + dx, 400.], t);
+        finger(&mut active_pair, 12, ContactPhase::Move, [460. + dx, 400.], t);
+    }
+    finger(&mut active_pair, 10, ContactPhase::Up, [390., 400.], 450);
+    finger(&mut active_pair, 11, ContactPhase::Up, [470., 400.], 450);
+    finger(&mut active_pair, 12, ContactPhase::Up, [520., 400.], 450);
+    assert_live_artwork_eq(active_pair.engine.document(), &painted);
 }
 
 #[test]

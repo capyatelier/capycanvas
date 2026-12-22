@@ -371,13 +371,16 @@ as ordinary zoom. The same switches apply to touchscreen and trackpad contacts.
 
 Three fingers scrub to clear the active layer with one Undo step. Move all three
 fingers together in any direction, reverse, then reverse again without lifting.
-Each leg travels at least twice the host's touch slop; the gesture finishes within
-two seconds. The canvas may pan provisionally while you scrub; once the scrub
-completes, it clears once per contact group, restores the starting view and
-keeps the remaining contacts from moving it (an incomplete scrub keeps the view
-where you moved it). The shared recognizer follows the initial direction,
-allowing sideways jitter but rejecting pinches, circles, incomplete scrubs and
-extra or replaced fingers. Layer locks and Clear Layer's
+Each leg travels at least twice the host's touch slop (16 pt at the default
+8 pt slop), each finger stays within three times touch slop (24 pt at 8 pt slop)
+sideways from its starting line, and the gesture finishes within two seconds.
+The canvas may move provisionally while you scrub; once the scrub completes, it
+clears once per contact group, restores the starting view and keeps the
+remaining contacts from moving it (an incomplete or cancelled scrub keeps the
+view where you moved it). The shared recognizer follows the initial direction,
+rejecting sideways drift past the limit even if a finger returns inside, as well
+as pinches, circles, incomplete scrubs, a third finger joining active two-finger
+navigation, and extra or replaced fingers. Layer locks and Clear Layer's
 other availability rules still apply. Pen input, a picker, an open popup or an
 active canvas edit cancels recognition. Every client except macOS
 forwards touchscreen contacts; macOS forwards indirect trackpad contacts to the

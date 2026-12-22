@@ -490,3 +490,57 @@ fn canvas_chords_scale_tap_slop_by_peak_count_while_keeping_hold_and_transform_s
     for id in 0..4u64 { tap = tap.or(pan_beats_quad.contact(id, Phase::Up, Some([100.0 * id as f32 + 9.0, 0.0]), (60 + id) * ms, policy, true)); }
     assert_eq!(tap, None, "transform kills 4-finger tap below 4*s");
 }
+
+#[test]
+fn three_finger_scrub_uses_three_slop_transverse_limit_and_sticky_failure() {
+    let ms = 1_000_000u64;
+    let policy = Policy::logical(1.0);
+    let run = |slop: f32, leg: f32, dy: f32, end_ms: u64| {
+        let p = Policy { hold_ms: 400, double_tap_ms: 300, slop };
+        let mut c = Contacts::default();
+        for id in 0..3u64 {
+            c.contact(id, Phase::Down, Some([300.0 + 80.0 * id as f32, 400.0]), (10 + id) * ms, p, true);
+        }
+        let mut saw_scrub = false;
+        let mut step_all = |c: &mut Contacts, dx: f32, t_ms: u64| {
+            for id in 0..3u64 {
+                let intent = c.contact(id, Phase::Move, Some([300.0 + 80.0 * id as f32 + dx, 400.0]), (t_ms + id) * ms, p, true);
+                if intent == Some(Intent::Scrub) {
+                    saw_scrub = true;
+                    assert!(c.transform().is_none());
+                }
+            }
+        };
+        step_all(&mut c, leg, 100);
+        c.contact(0, Phase::Move, Some([300.0 + leg * 0.5, 400.0 + dy]), 200 * ms, p, true);
+        step_all(&mut c, 0.0, 300);
+        step_all(&mut c, leg, end_ms);
+        (saw_scrub, c.decided())
+    };
+
+    assert_eq!(run(8.0, 60.0, 20.0, 400), (true, Some(Intent::Scrub)), "20 pt transverse inside 3*s must clear");
+    assert_eq!(run(8.0, 60.0, 24.0, 400), (true, Some(Intent::Scrub)), "exact 24 pt = 3*s transverse must clear");
+    assert_eq!(run(8.0, 60.0, 24.05, 400), (false, Some(Intent::Transform)), "24+eps transverse fails stickily even on return");
+    assert!(!run(8.0, 15.0, 0.0, 400).0, "15 pt < 2*s leg must not clear");
+    assert_eq!(run(8.0, 16.0, 0.0, 400), (true, Some(Intent::Scrub)), "exact 16 pt = 2*s leg must clear");
+    assert_eq!(run(12.0, 60.0, 36.0, 400), (true, Some(Intent::Scrub)), "scaled 3*12 = 36 pt transverse must clear");
+    assert!(!run(12.0, 60.0, 36.1, 400).0, "scaled 36.1 > 3*12 transverse must fail stickily");
+    assert_eq!(run(8.0, 60.0, 20.0, 2008), (true, Some(Intent::Scrub)), "within 2 s window clears");
+    assert!(!run(8.0, 60.0, 20.0, 2011).0, "past 2 s window rejects");
+
+    let mut active_pair = Contacts::default();
+    active_pair.contact(0, Phase::Down, Some([300.0, 400.0]), 10 * ms, policy, true);
+    active_pair.contact(1, Phase::Down, Some([380.0, 400.0]), 11 * ms, policy, true);
+    active_pair.contact(0, Phase::Move, Some([330.0, 400.0]), 40 * ms, policy, true);
+    active_pair.contact(1, Phase::Move, Some([410.0, 400.0]), 41 * ms, policy, true);
+    assert_eq!(active_pair.decided(), Some(Intent::Transform));
+    active_pair.contact(2, Phase::Down, Some([460.0, 400.0]), 60 * ms, policy, true);
+    let mut joined_scrub = false;
+    for (step, dx) in [60.0, 0.0, 60.0].into_iter().enumerate() {
+        for id in 0..3u64 {
+            let base_x = if id < 2 { 330.0 + 80.0 * id as f32 } else { 460.0 };
+            joined_scrub |= active_pair.contact(id, Phase::Move, Some([base_x + dx, 400.0]), (100 + step as u64 * 100 + id) * ms, policy, true) == Some(Intent::Scrub);
+        }
+    }
+    assert!(!joined_scrub, "third finger joining committed pair transform must never scrub");
+}
