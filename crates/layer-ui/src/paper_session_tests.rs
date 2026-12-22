@@ -75,6 +75,27 @@ fn adding_paper_again_selects_the_existing_sheet_without_an_edit() {
 }
 
 #[test]
+fn the_paper_rows_color_thumbnail_opens_the_color_editor_on_its_paper_color_from_any_selection() {
+    for platform in Platform::ALL {
+        let mut s = session(platform);
+        let paper = paper_layer(&s);
+        let other = s.state.layers.iter().find(|row| row.id != paper).unwrap().id;
+        s.dispatch(UiAction::SelectLayer { id: other }).unwrap();
+        let row = s.state.layers.iter().find(|row| row.id == paper).unwrap().clone();
+        s.dispatch(crate::LayerRowControl::Content.action(&row).unwrap()).unwrap();
+        let color = paper_control(&s, "color");
+        let layer_core::EffectValue::Color(paper_color) = color.value else { panic!("paper color") };
+        assert!(s.state.requests.iter().any(|request| matches!(&request.kind,
+            HostRequestKind::PropertyColor { target, color, .. } if target.layer == paper && target.key == "color" && *color == paper_color)),
+            "{platform:?}: {:?}", s.state.requests);
+        let other_row = s.state.layers.iter().find(|row| row.id == other).unwrap().clone();
+        let before = s.state.requests.len();
+        s.dispatch(crate::LayerRowControl::Content.action(&other_row).unwrap()).unwrap();
+        assert_eq!(s.state.requests.len(), before, "{platform:?}: other layers' content opens no color editor");
+    }
+}
+
+#[test]
 fn add_paper_row_tracks_the_missing_sheet_through_undo_and_redo() {
     for platform in Platform::ALL {
         let mut s = session(platform);

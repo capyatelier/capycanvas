@@ -1302,6 +1302,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if visible {
                     let _ = self.try_open_filter_row_trial(handle)?;
                 }
+                if layer_core::paper::is_paper_layer(self.engine.document().scene(), handle) {
+                    self.refresh_document();
+                    let view = self.property_view_for(id);
+                    if let Some(control) = view.controls.iter().find(|control| matches!(control.kind, crate::PropertyKind::Color { .. })) {
+                        let target = crate::PropertyColorTarget {
+                            document_epoch: self.state.document_file.epoch,
+                            property_epoch: view.epoch,
+                            layer: id,
+                            key: control.key.clone(),
+                            trial_serial: self.filter_trial_serial_for(id),
+                        };
+                        self.open_property_color(target)?;
+                    }
+                }
             }
             LayerAction::SelectRow { id, extend, toggle } => self.select_layer_row(id, extend, toggle)?,
             LayerAction::SelectAdjacent { above } => {

@@ -4220,10 +4220,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (LAYOUT | CUSTOMIZATION | COMMANDS | cancelled, false)
             }
             UiAction::PropertyColorMenu { target } => {
-                self.require_idle()?;
-                if let Some((color, opaque)) = self.property_color_target(&target) {
-                    self.request(HostRequestKind::PropertyColor { target, color, opaque })?;
-                }
+                self.open_property_color(target)?;
                 (HOST, false)
             }
             UiAction::PropertyColorValue { target, color } => {
@@ -7619,6 +7616,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let layer_core::EffectValue::Gradient(gradient) = &control.value else { return None };
         if *gradient != target.original { return None; }
         gradient.stops.get(target.index).map(|stop| (stop.color, select))
+    }
+
+    pub(crate) fn open_property_color(&mut self, target: crate::PropertyColorTarget) -> Result<(), String> {
+        self.require_idle()?;
+        if let Some((color, opaque)) = self.property_color_target(&target) {
+            self.request(HostRequestKind::PropertyColor { target, color, opaque })?;
+        }
+        Ok(())
     }
 
     fn property_color_target(&self, target: &crate::PropertyColorTarget) -> Option<(layer_core::color::RgbColor, bool)> {
