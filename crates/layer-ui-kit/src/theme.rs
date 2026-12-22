@@ -119,6 +119,7 @@ const SCROLLBAR_TRACK_HOVER_ALPHA: f32 = 0.10;
 pub const SCROLLBAR_SLIDER: Transition = Transition::new(AnimProp::Scale, Curve::CubicBezier { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }, CAPY_METRICS.motion.emphasized);
 pub const SCROLLBAR_FADE: Transition = Transition::new(AnimProp::Opacity, Curve::EASE_OUT_CUBIC, Duration::from_nanos(ctk::SCROLLBAR_FADE_NS));
 const CHIP_FILL_ALPHA: f32 = 0.08;
+const SECONDARY_BUTTON_FILL_ALPHA: [f32; 2] = [0.19, 0.10];
 const ACCENT_BUTTON_HOVER_ALPHA: f32 = 0.10;
 const ACCENT_BUTTON_PRESS_SHADE: Color = Color::rgba(0.0, 0.0, 6.0 / 255.0, 0.20);
 const DESTRUCTIVE_BUTTON_FILL_ALPHA: [f32; 3] = [0.15, 0.20, 0.35];
@@ -2188,7 +2189,7 @@ impl ButtonCatalog for CapyTheme {
                 s.pad_x = m.spacing.sm;
             }
             CapyButton::Secondary => {
-                s.fill = c.native_control_fill;
+                s.fill = c.text.with_alpha(c.text.0[3] * SECONDARY_BUTTON_FILL_ALPHA[usize::from(c.dark)]);
                 s.text = t.label;
                 s.pad_x = m.form.footer_button_pad;
             }

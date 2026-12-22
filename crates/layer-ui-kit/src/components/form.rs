@@ -588,6 +588,7 @@ impl Metrics {
     }
     fn menu(&self) -> CapyMenuButton { if self.panel { CapyMenuButton::ChoiceField } else { CapyMenuButton::AlertChoice } }
     fn raised(&self) -> CapyButton { if self.boxed { CapyButton::Raised } else { CapyButton::AlertControl } }
+    fn action(&self) -> CapyButton { if self.boxed { CapyButton::Secondary } else { CapyButton::AlertControl } }
     fn input(&self) -> CapyTextInput {
         if self.panel { CapyTextInput::Field } else if self.boxed { CapyTextInput::Page } else if self.picker { CapyTextInput::Picker } else { CapyTextInput::Alert }
     }
@@ -721,7 +722,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Menu(label) => text(label) + m.f.suffix_gap + theme.metrics.icon.md,
             FormControl::FlatMenu(label) => theme.menu_button_natural_width(CapyMenuButton::Flat, ctx.tone, false, |style| ctx.measure_text(label, style, None).width.ceil()),
-            FormControl::Action(label) => theme.button_natural_width(m.raised(), ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
+            FormControl::Action(label) => theme.button_natural_width(m.action(), ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::FlatAction(label) => theme.button_natural_width(CapyButton::Ghost, ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Accent(label) => theme.button_natural_width(CapyButton::Suggested, ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Icon { .. } => m.control,
@@ -1919,7 +1920,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Action(label) => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button,
                     |r| labeled_node(Role::Button, "", *label, Some(r)));
-                Button::new(if m.panel { CapyButton::Standard } else { m.raised() }, control).label(label).state(state).paint(ctx, theme);
+                Button::new(if m.panel { CapyButton::Standard } else { m.action() }, control).label(label).state(state).paint(ctx, theme);
             }
             FormControl::FlatAction(label) => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button,

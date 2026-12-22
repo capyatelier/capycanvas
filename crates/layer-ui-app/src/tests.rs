@@ -13364,6 +13364,40 @@ fn panel_transparency_choices_are_inline_glass_circles_that_pick_a_level() {
     assert_eq!(selected, Some(3));
 }
 
+#[test]
+fn settings_row_buttons_use_the_secondary_button_fill_in_both_themes() {
+    use ctk::ButtonCatalog;
+    use layer_ui::{SettingsPage, Theme};
+    use layer_ui_kit::{CapyButton, CapyTheme};
+    for (theme, dark, capy) in [(Theme::Light, false, CapyTheme::light_default()), (Theme::Dark, true, CapyTheme::dark_default())] {
+        let mut session = test_session();
+        session.dispatch(UiAction::OpenSettings { page: SettingsPage::Color }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(&mut session, None, 1);
+        {
+            let settings = Arc::make_mut(&mut Arc::make_mut(&mut snap).settings);
+            settings.theme = theme;
+            settings.palette = settings.settings.palette(theme, settings.platform, None);
+        }
+        host.update_snapshot(snap, 0);
+        host.build_scene([1200.0, 900.0], 1.0, Some(dark), 0);
+        let built = host.build_scene([1200.0, 900.0], 1.0, Some(dark), dialog_spring_ns(true));
+        let tree = host.build_accessibility_tree();
+        let button = tree.nodes.iter().find(|(_, node)| node.role() == accesskit::Role::Button && node.label() == Some("Manage Profiles…"))
+            .and_then(|(_, node)| node.bounds()).expect("Manage Profiles button");
+        let fill = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, fill, .. } if (rect.x - button.x0 as f32).abs() < 0.5 && (rect.width - button.width() as f32).abs() < 0.5 && fill[3] > 0.0 => Some(*fill),
+            _ => None,
+        }).expect("Manage Profiles fill");
+        assert_eq!(fill, capy.button_style(CapyButton::Secondary, ctk::SurfaceTone::Opaque, ctk::Interaction::NONE).fill.0, "dark={dark}");
+        let card = capy.palette.card.0;
+        let lift = |fill: [f32; 4]| (fill[3] * (fill[0] - card[0])).abs();
+        let raised = capy.button_style(CapyButton::Raised, ctk::SurfaceTone::Opaque, ctk::Interaction::NONE).fill.0;
+        assert!(lift(fill) >= lift(raised), "dark={dark}: {fill:?} stands out from the card at least as much as the raised fill {raised:?}");
+    }
+}
+
 fn click_dialog(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, node: accesskit::NodeId, snap: &mut Arc<UiSnapshot>, t: u64) {
     let at = node_center(host, node);
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], t);
