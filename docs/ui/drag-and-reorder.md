@@ -144,8 +144,12 @@ dragging keeps the menu open. Mouse holds only arm pickup. Releasing off the
 grid cancels. Escape, resize, rotation and threshold crossing cancel without a
 layout change; phone drags never create tool bubbles.
 
-Floating phone sheets drag from their thin leading-edge grip (24 px hit band)
-and title row along the sheet axis across closed, open and expanded stops
+Floating phone sheets drag from their thin leading-edge grip, their measured
+header and the [edge reach](panel-customization.md#edge-reach) of their
+canvas-facing edge: 36 logical pixels inside, 24 over a list that scrolls along
+the drag, and 36 over the canvas for one finger that doesn't draw. Sliders,
+wheels and other controls that drag keep their contacts; buttons keep taps and
+holds. Sheets drag along the sheet axis across closed, open and expanded stops
 (open and closed for canvas panels), settling to the nearest stop below
 800 px/s or stepping one stop on a faster flick, and rubber-banding past
 expanded. Tapping the grip toggles between open and expanded. Lists inside the

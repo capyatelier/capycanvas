@@ -305,10 +305,6 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
             GlassMode::CanvasBlur,
             |out, layout| {
                 out.hit_unconditional(local_rect, page_hit);
-                if let Some(grip_hit) = layout.grip_hit {
-                    let hit = controls.hit(PhoneMenuPart::Grip);
-                    out.hit_unconditional(grip_hit, hit);
-                }
 
                 let list = layout.content_rect;
                 if let Some(current) = page(content.view, content.route) && !list.is_empty() {

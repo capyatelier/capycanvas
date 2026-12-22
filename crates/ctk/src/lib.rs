@@ -35,8 +35,9 @@ pub mod window_chrome;
 pub use a11y::{FocusPriority, TreeBuilder};
 pub use contact_gestures::{
     Axis as GestureAxis, DEFAULT_DOUBLE_TAP_NS, Intent as GestureIntent, MIN_DOUBLE_TAP_MS, MIN_DOUBLE_TAP_NS,
-    Policy as GesturePolicy,
+    Phase as GesturePhase, Policy as GesturePolicy,
 };
+pub use contact_gestures::{EdgeAxes, EdgeGrab, EdgeGrabProgress, EdgeReach, inward_edge_reach, outward_edge_reach};
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
 pub use settle::{DragGlide, DragSettle, DragVelocity, EdgeBackStep, EdgeBackTrack, EdgeReveal, GlideSpec, ReleaseHandoff, SettleSpec, SnapPoints, SwipeStep};
 pub use drag::{

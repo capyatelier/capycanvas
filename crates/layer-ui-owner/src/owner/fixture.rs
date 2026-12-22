@@ -377,6 +377,10 @@ impl OwnerFixture {
         Self::start(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), None, Some(Arc::default()))
     }
 
+    pub(super) fn phone(initial_logical: [u32; 2]) -> Self {
+        Self::start(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(layer_ui::Platform::Android), None)
+    }
+
     pub(super) fn web(initial_logical: [u32; 2]) -> Self {
         Self::start(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(layer_ui::Platform::Web), Some(Arc::default()))
     }

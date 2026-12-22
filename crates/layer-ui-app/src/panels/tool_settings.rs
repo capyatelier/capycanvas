@@ -366,6 +366,12 @@ impl ToolSettingsPanel {
         let popup = if let Some(sheet) = phone_sheet {
             let bg_hit = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SURFACE_KEY), PanelPart::Local { key: BAR_EDITOR_SURFACE_KEY });
             let _ = sheet.sample.hit_body(&mut ctx.paint, bg_hit);
+            if let Some(band) = sheet.grip_band_hit {
+                let content = sheet.sample.content_rect;
+                let header = Rect { height: SettingsBarPopover::phone_header_band(ctx.theme).min(content.height), ..content };
+                let hit = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SHEET_GRIP_KEY), PanelPart::Local { key: BAR_EDITOR_SHEET_GRIP_KEY });
+                for shape in [header, band] { ctx.paint.hit_unconditional_cursor(shape, CursorIcon::Grab, hit); }
+            }
             let pad = ctx.theme.metrics.drawer.padding;
             let corner_r = sheet.sample.outer_radii.0[2].max(sheet.sample.outer_radii.0[3]);
             let margin = (sheet.sample.open_rect.max_y() - opener.max_y()).max(0.0);
@@ -616,28 +622,24 @@ impl ToolSettingsPanel {
             let ghost = popup.row(ctx.theme, vis_idx, false).row.translate(state.offset[0], state.offset[1] - scroll_y);
             paint_reorder_feedback(&mut ctx.paint, ctx.theme, popup.list, insert_y, ghost, label);
         }
-        if let Some(sheet) = phone_sheet {
-            if let Some((bar, footer)) = sheet.filter_footer {
-                let panel_mount = ctx.panel_mount;
-                let a11y_parent = ctx.a11y_parent;
-                let owner = crate::hit::ComponentKey::Panel(ctx.slot, ctx.panel);
-                let parts = &mut *ctx.parts;
-                layer_ui_kit::components::phone_sheet::mount_edge_sheet_filter_footer_controls(
-                    &mut ctx.paint, owner, ctx.theme, footer, bar, sheet.open_menu,
-                    ctk::paint::ButtonParent::Node(a11y_parent), "phone-sheet-try",
-                    |context, target, enabled| {
-                        let footer_target = target.footer_target();
-                        let part = PanelPart::PhoneSheetFilterAction { context, target: footer_target, enabled };
-                        let hit = parts.register_keyed(panel_mount, part.key(), part);
-                        let node = ctk::a11y::keyed_node(a11y_parent.0 + 50, footer_target);
-                        Some((hit, node))
-                    },
-                );
-            }
-            if let Some(grip_hit) = sheet.grip_band_hit {
-                let hit = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SHEET_GRIP_KEY), PanelPart::Local { key: BAR_EDITOR_SHEET_GRIP_KEY });
-                ctx.paint.hit_unconditional_cursor(grip_hit, CursorIcon::Grab, hit);
-            }
+        if let Some(sheet) = phone_sheet
+            && let Some((bar, footer)) = sheet.filter_footer
+        {
+            let panel_mount = ctx.panel_mount;
+            let a11y_parent = ctx.a11y_parent;
+            let owner = crate::hit::ComponentKey::Panel(ctx.slot, ctx.panel);
+            let parts = &mut *ctx.parts;
+            layer_ui_kit::components::phone_sheet::mount_edge_sheet_filter_footer_controls(
+                &mut ctx.paint, owner, ctx.theme, footer, bar, sheet.open_menu,
+                ctk::paint::ButtonParent::Node(a11y_parent), "phone-sheet-try",
+                |context, target, enabled| {
+                    let footer_target = target.footer_target();
+                    let part = PanelPart::PhoneSheetFilterAction { context, target: footer_target, enabled };
+                    let hit = parts.register_keyed(panel_mount, part.key(), part);
+                    let node = ctk::a11y::keyed_node(a11y_parent.0 + 50, footer_target);
+                    Some((hit, node))
+                },
+            );
         }
     }
 

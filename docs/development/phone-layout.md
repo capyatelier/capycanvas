@@ -192,8 +192,10 @@ is no bridge joining a tile to its sheet.
     expanded stop resting on the keyboard (`command_search_placement_in`) and
     shrink to fit under the grid.
 - **Grip and motion.** A thin pill grip (32 × 3 px, inset 4 px, 24 px hit band)
-  sits inside the sheet's leading margin and adds no height. The grip and title
-  row drag the sheet; lists keep their own scrolling and row swipes. Tapping
+  sits inside the sheet's leading margin and adds no height. The grip, the
+  measured header and the leading edge's reach (`phone::sheet_edge_claim`,
+  `LayoutTree::sheet_edge`) drag the sheet; drag controls keep their contacts
+  and lists scroll once a drag turns away from the edge. Tapping
   the grip toggles between open and expanded. Below 800 px/s
   (`edge_sheet_fling`) release settles to the nearest stop; faster flicks step
   one stop in the flick direction. One spring (`edge_sheet_spring`, damping

@@ -87,6 +87,13 @@ pub enum PointerPhase {
     Leave,
 }
 
+impl From<contact_gestures::Phase> for PointerPhase {
+    fn from(phase: contact_gestures::Phase) -> Self {
+        use contact_gestures::Phase as P;
+        match phase { P::Down => Self::Down, P::Move => Self::Move, P::Up => Self::Up, P::Cancel => Self::Cancel }
+    }
+}
+
 pub struct PointerEvent {
     pub source: PointerSource,
     pub phase: PointerPhase,

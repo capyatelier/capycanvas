@@ -3392,11 +3392,30 @@ impl OwnerRuntime {
         }
     }
 
+    fn forward_sheet_edge(&self, samples: impl IntoIterator<Item = layer_ui::SheetEdgeSample>) {
+        for sample in samples {
+            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::SheetEdge(sample), Delivery::Inline));
+        }
+    }
+
     fn handle_touch(&mut self, contact: crate::owner_state::CanvasTouch) {
         let crate::owner_state::CanvasTouch { id, phase, position_physical, time, .. } = contact;
-        if self.dismissing_canvas_contact(ToolKind::Finger, id, phase, position_physical) { return; }
-        let viewport = self.logical_viewport();
-        let Ok(reply) = contact.apply(&mut self.session, viewport, self.scale.factor()) else { return };
+        let (viewport, scale) = (self.logical_viewport(), self.scale.factor());
+        let reply = match contact.sheet_edge(&mut self.session, viewport) {
+            Some(layer_ui::InputReply { sheet_press: Some(pressed), .. }) if self.dismissing_canvas_contact(ToolKind::Finger, id, ContactPhase::Down, pressed) => {
+                let _ = self.dismissing_canvas_contact(ToolKind::Finger, id, phase, position_physical);
+                crate::owner_state::CanvasTouch { phase: ContactPhase::Cancel, route: ctk_runtime::router::ContactRoute::Direct, ..contact }
+                    .apply(&mut self.session, viewport, scale)
+            }
+            Some(layer_ui::InputReply { sheet_press: Some(_), .. }) => contact.apply(&mut self.session, viewport, scale),
+            Some(reply) => {
+                self.forward_sheet_edge(reply.sheet_edge.into_iter().flatten());
+                Ok(reply)
+            }
+            None if self.dismissing_canvas_contact(ToolKind::Finger, id, phase, position_physical) => return,
+            None => contact.apply(&mut self.session, viewport, scale),
+        };
+        let Ok(reply) = reply else { return };
         self.apply_pointer_reply(&reply, time.receipt_ns);
         if reply.cancel_paint
             && let Some(pos) = self.touch_points.remove(&id)
@@ -4313,7 +4332,11 @@ impl OwnerLoopState {
             }
             OwnerMsg::ReleaseKeys => self.rt.apply_input(layer_ui::UiInput::ReleaseKeys),
             OwnerMsg::ShowDrawings => { let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ShowDrawings, Delivery::BeforeRender)); }
-            OwnerMsg::Blur => self.rt.apply_input(layer_ui::UiInput::Blur),
+            OwnerMsg::Blur => {
+                let cancel = self.rt.session.cancel_sheet_edge_contact();
+                self.rt.forward_sheet_edge(cancel);
+                self.rt.apply_input(layer_ui::UiInput::Blur)
+            }
             OwnerMsg::SelectDrawingTab(tab_id) => {
                 if let Err(err) = self.rt.select_drawing_tab(&tab_id) {
                     self.rt.report_tab_switch_failure(err);
@@ -8508,6 +8531,212 @@ mod tests {
             owner.turn();
             assert_eq!(owner.worker.hidden(), hidden);
         }
+    }
+
+    #[test]
+    fn act_t_a_phone_sheet_edge_press_resolves_at_its_origin_against_its_own_sheet() {
+        use ctk_runtime::router::{ContactRoute, InputTimestamp};
+        use layer_ui::{ContactPhase as C, Panel, PhoneAction};
+        let viewport = [390.0_f32, 844.0];
+        let mut owner = super::fixture::OwnerFixture::phone([390, 844]);
+        owner.turn();
+        owner.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Edit {
+            id: layer_ui::PreferenceId::FingerDrawing, value: layer_ui::PreferenceValue::Choice(3) } });
+        owner.turn();
+        let open = |owner: &mut super::fixture::OwnerFixture| {
+            owner.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } });
+            owner.turn();
+            let sheet = owner.session().phone_layout().expect("phone layout").sheet_layout(false).open;
+            owner.send(OwnerMsg::Chrome { event: layer_ui::ChromeEvent::Refresh,
+                facts: layer_ui::ChromeFacts { content_drawer: Some(sheet), ..Default::default() }, viewport });
+            owner.turn();
+            let _ = owner.ui.try_iter().count();
+            (sheet, owner.session().phone_sheet_edge_revision().expect("Color has an edge"))
+        };
+        let close = |owner: &mut super::fixture::OwnerFixture| {
+            owner.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } });
+            owner.turn();
+        };
+        let touch = |owner: &mut super::fixture::OwnerFixture, id: u64, phase, position_physical: [f32; 2], ms: u64, revision: u64| {
+            owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch { id, phase, position_physical,
+                time: InputTimestamp::same(ms * 1_000_000), route: ContactRoute::SingleGesture(revision) }]));
+            owner.turn();
+        };
+        let drawer_open = |owner: &super::fixture::OwnerFixture| owner.session().state().customization.drawer.is_some();
+
+        for end in [C::Up, C::Cancel] {
+            let (a, revision_a) = open(&mut owner);
+            let above = [a.x + 40.0, a.y - 12.0];
+            touch(&mut owner, 1, C::Down, above, 1, revision_a);
+            assert!(drawer_open(&owner), "a press in the band waits before it dismisses");
+            close(&mut owner);
+            let (_, revision_b) = open(&mut owner);
+            assert_ne!(revision_a, revision_b);
+            touch(&mut owner, 1, end, above, 2, revision_a);
+            assert!(drawer_open(&owner), "{end:?} of a contact from the replaced sheet leaves the new sheet open");
+            close(&mut owner);
+        }
+
+        let (s, revision) = open(&mut owner);
+        touch(&mut owner, 2, C::Down, [s.x + 40.0, s.y - 2.0], 10, revision);
+        touch(&mut owner, 2, C::Up, [s.x + 40.0, s.y + 2.0], 11, revision);
+        assert!(!drawer_open(&owner), "a press just outside that lifts inside dismisses like a press outside");
+
+        let (s, revision) = open(&mut owner);
+        touch(&mut owner, 3, C::Down, [s.x + 40.0, s.y - 12.0], 20, revision);
+        touch(&mut owner, 3, C::Cancel, [s.x + 40.0, s.y - 12.0], 21, revision);
+        assert!(drawer_open(&owner), "a cancelled press makes no outside press");
+        close(&mut owner);
+
+        let (s, stale) = open(&mut owner);
+        close(&mut owner);
+        let _ = open(&mut owner);
+        touch(&mut owner, 4, C::Down, [s.x + 40.0, s.y - 12.0], 30, stale);
+        assert!(!drawer_open(&owner), "a stale band press dismisses on its Down as any outside press");
+        touch(&mut owner, 4, C::Up, [s.x + 40.0, s.y - 12.0], 31, stale);
+
+        let (s, revision) = open(&mut owner);
+        let above = [s.x + 40.0, s.y - 12.0];
+        touch(&mut owner, 5, C::Down, above, 40, revision);
+        touch(&mut owner, 5, C::Move, [above[0], above[1] - 30.0], 41, revision);
+        let samples: Vec<_> = owner.ui.try_iter().filter_map(|message| match message {
+            UiMsg::App(CapyUiEvent::SheetEdge(sample), _) => Some(sample),
+            _ => None,
+        }).collect();
+        assert!(matches!(samples.as_slice(), [down, moved] if down.id == 5 && down.phase == C::Down && down.position == above && down.time_ns == 40_000_000
+            && moved.phase == C::Move && moved.time_ns == 41_000_000 && down.revision == revision), "the sheet gets the original press and the claiming motion: {samples:?}");
+        assert!(drawer_open(&owner));
+        owner.send(OwnerMsg::Blur);
+        owner.turn();
+        touch(&mut owner, 5, C::Move, [above[0], above[1] - 60.0], 42, revision);
+        let after: Vec<_> = owner.ui.try_iter().filter_map(|message| match message {
+            UiMsg::App(CapyUiEvent::SheetEdge(sample), _) => Some(sample.phase),
+            _ => None,
+        }).collect();
+        assert_eq!(after, [C::Cancel], "a blur cancels the held sheet once and ends the contact");
+    }
+
+    #[test]
+    fn act_t_phone_sheet_edge_contacts_cross_the_router_owner_and_ui() {
+        use crate::capy_app::{CapyActionSink, CapyChrome, CapyContentSink, CapyCtkApp};
+        use ctk_runtime::router::{dispatch_content_action, ContentEventSink, InputRouter, InputTimestamp, RouterInput, TouchInput};
+        use ctk_runtime::state::{ShellLayout, ShellUiSender, SurfaceConfigure};
+        use layer_ui::{Panel, PhoneAction};
+        use layer_ui_app::TargetQuery;
+        use std::time::Duration;
+        struct Quiet;
+        impl ctk_runtime::platform::LoopWaker for Quiet { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        impl ctk_runtime::platform::AccessibilityPlatform for Quiet {
+            fn is_active(&self) -> bool { false }
+            fn set_focused(&mut self, _: bool) {}
+            fn set_root_bounds(&mut self, _: f64, _: f64) {}
+            fn update_tree(&mut self, _: accesskit::TreeUpdate) {}
+        }
+        impl ctk_runtime::platform::ShellHandle for Quiet { fn send(&self, _: ShellCmd) {} fn stop(&self) {} }
+
+        let mut owner = super::fixture::OwnerFixture::phone([390, 844]);
+        for _ in 0..3 {
+            owner.turn();
+            owner.report_launch_presented();
+        }
+        owner.turn();
+        owner.dispatch(UiAction::SystemMotionChanged { reduced: true });
+        owner.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Edit {
+            id: layer_ui::PreferenceId::FingerDrawing, value: layer_ui::PreferenceValue::Choice(3) } });
+        owner.turn();
+        let shared = Arc::new(ctk_runtime::state::SharedState::<layer_ui::UiSnapshot>::default());
+        shared.shell.layout.store(Arc::new(ShellLayout { geometry_epoch: 1, size: SurfaceSize::Logical([390, 844]), configured: true, ..Default::default() }));
+        let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+        let (comp_tx, comp_rx) = mpsc::channel();
+        let _ui = ctk_runtime::ui::start_ui_loop(ui_slot,
+            CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner.sender(), Arc::new(CapyChrome::default())),
+            Arc::clone(&shared), ui_tx.clone(), ui_rx, CompSender::new(comp_tx, Arc::new(Quiet)), Box::new(|_, _, _| Box::new(Quiet)),
+            Arc::new(CapyActionSink::new(owner.sender())), Arc::new(Quiet), Arc::new(ctk_runtime::services::UnsupportedServices::default())).unwrap();
+        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&shared.shell.layout.load(), 1, false, 0))).unwrap();
+        let mut router = InputRouter::new(shared.runtime_core(), CompSender::new(mpsc::channel().0, Arc::new(Quiet)), ShellUiSender::from_ui_tx(ui_tx.clone()));
+        let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(owner.sender(), Arc::new(crate::capy_app::wayland_pen_device_info)));
+        let settle = |owner: &mut super::fixture::OwnerFixture| {
+            for _ in 0..4 {
+                owner.turn();
+                for message in owner.ui.try_iter() { let _ = ui_tx.send(message); }
+                let (tx, rx) = mpsc::channel();
+                ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+                rx.recv_timeout(Duration::from_secs(5)).expect("ui sync");
+            }
+            let frame = comp_rx.try_iter().filter_map(|message| match message { CompMsg::Scene { frame, .. } => Some(frame), _ => None }).last();
+            if let Some(frame) = frame { shared.ui.present_frame(&frame); }
+        };
+        let query = |target| {
+            let (tx, rx) = mpsc::channel();
+            ui_tx.send(UiMsg::App(CapyUiEvent::QueryTarget(target, tx), Delivery::Inline)).unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).expect("query")
+        };
+        let base = owner.clock.now_ns();
+        let mut ms = 0;
+        let mut touch = |owner: &mut super::fixture::OwnerFixture, router: &mut InputRouter, contacts: &[(i32, ctk::PointerPhase, [f32; 2])]| {
+            ms += 16;
+            let contacts = contacts.iter().map(|&(slot, phase, p)| TouchInput { slot, phase, position_logical: Some(p), press_grant: None, time: InputTimestamp::same(base + ms * 1_000_000) }).collect();
+            router.handle(RouterInput::Touch { scale: 1., contacts }, |action| { dispatch_content_action(Some(&sink), action); });
+            settle(owner);
+        };
+        let open = |owner: &mut super::fixture::OwnerFixture| {
+            owner.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } });
+            settle(owner);
+            settle(owner);
+            query(TargetQuery::Drawer).expect("Color drawer")
+        };
+        let drawer_open = |owner: &super::fixture::OwnerFixture| owner.session().state().customization.drawer.is_some();
+        use ctk::PointerPhase::{Cancel, Down, Move, Up};
+
+        let sheet = open(&mut owner);
+        let above = [sheet.x + 40.0, sheet.y - 12.0];
+        for (dy, phase) in [(0.0, Down), (-40.0, Move), (-80.0, Move), (-80.0, Up)] {
+            touch(&mut owner, &mut router, &[(0, phase, [above[0], above[1] + dy])]);
+        }
+        let grown = query(TargetQuery::Drawer).expect("Color stays open after the edge drag");
+        assert!(drawer_open(&owner) && grown.height > sheet.height + 40.0, "a drag from just outside grows the sheet: {sheet:?} -> {grown:?}");
+
+        let sheet = query(TargetQuery::Drawer).unwrap();
+        let above = [sheet.x + 40.0, sheet.y - 12.0];
+        touch(&mut owner, &mut router, &[(1, Down, above)]);
+        assert!(drawer_open(&owner), "the outside press waits for the gesture to decide");
+        touch(&mut owner, &mut router, &[(1, Up, above)]);
+        assert!(!drawer_open(&owner), "a tap just outside closes the drawer");
+
+        let sheet = open(&mut owner);
+        let above = [sheet.x + 40.0, sheet.y - 12.0];
+        touch(&mut owner, &mut router, &[(2, Down, above)]);
+        touch(&mut owner, &mut router, &[(2, Cancel, above)]);
+        assert!(drawer_open(&owner), "a cancelled contact makes no outside press");
+
+        touch(&mut owner, &mut router, &[(3, Down, above)]);
+        touch(&mut owner, &mut router, &[(4, Down, [195.0, 200.0])]);
+        touch(&mut owner, &mut router, &[(3, Move, [above[0], above[1] - 40.0]), (4, Move, [195.0, 240.0])]);
+        assert!(!drawer_open(&owner), "a second finger turns the press into an outside press where it began");
+        touch(&mut owner, &mut router, &[(3, Up, [above[0], above[1] - 40.0]), (4, Up, [195.0, 240.0])]);
+
+        let sheet = open(&mut owner);
+        let above = [sheet.x + 40.0, sheet.y - 12.0];
+        let modifiers = ctk::KeyModifiers::default();
+        let time = InputTimestamp::same(base + 2_000_000_000);
+        router.handle(RouterInput::PointerMove { buttons: None, position_logical: above, scale: 1., modifiers, time }, |action| { dispatch_content_action(Some(&sink), action); });
+        router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1., modifiers, press_grant: None, time }, |action| { dispatch_content_action(Some(&sink), action); });
+        settle(&mut owner);
+        assert!(!drawer_open(&owner), "a mouse press just outside dismisses on its press, as before");
+        router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1., modifiers, press_grant: None, time }, |action| { dispatch_content_action(Some(&sink), action); });
+        settle(&mut owner);
+
+        let sheet = open(&mut owner);
+        let above = [sheet.x + 40.0, sheet.y - 12.0];
+        touch(&mut owner, &mut router, &[(5, Down, above)]);
+        owner.clock.advance_ms(3_000);
+        settle(&mut owner);
+        let held = owner.session().color_picker_overlay().expect("a hold just outside opens the loupe").sample;
+        touch(&mut owner, &mut router, &[(5, Move, [above[0], above[1] - 40.0])]);
+        let followed = owner.session().color_picker_overlay().map(|overlay| overlay.sample);
+        assert!(followed.is_some_and(|sample| sample != held), "picking follows the finger across the edge from {held:?}: {followed:?}");
+        assert!(!drawer_open(&owner), "the hold declines the sheet and closes it like a press outside");
+        touch(&mut owner, &mut router, &[(5, Up, [above[0], above[1] - 40.0])]);
     }
 
     #[test]

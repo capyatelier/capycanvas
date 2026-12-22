@@ -24221,7 +24221,7 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
             let stage = host.latest_layout().hits.iter().find_map(|(r, hit)| {
                 matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Color, PP::ColorWheelStage { .. }))).then_some(*r)
             }).expect("ColorWheelStage in phone drawer");
-            let margin_pt = [stage.x + 2.0, stage.y + 2.0];
+            let margin_pt = [stage.x + 2.0, stage.y + 30.0];
             assert!(scroll.viewport_rect.contains(margin_pt));
             let before = host.scroll_offset(scroll.key);
             let (actions, _, _) = drag(&mut host, vp, src, margin_pt, [0.0, -48.0], 600_000_000);

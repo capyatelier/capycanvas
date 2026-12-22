@@ -292,6 +292,17 @@ pub struct InputReply {
     pub edge_select_on_release: bool,
     pub edge_pending: bool,
     pub edge_retired: bool,
+    pub sheet_edge: [Option<SheetEdgeSample>; 2],
+    pub sheet_press: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct SheetEdgeSample {
+    pub id: u64,
+    pub phase: ContactPhase,
+    pub position: [f32; 2],
+    pub time_ns: u64,
+    pub revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

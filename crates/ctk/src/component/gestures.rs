@@ -134,6 +134,7 @@ impl GestureOffers {
     }
     fn competes_with_tap(self) -> bool { self.0 & (Self::DRAG_BITS | Self::SCROLL_MASK | Self::MULTI_TAP.0) != 0 }
     fn direct(self) -> bool { self.0 & Self::PRESS != 0 }
+    pub const fn owns_drag(self) -> bool { self.0 & (Self::DRAG_BITS | Self::PRESS) != 0 }
     fn chords(self) -> bool { self.0 & Self::CHORDS != 0 }
     fn only_chords(self) -> Self { Self(self.0 & Self::CHORDS) }
     fn yields_to_scroll(self, intent: Intent) -> bool {

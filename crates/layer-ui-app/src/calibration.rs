@@ -306,15 +306,8 @@ pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Po
         let part = ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten()?;
         Some((part, ctx.rect_of(h)?))
     });
-    let pressed_card = down_hit
-        .is_some_and(|h| ctx.parts().with_overlay(h, |p| matches!(p, OverlayPart::DialogCard)) == Some(true));
     if ctx.layout().resolved.as_ref().is_some_and(|r| r.phone.is_some()) {
-        let on_grip = pressed.is_some_and(|(part, _)| part.item == item(CalibrationItem::Grip))
-            || (pressed_card && {
-                let theme = ctx.state().frame_theme(None);
-                let header_h = theme.metrics.form.header_height;
-                crate::phone::sheet_title_drag_hit(ctx.state(), ctx.layout(), ev.pos, header_h)
-            });
+        let on_grip = pressed.is_some_and(|(part, _)| part.item == item(CalibrationItem::Grip));
         if ctx.state().phone.sheet.is_held() || on_grip {
             let layout = ctx.layout_arc();
             return crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_grip, false);

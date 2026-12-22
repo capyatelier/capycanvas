@@ -222,6 +222,13 @@ impl PhoneSheetHost {
         off
     }
 
+    pub(crate) fn edge(&self, phone: &PhoneLayout, kb: bool, theme: &CapyTheme, now_ns: u64) -> Option<SheetEdge> {
+        let policy = self.policy(phone, self.active?, kb);
+        if !policy.show_grip || policy.layout.full_page { return None; }
+        let (rect, _) = EdgeSheetSample::live_offset_slide(phone.viewport, &policy, self.slide_extent_for(&policy), SheetTrack::sample(&self.track, now_ns), theme);
+        Some(SheetEdge { rect, edge: policy.edge })
+    }
+
     pub(crate) fn current_visible_bounds(
         &self, phone: &PhoneLayout, kb: bool, theme: &CapyTheme, now_ns: u64,
     ) -> Option<Bounds> {
@@ -1056,16 +1063,92 @@ pub(crate) fn phone_sheet_theme(base: &CapyTheme) -> CapyTheme {
     base.for_phone_sheet()
 }
 
-pub(crate) fn sheet_title_drag_hit(state: &HostState, layout: &LayoutTree, pos: [f32; 2], header_h: f32) -> bool {
-    let Some(phone) = layout.resolved.as_ref().and_then(|r| r.phone.as_ref()) else { return false };
-    let Some(kind) = state.phone.sheet.active() else { return false };
-    let policy = state.phone.sheet.policy(phone, kind, state.phone.keyboard_focused);
-    let theme = phone_sheet_theme(&state.frame_theme(None));
-    let sample = EdgeSheetSample::from_policy_slide(
-        phone.viewport, &policy, state.phone.sheet.slide_extent_for(&policy),
-        SheetTrack::sample(&state.phone.sheet.track, state.phone.last_now_ns), 0.0, &theme,
-    );
-    sample.title_drag_rect(header_h).contains(pos)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SheetEdge {
+    pub(crate) rect: Rect,
+    edge: layer_ui::Edge,
+}
+
+impl SheetEdge {
+    pub(crate) fn grab(self, point: [f32; 2], [outward, inward]: [f32; 2]) -> Option<ctk::EdgeGrab<GestureAxis>> {
+        use layer_ui::Edge as E;
+        let (r, axis) = (self.rect, GestureAxis::from(self.edge.axis()));
+        let along = usize::from(axis == GestureAxis::Vertical);
+        let (line, outside_low) = match self.edge {
+            E::Bottom => (r.y, true),
+            E::Top => (r.max_y(), false),
+            E::Left => (r.max_x(), false),
+            E::Right => (r.x, true),
+        };
+        let span = if along == 1 { [r.x, r.width] } else { [r.y, r.height] };
+        let mut edges = [None; 2];
+        edges[along] = ctk::EdgeReach::across(axis, along, [line, 0.], span, point, |low| if low == outside_low { outward } else { inward });
+        ctk::EdgeGrab::new(point, edges, None)
+    }
+}
+
+pub(crate) fn is_sheet_grip(parts: &crate::targets::ScenePartTables, hit: LocalHit) -> bool {
+    use crate::dialogs::DialogItem as D;
+    matches!(parts.workspace(hit), Some(crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))
+        || parts.phone_menu(hit) == Some(PhoneMenuPart::Grip)
+        || parts.form_part(hit).is_some_and(|part| matches!(part.item,
+            D::SheetGrip | D::Brush(crate::brush_settings::BrushItem::Grip) | D::Calibration(crate::calibration::CalibrationItem::Grip)))
+        || parts.with_panel(hit, |_, part| matches!(part, crate::panels::PanelPart::Local { key } if *key == crate::panels::tool_settings::BAR_EDITOR_SHEET_GRIP_KEY)) == Some(true)
+}
+
+fn sheet_owns(kind: layer_ui::PhoneSheetKind, owner: ComponentKey) -> bool {
+    use crate::hit::{DrawerId, PanelSlot};
+    use layer_ui::PhoneSheetKind as K;
+    match kind {
+        K::Menu => owner == ComponentKey::PhoneMenu,
+        K::SettingsBar => owner == ComponentKey::Panel(PanelSlot::SettingsBarPopover, layer_ui::Panel::ToolSettings),
+        K::Drawer(_) => matches!(owner, ComponentKey::Workspace | ComponentKey::BrushSettings | ComponentKey::Drawer(DrawerId::Phone) | ComponentKey::Panel(PanelSlot::Drawer(DrawerId::Phone), _)),
+        K::BrushSettings => owner == ComponentKey::BrushSettings,
+        K::Calibration => owner == ComponentKey::Calibration,
+        K::CommandSearch | K::CanvasPanel(_) => owner == ComponentKey::Popups,
+        K::Alert => false,
+    }
+}
+
+fn is_sheet_background(parts: &crate::targets::ScenePartTables, hit: LocalHit, axis: GestureAxis) -> bool {
+    matches!(parts.workspace(hit), Some(crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+        || (parts.phone_menu(hit) == Some(PhoneMenuPart::Page) && axis == GestureAxis::Vertical)
+        || parts.with_overlay(hit, |part| matches!(part, OverlayPart::DialogCard)) == Some(true)
+        || parts.with_panel(hit, |_, part| matches!(part, crate::panels::PanelPart::Local { key } if *key == crate::panels::tool_settings::BAR_EDITOR_SURFACE_KEY)) == Some(true)
+}
+
+fn yields_to_sheet_edge(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent, axis: GestureAxis) -> bool {
+    use ctk::Component as _;
+    is_sheet_background(&ctx.layout().parts, leaf.target, axis) || match CapyComponent::gesture_offers(ctx, &leaf.target, ev, rect).gestures {
+        Some(offers) => !offers.owns_drag(),
+        None => CapyComponent::scroll_area(ctx, &leaf.target).is_some(),
+    }
+}
+
+pub(crate) fn sheet_edge_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &PointerEvent,
+    mut fallback: Option<DirectionalClaim<CapyComponent>>) -> Option<DirectionalClaim<CapyComponent>> {
+    use ctk::{ClaimProgress as P, EdgeGrabProgress as E};
+    let layout = ctx.layout();
+    let revision = |snapshot: &Option<Arc<layer_ui::UiSnapshot>>| snapshot.as_ref().and_then(|s| s.phone_sheet_edge_revision);
+    let (Some(edge), Some(kind), Some(presented)) = (layout.sheet_edge, ctx.state().phone.sheet.active(), revision(&layout.snapshot)) else { return fallback };
+    let axis = GestureAxis::from(edge.edge.axis());
+    if !edge.rect.contains(ev.pos) || ev.source.contact_device().is_none() || !sheet_owns(kind, leaf.owner) || !yields_to_sheet_edge(ctx, leaf, rect, ev, axis) {
+        return fallback;
+    }
+    let scrolls = layout.scroll_bindings.iter().any(|(_, b)| b.axis == axis && b.max_scroll_y > 0. && b.viewport_rect.contains(ev.pos) && edge.rect.union(b.viewport_rect) == edge.rect);
+    let Some(grab) = edge.grab(ev.pos, [0., ctk::inward_edge_reach(scrolls)]) else { return fallback };
+    let binding = layout.hits.iter_owned().find_map(|(bounds, owner, hit)| (sheet_owns(kind, *owner) && is_sheet_grip(&layout.parts, *hit)).then_some((RoutedHit { owner: *owner, target: *hit }, *bounds)));
+    let Some(binding) = binding else { return fallback };
+    let mut grab = Some(grab);
+    Some(DirectionalClaim { track: Box::new(move |ctx, ev, axis| match grab.as_mut().map(|grab| grab.track(ev.pos)) {
+        Some(E::Pending) => P::Pending,
+        Some(E::Claimed(_)) if revision(&ctx.state().snapshot) == Some(presented) => P::Accepted(binding.clone()),
+        Some(E::Claimed(_)) => P::Cancelled,
+        _ => {
+            grab = None;
+            fallback.as_mut().map_or(P::Declined, |claim| (claim.track)(ctx, ev, axis))
+        }
+    }) })
 }
 
 fn slider_id(index: usize) -> SliderId { if index == 0 { SliderId::ToolbarSize(u32::MAX) } else { SliderId::ToolbarStrength(u32::MAX) } }

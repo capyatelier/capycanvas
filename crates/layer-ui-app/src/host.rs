@@ -226,6 +226,7 @@ pub(crate) struct LayoutTree {
     pub(crate) sampled_scroll_offsets: Option<Arc<[(ScrollAreaKey, f32)]>>,
     pub(crate) semantics: Option<Arc<ctk::component::SemanticLayout<ComponentKey>>>,
     pub(crate) menu_a11y: Option<Arc<TreeUpdate>>,
+    pub(crate) sheet_edge: Option<crate::phone::SheetEdge>,
 }
 impl Default for LayoutTree {
     fn default() -> Self {
@@ -251,12 +252,16 @@ impl Default for LayoutTree {
             sampled_scroll_offsets: None,
             semantics: None,
             menu_a11y: None,
+            sheet_edge: None,
         }
     }
 }
 impl ctk::pointer::ContentGestureRegion for LayoutTree {
     fn content_revision(&self, point: [f32; 2]) -> Option<u64> {
         let snapshot = self.snapshot.as_ref()?;
+        if let Some(edge) = self.sheet_edge.filter(|edge| !edge.rect.contains(point) && !snapshot.finger_drawing()) {
+            return edge.grab(point, [ctk::outward_edge_reach(true, false), 0.]).and(snapshot.phone_sheet_edge_revision);
+        }
         self.resolved.as_ref()?.edge_grab_at(point, layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free, snapshot.finger_drawing())
             .map(|grab| grab.source_revision(snapshot.edge_workspace_revision))
     }
@@ -1198,6 +1203,19 @@ impl WorkspaceHost {
         };
         let available = |id| snap.commands.iter().any(|command| command.id == id && command.enabled);
         Some(target.hint(names, available, &snap.settings.localization))
+    }
+    pub fn sheet_edge_contact(&mut self, sample: layer_ui::SheetEdgeSample, now_ns: u64) -> UiEventOutcome {
+        let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
+        let (held, down) = (self.state.phone.sheet.is_held(), sample.phase == layer_ui::ContactPhase::Down);
+        let live = held != down && layout.snapshot.as_ref().is_some_and(|snap| snap.phone_sheet_edge_revision == Some(sample.revision));
+        if !live && !held { return UiEventOutcome::default(); }
+        let phase = if live { ctk::GesturePhase::from(sample.phase) } else { ctk::GesturePhase::Cancel };
+        let ev = PointerEvent::touch(sample.id, phase.into(), sample.position, layout.viewport, now_ns).with_device_ns(sample.time_ns);
+        let update = crate::phone::handle_sheet_grip_pointer(&mut self.state, &layout, &ev, live && down, false);
+        let mut win = WindowOutcome { needs_rebuild: true, ..Default::default() };
+        self.state.apply_update(&mut self.components, update, &mut win);
+        win.consumed &= live;
+        self.finish_outcome(win, now_ns)
     }
     pub fn focus_canvas(&mut self, now_ns: u64) -> UiEventOutcome {
         let reduced = self.state.motion.reduced_motion();

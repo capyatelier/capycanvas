@@ -1383,6 +1383,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if matches!(input, UiInput::Blur) {
             self.layer_interaction.touches = Default::default();
             self.forget_color_touches();
+            let _ = self.cancel_sheet_edge_contact();
             let cancelled = self.cancel_edge_contact()?;
             self.defer_publication(cancelled);
         }

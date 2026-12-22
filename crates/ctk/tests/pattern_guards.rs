@@ -708,7 +708,7 @@ fn g21_drag_visuals_use_ctk_direct_manipulation_and_never_gate_on_owner_acks() {
 }
 
 const RAW_DRAG_ALLOW: [(&str, usize, &str); 1] = [
-    ("layer-ui-kit/src/drag_roles.rs", 25, "kit-defined named drag roles for Capy controls"),
+    ("layer-ui-kit/src/drag_roles.rs", 27, "kit-defined named drag roles for Capy controls"),
 ];
 
 const DIRECT_SURFACE_ALLOW: [(&str, usize, &str); 4] = [

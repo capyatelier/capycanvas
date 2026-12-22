@@ -44,6 +44,11 @@ pub struct CanvasTouch {
 }
 
 impl CanvasTouch {
+    pub(crate) fn sheet_edge<R: layer_render::CanvasRenderer>(&self, session: &mut layer_ui::UiSession<R>, viewport: [f32; 2]) -> Option<layer_ui::InputReply> {
+        let revision = match self.route { ctk_runtime::router::ContactRoute::SingleGesture(revision) => Some(revision), ctk_runtime::router::ContactRoute::Direct => None };
+        session.sheet_edge_touch(self.id, self.phase, self.position_physical, viewport, revision, self.time.event_ns).ok().flatten()
+    }
+
     pub(crate) fn apply<R: layer_render::CanvasRenderer>(self, session: &mut layer_ui::UiSession<R>, viewport: [f32; 2], scale: f32)
         -> Result<layer_ui::InputReply, String> {
         use ctk_runtime::router::ContactRoute;

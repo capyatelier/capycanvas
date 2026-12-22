@@ -155,6 +155,7 @@ pub enum CapyUiEvent {
     CanvasReady,
     GlassReady(bool),
     SnapScreenSwitch,
+    SheetEdge(layer_ui::SheetEdgeSample),
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
     Sync(mpsc::Sender<()>),
     #[cfg(any(test, feature = "test-support"))]
@@ -1450,6 +1451,10 @@ impl CtkApp for CapyCtkApp {
                         rebuild: self.host.snap_screen_switch_for_input(),
                         ..Default::default()
                     },
+                    CapyUiEvent::SheetEdge(sample) => {
+                        let out = self.host.sheet_edge_contact(sample, now_ns);
+                        return NotifyOutcome::from(self.convert_outcome(out, now_ns));
+                    }
                     CapyUiEvent::QueryTarget(target, reply) => {
                         let _ = reply.send(self.host.target_rect(target));
                         AppDirty::default()

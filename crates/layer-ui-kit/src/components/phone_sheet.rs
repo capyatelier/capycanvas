@@ -510,18 +510,6 @@ impl EdgeSheetSample {
         )
     }
 
-    pub fn title_drag_rect(&self, title_height: f32) -> Rect {
-        if title_height <= 0.0 || self.content_rect.is_empty() {
-            return Rect::ZERO;
-        }
-        Rect::new(
-            self.content_rect.x,
-            self.content_rect.y,
-            self.content_rect.width,
-            title_height.min(self.content_rect.height),
-        )
-    }
-
     pub fn with_footer_height(&self, footer_height: f32) -> Self {
         let footer_height = footer_height.max(0.0);
         if (self.footer_height - footer_height).abs() <= f32::EPSILON {
@@ -1858,7 +1846,6 @@ mod tests {
         assert_eq!(updated_footer.footer_height(), 100.0);
         assert_eq!(updated_footer.footer_rect.expect("resized footer").height, 100.0);
         assert_eq!(updated_footer.content_rect.max_y(), updated_footer.footer_rect.unwrap().y);
-        assert_eq!(open.title_drag_rect(36.0).height, 36.0);
 
         let mut top_policy = policy.clone();
         top_policy.edge = Edge::Top;

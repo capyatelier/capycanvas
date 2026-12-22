@@ -445,7 +445,6 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
                         let grip_hit = overlay_reg(&mut parts, mount, OverlayPart::Form(FormPart { item: DialogItem::SheetGrip, target: FormTarget::Activate }));
                         let (presented, ()) = crate::phone::paint_phone_sheet(out, state, &theme, &phone, kind, snap, now_ns, true, |out, presented, local, content, filter_footer| {
                             out.hit_unconditional(local.open_rect, card_hit);
-                            if let Some(grip) = local.grip_hit && !presented.retiring { out.hit_unconditional(grip, grip_hit); }
                             paint_command_search_body(out, &mut parts, ComponentKey::Popups, mount, phone.viewport, content, &command_search_paint(state, search, &scrollbars), loc.as_ref(), &theme, presented.retiring);
                             if let Some((bar, footer)) = filter_footer {
                                 mount_edge_sheet_filter_footer(out, &mut parts, ComponentKey::Popups, mount, &theme, footer, bar, open_menu, a11y::COMMAND_BAR_NODE_ID, crate::phone::bind_phone_footer_part);
@@ -475,7 +474,6 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
                             let grip_hit = overlay_reg(&mut parts, mount, OverlayPart::Form(FormPart { item: DialogItem::SheetGrip, target: FormTarget::Activate }));
                             let (presented, ()) = crate::phone::paint_phone_sheet(out, state, &theme, &phone, kind, snap, now_ns, true, |out, presented, local, body, filter_footer| {
                                 out.hit_unconditional(local.open_rect, card_hit);
-                                if let Some(grip) = local.grip_hit && !presented.retiring { out.hit_unconditional(grip, grip_hit); }
                                 paint_canvas_panel_body(
                                     out, &mut parts, ComponentKey::Popups, mount, loc.as_ref(), &theme, dialog, page, &measured, body,
                                     (!presented.retiring).then_some(grip_hit), &mut missing,

@@ -55,6 +55,10 @@ pub const fn sheet_grip() -> GestureOffers {
     GestureOffers::TAP.with(GestureOffers::drag(DragClaim::Both))
 }
 
+pub const fn phone_sheet_grip() -> GestureOffers {
+    GestureOffers::drag(DragClaim::Direct)
+}
+
 pub const fn swipe_handle(axis: GestureAxis) -> GestureOffers {
     match axis {
         GestureAxis::Horizontal => GestureOffers::drag(DragClaim::Horizontal),

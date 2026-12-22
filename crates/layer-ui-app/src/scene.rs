@@ -103,10 +103,10 @@ impl Component for CapyComponent {
     type Msg = AppIntent;
 
     fn directional_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &ctk::PointerEvent) -> Option<ctk::DirectionalClaim<Self>> {
-        workspace::WorkspaceController::directional_claim(ctx, leaf, rect, ev)
-            .or_else(|| crate::overlays::dialog_swipe_claim(ctx, leaf, rect, ev))
-            .or_else(|| crate::phone::phone_pager_claim(ctx, leaf, rect, ev))
-            .or_else(|| crate::phone::phone_menu_swipe_claim(ctx, leaf, rect, ev))
+        workspace::WorkspaceController::directional_claim(ctx, leaf, rect, ev).or_else(|| crate::phone::sheet_edge_claim(ctx, leaf, rect, ev,
+            crate::overlays::dialog_swipe_claim(ctx, leaf, rect, ev)
+                .or_else(|| crate::phone::phone_pager_claim(ctx, leaf, rect, ev))
+                .or_else(|| crate::phone::phone_menu_swipe_claim(ctx, leaf, rect, ev))))
     }
     fn holds_for_context(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         let layout = ctx.layout();
@@ -192,6 +192,7 @@ impl Component for CapyComponent {
         let layout = ctx.layout();
         if !ctx.state().layout.parts.contains(*hit) { return L::NONE; }
         let mut offers = (|| -> L {
+            if layout.resolved.as_ref().is_some_and(|r| r.phone.is_some()) && crate::phone::is_sheet_grip(&layout.parts, *hit) { return R::phone_sheet_grip().into(); }
             if layout.parts.bubble(*hit).is_some() { return bubbles::gesture_offers(layout, *hit, ev.source, ev.pos); }
             if let Some(part) = layout.parts.phone(*hit) {
                 let Some(phone) = layout.resolved.as_ref().and_then(|r| r.phone.as_ref()) else { return L::NONE };
@@ -206,20 +207,11 @@ impl Component for CapyComponent {
                 use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
                 return match part {
                     M::Outside => L::NONE,
-                    M::Grip => R::sheet_grip().into(),
                     M::Page => R::swipe_handle(ctk::GestureAxis::Horizontal).into(),
                     _ => G::TAP_YIELDING_DRAGS.into(),
                 };
             }
             if let Some(part) = layout.parts.form_part(*hit) {
-                let phone_grip = layout.resolved.as_ref().is_some_and(|r| r.phone.is_some())
-                    && matches!(
-                        part.item,
-                        crate::dialogs::DialogItem::SheetGrip
-                            | crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::Grip)
-                            | crate::dialogs::DialogItem::Calibration(crate::calibration::CalibrationItem::Grip)
-                    );
-                if phone_grip { return R::sheet_grip().into(); }
                 if let Some(offers) = crate::brush_library::gesture_offers(ctx, part, ev, rect) { return offers; }
                 let form_node = crate::overlays::OverlayPart::Form(part).node();
                 if matches!(part.target, FormTarget::Field | FormTarget::Readout)
@@ -250,12 +242,6 @@ impl Component for CapyComponent {
                         .is_some_and(|dialog| dialog.owns_surface_point(part.item, rect, ev.pos));
                     return L { gestures: Some(if active { G::direct_surface() } else { G::NONE }), tap: None };
                 }
-            }
-            if layout.resolved.as_ref().is_some_and(|r| r.phone.is_some())
-                && layout.parts.with_overlay(*hit, |part| matches!(part, crate::overlays::OverlayPart::DialogCard)) == Some(true)
-                && crate::phone::sheet_title_drag_hit(ctx.state(), layout, ev.pos, layer_ui::PhoneLayout::drawer_scale().header_height())
-            {
-                return R::sheet_grip().into();
             }
             if let Some(offers) = layout.parts.with_overlay(*hit, |part| match part {
                 crate::overlays::OverlayPart::CommandSearchInput => L {
@@ -311,13 +297,7 @@ impl Component for CapyComponent {
                         tap: Some(T::CONTROL.keyed(ctk::hash_key(("ws-col", ws_id, column)))),
                     },
                     W::GroupBody { .. } | W::DrawerBody { id: DrawerId::Column { .. }, .. } => G::NONE.into(),
-                    W::DrawerBody { id: DrawerId::Phone, .. }
-                        if crate::phone::sheet_title_drag_hit(ctx.state(), layout, ev.pos, layer_ui::PhoneLayout::drawer_scale().header_height()) =>
-                    {
-                        R::sheet_grip().into()
-                    }
                     W::ZoomField(_) => R::plot_x(ev.source).into(),
-                    W::PhoneSheetGrip { .. } => R::sheet_grip().into(),
                     W::PhoneSheetFilterAction { .. } => G::TAP_YIELDING_DRAGS.into(),
                     _ => L::NONE,
                 };
@@ -410,13 +390,6 @@ impl Component for CapyComponent {
                             .map(|live| T::CONTROL.keyed(ctk::hash_key(("color-slot", hit.mount, live.edit.for_slot(slot)))));
                         (G::context_hold(ev.source), tap)
                     }
-                    P::Local { key } if *key == crate::panels::tool_settings::BAR_EDITOR_SHEET_GRIP_KEY => (Some(R::sheet_grip()), None),
-                    P::Local { key } if *key == crate::panels::tool_settings::BAR_EDITOR_SURFACE_KEY
-                        && layout.resolved.as_ref().is_some_and(|r| r.phone.is_some())
-                        && crate::phone::sheet_title_drag_hit(
-                            ctx.state(), layout, ev.pos,
-                            layer_ui_kit::components::number_row::SettingsBarPopover::phone_header_band(&crate::phone::phone_sheet_theme(&ctx.state().frame_theme(None))),
-                        ) => (Some(R::sheet_grip()), None),
                     P::PhoneSheetFilterAction { .. } => (Some(G::TAP_YIELDING_DRAGS), None),
                     P::Local { key } if *key == crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY
                         && layout.resolved.as_ref().is_some_and(|r| r.phone.is_none()) => (Some(ctk::Pickup::Immediate.offers()), None),
@@ -812,12 +785,7 @@ impl CapyComponent {
                     {
                         let layout = ctx.layout_arc();
                         let part = down_hit.or(hit_target).and_then(|h| layout.parts.panel_for_mount(mount, h));
-                        let header_band = layer_ui_kit::components::number_row::SettingsBarPopover::phone_header_band(
-                            &crate::phone::phone_sheet_theme(&ctx.state().frame_theme(None)),
-                        );
-                        let on_grip = matches!(part, Some(PanelPart::Local { key }) if key == crate::panels::tool_settings::BAR_EDITOR_SHEET_GRIP_KEY)
-                            || (matches!(part, Some(PanelPart::Local { key }) if key == crate::panels::tool_settings::BAR_EDITOR_SURFACE_KEY)
-                                && crate::phone::sheet_title_drag_hit(ctx.state(), &layout, ev.pos, header_band));
+                        let on_grip = matches!(part, Some(PanelPart::Local { key }) if key == crate::panels::tool_settings::BAR_EDITOR_SHEET_GRIP_KEY);
                         if ctx.state().phone.sheet.is_held() || on_grip {
                             return crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_grip, false);
                         }
@@ -1884,12 +1852,14 @@ pub(crate) fn build_scene_inner(
             });
         }
     }
+    let sheet_edge = resolved_owned.as_deref().and_then(|r| r.phone.as_ref())
+        .and_then(|phone| state.phone.sheet.edge(phone, state.phone.keyboard_focused, &theme, now_ns));
     state.layout = Arc::new(crate::host::LayoutTree {
         theme: Some(theme),
         hits: Arc::new(hits), parts, tabs, bridges, drawers, expansion, resolved: resolved_owned,
         header_geometry: header_geom, optimistic_layout: opt_layout.map(Arc::new), snapshot: state.snapshot.clone(),
         maximized: chrome.maximized, copied: state.copied, zen_hidden, scale, viewport, usable_viewport,
-        scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, semantics: None, menu_a11y: None,
+        scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, semantics: None, menu_a11y: None, sheet_edge,
     });
     components.reconcile_long_press_target(&state.layout.hits);
     let pruned_upd = components.drain_pruned_focus(&mut CapyEventCtx::new(

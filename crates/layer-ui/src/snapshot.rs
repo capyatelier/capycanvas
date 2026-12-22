@@ -166,6 +166,7 @@ pub struct UiSnapshot {
     pub revision: u64,
     pub document_id: [u8; 16],
     pub edge_workspace_revision: u64,
+    pub phone_sheet_edge_revision: Option<u64>,
     pub change: UiChange,
     pub acked_action_seq: u64,
     pub workspace_ready: bool,
@@ -481,7 +482,8 @@ impl UiSnapshot {
         Self {
             revision: state.revision,
             document_id: [0; 16],
-            edge_workspace_revision: crate::EdgeGrab::workspace_revision(None, 0),
+            edge_workspace_revision: crate::layout::edge_workspace_revision(None, 0),
+            phone_sheet_edge_revision: None,
             change,
             acked_action_seq,
             workspace_ready: state.workspace_ready,
@@ -670,6 +672,7 @@ impl UiSnapshot {
         Self {
             revision: state.revision,
             edge_workspace_revision: self.edge_workspace_revision,
+            phone_sheet_edge_revision: self.phone_sheet_edge_revision,
             document_id: self.document_id,
             change,
             acked_action_seq,
@@ -912,6 +915,7 @@ impl UiSnapshot {
         let mut next = self.publish_delta(session.state(), change, acked_action_seq);
         next.document_id = session.engine().document().artwork.id.bytes();
         next.edge_workspace_revision = session.edge_workspace_revision();
+        next.phone_sheet_edge_revision = session.phone_sheet_edge_revision();
         next.workspace_adoption_serial = session.controls.adoption_serial;
         next.launch = session.launch_state(crate::LaunchReadiness::default());
         let mask = change.regions;

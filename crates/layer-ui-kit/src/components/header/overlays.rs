@@ -1868,8 +1868,10 @@ where
             out.hit_unconditional(panel.bounds, card);
             out.stamp_owner(owner);
             if let Some((grip_rect, grip_hit)) = embedded_grip {
-                out.hit_unconditional_cursor(grip_rect, ctk_scene::CursorIcon::Grab, grip_hit);
-                out.stamp_owner(owner);
+                for shape in [layout.header, grip_rect] {
+                    out.hit_unconditional_cursor(shape, ctk_scene::CursorIcon::Grab, grip_hit);
+                    out.stamp_owner(owner);
+                }
             }
             paint_slot(out, &style, DialogSlot::Header, layout.header);
             paint_slot(out, &style, DialogSlot::Body, layout.body);

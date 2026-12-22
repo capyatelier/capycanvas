@@ -1402,22 +1402,8 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
     }
     let pressed = hit.filter(|_| down)
         .and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten());
-    let pressed_card = hit.filter(|_| down)
-        .is_some_and(|h| ctx.parts().with_overlay(h, |p| matches!(p, OverlayPart::DialogCard)) == Some(true));
     if ctx.layout().resolved.as_ref().is_some_and(|r| r.phone.is_some()) {
-        let on_grip = pressed.is_some_and(|part| part.item == item(BrushItem::Grip))
-            || (pressed_card && {
-                let scaled_header = view(ctx.snapshot())
-                    .is_some_and(|v| v.page == LibraryPage::Library && v.tile_scale.is_some());
-                let base = ctx.state().frame_theme(None);
-                let theme = if scaled_header {
-                    crate::phone::phone_drawer_theme(&base)
-                } else {
-                    crate::phone::phone_sheet_theme(&base)
-                };
-                let header_h = FloatingPanel::<DialogItem, PropertyTarget>::brush_header_height(&theme);
-                crate::phone::sheet_title_drag_hit(ctx.state(), ctx.layout(), ev.pos, header_h)
-            });
+        let on_grip = pressed.is_some_and(|part| part.item == item(BrushItem::Grip));
         if ctx.state().phone.sheet.is_held() || on_grip {
             let layout = ctx.layout_arc();
             return crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_grip, false);

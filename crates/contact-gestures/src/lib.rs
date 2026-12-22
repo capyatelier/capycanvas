@@ -1,8 +1,13 @@
 //! Device-time recognition for a single contact scope.
 
 mod clock;
+mod edge;
 mod motion;
 pub use clock::DeviceMillisClock;
+pub use edge::{
+    EDGE_GRAB_CATCH_UP_MS, EDGE_GRAB_DISTANCE, EDGE_REACH, EdgeAxes, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeReach,
+    SCROLLING_EDGE_REACH, inward_edge_reach, outward_edge_reach,
+};
 pub use motion::{Axis, PairMotion, Transform};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

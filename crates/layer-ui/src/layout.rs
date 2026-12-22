@@ -12,6 +12,7 @@ mod column_stacks;
 #[path = "edge_grab.rs"]
 mod edge_grab;
 pub use edge_grab::{EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeTarget, EDGE_GRAB_CATCH_UP_MS, EDGE_GRAB_DISTANCE};
+pub(crate) use edge_grab::edge_workspace_revision;
 #[path = "layout_columns.rs"]
 mod columns;
 #[path = "notice_placement.rs"]
@@ -982,6 +983,12 @@ crate::variants! {
     pub enum Axis {
         Horizontal,
         Vertical,
+    }
+}
+
+impl From<Axis> for contact_gestures::Axis {
+    fn from(axis: Axis) -> Self {
+        match axis { Axis::Horizontal => Self::Horizontal, Axis::Vertical => Self::Vertical }
     }
 }
 
