@@ -646,11 +646,17 @@ pub struct GalleryBulkAction {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RenameTarget {
     Drawing(GalleryRef),
-    Stack { name: String },
+    Stack {
+        name: String,
+        #[serde(default)]
+        location: Option<FolderId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GalleryRenameDraft {
+    #[serde(default)]
+    pub id: u64,
     pub target: RenameTarget,
     pub text: String,
     pub error: Option<String>,
@@ -723,10 +729,23 @@ pub enum GalleryAction {
     Import,
     ImportPhotos,
     ImportFile { target: GalleryRef },
-    ConfirmImportFile { target: GalleryRef },
-    CancelImportFile,
-    ChooseCopyFile,
-    CancelCopyFile,
+    ConfirmImportFile {
+        #[serde(default)]
+        id: u64,
+        target: GalleryRef,
+    },
+    CancelImportFile {
+        #[serde(default)]
+        id: u64,
+    },
+    ChooseCopyFile {
+        #[serde(default)]
+        id: u64,
+    },
+    CancelCopyFile {
+        #[serde(default)]
+        id: u64,
+    },
     CancelImport,
     OpenImportReport { target: GalleryRef },
     ImportSummaryToggleGroup { group: GalleryImportGroupKind },
@@ -734,27 +753,52 @@ pub enum GalleryAction {
     ImportSummaryOpenDrawing { target: GalleryRef, open_report: bool },
     ImportSummaryClose,
     BeginRename { target: RenameTarget },
-    EditRename { text: String },
-    CommitRename,
-    CommitRenameOnBlur,
-    CancelRename,
+    EditRename {
+        #[serde(default)]
+        id: u64,
+        text: String,
+    },
+    CommitRename {
+        #[serde(default)]
+        id: u64,
+    },
+    CommitRenameOnBlur {
+        #[serde(default)]
+        id: u64,
+    },
+    CancelRename {
+        #[serde(default)]
+        id: u64,
+    },
     Duplicate { targets: Vec<GalleryRef> },
     Stack { targets: Vec<GalleryRef>, into_stack: Option<String> },
     Unstack { targets: Vec<GalleryRef> },
     Delete { targets: Vec<GalleryRef> },
-    DeleteStack { name: String },
+    DeleteStack {
+        name: String,
+        #[serde(default)]
+        location: Option<FolderId>,
+    },
     Restore { targets: Vec<GalleryRef> },
     DeletePermanently { targets: Vec<GalleryRef> },
     EmptyTrash,
     MoveToPrimary { targets: Vec<GalleryRef> },
-    MoveStackToPrimary { name: String },
+    MoveStackToPrimary {
+        name: String,
+        #[serde(default)]
+        location: Option<FolderId>,
+    },
     Share { targets: Vec<GalleryRef> },
     RevealInFiles { target: GalleryRef },
     ToggleSelectMode,
     ShowFiles { files: GalleryFiles },
     StartSelecting { item: GalleryItemKey },
     ToggleSelectFolder { name: String },
-    Ungroup { names: Vec<String> },
+    Ungroup {
+        names: Vec<String>,
+        #[serde(default)]
+        location: Option<FolderId>,
+    },
     Reorder { items: Vec<GalleryItemKey>, before: Option<GalleryItemKey> },
     ToggleSelect { target: GalleryRef },
     SelectAll,
@@ -797,6 +841,14 @@ pub struct GalleryState {
     pub import_file_prompt: Option<GalleryRef>,
     #[serde(skip)]
     pub copy_file_prompt: Option<String>,
+    #[serde(skip)]
+    pub next_rename_id: u64,
+    #[serde(skip)]
+    pub next_prompt_id: u64,
+    #[serde(skip)]
+    pub import_file_prompt_id: u64,
+    #[serde(skip)]
+    pub copy_file_prompt_id: u64,
     #[serde(skip)]
     pub order: BTreeMap<String, Vec<String>>,
     #[serde(skip)]
@@ -913,7 +965,10 @@ impl GalleryView {
             primary.push(ContextMenuItem::command(
                 localization.text(MessageId::GALLERY_ACTION_UNGROUP).to_string(),
                 UiAction::Gallery {
-                    action: GalleryAction::Ungroup { names: self.selected_folders.iter().cloned().collect() },
+                    action: GalleryAction::Ungroup {
+                        names: self.selected_folders.iter().cloned().collect(),
+                        location: self.active_location.clone(),
+                    },
                 },
             ));
         }
@@ -1126,6 +1181,7 @@ impl GalleryView {
             self.capabilities,
             self.move_to_primary_label.as_deref(),
             &folders,
+            self.active_location.as_ref(),
             localization,
         ))
     }
@@ -1519,13 +1575,48 @@ impl GalleryState {
         files.into_iter().cloned().map(GalleryItem::Importable).collect()
     }
 
+    pub fn open_import_file_prompt(&mut self, target: GalleryRef) -> u64 {
+        self.next_prompt_id = self.next_prompt_id.wrapping_add(1).max(1);
+        self.import_file_prompt = Some(target);
+        self.import_file_prompt_id = self.next_prompt_id;
+        self.import_file_prompt_id
+    }
+
+    pub fn take_import_file_prompt(&mut self, id: u64, target: Option<&GalleryRef>) -> Option<GalleryRef> {
+        if self.import_file_prompt_id != id {
+            return None;
+        }
+        if let Some(expected) = target
+            && self.import_file_prompt.as_ref() != Some(expected)
+        {
+            return None;
+        }
+        self.import_file_prompt_id = 0;
+        self.import_file_prompt.take()
+    }
+
+    pub fn open_copy_file_prompt(&mut self, name: String) -> u64 {
+        self.next_prompt_id = self.next_prompt_id.wrapping_add(1).max(1);
+        self.copy_file_prompt = Some(name);
+        self.copy_file_prompt_id = self.next_prompt_id;
+        self.copy_file_prompt_id
+    }
+
+    pub fn take_copy_file_prompt(&mut self, id: u64) -> Option<String> {
+        if self.copy_file_prompt_id != id {
+            return None;
+        }
+        self.copy_file_prompt_id = 0;
+        self.copy_file_prompt.take()
+    }
+
     pub fn import_file_prompt_view(&self, localization: &Localizer) -> Option<GalleryImportFilePromptView> {
         let cancel_label = localization.text(MessageId::COMMON_CANCEL).to_string();
         if let Some(name) = &self.copy_file_prompt {
             return Some(GalleryImportFilePromptView {
                 dialog: crate::DialogIntent::alert(),
-                confirm: GalleryAction::ChooseCopyFile,
-                cancel: GalleryAction::CancelCopyFile,
+                confirm: GalleryAction::ChooseCopyFile { id: self.copy_file_prompt_id },
+                cancel: GalleryAction::CancelCopyFile { id: self.copy_file_prompt_id },
                 title: localization.text(MessageId::GALLERY_ACTION_SAVE_COPY).to_string(),
                 message: name.clone(),
                 confirm_label: localization.text(MessageId::COMMON_CHOOSE_FILE).to_string(),
@@ -1538,8 +1629,11 @@ impl GalleryState {
         args.set("name", file.file_name());
         Some(GalleryImportFilePromptView {
             dialog: crate::DialogIntent::alert(),
-            confirm: GalleryAction::ConfirmImportFile { target: target.clone() },
-            cancel: GalleryAction::CancelImportFile,
+            confirm: GalleryAction::ConfirmImportFile {
+                id: self.import_file_prompt_id,
+                target: target.clone(),
+            },
+            cancel: GalleryAction::CancelImportFile { id: self.import_file_prompt_id },
             title: localization.format(MessageId::GALLERY_IMPORT_FILE_TITLE, &args),
             message: localization.text(MessageId::GALLERY_IMPORT_FILE_BODY).to_string(),
             confirm_label: localization.text(MessageId::COMMON_IMPORT).to_string(),
@@ -1752,7 +1846,7 @@ impl GalleryState {
                 let existing = self.existing_names_in_scope(stack);
                 validate_drawing_name(text, &existing, current_name).map_err(|error| error.message(localization))
             }
-            RenameTarget::Stack { name } => {
+            RenameTarget::Stack { name, .. } => {
                 let siblings = self.child_stack_names(stack_parent(name));
                 let existing: Vec<&str> = siblings.iter().map(String::as_str).collect();
                 validate_stack_name(text, &existing, Some(stack_leaf(name))).map_err(|error| error.message(localization))
@@ -1767,32 +1861,50 @@ impl GalleryState {
                 .find(|d| &d.id == id)
                 .map(|d| d.name.clone())
                 .unwrap_or_default(),
-            RenameTarget::Stack { name } => stack_leaf(name).to_owned(),
+            RenameTarget::Stack { name, .. } => stack_leaf(name).to_owned(),
         }
     }
 
-    pub fn begin_rename(&mut self, target: RenameTarget) {
+    pub fn begin_rename(&mut self, target: RenameTarget) -> bool {
+        if let RenameTarget::Stack { location, .. } = &target
+            && *location != self.active_location
+        {
+            return false;
+        }
         let text = self.current_name(&target);
+        self.next_rename_id = self.next_rename_id.wrapping_add(1).max(1);
         self.rename = Some(GalleryRenameDraft {
+            id: self.next_rename_id,
             target,
             text,
             error: None,
         });
+        true
     }
 
-    pub fn edit_rename(&mut self, text: String, localization: &Localizer) {
-        let Some(target) = self.rename.as_ref().map(|draft| draft.target.clone()) else {
-            return;
+    pub fn edit_rename(&mut self, id: u64, text: String, localization: &Localizer) -> bool {
+        let Some(target) = self
+            .rename
+            .as_ref()
+            .filter(|draft| draft.id == id)
+            .map(|draft| draft.target.clone())
+        else {
+            return false;
         };
         let error = self.validate_rename(&target, &text, localization).err();
         if let Some(draft) = self.rename.as_mut() {
             draft.text = text;
             draft.error = error;
         }
+        true
     }
 
-    pub fn cancel_rename(&mut self) {
+    pub fn cancel_rename(&mut self, id: u64) -> bool {
+        if self.rename.as_ref().is_none_or(|draft| draft.id != id) {
+            return false;
+        }
         self.rename = None;
+        true
     }
 
     pub fn toggle_select_mode(&mut self) {
@@ -1997,7 +2109,15 @@ impl GalleryState {
     ) -> ContextMenu {
         let move_label = self.move_to_primary_label(localization);
         let folders = self.existing_stack_names();
-        build_item_context_menu(item, platform, capabilities, move_label.as_deref(), &folders, localization)
+        build_item_context_menu(
+            item,
+            platform,
+            capabilities,
+            move_label.as_deref(),
+            &folders,
+            self.active_location.as_ref(),
+            localization,
+        )
     }
 
     pub fn banner_view(&self, localization: &Localizer) -> Option<GalleryBannerView> {
@@ -2161,6 +2281,7 @@ fn build_item_context_menu(
     capabilities: GalleryCapabilities,
     move_to_primary_label: Option<&str>,
     existing_folders: &[String],
+    active_location: Option<&FolderId>,
     localization: &Localizer,
 ) -> ContextMenu {
     let cmd = |label: String, action: GalleryAction| {
@@ -2257,7 +2378,12 @@ fn build_item_context_menu(
                 ),
                 cmd(
                     localization.text(MessageId::GALLERY_ACTION_RENAME).to_string(),
-                    GalleryAction::BeginRename { target: RenameTarget::Stack { name: stack.path.clone() } },
+                    GalleryAction::BeginRename {
+                        target: RenameTarget::Stack {
+                            name: stack.path.clone(),
+                            location: active_location.cloned(),
+                        },
+                    },
                 ),
             ];
             if capabilities.show_in_files {
@@ -2269,7 +2395,10 @@ fn build_item_context_menu(
             if stack.has_on_this_device && let Some(label) = move_to_primary_label {
                 actions.push(cmd(
                     label.to_owned(),
-                    GalleryAction::MoveStackToPrimary { name: stack.path.clone() },
+                    GalleryAction::MoveStackToPrimary {
+                        name: stack.path.clone(),
+                        location: active_location.cloned(),
+                    },
                 ));
             }
             ContextMenu {
@@ -2278,7 +2407,10 @@ fn build_item_context_menu(
                     actions,
                     vec![cmd(
                         localization.text(MessageId::GALLERY_ACTION_DELETE).to_string(),
-                        GalleryAction::DeleteStack { name: stack.path.clone() },
+                        GalleryAction::DeleteStack {
+                            name: stack.path.clone(),
+                            location: active_location.cloned(),
+                        },
                     )],
                 ],
             }

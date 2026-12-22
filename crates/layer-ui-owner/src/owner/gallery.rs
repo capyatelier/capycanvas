@@ -1882,54 +1882,62 @@ impl OwnerRuntime {
             }
             GalleryAction::ImportFile { target } => {
                 if self.gallery.state.importables.iter().any(|file| file.id == target) {
-                    self.gallery.state.import_file_prompt = Some(target);
+                    self.gallery.state.open_import_file_prompt(target);
                     self.publish_gallery_snapshot();
                 }
             }
-            GalleryAction::ConfirmImportFile { target } => {
-                if self.gallery.state.import_file_prompt.take().is_some() {
+            GalleryAction::ConfirmImportFile { id, target } => {
+                if self.gallery.state.take_import_file_prompt(id, Some(&target)).is_some() {
+                    self.publish_gallery_snapshot();
+                    self.import_listed_gallery_file(target);
+                }
+            }
+            GalleryAction::CancelImportFile { id } => {
+                if self.gallery.state.take_import_file_prompt(id, None).is_some() {
                     self.publish_gallery_snapshot();
                 }
-                self.import_listed_gallery_file(target);
             }
-            GalleryAction::CancelImportFile => {
-                if self.gallery.state.import_file_prompt.take().is_some() {
+            GalleryAction::ChooseCopyFile { id } => {
+                if self.gallery.state.take_copy_file_prompt(id).is_some() {
+                    self.publish_gallery_snapshot();
+                    if let Some((request, bytes)) = self.gallery.staged_copy.take() {
+                        self.choose_gallery_copy(request, CopySource::Read(bytes));
+                    }
+                }
+            }
+            GalleryAction::CancelCopyFile { id } => {
+                if self.gallery.state.take_copy_file_prompt(id).is_some() {
+                    self.gallery.staged_copy = None;
                     self.publish_gallery_snapshot();
                 }
-            }
-            GalleryAction::ChooseCopyFile => {
-                self.gallery.state.copy_file_prompt = None;
-                self.publish_gallery_snapshot();
-                if let Some((request, bytes)) = self.gallery.staged_copy.take() {
-                    self.choose_gallery_copy(request, CopySource::Read(bytes));
-                }
-            }
-            GalleryAction::CancelCopyFile => {
-                self.gallery.state.copy_file_prompt = None;
-                self.gallery.staged_copy = None;
-                self.publish_gallery_snapshot();
             }
             GalleryAction::BeginRename { target } => {
-                self.gallery.state.begin_rename(target);
-                self.publish_gallery_snapshot();
+                if self.gallery.state.begin_rename(target) {
+                    self.publish_gallery_snapshot();
+                }
             }
-            GalleryAction::EditRename { text } => {
-                self.gallery.state.edit_rename(text, &self.localization);
-                self.publish_gallery_snapshot();
+            GalleryAction::EditRename { id, text } => {
+                if self.gallery.state.edit_rename(id, text, &self.localization) {
+                    self.publish_gallery_snapshot();
+                }
             }
-            GalleryAction::CancelRename => {
-                self.gallery.state.cancel_rename();
-                self.publish_gallery_snapshot();
+            GalleryAction::CancelRename { id } => {
+                if self.gallery.state.cancel_rename(id) {
+                    self.publish_gallery_snapshot();
+                }
             }
-            GalleryAction::CommitRename => self.commit_gallery_rename(false),
-            GalleryAction::CommitRenameOnBlur => self.commit_gallery_rename(true),
+            GalleryAction::CommitRename { id } => self.commit_gallery_rename(id, false),
+            GalleryAction::CommitRenameOnBlur { id } => self.commit_gallery_rename(id, true),
             GalleryAction::Duplicate { targets } => self.duplicate_gallery_targets(targets),
             GalleryAction::Stack { targets, into_stack } => {
                 self.stack_gallery_targets(targets, into_stack);
             }
             GalleryAction::Unstack { targets } => self.unstack_gallery_targets(targets),
             GalleryAction::Delete { targets } => self.delete_gallery_targets(targets),
-            GalleryAction::DeleteStack { name } => {
+            GalleryAction::DeleteStack { name, location } => {
+                if self.gallery.state.active_location != location {
+                    return;
+                }
                 let targets: Vec<GalleryRef> = self
                     .gallery
                     .state
@@ -1951,7 +1959,10 @@ impl OwnerRuntime {
             }
             GalleryAction::EmptyTrash => self.empty_gallery_trash(),
             GalleryAction::MoveToPrimary { targets } => self.move_gallery_targets_to_primary(targets),
-            GalleryAction::MoveStackToPrimary { name } => {
+            GalleryAction::MoveStackToPrimary { name, location } => {
+                if self.gallery.state.active_location != location {
+                    return;
+                }
                 let targets: Vec<GalleryRef> = self
                     .gallery
                     .state
@@ -1987,7 +1998,11 @@ impl OwnerRuntime {
                 self.gallery.state.toggle_select_folder(name);
                 self.publish_gallery_snapshot();
             }
-            GalleryAction::Ungroup { names } => self.ungroup_gallery_folders(names),
+            GalleryAction::Ungroup { names, location } => {
+                if self.gallery.state.active_location == location {
+                    self.ungroup_gallery_folders(names);
+                }
+            }
             GalleryAction::StartSelecting { item } => {
                 self.gallery.state.start_selecting(item);
                 self.publish_gallery_snapshot();
@@ -3874,8 +3889,15 @@ impl OwnerRuntime {
         );
     }
 
-    fn commit_gallery_rename(&mut self, focus_left: bool) {
-        let Some(draft) = self.gallery.state.rename.clone() else {
+    fn commit_gallery_rename(&mut self, id: u64, focus_left: bool) {
+        let Some(draft) = self
+            .gallery
+            .state
+            .rename
+            .as_ref()
+            .filter(|draft| draft.id == id)
+            .cloned()
+        else {
             return;
         };
         let valid = match self
@@ -3914,8 +3936,10 @@ impl OwnerRuntime {
                     GalleryMutation::RenameDrawing { id, new_name: valid },
                 );
             }
-            RenameTarget::Stack { name: old_name } => {
-                let location = self.gallery.state.active_location.clone();
+            RenameTarget::Stack { name: old_name, location } => {
+                if location != self.gallery.state.active_location {
+                    return;
+                }
                 let renamed_stack = Some((location.clone(), old_name.clone(), stack_join(stack_parent(&old_name), &valid)));
                 self.run_gallery_mutation(
                     Vec::new(),
@@ -5099,7 +5123,7 @@ impl OwnerRuntime {
             }
             GalleryDone::ExportCopyRead { request, bytes } => {
                 let FileChooserMode::Save { name } = &request.mode else { return };
-                self.gallery.state.copy_file_prompt = Some(name.clone());
+                self.gallery.state.open_copy_file_prompt(name.clone());
                 self.gallery.staged_copy = Some((request, bytes));
                 self.publish_gallery_snapshot();
             }
@@ -7512,8 +7536,8 @@ mod tests {
 
         fn copied(&self) -> Vec<u8> { std::fs::read(&self.copy).unwrap() }
 
-        fn prompt(&self) -> Option<(GalleryAction, String)> {
-            self.owner.runtime().snapshot.gallery.import_file_prompt.as_ref().map(|prompt| (prompt.confirm.clone(), prompt.message.clone()))
+        fn prompt(&self) -> Option<layer_ui::gallery::GalleryImportFilePromptView> {
+            self.owner.runtime().snapshot.gallery.import_file_prompt.clone()
         }
     }
 
@@ -7543,9 +7567,11 @@ mod tests {
             if choose { copy.chooser.answer(FileChoice::Selected(vec![FileHandle::local(&copy.copy)])); }
             copy.share();
             assert!(settle_until(&mut copy.owner, |owner| owner.runtime().snapshot.gallery.import_file_prompt.is_some()), "the read drawing asks for a location");
-            assert_eq!(copy.prompt(), Some((GalleryAction::ChooseCopyFile, "Orca.capy".into())));
+            let prompt = copy.prompt().unwrap();
+            assert!(matches!(prompt.confirm, GalleryAction::ChooseCopyFile { id } if id > 0));
+            assert_eq!(prompt.message, "Orca.capy");
             assert!(copy.chooser.chooser_requests().is_empty(), "no picker opens without a fresh gesture");
-            let action = if choose { GalleryAction::ChooseCopyFile } else { GalleryAction::CancelCopyFile };
+            let action = if choose { prompt.confirm } else { prompt.cancel };
             copy.owner.dispatch(UiAction::Gallery { action });
             assert!(settle_until(&mut copy.owner, |owner| owner.runtime().snapshot.gallery.import_file_prompt.is_none()));
             assert!(copy.owner.runtime().gallery.staged_copy.is_none(), "the read drawing is released");
@@ -7660,10 +7686,12 @@ mod tests {
                 target: RenameTarget::Drawing(first_ref.clone()),
             },
         });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.rename.is_some()));
+        let rename_id = owner.runtime().gallery.state.rename.as_ref().unwrap().id;
         owner.dispatch(UiAction::Gallery {
-            action: GalleryAction::EditRename { text: "Sunset".into() },
+            action: GalleryAction::EditRename { id: rename_id, text: "Sunset".into() },
         });
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::CommitRename });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CommitRename { id: rename_id } });
         assert!(settle_until(&mut owner, |owner| {
             owner
                 .runtime()
@@ -7867,7 +7895,7 @@ mod tests {
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::StartSelecting { item: studies } });
         assert!(settle_until(&mut owner, |owner| owner.runtime().snapshot.gallery.selected_count == 1));
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::Ungroup { names: vec!["Studies".into()] } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Ungroup { names: vec!["Studies".into()], location: None } });
         assert!(settle_until(&mut owner, |owner| {
             !gallery_dir.join("Studies").exists()
                 && owner.runtime().gallery.state.drawings.iter().all(|d| d.stack.is_none())
@@ -7927,10 +7955,12 @@ mod tests {
         }));
 
         owner.dispatch(UiAction::Gallery {
-            action: GalleryAction::BeginRename { target: RenameTarget::Stack { name: "Studies/Faces".into() } },
+            action: GalleryAction::BeginRename { target: RenameTarget::Stack { name: "Studies/Faces".into(), location: None } },
         });
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::EditRename { text: "Heads".into() } });
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::CommitRename });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.rename.is_some()));
+        let rename_id = owner.runtime().gallery.state.rename.as_ref().unwrap().id;
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EditRename { id: rename_id, text: "Heads".into() } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CommitRename { id: rename_id } });
         assert!(settle_until(&mut owner, |owner| {
             gallery_dir.join("Studies/Heads/Eyes/A.capy").is_file()
                 && !gallery_dir.join("Studies/Faces").exists()
@@ -7938,7 +7968,7 @@ mod tests {
                 && shows(owner, "Studies/Heads/Eyes")
         }));
 
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Studies/Heads".into() } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Studies/Heads".into(), location: None } });
         assert!(settle_until(&mut owner, |owner| {
             !gallery_dir.join("Studies/Heads").exists()
                 && gallery_dir.join("Studies").is_dir()
@@ -12288,7 +12318,10 @@ mod tests {
 
         let source_bytes = std::fs::read(primary.join("Sky.png")).unwrap();
         assert!(owner.session().state().notice.is_none());
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::ConfirmImportFile { target: reference("Broken.png") } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: reference("Broken.png") } });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().snapshot.gallery.import_file_prompt.is_some()));
+        let broken_confirm = owner.runtime().snapshot.gallery.import_file_prompt.as_ref().unwrap().confirm.clone();
+        owner.dispatch(UiAction::Gallery { action: broken_confirm });
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.state.import_progress.is_none() && owner.session().state().notice.is_some()
         }));
@@ -12298,7 +12331,10 @@ mod tests {
         assert!(capy_files_in(&primary).is_empty());
 
         owner.hold_lane("capy-gallery-open", true);
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::ConfirmImportFile { target: reference("Sky.png") } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: reference("Sky.png") } });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().snapshot.gallery.import_file_prompt.is_some()));
+        let sky_confirm = owner.runtime().snapshot.gallery.import_file_prompt.as_ref().unwrap().confirm.clone();
+        owner.dispatch(UiAction::Gallery { action: sky_confirm });
         assert!(settle_until(&mut owner, |owner| owner.runtime().snapshot.gallery.opening == Some(reference("Sky.png"))), "the clicked picture is opening while it imports");
         let sky = reference("Sky.capy");
         assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.drawings.iter().any(|d| d.id == sky && !d.importing)));
@@ -12373,14 +12409,17 @@ mod tests {
         owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: target.clone() } });
         owner.settle(16);
         assert_eq!(owner.runtime().snapshot.gallery.import_file_prompt.as_ref().map(|prompt| prompt.title.as_str()), Some("Import “Harbour.psb”?"), "clicking a file asks before importing it");
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::CancelImportFile });
+        let cancel = owner.runtime().snapshot.gallery.import_file_prompt.as_ref().unwrap().cancel.clone();
+        owner.dispatch(UiAction::Gallery { action: cancel });
         owner.settle(64);
         assert!(owner.runtime().snapshot.gallery.import_file_prompt.is_none());
         assert!(capy_files_in(&studies).is_empty(), "cancelling imports nothing");
         assert_eq!(owner.runtime().gallery.state.screen, ScreenMode::Gallery);
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: target.clone() } });
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::ConfirmImportFile { target: target.clone() } });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().snapshot.gallery.import_file_prompt.is_some()));
+        let confirm = owner.runtime().snapshot.gallery.import_file_prompt.as_ref().unwrap().confirm.clone();
+        owner.dispatch(UiAction::Gallery { action: confirm });
         let harbour = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Studies/Harbour.capy").unwrap() };
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.state.import_progress.is_none()
@@ -15587,16 +15626,16 @@ mod tests {
         let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
         assert!(settle_until(&mut owner, |owner| folder_names(owner) == ["Empty", "Full", "Holds"]));
 
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Empty".into() } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Empty".into(), location: None } });
         assert!(settle_until(&mut owner, |owner| folder_names(owner) == ["Full", "Holds"]));
         assert!(!gallery_dir.join("Empty").exists());
 
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Full".into() } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Full".into(), location: None } });
         assert!(settle_until(&mut owner, |owner| folder_names(owner) == ["Holds"]));
         assert!(!gallery_dir.join("Full").exists());
         assert_eq!(owner.runtime().gallery.state.trash_count(), 1);
 
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Holds".into() } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Holds".into(), location: None } });
         assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.mutations_in_flight == 0));
         owner.settle(64);
         assert_eq!(folder_names(&owner), ["Holds"]);
@@ -15646,39 +15685,43 @@ mod tests {
         let drawing = |owner: &OwnerFixture, name: &str| {
             owner.runtime().gallery.state.drawings.iter().find(|d| d.name == name).map(|d| d.id.clone())
         };
-        let rename_with = |owner: &mut OwnerFixture, from: &str, text: &str, action: GalleryAction| {
+        let rename_with = |owner: &mut OwnerFixture, from: &str, text: &str, finish: fn(u64) -> GalleryAction| {
             let target = RenameTarget::Drawing(drawing(owner, from).unwrap());
             owner.dispatch(UiAction::Gallery { action: GalleryAction::BeginRename { target } });
-            owner.dispatch(UiAction::Gallery { action: GalleryAction::EditRename { text: text.into() } });
+            assert!(settle_until(owner, |owner| owner.runtime().gallery.state.rename.is_some()));
+            let id = owner.runtime().gallery.state.rename.as_ref().unwrap().id;
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::EditRename { id, text: text.into() } });
             assert!(settle_until(owner, |owner| {
                 owner.runtime().gallery.state.rename.as_ref().is_some_and(|draft| draft.text == text)
             }));
-            owner.dispatch(UiAction::Gallery { action });
+            owner.dispatch(UiAction::Gallery { action: finish(id) });
             assert!(settle_until(owner, |owner| {
                 owner.runtime().gallery.state.rename.is_none() && owner.runtime().gallery.mutations_in_flight == 0
             }));
         };
 
-        rename_with(&mut owner, "Alpha", "Gamma", GalleryAction::CommitRenameOnBlur);
+        rename_with(&mut owner, "Alpha", "Gamma", |id| GalleryAction::CommitRenameOnBlur { id });
         assert!(settle_until(&mut owner, |owner| drawing(owner, "Gamma").is_some()));
         assert!(gallery_dir.join("Gamma.capy").is_file() && !gallery_dir.join("Alpha.capy").exists());
 
-        rename_with(&mut owner, "Gamma", "Beta", GalleryAction::CommitRenameOnBlur);
+        rename_with(&mut owner, "Gamma", "Beta", |id| GalleryAction::CommitRenameOnBlur { id });
         assert!(gallery_dir.join("Gamma.capy").is_file());
         let notice = owner.session().state().notice.as_ref().map(|notice| notice.text.clone());
         assert!(notice.is_some_and(|text| !text.is_empty()), "the taken name is reported as a notice");
 
         let notice_id = owner.session().state().notice.as_ref().map(|notice| notice.id);
-        rename_with(&mut owner, "Gamma", "Gamma", GalleryAction::CommitRenameOnBlur);
+        rename_with(&mut owner, "Gamma", "Gamma", |id| GalleryAction::CommitRenameOnBlur { id });
         assert_eq!(owner.session().state().notice.as_ref().map(|notice| notice.id), notice_id, "an unchanged name does nothing");
 
-        rename_with(&mut owner, "Gamma", "Delta", GalleryAction::CancelRename);
+        rename_with(&mut owner, "Gamma", "Delta", |id| GalleryAction::CancelRename { id });
         assert!(gallery_dir.join("Gamma.capy").is_file() && !gallery_dir.join("Delta.capy").exists());
 
         let target = RenameTarget::Drawing(drawing(&owner, "Gamma").unwrap());
         owner.dispatch(UiAction::Gallery { action: GalleryAction::BeginRename { target } });
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::EditRename { text: "Beta".into() } });
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::CommitRename });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.rename.is_some()));
+        let id = owner.runtime().gallery.state.rename.as_ref().unwrap().id;
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EditRename { id, text: "Beta".into() } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CommitRename { id } });
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.state.rename.as_ref().is_some_and(|draft| draft.error.is_some())
         }));
@@ -16886,5 +16929,300 @@ mod tests {
             drop(relaunched);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn stale_gallery_rename_actions_do_not_rename_another_drawing_or_reopened_rename_on_disk() {
+        let (dir, roots) = temp_roots("steer23-g5-rename");
+        let gallery_dir = roots.fallback_gallery();
+        std::fs::create_dir_all(&gallery_dir).unwrap();
+        write_blank_capy(&gallery_dir.join("Alpha.capy"));
+        write_blank_capy(&gallery_dir.join("Beta.capy"));
+        let mut owner = OwnerFixture::with_gallery(
+            [1200, 800],
+            roots.clone(),
+            crate::capy_app::default_gallery_backend(&roots).unwrap(),
+        );
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+                && owner.runtime().gallery.state.drawings.len() == 2
+        }));
+        owner.settle(32);
+        let drawing = |owner: &OwnerFixture, name: &str| {
+            owner.runtime().gallery.state.drawings.iter().find(|d| d.name == name).map(|d| d.id.clone())
+        };
+        let alpha = drawing(&owner, "Alpha").unwrap();
+        let beta = drawing(&owner, "Beta").unwrap();
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::BeginRename { target: RenameTarget::Drawing(alpha.clone()) },
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().snapshot.gallery.rename.as_ref().is_some_and(|r| r.target == RenameTarget::Drawing(alpha.clone()))
+        }));
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        host.set_accessibility_active(true);
+        let snap1 = owner.runtime().shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        host.update_snapshot(snap1, 1);
+        let _ = host.build_scene([1200.0, 800.0], 1.0, Some(false), 1);
+
+        let key = |keysym: u32, utf8: &str| ctk::KeyPress {
+            keysym,
+            utf8: utf8.into(),
+            modifiers: ctk::KeyModifiers::default(),
+        };
+        let ui_actions = |out: layer_ui_app::UiEventOutcome| -> Vec<UiAction> {
+            out.ops
+                .into_iter()
+                .filter_map(|op| match op {
+                    layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(action)) => Some(action),
+                    _ => None,
+                })
+                .collect()
+        };
+        let stale_edit = ui_actions(host.key_event(&key(0x0041, "FromAlpha"), 2));
+        let stale_commit = ui_actions(host.key_event(&key(ctk::text_edit::KEYSYM_RETURN, ""), 3));
+        let stale_cancel = ui_actions(host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE, ""), 4));
+        let stale_blur = ui_actions(host.dispatch_pointer(ctk::PointerEvent::mouse(
+            ctk::MouseButton::Primary,
+            ctk::PointerPhase::Down,
+            [1160.0, 760.0],
+            [1200.0, 800.0],
+            5,
+        )));
+        assert!(!stale_edit.is_empty() && !stale_blur.is_empty() && !stale_commit.is_empty() && !stale_cancel.is_empty());
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::BeginRename { target: RenameTarget::Drawing(beta.clone()) },
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.rename.as_ref().is_some_and(|r| r.target == RenameTarget::Drawing(beta.clone()))
+        }));
+
+        for action in stale_edit.iter().chain(&stale_blur).chain(&stale_commit).chain(&stale_cancel) {
+            owner.dispatch(action.clone());
+        }
+        owner.settle(32);
+
+        let beta_exists = gallery_dir.join("Beta.capy").is_file();
+        let wrong_exists = gallery_dir.join("FromAlpha.capy").is_file();
+        let beta_draft = owner.runtime().gallery.state.rename.clone();
+        assert!(
+            beta_exists && !wrong_exists,
+            "stale Alpha rename actions renamed Beta on disk: beta_exists={beta_exists}, wrong_exists={wrong_exists}"
+        );
+        assert_eq!(beta_draft.as_ref().map(|d| &d.target), Some(&RenameTarget::Drawing(beta)));
+        assert_eq!(beta_draft.as_ref().map(|d| d.text.as_str()), Some("Beta"));
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::BeginRename { target: RenameTarget::Drawing(alpha.clone()) },
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.rename.as_ref().is_some_and(|r| r.target == RenameTarget::Drawing(alpha.clone()))
+        }));
+        for action in stale_edit.iter().chain(&stale_commit) {
+            owner.dispatch(action.clone());
+        }
+        owner.settle(32);
+
+        let alpha_exists = gallery_dir.join("Alpha.capy").is_file();
+        let reopened_wrong = gallery_dir.join("FromAlpha.capy").is_file();
+        let alpha_draft = owner.runtime().gallery.state.rename.clone();
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            alpha_exists && !reopened_wrong,
+            "stale rename #1 actions renamed reopened Alpha #2: alpha_exists={alpha_exists}, wrong_exists={reopened_wrong}"
+        );
+        assert_eq!(alpha_draft.as_ref().map(|d| d.text.as_str()), Some("Alpha"));
+    }
+
+    #[test]
+    fn stale_stack_actions_after_location_switch_do_not_delete_or_ungroup_wrong_location_on_disk() {
+        let (dir, roots) = temp_roots("steer23-g5-stack-location");
+        let primary = dir.join("documents");
+        let added = dir.join("client-work");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(primary.join("Studies")).unwrap();
+        std::fs::create_dir_all(added.join("Studies")).unwrap();
+        write_blank_capy(&primary.join("Studies").join("PrimaryPiece.capy"));
+        write_blank_capy(&added.join("Studies").join("ClientPiece.capy"));
+
+        let added_id = FolderId("added-client".into());
+        let backend = Arc::new(layer_host::gallery::NativeGalleryBackend::new(
+            vec![
+                layer_host::gallery::GalleryFolderRoot {
+                    id: FolderId::primary(),
+                    role: layer_ui::gallery::FolderRole::Primary,
+                    kind: layer_ui::gallery::GalleryFolderKind::Documents { folder_name: None },
+                    path: primary.clone(),
+                    access_override: None,
+                },
+                layer_host::gallery::GalleryFolderRoot {
+                    id: added_id.clone(),
+                    role: layer_ui::gallery::FolderRole::Custom,
+                    kind: layer_ui::gallery::GalleryFolderKind::Added {
+                        label: "Client Work".into(),
+                        place: None,
+                    },
+                    path: added.clone(),
+                    access_override: None,
+                },
+                layer_host::gallery::GalleryFolderRoot {
+                    id: FolderId::fallback(),
+                    role: layer_ui::gallery::FolderRole::Fallback,
+                    kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+                    path: fallback,
+                    access_override: None,
+                },
+            ],
+            layer_host::gallery::ThumbnailCache::new(cache),
+        ));
+
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend);
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+                && owner.runtime().gallery.state.drawings.len() == 2
+        }));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().snapshot.gallery.active_location.is_none()
+        }));
+
+        let primary_menu = {
+            let gallery = &owner.runtime().snapshot.gallery;
+            let stack_idx = gallery
+                .items
+                .iter()
+                .position(|item| matches!(item, layer_ui::gallery::GalleryItem::Stack(s) if s.path == "Studies"))
+                .unwrap();
+            gallery
+                .item_context_menu(stack_idx, layer_ui::Platform::Gtk, owner.session().localization())
+                .unwrap()
+        };
+        let stale_delete_stack = primary_menu
+            .sections
+            .iter()
+            .flatten()
+            .filter_map(|item| item.action.clone())
+            .find(|a| matches!(a, UiAction::Gallery { action: GalleryAction::DeleteStack { .. } }))
+            .unwrap();
+        let stale_rename_stack = primary_menu
+            .sections
+            .iter()
+            .flatten()
+            .filter_map(|item| item.action.clone())
+            .find(|a| matches!(a, UiAction::Gallery { action: GalleryAction::BeginRename { target: RenameTarget::Stack { .. } } }))
+            .unwrap();
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::SelectLocation { folder: Some(added_id.clone()) },
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.active_location.as_ref() == Some(&added_id)
+        }));
+
+        owner.dispatch(stale_rename_stack);
+        owner.settle(16);
+        let opened_wrong_rename = owner.runtime().gallery.state.rename.is_some();
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::Ungroup { names: vec!["Studies".into()], location: None },
+        });
+        owner.dispatch(stale_delete_stack);
+        owner.settle(48);
+        let client_piece_exists = added.join("Studies").join("ClientPiece.capy").is_file();
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!opened_wrong_rename, "stale Primary BeginRename(Studies) opened rename in Client Work");
+        assert!(client_piece_exists, "stale Primary DeleteStack/Ungroup(Studies) mutated Client Work/Studies/ClientPiece.capy on disk");
+    }
+
+    #[test]
+    fn stale_gallery_import_and_copy_prompts_do_not_double_import_or_close_newer_prompt() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("steer23-g5-prompts");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        std::fs::create_dir_all(&primary).unwrap();
+        let pixels: Vec<u8> = (0..16 * 16).flat_map(|_| [40u8, 120, 200, 255]).collect();
+        let preview = Preview::from_rgba([16, 16], pixels.into()).unwrap();
+        let png = preview.encoded();
+        std::fs::write(primary.join("One.png"), png.as_ref()).unwrap();
+        std::fs::write(primary.join("Two.png"), png.as_ref()).unwrap();
+
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &fallback, &roots.thumbnails(), true),
+        );
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.importables.len() == 2));
+
+        let ref_for = |name: &str| GalleryRef {
+            folder: FolderId::primary(),
+            entry: GalleryEntryId::new(name).unwrap(),
+        };
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: ref_for("One.png") } });
+        assert!(settle_until(&mut owner, |o| o.runtime().snapshot.gallery.import_file_prompt.is_some()));
+        let prompt1 = owner.runtime().snapshot.gallery.import_file_prompt.clone().unwrap();
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: ref_for("Two.png") } });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.import_file_prompt.as_ref() == Some(&ref_for("Two.png"))
+        }));
+        let prompt2 = owner.runtime().snapshot.gallery.import_file_prompt.clone().unwrap();
+
+        owner.dispatch(UiAction::Gallery { action: prompt1.cancel });
+        owner.settle(16);
+        assert_eq!(
+            owner.runtime().gallery.state.import_file_prompt.as_ref(),
+            Some(&ref_for("Two.png")),
+            "stale CancelImportFile from One.png closed Two.png prompt"
+        );
+
+        owner.dispatch(UiAction::Gallery { action: prompt2.confirm.clone() });
+        owner.dispatch(UiAction::Gallery { action: prompt2.confirm });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.import_progress.is_none()
+                && o.runtime().gallery.state.screen == ScreenMode::Canvas
+        }));
+        owner.settle(48);
+        let imported = capy_files_in(&primary);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            imported,
+            vec![primary.join("Two.capy")],
+            "double-tapped ConfirmImportFile imported duplicate files on disk: {imported:?}"
+        );
+
+        let mut copy = GalleryCopy::new(b"CAPY-COPY", true);
+        copy.chooser.set_user_activation(false);
+        copy.chooser.answer(FileChoice::Selected(vec![FileHandle::local(&copy.copy)]));
+        copy.share();
+        assert!(settle_until(&mut copy.owner, |o| o.runtime().snapshot.gallery.import_file_prompt.is_some()));
+        let copy_prompt_1 = copy.prompt().unwrap();
+
+        copy.share();
+        assert!(settle_until(&mut copy.owner, |o| {
+            o.runtime().snapshot.gallery.import_file_prompt.as_ref().is_some_and(|p| p.confirm != copy_prompt_1.confirm)
+        }));
+        let copy_prompt_2 = copy.prompt().unwrap();
+
+        copy.owner.dispatch(UiAction::Gallery { action: copy_prompt_1.cancel });
+        copy.owner.dispatch(UiAction::Gallery { action: copy_prompt_1.confirm });
+        copy.owner.settle(24);
+        assert!(copy.owner.runtime().snapshot.gallery.import_file_prompt.is_some());
+        assert!(copy.chooser.chooser_requests().is_empty());
+
+        copy.owner.dispatch(UiAction::Gallery { action: copy_prompt_2.confirm });
+        assert!(settle_until(&mut copy.owner, |_| std::fs::read(&copy.copy).is_ok_and(|bytes| bytes == b"CAPY-COPY")));
+        assert_eq!(copy.chooser.chooser_requests().len(), 1);
     }
 }

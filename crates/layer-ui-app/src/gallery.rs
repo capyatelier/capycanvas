@@ -363,7 +363,11 @@ pub(crate) fn sync_rename(state: &mut HostState, gallery: &GalleryView, scale: f
     match gallery.rename.as_ref() {
         Some(draft) => {
             state.gallery_rename.set_scale(scale);
-            if state.gallery_rename_target.as_ref() != Some(&draft.target) || !state.gallery_rename.is_open() {
+            if state.gallery_rename_id != Some(draft.id)
+                || state.gallery_rename_target.as_ref() != Some(&draft.target)
+                || !state.gallery_rename.is_open()
+            {
+                state.gallery_rename_id = Some(draft.id);
                 state.gallery_rename_target = Some(draft.target.clone());
                 let node = GalleryPart::RenameField.node();
                 state.gallery_rename.set_node(node);
@@ -376,6 +380,7 @@ pub(crate) fn sync_rename(state: &mut HostState, gallery: &GalleryView, scale: f
             if state.gallery_rename.is_open() {
                 state.gallery_rename.close();
             }
+            state.gallery_rename_id = None;
             state.gallery_rename_target = None;
             None
         }
@@ -462,7 +467,7 @@ fn rename_index_for(gallery: &GalleryView) -> Option<usize> {
     let draft = gallery.rename.as_ref()?;
     gallery.items.iter().position(|item| match (&draft.target, item) {
         (RenameTarget::Drawing(target), GalleryItem::Drawing(d)) => &d.id == target,
-        (RenameTarget::Stack { name }, GalleryItem::Stack(s)) => &s.path == name,
+        (RenameTarget::Stack { name, .. }, GalleryItem::Stack(s)) => &s.path == name,
         _ => false,
     })
 }
@@ -874,8 +879,9 @@ impl GalleryScreenComponent {
             && (part == Some(GalleryPart::RenameField) || ctx.state().gallery_rename.is_selecting())
         {
             let over = part == Some(GalleryPart::RenameField);
+            let rename_id = ctx.state().gallery_rename_id;
             let update = ctx.state_mut().gallery_rename.pointer(event, over);
-            return self.translate_rename_update(update);
+            return self.translate_rename_update(rename_id, update);
         }
         if let Some(update) = handle_sidebar_resize(ctx, part, event) {
             return update;
@@ -1231,9 +1237,10 @@ impl GalleryScreenComponent {
                 into_stack: None,
             }),
             GalleryPart::BulkMoveToPrimary => action_update(GalleryAction::MoveToPrimary { targets: selected_targets(gallery) }),
-            GalleryPart::BulkUngroup => {
-                action_update(GalleryAction::Ungroup { names: gallery.selected_folders.iter().cloned().collect() })
-            }
+            GalleryPart::BulkUngroup => action_update(GalleryAction::Ungroup {
+                names: gallery.selected_folders.iter().cloned().collect(),
+                location: gallery.active_location.clone(),
+            }),
             GalleryPart::BulkDelete => {
                 let targets = selected_targets(gallery);
                 if matches!(gallery.route, GalleryRoute::Trash) {
@@ -1256,7 +1263,10 @@ impl GalleryScreenComponent {
                         target: RenameTarget::Drawing(d.id.clone()),
                     }),
                     Some(GalleryItem::Stack(s)) => action_update(GalleryAction::BeginRename {
-                        target: RenameTarget::Stack { name: s.path.clone() },
+                        target: RenameTarget::Stack {
+                            name: s.path.clone(),
+                            location: gallery.active_location.clone(),
+                        },
                     }),
                     _ => Update::consumed(),
                 }
@@ -1426,8 +1436,9 @@ impl GalleryScreenComponent {
 
     pub(crate) fn handle_key(&mut self, ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppIntent> {
         if ctx.state().gallery_rename.is_open() {
+            let rename_id = ctx.state().gallery_rename_id;
             let update = ctx.state_mut().gallery_rename.key(key);
-            return self.translate_rename_update(update);
+            return self.translate_rename_update(rename_id, update);
         }
         let Some(snap) = ctx.state().snapshot.clone() else { return Update::ignored() };
         let gallery = &snap.gallery;
@@ -1507,7 +1518,10 @@ impl GalleryScreenComponent {
                     target: RenameTarget::Drawing(d.id.clone()),
                 }),
                 Some(GalleryItem::Stack(s)) => action_update(GalleryAction::BeginRename {
-                    target: RenameTarget::Stack { name: s.path.clone() },
+                    target: RenameTarget::Stack {
+                        name: s.path.clone(),
+                        location: gallery.active_location.clone(),
+                    },
                 }),
                 _ => Update::ignored(),
             },
@@ -1519,9 +1533,10 @@ impl GalleryScreenComponent {
                         action_update(GalleryAction::Delete { targets: vec![d.id.clone()] })
                     }
                 }
-                Some(GalleryItem::Stack(s)) => {
-                    action_update(GalleryAction::DeleteStack { name: s.path.clone() })
-                }
+                Some(GalleryItem::Stack(s)) => action_update(GalleryAction::DeleteStack {
+                    name: s.path.clone(),
+                    location: gallery.active_location.clone(),
+                }),
                 _ => Update::ignored(),
             },
             _ => Update::ignored(),
@@ -1532,16 +1547,18 @@ impl GalleryScreenComponent {
         if !ctx.state().gallery_rename.is_open() {
             return Update::ignored();
         }
+        let rename_id = ctx.state().gallery_rename_id;
         let update = ctx.state_mut().gallery_rename.ime(ime);
-        self.translate_rename_update(update)
+        self.translate_rename_update(rename_id, update)
     }
 
     pub(crate) fn handle_focus_lost(&mut self, ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) -> Update<AppIntent> {
         if !ctx.state().gallery_rename.is_open() {
             return Update::ignored();
         }
+        let rename_id = ctx.state().gallery_rename_id;
         let update = ctx.state_mut().gallery_rename.blur(node);
-        self.translate_rename_update(update)
+        self.translate_rename_update(rename_id, update)
     }
 
     pub(crate) fn accessibility_action(
@@ -1613,12 +1630,15 @@ impl GalleryScreenComponent {
         self.focused_index.filter(|&index| index < count)
     }
 
-    fn translate_rename_update(&mut self, update: Update<TextFieldEvent>) -> Update<AppIntent> {
+    fn translate_rename_update(&mut self, id: Option<u64>, update: Update<TextFieldEvent>) -> Update<AppIntent> {
+        let Some(id) = id else {
+            return update.flat_map(|_| Update::ignored());
+        };
         update.flat_map(|event| match event {
-            TextFieldEvent::Edited(text) => action_update(GalleryAction::EditRename { text }),
-            TextFieldEvent::Submitted(_) => action_update(GalleryAction::CommitRename),
-            TextFieldEvent::Blurred(_) => action_update(GalleryAction::CommitRenameOnBlur),
-            TextFieldEvent::Cancelled => action_update(GalleryAction::CancelRename),
+            TextFieldEvent::Edited(text) => action_update(GalleryAction::EditRename { id, text }),
+            TextFieldEvent::Submitted(_) => action_update(GalleryAction::CommitRename { id }),
+            TextFieldEvent::Blurred(_) => action_update(GalleryAction::CommitRenameOnBlur { id }),
+            TextFieldEvent::Cancelled => action_update(GalleryAction::CancelRename { id }),
         })
     }
 }
@@ -3899,8 +3919,8 @@ mod tests {
             assert_eq!(host.screen_switch().hero_key(), None, "the click asks before importing");
             let prompt = layer_ui::gallery::GalleryImportFilePromptView {
                 dialog: layer_ui::DialogIntent::alert(),
-                confirm: GalleryAction::ConfirmImportFile { target: sky.clone() },
-                cancel: GalleryAction::CancelImportFile,
+                confirm: GalleryAction::ConfirmImportFile { id: 1, target: sky.clone() },
+                cancel: GalleryAction::CancelImportFile { id: 1 },
                 title: "Import “Sky.png”?".into(),
                 message: "This converts the file to Capy Canvas format. The original file won’t change.".into(),
                 confirm_label: "Import".into(),
@@ -3909,7 +3929,7 @@ mod tests {
             owner_answers(&mut host, &base, GalleryView { import_file_prompt: Some(prompt), ..gallery.clone() }, tap_at);
             let _ = host.build_scene(viewport, 1.0, Some(true), tap_at);
             let out = host.key_event(&key(KEYSYM_RETURN), tap_at);
-            assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::ConfirmImportFile { target: sky.clone() }]);
+            assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::ConfirmImportFile { id: 1, target: sky.clone() }]);
             owner_answers(&mut host, &base, importing.clone(), tap_at);
             assert_eq!(host.screen_switch().hero_key(), Some(sky_key), "confirming the import starts the flight");
             assert_eq!(host.transition_hero_whole(), Some(sky_thumb), "the flight carries the picture");
@@ -4045,6 +4065,7 @@ mod tests {
             route: GalleryRoute::Root,
             items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
             rename: Some(layer_ui::gallery::GalleryRenameDraft {
+                id: 7,
                 target: RenameTarget::Drawing(sample_ref("Alpha")),
                 text: "Alpha".into(),
                 error: None,
@@ -4062,15 +4083,46 @@ mod tests {
         let (mut host, viewport) = rename_host();
         let outside = [viewport[0] - 40.0, viewport[1] - 40.0];
         let click = host.pointer_click(outside, viewport, 2_000_000_000);
-        assert_eq!(gallery_actions(&click.ops), vec![GalleryAction::CommitRenameOnBlur]);
+        assert_eq!(gallery_actions(&click.ops), vec![GalleryAction::CommitRenameOnBlur { id: 7 }]);
 
         let (mut host, _) = rename_host();
         let enter = host.key_event(&key(KEYSYM_RETURN), 2_000_000_000);
-        assert_eq!(gallery_actions(&enter.ops), vec![GalleryAction::CommitRename]);
+        assert_eq!(gallery_actions(&enter.ops), vec![GalleryAction::CommitRename { id: 7 }]);
 
         let (mut host, _) = rename_host();
         let escape = host.key_event(&key(KEYSYM_ESCAPE), 2_000_000_000);
-        assert_eq!(gallery_actions(&escape.ops), vec![GalleryAction::CancelRename]);
+        assert_eq!(gallery_actions(&escape.ops), vec![GalleryAction::CancelRename { id: 7 }]);
+    }
+
+    #[test]
+    fn inline_rename_resets_field_and_stamps_new_id_when_same_target_reopens() {
+        let (mut host, viewport) = rename_host();
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        let typed = host.key_event(
+            &KeyPress { keysym: 0x0058, utf8: "Draft".into(), modifiers: KeyModifiers::default() },
+            2_000_000_000,
+        );
+        assert_eq!(
+            gallery_actions(&typed.ops),
+            vec![GalleryAction::EditRename { id: 7, text: "Draft".into() }]
+        );
+        let reopened = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            rename: Some(layer_ui::gallery::GalleryRenameDraft {
+                id: 8,
+                target: RenameTarget::Drawing(sample_ref("Alpha")),
+                text: "Alpha".into(),
+                error: None,
+            }),
+            ..GalleryView::default()
+        };
+        host.update_snapshot(gallery_snapshot(&base, reopened), 3_000_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 3_000_000_000);
+        let enter = host.key_event(&key(KEYSYM_RETURN), 4_000_000_000);
+        assert_eq!(gallery_actions(&enter.ops), vec![GalleryAction::CommitRename { id: 8 }]);
     }
 
     fn studies_stack(count: usize) -> GalleryItem {
@@ -4349,7 +4401,7 @@ mod tests {
         );
         assert_eq!(
             click(&mut host, rect_center(folder_name)),
-            vec![GalleryAction::BeginRename { target: RenameTarget::Stack { name: "Studies".into() } }]
+            vec![GalleryAction::BeginRename { target: RenameTarget::Stack { name: "Studies".into(), location: None } }]
         );
         let size_line = [name.x + name.width * 0.5, name.max_y() + 8.0];
         assert!(click(&mut host, size_line).is_empty(), "the size line does nothing");
@@ -4810,7 +4862,7 @@ mod tests {
             let mut contact = Contact::new(source, viewport);
             contact.send(&mut host, ctk::PointerPhase::Down, ungroup);
             contact.send(&mut host, ctk::PointerPhase::Up, ungroup);
-            assert_eq!(contact.actions, vec![GalleryAction::Ungroup { names: vec!["Studies".into()] }], "{source:?}");
+            assert_eq!(contact.actions, vec![GalleryAction::Ungroup { names: vec!["Studies".into()], location: None }], "{source:?}");
 
             let last = rect_center(gallery_part_rect(&host, GalleryPart::Item(4)));
             let mut contact = Contact::new(source, viewport);

@@ -355,6 +355,7 @@ pub(crate) struct HostState {
     pub(crate) gallery_sidebar_scroll: ScrollView,
     pub(crate) gallery_sidebar_expanded: crate::gallery::SidebarExpansion,
     pub(crate) gallery_rename: TextField,
+    pub(crate) gallery_rename_id: Option<u64>,
     pub(crate) gallery_rename_target: Option<layer_ui::gallery::RenameTarget>,
     pub(crate) gallery_thumbs: HashMap<u64, (u64, u64, [u32; 2])>,
     pub(crate) gallery_live_textures: HashMap<u64, u64>,
@@ -444,6 +445,7 @@ impl HostState {
             gallery_sidebar_scroll: ScrollView::new(layer_ui_kit::components::gallery::gallery_sidebar_scroll_key()),
             gallery_sidebar_expanded: HashMap::new(),
             gallery_rename: TextField::new(ctk::TextFieldKind::Text),
+            gallery_rename_id: None,
             gallery_rename_target: None,
             gallery_thumbs: HashMap::new(),
             gallery_live_textures: HashMap::new(),
@@ -2046,10 +2048,14 @@ impl WorkspaceHost {
             if let Some(out) = self.route_key(ComponentKey::Gallery, &esc, phase, now_ns) {
                 return Some(out);
             }
-            return Some(UiEventOutcome {
-                ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CancelRename }))],
-                consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
-            });
+            if let Some(id) = self.state.gallery_rename_id {
+                return Some(UiEventOutcome {
+                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery {
+                        action: layer_ui::gallery::GalleryAction::CancelRename { id },
+                    }))],
+                    consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                });
+            }
         }
         if is_escape && let Some(owner) = focused && !priority.contains(&focused)
             && let Some(out) = self.route_key(owner, &esc, phase, now_ns)
@@ -2745,7 +2751,7 @@ impl WorkspaceHost {
                         action: action @ (layer_ui::gallery::GalleryAction::OpenDrawing { .. } | layer_ui::gallery::GalleryAction::ConfirmImportFile { .. }),
                     })) => {
                         let ack_floor = self.ack_floor(out);
-                        if let layer_ui::gallery::GalleryAction::OpenDrawing { target } | layer_ui::gallery::GalleryAction::ConfirmImportFile { target } = &action {
+                        if let layer_ui::gallery::GalleryAction::OpenDrawing { target } | layer_ui::gallery::GalleryAction::ConfirmImportFile { target, .. } = &action {
                             let press_scale = self.components.press_scale_at(
                                 &crate::hit::ComponentKey::Gallery,
                                 ("gallery-item", crate::textures::gallery_thumb_key(target)),

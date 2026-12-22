@@ -1830,3 +1830,62 @@ fn returning_from_a_drawing_shows_its_folder_or_the_nearest_one_left() {
     state.return_to_drawing_folder(&at("Studies/Sky.capy"));
     assert_eq!(state.route, GalleryRoute::Root, "entering the gallery any other way keeps the last view");
 }
+
+#[test]
+fn gallery_rename_and_prompt_ids_drop_stale_edits_and_cancels() {
+    let en = Localizer::shared(UiLanguage::English);
+    let home = FolderId::primary();
+    let other = FolderId("added-work".into());
+    let alpha = GalleryRef { folder: home.clone(), entry: GalleryEntryId::new("Alpha.capy").unwrap() };
+    let beta = GalleryRef { folder: home.clone(), entry: GalleryEntryId::new("Beta.capy").unwrap() };
+    let one = GalleryRef { folder: home.clone(), entry: GalleryEntryId::new("One.png").unwrap() };
+    let two = GalleryRef { folder: home.clone(), entry: GalleryEntryId::new("Two.png").unwrap() };
+    let mut state = GalleryState {
+        screen: ScreenMode::Gallery,
+        route: GalleryRoute::Root,
+        active_location: Some(other),
+        drawings: vec![
+            drawing(home.clone(), "Alpha.capy", "Alpha", None, 100),
+            drawing(home.clone(), "Beta.capy", "Beta", None, 90),
+        ],
+        importables: vec![importable("One.png", None, 50), importable("Two.png", None, 40)],
+        ..Default::default()
+    };
+
+    assert!(!state.begin_rename(RenameTarget::Stack { name: "Studies".into(), location: None }));
+    assert!(state.rename.is_none());
+
+    assert!(state.begin_rename(RenameTarget::Drawing(alpha.clone())));
+    let id1 = state.rename.as_ref().unwrap().id;
+    assert!(state.begin_rename(RenameTarget::Drawing(beta)));
+    let id2 = state.rename.as_ref().unwrap().id;
+    assert_ne!(id1, id2);
+    assert!(!state.edit_rename(id1, "Wrong".into(), &en));
+    assert!(!state.cancel_rename(id1));
+    assert_eq!(state.rename.as_ref().map(|d| d.text.as_str()), Some("Beta"));
+    assert!(state.edit_rename(id2, "RenamedBeta".into(), &en));
+    assert_eq!(state.rename.as_ref().map(|d| d.text.as_str()), Some("RenamedBeta"));
+    assert!(state.cancel_rename(id2));
+    assert!(state.rename.is_none());
+
+    assert!(state.begin_rename(RenameTarget::Drawing(alpha)));
+    let id3 = state.rename.as_ref().unwrap().id;
+    assert_ne!(id3, id1);
+    assert!(!state.edit_rename(id1, "OldAlpha".into(), &en));
+
+    let p1 = state.open_import_file_prompt(one.clone());
+    let p2 = state.open_import_file_prompt(two.clone());
+    assert_ne!(p1, p2);
+    assert!(state.take_import_file_prompt(p1, None).is_none());
+    assert!(state.take_import_file_prompt(p1, Some(&one)).is_none());
+    assert!(state.take_import_file_prompt(p2, Some(&one)).is_none());
+    assert_eq!(state.take_import_file_prompt(p2, Some(&two)), Some(two));
+    assert!(state.take_import_file_prompt(p2, None).is_none());
+
+    let c1 = state.open_copy_file_prompt("A.capy".into());
+    let c2 = state.open_copy_file_prompt("B.capy".into());
+    assert_ne!(c1, c2);
+    assert!(state.take_copy_file_prompt(c1).is_none());
+    assert_eq!(state.take_copy_file_prompt(c2).as_deref(), Some("B.capy"));
+    assert!(state.take_copy_file_prompt(c2).is_none());
+}
