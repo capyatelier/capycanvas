@@ -355,10 +355,33 @@ pub(crate) fn sync_phone_timers(components: &mut Components<CapyComponent>, stat
 type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, u32, CapyTheme);
 
 pub(crate) struct ClosingDocument {
-    pub(crate) shown: Arc<layer_ui::snapshot::DocumentSnapshot>,
-    pub(crate) shown_controls: layer_ui::ControlOffers,
-    pub(crate) latest: Arc<layer_ui::snapshot::DocumentSnapshot>,
-    pub(crate) latest_controls: layer_ui::ControlOffers,
+    pub(crate) shown: Arc<UiSnapshot>,
+    pub(crate) latest: Arc<UiSnapshot>,
+}
+
+impl ClosingDocument {
+    pub(crate) fn overlay_live(&mut self, next: Arc<UiSnapshot>) -> Arc<UiSnapshot> {
+        self.latest = next;
+        let mut presented = (*self.shown).clone();
+        presented.revision = self.latest.revision;
+        presented.change = self.latest.change;
+        presented.acked_action_seq = self.latest.acked_action_seq;
+        presented.workspace_ready = self.latest.workspace_ready;
+        presented.fullscreen = self.latest.fullscreen;
+        presented.settings_open = self.latest.settings_open;
+        presented.gallery = self.latest.gallery.clone();
+        presented.host = self.latest.host.clone();
+        presented.settings = self.latest.settings.clone();
+        presented.launch = self.latest.launch;
+        presented.system_bars = self.latest.system_bars;
+        presented.phone_edge_mask = self.latest.phone_edge_mask;
+        presented.phone_android_exclusions = self.latest.phone_android_exclusions.clone();
+        presented.command_search = self.latest.command_search.clone();
+        presented.preferences = self.latest.preferences.clone();
+        presented.progress = self.latest.progress.clone();
+        presented.application_menus = self.latest.application_menus.clone();
+        Arc::new(presented)
+    }
 }
 
 pub(crate) struct HostState {

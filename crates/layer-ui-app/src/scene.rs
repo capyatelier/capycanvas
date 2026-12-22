@@ -804,16 +804,12 @@ pub(crate) fn update_snapshot(
         let closes_last = state.gallery_screen_last == Some(layer_ui::gallery::ScreenMode::Canvas) && next.gallery.active_drawing.is_none();
         state.closing_document = state.snapshot.as_ref().filter(|prev| closes_last && prev.gallery.active_drawing.is_some())
             .map(|prev| Box::new(crate::host::ClosingDocument {
-                shown: prev.document.clone(),
-                shown_controls: prev.controls.clone(),
-                latest: next.document.clone(),
-                latest_controls: next.controls.clone(),
+                shown: prev.clone(),
+                latest: next.clone(),
             }));
     }
     if let Some(closing) = state.closing_document.as_mut() {
-        let next_mut = Arc::make_mut(&mut next);
-        closing.latest = std::mem::replace(&mut next_mut.document, closing.shown.clone());
-        closing.latest_controls = std::mem::replace(&mut next_mut.controls, closing.shown_controls.clone());
+        next = closing.overlay_live(next);
     }
     state.launch.sync(next.launch, now_ns);
     state.platform = next.settings.platform;
@@ -1121,10 +1117,8 @@ pub(crate) fn build_scene_inner(
     if !switch_sample.active {
         state.transition_hero_doc_aspect = None;
     }
-    if !switch_sample.active && let Some(closing) = state.closing_document.take() && let Some(presented) = state.snapshot.as_mut() {
-        let presented = Arc::make_mut(presented);
-        presented.document = closing.latest;
-        presented.controls = closing.latest_controls;
+    if !switch_sample.active && let Some(closing) = state.closing_document.take() {
+        state.snapshot = Some(closing.latest);
         snapshot.clone_from(&state.snapshot);
         motion_settled = true;
     }

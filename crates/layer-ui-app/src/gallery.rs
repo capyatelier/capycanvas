@@ -6246,4 +6246,68 @@ mod tests {
         assert!(((held_hero.x + held_hero.width * 0.5) - (instant_hero.x + instant_hero.width * 0.5)).abs() < 1.0);
         let _ = run_open(true, 90_000_000);
     }
+
+    #[test]
+    fn closing_flight_keeps_departing_tool_panel_paired_with_its_control_offers() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let open_base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let edit_brush = UiAction::Invoke { command: CommandId::EditBrush };
+        assert!(
+            open_base.controls.find_action(layer_ui::ControlSurface::ToolPanel, &edit_brush).is_some(),
+            "open Illustrator snapshot must offer EditBrush on ToolPanel"
+        );
+
+        let close_change = session.request_document_close().unwrap();
+        let mut closing_snap = open_base.publish_session(&mut session, close_change, 2);
+        closing_snap.launch = layer_ui::LaunchView::SETTLED;
+        closing_snap.gallery = Arc::new(GalleryView {
+            screen: ScreenMode::Canvas,
+            active_drawing: Some(sample_ref("Alpha")),
+            can_return_to_canvas: true,
+            items: vec![sample_drawing("Alpha", true, false)],
+            ..GalleryView::default()
+        });
+        assert!(
+            closing_snap.controls.find_action(layer_ui::ControlSurface::ToolPanel, &edit_brush).is_none(),
+            "closing snapshot with close_ready omits EditBrush from ToolPanel offers"
+        );
+
+        let mut gallery_snap = (*open_base).clone();
+        gallery_snap.revision = closing_snap.revision + 1;
+        gallery_snap.launch = layer_ui::LaunchView::SETTLED;
+        gallery_snap.gallery = Arc::new(GalleryView {
+            screen: ScreenMode::Gallery,
+            active_drawing: None,
+            can_return_to_canvas: false,
+            items: vec![sample_drawing("Alpha", false, false)],
+            ..GalleryView::default()
+        });
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(Arc::new(closing_snap), 100_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 100_000_000);
+
+        host.update_snapshot(Arc::new(gallery_snap), 116_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 132_000_000);
+        assert!(switch_sample(&host, 132_000_000).active);
+
+        let mut now_ns = 132_000_000u64;
+        for _ in 0..80 {
+            now_ns += 16_000_000;
+            let _ = host.build_scene(viewport, 1.0, Some(true), now_ns);
+            if host.is_gallery_settled() {
+                break;
+            }
+        }
+        assert!(host.is_gallery_settled());
+        let settled = host.snapshot().expect("settled gallery snapshot");
+        assert_eq!(settled.gallery.screen, ScreenMode::Gallery);
+        assert!(
+            settled.controls.find_action(layer_ui::ControlSurface::ToolPanel, &edit_brush).is_some(),
+            "settling the closing flight restores the latest snapshot and its live control offers"
+        );
+    }
 }
