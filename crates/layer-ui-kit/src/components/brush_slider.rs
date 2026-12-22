@@ -1486,7 +1486,7 @@ mod tests {
         let down = state.begin(
             BrushSliderTile { id: 1, binding: ToolbarNumericBinding::BrushSize }, ToolbarNumericBinding::BrushSize.numeric(), (), center, 18.0, 0.35, geom, &[], &loc,
         );
-        assert!(matches!(down, BrushSliderEvent::Updated { value, commit: false, .. } if (value - 32.0).abs() < 1e-2));
+        assert!(matches!(down, BrushSliderEvent::Updated { value, commit: false, .. } if (value - 84.0).abs() < 1e-2));
         assert_eq!(state.move_pointer([26.0, center[1] - 2.0]), BrushSliderEvent::None);
         let on_strip = state.move_pointer([26.0, center[1] - 30.0]);
         let BrushSliderEvent::Updated { value: on_val, fill: on_fill, commit: false } = on_strip else {
@@ -2118,6 +2118,23 @@ mod tests {
             active_cmds.as_slice(),
             [DrawCmd::GlassRail { center_x, tapered: false, .. }] if (*center_x - 28.0).abs() < 1e-4
         ));
+    }
+
+    #[test]
+    fn phone_rail_thumb_for_a_ten_pixel_brush_sits_a_fifth_up_its_travel() {
+        let numeric = ToolbarNumericBinding::BrushSize.numeric();
+        let (fill, readout) = crate::components::number_row::resolve_slider_fill_and_text(&numeric, 10.0);
+        assert_eq!(readout, "10 px");
+        let geom = PhoneEdgeSliderLayout::compute(Rect::new(8.0, 220.0, 40.0, 192.0), Rect::new(0.0, 0.0, 390.0, 844.0), fill).geometry;
+        let travel = geom.travel_rect;
+        let thumb = geom.thumb_rect_at(fill);
+        let along = (travel.max_y() - (thumb.y + thumb.height * 0.5)) / travel.height;
+        assert!((along - 0.2).abs() < 0.01, "{along}");
+        let press = BrushSliderState::new().begin(
+            BrushSliderTile { id: 0, binding: ToolbarNumericBinding::BrushSize }, numeric, (),
+            [28.0, travel.max_y() - travel.height * 0.2], 24.0, 0.5, geom, &[], &Localizer::shared(UiLanguage::English),
+        );
+        assert!(matches!(press, BrushSliderEvent::Updated { value, commit: false, .. } if value == 10.0), "{press:?}");
     }
 
     #[test]

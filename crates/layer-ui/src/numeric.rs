@@ -247,6 +247,7 @@ impl NumericControl {
     pub fn brush_size() -> Self {
         Self {
             mapping: NumericMapping::Log,
+            log_offset: 3.25,
             soft_max: 2048.0,
             ..Self::number(0.5, 10_000.0, 1.0, 1).unit("px")
         }
@@ -255,6 +256,7 @@ impl NumericControl {
         Self {
             max: 2048.0,
             soft_max: 100.0,
+            log_offset: 0.,
             ..Self::brush_size()
         }
     }
@@ -1087,7 +1089,7 @@ mod input_tests {
         let size = NumericControl::brush_size();
         assert_eq!((size.min, size.soft_min, size.soft_max, size.max), (0.5, 0.5, 2048.0, 10_000.0));
         assert_eq!(size.resolve(10., NumericOperation::Position { position: 1.0 }).unwrap().value, 2048.0);
-        assert_eq!(size.resolve(10., NumericOperation::Position { position: 0.5 }).unwrap().value, 32.0);
+        assert_eq!(size.resolve(10., NumericOperation::Position { position: 0.5 }).unwrap().value, 84.0);
         let formatted = size.resolve(6400.0, NumericOperation::Format).unwrap();
         assert_eq!((formatted.value, formatted.text.as_str(), formatted.edit.as_str(), formatted.fill), (6400.0, "6400 px", "6400", 1.0));
         assert_eq!(size.resolve(6400.0, NumericOperation::Position { position: 1.0 }).unwrap().value, 6400.0);
@@ -1098,5 +1100,25 @@ mod input_tests {
         assert!(size.validate(10_000.0, MessageId::TOOL_SETTING_SIZE).is_ok());
         assert!(size.validate(10_000.1, MessageId::TOOL_SETTING_SIZE).is_err());
         assert!(size.validate(0.4, MessageId::TOOL_SETTING_SIZE).is_err());
+    }
+
+    #[test]
+    fn brush_size_slider_puts_ten_pixels_at_a_fifth_of_its_travel_and_outline_width_keeps_its_curve() {
+        let size = NumericControl::brush_size();
+        let fill = |spec: &NumericControl, value: f64| spec.resolve(value, NumericOperation::Format).unwrap().fill;
+        let at = |position: f64| size.resolve(size.min, NumericOperation::Position { position }).unwrap().value;
+        assert!((fill(&size, 10.) - 0.2).abs() <= 0.005, "{}", fill(&size, 10.));
+        assert_eq!((fill(&size, 0.5), fill(&size, 2048.), at(0.), at(1.)), (0., 1., 0.5, 2048.));
+        for step in 0..=1000 {
+            let position = f64::from(step) / 1000.;
+            let value = at(position);
+            assert!((fill(&size, value) - position).abs() <= 0.005, "{position} -> {value}");
+            assert_eq!(at(fill(&size, value)), value, "{position} -> {value}");
+        }
+        let outline = NumericControl::outline_width();
+        assert_eq!((outline.log_offset, outline.soft_min, outline.soft_max), (0., 0.5, 100.));
+        for value in [0.5, 1., 2., 5., 10., 20., 50., 100.] {
+            assert!((fill(&outline, value) - (value / 0.5).ln() / 200f64.ln()).abs() < 1e-12, "{value}");
+        }
     }
 }

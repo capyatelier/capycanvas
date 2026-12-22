@@ -1952,7 +1952,7 @@ mod tests {
         let next = [pos[0] + track.width * 0.2, pos[1]];
         let numeric = s.state().tool_settings.iter().find(|ts| ts.id == "size").unwrap().numeric.clone();
         let direct_fill = 0.5 + ((next[0] - track.x).floor() - (pos[0] - track.x).floor()) / track.width;
-        let direct_value = numeric.resolve_position(32.0, direct_fill) as f32;
+        let direct_value = numeric.resolve_position(84.0, direct_fill) as f32;
         host.pointer_hover(Some(pos), 3);
         assert_eq!(host.desired_cursor(), CursorIcon::Default);
         let mut send = |phase, point, now| {
@@ -1960,16 +1960,16 @@ mod tests {
             for action in out.into_ui_actions() { s.dispatch(action).unwrap(); }
             s.state().tool_settings.iter().find(|ts| ts.id == "size").unwrap().value
         };
-        assert_eq!(send(PointerPhase::Down, pos, 1_000_000), 32.0);
-        assert_eq!(send(PointerPhase::Move, next, 600_000_000), 48.0);
-        assert_eq!(send(PointerPhase::Up, next, 610_000_000), 48.0);
-        assert_eq!(send(PointerPhase::Down, pos, 700_000_000), 32.0);
+        assert_eq!(send(PointerPhase::Down, pos, 1_000_000), 84.0);
+        assert_eq!(send(PointerPhase::Move, next, 600_000_000), 116.0);
+        assert_eq!(send(PointerPhase::Up, next, 610_000_000), 116.0);
+        assert_eq!(send(PointerPhase::Down, pos, 700_000_000), 84.0);
         assert_eq!(send(PointerPhase::Move, next, 710_000_000), direct_value);
-        assert!(direct_value > 48.0);
+        assert!(direct_value > 116.0);
         let escaped = host.key_event(&key_press(ctk::text_edit::KEYSYM_ESCAPE, ""), 720_000_000);
         assert!(escaped.consumed);
         for action in escaped.into_ui_actions() { s.dispatch(action).unwrap(); }
-        assert_eq!(s.state().brush.diameter, 48.0, "Escape restores the value before the new gesture");
+        assert_eq!(s.state().brush.diameter, 116.0, "Escape restores the value before the new gesture");
     }
 
     #[test]

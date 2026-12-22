@@ -2308,8 +2308,8 @@ fn tool_panel_places_edit_brush_at_its_natural_width_and_forwards_activation() {
 fn brush_rails_allocate_the_native_thumb_and_fit_the_value_and_unit_together() {
     use ctk_scene::Rect;
     for (preset, rail, thumbs) in [
-        (WorkspacePreset::Illustrator, "CustomToolbar(21)", [(10., 713.), (48., 530.)]),
-        (WorkspacePreset::Painter, "CustomToolbar(19)", [(19., 280.), (19., 451.)]),
+        (WorkspacePreset::Illustrator, "CustomToolbar(21)", [(10., 762.), (48., 530.)]),
+        (WorkspacePreset::Painter, "CustomToolbar(19)", [(19., 309.), (19., 451.)]),
     ] {
         let (_, mut host, _) = drawing_panel_fixture(preset);
         for dark in [false, true] {

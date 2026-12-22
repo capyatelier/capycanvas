@@ -619,8 +619,8 @@ fn rail_glass_cpu_blocker2c_pan_and_pinch_thumb_blur_never_reads_stale_columns()
     let size_rect = layout.slider_rect(0);
     let sc = layer_ui::toolbar_slider_scale(size_rect.width);
     let fill = layer_ui::NumericControl::brush_size()
-        .resolve(14.0, layer_ui::NumericOperation::Format)
-        .expect("14 px size")
+        .resolve(43.6, layer_ui::NumericOperation::Format)
+        .expect("43.6 px size")
         .fill as f32;
     let hit = layer_ui::PhoneLayout::edge_slider_hit_geometry(size_rect, size_rect, fill);
     let thumb_c = [hit.travel_rect.x + hit.travel_rect.width * 0.5, hit.thumb_center_y];

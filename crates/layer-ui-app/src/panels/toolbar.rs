@@ -735,18 +735,18 @@ mod tests {
         let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pos, [1440.0, 900.0], 100));
         assert_eq!(host.desired_cursor(), CursorIcon::Default);
         for action in down.into_ui_actions() { session.dispatch(action).unwrap(); }
-        assert_eq!(session.state().brush.diameter, 32.0);
+        assert_eq!(session.state().brush.diameter, 84.0);
         let painted = host.build_scene([1440.0, 900.0], 1.0, Some(true), 101);
         assert!(painted.panels.requested_toolbar_stamp);
         let thumb_position = |frame: &crate::BuiltScene| frame.scene.transforms.get(thumb).unwrap().translation;
-        let fill = resolve_slider_fill_and_text(&numeric, 32.0).0;
+        let fill = resolve_slider_fill_and_text(&numeric, 84.0).0;
         assert_eq!(thumb_position(&painted), ctk::widget::slider::slider_thumb_offset(track, vertical, fill).map(f32::trunc));
         let move_pos = if vertical { [pos[0], pos[1] - track.height * 0.2] }
             else { [pos[0] + track.width * 0.2, pos[1]] };
         let movement = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, move_pos, [1440.0, 900.0], 101));
         assert!(movement.needs_rebuild);
         let value = host.optimistic_slider(&slider_id).unwrap();
-        assert!(value > 32.0);
+        assert!(value > 84.0);
         let live = host.build_scene([1440.0, 900.0], 1.0, Some(true), 101);
         assert_eq!(thumb_position(&live), ctk::widget::slider::slider_thumb_offset(track, vertical,
             resolve_slider_fill_and_text(&numeric, value).0).map(f32::trunc));
@@ -770,13 +770,13 @@ mod tests {
 
         let pen = host.pen_event_with_tool(8, ContactPhase::Down, pos, [1440.0, 900.0], 1_000_000);
         for action in pen.into_ui_actions() { session.dispatch(action).unwrap(); }
-        assert_eq!(session.state().brush.diameter, 32.0);
+        assert_eq!(session.state().brush.diameter, 84.0);
         let held = host.tick_timers(601_000_000);
         assert!(held.ui_actions().next().is_none());
         assert!(host.has_pointer_capture(), "stationary pen grip must retain slider capture");
         let pen_up = host.pen_event_with_tool(8, ContactPhase::Up, pos, [1440.0, 900.0], 611_000_000);
         for action in pen_up.into_ui_actions() { session.dispatch(action).unwrap(); }
-        assert_eq!(session.state().brush.diameter, 32.0);
+        assert_eq!(session.state().brush.diameter, 84.0);
         let transient = host.build_scene([1440.0, 900.0], 1.0, Some(true), 612_000_000);
         assert!(transient.panels.requested_toolbar_stamp);
         let canvas = [720.0, 450.0];
@@ -854,9 +854,9 @@ mod tests {
         let pos = [track.x + track.width * 0.5, track.y + track.height * 0.5];
         let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pos, vp, 100));
         for action in down.into_ui_actions() { session.dispatch(action).unwrap(); }
-        assert_eq!(session.state().brush.diameter, 32.0);
+        assert_eq!(session.state().brush.diameter, 84.0);
         host.update_snapshot(snapshot(&mut session), 101);
-        host.set_toolbar_stamp(Some((77_778, 128, 128, 32.0, 1.0)));
+        host.set_toolbar_stamp(Some((77_778, 128, 128, 84.0, 1.0)));
         host.build_scene(vp, 1.0, Some(false), 101);
         let card = host.latest_layout().hits.iter().find_map(|(r, hit)| host.latest_layout().parts.with_panel(*hit, |p, part|
             (p == panel && matches!(part, PanelPart::Local { key: BRUSH_PREVIEW_KEY })).then_some(*r)
@@ -865,7 +865,7 @@ mod tests {
         let moved = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [pos[0] + track.width * 0.2, pos[1]], vp, 200));
         for action in moved.into_ui_actions() { session.dispatch(action).unwrap(); }
         let size = session.state().brush.diameter;
-        assert!(size > 32.0);
+        assert!(size > 84.0);
         host.update_snapshot(snapshot(&mut session), 201);
         host.set_toolbar_stamp(Some((77_779, 128, 128, size, 1.0)));
         let painted = host.build_scene(vp, 1.0, Some(false), 201);
@@ -1850,7 +1850,7 @@ mod tests {
             let mut ws = s.state().workspace.clone();
             ws.layout.phone_grid = Some(WorkspacePreset::Painter.phone_grid_from(1));
             let _ = s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
-            s.dispatch(UiAction::SetBrushSize { value: 14.0 }).unwrap();
+            s.dispatch(UiAction::SetBrushSize { value: 43.6 }).unwrap();
             s.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
             s.dispatch(UiAction::Preferences {
                 action: PreferenceAction::Edit { id: PreferenceId::Transparency, value: PreferenceValue::Choice(choice) },
