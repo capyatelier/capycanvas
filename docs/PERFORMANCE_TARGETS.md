@@ -186,6 +186,40 @@ measured on low and mid tiers:
   presented 15 → 17 frames for it. A six-pass Note 10 pen rerun gave main and
   the branch five 33 ms gaps each. MovinkPad pan misses 90 fps on both builds.
   The switch to `n = 3` changes only the polynomial's constants.
+- Held stamp taper previews (2026-12-21, `fb1333face` → `2475a6f819`, landed
+  `7698aaba62`; RubensTab T8 standing in for the TCL): held Airbrush 1024 px
+  54.2 → 54.9 fresh/s, median p99 39.3 → 39.0 ms. Eraser, Soft Eraser, Smarden
+  and Spray Can rates held; Soft Eraser flick p99 27.3 → 35.2 ms from one block.
+  Airbrush and Smarden still miss rate and gap. Hard Eraser's held edge stays
+  scalloped until it settles or lifts.
+- Wet stamp mixing (2026-12-21, `5451060b4f` → `945b4a13cc`, landed
+  `89aa3af62f`, TCL): Oil Paint 110/512 px held 16.7/3.8 fresh/s and Bristle Dab
+  82/512 px held 6.2/1.0 on bare paint and wet crossings, all shared misses. Wet
+  crossings add 5–13 ms to p99, the cost of picking up wet colour: worst p99
+  66.1 → 75.2 ms for Oil Paint and 175.6 → 188.8 ms for Bristle Dab.
+- Partial-opacity dry relief previews (2026-12-21, `7d521e47dd` → `2284d25443`,
+  landed `2bdcb7cf83`; RubensTab T8 standing in for the TCL): Crayon 1024 px
+  7.2–8.8 → 19.9–21.4 fresh/s, median p99 116.4–208.8 → 67.3–70.2 ms.
+  Crayon 28 px held about 60 fresh/s. Pencil and Pastel Block 1024 px held; all
+  three large brushes still miss.
+- Brush library slice 2 (2026-12-21, `fb1333face` → `8e3195f031`, landed
+  `629859dd29`, TCL 1024 px fresh/s): G-Pen 61.4 → 61.2, Wet Ink 44.3 → 56.7,
+  Blotty Pen #33 → Blotty Ink #139 29.2 → 63.2, Dry Chisel Marker 3.4 → 24.0,
+  Turnip Pen 61.6 → 68.1 (44 px 160.5 → 157.8). Wet Ink still misses rate and
+  gap, Blotty Ink gap. Permanent Fine Marker #130 reaches 20.2, a miss it shares
+  with the stock darkening marker.
+- Held previews under frame pacing (2026-12-22, `f6a560c0a4` → `29aa913cc0`,
+  landed `18f2ab69fc`; RubensTab T8 standing in for the TCL): Airbrush 1024 px
+  slow/held 54.6/54.2 → 57.3/58.2 fresh/s, median p99 39.2/38.9 → 24.6/26.0 ms,
+  rate still a miss. Slow p99 Eraser 180 px 28.6 → 22.7 ms, Soft Eraser 200 px
+  31.2 → 22.1 ms; held Smarden 90 px 36.7 → 24.6 ms. Spray Can held. Web Hard
+  Eraser mouse frames with no live preview 6/109 → 0/167.
+- 4H Drafting #140 (2026-12-22, `629859dd29` → `fc4e1d3da2`, landed
+  `59fc477703`; Lenovo Idea Tab at 90 Hz standing in for the TCL): against
+  Mechanical Pencil #79, 6 px held 120.0 → 120.0 fresh/s, and a same-build
+  recheck found lift times equal. At 1024 px slow/held 20.0/22.0 → 17.5/18.7
+  fresh/s, p99 77.8/72.5 → 81.8/79.0 ms, both brushes missing; the 13–15% is
+  grouped partial opacity, which keeps 4H's light line.
 
 The tier tables identify the exact frozen builds and measurement conditions.
 Exact GPU bounds queries on the top-tier 61 MP canvas take 95–135 ms for a
