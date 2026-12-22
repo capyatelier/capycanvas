@@ -1370,6 +1370,10 @@ impl CapyMetrics {
         }
     }
 
+    pub fn slider_row_slots(&self) -> ctk::SliderRowSlots {
+        ctk::SliderRowSlots { label: self.control_height, band: self.drawer_scaled(ctk::SliderRowSlots::GTK.band) }
+    }
+
     pub fn fit_layer_row_width(&self, row_width: f32) -> Self {
         let Some(scale) = self.drawer.tile_scale else { return *self; };
         let fitted = scale.fit_layers_width(row_width);

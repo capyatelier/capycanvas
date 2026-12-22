@@ -211,7 +211,6 @@ pub mod tool_settings {
     pub const HEADING_HEIGHT: f32 = 18.0;
     pub const SLIDER_HEIGHT: f32 = 36.0;
     pub const SEGMENTED_HEIGHT: f32 = 28.0;
-    pub const CHOICE_HEIGHT: f32 = 38.0;
     pub const CHECK_HEIGHT: f32 = 26.0;
     pub const SEG_BTN_SIZE: f32 = 26.0;
     pub const MEASURE_ROW_HEIGHT: f32 = 48.0;

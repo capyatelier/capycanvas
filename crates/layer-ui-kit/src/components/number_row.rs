@@ -737,24 +737,23 @@ impl NumberRowLayout {
             let style = TextStyle::new(font.size).with_weight(font.weight).with_tabular_nums(true);
             ctx.measure_styled_text(TextMeasureRequest::new(text, style)).width + 2.0 * READOUT_PAD_X
         });
-        let readout_w = width.ceil().min((rect.width - READOUT_GAP).max(0.0));
-        let layout = ctk::LabeledSliderLayout::row(rect, m.typography.body.line_height, 4.0, Some(readout_w));
-        let tr = layout.track_rect;
+        Self::slider_row(rect, theme, ctk::SliderRowSlots::GTK, width)
+    }
+
+    fn slider_row(rect: Rect, theme: &CapyTheme, slots: ctk::SliderRowSlots, natural: f32) -> Self {
+        let readout_w = natural.ceil().min((rect.width - READOUT_GAP).max(0.0));
+        let layout = ctk::LabeledSliderLayout::row(rect, slots, theme.metrics.typography.body.line_height, 4.0, Some(readout_w));
         let label_rect = Rect { width: (layout.readout_rect.x - rect.x).max(0.), ..layout.label_rect };
-        Self { label_rect, readout_rect: layout.readout_rect, track_rect: Some(tr), dial_rect: None,
-            hit_rect: layout.row_track_hit(rect) }
+        Self { label_rect, readout_rect: layout.readout_rect, track_rect: Some(layout.track_rect), dial_rect: None,
+            hit_rect: layout.row_track_hit(rect, slots) }
     }
 
     pub(crate) fn panel(rect: Rect, theme: &CapyTheme, kind: NumericKind, natural: f32) -> NumberRowLayout {
         let m = &theme.metrics;
-        let readout_w = natural.ceil().min((rect.width - READOUT_GAP).max(0.0));
         if kind == NumericKind::Slider {
-            let layout = ctk::LabeledSliderLayout::row(rect, m.typography.body.line_height, 4.0, Some(readout_w));
-            let tr = layout.track_rect;
-            let label_rect = Rect { width: (layout.readout_rect.x - rect.x).max(0.), ..layout.label_rect };
-            return Self { label_rect, readout_rect: layout.readout_rect, track_rect: Some(tr), dial_rect: None,
-                hit_rect: layout.row_track_hit(rect) };
+            return Self::slider_row(rect, theme, m.slider_row_slots(), natural);
         }
+        let readout_w = natural.ceil().min((rect.width - READOUT_GAP).max(0.0));
         let is_dial = kind == NumericKind::Dial;
         let header_h = m.control_height.min(rect.height);
         let dial_size = m.drawer_scaled(NUMBER_DIAL_SIZE);
@@ -1195,7 +1194,7 @@ mod tests {
         assert_eq!(track.x, 130.0);
         assert_eq!(track.width, 114.0);
         assert_eq!(track.height, 4.0);
-        let fixed = ctk::LabeledSliderLayout::row(rect, theme.metrics.typography.body.line_height, 4.0, None);
+        let fixed = ctk::LabeledSliderLayout::row(rect, ctk::SliderRowSlots::GTK, theme.metrics.typography.body.line_height, 4.0, None);
         assert_eq!(fixed.track_rect, track);
         assert_eq!(layout.label_rect.max_x(), layout.readout_rect.x);
         assert_eq!(fixed.label_rect.y, layout.label_rect.y);

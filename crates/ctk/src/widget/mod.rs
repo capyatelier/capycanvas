@@ -30,7 +30,7 @@ pub use scrollbar::{ScrollAreaKey, ScrollBinding, Scrollbar, ScrollbarPresentati
 pub use segmented::{SegmentedControl, SegmentedItem, SegmentedOptions};
 pub use selection::SelectionModel;
 pub use separator::Separator;
-pub use slider::{AxisSlider, CompactSlider, LabeledSlider, LabeledSliderLayout, slider_thumb_offset};
+pub use slider::{AxisSlider, CompactSlider, LabeledSlider, LabeledSliderLayout, SliderRowSlots, slider_thumb_offset};
 pub use tab_bar::{
     DockTabBar, DockTabItem, DocumentTabBar, EqualTabStrip, SheetColumn, TabBar, connected_radii,
 };

@@ -330,6 +330,47 @@ mod tests {
     }
 
     #[test]
+    fn tool_panel_rows_centre_every_label_in_a_control_slot_at_every_tile_size() {
+        use crate::components::controls::ToolField;
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let mut setting = layer_ui::TonalOptions::default().softness_control(&loc);
+        setting.numeric.kind = layer_ui::NumericKind::Slider;
+        let slider = ToolPanelRow::Number(layer_ui::ToolPanelNumber { setting, entry: layer_ui::ToolPanelEntry::Slider, reset: None });
+        let segmented = ToolPanelRow::Option(layer_ui::ToolOption::Choice { id: "taper", label: "Taper type".into(), segmented: true, labeled: true,
+            columns: None, beside: None, before: None, heading: None, items: vec![] }, None);
+        let dropdown = ToolPanelRow::Dropdown { id: "mode", label: "Mode".into(), items: vec![], reset: None };
+        let rows = [slider.clone(), slider.clone(), segmented, slider, dropdown];
+        for (name, m) in drawer_metrics_cases() {
+            let theme = crate::CapyTheme::dark_default().for_drawer(m.drawer.tile_scale);
+            let list = ToolSettingsList::new(&rows, 240., &m);
+            let mut labels = [None; 5];
+            let mut boxes: [Option<Rect>; 5] = [None; 5];
+            list.fields(Rect::new(0., 0., 240., list.height()), 0., |i, r, field| {
+                boxes[i] = Some(boxes[i].map_or(r, |b| b.union(r)));
+                let label = match field {
+                    ToolField::Number(..) => Some(crate::components::number_row::NumberRowLayout::panel(r, &theme, layer_ui::NumericKind::Slider, 52.).label_rect),
+                    ToolField::Text(..) => Some(r),
+                    _ => None,
+                };
+                labels[i] = labels[i].or(label);
+            });
+            let mut top = 0.;
+            for (i, row) in rows.iter().enumerate() {
+                let height = super::super::controls::tool_row_height(row, 240., &m);
+                let area = boxes[i].expect("row fields");
+                assert!(area.y >= top && area.max_y() <= top + height, "{name}: row {i} {area:?} leaves its slot {top}+{height}");
+                if i < 4 {
+                    let inset = labels[i].expect("label").y - top;
+                    assert_eq!(inset, (m.control_height - m.typography.body.line_height) * 0.5, "{name}: row {i} label not centred in a control slot");
+                }
+                top += height + m.spacing.sm;
+            }
+            let pitch = |i: usize| labels[i + 1].unwrap().y - labels[i].unwrap().y;
+            assert_eq!(pitch(0), pitch(1), "{name}: slider→slider and slider→segmented label pitches differ");
+        }
+    }
+
+    #[test]
     fn measured_panel_heights_omit_trailing_row_gaps() {
         let tool_rows = [
             ToolPanelRow::Heading { id: "stroke", text: "Stroke".into() },

@@ -144,7 +144,7 @@ pub use widget::{
     NumberFieldOutcome, NumberFieldState, NumberReadout, NumberReadoutStyle, PaintedButton, PillStrip,
     RANGE_SLIDER_INSET, READOUT_PAD_X, RangeSlider, RangeSliderLayout, RangeSliderOutcome,
     RangeSliderState, RangeSliderStyle, ScrollAreaKey, ScrollBinding, Scrollbar, ScrubDrag,
-    SegmentedControl, SegmentedItem, SegmentedOptions, SelectionModel, Separator, SheetColumn, TabBar, TextField,
+    SegmentedControl, SegmentedItem, SegmentedOptions, SelectionModel, Separator, SheetColumn, SliderRowSlots, TabBar, TextField,
     TextFieldEvent, TextFieldKind, TextFieldView, TextInput, ToggleSwitch, connected_radii, slider_thumb_offset,
 };
 pub use window_chrome::{

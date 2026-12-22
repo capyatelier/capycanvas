@@ -1702,7 +1702,7 @@ pub fn tool_row_height(row: &ToolPanelRow, width: f32, m: &CapyMetrics) -> f32 {
     let range_h = m.drawer_scaled(RANGE_ROW_HEIGHT);
     let btn_size = m.control_height;
     let segmented_h = m.drawer_scaled(tsm::SEGMENTED_HEIGHT);
-    let choice_h = if m.drawer.tile_scale.is_some() { m.typography.label.line_height + btn_size } else { tsm::CHOICE_HEIGHT };
+    let choice_h = m.typography.label.line_height + btn_size;
     let measure_row_h = m.drawer_scaled(tsm::MEASURE_ROW_HEIGHT);
     match row {
         R::Heading { .. } => tsm::HEADING_HEIGHT,
@@ -1714,6 +1714,7 @@ pub fn tool_row_height(row: &ToolPanelRow, width: f32, m: &CapyMetrics) -> f32 {
             if width < MIN_BESIDE_WIDTH { grid_h + gap + set_h } else { grid_h.max(set_h) }
         }
         R::Grid { choice, .. } | R::Option(choice, _) => match choice {
+            ToolOption::Choice { labeled: true, segmented: true, columns: None, .. } => btn_size,
             ToolOption::Choice { labeled: true, segmented: true, .. } | ToolOption::Choice { segmented: true, columns: None, .. } => segmented_h,
             ToolOption::Choice { columns: Some(cols), items, .. } =>
                 tsm::HEADING_HEIGHT + stacked(items.len().div_ceil((*cols).max(1) as usize).max(1), btn_size, gap),

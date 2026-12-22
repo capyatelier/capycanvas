@@ -9,12 +9,10 @@ const READOUT_MAX_W: f32 = 80.0;
 const LABEL_GAP: f32 = 6.0;
 const MIN_FILL_PX: f32 = 1.5;
 const GTK_ROW_MIN_W: f32 = 156.0;
-const GTK_HEADER_H: f32 = 26.0;
 const GTK_TRACK_LEFT_INSET: f32 = 36.0;
 const GTK_TRACK_RIGHT_INSET: f32 = 76.0;
 const GTK_READOUT_GAP: f32 = 4.0;
 const GTK_READOUT_PAD_X: f32 = 6.0;
-const GTK_TRACK_BAND_H: f32 = 16.0;
 const V_READOUT_MAX_H: f32 = 18.0;
 const V_READOUT_PAD_X: f32 = 2.0;
 const V_READOUT_PAD_Y: f32 = 3.0;
@@ -26,6 +24,16 @@ const H_READOUT_MAX_W: f32 = 56.0;
 const H_TRACK_GAP: f32 = 10.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliderRowSlots {
+    pub label: f32,
+    pub band: f32,
+}
+
+impl SliderRowSlots {
+    pub const GTK: Self = Self { label: 26.0, band: 16.0 };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LabeledSliderLayout {
     pub label_rect: Rect,
     pub readout_rect: Rect,
@@ -33,13 +41,13 @@ pub struct LabeledSliderLayout {
 }
 
 impl LabeledSliderLayout {
-    pub fn row_track_hit(self, row: Rect) -> Rect {
-        let h = GTK_TRACK_BAND_H.min(row.height);
+    pub fn row_track_hit(self, row: Rect, slots: SliderRowSlots) -> Rect {
+        let h = slots.band.min(row.height);
         Rect::new(self.track_rect.x, row.max_y() - h, self.track_rect.width, h).intersect(row)
     }
 
-    pub fn row(rect: Rect, label_line_height: f32, track_h: f32, readout_width: Option<f32>) -> Self {
-        let header_h = GTK_HEADER_H.min(rect.height);
+    pub fn row(rect: Rect, slots: SliderRowSlots, label_line_height: f32, track_h: f32, readout_width: Option<f32>) -> Self {
+        let header_h = slots.label.min(rect.height);
         let wide = rect.width >= GTK_ROW_MIN_W;
         let readout_col = if wide {
             GTK_TRACK_RIGHT_INSET
@@ -50,7 +58,7 @@ impl LabeledSliderLayout {
         let readout_w = readout_width.unwrap_or_else(|| (readout_col - GTK_READOUT_GAP).max(READOUT_MIN_W.min(readout_col)));
         let label_h = label_line_height.min(header_h);
         let label_w = (rect.width - readout_col - LABEL_GAP).max(12.0);
-        let band_h = GTK_TRACK_BAND_H.min(rect.height);
+        let band_h = slots.band.min(rect.height);
         let track_y = rect.max_y() - band_h + (band_h - track_h) * 0.5;
         Self {
             label_rect: Rect::new(rect.x, rect.y + (header_h - label_h) * 0.5, label_w, label_h),
@@ -105,7 +113,7 @@ impl<C: Copy> LabeledSlider<'_, C> {
     pub fn layout(rect: Rect, style: &SliderStyle) -> LabeledSliderLayout {
         let (track_h, thumb_d) = (style.track_height, style.thumb_diameter);
         if thumb_d == 0.0 {
-            return LabeledSliderLayout::row(rect, style.label_text.line_height, track_h, None);
+            return LabeledSliderLayout::row(rect, SliderRowSlots::GTK, style.label_text.line_height, track_h, None);
         }
         let label_h = style.label_text.line_height.min(rect.height * 0.48);
         let readout_w = (rect.width * 0.42).clamp(READOUT_MIN_W, READOUT_MAX_W);
