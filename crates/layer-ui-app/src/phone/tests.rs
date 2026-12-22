@@ -4594,9 +4594,9 @@ fn phone_disc_caption_buttons_match_desktop_backing_hover_and_press_in_light_and
         );
         let desktop_press = present(&mut desktop, [1440.0, 900.0], dark, &mut d_seq, Some(d_center), &mut d_now);
         let expected_press = collect_button_visuals(&desktop_press, d_close);
-        assert_eq!((expected_press.0.len(), expected_press.1.len()), (1, 1), "dark={dark}: desktop press darkens resting glass disc");
+        assert_eq!((expected_press.0.len(), expected_press.1.len()), (2, 0), "dark={dark}: desktop press holds hover glass disc without text tint");
         assert_ne!(expected_press, expected_rest, "dark={dark}: desktop press must differ from rest");
-        assert_ne!(expected_press, expected_hover, "dark={dark}: desktop press must differ from hover");
+        assert_eq!(expected_press, expected_hover, "dark={dark}: desktop press holds hover glass disc");
 
         let d_drag_to = [d_center[0], d_center[1] + 40.0];
         d_now += 10 * MS;
@@ -4653,7 +4653,7 @@ fn phone_disc_caption_buttons_match_desktop_backing_hover_and_press_in_light_and
                     "dark={dark} vp={vp:?} {button:?}: press disc glass must match desktop"
                 );
                 assert_ne!(press_visuals, expected_rest, "dark={dark} vp={vp:?} {button:?}: press must differ from rest");
-                assert_ne!(press_visuals, expected_hover, "dark={dark} vp={vp:?} {button:?}: press must differ from hover");
+                assert_eq!(press_visuals, expected_hover, "dark={dark} vp={vp:?} {button:?}: press holds hover disc glass");
 
                 if button == ctk::WindowControlButton::Close {
                     let drag_to = [center[0], center[1] + 40.0];

@@ -4187,3 +4187,162 @@ fn round12_more_popover_limits_base_damage_to_changed_commands_and_avoids_spurio
     }
     assert!(saw_left_bar_change, "hovering far-left Settings Bar slider must exercise QuadSdf bounds without SHADOW_REACH");
 }
+
+#[test]
+fn header_glass_tile_press_holds_hover_glass_without_dips_across_extremes_midtones_and_reduced_motion() {
+    use layer_ui_kit::components::controls::ControlGlyph;
+    use layer_ui_kit::components::header::{HeaderToolTileSpec, paint_header_tool_tile};
+    use layer_ui_kit::components::surface::header_pill;
+    use layer_ui_kit::{CapySurface, CapyTheme};
+
+    let extent = [240u32, 100];
+    let vp = [extent[0] as f32, extent[1] as f32];
+    let tile_rect = Rect::new(32.0, 26.0, 48.0, 48.0);
+    let neighbor_rect = Rect::new(136.0, 26.0, 48.0, 48.0);
+    let tile_sample = [40u32, 50];
+    let neighbor_sample = [144u32, 50];
+    let luma = |px: [u8; 4]| 0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2]);
+
+    struct TileRig {
+        tile: Rect,
+        neighbor: Rect,
+    }
+    impl ctk::Component for TileRig {
+        type Key = u8;
+        type BuildCtx<'a> = CapyTheme;
+        type EventCtx<'a> = ();
+        type Target = u8;
+        type Msg = ();
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut ctk::PaintCtx<'_, u8, u8>) {
+            let theme = *inputs.current_frame();
+            let st = out.interaction_for_owned(&1u8, &1u8, None);
+            out.press_surface("tile", self.tile, st, theme.press(), |out, st| {
+                header_pill(out, &theme, CapySurface::HeaderBar, self.tile, Radii::capsule(self.tile));
+                paint_header_tool_tile(out, &theme, &HeaderToolTileSpec {
+                    rect: self.tile,
+                    glyph: ControlGlyph::static_symbol("settings"),
+                    icon_size: 16.0,
+                    state: st,
+                    drawer_source: None,
+                    group_marker_content: None,
+                    on_title_bar: true,
+                });
+            });
+            out.hit_unconditional(self.tile, 1u8);
+            let nb = out.interaction_for_owned(&1u8, &2u8, None);
+            header_pill(out, &theme, CapySurface::HeaderBar, self.neighbor, Radii::capsule(self.neighbor));
+            paint_header_tool_tile(out, &theme, &HeaderToolTileSpec {
+                rect: self.neighbor,
+                glyph: ControlGlyph::static_symbol("settings"),
+                icon_size: 16.0,
+                state: nb,
+                drawer_source: None,
+                group_marker_content: None,
+                on_title_bar: true,
+            });
+            out.hit_unconditional(self.neighbor, 2u8);
+        }
+        fn handle(
+            &mut self, _: &mut (), _: Option<&ctk::RoutedHit<u8, u8>>, _: Rect,
+            input: ctk::ComponentInput<'_, u8, u8>,
+        ) -> ctk::Update<()> {
+            match input {
+                ctk::ComponentInput::Pointer(ev, _) if ev.phase == ctk::PointerPhase::Down => ctk::Update::consumed().with_capture(),
+                ctk::ComponentInput::Pointer(ev, _) if ev.phase == ctk::PointerPhase::Up => ctk::Update::consumed().with_release(),
+                _ => ctk::Update::ignored(),
+            }
+        }
+    }
+
+    let center = [tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5];
+    let backdrops: [(&str, [u8; 4]); 5] = [
+        ("white", [255, 255, 255, 255]),
+        ("black", [0, 0, 0, 255]),
+        ("near-black", [24, 24, 24, 255]),
+        ("dark-surround", [51, 51, 51, 255]),
+        ("midtone-depth38", [129, 129, 129, 255]),
+    ];
+
+    for (bg_name, bg_rgba) in backdrops {
+        let r = rasterizer_with_artwork(extent, |_, _| bg_rgba);
+        let mut rig = ComposedRig::new(&r, extent);
+        let surround = [
+            f32::from(bg_rgba[0]) / 255.0,
+            f32::from(bg_rgba[1]) / 255.0,
+            f32::from(bg_rgba[2]) / 255.0,
+            1.0,
+        ];
+        for (theme_name, theme) in [("light", CapyTheme::light_default()), ("dark", CapyTheme::dark_default())] {
+            for reduced in [false, true] {
+                let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+                comps.set_reduced_motion(reduced);
+                comps.push(TileRig { tile: tile_rect, neighbor: neighbor_rect });
+                let mut damage = ctk::PodDamageTracker::default();
+                let mut motion = ctk::CompositorMotionState::new();
+                let mut render = |comps: &mut ctk::Components<TileRig>, now_ns: u64| {
+                    let mut asm = ctk::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+                    comps.build_selected(&theme, (vp, 1.0), now_ns, &mut asm.splice_target(), |_| true, |_, _, _| {});
+                    let scales = asm.declared_scales.len();
+                    let (scene, hits) = asm.finalize(vp, 0, true, now_ns, &mut damage, &mut motion);
+                    let (_, bytes) = rig.present_scene(&r, &scene, surround, false);
+                    let t_luma = luma(px_at(&bytes, extent[0], tile_sample[0], tile_sample[1]));
+                    let n_luma = luma(px_at(&bytes, extent[0], neighbor_sample[0], neighbor_sample[1]));
+                    (t_luma, n_luma, scales, hits)
+                };
+
+                let (rest_l, nb_rest, _, _) = render(&mut comps, 0);
+                comps.set_hover(Some((1, 1)));
+                let _ = render(&mut comps, 100_000_000);
+                let (hover_l, nb_hover, _, hits) = render(&mut comps, 400_000_000);
+                assert!((nb_hover - nb_rest).abs() <= 1.0, "{theme_name}/{bg_name} reduced={reduced}: neighbor shifted on hover");
+                let delta_h = hover_l - rest_l;
+                let near_zero_black = theme_name == "dark" && bg_name == "black";
+                let min_hover = if near_zero_black { 0.5 } else { 3.0 };
+                assert!(delta_h.abs() >= min_hover, "{theme_name}/{bg_name} reduced={reduced}: hover must change luminance ({rest_l:.1} -> {hover_l:.1})");
+
+                let down = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, center, vp, 410_000_000);
+                let _ = comps.route_pointer(&mut (), &hits, down);
+                let mut press_l = hover_l;
+                let mut saw_press_scale = false;
+                for ms in [410u64, 445, 485, 525, 650] {
+                    let (cur, nb, scales, _) = render(&mut comps, ms * 1_000_000);
+                    saw_press_scale |= scales > 0;
+                    assert!((nb - nb_rest).abs() <= 1.0, "{theme_name}/{bg_name} reduced={reduced} t={ms}: neighbor shifted during press");
+                    assert!(
+                        (cur - hover_l).abs() <= 1.5,
+                        "{theme_name}/{bg_name} reduced={reduced} t={ms}: press dipped or reversed away from held hover (rest={rest_l:.1}, hover={hover_l:.1}, cur={cur:.1})"
+                    );
+                    press_l = cur;
+                }
+                assert_eq!(saw_press_scale, !reduced, "{theme_name}/{bg_name} reduced={reduced}: shrink-on-press emphasis");
+                assert!(
+                    (press_l - rest_l).abs() >= min_hover,
+                    "{theme_name}/{bg_name} reduced={reduced}: press keeps visible feedback from rest ({rest_l:.1} -> {press_l:.1})"
+                );
+
+                let up = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, center, vp, 700_000_000);
+                let _ = comps.route_pointer(&mut (), &hits, up);
+                let _ = render(&mut comps, 700_000_000);
+                for ms in [760u64, 950] {
+                    let (cur, nb, _, _) = render(&mut comps, ms * 1_000_000);
+                    assert!((nb - nb_rest).abs() <= 1.0, "{theme_name}/{bg_name} reduced={reduced} t={ms}: neighbor shifted on release");
+                    assert!(
+                        (cur - hover_l).abs() <= 1.5,
+                        "{theme_name}/{bg_name} reduced={reduced} t={ms}: release dipped away from hover (hover={hover_l:.1}, cur={cur:.1})"
+                    );
+                }
+
+                let re_down = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, center, vp, 1_000_000_000);
+                let _ = comps.route_pointer(&mut (), &hits, re_down);
+                let _ = render(&mut comps, 1_000_000_000);
+                let (re_press, nb_re, _, _) = render(&mut comps, 1_250_000_000);
+                assert!((nb_re - nb_rest).abs() <= 1.0);
+                assert!(
+                    (re_press - hover_l).abs() <= 1.5,
+                    "{theme_name}/{bg_name} reduced={reduced}: re-entry press mismatch ({re_press:.1} vs {hover_l:.1})"
+                );
+            }
+        }
+    }
+}

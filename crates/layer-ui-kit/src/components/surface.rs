@@ -296,40 +296,100 @@ pub fn header_pill<T, O>(
     header_pill_shaped(ctx, theme, class, rect, radii, ShapeKind::Squircle)
 }
 
-pub fn header_hover_tint(theme: &CapyTheme) -> f32 {
-    if theme.palette.header_glass.is_some() { 0.0 } else { crate::theme::HEADER_HOVER_TINT }
+pub struct GlassTileStateSpec {
+    pub radii: Radii,
+    pub shape: ShapeKind,
+    pub base_fill: Color,
+    pub fade_rgb: Color,
+    pub on_glass: bool,
+    pub tint_weights: [f32; 2],
+    pub border: ctk::Border,
+    pub focus_ring: Option<ctk::FocusRing>,
+    pub transition: Option<ctk::Transition>,
 }
 
-pub fn header_hover_glass<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, radii: Radii, shape: ShapeKind,
-    state: Interaction, transition: Option<ctk::Transition>,
+pub fn paint_glass_tile_state<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    spec: GlassTileStateSpec,
+    state: Interaction,
 ) {
-    let Some(glass) = theme.palette.header_glass else { return };
-    let hovered = state.is_hovered() && !state.is_pressed() && !state.is_selected() && !state.is_disabled();
-    let progress = ctx.transition_control_value("glass hover", if hovered { 1.0 } else { 0.0 }, transition);
-    if progress <= 0.0 {
-        return;
+    let uses_glass = spec.on_glass && theme.palette.header_glass.is_some();
+    let solid_base = spec.base_fill.0[3] > 0.0;
+    let glass_active = uses_glass && !solid_base && !state.is_selected();
+    if let Some(glass) = theme.palette.header_glass.filter(|_| spec.on_glass) {
+        let (target, transition) = if !glass_active {
+            (0.0, None)
+        } else if !state.is_disabled() && (state.is_hovered() || state.is_pressed() || state.is_contacted()) {
+            (1.0, spec.transition)
+        } else {
+            (0.0, spec.transition)
+        };
+        let progress = ctx.transition_control_value("glass hover", target, transition);
+        if progress > 0.0 {
+            ctx.declare(rect)
+                .shape(spec.shape)
+                .radii(spec.radii)
+                .glass(glass.hover_fallback.with_alpha(progress), GlassMode::CanvasBlur)
+                .contrast(Some(glass.hover))
+                .finish();
+        }
     }
-    ctx.declare(rect)
-        .shape(shape)
-        .radii(radii)
-        .glass(glass.hover_fallback.with_alpha(progress), GlassMode::CanvasBlur)
-        .contrast(Some(glass.hover))
-        .finish();
+    let [hover_w, press_w] = spec.tint_weights;
+    let target_fill = if solid_base {
+        if state.is_disabled() {
+            spec.base_fill
+        } else {
+            theme.state_tint(spec.base_fill, state, hover_w, press_w)
+        }
+    } else if uses_glass {
+        spec.fade_rgb.with_alpha(0.0)
+    } else {
+        let amount = CapyTheme::state_amount(state, hover_w, press_w);
+        spec.fade_rgb.with_alpha(amount)
+    };
+    let fill = ctx.transition_fill(target_fill, spec.transition);
+    if fill.0[3] > 0.0 || spec.border.width > 0.0 || spec.focus_ring.is_some() {
+        ctx.declare(rect)
+            .shape(spec.shape)
+            .radii(spec.radii)
+            .fill(fill)
+            .border(spec.border)
+            .focus_ring(spec.focus_ring)
+            .finish();
+    }
+}
+
+pub struct HeaderChip {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub content_opacity: f32,
 }
 
 pub fn header_chip<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, radii: Radii,
-    state: Interaction, content_opacity: f32, content: impl FnOnce(&mut PaintCtx<'_, T, O>),
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, press_key: impl std::hash::Hash,
+    chip: HeaderChip, state: Interaction, content: impl FnOnce(&mut PaintCtx<'_, T, O>),
 ) {
-    let btn = theme.button_style(CapyButton::Header, ctx.tone, state);
-    let surface = theme.surface_style(CapySurface::HeaderBar, ctx.tone);
-    ctx.declare(rect).shape(btn.shape).radii(radii).glass_or_contrast(surface.tint, surface.contrast, GlassMode::CanvasBlur).border(surface.border).finish();
-    let overlay = ctx.transition_fill(theme.state_tint(Color::TRANSPARENT, state, header_hover_tint(theme), 0.16), btn.transition);
-    ctx.with_opacity(content_opacity, |ctx| {
-        header_hover_glass(ctx, theme, rect, radii, btn.shape, state, btn.transition);
-        ctx.declare(rect).shape(btn.shape).radii(radii).fill(overlay).focus_ring(btn.focus_ring).finish();
-        content(ctx);
+    let HeaderChip { rect, radii, content_opacity } = chip;
+    ctx.press_surface(press_key, rect, state, theme.press(), |ctx, state| {
+        let btn = theme.button_style(CapyButton::Header, ctx.tone, state);
+        let surface = theme.surface_style(CapySurface::HeaderBar, ctx.tone);
+        ctx.declare(rect).shape(btn.shape).radii(radii).glass_or_contrast(surface.tint, surface.contrast, GlassMode::CanvasBlur).border(surface.border).finish();
+        ctx.with_opacity(content_opacity, |ctx| {
+            paint_glass_tile_state(ctx, theme, rect, GlassTileStateSpec {
+                radii,
+                shape: btn.shape,
+                base_fill: Color::TRANSPARENT,
+                fade_rgb: theme.palette.text,
+                on_glass: true,
+                tint_weights: [crate::theme::HEADER_HOVER_TINT, 0.16],
+                border: ctk::Border::NONE,
+                focus_ring: btn.focus_ring,
+                transition: btn.transition,
+            }, state);
+            content(ctx);
+        });
     });
 }
 
@@ -1273,7 +1333,11 @@ pub fn status_bubble_pill<T, O>(
     if rect.is_empty() { return; }
     let (m, c) = (&theme.metrics, &theme.palette);
     ctx.record_damage(rect);
-    header_chip(ctx, theme, rect, Radii::uniform(m.status_radius), state, 1.0, |ctx| {
+    header_chip(ctx, theme, "status-bubble", HeaderChip {
+        rect,
+        radii: Radii::uniform(m.status_radius),
+        content_opacity: 1.0,
+    }, state, |ctx| {
         let font = m.typography.header;
         let text_rect = Rect::new(rect.x, rect.y + (rect.height - font.line_height) * 0.5, rect.width, font.line_height);
         ctx.declare(text_rect).text(text, font, c.text, TextAlign::Center).text_tabular_nums(true).max_lines(Some(1)).finish();

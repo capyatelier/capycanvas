@@ -2906,10 +2906,10 @@ impl WindowControlsCatalog for CapyTheme {
             CapyWindowControl::Standard | CapyWindowControl::Close if on_glass => Color::TRANSPARENT,
             CapyWindowControl::Standard | CapyWindowControl::Close => c.surface_subtle,
         };
-        let disc_fill = if dis {
+        let disc_fill = if dis || on_glass {
             Color::TRANSPARENT
         } else {
-            self.state_tint(disc, state, if on_glass { 0.0 } else { 0.10 }, 0.16)
+            self.state_tint(disc, state, 0.10, 0.16)
         };
 
         WindowControlsStyle {

@@ -225,21 +225,30 @@ pub(super) fn paint_bar_button_surface<T, O>(
         state.with(Interaction::HOVER | Interaction::PRESSED, false)
     } else { state };
     let style = theme.button_style(CapyButton::Header, ctx.tone, state);
-    let (target_fill, border, on_glass) = match spec.surface {
-        BarButtonSurface::Header { on_title_bar, drawer_source } => {
-            let base = if selected { c.header_selection } else if drawer_source.is_some() { c.surface } else { Color::TRANSPARENT };
-            let on_glass = on_title_bar && base.0[3] <= 0.0;
-            let fill = if state.is_disabled() || (drawer_source.is_some() && !selected) { base } else {
-                theme.state_tint(base, state, if on_glass { super::surface::header_hover_tint(theme) } else { crate::theme::HEADER_HOVER_TINT }, 0.16)
-            };
-            (fill, ctk::Border::NONE, on_glass)
-        }
+    if let BarButtonSurface::Header { on_title_bar, drawer_source } = spec.surface {
+        let base_fill = if selected { c.header_selection } else if drawer_source.is_some() { c.surface } else { Color::TRANSPARENT };
+        let open_drawer = drawer_source.is_some() && !selected;
+        super::surface::paint_glass_tile_state(ctx, theme, rect, super::surface::GlassTileStateSpec {
+            radii: spec.radii,
+            shape: ShapeKind::Squircle,
+            base_fill,
+            fade_rgb: if on_title_bar && theme.palette.header_glass.is_some() { c.header_selection } else { c.text },
+            on_glass: on_title_bar,
+            tint_weights: if open_drawer { [0.0, 0.0] } else { [crate::theme::HEADER_HOVER_TINT, 0.16] },
+            border: ctk::Border::NONE,
+            focus_ring: style.focus_ring,
+            transition: style.transition,
+        }, state);
+        return;
+    }
+    let (target_fill, border) = match spec.surface {
+        BarButtonSurface::Header { .. } => unreachable!(),
         BarButtonSurface::FloatingBar { accent, transition_key } => {
             ctx.set_transition_key(transition_key, state);
-            (bar_button_fill(theme, accent, selected, state), ctk::Border::NONE, false)
+            (bar_button_fill(theme, accent, selected, state), ctk::Border::NONE)
         }
         BarButtonSurface::Toolbar { drawer_source } if drawer_source.is_some() && !selected => {
-            (theme.state_tint(c.open_tile_glass, state, 0.08, 0.16), theme.high_contrast_border(), false)
+            (theme.state_tint(c.open_tile_glass, state, 0.08, 0.16), theme.high_contrast_border())
         }
         BarButtonSurface::Toolbar { .. } if state.is_disabled() => {
             let fill = if selected {
@@ -247,12 +256,11 @@ pub(super) fn paint_bar_button_surface<T, O>(
             } else {
                 Color::TRANSPARENT
             };
-            (fill, style.border, false)
+            (fill, style.border)
         }
-        BarButtonSurface::Toolbar { .. } => (bar_button_fill(theme, false, selected, state), style.border, false),
+        BarButtonSurface::Toolbar { .. } => (bar_button_fill(theme, false, selected, state), style.border),
     };
     let fill = ctx.transition_fill(target_fill, style.transition);
-    if on_glass { super::surface::header_hover_glass(ctx, theme, rect, spec.radii, ShapeKind::Squircle, state, style.transition); }
     ctx.declare(rect).radii(spec.radii).fill(fill).border(border).focus_ring(style.focus_ring).finish();
 }
 

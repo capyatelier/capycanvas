@@ -6,7 +6,7 @@ use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_tab, toggle_but
 use ctk::{LocalHit, MountId, PartTable, WindowControls, WindowControlsCatalog};
 use layer_ui::DocumentTabs;
 use crate::{CapyWindowControl, bounds_to_rect, metrics::header::*};
-use crate::components::surface::{glass_surface, header_fallback_surface, header_hover_glass, header_pill};
+use crate::components::surface::{GlassTileStateSpec, glass_surface, header_fallback_surface, header_pill, paint_glass_tile_state};
 
 const POLICY_PREVIEW_BATTERY_PERCENT: u32 = 100;
 
@@ -176,7 +176,19 @@ pub(super) fn paint_caption_controls<T, O>(
             if button == WindowControlButton::Maximize { out.mark_window_part(rect, ctk_scene::WindowPart::Maximize); }
             if discs {
                 let disc = window_control_disc(theme, button, rect);
-                header_hover_glass(out, theme, disc, Radii::capsule(disc), disc_shape(theme), state, Some(theme.metrics.motion.control_state()));
+                let disc_state = state.with(Interaction::PRESSED, state.is_pressed() && state.is_hovered())
+                    .with(Interaction::CONTACT, state.is_contacted() && state.is_hovered());
+                paint_glass_tile_state(out, theme, disc, GlassTileStateSpec {
+                    radii: Radii::capsule(disc),
+                    shape: disc_shape(theme),
+                    base_fill: Color::TRANSPARENT,
+                    fade_rgb: theme.palette.text,
+                    on_glass: true,
+                    tint_weights: [0.0, 0.0],
+                    border: Border::NONE,
+                    focus_ring: None,
+                    transition: Some(theme.metrics.motion.control_state()),
+                }, disc_state);
             }
             controls.paint_button(out, theme, button, rect, state);
             union_non_empty(bounds, rect)
@@ -345,15 +357,19 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         if (item == I::Clock && !editing && f.system_status.clock_text.is_none())
             || (item == I::Battery && !editing && f.system_status.battery.is_none()) { break 'item; }
         let grouped = geom.bars.iter().any(|bar| bar.items.contains(&id));
-        if item == I::Workspaces && !geom.compact.contains(&id) {
+        let compact_ws = item == I::Workspaces && geom.compact.contains(&id);
+        let standalone_action = !grouped
+            && matches!(item, I::Menu | I::Settings | I::Fullscreen | I::Tool { .. })
+            && content.drawer.is_none_or(|(drawer_id, _)| drawer_id != id);
+        if item == I::Workspaces && !compact_ws {
             let height = (m.control_height + 2. * m.spacing.pad_compact).min(rect.height);
             let well = Rect::new(rect.x, rect.y + (rect.height - height) * 0.5, rect.width, height);
             let surface = paint_pill(out, &mut union_bounds, CapySurface::HeaderWorkspaces, well);
             if f.want_inventory && !zen { painted.workspace_switcher = surface; }
-        } else if item != I::Space && !grouped {
+        } else if item != I::Space && !grouped && !standalone_action && !compact_ws {
             paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
         }
-        out.with_effect(f.zen_effect, |out| out.with_opacity(if item == I::DocumentTitle { 1. } else { dim }, |out| match item {
+        out.with_effect(f.zen_effect, |out| match item {
             I::DocumentTitle => {
                 let tabs = model.tabs;
                 let drag_snap = content.drag.and_then(|(drag, now_ns)| drag.visual_for(tabs, now_ns));
@@ -390,24 +406,25 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                         Role::TabList, "drawing-tabs", loc.text(MessageId::NATIVE_HEADER_DRAWINGS).as_ref(), ak_rect(rect), tab_nodes));
                 }
             }
-            I::MenuLabels => {
+            I::MenuLabels => out.with_opacity(dim, |out| {
                 let compact = geom.compact.contains(&id) || rect.width < m.header_compact_menu_threshold;
                 paint_header_menu_bar(out, theme, rect, compact.then(|| size.icon() as f32), loc, open_menu, |out, menu, label, r| {
                     if live && !compact { out.popup_trigger(r, menu_node_id(menu), ctk::PopupGroup::menu_bar("application-menu")); }
                     controls.bind_header(out, P::MenuButton(menu), r, live.then_some(true), ch,
                         || popup_button(MENU_IDS[menu_idx(menu)], label, r))
                 });
-            }
+            }),
             I::Workspaces => {
                 let sw = model.workspaces;
                 let fallback = loc.text(content.workspace_fallback);
                 let active_ws = content.active_workspace;
                 let active_idx = active_ws.and_then(|aid| sw.iter().position(|c| c.id == aid));
                 let ready = content.workspace_ready;
-                paint_workspace_switcher(out, theme, &WorkspaceSwitcherSpec {
-                    rect, compact: geom.compact.contains(&id), choices: sw,
+                let spec = WorkspaceSwitcherSpec {
+                    rect, compact: compact_ws, choices: sw,
                     active_idx, ready, fallback_title: fallback.as_ref(), has_options: model.has_options, inherited_ink: None,
-                }, |out, target, pr| {
+                };
+                let bind_choice = |out: &mut PaintCtx<'_, LocalHit, O>, target: WorkspaceSwitcherTarget, pr: Rect| {
                     let idx = match target {
                         WorkspaceSwitcherTarget::Choice(idx) => idx,
                         target => {
@@ -421,22 +438,34 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                     let c = &sw[idx];
                     controls.bind_header(out, P::WorkspaceSwitch { id: c.id.clone() }, pr, live.then_some(ready), ch, || toggle_button(
                         format!("workspace-switch-{}", c.id), c.name.as_str(), pr, active_ws == Some(c.id.as_str()), ready))
-                });
+                };
+                if compact_ws {
+                    let standalone = !grouped;
+                    paint_workspace_switcher_with_backing(
+                        out, theme, &spec, dim,
+                        standalone.then_some(|out: &mut PaintCtx<'_, LocalHit, O>| {
+                            let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
+                        }),
+                        bind_choice,
+                    );
+                } else {
+                    out.with_opacity(dim, |out| paint_workspace_switcher(out, theme, &spec, bind_choice));
+                }
             }
-            I::Clock => if let Some(t) = f.system_status.clock_text.as_deref().or(editing.then_some("12:00")) {
+            I::Clock => out.with_opacity(dim, |out| if let Some(t) = f.system_status.clock_text.as_deref().or(editing.then_some("12:00")) {
                 paint_header_clock(out, theme, rect, t);
                 if live { push_a11y(out, ch, part_node(&P::Item { id, item }), || {
                     ctk::a11y::label_node("system-clock", t, rect)
                 }); }
-            },
-            I::Battery => if let Some(b) = f.system_status.battery.or_else(|| editing.then_some(Battery {
+            }),
+            I::Battery => out.with_opacity(dim, |out| if let Some(b) = f.system_status.battery.or_else(|| editing.then_some(Battery {
                 percent: POLICY_PREVIEW_BATTERY_PERCENT, charging: false, low: false,
             })) {
                 paint_battery_glyph(out, theme, rect, b, size.icon() as f32);
                 if live { push_a11y(out, ch, part_node(&P::Item { id, item }), || {
                     ctk::a11y::label_node("system-battery", format!("{} {}%", item.localized_label(loc), b.percent), rect)
                 }); }
-            },
+            }),
             I::Menu | I::Settings | I::Fullscreen | I::Tool { .. } => {
                 let view = content.tools.iter().find(|view| view.id == id);
                 let (icon, enabled, selected, drawer_open, has_variants) = header_tool_state(item, view,
@@ -456,14 +485,26 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                     Some(layer_ui::ToolbarControl::Divider) => ControlGlyph::Divider,
                     _ => ControlGlyph::static_symbol(icon),
                 };
-                paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                    rect, glyph, icon_size: size.icon() as f32, state: st, drawer_source: content.drawer.filter(|_| drawer_open).map(|(_, source)| source),
-                    group_marker_content: has_variants.then(|| if grouped { rect } else { rect.inset(ctk_scene::Edges::all(m.spacing.sm)) }),
-                    on_title_bar: true,
-                });
+                let drawer_source = content.drawer.filter(|_| drawer_open).map(|(_, source)| source);
+                let group_marker_content = has_variants.then(|| if grouped { rect } else { rect.inset(ctk_scene::Edges::all(m.spacing.sm)) });
+                let paint_tile = |out: &mut PaintCtx<'_, LocalHit, O>, state: Interaction| {
+                    out.with_opacity(dim, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
+                        rect, glyph, icon_size: size.icon() as f32, state, drawer_source, group_marker_content, on_title_bar: true,
+                    }));
+                };
+                if drawer_source.is_some() {
+                    paint_tile(out, st);
+                } else {
+                    out.press_surface(("header-item", id), rect, st, theme.press(), |out, st| {
+                        if standalone_action {
+                            let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
+                        }
+                        paint_tile(out, st);
+                    });
+                }
             }
             I::Space | I::Capy => {}
-        }));
+        });
         }
         if let Some(scope) = ghost { scope.end(out); }
     }
@@ -471,25 +512,30 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let Some(ob) = overflow else { continue };
         let rect = bounds_to_rect(*ob);
         if rect.is_empty() { continue; }
-        if !geom.bars.iter().any(|b| b.overflow == Some(zone)) {
-            let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
-        }
+        let standalone = !geom.bars.iter().any(|b| b.overflow == Some(zone));
         let st = controls.bind_header(out, P::Overflow { zone }, rect, (!zen).then_some(true), ch, || popup_button(
             format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect));
-        out.with_effect(f.zen_effect, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-            rect, glyph: ControlGlyph::static_symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None, on_title_bar: true,
+        out.with_effect(f.zen_effect, |out| out.press_surface(("header-overflow", zone), rect, st, theme.press(), |out, st| {
+            if standalone {
+                let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
+            }
+            paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
+                rect, glyph: ControlGlyph::static_symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None, on_title_bar: true,
+            });
         }));
     }
     if let Some(bounds) = geom.recovery {
         let rect = bounds_to_rect(bounds);
         if !rect.is_empty() {
-            let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
             let (icon, _, selected, ..) = header_tool_state(I::Menu, None, fullscreen, content.settings_open, false, open_menu);
             let st = controls.bind_header(out, P::MenuButton(AM::Primary), rect, (!zen).then_some(true), ch, || popup_button(
                 MENU_IDS[menu_idx(AM::Primary)], loc.text(MessageId::NATIVE_HEADER_RECOVERY_HELP).as_ref(), rect))
                 .with(Interaction::SELECTED, selected);
-            out.with_effect(f.zen_effect, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                rect, glyph: ControlGlyph::static_symbol(icon), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None, on_title_bar: true,
+            out.with_effect(f.zen_effect, |out| out.press_surface("header-recovery", rect, st, theme.press(), |out, st| {
+                let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect);
+                paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
+                    rect, glyph: ControlGlyph::static_symbol(icon), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None, on_title_bar: true,
+                });
             }));
         }
     }

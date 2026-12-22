@@ -18,7 +18,7 @@ use ctk_scene::{
 };
 use layer_ui::{ApplicationMenu, ColorTrackKind, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement};
 
-use crate::components::surface::{header_chip, header_hover_glass, header_hover_tint, header_pill};
+use crate::components::surface::{GlassTileStateSpec, HeaderChip, header_chip, header_pill, paint_glass_tile_state};
 use crate::metrics::header::WORKSPACE_ITEM_MAX_WIDTH;
 use super::controls::{
     BarButtonStyle, BarButtonSurface, ColorPair, ControlGlyph, connected_tile_radii, paint_bar_button_surface,
@@ -215,7 +215,7 @@ pub fn paint_zen_button<T, O>(
     content_opacity: f32,
 ) {
     let radii = Radii::capsule(rect);
-    header_chip(ctx, theme, rect, radii, state, content_opacity, |ctx| {
+    header_chip(ctx, theme, "zen-button", HeaderChip { rect, radii, content_opacity }, state, |ctx| {
         let icon_size = preferred_icon_size.min((rect.width - 2.0).max(theme.metrics.icon.sm)).max(theme.metrics.icon.sm);
         let tint = if state.is_disabled() { theme.palette.text.with_alpha(theme.metrics.field.disabled_opacity) } else { theme.palette.text };
         ctx.declare(rect).icon(icon, tint, Some(icon_size)).finish();
@@ -226,14 +226,6 @@ fn header_end_pad(height: f32, control_height: f32, min_pad: f32) -> f32 {
     ((height - control_height.min(height)) * 0.5).max(min_pad)
 }
 
-fn header_menu_fill(theme: &CapyTheme, state: Interaction) -> Color {
-    let text = theme.palette.text;
-    if state.is_disabled() { Color::TRANSPARENT }
-    else if state.is_pressed() || state.is_selected() { text.with_alpha(0.16) }
-    else if state.is_hovered() { text.with_alpha(header_hover_tint(theme)) }
-    else { Color::TRANSPARENT }
-}
-
 fn paint_header_menu_bar<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, compact_icon_size: Option<f32>,
     loc: &Localizer, open: Option<ApplicationMenu>,
@@ -241,12 +233,22 @@ fn paint_header_menu_bar<T, O>(
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
     let mut item = |menu, label: &str, r: Rect| {
-        let state = on_item(ctx, menu, label, r).with(Interaction::SELECTED, open == Some(menu));
+        let selected = open == Some(menu);
+        let state = on_item(ctx, menu, label, r).with(Interaction::SELECTED, selected);
         let style = theme.button_style(CapyButton::Header, ctx.tone, state);
-        let fill = ctx.transition_fill(header_menu_fill(theme, state), style.transition);
         let radius = if compact_icon_size.is_some() { r.height * 0.5 } else { (r.height * 0.5).min(m.radius.control) };
-        header_hover_glass(ctx, theme, r, Radii::uniform(radius), ShapeKind::Squircle, state, style.transition);
-        ctx.declare(r).radius(radius).fill(fill).focus_ring(style.focus_ring).finish();
+        let base_fill = if selected && !state.is_disabled() { c.text.with_alpha(0.16) } else { Color::TRANSPARENT };
+        paint_glass_tile_state(ctx, theme, r, GlassTileStateSpec {
+            radii: Radii::uniform(radius),
+            shape: ShapeKind::Squircle,
+            base_fill,
+            fade_rgb: c.text,
+            on_glass: true,
+            tint_weights: if selected { [0.0, 0.0] } else { [crate::theme::HEADER_HOVER_TINT, 0.16] },
+            border: Border::NONE,
+            focus_ring: style.focus_ring,
+            transition: style.transition,
+        }, state);
         let fg = if state.is_disabled() { c.text.with_alpha(theme.metrics.field.disabled_opacity) } else { c.text };
         if let Some(size) = compact_icon_size {
             let size = size.min(r.height - 2.0 * m.header_chrome_pad).max(m.icon.sm);
@@ -291,10 +293,22 @@ pub fn paint_workspace_switcher<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     spec: &WorkspaceSwitcherSpec<'_>,
+    on_item: impl FnMut(&mut PaintCtx<'_, T, O>, WorkspaceSwitcherTarget, Rect) -> Interaction,
+) {
+    paint_workspace_switcher_with_backing(ctx, theme, spec, 1.0, None::<fn(&mut PaintCtx<'_, T, O>)>, on_item);
+}
+
+pub(super) fn paint_workspace_switcher_with_backing<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    spec: &WorkspaceSwitcherSpec<'_>,
+    content_opacity: f32,
+    compact_backing: Option<impl FnOnce(&mut PaintCtx<'_, T, O>)>,
     mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, WorkspaceSwitcherTarget, Rect) -> Interaction,
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
     if spec.choices.is_empty() {
+        if let Some(backing) = compact_backing { backing(ctx); }
         let pad = m.spacing.xl;
         let th = m.typography.label.line_height;
         let tr = Rect::new(
@@ -303,11 +317,13 @@ pub fn paint_workspace_switcher<T, O>(
             (spec.rect.width - pad * 2.0).max(16.0),
             th,
         );
-        ctx.declare(tr)
-            .text(spec.fallback_title, m.typography.label, c.text, TextAlign::Center)
-            .text_truncate(TextTruncate::Ellipsis)
-            .max_lines(Some(1))
-            .finish();
+        ctx.with_opacity(content_opacity, |ctx| {
+            ctx.declare(tr)
+                .text(spec.fallback_title, m.typography.label, c.text, TextAlign::Center)
+                .text_truncate(TextTruncate::Ellipsis)
+                .max_lines(Some(1))
+                .finish();
+        });
         return;
     }
     let pill_h = m.control_height.min(spec.rect.height);
@@ -330,33 +346,45 @@ pub fn paint_workspace_switcher<T, O>(
             pill_h,
         );
         let state = on_item(ctx, WorkspaceSwitcherTarget::Compact, pill).with(Interaction::DISABLED, !spec.ready);
-        let on_glass = theme.palette.header_glass.is_some() && !state.is_selected();
-        let style = theme.button_style(CapyButton::Pill, ctx.tone, state.with(Interaction::HOVER, state.is_hovered() && !on_glass));
-        let fill = ctx.transition_fill(style.fill, style.transition);
-        if on_glass {
-            header_hover_glass(ctx, theme, pill, Radii::uniform(radius), style.shape, state, style.transition);
-        }
-        ctx.declare(pill).radius(radius).fill(fill).focus_ring(style.focus_ring).finish();
-        let chev = m.icon.chevron;
-        let chev_r = Rect::new(
-            pill.max_x() - m.spacing.lg - chev,
-            pill.y + (pill.height - chev) * 0.5,
-            chev,
-            chev,
-        );
-        let text_w = (chev_r.x - pill.x - m.spacing.lg - m.spacing.sm).max(12.0);
-        let th = m.typography.label.line_height;
-        ctx.declare(Rect::new(
-            pill.x + m.spacing.lg,
-            pill.y + (pill.height - th) * 0.5,
-            text_w,
-            th,
-        ))
-        .text(active_name, m.typography.label, style.text_color, TextAlign::Start)
-        .text_truncate(TextTruncate::Ellipsis)
-        .max_lines(Some(1))
-        .finish();
-        ctx.declare(chev_r).icon(m.icons.dropdown_arrow, style.icon_color, Some(chev)).finish();
+        let press_rect = if compact_backing.is_some() { spec.rect } else { pill };
+        ctx.press_surface("header-workspace-compact", press_rect, state, theme.press(), |ctx, state| {
+            if let Some(backing) = compact_backing { backing(ctx); }
+            ctx.with_opacity(content_opacity, |ctx| {
+                let style = theme.button_style(CapyButton::Pill, ctx.tone, state);
+                let base_fill = if state.is_selected() { style.fill } else { Color::TRANSPARENT };
+                paint_glass_tile_state(ctx, theme, pill, GlassTileStateSpec {
+                    radii: Radii::uniform(radius),
+                    shape: style.shape,
+                    base_fill,
+                    fade_rgb: if state.is_selected() { c.header_selection } else { c.text },
+                    on_glass: true,
+                    tint_weights: [0.08, 0.16],
+                    border: style.border,
+                    focus_ring: style.focus_ring,
+                    transition: style.transition,
+                }, state);
+                let chev = m.icon.chevron;
+                let chev_r = Rect::new(
+                    pill.max_x() - m.spacing.lg - chev,
+                    pill.y + (pill.height - chev) * 0.5,
+                    chev,
+                    chev,
+                );
+                let text_w = (chev_r.x - pill.x - m.spacing.lg - m.spacing.sm).max(12.0);
+                let th = m.typography.label.line_height;
+                ctx.declare(Rect::new(
+                    pill.x + m.spacing.lg,
+                    pill.y + (pill.height - th) * 0.5,
+                    text_w,
+                    th,
+                ))
+                .text(active_name, m.typography.label, style.text_color, TextAlign::Start)
+                .text_truncate(TextTruncate::Ellipsis)
+                .max_lines(Some(1))
+                .finish();
+                ctx.declare(chev_r).icon(m.icons.dropdown_arrow, style.icon_color, Some(chev)).finish();
+            });
+        });
         return;
     }
     let strip = Rect::new(
@@ -1885,18 +1913,319 @@ mod tests {
             let hovered = capture_cmds([800.0, 600.0], |ctx| {
                 paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, Interaction::HOVER, 1.0);
             });
-            let bodies: Vec<_> = hovered.iter().filter_map(|cmd| match cmd {
-                DrawCmd::GlassPanel { mode, contrast, tint, .. } => Some((*mode, *contrast, tint[3])), _ => None }).collect();
-            assert_eq!(bodies, [(GlassMode::CanvasBlur, Some(rules.pill), 1.0), (GlassMode::CanvasBlur, Some(rules.hover), 1.0)]);
+            let bodies = |cmds: &[DrawCmd]| -> Vec<_> {
+                cmds.iter().filter_map(|cmd| match cmd {
+                    DrawCmd::GlassPanel { mode, contrast, tint, .. } => Some((*mode, *contrast, tint[3])),
+                    _ => None,
+                }).collect()
+            };
+            assert_eq!(bodies(&hovered), [(GlassMode::CanvasBlur, Some(rules.pill), 1.0), (GlassMode::CanvasBlur, Some(rules.hover), 1.0)]);
             assert!(!hovered.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, .. } if fill[3] > 0.0)), "no text tint over the glass");
-            for state in [Interaction::HOVER | Interaction::PRESSED, Interaction::HOVER | Interaction::SELECTED] {
-                let held = capture_cmds([800.0, 600.0], |ctx| {
-                    paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, state, 1.0);
+            let pressed = capture_cmds([800.0, 600.0], |ctx| {
+                paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, Interaction::HOVER | Interaction::PRESSED, 1.0);
+            });
+            assert_eq!(bodies(&pressed), [(GlassMode::CanvasBlur, Some(rules.pill), 1.0), (GlassMode::CanvasBlur, Some(rules.hover), 1.0)]);
+            assert!(!pressed.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, .. } if fill[3] > 0.0)), "pressed glass chip holds probed hover rule without competing text tint");
+            let selected = capture_cmds([800.0, 600.0], |ctx| {
+                paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, Interaction::HOVER | Interaction::SELECTED, 1.0);
+            });
+            assert!(!selected.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { contrast: Some(c), .. } if c.step.is_some())),
+                "selected chip clears hover glass");
+        }
+    }
+
+    #[test]
+    fn glass_tiles_hold_hover_glass_through_press_shrink_only_action_controls_and_clear_stale_hover() {
+
+        #[derive(Clone, Copy)]
+        struct TileState {
+            theme: CapyTheme,
+            selected: bool,
+        }
+        struct TileProbe;
+        impl ctk::Component for TileProbe {
+            type Key = u8;
+            type BuildCtx<'a> = TileState;
+            type EventCtx<'a> = ();
+            type Target = u8;
+            type Msg = ();
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+                let TileState { theme, selected } = *inputs.current_frame();
+                let tile_rect = Rect::new(10.0, 10.0, 36.0, 36.0);
+                let neighbor_rect = Rect::new(56.0, 10.0, 36.0, 36.0);
+                let menu_rect = Rect::new(102.0, 10.0, 56.0, 36.0);
+                let disc_rect = Rect::new(170.0, 10.0, 36.0, 36.0);
+                for r in [tile_rect, neighbor_rect, menu_rect] {
+                    header_pill(out, &theme, CapySurface::HeaderBar, r, Radii::capsule(r));
+                }
+                let st = out.interaction_for_owned(&1u8, &1u8, None).with(Interaction::SELECTED, selected);
+                paint_header_tool_tile(out, &theme, &HeaderToolTileSpec {
+                    rect: tile_rect,
+                    glyph: ControlGlyph::static_symbol("settings"),
+                    icon_size: 20.0,
+                    state: st,
+                    drawer_source: None,
+                    group_marker_content: None,
+                    on_title_bar: true,
                 });
-                assert!(!held.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { contrast: Some(c), .. } if c.step.is_some())),
-                    "{state:?}: pressed and open chips show the pressed tint over the resting pill, not hover glass");
+                out.hit_unconditional(tile_rect, 1u8);
+                let neighbor_st = out.interaction_for_owned(&1u8, &2u8, None);
+                paint_header_tool_tile(out, &theme, &HeaderToolTileSpec {
+                    rect: neighbor_rect,
+                    glyph: ControlGlyph::static_symbol("settings"),
+                    icon_size: 20.0,
+                    state: neighbor_st,
+                    drawer_source: None,
+                    group_marker_content: None,
+                    on_title_bar: true,
+                });
+                out.hit_unconditional(neighbor_rect, 2u8);
+                let loc = Localizer::shared(layer_ui::UiLanguage::English);
+                paint_header_menu_bar(out, &theme, menu_rect, None, &loc, selected.then_some(ApplicationMenu::File), |out, _, _, r| {
+                    out.hit_unconditional(r, 3u8);
+                    out.interaction_for_owned(&1u8, &3u8, None)
+                });
+                let chrome = WindowChromeState { control_shape: ctk::WindowControlShape::Disc, ..Default::default() };
+                let metrics = window_control_metrics(HeaderSize::Medium);
+                let buttons = [(WindowControlButton::Close, disc_rect)];
+                mounted::paint_caption_controls(out, &theme, chrome, metrics, &buttons, |out, _, r| {
+                    out.hit_unconditional(r, 4u8);
+                    out.interaction_for_owned(&1u8, &4u8, None)
+                });
+            }
+            fn handle(
+                &mut self, _: &mut (), _: Option<&ctk::RoutedHit<u8, u8>>, _: Rect,
+                input: ctk::ComponentInput<'_, u8, u8>,
+            ) -> ctk::Update<()> {
+                match input {
+                    ctk::ComponentInput::Pointer(ev, _) if ev.phase == ctk::PointerPhase::Down => ctk::Update::consumed().with_capture(),
+                    ctk::ComponentInput::Pointer(ev, _) if ev.phase == ctk::PointerPhase::Up => ctk::Update::consumed().with_release(),
+                    _ => ctk::Update::ignored(),
+                }
             }
         }
+
+        let hover_strength_at = |cmds: &[DrawCmd], rect: Rect, hover_rule: ctk_scene::GlassContrast| -> f32 {
+            cmds.iter().find_map(|cmd| match *cmd {
+                DrawCmd::GlassPanel { rect: r, contrast: Some(c), tint, .. }
+                    if c == hover_rule && r.intersect(rect).width > 0.0 && r.intersect(rect).height > 0.0 => Some(tint[3]),
+                _ => None,
+            }).unwrap_or(0.0)
+        };
+        let quad_fill_at = |cmds: &[DrawCmd], rect: Rect| -> Option<[f32; 4]> {
+            cmds.iter().find_map(|cmd| match *cmd {
+                DrawCmd::QuadSdf { rect: r, fill, .. }
+                    if fill[3] > 0.0 && r.intersect(rect).width > 0.0 && r.intersect(rect).height > 0.0 => Some(fill),
+                _ => None,
+            })
+        };
+
+        let vp = [300.0, 80.0];
+        let tile_rect = Rect::new(10.0, 10.0, 36.0, 36.0);
+        let neighbor_rect = Rect::new(56.0, 10.0, 36.0, 36.0);
+        let disc_rect = Rect::new(170.0, 10.0, 36.0, 36.0);
+        let center = |r: Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let hover_rule = theme.palette.header_glass.unwrap().hover;
+            for reduced in [false, true] {
+                let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+                comps.set_reduced_motion(reduced);
+                comps.push(TileProbe);
+                let step = |comps: &mut ctk::Components<TileProbe>, selected: bool, now_ns: u64| {
+                    let mut asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+                    comps.build_selected(&TileState { theme, selected }, (vp, 1.0), now_ns, &mut asm.splice_target(), |_| true, |_, _, _| {});
+                    (asm.list.commands, asm.hits)
+                };
+                let (rest, _) = step(&mut comps, false, 0);
+                assert_eq!(hover_strength_at(&rest, tile_rect, hover_rule), 0.0);
+                assert_eq!(hover_strength_at(&rest, neighbor_rect, hover_rule), 0.0);
+
+                comps.set_hover(Some((1, 1)));
+                let _ = step(&mut comps, false, 100_000_000);
+                let (hovered, hits) = step(&mut comps, false, 300_000_000);
+                let h_strength = hover_strength_at(&hovered, tile_rect, hover_rule);
+                assert!((h_strength - 1.0).abs() < 1e-3, "reduced={reduced}: hover strength={h_strength}");
+                assert!(quad_fill_at(&hovered, tile_rect).is_none());
+
+                let down = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, center(tile_rect), vp, 305_000_000);
+                let _ = comps.route_pointer(&mut (), &hits, down);
+                for ms in [305u64, 340, 380, 420, 520] {
+                    let (cmds, _) = step(&mut comps, false, ms * 1_000_000);
+                    let cur = hover_strength_at(&cmds, tile_rect, hover_rule);
+                    assert!((cur - 1.0).abs() < 1e-3,
+                        "dark={} reduced={reduced} t={ms}: press strength dipped {cur}", theme.palette.dark);
+                    assert!(quad_fill_at(&cmds, tile_rect).is_none(),
+                        "dark={} reduced={reduced} t={ms}: no competing text tint during press", theme.palette.dark);
+                    assert_eq!(hover_strength_at(&cmds, neighbor_rect, hover_rule), 0.0, "neighbor stays at rest");
+                }
+
+                let up = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, center(tile_rect), vp, 610_000_000);
+                let _ = comps.route_pointer(&mut (), &hits, up);
+                let _ = step(&mut comps, false, 610_000_000);
+                let (released, hits) = step(&mut comps, false, 900_000_000);
+                assert!((hover_strength_at(&released, tile_rect, hover_rule) - 1.0).abs() < 1e-3);
+                assert!(quad_fill_at(&released, tile_rect).is_none());
+
+                let re_down = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, center(tile_rect), vp, 910_000_000);
+                let _ = comps.route_pointer(&mut (), &hits, re_down);
+                let _ = step(&mut comps, false, 910_000_000);
+                let (re_entered, hits) = step(&mut comps, false, 1_200_000_000);
+                assert!((hover_strength_at(&re_entered, tile_rect, hover_rule) - 1.0).abs() < 1e-3);
+                assert!(quad_fill_at(&re_entered, tile_rect).is_none());
+
+                let re_up = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, center(tile_rect), vp, 1_210_000_000);
+                let _ = comps.route_pointer(&mut (), &hits, re_up);
+                let _ = step(&mut comps, true, 1_210_000_000);
+                let (selected_cmds, _) = step(&mut comps, true, 1_500_000_000);
+                assert_eq!(hover_strength_at(&selected_cmds, tile_rect, hover_rule), 0.0, "selection clears stale hover immediately");
+                assert!(quad_fill_at(&selected_cmds, tile_rect).is_some(), "selected tile shows one selection fill");
+
+                let _ = step(&mut comps, false, 1_505_000_000);
+                let (after_deselect, hits) = step(&mut comps, false, 1_540_000_000);
+                if !reduced {
+                    let s = hover_strength_at(&after_deselect, tile_rect, hover_rule);
+                    assert!(s < 1.0, "stale hover was cleared so deselect ramps from 0, got {s}");
+                    if let Some(fill) = quad_fill_at(&after_deselect, tile_rect) {
+                        let sel = theme.palette.header_selection.0;
+                        assert!((fill[0] - sel[0]).abs() < 0.02 && (fill[1] - sel[1]).abs() < 0.02 && (fill[2] - sel[2]).abs() < 0.02,
+                            "fading off selection keeps selection RGB without dark wash: {fill:?} vs {sel:?}");
+                    }
+                }
+
+                comps.set_hover(Some((1, 4)));
+                let _ = step(&mut comps, false, 1_800_000_000);
+                let (disc_hover, _) = step(&mut comps, false, 2_000_000_000);
+                assert!((hover_strength_at(&disc_hover, disc_rect, hover_rule) - 1.0).abs() < 1e-3);
+                assert!(quad_fill_at(&disc_hover, disc_rect).is_none());
+                let disc_down = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, center(disc_rect), vp, 2_010_000_000);
+                let _ = comps.route_pointer(&mut (), &hits, disc_down);
+                let _ = step(&mut comps, false, 2_010_000_000);
+                let (disc_press, _) = step(&mut comps, false, 2_300_000_000);
+                assert!((hover_strength_at(&disc_press, disc_rect, hover_rule) - 1.0).abs() < 1e-3);
+                assert!(quad_fill_at(&disc_press, disc_rect).is_none(), "glass disc window control holds hover glass without competing fill");
+            }
+        }
+
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let workspaces = [
+            layer_ui::WorkspaceChoice { id: "paint".into(), name: "Paint".into() },
+            layer_ui::WorkspaceChoice { id: "draw".into(), name: "Draw".into() },
+        ];
+        let tabs = [
+            layer_ui::DocumentTab { id: "a".into(), title: "One".into(), location: String::new(), active: true, modified: false, width: 100, height: 100 },
+            layer_ui::DocumentTab { id: "b".into(), title: "Two".into(), location: String::new(), active: false, modified: false, width: 100, height: 100 },
+        ];
+        let header = layer_ui::HeaderLayout::for_platform(layer_ui::Platform::Gtk);
+        let settings_id = header.entries().find(|e| e.item == HeaderItem::Settings).unwrap().id;
+        let ws_id = header.entries().find(|e| e.item == HeaderItem::Workspaces).unwrap().id;
+        let model = HeaderModel {
+            header: &header, loc: &loc, tabs: &tabs, workspaces: &workspaces,
+            platform: layer_ui::Platform::Gtk, insets: [0.; 3], fullscreen: false, gallery_available: true, editing: false, has_options: false,
+        };
+        let frame = mounted::HeaderPaintFrame {
+            viewport: [1400.0, 800.0], theme: CapyTheme::dark_default(), chrome: Default::default(),
+            zen_effect: ctk_scene::EffectId::ROOT, want_inventory: false, system_status: Default::default(),
+            window_control_order: Default::default(),
+        };
+        let geom = model.resolve(frame.viewport[0], frame.chrome, &CAPY_METRICS, None, frame.window_control_order);
+        let mount_and_probe = |compact_ws: bool, drawer: Option<(u32, layer_ui::DrawerSource)>, contact_part: mounted::HeaderPart, reduced: bool| {
+            let mut g = geom.clone();
+            if compact_ws && !g.compact.contains(&ws_id) { g.compact.push(ws_id); }
+            let mount = ctk::MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+            let target = ctk::LocalHit::probe(mount, contact_part.part_key());
+            struct HeaderProbe<'a> {
+                mount: ctk::MountId,
+                frame: &'a mounted::HeaderPaintFrame,
+                model: &'a HeaderModel<'a>,
+                geom: &'a HeaderGeometry,
+                drawer: Option<(u32, layer_ui::DrawerSource)>,
+            }
+            impl ctk::Component for HeaderProbe<'_> {
+                type Key = u8;
+                type BuildCtx<'a> = ();
+                type EventCtx<'a> = ();
+                type Target = ctk::LocalHit;
+                type Msg = ();
+                fn key(&self) -> u8 { 1 }
+                fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, ctk::LocalHit, u8>) {
+                    let content = mounted::HeaderContent {
+                        drag: None, edit_drag: None, canvas_info: false,
+                        model: HeaderModel {
+                            header: self.model.header, loc: self.model.loc, tabs: self.model.tabs,
+                            workspaces: self.model.workspaces, platform: self.model.platform, insets: self.model.insets,
+                            fullscreen: self.model.fullscreen, gallery_available: self.model.gallery_available,
+                            editing: self.model.editing, has_options: self.model.has_options,
+                        },
+                        active_workspace: Some("paint"), workspace_fallback: MessageId::WORKSPACE_WORKSPACES,
+                        workspace_ready: true, settings_open: false, zen_mode: false, zen_icon: "capy-looking-up",
+                        geometry: self.geom, tools: &[], header_offers: None, color_pair: None,
+                        drawer: self.drawer, zen_hidden: false, open_menu: None,
+                    };
+                    let _ = mounted::mount_header(out, 1, self.mount, self.frame, Some(content));
+                }
+                fn handle(
+                    &mut self, _: &mut (), _: Option<&ctk::RoutedHit<ctk::LocalHit, u8>>, _: Rect,
+                    input: ctk::ComponentInput<'_, ctk::LocalHit, u8>,
+                ) -> ctk::Update<()> {
+                    match input {
+                        ctk::ComponentInput::Pointer(ev, _) if ev.phase == ctk::PointerPhase::Down => ctk::Update::consumed().with_capture(),
+                        _ => ctk::Update::ignored(),
+                    }
+                }
+            }
+            let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            comps.set_reduced_motion(reduced);
+            comps.push(HeaderProbe { mount, frame: &frame, model: &model, geom: &g, drawer });
+            let mut rest_asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), frame.viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+            comps.build_selected(&(), (frame.viewport, 1.0), 0, &mut rest_asm.splice_target(), |_| true, |_, _, _| {});
+            let rest_rect = rest_asm.hits.iter().find_map(|(r, h)| (*h == target).then_some(*r)).expect("target hit");
+            let down = ctk::PointerEvent::mouse(
+                ctk::MouseButton::Primary, ctk::PointerPhase::Down,
+                [rest_rect.x + rest_rect.width * 0.5, rest_rect.y + rest_rect.height * 0.5],
+                frame.viewport, 10_000_000,
+            );
+            let _ = comps.route_pointer(&mut (), &rest_asm.hits, down);
+            let mut asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), frame.viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+            comps.build_selected(&(), (frame.viewport, 1.0), 10_000_000, &mut asm.splice_target(), |_| true, |_, _, _| {});
+            let pressed_rect = asm.hits.iter().find_map(|(r, h)| (*h == target).then_some(*r));
+            (asm.declared_scales.len(), rest_rect, pressed_rect)
+        };
+
+        let (settings_scales, rest_settings_hit, pressed_settings_hit) =
+            mount_and_probe(false, None, mounted::HeaderPart::Item { id: settings_id, item: HeaderItem::Settings }, false);
+        assert_eq!(settings_scales, 1, "standalone header action shrinks on press");
+        assert_eq!(pressed_settings_hit, Some(rest_settings_hit), "hit rect stays fixed during shrink-on-press");
+
+        let (zen_scales, _, _) = mount_and_probe(false, None, mounted::HeaderPart::ZenButton, false);
+        assert_eq!(zen_scales, 1, "actionable zen chip shrinks on press");
+
+        let (compact_ws_scales, _, _) = mount_and_probe(true, None, mounted::HeaderPart::WorkspaceCompact, false);
+        assert_eq!(compact_ws_scales, 1, "compact workspace switcher shrinks on press");
+
+        let (menu_label_scales, _, _) = mount_and_probe(false, None, mounted::HeaderPart::MenuButton(ApplicationMenu::File), false);
+        assert_eq!(menu_label_scales, 0, "menubar labels stay steady on press");
+
+        let (doc_tab_scales, _, _) = mount_and_probe(false, None, mounted::HeaderPart::DrawingTab { id: "b".into() }, false);
+        assert_eq!(doc_tab_scales, 0, "document tabs stay steady on press");
+
+        let (ws_tab_scales, _, _) = mount_and_probe(false, None, mounted::HeaderPart::WorkspaceSwitch { id: "draw".into() }, false);
+        assert_eq!(ws_tab_scales, 0, "expanded workspace switcher tabs stay steady on press");
+
+        let (wc_scales, _, _) = mount_and_probe(false, None, mounted::HeaderPart::WindowControl(WindowControlButton::Close), false);
+        assert_eq!(wc_scales, 0, "window controls stay steady on press");
+
+        let settings_bounds = geom.items.iter().find(|i| i.id == settings_id).unwrap().bounds;
+        let drawer_source = layer_ui::DrawerSource {
+            anchor: settings_bounds,
+            direction: layer_ui::Edge::Bottom,
+        };
+        let (connected_scales, _, _) = mount_and_probe(false, Some((settings_id, drawer_source)), mounted::HeaderPart::Item { id: settings_id, item: HeaderItem::Settings }, false);
+        assert_eq!(connected_scales, 0, "connected drawer seam stays steady on press");
+
+        let (reduced_scales, _, _) = mount_and_probe(false, None, mounted::HeaderPart::Item { id: settings_id, item: HeaderItem::Settings }, true);
+        assert_eq!(reduced_scales, 0, "reduced motion suppresses scale");
     }
 
     #[test]
