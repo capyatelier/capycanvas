@@ -320,8 +320,11 @@ pub(crate) enum SettingsBarFace {
 }
 
 impl SettingsBarFace {
-    pub(crate) fn rect(&self) -> Rect {
-        match self { Self::Settings { rect, .. } | Self::Loading { rect, .. } => *rect }
+    pub(crate) fn settings(&self) -> Option<(&UiSnapshot, Rect, &layer_ui::SettingsBarFit)> {
+        match self {
+            Self::Settings { snapshot, rect, fit } => Some((snapshot, *rect, fit)),
+            Self::Loading { .. } => None,
+        }
     }
 
     fn source(&self) -> Option<Option<&str>> {
@@ -332,59 +335,12 @@ impl SettingsBarFace {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct SettingsBarFaces {
-    changes: u64,
-    shown: Option<SettingsBarFace>,
-    entering: Option<ctk::PopupFade>,
-    retiring: Option<(SettingsBarFace, Option<ctk::PopupFade>)>,
-}
-
-impl SettingsBarFaces {
-    pub(crate) fn sync(&mut self, live: Option<SettingsBarFace>, hold: impl FnOnce(&SettingsBarFace) -> bool, now_ns: u64, reduced: bool) {
-        let menu = layer_ui_kit::CAPY_METRICS.motion.popup();
-        let previous = std::mem::replace(&mut self.shown, live);
-        match (&self.shown, previous) {
-            (Some(next), Some(previous)) if next.source() != previous.source() => {
-                self.changes += 1;
-                self.retiring = ctk::PopupFade::exit(menu, reduced, self.entering).map(|fade| (previous, Some(fade)));
-                self.entering = ctk::PopupFade::enter(menu, reduced, now_ns);
-            }
-            (Some(_), _) => self.retiring = self.retiring.take().filter(|(_, fade)| fade.is_some()),
-            (None, previous) => {
-                let held = previous.or_else(|| self.retiring.take().filter(|(_, fade)| fade.is_none()).map(|(face, _)| face));
-                self.retiring = held.filter(|face| hold(face)).map(|face| (face, None));
-                self.entering = None;
-            }
-        }
-        if let Some((_, Some(fade))) = self.retiring.as_mut() && !fade.step(now_ns) { self.retiring = None; }
-        if let Some(fade) = self.entering.as_mut() && !fade.step(now_ns) { self.entering = None; }
+impl ctk::SwapFace for SettingsBarFace {
+    fn rect(&self) -> Rect {
+        match self { Self::Settings { rect, .. } | Self::Loading { rect, .. } => *rect }
     }
 
-    pub(crate) fn faces(&self) -> impl Iterator<Item = (&SettingsBarFace, Option<ctk::PopupFade>, bool)> {
-        let retiring = self.retiring.as_ref().map(|(face, fade)| (face, *fade, true));
-        retiring.into_iter().chain(self.shown.as_ref().map(|face| (face, self.entering, false)))
-    }
-
-    pub(crate) fn bounds(&self) -> Option<Rect> {
-        self.faces().map(|(face, _, _)| face.rect()).filter(|rect| !rect.is_empty()).reduce(|a, b| a.union(b))
-    }
-
-    pub(crate) fn revision(&self) -> (u64, Option<u32>, Option<u32>) {
-        let opacity = |fade: Option<ctk::PopupFade>, face: &SettingsBarFace| fade.map(|fade| fade.window_frame(face.rect(), face.rect()).0.to_bits());
-        (self.changes, self.retiring.as_ref().and_then(|(face, fade)| opacity(*fade, face)), self.shown.as_ref().and_then(|face| opacity(self.entering, face)))
-    }
-
-    pub(crate) fn held_settings(&self) -> Option<(&UiSnapshot, Rect, &layer_ui::SettingsBarFit)> {
-        match &self.retiring {
-            Some((SettingsBarFace::Settings { snapshot, rect, fit }, None)) => Some((snapshot, *rect, fit)),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn is_shown(&self) -> bool { self.shown.is_some() }
-    pub(crate) fn held(&self) -> bool { matches!(self.retiring, Some((_, None))) }
-    pub(crate) fn is_fading(&self) -> bool { self.entering.is_some() || matches!(self.retiring, Some((_, Some(_)))) }
+    fn same_source(&self, other: &Self) -> bool { self.source() == other.source() }
 }
 pub(crate) fn sync_phone_timers(components: &mut Components<CapyComponent>, state: &HostState) {
     components.schedule(
@@ -432,7 +388,7 @@ pub(crate) struct HostState {
     pub(crate) settings_bar_motion: SettingsBarMotion,
     pub(crate) command_bar_settle: BarSettle,
     pub(crate) brush_loading_notice: BrushLoadingNotice,
-    pub(crate) settings_bar_faces: SettingsBarFaces,
+    pub(crate) settings_bar_faces: ctk::FaceSwap<SettingsBarFace>,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
     pub(crate) strip_corner: Cell<layer_ui::ColorStripCorner>,
@@ -484,7 +440,7 @@ impl HostState {
         Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, row.bottom_paper, fraction), effect_owner: None })
     }
     pub(crate) fn has_layout_motion(&self) -> bool {
-        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling() || self.settings_bar_faces.is_fading() || self.command_bar_settle.is_active() || self.phone.has_layout_motion()
+        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling() || self.settings_bar_faces.is_animating() || self.command_bar_settle.is_active() || self.phone.has_layout_motion()
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
         self.has_layout_motion() || self.popups.is_animating() || self.launch.animating()
@@ -523,7 +479,7 @@ impl HostState {
             settings_bar_motion: SettingsBarMotion::default(),
             command_bar_settle: BarSettle::default(),
             brush_loading_notice: BrushLoadingNotice::Idle,
-            settings_bar_faces: SettingsBarFaces::default(),
+            settings_bar_faces: ctk::FaceSwap::default(),
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
             strip_corner: Cell::default(),

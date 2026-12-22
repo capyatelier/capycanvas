@@ -87,8 +87,8 @@ pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountReg
 pub use overlay::{
     AlertContent, AlertSpacing, AlertWidths, ChoiceIndicator, DialogAlign, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton,
     DialogKey, DialogLayout, DialogMotion, DialogPage, DialogPull, DialogResponse, PageScope, PageStack, PageSwipe, Presented, StackCover, StackLook, StackTransition, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
-    PopupFade, PopupGroup, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupTrigger, TriggerPress, InlineMenu, InlineMenuKey, InlineMenuNav, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack, ScreenSwitch, ScreenSwitchSample, ScreenTarget, ScrubSample,
-    SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, TOOLTIP_DELAY_NS,
+    FaceSwap, PopupFade, PopupGroup, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupTrigger, TriggerPress, InlineMenu, InlineMenuKey, InlineMenuNav, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack, ScreenSwitch, ScreenSwitchSample, ScreenTarget, ScrubSample,
+    SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, SwapFace, TOOLTIP_DELAY_NS,
     ToastBanner, TooltipContent, TooltipPhase, TooltipPopup, TooltipRow, dialog_key, toast_banner_rect,
 };
 pub use paint::{

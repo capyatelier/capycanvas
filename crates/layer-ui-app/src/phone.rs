@@ -1042,7 +1042,7 @@ pub(crate) fn phone_pager_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHi
         if !pager_eligible(ctx.state(), &snap, &phone) { return false; }
         let Some(active) = snap.phone_workspace_index() else { return false };
         let (count, state) = (snap.phone_workspace_pages.len(), ctx.state_mut());
-        let (reduced, settings_bar_shown) = (state.motion.reduced_motion(), state.settings_bar_faces.is_shown());
+        let (reduced, settings_bar_shown) = (state.motion.reduced_motion(), state.settings_bar_faces.shown().is_some());
         state.phone.begin_pager(&snap, active, &phone, start, settings_bar_shown, reduced);
         state.phone.pager.drag(count, ev.pos, ev.device_ns, ev.now_ns, reduced);
         true

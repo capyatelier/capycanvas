@@ -20,7 +20,7 @@ pub(crate) enum PropertyTarget {
     CollapsedColumn(u32),
     Drawer(DrawerId),
     DrawerFade(DrawerId),
-    SettingsBarFace { retiring: bool },
+    SettingsBarFace,
     Bubble(u32),
     Scroll(ScrollAreaKey),
     SliderThumb(MountId, SliderId),

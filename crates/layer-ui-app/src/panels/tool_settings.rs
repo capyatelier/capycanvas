@@ -5476,7 +5476,20 @@ mod tests {
     #[derive(Debug)]
     struct BarFrame {
         faces: Vec<(Rect, f32)>,
+        worlds: Vec<(Rect, [f32; 2])>,
+        texts: Vec<(String, Rect, f32, [[f32; 2]; 2])>,
         loading: Option<f32>,
+        surfaces_first: bool,
+    }
+
+    impl BarFrame {
+        fn coverage(&self, p: [f32; 2]) -> f32 {
+            1.0 - self.faces.iter().zip(&self.worlds).filter(|(_, (world, _))| world.contains(p)).map(|((_, opacity), _)| 1.0 - opacity).product::<f32>()
+        }
+
+        fn shown_texts(&self) -> impl Iterator<Item = (&str, Rect, f32)> {
+            self.texts.iter().filter(|(_, _, opacity, _)| *opacity > 0.0).map(|(text, rect, opacity, _)| (text.as_str(), *rect, *opacity))
+        }
     }
 
     impl BarRig {
@@ -5543,16 +5556,23 @@ mod tests {
             let built = self.build(t);
             let scene = &built.scene;
             let opacity = |cmd: &ctk_scene::DrawCmd| scene.effects.effective_opacity(cmd.effect());
-            BarFrame {
-                faces: scene.display_list.commands.iter().filter_map(|cmd| match cmd {
-                    ctk_scene::DrawCmd::GlassPanel { rect, .. } if band.intersect(*rect) == *rect => Some((*rect, opacity(cmd))),
-                    _ => None,
-                }).collect(),
-                loading: scene.display_list.commands.iter().find_map(|cmd| match cmd {
-                    ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == self.loading_text => Some(opacity(cmd)),
-                    _ => None,
-                }),
+            let motion = |cmd: &ctk_scene::DrawCmd| [scene.transforms.world_offset(cmd.transform()), scene.transforms.world_scale(cmd.transform())];
+            let mut frame = BarFrame { faces: Vec::new(), worlds: Vec::new(), texts: Vec::new(), loading: None, surfaces_first: true };
+            for cmd in &scene.display_list.commands {
+                match cmd {
+                    ctk_scene::DrawCmd::GlassPanel { rect, .. } if band.intersect(*rect) == *rect => {
+                        frame.surfaces_first &= frame.texts.is_empty();
+                        frame.faces.push((*rect, opacity(cmd)));
+                        frame.worlds.push((cmd.world_bounds(&scene.transforms), motion(cmd)[1]));
+                    }
+                    ctk_scene::DrawCmd::TextRun(run) if frame.worlds.iter().any(|(face, _)| face.contains(center(cmd.world_bounds(&scene.transforms)))) => {
+                        if run.text.as_ref() == self.loading_text && opacity(cmd) > 0.0 { frame.loading = Some(opacity(cmd)); }
+                        frame.texts.push((run.text.to_string(), cmd.world_bounds(&scene.transforms), opacity(cmd), motion(cmd)));
+                    }
+                    _ => {}
+                }
             }
+            frame
         }
 
         fn settled_bar(&mut self, t: u64) -> Rect {
@@ -5657,13 +5677,47 @@ mod tests {
         [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height].iter().all(|d| d.abs() < 0.5)
     }
 
-    fn fade_progress(elapsed: u64, duration: std::time::Duration) -> f32 {
-        layer_ui_kit::CAPY_METRICS.motion.popup().curve.sample(elapsed as f32 / duration.as_nanos() as f32)
+    fn center(r: Rect) -> [f32; 2] { [r.x + r.width * 0.5, r.y + r.height * 0.5] }
+
+    fn swap_ns(from: Rect, to: Rect) -> u64 {
+        let menu = layer_ui_kit::CAPY_METRICS.motion.popup();
+        (menu.open + if same_rect(from, to) { std::time::Duration::ZERO } else { menu.close }).as_nanos() as u64
+    }
+
+    fn incoming_opacity(elapsed: u64) -> f32 {
+        let menu = layer_ui_kit::CAPY_METRICS.motion.popup();
+        menu.curve.sample(elapsed as f32 / menu.open.as_nanos() as f32)
+    }
+
+    fn outgoing_surface(elapsed: u64) -> f32 {
+        let menu = layer_ui_kit::CAPY_METRICS.motion.popup();
+        1.0 - menu.curve.sample(elapsed.saturating_sub(menu.open.as_nanos() as u64) as f32 / menu.close.as_nanos() as f32)
+    }
+
+    fn near(a: f32, b: f32) -> bool { (a - b).abs() < 1e-3 }
+
+    fn assert_swapping(frame: &BarFrame, from: Rect, to: Rect, elapsed: u64, label: &str) {
+        let into = incoming_opacity(elapsed);
+        let swapping = elapsed < swap_ns(from, to);
+        let surfaces = if swapping && !same_rect(from, to) { vec![(from, outgoing_surface(elapsed)), (to, into)] } else { vec![(to, 1.0)] };
+        assert!(frame.faces.len() == surfaces.len() && frame.faces.iter().zip(&surfaces).all(|((r, o), (er, eo))| same_rect(*r, *er) && near(*o, *eo)),
+            "{label}: surfaces {:?}, expected {surfaces:?}", frame.faces);
+        let expected = if swapping { vec![1.0, into, 1.0 - into] } else { vec![1.0] };
+        for (text, _, opacity) in frame.shown_texts() {
+            assert!(expected.iter().any(|o| near(*o, opacity)), "{label}: {text:?} at {opacity}, expected one of {expected:?}");
+        }
+    }
+
+    fn settled_bars(rig: &mut BarRig, t: &mut u64) -> Vec<(u32, Rect)> {
+        rig.brushes().into_iter().take(16).map(|id| {
+            let _ = rig.select(id, false, *t);
+            *t += 500_000_000;
+            (id, rig.settled_bar(*t))
+        }).collect()
     }
 
     #[test]
     fn a_brush_ready_within_400ms_crossfades_once_from_the_old_settings_and_same_brush_edits_do_not_fade() {
-        let menu = layer_ui_kit::CAPY_METRICS.motion.popup();
         let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
         let [a, b, ..] = rig.brushes()[..] else { panic!("two brushes") };
         let _ = rig.select(a, false, 10_000_000);
@@ -5682,16 +5736,7 @@ mod tests {
         }).collect();
         for (elapsed, frame) in &frames {
             assert_eq!(frame.loading, None, "+{elapsed}: a brush ready within 400ms never builds the loading face");
-            let incoming = if *elapsed < menu.open.as_nanos() as u64 { fade_progress(*elapsed, menu.open) } else { 1.0 };
-            if *elapsed < menu.close.as_nanos() as u64 {
-                let [(from, out), (to, into)] = frame.faces[..] else { panic!("+{elapsed}: both faces are built while they crossfade, got {frame:?}") };
-                assert!(same_rect(from, old) && same_rect(to, new), "+{elapsed}: each face keeps its own rect: {from:?} {to:?} vs {old:?} {new:?}");
-                assert!((out - (1.0 - fade_progress(*elapsed, menu.close))).abs() < 1e-3 && (into - incoming).abs() < 1e-3,
-                    "+{elapsed}: the old face closes and the new one opens like a menu: {out} {into}");
-            } else {
-                let [(rect, opacity)] = frame.faces[..] else { panic!("+{elapsed}: one face is left after the crossfade, got {frame:?}") };
-                assert!(same_rect(rect, new) && (opacity - incoming).abs() < 1e-3, "+{elapsed}: only the new settings remain: {rect:?} at {opacity}");
-            }
+            assert_swapping(frame, old, new, *elapsed, &format!("+{elapsed}"));
         }
 
         let bar = rig.snap.bar_view(layer_ui::CanvasBarSlot::Settings).cloned().expect("settings bar");
@@ -5713,8 +5758,6 @@ mod tests {
 
     #[test]
     fn a_long_brush_load_crossfades_to_loading_at_400ms_and_back_when_ready_after_at_least_500ms() {
-        let menu = layer_ui_kit::CAPY_METRICS.motion.popup();
-        let (close, open) = (menu.close.as_nanos() as u64, menu.open.as_nanos() as u64);
         let (show, min_shown) = (layer_ui::BRUSH_LOADING_SHOW_DELAY_NS, layer_ui::BRUSH_LOADING_MIN_SHOWN_NS);
         for ready_after in [600_000_000u64, 1_200_000_000] {
             let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
@@ -5740,34 +5783,20 @@ mod tests {
                 (elapsed, rig.frame(t0 + elapsed, band))
             }).collect();
             let label = format!("ready after {}ms", ready_after / 1_000_000);
-            let loading = frames.iter().find(|(elapsed, _)| *elapsed == show + open).and_then(|(_, f)| f.faces.first().copied()).expect("settled loading face").0;
+            let loading = frames.iter().find(|(elapsed, _)| *elapsed == show + 300_000_000).and_then(|(_, f)| f.faces.first().copied()).expect("settled loading face").0;
             for (elapsed, frame) in &frames {
-                let opening = |since: u64| if elapsed - since < open { fade_progress(elapsed - since, menu.open) } else { 1.0 };
-                let crossfade = |from: Rect, to: Rect, since: u64| {
-                    let [(out_rect, out), (in_rect, into)] = frame.faces[..] else { panic!("{label} +{elapsed}: both faces are built while they crossfade, got {frame:?}") };
-                    assert!(same_rect(out_rect, from) && same_rect(in_rect, to), "{label} +{elapsed}: each face keeps its own rect: {out_rect:?} {in_rect:?}");
-                    assert!((out - (1.0 - fade_progress(elapsed - since, menu.close))).abs() < 1e-3 && (into - opening(since)).abs() < 1e-3,
-                        "{label} +{elapsed}: the faces close and open like a menu: {out} {into}");
-                };
-                let alone = |rect: Rect, opacity: f32| {
-                    assert!(matches!(frame.faces[..], [(r, o)] if same_rect(r, rect) && (o - opacity).abs() < 1e-3), "{label} +{elapsed}: one face {rect:?} at {opacity}, got {frame:?}");
-                };
-                if *elapsed < close {
-                    crossfade(old, settings, 0);
-                } else if *elapsed < show {
-                    assert_eq!(frame.loading, None, "{label} +{elapsed}: loading stays hidden for the first 400ms");
-                    alone(settings, opening(0));
-                } else if *elapsed < show + close {
-                    crossfade(settings, loading, show);
-                    assert_eq!(frame.loading, Some(opening(show)), "{label} +{elapsed}: the loading face fades in");
+                let at = format!("{label} +{elapsed}");
+                if *elapsed < show {
+                    assert_eq!(frame.loading, None, "{at}: loading stays hidden for the first 400ms");
+                    assert_swapping(frame, old, settings, *elapsed, &at);
                 } else if *elapsed < hide {
-                    alone(loading, opening(show));
-                    assert!(frame.loading.is_some(), "{label} +{elapsed}: the loading face stays until ready and at least 500ms");
-                } else if *elapsed < hide + close {
-                    crossfade(loading, settings, hide);
+                    assert_swapping(frame, settings, loading, elapsed - show, &at);
+                    assert!(near(frame.loading.unwrap_or(0.0), incoming_opacity(elapsed - show)),
+                        "{at}: the loading face fades in and stays until ready and at least 500ms: {frame:?}");
                 } else {
-                    assert_eq!(frame.loading, None, "{label} +{elapsed}: the loading face is gone");
-                    alone(settings, opening(hide));
+                    assert_swapping(frame, loading, settings, elapsed - hide, &at);
+                    let fading = Some(1.0 - incoming_opacity(elapsed - hide)).filter(|o| *o > 0.0);
+                    assert!(frame.loading.zip(fading).map_or(frame.loading == fading, |(o, e)| near(o, e)), "{at}: the loading face fades out and is gone: {frame:?}");
                 }
             }
         }
@@ -5796,7 +5825,7 @@ mod tests {
         }).collect();
         let owned_by_bar = |hits: &[Option<String>]| hits.iter().map(|h| h.as_deref().is_some_and(|h| h.contains("SettingsBar"))).collect::<Vec<_>>();
         let swapping = rig.frame(t0 + 30_000_000, band);
-        assert_eq!(swapping.faces.len(), 2, "the old and new settings crossfade: {swapping:?}");
+        assert!(swapping.texts.iter().any(|(_, _, opacity, _)| *opacity < 1.0), "the old and new settings crossfade: {swapping:?}");
         let beneath: Vec<_> = controls.iter().copied().filter(|&p| old.contains(p)).collect();
         assert!(!beneath.is_empty() && owned_by_bar(&rig.host.hit_probe(&beneath)).iter().all(|&owned| owned), "the new settings take input under the retiring ones");
         let edited = tap(&mut rig, beneath[0], t0 + 31_000_000);
@@ -5804,7 +5833,7 @@ mod tests {
 
         let _ = rig.frame(t0 + show, band);
         let crossfade = rig.frame(t0 + show + 30_000_000, band);
-        assert_eq!(crossfade.faces.len(), 2, "settings and loading crossfade: {crossfade:?}");
+        assert!(crossfade.faces.len() == 2 && crossfade.loading.is_some_and(|o| o < 1.0), "settings and loading crossfade: {crossfade:?}");
         let loading = a11y_bounds(&mut rig.host, "brush-loading-bar").expect("loading face").1;
         assert!(a11y_bounds(&mut rig.host, "settings-bar").is_none(), "the retiring settings leave the accessibility tree");
         let outside: Vec<_> = controls.into_iter().filter(|p| !loading.expand(4.0).contains(*p)).collect();
@@ -5816,9 +5845,8 @@ mod tests {
             let actions = tap(&mut rig, p, t0 + show + 40_000_000 + i as u64 * 2);
             assert!(actions.is_empty(), "a tap on a retiring control does nothing: {actions:?}");
         }
-        let close = layer_ui_kit::CAPY_METRICS.motion.popup().close.as_nanos() as u64;
-        let _ = rig.frame(t0 + show + close, band);
-        let faded = rig.build(t0 + show + close);
+        let _ = rig.frame(t0 + show + swap_ns(settings, loading), band);
+        let faded = rig.build(t0 + show + swap_ns(settings, loading));
         assert!(outside.iter().all(|&p| !faded.scene.hit_regions.opaque_at(p)), "once the retiring settings fade out the canvas takes the press");
 
         let mut reduced = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, true);
@@ -5832,28 +5860,94 @@ mod tests {
     }
 
     #[test]
-    fn rapid_brush_changes_crossfade_from_the_shown_face_and_end_on_the_last_brush() {
+    fn rapid_brush_changes_keep_the_glass_opaque_and_end_on_the_last_brush() {
+        let open = layer_ui_kit::CAPY_METRICS.motion.popup().open.as_nanos() as u64;
         let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
-        let [a, b, c, ..] = rig.brushes()[..] else { panic!("three brushes") };
+        let [a, b, c, d, ..] = rig.brushes()[..] else { panic!("four brushes") };
         let _ = rig.select(a, false, 10_000_000);
-        let band = bar_band(rig.settled_bar(500_000_000), rig.vp);
+        let rest = rig.settled_bar(500_000_000);
+        let band = bar_band(rest, rig.vp);
+        let check = |rig: &mut BarRig, from: u64, to: u64| for t in (from..=to).step_by(BAR_FRAME_NS as usize) {
+            let frame = rig.frame(t, band);
+            assert!(frame.faces.len() <= 2 && frame.coverage(center(rest)) >= 0.999, "+{t}: no stale face stays and the glass never thins: {frame:?}");
+        };
         let t0 = 1_000_000_000;
         let _ = rig.select(b, false, t0);
-        let shown_b = (0..=3u64).map(|i| rig.frame(t0 + i * BAR_FRAME_NS, band)).last().unwrap();
-        let [_, (_, b_opacity)] = shown_b.faces[..] else { panic!("b fades in over a: {shown_b:?}") };
         let t1 = t0 + 4 * BAR_FRAME_NS;
+        check(&mut rig, t0, t1);
         let _ = rig.select(c, false, t1);
+        let into = incoming_opacity(t1 - t0);
         let switched = rig.frame(t1, band);
-        let [(_, out), (_, into)] = switched.faces[..] else { panic!("c crossfades with b alone: {switched:?}") };
-        assert!((out - b_opacity).abs() < 1e-3 && into < 1e-3, "b fades out from where it was and c fades in: {out} {into} after {b_opacity}");
-        for i in 0..=30u64 {
-            let frame = rig.frame(t1 + i * BAR_FRAME_NS, band);
-            assert!(frame.faces.len() <= 2, "+{}: no stale face stays: {frame:?}", i * BAR_FRAME_NS);
-        }
-        let settled = rig.frame(t1 + 400_000_000, band);
+        assert!(switched.shown_texts().all(|(_, _, o)| near(o, 1.0) || near(o, into) || near(o, 1.0 - into)),
+            "a change while b fades in fades c in from where b was: {switched:?}");
+        let t2 = t0 + open + 3 * BAR_FRAME_NS;
+        check(&mut rig, t1, t2);
+        let _ = rig.select(d, false, t2);
+        let restarted = rig.frame(t2, band);
+        assert!(restarted.shown_texts().all(|(_, _, o)| o == 1.0), "a later change starts d from the settled settings: {restarted:?}");
+        check(&mut rig, t2, t2 + 400_000_000);
+        let settled = rig.frame(t2 + 400_000_000, band);
         let last = a11y_bounds(&mut rig.host, "settings-bar").expect("settings bar").1;
-        assert!(matches!(settled.faces[..], [(r, 1.0)] if same_rect(r, last)), "only c's settings remain: {settled:?}");
-        assert_eq!(rig.snap.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|bar| bar.key.as_deref()), Some(format!("brush/{c}").as_str()));
+        assert!(matches!(settled.faces[..], [(r, 1.0)] if same_rect(r, last)), "only d's settings remain: {settled:?}");
+        assert_eq!(rig.snap.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|bar| bar.key.as_deref()), Some(format!("brush/{d}").as_str()));
+    }
+
+    #[test]
+    fn a_brush_switch_with_the_same_bar_width_keeps_the_bar_and_the_shared_settings_still_and_crossfades_the_rest() {
+        let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, false, false);
+        let mut t = 10_000_000;
+        let bars = settled_bars(&mut rig, &mut t);
+        let (a, b) = bars.windows(2).find_map(|w| same_rect(w[0].1, w[1].1).then_some((w[0].0, w[1].0))).expect("two brushes with the same settings layout");
+        let settled_texts = |rig: &mut BarRig, id: u32, t: u64| {
+            let _ = rig.select(id, false, t);
+            let bar = rig.settled_bar(t + 500_000_000);
+            let frame = rig.frame(t + 500_000_000, bar_band(bar, rig.vp));
+            (bar, frame.texts[0].3, frame.shown_texts().map(|(text, rect, _)| (text.to_owned(), rect)).collect::<Vec<_>>())
+        };
+        let (_, _, new_texts) = settled_texts(&mut rig, b, t);
+        let (bar, rest, old_texts) = settled_texts(&mut rig, a, t + 1_000_000_000);
+        let shared: Vec<_> = old_texts.iter().filter(|text| new_texts.contains(text)).collect();
+        assert!(!shared.is_empty() && shared.len() < new_texts.len(), "the two brushes share some settings and differ in others: {old_texts:?} {new_texts:?}");
+        let band = bar_band(bar, rig.vp);
+        let t0 = t + 3_000_000_000;
+        let _ = rig.select(b, false, t0);
+        for elapsed in (0..=swap_ns(bar, bar) + 2 * BAR_FRAME_NS).step_by(BAR_FRAME_NS as usize / 2) {
+            let frame = rig.frame(t0 + elapsed, band);
+            assert!(frame.coverage(center(bar)) >= 0.999, "+{elapsed}: the bar's glass never thins: {frame:?}");
+            assert!(matches!(frame.worlds[..], [(r, [1.0, 1.0])] if same_rect(r, bar)), "+{elapsed}: one surface stays in place: {frame:?}");
+            assert!(frame.texts.iter().all(|text| text.3 == rest), "+{elapsed}: the settings neither scale nor move: {frame:?}");
+            assert!(frame.surfaces_first, "+{elapsed}: the surface is painted beneath both settings: {frame:?}");
+            assert_swapping(&frame, bar, bar, elapsed, &format!("+{elapsed}"));
+            for (text, rect) in &shared {
+                let shown: Vec<_> = frame.shown_texts().filter(|(t, r, _)| t == text && same_rect(*r, *rect)).map(|(_, _, o)| o).collect();
+                assert_eq!(shown, [1.0], "+{elapsed}: {text:?}, shown by both brushes, stays drawn once at full strength");
+            }
+        }
+    }
+
+    #[test]
+    fn a_brush_switch_to_another_bar_width_keeps_the_overlap_opaque_and_scales_the_new_bar_in() {
+        let enter_scale = layer_ui_kit::CAPY_METRICS.motion.popup().scale;
+        let mut rig = BarRig::new([1400.0, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true, false);
+        let mut t = 10_000_000;
+        let bars = settled_bars(&mut rig, &mut t);
+        let (a, b) = bars.windows(2).find_map(|w| ((w[0].1.width - w[1].1.width).abs() > 40.0).then_some((w[0].0, w[1].0))).expect("two brushes with different bar widths");
+        let _ = rig.select(a, false, t);
+        let old = rig.settled_bar(t + 500_000_000);
+        let band = bar_band(old, rig.vp);
+        let t0 = t + 1_000_000_000;
+        let _ = rig.select(b, false, t0);
+        let new = a11y_bounds(&mut rig.host, "settings-bar").expect("new settings bar").1;
+        let overlap = center(old.intersect(new));
+        for elapsed in (0..=swap_ns(old, new) + 2 * BAR_FRAME_NS).step_by(BAR_FRAME_NS as usize / 2) {
+            let frame = rig.frame(t0 + elapsed, band);
+            if elapsed == 0 {
+                assert!(matches!(frame.worlds[..], [(_, [1.0, 1.0]), (_, s)] if s == [enter_scale; 2]), "the new bar starts at the menu's enter scale: {frame:?}");
+            }
+            assert!(frame.coverage(overlap) >= 0.999, "+{elapsed}: the glass never thins where the bars overlap: {frame:?}");
+            assert!(frame.surfaces_first, "+{elapsed}: both surfaces are painted beneath both settings: {frame:?}");
+            assert_swapping(&frame, old, new, elapsed, &format!("+{elapsed}"));
+        }
     }
 
     #[test]

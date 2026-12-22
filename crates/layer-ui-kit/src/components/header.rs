@@ -1246,14 +1246,13 @@ pub fn brush_loading_bar_size(label: &str, theme: &CapyTheme, with_progress: boo
     [(text_w + pad_x * 2.0).max(min_w).ceil(), CANVAS_BAR_HEIGHT]
 }
 
-pub fn paint_brush_loading_bar<T, O>(
+pub fn paint_brush_loading_content<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     rect: Rect,
     label: &str,
     progress: Option<f32>,
 ) {
-    paint_canvas_bar_surface(ctx, theme, rect);
     let (m, c) = (&theme.metrics, &theme.palette);
     let style = m.typography.label;
     let pad_x = (rect.height * 0.5).min(rect.width * 0.25);

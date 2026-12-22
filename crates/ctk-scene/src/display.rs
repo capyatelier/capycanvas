@@ -770,7 +770,16 @@ impl DrawCmd {
     pub fn effect(&self) -> EffectId { self.meta().2 }
 
     pub fn world_bounds(&self, transforms: &TransformTree) -> Rect {
-        let local = match self {
+        let world = transforms.transform_rect(self.transform(), self.local_bounds());
+        match self {
+            Self::TextRun(run) => run.rotation.bounds(world),
+            Self::Image { rotation, .. } | Self::Icon { rotation, .. } => rotation.bounds(world),
+            _ => world,
+        }
+    }
+
+    pub fn local_bounds(&self) -> Rect {
+        match self {
             Self::QuadSdf { rect, .. }
             | Self::StepArea { rect, .. }
             | Self::GlassPanel { rect, .. }
@@ -812,12 +821,6 @@ impl DrawCmd {
             Self::GlyphRun { glyphs, .. } => glyphs.iter().fold(Rect::ZERO, |b, g| {
                 b.union(Rect::new(g.x, g.y - g.size_px, g.size_px, g.size_px * 1.4))
             }),
-        };
-        let world = transforms.transform_rect(self.transform(), local);
-        match self {
-            Self::TextRun(run) => run.rotation.bounds(world),
-            Self::Image { rotation, .. } | Self::Icon { rotation, .. } => rotation.bounds(world),
-            _ => world,
         }
     }
 
