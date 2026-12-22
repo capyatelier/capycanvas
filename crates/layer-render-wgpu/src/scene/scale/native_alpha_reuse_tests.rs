@@ -1215,7 +1215,7 @@ fn source_only_dry_updates_reach_the_next_prediction_and_display() {
                 crate::test_support::submit_ready(&mut r, current).unwrap();crate::test_support::submit_ready(&mut reference, FramePacket {composite_all:true,..current}).unwrap();
             }
             r.wait_idle().unwrap();reference.wait_idle().unwrap();
-            assert_eq!(r.preview_level==0,opacity<1.,"only partial opacity keeps a full-native prediction");assert!(!r.preview_contribution);
+            assert!(r.preview_level > 0, "dry relief keeps a reduced prediction at full and partial opacity");assert!(!r.preview_contribution);
             let footprint = &r.preview_layers.get(&target).unwrap().footprint;
             for page in r.preview_pages_for(target) {
                 if !footprint.contains(&page.coordinate) {continue;}
@@ -1268,4 +1268,56 @@ fn textured_pen_effect_scene_preview_contribution_reduces_cancels_and_matches_co
     send(&mut reference, &ref_doc, &[last], &[batch(ref_target, DabBatchKind::Persistent, &last, [false, true])]);
     let accepted = r.readback_srgb_rgba8().unwrap();
     assert_eq!((&accepted, &accepted), (&exact, &reference.readback_srgb_rgba8().unwrap()));
+}
+
+#[test]
+fn partial_opacity_dry_relief_under_native_effect_keeps_native_prediction() {
+    let (extent, blend) = ([517, 259], layer_core::BlendSpace::Perceptual);
+    let send = |r: &mut WgpuRasterizer, d: &Document, dabs: &[Dab], batches: &[DabBatch], cold: bool| {
+        let mut f = FramePacket { composite_all: cold, blend_space: blend, dabs, dab_batches: batches, ..packet(d.scene(), extent) };
+        f.view = layer_render::ViewState { width_px: 130, height_px: 65, document_to_surface: [0.25, 0., 0., 0.25, 0., 0.] };
+        submit_published(r, f);
+    };
+    let make = || {
+        let mut doc = document_at(extent);
+        composition_mut(&mut doc).blend = blend;
+        paint_mut(&mut doc, 0).base = Some(layer_core::authored::PaintBase::new(rgba8_source(extent, |x, y| [(x % 251) as u8, (y % 239) as u8, 173, 211]).into()));
+        let target = source_at(&doc, 0);
+        attach_filter(&mut doc, "threshold");
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        send(&mut r, &doc, &[], &[], false);
+        (doc, target, r)
+    };
+    let ((doc, target, mut r), (ref_doc, ref_target, mut reference)) = (make(), make());
+    let mut style = crate::layer_tests::preset_style(DefaultBrushPreset::Pencil);
+    style.opacity = 0.64;
+    style.blend_space = blend;
+    let relief = style.contact.unwrap().dry.unwrap().pose(0.85).relief;
+    let dab_at = |c: [f32; 2], m: [f32; 2]| {
+        let mut d = crate::tests::test_dab(c, [0.05, 0.12, 0.35, 1.], 1.);
+        d.radii = [26., 19.];
+        d.previous = [26., 19., 1., 0.];
+        d.motion = m;
+        d.flow = 0.76;
+        d.contact = [0.7, relief[0], relief[1], relief[2]];
+        d.previous_contact = d.contact;
+        d
+    };
+    let (first, last) = (dab_at([140.5, 128.5], [16., 4.]), dab_at([176.5, 136.5], [18., 4.]));
+    let batch = |t, kind, d: &Dab, [s, e]: [bool; 2]| DabBatch {
+        kind,
+        stroke_id: StrokeId(9),
+        dab_count: 1,
+        stroke_start: s,
+        stroke_end: e,
+        ..dab_batch(t, style.clone(), d.bounds())
+    };
+    send(&mut r, &doc, &[first], &[batch(target, DabBatchKind::Persistent, &first, [true, false])], false);
+    send(&mut reference, &ref_doc, &[first], &[batch(ref_target, DabBatchKind::Persistent, &first, [true, false])], true);
+    let preview = batch(target, DabBatchKind::Preview, &last, [false, false]);
+    send(&mut r, &doc, &[last], std::slice::from_ref(&preview), false);
+    send(&mut reference, &ref_doc, &[last], &[batch(ref_target, DabBatchKind::Preview, &last, [false, false])], true);
+    assert_eq!(r.preview_level, 0);
+    assert!(!r.preview_contribution);
+    assert_pixels_equal(&display_pixels(&r), &display_pixels(&reference), r.scale_display.as_ref().unwrap().plan.size[0], "partial dry relief under native effect");
 }

@@ -735,17 +735,21 @@ pub(super) fn display_preview_eligible(style: &layer_render::DabStyle) -> bool {
         && style.contact.is_some_and(|contact| contact.dry.is_none() && contact.bristles.is_none())
 }
 
-pub(super) fn native_dry_preview_eligible(style: &layer_render::DabStyle) -> bool {
-    style.execution == BrushExecution::Dry && style.opacity == 1. && style.rendering.blend_mode == BrushBlendMode::Normal
+fn dry_relief_preview_eligible(style: &layer_render::DabStyle) -> bool {
+    style.execution == BrushExecution::Dry && style.rendering.blend_mode == BrushBlendMode::Normal
         && style.contact.is_some_and(|c| c.dry.is_some()) && contact_flags(style.contact) & !(67|2048|4096|32768) == 0
         && style.rendering.accumulation == BrushAccumulation::Flow && !style.rendering.edge_after_stroke
         && !style.alpha_locked && style.selection.is_none()
 }
 
+pub(super) fn native_dry_preview_eligible(style: &layer_render::DabStyle) -> bool {
+    style.opacity == 1. && dry_relief_preview_eligible(style)
+}
+
 /// Predictions of these contacts evaluate at the reduced display level when
 /// the view is zoomed out; the committed stroke replaces them at full resolution.
 pub(super) fn reduced_preview_eligible(style: &layer_render::DabStyle) -> bool {
-    display_preview_eligible(style) || native_dry_preview_eligible(style)
+    display_preview_eligible(style) || dry_relief_preview_eligible(style)
 }
 
 #[cfg(test)]
@@ -1620,5 +1624,44 @@ mod tests {
             MaterialOperation::Coverage,
         );
         assert!(breakup_source.contains("ink_breakup_factor"));
+    }
+
+    #[test]
+    fn partial_opacity_dry_relief_uses_reduced_preview_without_contribution() {
+        use layer_core::DefaultBrushPreset::{Charcoal, Chalk, Crayon, PastelBlock, Pencil, PointyPencil, ShadingPencil};
+
+        for preset in [Pencil, PointyPencil, ShadingPencil, Charcoal, Chalk, PastelBlock, Crayon] {
+            let mut style = crate::layer_tests::preset_style(preset);
+            assert!(reduced_preview_eligible(&style), "{preset:?} default reduced");
+            assert_eq!(native_dry_preview_eligible(&style), style.opacity == 1., "{preset:?} default native contribution");
+
+            style.opacity = 1.0;
+            assert!(reduced_preview_eligible(&style), "{preset:?} full opacity reduced");
+            assert!(native_dry_preview_eligible(&style), "{preset:?} full opacity native contribution");
+
+            style.opacity = 0.64;
+            assert!(reduced_preview_eligible(&style), "{preset:?} partial opacity reduced");
+            assert!(!native_dry_preview_eligible(&style), "{preset:?} partial opacity must not use contribution");
+
+            let mut multiplied = style.clone();
+            multiplied.rendering.blend_mode = BrushBlendMode::Multiply;
+            assert!(!reduced_preview_eligible(&multiplied));
+
+            let mut locked = style.clone();
+            locked.alpha_locked = true;
+            assert!(!reduced_preview_eligible(&locked));
+
+            let mut selected = style.clone();
+            selected.selection = Some(Arc::new(layer_core::Selection::full()));
+            assert!(!reduced_preview_eligible(&selected));
+
+            let mut uniform = style.clone();
+            uniform.rendering.accumulation = BrushAccumulation::Uniform;
+            assert!(!reduced_preview_eligible(&uniform));
+
+            let mut edged = style;
+            edged.rendering.edge_after_stroke = true;
+            assert!(!reduced_preview_eligible(&edged));
+        }
     }
 }
