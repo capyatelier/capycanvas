@@ -10,6 +10,18 @@ APP = "art.capycanvas.cc9_benchtools_main"
 OTHER = "art.capycanvas.cc9_benchtools_base"
 UID = 11605
 PNG = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + (2880).to_bytes(4, "big") + (1800).to_bytes(4, "big")
+PAPER, GREY, INK, ACCENT = (244, 241, 234), (233, 233, 233), (30, 30, 30), (52, 130, 228)
+
+
+def raw(width, height, fill=PAPER, boxes=(), header=16):
+    rgba = bytearray(bytes([*fill, 255]) * (width * height))
+    for color, x0, y0, x1, y1 in boxes:
+        for y in range(y0, y1):
+            rgba[(y * width + x0) * 4:(y * width + x1) * 4] = bytes([*color, 255]) * (x1 - x0)
+    return width.to_bytes(4, "little") + height.to_bytes(4, "little") + (1).to_bytes(4, "little") + bytes(header - 12) + bytes(rgba)
+
+
+TABLET = raw(1280, 800)
 
 
 def histogram(name, buckets):
@@ -66,14 +78,21 @@ class ReportedMetricsTest(unittest.TestCase):
         self.assertEqual(reported["fps"], {"kind": "ratio", "samples": [[600, 5000]], "evidence": "timestats"})
         gaps = reported["gap_p99_ms"]["samples"]
         self.assertEqual((len(gaps), max(gaps), reported["gap_p99_ms"]["kind"]), (599, 40, "p99"))
+        self.assertEqual((reported["gap_longest_ms"]["samples"], reported["gap_overflow_frames"]["samples"]), ([1000], [1]))
         self.assertEqual(reported["post_to_present_p50_ms"]["samples"], [12] * 300 + [13] * 295 + [30] * 5)
         self.assertEqual(reported["post_to_present_p99_ms"]["kind"], "p99")
         self.assertEqual(reported["client_composition_frames"]["samples"], [4])
+
+    def test_the_longest_gap_is_the_largest_bucket_that_holds_frames(self):
+        stats = bench_android.parse_timestats(dump([layer("bbq-wrapper#1", UID, 90, {16: 80, 33: 9, 50: 0, 1000: 0})]))
+        reported = bench_android.reported(stats, UID, 1500)
+        self.assertEqual((reported["gap_longest_ms"]["samples"], reported["gap_overflow_frames"]["samples"]), ([33], [0]))
 
     def test_a_tap_step_reports_frames_without_a_rate(self):
         reported = bench_android.reported(self.stats, UID)
         self.assertNotIn("fps", reported)
         self.assertNotIn("gap_p99_ms", reported)
+        self.assertNotIn("gap_longest_ms", reported)
         self.assertEqual(reported["presented_frames"]["samples"], [600])
 
     def test_no_app_frames_report_nothing(self):
@@ -117,33 +136,93 @@ class ParsingTest(unittest.TestCase):
 
     def test_geometry_scales_the_toolbar_with_density(self):
         shape = bench_android.geometry(2880, 1800, 320)
-        self.assertEqual(shape["menu"], (174, 64))
+        self.assertEqual(shape["menu"], (276, 64))
         self.assertEqual([round(value) for value in shape["stroke"][:2]], [1440, 990])
+
+    def test_a_phone_targets_its_rail_in_landscape_and_refuses_portrait(self):
+        shape = bench_android.geometry(2280, 1080, 420)
+        self.assertEqual([round(value) for value in shape["menu"]], [189, 388])
+        cx, cy, rx, ry = shape["hover"]
+        self.assertLess(rx, ry)
+        self.assertLess(cy - ry, shape["menu"][1])
+        with self.assertRaisesRegex(SystemExit, "landscape"):
+            bench_android.geometry(1080, 2280, 420)
+
+    def test_raw_captures_with_either_header_give_their_pixels(self):
+        for header in (12, 16):
+            image = bench_android.raw_image(raw(4, 2, boxes=[(INK, 1, 1, 2, 2)], header=header))
+            self.assertEqual(image[:2], (4, 2))
+            self.assertEqual((bench_android.pixel(image, 0, 0), bench_android.pixel(image, 1, 1)), (PAPER, INK))
+        with self.assertRaises(ValueError):
+            bench_android.raw_image(raw(4, 2)[:20])
+
+    def test_blank_paper_needs_warm_paper_under_the_whole_stroke(self):
+        shape = bench_android.geometry(1280, 800, 180)
+        cx, cy, rx, _ = shape["stroke"]
+        self.assertTrue(bench_android.on_paper(bench_android.raw_image(TABLET), shape))
+        retained = raw(1280, 800, boxes=[(INK, round(cx + rx) - 3, round(cy) - 3, round(cx + rx) + 3, round(cy) + 3)])
+        self.assertFalse(bench_android.on_paper(bench_android.raw_image(retained), shape))
+        self.assertFalse(bench_android.on_paper(bench_android.raw_image(raw(1280, 800, GREY)), shape))
+
+    def test_the_button_that_appears_is_found_and_one_already_shown_is_not(self):
+        gallery = bench_android.raw_image(raw(320, 200, GREY, [(ACCENT, 280, 4, 316, 20)]))
+        dialog = bench_android.raw_image(raw(320, 200, GREY, [(ACCENT, 280, 4, 316, 20), (ACCENT, 200, 160, 240, 180)]))
+        self.assertEqual(bench_android.appeared_button(gallery, dialog), (220, 168))
+        with self.assertRaisesRegex(RuntimeError, "no Create button"):
+            bench_android.appeared_button(gallery, gallery)
+
+
+class JourneysTest(unittest.TestCase):
+    shape = bench_android.geometry(2880, 1800, 320)
+
+    def summary(self, flags, step="draw.pen"):
+        versions = {"a": {"flag": None}, **{f"b{index}": {"flag": flag} for index, flag in enumerate(flags)}}
+        return {"devices": {"huion": {"steps": {step: {"metrics": {"gap_longest_ms": {"versions": versions}}}}}}}
+
+    def test_a_subset_keeps_the_journey_order(self):
+        ids = [gesture["id"] for gesture in bench_android.gestures(self.shape, [bench_android.JOURNEYS[name] for name in ("menu", "pen")])]
+        self.assertEqual(ids, ["draw.pen", "ui.menu"])
+
+    def test_journeys_must_be_known(self):
+        args = bench_android.parse(["run", "--device", "huion", "--versions", "a,b", "--journeys", "pen,menu"])
+        self.assertEqual(args.journeys, ["pen", "menu"])
+        with self.assertRaises(SystemExit):
+            bench_android.parse(["run", "--device", "huion", "--versions", "a,b", "--journeys", "pen,zoom"])
+
+    def test_regressed_or_ambiguous_journeys_run_again(self):
+        self.assertEqual(bench_android.rerun_journeys(self.summary(["ambiguous"]), "huion", 3), ["pen"])
+        self.assertEqual(bench_android.rerun_journeys(self.summary([None, "regressed"], "nav.pan"), "huion", 3), ["pan"])
+
+    def test_settled_flags_and_long_runs_do_not_run_again(self):
+        self.assertEqual(bench_android.rerun_journeys(self.summary(["improved", None]), "huion", 3), [])
+        self.assertEqual(bench_android.rerun_journeys(self.summary(["ambiguous"]), "huion", bench_android.RERUN_PASSES), [])
+        self.assertEqual(bench_android.rerun_journeys({"devices": {}}, "huion", 3), [])
 
 
 class FakeAdb:
-    def __init__(self, focus, stats=None):
+    def __init__(self, focus, stats=None, screens=()):
         self.focus, self.moving_stats, self.calls = list(focus), stats or dump([layer("bbq-wrapper#1", UID, 40, {8: 39}, {12: 40})]), []
-        self.dumps_since_launch = self.injected = 0
+        self.screens = list(screens)
+        self.moved = False
         self.foreground = APP
 
     def __call__(self, *args, binary=False, check=True):
         self.calls.append(args)
         command = args[1] if args[0] == "shell" else ""
         if args[0] == "exec-out":
-            return PNG
+            return PNG if "-p" in args else self.screens.pop(0) if self.screens else TABLET
         if "mCurrentFocus" in command:
             return f"mCurrentFocus=Window{{1 u0 {self.focus.pop(0) if self.focus else self.foreground}/x}}"
         if "--timestats -dump" in command:
-            self.dumps_since_launch += 1
-            return self.moving_stats if self.injected else dump([layer("bbq-wrapper#1", UID, 40 if self.dumps_since_launch == 1 else 0)])
+            moved, self.moved = self.moved, False
+            return self.moving_stats if moved else dump([layer("bbq-wrapper#1", UID, 0)])
         if "app_process" in command:
-            self.injected += 1
+            self.moved = True
             words = command.split()[4:]
-            kind = next(word for word in ("stroke", "hover", "pan", "tap", "undo") if word in words)
+            kind = next(word for word in ("stroke", "hover", "pan", "tap", "undo", "new") if word in words)
             return f"{kind}_start 1000000000\n{kind}_end 6000000000\n"
         if "am start" in command:
-            self.dumps_since_launch = self.injected = 0
+            self.moved = True
             self.foreground = command.split("-n ")[1].split("/")[0]
             return "Status: ok\n"
         return ""
@@ -201,7 +280,7 @@ class MeasureTest(unittest.TestCase):
     def test_the_launch_screenshot_comes_before_the_first_input_and_every_input_is_guarded(self):
         adb = FakeAdb([])
         with tempfile.TemporaryDirectory() as directory:
-            steps, size = bench_android.measure(tablet(adb), self.entry, directory, 280)
+            steps, size = bench_android.measure(tablet(adb), self.entry, directory, 180)
             self.assertTrue((Path(directory) / "launch.png").is_file())
             self.assertTrue((Path(directory) / "menu.png").is_file())
         self.assertEqual(size, (2880, 1800))
@@ -215,18 +294,57 @@ class MeasureTest(unittest.TestCase):
 
     def test_steps_carry_the_marks_window_and_reported_metrics(self):
         with tempfile.TemporaryDirectory() as directory:
-            steps, _ = bench_android.measure(tablet(FakeAdb([])), self.entry, directory, 280)
+            steps, _ = bench_android.measure(tablet(FakeAdb([])), self.entry, directory, 180)
         pen, menu = steps[0], steps[3]
         self.assertEqual((pen["begin_ns"], pen["end_ns"], pen["status"]), (1_000_000_000, 6_000_000_000, "ok"))
         self.assertEqual(pen["reported"]["fps"]["samples"], [[40, 5000.0]])
         self.assertNotIn("fps", menu["reported"])
+
+    def test_only_the_chosen_journeys_are_measured(self):
+        with tempfile.TemporaryDirectory() as directory:
+            steps, _ = bench_android.measure(tablet(FakeAdb([])), self.entry, directory, 180, ["ui.menu"])
+        self.assertEqual([step["id"] for step in steps], ["ui.menu"])
+
+    def test_a_launch_away_from_blank_paper_stops_before_any_input(self):
+        adb = FakeAdb([], screens=[raw(1280, 800, GREY)])
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(RuntimeError, "blank paper"):
+            bench_android.measure(tablet(adb), self.entry, directory, 180)
+        self.assertEqual(adb.commands("app_process"), [])
+
+
+class PrepareTest(unittest.TestCase):
+    entry = {"app_id": APP, "uid": UID, "label": "main"}
+    gallery = raw(1280, 800, GREY, [(ACCENT, 1180, 10, 1270, 40)])
+    dialog = raw(1280, 800, GREY, [(ACCENT, 1180, 10, 1270, 40), (ACCENT, 940, 620, 1020, 660)])
+
+    def test_a_drawing_already_on_paper_is_kept_without_input(self):
+        adb = FakeAdb([])
+        bench_android.prepare(tablet(adb), self.entry, 180)
+        self.assertEqual(adb.commands("app_process"), [])
+        self.assertIn(f"run-as {APP} sh -c 'rm -rf files/capy-bench-start && cp -a files/capy-bench files/capy-bench-start'", adb.calls[-1])
+        self.assertIn(f"--es capy_storage_dir /data/user/0/{APP}/files/capy-bench", adb.calls[adb.commands("am start")[0]][1])
+
+    def test_an_app_that_opens_elsewhere_creates_a_drawing_then_reopens_it_on_paper(self):
+        adb = FakeAdb([], screens=[self.gallery, self.dialog, TABLET])
+        bench_android.prepare(tablet(adb), self.entry, 180)
+        new, create = (adb.calls[index][1] for index in adb.commands("app_process"))
+        self.assertTrue(new.endswith("AndroidPenMotion 0 0 0 0 new"))
+        self.assertTrue(create.endswith("AndroidTouchMotion tap 980 640"))
+        self.assertEqual(len(adb.commands("am start")), 2)
+        self.assertLess(adb.commands("am start")[1], adb.commands("run-as")[0])
+
+    def test_a_new_drawing_that_does_not_reopen_on_paper_stops_the_run(self):
+        adb = FakeAdb([], screens=[self.gallery, self.dialog, self.gallery])
+        with self.assertRaisesRegex(RuntimeError, "did not reopen"):
+            bench_android.prepare(tablet(adb), self.entry, 180)
+        self.assertEqual(adb.commands("run-as"), [])
 
 
 class SessionTest(unittest.TestCase):
     def record(self, directory, keep=False):
         entries = {label: {"label": label, "app_id": f"{OTHER}_{label}", "apk": f"/x/{label}.apk", "apk_sha256": "ab" * 32, "commit": "c" * 40}
                    for label in ("a", "b")}
-        return {"device": "huion", "entries": entries, "dex": "/x/classes.dex", "keep_installed": keep,
+        return {"device": "huion", "entries": entries, "dex": "/x/classes.dex", "keep_installed": keep, "journeys": list(bench_android.JOURNEYS.values()),
                 "order": [{"version": "a", "pass": 1, "cold": False}, {"version": "b", "pass": 1, "cold": False}]}
 
     def run_session(self, adb, record, directory):
@@ -260,7 +378,19 @@ class SessionTest(unittest.TestCase):
             run.write_text(json.dumps({"versions": ["a", "b"], "devices": {"huion": {}}, "date": "2026-12-07"}))
             summary = bench_analyze.analyze_run(Path(directory))
             self.assertIn("fps", summary["devices"]["huion"]["steps"]["draw.pen"]["metrics"])
+            self.assertIn("gap_longest_ms", summary["devices"]["huion"]["steps"]["draw.pen"]["metrics"])
             self.assertIn("draw.pen", bench_analyze.format_table(summary))
+
+    def test_every_pass_starts_from_the_storage_kept_after_warm_up(self):
+        adb = self.adb_for()
+        with tempfile.TemporaryDirectory() as directory:
+            self.run_session(adb, self.record(directory), Path(directory) / "huion")
+        storage = [" ".join(adb.calls[index]) for index in adb.commands("run-as")]
+        self.assertEqual([("capy-bench-start &&" in command, command.split()[2]) for command in storage],
+                         [(True, f"{OTHER}_a"), (True, f"{OTHER}_b"), (False, f"{OTHER}_a"), (False, f"{OTHER}_b")])
+        launches = adb.commands("am start")
+        for restore in adb.commands("run-as")[2:]:
+            self.assertTrue(any(restore < launch for launch in launches))
 
     def test_timestats_are_enabled_and_own_apps_removed_when_a_run_stops(self):
         adb = self.adb_for(["com.android.chrome"] * 10)
@@ -268,7 +398,7 @@ class SessionTest(unittest.TestCase):
             self.run_session(adb, self.record(directory), Path(directory) / "huion")
         self.assertEqual(adb.commands("app_process"), [])
         self.assertIn("--timestats -enable", " ".join(adb.calls[adb.commands("--timestats -enable")[-1]]))
-        self.assertGreater(adb.commands("--timestats -enable")[-1], adb.commands("screencap")[0])
+        self.assertGreater(adb.commands("--timestats -enable")[-1], adb.commands("am start")[0])
         self.assertEqual(len(adb.commands("uninstall")), 2)
         self.assertEqual(len(adb.commands("rm -f")), 1)
 

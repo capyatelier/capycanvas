@@ -19,8 +19,8 @@ LOW_MEMORY_KIB = 1 << 20
 COMPOSITE_LEVELS = 8
 OUTCOMES = ("refused", "timeout")
 TIER_RATES = {"low": 60, "mid": 90, "high": 120, "top": 120}
-TIERS = {"tcl": ("low", 60.0), "movinkpad11": ("mid", 90.0), "xppen": ("mid", 90.0), "sm_t878u": ("high", 120.0), "movinkpad14": ("top", 120.0), "sm_n970u1": ("low", 60.0),
-         "huion": ("low", 60.0)}
+TIERS = {"tcl": ("low", 60.0), "movinkpad11": ("mid", 90.0), "xppen": ("mid", 90.0), "sm_t878u": ("high", 120.0), "movinkpad14": ("top", 120.0), "note10": ("low", 60.0),
+         "huion": ("low", 60.0), "rubens_t8": ("low", 60.0)}
 MEMORY = (("os_available_min_kib", "os_available_kib", min), ("app_rss_max_kib", "app_rss_kib", max),
           ("gpu_max_kib", "gpu_kib", max))
 UNITS = {"fps": "fps", "s": "1/s", "ms": "ms", "kib": "KiB", "bytes": "bytes", "diff": "levels", "frames": "frames", "pct": "%"}

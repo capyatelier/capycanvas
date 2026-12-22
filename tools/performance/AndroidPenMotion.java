@@ -18,7 +18,7 @@ public final class AndroidPenMotion {
 
     private AndroidPenMotion(float cx, float cy, float rx, float ry) throws Exception {
         this.cx = cx; this.cy = cy; this.rx = rx; this.ry = ry;
-        Class<?> manager = Class.forName("android.hardware.input.InputManagerGlobal");
+        Class<?> manager = AndroidTouchMotion.inputManager();
         input = manager.getMethod("getInstance").invoke(null);
         inject = manager.getMethod("injectInputEvent", InputEvent.class, int.class);
         properties[0].id = 7;
@@ -54,18 +54,18 @@ public final class AndroidPenMotion {
         }
         mark(name + "_end");
     }
-    private void history(String name, boolean redo) throws Exception {
+    private void chord(String name, int key, boolean shift) throws Exception {
         mark(name + "_start");
         long now = SystemClock.uptimeMillis();
         int meta = KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON;
-        if (redo) meta |= KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
+        if (shift) meta |= KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
         for (int action : new int[]{KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP})
-            send(new KeyEvent(now, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_Z, 0,
+            send(new KeyEvent(now, SystemClock.uptimeMillis(), action, key, 0,
                 meta, -1, 0, 0, InputDevice.SOURCE_KEYBOARD));
         mark(name + "_end");
     }
     public static void main(String[] args) throws Exception {
-        if (args.length < 5 || args.length > 7) throw new IllegalArgumentException("centerX centerY radiusX radiusY [workflow|hover|stroke|undo|redo] [turnsPerSecond] [strokeSeconds]");
+        if (args.length < 5 || args.length > 7) throw new IllegalArgumentException("centerX centerY radiusX radiusY [workflow|hover|stroke|undo|redo|new] [turnsPerSecond] [strokeSeconds]");
         double hz = args.length > 5 ? Double.parseDouble(args[5]) : 1;
         int seconds = args.length > 6 ? Integer.parseInt(args[6]) : 10;
         if (!(hz > 0 && hz <= 2 && seconds >= 1 && seconds <= 300)) throw new IllegalArgumentException("Invalid rate/duration");
@@ -74,13 +74,14 @@ public final class AndroidPenMotion {
         switch (args[4]) {
             case "hover": p.motion("hover", true, seconds, hz); break;
             case "stroke": p.motion("stroke", false, seconds, hz); break;
-            case "undo": p.history("undo", false); break;
-            case "redo": p.history("redo", true); break;
+            case "undo": p.chord("undo", KeyEvent.KEYCODE_Z, false); break;
+            case "redo": p.chord("redo", KeyEvent.KEYCODE_Z, true); break;
+            case "new": p.chord("new", KeyEvent.KEYCODE_N, false); break;
             case "workflow":
                 p.motion("hover_before", true, 5, 1); SystemClock.sleep(2000);
                 p.motion("stroke", false, seconds, hz); SystemClock.sleep(3000);
-                p.history("undo", false); SystemClock.sleep(3000);
-                p.history("redo", true); SystemClock.sleep(3000);
+                p.chord("undo", KeyEvent.KEYCODE_Z, false); SystemClock.sleep(3000);
+                p.chord("redo", KeyEvent.KEYCODE_Z, true); SystemClock.sleep(3000);
                 p.motion("hover_after", true, 5, 1); SystemClock.sleep(1000);
                 break;
             default: throw new IllegalArgumentException("Unknown action");

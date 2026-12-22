@@ -414,9 +414,11 @@ comes from the OS or the page goes in a step's `reported` metrics ([`bench_analy
 **Android.** On a reserved tablet,
 `python3 tools/performance/bench_android.py run --device movinkpad11 --versions origin/main~3,origin/main` builds each
 version under its own application ID and runs mirrored fresh-launch passes of a pen stroke, two-finger pan, toolbar hover
-and menu open and close. SurfaceFlinger time stats give displayed frames per second, present gaps, queue-to-present
-latency and client-composition frames. Input goes only to the app's focused window, and the run stops at the first other
-foreground window.
+and menu open and close; `--journeys pen,menu` picks a subset. Every pass starts from the same private Sketch drawing on
+blank paper, made during warm-up. SurfaceFlinger time stats give displayed frames per second, present gaps (p99, longest
+and past 1 s), queue-to-present latency and client-composition frames. A journey the analyzer flags regressed or ambiguous
+runs again with 6 passes per version as `<run_id>-rerun`. Input goes only to the app's focused window, and the run stops
+at the first other foreground window.
 
 **Web.** `python3 tools/performance/bench_web.py run --versions origin/main~3,origin/main` builds each version's Web app and
 drives a pen circle, two-finger pan and toolbar hover in Chrome in the private Linux display; add `--device movinkpad11` on

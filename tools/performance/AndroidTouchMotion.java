@@ -13,8 +13,16 @@ public final class AndroidTouchMotion {
     private final Object input;
     private final Method inject;
 
+    static Class<?> inputManager() throws ClassNotFoundException {
+        try {
+            return Class.forName("android.hardware.input.InputManagerGlobal");
+        } catch (ClassNotFoundException beforeAndroid14) {
+            return Class.forName("android.hardware.input.InputManager");
+        }
+    }
+
     private AndroidTouchMotion() throws Exception {
-        Class<?> manager = Class.forName("android.hardware.input.InputManagerGlobal");
+        Class<?> manager = inputManager();
         input = manager.getMethod("getInstance").invoke(null);
         inject = manager.getMethod("injectInputEvent", InputEvent.class, int.class);
     }
