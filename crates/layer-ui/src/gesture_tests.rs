@@ -1800,6 +1800,84 @@ fn continuous_canvas_navigation_follows_three_fingers_and_single_finger_continua
     assert_live_artwork_eq(incomplete.engine.document(), &painted);
 }
 
+fn assert_under(s: &UiSession<Recorder>, document: Point, surface: [f32; 2], context: &str) {
+    let moved = s.state.camera.input_transform().map(Point { x: surface[0], y: surface[1] });
+    assert!((moved.x - document.x).hypot(moved.y - document.y) < 0.01, "{context}: {moved:?} != {document:?}");
+}
+
+#[test]
+fn a_pinch_zooms_the_canvas_by_the_finger_span_ratio() {
+    for platform in Platform::ALL {
+        let spans = [(150f32, 300f32), (150., 190.), (600., 640.)];
+        let anchor = session(platform).state.camera.input_transform().map(Point { x: 500., y: 400. });
+        let zooms = spans.map(|(from, to)| {
+            let mut s = session(platform);
+            let zoom = s.state.camera.zoom;
+            finger(&mut s, 10, ContactPhase::Down, [500. - from * 0.5, 400.], 0);
+            finger(&mut s, 11, ContactPhase::Down, [500. + from * 0.5, 400.], 9);
+            for i in 1..=30u64 {
+                let half = (from + (to - from) * i as f32 / 30.) * 0.5;
+                finger(&mut s, 10, ContactPhase::Move, [500. - half, 400.], 9 + i * 8);
+                finger(&mut s, 11, ContactPhase::Move, [500. + half, 400.], 13 + i * 8);
+                pinch_frame(&mut s, 14 + i * 8);
+            }
+            (s.state.camera.zoom / zoom, s)
+        });
+        let ratios = zooms.each_ref().map(|(zoom, _)| *zoom);
+        assert!(ratios.iter().zip(spans).all(|(zoom, (from, to))| (zoom - to / from).abs() < 1e-4), "{platform:?}: zooms {ratios:?}");
+        for (_, s) in &zooms { assert_under(s, anchor, [500., 400.], &format!("{platform:?}")); }
+    }
+}
+
+#[test]
+fn a_two_finger_pan_moves_the_canvas_as_far_as_the_fingers() {
+    for platform in Platform::ALL {
+        let mut s = session(platform);
+        let start = s.state.camera.clone();
+        let anchor = s.state.camera.input_transform().map(Point { x: 500., y: 400. });
+        finger(&mut s, 10, ContactPhase::Down, [400., 400.], 0);
+        finger(&mut s, 11, ContactPhase::Down, [600., 400.], 9);
+        for i in 1..=25u64 {
+            let dx = 8. * i as f32;
+            finger(&mut s, 10, ContactPhase::Move, [400. + dx, 400.], 9 + i * 8);
+            finger(&mut s, 11, ContactPhase::Move, [600. + dx, 400.], 13 + i * 8);
+            pinch_frame(&mut s, 14 + i * 8);
+        }
+        let moved = s.state.camera.translation[0] - start.translation[0];
+        assert!((moved - 200.).abs() < 1e-3, "{platform:?}: the canvas moved {moved} pt");
+        assert!((s.state.camera.zoom / start.zoom - 1.).abs() < 1e-5, "{platform:?}: zoom {}", s.state.camera.zoom);
+        assert_under(&s, anchor, [700., 400.], &format!("{platform:?}"));
+    }
+}
+
+#[test]
+fn a_finger_joining_a_pending_pinch_moves_the_canvas_only_from_the_join() {
+    for platform in Platform::ALL {
+        let mut s = session(platform);
+        let start = s.state.camera.clone();
+        finger(&mut s, 10, ContactPhase::Down, [400., 400.], 0);
+        finger(&mut s, 11, ContactPhase::Down, [600., 400.], 9);
+        finger(&mut s, 10, ContactPhase::Move, [406., 400.], 20);
+        finger(&mut s, 12, ContactPhase::Down, [500., 600.], 30);
+        assert_eq!(s.state.camera, start, "{platform:?}: joining a pending pair stays still");
+        let centroid = [(406. + 600. + 500.) / 3., (400. + 400. + 600.) / 3.];
+        let anchor = s.state.camera.input_transform().map(Point { x: centroid[0], y: centroid[1] });
+        for i in 1..=10u64 {
+            let dy = 2. * i as f32;
+            for (id, [x, y]) in [(10, [406., 400.]), (11, [600., 400.]), (12, [500., 600.])] {
+                finger(&mut s, id, ContactPhase::Move, [x, y + dy], 20 + i * 8 + id);
+            }
+            pinch_frame(&mut s, 34 + i * 8);
+        }
+        let shift = [0, 1].map(|axis| s.state.camera.translation[axis] - start.translation[axis]);
+        assert!(shift[0].abs() < 1e-3 && (shift[1] - 20.).abs() < 1e-3, "{platform:?}: the canvas moved {shift:?} pt");
+        assert_under(&s, anchor, [centroid[0], centroid[1] + 20.], &format!("{platform:?}"));
+        let joined = s.state.camera.clone();
+        finger(&mut s, 12, ContactPhase::Up, [500., 620.], 200);
+        assert_eq!(s.state.camera, joined, "{platform:?}: a lift stays still");
+    }
+}
+
 #[test]
 fn two_finger_tap_allows_12pt_single_member_drift_for_default_rebound_draw_and_disabled() {
     let mut default_undo = painted_session();

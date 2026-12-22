@@ -243,6 +243,12 @@ struct TransformAccum {
 impl Default for TransformAccum {
     fn default() -> Self { Self { pan: [0.0; 2], zoom: 1.0, rotation: 0.0 } }
 }
+impl TransformAccum {
+    fn ending_at(self, to: [f32; 2]) -> Transform {
+        let from = [0, 1].map(|axis| (f64::from(to[axis]) - self.pan[axis]) as f32);
+        Transform { from, to, scale: self.zoom as f32, rotation: self.rotation as f32 }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Joinable { Nothing, Transform, AnyChord }
@@ -465,7 +471,7 @@ impl Contacts {
             if pan_motion > slop || zoom_motion > slop || rotation_motion > slop {
                 self.chord.disposition = Disposition::Accepted(Intent::Transform);
                 self.chord.hold_ns = None;
-                if step.transform.is_non_identity() { self.transform = Some(step.transform); }
+                self.transform = Some(self.chord.accum.ending_at(step.transform.to));
                 return Some(Intent::Transform);
             }
             return None;

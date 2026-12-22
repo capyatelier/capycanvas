@@ -258,7 +258,7 @@ fn canvas_transform_thresholds_reduction_and_scrub_priority() {
     assert!(pan.transform().is_none(), "exact 8 pt pan stays pending");
     assert_eq!(pan.contact(1, Phase::Move, Some([8.02, 0.0]), 22 * ms, policy, true), Some(Intent::Transform));
     let t = pan.transform().unwrap();
-    assert!((t.from[0] - 108.0).abs() < 1e-4 && (t.to[0] - 108.01).abs() < 1e-4 && (t.scale - 1.0).abs() < 1e-3);
+    assert!((t.from[0] - 100.0).abs() < 1e-4 && (t.to[0] - 108.01).abs() < 1e-4 && (t.scale - 199.98 / 200.0).abs() < 1e-6, "the claim carries the pan since Down: {t:?}");
 
     let mut zoom = Contacts::default();
     zoom.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
@@ -267,7 +267,7 @@ fn canvas_transform_thresholds_reduction_and_scrub_priority() {
     assert!(zoom.transform().is_none(), "exact 8 pt radius/pan stays pending");
     assert_eq!(zoom.contact(2, Phase::Move, Some([272.04, 0.0]), 21 * ms, policy, true), Some(Intent::Transform));
     let tz = zoom.transform().unwrap();
-    assert!((tz.scale - 136.02 / 136.0).abs() < 1e-5 && (tz.from[0] - 136.0).abs() < 1e-4 && (tz.to[0] - 136.02).abs() < 1e-4);
+    assert!((tz.scale - 136.02 / 128.0).abs() < 1e-6 && (tz.from[0] - 128.0).abs() < 1e-4 && (tz.to[0] - 136.02).abs() < 1e-4, "{tz:?}");
 
     let mut rot = Contacts::default();
     rot.contact(1, Phase::Down, Some([-100.0, 0.0]), 10 * ms, policy, true);
@@ -280,7 +280,8 @@ fn canvas_transform_thresholds_reduction_and_scrub_priority() {
     let over = 0.081_f32;
     let (s1, c1) = over.sin_cos();
     assert_eq!(rot.contact(2, Phase::Move, Some([100.0 * c1, 100.0 * s1]), 22 * ms, policy, true), Some(Intent::Transform));
-    assert!(rot.transform().unwrap().rotation > 0.0);
+    let tr = rot.transform().unwrap();
+    assert!((tr.rotation - 0.0805).abs() < 1e-4 && (tr.scale - 1.0).abs() < 1e-6, "the claim carries the turn since Down: {tr:?}");
 
     let mut reverse = Contacts::default();
     reverse.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
@@ -306,7 +307,7 @@ fn canvas_transform_thresholds_reduction_and_scrub_priority() {
     assert_eq!(coincident.contact(1, Phase::Move, Some([110.0, 100.0]), 20 * ms, policy, true), None);
     assert_eq!(coincident.contact(2, Phase::Move, Some([110.0, 100.0]), 21 * ms, policy, true), Some(Intent::Transform));
     let tc = coincident.transform().unwrap();
-    assert!((tc.scale - 1.0).abs() < 1e-6 && tc.rotation.abs() < 1e-6 && (tc.to[0] - tc.from[0] - 5.0).abs() < 1e-4);
+    assert!((tc.scale - 1.0).abs() < 1e-6 && tc.rotation.abs() < 1e-6 && (tc.to[0] - tc.from[0] - 10.0).abs() < 1e-4, "{tc:?}");
 
     let mut unequal = Contacts::default();
     unequal.contact(1, Phase::Down, Some([100.0, 0.0]), 10 * ms, policy, true);
@@ -329,7 +330,7 @@ fn canvas_transform_thresholds_reduction_and_scrub_priority() {
     assert!(small.decided().is_none(), "200 * 0.04 = 8.0 stays pending");
     assert_eq!(small.contact(1, Phase::Move, Some([8.04, 0.0]), 600 * ms, policy, true), Some(Intent::Transform));
     let t_small = small.transform().unwrap();
-    assert!((t_small.to[0] - t_small.from[0] - 0.02).abs() < 1e-4, "no catch-up jump on crossing: {t_small:?}");
+    assert!((t_small.from[0] - 100.0).abs() < 1e-3 && (t_small.to[0] - 108.02).abs() < 1e-4, "many small steps add up: {t_small:?}");
 
     let mut wide = Contacts::default();
     wide.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
@@ -338,8 +339,8 @@ fn canvas_transform_thresholds_reduction_and_scrub_priority() {
     assert!(wide.transform().is_none(), "12 pt on 1000 pt wide pair stays pending");
     assert_eq!(wide.contact(2, Phase::Move, Some([983.0, 0.0]), 25 * ms, policy, true), Some(Intent::Transform));
     let tw = wide.transform().unwrap();
-    assert!((tw.from[0] - 494.0).abs() < 1e-4 && (tw.to[0] - 491.5).abs() < 1e-4);
-    assert!((tw.scale - 491.5 / 494.0).abs() < 1e-5 && tw.rotation.abs() < 1e-6);
+    assert!((tw.from[0] - 500.0).abs() < 1e-4 && (tw.to[0] - 491.5).abs() < 1e-4);
+    assert!((tw.scale - 491.5 / 500.0).abs() < 1e-6 && tw.rotation.abs() < 1e-6, "{tw:?}");
 
     let mut pending_lift = Contacts::default();
     pending_lift.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
