@@ -248,7 +248,7 @@ pub fn fit_settings_bar_in(
     max_width: f32,
     phone: bool,
 ) -> SettingsBarFit {
-    struct Slot<'a> { id: &'a str, face: CanvasBarFace, natural: f32, min: f32, compact_w: Option<f32>, width: f32, compact: bool }
+    struct Slot<'a> { id: &'a str, face: CanvasBarFace, natural: f32, tight: f32, min: f32, compact_w: Option<f32>, width: f32, compact: bool }
     struct UpperSlot<'a> { id: &'a str, face: CanvasBarFace, natural: f32 }
     let gap = measure.gap.max(0.);
     let bottom_height = measure.height.max(0.);
@@ -278,7 +278,12 @@ pub fn fit_settings_bar_in(
                 CanvasBarFace::Action | CanvasBarFace::Toggle | CanvasBarFace::ChoiceIcon | CanvasBarFace::ColorSwatch => (natural, None),
                 CanvasBarFace::LevelsPlot | CanvasBarFace::CurvePlot => (140.0_f32.min(natural), None),
             };
-            slots.push(Slot { id: setting.id.as_str(), face: setting.face, natural, min, compact_w, width: natural, compact: false });
+            let tight = if is_ordinary_slider(setting.face) {
+                (natural - PANEL_CONTROL_METRICS.field_padding).max(min)
+            } else {
+                natural
+            };
+            slots.push(Slot { id: setting.id.as_str(), face: setting.face, natural, tight, min, compact_w, width: natural, compact: false });
         }
     }
 
@@ -301,19 +306,24 @@ pub fn fit_settings_bar_in(
             slots.iter().map(|s| s.width).sum::<f32>() + gap * (slots.len() - 1) as f32 + if reserved > 0. { gap + reserved } else { 0. }
         }
     };
+    let shed = |slots: &mut [Slot<'_>], excess: f32, floor_of: &dyn Fn(&Slot<'_>) -> f32| {
+        let slack: f32 = slots.iter().map(|s| (s.width - floor_of(s)).max(0.)).sum();
+        if slack > 0. {
+            let ratio = (excess / slack).min(1.);
+            for s in slots.iter_mut() {
+                let fl = floor_of(s);
+                s.width = (s.width - (s.width - fl).max(0.) * ratio).floor().max(fl);
+            }
+        }
+    };
     let shrink = |slots: &mut [Slot<'_>], compact: bool| {
         for s in slots.iter_mut() { s.width = if s.compact { s.compact_w.unwrap_or(s.natural) } else { s.natural }; }
         let excess = total_w_for(slots, compact) - inner_limit;
         if excess <= 0. { return true; }
-        let floor = |s: &Slot<'_>| if s.compact { 56.0_f32.min(s.width) } else { s.min };
-        let slack: f32 = slots.iter().map(|s| (s.width - floor(s)).max(0.)).sum();
-        if slack > 0. {
-            let ratio = (excess / slack).min(1.);
-            for s in slots.iter_mut() {
-                let fl = floor(s);
-                s.width = (s.width - (s.width - fl).max(0.) * ratio).floor().max(fl);
-            }
-        }
+        shed(slots, excess, &|s| if s.compact { s.width } else { s.tight });
+        let remaining = total_w_for(slots, compact) - inner_limit;
+        if remaining <= 0.5 { return true; }
+        shed(slots, remaining, &|s| if s.compact { 56.0_f32.min(s.width) } else { s.min });
         total_w_for(slots, compact) <= inner_limit + 0.5
     };
     if !shrink(&mut slots, scope_compact) {

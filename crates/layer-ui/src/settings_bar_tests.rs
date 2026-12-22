@@ -3624,3 +3624,66 @@ fn stale_brush_size_move_with_other_gesture_id_preserves_vector_width_scrub() {
     assert!(s.engine.document().revision > doc_rev_before);
     assert_eq!(s.selected_vector_outline_width(), Some(55.));
 }
+
+#[test]
+fn settings_bar_shrink_sheds_idle_readout_padding_before_shrinking_below_tight_floor() {
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::HogFlat as u32 }).unwrap();
+    let bar = s.state.settings_bar.as_ref().expect("oil paint settings bar").clone();
+    assert_eq!(
+        bar.items.iter().filter_map(|i| i.setting_id()).collect::<Vec<_>>(),
+        vec!["pull", "charge"]
+    );
+    let slack = PANEL_CONTROL_METRICS.field_padding;
+
+    let oil_measure = CanvasBarMeasure {
+        context: bar.context,
+        label: 0.,
+        items: vec![177., 139.],
+        completion: Vec::new(),
+        more: 36.,
+        height: 36.,
+        gap: TILE_GAP,
+        padding: 0.,
+    };
+    let wide = fit_settings_bar_in(&bar, &oil_measure, 626., false);
+    assert_eq!(
+        wide.items.iter().map(|i| (i.id.as_str(), i.bounds.width)).collect::<Vec<_>>(),
+        vec![("pull", 177.), ("charge", 139.)],
+    );
+    assert_eq!(wide.size[0], 356.);
+
+    let asymmetric = CanvasBarMeasure {
+        items: vec![260., 139.],
+        ..oil_measure.clone()
+    };
+    let stage1 = fit_settings_bar_in(&bar, &asymmetric, 429., false);
+    let stage1_widths: Vec<_> = stage1.items.iter().map(|i| (i.id.as_str(), i.bounds.width)).collect();
+    assert!(
+        stage1_widths[0].1 >= 260. - slack && stage1_widths[1].1 >= 139. - slack,
+        "stage-1 shrink must shed idle readout padding before any pill crosses its tight floor: {stage1_widths:?}"
+    );
+    assert!(stage1.size[0] <= 429.5, "stage-1 fit stays within max_width: {}", stage1.size[0]);
+
+    let stage2 = fit_settings_bar_in(&bar, &asymmetric, 419., false);
+    let stage2_widths: Vec<_> = stage2.items.iter().map(|i| (i.id.as_str(), i.bounds.width)).collect();
+    assert!(
+        stage2_widths[0].1 < 260. - slack && stage2_widths[1].1 < 139. - slack,
+        "stage-2 shrink resumes proportionally once idle readout padding is exhausted: {stage2_widths:?}"
+    );
+    assert!(stage2.size[0] <= 419.5, "stage-2 fit stays within max_width: {}", stage2.size[0]);
+
+    let mut mixed_bar = bar.clone();
+    mixed_bar.items[1].setting.as_mut().unwrap().face = CanvasBarFace::ChoiceWord;
+    let mixed_measure = CanvasBarMeasure {
+        items: vec![177., 120.],
+        ..oil_measure
+    };
+    let mixed = fit_settings_bar_in(&mixed_bar, &mixed_measure, 333., false);
+    let mixed_widths: Vec<_> = mixed.items.iter().map(|i| (i.id.as_str(), i.bounds.width)).collect();
+    assert_eq!(
+        mixed_widths,
+        vec![("pull", 173.), ("charge", 120.)],
+        "slider idle readout padding sheds before a sibling non-slider choice pill shrinks"
+    );
+}

@@ -6805,4 +6805,95 @@ mod tests {
             "Right arrow in the same batch after dismissing Zoom must not mutate camera: {:?}",
             stale_key.ui_actions().collect::<Vec<_>>());
     }
+
+    #[test]
+    fn paint_oil_paint_command_bar_fits_full_labels_at_1000x700_and_keeps_1280x800_unchanged() {
+        use layer_core::DefaultBrushPreset;
+        use layer_ui::{CustomizationAction, Panel, Theme};
+
+        layer_ui_kit::CapyTheme::install_ui_font();
+        ctk::with_shared_measurer(|m| {
+            m.fonts().wait_until_ready();
+            m.sync_fonts();
+        });
+        let measure_run_text = |run: &ctk_scene::TextRun| {
+            let style = ctk_scene::TextStyle::new(run.font_size)
+                .with_weight(run.font_weight)
+                .with_tabular_nums(run.tabular_nums);
+            ctk::with_shared_measurer(|m| {
+                m.measure(ctk_scene::TextMeasureRequest::new(run.text.as_ref(), style).with_max_lines(Some(1))).width
+            })
+        };
+
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut s = UiSession::blank_localized(
+                TestRenderer, [1000, 700], Platform::Gtk, Localizer::shared(UiLanguage::English),
+            ).unwrap();
+            let layout = layer_ui::WorkspacePreset::Illustrator.layout(Platform::Gtk);
+            let cap = layer_ui::WorkspaceCapture::from_template(&layout).unwrap();
+            s.adopt_workspace(layer_ui::PreparedWorkspace::new(cap).unwrap()).unwrap();
+            let _ = s.finish_workspace_startup();
+            s.set_viewport([1000.0, 700.0], [1000, 700]).unwrap();
+            s.set_host_attention(true);
+
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            let mut snap = Arc::new(snapshot_of(&mut s));
+            let mut t_ns = 10_000_000u64;
+            sync_sketch_at(
+                &mut s,
+                &mut host,
+                &mut snap,
+                &mut t_ns,
+                [1000.0, 700.0],
+                vec![
+                    UiAction::SetTheme { theme: Some(theme) },
+                    UiAction::Customize {
+                        action: CustomizationAction::SetPanelVisible {
+                            panel: Panel::ToolSettings,
+                            visible: false,
+                        },
+                    },
+                    UiAction::Customize {
+                        action: CustomizationAction::SetPanelVisible {
+                            panel: Panel::Sizes,
+                            visible: false,
+                        },
+                    },
+                    UiAction::SelectBrush { id: DefaultBrushPreset::HogFlat as u32 },
+                ],
+            );
+
+            for (case, actions) in [
+                ("default", Vec::new()),
+                ("both-100", vec![
+                    UiAction::SetToolSetting { id: "pull".into(), value: 1.0 },
+                    UiAction::SetToolSetting { id: "charge".into(), value: 1.0 },
+                ]),
+            ] {
+                sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, [1000.0, 700.0], actions);
+                let built = host.build_scene([1000.0, 700.0], 1.0, Some(true), t_ns + 1_000_000);
+                let runs: Vec<&ctk_scene::TextRun> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                    ctk_scene::DrawCmd::TextRun(run) => Some(run),
+                    _ => None,
+                }).collect();
+                for label in ["Color pickup", "Charge"] {
+                    let run = runs.iter().copied().find(|r| r.text.as_ref() == label)
+                        .unwrap_or_else(|| panic!("{theme:?} {case}: missing {label:?} text run"));
+                    let measured = measure_run_text(run);
+                    assert!(
+                        run.rect.width >= measured,
+                        "{theme:?} {case}: {label:?} truncated: rect.width={} < measured={measured}",
+                        run.rect.width,
+                    );
+                }
+            }
+
+            s.set_viewport([1280.0, 800.0], [1280, 800]).unwrap();
+            snap = Arc::new(snapshot_of(&mut s));
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, [1280.0, 800.0], Vec::new());
+            let fit = snap.settings_bar_fit.as_ref().as_ref().expect("1280x800 settings_bar_fit");
+            let widths: Vec<_> = fit.items.iter().map(|i| (i.id.as_str(), i.bounds.width)).collect();
+            assert_eq!(widths, vec![("pull", 177.0), ("charge", 139.0)], "{theme:?}: 1280x800 natural widths unchanged");
+        }
+    }
 }

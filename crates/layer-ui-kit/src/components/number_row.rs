@@ -853,7 +853,16 @@ impl NumberRow<'_> {
                     if let Some(icon) = icon {
                         ctx.declare(Rect::new(track.x + pad_x, track.y + (track.height - m.icon.md) * 0.5, m.icon.md, m.icon.md)).icon(icon, fg, Some(m.icon.md)).finish();
                     } else {
-                        paint_text_styled(ctx, Rect::new(track.x + pad_x, ty, (layout.readout_rect.x - track.x - pad_x - m.spacing.sm).max(0.0), lh), self.label, m.typography.label, fg, TextAlign::Start, Some(1));
+                        let label_right = if self.readout_state.is_focus_visible() {
+                            layout.readout_rect.x
+                        } else {
+                            let ts = TextStyle::new(m.typography.label.size)
+                                .with_weight(m.typography.label.weight)
+                                .with_tabular_nums(true);
+                            let readout_w = ctx.measure_styled_text(TextMeasureRequest::new(self.readout, ts).with_max_lines(Some(1))).width.ceil();
+                            track.max_x() - pad_x - readout_w
+                        };
+                        paint_text_styled(ctx, Rect::new(track.x + pad_x, ty, (label_right - track.x - pad_x - m.spacing.sm).max(0.0), lh), self.label, m.typography.label, fg, TextAlign::Start, Some(1));
                     }
                     ctx.declare(Rect::new(layout.readout_rect.x, ty, (layout.readout_rect.width - pad_x).max(0.0), lh))
                         .text(self.readout, m.typography.label, fg, TextAlign::End).text_tabular_nums(true).max_lines(Some(1)).finish();
@@ -1517,5 +1526,103 @@ mod tests {
             cmd,
             DrawCmd::QuadSdf { rect, radii, .. } if *rect == expected_track && *radii == Radii::uniform(6.0)
         )));
+    }
+
+    #[test]
+    fn bar_slider_reclaims_idle_readout_padding_without_colliding_on_focus_or_edit() {
+        assert_eq!(READOUT_PAD_X, PANEL_CONTROL_METRICS.field_padding);
+        let theme = CapyTheme::dark_default();
+        let m = &theme.metrics;
+        let pad_x = m.spacing.md + m.spacing.xs;
+        let numeric = NumericControl::percent();
+        let tight_slot = Rect::new(0.0, 0.0, 133.0, super::super::header::CANVAS_BAR_HEIGHT_PX);
+        let style = ToolNumberStyle::Bar { icon: None };
+
+        let ((layout, label_w, readout_w), idle_cmds) = capture([200.0, 48.0], |ctx| {
+            let label_ts = TextStyle::new(m.typography.label.size).with_weight(m.typography.label.weight);
+            let readout_ts = label_ts.with_tabular_nums(true);
+            let lw = ctx.measure_styled_text(TextMeasureRequest::new("Charge", label_ts).with_max_lines(Some(1))).width;
+            let rw = ctx.measure_styled_text(TextMeasureRequest::new("100 %", readout_ts).with_max_lines(Some(1))).width.ceil();
+            let layout = NumberRowLayout::for_control(
+                ctx, &theme, style, tight_slot, &numeric, ("Charge", Some("100 %")), Interaction::NONE,
+            );
+            NumberRow {
+                layout,
+                label: "Charge",
+                readout: "100 %",
+                mode: NumberRowMode::for_control(style, &numeric, 1.0, 1.0, TransformId::ROOT),
+                slider: CapySlider::Labeled,
+                row_state: Interaction::NONE,
+                readout_state: Interaction::NONE,
+                editor: None,
+                invalid: false,
+            }
+            .paint(ctx, &theme);
+            (layout, lw, rw)
+        });
+        let track = layout.track_rect.expect("bar track");
+        assert_eq!(layout.readout_rect.width, readout_w + pad_x + READOUT_PAD_X);
+        let idle_label = idle_cmds.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Charge" => Some(run.rect),
+            _ => None,
+        }).expect("idle Charge label run");
+        assert!(
+            idle_label.width >= label_w,
+            "idle Charge label width {} must fit measured width {label_w}",
+            idle_label.width
+        );
+        assert!(
+            idle_label.max_x() + m.spacing.sm <= track.max_x() - pad_x - readout_w,
+            "idle label {idle_label:?} must leave at least {} px before readout text",
+            m.spacing.sm
+        );
+
+        let (_, focus_cmds) = capture([200.0, 48.0], |ctx| {
+            let layout = NumberRowLayout::for_control(
+                ctx, &theme, style, tight_slot, &numeric, ("Charge", Some("100 %")), Interaction::FOCUS_VISIBLE,
+            );
+            NumberRow {
+                layout,
+                label: "Charge",
+                readout: "100 %",
+                mode: NumberRowMode::for_control(style, &numeric, 1.0, 1.0, TransformId::ROOT),
+                slider: CapySlider::Labeled,
+                row_state: Interaction::NONE,
+                readout_state: Interaction::FOCUS_VISIBLE,
+                editor: None,
+                invalid: false,
+            }
+            .paint(ctx, &theme);
+        });
+        let focus_label = focus_cmds.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Charge" => Some(run.rect),
+            _ => None,
+        }).expect("focused Charge label run");
+        assert!(
+            focus_label.max_x() + m.spacing.sm <= layout.readout_rect.x,
+            "focused label {focus_label:?} must stop before focus ring at {}",
+            layout.readout_rect.x
+        );
+
+        let mut field = TextField::new(ctk::TextFieldKind::Number);
+        field.open("100", m.typography.label.size, 1.0);
+        let (_, edit_cmds) = capture([200.0, 48.0], |ctx| {
+            let layout = NumberRowLayout::for_control(
+                ctx, &theme, style, tight_slot, &numeric, ("Charge", None), Interaction::FOCUS_VISIBLE,
+            );
+            NumberRow {
+                layout,
+                label: "Charge",
+                readout: "100 %",
+                mode: NumberRowMode::for_control(style, &numeric, 1.0, 1.0, TransformId::ROOT),
+                slider: CapySlider::Labeled,
+                row_state: Interaction::NONE,
+                readout_state: Interaction::FOCUS_VISIBLE,
+                editor: Some(&field),
+                invalid: false,
+            }
+            .paint(ctx, &theme);
+        });
+        assert!(!edit_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Charge")));
     }
 }
