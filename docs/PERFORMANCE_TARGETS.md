@@ -220,6 +220,18 @@ measured on low and mid tiers:
   recheck found lift times equal. At 1024 px slow/held 20.0/22.0 → 17.5/18.7
   fresh/s, p99 77.8/72.5 → 81.8/79.0 ms, both brushes missing; the 13–15% is
   grouped partial opacity, which keeps 4H's light line.
+- Darkening and edged contact previews (2026-12-22, `1ab8ea751b` → `5cb550816e`,
+  landed `2d70393692`; RubensTab T8 standing in for the TCL): 1024 px slow/held
+  fresh/s Flooded Reed Pen #129 7.5/7.5 → 46.7/45.7, p99 207/206 → 54/55 ms,
+  lift 722 → 257 ms; Permanent Fine Marker #130 13.5/13.4 → 37.2/36.6; Dry
+  Chisel Marker #113 18.6/18.5 → 42.7/42.5. All three still miss the gap target.
+  Flooded Reed Pen at its 17.5 px default and Turnip Pen 1024 px held.
+- Overview pair release (2026-12-22, landed `aa76ac3172`, TCL): motion,
+  `f99f6cac49` → `8e58e8d28d`, pan 59.20 → 59.20 fps, zoom to 1:1 57.28 → 57.37,
+  zoom to fit 56.70 on both (a shared miss). Rebased, `1278abf9b5` →
+  `e10a585b2d`, a five-layer pencil stroke's commit frame took 34.7 → 31.0 ms of
+  renderer time and its last ink finished 88.2 → 82.0 ms after lift. Overview
+  pairs no longer outlive a settled view.
 
 The tier tables identify the exact frozen builds and measurement conditions.
 Exact GPU bounds queries on the top-tier 61 MP canvas take 95–135 ms for a
