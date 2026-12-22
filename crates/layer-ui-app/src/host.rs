@@ -420,6 +420,7 @@ pub(crate) struct HostState {
     pub(crate) transition_hero_whole: Option<u64>,
     pub(crate) transition_hero_pending: bool,
     pub(crate) transition_hero_canvas_bounds: Option<layer_ui_kit::components::gallery::CanvasHeroBounds>,
+    pub(crate) transition_hero_doc_aspect: Option<f32>,
     pub(crate) glass_still: Option<(u64, Arc<ctk_scene::GlassStill>)>,
     pub(crate) gallery_open: Option<crate::gallery::GalleryOpen>,
     pub(crate) closing_document: Option<(Arc<layer_ui::snapshot::DocumentSnapshot>, Arc<layer_ui::snapshot::DocumentSnapshot>)>,
@@ -511,6 +512,7 @@ impl HostState {
             transition_hero_whole: None,
             transition_hero_pending: false,
             transition_hero_canvas_bounds: None,
+            transition_hero_doc_aspect: None,
             glass_still: None,
             gallery_open: None,
             closing_document: None,
@@ -1580,12 +1582,15 @@ impl WorkspaceHost {
             || self.text_input_active()
             || self.phone_sheet_blocks_gallery_back()
             || self.has_mounted_transient();
+        let hero_doc_aspect = crate::scene::active_document_size(&self.state, self.state.snapshot.as_deref())
+            .map(|[w, h]| w as f32 / h as f32);
         match gesture {
             BackGesture::Started => {
                 if blocks_gallery_scrub {
                     return UiEventOutcome::default();
                 }
                 self.state.transition_hero_canvas_bounds = Some(bounds);
+                self.state.transition_hero_doc_aspect = hero_doc_aspect;
                 self.state.screen_switch.scrub_close(hero_key, bounds.hero_rect(self.state.transition_hero_presented.is_some()), tile_rect, ctk::ScrubSample { progress: 0.0, now_ns }, reduced, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
@@ -1595,6 +1600,7 @@ impl WorkspaceHost {
                     return UiEventOutcome::default();
                 }
                 self.state.transition_hero_canvas_bounds = Some(bounds);
+                self.state.transition_hero_doc_aspect = hero_doc_aspect;
                 self.state.screen_switch.scrub_close(hero_key, bounds.hero_rect(self.state.transition_hero_presented.is_some()), tile_rect, ctk::ScrubSample { progress, now_ns }, reduced, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
@@ -1619,11 +1625,13 @@ impl WorkspaceHost {
                 }
                 if immediate {
                     self.state.next_close_reduced = true;
+                    self.state.transition_hero_doc_aspect = hero_doc_aspect;
                     self.state.screen_switch.begin_close(hero_key, bounds.hero_rect(self.state.transition_hero_presented.is_some()), tile_rect, true, now_ns, motion);
                 } else if self.state.screen_switch.is_scrubbing() {
                     self.state.screen_switch.commit_scrub(now_ns, motion);
                 } else {
                     self.state.transition_hero_canvas_bounds = Some(bounds);
+                    self.state.transition_hero_doc_aspect = hero_doc_aspect;
                     self.state.screen_switch.begin_close(hero_key, bounds.hero_rect(self.state.transition_hero_presented.is_some()), tile_rect, reduced, now_ns, motion);
                 }
                 self.state.pending_full_redraw = true;

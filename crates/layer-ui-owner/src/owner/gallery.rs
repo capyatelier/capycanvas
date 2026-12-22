@@ -473,6 +473,7 @@ struct InFlightWrite {
     original_name: String,
     checkpoint: u64,
     revision: u64,
+    canvas_size: [u32; 2],
     waits_for_flush: bool,
     leaving_tile: Option<LeavingTile>,
     held_recovery: Option<u64>,
@@ -622,6 +623,12 @@ struct QueuedGalleryImport {
     finish: ImportFinish,
 }
 
+struct DepartedCanvasSize {
+    id: GalleryRef,
+    version: Option<(u64, u64)>,
+    size: [u32; 2],
+}
+
 pub(super) struct OwnerGallery {
     lane: Option<JobLane>,
     open_lane: Option<JobLane>,
@@ -639,6 +646,7 @@ pub(super) struct OwnerGallery {
     next_live_slot: u64,
     in_flight_writes: HashMap<u64, InFlightWrite>,
     next_write_id: u64,
+    departed_size: Option<DepartedCanvasSize>,
     opening: Option<GalleryRef>,
     held_reads: Vec<HeldRead>,
     wanted_thumbs: HashMap<u64, u64>,
@@ -712,6 +720,7 @@ impl OwnerGallery {
             next_live_slot: 1,
             in_flight_writes: HashMap::new(),
             next_write_id: 1,
+            departed_size: None,
             opening: None,
             held_reads: Vec::new(),
             wanted_thumbs: HashMap::new(),
@@ -933,7 +942,11 @@ impl OwnerGallery {
         );
     }
 
-    fn sync_open_tab_markers(&mut self, live_tabs: &[u64]) {
+    fn sync_open_tab_markers(
+        &mut self,
+        live_tabs: &[u64],
+        tab_size: &impl Fn(u64) -> Option<[u32; 2]>,
+    ) {
         let live: HashSet<u64> = live_tabs.iter().copied().collect();
         self.tabs.retain(|tab_id, _| live.contains(tab_id));
         let tabs = &self.tabs;
@@ -946,11 +959,66 @@ impl OwnerGallery {
             }
             None => creating_new || (pending.importing && import_active),
         });
+        for pending in &mut self.state.pending_drawings {
+            if let Some(tab_id) = pending.open_tab
+                && let Some(size) = tab_size(tab_id).filter(|&[w, h]| w > 0 && h > 0)
+            {
+                pending.canvas_size = Some(size);
+            }
+        }
         for drawing in &mut self.state.drawings {
             drawing.open_tab = tabs
                 .iter()
                 .find_map(|(&tab_id, tab)| (tab.saved_ref() == Some(&drawing.id)).then_some(tab_id));
         }
+    }
+
+    fn effective_canvas_size(
+        &self,
+        id: &GalleryRef,
+        open_tab: Option<u64>,
+        version: (u64, u64),
+        stored: Option<[u32; 2]>,
+        tab_size: &impl Fn(u64) -> Option<[u32; 2]>,
+    ) -> Option<[u32; 2]> {
+        if let Some(tab_id) = open_tab.or_else(|| {
+            self.tabs
+                .iter()
+                .find_map(|(&tab_id, tab)| (tab.saved_ref() == Some(id)).then_some(tab_id))
+        }) && let Some(size) = tab_size(tab_id).filter(|&[w, h]| w > 0 && h > 0)
+        {
+            return Some(size);
+        }
+        let mut pending: Option<(bool, u64, [u32; 2])> = None;
+        for (&write_id, write) in &self.in_flight_writes {
+            let candidate = if let Some(closing) = &write.pending_closing
+                && closing.existing_ref.as_ref().or(write.target.as_ref()) == Some(id)
+            {
+                Some((true, write_id, closing.canvas_size))
+            } else if write.target.as_ref() == Some(id) {
+                Some((false, write_id, write.canvas_size))
+            } else {
+                None
+            };
+            if let Some((is_closing, wid, size)) = candidate
+                && size[0] > 0
+                && size[1] > 0
+                && pending.is_none_or(|(p_closing, p_wid, _)| (is_closing, wid) > (p_closing, p_wid))
+            {
+                pending = Some((is_closing, wid, size));
+            }
+        }
+        if let Some((_, _, size)) = pending {
+            return Some(size);
+        }
+        if let Some(ref departed) = self.departed_size
+            && &departed.id == id
+            && departed.version.is_none_or(|meta| meta == version)
+            && stored.is_none()
+        {
+            return Some(departed.size);
+        }
+        stored
     }
 
     pub(super) fn view(
@@ -959,14 +1027,49 @@ impl OwnerGallery {
         active_tab: u64,
         active_canvas_size: [u32; 2],
         active_paper_color: Option<[f32; 4]>,
+        tab_size: impl Fn(u64) -> Option<[u32; 2]>,
         localization: &Localizer,
     ) -> GalleryView {
         if !self.is_enabled() {
             return GalleryView::default();
         }
-        self.sync_open_tab_markers(live_tabs);
+        self.sync_open_tab_markers(live_tabs, &tab_size);
         let can_return = self.can_return_to_canvas(live_tabs.len());
         let mut view = self.state.view(self.capabilities, can_return, localization);
+        for item in &mut view.items {
+            match item {
+                layer_ui::gallery::GalleryItem::Drawing(d) => {
+                    d.canvas_size = self.effective_canvas_size(
+                        &d.id,
+                        d.open_tab,
+                        (d.modified_ms, d.bytes),
+                        d.canvas_size,
+                        &tab_size,
+                    );
+                }
+                layer_ui::gallery::GalleryItem::Stack(s) => {
+                    if let Some(cover) = &s.cover {
+                        s.cover_size = self.effective_canvas_size(
+                            &cover.id,
+                            None,
+                            (cover.modified_ms, cover.bytes),
+                            s.cover_size,
+                            &tab_size,
+                        );
+                    }
+                    for (thumb, size) in &mut s.behind {
+                        *size = self.effective_canvas_size(
+                            &thumb.id,
+                            None,
+                            (thumb.modified_ms, thumb.bytes),
+                            *size,
+                            &tab_size,
+                        );
+                    }
+                }
+                layer_ui::gallery::GalleryItem::Importable(_) => {}
+            }
+        }
         view.opening = self.opening.clone();
         if can_return {
             view.active_drawing = self.tabs.get(&active_tab).and_then(|tab| match &tab.target {
@@ -2649,6 +2752,7 @@ impl OwnerRuntime {
                 original_name,
                 checkpoint: cp,
                 revision,
+                canvas_size,
                 waits_for_flush,
                 leaving_tile,
                 held_recovery,
@@ -2836,12 +2940,50 @@ impl OwnerRuntime {
         }
     }
 
+    fn preserve_departing_gallery_size(&mut self, closing_tab: u64) {
+        let Some(session) = self.drawing_tabs.session_for(&self.session, closing_tab) else {
+            return;
+        };
+        let size = session.engine().document().composition().size;
+        if size[0] == 0 || size[1] == 0 {
+            return;
+        }
+        let Some((id, saved_meta)) = self
+            .gallery
+            .tabs
+            .get(&closing_tab)
+            .and_then(|tab| tab.saved_ref().cloned().map(|id| (id, tab.saved_meta())))
+        else {
+            return;
+        };
+        let has_write = self.gallery.in_flight_writes.values().any(|w| {
+            w.target.as_ref() == Some(&id)
+                || w.pending_closing
+                    .as_ref()
+                    .and_then(|p| p.existing_ref.as_ref())
+                    == Some(&id)
+        });
+        if has_write {
+            return;
+        }
+        if let Some(existing) = self.gallery.state.drawings.iter_mut().find(|d| {
+            d.id == id
+                && d.deleted_ms.is_none()
+                && saved_meta.is_none_or(|meta| meta == (d.modified_ms, d.bytes))
+        }) && existing.canvas_size.is_none()
+        {
+            existing.canvas_size = Some(size);
+        }
+        self.gallery.departed_size = Some(DepartedCanvasSize { id, version: saved_meta, size });
+    }
+
     pub(super) fn handle_closing_last_gallery_tab(&mut self, closing_tab: u64) -> bool {
         if !self.gallery.is_enabled() || !self.session.state().document_file.origin.is_gallery() {
             return false;
         }
         self.return_to_drawing_folder();
         let keep_recovery = self.begin_closing_gallery_tab(closing_tab);
+        self.preserve_departing_gallery_size(closing_tab);
         self.clear_gallery_tab_state(closing_tab);
         self.retire_last_gallery_tab_to_idle(closing_tab, keep_recovery);
         true
@@ -2878,6 +3020,7 @@ impl OwnerRuntime {
             return false;
         }
         let keep_recovery = self.begin_closing_gallery_tab(closing_tab);
+        self.preserve_departing_gallery_size(closing_tab);
         self.clear_gallery_tab_state(closing_tab);
         keep_recovery
     }
@@ -4335,6 +4478,9 @@ impl OwnerRuntime {
             remap_ref(&mut reference, remaps);
             self.gallery.state.selected.insert(reference);
         }
+        if let Some(ref mut departed) = self.gallery.departed_size {
+            remap_ref(&mut departed.id, remaps);
+        }
     }
 
     pub(super) fn on_gallery(&mut self, GalleryReply(done): GalleryReply) {
@@ -4351,21 +4497,28 @@ impl OwnerRuntime {
                 self.gallery.state.subdirectories = listing.subfolders;
                 let previous = std::mem::take(&mut self.gallery.state.drawings);
                 let known: HashMap<_, _> = previous.iter().map(|drawing| (&drawing.id, drawing)).collect();
+                let departed = self.gallery.departed_size.as_ref();
                 let mut downloaded = Vec::new();
                 self.gallery.state.drawings = listing
                     .entries
                     .into_iter()
                     .map(|entry| {
                         let mut drawing = entry.drawing;
-                        let Some(seen) = known.get(&drawing.id).filter(|seen| (seen.modified_ms, seen.bytes) == (drawing.modified_ms, drawing.bytes)) else {
-                            return drawing;
-                        };
-                        if !cloud_state_allows_read(seen.cloud) && cloud_state_allows_read(drawing.cloud) {
-                            downloaded.push(GalleryThumb { id: drawing.id.clone(), modified_ms: drawing.modified_ms, bytes: drawing.bytes });
-                        } else if drawing.canvas_size.is_none() {
-                            drawing.canvas_size = seen.canvas_size;
-                            drawing.has_import_report = seen.has_import_report;
-                            drawing.has_import_notes = seen.has_import_notes;
+                        if let Some(seen) = known.get(&drawing.id).filter(|seen| (seen.modified_ms, seen.bytes) == (drawing.modified_ms, drawing.bytes)) {
+                            if !cloud_state_allows_read(seen.cloud) && cloud_state_allows_read(drawing.cloud) {
+                                downloaded.push(GalleryThumb { id: drawing.id.clone(), modified_ms: drawing.modified_ms, bytes: drawing.bytes });
+                            } else if drawing.canvas_size.is_none() {
+                                drawing.canvas_size = seen.canvas_size;
+                                drawing.has_import_report = seen.has_import_report;
+                                drawing.has_import_notes = seen.has_import_notes;
+                            }
+                        }
+                        if drawing.canvas_size.is_none()
+                            && let Some(departed) = departed
+                            && departed.id == drawing.id
+                            && departed.version.is_none_or(|meta| meta == (drawing.modified_ms, drawing.bytes))
+                        {
+                            drawing.canvas_size = Some(departed.size);
                         }
                         drawing
                     })
@@ -4510,6 +4663,9 @@ impl OwnerRuntime {
                             .0
                             .split_once('/')
                             .map(|(dir, _)| dir.to_owned());
+                        if self.gallery.departed_size.as_ref().is_some_and(|departed| departed.id == saved.id) {
+                            self.gallery.departed_size = None;
+                        }
                         if let Some(existing) = self
                             .gallery
                             .state
@@ -10499,6 +10655,491 @@ mod tests {
         assert_eq!(shown, ["Alpha · 2064 × 2752", "Alpha — Capy Canvas"], "every title shown during the close is the closing drawing's");
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_zoom_out_publishes_one_authoritative_size_for_hero_card_badge_and_caption() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let vp = [1280.0_f32, 800.0_f32];
+        let dark_tokens = layer_ui_kit::CapyTheme::dark_default().gallery_tokens();
+        let preview_paper = dark_tokens.preview_paper.0;
+        let preview_placeholder = dark_tokens.preview_placeholder.0;
+
+        let world_rect = |built: &layer_ui_app::BuiltScene, r: ctk_scene::Rect, tx: ctk_scene::TransformId| {
+            built.scene.transforms.transform_rect(tx, r)
+        };
+        let drawing_size_by_id = |snap: &layer_ui::UiSnapshot, target: &GalleryRef| {
+            snap.gallery.items.iter().find_map(|item| match item {
+                layer_ui::gallery::GalleryItem::Drawing(d) if &d.id == target => d.canvas_size,
+                _ => None,
+            })
+        };
+        let text_rect = |built: &layer_ui_app::BuiltScene, text: &str| {
+            built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == text => {
+                    Some(world_rect(built, run.rect, run.transform))
+                }
+                _ => None,
+            })
+        };
+        let approx_color = |a: [f32; 4], b: [f32; 4]| {
+            a.into_iter().zip(b).all(|(x, y)| (x - y).abs() < 0.03)
+        };
+        let hero_rect_of = |built: &layer_ui_app::BuiltScene, paper_rgba: [f32; 4]| {
+            built.scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::QuadSdf { rect, fill, transform, .. }
+                    if approx_color(*fill, paper_rgba) || approx_color(*fill, preview_paper) =>
+                {
+                    let wr = world_rect(built, *rect, *transform);
+                    (wr.width >= 20.0 && wr.height >= 20.0).then_some(wr)
+                }
+                _ => None,
+            })
+        };
+        let settled_paper_of = |built: &layer_ui_app::BuiltScene, host: &layer_ui_app::WorkspaceHost, slot: usize| {
+            let author = format!("gallery-item-{slot}");
+            let b = host.build_accessibility_tree().nodes.into_iter().find_map(|(_, n)| {
+                (n.author_id() == Some(author.as_str())).then(|| n.bounds()).flatten()
+            }).unwrap_or_else(|| panic!("missing gallery a11y item {author}"));
+            let hit_rect = ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
+            let paper = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { rect, transform, .. } => {
+                    let wr = world_rect(built, *rect, *transform);
+                    (wr.x >= hit_rect.x - 1.0 && wr.max_x() <= hit_rect.max_x() + 1.0
+                        && wr.y >= hit_rect.y - 1.0 && wr.max_y() <= hit_rect.max_y() + 1.0
+                        && wr.width >= 20.0 && wr.height >= 20.0).then_some(wr)
+                }
+                ctk_scene::DrawCmd::QuadSdf { rect, fill, transform, .. }
+                    if approx_color(*fill, preview_paper) || approx_color(*fill, preview_placeholder) =>
+                {
+                    let wr = world_rect(built, *rect, *transform);
+                    (wr.x >= hit_rect.x - 1.0 && wr.max_x() <= hit_rect.max_x() + 1.0
+                        && wr.y >= hit_rect.y - 1.0 && wr.max_y() <= hit_rect.max_y() + 1.0
+                        && wr.width >= 20.0 && wr.height >= 20.0).then_some(wr)
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing painted paper quad/image in slot {slot} hit {hit_rect:?}"));
+            (hit_rect, paper)
+        };
+        let assert_edges_match = |label: &str, hero: ctk_scene::Rect, paper: ctk_scene::Rect| {
+            let tol = 3.0_f32;
+            assert!(
+                (hero.x - paper.x).abs() <= tol
+                    && (hero.y - paper.y).abs() <= tol
+                    && (hero.max_x() - paper.max_x()).abs() <= tol
+                    && (hero.max_y() - paper.max_y()).abs() <= tol,
+                "{label}: last hero {hero:?} edges must match first settled paper {paper:?} within {tol}px",
+            );
+        };
+        let forward_msgs = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, now_ns: u64, on_snap: &mut dyn FnMut(&layer_ui::UiSnapshot)| {
+            while let Ok(msg) = owner.ui.try_recv() {
+                match msg {
+                    UiMsg::Snapshot(snap) => {
+                        let mut snap = (*snap).clone();
+                        snap.launch = layer_ui::LaunchView::SETTLED;
+                        on_snap(&snap);
+                        host.update_snapshot(Arc::new(snap), now_ns);
+                    }
+                    UiMsg::App(CapyUiEvent::TransitionHeroPending(pending), _) => { host.set_transition_hero_pending(pending, now_ns); }
+                    UiMsg::App(CapyUiEvent::TransitionHeroPresented(presented), _) => { host.set_transition_hero_presented(presented); }
+                    UiMsg::App(CapyUiEvent::TransitionHeroWhole(whole), _) => { host.set_transition_hero_whole(whole); }
+                    UiMsg::App(CapyUiEvent::GalleryLiveTexture { key, texture }, _) => { host.set_gallery_live_texture(key, texture); }
+                    _ => {}
+                }
+            }
+        };
+
+        let (dir1, roots1) = temp_roots("item18-cold-return");
+        let primary1 = dir1.join("documents");
+        std::fs::create_dir_all(&primary1).unwrap();
+        let saved_ref1 = {
+            let backend = make_recovery_backend(&primary1, &roots1.fallback_gallery(), &roots1.thumbnails(), true);
+            let mut owner = OwnerFixture::with_gallery([1280, 800], roots1.clone(), backend);
+            assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+            create_named_drawing(&mut owner, "Tall", Some([709, 2835]));
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(&mut owner, |o| !o.session().state().document_file.modified && o.runtime().gallery.in_flight_writes.is_empty()));
+            let r = owner.session().state().document_file.origin.gallery_ref().expect("saved Tall ref");
+            drop(owner);
+            r
+        };
+        let (dir1_cold, roots1_cold) = temp_roots("item18-cold-return-state");
+        {
+            let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary1, &roots1_cold.fallback_gallery(), &roots1_cold.thumbnails(), true));
+            let mut owner = OwnerFixture::with_gallery([1280, 800], roots1_cold.clone(), backend.clone());
+            assert!(settle_until(&mut owner, |o| {
+                matches!(o.runtime().gallery.launch, Launch::Decided)
+                    && o.runtime().gallery.state.listed
+                    && o.runtime().gallery.state.screen == ScreenMode::Gallery
+                    && o.runtime().gallery.state.drawings.iter().any(|d| d.id == saved_ref1)
+            }));
+            assert_eq!(
+                owner.runtime().gallery.state.drawings.iter().find(|d| d.id == saved_ref1).unwrap().canvas_size,
+                None,
+                "cold cache listing starts with no canvas_size"
+            );
+            while owner.ui.try_recv().is_ok() {}
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: saved_ref1.clone() } });
+            let mut latest_canvas = None;
+            let open_deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while std::time::Instant::now() < open_deadline {
+                owner.turn();
+                while let Ok(msg) = owner.ui.try_recv() {
+                    if let UiMsg::Snapshot(snap) = msg
+                        && snap.gallery.screen == ScreenMode::Canvas
+                        && snap.gallery.active_drawing.as_ref() == Some(&saved_ref1)
+                        && snap.gallery.active_canvas_size == Some([709, 2835])
+                    {
+                        latest_canvas = Some(snap);
+                    }
+                }
+                if latest_canvas.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut canvas = (*latest_canvas.expect("opened 709x2835 canvas snapshot")).clone();
+            canvas.launch = layer_ui::LaunchView::SETTLED;
+            let paper_rgba = canvas.gallery.active_paper_color.unwrap_or(preview_paper);
+            let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+            host.set_accessibility_active(true);
+            let mut now_ns = 1_000_000_000u64;
+            host.update_snapshot(Arc::new(canvas), now_ns);
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+            let key1 = layer_ui_app::gallery_thumb_key(&saved_ref1);
+            host.set_gallery_live_texture(key1, Some(layer_ui_app::TextureNamespace::GalleryLive.texture(1)));
+
+            owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+            let mut seen_gallery = false;
+            let mut last_hero = None;
+            let mut settled_built = None;
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while std::time::Instant::now() < deadline {
+                now_ns += 16_000_000;
+                owner.turn();
+                forward_msgs(&mut owner, &mut host, now_ns, &mut |snap| {
+                    if snap.gallery.screen == ScreenMode::Gallery {
+                        seen_gallery = true;
+                        assert_eq!(
+                            drawing_size_by_id(snap, &saved_ref1),
+                            Some([709, 2835]),
+                            "cold return must publish 709x2835 by ID from first gallery snapshot"
+                        );
+                    }
+                });
+                let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+                if host.is_gallery_settled() {
+                    settled_built = Some(built);
+                    break;
+                }
+                if let Some(h) = hero_rect_of(&built, paper_rgba) {
+                    last_hero = Some(h);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(seen_gallery, "must observe gallery snapshot");
+            let settled = settled_built.expect("cold return must settle on gallery");
+            let last_hero = last_hero.expect("must capture last hero rect before settle");
+            let (hit_rect, paper) = settled_paper_of(&settled, &host, 0);
+            assert_edges_match("cold 709x2835 return", last_hero, paper);
+            let cap = text_rect(&settled, "709 × 2,835").expect("cold return must paint 709 × 2,835 caption");
+            assert!(cap.y >= paper.max_y() - 1.0 && cap.x >= hit_rect.x - 1.0 && cap.max_x() <= hit_rect.max_x() + 1.0, "caption {cap:?} must sit below paper {paper:?} in {hit_rect:?}");
+            let badge = text_rect(&settled, "Open").expect("cold return must paint Open badge");
+            assert!(badge.x >= paper.x && badge.x <= paper.x + 20.0 && badge.y >= paper.y && badge.y <= paper.y + 20.0, "Open badge {badge:?} must anchor to paper top-left {paper:?}");
+            drop(owner);
+        }
+        let _ = std::fs::remove_dir_all(&dir1_cold);
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        let (dir2, roots2) = temp_roots("item18-cold-close");
+        let primary2 = dir2.join("documents");
+        std::fs::create_dir_all(&primary2).unwrap();
+        let saved_ref2 = {
+            let backend = make_recovery_backend(&primary2, &roots2.fallback_gallery(), &roots2.thumbnails(), true);
+            let mut owner = OwnerFixture::with_gallery([1280, 800], roots2.clone(), backend);
+            assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+            create_named_drawing(&mut owner, "TallClose", Some([709, 2835]));
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(&mut owner, |o| !o.session().state().document_file.modified && o.runtime().gallery.in_flight_writes.is_empty()));
+            let r = owner.session().state().document_file.origin.gallery_ref().expect("saved TallClose ref");
+            drop(owner);
+            r
+        };
+        let (dir2_cold, roots2_cold) = temp_roots("item18-cold-close-state");
+        {
+            let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary2, &roots2_cold.fallback_gallery(), &roots2_cold.thumbnails(), true));
+            let mut owner = OwnerFixture::with_gallery([1280, 800], roots2_cold.clone(), backend.clone());
+            assert!(settle_until(&mut owner, |o| {
+                matches!(o.runtime().gallery.launch, Launch::Decided)
+                    && o.runtime().gallery.state.listed
+                    && o.runtime().gallery.state.screen == ScreenMode::Gallery
+                    && o.runtime().gallery.state.drawings.iter().any(|d| d.id == saved_ref2)
+            }));
+            assert_eq!(owner.runtime().gallery.state.drawings.iter().find(|d| d.id == saved_ref2).unwrap().canvas_size, None);
+            while owner.ui.try_recv().is_ok() {}
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: saved_ref2.clone() } });
+            let mut latest_canvas = None;
+            let open_deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while std::time::Instant::now() < open_deadline {
+                owner.turn();
+                while let Ok(msg) = owner.ui.try_recv() {
+                    if let UiMsg::Snapshot(snap) = msg
+                        && snap.gallery.screen == ScreenMode::Canvas
+                        && snap.gallery.active_drawing.as_ref() == Some(&saved_ref2)
+                        && snap.gallery.active_canvas_size == Some([709, 2835])
+                    {
+                        latest_canvas = Some(snap);
+                    }
+                }
+                if latest_canvas.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut canvas = (*latest_canvas.expect("opened 709x2835 close canvas snapshot")).clone();
+            canvas.launch = layer_ui::LaunchView::SETTLED;
+            let paper_rgba = canvas.gallery.active_paper_color.unwrap_or(preview_paper);
+            let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+            host.set_accessibility_active(true);
+            let mut now_ns = 1_000_000_000u64;
+            host.update_snapshot(Arc::new(canvas), now_ns);
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+
+            owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+            let mut requested_mid_flight = false;
+            let mut seen_gallery = false;
+            let mut last_hero = None;
+            let mut settled_built = None;
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while std::time::Instant::now() < deadline {
+                now_ns += 16_000_000;
+                owner.turn();
+                let mut mid_thumb = None;
+                forward_msgs(&mut owner, &mut host, now_ns, &mut |snap| {
+                    if snap.gallery.screen == ScreenMode::Gallery {
+                        seen_gallery = true;
+                        assert_eq!(
+                            drawing_size_by_id(snap, &saved_ref2),
+                            Some([709, 2835]),
+                            "cold last-tab close must publish 709x2835 by ID from first gallery snapshot"
+                        );
+                        if !requested_mid_flight
+                            && let Some(layer_ui::gallery::GalleryItem::Drawing(d)) = snap.gallery.items.iter().find(|i| matches!(i, layer_ui::gallery::GalleryItem::Drawing(d) if d.id == saved_ref2))
+                        {
+                            requested_mid_flight = true;
+                            mid_thumb = Some(layer_ui::gallery::GalleryThumb {
+                                id: d.id.clone(),
+                                modified_ms: d.modified_ms,
+                                bytes: d.bytes,
+                            });
+                        }
+                    }
+                });
+                if let Some(thumb) = mid_thumb {
+                    owner.send(OwnerMsg::RequestGalleryThumbs(Arc::from([thumb])));
+                }
+                let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+                if host.is_gallery_settled() {
+                    settled_built = Some(built);
+                    break;
+                }
+                if let Some(h) = hero_rect_of(&built, paper_rgba) {
+                    last_hero = Some(h);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(seen_gallery, "must observe gallery snapshot on last close");
+            let settled = settled_built.expect("cold close must settle on gallery");
+            let last_hero = last_hero.expect("must capture last hero rect before settle on close");
+            let (hit_rect, paper) = settled_paper_of(&settled, &host, 0);
+            assert_edges_match("cold 709x2835 last close", last_hero, paper);
+            let cap = text_rect(&settled, "709 × 2,835").expect("cold close must paint 709 × 2,835 caption");
+            assert!(cap.y >= paper.max_y() - 1.0 && cap.x >= hit_rect.x - 1.0 && cap.max_x() <= hit_rect.max_x() + 1.0);
+            assert!(text_rect(&settled, "Open").is_none(), "closed drawing must not show Open badge");
+            drop(owner);
+        }
+        let _ = std::fs::remove_dir_all(&dir2_cold);
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        let (dir3, roots3) = temp_roots("item18-resize-held");
+        let primary3 = dir3.join("documents");
+        std::fs::create_dir_all(&primary3).unwrap();
+        {
+            let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary3, &roots3.fallback_gallery(), &roots3.thumbnails(), true));
+            let mut owner = OwnerFixture::with_gallery([1280, 800], roots3.clone(), backend.clone());
+            assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+            create_named_drawing(&mut owner, "Resized", Some([2732, 1808]));
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(&mut owner, |o| !o.session().state().document_file.modified && o.runtime().gallery.in_flight_writes.is_empty()));
+            let saved_ref3 = owner.session().state().document_file.origin.gallery_ref().expect("saved Resized ref");
+
+            backend.set_hold_writes(true);
+            owner.dispatch(UiAction::Invoke { command: CommandId::CanvasSize });
+            assert!(settle_until(&mut owner, |o| o.session().state().layer_tools.canvas_size.is_some()));
+            let dialog_id = owner.session().state().layer_tools.canvas_size.as_ref().unwrap().id;
+            owner.dispatch(UiAction::CanvasSize { id: dialog_id, action: layer_ui::CanvasSizeAction::Width { value: 600.0 } });
+            owner.dispatch(UiAction::CanvasSize { id: dialog_id, action: layer_ui::CanvasSizeAction::Height { value: 2400.0 } });
+            owner.dispatch(UiAction::CanvasSize { id: dialog_id, action: layer_ui::CanvasSizeAction::Apply });
+            assert!(settle_until(&mut owner, |o| o.session().engine().document().composition().size == [600, 2400]));
+
+            let mut latest_canvas = None;
+            while let Ok(msg) = owner.ui.try_recv() {
+                if let UiMsg::Snapshot(snap) = msg { latest_canvas = Some(snap); }
+            }
+            let mut canvas = (*latest_canvas.expect("resized canvas snapshot")).clone();
+            canvas.launch = layer_ui::LaunchView::SETTLED;
+            let paper_rgba = canvas.gallery.active_paper_color.unwrap_or(preview_paper);
+            let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+            host.set_accessibility_active(true);
+            let mut now_ns = 1_000_000_000u64;
+            host.update_snapshot(Arc::new(canvas), now_ns);
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+
+            owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+            let mut relisted = false;
+            let mut seen_gallery = false;
+            let mut last_hero = None;
+            let mut settled_built = None;
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while std::time::Instant::now() < deadline {
+                now_ns += 16_000_000;
+                owner.turn();
+                let mut trigger_relist = false;
+                forward_msgs(&mut owner, &mut host, now_ns, &mut |snap| {
+                    if snap.gallery.screen == ScreenMode::Gallery {
+                        seen_gallery = true;
+                        assert_eq!(
+                            drawing_size_by_id(snap, &saved_ref3),
+                            Some([600, 2400]),
+                            "resized drawing must publish 600x2400 while writes are held and across stale relists"
+                        );
+                        if !relisted {
+                            relisted = true;
+                            trigger_relist = true;
+                        }
+                    }
+                });
+                if trigger_relist {
+                    owner.dispatch(UiAction::Gallery { action: GalleryAction::RetryFolder });
+                }
+                let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+                if host.is_gallery_settled() {
+                    settled_built = Some(built);
+                    break;
+                }
+                if let Some(h) = hero_rect_of(&built, paper_rgba) {
+                    last_hero = Some(h);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(seen_gallery && relisted);
+            let settled = settled_built.expect("resized return must settle while writes are held");
+            let last_hero = last_hero.expect("must capture last hero rect before settle");
+            let (hit_rect, paper) = settled_paper_of(&settled, &host, 0);
+            assert_edges_match("2732x1808 -> 600x2400 held write", last_hero, paper);
+            let cap = text_rect(&settled, "600 × 2,400").expect("resized return must paint 600 × 2,400 caption");
+            assert!(cap.y >= paper.max_y() - 1.0 && cap.x >= hit_rect.x - 1.0 && cap.max_x() <= hit_rect.max_x() + 1.0);
+            let badge = text_rect(&settled, "Open").expect("resized return must paint Open badge");
+            assert!(badge.x >= paper.x && badge.x <= paper.x + 20.0 && badge.y >= paper.y && badge.y <= paper.y + 20.0);
+
+            backend.set_hold_writes(false);
+            assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_writes.is_empty()));
+            drop(owner);
+        }
+        let _ = std::fs::remove_dir_all(&dir3);
+
+        let (dir4, roots4) = temp_roots("item18-pending-closing-and-conflict");
+        let primary4 = dir4.join("documents");
+        std::fs::create_dir_all(&primary4).unwrap();
+        {
+            let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary4, &roots4.fallback_gallery(), &roots4.thumbnails(), true));
+            let mut owner = OwnerFixture::with_gallery([1280, 800], roots4.clone(), backend.clone());
+            assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+            create_named_drawing(&mut owner, "Orig", Some([2732, 1808]));
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(&mut owner, |o| !o.session().state().document_file.modified && o.runtime().gallery.in_flight_writes.is_empty()));
+            let orig_ref = owner.session().state().document_file.origin.gallery_ref().expect("saved Orig ref");
+
+            backend.set_hold_writes(true);
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 3));
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(&mut owner, |o| !o.runtime().gallery.in_flight_writes.is_empty()));
+
+            owner.dispatch(UiAction::Invoke { command: CommandId::CanvasSize });
+            assert!(settle_until(&mut owner, |o| o.session().state().layer_tools.canvas_size.is_some()));
+            let dialog_id = owner.session().state().layer_tools.canvas_size.as_ref().unwrap().id;
+            owner.dispatch(UiAction::CanvasSize { id: dialog_id, action: layer_ui::CanvasSizeAction::Width { value: 600.0 } });
+            owner.dispatch(UiAction::CanvasSize { id: dialog_id, action: layer_ui::CanvasSizeAction::Height { value: 2400.0 } });
+            owner.dispatch(UiAction::CanvasSize { id: dialog_id, action: layer_ui::CanvasSizeAction::Apply });
+            assert!(settle_until(&mut owner, |o| o.session().engine().document().composition().size == [600, 2400]));
+            while owner.ui.try_recv().is_ok() {}
+
+            owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+            assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+            let close_snap = owner.ui_messages().into_iter().filter_map(|m| match m {
+                UiMsg::Snapshot(s) if s.gallery.screen == ScreenMode::Gallery => Some(s),
+                _ => None,
+            }).last().expect("close snapshot with pending_closing");
+            assert_eq!(
+                drawing_size_by_id(&close_snap, &orig_ref),
+                Some([600, 2400]),
+                "pending_closing size must beat older in-flight 2732x1808 write on close"
+            );
+
+            let external_doc = layer_core::Document::new(
+                PortableId::random(),
+                2732,
+                1808,
+                layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+            );
+            let external_capture = layer_core::Editor::new(external_doc).capture(1, Default::default()).unwrap();
+            let mut external_bytes = Vec::new();
+            PreparedPackage::prepare(&external_capture, None, &AtomicBool::new(false))
+                .unwrap()
+                .write(&mut external_bytes, &AtomicBool::new(false))
+                .unwrap();
+            std::fs::write(primary4.join("Orig.capy"), &external_bytes).unwrap();
+            backend.set_hold_writes(false);
+            assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_writes.is_empty() && o.runtime().gallery.state.drawings.len() >= 2));
+            let after_conflict = owner.ui_messages().into_iter().filter_map(|m| match m {
+                UiMsg::Snapshot(s) if s.gallery.screen == ScreenMode::Gallery => Some(s),
+                _ => None,
+            }).last().expect("snapshot after conflict copy");
+            assert_ne!(
+                drawing_size_by_id(&after_conflict, &orig_ref),
+                Some([600, 2400]),
+                "conflict copy must not stamp resized 600x2400 onto externally edited original"
+            );
+            let conflict_size = after_conflict.gallery.items.iter().find_map(|item| match item {
+                layer_ui::gallery::GalleryItem::Drawing(d) if d.id != orig_ref => d.canvas_size,
+                _ => None,
+            });
+            assert_eq!(conflict_size, Some([600, 2400]), "conflict copy must carry resized 600x2400");
+            let orig_thumb = after_conflict.gallery.items.iter().find_map(|item| match item {
+                layer_ui::gallery::GalleryItem::Drawing(d) if d.id == orig_ref => Some(layer_ui::gallery::GalleryThumb {
+                    id: d.id.clone(),
+                    modified_ms: d.modified_ms,
+                    bytes: d.bytes,
+                }),
+                _ => None,
+            }).expect("original drawing item");
+            owner.send(OwnerMsg::RequestGalleryThumbs(Arc::from([orig_thumb])));
+            assert!(settle_until(&mut owner, |o| {
+                o.runtime().gallery.state.drawings.iter().find(|d| d.id == orig_ref).and_then(|d| d.canvas_size) == Some([2732, 1808])
+            }));
+            drop(owner);
+        }
+        let _ = std::fs::remove_dir_all(&dir4);
     }
 
     #[test]

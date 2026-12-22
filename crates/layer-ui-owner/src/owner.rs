@@ -1648,6 +1648,11 @@ impl OwnerRuntime {
             self.drawing_tabs.selected(),
             active_canvas_size,
             active_paper_color,
+            |tab_id| {
+                self.drawing_tabs
+                    .session_for(&self.session, tab_id)
+                    .map(|s| s.engine().document().composition().size)
+            },
             &self.localization,
         );
         let gallery_shown = gallery.screen == layer_ui::gallery::ScreenMode::Gallery;

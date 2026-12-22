@@ -433,6 +433,7 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: 
         .map(|r| r.scale_about_center(press_scale));
     let reduced_motion = state.reduced_motion_override.unwrap_or(snap.settings.reduced_motion);
     state.transition_hero_canvas_bounds = Some(bounds);
+    state.transition_hero_doc_aspect = canvas_size.filter(|&[w, h]| w > 0 && h > 0).map(|[w, h]| w as f32 / h as f32);
     state.screen_switch.begin_open(key, tile_rect, bounds.hero_rect(state.transition_hero_presented.is_some()), reduced_motion, now_ns, CAPY_METRICS.motion.shared_element());
     state.pending_full_redraw = true;
 }

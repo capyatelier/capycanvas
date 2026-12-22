@@ -970,6 +970,7 @@ pub(crate) fn update_snapshot(
                 let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, active.is_none(), true)
                     .map(|r| r.scale_about_center(press_scale));
                 state.transition_hero_canvas_bounds = Some(bounds);
+                state.transition_hero_doc_aspect = active_document_size(state, Some(&next)).map(|[w, h]| w as f32 / h as f32);
                 if reversing_same && state.screen_switch.target() == ctk::ScreenTarget::Primary {
                     state.screen_switch.retarget_open_canvas(bounds.hero_rect(state.transition_hero_presented.is_some()), now_ns, motion);
                 } else {
@@ -1009,6 +1010,7 @@ pub(crate) fn update_snapshot(
                 let bounds = gallery_canvas_bounds(state, Some(source), resolved, state.last_viewport, state.last_scale, true);
                 let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false);
                 state.transition_hero_canvas_bounds = Some(bounds);
+                state.transition_hero_doc_aspect = active_document_size(state, Some(source)).map(|[w, h]| w as f32 / h as f32);
                 let close_reduced = reduced_motion || std::mem::take(&mut state.next_close_reduced);
                 state.screen_switch.begin_close(hero_key, bounds.hero_rect(state.transition_hero_presented.is_some()), tile_rect, close_reduced, now_ns, motion);
                 if state.transition_hero_pending {
@@ -1082,6 +1084,9 @@ pub(crate) fn build_scene_inner(
         state.screen_switch.retarget(tile_rect, bounds.hero_rect(state.transition_hero_presented.is_some()), now_ns, motion_tokens);
     }
     let switch_sample = state.screen_switch.advance(now_ns, motion_tokens);
+    if !switch_sample.active {
+        state.transition_hero_doc_aspect = None;
+    }
     if !switch_sample.active && let Some((_, latest)) = state.closing_document.take() && let Some(presented) = state.snapshot.as_mut() {
         Arc::make_mut(presented).document = latest;
         snapshot.clone_from(&state.snapshot);
@@ -1131,7 +1136,9 @@ pub(crate) fn build_scene_inner(
         .filter(|_| switch_sample.hero_opacity > 0.0)
         .map(|rect| (rect, switch_sample.hero_radius));
     let hero_progress = switch_sample.hero_progress;
-    let hero_doc_aspect = active_document_size(state, snapshot.as_deref()).map(|[w, h]| w as f32 / h as f32);
+    let hero_doc_aspect = active_document_size(state, snapshot.as_deref())
+        .map(|[w, h]| w as f32 / h as f32)
+        .or(state.transition_hero_doc_aspect);
     let hero_effect = assembly.effects.push(Some(EffectId::ROOT), switch_sample.hero_opacity);
     let hero_backing = switch_sample.hide_live_canvas.then(|| {
         snapshot
@@ -1762,7 +1769,7 @@ pub(crate) fn build_scene_inner(
     }
 }
 
-fn active_document_size(state: &HostState, snap: Option<&UiSnapshot>) -> Option<[u32; 2]> {
+pub(crate) fn active_document_size(state: &HostState, snap: Option<&UiSnapshot>) -> Option<[u32; 2]> {
     let size = match &state.gallery_open {
         Some(open) => open.canvas_size,
         None => {
