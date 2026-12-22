@@ -1,4 +1,15 @@
 use std::sync::Arc;
+
+macro_rules! shards {
+    (@ $run:path, $index:expr, [$($all:ident)+] $shard:ident $($rest:ident)*) => {
+        #[test]
+        fn $shard() { $run($index, [$(stringify!($all)),+].len()) }
+        shards!(@ $run, $index + 1, [$($all)+] $($rest)*);
+    };
+    (@ $run:path, $index:expr, [$($all:ident)+]) => {};
+    ($run:path: $($shard:ident)+) => { shards!(@ $run, 0, [$($shard)+] $($shard)+); };
+}
+
 mod action_inventory;
 mod copy_values;
 mod stale_controls;
@@ -1901,6 +1912,7 @@ pub(super) fn apply_host_measurements(
     scale: f32,
     generation: u64,
 ) -> Arc<UiSnapshot> {
+    layer_ui_kit::CapyTheme::install_ui_font();
     let physical = [
         (viewport[0] * scale).round().max(1.0) as u32,
         (viewport[1] * scale).round().max(1.0) as u32,
@@ -1920,7 +1932,6 @@ pub(super) fn apply_host_measurements(
 }
 
 fn drawing_panel_fixture(preset: WorkspacePreset) -> (UiSession<DummyRenderer>, WorkspaceHost, crate::inventory::WorkspaceInventory) {
-    layer_ui_kit::CapyTheme::install_ui_font();
     ctk::with_shared_measurer(|measurer| {
         measurer.fonts().wait_until_ready();
         measurer.sync_fonts();
@@ -16164,8 +16175,11 @@ fn claim_rig() -> ClaimRig {
     ClaimRig { scenes, scale: 1.0, policy: ctk::GesturePolicy::logical(1.) }
 }
 
-#[test]
-fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
+mod every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives {
+    shards!(super::audit_container_regions: shard_0 shard_1 shard_2 shard_3 shard_4 shard_5 shard_6 shard_7);
+}
+
+fn audit_container_regions(shard: usize, shards: usize) {
     use ClaimDevice::{Finger, Mouse, Pen};
     use ClaimGesture::{DoubleTap, Drag, Hold, Hover, Secondary, Tap};
     use ClaimScene::{Bubble, Drawer, DrawerRail, Form, Palettes, PalettesRoomy, Roomy, Settings, Workspace};
@@ -16441,7 +16455,7 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             scene, Box::new(move |h| find(h)), vec![Finger], Drag([50.0, 50.0]), Box::new(|s| !s.moved_panel() && !s.window_move)));
     }
     let mut failures: Vec<String> = Vec::new();
-    for (row, oracle, scene, find, devices, gesture, expect) in &rows {
+    for (row, oracle, scene, find, devices, gesture, expect) in rows.iter().skip(shard).step_by(shards) {
         let host = rig.host(*scene);
         let Some(rect) = find(&host) else { failures.push(format!("{row} ({oracle}): region not mounted")); continue };
         let points = claim_probe_points(&host, rect);

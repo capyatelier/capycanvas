@@ -995,6 +995,7 @@ fn is_non_control_panel_action(action: &UiAction) -> bool {
 fn exercise_mounted_controls(
     make_state: impl Fn() -> ReproHarness,
     tag: &str,
+    (shard, shards): (usize, usize),
 ) {
     let probe = make_state();
     let layout = probe.host.latest_layout();
@@ -1195,13 +1196,13 @@ fn exercise_mounted_controls(
     assert!(!mounted_actions.is_empty() || !mounted_sliders.is_empty(), "{tag}: expected mounted controls");
 
     let mut admitted_count = 0usize;
-    for (label, click, surface, raw_action, probe_ref) in &mounted_actions {
+    for (label, click, surface, raw_action, probe_ref) in mounted_actions.iter().skip(shard).step_by(shards) {
         if assert_control_parity(&make_state, *click, *surface, raw_action, *probe_ref, label) {
             admitted_count += 1;
         }
     }
 
-    for (idx, (label, surface, probe_ref, slider_probe, v0, v1)) in mounted_sliders.iter().enumerate() {
+    for (idx, (label, surface, probe_ref, slider_probe, v0, v1)) in mounted_sliders.iter().enumerate().skip(shard).step_by(shards) {
         let mut h = make_state();
         let turn = h.snap.phone_turn_generation;
         let before_val = read_slider_value(&h.session, slider_probe).unwrap_or_else(|| panic!("{label}: unable to read slider"));
@@ -1516,17 +1517,101 @@ fn exercise_all_57_filters(platform: Platform, viewport: [f32; 2], tag: &str) {
     }
 }
 
-#[test]
-fn exhaustive_control_contract_across_all_phone_and_desktop_workspaces() {
-    for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+mod exhaustive_control_contract_across_all_phone_and_desktop_workspaces {
+    use super::*;
+
+    const WHOLE: (usize, usize) = (0, 1);
+    const POLICY_PHONE_VIEWPORT: (f32, f32) = (390.0, 844.0);
+    const POLICY_DESKTOP_VIEWPORT: (f32, f32) = (1440.0, 900.0);
+    const PHONE: [f32; 2] = [POLICY_PHONE_VIEWPORT.0, POLICY_PHONE_VIEWPORT.1];
+    const DESKTOP: [f32; 2] = [POLICY_DESKTOP_VIEWPORT.0, POLICY_DESKTOP_VIEWPORT.1];
+
+    #[test]
+    fn painter_phone() { phone(WorkspacePreset::Painter) }
+    #[test]
+    fn painter_desktop() { desktop(WorkspacePreset::Painter) }
+    #[test]
+    fn illustrator_phone() { phone(WorkspacePreset::Illustrator) }
+    #[test]
+    fn illustrator_desktop() { desktop(WorkspacePreset::Illustrator) }
+    #[test]
+    fn photographer_phone() { phone(WorkspacePreset::Photographer) }
+    #[test]
+    fn photographer_desktop() { desktop(WorkspacePreset::Photographer) }
+
+    mod desktop_selection {
+        shards!(super::desktop_selection: shard_0 shard_1);
+    }
+
+    fn desktop_selection(shard: usize, shards: usize) {
+        desktop_state("desktop/selection", (shard, shards), |h| h.apply_user([UiAction::Invoke { command: CommandId::SelectAll }, UiAction::Invoke { command: CommandId::Move }]));
+    }
+    #[test]
+    fn desktop_vector_eraser() {
+        desktop_state("desktop/vector_eraser", WHOLE, |h| h.apply_user([UiAction::Invoke { command: CommandId::NewVectorLayer }, UiAction::Invoke { command: CommandId::Eraser }]));
+    }
+    #[test]
+    fn desktop_crop() { desktop_state("desktop/crop", WHOLE, |h| h.apply_user([UiAction::Invoke { command: CommandId::Crop }])) }
+    #[test]
+    fn desktop_brush_69() { desktop_state("desktop/brush_69", WHOLE, |h| h.apply_user([UiAction::SelectBrush { id: 69 }])) }
+    #[test]
+    fn desktop_brush_75() { desktop_state("desktop/brush_75", WHOLE, |h| h.apply_user([UiAction::SelectBrush { id: 75 }])) }
+    #[test]
+    fn desktop_filters() { exercise_all_57_filters(Platform::Gtk, DESKTOP, "desktop/filters") }
+    #[test]
+    fn phone_filters() { exercise_all_57_filters(Platform::Android, PHONE, "phone/filters") }
+    #[test]
+    fn desktop_transform() {
+        desktop_state("desktop/transform", WHOLE, |h| h.apply_user([UiAction::Invoke { command: CommandId::SelectAll }, UiAction::Invoke { command: CommandId::TransformSelectionOutline }]));
+    }
+    #[test]
+    fn desktop_mask() {
+        desktop_state("desktop/mask", WHOLE, |h| {
+            let layer = h.session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+            h.apply_user([UiAction::Layer { action: LayerAction::AddMask { id: layer, replace: false } }]);
+        });
+    }
+
+    #[test]
+    fn brush_settings_menu() {
+        let mut brush_h = ReproHarness::new(Platform::Gtk, DESKTOP, WorkspacePreset::Illustrator);
+        brush_h.apply_user([UiAction::Invoke { command: CommandId::EditBrush }]);
+        let brush_view = brush_h.snap.brush_settings.as_ref().expect("open brush settings");
+        let mut brush_menu_admitted = 0usize;
+        for (action, enabled, _) in collect_menu_items(&brush_view.menu) {
+            if !enabled {
+                assert_eq!(brush_h.snap.controls.find_action(ControlSurface::BrushSettings, &action), None);
+                continue;
+            }
+            let probe_ref = brush_h.snap.controls.find_action(ControlSurface::BrushSettings, &action).expect("enabled brush menu binding");
+            if assert_control_parity(
+                || {
+                    let mut h = ReproHarness::new(Platform::Gtk, DESKTOP, WorkspacePreset::Illustrator);
+                    h.apply_user([UiAction::Invoke { command: CommandId::EditBrush }]);
+                    h
+                },
+                None,
+                ControlSurface::BrushSettings,
+                &action,
+                probe_ref,
+                &format!("brush_settings/menu/{action:?}"),
+            ) {
+                brush_menu_admitted += 1;
+            }
+        }
+        assert!(brush_menu_admitted > 0, "expected at least one brush menu action admitted");
+    }
+
+    fn phone(preset: WorkspacePreset) {
         exercise_mounted_controls(
-            || ReproHarness::new(Platform::Android, [390.0, 844.0], preset),
+            || ReproHarness::new(Platform::Android, PHONE, preset),
             &format!("phone/{preset:?}/default"),
+            WHOLE,
         );
 
         exercise_mounted_controls(
             || {
-                let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], preset);
+                let mut h = ReproHarness::new(Platform::Android, PHONE, preset);
                 h.apply_user([UiAction::Invoke { command: CommandId::Fill }]);
                 if h.session.state().settings_bar.is_none() {
                     h.apply_user([UiAction::Invoke { command: CommandId::ShowToolSettingsBar }]);
@@ -1536,94 +1621,29 @@ fn exhaustive_control_contract_across_all_phone_and_desktop_workspaces() {
                 h
             },
             &format!("phone/{preset:?}/fill"),
+            WHOLE,
         );
+    }
 
+    fn desktop(preset: WorkspacePreset) {
         exercise_mounted_controls(
-            || ReproHarness::new(Platform::Gtk, [1440.0, 900.0], preset),
+            || ReproHarness::new(Platform::Gtk, DESKTOP, preset),
             &format!("desktop/{preset:?}/default"),
+            WHOLE,
         );
     }
 
-    for (label, setup) in [
-        ("desktop/selection", vec![
-            UiAction::Invoke { command: CommandId::SelectAll },
-            UiAction::Invoke { command: CommandId::Move },
-        ]),
-        ("desktop/vector_eraser", vec![
-            UiAction::Invoke { command: CommandId::NewVectorLayer },
-            UiAction::Invoke { command: CommandId::Eraser },
-        ]),
-        ("desktop/crop", vec![
-            UiAction::Invoke { command: CommandId::Crop },
-        ]),
-        ("desktop/brush_69", vec![
-            UiAction::SelectBrush { id: 69 },
-        ]),
-        ("desktop/brush_75", vec![
-            UiAction::SelectBrush { id: 75 },
-        ]),
-    ] {
+    fn desktop_state(tag: &str, part: (usize, usize), setup: impl Fn(&mut ReproHarness)) {
         exercise_mounted_controls(
             || {
-                let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 900.0], WorkspacePreset::Painter);
-                h.apply_user(setup.clone());
+                let mut h = ReproHarness::new(Platform::Gtk, DESKTOP, WorkspacePreset::Painter);
+                setup(&mut h);
                 h
             },
-            label,
+            tag,
+            part,
         );
     }
-
-    exercise_all_57_filters(Platform::Gtk, [1440.0, 900.0], "desktop/filters");
-    exercise_all_57_filters(Platform::Android, [390.0, 844.0], "phone/filters");
-
-    exercise_mounted_controls(
-        || {
-            let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 900.0], WorkspacePreset::Painter);
-            h.apply_user([
-                UiAction::Invoke { command: CommandId::SelectAll },
-                UiAction::Invoke { command: CommandId::TransformSelectionOutline },
-            ]);
-            h
-        },
-        "desktop/transform",
-    );
-
-    exercise_mounted_controls(
-        || {
-            let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 900.0], WorkspacePreset::Painter);
-            let layer = h.session.state().layer_tools.editing_layer.as_ref().unwrap().id;
-            h.apply_user([UiAction::Layer { action: LayerAction::AddMask { id: layer, replace: false } }]);
-            h
-        },
-        "desktop/mask",
-    );
-
-    let mut brush_h = ReproHarness::new(Platform::Gtk, [1440.0, 900.0], WorkspacePreset::Illustrator);
-    brush_h.apply_user([UiAction::Invoke { command: CommandId::EditBrush }]);
-    let brush_view = brush_h.snap.brush_settings.as_ref().expect("open brush settings");
-    let mut brush_menu_admitted = 0usize;
-    for (action, enabled, _) in collect_menu_items(&brush_view.menu) {
-        if !enabled {
-            assert_eq!(brush_h.snap.controls.find_action(ControlSurface::BrushSettings, &action), None);
-            continue;
-        }
-        let probe_ref = brush_h.snap.controls.find_action(ControlSurface::BrushSettings, &action).expect("enabled brush menu binding");
-        if assert_control_parity(
-            || {
-                let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 900.0], WorkspacePreset::Illustrator);
-                h.apply_user([UiAction::Invoke { command: CommandId::EditBrush }]);
-                h
-            },
-            None,
-            ControlSurface::BrushSettings,
-            &action,
-            probe_ref,
-            &format!("brush_settings/menu/{action:?}"),
-        ) {
-            brush_menu_admitted += 1;
-        }
-    }
-    assert!(brush_menu_admitted > 0, "expected at least one brush menu action admitted");
 }
 
 #[test]

@@ -13,6 +13,7 @@ const MENU_PINS: [usize; 2] = [0, 6];
 const DIALOG_PINS: [usize; 2] = [0, 12];
 const PREFERENCE_PINS: [usize; 2] = [0, 0];
 const PANEL_PINS: [usize; 2] = [0, 0];
+const DISCOVERY_THREADS: usize = 8;
 
 const POLICY_GAP: f32 = 8.0;
 const POLICY_ROW_EDGE: f32 = 0.25;
@@ -625,12 +626,18 @@ fn every_gtk_dialog_has_its_entry_points_and_page_in_ctk() {
     let mut audit = Audit::new("dialogs");
     let rig = claim_rig();
     let (snap, _) = rig.scene(Workspace);
-    let actions = dialog_actions(&snap);
+    let actions: Vec<(String, UiAction)> = dialog_actions(&snap).into_iter().collect();
+    let dialogs: Vec<Option<&'static str>> = std::thread::scope(|scope| {
+        let batches: Vec<_> = actions.chunks(actions.len().div_ceil(DISCOVERY_THREADS)).map(|batch| scope.spawn(move || batch.iter().map(|(_, action)| {
+            let mut session = fresh_session();
+            let _ = session.dispatch(action.clone());
+            open_dialog_name(&snap_from(&mut session, None, 1))
+        }).collect::<Vec<_>>())).collect();
+        batches.into_iter().flat_map(|batch| batch.join().unwrap()).collect()
+    });
     let mut opened: std::collections::BTreeMap<&'static str, Vec<(String, UiAction)>> = std::collections::BTreeMap::new();
-    for (name, action) in &actions {
-        let mut session = fresh_session();
-        let _ = session.dispatch(action.clone());
-        if let Some(dialog) = open_dialog_name(&snap_from(&mut session, None, 1)) { opened.entry(dialog).or_default().push((name.clone(), action.clone())); }
+    for ((name, action), dialog) in actions.iter().zip(dialogs) {
+        if let Some(dialog) = dialog { opened.entry(dialog).or_default().push((name.clone(), action.clone())); }
     }
     for (dialog, entries) in &opened {
         println!("AUDIT dialogs ENTRY | {dialog} | {}", entries.iter().map(|(name, _)| name.chars().take(60).collect::<String>()).collect::<Vec<_>>().join(", "));

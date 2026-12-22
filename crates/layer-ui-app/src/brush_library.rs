@@ -2461,7 +2461,6 @@ mod tests {
             host.build_accessibility_tree().nodes.iter().find(|(_, n)| matches(n)).map(|(id, _)| *id).unwrap()
         }
 
-        layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1200.0_f32, 800.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
         session.set_viewport(viewport, [1200, 800]).unwrap();
@@ -2679,7 +2678,6 @@ mod tests {
         use layer_ui_kit::components::brush_library::picker_drawer_height;
         use layer_ui_kit::components::form::FormPart;
 
-        layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1200.0_f32, 900.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1200, 900], WorkspacePreset::Painter);
         let select_id = session.state().workspace.layout.header.entries().find_map(|e| match e.item {

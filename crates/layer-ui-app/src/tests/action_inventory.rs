@@ -2,8 +2,6 @@ use super::*;
 
 const DESKTOP: [u32; 2] = [1440, 900];
 const ROWS: &str = include_str!("action_inventory.rows");
-const FAILING_ROWS: usize = 0;
-const UNREACHED_ROWS: usize = 0;
 const EXCLUDED_ROWS: usize = 67;
 
 fn px(value: u16) -> f32 { f32::from(value) }
@@ -610,26 +608,44 @@ fn run_row(row: &InventoryRow, scene: Scene) -> Result<(), String> {
     expectation_met(row.expect, &rig).map_err(|why| format!("{why}; tapped {at:?}, hit {:?}", rig.host.hit_probe(&[at]).first().cloned().flatten()))
 }
 
-#[test]
-fn every_gtk_interaction_handler_has_the_same_effect_in_the_ctk_app() {
-    std::thread::Builder::new().stack_size(256 << 20).spawn(audit_every_row).unwrap().join().unwrap();
+mod every_gtk_interaction_handler_has_the_same_effect_in_the_ctk_app {
+    use super::*;
+
+    shards!(audit_rows:
+        shard_00 shard_01 shard_02 shard_03 shard_04 shard_05 shard_06 shard_07 shard_08 shard_09 shard_10 shard_11
+        shard_12 shard_13 shard_14 shard_15 shard_16 shard_17 shard_18 shard_19 shard_20 shard_21 shard_22 shard_23
+        shard_24 shard_25 shard_26 shard_27 shard_28 shard_29 shard_30 shard_31 shard_32 shard_33 shard_34 shard_35
+        shard_36 shard_37 shard_38 shard_39 shard_40 shard_41 shard_42 shard_43 shard_44 shard_45 shard_46 shard_47);
+
+    #[test]
+    fn excludes_only_the_pinned_rows() {
+        let rows = inventory_rows();
+        let excluded: Vec<String> = rows.iter().filter_map(|row| row.scene.strip_prefix("-:").map(|reason| row_line(row, reason))).collect();
+        println!("rows {} excluded {}", rows.len(), excluded.len());
+        for line in &excluded { println!("EXCLUDED {line}"); }
+        assert_eq!(excluded.len(), EXCLUDED_ROWS, "pinned counts may only shrink; lower them when rows land");
+    }
 }
 
-fn audit_every_row() {
+fn row_line(row: &InventoryRow, why: &str) -> String { format!("{} [{}] {} ({}): {} at {}", row.id, row.area, row.element, row.gesture, why, row.sites) }
+
+fn audit_rows(shard: usize, shards: usize) {
+    std::thread::Builder::new().stack_size(256 << 20).spawn(move || audit_every_row(shard, shards)).unwrap().join().unwrap();
+}
+
+fn audit_every_row(shard: usize, shards: usize) {
     ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
     let rows = inventory_rows();
-    let (mut failing, mut unreached, mut excluded) = (Vec::new(), Vec::new(), Vec::new());
-    for row in &rows {
-        let line = |why: &str| format!("{} [{}] {} ({}): {} at {}", row.id, row.area, row.element, row.gesture, why, row.sites);
-        if let Some(reason) = row.scene.strip_prefix("-:") { excluded.push(line(reason)); continue }
-        let Some(scene) = inventory_scene(expanded_scene(row.scene).split('>').next().unwrap()) else { unreached.push(line("no scene")); continue };
-        if let Err(why) = run_row(row, scene) { failing.push(line(&why)); }
+    let active: Vec<&InventoryRow> = rows.iter().skip(shard).step_by(shards).filter(|row| !row.scene.starts_with("-:")).collect();
+    let (mut failing, mut unreached) = (Vec::new(), Vec::new());
+    for row in &active {
+        let Some(scene) = inventory_scene(expanded_scene(row.scene).split('>').next().unwrap()) else { unreached.push(row_line(row, "no scene")); continue };
+        if let Err(why) = run_row(row, scene) { failing.push(row_line(row, &why)); }
     }
-    println!("rows {} failing {} unreached {} excluded {}", rows.len(), failing.len(), unreached.len(), excluded.len());
+    println!("shard {shard} of {shards}: active rows {} failing {} unreached {}", active.len(), failing.len(), unreached.len());
     for line in &failing { println!("FAIL {line}"); }
     for line in &unreached { println!("UNREACHED {line}"); }
-    for line in &excluded { println!("EXCLUDED {line}"); }
-    assert_eq!((failing.len(), unreached.len(), excluded.len()), (FAILING_ROWS, UNREACHED_ROWS, EXCLUDED_ROWS), "pinned counts may only shrink; lower them when rows land");
+    assert!(failing.is_empty() && unreached.is_empty(), "every active row reaches its scene and has its GTK effect");
 }
 
 #[test]

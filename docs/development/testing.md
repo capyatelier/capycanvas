@@ -193,6 +193,10 @@ adds new ones. Never freeze old Rust types or change an input to hide a regressi
   `raster_capture_waits_share_the_selected_gpu_budget` with and without
   `--features software-adapter-tests` after changing feature forwarding. The
   Windows runner is described in the [Windows guide](windows.md#test).
+- **Long audits.** Keep each test under about 25 s on its own. Split a long
+  `layer-ui-app` audit into `shards!` tests over its rows (`src/tests.rs`) or
+  one test per preset, platform or case, and check whole-audit pins in their
+  own test.
 - **Fixed fixtures.** File-format changes read the checked-in
   `crates/layer-core/src/package/codec/fixtures` files, then edit, save and
   reopen them. Never regenerate fixture inputs from the current writer. When a
