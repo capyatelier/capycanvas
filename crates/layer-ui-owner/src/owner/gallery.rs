@@ -2865,11 +2865,11 @@ impl OwnerRuntime {
         )
     }
 
-    fn start_closing_gallery_write(&mut self, closing_tab: u64) -> bool {
+    fn start_closing_gallery_write(&mut self, closing_tab: u64, leaving_tile: Option<LeavingTile>) -> bool {
         let held = self.hold_closing_recovery(closing_tab);
         match self.capture_gallery_write_for_tab(closing_tab) {
             Ok(captured) => {
-                if !self.spawn_captured_gallery_write(captured, true, None, held) {
+                if !self.spawn_captured_gallery_write(captured, true, leaving_tile, held) {
                     self.session.notify_window(
                         self.localization.text(MessageId::COMMON_ACTION_FAILED).to_string(),
                     );
@@ -2921,10 +2921,16 @@ impl OwnerRuntime {
         };
         match disposition {
             GalleryWriteDisposition::Skip => false,
-            GalleryWriteDisposition::WriteNow => self.start_closing_gallery_write(closing_tab),
+            GalleryWriteDisposition::WriteNow => {
+                let leaving_ms = self.next_leaving_modified_ms(wall_now_ms());
+                let leaving_tile = self.prepare_leaving_gallery_tile(closing_tab, leaving_ms);
+                self.start_closing_gallery_write(closing_tab, leaving_tile)
+            }
             GalleryWriteDisposition::DeferUntilInFlightFinishes { .. } => {
+                let leaving_ms = self.next_leaving_modified_ms(wall_now_ms());
+                let leaving_tile = self.prepare_leaving_gallery_tile(closing_tab, leaving_ms);
                 let Some(in_flight_id) = self.gallery.active_write_for_document(identity) else {
-                    return self.start_closing_gallery_write(closing_tab);
+                    return self.start_closing_gallery_write(closing_tab, leaving_tile);
                 };
                 let held = self.hold_closing_recovery(closing_tab);
                 let (in_flight_cp, in_flight_rev) = {
@@ -2947,6 +2953,12 @@ impl OwnerRuntime {
                     in_flight.waits_for_flush = true;
                     in_flight.held_recovery = attach_held;
                     in_flight.pending_closing = follow_up;
+                    if let Some(next_leaving) = leaving_tile {
+                        match in_flight.leaving_tile.as_mut() {
+                            Some(existing) => existing.modified_ms = existing.modified_ms.max(next_leaving.modified_ms),
+                            None => in_flight.leaving_tile = Some(next_leaving),
+                        }
+                    }
                 }
                 held.is_some()
             }
@@ -4666,16 +4678,16 @@ impl OwnerRuntime {
                 )> = None;
                 match result {
                     Ok((mut saved, token)) => {
-                        if let Some(lt) = leaving_tile {
+                        if let Some(ref lt) = leaving_tile {
                             saved.modified_ms = saved.modified_ms.max(lt.modified_ms);
-                            if let Some((orig_id, orig_ms)) = lt.original_saved
-                                && orig_id != saved.id
+                            if let Some((ref orig_id, orig_ms)) = lt.original_saved
+                                && *orig_id != saved.id
                                 && let Some(orig) = self
                                     .gallery
                                     .state
                                     .drawings
                                     .iter_mut()
-                                    .find(|d| d.id == orig_id && d.deleted_ms.is_none())
+                                    .find(|d| d.id == *orig_id && d.deleted_ms.is_none())
                             {
                                 orig.modified_ms = orig_ms.min(saved.modified_ms.saturating_sub(1));
                                 if matches_live_tab && orig.open_tab == Some(tab_id) {
@@ -4898,7 +4910,11 @@ impl OwnerRuntime {
                             );
                         }
                     }
-                    if !self.spawn_captured_gallery_write(*follow_up, true, None, held_recovery)
+                    let follow_up_leaving = leaving_tile.map(|lt| LeavingTile {
+                        modified_ms: lt.modified_ms,
+                        original_saved: None,
+                    });
+                    if !self.spawn_captured_gallery_write(*follow_up, true, follow_up_leaving, held_recovery)
                         && held_recovery.is_some()
                     {
                         self.checkpoint_recovery_soon();
@@ -11390,6 +11406,261 @@ mod tests {
 
         run_cold_close("with-source", Some(ink_texture.clone()));
         run_cold_close("without-copy", None);
+    }
+
+    #[test]
+    fn closing_or_leaving_when_save_reorders_cards_in_date_order_lands_hero_on_new_slot_without_snap() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let vp = [1280.0_f32, 800.0_f32];
+        let dark_tokens = layer_ui_kit::CapyTheme::dark_default().gallery_tokens();
+        let preview_paper = dark_tokens.preview_paper.0;
+        let preview_placeholder = dark_tokens.preview_placeholder.0;
+
+        let world_rect = |built: &layer_ui_app::BuiltScene, r: ctk_scene::Rect, tx: ctk_scene::TransformId| {
+            built.scene.transforms.transform_rect(tx, r)
+        };
+        let approx_color = |a: [f32; 4], b: [f32; 4]| {
+            a.into_iter().zip(b).all(|(x, y)| (x - y).abs() < 0.03)
+        };
+        let hero_rect_of = |built: &layer_ui_app::BuiltScene, paper_rgba: [f32; 4]| {
+            built.scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::QuadSdf { rect, fill, transform, .. }
+                    if approx_color(*fill, paper_rgba) || approx_color(*fill, preview_paper) =>
+                {
+                    let wr = world_rect(built, *rect, *transform);
+                    (wr.width >= 30.0 || wr.height >= 30.0).then_some(wr)
+                }
+                _ => None,
+            })
+        };
+        let settled_paper_of = |built: &layer_ui_app::BuiltScene, host: &layer_ui_app::WorkspaceHost, slot: usize| {
+            let author = format!("gallery-item-{slot}");
+            let b = host.build_accessibility_tree().nodes.into_iter().find_map(|(_, n)| {
+                (n.author_id() == Some(author.as_str())).then(|| n.bounds()).flatten()
+            }).unwrap_or_else(|| panic!("missing gallery a11y item {author}"));
+            let hit_rect = ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
+            built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Image { rect, transform, .. } => {
+                    let wr = world_rect(built, *rect, *transform);
+                    (wr.x >= hit_rect.x - 1.0 && wr.max_x() <= hit_rect.max_x() + 1.0
+                        && wr.y >= hit_rect.y - 1.0 && wr.max_y() <= hit_rect.max_y() + 1.0
+                        && wr.width >= 20.0 && wr.height >= 20.0).then_some(wr)
+                }
+                ctk_scene::DrawCmd::QuadSdf { rect, fill, transform, .. }
+                    if approx_color(*fill, preview_paper) || approx_color(*fill, preview_placeholder) =>
+                {
+                    let wr = world_rect(built, *rect, *transform);
+                    (wr.x >= hit_rect.x - 1.0 && wr.max_x() <= hit_rect.max_x() + 1.0
+                        && wr.y >= hit_rect.y - 1.0 && wr.max_y() <= hit_rect.max_y() + 1.0
+                        && wr.width >= 20.0 && wr.height >= 20.0).then_some(wr)
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing painted paper quad/image in slot {slot} hit {hit_rect:?}"))
+        };
+        let slot_of = |snap: &layer_ui::UiSnapshot, target: &GalleryRef| {
+            snap.gallery.items.iter().position(|item| {
+                matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if &d.id == target)
+            })
+        };
+        let assert_edges_match = |label: &str, hero: ctk_scene::Rect, paper: ctk_scene::Rect| {
+            let tol = 3.0_f32;
+            assert!(
+                (hero.x - paper.x).abs() <= tol
+                    && (hero.y - paper.y).abs() <= tol
+                    && (hero.max_x() - paper.max_x()).abs() <= tol
+                    && (hero.max_y() - paper.max_y()).abs() <= tol,
+                "{label}: last hero {hero:?} edges must match settled paper {paper:?} within {tol}px",
+            );
+        };
+
+        let (dir, roots) = temp_roots("item18c-date-reorder");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots.clone(), backend.clone());
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        let mut refs = Vec::new();
+        for name in ["Old", "Mid", "New"] {
+            create_named_drawing(&mut owner, name, Some([1200, 900]));
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(&mut owner, |o| !o.session().state().document_file.modified && o.runtime().gallery.in_flight_writes.is_empty()));
+            refs.push(owner.session().state().document_file.origin.gallery_ref().expect("saved ref"));
+            owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+            assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let (old_ref, _mid_ref, new_ref) = (refs[0].clone(), refs[1].clone(), refs[2].clone());
+
+        while owner.ui.try_recv().is_ok() {}
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: old_ref.clone() } });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Canvas
+                && o.session().state().document_file.origin.gallery_ref().as_ref() == Some(&old_ref)
+        }));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 3));
+        let mut latest_canvas = None;
+        while let Ok(msg) = owner.ui.try_recv() {
+            if let UiMsg::Snapshot(snap) = msg
+                && snap.gallery.screen == ScreenMode::Canvas
+                && snap.gallery.active_drawing.as_ref() == Some(&old_ref)
+            {
+                latest_canvas = Some(snap);
+            }
+        }
+        let mut canvas = (*latest_canvas.expect("Old canvas snapshot")).clone();
+        canvas.launch = layer_ui::LaunchView::SETTLED;
+        assert_eq!(slot_of(&canvas, &old_ref), Some(2), "Old starts at slot 2 before dirty close");
+        let paper_rgba = canvas.gallery.active_paper_color.unwrap_or(preview_paper);
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut now_ns = 1_000_000_000u64;
+        host.update_snapshot(Arc::new(canvas), now_ns);
+        let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+
+        backend.set_hold_writes(true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        let mut first_close_slot = None;
+        let mut released_mid_flight = false;
+        let mut last_hero = None;
+        let mut settled = None;
+        let close_deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < close_deadline {
+            now_ns += 16_000_000;
+            owner.turn();
+            while let Ok(msg) = owner.ui.try_recv() {
+                match msg {
+                    UiMsg::Snapshot(snap) => {
+                        let mut snap = (*snap).clone();
+                        snap.launch = layer_ui::LaunchView::SETTLED;
+                        if snap.gallery.screen == ScreenMode::Gallery {
+                            first_close_slot.get_or_insert_with(|| slot_of(&snap, &old_ref));
+                            assert_eq!(
+                                slot_of(&snap, &old_ref),
+                                Some(0),
+                                "dirty closed Old drawing must occupy slot 0 before and after save"
+                            );
+                        }
+                        host.update_snapshot(Arc::new(snap), now_ns);
+                    }
+                    UiMsg::App(CapyUiEvent::TransitionHeroPending(p), _) => { host.set_transition_hero_pending(p, now_ns); }
+                    UiMsg::App(CapyUiEvent::TransitionHeroPresented(p), _) => { host.set_transition_hero_presented(p); }
+                    UiMsg::App(CapyUiEvent::TransitionHeroWhole(w), _) => { host.set_transition_hero_whole(w); }
+                    _ => {}
+                }
+            }
+            if !released_mid_flight && now_ns >= 1_160_000_000 {
+                released_mid_flight = true;
+                backend.set_hold_writes(false);
+            }
+            let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+            if host.is_gallery_settled() {
+                settled = Some(built);
+                break;
+            }
+            if let Some(h) = hero_rect_of(&built, paper_rgba) {
+                last_hero = Some(h);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(first_close_slot, Some(Some(0)), "dirty closed Old drawing must move to slot 0 on first closing snapshot");
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.in_flight_writes.is_empty()));
+        let settled_built = settled.expect("dirty close must settle");
+        assert_edges_match(
+            "dirty older close to slot 0",
+            last_hero.expect("last hero"),
+            settled_paper_of(&settled_built, &host, 0),
+        );
+
+        let mut host2 = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        host2.set_accessibility_active(true);
+        let mut now2 = 2_000_000_000u64;
+        while owner.ui.try_recv().is_ok() {}
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: new_ref.clone() } });
+        let mut new_canvas = None;
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < deadline2 {
+            owner.turn();
+            while let Ok(msg) = owner.ui.try_recv() {
+                if let UiMsg::Snapshot(snap) = msg
+                    && snap.gallery.screen == ScreenMode::Canvas
+                    && snap.gallery.active_drawing.as_ref() == Some(&new_ref)
+                {
+                    new_canvas = Some(snap);
+                }
+            }
+            if new_canvas.is_some() { break; }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut base_canvas = (*new_canvas.expect("New canvas snapshot")).clone();
+        base_canvas.launch = layer_ui::LaunchView::SETTLED;
+        let paper_rgba2 = base_canvas.gallery.active_paper_color.unwrap_or(preview_paper);
+        host2.update_snapshot(Arc::new(base_canvas), now2);
+        let _ = host2.build_scene(vp, 1.0, Some(true), now2);
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        let mut first_gallery_snap = None;
+        let mut reordered_sent = false;
+        let mut last_hero2 = None;
+        let mut settled2 = None;
+        let deadline3 = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < deadline3 {
+            now2 += 16_000_000;
+            owner.turn();
+            while let Ok(msg) = owner.ui.try_recv() {
+                match msg {
+                    UiMsg::Snapshot(snap) => {
+                        let mut snap = (*snap).clone();
+                        snap.launch = layer_ui::LaunchView::SETTLED;
+                        if snap.gallery.screen == ScreenMode::Gallery && first_gallery_snap.is_none() {
+                            first_gallery_snap = Some(snap.clone());
+                        }
+                        if !reordered_sent {
+                            host2.update_snapshot(Arc::new(snap), now2);
+                        }
+                    }
+                    UiMsg::App(CapyUiEvent::TransitionHeroPending(p), _) => { host2.set_transition_hero_pending(p, now2); }
+                    UiMsg::App(CapyUiEvent::TransitionHeroPresented(p), _) => { host2.set_transition_hero_presented(p); }
+                    UiMsg::App(CapyUiEvent::TransitionHeroWhole(w), _) => { host2.set_transition_hero_whole(w); }
+                    _ => {}
+                }
+            }
+            if !reordered_sent && now2 >= 2_380_000_000 && let Some(base_gallery) = &first_gallery_snap {
+                reordered_sent = true;
+                let mut reordered = base_gallery.clone();
+                let gallery = Arc::make_mut(&mut reordered.gallery);
+                let pos = gallery.items.iter().position(|item| {
+                    matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if d.id == new_ref)
+                }).expect("New item in gallery");
+                assert_ne!(pos, 0, "New must start away from slot 0 before mid-flight reorder");
+                let moved = gallery.items.remove(pos);
+                gallery.items.insert(0, moved);
+                host2.update_snapshot(Arc::new(reordered), now2);
+            }
+            let built = host2.build_scene(vp, 1.0, Some(true), now2);
+            if host2.is_gallery_settled() {
+                settled2 = Some(built);
+                break;
+            }
+            if let Some(h) = hero_rect_of(&built, paper_rgba2) {
+                last_hero2 = Some(h);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(reordered_sent, "late mid-flight reorder snapshot must be delivered before settle");
+        let settled2_built = settled2.expect("mid-flight reordered close must settle cleanly");
+        assert_edges_match(
+            "late mid-flight reorder from slot 1 to slot 0",
+            last_hero2.expect("last hero2"),
+            settled_paper_of(&settled2_built, &host2, 0),
+        );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

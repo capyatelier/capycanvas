@@ -1035,6 +1035,24 @@ pub(crate) fn update_snapshot(
         state.transition_hero_canvas_bounds = Some(bounds);
         state.screen_switch.retarget_open_canvas(bounds.hero_rect(state.transition_hero_presented.is_some()), now_ns, CAPY_METRICS.motion.shared_element());
         state.pending_full_redraw = true;
+    } else if next_screen == layer_ui::gallery::ScreenMode::Gallery
+        && state.screen_switch.has_layout_motion()
+        && state.screen_switch.target() == ctk::ScreenTarget::Secondary
+        && state.last_gallery_hero_key != 0
+        && state.snapshot.as_deref().is_some_and(|prev| prev.gallery.items != next.gallery.items)
+        && let Some(bounds) = state.transition_hero_canvas_bounds
+    {
+        let hero_key = state.last_gallery_hero_key;
+        let at_slot_zero = matches!(
+            next.gallery.items.first(),
+            Some(item) if item.picture().is_some_and(|(id, _)| crate::textures::gallery_thumb_key(id) == hero_key)
+        );
+        if at_slot_zero && state.gallery_scroll.offset_y() > 0.0 {
+            state.gallery_scroll.sync_offset(0.0, None);
+        }
+        let tile_rect = gallery_tile_paper_rect(state, Some(&next), state.layout.resolved.as_deref(), state.last_viewport, hero_key, false, false);
+        state.screen_switch.retarget(tile_rect, bounds.hero_rect(state.transition_hero_presented.is_some()), now_ns, CAPY_METRICS.motion.shared_element());
+        state.pending_full_redraw = true;
     }
     if let Some(open) = state.gallery_open.take_if(|open| {
         next.acked_action_seq >= open.ack_floor

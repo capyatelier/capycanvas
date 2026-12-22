@@ -535,11 +535,17 @@ impl ScreenSwitch {
     ) {
         let now_ns = self.clock.at(now_ns);
         let from = self.sample_at(now_ns, motion).hero_rect;
-        let moved = match &mut self.state {
-            SwitchState::Settled(_) | SwitchState::Revealing(_) => false,
-            SwitchState::Opening { tile, canvas, offscreen, .. }
-            | SwitchState::Closing { tile, canvas, offscreen, .. }
-            | SwitchState::Scrubbing { tile, canvas, offscreen, .. } => {
+        let rect_same = |a: Rect, b: Rect| {
+            (a.x - b.x).abs() <= 0.01
+                && (a.y - b.y).abs() <= 0.01
+                && (a.width - b.width).abs() <= 0.01
+                && (a.height - b.height).abs() <= 0.01
+        };
+        let (moved, reduced) = match &mut self.state {
+            SwitchState::Settled(_) | SwitchState::Revealing(_) => (false, false),
+            SwitchState::Opening { tile, canvas, offscreen, reduced_motion, .. }
+            | SwitchState::Closing { tile, canvas, offscreen, reduced_motion, .. }
+            | SwitchState::Scrubbing { tile, canvas, offscreen, reduced_motion, .. } => {
                 let (previous_tile, previous_canvas) = (*tile, *canvas);
                 *canvas = canvas_rect;
                 match tile_rect {
@@ -552,10 +558,13 @@ impl ScreenSwitch {
                         *offscreen = true;
                     }
                 }
-                previous_tile != *tile || previous_canvas != *canvas
+                (
+                    !rect_same(previous_tile, *tile) || !rect_same(previous_canvas, *canvas),
+                    *reduced_motion,
+                )
             }
         };
-        if moved && let Some(from) = from {
+        if moved && !reduced && let Some(from) = from {
             self.glide = Some(Glide { from, start_ns: now_ns });
         }
     }
@@ -722,7 +731,10 @@ impl ScreenSwitch {
                 ..
             } => {
                 let (p, travel_done, _) = travel(start_p, start_v, 0.0, start_ns, now_ns, reduced_motion, motion);
-                if travel_done {
+                let glide_done = self.glide.is_none_or(|glide| {
+                    now_ns >= glide.start_ns.saturating_add(dur_ns(motion.retarget_glide))
+                });
+                if travel_done && glide_done {
                     return ScreenSwitchSample::settled(ScreenTarget::Secondary);
                 }
                 let fades_at = |p| Fades::at(p, ScreenTarget::Secondary, reduced_motion, motion);
@@ -1302,6 +1314,57 @@ mod tests {
 
         let settled = sw.advance(rev_t + 700_000_000, motion);
         assert!(!settled.active);
+        assert_eq!(settled.target, ScreenTarget::Secondary);
+    }
+
+    #[test]
+    fn retargeting_close_mid_flight_holds_settle_until_glide_finishes_and_ignores_unchanged_updates() {
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let canvas = Rect::new(200.0, 40.0, 800.0, 600.0);
+        let slot_zero = Rect::new(40.0, 80.0, 180.0, 135.0);
+        let slot_one = Rect::new(260.0, 80.0, 180.0, 135.0);
+        let glide_ns = motion.retarget_glide.as_nanos() as u64;
+
+        let mut sw = ScreenSwitch::new(ScreenTarget::Primary);
+        sw.begin_close(7, canvas, Some(slot_zero), false, 0, motion);
+        let mut travel_end_ns = 0u64;
+        for step in 1..200u64 {
+            let t = step * 8_000_000;
+            if !sw.sample(t, motion).active {
+                travel_end_ns = t;
+                break;
+            }
+        }
+        assert!(travel_end_ns > glide_ns, "close travel must outlast a late retarget window");
+
+        let retarget_ns = travel_end_ns - glide_ns / 3;
+        let _ = sw.advance(retarget_ns, motion);
+        let before = sw.sample(retarget_ns, motion).hero_rect.expect("hero before retarget");
+        sw.retarget(Some(slot_one), canvas, retarget_ns, motion);
+        assert_eq!(sw.sample(retarget_ns, motion).hero_rect, Some(before), "retarget starts continuously where hero was");
+
+        let repeat_ns = retarget_ns + glide_ns / 2;
+        let _ = sw.advance(repeat_ns, motion);
+        let mid_before_repeat = sw.sample(repeat_ns, motion);
+        assert!(mid_before_repeat.active, "close must stay active past travel_end while glide finishes");
+        let probe = sw;
+        sw.retarget(Some(slot_one), canvas, repeat_ns, motion);
+        assert_eq!(
+            sw.sample(repeat_ns + glide_ns / 4, motion).hero_rect,
+            probe.sample(repeat_ns + glide_ns / 4, motion).hero_rect,
+            "unchanged repeat retarget must not alter glide trajectory"
+        );
+
+        let before_glide_end = sw.advance(retarget_ns + glide_ns - 8_000_000, motion);
+        assert!(before_glide_end.active, "must still be gliding just before glide deadline");
+        let last_rect = before_glide_end.hero_rect.expect("hero rect near end of glide");
+        assert!(
+            (last_rect.x - slot_one.x).abs() < 6.0 && (last_rect.y - slot_one.y).abs() < 6.0,
+            "last hero frame {last_rect:?} must reach new slot {slot_one:?}"
+        );
+
+        let settled = sw.advance(retarget_ns + glide_ns + 1_000_000, motion);
+        assert!(!settled.active, "unchanged repeat retarget must not extend glide deadline");
         assert_eq!(settled.target, ScreenTarget::Secondary);
     }
 
