@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -220,6 +221,39 @@ class GitTest(unittest.TestCase):
         self.assertIn("lib.rs", check.unpinned(self.repo, self.workspace, self.sha))
         self.git("commit", "-am", "Second")
         self.assertIn(f"not {self.sha}", check.unpinned(self.repo, self.workspace, self.sha))
+
+    def test_landing_keeps_the_checked_base_across_a_conflict(self):
+        source = Path(self.repo, "crates/ctk/src/lib.rs")
+        self.git("switch", "-c", "work")
+        source.write_text("pub fn ours() {}\n")
+        self.git("commit", "-am", "Ours")
+        self.git("switch", "main")
+        source.write_text("pub fn theirs() {}\n")
+        self.git("commit", "-am", "Theirs")
+        self.git("update-ref", "refs/remotes/origin/main", "main")
+        self.git("switch", "work")
+
+        def run(arguments):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = check.main(arguments)
+            return status, output.getvalue()
+
+        with patch.dict(os.environ, self.env), patch.object(check, "fetch"), \
+                patch.object(check.Workspace, "load", return_value=self.workspace), \
+                patch.object(check, "Gate") as gate:
+            status, output = run(["land", "--worktree", str(self.repo), "--branch", "work"])
+            self.assertEqual(status, 1)
+            gate.assert_not_called()
+            rerun = shlex.split(output.split("then run ")[1].splitlines()[0])
+            self.assertEqual(rerun[:3], ["python3", "tools/landing/check.py", "land"])
+            self.assertIn(self.sha, rerun)
+            source.write_text("pub fn both() {}\n")
+            self.git("add", ".")
+            self.git("-c", "core.editor=true", "rebase", "--continue")
+            status, output = run(rerun[2:])
+            self.assertEqual(status, 0)
+            self.assertIn("ready to push", output)
+            gate.return_value.run.assert_called_once_with(["ctk"], [], True)
 
 
 if __name__ == "__main__":

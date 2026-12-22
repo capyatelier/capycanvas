@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -454,7 +455,14 @@ def fetch(repo):
         raise SystemExit(f"git fetch origin took longer than {FETCH_SECONDS}s")
 
 
-def rebase(repo, branch):
+def rerun_command(args, branch, since):
+    options = [("--branch", branch), ("--since", since), ("--worktree", args.worktree),
+               ("--baseline", args.baseline), ("--report", args.report)]
+    return shlex.join(["python3", "tools/landing/check.py", "land",
+                       *(argument for option in options if option[1] for argument in option)])
+
+
+def rebase(repo, branch, rerun):
     result = subprocess.run(["git", "-C", str(repo), "rebase", "origin/main", branch], capture_output=True, text=True)
     if result.returncode == 0:
         return True
@@ -465,7 +473,7 @@ def rebase(repo, branch):
     say("rebase stopped on conflicts in:")
     for path in conflicts:
         say(f"  {path}")
-    say("resolve them, run git rebase --continue, then run land again")
+    say(f"resolve them, run git rebase --continue, then run {rerun}")
     return False
 
 
@@ -473,12 +481,12 @@ def land_command(args):
     repo = worktree(args.worktree)
     branch = args.branch or git(repo, "symbolic-ref", "--short", "HEAD")
     known = known_failures(args.baseline)
-    for _ in range(LAND_ROUNDS):
+    for attempt in range(LAND_ROUNDS):
         fetch(repo)
         main = resolve(repo, "origin/main")
-        base = git(repo, "merge-base", main, branch)
-        say(f"origin/main is {main[:10]}; {branch} was based on {base[:10]}")
-        if not rebase(repo, branch):
+        base = resolve(repo, args.since) if args.since and attempt == 0 else git(repo, "merge-base", main, branch)
+        say(f"origin/main is {main[:10]}; rechecking {branch} against what arrived since {base[:10]}")
+        if not rebase(repo, branch, rerun_command(args, branch, base)):
             return 1
         head = resolve(repo, branch)
         if head == main:
@@ -517,6 +525,7 @@ def main(argv):
         command.add_argument("--baseline")
     baseline.add_argument("--out", required=True)
     land.add_argument("--branch")
+    land.add_argument("--since", help="the main commit the branch was last checked on")
     args = parser.parse_args(argv)
     return {"run": run_command, "baseline": baseline_command, "land": land_command}[args.command](args)
 

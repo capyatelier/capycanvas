@@ -74,7 +74,8 @@ Check your commits with `python3 tools/landing/check.py run --affected`, then
 land them with `check.py land`. It rebases onto `origin/main`, reruns the suites
 of packages that both the new upstream commits and your branch reach, along with
 workspace clippy and the Wasm and Apple checks, repeats when `main` moves again,
-and prints the `git push` command. Land a large change in slices as each part
+and prints the `git push` command. After resolving rebase conflicts, rerun `land`
+with the `--since` command it prints. Land a large change in slices as each part
 passes rather than as one branch that must keep catching up with `main`. A GPU
 suite that already fails on `main` on one machine, such as `layer-render-wgpu`
 on Metal, is compared with that machine's `check.py baseline` file, kept outside
