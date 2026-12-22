@@ -399,7 +399,7 @@ fn both_bar_more_editors_with_nested_dropdown_dismiss_and_consume_through_releas
     let vp = [1440., 900.];
     let extent = [1440, 900];
     let make_app = |preset: layer_ui::WorkspacePreset, command: layer_ui::CommandId| {
-        let mut session = layer_ui::UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             TestDummyRenderer,
             [1440, 900],
             layer_ui::Platform::Gtk,

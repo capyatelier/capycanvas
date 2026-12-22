@@ -510,18 +510,18 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn blank_localized(renderer: R, viewport: [u32; 2], platform: Platform, localization: std::sync::Arc<Localizer>) -> Result<Self, String> {
-        Self::blank_on_screen(renderer, viewport, platform, localization, None)
+        Self::blank_on_screen(renderer, viewport, platform, localization, None, layer_core::MemoryBudget::process())
     }
 
-    pub fn blank_on_screen(renderer: R, viewport: [u32; 2], platform: Platform, localization: std::sync::Arc<Localizer>, screen: Option<ScreenInfo>) -> Result<Self, String> {
-        let mut session = Self::new_localized(renderer, crate::startup_drawing(screen, &localization)?, viewport, platform, localization)?;
+    pub fn blank_on_screen(renderer: R, viewport: [u32; 2], platform: Platform, localization: std::sync::Arc<Localizer>, screen: Option<ScreenInfo>, budget: layer_core::MemoryBudget) -> Result<Self, String> {
+        let mut session = Self::new_localized(renderer, crate::startup_drawing(screen, &localization, budget)?, viewport, platform, localization)?;
         session.mark_startup_drawing();
         Ok(session)
     }
 
     pub fn blank_with_settings(renderer: R, viewport: [u32; 2], platform: Platform, localization: std::sync::Arc<Localizer>,
         settings: Settings, screen: Option<ScreenInfo>) -> Result<Self, String> {
-        let mut session = Self::blank_on_screen(renderer, viewport, platform, localization, screen)?;
+        let mut session = Self::blank_on_screen(renderer, viewport, platform, localization, screen, layer_core::MemoryBudget::process())?;
         let restored = session.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) })?;
         session.defer_publication(restored);
         Ok(session)
@@ -15403,7 +15403,8 @@ mod tests {
         for platform in [Platform::Ios, Platform::Android] {
             for navigate in [false, true] {
                 let mut s = UiSession::blank_on_screen(Recorder::default(), [1, 1], platform,
-                    Localizer::shared(UiLanguage::English), Some(crate::ScreenInfo { extent: [1206, 2622], ppi: None })).unwrap();
+                    Localizer::shared(UiLanguage::English), Some(crate::ScreenInfo { extent: [1206, 2622], ppi: None }),
+                    layer_core::MemoryBudget::process()).unwrap();
                 s.set_workspace_access(WorkspaceAccess::Loading);
                 let stamp = s.session_stamp();
                 s.set_viewport([402., 874.], [1206, 2622]).unwrap();

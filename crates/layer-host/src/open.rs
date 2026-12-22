@@ -90,7 +90,7 @@ impl OpenEnvironment {
     pub fn new_drawing(&self, papers: Option<&std::path::Path>) -> Result<(Document, Option<String>), String> {
         let order = self.new_drawing.as_ref().ok_or("Choose New drawing first")?;
         let paper = crate::papers::resolve(&order.paper, papers, &self.localization);
-        Ok((order.project(paper.texture, &self.localization)?, paper.warning))
+        Ok((order.project(paper.texture, &self.localization, layer_core::MemoryBudget::process())?, paper.warning))
     }
 
     /// Returns a candidate whose canvas and configured brush are ready to draw.

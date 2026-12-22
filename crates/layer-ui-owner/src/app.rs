@@ -150,6 +150,7 @@ impl GpuApp {
                 initial_scale: host.initial_scale,
                 form_factor: host.form_factor,
                 screen: canvas_init.screen,
+                memory_budget: layer_core::MemoryBudget::process(),
                 non_canvas_focus,
                 chrome,
             },

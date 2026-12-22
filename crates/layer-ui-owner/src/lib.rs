@@ -38,3 +38,23 @@ pub(crate) fn test_job_lane() -> ctk_runtime::platform::JobLane {
     use ctk_runtime::platform::LoopHost;
     ctk_runtime::platform::ThreadLoopHost::default().job_lane("capy-pixels").unwrap()
 }
+
+#[cfg(test)]
+pub(crate) fn test_memory_budget() -> layer_core::MemoryBudget {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        total_bytes: Some(16 * GIB),
+        available_bytes: Some(12 * GIB),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn blank_test_session<R: layer_render::CanvasRenderer>(
+    renderer: R,
+    viewport: [u32; 2],
+    platform: layer_ui::Platform,
+    localization: std::sync::Arc<layer_ui::Localizer>,
+) -> Result<layer_ui::UiSession<R>, String> {
+    layer_ui::UiSession::blank_on_screen(renderer, viewport, platform, localization, None, test_memory_budget())
+}

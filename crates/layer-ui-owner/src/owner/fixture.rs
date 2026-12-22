@@ -563,7 +563,8 @@ impl OwnerFixture {
         for name in &held_lanes {
             lanes.gate(name).set(true);
         }
-        let startup_doc = layer_ui::startup_drawing(None, &localization).unwrap();
+        let memory_budget = crate::test_memory_budget();
+        let startup_doc = layer_ui::startup_drawing(None, &localization, memory_budget.clone()).unwrap();
         let (renderer, mut worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
         let keys_handled = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let detached_pool = detached_spawns.then(|| Arc::new(DetachedWorkerPool::new()));
@@ -585,6 +586,7 @@ impl OwnerFixture {
             initial_scale: 1.0,
             form_factor: ctk_runtime::platform::FormFactor::Desktop,
             screen: None,
+            memory_budget,
             non_canvas_focus: Arc::default(),
             chrome: Arc::default(),
         };

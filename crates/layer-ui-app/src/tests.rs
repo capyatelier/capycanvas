@@ -19755,6 +19755,7 @@ fn phone_chip_strip_reveals_selected_set_chip_on_open() {
             Platform::Android,
             layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
             Some(layer_ui::ScreenInfo { extent: [390, 844], ppi: Some(160) }),
+            layer_core::MemoryBudget::process(),
         ).unwrap();
         let _ = session.finish_workspace_startup();
         session.set_host_attention(true);
@@ -19892,6 +19893,7 @@ fn phone_blenders_chip_strip_a11y_rects_match_drawn_and_hit_rects_after_auto_scr
         Platform::Android,
         layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
         Some(layer_ui::ScreenInfo { extent: [390, 844], ppi: Some(160) }),
+        layer_core::MemoryBudget::process(),
     )
     .unwrap();
     let _ = session.finish_workspace_startup();

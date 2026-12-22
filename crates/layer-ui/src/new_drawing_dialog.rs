@@ -67,8 +67,8 @@ pub struct NewDrawingOrder {
     pub limits: CanvasLimits,
 }
 impl NewDrawingOrder {
-    pub fn project(&self, paper: Option<layer_core::TextureSource>, l: &Localizer) -> Result<Document, String> {
-        self.setup.project(self.artwork, paper, self.limits, l)
+    pub fn project(&self, paper: Option<layer_core::TextureSource>, l: &Localizer, budget: layer_core::MemoryBudget) -> Result<Document, String> {
+        self.setup.project(self.artwork, paper, self.limits, l, budget)
     }
 }
 
@@ -809,7 +809,7 @@ mod tests {
         let order = s.new_drawing_order().unwrap().clone();
         assert_eq!((order.name.as_str(), order.setup.extent()), ("Harbor study", [1200, 2480]));
         assert_eq!(s.state.settings.new_document.recent, [PresetKey::Last]);
-        let project = order.project(order.paper.fallback(), &english()).unwrap();
+        let project = order.project(order.paper.fallback(), &english(), layer_core::MemoryBudget::process()).unwrap();
         assert_eq!((project.artwork.id, project.composition().size), (order.artwork, [1200, 2480]));
         let request = s.state.requests.iter().find(|request| matches!(request.kind, HostRequestKind::Document { request: DocumentRequest::New })).unwrap().id;
         s.complete_document_request(request, Ok(true)).unwrap();
@@ -999,7 +999,7 @@ mod tests {
             assert_eq!((view.sheet.color, view.setup.paper.relief), (color, 150));
             act(&mut s, NewDrawingAction::Create);
             let order = s.new_drawing_order().unwrap();
-            let doc = order.project(order.paper.fallback(), s.localization()).unwrap();
+            let doc = order.project(order.paper.fallback(), s.localization(), layer_core::MemoryBudget::process()).unwrap();
             let sheet = doc.bottom_paper().unwrap();
             assert!(doc.scene().visible(sheet));
             let effect = doc.scene().effect(sheet).unwrap();

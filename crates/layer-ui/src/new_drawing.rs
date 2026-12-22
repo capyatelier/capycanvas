@@ -105,17 +105,19 @@ impl DrawingSetup {
         if limits.memory.is_some_and(|memory|memory==0 || limits.working_bytes.is_some_and(|working|working>memory)) { return Err(SetupProblem::Memory); }
         Ok(())
     }
-    pub fn project(&self, id: PortableId, paper: Option<TextureSource>, limits: CanvasLimits, l: &Localizer) -> Result<Document, String> {
+    pub fn project(&self, id: PortableId, paper: Option<TextureSource>, limits: CanvasLimits, l: &Localizer, budget: layer_core::MemoryBudget) -> Result<Document, String> {
         self.validate(limits).map_err(|problem| problem.error(l))?;
         let mut document = self.options().document_on(id, paper, l);
         document.set_paper_color(self.paper.color);
         document.set_paper_relief(self.paper.relief as f32);
-        let mut document=if self.paper.texture.is_some() {document}else {document.without_paper().map_err(|error|error.to_string())?};
-        if let Some(working)=limits.working_bytes {
-            let budget=layer_core::MemoryBudget::process();let reservation=budget.admit_import(working).ok_or(layer_core::MEMORY_BUDGET_EXCEEDED)?;
-            document=document.with_memory(layer_core::DocumentMemory::new(budget,Some(reservation)));
-        }
-        document.reserve_import()?;Ok(document)
+        let mut document = if self.paper.texture.is_some() { document } else { document.without_paper().map_err(|error| error.to_string())? };
+        let reservation = match limits.working_bytes {
+            Some(working) => Some(budget.admit_import(working).ok_or(layer_core::MEMORY_BUDGET_EXCEEDED)?),
+            None => None,
+        };
+        document = document.with_memory(layer_core::DocumentMemory::new(budget, reservation));
+        document.reserve_import()?;
+        Ok(document)
     }
     pub fn orientation(&self) -> Orientation {
         let [width, height] = self.extent();
@@ -452,10 +454,10 @@ pub fn startup_setup(screen: Option<ScreenInfo>) -> DrawingSetup {
     sheet(LengthUnit::Px, width, height, resolution, RgbSpace::Srgb, SampleDepth::U8, Some("cold_press"), 100, NATURAL, false)
 }
 
-pub fn startup_drawing(screen: Option<ScreenInfo>, l: &Localizer) -> Result<Document, String> {
+pub fn startup_drawing(screen: Option<ScreenInfo>, l: &Localizer, budget: layer_core::MemoryBudget) -> Result<Document, String> {
     let setup = startup_setup(screen);
     let paper = setup.paper.texture.as_deref().and_then(layer_core::paper::built_in_paper).expect("startup paper").texture.clone();
-    setup.project(PortableId::random(), paper, CanvasLimits::default(), l)
+    setup.project(PortableId::random(), paper, CanvasLimits::default(), l, budget)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -920,7 +922,7 @@ mod tests {
         for preset in presets {
             let setup = &preset.setup;
             assert_eq!(setup.paper.color, if preset.id == "cinematic" { PEARL } else { WHITE });
-            let doc = setup.project(PortableId::random(), None, CanvasLimits::default(), &l).unwrap();
+            let doc = setup.project(PortableId::random(), None, CanvasLimits::default(), &l, layer_core::MemoryBudget::process()).unwrap();
             let paper = doc.bottom_paper().unwrap();
             assert!(doc.scene().visible(paper), "{}", preset.id);
             let effect = doc.scene().effect(paper).unwrap();
@@ -944,7 +946,7 @@ mod tests {
         }
         let mut absent = built_in("full-hd", None).unwrap();
         absent.paper.texture = None;
-        assert_eq!(absent.project(PortableId::random(), None, CanvasLimits::default(), &l).unwrap().bottom_paper(), None);
+        assert_eq!(absent.project(PortableId::random(), None, CanvasLimits::default(), &l, layer_core::MemoryBudget::process()).unwrap().bottom_paper(), None);
     }
 
     #[test]
@@ -1062,7 +1064,7 @@ mod tests {
         heavy.apply(NewDrawingEdit::Depth(SampleDepth::F32));
         let tight = CanvasLimits::new(16384, Some(200 * 1024 * 1024)).with_working_bytes(Some(256*1024*1024));
         assert_eq!(heavy.setup.validate(tight), Err(SetupProblem::Memory));
-        assert_eq!(heavy.setup.project(PortableId::random(), Some(layer_core::paper::default_texture()), tight, &l).unwrap_err(), DRAWING_MEMORY_EXCEEDED);
+        assert_eq!(heavy.setup.project(PortableId::random(), Some(layer_core::paper::default_texture()), tight, &l, layer_core::MemoryBudget::process()).unwrap_err(), DRAWING_MEMORY_EXCEEDED);
     }
 
     #[test]
@@ -1070,7 +1072,7 @@ mod tests {
         let l = english();
         let mut setup = built_in("kraft-paper", None).unwrap();
         let bristol = layer_core::paper::built_in_paper("bristol").unwrap().texture.clone();
-        let project = setup.project(PortableId::random(), bristol.clone(), CanvasLimits::default(), &l).unwrap();
+        let project = setup.project(PortableId::random(), bristol.clone(), CanvasLimits::default(), &l, layer_core::MemoryBudget::process()).unwrap();
         let paper = project.bottom_paper().unwrap();
         assert_eq!(project.scene().effect(paper).unwrap().constant_color(), Some(KRAFT));
         assert_eq!(layer_core::paper::light(project.scene().effect(paper).unwrap()).map(|light| light.relief), Some(1.));
@@ -1078,10 +1080,10 @@ mod tests {
         assert!(project.scene().occurrence(paper).unwrap().visible);
         assert_eq!(project.composition().resolution, Some(layer_core::ImageResolution::ppi(300)));
         setup.paper.transparent = true;
-        let project = setup.project(PortableId::random(), Some(layer_core::paper::default_texture()), CanvasLimits::default(), &l).unwrap();
+        let project = setup.project(PortableId::random(), Some(layer_core::paper::default_texture()), CanvasLimits::default(), &l, layer_core::MemoryBudget::process()).unwrap();
         assert!(!project.scene().occurrence(project.bottom_paper().unwrap()).unwrap().visible);
         setup.paper.texture = None;
-        let project = setup.project(PortableId::random(), Some(layer_core::paper::default_texture()), CanvasLimits::default(), &l).unwrap();
+        let project = setup.project(PortableId::random(), Some(layer_core::paper::default_texture()), CanvasLimits::default(), &l, layer_core::MemoryBudget::process()).unwrap();
         assert_eq!(project.bottom_paper(), None);
         assert_eq!(project.scene().order().len(), 1);
         assert_eq!(project.revision, 0);
@@ -1157,7 +1159,7 @@ mod tests {
             (Some(ScreenInfo { extent: [1206, 2622], ppi: Some(460) }), [1206, 1608], 460),
             (Some(ScreenInfo { extent: [2048, 2732], ppi: Some(264) }), [2048, 2731], 264),
         ] {
-            let opened = startup_drawing(screen, &english()).unwrap();
+            let opened = startup_drawing(screen, &english(), layer_core::MemoryBudget::process()).unwrap();
             assert_eq!((opened.composition().size, opened.composition().resolution), (extent, Some(layer_core::ImageResolution::ppi(ppi))));
             assert_eq!(opened.composition().color, DocumentColor::default());
             let paper = opened.bottom_paper().unwrap();
@@ -1202,5 +1204,21 @@ mod tests {
         plain.paper.relief = 150;
         assert_eq!(catalog.view(PresetKey::Last, "Plain".into(), PresetGroup::Digital, plain.clone(), true).details, "144 ppi · None · HDR");
         assert_eq!(catalog.summary("Plain", &plain).details, "sRGB 16-bit float HDR · None, White");
+    }
+
+    #[test]
+    fn startup_drawing_uses_supplied_budget() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let l = english();
+        let facts = || layer_core::MemoryFacts { total_bytes: Some(16 * GIB), available_bytes: Some(12 * GIB), ..Default::default() };
+        let tight = layer_core::MemoryBudget::with_facts(facts());
+        let _hold = tight.admit_import(tight.import_headroom_bytes()).unwrap();
+        assert_eq!(startup_drawing(None, &l, tight).unwrap_err(), layer_core::MEMORY_BUDGET_EXCEEDED);
+
+        let roomy = layer_core::MemoryBudget::with_facts(facts());
+        let before = roomy.import_headroom_bytes();
+        let doc = startup_drawing(None, &l, roomy.clone()).unwrap();
+        assert!(roomy.import_headroom_bytes() < before);
+        drop(doc);
     }
 }

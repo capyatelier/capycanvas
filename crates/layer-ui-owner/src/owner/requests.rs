@@ -529,6 +529,7 @@ pub(super) struct HostRequests {
     comp: CompSender,
     services: Arc<dyn HostServices>,
     platform: Arc<dyn PlatformServices>,
+    memory_budget: layer_core::MemoryBudget,
     running: HashMap<RequestId, CaptureControl>,
     progress: HashMap<RequestId, Arc<RequestProgress>>,
     dialogs: HashSet<RequestId>,
@@ -586,11 +587,11 @@ async fn stage_brush_handles(
 
 impl HostRequests {
     pub(super) fn new(host: &dyn LoopHost, files: JobLane, owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>,
-        platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
+        platform: Arc<dyn PlatformServices>, memory_budget: layer_core::MemoryBudget) -> Result<Self, String> {
         let lane_work = Arc::new(());
         let (worker, previews) = (super::drained_lane(files, &lane_work, &owner), super::drained_lane(host.job_lane("capy-export-previews")?, &lane_work, &owner));
         Ok(Self { worker, previews, lane_work: Arc::downgrade(&lane_work), psd_worker: host.worker_lane("capy-psd").ok(), psd_worker_job: std::cell::Cell::new(None),
-            export_worker: if cfg!(target_arch = "wasm32") { host.worker_lane("capy-export").ok() } else { None }, owner, comp, services, platform,
+            export_worker: if cfg!(target_arch = "wasm32") { host.worker_lane("capy-export").ok() } else { None }, owner, comp, services, platform, memory_budget,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false, next_brush_stage: 0, staged_backup: None, kept: HashMap::new() })
     }
@@ -1661,9 +1662,10 @@ impl HostRequests {
     fn create(&mut self, id: RequestId, session: &mut Session) -> Result<u32, String> {
         let Some(order) = session.take_new_drawing_order() else { return Ok(session.complete_document_request(id.request, Ok(false))?.regions) };
         let localization = session.localization().clone();
+        let budget = self.memory_budget.clone();
         self.running.insert(id, CaptureControl::default());
         let batch = OpenBatch { id, rest: Vec::new().into_iter(), error: None, name: Some(order.name.clone()) };
-        self.load(OpenOrigin::Request(batch), None, move |_, _| order.project(order.paper.fallback(), &localization).map(|drawing| Opened::Drawing(Box::new(OpenedDrawing::plain(drawing, None, None)))));
+        self.load(OpenOrigin::Request(batch), None, move |_, _| order.project(order.paper.fallback(), &localization, budget).map(|drawing| Opened::Drawing(Box::new(OpenedDrawing::plain(drawing, None, None)))));
         Ok(0)
     }
 

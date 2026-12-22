@@ -420,6 +420,7 @@ pub struct OwnerInit {
     pub initial_scale: f64,
     pub form_factor: ctk_runtime::platform::FormFactor,
     pub screen: Option<layer_ui::ScreenInfo>,
+    pub memory_budget: layer_core::MemoryBudget,
     pub non_canvas_focus: Arc<AtomicBool>,
     pub chrome: Arc<CapyChrome>,
 }
@@ -678,6 +679,7 @@ struct OwnerRuntime {
     services: Arc<dyn HostServices>,
     shell: Arc<dyn ShellHandle>,
     screen: Option<layer_ui::ScreenInfo>,
+    memory_budget: layer_core::MemoryBudget,
     wake: Arc<dyn WakeHost>,
     localization: Arc<Localizer>,
     language: language::LanguageWork,
@@ -2450,7 +2452,7 @@ impl OwnerRuntime {
             self.request_window_close();
             return;
         }
-        match layer_ui::startup_drawing(self.screen, &self.localization) {
+        match layer_ui::startup_drawing(self.screen, &self.localization, self.memory_budget.clone()) {
             Ok(doc) => match self.adopt_project(doc, None, true) {
                 Ok(_) => self.take_recovered_tab(closing, false),
                 Err(error) => {
@@ -3406,7 +3408,7 @@ impl OwnerRuntime {
         comp_tx: CompSender,
     ) -> Result<Box<Self>, String> {
         let (saved_settings, localization) = saved_launch_settings(init.services.as_ref(), init.platform.as_ref());
-        let startup_doc = layer_ui::startup_drawing(init.screen, &localization)?;
+        let startup_doc = layer_ui::startup_drawing(init.screen, &localization, init.memory_budget.clone())?;
         let renderer = RenderWorker::new_with_host(
             init.loop_host.as_ref(),
             CONTENT_STAGE,
@@ -3505,7 +3507,7 @@ impl OwnerRuntime {
         let file_work = init.loop_host.job_lane("capy-file-requests")?;
         let status_lane = init.loop_host.job_lane("capy-status")?;
         let requests = HostRequests::new(init.loop_host.as_ref(), file_work.clone(), owner_tx.clone(), comp_tx.clone(), init.services.clone(),
-            init.platform.clone())?;
+            init.platform.clone(), init.memory_budget.clone())?;
         let proof_worker = init.loop_host.worker_lane("capy-live-edit");
         let live_edit_worker = if cfg!(target_arch = "wasm32") {
             proof_worker.as_ref().ok().cloned()
@@ -3524,6 +3526,7 @@ impl OwnerRuntime {
             services: init.services.clone(),
             shell: init.shell,
             screen: init.screen,
+            memory_budget: init.memory_budget,
             wake,
             language: language::LanguageWork::new(localization.clone(), init.loop_host.job_lane("capy-localization")?, owner_tx.clone()),
             localization,
@@ -4336,7 +4339,7 @@ impl OwnerLoopState {
                 self.rt.publish_recording(result);
             }
             OwnerMsg::Platform(PlatformEvent::Lifecycle(state)) => self.rt.lifecycle(state),
-            OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Critical)) => layer_core::MemoryBudget::process().note_pressure(),
+            OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Critical)) => self.rt.memory_budget.note_pressure(),
             OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Moderate)) => {}
             OwnerMsg::RestartCanvas => {
                 self.rt.canvas_respawned = false;
@@ -5674,7 +5677,7 @@ mod tests {
         impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
         let (sender, rx) = owner_channel(Arc::new(NoopWaker));
         let mut work = crate::proof_work::ProofWork::new(ctk_runtime::platform::ThreadLoopHost::default().worker_lane("test-proof"), sender, None);
-        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
+        let mut session = crate::blank_test_session(DummyRenderer, [1200, 800], Platform::Gtk,
             Localizer::shared(UiLanguage::English)).unwrap();
         session.select_proof_mode(layer_ui::ProofMode::Print).unwrap();
         work.edit(&session, 10, E::Simulation { value: ProofSimulation::PaperAndInk });
@@ -5844,7 +5847,7 @@ mod tests {
     #[test]
     fn scoped_color_motion_coalesces_only_with_the_same_contact_and_keeps_terminals() {
         use layer_ui::{ColorContactKind, ColorContactScope};
-        let session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
+        let session = crate::blank_test_session(DummyRenderer, [1200, 800], Platform::Gtk,
             Localizer::shared(UiLanguage::English)).unwrap();
         let first = ColorContactScope::new(1, session.color_edit_context(), ColorContactKind::Wheel);
         let second = ColorContactScope::new(2, session.color_edit_context(), ColorContactKind::Wheel);
@@ -5939,7 +5942,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let localization = Localizer::shared(UiLanguage::English);
-        let mut session = UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             DummyRenderer,
             [1600, 1000],
             Platform::Gtk,
@@ -6338,7 +6341,7 @@ mod tests {
             fn stop(&self) {}
         }
         for platform in [Platform::Gtk, Platform::Windows] {
-            let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], platform,
+            let mut session = crate::blank_test_session(DummyRenderer, [1200, 800], platform,
                 Localizer::shared(UiLanguage::English)).unwrap();
             let shell = RecordingShell::default();
             let key = ctk::KeyPress { keysym: 0xffc8, utf8: String::new(), modifiers: Default::default() };
@@ -6406,7 +6409,7 @@ mod tests {
             fn send(&self, _: ShellCmd) {}
             fn stop(&self) {}
         }
-        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+        let mut session = crate::blank_test_session(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
         let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
         let key = ctk::KeyPress { keysym: 'W' as u32, utf8: "W".into(), modifiers: ctk::KeyModifiers { ctrl: true, shift: true, ..Default::default() } };
         assert!(dispatch_session_key(&mut session, &key, true, None).unwrap().1);
@@ -6474,7 +6477,7 @@ mod tests {
             fn wait_until(&self, _: Option<u64>) {}
         }
         for platform in [Platform::Gtk, Platform::Windows] {
-            let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], platform,
+            let mut session = crate::blank_test_session(DummyRenderer, [1200, 800], platform,
                 Localizer::shared(UiLanguage::English)).unwrap();
             let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
             let sink = crate::capy_app::CapyActionSink::new(owner.clone());
@@ -6514,7 +6517,7 @@ mod tests {
             let other = ctk::KeyModifiers {
                 ctrl: primary_modifier == ctk::PrimaryModifier::Command, logo: primary_modifier == ctk::PrimaryModifier::Control, primary_modifier, ..Default::default()
             };
-            let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], platform, Localizer::shared(UiLanguage::English)).unwrap();
+            let mut session = crate::blank_test_session(DummyRenderer, [1200, 800], platform, Localizer::shared(UiLanguage::English)).unwrap();
             let layers = |session: &UiSession<DummyRenderer>| session.state().layers.len();
             let initial = layers(&session);
             session.dispatch(layer_ui::UiAction::Invoke { command: layer_ui::CommandId::AddLayer }).unwrap();
@@ -6537,7 +6540,7 @@ mod tests {
     #[test]
     fn windows_shortcuts_execute_through_shared_session_without_sticky_modifiers() {
         let localization = Localizer::shared(UiLanguage::English);
-        let mut session = UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             DummyRenderer,
             [1200, 800],
             Platform::Windows,
@@ -6654,7 +6657,7 @@ mod tests {
     #[test]
     fn a_remote_media_key_binds_to_a_shortcut_and_runs_it() {
         use layer_ui::{CommandId, PreferenceAction};
-        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
+        let mut session = crate::blank_test_session(DummyRenderer, [1200, 800], Platform::Gtk,
             Localizer::shared(UiLanguage::English)).unwrap();
         let key = |keysym| ctk::KeyPress { keysym, utf8: String::new(), modifiers: Default::default() };
         session.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
@@ -7199,7 +7202,7 @@ mod tests {
         use layer_ui::{LanguagePreference, PreferenceAction, PreferenceId, PreferenceValue, localization::SHIPPED_LANGUAGES};
         let labels = |commands: &[layer_ui::CommandState]| commands.iter().map(|command| (command.id, command.label.clone())).collect::<Vec<_>>();
         let expected = |language: UiLanguage| {
-            let session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(language)).unwrap();
+            let session = crate::blank_test_session(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(language)).unwrap();
             labels(&session.state().commands)
         };
         let mut owner = super::fixture::OwnerFixture::launch([1200, 800], None, Default::default());
@@ -7486,7 +7489,7 @@ mod tests {
     #[test]
     fn pen_pointer_input_routes_navigation_and_region_tools() {
         let localization = Localizer::shared(UiLanguage::English);
-        let mut session = UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             DummyRenderer,
             [1200, 800],
             Platform::Windows,
@@ -8200,7 +8203,7 @@ mod tests {
         let (requests, opened) = mpsc::channel();
         let mut button = RecordingWork::new(owner, Arc::new(Chooser(requests)), crate::test_job_lane());
         let loc = Localizer::shared(UiLanguage::English);
-        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, loc.clone()).unwrap();
+        let mut session = crate::blank_test_session(DummyRenderer, [1200, 800], Platform::Gtk, loc.clone()).unwrap();
         session.set_viewport([1200., 800.], [1200, 800]).unwrap();
         session.frame(0, 0).unwrap();
         let origin = session.engine().recording.clone();
@@ -8373,7 +8376,7 @@ mod tests {
     fn held_and_released_two_finger_camera_is_painted_in_the_mounted_readout() {
         use layer_ui::{Platform, PreparedWorkspace, WorkspaceCapture};
         let viewport = [1440., 900.];
-        let mut session = UiSession::blank_localized(DummyRenderer, [1440, 900], Platform::Windows,
+        let mut session = crate::blank_test_session(DummyRenderer, [1440, 900], Platform::Windows,
             Localizer::shared(UiLanguage::English)).unwrap();
         let layout = WorkspacePreset::Photographer.layout(Platform::Windows);
         assert!(layout.canvas_info.visible);
@@ -8431,7 +8434,7 @@ mod tests {
             fn wake(&self) {}
             fn wait_until(&self, _: Option<u64>) {}
         }
-        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+        let mut session = crate::blank_test_session(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
         session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
         session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
         let view = session.state().brush_settings.clone().expect("Brush Settings is open");
@@ -8530,7 +8533,7 @@ mod tests {
 
     #[test]
     fn pen_samples_over_the_calibration_panel_move_its_meter_without_drawing() {
-        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+        let mut session = crate::blank_test_session(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
         session.frame(0, 0).unwrap();
         session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::PenPressure }).unwrap();
         let device = Arc::new(content_input::InputDevice {
@@ -8558,7 +8561,7 @@ mod tests {
 
     #[test]
     fn first_admitted_pen_defers_frame_metadata_until_release() {
-        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
+        let mut session = crate::blank_test_session(DummyRenderer, [1200, 800], Platform::Gtk,
             Localizer::shared(UiLanguage::English)).unwrap();
         session.set_viewport([1200., 800.], [1200, 800]).unwrap();
         session.frame(0, 0).unwrap();
@@ -8605,7 +8608,7 @@ mod tests {
     #[test]
     fn snapshot_delivery_publishes_command_search_and_unlisted_regions_without_force() {
         let localization = Localizer::shared(UiLanguage::English);
-        let mut session = UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             DummyRenderer,
             [1200, 800],
             Platform::Windows,
@@ -8740,7 +8743,7 @@ mod tests {
     #[test]
     fn clone_pen_contact_canvas_bar_geometry_does_not_wake_ui() {
         let localization = Localizer::shared(UiLanguage::English);
-        let mut session = UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             DummyRenderer,
             [1200, 800],
             Platform::Windows,
@@ -8829,7 +8832,7 @@ mod tests {
     fn startup_without_workspaces_adopts_initial_preset_so_layers_drag_returns_to_dock() {
         let localization = Localizer::shared(UiLanguage::English);
         let viewport = [1600.0_f32, 1000.0];
-        let mut session = UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             DummyRenderer,
             [1600, 1000],
             layer_ui::Platform::Gtk,
@@ -9013,7 +9016,7 @@ mod tests {
         );
         app.set_accessibility_active(true);
 
-        let mut session = UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             DummyRenderer,
             [1600, 1000],
             Platform::Gtk,
@@ -9164,7 +9167,7 @@ mod tests {
         }
 
         let localization = Localizer::shared(UiLanguage::English);
-        let mut session = UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             RecordingStampRenderer::default(),
             [1200, 800],
             Platform::Gtk,
@@ -9696,7 +9699,7 @@ mod tests {
         let (confirm_id, _) = layer_ui::pending_close_confirm(&active.state().requests).unwrap();
         let _ = active.respond_document_close(confirm_id, CloseDecision::Discard).unwrap();
         assert!(active.state().document_file.close_ready);
-        let fresh_doc = layer_ui::startup_drawing(None, &localization).unwrap();
+        let fresh_doc = layer_ui::startup_drawing(None, &localization, crate::test_memory_budget()).unwrap();
         let mut fresh_session = UiSession::from_project_localized_boxed(
             DummyRenderer,
             fresh_doc,

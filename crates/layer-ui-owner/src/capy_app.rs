@@ -1962,7 +1962,7 @@ mod tests {
         }
 
         let viewport = [1600.0_f32, 1000.0_f32];
-        let mut session = UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             DummyRenderer,
             [1600, 1000],
             Platform::Gtk,
@@ -2427,14 +2427,14 @@ mod tests {
     fn measured_preset(viewport: [f32; 2], platform: Platform, preset: layer_ui::WorkspacePreset, scale: f32)
         -> (layer_ui::UiSession<TestDummyRenderer>, layer_ui::UiSnapshot, u64) {
         use layer_ui::{
-            CommandId, PreparedWorkspace, UiAction, UiChange, UiSession, UiSnapshot,
+            CommandId, PreparedWorkspace, UiAction, UiChange, UiSnapshot,
             WorkspaceCapture, regions,
         };
         use layer_ui_app::{
             measure_column_drawers_action, measure_header_action, measure_panel_batch,
         };
 
-        let mut session = UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             TestDummyRenderer,
             [viewport[0] as u32, viewport[1] as u32],
             platform,
@@ -3367,7 +3367,7 @@ mod tests {
     }
 
     fn make_test_session_and_snap() -> (layer_ui::UiSession<TestDummyRenderer>, UiSnapshot) {
-        let mut session = layer_ui::UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             TestDummyRenderer,
             [1400, 900],
             layer_ui::Platform::Gtk,
@@ -3411,7 +3411,7 @@ mod tests {
         tabs.redo();
         assert_eq!(tabs.order(), &[id_c, id_a, id_b]);
 
-        let mut session = layer_ui::UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             TestDummyRenderer,
             [1024, 768],
             layer_ui::Platform::Gtk,
@@ -4630,7 +4630,7 @@ mod tests {
 
     fn liquify_test_session(viewport: [f32; 2]) -> layer_ui::UiSession<LiquifyStubRenderer> {
         let loc = Localizer::shared(UiLanguage::English);
-        let mut session = layer_ui::UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             LiquifyStubRenderer,
             [viewport[0] as u32, viewport[1] as u32],
             Platform::Gtk,
@@ -5156,7 +5156,7 @@ mod tests {
         let viewport = [402.0_f32, 874.0_f32];
         let scale = 3.0_f32;
         let loc = Localizer::shared(UiLanguage::English);
-        let mut session = UiSession::blank_localized(
+        let mut session = crate::blank_test_session(
             TestDummyRenderer,
             [viewport[0] as u32, viewport[1] as u32],
             Platform::Ios,

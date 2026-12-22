@@ -2848,7 +2848,7 @@ impl OwnerRuntime {
     }
 
     fn retire_last_gallery_tab_to_idle(&mut self, closing_tab: u64, keep_recovery: bool) {
-        match layer_ui::startup_drawing(self.screen, &self.localization) {
+        match layer_ui::startup_drawing(self.screen, &self.localization, self.memory_budget.clone()) {
             Ok(doc) => {
                 if let Err(error) = self.session.discard_closed_document(doc) {
                     self.publish_document_close_reset();

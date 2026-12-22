@@ -940,7 +940,7 @@ fn drawings_opened_after_fill_taps_on_a_photo_finish_their_region_preparation_an
 fn startup_ring_session()->layer_ui::UiSession<WgpuRasterizer> {
     use layer_ui::{Localizer,UiLanguage,ScreenInfo,UiSession,Platform};
     let extent=[1440,1080];
-    let mut doc=layer_ui::startup_drawing(Some(ScreenInfo {extent,ppi:None}),&Localizer::new(UiLanguage::English)).unwrap();
+    let mut doc=layer_ui::startup_drawing(Some(ScreenInfo {extent,ppi:None}),&Localizer::new(UiLanguage::English),layer_core::MemoryBudget::process()).unwrap();
     let SourceTarget::Paint(handle)=doc.drawing_content().unwrap() else {unreachable!()};
     let image=layer_core::color::source::rgba8_source(extent,|x,y| {
         let radius=(x as f32+0.5-720.).hypot(y as f32+0.5-540.);
