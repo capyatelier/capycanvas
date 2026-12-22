@@ -162,17 +162,18 @@ mod tests {
     fn controls_resolve_the_theme_squircle_corner() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let corner = ctk_scene::ShapeKind::Squircle;
-            for class in [CapyButton::Header, CapyButton::Standard, CapyButton::Tile, CapyButton::Pill, CapyButton::Response, CapyButton::ResponseSuggested] {
+            for class in [CapyButton::Header, CapyButton::Standard, CapyButton::Tile, CapyButton::Pill, CapyButton::Response, CapyButton::ResponseSuggested, CapyButton::WindowClose] {
                 assert_eq!(theme.button_style(class, SurfaceTone::Opaque, Interaction::default()).shape, corner);
             }
-            for class in [CapyButton::CircleIcon, CapyButton::WindowClose, CapyButton::Chip] {
+            for class in [CapyButton::CircleIcon, CapyButton::Chip] {
                 assert_eq!(theme.button_style(class, SurfaceTone::Opaque, Interaction::default()).shape, ctk_scene::ShapeKind::Circle);
             }
             for class in [CapyDialog::Modal, CapyDialog::Manager, CapyDialog::Alert, CapyDialog::Sheet, CapyDialog::Floating, CapyDialog::FloatingSheet, CapyDialog::Search] {
                 assert_eq!(theme.dialog_style(class, SurfaceTone::Opaque, Interaction::default()).shape, corner);
             }
-            assert_eq!(theme.toggle_style(CapyToggle::Panel, SurfaceTone::Opaque, Interaction::default()).shape, corner);
-            assert_eq!(theme.toggle_style(CapyToggle::Row, SurfaceTone::Opaque, Interaction::default()).shape, ctk_scene::ShapeKind::Circle);
+            for class in [CapyToggle::Panel, CapyToggle::Row] {
+                assert_eq!(theme.toggle_style(class, SurfaceTone::Opaque, Interaction::default()).shape, corner);
+            }
         }
     }
 

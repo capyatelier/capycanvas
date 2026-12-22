@@ -2225,7 +2225,7 @@ impl ButtonCatalog for CapyTheme {
                     s.pad_x = m.form.row_pad[0] + 3.0;
                 }
                 if class == CapyButton::WindowClose {
-                    s.shape = ShapeKind::Circle;
+                    s.shape = ShapeKind::Squircle;
                     s.radius = m.form.close_diameter * 0.5;
                 } else if class == CapyButton::Response {
                     [s.radius, s.pad_x] = m.form.response_radius_pad;
@@ -2337,7 +2337,6 @@ impl ToggleCatalog for CapyTheme {
         s.focus_ring = self.focus_ring(state);
         if class == CapyToggle::Row {
             let f = &self.metrics.form;
-            s.shape = ShapeKind::Circle;
             s.knob_fill = Color::WHITE;
             s.knob_shadow = BoxShadow { color: Color::rgba(0.0, 0.0, 6.0 / 255.0, 0.2), offset: [0.0, 2.0], blur: 4.0, spread: 0.0 };
             [s.width, s.height] = f.switch_size;
