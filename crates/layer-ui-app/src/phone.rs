@@ -1640,8 +1640,12 @@ pub(crate) fn menu_open(snap: &UiSnapshot) -> bool { snap.layout.phone.menu && s
 pub(crate) fn menu_visible(ctx: &CapyCtx<'_>) -> bool { visible(ctx) && ctx.state().phone.sheet.owns(|k| k == PhoneSheetKind::Menu) }
 pub(crate) fn sheet_outline(state: &HostState, snap: &UiSnapshot, layout: &LayoutTree) -> Option<(Bounds, Option<Bounds>)> {
     let phone = layout.resolved.as_ref()?.phone.as_ref()?;
-    if !matches!(active_sheet_in(snap)?, PhoneSheetKind::Drawer(_) | PhoneSheetKind::Menu) { return None; }
-    Some((state.phone.sheet.visible_bounds().unwrap_or_else(|| phone.sheet_layout(false).open), None))
+    let active = active_sheet_in(snap)?;
+    if !matches!(active, PhoneSheetKind::Drawer(_) | PhoneSheetKind::Menu | PhoneSheetKind::SettingsBar) { return None; }
+    let connection = (active == PhoneSheetKind::SettingsBar)
+        .then(|| snap.bar_presentation(CanvasBarSlot::Settings).and_then(|p| p.layout).map(|l| l.bounds))
+        .flatten();
+    Some((state.phone.sheet.visible_bounds().unwrap_or_else(|| phone.sheet_layout(false).open), connection))
 }
 
 impl PhoneMenuComponent {

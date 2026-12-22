@@ -7330,3 +7330,367 @@ fn steer25_color_drawer_scroll_reaches_hex_footer_portrait_and_independent_side_
         "scrolling landscape side column must bring hex footer {ls_hex:?} inside visible sheet {sheet_after:?}"
     );
 }
+
+#[test]
+fn phone_settings_bar_more_opens_shared_panel_with_visibility_toggles_matching_tablet() {
+    let a11y_node = |host: &mut WorkspaceHost, author: &str| {
+        let tree = host.build_accessibility_tree();
+        tree.nodes.into_iter().find(|(_, n)| n.author_id() == Some(author)).map(|(_, n)| {
+            let b = n.bounds().map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32));
+            (b, n.toggled(), n.label().map(str::to_owned))
+        })
+    };
+    let a11y_eye_rows = |host: &mut WorkspaceHost| {
+        let tree = host.build_accessibility_tree();
+        let mut rows: Vec<(f32, String, String, Option<accesskit::Toggled>)> = tree.nodes.into_iter().filter_map(|(_, n)| {
+            let author = n.author_id()?;
+            if !author.starts_with("settings-bar-eye-") { return None; }
+            let y = n.bounds().map_or(0.0, |b| b.y0 as f32);
+            Some((y, author.to_owned(), n.label().unwrap_or("").to_owned(), n.toggled()))
+        }).collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows
+    };
+
+    let open_non_phone = |platform: Platform, vp: [f32; 2], filter: bool| {
+        let mut session = test_session_with_preset(platform, [vp[0] as u32, vp[1] as u32], WorkspacePreset::Painter);
+        if !session.state().workspace.layout.tool_settings_bar {
+            session.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+        }
+        if filter {
+            session.dispatch(UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+        }
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.set_accessibility_active(true);
+        host.set_reduced_motion(true);
+        let mut seq = 1u64;
+        let mut snap = apply_host_measurements(&mut session, vp, 1.0, seq);
+        host.update_snapshot(snap.clone(), 0);
+        let mut now = 0u64;
+        for _ in 0..4 {
+            now += 10 * MS;
+            let built = host.build_scene(vp, 1.0, Some(true), now);
+            if built.actions.is_empty() { break; }
+            for a in built.actions { session.dispatch(a).unwrap(); }
+            seq += 1;
+            snap = snap_from(&mut session, Some(&snap), seq);
+            host.update_snapshot(snap.clone(), now);
+        }
+        let more = a11y_node(&mut host, "settings-bar-more").and_then(|(b, _, _)| b).expect("non-phone settings-bar-more");
+        let center = PhoneHarness::center(more);
+        now += 10 * MS;
+        let _ = host.dispatch_pointer(PointerEvent::from_source(PointerSource::Mouse { button: MouseButton::Primary }, PointerPhase::Down, center, vp, now));
+        now += 10 * MS;
+        let _ = host.dispatch_pointer(PointerEvent::from_source(PointerSource::Mouse { button: MouseButton::Primary }, PointerPhase::Up, center, vp, now));
+        now += 10 * MS;
+        let _ = host.build_scene(vp, 1.0, Some(true), now);
+        host
+    };
+
+    let mut tablet_brush_host = open_non_phone(Platform::Ios, [1024.0, 768.0], false);
+    let tablet_brush_rows: Vec<(String, String)> = a11y_eye_rows(&mut tablet_brush_host)
+        .into_iter().map(|(_, id, label, _)| (id, label)).collect();
+    assert!(!tablet_brush_rows.is_empty(), "tablet brush popover must have setting rows");
+    assert!(a11y_node(&mut tablet_brush_host, "settings-bar-position-bottom-center").is_some());
+    assert!(a11y_node(&mut tablet_brush_host, "settings-bar-reset").is_some());
+    assert!(a11y_node(&mut tablet_brush_host, "settings-bar-show-toggle").is_some());
+    assert!(a11y_node(&mut tablet_brush_host, "settings-bar-edit-brush").is_some());
+
+    let mut desktop_brush_host = open_non_phone(Platform::Gtk, [1440.0, 900.0], false);
+    let desktop_brush_rows: Vec<(String, String)> = a11y_eye_rows(&mut desktop_brush_host)
+        .into_iter().map(|(_, id, label, _)| (id, label)).collect();
+    assert_eq!(desktop_brush_rows, tablet_brush_rows, "desktop popover stays unchanged");
+    assert!(a11y_node(&mut desktop_brush_host, "settings-bar-position-bottom-center").is_some());
+
+    let mut tablet_filter_host = open_non_phone(Platform::Ios, [1024.0, 768.0], true);
+    let tablet_filter_rows: Vec<(String, String)> = a11y_eye_rows(&mut tablet_filter_host)
+        .into_iter().map(|(_, id, label, _)| (id, label)).collect();
+    assert!(!tablet_filter_rows.is_empty(), "tablet filter popover must have setting rows");
+
+    for (name, vp) in [("portrait", [390.0, 844.0]), ("landscape", [844.0, 390.0])] {
+        for dark in [false, true] {
+            let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+            h.dark = dark;
+            let mut ws = h.session.state().workspace.clone();
+            ws.layout.tool_settings_bar = false;
+            h.apply([UiAction::RestoreWorkspace { workspace: Box::new(ws) }]);
+            let _ = h.frame();
+
+            let more = a11y_node(&mut h.host, "settings-bar-more").and_then(|(b, _, _)| b)
+                .unwrap_or_else(|| panic!("{name} dark={dark}: phone settings-bar-more missing"));
+            let acts = h.tap(PhoneHarness::center(more));
+            h.apply(acts);
+            let _ = h.frame();
+
+            assert_eq!(
+                h.snap.active_phone_sheet,
+                Some(layer_ui::PhoneSheetKind::SettingsBar),
+                "{name} dark={dark}: phone ... must open PhoneSheetKind::SettingsBar",
+            );
+            assert!(
+                h.session.state().customization.drawer.is_none(),
+                "{name} dark={dark}: phone ... must open settings bar sheet, not ToolSettings drawer",
+            );
+            assert!(
+                a11y_node(&mut h.host, "settings-bar-position-bottom-center").is_none(),
+                "{name} dark={dark}: phone sheet must not show desktop position picker",
+            );
+            let phone_rows = a11y_eye_rows(&mut h.host);
+            let phone_ids_labels: Vec<(String, String)> = phone_rows.iter().map(|(_, id, l, _)| (id.clone(), l.clone())).collect();
+            assert_eq!(
+                phone_ids_labels, tablet_brush_rows,
+                "{name} dark={dark}: phone brush ... rows must match tablet order & labels",
+            );
+            assert!(a11y_node(&mut h.host, "settings-bar-reset").is_some(), "{name} dark={dark}: Reset missing");
+
+            let visible_eye_author = phone_rows.iter()
+                .find(|(_, _, _, t)| *t == Some(accesskit::Toggled::True))
+                .map(|(_, id, _, _)| id.clone())
+                .expect("at least one visible setting row");
+            let setting_id = visible_eye_author.strip_prefix("settings-bar-eye-").unwrap().to_owned();
+            assert!(
+                h.snap.bar_view(CanvasBarSlot::Settings).unwrap().items.iter().any(|i| i.setting_id() == Some(setting_id.as_str())),
+                "{name} dark={dark}: {setting_id} initially visible in bottom bar",
+            );
+            let eye_rect = a11y_node(&mut h.host, &visible_eye_author).and_then(|(b, _, _)| b).unwrap();
+            let toggle_off = h.tap(PhoneHarness::center(eye_rect));
+            assert!(
+                toggle_off.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::SetBarSettings { .. } })),
+                "{name} dark={dark}: tapping eye must emit SetBarSettings: {toggle_off:?}",
+            );
+            h.apply(toggle_off);
+            let _ = h.frame();
+            assert_eq!(
+                a11y_node(&mut h.host, &visible_eye_author).and_then(|(_, t, _)| t),
+                Some(accesskit::Toggled::False),
+                "{name} dark={dark}: eye toggled off and sheet stayed open",
+            );
+            assert!(
+                !h.snap.bar_view(CanvasBarSlot::Settings).unwrap().items.iter().any(|i| i.setting_id() == Some(setting_id.as_str())),
+                "{name} dark={dark}: hiding {setting_id} removes it from phone bottom bar",
+            );
+            let eye_rect = a11y_node(&mut h.host, &visible_eye_author).and_then(|(b, _, _)| b).unwrap();
+            let toggle_on = h.tap(PhoneHarness::center(eye_rect));
+            h.apply(toggle_on);
+            let _ = h.frame();
+            assert!(
+                h.snap.bar_view(CanvasBarSlot::Settings).unwrap().items.iter().any(|i| i.setting_id() == Some(setting_id.as_str())),
+                "{name} dark={dark}: showing {setting_id} restores it to phone bottom bar",
+            );
+
+            let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+            let scroll_x = sheet.x + 110.0;
+            let _ = h.touch(21, PointerPhase::Down, [scroll_x, sheet.max_y() - 50.0], 2);
+            for step in 1..=5 {
+                let y = (sheet.max_y() - 50.0) - step as f32 * 40.0;
+                let _ = h.touch(21, PointerPhase::Move, [scroll_x, y], 16);
+            }
+            let _ = h.touch(21, PointerPhase::Up, [scroll_x, sheet.max_y() - 250.0], 16);
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+
+            let show_toggle = a11y_node(&mut h.host, "settings-bar-show-toggle").expect("phone Show Tool Settings Bar toggle");
+            assert_eq!(
+                show_toggle.1,
+                Some(accesskit::Toggled::True),
+                "{name} dark={dark}: Show Tool Settings Bar must reflect phone_tool_settings_bar (not desktop tool_settings_bar=false)",
+            );
+            assert!(a11y_node(&mut h.host, "settings-bar-edit-brush").is_some(), "{name} dark={dark}: Edit Brush footer missing");
+
+            let show_rect = show_toggle.0.unwrap();
+            let hide_bar = h.tap(PhoneHarness::center(show_rect));
+            h.apply(hide_bar);
+            let _ = h.frame();
+            assert!(
+                !h.session.state().workspace.layout.phone_tool_settings_bar(WorkspacePreset::Illustrator),
+                "{name} dark={dark}: toggling Show Tool Settings Bar turns phone bar off",
+            );
+            assert_eq!(h.snap.active_phone_sheet, None, "{name} dark={dark}: turning off phone settings bar clears active_phone_sheet");
+            assert!(
+                a11y_node(&mut h.host, "settings-bar-reset").is_none(),
+                "{name} dark={dark}: turning off phone settings bar closes sheet",
+            );
+
+            h.apply([UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: "gaussian_blur".into() } }]);
+            let _ = h.frame();
+            let fmore = a11y_node(&mut h.host, "settings-bar-more").and_then(|(b, _, _)| b).expect("phone filter settings-bar-more");
+            let fact = h.tap(PhoneHarness::center(fmore));
+            h.apply(fact);
+            let _ = h.frame();
+            assert_eq!(
+                h.snap.active_phone_sheet,
+                Some(layer_ui::PhoneSheetKind::SettingsBar),
+                "{name} dark={dark}: phone filter ... must open PhoneSheetKind::SettingsBar",
+            );
+            let frows: Vec<(String, String)> = a11y_eye_rows(&mut h.host)
+                .into_iter().map(|(_, id, l, _)| (id, l)).collect();
+            assert_eq!(
+                frows, tablet_filter_rows,
+                "{name} dark={dark}: phone filter ... rows must match tablet filter rows",
+            );
+            assert!(a11y_node(&mut h.host, "settings-bar-reset").is_some());
+            assert!(a11y_node(&mut h.host, "settings-bar-show-toggle").is_none());
+            let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+            let freset = a11y_node(&mut h.host, "settings-bar-reset").and_then(|(b, _, _)| b).unwrap();
+            assert!(
+                freset.x >= sheet.x && freset.max_x() <= sheet.max_x() && freset.y >= sheet.y && freset.max_y() <= sheet.max_y(),
+                "{name} dark={dark}: filter ... must live inside phone sheet {sheet:?}, got reset {freset:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn phone_settings_bar_sheet_row_reorder_grips_and_sheet_drag_dismiss_stay_separate() {
+    let a11y_node = |host: &mut WorkspaceHost, author: &str| {
+        let tree = host.build_accessibility_tree();
+        tree.nodes.into_iter().find(|(_, n)| n.author_id() == Some(author)).and_then(|(_, n)| {
+            n.bounds().map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+        })
+    };
+    let a11y_grips = |host: &mut WorkspaceHost| {
+        let tree = host.build_accessibility_tree();
+        let mut grips: Vec<(f32, String, ctk_scene::Rect)> = tree.nodes.into_iter().filter_map(|(_, n)| {
+            let author = n.author_id()?;
+            if !author.starts_with("settings-bar-grip-") { return None; }
+            let b = n.bounds()?;
+            let r = ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
+            Some((r.y, author.to_owned(), r))
+        }).collect();
+        grips.sort_by(|a, b| a.0.total_cmp(&b.0));
+        grips
+    };
+
+    for (name, vp) in [("portrait", [390.0, 844.0]), ("landscape", [844.0, 390.0])] {
+        let landscape = vp[0] > vp[1];
+        let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+        h.host.set_reduced_motion(false);
+        let _ = h.frame();
+
+        let open_sheet = |h: &mut PhoneHarness| {
+            let more = a11y_node(&mut h.host, "settings-bar-more").expect("settings-bar-more");
+            let acts = h.tap(PhoneHarness::center(more));
+            h.apply(acts);
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+        };
+        open_sheet(&mut h);
+
+        let sources = [
+            ("touch", PointerSource::Touch { id: 41 }),
+            ("pen", PointerSource::Pen { tool_id: 1 }),
+            ("mouse", PointerSource::Mouse { button: MouseButton::Primary }),
+        ];
+        for (src_name, source) in sources {
+            let grips = a11y_grips(&mut h.host);
+            assert!(grips.len() >= 2, "{name}/{src_name}: expected >=2 reorder grips, got {}", grips.len());
+            let (first_id, second_id) = (grips[0].1.clone(), grips[1].1.clone());
+            let p0 = PhoneHarness::center(grips[0].2);
+            let p1 = PhoneHarness::center(grips[1].2);
+            let drop_p = [p0[0], p1[1] + grips[1].2.height * 0.75];
+
+            let mut out = Vec::new();
+            h.now += 4 * MS;
+            out.extend(h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, p0, vp, h.now).with_device_ns(h.now)).into_ui_actions());
+            for step in 1..=5 {
+                let t = step as f32 / 5.0;
+                let p = [p0[0], p0[1] + (drop_p[1] - p0[1]) * t];
+                h.now += 16 * MS;
+                out.extend(h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Move, p, vp, h.now).with_device_ns(h.now)).into_ui_actions());
+            }
+            h.now += 16 * MS;
+            out.extend(h.host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, drop_p, vp, h.now).with_device_ns(h.now)).into_ui_actions());
+
+            assert!(
+                out.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::SetBarSettings { .. } })),
+                "{name}/{src_name}: dragging row grip must emit SetBarSettings: {out:?}",
+            );
+            assert!(
+                !out.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })),
+                "{name}/{src_name}: dragging row grip must NOT dismiss sheet: {out:?}",
+            );
+            h.apply(out);
+            let _ = h.frame();
+            let after = a11y_grips(&mut h.host);
+            assert_eq!(after[0].1, second_id, "{name}/{src_name}: row 1 moved to slot 0");
+            assert_eq!(after[1].1, first_id, "{name}/{src_name}: row 0 moved to slot 1");
+        }
+
+        let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+        let grip_start = if landscape {
+            [sheet.x + 5.0, sheet.y + sheet.height * 0.5]
+        } else {
+            [sheet.x + sheet.width * 0.5, sheet.y + 5.0]
+        };
+        let grip_mid = if landscape { [grip_start[0] + 120.0, grip_start[1]] } else { [grip_start[0], grip_start[1] + 120.0] };
+        let grip_end = if landscape { [grip_start[0] + 340.0, grip_start[1]] } else { [grip_start[0], grip_start[1] + 340.0] };
+        let mut grip_out: Vec<UiAction> = h.touch(51, PointerPhase::Down, grip_start, 2).into_ui_actions().collect();
+        grip_out.extend(h.touch(51, PointerPhase::Move, grip_mid, 12).into_ui_actions());
+        grip_out.extend(h.touch(51, PointerPhase::Up, grip_end, 12).into_ui_actions());
+        assert!(
+            grip_out.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })),
+            "{name}: dragging sheet grip handle must dismiss sheet: {grip_out:?}",
+        );
+        assert!(
+            !grip_out.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::SetBarSettings { .. } })),
+            "{name}: dragging sheet grip must NOT reorder rows: {grip_out:?}",
+        );
+        h.apply(grip_out);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+
+        open_sheet(&mut h);
+        let header_start = [sheet.x + 48.0, sheet.y + 22.0];
+        let header_mid = if landscape { [header_start[0] + 120.0, header_start[1]] } else { [header_start[0], header_start[1] + 120.0] };
+        let header_end = if landscape { [header_start[0] + 340.0, header_start[1]] } else { [header_start[0], header_start[1] + 340.0] };
+        let mut hdr_out: Vec<UiAction> = h.touch(52, PointerPhase::Down, header_start, 2).into_ui_actions().collect();
+        hdr_out.extend(h.touch(52, PointerPhase::Move, header_mid, 12).into_ui_actions());
+        hdr_out.extend(h.touch(52, PointerPhase::Up, header_end, 12).into_ui_actions());
+        assert!(
+            hdr_out.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })),
+            "{name}: dragging empty header space must dismiss sheet: {hdr_out:?}",
+        );
+        assert!(
+            !hdr_out.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::SetBarSettings { .. } })),
+            "{name}: dragging empty header space must NOT reorder rows: {hdr_out:?}",
+        );
+        h.apply(hdr_out);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+    }
+
+    for bottom_inset in [34.0_f32, 0.0] {
+        let mut h = PhoneHarness::new(Platform::Ios, [390.0, 844.0], 3.0, WorkspacePreset::Illustrator);
+        h.set_insets(ctk::WindowInsets {
+            safe_area: ctk::EdgeInsets { top: 59.0, bottom: bottom_inset, ..Default::default() },
+            corners: ctk::CornerRadii { top_left: 47.0, top_right: 47.0, bottom_right: 47.0, bottom_left: 47.0 },
+            ..Default::default()
+        });
+        let more = a11y_node(&mut h.host, "settings-bar-more").expect("iPhone settings-bar-more");
+        let acts = h.tap(PhoneHarness::center(more));
+        h.apply(acts);
+        let _ = h.frame();
+        let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+        let scroll_x = sheet.x + 110.0;
+        let _ = h.touch(61, PointerPhase::Down, [scroll_x, sheet.max_y() - 50.0], 2);
+        for step in 1..=5 {
+            let y = (sheet.max_y() - 50.0) - step as f32 * 40.0;
+            let _ = h.touch(61, PointerPhase::Move, [scroll_x, y], 16);
+        }
+        let _ = h.touch(61, PointerPhase::Up, [scroll_x, sheet.max_y() - 250.0], 16);
+        h.now += 1_000 * MS;
+        let built = h.frame();
+        if let Some(target) = h.host.direct_scroll_targets().into_iter()
+            .find(|t| t.viewport_rect.y >= sheet.y && t.viewport_rect.max_y() <= sheet.max_y() && t.max_scroll_y > 0.0)
+        {
+            let rendered_scroll = built.scene.scrolls.get(target.scroll_id).map_or(0.0, |s| s.offset.current()[1]);
+            assert!((rendered_scroll - target.max_scroll_y).abs() <= 0.5, "bottom_inset={bottom_inset}: scroll reached end ({rendered_scroll} vs {})", target.max_scroll_y);
+        }
+        let footer = a11y_node(&mut h.host, "settings-bar-edit-brush").expect("iPhone Edit Brush button at scroll end");
+        let clearance = sheet.max_y() - footer.max_y() + layer_ui_kit::CAPY_METRICS.radius.control;
+        assert!(
+            clearance >= 39.0 - 0.5,
+            "bottom_inset={bottom_inset}: Edit Brush bottom clearance {clearance:.2} must clear 39px (47-8) iPhone corners",
+        );
+    }
+}

@@ -260,6 +260,8 @@ pub struct PhoneState {
     pub movable: bool,
     pub hidden: bool,
     pub menu: bool,
+    #[serde(skip)]
+    pub sheet: Option<PhoneSheetKind>,
     #[serde(flatten, skip_deserializing)]
     pub menu_navigation: PhoneMenuNavigation,
     pub swapped: bool,
@@ -283,6 +285,7 @@ pub struct PhoneState {
 pub enum PhoneAction {
     Capy,
     Menu,
+    SettingsBar,
     MenuSelect { route: PhoneMenuRoute },
     MenuBack { route: PhoneMenuRoute },
     MenuOpen { page: crate::MenuPageId },
@@ -647,7 +650,7 @@ impl crate::UiState {
         } else if self.brush_settings.as_ref().is_some_and(|v| v.phone && !v.anchored) {
             Some(PhoneSheetKind::BrushSettings)
         } else {
-            None
+            self.phone.sheet.filter(|k| *k != PhoneSheetKind::SettingsBar || self.settings_bar.is_some())
         }
     }
 
@@ -675,6 +678,7 @@ pub enum PhoneCanvasPanel {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PhoneSheetKind {
     Menu,
+    SettingsBar,
     Drawer(crate::PhoneDrawerAnchor),
     BrushSettings,
     CommandSearch,

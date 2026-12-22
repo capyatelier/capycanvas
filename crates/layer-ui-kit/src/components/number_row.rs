@@ -516,6 +516,7 @@ pub struct SettingsBarPopoverOptions {
     pub touch_targets: bool,
     pub has_toggle: bool,
     pub has_footer: bool,
+    pub bottom_extra: f32,
 }
 
 pub struct SettingsBarPopover {
@@ -533,8 +534,12 @@ pub struct SettingsBarPopover {
 }
 
 impl SettingsBarPopover {
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect, title: &str, reset_label: &str, count: usize, options: SettingsBarPopoverOptions) -> Self {
+    pub fn phone_header_band(theme: &CapyTheme) -> f32 {
+        let m = &theme.metrics;
+        m.drawer.padding + m.typography.header.line_height.max(m.control_height)
+    }
+
+    fn metrics(theme: &CapyTheme, count: usize, options: SettingsBarPopoverOptions) -> (f32, f32, f32, f32, f32, f32) {
         let m = &theme.metrics;
         let (row_height, pitch) = (m.control_height + m.spacing.sm + 2.0, m.control_height + m.spacing.md + 2.0);
         let content_height = if count == 0 { 0.0 } else { count as f32 * pitch - (pitch - row_height) };
@@ -545,26 +550,46 @@ impl SettingsBarPopover {
         let between_h = if options.has_position && options.has_toggle { m.spacing.xs } else { 0.0 };
         let toggle_h = if options.has_toggle { m.control_height } else { 0.0 };
         let footer_h = if options.has_footer { m.spacing.md + m.control_height } else { 0.0 };
-        let bottom_h = divider_h + pos_h + between_h + toggle_h + footer_h;
-        let body_height = content_height + bottom_h;
+        let body_height = content_height + divider_h + pos_h + between_h + toggle_h + footer_h + options.bottom_extra.max(0.0);
+        (row_height, pitch, content_height, header_h, pos_h, body_height)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect, title: &str, reset_label: &str, count: usize, options: SettingsBarPopoverOptions) -> Self {
+        let m = &theme.metrics;
+        let (_, _, _, header_h, _, body_height) = Self::metrics(theme, count, options);
         let width = (364.0_f32).min((viewport.width - 24.0).max(240.0));
         let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, 10.0 + header_h + m.spacing.md + body_height + 10.0);
-        let c = surface.content;
+        Self {
+            outline: surface.outline,
+            ..Self::paint_in(ctx, theme, surface.content, 10.0, 8.0, 10.0, title, reset_label, count, options)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_in<T, O>(
+        ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, c: Rect,
+        pad_x: f32, list_pad_x: f32, pad_y: f32,
+        title: &str, reset_label: &str, count: usize, options: SettingsBarPopoverOptions,
+    ) -> Self {
+        let m = &theme.metrics;
+        let (row_height, pitch, content_height, header_h, pos_h, body_height) = Self::metrics(theme, count, options);
+        let has_section = options.has_position || options.has_toggle;
         let reset_w = theme.button_natural_width(crate::CapyButton::Ghost, ctx.tone, |s| ctx.measure_text(reset_label, s, None).width.ceil());
-        let reset = Rect::new(c.max_x() - 10.0 - reset_w, c.y + 10.0 + (header_h - m.control_height) * 0.5, reset_w, m.control_height);
-        let heading = Rect::new(c.x + 10.0, c.y + 10.0 + (header_h - m.typography.header.line_height) * 0.5, (reset.x - m.spacing.sm - (c.x + 10.0)).max(0.0), m.typography.header.line_height);
+        let reset = Rect::new(c.max_x() - pad_x - reset_w, c.y + pad_y + (header_h - m.control_height) * 0.5, reset_w, m.control_height);
+        let heading = Rect::new(c.x + pad_x, c.y + pad_y + (header_h - m.typography.header.line_height) * 0.5, (reset.x - m.spacing.sm - (c.x + pad_x)).max(0.0), m.typography.header.line_height);
         paint_text_styled(ctx, heading, title, m.typography.header, theme.palette.text, TextAlign::Start, Some(1));
-        let body_y = c.y + 10.0 + header_h + m.spacing.md;
-        let list = Rect::new(c.x + 8.0, body_y, (c.width - 16.0).max(0.0), (c.max_y() - body_y - 10.0).max(0.0));
+        let body_y = c.y + pad_y + header_h + m.spacing.md;
+        let list = Rect::new(c.x + list_pad_x, body_y, (c.width - list_pad_x * 2.0).max(0.0), (c.max_y() - body_y - pad_y).max(0.0));
         let mut cursor_y = list.y + content_height;
         let divider = has_section.then(|| {
             let div_y = cursor_y + m.spacing.md;
-            let div = Rect::new(c.x + 10.0, div_y, (c.width - 20.0).max(0.0), 1.0);
+            let div = Rect::new(c.x + pad_x, div_y, (c.width - pad_x * 2.0).max(0.0), 1.0);
             cursor_y = div_y + 1.0 + m.spacing.sm;
             div
         });
         let position_row = options.has_position.then(|| {
-            let r = Rect::new(c.x + 8.0, cursor_y, (c.width - 16.0).max(0.0), pos_h);
+            let r = Rect::new(c.x + list_pad_x, cursor_y, (c.width - list_pad_x * 2.0).max(0.0), pos_h);
             cursor_y = r.max_y();
             r
         });
@@ -572,12 +597,12 @@ impl SettingsBarPopover {
             cursor_y += m.spacing.xs;
         }
         let toggle = options.has_toggle.then(|| {
-            let r = Rect::new(c.x + 8.0, cursor_y, (c.width - 16.0).max(0.0), m.control_height);
+            let r = Rect::new(c.x + list_pad_x, cursor_y, (c.width - list_pad_x * 2.0).max(0.0), m.control_height);
             cursor_y = r.max_y();
             r
         });
-        let footer = options.has_footer.then(|| Rect::new(c.x + 10.0, cursor_y + m.spacing.md, (c.width - 20.0).max(0.0), m.control_height));
-        Self { outline: surface.outline, reset, list, divider, position_row, toggle, footer, content_height, body_height, pitch, row_height }
+        let footer = options.has_footer.then(|| Rect::new(c.x + pad_x, cursor_y + m.spacing.md, (c.width - pad_x * 2.0).max(0.0), m.control_height));
+        Self { outline: ctk_scene::PopupOutline::rectangular(c), reset, list, divider, position_row, toggle, footer, content_height, body_height, pitch, row_height }
     }
 
     pub fn paint_divider<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) {

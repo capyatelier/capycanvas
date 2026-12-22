@@ -81,6 +81,7 @@ pub(crate) enum PanelPartKey {
     ScrollArea(ScrollAreaKey), Scrollbar(ScrollAreaKey), ToolbarTile(u32), LayerBlendButton { document_id: Option<Arc<str>>, layer: u64 },
     LayerRow { document: u64, layer: u64 }, LayerRenameInput(u64), ProofDial, CurvePlot(u64, String), LevelsPlot(u64), GradientBar(layer_ui::GradientDestination), ColorWheelStage(Option<layer_ui::ColorEditContext>),
     NavigatorOverview, TileGrip(u32, Panel), BarReorderGrip(u64),
+    PhoneSheetFilterAction(layer_ui_kit::components::header::PhoneFooterTarget),
 }
 impl PanelPartKey { pub fn token(&self) -> u64 { hash_key(self) } }
 
@@ -130,6 +131,7 @@ pub(crate) enum PanelPart {
     },
     TileGrip { group: u32, panel: Panel, tx: TransformId },
     BarReorderGrip { id: u64, index: usize, row_top: f32, pitch: f32, count: usize, node: accesskit::NodeId },
+    PhoneSheetFilterAction { context: layer_ui::CanvasBarContext, target: layer_ui_kit::components::header::PhoneFooterTarget, enabled: bool },
 }
 impl PanelPart {
     pub(crate) fn is_button(&self) -> bool { self.button_action().is_some() || matches!(self, Self::ToolbarTile { .. } | Self::LocalButton { .. } | Self::PaletteSwatch { .. } | Self::PaletteName { .. } | Self::PaletteChoice(_) | Self::ProofMode { .. } | Self::LayerBlendButton { .. } | Self::LayerFooterMore { .. }) }
@@ -172,6 +174,7 @@ impl PanelPart {
             Self::NavigatorOverview => K::NavigatorOverview,
             Self::TileGrip { group, panel, .. } => K::TileGrip(*group, *panel),
             Self::BarReorderGrip { id, .. } => K::BarReorderGrip(*id),
+            Self::PhoneSheetFilterAction { target, .. } => K::PhoneSheetFilterAction(*target),
         }
     }
 }
@@ -921,7 +924,8 @@ impl PanelRegistry {
         self.instances.values().filter(|i| i.panel == panel).map(|i| match i.slot {
             PanelSlot::Group(id) => ComponentKey::Group(id), PanelSlot::Drawer(id) => ComponentKey::Drawer(id),
             PanelSlot::Bubble(id) => ComponentKey::Bubble(id),
-            PanelSlot::SettingsBar | PanelSlot::SettingsBarPopover => ComponentKey::Panel(PanelSlot::SettingsBar, i.panel),
+            PanelSlot::SettingsBar => ComponentKey::Panel(PanelSlot::SettingsBar, i.panel),
+            PanelSlot::SettingsBarPopover => ComponentKey::Panel(PanelSlot::SettingsBarPopover, i.panel),
         }).collect()
     }
     pub(crate) fn mount_for(&self, slot: PanelSlot, panel: Panel) -> Option<MountId> {

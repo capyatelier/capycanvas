@@ -99,12 +99,41 @@ impl PanelRenderOutput {
         self.navigator_overviews.extend_from_slice(&other.navigator_overviews);
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) struct PhoneSheetPanelContext<'a> {
+    pub open_rect: Rect,
+    pub outer_radii: Radii,
+    pub grip_band_hit: Option<Rect>,
+    pub filter_footer: Option<(&'a layer_ui::CanvasBarView, Rect)>,
+    pub open_menu: Option<layer_ui::CanvasBarMenuId>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_mounted_panel<'a>(
     s: &HostState, f: &BuildFrameCtx<'a>, theme: &'a CapyTheme, out: &mut CapyPaintCtx<'_>,
     slot: PanelSlot, panel: Panel, body: Rect, a11y_parent: NodeId,
     snapshot: &'a UiSnapshot, group: Option<(&'a DockLayout, &'a GroupPlacement)>,
     configuration: Option<(&layer_ui_kit::components::panel_configuration::PresentedExpansion, Rect)>, output: &mut PanelRenderOutput,
+) {
+    paint_mounted_panel_with(s, f, theme, out, slot, panel, body, a11y_parent, snapshot, group, configuration, None, output);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_mounted_panel_in_phone_sheet<'a>(
+    s: &HostState, f: &BuildFrameCtx<'a>, theme: &'a CapyTheme, out: &mut CapyPaintCtx<'_>,
+    slot: PanelSlot, panel: Panel, body: Rect, a11y_parent: NodeId,
+    snapshot: &'a UiSnapshot, phone_sheet: PhoneSheetPanelContext<'a>, output: &mut PanelRenderOutput,
+) {
+    paint_mounted_panel_with(s, f, theme, out, slot, panel, body, a11y_parent, snapshot, None, None, Some(phone_sheet), output);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_mounted_panel_with<'a>(
+    s: &HostState, f: &BuildFrameCtx<'a>, theme: &'a CapyTheme, out: &mut CapyPaintCtx<'_>,
+    slot: PanelSlot, panel: Panel, body: Rect, a11y_parent: NodeId,
+    snapshot: &'a UiSnapshot, group: Option<(&'a DockLayout, &'a GroupPlacement)>,
+    configuration: Option<(&layer_ui_kit::components::panel_configuration::PresentedExpansion, Rect)>,
+    phone_sheet: Option<PhoneSheetPanelContext<'a>>, output: &mut PanelRenderOutput,
 ) {
     let panel_key = ComponentKey::Panel(slot, panel);
     let Some(panel_mount) = out.mount_id(&panel_key) else { return };
@@ -130,6 +159,7 @@ pub(crate) fn paint_mounted_panel<'a>(
                 crate::panels::tool_settings::BarPopoverTarget::CommandGroup { context, group } => Some((context, group)),
                 crate::panels::tool_settings::BarPopoverTarget::Settings(_) => None,
             }),
+            phone_sheet,
         };
         let card = pctx.layer_card().map(|card| {
             let layout = BubbleCardLayout::for_disclosure_in(
@@ -236,6 +266,7 @@ pub struct PanelContentContext<'a> {
     pub(crate) settings_bar_floating: bool,
     pub(crate) bar_editor_generation: Option<u64>,
     pub(crate) bar_editor_group: Option<(layer_ui::CanvasBarContext, layer_ui::CanvasBarEditorGroup)>,
+    pub(crate) phone_sheet: Option<PhoneSheetPanelContext<'a>>,
 }
 
 pub(crate) use ctk::paint::MountedFocus;

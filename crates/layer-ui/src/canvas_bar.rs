@@ -1420,6 +1420,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             };
             let removed = self.state.settings_bar.take().is_some();
             if removed {
+                if self.state.phone.sheet == Some(crate::PhoneSheetKind::SettingsBar) {
+                    self.state.phone.sheet = None;
+                    retired |= regions::LAYOUT | regions::CUSTOMIZATION;
+                }
                 retired |= self.invalidate_controls(control_offers::SurfaceMask::SETTINGS_BAR);
                 self.sync_phone_bound_sliders();
             }
@@ -1442,6 +1446,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         });
         let mut retired = 0;
         if !key_same {
+            if self.canvas_bar.settings_key.as_ref().is_some_and(|prev| prev.key != source.key)
+                && self.state.phone.sheet == Some(crate::PhoneSheetKind::SettingsBar)
+            {
+                self.state.phone.sheet = None;
+                retired |= regions::LAYOUT | regions::CUSTOMIZATION;
+            }
             if self.canvas_bar.settings_key.is_some() {
                 retired = self.cancel_held_tool_contacts();
                 if retired != 0 && let Some(next_source) = self.settings_bar_source() {

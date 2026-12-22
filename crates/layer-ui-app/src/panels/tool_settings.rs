@@ -62,7 +62,8 @@ pub(crate) fn tool_choice_menu<'a>(label: &str, items: impl Iterator<Item = Tool
 
 const DYNAMICS_SURFACE: u64 = 0x7072_6573_7375_7265;
 pub(crate) const SETTINGS_BAR_SURFACE_KEY: u64 = 0x7365_7474_696e_6773;
-const BAR_EDITOR_SURFACE_KEY: u64 = 0x7365_7474_696e_6564;
+pub(crate) const BAR_EDITOR_SURFACE_KEY: u64 = 0x7365_7474_696e_6564;
+pub(crate) const BAR_EDITOR_SHEET_GRIP_KEY: u64 = 0x7365_7474_696e_6772;
 pub(crate) const SETTINGS_BAR_MORE_KEY: u64 = 0x7365_7474_696e_6d6f;
 pub(crate) const BAR_A11Y_MOVE_UP: i32 = 1;
 pub(crate) const BAR_A11Y_MOVE_DOWN: i32 = 2;
@@ -296,7 +297,11 @@ impl ToolSettingsPanel {
         if !more_r.is_empty() {
             let state = ctx.interaction_for_part(&PanelPartKey::Local(SETTINGS_BAR_MORE_KEY), None);
             let mut draw = CanvasBarButtonDraw::bar("", Some("layer-more-symbolic"), true, hash_key((ctx.panel_mount, SETTINGS_BAR_MORE_KEY)));
-            draw.selected = bar.key.as_deref().is_some_and(|k| self.bar_editor.open_key() == Some(BarPopoverTarget::Settings(hash_key(k))));
+            draw.selected = if !ctx.settings_bar_floating {
+                ctx.snapshot.active_phone_sheet == Some(layer_ui::PhoneSheetKind::SettingsBar)
+            } else {
+                bar.key.as_deref().is_some_and(|k| self.bar_editor.open_key() == Some(BarPopoverTarget::Settings(hash_key(k))))
+            };
             paint_canvas_bar_button(&mut ctx.paint, ctx.theme, more_r, Radii::uniform(more_r.height * 0.5), draw, state);
             let label = ctx.snapshot.settings.localization.text(layer_ui::MessageId::TOOLBAR_MORE);
             super::bind_panel_button(ctx, more_r, SETTINGS_BAR_MORE_KEY, None, &label, super::PanelButtonOptions {
@@ -357,14 +362,31 @@ impl ToolSettingsPanel {
         let has_position = ctx.settings_bar_floating;
         let touch_targets = ctx.snapshot.settings.platform.touch_primary();
         let has_toggle = !tool_key.starts_with("filter/");
-        let popup = SettingsBarPopover::paint(
-            &mut ctx.paint, ctx.theme, opener, vp, title, &reset_label, rows.len(),
-            SettingsBarPopoverOptions { has_position, touch_targets, has_toggle, has_footer: edit_brush.is_some() },
-        );
-        ctx.panel_clip = popup.outline.bounds();
-        if let Some(generation) = ctx.bar_editor_generation {
-            ctx.bind_popover(popup.outline, opener, generation, BAR_EDITOR_SURFACE_KEY, true);
-        }
+        let phone_sheet = ctx.phone_sheet;
+        let popup = if let Some(sheet) = phone_sheet {
+            let bg_hit = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SURFACE_KEY), PanelPart::Local { key: BAR_EDITOR_SURFACE_KEY });
+            let _ = ctx.paint.hit_unconditional_shaped(sheet.open_rect, ctk_scene::ShapeKind::Squircle, sheet.outer_radii, CursorIcon::Default, bg_hit);
+            let pad = ctx.theme.metrics.drawer.padding;
+            let corner_r = sheet.outer_radii.0[2].max(sheet.outer_radii.0[3]);
+            let margin = (sheet.open_rect.max_y() - opener.max_y()).max(0.0);
+            let bottom_extra = (corner_r - ctx.theme.metrics.radius.control - margin - pad).max(0.0);
+            let popup = SettingsBarPopover::paint_in(
+                &mut ctx.paint, ctx.theme, opener, pad, pad, pad, title, &reset_label, rows.len(),
+                SettingsBarPopoverOptions { has_position: false, touch_targets, has_toggle, has_footer: edit_brush.is_some(), bottom_extra },
+            );
+            ctx.panel_clip = opener;
+            popup
+        } else {
+            let popup = SettingsBarPopover::paint(
+                &mut ctx.paint, ctx.theme, opener, vp, title, &reset_label, rows.len(),
+                SettingsBarPopoverOptions { has_position, touch_targets, has_toggle, has_footer: edit_brush.is_some(), bottom_extra: 0.0 },
+            );
+            ctx.panel_clip = popup.outline.bounds();
+            if let Some(generation) = ctx.bar_editor_generation {
+                ctx.bind_popover(popup.outline, opener, generation, BAR_EDITOR_SURFACE_KEY, true);
+            }
+            popup
+        };
         let reset_key = hash_key(("settings-bar-reset", tool_key));
         let can_reset = ctx.snapshot.layout.workspace.layout.bar_settings.contains_key(tool_key);
         let reset_state = ctx.action_state(reset_key, can_reset);
@@ -550,7 +572,11 @@ impl ToolSettingsPanel {
             }
             if let Some(toggle_r) = popup.toggle {
                 let toggle_key = hash_key(("settings-bar-show-toggle", tool_key));
-                let checked = ctx.snapshot.layout.workspace.layout.tool_settings_bar;
+                let checked = if phone_sheet.is_some() {
+                    ctx.snapshot.layout.workspace.layout.phone_tool_settings_bar(ctx.snapshot.layout.phone.preset)
+                } else {
+                    ctx.snapshot.layout.workspace.layout.tool_settings_bar
+                };
                 let toggle_label = layer_ui::CommandId::ShowToolSettingsBar.localized_label(loc);
                 let toggle_state = ctx.action_state(toggle_key, true);
                 SettingsBarPopover::paint_toggle(&mut ctx.paint, ctx.theme, toggle_r, checked, &toggle_label, toggle_state);
@@ -589,6 +615,29 @@ impl ToolSettingsPanel {
             let insert_y = (popup.list.y + state.to as f32 * popup.pitch - scroll_y).clamp(popup.list.y, popup.list.max_y());
             let ghost = popup.row(ctx.theme, vis_idx, false).row.translate(state.offset[0], state.offset[1] - scroll_y);
             paint_reorder_feedback(&mut ctx.paint, ctx.theme, popup.list, insert_y, ghost, label);
+        }
+        if let Some(sheet) = phone_sheet {
+            if let Some((bar, footer)) = sheet.filter_footer {
+                let panel_mount = ctx.panel_mount;
+                let a11y_parent = ctx.a11y_parent;
+                let owner = crate::hit::ComponentKey::Panel(ctx.slot, ctx.panel);
+                let parts = &mut *ctx.parts;
+                layer_ui_kit::components::phone_sheet::mount_edge_sheet_filter_footer_controls(
+                    &mut ctx.paint, owner, ctx.theme, footer, bar, sheet.open_menu,
+                    ctk::paint::ButtonParent::Node(a11y_parent), "phone-sheet-try",
+                    |context, target, enabled| {
+                        let footer_target = target.footer_target();
+                        let part = PanelPart::PhoneSheetFilterAction { context, target: footer_target, enabled };
+                        let hit = parts.register_keyed(panel_mount, part.key(), part);
+                        let node = ctk::a11y::keyed_node(a11y_parent.0 + 50, footer_target);
+                        Some((hit, node))
+                    },
+                );
+            }
+            if let Some(grip_hit) = sheet.grip_band_hit {
+                let hit = ctx.parts.register_keyed(ctx.panel_mount, PanelPartKey::Local(BAR_EDITOR_SHEET_GRIP_KEY), PanelPart::Local { key: BAR_EDITOR_SHEET_GRIP_KEY });
+                ctx.paint.hit_unconditional_cursor(grip_hit, CursorIcon::Grab, hit);
+            }
         }
     }
 
@@ -978,10 +1027,10 @@ impl PanelModule for ToolSettingsPanel {
         if let PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } = &event {
             if *key == SETTINGS_BAR_MORE_KEY && let Some(tool_key) = ctx.snapshot
                 .and_then(|s| s.bar_view(CanvasBarSlot::Settings)).and_then(|b| b.key.as_deref()) {
-                if ctx.phone_active && !tool_key.starts_with("filter/") {
+                if ctx.phone_active {
                     let _ = self.bar_editor.close();
                     return Update::intent(AppIntent::from(UiAction::Phone {
-                        action: layer_ui::PhoneAction::Panel { panel: Panel::ToolSettings },
+                        action: layer_ui::PhoneAction::SettingsBar,
                     })).with_rebuild();
                 }
                 let target = BarPopoverTarget::Settings(hash_key(tool_key));
@@ -5353,11 +5402,10 @@ mod tests {
         assert!(!popover_open(&phost), "phone drag off ... does not open menu");
         let ptap = click_center(&mut phost, pmore, 200_000_000);
         sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, ptap.into_ui_actions());
-        assert!(!popover_open(&phost), "phone tap on ... opens sheet rather than desktop popover");
-        assert!(
-            ps.state().customization.drawer.as_ref().is_some_and(|d| d.columns.iter().flatten().any(|&p| p == Panel::ToolSettings)),
-            "phone tap on ... opens full ToolSettings sheet"
-        );
+        assert_eq!(ps.state().active_phone_sheet(), Some(layer_ui::PhoneSheetKind::SettingsBar), "phone tap on ... opens SettingsBar sheet");
+        assert!(ps.state().customization.drawer.is_none(), "phone tap on ... does not open ToolSettings drawer");
+        assert!(a11y_bounds(&mut phost, "settings-bar-reset").is_some(), "phone SettingsBar sheet mounts shared panel");
+        assert!(a11y_bounds(&mut phost, "settings-bar-position-bottom-center").is_none(), "phone SettingsBar sheet omits desktop bar position picker");
     }
 
     #[test]

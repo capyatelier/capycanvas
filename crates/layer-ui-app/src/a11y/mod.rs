@@ -15,6 +15,7 @@ pub const CANVAS_VIEW_INFO_NODE_ID: NodeId = NodeId(10); pub const CANVAS_CAMERA
 pub const NAVIGATOR_OVERVIEW_NODE_ID: NodeId = NodeId(22); pub const LAYER_NEW_NODE_ID: NodeId = NodeId(23);
 pub const LAYER_DELETE_NODE_ID: NodeId = NodeId(24); pub const TOOL_DRAWER_NODE_ID: NodeId = NodeId(25);
 pub const LAYER_BLEND_NODE_ID: NodeId = NodeId(26);
+pub fn settings_bar_sheet_node_id() -> NodeId { keyed_node(SETTINGS_BAR_NODE_ID.0, "sheet") }
 
 pub fn divider_node_id(id: u32) -> NodeId { NodeId(DIVIDER_BASE + u64::from(id)) }
 pub(crate) fn divider_of(node: NodeId) -> Option<u32> {

@@ -1515,12 +1515,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.interaction.facts = facts;
                 self.interaction.viewport = Some(viewport);
                 if let ChromeEvent::Contact { position, canvas } = event
-                    && self.state.phone.menu
+                    && (self.state.phone.menu || self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar))
                     && !facts.content_drawer.is_some_and(|b| b.contains(position[0], position[1]))
                     && !facts.drawer_connection.is_some_and(|b| b.contains(position[0], position[1]))
                     && !self.phone_layout().is_some_and(|p| p.grid.contains(position[0], position[1])) {
                     self.state.phone.menu = false;
-                    reply.change = self.changed(regions::CUSTOMIZATION, false);
+                    if self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar) {
+                        self.state.phone.sheet = None;
+                    }
+                    reply.change = self.changed(regions::LAYOUT | regions::CUSTOMIZATION, false);
                     reply.handled |= canvas.is_some();
                 }
                 let dismissal_consumes = matches!(event, ChromeEvent::Contact { canvas: Some(PointerKind::Mouse), .. });
@@ -2957,9 +2960,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             let (regions, needs_present) = self.import_report_action(ImportReportAction::StopCompare)?;
             return Ok(Some(self.changed(regions, needs_present)));
         }
-        if self.phone_layout().is_some() && (self.state.phone.menu || self.state.phone.hidden) {
+        if self.phone_layout().is_some() && (self.state.phone.menu || self.state.phone.sheet.is_some() || self.state.phone.hidden) {
             if self.state.phone.menu {
                 return self.dispatch(UiAction::Phone { action: PhoneAction::MenuBack { route: self.state.phone.menu_navigation.current() } }).map(Some);
+            }
+            if self.state.phone.sheet.is_some() {
+                return self.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet }).map(Some);
             }
             self.state.phone.hidden = false;
             self.refresh_chrome();
@@ -3005,9 +3011,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
     pub(crate) fn close_phone_sheet_for_tool_change(&mut self) -> u32 {
-        let is_tool_sheet = self.state.customization.drawer.as_ref().is_some_and(|drawer| {
-            matches!(drawer.anchor, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) })
-        });
+        let is_tool_sheet = self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar)
+            || self.state.customization.drawer.as_ref().is_some_and(|drawer| {
+                matches!(drawer.anchor, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) })
+            });
         if !is_tool_sheet {
             return 0;
         }
@@ -3026,6 +3033,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let keep_simplify = matches!(keep, Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Simplify)));
         let mut extra = 0;
         if !keep_menu && std::mem::take(&mut self.state.phone.menu) {
+            extra |= regions::LAYOUT | regions::CUSTOMIZATION;
+        }
+        if self.state.phone.sheet.is_some() && self.state.phone.sheet != keep {
+            self.state.phone.sheet = None;
             extra |= regions::LAYOUT | regions::CUSTOMIZATION;
         }
         if !keep_drawer && self.state.customization.drawer.take().is_some() {
@@ -4128,6 +4139,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                     PhoneAction::Menu => {
                         self.state.phone.menu = !self.state.phone.menu;
                         cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Menu));
+                    }
+                    PhoneAction::SettingsBar => {
+                        if self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar) {
+                            self.state.phone.sheet = None;
+                        } else if self.state.settings_bar.is_some() {
+                            cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::SettingsBar));
+                            self.state.phone.sheet = Some(PhoneSheetKind::SettingsBar);
+                            self.state.phone.hidden = false;
+                        } else {
+                            return Ok(UiChange::default());
+                        }
                     }
                     PhoneAction::SwapSides => {
                         self.state.settings.phone_swap_sides = !self.state.settings.phone_swap_sides;
@@ -7393,6 +7415,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.phone_layout().is_some() {
                     let preset = self.state.phone.preset;
                     self.try_mutate_session(|m| m.workspace.layout.toggle_phone_tool_settings_bar(preset))?;
+                    if !self.state.workspace.layout.phone_tool_settings_bar(preset)
+                        && self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar)
+                    {
+                        self.state.phone.sheet = None;
+                    }
                 } else {
                     self.mutate_session(|m| m.workspace.layout.tool_settings_bar ^= true)?;
                 }

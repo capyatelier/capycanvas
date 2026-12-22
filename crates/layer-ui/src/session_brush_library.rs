@@ -647,10 +647,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         (s.page, s.browsing_tool, s.family, s.source, s.focused, s.undo_focus) =
                             (LibraryPage::Library, tool, family, LibrarySource::Set { set }, true, true);
                         (s.naming, s.renaming_set, s.search_return_source, s.highlight_brush, s.highlight_set) = (false, None, None, None, None);
-                        if self.phone_layout().is_some()
-                            && (self.state.customization.drawer.take().is_some() || std::mem::take(&mut self.state.phone.menu))
-                        {
-                            extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
+                        if self.phone_layout().is_some() {
+                            extra_regions |= self.close_phone_sheets_except(Some(crate::PhoneSheetKind::BrushSettings));
                         }
                         self.refresh_commands();
                         extra_regions |= crate::regions::COMMANDS;
@@ -675,11 +673,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         (s.page, s.focused, s.undo_focus, s.naming, s.renaming_set, s.highlight_brush, s.highlight_set) =
                             (LibraryPage::Brush, true, true, false, None, None, None);
                         self.brush_history.seed(id, &self.tools.values(id));
-                        if !anchored
-                            && self.phone_layout().is_some()
-                            && (self.state.customization.drawer.take().is_some() || std::mem::take(&mut self.state.phone.menu))
-                        {
-                            extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
+                        if !anchored && self.phone_layout().is_some() {
+                            extra_regions |= self.close_phone_sheets_except(Some(crate::PhoneSheetKind::BrushSettings));
                         }
                         self.refresh_commands();
                         extra_regions |= crate::regions::COMMANDS;

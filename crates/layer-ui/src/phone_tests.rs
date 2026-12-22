@@ -2304,4 +2304,50 @@ fn phone_recovery_restore_syncs_screen_fit_before_first_view_command() {
 }
 
 
+#[test]
+fn phone_settings_bar_sheet_uses_single_sheet_state_and_skips_serde() {
+    let mut s = session(Platform::Android);
+    s.set_viewport([390., 844.], [390, 844]).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+    assert!(s.state.settings_bar.is_some());
+    assert_eq!(s.state.active_phone_sheet(), None);
+
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar }).unwrap();
+    assert_eq!(s.state.phone.sheet, Some(crate::PhoneSheetKind::SettingsBar));
+    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::SettingsBar));
+
+    let serialized = serde_json::to_value(&s.state.phone).unwrap();
+    assert!(serialized.get("sheet").is_none(), "PhoneState::sheet must be #[serde(skip)]");
+    let deserialized: crate::PhoneState = serde_json::from_value(serialized).unwrap();
+    assert_eq!(deserialized.sheet, None);
+
+    s.dispatch(UiAction::Phone { action: PhoneAction::Menu }).unwrap();
+    assert_eq!(s.state.phone.sheet, None);
+    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::Menu));
+
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar }).unwrap();
+    assert!(!s.state.phone.menu);
+    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::SettingsBar));
+
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar }).unwrap();
+    assert_eq!(s.state.active_phone_sheet(), None);
+
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar }).unwrap();
+    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::SettingsBar));
+    s.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+    assert_eq!(s.state.phone.sheet, None);
+    assert_eq!(s.state.active_phone_sheet(), None);
+
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar }).unwrap();
+    assert_eq!(s.state.active_phone_sheet(), None, "opening SettingsBar without a bar is a no-op");
+
+    s.dispatch(UiAction::Effect { action: crate::EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar }).unwrap();
+    assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::SettingsBar));
+    s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet }).unwrap();
+    assert_eq!(s.state.phone.sheet, None);
+    assert_eq!(s.state.active_phone_sheet(), None);
+}
+
+
 include!("phone_restore_tests.rs");
