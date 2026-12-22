@@ -8,6 +8,12 @@ pub use motion::{Axis, PairMotion, Transform};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase { Down, Move, Up, Cancel }
 
+pub const DEFAULT_SLOP: f32 = 8.0;
+pub const DEFAULT_HOLD_MS: u32 = 400;
+pub const DEFAULT_DOUBLE_TAP_MS: u32 = 300;
+pub const MIN_DOUBLE_TAP_MS: u32 = 40;
+pub const CHORD_MS: u32 = 500;
+pub const CHORD_NS: u64 = CHORD_MS as u64 * 1_000_000;
 pub const DEFAULT_DOUBLE_CLICK_NS: u64 = 350_000_000;
 pub const TOUCH_DOUBLE_TAP_NS: u64 = 500_000_000;
 
@@ -23,17 +29,43 @@ pub const fn double_tap_interval_ns(is_mouse: bool, shell_interval_ns: Option<u6
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Policy { pub tap_ms: u32, pub slop: f32 }
+pub struct Policy {
+    pub hold_ms: u32,
+    pub double_tap_ms: u32,
+    pub slop: f32,
+}
 impl Policy {
-    pub const fn logical(scale: f32) -> Self { Self { tap_ms: 500, slop: 8. * scale } }
-    pub fn system(long_press_ms: Option<u32>, drag_threshold: Option<u32>, scale: f32) -> Self {
-        let fallback = Self::logical(scale);
+    pub const fn logical(scale: f32) -> Self {
+        let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        Self { hold_ms: DEFAULT_HOLD_MS, double_tap_ms: DEFAULT_DOUBLE_TAP_MS, slop: DEFAULT_SLOP * s }
+    }
+    pub fn resolve(
+        touch_slop_pt: Option<f32>,
+        drag_threshold: Option<u32>,
+        long_press_ms: Option<u32>,
+        double_tap_ms: Option<u32>,
+        scale: f32,
+    ) -> Self {
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        let slop_pt = touch_slop_pt
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .or_else(|| drag_threshold.filter(|&d| d > 0).map(|d| d as f32))
+            .unwrap_or(DEFAULT_SLOP);
         Self {
-            tap_ms: long_press_ms.map_or(fallback.tap_ms, |ms| ms.max(1)),
-            slop: drag_threshold.map_or(fallback.slop, |px| px.max(1) as f32 * scale),
+            hold_ms: long_press_ms.filter(|&ms| ms > 0).unwrap_or(DEFAULT_HOLD_MS),
+            double_tap_ms: double_tap_ms.filter(|&ms| ms >= MIN_DOUBLE_TAP_MS).unwrap_or(DEFAULT_DOUBLE_TAP_MS),
+            slop: slop_pt * scale,
         }
     }
-    pub fn tap_ns(self) -> u64 { u64::from(self.tap_ms) * 1_000_000 }
+    pub fn system(long_press_ms: Option<u32>, drag_threshold: Option<u32>, scale: f32) -> Self {
+        Self::resolve(None, drag_threshold, long_press_ms, None, scale)
+    }
+    pub fn scaled(self, scale: f32) -> Self {
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        Self { slop: self.slop * scale, ..self }
+    }
+    pub const fn hold_ns(self) -> u64 { self.hold_ms as u64 * 1_000_000 }
+    pub const fn double_tap_ns(self) -> u64 { self.double_tap_ms as u64 * 1_000_000 }
     pub fn moved_past(self, origin: [f32; 2], position: [f32; 2]) -> bool { Axis::motion(origin, position, self.slop).is_some() }
 }
 
@@ -68,8 +100,8 @@ struct Chord {
 }
 
 impl Chord {
-    fn timely(&self, policy: Policy) -> bool { self.peak == 1 || self.joins_in_time(self.last_down_ns, policy) }
-    fn joins_in_time(&self, down_ns: u64, policy: Policy) -> bool { self.first_ns != 0 && down_ns.saturating_sub(self.first_ns) <= policy.tap_ns() }
+    fn timely(&self) -> bool { self.peak == 1 || self.joins_in_time(self.last_down_ns) }
+    fn joins_in_time(&self, down_ns: u64) -> bool { self.first_ns != 0 && down_ns.saturating_sub(self.first_ns) <= CHORD_NS }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,10 +179,10 @@ impl Contacts {
             .then_some((track.id, track.position))
     }
     pub fn repeat_pending(&self) -> bool { self.chord.hold_ns.is_some() }
-    pub fn joinable_at(&self, time_ns: u64, policy: Policy) -> Joinable {
+    pub fn joinable_at(&self, time_ns: u64) -> Joinable {
         let chord = &self.chord;
         if !self.active() || chord.moved || chord.first_up_ns.is_some() || chord.disposition != Disposition::Pending { return Joinable::Nothing; }
-        if chord.joins_in_time(time_ns, policy) { Joinable::AnyChord } else { Joinable::Transform }
+        if chord.joins_in_time(time_ns) { Joinable::AnyChord } else { Joinable::Transform }
     }
     pub fn decline_single_hold(&mut self, id: u64) {
         if self.only(id) { self.decline_hold(); }
@@ -163,8 +195,8 @@ impl Contacts {
         self.chord.disposition = Disposition::Accepted(Intent::Hold);
         Some(Intent::Hold)
     }
-    pub fn released_pair(&self, policy: Policy) -> Option<PairMotion> {
-        (self.chord.last_ns.saturating_sub(self.chord.first_up_ns?) <= policy.tap_ns()).then_some(self.completed_pair?)
+    pub fn released_pair(&self) -> Option<PairMotion> {
+        (self.chord.last_ns.saturating_sub(self.chord.first_up_ns?) <= CHORD_NS).then_some(self.completed_pair?)
     }
     pub fn contact(&mut self, id: u64, phase: Phase, pos: Option<[f32; 2]>, time_ns: u64, policy: Policy, eligible: bool) -> Option<Intent> {
         self.contact_inner(id, phase, pos, time_ns, policy, SampleGate::Free(eligible))
@@ -260,8 +292,8 @@ impl Contacts {
         if !eligible || existing.is_some() || (chord.first_up_ns.is_some() && chord.disposition == Disposition::Pending) {
             chord.disposition = Disposition::Rejected;
         }
-        let pending = chord.disposition == Disposition::Pending && !chord.moved && chord.timely(policy);
-        chord.hold_ns = (pending && count <= 3).then(|| chord.last_down_ns.saturating_add(policy.tap_ns()));
+        let pending = chord.disposition == Disposition::Pending && !chord.moved && chord.timely();
+        chord.hold_ns = (pending && count <= 3).then(|| chord.last_down_ns.saturating_add(policy.hold_ns()));
         chord.pair_origin = positions(&self.points);
         chord.scrub = pending.then(|| positions(&self.points)).flatten().map(TouchScrub::new);
     }
@@ -273,7 +305,7 @@ impl Contacts {
         chord.first_up_ns = Some(first_up);
         chord.hold_ns = None;
         chord.scrub = None;
-        if !self.points.is_empty() || !chord.timely(policy) || !matches!(chord.disposition, Disposition::Pending | Disposition::Accepted(Intent::Transform)) {
+        if !self.points.is_empty() || !chord.timely() || !matches!(chord.disposition, Disposition::Pending | Disposition::Accepted(Intent::Transform)) {
             return None;
         }
         if chord.peak == 2 {
@@ -283,7 +315,7 @@ impl Contacts {
                 return Some(Intent::QuickPinch { outward });
             }
         }
-        let within_time = control_tap || chord.last_ns.saturating_sub(chord.first_ns) <= policy.tap_ns();
+        let within_time = control_tap || chord.last_ns.saturating_sub(chord.first_ns) <= CHORD_NS;
         (!chord.moved && (1..=4).contains(&chord.peak) && within_time)
             .then_some(Intent::Tap(chord.peak as u8))
     }

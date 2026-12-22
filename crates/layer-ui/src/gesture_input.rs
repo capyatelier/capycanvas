@@ -15,7 +15,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn touch_policy(&self) -> TouchPolicy { self.interaction.touch_policy }
     pub fn set_touch_policy(&mut self, policy: TouchPolicy) -> Result<(), String> {
-        if policy.tap_ms == 0 || policy.tap_ms > 2000 || !(policy.slop.is_finite() && policy.slop > 0.) {
+        if policy.hold_ms == 0
+            || policy.double_tap_ms < contact_gestures::MIN_DOUBLE_TAP_MS
+            || !(policy.slop.is_finite() && policy.slop > 0.)
+        {
             return Err("Invalid touch policy".into());
         }
         self.interaction.touch_policy = policy;

@@ -204,7 +204,7 @@ impl<C: Component> MountedContacts<C> {
     }
     fn chord_takes_over(&self, joining: &OfferPath<C>, event: &PointerEvent) -> bool where C::Target: PartialEq {
         let Some(first) = self.paths.first().filter(|_| self.recognizer.contact_position(contact_id(event.source)).is_none()) else { return false };
-        match self.recognizer.joinable_at(event.device_ns, self.policy) {
+        match self.recognizer.joinable_at(event.device_ns) {
             Joinable::Nothing => false,
             Joinable::AnyChord => first.iter().any(|(_, offers)| offers.chords()),
             Joinable::Transform => first.iter().any(|((hit, _), offers)| offers.admits(Intent::Transform, 2)
@@ -237,7 +237,7 @@ impl<C: Component> MountedContacts<C> {
     }
     fn event(&self, intent: Intent, phase: PointerPhase, first: bool, now_ns: u64, device_ns: u64) -> ContactGesture<'_, C::Target, C::Key> {
         ContactGesture { intent, phase, first, now_ns, device_ns, policy: self.policy, paths: &self.paths,
-            pair: self.recognizer.pair_motion().or_else(|| self.recognizer.released_pair(self.policy)) }
+            pair: self.recognizer.pair_motion().or_else(|| self.recognizer.released_pair()) }
     }
     pub(super) fn cancel(&self, ctx: &mut C::EventCtx<'_>, entries: &mut [C], index: &HashMap<C::Key, usize>) -> Update<C::Msg> {
         if self.paths.len() > 1 && let Some(((hit, rect), intent)) = &self.winner && let Some(&i) = index.get(&hit.owner) {
@@ -569,7 +569,7 @@ impl<C: Component> Components<C> {
         scrolls: &[crate::ScrollHitOffset], event: PointerEvent, current: Option<ComponentHit<C>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
-        let mut event = event.with_slop(self.gesture_policy.slop).with_double_click(self.double_click);
+        let mut event = event.with_policy(self.gesture_policy).with_double_click(self.double_click);
         if let Some(handoff) = self.caption_handoff(ctx, hits, lane, &event, current.as_ref()) { return handoff; }
         let phase = contact_phase(event.phase);
         if let Some(g) = self.gestures[lane.index()].as_ref().filter(|g| g.is_direct()) {

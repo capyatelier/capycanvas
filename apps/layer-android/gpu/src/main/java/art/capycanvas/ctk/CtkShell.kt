@@ -31,6 +31,7 @@ import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -128,6 +129,7 @@ object CtkShell {
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applySystemGestureExclusions() }
         }
         host = view
+        reportTouchSettings(view)
         val root = FrameLayout(activity).apply {
             addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             setOnApplyWindowInsetsListener { _, insets ->
@@ -319,7 +321,7 @@ object CtkShell {
 
     fun back() = nativeBack()
 
-    private class InputView(context: Context, private val presence: Int) : SurfaceView(context), SurfaceHolder.Callback {
+    private class InputView(context: Context, val presence: Int) : SurfaceView(context), SurfaceHolder.Callback {
         private var surfaceAlive = false
         private var surfaceSize = intArrayOf(0, 0)
         private var lastRotation = Surface.ROTATION_0
@@ -401,6 +403,7 @@ object CtkShell {
             if (existing == null) {
                 layers = created
                 nativeAttach(Array(created.size) { Surface(created[it]) })
+                reportTouchSettings(this)
                 activity?.window?.decorView?.requestApplyInsets()
             }
         }
@@ -409,6 +412,7 @@ object CtkShell {
             surfaceAlive = width > 0 && height > 0
             surfaceSize = intArrayOf(width, height)
             reportDisplay(this)
+            reportTouchSettings(this)
             listenForTransform()
             configure(width, height, bufferTransformHint(this), displayRotation(this))
             onFirstSurface?.also { onFirstSurface = null }?.invoke()
@@ -627,7 +631,22 @@ object CtkShell {
 
     fun configurationChanged() {
         nativeLocalesChanged()
-        host?.let(::reportDisplay)
+        host?.let {
+            reportDisplay(it)
+            (it as? InputView)?.let(::reportTouchSettings)
+        }
+    }
+
+    private fun reportTouchSettings(view: InputView) {
+        val config = ViewConfiguration.get(view.context)
+        val density = view.resources.displayMetrics.density
+        nativeTouchSettings(
+            view.presence,
+            config.scaledTouchSlop.toFloat(),
+            density,
+            ViewConfiguration.getLongPressTimeout(),
+            ViewConfiguration.getDoubleTapTimeout(),
+        )
     }
 
     private fun reportDisplay(view: SurfaceView) {
@@ -638,7 +657,10 @@ object CtkShell {
     }
 
     fun started(presence: Int) = nativeLifecycle(presence, 1)
-    fun resumed(presence: Int) = nativeLifecycle(presence, 2)
+    fun resumed(presence: Int) {
+        nativeLifecycle(presence, 2)
+        (host as? InputView)?.takeIf { it.presence == presence }?.let(::reportTouchSettings)
+    }
     fun paused(presence: Int) = nativeLifecycle(presence, 3)
     fun stopped(presence: Int) = nativeLifecycle(presence, 4)
 
@@ -890,4 +912,5 @@ object CtkShell {
     @JvmStatic private external fun nativeBackGesture(phase: Int, progress: Float)
     @JvmStatic private external fun nativeGalleryChanged()
     @JvmStatic private external fun nativeDisplay(sdk: Int, wideGamut: Boolean, hdrTypes: IntArray, maxLuminance: Float)
+    @JvmStatic private external fun nativeTouchSettings(presence: Int, scaledTouchSlopPx: Float, density: Float, longPressMs: Int, doubleTapMs: Int)
 }

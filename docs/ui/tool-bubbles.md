@@ -387,17 +387,15 @@ Shared pickup tests cover every platform, including cancellation and tiles
 pulled from column drawers.
 
 Web, Android and Windows forward ordered `Wheel` actions; captured color,
-restoration and context validation stay in Rust. Android uses its native hold
-and double-tap timing and distance, captures at the workspace, and lets the
-card's native controls retain their contacts. Windows uses the native gesture
-recognizer for hold timing, doubled over the wheel. Its retained overlay shares
-the ordinary panel wheel renderer, swatches, brush previews, dab conversion,
-layer rows and Layers inspector. Native card controls keep their own captures;
-a second touch transfers capture and cancels their edit. Only while a touch is
-down does the overlay admit another within the shared reach plus 90 px, keeping
-that contact out of the independent canvas input source. Over an open card,
-the extra surface leaves the native card exposed; its controls offer a second
-contact to the bubble before starting another edit.
+restoration and context validation stay in Rust. Android forwards its
+`ViewConfiguration` touch slop, long-press and double-tap timings into the
+shared recognizer, which drives hold and drag timing across all hosts. Card
+controls keep their own captures; a second touch transfers capture and cancels
+their edit. Only while a touch is down does the overlay admit another within
+the shared reach plus 90 px, keeping that contact out of the independent canvas
+input source. Over an open card, the extra surface leaves the native card
+exposed; its controls offer a second contact to the bubble before starting
+another edit.
 Canvas contacts wake the bubble frame clock even when the retained
 view is unchanged, so stroke fade and its delayed return continue to run.
 Native contact delivery checks the latest published bubble identities before
@@ -418,8 +416,8 @@ panels are absent from the dock.
 - **Press and hold:** track the first contact (mouse button, pen or finger) in
   a capture phase. Parts that change something as pressed take the press on
   the frame it lands and never hold. A hold on any other hit, not a layer row
-  or card control, needs the platform's long-press delay; moving more than 8 px
-  first cancels it. It opens the bubble's menu; moving after the hold closes
+  or card control, needs the resolved long-press delay (400 ms by default);
+  moving more than the resolved touch slop first cancels it. It opens the bubble's menu; moving after the hold closes
   the menu and continues as a drag from the pressed part.
 - **Contacts:** on drag start map the hit: `Ring` sends `Ring` Down, Move, Up
   (or, when it is the second press within the platform's double-click time and

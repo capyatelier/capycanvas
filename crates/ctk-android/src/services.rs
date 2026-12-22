@@ -162,8 +162,43 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
     (0..text.len()).step_by(2).map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok()).collect()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TouchSettingsSnapshot {
+    pub(crate) touch_slop_pt: Option<f32>,
+    pub(crate) long_press_ms: Option<u32>,
+    pub(crate) double_tap_ms: Option<u32>,
+}
+
+pub(crate) fn normalize_touch_settings(
+    scaled_touch_slop_px: f32,
+    density: f32,
+    long_press_ms: i32,
+    double_tap_ms: i32,
+) -> TouchSettingsSnapshot {
+    let touch_slop_pt = (scaled_touch_slop_px.is_finite()
+        && scaled_touch_slop_px > 0.0
+        && density.is_finite()
+        && density > 0.0)
+        .then(|| scaled_touch_slop_px / density)
+        .filter(|pt| pt.is_finite() && *pt > 0.0);
+    let long_press_ms = u32::try_from(long_press_ms).ok().filter(|&ms| ms > 0);
+    let double_tap_ms = u32::try_from(double_tap_ms)
+        .ok()
+        .filter(|&ms| ms >= ctk::MIN_DOUBLE_TAP_MS);
+    TouchSettingsSnapshot { touch_slop_pt, long_press_ms, double_tap_ms }
+}
+
 pub(crate) fn with_languages(current: &SystemSettings, languages: Vec<String>) -> SystemSettings {
     SystemSettings { languages, ..current.clone() }
+}
+
+pub(crate) fn with_touch_settings(current: &SystemSettings, snapshot: TouchSettingsSnapshot) -> SystemSettings {
+    SystemSettings {
+        touch_slop_pt: snapshot.touch_slop_pt,
+        long_press_ms: snapshot.long_press_ms,
+        double_tap_ms: snapshot.double_tap_ms,
+        ..current.clone()
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -188,12 +223,19 @@ mod platform {
 
     impl AndroidServices {
         pub(crate) fn new(host: &'static Host) -> Self {
-            let settings = SystemSettingsSource::new(SystemSettings { languages: host.languages(), ..SystemSettings::default() });
-            Self { host, app: Mutex::default(), settings }
+            let initial = super::with_touch_settings(
+                &SystemSettings { languages: host.languages(), ..SystemSettings::default() },
+                host.touch_settings(),
+            );
+            Self { host, app: Mutex::default(), settings: SystemSettingsSource::new(initial) }
         }
 
         pub(crate) fn locales_changed(&self) {
             self.settings.publish(super::with_languages(&self.settings.current(), self.host.languages()));
+        }
+
+        pub(crate) fn touch_settings_changed(&self) {
+            self.settings.publish(super::with_touch_settings(&self.settings.current(), self.host.touch_settings()));
         }
 
         fn app_type(&self) -> Option<&'static str> { *self.app.lock().unwrap() }
@@ -394,6 +436,40 @@ mod tests {
         let current = SystemSettings { dark: Some(true), languages: vec!["en-US".into()], ..SystemSettings::default() };
         let next = with_languages(&current, crate::locale_tags("ja-JP,en-US"));
         assert_eq!(next, SystemSettings { dark: Some(true), languages: vec!["ja-JP".into(), "en-US".into()], ..SystemSettings::default() });
+    }
+
+    #[test]
+    fn android_touch_settings_normalize_once_and_preserve_unrelated_settings() {
+        let initial = with_touch_settings(
+            &SystemSettings { dark: Some(true), languages: vec!["en-US".into()], ..SystemSettings::default() },
+            normalize_touch_settings(21.0, 2.5, 400, 300),
+        );
+        assert_eq!(initial.dark, Some(true));
+        assert_eq!(initial.languages, vec!["en-US".to_owned()]);
+        assert!((initial.touch_slop_pt.unwrap() - 8.4).abs() < 1e-5);
+        assert_eq!((initial.long_press_ms, initial.double_tap_ms), (Some(400), Some(300)));
+
+        let logical = ctk::GesturePolicy::resolve(
+            initial.touch_slop_pt, initial.drag_threshold, initial.long_press_ms, initial.double_tap_ms, 1.0,
+        );
+        assert!((logical.slop - 8.4).abs() < 1e-5);
+        assert!((logical.scaled(2.5).slop - 21.0).abs() < 1e-4);
+
+        let a11y = with_touch_settings(&initial, normalize_touch_settings(24.0, 3.0, 2500, 450));
+        assert_eq!(a11y.languages, vec!["en-US".to_owned()]);
+        assert!((a11y.touch_slop_pt.unwrap() - 8.0).abs() < 1e-5);
+        assert_eq!((a11y.long_press_ms, a11y.double_tap_ms), (Some(2500), Some(450)));
+
+        let localized = with_languages(&a11y, crate::locale_tags("ja-JP"));
+        assert_eq!((localized.long_press_ms, localized.double_tap_ms), (Some(2500), Some(450)));
+        assert!((localized.touch_slop_pt.unwrap() - 8.0).abs() < 1e-5);
+
+        let invalid = normalize_touch_settings(21.0, 0.0, 0, 39);
+        assert_eq!(invalid, TouchSettingsSnapshot::default());
+        let fallback = ctk::GesturePolicy::resolve(
+            invalid.touch_slop_pt, None, invalid.long_press_ms, invalid.double_tap_ms, 1.0,
+        );
+        assert_eq!(fallback, ctk::GesturePolicy::logical(1.0));
     }
 
     struct TestFile(&'static str);

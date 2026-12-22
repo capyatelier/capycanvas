@@ -322,21 +322,24 @@ keep the current tool or switch to a drawing tool group while that end is near
 the tablet, and it can paint with transparency. By default it erases with the
 current brush.
 
-Hosts supply native contact timestamps, the platform long-press time and touch
-slop; the timing carries over to every drawing opened in the window. iPadOS
-sends UIKit's long-press duration and allowable movement. The shared recognizer
-turns a tap into an action only when all of these hold:
+Hosts supply native contact timestamps and optional platform touch slop,
+long-press time and double-tap time (Android reads `ViewConfiguration`, Linux
+portals may provide a drag threshold, and other hosts use the shared 8 pt slop,
+400 ms hold and 300 ms double-tap defaults); the resolved policy carries over to
+every drawing opened in the window. The shared recognizer turns a tap into an
+action only when all of these hold:
 
 - Two to four fingers land without lifting in between.
 - None of them moves farther than the slop.
-- Every finger lifts within the long-press time.
+- Every finger lifts within the 500 ms chord window.
 - No pen, picker, placement or stroke owns the canvas.
 
 A recognized tap restores any view jitter from its brief contacts. Hosts that
 cannot supply timestamps send `time_ns: 0`, which disables taps.
 
 Holding two or three fingers repeats the corresponding Undo or Redo binding
-after the platform's long-press time, once every 80 ms. Lifting any finger,
+after the resolved long-press time (400 ms by default, measured from the latest
+Down), once every 80 ms. Lifting any finger,
 moving beyond touch slop, cancellation, or opening a popup stops repetition.
 Releasing a repeated hold does not also invoke a tap. Other tap bindings do not
 repeat. Indirect trackpad contacts support these holds and quick pinches while

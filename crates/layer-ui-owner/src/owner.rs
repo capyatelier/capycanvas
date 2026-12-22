@@ -502,8 +502,22 @@ fn system_settings_actions(settings: &ctk_runtime::services::SystemSettings) -> 
     ]
 }
 
+fn resolved_gesture_policy(settings: &ctk_runtime::services::SystemSettings) -> ctk::GesturePolicy {
+    ctk::GesturePolicy::resolve(
+        settings.touch_slop_pt,
+        settings.drag_threshold,
+        settings.long_press_ms,
+        settings.double_tap_ms,
+        1.0,
+    )
+}
+
 fn gesture_policy(settings: &ctk_runtime::services::SystemSettings) -> CapyUiEvent {
-    CapyUiEvent::GesturePolicy(ctk::GesturePolicy::system(settings.long_press_ms, settings.drag_threshold, 1.))
+    CapyUiEvent::GesturePolicy(resolved_gesture_policy(settings))
+}
+
+fn session_touch_policy(settings: &ctk_runtime::services::SystemSettings, scale: f32) -> TouchPolicy {
+    TouchPolicy::from(resolved_gesture_policy(settings).scaled(scale))
 }
 
 fn follow_system_settings(platform: &Arc<dyn ctk_runtime::services::PlatformServices>, owner: OwnerSender) {
@@ -2988,6 +3002,7 @@ impl OwnerRuntime {
         if let Ok(resized) = self.session.set_viewport(self.logical_viewport(), self.physical_extent()) {
             self.session.defer_publication(resized);
         }
+        let _ = self.session.set_touch_policy(session_touch_policy(&self.system, self.scale.factor()));
         self.thumbnails.clear();
         self.last_panel_batch = None;
         self.deferred_ui_snapshot = false;
@@ -3380,9 +3395,6 @@ impl OwnerRuntime {
     fn handle_touch(&mut self, contact: crate::owner_state::CanvasTouch) {
         let crate::owner_state::CanvasTouch { id, phase, position_physical, time, .. } = contact;
         if self.dismissing_canvas_contact(ToolKind::Finger, id, phase, position_physical) { return; }
-        if phase == ContactPhase::Down {
-            let _ = self.session.set_touch_policy(TouchPolicy::system(self.system.long_press_ms, self.system.drag_threshold, self.scale.factor()));
-        }
         let viewport = self.logical_viewport();
         let Ok(reply) = contact.apply(&mut self.session, viewport, self.scale.factor()) else { return };
         self.apply_pointer_reply(&reply, time.receipt_ns);
@@ -3469,8 +3481,10 @@ impl OwnerRuntime {
             }
         }
         follow_system_settings(&init.platform, owner_tx.clone());
-        let _ = ui_tx.send(UiMsg::App(gesture_policy(&init.platform.system_settings().current()), Delivery::BeforeRender));
-        for action in system_settings_actions(&init.platform.system_settings().current()) {
+        let initial_settings = init.platform.system_settings().current();
+        let _ = ui_tx.send(UiMsg::App(gesture_policy(&initial_settings), Delivery::BeforeRender));
+        let _ = session.set_touch_policy(session_touch_policy(&initial_settings, scale.factor()));
+        for action in system_settings_actions(&initial_settings) {
             if let Ok(applied) = session.dispatch(action) {
                 session.defer_publication(applied);
             }
@@ -3840,9 +3854,13 @@ impl OwnerLoopState {
                 let radius_changed = (self.rt.corner_radius - corner_radius).abs() > 1e-3;
                 if size_or_scale_changed || rotation_changed || radius_changed || epoch_changed {
                     let first_configure = !self.rt.configured_geometry;
+                    let scale_changed = self.rt.scale != scale;
                     self.rt.configured_geometry = true;
                     self.rt.size = layout.size;
                     self.rt.scale = scale;
+                    if scale_changed {
+                        let _ = self.rt.session.set_touch_policy(session_touch_policy(&self.rt.system, scale.factor()));
+                    }
                     self.rt.corner_radius = corner_radius;
                     if size_or_scale_changed || rotation_changed {
                         if let Ok(resized) = self.rt.session.set_viewport_rotated(
@@ -3971,6 +3989,7 @@ impl OwnerLoopState {
                 let (seq, now_ns) = (self.rt.action_seq.get(), self.rt.now_ns());
                 for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns); }
                 let _ = self.rt.ui_tx.send(UiMsg::App(gesture_policy(&settings), Delivery::BeforeRender));
+                let _ = self.rt.session.set_touch_policy(session_touch_policy(&settings, self.rt.scale.factor()));
                 self.rt.system = settings;
                 self.rt.request_language();
             }
@@ -8497,11 +8516,36 @@ mod tests {
         let system = ctk_runtime::services::SystemSettings { drag_threshold: Some(20), ..Default::default() };
         let mut owner = super::fixture::OwnerFixture::launch([1200, 800], None, system);
         owner.turn();
+        assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { hold_ms: 400, double_tap_ms: 300, slop: 20. });
         let touch = crate::owner_state::CanvasTouch { id: 1, phase: ContactPhase::Down, position_physical: [600., 400.],
             time: InputTimestamp { event_ns: 1, receipt_ns: 1 }, route: ContactRoute::Direct };
         owner.send(OwnerMsg::Touch(vec![touch]));
         owner.turn();
-        assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { tap_ms: 500, slop: 20. });
+        assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { hold_ms: 400, double_tap_ms: 300, slop: 20. });
+
+        let updated = ctk_runtime::services::SystemSettings {
+            touch_slop_pt: Some(8.4),
+            drag_threshold: Some(20),
+            long_press_ms: Some(2500),
+            double_tap_ms: Some(320),
+            ..Default::default()
+        };
+        owner.send(OwnerMsg::SystemSettings(Arc::new(updated)));
+        for (epoch, scale, expected_slop) in [(10, 1.0, 8.4), (11, 2.0, 16.8), (12, 2.5, 21.0), (13, 3.0, 25.2)] {
+            owner.send(OwnerMsg::CanvasGeometry {
+                layout: Arc::new(ctk_runtime::state::ShellLayout {
+                    geometry_epoch: epoch,
+                    size: SurfaceSize::Logical([1200, 800]),
+                    scale,
+                    configured: true,
+                    ..Default::default()
+                }),
+            });
+            owner.turn();
+            let got = owner.session().touch_policy();
+            assert_eq!((got.hold_ms, got.double_tap_ms), (2500, 320));
+            assert!((got.slop - expected_slop).abs() < 1e-4, "8.4 pt * {scale} = {expected_slop}, got {}", got.slop);
+        }
     }
 
     #[test]

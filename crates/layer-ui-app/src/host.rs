@@ -2637,7 +2637,7 @@ impl WorkspaceHost {
         let scroll_before = self.live_scroll_offsets();
         let edge_event = event
             .with_phase(event.phase)
-            .with_slop(self.components.gesture_policy().slop)
+            .with_policy(self.components.gesture_policy())
             .with_double_click(self.components.double_click_policy());
         let mut win = dispatch_pointer_event(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,

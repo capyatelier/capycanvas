@@ -182,7 +182,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         (if tool == layer_engine::ToolKind::Finger { PICK_FINGER_PT } else { PICK_PRECISE_PT }) * self.document_per_logical_point()
     }
     pub(super) fn vector_tap_slop(&self) -> f64 {
-        f64::from(contact_gestures::Policy::logical(1.).slop) * self.document_per_logical_point()
+        f64::from(self.interaction.touch_policy.slop) * self.document_per_surface_pixel()
     }
     pub(super) fn vector_drag_threshold(&self) -> f64 {
         DRAG_THRESHOLD_PT * self.document_per_logical_point()

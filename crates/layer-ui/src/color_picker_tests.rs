@@ -33,7 +33,7 @@ fn picker_pointer(
     .unwrap()
 }
 fn picker_hold_frame(s: &mut UiSession<Recorder>) -> UiChange {
-    let due = 1 + u64::from(s.touch_policy().tap_ms) * 1_000_000;
+    let due = 1 + s.touch_policy().hold_ns();
     s.frame(due, due).unwrap()
 }
 fn picker_reply(s: &mut UiSession<Recorder>, rgba: [f32; 4]) {

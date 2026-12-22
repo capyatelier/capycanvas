@@ -4480,11 +4480,16 @@ mod tests {
         }
 
         fn send(&mut self, host: &mut WorkspaceHost, phase: ctk::PointerPhase, at: [f32; 2]) {
-            self.now += 400_000_000;
+            self.now += if phase == ctk::PointerPhase::Down { 400_000_000 } else { 100_000_000 };
             let event = ctk::PointerEvent::from_source(self.source, phase, at, self.viewport, self.now);
             self.actions.extend(gallery_actions(&host.dispatch_pointer(event).ops));
-            for settle in [50_000_000, 200_000_000, 350_000_000] {
-                let _ = host.build_scene(self.viewport, 1.0, Some(false), self.now + settle);
+            if phase == ctk::PointerPhase::Down {
+                let _ = host.build_scene(self.viewport, 1.0, Some(false), self.now + 10_000_000);
+            } else {
+                for settle in [50_000_000, 200_000_000, 350_000_000] {
+                    let _ = host.build_scene(self.viewport, 1.0, Some(false), self.now + settle);
+                }
+                self.now += 350_000_000;
             }
         }
     }

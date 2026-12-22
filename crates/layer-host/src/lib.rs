@@ -1768,7 +1768,7 @@ mod tests {
         while !host.startup.complete || host.frame_demand() != layer_render::FrameDemand::Wait {
             frame_step(&mut host, &clock, deadline);
         }
-        host.session.set_touch_policy(layer_ui::TouchPolicy { tap_ms: 2000, slop: 16. }).unwrap();
+        host.session.set_touch_policy(layer_ui::TouchPolicy { hold_ms: 2000, slop: 16., ..Default::default() }).unwrap();
         let row = host.session.state().layers.iter().find(|layer| layer.editing).unwrap().id;
         for id in [1, 2] {
             host.input(UiInput::LayerTouch { surface: 1, id, phase: ContactPhase::Down, position: [40., 40.], row: Some(row), time_ns: id }).unwrap();
@@ -4560,7 +4560,7 @@ mod tests {
         while !host.startup.canvas_ready { frame_step(&mut host, &clock, timeout); }
         for flags in [SampleFlags::INDIRECT_POINTER, SampleFlags::NONE] {
             let start = clock.get() + 1;
-            let due = start + u64::from(host.session.touch_policy().tap_ms) * 1_000_000;
+            let due = start + host.session.touch_policy().hold_ns();
             for (phase, time) in [(1., start), (3., due + 1)] {
                 let view_revision = host.session.state().camera.revision;
                 host.pointer_batch(PointerBatch {

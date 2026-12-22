@@ -28,6 +28,7 @@ pub(crate) struct LayerTouches {
     pub revision: u64,
     contacts: contact_gestures::Contacts,
     rows: [Option<u64>; 2],
+    latched_policy: Option<contact_gestures::Policy>,
 }
 
 impl LayerTouches {
@@ -35,28 +36,35 @@ impl LayerTouches {
         self.contacts.repeat_fingers() == 2 && self.rows[0] == self.rows[1] && self.contacts.decided().is_none() && self.contacts.repeat_pending()
     }
     pub(super) fn hold_deadline(&self) -> Option<u64> { self.contacts.repeat_deadline() }
-    pub(super) fn cancel(&mut self) { self.contacts.cancel(); }
+    pub(super) fn cancel(&mut self) { self.contacts.cancel(); self.latched_policy = None; }
     pub(super) fn advance(&mut self, now_ns: u64) -> Option<LayerGesture> {
         if self.pending() && self.contacts.advance(now_ns).is_some() { Some(LayerGesture::Contents(self.rows[0]?)) } else { None }
     }
     pub(super) fn contact(&mut self, input: &UiInput, epoch: u64, revision: u64, policy: TouchPolicy) -> (bool, Option<LayerGesture>) {
         use contact_gestures::Intent;
         let UiInput::LayerTouch { surface, id, phase, position, row, time_ns } = *input else { return (false, None); };
-        if phase == ContactPhase::Down && !self.contacts.active() { self.epoch = epoch; self.revision = revision; self.rows = [None; 2]; }
+        if phase == ContactPhase::Down && !self.contacts.active() {
+            self.epoch = epoch;
+            self.revision = revision;
+            self.rows = [None; 2];
+            self.latched_policy = Some(policy.into());
+        }
+        let active_policy = self.latched_policy.unwrap_or_else(|| policy.into());
         if !self.contacts.in_scope(surface, phase.into()) || (phase != ContactPhase::Down && self.contacts.contact_position(id).is_none()) {
             return (false, None);
         }
         if phase == ContactPhase::Down && let Some(slot) = self.rows.get_mut(self.contacts.repeat_fingers()) { *slot = row; }
         let eligible = self.epoch == epoch && (phase != ContactPhase::Down || row.is_some());
-        let intent = self.contacts.contact(id, phase.into(), Some(position), time_ns, policy.into(), eligible);
+        let intent = self.contacts.contact(id, phase.into(), Some(position), time_ns, active_policy, eligible);
         let action = match self.rows {
             [Some(first), Some(last)] if phase == ContactPhase::Up => {
-                let pair = self.contacts.released_pair(policy.into());
+                let pair = self.contacts.released_pair();
                 intent.or_else(|| pair.map(|_| Intent::Transform))
-                    .and_then(|kind| LayerGesture::recognized([first, last], kind, pair, policy.slop))
+                    .and_then(|kind| LayerGesture::recognized([first, last], kind, pair, active_policy.slop))
             }
             _ => None,
         };
+        if !self.contacts.active() { self.latched_policy = None; }
         (self.contacts.peak() >= 2, action)
     }
 }

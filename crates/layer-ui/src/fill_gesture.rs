@@ -445,7 +445,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         if let Some(gesture)=&mut self.region_tools.gesture
             && !gesture.released && !gesture.waiting && !gesture.dragging && gesture.hold.is_none() && gesture.tool!=ToolKind::Finger
             && (gesture.vector.is_some() || prepared==Some((gesture.transaction,gesture.revision)))
-            && self.region_tools.now_ns.saturating_sub(gesture.started)>=u64::from(self.interaction.touch_policy.tap_ms)*1_000_000
+            && self.region_tools.now_ns.saturating_sub(gesture.started)>=self.interaction.touch_policy.hold_ns()
             && let Some((line,active,_))=gesture.gap_view() {
             let fraction=if line {active as f32/4.}else{self.region_tools.tolerance};
             let span=if line {160.}else{200.};let anchor=gesture.point.x/scale;
@@ -507,7 +507,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             let tip=[gesture.point.x/scale,gesture.point.y/scale];
             let elapsed=self.region_tools.now_ns.saturating_sub(gesture.started);
             let ring=(!self.state.reduced_motion && gesture.hold.is_none() && !gesture.dragging && gesture.tool!=ToolKind::Finger && elapsed>=150_000_000)
-                .then(||((elapsed-150_000_000) as f64/(u64::from(self.interaction.touch_policy.tap_ms)*1_000_000).saturating_sub(150_000_000).max(1) as f64).min(1.) as f32);
+                .then(||((elapsed-150_000_000) as f64/self.interaction.touch_policy.hold_ns().saturating_sub(150_000_000).max(1) as f64).min(1.) as f32);
             let pill=gesture.hold.as_ref().map(|hold| {
                 let left=(hold.left-12.).max(0.);let right=(hold.right+12.).min(width);
                 let y=if tip[1]>=68. {tip[1]-68.}else{tip[1]+24.};

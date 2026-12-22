@@ -331,7 +331,7 @@ fn quick_pinch_preferences_leave_disabled_directions_as_navigation_on_every_host
 
 #[test]
 fn slow_pinches_and_outward_pinches_without_a_fitted_view_keep_navigation() {
-    for (outward, duration) in [(false, 500), (true, 80)] {
+    for (outward, duration) in [(false, 350), (true, 80)] {
         let mut s = painted_session();
         s.state.camera.rotate_to(0.7).unwrap();
         let zoom = s.state.camera.zoom;
@@ -378,13 +378,13 @@ fn held_fingers_repeat_history_and_release_never_adds_a_tap() {
         finger(&mut s, 10, ContactPhase::Down, [300., 400.], 0);
         let down = finger(&mut s, 11, ContactPhase::Down, [400., 400.], 10);
         assert!(down.change.canvas_wake && s.frame_demand() != layer_render::FrameDemand::Wait);
-        for time in [1_020_000_000, 1_509_999_999] { s.frame(time, time).unwrap(); }
+        for time in [1_020_000_000, 1_409_999_999] { s.frame(time, time).unwrap(); }
         assert_eq!(s.state.layers.len(), count);
         assert!(s.color_picker_overlay().is_none());
-        s.frame(1_510_000_000, 1_510_000_000).unwrap();
+        s.frame(1_410_000_000, 1_410_000_000).unwrap();
         assert_eq!(s.state.layers.len(), count - 1, "{platform:?}");
         assert!(s.color_picker_overlay().is_none());
-        s.frame(1_590_000_000, 1_590_000_000).unwrap();
+        s.frame(1_490_000_000, 1_490_000_000).unwrap();
         assert_eq!(s.state.layers.len(), count - 2);
         finger(&mut s, 10, ContactPhase::Up, [300., 400.], 700);
         finger(&mut s, 11, ContactPhase::Up, [400., 400.], 710);
@@ -394,7 +394,7 @@ fn held_fingers_repeat_history_and_release_never_adds_a_tap() {
         for id in 0..3 { finger(&mut s, 10 + id, ContactPhase::Down, [300. + id as f32 * 80., 400.], 1000 + id * 10); }
         s.frame(2_030_000_000, 2_030_000_000).unwrap();
         assert!(s.color_picker_overlay().is_none());
-        for time in [2_530_000_000, 2_610_000_000] { s.frame(time, time).unwrap(); }
+        for time in [2_430_000_000, 2_510_000_000] { s.frame(time, time).unwrap(); }
         for id in 0..3 { finger(&mut s, 10 + id, ContactPhase::Up, [300. + id as f32 * 80., 400.], 1700 + id * 10); }
         assert_live_artwork_eq(s.engine.document(), &painted);
     }
@@ -654,7 +654,7 @@ fn scrub_respects_layer_locks_and_native_touch_slop() {
     scrub_contacts(&mut s, ContactPhase::Up, [60., 0.], 400, 3);
     assert_eq!(s.engine.document(), &painted);
     layer(&mut s, LayerAction::Lock { id: 1, value: false });
-    s.set_touch_policy(TouchPolicy { tap_ms: 500, slop: 40. }).unwrap();
+    s.set_touch_policy(TouchPolicy { hold_ms: 400, slop: 40., ..Default::default() }).unwrap();
     let painted = s.engine.document().clone();
     for (start, span) in [(1000, 60.), (2000, 100.)] {
         scrub_contacts(&mut s, ContactPhase::Down, [0.; 2], start, 3);
@@ -946,12 +946,35 @@ fn buttons_and_keys_preserve_an_owned_stroke() {
 #[test]
 fn a_new_drawing_keeps_the_hosts_tap_timing() {
     let mut s = painted_session();
-    s.set_touch_policy(TouchPolicy { tap_ms: 900, slop: 24. }).unwrap();
+    s.set_touch_policy(TouchPolicy { hold_ms: 900, double_tap_ms: 300, slop: 24. }).unwrap();
     let mut next = painted_session();
     next.inherit_window_state(&s).unwrap();
     let painted = next.engine.document().clone();
     tap(&mut next, 2, 0, 700);
-    assert_ne!(next.engine.document().artwork.paint, painted.artwork.paint, "the host's long-press time still applies");
+    assert_eq!(next.engine.document().artwork.paint, painted.artwork.paint, "700ms chord tap exceeds 500ms chord window");
+    finger(&mut next, 10, ContactPhase::Down, [300., 400.], 1000);
+    finger(&mut next, 11, ContactPhase::Down, [400., 400.], 1010);
+    next.frame(2_909_999_999, 2_909_999_999).unwrap();
+    assert_eq!(next.engine.document().artwork.paint, painted.artwork.paint, "inherited 900ms hold does not fire at 899ms");
+    next.frame(2_910_000_000, 2_910_000_000).unwrap();
+    assert_ne!(next.engine.document().artwork.paint, painted.artwork.paint, "inherited 900ms hold fires at 900ms");
+
+    let mut a11y = painted_session();
+    let policy = TouchPolicy { hold_ms: 2500, double_tap_ms: 300, slop: 24. };
+    a11y.set_touch_policy(policy).unwrap();
+    let painted_a11y = a11y.engine.document().clone();
+    finger(&mut a11y, 1, ContactPhase::Down, [300., 400.], 0);
+    finger(&mut a11y, 2, ContactPhase::Down, [400., 400.], 10);
+    a11y.set_touch_policy(TouchPolicy { hold_ms: 200, double_tap_ms: 300, slop: 4. }).unwrap();
+    a11y.frame(2_000_000_000, 2_000_000_000).unwrap();
+    assert_eq!(a11y.engine.document().artwork.paint, painted_a11y.artwork.paint, "in-flight hold latches starting 2500ms policy");
+    a11y.frame(3_510_000_000, 3_510_000_000).unwrap();
+    assert_ne!(a11y.engine.document().artwork.paint, painted_a11y.artwork.paint, "latched 2500ms hold fires at 2500ms");
+    let round_trip: TouchPolicy = serde_json::from_str(r#"{"tap_ms":650,"slop":12.0}"#).unwrap();
+    assert_eq!(round_trip, TouchPolicy { hold_ms: 650, double_tap_ms: 300, slop: 12.0 });
+    let json = serde_json::to_value(round_trip).unwrap();
+    assert_eq!(json["tap_ms"], 650);
+    assert_eq!(json["slop"], 12.0);
 }
 
 #[test]
@@ -1348,8 +1371,7 @@ fn held_fingers_wait_for_their_repeat_deadline_and_a_hidden_window_waits() {
     s.frame(1_020_000_000, 1_020_000_000).unwrap();
     let demand = s.frame_demand();
     let layer_render::FrameDemand::WaitUntil(deadline) = demand else { panic!("held fingers must wait for their repeat, not poll: {demand:?}") };
-    let remaining = deadline.saturating_duration_since(web_time::Instant::now());
-    assert!(remaining > std::time::Duration::from_millis(400) && remaining <= std::time::Duration::from_millis(500), "{remaining:?}");
+    assert_eq!(s.clock_deadline_ns(deadline, 1_020_000_000), 1_410_000_000);
     s.set_window_hidden(true);
     assert_eq!(s.frame_demand(), layer_render::FrameDemand::Wait);
     s.set_window_hidden(false);
@@ -1364,13 +1386,13 @@ fn device_contact_deadlines_survive_delayed_delivery_and_first_lift_disarms_repe
     let count = s.state.layers.len();
     finger(&mut s, 1, ContactPhase::Down, [300., 400.], 0);
     finger(&mut s, 2, ContactPhase::Down, [400., 400.], 10);
-    s.frame(1_509_999_999, 1_509_999_999).unwrap();
+    s.frame(1_409_999_999, 1_409_999_999).unwrap();
     assert_eq!(s.state.layers.len(), count);
-    s.frame(1_510_000_000, 1_510_000_000).unwrap();
+    s.frame(1_410_000_000, 1_410_000_000).unwrap();
     assert_eq!(s.state.layers.len(), count - 1, "a delayed first frame must respect the second device Down");
-    finger(&mut s, 1, ContactPhase::Up, [300., 400.], 520);
-    s.frame(1_740_000_000, 1_740_000_000).unwrap();
-    finger(&mut s, 2, ContactPhase::Up, [400., 400.], 750);
+    finger(&mut s, 1, ContactPhase::Up, [300., 400.], 420);
+    s.frame(1_640_000_000, 1_640_000_000).unwrap();
+    finger(&mut s, 2, ContactPhase::Up, [400., 400.], 650);
     assert_eq!(s.state.layers.len(), count - 1, "only one member remains after the first release");
 }
 
@@ -1422,7 +1444,7 @@ fn every_finger_order_selects_only_the_actions_for_a_real_overlap() {
 fn tap_slop_keeps_the_live_camera_still_and_exact_boundary_excludes_history() {
     for displacement in [15., 16., 17.] {
         let mut s = painted_session();
-        s.set_touch_policy(TouchPolicy { tap_ms: 500, slop: 16. }).unwrap();
+        s.set_touch_policy(TouchPolicy { hold_ms: 400, slop: 16., ..Default::default() }).unwrap();
         s.gesture([300., 300.], [400., 370.], 1.4, 0.5).unwrap();
         let camera = s.state.camera.clone();
         let checkpoint = s.engine.checkpoint();

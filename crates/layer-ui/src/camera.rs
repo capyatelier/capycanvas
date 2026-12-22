@@ -418,21 +418,35 @@ pub struct TouchGesture {
     pub(crate) contacts: contact_gestures::Contacts,
     rotation: layer_core::RotationSnap,
     navigation: Navigation,
+    latched_policy: Option<contact_gestures::Policy>,
 }
 impl TouchGesture {
     pub fn is_active(&self) -> bool { self.navigation == Navigation::Active && self.contacts.active() }
-    pub fn clear(&mut self) { self.contacts.clear(); self.navigation = Navigation::Available; self.reset_rotation(); }
+    pub fn clear(&mut self) {
+        self.contacts.clear();
+        self.navigation = Navigation::Available;
+        self.latched_policy = None;
+        self.reset_rotation();
+    }
     pub(crate) fn cancel_navigation(&mut self) {
         self.contacts.cancel();
         self.navigation = Navigation::Blocked;
+        self.latched_policy = None;
         self.reset_rotation();
     }
     pub(crate) fn reset_rotation(&mut self) { self.rotation.reset(); }
     pub(crate) fn sample(&mut self, id: u64, phase: crate::ContactPhase, position: [f32;2], time_ns: u64, policy: crate::TouchPolicy, eligible: bool) -> Option<contact_gestures::Intent> {
-        if !self.contacts.active() { self.navigation = Navigation::Available; }
+        if !self.contacts.active() {
+            self.navigation = Navigation::Available;
+            self.latched_policy = Some(policy.into());
+        }
+        let active_policy = self.latched_policy.unwrap_or_else(|| policy.into());
         if phase != crate::ContactPhase::Move { self.reset_rotation(); }
-        let intent = self.contacts.contact(id, phase.into(), Some(position), time_ns, policy.into(), eligible);
-        if !self.contacts.active() { self.navigation = Navigation::Available; }
+        let intent = self.contacts.contact(id, phase.into(), Some(position), time_ns, active_policy, eligible);
+        if !self.contacts.active() {
+            self.navigation = Navigation::Available;
+            self.latched_policy = None;
+        }
         intent
     }
     pub(crate) fn apply(&mut self, camera: &mut Camera, single_pan: bool, settings: &crate::Settings) -> Option<[f32; 2]> {

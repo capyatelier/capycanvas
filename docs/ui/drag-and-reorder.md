@@ -31,9 +31,11 @@ drag. Waiting alone does not move anything or create an undo entry. Use native
 long-press timing and slop where available; a larger distance threshold is not a
 substitute for a hold.
 
-Windows uses its DPI-aware mouse drag rectangle, native drag recognition for pen,
-and native manipulation recognition for touch. Tab selection remains available
-until that input admits a drag; mouse drag-distance metrics do not define pen tap tolerance.
+Shared Rust resolves one logical touch slop and long-press time per host
+(Android `ViewConfiguration` when present, Linux portal drag threshold when
+present, otherwise 8 pt and 400 ms) and drives tap, hold and drag admission
+across desktop, web and mobile shells. Tab selection remains available until
+input admits a drag.
 
 Saved palette color tiles are an explicit exception: they reorder immediately
 after native movement slop with every device. A short tap selects the color;
@@ -215,11 +217,13 @@ sheet keep their own scrolling and row swipes.
 
 ## Shared behavior and scope
 
-Native frontends recognize the device, hold, movement slop, and capture. Shared
-Rust remains responsible for allowed moves, docking/tab decisions, drop queries,
-workspace publication, cancellation, and history. Do not add host-specific drop
-rules or full model refreshes to implement the pickup delay. The optimized
-`workspace_update()` contract remains the workspace motion path.
+Platform shells forward native pointer input and optional platform timing and
+slop settings; shared Rust (`contact-gestures` and `ctk`) recognizes holds,
+movement slop and capture, and remains responsible for allowed moves,
+docking/tab decisions, drop queries, workspace publication, cancellation, and
+history. Do not add host-specific drop rules or full model refreshes to
+implement the pickup delay. The optimized `workspace_update()` contract remains
+the workspace motion path.
 
 Collapsed-column dividers create a new group using a shared drop area with total
 height one third of a tile (12 logical pixels for a 36px tile), centered on the

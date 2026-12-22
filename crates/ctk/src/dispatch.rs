@@ -95,7 +95,7 @@ pub struct PointerEvent {
     pub device_ns: u64,
     pub gesture: Option<contact_gestures::Intent>,
     pub now_ns: u64,
-    slop: f32,
+    pub policy: contact_gestures::Policy,
     pub double_click: DoubleClickPolicy,
     window_leave: bool,
     activation: Option<Activation>,
@@ -169,7 +169,7 @@ impl PointerEvent {
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false, primary_modifier: crate::text_edit::PrimaryModifier::Control },
             press_grant: Cell::new(None),
             device_ns: now_ns, gesture: None,
-            now_ns, slop: contact_gestures::Policy::logical(1.).slop,
+            now_ns, policy: contact_gestures::Policy::logical(1.),
             double_click: DoubleClickPolicy { interval_ns: DEFAULT_DOUBLE_CLICK_NS, distance: DEFAULT_DOUBLE_CLICK_DIST },
             window_leave: false, activation: None, container: None, click_count: 0,
         }
@@ -216,16 +216,18 @@ impl PointerEvent {
     pub fn drag_axis(&self, origin: [f32; 2]) -> Option<contact_gestures::Axis> {
         match (self.gesture, self.source) {
             (Some(contact_gestures::Intent::Drag(axis)), _) => Some(axis),
-            (None, PointerSource::Mouse { .. }) => contact_gestures::Axis::motion(origin, self.pos, self.slop),
+            (None, PointerSource::Mouse { .. }) => contact_gestures::Axis::motion(origin, self.pos, self.policy.slop),
             _ => None,
         }
     }
 
-    pub const fn slop(&self) -> f32 { self.slop }
+    pub const fn slop(&self) -> f32 { self.policy.slop }
 
-    pub fn moved_past(&self, origin: [f32; 2]) -> bool { contact_gestures::Axis::motion(origin, self.pos, self.slop).is_some() }
+    pub fn moved_past(&self, origin: [f32; 2]) -> bool { contact_gestures::Axis::motion(origin, self.pos, self.policy.slop).is_some() }
 
-    pub const fn with_slop(mut self, slop: f32) -> Self { self.slop = slop; self }
+    pub const fn with_slop(mut self, slop: f32) -> Self { self.policy.slop = slop; self }
+
+    pub const fn with_policy(mut self, policy: contact_gestures::Policy) -> Self { self.policy = policy; self }
 
     pub const fn with_device_ns(mut self, device_ns: u64) -> Self { self.device_ns = device_ns; self }
 
@@ -283,7 +285,7 @@ impl PointerEvent {
             modifiers: self.modifiers,
             press_grant: Cell::new(None),
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
-            slop: self.slop, double_click: self.double_click, window_leave: false, activation: None, container: None, click_count: 0,
+            policy: self.policy, double_click: self.double_click, window_leave: false, activation: None, container: None, click_count: 0,
         }
     }
 }

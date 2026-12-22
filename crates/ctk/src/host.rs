@@ -1007,7 +1007,7 @@ where
         }
         PointerAdmission::Allow => {}
     }
-    let event = event.with_double_click(components.double_click_policy());
+    let event = event.with_policy(components.gesture_policy()).with_double_click(components.double_click_policy());
     let lane = ContactLane::of(event.source);
     let preserve_pointer_chrome = components.is_background_touch(&event);
     let down = event.phase == PointerPhase::Down;

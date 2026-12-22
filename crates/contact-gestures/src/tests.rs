@@ -15,15 +15,15 @@ fn membership_uses_measured_positions_and_only_known_terminal_contacts() {
     assert!(contacts.only(2));
     assert_eq!(contacts.repeat_deadline(), None);
     assert_eq!(contacts.contact(2, Phase::Up, None, 6, policy, true), Some(Intent::Tap(2)));
-    assert!(contacts.released_pair(policy).is_some());
+    assert!(contacts.released_pair().is_some());
     assert_eq!(contacts.contact(2, Phase::Up, None, 7, policy, true), None);
-    assert!(contacts.released_pair(policy).is_none());
+    assert!(contacts.released_pair().is_none());
 }
 
 #[test]
 fn coalesced_downs_use_the_latest_device_down_to_arm_a_hold_and_lifting_stops_it() {
     let mut contacts = Contacts::default();
-    let policy = Policy { tap_ms: 200, slop: 5. };
+    let policy = Policy { hold_ms: 200, double_tap_ms: 300, slop: 5. };
     contacts.contact(1, Phase::Down, Some([0., 0.]), 40_000_000, policy, true);
     contacts.contact(2, Phase::Down, Some([20., 0.]), 20_000_000, policy, true);
     assert_eq!(contacts.repeat_deadline(), Some(240_000_000));
@@ -76,7 +76,7 @@ fn repeated_touch_streams_do_not_allocate_on_contact_samples() {
 #[test]
 fn a_contact_joins_a_chord_only_while_the_recognizer_can_still_make_one() {
     const T0: u64 = 1_000_000_000;
-    let policy = Policy { tap_ms: 200, slop: 5. };
+    let policy = Policy { hold_ms: 200, double_tap_ms: 300, slop: 5. };
     let pressed = || {
         let mut contacts = Contacts::default();
         contacts.contact(1, Phase::Down, Some([0., 0.]), T0, policy, true);
@@ -84,24 +84,24 @@ fn a_contact_joins_a_chord_only_while_the_recognizer_can_still_make_one() {
     };
 
     let mut quick = pressed();
-    assert_eq!(quick.joinable_at(T0 + 150_000_000, policy), Joinable::AnyChord);
-    quick.contact(2, Phase::Down, Some([40., 0.]), T0 + 150_000_000, policy, true);
-    quick.contact(1, Phase::Up, None, T0 + 160_000_000, policy, true);
-    assert_eq!(quick.contact(2, Phase::Up, None, T0 + 170_000_000, policy, true), Some(Intent::Tap(2)));
+    assert_eq!(quick.joinable_at(T0 + 300_000_000), Joinable::AnyChord);
+    quick.contact(2, Phase::Down, Some([40., 0.]), T0 + 300_000_000, policy, true);
+    quick.contact(1, Phase::Up, None, T0 + 310_000_000, policy, true);
+    assert_eq!(quick.contact(2, Phase::Up, None, T0 + 320_000_000, policy, true), Some(Intent::Tap(2)));
 
     let mut late = pressed();
-    assert_eq!(late.joinable_at(T0 + 300_000_000, policy), Joinable::Transform);
-    late.contact(2, Phase::Down, Some([40., 0.]), T0 + 300_000_000, policy, true);
-    assert_eq!(late.contact(2, Phase::Move, Some([80., 0.]), T0 + 310_000_000, policy, true), Some(Intent::Transform));
+    assert_eq!(late.joinable_at(T0 + 501_000_000), Joinable::Transform);
+    late.contact(2, Phase::Down, Some([40., 0.]), T0 + 501_000_000, policy, true);
+    assert_eq!(late.contact(2, Phase::Move, Some([80., 0.]), T0 + 510_000_000, policy, true), Some(Intent::Transform));
 
     let mut dragged = pressed();
     dragged.contact(1, Phase::Move, Some([20., 0.]), T0 + 10_000_000, policy, true);
-    assert_eq!(dragged.joinable_at(T0 + 20_000_000, policy), Joinable::Nothing);
+    assert_eq!(dragged.joinable_at(T0 + 20_000_000), Joinable::Nothing);
 
     let mut held = pressed();
     assert_eq!(held.advance(T0 + 200_000_000), Some(Intent::Hold));
-    assert_eq!(held.joinable_at(T0 + 210_000_000, policy), Joinable::Nothing);
-    assert_eq!(Contacts::default().joinable_at(0, policy), Joinable::Nothing);
+    assert_eq!(held.joinable_at(T0 + 210_000_000), Joinable::Nothing);
+    assert_eq!(Contacts::default().joinable_at(0), Joinable::Nothing);
 }
 
 #[test]
@@ -133,11 +133,31 @@ fn control_motion_keeps_hold_and_long_tap_inside_bounds_and_keeps_scroll_watch_a
     let mut rebased = Contacts::default();
     rebased.contact_control(1, Phase::Down, Some([10., 10.]), 1_000, policy, ControlMotion::Eligible);
     rebased.contact_control(1, Phase::Move, Some([22., 10.]), 20_000_000, policy, ControlMotion::Eligible);
-    assert_eq!(rebased.advance(500_001_000), Some(Intent::Hold));
+    assert_eq!(rebased.advance(400_001_000), Some(Intent::Hold));
     rebased.rebase_origin(1, [22., 10.]);
     assert!(!rebased.moved());
-    rebased.contact_control(1, Phase::Move, Some([25., 10.]), 520_000_000, policy, ControlMotion::Eligible);
+    rebased.contact_control(1, Phase::Move, Some([25., 10.]), 420_000_000, policy, ControlMotion::Eligible);
     assert!(!rebased.moved(), "3pt jitter from rebased hold origin must not move");
-    rebased.contact_control(1, Phase::Move, Some([30., 10.]), 540_000_000, policy, ControlMotion::Eligible);
+    rebased.contact_control(1, Phase::Move, Some([30., 10.]), 440_000_000, policy, ControlMotion::Eligible);
     assert!(rebased.moved(), "8pt move from rebased hold origin lifts");
+}
+
+#[test]
+fn default_hold_is_400ms_and_chord_window_stays_500ms() {
+    let policy = Policy::logical(1.);
+    let mut held = Contacts::default();
+    held.contact(1, Phase::Down, Some([10., 10.]), 1_000_000, policy, true);
+    assert_eq!(held.repeat_deadline(), Some(401_000_000));
+    assert_eq!(held.advance(400_999_999), None);
+    assert_eq!(held.advance(401_000_000), Some(Intent::Hold));
+
+    let resolved = Policy::resolve(Some(8.4), Some(20), Some(2500), Some(320), 1.0);
+    assert_eq!(resolved, Policy { hold_ms: 2500, double_tap_ms: 320, slop: 8.4 });
+    assert!((resolved.scaled(2.5).slop - 21.0).abs() < 1e-4);
+
+    let portal = Policy::resolve(None, Some(14), None, Some(39), 2.0);
+    assert_eq!(portal, Policy { hold_ms: DEFAULT_HOLD_MS, double_tap_ms: DEFAULT_DOUBLE_TAP_MS, slop: 28.0 });
+
+    let invalid = Policy::resolve(Some(f32::NAN), Some(0), Some(0), Some(0), 0.0);
+    assert_eq!(invalid, Policy::logical(1.0));
 }

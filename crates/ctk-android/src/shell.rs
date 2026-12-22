@@ -362,6 +362,7 @@ impl ShellState {
                     self.route_input(RouterInput::Drop(input));
                 }
                 ShellEvent::Locales => self.services.locales_changed(),
+                ShellEvent::TouchSettings => self.services.touch_settings_changed(),
                 ShellEvent::Focus(focused) => {
                     let state = crate::lifecycle::presented(self.activity, self.view.visible);
                     self.window_focus.publish_focus(focused, state, &self.ui_tx);

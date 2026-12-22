@@ -6183,3 +6183,25 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
         assert_eq!((rule_mouse.interval_ns, rule_mouse.distance), (DEFAULT_DOUBLE_CLICK_NS, 8.0));
     }
 }
+
+#[test]
+fn slider_precision_uses_resolved_hold_and_device_time() {
+    use crate::component::SliderPrecision;
+    let ms = 1_000_000u64;
+    let track = Rect::new(0.0, 0.0, 100.0, 20.0);
+    let policy = contact_gestures::Policy { hold_ms: 250, double_tap_ms: 300, slop: 8.0 };
+    let down = PointerEvent::touch(1, PointerPhase::Down, [50.0, 10.0], [200.0, 100.0], 1_000 * ms)
+        .with_device_ns(100 * ms)
+        .with_policy(policy);
+    let mut precision = SliderPrecision::new(&down, 0.5);
+    let before = PointerEvent::touch(1, PointerPhase::Move, [52.0, 10.0], [200.0, 100.0], 2_000 * ms)
+        .with_device_ns(349 * ms)
+        .with_policy(contact_gestures::Policy::logical(1.0));
+    let mapped_before = precision.mapped_pos(&before, track, false);
+    assert!((mapped_before[0] - 52.0).abs() < 1e-4, "must use device_ns (< 250ms), not now_ns");
+    let at = PointerEvent::touch(1, PointerPhase::Move, [60.0, 10.0], [200.0, 100.0], 2_001 * ms)
+        .with_device_ns(350 * ms)
+        .with_policy(contact_gestures::Policy::logical(1.0));
+    let mapped_at = precision.mapped_pos(&at, track, false);
+    assert!((mapped_at[0] - 54.0).abs() < 1e-4, "latched 250ms device hold activates 0.25x gain");
+}

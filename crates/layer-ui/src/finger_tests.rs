@@ -182,7 +182,7 @@ fn finger_hold_withdraws_the_stroke_before_starting_the_picker() {
                 let checkpoint = s.engine.checkpoint();
                 finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
                 if rendered { finger_frames(&mut s, 12); }
-                let due = 1_010_000_000 + u64::from(s.touch_policy().tap_ms) * 1_000_000;
+                let due = 1_010_000_000 + s.touch_policy().hold_ns();
                 s.frame(due - 1, due - 1).unwrap();
                 assert!(s.color_picker_overlay().is_none());
                 let change = s.frame(due, due).unwrap();
@@ -209,7 +209,7 @@ fn withdrawn_finger_raw_samples_cannot_operate_the_held_picker() {
             surface_position: Point { x: position[0], y: position[1] }, ..event(&s, 1, PenPhase::Down, 1.) };
         assert!(s.input(pointer_input(1, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, position, raw.timestamp_ns)).unwrap().paint);
         if delivered { s.pen(raw); finger_frames(&mut s, 12); }
-        let due = raw.timestamp_ns + u64::from(s.touch_policy().tap_ms) * 1_000_000;
+        let due = raw.timestamp_ns + s.touch_policy().hold_ns();
         assert_eq!(s.frame(due, due).unwrap().cancel_finger, Some(1));
         assert!(s.color_picker_overlay().is_some());
         for phase in [PenPhase::Move, PenPhase::Up, PenPhase::Cancel] {
@@ -704,7 +704,7 @@ fn a_held_finger_wakes_at_its_clock_deadline_however_far_the_clock_ran_without_f
     s.state.settings.finger_drawing = FingerDrawing::Off;
     finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
     finger_frames(&mut s, 12);
-    let due = 1_010_000_000 + u64::from(s.touch_policy().tap_ms) * 1_000_000;
+    let due = 1_010_000_000 + s.touch_policy().hold_ns();
     let layer_render::FrameDemand::WaitUntil(deadline) = s.ui_demand() else { panic!("a held finger waits for its hold deadline") };
     for now_ns in [1_015_000_000, due, due + 1_000_000_000] {
         assert_eq!(s.clock_deadline_ns(deadline, now_ns), due);
@@ -717,7 +717,7 @@ fn a_finger_sample_past_its_hold_deadline_holds_before_the_timer_frame_runs() {
     s.state.settings.finger_drawing = FingerDrawing::Off;
     finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
     finger_frames(&mut s, 12);
-    let due_ms = 10 + u64::from(s.touch_policy().tap_ms);
+    let due_ms = 10 + u64::from(s.touch_policy().hold_ms);
     finger_sample(&mut s, 1, ContactPhase::Move, [251., 300.], due_ms - 1);
     assert!(s.color_picker_overlay().is_none());
     finger_sample(&mut s, 1, ContactPhase::Move, [251., 301.], due_ms + 50);

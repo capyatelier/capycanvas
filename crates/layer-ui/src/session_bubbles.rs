@@ -2,7 +2,6 @@ use super::*;
 use crate::bubbles::{Desk, Shape, bead_scroll_limit, bead_travel};
 use layer_core::BrushSnapshot;
 
-const TAP_SLOP: f32 = 8.;
 const EDGE_DISMISS_DISTANCE: f32 = 8.;
 
 #[derive(Clone, Copy, Debug)]
@@ -1267,7 +1266,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             ContactPhase::Move => {
                 let Some(mut contact) = self.bubble_state.beads.filter(|c| c.id == id) else { return Ok(UiChange::default()) };
-                contact.moved |= (position[0] - contact.start[0]).hypot(position[1] - contact.start[1]) > TAP_SLOP;
+                let slop = self.interaction.touch_policy.slop / self.surface_scale();
+                contact.moved |= (position[0] - contact.start[0]).hypot(position[1] - contact.start[1]) > slop;
                 let mut regions = 0;
                 if let (true, Some(strip)) = (contact.moved, contact.strip) {
                     let limit = bead_scroll_limit(strip, size, if strip == BeadStrip::Recent { recent } else { swatches });

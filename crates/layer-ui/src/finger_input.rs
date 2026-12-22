@@ -125,7 +125,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     self.edge_swipe(id, phase, position);
                     if let Some(contact) = self.finger.contact.as_ref().filter(|contact| contact.id != id) {
-                        if time_ns.saturating_sub(contact.time_ns) <= u64::from(self.interaction.touch_policy.tap_ms) * 1_000_000 {
+                        if self.touch.contacts.decided() != Some(crate::interaction::TouchGesture::Hold)
+                            && time_ns.saturating_sub(contact.time_ns) <= contact_gestures::CHORD_NS
+                        {
                             self.withdraw_finger(reply)?;
                         } else {
                             self.finger.rejected.insert(id);

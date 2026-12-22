@@ -87,30 +87,57 @@ impl ScrollAmount {
     }
 }
 
+fn default_hold_ms() -> u32 { contact_gestures::DEFAULT_HOLD_MS }
+fn default_double_tap_ms() -> u32 { contact_gestures::DEFAULT_DOUBLE_TAP_MS }
+fn default_slop() -> f32 { contact_gestures::DEFAULT_SLOP }
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TouchPolicy {
-    pub tap_ms: u32,
+    #[serde(rename = "tap_ms", default = "default_hold_ms")]
+    pub hold_ms: u32,
+    #[serde(default = "default_double_tap_ms")]
+    pub double_tap_ms: u32,
+    #[serde(default = "default_slop")]
     pub slop: f32,
 }
 impl Default for TouchPolicy {
     fn default() -> Self {
-        Self { tap_ms: 500, slop: 16.0 }
+        Self::from(contact_gestures::Policy::logical(1.0))
     }
 }
 
 pub(crate) use contact_gestures::{Contacts as TouchGestures, Intent as TouchGesture};
 impl TouchPolicy {
     pub fn logical(scale: f32) -> Self {
-        let policy = contact_gestures::Policy::logical(scale);
-        Self { slop: policy.slop, tap_ms: policy.tap_ms }
+        Self::from(contact_gestures::Policy::logical(scale))
     }
     pub fn system(long_press_ms: Option<u32>, drag_threshold: Option<u32>, scale: f32) -> Self {
-        let policy = contact_gestures::Policy::system(long_press_ms, drag_threshold, scale);
-        Self { slop: policy.slop, tap_ms: policy.tap_ms }
+        Self::from(contact_gestures::Policy::system(long_press_ms, drag_threshold, scale))
+    }
+    pub fn resolve(
+        touch_slop_pt: Option<f32>,
+        drag_threshold: Option<u32>,
+        long_press_ms: Option<u32>,
+        double_tap_ms: Option<u32>,
+        scale: f32,
+    ) -> Self {
+        Self::from(contact_gestures::Policy::resolve(touch_slop_pt, drag_threshold, long_press_ms, double_tap_ms, scale))
+    }
+    pub fn scaled(self, scale: f32) -> Self {
+        Self::from(contact_gestures::Policy::from(self).scaled(scale))
+    }
+    pub const fn hold_ns(self) -> u64 { self.hold_ms as u64 * 1_000_000 }
+    pub const fn double_tap_ns(self) -> u64 { self.double_tap_ms as u64 * 1_000_000 }
+}
+impl From<contact_gestures::Policy> for TouchPolicy {
+    fn from(policy: contact_gestures::Policy) -> Self {
+        Self { hold_ms: policy.hold_ms, double_tap_ms: policy.double_tap_ms, slop: policy.slop }
     }
 }
 impl From<TouchPolicy> for contact_gestures::Policy {
-    fn from(policy: TouchPolicy) -> Self { Self { tap_ms: policy.tap_ms, slop: policy.slop } }
+    fn from(policy: TouchPolicy) -> Self {
+        Self { hold_ms: policy.hold_ms, double_tap_ms: policy.double_tap_ms, slop: policy.slop }
+    }
 }
 impl From<ContactPhase> for contact_gestures::Phase {
     fn from(phase: ContactPhase) -> Self { match phase {

@@ -1284,7 +1284,7 @@ impl<C: Component> Components<C> {
         event: PointerEvent, hit: Option<ComponentHit<C>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
-        let event = event.with_slop(self.gesture_policy.slop).with_double_click(self.double_click);
+        let event = event.with_policy(self.gesture_policy).with_double_click(self.double_click);
         let is_down = event.phase == PointerPhase::Down;
         let prev_focused = self.focus.focused();
         let prev_takes_text = self.focus.focused_takes_text();
@@ -1794,6 +1794,7 @@ pub struct SliderHit<'a, Id, Meta> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SliderPrecision {
     start_ns: u64,
+    hold_ns: u64,
     base_pos: [f32; 2],
     base_fill: f32,
     last_pos: [f32; 2],
@@ -1806,7 +1807,7 @@ pub(crate) struct SliderPrecision {
 impl SliderPrecision {
     pub(crate) fn new(event: &PointerEvent, fill: f32) -> Self {
         Self {
-            start_ns: event.now_ns, base_pos: event.pos, base_fill: fill,
+            start_ns: event.device_ns, hold_ns: event.policy.hold_ns(), base_pos: event.pos, base_fill: fill,
             last_pos: event.pos, last_fill: fill, held: false,
             pending: true, gain: if event.modifiers.shift { 0.25 } else { 1.0 },
         }
@@ -1814,7 +1815,7 @@ impl SliderPrecision {
 
     pub(crate) fn mapped_pos(&mut self, event: &PointerEvent, track: Rect, vertical: bool) -> [f32; 2] {
         if self.pending {
-            if event.now_ns.saturating_sub(self.start_ns) >= crate::pointer::LONG_PRESS_NS {
+            if event.device_ns.saturating_sub(self.start_ns) >= self.hold_ns {
                 self.held = true;
                 self.pending = false;
             } else if event.moved_past(self.base_pos) {

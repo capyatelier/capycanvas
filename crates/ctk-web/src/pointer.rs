@@ -1168,5 +1168,29 @@ mod tests {
         assert_eq!(prompt_up_s[0].event_ns - delayed_down_s[0].event_ns, 501_000_000);
         let (lp, taps) = dispatch_samples(delayed_down_s.into_iter().chain(prompt_up_s).collect());
         assert_eq!((lp, taps), (1, 0));
+
+        let android_down = RawWebPointerEvent {
+            kind: WebPointerKind::Down,
+            sample: raw_sample(4, "touch", [100.0, 100.0], 1, 0.5, 20_000.0),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(20_250.0).unwrap(),
+        };
+        let android_up = RawWebPointerEvent {
+            kind: WebPointerKind::Up,
+            sample: raw_sample(4, "touch", [100.0, 100.0], 0, 0.0, 20_401.0),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(20_401.0).unwrap(),
+        };
+        let android_down_s = norm.normalize_touch(&android_down);
+        let android_up_s = norm.normalize_touch(&android_up);
+        assert_eq!(android_up_s[0].event_ns - android_down_s[0].event_ns, 401_000_000);
+        let (lp, taps) = dispatch_samples(android_down_s.into_iter().chain(android_up_s).collect());
+        assert_eq!((lp, taps), (1, 0));
     }
 }

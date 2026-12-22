@@ -1136,7 +1136,7 @@ impl<M, A> PopupStack<M, A> {
                 let mut contacts = Contacts::default();
                 contacts.contact(0, Phase::Down, Some(world), device_ns, policy, true);
                 let hold_due_ns = if target.is_some_and(|target| target.has_tooltip) {
-                    Some(now_ns.saturating_add(policy.tap_ns()))
+                    Some(now_ns.saturating_add(policy.hold_ns()))
                 } else {
                     contacts.decline_hold();
                     None
@@ -2729,10 +2729,10 @@ mod tests {
         let policy = Policy::logical(1.0);
         let finger = PointerSource::Touch { id: 5 };
         assert_eq!(stack.touch_menu(finger, PointerPhase::Down, p0, 2_000_000_000, 2_000_000_000, policy), None);
-        assert_eq!(stack.next_timer_ns(), Some(2_000_000_000 + policy.tap_ns()));
-        assert!(stack.tick_tooltip(2_000_000_000 + policy.tap_ns(), &tip_style));
+        assert_eq!(stack.next_timer_ns(), Some(2_000_000_000 + policy.hold_ns()));
+        assert!(stack.tick_tooltip(2_000_000_000 + policy.hold_ns(), &tip_style));
         assert!(matches!(&stack.tooltip().unwrap().kind, PopupKind::Tooltip(c) if c.title.as_deref() == Some("Stamp")));
-        assert_eq!(stack.touch_menu(finger, PointerPhase::Up, p0, 2_000_000_000 + policy.tap_ns() + 50_000_000, 2_000_000_000 + policy.tap_ns() + 50_000_000, policy), None);
+        assert_eq!(stack.touch_menu(finger, PointerPhase::Up, p0, 2_000_000_000 + policy.hold_ns() + 50_000_000, 2_000_000_000 + policy.hold_ns() + 50_000_000, policy), None);
         assert!(stack.tooltip().is_some());
         assert!(stack.top_menu().is_some());
 
