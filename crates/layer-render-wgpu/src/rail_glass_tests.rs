@@ -228,6 +228,122 @@ fn rail_glass_cpu_region_rotation_and_midpoint_quad_split() {
 }
 
 #[test]
+fn rail_glass_cpu_landscape_side_by_side_and_portrait_stacked_cover_whole_rails() {
+    let half_across = layer_render::BRUSH_THUMB_SHAPE.across * 0.5;
+    let half_along = layer_render::BRUSH_THUMB_SHAPE.along * 0.5;
+    let rot_bounds = |[x0, y0, x1, y1]: [f32; 4], turns: u32, [w, h]: [f32; 2]| -> [f32; 4] {
+        match turns % 4 {
+            1 => [h - y1, x0, h - y0, x1],
+            2 => [w - x1, h - y1, w - x0, h - y0],
+            3 => [y0, w - x1, y1, w - x0],
+            _ => [x0, y0, x1, y1],
+        }
+    };
+    let check_pair = |label: &str, pair: [BackdropRegion; 2], logical: [u32; 2], expect_vertical_split: bool| {
+        let size = logical.map(|v| v as f32);
+        for turns in 0..4u32 {
+            let groups = compute_rail_groups(&pair, logical, turns);
+            assert_eq!(groups.len(), 1, "{label} turns={turns}");
+            let quads = &groups[0].quads;
+            assert_eq!(quads.len(), 2, "{label} turns={turns}");
+            let [q0, q1] = [quads[0].1, quads[1].1];
+            let overlap_x = (q0[0] + q0[2]).min(q1[0] + q1[2]) - q0[0].max(q1[0]);
+            let overlap_y = (q0[1] + q0[3]).min(q1[1] + q1[3]) - q0[1].max(q1[1]);
+            assert!(
+                overlap_x <= 0.0 || overlap_y <= 0.0,
+                "{label} turns={turns}: paired quads overlap ({q0:?} vs {q1:?})"
+            );
+            if turns == 0 {
+                if expect_vertical_split {
+                    let left_right = pair[0].radii[0] + half_across * pair[0].shape[2];
+                    let right_left = pair[1].radii[0] - half_across * pair[1].shape[2];
+                    let expected_mid_x = (0.5 * (left_right + right_left) * pair[0].shape[3]).round().clamp(0.0, size[0]);
+                    assert_eq!(q0[0] + q0[2], expected_mid_x, "{label}: left quad right edge must split at mid_x");
+                    assert_eq!(q1[0], expected_mid_x, "{label}: right quad left edge must split at mid_x");
+                } else {
+                    let top_bot = pair[0].radii[2].max(pair[0].radii[3]) + half_along * pair[0].shape[2];
+                    let bot_top = pair[1].radii[1].min(pair[1].radii[3]) - half_along * pair[1].shape[2];
+                    let expected_mid_y = (0.5 * (top_bot + bot_top) * pair[0].shape[3]).round().clamp(0.0, size[1]);
+                    assert_eq!(q0[1] + q0[3], expected_mid_y, "{label}: top quad bottom edge must split at mid_y");
+                    assert_eq!(q1[1], expected_mid_y, "{label}: bottom quad top edge must split at mid_y");
+                }
+            }
+            for (i, (rail, (_, quad))) in pair.iter().zip(quads.iter()).enumerate() {
+                let [cx, ty0, ty1, thumb_y] = rail.radii;
+                let sc = rail.shape[2];
+                let px_per_dp = rail.shape[3];
+                let body = [
+                    ((cx - half_across * sc) * px_per_dp).clamp(0.0, size[0]),
+                    ((ty0.min(thumb_y) - half_along * sc) * px_per_dp).clamp(0.0, size[1]),
+                    ((cx + half_across * sc) * px_per_dp).clamp(0.0, size[0]),
+                    ((ty1.max(thumb_y) + half_along * sc) * px_per_dp).clamp(0.0, size[1]),
+                ];
+                let [bx0, by0, bx1, by1] = rot_bounds(body, turns, size);
+                assert!(
+                    quad[0] <= bx0 + 1e-3 && quad[1] <= by0 + 1e-3
+                        && quad[0] + quad[2] >= bx1 - 1e-3 && quad[1] + quad[3] >= by1 - 1e-3,
+                    "{label} turns={turns} rail {i}: quad {quad:?} clipped rail+thumb bounds [{bx0}, {by0}, {bx1}, {by1}]"
+                );
+            }
+        }
+    };
+
+    for (vp, scale) in [([844.0f32, 390.0], 1.0f32), ([844.0, 390.0], 2.6), ([915.0, 412.0], 2.6), ([786.0, 331.0], 2.6)] {
+        let extent = [(vp[0] * scale).round() as u32, (vp[1] * scale).round() as u32];
+        for swapped in [false, true] {
+            for fills in [[0.25f32, 0.70], [0.0, 1.0], [1.0, 0.0]] {
+                let (mut rails, _) = landscape_phone_rails(extent, scale, swapped, fills);
+                let label = format!("landscape {vp:?}@{scale} swapped={swapped} fills={fills:?}");
+                check_pair(&label, rails, extent, true);
+                rails[0].shape[2] = 1.25;
+                let drag_label = format!("landscape-drag {vp:?}@{scale} swapped={swapped} fills={fills:?}");
+                check_pair(&drag_label, rails, extent, true);
+            }
+        }
+    }
+
+    for (vp, scale) in [([390.0f32, 844.0], 1.0f32), ([390.0, 844.0], 2.6), ([412.0, 915.0], 2.6)] {
+        let extent = [(vp[0] * scale).round() as u32, (vp[1] * scale).round() as u32];
+        let dock = layer_ui::DockLayout::default();
+        for swapped in [false, true] {
+            let layout = layer_ui::PhoneLayout::resolve(
+                &dock,
+                layer_ui::WorkspacePreset::Painter,
+                vp,
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 2],
+                [0; 2],
+                swapped,
+                false,
+            )
+            .expect("portrait phone layout");
+            let build = |i: usize, fill: f32| {
+                let rect = layout.slider_rect(i);
+                let sc = layer_ui::toolbar_slider_scale(rect.width);
+                let hit = layer_ui::PhoneLayout::edge_slider_hit_geometry(rect, rect, fill);
+                let tr = hit.travel_rect;
+                let cx = tr.x + tr.width * 0.5;
+                let (ty0, ty1) = (tr.y, tr.y + tr.height);
+                let half_w = half_across * sc + 20.4;
+                let cap_y = half_along * sc + 20.4;
+                let x0 = ((cx - half_w) * scale - 1.0).clamp(0.0, extent[0] as f32);
+                let x1 = ((cx + half_w) * scale + 1.0).clamp(0.0, extent[0] as f32);
+                let y0 = ((ty0.min(hit.thumb_center_y) - cap_y) * scale - 1.0).clamp(0.0, extent[1] as f32);
+                let y1 = ((ty1.max(hit.thumb_center_y) + cap_y) * scale + 1.0).clamp(0.0, extent[1] as f32);
+                BackdropRegion::rail([x0, y0, x1 - x0, y1 - y0], cx, [ty0, ty1], hit.thumb_center_y, sc, scale, i == 0)
+            };
+            for fills in [[0.25f32, 0.70], [0.0, 1.0], [1.0, 0.0]] {
+                let rails = [build(0, fills[0]), build(1, fills[1])];
+                let label = format!("portrait {vp:?}@{scale} swapped={swapped} fills={fills:?}");
+                check_pair(&label, rails, extent, false);
+            }
+        }
+    }
+}
+
+#[test]
 fn rail_glass_cpu_sharp_strip_capture_plan_caching_and_pop_envelope() {
     let extent = [780, 1688];
     let scale = 2.0f32;

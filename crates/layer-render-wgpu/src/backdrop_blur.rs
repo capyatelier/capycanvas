@@ -443,17 +443,31 @@ pub(crate) fn compute_rail_groups(
         .filter_map(|RailDrawGroup { mut quads, order }| {
             if quads.len() == 2 {
                 let (q0, q1) = (quads[0].1, quads[1].1);
-                let overlap_x = q0[0] < q1[2] && q1[0] < q0[2];
-                if overlap_x {
+                let overlap = q0[0] < q1[2] && q1[0] < q0[2] && q0[1] < q1[3] && q1[1] < q0[3];
+                if overlap {
                     let (top_i, bot_i) = if quads[0].0.radii[1] <= quads[1].0.radii[1] { (0, 1) } else { (1, 0) };
-                    let top = quads[top_i].0;
-                    let bot = quads[bot_i].0;
+                    let (top, bot) = (quads[top_i].0, quads[bot_i].0);
                     let half_along = layer_render::BRUSH_THUMB_SHAPE.along * 0.5;
                     let top_bot_dp = top.radii[2].max(top.radii[3]) + half_along * top.shape[2];
                     let bot_top_dp = bot.radii[1].min(bot.radii[3]) - half_along * bot.shape[2];
-                    let mid_y = (0.5 * (top_bot_dp + bot_top_dp) * top.shape[3]).round().clamp(0., size[1]);
-                    quads[top_i].1[3] = quads[top_i].1[3].min(mid_y);
-                    quads[bot_i].1[1] = quads[bot_i].1[1].max(mid_y);
+                    let gap_y = bot_top_dp - top_bot_dp;
+
+                    let (left_i, right_i) = if quads[0].0.radii[0] <= quads[1].0.radii[0] { (0, 1) } else { (1, 0) };
+                    let (left, right) = (quads[left_i].0, quads[right_i].0);
+                    let half_across = layer_render::BRUSH_THUMB_SHAPE.across * 0.5;
+                    let left_right_dp = left.radii[0] + half_across * left.shape[2];
+                    let right_left_dp = right.radii[0] - half_across * right.shape[2];
+                    let gap_x = right_left_dp - left_right_dp;
+
+                    if gap_x > gap_y {
+                        let mid_x = (0.5 * (left_right_dp + right_left_dp) * left.shape[3]).round().clamp(0., size[0]);
+                        quads[left_i].1[2] = quads[left_i].1[2].min(mid_x);
+                        quads[right_i].1[0] = quads[right_i].1[0].max(mid_x);
+                    } else {
+                        let mid_y = (0.5 * (top_bot_dp + bot_top_dp) * top.shape[3]).round().clamp(0., size[1]);
+                        quads[top_i].1[3] = quads[top_i].1[3].min(mid_y);
+                        quads[bot_i].1[1] = quads[bot_i].1[1].max(mid_y);
+                    }
                 }
             }
             let quads: Vec<(BackdropRegion, [f32; 4])> = quads
