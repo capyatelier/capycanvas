@@ -306,6 +306,14 @@ Dialog bodies choose their pane layout before measuring height at the
 available width. Changes to text or controls also re-evaluate that layout when
 the window width stays the same.
 
+Page dialog headers center their title and buttons on one line. Each end
+button's center sits as far from its side edge as from the top edge, so the
+header is twice that inset tall, and sidebar icons share the leading button's
+column. Floating page dialogs such as Settings take the inset from the
+sidebar's icon column (28px); other page dialogs keep the 46px header, and a
+subtitle makes either at least 54px tall. The title stays centered when it fits
+between the buttons and otherwise moves toward the side with room.
+
 The ctk header draws the window controls and drag region (`ctk::window_chrome`),
 and the shell starts the system window move; on Wayland, `ctk-wayland` calls
 `xdg_toplevel.move`. The toolkit allocates the full-window canvas, transparent

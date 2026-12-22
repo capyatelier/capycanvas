@@ -13991,6 +13991,35 @@ fn ce6_color_shape_choices_show_their_icon_beside_their_label() {
     }
 }
 
+
+#[test]
+fn settings_header_controls_sit_on_the_sidebar_icon_column_as_far_from_the_top_as_from_the_side() {
+    use layer_ui_kit::components::header::ids::page_dialog_node;
+    let viewport = [1440.0, 960.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::Settings }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(snap_from(&mut session, None, 1), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let built = host.build_scene(viewport, 1.0, Some(true), 2_000_000_000);
+    let card = node_bounds(&host, page_dialog_node(0));
+    let icons: Vec<_> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        ctk_scene::DrawCmd::Icon { icon, .. } => Some((icon.as_str(), cmd.world_bounds(&built.scene.transforms))),
+        _ => None,
+    }).collect();
+    let center = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    let inside = |c: [f32; 2]| (card.x..card.max_x()).contains(&c[0]) && (card.y..card.max_y()).contains(&c[1]);
+    let find = |name: &str| icons.iter().map(|(icon, r)| (*icon, center(*r))).find(|(icon, c)| *icon == name && inside(*c)).map(|(_, c)| c).unwrap_or_else(|| panic!("{name} in {icons:?}"));
+    let search = find("system-search-symbolic");
+    let close = find(layer_ui_kit::CAPY_METRICS.icons.window_close);
+    let nav = icons.iter().map(|(_, r)| center(*r)).filter(|c| (card.x..card.x + 80.0).contains(&c[0]) && c[1] > search[1] + 20.0).min_by(|a, b| a[1].total_cmp(&b[1])).expect("a sidebar row icon");
+    let inset = search[0] - card.x;
+    assert!((nav[0] - search[0]).abs() <= 0.5, "search {search:?} shares the sidebar icon column {nav:?}");
+    assert!((search[1] - card.y - inset).abs() <= 0.5, "search sits as far from the top as from the side: {search:?} in {card:?}");
+    assert!((card.max_x() - close[0] - inset).abs() <= 0.5 && (close[1] - card.y - inset).abs() <= 0.5, "close mirrors search: {close:?} vs {search:?} in {card:?}");
+}
+
 #[test]
 fn color_editor_picks_on_the_wheel_types_a_channel_and_applies_to_the_slot_it_opened_for() {
     use crate::dialogs::DialogItem as D;

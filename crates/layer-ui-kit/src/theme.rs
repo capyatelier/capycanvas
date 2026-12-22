@@ -753,7 +753,6 @@ impl CapyPalette {
 pub struct FormMetrics {
     pub dialog_radius: f32,
     pub header_height: f32,
-    pub header_pad: [f32; 2],
     pub header_button: f32,
     pub close_diameter: f32,
     pub sidebar_fraction: f32,
@@ -889,7 +888,6 @@ impl FormMetrics {
     pub const ADWAITA: Self = Self {
         dialog_radius: squircle_radius(15.0),
         header_height: 46.0,
-        header_pad: [6.0, 6.0],
         header_button: 34.0,
         close_diameter: 24.0,
         sidebar_fraction: 0.26,

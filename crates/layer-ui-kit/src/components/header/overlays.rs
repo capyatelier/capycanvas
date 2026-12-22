@@ -820,7 +820,7 @@ impl PageChrome {
         let margin = if page.style == FormStyle::Preferences { f.page_margin } else { f.sheet_margin };
         let title = if plain && !page.title.is_empty() { page_title_style(theme).line_height + f.page_title_gap } else { 0.0 };
         let footer_top = if page.intent.frame == layer_ui::DialogFrame::Plain { theme.metrics.spacing.separator + f.footer_rule_pad } else { f.footer_pad[0] };
-        let header_h = if page.subtitle.is_some_and(|s| !s.is_empty()) { f.header_height.max(54.0) } else { f.header_height };
+        let header_h = page_header_height(page, theme);
         if plain { Self { plain, header: 0.0, pad: f.page_pad, title, footer_top } } else { Self { plain, header: header_h, pad: [margin; 3], title, footer_top } }
     }
 
@@ -838,6 +838,12 @@ impl PageChrome {
 }
 
 fn page_title_style(theme: &CapyTheme) -> TypeStyle { theme.metrics.typography.title }
+
+fn page_header_height<I, K>(page: &PageDialog<'_, I, K>, theme: &CapyTheme) -> f32 {
+    let f = &theme.metrics.form;
+    let header = if page.presentation == DialogPresentation::Floating { 2.0 * (f.nav_row_margin + f.nav_row_pad + theme.metrics.icon.md * 0.5) } else { f.header_height };
+    if page.subtitle.is_some_and(|s| !s.is_empty()) { header.max(54.0) } else { header }
+}
 
 fn page_natural<O, I: Copy + Eq + Hash, K>(ctx: &PaintCtx<'_, LocalHit, O>, page: &PageDialog<'_, I, K>, theme: &CapyTheme) -> [f32; 2] {
     let chrome = PageChrome::of(page, theme);
@@ -912,8 +918,8 @@ fn paint_page_header<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>, rect: Rect,
     PageHeader { title, subtitle, dialog, buttons: [start, end], pane }: PageHeader<'p, I>, style: &ctk::DialogStyle, theme: &CapyTheme,
 ) {
-    let [pad_x, pad_y] = theme.metrics.form.header_pad;
-    let bar = Rect::new(rect.x + pad_x, rect.y + pad_y, rect.width - pad_x * 2.0, rect.height - pad_y * 2.0);
+    let pad = ((rect.height - theme.metrics.form.header_button) * 0.5).max(0.0);
+    let bar = Rect::new(rect.x + pad, rect.y + pad, (rect.width - pad * 2.0).max(0.0), rect.height - pad * 2.0);
     let (start, end) = (start.map(|b| header_button(controls, b, theme, pane)), end.map(|b| header_button(controls, b, theme, pane)));
     let style = if pane { ctk::DialogStyle { heading_color: theme.palette.view_foreground, ..*style } } else { *style };
     let opacity = theme.backdrop_content_opacity(ctx, ("header", pane));
@@ -1135,7 +1141,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
 ) {
     let owner = controls.owner;
     let (f, c) = (&theme.metrics.form, &theme.palette);
-    let header = f.header_height;
+    let header = page_header_height(page, theme);
     let sidebar = page.side.as_ref().filter(|side| side.kind == PaneKind::Sidebar)
         .map(|side| (side, Rect::new(card.x, card.y, f.sidebar_width(card.width).min(card.width), card.height)));
     let pane = sidebar.map_or(card, |(_, r)| Rect::new(r.max_x(), card.y, card.max_x() - r.max_x(), card.height));

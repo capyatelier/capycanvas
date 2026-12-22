@@ -6,7 +6,7 @@ use ctk::a11y::{labeled_node, set_click_enabled, toggled};
 use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
 use ctk::text_edit::{ImeEvent, KEYSYM_DOWN, KEYSYM_UP, KeyModifiers, KeyPress};
 use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, Grid, Interaction, Pickup, ScrollAreaKey, ScrollView, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
-    PointerEvent, PointerPhase, PointerSource, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind,
+    PointerEvent, PointerPhase, PointerSource, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, SegmentedOptions, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind,
     TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key, hash_key};
 use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, TextAlign, TextTruncate, TransformId};
 
@@ -1778,25 +1778,31 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         items.push(SegmentedItem { label: option.face.labeled().then_some(option.label), icon: option.face.icon(), selected: option.selected, state });
                     }
                     SegmentedControl { class: CapySegmented::Linked, rect: seg_rect, items: &items }
-                        .paint_linked_widths(ctx, theme, &widths, |_, _, _| {});
+                        .paint_widths(ctx, theme, SegmentedOptions { linked: true, vertical: false }, &widths, |_, _, _| {});
                 } else {
                     let (control, class) = if m.boxed || m.panel { (control, CapySegmented::Linked) } else {
                         (Rect::new(control.x, control.y + ((control.height - m.f.field_height) * 0.5).round(), control.width, m.f.field_height), CapySegmented::Well)
                     };
-                    let width = control.width / options.len().max(1) as f32;
-                    let mut items = Vec::with_capacity(options.len());
-                    for (index, option) in options.iter().enumerate() {
-                        let cell = Rect::new(control.x + index as f32 * width, control.y, width, control.height);
-                        let tip = if option.face.labeled() { "" } else { option.label };
-                        let state = bind_tipped_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && option.enabled, MountedFocus::Button, tip, |r| {
+                    let layout = SegmentedOptions { linked: class != CapySegmented::Well, vertical: false };
+                    let bound: Vec<_> = options.iter().enumerate().map(|(index, option)| {
+                        let bound = (binding.bind)(part(FormTarget::Option(index)), if option.face.labeled() { "" } else { option.label });
+                        let state = bound_state(ctx, binding, bound, row.enabled && option.enabled);
+                        (bound, SegmentedItem { label: option.face.labeled().then_some(option.label), icon: option.face.icon(), selected: option.selected, state })
+                    }).collect();
+                    let items: Vec<_> = bound.iter().map(|(_, item)| *item).collect();
+                    let segmented = SegmentedControl { class, rect: control, items: &items };
+                    let widths = segmented.fitted_widths(ctx, theme, layout.linked);
+                    let rects = segmented.item_rects(ctx, theme, layout, Some(&widths));
+                    for (index, (option, (bound, _))) in options.iter().zip(&bound).enumerate() {
+                        let left = if index == 0 { control.x } else { (rects[index - 1].max_x() + rects[index].x) * 0.5 };
+                        let right = rects.get(index + 1).map_or(control.max_x(), |next| (rects[index].max_x() + next.x) * 0.5);
+                        mount_bound(ctx, binding, *bound, Rect::new(left, control.y, right - left, control.height), row.enabled && option.enabled, MountedFocus::Button, |r| {
                             let mut node = labeled_node(Role::RadioButton, "", option.label, Some(r));
                             node.set_toggled(toggled(option.selected));
                             node
                         });
-                        items.push(SegmentedItem { label: option.face.labeled().then_some(option.label), icon: option.face.icon(), selected: option.selected, state });
                     }
-                    let segmented = SegmentedControl { class, rect: control, items: &items };
-                    if class == CapySegmented::Well { segmented.paint(ctx, theme, |_, _, _| {}) } else { segmented.paint_linked(ctx, theme, false, |_, _, _| {}) }
+                    segmented.paint_widths(ctx, theme, layout, &widths, |_, _, _| {});
                 }
             }
             FormControl::FlatMenu(value) => {
@@ -2380,11 +2386,22 @@ fn bind_tipped_control<O: Copy + Eq + Hash, I>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, binding: &mut FormBinding<'_, O, I>, part: FormPart<I>, rect: Rect, enabled: bool,
     focus: MountedFocus, tip: &str, node: impl FnOnce(Rect) -> Node,
 ) -> Interaction {
-    let (hit, id) = (binding.bind)(part, tip);
+    let bound = (binding.bind)(part, tip);
+    mount_bound(ctx, binding, bound, rect, enabled, focus, node);
+    bound_state(ctx, binding, bound, enabled)
+}
+
+fn bound_state<O: Copy + Eq + Hash, I>(ctx: &mut PaintCtx<'_, LocalHit, O>, binding: &FormBinding<'_, O, I>, (hit, id): (LocalHit, NodeId), enabled: bool) -> Interaction {
+    ctx.interaction_for_owned(&binding.owner, &hit, Some(id)).with(Interaction::DISABLED, !enabled)
+}
+
+fn mount_bound<O: Copy + Eq + Hash, I>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>, binding: &FormBinding<'_, O, I>, (hit, id): (LocalHit, NodeId), rect: Rect, enabled: bool,
+    focus: MountedFocus, node: impl FnOnce(Rect) -> Node,
+) {
     if enabled {
         MountedControl { hit, spec: focus.control(id, CursorIcon::Default), shape: MountedHitShape::Rect }.bind(ctx, binding.owner, rect, binding.clip);
     }
-    let state = ctx.interaction_for_owned(&binding.owner, &hit, Some(id));
     if ctx.declares_a11y() {
         ctx.a11y_owned_scrolled(Some(binding.parent), id, binding.owner, rect, binding.clip, || {
             let mut declared = node(rect);
@@ -2392,7 +2409,6 @@ fn bind_tipped_control<O: Copy + Eq + Hash, I>(
             declared
         });
     }
-    state.with(Interaction::DISABLED, !enabled)
 }
 
 fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(

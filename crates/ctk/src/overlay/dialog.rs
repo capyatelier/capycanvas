@@ -849,27 +849,25 @@ impl<B: Copy, O: Copy + Eq + Hash> DialogHeaderBar<'_, B, O> {
             let w = width(button, ctx);
             (button, Rect::new(rect.max_x() - w, y, w, height))
         });
-        let side = start.map_or(0.0, |(_, r)| r.width).max(end.map_or(0.0, |(_, r)| r.width)) + style.gap;
-        let title_w = (rect.width - side * 2.0).max(0.0);
-        if let Some(subtitle) = self.subtitle.filter(|s| !s.is_empty()) {
-            let sub_style = crate::TypeStyle {
-                size: (style.body.size - 1.0).max(10.0),
-                line_height: (style.body.line_height - 2.0).max(12.0),
-                ..style.body
-            };
-            let total_h = style.heading.line_height + sub_style.line_height;
-            let top = rect.y + (rect.height - total_h) * 0.5;
-            let title = Rect::new(rect.x + side, top, title_w, style.heading.line_height);
-            let sub = Rect::new(rect.x + side, title.max_y(), title_w, sub_style.line_height);
+        let left = start.map_or(rect.x, |(_, r)| r.max_x() + style.gap);
+        let right = end.map_or(rect.max_x(), |(_, r)| r.x - style.gap).max(left);
+        let subtitle = self.subtitle.filter(|s| !s.is_empty()).map(|subtitle| (subtitle, crate::TypeStyle {
+            size: (style.body.size - 1.0).max(10.0),
+            line_height: (style.body.line_height - 2.0).max(12.0),
+            ..style.body
+        }));
+        let measure = |text: &str, type_style| ctx.measure_text(text, type_style, None).width.ceil();
+        let block = subtitle.map_or(0.0, |(text, type_style)| measure(text, type_style)).max(measure(self.title, style.heading)).min(right - left);
+        let x = (rect.x + (rect.width - block) * 0.5).clamp(left, (right - block).max(left));
+        let total_h = style.heading.line_height + subtitle.map_or(0.0, |(_, sub)| sub.line_height);
+        let title = Rect::new(x, rect.y + (rect.height - total_h) * 0.5, block, style.heading.line_height);
+        if block >= 1.0 {
             ctx.declare(title).text(self.title, style.heading, style.heading_color, TextAlign::Center)
                 .text_truncate(ctk_scene::TextTruncate::Ellipsis).max_lines(Some(1)).finish();
-            ctx.declare(sub).text(subtitle, sub_style, style.body_color, TextAlign::Center)
-                .text_truncate(ctk_scene::TextTruncate::Ellipsis).max_lines(Some(1)).finish();
-        } else {
-            let title = Rect::new(rect.x + side, rect.y + (rect.height - style.heading.line_height) * 0.5,
-                title_w, style.heading.line_height);
-            ctx.declare(title).text(self.title, style.heading, style.heading_color, TextAlign::Center)
-                .text_truncate(ctk_scene::TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+            if let Some((subtitle, sub_style)) = subtitle {
+                ctx.declare(Rect::new(x, title.max_y(), block, sub_style.line_height)).text(subtitle, sub_style, style.body_color, TextAlign::Center)
+                    .text_truncate(ctk_scene::TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+            }
         }
         for (button, r) in start.into_iter().chain(end) {
             let state = MountedButton { hit: button.hit, node: button.node, enabled: button.enabled }
@@ -1373,6 +1371,45 @@ mod tests {
         assert_eq!(keys, [1, 2, 5, 6, 8, 9]);
         let search = search_out.finish_owned(1, 7);
         assert_eq!(search.modal(), Some(ModalFocus { scope: FocusScopeId::modal(NodeId(30)), initial: NodeId(31) }));
+    }
+
+#[test]
+    fn dialog_header_title_centers_when_it_fits_and_moves_toward_the_open_side_otherwise() {
+        let theme = DefaultTheme::dark();
+        let mount = MountRegistry::new().mount(&"header");
+        let hit = |key| LocalHit::probe(mount, key);
+        let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new([400.0, 100.0], 1.0, false, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
+        let mut ctx = PaintCtx::from_builder(&mut out);
+        let style = theme.dialog_style(DefaultDialogClass::Modal, ctx.tone, Interaction::NONE);
+        let button = |key: u64| DialogHeaderButton { label: "Search", icon: Some("system-search-symbolic"), inset: 0.0, class: DefaultButtonClass::Standard, hit: hit(key), node: NodeId(20 + key), enabled: true };
+        let title = "Preferences";
+        let width = ctx.measure_text(title, style.heading, None).width.ceil();
+        let side = style.response_height.min(34.0) + style.gap;
+        let tight = Rect::new(0.0, 0.0, 2.0 * side + width - 8.0, 34.0);
+        DialogHeaderBar { title, subtitle: None, start: Some(button(1)), end: None, dialog: NodeId(10), owner: 7u8 }.paint(&mut ctx, &theme, &style, tight);
+        let wide = Rect::new(0.0, 50.0, 400.0, 34.0);
+        DialogHeaderBar { title, subtitle: None, start: Some(button(2)), end: Some(button(3)), dialog: NodeId(10), owner: 7u8 }.paint(&mut ctx, &theme, &style, wide);
+        let long = "A drawing name far too long for any header";
+        let fractional = Rect::new(24.4, 0.0, 240.0, 34.0);
+        DialogHeaderBar { title: long, subtitle: Some("Imported"), start: Some(button(4)), end: None, dialog: NodeId(10), owner: 7u8 }.paint(&mut ctx, &theme, &style, fractional);
+        let crowded = Rect::new(0.0, 100.0, 2.0 * side, 34.0);
+        DialogHeaderBar { title: "Crowded", subtitle: None, start: Some(button(5)), end: Some(button(6)), dialog: NodeId(10), owner: 7u8 }.paint(&mut ctx, &theme, &style, crowded);
+        let runs: Vec<Rect> = out.list.commands.iter().filter_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::TextRun(run) if &*run.text == title => Some(run.rect),
+            _ => None,
+        }).collect();
+        let [beside, centered] = runs[..] else { panic!("two titles: {runs:?}") };
+        let lines: Vec<Rect> = out.list.commands.iter().filter_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::TextRun(run) if &*run.text == long || &*run.text == "Imported" => Some(run.rect),
+            _ => None,
+        }).collect();
+        assert!(lines.len() == 2 && lines.iter().all(|line| line.x >= fractional.x + side - 1e-3 && line.max_x() <= fractional.max_x() + 1e-3),
+            "a long title and its subtitle share one block beside the button: {lines:?}");
+        assert_eq!(lines[0].x + lines[0].width * 0.5, lines[1].x + lines[1].width * 0.5, "title and subtitle keep one centre");
+        assert!(out.list.commands.iter().all(|cmd| !matches!(cmd, ctk_scene::DrawCmd::TextRun(run) if &*run.text == "Crowded")), "no title fits between buttons that fill the bar");
+        assert!(beside.width >= width && beside.x >= side - 1e-3 && beside.max_x() <= tight.max_x() + 1e-3,
+            "a title too wide for the centre moves toward the side without a button: {beside:?} needs {width} in {tight:?}");
+        assert!((centered.x + centered.width * 0.5 - wide.width * 0.5).abs() <= 0.5, "a title that fits stays centred: {centered:?}");
     }
 
     #[test]
