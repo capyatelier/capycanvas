@@ -17,6 +17,9 @@ pub const DEFAULT_DOUBLE_TAP_NS: u64 = DEFAULT_DOUBLE_TAP_MS as u64 * 1_000_000;
 pub const CHORD_MS: u32 = 500;
 pub const CHORD_NS: u64 = CHORD_MS as u64 * 1_000_000;
 pub const DEFAULT_DOUBLE_CLICK_NS: u64 = 350_000_000;
+const SCRUB_WINDOW_NS: u64 = 2_000_000_000;
+const SCRUB_LEG_SLOP_SCALE: f32 = 2.0;
+const SCRUB_TRANSVERSE_SLOP_SCALE: f32 = 2.0;
 
 pub fn within_tap_slop(origin: [f32; 2], position: [f32; 2], slop: f32) -> bool {
     let dist = (position[0] - origin[0]).hypot(position[1] - origin[1]);
@@ -231,6 +234,16 @@ pub enum ControlMotion { Eligible, Left, Drag(Axis), Suppressed }
 #[derive(Clone, Copy)]
 enum SampleGate { Free(bool), Control(ControlMotion) }
 
+#[derive(Clone, Copy, Debug)]
+struct TransformAccum {
+    pan: [f64; 2],
+    zoom: f64,
+    rotation: f64,
+}
+impl Default for TransformAccum {
+    fn default() -> Self { Self { pan: [0.0; 2], zoom: 1.0, rotation: 0.0 } }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Joinable { Nothing, Transform, AnyChord }
 
@@ -249,7 +262,10 @@ struct Chord {
     hold_ns: Option<u64>,
     pair_origin: Option<[[f32; 2]; 2]>,
     pair_at_lift: Option<PairMotion>,
+    pair_broken: bool,
+    post_lift_origin: Option<[f32; 2]>,
     scrub: Option<TouchScrub>,
+    accum: TransformAccum,
 }
 
 impl Chord {
@@ -315,6 +331,11 @@ impl Contacts {
         self.chord.disposition = Disposition::Rejected;
         self.transform = None;
         self.chord.hold_ns = None;
+        self.chord.scrub = None;
+        self.chord.pair_at_lift = None;
+        self.chord.pair_broken = true;
+        self.chord.post_lift_origin = None;
+        self.chord.accum = TransformAccum::default();
         self.completed_pair = None;
     }
     pub fn stationary(&self) -> bool {
@@ -345,6 +366,7 @@ impl Contacts {
     pub fn advance(&mut self, now_ns: u64) -> Option<Intent> {
         if now_ns < self.chord.hold_ns? { return None; }
         self.chord.hold_ns = (self.points.len() > 1).then(|| now_ns.saturating_add(80_000_000));
+        self.chord.scrub = None;
         self.chord.disposition = Disposition::Accepted(Intent::Hold);
         Some(Intent::Hold)
     }
@@ -373,13 +395,17 @@ impl Contacts {
             self.down(id, pos?, time_ns, policy, eligible);
             return None;
         }
-        let before = positions::<2>(&self.points);
         let index = self.points.iter().position(|p| p.id == id)?;
         if phase == Phase::Cancel {
             self.points.remove(index);
+            self.chord.accum = TransformAccum::default();
+            self.chord.hold_ns = None;
+            self.chord.scrub = None;
+            self.chord.pair_at_lift = None;
+            self.chord.pair_broken = true;
+            self.chord.post_lift_origin = None;
             if eligible && matches!(self.decided(), Some(Intent::Drag(_) | Intent::Transform)) {
-                self.chord.first_up_ns = Some(time_ns);
-                self.chord.pair_at_lift = None;
+                self.chord.first_up_ns = Some(self.chord.first_up_ns.map_or(time_ns, |ns| ns.min(time_ns)));
             } else { self.cancel(); }
             return None;
         }
@@ -391,7 +417,6 @@ impl Contacts {
         if !eligible || backwards { self.cancel(); }
         self.chord.last_ns = self.chord.last_ns.max(time_ns);
         let control = control.filter(|_| self.points.len() == 1 && self.chord.peak == 1);
-        let was_moving = self.chord.moved;
         let axis = match control {
             Some(_) if self.chord.disposition == Disposition::Accepted(Intent::Hold) => {
                 self.chord.moved |= Axis::motion(origin, pos, policy.slop).is_some();
@@ -407,29 +432,66 @@ impl Contacts {
             }
         };
         if self.chord.moved { self.chord.hold_ns = None; }
-        if phase == Phase::Up { return self.up(index, time_ns, policy, control.is_some()); }
+        if phase == Phase::Up { return self.up(index, pos, time_ns, policy, control.is_some()); }
         if matches!(self.chord.disposition, Disposition::Rejected | Disposition::Accepted(Intent::Hold | Intent::Scrub)) { return None; }
-        let decision = match self.points.len() {
-            1 if self.chord.moved => {
+        if self.points.len() == 3 && self.chord.scrub.is_some() {
+            if self.chord.last_ns.saturating_sub(self.chord.first_ns) > SCRUB_WINDOW_NS {
+                self.chord.scrub = None;
+            } else if self.chord.scrub.as_mut().is_some_and(|scrub| scrub.update(positions(&self.points).unwrap(), policy.slop)) {
+                self.chord.disposition = Disposition::Accepted(Intent::Scrub);
+                self.chord.scrub = None;
+                self.chord.hold_ns = None;
+                self.chord.pair_at_lift = None;
+                self.chord.pair_broken = true;
+                return Some(Intent::Scrub);
+            }
+        }
+        if self.points.len() >= 2 {
+            let pairs = self.points.iter().enumerate().map(|(i, t)| (if i == index { previous } else { t.position }, t.position));
+            let step = motion::reduce_transform(pairs)?;
+            if self.chord.disposition == Disposition::Accepted(Intent::Transform) {
+                if step.transform.is_non_identity() { self.transform = Some(step.transform); }
+                return None;
+            }
+            self.chord.accum.pan[0] += step.pan[0];
+            self.chord.accum.pan[1] += step.pan[1];
+            self.chord.accum.zoom *= step.scale;
+            self.chord.accum.rotation += step.rotation;
+            let slop = f64::from(policy.slop);
+            let pan_motion = self.chord.accum.pan[0].hypot(self.chord.accum.pan[1]);
+            let zoom_motion = (1.0 - self.chord.accum.zoom).abs() * step.prev_radius;
+            let rotation_motion = self.chord.accum.rotation.abs() * step.prev_radius;
+            if pan_motion > slop || zoom_motion > slop || rotation_motion > slop {
+                self.chord.disposition = Disposition::Accepted(Intent::Transform);
+                self.chord.hold_ns = None;
+                if step.transform.is_non_identity() { self.transform = Some(step.transform); }
+                return Some(Intent::Transform);
+            }
+            return None;
+        }
+        if self.chord.first_up_ns.is_some()
+            && let Some(lift_origin) = self.chord.post_lift_origin
+            && !within_tap_slop(lift_origin, pos, policy.slop)
+        {
+            self.chord.pair_at_lift = None;
+            self.chord.pair_broken = true;
+        }
+        match self.chord.disposition {
+            Disposition::Accepted(Intent::Transform | Intent::Drag(_)) => {
                 if control.is_some() && axis.is_none() { return None; }
-                self.transform = Some(Transform {
-                    from: if self.chord.disposition == Disposition::Pending { origin } else { previous },
-                    to: pos, scale: 1., rotation: 0.,
-                });
-                Intent::Drag(axis?)
+                if pos != previous {
+                    self.transform = Some(Transform { from: previous, to: pos, scale: 1., rotation: 0. });
+                }
+                None
             }
-            2 if self.chord.moved => {
-                let origins = if was_moving { before? } else { self.chord.pair_origin? };
-                self.transform = PairMotion { origins, current: positions(&self.points)? }.transform();
-                Intent::Transform
+            Disposition::Pending if self.chord.peak == 1 => {
+                let axis = axis?;
+                self.transform = Some(Transform { from: origin, to: pos, scale: 1., rotation: 0. });
+                self.chord.disposition = Disposition::Accepted(Intent::Drag(axis));
+                Some(Intent::Drag(axis))
             }
-            3 if self.chord.last_ns.saturating_sub(self.chord.first_ns) <= 2_000_000_000
-                && self.chord.scrub.as_mut().is_some_and(|scrub| scrub.update(positions(&self.points).unwrap(), policy.slop * 2.)) => Intent::Scrub,
-            _ => return None,
-        };
-        if self.chord.disposition != Disposition::Pending { return None; }
-        self.chord.disposition = Disposition::Accepted(decision);
-        Some(decision)
+            _ => None,
+        }
     }
     fn down(&mut self, id: u64, pos: [f32; 2], time_ns: u64, policy: Policy, eligible: bool) {
         if !self.active() { self.chord = Chord { first_ns: time_ns, ..Chord::default() }; }
@@ -442,26 +504,42 @@ impl Contacts {
         chord.first_ns = chord.first_ns.min(time_ns);
         chord.last_down_ns = chord.last_down_ns.max(time_ns);
         chord.last_ns = chord.last_ns.max(time_ns);
+        chord.accum = TransformAccum::default();
+        chord.post_lift_origin = None;
+        if count > 2 || chord.first_up_ns.is_some() {
+            chord.pair_at_lift = None;
+            chord.pair_broken = true;
+        }
         if !eligible || existing.is_some() || (chord.first_up_ns.is_some() && chord.disposition == Disposition::Pending) {
             chord.disposition = Disposition::Rejected;
         }
         let pending = chord.disposition == Disposition::Pending && !chord.moved && chord.timely();
         chord.hold_ns = (pending && count <= 3).then(|| chord.last_down_ns.saturating_add(policy.hold_ns()));
-        chord.pair_origin = positions(&self.points);
-        chord.scrub = pending.then(|| positions(&self.points)).flatten().map(TouchScrub::new);
+        chord.pair_origin = (!chord.pair_broken && chord.peak <= 2).then(|| positions(&self.points)).flatten();
+        chord.scrub = (pending && chord.peak == 3 && chord.first_up_ns.is_none()).then(|| positions(&self.points)).flatten().map(TouchScrub::new);
     }
-    fn up(&mut self, index: usize, time_ns: u64, policy: Policy, control_tap: bool) -> Option<Intent> {
-        if self.chord.first_up_ns.is_none() { self.chord.pair_at_lift = self.pair_motion(); }
+    fn up(&mut self, index: usize, pos: [f32; 2], time_ns: u64, policy: Policy, control_tap: bool) -> Option<Intent> {
+        if self.chord.first_up_ns.is_none() && !self.chord.pair_broken { self.chord.pair_at_lift = self.pair_motion(); }
         self.points.remove(index);
         let chord = &mut self.chord;
+        chord.accum = TransformAccum::default();
         let first_up = chord.first_up_ns.map_or(time_ns, |ns| ns.min(time_ns));
         chord.first_up_ns = Some(first_up);
         chord.hold_ns = None;
         chord.scrub = None;
+        if self.points.len() == 1 && chord.post_lift_origin.is_none() {
+            chord.post_lift_origin = Some(self.points[0].position);
+        } else if self.points.is_empty()
+            && let Some(lift_origin) = chord.post_lift_origin.take()
+            && !within_tap_slop(lift_origin, pos, policy.slop)
+        {
+            chord.pair_at_lift = None;
+            chord.pair_broken = true;
+        }
         if !self.points.is_empty() || !chord.timely() || !matches!(chord.disposition, Disposition::Pending | Disposition::Accepted(Intent::Transform)) {
             return None;
         }
-        if chord.peak == 2 {
+        if chord.peak == 2 && !chord.pair_broken {
             self.completed_pair = chord.pair_at_lift;
             if first_up.saturating_sub(chord.last_down_ns) <= 300_000_000 && chord.last_ns.saturating_sub(first_up) <= 100_000_000
                 && let Some(outward) = self.completed_pair.and_then(|pair| pair.quick_pinch(policy.slop)) {
@@ -469,7 +547,7 @@ impl Contacts {
             }
         }
         let within_time = control_tap || chord.last_ns.saturating_sub(chord.first_ns) <= CHORD_NS;
-        (!chord.moved && (1..=4).contains(&chord.peak) && within_time)
+        (chord.disposition == Disposition::Pending && !chord.moved && (1..=4).contains(&chord.peak) && within_time)
             .then_some(Intent::Tap(chord.peak as u8))
     }
 }
@@ -487,22 +565,24 @@ impl TouchScrub {
         Self { origins, axis: None, extremes: [0.; 3], legs: 0, failed: false }
     }
 
-    fn update(&mut self, positions: [[f32; 2]; 3], distance: f32) -> bool {
+    fn update(&mut self, positions: [[f32; 2]; 3], slop: f32) -> bool {
         if self.failed { return false; }
+        let leg = slop * SCRUB_LEG_SLOP_SCALE;
+        let transverse = slop * SCRUB_TRANSVERSE_SLOP_SCALE;
         let offsets: [[f32; 2]; 3] = std::array::from_fn(|i| [positions[i][0] - self.origins[i][0], positions[i][1] - self.origins[i][1]]);
         let axis = if let Some(axis) = self.axis { axis } else {
             let center = offsets.iter().fold([0.; 2], |sum, p| [sum[0] + p[0] / 3., sum[1] + p[1] / 3.]);
             let length = center[0].hypot(center[1]);
-            if length < distance { return false; }
+            if length < leg { return false; }
             [center[0] / length, center[1] / length]
         };
-        if offsets.iter().any(|p| (p[0] * axis[1] - p[1] * axis[0]).abs() > distance) {
+        if offsets.iter().any(|p| (p[0] * axis[1] - p[1] * axis[0]).abs() > transverse) {
             self.failed = true;
             return false;
         }
         let projected = offsets.map(|p| p[0] * axis[0] + p[1] * axis[1]);
         if self.legs == 0 {
-            if projected.iter().all(|p| *p >= distance) {
+            if projected.iter().all(|p| *p >= leg) {
                 self.axis = Some(axis);
                 self.extremes = projected;
                 self.legs = 1;
@@ -512,7 +592,7 @@ impl TouchScrub {
             for (extreme, current) in self.extremes.iter_mut().zip(projected) {
                 if (current - *extreme) * direction > 0. { *extreme = current; }
             }
-            if projected.iter().zip(self.extremes).all(|(current, extreme)| (extreme - current) * direction >= distance) {
+            if projected.iter().zip(self.extremes).all(|(current, extreme)| (extreme - current) * direction >= leg) {
                 self.extremes = projected;
                 self.legs += 1;
             }

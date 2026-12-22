@@ -45,11 +45,78 @@ impl PairMotion {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Transform { pub from: Point, pub to: Point, pub scale: f32, pub rotation: f32 }
-impl PairMotion {
-    pub fn transform(self) -> Option<Transform> {
-        let [ab, cd] = [delta(self.origins[1], self.origins[0]), delta(self.current[1], self.current[0])];
-        let (a, b) = (length(ab), length(cd));
-        (a >= 4. && b >= 4.).then(|| Transform { from: center(self.origins), to: center(self.current), scale: b / a,
-            rotation: cd[1].atan2(cd[0]) - ab[1].atan2(ab[0]) })
+impl Transform {
+    pub(super) fn is_non_identity(self) -> bool {
+        self.to != self.from || self.scale != 1.0 || self.rotation != 0.0
     }
+}
+
+pub(super) struct TransformStep {
+    pub transform: Transform,
+    pub prev_radius: f64,
+    pub pan: [f64; 2],
+    pub scale: f64,
+    pub rotation: f64,
+}
+
+pub(super) fn reduce_transform<I>(pairs: I) -> Option<TransformStep>
+where
+    I: Iterator<Item = (Point, Point)> + Clone,
+{
+    let mut count = 0usize;
+    let (mut px, mut py, mut qx, mut qy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for (a, b) in pairs.clone() {
+        if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+            return None;
+        }
+        px += f64::from(a[0]);
+        py += f64::from(a[1]);
+        qx += f64::from(b[0]);
+        qy += f64::from(b[1]);
+        count += 1;
+    }
+    if count < 2 { return None; }
+    let n = count as f64;
+    let (px, py) = (px / n, py / n);
+    let (qx, qy) = (qx / n, qy / n);
+    let (mut prev_dist, mut curr_dist) = (0.0f64, 0.0f64);
+    let (mut rot_sum, mut rot_weight) = (0.0f64, 0.0f64);
+    for (a, b) in pairs {
+        let (ux, uy) = (f64::from(a[0]) - px, f64::from(a[1]) - py);
+        let (vx, vy) = (f64::from(b[0]) - qx, f64::from(b[1]) - qy);
+        prev_dist += ux.hypot(uy);
+        curr_dist += vx.hypot(vy);
+        let weight = 0.5 * (ux + vx).hypot(uy + vy);
+        if weight > 0.0 {
+            let cross = ux * vy - uy * vx;
+            let dot = ux * vx + uy * vy;
+            rot_sum += cross.atan2(dot) * weight;
+            rot_weight += weight;
+        }
+    }
+    let prev_radius = prev_dist / n;
+    let curr_radius = curr_dist / n;
+    let scale = if prev_radius > 0.0 && curr_radius > 0.0 {
+        let ratio = curr_radius / prev_radius;
+        if ratio.is_finite() && (ratio as f32).is_finite() && (ratio as f32) > 0.0 { ratio } else { 1.0 }
+    } else {
+        1.0
+    };
+    let rotation = if rot_weight > 0.0 { rot_sum / rot_weight } else { 0.0 };
+    let pan = [qx - px, qy - py];
+    if !pan[0].is_finite() || !pan[1].is_finite() || !rotation.is_finite() || !prev_radius.is_finite() {
+        return None;
+    }
+    Some(TransformStep {
+        transform: Transform {
+            from: [px as f32, py as f32],
+            to: [qx as f32, qy as f32],
+            scale: scale as f32,
+            rotation: rotation as f32,
+        },
+        prev_radius,
+        pan,
+        scale,
+        rotation,
+    })
 }

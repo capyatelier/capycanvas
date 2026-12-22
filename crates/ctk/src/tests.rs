@@ -6955,3 +6955,50 @@ fn keyed_tap_seed_clears_when_target_disappears_in_live_mount() {
     let d2 = dispatch_pointer_event(&mut comps, &hits3, &mut shell, &[], PointerEvent::from_source(f2, PointerPhase::Down, [40.0, 35.0], vp, 570 * ms).with_device_ns(570 * ms), |_, _, _, _, _| false, |_, _| ()).intents_vec();
     assert!(d2.is_empty(), "keyed tap seed must clear when its hit target disappears even if mount stays live: {d2:?}");
 }
+
+#[test]
+fn gesture_group_transform_accumulates_reduced_motion_before_claiming() {
+    use crate::*;
+    use contact_gestures::Intent;
+    struct TransformRig;
+    impl Component for TransformRig {
+        type Key = u8;
+        type Target = u8;
+        type Msg = (Intent, PointerPhase, bool);
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            LeafOffers::gestures(GestureOffers::TRANSFORM | GestureOffers::MULTI_TAP)
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, u8, u8>) {
+            paint.hit_raw(Rect::new(0.0, 0.0, 400.0, 400.0), None, 1);
+        }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<Self::Msg> {
+            match input {
+                ComponentInput::ContactGesture(g) => Update::intent((g.intent, g.phase, g.first)),
+                _ => Update::ignored(),
+            }
+        }
+    }
+    let vp = [400.0, 400.0];
+    let ms = 1_000_000u64;
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.set_gesture_policy(contact_gestures::Policy::logical(1.0));
+    comps.push(TransformRig);
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+    comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+    let hits = assembly.hits;
+    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let mut send = |id, phase, pos, t| {
+        let ev = PointerEvent::touch(id, phase, pos, vp, t).with_device_ns(t);
+        dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+    };
+    assert!(send(1, PointerPhase::Down, [100.0, 100.0], 10 * ms).is_empty());
+    assert!(send(2, PointerPhase::Down, [300.0, 100.0], 11 * ms).is_empty());
+    assert!(send(2, PointerPhase::Move, [312.0, 100.0], 20 * ms).is_empty(), "12 pt on one finger is 6 pt pan/zoom and stays pending");
+    assert_eq!(send(2, PointerPhase::Move, [317.0, 100.0], 30 * ms), vec![(Intent::Transform, PointerPhase::Move, true)]);
+    assert_eq!(send(1, PointerPhase::Up, [100.0, 100.0], 40 * ms), vec![]);
+    assert_eq!(send(2, PointerPhase::Move, [325.0, 100.0], 50 * ms), vec![(Intent::Transform, PointerPhase::Move, false)]);
+    assert_eq!(send(2, PointerPhase::Up, [325.0, 100.0], 60 * ms), vec![(Intent::Transform, PointerPhase::Up, false)]);
+}

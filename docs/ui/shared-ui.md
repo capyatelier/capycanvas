@@ -581,8 +581,9 @@ Ordinary pen motion does not produce UI snapshots.
 The host calls `frame(now_ns, presentation_ns)` at display time and presents the
 renderer-owned composite through the GPU viewport presenter. Only explicit
 exports and visual tests read pixels back. Camera movement uses the same
-forward/inverse transform for drawing and display. Shared `TouchGesture`
-interprets two fingers as anchored pan/zoom/rotation. In Off, including Auto when
+forward/inverse transform for drawing and display. Shared `TouchGesture` interprets two or more fingers as anchored
+pan/zoom/rotation and keeps panning seamlessly if fingers join or lift until
+the last finger leaves the canvas. In Off, including Auto when
 it resolves to Off, one finger drags what Move or Edit Points would take under a
 pen: images, paths, transform handles and anchors; a segment tap adds an anchor. Draw admits
 full-pressure finger contacts through the drawing tools. A second finger within
@@ -654,8 +655,8 @@ remain alternatives. OS-owned shortcuts cannot be captured by the app.
 
 Wayland touchpad pinch scale, rotation and translation, and the web's Ctrl-wheel
 pinch and browser gesture events where available, feed the shared camera.
-Selecting Zoom or Rotate View also allows one-finger navigation; adding a second
-finger rebases to the shared two-finger gesture. Hosts expose navigation cursor
+Selecting Zoom or Rotate View also allows one-finger navigation; adding another
+finger rebases to the shared multi-finger gesture. Hosts expose navigation cursor
 identities from `InputReply.navigation_cursor`.
 
 Next drawing and Previous drawing use shared commands and custom bindings, with
@@ -714,8 +715,9 @@ A shared `layer-core::RotationSnap` retains the raw
 angle while holding exactly at quarter turns within 3°. Between 3° and 10°,
 a continuous cubic response eases back to free rotation with matching endpoint
 slopes. Pan and pinch retain their midpoint anchor. Gesture starts rebase to the
-current displayed angle, finger changes discard residual movement, and release
-adds no motion. The transient snapping state never enters artwork or recovery.
+current displayed angle, finger additions or lifts rebase without a jump and
+discard residual rotation snap, and release adds no motion. The transient
+snapping state never enters artwork or recovery.
 
 The ctk readout reads numeric specifications from `UiCatalog` and menu sections
 and buttons from `UiSession::zoom_menu`. Its `rotation_section`

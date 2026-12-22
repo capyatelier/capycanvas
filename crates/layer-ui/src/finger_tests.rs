@@ -755,3 +755,40 @@ fn a_finger_sample_past_its_hold_deadline_holds_before_the_timer_frame_runs() {
     finger_sample(&mut s, 1, ContactPhase::Move, [251., 301.], due_ms + 50);
     assert!(s.color_picker_overlay().is_some(), "the hold happened before this sample");
 }
+
+#[test]
+fn continuous_navigation_preserves_off_draw_and_move_canvas_through_lift_and_new_stroke() {
+    for mode in [FingerDrawing::Off, FingerDrawing::On, FingerDrawing::MoveCanvas] {
+        let mut s = finger_session();
+        s.state.settings.finger_drawing = mode;
+        let checkpoint = s.engine.checkpoint();
+        finger_sample(&mut s, 1, ContactPhase::Down, [300., 400.], 10);
+        finger_sample(&mut s, 2, ContactPhase::Down, [500., 400.], 20);
+        finger_sample(&mut s, 1, ContactPhase::Move, [330., 400.], 30);
+        finger_sample(&mut s, 2, ContactPhase::Move, [530., 400.], 40);
+        finger_sample(&mut s, 3, ContactPhase::Down, [430., 500.], 50);
+        finger_sample(&mut s, 3, ContactPhase::Move, [460., 500.], 60);
+        finger_sample(&mut s, 3, ContactPhase::Up, [460., 500.], 70);
+        finger_sample(&mut s, 2, ContactPhase::Up, [530., 400.], 80);
+        let before_one = s.state.camera.clone();
+        finger_sample(&mut s, 1, ContactPhase::Move, [331., 400.], 90);
+        assert!((s.state.camera.translation[0] - before_one.translation[0] - 1.0).abs() < 0.01, "{mode:?}");
+        let readd = finger_sample(&mut s, 4, ContactPhase::Down, [531., 400.], 100);
+        assert!(!readd.paint, "{mode:?}: re-adding a finger during transform must not paint");
+        finger_sample(&mut s, 4, ContactPhase::Move, [561., 400.], 110);
+        finger_sample(&mut s, 4, ContactPhase::Up, [561., 400.], 120);
+        finger_sample(&mut s, 1, ContactPhase::Up, [331., 400.], 130);
+        finger_frames(&mut s, 132);
+        assert_eq!(s.engine.checkpoint(), checkpoint, "{mode:?}: navigation leaves artwork unchanged");
+        assert_eq!(s.engine.metrics().committed_strokes, 0, "{mode:?}");
+
+        let cam_before = s.state.camera.clone();
+        let fresh = finger_sample(&mut s, 5, ContactPhase::Down, [250., 300.], 300);
+        assert_eq!(fresh.paint, mode == FingerDrawing::On, "{mode:?}: fresh finger restores mode");
+        finger_sample(&mut s, 5, ContactPhase::Move, [350., 300.], 320);
+        finger_sample(&mut s, 5, ContactPhase::Up, [350., 300.], 340);
+        finger_frames(&mut s, 342);
+        assert_eq!(s.engine.metrics().committed_strokes, u64::from(mode == FingerDrawing::On), "{mode:?}");
+        assert_eq!(s.state.camera != cam_before, mode == FingerDrawing::MoveCanvas, "{mode:?}");
+    }
+}

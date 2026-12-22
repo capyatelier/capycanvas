@@ -321,7 +321,8 @@ both.
 
 Shared Rust implements the modes below on every touch host. Off retains
 gesture-only drawing contacts: color-picker holds, handle/object/path drags and
-Hand navigation. Two fingers navigate, and two to four fingers tap.
+Hand navigation. Two or more fingers navigate (and keep panning smoothly until
+the last finger lifts), and two to four fingers tap.
 
 | Mode | One finger |
 | --- | --- |
@@ -342,10 +343,10 @@ painting.
   selections, figures, gradients, vector paths and the clone source. Fingers
   paint at full pressure on every host.
 - **A finger stroke starts at once but stays provisional** for the multi-finger
-  tap window. If a second finger lands in that window, the stroke is withdrawn
-  without an undo step and the fingers navigate, tap or scrub. If the finger
-  stays within touch slop for the long-press time, the stroke is withdrawn and
-  the touch-and-hold color picker starts (`deferred_edits.rs`,
+  the tap window, the stroke is withdrawn without an undo step and the fingers
+  navigate (continuing cleanly if more fingers join or lift), tap or scrub. If
+  the finger stays within touch slop for the long-press time, the stroke is
+  withdrawn and the touch-and-hold color picker starts (`deferred_edits.rs`,
   `InputReply.cancel_paint`). The gesture recognizer admits the provisional
   contact with its original time and position, so taps, scrubs and navigation
   start as if it had never painted. While withdrawn, raw Finger samples are

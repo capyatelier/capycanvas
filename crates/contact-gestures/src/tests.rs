@@ -244,3 +244,135 @@ fn tap_sequence_enforces_slop_time_distance_devices_and_triple_tap() {
     assert_eq!(veto.down(1u8, TapDevice::Mouse, 0, [10.0, 10.0], 200 * ms, mouse_spec), None);
     assert_eq!(veto.up(TapDevice::Mouse, 0, [10.0, 10.0], 220 * ms, true), None);
 }
+
+#[test]
+fn canvas_transform_thresholds_reduction_and_scrub_priority() {
+    let policy = Policy::logical(1.0);
+    let ms = 1_000_000u64;
+
+    let mut pan = Contacts::default();
+    pan.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
+    pan.contact(2, Phase::Down, Some([200.0, 0.0]), 11 * ms, policy, true);
+    assert_eq!(pan.contact(1, Phase::Move, Some([8.0, 0.0]), 20 * ms, policy, true), None);
+    assert_eq!(pan.contact(2, Phase::Move, Some([208.0, 0.0]), 21 * ms, policy, true), None);
+    assert!(pan.transform().is_none(), "exact 8 pt pan stays pending");
+    assert_eq!(pan.contact(1, Phase::Move, Some([8.02, 0.0]), 22 * ms, policy, true), Some(Intent::Transform));
+    let t = pan.transform().unwrap();
+    assert!((t.from[0] - 108.0).abs() < 1e-4 && (t.to[0] - 108.01).abs() < 1e-4 && (t.scale - 1.0).abs() < 1e-3);
+
+    let mut zoom = Contacts::default();
+    zoom.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
+    zoom.contact(2, Phase::Down, Some([256.0, 0.0]), 11 * ms, policy, true);
+    assert_eq!(zoom.contact(2, Phase::Move, Some([272.0, 0.0]), 20 * ms, policy, true), None);
+    assert!(zoom.transform().is_none(), "exact 8 pt radius/pan stays pending");
+    assert_eq!(zoom.contact(2, Phase::Move, Some([272.04, 0.0]), 21 * ms, policy, true), Some(Intent::Transform));
+    let tz = zoom.transform().unwrap();
+    assert!((tz.scale - 136.02 / 136.0).abs() < 1e-5 && (tz.from[0] - 136.0).abs() < 1e-4 && (tz.to[0] - 136.02).abs() < 1e-4);
+
+    let mut rot = Contacts::default();
+    rot.contact(1, Phase::Down, Some([-100.0, 0.0]), 10 * ms, policy, true);
+    rot.contact(2, Phase::Down, Some([100.0, 0.0]), 11 * ms, policy, true);
+    let exact = 0.08_f32;
+    let (s0, c0) = exact.sin_cos();
+    assert_eq!(rot.contact(1, Phase::Move, Some([-100.0 * c0, -100.0 * s0]), 20 * ms, policy, true), None);
+    assert_eq!(rot.contact(2, Phase::Move, Some([100.0 * c0, 100.0 * s0]), 21 * ms, policy, true), None);
+    assert!(rot.transform().is_none(), "exact 8 pt arc stays pending");
+    let over = 0.081_f32;
+    let (s1, c1) = over.sin_cos();
+    assert_eq!(rot.contact(2, Phase::Move, Some([100.0 * c1, 100.0 * s1]), 22 * ms, policy, true), Some(Intent::Transform));
+    assert!(rot.transform().unwrap().rotation > 0.0);
+
+    let mut reverse = Contacts::default();
+    reverse.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
+    reverse.contact(2, Phase::Down, Some([200.0, 0.0]), 11 * ms, policy, true);
+    for (step, dx) in [6.0, 0.0, 6.0, 0.0].into_iter().enumerate() {
+        assert_eq!(reverse.contact(1, Phase::Move, Some([dx, 0.0]), (20 + step as u64 * 2) * ms, policy, true), None);
+        assert_eq!(reverse.contact(2, Phase::Move, Some([200.0 + dx, 0.0]), (21 + step as u64 * 2) * ms, policy, true), None);
+    }
+    assert!(reverse.decided().is_none());
+
+    let mut seam = Contacts::default();
+    seam.contact(1, Phase::Down, Some([100.0, 100.0]), 10 * ms, policy, true);
+    seam.contact(2, Phase::Down, Some([0.0, 101.0]), 11 * ms, policy, true);
+    seam.contact(1, Phase::Move, Some([120.0, 100.0]), 15 * ms, policy, true);
+    seam.contact(1, Phase::Move, Some([100.0, 100.0]), 16 * ms, policy, true);
+    seam.contact(2, Phase::Move, Some([0.0, 99.0]), 20 * ms, policy, true);
+    let ts = seam.transform().unwrap();
+    assert!(ts.rotation > 0.0 && ts.rotation < 0.1, "seam crossing stays small positive: {}", ts.rotation);
+
+    let mut coincident = Contacts::default();
+    coincident.contact(1, Phase::Down, Some([100.0, 100.0]), 10 * ms, policy, true);
+    coincident.contact(2, Phase::Down, Some([100.0, 100.0]), 11 * ms, policy, true);
+    assert_eq!(coincident.contact(1, Phase::Move, Some([110.0, 100.0]), 20 * ms, policy, true), None);
+    assert_eq!(coincident.contact(2, Phase::Move, Some([110.0, 100.0]), 21 * ms, policy, true), Some(Intent::Transform));
+    let tc = coincident.transform().unwrap();
+    assert!((tc.scale - 1.0).abs() < 1e-6 && tc.rotation.abs() < 1e-6 && (tc.to[0] - tc.from[0] - 5.0).abs() < 1e-4);
+
+    let mut unequal = Contacts::default();
+    unequal.contact(1, Phase::Down, Some([100.0, 0.0]), 10 * ms, policy, true);
+    unequal.contact(2, Phase::Down, Some([-90.0, 0.0]), 11 * ms, policy, true);
+    unequal.contact(3, Phase::Down, Some([-10.0, 0.0]), 12 * ms, policy, true);
+    unequal.contact(1, Phase::Move, Some([130.0, 0.0]), 15 * ms, policy, true);
+    unequal.contact(1, Phase::Move, Some([100.0, 0.0]), 16 * ms, policy, true);
+    unequal.contact(3, Phase::Move, Some([-10.0, 10.0]), 20 * ms, policy, true);
+    let tu = unequal.transform().unwrap();
+    assert!(tu.rotation.is_finite() && tu.rotation.abs() < 0.25, "inner finger angle is downweighted: {}", tu.rotation);
+
+    let mut small = Contacts::default();
+    small.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
+    small.contact(2, Phase::Down, Some([200.0, 0.0]), 11 * ms, policy, true);
+    for step in 1..=200u64 {
+        let x = step as f32 * 0.04;
+        assert_eq!(small.contact(1, Phase::Move, Some([x, 0.0]), (20 + step * 2) * ms, policy, true), None);
+        assert_eq!(small.contact(2, Phase::Move, Some([200.0 + x, 0.0]), (21 + step * 2) * ms, policy, true), None);
+    }
+    assert!(small.decided().is_none(), "200 * 0.04 = 8.0 stays pending");
+    assert_eq!(small.contact(1, Phase::Move, Some([8.04, 0.0]), 600 * ms, policy, true), Some(Intent::Transform));
+    let t_small = small.transform().unwrap();
+    assert!((t_small.to[0] - t_small.from[0] - 0.02).abs() < 1e-4, "no catch-up jump on crossing: {t_small:?}");
+
+    let mut wide = Contacts::default();
+    wide.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
+    wide.contact(2, Phase::Down, Some([1000.0, 0.0]), 11 * ms, policy, true);
+    assert_eq!(wide.contact(2, Phase::Move, Some([988.0, 0.0]), 20 * ms, policy, true), None);
+    assert!(wide.transform().is_none(), "12 pt on 1000 pt wide pair stays pending");
+    assert_eq!(wide.contact(2, Phase::Move, Some([983.0, 0.0]), 25 * ms, policy, true), Some(Intent::Transform));
+    let tw = wide.transform().unwrap();
+    assert!((tw.from[0] - 494.0).abs() < 1e-4 && (tw.to[0] - 491.5).abs() < 1e-4);
+    assert!((tw.scale - 491.5 / 494.0).abs() < 1e-5 && tw.rotation.abs() < 1e-6);
+
+    let mut pending_lift = Contacts::default();
+    pending_lift.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
+    pending_lift.contact(2, Phase::Down, Some([1000.0, 0.0]), 11 * ms, policy, true);
+    pending_lift.contact(2, Phase::Move, Some([988.0, 0.0]), 20 * ms, policy, true);
+    pending_lift.contact(1, Phase::Up, Some([0.0, 0.0]), 30 * ms, policy, true);
+    assert_eq!(pending_lift.contact(2, Phase::Move, Some([987.0, 0.0]), 40 * ms, policy, true), None);
+    assert!(pending_lift.transform().is_none(), "pending lift must not convert old drift into 1-finger drag");
+
+    let mut pan_after_pinch = Contacts::default();
+    pan_after_pinch.contact(1, Phase::Down, Some([300.0, 400.0]), 10 * ms, policy, true);
+    pan_after_pinch.contact(2, Phase::Down, Some([500.0, 400.0]), 15 * ms, policy, true);
+    pan_after_pinch.contact(1, Phase::Move, Some([350.0, 400.0]), 60 * ms, policy, true);
+    pan_after_pinch.contact(2, Phase::Move, Some([450.0, 400.0]), 65 * ms, policy, true);
+    pan_after_pinch.contact(2, Phase::Up, Some([450.0, 400.0]), 80 * ms, policy, true);
+    pan_after_pinch.contact(1, Phase::Move, Some([362.0, 400.0]), 90 * ms, policy, true);
+    assert!(pan_after_pinch.transform().is_some());
+    assert_eq!(pan_after_pinch.contact(1, Phase::Up, Some([362.0, 400.0]), 100 * ms, policy, true), None);
+    assert!(pan_after_pinch.released_pair().is_none(), "deliberate continued pan clears quick pinch");
+
+    let mut scrub = Contacts::default();
+    for id in 0..3u64 { scrub.contact(id, Phase::Down, Some([300.0 + 80.0 * id as f32, 400.0]), (10 + id) * ms, policy, true); }
+    let mut saw_transform = false;
+    let mut saw_scrub = false;
+    for (step, dx) in [60.0, 0.0, 60.0].into_iter().enumerate() {
+        for id in 0..3u64 {
+            let intent = scrub.contact(id, Phase::Move, Some([300.0 + 80.0 * id as f32 + dx, 400.0]), (50 + step as u64 * 50 + id) * ms, policy, true);
+            saw_transform |= intent == Some(Intent::Transform);
+            if intent == Some(Intent::Scrub) {
+                saw_scrub = true;
+                assert!(scrub.transform().is_none());
+            }
+        }
+    }
+    assert!(saw_transform && saw_scrub && scrub.decided() == Some(Intent::Scrub));
+}

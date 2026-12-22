@@ -1465,3 +1465,86 @@ fn tap_slop_keeps_the_live_camera_still_and_exact_boundary_excludes_history() {
         }
     }
 }
+
+#[test]
+fn continuous_canvas_navigation_follows_three_fingers_and_single_finger_continuation() {
+    for lift_first_oldest in [false, true] {
+        let mut s = painted_session();
+        s.state.settings.finger_drawing = FingerDrawing::Off;
+        bind(&mut s, "touch.tap.2", "command.AddLayer");
+        let layers = s.state.layers.len();
+        let checkpoint = s.engine.checkpoint();
+        finger(&mut s, 1, ContactPhase::Down, [300., 400.], 10);
+        finger(&mut s, 2, ContactPhase::Down, [500., 400.], 20);
+        finger(&mut s, 1, ContactPhase::Move, [330., 400.], 30);
+        finger(&mut s, 2, ContactPhase::Move, [530., 400.], 40);
+        let after_pair = s.state.camera.clone();
+        finger(&mut s, 3, ContactPhase::Down, [430., 500.], 50);
+        assert_eq!(s.state.camera, after_pair, "adding a third finger must not jump");
+        finger(&mut s, 3, ContactPhase::Move, [460., 500.], 60);
+        assert_ne!(s.state.camera, after_pair, "moving a third finger continues the transform");
+        let after_trio = s.state.camera.clone();
+        finger(&mut s, 4, ContactPhase::Down, [430., 300.], 65);
+        assert_eq!(s.state.camera, after_trio, "adding a fourth finger must not jump");
+        finger(&mut s, 4, ContactPhase::Move, [460., 300.], 70);
+        assert_ne!(s.state.camera, after_trio, "moving a fourth finger continues the transform");
+        let after_quad = s.state.camera.clone();
+        finger(&mut s, 4, ContactPhase::Cancel, [460., 300.], 72);
+        assert_eq!(s.state.camera, after_quad, "cancelling a member rebases without jumping");
+        finger(&mut s, 3, ContactPhase::Up, [460., 500.], 75);
+        let (lifted, survivor, pos) = if lift_first_oldest { (1, 2, [530., 400.]) } else { (2, 1, [330., 400.]) };
+        finger(&mut s, lifted, ContactPhase::Up, [0., 0.], 80);
+        assert_eq!(s.state.camera, after_quad, "lifting down to one finger must not jump");
+        let anchor = s.state.camera.input_transform().map(Point { x: pos[0], y: pos[1] });
+        finger(&mut s, survivor, ContactPhase::Move, [pos[0] + 1., pos[1]], 90);
+        let moved = s.state.camera.input_transform().map(Point { x: pos[0] + 1., y: pos[1] });
+        assert!((moved.x - anchor.x).hypot(moved.y - anchor.y) < 0.01, "1 pt surviving pan keeps anchor");
+        assert!((s.state.camera.translation[0] - after_quad.translation[0] - 1.0).abs() < 0.01);
+        let before_readd = s.state.camera.clone();
+        finger(&mut s, 5, ContactPhase::Down, [pos[0] + 101., pos[1]], 100);
+        assert_eq!(s.state.camera, before_readd, "re-adding a second finger must not jump");
+        finger(&mut s, 5, ContactPhase::Move, [pos[0] + 131., pos[1]], 110);
+        assert_ne!(s.state.camera, before_readd);
+        finger(&mut s, 5, ContactPhase::Up, [pos[0] + 131., pos[1]], 120);
+        finger(&mut s, survivor, ContactPhase::Up, [pos[0] + 1., pos[1]], 130);
+        assert_eq!(s.state.layers.len(), layers, "rebound tap must not leak");
+        assert_eq!(s.engine.checkpoint(), checkpoint, "history must not leak");
+        assert!(!s.animating_view(), "quick fit must not leak");
+    }
+
+    let mut s = painted_session();
+    s.state.camera.rotate_to(0.7).unwrap();
+    finger(&mut s, 10, ContactPhase::Down, [300., 400.], 0);
+    finger(&mut s, 11, ContactPhase::Down, [500., 400.], 10);
+    finger(&mut s, 10, ContactPhase::Move, [350., 400.], 60);
+    finger(&mut s, 11, ContactPhase::Move, [450., 400.], 70);
+    finger(&mut s, 11, ContactPhase::Up, [450., 400.], 80);
+    finger(&mut s, 10, ContactPhase::Move, [365., 400.], 90);
+    finger(&mut s, 10, ContactPhase::Up, [365., 400.], 100);
+    assert!(!s.animating_view(), "continued pan after first lift suppresses quick fit");
+
+    let mut s = painted_session();
+    let start_cam = s.state.camera.clone();
+    let painted = s.engine.document().clone();
+    scrub_contacts(&mut s, ContactPhase::Down, [0.; 2], 0, 3);
+    scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 100, 3);
+    assert_ne!(s.state.camera.view(), start_cam.view(), "provisional navigation runs during scrub leg 1");
+    scrub_contacts(&mut s, ContactPhase::Move, [0., 0.], 200, 3);
+    scrub_contacts(&mut s, ContactPhase::Move, [60., 0.], 300, 3);
+    assert_eq!(s.state.camera.view(), start_cam.view(), "completed scrub restores starting view");
+    assert!(s.engine.document().target_operations(s.engine.document().working.target.unwrap()).unwrap().is_empty());
+    scrub_contacts(&mut s, ContactPhase::Up, [60., 0.], 350, 3);
+    invoke(&mut s, CommandId::Undo);
+    assert_live_artwork_eq(s.engine.document(), &painted);
+
+    let mut incomplete = painted_session();
+    let start_cam = incomplete.state.camera.clone();
+    let painted = incomplete.engine.document().clone();
+    scrub_contacts(&mut incomplete, ContactPhase::Down, [0.; 2], 0, 3);
+    scrub_contacts(&mut incomplete, ContactPhase::Move, [60., 0.], 100, 3);
+    let moved_cam = incomplete.state.camera.view();
+    assert_ne!(moved_cam, start_cam.view());
+    scrub_contacts(&mut incomplete, ContactPhase::Up, [60., 0.], 200, 3);
+    assert_eq!(incomplete.state.camera.view(), moved_cam, "incomplete scrub retains its navigation");
+    assert_live_artwork_eq(incomplete.engine.document(), &painted);
+}

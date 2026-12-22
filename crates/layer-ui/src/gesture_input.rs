@@ -52,7 +52,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && (self.eyedropper.picking.previous.is_none() || (self.eyedropper.calibration.is_some() && !indirect
                         && (self.touch.contacts.only(id) || !self.touch.contacts.active())))
                     && (self.touch_canvas_idle() || self.finger.recognizing())
-                    && (self.finger.recognizing() || indirect || phase != ContactPhase::Down || self.finger_mode() == FingerDrawing::MoveCanvas || !self.object_touch_hit(position));
+                    && (self.finger.recognizing() || indirect || phase != ContactPhase::Down || self.finger_mode() == FingerDrawing::MoveCanvas || self.touch.contacts.active() || !self.object_touch_hit(position));
                 let policy = self.interaction.touch_policy;
                 self.touch.sample(id, phase, position, time_ns, policy, eligible)
                     .filter(|gesture| !indirect || matches!(gesture, TouchGesture::Scrub | TouchGesture::QuickPinch { .. }))
@@ -96,12 +96,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         reply.handled = true;
         if let Some(camera) = self.interaction.gesture_camera.take()
             && camera.viewport == self.state.camera.viewport
-            && camera != self.state.camera
         {
-            let revision = self.state.camera.revision + 1;
-            self.state.camera = Camera { revision, ..camera };
-            self.sync_camera();
-            reply.change = reply.change.merged(self.changed(regions::CAMERA, true));
+            self.navigation.free = None;
+            self.navigation.rotation_snap.reset();
+            self.touch.reset_rotation();
+            if camera != self.state.camera {
+                let revision = self.state.camera.revision + 1;
+                self.state.camera = Camera { revision, ..camera };
+                self.sync_camera();
+                reply.change = reply.change.merged(self.changed(regions::CAMERA, true));
+            }
         }
         if !matches!(action, UiAction::Invoke { command } if !self.command(command).enabled) {
             let change = self.dispatch(action)?;

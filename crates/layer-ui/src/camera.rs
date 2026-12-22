@@ -452,12 +452,10 @@ impl TouchGesture {
     pub(crate) fn apply(&mut self, camera: &mut Camera, single_pan: bool, settings: &crate::Settings) -> Option<[f32; 2]> {
         if !self.contacts.active() || self.navigation == Navigation::Blocked { return None; }
         self.navigation = Navigation::Active;
-        let Some(motion) = self.contacts.transform() else {
-            if self.contacts.decided() == Some(contact_gestures::Intent::Transform) { self.reset_rotation(); }
-            return None;
-        };
+        let motion = self.contacts.transform()?;
         if self.contacts.repeat_fingers() == 1 {
-            return (single_pan && camera.gesture(motion.from, motion.to, 1., 0.).is_ok()).then_some(motion.to);
+            let allowed = single_pan || self.contacts.decided() == Some(contact_gestures::Intent::Transform);
+            return (allowed && camera.gesture(motion.from, motion.to, 1., 0.).is_ok()).then_some(motion.to);
         }
         camera.rotation_gesture(motion.from, motion.to, motion.scale,
             if settings.rotate_with_two_fingers { motion.rotation } else { 0. },
@@ -612,6 +610,15 @@ mod tests {
         let before = camera.clone();
         touch.update(&mut camera, 2, PenPhase::Up, at(6.), false, &settings);
         assert_eq!(camera, before);
+        let after_lift = camera.clone();
+        touch.update(&mut camera, 1, PenPhase::Move, [302., 300.], false, &settings);
+        assert!((camera.translation[0] - after_lift.translation[0] - 2.).abs() < 0.01);
+        assert_eq!(camera.rotation, after_lift.rotation);
+        let before = camera.clone();
+        touch.update(&mut camera, 4, PenPhase::Down, [500., 300.], false, &settings);
+        assert_eq!(camera, before);
+        touch.update(&mut camera, 1, PenPhase::Up, [302., 300.], false, &settings);
+        touch.update(&mut camera, 4, PenPhase::Up, [500., 300.], false, &settings);
     }
 
     #[test]
@@ -664,6 +671,27 @@ mod tests {
         touch.update(&mut camera, 3, PenPhase::Down, [400.0, 300.0], false, &settings);
         touch.update(&mut camera, 2, PenPhase::Up, [200.0, 300.0], false, &settings);
         assert_eq!(camera, before);
+        let anchor3 = camera.input_transform().map(Point { x: 300.0, y: 200.0 });
+        assert!(touch.update(&mut camera, 3, PenPhase::Move, [440.0, 300.0], false, &settings));
+        near(anchor3, camera.input_transform().map(Point { x: 320.0, y: 200.0 }));
+        let before4 = camera.clone();
+        touch.update(&mut camera, 4, PenPhase::Down, [350.0, 450.0], false, &settings);
+        assert_eq!(camera, before4);
+        assert!(touch.update(&mut camera, 4, PenPhase::Move, [390.0, 450.0], false, &settings));
+        assert_ne!(camera, before4);
+        let before_lift = camera.clone();
+        touch.update(&mut camera, 4, PenPhase::Up, [390.0, 450.0], false, &settings);
+        touch.update(&mut camera, 1, PenPhase::Up, [200.0, 100.0], false, &settings);
+        assert_eq!(camera, before_lift);
+        let surviving_anchor = camera.input_transform().map(Point { x: 440.0, y: 300.0 });
+        assert!(touch.update(&mut camera, 3, PenPhase::Move, [441.0, 300.0], false, &settings));
+        near(surviving_anchor, camera.input_transform().map(Point { x: 441.0, y: 300.0 }));
+        let mut no_rot = settings.clone();
+        no_rot.rotate_with_two_fingers = false;
+        let rot_before = camera.rotation;
+        touch.update(&mut camera, 5, PenPhase::Down, [241.0, 300.0], false, &no_rot);
+        assert!(touch.update(&mut camera, 5, PenPhase::Move, [241.0, 380.0], false, &no_rot));
+        assert_eq!(camera.rotation, rot_before);
         touch.clear();
         assert!(!touch.update(&mut camera, 3, PenPhase::Move, [300.0, 300.0], false, &settings));
     }

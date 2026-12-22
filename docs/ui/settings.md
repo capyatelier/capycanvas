@@ -359,8 +359,8 @@ little faster so both moves settle at about the same time. Both take
 100 to 400 ms. Reduced motion makes both moves instant.
 Other navigation leaves outward pinches as ordinary zoom. Both fingers must
 move, finish the pinch within 300 ms and lift within 100 ms of each other.
-Pans, cancellation and extra contacts cannot reset the view. Slow pinches
-retain ordinary navigation.
+Pans, cancellation, extra contacts and continued panning after lifting one
+finger cannot reset the view. Slow pinches retain ordinary navigation.
 
 Touch → Fingers includes separate **Quick pinch to fit** and
 **Reverse pinch to restore view** switches. Both start on and are saved with the
@@ -370,10 +370,12 @@ as ordinary zoom. The same switches apply to touchscreen and trackpad contacts.
 Three fingers scrub to clear the active layer with one Undo step. Move all three
 fingers together in any direction, reverse, then reverse again without lifting.
 Each leg travels at least twice the host's touch slop; the gesture finishes within
-two seconds. The shared recognizer follows the initial direction, allowing
-sideways jitter but rejecting pinches, circles, incomplete scrubs and extra or
-replaced fingers. It clears once per contact group, restores the starting view
-and keeps the remaining contacts from moving it. Layer locks and Clear Layer's
+two seconds. The canvas may pan provisionally while you scrub; once the scrub
+completes, it clears once per contact group, restores the starting view and
+keeps the remaining contacts from moving it (an incomplete scrub keeps the view
+where you moved it). The shared recognizer follows the initial direction,
+allowing sideways jitter but rejecting pinches, circles, incomplete scrubs and
+extra or replaced fingers. Layer locks and Clear Layer's
 other availability rules still apply. Pen input, a picker, an open popup or an
 active canvas edit cancels recognition. Every client except macOS
 forwards touchscreen contacts; macOS forwards indirect trackpad contacts to the
