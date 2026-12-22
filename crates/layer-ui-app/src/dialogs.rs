@@ -375,7 +375,7 @@ impl<'a> OpenDialog<'a> {
         }
     }
 
-    fn dismiss(&self) -> Option<UiAction> {
+    pub(crate) fn dismiss(&self) -> Option<UiAction> {
         match self {
             Self::Workspace(view) => workspace::header(view, DialogHeaderAction::Cancel),
             _ => self.header(DialogHeaderAction::Cancel, true),

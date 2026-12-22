@@ -12515,6 +12515,30 @@ fn dlg_1_new_drawing_floats_gtks_two_panes_inline_rows_and_footer_then_stacks_wh
 }
 
 #[test]
+fn a_click_outside_any_dialog_closes_it_as_its_cancel_does_and_a_click_on_its_card_does_not() {
+    use layer_ui::SettingsPage;
+    for open in [UiAction::OpenSettings { page: SettingsPage::Appearance }, UiAction::Invoke { command: CommandId::CanvasSize },
+        UiAction::Invoke { command: CommandId::ImageSize }] {
+        let mut session = test_session();
+        session.dispatch(open.clone()).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+        let cancel = crate::page_dialog_dismissal(&snap).expect("an open dialog");
+        let card = host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID)
+            .and_then(|(_, node)| node.bounds()).expect("dialog card");
+        let inside = host.pointer_click([card.x0 as f32 + 4.0, card.y1 as f32 - 4.0], [1200.0, 900.0], 1_000_000);
+        assert!(!inside.ui_actions().any(|a| *a == cancel), "{open:?}: a click on the card keeps the dialog");
+        let outside = host.pointer_click([card.x0 as f32 * 0.5, 450.0], [1200.0, 900.0], 2_000_000);
+        assert!(outside.ui_actions().any(|a| *a == cancel), "{open:?}: an outside click sends {cancel:?}");
+        publish_dialog(&mut host, &mut session, outside, &mut snap, 3_000_000);
+        assert!(crate::page_dialog_dismissal(&snap).is_none(), "{open:?} closed");
+    }
+}
+
+#[test]
 fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cancels_its_job() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{HostRequestKind, PreferenceKind, SettingsPage};

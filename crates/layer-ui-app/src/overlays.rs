@@ -788,7 +788,7 @@ fn popup_part_update(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) 
         return canvas_part_intent(ctx, part, hit).map_or_else(Update::consumed, Update::intent);
     }
     if let P::Form(form) = part { return dialog_part_update(ctx, *form, hit); }
-    if *part == P::DialogScrim && let Some(action) = ctx.snapshot().and_then(OpenDialog::of).and_then(|dialog| dialog.dismiss_sheet()) {
+    if *part == P::DialogScrim && let Some(action) = ctx.snapshot().and_then(OpenDialog::of).and_then(|dialog| dialog.dismiss_sheet().or_else(|| dialog.dismiss())) {
         return Update::intent(AppIntent::from(action));
     }
     if ctx.snapshot().is_some_and(modal_open) { return Update::consumed(); }
