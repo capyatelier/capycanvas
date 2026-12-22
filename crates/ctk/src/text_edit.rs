@@ -417,8 +417,9 @@ impl InlineTextEditor {
         ));
         editor.edit_styles().insert(StyleProperty::Locale(fonts.locale()));
         editor.set_text(initial_text);
+        let has_fonts = fonts.has_fonts();
         let (resident, font_epoch, _) = fonts.snapshot_font_context();
-        let font_cx = if font_epoch == 0 { FontContext::new() } else { resident };
+        let font_cx = if has_fonts { resident } else { FontContext::new() };
         let mut this = Self {
             box_rect: Rect::new(0.0, 0.0, 120.0, 22.0),
             scale, scroll_x: std::cell::Cell::new(0.0), editor, history: EditHistory::default(), fonts, font_epoch, font_cx, layout_cx: LayoutContext::new(),
@@ -430,7 +431,12 @@ impl InlineTextEditor {
 
     pub(crate) fn sync_fonts(&mut self) -> bool {
         if self.fonts.epoch() == self.font_epoch { return false; }
-        (self.font_cx, self.font_epoch, _) = self.fonts.snapshot_font_context();
+        let has_fonts = self.fonts.has_fonts();
+        let (resident, font_epoch, _) = self.fonts.snapshot_font_context();
+        self.font_epoch = font_epoch;
+        if has_fonts {
+            self.font_cx = resident;
+        }
         self.editor.edit_styles().insert(StyleProperty::Locale(self.fonts.locale()));
         self.editor.set_width(None);
         self.refresh_fonts_for_text();

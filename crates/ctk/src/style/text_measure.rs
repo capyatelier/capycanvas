@@ -1605,6 +1605,26 @@ mod tests {
     }
 
     #[test]
+    fn inline_editor_keeps_selection_when_locale_changes_before_resident_fonts_load() {
+        let store = ResidentFontStore::from_packages(Vec::new());
+        assert!(!store.has_fonts());
+        assert!(store.set_locale("en") && store.epoch() > 0 && !store.has_fonts());
+        let mut editor = crate::text_edit::InlineTextEditor::with_fonts("Photo", 14.0, 1.0, store.clone());
+        assert_eq!(editor.selected_text(), Some("Photo"));
+        assert!(store.set_locale("fr") && editor.sync_fonts());
+        assert_eq!(editor.selected_text(), Some("Photo"));
+        let (face, _) = latin_test_fonts();
+        store.register_resident_fonts(vec![FontPackage::generic(GenericFamily::SansSerif, vec![face])]);
+        assert!(store.has_fonts() && editor.sync_fonts());
+        assert_eq!(editor.selected_text(), Some("Photo"));
+        for ch in "Inks".chars() {
+            let key = crate::text_edit::KeyPress { keysym: ch as u32, utf8: ch.to_string(), modifiers: Default::default() };
+            assert_eq!(editor.handle_key(&key), crate::text_edit::InlineEditResult::Continue);
+        }
+        assert_eq!(editor.committed_text(), "Inks");
+    }
+
+    #[test]
     fn parley_measurer_shapes_and_caches_real_text() {
         shared_resident_fonts().wait_until_ready();
         let mut cached = CachedTextMeasurer::new();
