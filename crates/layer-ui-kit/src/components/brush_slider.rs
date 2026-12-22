@@ -24,14 +24,20 @@ const FROST_THUMB_ALPHA_SCALE: [f32; 2] = [0.72, 0.62];
 const FROST_THUMB_ALPHA_RANGE: [f32; 2] = [0.40, 0.72];
 const FROST_THUMB_PRESS_BOOST: f32 = 0.12;
 const FROST_THUMB_PRESS_MAX: f32 = 0.84;
-const KNOB_OUTER_EDGE_ALPHA: [f32; 2] = [0.15, 0.24];
-const KNOB_SHADOW_ALPHA: [f32; 2] = [0.18, 0.30];
-const KNOB_SHADOW_OFFSET_Y: f32 = 1.0;
-const KNOB_SHADOW_BLUR: f32 = 3.5;
+const FROSTED_KNOB: KnobDepth = KnobDepth { edge_alpha: [0.15, 0.24], edge_width_scale: 1.0, shadow_alpha: [0.18, 0.30], shadow_offset_y: 1.0, shadow_blur: 3.5 };
+const SOLID_KNOB: KnobDepth = KnobDepth { edge_alpha: [0.08, 0.10], edge_width_scale: 0.5, shadow_alpha: [0.08, 0.18], shadow_offset_y: 0.5, shadow_blur: 1.0 };
 const FROST_THUMB_RIM_ALPHA: [f32; 2] = [0.72, 0.56];
 const UNIT_ALPHA: f32 = 0.65;
 const TITLE_FONT_RATIO: f32 = 0.75;
 const MIN_READOUT_FONT_PX: f32 = 8.0;
+
+struct KnobDepth {
+    edge_alpha: [f32; 2],
+    edge_width_scale: f32,
+    shadow_alpha: [f32; 2],
+    shadow_offset_y: f32,
+    shadow_blur: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushSliderGeometry {
@@ -405,16 +411,17 @@ impl BrushWedgeSlider<'_> {
             theme.state_tint(c.thumb, self.state, 0.0, 0.16)
         };
         let glass = theme.uses_glass();
+        let depth = if glass { &FROSTED_KNOB } else { &SOLID_KNOB };
         let border = if theme.high_contrast {
             Border::new(c.text.with_alpha(THUMB_BORDER_ALPHA * alpha_mul), bw)
         } else {
             let edge = if c.dark { Color::WHITE } else { c.shadow };
-            Border::new(edge.with_alpha(KNOB_OUTER_EDGE_ALPHA[dark] * alpha_mul), bw)
+            Border::new(edge.with_alpha(depth.edge_alpha[dark] * alpha_mul), bw * depth.edge_width_scale)
         };
         let shadow = (!theme.high_contrast).then_some(Shadow {
-            color: c.shadow.with_alpha(KNOB_SHADOW_ALPHA[dark] * alpha_mul),
-            offset: [0.0, KNOB_SHADOW_OFFSET_Y * scale],
-            blur_radius: KNOB_SHADOW_BLUR * scale,
+            color: c.shadow.with_alpha(depth.shadow_alpha[dark] * alpha_mul),
+            offset: [0.0, depth.shadow_offset_y * scale],
+            blur_radius: depth.shadow_blur * scale,
         });
         let mut frost_alpha = (c.surface.0[3] * FROST_THUMB_ALPHA_SCALE[dark])
             .clamp(FROST_THUMB_ALPHA_RANGE[0], FROST_THUMB_ALPHA_RANGE[1]);
@@ -1768,18 +1775,18 @@ mod tests {
                     let thumb_rect = geom.thumb_rect_at(0.0);
                     let dark_idx = usize::from(dark);
                     let expected_edge = if dark {
-                        Color::WHITE.with_alpha(KNOB_OUTER_EDGE_ALPHA[dark_idx]).0
+                        Color::WHITE.with_alpha(FROSTED_KNOB.edge_alpha[dark_idx]).0
                     } else {
-                        glass.palette.shadow.with_alpha(KNOB_OUTER_EDGE_ALPHA[dark_idx]).0
+                        glass.palette.shadow.with_alpha(FROSTED_KNOB.edge_alpha[dark_idx]).0
                     };
                     let shadow_alpha = cmds.iter().find_map(|c| match *c {
                         DrawCmd::ShadowSdf { rect, shape: ShapeKind::Superellipse, color, offset, blur_radius, .. }
                             if rect == thumb_rect
-                                && offset == [0.0, KNOB_SHADOW_OFFSET_Y]
-                                && (blur_radius - KNOB_SHADOW_BLUR).abs() < 1e-4 => Some(color[3]),
+                                && offset == [0.0, FROSTED_KNOB.shadow_offset_y]
+                                && (blur_radius - FROSTED_KNOB.shadow_blur).abs() < 1e-4 => Some(color[3]),
                         _ => None,
                     }).expect("soft superellipse drop shadow on frosted knob");
-                    assert!((shadow_alpha - KNOB_SHADOW_ALPHA[dark_idx]).abs() < 1e-4);
+                    assert!((shadow_alpha - FROSTED_KNOB.shadow_alpha[dark_idx]).abs() < 1e-4);
                     let (tint, outer_border) = cmds.iter().find_map(|c| match *c {
                         DrawCmd::GlassPanel { rect, shape: ShapeKind::Superellipse, mode: GlassMode::CanvasBlur, contrast: None, tint, border_color, border_width, .. }
                             if rect == thumb_rect && border_width > 0.0 => Some((tint, border_color)),
@@ -1830,20 +1837,25 @@ mod tests {
             assert!(alphas[0] > alphas[1] && alphas[1] > alphas[2], "frosted alpha tracks Low > Medium > High: {alphas:?}");
 
             let dark_idx = usize::from(dark);
-            let expected_soft_edge = if dark {
-                Color::WHITE.with_alpha(KNOB_OUTER_EDGE_ALPHA[dark_idx]).0
+            let expected_hairline = if dark {
+                Color::WHITE.with_alpha(SOLID_KNOB.edge_alpha[dark_idx]).0
             } else {
-                opaque.palette.shadow.with_alpha(KNOB_OUTER_EDGE_ALPHA[dark_idx]).0
+                opaque.palette.shadow.with_alpha(SOLID_KNOB.edge_alpha[dark_idx]).0
             };
             let (opaque_geom, opaque_cmds) = paint_slider(&opaque, ToolbarNumericBinding::BrushSize, Axis::Vertical, Interaction::NONE, &marks);
             assert!(!opaque_cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })), "Off never paints GlassPanel");
-            assert!(opaque_cmds.iter().any(|c| matches!(*c, DrawCmd::ShadowSdf { rect, shape: ShapeKind::Superellipse, color, .. }
+            assert!(opaque_cmds.iter().any(|c| matches!(*c, DrawCmd::ShadowSdf { rect, shape: ShapeKind::Superellipse, color, offset, blur_radius, .. }
                 if rect == opaque_geom.thumb_rect_at(0.0)
-                    && (color[3] - KNOB_SHADOW_ALPHA[dark_idx]).abs() < 1e-4)));
-            assert!(opaque_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, shape: ShapeKind::Superellipse, fill, border_color, .. }
+                    && (color[3] - SOLID_KNOB.shadow_alpha[dark_idx]).abs() < 1e-4
+                    && offset == [0.0, SOLID_KNOB.shadow_offset_y]
+                    && (blur_radius - SOLID_KNOB.shadow_blur).abs() < 1e-4)),
+                "solid knob keeps a tight, faint shadow: {opaque_cmds:#?}");
+            assert!(opaque_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, shape: ShapeKind::Superellipse, fill, border_color, border_width, .. }
                 if rect == opaque_geom.thumb_rect_at(0.0)
                     && fill == opaque.palette.thumb.0
-                    && border_color == expected_soft_edge)));
+                    && border_color == expected_hairline
+                    && border_width == opaque.metrics.border.standard * 0.5)),
+                "solid knob draws a faint hairline edge: {opaque_cmds:#?}");
 
             let (hc_geom, hc_cmds) = paint_slider(&hc, ToolbarNumericBinding::BrushSize, Axis::Vertical, Interaction::NONE, &marks);
             assert!(!hc_cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. } | DrawCmd::ShadowSdf { .. })), "HighContrast never paints GlassPanel or ShadowSdf");
@@ -1885,8 +1897,8 @@ mod tests {
             }.paint(ctx, &opaque));
             assert!(scaled_cmds.iter().any(|c| matches!(*c, DrawCmd::ShadowSdf { rect, shape: ShapeKind::Superellipse, offset, blur_radius, .. }
                 if rect == scaled_geom.thumb_rect_at(0.0)
-                    && offset == [0.0, KNOB_SHADOW_OFFSET_Y * scaled_geom.scale]
-                    && (blur_radius - KNOB_SHADOW_BLUR * scaled_geom.scale).abs() < 1e-4)));
+                    && offset == [0.0, SOLID_KNOB.shadow_offset_y * scaled_geom.scale]
+                    && (blur_radius - SOLID_KNOB.shadow_blur * scaled_geom.scale).abs() < 1e-4)));
             assert!(scaled_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, shape: ShapeKind::Superellipse, .. }
                 if rect == scaled_geom.thumb_rect_at(0.0))));
 
