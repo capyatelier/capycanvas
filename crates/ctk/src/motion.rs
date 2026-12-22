@@ -359,6 +359,10 @@ impl CompositorMotionState {
         if let Some(fade) = &mut self.cross_fade { fade.start_ns.get_or_insert(now_ns); }
     }
 
+    pub fn cancel_cross_fade(&mut self) {
+        self.cross_fade = None;
+    }
+
     pub fn cross_fade_opacity(&self, now_ns: u64) -> Option<f32> {
         self.cross_fade?.outgoing_opacity(now_ns)
     }

@@ -156,6 +156,23 @@ impl ChromeStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiAlonePlan {
+    Draw { draw_held_base: bool },
+    WaitCompile,
+    HoldSurface,
+}
+
+fn frame_chrome_flags(frame: &ComposedFrame) -> (bool, bool, bool) {
+    frame.chrome.as_ref().map_or((false, false, false), |c| {
+        (
+            c.still.is_some(),
+            !c.backdrops.is_empty(),
+            c.elevated_backdrops.iter().any(|layer| !layer.is_empty()),
+        )
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ComposedPresent {
     Canvas(ViewState),
@@ -937,10 +954,25 @@ fn drop_transition_off_thread(native: NativeTransition) {
     ctk_loop::run_detached("capy-transition-drop", move || drop(native));
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasSwitchIntent {
+    #[default]
+    SameDocument,
+    TabSwitch,
+    SurfaceOnly,
+}
+
+impl CanvasSwitchIntent {
+    pub fn captures_held(self) -> bool {
+        !matches!(self, Self::SurfaceOnly)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct CanvasTransition {
     state: Arc<std::sync::Mutex<TransitionState>>,
     extent: [u32; 2],
+    intent: CanvasSwitchIntent,
 }
 #[derive(Default)]
 struct TransitionState {
@@ -982,6 +1014,7 @@ struct NativeTransition {
     instance: wgpu::Instance,
     child: Box<dyn CanvasSurface>,
     held: Option<layer_render_wgpu::HeldCanvas>,
+    intent: CanvasSwitchIntent,
     parents: Vec<ParentRelease>,
     presented_serial: Option<u64>,
 }
@@ -1016,7 +1049,13 @@ impl Drop for ParentRelease {
 }
 struct TransitionReply(CanvasTransition, Option<ParentRelease>);
 impl CanvasTransition {
-    pub fn new(extent: [u32; 2]) -> Self { Self { extent, ..Default::default() } }
+    pub fn new(extent: [u32; 2]) -> Self {
+        Self::with_intent(extent, CanvasSwitchIntent::SameDocument)
+    }
+    pub fn with_intent(extent: [u32; 2], intent: CanvasSwitchIntent) -> Self {
+        Self { extent, intent, ..Default::default() }
+    }
+    pub fn intent(&self) -> CanvasSwitchIntent { self.intent }
     fn listen(&self, commands: ChannelSender<Command>) {
         let mut state = self.state.lock().unwrap();
         if state.ready { let _ = commands.send(Command::Wake); }
@@ -1036,9 +1075,13 @@ impl TransitionReply {
         let mut state = self.0.state.lock().unwrap();
         if state.ready { return; }
         if let Some(native) = &mut value && let Some(parent) = self.1.take() { native.parents.push(parent); }
-        if let Some(native) = value.as_mut().filter(|native| native.extent != self.0.extent)
-            && let Some(held) = native.held.take() {
-            ctk_loop::run_detached("capy-transition-drop", move || drop(held));
+        if let Some(native) = value.as_mut() {
+            native.intent = self.0.intent;
+            if (!self.0.intent.captures_held() || native.extent != self.0.extent)
+                && let Some(held) = native.held.take()
+            {
+                ctk_loop::run_detached("capy-transition-drop", move || drop(held));
+            }
         }
         state.ready = true;
         if let Some(forward) = state.forward.take() { drop(state); forward.finish(value); return; }
@@ -1456,7 +1499,27 @@ impl RenderWorker {
     pub fn capture_artwork(&self, on_done: ArtworkCaptured) {
         let _ = self.send(Command::CaptureArtwork(ArtworkCaptureReply(Some(on_done))));
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_surface_extent(&self, extent: [u32; 2]) {
+        if let Ok(mut slot) = self.probe_info.lock() {
+            *slot = Some(SurfaceProbeInfo {
+                backend: "Test".into(),
+                adapter: "Test".into(),
+                format: "Rgba8UnormSrgb".into(),
+                present_mode: "Mailbox".into(),
+                buffer_extent: extent,
+                maximum_frame_latency: 2,
+                swap_chain_addresses: Vec::new(),
+            });
+        }
+    }
     pub fn surface_probe_info(&self) -> Option<SurfaceProbeInfo> { self.probe_info.lock().ok()?.clone() }
+    pub fn switch_extent(&self) -> Option<[u32; 2]> {
+        self.surface_probe_info()
+            .map(|info| info.buffer_extent)
+            .or_else(|| self.transition.as_ref().map(|t| t.extent))
+            .filter(|[w, h]| *w > 0 && *h > 0)
+    }
     pub fn set_latency_trace(&self, trace: Option<Arc<crate::latency_trace::LatencyTrace>>) {
         self.latency_trace.set(trace);
     }
@@ -2830,6 +2893,9 @@ struct Worker {
     #[cfg(target_arch = "wasm32")]
     compile_pacer: Option<Rc<CompilePacerState>>,
     transition: Option<CanvasTransition>,
+    awaiting_switch_handoff: bool,
+    inherited_surface: bool,
+    inherited_extent: Option<[u32; 2]>,
     preparation: Option<Arc<PreparationSignal>>,
     captures: VecDeque<PendingCapture>,
     capture_flights: VecDeque<CaptureFlight>,
@@ -2881,6 +2947,7 @@ struct Worker {
     hdr_rendition: Option<layer_core::color::hdr::SdrRendition>,
     screen_reported: Option<u64>,
     last_canvas_draw: Option<web_time::Instant>,
+    deferred_chrome_deadline: Option<web_time::Instant>,
     chrome: ChromeHandoff,
     chrome_requests: ChromeRequests,
     presented_chrome: Arc<ChromeStatus>,
@@ -3213,7 +3280,8 @@ impl Worker {
                     let optional = !pending_thumbnails.is_empty() && !frame_admissible && quiet > now;
                     let facts = WorkerFacts {
                         work: reserve || matches!(idle, PreparationCommand::Ready) || self.captures_runnable()
-                            || context_capture.is_none() && thumbnail_ready && thumbnail_progress && !pending_thumbnails.is_empty(),
+                            || context_capture.is_none() && thumbnail_ready && thumbnail_progress && !pending_thumbnails.is_empty()
+                            || self.chrome_quiet_due_at(stamp),
                         submission: self.renderer.has_pending_submission(),
                         head: pending_frames.front().map_or(Head::Absent, |frame| self.head(frame, &startup_progress, context_capture.is_some())),
                         visible: !self.hidden && self.host_frame().is_none_or(|frame| frame.visible),
@@ -3537,8 +3605,25 @@ impl Worker {
                 if state.ready { reply.finish(transition.take_value(&mut state)); }
                 else { state.forward = Some(reply); }
             } else {
-                let held = self.presenter.capture_held(self.renderer.device(), self.renderer.queue());
-                reply.finish(Some(NativeTransition { extent: [self.config.width,self.config.height], surface: self.surface, instance: self.instance, child: self.child, held, parents: Vec::new(), presented_serial: self.presented_serial }));
+                let intent = reply.0.intent;
+                let extent = if self.surface_configured {
+                    [self.config.width, self.config.height]
+                } else {
+                    self.inherited_extent.unwrap_or([self.config.width, self.config.height])
+                };
+                let held = intent.captures_held()
+                    .then(|| self.presenter.capture_held(self.renderer.device(), self.renderer.queue()))
+                    .flatten();
+                reply.finish(Some(NativeTransition {
+                    extent,
+                    surface: self.surface,
+                    instance: self.instance,
+                    child: self.child,
+                    held,
+                    intent,
+                    parents: Vec::new(),
+                    presented_serial: self.presented_serial,
+                }));
             }
         }
         Ok(())
@@ -3556,14 +3641,36 @@ impl Worker {
         color: layer_core::color::DocumentColor,
         localization: &layer_ui::Localizer,
     ) -> Result<Self, String> {
-        let (mut child, inherited, held, transition, presented_serial) = match transition.as_ref().map(CanvasTransition::take) {
-            Some(Some(Some(NativeTransition { surface, mut child, held, presented_serial, .. }))) => {
-                child.set_clock(clock.clone());
-                (child, Some(surface), held, None, presented_serial)
-            }
-            Some(None) => (parent.create_surface(clock.clone())?, None, None, transition, None),
-            Some(Some(None)) | None => (parent.create_surface(clock.clone())?, None, None, None, None),
-        };
+        let requested_intent = transition.as_ref().map(CanvasTransition::intent);
+        let requested_extent = transition.as_ref().map(|t| t.extent).filter(|[w, h]| *w > 0 && *h > 0);
+        let (mut child, inherited, held, transition, presented_serial, awaiting_switch_handoff, inherited_surface, inherited_extent) =
+            match transition.as_ref().map(CanvasTransition::take) {
+                Some(Some(Some(NativeTransition { extent, surface, mut child, held, intent, presented_serial, .. }))) => {
+                    child.set_clock(clock.clone());
+                    let inherited_extent = Some(extent).filter(|[w, h]| *w > 0 && *h > 0).or(requested_extent);
+                    (child, Some(surface), held, None, presented_serial, intent.captures_held(), true, inherited_extent)
+                }
+                Some(None) => (
+                    parent.create_surface(clock.clone())?,
+                    None,
+                    None,
+                    transition,
+                    None,
+                    requested_intent.is_some_and(CanvasSwitchIntent::captures_held),
+                    true,
+                    requested_extent,
+                ),
+                Some(Some(None)) | None => (
+                    parent.create_surface(clock.clone())?,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                ),
+            };
         let compositor_gpu = child.compositor_gpu()?;
         let launcher_chose_gpu = layer_host::gpu::launcher_chose_gpu(|name| std::env::var_os(name));
         let instance = platform.create_instance();
@@ -3675,6 +3782,9 @@ impl Worker {
             #[cfg(target_arch = "wasm32")]
             compile_pacer,
             transition,
+            awaiting_switch_handoff,
+            inherited_surface,
+            inherited_extent,
             watch: gpu.watch,
             device_failure: None,
             preparation:None,captures:VecDeque::new(),capture_flights:VecDeque::new(),capture_front_waits:false,preparation_wake:None,
@@ -3722,6 +3832,7 @@ impl Worker {
             hdr_rendition: color.depth.is_float().then_some(Default::default()),
             screen_reported: None,
             last_canvas_draw: None,
+            deferred_chrome_deadline: None,
             chrome: ChromeHandoff::default(),
             chrome_requests: ChromeRequests::default(),
             presented_chrome,
@@ -3768,13 +3879,61 @@ impl Worker {
     fn host_present_spent(&self) -> bool {
         self.host_frame().is_some_and(|frame| !frame.active || self.presented_serial == Some(frame.serial))
     }
+    fn canvas_handoff_ready(&self) -> bool {
+        self.renderer.has_presentable_frame()
+            && (!(self.awaiting_switch_handoff || self.inherited_surface) || self.renderer.showing_drawing())
+    }
+    fn cancel_held_for_hidden_or_idle(&mut self, canvas_idle: bool) {
+        self.presenter.clear_held(canvas_idle);
+        self.awaiting_switch_handoff = false;
+    }
+    fn holds_ui_surface(&self, frame: &ComposedFrame, draw_held: bool) -> bool {
+        if frame.self_contained_ui() {
+            return false;
+        }
+        if draw_held && (self.chrome.first == FirstChrome::Submitted || self.presented_view.is_some()) {
+            return true;
+        }
+        let has_compatible_held = draw_held
+            && self.presenter.has_compatible_held(
+                &self.renderer,
+                frame.physical,
+                self.child.buffer_quarter_turns(),
+            );
+        !has_compatible_held && (self.awaiting_switch_handoff || self.inherited_surface)
+    }
+    fn ui_alone_plan(&mut self, frame: &ComposedFrame, draw_held: bool) -> UiAlonePlan {
+        if self.holds_ui_surface(frame, draw_held) {
+            return UiAlonePlan::HoldSurface;
+        }
+        let (has_still, has_base, has_elevated) = frame_chrome_flags(frame);
+        let has_compatible_held = draw_held
+            && !frame.self_contained_ui()
+            && self.presenter.has_compatible_held(
+                &self.renderer,
+                frame.physical,
+                self.child.buffer_quarter_turns(),
+            );
+        let ready = self.presenter.ui_pipelines_ready(
+            &self.renderer,
+            has_still,
+            has_base,
+            has_elevated,
+            !frame.glass_fallbacks.is_empty(),
+            has_compatible_held,
+        );
+        if !ready {
+            return UiAlonePlan::WaitCompile;
+        }
+        UiAlonePlan::Draw { draw_held_base: has_compatible_held }
+    }
     fn present_owed(&self) -> bool {
         if self.live_preview_invalidated() {
             return false;
         }
-        self.pending_present && self.renderer.has_presentable_frame()
+        self.pending_present && self.canvas_handoff_ready()
             || self.chrome_unshown() && (self.geometry_changed || self.presents_chrome_alone())
-            || self.chrome.needs_publication() && self.renderer.has_presentable_frame()
+            || self.chrome.needs_publication() && self.canvas_handoff_ready()
     }
     fn flush_host_if_free(&mut self, pending_frames: bool, report: &FrameReport, #[cfg(any(test, feature = "test-support"))] count: &AtomicUsize) -> Result<(), String> {
         if self.host_frame().is_some() && !self.host_present_spent() {
@@ -3788,14 +3947,18 @@ impl Worker {
     }
     #[cfg(target_arch = "wasm32")]
     fn present_blocked_for_compile(&mut self) -> bool {
-        if self.hidden || !self.child.attached() {
+        if self.hidden || !self.child.attached() || self.transition.is_some() {
             return false;
         }
         if self.pending_present
-            && self.renderer.has_presentable_frame()
+            && self.canvas_handoff_ready()
             && self.presenter.pipelines_ready(&self.renderer)
             && self.presenter.chrome_ready()
         {
+            if let Some(frame) = self.composed_chrome().and_then(|c| c.latest()) {
+                let (has_still, _, has_elevated) = frame_chrome_flags(&frame);
+                return self.presenter.canvas_glass_ready(&self.renderer, has_still, has_elevated);
+            }
             return true;
         }
         let Some(chrome) = self.composed_chrome() else { return false; };
@@ -3804,12 +3967,12 @@ impl Worker {
             return false;
         }
         match self.composed_present(chrome.as_ref(), &frame) {
-            ComposedPresent::Canvas(_) => true,
-            ComposedPresent::Ui { .. } => {
-                (frame.glass_fallbacks.is_empty() || self.presenter.glass_fallbacks_ready(&self.renderer))
-                    && (!frame.chrome.as_ref().is_some_and(|c| {
-                        c.still.is_some() || c.elevated_backdrops.iter().any(|l| !l.is_empty())
-                    }) || self.presenter.elevated_glass_ready(&self.renderer))
+            ComposedPresent::Canvas(_) => {
+                let (has_still, _, has_elevated) = frame_chrome_flags(&frame);
+                self.presenter.canvas_glass_ready(&self.renderer, has_still, has_elevated)
+            }
+            ComposedPresent::Ui { draw_held } => {
+                matches!(self.ui_alone_plan(&frame, draw_held), UiAlonePlan::Draw { .. })
             }
             ComposedPresent::Wait => false,
         }
@@ -3831,13 +3994,26 @@ impl Worker {
         }
     }
     fn flush_present(&mut self, pending_frames: bool, report: &FrameReport, #[cfg(any(test, feature = "test-support"))] count: &AtomicUsize) -> Result<(), String> {
+        if let Some(chrome) = self.composed_chrome()
+            && (chrome.canvas_idle() || (chrome.canvas_hidden() && chrome.latest().is_some_and(|frame| frame.covers_canvas || frame.hides_content)))
+        {
+            self.cancel_held_for_hidden_or_idle(chrome.canvas_idle());
+        }
         self.settle(pending_frames);
-        let canvas_present = self.pending_present && self.renderer.has_presentable_frame();
-        let chrome_present = self.chrome_unshown() && (self.geometry_changed || self.presents_chrome_alone());
+        let now = web_time::Instant::now();
+        let canvas_present = self.pending_present && self.canvas_handoff_ready();
+        let chrome_unshown = self.chrome_unshown();
+        let chrome_quiet_at = self.last_canvas_draw.map(|draw| draw + self.canvas_quiet_after());
+        let chrome_alone = self.composed_chrome().is_none() || chrome_quiet_at.is_none_or(|due| due <= now);
+        let chrome_present = chrome_unshown && (self.geometry_changed || chrome_alone);
         if canvas_present || chrome_present {
+            self.deferred_chrome_deadline = None;
             self.present(self.pending_aim, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
             if !self.pending_present { self.pending_aim = FrameAim::default(); }
         } else {
+            self.deferred_chrome_deadline = (!self.hidden && self.child.attached() && chrome_unshown && !chrome_alone)
+                .then_some(chrome_quiet_at)
+                .flatten();
             self.publish_chrome(#[cfg(any(test, feature = "test-support"))] count.load(Ordering::Acquire))?;
         }
         self.sync_presented_drawing(report);
@@ -4166,7 +4342,7 @@ impl Worker {
                 self.presented_chrome.value.store(CHROME_READY, Ordering::Release);
                 notify_chrome_ready(&self.wake, &self.presented_chrome);
             }
-        } else if self.last_view.is_some() && self.renderer.has_presentable_frame()
+        } else if self.last_view.is_some() && self.canvas_handoff_ready()
             && self.presenter.pipelines_ready(&self.renderer) && self.presenter.chrome_ready() {
             let done = Arc::new(AtomicBool::new(false));
             let completed = done.clone();
@@ -4290,6 +4466,7 @@ impl Worker {
         if self.pending_present {
             if self.renderer.has_presentable_frame() && self.renderer.showing_drawing() {
                 self.last_canvas_draw = Some(web_time::Instant::now());
+                self.deferred_chrome_deadline = None;
             }
             if self.host_frame().is_some() {
                 self.pending_aim = frame.aim;
@@ -4320,7 +4497,7 @@ impl Worker {
             self.chrome.can_present()
                 && self.presenter.pipelines_ready(&self.renderer)
                 && self.presenter.chrome_ready()
-                && self.renderer.has_presentable_frame()
+                && self.canvas_handoff_ready()
         });
         let shows_over = frame.shows_over(
             self.geometry.map_or(0, |geometry| geometry.epoch),
@@ -4336,18 +4513,34 @@ impl Worker {
         )
     }
 
+    fn chrome_quiet_due_at(&self, stamp: Stamp) -> bool {
+        !self.host_present_spent()
+            && self.deferred_chrome_deadline.is_some_and(|due| {
+                !self.hidden && self.child.attached() && self.chrome_unshown() && due <= stamp.instant
+            })
+    }
+
     fn chrome_quiet_deadline(&self, stamp: Stamp) -> Option<u64> {
-        if self.hidden || !self.chrome_unshown() || !self.child.attached() {
-            return None;
-        }
-        self.last_canvas_draw.map(|draw| stamp.ns(draw + self.canvas_quiet_after()))
+        self.deferred_chrome_deadline
+            .filter(|&due| !self.hidden && self.child.attached() && self.chrome_unshown() && due > stamp.instant)
+            .map(|due| stamp.ns(due))
     }
 
     fn chrome_unshown(&self) -> bool {
         let Some(chrome) = self.composed_chrome() else { return false; };
         let Some(frame) = chrome.latest() else { return false; };
-        frame.revision != self.shown_chrome
-            && !matches!(self.composed_present(chrome.as_ref(), &frame), ComposedPresent::Wait)
+        if frame.revision == self.shown_chrome {
+            return false;
+        }
+        match self.composed_present(chrome.as_ref(), &frame) {
+            ComposedPresent::Wait => false,
+            ComposedPresent::Ui { draw_held }
+                if self.transition.is_none() && self.holds_ui_surface(&frame, draw_held) =>
+            {
+                false
+            }
+            _ => true,
+        }
     }
 
     fn canvas_shown(&self) -> bool {
@@ -4355,12 +4548,13 @@ impl Worker {
     }
 
     fn ink_settle_deadline(&self) -> Option<web_time::Instant> {
-        (self.presentation.settling() && self.renderer.showing_drawing() && self.canvas_shown())
+        (self.chrome.can_present() && self.presentation.settling() && self.renderer.showing_drawing() && self.canvas_shown())
             .then_some(self.presented_at?).map(|presented| presented + INK_SETTLE)
     }
 
     fn glass_settle_deadline(&self) -> Option<web_time::Instant> {
-        self.presenter.backdrop_settling().then_some(self.presented_at?).map(|presented| presented + self.canvas_quiet_after())
+        (self.chrome.can_present() && self.presenter.backdrop_settling())
+            .then_some(self.presented_at?).map(|presented| presented + self.canvas_quiet_after())
     }
 
     fn update_elevated_idle(&mut self) {
@@ -4493,6 +4687,7 @@ impl Worker {
         self.clock
             .set_present_timing(PresentTiming::for_surface(self.config.present_mode, self.platform.ink));
         self.surface_configured = true;
+        self.inherited_extent = None;
         self.presenter.set_target_retention(TargetRetention::for_surface(&self.config));
     }
 
@@ -4514,8 +4709,15 @@ impl Worker {
                 self.instance = native.instance;
                 self.child = native.child;
                 self.surface_configured = false;
+                self.awaiting_switch_handoff = native.intent.captures_held();
+                self.inherited_surface = true;
+                self.inherited_extent = Some(native.extent).filter(|[w, h]| *w > 0 && *h > 0).or(self.inherited_extent);
                 self.presenter.adopt_held(native.held);
                 self.presented_serial = self.presented_serial.max(native.presented_serial);
+            } else {
+                self.awaiting_switch_handoff = false;
+                self.inherited_surface = false;
+                self.inherited_extent = None;
             }
         }
         if self.host_present_spent() || self.drop_invalidated_live_preview() {
@@ -4528,27 +4730,35 @@ impl Worker {
             };
             match self.composed_present(chrome.as_ref(), &frame) {
                 ComposedPresent::Canvas(view) => {
-                    self.present_to_surface(view, Some((chrome, frame)), aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+                    let (has_still, _, has_elevated) = frame_chrome_flags(&frame);
+                    if self.presenter.canvas_glass_ready(&self.renderer, has_still, has_elevated) {
+                        self.present_to_surface(view, Some((chrome, frame)), aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+                    }
                 }
                 ComposedPresent::Wait => self.pending_present = false,
-                ComposedPresent::Ui { draw_held } if frame.revision != self.shown_chrome => {
-                    self.present_ui_alone(&chrome, &frame, draw_held)?;
+                ComposedPresent::Ui { draw_held } => {
+                    if !draw_held {
+                        self.cancel_held_for_hidden_or_idle(chrome.canvas_idle());
+                    }
+                    if frame.revision != self.shown_chrome {
+                        self.present_ui_alone(&chrome, &frame, draw_held)?;
+                    }
                 }
-                ComposedPresent::Ui { .. } => (),
             }
             return Ok(());
         }
         if !self.chrome.can_present() { return Ok(()); }
         if !self.presenter.pipelines_ready(&self.renderer) || !self.presenter.chrome_ready() {return Ok(());}
-        let Some(view) = self.last_view.filter(|_| self.renderer.has_presentable_frame()) else { return Ok(()); };
+        let Some(view) = self.last_view.filter(|_| self.canvas_handoff_ready()) else { return Ok(()); };
         self.present_to_surface(view, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
         Ok(())
     }
 
     fn present_ui_alone(&mut self, chrome: &Arc<dyn ComposedLayer>, frame: &ComposedFrame, draw_held: bool) -> Result<(), String> {
-        if !frame.glass_fallbacks.is_empty() && !self.presenter.glass_fallbacks_ready(&self.renderer) { return Ok(()); }
-        let needs_blur = frame.chrome.as_ref().is_some_and(|c| c.still.is_some() || c.elevated_backdrops.iter().any(|l| !l.is_empty()));
-        if needs_blur && !self.presenter.elevated_glass_ready(&self.renderer) { return Ok(()); }
+        let draw_held_base = match self.ui_alone_plan(frame, draw_held) {
+            UiAlonePlan::Draw { draw_held_base } => draw_held_base,
+            UiAlonePlan::WaitCompile | UiAlonePlan::HoldSurface => return Ok(()),
+        };
         let view = ViewState { width_px: frame.physical[0].max(1), height_px: frame.physical[1].max(1), document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let present_mode = self.presentation.ui_mode(self.canvas_shown());
         let Some(target) = self.acquire_target(view, present_mode)? else { return Ok(()) };
@@ -4560,7 +4770,7 @@ impl Worker {
         }
         let scale = OutputScale::new(frame.scale);
         self.presenter.set_corner_radius(frame.corner_radius * scale.factor());
-        self.presenter.encode_ui(&self.renderer, &mut encoder, &target_view, view, draw_held, &frame.glass_fallbacks).map_err(error)?;
+        self.presenter.encode_ui(&self.renderer, &mut encoder, &target_view, view, draw_held_base, &frame.glass_fallbacks).map_err(error)?;
         self.renderer.submit_commands([encoder.finish()]);
         drop(target_view);
         self.child.geometry(Geometry { epoch: frame.geometry, position: [0, 0], scale, corner_radius: frame.corner_radius });
@@ -4586,6 +4796,7 @@ impl Worker {
             }
         };
         if presented {
+            self.inherited_surface = false;
             if let Some(frame) = self.host_frame() {
                 self.presented_serial = Some(frame.serial);
             }
@@ -4810,15 +5021,20 @@ impl Worker {
                     chrome.commit(frame, [camera.width_px, camera.height_px]);
                 }
                 self.child.on_offscreen_present([camera.width_px, camera.height_px]);
+                self.presented_view = Some(camera);
                 true
             }
         };
         if let Some(frame) = &readiness {
             self.clock.frame_handed(frame, presented);
         }
+        if presented {
+            self.inherited_surface = false;
+        }
         if presented && self.renderer.showing_drawing() {
             self.presented_document = self.last_document;
             self.presented_whole = self.renderer.showing_whole_drawing();
+            self.awaiting_switch_handoff = false;
         }
         let (credited_nonempty, credited_empty) = self.live_candidates.on_present(presented);
         if let Some(count) = credited_nonempty {

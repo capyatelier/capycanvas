@@ -32,6 +32,9 @@ pub struct HeldCanvas {
     pub(crate) canvas: Option<wgpu::TextureView>,
     pub(crate) navigator: Option<(wgpu::TextureView, crate::pixel_rect::PixelRect)>,
     pub(crate) size: [u32; 2],
+    pub(crate) document_to_surface: [f32; 6],
+    pub(crate) document_extent: [u32; 2],
+    pub(crate) quarter_turns: u32,
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) encoding: SdrSurfaceColor,
     pub(crate) device: wgpu::Device,
@@ -57,8 +60,14 @@ impl HeldCanvas {
         document: Option<layer_core::PortableId>,
         canvas: Option<wgpu::TextureView>, navigator: Option<(wgpu::TextureView, crate::pixel_rect::PixelRect)>) -> Self {
         let bytes = canvas.iter().chain(navigator.iter().map(|(view,_)| view)).map(|view| crate::texture_bytes(view.texture())).sum();
-        Self {document,canvas,navigator,size,format,encoding,device:(**device).clone(),
+        Self {document,canvas,navigator,size,document_to_surface:[1.,0.,0.,1.,0.,0.],document_extent:[0,0],quarter_turns:0,format,encoding,device:(**device).clone(),
             shown:Arc::new(Shown(Arc::new(Charge::new(bytes,&device.transient_display,device.transient_memory.clone()))))}
+    }
+    pub(crate) fn with_paper(mut self, document_to_surface: [f32; 6], document_extent: [u32; 2], quarter_turns: u32) -> Self {
+        self.document_to_surface = document_to_surface;
+        self.document_extent = document_extent;
+        self.quarter_turns = quarter_turns;
+        self
     }
     pub fn canvas_texture(&self) -> Option<wgpu::Texture> {
         self.canvas.as_ref().map(|view| view.texture().clone())
@@ -66,8 +75,8 @@ impl HeldCanvas {
     pub(crate) fn covers(&self, document: Option<(u64, layer_core::PortableId)>, showing: bool) -> bool {
         !showing || self.document.is_none_or(|held| document.is_some_and(|(_, current)| current == held))
     }
-    pub(crate) fn compatible(&self, device:&PipelineDevice,size:[u32;2],format:wgpu::TextureFormat,encoding:SdrSurfaceColor)->bool {
-        self.device == **device && self.size == size && self.format == format && self.encoding == encoding
+    pub(crate) fn compatible(&self, device:&PipelineDevice,size:[u32;2],format:wgpu::TextureFormat,encoding:SdrSurfaceColor,quarter_turns:u32)->bool {
+        self.device == **device && self.size == size && self.format == format && self.encoding == encoding && self.quarter_turns == quarter_turns
     }
     pub(crate) fn retain_until_complete(&self, device:&PipelineDevice, encoder:&wgpu::CommandEncoder) {
         let retained = self.shown.0.clone();

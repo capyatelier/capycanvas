@@ -360,6 +360,7 @@ impl ComposedRig {
             Vec::new(),
             None,
             false,
+            false,
         );
         let frame = self.chrome.latest().unwrap();
         let dmg = self
@@ -754,7 +755,7 @@ fn elevated_drawer_blurs_ordered_lower_stack_survives_delayed_frame_and_updates_
     let bv0 = base0.create_view(&Default::default());
     let ev0 = [elev0[0].create_view(&Default::default())];
     driver.render_layers(device, queue, slot0, &bv0, &ev0, fresh0, extent, age0, Some(&s_red));
-    chrome.publish(&base0, vec![ctk_render::ElevatedChromeLayer { texture: elev0[0].clone(), coverage: vec![PixelRect::full(extent)] }], 1, extent, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(extent)], Vec::new(), None, false);
+    chrome.publish(&base0, vec![ctk_render::ElevatedChromeLayer { texture: elev0[0].clone(), coverage: vec![PixelRect::full(extent)] }], 1, extent, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(extent)], Vec::new(), None, false, false);
     let leased_n = chrome.latest().unwrap();
     let before_n = readback_rgba8(device, queue, &leased_n.elevated[0].texture, extent);
 
@@ -764,7 +765,7 @@ fn elevated_drawer_blurs_ordered_lower_stack_survives_delayed_frame_and_updates_
     let bv1 = base1.create_view(&Default::default());
     let ev1 = [elev1[0].create_view(&Default::default())];
     driver.render_layers(device, queue, slot1, &bv1, &ev1, fresh1, extent, age1, Some(&s_blue));
-    chrome.publish(&base1, vec![ctk_render::ElevatedChromeLayer { texture: elev1[0].clone(), coverage: vec![PixelRect::full(extent)] }], 1, extent, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(extent)], Vec::new(), None, false);
+    chrome.publish(&base1, vec![ctk_render::ElevatedChromeLayer { texture: elev1[0].clone(), coverage: vec![PixelRect::full(extent)] }], 1, extent, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(extent)], Vec::new(), None, false, false);
     let after_n = readback_rgba8(device, queue, &leased_n.elevated[0].texture, extent);
     assert_eq!(before_n, after_n, "publishing frame N+1 must never mutate leased frame N's elevated pixels");
     assert!(chrome.acquire_layers(device, 1).is_none(), "slot pairing must block third write while frame N is leased");
@@ -1196,6 +1197,7 @@ fn active_split_keeps_docked_label_and_command_count_edits_incremental() {
             Vec::new(),
             None,
             false,
+            false,
         );
         (out, base, elev[0].clone())
     };
@@ -1320,19 +1322,19 @@ fn closed_drawer_evicts_elevated_textures_and_backdrops_to_zero_without_extra_in
     ]);
     assert_eq!(chrome.elevated_bytes(), 0);
     let (slot0, base0, elev0, _, _) = chrome.acquire_layers(device, 1).unwrap();
-    chrome.publish(&base0, vec![ctk_render::ElevatedChromeLayer { texture: elev0[0].clone(), coverage: vec![PixelRect::full(hi_res)] }], 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false);
+    chrome.publish(&base0, vec![ctk_render::ElevatedChromeLayer { texture: elev0[0].clone(), coverage: vec![PixelRect::full(hi_res)] }], 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false, false);
     let (slot1, base1, elev1, _, _) = chrome.acquire_layers(device, 1).unwrap();
     assert_ne!(slot0, slot1);
-    chrome.publish(&base1, vec![ctk_render::ElevatedChromeLayer { texture: elev1[0].clone(), coverage: vec![PixelRect::full(hi_res)] }], 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false);
+    chrome.publish(&base1, vec![ctk_render::ElevatedChromeLayer { texture: elev1[0].clone(), coverage: vec![PixelRect::full(hi_res)] }], 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false, false);
     assert_eq!(chrome.elevated_bytes(), 2 * 2560 * 1600 * 4);
     for _ in 0..7 {
         let (_, b, e, _, _) = chrome.acquire_layers(device, 0).unwrap();
         assert!(e.is_empty());
-        chrome.publish(&b, Vec::new(), 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false);
+        chrome.publish(&b, Vec::new(), 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false, false);
         assert_eq!(chrome.elevated_bytes(), 2 * 2560 * 1600 * 4);
     }
     let (_, b, _, _, _) = chrome.acquire_layers(device, 0).unwrap();
-    chrome.publish(&b, Vec::new(), 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false);
+    chrome.publish(&b, Vec::new(), 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false, false);
     assert_eq!(chrome.elevated_bytes(), 0, "8 idle frames must evict elevated chrome textures to 0 bytes");
 
     let mut presenter = ViewportPresenter::for_renderer(&r, wgpu::TextureFormat::Rgba8Unorm);
@@ -1600,7 +1602,7 @@ fn skipped_elevated_close_clears_old_shadow_on_retained_target() {
         }).collect();
         drop(elev_views);
         drop(base_view);
-        rig.chrome.publish(&base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage, base_cov, Vec::new(), None, false);
+        rig.chrome.publish(&base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage, base_cov, Vec::new(), None, false, false);
     };
 
     let full_area = u64::from(extent[0]) * u64::from(extent[1]);
@@ -1705,7 +1707,7 @@ fn recheck2_high1_half_label_split_preserves_undamaged_half_with_panel_and_menu(
             }).collect();
             chrome.publish(
                 &base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage,
-                vec![PixelRect::full(extent)], Vec::new(), None, false,
+                vec![PixelRect::full(extent)], Vec::new(), None, false, false,
             );
             base
         };
@@ -1785,7 +1787,7 @@ fn recheck2_high2_removing_concave_panel_punch_matches_clean_render() {
         }).collect();
         chrome.publish(
             &base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage,
-            vec![PixelRect::full(extent)], Vec::new(), None, false,
+            vec![PixelRect::full(extent)], Vec::new(), None, false, false,
         );
         base
     };
@@ -1952,7 +1954,7 @@ fn recheck3_high2_high3_high4_half_label_pixel_preservation_and_image_fallback()
         }).collect();
         chrome.publish(
             &base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage,
-            vec![PixelRect::full(extent)], Vec::new(), None, false,
+            vec![PixelRect::full(extent)], Vec::new(), None, false, false,
         );
         (out, base)
     };
@@ -3096,7 +3098,7 @@ fn recheck9_two_control_insertion_with_stationary_punches_stays_under_budget() {
             &base,
             vec![ctk_render::ElevatedChromeLayer { texture: elev[0].clone(), coverage: vec![PixelRect::full(extent)] }],
             1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage,
-            vec![PixelRect::full(extent)], Vec::new(), None, false,
+            vec![PixelRect::full(extent)], Vec::new(), None, false, false,
         );
         out
     };
@@ -3189,7 +3191,7 @@ fn recheck9_sketch_header_hover_leaves_frosted_slider_knobs_out_of_base_damage()
         drop(ev);
         drop(bv);
         let elev_layers = elev.into_iter().map(|texture| ctk_render::ElevatedChromeLayer { texture, coverage: Vec::new() }).collect();
-        chrome.publish(&base, elev_layers, 1, extent, f64::from(scale), 0.0, None, &out.base_damage, &out.elevated_damage, Vec::new(), Vec::new(), None, false);
+        chrome.publish(&base, elev_layers, 1, extent, f64::from(scale), 0.0, None, &out.base_damage, &out.elevated_damage, Vec::new(), Vec::new(), None, false, false);
         host.ack_scene_presented(*scene_seq);
         (built.actions, built.scene.full_redraw, out, cls)
     };
@@ -3320,7 +3322,7 @@ fn recheck4_c_d_e_f_h_main_planner_invariants() {
         }).collect();
         chrome.publish(
             &base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage,
-            vec![PixelRect::full(extent)], Vec::new(), None, false,
+            vec![PixelRect::full(extent)], Vec::new(), None, false, false,
         );
         (out, base)
     };
@@ -3681,7 +3683,7 @@ fn owner_main_menu_and_more_open_close_have_zero_full_window_base_passes() {
             }).collect();
             chrome.publish(
                 &base, elev_layers, 1, extent, f64::from(scale), 0.0, None, &out.base_damage, &out.elevated_damage,
-                base_cov, Vec::new(), None, false,
+                base_cov, Vec::new(), None, false, false,
             );
             host.ack_scene_presented(*scene_seq);
             (built.scene, built.actions, built.animating, cls, out)

@@ -37,6 +37,7 @@ pub struct ComposedFrame {
     pub glass_fallbacks: Vec<(layer_render_wgpu::BackdropRegion, [f32; 4])>,
     pub chrome: Option<Arc<ComposedChromeState>>,
     pub covers_canvas: bool,
+    pub hides_content: bool,
     pub feedback: u64,
     pub lease: Option<Arc<dyn FrameLease>>,
 }
@@ -48,6 +49,10 @@ impl<T: MaybeSend + MaybeSync> FrameLease for T {}
 impl ComposedFrame {
     pub fn shows_over(&self, canvas_geometry: u64, canvas_extent: [u32; 2]) -> bool {
         self.geometry >= canvas_geometry && self.physical == canvas_extent
+    }
+
+    pub fn self_contained_ui(&self) -> bool {
+        self.covers_canvas || self.hides_content || self.chrome.as_ref().is_some_and(|c| c.still.is_some())
     }
 }
 

@@ -18,6 +18,7 @@ pub(super) struct DetachedWorkerPool {
     hold_presented: AtomicBool,
     hold_whole: AtomicBool,
     artwork_capture_texture: Mutex<Option<wgpu::Texture>>,
+    switch_intents: Mutex<Vec<Option<layer_canvas_host::render_thread::CanvasSwitchIntent>>>,
 }
 
 impl DetachedWorkerPool {
@@ -27,7 +28,12 @@ impl DetachedWorkerPool {
             hold_presented: AtomicBool::new(false),
             hold_whole: AtomicBool::new(false),
             artwork_capture_texture: Mutex::new(None),
+            switch_intents: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(super) fn take_switch_intents(&self) -> Vec<Option<layer_canvas_host::render_thread::CanvasSwitchIntent>> {
+        std::mem::take(&mut *self.switch_intents.lock().unwrap())
     }
 
     pub(super) fn set_artwork_capture_texture(&self, texture: Option<wgpu::Texture>) {
@@ -55,8 +61,11 @@ impl DetachedWorkerPool {
         &self,
         color: layer_core::color::DocumentColor,
         wake: Arc<dyn WakeHost>,
+        transition: Option<layer_canvas_host::render_thread::CanvasTransition>,
     ) -> RenderWorker {
+        self.switch_intents.lock().unwrap().push(transition.as_ref().map(layer_canvas_host::render_thread::CanvasTransition::intent));
         let (renderer, mut worker) = RenderWorker::detached(color, wake, Arc::new(ManualWaker));
+        renderer.set_test_surface_extent([1280, 800]);
         worker.hold_contexts();
         worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         worker.show_drawing();
@@ -587,6 +596,7 @@ impl OwnerFixture {
         let keys_handled = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let detached_pool = detached_spawns.then(|| Arc::new(DetachedWorkerPool::new()));
         if detached_pool.is_some() {
+            renderer.set_test_surface_extent([1280, 800]);
             worker.hold_contexts();
         }
         let surface_lease: Arc<dyn std::any::Any + Send + Sync> = match &detached_pool {
@@ -775,6 +785,12 @@ impl OwnerFixture {
                 .detached_pool
                 .as_ref()
                 .map_or(0, |pool| pool.take_frames())
+    }
+
+    pub(super) fn take_switch_intents(&self) -> Vec<Option<layer_canvas_host::render_thread::CanvasSwitchIntent>> {
+        self.detached_pool
+            .as_ref()
+            .map_or_else(Vec::new, |pool| pool.take_switch_intents())
     }
 
     pub(super) fn runtime(&self) -> &OwnerRuntime {

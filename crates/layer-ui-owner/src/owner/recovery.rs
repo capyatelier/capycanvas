@@ -390,7 +390,8 @@ impl OwnerRuntime {
     fn adopt_recovered(&mut self, restored: Restored, observed: Option<DestinationFingerprint>) -> Result<u64, String> {
         let Restored { drawing, restore, recovered } = restored;
         let project = restore.document().clone();
-        let transition = self.retire_for_switch();
+        let intent = self.canvas_switch_intent();
+        let transition = self.retire_for_switch(intent);
         let renderer = self.spawn_worker_for_color(project.composition().color, transition)?;
         let mut session = UiSession::from_project_localized_boxed(renderer, project, None, self.physical_extent(), self.services.platform(), self.localization.clone())?;
         let restored = session.restore_session(*restore, recovered, observed)?;

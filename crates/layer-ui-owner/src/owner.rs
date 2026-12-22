@@ -37,7 +37,7 @@ use layer_canvas_host::latency_trace::LatencyTrace;
 use layer_canvas_host::pacing::{
     next_refresh, same_refresh, FrameAim, Lead, Scheduled,
 };
-use layer_canvas_host::render_thread::{CanvasTransition, RenderWorker, WakeHost};
+use layer_canvas_host::render_thread::{CanvasSwitchIntent, CanvasTransition, RenderWorker, WakeHost};
 use layer_canvas_host::surface::{CanvasParent, Geometry, OutputScale};
 use layer_core::Point;
 use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
@@ -1244,16 +1244,15 @@ fn configure_incoming_session(
 
 fn retire_session_for_switch(
     session: &mut UiSession<RenderWorker>,
+    intent: CanvasSwitchIntent,
 ) -> (Option<CanvasTransition>, StartGate) {
     let discarded = session.discard_filter_trial();
     session.defer_publication(discarded);
     let transition = session
         .engine()
         .backend()
-        .surface_probe_info()
-        .map(|info| info.buffer_extent)
-        .filter(|[w, h]| *w > 0 && *h > 0)
-        .map(CanvasTransition::new);
+        .switch_extent()
+        .map(|extent| CanvasTransition::with_intent(extent, intent));
     let retirement = if let Some(transition) = &transition {
         session.renderer_mut().stop_for_switch(transition.clone())
     } else {
@@ -1288,7 +1287,7 @@ impl WorkerSpawnEnv<'_> {
     ) -> Result<RenderWorker, String> {
         #[cfg(test)]
         if let Some(pool) = self.surface_lease.downcast_ref::<fixture::DetachedWorkerPool>() {
-            let renderer = pool.spawn(color, self.wake.clone());
+            let renderer = pool.spawn(color, self.wake.clone(), transition);
             renderer.clock.set_dedicated_owner(true);
             self.host_textures.set_navigator(renderer.navigator_handle());
             let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
@@ -2071,6 +2070,7 @@ impl OwnerRuntime {
             #[cfg(any(test, feature = "test-support"))]
             all_stats: &self.all_stats,
         };
+        let intent = self.canvas_switch_intent();
         let Some((switched, change)) = close_drawing_tab_with(
             &mut self.drawing_tabs,
             &mut self.session,
@@ -2081,7 +2081,7 @@ impl OwnerRuntime {
                     session,
                     tid,
                     |active, color| {
-                        let retired = retire_session_for_switch(active);
+                        let retired = retire_session_for_switch(active, intent);
                         env.spawn(color, retired)
                     },
                     |incoming, prev| configure_incoming_session(incoming, prev, geom),
@@ -2953,8 +2953,16 @@ impl OwnerRuntime {
         change.needs_present() || (change.regions & layer_ui::regions::CAMERA) != 0
     }
 
-    fn retire_for_switch(&mut self) -> (Option<CanvasTransition>, StartGate) {
-        retire_session_for_switch(&mut self.session)
+    fn canvas_switch_intent(&self) -> CanvasSwitchIntent {
+        if self.gallery.is_gallery_screen() || self.is_canvas_idle() {
+            CanvasSwitchIntent::SurfaceOnly
+        } else {
+            CanvasSwitchIntent::TabSwitch
+        }
+    }
+
+    fn retire_for_switch(&mut self, intent: CanvasSwitchIntent) -> (Option<CanvasTransition>, StartGate) {
+        retire_session_for_switch(&mut self.session, intent)
     }
 
     fn spawn_worker_for_color(
@@ -3051,7 +3059,8 @@ impl OwnerRuntime {
     ) -> Result<[u32; 2], String> {
         let canvas_size = project.composition().size;
         let color = project.composition().color;
-        let retired = self.retire_for_switch();
+        let intent = self.canvas_switch_intent();
+        let retired = self.retire_for_switch(intent);
         let renderer = self.spawn_worker_for_color(color, retired)?;
 
         let mut session = UiSession::from_project_localized_boxed(
@@ -3094,6 +3103,7 @@ impl OwnerRuntime {
 
     fn select_drawing_tab_inner(&mut self, target_id: &str, flush_outgoing: bool) -> Result<(), String> {
         let outgoing = self.drawing_tabs.selected();
+        let intent = self.canvas_switch_intent();
         let geom = self.geometry();
         let env = WorkerSpawnEnv {
             loop_host: &self.loop_host,
@@ -3113,7 +3123,7 @@ impl OwnerRuntime {
             &mut self.session,
             target_id,
             |active, color| {
-                let retired = retire_session_for_switch(active);
+                let retired = retire_session_for_switch(active, intent);
                 env.spawn(color, retired)
             },
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
@@ -3129,10 +3139,11 @@ impl OwnerRuntime {
     }
 
     fn close_active_tab(&mut self) -> Result<(), String> {
-        self.close_active_tab_inner(true)
+        let intent = self.canvas_switch_intent();
+        self.close_active_tab_inner(true, intent)
     }
 
-    fn close_active_tab_inner(&mut self, flush_gallery: bool) -> Result<(), String> {
+    fn close_active_tab_inner(&mut self, flush_gallery: bool, intent: CanvasSwitchIntent) -> Result<(), String> {
         let discarded = self.session.discard_filter_trial();
         if discarded.regions != 0 || discarded.needs_present() {
             self.publish_snapshot(discarded, SnapshotSource::Action);
@@ -3162,7 +3173,7 @@ impl OwnerRuntime {
         let closed = self.drawing_tabs.close_active_tab(
             &mut self.session,
             |active, color| {
-                let retired = retire_session_for_switch(active);
+                let retired = retire_session_for_switch(active, intent);
                 env.spawn(color, retired)
             },
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
@@ -3182,7 +3193,12 @@ impl OwnerRuntime {
 
     fn restart_canvas(&mut self) -> Result<(), String> {
         let color = self.session.engine().document().composition().color;
-        let retired = self.retire_for_switch();
+        let intent = if self.gallery.is_gallery_screen() || self.is_canvas_idle() {
+            CanvasSwitchIntent::SurfaceOnly
+        } else {
+            CanvasSwitchIntent::SameDocument
+        };
+        let retired = self.retire_for_switch(intent);
         let renderer = self.spawn_worker_for_color(color, retired)?;
         let (_, replaced) = self.session.replace_renderer(renderer)?;
         self.session.defer_publication(replaced);

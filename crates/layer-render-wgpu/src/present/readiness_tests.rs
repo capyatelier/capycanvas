@@ -400,3 +400,74 @@ fn optional_picker_completion_repaints_without_parking_the_canvas() {
     assert!(!presenter.needs_present(&r, view, [0.; 4]));
     r.queue.submit([encoder.finish()]);
 }
+
+#[test]
+fn held_rail_ui_encode_leaves_cold_surround_pipeline_uncompiled() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let _batch = r.compilation.batch();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let extent = [128u32, 128];
+    let mut presenter = ViewportPresenter::for_surface(&r, format, SdrSurfaceColor::Srgb).unwrap();
+
+    let held_view = crate::present_transition::HeldCanvas::texture(&r.device, extent, format);
+    let red: Vec<u8> = [235u8, 20, 20, 255].repeat((extent[0] * extent[1]) as usize);
+    r.queue.write_texture(
+        held_view.texture().as_image_copy(),
+        &red,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(extent[0] * 4), rows_per_image: None },
+        held_view.texture().size(),
+    );
+    let mut held = crate::present_transition::HeldCanvas::new(
+        &r.device,
+        extent,
+        format,
+        SdrSurfaceColor::Srgb,
+        Some(layer_core::PortableId::random()),
+        Some(held_view),
+        None,
+    );
+    held.document_extent = extent;
+    presenter.adopt_held(Some(held));
+
+    let make_rail = |thumb_y: f32| {
+        crate::BackdropRegion::rail([16., 16., 32., 96.], 32., [24., 104.], thumb_y, 1.0, 1.0, false)
+    };
+    presenter.set_backdrop(&r, &[make_rail(48.)], Default::default(), false);
+    let backdrop_pipes: Vec<_> = presenter.backdrop.as_ref().unwrap().pipelines().cloned().collect();
+    pollster::block_on(
+        r.compilation.prepare_all(std::iter::once(&presenter.recipes.transition.pipeline).chain(backdrop_pipes.iter())),
+    )
+    .unwrap();
+    assert!(!presenter.surround_pipeline.ready(), "surround pipeline must stay cold before encode_ui");
+    assert!(presenter.ui_pipelines_ready(&r, false, true, false, false, true));
+
+    let (target_tex, target_view) = crate::create_target(&r.device, extent, format, "held rail cold surround");
+    let view = crate::test_support::view(extent);
+    let mut encoder = r.device.create_command_encoder(&Default::default());
+    presenter.encode_ui(&r, &mut encoder, &target_view, view, true, &[]).unwrap();
+    assert!(
+        !presenter.surround_pipeline.ready(),
+        "full sharp-rail strip over held canvas must not dereference cold surround_pipeline"
+    );
+    r.queue.submit([encoder.finish()]);
+
+    presenter.set_backdrop(&r, &[make_rail(68.)], Default::default(), false);
+    let mut encoder2 = r.device.create_command_encoder(&Default::default());
+    presenter.encode_ui(&r, &mut encoder2, &target_view, view, true, &[]).unwrap();
+    assert!(
+        !presenter.surround_pipeline.ready(),
+        "subsequent sharp-rail pass over held canvas must not dereference cold surround_pipeline"
+    );
+    r.queue.submit([encoder2.finish()]);
+
+    let pixels = crate::layer_tests::page_bytes(&r, &target_tex);
+    let px = |x: u32, y: u32| {
+        let i = ((y * extent[0] + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    let rail_px = px(32, 64);
+    assert!(
+        rail_px[0] > 140 && rail_px[0] > rail_px[1].saturating_add(80),
+        "held rail must sample red held canvas while surround stays cold: {rail_px:?}"
+    );
+}

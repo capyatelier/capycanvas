@@ -2267,3 +2267,269 @@ fn encode_ui_blurs_held_canvas_under_elevated_mask_and_invalidates_when_switchin
         &px_gallery[center..center + 4]
     );
 }
+
+#[test]
+fn encode_ui_blurs_base_glass_and_rails_over_held_canvas_with_outgoing_paper_geometry_and_invalidates() {
+    use crate::layer_tests::placement::{paint_document, set_source};
+    let size = [256u32, 128];
+    let doc_size = [256u32, 256];
+    let make_doc = |rgb: [u8; 4]| {
+        let mut doc = paint_document(doc_size, "held-base-doc");
+        set_source(&mut doc, layer_core::color::source::rgba8_source(doc_size, move |_, _| rgb));
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc.scene(), doc_size));
+        r
+    };
+    let r_red = make_doc([220, 36, 36, 255]);
+
+    let dark_surround = [0.025, 0.025, 0.025, 1.0];
+    let panel_rule = [0.985383, -0.32, 0.32, 0.0];
+    let sw_rule = [0.985383, -0.32, 0.32, -0.0199];
+    let panel_region = region([144., 16., 96., 44.], [10.; 4]).with_contrast(panel_rule, PROBED);
+    let sw_region = region([48., 8., 160., 32.], [12.; 4]).with_contrast(sw_rule, SURROUND_ONLY);
+    let rail_region = BackdropRegion::rail([160., 76., 24., 44.], 172., [80., 116.], 98., 1., 1., false);
+    let regions = [panel_region, sw_region, rail_region];
+    let half_view = ViewState {
+        width_px: size[0],
+        height_px: size[1],
+        document_to_surface: [1., 0., 0., 1., 128., -64.],
+    };
+    let identity_view = ViewState {
+        width_px: size[0],
+        height_px: size[1],
+        document_to_surface: [1., 0., 0., 1., 0., 0.],
+    };
+
+    let ref_surf = texture(&r_red, size);
+    let ref_view = ref_surf.create_view(&Default::default());
+    let mut ref_presenter = ViewportPresenter::for_renderer(&r_red, FORMAT);
+    ref_presenter.set_backdrop(&r_red, &regions, Default::default(), false);
+    pollster::block_on(ref_presenter.prepare(&r_red)).unwrap();
+    ref_presenter.present(&r_red, &ref_view, half_view, dark_surround).unwrap();
+    let ref_px = crate::layer_tests::page_bytes(&r_red, &ref_surf);
+    let ref_panel = sample_rgb_box(&ref_px, size[0], [160, 24, 60, 24]);
+    let ref_sw_left = sample_rgb_box(&ref_px, size[0], [54, 16, 16, 12]);
+    let ref_sw_right = sample_rgb_box(&ref_px, size[0], [180, 16, 16, 12]);
+    let ref_rail = sample_rgb_box(&ref_px, size[0], [166, 86, 12, 20]);
+
+    let held_red = ref_presenter.capture_held(r_red.device(), r_red.queue()).expect("captured red held");
+
+    let mut ui_presenter = ViewportPresenter::for_renderer(&r_red, FORMAT);
+    ui_presenter.set_backdrop(&r_red, &regions, Default::default(), false);
+    ui_presenter.adopt_held(Some(held_red));
+    pollster::block_on(ui_presenter.prepare(&r_red)).unwrap();
+    let ui_surf = texture(&r_red, size);
+    let ui_view = ui_surf.create_view(&Default::default());
+    let fallbacks = [
+        (panel_region, [0.26, 0.26, 0.26, 1.0]),
+        (sw_region, [0.26, 0.26, 0.26, 1.0]),
+    ];
+
+    for (pass, expected_frames, expected_rails) in [(0, [1, 0], [1, 0]), (1, [1, 1], [1, 1])] {
+        let mut encoder = r_red.device().create_command_encoder(&Default::default());
+        ui_presenter.encode_ui(&r_red, &mut encoder, &ui_view, identity_view, true, &fallbacks).unwrap();
+        r_red.submit_commands([encoder.finish()]);
+        assert_eq!(ui_presenter.backdrop_frames(), expected_frames, "held pass {pass} base backdrop frames");
+        assert_eq!(ui_presenter.sharp_rail_frames(), expected_rails, "held pass {pass} sharp rail frames");
+    }
+    let held_px = crate::layer_tests::page_bytes(&r_red, &ui_surf);
+    let held_panel = sample_rgb_box(&held_px, size[0], [160, 24, 60, 24]);
+    let held_sw_left = sample_rgb_box(&held_px, size[0], [54, 16, 16, 12]);
+    let held_sw_right = sample_rgb_box(&held_px, size[0], [180, 16, 16, 12]);
+    let held_rail = sample_rgb_box(&held_px, size[0], [166, 86, 12, 20]);
+    assert!(
+        max_rgb_delta(held_panel, ref_panel) <= 3.0 && held_panel[0] > held_panel[2] + 30.0,
+        "held-only UI base panel glass must match blurred red paper instead of flat fallback: held={held_panel:.1?} ref={ref_panel:.1?}"
+    );
+    assert!(
+        max_rgb_delta(held_sw_left, ref_sw_left) <= 3.0 && max_rgb_delta(held_sw_right, ref_sw_right) <= 3.0,
+        "held-only UI surround-only glass must preserve outgoing paper geometry: left held={held_sw_left:.1?} ref={ref_sw_left:.1?}; right held={held_sw_right:.1?} ref={ref_sw_right:.1?}"
+    );
+    assert!(
+        max_rgb_delta(held_rail, ref_rail) <= 5.0 && held_rail[0] > held_rail[2] + 40.0,
+        "held-only UI sharp rail must refract red held canvas: held={held_rail:.1?} ref={ref_rail:.1?}"
+    );
+
+    let (r_shared, h_red, h_blue) = {
+        let mut d = paint_document(size, "red-same-dev");
+        set_source(&mut d, layer_core::color::source::rgba8_source(size, |_, _| [220, 36, 36, 255]));
+        let mut r = WgpuRasterizer::new_native_headless(d.composition().color).unwrap();
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(d.scene(), size));
+        let mut p = ViewportPresenter::for_renderer(&r, FORMAT);
+        p.set_backdrop(&r, &regions, Default::default(), false);
+        pollster::block_on(p.prepare(&r)).unwrap();
+        let s = texture(&r, size);
+        let sv = s.create_view(&Default::default());
+        p.present(&r, &sv, half_view, dark_surround).unwrap();
+        let h1 = p.capture_held(r.device(), r.queue()).unwrap();
+        let mut d2 = paint_document(size, "blue-same-dev");
+        set_source(&mut d2, layer_core::color::source::rgba8_source(size, |_, _| [36, 60, 220, 255]));
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(d2.scene(), size));
+        p.present(&r, &sv, half_view, dark_surround).unwrap();
+        let h2 = p.capture_held(r.device(), r.queue()).unwrap();
+        let mut d3 = paint_document(size, "green-same-dev");
+        set_source(&mut d3, layer_core::color::source::rgba8_source(size, |_, _| [36, 200, 60, 255]));
+        crate::test_support::submit_settled(&mut r, crate::test_support::packet(d3.scene(), size));
+        (r, h1, h2)
+    };
+    let mut switched = ViewportPresenter::for_renderer(&r_shared, FORMAT);
+    switched.set_backdrop(&r_shared, &regions, Default::default(), false);
+    switched.adopt_held(Some(h_red));
+    pollster::block_on(switched.prepare(&r_shared)).unwrap();
+    let sw_surf = texture(&r_shared, size);
+    let sw_view = sw_surf.create_view(&Default::default());
+    let mut encoder = r_shared.device().create_command_encoder(&Default::default());
+    switched.encode_ui(&r_shared, &mut encoder, &sw_view, identity_view, true, &fallbacks).unwrap();
+    r_shared.submit_commands([encoder.finish()]);
+    assert_eq!(switched.backdrop_frames(), [1, 0]);
+    let px1 = sample_rgb_box(&crate::layer_tests::page_bytes(&r_shared, &sw_surf), size[0], [160, 24, 60, 24]);
+    assert!(px1[0] > px1[2] + 30.0, "first held must blur red: {px1:.1?}");
+
+    switched.adopt_held(Some(h_blue));
+    let mut encoder = r_shared.device().create_command_encoder(&Default::default());
+    switched.encode_ui(&r_shared, &mut encoder, &sw_view, identity_view, true, &fallbacks).unwrap();
+    r_shared.submit_commands([encoder.finish()]);
+    assert_eq!(switched.backdrop_frames(), [2, 0], "adopting new held must invalidate cached base blur");
+    let px2 = sample_rgb_box(&crate::layer_tests::page_bytes(&r_shared, &sw_surf), size[0], [160, 24, 60, 24]);
+    assert!(px2[2] > px2[0] + 30.0, "second held must blur blue: {px2:.1?}");
+
+    switched.present(&r_shared, &sw_view, half_view, dark_surround).unwrap();
+    assert_eq!(switched.backdrop_frames(), [3, 0], "switching from held to live artwork must invalidate cached base blur");
+    let px3 = sample_rgb_box(&crate::layer_tests::page_bytes(&r_shared, &sw_surf), size[0], [160, 24, 60, 24]);
+    assert!(px3[1] > px3[0] + 25.0 && px3[1] > px3[2] + 25.0, "live artwork must blur green: {px3:.1?}");
+}
+
+#[test]
+fn encode_ui_on_bucketed_surface_preserves_edges_crossfade_rails_elevated_and_held_navigator() {
+    use crate::layer_tests::placement::{paint_document, set_source};
+
+    let logical = [256u32, 192];
+    let bucketed = [384u32, 256];
+    let doc_size = [384u32, 320];
+    let mut doc = paint_document(doc_size, "bucketed-held-glass");
+    set_source(
+        &mut doc,
+        layer_core::color::source::rgba8_source(doc_size, |x, _| {
+            if x < doc_size[0] / 2 {
+                [36, 90, 220, 255]
+            } else {
+                [220, 36, 36, 255]
+            }
+        }),
+    );
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc.scene(), doc_size));
+
+    let dark_surround = [0.025, 0.025, 0.025, 1.0];
+    let panel_rule = [0.985383, -0.32, 0.32, 0.0];
+    let panel_options = [0.6, 2., 0.85, 0.];
+    let nav_panel = region([168., 8., 76., 32.], [6.; 4]).with_contrast(panel_rule, panel_options);
+    let slim_header = region([168., 44., 76., 22.], [8.; 4]).with_contrast(panel_rule, panel_options);
+    let panel_body = region([168., 70., 76., 104.], [10.; 4]).with_contrast(panel_rule, panel_options);
+    let slim_toolbar = region([246., 70., 8., 104.], [4.; 4]).with_contrast(panel_rule, panel_options);
+    let left_rail = BackdropRegion::rail([16., 70., 20., 80.], 26., [76., 144.], 110., 1., 1., false);
+    let base_regions = [nav_panel, slim_header, panel_body, slim_toolbar, left_rail];
+    let elevated_popover = region([140., 96., 44., 22.], [8.; 4]).with_contrast(panel_rule, panel_options);
+    let nav_overview = crate::OverviewPlacement {
+        bounds: [176., 14., 60., 20.],
+        clip: None,
+        work_area: [[176., 14.], [236., 14.], [236., 34.], [176., 34.]],
+        outline_linear: [0.; 3],
+        scale: 1.,
+        opacity: 1.,
+    };
+    let canvas_view = ViewState {
+        width_px: logical[0],
+        height_px: logical[1],
+        document_to_surface: [1., 0., 0., 1., -64., -64.],
+    };
+
+    let ref_surf = texture(&r, bucketed);
+    let ref_view = ref_surf.create_view(&Default::default());
+    let mut ref_presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    ref_presenter.set_backdrop(&r, &base_regions, Default::default(), false);
+    ref_presenter.set_elevated_backdrop(&r, &[vec![elevated_popover]], Default::default(), false);
+    ref_presenter.set_overviews(&r, &[nav_overview]);
+    pollster::block_on(ref_presenter.prepare(&r)).unwrap();
+    ref_presenter.present(&r, &ref_view, canvas_view, dark_surround).unwrap();
+    let ref_px = crate::layer_tests::page_bytes(&r, &ref_surf);
+    let held = ref_presenter.capture_held(r.device(), r.queue()).expect("captured held canvas and navigator");
+    assert!(held.navigator.is_some());
+
+    let mut ui_presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    ui_presenter.set_backdrop(&r, &base_regions, Default::default(), false);
+    ui_presenter.set_elevated_backdrop(&r, &[vec![elevated_popover]], Default::default(), false);
+    ui_presenter.adopt_held(Some(held));
+    pollster::block_on(ui_presenter.prepare(&r)).unwrap();
+    let ui_surf = texture(&r, bucketed);
+    let ui_view = ui_surf.create_view(&Default::default());
+
+    let mut encoder = r.device().create_command_encoder(&Default::default());
+    ui_presenter.encode_ui(&r, &mut encoder, &ui_view, canvas_view, true, &[]).unwrap();
+    r.submit_commands([encoder.finish()]);
+    let frame1_px = crate::layer_tests::page_bytes(&r, &ui_surf);
+
+    let checks = [
+        ("slim header (100% edges)", [180, 50, 52, 10]),
+        ("panel body top-left corner", [170, 74, 6, 6]),
+        ("panel body 2px left edge", [169, 100, 2, 40]),
+        ("panel body interior", [192, 110, 32, 32]),
+        ("slim right toolbar", [248, 90, 4, 50]),
+        ("left sharp rail", [20, 90, 12, 40]),
+        ("elevated popover", [148, 102, 28, 10]),
+    ];
+    for (label, rect) in checks {
+        let got = sample_rgb_box(&frame1_px, bucketed[0], rect);
+        let want = sample_rgb_box(&ref_px, bucketed[0], rect);
+        assert!(
+            max_rgb_delta(got, want) <= 3.0,
+            "frame 1 {label} must match settled glass on bucketed target: got={got:.1?} want={want:.1?}"
+        );
+        if label != "left sharp rail" {
+            assert!(
+                got[0] < 150.0,
+                "frame 1 {label} must not leak sharp red held artwork: got={got:.1?}"
+            );
+        }
+    }
+    let nav_left = sample_rgb_box(&frame1_px, bucketed[0], [180, 18, 20, 12]);
+    let nav_want = sample_rgb_box(&ref_px, bucketed[0], [180, 18, 20, 12]);
+    assert!(
+        max_rgb_delta(nav_left, nav_want) <= 3.0 && nav_left[2] > nav_left[0] + 100.0,
+        "frame 1 held navigator must stay visible above navigator panel glass: got={nav_left:.1?} want={nav_want:.1?}"
+    );
+
+    let mut outgoing_body = panel_body;
+    outgoing_body.shape[1] = 0.55;
+    let mut incoming_body = panel_body;
+    incoming_body.shape[1] = 0.45;
+    let crossfade_regions = [nav_panel, slim_header, outgoing_body, incoming_body, slim_toolbar, left_rail];
+    ref_presenter.set_backdrop(&r, &crossfade_regions, Default::default(), false);
+    ref_presenter.present(&r, &ref_view, canvas_view, dark_surround).unwrap();
+    let ref_frame2_px = crate::layer_tests::page_bytes(&r, &ref_surf);
+
+    ui_presenter.set_backdrop(&r, &crossfade_regions, Default::default(), false);
+    let mut encoder = r.device().create_command_encoder(&Default::default());
+    ui_presenter.encode_ui(&r, &mut encoder, &ui_view, canvas_view, true, &[]).unwrap();
+    r.submit_commands([encoder.finish()]);
+    let frame2_px = crate::layer_tests::page_bytes(&r, &ui_surf);
+
+    for (label, rect) in [
+        ("crossfade panel top strip", [180, 76, 48, 16]),
+        ("crossfade panel left strip", [174, 96, 20, 50]),
+        ("crossfade slim header", [180, 50, 52, 10]),
+        ("crossfade slim right toolbar", [248, 90, 4, 50]),
+    ] {
+        let got = sample_rgb_box(&frame2_px, bucketed[0], rect);
+        let want = sample_rgb_box(&ref_frame2_px, bucketed[0], rect);
+        assert!(
+            max_rgb_delta(got, want) <= 3.0 && got[0] < 185.0,
+            "frame 2 {label} must match settled crossfade glass on bucketed target: got={got:.1?} want={want:.1?}"
+        );
+    }
+    let nav_left_2 = sample_rgb_box(&frame2_px, bucketed[0], [180, 18, 20, 12]);
+    assert!(
+        max_rgb_delta(nav_left_2, nav_want) <= 3.0 && nav_left_2[2] > nav_left_2[0] + 100.0,
+        "frame 2 held navigator must stay visible above navigator panel glass: got={nav_left_2:.1?} want={nav_want:.1?}"
+    );
+}

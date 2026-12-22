@@ -2293,7 +2293,7 @@ impl OwnerRuntime {
             match action {
                 GalleryLeaveAction::DiscardBlankTab => {
                     if self.drawing_tabs.order().len() > 1 {
-                        let _ = self.close_active_tab();
+                        let _ = self.close_active_tab_inner(true, super::CanvasSwitchIntent::SurfaceOnly);
                         self.clear_gallery_tab_state(tab_id);
                     } else {
                         self.gallery.canvas_idle = true;
@@ -4435,7 +4435,8 @@ impl OwnerRuntime {
             }
             if self.drawing_tabs.order().len() > 1 {
                 if tab_id == self.drawing_tabs.selected() {
-                    let _ = self.close_active_tab_inner(false);
+                    let intent = self.canvas_switch_intent();
+                    let _ = self.close_active_tab_inner(false, intent);
                 } else {
                     self.drawing_tabs.tabs.close(tab_id);
                     self.drawing_tabs.entries.remove(&tab_id);
@@ -18584,5 +18585,184 @@ mod tests {
         assert!(sidebar_hidden);
         assert!(sidebar_reopened);
         assert_eq!(sidebar_width, Some(280.0));
+    }
+
+    #[test]
+    fn owner_switch_intent_distinguishes_canvas_switches_from_gallery_discard_blank_tab_and_idle() {
+        use layer_canvas_host::render_thread::CanvasSwitchIntent;
+        let (dir, roots) = temp_roots("owner-switch-intent");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("primary");
+        let fallback = dir.join("fallback");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+        let backend = make_recovery_backend(&primary, &fallback, &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend);
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        create_named_drawing(&mut owner, "Doc A", Some([512, 512]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| !o.session().state().document_file.modified && o.runtime().gallery.in_flight_writes.is_empty()));
+        let tab_a = owner.runtime().drawing_tabs.selected();
+
+        let _ = owner.take_switch_intents();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateQuick { preset: None } });
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.order().len() == 2));
+        let tab_b = owner.runtime().drawing_tabs.selected();
+        assert_ne!(tab_a, tab_b);
+        assert_eq!(owner.take_switch_intents(), vec![Some(CanvasSwitchIntent::TabSwitch)]);
+
+        let cp = owner.session().document_checkpoint();
+        owner.app_mut().rt.gallery.tabs.get_mut(&tab_b).unwrap().schedule =
+            layer_ui::gallery::GallerySaveSchedule::for_staged_blank(cp);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        assert_eq!(
+            owner.take_switch_intents(),
+            vec![Some(CanvasSwitchIntent::SurfaceOnly)],
+            "DiscardBlankTab leaving to Gallery must pass SurfaceOnly even before show_screen(Gallery)"
+        );
+
+        owner.app_mut().rt.restart_canvas().unwrap();
+        assert_eq!(
+            owner.take_switch_intents(),
+            vec![Some(CanvasSwitchIntent::SurfaceOnly)],
+            "restart_canvas on Gallery must pass SurfaceOnly"
+        );
+
+        let doc_a_ref = owner.runtime().gallery.state.drawings.iter().find(|d| d.name == "Doc A").expect("Doc A listed").id.clone();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateQuick { preset: None } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+        assert_eq!(
+            owner.take_switch_intents(),
+            vec![Some(CanvasSwitchIntent::SurfaceOnly)],
+            "opening from Gallery must pass SurfaceOnly"
+        );
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+        let tab_c = owner.runtime().drawing_tabs.selected();
+        assert_ne!(tab_c, tab_a);
+
+        owner.send(OwnerMsg::SelectDrawingTab(tab_a.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_a));
+        assert_eq!(owner.take_switch_intents(), vec![Some(CanvasSwitchIntent::TabSwitch)]);
+
+        owner.send(OwnerMsg::CloseDrawingTab(tab_a.to_string()));
+        assert!(settle_until(&mut owner, |o| o.runtime().drawing_tabs.selected() == tab_c));
+        assert_eq!(
+            owner.take_switch_intents(),
+            vec![Some(CanvasSwitchIntent::TabSwitch)],
+            "closing active tab to next tab on Canvas must pass TabSwitch"
+        );
+
+        owner.app_mut().rt.restart_canvas().unwrap();
+        assert_eq!(
+            owner.take_switch_intents(),
+            vec![Some(CanvasSwitchIntent::SameDocument)],
+            "restart_canvas on Canvas must pass SameDocument"
+        );
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+        let _ = owner.take_switch_intents();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: doc_a_ref.clone() } });
+        assert!(
+            settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas),
+            "OpenDrawing({doc_a_ref:?}) failed: screen={:?} opening={:?} writes={} host_error={:?}",
+            owner.runtime().gallery.state.screen,
+            owner.runtime().gallery.opening,
+            owner.runtime().gallery.in_flight_writes.len(),
+            owner.session().state().host_error,
+        );
+        assert_eq!(
+            owner.take_switch_intents(),
+            vec![Some(CanvasSwitchIntent::SurfaceOnly)],
+            "opening saved drawing from Gallery must pass SurfaceOnly"
+        );
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delayed_active_tab_delete_resolves_switch_intent_from_current_screen() {
+        use layer_canvas_host::render_thread::CanvasSwitchIntent;
+        let (dir, roots) = temp_roots("delayed-delete-switch-intent");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("primary");
+        let fallback = dir.join("fallback");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+        let backend = make_recovery_backend(&primary, &fallback, &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery_holding([1280, 800], roots, backend, &[]);
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+
+        create_named_drawing(&mut owner, "Doc A", Some([512, 512]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| !o.session().state().document_file.modified && o.runtime().gallery.in_flight_writes.is_empty()));
+        let tab_a = owner.runtime().drawing_tabs.selected();
+
+        create_named_drawing(&mut owner, "Doc B", Some([512, 512]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| !o.session().state().document_file.modified && o.runtime().gallery.in_flight_writes.is_empty()));
+        let tab_b = owner.runtime().drawing_tabs.selected();
+        assert_ne!(tab_a, tab_b);
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.state.drawings.iter().any(|d| d.name == "Doc B")
+        }));
+        let doc_b_ref = owner.runtime().gallery.state.drawings.iter().find(|d| d.name == "Doc B").unwrap().id.clone();
+
+        owner.hold_lane("capy-gallery", true);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Delete { targets: vec![doc_b_ref] } });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.mutations_in_flight == 1));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ReturnToCanvas });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Canvas));
+        assert_eq!(owner.runtime().drawing_tabs.selected(), tab_b);
+        let _ = owner.take_switch_intents();
+
+        owner.hold_lane("capy-gallery", false);
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.mutations_in_flight == 0 && o.runtime().drawing_tabs.selected() == tab_a
+        }));
+        assert_eq!(
+            owner.take_switch_intents(),
+            vec![Some(CanvasSwitchIntent::TabSwitch)],
+            "a delayed delete completing after returning to Canvas must use TabSwitch handoff"
+        );
+
+        create_named_drawing(&mut owner, "Doc C", Some([512, 512]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |o| !o.session().state().document_file.modified && o.runtime().gallery.in_flight_writes.is_empty()));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.screen == ScreenMode::Gallery
+                && o.runtime().gallery.state.drawings.iter().any(|d| d.name == "Doc C")
+        }));
+        let doc_c_ref = owner.runtime().gallery.state.drawings.iter().find(|d| d.name == "Doc C").unwrap().id.clone();
+        let _ = owner.take_switch_intents();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Delete { targets: vec![doc_c_ref] } });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.mutations_in_flight == 0 && o.runtime().drawing_tabs.selected() == tab_a
+        }));
+        assert_eq!(
+            owner.take_switch_intents(),
+            vec![Some(CanvasSwitchIntent::SurfaceOnly)],
+            "a delete completing while still on Gallery must stay SurfaceOnly"
+        );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

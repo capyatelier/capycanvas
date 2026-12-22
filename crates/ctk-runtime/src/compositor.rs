@@ -828,8 +828,7 @@ struct CompositorLoop<App: CtkApp> {
     output: SurfaceOutput,
     frame_scene: Option<SceneTransaction>,
     presented_working_scene: bool,
-    outgoing_scene: Option<SceneTransaction>,
-    outgoing_masks: Vec<ctk_render::BackdropMask>,
+    cross_fade: CrossFadeState,
     glass_classification: ctk_render::GlassClassification,
     latest_frame: Option<Arc<crate::state::Frame>>,
     last_published_backdrop: Option<Arc<ctk_render::ChromeBackdrop>>,
@@ -1027,8 +1026,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             output,
             frame_scene: None,
             presented_working_scene: false,
-            outgoing_scene: None,
-            outgoing_masks: Vec::new(),
+            cross_fade: CrossFadeState::default(),
             glass_classification: ctk_render::GlassClassification::default(),
             latest_frame: None,
             last_published_backdrop: None,
@@ -1162,9 +1160,12 @@ impl<App: CtkApp> CompositorLoop<App> {
                 if !self.latest_scene_presented && let Some(prev) = previous.as_ref() {
                     self.pending_damage.merge_scene(&prev.scene);
                 }
-                if self.motion.sync_from(&next_motion) && self.outgoing_scene.is_none() {
+                if self.motion.sync_from(&next_motion) && !self.cross_fade.has_outgoing_scene() {
                     let presented = if self.latest_scene_presented && self.presented_working_scene { self.frame_scene.take() } else { None };
-                    self.outgoing_scene = presented.or_else(|| previous.map(|prev| prev.scene.clone()));
+                    let outgoing_hides = previous.as_ref().is_some_and(|prev| prev.hides_content);
+                    if let Some(outgoing) = presented.or_else(|| previous.map(|prev| prev.scene.clone())) {
+                        self.cross_fade.queue_outgoing(outgoing, outgoing_hides);
+                    }
                 }
                 self.latest_scene_presented = false;
                 self.motion.clear_scroll_offsets();
@@ -1620,10 +1621,10 @@ impl<App: CtkApp> CompositorLoop<App> {
                 || p.elevated.len() != self.glass_classification.elevated.len()
                 || p.elevated.iter().zip(&self.glass_classification.elevated).any(|(a, b)| a != &b.masks)
                 || p.still != still
-                || !self.outgoing_masks.is_empty(),
+                || self.cross_fade.has_outgoing_masks(),
             _ => true,
         };
-        if !backdrop_changed && self.outgoing_scene.is_none() && !scene_needs_present(
+        if !backdrop_changed && !self.cross_fade.has_outgoing_scene() && !scene_needs_present(
             self.has_presented_once,
             needs_reconfig,
             force_full,
@@ -1666,22 +1667,22 @@ impl<App: CtkApp> CompositorLoop<App> {
             .map(|tex| tex.create_view(&wgpu::TextureViewDescriptor::default()))
             .collect();
 
-        if let Some(outgoing) = self.outgoing_scene.take()
-            && outgoing.display_list.viewport == base_scene.display_list.viewport
-            && outgoing.display_list.scale == base_scene.display_list.scale
-        {
-            let out_cls = ctk_render::classify_glass(&outgoing, extent.physical);
-            self.outgoing_masks = out_cls.masks.into_iter()
-                .chain(out_cls.elevated.into_iter().flat_map(|e| e.masks))
-                .map(tag_outgoing_mask)
-                .collect();
-            self.driver.capture_outgoing(&self.device, &self.queue, &outgoing, extent.swapchain);
-            self.motion.begin_cross_fade(frame_start_ns.saturating_sub(period_ns));
-        }
-        let cross_fade = self.motion.cross_fade_opacity(frame_start_ns);
-        if cross_fade.is_none() {
-            self.outgoing_masks.clear();
-        }
+        let incoming_hides_content = render_frame.is_some_and(|frame| frame.hides_content);
+        let cross_fade = self.cross_fade.prepare_frame(
+            &mut self.motion,
+            incoming_hides_content,
+            base_scene,
+            frame_start_ns,
+            period_ns,
+            |outgoing| {
+                let out_cls = ctk_render::classify_glass(outgoing, extent.physical);
+                self.driver.capture_outgoing(&self.device, &self.queue, outgoing, extent.swapchain);
+                out_cls.masks.into_iter()
+                    .chain(out_cls.elevated.into_iter().flat_map(|e| e.masks))
+                    .map(tag_outgoing_mask)
+                    .collect()
+            },
+        );
         self.driver.composition.fade_outgoing(cross_fade);
         let rendered = self.driver.render_layers(
             &self.device,
@@ -1717,7 +1718,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             .collect();
         let fallbacks = self.glass_classification.fallbacks.clone();
         let published_backdrop = chrome_backdrop_style.map(|style| {
-            let regions = merge_cross_fade_masks(&self.outgoing_masks, &self.glass_classification.masks, cross_fade);
+            let regions = merge_cross_fade_masks(self.cross_fade.outgoing_masks(), &self.glass_classification.masks, cross_fade);
             let elevated = self.glass_classification.elevated.iter().map(|e| e.masks.clone()).collect();
             let next = ctk_render::ChromeBackdrop {
                 revision: style.revision, document: style.document, surround: style.surround,
@@ -1781,7 +1782,11 @@ impl<App: CtkApp> CompositorLoop<App> {
         drop(elevated_views);
         drop(target_view);
         self.active_elevated = elevated_layers.len();
-        let covers_canvas = cross_fade.is_none() && render_frame.is_some_and(|frame| frame.covers_canvas);
+        let (covers_canvas, hides_content) = self.cross_fade.published_coverage(
+            render_frame.is_some_and(|frame| frame.covers_canvas),
+            incoming_hides_content,
+            cross_fade,
+        );
         let previous_presented = self.shared.composed_chrome.publish(
             &target_texture,
             elevated_layers,
@@ -1796,6 +1801,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             fallbacks,
             published_backdrop,
             covers_canvas,
+            hides_content,
         );
         self.platform.flush_main_commit();
 
@@ -1953,6 +1959,79 @@ fn register_popup_presentation_feedback(
                 opened_input_ns: pending.opened_input_ns,
                 presented_ns: pending.presented_fallback_ns,
             });
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CrossFadeState {
+    outgoing_scene: Option<SceneTransaction>,
+    outgoing_hides_content: bool,
+    active_hides_content: bool,
+    outgoing_masks: Vec<ctk_render::BackdropMask>,
+}
+
+impl CrossFadeState {
+    fn has_outgoing_scene(&self) -> bool {
+        self.outgoing_scene.is_some()
+    }
+
+    fn has_outgoing_masks(&self) -> bool {
+        !self.outgoing_masks.is_empty()
+    }
+
+    fn outgoing_masks(&self) -> &[ctk_render::BackdropMask] {
+        &self.outgoing_masks
+    }
+
+    pub(crate) fn queue_outgoing(&mut self, scene: SceneTransaction, hides_content: bool) {
+        self.outgoing_hides_content = hides_content;
+        self.outgoing_scene = Some(scene);
+    }
+
+    pub(crate) fn prepare_frame(
+        &mut self,
+        motion: &mut CompositorMotionState,
+        incoming_hides_content: bool,
+        base_scene: &SceneTransaction,
+        frame_start_ns: u64,
+        period_ns: u64,
+        capture: impl FnOnce(&SceneTransaction) -> Vec<ctk_render::BackdropMask>,
+    ) -> Option<f32> {
+        if incoming_hides_content && self.outgoing_scene.is_some() && !self.outgoing_hides_content {
+            self.outgoing_scene = None;
+            motion.cancel_cross_fade();
+        }
+        if let Some(outgoing) = self.outgoing_scene.take()
+            && outgoing.display_list.viewport == base_scene.display_list.viewport
+            && outgoing.display_list.scale == base_scene.display_list.scale
+        {
+            self.outgoing_masks = capture(&outgoing);
+            motion.begin_cross_fade(frame_start_ns.saturating_sub(period_ns));
+            self.active_hides_content = self.outgoing_hides_content;
+        }
+        if incoming_hides_content
+            && !self.active_hides_content
+            && motion.cross_fade_opacity(frame_start_ns).is_some()
+        {
+            motion.cancel_cross_fade();
+        }
+        let cross_fade = motion.cross_fade_opacity(frame_start_ns);
+        if cross_fade.is_none() {
+            self.outgoing_masks.clear();
+            self.active_hides_content = false;
+        }
+        cross_fade
+    }
+
+    pub(crate) fn published_coverage(
+        &self,
+        incoming_covers_canvas: bool,
+        incoming_hides_content: bool,
+        cross_fade: Option<f32>,
+    ) -> (bool, bool) {
+        let covers_canvas = cross_fade.is_none() && incoming_covers_canvas;
+        let hides_content = incoming_hides_content && (cross_fade.is_none() || self.active_hides_content);
+        (covers_canvas, hides_content)
     }
 }
 
@@ -3010,5 +3089,89 @@ mod tests {
         assert_ne!(merged[0].mesh_id, merged[2].mesh_id);
         assert_eq!(merged[0].mesh_id, merged[1].mesh_id);
         assert_eq!(merged[2].mesh_id, merged[3].mesh_id);
+    }
+
+    #[test]
+    fn incoming_hides_content_cancels_transparent_paint_cross_fade_while_preserving_opaque_gallery_fades() {
+        let scene = || SceneTransaction::empty(ctk_scene::Size::new(320.0, 240.0), 1.0);
+        let mask = || ctk_render::BackdropMask {
+            shape: ctk_render::BackdropMaskShape::Rounded {
+                bounds: [0.0, 0.0, 80.0, 80.0],
+                radii: [8.0; 4],
+                circle: false,
+            },
+            strength: 1.0,
+            contrast: None,
+            probe: [0.0; 4],
+            clip_rect: [0.0; 4],
+            clip_radii: [0.0; 4],
+            clip_shape: ctk_scene::ShapeKind::Squircle,
+            mesh_id: 1,
+        };
+        let transition = ctk::MotionTokens::DEFAULT.cross_fade();
+        let period = 16_000_000u64;
+
+        let mut ui_motion = CompositorMotionState::new();
+        let mut comp_motion = CompositorMotionState::new();
+        let mut state = CrossFadeState::default();
+
+        ui_motion.request_cross_fade(transition, 100_000_000);
+        assert!(comp_motion.sync_from(&ui_motion));
+        state.queue_outgoing(scene(), false);
+        let mut captures = 0usize;
+        let paint_fade = state.prepare_frame(&mut comp_motion, false, &scene(), 120_000_000, period, |_| {
+            captures += 1;
+            vec![mask()]
+        });
+        assert!(paint_fade.is_some(), "Paint->Paint tab switch must run chrome cross-fade");
+        assert_eq!(captures, 1);
+        assert_eq!(state.published_coverage(false, false, paint_fade), (false, false));
+
+        let gallery_during_paint_fade =
+            state.prepare_frame(&mut comp_motion, true, &scene(), 140_000_000, period, |_| {
+                captures += 1;
+                vec![mask()]
+            });
+        assert_eq!(
+            gallery_during_paint_fade, None,
+            "entering Gallery while a transparent Paint chrome cross-fade is active must cancel the transparent fade so Gallery never composites semi-transparent over black"
+        );
+        assert!(!state.has_outgoing_masks(), "cancelling transparent fade must clear outgoing masks");
+        assert_eq!(state.published_coverage(true, true, gallery_during_paint_fade), (true, true));
+        assert!(!comp_motion.is_active(), "cancelled transparent fade must stop motion animation");
+
+        ui_motion.request_cross_fade(transition, 300_000_000);
+        assert!(comp_motion.sync_from(&ui_motion));
+        state.queue_outgoing(scene(), false);
+        let paint_to_gallery =
+            state.prepare_frame(&mut comp_motion, true, &scene(), 320_000_000, period, |_| {
+                captures += 1;
+                vec![mask()]
+            });
+        assert_eq!(
+            paint_to_gallery, None,
+            "direct Paint->Gallery transition must drop transparent outgoing scene instead of starting a transparent cross-fade"
+        );
+        assert_eq!(captures, 1, "dropped transparent outgoing scene must not be captured");
+        assert_eq!(state.published_coverage(true, true, paint_to_gallery), (true, true));
+
+        ui_motion.request_cross_fade(transition, 500_000_000);
+        assert!(comp_motion.sync_from(&ui_motion));
+        state.queue_outgoing(scene(), true);
+        let gallery_to_gallery =
+            state.prepare_frame(&mut comp_motion, true, &scene(), 520_000_000, period, |_| {
+                captures += 1;
+                Vec::new()
+            });
+        assert!(
+            gallery_to_gallery.is_some(),
+            "opaque Gallery->Gallery folder cross-fade must stay intact"
+        );
+        assert_eq!(captures, 2);
+        assert_eq!(
+            state.published_coverage(true, true, gallery_to_gallery),
+            (false, true),
+            "opaque Gallery->Gallery cross-fade keeps hides_content true while fading"
+        );
     }
 }

@@ -338,7 +338,7 @@ struct ElevatedBackdropSlot {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ElevatedSource {
+enum GlassSource {
     #[default]
     None,
     Still,
@@ -369,6 +369,16 @@ struct BackdropStill {
     group: wgpu::BindGroup,
     paper: [f32; 4],
     blurred: bool,
+}
+
+struct SharpRailArtworkSource<'a> {
+    pipeline: &'a wgpu::RenderPipeline,
+    surround_pipeline: &'a wgpu::RenderPipeline,
+    artwork: crate::pixel_rect::PixelRect,
+    camera: [f32; CAMERA_FLOATS],
+    stand_in: bool,
+    lit: bool,
+    bindings_changed: bool,
 }
 
 struct GlassChanges<'a> {
@@ -448,7 +458,7 @@ pub struct ViewportPresenter {
     overlays_changed: bool,
     backdrop: Option<crate::backdrop_blur::BackdropBlur>,
     elevated_backdrops: Vec<ElevatedBackdropSlot>,
-    elevated_source: ElevatedSource,
+    glass_source: GlassSource,
     still: Option<BackdropStill>,
     source_camera: Option<[f32; CAMERA_FLOATS]>,
     sharp_camera: Option<[f32; CAMERA_FLOATS]>,
@@ -478,6 +488,8 @@ struct SharpRailCanvasSig {
     screen: [f32; 16],
     held_alpha: layer_render::CanvasFade,
     has_held: bool,
+    held_generation: u64,
+    has_artwork: bool,
     fill_reveal: Option<layer_render::FillReveal>,
     presented_drawing: Option<crate::DrawingPresentation>,
     variant: (bool, bool),
@@ -1467,7 +1479,7 @@ impl ViewportPresenter {
             overlays_changed: false,
             backdrop: None,
             elevated_backdrops: Vec::new(),
-            elevated_source: ElevatedSource::None,
+            glass_source: GlassSource::None,
             still: None,
             source_camera: None,
             sharp_camera: None,
@@ -1643,6 +1655,15 @@ impl ViewportPresenter {
         self.backdrop.as_ref().is_some_and(|backdrop| backdrop.pipelines().chain(backdrop.quarter_pipelines()).all(crate::Deferred::ready))
     }
 
+    pub fn transition_ready(&self, renderer: &WgpuRasterizer) -> bool {
+        renderer.compilation.require([&self.recipes.transition.pipeline], crate::startup::DOCUMENT)
+    }
+
+    pub fn base_glass_ready(&mut self, renderer: &WgpuRasterizer) -> bool {
+        let blur = self.backdrop_blur(renderer);
+        renderer.compilation.require(blur.pipelines(), crate::startup::DOCUMENT)
+    }
+
     pub fn glass_fallbacks_ready(&mut self, renderer: &WgpuRasterizer) -> bool {
         let fallback = self.backdrop_blur(renderer).fallback().clone();
         renderer.compilation.require([&fallback], crate::startup::DOCUMENT)
@@ -1651,6 +1672,70 @@ impl ViewportPresenter {
     pub fn elevated_glass_ready(&mut self, renderer: &WgpuRasterizer) -> bool {
         let blur = self.backdrop_blur(renderer);
         renderer.compilation.require(blur.pipelines().chain(blur.quarter_pipelines()), crate::startup::DOCUMENT)
+    }
+
+    pub fn ui_pipelines_ready(
+        &mut self,
+        renderer: &WgpuRasterizer,
+        has_still: bool,
+        has_base_backdrops: bool,
+        has_elevated_backdrops: bool,
+        has_fallbacks: bool,
+        draw_held_base: bool,
+    ) -> bool {
+        let mut ready = true;
+        if draw_held_base {
+            ready &= self.transition_ready(renderer);
+            if has_base_backdrops {
+                ready &= self.base_glass_ready(renderer);
+            }
+        } else if !has_still && has_fallbacks {
+            ready &= self.glass_fallbacks_ready(renderer);
+        }
+        if has_still || has_elevated_backdrops {
+            ready &= self.elevated_glass_ready(renderer);
+        }
+        ready
+    }
+
+    pub fn canvas_glass_ready(&mut self, renderer: &WgpuRasterizer, has_still: bool, has_elevated_backdrops: bool) -> bool {
+        if has_still || has_elevated_backdrops {
+            self.elevated_glass_ready(renderer)
+        } else {
+            true
+        }
+    }
+
+    pub fn has_compatible_held(&self, renderer: &WgpuRasterizer, physical: [u32; 2], quarter_turns: u32) -> bool {
+        let view = ViewState {
+            width_px: physical[0].max(1),
+            height_px: physical[1].max(1),
+            document_to_surface: [1., 0., 0., 1., 0., 0.],
+        };
+        let size = Self::buffer_extent(view, quarter_turns);
+        let presented = self.presented_drawing.is_some_and(|drawing| {
+            drawing.showing && drawing.document == renderer.presentation.document
+        });
+        self.held.as_ref().is_some_and(|held| {
+            held.canvas.is_some()
+                && held.compatible(&renderer.device, size, self.format, self.color, quarter_turns)
+                && held.covers(renderer.presentation.document, presented)
+        })
+    }
+
+    pub fn clear_held(&mut self, clear_presented: bool) {
+        if self.held.is_some() || self.held_draw.is_some() {
+            self.held = None;
+            self.held_draw = None;
+            self.held_alpha = Default::default();
+            self.history.invalidate();
+        }
+        if clear_presented {
+            self.presented_drawing = None;
+            self.presented_view = None;
+            self.last_artwork_pipeline = None;
+            self.history.invalidate();
+        }
     }
 
     pub fn set_backdrop_hold(&mut self, hold: bool) {
@@ -1953,9 +2038,12 @@ impl ViewportPresenter {
             .intersect(crate::present_damage::surface_bounds([placement[17],placement[18],placement[19],placement[20]],view,rotation))
     }
     fn capture_into(&mut self, encoder:&mut wgpu::CommandEncoder)->Option<crate::HeldCanvas> {
-        let drawing = self.presented_drawing?;
-        if !drawing.showing {return self.held.take();}
-        let (view,_,rotation,_)=self.presented_view?;
+        let Some(drawing) = self.presented_drawing.filter(|drawing| drawing.showing) else {
+            return self.held.take();
+        };
+        let Some((view,_,rotation,_)) = self.presented_view else {
+            return self.held.take();
+        };
         let size=Self::buffer_extent(view,rotation);
         let bounds=crate::pixel_rect::PixelRect::full(size);
         let rect=self.history.overviews.iter().map(|p|Self::overview_rect(p,view,rotation)).fold(crate::pixel_rect::PixelRect::EMPTY,|a,b|a.union(b)).intersect(bounds);
@@ -1989,7 +2077,8 @@ impl ViewportPresenter {
             });
             Some(scratch)
         } else {None};
-        let held=crate::HeldCanvas::new(&self.transition_device,size,self.format,self.color,drawing.document.map(|(_,id)|id),canvas,navigator);
+        let held=crate::HeldCanvas::new(&self.transition_device,size,self.format,self.color,drawing.document.map(|(_,id)|id),canvas,navigator)
+            .with_paper(view.document_to_surface,self.document_extent,rotation);
         held.retain_until_complete(&self.transition_device,encoder);
         Some(held)
     }
@@ -2295,18 +2384,26 @@ impl ViewportPresenter {
     }
     fn release_stale_held(&mut self, renderer:&WgpuRasterizer, view:ViewState, showing:bool) {
         let size=Self::buffer_extent(view,self.quarter_turns);
-        if self.held.as_ref().is_some_and(|held|!held.compatible(&renderer.device,size,self.format,self.color) || !held.covers(renderer.presentation.document,showing)) {
+        if self.held.as_ref().is_some_and(|held|!held.compatible(&renderer.device,size,self.format,self.color,self.quarter_turns) || !held.covers(renderer.presentation.document,showing)) {
             self.held=None;self.held_draw=None;
         }
     }
     #[allow(clippy::too_many_arguments)]
     fn encode_glass(&mut self, renderer: &WgpuRasterizer, encoder: &mut wgpu::CommandEncoder, view: ViewState, artwork: Option<&wgpu::RenderPipeline>,
         draw_held: bool, changes: GlassChanges<'_>, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, repaint: &mut Vec<crate::pixel_rect::PixelRect>) -> Result<bool, GpuRasterError> {
-        let Self { backdrop, elevated_backdrops, elevated_source, overlay, elevated_overlays, still, uploads, recipes, held_draw, held_generation, bind_group, quarter_turns, document_extent, .. } = self;
+        let Self { backdrop, elevated_backdrops, glass_source, overlay, elevated_overlays, still, uploads, recipes, held, held_draw, held_generation, bind_group, quarter_turns, document_extent, .. } = self;
+        let has_held = draw_held && held_draw.is_some();
         let (camera, extent, moved, content) = match still {
             Some(still) => {
                 let [x, y, width, height] = still.paper;
                 (layer_core::Affine([width, 0., 0., height, x, y]), [1, 1], false, std::mem::replace(&mut still.blurred, true).then_some(&[][..]))
+            }
+            None if artwork.is_none() && has_held => {
+                let (camera, extent) = held.as_ref().map_or(
+                    (layer_core::Affine(view.document_to_surface), *document_extent),
+                    |h| (layer_core::Affine(h.document_to_surface), h.document_extent),
+                );
+                (camera, extent, false, changes.content)
             }
             None => (layer_core::Affine(view.document_to_surface), *document_extent, changes.moved, changes.content),
         };
@@ -2320,25 +2417,26 @@ impl ViewportPresenter {
                 pass.set_bind_group(0, group, &[SOURCE_CAMERA]);
                 pass.draw(0..3, 0..1);
                 if let Some(draw) = &held_draw { draw.draw(&recipes.transition, pass, 1); }
-            } else if draw_held && let Some(draw) = &held_draw {
+            } else if has_held && let Some(draw) = &held_draw {
                 draw.draw(&recipes.transition, pass, 1);
             }
         };
-        let has_base_picture = still.is_some() || artwork.is_some();
+        let has_base_picture = still.is_some() || artwork.is_some() || has_held;
         let source = if still.is_some() {
-            ElevatedSource::Still
+            GlassSource::Still
         } else if artwork.is_some() {
-            ElevatedSource::Artwork
-        } else if draw_held && held_draw.is_some() {
-            ElevatedSource::Held(*held_generation)
+            GlassSource::Artwork
+        } else if has_held {
+            GlassSource::Held(*held_generation)
         } else {
-            ElevatedSource::None
+            GlassSource::None
         };
-        let source_changed = *elevated_source != source;
-        *elevated_source = source;
+        let source_changed = *glass_source != source;
+        *glass_source = source;
+        let base_content = (!source_changed).then_some(content).flatten();
         let mut began = false;
         if has_base_picture && let Some(backdrop) = backdrop.as_mut() {
-            began = backdrop.encode(renderer, encoder, uploads, size, *quarter_turns, camera, extent, moved, content,
+            began = backdrop.encode(renderer, encoder, uploads, size, *quarter_turns, camera, extent, moved, base_content,
                 |blur, pass, _| picture(blur, pass), timestamps(false), repaint)?;
             crate::performance_trace::counter(c"Capy viewport glass pixels", repaint.iter().map(|r| r.area()).sum());
             if let Some(overlay) = &overlay {
@@ -2351,7 +2449,7 @@ impl ViewportPresenter {
                 lower.ensure_blur_group(renderer.device(), &recipes.chrome_layout);
             }
         }
-        let mut stacked = (!source_changed).then_some(content).flatten().map(|content| [content, repaint, changes.base].concat());
+        let mut stacked = base_content.map(|content| [content, repaint, changes.base].concat());
         for k in 0..active {
             let (earlier, rest) = elevated_backdrops.split_at_mut(k);
             let slot = &mut rest[0];
@@ -2388,28 +2486,26 @@ impl ViewportPresenter {
         &mut self,
         renderer: &WgpuRasterizer,
         encoder: &mut wgpu::CommandEncoder,
-        pipeline: &wgpu::RenderPipeline,
-        artwork: crate::pixel_rect::PixelRect,
+        artwork_source: Option<&SharpRailArtworkSource<'_>>,
         extent: [u32; 2],
-        camera_data: [f32; CAMERA_FLOATS],
         fade: layer_render::CanvasFade,
-        bindings_changed: bool,
         content_damage: Option<&[crate::pixel_rect::PixelRect]>,
-        stand_in: bool,
-        lit: bool,
         began: &mut bool,
         timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>,
     ) -> Result<(), GpuRasterError> {
+        let bindings_changed = artwork_source.is_some_and(|s| s.bindings_changed);
         let sig = SharpRailCanvasSig {
-            camera: camera_data,
+            camera: artwork_source.map_or([0.0; CAMERA_FLOATS], |s| s.camera),
             hdr: self.hdr_options,
             proof: self.proof_options,
             screen: self.screen_options,
             held_alpha: fade,
             has_held: self.held.is_some(),
-            fill_reveal: renderer.fill_reveal,
-            presented_drawing: Some(self.presentation_for_main(renderer)),
-            variant: (stand_in, lit),
+            held_generation: self.held_generation,
+            has_artwork: artwork_source.is_some(),
+            fill_reveal: artwork_source.and(renderer.fill_reveal),
+            presented_drawing: artwork_source.map(|_| self.presentation_for_main(renderer)),
+            variant: artwork_source.map_or((false, false), |s| (s.stand_in, s.lit)),
             has_still: self.still.is_some(),
             extent,
             quarter_turns: self.quarter_turns,
@@ -2452,6 +2548,7 @@ impl ViewportPresenter {
             extent,
             self.quarter_turns,
         );
+        let camera_data = artwork_source.map(|s| s.camera);
         let upload_sharp_camera = |uploads: &mut Uploads,
                                    uniform: &wgpu::Buffer,
                                    sharp_camera: &mut Option<[f32; CAMERA_FLOATS]>,
@@ -2460,22 +2557,23 @@ impl ViewportPresenter {
                                    encoder: &mut wgpu::CommandEncoder,
                                    strip: crate::pixel_rect::PixelRect|
          -> Result<(), GpuRasterError> {
-            let mut sharp = camera_data;
-            sharp[11] = 0.0;
-            sharp[27] = 1.0;
-            sharp[164] = strip.min_x() as f32;
-            sharp[165] = strip.min_y() as f32;
-            sharp[166] = 0.0;
-            sharp[167] = 0.0;
-            if !sharp_camera_valid.load(std::sync::atomic::Ordering::Acquire) || *sharp_camera != Some(sharp) {
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(sharp.as_ptr().cast::<u8>(), std::mem::size_of_val(&sharp))
-                };
-                let write = crate::submission::CacheWrite::shared(sharp_camera_valid.clone());
-                uploads.write_at(encoder, uniform, SHARP_CAMERA.into(), bytes)?;
-                *sharp_camera = Some(sharp);
-                sharp_camera_valid.store(true, std::sync::atomic::Ordering::Release);
-                write.track_raw(&uploads.device, encoder);
+            if let Some(mut sharp) = camera_data {
+                sharp[11] = 0.0;
+                sharp[27] = 1.0;
+                sharp[164] = strip.min_x() as f32;
+                sharp[165] = strip.min_y() as f32;
+                sharp[166] = 0.0;
+                sharp[167] = 0.0;
+                if !sharp_camera_valid.load(std::sync::atomic::Ordering::Acquire) || *sharp_camera != Some(sharp) {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(sharp.as_ptr().cast::<u8>(), std::mem::size_of_val(&sharp))
+                    };
+                    let write = crate::submission::CacheWrite::shared(sharp_camera_valid.clone());
+                    uploads.write_at(encoder, uniform, SHARP_CAMERA.into(), bytes)?;
+                    *sharp_camera = Some(sharp);
+                    sharp_camera_valid.store(true, std::sync::atomic::Ordering::Release);
+                    write.track_raw(&uploads.device, encoder);
+                }
             }
             if let Some(draw) = held_draw.as_mut() {
                 draw.update_sharp(uploads, encoder, fade, [strip.min_x() as f32, strip.min_y() as f32])?;
@@ -2483,29 +2581,35 @@ impl ViewportPresenter {
             Ok(())
         };
         let draw_strip_areas = |pass: &mut wgpu::RenderPass<'_>,
-                                bind_group: &wgpu::BindGroup,
-                                surround_pipeline: &wgpu::RenderPipeline,
+                                bind_group: Option<&wgpu::BindGroup>,
                                 held_draw: Option<&crate::present_transition::TransitionDraw>,
                                 transition_recipes: &crate::present_transition::TransitionRecipes,
                                 strip: crate::pixel_rect::PixelRect,
                                 areas: &[crate::pixel_rect::PixelRect]| {
             pass.set_viewport(0., 0., strip.width() as f32, strip.height() as f32, 0., 1.);
-            pass.set_bind_group(0, bind_group, &[SHARP_CAMERA]);
+            let artwork_draw = artwork_source.map(|s| (s.pipeline, s.surround_pipeline, s.artwork)).zip(bind_group);
+            if let Some((_, group)) = artwork_draw {
+                pass.set_bind_group(0, group, &[SHARP_CAMERA]);
+            }
             let (ox, oy) = (strip.min_x(), strip.min_y());
             for area in areas {
-                let shaded = area.intersect(artwork);
-                for (part, pipe) in std::iter::once((shaded, pipeline))
-                    .chain(area.subtract(artwork).map(|part| (part, surround_pipeline)))
-                    .filter(|(part, _)| !part.is_empty())
-                {
-                    pass.set_pipeline(pipe);
-                    pass.set_scissor_rect(part.min_x() - ox, part.min_y() - oy, part.width(), part.height());
-                    pass.draw(0..3, 0..1);
+                if let Some(((pipeline, surround_pipeline, artwork), _)) = artwork_draw {
+                    let shaded = area.intersect(artwork);
+                    for (part, pipe) in std::iter::once((shaded, pipeline))
+                        .chain(area.subtract(artwork).map(|part| (part, surround_pipeline)))
+                        .filter(|(part, _)| !part.is_empty())
+                    {
+                        pass.set_pipeline(pipe);
+                        pass.set_scissor_rect(part.min_x() - ox, part.min_y() - oy, part.width(), part.height());
+                        pass.draw(0..3, 0..1);
+                    }
                 }
                 if let Some(draw) = held_draw {
                     pass.set_scissor_rect(area.min_x() - ox, area.min_y() - oy, area.width(), area.height());
                     draw.draw(transition_recipes, pass, 3);
-                    pass.set_bind_group(0, bind_group, &[SHARP_CAMERA]);
+                    if let Some((_, group)) = artwork_draw {
+                        pass.set_bind_group(0, group, &[SHARP_CAMERA]);
+                    }
                 }
             }
         };
@@ -2549,8 +2653,7 @@ impl ViewportPresenter {
                 }
                 draw_strip_areas(
                     &mut pass,
-                    self.bind_group.as_ref().unwrap(),
-                    &self.surround_pipeline,
+                    self.bind_group.as_ref(),
                     self.held_draw.as_ref(),
                     &self.recipes.transition,
                     strip,
@@ -2625,8 +2728,7 @@ impl ViewportPresenter {
                 }
                 draw_strip_areas(
                     &mut pass,
-                    self.bind_group.as_ref().unwrap(),
-                    &self.surround_pipeline,
+                    self.bind_group.as_ref(),
                     self.held_draw.as_ref(),
                     &self.recipes.transition,
                     strip,
@@ -2673,44 +2775,69 @@ impl ViewportPresenter {
         canvas:bool, glass_fallbacks:&[(BackdropRegion,[f32;4])])->Result<(),GpuRasterError> {
         self.presented_variant = None;
         let held=if canvas {self.prepare_held(renderer,encoder,view)?} else {None};
+        let draw_base_glass = self.still.is_some() || held.is_some();
         let (base, elevated) = (std::mem::take(&mut self.overlay_damage), std::mem::take(&mut self.elevated_damage));
         self.retired_elevated_damage.clear();
-        if self.still.is_some() || !self.elevated_backdrops.is_empty() {
+        if draw_base_glass || !self.elevated_backdrops.is_empty() {
             let content = self.still.is_none().then_some(&[][..]);
             self.encode_glass(renderer, encoder, view, None, held.is_some(), GlassChanges { content, moved: false, base: &base, elevated: &elevated }, None, &mut Vec::new())?;
+        } else {
+            self.glass_source = GlassSource::None;
+        }
+        let extent = Self::buffer_extent(view, self.quarter_turns);
+        if held.is_some() && self.still.is_none() {
+            let mut began = false;
+            self.encode_sharp_rails(
+                renderer,
+                encoder,
+                None,
+                extent,
+                layer_render::CanvasFade { drawing: Some(1.), navigator: None },
+                Some(&[]),
+                &mut began,
+                None,
+            )?;
         }
         self.uploads.finish_raw(encoder);
         let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {label:Some("UI over the held canvas"),color_attachments:&[Some(wgpu::RenderPassColorAttachment {
             view:target,depth_slice:None,resolve_target:None,ops:wgpu::Operations {load:wgpu::LoadOp::Clear(wgpu::Color::BLACK),store:wgpu::StoreOp::Store}})],
             depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
         let size = target.texture().size();
-        let bounds = crate::pixel_rect::PixelRect::full([size.width, size.height]);
-        if let (Some(navigator),Some(draw))=(held,&self.held_draw) {
+        let window = [extent[0].min(size.width), extent[1].min(size.height)];
+        let bounds = crate::pixel_rect::PixelRect::full(window);
+        pass.set_viewport(0., 0., extent[0] as f32, extent[1] as f32, 0., 1.);
+        pass.set_scissor_rect(0, 0, window[0], window[1]);
+        if let (Some(_),Some(draw))=(held,&self.held_draw) {
             draw.draw(&self.recipes.transition,&mut pass,0);
-            if let Some(rect)=navigator {
-                pass.set_scissor_rect(rect.min_x(),rect.min_y(),rect.width(),rect.height());
-                draw.draw(&self.recipes.transition,&mut pass,2);
-                pass.set_scissor_rect(0,0,size.width,size.height);
-            }
         }
         if let Some(backdrop)=&self.backdrop {
-            if self.still.is_some() {
-                backdrop.draw_regions(&mut pass, bounds, backdrop.interiors_in(bounds));
+            if draw_base_glass {
+                if backdrop.has_rails() {
+                    backdrop.draw_rail_shadows(&mut pass, bounds);
+                }
+                backdrop.draw_ordered(&mut pass, bounds, backdrop.interiors_in(bounds));
             } else if !glass_fallbacks.is_empty() {
-                backdrop.draw_fallbacks(renderer.device(),&mut pass,glass_fallbacks,self.quarter_turns,[size.width,size.height]);
+                backdrop.draw_fallbacks(renderer.device(),&mut pass,glass_fallbacks,self.quarter_turns,extent);
+            }
+        }
+        if let (Some(Some(rect)),Some(draw))=(held,&self.held_draw) {
+            let area = rect.intersect(bounds);
+            if !area.is_empty() {
+                pass.set_scissor_rect(area.min_x(),area.min_y(),area.width(),area.height());
+                draw.draw(&self.recipes.transition,&mut pass,2);
+                pass.set_scissor_rect(0,0,window[0],window[1]);
             }
         }
         if let Some(overlay)=&self.overlay {
             pass.set_pipeline(&overlay.pipeline);
             pass.set_bind_group(0,&overlay.group,&[]);
-            pass.set_scissor_rect(0,0,size.width,size.height);
+            pass.set_scissor_rect(0,0,window[0],window[1]);
             pass.draw(0..3,0..1);
         }
         self.draw_elevated(&mut pass, bounds);
         if self.corner_radius>0. {
-            pass.set_scissor_rect(0, 0, size.width, size.height);
+            pass.set_scissor_rect(0, 0, window[0], window[1]);
             let (format,radius)=(self.format,self.corner_radius);
-            let window=[view.width_px.min(size.width),view.height_px.min(size.height)];
             self.corner_mask.get_or_insert_with(||CornerMask::new(renderer.device(),format)).draw(renderer.queue(),&mut pass,window,radius);
         }
         Ok(())
@@ -2854,6 +2981,7 @@ impl ViewportPresenter {
         let page = override_page.or_else(|| renderer.presentation_page(Some(view)));
         let (stand_in, lit, pipeline) = self.bound_viewport_for_page(renderer, page.as_ref());
         let pipeline = pipeline.clone();
+        let surround_pipeline = (*self.surround_pipeline).clone();
         if self.presented_drawing.is_some_and(|old|old.showing && old.document!=renderer.presentation.document) {
             let held=self.capture_into(encoder);
             self.adopt_held(held);
@@ -3239,15 +3367,18 @@ impl ViewportPresenter {
             self.encode_sharp_rails(
                 renderer,
                 encoder,
-                pipeline,
-                artwork,
+                Some(&SharpRailArtworkSource {
+                    pipeline,
+                    surround_pipeline: &surround_pipeline,
+                    artwork,
+                    camera: data,
+                    stand_in,
+                    lit,
+                    bindings_changed,
+                }),
                 extent,
-                data,
                 fade,
-                bindings_changed,
                 content_damage.as_deref(),
-                stand_in,
-                lit,
                 &mut began,
                 timestamp_writes.as_ref(),
             )?;

@@ -26,10 +26,11 @@ fn held_capture_blends_and_releases_its_device_charge_after_completion() {
     held.retain_until_complete(device,&encoder);
     let bytes=crate::texture_bytes(held.canvas.as_ref().unwrap().texture());
     assert_eq!(device.transient_display.used(),bytes);
-    assert!(held.compatible(device,[8,8],format,SdrSurfaceColor::Srgb));
-    assert!(!held.compatible(device,[9,8],format,SdrSurfaceColor::Srgb));
-    assert!(!held.compatible(device,[8,8],wgpu::TextureFormat::Bgra8Unorm,SdrSurfaceColor::Srgb));
-    assert!(!held.compatible(device,[8,8],format,SdrSurfaceColor::WindowsScrgb));
+    assert!(held.compatible(device,[8,8],format,SdrSurfaceColor::Srgb,0));
+    assert!(!held.compatible(device,[9,8],format,SdrSurfaceColor::Srgb,0));
+    assert!(!held.compatible(device,[8,8],wgpu::TextureFormat::Bgra8Unorm,SdrSurfaceColor::Srgb,0));
+    assert!(!held.compatible(device,[8,8],format,SdrSurfaceColor::WindowsScrgb,0));
+    assert!(!held.compatible(device,[8,8],format,SdrSurfaceColor::Srgb,1));
     assert!(Arc::ptr_eq(&device.transient_display,&device.for_recipe().transient_display));
     let recipes=TransitionRecipes::new(device,format);
     pollster::block_on(renderer.compilation.prepare_all([&recipes.pipeline])).unwrap();
