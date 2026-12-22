@@ -1317,6 +1317,21 @@ mod tests {
     }
 
     #[test]
+    fn a_touchpad_stream_that_slows_to_rest_before_the_lift_never_glides_backwards() {
+        for (name, path, duration) in crate::tests::SLOWING_TO_REST {
+            for every_ms in [8, 16] {
+                let mut rig = TouchpadRig::at(200.0);
+                let at: Vec<f32> = (0..=duration as u64 / every_ms).map(|i| path((i * every_ms) as f32)).collect();
+                let deltas: Vec<f32> = at.windows(2).map(|pair| pair[1] - pair[0]).collect();
+                rig.stream(crate::ScrollGesture::Held, &deltas, every_ms, every_ms);
+                let effects = rig.send(crate::ScrollGesture::Lift, 0.0, deltas.len() as u64 * every_ms + 4);
+                let glide = effects.iter().find_map(|e| match e { Effect::StartFling(f) => Some(f.velocity_y), _ => None });
+                assert!(glide.is_none_or(|v| v > 0.0), "{name} every {every_ms} ms: fingers that moved one way glide that way or not at all, not {glide:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_touchpad_stream_that_ends_without_platform_momentum_glides_on_and_decays_to_rest() {
         for (lift, frame) in [(true, 16_666_667), (false, 16_666_667), (true, 8_333_333), (false, 8_333_333)] {
             let mut rig = TouchpadRig::at(200.0);

@@ -250,6 +250,62 @@ fn touch_scroll_velocity_follows_device_times_when_moves_arrive_in_one_ui_tick()
     }
 }
 
+pub(crate) fn eased_out(travel: f32, duration_ms: f32, t_ms: f32) -> f32 { travel * (1.0 - (1.0 - (t_ms / duration_ms).min(1.0)).powi(3)) }
+
+pub(crate) type SlowingDrag = (&'static str, fn(f32) -> f32, f32);
+
+pub(crate) const SLOWING_TO_REST: [SlowingDrag; 3] = [
+    ("ease-out 60 pt in 48 ms", |t| eased_out(60.0, 48.0, t), 48.0),
+    ("exp decay 60 pt, tau 12 ms", |t| 60.0 * (1.0 - (-t / 12.0).exp()), 48.0),
+    ("ease-out 120 pt in 120 ms", |t| eased_out(120.0, 120.0, t), 120.0),
+];
+
+#[test]
+fn a_touch_scroll_that_slows_to_rest_before_the_lift_never_flings_backwards_and_a_steady_flick_keeps_its_speed() {
+    let area = ScrollAreaKey(45);
+    let mut transforms = TransformTree::new();
+    let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let mut scrolls = ScrollTree::new();
+    let sid = scrolls.push(ScrollNode {
+        offset: SyncedScrollOffset::default(),
+        content_size: Size::new(200.0, 20_000.0),
+        viewport_size: Size::new(200.0, 200.0),
+        transform: tx,
+    });
+    let touch = |phase, y: f32, device_us: u64| PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [50.0, y], [200.0, 200.0], device_us * 1_000)
+        .with_device_ns(device_us * 1_000);
+    let fling_after = |path: &dyn Fn(f32) -> f32, duration: f32, frame_us: u64, still: u64| {
+        let mut scroll = ScrollController::new(area);
+        let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Down, 1000.0, 1_000_000), Some((sid, tx, 19_800.0)));
+        let (mut t_us, mut moved) = (0u64, 0.0);
+        while (t_us + frame_us) as f32 / 1000.0 <= duration + 0.01 {
+            t_us += frame_us;
+            moved = path(t_us as f32 / 1000.0);
+            let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Move, 1000.0 - moved, 1_000_000 + t_us), Some((sid, tx, 19_800.0)));
+        }
+        for _ in 0..still {
+            t_us += frame_us;
+            let _ = scroll.handle_pointer::<()>(&touch(PointerPhase::Move, 1000.0 - moved, 1_000_000 + t_us), Some((sid, tx, 19_800.0)));
+        }
+        let up = scroll.handle_pointer::<()>(&touch(PointerPhase::Up, 1000.0 - moved, 1_000_000 + t_us + 4_000), Some((sid, tx, 19_800.0)));
+        up.effects_iter().find_map(|effect| match effect { Effect::StartFling(fling) => Some(fling.velocity_y), _ => None })
+    };
+    for frame_us in [8_333u64, 16_667] {
+        let hz = 1e6 / frame_us as f64;
+        for still in 0..=2 {
+            for (name, path, duration) in SLOWING_TO_REST {
+                let fling = fling_after(&path, duration, frame_us, still);
+                assert!(fling.is_none_or(|v| v > 0.0), "{name} at {hz:.0} Hz, {still} still moves: a finger that moved one way flings that way or not at all, not {fling:?}");
+            }
+            for speed in [300.0f32, 1000.0, 2500.0] {
+                let fling = fling_after(&|t| speed * t / 1000.0, 96.0, frame_us, still);
+                assert!(fling.is_none_or(|v| v > 0.0), "{speed} pt/s at {hz:.0} Hz, {still} still moves: never backwards, not {fling:?}");
+                assert!(still > 0 || fling.is_some_and(|v| (v - speed).abs() < 0.5), "{speed} pt/s at {hz:.0} Hz: a steady flick flings at its own speed, not {fling:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_touch_scroll_flick_faster_than_8000_pt_per_s_is_bounded_once_and_coasts_androids_distance() {
     let area = ScrollAreaKey(44);

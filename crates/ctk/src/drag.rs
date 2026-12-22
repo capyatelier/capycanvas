@@ -1035,6 +1035,38 @@ mod tests {
     }
 
     #[test]
+    fn a_sheet_dragged_to_a_stop_that_slows_to_rest_before_the_lift_settles_on_the_stop_it_reached() {
+        let spring = SpringParams::new(1.0, 1.0, 500.0);
+        let touch = |phase, y: f32, t: u64| {
+            PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [200.0, y], [400.0, 800.0], t).with_device_ns(t)
+        };
+        for threshold in [300.0, 800.0] {
+            let spec = SettleSpec::stops(vec![0.0, 180.0, 420.0], spring, threshold);
+            for (travel, duration_ms, reached) in [(170.0f32, 120.0f32, (180.0, 1)), (170.0, 60.0, (180.0, 1)), (400.0, 100.0, (420.0, 2))] {
+                for still in 0..=1 {
+                    let mut swipe = DirectSwipe::press((), 500.0, -1.0, 0.0, 0, 0);
+                    let frame = 8_333_333u64;
+                    let (mut t, mut y) = (0u64, 500.0);
+                    while ((t + frame) as f32) / 1e6 <= duration_ms + 0.01 {
+                        t += frame;
+                        y = 500.0 - crate::tests::eased_out(travel, duration_ms, t as f32 / 1e6);
+                        swipe.pointer(&spec, &touch(PointerPhase::Move, y, t), y, false);
+                    }
+                    for _ in 0..still {
+                        t += frame;
+                        swipe.pointer(&spec, &touch(PointerPhase::Move, y, t), y, false);
+                    }
+                    assert_eq!(
+                        swipe.pointer(&spec, &touch(PointerPhase::Up, y, t + 4 * MS), y, false),
+                        SwipeStep::Released { target: reached.0, index: reached.1 },
+                        "threshold {threshold}: {travel} pt eased out over {duration_ms} ms, {still} still moves, lifted at {}", 500.0 - y
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn direct_swipe_three_stop_handles_nearest_fling_cancel_and_rubber_band() {
         let spring = SpringParams::new(1.0, 1.0, 500.0);
         let spec = SettleSpec::stops(vec![0.0, 180.0, 420.0], spring, 300.0)
@@ -1228,7 +1260,7 @@ mod tests {
 
         let outward = swipe.drag(&spec, 480.0, 32 * MS, 32 * MS, false).unwrap();
         assert!(outward > 336.0 && outward < 352.0, "outward drag moves smoothly past 336: {outward}");
-        let expected_v = (outward - 336.0) / 0.016 * 1.5;
+        let expected_v = (outward - 336.0) / 0.016 * std::f32::consts::SQRT_2;
         let measured_v = swipe.finger.velocity_at(32 * MS)[0];
         assert!((measured_v - expected_v).abs() < 1.0, "velocity fits display coordinates: {measured_v} vs {expected_v}");
 

@@ -88,21 +88,18 @@ impl<const N: usize> DragVelocity<N> {
     }
 
     pub(crate) fn velocity_at(&self, device_ns: u64) -> [f32; N] {
-        let (newest_ns, newest) = self.newest(0);
+        let newest_ns = self.newest(0).0;
         if self.len == 0 || device_ns < newest_ns || device_ns - newest_ns > VELOCITY_STOPPED_NS { return [0.0; N]; }
         let count = (0..self.len).take_while(|&back| newest_ns - self.newest(back).0 <= VELOCITY_HORIZON_NS).count();
-        let samples = || (0..count).map(|back| { let (ns, at) = self.newest(back); (-((newest_ns - ns) as f64) * 1e-9, at) });
-        let n = count as f64;
-        let (mean_t, mean_t2) = samples().fold((0.0, 0.0), |(t1, t2), (t, _)| (t1 + t / n, t2 + t * t / n));
+        let speed_from_work = |work: f64| work.signum() * (2.0 * work.abs()).sqrt();
         std::array::from_fn(|axis| {
-            let offset = |at: [f32; N]| at[axis] as f64 - newest[axis] as f64;
-            let mean_x = samples().map(|(_, at)| offset(at) / n).sum::<f64>();
-            let [tt, tt2, t2t2, tx, t2x] = samples().fold([0.0; 5], |sums, (t, at)| {
-                let (t, t2, x) = (t - mean_t, t * t - mean_t2, offset(at) - mean_x);
-                [sums[0] + t * t, sums[1] + t * t2, sums[2] + t2 * t2, sums[3] + t * x, sums[4] + t2 * x]
+            let work = (1..count).rev().fold(0.0, |work, back| {
+                let ((from_ns, from), (to_ns, to)) = (self.newest(back), self.newest(back - 1));
+                let speed = (to[axis] as f64 - from[axis] as f64) * 1e9 / (to_ns - from_ns) as f64;
+                let work = work + (speed - speed_from_work(work)) * speed.abs();
+                if back + 1 == count { 0.5 * work } else { work }
             });
-            let velocity = if count == 2 { tx / tt } else { (tx * t2t2 - t2x * tt2) / (tt * t2t2 - tt2 * tt2) };
-            if count >= 2 && velocity.is_finite() { velocity as f32 } else { 0.0 }
+            speed_from_work(work) as f32
         })
     }
 
@@ -1040,22 +1037,24 @@ mod tests {
     }
 
     #[test]
-    fn release_velocity_fits_a_quadratic_to_the_newest_20_samples_within_100_ms_and_forgets_a_pause_over_40_ms() {
+    fn release_velocity_is_the_impulse_of_the_newest_20_samples_within_100_ms_and_forgets_a_pause_over_40_ms() {
         let speed = |samples: &[(f32, u64)], at_ms: u64| tracked(samples, None).1.velocity_at(at_ms * MS)[0];
         let close = |got: f32, want: f32| (got - want).abs() < 1e-2;
         let line: Vec<(f32, u64)> = (0..6).map(|i| (5.0 * i as f32, 8 * i as u64)).collect();
         let back: Vec<(f32, u64)> = line.iter().map(|&(at, ms)| (-at, ms)).collect();
         assert!(close(speed(&line, 40), 625.0) && close(speed(&back, 40), -625.0), "{} {}", speed(&line, 40), speed(&back, 40));
         assert!(close(tracked(&line, Some(40)).1.velocity_at(40 * MS)[0], 625.0), "moves read in one UI tick keep their device times");
-        let quadratic = speed(&[(0.0, 0), (1.0, 10), (4.0, 20)], 20);
-        assert!(close(quadratic, 400.0), "0, 1, 4 pt at 0, 10, 20 ms is 400 pt/s at the newest sample, not {quadratic}");
+        let pushed = speed(&[(0.0, 0), (1.0, 10), (4.0, 20)], 20);
+        assert!(close(pushed, 130_000f32.sqrt()), "100 then 300 pt/s carries sqrt(100² + 2 (300 - 100) 300) pt/s, not {pushed}");
         let reversal = speed(&[(0.0, 0), (16.0, 10), (24.0, 20), (24.0, 30), (16.0, 40), (0.0, 50)], 50);
-        assert!(close(reversal, -2000.0), "a reversal reports the newest direction: {reversal}");
+        assert!(close(reversal, -1620.1246), "a reversal reports the newest direction: {reversal}");
+        let eased = speed(&[(0.0, 0), (30.0, 10), (50.0, 20), (60.0, 30), (62.0, 40)], 40);
+        assert!(eased > 0.0, "a finger easing to rest never reports the way it came: {eased}");
         let repeated = speed(&[(0.0, 0), (5.0, 10), (7.0, 10), (14.0, 20)], 20);
         assert!(close(repeated, 700.0), "a repeated device time replaces its position: {repeated}");
         let ramp = |count: u64| -> Vec<(f32, u64)> { [(30.0, 0)].into_iter().chain((1..count).map(|ms| (ms as f32, ms))).collect() };
         assert!(close(speed(&ramp(21), 20), 1000.0) && !close(speed(&ramp(20), 19), 1000.0), "only the newest 20 samples count");
-        let aged = |shift: u64| -> Vec<(f32, u64)> { [(30.0, 0)].into_iter().chain((1..=10).map(|i| ((10 * i + shift) as f32, 10 * i + shift))).collect() };
+        let aged = |shift: u64| -> Vec<(f32, u64)> { [(30.0, 0)].into_iter().chain([35, 70, 100].map(|ms| ((ms + shift) as f32, ms + shift))).collect() };
         assert!(!close(speed(&aged(0), 100), 1000.0) && close(speed(&aged(1), 101), 1000.0), "a sample 100 ms old counts and 101 ms old does not");
         let paused = |gap: u64| speed(&[(0.0, 0), (10.0, 10), (20.0, 20), (30.0, 20 + gap), (40.0, 30 + gap)], 30 + gap);
         assert!(!close(paused(40), 1000.0) && close(paused(41), 1000.0), "a move over 40 ms after the last starts the history again");
@@ -1079,7 +1078,7 @@ mod tests {
         glide.drag_at(&GlideSpec::FREE, [1.0, -1.0], 10 * MS, 10 * MS);
         glide.drag_at(&GlideSpec::FREE, [4.0, -4.0], 20 * MS, 20 * MS);
         let thrown = glide.release_at(&GlideSpec::FREE, None, 20 * MS, 20 * MS, false);
-        assert!(close(thrown.velocity[0], 400.0) && close(thrown.velocity[1], -400.0), "a 2D glide uses the same fit: {thrown:?}");
+        assert!(close(thrown.velocity[0], pushed) && close(thrown.velocity[1], -pushed), "a 2D glide uses the same estimate on each axis: {thrown:?}");
         let walled = GlideSpec { bounds: Some([[0.0, 0.0], [100.0, 1000.0]]), deceleration: 5.0, max_speed: 3200.0, stop_speed: 12.0, rebound: 0.25 };
         let mut pinned = DragGlide::at([40.0, 0.0]);
         pinned.press_at(0, 0);
