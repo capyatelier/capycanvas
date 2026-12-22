@@ -165,6 +165,7 @@ pub trait Component: Sized {
 }
 
 pub(crate) type ComponentHit<C> = (RoutedHit<<C as Component>::Target, <C as Component>::Key>, Rect);
+pub(super) type HitContext<'a, C> = (&'a OwnedHits<<C as Component>::Target, <C as Component>::Key>, &'a [crate::ScrollHitOffset]);
 type ComponentCache<C> = SubtreeCache<CacheInputs<C>, <C as Component>::Target, <C as Component>::Key>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,19 +175,26 @@ pub(crate) enum PointerAdmission {
     PenCancelTouch,
 }
 
+pub(crate) fn point_in_expanded_rect(rect: Rect, pos: [f32; 2], slop: f32) -> bool {
+    let s = slop.max(0.0);
+    !rect.is_empty() && pos[0] >= rect.x - s && pos[0] < rect.max_x() + s && pos[1] >= rect.y - s && pos[1] < rect.max_y() + s
+}
+
+pub(crate) fn point_in_expanded_bounds(rect: Rect, mask: Option<ctk_scene::HitMask>, pos: [f32; 2], slop: f32) -> bool {
+    point_in_expanded_rect(rect, pos, slop) && mask.is_none_or(|m| m.contains_expanded(rect, pos, slop))
+}
+
 #[derive(Clone, Copy)]
-struct PressTravel {
-    origin: [f32; 2],
-    strayed: bool,
-    activate_on: crate::ActivateOn,
-    tap_live: bool,
+struct PressRecord {
+    origin: [f32; 2], rect: Rect, mask: Option<ctk_scene::HitMask>, slop: f32,
+    activate_on: crate::ActivateOn, eligible: bool, tap_live: bool,
 }
 
 struct InteractionState<K, T> {
     hovered: Option<(K, T)>,
     pressed: [Option<(K, T)>; ContactLane::COUNT],
     contact: [Option<(K, T)>; ContactLane::COUNT],
-    press_travel: [Option<PressTravel>; ContactLane::COUNT],
+    press_record: [Option<PressRecord>; ContactLane::COUNT],
     clicks: DoubleClickTracker<(K, T)>,
     owner_revs: HashMap<K, u64>,
 }
@@ -197,7 +205,7 @@ impl<K, T> Default for InteractionState<K, T> {
             hovered: None,
             pressed: Default::default(),
             contact: Default::default(),
-            press_travel: Default::default(),
+            press_record: Default::default(),
             clicks: DoubleClickTracker::new(),
             owner_revs: HashMap::new(),
         }
@@ -270,12 +278,12 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
     }
 
     fn take_pressed_in(&mut self, lane: ContactLane) -> Option<(K, T)> {
-        self.press_travel[lane.index()] = None;
+        self.press_record[lane.index()] = None;
         Self::take_slot(&mut self.pressed[lane.index()], &mut self.owner_revs)
     }
 
     fn clear_contact_in(&mut self, lane: ContactLane) {
-        if let Some(travel) = self.press_travel[lane.index()].as_mut() { travel.tap_live = false; }
+        if let Some(press) = self.press_record[lane.index()].as_mut() { press.tap_live = false; }
         Self::take_slot(&mut self.contact[lane.index()], &mut self.owner_revs);
     }
 
@@ -324,14 +332,23 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
         cleared
     }
 
-    fn stays_within_press_slop(&mut self, lane: ContactLane, event: &PointerEvent) -> bool {
-        let Some(travel) = self.press_travel[lane.index()].as_mut() else { return true };
-        travel.strayed |= event.moved_past(travel.origin);
-        !travel.strayed
+    fn update_press_bounds(
+        &mut self, lane: ContactLane, pos: [f32; 2], live: Option<Option<(Rect, Option<ctk_scene::HitMask>)>>, within_target: bool,
+    ) -> bool {
+        let Some(press) = self.press_record[lane.index()].as_mut() else { return within_target };
+        if !press.eligible { press.tap_live = false; return false; }
+        let in_bounds = match live {
+            Some(Some((rect, mask))) => { (press.rect, press.mask) = (rect, mask); point_in_expanded_bounds(rect, mask, pos, press.slop) }
+            Some(None) => false,
+            None if !press.rect.is_empty() => point_in_expanded_bounds(press.rect, press.mask, pos, press.slop),
+            None => within_target,
+        };
+        if !in_bounds { (press.eligible, press.tap_live) = (false, false); }
+        press.eligible
     }
 
     fn activates_on_release(&self, lane: ContactLane) -> bool {
-        self.press_travel[lane.index()].is_none_or(|travel| travel.activate_on == crate::ActivateOn::Release)
+        self.press_record[lane.index()].is_none_or(|press| press.activate_on == crate::ActivateOn::Release)
     }
 
     fn take_pressed_routed_in(&mut self, lane: ContactLane) -> Option<RoutedHit<T, K>> {
@@ -657,13 +674,14 @@ impl<C: Component> Components<C> {
                 g.reconcile(hits);
                 disarmed |= armed && g.deadline().is_none();
             }
-            if let Some(travel) = self.interaction.press_travel[lane.index()].as_mut()
-                && travel.tap_live
+            if let Some(press) = self.interaction.press_record[lane.index()].as_mut()
+                && (press.eligible || press.tap_live)
                 && self.interaction.pressed[lane.index()]
                     .as_ref()
                     .is_some_and(|(k, t)| !hits.contains_owned_target(k, t))
             {
-                travel.tap_live = false;
+                press.eligible = false;
+                press.tap_live = false;
             }
             self.sync_contact(lane);
         }
@@ -675,9 +693,9 @@ impl<C: Component> Components<C> {
 
     fn derived_contact_in(&self, lane: ContactLane) -> Option<(C::Key, C::Target)>
     where C::Target: Clone {
-        if let Some(g) = self.gestures[lane.index()].as_ref().filter(|g| !g.direct) {
+        if let Some(g) = self.gestures[lane.index()].as_ref().filter(|g| !g.is_direct()) {
             g.pending_tap_contact()
-        } else if self.interaction.press_travel[lane.index()].is_some_and(|travel| travel.tap_live) {
+        } else if self.interaction.press_record[lane.index()].is_some_and(|press| press.tap_live) {
             self.interaction.pressed_in(lane).cloned()
         } else {
             None
@@ -710,9 +728,9 @@ impl<C: Component> Components<C> {
         }
         CaptureTransition::Released(source)
     }
-    pub fn has_mounted_contact(&self) -> bool { self.gestures.iter().flatten().any(|g| !g.direct) }
+    pub fn has_mounted_contact(&self) -> bool { self.gestures.iter().flatten().any(|g| !g.is_direct()) }
     pub fn has_mounted_contact_in(&self, lane: ContactLane) -> bool {
-        self.gestures[lane.index()].as_ref().is_some_and(|g| !g.direct)
+        self.gestures[lane.index()].as_ref().is_some_and(|g| !g.is_direct())
     }
     pub fn holds_for_drag(&self) -> bool { self.gestures.iter().flatten().any(|g| g.held_for_drag()) }
     pub fn has_capture(&self) -> bool { self.has_mounted_contact() || self.dispatcher.has_capture() }
@@ -1243,7 +1261,7 @@ impl<C: Component> Components<C> {
                     .map(|(_, owner, target, rect)| (RoutedHit { owner, target: target.clone() }, rect))
             })
             .flatten();
-        self.route_pointer_with_hit(ctx, event, hit)
+        self.route_pointer_tracked(ctx, Some((hits, &[])), event, hit).0
     }
 
     pub fn route_pointer_with_hit<'p>(
@@ -1257,10 +1275,14 @@ impl<C: Component> Components<C> {
 
     pub fn route_pointer_with_hit_tracked<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, event: PointerEvent, hit: Option<ComponentHit<C>>,
-    ) -> (Update<C::Msg>, CaptureTransition)
-    where
-        C::Target: Clone + PartialEq,
-    {
+    ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
+        self.route_pointer_tracked(ctx, None, event, hit)
+    }
+
+    pub(super) fn route_pointer_tracked<'p>(
+        &mut self, ctx: &mut C::EventCtx<'p>, hits_and_scrolls: Option<HitContext<'_, C>>,
+        event: PointerEvent, hit: Option<ComponentHit<C>>,
+    ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
         let event = event.with_slop(self.gesture_policy.slop).with_double_click(self.double_click);
         let is_down = event.phase == PointerPhase::Down;
@@ -1273,13 +1295,14 @@ impl<C: Component> Components<C> {
         }
         if event.phase == PointerPhase::Leave && !event.source.is_touch() { self.interaction.clear_hovered(); }
         let preserve_hover = event.source.is_touch() && self.dispatcher.has_pointer_lane_capture();
+        if let Some(direct_out) = self.observe_direct_pointer(lane, ctx, hits_and_scrolls, &event) {
+            self.sync_contact(lane);
+            return direct_out;
+        }
         let entries = &mut self.entries;
         let index = &self.index;
         let interaction = &mut self.interaction;
         let hit_ref = hit.as_ref();
-        if gestures::observe_direct(&mut self.gestures[lane.index()], &event) {
-            return (Update::consumed(), CaptureTransition::Unchanged);
-        }
         let (mut resp, transition) = self.dispatcher.dispatch_pointer(
             &event, hit_owner.clone(),
             |owner, ev| {
@@ -1292,21 +1315,28 @@ impl<C: Component> Components<C> {
                             interaction.sync_hover(is_touch, pair.clone());
                         }
                         let primary = ev.source.contact_device().is_some();
-                        if !primary || ev.gesture.is_some_and(|g| g != Intent::Tap(1)) {
+                        let claimed_drag = ev.gesture.is_some_and(|g| g != Intent::Tap(1));
+                        if !primary || claimed_drag {
                             interaction.clicks.clear();
                         }
                         interaction.set_pressed_in(lane, pair);
                         let declared = hit_ref.map(|(r, _)| (C::activate_on(ctx, &r.target), C::container_handle(ctx, &r.target)));
                         let activate_on = declared.map_or_default(|(on, _)| on);
-                        interaction.press_travel[lane.index()] = Some(PressTravel {
+                        let (routed, rect) =
+                            hit_ref.map_or((None, Rect::ZERO), |(r, rect)| (Some(r), *rect));
+                        let mask = hits_and_scrolls
+                            .and_then(|(hits, scrolls)| routed.and_then(|r| hits.target_bounds(scrolls, &r.owner, &r.target, rect)))
+                            .and_then(|(_, mask)| mask);
+                        interaction.press_record[lane.index()] = Some(PressRecord {
                             origin: ev.pos,
-                            strayed: false,
+                            rect,
+                            mask,
+                            slop: ev.slop(),
                             activate_on,
+                            eligible: !claimed_drag,
                             tap_live: primary && ev.gesture.is_none(),
                         });
                         let ev = &ev.delivered(activate_on == crate::ActivateOn::Press, declared.and_then(|(_, handle)| handle), 0);
-                        let (routed, rect) =
-                            hit_ref.map_or((None, Rect::ZERO), |(r, rect)| (Some(r), *rect));
                         let mut stopped = Update::ignored();
                         if let Some(r) = routed && let Some(b) = C::scroll_area(ctx, &r.target)
                             && ev.gesture.is_none_or(|g| g == Intent::Drag(b.axis)) {
@@ -1328,23 +1358,25 @@ impl<C: Component> Components<C> {
                         handled
                     }
                     PointerPhase::Move | PointerPhase::Up => {
-                        let stayed = interaction.stays_within_press_slop(lane, ev);
-                        if !stayed { interaction.clicks.clear(); }
-                        let over = interaction.pressed_in(lane).is_some_and(|(pk, pt)| {
+                        let over_physical = interaction.pressed_in(lane).is_some_and(|(pk, pt)| {
                             hit_ref.is_some_and(|(r, _)| r.owner == *pk && r.target == *pt)
                         });
                         if !preserve_hover {
                             interaction.sync_hover(
-                                is_touch, over.then(|| interaction.pressed_in(lane).cloned()).flatten(),
+                                is_touch, over_physical.then(|| interaction.pressed_in(lane).cloned()).flatten(),
                             );
                         }
+                        let prev_rect = interaction.press_record[lane.index()].map_or(Rect::ZERO, |p| p.rect);
+                        let live = hits_and_scrolls.map(|(hits, scrolls)| {
+                            interaction.pressed_in(lane).and_then(|(k, t)| hits.target_bounds(scrolls, k, t, prev_rect))
+                        });
+                        let eligible = interaction.update_press_bounds(lane, ev.pos, live, over_physical);
+                        if !eligible { interaction.clicks.clear(); }
                         let is_up = ev.phase == PointerPhase::Up;
-                        if (is_up || !stayed || !over)
-                            && let Some(travel) = interaction.press_travel[lane.index()].as_mut()
-                        {
-                            travel.tap_live = false;
+                        if is_up && let Some(press) = interaction.press_record[lane.index()].as_mut() {
+                            press.tap_live = false;
                         }
-                        let down_pos = interaction.press_travel[lane.index()].map_or(ev.pos, |t| t.origin);
+                        let down_pos = interaction.press_record[lane.index()].map_or(ev.pos, |p| p.origin);
                         let release_activates = interaction.activates_on_release(lane);
                         let routed = if is_up {
                             interaction.take_pressed_routed_in(lane)
@@ -1357,8 +1389,8 @@ impl<C: Component> Components<C> {
                             interaction.clicks.clear();
                             return view.handle_pointer(ev, None);
                         }
-                        let hovered = if is_up { over && stayed } else { over && !is_touch };
-                        let activated = is_up && hovered && release_activates;
+                        let hovered = if is_up { eligible } else { over_physical && !is_touch };
+                        let activated = is_up && eligible && release_activates;
                         let click_count = if activated
                             && ev.gesture.is_none_or(|g| g == Intent::Tap(1))
                             && let Some(r) = routed.as_ref()

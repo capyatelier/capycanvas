@@ -5425,6 +5425,7 @@ mod tests {
         router: ctk_runtime::router::InputRouter,
         action_rx: mpsc::Receiver<CapyAction>,
         tile_center: [f32; 2],
+        tile_height: f32,
         expected_item: layer_ui::gallery::GalleryItemKey,
         _handle: Box<dyn ctk_runtime::platform::ShellJoin>,
     }
@@ -5576,6 +5577,7 @@ mod tests {
                 router,
                 action_rx,
                 tile_center,
+                tile_height: tile_rect.height,
                 expected_item,
                 _handle: handle,
             }
@@ -5692,9 +5694,10 @@ mod tests {
         ]);
         assert!(selected.is_empty());
 
+        let tile_height = PhoneGalleryHarness::new(Platform::Web, PhoneGalleryHarness::web_ts(9_000.0)).tile_height;
         let (selected, _) = run_case(&[
             (PointerPhase::Down, [0.0, 0.0], 10_000.0, 10_000.0),
-            (PointerPhase::Move, [0.0, 40.0], 10_200.0, 10_510.0),
+            (PointerPhase::Move, [0.0, tile_height * 0.5 + 16.0], 10_200.0, 10_510.0),
         ]);
         assert!(selected.is_empty());
 

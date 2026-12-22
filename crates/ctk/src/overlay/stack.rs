@@ -5,7 +5,7 @@ use accesskit::{Action, HasPopup, Node, NodeId, Role};
 use ctk_scene::{IconId, PopupOutline, PopupPointer, Rect, SceneTransaction, Size};
 
 use crate::{PointerPhase, PointerSource, ScrollExtent};
-use contact_gestures::{Axis, Contacts, Intent, Phase, Policy};
+use contact_gestures::{Axis, Contacts, ControlMotion, Intent, Phase, Policy};
 use crate::a11y::{FocusPriority, TreeBuilder, ak_rect, set_click_enabled, toggled};
 use crate::mount::{MountId, MountRegistry};
 use crate::overlay::fade::PopupFade;
@@ -512,12 +512,20 @@ pub enum MenuKeyOutcome<A> {
     Activated { action: Option<A>, keep_open: bool },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuTouchAction {
+    Activate { level: usize, row: usize },
+    Dismiss,
+}
+
 #[derive(Clone, Debug)]
 struct MenuTouch {
     source: PointerSource,
-    origin_y: f32,
+    origin: [f32; 2],
+    policy: Policy,
     hold_due_ns: Option<u64>,
     target: Option<MenuTouchTarget>,
+    left: bool,
     contacts: Contacts,
 }
 
@@ -1112,7 +1120,7 @@ impl<M, A> PopupStack<M, A> {
         device_ns: u64,
         now_ns: u64,
         policy: Policy,
-    ) -> Option<[f32; 2]> {
+    ) -> Option<MenuTouchAction> {
         if self.menus.is_empty() { return None; }
         if phase == PointerPhase::Down {
             if self.tooltip_from_menu {
@@ -1133,7 +1141,7 @@ impl<M, A> PopupStack<M, A> {
                     contacts.decline_hold();
                     None
                 };
-                self.touch = Some(MenuTouch { source, origin_y: world[1], hold_due_ns, target, contacts });
+                self.touch = Some(MenuTouch { source, origin: world, policy, hold_due_ns, target, left: false, contacts });
             }
             return None;
         }
@@ -1148,18 +1156,32 @@ impl<M, A> PopupStack<M, A> {
             None => None,
         };
         let phase = if phase == PointerPhase::Move { Phase::Move } else { Phase::Up };
-        touch.contacts.contact(0, phase, Some(world), device_ns, policy, true);
+        let slop = touch.policy.slop;
+        let can_scroll = pane.is_some_and(|(level, _)| self.menus[level].natural_size[1] > self.menus[level].logical_size[1]);
+        let scrolling = can_scroll && (touch.contacts.decided() == Some(Intent::Drag(Axis::Vertical)) || (world[1] - touch.origin[1]).abs() >= slop);
+        let in_bounds = match pane {
+            Some((_, t)) => t.row.and_then(|r| self.presented_menu_row_rect(t.pane, t.rows_id, r))
+                .is_some_and(|rect| crate::component::point_in_expanded_rect(rect, world, slop)),
+            None => self.hit_pane(world).is_none() && Axis::motion(touch.origin, world, slop).is_none(),
+        };
+        if !in_bounds { touch.left = true; }
+        let control = if scrolling {
+            if phase == Phase::Move { ControlMotion::Drag(Axis::Vertical) } else { ControlMotion::Left }
+        } else if touch.left { ControlMotion::Left } else { ControlMotion::Eligible };
+        let decision = touch.contacts.contact_control(0, phase, Some(world), device_ns, touch.policy, control);
         if touch.contacts.repeat_deadline().is_none() {
             touch.hold_due_ns = None;
         }
         if touch.contacts.decided() == Some(Intent::Drag(Axis::Vertical)) && let Some((level, target)) = pane {
-            self.scroll_pane_to(level, target.start_scroll + touch.origin_y - world[1]);
+            self.scroll_pane_to(level, target.start_scroll + touch.origin[1] - world[1]);
         }
         if phase == Phase::Move {
             self.touch = Some(touch);
-        } else if touch.contacts.stationary() && touch.contacts.decided() != Some(Intent::Hold) {
-            let initial_hit = pane.map(|(level, target)| (level, target.row));
-            if self.hit_pane(world) == initial_hit { return Some(world); }
+        } else if decision == Some(Intent::Tap(1)) {
+            return match pane {
+                Some((level, target)) => target.row.map(|row| MenuTouchAction::Activate { level, row }),
+                None => Some(MenuTouchAction::Dismiss),
+            };
         }
         None
     }
@@ -1257,7 +1279,7 @@ impl<M, A> PopupStack<M, A> {
 
     pub fn tick_tooltip(&mut self, now_ns: u64, style: &TooltipStyle) -> bool {
         let held_tip = self.touch.as_mut()
-            .filter(|touch| touch.target.is_some_and(|target| target.has_tooltip)
+            .filter(|touch| !touch.left && touch.target.is_some_and(|target| target.has_tooltip)
                 && touch.hold_due_ns.is_some_and(|due| now_ns >= due))
             .and_then(|touch| {
                 touch.hold_due_ns = None;
@@ -1265,8 +1287,9 @@ impl<M, A> PopupStack<M, A> {
                 (touch.contacts.advance(due_device) == Some(Intent::Hold)).then_some(touch.target?)
             })
             .and_then(|target| {
-                let level = self.visible_menus().find(|(_, pane)| pane.id == target.pane && pane.rows_id == target.rows_id).map(|(level, _)| level)?;
                 let row = target.row?;
+                let _ = self.presented_menu_row_rect(target.pane, target.rows_id, row)?;
+                let level = self.visible_menus().find(|(_, pane)| pane.id == target.pane && pane.rows_id == target.rows_id).map(|(level, _)| level)?;
                 let tip = self.menu_item_tooltip(level, row, style)?;
                 Some((row, tip))
             });
@@ -1385,16 +1408,27 @@ impl<M, A> PopupStack<M, A> {
         }
     }
 
+    fn presented_row_rect(&self, frame: &MenuPaneFrame, idx: usize) -> Option<Rect> {
+        let pane = self.menus.get(frame.level)?;
+        let item = pane.items.get(idx).filter(|item| item.is_interactive())?;
+        let row = item.rect.translate(frame.placed.x, frame.placed.y - pane.scroll_y).intersect(pane.row_clip(frame.placed));
+        (!row.is_empty()).then(|| row.scale(frame.scale).translate(frame.translation[0], frame.translation[1]))
+    }
+
+    fn presented_menu_row_rect(&self, pane_id: u64, rows_id: u64, idx: usize) -> Option<Rect> {
+        let (_, _, frames) = self.pane_frames(&self.menus, self.entrance, self.morph)?;
+        let frame = frames.into_iter().find(|f| self.menus[f.level].id == pane_id && self.menus[f.level].rows_id == rows_id)?;
+        self.presented_row_rect(&frame, idx)
+    }
+
     pub fn presented_menu(&self) -> Option<ctk_scene::PresentedMenu> {
         if self.menus.is_empty() { return None; }
         self.last_style.as_ref()?;
         let (_, _, frames) = self.pane_frames(&self.menus, self.entrance, self.morph)?;
         let panes: Vec<ctk_scene::PresentedMenuPane> = frames.into_iter().map(|frame| {
             let pane = &self.menus[frame.level];
-            let clip = pane.row_clip(frame.placed);
-            let rows: Arc<[(usize, Rect)]> = pane.items.iter().filter(|item| item.is_interactive()).filter_map(|item| {
-                let row = item.rect.translate(frame.placed.x, frame.placed.y - pane.scroll_y).intersect(clip);
-                (!row.is_empty()).then(|| (item.index, row.scale(frame.scale).translate(frame.translation[0], frame.translation[1])))
+            let rows: Arc<[(usize, Rect)]> = pane.items.iter().filter_map(|item| {
+                self.presented_row_rect(&frame, item.index).map(|row| (item.index, row))
             }).collect();
             ctk_scene::PresentedMenuPane {
                 id: pane.id,
@@ -1979,16 +2013,49 @@ mod tests {
         stack.touch_menu(finger, PointerPhase::Down, start, 1, 1, Policy::logical(1.));
         let horizontal = [start[0] + 30., start[1] - 8.];
         stack.touch_menu(finger, PointerPhase::Move, horizontal, 2, 2, Policy::logical(1.));
+        assert_eq!(stack.root_menu().unwrap().scroll_y, 8.);
         let turn = [start[0], start[1] - 32.];
         stack.touch_menu(finger, PointerPhase::Move, turn, 3, 3, Policy::logical(1.));
-        assert_eq!(stack.root_menu().unwrap().scroll_y, 0.);
-        assert_eq!(stack.touch_menu(finger, PointerPhase::Up, start, 4, 4, Policy::logical(1.)), None);
-        stack.touch_menu(finger, PointerPhase::Down, start, 5, 5, Policy::logical(1.));
-        stack.touch_menu(finger, PointerPhase::Move, turn, 6, 6, Policy::logical(1.));
         assert_eq!(stack.root_menu().unwrap().scroll_y, 32.);
-        assert_eq!(stack.touch_menu(finger, PointerPhase::Up, turn, 7, 7, Policy::logical(1.)), None);
-        stack.touch_menu(finger, PointerPhase::Down, start, 8, 8, Policy::logical(1.));
-        assert_eq!(stack.touch_menu(finger, PointerPhase::Up, start, 1_000_000_008, 1_000_000_008, Policy::logical(1.)), Some(start));
+        assert_eq!(stack.touch_menu(finger, PointerPhase::Up, start, 4, 4, Policy::logical(1.)), None);
+
+        stack.scroll_pane_to(0, 0.);
+        stack.touch_menu(finger, PointerPhase::Down, start, 5, 5, Policy::logical(1.));
+        let below_slop = [start[0] + 30., start[1] - 7.];
+        stack.touch_menu(finger, PointerPhase::Move, below_slop, 6, 6, Policy::logical(1.));
+        assert_eq!(stack.root_menu().unwrap().scroll_y, 0.);
+        stack.touch_menu(finger, PointerPhase::Move, turn, 7, 7, Policy::logical(1.));
+        assert_eq!(stack.root_menu().unwrap().scroll_y, 32.);
+        assert_eq!(stack.touch_menu(finger, PointerPhase::Up, turn, 8, 8, Policy::logical(1.)), None);
+
+        stack.scroll_pane_to(0, 0.);
+        stack.touch_menu(finger, PointerPhase::Down, start, 9, 9, Policy::logical(1.));
+        assert_eq!(
+            stack.touch_menu(finger, PointerPhase::Up, start, 1_000_000_009, 1_000_000_009, Policy::logical(1.)),
+            Some(MenuTouchAction::Activate { level: 0, row: 2 })
+        );
+
+        let mut short = PopupStack::new(ctk_scene::CornerCurve::SQUIRCLE);
+        short.set_viewport(viewport);
+        let few = (0..4).map(|n| PopupItemSpec::command(format!("Short {n}"), Some(n))).collect();
+        short.open_menu((), "Short".into(), vec![few], Rect::new(0., 0., 20., 20.), &style, 1);
+        let presented = short.presented_menu().unwrap();
+        let (_, r0) = presented.panes[0].rows[0];
+        let (_, r1) = presented.panes[0].rows[1];
+        let p0 = [r0.x + r0.width * 0.5, r0.max_y() - 2.];
+        let into_neighbour = [r0.x + r0.width * 0.5, r1.y + 4.];
+        assert_eq!(short.hit_pane(into_neighbour), Some((0, Some(1))));
+        short.touch_menu(finger, PointerPhase::Down, p0, 20, 20, Policy::logical(1.));
+        short.touch_menu(finger, PointerPhase::Move, into_neighbour, 21, 21, Policy::logical(1.));
+        assert_eq!(
+            short.touch_menu(finger, PointerPhase::Up, into_neighbour, 22, 22, Policy::logical(1.)),
+            Some(MenuTouchAction::Activate { level: 0, row: 0 }),
+            "drifting into a neighbour within the expanded row margin activates the original row"
+        );
+        short.touch_menu(finger, PointerPhase::Down, p0, 30, 30, Policy::logical(1.));
+        short.touch_menu(finger, PointerPhase::Move, [r0.max_x() + 9., p0[1]], 31, 31, Policy::logical(1.));
+        short.touch_menu(finger, PointerPhase::Move, p0, 32, 32, Policy::logical(1.));
+        assert_eq!(short.touch_menu(finger, PointerPhase::Up, p0, 33, 33, Policy::logical(1.)), None);
     }
 
     #[test]
@@ -2740,8 +2807,11 @@ mod tests {
             assert!(stack.menu_matches_touch(parent_presented.generation, parent_pane.rows_id, PointerPhase::Down, Some(parent_row), parent_pt));
             assert_eq!(stack.touch_menu(f2, PointerPhase::Down, parent_pt, 300, 300, policy), None);
             assert!(stack.menu_matches_touch(parent_presented.generation, parent_pane.rows_id, PointerPhase::Up, None, parent_pt));
-            assert_eq!(stack.touch_menu(f2, PointerPhase::Up, parent_pt, 320, 320, policy), Some(parent_pt),
-                "a tap on the parent menu must still activate after child {end_phase:?}");
+            assert_eq!(
+                stack.touch_menu(f2, PointerPhase::Up, parent_pt, 320, 320, policy),
+                Some(MenuTouchAction::Activate { level: 0, row: parent_row }),
+                "a tap on the parent menu must still activate after child {end_phase:?}"
+            );
         }
     }
 

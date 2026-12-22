@@ -16775,20 +16775,21 @@ fn every_activatable_part_takes_a_tap_that_jitters_within_the_slop_and_drops_one
             let host = rig.host(scene);
             let layout = host.latest_layout();
             let hits_itself = |hit: &ctk::LocalHit, at: [f32; 2]| layout.hits.routed_hit_scrolled(at, &[]).is_some_and(|(routed, _)| routed.target == *hit);
-            let mut kinds: Vec<(String, Vec<TapProbe>)> = Vec::new();
+            let mut kinds: Vec<(String, Vec<(TapProbe, ctk_scene::Rect)>)> = Vec::new();
             for (rect, hit) in layout.hits.iter() {
                 let centre = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
                 if rect.x < 0.0 || rect.y < 0.0 || rect.max_x() > viewport[0] || rect.max_y() > viewport[1] || !hits_itself(hit, centre) { continue }
                 let Some(name) = kind(&host, hit).filter(|name| !CONTINUOUS_CONTROLS.contains(&name.as_str())) else { continue };
                 let Some(edge) = (0..rect.width as usize / 2).map(|step| [rect.max_x() - 1.5 - step as f32, centre[1]]).find(|at| hits_itself(hit, *at)) else { continue };
                 match kinds.iter_mut().find(|(known, _)| *known == name) {
-                    Some((_, points)) => if points.len() < 3 { points.push((centre, edge)) },
-                    None => kinds.push((name, vec![(centre, edge)])),
+                    Some((_, points)) => if points.len() < 3 { points.push(((centre, edge), *rect)) },
+                    None => kinds.push((name, vec![((centre, edge), *rect)])),
                 }
             }
             for (name, points) in &kinds {
+                let immediate_horiz_drag = matches!(name.as_str(), "workspace::PanelTab" | "panel::LayerRow" | "panel::PaletteSwatch");
                 for device in [Mouse, Pen, Finger] {
-                    let Some(((centre, edge), still)) = points.iter().find_map(|&(centre, edge)| released(rig.run(scene, device, ClaimGesture::Tap, centre)).map(|still| ((centre, edge), still))) else { continue };
+                    let Some((((centre, edge), rect), still)) = points.iter().find_map(|&((centre, edge), rect)| released(rig.run(scene, device, ClaimGesture::Tap, centre)).map(|still| (((centre, edge), rect), still))) else { continue };
                     covered.insert(name.clone());
                     let label = format!("{platform:?} at {scale}x, slop {slop}, {scene:?} {name} by {device:?}");
                     let diagonal = (slop - 1.0) / std::f32::consts::SQRT_2;
@@ -16796,8 +16797,14 @@ fn every_activatable_part_takes_a_tap_that_jitters_within_the_slop_and_drops_one
                         let seen = activation(rig.run(scene, device, ClaimGesture::Jitter(delta), at));
                         if seen != still { failures.push(format!("{label}: a tap moving {} px {how} gave {seen:?}, a still tap {still:?}", slop - 1.0)); }
                     }
-                    let seen = activation(rig.run(scene, device, ClaimGesture::Jitter([slop + 1.0, 0.0]), centre));
-                    if seen.iter().any(|action| still.contains(action)) { failures.push(format!("{label}: a press moving {} px still gave {seen:?}", slop + 1.0)); }
+                    if immediate_horiz_drag {
+                        let seen = activation(rig.run(scene, device, ClaimGesture::Jitter([slop + 1.0, 0.0]), centre));
+                        if seen.iter().any(|action| still.contains(action)) { failures.push(format!("{label}: an immediate-drag press moving {} px still gave {seen:?}", slop + 1.0)); }
+                    } else {
+                        let outside = [rect.max_x() + slop + 1.0 - centre[0], 0.0];
+                        let seen = activation(rig.run(scene, device, ClaimGesture::Jitter(outside), centre));
+                        if seen.iter().any(|action| still.contains(action)) { failures.push(format!("{label}: a press exiting expanded bounds by 1 px still gave {seen:?}")); }
+                    }
                 }
             }
         }
@@ -24701,5 +24708,164 @@ fn double_tap_rules_across_mounted_controls_curves_and_column_edge() {
         for a in d_f.into_iter().chain(u_f) { session.dispatch(a).unwrap(); }
         let after = &session.state().brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap().curve.points;
         assert_eq!(*after, vec![[0.0, 0.0], [1.0, 1.0]]);
+    }
+}
+
+#[test]
+fn ios_control_press_bounds_eraser_and_gpen_repro() {
+    use ClaimDevice::{Finger, Mouse, Pen};
+    use crate::panels::PanelPart as PP;
+    use layer_ui::{BubbleAction, BubbleGrab, BrushLibraryAction, CommandId, ContactPhase, Panel, Platform, ToolVariant, ToolbarControl, UiAction, WorkspacePreset};
+
+    let vp = [1194.0, 834.0];
+    let scale = 2.0f32;
+    let ms = 1_000_000u64;
+
+    let mut session = test_session_with_preset(Platform::Ios, [1194, 834], WorkspacePreset::Illustrator);
+    if let Some(group) = session.state().workspace.layout.panel_group(Panel::Brushes) {
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Brushes });
+    } else {
+        let _ = session.dispatch(UiAction::Customize {
+            action: layer_ui::CustomizationAction::SetPanelVisible { panel: Panel::Brushes, visible: true },
+        });
+    }
+    let snap = apply_host_measurements(&mut session, vp, scale, 1);
+    let rig = ClaimRig {
+        scenes: vec![(ClaimScene::Workspace, snap.clone(), vp)],
+        scale,
+        policy: ctk::GesturePolicy::logical(1.0),
+    };
+    let probe = rig.host(ClaimScene::Workspace);
+    let layout = probe.latest_layout();
+
+    let (eraser_tile, eraser_rect) = layout.hits.iter().find_map(|(r, hit)| match layout.parts.panel(*hit) {
+        Some((_, PP::ToolbarTile { tile_id, control: ToolbarControl::Command { command: CommandId::Eraser } })) => Some((tile_id, *r)),
+        _ => None,
+    }).expect("mounted iOS Eraser toolbar tile");
+
+    let brush_rows: Vec<(u32, ctk_scene::Rect, String)> = layout.hits.iter().filter_map(|(r, hit)| match layout.parts.panel(*hit) {
+        Some((Panel::Brushes, PP::ToolChoice { action, grab: BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id } }, .. })) => {
+            Some((id, *r, format!("{action:?}")))
+        }
+        _ => None,
+    }).collect();
+    let (gpen_id, gpen_rect, gpen_needle) = brush_rows[0].clone();
+
+    let eraser_needle = format!("ActivateTile {{ panel: Toolbar, tile: {eraser_tile} }}");
+    let is_eraser_select = |a: &str| a.contains(&eraser_needle) && !a.contains("Bubble");
+    let is_gpen_select = |a: &str| a.contains(&gpen_needle) && !a.contains("Bubble");
+
+    let run_seq = |device: ClaimDevice, start: [f32; 2], moves: &[[f32; 2]], up: [f32; 2], hold_ms: u64| -> (Vec<String>, Option<crate::popup::AppPopupKey>) {
+        let mut host = rig.host(ClaimScene::Workspace);
+        let mut actions = Vec::new();
+        let mut t = 1_000 * ms;
+        let send = |host: &mut WorkspaceHost, phase: ContactPhase, pos: [f32; 2], t: u64| match device {
+            Mouse => host.pointer_event(phase, PointerButton::Primary, pos, vp, t),
+            Finger => host.touch_event(5, phase, pos, vp, t),
+            Pen => host.pen_event(phase, pos, vp, t),
+        };
+        let mut collect = |out: crate::UiEventOutcome| {
+            actions.extend(out.ui_actions().map(|a| format!("{a:?}")));
+        };
+        collect(send(&mut host, ContactPhase::Down, start, t));
+        if hold_ms > 0 {
+            let target_t = t + hold_ms * ms;
+            if let Some(due) = host.next_timer_ns().filter(|&d| d <= target_t) {
+                collect(host.tick_timers(due));
+            }
+            t = target_t;
+        }
+        for &m in moves {
+            t += 16 * ms;
+            collect(send(&mut host, ContactPhase::Move, m, t));
+        }
+        t += 16 * ms;
+        collect(send(&mut host, ContactPhase::Up, up, t));
+        let menu_key = host.active_menu_popup().and_then(|p| match &p.kind {
+            ctk::PopupKind::Menu { menu, .. } => Some(menu.clone()),
+            _ => None,
+        });
+        (actions, menu_key)
+    };
+
+    for device in [Mouse, Pen, Finger] {
+        let ec = [eraser_rect.x + eraser_rect.width * 0.5, eraser_rect.y + eraser_rect.height * 0.5];
+        for (label, moves, up, expect_select, stays_in_toolbar) in [
+            ("eraser 9h", vec![[ec[0] + 9.0, ec[1]]], [ec[0] + 9.0, ec[1]], true, true),
+            ("eraser 9v", vec![[ec[0], ec[1] + 9.0]], [ec[0], ec[1] + 9.0], true, true),
+            ("eraser out-and-back", vec![[eraser_rect.max_x() + 7.0, ec[1]], ec], ec, true, true),
+            ("eraser release 7 outside", vec![[eraser_rect.max_x() + 7.0, ec[1]]], [eraser_rect.max_x() + 7.0, ec[1]], true, true),
+            ("eraser exit 9 vertically then return", vec![[ec[0], eraser_rect.max_y() + 9.0], ec], ec, false, true),
+            ("eraser exit 9 horizontally then return", vec![[eraser_rect.max_x() + 9.0, ec[1]], ec], ec, false, false),
+            ("eraser terminal exit", vec![], [eraser_rect.max_x() + 9.0, ec[1]], false, true),
+        ] {
+            let (actions, _) = run_seq(device, ec, &moves, up, 0);
+            assert_eq!(actions.iter().any(|a| is_eraser_select(a)), expect_select, "{device:?} {label}: {actions:?}");
+            if stays_in_toolbar {
+                assert!(!actions.iter().any(|a| a.contains("Bubble")), "{device:?} {label} must not detach bubble inside toolbar: {actions:?}");
+            }
+        }
+
+        let gc = [gpen_rect.x + gpen_rect.width * 0.5, gpen_rect.y + gpen_rect.height * 0.5];
+        for (label, moves, up, expect_select) in [
+            ("gpen 9h", &[[gc[0] + 9.0, gc[1]]][..], [gc[0] + 9.0, gc[1]], true),
+            ("gpen 12h", &[[gc[0] + 12.0, gc[1]]][..], [gc[0] + 12.0, gc[1]], true),
+            ("gpen out-and-back", &[[gpen_rect.max_x() + 7.0, gc[1]], gc][..], gc, true),
+            ("gpen release 7 outside", &[[gpen_rect.max_x() + 7.0, gc[1]]][..], [gpen_rect.max_x() + 7.0, gc[1]], true),
+            ("gpen exit 9 then return", &[[gpen_rect.max_x() + 9.0, gc[1]], gc][..], gc, false),
+            ("gpen terminal exit", &[][..], [gpen_rect.max_x() + 9.0, gc[1]], false),
+        ] {
+            let (actions, _) = run_seq(device, gc, moves, up, 0);
+            assert_eq!(actions.iter().any(|a| is_gpen_select(a)), expect_select, "{device:?} {label}: {actions:?}");
+        }
+
+        let (held_still_actions, held_still_menu) = run_seq(device, gc, &[], gc, 700);
+        if device == Mouse {
+            assert!(held_still_menu.is_none(), "Mouse inert G-Pen hold must not open choice_menu");
+            assert!(held_still_actions.iter().any(|a| is_gpen_select(a)), "Mouse stationary 700ms G-Pen release must still select: {held_still_actions:?}");
+        } else {
+            let want_id = ctk::hash_key(("brush-row", gpen_id));
+            assert!(
+                matches!(held_still_menu, Some(crate::popup::AppPopupKey::PanelContext(key)) if key.id == want_id),
+                "{device:?} G-Pen context hold must open G-Pen's own brush menu: {held_still_menu:?}"
+            );
+            if let Some(&(next_id, next_rect, _)) = brush_rows.get(1) {
+                let mut host = rig.host(ClaimScene::Workspace);
+                let edge_start = [gpen_rect.x + gpen_rect.width * 0.5, gpen_rect.max_y() - 2.0];
+                let on_neighbour = [edge_start[0], (next_rect.y + 3.0).min(gpen_rect.max_y() + 6.0)];
+                let t0 = 1_000 * ms;
+                let send = |host: &mut WorkspaceHost, phase: ContactPhase, pos: [f32; 2], t: u64| match device {
+                    Finger => host.touch_event(6, phase, pos, vp, t),
+                    Pen => host.pen_event(phase, pos, vp, t),
+                    Mouse => unreachable!(),
+                };
+                let _ = send(&mut host, ContactPhase::Down, edge_start, t0);
+                let _ = send(&mut host, ContactPhase::Move, on_neighbour, t0 + 16 * ms);
+                if let Some(due) = host.next_timer_ns() { let _ = host.tick_timers(due); }
+                let key = host.active_menu_popup().and_then(|p| match &p.kind {
+                    ctk::PopupKind::Menu { menu, .. } => Some(menu.clone()),
+                    _ => None,
+                });
+                assert!(
+                    matches!(key, Some(crate::popup::AppPopupKey::PanelContext(k)) if k.id == want_id && k.id != ctk::hash_key(("brush-row", next_id))),
+                    "{device:?} drifted hold must open original brush menu, not neighbour: {key:?}"
+                );
+            }
+        }
+
+        let target_chip = layout.hits.iter().find_map(|(r, hit)| match layout.parts.panel(*hit) {
+            Some((Panel::Brushes, PP::ToolChoice {
+                action: UiAction::SelectLibrarySet { .. } | UiAction::SelectToolGroup { .. } | UiAction::SelectBrushSet { .. }
+                    | UiAction::ChooseToolVariant { variant: ToolVariant::BrushSet { .. } | ToolVariant::BrushGroup { .. }, .. },
+                ..
+            })) => {
+                Some([r.x + r.width * 0.5, r.y + r.height * 0.5])
+            }
+            _ => None,
+        }).expect("a brush set chip in Brushes panel");
+        let (chip_actions, _) = run_seq(device, gc, &[[gc[0], gc[1] - 10.0], target_chip], target_chip, 700);
+        assert!(chip_actions.iter().any(|a| a.contains("MoveBrushes")), "{device:?} held G-Pen drag onto chip must move brush: {chip_actions:?}");
+        assert!(!chip_actions.iter().any(|a| a.contains("Bubble")), "{device:?} chip drag stays inside panel without bubble: {chip_actions:?}");
+        let _ = (BubbleAction::Tap { id: 0, position: [0.0, 0.0] }, BrushLibraryAction::BackToLibrary);
     }
 }

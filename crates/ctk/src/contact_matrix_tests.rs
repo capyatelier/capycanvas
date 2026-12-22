@@ -458,13 +458,13 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
             expect_capture_after: false,
         },
         MatrixRow {
-            name: "row 2: pen motion beyond 8px slop suppresses tap",
+            name: "row 2: pen leaving control expanded bounds suppresses tap",
             modal: false,
             policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(pen, Down, tab, ms(10)),
-                Step::Ptr(pen, Move, [tab[0] + 12.0, tab[1]], ms(20)),
-                Step::Ptr(pen, Up, [tab[0] + 12.0, tab[1]], ms(30)),
+                Step::Ptr(pen, Move, [TAB_RECT.max_x() + 12.0, tab[1]], ms(20)),
+                Step::Ptr(pen, Up, [TAB_RECT.max_x() + 12.0, tab[1]], ms(30)),
             ],
             expected_events: &[],
             expected_menu_clicks: &[],
@@ -890,6 +890,11 @@ enum ParentedTarget {
     NoViewV,
     NoViewChild,
     LostParentChild,
+    SquareChild,
+    SquareNeighbour,
+    WideChild,
+    HoldDragChild,
+    ImmediateHandle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -900,7 +905,15 @@ enum ParentedEvent {
     SliderDown(f32),
     SliderMove(f32),
     HoldFired,
-    PullOutDown,
+    PullOut(PointerPhase, Option<contact_gestures::Intent>),
+    SquareTap,
+    SquareNeighbourTap,
+    WideTap,
+    HoldDragFired([f32; 2]),
+    HoldDragLifted,
+    HoldDragMoved,
+    HandleMoved,
+    HandleTap,
 }
 
 struct ParentedComponent {
@@ -999,7 +1012,9 @@ impl Component for ParentedComponent {
             ParentedTarget::HorizSlider => GestureOffers::yielding_in_scroll(ev.source, GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Horizontal)),
             ParentedTarget::VertSlider => GestureOffers::yielding_in_scroll(ev.source, GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Vertical)),
             ParentedTarget::HoldableChild => GestureOffers::context_hold(ev.source),
-            ParentedTarget::PullOutChild => Some(GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::YieldingScroll)),
+            ParentedTarget::PullOutChild => Some(GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::ExitOrHold)),
+            ParentedTarget::HoldDragChild => Some(Pickup::Hold.offers()),
+            ParentedTarget::ImmediateHandle => Some(Pickup::Immediate.offers()),
             _ => None,
         }
     }
@@ -1043,9 +1058,44 @@ impl Component for ParentedComponent {
                 button_pointer_update(ev, || Update::intent(ParentedEvent::PlainTap))
             }
             (Some(ParentedTarget::PullOutChild), ComponentInput::Pointer(ev, _)) => match ev.phase {
-                PointerPhase::Down => Update::intent(ParentedEvent::PullOutDown).with_capture(),
-                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
-                PointerPhase::Move => Update::consumed(),
+                PointerPhase::Down => Update::intent(ParentedEvent::PullOut(ev.phase, ev.gesture)).with_capture(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::intent(ParentedEvent::PullOut(ev.phase, ev.gesture)).with_release(),
+                PointerPhase::Move => Update::intent(ParentedEvent::PullOut(ev.phase, ev.gesture)),
+            },
+            (Some(ParentedTarget::SquareChild), ComponentInput::Pointer(ev, _)) => {
+                button_pointer_update(ev, || Update::intent(ParentedEvent::SquareTap))
+            }
+            (Some(ParentedTarget::SquareNeighbour), ComponentInput::Pointer(ev, _)) => {
+                button_pointer_update(ev, || Update::intent(ParentedEvent::SquareNeighbourTap))
+            }
+            (Some(ParentedTarget::WideChild), ComponentInput::Pointer(ev, _)) => {
+                button_pointer_update(ev, || Update::intent(ParentedEvent::WideTap))
+            }
+            (Some(ParentedTarget::HoldDragChild), ComponentInput::LongPress(ev)) => {
+                Update::intent(ParentedEvent::HoldDragFired(ev.pos)).with_consumed(true)
+            }
+            (Some(ParentedTarget::HoldDragChild), ComponentInput::Pointer(ev, _)) => {
+                if Pickup::Hold.lifts(ev) {
+                    return Update::intent(ParentedEvent::HoldDragLifted).with_capture();
+                }
+                if ev.gesture == Some(contact_gestures::Intent::Hold) {
+                    return match ev.phase {
+                        PointerPhase::Move => Update::intent(ParentedEvent::HoldDragMoved),
+                        PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+                        PointerPhase::Down => Update::consumed(),
+                    };
+                }
+                button_pointer_update(ev, || Update::intent(ParentedEvent::WideTap))
+            }
+            (Some(ParentedTarget::ImmediateHandle), ComponentInput::Pointer(ev, _)) => match ev.phase {
+                PointerPhase::Down => Update::consumed().with_capture(),
+                PointerPhase::Move => Update::intent(ParentedEvent::HandleMoved),
+                PointerPhase::Up => {
+                    let mut u = Update::consumed().with_release();
+                    if ev.activation().is_some() { u = u.with_intent(ParentedEvent::HandleTap); }
+                    u
+                }
+                PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
             },
             _ => Update::ignored(),
         }
@@ -1091,6 +1141,11 @@ fn build_parented_hits(ctx: &ParentedCtx, include_plain: bool) -> OwnedHits<Pare
         entry(Some(0), Rect::new(200.0, 190.0, 80.0, 36.0), Some(ctx.outer_v.scroll_id), M::None, T::PullOutChild),
         entry(None, ctx.fitting_v.viewport_rect, Some(ctx.fitting_v.scroll_id), M::Fitting, T::FittingV),
         entry(Some(9), Rect::new(330.0, 20.0, 100.0, 60.0), Some(ctx.fitting_v.scroll_id), M::None, T::FittingEager),
+        entry(None, Rect::new(450.0, 20.0, 36.0, 36.0), None, M::None, T::SquareChild),
+        entry(None, Rect::new(486.0, 20.0, 36.0, 36.0), None, M::None, T::SquareNeighbour),
+        entry(None, Rect::new(450.0, 70.0, 264.0, 54.0), None, M::None, T::WideChild),
+        entry(None, Rect::new(450.0, 140.0, 264.0, 54.0), None, M::None, T::HoldDragChild),
+        entry(None, Rect::new(450.0, 210.0, 120.0, 36.0), None, M::None, T::ImmediateHandle),
     ];
     if include_plain {
         entries.push(entry(Some(0), Rect::new(20.0, 240.0, 100.0, 40.0), Some(ctx.outer_v.scroll_id), M::None, T::PlainChild));
@@ -1188,8 +1243,30 @@ fn parented_scroll_default_matrix_covers_both_axes_nesting_slop_holds_and_recove
             let mut events = Vec::new();
             send(&mut c, &mut ctx, &hits, src, Down, [240.0, 208.0], 10_000_000, &mut events);
             send(&mut c, &mut ctx, &hits, src, Move, [270.0, 208.0], 30_000_000, &mut events);
+            assert!(events.is_empty(), "{dev_name}: 30pt inside 80pt pull-out row must not pull on Move");
             send(&mut c, &mut ctx, &hits, src, Up, [270.0, 208.0], 50_000_000, &mut events);
-            assert_eq!(events, vec![E::PullOutDown], "{dev_name}: pull-out horizontal drag");
+            assert_eq!(
+                events,
+                vec![
+                    E::PullOut(Down, Some(contact_gestures::Intent::Tap(1))),
+                    E::PullOut(Up, Some(contact_gestures::Intent::Tap(1))),
+                ],
+                "{dev_name}: 30pt inside 80pt pull-out row stays a tap"
+            );
+            assert_eq!(c.get(&0).unwrap().outer_v.offset_y(), 0.0);
+
+            events.clear();
+            send(&mut c, &mut ctx, &hits, src, Down, [240.0, 208.0], 110_000_000, &mut events);
+            send(&mut c, &mut ctx, &hits, src, Move, [289.0, 208.0], 130_000_000, &mut events);
+            assert_eq!(
+                events,
+                vec![
+                    E::PullOut(Down, Some(contact_gestures::Intent::Drag(contact_gestures::Axis::Horizontal))),
+                    E::PullOut(Move, Some(contact_gestures::Intent::Drag(contact_gestures::Axis::Horizontal))),
+                ],
+                "{dev_name}: exiting pull-out expanded row claims horizontal drag"
+            );
+            send(&mut c, &mut ctx, &hits, src, Up, [289.0, 208.0], 150_000_000, &mut events);
             assert_eq!(c.get(&0).unwrap().outer_v.offset_y(), 0.0);
         }
 
@@ -1348,5 +1425,156 @@ fn debug_assert_catches_winning_scroll_without_scroll_view() {
         let ev = PointerEvent::touch(1, phase, pos, [600.0, 400.0], ns);
         let current = hits.hit_test_owned_for(ev.pos, ev.source).map(|(_, o, t, r)| (RoutedHit { owner: o, target: *t }, r));
         let _ = c.route_mounted_pointer(&mut ctx, &hits, &[], ev, current);
+    }
+}
+
+#[test]
+fn control_press_stays_eligible_inside_expanded_bounds_and_yields_to_axis_scroll() {
+    use ParentedEvent as E;
+    use ParentedTarget as T;
+    use PointerPhase::*;
+
+    let vp = [760.0, 400.0];
+    let ms = |n: u64| n * 1_000_000;
+    let ctx0 = ParentedCtx::new();
+    let hits = build_parented_hits(&ctx0, true);
+    let devices = [
+        ("mouse", PointerSource::Mouse { button: MouseButton::Primary }),
+        ("pen", PointerSource::Pen { tool_id: 7 }),
+        ("touch", PointerSource::Touch { id: 1 }),
+    ];
+
+    let send = |c: &mut Components<ParentedComponent>, ctx: &mut ParentedCtx, h: &OwnedHits<T, u8>, src, phase, pos, t, out: &mut Vec<E>| {
+        let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
+        let cur = matches!(phase, Down | Move | Up)
+            .then(|| h.hit_test_owned_for(pos, src).map(|(_, o, target, r)| (RoutedHit { owner: o, target: *target }, r)))
+            .flatten();
+        let (upd, _) = c.route_mounted_pointer(ctx, h, &[], ev, cur);
+        for op in upd.ops {
+            if let UpdateOp::Intent(e) = op { out.push(e); }
+        }
+    };
+
+    let square = Rect::new(450.0, 20.0, 36.0, 36.0);
+    let wide = Rect::new(450.0, 70.0, 264.0, 54.0);
+    let fit_child = Rect::new(330.0, 20.0, 100.0, 60.0);
+    let plain_in_ov = Rect::new(20.0, 240.0, 100.0, 40.0);
+    let hold_rect = Rect::new(450.0, 140.0, 264.0, 54.0);
+    let handle_rect = Rect::new(450.0, 210.0, 120.0, 36.0);
+
+    for (dev_name, src) in devices {
+        for (name, target, rect, click_ev) in [
+            ("square 36x36", T::SquareChild, square, E::SquareTap),
+            ("wide 264x54", T::WideChild, wide, E::WideTap),
+            ("fitting child", T::FittingEager, fit_child, E::EagerTap),
+        ] {
+            let (cx, cy) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+            for (case, moves, up_pos, expect_click) in [
+                ("drift 9h", vec![[cx + 9.0, cy]], [cx + 9.0, cy], true),
+                ("drift 12h", vec![[cx + 12.0, cy]], [cx + 12.0, cy], true),
+                ("drift 9v", vec![[cx, cy + 9.0]], [cx, cy + 9.0], true),
+                ("drift 12v", vec![[cx, cy + 12.0]], [cx, cy + 12.0], true),
+                ("out-and-back inside", vec![[rect.max_x() + 7.0, cy], [cx, cy]], [cx, cy], true),
+                ("release 7 outside right", vec![[rect.max_x() + 7.0, cy]], [rect.max_x() + 7.0, cy], true),
+                ("exit 9 then return", vec![[rect.max_x() + 9.0, cy], [cx, cy]], [cx, cy], false),
+                ("terminal-only exit", vec![], [rect.max_x() + 9.0, cy], false),
+            ] {
+                let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+                c.push(ParentedComponent::default());
+                let mut ctx = ParentedCtx::new();
+                let mut evs = Vec::new();
+                send(&mut c, &mut ctx, &hits, src, Down, [cx, cy], ms(10), &mut evs);
+                assert_eq!(c.contact(), Some(&(0, target)), "{dev_name} {name} {case}: CONTACT on Down");
+                let mut t = ms(20);
+                for m in &moves {
+                    send(&mut c, &mut ctx, &hits, src, Move, *m, t, &mut evs);
+                    t += ms(10);
+                }
+                if !moves.is_empty() {
+                    let expected_contact = (0, target);
+                    assert_eq!(c.contact(), expect_click.then_some(&expected_contact), "{dev_name} {name} {case}: CONTACT after Move");
+                }
+                send(&mut c, &mut ctx, &hits, src, Up, up_pos, t, &mut evs);
+                assert_eq!(evs.contains(&click_ev), expect_click, "{dev_name} {name} {case}: {evs:?}");
+                assert!(!evs.contains(&E::SquareNeighbourTap), "{dev_name} {name} {case}: never retarget neighbour");
+                assert_eq!(c.contact(), None);
+                assert!(!c.has_capture());
+                evs.clear();
+                send(&mut c, &mut ctx, &hits, src, Down, [square.x + 18.0, square.y + 18.0], ms(200), &mut evs);
+                send(&mut c, &mut ctx, &hits, src, Up, [square.x + 18.0, square.y + 18.0], ms(220), &mut evs);
+                assert_eq!(evs, vec![E::SquareTap], "{dev_name} {name} {case}: next tap works");
+            }
+
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            c.push(ParentedComponent::default());
+            let mut ctx = ParentedCtx::new();
+            let mut evs = Vec::new();
+            send(&mut c, &mut ctx, &hits, src, Down, [cx, cy], ms(10), &mut evs);
+            send(&mut c, &mut ctx, &hits, src, Up, [cx, cy], ms(710), &mut evs);
+            assert!(evs.contains(&click_ev), "{dev_name} {name}: stationary 700ms no-handler clicks: {evs:?}");
+        }
+
+        {
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            c.push(ParentedComponent::default());
+            let mut ctx = ParentedCtx::new();
+            let mut evs = Vec::new();
+            let p = [plain_in_ov.x + 50.0, plain_in_ov.y + 20.0];
+            send(&mut c, &mut ctx, &hits, src, Down, p, ms(10), &mut evs);
+            send(&mut c, &mut ctx, &hits, src, Move, [p[0] + 12.0, p[1]], ms(20), &mut evs);
+            send(&mut c, &mut ctx, &hits, src, Up, [p[0] + 12.0, p[1]], ms(30), &mut evs);
+            assert_eq!(evs, vec![E::PlainTap], "{dev_name}: sideways 12pt inside overflowing Y list keeps tap");
+            assert_eq!(c.get(&0).unwrap().outer_v.offset_y(), 0.0);
+        }
+
+        if crate::allows_drag_scroll(src) {
+            let p = [plain_in_ov.x + 50.0, plain_in_ov.y + 20.0];
+            for (case, side_x) in [("sideways inside then vertical", p[0] + 12.0), ("sideways exit then vertical", plain_in_ov.max_x() + 12.0)] {
+                let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+                c.push(ParentedComponent::default());
+                let mut ctx = ParentedCtx::new();
+                let mut evs = Vec::new();
+                send(&mut c, &mut ctx, &hits, src, Down, p, ms(10), &mut evs);
+                send(&mut c, &mut ctx, &hits, src, Move, [side_x, p[1]], ms(20), &mut evs);
+                assert_eq!(c.get(&0).unwrap().outer_v.offset_y(), 0.0, "{dev_name} {case}: sideways alone does not scroll");
+                send(&mut c, &mut ctx, &hits, src, Move, [side_x, p[1] - 24.0], ms(30), &mut evs);
+                assert!(c.get(&0).unwrap().outer_v.offset_y() > 10.0, "{dev_name} {case}: later vertical scroll wins");
+                send(&mut c, &mut ctx, &hits, src, Up, [side_x, p[1] - 24.0], ms(40), &mut evs);
+                assert!(evs.is_empty(), "{dev_name} {case}: scrolled contact never clicks");
+            }
+        }
+
+        if crate::allows_long_press(src) {
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            c.push(ParentedComponent::default());
+            let mut ctx = ParentedCtx::new();
+            let mut evs = Vec::new();
+            let h = [hold_rect.x + 60.0, hold_rect.y + 27.0];
+            let drifted = [h[0] + 12.0, h[1]];
+            send(&mut c, &mut ctx, &hits, src, Down, h, ms(10), &mut evs);
+            send(&mut c, &mut ctx, &hits, src, Move, drifted, ms(50), &mut evs);
+            let due = c.next_timer_ns().expect("hold survives allowed drift");
+            let (upd, _) = c.tick_gesture(&mut ctx, due);
+            for op in upd.ops { if let UpdateOp::Intent(e) = op { evs.push(e); } }
+            assert_eq!(evs, vec![E::HoldDragFired(drifted)], "{dev_name}: hold after allowed drift");
+            send(&mut c, &mut ctx, &hits, src, Move, [drifted[0] + 3.0, drifted[1]], due + ms(10), &mut evs);
+            assert_eq!(evs.len(), 1, "{dev_name}: 3pt jitter after arming does not instantly lift");
+            send(&mut c, &mut ctx, &hits, src, Move, [drifted[0] + 12.0, drifted[1]], due + ms(20), &mut evs);
+            assert!(evs.contains(&E::HoldDragLifted), "{dev_name}: deliberate move >= slop after arming lifts");
+            send(&mut c, &mut ctx, &hits, src, Up, [drifted[0] + 12.0, drifted[1]], due + ms(30), &mut evs);
+            assert!(!evs.contains(&E::WideTap));
+        }
+
+        {
+            let mut c = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            c.push(ParentedComponent::default());
+            let mut ctx = ParentedCtx::new();
+            let mut evs = Vec::new();
+            let h = [handle_rect.x + 40.0, handle_rect.y + 18.0];
+            send(&mut c, &mut ctx, &hits, src, Down, h, ms(10), &mut evs);
+            send(&mut c, &mut ctx, &hits, src, Move, [h[0] + 12.0, h[1]], ms(20), &mut evs);
+            send(&mut c, &mut ctx, &hits, src, Up, [h[0] + 12.0, h[1]], ms(30), &mut evs);
+            assert!(evs.contains(&E::HandleMoved) && !evs.contains(&E::HandleTap), "{dev_name}: immediate handle drags at slop");
+        }
     }
 }

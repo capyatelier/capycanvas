@@ -103,3 +103,41 @@ fn a_contact_joins_a_chord_only_while_the_recognizer_can_still_make_one() {
     assert_eq!(held.joinable_at(T0 + 210_000_000, policy), Joinable::Nothing);
     assert_eq!(Contacts::default().joinable_at(0, policy), Joinable::Nothing);
 }
+
+#[test]
+fn control_motion_keeps_hold_and_long_tap_inside_bounds_and_keeps_scroll_watch_after_exit() {
+    let policy = Policy::logical(1.);
+    let mut tap = Contacts::default();
+    tap.contact_control(1, Phase::Down, Some([10., 10.]), 1_000, policy, ControlMotion::Eligible);
+    assert_eq!(tap.contact_control(1, Phase::Move, Some([24., 10.]), 100_000_000, policy, ControlMotion::Eligible), None);
+    assert!(tap.repeat_deadline().is_some(), "eligible drift inside control must not erase hold");
+    assert!(!tap.moved());
+    assert_eq!(tap.contact_control(1, Phase::Up, Some([24., 10.]), 700_001_000, policy, ControlMotion::Eligible), Some(Intent::Tap(1)));
+
+    let mut exit_then_scroll = Contacts::default();
+    exit_then_scroll.contact_control(1, Phase::Down, Some([10., 10.]), 1_000, policy, ControlMotion::Eligible);
+    assert_eq!(exit_then_scroll.contact_control(1, Phase::Move, Some([80., 10.]), 20_000_000, policy, ControlMotion::Left), None);
+    assert_eq!(exit_then_scroll.repeat_deadline(), None);
+    assert_eq!(exit_then_scroll.decided(), None);
+    assert_eq!(
+        exit_then_scroll.contact_control(1, Phase::Move, Some([80., 30.]), 40_000_000, policy, ControlMotion::Drag(Axis::Vertical)),
+        Some(Intent::Drag(Axis::Vertical))
+    );
+    assert_eq!(exit_then_scroll.contact_control(1, Phase::Up, Some([80., 30.]), 50_000_000, policy, ControlMotion::Drag(Axis::Vertical)), None);
+
+    let mut terminal_exit = Contacts::default();
+    terminal_exit.contact_control(1, Phase::Down, Some([10., 10.]), 1_000, policy, ControlMotion::Eligible);
+    assert_eq!(terminal_exit.contact_control(1, Phase::Up, Some([10., 60.]), 20_000_000, policy, ControlMotion::Drag(Axis::Vertical)), None);
+    assert_eq!(terminal_exit.decided(), None);
+
+    let mut rebased = Contacts::default();
+    rebased.contact_control(1, Phase::Down, Some([10., 10.]), 1_000, policy, ControlMotion::Eligible);
+    rebased.contact_control(1, Phase::Move, Some([22., 10.]), 20_000_000, policy, ControlMotion::Eligible);
+    assert_eq!(rebased.advance(500_001_000), Some(Intent::Hold));
+    rebased.rebase_origin(1, [22., 10.]);
+    assert!(!rebased.moved());
+    rebased.contact_control(1, Phase::Move, Some([25., 10.]), 520_000_000, policy, ControlMotion::Eligible);
+    assert!(!rebased.moved(), "3pt jitter from rebased hold origin must not move");
+    rebased.contact_control(1, Phase::Move, Some([30., 10.]), 540_000_000, policy, ControlMotion::Eligible);
+    assert!(rebased.moved(), "8pt move from rebased hold origin lifts");
+}

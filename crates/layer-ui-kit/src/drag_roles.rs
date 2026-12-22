@@ -35,7 +35,8 @@ pub const fn button_in_scroll(source: PointerSource) -> Option<GestureOffers> {
 }
 
 pub const fn sweep_toggle(source: PointerSource) -> Option<GestureOffers> {
-    if ctk::allows_hover(source) { scrub_slider(source, true) } else { button_in_scroll(source) }
+    if ctk::allows_hover(source) { Some(GestureOffers::TAP_YIELDING_DRAGS.with(slider_offers(true))) }
+    else { button_in_scroll(source) }
 }
 
 pub const fn hold_reorder_row(source: PointerSource, movable: bool, swipe_horizontal: bool) -> GestureOffers {
@@ -62,7 +63,7 @@ pub const fn swipe_handle(axis: GestureAxis) -> GestureOffers {
 }
 
 pub const fn pull_out() -> GestureOffers {
-    GestureOffers::TAP.with(GestureOffers::drag(DragClaim::YieldingScroll))
+    GestureOffers::TAP.with(GestureOffers::drag(DragClaim::ExitOrHold))
 }
 
 pub const fn caption_axes(horizontal_only: bool) -> GestureOffers {

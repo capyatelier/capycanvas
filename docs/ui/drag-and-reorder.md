@@ -20,11 +20,16 @@ descriptions do not override it.
 | Layer-row body | Drag without a hold | Scroll or swipe; use the grab handle to reorder | Scroll or swipe; use the grab handle to reorder |
 | Tool bubble face, slider center, color-plate rim or Layers card edge | Drag without a hold | Drag without a hold | Drag without a hold |
 
-“Without a hold” means no time delay is required: ordinary movement slop can
-distinguish a click from a drag. “Hold, then drag” requires a stationary hold to
-arm reordering before subsequent movement starts the drag. Waiting alone does
-not move anything or create an undo entry. Use native long-press timing and slop
-where available; a larger distance threshold is not a substitute for a hold.
+“Without a hold” means no time delay is required: movement slop distinguishes a
+click from a drag on immediate drag controls. On ordinary buttons, rows and tiles,
+a press stays eligible for a tap or hold while the contact remains inside the
+control expanded by the slop margin; the first exit ends the tap and hold for
+that contact even if it returns, and overflowing scroll areas still win on their
+scroll axis. “Hold, then drag” requires a hold inside the control's expanded
+bounds to arm reordering before subsequent movement from the arm point starts the
+drag. Waiting alone does not move anything or create an undo entry. Use native
+long-press timing and slop where available; a larger distance threshold is not a
+substitute for a hold.
 
 Windows uses its DPI-aware mouse drag rectangle, native drag recognition for pen,
 and native manipulation recognition for touch. Tab selection remains available
@@ -106,10 +111,13 @@ show no insertion line. Once the tab undocks, show its destination drop hint.
 
 Dragging a title-bar button, a brush or medium row, or a toolbar tool (other
 than slider and Tool Options tiles) out of its bar, panel or drawer takes a
-[tool bubble](tool-bubbles.md) without a hold. Until the contact leaves that
-container it keeps its ordinary scrolling and click behavior, so this does not
-add a pickup delay or steal list scrolling. A held tile drag still reorders; when
-it is released on the canvas past the 80-pixel line it takes a bubble too.
+[tool bubble](tool-bubbles.md) without a hold. A brush or medium row and a
+tearable toolbar tile wait until the contact leaves the row or tile's expanded
+bounds before claiming an unheld drag, so short drift inside the control still
+taps and list scrolling still wins along its scroll axis. Holding a brush or
+medium row without a menu arms dragging silently without consuming a still tap;
+moving after the hold drags immediately. A held toolbar tile still reorders;
+when it is released on the canvas past the 80-pixel line it takes a bubble too.
 
 On desktop, a drag from any title-bar control moves the window after native
 slop; drawing tabs slide sideways and move the window from a steeper start
@@ -317,12 +325,12 @@ Default policy rules (`PalmPolicy::PenAware`):
 
 | # | Contacts & arrival/departure order | Target(s) | App state | Hand rest | Motion / hold | Activates | Cancelled / suppressed | Capture owner | Canvas op active |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | Pen hover -> Down -> Up | Button/tab | Idle | None | 0–6 px jitter (<= slop), < hold | Button/tab on Up | None (hover resumes on Up) | Pen until Up | No |
-| 2 | Pen Down -> Move -> Up | Button/tab | Idle | None | > slop (> 8 logical px) | Nothing | Tap suppressed | Pen until Up | No |
-| 3 | Pen Down -> hold -> Up | Button/tab (`holds_for_context`) | Idle | None | <= slop, >= hold | Context menu; Up click suppressed | Press capture on hold | Pen hold until Up | No |
+| 1 | Pen hover -> Down -> Up | Button/tab | Idle | None | Stays inside control + slop, < hold | Button/tab on Up | None (hover resumes on Up) | Pen until Up | No |
+| 2 | Pen Down -> Move -> Up | Button/tab | Idle | None | Leaves control + slop (even if it returns) | Nothing | Tap and press feedback suppressed | Pen until Up | No |
+| 3 | Pen Down -> hold -> Up | Button/tab (`holds_for_context`) | Idle | None | Stays inside control + slop, >= hold | Context menu; Up click suppressed | Press capture on hold | Pen hold until Up | No |
 | 4 | Pen Down -> Move -> Up | Slider / immediate drag source | Idle | None | > slop | Slider drag / immediate drag | Tap suppressed | Pen until Up | No |
-| 5 | Pen Down -> Move -> Up | Scroll area (child button) | Idle | None | <= slop vs > slop | <= slop activates button; > slop scrolls the list | Tap if > slop | Pen until Up | No |
-| 6 | Touch × 1 Down -> Up | Button/tab | Idle | None | <= slop vs > slop vs >= hold | <= slop activates; > slop scrolls/none; >= hold opens menu/tooltip | Competing tap on drag/hold | Touch until Up | No |
+| 5 | Pen Down -> Move -> Up | Scroll area (child button) | Idle | None | Stays inside control + slop & < scroll-axis slop vs >= scroll-axis slop | Inside activates button; >= scroll-axis slop scrolls the list | Tap on scroll or exit | Pen until Up | No |
+| 6 | Touch × 1 Down -> Up | Button/tab | Idle | None | Stays inside control + slop vs leaves / scrolls vs >= hold | Inside activates; scroll/exit cancels; >= hold opens menu/tooltip | Competing tap on drag/hold/exit | Touch until Up | No |
 | 7 | Touch × 2 / × 3 on canvas (no pen) | Canvas | Idle | None | Pan/pinch/rotate, 2-tap, 3-tap, 3-scrub | Canvas navigation / Undo / Redo / Clear (even after `pen_seen`) | Provisional finger stroke if any | Touch chord on canvas | No |
 | 8 | Touch × 1 on canvas (no pen) | Canvas | Idle | None | Drag / hold | Draws only if `finger_drawing()`; else no stroke (hold picker if no pen arrives) | None | Canvas touch | Only while drawing (`ContactHeld`) |
 | 9 | Touch Down -> Pen Down -> Pen Up -> Touch Up | Touch: button/tab/tile/tooltip; Pen: button/tab | Idle | Before pen | Pen <= slop | Pen button/tab on Pen Up | Resting touch gesture/hold/tooltip cancelled on Pen Down | Pen (Pen lane); Touch suppressed | No |

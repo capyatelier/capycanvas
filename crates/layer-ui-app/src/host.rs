@@ -1802,7 +1802,14 @@ impl WorkspaceHost {
     }
     pub fn popup_touch(&mut self, source: PointerSource, phase: PointerPhase, pos: [f32; 2], device_ns: u64, now_ns: u64) -> UiEventOutcome {
         let before = self.state.popups.content_rev();
-        if let Some(click) = self.state.popups.touch_menu(source, phase, pos, device_ns, now_ns, self.components.gesture_policy()) { return self.popup_pointer_click(click); }
+        if let Some(action) = self.state.popups.touch_menu(source, phase, pos, device_ns, now_ns, self.components.gesture_policy()) {
+            let opener_mount = self.state.popups.opener().map(|(m, _)| m);
+            let win = ctk::popup_touch_action(
+                &mut self.components, &mut self.state, action, now_ns, AppIntent::from, empty_event_ctx,
+            );
+            self.record_popup_rename_invoker(opener_mount, &win);
+            return self.finish_outcome(win, now_ns);
+        }
         let changed = before != self.state.popups.content_rev();
         UiEventOutcome { consumed: true, needs_rebuild: changed, popup_changed: changed, a11y_changed: changed, ..Default::default() }
     }

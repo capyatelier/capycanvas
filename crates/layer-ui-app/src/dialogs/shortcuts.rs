@@ -531,7 +531,14 @@ mod tests {
         m.sync([UiAction::OpenSettings { page: SettingsPage::Shortcuts }]);
         let row = m.hit(D::ShortcutCategories, FormTarget::Option(1)).unwrap();
         let center = [row.x + row.width * 0.5, row.y + row.height * 0.5];
-        for (label, release) in [("far away", [center[0] + 400.0, center[1]]), ("past the drag threshold on the row", [center[0] + 12.0, center[1]])] {
+        let mut drift_actions: Vec<UiAction> = Vec::new();
+        let on_row = [center[0] + 12.0, center[1]];
+        for (phase, at) in [(ContactPhase::Down, center), (ContactPhase::Move, on_row), (ContactPhase::Up, on_row)] {
+            m.t += 1_000_000;
+            drift_actions.extend(m.host.pointer_event(phase, PointerButton::Primary, at, VIEWPORT, m.t).into_ui_actions());
+        }
+        assert!(!drift_actions.is_empty(), "a press drifting inside the row still activates");
+        for (label, release) in [("far away", [center[0] + 400.0, center[1]]), ("past the expanded row bounds", [row.max_x() + 12.0, center[1]])] {
             let mut actions: Vec<UiAction> = Vec::new();
             for (phase, at) in [(ContactPhase::Down, center), (ContactPhase::Move, release), (ContactPhase::Up, release)] {
                 m.t += 1_000_000;

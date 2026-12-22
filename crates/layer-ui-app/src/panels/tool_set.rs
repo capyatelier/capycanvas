@@ -190,7 +190,9 @@ impl PanelModule for ToolSetPanel {
                 let inside = press.panel_bounds.contains(event.pos);
                 let kind = *press.reorder.source();
                 if inside && !pulling && !matches!(kind, ChoiceDragKind::Other)
-                    && (press.internal_drag || event.moved_past(press.reorder.press()))
+                    && (press.internal_drag
+                        || matches!(event.gesture, Some(ctk::GestureIntent::Drag(_) | ctk::GestureIntent::Hold))
+                        || event.moved_past(press.reorder.press()))
                 {
                     let chips = self.chip_rects.borrow();
                     let next_drop = match kind {
@@ -263,7 +265,7 @@ impl PanelModule for ToolSetPanel {
                 Some(update) => update,
                 None => dispatch_standard_panel_event(Some(scroll), None, PanelEvent::SecondaryClick { event, part, hit_rect, ctx }),
             },
-            PanelEvent::LongPress { event, part, hit_rect, ctx } => match choice_menu(choice_at(ctx, event.pos), ctx, Some(event.pos)) {
+            PanelEvent::LongPress { event, part, hit_rect, ctx } => match choice_menu(part.cloned().map(|p| (p, hit_rect)), ctx, Some(event.pos)) {
                 Some(update) => {
                     self.press = None;
                     ctx.bubbles.cancel_pull();
@@ -318,27 +320,32 @@ fn choice_at(ctx: &PanelEventCtx<'_>, pos: [f32; 2]) -> Option<(PanelPart, Rect)
     })
 }
 
-fn choice_menu(row: Option<(PanelPart, Rect)>, ctx: &PanelEventCtx<'_>, point: Option<[f32; 2]>) -> Option<Update<AppIntent>> {
-    let (PanelPart::ToolChoice { action, grab, .. }, bounds) = row? else { return None };
-    let snapshot = ctx.snapshot?;
-    let panel = ctx.parts.mounted_panel(ctx.panel_mount)?;
+fn choice_menu_spec(panel: Panel, snapshot: &UiSnapshot, part: &PanelPart) -> Option<(u64, layer_ui::ContextMenu)> {
+    let PanelPart::ToolChoice { action, grab, .. } = part else { return None };
     let view = ToolSetPanel::view(panel, snapshot);
-    let anchor = point.map_or(bounds, ctk::overlay::pointer_anchor);
-    if let BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id } } = grab {
+    if let BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id } } = *grab {
         view.edit.as_ref()?;
         let menu = view.subtools.iter().find(|item| item.preview == Some(id))?.brush_menu(&snapshot.settings.localization)?;
-        let key = PanelMenuKey::new(ctk::hash_key(("brush-row", id)), panel, snapshot);
-        let source = MenuSource::Frozen(AppPopupKey::PanelContext(key), Arc::new(menu));
-        return Some(Update::intent(source.open(anchor, Some((ctx.panel_mount, None)))));
+        return Some((ctk::hash_key(("brush-row", id)), menu));
     }
-    if let Some(set) = view.groups.iter().find(|g| g.action == action).and_then(|g| g.set_key())
-        && let Some(menu) = snapshot.brush_set_menu(set)
-    {
-        let key = PanelMenuKey::new(ctk::hash_key(("brush-set", set)), panel, snapshot);
-        let source = MenuSource::Frozen(AppPopupKey::PanelContext(key), Arc::new(menu));
-        return Some(Update::intent(source.open(anchor, Some((ctx.panel_mount, None)))));
-    }
-    None
+    let set = view.groups.iter().find(|g| g.action == *action).and_then(|g| g.set_key())?;
+    let menu = snapshot.brush_set_menu(set)?;
+    Some((ctk::hash_key(("brush-set", set)), menu))
+}
+
+pub(crate) fn holds_choice_menu(panel: Panel, snapshot: &UiSnapshot, part: &PanelPart) -> bool {
+    choice_menu_spec(panel, snapshot, part).is_some()
+}
+
+fn choice_menu(row: Option<(PanelPart, Rect)>, ctx: &PanelEventCtx<'_>, point: Option<[f32; 2]>) -> Option<Update<AppIntent>> {
+    let (part, bounds) = row?;
+    let snapshot = ctx.snapshot?;
+    let panel = ctx.parts.mounted_panel(ctx.panel_mount)?;
+    let (id, menu) = choice_menu_spec(panel, snapshot, &part)?;
+    let anchor = point.map_or(bounds, ctk::overlay::pointer_anchor);
+    let key = PanelMenuKey::new(id, panel, snapshot);
+    let source = MenuSource::Frozen(AppPopupKey::PanelContext(key), Arc::new(menu));
+    Some(Update::intent(source.open(anchor, Some((ctx.panel_mount, None)))))
 }
 
 fn paint_plus_chip(ctx: &mut PanelContentContext<'_>, rect: Rect) {

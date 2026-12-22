@@ -752,6 +752,28 @@ impl<T, O> OwnedHits<T, O> {
         self.visible_rect(scrolls, |hit| hit == target)
     }
 
+    pub(crate) fn target_bounds(
+        &self, scrolls: &[ScrollHitOffset], owner: &O, target: &T, prev: Rect,
+    ) -> Option<(Rect, Option<HitMask>)>
+    where
+        O: PartialEq,
+        T: PartialEq,
+    {
+        let mut best: Option<(f32, Rect, Option<HitMask>)> = None;
+        for (region, (hit, targeting)) in self.inner.regions.iter().zip(self.inner.targets.iter().zip(&self.inner.targeting)) {
+            if !targeting.targets(true) || &hit.owner != owner || &hit.target != target { continue; }
+            let rect = match region.scroll_id.and_then(|id| scrolls.iter().find(|s| s.scroll_id == id)) {
+                Some(offset) => offset.shift(region.rect).intersect(offset.viewport_rect),
+                None => region.rect,
+            };
+            if rect.is_empty() { continue; }
+            if rect == prev { return Some((rect, region.mask)); }
+            let dist = (rect.x - prev.x).hypot(rect.y - prev.y);
+            if best.is_none_or(|(d, _, _)| dist < d) { best = Some((dist, rect, region.mask)); }
+        }
+        best.map(|(_, rect, mask)| (rect, mask))
+    }
+
     pub fn visible_rect(&self, scrolls: &[ScrollHitOffset], pred: impl Fn(&T) -> bool) -> Option<Rect> {
         self.iter_entries().find_map(|(rect, scroll, _, target)| {
             if !pred(target) { return None; }

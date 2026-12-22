@@ -3405,6 +3405,15 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         |_, _, _, _, _| false,
         |_, _| (),
     );
+    assert!(shell.next_timer_ns(&comps).is_some());
+    let _ = crate::dispatch_pointer_event(
+        &mut comps,
+        &hits, &mut shell,
+        &[],
+        PointerEvent::touch(5, PointerPhase::Move, [rect_a.max_x() + ctk_slop + 1.0, 20.0], vp, 2_150),
+        |_, _, _, _, _| false,
+        |_, _| (),
+    );
     assert_eq!(shell.next_timer_ns(&comps), None);
     let mut modal_out = WindowOutcome::default();
     crate::open_menu_popup(
@@ -4059,7 +4068,11 @@ fn a_pull_out_press_waits_for_the_threshold_and_the_source_edge_then_follows_to_
     let event = |phase, x: f32, y: f32| PointerEvent::touch(1, phase, [x, y], [400., 300.], 0);
     let mut tap = PullOut::press(&event(PointerPhase::Down, 50., 20.), source);
     assert_eq!(tap.track(&event(PointerPhase::Move, 50., 20. + threshold - 1.)), PullStep::Pending);
-    assert_eq!(tap.track(&event(PointerPhase::Up, 50., 20.)), PullStep::Clicked);
+    assert_eq!(tap.track(&event(PointerPhase::Up, 50., 20.).delivered(true, None, 1)), PullStep::Clicked);
+
+    let mut drifted_tap = PullOut::press(&event(PointerPhase::Down, 10., 20.), source);
+    assert_eq!(drifted_tap.track(&event(PointerPhase::Move, 30., 20.)), PullStep::Pending);
+    assert_eq!(drifted_tap.track(&event(PointerPhase::Up, 30., 20.).delivered(true, None, 1)), PullStep::Clicked);
 
     let mut pull = PullOut::press(&event(PointerPhase::Down, 50., 30.), source);
     assert_eq!(pull.track(&event(PointerPhase::Move, 50., 39.)), PullStep::Pending, "the threshold alone keeps the source's contact");
@@ -4071,7 +4084,7 @@ fn a_pull_out_press_waits_for_the_threshold_and_the_source_edge_then_follows_to_
 
     let mut dragged = PullOut::press(&event(PointerPhase::Down, 10., 20.), source);
     assert_eq!(dragged.track(&event(PointerPhase::Move, 30., 20.)), PullStep::Pending);
-    assert_eq!(dragged.track(&event(PointerPhase::Up, 30., 20.)), PullStep::Cancelled, "a drag inside the source is not a click");
+    assert_eq!(dragged.track(&event(PointerPhase::Up, 30., 20.)), PullStep::Cancelled, "an unactivated release inside the source is not a click");
 }
 
 #[test]
@@ -4160,7 +4173,8 @@ fn a_part_activates_on_release_unless_it_declares_press_and_only_declared_handle
     };
     use PointerPhase::{Down, Move, Up};
     assert_eq!(press(&[(Down, 50.), (Up, 52.)]), vec![(1, Down, false, None), (1, Up, true, None)]);
-    assert_eq!(press(&[(Down, 50.), (Move, 90.), (Up, 52.)]), vec![(1, Down, false, None), (1, Move, false, None), (1, Up, false, None)]);
+    assert_eq!(press(&[(Down, 50.), (Move, 90.), (Up, 52.)]), vec![(1, Down, false, None), (1, Move, false, None), (1, Up, true, None)]);
+    assert_eq!(press(&[(Down, 50.), (Move, 109.), (Up, 52.)]), vec![(1, Down, false, None), (1, Move, false, None), (1, Up, false, None)]);
     assert_eq!(press(&[(Down, 150.), (Up, 150.)]), vec![(2, Down, false, Some(ContainerHandle::Grip)), (2, Up, true, None)]);
     assert_eq!(press(&[(Down, 250.), (Up, 250.)]), vec![(3, Down, true, None), (3, Up, false, None)]);
 }
@@ -5938,7 +5952,7 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
                     }
                     PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
                 },
-                ComponentInput::ContactGesture(_) => Update::consumed(),
+                ComponentInput::LongPress(_) | ComponentInput::ContactGesture(_) => Update::consumed(),
                 _ => Update::ignored(),
             }
         }
@@ -6060,7 +6074,7 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
         assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Down, [20.0, 20.0], 10 * ms), vec![]);
         assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Up, [20.0, 20.0], 20 * ms), vec![ClickAct::Click(1, 1)]);
         let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Down, [20.0, 20.0], 50 * ms);
-        let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Move, [60.0, 20.0], 60 * ms);
+        let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Move, [312.0, 20.0], 60 * ms);
         assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Up, [60.0, 20.0], 70 * ms), vec![]);
         let _ = send(&mut comps, &mut shell, mouse, PointerPhase::Down, [60.0, 20.0], 100 * ms);
         assert_eq!(send(&mut comps, &mut shell, mouse, PointerPhase::Up, [60.0, 20.0], 110 * ms), vec![ClickAct::Click(1, 1)]);

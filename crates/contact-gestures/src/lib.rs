@@ -41,6 +41,12 @@ impl Policy {
 pub enum Intent { Tap(u8), Drag(Axis), Transform, Hold, QuickPinch { outward: bool }, Scrub }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlMotion { Eligible, Left, Drag(Axis), Suppressed }
+
+#[derive(Clone, Copy)]
+enum SampleGate { Free(bool), Control(ControlMotion) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Joinable { Nothing, Transform, AnyChord }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,6 +118,14 @@ impl Contacts {
     pub fn moved(&self) -> bool { self.chord.moved }
     pub fn peak(&self) -> usize { self.chord.peak }
     pub fn contact_position(&self, id: u64) -> Option<[f32; 2]> { self.points.iter().find(|p| p.id == id).map(|p| p.position) }
+    pub fn contact_origin(&self, id: u64) -> Option<[f32; 2]> { self.points.iter().find(|p| p.id == id).map(|p| p.origin) }
+    pub fn rebase_origin(&mut self, id: u64, pos: [f32; 2]) {
+        if let Some(track) = self.points.iter_mut().find(|p| p.id == id) {
+            track.origin = pos;
+            track.position = pos;
+        }
+        self.chord.moved = false;
+    }
     pub fn cancel(&mut self) {
         self.chord.disposition = Disposition::Rejected;
         self.transform = None;
@@ -153,6 +167,20 @@ impl Contacts {
         (self.chord.last_ns.saturating_sub(self.chord.first_up_ns?) <= policy.tap_ns()).then_some(self.completed_pair?)
     }
     pub fn contact(&mut self, id: u64, phase: Phase, pos: Option<[f32; 2]>, time_ns: u64, policy: Policy, eligible: bool) -> Option<Intent> {
+        self.contact_inner(id, phase, pos, time_ns, policy, SampleGate::Free(eligible))
+    }
+    pub fn contact_control(
+        &mut self, id: u64, phase: Phase, pos: Option<[f32; 2]>, time_ns: u64, policy: Policy, control: ControlMotion,
+    ) -> Option<Intent> {
+        self.contact_inner(id, phase, pos, time_ns, policy, SampleGate::Control(control))
+    }
+    fn contact_inner(
+        &mut self, id: u64, phase: Phase, pos: Option<[f32; 2]>, time_ns: u64, policy: Policy, gate: SampleGate,
+    ) -> Option<Intent> {
+        let (eligible, control) = match gate {
+            SampleGate::Free(eligible) => (eligible, None),
+            SampleGate::Control(ctrl) => (ctrl != ControlMotion::Suppressed, Some(ctrl)),
+        };
         self.transform = None;
         self.completed_pair = None;
         let pos = pos.filter(|p| p.iter().all(|v| v.is_finite()));
@@ -177,15 +205,32 @@ impl Contacts {
         let backwards = time_ns < std::mem::replace(&mut track.time_ns, time_ns);
         if !eligible || backwards { self.cancel(); }
         self.chord.last_ns = self.chord.last_ns.max(time_ns);
-        let axis = Axis::motion(origin, pos, policy.slop);
+        let control = control.filter(|_| self.points.len() == 1 && self.chord.peak == 1);
         let was_moving = self.chord.moved;
-        self.chord.moved |= axis.is_some();
+        let axis = match control {
+            Some(_) if self.chord.disposition == Disposition::Accepted(Intent::Hold) => {
+                self.chord.moved |= Axis::motion(origin, pos, policy.slop).is_some();
+                None
+            }
+            Some(ControlMotion::Eligible) => None,
+            Some(ControlMotion::Left | ControlMotion::Suppressed) => { self.chord.moved = true; None }
+            Some(ControlMotion::Drag(axis)) => { self.chord.moved = true; Some(axis) }
+            None => {
+                let axis = Axis::motion(origin, pos, policy.slop);
+                self.chord.moved |= axis.is_some();
+                axis
+            }
+        };
         if self.chord.moved { self.chord.hold_ns = None; }
-        if phase == Phase::Up { return self.up(index, time_ns, policy); }
+        if phase == Phase::Up { return self.up(index, time_ns, policy, control.is_some()); }
         if matches!(self.chord.disposition, Disposition::Rejected | Disposition::Accepted(Intent::Hold | Intent::Scrub)) { return None; }
         let decision = match self.points.len() {
             1 if self.chord.moved => {
-                self.transform = Some(Transform { from: if was_moving { previous } else { origin }, to: pos, scale: 1., rotation: 0. });
+                if control.is_some() && axis.is_none() { return None; }
+                self.transform = Some(Transform {
+                    from: if self.chord.disposition == Disposition::Pending { origin } else { previous },
+                    to: pos, scale: 1., rotation: 0.,
+                });
                 Intent::Drag(axis?)
             }
             2 if self.chord.moved => {
@@ -220,7 +265,7 @@ impl Contacts {
         chord.pair_origin = positions(&self.points);
         chord.scrub = pending.then(|| positions(&self.points)).flatten().map(TouchScrub::new);
     }
-    fn up(&mut self, index: usize, time_ns: u64, policy: Policy) -> Option<Intent> {
+    fn up(&mut self, index: usize, time_ns: u64, policy: Policy, control_tap: bool) -> Option<Intent> {
         if self.chord.first_up_ns.is_none() { self.chord.pair_at_lift = self.pair_motion(); }
         self.points.remove(index);
         let chord = &mut self.chord;
@@ -238,7 +283,8 @@ impl Contacts {
                 return Some(Intent::QuickPinch { outward });
             }
         }
-        (!chord.moved && (1..=4).contains(&chord.peak) && chord.last_ns.saturating_sub(chord.first_ns) <= policy.tap_ns())
+        let within_time = control_tap || chord.last_ns.saturating_sub(chord.first_ns) <= policy.tap_ns();
+        (!chord.moved && (1..=4).contains(&chord.peak) && within_time)
             .then_some(Intent::Tap(chord.peak as u8))
     }
 }

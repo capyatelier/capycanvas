@@ -114,6 +114,7 @@ impl Component for CapyComponent {
             || layout.snapshot.as_deref().zip(layout.parts.form_part(*hit)).is_some_and(|(snap, part)| crate::dialogs::OpenDialog::of(snap).is_some_and(|dialog| dialog.context_menu(part).is_some()))
             || layout.snapshot.as_deref().zip(layout.parts.form_part(*hit)).is_some_and(|(snap, part)| crate::brush_settings::holds_row_menu(snap, part))
             || layout.snapshot.as_deref().and_then(|snap| layout.parts.context_target(*hit, snap)).is_some_and(|(_, hold)| hold)
+            || layout.snapshot.as_deref().is_some_and(|snap| layout.parts.with_panel(*hit, |panel, part| crate::panels::tool_set::holds_choice_menu(panel, snap, part)) == Some(true))
             || layout.parts.gallery(*hit).is_some_and(|part| crate::gallery::holds_for_context(layout.snapshot.as_deref().map(|snap| &*snap.gallery), part))
     }
     fn holds_for_tooltip(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
@@ -337,7 +338,7 @@ impl Component for CapyComponent {
                 P::LocalButton { key } if *key == crate::panels::tool_settings::SETTINGS_BAR_MORE_KEY
                     && layout.resolved.as_ref().is_some_and(|r| r.phone.is_none()) => ctk::Pickup::Immediate.offers(),
                 P::ToolbarTile { control, .. } if control.slider().is_none() =>
-                    ctk::Pickup::Hold.offers() | if layer_ui::BubbleSource::tears_without_hold(*control) { R::sheet_grip() } else { G::NONE },
+                    ctk::Pickup::Hold.offers() | if layer_ui::BubbleSource::tears_without_hold(*control) { R::pull_out() } else { G::NONE },
                 P::ToolChoice { .. } => R::pull_out(),
                 P::BarReorderGrip { .. } => ctk::Pickup::Immediate.offers(),
                 P::Action { action, .. } if matches!(action.unscoped(), layer_ui::UiAction::Layer { action: layer_ui::LayerAction::Visibility { id: 1.., .. } }) => R::sweep_toggle(ev.source)?,

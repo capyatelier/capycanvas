@@ -1018,10 +1018,15 @@ impl HitMask {
     }
 
     fn contains(self, rect: Rect, point: [f32; 2]) -> bool {
-        rect.contains(point) && match self {
-            Self::Arc(arc) => arc.contains(rect, point),
+        rect.contains(point) && self.contains_expanded(rect, point, 0.0)
+    }
+
+    pub fn contains_expanded(self, rect: Rect, point: [f32; 2], slop: f32) -> bool {
+        let slop = slop.max(0.0);
+        match self {
+            Self::Arc(arc) => HitArc { thickness: arc.thickness + slop * 2.0, ..arc }.contains(rect, point),
             Self::OutsideCircle { center, radius } => {
-                (point[0] - rect.x - center[0]).hypot(point[1] - rect.y - center[1]) >= radius
+                (point[0] - rect.x - center[0]).hypot(point[1] - rect.y - center[1]) >= (radius - slop).max(0.0)
             }
         }
     }

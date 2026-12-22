@@ -823,45 +823,55 @@ where
     switch_popup_trigger(components, state, (owner, next.node), out, make_ctx)
 }
 
-pub fn popup_pointer_click<C, S, PK, PM>(
-    components: &mut Components<C>,
-    state: &mut S,
-    pos: [f32; 2],
-    now_ns: u64,
-    map_action: impl FnOnce(PM) -> C::Msg,
-    make_ctx: impl FnMut(&mut S) -> C::EventCtx<'_>,
+pub fn popup_touch_action<C, S, PK, PM>(
+    components: &mut Components<C>, state: &mut S, action: crate::MenuTouchAction, now_ns: u64,
+    map_action: impl FnOnce(PM) -> C::Msg, make_ctx: impl FnMut(&mut S) -> C::EventCtx<'_>,
 ) -> WindowOutcome<C::Msg>
 where
-    C: Component,
-    C::Target: Clone + PartialEq + Hash,
-    PK: Clone, PM: Clone,
+    C: Component, C::Target: Clone + PartialEq + Hash, PK: Clone, PM: Clone,
     S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     if state.as_mut().popups.top_menu().is_some() { state.as_mut().hover_sample = None; }
-    if let Some((level, hit)) = state.as_mut().popups.hit_pane(pos) {
-        let mut consumed = WindowOutcome { consumed: true, ..Default::default() };
-        let Some(idx) = hit else { return consumed };
-        let shell = state.as_mut();
-        if level + 1 < shell.popups.depth() && shell.popups.expanded_row(level) == Some(idx) {
-            return consumed;
+    match action {
+        crate::MenuTouchAction::Activate { level, row } => {
+            let mut consumed = WindowOutcome { consumed: true, ..Default::default() };
+            let shell = state.as_mut();
+            if level + 1 < shell.popups.depth() && shell.popups.expanded_row(level) == Some(row) { return consumed; }
+            if shell.popups.close_to_depth(level + 1) {
+                (consumed.popup_changed, consumed.a11y_changed, consumed.needs_rebuild) = (true, true, true);
+            }
+            let mut out = state.as_mut().activate_popup_item(components, row, map_action);
+            out.popup_changed |= consumed.popup_changed;
+            out.a11y_changed |= consumed.a11y_changed;
+            out.needs_rebuild |= consumed.needs_rebuild;
+            reconcile_closed_menu(components, state, &mut out, make_ctx);
+            out
         }
-        if shell.popups.close_to_depth(level + 1) {
-            consumed.popup_changed = true;
-            consumed.a11y_changed = true;
-            consumed.needs_rebuild = true;
+        crate::MenuTouchAction::Dismiss => {
+            let mut out = WindowOutcome::default();
+            if close_menu_popup(components, state, now_ns, &mut out, make_ctx) { out.consumed = true; }
+            out
         }
-        let mut out = state.as_mut().activate_popup_item(components, idx, map_action);
-        out.popup_changed |= consumed.popup_changed;
-        out.a11y_changed |= consumed.a11y_changed;
-        out.needs_rebuild |= consumed.needs_rebuild;
-        reconcile_closed_menu(components, state, &mut out, make_ctx);
-        return out;
     }
-    let mut out = WindowOutcome::default();
-    if close_menu_popup(components, state, now_ns, &mut out, make_ctx) {
-        out.consumed = true;
-    }
-    out
+}
+
+pub fn popup_pointer_click<C, S, PK, PM>(
+    components: &mut Components<C>, state: &mut S, pos: [f32; 2], now_ns: u64,
+    map_action: impl FnOnce(PM) -> C::Msg, make_ctx: impl FnMut(&mut S) -> C::EventCtx<'_>,
+) -> WindowOutcome<C::Msg>
+where
+    C: Component, C::Target: Clone + PartialEq + Hash, PK: Clone, PM: Clone,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
+{
+    let action = match state.as_mut().popups.hit_pane(pos) {
+        Some((level, Some(row))) => crate::MenuTouchAction::Activate { level, row },
+        Some((_, None)) => {
+            if state.as_mut().popups.top_menu().is_some() { state.as_mut().hover_sample = None; }
+            return WindowOutcome { consumed: true, ..Default::default() };
+        }
+        None => crate::MenuTouchAction::Dismiss,
+    };
+    popup_touch_action(components, state, action, now_ns, map_action, make_ctx)
 }
 
 pub fn dispatch_timers<C, S, PK, PM>(

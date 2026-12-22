@@ -71,7 +71,7 @@ pub use host::{
     EventOutcome, PrimaryInput, SCROLLBAR_FADE_DELAY_NS, SCROLLBAR_FADE_NS, ScrollbarReveal, WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
     dispatch_accessibility_action, dispatch_component_input, dispatch_leave, dispatch_wheel,
     dispatch_pointer_event, dispatch_secondary_click, dispatch_timers, hover_popup_group, open_menu_popup,
-    popup_pointer_click, step_popup_group,
+    popup_pointer_click, popup_touch_action, step_popup_group,
 };
 pub use interaction::{Interaction, InteractionSnapshot};
 pub use layout::{
@@ -86,7 +86,7 @@ pub use motion::{
 pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountRegistry, MountedPartBuilder, MountedParts, PartTable, Target};
 pub use overlay::{
     AlertContent, AlertSpacing, AlertWidths, ChoiceIndicator, DialogAlign, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton,
-    DialogKey, DialogLayout, DialogMotion, DialogPage, DialogPull, DialogResponse, PageScope, PageStack, PageSwipe, Presented, StackCover, StackLook, StackTransition, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
+    DialogKey, DialogLayout, DialogMotion, DialogPage, DialogPull, DialogResponse, PageScope, PageStack, PageSwipe, Presented, StackCover, StackLook, StackTransition, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, MenuTouchAction, PopupA11yIds,
     FaceSwap, PopupFade, PopupGroup, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupTrigger, TriggerPress, InlineMenu, InlineMenuKey, InlineMenuNav, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack, ScreenSwitch, ScreenSwitchSample, ScreenTarget, ScrubSample,
     SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, SwapFace, TOOLTIP_DELAY_NS,
     ToastBanner, TooltipContent, TooltipPhase, TooltipPopup, TooltipRow, dialog_key, toast_banner_rect,

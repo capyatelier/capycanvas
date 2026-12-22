@@ -102,7 +102,7 @@ impl PullOut {
             }
             PointerPhase::Down | PointerPhase::Move => PullStep::Pending,
             PointerPhase::Up if self.pulled => PullStep::Released,
-            PointerPhase::Up if !self.moved => PullStep::Clicked,
+            PointerPhase::Up if event.activation().is_some() => PullStep::Clicked,
             PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => PullStep::Cancelled,
         }
     }

@@ -2508,9 +2508,14 @@ mod tests {
         }
         let lib = snap.brush_settings.as_deref().unwrap().library.as_deref().unwrap();
         let set = LibraryItem::Set(lib.sets[super::fixed_set_prefix(lib)].key);
-        for item in [LibraryItem::Brush(lib.brushes[0].id), LibraryItem::Recent, set, LibraryItem::NewSet] {
+        for (item, travel) in [
+            (LibraryItem::Brush(lib.brushes[0].id), [-48.0, 0.0]),
+            (LibraryItem::Recent, [0.0, -48.0]),
+            (set, [0.0, -48.0]),
+            (LibraryItem::NewSet, [0.0, -48.0]),
+        ] {
             down_t += 1_000_000_000;
-            press_then_move(&mut host, viewport, (item, item_node(item, FormTarget::Activate).unwrap()), [0.0, -48.0], down_t);
+            press_then_move(&mut host, viewport, (item, item_node(item, FormTarget::Activate).unwrap()), travel, down_t);
         }
 
         let mut narrow = (*snap).clone();

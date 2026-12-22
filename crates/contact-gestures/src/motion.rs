@@ -9,9 +9,12 @@ pub enum Axis { Horizontal, Vertical }
 impl Axis {
     pub const fn along(self, v: Point) -> f32 { match self { Self::Horizontal => v[0], Self::Vertical => v[1] } }
     pub const fn vector(self, length: f32) -> Point { match self { Self::Horizontal => [length, 0.0], Self::Vertical => [0.0, length] } }
+    pub fn of_delta(d: Point) -> Self {
+        if d[0].abs() > d[1].abs() * 1.15 { Self::Horizontal } else { Self::Vertical }
+    }
     pub fn motion(origin: Point, position: Point, slop: f32) -> Option<Self> {
-        let [x, y] = delta(position, origin);
-        (x.hypot(y) >= slop).then_some(if x.abs() > y.abs() * 1.15 { Self::Horizontal } else { Self::Vertical })
+        let d = delta(position, origin);
+        (length(d) >= slop).then(|| Self::of_delta(d))
     }
 }
 

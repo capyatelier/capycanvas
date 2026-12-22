@@ -683,14 +683,14 @@ mod tests {
             let point = [row.x + row.width * 0.5, row.y + row.height * 0.5];
             let bounds = host.latest_layout().hits.iter_entries().filter(|(rect, _, owner, _)| **owner == source && rect.contains(point))
                 .map(|(rect, _, _, _)| *rect).max_by(|a,b| (a.width*a.height).total_cmp(&(b.width*b.height))).unwrap();
-            (point, bounds, action)
+            (point, row, bounds, action)
         };
-        let (start, bounds, tap) = source(&host);
+        let (start, row, bounds, tap) = source(&host);
         let pointer = |host: &mut WorkspaceHost, phase, point, time| host.pointer_event(phase, PointerButton::Primary, point, vp, time);
         assert!(pointer(&mut host, ContactPhase::Down, start, 1).ui_actions().next().is_none());
         assert!(pointer(&mut host, ContactPhase::Up, start, 2).ui_actions().eq([&tap]));
-        let inside = [start[0], (start[1] + 20.).min(bounds.max_y() - 1.)];
-        assert!(inside[1] - start[1] > 6.);
+        let inside = [start[0], (row.max_y() + 12.).min(bounds.max_y() - 1.)];
+        assert!(inside[1] > row.max_y() + 8.);
         assert!(pointer(&mut host, ContactPhase::Down, start, 3).ui_actions().next().is_none());
         assert!(pointer(&mut host, ContactPhase::Move, inside, 4).ui_actions().next().is_none());
         assert!(pointer(&mut host, ContactPhase::Up, inside, 5).ui_actions().next().is_none());
@@ -700,7 +700,7 @@ mod tests {
         assert!(host.touch_event(10, ContactPhase::Cancel, start, vp, 8).ui_actions().next().is_none());
 
         let _ = host.build_scene(vp, 1., Some(true), 9);
-        let (start, bounds, _) = source(&host);
+        let (start, _, bounds, _) = source(&host);
         let area = s0.layout_input.resolve(vp).work_area;
         let dest = [area.x + area.width * 0.5, area.y + area.height * 0.5];
         assert!(!bounds.contains(dest));
