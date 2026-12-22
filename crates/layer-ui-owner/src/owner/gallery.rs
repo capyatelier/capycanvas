@@ -16943,20 +16943,20 @@ mod tests {
             let snap = relaunched.runtime().shared.model.snapshot.load().as_ref().as_ref().expect("post-recovery snapshot").clone();
             let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings).expect("settings bar");
             assert!(
-                bar.items.iter().any(|i| i.setting_id() == Some("hardness")),
-                "{label}: Pen bar must have hardness item",
+                bar.items.iter().any(|i| i.setting_id() == Some("smoothing_strength")),
+                "{label}: Pen bar must have smoothing item",
             );
             let fit = snap.settings_bar_fit.as_ref().as_ref().unwrap_or_else(|| panic!("{label}: post-recovery snapshot must have settings_bar_fit"));
             assert!(
-                fit.items.iter().any(|entry| entry.id == "hardness"),
-                "{label}: settings_bar_fit must lay out hardness, got {:?}",
+                fit.items.iter().any(|entry| entry.id == "smoothing_strength"),
+                "{label}: settings_bar_fit must lay out smoothing, got {:?}",
                 fit.items,
             );
             let tree = host.build_accessibility_tree();
-            let painted_hardness = tree.nodes.iter().any(|(_, node)| {
-                node.role() == accesskit::Role::Slider && node.label().is_some_and(|s| s.contains("Hardness"))
+            let painted_smoothing = tree.nodes.iter().any(|(_, node)| {
+                node.role() == accesskit::Role::Slider && node.label().is_some_and(|s| s.contains("Smoothing"))
             });
-            assert!(painted_hardness, "{label}: Pen hardness slider must render inside settings bar after relaunch");
+            assert!(painted_smoothing, "{label}: Pen smoothing slider must render inside settings bar after relaunch");
             drop(relaunched);
             let _ = std::fs::remove_dir_all(&dir);
         }
