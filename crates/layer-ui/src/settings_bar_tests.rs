@@ -2450,6 +2450,58 @@ fn brush_settings_bar_follows_bubble_ring_saves_per_brush_matches_halo_undo_and_
 }
 
 #[test]
+fn saved_brush_bar_never_lights_up_omitted_ring_defaults() {
+    use crate::BrushSettingsAction;
+    use layer_core::DefaultBrushPreset;
+
+    let mut s = sketch_session();
+    let oil_stick = DefaultBrushPreset::OilStick as u32;
+    let key = format!("brush/{oil_stick}");
+    s.dispatch(UiAction::SelectBrush { id: oil_stick }).unwrap();
+    let ring_ids: Vec<_> = s.brush_ring_settings().into_iter().map(|f| f.id).collect();
+    assert!(ring_ids.len() >= 2, "expected multiple default ring settings: {ring_ids:?}");
+    let first = ring_ids[0];
+    let second = ring_ids[1];
+
+    fn visible_ids(s: &UiSession<Recorder>) -> Vec<&str> {
+        s.state.settings_bar.as_ref().unwrap().items.iter().filter_map(|i| i.setting_id()).collect()
+    }
+
+    let partial = vec![BarEntry { id: first.into(), visible: true }];
+    customize(&mut s, CustomizationAction::SetBarSettings { key: key.clone(), entries: partial.clone() });
+    assert_eq!(visible_ids(&s), vec![first], "partial saved bar must not light up omitted default {second}");
+    assert!(
+        s.state.settings_bar.as_ref().unwrap().entries.iter().any(|e| e.id == second && !e.visible),
+        "omitted default {second} stays available hidden"
+    );
+    assert_eq!(s.state.workspace.layout.bar_settings.get(&key), Some(&partial), "opening bar never mutates stored entries");
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+    let copy = s.state.brush.preset;
+    assert_ne!(copy, oil_stick);
+    assert_eq!(visible_ids(&s), vec![first], "copy inherits base saved bar without lighting up omitted defaults");
+    assert!(!s.state.workspace.layout.bar_settings.contains_key(&format!("brush/{copy}")));
+
+    s.dispatch(UiAction::SelectBrush { id: oil_stick }).unwrap();
+    let all_off = vec![BarEntry { id: "size".into(), visible: false }];
+    customize(&mut s, CustomizationAction::SetBarSettings { key: key.clone(), entries: all_off });
+    assert!(visible_ids(&s).is_empty(), "all-off saved list lacking ring IDs stays empty");
+
+    customize(&mut s, CustomizationAction::SetBarSettings { key: key.clone(), entries: Vec::new() });
+    assert!(visible_ids(&s).is_empty(), "empty saved list stays empty");
+    assert!(!s.state.settings_bar.as_ref().unwrap().entries.is_empty(), "omitted controls stay available hidden");
+
+    let with_extra = vec![BarEntry { id: "opacity".into(), visible: true }];
+    customize(&mut s, CustomizationAction::SetBarSettings { key: key.clone(), entries: with_extra });
+    assert_eq!(visible_ids(&s), vec!["opacity"], "saved bound setting outside panel still binds without lighting up defaults");
+
+    customize(&mut s, CustomizationAction::ResetBarSettings { key: key.clone() });
+    assert_eq!(visible_ids(&s), ring_ids, "reset resumes default ring list");
+}
+
+#[test]
 fn toolbar_header_and_settings_bar_resolve_one_icon_per_command() {
     let mut s = sketch_session();
     invoke(&mut s, CommandId::Fill);

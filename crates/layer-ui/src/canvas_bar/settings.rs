@@ -1315,15 +1315,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
 
-        let mut defaults: Vec<(&str, bool)> = panel_ids.iter().map(|&id| (id, ring_ids.contains(&id))).collect();
-        for &id in &ring_ids {
-            if !defaults.iter().any(|(d, _)| *d == id) {
-                defaults.push((id, true));
-            }
-        }
         let saved = self.state.workspace.layout.bar_settings.get(&key)
             .or_else(|| (base != preset).then(|| self.state.workspace.layout.bar_settings.get(&format!("brush/{base}"))).flatten())
             .map(Vec::as_slice);
+        let mut defaults: Vec<(&str, bool)> = panel_ids.iter().map(|&id| (id, saved.is_none() && ring_ids.contains(&id))).collect();
+        for &id in &ring_ids {
+            if !defaults.iter().any(|(d, _)| *d == id) {
+                defaults.push((id, saved.is_none()));
+            }
+        }
         if let Some(saved_entries) = saved {
             for entry in saved_entries {
                 if !defaults.iter().any(|(d, _)| *d == entry.id)
