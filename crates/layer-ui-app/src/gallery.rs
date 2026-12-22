@@ -5688,20 +5688,25 @@ mod tests {
                     assert!(!has_slider_a11y(&mut host));
 
                     assert!(host.note_canvas_ready(tap_at + 870_000_000));
-                    let mut settled_at = None;
+                    let mut ready_frame = None;
                     for step in 1..200u64 {
                         let t = tap_at + 870_000_000 + step * 10_000_000;
                         let built = host.build_scene(viewport, 2.0, Some(dark), t);
                         let sw = switch_sample(&host, t);
-                        if sw.active {
+                        if sw.active && (reduced || sw.has_layout_motion() || sw.hero_opacity > 0.05) {
                             assert!(glass_rails(&built).is_empty(), "vp={viewport:?} dark={dark} reduced={reduced} t={t}: rails must stay withheld while handoff cover dissolves");
                             assert_eq!(slider_hits(&host), 0);
                         } else {
-                            settled_at = Some((t, built));
+                            if reduced {
+                                assert!(!sw.active);
+                            } else {
+                                assert!(sw.active && !sw.has_layout_motion() && sw.hero_opacity <= 0.05);
+                            }
+                            ready_frame = Some((t, built));
                             break;
                         }
                     }
-                    let (ready_t, first_ready) = settled_at.expect("handoff cover settles");
+                    let (ready_t, first_ready) = ready_frame.expect("handoff cover uncovers rails");
                     assert!(first_ready.glass_still.is_none() && !first_ready.hides_live_canvas);
                     let first_rails = glass_rails(&first_ready);
                     assert_eq!(first_rails.len(), 2, "vp={viewport:?} dark={dark} reduced={reduced}: first ready frame mounts both rails");
@@ -5763,6 +5768,210 @@ mod tests {
                 assert!(solid_thumbs(&done).iter().all(|&a| a == 1.0) && solid_thumbs(&done).len() >= 2);
             }
         }
+    }
+
+    #[test]
+    fn opening_phone_rails_uncover_once_revealing_preview_reaches_five_percent() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [390.0_f32, 844.0_f32];
+        let fade_ns = layer_ui_kit::CAPY_METRICS.motion.menu().enter.duration.as_nanos() as u64;
+        let reveal_key = ctk::hash_key("phone-sliders-reveal");
+        let mut session = test_session_with_preset(Platform::Android, [780, 1688], WorkspacePreset::Painter);
+        let _ = session.dispatch(UiAction::SetBrushStrength { value: 0.5 });
+        let base = apply_host_measurements(&mut session, viewport, 2.0, 1);
+
+        let glass_rails = |built: &crate::BuiltScene| -> Vec<f32> {
+            built.scene.display_list.commands.iter()
+                .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::GlassRail { .. }))
+                .map(|cmd| built.scene.effects.effective_opacity(cmd.effect()))
+                .collect()
+        };
+        let reveal_started = |built: &crate::BuiltScene| -> Option<u64> {
+            built.motion.declared_opacities().iter()
+                .find(|decl| decl.key == reveal_key)
+                .map(|decl| decl.started_ns)
+        };
+        let slider_hits = |host: &WorkspaceHost| -> usize {
+            host.latest_layout().parts.0.values().filter_map(|p| match &**p {
+                crate::targets::MountedParts::Phone(table) => Some(table.iter().filter(|(_, _, part)| {
+                    matches!(part, layer_ui_kit::components::header::phone::PhonePart::Slider(_) | layer_ui_kit::components::header::phone::PhonePart::SliderTrack(_))
+                }).count()),
+                _ => None,
+            }).sum()
+        };
+        let solid_thumbs = |built: &crate::BuiltScene| -> Vec<f32> {
+            built.scene.display_list.commands.iter()
+                .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { shape: ctk_scene::ShapeKind::Superellipse, .. }))
+                .map(|cmd| built.scene.effects.effective_opacity(cmd.effect()))
+                .collect()
+        };
+
+        for dark in [false, true] {
+            let (mut host, tap_at) = tapped_open(&base, viewport, dark, false);
+            host.note_glass_ready(true, tap_at + 700_000_000);
+            let still_frame = host.build_scene(viewport, 2.0, Some(dark), tap_at + 860_000_000);
+            assert!(still_frame.hides_live_canvas && glass_rails(&still_frame).is_empty());
+            assert!(host.note_canvas_ready(tap_at + 870_000_000));
+
+            let mut saw_above_threshold = false;
+            let mut fade_start_t = None;
+            let mut prev_opacity = -1.0_f32;
+            let mut saw_settled = false;
+            for step in 1..200u64 {
+                let t = tap_at + 870_000_000 + step * 5_000_000;
+                let built = host.build_scene(viewport, 2.0, Some(dark), t);
+                let sw = switch_sample(&host, t);
+                if sw.active && !sw.has_layout_motion() && sw.hero_opacity > 0.05 {
+                    saw_above_threshold = true;
+                    assert!(glass_rails(&built).is_empty(), "dark={dark} hero_opacity={}: rails must stay covered above 5%", sw.hero_opacity);
+                    assert_eq!(slider_hits(&host), 0);
+                } else if sw.active && !sw.has_layout_motion() && sw.hero_opacity <= 0.05 {
+                    let rails = glass_rails(&built);
+                    assert_eq!(rails.len(), 2, "dark={dark} hero_opacity={}: rails must uncover at <= 5% during Revealing", sw.hero_opacity);
+                    assert!(slider_hits(&host) > 0);
+                    match fade_start_t {
+                        None => {
+                            fade_start_t = Some(t);
+                            assert_eq!(rails, vec![0.0, 0.0], "dark={dark}: first uncovered frame starts fade at 0.0");
+                            assert_eq!(reveal_started(&built), Some(t));
+                            assert!(built.animating);
+                            prev_opacity = 0.0;
+                        }
+                        Some(start) => {
+                            if let Some(origin) = reveal_started(&built) {
+                                assert_eq!(origin, start, "dark={dark}: rail fade must not restart during Revealing");
+                            }
+                            assert!(rails[0] >= prev_opacity - 1e-4 && (rails[0] - rails[1]).abs() < 1e-4);
+                            prev_opacity = rails[0];
+                        }
+                    }
+                } else if !sw.active {
+                    let start = fade_start_t.expect("rails must uncover before Revealing ends");
+                    if let Some(origin) = reveal_started(&built) {
+                        assert_eq!(origin, start, "dark={dark}: rail fade must not restart when Revealing ends");
+                    }
+                    let done = host.build_scene(viewport, 2.0, Some(dark), t.max(start + fade_ns));
+                    assert_eq!(glass_rails(&done), vec![1.0, 1.0]);
+                    saw_settled = true;
+                    break;
+                }
+            }
+            assert!(saw_above_threshold && fade_start_t.is_some() && saw_settled, "dark={dark}: full Revealing timeline covered");
+        }
+
+        let (mut reduced_host, tap_at) = tapped_open(&base, viewport, false, true);
+        reduced_host.note_glass_ready(true, tap_at + 700_000_000);
+        let _ = reduced_host.build_scene(viewport, 2.0, Some(false), tap_at + 860_000_000);
+        assert!(reduced_host.note_canvas_ready(tap_at + 870_000_000));
+        let mut saw_reduced_low = false;
+        let mut reduced_settled = None;
+        for step in 1..200u64 {
+            let t = tap_at + 870_000_000 + step * 5_000_000;
+            let built = reduced_host.build_scene(viewport, 2.0, Some(false), t);
+            let sw = switch_sample(&reduced_host, t);
+            if sw.active {
+                if !sw.has_layout_motion() && sw.hero_opacity <= 0.05 {
+                    saw_reduced_low = true;
+                }
+                assert!(glass_rails(&built).is_empty(), "reduced motion must stay covered while Revealing at opacity {}", sw.hero_opacity);
+                assert_eq!(slider_hits(&reduced_host), 0);
+            } else {
+                reduced_settled = Some(built);
+                break;
+            }
+        }
+        assert!(saw_reduced_low, "reduced motion sampled hero_opacity <= 0.05 during Revealing");
+        assert_eq!(glass_rails(&reduced_settled.expect("reduced motion settles")), vec![1.0, 1.0]);
+
+        let (mut capture_host, tap_at) = tapped_open(&base, viewport, false, false);
+        capture_host.set_transition_hero_presented(Some((999, [0.0, 0.0, 1.0, 1.0])));
+        capture_host.note_glass_ready(true, tap_at + 700_000_000);
+        let _ = capture_host.build_scene(viewport, 2.0, Some(false), tap_at + 860_000_000);
+        assert!(capture_host.note_canvas_ready(tap_at + 870_000_000));
+        let mut saw_capture_low = false;
+        let mut capture_settled = None;
+        for step in 1..200u64 {
+            let t = tap_at + 870_000_000 + step * 5_000_000;
+            let built = capture_host.build_scene(viewport, 2.0, Some(false), t);
+            let sw = switch_sample(&capture_host, t);
+            if sw.active {
+                if !sw.has_layout_motion() && sw.hero_opacity <= 0.05 {
+                    saw_capture_low = true;
+                }
+                assert!(glass_rails(&built).is_empty(), "retained capture must stay covered while Revealing at opacity {}", sw.hero_opacity);
+                assert_eq!(slider_hits(&capture_host), 0);
+            } else {
+                capture_settled = Some((t, built));
+                break;
+            }
+        }
+        assert!(saw_capture_low, "retained capture sampled hero_opacity <= 0.05 during Revealing");
+        let (cap_t, cap_first) = capture_settled.expect("retained capture settles");
+        assert_eq!(glass_rails(&cap_first), vec![0.0, 0.0]);
+        assert_eq!(glass_rails(&capture_host.build_scene(viewport, 2.0, Some(false), cap_t + fade_ns)), vec![1.0, 1.0]);
+
+        let mut zen_snap = (*base).clone();
+        Arc::make_mut(&mut zen_snap.layout).workspace.zen_mode = true;
+        let zen_base = Arc::new(zen_snap);
+        let (mut zen_host, tap_at) = tapped_open(&zen_base, viewport, false, false);
+        zen_host.note_glass_ready(true, tap_at + 700_000_000);
+        let _ = zen_host.build_scene(viewport, 2.0, Some(false), tap_at + 860_000_000);
+        assert!(zen_host.note_canvas_ready(tap_at + 870_000_000));
+        let mut saw_zen_low = false;
+        let mut zen_settled_t = None;
+        for step in 1..200u64 {
+            let t = tap_at + 870_000_000 + step * 5_000_000;
+            let built = zen_host.build_scene(viewport, 2.0, Some(false), t);
+            let sw = switch_sample(&zen_host, t);
+            if sw.active && !sw.has_layout_motion() && sw.hero_opacity <= 0.05 {
+                saw_zen_low = true;
+            }
+            assert!(glass_rails(&built).iter().all(|&a| a == 0.0), "Zen mode must keep rail opacity 0");
+            assert!(reveal_started(&built).is_none(), "Zen mode must not emit rail reveal animation");
+            if !sw.active {
+                zen_settled_t = Some(t);
+                break;
+            }
+        }
+        assert!(saw_zen_low, "Zen mode sampled hero_opacity <= 0.05 during Revealing");
+        let zen_done = zen_host.build_scene(viewport, 2.0, Some(false), zen_settled_t.expect("Zen settles") + fade_ns);
+        assert!(glass_rails(&zen_done).iter().all(|&a| a == 0.0));
+        assert!(reveal_started(&zen_done).is_none());
+
+        let mut off_snap = (*base).clone();
+        {
+            let s = Arc::make_mut(&mut off_snap.settings);
+            s.settings.transparency = layer_ui::Transparency::Off;
+            s.palette = s.settings.palette(s.theme, s.platform, None);
+        }
+        let off_base = Arc::new(off_snap);
+        let (mut off_host, tap_at) = tapped_open(&off_base, viewport, false, false);
+        off_host.note_glass_ready(true, tap_at + 700_000_000);
+        let _ = off_host.build_scene(viewport, 2.0, Some(false), tap_at + 860_000_000);
+        assert!(off_host.note_canvas_ready(tap_at + 870_000_000));
+        let mut saw_off_low = false;
+        let mut off_settled = None;
+        for step in 1..200u64 {
+            let t = tap_at + 870_000_000 + step * 5_000_000;
+            let built = off_host.build_scene(viewport, 2.0, Some(false), t);
+            let sw = switch_sample(&off_host, t);
+            if sw.active {
+                if !sw.has_layout_motion() && sw.hero_opacity <= 0.05 {
+                    saw_off_low = true;
+                }
+                assert!(glass_rails(&built).is_empty());
+                assert_eq!(slider_hits(&off_host), 0, "Transparency Off must stay covered while Revealing at opacity {}", sw.hero_opacity);
+            } else {
+                off_settled = Some((t, built));
+                break;
+            }
+        }
+        assert!(saw_off_low, "Transparency Off sampled hero_opacity <= 0.05 during Revealing");
+        let (off_t, off_first) = off_settled.expect("Transparency Off settles");
+        assert!(glass_rails(&off_first).is_empty());
+        assert!(solid_thumbs(&off_first).iter().all(|&a| a == 0.0) && solid_thumbs(&off_first).len() >= 2);
+        let off_done = off_host.build_scene(viewport, 2.0, Some(false), off_t + fade_ns);
+        assert!(solid_thumbs(&off_done).iter().all(|&a| a == 1.0) && solid_thumbs(&off_done).len() >= 2);
     }
 
     #[test]
@@ -5948,7 +6157,7 @@ mod tests {
         for _ in 0..200 {
             t2 += 10_000_000;
             let built = host.build_scene(portrait, 2.0, Some(true), t2);
-            if !switch_sample(&host, t2).active {
+            if !glass_rails(&built).is_empty() {
                 first = Some(built);
                 break;
             }

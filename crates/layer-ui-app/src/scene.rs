@@ -1265,10 +1265,16 @@ pub(crate) fn build_scene_inner(
         static_component_keys()
     };
 
+    const POLICY_RAIL_REVEAL_HERO_OPACITY: f32 = 0.05;
     let is_phone = resolved_owned.as_deref().is_some_and(|r| r.phone.is_some());
     let on_gallery = snapshot.as_deref().is_some_and(|s| s.gallery.screen == layer_ui::gallery::ScreenMode::Gallery);
     let on_canvas = snapshot.as_deref().is_some_and(|s| s.gallery.screen == layer_ui::gallery::ScreenMode::Canvas);
-    let rail_covering = on_gallery || state.gallery_open.is_some() || switch_sample.active
+    let reveal_uncovers_rails = is_phone && theme.uses_glass() && !reduced
+        && state.transition_hero_presented.is_none()
+        && switch_sample.target == ctk::ScreenTarget::Primary && switch_sample.show_primary
+        && !switch_sample.has_layout_motion() && !switch_sample.awaits_primary && !switch_sample.hide_live_canvas
+        && switch_sample.hero_opacity <= POLICY_RAIL_REVEAL_HERO_OPACITY;
+    let rail_covering = on_gallery || state.gallery_open.is_some() || (switch_sample.active && !reveal_uncovers_rails)
         || launch.is_some() || (theme.uses_glass() && !state.glass_ready);
     let rail_ready = on_canvas && !rail_covering && switch_sample.target == ctk::ScreenTarget::Primary;
     motion_settled |= state.phone.rail_reveal.sync(rail_covering, rail_ready, now_ns, reduced || !is_phone, CAPY_METRICS.motion.popup());
