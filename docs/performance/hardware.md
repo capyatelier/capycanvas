@@ -32,6 +32,11 @@ reachable.
 The XP-Pen Magic Note Pad (MNP1095: MT8781, 6 GB, 1200 × 1920, Android 15)
 has the mid tier's SoC and CPU and counts as mid tier.
 
+The Lenovo Idea Tab (TB336FU: MT8755 with 2 × Cortex-A76 2.6 GHz + 6 × A55
+2.0 GHz, Mali-G57 MC2, 4 GB, 1600 × 2560 at 90 Hz, Android 16) counts as low
+tier. It has the mid tier's GPU, but less RAM than the low tier reference and
+a 4.1 MP panel to fill.
+
 **How to place your hardware in a tier:**
 
 - **Compare memory bandwidth and GPU throughput first.** Large brushes,

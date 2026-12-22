@@ -30,6 +30,7 @@ TABLETS = {
     "KP1202": ("huion", "mid"),
     "SM_N970U1": ("note10", "high"),
     "T8": ("rubens_t8", "low"),
+    "TB336FU": ("idea_tab", "low"),
 }
 TIERS = ("low", "mid", "high", "top")
 AUTOMATION_HINT = ("UI tests failed. If the log says 'Timed out while enabling automation mode', unlock the device and "

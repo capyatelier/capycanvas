@@ -20,6 +20,7 @@ without disturbing anyone else. Shared machine resources are in
 | `sm_t878u` | Samsung Galaxy Tab S7 (SM-T878U) | Optional High tier reference; Android 13 without shared presentation | Adreno 650 |
 | `note10` | Samsung Galaxy Note10 phone (SM-N970U1), Android 12 | High tier, Snapdragon 855; phone layout testing | Adreno 640 |
 | `rubens_t8` | Frunsi RubensTab T8, Android 13 | Low tier, below its reference: MediaTek MT8183, 4 GB RAM, 800 × 1280 | Mali-G72 MP3 |
+| `idea_tab` | Lenovo Idea Tab (TB336FU), Android 16 | Low tier, not its reference: MediaTek MT8755, 4 GB RAM, 1600 × 2560 at 90 Hz | Mali-G57 MC2 |
 
 [Tier hardware](../performance/hardware.md) has the full specifications.
 Device quirks that affect tests:
