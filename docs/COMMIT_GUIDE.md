@@ -70,6 +70,16 @@ work. There are no long-lived port or feature branches.
   did not write. Never use a bare `git stash`; the stash is shared by every
   worktree.
 
+Check your commits with `python3 tools/landing/check.py run --affected`, then
+land them with `check.py land`. It rebases onto `origin/main`, reruns the suites
+of packages that both the new upstream commits and your branch reach, along with
+workspace clippy and the Wasm and Apple checks, repeats when `main` moves again,
+and prints the `git push` command. Land a large change in slices as each part
+passes rather than as one branch that must keep catching up with `main`. A GPU
+suite that already fails on `main` on one machine, such as `layer-render-wgpu`
+on Metal, is compared with that machine's `check.py baseline` file, kept outside
+the repository and passed with `--baseline`; only failures missing from it fail.
+
 ## Hooks and attribution
 
 Do not attribute commits to AI assistants or coding agents with `Co-Authored-By`

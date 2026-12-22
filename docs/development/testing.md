@@ -346,6 +346,7 @@ also records strokes in the headless app and replays them.
 These fail on `main` independently of your change. Don't chase them unless they
 are your task, keep their assertions, deadlines and bounds, and remove an entry
 when you fix it. A commit names an unmodified build that reproduces the failure.
+A machine's full list for a suite comes from `python3 tools/landing/check.py baseline`.
 
 - NVIDIA RTX PRO 6000 Blackwell Max-Q (`4369bc4dee`):
   `a_navigator_following_a_contact_matches_one_that_reduces_the_whole_window_at_every_refresh`
