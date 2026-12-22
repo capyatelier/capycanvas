@@ -338,24 +338,25 @@ impl DockTabBar<'_, (), &str> {
 }
 
 impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
-    pub fn paint<T: PartialEq + Hash, O, Th: TabBarCatalog<Class = C>>(
+    pub fn paint<T: PartialEq + Hash, O: Clone + PartialEq + Hash, Th: TabBarCatalog<Class = C>>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
-        make_tab_hit: impl FnMut(usize) -> T,
-        drag_hit: T, grip_hit: T,
+        owner: O,
+        hits: (impl FnMut(usize) -> T, T, T),
     ) -> DockTabAllocation {
-        self.paint_with_icons(ctx, theme, make_tab_hit, drag_hit, grip_hit, |ctx, icon, rect, tint, _| {
+        self.paint_with_icons(ctx, theme, owner, hits, |ctx, icon, rect, tint, _| {
             ctx.declare(rect).icon(icon, tint, Some(rect.width)).finish();
         })
     }
 }
 
 impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
-    pub fn paint_with_icons<T: PartialEq + Hash, O, Th: TabBarCatalog<Class = C>>(
-        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, mut make_tab_hit: impl FnMut(usize) -> T,
-        drag_hit: T, grip_hit: T, paint_icon: impl Fn(&mut PaintCtx<'_, T, O>, I, Rect, Color, Interaction),
+    pub fn paint_with_icons<T: PartialEq + Hash, O: Clone + PartialEq + Hash, Th: TabBarCatalog<Class = C>>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, owner: O, hits: (impl FnMut(usize) -> T, T, T),
+        paint_icon: impl Fn(&mut PaintCtx<'_, T, O>, I, Rect, Color, Interaction),
     ) -> DockTabAllocation {
+        let (mut make_tab_hit, drag_hit, grip_hit) = hits;
         let base = theme.tab_bar_measure_style(self.class, ctx.tone);
         let grip_slot_w = self.grip_size[0].clamp(0.0, self.rect.width.max(0.0));
         let grip_height = self.grip_size[1].clamp(0.0, self.rect.height.max(0.0));
@@ -416,7 +417,7 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
         let grip_cursor = if self.dragging { CursorIcon::Grabbing } else { CursorIcon::Grab };
 
         let active_style = active_paint_r.and_then(|_| prepared.iter().find(|entry| self.items[entry.idx].active)).map(|active| {
-            let state = ctx.interaction_for(&active.hit, self.focus_nodes.get(active.idx).copied()).with(Interaction::SELECTED, true);
+            let state = ctx.interaction_for_owned(&owner, &active.hit, self.focus_nodes.get(active.idx).copied()).with(Interaction::SELECTED, true);
             theme.tab_bar_style(self.class, ctx.tone, state)
         });
         match active_paint_r.zip(active_style) {
@@ -482,7 +483,7 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                         if item.active || entry.draw_r.expand(foot[0].max(foot[1])).intersect(visible).is_empty() {
                             continue;
                         }
-                        let state = ctx.interaction_for(&entry.hit, self.focus_nodes.get(entry.idx).copied())
+                        let state = ctx.interaction_for_owned(&owner, &entry.hit, self.focus_nodes.get(entry.idx).copied())
                             .with(Interaction::SELECTED, false);
                         let style = theme.tab_bar_style(self.class, ctx.tone, state);
                         let hover_glass = ContrastFill::over_canvas(style.tab_contrast, self.glass_mode);
@@ -543,7 +544,7 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
             }
             if let Some(entry) = active {
                 let item = &self.items[entry.idx];
-                let state = ctx.interaction_for(&entry.hit, self.focus_nodes.get(entry.idx).copied()).with(Interaction::SELECTED, true);
+                let state = ctx.interaction_for_owned(&owner, &entry.hit, self.focus_nodes.get(entry.idx).copied()).with(Interaction::SELECTED, true);
                 let style = theme.tab_bar_style(self.class, ctx.tone, state);
                 ctx.with_clip(tabs_clip_r, Radii::ZERO, |ctx| {
                     if !entry.dragged && let Some(ring) = style.focus_ring {
@@ -554,9 +555,11 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                     paint_content(ctx, item, entry.draw_r, &style, state);
                 });
             }
-            for entry in prepared {
-                if !entry.hit_r.is_empty() { ctx.hit_cursor(entry.hit_r, tab_cursor, entry.hit); }
-            }
+            ctx.with_hit_owner(owner.clone(), |ctx| {
+                for entry in prepared {
+                    if !entry.hit_r.is_empty() { ctx.hit_cursor(entry.hit_r, tab_cursor, entry.hit); }
+                }
+            });
 
             self.grip_icon.paint(ctx, grip, self.grip_color.unwrap_or(base.grip_dot_color), false);
         });
@@ -568,8 +571,10 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
             (self.rect.max_x() - grip_x).max(grip_slot_w),
             self.rect.height,
         );
-        ctx.hit_cursor(drag_region, grip_cursor, drag_hit);
-        ctx.hit_cursor(grip, grip_cursor, grip_hit);
+        ctx.with_hit_owner(owner, |ctx| {
+            ctx.hit_cursor(drag_region, grip_cursor, drag_hit);
+            ctx.hit_cursor(grip, grip_cursor, grip_hit);
+        });
         DockTabAllocation { clip: tabs_clip_r, tabs: tab_rects, grip, scroll_max, scroll_offset }
     }
 }
@@ -756,7 +761,7 @@ mod tests {
             items: &items,
             focus_nodes: &[],
         }
-        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, 98u32, 99u32);
+        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, 98u32, 99u32));
         let grip_r = allocation.grip;
 
         assert_eq!(allocation.tabs.len(), 3);
@@ -851,7 +856,7 @@ mod tests {
                 grip_color: None, glass_mode, dragging: false,
                 scroll_offset, items: &items, focus_nodes: &[],
             }
-            .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, 98u32, 99u32);
+            .paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, 98u32, 99u32));
             builder
         };
         let glass = |builder: &SubtreeBuilder<u32, u32>| -> Vec<_> {
@@ -908,7 +913,7 @@ mod tests {
             top_radius: 18., foot_radius: TAB_FOOT_RADIUS, grip_size: [20., 24.],
             grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
             grip_color: None, glass_mode: GlassMode::CanvasBlur, dragging: true, scroll_offset: 0., items: &items, focus_nodes: &[],
-        }.paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, 98, 99);
+        }.paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, 98, 99));
         let xf = ctk_scene::TransformTree::new();
         let visible = |label: &str, x| builder.list.commands.iter().any(|cmd| {
             let ctk_scene::DrawCmd::TextRun(run) = cmd else { return false };
@@ -968,7 +973,7 @@ mod tests {
             items: &items,
             focus_nodes: &[],
         }
-        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, 98u32, 99u32);
+        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, 0u32, (|i| i as u32, 98u32, 99u32));
         let grip_r = allocation.grip;
 
         assert_eq!(allocation.visible_tab(0).unwrap().width, 110.0);
@@ -997,5 +1002,98 @@ mod tests {
         reduced.set_target(1u32, 80.0, 1_000_000, true, slide);
         assert!(!reduced.is_active(1_000_000));
         assert_eq!(reduced.sample(&1u32, 0.0, 1_000_000), 80.0);
+    }
+
+    #[test]
+    fn dock_tab_bar_binds_hits_and_interaction_reads_to_strip_owner_and_builder_catches_mismatch() {
+        let theme = DefaultTheme::dark();
+        let items = [
+            DockTabItem {
+                natural_w: 90.0,
+                label: "Layers",
+                icon: "layers-symbolic",
+                icon_size: 16.0,
+                active: true,
+                show_icon: true,
+                show_name: true,
+                hover_bottom: [0, 0],
+                preview_dx: 0.0,
+                dragged_x_w: None,
+            },
+            DockTabItem {
+                natural_w: 90.0,
+                label: "Color",
+                icon: "color-symbolic",
+                icon_size: 16.0,
+                active: false,
+                show_icon: true,
+                show_name: true,
+                hover_bottom: [0, 0],
+                preview_dx: 0.0,
+                dragged_x_w: None,
+            },
+        ];
+        let snap = crate::InteractionSnapshot { hovered: Some((7u32, 1u32)), ..crate::InteractionSnapshot::empty() };
+        let mut builder: SubtreeBuilder<u32, u32> =
+            SubtreeBuilder::new([220.0, 36.0], 1.0, false, snap, ctk_scene::CornerCurve::SQUIRCLE);
+        {
+            let mut ctx = PaintCtx::from_builder(&mut builder);
+            DockTabBar {
+                class: DefaultTabBarClass::Dock,
+                rect: Rect::new(0.0, 0.0, 220.0, 36.0),
+                radii: Radii::uniform(18.0),
+                top_radius: 18.0,
+                foot_radius: TAB_FOOT_RADIUS,
+                grip_size: [20.0, 24.0],
+                grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
+                grip_color: None,
+                glass_mode: GlassMode::CanvasBlur,
+                dragging: false,
+                scroll_offset: 0.0,
+                items: &items,
+                focus_nodes: &[],
+            }
+            .paint(&mut ctx, &theme, 7u32, (|i| i as u32, 98u32, 99u32));
+            ctx.stamp_owner(99u32);
+        }
+        assert_eq!(builder.mismatched_interaction_hit(&7u32), None);
+        let subtree = builder.finish_owned(1, 7u32);
+        assert!(subtree.target_uses_interaction(&7u32, &7u32, &1u32));
+        assert!(!subtree.target_uses_interaction(&7u32, &99u32, &1u32));
+
+        let mut mismatch: SubtreeBuilder<u32, u32> =
+            SubtreeBuilder::new([100.0, 36.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
+        {
+            let mut ctx = PaintCtx::from_builder(&mut mismatch);
+            let _ = ctx.interaction_for(&5u32, None);
+            ctx.hit_unconditional(Rect::new(0.0, 0.0, 40.0, 36.0), 5u32);
+            ctx.stamp_owner(99u32);
+        }
+        assert_eq!(mismatch.mismatched_interaction_hit(&7u32), Some(0));
+
+        let mut owned_mismatch: SubtreeBuilder<u32, u32> =
+            SubtreeBuilder::new([100.0, 36.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
+        {
+            let mut ctx = PaintCtx::from_builder(&mut owned_mismatch);
+            let _ = ctx.interaction_for_owned(&7u32, &5u32, None);
+            ctx.hit_unconditional(Rect::new(0.0, 0.0, 40.0, 36.0), 5u32);
+            ctx.stamp_owner(99u32);
+        }
+        assert_eq!(owned_mismatch.mismatched_interaction_hit(&7u32), Some(0));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "different owner")]
+    fn subtree_finalization_panics_when_interaction_read_and_hit_owner_disagree() {
+        let mut builder: SubtreeBuilder<u32, u32> =
+            SubtreeBuilder::new([100.0, 36.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
+        {
+            let mut ctx = PaintCtx::from_builder(&mut builder);
+            let _ = ctx.interaction_for(&5u32, None);
+            ctx.hit_unconditional(Rect::new(0.0, 0.0, 40.0, 36.0), 5u32);
+            ctx.stamp_owner(99u32);
+        }
+        let _ = builder.finish_owned(1, 7u32);
     }
 }

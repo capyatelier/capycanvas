@@ -336,7 +336,7 @@ pub struct SubtreeBuilder<T, O> {
     pub(crate) surfaces: Vec<PaintedSurface>,
     pub scrolls: ScrollTree,
     pub hits: HitRegistry<T>,
-    hit_owners: Vec<O>,
+    hit_owners: Vec<Option<O>>,
     pub(crate) overlays: Vec<PaintOverlay>,
     pub(crate) transient: Option<ctk_scene::NonmodalTransient>,
     pub(crate) popup_triggers: Vec<crate::PopupTrigger>,
@@ -353,6 +353,7 @@ pub struct SubtreeBuilder<T, O> {
     focus_entries: Vec<(FocusEntry, Option<O>)>,
     modal: Option<ModalFocus>,
     interactive_targets: Vec<u64>,
+    interaction_read_targets: Vec<u64>,
     declares_a11y: bool,
     used_interaction: bool,
     pub content_damage_base: Vec<Rect>,
@@ -378,6 +379,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
             interactive_targets: Vec::new(),
+            interaction_read_targets: Vec::new(),
             declares_a11y, used_interaction: false, content_damage_base: Vec::new(),
             root_transform: None, base_rect: Rect::ZERO, elevated: false,
         }
@@ -399,6 +401,10 @@ impl<T, O> SubtreeBuilder<T, O> {
         if !self.interactive_targets.contains(&tok) {
             self.interactive_targets.push(tok);
         }
+        let target_hash = crate::hash_key(target);
+        if !self.interaction_read_targets.contains(&target_hash) {
+            self.interaction_read_targets.push(target_hash);
+        }
         self.interaction.for_target(target, node)
     }
 
@@ -413,6 +419,10 @@ impl<T, O> SubtreeBuilder<T, O> {
         let tok = crate::hash_key((1u8, owner, target));
         if !self.interactive_targets.contains(&tok) {
             self.interactive_targets.push(tok);
+        }
+        let target_hash = crate::hash_key(target);
+        if !self.interaction_read_targets.contains(&target_hash) {
+            self.interaction_read_targets.push(target_hash);
         }
         self.interaction.for_owned_target(owner, target, node)
     }
@@ -513,24 +523,67 @@ impl<T, O> SubtreeBuilder<T, O> {
     where
         O: Clone,
     {
+        self.stamp_owner_from(0, owner);
+    }
+
+    pub(crate) fn stamp_owner_from(&mut self, start: usize, owner: O)
+    where
+        O: Clone,
+    {
         if self.hits.len() > self.hit_owners.len() {
-            self.hit_owners.resize(self.hits.len(), owner);
+            self.hit_owners.resize_with(self.hits.len(), || None);
+        }
+        for slot in &mut self.hit_owners[start.min(self.hits.len())..self.hits.len()] {
+            if slot.is_none() {
+                *slot = Some(owner.clone());
+            }
         }
     }
 
     pub fn stamp_hit_owners(&mut self, owner: impl Fn(&T) -> O) {
         let current_len = self.hits.len();
-        if current_len <= self.hit_owners.len() { return; }
-        let entries: Vec<O> = self.hits.iter().skip(self.hit_owners.len())
-            .map(|(_, target)| owner(target))
+        if current_len > self.hit_owners.len() {
+            self.hit_owners.resize_with(current_len, || None);
+        }
+        let targets: Vec<Option<O>> = self.hits.iter().zip(&self.hit_owners)
+            .map(|((_, target), slot)| slot.is_none().then(|| owner(target)))
             .collect();
-        self.hit_owners.extend(entries);
+        for (slot, next) in self.hit_owners.iter_mut().zip(targets) {
+            if let Some(next) = next {
+                *slot = Some(next);
+            }
+        }
+    }
+
+    pub(crate) fn mismatched_interaction_hit(&self, default_owner: &O) -> Option<usize>
+    where
+        O: PartialEq + std::hash::Hash,
+        T: std::hash::Hash,
+    {
+        if self.interaction_read_targets.is_empty() {
+            return None;
+        }
+        for (index, (_, target)) in self.hits.iter().enumerate() {
+            if !self.interaction_read_targets.contains(&crate::hash_key(target)) {
+                continue;
+            }
+            let owner = self.hit_owners.get(index).and_then(Option::as_ref).unwrap_or(default_owner);
+            if !targets_match_interaction(&self.interactive_targets, default_owner, owner, target) {
+                return Some(index);
+            }
+        }
+        None
     }
 
     pub(crate) fn finish_owned(mut self, revision: u64, default_owner: O) -> RetainedSubtree<T, O>
     where
-        O: Clone + PartialEq,
+        O: Clone + PartialEq + std::hash::Hash,
+        T: std::hash::Hash,
     {
+        debug_assert!(
+            self.mismatched_interaction_hit(&default_owner).is_none(),
+            "hit target read interaction under a different owner than its stamped hit owner"
+        );
         self.stamp_owner(default_owner);
         let (root_transform, base_rect, elevated) =
             (self.root_transform, self.base_rect, self.elevated);
@@ -555,8 +608,9 @@ impl<T, O> SubtreeBuilder<T, O> {
     where
         O: Clone + PartialEq,
     {
+        let hit_owners: Vec<O> = self.hit_owners.into_iter().map(|owner| owner.expect("hit owner stamped before finalization")).collect();
         let mut distinct_hit_owners = Vec::new();
-        for owner in &self.hit_owners {
+        for owner in &hit_owners {
             if !distinct_hit_owners.contains(owner) {
                 distinct_hit_owners.push(owner.clone());
             }
@@ -570,7 +624,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             declared_live_translations: self.declared_live_translations,
             declared_opacities: self.declared_opacities,
             hits: self.hits.drain_entries(),
-            hit_owners: self.hit_owners, overlays: self.overlays, transient: self.transient, popup_triggers: self.popup_triggers, pen_surfaces: self.pen_surfaces, distinct_hit_owners,
+            hit_owners, overlays: self.overlays, transient: self.transient, popup_triggers: self.popup_triggers, pen_surfaces: self.pen_surfaces, distinct_hit_owners,
             a11y_nodes: self.a11y_nodes, a11y_focus: self.a11y_focus,
             focus_entries: self.focus_entries, modal: self.modal,
             interactive_targets: self.interactive_targets,
@@ -731,14 +785,7 @@ impl<T, O> RetainedSubtree<T, O> {
         O: PartialEq + std::hash::Hash,
         T: std::hash::Hash,
     {
-        if !self.used_interaction {
-            return false;
-        }
-        let owned_tok = crate::hash_key((1u8, owner, target));
-        if self.interactive_targets.contains(&owned_tok) {
-            return true;
-        }
-        cache_key == owner && self.interactive_targets.contains(&crate::hash_key((0u8, target)))
+        self.used_interaction && targets_match_interaction(&self.interactive_targets, cache_key, owner, target)
     }
 
     pub fn modal(&self) -> Option<ModalFocus> { self.modal }
@@ -933,6 +980,14 @@ impl<T, O> RetainedSubtree<T, O> {
         };
         target.hits.splice_entries(&self.hits[hits.clone()], &self.hit_owners[hits.clone()], parent_index, translation, offsets.scroll, fallback_owner);
     }
+}
+
+fn targets_match_interaction<O: PartialEq + std::hash::Hash, T: std::hash::Hash>(
+    interactive_targets: &[u64], cache_key: &O, owner: &O, target: &T,
+) -> bool {
+    let owned_tok = crate::hash_key((1u8, owner, target));
+    interactive_targets.contains(&owned_tok)
+        || (cache_key == owner && interactive_targets.contains(&crate::hash_key((0u8, target))))
 }
 
 fn rebase_draw_cmd(cmd: &DrawCmd, offsets: SpliceOffsets) -> DrawCmd {

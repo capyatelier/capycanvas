@@ -109,29 +109,28 @@ pub struct DockTabFrame<'a> {
     pub reduced_motion: bool,
 }
 
-pub struct DockTabNodes<F, O> {
+pub struct DockTabNodes<F> {
     pub parent: NodeId,
     pub grip: Option<(NodeId, u32)>,
     pub list: NodeId,
     pub node_for: F,
-    pub owner: O,
 }
 
 pub fn paint_dock_tabs<O: Copy + Eq + std::hash::Hash>(
     slides: &mut TabSlideTracker<Panel>, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, frame: DockTabFrame<'_>, scroll_offset: f32,
-    nodes: Option<DockTabNodes<impl Fn(Panel) -> NodeId, O>>,
-    hits: (impl FnMut(usize) -> LocalHit, LocalHit, LocalHit),
+    nodes: Option<DockTabNodes<impl Fn(Panel) -> NodeId>>,
+    binding: (O, impl FnMut(usize) -> LocalHit, LocalHit, LocalHit),
 ) -> DockTabAllocation {
-    let (mut tab_hit, drag_hit, grip_hit) = hits;
+    let (owner, mut tab_hit, drag_hit, grip_hit) = binding;
     let items = dock_tab_items(ctx, theme, &frame, slides);
     let mut tab_hits = Vec::with_capacity(items.len());
     let focus_nodes: Vec<NodeId> = nodes.as_ref().filter(|_| ctx.interactive).map_or_else(Vec::new, |nodes| frame.panels.iter().map(|panel| (nodes.node_for)(*panel)).collect());
-    let allocation = dock_tab_bar(theme, &frame, &items, scroll_offset, &focus_nodes).paint_with_icons(ctx, theme, |index| { let hit = tab_hit(index); tab_hits.push(hit); hit }, drag_hit, grip_hit,
+    let allocation = dock_tab_bar(theme, &frame, &items, scroll_offset, &focus_nodes).paint_with_icons(ctx, theme, owner, (|index| { let hit = tab_hit(index); tab_hits.push(hit); hit }, drag_hit, grip_hit),
             |ctx, icon, bounds, tint, state| icon.paint_at(ctx, theme, bounds, tint, state));
-    if let Some(nodes) = &nodes && ctx.interactive {
+    if nodes.is_some() && ctx.interactive {
         for (index, hit) in tab_hits.iter().enumerate() {
             if allocation.visible_tab(index).is_some_and(|bounds| !bounds.is_empty()) {
-                MountedFocus::Button.register(ctx, nodes.owner, *hit, focus_nodes[index]);
+                MountedFocus::Button.register(ctx, owner, *hit, focus_nodes[index]);
             }
         }
     }

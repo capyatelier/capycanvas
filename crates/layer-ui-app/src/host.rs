@@ -2477,7 +2477,8 @@ impl WorkspaceHost {
         let workspace_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.layout.workspace_id != next.layout.workspace_id);
         let toolbar_context_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.brush.toolbar_context != next.brush.toolbar_context);
         let captured = self.components.captured_owner();
-        let cancel_workspace = workspace_changed && (self.components.has_mounted_contact() || matches!(captured, Some(ComponentKey::Workspace)));
+        let cancel_workspace = workspace_changed && (self.components.has_mounted_contact()
+            || matches!(captured, Some(ComponentKey::Workspace | ComponentKey::Group(..) | ComponentKey::Drawer(..))));
         let cancel_toolbar = toolbar_context_changed && (
             captured.and_then(|key| self.components.mount_id(&key))
                 .is_some_and(|mount| self.state.panels.has_toolbar_contact(mount))

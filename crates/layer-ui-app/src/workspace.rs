@@ -938,11 +938,9 @@ pub(crate) fn paint_mounted_tabs(tabs: &mut MountedDockTabStrip, state: &HostSta
     let nodes = accessible.then_some(DockTabNodes {
         parent, grip: grip_node.then_some((NodeId(a11y::GROUP_GRIP_BASE + u64::from(group)), group)),
         list: NodeId(a11y::PANEL_TABLIST_OFFSET + u64::from(group)), node_for: |panel| a11y::panel_tab_node_id(group, panel),
-        owner: surface.key,
     });
     tabs.paint(out, theme, frame, DockTabInput { group, previous: previous_tabs(state).map(Arc::as_ref), scroll: &state.workspace.tabs }, nodes,
-        (|index| surface.register(WorkspacePart::PanelTab { group, panel: frame.panels[index], index, transform_id: surface.tx }), drag, grip));
-    out.stamp_owner(ComponentKey::Workspace);
+        (surface.key, |index| surface.register(WorkspacePart::PanelTab { group, panel: frame.panels[index], index, transform_id: surface.tx }), drag, grip));
 }
 
 #[derive(Default)]
@@ -3257,5 +3255,198 @@ mod tests {
         host.build_scene(vp, 1.0, Some(false), 2);
         assert!(host.latest_layout().content_revision(near_layers).is_some(), "navigating finger keeps 36 dp canvas reach");
         assert_eq!(host.latest_layout().content_revision([772., 90.]), None, "top toolbar band remains fixed even when navigating");
+    }
+
+    #[test]
+    fn inactive_dock_and_drawer_tabs_invalidate_hover_honoring_needs_rebuild_and_support_a11y_selection() {
+        use super::WorkspacePart;
+        use ctk_scene::Rect;
+        use layer_ui::CustomizationAction;
+        let vp = [1600.0, 1000.0];
+        let has_hover_glass = |scene: &crate::BuiltScene, tx: ctk_scene::TransformId, tab_rect: Rect| {
+            scene.scene.display_list.commands.iter().any(|cmd| matches!(
+                *cmd,
+                DrawCmd::GlassPanel { rect, tint, transform, contrast: Some(contrast), .. }
+                    if transform == tx && rect == tab_rect && contrast.step.is_some() && tint[3] > 0.0
+            ))
+        };
+
+        for dark in [false, true] {
+            let mut session = make_session();
+            let mut host = WorkspaceHost::new();
+            host.set_reduced_motion(true);
+            host.set_accessibility_active(true);
+            let initial = snap(&mut session, None, 1);
+            host.update_snapshot(initial.clone(), 0);
+            let mut seq = 1u64;
+            let mut scene = host.build_scene(vp, 1.0, Some(dark), 0);
+            host.record_submitted_scene(seq);
+            host.ack_scene_presented(seq);
+
+            let resolved = host.resolved_layout().unwrap();
+            let canvas_pt = [
+                resolved.work_area.x + resolved.work_area.width * 0.5,
+                resolved.work_area.y + resolved.work_area.height * 0.5,
+            ];
+            let multi = resolved.groups.iter().find(|g| g.tabs_visible && g.panels.len() > 1).unwrap().clone();
+            let tx = host.latest_layout().group_grip_transform(multi.id).unwrap();
+            let inactive = multi.panels.iter().copied().find(|&p| p != multi.active).unwrap();
+            let tab_rect = host.target_rect(TargetQuery::Tab(inactive)).unwrap();
+            let tab_pt = [tab_rect.x + tab_rect.width * 0.5, tab_rect.y + tab_rect.height * 0.5];
+
+            let over_canvas = host.pointer_hover(Some(canvas_pt), 10_000_000);
+            if over_canvas.needs_rebuild {
+                seq += 1;
+                scene = host.build_scene(vp, 1.0, Some(dark), 10_000_000);
+                host.record_submitted_scene(seq);
+                host.ack_scene_presented(seq);
+            }
+            assert!(!has_hover_glass(&scene, tx, tab_rect), "dark={dark}: rest dock tab has no hover glass");
+
+            let enter = host.pointer_hover(Some(tab_pt), 20_000_000);
+            assert!(enter.needs_rebuild, "dark={dark}: canvas -> inactive dock tab must request rebuild");
+            seq += 1;
+            scene = host.build_scene(vp, 1.0, Some(dark), 20_000_000);
+            host.record_submitted_scene(seq);
+            host.ack_scene_presented(seq);
+            assert!(has_hover_glass(&scene, tx, tab_rect), "dark={dark}: hovered inactive dock tab paints hover glass");
+
+            let leave = host.pointer_hover(Some(canvas_pt), 30_000_000);
+            assert!(leave.needs_rebuild, "dark={dark}: inactive dock tab -> canvas must request rebuild");
+            seq += 1;
+            scene = host.build_scene(vp, 1.0, Some(dark), 30_000_000);
+            host.record_submitted_scene(seq);
+            host.ack_scene_presented(seq);
+            assert!(!has_hover_glass(&scene, tx, tab_rect), "dark={dark}: leaving dock tab clears hover glass");
+
+            let active_rect = host.target_rect(TargetQuery::Tab(multi.active)).unwrap();
+            let active_pt = [active_rect.x + active_rect.width * 0.5, active_rect.y + active_rect.height * 0.5];
+            let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, active_pt, vp, 40_000_000);
+            if down.needs_rebuild {
+                seq += 1;
+                let _ = host.build_scene(vp, 1.0, Some(dark), 40_000_000);
+                host.record_submitted_scene(seq);
+                host.ack_scene_presented(seq);
+            }
+            let up_over_tab = host.pointer_event(ContactPhase::Up, PointerButton::Primary, tab_pt, vp, 50_000_000);
+            if up_over_tab.needs_rebuild {
+                seq += 1;
+                let _ = host.build_scene(vp, 1.0, Some(dark), 50_000_000);
+                host.record_submitted_scene(seq);
+                host.ack_scene_presented(seq);
+            }
+            let reconciled = host.presented_hover(
+                Some((tab_pt, ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, ctk::KeyModifiers::default())),
+                55_000_000,
+            );
+            assert!(reconciled.needs_rebuild, "dark={dark}: presented hover over inactive dock tab after release must request rebuild");
+            seq += 1;
+            scene = host.build_scene(vp, 1.0, Some(dark), 55_000_000);
+            host.record_submitted_scene(seq);
+            host.ack_scene_presented(seq);
+            assert!(has_hover_glass(&scene, tx, tab_rect), "dark={dark}: releasing over inactive dock tab hovers it");
+
+            let tab_node = super::a11y::panel_tab_node_id(multi.id, inactive);
+            let select = host.apply_accessibility_action(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: tab_node,
+                data: None,
+            }, 60_000_000);
+            assert!(select.ui_actions().any(|a| *a == UiAction::SelectPanelTab { group: multi.id, panel: inactive }),
+                "dark={dark}: accessible Click selects inactive dock tab");
+
+            let press_tab = host.pointer_event(ContactPhase::Down, PointerButton::Primary, tab_pt, vp, 70_000_000);
+            assert!(press_tab.consumed && host.has_pointer_capture());
+            let mut switched = (*initial).clone();
+            let layout = std::sync::Arc::make_mut(&mut switched.layout);
+            layout.workspace_id = Some(format!("{}-next", layout.workspace_id.as_deref().unwrap_or("")));
+            host.update_snapshot(std::sync::Arc::new(switched), 80_000_000);
+            assert!(!host.has_pointer_capture(), "dark={dark}: switching workspace cancels captured dock tab");
+        }
+
+        let mut session = make_session();
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(true);
+        host.set_accessibility_active(true);
+        let init_snap = snap(&mut session, None, 1);
+        host.update_snapshot(init_snap.clone(), 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+        let multi = host.resolved_layout().unwrap().groups.iter()
+            .find(|g| g.tabs_visible && g.panels.len() >= 2).cloned().unwrap();
+        let (first_panel, second_panel) = (multi.panels[0], multi.panels[1]);
+        let before_cols = session.state().workspace.layout.collapsed.len();
+        session.dispatch(UiAction::Customize {
+            action: CustomizationAction::SetColumnCollapsed { group: multi.id, collapsed: true },
+        }).unwrap();
+        let col_id = session.state().workspace.layout.collapsed[before_cols].root;
+        session.dispatch(UiAction::Customize {
+            action: CustomizationAction::SetColumnDrawers { column: col_id, drawers: true },
+        }).unwrap();
+        session.dispatch(UiAction::Customize {
+            action: CustomizationAction::ToggleColumnDrawer { group: multi.id, panel: first_panel },
+        }).unwrap();
+        let opened = snap(&mut session, Some(&init_snap), 2);
+        session.dispatch(crate::drawers::measure_column_drawers_action(&opened, vp)).unwrap();
+        let s0 = snap(&mut session, Some(&opened), 3);
+        host.update_snapshot(s0, 10_000_000);
+        let mut seq = 1u64;
+        let mut scene = host.build_scene(vp, 1.0, Some(true), 400_000_000);
+        host.record_submitted_scene(seq);
+        host.ack_scene_presented(seq);
+
+        let resolved = host.resolved_layout().unwrap();
+        let canvas_pt = [
+            resolved.work_area.x + resolved.work_area.width * 0.5,
+            resolved.work_area.y + resolved.work_area.height * 0.5,
+        ];
+        let (tab_rect, tx) = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.workspace(*h) {
+            Some(WorkspacePart::PanelTab { group, panel, transform_id, .. }) if group == multi.id && panel == second_panel => Some((*r, transform_id)),
+            _ => None,
+        }).expect("inactive drawer tab hit");
+        let tab_pt = [tab_rect.x + tab_rect.width * 0.5, tab_rect.y + tab_rect.height * 0.5];
+
+        let has_drawer_hover_fill = |scene: &crate::BuiltScene, tx: ctk_scene::TransformId, tab_rect: Rect| {
+            scene.scene.display_list.commands.iter().any(|cmd| matches!(
+                *cmd,
+                DrawCmd::QuadSdf { rect, fill, transform, .. }
+                    if transform == tx && rect == tab_rect && fill[3] > 0.0
+            ))
+        };
+
+        let over_canvas = host.pointer_hover(Some(canvas_pt), 410_000_000);
+        if over_canvas.needs_rebuild {
+            seq += 1;
+            scene = host.build_scene(vp, 1.0, Some(true), 410_000_000);
+            host.record_submitted_scene(seq);
+            host.ack_scene_presented(seq);
+        }
+        assert!(!has_drawer_hover_fill(&scene, tx, tab_rect), "rest drawer tab has no hover fill");
+
+        let enter = host.pointer_hover(Some(tab_pt), 420_000_000);
+        assert!(enter.needs_rebuild, "canvas -> inactive drawer tab must request rebuild");
+        seq += 1;
+        scene = host.build_scene(vp, 1.0, Some(true), 420_000_000);
+        host.record_submitted_scene(seq);
+        host.ack_scene_presented(seq);
+        assert!(has_drawer_hover_fill(&scene, tx, tab_rect), "hovered inactive drawer tab paints hover fill");
+
+        let leave = host.pointer_hover(Some(canvas_pt), 430_000_000);
+        assert!(leave.needs_rebuild, "inactive drawer tab -> canvas must request rebuild");
+        seq += 1;
+        scene = host.build_scene(vp, 1.0, Some(true), 430_000_000);
+        host.record_submitted_scene(seq);
+        host.ack_scene_presented(seq);
+        assert!(!has_drawer_hover_fill(&scene, tx, tab_rect), "leaving drawer tab clears hover fill");
+
+        let drawer_tab_node = super::a11y::panel_tab_node_id(multi.id, second_panel);
+        let select = host.apply_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: drawer_tab_node,
+            data: None,
+        }, 440_000_000);
+        assert!(select.ui_actions().any(|a| *a == UiAction::SelectPanelTab { group: multi.id, panel: second_panel }),
+            "accessible Click selects inactive drawer tab");
     }
 }

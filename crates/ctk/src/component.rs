@@ -989,7 +989,7 @@ impl<C: Component> Components<C> {
         &mut self, ctx: &C::BuildCtx<'p>, viewport: [f32; 2], scale: f32,
         target: &mut SubtreeSpliceTarget<'_, C::Target, C::Key>,
     ) where
-        C::Target: Clone + PartialEq,
+        C::Target: Clone + PartialEq + Hash,
     {
         self.build_selected(ctx, (viewport, scale), 0, target, |_| true, |_, _, _| {});
     }
@@ -1003,7 +1003,7 @@ impl<C: Component> Components<C> {
         rebuild: impl Fn(&C::Key) -> bool,
         mut on_spliced: impl FnMut(&C, &RetainedSubtree<C::Target, C::Key>, [f32; 2]),
     ) where
-        C::Target: Clone + PartialEq,
+        C::Target: Clone + PartialEq + Hash,
     {
         self.reconcile_repaint = false;
         let prev_focused = self.focus.focused();

@@ -224,7 +224,9 @@ impl MountedButton {
         parent: ButtonParent<'_>, make_node: impl FnOnce() -> Node) -> Interaction
     {
         if !ctx.interactive { return ctx.interaction_for_owned(&owner, &self.hit, Some(self.node)); }
-        if ctx.scroll.is_some() { ctx.hit(rect, self.hit); } else { ctx.hit_unconditional(rect, self.hit); }
+        ctx.with_hit_owner(owner, |ctx| {
+            if ctx.scroll.is_some() { ctx.hit(rect, self.hit); } else { ctx.hit_unconditional(rect, self.hit); }
+        });
         self.finish_bind(ctx, owner, rect, parent, make_node)
     }
 
@@ -238,8 +240,10 @@ impl MountedButton {
         make_node: impl FnOnce() -> Node,
     ) -> Interaction {
         if !ctx.interactive { return ctx.interaction_for_owned(&owner, &self.hit, Some(self.node)); }
-        if !touch_rect.is_empty() { ctx.hit_touch_only(touch_rect, self.hit); }
-        if !non_touch_rect.is_empty() { ctx.hit_non_touch(non_touch_rect, self.hit); }
+        ctx.with_hit_owner(owner, |ctx| {
+            if !touch_rect.is_empty() { ctx.hit_touch_only(touch_rect, self.hit); }
+            if !non_touch_rect.is_empty() { ctx.hit_non_touch(non_touch_rect, self.hit); }
+        });
         self.finish_bind(ctx, owner, touch_rect, parent, make_node)
     }
 
@@ -640,6 +644,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
     pub fn record_damage(&mut self, rect: Rect) { self.out.content_damage_base.push(rect); }
     pub fn stamp_owner(&mut self, owner: O) where O: Clone { self.out.stamp_owner(owner); }
+    pub fn with_hit_owner<R>(&mut self, owner: O, f: impl FnOnce(&mut Self) -> R) -> R where O: Clone {
+        let start = self.out.hits.len();
+        let res = f(self);
+        self.out.stamp_owner_from(start, owner);
+        res
+    }
     pub fn stamp_hit_owners(&mut self, owner: impl Fn(&T) -> O) {
         self.out.stamp_hit_owners(owner);
     }
