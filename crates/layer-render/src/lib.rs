@@ -1519,8 +1519,6 @@ pub const MAX_BRUSH_STAMP_CONTACTS: usize = 192;
 pub const MAX_BRUSH_PAD_DABS: usize = 2048;
 pub const MAX_BRUSH_STAMP_SIDE: u32 = 1024;
 
-pub const WET_STRIP_GROUND_LINEAR: [f32; 4] = [0.02, 0.12, 0.85, 1.0];
-
 #[derive(Clone, Debug)]
 pub struct BrushStampRequest {
     pub style: DabStyle,
@@ -1528,7 +1526,7 @@ pub struct BrushStampRequest {
     pub bounds: layer_core::Rect,
     pub shape_strength: Option<f32>,
     pub size: [u32; 2],
-    pub colored_ground: bool,
+    pub colored_ground: Option<[f32; 4]>,
 }
 
 impl BrushStampRequest {
@@ -1549,7 +1547,7 @@ impl BrushStampRequest {
     }
 
     pub fn is_ordered_swatch_preview(&self) -> bool {
-        Self::ordered_swatch_eligible(&self.style, self.bounds, self.size, self.shape_strength, self.colored_ground)
+        Self::ordered_swatch_eligible(&self.style, self.bounds, self.size, self.shape_strength, self.colored_ground.is_some())
     }
 }
 

@@ -401,7 +401,7 @@ mod tests {
                     bounds,
                     shape_strength: (preset == DefaultBrushPreset::Eraser || brush.moves_paint_only()).then_some(1.0),
                     size: [width, height],
-                    colored_ground: false,
+                    colored_ground: None,
                 };
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
                 while !r.request_brush_stamp(req_id, &req).unwrap() {
@@ -467,7 +467,7 @@ mod tests {
             bounds: Rect { min: Point { x: 0., y: 0. }, max: Point { x: 1600., y: 320. } },
             shape_strength: None,
             size,
-            colored_ground: false,
+            colored_ground: None,
         };
         assert!(!request.style.is_stamp());
         let whole = u64::from(size[0] * size[1]) * (request.dabs.len() as u64 + 1);

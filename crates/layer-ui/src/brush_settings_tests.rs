@@ -721,13 +721,32 @@ fn the_preview_strip_asks_for_colour_when_a_second_tip_shades_dry_paint() {
         .expect("a dry stamp that paints colour");
     let mut s = pad_session(preset);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
-    assert!(!pad_request(&mut s).colored_ground, "a dry stamp keeps its coverage strip");
+    assert!(pad_request(&mut s).colored_ground.is_none(), "a dry stamp keeps its coverage strip");
     s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(Multiply as u8) }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTipImage { target: crate::TipTarget::Second, asset: layer_core::LEAF_TIP_ASSET.into() } }).unwrap();
     for (mode, colored) in [(Multiply, false), (LinearHeight, false), (Lightness, true), (Height, true), (Gloss, true), (Off, false)] {
         s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(mode as u8) }).unwrap();
-        assert_eq!(pad_request(&mut s).colored_ground, colored, "{mode:?}");
+        assert_eq!(pad_request(&mut s).colored_ground.is_some(), colored, "{mode:?}");
+        assert!(!s.state.brush_settings.as_ref().unwrap().pad_ground, "{mode:?}: dry paint lays no ground");
         assert_eq!(s.state.brush_settings.as_ref().unwrap().pad_in_color, colored, "{mode:?}: only a colour pad shows its own colours");
+    }
+}
+
+#[test]
+fn a_wet_preview_strip_lays_the_themes_secondary_grey_and_follows_theme_switches() {
+    use crate::BrushSettingsAction;
+    let preset = DefaultBrushPreset::ALL.into_iter()
+        .find(|&preset| {
+            let brush = crate::tools::defaults(crate::tools::preset(preset as u32).unwrap());
+            brush.mixes_stamp_paint() && crate::tool_settings::paints_color_for(preset as u32, &brush)
+        })
+        .expect("a stamp that mixes wet paint");
+    let mut s = pad_session(preset);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
+    assert!(s.state.brush_settings.as_ref().unwrap().pad_ground, "the strip shows its ground under wet paint");
+    for (theme, grey) in [(crate::Theme::Light, 102), (crate::Theme::Dark, 188), (crate::Theme::Light, 102)] {
+        s.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        assert_eq!(pad_request(&mut s).colored_ground, Some(crate::HexColor([grey; 3]).linear()), "{theme:?}");
     }
 }
 

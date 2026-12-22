@@ -580,6 +580,7 @@ pub struct PanelFooter<'a, I> {
 pub struct FloatingPad<'a> {
     pub texture: Option<u64>,
     pub in_color: bool,
+    pub ground: bool,
     pub erase_cutout: bool,
     pub hint: &'a str,
 }
@@ -1333,11 +1334,22 @@ fn paint_floating_pad<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme,
         let style = m.typography.caption;
         let hint_rect = pad_hint_rect(theme, area, f32::INFINITY);
         if hint_rect.width > 4.0 {
-            ctx.declare(hint_rect)
-                .text(pad.hint, style, theme.palette.secondary_text, ctk_scene::TextAlign::Start)
-                .text_truncate(ctk_scene::TextTruncate::Ellipsis)
-                .max_lines(Some(1))
-                .finish();
+            let hint = |ctx: &mut PaintCtx<'_, LocalHit, O>, ink| {
+                ctx.declare(hint_rect)
+                    .text(pad.hint, style, ink, ctk_scene::TextAlign::Start)
+                    .text_truncate(ctk_scene::TextTruncate::Ellipsis)
+                    .max_lines(Some(1))
+                    .finish();
+            };
+            if pad.ground && pad.texture.is_some() {
+                let split = area.x + area.width * 0.5;
+                let painted = Rect::new(area.x, area.y, split - area.x, area.height);
+                let clear = Rect::new(split, area.y, area.max_x() - split, area.height);
+                ctx.with_clip(painted, ctk_scene::Radii::ZERO, |ctx| hint(ctx, theme.palette.brush_pad_ground_text));
+                ctx.with_clip(clear, ctk_scene::Radii::ZERO, |ctx| hint(ctx, theme.palette.secondary_text));
+            } else {
+                hint(ctx, theme.palette.secondary_text);
+            }
         }
     }
 }

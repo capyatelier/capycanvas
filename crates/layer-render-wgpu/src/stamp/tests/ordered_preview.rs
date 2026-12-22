@@ -7,7 +7,7 @@ fn swatch(r: &mut WgpuRasterizer, id: u64, dabs: Vec<Dab>) -> layer_render::Read
         bounds: Rect::from_extent([1060, 324]),
         shape_strength: None,
         size: [264, 81],
-        colored_ground: false,
+        colored_ground: None,
         dabs,
     }, id);
     assert_eq!([image.width, image.height], [264, 81]);
@@ -140,7 +140,7 @@ fn v1_pooling_isolated_only_and_no_burn() {
         assert_eq!(style.stamp_direct_feedback(false), mode == BrushAccumulation::Gradual);
         let image = stamp_preview_readback(&mut r, BrushStampRequest {
             style, bounds: Rect::from_extent([1060, 324]), shape_strength: None,
-            size: [264, 81], colored_ground: false,
+            size: [264, 81], colored_ground: None,
             dabs: vec![make_dab([530., 162.], 80., [1.; 4], 0.5, 1.)],
         }, id);
         let a = value(&image, 132, 40)[3];
@@ -157,7 +157,7 @@ fn non_ordered_preview_still_rejects_over_dab_limit() {
     style.ordered_stamp = false;
     let err = r.request_brush_stamp(716, &BrushStampRequest {
         style, bounds: Rect::from_extent([1060, 324]), shape_strength: None,
-        size: [264, 81], colored_ground: false, dabs,
+        size: [264, 81], colored_ground: None, dabs,
     });
     assert!(matches!(err, Err(GpuRasterError::InvalidImage)), "{err:?}");
 }
@@ -172,7 +172,7 @@ fn b09_b22_b25_tile_choice_is_bounded_after_slicing() {
     dabs.push(dot(904.,72.));
     let req = BrushStampRequest {
         style:super::ordered_tip::ordered(BrushAccumulation::Flow), dabs,
-        bounds:Rect::from_extent([1060,324]), shape_strength:None, size:[264,81], colored_ground:false,
+        bounds:Rect::from_extent([1060,324]), shape_strength:None, size:[264,81], colored_ground:None,
     };
     crate::test_support::take_brush_stamp_pairs();
     stamp_preview_readback(&mut r,req.clone(),930);
@@ -198,7 +198,7 @@ fn ordered_preview_splits_one_oversized_first_dab() {
     let request = BrushStampRequest {
         style, bounds: Rect::from_extent([2048,1024]), size: [256,128],
         dabs: vec![make_dab([1024.,512.],1536.,[1.;4],0.75,1.)],
-        shape_strength: None, colored_ground: false,
+        shape_strength: None, colored_ground: None,
     };
     crate::test_support::take_brush_stamp_pairs();
     let start = crate::test_support::PassCounts::snapshot();

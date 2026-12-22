@@ -255,7 +255,7 @@ impl StampPurpose {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PadGeometry { pub size: [f32; 2], pub scale: f32, pub text: [[f32; 4]; 2] }
 impl PadGeometry {
-    pub(crate) fn stamp(self, preview: crate::BrushPreview) -> StampGeometry {
+    pub(crate) fn stamp(self, preview: crate::BrushPreview, ground: [f32; 4]) -> StampGeometry {
         let [width, height] = self.size;
         let density = (height * self.scale).max(SWATCH_FRAME[1] as f32) / height;
         let columns = ((width * density / 4.).round() as u32 * 4).clamp(4, MAX_BRUSH_STAMP_SIDE);
@@ -265,14 +265,14 @@ impl PadGeometry {
         let text = self.text.map(|[x, y, w, h]| if w > 0. && h > 0. {
             Rect { min: Point { x: x * unit, y: y * unit }, max: Point { x: (x + w) * unit, y: (y + h) * unit } }.outset(PAD_TEXT_GAP * unit)
         } else { Rect::EMPTY });
-        StampGeometry { preview, canvas: [canvas_height * width / height, canvas_height], frame: [columns, rows], text }
+        StampGeometry { preview, canvas: [canvas_height * width / height, canvas_height], frame: [columns, rows], text, ground: Some(ground) }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct StampGeometry { pub preview: crate::BrushPreview, pub canvas: [f32; 2], pub frame: [u32; 2], pub text: [Rect; 2] }
+pub(crate) struct StampGeometry { pub preview: crate::BrushPreview, pub canvas: [f32; 2], pub frame: [u32; 2], pub text: [Rect; 2], pub ground: Option<[f32; 4]> }
 impl StampGeometry {
     pub(crate) fn swatch(preview: crate::BrushPreview) -> Self {
-        Self { preview, canvas: crate::PREVIEW_CANVAS.map(|side| side as f32), frame: SWATCH_FRAME, text: [Rect::EMPTY; 2] }
+        Self { preview, canvas: crate::PREVIEW_CANVAS.map(|side| side as f32), frame: SWATCH_FRAME, text: [Rect::EMPTY; 2], ground: None }
     }
     fn bounds(self) -> Rect {
         let [width, height] = self.canvas;
@@ -420,6 +420,11 @@ pub(crate) fn shape_only(tool: Tool, brush: &BrushSnapshot) -> bool {
     tool == Tool::Eraser || brush.moves_paint_only() || crate::tools::is_retouching(tool)
 }
 
+pub(crate) fn pad_mixes_paint(tool: Tool, brush: &BrushSnapshot, preview: &crate::BrushPreview) -> bool {
+    let wet_preview = brush.options.as_deref().and_then(|o| o.preview).map_or(preview.wet_mix, |p| p.wet_mix);
+    wet_preview && brush.mixes_stamp_paint() && !shape_only(tool, brush)
+}
+
 const TAPER_PREVIEW_DIAMETER: f32 = 16.;
 const STAMP_ROWS: u32 = 192;
 
@@ -474,6 +479,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn stamp_request_for(&self, key: PreviewKey, tool: Tool) -> Result<(BrushStampRequest, f32), String> {
         let (purpose, mut brush, paper, geometry) = key;
+        let ground = geometry.as_ref().and_then(|g| g.ground);
         let tilt = if brush.contact.is_some_and(|c| c.dry.is_some()) {
             layer_core::BrushDryMedia::WRITING_TILT_RADIANS
         } else { std::f32::consts::FRAC_PI_4 };
@@ -549,7 +555,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             if matches!(purpose, StampPurpose::Swatch(_)) { 1. }
                             else { ToolbarNumericBinding::BrushStrength.field(self.state()).map_or(1., |f| f.value) }
                         });
-                        let colored_ground = matches!(purpose, StampPurpose::Pad)
+                        let colored_ground = swatch.ground.is_some()
                             && shape_strength.is_none() && resolved.previews_in_color();
                         let can_unbounded = authored.is_some() && BrushStampRequest::ordered_swatch_eligible(
                             &DabStyle::for_brush(&resolved, StrokeTool::Brush),
@@ -605,9 +611,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             StampPurpose::Taper => (1., [(STAMP_ROWS as f32 * TAPER_STAMP[0] / TAPER_STAMP[1] / 4.).round() as u32 * 4, STAMP_ROWS]),
             StampPurpose::Swatch(_) | StampPurpose::Pad => (1., swatch_frame.1),
         };
-        let colored_ground = matches!(purpose, StampPurpose::Pad)
-            && shape_strength.is_none()
-            && brush.previews_in_color();
+        let colored_ground = ground.filter(|_| shape_strength.is_none() && brush.previews_in_color());
         Ok((BrushStampRequest { style, dabs, bounds, shape_strength, size, colored_ground }, extent))
     }
 
@@ -648,7 +652,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(pad) = self.brush_pad() else { return Ok(None) };
         let context = self.state().toolbar_context();
         let preview = self.tools.preview_of(self.state().brush.preset)?;
-        let key = self.preview_key_with(StampPurpose::Pad, self.shown_brush(), Some(pad.stamp(preview)));
+        let ground = self.state().palette.brush_pad_ground().linear();
+        let key = self.preview_key_with(StampPurpose::Pad, self.shown_brush(), Some(pad.stamp(preview, ground)));
         self.stamp_for(context, key, known_request, self.state().brush.tool)
     }
 

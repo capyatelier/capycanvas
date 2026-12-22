@@ -315,6 +315,9 @@ impl LaunchColors {
     }
 }
 impl ThemePalette {
+    pub fn brush_pad_ground(self) -> HexColor {
+        self.settings_secondary
+    }
     pub fn histogram_colors(self) -> [HexColor; 4] {
         if self.text.oklab()[0] > self.panel.oklab()[0] {
             [HexColor([240,110,100]), HexColor([100,210,140]), HexColor([110,155,250]), self.text]

@@ -20378,6 +20378,52 @@ fn brush_drawer_header_search_on_both_pages_across_mouse_pen_finger_and_keyboard
 }
 
 #[test]
+fn the_wet_preview_strip_hint_takes_the_grounds_contrasting_ink_over_the_left_half_in_light_and_dark() {
+    use layer_ui_kit::components::header::overlays::FloatingPanel;
+    let viewport = [1400.0, 900.0];
+    for dark in [false, true] {
+        let (mut session, mut host, _, mut now) = open_sketch_brush_drawer(viewport);
+        let theme = if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
+        session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        let wet = layer_core::DefaultBrushPreset::ALL.into_iter()
+            .find(|&preset| layer_core::default_brush(preset).mixes_stamp_paint())
+            .expect("a brush that mixes wet paint");
+        session.dispatch(UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::OpenBrush { id: wet as u32 } }).unwrap();
+        assert!(session.state().brush_settings.as_ref().is_some_and(|view| view.pad_ground), "{wet:?} lays the strip ground");
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), now);
+        host.set_brush_pad(Some(776));
+        now += 50_000_000;
+        let _ = host.build_scene(viewport, 1.0, Some(dark), now);
+        now += 500_000_000;
+        let built = host.build_scene(viewport, 1.0, Some(dark), now);
+
+        let view = snap.brush_settings.as_ref().unwrap();
+        let drawer_theme = layer_ui_kit::CapyTheme::from_palette(&snap.settings.palette_for(theme), dark)
+            .for_drawer(view.tile_scale.map(layer_ui::DrawerScale::from_factor));
+        let pad = FloatingPanel::<crate::dialogs::DialogItem, crate::property_nodes::PropertyTarget>::pad_rect(
+            &drawer_theme, host.target_rect(TargetQuery::Drawer).unwrap());
+        let split = pad.x + pad.width * 0.5;
+        let hints: Vec<_> = built.scene.display_list.commands.iter().filter_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text == view.pad_hint => {
+                let clip = built.scene.clips.get(run.clip?).unwrap();
+                Some((run.color, world_rect_of_cmd(&built.scene, clip.rect, clip.transform)))
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(hints.len(), 2, "dark={dark}: the hint is drawn once per half: {hints:?}");
+        let ground_ink = if dark { [46u8, 46, 50] } else { [255; 3] }.map(|c| f32::from(c) / 255.);
+        let palette = &drawer_theme.palette;
+        assert_eq!(palette.brush_pad_ground_text.0, [ground_ink[0], ground_ink[1], ground_ink[2], 1.], "dark={dark}");
+        let (painted, clear) = (hints[0], hints[1]);
+        assert_eq!(painted.0, palette.brush_pad_ground_text.0, "dark={dark}: inverted over the ground");
+        assert_eq!(clear.0, palette.secondary_text.0, "dark={dark}: secondary text past the ground");
+        assert!((painted.1.max_x() - split).abs() < 0.5 && painted.1.x <= pad.x + 0.5, "dark={dark}: {painted:?} vs {pad:?}");
+        assert!((clear.1.x - split).abs() < 0.5 && clear.1.max_x() >= pad.max_x() - 0.5, "dark={dark}: {clear:?} vs {pad:?}");
+    }
+}
+
+#[test]
 fn brush_drawer_chrome_edit_last_stroke_corner_switch_and_undo_controls_in_light_and_dark() {
     use crate::brush_library::LibraryItem;
     use crate::brush_settings::BrushItem as B;

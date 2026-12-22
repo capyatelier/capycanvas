@@ -771,6 +771,7 @@ fn paint_panel(
             .then_some(FloatingPad {
                 texture: state.brush_settings.pad,
                 in_color: view.pad_in_color,
+                ground: view.pad_ground,
                 erase_cutout: frame.snapshot.is_some_and(|s| s.brush.brush.tool == layer_ui::Tool::Eraser),
                 hint: &view.pad_hint,
             }),

@@ -5733,11 +5733,10 @@ impl WgpuRasterizer {
         let (nx, ny) = (width.div_ceil(SLOT_SIDE), height.div_ceil(SLOT_SIDE));
         let n_slots = nx * ny;
         let work_bytes = u64::from(n_slots) * u64::from(SLOT_SIDE * SLOT_SIDE * 8);
-        let colored_ground = request.colored_ground;
+        let ground = request.colored_ground;
         let half_w = width / 2;
-        let ground_lin = layer_render::WET_STRIP_GROUND_LINEAR;
         let work_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-        let work_buf = if colored_ground {
+        let work_buf = if let Some(ground_lin) = ground {
             let b = u32::from(layer_core::color::f16::from_f32(ground_lin[2]).to_bits());
             let a = (ground_lin[3].clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
             let ground_packed = [binning::pack2x16float(ground_lin[0], ground_lin[1]), b | (a << 16)];
@@ -5794,17 +5793,17 @@ impl WgpuRasterizer {
             tip: tip.view, second: second_view, buffers: [work_buf, amount_buf, reservoir_buf],
             chunks: prepared_chunks.into(), step: None,
             decode: Box::new(move |data: &[u8]| {
-                let stride = if colored_ground { width * 4 } else { width };
+                let stride = if ground.is_some() { width * 4 } else { width };
                 let mut bytes = vec![0u8; (stride * height) as usize];
                 for y in 0..height {
                     for x in 0..width {
                         let slot = (y / SLOT_SIDE) * nx + (x / SLOT_SIDE);
                         let off = ((slot * 4096 + (y % SLOT_SIDE) * SLOT_SIDE + (x % SLOT_SIDE)) * 8) as usize;
                         let a = f32::from(u16::from_le_bytes([data[off + 6], data[off + 7]])) / 65535.0;
-                        if !colored_ground {
+                        let Some(ground_lin) = ground else {
                             bytes[(y * width + x) as usize] = (a * opacity * 255.0).round() as u8;
                             continue;
-                        }
+                        };
                         let g = if x < half_w { ground_lin } else { [0.0; 4] };
                         let out = [
                             g[0] + (f16_at(data, off) - g[0]) * opacity,
@@ -6059,7 +6058,7 @@ impl WgpuRasterizer {
         }
         let second = second_field(&request.style, false).filter(|second| !second.mode.shades());
         let lit = second_field(&request.style, false).filter(|second| {
-            second.mode.shades() && request.colored_ground && request.shape_strength.is_none()
+            second.mode.shades() && request.colored_ground.is_some() && request.shape_strength.is_none()
         });
         let pipeline = self.pipelines.stamp.preview.clone();
         let second_pipeline = self.pipelines.stamp.preview_second.clone();

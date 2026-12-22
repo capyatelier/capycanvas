@@ -4405,7 +4405,7 @@ fn a_brush_preview_whose_paper_bakes_after_startup_arrives_without_canvas_frames
     let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
     assert!(style.is_stamp());
     let request = layer_render::BrushStampRequest {
-        style, dabs, bounds: layer_core::Rect::from_extent([256, 128]), shape_strength: None, size: [256, 128], colored_ground: false,
+        style, dabs, bounds: layer_core::Rect::from_extent([256, 128]), shape_strength: None, size: [256, 128], colored_ground: None,
     };
     assert!(harness.worker.request_brush_stamp(3, &request).unwrap());
     let deadline = std::time::Instant::now() + Duration::from_secs(10);

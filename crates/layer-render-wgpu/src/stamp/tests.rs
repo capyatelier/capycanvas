@@ -1521,7 +1521,7 @@ fn request_brush_stamp_serves_moved_stamp_presets() {
             bounds,
             shape_strength: None,
             size: [128, 128],
-            colored_ground: false,
+            colored_ground: None,
         };
         let req_id = id as u64 + 1;
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -6041,7 +6041,7 @@ fn m2_review_grain_and_moving_grain_regressions() {
         bounds: layer_core::Rect::around([Point { x: 96.0, y: 96.0 }, Point { x: 160.0, y: 160.0 }]),
         shape_strength: None,
         size: [64, 64],
-        colored_ground: false,
+        colored_ground: None,
     };
     let deadline = Instant::now() + Duration::from_secs(15);
     while !r.request_brush_stamp(9001, &preview_req).unwrap() {
@@ -6490,7 +6490,7 @@ fn m2_recheck_gate_grain_and_preview_regressions() {
         },
         shape_strength: None,
         size: [64, 64],
-        colored_ground: false,
+        colored_ground: None,
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while !r.request_brush_stamp(777, &req).unwrap() {
@@ -9361,7 +9361,7 @@ fn multi_tip_stamp_and_preview_match_and_use_each_tip_image() {
         bounds: layer_core::Rect::around([Point { x: 0.0, y: 0.0 }, Point { x: 256.0, y: 128.0 }]),
         shape_strength: None,
         size: extent,
-        colored_ground: false,
+        colored_ground: None,
     };
     let deadline = Instant::now() + Duration::from_secs(15);
     while !r.request_brush_stamp(4242, &preview_req).unwrap() {
@@ -9583,7 +9583,7 @@ fn grain_texture_selection_changes_output_across_every_textured_brush_family() {
                 bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 192.0, y: 128.0 } },
                 shape_strength: None,
                 size: [192, 128],
-                colored_ground: false,
+                colored_ground: None,
             };
             let id = 9001;
             loop {
@@ -9752,7 +9752,7 @@ fn paintbrush_preview_strip_matches_downsampled_canvas_stroke() {
                 bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: bw, y: bh } },
                 shape_strength: None,
                 size: [ow, oh],
-                colored_ground: false,
+                colored_ground: None,
             };
             loop {
                 if r.request_brush_stamp(req_id, &req).unwrap() {
@@ -10334,7 +10334,7 @@ fn stamp_preview_alpha(r: &mut WgpuRasterizer, style: DabStyle, dabs: Vec<Dab>, 
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 16.0, y: 16.0 } },
         shape_strength: None,
         size: [64, 64],
-        colored_ground: false,
+        colored_ground: None,
     };
     let image = stamp_preview_readback(r, request, id);
     let channels = (image.stride / image.width).max(1) as usize;
@@ -11124,7 +11124,7 @@ fn wet_stamp_golden_models_and_strip_matches_canvas() {
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
         shape_strength: None,
         size: [128, 64],
-        colored_ground: false,
+        colored_ground: None,
     };
     while !r.request_brush_stamp(11, &req).unwrap() {
         r.advance_papers(true, None).unwrap();
@@ -11886,10 +11886,10 @@ fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
     use layer_core::authored::PaintBase;
     use layer_core::color::source::rgba8_source;
     use layer_core::{BrushWetMix, ColorMixSpace};
-    use layer_render::WET_STRIP_GROUND_LINEAR;
+    const GROUND: [f32; 4] = [0.02, 0.12, 0.85, 1.0];
 
     let extent = [128u32, 64u32];
-    let ground_srgb = [0, 1, 2].map(|c| (RgbSpace::Srgb.encode(f64::from(WET_STRIP_GROUND_LINEAR[c])).clamp(0.0, 1.0) * 255.0).round() as u8);
+    let ground_srgb = [0, 1, 2].map(|c| (RgbSpace::Srgb.encode(f64::from(GROUND[c])).clamp(0.0, 1.0) * 255.0).round() as u8);
     let mut doc = paint_document(extent, "wet-strip-two-tone");
     let two_tone = rgba8_source(extent, |x, _| {
         if x < extent[0] / 2 { [ground_srgb[0], ground_srgb[1], ground_srgb[2], 255] } else { [0, 0, 0, 0] }
@@ -11949,7 +11949,7 @@ fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
             bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 128.0, y: 64.0 } },
             shape_strength: None,
             size: extent,
-            colored_ground: true,
+            colored_ground: Some(GROUND),
         };
         while !r.request_brush_stamp(req_id, &req).unwrap() {
             r.advance_papers(true, None).unwrap();
@@ -11969,6 +11969,10 @@ fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
     let (_, dil_high_strip) = render_pair(&mut r, 204, ColorMixSpace::Paint, 0.85);
 
     let idx = 32 * extent[0] as usize + 32;
+    let painted = paint_strip[2 * extent[0] as usize + 2];
+    assert!((0..3).all(|c| painted[c].abs_diff(ground_srgb[c]) <= 1) && painted[3] == 255,
+        "the strip lays the requested ground on its left half: {painted:?} vs {ground_srgb:?}");
+    assert_eq!(paint_strip[3 * extent[0] as usize - 3], [0; 4], "the right half stays clear");
     let p_px = paint_strip[idx];
     let l_px = lin_strip[idx];
     assert!(
@@ -12045,7 +12049,7 @@ fn wet_stamp_strip_shows_two_tone_mixed_color_and_matches_canvas_grain_mip() {
         bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 64.0, y: 64.0 } },
         shape_strength: None,
         size: mip_extent,
-        colored_ground: false,
+        colored_ground: None,
     };
     while !r.request_brush_stamp(206, &mreq).unwrap() {
         r.advance_papers(true, None).unwrap();
@@ -12249,7 +12253,7 @@ fn second_tip_strip(r: &mut WgpuRasterizer, id: u64, style: DabStyle, dabs: Vec<
 }
 
 fn second_tip_stamp(r: &mut WgpuRasterizer, id: u64, style: DabStyle, dabs: Vec<Dab>, colored_ground: bool) -> Vec<u8> {
-    let req = BrushStampRequest { style, dabs, bounds: Rect::from_extent([128, 128]), shape_strength: None, size: [128, 128], colored_ground };
+    let req = BrushStampRequest { style, dabs, bounds: Rect::from_extent([128, 128]), shape_strength: None, size: [128, 128], colored_ground: colored_ground.then_some([0.13, 0.13, 0.13, 1.0]) };
     let deadline = Instant::now() + Duration::from_secs(15);
     while !r.request_brush_stamp(id, &req).unwrap() {
         assert!(Instant::now() < deadline, "strip compile timeout");
@@ -12793,7 +12797,7 @@ fn wet_stamp_tight_spacing_bounds_wet_work_per_submission_in_strokes_previews_an
         bounds: layer_core::Rect::around([Point { x: 0.0, y: 0.0 }, Point { x: extent[0] as f32, y: extent[1] as f32 }]),
         shape_strength: None,
         size: extent,
-        colored_ground: false,
+        colored_ground: None,
     };
     while !r_big.request_brush_stamp(1, &preview).unwrap() {
         assert!(Instant::now() < deadline, "dense wet preview was not accepted");
