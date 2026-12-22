@@ -211,11 +211,19 @@ fn a_touch_on_a_warp_node_inside_the_work_area_never_holds_for_an_edge() {
     for scale in [1., 2.] {
         let mut s = paint();
         s.set_viewport(VIEW, VIEW.map(|v| (v * scale) as u32)).unwrap();
+        let initial = s.layout(VIEW);
+        s.dispatch(UiAction::MovePanel {
+            panel: Panel::Navigator,
+            target: DockTarget::Float {
+                position: [initial.work_area.x + initial.work_area.width * 0.5 - 120., initial.work_area.y + 20.],
+            },
+            viewport: VIEW,
+        }).unwrap();
         let layout = s.layout(VIEW);
-        let point = (1..80).map(|dy| [layout.work_area.x + layout.work_area.width * 0.5, layout.work_area.y + dy as f32])
-            .find(|point| layout.work_area.contains(point[0], point[1])
-                && layout.edge_grab_at(*point, PointerKind::Touch, EdgeContact::Free).is_some_and(|grab| grab.resizes(Axis::Vertical)))
-            .unwrap();
+        let float = layout.groups.iter().find(|g| g.floating && g.panels.contains(&Panel::Navigator)).unwrap().bounds;
+        let point = [float.x + float.width * 0.5, float.y + float.height + 10.];
+        assert!(layout.work_area.contains(point[0], point[1]));
+        assert!(layout.edge_grab_at(point, PointerKind::Touch, EdgeContact::Free, s.finger_drawing()).is_some_and(|grab| grab.resizes(Axis::Vertical)));
         assert!(!s.object_touch_hit(point.map(|v| v * scale)));
         assert!(edge(&mut s, 1, ContactPhase::Down, PointerKind::Touch, point, 0).edge_pending);
         edge(&mut s, 1, ContactPhase::Cancel, PointerKind::Touch, point, 1);
@@ -284,4 +292,250 @@ fn pending_edge_follows_its_original_dock_across_unrelated_edits_and_retires_on_
     s.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: s.state().workspace.layout.panel_group(Panel::Brushes).unwrap(), collapsed: true } }).unwrap();
     assert_ne!(s.edge_workspace_revision(), revision);
     assert!(!edge(&mut s, 7, ContactPhase::Move, PointerKind::Touch, end, 30).handled);
+}
+
+const TABLET_VIEW: [f32; 2] = [1280., 800.];
+
+fn tablet_paint() -> UiSession<Recorder> {
+    let mut s = session(Platform::Ios);
+    s.set_device_class(DeviceClass::Tablet);
+    let mut layout = WorkspacePreset::Illustrator.layout(Platform::Ios);
+    layout.open_default_columns(Platform::Ios);
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(crate::WorkspaceState {
+        layout, ..Default::default()
+    }) }).unwrap();
+    s.set_viewport(TABLET_VIEW, [1280, 800]).unwrap();
+    s
+}
+
+fn top_toolbar_divider(s: &UiSession<Recorder>, viewport: [f32; 2]) -> Divider {
+    s.layout(viewport)
+        .dividers
+        .into_iter()
+        .find(|d| d.band && d.axis == Axis::Vertical)
+        .unwrap()
+}
+
+fn layers_column_divider(s: &UiSession<Recorder>, viewport: [f32; 2]) -> Divider {
+    let r = s.layout(viewport);
+    let layers = r.groups.iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds;
+    r.dividers
+        .into_iter()
+        .find(|d| d.axis == Axis::Horizontal && (d.bounds.x + d.bounds.width - layers.x).abs() < 0.5)
+        .unwrap()
+}
+
+#[test]
+fn tablet_paint_finger_draw_at_top_canvas_starts_lasso_not_edge_grab() {
+    for (mode, pen_seen) in [(FingerDrawing::On, false), (FingerDrawing::Auto, false)] {
+        let mut s = tablet_paint();
+        s.state.settings.finger_drawing = mode;
+        s.state.settings.pen_seen = pen_seen;
+        assert!(s.finger_drawing());
+        invoke(&mut s, CommandId::Lasso);
+
+        let before = s.layout(TABLET_VIEW);
+        let top = before.groups.iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap().bounds;
+        assert!(before.work_area.contains(772., 90.));
+
+        let touch_stroke = |s: &mut UiSession<Recorder>, id: u64, phase: ContactPhase, pos: [f32; 2], ms: u64| {
+            let time_ns = ms * 1_000_000;
+            let reply = s.canvas_touch(id, phase, pos, TABLET_VIEW, true, time_ns).unwrap();
+            if reply.paint {
+                let pen = PenEvent {
+                    device_id: 1000 + id,
+                    sequence: ms,
+                    timestamp_ns: time_ns,
+                    surface_position: layer_core::Point { x: pos[0], y: pos[1] },
+                    tool: layer_engine::ToolKind::Finger,
+                    phase: pen_phase(phase),
+                    ..event(s, ms, pen_phase(phase), 1.)
+                };
+                s.pen(pen);
+            }
+            reply
+        };
+
+        let down = touch_stroke(&mut s, 1, ContactPhase::Down, [772., 90.], 10);
+        assert!(down.paint && s.edge_contacts.pending.is_none() && !down.edge_hold, "{mode:?}: finger Down at (772, 90) must start Lasso, not edge grab");
+        let mv1 = touch_stroke(&mut s, 1, ContactPhase::Move, [772., 180.], 20);
+        assert!(mv1.paint && mv1.edge_cursor.is_none() && !mv1.edge_hold, "{mode:?}: downward drag must not grab top band");
+        let mv2 = touch_stroke(&mut s, 1, ContactPhase::Move, [830., 180.], 30);
+        assert!(mv2.paint && mv2.edge_cursor.is_none());
+        touch_stroke(&mut s, 1, ContactPhase::Up, [830., 180.], 40);
+        s.frame(50_000_000, 50_000_000).unwrap();
+
+        let after = s.layout(TABLET_VIEW);
+        let after_top = after.groups.iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap().bounds;
+        assert_eq!(after_top.height, top.height, "{mode:?}: top toolbar height must not change");
+        assert!(s.engine.document().working.selection.is_some(), "{mode:?}: finger drag at (772, 90) must commit Lasso");
+
+        let layers_div = layers_column_divider(&s, TABLET_VIEW);
+        let layers_before = after.groups.iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
+        let near_layers = [layers_div.bounds.x - 20., 400.];
+        assert!(after.work_area.contains(near_layers[0], near_layers[1]));
+        let down = s.canvas_touch(2, ContactPhase::Down, near_layers, TABLET_VIEW, true, 50_000_000).unwrap();
+        assert!(s.edge_contacts.pending.is_none() && !down.edge_hold, "{mode:?}: drawing finger 20 dp inside canvas must not grab Layers edge");
+        let mv = s.canvas_touch(2, ContactPhase::Move, [near_layers[0] - 40., 400.], TABLET_VIEW, true, 60_000_000).unwrap();
+        assert!(mv.edge_cursor.is_none(), "{mode:?}: drawing finger swipe from canvas must not resize Layers");
+        s.canvas_touch(2, ContactPhase::Up, [near_layers[0] - 40., 440.], TABLET_VIEW, true, 70_000_000).unwrap();
+        let layers_after = s.layout(TABLET_VIEW).groups.iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
+        assert_eq!(layers_after, layers_before, "{mode:?}: Layers width must not change");
+    }
+}
+
+#[test]
+fn top_and_bottom_toolbar_only_bands_are_fixed_and_ignore_drag_or_nudge() {
+    let mut s = tablet_paint();
+    let d = top_toolbar_divider(&s, TABLET_VIEW);
+    assert!(d.fixed, "top toolbar band divider must be fixed");
+    let group = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap();
+    assert_eq!(group.bounds.height, TILE_SIZE, "one tile row plus zero standalone chrome");
+
+    let start = [d.bounds.x + d.bounds.width * 0.5, d.bounds.y + d.bounds.height * 0.5];
+    let dragged = [start[0], start[1] + 120.];
+    let before = crate::durable_layout(&s.state.workspace.layout);
+    s.dispatch(UiAction::DragDivider { id: d.id, phase: ContactPhase::Down, position: start, viewport: TABLET_VIEW }).unwrap();
+    s.dispatch(UiAction::DragDivider { id: d.id, phase: ContactPhase::Move, position: dragged, viewport: TABLET_VIEW }).unwrap();
+    s.dispatch(UiAction::DragDivider { id: d.id, phase: ContactPhase::Up, position: dragged, viewport: TABLET_VIEW }).unwrap();
+    assert_eq!(crate::durable_layout(&s.state.workspace.layout), before, "dragging top toolbar divider must do nothing");
+    assert!(!s.command(CommandId::UndoWorkspace).enabled);
+    s.dispatch(UiAction::NudgeDivider { id: d.id, forward: true, viewport: TABLET_VIEW }).unwrap();
+    assert_eq!(crate::durable_layout(&s.state.workspace.layout), before, "nudging top toolbar divider must do nothing");
+    let after = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap();
+    assert_eq!(after.bounds.height, TILE_SIZE);
+
+    s.dispatch(UiAction::MovePanel {
+        panel: Panel::Commands,
+        target: DockTarget::Edge { edge: Edge::Bottom, outer: true },
+        viewport: TABLET_VIEW,
+    }).unwrap();
+    let bottom_d = top_toolbar_divider(&s, TABLET_VIEW);
+    assert!(bottom_d.fixed, "bottom toolbar band divider must also be fixed");
+    let bottom_group = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap();
+    assert_eq!(bottom_group.bounds.height, TILE_SIZE);
+}
+
+#[test]
+fn narrow_window_wraps_top_toolbar_band_to_two_rows_and_height_follows() {
+    let mut s = tablet_paint();
+    let wide = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap();
+    assert_eq!(wide.bounds.height, TILE_SIZE);
+
+    let narrow_vp = [900., 800.];
+    s.set_viewport(narrow_vp, [900, 800]).unwrap();
+    let narrow = s.layout(narrow_vp).groups.into_iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap();
+    let two_rows = 2.0 * TILE_SIZE + TileStyle::Small.gap();
+    assert_eq!(narrow.bounds.height, two_rows, "two wrapped tile rows at narrow width");
+    let tiles = narrow.tiles.as_ref().unwrap();
+    let min_y = tiles.tiles.iter().map(|t| t.y).fold(f32::INFINITY, f32::min);
+    let max_y = tiles.tiles.iter().map(|t| t.y).fold(f32::NEG_INFINITY, f32::max);
+    assert!(max_y > min_y + TILE_SIZE * 0.5, "tiles actually wrapped onto a second row");
+    assert!(top_toolbar_divider(&s, narrow_vp).fixed);
+
+    s.set_viewport(TABLET_VIEW, [1280, 800]).unwrap();
+    let restored = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap();
+    assert_eq!(restored.bounds.height, TILE_SIZE, "height returns to one row when widened");
+}
+
+#[test]
+fn layers_column_resizes_by_mouse_and_panel_side_finger_and_side_toolbar_keeps_width_drag() {
+    let mut s = tablet_paint();
+    s.state.settings.finger_drawing = FingerDrawing::On;
+    assert!(s.finger_drawing());
+
+    let d = layers_column_divider(&s, TABLET_VIEW);
+    assert!(!d.fixed);
+    let layers_width = |s: &UiSession<Recorder>| {
+        s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width
+    };
+    let before = layers_width(&s);
+    let mid = [d.bounds.x + d.bounds.width * 0.5, 400.];
+    s.dispatch(UiAction::DragDivider { id: d.id, phase: ContactPhase::Down, position: mid, viewport: TABLET_VIEW }).unwrap();
+    s.dispatch(UiAction::DragDivider { id: d.id, phase: ContactPhase::Move, position: [mid[0] - 50., 400.], viewport: TABLET_VIEW }).unwrap();
+    s.dispatch(UiAction::DragDivider { id: d.id, phase: ContactPhase::Up, position: [mid[0] - 50., 400.], viewport: TABLET_VIEW }).unwrap();
+    let after_mouse = layers_width(&s);
+    assert!(after_mouse > before + 20., "Layers column resizes by mouse: {before} -> {after_mouse}");
+
+    let d = layers_column_divider(&s, TABLET_VIEW);
+    let panel_side = [d.bounds.x + d.bounds.width + 20., 400.];
+    assert!(!s.layout(TABLET_VIEW).work_area.contains(panel_side[0], panel_side[1]));
+    let down = s.input(UiInput::EdgeContact {
+        id: 5, phase: ContactPhase::Down, kind: PointerKind::Touch, contact: EdgeContact::Free,
+        position: panel_side, viewport: TABLET_VIEW, time_ns: 0,
+    }).unwrap();
+    assert!(down.edge_pending, "panel-side touch grabs Layers edge even with finger drawing on");
+    let mv = s.input(UiInput::EdgeContact {
+        id: 5, phase: ContactPhase::Move, kind: PointerKind::Touch, contact: EdgeContact::Free,
+        position: [panel_side[0] - 40., 400.], viewport: TABLET_VIEW, time_ns: 20_000_000,
+    }).unwrap();
+    assert_eq!(mv.edge_cursor, Some("col-resize"));
+    s.frame(250_000_000, 0).unwrap();
+    s.input(UiInput::EdgeContact {
+        id: 5, phase: ContactPhase::Up, kind: PointerKind::Touch, contact: EdgeContact::Free,
+        position: [panel_side[0] - 40., 400.], viewport: TABLET_VIEW, time_ns: 260_000_000,
+    }).unwrap();
+    assert!(layers_width(&s) > after_mouse + 10., "panel-side finger drag resizes Layers column");
+
+    let r = s.layout(TABLET_VIEW);
+    let side_tools = r.groups.iter().find(|g| g.panels.contains(&Panel::Toolbar)).unwrap().bounds;
+    let side_d = r.dividers.iter().find(|d| d.band && d.axis == Axis::Horizontal && (d.bounds.x - side_tools.x - side_tools.width).abs() < 0.5).unwrap().clone();
+    assert!(!side_d.fixed, "side toolbar column keeps its width drag");
+    let side_start = [side_d.bounds.x + side_d.bounds.width * 0.5, side_tools.y + 40.];
+    s.dispatch(UiAction::DragDivider { id: side_d.id, phase: ContactPhase::Down, position: side_start, viewport: TABLET_VIEW }).unwrap();
+    s.dispatch(UiAction::DragDivider { id: side_d.id, phase: ContactPhase::Move, position: [side_start[0] + TILE_SIZE + 8., side_start[1]], viewport: TABLET_VIEW }).unwrap();
+    s.dispatch(UiAction::DragDivider { id: side_d.id, phase: ContactPhase::Up, position: [side_start[0] + TILE_SIZE + 8., side_start[1]], viewport: TABLET_VIEW }).unwrap();
+    let wider = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Toolbar)).unwrap().bounds;
+    assert!(wider.width > side_tools.width + 20., "side toolbar column width still drags wider");
+}
+
+#[test]
+fn non_drawing_finger_twenty_dp_inside_canvas_still_grabs_layers_edge() {
+    for (mode, pen_seen) in [
+        (FingerDrawing::Off, false),
+        (FingerDrawing::MoveCanvas, false),
+        (FingerDrawing::Auto, true),
+    ] {
+        let mut s = tablet_paint();
+        s.state.settings.finger_drawing = mode;
+        s.state.settings.pen_seen = pen_seen;
+        assert!(!s.finger_drawing());
+
+        let d = layers_column_divider(&s, TABLET_VIEW);
+        let start = [d.bounds.x - 20., 400.];
+        assert!(s.layout(TABLET_VIEW).work_area.contains(start[0], start[1]));
+        let before = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
+        s.canvas_touch(9, ContactPhase::Down, start, TABLET_VIEW, true, 10_000_000).unwrap();
+        assert!(s.edge_contacts.pending.is_some(), "{mode:?} pen_seen={pen_seen}: finger 20 dp inside canvas grabs Layers edge");
+        let mv = s.canvas_touch(9, ContactPhase::Move, [start[0] - 40., 400.], TABLET_VIEW, true, 20_000_000).unwrap();
+        assert_eq!(mv.edge_cursor, Some("col-resize"), "{mode:?} pen_seen={pen_seen}");
+        s.frame(250_000_000, 0).unwrap();
+        s.canvas_touch(9, ContactPhase::Up, [start[0] - 40., 400.], TABLET_VIEW, true, 260_000_000).unwrap();
+        let after = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds.width;
+        assert!(after > before + 10., "{mode:?} pen_seen={pen_seen}: Layers resized {before} -> {after}");
+    }
+}
+
+#[test]
+fn saved_workspace_with_tall_top_toolbar_band_loads_at_fitted_height() {
+    let mut legacy_ws = crate::WorkspaceState {
+        layout: WorkspacePreset::Illustrator.layout(Platform::Ios),
+        ..Default::default()
+    };
+    let top_band = legacy_ws
+        .layout
+        .bands
+        .iter_mut()
+        .find(|b| b.edge == Edge::Top && b.alignment.is_none())
+        .unwrap();
+    top_band.extent = 240.0;
+    let json = serde_json::to_string(&legacy_ws).unwrap();
+    let loaded: crate::WorkspaceState = serde_json::from_str(&json).unwrap();
+    loaded.layout.validate().unwrap();
+
+    let mut s = tablet_paint();
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(loaded) }).unwrap();
+    let group = s.layout(TABLET_VIEW).groups.into_iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap();
+    assert_eq!(group.bounds.height, TILE_SIZE, "saved tall band extent is ignored for top toolbar-only band");
+    assert!(top_toolbar_divider(&s, TABLET_VIEW).fixed);
 }

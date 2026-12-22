@@ -229,9 +229,9 @@ pub(crate) struct LayoutTree {
 }
 impl ctk::pointer::ContentGestureRegion for LayoutTree {
     fn content_revision(&self, point: [f32; 2]) -> Option<u64> {
-        let revision = self.snapshot.as_ref()?.edge_workspace_revision;
-        self.resolved.as_ref()?.edge_grab_at(point, layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free)
-            .map(|grab| grab.source_revision(revision))
+        let snapshot = self.snapshot.as_ref()?;
+        self.resolved.as_ref()?.edge_grab_at(point, layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free, snapshot.finger_drawing())
+            .map(|grab| grab.source_revision(snapshot.edge_workspace_revision))
     }
 }
 impl LayoutTree {

@@ -5363,14 +5363,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             } => {
                 valid_viewport(viewport)?;
                 let divider = self.divider(id, viewport)?;
-                let mut position = [
-                    divider.bounds.x + divider.bounds.width * 0.5,
-                    divider.bounds.y + divider.bounds.height * 0.5,
-                ];
-                position[usize::from(divider.axis == Axis::Vertical)] +=
-                    if forward { 12.0 } else { -12.0 };
-                self.try_mutate_session(|m| m.workspace.layout.resize_workspace(id, position, viewport))?;
-                (LAYOUT, false)
+                if divider.fixed {
+                    (0, false)
+                } else {
+                    let mut position = [
+                        divider.bounds.x + divider.bounds.width * 0.5,
+                        divider.bounds.y + divider.bounds.height * 0.5,
+                    ];
+                    position[usize::from(divider.axis == Axis::Vertical)] +=
+                        if forward { 12.0 } else { -12.0 };
+                    self.try_mutate_session(|m| m.workspace.layout.resize_workspace(id, position, viewport))?;
+                    (LAYOUT, false)
+                }
             }
             UiAction::SetTheme { theme } => {
                 self.state.settings.theme = theme;

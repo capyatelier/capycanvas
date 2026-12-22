@@ -470,6 +470,11 @@ impl UiSnapshot {
         true
     }
 
+    pub fn finger_drawing(&self) -> bool {
+        self.settings.settings.finger_drawing.effective(self.layout.phone.device_class, self.settings.settings.pen_seen)
+            == crate::FingerDrawing::On
+    }
+
     pub fn from_state(state: &UiState, change: UiChange, acked_action_seq: u64) -> Self {
         Self {
             revision: state.revision,

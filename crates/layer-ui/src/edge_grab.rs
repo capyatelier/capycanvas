@@ -104,7 +104,7 @@ fn tab_strip(g: &GroupPlacement) -> Option<Bounds> {
 }
 
 impl ResolvedLayout {
-    pub fn edge_grab_at(&self, point: [f32; 2], kind: PointerKind, contact: EdgeContact) -> Option<EdgeGrab> {
+    pub fn edge_grab_at(&self, point: [f32; 2], kind: PointerKind, contact: EdgeContact, finger_drawing: bool) -> Option<EdgeGrab> {
         let [x, y] = point;
         let grip = |g: &GroupPlacement| {
             let body = g.body();
@@ -117,17 +117,18 @@ impl ResolvedLayout {
         {
             return None;
         }
+        let touch_canvas_reach = kind == PointerKind::Touch && !finger_drawing;
         let (edges, corner) = match self.groups.iter().rev().find(|g| g.floating && g.bounds.contains(x, y)) {
             Some(floating) => self.floating_inside(floating, point, contact),
-            None if kind != PointerKind::Touch && self.work_area.contains(x, y) => return None,
+            None if !touch_canvas_reach && self.work_area.contains(x, y) => return None,
             None => {
                 let tabs = self.groups.iter().find(|g| !g.floating && tab_strip(g).is_some_and(|b| b.contains(x, y)));
-                let (outside, corner) = if kind == PointerKind::Touch && self.work_area.contains(x, y) {
+                let (outside, corner) = if touch_canvas_reach && self.work_area.contains(x, y) {
                     self.floating_outside(point)
                 } else {
                     ([None; 2], None)
                 };
-                let docked = self.divider_edges(point, kind, contact, tabs);
+                let docked = self.divider_edges(point, kind, contact, tabs, finger_drawing);
                 ([0, 1].map(|i| nearer(docked[i], outside[i])), corner.filter(|_| contact == EdgeContact::Free))
             }
         };
@@ -135,17 +136,17 @@ impl ResolvedLayout {
             .then_some(EdgeGrab { origin: point, edges, corner, claimed: None, heading: [0.; 2], caught: [false; 2] })
     }
 
-    pub fn edge_reset_at(&self, point: [f32; 2], kind: PointerKind, contact: EdgeContact) -> Option<u32> {
+    pub fn edge_reset_at(&self, point: [f32; 2], kind: PointerKind, contact: EdgeContact, finger_drawing: bool) -> Option<u32> {
         if contact != EdgeContact::Free { return None; }
-        match self.edge_grab_at(point, kind, contact)?.edges[0]?.target {
+        match self.edge_grab_at(point, kind, contact, finger_drawing)?.edges[0]?.target {
             EdgeTarget::Divider { id, .. } => self.dividers.iter().any(|d| d.id == id && d.owner_side.is_some()).then_some(id),
             EdgeTarget::Floating { .. } => None,
         }
     }
 
-    fn side_reach(&self, d: &Divider, side: Edge, [x, y]: [f32; 2], kind: PointerKind) -> f32 {
+    fn side_reach(&self, d: &Divider, side: Edge, [x, y]: [f32; 2], kind: PointerKind, finger_drawing: bool) -> f32 {
         if self.work_area.contains(x, y) {
-            if kind == PointerKind::Touch { TILE_SIZE } else { 0. }
+            if kind == PointerKind::Touch && !finger_drawing { TILE_SIZE } else { 0. }
         } else if d.owner_side.is_some_and(|owner| owner != side) {
             0.
         } else if d.axis == Axis::Horizontal {
@@ -159,7 +160,7 @@ impl ResolvedLayout {
         }
     }
 
-    fn divider_edges(&self, point: [f32; 2], kind: PointerKind, contact: EdgeContact, tabs: Option<&GroupPlacement>) -> [Option<Reach>; 2] {
+    fn divider_edges(&self, point: [f32; 2], kind: PointerKind, contact: EdgeContact, tabs: Option<&GroupPlacement>, finger_drawing: bool) -> [Option<Reach>; 2] {
         let mut edges = [None; 2];
         for d in self.dividers.iter().filter(|d| !d.fixed) {
             let along = usize::from(d.axis == Axis::Vertical);
@@ -183,7 +184,7 @@ impl ResolvedLayout {
             };
             let mut probe = point;
             probe[along] = if low { start - 1. } else { start + extent + 1. };
-            if distance > self.side_reach(d, side, probe, kind)
+            if distance > self.side_reach(d, side, probe, kind, finger_drawing)
                 || along == 1 && tabs.is_some_and(|g| (g.bounds.y - start - extent).abs() >= 0.5 || point[0] >= g.bounds.x + g.bounds.width - TILE_SIZE)
             {
                 continue;

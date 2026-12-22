@@ -66,7 +66,7 @@ fn assert_ordinary_divider_structure(s: &UiSession<Recorder>) {
     let mut actual = std::collections::BTreeMap::new();
     for divider in &resolved.dividers {
         assert!(actual.insert(divider.id, (divider.band, divider.axis)).is_none(), "duplicate resolved divider {}", divider.id);
-        assert!(!divider.fixed && divider.bounds.width > 0. && divider.bounds.height > 0.);
+        assert!(divider.fixed == layout.fixed_toolbar_divider(divider) && divider.bounds.width > 0. && divider.bounds.height > 0.);
     }
     assert_eq!(actual, expected, "every surviving band and split owns exactly one divider");
 }

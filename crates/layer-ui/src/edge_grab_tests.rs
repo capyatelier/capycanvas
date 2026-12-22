@@ -17,7 +17,7 @@ fn axis_edge(r: &ResolvedLayout, point: [f32; 2], kind: PointerKind, axis: Axis)
 }
 
 fn contact_edge(r: &ResolvedLayout, point: [f32; 2], kind: PointerKind, contact: EdgeContact, axis: Axis) -> Option<u32> {
-    match r.edge_grab_at(point, kind, contact)?.edges[usize::from(axis == Axis::Vertical)]?.target {
+    match r.edge_grab_at(point, kind, contact, false)?.edges[usize::from(axis == Axis::Vertical)]?.target {
         EdgeTarget::Divider { id, .. } => Some(id),
         EdgeTarget::Floating { .. } => None,
     }
@@ -74,6 +74,8 @@ fn a_closed_strip_and_one_strip_width_of_canvas_grab_its_canvas_edge() {
     let canvas = [edge + toward_canvas * (strip.bounds.width - 1.), tile[1]];
     assert!(r.work_area.contains(canvas[0], canvas[1]));
     assert_eq!(grab(&r, canvas, PointerKind::Touch), Some(canvas_edge.id));
+    assert!(r.edge_grab_at(canvas, PointerKind::Touch, EdgeContact::Free, true).is_none());
+    assert_eq!(r.edge_grab_at(tile, PointerKind::Touch, EdgeContact::Free, true).and_then(|g| g.edges[0]).map(|e| e.target), Some(EdgeTarget::Divider { id: canvas_edge.id, axis: Axis::Horizontal }));
     assert_eq!(grab(&r, canvas, PointerKind::Pen), None, "the canvas accepts the pen");
     assert_eq!(grab(&r, canvas, PointerKind::Mouse), None, "the canvas accepts the mouse");
     assert_eq!(grab(&r, [edge + toward_canvas * (strip.bounds.width + 1.), tile[1]], PointerKind::Touch), None);
@@ -139,11 +141,11 @@ fn group_gaps_take_the_foot_of_the_panel_above_the_gap_and_a_sliver_of_the_tabs_
     assert_eq!(vertical(&r, bottom + STRIP_EDGE_REACH - 1., EdgeContact::Pickup), Some(gap.id), "a sliver of the tabs below");
     assert_eq!(vertical(&r, bottom + STRIP_EDGE_REACH + 1., EdgeContact::Pickup), None, "the rest of the tab strip keeps its drag");
     let grip = [below.bounds.x + below.bounds.width - TILE_SIZE * 0.5, bottom + 2.];
-    assert!(r.edge_grab_at(grip, PointerKind::Touch, EdgeContact::Pickup).is_none(), "the group grip keeps its drag");
+    assert!(r.edge_grab_at(grip, PointerKind::Touch, EdgeContact::Pickup, false).is_none(), "the group grip keeps its drag");
     let row = [x, top - 10.];
     assert_eq!(contact_edge(&r, row, PointerKind::Touch, EdgeContact::Pickup, Axis::Vertical), Some(gap.id), "rows that tear off yield vertical swipes");
     assert_eq!(contact_edge(&r, row, PointerKind::Touch, EdgeContact::Pickup, Axis::Horizontal), None);
-    assert!(r.edge_grab_at(row, PointerKind::Touch, EdgeContact::Input).is_none(), "sliders keep every swipe");
+    assert!(r.edge_grab_at(row, PointerKind::Touch, EdgeContact::Input, false).is_none(), "sliders keep every swipe");
 
     layout.measurements.push(PanelMeasurement { minimum_height: None, panel: above.active, tab_widths:[0.;2], content_height: TILE_SIZE, scroll: None });
     let r = layout.resolved(VIEW);
@@ -165,12 +167,12 @@ fn toolbar_grips_keep_their_drag() {
     let body = group.body();
     let on_grip = [body.x + grip.x + grip.width - 4., body.y + grip.y + grip.height * 0.5];
     for kind in KINDS {
-        assert!(r.edge_grab_at(on_grip, kind, EdgeContact::Free).is_none(), "{kind:?}");
+        assert!(r.edge_grab_at(on_grip, kind, EdgeContact::Free, false).is_none(), "{kind:?}");
     }
 }
 
 fn floating_target(r: &ResolvedLayout, point: [f32; 2], kind: PointerKind, contact: EdgeContact) -> Option<EdgeTarget> {
-    let grab = r.edge_grab_at(point, kind, contact)?;
+    let grab = r.edge_grab_at(point, kind, contact, false)?;
     grab.corner.or(grab.edges[0]).or(grab.edges[1]).map(|reach| reach.target)
 }
 
@@ -197,23 +199,33 @@ fn floating_panels_resize_from_their_sides_and_bottom_but_move_from_their_tabs()
     }
     let outside = [b.x - TILE_SIZE + 1., middle];
     assert_eq!(floating_target(&r, outside, PointerKind::Touch, EdgeContact::Free), target(ResizeEdge::Left));
+    assert!(r.edge_grab_at(outside, PointerKind::Touch, EdgeContact::Free, true).is_none());
     assert_eq!(floating_target(&r, outside, PointerKind::Pen, EdgeContact::Free), None, "the canvas accepts the pen");
     assert_eq!(floating_target(&r, [b.x - 10., b.y + b.height + 10.], PointerKind::Touch, EdgeContact::Free), target(ResizeEdge::BottomLeft));
     assert_eq!(floating_target(&r, [b.x - 10., b.y + 4.], PointerKind::Touch, EdgeContact::Free), None, "beside the tabs stays canvas");
 }
 
 #[test]
-fn toolbar_bands_reach_a_tile_into_the_toolbar_and_touch_reaches_the_canvas() {
-    let r = WorkspacePreset::Illustrator.layout(Platform::Gtk).resolved(VIEW);
+fn toolbar_bands_are_fixed_and_side_toolbars_reach_navigating_touch_only() {
+    let layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+    let r = layout.resolved(VIEW);
     let band = r.dividers.iter().find(|d| d.band && d.axis == Axis::Vertical).unwrap();
+    assert!(band.fixed);
     let x = center(band.bounds)[0];
     let [top, bottom] = [band.bounds.y, band.bounds.y + band.bounds.height];
     for kind in KINDS {
-        assert_eq!(axis_edge(&r, [x, top - TILE_SIZE + 1.], kind, Axis::Vertical), Some(band.id), "{kind:?} inside the toolbar");
+        assert_eq!(axis_edge(&r, [x, top - TILE_SIZE + 1.], kind, Axis::Vertical), None, "{kind:?} inside fixed top toolbar");
+        assert_eq!(axis_edge(&r, [x, bottom + 20.], kind, Axis::Vertical), None, "{kind:?} below fixed top toolbar");
+        assert_eq!(r.edge_reset_at([x, top - 4.], kind, EdgeContact::Free, false), None);
     }
-    assert!(r.work_area.contains(x, bottom + 20.));
-    assert_eq!(axis_edge(&r, [x, bottom + 20.], PointerKind::Touch, Axis::Vertical), Some(band.id));
-    assert_eq!(axis_edge(&r, [x, bottom + 20.], PointerKind::Pen, Axis::Vertical), None);
+
+    let side_tools = r.groups.iter().find(|g| g.panels.contains(&Panel::Toolbar)).unwrap().bounds;
+    let side_band = r.dividers.iter().find(|d| d.band && d.axis == Axis::Horizontal && (d.bounds.x - side_tools.x - side_tools.width).abs() < 0.5).unwrap();
+    assert!(!side_band.fixed);
+    let y = center(side_tools)[1];
+    for kind in KINDS {
+        assert_eq!(grab(&r, [side_band.bounds.x - TILE_SIZE + 4., y], kind), Some(side_band.id), "{kind:?} inside side toolbar");
+    }
 }
 
 #[test]
@@ -222,10 +234,10 @@ fn double_presses_reset_column_widths_from_the_whole_column_edge_reach() {
     let column = r.dividers.iter().find(|d| d.band && d.axis == Axis::Horizontal && r.open_column_at_divider(d.id).is_none() && d.bounds.x > 100.).unwrap();
     let line = column.bounds.x;
     let inside = body_point(&r, line - TILE_SIZE + 2.);
-    assert_eq!(r.edge_reset_at(inside, PointerKind::Mouse, EdgeContact::Free), Some(column.id));
-    assert_eq!(r.edge_reset_at(body_point(&r, line - TILE_SIZE - 2.), PointerKind::Mouse, EdgeContact::Free), None);
+    assert_eq!(r.edge_reset_at(inside, PointerKind::Mouse, EdgeContact::Free, false), Some(column.id));
+    assert_eq!(r.edge_reset_at(body_point(&r, line - TILE_SIZE - 2.), PointerKind::Mouse, EdgeContact::Free, false), None);
     let gap = r.dividers.iter().find(|d| d.axis == Axis::Vertical && open.bounds.contains(center(d.bounds)[0], center(d.bounds)[1])).unwrap();
-    assert_eq!(r.edge_reset_at([center(gap.bounds)[0], gap.bounds.y - 4.], PointerKind::Mouse, EdgeContact::Free), None, "group gaps have no width to reset");
+    assert_eq!(r.edge_reset_at([center(gap.bounds)[0], gap.bounds.y - 4.], PointerKind::Mouse, EdgeContact::Free, false), None, "group gaps have no width to reset");
 }
 
 #[test]

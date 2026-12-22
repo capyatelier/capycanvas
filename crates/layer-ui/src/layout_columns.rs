@@ -908,6 +908,32 @@ impl DockLayout {
         })
     }
 
+    pub(crate) fn fixed_toolbar_band(&self, band: &DockBand) -> bool {
+        fn tiles_only(node: &DockNode) -> bool {
+            match node {
+                DockNode::Tabs { panels, .. } => {
+                    !panels.is_empty() && panels.iter().all(|panel| panel.kind() == PanelKind::Tiles)
+                }
+                DockNode::Split { first, second, .. } => tiles_only(first) && tiles_only(second),
+            }
+        }
+        band.alignment.is_none()
+            && matches!(band.edge, Edge::Top | Edge::Bottom)
+            && tiles_only(&band.root)
+    }
+
+    pub fn fixed_toolbar_divider(&self, divider: &Divider) -> bool {
+        divider.axis == Axis::Vertical
+            && self.bands.iter().any(|band| {
+                self.fixed_toolbar_band(band)
+                    && if divider.band {
+                        band.id == divider.id
+                    } else {
+                        band.root.find(divider.id).is_some()
+                    }
+            })
+    }
+
     pub(crate) fn divider_column(&self, divider: &Divider) -> Option<(u32, Edge)> {
         fn split_on_chain(node: &DockNode, id: u32) -> Option<&DockNode> {
             match node {

@@ -276,8 +276,7 @@ fn toolbar_span(tiles: &[ToolbarTile], along: f32, gap: f32, axis: Axis) -> f32 
         .map(|t| toolbar_item_span(t, along, gap, axis, f32::INFINITY).preferred + gap)
         .sum()
 }
-fn toolbar_lanes(length: f32, tiles: &[ToolbarTile], along: f32, gap: f32, axis: Axis) -> usize {
-    let capacity = (length - TOOLBAR_GRIP_SIZE - gap).max(1.0);
+fn toolbar_lanes_in(capacity: f32, tiles: &[ToolbarTile], along: f32, gap: f32, axis: Axis) -> usize {
     let (mut lanes, mut used) = (1, 0.0);
     for tile in tiles {
         let size = toolbar_item_span(tile, along, gap, axis, capacity).min;
@@ -288,6 +287,9 @@ fn toolbar_lanes(length: f32, tiles: &[ToolbarTile], along: f32, gap: f32, axis:
         used += size + gap;
     }
     lanes
+}
+fn toolbar_lanes(length: f32, tiles: &[ToolbarTile], along: f32, gap: f32, axis: Axis) -> usize {
+    toolbar_lanes_in((length - TOOLBAR_GRIP_SIZE - gap).max(1.0), tiles, along, gap, axis)
 }
 
 /// Rows are shared by floating toolboxes, wider edge bars and drawer bodies.
@@ -1420,6 +1422,9 @@ impl<'a> LayoutResolveInput<'a> {
         validate_divider_input(position, viewport)?;
         let geometry = self.resolve(viewport);
         let divider = geometry.dividers.iter().find(|d| d.id == id).ok_or("Unknown divider")?;
+        if divider.fixed {
+            return Err("Divider is fixed".into());
+        }
         let mut drag = DividerDrag::new(position, divider.bounds);
         drag.owner = self.layout.owner_resize(divider, &geometry, position[1]);
         Ok(drag)
@@ -4315,7 +4320,7 @@ impl DockLayout {
             self.collapsed.iter_mut().find(|c| c.root == column).unwrap().expanded_width = width.clamp(minimum, COLUMN_MAX_WIDTH);
             return Ok(());
         }
-        if self.fixed_stack_divider(d) {
+        if self.fixed_stack_divider(d) || self.fixed_toolbar_divider(d) {
             return Ok(());
         }
         let base = self.column_stacks.iter().any(|s| self.open_stack_column(s.column).is_some())
@@ -4474,7 +4479,9 @@ impl DockLayout {
             } else {
                 minimum
             };
-            let requested = if band.extent == 0. {
+            let requested = if self.fixed_toolbar_band(band) {
+                minimum
+            } else if band.extent == 0. {
                 node_width(&band.root, self, |layout, group| layout.group_default_width(group, viewport_width)) + WORKSPACE_SPACING
             } else { band.extent };
             let extent = requested.max(minimum).max(preferred).min(limit);
@@ -4500,7 +4507,8 @@ impl DockLayout {
             resolve_node(&band.root, bounds, bounds.height, axis, self, &mut result, open_columns);
         }
         for divider in &mut result.dividers {
-            divider.fixed = self.fixed_stack_divider(divider) && !self.divider_opens_member(divider);
+            divider.fixed = (self.fixed_stack_divider(divider) && !self.divider_opens_member(divider))
+                || self.fixed_toolbar_divider(divider);
             divider.owner_side = self.divider_owner(divider);
         }
         result.work_area = remaining;
@@ -5517,19 +5525,33 @@ fn expanded_ribbon_cross_width(node: &DockNode, ribbon_axis: Axis, length: f32, 
                 toolbar_cross_extent(length, config.tiles(), config.tile_style, ribbon_axis)
             }
         }
-        DockNode::Tabs { panels, .. } if panels.iter().any(|p| p.kind() == PanelKind::Tiles) => {
-            panels
-                .iter()
-                .filter_map(|p| layout.panel(*p).ok())
-                .filter(|p| p.id.kind() == PanelKind::Tiles)
-                .map(|p| p.tile_style.size()[usize::from(ribbon_axis == Axis::Horizontal)])
-                .fold(TILE_SIZE, f32::max)
-                + 2.0 * TOOLBAR_PADDING
-                + if ribbon_axis == Axis::Horizontal {
-                    TAB_BAR_HEIGHT
-                } else {
-                    0.0
-                }
+        DockNode::Tabs { panels, active, .. } if panels.iter().any(|p| p.kind() == PanelKind::Tiles) => {
+            if ribbon_axis == Axis::Horizontal && panels.iter().all(|p| p.kind() == PanelKind::Tiles) {
+                let config = layout.panel(*active).unwrap();
+                let [w, h] = config.tile_style.size();
+                let gap = config.tile_style.gap();
+                let lanes = toolbar_lanes_in(
+                    (length - 2.0 * TOOLBAR_PADDING).max(1.0),
+                    config.tiles(),
+                    w,
+                    gap,
+                    ribbon_axis,
+                );
+                lanes as f32 * (h + gap) - gap + 2.0 * TOOLBAR_PADDING + TAB_BAR_HEIGHT
+            } else {
+                panels
+                    .iter()
+                    .filter_map(|p| layout.panel(*p).ok())
+                    .filter(|p| p.id.kind() == PanelKind::Tiles)
+                    .map(|p| p.tile_style.size()[usize::from(ribbon_axis == Axis::Horizontal)])
+                    .fold(TILE_SIZE, f32::max)
+                    + 2.0 * TOOLBAR_PADDING
+                    + if ribbon_axis == Axis::Horizontal {
+                        TAB_BAR_HEIGHT
+                    } else {
+                        0.0
+                    }
+            }
         }
         DockNode::Tabs { .. } => 0.0,
         DockNode::Split {
@@ -6802,7 +6824,6 @@ mod tests {
                 );
                 layout.validate().unwrap();
             }
-            // An explicitly expanded, multi-lane dock keeps its allocation.
             let band = layout
                 .bands
                 .iter_mut()
@@ -6824,7 +6845,12 @@ mod tests {
                 .find(|g| g.active == Panel::Toolbar)
                 .unwrap()
                 .bounds;
-            assert_eq!(before, after);
+            if matches!(edge, Edge::Top | Edge::Bottom) {
+                assert_eq!(before.height, TileStyle::Small.size()[1]);
+                assert_eq!(after.height, TileStyle::Large.size()[1]);
+            } else {
+                assert_eq!(before, after);
+            }
         }
         let mut layout = DockLayout::default();
         layout

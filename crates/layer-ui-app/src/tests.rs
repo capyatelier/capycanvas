@@ -16412,7 +16412,8 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         let mouse_scrollbar = |device: &ClaimDevice, at: &[f32; 2]| *device == Mouse && !row.contains("scrollbar") && scrollbars.iter().any(|r| r.contains(*at));
         let edge_reach = |device: &ClaimDevice, at: &[f32; 2]| !row.contains("edge") && !matches!(scene, Form(_)) && host.resolved_layout().is_some_and(|resolved| {
             let kind = match device { Mouse => layer_ui::PointerKind::Mouse, Finger => layer_ui::PointerKind::Touch, Pen => layer_ui::PointerKind::Pen };
-            resolved.edge_grab_at(*at, kind, layer_ui::EdgeContact::Free).is_some()
+            let finger_drawing = host.latest_layout().snapshot.as_ref().is_some_and(|s| s.finger_drawing());
+            resolved.edge_grab_at(*at, kind, layer_ui::EdgeContact::Free, finger_drawing).is_some()
         });
         for device in devices {
             let probed: Vec<&(String, [f32; 2])> = points.iter().filter(|(_, at)| !mouse_scrollbar(device, at) && !edge_reach(device, at)).collect();
@@ -23627,7 +23628,8 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
                         if !under_this_scroll { continue; }
                         if base_host.resolved_layout().is_some_and(|r| {
                             let kind = if src.is_pen() { layer_ui::PointerKind::Pen } else { layer_ui::PointerKind::Touch };
-                            r.edge_grab_at(c, kind, layer_ui::EdgeContact::Free).is_some()
+                            let finger_drawing = layout.snapshot.as_ref().is_some_and(|s| s.finger_drawing());
+                            r.edge_grab_at(c, kind, layer_ui::EdgeContact::Free, finger_drawing).is_some()
                         }) { continue; }
                         let skip = match layout.parts.panel(*hit) {
                             Some((_, PP::NumericReadout { bar_track: None, .. } | PP::PaletteSwatch { .. } | PP::CurvePlot { .. } | PP::NumericDial { .. } | PP::NavigatorOverview | PP::BarReorderGrip { .. } | PP::ToolbarTile { .. })) => true,

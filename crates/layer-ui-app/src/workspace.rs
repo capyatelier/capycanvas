@@ -373,7 +373,7 @@ impl WorkspaceController {
         let rail = matches!(ws, Some(W::CollapsedColumnIcon { .. }));
         let pressed = leaf.clone();
         let revision = snapshot.edge_workspace_revision;
-        let mut edge = resolved.edge_grab_at(origin, kind, contact);
+        let mut edge = resolved.edge_grab_at(origin, kind, contact, snapshot.finger_drawing());
         if edge.is_none() && inward.is_none() { return None; }
         let original = ctx.layout_arc();
         let (down_device_ns, down_ns) = (ev.device_ns, ev.now_ns);
@@ -399,7 +399,9 @@ impl WorkspaceController {
                 EdgeGrabProgress::Pending => P::Pending,
                 EdgeGrabProgress::Abandoned => P::Declined,
                 EdgeGrabProgress::Claimed(target) => {
-                    let current = ctx.state().layout.resolved.as_ref().and_then(|r| r.edge_grab_at(origin, kind, contact));
+                    let current = ctx.state().layout.resolved.as_ref()
+                        .zip(ctx.state().snapshot.as_ref())
+                        .and_then(|(r, s)| r.edge_grab_at(origin, kind, contact, s.finger_drawing()));
                     if !current.is_some_and(|live| live.source_revision(revision) == grab.source_revision(revision)) { return P::Cancelled; }
                     let binding = original.hits.iter_owned().find_map(|(bounds, owner, hit)| {
                         let edge = match original.parts.workspace(*hit)? {
@@ -720,7 +722,8 @@ pub(crate) fn eligible_edge_reset(state: &HostState, layout: &crate::host::Layou
         return None;
     }
     let resolved = layout.resolved.as_ref()?;
-    let id = resolved.edge_reset_at(ev.pos, layer_ui_kit::pointer_kind(ev.source)?, edge_contact(layout, target, rect, ev.pos)?)?;
+    let finger_drawing = layout.snapshot.as_ref().is_some_and(|s| s.finger_drawing());
+    let id = resolved.edge_reset_at(ev.pos, layer_ui_kit::pointer_kind(ev.source)?, edge_contact(layout, target, rect, ev.pos)?, finger_drawing)?;
     let column = resolved.dividers.iter().any(|d| d.id == id && d.axis == Axis::Horizontal);
     (column && state.workspace.edge_drag.is_none()).then_some(id)
 }
@@ -3200,5 +3203,60 @@ mod tests {
         assert!(b_interaction.card_content_moving(7, &[make_placement(7, false, true, false)], false));
         assert!(b_interaction.card_content_moving(7, &[make_placement(7, false, false, true)], false));
         assert!(b_interaction.card_content_moving(7, &[make_placement(7, false, false, false)], true));
+    }
+
+    #[test]
+    fn tablet_paint_omits_top_toolbar_divider_hit_and_gates_canvas_touch_reach_on_finger_drawing() {
+        use super::WorkspacePart;
+        use ctk::pointer::ContentGestureRegion;
+        use layer_ui::Axis;
+        let vp = [1280., 800.];
+        let mut session = crate::tests::test_session_with_preset(Platform::Ios, [1280, 800], WorkspacePreset::Illustrator);
+        session.set_device_class(layer_ui::DeviceClass::Tablet);
+        session.set_viewport(vp, [1280, 800]).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Ios);
+        let s1 = crate::tests::snap_from(&mut session, None, 1);
+        assert!(s1.finger_drawing());
+        host.update_snapshot(s1.clone(), 1);
+        host.build_scene(vp, 1.0, Some(false), 1);
+
+        let resolved = host.resolved_layout().unwrap();
+        let top_div = resolved.dividers.iter().find(|d| d.band && d.axis == Axis::Vertical).unwrap();
+        assert!(top_div.fixed);
+        let top_mid = [top_div.bounds.x + top_div.bounds.width * 0.5, top_div.bounds.y + top_div.bounds.height * 0.5];
+        let layout_tree = host.latest_layout();
+        assert!(
+            !layout_tree.hits.iter().any(|(_, hit)| matches!(layout_tree.parts.workspace(*hit), Some(WorkspacePart::Divider { id, .. }) if id == top_div.id)),
+            "fixed top toolbar band divider must not emit a divider hit or resize cursor"
+        );
+        assert_eq!(layout_tree.content_revision([772., 90.]), None);
+
+        let layers = resolved.groups.iter().find(|g| g.panels.contains(&Panel::Layers)).unwrap().bounds;
+        let layers_div = resolved.dividers.iter().find(|d| d.axis == Axis::Horizontal && (d.bounds.x + d.bounds.width - layers.x).abs() < 0.5).unwrap();
+        let layers_mid = [layers_div.bounds.x + layers_div.bounds.width * 0.5, layers_div.bounds.y + layers_div.bounds.height * 0.5];
+        let near_layers = [layers_div.bounds.x - 20., 400.];
+        assert!(resolved.work_area.contains(near_layers[0], near_layers[1]));
+        assert_eq!(layout_tree.content_revision(near_layers), None, "drawing finger gets zero canvas edge reach");
+        assert!(layout_tree.content_revision([layers.x + 12., 400.]).is_some(), "panel side still reaches the Layers column edge while finger drawing");
+
+        host.pointer_hover(Some(top_mid), 10_000_000);
+        assert_eq!(host.desired_cursor(), CursorIcon::Default);
+        host.pointer_hover(Some(layers_mid), 20_000_000);
+        assert_eq!(host.desired_cursor(), CursorIcon::ColResize);
+
+        session.dispatch(UiAction::Preferences {
+            action: layer_ui::PreferenceAction::Edit {
+                id: layer_ui::PreferenceId::FingerDrawing,
+                value: layer_ui::PreferenceValue::Choice(
+                    layer_ui::FingerDrawing::ALL.iter().position(|m| *m == layer_ui::FingerDrawing::MoveCanvas).unwrap() as u32,
+                ),
+            },
+        }).unwrap();
+        let s2 = crate::tests::snap_from(&mut session, Some(&s1), 2);
+        assert!(!s2.finger_drawing());
+        host.update_snapshot(s2, 2);
+        host.build_scene(vp, 1.0, Some(false), 2);
+        assert!(host.latest_layout().content_revision(near_layers).is_some(), "navigating finger keeps 36 dp canvas reach");
+        assert_eq!(host.latest_layout().content_revision([772., 90.]), None, "top toolbar band remains fixed even when navigating");
     }
 }

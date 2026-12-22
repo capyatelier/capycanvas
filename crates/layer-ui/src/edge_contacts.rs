@@ -76,8 +76,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let UiInput::EdgeDoublePress { kind, contact, previous_position, position, viewport } = input {
             let layout = self.layout(viewport);
-            if let Some(id) = layout.edge_reset_at(position, kind, contact)
-                && previous_position.is_none_or(|point| layout.edge_reset_at(point, kind, contact) == Some(id)) {
+            let finger_drawing = self.finger_drawing();
+            if let Some(id) = layout.edge_reset_at(position, kind, contact, finger_drawing)
+                && previous_position.is_none_or(|point| layout.edge_reset_at(point, kind, contact, finger_drawing) == Some(id)) {
                 reply.change = self.dispatch(UiAction::ResetColumnWidth { id, viewport })?;
                 reply.handled = true;
             }
@@ -115,7 +116,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.edge_contacts.active.is_none() {
                     let layout = self.layout(viewport);
                     let canvas_owns = self.canvas_owns_edge(&layout, position, kind);
-                    self.edge_contacts.pending = if canvas_owns { None } else { layout.edge_grab_at(position, kind, contact).map(|grab| PendingEdge { id, kind, contact, grab, revision: self.edge_workspace_revision() }) };
+                    let finger_drawing = self.finger_drawing();
+                    self.edge_contacts.pending = if canvas_owns { None } else { layout.edge_grab_at(position, kind, contact, finger_drawing).map(|grab| PendingEdge { id, kind, contact, grab, revision: self.edge_workspace_revision() }) };
                 }
                 reply.edge_pending = self.edge_contacts.pending.is_some_and(|pending| pending.id == id);
                 reply.edge_select_on_release = reply.edge_pending && self.edge_contacts.pending.is_some_and(|pending| pending.grab.resizes(Axis::Vertical));
@@ -134,7 +136,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     EdgeGrabProgress::Abandoned => {}
                     EdgeGrabProgress::Claimed(target) => {
                         if kind == PointerKind::Touch {
-                            let live = self.layout(viewport).edge_grab_at(pending.grab.origin(), kind, pending.contact);
+                            let live = self.layout(viewport).edge_grab_at(pending.grab.origin(), kind, pending.contact, self.finger_drawing());
                             if pending.revision != self.edge_workspace_revision() || !live.is_some_and(|mut grab|
                                 grab.track(position) == EdgeGrabProgress::Claimed(target) && grab.anchor(position) == pending.grab.anchor(position)) {
                                 return Ok(reply);

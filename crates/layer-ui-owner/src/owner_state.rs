@@ -52,7 +52,7 @@ impl CanvasTouch {
         match route {
             ContactRoute::SingleGesture(revision) => {
                 let admitted = phase != ContactPhase::Down || session.layout(viewport)
-                    .edge_grab_at(position_physical.map(|p| p / scale), layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free)
+                    .edge_grab_at(position_physical.map(|p| p / scale), layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free, session.finger_drawing())
                     .is_some_and(|grab| grab.source_revision(session.edge_workspace_revision()) == revision);
                 session.canvas_touch(id, phase, position_physical, viewport, admitted, time_ns)
             }
