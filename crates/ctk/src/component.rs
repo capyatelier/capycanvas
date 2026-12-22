@@ -9,8 +9,8 @@ use ctk_scene::{Rect, ScrollId, TransformId};
 
 use crate::a11y::{NodeOwners, TreeBuilder};
 use crate::dispatch::{
-    CaptureAction, CaptureTransition, ContactArbiter, ContactLane, DoubleClickPolicy, Effect,
-    InputDispatcher, PalmPolicy, PointerEvent, PointerPhase, PointerSource, ScrollInput, TapRole, TouchDecision,
+    CaptureAction, CaptureTransition, ContactLane, DoubleClickPolicy, Effect,
+    InputDispatcher, PointerEvent, PointerPhase, PointerSource, ScrollInput, TapRole, TouchRisk,
 };
 use crate::focus::{FocusManager, FocusModality, FocusScopeKind};
 use crate::hit::{OwnedHits, RoutedHit};
@@ -127,6 +127,7 @@ pub trait Component: Sized {
     fn directional_claim(_ctx: &Self::EventCtx<'_>, _target: &RoutedHit<Self::Target, Self::Key>, _rect: Rect,
         _event: &PointerEvent) -> Option<DirectionalClaim<Self>> { None }
     fn gesture_offers(_ctx: &Self::EventCtx<'_>, _target: &Self::Target, _event: &PointerEvent, _rect: Rect) -> LeafOffers { LeafOffers::NONE }
+    fn touch_risk(_ctx: &Self::EventCtx<'_>, _target: Option<&Self::Target>) -> TouchRisk { TouchRisk::Standard }
     fn drag_claims(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> GestureOffers { GestureOffers::NONE }
     fn holds_for_context(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn holds_for_tooltip(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
@@ -432,7 +433,8 @@ pub struct Components<C: Component> {
     display_density: crate::DisplayDensity,
     gestures: [Option<gestures::MountedContacts<C>>; ContactLane::COUNT],
     captions: [Option<gestures::CaptionHandle>; ContactLane::COUNT],
-    arbiter: ContactArbiter,
+    pen_down: Vec<u64>,
+    guarded_touches: Vec<u64>,
     deadlines: Vec<(u64, u64, Update<C::Msg>)>,
     held_pointer: Option<(u64, PointerEvent)>,
     precise_scroll: Option<PreciseScrollOwner<C::Target, C::Key>>,
@@ -451,7 +453,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), double_click: DoubleClickPolicy::default(), display_density: crate::DisplayDensity::DEFAULT, gestures: [None, None, None], captions: [None, None, None], pen_down: Vec::new(), guarded_touches: Vec::new(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true, reconcile_repaint: false, corner_curve,
         }
@@ -483,50 +485,37 @@ impl<C: Component> Components<C> {
         }
     }
 
-    pub fn contact_policy(&self) -> PalmPolicy { self.arbiter.policy() }
-
-    pub fn set_contact_policy(&mut self, policy: PalmPolicy) { self.arbiter.set_policy(policy); }
-
-    pub fn pen_seen(&self) -> bool { self.arbiter.pen_seen() }
-
-    pub fn set_pen_seen(&mut self, seen: bool) { self.arbiter.set_pen_seen(seen); }
-
-    pub fn will_suppress_pointer(&self, event: &PointerEvent) -> bool {
-        match event.source {
-            PointerSource::Touch { id } => self.arbiter.will_suppress_touch(id, event.phase),
-            _ => false,
-        }
+    pub fn touch_is_palm_guarded(&self, event: &PointerEvent) -> bool {
+        let PointerSource::Touch { id } = event.source else { return false };
+        self.gestures[ContactLane::Touch.index()].as_ref().is_some_and(|g| g.palm_guarded)
+            || self.guarded_touches.contains(&id)
+            || event.palm().pen_recent
     }
 
-    pub fn consume_suppressed_pointer(&mut self, event: &PointerEvent) -> bool {
+    pub(crate) fn admit_pointer(&mut self, event: &PointerEvent, risk: TouchRisk) -> PointerAdmission {
         match event.source {
-            PointerSource::Touch { id } if self.arbiter.will_suppress_touch(id, event.phase) => {
-                let _ = self.arbiter.admit_touch(id, event.phase);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub(crate) fn admit_pointer(&mut self, event: &PointerEvent) -> PointerAdmission {
-        match event.source {
-            PointerSource::Touch { id } => match self.arbiter.admit_touch(id, event.phase) {
-                TouchDecision::Allow => PointerAdmission::Allow,
-                TouchDecision::Suppress => PointerAdmission::Suppress,
-            },
-            PointerSource::Pen { tool_id } => {
-                if self.arbiter.on_pen_event(tool_id, event.phase) {
-                    PointerAdmission::PenCancelTouch
-                } else {
+            PointerSource::Touch { id } => match event.phase {
+                PointerPhase::Down => {
+                    if !self.pen_down.is_empty() || (event.palm().controls_ignored && risk != TouchRisk::AlwaysAllowFinger) {
+                        self.guarded_touches.retain(|&k| k != id);
+                        return PointerAdmission::Suppress;
+                    }
+                    if event.palm().pen_recent && !self.guarded_touches.contains(&id) { self.guarded_touches.push(id); }
                     PointerAdmission::Allow
                 }
-            }
-            PointerSource::Mouse { .. } => {
-                if event.phase == PointerPhase::Down {
-                    self.arbiter.on_mouse_down();
+                PointerPhase::Move => PointerAdmission::Allow,
+                _ => { self.guarded_touches.retain(|&k| k != id); PointerAdmission::Allow }
+            },
+            PointerSource::Pen { tool_id } => match event.phase {
+                PointerPhase::Down => {
+                    if !self.pen_down.contains(&tool_id) { self.pen_down.push(tool_id); }
+                    self.guarded_touches.clear();
+                    PointerAdmission::PenCancelTouch
                 }
-                PointerAdmission::Allow
-            }
+                PointerPhase::Move => { if !self.pen_down.contains(&tool_id) { self.pen_down.push(tool_id); } PointerAdmission::Allow }
+                _ => { self.pen_down.retain(|&k| k != tool_id); PointerAdmission::Allow }
+            },
+            PointerSource::Mouse { .. } => PointerAdmission::Allow,
         }
     }
 

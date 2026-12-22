@@ -75,6 +75,21 @@ impl FingerDrawing {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum DrawingHand { #[default] Auto, Left, Right }
+impl DrawingHand {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Left, Self::Right];
+    pub fn is_default(&self) -> bool { *self == Self::Auto }
+    pub fn localized_label(self, localizer: &Localizer) -> std::sync::Arc<str> {
+        localizer.text(match self {
+            Self::Auto => MessageId::SETTINGS_AUTO,
+            Self::Left => MessageId::SETTINGS_HAND_LEFT,
+            Self::Right => MessageId::SETTINGS_HAND_RIGHT,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ZenIcon {
     #[default]
     LookingUp,
@@ -116,6 +131,10 @@ pub struct Settings {
     pub zen_show_capy: bool,
     pub phone_swap_sides: bool,
     pub finger_drawing: FingerDrawing,
+    #[serde(skip_serializing_if = "DrawingHand::is_default")]
+    pub drawing_hand: DrawingHand,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_fingers_on_controls: bool,
     pub pen_seen: bool,
     /// Shared by Quick Mask and every saved selection, across documents.
     pub selection_painting: layer_core::SelectionPaintBehavior,
@@ -281,6 +300,8 @@ impl Default for Settings {
             zen_show_capy: true,
             phone_swap_sides: false,
             finger_drawing: FingerDrawing::Auto,
+            drawing_hand: DrawingHand::Auto,
+            ignore_fingers_on_controls: false,
             pen_seen: false,
             selection_painting: Default::default(),
             pressure_curve: layer_core::PressureResponse::default(),
@@ -536,6 +557,8 @@ pub enum PreferenceId {
     Cursor,
     BrushOutline,
     FingerDrawing,
+    IgnoreFingersOnControls,
+    DrawingHand,
     PanSpeed,
     ZoomSpeed,
     WheelBehavior,
@@ -576,6 +599,8 @@ impl PreferenceId {
             Self::Cursor => "cursor",
             Self::BrushOutline => "brush-outline",
             Self::FingerDrawing => "finger-drawing",
+            Self::IgnoreFingersOnControls => "ignore-fingers-on-controls",
+            Self::DrawingHand => "drawing-hand",
             Self::PanSpeed => "pan-speed",
             Self::ZoomSpeed => "zoom-speed",
             Self::WheelBehavior => "wheel-behavior",
@@ -1408,6 +1433,17 @@ impl Settings {
                     }),
                 ],
             }, PreferenceGroup {
+                title: localizer.text(MessageId::SETTINGS_PALM_REJECTION).to_string(),
+                rows: vec![
+                    row(IgnoreFingersOnControls, &localizer.text(MessageId::SETTINGS_IGNORE_FINGERS_ON_CONTROLS), "", PreferenceKind::Switch { active: self.ignore_fingers_on_controls }),
+                    row(DrawingHand, &localizer.text(MessageId::SETTINGS_DRAWING_HAND), "", PreferenceKind::Choice {
+                        presentation: ChoicePresentation::Dropdown,
+                        options: crate::DrawingHand::ALL.iter().map(|hand| hand.localized_label(localizer).to_string()).collect(),
+                        icons: Vec::new(),
+                        selected: crate::DrawingHand::ALL.iter().position(|hand| *hand == self.drawing_hand).unwrap() as u32,
+                    }),
+                ],
+            }, PreferenceGroup {
                 title: localizer.text(MessageId::SETTINGS_NAVIGATION).to_string(),
                 rows: vec![
                     row(RotateWithTwoFingers, &localizer.text(MessageId::SETTINGS_ROTATE_WITH_TWO_FINGERS), "", PreferenceKind::Switch { active: self.rotate_with_two_fingers }),
@@ -1602,7 +1638,9 @@ impl Settings {
             .zip(groups)
             .map(|(id, mut groups)| {
                 if !platform.touch_gestures() {
-                    for group in &mut groups { group.rows.retain(|row| row.id != PreferenceId::FingerDrawing); }
+                    for group in &mut groups {
+                        group.rows.retain(|row| !matches!(row.id, PreferenceId::FingerDrawing | PreferenceId::IgnoreFingersOnControls | PreferenceId::DrawingHand));
+                    }
                     groups.retain(|group| !group.rows.is_empty());
                 }
                 if id == SettingsPage::Input && platform.pen_buttons() {
@@ -1724,6 +1762,8 @@ impl Settings {
             Cursor => self.cursor_shape = CursorShape::CHOICES[value.choice().unwrap() as usize],
             BrushOutline => self.brush_outline = crate::BrushOutline::CHOICES[value.choice().unwrap() as usize],
             FingerDrawing => self.finger_drawing = crate::FingerDrawing::ALL[value.choice().unwrap() as usize],
+            IgnoreFingersOnControls => self.ignore_fingers_on_controls = matches!(value, PreferenceValue::Bool(true)),
+            DrawingHand => self.drawing_hand = crate::DrawingHand::ALL[value.choice().unwrap() as usize],
             ZenIcon => self.zen_icon = crate::ZenIcon::CHOICES[value.choice().unwrap() as usize].0,
             ZenShowCapy => self.zen_show_capy = matches!(value, PreferenceValue::Bool(true)),
             DarkBase | LightBase => {
@@ -3635,5 +3675,34 @@ mod watercolor_drying_saved_state_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn palm_rejection_settings_default_leniently_and_show_on_touch_page() {
+        let missing = Settings::restore(r#"{"version":1,"finger_drawing":"off"}"#);
+        assert_eq!(missing.drawing_hand, DrawingHand::Auto);
+        assert!(!missing.ignore_fingers_on_controls);
+
+        let unknown = Settings::restore(r#"{"version":1,"drawing_hand":"ambidextrous","ignore_fingers_on_controls":"yes"}"#);
+        assert_eq!(unknown.drawing_hand, DrawingHand::Auto);
+        assert!(!unknown.ignore_fingers_on_controls);
+
+        let valid = Settings::restore(r#"{"version":1,"drawing_hand":"left","ignore_fingers_on_controls":true}"#);
+        assert_eq!(valid.drawing_hand, DrawingHand::Left);
+        assert!(valid.ignore_fingers_on_controls);
+
+        let default_json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!default_json.contains("drawing_hand") && !default_json.contains("ignore_fingers_on_controls"));
+
+        let loc = Localizer::shared(UiLanguage::English);
+        let touch_page = Settings::default()
+            .localized_pages(Platform::Ios, &loc)
+            .into_iter()
+            .find(|p| p.id == SettingsPage::Touch)
+            .unwrap();
+        assert_eq!(touch_page.groups[1].title, "Palm rejection");
+        let ids: Vec<_> = touch_page.groups[1].rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![PreferenceId::IgnoreFingersOnControls, PreferenceId::DrawingHand]);
+        assert!(Settings::default().localized_field(PreferenceId::DrawingHand, Platform::Mac, &loc).is_err());
     }
 }

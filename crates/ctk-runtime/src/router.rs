@@ -6,8 +6,8 @@ use crate::state::{
     ShellUiMsg, ShellUiSender,
 };
 use ctk::{
-    ContactArbiter, ImeEvent, KeyModifiers, MouseButton, OutputScale, PalmPolicy, Point,
-    PointerPhase, PointerSource, PressGrant, TouchDecision, WindowLogical,
+    ContactArbiter, ImeEvent, KeyModifiers, MouseButton, OutputScale, PalmGeometry, PalmPolicy, PalmTouch, Point,
+    PointerPhase, PointerSource, PressGrant, TouchDecision, TouchRisk, WindowLogical,
 };
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -177,6 +177,7 @@ struct EdgeBackContact {
     viewport: [f32; 2],
     insets: [f32; 2],
     blocked: Vec<ctk_scene::Rect>,
+    gestures_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,12 +348,14 @@ pub struct ContentTouch {
     pub phase: PointerPhase,
     pub position_physical: [f32; 2],
     pub time: InputTimestamp,
+    pub gestures_only: bool,
 }
 
 const MOUSE_HOVER: PointerSource = PointerSource::Mouse { button: MouseButton::Primary };
 
 enum PressRoute {
-    Menu { generation: u64, rows_id: u64, row: Option<usize> },
+    Ignored,
+    Menu { generation: u64, rows_id: u64, row: Option<usize>, controls_ignored: bool },
     Dismiss { menu: Option<u64>, transient: Option<u64> },
     Ui { presentation: Arc<crate::state::PresentedHitSnapshot>, transient: Option<u64>, exclusive: bool },
     Content { presentation: Arc<crate::state::PresentedHitSnapshot>, transient: Option<u64> },
@@ -379,6 +382,7 @@ pub struct InputRouter {
     dismissed_menu: Option<u64>,
     dismissed_transient: Option<u64>,
     arbiter: ContactArbiter,
+    last_synced_policy: PalmPolicy,
     scroll_stream: ScrollStream,
     edge_back: ctk::EdgeBackTrack,
     edge_back_contact: Option<EdgeBackContact>,
@@ -411,6 +415,7 @@ impl InputRouter {
             dismissed_menu: None,
             dismissed_transient: None,
             arbiter: ContactArbiter::default(),
+            last_synced_policy: PalmPolicy::default(),
             scroll_stream: ScrollStream::default(),
             edge_back: ctk::EdgeBackTrack::default(),
             edge_back_contact: None,
@@ -424,6 +429,28 @@ impl InputRouter {
     pub fn set_contact_policy(&mut self, policy: PalmPolicy) {
         self.arbiter.set_policy(policy);
     }
+
+    fn replace_touch_contact(&mut self, slot: i32, next: (u64, [f32; 2], CaptureTarget), scale: f32, time: InputTimestamp, content: &mut Vec<ContentTouch>) {
+        if let Some((old_id, old_pos, old_target)) = self.touch_contacts.insert(slot, next) {
+            let _ = self.arbiter.admit_touch(old_id, PointerPhase::Cancel, Some(old_pos), time.event_ns, PalmGeometry::new([0.0; 2], None), TouchRisk::Standard);
+            self.sync_recency();
+            if !old_target.is_ignored() {
+                if old_target == CaptureTarget::EdgeBack { self.cancel_edge_back(time.event_ns); }
+                else { self.deliver_touch(old_target, old_id, PointerPhase::Cancel, old_pos, scale, None, None, time, PalmTouch::NONE, content); }
+            }
+        }
+    }
+
+    fn sync_palm(&mut self) {
+        let palm = self.shared.ui.palm();
+        if palm.policy != self.last_synced_policy {
+            self.last_synced_policy = palm.policy;
+            self.arbiter.set_policy(palm.policy);
+        }
+        if palm.pen_seen { self.arbiter.set_pen_seen(true); }
+    }
+
+    fn sync_recency(&self) { self.shared.shell.set_pen_recent_until(self.arbiter.pen_recent_until_ns()); }
 
     fn cancel_active_touches(&mut self, scale: f32, time: InputTimestamp, emit: &mut impl FnMut(RouterAction)) {
         let mut content = Vec::new();
@@ -440,7 +467,7 @@ impl InputRouter {
                 if old_target == CaptureTarget::EdgeBack {
                     self.cancel_edge_back(time.event_ns);
                 } else {
-                    self.deliver_touch(old_target, id, PointerPhase::Cancel, pos, scale, None, None, time, &mut content);
+                    self.deliver_touch(old_target, id, PointerPhase::Cancel, pos, scale, None, None, time, PalmTouch::NONE, &mut content);
                 }
             }
         }
@@ -461,12 +488,13 @@ impl InputRouter {
                     self.deliver_ui_pointer(PointerPhase::Cancel, PointerSource::Pen { tool_id }, pos, KeyModifiers::default(), None, None, time.event_ns);
                 }
                 CaptureTarget::Menu { generation, rows_id, row } => {
-                    self.send_menu_contact(generation, rows_id, row, PointerSource::Pen { tool_id }, PointerPhase::Cancel, pos, time.event_ns);
+                    self.send_menu_contact(generation, rows_id, row, PointerSource::Pen { tool_id }, PointerPhase::Cancel, pos, time.event_ns, PalmTouch::NONE);
                 }
                 _ => {}
             }
         }
         self.arbiter.end_pens();
+        self.sync_recency();
     }
 
     fn withdraw_content_hover(&mut self, emit: &mut impl FnMut(RouterAction)) {
@@ -505,7 +533,7 @@ impl InputRouter {
 
     pub fn hits_ui_for(&self, pos: [f32; 2], is_touch: bool) -> bool {
         let snap = self.shared.ui.presented_hits.load();
-        self.active_menu_in(&snap).is_some_and(|m| m.contains(pos, snap.regions.corner_curve())) || snap.regions.opaque_at_for(pos, is_touch)
+        self.active_menu_in(&snap).is_some_and(|m| m.contains(pos, snap.regions.corner_curve())) || snap.opaque_hit_at(pos, is_touch).is_some()
     }
 
     pub fn window_part_at(&self, pos: [f32; 2]) -> Option<ctk_scene::WindowPart> {
@@ -517,13 +545,26 @@ impl InputRouter {
         self.shared.ui.presented_hits.load().regions.caption_band()
     }
 
-    fn classify_press(&self, pos: [f32; 2], is_touch: bool, allow_dismiss: bool, exempt_triggers: bool) -> PressRoute {
+    fn classify_press(
+        &self,
+        pos: [f32; 2],
+        is_touch: bool,
+        allow_dismiss: bool,
+        exempt_triggers: bool,
+        suppress_canvas_dismiss: bool,
+        controls_ignored: bool,
+    ) -> PressRoute {
         self.shared.ui.classify_presented_scene(|snap| {
             let curve = snap.regions.corner_curve();
+            let controls_ignored = is_touch && controls_ignored && !snap.regions.preferences_open();
             let menu = self.active_menu_in(snap);
             if let Some(menu) = menu && let Some(pane) = menu.hit_pane(pos, curve) {
-                return (PressRoute::Menu { generation: menu.generation, rows_id: pane.rows_id, row: pane.hit_row(pos) }, false);
+                return (PressRoute::Menu { generation: menu.generation, rows_id: pane.rows_id, row: pane.hit_row(pos), controls_ignored }, false);
             }
+            let top = snap.opaque_hit_at(pos, is_touch);
+            let over_ui = top.is_some();
+            let ignored = controls_ignored && top.is_some_and(|r| !r.allow_finger);
+            let allow_dismiss = allow_dismiss && !ignored && !(suppress_canvas_dismiss && !over_ui);
             let transient = snap.regions.1
                 .filter(|r| allow_dismiss && self.dismissed_transient != Some(r.generation) && !r.contains(pos, curve));
             let dismiss_menu = allow_dismiss
@@ -532,9 +573,12 @@ impl InputRouter {
             if dismiss_menu.is_some() || transient.is_some_and(|r| r.consume_outside) {
                 return (PressRoute::Dismiss { menu: dismiss_menu, transient: transient.map(|r| r.generation) }, false);
             }
+            if ignored {
+                return (PressRoute::Ignored, false);
+            }
             let transient = transient.map(|r| r.generation);
-            if snap.regions.opaque_at_for(pos, is_touch) {
-                let exclusive = is_touch && snap.regions.exclusive_touch_at(pos);
+            if let Some(top) = top {
+                let exclusive = is_touch && top.exclusive_touch;
                 (PressRoute::Ui { presentation: Arc::clone(snap), transient, exclusive }, true)
             } else {
                 (PressRoute::Content { presentation: Arc::clone(snap), transient }, false)
@@ -651,7 +695,8 @@ impl InputRouter {
         self.flush_touch(&mut emit);
         let pos = position_logical.unwrap_or(self.pointer_logical);
         let is_mouse = matches!(source, PointerSource::Mouse { .. });
-        match self.classify_press(pos, source.is_touch(), true, false) {
+        match self.classify_press(pos, source.is_touch(), true, false, false, false) {
+            PressRoute::Ignored => false,
             PressRoute::Menu { .. } => !is_mouse,
             PressRoute::Dismiss { menu, transient } => {
                 if is_mouse {
@@ -699,7 +744,7 @@ impl InputRouter {
             .collect();
         for &slot in &edge_back_slots {
             if let Some((contact_id, _, _)) = self.touch_contacts.remove(&slot) {
-                let _ = self.arbiter.admit_touch(contact_id, PointerPhase::Cancel);
+                let _ = self.arbiter.admit_touch(contact_id, PointerPhase::Cancel, None, input_ns, PalmGeometry::new([0.0; 2], None), TouchRisk::Standard);
                 self.cancel_edge_back(input_ns);
             }
         }
@@ -710,7 +755,7 @@ impl InputRouter {
             .collect();
         for &slot in &ui_touch_slots {
             if let Some((contact_id, pos, _)) = self.touch_contacts.remove(&slot) {
-                let _ = self.arbiter.admit_touch(contact_id, PointerPhase::Cancel);
+                let _ = self.arbiter.admit_touch(contact_id, PointerPhase::Cancel, None, input_ns, PalmGeometry::new([0.0; 2], None), TouchRisk::Standard);
                 self.deliver_ui_pointer(PointerPhase::Cancel, PointerSource::Touch { id: contact_id },
                     pos, KeyModifiers::default(), None, None, input_ns);
             }
@@ -762,7 +807,7 @@ impl InputRouter {
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         input_ns: u64,
     ) {
-        self.deliver_ui_pointer_with(phase, source, position_logical, modifiers, press_grant, presentation, input_ns, false);
+        self.deliver_ui_pointer_with(phase, source, position_logical, modifiers, press_grant, presentation, input_ns, false, PalmTouch::NONE);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -776,6 +821,7 @@ impl InputRouter {
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         input_ns: u64,
         window_leave: bool,
+        palm: PalmTouch,
     ) {
         self.note_ui_input(input_ns);
         let input_seq = self.shared.shell.alloc_input_seq();
@@ -789,6 +835,7 @@ impl InputRouter {
             input_ns,
             input_seq,
             window_leave,
+            palm,
         });
     }
 
@@ -806,7 +853,7 @@ impl InputRouter {
         let pos = self.pointer_logical;
         match target {
             CaptureTarget::Ui => self.deliver_ui_pointer_with(
-                phase, PointerSource::Mouse { button }, pos, modifiers, None, None, time.event_ns, window_leave,
+                phase, PointerSource::Mouse { button }, pos, modifiers, None, None, time.event_ns, window_leave, PalmTouch::NONE,
             ),
             CaptureTarget::Content => emit(RouterAction::ContentPointer {
                 id: 1, phase, button,
@@ -828,12 +875,13 @@ impl InputRouter {
         press_grant: Option<PressGrant>,
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         time: InputTimestamp,
+        palm: PalmTouch,
         content: &mut Vec<ContentTouch>,
     ) {
         match target {
-            CaptureTarget::Ui | CaptureTarget::ExclusiveUi => self.deliver_ui_pointer(
+            CaptureTarget::Ui | CaptureTarget::ExclusiveUi => self.deliver_ui_pointer_with(
                 phase, PointerSource::Touch { id }, position_logical, KeyModifiers::default(),
-                press_grant, presentation, time.event_ns,
+                press_grant, presentation, time.event_ns, false, palm,
             ),
             CaptureTarget::Content => content.push(ContentTouch {
                 route: match self.content_touch_candidate {
@@ -846,6 +894,7 @@ impl InputRouter {
                     .to_physical(OutputScale::new(scale))
                     .to_array(),
                 time,
+                gestures_only: palm.pen_recent,
             }),
             CaptureTarget::Menu { generation, rows_id, row } => {
                 self.send_menu_contact(
@@ -856,6 +905,7 @@ impl InputRouter {
                     phase,
                     position_logical,
                     time.event_ns,
+                    palm,
                 );
             }
             CaptureTarget::EdgeBack | CaptureTarget::PopupDismissal | CaptureTarget::Suppressed | CaptureTarget::Swallowed => {}
@@ -872,6 +922,7 @@ impl InputRouter {
         phase: PointerPhase,
         pos: [f32; 2],
         input_ns: u64,
+        palm: PalmTouch,
     ) {
         if self.active_menu().is_some_and(|(m, _)| m.generation == generation) {
             self.note_ui_input(input_ns);
@@ -883,6 +934,7 @@ impl InputRouter {
                     phase,
                     row: (phase == PointerPhase::Down).then_some(row).flatten(),
                     pos,
+                    palm,
                 },
                 input_ns,
             });
@@ -927,6 +979,7 @@ impl InputRouter {
             None,
             None,
             contact.down_time,
+            PalmTouch { pen_recent: contact.gestures_only, controls_ignored: false },
             content,
         );
         if let Some(pos) = moved_pos && pos != contact.down_pos {
@@ -939,6 +992,7 @@ impl InputRouter {
                 None,
                 None,
                 time,
+                PalmTouch { pen_recent: self.arbiter.pen_recent(time.event_ns), controls_ignored: false },
                 content,
             );
         }
@@ -965,6 +1019,7 @@ impl InputRouter {
         time: InputTimestamp,
         cfg: crate::state::EditorEdgeBack,
         viewport: [f32; 2],
+        gestures_only: bool,
     ) -> bool {
         self.edge_back.reset();
         let event = Self::edge_back_event(id, PointerPhase::Down, pos, viewport, time).with_policy(cfg.policy);
@@ -981,6 +1036,7 @@ impl InputRouter {
                 viewport,
                 insets: cfg.insets,
                 blocked: cfg.blocked,
+                gestures_only,
             });
             true
         } else {
@@ -1052,6 +1108,7 @@ impl InputRouter {
                         None,
                         None,
                         contact.down_time,
+                        PalmTouch { pen_recent: contact.gestures_only, controls_ignored: false },
                         content,
                     );
                     self.deliver_touch(
@@ -1063,6 +1120,7 @@ impl InputRouter {
                         None,
                         None,
                         time,
+                        PalmTouch { pen_recent: self.arbiter.pen_recent(time.event_ns), controls_ignored: false },
                         content,
                     );
                 }
@@ -1074,52 +1132,53 @@ impl InputRouter {
         let TouchInput { slot, phase, position_logical, press_grant, time } = contact;
         match (phase, position_logical.filter(|[x, y]| x.is_finite() && y.is_finite())) {
             (PointerPhase::Down, Some(pos)) => {
+                self.sync_palm();
+                let geometry = self.shared.shell.layout.load().palm_geometry();
                 let contact_id = self.next_touch_id;
                 self.next_touch_id += 1;
-                if self.arbiter.admit_touch(contact_id, PointerPhase::Down) == TouchDecision::Suppress {
-                    if let Some((old_id, old_pos, old_target)) = self.touch_contacts.insert(slot, (contact_id, pos, CaptureTarget::Suppressed))
-                        && !old_target.is_ignored()
-                    {
-                        if old_target == CaptureTarget::EdgeBack {
-                            self.cancel_edge_back(time.event_ns);
-                        } else {
-                            self.deliver_touch(old_target, old_id, PointerPhase::Cancel, old_pos, scale, None, None, time, content);
-                        }
-                    }
+                if self.arbiter.admit_touch(contact_id, PointerPhase::Down, Some(pos), time.event_ns, geometry, TouchRisk::AlwaysAllowFinger) == TouchDecision::Suppress {
+                    self.sync_recency();
+                    self.replace_touch_contact(slot, (contact_id, pos, CaptureTarget::Suppressed), scale, time, content);
+                    return;
+                }
+                let exclusive_touch_held = self.touch_contacts.iter().any(|(&existing, &(_, _, target))| existing != slot && target == CaptureTarget::ExclusiveUi);
+                if exclusive_touch_held {
+                    self.replace_touch_contact(slot, (contact_id, pos, CaptureTarget::Swallowed), scale, time, content);
+                    return;
+                }
+                let pen_recent = self.arbiter.pen_recent(time.event_ns);
+                let preserve_mouse = self.pointer_capture.is_some();
+                let route = self.classify_press(pos, true, !preserve_mouse, true, pen_recent, self.arbiter.controls_ignored());
+                if matches!(route, PressRoute::Ignored) {
+                    self.arbiter.suppress_touch(contact_id);
+                    self.replace_touch_contact(slot, (contact_id, pos, CaptureTarget::Suppressed), scale, time, content);
                     return;
                 }
                 if self.edge_back_contact.is_some() {
                     self.release_edge_back_for_second_touch(slot, time, content);
                 }
-                let exclusive_touch_held = self.touch_contacts.iter().any(|(&existing, &(_, _, target))| existing != slot && target == CaptureTarget::ExclusiveUi);
-                let preserve_mouse = self.pointer_capture.is_some();
-                if !preserve_mouse && !exclusive_touch_held {
+                if !preserve_mouse {
                     self.withdraw_content_hover(emit);
                     self.shared.shell.remember_hover(None);
                 }
-                if !exclusive_touch_held {
-                    self.content_touch_candidate = None;
-                }
-                let single = self.touch_contacts.is_empty() && self.pointer_capture.is_none() && self.pen_captures.is_empty() && !self.arbiter.pen_active();
-                let (mut target, presentation, edge_back_cfg) = match self.classify_press(pos, true, !preserve_mouse && !exclusive_touch_held, true) {
-                    PressRoute::Menu { .. } | PressRoute::Ui { .. } | PressRoute::Content { .. } if exclusive_touch_held => (CaptureTarget::Swallowed, None, None),
-                    PressRoute::Menu { generation, rows_id, row } => {
+                self.content_touch_candidate = None;
+                let single = !self.touch_contacts.values().any(|(_, _, t)| *t != CaptureTarget::Suppressed)
+                    && self.pointer_capture.is_none()
+                    && self.pen_captures.is_empty()
+                    && !self.arbiter.pen_active();
+                let mut touch_palm = PalmTouch { pen_recent, controls_ignored: false };
+                let (mut target, presentation, edge_back_cfg) = match route {
+                    PressRoute::Ignored => return,
+                    PressRoute::Menu { generation, rows_id, row, controls_ignored } => {
                         let target = CaptureTarget::Menu { generation, rows_id, row };
-                        if let Some((old_id, old_pos, old_target)) = self.touch_contacts.insert(slot, (contact_id, pos, target))
-                            && !old_target.is_ignored()
-                        {
-                            self.deliver_touch(old_target, old_id, PointerPhase::Cancel, old_pos, scale, None, None, time, content);
-                        }
-                        self.deliver_touch(target, contact_id, phase, pos, scale, None, None, time, content);
+                        touch_palm.controls_ignored = controls_ignored;
+                        self.replace_touch_contact(slot, (contact_id, pos, target), scale, time, content);
+                        self.deliver_touch(target, contact_id, phase, pos, scale, None, None, time, touch_palm, content);
                         return;
                     }
                     PressRoute::Dismiss { menu, transient } => {
                         self.apply_outside_dismissal(menu, transient, time.event_ns);
-                        if let Some((old_id, old_pos, old_target)) = self.touch_contacts.insert(slot, (contact_id, pos, CaptureTarget::PopupDismissal))
-                            && !old_target.is_ignored()
-                        {
-                            self.deliver_touch(old_target, old_id, PointerPhase::Cancel, old_pos, scale, None, None, time, content);
-                        }
+                        self.replace_touch_contact(slot, (contact_id, pos, CaptureTarget::PopupDismissal), scale, time, content);
                         return;
                     }
                     PressRoute::Ui { presentation, transient, exclusive } => {
@@ -1127,8 +1186,8 @@ impl InputRouter {
                         (if exclusive { CaptureTarget::ExclusiveUi } else { CaptureTarget::Ui }, Some(presentation), None)
                     }
                     PressRoute::Content { presentation, transient } => {
-                        self.apply_outside_dismissal(None, transient, time.event_ns);
-                        let revision = presentation.content_gesture.as_ref().filter(|_| single).and_then(|region| region.content_revision(pos));
+                        if !pen_recent { self.apply_outside_dismissal(None, transient, time.event_ns); }
+                        let revision = presentation.content_gesture.as_ref().filter(|_| single && !pen_recent).and_then(|region| region.content_revision(pos));
                         let edge_back = single.then(|| {
                             let cfg = presentation.editor_edge_back.as_ref()?;
                             let viewport = presentation.viewport.map_or_else(
@@ -1143,44 +1202,12 @@ impl InputRouter {
                 };
                 if target == CaptureTarget::Content
                     && let Some((cfg, viewport)) = edge_back_cfg
-                    && self.try_arm_edge_back(slot, contact_id, pos, scale, time, cfg, viewport)
+                    && self.try_arm_edge_back(slot, contact_id, pos, scale, time, cfg, viewport, pen_recent)
                 {
                     target = CaptureTarget::EdgeBack;
                 }
-                if let Some((stale_id, stale_pos, stale_target)) =
-                    self.touch_contacts.insert(slot, (contact_id, pos, target))
-                    && !stale_target.is_ignored()
-                {
-                    if stale_target == CaptureTarget::EdgeBack {
-                        self.cancel_edge_back(time.event_ns);
-                    } else {
-                        self.deliver_touch(
-                            stale_target,
-                            stale_id,
-                            PointerPhase::Cancel,
-                            stale_pos,
-                            scale,
-                            None,
-                            None,
-                            time,
-                            content,
-                        );
-                    }
-                }
-                if target.is_ignored() {
-                    return;
-                }
-                self.deliver_touch(
-                    target,
-                    contact_id,
-                    PointerPhase::Down,
-                    pos,
-                    scale,
-                    press_grant,
-                    presentation,
-                    time,
-                    content,
-                );
+                self.replace_touch_contact(slot, (contact_id, pos, target), scale, time, content);
+                self.deliver_touch(target, contact_id, PointerPhase::Down, pos, scale, press_grant, presentation, time, touch_palm, content);
             }
             (PointerPhase::Move, Some(pos)) => {
                 let Some((contact_id, stored_pos, target)) = self.touch_contacts.get_mut(&slot)
@@ -1196,6 +1223,7 @@ impl InputRouter {
                     self.advance_edge_back(slot, id, PointerPhase::Move, pos, scale, time, content);
                     return;
                 }
+                let touch_palm = PalmTouch { pen_recent: self.arbiter.pen_recent(time.event_ns), controls_ignored: false };
                 self.deliver_touch(
                     target,
                     id,
@@ -1205,6 +1233,7 @@ impl InputRouter {
                     None,
                     None,
                     time,
+                    touch_palm,
                     content,
                 );
             }
@@ -1213,7 +1242,16 @@ impl InputRouter {
                 else {
                     return;
                 };
-                let _ = self.arbiter.admit_touch(contact_id, phase);
+                let touch_palm = PalmTouch { pen_recent: self.arbiter.pen_recent(time.event_ns), controls_ignored: false };
+                let _ = self.arbiter.admit_touch(
+                    contact_id,
+                    phase,
+                    position.or(Some(last_pos)),
+                    time.event_ns,
+                    PalmGeometry::new([0.0; 2], None),
+                    TouchRisk::Standard,
+                );
+                self.sync_recency();
                 if target.is_ignored() {
                     return;
                 }
@@ -1224,7 +1262,7 @@ impl InputRouter {
                     return;
                 }
                 self.deliver_touch(
-                    target, contact_id, phase, pos, scale, None, None, time, content,
+                    target, contact_id, phase, pos, scale, None, None, time, touch_palm, content,
                 );
                 self.content_touch_candidate = None;
             }
@@ -1321,7 +1359,6 @@ impl InputRouter {
                     }),
                     Some((CaptureTarget::ExclusiveUi | CaptureTarget::EdgeBack | CaptureTarget::Menu { .. } | CaptureTarget::PopupDismissal | CaptureTarget::Suppressed | CaptureTarget::Swallowed, _)) => {}
                     None => {
-                        self.arbiter.observe_hover(Some(MOUSE_HOVER), true);
                         if let Some((menu, curve)) = self.active_menu() && menu.contains(position_logical, curve) {
                             self.menu_hover(menu.generation, position_logical, modifiers, &mut emit);
                         } else {
@@ -1405,12 +1442,12 @@ impl InputRouter {
                     return;
                 }
                 self.flush_touch(&mut emit);
-                self.arbiter.on_mouse_down();
                 self.content_touch_candidate = None;
                 self.shared.shell.remember_hover(None);
                 let pos = self.pointer_logical;
-                let (target, presentation) = match self.classify_press(pos, false, true, true) {
-                    PressRoute::Menu { generation, rows_id, row } => {
+                let (target, presentation) = match self.classify_press(pos, false, true, true, false, false) {
+                    PressRoute::Ignored => return,
+                    PressRoute::Menu { generation, rows_id, row, .. } => {
                         self.withdraw_content_hover(&mut emit);
                         if button == MouseButton::Primary {
                             self.pointer_capture = Some((CaptureTarget::Menu { generation, rows_id, row }, button));
@@ -1552,13 +1589,14 @@ impl InputRouter {
             RouterInput::TouchSample { .. } | RouterInput::TouchFrame => {}
             RouterInput::TouchCancelAll { scale, time } => {
                 let mut content = Vec::new();
-                self.arbiter.reset_touches();
+                self.arbiter.cancel_touches(time.event_ns);
+                self.sync_recency();
                 let drained: Vec<_> = self.touch_contacts.drain().collect();
                 for (_, (contact_id, pos, target)) in drained {
                     if target == CaptureTarget::EdgeBack {
                         self.cancel_edge_back(time.event_ns);
                     } else if !target.is_ignored() {
-                        self.deliver_touch(target, contact_id, PointerPhase::Cancel, pos, scale, None, None, time, &mut content);
+                        self.deliver_touch(target, contact_id, PointerPhase::Cancel, pos, scale, None, None, time, PalmTouch::NONE, &mut content);
                     }
                 }
                 self.content_touch_candidate = None;
@@ -1667,10 +1705,10 @@ impl InputRouter {
                 self.flush_touch(&mut *emit);
                 let mut route = PenRoute::Content;
                 if first.phase == PenPhase::Down {
-                    route = self.route_pen(tool_id, PenPhase::Down, logical(&first), scale, modifiers, press_grant, first.time_ns, &mut *emit);
+                    route = self.route_pen(tool_id, PenPhase::Down, logical(&first), first.tilt, scale, modifiers, press_grant, first.time_ns, &mut *emit);
                 }
                 if first.phase != PenPhase::Down || batch.samples().len() > 1 {
-                    let next = self.route_pen(tool_id, last.phase, logical(&last), scale, modifiers, None, last.time_ns, &mut *emit);
+                    let next = self.route_pen(tool_id, last.phase, logical(&last), last.tilt, scale, modifiers, None, last.time_ns, &mut *emit);
                     route = match (route, next) {
                         (PenRoute::Content, PenRoute::Content) => PenRoute::Content,
                         (PenRoute::Consumed, _) | (_, PenRoute::Consumed) => PenRoute::Consumed,
@@ -1707,15 +1745,18 @@ impl InputRouter {
         tool_id: u64,
         phase: PenPhase,
         position_logical: [f32; 2],
+        tilt: [f32; 2],
         scale: f32,
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
         input_ns: u64,
         mut emit: impl FnMut(RouterAction),
     ) -> PenRoute {
+        self.sync_palm();
         match phase {
             PenPhase::Move => {
-                let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Move);
+                let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Move, Some(position_logical), Some(tilt), input_ns);
+                self.sync_recency();
                 let Some((pos, target)) = self.pen_captures.get_mut(&tool_id) else {
                     return PenRoute::Content;
                 };
@@ -1744,6 +1785,7 @@ impl InputRouter {
                             PointerPhase::Move,
                             position_logical,
                             input_ns,
+                            PalmTouch::NONE,
                         );
                         PenRoute::Consumed
                     }
@@ -1754,7 +1796,11 @@ impl InputRouter {
                 let _ = self.arbiter.on_pen_event(
                     tool_id,
                     if phase == PenPhase::Up { PointerPhase::Up } else { PointerPhase::Cancel },
+                    Some(position_logical),
+                    Some(tilt),
+                    input_ns,
                 );
+                self.sync_recency();
                 if phase == PenPhase::Up {
                     self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
                 } else {
@@ -1801,6 +1847,7 @@ impl InputRouter {
                             contact_phase,
                             position_logical,
                             input_ns,
+                            PalmTouch::NONE,
                         );
                         PenRoute::Consumed
                     }
@@ -1808,13 +1855,15 @@ impl InputRouter {
                 }
             }
             PenPhase::Down => {
-                if self.arbiter.on_pen_event(tool_id, PointerPhase::Down) {
+                if self.arbiter.on_pen_event(tool_id, PointerPhase::Down, Some(position_logical), Some(tilt), input_ns) {
                     self.cancel_active_touches(scale, InputTimestamp::same(input_ns), &mut emit);
                 }
+                self.sync_recency();
                 self.content_touch_candidate = None;
                 self.shared.shell.remember_hover(None);
-                match self.classify_press(position_logical, false, true, true) {
-                    PressRoute::Menu { generation, rows_id, row } => {
+                match self.classify_press(position_logical, false, true, true, false, false) {
+                    PressRoute::Ignored => return PenRoute::Consumed,
+                    PressRoute::Menu { generation, rows_id, row, .. } => {
                         self.withdraw_content_hover(&mut emit);
                         self.pen_captures
                             .insert(tool_id, (position_logical, CaptureTarget::Menu { generation, rows_id, row }));
@@ -1826,6 +1875,7 @@ impl InputRouter {
                             PointerPhase::Down,
                             position_logical,
                             input_ns,
+                            PalmTouch::NONE,
                         );
                         return PenRoute::Consumed;
                     }
@@ -1876,9 +1926,8 @@ impl InputRouter {
                     self.withdraw_content_hover(&mut emit);
                     return PenRoute::Consumed;
                 }
-                if !self.arbiter.pen_active() {
-                    self.arbiter.observe_hover(Some(PointerSource::Pen { tool_id }), true);
-                }
+                self.arbiter.observe_pen_hover(position_logical, Some(tilt), input_ns);
+                self.sync_recency();
                 if let Some((menu, curve)) = self.active_menu() && menu.contains(position_logical, curve) {
                     self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
                     if self.pen_over_chrome {
@@ -1925,8 +1974,9 @@ impl InputRouter {
     }
 
     fn pen_leave(&mut self, tool_id: u64, input_ns: u64, mut emit: impl FnMut(RouterAction)) {
-        self.arbiter.observe_hover(Some(PointerSource::Pen { tool_id }), false);
-        let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Leave);
+        self.arbiter.end_pen_hover(input_ns);
+        let _ = self.arbiter.on_pen_event(tool_id, PointerPhase::Leave, None, None, input_ns);
+        self.sync_recency();
         self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
         let was_over_chrome = std::mem::take(&mut self.pen_over_chrome);
         if let Some((last_pos, CaptureTarget::Ui)) = self.pen_captures.remove(&tool_id) {
@@ -2413,7 +2463,7 @@ mod tests {
             assert_eq!(sample(&f), None, "{chrome}: the pen sample ends at proximity-out");
             f.send(RouterInput::PointerMove { buttons: None, position_logical: at, scale: 1.0, modifiers, time: time(5) });
             for phase in [PointerPhase::Down, PointerPhase::Up] {
-                f.send(touch(phase, 6));
+                f.send(touch(phase, 6 + ctk::PEN_RECENT_NS));
                 f.send(RouterInput::TouchFrame);
                 assert_eq!(sample(&f), None, "{chrome}: a finger leaves no hover, and its contact ends the mouse's");
             }
@@ -3000,6 +3050,7 @@ mod tests {
                 phase: PointerPhase::Cancel,
                 position_physical: [750.0, 750.0],
                 time: InputTimestamp::same(120),
+                gestures_only: false,
             }])]
         );
         assert!(matches!(
@@ -3037,6 +3088,7 @@ mod tests {
                 phase: PointerPhase::Cancel,
                 position_physical: [750.0, 750.0],
                 time: InputTimestamp::same(130),
+                gestures_only: false,
             }])]
         );
 
@@ -3340,10 +3392,11 @@ mod tests {
         while f.ui_rx.try_recv().is_ok() {}
         let finger = |phase, ns| RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput {
             slot: 2, phase, position_logical: Some([25.0, 15.0]), press_grant: None, time: InputTimestamp::same(ns) }] };
-        assert!(f.send(finger(PointerPhase::Down, 13)).is_empty(), "a finger on a declared trigger does not dismiss the menu");
+        let after_pen = 13 + ctk::PEN_RECENT_NS;
+        assert!(f.send(finger(PointerPhase::Down, after_pen)).is_empty(), "a finger on a declared trigger does not dismiss the menu");
         assert!(std::iter::from_fn(|| f.ui_rx.try_recv().ok()).any(|msg| matches!(msg, ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Touch { .. }, .. })),
             "the finger's press reaches the UI, which switches to its menu");
-        let _ = f.send(finger(PointerPhase::Up, 13));
+        let _ = f.send(finger(PointerPhase::Up, after_pen + 1));
         while f.ui_rx.try_recv().is_ok() {}
         f.send(pointer_enter([100.0, 200.0]));
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { position_logical: Some([100.0, 200.0]), .. }));
@@ -3474,6 +3527,7 @@ mod tests {
                     phase: PointerPhase::Down,
                     row: None,
                     pos: [32.0, 64.0],
+                    ..
                 },
                 input_ns: 41,
             }
@@ -3490,6 +3544,7 @@ mod tests {
                     phase: PointerPhase::Up,
                     row: None,
                     pos: [32.0, 64.0],
+                    ..
                 },
                 input_ns: 42,
             }
@@ -4074,15 +4129,16 @@ mod tests {
         assert!(ui_msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Up, source: PointerSource::Pen { tool_id: 7 }, .. })));
         assert!(!ui_msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { source: PointerSource::Touch { .. }, .. })));
 
-        assert!(f.send(touch(2, PointerPhase::Down, [40.0, 40.0], 50)).is_empty());
+        let t2 = 50 + ctk::PEN_RECENT_NS;
+        assert!(f.send(touch(2, PointerPhase::Down, [40.0, 40.0], t2)).is_empty());
         let ui_palm_id = match f.ui_rx.try_recv() {
             Ok(ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Touch { id }, .. }) => id,
             _ => panic!("expected ui touch down"),
         };
-        assert_eq!(f.pen(7, PenPhase::Down, [120.0, 20.0], 60), (false, vec![]));
-        assert_eq!(f.pen(7, PenPhase::Up, [121.0, 20.0], 70), (false, vec![]));
-        assert!(f.send(touch(2, PointerPhase::Move, [42.0, 41.0], 75)).is_empty());
-        assert!(f.send(touch(2, PointerPhase::Up, [42.0, 41.0], 80)).is_empty());
+        assert_eq!(f.pen(7, PenPhase::Down, [120.0, 20.0], t2 + 10), (false, vec![]));
+        assert_eq!(f.pen(7, PenPhase::Up, [121.0, 20.0], t2 + 20), (false, vec![]));
+        assert!(f.send(touch(2, PointerPhase::Move, [42.0, 41.0], t2 + 25)).is_empty());
+        assert!(f.send(touch(2, PointerPhase::Up, [42.0, 41.0], t2 + 30)).is_empty());
         let msgs: Vec<_> = f.ui_rx.try_iter().collect();
         assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Cancel, source: PointerSource::Touch { id }, .. } if *id == ui_palm_id)));
         assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Pen { tool_id: 7 }, .. })));
@@ -4090,11 +4146,11 @@ mod tests {
         assert!(!msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Move | PointerPhase::Up, source: PointerSource::Touch { id }, .. } if *id == ui_palm_id)));
 
         f.publish_menu(9, Rect::new(100.0, 40.0, 120.0, 100.0), 4);
-        assert_eq!(f.pen(7, PenPhase::Hover, [140.0, 70.0], 90), (false, vec![]));
-        let palm_outside = f.send(touch(3, PointerPhase::Down, [550.0, 450.0], 95));
+        assert_eq!(f.pen(7, PenPhase::Hover, [140.0, 70.0], t2 + 40), (false, vec![]));
+        let palm_outside = f.send(touch(3, PointerPhase::Down, [180.0, 150.0], t2 + 45));
         assert!(palm_outside.is_empty());
         assert!(f.router.active_menu().is_some_and(|(m, _)| m.generation == 9));
-        assert_eq!(f.pen(7, PenPhase::Down, [140.0, 70.0], 100), (false, vec![]));
+        assert_eq!(f.pen(7, PenPhase::Down, [140.0, 70.0], t2 + 50), (false, vec![]));
         assert!(f.ui_rx.try_iter().any(|m| matches!(
             m,
             ShellUiMsg::MenuGesture {
@@ -4108,7 +4164,7 @@ mod tests {
                 ..
             }
         )));
-        assert_eq!(f.pen(7, PenPhase::Up, [140.0, 70.0], 110), (false, vec![]));
+        assert_eq!(f.pen(7, PenPhase::Up, [140.0, 70.0], t2 + 60), (false, vec![]));
         assert!(f.ui_rx.try_iter().any(|m| matches!(
             m,
             ShellUiMsg::MenuGesture {
@@ -4122,29 +4178,30 @@ mod tests {
                 ..
             }
         )));
-        assert!(f.send(touch(3, PointerPhase::Up, [550.0, 450.0], 115)).is_empty());
+        assert!(f.send(touch(3, PointerPhase::Up, [180.0, 150.0], t2 + 65)).is_empty());
         f.clear_menu();
 
-        assert_eq!(f.pen(7, PenPhase::Down, [500.0, 500.0], 120), (true, vec![]));
-        let palm_during_stroke = f.send(touch(4, PointerPhase::Down, [40.0, 40.0], 125));
+        assert_eq!(f.pen(7, PenPhase::Down, [500.0, 500.0], t2 + 70), (true, vec![]));
+        let palm_during_stroke = f.send(touch(4, PointerPhase::Down, [40.0, 40.0], t2 + 75));
         assert!(palm_during_stroke.is_empty());
         assert!(f.ui_rx.try_iter().next().is_none());
-        assert_eq!(f.pen(7, PenPhase::Up, [540.0, 500.0], 130), (true, vec![]));
-        assert!(f.send(touch(4, PointerPhase::Up, [40.0, 40.0], 135)).is_empty());
+        assert_eq!(f.pen(7, PenPhase::Up, [540.0, 500.0], t2 + 80), (true, vec![]));
+        assert!(f.send(touch(4, PointerPhase::Up, [40.0, 40.0], t2 + 85)).is_empty());
 
+        let t3 = t2 + 80 + ctk::PEN_RECENT_NS;
         let two_finger = f.send(RouterInput::Touch {
             scale: 2.0,
             contacts: vec![
-                TouchInput { slot: 10, phase: PointerPhase::Down, position_logical: Some([450.0, 400.0]), press_grant: None, time: InputTimestamp::same(150) },
-                TouchInput { slot: 11, phase: PointerPhase::Down, position_logical: Some([550.0, 400.0]), press_grant: None, time: InputTimestamp::same(151) },
+                TouchInput { slot: 10, phase: PointerPhase::Down, position_logical: Some([450.0, 400.0]), press_grant: None, time: InputTimestamp::same(t3) },
+                TouchInput { slot: 11, phase: PointerPhase::Down, position_logical: Some([550.0, 400.0]), press_grant: None, time: InputTimestamp::same(t3 + 1) },
             ],
         });
         assert_eq!(content(&two_finger).len(), 2);
         let two_finger_up = f.send(RouterInput::Touch {
             scale: 2.0,
             contacts: vec![
-                TouchInput { slot: 10, phase: PointerPhase::Up, position_logical: Some([450.0, 400.0]), press_grant: None, time: InputTimestamp::same(170) },
-                TouchInput { slot: 11, phase: PointerPhase::Up, position_logical: Some([550.0, 400.0]), press_grant: None, time: InputTimestamp::same(171) },
+                TouchInput { slot: 10, phase: PointerPhase::Up, position_logical: Some([450.0, 400.0]), press_grant: None, time: InputTimestamp::same(t3 + 20) },
+                TouchInput { slot: 11, phase: PointerPhase::Up, position_logical: Some([550.0, 400.0]), press_grant: None, time: InputTimestamp::same(t3 + 21) },
             ],
         });
         assert_eq!(content(&two_finger_up).len(), 2);
@@ -4209,6 +4266,7 @@ mod tests {
         enum Step {
             Pen(PenPhase, [f32; 2]),
             PenLeave,
+            Wait(u64),
             Finger(i32, PointerPhase, [f32; 2]),
         }
         struct Row {
@@ -4219,7 +4277,7 @@ mod tests {
             content: Vec<PointerPhase>,
             menu_after: bool,
         }
-        let (chrome, canvas, in_menu) = ([120.0, 400.0], [600.0, 400.0], [140.0, 70.0]);
+        let (chrome, canvas, in_menu, near_menu) = ([120.0, 400.0], [600.0, 400.0], [140.0, 70.0], [180.0, 150.0]);
         let stroke = |at: [f32; 2]| vec![
             Step::Pen(PenPhase::Down, at),
             Step::Pen(PenPhase::Move, [at[0] + 40.0, at[1] + 30.0]),
@@ -4228,18 +4286,21 @@ mod tests {
         let tap = |slot, at| vec![Step::Finger(slot, Down, at), Step::Finger(slot, Up, at)];
         let pen_tap = |at| vec![Step::Pen(PenPhase::Down, at), Step::Pen(PenPhase::Up, at)];
         let rows = vec![
-            Row { name: "pen stroke on the canvas, then a finger tap on chrome", menu: false,
+            Row { name: "pen stroke on the canvas, then a finger tap on far chrome", menu: false,
                 steps: [stroke(canvas), tap(1, chrome)].concat(),
                 ui: vec![(Touch, Down), (Touch, Up)], content: vec![], menu_after: false },
-            Row { name: "pen stroke on the canvas, then a finger tap on the canvas", menu: false,
-                steps: [stroke(canvas), tap(1, canvas)].concat(),
+            Row { name: "pen stroke on the canvas, then a finger tap in zone after PEN_RECENT", menu: false,
+                steps: [stroke(canvas), vec![Step::Wait(ctk::PEN_RECENT_NS)], tap(1, canvas)].concat(),
                 ui: vec![], content: vec![Down, Up], menu_after: false },
-            Row { name: "pen hovering over the canvas, then a finger tap on chrome", menu: false,
+            Row { name: "pen hovering over the canvas, then a finger tap on far chrome works", menu: false,
                 steps: [vec![Step::Pen(PenPhase::Hover, canvas)], tap(1, chrome)].concat(),
+                ui: vec![(Touch, Down), (Touch, Up)], content: vec![], menu_after: false },
+            Row { name: "pen hovering over chrome, then a finger tap in zone is suppressed", menu: false,
+                steps: [vec![Step::Pen(PenPhase::Hover, chrome)], tap(1, [140.0, 480.0])].concat(),
                 ui: vec![], content: vec![], menu_after: false },
-            Row { name: "pen hovering over chrome, then a finger tap on the canvas", menu: false,
+            Row { name: "pen hovering over chrome, then a finger tap on far canvas reaches content silently", menu: false,
                 steps: [vec![Step::Pen(PenPhase::Hover, chrome)], tap(1, canvas)].concat(),
-                ui: vec![], content: vec![], menu_after: false },
+                ui: vec![], content: vec![Down, Up], menu_after: false },
             Row { name: "pen leaves range over the canvas, then a finger tap on chrome", menu: false,
                 steps: [vec![Step::Pen(PenPhase::Hover, canvas), Step::PenLeave], tap(1, chrome)].concat(),
                 ui: vec![(Touch, Down), (Touch, Up)], content: vec![], menu_after: false },
@@ -4252,11 +4313,14 @@ mod tests {
             Row { name: "palm resting on chrome before the pen, then a pen tap on chrome", menu: false,
                 steps: [vec![Step::Finger(1, Down, [40.0, 40.0])], pen_tap(chrome), vec![Step::Finger(1, Up, [40.0, 40.0])]].concat(),
                 ui: vec![(Touch, Down), (Touch, Cancel), (Pen, Down), (Pen, Up)], content: vec![], menu_after: false },
-            Row { name: "pen hovering over an open menu, then a palm outside it", menu: true,
-                steps: [vec![Step::Pen(PenPhase::Hover, in_menu)], tap(1, canvas)].concat(),
+            Row { name: "pen hovering over an open menu, then a palm in zone keeps menu open", menu: true,
+                steps: [vec![Step::Pen(PenPhase::Hover, in_menu)], tap(1, near_menu)].concat(),
                 ui: vec![], content: vec![], menu_after: true },
-            Row { name: "pen leaves range over an open menu, then a finger tap outside it", menu: true,
-                steps: [vec![Step::Pen(PenPhase::Hover, in_menu), Step::PenLeave], tap(1, canvas)].concat(),
+            Row { name: "pen hovering over an open menu, then a canvas touch outside zone keeps menu open", menu: true,
+                steps: [vec![Step::Pen(PenPhase::Hover, in_menu)], tap(1, canvas)].concat(),
+                ui: vec![], content: vec![Down, Up], menu_after: true },
+            Row { name: "pen leaves range over an open menu, then a finger tap outside it after PEN_RECENT closes it", menu: true,
+                steps: [vec![Step::Pen(PenPhase::Hover, in_menu), Step::PenLeave, Step::Wait(ctk::PEN_RECENT_NS)], tap(1, canvas)].concat(),
                 ui: vec![], content: vec![], menu_after: false },
         ];
         for row in rows {
@@ -4265,11 +4329,13 @@ mod tests {
                 f.publish_menu(9, Rect::new(100.0, 40.0, 120.0, 100.0), 1);
             }
             let mut content_phases = Vec::new();
-            for (index, step) in row.steps.into_iter().enumerate() {
-                let ns = (index as u64 + 1) * 10_000_000;
+            let mut ns = 0u64;
+            for step in row.steps {
+                ns += 10_000_000;
                 let actions = match step {
                     Step::Pen(phase, at) => f.pen(7, phase, at, ns).1,
                     Step::PenLeave => f.send(RouterInput::ContactLeave { contact: 7, time_ns: ns }),
+                    Step::Wait(dt) => { ns += dt; vec![] }
                     Step::Finger(slot, phase, at) => f.send(RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput {
                         slot, phase, position_logical: Some(at), press_grant: None, time: InputTimestamp::same(ns),
                     }] }),
@@ -4993,8 +5059,9 @@ mod tests {
     #[test]
     fn exclusive_touch_swallows_extra_touches_while_ordinary_ui_keeps_canvas_chords_and_edge_back() {
         use PointerPhase::{Down, Move, Up};
-        for policy in [PalmPolicy::PenAware, PalmPolicy::Disabled] {
+        for policy in [PalmPolicy::default(), PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: false }] {
             let mut f = RouterFixture::new();
+            f.shared.ui.set_palm(crate::state::PresentedPalm { policy, pen_seen: false });
             f.router.set_contact_policy(policy);
             let mut builder = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
             let rail = builder.push(Rect::new(0.0, 0.0, 80.0, 900.0), true, None);
@@ -5125,5 +5192,854 @@ mod tests {
         let _ = f_back.send(btouch(7, Up, [200.0, 400.0], 145_000_000));
         let _ = f_back.send(btouch(6, Up, [360.0, 300.0], 150_000_000));
         let _ = f_back.send(btouch(5, Up, [24.0, 400.0], 155_000_000));
+    }
+
+    #[test]
+    fn finger_on_left_chrome_works_while_pen_hovers_on_right() {
+        let mut f = RouterFixture::new();
+        let ms = 1_000_000u64;
+        let sample = content_input::Sample {
+            position: [900.0, 450.0], pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2,
+            time_ns: 100 * ms, phase: PenPhase::Hover, estimate: None,
+        };
+        let norm = f.normalizers.entry(7).or_default();
+        let batch = test_batch_with(norm, 7, content_input::PressButton::Primary, BatchKind::Real, &[sample]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        let _ = f.ui_rx.try_iter().count();
+
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 1, phase: PointerPhase::Down, position_logical: Some([60.0, 450.0]),
+                press_grant: None, time: InputTimestamp::same(120 * ms),
+            }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 1, phase: PointerPhase::Move, position_logical: Some([60.0, 400.0]),
+                press_grant: None, time: InputTimestamp::same(140 * ms),
+            }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 1, phase: PointerPhase::Up, position_logical: Some([60.0, 400.0]),
+                press_grant: None, time: InputTimestamp::same(160 * ms),
+            }],
+        });
+        let phases: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
+            _ => None,
+        }).collect();
+        assert_eq!(phases, vec![PointerPhase::Down, PointerPhase::Move, PointerPhase::Up],
+            "finger on left control must reach UI while right-tilted pen hovers on right");
+    }
+
+    #[test]
+    fn resting_palm_anchor_keeps_zone_alive_past_pen_recent_after_hover_exit() {
+        let mut f = RouterFixture::new();
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(0.0, 0.0, 1200.0, 900.0), true, None);
+        f.shared.ui.set_hit_regions(hits.build());
+        let ms = 1_000_000u64;
+        let sample = content_input::Sample {
+            position: [700.0, 450.0], pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2,
+            time_ns: 100 * ms, phase: PenPhase::Hover, estimate: None,
+        };
+        let norm = f.normalizers.entry(7).or_default();
+        let batch = test_batch_with(norm, 7, content_input::PressButton::Primary, BatchKind::Real, &[sample]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        let _ = f.ui_rx.try_iter().count();
+
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 1, phase: PointerPhase::Down, position_logical: Some([780.0, 520.0]),
+                press_grant: None, time: InputTimestamp::same(120 * ms),
+            }],
+        });
+        let _ = f.send(RouterInput::ContactLeave { contact: 7, time_ns: 200 * ms });
+        let _ = f.ui_rx.try_iter().count();
+
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 2, phase: PointerPhase::Down, position_logical: Some([790.0, 530.0]),
+                press_grant: None, time: InputTimestamp::same(1_700 * ms),
+            }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 2, phase: PointerPhase::Up, position_logical: Some([790.0, 530.0]),
+                press_grant: None, time: InputTimestamp::same(1_720 * ms),
+            }],
+        });
+        let leaked: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
+            _ => None,
+        }).collect();
+        assert!(leaked.is_empty(), "resting anchor must keep zone alive 1.5 s after hover exit: {leaked:?}");
+
+        let anchor_actions = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 1, phase: PointerPhase::Move, position_logical: Some([785.0, 525.0]),
+                press_grant: None, time: InputTimestamp::same(1_750 * ms),
+            }],
+        });
+        assert!(anchor_actions.is_empty(), "resting palm anchor must not emit content touch or pinch");
+
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 1, phase: PointerPhase::Up, position_logical: Some([780.0, 520.0]),
+                press_grant: None, time: InputTimestamp::same(1_800 * ms),
+            }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 3, phase: PointerPhase::Down, position_logical: Some([790.0, 530.0]),
+                press_grant: None, time: InputTimestamp::same(2_900 * ms),
+            }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 3, phase: PointerPhase::Up, position_logical: Some([790.0, 530.0]),
+                press_grant: None, time: InputTimestamp::same(2_920 * ms),
+            }],
+        });
+        let after: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
+            _ => None,
+        }).collect();
+        assert_eq!(after, vec![PointerPhase::Down, PointerPhase::Up], "1.1 s after anchor lift zone expires");
+    }
+
+    #[test]
+    fn non_hover_pen_protects_palm_zone_for_one_second_after_lift() {
+        let mut f = RouterFixture::new();
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(0.0, 0.0, 1200.0, 900.0), true, None);
+        f.shared.ui.set_hit_regions(hits.build());
+        let ms = 1_000_000u64;
+        let _ = f.pen(7, PenPhase::Down, [700.0, 450.0], 100 * ms);
+        let _ = f.pen(7, PenPhase::Up, [700.0, 450.0], 200 * ms);
+        let _ = f.ui_rx.try_iter().count();
+
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 1, phase: PointerPhase::Down, position_logical: Some([760.0, 510.0]),
+                press_grant: None, time: InputTimestamp::same(1_100 * ms),
+            }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 1, phase: PointerPhase::Up, position_logical: Some([760.0, 510.0]),
+                press_grant: None, time: InputTimestamp::same(1_120 * ms),
+            }],
+        });
+        let blocked: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
+            _ => None,
+        }).collect();
+        assert!(blocked.is_empty(), "0.9 s after non-hover pen lift, zone tap must be ignored: {blocked:?}");
+
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 2, phase: PointerPhase::Down, position_logical: Some([760.0, 510.0]),
+                press_grant: None, time: InputTimestamp::same(1_300 * ms),
+            }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 2, phase: PointerPhase::Up, position_logical: Some([760.0, 510.0]),
+                press_grant: None, time: InputTimestamp::same(1_320 * ms),
+            }],
+        });
+        let allowed: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
+            _ => None,
+        }).collect();
+        assert_eq!(allowed, vec![PointerPhase::Down, PointerPhase::Up], "1.1 s after lift, zone tap must work without resetting grace");
+    }
+
+    #[test]
+    fn fingers_on_canvas_outside_zone_reach_content_during_pen_hover() {
+        let mut f = RouterFixture::new();
+        let ms = 1_000_000u64;
+        let sample = content_input::Sample {
+            position: [950.0, 450.0], pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2,
+            time_ns: 100 * ms, phase: PenPhase::Hover, estimate: None,
+        };
+        let norm = f.normalizers.entry(7).or_default();
+        let batch = test_batch_with(norm, 7, content_input::PressButton::Primary, BatchKind::Real, &[sample]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+
+        let down = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![
+                TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some([400.0, 400.0]), press_grant: None, time: InputTimestamp::same(120 * ms) },
+                TouchInput { slot: 2, phase: PointerPhase::Down, position_logical: Some([500.0, 400.0]), press_grant: None, time: InputTimestamp::same(125 * ms) },
+            ],
+        });
+        let touches = content(&down);
+        assert_eq!(touches.len(), 2, "two fingers outside palm zone must reach canvas during pen hover");
+        assert!(touches.iter().all(|t| t.gestures_only), "routed canvas touches during hover must carry gestures_only");
+    }
+
+    #[test]
+    fn windows_effective_dpi_uses_nominal_palm_radius_not_scaled_dpi() {
+        let mut f = RouterFixture::new();
+        f.shared.shell.layout.store(Arc::new(crate::state::ShellLayout {
+            size: crate::state::SurfaceSize::Physical([3000, 2100]),
+            scale: 1.5,
+            screen: Some(crate::state::ScreenMetrics { extent: [3000, 2100], ppi: Some(144.0), physical_ppi: None }),
+            ..Default::default()
+        }));
+        f.shared.ui.set_palm(crate::state::PresentedPalm {
+            policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: false },
+            pen_seen: true,
+        });
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(0.0, 0.0, 2000.0, 1400.0), true, None);
+        f.shared.ui.set_hit_regions(hits.build());
+        let ms = 1_000_000u64;
+        let sample = content_input::Sample {
+            position: [1500.0, 1050.0], pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2,
+            time_ns: 100 * ms, phase: PenPhase::Hover, estimate: None,
+        };
+        let norm = f.normalizers.entry(7).or_default();
+        let batch = test_batch_with(norm, 7, content_input::PressButton::Primary, BatchKind::Real, &[sample]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.5, modifiers: KeyModifiers::default(), press_grant: None }));
+        let _ = f.ui_rx.try_iter().count();
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.5,
+            contacts: vec![TouchInput {
+                slot: 1, phase: PointerPhase::Down, position_logical: Some([1480.0, 700.0]),
+                press_grant: None, time: InputTimestamp::same(120 * ms),
+            }],
+        });
+        let leaked: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
+            _ => None,
+        }).collect();
+        assert!(leaked.is_empty(), "480 pt right of tip must stay inside nominal 528 pt radius even with 144 scaled Windows DPI: {leaked:?}");
+    }
+
+    #[test]
+    fn touch_cancel_all_retires_anchor_with_one_second_grace() {
+        let mut f = RouterFixture::new();
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(0.0, 0.0, 1200.0, 900.0), true, None);
+        f.shared.ui.set_hit_regions(hits.build());
+        let ms = 1_000_000u64;
+        let sample = content_input::Sample {
+            position: [700.0, 450.0], pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2,
+            time_ns: 100 * ms, phase: PenPhase::Hover, estimate: None,
+        };
+        let norm = f.normalizers.entry(7).or_default();
+        let batch = test_batch_with(norm, 7, content_input::PressButton::Primary, BatchKind::Real, &[sample]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 1, phase: PointerPhase::Down, position_logical: Some([760.0, 510.0]),
+                press_grant: None, time: InputTimestamp::same(120 * ms),
+            }],
+        });
+        let _ = f.send(RouterInput::ContactLeave { contact: 7, time_ns: 150 * ms });
+        let _ = f.send(RouterInput::TouchCancelAll { scale: 1.0, time: InputTimestamp::same(1_650 * ms) });
+        let _ = f.ui_rx.try_iter().count();
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 2, phase: PointerPhase::Down, position_logical: Some([760.0, 510.0]),
+                press_grant: None, time: InputTimestamp::same(1_750 * ms),
+            }],
+        });
+        let blocked: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
+            _ => None,
+        }).collect();
+        assert!(blocked.is_empty(), "100 ms after TouchCancelAll retired a resting anchor, in-zone tap must stay blocked: {blocked:?}");
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 3, phase: PointerPhase::Down, position_logical: Some([760.0, 510.0]),
+                press_grant: None, time: InputTimestamp::same(2_750 * ms),
+            }],
+        });
+        let allowed: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
+            _ => None,
+        }).collect();
+        assert_eq!(allowed.len(), 1, "1.1 s after TouchCancelAll, in-zone tap must be allowed");
+    }
+
+    #[test]
+    fn ignored_chrome_touch_does_not_cancel_editor_edge_back() {
+        let mut f = RouterFixture::new();
+        f.shared.shell.layout.store(Arc::new(crate::state::ShellLayout {
+            size: crate::state::SurfaceSize::Physical([390, 844]),
+            scale: 1.0,
+            ..Default::default()
+        }));
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(300.0, 40.0, 64.0, 64.0), true, None);
+        let snap = crate::state::PresentedHitSnapshot {
+            scene_seq: 1,
+            regions: Arc::new(hits.build()),
+            viewport: Some(ctk_scene::Size::new(390.0, 844.0)),
+            editor_edge_back: Some(crate::state::EditorEdgeBack {
+                insets: [0.0, 0.0],
+                blocked: Vec::new(),
+                policy: ctk::GesturePolicy::logical(1.0),
+            }),
+            ..Default::default()
+        };
+        f.shared.ui.presented_hits.store(Arc::new(snap));
+        f.shared.ui.set_palm(crate::state::PresentedPalm {
+            policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Auto, ignore_fingers_on_controls: true },
+            pen_seen: true,
+        });
+        let ms = 1_000_000u64;
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some([2.0, 400.0]), press_grant: None, time: InputTimestamp::same(10 * ms) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Move, position_logical: Some([30.0, 400.0]), press_grant: None, time: InputTimestamp::same(30 * ms) }],
+        });
+        let _ = f.ui_rx.try_iter().count();
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 2, phase: PointerPhase::Down, position_logical: Some([332.0, 72.0]), press_grant: None, time: InputTimestamp::same(50 * ms) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Move, position_logical: Some([120.0, 400.0]), press_grant: None, time: InputTimestamp::same(70 * ms) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Up, position_logical: Some([120.0, 400.0]), press_grant: None, time: InputTimestamp::same(90 * ms) }],
+        });
+        let phases = back_gestures(&f.ui_rx);
+        assert!(phases.contains(&BackGesturePhase::Committed), "an ignored chrome touch must not cancel an active editor edge Back drag: {phases:?}");
+    }
+
+    #[test]
+    fn claimed_edge_back_commits_past_ignored_or_anchor_and_hands_off_to_pinch_across_grace_expiry() {
+        use BackGesturePhase::{Cancelled, Committed, Progress, Started};
+        use PointerPhase::{Down, Move, Up};
+        let ms = 1_000_000u64;
+        let setup = |ignore_controls: bool| {
+            let f = RouterFixture::new();
+            f.shared.shell.layout.store(Arc::new(crate::state::ShellLayout {
+                size: crate::state::SurfaceSize::Logical([390, 844]),
+                scale: 1.0,
+                ..Default::default()
+            }));
+            let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+            hits.push(Rect::new(300.0, 40.0, 64.0, 64.0), true, None);
+            let snap = crate::state::PresentedHitSnapshot {
+                scene_seq: 1,
+                regions: Arc::new(hits.build()),
+                viewport: Some(ctk_scene::Size::new(390.0, 844.0)),
+                editor_edge_back: Some(crate::state::EditorEdgeBack {
+                    insets: [0.0, 0.0],
+                    blocked: Vec::new(),
+                    policy: ctk::GesturePolicy::logical(1.0),
+                }),
+                ..Default::default()
+            };
+            f.shared.ui.presented_hits.store(Arc::new(snap));
+            f.shared.ui.set_palm(crate::state::PresentedPalm {
+                policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: ignore_controls },
+                pen_seen: true,
+            });
+            f
+        };
+        let touch = |slot, phase, pos: [f32; 2], time_ms: u64| RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(time_ms * ms) }],
+        };
+
+        let mut f = setup(true);
+        assert!(content(&f.send(touch(1, Down, [4.0, 400.0], 10))).is_empty());
+        assert!(content(&f.send(touch(1, Move, [12.0, 400.0], 30))).is_empty());
+        assert!(content(&f.send(touch(2, Down, [332.0, 72.0], 50))).is_empty());
+        assert!(content(&f.send(touch(1, Move, [120.0, 400.0], 70))).is_empty());
+        assert!(content(&f.send(touch(1, Up, [120.0, 400.0], 90))).is_empty());
+        let ignored_backs = back_gestures(&f.ui_rx);
+        assert!(matches!(ignored_backs.as_slice(), [Started, progress @ .., Committed] if !progress.is_empty() && progress.iter().all(|p| matches!(p, Progress(_)))),
+            "8 pt claimed Back must still commit past an ignored chrome touch: {ignored_backs:?}");
+
+        let mut f = setup(false);
+        let hover = content_input::Sample { position: [220.0, 380.0], pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2, time_ns: 5 * ms, phase: PenPhase::Hover, estimate: None };
+        let batch = test_batch_with(f.normalizers.entry(1).or_default(), 1, content_input::PressButton::Primary, BatchKind::Real, &[hover]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        assert!(content(&f.send(touch(1, Down, [4.0, 400.0], 10))).is_empty());
+        assert!(content(&f.send(touch(1, Move, [12.0, 400.0], 30))).is_empty());
+        assert!(content(&f.send(touch(2, Down, [300.0, 440.0], 50))).is_empty());
+        assert!(content(&f.send(touch(1, Move, [120.0, 400.0], 70))).is_empty());
+        assert!(content(&f.send(touch(1, Up, [120.0, 400.0], 90))).is_empty());
+        let anchor_backs = back_gestures(&f.ui_rx);
+        assert!(matches!(anchor_backs.as_slice(), [Started, progress @ .., Committed] if !progress.is_empty() && progress.iter().all(|p| matches!(p, Progress(_)))),
+            "8 pt claimed Back must still commit past an in-zone palm anchor: {anchor_backs:?}");
+
+        let mut f = setup(false);
+        let hover = content_input::Sample { position: [340.0, 120.0], pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2, time_ns: 10 * ms, phase: PenPhase::Hover, estimate: None };
+        let batch = test_batch_with(f.normalizers.entry(2).or_default(), 2, content_input::PressButton::Primary, BatchKind::Real, &[hover]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        let _ = f.send(RouterInput::ContactLeave { contact: 2, time_ns: 20 * ms });
+        let mut delivered = Vec::new();
+        for input in [
+            touch(1, Down, [4.0, 400.0], 50),
+            touch(1, Move, [12.0, 400.0], 80),
+            touch(2, Down, [240.0, 400.0], 1_200),
+            touch(1, Move, [22.0, 400.0], 1_220),
+            touch(2, Move, [340.0, 400.0], 1_224),
+            touch(1, Up, [22.0, 400.0], 1_240),
+            touch(2, Up, [340.0, 400.0], 1_244),
+        ] {
+            delivered.extend(content(&f.send(input)));
+        }
+        let backs = back_gestures(&f.ui_rx);
+        assert!(matches!(backs.as_slice(), [Started, progress @ .., Cancelled] if !progress.is_empty() && progress.iter().all(|p| matches!(p, Progress(_)))),
+            "admitted second canvas finger must emit exactly one Cancelled on claimed Back: {backs:?}");
+        let summary: Vec<_> = delivered.iter().map(|t| (t.id, t.phase, t.position_physical[0], t.gestures_only)).collect();
+        assert_eq!(
+            summary,
+            [
+                (1, Down, 4.0, true),
+                (1, Move, 12.0, false),
+                (2, Down, 240.0, false),
+                (1, Move, 22.0, false),
+                (2, Move, 340.0, false),
+                (1, Up, 22.0, false),
+                (2, Up, 340.0, false),
+            ],
+            "claimed Back handoff across grace expiry must preserve original Down position, time and Down recency for both fingers",
+        );
+        assert_eq!(delivered[0].time.event_ns, 50 * ms);
+    }
+
+    #[test]
+    fn ignored_chrome_tap_does_not_leak_presentation_pin_while_preserving_concurrent_pins() {
+        let mut f = RouterFixture::new();
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(20.0, 20.0, 80.0, 40.0), true, None);
+        f.shared.ui.publish_presented_hits(1, hits.build());
+        f.shared.ui.set_palm(crate::state::PresentedPalm {
+            policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Auto, ignore_fingers_on_controls: true },
+            pen_seen: true,
+        });
+        let ms = 1_000_000u64;
+        let _ = f.shared.ui.pin_presented_scene_at([50.0, 40.0]).expect("concurrent legitimate pin on scene 1");
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some([50.0, 40.0]), press_grant: None, time: InputTimestamp::same(10 * ms) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Up, position_logical: Some([50.0, 40.0]), press_grant: None, time: InputTimestamp::same(30 * ms) }],
+        });
+        assert!(f.ui_rx.try_iter().next().is_none(), "ignored chrome tap must not reach UI");
+        f.shared.ui.publish_presented_hits(2, HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
+        f.shared.ui.publish_presented_hits(3, HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
+        assert_eq!(f.shared.ui.presentation().1, 1, "concurrent legitimate pin on scene 1 must survive until its own delivery");
+        f.shared.ui.unpin_scene(1, 1);
+        assert_eq!(f.shared.ui.presentation().1, 3, "ignored chrome tap must not leak a presentation pin on scene 1");
+    }
+
+    #[test]
+    fn orphan_contact_leave_does_not_activate_ignore_fingers_before_first_pen_use() {
+        let mut f = RouterFixture::new();
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(20.0, 20.0, 80.0, 40.0), true, None);
+        f.shared.ui.publish_presented_hits(1, hits.build());
+        f.shared.ui.set_palm(crate::state::PresentedPalm {
+            policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Auto, ignore_fingers_on_controls: true },
+            pen_seen: false,
+        });
+        let ms = 1_000_000u64;
+        let _ = f.send(RouterInput::ContactLeave { contact: 99, time_ns: 10 * ms });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some([50.0, 40.0]), press_grant: None, time: InputTimestamp::same(20 * ms) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Up, position_logical: Some([50.0, 40.0]), press_grant: None, time: InputTimestamp::same(40 * ms) }],
+        });
+        let before: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
+            _ => None,
+        }).collect();
+        assert_eq!(before, vec![PointerPhase::Down, PointerPhase::Up], "orphan ContactLeave must not activate ignore_fingers_on_controls before real pen use");
+
+        let hover = content_input::Sample { position: [500.0, 300.0], pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2, time_ns: 60 * ms, phase: PenPhase::Hover, estimate: None };
+        let batch = test_batch_with(f.normalizers.entry(99).or_default(), 99, content_input::PressButton::Primary, BatchKind::Real, &[hover]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        let _ = f.send(RouterInput::ContactLeave { contact: 99, time_ns: 80 * ms });
+        let _ = f.ui_rx.try_iter().count();
+        let after_grace = 80 * ms + ctk::PEN_RECENT_NS + 100 * ms;
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 2, phase: PointerPhase::Down, position_logical: Some([50.0, 40.0]), press_grant: None, time: InputTimestamp::same(after_grace) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 2, phase: PointerPhase::Up, position_logical: Some([50.0, 40.0]), press_grant: None, time: InputTimestamp::same(after_grace + 20 * ms) }],
+        });
+        assert!(!f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::Pointer { source: PointerSource::Touch { .. }, .. })),
+            "real hover + leave on the same router must then activate ignore_fingers_on_controls");
+    }
+
+    #[test]
+    fn replaced_touch_slot_retires_resting_anchor_with_one_second_grace() {
+        let mut f = RouterFixture::new();
+        f.shared.shell.layout.store(Arc::new(crate::state::ShellLayout {
+            size: crate::state::SurfaceSize::Logical([1400, 900]),
+            scale: 1.0,
+            ..Default::default()
+        }));
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(0.0, 0.0, 1400.0, 900.0), true, None);
+        f.shared.ui.publish_presented_hits(1, hits.build());
+        f.shared.ui.set_palm(crate::state::PresentedPalm {
+            policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: false },
+            pen_seen: true,
+        });
+        let ms = 1_000_000u64;
+        let hover = content_input::Sample { position: [500.0, 400.0], pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2, time_ns: 10 * ms, phase: PenPhase::Hover, estimate: None };
+        let batch = test_batch_with(f.normalizers.entry(1).or_default(), 1, content_input::PressButton::Primary, BatchKind::Real, &[hover]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some([620.0, 440.0]), press_grant: None, time: InputTimestamp::same(20 * ms) }],
+        });
+        let _ = f.send(RouterInput::ContactLeave { contact: 1, time_ns: 30 * ms });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some([100.0, 100.0]), press_grant: None, time: InputTimestamp::same(100 * ms) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Up, position_logical: Some([100.0, 100.0]), press_grant: None, time: InputTimestamp::same(120 * ms) }],
+        });
+        let _ = f.ui_rx.try_iter().count();
+        assert!(
+            f.shared.shell.pen_recent_at(1_060 * ms),
+            "replaced anchor must start a fresh 1 s grace past the original 1,030 ms hover grace",
+        );
+        let after = 120 * ms + ctk::PEN_RECENT_NS + 200 * ms;
+        assert!(!f.shared.shell.pen_recent_at(after), "replaced touch slot must retire old anchor with 1 s grace instead of keeping pen_recent permanent");
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 2, phase: PointerPhase::Down, position_logical: Some([620.0, 440.0]), press_grant: None, time: InputTimestamp::same(after) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 2, phase: PointerPhase::Up, position_logical: Some([620.0, 440.0]), press_grant: None, time: InputTimestamp::same(after + 20 * ms) }],
+        });
+        let delivered: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
+            _ => None,
+        }).collect();
+        assert_eq!(delivered, vec![PointerPhase::Down, PointerPhase::Up], "after replaced anchor's 1 s grace expires, tap in old zone must be admitted");
+    }
+
+    #[test]
+    fn ignored_finger_allowed_target_tracks_compositor_scroll_without_rebuild_and_overlap_during_back() {
+        let mut f = RouterFixture::new();
+        f.shared.shell.layout.store(Arc::new(crate::state::ShellLayout {
+            size: crate::state::SurfaceSize::Logical([390, 844]),
+            scale: 1.0,
+            ..Default::default()
+        }));
+        f.shared.ui.set_palm(crate::state::PresentedPalm {
+            policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Auto, ignore_fingers_on_controls: true },
+            pen_seen: true,
+        });
+        let ms = 1_000_000u64;
+        let vp = Rect::new(0.0, 100.0, 200.0, 100.0);
+        let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(390.0, 844.0), 1.0);
+        let scroll_tx = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let scroll_id = scene.scrolls.push(ctk_scene::ScrollNode {
+            offset: ctk_scene::SyncedScrollOffset::new([0.0, 0.0]),
+            content_size: ctk_scene::Size::new(200.0, 300.0),
+            viewport_size: ctk_scene::Size::new(200.0, 100.0),
+            transform: scroll_tx,
+        });
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(vp, true, None);
+        let allowed_node = hits.push(Rect::new(20.0, 220.0, 160.0, 40.0), true, Some(scroll_id));
+        hits.set_allow_finger(allowed_node, true);
+        scene.hit_regions = hits.build().with_scroll_viewports(vec![(scroll_id, vp, [0.0, 0.0])]);
+        let frame = crate::state::Frame {
+            content_gesture: None,
+            editor_edge_back: None,
+            platform: Arc::default(),
+            scene_seq: 1,
+            configure_generation: 1,
+            glass_still: None,
+            hides_content: false,
+            covers_canvas: false,
+            scene,
+            direct_scroll_targets: vec![DirectScrollTarget {
+                key: ScrollAreaKey(1),
+                scroll_id,
+                viewport_rect: vp,
+                offset_y: 0.0,
+                max_scroll_y: 200.0,
+                axis: ctk::GestureAxis::Vertical,
+            }],
+            chrome_backdrop: None,
+        };
+        f.shared.ui.present_frame(&frame);
+
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Down, position_logical: Some([100.0, 140.0]), press_grant: None, time: InputTimestamp::same(10 * ms) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 1, phase: PointerPhase::Up, position_logical: Some([100.0, 140.0]), press_grant: None, time: InputTimestamp::same(20 * ms) }],
+        });
+        assert!(f.ui_rx.try_iter().next().is_none(), "before scroll, allowed hit below viewport must not admit touch at [100, 140]");
+
+        let mut scrolled_tree = frame.scene.scrolls.clone();
+        let mut transforms = frame.scene.transforms.clone();
+        scrolled_tree.scroll_by(scroll_id, [0.0, 100.0], &mut transforms);
+        assert!(f.shared.ui.present_frame_sampled(&frame, &scrolled_tree));
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 2, phase: PointerPhase::Down, position_logical: Some([100.0, 140.0]), press_grant: None, time: InputTimestamp::same(40 * ms) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 2, phase: PointerPhase::Up, position_logical: Some([100.0, 140.0]), press_grant: None, time: InputTimestamp::same(50 * ms) }],
+        });
+        let scrolled_phases: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
+            ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, presentation, .. } => {
+                if let Some(p) = presentation { f.shared.ui.unpin_scene(p.scene_seq, 1); }
+                Some(phase)
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(scrolled_phases, vec![PointerPhase::Down, PointerPhase::Up],
+            "compositor scroll without layout rebuild must move allowed target into [100, 140]");
+
+        let mut overlap_scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(390.0, 844.0), 1.0);
+        let mut overlap_hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        let lower_allowed = overlap_hits.push(Rect::new(300.0, 40.0, 64.0, 64.0), true, None);
+        overlap_hits.set_allow_finger(lower_allowed, true);
+        overlap_hits.push(Rect::new(300.0, 40.0, 64.0, 64.0), true, None);
+        overlap_scene.hit_regions = overlap_hits.build();
+        f.shared.ui.present_frame(&crate::state::Frame {
+            content_gesture: None,
+            editor_edge_back: Some(crate::state::EditorEdgeBack {
+                insets: [0.0, 0.0],
+                blocked: Vec::new(),
+                policy: ctk::GesturePolicy::logical(1.0),
+            }),
+            platform: Arc::default(),
+            scene_seq: 2,
+            configure_generation: 1,
+            glass_still: None,
+            hides_content: false,
+            covers_canvas: false,
+            scene: overlap_scene,
+            direct_scroll_targets: Vec::new(),
+            chrome_backdrop: None,
+        });
+        assert_eq!(f.shared.ui.presentation().1, 2, "no pin leaked from scene 1");
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 3, phase: PointerPhase::Down, position_logical: Some([2.0, 400.0]), press_grant: None, time: InputTimestamp::same(100 * ms) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 3, phase: PointerPhase::Move, position_logical: Some([30.0, 400.0]), press_grant: None, time: InputTimestamp::same(120 * ms) }],
+        });
+        let _ = f.ui_rx.try_iter().count();
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 4, phase: PointerPhase::Down, position_logical: Some([332.0, 72.0]), press_grant: None, time: InputTimestamp::same(140 * ms) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 4, phase: PointerPhase::Up, position_logical: Some([332.0, 72.0]), press_grant: None, time: InputTimestamp::same(150 * ms) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 3, phase: PointerPhase::Move, position_logical: Some([120.0, 400.0]), press_grant: None, time: InputTimestamp::same(160 * ms) }],
+        });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot: 3, phase: PointerPhase::Up, position_logical: Some([120.0, 400.0]), press_grant: None, time: InputTimestamp::same(180 * ms) }],
+        });
+        let mut saw_pointer = false;
+        let mut back = Vec::new();
+        for m in f.ui_rx.try_iter() {
+            match m {
+                ShellUiMsg::Pointer { .. } => saw_pointer = true,
+                ShellUiMsg::BackGesture { phase, .. } => back.push(phase),
+                _ => {}
+            }
+        }
+        assert!(!saw_pointer, "blocked hit stacked above an allowed hit must be suppressed");
+        assert!(back.contains(&BackGesturePhase::Committed), "blocked overlapping hit must not release or cancel active editor edge Back: {back:?}");
+        f.shared.ui.publish_presented_hits(3, HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
+        assert_eq!(f.shared.ui.presentation().1, 3, "blocked overlapping hit must not leak a presentation pin");
+    }
+
+    #[test]
+    fn resting_in_zone_palm_on_exclusive_rail_does_not_block_real_finger_on_rail() {
+        use PointerPhase::{Down, Move, Up};
+        let ms = 1_000_000u64;
+        let mut f = RouterFixture::new();
+        f.shared.shell.layout.store(Arc::new(crate::state::ShellLayout {
+            size: crate::state::SurfaceSize::Logical([1400, 900]),
+            scale: 1.0,
+            ..Default::default()
+        }));
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        let rail = hits.push(Rect::new(1320.0, 100.0, 80.0, 700.0), true, None);
+        hits.set_exclusive_touch(rail);
+        f.shared.ui.publish_presented_hits(1, hits.build());
+        f.shared.ui.set_palm(crate::state::PresentedPalm {
+            policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: false },
+            pen_seen: true,
+        });
+        let hover = content_input::Sample {
+            position: [1240.0, 420.0], pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2,
+            time_ns: 10 * ms, phase: PenPhase::Hover, estimate: None,
+        };
+        let batch = test_batch_with(f.normalizers.entry(1).or_default(), 1, content_input::PressButton::Primary, BatchKind::Real, &[hover]);
+        let _ = f.send(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: KeyModifiers::default(), press_grant: None }));
+        let _ = f.ui_rx.try_iter().count();
+
+        let touch = |slot, phase, pos, t_ms| RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
+        };
+        assert!(content(&f.send(touch(1, Down, [1360.0, 500.0], 20))).is_empty());
+        assert!(f.ui_rx.try_recv().is_err(), "in-zone resting palm on brush rail must be suppressed and never capture ExclusiveUi");
+        assert!(f.router.arbiter.is_touch_suppressed(1));
+
+        assert!(content(&f.send(touch(2, Down, [1360.0, 160.0], 40))).is_empty());
+        let finger_down = f.ui_rx.try_recv().expect("real finger on same brush rail must reach UI while palm rests in zone");
+        assert!(matches!(finger_down, ShellUiMsg::Pointer { phase: Down, source: PointerSource::Touch { id: 2 }, .. }));
+        if let ShellUiMsg::Pointer { presentation: Some(p), .. } = finger_down {
+            f.shared.ui.unpin_scene(p.scene_seq, 1);
+        }
+        assert!(content(&f.send(touch(2, Move, [1360.0, 200.0], 60))).is_empty());
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::Pointer { phase: Move, source: PointerSource::Touch { id: 2 }, .. })));
+
+        assert!(content(&f.send(touch(3, Down, [400.0, 400.0], 80))).is_empty(),
+            "extra canvas finger while real finger holds exclusive rail must be swallowed");
+        assert!(f.ui_rx.try_recv().is_err());
+        assert!(!f.router.arbiter.is_touch_suppressed(3), "Swallowed stays separate from palm suppression");
+
+        assert!(content(&f.send(touch(2, Up, [1360.0, 200.0], 100))).is_empty());
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::Pointer { phase: Up, source: PointerSource::Touch { id: 2 }, .. })));
+        let _ = f.send(touch(3, Up, [400.0, 400.0], 110));
+        let _ = f.send(touch(1, Up, [1360.0, 500.0], 120));
+        f.shared.ui.publish_presented_hits(2, HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
+        assert_eq!(f.shared.ui.presentation().1, 2, "neither suppressed palm nor swallowed touch may leak a pin");
+
+        let mut hits2 = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        let rail2 = hits2.push(Rect::new(1320.0, 100.0, 80.0, 700.0), true, None);
+        hits2.set_exclusive_touch(rail2);
+        f.shared.ui.publish_presented_hits(3, hits2.build());
+        f.shared.ui.set_palm(crate::state::PresentedPalm {
+            policy: PalmPolicy { drawing_hand: ctk::DrawingHand::Right, ignore_fingers_on_controls: true },
+            pen_seen: true,
+        });
+        let _ = f.send(RouterInput::ContactLeave { contact: 1, time_ns: 130 * ms });
+        let after_grace = 130 + 1_200;
+        assert!(content(&f.send(touch(4, Down, [1360.0, 160.0], after_grace))).is_empty());
+        assert!(f.ui_rx.try_recv().is_err(), "palm-ignored touch on rail must not capture ExclusiveUi");
+        let canvas_after = content(&f.send(touch(5, Down, [400.0, 400.0], after_grace + 20)));
+        assert!(matches!(canvas_after.as_slice(), [ContentTouch { phase: Down, .. }]),
+            "canvas touch must not be swallowed after a palm-ignored press on an exclusive rail");
+        let _ = f.send(touch(4, Up, [1360.0, 160.0], after_grace + 30));
+        let _ = f.send(touch(5, Up, [400.0, 400.0], after_grace + 40));
+        f.shared.ui.publish_presented_hits(4, HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
+        assert_eq!(f.shared.ui.presentation().1, 4);
+    }
+
+    #[test]
+    fn swallowed_rail_contact_keeps_counting_toward_single_finger_edge_back() {
+        use PointerPhase::{Down, Move, Up};
+        let ms = 1_000_000u64;
+        let mut f = RouterFixture::new();
+        let viewport = [390.0, 844.0];
+        let cfg = crate::state::EditorEdgeBack { insets: [0.0, 0.0], blocked: Vec::new(), policy: ctk::GesturePolicy::logical(1.0) };
+        let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(viewport[0], viewport[1]), 1.0);
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        let rail = hits.push(Rect::new(340.0, 200.0, 50.0, 200.0), true, None);
+        hits.set_exclusive_touch(rail);
+        scene.hit_regions = hits.build();
+        f.shared.ui.present_frame(&crate::state::Frame {
+            content_gesture: None,
+            editor_edge_back: Some(cfg),
+            platform: Arc::default(),
+            scene_seq: 1,
+            configure_generation: 1,
+            glass_still: None,
+            hides_content: false,
+            covers_canvas: false,
+            scene,
+            direct_scroll_targets: Vec::new(),
+            chrome_backdrop: None,
+        });
+        let touch = |slot, phase, pos, t_ms| RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
+        };
+
+        assert!(content(&f.send(touch(1, Down, [360.0, 300.0], 10))).is_empty());
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::Pointer { phase: Down, .. })));
+        assert!(content(&f.send(touch(2, Down, [200.0, 400.0], 30))).is_empty(), "B on canvas while rail A is held must be swallowed");
+        assert!(f.ui_rx.try_recv().is_err());
+        assert!(content(&f.send(touch(1, Up, [360.0, 300.0], 50))).is_empty());
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::Pointer { phase: Up, .. })));
+
+        let c_down = content(&f.send(touch(3, Down, [4.0, 400.0], 70)));
+        assert_eq!(
+            c_down.iter().map(|c| (c.phase, c.position_physical[0])).collect::<Vec<_>>(),
+            vec![(Down, 4.0)],
+            "C on free edge while swallowed B remains down must go directly to content without arming Back",
+        );
+        let c_m1 = content(&f.send(touch(3, Move, [24.0, 400.0], 90)));
+        let c_m2 = content(&f.send(touch(3, Move, [120.0, 400.0], 110)));
+        let c_up = content(&f.send(touch(3, Up, [120.0, 400.0], 130)));
+        assert_eq!(c_m1.len(), 1);
+        assert_eq!(c_m2.len(), 1);
+        assert_eq!(c_up.len(), 1);
+        assert!(back_gestures(&f.ui_rx).is_empty(), "C swipe while swallowed B remains down must emit no Back");
+
+        assert!(content(&f.send(touch(2, Up, [200.0, 400.0], 150))).is_empty(), "swallowed B lift must remain undelivered");
+        assert!(f.ui_rx.try_recv().is_err());
+
+        assert!(content(&f.send(touch(4, Down, [4.0, 400.0], 170))).is_empty());
+        assert!(content(&f.send(touch(4, Move, [24.0, 400.0], 190))).is_empty());
+        assert!(content(&f.send(touch(4, Move, [120.0, 400.0], 210))).is_empty());
+        assert!(content(&f.send(touch(4, Up, [120.0, 400.0], 230))).is_empty());
+        let phases = back_gestures(&f.ui_rx);
+        assert_eq!(phases.first(), Some(&BackGesturePhase::Started));
+        assert_eq!(phases.last(), Some(&BackGesturePhase::Committed), "Back must work normally after swallowed B lifts");
     }
 }

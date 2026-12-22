@@ -9936,7 +9936,7 @@ fn a_second_touch_disarms_a_stale_sheet_is_refused_and_swapped_sides_use_the_can
     let disarmed = h.session.sheet_edge_touch(9, C::Move, [above[0], above[1] - 80.0], h.viewport, None, h.now + 16 * MS).unwrap();
     assert!(disarmed.is_some_and(|r| r.sheet_press == Some(above) && r.sheet_edge == [None, None]), "a second touch disarms the pending grab and presses where it began");
 
-    let _ = h.session.canvas_touch(9, C::Cancel, above, h.viewport, false, h.now + 32 * MS).unwrap();
+    let _ = h.session.canvas_touch(9, C::Cancel, above, h.viewport, false, false, h.now + 32 * MS).unwrap();
     h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
     h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } }]);
     let _ = h.frame();
@@ -10659,4 +10659,107 @@ fn a_reused_phone_drawer_keeps_asking_for_the_previews_it_shows() {
         |built| built.panels.requested_filter_previews.clone());
     keeps_asking(&mut h, UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }, "Layers",
         |built| built.panels.requested_thumbnails.clone());
+}
+
+#[test]
+fn phone_preferences_stays_reachable_by_finger_when_controls_ignore_fingers() {
+    let mut h = PhoneHarness::new(Platform::Ios, [390.0, 844.0], 2.0, WorkspacePreset::Illustrator);
+    h.apply([UiAction::Preferences {
+        action: layer_ui::PreferenceAction::Edit {
+            id: layer_ui::PreferenceId::IgnoreFingersOnControls,
+            value: layer_ui::PreferenceValue::Bool(true),
+        },
+    }]);
+    Arc::make_mut(&mut Arc::make_mut(&mut h.snap).settings).settings.pen_seen = true;
+    h.host.update_snapshot(h.snap.clone(), h.now);
+    let _ = h.frame();
+
+    let bar = h.snap.phone_bar.as_deref().expect("phone bar").clone();
+    let other_tile = bar.tiles.iter().find(|t| t.kind != PhoneTileKind::Menu && t.enabled).expect("non-menu tile").id;
+    let menu_tile = bar.tiles.iter().find(|t| t.kind == PhoneTileKind::Menu).expect("menu tile").id;
+    let other_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(other_tile)).expect("other tile rect"));
+    let menu_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(menu_tile)).expect("menu tile rect"));
+
+    let tap_ignored = |h: &mut PhoneHarness, pt: [f32; 2]| {
+        let src = ctk::PointerSource::Touch { id: 77 };
+        let palm = ctk::PalmTouch { pen_recent: false, controls_ignored: true };
+        let t = h.now;
+        h.now += 20_000_000;
+        let d = h.host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Down, pt, h.viewport, t).with_device_ns(t).with_palm(palm));
+        let u = h.host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Up, pt, h.viewport, t + 10_000_000).with_device_ns(t + 10_000_000).with_palm(palm));
+        d.into_ui_actions().chain(u.into_ui_actions()).collect::<Vec<_>>()
+    };
+
+    let blocked = tap_ignored(&mut h, other_pt);
+    assert!(blocked.is_empty(), "non-menu phone tile must be blocked when controls ignore fingers");
+
+    let open_actions = tap_ignored(&mut h, menu_pt);
+    assert!(!open_actions.is_empty(), "phone Menu tile must stay reachable by finger");
+    h.apply(open_actions);
+    Arc::make_mut(&mut Arc::make_mut(&mut h.snap).settings).settings.pen_seen = true;
+    h.host.update_snapshot(h.snap.clone(), h.now);
+    let _ = h.frame();
+    assert!(h.snap.layout.phone.menu);
+
+    let view = h.snap.phone_menu.as_deref().expect("open phone menu").clone();
+    let root = h.snap.layout.phone.menu_navigation.current();
+    let page = view.pages.iter().find(|p| p.id == root).expect("root menu page");
+    let mut pref_pos = None;
+    let mut blocked_pos = None;
+    for (si, section) in page.sections.iter().enumerate() {
+        for (ri, row) in section.iter().enumerate() {
+            let pos = [si, ri];
+            if super::menu_part_reaches_preferences(&h.snap, &root, PhoneMenuPart::Row(pos)) {
+                pref_pos.get_or_insert(pos);
+            } else if row.enabled {
+                blocked_pos.get_or_insert(pos);
+            }
+        }
+    }
+    if let Some(pos) = blocked_pos
+        && let Some(rect) = h.menu_part_rect(PhoneMenuPart::Row(pos))
+    {
+        let out = tap_ignored(&mut h, PhoneHarness::center(rect));
+        assert!(out.is_empty(), "non-Preferences phone menu row must be blocked");
+    }
+    let pref_row = pref_pos.expect("phone menu row reaching Preferences");
+    let pref_rect = h.menu_part_rect(PhoneMenuPart::Row(pref_row)).expect("Preferences path rect");
+    let out = tap_ignored(&mut h, PhoneHarness::center(pref_rect));
+    assert!(!out.is_empty(), "phone menu path to Preferences must stay reachable by finger");
+}
+
+#[test]
+fn phone_zen_capy_tile_stays_reachable_by_finger_when_controls_ignore_fingers() {
+    let mut h = PhoneHarness::new(Platform::Ios, [390.0, 844.0], 2.0, WorkspacePreset::Illustrator);
+    h.apply([UiAction::Preferences {
+        action: layer_ui::PreferenceAction::Edit {
+            id: layer_ui::PreferenceId::IgnoreFingersOnControls,
+            value: layer_ui::PreferenceValue::Bool(true),
+        },
+    }]);
+    Arc::make_mut(&mut Arc::make_mut(&mut h.snap).settings).settings.pen_seen = true;
+    h.host.update_snapshot(h.snap.clone(), h.now);
+    let _ = h.frame();
+
+    let bar = h.snap.phone_bar.as_deref().expect("phone bar").clone();
+    let capy_tile = bar.tiles.iter().find(|t| t.kind == PhoneTileKind::Capy).expect("phone Capy tile").id;
+    let capy_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(capy_tile)).expect("Capy tile rect"));
+    let pen = ctk::PointerSource::Pen { tool_id: 7 };
+    let d = h.host.dispatch_pointer(ctk::PointerEvent::from_source(pen, ctk::PointerPhase::Down, capy_pt, h.viewport, h.now).with_device_ns(h.now));
+    let u = h.host.dispatch_pointer(ctk::PointerEvent::from_source(pen, ctk::PointerPhase::Up, capy_pt, h.viewport, h.now + 10_000_000).with_device_ns(h.now + 10_000_000));
+    h.apply(d.into_ui_actions().chain(u.into_ui_actions()));
+    Arc::make_mut(&mut Arc::make_mut(&mut h.snap).settings).settings.pen_seen = true;
+    h.now += ctk::PEN_RECENT_NS + 100_000_000;
+    h.host.update_snapshot(h.snap.clone(), h.now);
+    let _ = h.frame();
+    assert!(h.snap.layout.phone.hidden, "pen tap on Capy tile enters Zen");
+
+    let zen_capy_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(capy_tile)).expect("visible Zen Capy tile"));
+    let src = ctk::PointerSource::Touch { id: 78 };
+    let palm = ctk::PalmTouch { pen_recent: false, controls_ignored: true };
+    let t = h.now;
+    let d = h.host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Down, zen_capy_pt, h.viewport, t).with_device_ns(t).with_palm(palm));
+    let u = h.host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Up, zen_capy_pt, h.viewport, t + 10_000_000).with_device_ns(t + 10_000_000).with_palm(palm));
+    let exit: Vec<_> = d.into_ui_actions().chain(u.into_ui_actions()).collect();
+    assert!(!exit.is_empty(), "in phone Zen mode, finger tap on visible Capy tile must exit Zen so Preferences stays reachable");
 }

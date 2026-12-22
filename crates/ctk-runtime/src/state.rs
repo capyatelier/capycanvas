@@ -28,7 +28,7 @@ pub use ctk::PopupSlot;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PopupGesture {
     Scroll { pos: [f32; 2], delta_y: f32 },
-    Touch { source: PointerSource, phase: PointerPhase, row: Option<usize>, pos: [f32; 2] },
+    Touch { source: PointerSource, phase: PointerPhase, row: Option<usize>, pos: [f32; 2], palm: ctk::PalmTouch },
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +113,7 @@ impl DisplayRotation {
 pub struct ScreenMetrics {
     pub extent: [u32; 2],
     pub ppi: Option<f32>,
+    pub physical_ppi: Option<f32>,
 }
 
 impl ScreenMetrics {
@@ -121,7 +122,7 @@ impl ScreenMetrics {
         extent
             .iter()
             .all(|side| side.is_finite() && *side >= 1.0)
-            .then(|| Self { extent: extent.map(|side| side as u32), ppi: None })
+            .then(|| Self { extent: extent.map(|side| side as u32), ppi: None, physical_ppi: None })
     }
 }
 
@@ -168,6 +169,13 @@ impl ShellLayout {
 
     pub fn outer_corner_radius(&self) -> f32 {
         self.window_chrome().outer_corner_radius
+    }
+
+    pub fn palm_geometry(&self) -> ctk::PalmGeometry {
+        let pt_per_mm = self.screen.and_then(|s| s.physical_ppi)
+            .filter(|ppi| ppi.is_finite() && *ppi > 0.0 && self.scale.is_finite() && self.scale > 0.0)
+            .map(|ppi| ppi / 25.4 / self.scale as f32);
+        ctk::PalmGeometry::new(self.logical_size().map(|n| n as f32), pt_per_mm)
     }
 }
 
@@ -524,6 +532,7 @@ pub struct PointerHoverSample {
 pub struct ShellOwned {
     hover: Mutex<Option<PointerHoverSample>>,
     next_input_seq: AtomicU64,
+    pen_recent_until_ns: AtomicU64,
     lifecycle: AtomicU8,
     pub layout: ArcSwap<ShellLayout>,
     pub background: BackgroundFlush,
@@ -554,6 +563,12 @@ impl ShellOwned {
     pub(crate) fn alloc_input_seq(&self) -> u64 {
         self.next_input_seq.fetch_add(1, Ordering::Relaxed)
     }
+
+    pub fn set_pen_recent_until(&self, until_ns: u64) { self.pen_recent_until_ns.store(until_ns, Ordering::Release); }
+    pub fn pen_recent_at(&self, now_ns: u64) -> bool {
+        let until = self.pen_recent_until_ns.load(Ordering::Acquire);
+        until == u64::MAX || now_ns < until
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -571,11 +586,25 @@ pub struct PresentedHitSnapshot {
     pub editor_edge_back: Option<EditorEdgeBack>,
     pub viewport: Option<ctk_scene::Size>,
     pub scroll_offsets: Arc<[(ScrollAreaKey, f32)]>,
+    pub scroll_hits: Arc<[(ScrollId, ctk_scene::Rect, [f32; 2])]>,
     pub(crate) platform: Option<Arc<crate::ui::FramePlatform>>,
+}
+
+impl PresentedHitSnapshot {
+    pub fn opaque_hit_at(&self, pos: [f32; 2], is_touch: bool) -> Option<&ctk_scene::HitRegion> {
+        self.regions.opaque_hit_scrolled(pos, is_touch, &self.scroll_hits)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PresentedPalm {
+    pub policy: ctk::PalmPolicy,
+    pub pen_seen: bool,
 }
 
 pub struct UiOwned {
     pub(crate) presented_hits: ArcSwap<PresentedHitSnapshot>,
+    pub(crate) palm: ArcSwap<PresentedPalm>,
     pub(crate) input_pins: Mutex<Vec<(u64, u32)>>,
     pub(crate) direct_scrolls: Mutex<DirectScrollState>,
     caption_band: Mutex<CaptionBandWatch>,
@@ -605,6 +634,9 @@ impl UiOwned {
         let snap = self.presented_hits.load();
         self.menu_live() && snap.regions.menu().is_some_and(|menu| menu.contains(pos, snap.regions.corner_curve()))
     }
+
+    pub fn set_palm(&self, palm: PresentedPalm) { if **self.palm.load() != palm { self.palm.store(Arc::new(palm)); } }
+    pub fn palm(&self) -> Arc<PresentedPalm> { self.palm.load_full() }
 
     pub fn on_caption_band_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
         self.caption_band.lock().unwrap().listener = Some(listener);
@@ -645,16 +677,24 @@ impl UiOwned {
         let sampled = || frame.direct_scroll_targets.iter().map(|target| {
             (target.key, scrolls.get(target.scroll_id).map_or(target.offset_y, |node| target.axis.along(node.offset.current())))
         });
+        let scroll_hit = |&(id, vp, built): &(ctk_scene::ScrollId, ctk_scene::Rect, [f32; 2])| {
+            let live = scrolls.get(id).map_or(built, |node| node.offset.current());
+            (id, vp, [built[0] - live[0], built[1] - live[1]])
+        };
         let unchanged = |prev: &PresentedHitSnapshot| prev.scene_seq > frame.scene_seq
-            || (prev.scene_seq == frame.scene_seq && sampled().eq(prev.scroll_offsets.iter().copied()));
+            || (prev.scene_seq == frame.scene_seq
+                && sampled().eq(prev.scroll_offsets.iter().copied())
+                && frame.scene.hit_regions.6.iter().map(scroll_hit).eq(prev.scroll_hits.iter().copied()));
         if unchanged(&self.presented_hits.load()) { return false; }
         let pins = self.input_pins.lock().unwrap();
         let prev = self.presented_hits.load_full();
         if unchanged(&prev) { return false; }
         let offsets = sampled().collect::<Arc<[_]>>();
+        let scroll_hits = frame.scene.hit_regions.6.iter().map(scroll_hit).collect::<Arc<[_]>>();
         if prev.scene_seq == frame.scene_seq {
             let mut next = (*prev).clone();
             next.scroll_offsets = offsets;
+            next.scroll_hits = scroll_hits;
             self.presented_hits.store(Arc::new(next));
             return true;
         }
@@ -669,6 +709,7 @@ impl UiOwned {
             editor_edge_back: frame.editor_edge_back.clone(),
             viewport: Some(frame.scene.display_list.viewport),
             scroll_offsets: offsets,
+            scroll_hits,
             platform: Some(Arc::clone(&frame.platform)),
         }));
         drop(pins);
@@ -707,7 +748,7 @@ impl UiOwned {
     pub(crate) fn route_presented_scene_at<T>(&self, pos: [f32; 2], is_touch: bool, content: impl FnOnce(&PresentedHitSnapshot) -> T)
         -> Result<Arc<PresentedHitSnapshot>, T> {
         self.classify_presented_scene(|snap| {
-            if snap.regions.opaque_at_for(pos, is_touch) {
+            if snap.opaque_hit_at(pos, is_touch).is_some() {
                 (Ok(Arc::clone(snap)), true)
             } else {
                 (Err(content(snap)), false)
@@ -729,7 +770,7 @@ impl UiOwned {
         }
     }
 
-    pub(crate) fn presentation(&self) -> (Arc<PresentedHitSnapshot>, u64) {
+    pub fn presentation(&self) -> (Arc<PresentedHitSnapshot>, u64) {
         let pins = self.input_pins.lock().unwrap();
         let frame = self.presented_hits.load_full();
         let retain_from = pins.iter().map(|(seq, _)| *seq).min().unwrap_or(frame.scene_seq);
@@ -792,12 +833,14 @@ impl RuntimeCore {
             shell: ShellOwned {
                 hover: Mutex::new(None),
                 next_input_seq: AtomicU64::new(1),
+                pen_recent_until_ns: AtomicU64::new(0),
                 lifecycle: AtomicU8::new(Lifecycle::Active as u8),
                 layout: ArcSwap::from_pointee(ShellLayout::default()),
                 background: BackgroundFlush::default(),
             },
             ui: UiOwned {
                 presented_hits: ArcSwap::from_pointee(PresentedHitSnapshot::default()),
+                palm: ArcSwap::from_pointee(PresentedPalm::default()),
                 input_pins: Mutex::new(Vec::new()),
                 direct_scrolls: Mutex::new(DirectScrollState::default()),
                 caption_band: Mutex::default(),
@@ -1055,6 +1098,7 @@ pub enum ShellUiMsg {
         input_ns: u64,
         input_seq: u64,
         window_leave: bool,
+        palm: ctk::PalmTouch,
     },
     PointerSecondary {
         source: PointerSource,
@@ -1167,6 +1211,7 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
                 input_ns,
                 input_seq,
                 window_leave,
+                palm,
             } => UiMsg::Pointer {
                 phase,
                 source,
@@ -1177,6 +1222,7 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
                 input_ns,
                 input_seq,
                 window_leave,
+                palm,
             },
             ShellUiMsg::PointerSecondary {
                 source,
@@ -1276,6 +1322,7 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
         input_ns: u64,
         input_seq: u64,
         window_leave: bool,
+        palm: ctk::PalmTouch,
     },
     PointerSecondary {
         source: PointerSource,
@@ -1414,8 +1461,8 @@ mod tests {
 
     #[test]
     fn a_logical_screen_size_becomes_the_device_pixel_extent_the_new_drawing_fits() {
-        assert_eq!(ScreenMetrics::from_logical([390.0, 844.0], 3.0), Some(ScreenMetrics { extent: [1170, 2532], ppi: None }));
-        assert_eq!(ScreenMetrics::from_logical([1440.0, 900.0], 1.25), Some(ScreenMetrics { extent: [1800, 1125], ppi: None }));
+        assert_eq!(ScreenMetrics::from_logical([390.0, 844.0], 3.0), Some(ScreenMetrics { extent: [1170, 2532], ppi: None, physical_ppi: None }));
+        assert_eq!(ScreenMetrics::from_logical([1440.0, 900.0], 1.25), Some(ScreenMetrics { extent: [1800, 1125], ppi: None, physical_ppi: None }));
         assert_eq!(ScreenMetrics::from_logical([0.0, 900.0], 2.0), None);
         assert_eq!(ScreenMetrics::from_logical([f64::NAN, 900.0], 2.0), None);
     }

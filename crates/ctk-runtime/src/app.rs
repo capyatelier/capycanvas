@@ -226,7 +226,7 @@ impl<App: CtkApp> CtkAppHost<App> {
     }
 
     pub fn hits_ui_for(&self, pos: [f32; 2], is_touch: bool) -> bool {
-        self.shared.ui.presented_hits.load().regions.opaque_at_for(pos, is_touch)
+        self.shared.ui.presented_hits.load().opaque_hit_at(pos, is_touch).is_some()
     }
 
     pub fn cursor(&self) -> CursorIcon {

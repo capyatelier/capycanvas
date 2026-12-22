@@ -879,6 +879,7 @@ impl ContentEventSink for CapyContentSink {
                     phase: to_contact_phase(contact.phase),
                     position_physical: contact.position_physical,
                     time: contact.time,
+                    gestures_only: contact.gestures_only,
                 }).collect()));
             }
             RoutedContentEvent::Pinch {
@@ -1029,7 +1030,8 @@ impl CapyCtkApp {
         let dirty = AppDirty { rebuild: out.needs_rebuild, a11y: out.a11y_changed };
         let consumed = out.consumed;
         let ops = out.ops.into_iter().map(|op| op.map_action(|command| CapyAction(match command {
-            SessionCommand::Ui(action) => OwnerMsg::DispatchAsync { action, seq: self.host.next_action_seq(), accepted_ns },
+            SessionCommand::Ui(action) => OwnerMsg::DispatchAsync { action, seq: self.host.next_action_seq(), accepted_ns, palm_guarded: false },
+            SessionCommand::PalmGuardedUi(action) => OwnerMsg::DispatchAsync { action, seq: self.host.next_action_seq(), accepted_ns, palm_guarded: true },
             SessionCommand::Proof(action) => OwnerMsg::DispatchProofAsync { action, seq: self.host.next_action_seq(), accepted_ns },
             SessionCommand::SelectDrawingTab(id) => OwnerMsg::SelectDrawingTab(id),
             SessionCommand::CloseDrawingTab(id) => OwnerMsg::CloseDrawingTab(id),
@@ -1059,6 +1061,17 @@ impl CtkApp for CapyCtkApp {
 
     fn corner_curve() -> ctk_scene::CornerCurve {
         layer_ui::CAPY_CORNER_CURVE
+    }
+
+    fn palm_config(&self) -> ctk_runtime::state::PresentedPalm {
+        ctk_runtime::state::PresentedPalm {
+            policy: self.host.palm_policy(),
+            pen_seen: self.host.pen_seen(),
+        }
+    }
+
+    fn sync_pen_recent(&mut self, pen_recent: bool) {
+        self.host.set_external_pen_recent(pen_recent);
     }
 
     fn initial_accessibility_tree(&self) -> accesskit::TreeUpdate {
@@ -1110,10 +1123,12 @@ impl CtkApp for CapyCtkApp {
                 input_ns,
                 now_ns,
                 window_leave,
+                palm,
             } => {
                 let ev = PointerEvent::from_source(source, phase, pos, viewport, now_ns)
                     .with_device_ns(input_ns)
                     .with_window_leave(window_leave)
+                    .with_palm(palm)
                     .with_modifiers(modifiers)
                     .with_press_grant(press_grant);
                 let (scene_seq, captured) = input_geometry(presentation.as_deref());
@@ -1202,8 +1217,8 @@ impl CtkApp for CapyCtkApp {
                         let changed = self.host.menu_scroll(generation, rows_id, pos, delta_y);
                         AppDirty { rebuild: changed, a11y: changed }.into()
                     }
-                    ctk_runtime::state::PopupGesture::Touch { source, phase, row, pos } => {
-                        let out = self.host.menu_touch((generation, rows_id, row), source, phase, pos, input_ns, now_ns);
+                    ctk_runtime::state::PopupGesture::Touch { source, phase, row, pos, palm } => {
+                        let out = self.host.menu_touch((generation, rows_id, row), source, phase, pos, [input_ns, now_ns], palm);
                         self.convert_outcome(out, now_ns)
                     }
                 }
@@ -1549,7 +1564,7 @@ impl CtkApp for CapyCtkApp {
             .into_iter()
             .map(|action| {
                 let seq = self.host.next_action_seq();
-                CapyAction(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns })
+                CapyAction(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns, palm_guarded: false })
             }))
             .collect();
         if !built.panels.requested_thumbnails.is_empty() {
@@ -2416,18 +2431,19 @@ mod tests {
         assert!(row_point(&last_label).is_some());
         router.handle(wheel(-10_000.0), |_| {});
         sync_ui(&ui_tx);
-        let touch = |phase, pos: [f32; 2], time_ns| RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 7, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(time_ns) }] };
-        router.handle(touch(ctk::PointerPhase::Down, point, 340), |_| {});
+        let touch_t = 340 + ctk::PEN_RECENT_NS + 10_000_000;
+        let touch = |phase, pos: [f32; 2], dt| RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 7, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(touch_t + dt) }] };
+        router.handle(touch(ctk::PointerPhase::Down, point, 0), |_| {});
         let outside = [point[0], -1000.0];
-        router.handle(touch(ctk::PointerPhase::Move, outside, 350), |_| {});
-        router.handle(touch(ctk::PointerPhase::Up, outside, 360), |_| {});
+        router.handle(touch(ctk::PointerPhase::Move, outside, 10), |_| {});
+        router.handle(touch(ctk::PointerPhase::Up, outside, 20), |_| {});
         sync_ui(&ui_tx);
         assert!(!action_rx.try_iter().any(|a| matches!(a, CapyAction(OwnerMsg::DispatchAsync { .. }))));
         let bottom = row_point(&last_label).expect("drag reveals the last enabled menu row");
-        router.handle(touch(ctk::PointerPhase::Down, bottom, 370), |_| {});
+        router.handle(touch(ctk::PointerPhase::Down, bottom, 30), |_| {});
         sync_ui(&ui_tx);
         assert!(!action_rx.try_iter().any(|a| matches!(a, CapyAction(OwnerMsg::DispatchAsync { .. }))));
-        router.handle(touch(ctk::PointerPhase::Up, bottom, 380), |_| {});
+        router.handle(touch(ctk::PointerPhase::Up, bottom, 40), |_| {});
         sync_ui(&ui_tx);
         let actions = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(actions.contains(&last_action));
@@ -2621,6 +2637,7 @@ mod tests {
                 input_ns: now_ns,
                 now_ns,
                 window_leave: false,
+                palm: ctk::PalmTouch::NONE,
             }));
         }
         let last_popup_open = || {
@@ -2696,7 +2713,7 @@ mod tests {
         for op in output.ops {
             if let OutcomeOp::Action(action) = op { sink.send_action(action); }
         }
-        let OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::Undo }, seq, accepted_ns: 77 } = inbox.try_recv().unwrap() else {
+        let OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::Undo }, seq, accepted_ns: 77, .. } = inbox.try_recv().unwrap() else {
             panic!("expected asynchronous Undo");
         };
         assert!(matches!(inbox.try_recv(), Ok(OwnerMsg::SelectDrawingTab(id)) if id == "7"));
@@ -3557,7 +3574,7 @@ mod tests {
         let mut drag = |phase, step: u64| {
             let t = (step + 1) * 8_000_000;
             app.handle_input(AppInput::Pointer { phase, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
-                pos: at(step), viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t, window_leave: false });
+                pos: at(step), viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE });
             app.build_scene(vp, 1., t)
         };
         for step in 0..3 { drag(if step == 0 { PointerPhase::Down } else { PointerPhase::Move }, step); }
@@ -3607,7 +3624,7 @@ mod tests {
         let t_sw = 5_000_000u64;
         app.handle_input(AppInput::Pointer {
             phase: PointerPhase::Down, source: touch, pos: swipe_start, viewport: vp,
-            modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t_sw, now_ns: t_sw, window_leave: false,
+            modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t_sw, now_ns: t_sw, window_leave: false, palm: ctk::PalmTouch::NONE,
         });
         let _ = app.build_scene(vp, scale, t_sw);
         let mut swiped_open = false;
@@ -3618,7 +3635,7 @@ mod tests {
             let pos = [swipe_start[0] - step as f32 * 14.0, swipe_start[1]];
             let outcome = app.handle_input(AppInput::Pointer {
                 phase: PointerPhase::Move, source: touch, pos, viewport: vp,
-                modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t, window_leave: false,
+                modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE,
             });
             for op in outcome.ops {
                 if let ctk::OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, .. })) = op {
@@ -3645,7 +3662,7 @@ mod tests {
         let t_rel = t_sw + 15 * 8_000_000;
         app.handle_input(AppInput::Pointer {
             phase: PointerPhase::Up, source: touch, pos: [swipe_start[0] - 196.0, swipe_start[1]], viewport: vp,
-            modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t_rel, now_ns: t_rel, window_leave: false,
+            modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t_rel, now_ns: t_rel, window_leave: false, palm: ctk::PalmTouch::NONE,
         });
         let mut swipe_settled = None;
         for step in 0..80u64 {
@@ -3760,7 +3777,7 @@ mod tests {
         app.handle_input(AppInput::Pointer {
             phase: PointerPhase::Down, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
             pos: start, viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None,
-            input_ns: t_drag, now_ns: t_drag, window_leave: false,
+            input_ns: t_drag, now_ns: t_drag, window_leave: false, palm: ctk::PalmTouch::NONE,
         });
         let _ = app.build_scene(vp, scale, t_drag);
         for step in 1..=20u64 {
@@ -3768,7 +3785,7 @@ mod tests {
             app.handle_input(AppInput::Pointer {
                 phase: PointerPhase::Move, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
                 pos: [start[0], start[1] - step as f32 * 3.0], viewport: vp, modifiers: Default::default(),
-                press_grant: None, presentation: None, input_ns: t, now_ns: t, window_leave: false,
+                press_grant: None, presentation: None, input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE,
             });
             let built = app.build_scene(vp, scale, t);
             assert!(!has_tex(&built, layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID),
@@ -3784,7 +3801,7 @@ mod tests {
         app.handle_input(AppInput::Pointer {
             phase: PointerPhase::Up, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
             pos: [start[0], start[1] - 60.0], viewport: vp, modifiers: Default::default(),
-            press_grant: None, presentation: None, input_ns: t_up, now_ns: t_up, window_leave: false,
+            press_grant: None, presentation: None, input_ns: t_up, now_ns: t_up, window_leave: false, palm: ctk::PalmTouch::NONE,
         });
         let mut final_resize_bake = None;
         for step in 0..40u64 {
@@ -3940,7 +3957,7 @@ mod tests {
             let t = (step + 1) * 8_000_000;
             let outcome = app.handle_input(AppInput::Pointer { phase, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
                 pos: [start[0] - 7.3 * step as f32, start[1]], viewport: vp, modifiers: Default::default(), press_grant: None,
-                presentation: None, input_ns: t, now_ns: t, window_leave: false });
+                presentation: None, input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE });
             for op in outcome.ops {
                 let OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, seq, .. })) = op else { continue };
                 let change = session.dispatch(action).unwrap();
@@ -4047,7 +4064,7 @@ mod tests {
             app.handle_input(AppInput::Pointer {
                 phase, source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
                 pos, viewport, modifiers: ctk::KeyModifiers::default(), press_grant: None,
-                presentation: None, input_ns: now_ns, now_ns, window_leave: false,
+                presentation: None, input_ns: now_ns, now_ns, window_leave: false, palm: ctk::PalmTouch::NONE,
             });
         }
         assert!(app.ime_state().enabled);
@@ -4576,7 +4593,7 @@ mod tests {
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(watercolor), now_ns: 2_005_000_000 });
         let _ = app.handle_input(AppInput::Pointer { phase: PointerPhase::Down, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
             pos: [640.0, 430.0], viewport, modifiers: Default::default(), press_grant: None, presentation: None,
-            input_ns: 2_010_000_000, now_ns: 2_010_000_000, window_leave: false });
+            input_ns: 2_010_000_000, now_ns: 2_010_000_000, window_leave: false, palm: ctk::PalmTouch::NONE });
         let next = requested_swatches(app.build_scene(viewport, 1.0, 2_020_000_000));
         let shown = *next.iter().find(|id| !asked.contains(id)).expect("the frame after the snapped one asks for the swatches the snapped frame showed first");
         asked.extend(next);
@@ -5497,7 +5514,7 @@ mod tests {
                 let mut actions = Vec::new();
                 for msg in ui_rx.try_iter() {
                     if let ShellUiMsg::Pointer {
-                        phase, source, position_logical, modifiers, press_grant, presentation, input_ns, window_leave, ..
+                        phase, source, position_logical, modifiers, press_grant, presentation, input_ns, window_leave, palm, ..
                     } = msg
                     {
                         let out = app.handle_input(AppInput::Pointer {
@@ -5511,6 +5528,7 @@ mod tests {
                             input_ns,
                             now_ns: t,
                             window_leave,
+                            palm,
                         });
                         for op in out.ops {
                             if let OutcomeOp::Action(act) = op {
@@ -6168,13 +6186,13 @@ mod tests {
             phase: ctk::PointerPhase::Down,
             source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
             pos: center, viewport: vp, modifiers: Default::default(), press_grant: None,
-            presentation: None, input_ns: 2_000, now_ns: 2_000, window_leave: false,
+            presentation: None, input_ns: 2_000, now_ns: 2_000, window_leave: false, palm: ctk::PalmTouch::NONE,
         });
         let _ = app.handle_input(AppInput::Pointer {
             phase: ctk::PointerPhase::Up,
             source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
             pos: center, viewport: vp, modifiers: Default::default(), press_grant: None,
-            presentation: None, input_ns: 2_100, now_ns: 2_100, window_leave: false,
+            presentation: None, input_ns: 2_100, now_ns: 2_100, window_leave: false, palm: ctk::PalmTouch::NONE,
         });
         assert!(app.host.text_input_active());
         let _ = app.handle_input(AppInput::Key {

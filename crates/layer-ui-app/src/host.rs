@@ -13,7 +13,7 @@ use ctk::{
     SecondaryClickEvent, StableTransformPool, SurfaceTone,
     TooltipCatalog, UpdateOp, WindowChromeState, WindowOutcome,
     WindowShell, dispatch_accessibility_action, dispatch_component_input,
-    dispatch_leave, dispatch_pointer_event, dispatch_secondary_click, dispatch_timers,
+    dispatch_leave, dispatch_pointer_event, dispatch_secondary_click, dispatch_timers_split,
     popup_pointer_click,
 };
 use ctk::DirectScrollTarget;
@@ -936,6 +936,7 @@ pub struct WorkspaceHost {
     key_modifiers: KeyModifiers,
     repaint_panel: Option<Panel>,
     snapped_pointer_capture: bool,
+    external_pen_recent: bool,
     edge_back: ctk::EdgeBackTrack,
 }
 impl Default for WorkspaceHost { fn default() -> Self { Self::new() } }
@@ -968,6 +969,7 @@ impl WorkspaceHost {
             inputs: Default::default(), scroll_offsets: Vec::new(),
             pending_layer_context: None, text_edit_target: None, key_modifiers: KeyModifiers::default(), repaint_panel: None,
             snapped_pointer_capture: false,
+            external_pen_recent: false,
             edge_back: ctk::EdgeBackTrack::default(),
         }
     }
@@ -1177,6 +1179,14 @@ impl WorkspaceHost {
     }
     pub fn gesture_policy(&self) -> ctk::GesturePolicy { self.components.gesture_policy() }
     pub fn set_gesture_policy(&mut self, policy: ctk::GesturePolicy) { self.components.set_gesture_policy(policy); }
+    pub fn palm_policy(&self) -> ctk::PalmPolicy {
+        let Some(s) = self.state.snapshot.as_deref() else { return ctk::PalmPolicy::default() };
+        let drawing_hand = match s.settings.settings.drawing_hand { layer_ui::DrawingHand::Auto => ctk::DrawingHand::Auto, layer_ui::DrawingHand::Left => ctk::DrawingHand::Left, layer_ui::DrawingHand::Right => ctk::DrawingHand::Right };
+        ctk::PalmPolicy { drawing_hand, ignore_fingers_on_controls: s.settings.settings.ignore_fingers_on_controls }
+    }
+    pub fn pen_seen(&self) -> bool { self.state.snapshot.as_deref().is_some_and(|s| s.settings.settings.pen_seen) }
+    pub fn set_external_pen_recent(&mut self, recent: bool) { self.external_pen_recent = recent; }
+    pub fn preferences_open(&self) -> bool { self.state.snapshot.as_deref().is_some_and(crate::dialogs::OpenDialog::is_preferences_owned) }
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.state.reduced_motion_override = Some(reduced);
         self.state.shell.set_reduced_motion(reduced);
@@ -1758,19 +1768,23 @@ impl WorkspaceHost {
         let focused = self.components.focused_node();
         let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
         let origin = self.inputs.captured().cloned();
-        let mut win = dispatch_timers(&mut self.components, &mut self.state, now_ns, &style, |s| {
+        let (mut win, guarded) = dispatch_timers_split(&mut self.components, &mut self.state, now_ns, &style, self.external_pen_recent, |s| {
             CapyEventCtx::with_contact(s, layout, origin, &[], focused, now_ns)
         });
         let reduced = self.state.motion.reduced_motion();
         win.needs_rebuild |= self.state.phone.step_timers(now_ns, reduced);
+        let mut out = self.finish_outcome(win, now_ns);
+        let guarded_out = self.finish_outcome_with_guard(guarded, now_ns, true);
+        out.merge_changes(&guarded_out);
+        out.ops.extend(guarded_out.ops);
         if let Some(mut key) = self.focused_held_key().filter(|k| k.deadline().is_some_and(|due| now_ns >= due)).map(|k| k.press.clone())
             && let Some(owner) = self.components.focused_owner() {
             key.modifiers = self.key_modifiers;
             let repeat = self.dispatch_focused_input(&owner, ComponentInput::Key(&key, ctk::KeyPhase::Repeat), now_ns);
-            win.merge_changes(&repeat);
-            win.ops.extend(repeat.ops);
+            let repeated = self.finish_outcome(repeat, now_ns);
+            out.merge_changes(&repeated);
+            out.ops.extend(repeated.ops);
         }
-        let mut out = self.finish_outcome(win, now_ns);
         if let Some(held) = held {
             out.merge_changes(&held);
             out.ops.extend(held.ops);
@@ -1879,19 +1893,27 @@ impl WorkspaceHost {
     pub fn popup_scroll(&mut self, pos: [f32; 2], delta_y: f32) -> bool {
         self.state.popups.scroll_menu(pos, delta_y)
     }
-    pub fn menu_touch(&mut self, (generation, rows_id, row): (u64, u64, Option<usize>), source: PointerSource, phase: PointerPhase, pos: [f32; 2], device_ns: u64, now_ns: u64) -> UiEventOutcome {
+    pub fn menu_touch(&mut self, (generation, rows_id, row): (u64, u64, Option<usize>), source: PointerSource, phase: PointerPhase, pos: [f32; 2], times: [u64; 2], palm: ctk::PalmTouch) -> UiEventOutcome {
         if !self.state.popups.menu_matches_touch(generation, rows_id, phase, row, pos) { return UiEventOutcome::default(); }
-        self.popup_touch(source, phase, pos, device_ns, now_ns)
+        self.popup_touch_with_palm(source, phase, pos, times, palm)
     }
     pub fn popup_touch(&mut self, source: PointerSource, phase: PointerPhase, pos: [f32; 2], device_ns: u64, now_ns: u64) -> UiEventOutcome {
+        self.popup_touch_with_palm(source, phase, pos, [device_ns, now_ns], ctk::PalmTouch::NONE)
+    }
+    pub fn popup_touch_with_palm(&mut self, source: PointerSource, phase: PointerPhase, pos: [f32; 2], times: [u64; 2], palm: ctk::PalmTouch) -> UiEventOutcome {
         let before = self.state.popups.content_rev();
-        if let Some(action) = self.state.popups.touch_menu(source, phase, pos, device_ns, now_ns, self.components.gesture_policy()) {
-            let opener_mount = self.state.popups.opener().map(|(m, _)| m);
-            let win = ctk::popup_touch_action(
-                &mut self.components, &mut self.state, action, now_ns, AppIntent::from, empty_event_ctx,
-            );
-            self.record_popup_rename_invoker(opener_mount, &win);
-            return self.finish_outcome(win, now_ns);
+        if let Some((action, resolved)) = self.state.popups.touch_menu_with_palm(source, phase, pos, times, self.components.gesture_policy(), palm) {
+            let blocked = resolved.controls_ignored && !self.preferences_open() && match action {
+                ctk::MenuTouchAction::Dismiss => false,
+                ctk::MenuTouchAction::Activate { level, row } => self.state.popups.menu_at(level)
+                    .and_then(|menu| menu.items.get(row)).is_none_or(|item| !popup_item_reaches_preferences(item)),
+            };
+            if !blocked {
+                let opener_mount = self.state.popups.opener().map(|(m, _)| m);
+                let win = ctk::popup_touch_action(&mut self.components, &mut self.state, action, times[1], AppIntent::from, empty_event_ctx);
+                self.record_popup_rename_invoker(opener_mount, &win);
+                return self.finish_outcome_with_guard(win, times[1], resolved.pen_recent);
+            }
         }
         let changed = before != self.state.popups.content_rev();
         UiEventOutcome { consumed: true, needs_rebuild: changed, popup_changed: changed, a11y_changed: changed, ..Default::default() }
@@ -2688,9 +2710,6 @@ impl WorkspaceHost {
         self.dispatch_pointer_for_scene(event, 0, None)
     }
     pub fn dispatch_pointer_for_scene(&mut self, event: PointerEvent, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
-        if self.components.consume_suppressed_pointer(&event) {
-            return UiEventOutcome::default();
-        }
         let lane = ctk::ContactLane::of(event.source);
         let down = event.phase == PointerPhase::Down;
         let mut reversed_press = false;
@@ -2760,10 +2779,10 @@ impl WorkspaceHost {
             layout = current;
         }
         let background_touch = self.components.is_background_touch(&event) || self.components.is_exclusive_secondary_touch(&event);
-        let scrollbar_changed = if background_touch { false } else { self.state.shell.observe_input_device(event.source) };
+        let palm_guarded = self.components.touch_is_palm_guarded(&event);
+        let event_source = event.source;
         let origin = if down {
             if !background_touch {
-                self.pending_layer_context = None;
                 self.sync_popup_viewport(layout.usable_viewport);
             }
             None
@@ -2789,10 +2808,14 @@ impl WorkspaceHost {
             self.components.clear_double_click();
             return snapped.unwrap_or_default();
         }
+        if down && !background_touch {
+            self.pending_layer_context = None;
+        }
+        let scrollbar_changed = if background_touch { false } else { self.state.shell.observe_input_device(event_source) };
         win.needs_rebuild |= scrollbar_changed;
         if win.has_intents() { win.needs_rebuild = true; }
         self.begin_chrome_contact(contact.as_ref());
-        let mut out = self.finish_outcome(win, now_ns);
+        let mut out = self.finish_outcome_with_guard(win, now_ns, palm_guarded);
         if down && self.components.has_lane_capture(lane) && !had_capture {
             if use_current_layout {
                 self.snapped_pointer_capture = true;
@@ -2874,7 +2897,11 @@ impl WorkspaceHost {
         Some(change)
     }
 
-    fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
+    fn finish_outcome(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
+        self.finish_outcome_with_guard(win, now_ns, false)
+    }
+
+    fn finish_outcome_with_guard(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64, palm_guarded: bool) -> UiEventOutcome {
         win.needs_rebuild |= self.state.shell.sync_scroll_hover(&self.state.layout.scroll_bindings, now_ns);
         let reduced = self.state.motion.reduced_motion();
         win.needs_rebuild |= self.state.phone.sync_slider_keyboard_focus(self.components.focused_node(), now_ns, reduced);
@@ -2888,7 +2915,7 @@ impl WorkspaceHost {
             self.snapped_pointer_capture = false;
         }
         let mut out = UiEventOutcome::default();
-        self.merge_outcome(win, now_ns, &mut out);
+        self.merge_outcome_with_guard(win, now_ns, palm_guarded, &mut out);
         if let Some((event, facts, viewport)) = self.changed_session_facts() {
             out.ops.push(AppOutputOp::Action(SessionCommand::Chrome { event, facts, viewport }));
         }
@@ -2904,29 +2931,47 @@ impl WorkspaceHost {
     }
 
     fn ack_floor(&self, out: &UiEventOutcome) -> u64 {
-        let prior = out.ops.iter().filter(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(_) | SessionCommand::Proof(_)))).count() as u64;
+        let prior = out.ops.iter().filter(|op| matches!(
+            op,
+            AppOutputOp::Action(SessionCommand::Ui(_) | SessionCommand::PalmGuardedUi(_) | SessionCommand::Proof(_))
+        )).count() as u64;
         self.peek_action_seq() + prior
     }
 
-    fn merge_outcome(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64, out: &mut UiEventOutcome) {
+    fn merge_outcome(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64, out: &mut UiEventOutcome) { self.merge_outcome_with_guard(win, now_ns, false, out); }
+
+    fn merge_outcome_with_guard(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64, palm_guarded: bool, out: &mut UiEventOutcome) {
+        let ui = |a| AppOutputOp::Action(if palm_guarded { SessionCommand::PalmGuardedUi(a) } else { SessionCommand::Ui(a) });
         out.merge_changes(&win);
         for op in win.ops {
             match op {
                 UpdateOp::Effect(e) => out.ops.push(AppOutputOp::Effect(e)),
                 UpdateOp::WindowCommand(c) => out.ops.push(AppOutputOp::WindowCommand(c)),
                 UpdateOp::Focus(_) | UpdateOp::InitialTextFocus(_) => {}
-                UpdateOp::Intent(intent) => match intent {
+                UpdateOp::Intent(intent) => {
+                    if palm_guarded {
+                        if matches!(intent, AppIntent::RequestLayerContextMenu { .. }) { continue; }
+                        if let AppIntent::Session(SessionCommand::Ui(ref action)) = intent && action.is_layer_row_selection() {
+                            if let Some(snap) = self.state.snapshot.as_deref()
+                                && let Some(active) = snap.document.layer_tools.editing_layer.as_ref()
+                            {
+                                out.needs_rebuild |= self.state.panels.pulse_active_layer_row(snap.document.document_file.epoch, active.id);
+                            }
+                            continue;
+                        }
+                    }
+                    match intent {
                     AppIntent::Session(crate::SessionCommand::Ui(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id, close } })) =>
                         out.ops.push(AppOutputOp::Action(if close { SessionCommand::CloseDrawingTab(id.to_string()) } else { SessionCommand::SelectDrawingTab(id.to_string()) })),
                     AppIntent::Session(crate::SessionCommand::Ui(UiAction::DrawingTabOrder { redo })) =>
                         out.ops.push(AppOutputOp::Action(SessionCommand::DrawingTabOrderHistory { redo })),
-                    AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::Notice { id, .. })) => {
-                        self.components.schedule(notice_timer(Some(id)), None);
-                        out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
+                    AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::Notice { id, accept, .. })) => {
+                        if !palm_guarded || !accept { self.components.schedule(notice_timer(Some(id)), None); }
+                        out.ops.push(ui(a));
                     }
                     AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::PaletteCommand { request, command: layer_ui::PaletteCommand::RenameColor { id } })) => {
                         if self.state.panels.arm_palette_name(request, id, self.ack_floor(out)) {
-                            out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
+                            out.ops.push(ui(a));
                         }
                     }
                     AppIntent::Session(SessionCommand::Ui(UiAction::TextEdit { action })) => {
@@ -2947,7 +2992,7 @@ impl WorkspaceHost {
                     {
                         let target = if let UiAction::Layer { action: LayerAction::BeginRename { id } } = a.unscoped() { Some(*id) } else { None };
                         self.state.panels.arm_layer_rename(target, self.ack_floor(out));
-                        out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
+                        out.ops.push(ui(a));
                     }
                     AppIntent::Session(SessionCommand::Ui(UiAction::Gallery {
                         action: action @ (layer_ui::gallery::GalleryAction::OpenDrawing { .. } | layer_ui::gallery::GalleryAction::ConfirmImportFile { .. }),
@@ -2962,7 +3007,7 @@ impl WorkspaceHost {
                             crate::gallery::begin_open(&mut self.state, target, ack_floor, now_ns, press_scale);
                         }
                         out.needs_rebuild = true;
-                        out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action })));
+                        out.ops.push(ui(UiAction::Gallery { action }));
                     }
                     AppIntent::Session(crate::SessionCommand::Ui(UiAction::Control {
                         input: layer_ui::ControlInput::OpenEditor { source },
@@ -2978,9 +3023,10 @@ impl WorkspaceHost {
                             out.merge_changes(&edited);
                             out.ops.extend(edited.ops);
                         } else {
-                            out.ops.push(AppOutputOp::Action(SessionCommand::Ui(action)));
+                            out.ops.push(ui(action));
                         }
                     }
+                    AppIntent::Session(SessionCommand::Ui(action)) => out.ops.push(ui(action)),
                     AppIntent::Session(command) => out.ops.push(AppOutputOp::Action(command)),
                     AppIntent::Copy { text, target } => {
                         out.ops.push(AppOutputOp::Effect(ctk::Effect::WriteClipboardText(text)));
@@ -3005,7 +3051,7 @@ impl WorkspaceHost {
                     AppIntent::OpenMenu { source, anchor, opener } => {
                         let mut nested = WindowOutcome::default();
                         if self.open_menu_preserving_text_focus(source, anchor, now_ns, opener, &mut nested) {
-                            self.merge_outcome(nested, now_ns, out);
+                            self.merge_outcome_with_guard(nested, now_ns, palm_guarded, out);
                         }
                     }
                     AppIntent::ShowTooltip { content, anchor } => {
@@ -3017,7 +3063,7 @@ impl WorkspaceHost {
                     }
                     AppIntent::RequestLayerContextMenu { request, target, anchor, mount, opener, overflow } => {
                         self.pending_layer_context = Some(PendingLayerContext { request, target, anchor, mount, opener, overflow });
-                        out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::LayerContextMenu { request, target })));
+                        out.ops.push(ui(UiAction::LayerContextMenu { request, target }));
                     }
                     AppIntent::ScheduleLibrarySpringLoad(target) => {
                         self.components.schedule(
@@ -3035,10 +3081,11 @@ impl WorkspaceHost {
                     }
                     AppIntent::FireLibrarySpringLoad(set) => {
                         if let Some(action) = crate::brush_library::fire_set_spring_load(&mut self.state, set) {
-                            out.ops.push(AppOutputOp::Action(SessionCommand::Ui(action)));
+                            out.ops.push(ui(action));
                         }
                     }
-                },
+                }
+                }
             }
         }
     }
@@ -3123,6 +3170,11 @@ impl WorkspaceHost {
     pub(crate) fn transition_hero_presented(&self) -> Option<(u64, [f32; 4])> {
         self.state.transition_hero_presented
     }
+}
+
+fn popup_item_reaches_preferences(item: &ctk::PopupItemSpec<UiAction>) -> bool {
+    item.action.as_ref().is_some_and(UiAction::opens_preferences)
+        || item.submenu.iter().flatten().any(popup_item_reaches_preferences)
 }
 
 fn merge_snapped_outcome(snapped: Option<UiEventOutcome>, mut out: UiEventOutcome) -> UiEventOutcome {

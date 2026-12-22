@@ -827,17 +827,17 @@ mod tests {
         assert!(dismissed(&ui_rx).is_empty());
         press(&mut norm, &mut shell, 2, 200.0);
         assert!(dismissed(&ui_rx).is_empty(), "a palm landing while the pencil hovers keeps the menu open");
-        press(&mut norm, &mut shell, 3, 400.0);
+        press(&mut norm, &mut shell, 3, 1_400.0);
         assert_eq!(dismissed(&ui_rx), [3], "a finger closes the menu after the pencil left hover range during the last touch");
 
         open_menu(&mut shell, 4);
-        pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 500.0);
+        pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 1_500.0);
         assert!(dismissed(&ui_rx).is_empty());
-        press(&mut norm, &mut shell, 4, 600.0);
+        press(&mut norm, &mut shell, 4, 1_600.0);
         assert!(dismissed(&ui_rx).is_empty(), "a pencil hover reported after the lift rejects the next palm");
-        pen(&mut norm, &mut shell, WebPointerKind::Leave, 0, 700.0);
+        pen(&mut norm, &mut shell, WebPointerKind::Leave, 0, 1_700.0);
         assert!(dismissed(&ui_rx).is_empty());
-        press(&mut norm, &mut shell, 5, 800.0);
+        press(&mut norm, &mut shell, 5, 2_800.0);
         assert_eq!(dismissed(&ui_rx), [4]);
     }
 
@@ -859,7 +859,7 @@ mod tests {
         pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 200.0);
         press(&mut norm, &mut shell, 4, 300.0);
         assert!(dismissed(&ui_rx).is_empty(), "a palm landing while the pencil hovers keeps the menu open");
-        press(&mut norm, &mut shell, 5, 400.0);
+        press(&mut norm, &mut shell, 5, 1_400.0);
         assert_eq!(dismissed(&ui_rx), [3], "a finger closes the menu after the pencil left hover range during the last touch");
     }
 

@@ -269,7 +269,7 @@ impl ShellState {
                 },
                 scale,
             ),
-            screen: Some(ScreenMetrics { extent: physical, ppi: None }),
+            screen: Some(ScreenMetrics { extent: physical, ppi: None, physical_ppi: None }),
             display_density: ctk::DisplayDensity::from_android_dpi(self.view.xdpi, self.view.ydpi, scale),
             ..ShellLayout::default()
         };

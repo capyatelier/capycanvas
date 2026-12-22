@@ -527,6 +527,7 @@ struct MenuTouch {
     target: Option<MenuTouchTarget>,
     left: bool,
     contacts: Contacts,
+    palm: crate::PalmTouch,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -669,6 +670,10 @@ impl<M, A> PopupStack<M, A> {
 
     pub fn root_menu(&self) -> Option<&PopupModel<M, A>> {
         self.menus.first()
+    }
+
+    pub fn menu_at(&self, level: usize) -> Option<&PopupModel<M, A>> {
+        self.menus.get(level)
     }
 
     fn visible_menus(&self) -> impl DoubleEndedIterator<Item = (usize, &PopupModel<M, A>)> {
@@ -1112,15 +1117,15 @@ impl<M, A> PopupStack<M, A> {
         }
     }
 
-    pub fn touch_menu(
-        &mut self,
-        source: PointerSource,
-        phase: PointerPhase,
-        world: [f32; 2],
-        device_ns: u64,
-        now_ns: u64,
-        policy: Policy,
-    ) -> Option<MenuTouchAction> {
+    #[cfg(test)]
+    pub fn touch_menu(&mut self, source: PointerSource, phase: PointerPhase, world: [f32; 2], device_ns: u64, now_ns: u64, policy: Policy) -> Option<MenuTouchAction> {
+        self.touch_menu_with_palm(source, phase, world, [device_ns, now_ns], policy, crate::PalmTouch::NONE).map(|(action, _)| action)
+    }
+
+    pub fn touch_menu_with_palm(
+        &mut self, source: PointerSource, phase: PointerPhase, world: [f32; 2],
+        [device_ns, now_ns]: [u64; 2], policy: Policy, palm: crate::PalmTouch,
+    ) -> Option<(MenuTouchAction, crate::PalmTouch)> {
         if self.menus.is_empty() { return None; }
         if phase == PointerPhase::Down {
             if self.tooltip_from_menu {
@@ -1141,7 +1146,8 @@ impl<M, A> PopupStack<M, A> {
                     contacts.decline_hold();
                     None
                 };
-                self.touch = Some(MenuTouch { source, origin: world, policy, hold_due_ns, target, left: false, contacts });
+                let down_palm = if source.is_touch() { palm } else { crate::PalmTouch::default() };
+                self.touch = Some(MenuTouch { source, origin: world, policy, hold_due_ns, target, left: false, contacts, palm: down_palm });
             }
             return None;
         }
@@ -1178,9 +1184,13 @@ impl<M, A> PopupStack<M, A> {
         if phase == Phase::Move {
             self.touch = Some(touch);
         } else if decision == Some(Intent::Tap(1)) {
+            let resolved = crate::PalmTouch {
+                pen_recent: touch.palm.pen_recent || (source.is_touch() && palm.pen_recent),
+                controls_ignored: touch.palm.controls_ignored || (source.is_touch() && palm.controls_ignored),
+            };
             return match pane {
-                Some((level, target)) => target.row.map(|row| MenuTouchAction::Activate { level, row }),
-                None => Some(MenuTouchAction::Dismiss),
+                Some((level, target)) => target.row.map(|row| (MenuTouchAction::Activate { level, row }, resolved)),
+                None => Some((MenuTouchAction::Dismiss, resolved)),
             };
         }
         None

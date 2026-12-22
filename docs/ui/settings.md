@@ -114,6 +114,8 @@ do not count. Swap Sides in the ☰ menu sheet's bottom icon strip saves
 `phone_swap_sides` per installation. Existing preferences retain their values
 when these fields are absent.
 
+**Palm rejection**, in the Touch page below Fingers on touch platforms, uses the pen's hover and contact position to ignore touches inside a hand-shaped zone behind the tip (radius `min(120 mm, 40% of the short side)`). A palm that lands inside the zone while the pen hovers or draws anchors the zone until that palm lifts, and a 1 s grace window protects the zone after hover exit or pen lift without creating new anchors. Outside the zone, fingers keep using sliders, scrolling and low-risk controls while high-risk actions that change the paint target, redirect paint or destroy work without confirmation are refused whenever the pen is recent at touch start or activation; refusing a deliberate layer-row tap briefly pulses the active row. A single out-of-zone canvas finger stays silent during pen recency while two fingers navigate and two-finger tap still undoes. **Ignore fingers on buttons and panels** (off by default) blocks all finger hits on chrome once a pen has been seen, while keeping Preferences and its entry points reachable by finger; **Drawing hand** chooses Auto (from pen tilt past 10°), Left or Right.
+
 ## Keyboard shortcuts
 
 [`shortcuts.rs`](../../crates/layer-ui/src/shortcuts.rs) associates key chords with

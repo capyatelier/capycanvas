@@ -1951,6 +1951,7 @@ impl OwnerRuntime {
                     UiAction::Invoke { command: CommandId::NewDocument },
                     seq,
                     now_ns,
+                    false,
                 );
                 self.flush_batch_snapshot();
             }
@@ -4370,6 +4371,7 @@ impl OwnerRuntime {
             UiAction::SetGalleryAddedFolders { folders: folders.clone() },
             seq,
             now_ns,
+            false,
         );
         self.spawn_apply_added_folders(folders);
     }
@@ -5442,6 +5444,7 @@ impl OwnerRuntime {
                             UiAction::SetGalleryAddedFolders { folders: saved },
                             seq,
                             now_ns,
+                            false,
                         );
                     }
                 }

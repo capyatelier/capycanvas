@@ -402,6 +402,7 @@ pub struct UiSession<R: CanvasRenderer> {
     brush_pad: Option<crate::toolbar_preview::PadGeometry>,
     deferred_edits: std::collections::VecDeque<deferred_edits::DeferredEdit>,
     active_dispatch_seq: Option<u64>,
+    palm_guarded_dispatch: bool,
     wet_waits: deferred_edits::WetWaits,
     switch_contacts: deferred_edits::SwitchContacts,
     selection_masks: selection_masks::SelectionMasks,
@@ -771,6 +772,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             workspace_drag_tabs: Default::default(),
             workspace_model_revision: 0,
             workspace_content_revision: 0,
+            palm_guarded_dispatch: false,
             workspace_history,
             workspace_transition: false,
             workspace_access: WorkspaceAccess::Writable,
@@ -1409,7 +1411,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.engine.backend_mut().shader_input();
         let mut reply = InputReply::default();
-        if self.finger_input(&input, &mut reply)? { return Ok(reply); }
+        let silent_touch = self.touch.gestures_only && matches!(input, UiInput::Pointer { kind: PointerKind::Touch, .. });
+        if !silent_touch && self.finger_input(&input, &mut reply)? { return Ok(reply); }
         reply.change = reply.change.merged(self.release_held_picker(&input));
         let gesture = self.recognize_touch_gesture(&input);
         let mut contact = None;
@@ -1442,8 +1445,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.interaction.keys.remove(&key);
             }
         }
-        if matches!(input,UiInput::Key {pressed:true,..}|UiInput::Pointer {phase:ContactPhase::Down,..}) {self.finish_fill_reveal();}
-        self.fill_touch_input(&input);
+        if !silent_touch && matches!(input,UiInput::Key {pressed:true,..}|UiInput::Pointer {phase:ContactPhase::Down,..}) {self.finish_fill_reveal();}
+        if !silent_touch { self.fill_touch_input(&input); }
         let mut secondary_release = false;
         if let UiInput::Pointer { id, phase, button, .. } = &mut input
             && *button == PointerButton::Secondary
@@ -1494,7 +1497,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
         }
-        if let Some(change) = self.color_picker_input(&input)? {
+        if !silent_touch && let Some(change) = self.color_picker_input(&input)? {
             reply.handled = true;
             reply.change = reply.change.merged(change);
             if secondary_release {
@@ -1948,7 +1951,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 position,
                 ..
             } => {
-                if phase == ContactPhase::Down {
+                if !silent_touch && phase == ContactPhase::Down {
                     self.dismiss_notice();
                 }
                 if phase == ContactPhase::Down
@@ -1963,20 +1966,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                     reply.change = reply.change.merged(change);
                 }
                 let finger_pan = kind == PointerKind::Touch && self.finger_mode() == FingerDrawing::MoveCanvas;
-                let navigation_contact = kind == PointerKind::Touch && !finger_pan
+                let navigation_contact = !silent_touch && kind == PointerKind::Touch && !finger_pan
                     && phase == ContactPhase::Down && self.interaction.pointer.is_none() && !self.touch.is_active()
                     && (matches!(self.navigation_mode(), Some(NavigationMode::Zoom | NavigationMode::ZoomOut | NavigationMode::Rotate | NavigationMode::PickLayer))
                         || (self.finger_drawing() && self.navigation_mode().is_some()));
-                let transform_contact = kind == PointerKind::Touch
+                let transform_contact = !silent_touch && kind == PointerKind::Touch
                     && (self.interaction.pointer.is_some_and(|contact| contact.id == id && contact.kind == kind)
                         || (phase == ContactPhase::Down && self.interaction.pointer.is_none()
                             && !self.touch.is_active() && !finger_pan && self.object_touch_hit(position)));
-                let finger_contact = kind == PointerKind::Touch && self.finger.owns(id);
+                let finger_contact = !silent_touch && kind == PointerKind::Touch && self.finger.owns(id);
                 if kind == PointerKind::Touch && !transform_contact && !navigation_contact && !finger_contact {
                     if self.touch.contacts.decided() == Some(contact_gestures::Intent::Scrub) {
                         reply.handled = true;
                     } else if self.interaction.pointer.is_none() && !self.state.settings_open {
-                        reply.change = if self.edge_swipe(id, phase, position) {
+                        reply.change = if !silent_touch && self.edge_swipe(id, phase, position) {
                             self.changed(regions::LAYOUT, false)
                         } else {
                             self.touch_navigation(phase, None)
@@ -2100,6 +2103,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let Some((gesture, time_ns)) = gesture {
             self.perform_touch_gesture(gesture, time_ns, &mut reply)?;
+        }
+        if !self.touch.contacts.active() {
+            self.touch.gestures_only = false;
+            self.touch.down_pen_recent = false;
         }
         reply.change.canvas_wake |= self.touch_repeat_pending();
         self.settle_holds_into(&mut reply)?;
@@ -3130,6 +3137,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             phone || !self.state.workspace.layout.header.entries().any(|e| matches!(e.item, HeaderItem::Workspaces))]
     }
     fn command_flags(&self, id: CommandId) -> (bool, bool) {
+        self.command_flags_with_tool(id, self.layer_interaction.tool)
+    }
+
+    fn command_flags_with_tool(&self, id: CommandId, tool: LayerCanvasTool) -> (bool, bool) {
         if id == CommandId::CustomizeWorkspaceUi && self.phone_layout().is_some() { return (false, false); }
         if self.workspace_read_only()
             && !matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform)
@@ -3466,7 +3477,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::ScaleOutlineWidths => self.selected_vector_items().is_some(),
             _ => true,
         });
-        let selection = self.layer_interaction.tool.selection_tool();
+        let selection = tool.selection_tool();
         let selection_mode = self.effective_selection_mode();
         let selected = (id == CommandId::LiquifyAdjust && self.operation.liquify.is_some())
             || (id == CommandId::EditLastStroke && self.edit_last_stroke.enabled)
@@ -3509,11 +3520,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 layer_engine::can_taper(brush) && brush.taper.mode == mode
             })
             || blending::blend_space(id).is_some_and(|space| document.composition().blend == space)
-            || matches!((id, self.layer_interaction.tool.region().map(|(fill, source, connected)| (fill, self.lines_from(source), connected))),
+            || matches!((id, tool.region().map(|(fill, source, connected)| (fill, self.lines_from(source), connected))),
                 (CommandId::SelectionVisible, Some((_, RegionSource::Visible, _)))
                 | (CommandId::SelectionEditing, Some((_, RegionSource::Editing, _)))
                 | (CommandId::SelectionReference, Some((_, RegionSource::Reference, _))))
-            || (self.layer_interaction.tool == LayerCanvasTool::Paint
+            || (tool == LayerCanvasTool::Paint
                 && if self.is_erasing() {
                     id == CommandId::Eraser
                 } else {
@@ -3522,7 +3533,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         || id.paint_tool().is_some_and(|t| self.state.library_faces.brush_memory_tool(self.state.brush.preset, self.state.brush.tool) == t)
                 })
             || matches!(
-                (id, self.layer_interaction.tool),
+                (id, tool),
                 (CommandId::Lasso, LayerCanvasTool::Select)
                     | (CommandId::LassoFill, LayerCanvasTool::LassoFill)
                     | (CommandId::EncloseFill, LayerCanvasTool::EncloseFill { .. })
@@ -3578,7 +3589,156 @@ impl<R: CanvasRenderer> UiSession<R> {
         (enabled, object_enabled.and_then(|_| self.object_command_selected(id)).unwrap_or(selected))
     }
 
+    fn next_cycle_tool_command(&self, family: ToolFamily) -> CommandId {
+        let mut commands = Vec::new();
+        for control in self
+            .state
+            .workspace
+            .layout
+            .panels
+            .iter()
+            .flat_map(|p| p.tiles())
+            .map(|t| t.control)
+            .chain(
+                family
+                    .commands()
+                    .iter()
+                    .map(|&command| ToolbarControl::Command { command }),
+            )
+        {
+            let members: Vec<_> = match control {
+                ToolbarControl::Command { command } => vec![command],
+                ToolbarControl::ToolSlot { slot } => slot.variants().iter().map(|v| v.command()).collect(),
+                _ => Vec::new(),
+            };
+            for command in members {
+                if family.commands().contains(&command) && !commands.contains(&command) { commands.push(command); }
+            }
+        }
+        let tool = self.eyedropper.picking.previous.unwrap_or(self.layer_interaction.tool);
+        let next = commands
+            .iter()
+            .position(|&c| self.command_flags_with_tool(c, tool).1)
+            .map_or(0, |i| (i + 1) % commands.len());
+        commands[next]
+    }
+
+    pub(crate) fn resolve_cycle_tool(&self, action: UiAction) -> UiAction {
+        match action {
+            UiAction::CycleTool { family } => UiAction::Invoke { command: self.next_cycle_tool_command(family) },
+            UiAction::Phone { action: PhoneAction::MenuActivate { route, action } } => UiAction::Phone {
+                action: PhoneAction::MenuActivate { route, action: Box::new(self.resolve_cycle_tool(*action)) },
+            },
+            other => other,
+        }
+    }
+
+    fn command_canvas_tool(&self, command: CommandId) -> Option<LayerCanvasTool> {
+        let sel = |kind: SelectionTool| kind.canvas_tool(self.region_tools.source[0]);
+        Some(match command {
+            CommandId::ScaleRotate => LayerCanvasTool::Transform,
+            CommandId::Crop => LayerCanvasTool::Crop,
+            CommandId::Ruler => LayerCanvasTool::Ruler { kind: self.rulers.kind },
+            CommandId::Figure => LayerCanvasTool::Figure { shape: self.layer_interaction.figure.0, paint: self.layer_interaction.figure.1 },
+            CommandId::TonalSelect => sel(SelectionTool::Tonal),
+            CommandId::SelectionBrush => sel(SelectionTool::Brush),
+            CommandId::Select => sel(self.selection_tools.options.tool),
+            CommandId::RectangleSelect => sel(SelectionTool::Rectangle),
+            CommandId::EllipseSelect => sel(SelectionTool::Ellipse),
+            CommandId::PolygonSelect => sel(SelectionTool::Polygon),
+            CommandId::ColorSelect => sel(SelectionTool::Color),
+            CommandId::EncloseFill => LayerCanvasTool::EncloseFill { source: self.region_tools.source[2] },
+            CommandId::PaintUnfilled => LayerCanvasTool::PaintUnfilled { source: self.region_tools.source[2] },
+            CommandId::LassoFill => LayerCanvasTool::LassoFill,
+            CommandId::AutoSelect => LayerCanvasTool::Region { fill: false, source: self.region_tools.source[0] },
+            CommandId::Fill => LayerCanvasTool::Region { fill: true, source: self.region_tools.source[1] },
+            CommandId::Gradient => LayerCanvasTool::Gradient { shape: self.layer_interaction.gradient.shape },
+            CommandId::Hand => LayerCanvasTool::Hand,
+            CommandId::Zoom => LayerCanvasTool::Zoom,
+            CommandId::RotateView => LayerCanvasTool::RotateView,
+            CommandId::Lasso => LayerCanvasTool::Select,
+            CommandId::Move => LayerCanvasTool::Move,
+            CommandId::EditPoints => LayerCanvasTool::EditPoints,
+            _ => return None,
+        })
+    }
+
+    fn moving_roots_include_effect(&self, dragged: Option<u64>) -> bool {
+        let doc = self.engine.document();
+        let roots = match dragged {
+            Some(id) => {
+                let Ok(handle) = occurrence_handle(id) else { return false };
+                if self.selected_layers().contains(&handle) { doc.layer_roots(self.selected_layers()) } else { vec![handle] }
+            }
+            None => doc.layer_roots(self.selected_layers()),
+        };
+        roots.into_iter().any(|h| doc.scene().effect(h).is_some())
+    }
+
+    pub(crate) fn action_is_palm_guarded(&self, action: &UiAction) -> bool {
+        use {BrushLibraryAction as BL, BrushSettingsAction as BS, CommandId as C, EffectAction as E, LayerAction as L, PaletteCommand as P, SelectionAction as S};
+        let mask_editing = self.selection_masks.target().is_some();
+        match action.unscoped() {
+            UiAction::Control { input } => input.inner_action().is_some_and(|a| self.action_is_palm_guarded(a)),
+            UiAction::Phone { action: PhoneAction::MenuActivate { action, .. } } => self.action_is_palm_guarded(action),
+            UiAction::CycleTool { family } => self.action_is_palm_guarded(&UiAction::Invoke { command: self.next_cycle_tool_command(*family) }),
+            UiAction::SelectLayer { .. } | UiAction::LayerGesture { .. } | UiAction::LayerContextMenu { .. } | UiAction::Tonal { .. }
+            | UiAction::FrequencySeparation { action: FrequencySeparationAction::Apply, .. } => true,
+            UiAction::Selection { action } => !matches!(action, S::ResizeRadius { .. } | S::CancelResize { .. }),
+            UiAction::Layer { action } => match action {
+                L::Select { .. } | L::SelectContent { .. } | L::SelectRow { .. } | L::ToggleSelection { .. } | L::SelectAllLayers { .. }
+                | L::Deselect | L::InvertSelection | L::SelectAdjacent { .. } | L::Context { .. } | L::Lock { .. } | L::AlphaLock { .. }
+                | L::ToggleAlphaLock { .. } | L::ToggleActiveAlphaLock | L::Reference { .. } | L::ReferenceSelection | L::GroupSelected
+                | L::Ungroup { .. } | L::New { .. } | L::NewVector | L::NewBelow | L::Duplicate { .. } | L::DuplicateSelected
+                | L::Delete { .. } | L::DeleteSelected | L::AddMask { .. } | L::PasteMask { .. } | L::ShowMask { .. } | L::ApplyMask { .. }
+                | L::DeleteMask { .. } | L::MaskSelection { .. } | L::InvertMask { .. } | L::ClearMask { .. } | L::FillSelection
+                | L::Clear { .. } | L::Flatten | L::RasterizeSource { .. } | L::AttachEffect { .. } => true,
+                L::Collapse { id } => occurrence_handle(*id).is_ok_and(|group| {
+                    let scene = self.engine.document().scene();
+                    !self.layer_interaction.collapsed.contains(&group)
+                        && self.engine.document().working.occurrence.is_some_and(|mut cur| loop {
+                            if cur == group { break true; }
+                            let Some(parent) = scene.parent(cur) else { break false; };
+                            cur = parent;
+                        })
+                }),
+                L::ToggleActiveClip => self.active_clip_action().is_some_and(|resolved| self.action_is_palm_guarded(&UiAction::Layer { action: resolved })),
+                L::Clip { id, .. } | L::Reparent { id, .. } => occurrence_handle(*id).is_ok_and(|h| self.engine.document().scene().effect(h).is_some()),
+                L::Drop { id, .. } => self.moving_roots_include_effect(Some(*id)),
+                L::Tool { tool } => mask_editing && tool.returns_to_artwork(),
+                _ => false,
+            },
+            UiAction::Effect { action } => matches!(action, E::Insert { .. } | E::InsertAttached { .. } | E::TryFilter { .. } | E::ApplyTrial { .. } | E::DiscardTrial { .. } | E::DeletePaper { .. }),
+            UiAction::BrushSettings { action } => matches!(action, BS::Delete | BS::ResetAll | BS::Menu { action: crate::brush_settings::BrushMenuAction::Delete, .. }),
+            UiAction::BrushLibrary { action } => matches!(action, BL::DeleteSet { .. }),
+            UiAction::PaletteCommand { command, .. } => matches!(command, P::RemovePalette { .. } | P::Library { action: ColorLibraryAction::RemovePalette { .. } | ColorLibraryAction::Remove { .. } }),
+            UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::RemovePalette { .. } | ColorLibraryAction::Remove { .. } } }
+            | UiAction::ColorEdit { action: ColorAction::Library { action: ColorLibraryAction::RemovePalette { .. } | ColorLibraryAction::Remove { .. } }, .. } => true,
+            UiAction::Invoke { command: C::RaiseLayer | C::LowerLayer } => self.moving_roots_include_effect(None),
+            UiAction::Invoke { command } => matches!(
+                command,
+                C::AddLayer | C::NewVectorLayer | C::DeleteLayer | C::NewDodgeBurnLayer | C::EditLayerMask | C::EditLayerContent
+                | C::MaskSelection | C::ApplyLayerMask | C::InvertLayerMask | C::UseReferenceBelow | C::SelectionReference
+                | C::SelectionVisible | C::SelectionEditing | C::ImportImage | C::PasteImage | C::PasteInPlace | C::PasteAtView
+                | C::PasteAtCursor | C::PasteInto | C::CopySelectionToLayer | C::CutSelectionToLayer | C::ConvertToObject
+                | C::QuickMask | C::ReturnToArtwork | C::NewSelectionLayer | C::SaveSelectionLayer | C::LoadSelectionLayer
+                | C::InvertSelectionLayer | C::TonalSelect | C::Reselect | C::FillSelectionMask | C::ClearSelectionMask
+                | C::SelectAll | C::Deselect | C::InvertSelection | C::GrowSelection | C::ShrinkSelection | C::FeatherSelection
+                | C::BorderSelection | C::SmoothSelection | C::TransformSelectionOutline | C::FillSelection | C::ClearSelected
+                | C::ClearOutside | C::CompleteSelection | C::CancelSelection | C::RemoveSelectionPoint | C::CropCanvasToSelection
+                | C::CloneSourceArm | C::CloneResetOffset | C::ShowRulers | C::SnapRulers | C::DeleteRuler | C::ClearLayer | C::Cut
+                | C::DiscardPaintEdits | C::RasterizeSource | C::RasterizeLayer | C::MergeDown | C::MergeVisible | C::FlattenImage
+                | C::StampVisible | C::MergeGroup | C::Trim | C::LiquifyReset
+            ) || (mask_editing && self.command_canvas_tool(*command).is_some_and(LayerCanvasTool::returns_to_artwork)),
+            _ => false,
+        }
+    }
+
     pub fn dispatch(&mut self, action: UiAction) -> Result<UiChange, String> {
+        let action = if self.defers(&action) { action } else { self.resolve_cycle_tool(action) };
+        if self.palm_guarded_dispatch && self.action_is_palm_guarded(&action) {
+            return Ok(UiChange::default());
+        }
         if self.stale_layer_edit(&action) {
             return Ok(UiChange::default());
         }
@@ -3619,8 +3779,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn dispatch_user_action_with_seq(&mut self, action: UiAction, seq: u64) -> Result<UiChange, String> {
+        self.dispatch_user_action_with_guard(action, seq, false)
+    }
+
+    pub fn dispatch_user_action_with_guard(&mut self, action: UiAction, seq: u64, palm_guarded: bool) -> Result<UiChange, String> {
         let previous = std::mem::replace(&mut self.active_dispatch_seq, (seq > 0).then_some(seq));
+        let prev_guard = std::mem::replace(&mut self.palm_guarded_dispatch, palm_guarded);
         let result = self.dispatch_user_action(action);
+        self.palm_guarded_dispatch = prev_guard;
         self.active_dispatch_seq = previous;
         result
     }
@@ -5133,38 +5299,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(self.restore(restore)?);
             }
             UiAction::CycleTool { family } => {
-                // Honor customized toolbar order, appending absent family tools
-                // in their catalog order. Duplicate tiles never repeat a tool.
-                let mut commands = Vec::new();
-                for control in self
-                    .state
-                    .workspace
-                    .layout
-                    .panels
-                    .iter()
-                    .flat_map(|p| p.tiles())
-                    .map(|t| t.control)
-                    .chain(
-                        family
-                            .commands()
-                            .iter()
-                            .map(|&command| ToolbarControl::Command { command }),
-                    )
-                {
-                    let members: Vec<_> = match control {
-                        ToolbarControl::Command {command} => vec![command],
-                        ToolbarControl::ToolSlot {slot} => slot.variants().iter().map(|v|v.command()).collect(),
-                        _=>Vec::new(),
-                    };
-                    for command in members {
-                        if family.commands().contains(&command) && !commands.contains(&command) {commands.push(command);}
-                    }
-                }
-                let next = commands
-                    .iter()
-                    .position(|&c| self.command_flags(c).1)
-                    .map_or(0, |i| (i + 1) % commands.len());
-                self.invoke(commands[next])?
+                let command = self.next_cycle_tool_command(family);
+                self.invoke(command)?
             }
             UiAction::SelectToolGroup { group } => {
                 self.activate_library_set(crate::brush_library::SetKey::Builtin(group), true)?
@@ -6195,7 +6331,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some((id, point)) = raw {
             self.touch.sample(id, phase, point, 0, self.interaction.touch_policy, true);
         }
-        let single_pan = self.layer_interaction.tool == LayerCanvasTool::Hand || self.finger_mode() == FingerDrawing::MoveCanvas;
+        let single_pan = !self.touch.gestures_only
+            && (self.layer_interaction.tool == LayerCanvasTool::Hand || self.finger_mode() == FingerDrawing::MoveCanvas);
         let mut camera = self.free_camera();
         if let Some(anchor) = self.touch.apply(&mut camera, single_pan, &self.state.settings) {
             self.finish_fill_reveal();
@@ -6915,9 +7052,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_tools();
                 Ok((BRUSH | COMMANDS, true))
             }
-            CommandId::ScaleRotate => {
-                self.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Transform })?;
-                Ok((BRUSH | DOCUMENT, true))
+            CommandId::ScaleRotate | CommandId::Ruler | CommandId::Figure | CommandId::LassoFill
+            | CommandId::Hand | CommandId::Zoom | CommandId::RotateView
+            | CommandId::Lasso | CommandId::Move | CommandId::EditPoints
+            | CommandId::Gradient | CommandId::EncloseFill | CommandId::PaintUnfilled
+            | CommandId::AutoSelect | CommandId::Fill
+            | CommandId::TonalSelect | CommandId::SelectionBrush | CommandId::Select
+            | CommandId::RectangleSelect | CommandId::EllipseSelect
+            | CommandId::PolygonSelect | CommandId::ColorSelect => {
+                let tool = self.command_canvas_tool(command).expect("canvas tool command");
+                self.layer_action(LayerAction::Tool { tool })?;
+                let commands = if matches!(
+                    command,
+                    CommandId::EncloseFill | CommandId::PaintUnfilled | CommandId::AutoSelect | CommandId::Fill
+                        | CommandId::TonalSelect | CommandId::SelectionBrush | CommandId::Select
+                        | CommandId::RectangleSelect | CommandId::EllipseSelect
+                        | CommandId::PolygonSelect | CommandId::ColorSelect
+                ) { COMMANDS } else { 0 };
+                Ok((BRUSH | DOCUMENT | commands, !matches!(command, CommandId::Gradient | CommandId::Hand | CommandId::Zoom | CommandId::RotateView)))
             }
             CommandId::TransformSelectionOutline => {
                 self.begin_outline_transform()?;
@@ -7023,14 +7175,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((DOCUMENT | COMMANDS | BRUSH, true))
             }
             CommandId::PlacementOriginalSize => Err(self.localization().text(MessageId::COMMANDS_ORIGINAL_SIZE_SELECT_IMAGES).to_string().into()),
-            CommandId::Ruler => {
-                self.layer_action(LayerAction::Tool {
-                    tool: LayerCanvasTool::Ruler {
-                        kind: self.rulers.kind,
-                    },
-                })?;
-                Ok((BRUSH | DOCUMENT, true))
-            }
             CommandId::ShowRulers | CommandId::SnapRulers | CommandId::DeleteRuler => {
                 self.ruler_command(command)?;
                 Ok((BRUSH | DOCUMENT, true))
@@ -7046,26 +7190,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::SelectionEditing | CommandId::SelectionReference if self.retouching() => {
                 self.clone_command(command)?;
                 Ok((BRUSH | COMMANDS, true))
-            }
-            CommandId::Figure => {
-                let (shape, paint) = self.layer_interaction.figure;
-                self.layer_action(LayerAction::Tool {
-                    tool: LayerCanvasTool::Figure { shape, paint },
-                })?;
-                Ok((BRUSH | DOCUMENT, true))
-            }
-            CommandId::TonalSelect | CommandId::SelectionBrush | CommandId::Select | CommandId::RectangleSelect | CommandId::EllipseSelect | CommandId::PolygonSelect | CommandId::ColorSelect => {
-                let kind = match command {
-                    CommandId::RectangleSelect => SelectionTool::Rectangle,
-                    CommandId::EllipseSelect => SelectionTool::Ellipse,
-                    CommandId::PolygonSelect => SelectionTool::Polygon,
-                    CommandId::ColorSelect => SelectionTool::Color,
-                    CommandId::SelectionBrush => SelectionTool::Brush,
-                    CommandId::TonalSelect => SelectionTool::Tonal,
-                    _ => self.selection_tools.options.tool,
-                };
-                self.layer_action(LayerAction::Tool { tool: kind.canvas_tool(self.region_tools.source[0]) })?;
-                Ok((DOCUMENT | BRUSH | COMMANDS, true))
             }
             CommandId::SelectionBrushPressure => {
                 self.selection_tools.options.brush.pressure_size = !self.selection_tools.options.brush.pressure_size;
@@ -7112,15 +7236,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     _ => LayerAction::Select { id, mask: command == CommandId::EditLayerMask },
                 })?;
                 Ok((DOCUMENT | BRUSH | COMMANDS, true))
-            }
-            CommandId::EncloseFill | CommandId::PaintUnfilled => {
-                let source=self.region_tools.source[2];
-                self.layer_action(LayerAction::Tool { tool: if command==CommandId::EncloseFill {LayerCanvasTool::EncloseFill {source}}else{LayerCanvasTool::PaintUnfilled {source}} })?;
-                Ok((DOCUMENT | BRUSH | COMMANDS, true))
-            }
-            CommandId::LassoFill => {
-                self.layer_action(LayerAction::Tool { tool: LayerCanvasTool::LassoFill })?;
-                Ok((BRUSH | DOCUMENT, true))
             }
             CommandId::UseReferenceBelow => {
                 self.use_reference_below()?;
@@ -7277,20 +7392,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_tools();
                 Ok((BRUSH | COMMANDS, false))
             }
-            CommandId::AutoSelect | CommandId::Fill => {
-                let fill = command == CommandId::Fill;
-                self.layer_action(LayerAction::Tool {
-                    tool: LayerCanvasTool::Region {
-                        fill,
-                        source: self.region_tools.source[usize::from(fill)],
-                    },
-                })?;
-                Ok((DOCUMENT | BRUSH | COMMANDS, true))
-            }
-            CommandId::Gradient => {
-                self.layer_action(LayerAction::Tool {tool:LayerCanvasTool::Gradient {shape:self.layer_interaction.gradient.shape}})?;
-                Ok((BRUSH | DOCUMENT, false))
-            }
             CommandId::Eyedropper => {
                 if self.eyedropper.picking.previous.is_some() { self.cancel_picker(); }
                 else { self.start_picker()?; }
@@ -7299,21 +7400,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::CenterZoomClicks => {
                 self.state.settings.zoom_tool.center_clicked_point ^= true;
                 Ok((SETTINGS | BRUSH | COMMANDS, false))
-            }
-            CommandId::Hand | CommandId::Zoom | CommandId::RotateView => {
-                let tool = match command { CommandId::Zoom => LayerCanvasTool::Zoom, CommandId::RotateView => LayerCanvasTool::RotateView, _ => LayerCanvasTool::Hand };
-                self.layer_action(LayerAction::Tool { tool })?;
-                Ok((BRUSH | DOCUMENT, false))
-            }
-            CommandId::Lasso | CommandId::Move | CommandId::EditPoints => {
-                self.layer_action(LayerAction::Tool {
-                    tool: match command {
-                        CommandId::Lasso => LayerCanvasTool::Select,
-                        CommandId::EditPoints => LayerCanvasTool::EditPoints,
-                        _ => LayerCanvasTool::Move,
-                    },
-                })?;
-                Ok((BRUSH | DOCUMENT, true))
             }
             CommandId::Sculpt => {
                 let id = self.tools.sculpt_in(&self.state.library_faces.resolved);

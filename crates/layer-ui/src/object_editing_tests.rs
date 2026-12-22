@@ -1232,3 +1232,19 @@ fn image_help_describes_pasting_and_copying_images() {
     assert!(l.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_IMPORT_IMAGE).contains("move, scale and rotate"));
     assert!(!l.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_PASTE_INTO).contains("new layer"));
 }
+
+#[test]
+fn palm_guarded_object_refusal_notice_blocks_reveal_mask_before_dismissal() {
+    let (mut s, layer, _) = fixture();
+    s.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Paint }).unwrap();
+    pen(&mut s, PenPhase::Down, [600., 600.]);
+    pen(&mut s, PenPhase::Up, [600., 600.]);
+    let notice = s.state.notice.clone().expect("object paint refusal notice");
+    s.dispatch_user_action_with_guard(
+        UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::AddMask) },
+        1,
+        true,
+    ).unwrap();
+    assert!(s.state.notice.is_some(), "guarded Add Mask refusal notice must stay open");
+    assert!(s.engine.document().scene().occurrence(layer).unwrap().mask.is_none(), "guarded Add Mask must not add mask or switch target");
+}

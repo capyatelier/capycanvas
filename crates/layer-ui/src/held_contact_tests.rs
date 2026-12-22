@@ -1160,3 +1160,48 @@ fn first_stroke_waiting_for_tip_handles_cancel_failure_timeout_drawing_switch_an
     assert!(pinned.papers.uploaded_tips.contains(&tip_id));
     assert!(pinned.papers.resident_mask_bytes() <= crate::paper_library::RESIDENT_MASK_BYTES + 16 * 16);
 }
+
+#[test]
+fn deferred_group_collapse_reclassifies_guard_after_queued_child_selection() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let outer = s.engine.document().working.occurrence.unwrap();
+    let outer_id = crate::occurrence_token(outer);
+    layer(&mut s, LayerAction::New { group: true, clipped: false });
+    let group = s.engine.document().working.occurrence.unwrap();
+    let group_id = crate::occurrence_token(group);
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    let child = s.engine.document().working.occurrence.unwrap();
+    let child_id = crate::occurrence_token(child);
+    layer(&mut s, LayerAction::Reparent { id: child_id, parent: Some(group_id), index: 0 });
+    layer(&mut s, LayerAction::New { group: true, clipped: false });
+    let other_group_id = crate::occurrence_token(s.engine.document().working.occurrence.unwrap());
+    layer(&mut s, LayerAction::Select { id: outer_id, mask: false });
+    settle(&mut s);
+
+    s.pen(event(&s, 1, PenPhase::Down, 0.5));
+    s.pen(event(&s, 2, PenPhase::Move, 0.5));
+    s.frame(2, 2).unwrap();
+    s.dispatch_user_action(UiAction::Layer { action: LayerAction::Select { id: child_id, mask: false } }).unwrap();
+    s.pen(event(&s, 3, PenPhase::Up, 0.5));
+    s.renderer_mut().settling = true;
+    settle(&mut s);
+    assert_eq!(s.engine.document().working.occurrence, Some(outer), "child selection still waits for settling stroke");
+
+    let doc_target = s.layer_document_target();
+    s.dispatch_user_action_with_guard(
+        UiAction::layer_edit(doc_target, UiAction::Layer { action: LayerAction::Collapse { id: group_id } }),
+        50,
+        true,
+    ).unwrap();
+    s.dispatch_user_action_with_guard(
+        UiAction::layer_edit(doc_target, UiAction::Layer { action: LayerAction::Collapse { id: other_group_id } }),
+        51,
+        true,
+    ).unwrap();
+    land(&mut s);
+
+    assert_eq!(s.engine.document().working.occurrence, Some(child), "deferred guarded collapse must not hide the newly selected active child");
+    assert!(!s.state().layers.iter().find(|l| l.id == group_id).unwrap().collapsed, "active child's group must remain expanded");
+    assert!(s.state().layers.iter().find(|l| l.id == other_group_id).unwrap().collapsed, "unrelated group must still collapse");
+}

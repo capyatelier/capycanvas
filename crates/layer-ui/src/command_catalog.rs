@@ -1514,11 +1514,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(super) fn execute_catalog_command(
-        &mut self,
-        id: &str,
-        value: Option<String>,
-    ) -> Result<UiChange, String> {
+    fn resolve_catalog_action(&mut self, id: &str, value: Option<String>) -> Result<UiAction, String> {
         let l = self.localization().clone();
         self.command_search.error_copy = None;
         let entry = self
@@ -1561,6 +1557,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 _ => {}
             }
         }
+        Ok(action)
+    }
+
+    #[cfg(test)]
+    pub(super) fn execute_catalog_command(&mut self, id: &str, value: Option<String>) -> Result<UiChange, String> {
+        let action = self.resolve_catalog_action(id, value)?;
         self.dispatch(action)
     }
 
@@ -1663,20 +1665,29 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if descriptor.parameter.is_some() && value.is_none() {
                     self.state.command_search.as_mut().unwrap().parameter = Some(descriptor);
                 } else {
-                    // Dismiss before handing off a native dialog, restore on error.
-                    let previous = self.state.command_search.take();
-                    match self.execute_catalog_command(&id, value) {
-                        Ok(mut change) => {
-                            self.command_search.recent.retain(|v| v != &id);
-                            self.command_search.recent.insert(0, id);
-                            self.command_search.recent.truncate(5);
-                            self.command_search.entries.clear();
-                            change.revision = self.changed(regions::COMMAND_SEARCH, false).revision;
-                            change.regions |= regions::COMMAND_SEARCH;
-                            return Ok(change);
+                    match self.resolve_catalog_action(&id, value).map(|action| self.resolve_cycle_tool(action)) {
+                        Ok(action) if self.palm_guarded_dispatch && self.action_is_palm_guarded(&action) => {
+                            return Ok(UiChange::default());
+                        }
+                        Ok(action) => {
+                            let previous = self.state.command_search.take();
+                            match self.dispatch(action) {
+                                Ok(mut change) => {
+                                    self.command_search.recent.retain(|v| v != &id);
+                                    self.command_search.recent.insert(0, id);
+                                    self.command_search.recent.truncate(5);
+                                    self.command_search.entries.clear();
+                                    change.revision = self.changed(regions::COMMAND_SEARCH, false).revision;
+                                    change.regions |= regions::COMMAND_SEARCH;
+                                    return Ok(change);
+                                }
+                                Err(error) => {
+                                    self.state.command_search = previous;
+                                    self.state.command_search.as_mut().unwrap().error = Some(error);
+                                }
+                            }
                         }
                         Err(error) => {
-                            self.state.command_search = previous;
                             self.state.command_search.as_mut().unwrap().error = Some(error);
                         }
                     }

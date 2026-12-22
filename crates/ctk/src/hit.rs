@@ -419,28 +419,20 @@ impl<T> HitRegistry<T> {
     }
 
     fn to_hit_test_regions(&self) -> HitTestRegions {
-        let viewports: Vec<_> = self.scroll_viewports().map(|(id, rect, _)| (id, rect)).collect();
-        let clipped = self
+        let viewports: Vec<_> = self.scroll_viewports().map(|(id, rect, _)| (id, rect, [0.0; 2])).collect();
+        let regions = self
             .regions
             .iter()
             .zip(self.scroll_viewports.iter().zip(&self.targeting))
             .filter_map(|(r, (&vp, &targeting))| {
                 if targeting == HitTargeting::Never { return None; }
                 let mut region = *r;
-                if !vp.is_viewport()
-                    && let Some(sid) = region.scroll_id
-                    && let Some((_, vp)) = viewports.iter().rev().find(|(id, _)| *id == sid)
-                {
-                    let isect = region.rect.intersect(*vp);
-                    if isect.is_empty() {
-                        return None;
-                    }
-                    region.rect = isect;
-                }
+                if targeting == HitTargeting::Mouse { region.pointer_filter = HitPointerFilter::NonTouch; }
+                if vp.is_viewport() { region.scroll_id = None; }
                 Some(region)
             })
             .collect();
-        HitTestRegions::from_vec(clipped).with_corner_curve(self.corner_curve())
+        HitTestRegions::from_vec(regions).with_corner_curve(self.corner_curve()).with_scroll_viewports(viewports)
     }
 }
 
@@ -813,5 +805,26 @@ impl<T, O> OwnedHits<T, O> {
 
     pub fn to_hit_test_regions(&self) -> HitTestRegions {
         self.inner.to_hit_test_regions()
+    }
+
+    pub fn stamp_finger_allowed(
+        &self,
+        regions: &mut HitTestRegions,
+        scrolls: &ScrollBindings<RoutedHit<T, O>>,
+        preferences_open: bool,
+        allow: impl Fn(&T) -> bool,
+    ) {
+        regions.7 = preferences_open;
+        for (id, _, built) in std::sync::Arc::make_mut(&mut regions.6) {
+            if let Some((_, b)) = scrolls.iter().find(|(_, b)| b.scroll_id == *id) {
+                *built = b.axis.vector(b.built_offset_y);
+            }
+        }
+        let slice = std::sync::Arc::make_mut(&mut regions.0);
+        for (region, (&targeting, hit)) in slice.iter_mut().zip(
+            self.inner.targeting.iter().zip(&self.inner.targets).filter(|(t, _)| **t != HitTargeting::Never)
+        ) {
+            region.allow_finger = targeting.targets(false) && allow(&hit.target);
+        }
     }
 }

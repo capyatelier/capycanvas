@@ -52,7 +52,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && (self.eyedropper.picking.previous.is_none() || (self.eyedropper.calibration.is_some() && !indirect
                         && (self.touch.contacts.only(id) || !self.touch.contacts.active())))
                     && (self.touch_canvas_idle() || self.finger.recognizing())
-                    && (self.finger.recognizing() || indirect || phase != ContactPhase::Down || self.finger_mode() == FingerDrawing::MoveCanvas || self.touch.contacts.active() || !self.object_touch_hit(position));
+                    && (self.finger.recognizing() || indirect || phase != ContactPhase::Down || self.finger_mode() == FingerDrawing::MoveCanvas || self.touch.gestures_only || self.touch.contacts.active() || !self.object_touch_hit(position));
                 let policy = self.interaction.touch_policy;
                 self.touch.sample(id, phase, position, time_ns, policy, eligible)
                     .filter(|gesture| !indirect || matches!(gesture, TouchGesture::Scrub | TouchGesture::QuickPinch { .. }))
@@ -93,6 +93,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 *action
             }
         };
+        let palm_guarded = self.touch.down_pen_recent || self.touch.current_pen_recent;
+        if palm_guarded && self.action_is_palm_guarded(&action) {
+            return Ok(());
+        }
         reply.handled = true;
         if let Some(camera) = self.interaction.gesture_camera.take()
             && camera.viewport == self.state.camera.viewport
@@ -108,14 +112,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         if !matches!(action, UiAction::Invoke { command } if !self.command(command).enabled) {
-            let change = self.dispatch(action)?;
-            reply.change = reply.change.merged(change);
+            let prev = std::mem::replace(&mut self.palm_guarded_dispatch, palm_guarded);
+            let change = self.dispatch(action);
+            self.palm_guarded_dispatch = prev;
+            reply.change = reply.change.merged(change?);
         }
         Ok(())
     }
 
     fn finger_hold_contact(&self) -> Option<(u64, [f32; 2])> {
-        if self.touch.contacts.scope() != 0 { return None; }
+        if self.touch.gestures_only || self.touch.contacts.scope() != 0 { return None; }
         self.touch.contacts.single_hold_contact()
     }
 

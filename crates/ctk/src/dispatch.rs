@@ -108,6 +108,7 @@ pub struct PointerEvent {
     pub double_click: DoubleClickPolicy,
     pub display_density: crate::DisplayDensity,
     window_leave: bool,
+    palm: PalmTouch,
     activation: Option<Activation>,
     container: Option<ContainerDrag>,
     click_count: u8,
@@ -184,7 +185,7 @@ impl PointerEvent {
             now_ns, policy: contact_gestures::Policy::logical(1.),
             double_click: DoubleClickPolicy { interval_ns: DEFAULT_DOUBLE_CLICK_NS, distance: DEFAULT_DOUBLE_CLICK_DIST },
             display_density: crate::DisplayDensity::DEFAULT,
-            window_leave: false, activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None,
+            window_leave: false, palm: PalmTouch::NONE, activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None,
         }
     }
 
@@ -245,6 +246,10 @@ impl PointerEvent {
     pub const fn with_device_ns(mut self, device_ns: u64) -> Self { self.device_ns = device_ns; self }
 
     pub const fn with_window_leave(mut self, window_leave: bool) -> Self { self.window_leave = window_leave; self }
+
+    pub const fn with_palm(mut self, palm: PalmTouch) -> Self { self.palm = palm; self }
+
+    pub const fn palm(&self) -> PalmTouch { self.palm }
 
     pub const fn with_double_click(mut self, policy: DoubleClickPolicy) -> Self {
         self.double_click = policy;
@@ -337,7 +342,7 @@ impl PointerEvent {
             modifiers: self.modifiers,
             press_grant: Cell::new(None),
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
-            policy: self.policy, double_click: self.double_click, display_density: self.display_density, window_leave: false,
+            policy: self.policy, double_click: self.double_click, display_density: self.display_density, window_leave: false, palm: self.palm,
             activation: None, container: None, click_count: 0, double_click_origins: None, double_click_key: None,
         }
     }
@@ -640,20 +645,66 @@ impl ContactLane {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PalmPolicy {
-    #[default]
-    PenAware,
-    Disabled,
+pub const PEN_RECENT_NS: u64 = 1_000_000_000;
+pub const PALM_ZONE_RADIUS_MM: f32 = 120.0;
+pub const PALM_ZONE_SHORT_SIDE_FRACTION: f32 = 0.4;
+pub const NOMINAL_PT_PER_MM: f32 = 4.4;
+pub const PEN_TILT_HAND_THRESHOLD_RAD: f32 = 10.0 * std::f32::consts::PI / 180.0;
+pub const RIGHT_HAND_ZONE_START_DEG: f32 = 270.0;
+pub const RIGHT_HAND_ZONE_END_DEG: f32 = 30.0;
+pub const LEFT_HAND_ZONE_START_DEG: f32 = 100.0;
+pub const LEFT_HAND_ZONE_END_DEG: f32 = 270.0;
+pub const UNKNOWN_HAND_ZONE_START_DEG: f32 = 210.0;
+pub const UNKNOWN_HAND_ZONE_END_DEG: f32 = 330.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DrawingHand { #[default] Auto, Left, Right }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PalmPolicy {
+    pub drawing_hand: DrawingHand,
+    pub ignore_fingers_on_controls: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PalmTouch {
+    pub pen_recent: bool,
+    pub controls_ignored: bool,
+}
+
+impl PalmTouch {
+    pub const NONE: Self = Self { pen_recent: false, controls_ignored: false };
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TouchRisk { #[default] Standard, AlwaysAllowFinger }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PalmGeometry { pub viewport: [f32; 2], pub pt_per_mm: Option<f32> }
+
+impl PalmGeometry {
+    pub const fn new(viewport: [f32; 2], pt_per_mm: Option<f32>) -> Self { Self { viewport, pt_per_mm } }
+
+    pub fn radius_pt(self) -> f32 {
+        let pt_per_mm = self.pt_per_mm.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(NOMINAL_PT_PER_MM);
+        let mm_radius = PALM_ZONE_RADIUS_MM * pt_per_mm;
+        let short_side = self.viewport[0].min(self.viewport[1]);
+        if short_side.is_finite() && short_side > 0.0 { mm_radius.min(short_side * PALM_ZONE_SHORT_SIDE_FRACTION) } else { mm_radius }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TouchDecision {
-    Allow,
-    Suppress,
+pub enum TouchDecision { Allow, Suppress }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PenPose { pos: [f32; 2], auto_hand: Option<DrawingHand> }
+
+fn auto_hand_from_tilt([tx, ty]: [f32; 2]) -> Option<DrawingHand> {
+    (tx.is_finite() && ty.is_finite() && tx.abs() > PEN_TILT_HAND_THRESHOLD_RAD)
+        .then_some(if tx > 0.0 { DrawingHand::Right } else { DrawingHand::Left })
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContactArbiter {
     policy: PalmPolicy,
     pen_seen: bool,
@@ -661,159 +712,146 @@ pub struct ContactArbiter {
     pen_contacts: Vec<u64>,
     active_touches: Vec<u64>,
     suppressed_touches: Vec<u64>,
+    anchors: Vec<u64>,
+    last_pen_ns: Option<u64>,
+    last_pen: Option<PenPose>,
 }
 
 impl ContactArbiter {
-    pub fn new(policy: PalmPolicy) -> Self {
-        Self { policy, ..Self::default() }
+    pub fn new(policy: PalmPolicy) -> Self { Self { policy, ..Self::default() } }
+    pub fn policy(&self) -> PalmPolicy { self.policy }
+    pub fn set_policy(&mut self, policy: PalmPolicy) { self.policy = policy; }
+    pub fn pen_seen(&self) -> bool { self.pen_seen }
+    pub fn set_pen_seen(&mut self, seen: bool) { self.pen_seen = seen; }
+    pub fn pen_active(&self) -> bool { !self.pen_contacts.is_empty() }
+    pub fn is_touch_suppressed(&self, id: u64) -> bool { self.suppressed_touches.contains(&id) }
+    pub fn controls_ignored(&self) -> bool { self.pen_seen && self.policy.ignore_fingers_on_controls }
+
+    pub fn pen_recent(&self, now_ns: u64) -> bool {
+        self.pen_seen && (self.pen_active() || self.pen_hovering || !self.anchors.is_empty()
+            || self.last_pen_ns.is_some_and(|t| now_ns.saturating_sub(t) < PEN_RECENT_NS))
     }
 
-    pub fn policy(&self) -> PalmPolicy {
-        self.policy
+    pub fn pen_recent_until_ns(&self) -> u64 {
+        if !self.pen_seen { return 0; }
+        if self.pen_active() || self.pen_hovering || !self.anchors.is_empty() { return u64::MAX; }
+        self.last_pen_ns.map_or(0, |t| t.saturating_add(PEN_RECENT_NS))
     }
 
-    pub fn set_policy(&mut self, policy: PalmPolicy) {
-        self.policy = policy;
-        if policy == PalmPolicy::Disabled {
-            self.suppressed_touches.clear();
+    pub fn in_palm_zone(&self, pos: [f32; 2], geometry: PalmGeometry) -> bool {
+        let Some(pen) = self.last_pen else { return false };
+        if !pos.iter().chain(&pen.pos).all(|v| v.is_finite()) { return false; }
+        let (dx, dy) = (pos[0] - pen.pos[0], pos[1] - pen.pos[1]);
+        let dist = dx.hypot(dy);
+        if dist > geometry.radius_pt() { return false; }
+        if dist == 0.0 { return true; }
+        let hand = match self.policy.drawing_hand { DrawingHand::Auto => pen.auto_hand, fixed => Some(fixed) };
+        let angle = (-dy).atan2(dx).to_degrees().rem_euclid(360.0);
+        match hand {
+            Some(DrawingHand::Right) => angle >= RIGHT_HAND_ZONE_START_DEG || angle <= RIGHT_HAND_ZONE_END_DEG,
+            Some(DrawingHand::Left) => (LEFT_HAND_ZONE_START_DEG..=LEFT_HAND_ZONE_END_DEG).contains(&angle),
+            None | Some(DrawingHand::Auto) => (UNKNOWN_HAND_ZONE_START_DEG..=UNKNOWN_HAND_ZONE_END_DEG).contains(&angle),
         }
     }
 
-    pub fn pen_seen(&self) -> bool {
-        self.pen_seen
+    fn note_pen_time(&mut self, time_ns: u64) {
+        self.last_pen_ns = Some(self.last_pen_ns.map_or(time_ns, |prev| prev.max(time_ns)));
     }
 
-    pub fn set_pen_seen(&mut self, seen: bool) {
-        self.pen_seen = seen;
+    fn record_pen_pose(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, keep_hand: bool, time_ns: u64) {
+        self.note_pen_time(time_ns);
+        let prev = self.last_pen.and_then(|pen| pen.auto_hand);
+        let auto_hand = match tilt {
+            Some(tilt) if keep_hand => auto_hand_from_tilt(tilt).or(prev),
+            Some(tilt) => auto_hand_from_tilt(tilt),
+            None => prev,
+        };
+        self.last_pen = Some(PenPose { pos, auto_hand });
     }
 
-    pub fn pen_active(&self) -> bool {
-        !self.pen_contacts.is_empty()
+    fn should_suppress_down(&self, pos: Option<[f32; 2]>, time_ns: u64, geometry: PalmGeometry, risk: TouchRisk) -> (bool, bool) {
+        let in_zone = pos.is_some_and(|p| self.in_palm_zone(p, geometry));
+        if self.pen_active() { return (true, in_zone); }
+        if self.pen_recent(time_ns) && in_zone { return (true, self.pen_hovering); }
+        (self.controls_ignored() && risk != TouchRisk::AlwaysAllowFinger, false)
     }
 
-    pub fn pen_hovering(&self) -> bool {
-        self.pen_hovering
-    }
-
-    pub fn pen_engaged(&self) -> bool {
-        self.pen_active() || self.pen_hovering
-    }
-
-    pub fn is_touch_suppressed(&self, id: u64) -> bool {
-        self.suppressed_touches.contains(&id)
-    }
-
-    pub fn will_suppress_touch(&self, id: u64, phase: PointerPhase) -> bool {
-        if self.suppressed_touches.contains(&id) {
-            return true;
-        }
-        phase == PointerPhase::Down && self.policy == PalmPolicy::PenAware && self.pen_engaged()
-    }
-
-    pub fn observe_hover(&mut self, source: Option<PointerSource>, present: bool) {
-        match source {
-            Some(PointerSource::Pen { .. }) => {
-                if present {
-                    self.pen_seen = true;
-                    self.pen_hovering = true;
-                } else {
-                    self.pen_hovering = false;
-                }
-            }
-            Some(PointerSource::Mouse { .. }) => {
-                if present {
-                    self.pen_hovering = false;
-                }
-            }
-            None if !present => {
-                self.pen_hovering = false;
-            }
-            _ => {}
-        }
-    }
-
-    pub fn on_pen_event(&mut self, tool_id: u64, phase: PointerPhase) -> bool {
+    pub fn observe_pen_hover(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, time_ns: u64) {
         self.pen_seen = true;
+        if !self.pen_active() { self.pen_hovering = true; }
+        self.record_pen_pose(pos, tilt, false, time_ns);
+    }
+
+    pub fn end_pen_hover(&mut self, time_ns: u64) {
+        if self.pen_hovering { self.pen_hovering = false; self.note_pen_time(time_ns); }
+    }
+
+    pub fn on_pen_event(&mut self, tool_id: u64, phase: PointerPhase, pos: Option<[f32; 2]>, tilt: Option<[f32; 2]>, time_ns: u64) -> bool {
+        let ending = matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave);
+        let was_active = self.pen_contacts.contains(&tool_id) || self.pen_hovering;
+        let real_use = pos.is_some() || !matches!(phase, PointerPhase::Cancel | PointerPhase::Leave) || was_active;
+        if real_use { self.pen_seen = true; }
+        if let Some(pos) = pos {
+            self.record_pen_pose(pos, tilt, ending, time_ns);
+        } else if real_use {
+            self.note_pen_time(time_ns);
+        }
         match phase {
             PointerPhase::Down => {
                 self.pen_hovering = false;
-                if !self.pen_contacts.contains(&tool_id) {
-                    self.pen_contacts.push(tool_id);
+                if !self.pen_contacts.contains(&tool_id) { self.pen_contacts.push(tool_id); }
+                for id in self.active_touches.drain(..) {
+                    if !self.suppressed_touches.contains(&id) { self.suppressed_touches.push(id); }
                 }
-                if self.policy == PalmPolicy::PenAware {
-                    for id in self.active_touches.drain(..) {
-                        if !self.suppressed_touches.contains(&id) {
-                            self.suppressed_touches.push(id);
-                        }
-                    }
-                    return true;
-                }
-                false
+                return true;
             }
-            PointerPhase::Move => {
-                if !self.pen_contacts.contains(&tool_id) {
-                    self.pen_contacts.push(tool_id);
-                }
-                false
-            }
-            PointerPhase::Up => {
-                self.pen_contacts.retain(|id| *id != tool_id);
-                false
-            }
-            PointerPhase::Cancel | PointerPhase::Leave => {
-                self.pen_contacts.retain(|id| *id != tool_id);
-                self.pen_hovering = false;
-                false
-            }
+            PointerPhase::Move => if !self.pen_contacts.contains(&tool_id) { self.pen_contacts.push(tool_id); }
+            PointerPhase::Up => self.pen_contacts.retain(|id| *id != tool_id),
+            PointerPhase::Cancel | PointerPhase::Leave => { self.pen_contacts.retain(|id| *id != tool_id); self.pen_hovering = false; }
         }
-    }
-
-    pub fn on_mouse_down(&mut self) {
-        self.pen_hovering = false;
+        false
     }
 
     pub fn suppress_touch(&mut self, id: u64) {
-        self.active_touches.retain(|known| *known != id);
-        if !self.suppressed_touches.contains(&id) {
-            self.suppressed_touches.push(id);
-        }
+        self.active_touches.retain(|&known| known != id);
+        if !self.suppressed_touches.contains(&id) { self.suppressed_touches.push(id); }
     }
 
-    pub fn admit_touch(&mut self, id: u64, phase: PointerPhase) -> TouchDecision {
+    pub fn admit_touch(&mut self, id: u64, phase: PointerPhase, pos: Option<[f32; 2]>, time_ns: u64, geometry: PalmGeometry, risk: TouchRisk) -> TouchDecision {
         if self.suppressed_touches.contains(&id) {
             if matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave) {
                 self.suppressed_touches.retain(|known| *known != id);
+                if self.anchors.contains(&id) { self.anchors.retain(|known| *known != id); self.note_pen_time(time_ns); }
             }
             return TouchDecision::Suppress;
         }
         match phase {
             PointerPhase::Down => {
-                if self.policy == PalmPolicy::PenAware && self.pen_engaged() {
+                let (suppress, anchor) = self.should_suppress_down(pos, time_ns, geometry, risk);
+                if suppress {
                     self.suppress_touch(id);
+                    if anchor && !self.anchors.contains(&id) { self.anchors.push(id); }
                     return TouchDecision::Suppress;
                 }
-                if !self.active_touches.contains(&id) {
-                    self.active_touches.push(id);
-                }
+                if !self.active_touches.contains(&id) { self.active_touches.push(id); }
                 TouchDecision::Allow
             }
             PointerPhase::Move => TouchDecision::Allow,
             PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {
-                self.active_touches.retain(|known| *known != id);
+                self.active_touches.retain(|&known| known != id);
                 TouchDecision::Allow
             }
         }
     }
 
-    pub fn reset_touches(&mut self) {
-        self.active_touches.clear();
-        self.suppressed_touches.clear();
+    pub fn cancel_touches(&mut self, time_ns: u64) {
+        if !self.anchors.is_empty() { self.note_pen_time(time_ns); }
+        self.reset_touches();
     }
 
-    pub fn end_pens(&mut self) {
-        self.pen_contacts.clear();
-        self.pen_hovering = false;
-    }
+    pub fn reset_touches(&mut self) { self.active_touches.clear(); self.suppressed_touches.clear(); self.anchors.clear(); }
+
+    pub fn end_pens(&mut self) { self.pen_contacts.clear(); self.pen_hovering = false; self.anchors.clear(); self.last_pen_ns = None; self.last_pen = None; }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

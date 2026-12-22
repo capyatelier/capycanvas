@@ -153,6 +153,14 @@ impl LayerCanvasTool {
         matches!(self, Self::Paint | Self::LassoFill | Self::EncloseFill { .. } | Self::PaintUnfilled {..} | Self::Region { fill: true, .. }
             | Self::Gradient { .. } | Self::Figure { .. })
     }
+    pub fn returns_to_artwork(self) -> bool {
+        (self.selection_tool().is_some() && self.selection_tool() != Some(SelectionTool::Tonal))
+            || matches!(
+                self,
+                Self::Transform | Self::Crop | Self::Move | Self::EditPoints
+                    | Self::LassoFill | Self::EncloseFill { .. } | Self::PaintUnfilled { .. } | Self::Figure { .. }
+            )
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct LayersView {
@@ -1423,8 +1431,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.set_references(references)?;
             }
             LayerAction::Tool { tool } => {
-                if (tool.selection_tool().is_some() && tool.selection_tool() != Some(SelectionTool::Tonal))
-                    || matches!(tool, LayerCanvasTool::Transform | LayerCanvasTool::Crop | LayerCanvasTool::Move | LayerCanvasTool::EditPoints | LayerCanvasTool::LassoFill | LayerCanvasTool::EncloseFill { .. } | LayerCanvasTool::PaintUnfilled {..} | LayerCanvasTool::Figure { .. }) { self.return_to_artwork()?; }
+                if tool.returns_to_artwork() { self.return_to_artwork()?; }
                 if matches!(tool, LayerCanvasTool::EncloseFill { .. } | LayerCanvasTool::PaintUnfilled {..})
                     && matches!(self.engine.document().working.target, Some(SourceTarget::Coverage(_))) {
                     return Err(self.localization().text(MessageId::COMMANDS_RETURN_TO_THE_ARTWORK_FIRST).to_string());

@@ -55,10 +55,13 @@ pub use coords::{
 };
 pub use dispatch::{
     CONTROL_DOUBLE_TAP_DIST, CaptureCursorPolicy, CaptureTransition, ContactArbiter, ContactDevice, ContactLane,
-    DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DoubleClickPolicy, Effect,
-    LARGE_CONTROL_DOUBLE_TAP_DIST, MouseButton, MultiTap, AckedSeq, OptimisticValue, ActivateOn, Activation,
-    ContainerDrag, ContainerHandle, PalmPolicy, PointerEvent, PointerPhase, PointerSource,
-    ScrollGesture, ScrollInput, TapBinding, TapRole, TouchDecision, button_pointer_update, click_button_pointer,
+    DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DoubleClickPolicy, DrawingHand, Effect,
+    LARGE_CONTROL_DOUBLE_TAP_DIST, LEFT_HAND_ZONE_END_DEG, LEFT_HAND_ZONE_START_DEG, MouseButton, MultiTap,
+    NOMINAL_PT_PER_MM, AckedSeq, OptimisticValue, ActivateOn, Activation, PALM_ZONE_RADIUS_MM,
+    PALM_ZONE_SHORT_SIDE_FRACTION, PEN_RECENT_NS, PEN_TILT_HAND_THRESHOLD_RAD, PalmGeometry, PalmPolicy,
+    PalmTouch, ContainerDrag, ContainerHandle, PointerEvent, PointerPhase, PointerSource, RIGHT_HAND_ZONE_END_DEG,
+    RIGHT_HAND_ZONE_START_DEG, ScrollGesture, ScrollInput, TapBinding, TapRole, TouchDecision, TouchRisk,
+    UNKNOWN_HAND_ZONE_END_DEG, UNKNOWN_HAND_ZONE_START_DEG, button_pointer_update, click_button_pointer,
 };
 pub use epoch::{
     DesiredPlatformState, Epoch, PlatformDiff, PlatformReconciler, PopupSlot, PopupSurfaceSpec, ShellEpochs,
@@ -76,7 +79,7 @@ pub use hit::{
 pub use host::{
     EventOutcome, PrimaryInput, SCROLLBAR_FADE_DELAY_NS, SCROLLBAR_FADE_NS, ScrollbarReveal, WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
     dispatch_accessibility_action, dispatch_component_input, dispatch_leave, dispatch_wheel,
-    dispatch_pointer_event, dispatch_secondary_click, dispatch_timers, hover_popup_group, open_menu_popup,
+    dispatch_pointer_event, dispatch_secondary_click, dispatch_timers, dispatch_timers_split, hover_popup_group, open_menu_popup,
     popup_pointer_click, popup_touch_action, step_popup_group,
 };
 pub use interaction::{Interaction, InteractionSnapshot};

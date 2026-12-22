@@ -505,6 +505,21 @@ impl<'a> LayerRowView<'a> {
     }
 }
 
+pub fn paint_layer_palm_pulse<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, key: impl std::hash::Hash,
+) {
+    let motion = theme.metrics.motion;
+    ctx.with_animated_opacity(
+        key,
+        [0.24, 0.0],
+        rect,
+        ctk::Transition::new(ctk::AnimProp::Opacity, motion.ease_out, motion.emphasized),
+        |paint| {
+            paint.declare(rect).fill(theme.palette.accent).radii(ctk_scene::Radii::ZERO).finish();
+        },
+    );
+}
+
 pub fn paint_layer_connections<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, list: Rect,
     layers: &[LayerState], connections: &[LayerConnection], visible: std::ops::Range<usize>,

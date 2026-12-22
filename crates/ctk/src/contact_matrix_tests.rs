@@ -417,7 +417,6 @@ enum Step {
 struct MatrixRow {
     name: &'static str,
     modal: bool,
-    policy: PalmPolicy,
     steps: Vec<Step>,
     expected_events: &'static [MatrixMsg],
     expected_menu_clicks: &'static [u8],
@@ -445,7 +444,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 1: pen hover then tap with 5px jitter within slop activates tab",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Hover(pen, Some(tab), ms(1)),
                 Step::Ptr(pen, Down, tab, ms(10)),
@@ -460,7 +458,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 2: pen leaving control expanded bounds suppresses tap",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(pen, Down, tab, ms(10)),
                 Step::Ptr(pen, Move, [TAB_RECT.max_x() + 12.0, tab[1]], ms(20)),
@@ -474,7 +471,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 3: pen long press opens context and suppresses release click",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(pen, Down, tab, ms(10)),
                 Step::Tick(ms(10) + LONG_PRESS_NS),
@@ -488,7 +484,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 4: pen drags immediate drag source past slop",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(pen, Down, drag, ms(10)),
                 Step::Ptr(pen, Move, [drag[0] + 14.0, drag[1]], ms(20)),
@@ -503,7 +498,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 5a: pen tap inside scroll area within slop activates child",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(pen, Down, scroll, ms(10)),
                 Step::Ptr(pen, Move, [scroll[0] + 3.0, scroll[1] + 2.0], ms(18)),
@@ -517,7 +511,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 5b: pen drag beyond slop inside scroll area cancels child tap",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(pen, Down, scroll, ms(10)),
                 Step::Ptr(pen, Move, [scroll[0], scroll[1] + 24.0], ms(20)),
@@ -531,7 +524,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 6a: single touch tap activates without pen",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(touch1, Down, tile, ms(10)),
                 Step::Ptr(touch1, Up, tile, ms(40)),
@@ -544,7 +536,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 6b: single touch hold opens tooltip without pen",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(touch1, Down, tile, ms(10)),
                 Step::Tick(ms(10) + LONG_PRESS_NS),
@@ -558,7 +549,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 9: touch resting on mounted tooltip tile then pen taps tab",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(touch1, Down, tile, ms(10)),
                 Step::Ptr(pen, Down, tab, ms(30)),
@@ -574,7 +564,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 10: touch resting on slider then pen taps tab cancels slider",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(touch1, Down, slider, ms(10)),
                 Step::Ptr(pen, Down, tab, ms(30)),
@@ -590,7 +579,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 11: touch resting on scroll area then pen taps tab",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(touch1, Down, scroll, ms(10)),
                 Step::Ptr(pen, Down, tab, ms(30)),
@@ -605,7 +593,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 12: touch resting on empty space then pen taps tab",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(touch1, Down, EMPTY_POS, ms(10)),
                 Step::Ptr(pen, Down, tab, ms(30)),
@@ -620,7 +607,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 14: pen down on tab then palm lands on tile and moves before pen lifts",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(pen, Down, tab, ms(10)),
                 Step::Ptr(touch1, Down, tile, ms(20)),
@@ -636,7 +622,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 15: pen dragging slider then palm lands and moves does not interrupt drag",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(pen, Down, slider, ms(10)),
                 Step::Ptr(touch1, Down, tile, ms(20)),
@@ -653,7 +638,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 16: pen hovering over open menu taps an item",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::OpenMenu(ms(5)),
                 Step::Hover(pen, Some(tab), ms(10)),
@@ -667,7 +651,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 18: resting palm on tile lifted mid-pen-tap still activates pen tab",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(touch1, Down, tile, ms(10)),
                 Step::Ptr(pen, Down, tab, ms(30)),
@@ -682,7 +665,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 19: two touches resting then pen taps tab while both lift mid-tap",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(touch1, Down, tile, ms(10)),
                 Step::Ptr(touch2, Down, scroll, ms(15)),
@@ -699,7 +681,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 20: touch resting on mounted tile does not block mouse click on tab",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(touch1, Down, tile, ms(10)),
                 Step::Ptr(mouse, Down, tab, ms(25)),
@@ -714,7 +695,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 21: touch arriving during mouse drag never cancels mouse capture",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(mouse, Down, slider, ms(10)),
                 Step::Ptr(touch1, Down, EMPTY_POS, ms(20)),
@@ -730,7 +710,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 24: touch outside open menu without pen engaged dismisses menu",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::OpenMenu(ms(5)),
                 Step::Ptr(touch1, Down, EMPTY_POS, ms(20)),
@@ -744,7 +723,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 26: touch resting on modal backdrop does not block pen tapping modal button",
             modal: true,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Ptr(touch1, Down, EMPTY_POS, ms(10)),
                 Step::Ptr(pen, Down, modal_btn, ms(25)),
@@ -759,7 +737,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 27: pen hover presented over the canvas after a stroke leaves a finger tap on tab working",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Hover(pen, Some(EMPTY_POS), ms(10)),
                 Step::Ptr(touch1, Down, tab, ms(20)),
@@ -773,7 +750,6 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
         MatrixRow {
             name: "row 28: pen hover over tab then out of range leaves a finger tap on tab working",
             modal: false,
-            policy: PalmPolicy::PenAware,
             steps: vec![
                 Step::Hover(pen, Some(tab), ms(10)),
                 Step::Hover(pen, None, ms(20)),
@@ -785,26 +761,10 @@ fn contact_matrix_table_enforces_independent_lanes_and_palm_policy() {
             expect_menu_open: false,
             expect_capture_after: false,
         },
-        MatrixRow {
-            name: "policy disabled: touch and pen lanes remain independent without cancelling touch",
-            modal: false,
-            policy: PalmPolicy::Disabled,
-            steps: vec![
-                Step::Ptr(touch1, Down, tile, ms(10)),
-                Step::Ptr(pen, Down, tab, ms(25)),
-                Step::Ptr(pen, Up, tab, ms(40)),
-                Step::Ptr(touch1, Up, tile, ms(60)),
-            ],
-            expected_events: &[TabClicked, TileClicked],
-            expected_menu_clicks: &[],
-            expect_menu_open: false,
-            expect_capture_after: false,
-        },
     ];
 
     for row in rows {
         let mut rig = MatrixRig::new(row.modal);
-        rig.components.set_contact_policy(row.policy);
         for step in row.steps {
             match step {
                 Step::Hover(src, pos, ns) => rig.hover(src, pos, ns),
@@ -1578,4 +1538,128 @@ fn control_press_stays_eligible_inside_expanded_bounds_and_yields_to_axis_scroll
             assert!(evs.contains(&E::HandleMoved) && !evs.contains(&E::HandleTap), "{dev_name}: immediate handle drags at slop");
         }
     }
+}
+
+#[test]
+fn palm_zone_mirrors_drawing_hand_resolves_auto_tilt_and_caps_radius() {
+    use crate::{
+        ContactArbiter, DrawingHand, NOMINAL_PT_PER_MM, PALM_ZONE_RADIUS_MM,
+        PALM_ZONE_SHORT_SIDE_FRACTION, PEN_RECENT_NS, PEN_TILT_HAND_THRESHOLD_RAD, PalmGeometry,
+        TouchDecision, TouchRisk,
+    };
+
+    let pen_pos = [600.0, 450.0];
+    let geom = PalmGeometry::new([1200.0, 900.0], None);
+    let expected_r = (PALM_ZONE_RADIUS_MM * NOMINAL_PT_PER_MM).min(900.0 * PALM_ZONE_SHORT_SIDE_FRACTION);
+    assert!((geom.radius_pt() - expected_r).abs() < 1e-3);
+    assert!((PalmGeometry::new([2560.0, 1440.0], Some(3.78)).radius_pt() - 120.0 * 3.78).abs() < 1e-3);
+
+    let at_angle = |deg: f32, dist: f32| -> [f32; 2] {
+        let rad = deg.to_radians();
+        [pen_pos[0] + dist * rad.cos(), pen_pos[1] - dist * rad.sin()]
+    };
+
+    let mut right = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Right, ignore_fingers_on_controls: false });
+    right.observe_pen_hover(pen_pos, Some([0.0, 0.0]), 10);
+    for deg in [270.0, 275.0, 315.0, 0.0, 29.5] {
+        assert!(right.in_palm_zone(at_angle(deg, 100.0), geom), "right hand {deg}° inside");
+    }
+    for deg in [265.0, 180.0, 90.0, 35.0] {
+        assert!(!right.in_palm_zone(at_angle(deg, 100.0), geom), "right hand {deg}° outside");
+    }
+    assert!(!right.in_palm_zone(at_angle(315.0, expected_r + 1.0), geom), "beyond radius outside");
+
+    let mut left = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Left, ignore_fingers_on_controls: false });
+    left.observe_pen_hover(pen_pos, Some([0.35, 0.0]), 10);
+    for deg in [100.5, 180.0, 225.0, 270.0] {
+        assert!(left.in_palm_zone(at_angle(deg, 100.0), geom), "left hand {deg}° inside");
+    }
+    for deg in [95.0, 0.0, 315.0, 275.0] {
+        assert!(!left.in_palm_zone(at_angle(deg, 100.0), geom), "left hand {deg}° outside");
+    }
+
+    let mut auto = ContactArbiter::default();
+    auto.observe_pen_hover(pen_pos, Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]), 10);
+    assert!(auto.in_palm_zone(at_angle(315.0, 100.0), geom));
+    assert!(auto.in_palm_zone(at_angle(0.0, 100.0), geom));
+    assert!(!auto.in_palm_zone(at_angle(225.0, 100.0), geom));
+
+    auto.on_pen_event(7, PointerPhase::Up, Some(pen_pos), Some([0.0, 0.0]), 15);
+    assert!(auto.in_palm_zone(at_angle(0.0, 100.0), geom), "auto keeps side through grace");
+
+    auto.observe_pen_hover(pen_pos, Some([-(PEN_TILT_HAND_THRESHOLD_RAD + 0.05), 0.0]), 20);
+    assert!(auto.in_palm_zone(at_angle(225.0, 100.0), geom));
+    assert!(auto.in_palm_zone(at_angle(180.0, 100.0), geom));
+    assert!(!auto.in_palm_zone(at_angle(315.0, 100.0), geom));
+
+    auto.observe_pen_hover(pen_pos, Some([PEN_TILT_HAND_THRESHOLD_RAD * 0.5, 0.4]), 30);
+    for deg in [210.5, 225.0, 270.0, 315.0, 329.5] {
+        assert!(auto.in_palm_zone(at_angle(deg, 100.0), geom), "unknown hand inside at {deg}°");
+    }
+    for deg in [0.0, 90.0, 180.0, 205.0, 335.0] {
+        assert!(!auto.in_palm_zone(at_angle(deg, 100.0), geom), "unknown hand outside at {deg}°");
+    }
+
+    auto.observe_pen_hover(pen_pos, Some([0.0, 0.0]), 40);
+    assert!(auto.in_palm_zone(at_angle(270.0, 100.0), geom));
+    assert!(!auto.in_palm_zone(at_angle(180.0, 100.0), geom), "left Size slider stays free when hand is unknown");
+
+    let mut controls = ContactArbiter::new(PalmPolicy { drawing_hand: DrawingHand::Auto, ignore_fingers_on_controls: true });
+    assert_eq!(controls.admit_touch(1, PointerPhase::Down, Some([50.0, 50.0]), 10, geom, TouchRisk::Standard), TouchDecision::Allow);
+    let _ = controls.admit_touch(1, PointerPhase::Up, Some([50.0, 50.0]), 20, geom, TouchRisk::Standard);
+    controls.set_pen_seen(true);
+    assert_eq!(controls.admit_touch(2, PointerPhase::Down, Some([50.0, 50.0]), 30, geom, TouchRisk::Standard), TouchDecision::Suppress);
+    assert_eq!(controls.admit_touch(3, PointerPhase::Down, Some([50.0, 50.0]), 30, geom, TouchRisk::AlwaysAllowFinger), TouchDecision::Allow);
+    let _ = controls.admit_touch(2, PointerPhase::Up, Some([50.0, 50.0]), 40, geom, TouchRisk::Standard);
+    let _ = controls.admit_touch(3, PointerPhase::Up, Some([50.0, 50.0]), 40, geom, TouchRisk::AlwaysAllowFinger);
+    assert!(!controls.pen_recent(40 + PEN_RECENT_NS));
+}
+
+#[test]
+fn palm_zone_exact_ten_degree_tilt_and_contact_lift_grace() {
+    use crate::{ContactArbiter, PEN_RECENT_NS, PEN_TILT_HAND_THRESHOLD_RAD, PalmGeometry};
+
+    let pen_pos = [600.0, 450.0];
+    let geom = PalmGeometry::new([1200.0, 900.0], None);
+    let at_angle = |deg: f32, dist: f32| -> [f32; 2] {
+        let rad = deg.to_radians();
+        [pen_pos[0] + dist * rad.cos(), pen_pos[1] - dist * rad.sin()]
+    };
+    let ms = 1_000_000u64;
+
+    let mut exact = ContactArbiter::default();
+    exact.observe_pen_hover(pen_pos, Some([10.0_f32.to_radians(), 0.0]), 10 * ms);
+    assert!(!exact.in_palm_zone(at_angle(0.0, 100.0), geom), "independent 10 deg tilt must remain unknown");
+    assert!(exact.in_palm_zone(at_angle(225.0, 100.0), geom), "independent 10 deg tilt stays in unknown sector");
+
+    let mut tilted = ContactArbiter::default();
+    tilted.observe_pen_hover(pen_pos, Some([10.5_f32.to_radians(), 0.0]), 20 * ms);
+    assert!(tilted.in_palm_zone(at_angle(0.0, 100.0), geom), "independent 10.5 deg tilt must resolve Right hand");
+    assert!(!tilted.in_palm_zone(at_angle(225.0, 100.0), geom), "Right hand excludes 225 deg");
+    assert!((PEN_TILT_HAND_THRESHOLD_RAD - 10.0_f32.to_radians()).abs() < 1e-6);
+
+    let mut stroke = ContactArbiter::default();
+    stroke.on_pen_event(7, PointerPhase::Down, Some(pen_pos), Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]), 100 * ms);
+    stroke.on_pen_event(7, PointerPhase::Move, Some(pen_pos), Some([PEN_TILT_HAND_THRESHOLD_RAD + 0.05, 0.0]), 120 * ms);
+    stroke.on_pen_event(7, PointerPhase::Up, Some(pen_pos), Some([0.0, 0.0]), 150 * ms);
+    assert!(stroke.pen_recent(150 * ms + 500 * ms));
+    assert!(stroke.in_palm_zone(at_angle(0.0, 100.0), geom), "Right hand from Down/Move survives zero-tilt Up through grace");
+    assert!(!stroke.in_palm_zone(at_angle(225.0, 100.0), geom), "Left-down 225 deg stays outside Right sector during grace");
+    assert!(!stroke.pen_recent(150 * ms + PEN_RECENT_NS));
+}
+
+#[test]
+fn mid_gesture_hover_during_move_does_not_guard_later_release() {
+    use crate::{PalmTouch, TouchRisk};
+
+    let ms = 1_000_000u64;
+    let vp = [1200.0, 900.0];
+    let mut comps = crate::Components::<ParentedComponent>::new(ctk_scene::CornerCurve::SQUIRCLE);
+    let f = PointerSource::Touch { id: 1 };
+    let ev = |phase, pos, t, recent| PointerEvent::from_source(f, phase, pos, vp, t).with_palm(PalmTouch { pen_recent: recent, controls_ignored: false });
+    let _ = comps.admit_pointer(&ev(PointerPhase::Down, [100.0, 100.0], 10 * ms, false), TouchRisk::Standard);
+    let mv = ev(PointerPhase::Move, [140.0, 100.0], 60 * ms, true);
+    let _ = comps.admit_pointer(&mv, TouchRisk::Standard);
+    let up = ev(PointerPhase::Up, [180.0, 100.0], 1_300 * ms, false);
+    assert!(!comps.touch_is_palm_guarded(&up), "mid-gesture hover during Move must not poison release after grace");
 }

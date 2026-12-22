@@ -95,6 +95,19 @@ fn with_chrome_effect(
     });
 }
 
+pub(crate) fn hit_always_allows_finger(snap: &UiSnapshot, parts: &crate::targets::ScenePartTables, hit: LocalHit) -> bool {
+    let zen = snap.layout.workspace.zen_mode;
+    parts.header(hit).is_some_and(|p| matches!(p,
+        header::HeaderPart::Item { item: layer_ui::HeaderItem::Settings | layer_ui::HeaderItem::Menu, .. }
+            | header::HeaderPart::MenuButton(layer_ui::ApplicationMenu::Primary | layer_ui::ApplicationMenu::Edit)
+            | header::HeaderPart::Overflow { .. })
+        || (zen && matches!(p, header::HeaderPart::ZenButton | header::HeaderPart::Item { item: layer_ui::HeaderItem::Capy, .. })))
+        || parts.gallery(hit).is_some_and(|p| matches!(p,
+            layer_ui_kit::components::gallery::GalleryPart::Capy | layer_ui_kit::components::gallery::GalleryPart::More))
+        || parts.phone(hit).is_some_and(|p| crate::phone::part_reaches_preferences(snap, p))
+        || parts.phone_menu(hit).is_some_and(|p| crate::phone::menu_part_reaches_preferences(snap, &snap.layout.phone.menu_navigation.current(), p))
+}
+
 impl Component for CapyComponent {
     type Key = ComponentKey;
     type BuildCtx<'a> = CapyCtx<'a>;
@@ -441,6 +454,12 @@ impl Component for CapyComponent {
             offers.tap = Some(T::CONTROL.keyed(workspace::edge_reset_tap_key(ws_id, id)));
         }
         offers
+    }
+    fn touch_risk(ctx: &CapyEventCtx<'_>, hit: Option<&LocalHit>) -> ctk::TouchRisk {
+        let Some(snap) = ctx.snapshot() else { return ctk::TouchRisk::Standard };
+        let allow = crate::dialogs::OpenDialog::is_preferences_owned(snap)
+            || hit.is_some_and(|hit| hit_always_allows_finger(snap, &ctx.layout().parts, *hit));
+        if allow { ctk::TouchRisk::AlwaysAllowFinger } else { ctk::TouchRisk::Standard }
     }
     fn target_mount(target: &LocalHit) -> Option<ctk::MountId> { Some(target.mount) }
     fn key(&self) -> ComponentKey {
@@ -1825,6 +1844,12 @@ pub(crate) fn build_scene_inner(
     if !scene.full_redraw { scene.dirty_rects.extend(scroll_damage); }
     components.publish_input_receipts(&mut scene.hit_regions);
     scene.hit_regions.4 = state.popups.presented_menu();
+    hits.stamp_finger_allowed(
+        &mut scene.hit_regions,
+        &scroll_bindings,
+        snapshot.as_deref().is_some_and(crate::dialogs::OpenDialog::is_preferences_owned),
+        |hit| snapshot.as_deref().is_some_and(|snap| hit_always_allows_finger(snap, &parts, *hit)),
+    );
     let previous = &state.layout;
     let header_geom = header_geom.map(|header| match &previous.header_geometry {
         Some(last) if last == &header => last.clone(),

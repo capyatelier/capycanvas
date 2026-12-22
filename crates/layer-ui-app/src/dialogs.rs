@@ -176,6 +176,11 @@ impl<'a> OpenDialog<'a> {
 
     pub(crate) fn beneath(snap: &'a UiSnapshot) -> Option<Self> { Self::stack(snap).nth(1) }
 
+    pub(crate) fn is_preferences_owned(snap: &'a UiSnapshot) -> bool {
+        matches!(Self::of(snap), Some(Self::Preferences(_)))
+            || (matches!(Self::of(snap), Some(Self::ProfileManager(_))) && snap.preferences.is_some())
+    }
+
     fn stack(snap: &'a UiSnapshot) -> impl Iterator<Item = Self> {
         let open: [fn(&'a UiSnapshot) -> Option<Self>; 24] = [
             |snap| snap.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.as_ref()).map(Self::BrushLibrarySheet),

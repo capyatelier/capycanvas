@@ -204,12 +204,13 @@ pub(super) struct MountedContacts<C: Component> {
     exit_drag_ready: bool,
     pub(super) direct: DirectMode,
     mouse_hold: bool,
+    pub(super) palm_guarded: bool,
 }
 
 impl<C: Component> MountedContacts<C> {
     fn new(source: PointerSource, policy: Policy) -> Self {
         Self { recognizer: Contacts::default(), policy, source, down: None, paths: Vec::new(),
-            winner: None, press: None, directional: None, hold_drag: false, held: false, suppressed: false, left: false, exit_drag_ready: false, direct: DirectMode::None, mouse_hold: false }
+            winner: None, press: None, directional: None, hold_drag: false, held: false, suppressed: false, left: false, exit_drag_ready: false, direct: DirectMode::None, mouse_hold: false, palm_guarded: false }
     }
     pub(super) fn is_direct(&self) -> bool { self.direct != DirectMode::None }
     pub(super) fn pending_tap_contact(&self) -> Option<(C::Key, C::Target)> where C::Target: Clone {
@@ -303,6 +304,9 @@ impl<C: Component> MountedContacts<C> {
         (path, meta)
     }
     fn add(&mut self, ev: PointerEvent, path: OfferPath<C>) {
+        if ev.source.is_touch() && ev.palm().pen_recent {
+            self.palm_guarded = true;
+        }
         self.paths.push(path);
         if self.down.is_none() { self.down = Some(ev); }
     }
@@ -500,18 +504,26 @@ impl<C: Component> Components<C> {
         out
     }
 
+    pub(crate) fn tick_gesture_lane(&mut self, lane: ContactLane, ctx: &mut C::EventCtx<'_>, now_ns: u64) -> (Update<C::Msg>, CaptureTransition, bool)
+    where C::Target: Clone + PartialEq {
+        let Some(mut g) = self.gestures[lane.index()].take() else { return (Update::ignored(), CaptureTransition::Unchanged, false); };
+        let guarded = lane == ContactLane::Touch && g.palm_guarded;
+        let (upd, tr) = if g.deadline().is_some_and(|due| now_ns >= due) {
+            self.trigger_hold(lane, &mut g, ctx, None, HoldAt { now_ns, device_ns: now_ns, pos: None })
+        } else { (Update::ignored(), CaptureTransition::Unchanged) };
+        self.gestures[lane.index()] = Some(g);
+        self.sync_contact(lane);
+        (upd, tr, guarded)
+    }
+
+    #[cfg(test)]
     pub(crate) fn tick_gesture(&mut self, ctx: &mut C::EventCtx<'_>, now_ns: u64) -> (Update<C::Msg>, CaptureTransition)
     where C::Target: Clone + PartialEq {
         let mut out = (Update::ignored(), CaptureTransition::Unchanged);
         for lane in ContactLane::PRIORITY {
-            let Some(mut g) = self.gestures[lane.index()].take() else { continue };
-            if g.deadline().is_some_and(|due| now_ns >= due) {
-                let (upd, tr) = self.trigger_hold(lane, &mut g, ctx, None, HoldAt { now_ns, device_ns: now_ns, pos: None });
-                out.0.merge(upd);
-                if out.1 == CaptureTransition::Unchanged && tr != CaptureTransition::Unchanged { out.1 = tr; }
-            }
-            self.gestures[lane.index()] = Some(g);
-            self.sync_contact(lane);
+            let (upd, tr, _) = self.tick_gesture_lane(lane, ctx, now_ns);
+            out.0.merge(upd);
+            if out.1 == CaptureTransition::Unchanged && tr != CaptureTransition::Unchanged { out.1 = tr; }
         }
         out
     }

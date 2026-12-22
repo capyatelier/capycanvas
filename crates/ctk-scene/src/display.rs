@@ -1062,6 +1062,7 @@ pub struct HitRegion {
     pub window_part: Option<WindowPart>,
     pub pointer_filter: HitPointerFilter,
     pub exclusive_touch: bool,
+    pub allow_finger: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1115,8 +1116,14 @@ impl HitRegionBuilder {
             window_part: None,
             pointer_filter: HitPointerFilter::All,
             exclusive_touch: false,
+            allow_finger: false,
         });
         id
+    }
+    pub fn set_allow_finger(&mut self, id: NodeId, allow: bool) {
+        if let Some(index) = self.index_of(id) {
+            self.regions[index].allow_finger = allow;
+        }
     }
     pub fn set_mask(&mut self, id: NodeId, mask: HitMask) {
         if let Some(index) = self.index_of(id) {
@@ -1346,6 +1353,8 @@ pub struct HitTestRegions(
     pub Arc<[Rect]>,
     pub Option<PresentedMenu>,
     pub CornerCurve,
+    pub Arc<[(ScrollId, Rect, [f32; 2])]>,
+    pub bool,
 );
 
 impl Default for HitTestRegions {
@@ -1354,34 +1363,47 @@ impl Default for HitTestRegions {
 
 impl HitTestRegions {
     pub fn from_vec(regions: Vec<HitRegion>) -> Self {
-        Self(Arc::from(regions), None, Arc::from([]), Arc::from([]), None, CornerCurve::SQUIRCLE)
+        Self(Arc::from(regions), None, Arc::from([]), Arc::from([]), None, CornerCurve::SQUIRCLE, Arc::from([]), false)
     }
     pub fn with_corner_curve(mut self, curve: CornerCurve) -> Self { self.5 = curve; self }
+    pub fn with_scroll_viewports(mut self, viewports: Vec<(ScrollId, Rect, [f32; 2])>) -> Self { self.6 = Arc::from(viewports); self }
+    pub fn with_preferences_open(mut self, open: bool) -> Self { self.7 = open; self }
     pub fn corner_curve(&self) -> CornerCurve { self.5 }
+    pub fn preferences_open(&self) -> bool { self.7 }
     pub fn popup_trigger_at(&self, point: [f32; 2]) -> bool { self.2.iter().any(|r| r.contains(point)) }
     pub fn pen_surface_at(&self, point: [f32; 2]) -> bool { self.3.iter().any(|r| r.contains(point)) }
     pub fn menu(&self) -> Option<&PresentedMenu> { self.4.as_ref() }
+    fn region_contains(&self, r: &HitRegion, point: [f32; 2], scrolls: &[(ScrollId, Rect, [f32; 2])]) -> bool {
+        if let Some(sid) = r.scroll_id {
+            if let Some((_, vp, delta)) = scrolls.iter().rev().find(|(id, _, _)| *id == sid) {
+                return vp.contains(point) && r.contains_at(r.rect.translate(delta[0], delta[1]), point, self.5);
+            }
+            if let Some((_, vp, _)) = self.6.iter().rev().find(|(id, _, _)| *id == sid) {
+                return vp.contains(point) && r.contains(point, self.5);
+            }
+        }
+        r.contains(point, self.5)
+    }
     pub fn hit_test(&self, point: [f32; 2]) -> Option<&HitRegion> {
-        self.0.iter().rev().find(|r| r.contains(point, self.5))
+        self.0.iter().rev().find(|r| self.region_contains(r, point, &[]))
     }
     pub fn hit_test_for(&self, point: [f32; 2], is_touch: bool) -> Option<&HitRegion> {
-        self.0.iter().rev().find(|r| r.pointer_filter.matches_touch(is_touch) && r.contains(point, self.5))
+        self.0.iter().rev().find(|r| r.pointer_filter.matches_touch(is_touch) && self.region_contains(r, point, &[]))
+    }
+    pub fn opaque_hit_scrolled(&self, point: [f32; 2], is_touch: bool, scrolls: &[(ScrollId, Rect, [f32; 2])]) -> Option<&HitRegion> {
+        self.0.iter().rev().find(|r| r.opaque && r.pointer_filter.matches_touch(is_touch) && self.region_contains(r, point, scrolls))
     }
     pub fn opaque_at(&self, point: [f32; 2]) -> bool {
-        self.0.iter().rev().any(|r| r.opaque && r.contains(point, self.5))
+        self.opaque_hit_scrolled(point, false, &[]).is_some()
     }
     pub fn opaque_at_for(&self, point: [f32; 2], is_touch: bool) -> bool {
-        self.0.iter().rev().any(|r| r.opaque && r.pointer_filter.matches_touch(is_touch) && r.contains(point, self.5))
+        self.opaque_hit_scrolled(point, is_touch, &[]).is_some()
     }
     pub fn exclusive_touch_at(&self, point: [f32; 2]) -> bool {
-        self.0
-            .iter()
-            .rev()
-            .find(|r| r.opaque && r.pointer_filter.matches_touch(true) && r.contains(point, self.5))
-            .is_some_and(|r| r.exclusive_touch)
+        self.opaque_hit_scrolled(point, true, &[]).is_some_and(|r| r.exclusive_touch)
     }
     pub fn window_part_at(&self, point: [f32; 2]) -> Option<WindowPart> {
-        self.0.iter().rev().find(|r| r.opaque && r.contains(point, self.5)).and_then(|r| r.window_part)
+        self.0.iter().rev().find(|r| r.opaque && self.region_contains(r, point, &[])).and_then(|r| r.window_part)
     }
     pub fn caption_band(&self) -> Option<f32> {
         self.0.iter()

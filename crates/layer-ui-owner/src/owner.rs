@@ -151,7 +151,7 @@ pub enum ContinuousKey {
 
 #[derive(PartialEq, Eq, Hash)]
 pub enum CoalesceKey {
-    Continuous(ContinuousKey),
+    Continuous(ContinuousKey, bool),
     Thumbnails,
     GalleryThumbs,
 }
@@ -304,14 +304,14 @@ impl ModelMsg for OwnerMsg {
 
     fn coalesce(&self) -> Coalesce<CoalesceKey> {
         match self {
-            OwnerMsg::DispatchAsync { action, .. } => continuous_action_key(action)
+            OwnerMsg::DispatchAsync { action, palm_guarded, .. } => continuous_action_key(action)
                 .map_or(Coalesce::Ordered, |key| {
-                    Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(key))
+                    Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(key, *palm_guarded))
                 }),
             OwnerMsg::DispatchProofAsync {
                 action: ProofAction::Dial { phase: ContactPhase::Move, document_epoch, .. },
                 ..
-            } => Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(ContinuousKey::ProofDial(*document_epoch))),
+            } => Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(ContinuousKey::ProofDial(*document_epoch), false)),
             OwnerMsg::DispatchProofAsync { .. } => Coalesce::Ordered,
             OwnerMsg::RequestThumbnails(_) => Coalesce::MergeUntilBarrier(CoalesceKey::Thumbnails),
             OwnerMsg::RequestGalleryThumbs(_) => Coalesce::MergeUntilBarrier(CoalesceKey::GalleryThumbs),
@@ -322,9 +322,9 @@ impl ModelMsg for OwnerMsg {
     fn merge(&mut self, later: Self) {
         match (self, later) {
             (
-                OwnerMsg::DispatchAsync { action, seq, accepted_ns },
-                OwnerMsg::DispatchAsync { action: next, seq: next_seq, accepted_ns: next_ns },
-            ) => {
+                OwnerMsg::DispatchAsync { action, seq, accepted_ns, palm_guarded },
+                OwnerMsg::DispatchAsync { action: next, seq: next_seq, accepted_ns: next_ns, palm_guarded: next_guarded },
+            ) if *palm_guarded == next_guarded => {
                 *action = next;
                 *seq = (*seq).max(next_seq);
                 *accepted_ns = (*accepted_ns).max(next_ns);
@@ -2241,6 +2241,7 @@ impl OwnerRuntime {
         action: layer_ui::UiAction,
         seq: u64,
         accepted_ns: u64,
+        palm_guarded: bool,
     ) {
         if let UiAction::PrintProof { document_epoch, drawing, edit } = action {
             let owner = self.session.engine().backend().proof_owner;
@@ -2275,7 +2276,7 @@ impl OwnerRuntime {
                 ..
             }
         );
-        let result = self.session.dispatch_user_action_with_seq(action, seq);
+        let result = self.session.dispatch_user_action_with_guard(action, seq, palm_guarded);
         self.action_seq.acknowledge(seq, self.session.earliest_deferred_action_seq());
         match result {
             Ok(mut change) => {
@@ -3441,9 +3442,11 @@ impl OwnerRuntime {
     }
 
     fn handle_touch(&mut self, contact: crate::owner_state::CanvasTouch) {
-        let crate::owner_state::CanvasTouch { id, phase, position_physical, time, .. } = contact;
+        let crate::owner_state::CanvasTouch { id, phase, position_physical, time, gestures_only, .. } = contact;
         let (viewport, scale) = (self.logical_viewport(), self.scale.factor());
-        let reply = match contact.sheet_edge(&mut self.session, viewport) {
+        let suppress_direct = gestures_only && phase == ContactPhase::Down;
+        let sheet = (!suppress_direct).then(|| contact.sheet_edge(&mut self.session, viewport)).flatten();
+        let reply = match sheet {
             Some(layer_ui::InputReply { sheet_press: Some(pressed), .. }) if self.dismissing_canvas_contact(ToolKind::Finger, id, ContactPhase::Down, pressed) => {
                 let _ = self.dismissing_canvas_contact(ToolKind::Finger, id, phase, position_physical);
                 crate::owner_state::CanvasTouch { phase: ContactPhase::Cancel, route: ctk_runtime::router::ContactRoute::Direct, ..contact }
@@ -3454,7 +3457,7 @@ impl OwnerRuntime {
                 self.forward_sheet_edge(reply.sheet_edge.into_iter().flatten());
                 Ok(reply)
             }
-            None if self.dismissing_canvas_contact(ToolKind::Finger, id, phase, position_physical) => return,
+            None if !suppress_direct && self.dismissing_canvas_contact(ToolKind::Finger, id, phase, position_physical) => return,
             None => contact.apply(&mut self.session, viewport, scale),
         };
         let Ok(reply) = reply else { return };
@@ -4009,8 +4012,8 @@ impl OwnerLoopState {
                 };
                 let _ = reply.send(res);
             }
-            OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
-                self.rt.handle_dispatch_async(action, seq, accepted_ns);
+            OwnerMsg::DispatchAsync { action, seq, accepted_ns, palm_guarded } => {
+                self.rt.handle_dispatch_async(action, seq, accepted_ns, palm_guarded);
             }
             OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
                 self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
@@ -4050,7 +4053,7 @@ impl OwnerLoopState {
             OwnerMsg::WindowControlOrder(order) => self.rt.pending_window_control_order = Some(order),
             OwnerMsg::SystemSettings(settings) => {
                 let (seq, now_ns) = (self.rt.action_seq.get(), self.rt.now_ns());
-                for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns); }
+                for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns, false); }
                 let _ = self.rt.ui_tx.send(UiMsg::App(gesture_policy(&settings), Delivery::BeforeRender));
                 let _ = self.rt.session.set_touch_policy(session_touch_policy(&settings, self.rt.scale.factor()));
                 self.rt.system = settings;
@@ -4349,7 +4352,7 @@ impl OwnerLoopState {
                 match self.rt.session.phone_layout().and_then(|_| layer_ui_app::page_dialog_dismissal(&self.rt.snapshot)) {
                     Some(dismiss) => {
                         let (seq, now_ns) = (self.rt.action_seq.get(), self.rt.now_ns());
-                        self.rt.handle_dispatch_async(dismiss, seq, now_ns);
+                        self.rt.handle_dispatch_async(dismiss, seq, now_ns, false);
                     }
                     None => self.rt.request_window_close(),
                 }
@@ -4543,8 +4546,8 @@ impl OwnerLoopState {
         }
         for msg in coalesce(post_batch) {
             match msg {
-                OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
-                    self.rt.handle_dispatch_async(action, seq, accepted_ns);
+                OwnerMsg::DispatchAsync { action, seq, accepted_ns, palm_guarded } => {
+                    self.rt.handle_dispatch_async(action, seq, accepted_ns, palm_guarded);
                 }
                 OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
                     self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
@@ -5368,6 +5371,7 @@ mod tests {
             action: UiAction::Invoke { command: layer_ui::CommandId::AddLayer },
             seq: 5,
             accepted_ns: 3_000_000,
+            palm_guarded: false,
         });
         owner.settle(64);
         assert_eq!(owner.action_seq(), 5);
@@ -5378,6 +5382,7 @@ mod tests {
             action: UiAction::Layer { action: layer_ui::LayerAction::BeginRename { id: layer_id } },
             seq: 6,
             accepted_ns: 4_000_000,
+            palm_guarded: false,
         });
         owner.settle(64);
         assert_eq!(owner.runtime().snapshot.document.layer_tools.rename_layer, Some(layer_id));
@@ -5395,6 +5400,7 @@ mod tests {
             action: UiAction::Layer { action: layer_ui::LayerAction::Rename { id: layer_id, name: "Renamed".into() } },
             seq: 7,
             accepted_ns: 6_500_000,
+            palm_guarded: false,
         });
         owner.turn();
         assert_eq!(owner.action_seq(), 6);
@@ -5491,10 +5497,10 @@ mod tests {
         assert_eq!(owner.screen(), None);
         let moved = |geometry_epoch, screen| OwnerMsg::CanvasGeometry { layout: Arc::new(ctk_runtime::state::ShellLayout {
             geometry_epoch, size: SurfaceSize::Logical([1200, 800]), scale: 1.0, configured: true, screen, ..Default::default() }) };
-        owner.send(moved(2, Some(ctk_runtime::state::ScreenMetrics { extent: [3840, 2160], ppi: Some(162.6) })));
+        owner.send(moved(2, Some(ctk_runtime::state::ScreenMetrics { extent: [3840, 2160], ppi: Some(162.6), physical_ppi: None })));
         owner.turn();
         assert_eq!(owner.screen(), Some(layer_ui::ScreenInfo { extent: [3840, 2160], ppi: Some(163) }));
-        owner.send(moved(3, Some(ctk_runtime::state::ScreenMetrics { extent: [1920, 1080], ppi: None })));
+        owner.send(moved(3, Some(ctk_runtime::state::ScreenMetrics { extent: [1920, 1080], ppi: None, physical_ppi: None })));
         owner.turn();
         assert_eq!(owner.screen(), Some(layer_ui::ScreenInfo { extent: [1920, 1080], ppi: None }));
     }
@@ -5657,6 +5663,7 @@ mod tests {
                 },
                 seq: 1,
                 accepted_ns: 100,
+                palm_guarded: false,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::SetLayerOpacity {
@@ -5665,6 +5672,7 @@ mod tests {
                 },
                 seq: 2,
                 accepted_ns: 200,
+                palm_guarded: false,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::Effect {
@@ -5679,6 +5687,7 @@ mod tests {
                 },
                 seq: 3,
                 accepted_ns: 250,
+                palm_guarded: false,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::SetLayerOpacity {
@@ -5687,6 +5696,7 @@ mod tests {
                 },
                 seq: 4,
                 accepted_ns: 300,
+                palm_guarded: false,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::Effect {
@@ -5701,11 +5711,13 @@ mod tests {
                 },
                 seq: 5,
                 accepted_ns: 350,
+                palm_guarded: false,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::SelectLayer { id: 9 },
                 seq: 6,
                 accepted_ns: 400,
+                palm_guarded: false,
             },
             OwnerMsg::DispatchAsync {
                 action: UiAction::SetLayerOpacity {
@@ -5714,6 +5726,7 @@ mod tests {
                 },
                 seq: 7,
                 accepted_ns: 500,
+                palm_guarded: false,
             },
         ];
         let out = coalesce(batch);
@@ -5724,6 +5737,7 @@ mod tests {
                 action: UiAction::SetLayerOpacity { opacity, .. },
                 seq: 4,
                 accepted_ns: 300,
+                ..
             } if (opacity - 0.8).abs() < 1e-6
         ));
         assert!(matches!(
@@ -5737,6 +5751,7 @@ mod tests {
                 },
                 seq: 5,
                 accepted_ns: 350,
+                ..
             } if matches!(
                 action.as_ref(),
                 EffectAction::Set {
@@ -5949,7 +5964,7 @@ mod tests {
         let sample = |seq, scope, phase| OwnerMsg::DispatchAsync {
             action: UiAction::ScopedColorContact { scope, phase, action: matches!(phase, ContactPhase::Down | ContactPhase::Move)
                 .then_some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [seq as f32, 42.], size: 160. }) },
-            seq, accepted_ns: seq,
+            seq, accepted_ns: seq, palm_guarded: false,
         };
         let out = coalesce(vec![
             sample(1, first, ContactPhase::Down), sample(2, first, ContactPhase::Move),
@@ -5971,7 +5986,7 @@ mod tests {
                 request: seq, contact, document_epoch, document_revision: 3, workspace: None,
                 source, target: seq, band: layer_ui::LayerDropBand::Top, surface: layer_ui::LayerDropSurface::Row,
             }},
-            seq, accepted_ns: seq,
+            seq, accepted_ns: seq, palm_guarded: false,
         };
         let messages = coalesce(vec![
             sample(1, 1, 2, 3), sample(2, 1, 2, 3), sample(3, 2, 2, 3),
@@ -6309,6 +6324,7 @@ mod tests {
             },
             seq: 1,
             accepted_ns: 10,
+            palm_guarded: false,
         };
         let step2 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -6320,6 +6336,7 @@ mod tests {
             },
             seq: 2,
             accepted_ns: 20,
+            palm_guarded: false,
         };
         let curve1 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -6333,6 +6350,7 @@ mod tests {
             },
             seq: 3,
             accepted_ns: 30,
+            palm_guarded: false,
         };
         let curve2 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -6346,6 +6364,7 @@ mod tests {
             },
             seq: 4,
             accepted_ns: 40,
+            palm_guarded: false,
         };
         let abs1 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -6357,6 +6376,7 @@ mod tests {
             },
             seq: 5,
             accepted_ns: 50,
+            palm_guarded: false,
         };
         let abs2 = OwnerMsg::DispatchAsync {
             action: UiAction::Effect {
@@ -6368,6 +6388,7 @@ mod tests {
             },
             seq: 6,
             accepted_ns: 60,
+            palm_guarded: false,
         };
         let out = coalesce(vec![step1, step2, curve1, curve2, abs1, abs2]);
         assert_eq!(out.len(), 5);
@@ -8570,7 +8591,7 @@ mod tests {
         for (step, (id, phase, position)) in [(1, ContactPhase::Down, first), (2, ContactPhase::Down, second),
             (2, ContactPhase::Move, moved), (2, ContactPhase::Up, moved), (1, ContactPhase::Up, first)].into_iter().enumerate() {
             let ns = (step as u64 + 1) * 16_000_000;
-            let change = session.canvas_touch(id, phase, position, viewport, false, ns).unwrap().change;
+            let change = session.canvas_touch(id, phase, position, viewport, false, false, ns).unwrap().change;
             snap = snap.publish_session(&mut session, change, 0);
             if classify_snapshot_delivery(change.regions, SnapshotSource::CanvasFrame { external_regions: change.regions },
                 false, session.engine().has_active_stroke(), false) == SnapshotDelivery::SendNow {
@@ -8671,7 +8692,7 @@ mod tests {
         };
         let touch = |owner: &mut super::fixture::OwnerFixture, id: u64, phase, position_physical: [f32; 2], ms: u64, revision: u64| {
             owner.send(OwnerMsg::Touch(vec![crate::owner_state::CanvasTouch { id, phase, position_physical,
-                time: InputTimestamp::same(ms * 1_000_000), route: ContactRoute::SingleGesture(revision) }]));
+                time: InputTimestamp::same(ms * 1_000_000), route: ContactRoute::SingleGesture(revision), gestures_only: false }]));
             owner.turn();
         };
         let drawer_open = |owner: &super::fixture::OwnerFixture| owner.session().state().customization.drawer.is_some();
@@ -8852,6 +8873,148 @@ mod tests {
     }
 
     #[test]
+    fn phone_sheet_edge_palm_recent_down_stays_out_while_admitted_drag_survives_hover() {
+        use crate::capy_app::{CapyActionSink, CapyChrome, CapyContentSink, CapyCtkApp};
+        use ctk_runtime::router::{ContactInput, ContentEventSink, InputRouter, InputTimestamp, RouterInput, TouchInput, dispatch_content_action};
+        use ctk_runtime::state::{ShellLayout, ShellUiSender, SurfaceConfigure};
+        use layer_ui::{Panel, PhoneAction};
+        use layer_ui_app::TargetQuery;
+        use std::time::Duration;
+        struct Quiet;
+        impl ctk_runtime::platform::LoopWaker for Quiet { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        impl ctk_runtime::platform::AccessibilityPlatform for Quiet {
+            fn is_active(&self) -> bool { false }
+            fn set_focused(&mut self, _: bool) {}
+            fn set_root_bounds(&mut self, _: f64, _: f64) {}
+            fn update_tree(&mut self, _: accesskit::TreeUpdate) {}
+        }
+        impl ctk_runtime::platform::ShellHandle for Quiet { fn send(&self, _: ShellCmd) {} fn stop(&self) {} }
+
+        let ms = 1_000_000u64;
+        let mut owner = super::fixture::OwnerFixture::phone([390, 844]);
+        for _ in 0..3 {
+            owner.turn();
+            owner.report_launch_presented();
+        }
+        owner.turn();
+        owner.dispatch(UiAction::SystemMotionChanged { reduced: true });
+        owner.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Edit {
+            id: layer_ui::PreferenceId::FingerDrawing, value: layer_ui::PreferenceValue::Choice(3) } });
+        owner.turn();
+        let shared = Arc::new(ctk_runtime::state::SharedState::<layer_ui::UiSnapshot>::with_clock(owner.clock.clone()));
+        shared.shell.layout.store(Arc::new(ShellLayout { geometry_epoch: 1, size: SurfaceSize::Logical([390, 844]), configured: true, ..Default::default() }));
+        let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+        let (comp_tx, comp_rx) = mpsc::channel();
+        let _ui = ctk_runtime::ui::start_ui_loop(ui_slot,
+            CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner.sender(), Arc::new(CapyChrome::default())),
+            Arc::clone(&shared), ui_tx.clone(), ui_rx, CompSender::new(comp_tx, Arc::new(Quiet)), Box::new(|_, _, _| Box::new(Quiet)),
+            Arc::new(CapyActionSink::new(owner.sender())), Arc::new(Quiet), Arc::new(ctk_runtime::services::UnsupportedServices::default())).unwrap();
+        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&shared.shell.layout.load(), 1, false, 0))).unwrap();
+        let mut router = InputRouter::new(shared.runtime_core(), CompSender::new(mpsc::channel().0, Arc::new(Quiet)), ShellUiSender::from_ui_tx(ui_tx.clone()));
+        let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(owner.sender(), Arc::new(crate::capy_app::wayland_pen_device_info)));
+        let pen_device = Arc::new(content_input::InputDevice {
+            id: 9,
+            class: content_input::DeviceClass::Pen,
+            identity: content_input::DeviceIdentity {
+                vendor: Some(1), product: Some(2), name: "Pen".into(), serial: 0, hardware_id: 0, os_key: None,
+            },
+            axes: content_input::Axes::PRESSURE,
+            features: content_input::DeviceFeatures::HOVER,
+            buttons: 1,
+            tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+        });
+        let mut norm = content_input::ContactNormalizer::new();
+        let settle = |owner: &mut super::fixture::OwnerFixture| {
+            for _ in 0..4 {
+                owner.turn();
+                for message in owner.ui.try_iter() { let _ = ui_tx.send(message); }
+                let (tx, rx) = mpsc::channel();
+                ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+                rx.recv_timeout(Duration::from_secs(5)).expect("ui sync");
+            }
+            let frame = comp_rx.try_iter().filter_map(|message| match message { CompMsg::Scene { frame, .. } => Some(frame), _ => None }).last();
+            if let Some(frame) = frame {
+                shared.ui.present_frame(&frame);
+                let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
+            }
+        };
+        let query = |target| {
+            let (tx, rx) = mpsc::channel();
+            ui_tx.send(UiMsg::App(CapyUiEvent::QueryTarget(target, tx), Delivery::Inline)).unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).expect("query")
+        };
+        let mut hover_leave = |router: &mut InputRouter, at_ns: u64| {
+            let sample = content_input::Sample { position: [350.0, 100.0], pressure: 0.0, tilt: [0.35, 0.0], twist: 0.0, distance: 0.2, time_ns: at_ns, phase: PenPhase::Hover, estimate: None };
+            let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 9, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, at_ns);
+            for batch in norm.normalize_real(meta, &[sample]) {
+                router.handle(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: Default::default(), press_grant: None }), |a| { dispatch_content_action(Some(&sink), a); });
+            }
+            router.handle(RouterInput::ContactLeave { contact: 9, time_ns: at_ns + 10 * ms }, |a| { dispatch_content_action(Some(&sink), a); });
+        };
+        let touch_now = |owner: &mut super::fixture::OwnerFixture, router: &mut InputRouter, contacts: &[(i32, ctk::PointerPhase, [f32; 2])]| {
+            let at_ns = owner.clock.now_ns();
+            let contacts = contacts.iter().map(|&(slot, phase, p)| TouchInput { slot, phase, position_logical: Some(p), press_grant: None, time: InputTimestamp::same(at_ns) }).collect();
+            router.handle(RouterInput::Touch { scale: 1.0, contacts }, |action| { dispatch_content_action(Some(&sink), action); });
+            settle(owner);
+        };
+        let open = |owner: &mut super::fixture::OwnerFixture| {
+            owner.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Color } });
+            settle(owner);
+            settle(owner);
+            query(TargetQuery::Drawer).expect("Color drawer")
+        };
+        let drawer_open = |owner: &super::fixture::OwnerFixture| owner.session().state().customization.drawer.is_some();
+        use ctk::PointerPhase::{Down, Move, Up};
+
+        let sheet = open(&mut owner);
+        let above = [sheet.x + 40.0, sheet.y - 12.0];
+        owner.clock.advance_ms(1_000);
+        hover_leave(&mut router, owner.clock.now_ns());
+        owner.clock.advance_ms(30);
+        touch_now(&mut owner, &mut router, &[(0, Down, above)]);
+        owner.clock.advance_ms(30);
+        touch_now(&mut owner, &mut router, &[(0, Move, [above[0], above[1] - 40.0])]);
+        owner.clock.advance_ms(1_300);
+        touch_now(&mut owner, &mut router, &[(0, Move, [above[0], above[1] - 90.0])]);
+        owner.clock.advance_ms(30);
+        touch_now(&mut owner, &mut router, &[(0, Up, [above[0], above[1] - 90.0])]);
+        let after_recent = query(TargetQuery::Drawer).expect("drawer must remain open after recent drag past grace expiry");
+        assert!(drawer_open(&owner) && (after_recent.height - sheet.height).abs() < 1.0,
+            "recent Direct Down 12 pt outside sheet must neither grab nor dismiss across grace expiry: {sheet:?} -> {after_recent:?}");
+
+        owner.clock.advance_ms(2_000);
+        let cam0 = owner.session().camera().clone();
+        hover_leave(&mut router, owner.clock.now_ns());
+        owner.clock.advance_ms(30);
+        touch_now(&mut owner, &mut router, &[(1, Down, above)]);
+        owner.clock.advance_ms(30);
+        touch_now(&mut owner, &mut router, &[(2, Down, [220.0, 220.0])]);
+        owner.clock.advance_ms(30);
+        touch_now(&mut owner, &mut router, &[(1, Move, [above[0] - 40.0, above[1] - 40.0]), (2, Move, [280.0, 140.0])]);
+        owner.clock.advance_ms(30);
+        touch_now(&mut owner, &mut router, &[(1, Up, [above[0] - 40.0, above[1] - 40.0]), (2, Up, [280.0, 140.0])]);
+        let after_pair = query(TargetQuery::Drawer).expect("drawer must remain open during recent two-finger navigation");
+        assert!(drawer_open(&owner) && (after_pair.height - sheet.height).abs() < 1.0,
+            "recent second finger 12 pt outside sheet must neither grab nor dismiss: {sheet:?} -> {after_pair:?}");
+        assert!((owner.session().camera().zoom - cam0.zoom).abs() > 0.02,
+            "recent two-finger pinch outside sheet must still navigate camera: before={} after={}", cam0.zoom, owner.session().camera().zoom);
+
+        owner.clock.advance_ms(2_000);
+        touch_now(&mut owner, &mut router, &[(3, Down, above)]);
+        owner.clock.advance_ms(16);
+        touch_now(&mut owner, &mut router, &[(3, Move, [above[0], above[1] - 40.0])]);
+        owner.clock.advance_ms(16);
+        hover_leave(&mut router, owner.clock.now_ns());
+        owner.clock.advance_ms(16);
+        touch_now(&mut owner, &mut router, &[(3, Move, [above[0], above[1] - 200.0])]);
+        owner.clock.advance_ms(16);
+        touch_now(&mut owner, &mut router, &[(3, Up, [above[0], above[1] - 200.0])]);
+        let grown = query(TargetQuery::Drawer).expect("Color stays open after admitted sheet drag across hover");
+        assert!(drawer_open(&owner) && grown.height > sheet.height + 40.0,
+            "already-admitted sheet drag must survive later pen hover: {sheet:?} -> {grown:?}");
+    }
+
+    #[test]
     fn act_t_a_touch_takes_the_desktop_drag_threshold() {
         use ctk_runtime::router::{ContactRoute, InputTimestamp};
         let system = ctk_runtime::services::SystemSettings { drag_threshold: Some(20), ..Default::default() };
@@ -8859,7 +9022,7 @@ mod tests {
         owner.turn();
         assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { hold_ms: 400, double_tap_ms: 300, slop: 20. });
         let touch = crate::owner_state::CanvasTouch { id: 1, phase: ContactPhase::Down, position_physical: [600., 400.],
-            time: InputTimestamp { event_ns: 1, receipt_ns: 1 }, route: ContactRoute::Direct };
+            time: InputTimestamp { event_ns: 1, receipt_ns: 1 }, route: ContactRoute::Direct, gestures_only: false };
         owner.send(OwnerMsg::Touch(vec![touch]));
         owner.turn();
         assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { hold_ms: 400, double_tap_ms: 300, slop: 20. });
@@ -11062,6 +11225,7 @@ mod tests {
                             },
                             position_physical: t.position_physical,
                             time: t.time,
+                            gestures_only: t.gestures_only,
                         }).collect()));
                     }
                     _ => {}
@@ -12255,6 +12419,7 @@ mod tests {
             action: layer_ui::ControlInput::activate(r1, UiAction::SetToolSetting { id: "size".into(), value: 40.0 }),
             seq: 1,
             accepted_ns: 1_000_000,
+            palm_guarded: false,
         });
         owner.send(OwnerMsg::Pointer {
             id: 1,
@@ -12267,6 +12432,7 @@ mod tests {
             action: UiAction::SetBrushSize { value: 90.0 },
             seq: 2,
             accepted_ns: 3_000_000,
+            palm_guarded: false,
         });
 
         owner.turn();
@@ -12295,6 +12461,7 @@ mod tests {
             action: layer_ui::ControlInput::activate(r2, UiAction::SetToolSetting { id: "size".into(), value: 25.0 }),
             seq: 3,
             accepted_ns: 6_000_000,
+            palm_guarded: false,
         });
         owner.turn();
         assert_eq!(owner.session().engine().brush().diameter, 90.0);
@@ -12351,12 +12518,14 @@ mod tests {
             action: layer_ui::ControlInput::down(r3, cid(5), turn, size_contact(layer_ui::ContactPhase::Down, 33.0)),
             seq: 4,
             accepted_ns: 8_000_000,
+            palm_guarded: false,
         });
         owner.send(OwnerMsg::Contact { batch: pen_down_batch, info });
         owner.send(OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(cid(5), size_contact(layer_ui::ContactPhase::Move, 77.0)),
             seq: 5,
             accepted_ns: 10_000_000,
+            palm_guarded: false,
         });
         owner.turn();
         assert_eq!(owner.session().engine().brush().diameter, 33.0);
@@ -12366,16 +12535,19 @@ mod tests {
             action: layer_ui::ControlInput::moved(cid(9), size_contact(layer_ui::ContactPhase::Move, 12.0)),
             seq: 10,
             accepted_ns: 10,
+            palm_guarded: false,
         };
         let moved_same_b = OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(cid(9), size_contact(layer_ui::ContactPhase::Move, 18.0)),
             seq: 11,
             accepted_ns: 11,
+            palm_guarded: false,
         };
         let moved_other_gesture = OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(cid(10), size_contact(layer_ui::ContactPhase::Move, 24.0)),
             seq: 12,
             accepted_ns: 12,
+            palm_guarded: false,
         };
         let merged = ctk_runtime::model::coalesce(vec![moved_same_a, moved_same_b, moved_other_gesture]);
         assert_eq!(merged.len(), 2);
@@ -12396,6 +12568,7 @@ mod tests {
             ),
             seq: 20,
             accepted_ns: 20,
+            palm_guarded: false,
         };
         let curve_b = OwnerMsg::DispatchAsync {
             action: layer_ui::ControlInput::moved(
@@ -12413,6 +12586,7 @@ mod tests {
             ),
             seq: 21,
             accepted_ns: 21,
+            palm_guarded: false,
         };
         assert_eq!(ctk_runtime::model::coalesce(vec![curve_a, curve_b]).len(), 2);
 
@@ -12423,6 +12597,7 @@ mod tests {
             action: UiAction::SetBrushSize { value: 64.0 },
             seq: 29,
             accepted_ns: 19_000_000,
+            palm_guarded: false,
         })
         .unwrap();
         tx.send(OwnerMsg::Pointer {
@@ -12437,6 +12612,7 @@ mod tests {
             action: UiAction::SetBrushSize { value: 88.0 },
             seq: 30,
             accepted_ns: 21_000_000,
+            palm_guarded: false,
         })
         .unwrap();
         owner.drain_post_render_with(&mut test_inbox);
@@ -12452,6 +12628,7 @@ mod tests {
             action: UiAction::SetBrushSize { value: 96.0 },
             seq: 31,
             accepted_ns: 22_000_000,
+            palm_guarded: false,
         })
         .unwrap();
         owner.drain_post_render_with(&mut test_inbox);
@@ -14008,5 +14185,236 @@ mod tests {
             },
         ]);
         assert_eq!(coalesced.len(), 2);
+    }
+
+    #[test]
+    fn router_owner_session_switch_journey_preserves_canvas_and_navigates_to_preferences() {
+        use crate::capy_app::{CapyActionSink, CapyChrome, CapyContentSink, CapyCtkApp};
+        use ctk_runtime::router::{dispatch_content_action, ContentEventSink, InputRouter, InputTimestamp, RouterInput, TouchInput};
+        use ctk_runtime::state::{ShellLayout, ShellUiSender, SurfaceConfigure};
+        use layer_ui_app::TargetQuery;
+
+        struct RecordingA11y(Arc<Mutex<HashMap<accesskit::NodeId, accesskit::Node>>>);
+        impl ctk_runtime::platform::AccessibilityPlatform for RecordingA11y {
+            fn is_active(&self) -> bool { true }
+            fn set_focused(&mut self, _: bool) {}
+            fn set_root_bounds(&mut self, _: f64, _: f64) {}
+            fn update_tree(&mut self, update: accesskit::TreeUpdate) {
+                let mut map = self.0.lock().unwrap();
+                for (id, node) in update.nodes { map.insert(id, node); }
+            }
+        }
+        struct QuietShell;
+        impl ctk_runtime::platform::LoopWaker for QuietShell { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        impl ctk_runtime::platform::ShellHandle for QuietShell { fn send(&self, _: ShellCmd) {} fn stop(&self) {} }
+
+        let ms = 1_000_000u64;
+        let mut owner = super::fixture::OwnerFixture::new([1440, 900]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        assert!(owner.worker.complete_launch_frame());
+        owner.settle(64);
+        assert!(!owner.runtime().snapshot.launch.visible, "launch cover must clear before journey starts");
+
+        let pen_device = Arc::new(content_input::InputDevice {
+            id: 7,
+            class: content_input::DeviceClass::Pen,
+            identity: content_input::DeviceIdentity {
+                vendor: Some(1), product: Some(2), name: "Pen".into(), serial: 0, hardware_id: 0, os_key: None,
+            },
+            axes: content_input::Axes::PRESSURE,
+            features: content_input::DeviceFeatures::HOVER,
+            buttons: 1,
+            tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+        });
+        let info = crate::capy_app::headless_pen_device_info(&pen_device);
+        let mut norm = content_input::ContactNormalizer::new();
+        for (phase, p, t) in [(PenPhase::Down, 0.5, 10 * ms), (PenPhase::Up, 0.0, 20 * ms)] {
+            let sample = content_input::Sample { position: [700.0, 450.0], pressure: p, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns: t, phase, estimate: None };
+            let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 7, content_input::ToolKind::Pen, content_input::SampleFlags::PRIMARY, t);
+            for batch in norm.normalize_real(meta, &[sample]) {
+                owner.send(OwnerMsg::Contact { batch, info: info.clone() });
+            }
+        }
+        owner.settle(32);
+        assert!(owner.session().state().settings.pen_seen, "precondition: prior pen use must be saved on the session");
+
+        owner.dispatch(UiAction::SystemMotionChanged { reduced: true });
+        owner.dispatch(UiAction::Preferences {
+            action: layer_ui::PreferenceAction::Edit {
+                id: layer_ui::PreferenceId::IgnoreFingersOnControls,
+                value: layer_ui::PreferenceValue::Bool(true),
+            },
+        });
+        owner.dispatch(UiAction::Preferences {
+            action: layer_ui::PreferenceAction::Edit {
+                id: layer_ui::PreferenceId::FingerDrawing,
+                value: layer_ui::PreferenceValue::Choice(2),
+            },
+        });
+        owner.settle(64);
+
+        let shared = Arc::new(ctk_runtime::state::SharedState::<layer_ui::UiSnapshot>::with_clock(owner.clock.clone()));
+        shared.shell.layout.store(Arc::new(ShellLayout {
+            geometry_epoch: 1,
+            size: SurfaceSize::Logical([1440, 900]),
+            scale: 1.0,
+            configured: true,
+            ..Default::default()
+        }));
+        let a11y_nodes = Arc::new(Mutex::new(HashMap::new()));
+        let a11y_clone = Arc::clone(&a11y_nodes);
+        let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+        let (comp_tx, comp_rx) = mpsc::channel();
+        let _ui = ctk_runtime::ui::start_ui_loop(
+            ui_slot,
+            CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner.sender(), Arc::new(CapyChrome::default())),
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(comp_tx, Arc::new(QuietShell)),
+            Box::new(move |_, _, _| Box::new(RecordingA11y(Arc::clone(&a11y_clone)))),
+            Arc::new(CapyActionSink::new(owner.sender())),
+            Arc::new(QuietShell),
+            Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+        ).unwrap();
+        ui_tx.send(UiMsg::Viewport(SurfaceConfigure::from_layout(&shared.shell.layout.load(), 1, false, 0))).unwrap();
+        let mut router = InputRouter::new(
+            shared.runtime_core(),
+            CompSender::new(mpsc::channel().0, Arc::new(QuietShell)),
+            ShellUiSender::from_ui_tx(ui_tx.clone()),
+        );
+        let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(
+            owner.sender(),
+            Arc::new(crate::capy_app::wayland_pen_device_info),
+        ));
+
+        let mut last_seq = 0u64;
+        let mut settle = |owner: &mut super::fixture::OwnerFixture| {
+            for _ in 0..4 {
+                owner.turn();
+                for message in owner.ui.try_iter() { let _ = ui_tx.send(message); }
+                let (tx, rx) = mpsc::channel();
+                ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+                rx.recv_timeout(Duration::from_secs(5)).expect("ui sync");
+                let frame = comp_rx.try_iter().filter_map(|m| match m { CompMsg::Scene { frame, .. } => Some(frame), _ => None }).last();
+                if let Some(frame) = frame {
+                    last_seq = frame.scene_seq;
+                    shared.ui.present_frame(&frame);
+                    let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
+                }
+            }
+            let (tx, rx) = mpsc::channel();
+            ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).expect("post-present sync");
+            assert_eq!(shared.ui.presentation().1, last_seq, "no presentation pin may leak at seq {last_seq}");
+        };
+        let query = |target| {
+            let (tx, rx) = mpsc::channel();
+            ui_tx.send(UiMsg::App(CapyUiEvent::QueryTarget(target, tx), Delivery::Inline)).unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).expect("query")
+        };
+        let a11y_center = |pred: &dyn Fn(&accesskit::Node) -> bool, msg: &str| {
+            let map = a11y_nodes.lock().unwrap();
+            let b = map.values().find_map(|n| pred(n).then(|| n.bounds()).flatten()).expect(msg);
+            [((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32]
+        };
+        settle(&mut owner);
+        assert!(shared.ui.palm().pen_seen && shared.ui.palm().policy.ignore_fingers_on_controls,
+            "normal publication must publish saved pen_seen and switch to router");
+
+        owner.clock.advance_ms(2_000);
+        let mut send_contacts = |owner: &mut super::fixture::OwnerFixture, router: &mut InputRouter, contacts: &[(i32, ctk::PointerPhase, [f32; 2])]| {
+            owner.clock.advance_ms(16);
+            let t = owner.clock.now_ns();
+            let batch = contacts.iter().map(|&(slot, phase, p)| TouchInput {
+                slot, phase, position_logical: Some(p), press_grant: None, time: InputTimestamp::same(t),
+            }).collect();
+            router.handle(RouterInput::Touch { scale: 1.0, contacts: batch }, |action| dispatch_content_action(Some(&sink), action));
+            settle(owner);
+        };
+        macro_rules! tap {
+            ($slot:expr, $pt:expr) => {
+                for phase in [ctk::PointerPhase::Down, ctk::PointerPhase::Up] {
+                    send_contacts(&mut owner, &mut router, &[($slot, phase, $pt)]);
+                }
+            };
+        }
+
+        let blend_r = query(TargetQuery::LayerBlend).expect("layer blend button");
+        let blend_pt = [blend_r.x + blend_r.width * 0.5, blend_r.y + blend_r.height * 0.5];
+        tap!(1, blend_pt);
+        assert!(!router.has_active_menu(), "Blend button must stay blocked while ignore_fingers_on_controls is on");
+
+        let cam0 = owner.session().camera().clone();
+        assert_eq!(owner.session().state().settings.finger_drawing, layer_ui::FingerDrawing::MoveCanvas);
+        assert!(shared.ui.presented_hits().opaque_hit_at([600.0, 450.0], true).is_none(),
+            "canvas center must not be covered by opaque UI: {:?}", shared.ui.presented_hits().opaque_hit_at([600.0, 450.0], true));
+        for (phase, pos) in [
+            (ctk::PointerPhase::Down, [600.0, 450.0]),
+            (ctk::PointerPhase::Move, [740.0, 490.0]),
+            (ctk::PointerPhase::Up, [740.0, 490.0]),
+        ] {
+            send_contacts(&mut owner, &mut router, &[(2, phase, pos)]);
+        }
+        let cam1 = owner.session().camera().clone();
+        assert!((cam1.translation[0] - cam0.translation[0]).hypot(cam1.translation[1] - cam0.translation[1]) > 10.0,
+            "routed one-finger canvas pan must move camera position: before={:?} after={:?} ro={} active_stroke={}",
+            cam0.translation, cam1.translation, owner.session().workspace_read_only(), owner.session().engine().has_active_stroke());
+        assert!((cam1.zoom - cam0.zoom).abs() < 1e-4,
+            "routed one-finger pan must preserve camera scale: before={} after={}", cam0.zoom, cam1.zoom);
+
+        for pair in [
+            [(3, ctk::PointerPhase::Down, [560.0, 450.0]), (4, ctk::PointerPhase::Down, [760.0, 450.0])],
+            [(3, ctk::PointerPhase::Move, [460.0, 450.0]), (4, ctk::PointerPhase::Move, [860.0, 450.0])],
+            [(3, ctk::PointerPhase::Up, [460.0, 450.0]), (4, ctk::PointerPhase::Up, [860.0, 450.0])],
+        ] {
+            send_contacts(&mut owner, &mut router, &pair);
+        }
+        let cam2 = owner.session().camera().clone();
+        assert!((cam2.zoom - cam1.zoom).abs() > 0.05,
+            "routed two-finger canvas zoom must change camera scale: before={} after={}", cam1.zoom, cam2.zoom);
+
+        let edit_r = query(TargetQuery::Menu(layer_ui::ApplicationMenu::Edit)).expect("Edit menu button");
+        let edit_pt = [edit_r.x + edit_r.width * 0.5, edit_r.y + edit_r.height * 0.5];
+        tap!(5, edit_pt);
+        assert!(router.has_active_menu(), "finger tap on Edit button must open Edit menu while switch is on");
+
+        let pref_pt = a11y_center(
+            &|n| n.role() == accesskit::Role::MenuItem && n.label().is_some_and(|l| l.contains("Preferences") || l.contains("Settings")),
+            "Preferences menu item in Edit menu",
+        );
+        tap!(6, pref_pt);
+        assert!(!router.has_active_menu(), "tapping Preferences must close Edit menu");
+        assert!(owner.session().state().settings_open, "tapping Preferences in Edit menu must open Preferences");
+        assert!(shared.ui.presented_hits().regions.preferences_open(), "presented hit scene must publish preferences_open");
+
+        let touch_tab = a11y_center(&|n| n.label().is_some_and(|l| l.eq_ignore_ascii_case("Touch")), "Touch tab in Preferences");
+        tap!(7, touch_tab);
+
+        let hand_pt = a11y_center(
+            &|n| n.role() == accesskit::Role::ComboBox && n.label().is_some_and(|l| l.contains("Drawing hand")),
+            "Drawing hand picker in Preferences",
+        );
+        tap!(8, hand_pt);
+        assert!(router.has_active_menu(), "Drawing hand picker must open by finger inside Preferences");
+        let left_r = shared.ui.presented_hits().regions.menu().expect("presented Drawing hand menu").panes[0].rows[1].1;
+        tap!(9, [left_r.x + left_r.width * 0.5, left_r.y + left_r.height * 0.5]);
+        assert_eq!(owner.session().state().settings.drawing_hand, layer_ui::DrawingHand::Left,
+            "finger selection inside Preferences must update Drawing hand to Left");
+
+        let switch_pt = a11y_center(&|n| n.label().is_some_and(|l| l.contains("Ignore fingers")), "Ignore fingers switch in Preferences");
+        tap!(10, switch_pt);
+        assert!(!owner.session().state().settings.ignore_fingers_on_controls,
+            "finger toggle inside Preferences must switch ignore_fingers_on_controls off");
+
+        let close_pt = a11y_center(&|n| n.role() == accesskit::Role::Button && n.label() == Some("Close"), "Preferences Close button");
+        tap!(11, close_pt);
+        assert!(!owner.session().state().settings_open, "Close button must dismiss Preferences");
+
+        tap!(12, blend_pt);
+        assert!(router.has_active_menu(), "after turning ignore_fingers_on_controls off, the exact same Blend tap must open its menu");
     }
 }

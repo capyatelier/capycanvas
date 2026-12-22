@@ -373,7 +373,7 @@ fn screen_metrics(hwnd: HWND) -> Option<ScreenMetrics> {
     let w = (mi.rcMonitor.right - mi.rcMonitor.left).max(1) as u32;
     let h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1) as u32;
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
-    Some(ScreenMetrics { extent: [w, h], ppi: Some(dpi) })
+    Some(ScreenMetrics { extent: [w, h], ppi: Some(dpi), physical_ppi: None })
 }
 
 fn display_info(hwnd: HWND) -> (u64, Option<DisplayRotation>) {

@@ -65,6 +65,7 @@ pub enum AppInput {
         input_ns: u64,
         now_ns: u64,
         window_leave: bool,
+        palm: ctk::PalmTouch,
     },
     PointerSecondary {
         source: PointerSource,
@@ -284,6 +285,12 @@ pub trait CtkApp: MaybeSend + 'static {
     fn corner_curve() -> ctk_scene::CornerCurve {
         ctk_scene::CornerCurve::SQUIRCLE
     }
+
+    fn palm_config(&self) -> crate::state::PresentedPalm {
+        crate::state::PresentedPalm::default()
+    }
+
+    fn sync_pen_recent(&mut self, _pen_recent: bool) {}
 
     fn register_render_nodes(
         _device: &wgpu::Device,
@@ -861,6 +868,7 @@ impl<App: CtkApp> UiLoop<App> {
                 input_ns,
                 input_seq,
                 window_leave,
+                palm,
             } => {
                 let scene_seq = presentation.as_ref().map_or(0, |receipt| receipt.scene_seq);
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
@@ -876,6 +884,7 @@ impl<App: CtkApp> UiLoop<App> {
                         input_ns,
                         now_ns: now,
                         window_leave,
+                        palm,
                     },
                     input_ns,
                     input_seq,
@@ -1011,6 +1020,7 @@ impl<App: CtkApp> UiLoop<App> {
             DispatchedMsg::Input { input, input_ns, input_seq, pinned_scene_seq } => {
                 let key_press = matches!(&input, AppInput::Key { key: ctk::KeyEvent::Press { .. }, .. });
                 let out = self.app.handle_input(input);
+                self.shared.ui.set_palm(self.app.palm_config());
                 if key_press && out.consumed {
                     self.shell.note_key_handled();
                 }
@@ -1021,6 +1031,7 @@ impl<App: CtkApp> UiLoop<App> {
             }
             DispatchedMsg::Event { event, is_snapshot } => {
                 let out = self.app.notify(event);
+                self.shared.ui.set_palm(self.app.palm_config());
                 if is_snapshot && (out.dirty.rebuild || !self.initialized) {
                     self.dirty.rebuild = true;
                     self.dirty.a11y = true;
@@ -1133,6 +1144,7 @@ impl<App: CtkApp> UiLoop<App> {
         if let Some(deadline_ns) = self.app.next_timer_ns()
             && now_ns >= deadline_ns
         {
+            self.app.sync_pen_recent(self.shared.shell.pen_recent_at(now_ns));
             let out = self.app.handle_input(AppInput::TimerTick { now_ns });
             self.dispatch_input_outcome(out, now_ns, 0);
             true
@@ -1204,6 +1216,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         }
         if self.dispatch_due_timer(now_ns) {
             self.shared.ui.set_menu_live(self.app.menu_live());
+            self.shared.ui.set_palm(self.app.palm_config());
         }
         let mut dirty = std::mem::take(&mut self.dirty);
         dirty.rebuild |= ctk::async_results::take_invalidation();
@@ -1225,6 +1238,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             built.scene.hit_regions = built.scene.hit_regions.with_corner_curve(App::corner_curve());
             let ui_build_ns = build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             self.shared.ui.set_menu_live(self.app.menu_live());
+            self.shared.ui.set_palm(self.app.palm_config());
             for action in built.actions {
                 self.action_sink.send_action(action);
             }
@@ -1461,6 +1475,7 @@ pub(crate) mod tests {
             input_ns: ns,
             input_seq: ns,
             window_leave: false,
+            palm: ctk::PalmTouch::NONE,
         };
         let touch_move = |id, x, ns| pointer(PointerPhase::Move, PointerSource::Touch { id }, x, ns);
         let scroll = |dy, ns| UiMsg::Scroll {
@@ -2297,6 +2312,7 @@ pub(crate) mod tests {
             input_ns: 100,
             input_seq: 1,
             window_leave: false,
+            palm: ctk::PalmTouch::NONE,
         }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         ui_tx.send(UiMsg::Pointer {
@@ -2309,6 +2325,7 @@ pub(crate) mod tests {
             input_ns: 110,
             input_seq: 2,
             window_leave: false,
+            palm: ctk::PalmTouch::NONE,
         }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         for msg in [
@@ -2359,6 +2376,7 @@ pub(crate) mod tests {
                 input_ns: 150,
                 input_seq: 3,
                 window_leave: false,
+                palm: ctk::PalmTouch::NONE,
             },
             UiMsg::Scroll {
                 presentation: None,
@@ -2981,6 +2999,7 @@ pub(crate) mod tests {
                 input_ns: 100,
                 input_seq: 1,
                 window_leave: false,
+                palm: ctk::PalmTouch::NONE,
             })
             .unwrap();
         let _ = sync_ui_barrier(&ui_tx);
@@ -3367,12 +3386,12 @@ pub(crate) mod tests {
             app.handle_input(AppInput::Pointer {
                 phase: PointerPhase::Down, source: PointerSource::Mouse { button: ctk::MouseButton::Primary },
                 pos, viewport: [200.0, 200.0], modifiers: Default::default(), press_grant: None,
-                presentation: None, input_ns: t, now_ns: t, window_leave: false,
+                presentation: None, input_ns: t, now_ns: t, window_leave: false, palm: ctk::PalmTouch::NONE,
             });
             app.handle_input(AppInput::Pointer {
                 phase: PointerPhase::Up, source: PointerSource::Mouse { button: ctk::MouseButton::Primary },
                 pos, viewport: [200.0, 200.0], modifiers: Default::default(), press_grant: None,
-                presentation: None, input_ns: t + 1, now_ns: t + 1, window_leave: false,
+                presentation: None, input_ns: t + 1, now_ns: t + 1, window_leave: false, palm: ctk::PalmTouch::NONE,
             });
         };
         press(&mut app, corner, 10);

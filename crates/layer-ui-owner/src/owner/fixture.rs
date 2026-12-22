@@ -738,7 +738,7 @@ impl OwnerFixture {
 
     pub(super) fn dispatch(&mut self, action: UiAction) {
         self.dispatched += 1;
-        self.owner.send(OwnerMsg::DispatchAsync { action, seq: self.dispatched, accepted_ns: self.clock.now_ns() });
+        self.owner.send(OwnerMsg::DispatchAsync { action, seq: self.dispatched, accepted_ns: self.clock.now_ns(), palm_guarded: false });
     }
 
     pub(super) fn finish_host_requests(&mut self, check: impl Fn(&Self)) {

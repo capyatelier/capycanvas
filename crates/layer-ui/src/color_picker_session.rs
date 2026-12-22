@@ -260,7 +260,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let down_ns = self.touch.contacts.first_down_ns();
         self.cancel_picker();
         self.eyedropper.picking.consumed.retain(|&contact| contact != (PointerKind::Touch, held));
+        let (down_recent, current_recent) = (self.touch.down_pen_recent, self.touch.current_pen_recent);
         self.touch.clear();
+        (self.touch.down_pen_recent, self.touch.current_pen_recent) = (down_recent, current_recent);
         self.touch.sample(held, ContactPhase::Down, position, down_ns, self.interaction.touch_policy, true);
         self.changed(regions::COLOR_PREVIEW | regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION, true)
     }

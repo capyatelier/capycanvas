@@ -419,6 +419,9 @@ pub struct TouchGesture {
     rotation: layer_core::RotationSnap,
     navigation: Navigation,
     latched_policy: Option<contact_gestures::Policy>,
+    pub(crate) gestures_only: bool,
+    pub(crate) down_pen_recent: bool,
+    pub(crate) current_pen_recent: bool,
 }
 impl TouchGesture {
     pub fn is_active(&self) -> bool { self.navigation == Navigation::Active && self.contacts.active() }
@@ -426,12 +429,18 @@ impl TouchGesture {
         self.contacts.clear();
         self.navigation = Navigation::Available;
         self.latched_policy = None;
+        self.gestures_only = false;
+        self.down_pen_recent = false;
+        self.current_pen_recent = false;
         self.reset_rotation();
     }
     pub(crate) fn cancel_navigation(&mut self) {
         self.contacts.cancel();
         self.navigation = Navigation::Blocked;
         self.latched_policy = None;
+        self.gestures_only = false;
+        self.down_pen_recent = false;
+        self.current_pen_recent = false;
         self.reset_rotation();
     }
     pub(crate) fn reset_rotation(&mut self) { self.rotation.reset(); }

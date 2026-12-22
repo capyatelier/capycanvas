@@ -3630,11 +3630,12 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     );
 
     let ctk_slop = comps.gesture_policy().slop;
+    let touch_base = 100 + LONG_PRESS_NS + 50 + crate::PEN_RECENT_NS;
     let _ = crate::dispatch_pointer_event(
         &mut comps,
         &hits, &mut shell,
         &[],
-        PointerEvent::touch(5, PointerPhase::Down, [20.0, 20.0], vp, 2_000),
+        PointerEvent::touch(5, PointerPhase::Down, [20.0, 20.0], vp, touch_base),
         |_, _, _, _, _| false,
         |_, _| (),
     );
@@ -3643,7 +3644,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         &mut comps,
         &hits, &mut shell,
         &[],
-        PointerEvent::touch(5, PointerPhase::Move, [21.0 + ctk_slop, 20.0], vp, 2_100),
+        PointerEvent::touch(5, PointerPhase::Move, [21.0 + ctk_slop, 20.0], vp, touch_base + 100),
         |_, _, _, _, _| false,
         |_, _| (),
     );
@@ -3652,7 +3653,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         &mut comps,
         &hits, &mut shell,
         &[],
-        PointerEvent::touch(5, PointerPhase::Move, [rect_a.max_x() + ctk_slop + 1.0, 20.0], vp, 2_150),
+        PointerEvent::touch(5, PointerPhase::Move, [rect_a.max_x() + ctk_slop + 1.0, 20.0], vp, touch_base + 150),
         |_, _, _, _, _| false,
         |_, _| (),
     );
@@ -3666,7 +3667,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         vec![],
         rect_a,
         &menu_style,
-        2_200,
+        touch_base + 200,
         None,
         &mut modal_out,
         |_| (),
@@ -3674,13 +3675,13 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     assert_eq!(modal_out.intents_vec(), vec![Msg::Cancelled(PointerSource::Touch { id: 5 })]);
     assert_eq!(modal_out.effects_vec(), vec![Effect::CancelFling(area_a)]);
     assert!(!comps.has_capture());
-    assert!(crate::close_menu_popup(&mut comps, &mut shell, 2_900, &mut WindowOutcome::default(), |_| ()));
+    assert!(crate::close_menu_popup(&mut comps, &mut shell, touch_base + 900, &mut WindowOutcome::default(), |_| ()));
 
     let _ = crate::dispatch_pointer_event(
         &mut comps,
         &hits, &mut shell,
         &[],
-        PointerEvent::touch(6, PointerPhase::Down, [20.0, 20.0], vp, 3_000),
+        PointerEvent::touch(6, PointerPhase::Down, [20.0, 20.0], vp, touch_base + 1_000),
         |_, _, _, _, _| false,
         |_, _| (),
     );
@@ -3690,7 +3691,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     assert!(comps.reconcile_long_press_target(&replaced_hits));
     assert_eq!(shell.next_timer_ns(&comps), None);
 
-    let (unmount_upd, unmount_tr) = comps.sync_order_with_ctx(&[Key::B], &mut (), 3_500, |_| {
+    let (unmount_upd, unmount_tr) = comps.sync_order_with_ctx(&[Key::B], &mut (), touch_base + 1_500, |_| {
         unreachable!()
     });
     assert_eq!(unmount_upd.intents_vec(), vec![Msg::Cancelled(PointerSource::Touch { id: 6 })]);
@@ -4224,7 +4225,7 @@ fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_c
     let mut shell: crate::WindowShell<u8, (), u8, u8> = crate::WindowShell::new(0, 0, [90, 91, 92], ctk_scene::CornerCurve::SQUIRCLE);
     for (source, phase, pos, ms) in [(PointerSource::Touch { id: 1 }, Down, margin, 0), (PointerSource::Pen { tool_id: 0 }, Down, dial, 20),
         (PointerSource::Pen { tool_id: 0 }, Up, dial, 40), (PointerSource::Touch { id: 1 }, Up, margin, 60),
-        (PointerSource::Touch { id: 2 }, Down, dial, 900), (PointerSource::Touch { id: 2 }, Up, dial, 920)] {
+        (PointerSource::Touch { id: 2 }, Down, dial, 1_100), (PointerSource::Touch { id: 2 }, Up, dial, 1_120)] {
         let _ = crate::dispatch_pointer_event(&mut components, &assembly.hits, &mut shell, &[],
             PointerEvent::from_source(source, phase, pos, [400., 400.], at(ms)), |_, _, _, _, _| false, |_, _| ());
     }

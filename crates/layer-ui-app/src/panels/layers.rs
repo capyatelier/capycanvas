@@ -18,7 +18,7 @@ use layer_ui_kit::components::{charts::paint_flat_icon_button, controls::paint_p
 use layer_ui_kit::components::layer_row::{
     LayerFooterSlots, LayerHeaderSlots, LayerRowSemantics, LayerRowControl, LayerRowInteraction, LayerRowView,
     layer_swipe_tone, paint_add_paper_row, paint_layer_connections_mode, paint_layer_drag_ghost, paint_layer_drop_hint,
-    paint_layer_footer_button,
+    paint_layer_footer_button, paint_layer_palm_pulse,
 };
 use layer_ui_kit::components::swipe::SwipeTray;
 use layer_ui_kit::metrics::layers::*;
@@ -274,6 +274,7 @@ pub struct LayersPanel {
     swipe: SwipeReveal<(u64, u64)>,
     rename: InlineRename,
     revision: u64,
+    palm_pulse: Option<(u64, u64, u64)>,
     pub(super) revealed: Option<(u64, Option<u64>)>,
 }
 
@@ -320,8 +321,14 @@ impl LayersPanel {
             row_drag: None, eye_sweep: None, swipe: SwipeReveal::default(),
             numbers: NumericPanelControls::new(layer_ui::Panel::Layers, secondary),
             rename: InlineRename::new(crate::panel_ctx::scoped_panel_node(secondary, LAYER_RENAME_NODE_ID)),
-            revision: 0, revealed: None,
+            revision: 0, palm_pulse: None, revealed: None,
         }
+    }
+
+    pub(crate) fn pulse_active_row(&mut self, document: u64, layer_id: u64) {
+        let next = self.palm_pulse.map_or(1, |(_, _, seq)| seq.wrapping_add(1).max(1));
+        self.palm_pulse = Some((document, layer_id, next));
+        self.bump();
     }
 
     pub(super) fn reveal_editing_row(&mut self, snapshot: &UiSnapshot, list: Rect, m: &layer_ui_kit::CapyMetrics) {
@@ -663,6 +670,13 @@ impl LayersPanel {
             self.bump();
             changed = true;
         }
+        let active = snapshot.document.layer_tools.editing_layer.as_ref()
+            .map(|l| (snapshot.document.document_file.epoch, l.id));
+        if self.palm_pulse.is_some_and(|(doc, id, _)| active != Some((doc, id))) {
+            self.palm_pulse = None;
+            self.bump();
+            changed = true;
+        }
         changed
     }
 }
@@ -692,6 +706,7 @@ impl PanelModule for LayersPanel {
             drag_row: self.active_drag_row(), drop_hint: self.drop_hint(ctx.snapshot).or(ctx.file_drop),
             numbers: &self.numbers, inline_rename: self.inline_rename_editor(),
             committed_rename: self.rename.committed(),
+            palm_pulse: self.palm_pulse,
         };
         let rename_box = (body.width >= MIN_BODY_WIDTH && body.height >= MIN_BODY_HEIGHT)
             .then(|| paint_layers_content(ctx, body, &state)).flatten();
@@ -738,6 +753,7 @@ struct LayersPaintState<'a> {
     drop_hint: Option<LayerDropHint>,
     inline_rename: Option<(u64, &'a TextField)>,
     committed_rename: Option<(u64, &'a str)>,
+    palm_pulse: Option<(u64, u64, u64)>,
     numbers: &'a NumericPanelControls,
 }
 
@@ -964,6 +980,9 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
     let loc = (!ctx.output.inventory.is_empty()).then_some(ctx.snapshot.settings.localization.as_ref());
     ctx.with_inventory(|paint, theme, record|
         view.paint(paint, theme, loc, &interaction, thumb_tex, mask_tex, state.drag_row.is_some_and(|(id, _)| id == layer.id), record));
+    if layer.editing && let Some((doc, id, seq)) = state.palm_pulse && doc == document && id == layer.id {
+        paint_layer_palm_pulse(&mut ctx.paint, ctx.theme, view.row, ("layer-palm-pulse", doc, id, seq));
+    }
 
     if idx < 512 && ctx.declares_a11y() && body_hit.is_some() {
         let ids = LayerRowSemantics { platform: ctx.snapshot.settings.platform, list: list_node, row: row_node, rename: rn };
@@ -1544,6 +1563,7 @@ mod tests {
         }).expect("layers scroll area");
         let start = eye_center(&host, rows[2]);
         let before_scroll = host.scroll_offset(scroll_key);
+        now += ctk::PEN_RECENT_NS + 10_000_000;
         let t_down = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, start, VIEWPORT, now + 10));
         let t_move = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Move, [start[0], start[1] - 80.], VIEWPORT, now + 20));
         let t_up = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, [start[0], start[1] - 80.], VIEWPORT, now + 30));

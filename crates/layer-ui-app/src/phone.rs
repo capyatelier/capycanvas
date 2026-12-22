@@ -2136,6 +2136,28 @@ fn stamp_menu_open(action: UiAction, serial: u64) -> UiAction {
     }
 }
 
+fn menu_page_reaches_preferences(view: &layer_ui::PhoneMenuView, route: &PhoneMenuRoute, depth: u8) -> bool {
+    depth < 6 && view.pages.iter().find(|p| p.id == *route).is_some_and(|page| page.sections.iter().flatten().any(|row| {
+        row.action.as_ref().is_some_and(UiAction::opens_preferences)
+            || row.target.as_ref().is_some_and(|next| menu_page_reaches_preferences(view, next, depth + 1))
+    }))
+}
+
+pub(crate) fn part_reaches_preferences(snap: &UiSnapshot, part: PhonePart) -> bool {
+    matches!(part, PhonePart::Tile(id) if snap.phone_bar.as_deref().is_some_and(|b| b.tiles.iter().any(|t| {
+        t.id == id && (t.kind == PhoneTileKind::Menu || (snap.layout.phone.hidden && t.kind == PhoneTileKind::Capy))
+    })))
+}
+
+pub(crate) fn menu_part_reaches_preferences(snap: &UiSnapshot, route: &PhoneMenuRoute, part: PhoneMenuPart) -> bool {
+    matches!(part, PhoneMenuPart::Back | PhoneMenuPart::Grip | PhoneMenuPart::Outside)
+        || snap.phone_menu.as_deref().is_some_and(|view| match menu_action(snap, route, part) {
+            Some(action) if action.opens_preferences() => true,
+            Some(UiAction::Phone { action: PhoneAction::MenuSelect { route: target, .. } }) => menu_page_reaches_preferences(view, &target, 0),
+            _ => false,
+        })
+}
+
 fn menu_action(snap: &UiSnapshot, route: &PhoneMenuRoute, part: PhoneMenuPart) -> Option<UiAction> {
     let view = snap.phone_menu.as_deref()?;
     let menu = Some(snap.layout.phone.menu_serial);

@@ -23,6 +23,7 @@ pub(super) struct DeferredEdit {
     pub(super) input: EditInput,
     capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>,
     pub(super) action_seq: Option<u64>,
+    palm_guarded: bool,
 }
 
 #[derive(Default)]
@@ -311,12 +312,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.defer_captured(input, None);
     }
     fn defer_captured(&mut self, input: EditInput, capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>) {
-        let action_seq = matches!(input, EditInput::Action(_)).then(|| self.active_dispatch_seq.take()).flatten();
+        let is_action = matches!(input, EditInput::Action(_));
+        let action_seq = is_action.then(|| self.active_dispatch_seq.take()).flatten();
+        let palm_guarded = is_action && self.palm_guarded_dispatch;
         self.deferred_edits.push_back(DeferredEdit {
             drawing: (self.engine.document().owner, self.state.document_file.epoch),
             input,
             capture,
             action_seq,
+            palm_guarded,
         });
     }
     fn pen_edit(&self, event: PenEvent) -> EditInput {
@@ -864,6 +868,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             let edit = deferred.pop_front().unwrap();
             match edit.input {
                 EditInput::Action(action) => {
+                    if edit.palm_guarded && self.action_is_palm_guarded(&action) {
+                        if let Some((capture, _)) = edit.capture { self.engine.cancel_wet_capture(capture); }
+                        continue;
+                    }
                     let capture = match edit.capture {
                         Some((capture, _)) => Some(capture),
                         None => match self.action_capture(&action) {
@@ -877,11 +885,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     };
                     let applying = mode_command(&action) == Some(CommandId::ApplyTransform);
                     let previous_seq = self.active_dispatch_seq;
+                    let previous_guard = self.palm_guarded_dispatch;
                     self.active_dispatch_seq = edit.action_seq;
+                    self.palm_guarded_dispatch = edit.palm_guarded;
                     let result = match capture {
                         Some(capture) => self.with_wet_capture(capture, |session| session.dispatch(action)),
                         None => self.dispatch(action),
                     };
+                    self.palm_guarded_dispatch = previous_guard;
                     self.active_dispatch_seq = previous_seq;
                     match result {
                         Ok(change) => changed |= change.regions,

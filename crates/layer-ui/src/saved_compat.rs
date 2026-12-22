@@ -481,6 +481,8 @@ fn complete_settings()->Settings {
     value["last_view"]=json!({"screen":"gallery","location":"art","route":{"kind":"stack","name":"Studies"}});
     value["gallery_order"]=json!({"art/":["art/Harbour.capy","/Studies"]});
     value["gallery_files"]="drawings".into();
+    value["drawing_hand"]="left".into();
+    value["ignore_fingers_on_controls"]=true.into();
     let settings:Settings=serde_json::from_value(value).unwrap();settings.validate().unwrap();settings
 }
 

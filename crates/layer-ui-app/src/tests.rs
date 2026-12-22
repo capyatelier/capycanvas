@@ -49,11 +49,17 @@ impl OutcomeActions for crate::UiEventOutcome {
         self.ops.iter().filter(|op| !matches!(op, AppOutputOp::Action(SessionCommand::Chrome { .. }))).collect()
     }
     fn ui_actions(&self) -> impl DoubleEndedIterator<Item = &UiAction> {
-        self.ops.iter().filter_map(|op| match op { AppOutputOp::Action(SessionCommand::Ui(a)) => Some(a), _ => None })
+        self.ops.iter().filter_map(|op| match op {
+            AppOutputOp::Action(SessionCommand::Ui(a) | SessionCommand::PalmGuardedUi(a)) => Some(a),
+            _ => None,
+        })
     }
 
     fn into_ui_actions(self) -> impl DoubleEndedIterator<Item = UiAction> {
-        self.ops.into_iter().filter_map(|op| match op { AppOutputOp::Action(SessionCommand::Ui(a)) => Some(a), _ => None })
+        self.ops.into_iter().filter_map(|op| match op {
+            AppOutputOp::Action(SessionCommand::Ui(a) | SessionCommand::PalmGuardedUi(a)) => Some(a),
+            _ => None,
+        })
     }
 }
 
@@ -20521,6 +20527,7 @@ fn brush_drawer_tap_again_hold_menu_and_handleless_reorder_across_mouse_pen_and_
     let active_set_pt = node_center(&mut host, active_set_node);
 
     for (device, name) in [(0u8, "mouse"), (1u8, "pen"), (2u8, "finger")] {
+        now += ctk::PEN_RECENT_NS + 50_000_000;
         let _ = tap_with_device(&mut host, device, 10 + u64::from(device), active_set_pt, viewport, &mut now);
         assert!(host.active_menu_popup().is_some(), "tapping selected set with {name} opens set menu");
         let _ = host.close_menu_popup();
@@ -20539,6 +20546,7 @@ fn brush_drawer_tap_again_hold_menu_and_handleless_reorder_across_mouse_pen_and_
     let first_brush_pt = node_center(&mut host, first_brush_node);
 
     for (device, name) in [(1u8, "pen"), (2u8, "finger")] {
+        now += ctk::PEN_RECENT_NS + 50_000_000;
         for (target_name, pt) in [("set", other_set_pt), ("brush", first_brush_pt)] {
             now += 50_000_000;
             let contact_id = 30 + u64::from(device) * 4 + u64::from(target_name == "brush");
@@ -20559,6 +20567,7 @@ fn brush_drawer_tap_again_hold_menu_and_handleless_reorder_across_mouse_pen_and_
     }
 
     for (device, name) in [(0u8, "mouse"), (1u8, "pen"), (2u8, "finger")] {
+        now += ctk::PEN_RECENT_NS + 50_000_000;
         let lib_now = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().clone();
         let b0 = lib_now.brushes[0].id;
         let b1 = lib_now.brushes[1].id;
@@ -20597,6 +20606,7 @@ fn brush_drawer_tap_again_hold_menu_and_handleless_reorder_across_mouse_pen_and_
     }
 
     for (device, name) in [(0u8, "mouse"), (1u8, "pen"), (2u8, "finger")] {
+        now += ctk::PEN_RECENT_NS + 50_000_000;
         let lib_now = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().clone();
         let s0 = lib_now.sets[0].key;
         let s1 = lib_now.sets[1].key;
@@ -20663,6 +20673,7 @@ fn brush_drawer_header_search_on_both_pages_across_mouse_pen_finger_and_keyboard
     let lib_toggle_pt = [lib_toggle_rect.x + lib_toggle_rect.width * 0.5, lib_toggle_rect.y + lib_toggle_rect.height * 0.5];
 
     for (device, name) in [(0u8, "mouse"), (1u8, "pen"), (2u8, "finger")] {
+        now += ctk::PEN_RECENT_NS + 50_000_000;
         let _ = tap_with_device(&mut host, device, 100 + u64::from(device), lib_toggle_pt, viewport, &mut now);
         let built_open = host.build_scene(viewport, 1.0, Some(true), now);
         assert!(has_node(&mut host, lib_search_node), "{name} tap on magnifier expands Brushes header search");
@@ -20861,6 +20872,7 @@ fn brush_drawer_header_search_on_both_pages_across_mouse_pen_finger_and_keyboard
 
     let settings_toggle_pt = [settings_toggle_rect.x + settings_toggle_rect.width * 0.5, settings_toggle_rect.y + settings_toggle_rect.height * 0.5];
     for (device, name) in [(0u8, "mouse"), (1u8, "pen"), (2u8, "finger")] {
+        now += ctk::PEN_RECENT_NS + 50_000_000;
         let _ = tap_with_device(&mut host, device, 130 + u64::from(device), settings_toggle_pt, viewport, &mut now);
         let _ = host.build_scene(viewport, 1.0, Some(true), now);
         assert!(has_node(&mut host, settings_search_node), "{name} tap expands Brush Settings header search");
@@ -26127,4 +26139,807 @@ fn floating_editor_header_glyphs_match_the_settings_close_glyph() {
     let editor = glyphs(&mut host, &["layer-window-close-symbolic", "layer-undo-symbolic", "layer-redo-symbolic", "layer-more-symbolic", "system-search-symbolic"], "floating-panel");
     assert!(editor.len() >= 2, "the editor header paints its glyphs: {editor:?}");
     assert!(editor.iter().chain(&settings).all(|w| *w == settings[0]), "header glyphs differ: Settings {settings:?}, brush editor {editor:?}");
+}
+
+#[test]
+fn palm_rejection_allows_left_slider_during_pen_recent() {
+    use ctk::{PalmTouch, PointerEvent, PointerPhase, PointerSource};
+
+    let ms = 1_000_000u64;
+    let vp = [1400.0, 900.0];
+    let mut session = test_session_with_preset(Platform::Ios, [1400, 900], layer_ui::WorkspacePreset::Illustrator);
+    let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(vp, 1.0, Some(true), 1);
+
+    let size_slider = host.latest_layout().hits.iter().find_map(|(r, h)| {
+        matches!(
+            host.latest_layout().parts.panel(*h),
+            Some((_, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }))
+        ).then_some(*r)
+    }).expect("left toolbar size slider");
+    assert!(size_slider.x < vp[0] * 0.5, "expected brush size slider on left, got {size_slider:?}");
+
+    let recent = PalmTouch { pen_recent: true, controls_ignored: false };
+    let start = [size_slider.x + size_slider.width * 0.5, size_slider.y + size_slider.height * 0.5];
+    let end = [start[0], start[1] - 40.0];
+    let finger = PointerSource::Touch { id: 1 };
+    let d = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Down, start, vp, 20 * ms).with_device_ns(20 * ms).with_palm(recent));
+    let m = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Move, end, vp, 40 * ms).with_device_ns(40 * ms).with_palm(recent));
+    let u = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Up, end, vp, 60 * ms).with_device_ns(60 * ms).with_palm(recent));
+    let mut saw_size = false;
+    let before_size = session.state().brush.diameter;
+    for action in d.ui_actions().chain(m.ui_actions()).chain(u.ui_actions()) {
+        if session.dispatch_user_action_with_guard(action.clone(), 0, true).is_ok() {
+            saw_size = true;
+        }
+    }
+    assert!(saw_size && (session.state().brush.diameter - before_size).abs() > 0.01,
+        "dragging left brush size slider while pen hovers on right must change size: before={before_size} after={}",
+        session.state().brush.diameter);
+}
+
+#[test]
+fn palm_rejection_guards_high_risk_layer_and_menu_actions_pulses_active_row_and_keeps_scroll_and_low_risk() {
+    use ctk::{PalmTouch, PointerEvent, PointerPhase, PointerSource};
+    use layer_ui::LayerAction;
+
+    let ms = 1_000_000u64;
+    let vp = [1400.0, 900.0];
+    let recent = PalmTouch { pen_recent: true, controls_ignored: false };
+    let mut session = test_session_with_preset(Platform::Ios, [1400, 900], layer_ui::WorkspacePreset::Illustrator);
+    for _ in 0..10 {
+        session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+    }
+    let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    host.set_accessibility_active(true);
+    let mut rev = 1u64;
+    let mut snap = snap_from(&mut session, None, rev);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(vp, 1.0, Some(true), 1);
+
+    let active_id = snap.document.layer_tools.editing_layer.as_ref().unwrap().id;
+    let inactive_id = snap.document.layers.iter().find(|l| !l.editing).unwrap().id;
+    let epoch = snap.document.document_file.epoch;
+    let row_rect = |host: &WorkspaceHost, id: u64| {
+        host.latest_layout().hits.iter().find_map(|(r, h)| {
+            matches!(host.latest_layout().parts.panel(*h), Some((_, PanelPart::LayerRow { id: rid, .. })) if rid == id).then_some(*r)
+        }).unwrap_or_else(|| panic!("layer row {id} mounted"))
+    };
+    let inactive_r = row_rect(&host, inactive_id);
+    let inactive_center = [inactive_r.x + inactive_r.width * 0.5, inactive_r.y + inactive_r.height * 0.5];
+
+    let f1 = PointerSource::Touch { id: 1 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f1, PointerPhase::Down, inactive_center, vp, 20 * ms).with_device_ns(20 * ms).with_palm(recent));
+    let tap_up = host.dispatch_pointer(PointerEvent::from_source(f1, PointerPhase::Up, inactive_center, vp, 40 * ms).with_device_ns(40 * ms).with_palm(recent));
+    assert!(tap_up.ui_actions().next().is_none(), "deliberate finger tap on layer row during hover must be refused: {:?}", tap_up.ops);
+    let pulsed = host.build_scene(vp, 1.0, Some(true), 45 * ms);
+    let pulse_key = ctk::hash_key(("layer-palm-pulse", epoch, active_id, 1u64));
+    assert!(pulsed.motion.declared_opacities().iter().any(|o| o.key == pulse_key),
+        "refused deliberate layer row tap must pulse the unchanged active layer row");
+
+    let f_hold = PointerSource::Touch { id: 3 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_hold, PointerPhase::Down, inactive_center, vp, 110 * ms).with_device_ns(110 * ms).with_palm(recent));
+    let hold_out = host.tick_timers(110 * ms + ctk::LONG_PRESS_NS + 10 * ms);
+    assert!(!hold_out.ui_actions().any(|a| matches!(a, UiAction::LayerContextMenu { .. })),
+        "finger long-press layer context hold must be refused during pen hover");
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_hold, PointerPhase::Up, inactive_center, vp, 600 * ms).with_device_ns(600 * ms).with_palm(recent));
+
+    let f_2a = PointerSource::Touch { id: 4 };
+    let f_2b = PointerSource::Touch { id: 5 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_2a, PointerPhase::Down, [inactive_center[0] - 12.0, inactive_center[1]], vp, 700 * ms).with_device_ns(700 * ms).with_palm(recent));
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_2b, PointerPhase::Down, [inactive_center[0] + 12.0, inactive_center[1]], vp, 705 * ms).with_device_ns(705 * ms).with_palm(recent));
+    let u2a = host.dispatch_pointer(PointerEvent::from_source(f_2a, PointerPhase::Up, [inactive_center[0] - 12.0, inactive_center[1]], vp, 750 * ms).with_device_ns(750 * ms).with_palm(recent));
+    let u2b = host.dispatch_pointer(PointerEvent::from_source(f_2b, PointerPhase::Up, [inactive_center[0] + 12.0, inactive_center[1]], vp, 755 * ms).with_device_ns(755 * ms).with_palm(recent));
+    let two_ops: Vec<_> = u2a.ops.into_iter().chain(u2b.ops).collect();
+    assert!(two_ops.iter().all(|op| !matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::LayerGesture { .. })))),
+        "two-finger layer gesture must be palm-guarded during pen hover: {two_ops:?}");
+    let guarded_opacity: Vec<_> = two_ops.into_iter().filter_map(|op| match op {
+        AppOutputOp::Action(SessionCommand::PalmGuardedUi(a @ UiAction::LayerGesture { gesture: layer_ui::LayerGesture::Opacity(id), .. })) if id == inactive_id => Some(a),
+        _ => None,
+    }).collect();
+    assert_eq!(guarded_opacity.len(), 1, "two-finger layer tap must emit guarded Opacity({inactive_id})");
+    let active_before = session.state().layers.iter().find(|l| l.editing).unwrap().id;
+    assert_ne!(active_before, inactive_id);
+    assert_eq!(session.state().layer_tools.opacity_popup, None);
+    for a in guarded_opacity {
+        let _ = session.dispatch_user_action_with_guard(a, 0, true);
+    }
+    assert_eq!(session.state().layers.iter().find(|l| l.editing).unwrap().id, active_before,
+        "palm-guarded two-finger layer gesture must not change active row");
+    assert_eq!(session.state().layer_tools.opacity_popup, None,
+        "palm-guarded two-finger layer gesture must not open opacity_popup");
+
+    let layers_scroll_key = host.latest_layout().hits.iter()
+        .find_map(|(_, h)| match host.latest_layout().parts.panel(*h) {
+            Some((Panel::Layers, PanelPart::ScrollArea { key, .. })) => Some(key),
+            _ => None,
+        })
+        .expect("layers scroll key");
+    let scroll_before = host.scroll_offset(layers_scroll_key);
+    let f_scroll = PointerSource::Touch { id: 6 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_scroll, PointerPhase::Down, inactive_center, vp, 800 * ms).with_device_ns(800 * ms).with_palm(recent));
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_scroll, PointerPhase::Move, [inactive_center[0], inactive_center[1] - 60.0], vp, 820 * ms).with_device_ns(820 * ms).with_palm(recent));
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_scroll, PointerPhase::Up, [inactive_center[0], inactive_center[1] - 60.0], vp, 840 * ms).with_device_ns(840 * ms).with_palm(recent));
+    assert!(host.scroll_offset(layers_scroll_key) > scroll_before + 10.0,
+        "scrolling Layers panel must still work during pen hover: before={scroll_before} after={}",
+        host.scroll_offset(layers_scroll_key));
+    host.sync_scroll_offset(layers_scroll_key, 0.0);
+    let _ = host.build_scene(vp, 1.0, Some(true), 860 * ms);
+
+    let (inactive_r, grip_pt) = host.latest_layout().hits.iter().find_map(|(r, h)| {
+        match host.latest_layout().parts.panel(*h) {
+            Some((Panel::Layers, PanelPart::LayerRow { id, geometry, .. })) if id == inactive_id => {
+                let g = geometry.at_hit(*r).grip?;
+                Some((*r, [g.x + g.width * 0.5, g.y + g.height * 0.5]))
+            }
+            _ => None,
+        }
+    }).expect("inactive layer row grip handle");
+    let drop_target_y = inactive_r.y + inactive_r.height * 2.5;
+    let f_reorder = PointerSource::Touch { id: 13 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_reorder, PointerPhase::Down, grip_pt, vp, 870 * ms).with_device_ns(870 * ms).with_palm(recent));
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_reorder, PointerPhase::Move, [grip_pt[0], drop_target_y], vp, 880 * ms).with_device_ns(880 * ms).with_palm(recent));
+    let reorder_up = host.dispatch_pointer(PointerEvent::from_source(f_reorder, PointerPhase::Up, [grip_pt[0], drop_target_y], vp, 890 * ms).with_device_ns(890 * ms).with_palm(recent));
+    assert!(reorder_up.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::Drop { id, .. } } if *id == inactive_id)),
+        "ordinary layer reorder drag must stay allowed during pen hover: {:?}", reorder_up.ops);
+
+    let eye_r = host.latest_layout().hits.iter().find_map(|(r, h)| {
+        matches!(
+            host.latest_layout().parts.panel(*h),
+            Some((Panel::Layers, PanelPart::Action { action, .. }))
+                if matches!(action.unscoped(), UiAction::Layer { action: LayerAction::Visibility { .. } })
+        ).then_some(*r)
+    }).expect("layer eye button");
+    let eye_pt = [eye_r.x + eye_r.width * 0.5, eye_r.y + eye_r.height * 0.5];
+    let f_eye = PointerSource::Touch { id: 7 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_eye, PointerPhase::Down, eye_pt, vp, 900 * ms).with_device_ns(900 * ms).with_palm(recent));
+    let eye_up = host.dispatch_pointer(PointerEvent::from_source(f_eye, PointerPhase::Up, eye_pt, vp, 920 * ms).with_device_ns(920 * ms).with_palm(recent));
+    assert!(eye_up.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::Visibility { .. } })),
+        "low-risk layer eye toggle must still work during pen hover");
+
+    let blend_r = host.target_rect(TargetQuery::LayerBlend).expect("layer blend button");
+    let blend_pt = [blend_r.x + blend_r.width * 0.5, blend_r.y + blend_r.height * 0.5];
+    let f_blend = PointerSource::Touch { id: 8 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_blend, PointerPhase::Down, blend_pt, vp, 950 * ms).with_device_ns(950 * ms).with_palm(recent));
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_blend, PointerPhase::Up, blend_pt, vp, 970 * ms).with_device_ns(970 * ms).with_palm(recent));
+    assert!(host.menu_live(), "low-risk layer blend menu must still open during pen hover");
+    let _ = host.close_menu_popup();
+
+    let layer_menu_r = host.target_rect(TargetQuery::Menu(layer_ui::ApplicationMenu::Layer)).expect("Layer menu button");
+    let layer_menu_pt = [layer_menu_r.x + layer_menu_r.width * 0.5, layer_menu_r.y + layer_menu_r.height * 0.5];
+    let f_menu = PointerSource::Touch { id: 11 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_menu, PointerPhase::Down, layer_menu_pt, vp, 975 * ms).with_device_ns(975 * ms).with_palm(recent));
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_menu, PointerPhase::Up, layer_menu_pt, vp, 980 * ms).with_device_ns(980 * ms).with_palm(recent));
+    let menu = host.active_menu_popup().expect("open Layer menu").clone();
+    let del_row = menu.items.iter()
+        .find(|item| item.is_interactive() && matches!(item.action.as_ref().map(UiAction::unscoped), Some(UiAction::Layer { action: LayerAction::Delete { .. } | LayerAction::DeleteSelected })))
+        .expect("enabled Delete Layer row in Layer menu");
+    let _ = host.build_scene(vp, 1.0, Some(true), 982 * ms);
+    let del_rect = host.presented_menu().unwrap().panes[0].rows.iter().find(|(i, _)| *i == del_row.index).unwrap().1;
+    let del_pt = [del_rect.x + del_rect.width * 0.5, del_rect.y + del_rect.height * 0.5];
+    let f_del = PointerSource::Touch { id: 12 };
+    let _ = host.popup_touch_with_palm(f_del, PointerPhase::Down, del_pt, [985 * ms, 985 * ms], recent);
+    let del_up = host.popup_touch_with_palm(f_del, PointerPhase::Up, del_pt, [990 * ms, 990 * ms], recent);
+    assert!(del_up.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::PalmGuardedUi(_))))
+        && !del_up.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(_)))),
+        "finger tap on Delete Layer during pen hover must emit PalmGuardedUi: {:?}", del_up.ops);
+    let count_before_del = session.state().layers.len();
+    for op in del_up.ops {
+        if let AppOutputOp::Action(SessionCommand::PalmGuardedUi(a)) = op {
+            let _ = session.dispatch_user_action_with_guard(a, 0, true);
+        }
+    }
+    assert_eq!(session.state().layers.len(), count_before_del,
+        "palm-guarded Delete Layer must be refused by session");
+    let _ = host.close_menu_popup();
+
+    let count_before_search = session.state().layers.len();
+    session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+    let _ = session.dispatch_user_action_with_guard(
+        UiAction::CommandSearch {
+            action: layer_ui::CommandSearchAction::Execute { id: CommandId::DeleteLayer.shortcut_id(), value: None },
+        },
+        0,
+        true,
+    ).unwrap();
+    assert_eq!(session.state().layers.len(), count_before_search,
+        "palm-guarded Command Search execution of Delete Layer must be refused");
+
+    let after_grace = 1_000 * ms + ctk::PEN_RECENT_NS + 100 * ms;
+    let f_act = PointerSource::Touch { id: 9 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_act, PointerPhase::Down, inactive_center, vp, after_grace).with_device_ns(after_grace));
+    let up_with_hover = host.dispatch_pointer(PointerEvent::from_source(f_act, PointerPhase::Up, inactive_center, vp, after_grace + 20 * ms).with_device_ns(after_grace + 20 * ms).with_palm(recent));
+    assert!(up_with_hover.ui_actions().next().is_none(),
+        "layer row tap must be refused when pen hover arrives before activation");
+
+    let after_second_grace = after_grace + 30 * ms + ctk::PEN_RECENT_NS + 100 * ms;
+    let _ = host.build_scene(vp, 1.0, Some(true), after_second_grace);
+    let fresh_inactive_r = row_rect(&host, inactive_id);
+    let fresh_pt = [fresh_inactive_r.x + fresh_inactive_r.width * 0.5, fresh_inactive_r.y + fresh_inactive_r.height * 0.5];
+    let f_ok = PointerSource::Touch { id: 10 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_ok, PointerPhase::Down, fresh_pt, vp, after_second_grace + 10 * ms).with_device_ns(after_second_grace + 10 * ms));
+    let up_ok = host.dispatch_pointer(PointerEvent::from_source(f_ok, PointerPhase::Up, fresh_pt, vp, after_second_grace + 30 * ms).with_device_ns(after_second_grace + 30 * ms));
+    assert!(up_ok.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::SelectRow { id, .. } } if *id == inactive_id)),
+        "layer row tap 1.1 s after hover exit must select the layer: {:?}", up_ok.ops);
+    for a in up_ok.into_ui_actions() {
+        let ch = session.dispatch(a).unwrap();
+        rev += 1;
+        snap = Arc::new(snap.publish_session(&mut session, ch, rev));
+        host.update_snapshot(snap.clone(), after_second_grace + 40 * ms);
+    }
+    assert_eq!(session.state().layers.iter().find(|l| l.editing).map(|l| l.id), Some(inactive_id));
+
+    let _ = host.build_scene(vp, 1.0, Some(true), after_second_grace + 50 * ms);
+    let f_hold_ok = PointerSource::Touch { id: 14 };
+    let hold_start = after_second_grace + 500 * ms;
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_hold_ok, PointerPhase::Down, fresh_pt, vp, hold_start).with_device_ns(hold_start));
+    let hold_ok = host.tick_timers(hold_start + ctk::LONG_PRESS_NS + 10 * ms);
+    assert!(hold_ok.ui_actions().any(|a| matches!(a, UiAction::LayerContextMenu { .. })),
+        "layer row long-press 1.1 s after hover exit must open layer context menu: {:?}", hold_ok.ops);
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_hold_ok, PointerPhase::Up, fresh_pt, vp, hold_start + 500 * ms).with_device_ns(hold_start + 500 * ms));
+
+    let f_2ok_a = PointerSource::Touch { id: 15 };
+    let f_2ok_b = PointerSource::Touch { id: 16 };
+    let two_start = hold_start + 700 * ms;
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_2ok_a, PointerPhase::Down, [fresh_pt[0] - 12.0, fresh_pt[1]], vp, two_start).with_device_ns(two_start));
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f_2ok_b, PointerPhase::Down, [fresh_pt[0] + 12.0, fresh_pt[1]], vp, two_start + 5 * ms).with_device_ns(two_start + 5 * ms));
+    let g_a = host.dispatch_pointer(PointerEvent::from_source(f_2ok_a, PointerPhase::Up, [fresh_pt[0] - 12.0, fresh_pt[1]], vp, two_start + 50 * ms).with_device_ns(two_start + 50 * ms));
+    let g_b = host.dispatch_pointer(PointerEvent::from_source(f_2ok_b, PointerPhase::Up, [fresh_pt[0] + 12.0, fresh_pt[1]], vp, two_start + 55 * ms).with_device_ns(two_start + 55 * ms));
+    assert!(g_a.ui_actions().chain(g_b.ui_actions()).any(|a| matches!(a, UiAction::LayerGesture { .. })),
+        "two-finger layer gesture 1.1 s after hover exit must fire");
+}
+
+#[test]
+fn ignore_fingers_on_controls_waits_for_pen_seen_and_always_keeps_preferences_reachable() {
+    use ctk::{PointerEvent, PointerPhase, PointerSource};
+
+    let ms = 1_000_000u64;
+    let vp = [1400.0, 900.0];
+    let mut session = test_session_with_preset(Platform::Ios, [1400, 900], layer_ui::WorkspacePreset::Illustrator);
+    session.dispatch(UiAction::Preferences {
+        action: layer_ui::PreferenceAction::Edit {
+            id: layer_ui::PreferenceId::IgnoreFingersOnControls,
+            value: layer_ui::PreferenceValue::Bool(true),
+        },
+    }).unwrap();
+    let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    host.set_accessibility_active(true);
+    let mut rev = 1u64;
+    let mut snap = snap_from(&mut session, None, rev);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(vp, 1.0, Some(true), 1);
+
+    let tap = |host: &mut WorkspaceHost, id: u64, pt: [f32; 2], t: u64| -> crate::UiEventOutcome {
+        let src = PointerSource::Touch { id };
+        let palm = ctk::PalmTouch { pen_recent: false, controls_ignored: host.pen_seen() && host.palm_policy().ignore_fingers_on_controls };
+        let d = host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Down, pt, vp, t).with_device_ns(t).with_palm(palm));
+        let u = host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Up, pt, vp, t + 10 * ms).with_device_ns(t + 10 * ms).with_palm(palm));
+        let mut out = d;
+        out.merge_changes(&u);
+        out.ops.extend(u.ops);
+        out
+    };
+
+    let blend_r = host.target_rect(TargetQuery::LayerBlend).expect("layer blend button");
+    let blend_pt = [blend_r.x + blend_r.width * 0.5, blend_r.y + blend_r.height * 0.5];
+    let _ = tap(&mut host, 1, blend_pt, 10 * ms);
+    assert!(host.menu_live(), "ignore_fingers_on_controls must stay inactive before pen_seen");
+    let _ = host.close_menu_popup();
+
+    Arc::make_mut(&mut Arc::make_mut(&mut snap).settings).settings.pen_seen = true;
+    host.update_snapshot(snap.clone(), 50 * ms);
+    let _ = host.build_scene(vp, 1.0, Some(true), 51 * ms);
+
+    let blocked = tap(&mut host, 2, blend_pt, 100 * ms);
+    assert!(!host.menu_live() && !blocked.consumed && blocked.ops.is_empty(),
+        "once pen_seen, finger tap on regular control must be ignored");
+
+    let edit_r = host.target_rect(TargetQuery::Menu(layer_ui::ApplicationMenu::Edit)).expect("Edit menu button");
+    let edit_pt = [edit_r.x + edit_r.width * 0.5, edit_r.y + edit_r.height * 0.5];
+    let _ = tap(&mut host, 3, edit_pt, 200 * ms);
+    assert!(host.menu_live(), "Edit menu opener must stay reachable by finger when ignore_fingers_on_controls is on");
+    let _ = host.build_scene(vp, 1.0, Some(true), 220 * ms);
+    let menu = host.active_menu_popup().expect("open Edit menu").clone();
+    let pane = &host.presented_menu().expect("presented Edit menu").panes[0];
+    let other_row = menu.items.iter()
+        .find(|item| item.is_interactive() && item.action.as_ref().is_some_and(|a| !a.opens_preferences()))
+        .expect("non-Preferences item in Edit menu");
+    let pref_row = menu.items.iter()
+        .find(|item| item.is_interactive() && item.action.as_ref().is_some_and(UiAction::opens_preferences))
+        .expect("Preferences item in Edit menu");
+    let row_pt = |index: usize| {
+        let r = pane.rows.iter().find(|(i, _)| *i == index).unwrap().1;
+        [r.x + r.width * 0.5, r.y + r.height * 0.5]
+    };
+
+    let ignored_palm = ctk::PalmTouch { pen_recent: false, controls_ignored: true };
+    let other_pt = row_pt(other_row.index);
+    let src_other = PointerSource::Touch { id: 4 };
+    let _ = host.popup_touch_with_palm(src_other, PointerPhase::Down, other_pt, [250 * ms, 250 * ms], ignored_palm);
+    let other_up = host.popup_touch_with_palm(src_other, PointerPhase::Up, other_pt, [260 * ms, 260 * ms], ignored_palm);
+    assert!(other_up.ui_actions().next().is_none() && host.menu_live(),
+        "non-Preferences menu item must be blocked by finger when ignore_fingers_on_controls is on");
+
+    let pref_pt = row_pt(pref_row.index);
+    let src_pref = PointerSource::Touch { id: 5 };
+    let _ = host.popup_touch_with_palm(src_pref, PointerPhase::Down, pref_pt, [300 * ms, 300 * ms], ignored_palm);
+    let pref_up = host.popup_touch_with_palm(src_pref, PointerPhase::Up, pref_pt, [310 * ms, 310 * ms], ignored_palm);
+    assert!(pref_up.ui_actions().any(UiAction::opens_preferences),
+        "Preferences menu item must stay reachable by finger");
+    for a in pref_up.into_ui_actions() {
+        let ch = session.dispatch(a).unwrap();
+        rev += 1;
+        snap = Arc::new(snap.publish_session(&mut session, ch, rev));
+        Arc::make_mut(&mut Arc::make_mut(&mut snap).settings).settings.pen_seen = true;
+        host.update_snapshot(snap.clone(), 320 * ms);
+    }
+    let ch = session.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Touch }).unwrap();
+    rev += 1;
+    snap = Arc::new(snap.publish_session(&mut session, ch, rev));
+    Arc::make_mut(&mut Arc::make_mut(&mut snap).settings).settings.pen_seen = true;
+    host.update_snapshot(snap.clone(), 330 * ms);
+    let _ = host.build_scene(vp, 1.0, Some(true), 340 * ms);
+    assert!(host.preferences_open());
+
+    let toggle_r = host.latest_layout().hits.iter().find_map(|(r, h)| {
+        host.latest_layout().parts.form_part(*h)
+            .filter(|p| p.item == crate::dialogs::DialogItem::Preference(layer_ui::PreferenceId::IgnoreFingersOnControls))
+            .map(|_| *r)
+    }).expect("IgnoreFingersOnControls switch in Preferences");
+    let toggle_pt = [toggle_r.x + toggle_r.width * 0.5, toggle_r.y + toggle_r.height * 0.5];
+    let toggled = tap(&mut host, 6, toggle_pt, 400 * ms);
+    assert!(toggled.ui_actions().any(|a| matches!(a, UiAction::Preferences { action: layer_ui::PreferenceAction::Edit { id: layer_ui::PreferenceId::IgnoreFingersOnControls, .. } })),
+        "finger inside Preferences must still be able to turn ignore_fingers_on_controls off: {:?}", toggled.ops);
+}
+
+#[test]
+fn two_finger_layer_row_and_menu_tap_straddling_grace_stay_guarded_in_both_lift_orders() {
+    use ctk::{PointerEvent, PointerPhase, PointerSource};
+
+    let ms = 1_000_000u64;
+    let vp = [1400.0, 900.0];
+    let mut session = test_session_with_preset(Platform::Ios, [1400, 900], layer_ui::WorkspacePreset::Illustrator);
+    session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+    let inactive_id = session.state().layers.iter().find(|l| !l.editing).unwrap().id;
+    let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(vp, 1.0, Some(true), 1);
+
+    let row_r = host.target_rect(TargetQuery::LayerRow(inactive_id)).expect("inactive layer row");
+    let row_pt = [row_r.x + row_r.width * 0.5, row_r.y + row_r.height * 0.5];
+
+    let recent = ctk::PalmTouch { pen_recent: true, controls_ignored: false };
+    for (run, lift_a_first) in [(0u64, true), (1u64, false)] {
+        let base = (run + 1) * 5_000 * ms;
+        let a = PointerSource::Touch { id: 100 + run * 2 };
+        let b = PointerSource::Touch { id: 101 + run * 2 };
+        let pa = [row_pt[0] - 12.0, row_pt[1]];
+        let pb = [row_pt[0] + 12.0, row_pt[1]];
+        let _ = host.dispatch_pointer(PointerEvent::from_source(a, PointerPhase::Down, pa, vp, base + 990 * ms).with_device_ns(base + 990 * ms).with_palm(recent));
+        let _ = host.dispatch_pointer(PointerEvent::from_source(b, PointerPhase::Down, pb, vp, base + 1_005 * ms).with_device_ns(base + 1_005 * ms));
+        let (u1, u2) = if lift_a_first {
+            (
+                host.dispatch_pointer(PointerEvent::from_source(a, PointerPhase::Up, pa, vp, base + 1_040 * ms).with_device_ns(base + 1_040 * ms)),
+                host.dispatch_pointer(PointerEvent::from_source(b, PointerPhase::Up, pb, vp, base + 1_050 * ms).with_device_ns(base + 1_050 * ms)),
+            )
+        } else {
+            (
+                host.dispatch_pointer(PointerEvent::from_source(b, PointerPhase::Up, pb, vp, base + 1_040 * ms).with_device_ns(base + 1_040 * ms)),
+                host.dispatch_pointer(PointerEvent::from_source(a, PointerPhase::Up, pa, vp, base + 1_050 * ms).with_device_ns(base + 1_050 * ms)),
+            )
+        };
+        let ops: Vec<_> = u1.ops.into_iter().chain(u2.ops).collect();
+        assert!(!ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::LayerGesture { .. })))),
+            "two-finger row tap straddling grace (lift_a_first={lift_a_first}) must stay guarded: {ops:?}");
+        let guarded_opacity: Vec<_> = ops.into_iter().filter_map(|op| match op {
+            AppOutputOp::Action(SessionCommand::PalmGuardedUi(a @ UiAction::LayerGesture { gesture: layer_ui::LayerGesture::Opacity(id), .. })) if id == inactive_id => Some(a),
+            _ => None,
+        }).collect();
+        assert_eq!(guarded_opacity.len(), 1,
+            "straddling two-finger row tap must emit guarded Opacity({inactive_id}) (lift_a_first={lift_a_first})");
+        let active_before = session.state().layers.iter().find(|l| l.editing).unwrap().id;
+        assert_ne!(active_before, inactive_id);
+        assert_eq!(session.state().layer_tools.opacity_popup, None);
+        for a in guarded_opacity {
+            let _ = session.dispatch_user_action_with_guard(a, 0, true);
+        }
+        assert_eq!(session.state().layers.iter().find(|l| l.editing).unwrap().id, active_before,
+            "guarded straddling row tap must not change active row (lift_a_first={lift_a_first})");
+        assert_eq!(session.state().layer_tools.opacity_popup, None,
+            "guarded straddling row tap must not open opacity_popup (lift_a_first={lift_a_first})");
+    }
+
+    for (run, lift_a_first) in [(0u64, true), (1u64, false)] {
+        let base = (run + 4) * 5_000 * ms;
+        assert!(host.open_menu_popup(layer_ui::ApplicationMenu::Layer, ctk_scene::Rect::new(row_pt[0], row_pt[1], 1.0, 1.0), base - 100 * ms));
+        let _ = host.build_scene(vp, 1.0, Some(true), base - 90 * ms);
+        let menu = host.active_menu_popup().expect("open Layer menu").clone();
+        let pane = &host.presented_menu().expect("presented Layer menu").panes[0];
+        let del = menu.items.iter().find(|i| i.is_interactive() && matches!(i.action.as_ref().map(UiAction::unscoped), Some(UiAction::Layer { action: LayerAction::Delete { .. } | LayerAction::DeleteSelected }))).expect("Delete Layer row");
+        let other = menu.items.iter().find(|i| i.index != del.index && i.is_interactive()).expect("second menu row");
+        let center_of = |idx: usize| {
+            let r = pane.rows.iter().find(|(i, _)| *i == idx).unwrap().1;
+            [r.x + r.width * 0.5, r.y + r.height * 0.5]
+        };
+        let pa = center_of(del.index);
+        let pb = center_of(other.index);
+
+        let a = PointerSource::Touch { id: 200 + run * 2 };
+        let b = PointerSource::Touch { id: 201 + run * 2 };
+        let _ = host.popup_touch_with_palm(a, PointerPhase::Down, pa, [base + 990 * ms, base + 990 * ms], recent);
+        let _ = host.popup_touch_with_palm(b, PointerPhase::Down, pb, [base + 1_005 * ms, base + 1_005 * ms], ctk::PalmTouch::NONE);
+        let (u1, u2) = if lift_a_first {
+            (
+                host.popup_touch_with_palm(a, PointerPhase::Up, pa, [base + 1_040 * ms, base + 1_040 * ms], ctk::PalmTouch::NONE),
+                host.popup_touch_with_palm(b, PointerPhase::Up, pb, [base + 1_050 * ms, base + 1_050 * ms], ctk::PalmTouch::NONE),
+            )
+        } else {
+            (
+                host.popup_touch_with_palm(b, PointerPhase::Up, pb, [base + 1_040 * ms, base + 1_040 * ms], ctk::PalmTouch::NONE),
+                host.popup_touch_with_palm(a, PointerPhase::Up, pa, [base + 1_050 * ms, base + 1_050 * ms], ctk::PalmTouch::NONE),
+            )
+        };
+        let menu_ops: Vec<_> = u1.ops.into_iter().chain(u2.ops).collect();
+        assert!(!menu_ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(_)))),
+            "unrelated second finger must not clear Delete Layer guard in menu (lift_a_first={lift_a_first}): {menu_ops:?}");
+        let layers_before = session.state().layers.len();
+        for op in menu_ops {
+            if let AppOutputOp::Action(SessionCommand::PalmGuardedUi(a)) = op {
+                let _ = session.dispatch_user_action_with_guard(a, 0, true);
+            }
+        }
+        assert_eq!(session.state().layers.len(), layers_before,
+            "guarded straddling Delete Layer must be refused by session (lift_a_first={lift_a_first})");
+        let _ = host.close_menu_popup();
+    }
+}
+
+#[test]
+fn mid_gesture_pen_hover_during_layer_swipe_does_not_block_release_after_grace() {
+    use ctk::{PalmTouch, PointerEvent, PointerPhase, PointerSource};
+
+    let ms = 1_000_000u64;
+    let vp = [1400.0, 900.0];
+    let recent = PalmTouch { pen_recent: true, controls_ignored: false };
+    let mut session = test_session_with_preset(Platform::Ios, [1400, 900], layer_ui::WorkspacePreset::Illustrator);
+    let paint_id = session.state().layers.iter().find(|l| l.editing).unwrap().id;
+    let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(vp, 1.0, Some(true), 1);
+
+    let row_r = host.target_rect(TargetQuery::LayerRow(paint_id)).expect("paint row");
+    let start = [row_r.x + 40.0, row_r.y + row_r.height * 0.5];
+    let f = PointerSource::Touch { id: 1 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f, PointerPhase::Down, start, vp, 100 * ms).with_device_ns(100 * ms));
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f, PointerPhase::Move, [start[0] + 40.0, start[1]], vp, 160 * ms).with_device_ns(160 * ms).with_palm(recent));
+    let after = 180 * ms + ctk::PEN_RECENT_NS + 200 * ms;
+    let _ = host.dispatch_pointer(PointerEvent::from_source(f, PointerPhase::Move, [start[0] + 90.0, start[1]], vp, after).with_device_ns(after));
+    let up = host.dispatch_pointer(PointerEvent::from_source(f, PointerPhase::Up, [start[0] + 90.0, start[1]], vp, after + 20 * ms).with_device_ns(after + 20 * ms));
+    assert!(up.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::ToggleAlphaLock { .. } | LayerAction::AlphaLock { .. } })),
+        "mid-gesture hover during Move must not refuse swipe alpha lock released after grace: {:?}", up.ops);
+}
+
+#[test]
+fn preferences_stack_zen_exit_and_one_finger_drag_menu_respect_switch_scope() {
+    use ctk::{PointerEvent, PointerPhase, PointerSource};
+    use layer_ui::saved_profiles::SavedProfileAction;
+
+    let ms = 1_000_000u64;
+    let vp = [1400.0, 900.0];
+    let mut session = test_session_with_preset(Platform::Ios, [1400, 900], layer_ui::WorkspacePreset::Painter);
+    session.dispatch(UiAction::Preferences {
+        action: layer_ui::PreferenceAction::Edit {
+            id: layer_ui::PreferenceId::IgnoreFingersOnControls,
+            value: layer_ui::PreferenceValue::Bool(true),
+        },
+    }).unwrap();
+    let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    host.set_accessibility_active(true);
+    let mut rev = 1u64;
+    let mut sync = |session: &mut _, host: &mut WorkspaceHost, t: u64| {
+        rev += 1;
+        let mut s = snap_from(session, None, rev);
+        Arc::make_mut(&mut Arc::make_mut(&mut s).settings).settings.pen_seen = true;
+        host.update_snapshot(s, t);
+        let _ = host.build_scene(vp, 1.0, Some(true), t + 1);
+    };
+    let tap = |host: &mut WorkspaceHost, id: u64, pt: [f32; 2], t: u64| {
+        let s = PointerSource::Touch { id };
+        let palm = ctk::PalmTouch { pen_recent: false, controls_ignored: host.pen_seen() && host.palm_policy().ignore_fingers_on_controls };
+        let mut out = host.dispatch_pointer(PointerEvent::from_source(s, PointerPhase::Down, pt, vp, t).with_device_ns(t).with_palm(palm));
+        let u = host.dispatch_pointer(PointerEvent::from_source(s, PointerPhase::Up, pt, vp, t + 10 * ms).with_device_ns(t + 10 * ms).with_palm(palm));
+        out.merge_changes(&u);
+        out.ops.extend(u.ops);
+        out
+    };
+
+    session.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Color }).unwrap();
+    session.dispatch(UiAction::SavedProfile { action: SavedProfileAction::Manage }).unwrap();
+    sync(&mut session, &mut host, 10 * ms);
+    let tree = host.build_accessibility_tree();
+    let close_b = tree.nodes.iter()
+        .find_map(|(_, n)| (n.role() == accesskit::Role::Button && n.label() == Some("Close")).then(|| n.bounds()).flatten())
+        .expect("ProfileManager Close button");
+    let close_out = tap(&mut host, 1, [((close_b.x0 + close_b.x1) * 0.5) as f32, ((close_b.y0 + close_b.y1) * 0.5) as f32], 50 * ms);
+    assert!(close_out.ui_actions().any(|a| matches!(a, UiAction::SavedProfile { action: SavedProfileAction::Close })),
+        "finger must be able to close Saved Profiles manager opened from Preferences: {:?}", close_out.ops);
+    session.dispatch(UiAction::SavedProfile { action: SavedProfileAction::Close }).unwrap();
+    session.dispatch(UiAction::CloseSettings).unwrap();
+
+    session.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
+    sync(&mut session, &mut host, 100 * ms);
+    let zen_r = host.latest_layout().hits.iter().find_map(|(r, h)| {
+        matches!(host.latest_layout().parts.header(*h), Some(layer_ui_kit::components::header::mounted::HeaderPart::ZenButton)).then_some(*r)
+    }).expect("mounted ZenButton in Zen mode");
+    let zen_out = tap(&mut host, 2, [zen_r.x + zen_r.width * 0.5, zen_r.y + zen_r.height * 0.5], 150 * ms);
+    assert!(zen_out.ui_actions().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })),
+        "finger tap on ZenButton in Zen mode must exit Zen so Preferences stays reachable: {:?}", zen_out.ops);
+    session.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
+    let finger = layer_ui::ToolbarControl::Command { command: CommandId::OneFingerDrag };
+    session.dispatch(layer_ui::HeaderAction::Add {
+        zone: layer_ui::HeaderZone::Left,
+        before: None,
+        item: layer_ui::HeaderItem::Tool { control: finger },
+    }.action()).unwrap();
+    let header_id = session.state().workspace.layout.header.entries()
+        .find(|e| e.item == layer_ui::HeaderItem::Tool { control: finger })
+        .unwrap().id;
+    sync(&mut session, &mut host, 200 * ms);
+    let drag_r = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.header(*h) {
+        Some(layer_ui_kit::components::header::mounted::HeaderPart::Item { id, .. }) if id == header_id => Some(*r),
+        _ => None,
+    }).expect("One-finger drag header item");
+    let drag_pt = [drag_r.x + drag_r.width * 0.5, drag_r.y + drag_r.height * 0.5];
+    let pen = PointerSource::Pen { tool_id: 7 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(pen, PointerPhase::Down, drag_pt, vp, 210 * ms).with_device_ns(210 * ms));
+    let _ = host.dispatch_pointer(PointerEvent::from_source(pen, PointerPhase::Up, drag_pt, vp, 220 * ms).with_device_ns(220 * ms));
+    let _ = host.build_scene(vp, 1.0, Some(true), 225 * ms);
+    let menu = host.active_menu_popup().expect("One-finger drag menu opened by pen").clone();
+    let pane = &host.presented_menu().expect("presented One-finger drag menu").panes[0];
+    let mode_row = menu.items.iter().find(|i| matches!(i.action, Some(UiAction::Preferences { action: layer_ui::PreferenceAction::Edit { id: layer_ui::PreferenceId::FingerDrawing, .. } }))).expect("mode edit row");
+    let more_row = menu.items.iter().find(|i| matches!(i.action, Some(UiAction::OpenSettings { .. }))).expect("More Touch Settings row");
+    let pt_of = |idx: usize| {
+        let r = pane.rows.iter().find(|(i, _)| *i == idx).unwrap().1;
+        [r.x + r.width * 0.5, r.y + r.height * 0.5]
+    };
+    let ignored_palm = ctk::PalmTouch { pen_recent: false, controls_ignored: true };
+    let after_pen = 220 * ms + ctk::PEN_RECENT_NS + 50 * ms;
+    let mode_pt = pt_of(mode_row.index);
+    let _ = host.popup_touch_with_palm(PointerSource::Touch { id: 3 }, PointerPhase::Down, mode_pt, [after_pen, after_pen], ignored_palm);
+    let mode_up = host.popup_touch_with_palm(PointerSource::Touch { id: 3 }, PointerPhase::Up, mode_pt, [after_pen + 10 * ms, after_pen + 10 * ms], ignored_palm);
+    assert!(mode_up.ui_actions().next().is_none(), "inline One-finger drag mode edit must be blocked by finger when switch is on: {:?}", mode_up.ops);
+    let more_pt = pt_of(more_row.index);
+    let _ = host.popup_touch_with_palm(PointerSource::Touch { id: 4 }, PointerPhase::Down, more_pt, [after_pen + 50 * ms, after_pen + 50 * ms], ignored_palm);
+    let more_up = host.popup_touch_with_palm(PointerSource::Touch { id: 4 }, PointerPhase::Up, more_pt, [after_pen + 60 * ms, after_pen + 60 * ms], ignored_palm);
+    assert!(more_up.ui_actions().any(|a| matches!(a, UiAction::OpenSettings { .. })), "More Touch Settings link must remain reachable by finger");
+}
+
+#[test]
+fn finger_resting_on_slider_during_grace_does_not_veto_mouse_layer_hold() {
+    use ctk::{MouseButton, PointerEvent, PointerPhase, PointerSource};
+
+    let ms = 1_000_000u64;
+    let vp = [1400.0, 900.0];
+    let mut session = test_session_with_preset(Platform::Ios, [1400, 900], layer_ui::WorkspacePreset::Illustrator);
+    let row_id = session.state().layers[0].id;
+    let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(vp, 1.0, Some(true), 1);
+
+    let row_r = host.target_rect(TargetQuery::LayerRow(row_id)).expect("layer row");
+    let row_pt = [row_r.x + row_r.width * 0.5, row_r.y + row_r.height * 0.5];
+    let size_r = host.target_rect(TargetQuery::SizeSlider).expect("size slider");
+    let size_pt = [size_r.x + size_r.width * 0.5, size_r.y + size_r.height * 0.5];
+
+    let recent = ctk::PalmTouch { pen_recent: true, controls_ignored: false };
+    host.set_external_pen_recent(true);
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(mouse, PointerPhase::Down, row_pt, vp, 200 * ms).with_device_ns(200 * ms));
+    let finger = PointerSource::Touch { id: 9 };
+    let _ = host.dispatch_pointer(PointerEvent::from_source(finger, PointerPhase::Down, size_pt, vp, 500 * ms).with_device_ns(500 * ms).with_palm(recent));
+    let tick = host.tick_timers(200 * ms + ctk::LONG_PRESS_NS + 10 * ms);
+    assert!(tick.ui_actions().any(|a| matches!(a, UiAction::LayerContextMenu { .. })),
+        "finger resting on Size slider during grace must not veto an independent mouse hold on a layer row: {:?}", tick.ops);
+}
+
+#[test]
+fn ignore_fingers_on_controls_full_switch_journey_preserves_canvas_and_restores_buttons() {
+    use ctk::{PointerEvent, PointerPhase, PointerSource};
+
+    let ms = 1_000_000u64;
+    let vp = [1400.0, 900.0];
+    let mut session = test_session_with_preset(Platform::Ios, [1400, 900], layer_ui::WorkspacePreset::Illustrator);
+    session.dispatch(UiAction::Preferences {
+        action: layer_ui::PreferenceAction::Edit {
+            id: layer_ui::PreferenceId::IgnoreFingersOnControls,
+            value: layer_ui::PreferenceValue::Bool(true),
+        },
+    }).unwrap();
+    session.dispatch(UiAction::Preferences {
+        action: layer_ui::PreferenceAction::Edit {
+            id: layer_ui::PreferenceId::FingerDrawing,
+            value: layer_ui::PreferenceValue::Choice(2),
+        },
+    }).unwrap();
+    let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    let mut rev = 1u64;
+    let mut snap = snap_from(&mut session, None, rev);
+    Arc::make_mut(&mut Arc::make_mut(&mut snap).settings).settings.pen_seen = true;
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(vp, 1.0, Some(true), 1);
+
+    let tap = |host: &mut WorkspaceHost, id: u64, pt: [f32; 2], t: u64| {
+        let s = PointerSource::Touch { id };
+        let palm = ctk::PalmTouch { pen_recent: false, controls_ignored: host.pen_seen() && host.palm_policy().ignore_fingers_on_controls };
+        let mut out = host.dispatch_pointer(PointerEvent::from_source(s, PointerPhase::Down, pt, vp, t).with_device_ns(t).with_palm(palm));
+        let u = host.dispatch_pointer(PointerEvent::from_source(s, PointerPhase::Up, pt, vp, t + 10 * ms).with_device_ns(t + 10 * ms).with_palm(palm));
+        out.merge_changes(&u);
+        out.ops.extend(u.ops);
+        out
+    };
+
+    let blend_r = host.target_rect(TargetQuery::LayerBlend).expect("layer blend button");
+    let blend_pt = [blend_r.x + blend_r.width * 0.5, blend_r.y + blend_r.height * 0.5];
+    let blocked = tap(&mut host, 1, blend_pt, 10 * ms);
+    assert!(!host.menu_live() && blocked.ops.is_empty(), "ordinary button blocked while switch is on");
+
+    let cam0 = session.camera().clone();
+    let _ = session.canvas_touch(10, layer_ui::ContactPhase::Down, [500., 450.], vp, false, false, 30 * ms).unwrap();
+    let _ = session.canvas_touch(10, layer_ui::ContactPhase::Move, [620., 480.], vp, false, false, 50 * ms).unwrap();
+    let _ = session.canvas_touch(10, layer_ui::ContactPhase::Up, [620., 480.], vp, false, false, 70 * ms).unwrap();
+    assert_ne!(*session.camera(), cam0, "one-finger canvas pan stays unchanged while switch is on");
+    let cam1 = session.camera().clone();
+    let _ = session.canvas_touch(11, layer_ui::ContactPhase::Down, [450., 450.], vp, false, false, 90 * ms).unwrap();
+    let _ = session.canvas_touch(12, layer_ui::ContactPhase::Down, [650., 450.], vp, false, false, 95 * ms).unwrap();
+    let _ = session.canvas_touch(11, layer_ui::ContactPhase::Move, [400., 450.], vp, false, false, 110 * ms).unwrap();
+    let _ = session.canvas_touch(12, layer_ui::ContactPhase::Move, [700., 450.], vp, false, false, 110 * ms).unwrap();
+    let _ = session.canvas_touch(11, layer_ui::ContactPhase::Up, [400., 450.], vp, false, false, 130 * ms).unwrap();
+    let _ = session.canvas_touch(12, layer_ui::ContactPhase::Up, [700., 450.], vp, false, false, 135 * ms).unwrap();
+    assert_ne!(*session.camera(), cam1, "two-finger pinch stays unchanged while switch is on");
+
+    let edit_r = host.target_rect(TargetQuery::Menu(layer_ui::ApplicationMenu::Edit)).expect("Edit button");
+    let _ = tap(&mut host, 2, [edit_r.x + edit_r.width * 0.5, edit_r.y + edit_r.height * 0.5], 200 * ms);
+    let _ = host.build_scene(vp, 1.0, Some(true), 215 * ms);
+    let menu = host.active_menu_popup().expect("Edit menu").clone();
+    let pane = &host.presented_menu().expect("presented Edit menu").panes[0];
+    let pref_row = menu.items.iter().find(|i| i.action.as_ref().is_some_and(UiAction::opens_preferences)).unwrap();
+    let pref_r = pane.rows.iter().find(|(i, _)| *i == pref_row.index).unwrap().1;
+    let pref_pt = [pref_r.x + pref_r.width * 0.5, pref_r.y + pref_r.height * 0.5];
+    let ignored_palm = ctk::PalmTouch { pen_recent: false, controls_ignored: true };
+    let _ = host.popup_touch_with_palm(PointerSource::Touch { id: 3 }, PointerPhase::Down, pref_pt, [250 * ms, 250 * ms], ignored_palm);
+    let pref_up = host.popup_touch_with_palm(PointerSource::Touch { id: 3 }, PointerPhase::Up, pref_pt, [260 * ms, 260 * ms], ignored_palm);
+    for a in pref_up.into_ui_actions() {
+        let ch = session.dispatch(a).unwrap();
+        rev += 1;
+        snap = Arc::new(snap.publish_session(&mut session, ch, rev));
+    }
+    let ch = session.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Touch }).unwrap();
+    rev += 1;
+    snap = Arc::new(snap.publish_session(&mut session, ch, rev));
+    Arc::make_mut(&mut Arc::make_mut(&mut snap).settings).settings.pen_seen = true;
+    host.update_snapshot(snap.clone(), 280 * ms);
+    let _ = host.build_scene(vp, 1.0, Some(true), 285 * ms);
+
+    let hand_r = host.latest_layout().hits.iter().find_map(|(r, h)| {
+        host.latest_layout().parts.form_part(*h)
+            .filter(|p| p.item == crate::dialogs::DialogItem::Preference(layer_ui::PreferenceId::DrawingHand))
+            .map(|_| *r)
+    }).expect("Drawing hand dropdown");
+    let _ = tap(&mut host, 4, [hand_r.x + hand_r.width * 0.5, hand_r.y + hand_r.height * 0.5], 320 * ms);
+    assert!(host.menu_live(), "Drawing hand picker opens by finger inside Preferences");
+    let _ = host.build_scene(vp, 1.0, Some(true), 335 * ms);
+    let hand_pane = &host.presented_menu().expect("hand menu").panes[0];
+    let left_r = hand_pane.rows[1].1;
+    let left_pt = [left_r.x + left_r.width * 0.5, left_r.y + left_r.height * 0.5];
+    let _ = host.popup_touch(PointerSource::Touch { id: 5 }, PointerPhase::Down, left_pt, 360 * ms, 360 * ms);
+    let hand_up = host.popup_touch(PointerSource::Touch { id: 5 }, PointerPhase::Up, left_pt, 370 * ms, 370 * ms);
+    for a in hand_up.into_ui_actions() {
+        let ch = session.dispatch(a).unwrap();
+        rev += 1;
+        snap = Arc::new(snap.publish_session(&mut session, ch, rev));
+    }
+    assert_eq!(session.state().settings.drawing_hand, layer_ui::DrawingHand::Left);
+
+    Arc::make_mut(&mut Arc::make_mut(&mut snap).settings).settings.pen_seen = true;
+    host.update_snapshot(snap.clone(), 390 * ms);
+    let _ = host.build_scene(vp, 1.0, Some(true), 395 * ms);
+    let toggle_r = host.latest_layout().hits.iter().find_map(|(r, h)| {
+        host.latest_layout().parts.form_part(*h)
+            .filter(|p| p.item == crate::dialogs::DialogItem::Preference(layer_ui::PreferenceId::IgnoreFingersOnControls))
+            .map(|_| *r)
+    }).expect("IgnoreFingersOnControls switch");
+    let off = tap(&mut host, 6, [toggle_r.x + toggle_r.width * 0.5, toggle_r.y + toggle_r.height * 0.5], 420 * ms);
+    for a in off.into_ui_actions() {
+        let ch = session.dispatch(a).unwrap();
+        rev += 1;
+        snap = Arc::new(snap.publish_session(&mut session, ch, rev));
+    }
+    assert!(!session.state().settings.ignore_fingers_on_controls);
+    let ch = session.dispatch(UiAction::CloseSettings).unwrap();
+    rev += 1;
+    snap = Arc::new(snap.publish_session(&mut session, ch, rev));
+    Arc::make_mut(&mut Arc::make_mut(&mut snap).settings).settings.pen_seen = true;
+    host.update_snapshot(snap.clone(), 460 * ms);
+    let _ = host.build_scene(vp, 1.0, Some(true), 465 * ms);
+
+    let _ = tap(&mut host, 7, blend_pt, 500 * ms);
+    assert!(host.menu_live(), "ordinary button works again once Ignore fingers on buttons and panels is switched off");
+}
+
+#[test]
+fn palm_guarded_in_window_menu_text_commands_still_edit_focused_brush_size_but_guard_canvas() {
+    use ctk::{PalmTouch, PointerPhase, PointerSource};
+
+    let ms = 1_000_000u64;
+    let vp = [1440.0, 900.0];
+    let recent = PalmTouch { pen_recent: true, controls_ignored: false };
+    for platform in [Platform::Gtk, Platform::Windows] {
+        let mut session = test_session_with_preset(platform, [1440, 900], WorkspacePreset::Illustrator);
+        let mut host = WorkspaceHost::with_platform(platform);
+        let snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap, 0);
+        host.build_scene(vp, 1.0, Some(true), 1_000);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+
+        let readout = host.latest_layout().hits.iter().find_map(|(r, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((Panel::ToolSettings, PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("size"), .. })) => Some(*r),
+            _ => None,
+        }).expect("Brush size readout in ToolSettings");
+        let center = [readout.x + readout.width * 0.5, readout.y + readout.height * 0.5];
+        let _ = host.pointer_click(center, vp, 2 * ms);
+        assert!(host.text_input_active(), "{platform:?}: Brush size text editor active");
+        let _ = host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_RIGHT, utf8: String::new(), modifiers: KeyModifiers::default() }, 3 * ms);
+        let before = host.ime_state();
+        assert_eq!(before.anchor_byte, before.cursor_byte);
+        let expected_text = before.surrounding_text.clone();
+        assert!(!expected_text.is_empty());
+
+        let finger_menu = |host: &mut WorkspaceHost, menu: layer_ui::ApplicationMenu, command: CommandId, id: u64, t: u64, expect_text: bool| {
+            let btn = host.target_rect(TargetQuery::Menu(menu)).expect("menu button");
+            let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [btn.x + btn.width * 0.5, btn.y + btn.height * 0.5], vp, t);
+            let item_rect = host.active_menu_popup().expect("open menu").items.iter()
+                .find(|item| item.action == Some(UiAction::Invoke { command }))
+                .expect("menu command row").rect;
+            let pt = host.menu_row_center(item_rect);
+            let f = PointerSource::Touch { id };
+            let _ = host.popup_touch_with_palm(f, PointerPhase::Down, pt, [t + 2 * ms, t + 2 * ms], recent);
+            let out = host.popup_touch_with_palm(f, PointerPhase::Up, pt, [t + 10 * ms, t + 10 * ms], recent);
+            if expect_text {
+                assert!(host.text_input_active(), "{platform:?}: {command:?} lost text_input_active (focused={:?})", host.focused_a11y_node());
+            }
+            out
+        };
+
+        let sel = finger_menu(&mut host, layer_ui::ApplicationMenu::Select, CommandId::SelectAll, 1, 10 * ms, true);
+        assert!(sel.ui_actions().next().is_none(), "{platform:?}: Select All in focused text field must not emit canvas action");
+        let after = host.ime_state();
+        assert_eq!((after.anchor_byte.min(after.cursor_byte), after.anchor_byte.max(after.cursor_byte)), (0, expected_text.len() as u32),
+            "{platform:?}: guarded finger Select > Select All must still select focused Brush size text");
+
+        let cut = finger_menu(&mut host, layer_ui::ApplicationMenu::Edit, CommandId::Cut, 2, 40 * ms, true);
+        assert!(cut.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(ctk::Effect::WriteClipboardText(t)) if *t == expected_text)),
+            "{platform:?}: guarded finger Edit > Cut must still cut focused Brush size text: {:?}", cut.ops);
+
+        let paste = finger_menu(&mut host, layer_ui::ApplicationMenu::Edit, CommandId::PasteImage, 4, 55 * ms, true);
+        assert!(paste.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(ctk::Effect::ReadClipboardText(_)))),
+            "{platform:?}: guarded finger Edit > Paste must still paste into focused Brush size text: {:?}", paste.ops);
+
+        let _ = host.focus_canvas(70 * ms);
+        assert!(!host.text_input_active());
+        let canvas_sel = finger_menu(&mut host, layer_ui::ApplicationMenu::Select, CommandId::SelectAll, 3, 80 * ms, false);
+        for op in canvas_sel.ops {
+            match op {
+                AppOutputOp::Action(SessionCommand::Ui(a)) => { let _ = session.dispatch_user_action_with_guard(a, 0, false); }
+                AppOutputOp::Action(SessionCommand::PalmGuardedUi(a)) => { let _ = session.dispatch_user_action_with_guard(a, 0, true); }
+                _ => {}
+            }
+        }
+        assert!(!session.command(CommandId::Deselect).enabled, "{platform:?}: guarded finger Select > Select All outside text focus must not select canvas");
+    }
 }

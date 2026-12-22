@@ -295,7 +295,7 @@ pub use session::{ColorChipView, ColorEditTarget, ColorEditorDialogAction, Color
 pub use session::{FrequencySeparationAction, FrequencySeparationView, SimplifyPathsAction, SimplifyPathsView};
 pub use session::{DocumentSwitch, HdrView, LayerControls, PreparedWorkspace, ProofMode, StrokeLifecycle, UiSession, WorkspaceAccess, SelectionBrushOptions, SelectionMenu, SelectionAction, RefineKind, SelectionRefineView, SelectionDisplayOptions, MaskEditingView, SelectionTool, SelectionConstraint, SelectionOptions, SelectionMode};
 pub use settings::{
-    ChoicePresentation, DeviceClass, FingerDrawing, HostRequest, HostRequestKind, Platform,
+    ChoicePresentation, DeviceClass, DrawingHand, FingerDrawing, HostRequest, HostRequestKind, Platform,
     PreferenceAction,
     PreferenceGroup, PreferenceId, PreferenceKind, PreferencePage, PreferenceReset, PreferenceRow,
     PreferenceSearchResult, PreferenceValue, PreferencesState, PreferencesView, PreferencesNavigation, PreferencesRoute, PreferencesLayout, SavedAddedFolder, Settings, BROWSER_SETTINGS_KEY,
@@ -2257,14 +2257,27 @@ pub enum UiAction {
     },
     CloseSettings,
 }
+
 impl UiAction {
-    pub fn layer_edit(target: LayerEditTarget, action: Self) -> Self {
-        Self::LayerEdit { target, action: Box::new(action) }
+    pub fn layer_edit(target: LayerEditTarget, action: Self) -> Self { Self::LayerEdit { target, action: Box::new(action) } }
+    pub fn unscoped(&self) -> &Self { match self { Self::LayerEdit { action, .. } => action.unscoped(), other => other } }
+
+    pub fn opens_preferences(&self) -> bool {
+        match self.unscoped() {
+            Self::OpenSettings { .. } | Self::Invoke { command: CommandId::Settings }
+            | Self::Preferences { action: PreferenceAction::Reveal { .. } | PreferenceAction::Page { .. } | PreferenceAction::PageList } => true,
+            Self::Preferences { action: PreferenceAction::OpenResult { action, .. } } => Self::Preferences { action: (**action).clone() }.opens_preferences(),
+            Self::Control { input } => input.inner_action().is_some_and(Self::opens_preferences),
+            Self::Phone { action: PhoneAction::MenuActivate { action, .. } } => action.opens_preferences(),
+            _ => false,
+        }
     }
-    pub fn unscoped(&self) -> &Self {
-        match self {
-            Self::LayerEdit { action, .. } => action.unscoped(),
-            other => other,
+
+    pub fn is_layer_row_selection(&self) -> bool {
+        match self.unscoped() {
+            Self::SelectLayer { .. } | Self::Layer { action: LayerAction::Select { .. } | LayerAction::SelectRow { .. } | LayerAction::SelectContent { .. } } => true,
+            Self::Control { input } => input.inner_action().is_some_and(Self::is_layer_row_selection),
+            _ => false,
         }
     }
     pub fn same_control(&self, offered: &Self) -> bool {
