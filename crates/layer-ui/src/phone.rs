@@ -945,7 +945,7 @@ impl PhoneLayout {
     pub const SLIDER_WIDTH: f32 = 40.0;
     pub const SLIDER_PEEK: f32 = 20.0;
     pub const SLIDER_SLIDE_IN: f32 = 28.0;
-    pub const SLIDER_MAX_LENGTH: f32 = 192.0;
+    pub const SLIDER_MAX_LENGTH: f32 = 256.0;
     pub const SLIDER_MIN_LENGTH: f32 = 64.0;
     pub const SLIDER_GAP: f32 = 12.0;
     pub const SLIDER_EDGE_GAP: f32 = 8.0;
@@ -1883,7 +1883,7 @@ impl PhoneLayout {
         let sliders_peek = !landscape;
 
         let active_sliders = usize::from(bound_sliders[0]) + usize::from(bound_sliders[1]);
-        let min_slider_h = if active_sliders == 2 {
+        let min_slider_h = if active_sliders == 2 && !landscape {
             Self::SLIDER_MIN_LENGTH * 2.0 + Self::SLIDER_GAP
         } else {
             Self::SLIDER_MIN_LENGTH
@@ -1905,12 +1905,19 @@ impl PhoneLayout {
                 };
                 (x, x)
             };
+            let column_dx = match (landscape && active_sliders == 2, slider_edge) {
+                (false, _) => 0.0,
+                (true, Edge::Left) => Self::SLIDER_WIDTH + Self::SLIDER_GAP,
+                (true, _) => -(Self::SLIDER_WIDTH + Self::SLIDER_GAP),
+            };
+            let [size_dx, strength_dx] = if slider_edge == Edge::Left { [0.0, column_dx] } else { [column_dx, 0.0] };
+            let inner_x = active_x + column_dx;
             let clears_grid_horizontally = if grid.width <= 0.0 {
                 true
             } else if slider_edge == Edge::Left {
-                active_x + Self::SLIDER_WIDTH + Self::CAMERA_MARGIN <= grid.x
+                inner_x + Self::SLIDER_WIDTH + Self::CAMERA_MARGIN <= grid.x
             } else {
-                active_x >= grid.x + grid.width + Self::CAMERA_MARGIN
+                inner_x >= grid.x + grid.width + Self::CAMERA_MARGIN
             };
             let slider_side = usize::from(slider_edge == Edge::Right);
             let (v_top, v_bottom) = if !landscape {
@@ -1937,22 +1944,22 @@ impl PhoneLayout {
             if !horizontally_valid || avail_h < min_slider_h {
                 (Bounds::default(), Bounds::default(), Bounds::default(), Bounds::default(), 0.0)
             } else {
-                let slider_len = ((avail_h - Self::SLIDER_GAP) * 0.5)
+                let slider_len = if landscape { avail_h } else { (avail_h - Self::SLIDER_GAP) * 0.5 }
                     .floor()
                     .clamp(Self::SLIDER_MIN_LENGTH, Self::SLIDER_MAX_LENGTH);
                 if active_sliders == 2 {
-                    let pair_h = slider_len * 2.0 + Self::SLIDER_GAP;
+                    let pair_h = if landscape { slider_len } else { slider_len * 2.0 + Self::SLIDER_GAP };
                     let ideal_top = (h - pair_h) * 0.5;
                     let pair_top = ideal_top.clamp(v_top, v_bottom - pair_h);
-                    let size = Bounds { x: rest_x, y: pair_top, width: Self::SLIDER_WIDTH, height: slider_len };
+                    let size = Bounds { x: rest_x + size_dx, y: pair_top, width: Self::SLIDER_WIDTH, height: slider_len };
                     let strength = Bounds {
-                        x: rest_x,
-                        y: pair_top + slider_len + Self::SLIDER_GAP,
+                        x: rest_x + strength_dx,
+                        y: if landscape { pair_top } else { pair_top + slider_len + Self::SLIDER_GAP },
                         width: Self::SLIDER_WIDTH,
                         height: slider_len,
                     };
-                    let size_active = Bounds { x: active_x, ..size };
-                    let strength_active = Bounds { x: active_x, ..strength };
+                    let size_active = Bounds { x: active_x + size_dx, ..size };
+                    let strength_active = Bounds { x: active_x + strength_dx, ..strength };
                     (size, strength, size_active, strength_active, active_x - rest_x)
                 } else {
                     let ideal_top = (h - slider_len) * 0.5;
@@ -1990,18 +1997,16 @@ impl PhoneLayout {
                     height: (bottom - top).max(1.0),
                 }
             } else {
-                let active_rail = if size.height > 0.0 { size } else { strength };
+                let rails = || [size, strength].into_iter().filter(|rail| rail.height > 0.0);
                 let left = if swapped {
-                    if sliders_shown { (active_rail.x + active_rail.width).max(cl) } else { cl }
+                    rails().fold(cl, |left, rail| left.max(rail.x + rail.width))
                 } else {
                     (grid.x + grid.width).max(cl)
                 };
                 let right = if swapped {
                     (w - grid.x).max(cr)
-                } else if sliders_shown {
-                    (w - active_rail.x).max(cr)
                 } else {
-                    cr
+                    rails().fold(cr, |right, rail| right.max(w - rail.x))
                 };
                 let top = ct;
                 let bottom = (h - bottom_inset).max(top + 1.0);

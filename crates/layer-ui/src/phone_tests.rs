@@ -114,9 +114,10 @@ fn phone_grid_geometry_handles_portrait_landscape_swap_and_desktop_window_pill()
     assert_eq!(land.tiles[6], Bounds { x: 90., y: 12., width: 48., height: 48. });
     assert_eq!(land.slider_edge, Edge::Right);
     assert!(!land.sliders_peek);
-    assert_eq!(land.size.x, 796.);
-    assert_eq!(land.size_active.x, 796.);
-    assert!((land.size.height - 157.).abs() < 0.5);
+    assert_eq!(land.strength.x, 796.);
+    assert_eq!(land.size.x, land.strength.x - PhoneLayout::SLIDER_WIDTH - PhoneLayout::SLIDER_GAP);
+    assert_eq!(land.size_active.x, land.size.x);
+    assert_eq!(land.size.height, PhoneLayout::SLIDER_MAX_LENGTH);
 
     s.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }).unwrap();
     let swapped = s.phone_layout().unwrap();
@@ -654,6 +655,62 @@ fn phone_snapshot_projects_workspace_pager_and_notices_fit_clear_area() {
 }
 
 #[test]
+fn phone_sliders_stack_to_the_length_cap_in_portrait_and_sit_side_by_side_in_landscape() {
+    let step = PhoneLayout::SLIDER_WIDTH + PhoneLayout::SLIDER_GAP;
+    let mut portrait = phone_session_for(Platform::Android, WorkspacePreset::Painter, [390, 844]);
+    portrait.dispatch(phone_metrics([390, 844], [0., 32., 0., 0.], [0., 32., 0., 24.], [44.; 4], [0.; 4], false, 0.)).unwrap();
+    let p = portrait.phone_layout().unwrap();
+    assert_eq!(p.size.height, PhoneLayout::SLIDER_MAX_LENGTH);
+    assert_eq!(p.strength.height, PhoneLayout::SLIDER_MAX_LENGTH);
+    assert_eq!(p.strength.x, p.size.x);
+    assert_eq!(p.strength.y, p.size.y + p.size.height + PhoneLayout::SLIDER_GAP);
+
+    let mut land = phone_session_for(Platform::Android, WorkspacePreset::Painter, [844, 390]);
+    land.dispatch(phone_metrics([844, 390], [32., 0., 0., 0.], [32., 0., 0., 0.], [44.; 4], [0.; 4], false, 0.)).unwrap();
+    let viewport = [844., 390.];
+    let right = land.state.phone_presentation(viewport).unwrap();
+    assert_eq!(right.slider_edge, Edge::Right);
+    assert_eq!(right.strength.x, 844. - PhoneLayout::SLIDER_EDGE_GAP - PhoneLayout::SLIDER_WIDTH);
+    assert_eq!(right.size.x, right.strength.x - step);
+    assert_eq!((right.size.y, right.size.height), (right.strength.y, right.strength.height));
+    assert_eq!(right.size.height, PhoneLayout::SLIDER_MAX_LENGTH);
+    assert_eq!(right.size.y * 2. + right.size.height, 390.);
+    assert_eq!((right.size_active, right.strength_active), (right.size, right.strength));
+    assert_eq!(right.work_area.x + right.work_area.width, right.size.x);
+    assert_eq!(right.clear_area.x + right.clear_area.width, right.size.x);
+
+    land.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }).unwrap();
+    let left = land.state.phone_presentation(viewport).unwrap();
+    assert_eq!(left.slider_edge, Edge::Left);
+    assert_eq!(left.size.x, 32. + PhoneLayout::SLIDER_EDGE_GAP);
+    assert_eq!(left.strength.x, left.size.x + step);
+    assert_eq!((left.size.y, left.size.height), (left.strength.y, left.strength.height));
+    assert_eq!(left.work_area.x, left.strength.x + left.strength.width);
+    assert_eq!(left.clear_area.x, left.strength.x + left.strength.width);
+    assert!(left.work_area.x + left.work_area.width <= left.grid.x);
+
+    for bound in [[true, false], [false, true]] {
+        land.state.phone.bound_sliders = Some(bound);
+        let single = land.state.phone_presentation(viewport).unwrap();
+        let rail = if bound[0] { single.size } else { single.strength };
+        let other = if bound[0] { single.strength } else { single.size };
+        assert_eq!(rail.x, left.size.x);
+        assert_eq!(rail.height, PhoneLayout::SLIDER_MAX_LENGTH);
+        assert_eq!(other, Bounds::default());
+        assert_eq!(single.work_area.x, rail.x + rail.width);
+    }
+
+    land.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }).unwrap();
+    for bound in [[true, false], [false, true]] {
+        land.state.phone.bound_sliders = Some(bound);
+        let single = land.state.phone_presentation(viewport).unwrap();
+        let rail = if bound[0] { single.size } else { single.strength };
+        assert_eq!(rail.x, right.strength.x);
+        assert_eq!(single.work_area.x + single.work_area.width, rail.x);
+    }
+}
+
+#[test]
 fn phone_grid_deserializes_leniently_and_drops_illegal_or_unreadable_grids() {
     let base = WorkspacePreset::Painter.layout(Platform::Gtk);
     let mut future_tiles = serde_json::to_value(&base).unwrap();
@@ -707,7 +764,7 @@ fn phone_safe_area_and_short_windows_prevent_unsafe_or_overlapping_rails() {
     assert!(p.size_active.x >= p.grid.x + p.grid.width + PhoneLayout::CAMERA_MARGIN - 0.5);
     assert!(p.strength.y + p.strength.height <= 320. - PhoneLayout::SIDE_MARGIN + 0.5);
 
-    let short_land = phone_session_for(Platform::Android, WorkspacePreset::Painter, [800, 140]);
+    let short_land = phone_session_for(Platform::Android, WorkspacePreset::Painter, [800, 80]);
     let lp = short_land.phone_layout().unwrap();
     assert_eq!(lp.size, Bounds::default());
     assert_eq!(lp.strength, Bounds::default());

@@ -1839,7 +1839,7 @@ mod tests {
 
         let vpf = [844.0f32, 390.0];
         let scale = 2.0f32;
-        let sample_px = [1609.0f32, 282.0];
+        let sample_px = [1505.0f32, 427.0];
         let sample_dp = [sample_px[0] / scale, sample_px[1] / scale];
 
         let build = |choice: u32| {

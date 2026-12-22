@@ -122,10 +122,10 @@ layout. Content and toolbar panels use the same phone sheet path.
 
 ## Edge sliders
 
-- **Size and Strength.** Size sits above Strength with a 12 px gap
-  (`SLIDER_GAP`), centered vertically on the edge. Each slider is 40 px wide
-  (`SLIDER_WIDTH`) and clamped to 64–192 px long (`SLIDER_MIN_LENGTH` to
-  `SLIDER_MAX_LENGTH`, with no −/+ fallback). Size keeps its wedge, Strength
+- **Size and Strength.** Each slider is 40 px wide (`SLIDER_WIDTH`) and clamped
+  to 64–256 px long (`SLIDER_MIN_LENGTH` to `SLIDER_MAX_LENGTH`, with no −/+
+  fallback). Portrait stacks Size above Strength with a 12 px gap
+  (`SLIDER_GAP`), centered vertically on the edge. Size keeps its wedge, Strength
   its fading bar, and both keep the gray thumb. Edge sliders have no glass
   surround in any state (docked, popped out or dragging) and draw a subtle
   two-tone channel for contrast on any artwork.
@@ -141,7 +141,11 @@ layout. Content and toolbar panels use the same phone sheet path.
   Sliders stand on the short edge across from the grid (right edge, or left
   edge after Swap Sides), 8 px from the edge (`SLIDER_EDGE_GAP`), fully on
   screen and stationary, with no glass surround in any state and the same
-  floating glass brush preview card while dragging.
+  floating glass brush preview card while dragging. Size and Strength stand
+  side by side, Size on the left and Strength on the right, a 12 px gap apart,
+  each as long as the height between the top and bottom margins allows up to
+  the cap and centered vertically. A lone slider takes the column nearest the
+  edge. The canvas area ends at the inner column.
 - **Hit targets and drag.** Any press on the rail or thumb grabs at
   once and drags relative from the press (visible rail and 48 × 48 px touch
   target around the thumb for touch, or the drawn rail and thumb for pen and

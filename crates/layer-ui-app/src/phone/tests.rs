@@ -705,6 +705,7 @@ fn retained_phone_sheets_menu_slide_and_name_bar_fade_do_not_rebuild_and_bound_d
 
     let elev = &layer_ui_kit::CAPY_METRICS.elevation;
     let pad = layer_ui_kit::CAPY_METRICS.dirty_expand_pad + 2.0;
+    let sliders_band_width = 120.0 + PhoneLayout::SLIDER_WIDTH + PhoneLayout::SLIDER_GAP;
 
     let mut ls = PhoneHarness::new(Platform::Android, [844.0, 422.0], 1.0, WorkspacePreset::Illustrator);
     ls.host.set_reduced_motion(false);
@@ -733,8 +734,8 @@ fn retained_phone_sheets_menu_slide_and_name_bar_fade_do_not_rebuild_and_bound_d
         let moved_union = prev_sheet.union(cur_sheet).intersect(vp_ls);
         let allowed = elev.shadow_bounds(prev_sheet.union(cur_sheet), false).expand(pad).intersect(vp_ls);
         let sliders_band = match ls.layout().slider_edge {
-            layer_ui::Edge::Right => ctk_scene::Rect::new(ls.viewport[0] - 120.0, 0.0, 120.0, ls.viewport[1]),
-            _ => ctk_scene::Rect::new(0.0, 0.0, 120.0, ls.viewport[1]),
+            layer_ui::Edge::Right => ctk_scene::Rect::new(ls.viewport[0] - sliders_band_width, 0.0, sliders_band_width, ls.viewport[1]),
+            _ => ctk_scene::Rect::new(0.0, 0.0, sliders_band_width, ls.viewport[1]),
         };
         if moved && !moved_union.is_empty() {
             open_frames += 1;
@@ -756,8 +757,8 @@ fn retained_phone_sheets_menu_slide_and_name_bar_fade_do_not_rebuild_and_bound_d
     let settled_open = ls.frame();
     let mut prev_close = sheet_glass_rect(&settled_open, ls_open_size).expect("settled landscape Brushes glass");
     let sliders_band = match ls.layout().slider_edge {
-        layer_ui::Edge::Right => ctk_scene::Rect::new(ls.viewport[0] - 120.0, 0.0, 120.0, ls.viewport[1]),
-        _ => ctk_scene::Rect::new(0.0, 0.0, 120.0, ls.viewport[1]),
+        layer_ui::Edge::Right => ctk_scene::Rect::new(ls.viewport[0] - sliders_band_width, 0.0, sliders_band_width, ls.viewport[1]),
+        _ => ctk_scene::Rect::new(0.0, 0.0, sliders_band_width, ls.viewport[1]),
     };
     ls.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
     let first_close = ls.frame();
@@ -4980,10 +4981,11 @@ fn steer13b_android_exclusions_reflect_first_scene_live_insets_before_metrics() 
         .filter(|r| r.x > 422.0)
         .map(|r| r.y)
         .fold(f32::INFINITY, f32::min);
-    assert_eq!(land_size.y, 32.0, "landscape Size rail starts at y=32");
+    let rails_top = (h.viewport[1] - PhoneLayout::SLIDER_MAX_LENGTH) * 0.5;
+    assert_eq!(land_size.y, rails_top, "landscape Size rail is centred at its length cap");
     assert_eq!(
-        land_right_min_y, 32.0,
-        "landscape first scene right exclusion must start at y=32 before Metrics, got {land_right_min_y} ({land_first_ex:?})"
+        land_right_min_y, rails_top,
+        "landscape first scene right exclusion must start at the rails before Metrics, got {land_right_min_y} ({land_first_ex:?})"
     );
     for action in land_first.actions {
         h.session.dispatch(action).unwrap();
