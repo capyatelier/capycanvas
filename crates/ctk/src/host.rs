@@ -495,8 +495,8 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
                     had_effects = true;
                 }
                 UpdateOp::Focus(node) => {
-                    if components.focused_node() != Some(*node) {
-                        components.set_focus(Some(*node));
+                    if components.focused_node() != Some(*node) && components.set_focus(Some(*node)) {
+                        out.needs_rebuild = true;
                     }
                     had_focus = true;
                 }

@@ -1148,7 +1148,7 @@ impl<C: Component> Components<C> {
         }
         if let Some(node) = self.mounted_focus.take_if(|node| self.focus.contains_entry(*node)) {
             let modality = self.focus.modality();
-            self.update_focus(Some(node), modality);
+            self.reconcile_repaint |= self.update_focus(Some(node), modality);
             let takes_text = self.focus.focused_entry().is_some_and(|entry| entry.takes_text);
             self.focus.set_focused_takes_text(takes_text);
         }
@@ -1473,7 +1473,8 @@ impl<C: Component> Components<C> {
             self.focus_owners
                 .entry(node)
                 .or_insert_with(|| (key.clone(), key.clone()));
-            let (_, mut lost) = self.transition_focus(ctx, Some(node), modality);
+            let (moved, mut lost) = self.transition_focus(ctx, Some(node), modality);
+            lost.rebuild |= moved;
             if resp.ime_changed {
                 self.focus.set_focused_takes_text(true);
             }

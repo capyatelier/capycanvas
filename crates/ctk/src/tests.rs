@@ -2865,6 +2865,67 @@ fn pointer_press_rebuilds_only_interactive_component() {
 }
 
 #[test]
+fn every_focus_change_schedules_the_frame_that_draws_it() {
+    use accesskit::NodeId;
+    use std::{cell::Cell, rc::Rc};
+    struct Field { shown: Rc<Cell<bool>> }
+    impl crate::Component for Field {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            out.declare(Rect::new(0.0, 0.0, 40.0, 40.0)).fill(ctk_scene::Color::WHITE).finish();
+            if self.shown.get() && let Some(mount) = out.mount_id(&1) {
+                for node in [30, 31, 32] {
+                    out.register_focus(crate::FocusEntry { node: NodeId(node), mount, part_key: node, scope: crate::FocusScopeId::ROOT,
+                        takes_text: true, takes_space: false, scroll_reveal: None });
+                }
+            }
+        }
+        fn handle(&mut self, _: &mut (), _: Option<&crate::RoutedHit<u8, u8>>, _: Rect, input: crate::ComponentInput<'_, u8, u8>) -> crate::Update<()> {
+            match input {
+                crate::ComponentInput::Key(..) => crate::Update::consumed().with_focus(NodeId(32)),
+                _ => crate::Update::ignored(),
+            }
+        }
+    }
+    let shown = Rc::new(Cell::new(false));
+    let mut comps = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(Field { shown: shown.clone() });
+    let build = |comps: &mut crate::Components<Field>| {
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&(), [200.0, 100.0], 1.0, &mut assembly.splice_target());
+    };
+    build(&mut comps);
+    comps.focus_when_mounted(NodeId(30));
+    build(&mut comps);
+    assert_eq!(comps.focused_node(), None);
+    assert!(!comps.has_active_transitions(), "a focus waiting for its control asks for no frame");
+    shown.set(true);
+    comps.push(Field { shown: shown.clone() });
+    build(&mut comps);
+    assert_eq!(comps.focused_node(), Some(NodeId(30)), "the focus lands in the frame that mounts its control");
+    assert!(comps.has_active_transitions(), "that frame painted the control unfocused, so one more frame must follow");
+    build(&mut comps);
+    assert!(!comps.has_active_transitions(), "the next frame draws the focus and settles");
+    let mut shell: crate::WindowShell<(), (), u8, u8> = crate::WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let mut moved = crate::WindowOutcome::default();
+    shell.apply_update(&mut comps, crate::Update::<()>::consumed().with_focus(NodeId(31)), &mut moved);
+    assert_eq!(comps.focused_node(), Some(NodeId(31)));
+    assert!(moved.needs_rebuild, "moving focus to a sibling control of the same owner must redraw both rings");
+    let mut stayed = crate::WindowOutcome::default();
+    shell.apply_update(&mut comps, crate::Update::<()>::consumed().with_focus(NodeId(31)), &mut stayed);
+    assert!(!stayed.needs_rebuild, "focusing the focused control asks for no frame");
+    let down = crate::KeyPress { keysym: crate::text_edit::KEYSYM_DOWN, utf8: String::new(), modifiers: Default::default() };
+    let routed = comps.route_input(&1, &mut (), None, Rect::ZERO, crate::ComponentInput::Key(&down, crate::KeyPhase::Down(None)));
+    assert_eq!(comps.focused_node(), Some(NodeId(32)));
+    assert!(routed.rebuild, "a key that moves focus inside its owner must redraw both rings");
+}
+
+#[test]
 fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
     use accesskit::{Action, ActionRequest, Node, NodeId, Role};
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
