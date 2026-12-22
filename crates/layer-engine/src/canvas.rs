@@ -1254,6 +1254,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             point.pressure = 1.0;
             hover.set_space(self.document().composition().color.space);
             hover.set_barrel_twist(event.flags.contains(SampleFlags::BARREL_TWIST));
+            const HOVER_HEADING_LEASH_SURFACE_PX: f32 = 16.0;
+            let [a, b, c, d, _, _] = self.transforms.back().unwrap().surface_to_document;
+            hover.set_hover_heading_leash(HOVER_HEADING_LEASH_SURFACE_PX * a.hypot(b).max(c.hypot(d)));
             let brush = self.input_brush(&event);
             hover.cursor_seed(self.document().next_stroke_id(), &brush);
             hover.cursor_contacts(point, &brush)
