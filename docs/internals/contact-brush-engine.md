@@ -321,8 +321,9 @@ other contact evaluates each dab's flags. Aggregate and ordered deposition share
 contact loop, selected by the existing batch marker. They compile separate
 variants so ordered compositing does not increase the fast path's register
 requirements. The small-contact antialiasing variant also remains separate. Dry
-kernels for other blend modes have one module per contact family and blend,
-without aggregate or small-contact variants.
+kernels for other blend modes have the same contact variants except the
+aggregate ones; contact flags outside the variant set use one module that
+evaluates every feature.
 
 Inside the contact loop, erasing multiplies the paint by the contact's
 transparency and every other mode deposits through the blend. The loop computes

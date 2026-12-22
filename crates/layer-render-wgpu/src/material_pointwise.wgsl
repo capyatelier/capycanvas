@@ -29,7 +29,7 @@ fn pointwise_paint_fragment(fragment_position:vec4<f32>)->MaterialOutput {
         && !grouped && deposit_unchanged(result,background,dabs[range.x].color.rgb) {
         return MaterialOutput(result,vec4<f32>(0.0),vec4<f32>(0.0));
     }
-    if !grouped && contact_uniform() && MATERIAL_NORMAL_BLEND && !bristles_enabled() && stroke_coverage >= 1.0 {
+    if !grouped && contact_uniform() && !bristles_enabled() && stroke_coverage >= 1.0 {
         return MaterialOutput(result, vec4<f32>(stroke_coverage, 0.0, 0.0, 1.0), vec4<f32>(0.0));
     }
     if MATERIAL_OPERATION == OP_DEPOSIT && grouped && style.material_a.w>0.5

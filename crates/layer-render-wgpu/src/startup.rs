@@ -464,7 +464,8 @@ impl ShaderBrushKey {
             paint,
             erase,
             blend: style.rendering.blend_mode,
-            dry_material: dry_material::contact_flags(style.contact) | if style.rendering.accumulation == BrushAccumulation::Uniform { 128 } else { 0 },
+            dry_material: dry_material::contact_flags(style.contact) | if style.rendering.accumulation == BrushAccumulation::Uniform { 128 } else { 0 }
+                | if dry_material::dry_flow(&style) { dry_material::COMPLETION } else { 0 },
             blender: if style.execution == BrushExecution::Smudge { destination_material::blender(&style) } else { destination_material::PLAIN },
             reach: if style.is_stamp() { dry_material::Reach::NONE } else { dry_material::Reach::of(brush) },
             second: (style.second_tip.as_ref().map_or(0, |second| second.mode as u8), crate::stamp::second_tip_assets(&style).to_vec()),
@@ -1364,6 +1365,20 @@ mod tests {
         let batches = [crate::test_support::dab_batch(document.drawing_target().unwrap(), style, damage)];
         let packet = layer_render::FramePacket { dab_batches: &batches, ..crate::test_support::packet(document.scene(), [128; 2]) };
         assert!(renderer.raster_dependencies_ready(packet, None), "the prepared brush pipelines and paper serve the changed opacity");
+        let mut renderer = crate::test_support::staged_renderer(&reference, color);
+        renderer.shader_idle(false, false);
+        let mut blended = layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
+        (blended.rendering.blend_mode, blended.rendering.accumulation) = (layer_core::BrushBlendMode::Multiply, BrushAccumulation::Max);
+        renderer.prepare_startup(&document, &blended, false).unwrap();
+        crate::test_support::wait_startup(&mut renderer, deadline, |progress| progress.brush_ready, format_args!("Pencil Multiply Max"));
+        blended.rendering.accumulation = BrushAccumulation::Flow;
+        assert!(renderer.startup_needs_update(&document, &blended, false), "Flow needs the completion kernels Max never prepares");
+        renderer.prepare_startup(&document, &blended, false).unwrap();
+        crate::test_support::wait_startup(&mut renderer, deadline, |progress| progress.brush_ready, format_args!("Pencil Multiply Flow"));
+        let fine = layer_render::Dab { center: layer_core::Point { x: 6., y: 6. }, radii: [3.; 2], previous: [3., 3., 1., 0.], ..crate::layer_tests::dab([0.2, 0.3, 0.4, 1.]) };
+        let batches = [crate::test_support::dab_batch(document.drawing_target().unwrap(), brush_style(&document, &blended, StrokeTool::Brush), damage)];
+        let packet = layer_render::FramePacket { dabs: &[fine], dab_batches: &batches, ..crate::test_support::packet(document.scene(), [128; 2]) };
+        assert!(renderer.raster_dependencies_ready(packet, None), "the first fine Flow stroke is ready after preparation");
     }
     #[test]
     fn a_failed_paper_preparation_keeps_the_staged_startup() {

@@ -72,8 +72,8 @@ paint, fill draws and region kernels in that Background order. Context and start
 key changes replace queued warming; renderer replacement resends the context.
 Warming does not hold startup completion. Context-warming errors surface when
 the same recipe is required by a tool. A brush with another blend
-mode prepares one commit and one prediction kernel for its contact family and
-blend, with no tip-size or single-pigment variants. Web's
+mode prepares the commit and prediction kernels of its contact variants and
+blend, with no single-pigment variants. Web's
 `--tip-resize-readiness` checks that a Pencil resized from 4 to 300 px after an
 idle pause needs no compilation.
 
