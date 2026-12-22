@@ -2627,7 +2627,8 @@ impl WorkspaceHost {
             return merge_snapped_outcome(snapped, out);
         }
         let lead_inset = if chrome.rtl { chrome.insets.safe_area.right } else { chrome.insets.safe_area.left };
-        match self.edge_back.pointer(&event, self.gallery_edge_back_enabled(), chrome.rtl, lead_inset) {
+        let edge_back_event = event.with_phase(event.phase).with_policy(self.components.gesture_policy());
+        match self.edge_back.pointer(&edge_back_event, self.gallery_edge_back_enabled(), chrome.rtl, lead_inset) {
             ctk::EdgeBackStep::Claimed => {
                 let mut win = WindowOutcome { consumed: true, ..Default::default() };
                 let node = self.components.focused_node();
@@ -3170,6 +3171,15 @@ mod edge_back_tests {
         let tap_up = host.dispatch_pointer(touch(PointerPhase::Up, [20.0, tile_y], 30 * MS));
         assert!(!has_leave(&tap_up));
         assert!(has_open(&tap_up, &drawing_id));
+
+        for (slop, opens) in [(8.0, false), (16.0, true)] {
+            let (mut host, drawing_id) = folder_host(stack.clone(), false, false);
+            host.set_gesture_policy(ctk::GesturePolicy { slop, ..ctk::GesturePolicy::logical(1.0) });
+            let _ = host.dispatch_pointer(touch(PointerPhase::Down, [14.0, tile_y], 10 * MS));
+            let _ = host.dispatch_pointer(touch(PointerPhase::Move, [21.0, tile_y], 26 * MS));
+            let flick_up = host.dispatch_pointer(touch(PointerPhase::Up, [21.0, tile_y], 34 * MS));
+            assert!(!has_leave(&flick_up) && has_open(&flick_up, &drawing_id) == opens, "7 pt inward under a {slop} pt slop");
+        }
 
         let (mut host, _) = folder_host(stack.clone(), false, false);
         let _ = host.dispatch_pointer(touch(PointerPhase::Down, [14.0, tile_y], 10 * MS));

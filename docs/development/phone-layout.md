@@ -377,7 +377,9 @@ painting.
 
 On every phone, an edge swipe from either side edge goes back to the gallery,
 except when starting over a control that takes the swipe: the edge sliders'
-visible rails/thumbs or the tile grid.
+visible rails/thumbs or the tile grid. An edge touch that first moves mostly
+vertically or outward, or rests for the long-press time before moving inward,
+stays with what is under it.
 
 - **Android.** System Back already scrubs the drawing into its gallery tile
   (`handle_back_gesture`). `PhoneLayout::android_exclusion_rects` claims only
@@ -519,9 +521,10 @@ tier frame rates. Verify these on real devices:
 
 - **Cutouts, corners and safe areas:** no grid tile or sheet content sits under
   a cutout, Dynamic Island or home indicator.
-- **Edge Back and Android exclusions:** slider drags and grid swipes never
-  trigger Back; Back from either edge outside those controls scrubs to the
-  gallery with system bars both hidden and shown.
+- **Edge Back and Android exclusions:** slider drags, grid swipes, vertical
+  strokes and presses held at the edge never trigger Back; Back from either
+  edge outside those controls scrubs to the gallery with system bars both
+  hidden and shown.
 - **Edge sliders over artwork:** the two-tone channel without glass stays
   legible both docked and popped out over light, dark and mid-grey artwork in
   light, dark and high-contrast themes.

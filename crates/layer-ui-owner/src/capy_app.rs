@@ -1679,7 +1679,7 @@ impl CtkApp for CapyCtkApp {
     }
 
     fn editor_edge_back(&self) -> Option<ctk_runtime::EditorEdgeBack> {
-        self.host.editor_edge_back().map(|(insets, blocked)| ctk_runtime::EditorEdgeBack { insets, blocked })
+        self.host.editor_edge_back().map(|(insets, blocked)| ctk_runtime::EditorEdgeBack { insets, blocked, policy: self.host.gesture_policy() })
     }
 
     fn system_bars(&self) -> Option<ctk_runtime::SystemBars> {

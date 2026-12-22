@@ -553,10 +553,11 @@ impl ShellOwned {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EditorEdgeBack {
     pub insets: [f32; 2],
     pub blocked: Vec<ctk_scene::Rect>,
+    pub policy: ctk::GesturePolicy,
 }
 
 #[derive(Clone, Debug, Default)]

@@ -959,7 +959,7 @@ impl InputRouter {
         viewport: [f32; 2],
     ) -> bool {
         self.edge_back.reset();
-        let event = Self::edge_back_event(id, PointerPhase::Down, pos, viewport, time);
+        let event = Self::edge_back_event(id, PointerPhase::Down, pos, viewport, time).with_policy(cfg.policy);
         let step = self
             .edge_back
             .pointer_both_edges(&event, true, cfg.insets, |p| cfg.blocked.iter().any(|r| r.contains(p)));
@@ -4253,7 +4253,7 @@ mod tests {
     #[test]
     fn editor_edge_back_commits_and_cancels_from_both_bare_edges_without_touching_content() {
         let viewport = [390.0, 844.0];
-        let cfg = crate::state::EditorEdgeBack { insets: [0.0, 0.0], blocked: Vec::new() };
+        let cfg = crate::state::EditorEdgeBack { insets: [0.0, 0.0], blocked: Vec::new(), policy: ctk::GesturePolicy::logical(1.0) };
         for (start, claim, commit) in [
             ([2.0, 400.0], [20.0, 400.0], [80.0, 400.0]),
             ([388.0, 400.0], [370.0, 400.0], [310.0, 400.0]),
@@ -4289,24 +4289,30 @@ mod tests {
             assert_eq!(phases[3], BackGesturePhase::Committed);
 
             let short = if start[0] < 100.0 { [24.0, 400.0] } else { [366.0, 400.0] };
-            for (index, (phase, pos)) in [
-                (PointerPhase::Down, start),
-                (PointerPhase::Move, claim),
-                (PointerPhase::Move, short),
-                (PointerPhase::Up, short),
-            ].into_iter().enumerate() {
-                let ns = 1_000_000_000 + (index as u64 + 1) * 500_000_000;
-                let actions = f.send(RouterInput::Touch {
-                    scale: 2.0,
-                    contacts: vec![TouchInput {
-                        slot: 2,
-                        phase,
-                        position_logical: Some(pos),
-                        press_grant: None,
-                        time: InputTimestamp::same(ns),
-                    }],
-                });
-                content_touches.extend(content(&actions));
+            for (slot, base_ns, step_ns, touches) in [(2, 1_000_000_000, 500_000_000, &mut Vec::new()), (3, 4_000_000_000, 16_000_000, &mut content_touches)] {
+                for (index, (phase, pos)) in [
+                    (PointerPhase::Down, start),
+                    (PointerPhase::Move, claim),
+                    (PointerPhase::Move, short),
+                    (PointerPhase::Up, short),
+                ].into_iter().enumerate() {
+                    let ns = base_ns + index as u64 * step_ns + if phase == PointerPhase::Up { 41_000_000 } else { 0 };
+                    let actions = f.send(RouterInput::Touch {
+                        scale: 2.0,
+                        contacts: vec![TouchInput {
+                            slot,
+                            phase,
+                            position_logical: Some(pos),
+                            press_grant: None,
+                            time: InputTimestamp::same(ns),
+                        }],
+                    });
+                    touches.extend(content(&actions));
+                }
+                if slot == 2 {
+                    assert!(touches.first().is_some_and(|touch| touch.phase == PointerPhase::Down && touch.time.event_ns == base_ns) && back_gestures(&f.ui_rx).is_empty(),
+                        "a contact held past the long-press time before it moves goes to the canvas: {touches:?}");
+                }
             }
             assert!(content_touches.is_empty());
             let cancel_phases = back_gestures(&f.ui_rx);
@@ -4323,7 +4329,7 @@ mod tests {
     fn editor_edge_back_yields_for_blocked_rects_pen_diagonal_and_tap() {
         let viewport = [390.0, 844.0];
         let slider = Rect::new(0.0, 200.0, 44.0, 200.0);
-        let cfg = crate::state::EditorEdgeBack { insets: [0.0, 0.0], blocked: vec![slider] };
+        let cfg = crate::state::EditorEdgeBack { insets: [0.0, 0.0], blocked: vec![slider], policy: ctk::GesturePolicy::logical(1.0) };
 
         let mut f = RouterFixture::new();
         present_phone_editor(&f.shared, 1, viewport, Some(cfg.clone()));
@@ -4412,7 +4418,7 @@ mod tests {
     #[test]
     fn editor_edge_back_handles_second_touch_and_active_strokes() {
         let viewport = [390.0, 844.0];
-        let cfg = crate::state::EditorEdgeBack { insets: [0.0, 0.0], blocked: Vec::new() };
+        let cfg = crate::state::EditorEdgeBack { insets: [0.0, 0.0], blocked: Vec::new(), policy: ctk::GesturePolicy::logical(1.0) };
 
         let mut f_armed = RouterFixture::new();
         present_phone_editor(&f_armed.shared, 1, viewport, Some(cfg.clone()));

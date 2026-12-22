@@ -269,7 +269,7 @@ frame rates. On a physical iPhone:
 - no grid tile or sheet content sits under the Dynamic Island, notch or home
   indicator;
 - edge Back from either side edge scrubs to the gallery except over the edge
-  sliders or the tile grid;
+  sliders or the tile grid, or after a vertical start or a long press;
 - edge slider drags and grid swipes never trigger unintended edge Back, home
   or Control Center gestures on the first swipe;
 - turning the phone keeps the artwork locked to the glass with no spin or flash

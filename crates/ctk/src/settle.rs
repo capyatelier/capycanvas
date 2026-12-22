@@ -769,7 +769,8 @@ impl EdgeReveal {
 }
 
 const EDGE_BACK_WIDTH: f32 = 28.0;
-const EDGE_BACK_SLOP: f32 = 12.0;
+const EDGE_BACK_PICKUP: f32 = 0.75;
+const EDGE_BACK_FLICK_DISTANCE: f32 = 12.0;
 const EDGE_BACK_COMMIT: f32 = 56.0;
 const EDGE_BACK_FLING_VELOCITY: f32 = 300.0;
 
@@ -787,7 +788,7 @@ pub enum EdgeBackStep {
 enum EdgeBackState {
     #[default]
     Idle,
-    Armed { id: u64, origin: [f32; 2], rtl: bool, velocity: DragVelocity<1> },
+    Armed { id: u64, origin: [f32; 2], rtl: bool, velocity: DragVelocity<1>, pickup: f32, until_ns: u64 },
     Claimed { id: u64, origin: [f32; 2], rtl: bool, velocity: DragVelocity<1> },
 }
 
@@ -881,6 +882,8 @@ impl EdgeBackTrack {
                         origin: event.pos,
                         rtl,
                         velocity: DragVelocity::start([event.pos[0]], event.device_ns),
+                        pickup: event.policy.slop * EDGE_BACK_PICKUP,
+                        until_ns: event.device_ns.saturating_add(event.policy.hold_ns()),
                     };
                     EdgeBackStep::Tracking
                 } else {
@@ -892,22 +895,18 @@ impl EdgeBackTrack {
                 EdgeBackState::Armed { id: tracked, .. } | EdgeBackState::Claimed { id: tracked, .. } if tracked != id => {
                     EdgeBackStep::Ignored
                 }
-                EdgeBackState::Armed { id, origin, rtl, mut velocity } => {
-                    if !enabled {
-                        self.state = EdgeBackState::Idle;
-                        return EdgeBackStep::Ignored;
-                    }
+                EdgeBackState::Armed { id, origin, rtl, mut velocity, pickup, until_ns } => {
                     velocity.move_to([event.pos[0]], event.device_ns);
                     let inward = if rtl { origin[0] - event.pos[0] } else { event.pos[0] - origin[0] };
                     let dy = (event.pos[1] - origin[1]).abs();
-                    if inward >= EDGE_BACK_SLOP && inward > dy * 1.2 {
-                        self.state = EdgeBackState::Claimed { id, origin, rtl, velocity };
-                        EdgeBackStep::Claimed
-                    } else if dy >= EDGE_BACK_SLOP || inward <= -EDGE_BACK_SLOP {
+                    if !enabled || event.device_ns > until_ns || (dy > inward.abs() && dy > pickup) || inward < -pickup {
                         self.state = EdgeBackState::Idle;
                         EdgeBackStep::Ignored
+                    } else if inward > dy && inward > pickup {
+                        self.state = EdgeBackState::Claimed { id, origin, rtl, velocity };
+                        EdgeBackStep::Claimed
                     } else {
-                        self.state = EdgeBackState::Armed { id, origin, rtl, velocity };
+                        self.state = EdgeBackState::Armed { id, origin, rtl, velocity, pickup, until_ns };
                         EdgeBackStep::Tracking
                     }
                 }
@@ -930,7 +929,7 @@ impl EdgeBackTrack {
                     self.state = EdgeBackState::Idle;
                     let inward = if rtl { origin[0] - event.pos[0] } else { event.pos[0] - origin[0] };
                     let speed = velocity.velocity_at(event.device_ns)[0] * if rtl { -1.0 } else { 1.0 };
-                    let committed = enabled && (inward >= EDGE_BACK_COMMIT || (inward >= EDGE_BACK_SLOP && speed >= EDGE_BACK_FLING_VELOCITY));
+                    let committed = enabled && (inward >= EDGE_BACK_COMMIT || (inward >= EDGE_BACK_FLICK_DISTANCE && speed >= EDGE_BACK_FLING_VELOCITY));
                     if committed { EdgeBackStep::Committed } else { EdgeBackStep::Cancelled }
                 }
             },
@@ -1361,6 +1360,50 @@ mod tests {
         assert_eq!(track.pointer(&mouse(crate::PointerPhase::Down, [10.0, 300.0], 500 * MS), true, false, 0.0), EdgeBackStep::Ignored);
         assert_eq!(track.pointer(&mouse(crate::PointerPhase::Move, [90.0, 300.0], 516 * MS), true, false, 0.0), EdgeBackStep::Ignored);
         assert_eq!(track.pointer(&mouse(crate::PointerPhase::Up, [90.0, 300.0], 532 * MS), true, false, 0.0), EdgeBackStep::Ignored);
+        edge_back_arbitrates_like_systemui(false);
+    }
+
+    fn edge_back_arbitrates_like_systemui(both_edges: bool) {
+        use EdgeBackStep::{Cancelled, Claimed, Committed, Dragging, Ignored, Tracking};
+        let default = crate::GesturePolicy::logical(1.0);
+        let wide = crate::GesturePolicy { slop: 16.0, hold_ms: 250, ..default };
+        let hold = default.hold_ns();
+        type Case = (&'static str, crate::GesturePolicy, Vec<(f32, f32, u64)>, Vec<EdgeBackStep>);
+        let cases: [Case; 15] = [
+            ("6 pt stays pending", default, vec![(0.0, 0.0, 0), (6.0, 0.0, 16 * MS), (6.0, 0.0, 32 * MS)], vec![Tracking, Tracking, Ignored]),
+            ("7 pt past 6.5 claims but cannot commit", default, vec![(0.0, 0.0, 0), (7.0, 6.5, 8 * MS), (7.0, 6.5, 16 * MS)], vec![Tracking, Claimed, Cancelled]),
+            ("equal axes stay pending", default, vec![(0.0, 0.0, 0), (7.0, 7.0, 16 * MS), (7.0, 7.0, 32 * MS)], vec![Tracking, Tracking, Ignored]),
+            ("vertical wins for good", default, vec![(0.0, 0.0, 0), (6.5, 7.0, 16 * MS), (40.0, 7.0, 32 * MS), (80.0, 7.0, 48 * MS)], vec![Tracking, Ignored, Ignored, Ignored]),
+            ("outward past 6 declines", default, vec![(0.0, 0.0, 0), (-6.0, 0.0, 16 * MS), (-7.0, 0.0, 24 * MS), (30.0, 0.0, 32 * MS), (30.0, 0.0, 40 * MS)], vec![Tracking, Tracking, Ignored, Ignored, Ignored]),
+            ("a wider slop picks up later", wide, vec![(0.0, 0.0, 0), (12.0, 0.0, 16 * MS), (13.0, 0.0, 24 * MS), (13.0, 0.0, 65 * MS)], vec![Tracking, Tracking, Claimed, Cancelled]),
+            ("a claim at the hold time", default, vec![(0.0, 0.0, 0), (7.0, 0.0, hold), (7.0, 0.0, hold + MS)], vec![Tracking, Claimed, Cancelled]),
+            ("no claim 1 ns after it", default, vec![(0.0, 0.0, 0), (7.0, 0.0, hold + 1), (60.0, 0.0, hold + MS), (60.0, 0.0, hold + 2 * MS)], vec![Tracking, Ignored, Ignored, Ignored]),
+            ("the chosen hold time", wide, vec![(0.0, 0.0, 0), (13.0, 0.0, 250 * MS + 1), (13.0, 0.0, 251 * MS)], vec![Tracking, Ignored, Ignored]),
+            ("a delayed lift", default, vec![(0.0, 0.0, 0), (0.0, 0.0, 2_000 * MS)], vec![Tracking, Ignored]),
+            ("an early claim survives a long hold", default, vec![(0.0, 0.0, 0), (7.0, 0.0, 16 * MS), (8.0, 0.0, 1_016 * MS), (70.0, 0.0, 1_032 * MS), (70.0, 0.0, 1_048 * MS)], vec![Tracking, Claimed, Dragging, Dragging, Committed]),
+            ("speed alone commits from 12 pt", default, vec![(0.0, 0.0, 0), (8.0, 0.0, 8 * MS), (16.0, 0.0, 16 * MS), (16.0, 0.0, 24 * MS)], vec![Tracking, Claimed, Dragging, Committed]),
+            ("a slow 56 pt commits", default, vec![(0.0, 0.0, 0), (7.0, 0.0, 100 * MS), (30.0, 0.0, 500 * MS), (56.0, 0.0, 900 * MS), (56.0, 0.0, 1_000 * MS)], vec![Tracking, Claimed, Dragging, Dragging, Committed]),
+            ("a return under 56 pt cancels", default, vec![(0.0, 0.0, 0), (7.0, 0.0, 16 * MS), (70.0, 0.0, 200 * MS), (50.0, 0.0, 400 * MS), (30.0, 0.0, 420 * MS), (30.0, 0.0, 436 * MS)], vec![Tracking, Claimed, Dragging, Dragging, Dragging, Cancelled]),
+            ("a lift on the pickup does not claim", default, vec![(0.0, 0.0, 0), (20.0, 0.0, 16 * MS)], vec![Tracking, Ignored]),
+        ];
+        for rtl in [false, true] {
+            for (name, policy, path, want) in &cases {
+                let origin = if rtl { [384.0, 400.0] } else { [6.0, 400.0] };
+                let mut track = EdgeBackTrack::default();
+                let mut send = |phase, inward: f32, dy: f32, ns: u64| {
+                    let pos = [origin[0] + if rtl { -inward } else { inward }, origin[1] + dy];
+                    let event = crate::PointerEvent::touch(1, phase, pos, [390.0, 844.0], ns).with_policy(*policy);
+                    if both_edges { track.pointer_both_edges(&event, true, [0.0, 0.0], |_| false) } else { track.pointer(&event, true, rtl, 0.0) }
+                };
+                let steps: Vec<_> = path.iter().enumerate().map(|(index, &(inward, dy, ns))| {
+                    let phase = if index == 0 { crate::PointerPhase::Down } else if index + 1 == path.len() { crate::PointerPhase::Up } else { crate::PointerPhase::Move };
+                    send(phase, inward, dy, ns)
+                }).collect();
+                assert_eq!(&steps, want, "{name}, rtl {rtl}, both edges {both_edges}");
+                let again = [send(crate::PointerPhase::Down, 0.0, 0.0, 10_000 * MS), send(crate::PointerPhase::Move, 16.0, 0.0, 10_016 * MS)];
+                assert_eq!(again, [Tracking, Claimed], "{name}: the next contact arms again, rtl {rtl}, both edges {both_edges}");
+            }
+        }
     }
 
     #[test]
@@ -1468,6 +1511,7 @@ mod tests {
             assert!(track.progress(end, vp[0]) > 0.0, "{name}");
             assert_eq!(track.pointer_both_edges(&ev(crate::PointerPhase::Up, end, 120 * MS), true, [0.0, 0.0], blocked), want, "{name}");
         }
+        edge_back_arbitrates_like_systemui(true);
     }
 
     #[test]
