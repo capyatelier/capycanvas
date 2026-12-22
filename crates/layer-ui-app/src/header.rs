@@ -238,6 +238,10 @@ impl HeaderComponent {
     fn pull_tool(&mut self, ctx: &mut CapyEventCtx<'_>, part: Option<&HeaderPart>, event: &PointerEvent) -> Option<Update<AppIntent>> {
         use ctk::PullStep as S;
         if event.phase == PointerPhase::Down {
+            if event.is_double_click() {
+                self.press = None;
+                return None;
+            }
             let editing = ctx.state().snapshot.as_deref().is_none_or(|snap| snap.customization.header_editing);
             let header = ctx.layout().resolved.as_ref().map(|resolved| Rect::new(0., 0., event.viewport[0], resolved.work_area.y));
             self.press = match (part, header, editing) {

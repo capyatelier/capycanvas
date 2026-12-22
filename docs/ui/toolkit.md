@@ -50,7 +50,12 @@ application on one shell each.
   that acts on its press, such as the color wheel, offers
   `GestureOffers::direct_surface()`:
   ctk delivers every press at once and keeps one-finger taps, drags and holds
-  with it. A second finger cancels the press and makes the contacts a chord
+  with it. A leaf declares double-tap participation beside `gesture_offers` via
+  `LeafOffers::tap`, and `ctk` delivers `click_count` and the first origin on
+  the real `PointerEvent`: touch and pen discrete double-taps fire on the
+  second press (40–300 ms after the first lift, or the host's resolved window)
+  and drain that contact through release, while mouse keeps its OS rules. A
+  second finger cancels the press and makes the contacts a chord
   when it lands within the multi-tap window, or later when both fingers share
   a target that offers a pinch. What such a control does on press must be
   undone by Cancel; commits belong to the release. A component that is shown

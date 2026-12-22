@@ -1998,33 +1998,61 @@ fn t4_ctrl_arrows_move_and_select_by_word_and_ctrl_backspace_deletes_the_previou
 
 #[test]
 fn t3_pointer_drag_double_click_triple_click_and_shift_click_select() {
-    use crate::{MouseButton, PointerEvent};
+    use crate::{Component, ComponentInput, Components, LeafOffers, MouseButton, OwnedHits, PaintCtx, PointerEvent, RoutedHit, TapBinding};
+    struct FieldRig(crate::TextField);
+    impl Component for FieldRig {
+        type Key = u8;
+        type Target = u8;
+        type Msg = crate::TextFieldEvent;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers { LeafOffers::tap(TapBinding::TEXT) }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<crate::TextFieldEvent> {
+            match input {
+                ComponentInput::Pointer(ev, _) => self.0.pointer(ev, hit.is_some()),
+                ComponentInput::Key(key, _) => self.0.key(key),
+                _ => Update::ignored(),
+            }
+        }
+    }
+    let rect = Rect::new(0.0, 0.0, 400.0, 24.0);
     let mut field = crate::TextField::default();
-    field.place(Some(Rect::new(0.0, 0.0, 400.0, 24.0)));
+    field.place(Some(rect));
     field.open("red green blue", 13.0, 1.0);
-    let at = |field: &mut crate::TextField, phase, x: f32, ns: u64, shift: bool| {
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(FieldRig(field));
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push(rect, true, None, 1, 1);
+    let at = |comps: &mut Components<FieldRig>, phase, x: f32, ns: u64, shift: bool| {
         let event = PointerEvent::mouse(MouseButton::Primary, phase, [x, 12.0], [400.0, 24.0], ns)
             .with_modifiers(crate::KeyModifiers { shift, ..Default::default() });
-        let _ = field.pointer(&event, true);
+        let hit = hits.routed_hit_scrolled(event.pos, &[]);
+        let _ = comps.route_mounted_pointer(&mut (), &hits, &[], event, hit);
     };
-    at(&mut field, PointerPhase::Down, 0.0, 1_000_000_000, false);
-    at(&mut field, PointerPhase::Move, 200.0, 1_010_000_000, false);
-    at(&mut field, PointerPhase::Up, 200.0, 1_020_000_000, false);
-    assert_eq!(copied(&mut field), [Effect::WriteClipboardText("red green blue".into())]);
+    let copy_sel = |comps: &mut Components<FieldRig>| {
+        let k = text_key(0x63, "", true, false);
+        comps.route_input(&1, &mut (), None, Rect::ZERO, ComponentInput::Key(&k, crate::KeyPhase::Down(None))).effects_vec()
+    };
+    at(&mut comps, PointerPhase::Down, 0.0, 1_000_000_000, false);
+    at(&mut comps, PointerPhase::Move, 200.0, 1_010_000_000, false);
+    at(&mut comps, PointerPhase::Up, 200.0, 1_020_000_000, false);
+    assert_eq!(copy_sel(&mut comps), [Effect::WriteClipboardText("red green blue".into())]);
     let ms = 1_000_000;
-    at(&mut field, PointerPhase::Down, 40.0, 3_000 * ms, false);
-    at(&mut field, PointerPhase::Up, 40.0, 3_010 * ms, false);
-    at(&mut field, PointerPhase::Down, 40.0, 3_100 * ms, false);
-    at(&mut field, PointerPhase::Up, 40.0, 3_110 * ms, false);
-    assert_eq!(copied(&mut field), [Effect::WriteClipboardText("green".into())]);
-    at(&mut field, PointerPhase::Down, 40.0, 3_200 * ms, false);
-    at(&mut field, PointerPhase::Up, 40.0, 3_210 * ms, false);
-    assert_eq!(copied(&mut field), [Effect::WriteClipboardText("red green blue".into())]);
-    at(&mut field, PointerPhase::Down, 1.0, 6_000 * ms, false);
-    at(&mut field, PointerPhase::Up, 1.0, 6_010 * ms, false);
-    at(&mut field, PointerPhase::Down, 200.0, 7_000 * ms, true);
-    at(&mut field, PointerPhase::Up, 200.0, 7_010 * ms, true);
-    assert_eq!(copied(&mut field), [Effect::WriteClipboardText("red green blue".into())]);
+    at(&mut comps, PointerPhase::Down, 40.0, 3_000 * ms, false);
+    at(&mut comps, PointerPhase::Up, 40.0, 3_010 * ms, false);
+    at(&mut comps, PointerPhase::Down, 40.0, 3_100 * ms, false);
+    at(&mut comps, PointerPhase::Up, 40.0, 3_110 * ms, false);
+    assert_eq!(copy_sel(&mut comps), [Effect::WriteClipboardText("green".into())]);
+    at(&mut comps, PointerPhase::Down, 40.0, 3_200 * ms, false);
+    at(&mut comps, PointerPhase::Up, 40.0, 3_210 * ms, false);
+    assert_eq!(copy_sel(&mut comps), [Effect::WriteClipboardText("red green blue".into())]);
+    at(&mut comps, PointerPhase::Down, 1.0, 6_000 * ms, false);
+    at(&mut comps, PointerPhase::Up, 1.0, 6_010 * ms, false);
+    at(&mut comps, PointerPhase::Down, 200.0, 7_000 * ms, true);
+    at(&mut comps, PointerPhase::Up, 200.0, 7_010 * ms, true);
+    assert_eq!(copy_sel(&mut comps), [Effect::WriteClipboardText("red green blue".into())]);
 }
 
 #[test]
@@ -2191,23 +2219,55 @@ fn a5_text_field_exposes_its_caret_selection_and_character_geometry() {
 #[test]
 fn t5p_a_new_selection_becomes_the_primary_selection_and_a_middle_click_pastes_it() {
     use crate::text_edit::KEYSYM_END;
-    use crate::{MouseButton, PointerEvent};
+    use crate::{Component, ComponentInput, Components, LeafOffers, MouseButton, OwnedHits, PaintCtx, PointerEvent, RoutedHit, TapBinding};
+    struct FieldRig(crate::TextField);
+    impl Component for FieldRig {
+        type Key = u8;
+        type Target = u8;
+        type Msg = crate::TextFieldEvent;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers { LeafOffers::tap(TapBinding::TEXT) }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<crate::TextFieldEvent> {
+            match input {
+                ComponentInput::Pointer(ev, _) => self.0.pointer(ev, hit.is_some()),
+                ComponentInput::Key(key, _) => self.0.key(key),
+                ComponentInput::Ime(ime) => self.0.ime(ime),
+                _ => Update::ignored(),
+            }
+        }
+    }
     let node = accesskit::NodeId(7);
+    let rect = Rect::new(0.0, 0.0, 400.0, 24.0);
     let mut field = crate::TextField::default();
     field.set_node(node);
-    field.place(Some(Rect::new(0.0, 0.0, 400.0, 24.0)));
+    field.place(Some(rect));
     field.open("red green blue", 13.0, 1.0);
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(FieldRig(field));
+    let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+    hits.push(rect, true, None, 1, 1);
     let ms = 1_000_000;
-    let at = |field: &mut crate::TextField, button, phase, x: f32, ns: u64| field.pointer(&PointerEvent::mouse(button, phase, [x, 12.0], [400.0, 24.0], ns), true).effects_vec();
-    at(&mut field, MouseButton::Primary, PointerPhase::Down, 40.0, 1_000 * ms);
-    assert!(at(&mut field, MouseButton::Primary, PointerPhase::Up, 40.0, 1_010 * ms).is_empty(), "a click that selects nothing leaves the primary selection alone");
-    at(&mut field, MouseButton::Primary, PointerPhase::Down, 40.0, 1_100 * ms);
-    assert_eq!(at(&mut field, MouseButton::Primary, PointerPhase::Up, 40.0, 1_110 * ms), [Effect::WritePrimaryText("green".into())]);
-    assert_eq!(field.key(&text_key(KEYSYM_END, "", false, true)).effects_vec(), [Effect::WritePrimaryText("green blue".into())]);
-    assert!(field.key(&text_key(KEYSYM_END, "", false, true)).effects_vec().is_empty(), "an unchanged selection is not written again");
-    assert_eq!(at(&mut field, MouseButton::Middle, PointerPhase::Down, 1.0, 5_000 * ms), [Effect::ReadPrimaryText(node)]);
-    let _ = field.ime(&crate::ImeEvent { commit: Some("pale ".into()), ..Default::default() });
-    assert_eq!(field.value(), "pale red green blue", "the primary text lands where the middle click put the caret");
+    let at = |comps: &mut Components<FieldRig>, button, phase, x: f32, ns: u64| {
+        let ev = PointerEvent::mouse(button, phase, [x, 12.0], [400.0, 24.0], ns);
+        let hit = hits.routed_hit_scrolled(ev.pos, &[]);
+        comps.route_mounted_pointer(&mut (), &hits, &[], ev, hit).0.effects_vec()
+    };
+    at(&mut comps, MouseButton::Primary, PointerPhase::Down, 40.0, 1_000 * ms);
+    assert!(at(&mut comps, MouseButton::Primary, PointerPhase::Up, 40.0, 1_010 * ms).is_empty(), "a click that selects nothing leaves the primary selection alone");
+    at(&mut comps, MouseButton::Primary, PointerPhase::Down, 40.0, 1_100 * ms);
+    assert_eq!(at(&mut comps, MouseButton::Primary, PointerPhase::Up, 40.0, 1_110 * ms), [Effect::WritePrimaryText("green".into())]);
+    let send_key = |comps: &mut Components<FieldRig>, k: crate::KeyPress| {
+        comps.route_input(&1, &mut (), None, Rect::ZERO, ComponentInput::Key(&k, crate::KeyPhase::Down(None))).effects_vec()
+    };
+    assert_eq!(send_key(&mut comps, text_key(KEYSYM_END, "", false, true)), [Effect::WritePrimaryText("green blue".into())]);
+    assert!(send_key(&mut comps, text_key(KEYSYM_END, "", false, true)).is_empty(), "an unchanged selection is not written again");
+    assert_eq!(at(&mut comps, MouseButton::Middle, PointerPhase::Down, 1.0, 5_000 * ms), [Effect::ReadPrimaryText(node)]);
+    let ime = crate::ImeEvent { commit: Some("pale ".into()), ..Default::default() };
+    let _ = comps.route_input(&1, &mut (), None, Rect::ZERO, ComponentInput::Ime(&ime));
+    assert_eq!(comps.iter().next().unwrap().0.value(), "pale red green blue", "the primary text lands where the middle click put the caret");
 }
 
 #[test]
@@ -2408,17 +2468,25 @@ fn mounted_scroll_viewports_preserve_paint_order_and_route_reused_keys_to_the_hi
 
 #[test]
 fn double_click_tracker_matches_target_interval_and_distance() {
-    let mut tracker = crate::DoubleClickTracker::new();
-    let vp = [400.0, 800.0];
-    let ev = |pos, ns| crate::PointerEvent::mouse(crate::MouseButton::Primary, crate::PointerPhase::Up, pos, vp, ns);
-    assert!(!tracker.record_tap(1u32, [10.0, 10.0], &ev([10.0, 10.0], 1_000), crate::MultiTap::Target));
-    assert!(!tracker.record_tap(2u32, [10.0, 10.0], &ev([10.0, 10.0], 2_000), crate::MultiTap::Target));
-    assert!(tracker.record_tap(2u32, [12.0, 11.0], &ev([12.0, 11.0], 3_000), crate::MultiTap::Target));
-    assert!(!tracker.record_tap(2u32, [12.0, 11.0], &ev([12.0, 11.0], 4_000), crate::MultiTap::Target));
-    assert!(!tracker.record_tap(2u32, [112.0, 11.0], &ev([112.0, 11.0], 5_000), crate::MultiTap::Target));
-    assert!(!tracker.record_tap(2u32, [112.0, 11.0], &ev([112.0, 11.0], 5_000 + crate::DEFAULT_DOUBLE_CLICK_NS + 1), crate::MultiTap::Target));
+    let mut tracker = contact_gestures::TapSequence::new();
+    let spec = crate::TapBinding::CONTROL.resolve_spec(
+        PointerSource::Mouse { button: MouseButton::Primary },
+        [400.0, 800.0],
+        contact_gestures::Policy::logical(1.0),
+        crate::DoubleClickPolicy::default(),
+    );
+    let click = |tracker: &mut contact_gestures::TapSequence<u32>, target: u32, pos: [f32; 2], ns: u64| {
+        assert_eq!(tracker.down(target, contact_gestures::TapDevice::Mouse, 0, pos, ns, spec), None);
+        tracker.up(contact_gestures::TapDevice::Mouse, 0, pos, ns + 10, true).is_some()
+    };
+    assert!(!click(&mut tracker, 1, [10.0, 10.0], 1_000));
+    assert!(!click(&mut tracker, 2, [10.0, 10.0], 2_000));
+    assert!(click(&mut tracker, 2, [12.0, 11.0], 3_000));
+    assert!(!click(&mut tracker, 2, [12.0, 11.0], 4_000));
+    assert!(!click(&mut tracker, 2, [112.0, 11.0], 5_000));
+    assert!(!click(&mut tracker, 2, [112.0, 11.0], 5_010 + crate::DEFAULT_DOUBLE_CLICK_NS + 1));
     tracker.clear();
-    assert!(!tracker.record_tap(2u32, [112.0, 11.0], &ev([112.0, 11.0], 5_000 + crate::DEFAULT_DOUBLE_CLICK_NS + 2), crate::MultiTap::Target));
+    assert!(!click(&mut tracker, 2, [112.0, 11.0], 5_020 + crate::DEFAULT_DOUBLE_CLICK_NS + 2));
 }
 
 #[test]
@@ -2479,14 +2547,14 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     }
     assert_eq!(out.hits.iter().count(), 7);
     let event = |phase| PointerEvent::mouse(MouseButton::Primary, phase, [4.0, 4.0], [100.0, 100.0], 0);
-    let down = crate::click_button_pointer(&event(PointerPhase::Down).delivered(false, None, 0), || 7u32);
+    let down = crate::click_button_pointer(&event(PointerPhase::Down).delivered(false, None, 0, None), || 7u32);
     assert_eq!(down.capture, crate::dispatch::CaptureAction::Request);
     assert!(down.intents_vec().is_empty());
-    let up_in = crate::click_button_pointer(&event(PointerPhase::Up).delivered(true, None, 1), || 7u32);
+    let up_in = crate::click_button_pointer(&event(PointerPhase::Up).delivered(true, None, 1, None), || 7u32);
     assert_eq!(up_in.intents_vec(), vec![7]);
     let up_out = crate::click_button_pointer(&event(PointerPhase::Up), || 7u32);
     assert!(up_out.intents_vec().is_empty());
-    let pressed = crate::click_button_pointer(&event(PointerPhase::Down).delivered(true, None, 0), || 7u32);
+    let pressed = crate::click_button_pointer(&event(PointerPhase::Down).delivered(true, None, 0, None), || 7u32);
     assert_eq!((pressed.intents_vec(), pressed.capture), (vec![7], crate::dispatch::CaptureAction::Request));
 
     let mut drag = Some(crate::DirectDrag::start(1u32, [10.0, 20.0], [10.0, 20.0], None, 0, 0));
@@ -3659,8 +3727,8 @@ fn pending_directional_claim_drains_each_contact_before_the_next_tap() {
 
         fn key(&self) -> u8 { 1 }
         fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
-        fn gesture_offers(_: &usize, _: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
-            Some(GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Both))
+        fn gesture_offers(_: &usize, _: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            (GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Both)).into()
         }
         fn directional_claim(_: &usize, _: &RoutedHit<u8, u8>, _: Rect, _: &PointerEvent) -> Option<DirectionalClaim<Self>> {
             Some(DirectionalClaim { track: Box::new(|_, _, _| ClaimProgress::Pending) })
@@ -3717,7 +3785,7 @@ fn a_claimed_capture_shows_the_claimed_targets_cursor_for_mouse_and_pen() {
 
         fn key(&self) -> u8 { 1 }
         fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
-        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> { Some(GestureOffers::TAP) }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers { GestureOffers::TAP.into() }
         fn directional_claim(_: &(), _: &RoutedHit<u8, u8>, _: Rect, _: &PointerEvent) -> Option<DirectionalClaim<Self>> {
             Some(DirectionalClaim { track: Box::new(|_, _, _| ClaimProgress::Accepted((RoutedHit { owner: 1, target: 2 }, Rect::new(196., 0., 8., 100.)))) })
         }
@@ -3748,7 +3816,7 @@ fn a_claimed_capture_shows_the_claimed_targets_cursor_for_mouse_and_pen() {
 
 #[test]
 fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_dropping() {
-    use crate::{Component, ComponentInput, Components, GestureOffers, Pickup, ReorderDrag, ReorderStep};
+    use crate::{Component, ComponentInput, Components, Pickup, ReorderDrag, ReorderStep};
 
     #[derive(Default)]
     struct Tiles { drag: Option<ReorderDrag<u8>>, steps: Vec<ReorderStep>, ghost: Option<Rect> }
@@ -3761,7 +3829,7 @@ fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_droppin
 
         fn key(&self) -> u8 { 1 }
         fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
-        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> { Some(Pickup::Hold.offers()) }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers { Pickup::Hold.offers().into() }
         fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, rect: Rect, input: ComponentInput<'_, u8, u8>) -> Update<ReorderStep> {
             let ComponentInput::Pointer(event, _) = input else { return Update::ignored() };
             if Pickup::Hold.lifts(event) {
@@ -3843,8 +3911,8 @@ fn a_long_press_no_handler_takes_leaves_the_tap_to_activate_on_release() {
             out.hit_raw(Rect::new(0., 0., 100., 100.), None, BUTTON);
             out.hit_raw(Rect::new(100., 0., 100., 100.), None, TILE);
         }
-        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
-            Some(if *target == BUTTON { GestureOffers::TAP_YIELDING_DRAGS } else { GestureOffers::TAP | GestureOffers::HOLD })
+        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            (if *target == BUTTON { GestureOffers::TAP_YIELDING_DRAGS } else { GestureOffers::TAP | GestureOffers::HOLD }).into()
         }
         fn holds_for_context(_: &(), target: &u8) -> bool { *target == BUTTON }
         fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
@@ -3901,12 +3969,12 @@ fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_c
             out.end_hit_children(body);
             out.hit_raw(Rect::new(300., 0., 100., 200.), None, OTHER);
         }
-        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
-            Some(match *target {
+        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            match *target {
                 DIAL => GestureOffers::direct_surface() | GestureOffers::MULTI_TAP,
                 OTHER => GestureOffers::direct_surface() | GestureOffers::MULTI_TAP | GestureOffers::TRANSFORM,
                 _ => GestureOffers::HOLD | GestureOffers::TRANSFORM,
-            })
+            }.into()
         }
         fn holds_for_context(_: &(), target: &u8) -> bool { *target == DIAL }
         fn directional_claim(_: &(), hit: &RoutedHit<u8, u8>, _: Rect, event: &PointerEvent) -> Option<DirectionalClaim<Self>> {
@@ -4036,8 +4104,8 @@ fn a_tapping_control_shows_its_press_at_once_yields_unclaimed_drags_to_its_ances
             out.hit_raw(Rect::new(20., 20., 40., 40.), None, BUTTON);
             out.end_hit_children(body);
         }
-        fn gesture_offers(probe: &Probe, target: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
-            Some(if *target == BUTTON { probe.button } else { probe.body })
+        fn gesture_offers(probe: &Probe, target: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            (if *target == BUTTON { probe.button } else { probe.body }).into()
         }
         fn handle(&mut self, probe: &mut Probe, hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
             let ComponentInput::Pointer(event, _) = input else { return Update::ignored() };
@@ -4092,11 +4160,11 @@ fn a_pull_out_press_waits_for_the_threshold_and_the_source_edge_then_follows_to_
     let event = |phase, x: f32, y: f32| PointerEvent::touch(1, phase, [x, y], [400., 300.], 0);
     let mut tap = PullOut::press(&event(PointerPhase::Down, 50., 20.), source);
     assert_eq!(tap.track(&event(PointerPhase::Move, 50., 20. + threshold - 1.)), PullStep::Pending);
-    assert_eq!(tap.track(&event(PointerPhase::Up, 50., 20.).delivered(true, None, 1)), PullStep::Clicked);
+    assert_eq!(tap.track(&event(PointerPhase::Up, 50., 20.).delivered(true, None, 1, None)), PullStep::Clicked);
 
     let mut drifted_tap = PullOut::press(&event(PointerPhase::Down, 10., 20.), source);
     assert_eq!(drifted_tap.track(&event(PointerPhase::Move, 30., 20.)), PullStep::Pending);
-    assert_eq!(drifted_tap.track(&event(PointerPhase::Up, 30., 20.).delivered(true, None, 1)), PullStep::Clicked);
+    assert_eq!(drifted_tap.track(&event(PointerPhase::Up, 30., 20.).delivered(true, None, 1, None)), PullStep::Clicked);
 
     let mut pull = PullOut::press(&event(PointerPhase::Down, 50., 30.), source);
     assert_eq!(pull.track(&event(PointerPhase::Move, 50., 39.)), PullStep::Pending, "the threshold alone keeps the source's contact");
@@ -4711,14 +4779,14 @@ fn contact_signal_and_press_surface_follow_tactile_press_rules() {
 
         fn key(&self) -> u8 { 1 }
 
-        fn gesture_offers(_ctx: &Env, target: &Part, event: &PointerEvent, _rect: Rect) -> Option<GestureOffers> {
+        fn gesture_offers(_ctx: &Env, target: &Part, event: &PointerEvent, _rect: Rect) -> crate::LeafOffers {
             match target {
-                Part::Scroll => Some(GestureOffers::scroll(contact_gestures::Axis::Vertical)),
-                Part::Item(0) => Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG),
-                Part::Item(1) => Some(GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Both)),
-                Part::PlainTap => event.source.is_touch().then_some(GestureOffers::TAP),
-                Part::Disabled => Some(GestureOffers::TAP),
-                Part::Item(_) => None,
+                Part::Scroll => GestureOffers::scroll(contact_gestures::Axis::Vertical).into(),
+                Part::Item(0) => (GestureOffers::TAP | GestureOffers::HOLD_DRAG).into(),
+                Part::Item(1) => (GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Both)).into(),
+                Part::PlainTap => event.source.is_touch().then_some(GestureOffers::TAP).into(),
+                Part::Disabled => GestureOffers::TAP.into(),
+                Part::Item(_) => crate::LeafOffers::NONE,
             }
         }
 
@@ -5057,10 +5125,10 @@ fn press_keys_are_scoped_per_owner_and_reconcile_end_schedules_return_repaint() 
 
         fn key(&self) -> u8 { self.id }
 
-        fn gesture_offers(_: &(), target: &Part, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
+        fn gesture_offers(_: &(), target: &Part, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
             match target {
-                Part::Scroll => Some(GestureOffers::scroll(contact_gestures::Axis::Vertical)),
-                Part::Brush => Some(GestureOffers::TAP),
+                Part::Scroll => GestureOffers::scroll(contact_gestures::Axis::Vertical).into(),
+                Part::Brush => GestureOffers::TAP.into(),
             }
         }
 
@@ -5824,11 +5892,11 @@ fn hold_drag_and_hold_targets_dispatch_long_press_when_move_or_up_beats_timer_ti
 
         fn key(&self) -> u8 { 1 }
         fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
-        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
+        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
             match *target {
-                TILE => Some(Pickup::Hold.offers()),
-                TITLE => Some(GestureOffers::TAP | GestureOffers::HOLD),
-                _ => None,
+                TILE => Pickup::Hold.offers().into(),
+                TITLE => (GestureOffers::TAP | GestureOffers::HOLD).into(),
+                _ => crate::LeafOffers::NONE,
             }
         }
         fn handle(
@@ -5932,10 +6000,10 @@ fn hold_drag_and_hold_targets_dispatch_long_press_when_move_or_up_beats_timer_ti
 fn control_double_tap_policy_windows_timings_devices_and_widgets() {
     use crate::{
         BuildInputs, Component, ComponentInput, Components, DEFAULT_DOUBLE_CLICK_NS, DialOutcome,
-        DialState, DoubleClickPolicy, GestureOffers, LinearNumberPolicy, MouseButton, MultiTap,
+        DialState, DoubleClickPolicy, GestureOffers, LeafOffers, LinearNumberPolicy, MouseButton,
         NumericBarGesture, NumericControlAction, NumericControlsState, NumericFieldBegin,
         OwnedHits, PaintCtx, PointerEvent, PointerPhase, PointerSource, RoutedHit,
-        TOUCH_DOUBLE_TAP_NS, TextField, Update, WindowChromeState, WindowShell,
+        TapBinding, TextField, Update, WindowChromeState, WindowShell,
         dispatch_pointer_event,
     };
 
@@ -5958,14 +6026,23 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
         type BuildCtx<'a> = ();
         type EventCtx<'a> = ();
         fn key(&self) -> u8 { 1 }
-        fn gesture_offers(_ctx: &(), target: &u8, _event: &PointerEvent, _rect: Rect) -> Option<GestureOffers> {
-            (*target == 3).then_some(GestureOffers::TAP | GestureOffers::HOLD)
+        fn gesture_offers(_ctx: &(), target: &u8, _event: &PointerEvent, _rect: Rect) -> LeafOffers {
+            match *target {
+                3 => LeafOffers::gestures(GestureOffers::TAP | GestureOffers::HOLD).with_tap(TapBinding::CONTROL),
+                _ => LeafOffers::tap(TapBinding::CONTROL),
+            }
         }
         fn build(&mut self, _ctx: &mut BuildInputs<'_, '_, Self>, _out: &mut PaintCtx<'_, Self::Target, Self::Key>) {}
         fn handle(&mut self, _ctx: &mut (), hit: Option<&RoutedHit<u8, u8>>, _rect: Rect, input: ComponentInput<'_, u8, u8>) -> Update<ClickAct> {
             match input {
                 ComponentInput::Pointer(ev, _) => match ev.phase {
-                    PointerPhase::Down => Update::consumed().with_capture(),
+                    PointerPhase::Down => {
+                        let mut out = Update::consumed().with_capture();
+                        if ev.activation().is_some() && let Some(h) = hit {
+                            out.push_intent(ClickAct::Click(h.target, ev.click_count()));
+                        }
+                        out
+                    }
                     PointerPhase::Move => Update::consumed(),
                     PointerPhase::Up => {
                         let mut out = Update::consumed().with_release();
@@ -6046,12 +6123,14 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
     let appkit = DoubleClickPolicy { interval_ns: 600 * ms, distance: 5.0 };
     let win32 = DoubleClickPolicy { interval_ns: 500 * ms, distance: 2.0 };
     let time_cases = [
-        TimeCase { policy: DoubleClickPolicy::default(), src: finger1, d1: 100 * ms, u1: 250 * ms, d2: 520 * ms, u2: 700 * ms, expect_double: true, label: "finger 450ms unequal" },
-        TimeCase { policy: DoubleClickPolicy::default(), src: finger1, d1: 100 * ms, u1: 250 * ms, d2: 550 * ms, u2: 750 * ms, expect_double: true, label: "finger 500ms unequal" },
-        TimeCase { policy: DoubleClickPolicy::default(), src: finger1, d1: 100 * ms, u1: 250 * ms, d2: 550 * ms, u2: 751 * ms, expect_double: false, label: "finger 501ms" },
-        TimeCase { policy: DoubleClickPolicy::default(), src: pen, d1: 100 * ms, u1: 280 * ms, d2: 580 * ms, u2: 730 * ms, expect_double: true, label: "pen 450ms unequal" },
-        TimeCase { policy: DoubleClickPolicy::default(), src: pen, d1: 100 * ms, u1: 280 * ms, d2: 600 * ms, u2: 780 * ms, expect_double: true, label: "pen 500ms unequal" },
-        TimeCase { policy: DoubleClickPolicy::default(), src: pen, d1: 100 * ms, u1: 280 * ms, d2: 600 * ms, u2: 781 * ms, expect_double: false, label: "pen 501ms" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: finger1, d1: 100 * ms, u1: 250 * ms, d2: 289 * ms, u2: 310 * ms, expect_double: false, label: "finger 39ms min" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: finger1, d1: 100 * ms, u1: 250 * ms, d2: 290 * ms, u2: 310 * ms, expect_double: true, label: "finger 40ms min" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: finger1, d1: 100 * ms, u1: 250 * ms, d2: 550 * ms, u2: 1_500 * ms, expect_double: true, label: "finger 300ms Down2 with late Up2" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: finger1, d1: 100 * ms, u1: 250 * ms, d2: 551 * ms, u2: 580 * ms, expect_double: false, label: "finger 301ms" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: pen, d1: 100 * ms, u1: 280 * ms, d2: 319 * ms, u2: 340 * ms, expect_double: false, label: "pen 39ms min" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: pen, d1: 100 * ms, u1: 280 * ms, d2: 320 * ms, u2: 340 * ms, expect_double: true, label: "pen 40ms min" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: pen, d1: 100 * ms, u1: 280 * ms, d2: 580 * ms, u2: 900 * ms, expect_double: true, label: "pen 300ms Down2" },
+        TimeCase { policy: DoubleClickPolicy::default(), src: pen, d1: 100 * ms, u1: 280 * ms, d2: 581 * ms, u2: 610 * ms, expect_double: false, label: "pen 301ms" },
         TimeCase { policy: DoubleClickPolicy::default(), src: mouse, d1: 100 * ms, u1: 200 * ms, d2: 500 * ms, u2: 550 * ms, expect_double: true, label: "mouse default 350ms" },
         TimeCase { policy: DoubleClickPolicy::default(), src: mouse, d1: 100 * ms, u1: 200 * ms, d2: 500 * ms, u2: 551 * ms, expect_double: false, label: "mouse default 351ms" },
         TimeCase { policy: appkit, src: mouse, d1: 100 * ms, u1: 200 * ms, d2: 700 * ms, u2: 750 * ms, expect_double: true, label: "appkit mouse 550ms" },
@@ -6066,9 +6145,9 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
         assert_eq!(acts, want, "{}", tc.label);
     }
 
-    let batched_ok = run_pair(DoubleClickPolicy::default(), [400.0, 800.0], finger1, [20.0, 20.0], 100 * ms, 120 * ms, finger1, [110.0, 20.0], 500 * ms, 570 * ms, Some(9_000 * ms));
+    let batched_ok = run_pair(DoubleClickPolicy::default(), [400.0, 800.0], finger1, [20.0, 20.0], 100 * ms, 120 * ms, finger1, [110.0, 20.0], 400 * ms, 470 * ms, Some(9_000 * ms));
     assert_eq!(batched_ok, vec![ClickAct::Click(1, 1), ClickAct::Click(1, 2)]);
-    let batched_late = run_pair(DoubleClickPolicy::default(), [400.0, 800.0], finger1, [20.0, 20.0], 100 * ms, 120 * ms, finger1, [110.0, 20.0], 500 * ms, 621 * ms, Some(9_000 * ms));
+    let batched_late = run_pair(DoubleClickPolicy::default(), [400.0, 800.0], finger1, [20.0, 20.0], 100 * ms, 120 * ms, finger1, [110.0, 20.0], 421 * ms, 470 * ms, Some(9_000 * ms));
     assert_eq!(batched_late, vec![ClickAct::Click(1, 1), ClickAct::Click(1, 1)]);
 
     assert_eq!(
@@ -6117,94 +6196,192 @@ fn control_double_tap_policy_windows_timings_devices_and_widgets() {
 
         let _ = send(&mut comps, &mut shell, finger1, PointerPhase::Down, [40.0, 240.0], 1_000 * ms);
         assert_eq!(send(&mut comps, &mut shell, finger1, PointerPhase::Up, [40.0, 240.0], 1_020 * ms), vec![ClickAct::Click(3, 1)]);
-        let _ = send(&mut comps, &mut shell, finger1, PointerPhase::Down, [40.0, 240.0], 1_100 * ms);
+        let _ = send(&mut comps, &mut shell, finger1, PointerPhase::Down, [40.0, 240.0], 1_500 * ms);
         let due = shell.next_timer_ns(&comps).unwrap();
         let tip = crate::style::TooltipCatalog::tooltip_style(&crate::DefaultTheme::dark(), crate::DefaultClass, crate::SurfaceTone::Opaque);
         let _ = crate::dispatch_timers(&mut comps, &mut shell, due, &tip, |_| ());
         assert_eq!(send(&mut comps, &mut shell, finger1, PointerPhase::Up, [40.0, 240.0], due + 10 * ms), vec![]);
-        let _ = send(&mut comps, &mut shell, finger1, PointerPhase::Down, [40.0, 240.0], due + 50 * ms);
-        assert_eq!(send(&mut comps, &mut shell, finger1, PointerPhase::Up, [40.0, 240.0], due + 70 * ms), vec![ClickAct::Click(3, 1)]);
+        let _ = send(&mut comps, &mut shell, finger1, PointerPhase::Down, [40.0, 240.0], due + 80 * ms);
+        assert_eq!(send(&mut comps, &mut shell, finger1, PointerPhase::Up, [40.0, 240.0], due + 100 * ms), vec![ClickAct::Click(3, 1)]);
     }
 
     {
+        struct DialRig { dial: DialState, rect: Rect }
+        impl Component for DialRig {
+            type Key = u8;
+            type Target = u8;
+            type Msg = DialOutcome;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 1 }
+            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers { LeafOffers::tap(TapBinding::CONTROL) }
+            fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<DialOutcome> {
+                let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+                let out = self.dial.handle_pointer(ev, self.rect, 45.0, Some(0.0));
+                let upd = Update::intent(out);
+                match ev.phase {
+                    PointerPhase::Down if !ev.is_double_click() => upd.with_capture(),
+                    PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => upd.with_release(),
+                    _ => upd,
+                }
+            }
+        }
         let rect = Rect::new(0.0, 0.0, 140.0, 140.0);
-        let mut dial = DialState::new();
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(DialRig { dial: DialState::new(), rect });
+        let mut dhits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+        dhits.push(rect, true, None, 1, 1);
         let vp = [400.0, 800.0];
         let p1 = [25.0, 70.0];
         let p2 = [115.0, 70.0];
-        let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Down, p1, vp, 10 * ms), rect, 45.0, Some(0.0));
-        let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Up, p1, vp, 30 * ms), rect, 45.0, Some(0.0));
-        let d2 = dial.handle_pointer(&PointerEvent::touch(2, PointerPhase::Down, p2, vp, 450 * ms), rect, 45.0, Some(0.0));
-        assert!(matches!(d2, DialOutcome::Changed { commit: false, .. }));
-        let u2 = dial.handle_pointer(&PointerEvent::touch(2, PointerPhase::Up, p2, vp, 480 * ms), rect, 45.0, Some(0.0));
-        assert_eq!(u2, DialOutcome::DoubleTapReset { default_deg: Some(0.0), fallback_deg: 45.0 });
+        let send = |comps: &mut Components<DialRig>, src, phase, pos, t| {
+            let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
+            let hit = dhits.routed_hit_scrolled(pos, &[]);
+            comps.route_mounted_pointer(&mut (), &dhits, &[], ev, hit).0.intents_vec()
+        };
+        let _ = send(&mut comps, finger1, PointerPhase::Down, p1, 10 * ms);
+        let _ = send(&mut comps, finger1, PointerPhase::Up, p1, 30 * ms);
+        let d2 = send(&mut comps, finger2, PointerPhase::Down, p2, 230 * ms);
+        assert_eq!(d2, vec![DialOutcome::DoubleTapReset { default_deg: Some(0.0), fallback_deg: 0.0 }]);
+        assert!(!comps.has_capture());
+        assert_eq!(send(&mut comps, finger2, PointerPhase::Move, [115.0, 110.0], 250 * ms), vec![]);
+        assert_eq!(send(&mut comps, finger2, PointerPhase::Up, [115.0, 110.0], 280 * ms), vec![]);
 
-        let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Down, p1, vp, 2_000 * ms), rect, 45.0, Some(0.0));
-        let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Up, p1, vp, 2_020 * ms), rect, 45.0, Some(0.0));
-        let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Down, p2, vp, 2_100 * ms), rect, 45.0, Some(0.0));
-        let _ = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Move, [115.0, 110.0], vp, 2_120 * ms), rect, 45.0, Some(0.0));
-        let u_drag = dial.handle_pointer(&PointerEvent::touch(1, PointerPhase::Up, [115.0, 110.0], vp, 2_140 * ms), rect, 45.0, Some(0.0));
-        assert!(matches!(u_drag, DialOutcome::Changed { commit: true, .. }));
+        let _ = send(&mut comps, finger1, PointerPhase::Down, p1, 2_000 * ms);
+        let _ = send(&mut comps, finger1, PointerPhase::Up, p1, 2_020 * ms);
+        let _ = send(&mut comps, finger1, PointerPhase::Down, p2, 2_500 * ms);
+        let _ = send(&mut comps, finger1, PointerPhase::Move, [115.0, 110.0], 2_520 * ms);
+        let u_drag = send(&mut comps, finger1, PointerPhase::Up, [115.0, 110.0], 2_540 * ms);
+        assert!(matches!(u_drag.as_slice(), [DialOutcome::Changed { commit: true, .. }]));
     }
 
     {
-        let mut controls: NumericControlsState<&'static str, LinearNumberPolicy> = NumericControlsState::new();
+        struct NumRig { ctrls: NumericControlsState<&'static str, LinearNumberPolicy>, policy: LinearNumberPolicy, rect: Rect }
+        impl Component for NumRig {
+            type Key = u8;
+            type Target = u8;
+            type Msg = NumericControlAction<&'static str>;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 1 }
+            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers { LeafOffers::tap(TapBinding::CONTROL) }
+            fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<NumericControlAction<&'static str>> {
+                let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+                let target = hit.map(|h| h.target);
+                self.ctrls.pointer(ev, 1.0, || match target {
+                    Some(1) => Some(crate::widget::number_field::NumericTarget::Label("size", self.rect, self.policy)),
+                    Some(2) => Some(crate::widget::number_field::NumericTarget::Readout(NumericFieldBegin {
+                        id: "size", rect: self.rect, value: 80.0, font_size: 13.0, scale: 1.0, policy: self.policy,
+                        bar: Some(NumericBarGesture { track: self.rect, on_number: true }),
+                    })),
+                    Some(3) => Some(crate::widget::number_field::NumericTarget::Readout(NumericFieldBegin {
+                        id: "size", rect: self.rect, value: 80.0, font_size: 13.0, scale: 1.0, policy: self.policy,
+                        bar: Some(NumericBarGesture { track: self.rect, on_number: false }),
+                    })),
+                    _ => None,
+                }).unwrap_or_else(Update::ignored)
+            }
+        }
         let policy = LinearNumberPolicy::new(0.0, 100.0, 1.0, 0).with_default(50.0);
         let rect = Rect::new(0.0, 0.0, 200.0, 28.0);
         let vp = [400.0, 800.0];
-        let _ = controls.begin_label("size", rect, policy, &PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 14.0], vp, 10 * ms).with_double_click(appkit));
-        let _ = controls.continue_pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [10.0, 14.0], vp, 20 * ms).with_double_click(appkit), 1.0);
-        let d2 = controls.begin_label("size", rect, policy, &PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [100.0, 14.0], vp, 520 * ms).with_double_click(appkit));
-        assert!(d2.intents_vec().is_empty());
-        let u2 = controls.continue_pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [100.0, 14.0], vp, 550 * ms).with_double_click(appkit), 1.0).unwrap();
-        assert_eq!(u2.intents_vec(), vec![NumericControlAction::DoubleTapReset { id: "size", default: Some(50.0), fallback: None }]);
-
-        let make_bar = |on_number: bool| NumericFieldBegin {
-            id: "size",
-            rect,
-            value: 80.0,
-            font_size: 13.0,
-            scale: 1.0,
-            policy,
-            bar: Some(NumericBarGesture { track: rect, on_number }),
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.set_double_click_policy(appkit);
+        comps.push(NumRig { ctrls: NumericControlsState::new(), policy, rect });
+        let send_t = |comps: &mut Components<NumRig>, target: u8, src, phase, pos, t| {
+            let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
+            comps.route_pointer_with_hit(&mut (), ev, Some((RoutedHit { owner: 1, target }, rect))).intents_vec()
         };
-        let _ = controls.begin_field(make_bar(true), &PointerEvent::touch(1, PointerPhase::Down, [150.0, 14.0], vp, 2_000 * ms));
-        let _ = controls.continue_pointer(&PointerEvent::touch(1, PointerPhase::Up, [150.0, 14.0], vp, 2_020 * ms), 1.0);
-        let _ = controls.begin_field(make_bar(false), &PointerEvent::touch(1, PointerPhase::Down, [40.0, 14.0], vp, 2_100 * ms));
-        let u_other = controls.continue_pointer(&PointerEvent::touch(1, PointerPhase::Up, [40.0, 14.0], vp, 2_120 * ms), 1.0).unwrap();
-        assert!(!u_other.intents_vec().iter().any(|a| matches!(a, NumericControlAction::Reset(_))));
-        let _ = controls.begin_field(make_bar(false), &PointerEvent::touch(1, PointerPhase::Down, [130.0, 14.0], vp, 2_500 * ms));
-        let u_reset = controls.continue_pointer(&PointerEvent::touch(1, PointerPhase::Up, [130.0, 14.0], vp, 2_550 * ms), 1.0).unwrap();
+        let _ = send_t(&mut comps, 1, mouse, PointerPhase::Down, [10.0, 14.0], 10 * ms);
+        let _ = send_t(&mut comps, 1, mouse, PointerPhase::Up, [10.0, 14.0], 20 * ms);
+        let d2 = send_t(&mut comps, 1, mouse, PointerPhase::Down, [100.0, 14.0], 520 * ms);
+        assert!(d2.is_empty());
+        let u2 = send_t(&mut comps, 1, mouse, PointerPhase::Up, [100.0, 14.0], 550 * ms);
+        assert_eq!(u2, vec![NumericControlAction::DoubleTapReset { id: "size", default: Some(50.0), fallback: None }]);
+
+        let _ = send_t(&mut comps, 2, finger1, PointerPhase::Down, [150.0, 14.0], 2_000 * ms);
+        let _ = send_t(&mut comps, 2, finger1, PointerPhase::Up, [150.0, 14.0], 2_020 * ms);
+        let _ = send_t(&mut comps, 3, finger1, PointerPhase::Down, [40.0, 14.0], 2_100 * ms);
+        let u_other = send_t(&mut comps, 3, finger1, PointerPhase::Up, [40.0, 14.0], 2_120 * ms);
+        assert!(!u_other.iter().any(|a| matches!(a, NumericControlAction::DoubleTapReset { .. })));
+        let d_reset = send_t(&mut comps, 3, finger1, PointerPhase::Down, [130.0, 14.0], 2_300 * ms);
         assert!(matches!(
-            u_reset.intents_vec().as_slice(),
+            d_reset.as_slice(),
             [NumericControlAction::DoubleTapReset { id: "size", default: None, fallback: Some(_) }]
         ));
+        let u_reset = send_t(&mut comps, 3, finger1, PointerPhase::Up, [130.0, 14.0], 2_350 * ms);
+        assert!(u_reset.is_empty());
     }
 
     {
+        struct TextRig(TextField);
+        impl Component for TextRig {
+            type Key = u8;
+            type Target = u8;
+            type Msg = crate::TextFieldEvent;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 1 }
+            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers { LeafOffers::tap(TapBinding::TEXT) }
+            fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<crate::TextFieldEvent> {
+                match input {
+                    ComponentInput::Pointer(ev, _) => self.0.pointer(ev, hit.is_some()),
+                    ComponentInput::Key(key, _) => self.0.key(key),
+                    _ => Update::ignored(),
+                }
+            }
+        }
+        let rect = Rect::new(0.0, 0.0, 400.0, 24.0);
         let mut field = TextField::default();
-        field.place(Some(Rect::new(0.0, 0.0, 400.0, 24.0)));
+        field.place(Some(rect));
         field.open("alpha beta gamma delta", 13.0, 1.0);
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.set_double_click_policy(appkit);
+        comps.push(TextRig(field));
+        let mut thits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+        thits.push(rect, true, None, 1, 1);
         let vp = [1024.0, 1366.0];
-        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 12.0], vp, 10 * ms).with_double_click(appkit), true);
-        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [10.0, 12.0], vp, 20 * ms).with_double_click(appkit), true);
-        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [90.0, 12.0], vp, 100 * ms).with_double_click(appkit), true);
-        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [90.0, 12.0], vp, 110 * ms).with_double_click(appkit), true);
-        assert!(copied(&mut field).is_empty());
+        let send = |comps: &mut Components<TextRig>, src, phase, pos, t| {
+            let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
+            let hit = thits.routed_hit_scrolled(pos, &[]);
+            let _ = comps.route_mounted_pointer(&mut (), &thits, &[], ev, hit);
+        };
+        let copy_sel = |comps: &mut Components<TextRig>| {
+            let k = text_key(0x63, "", true, false);
+            comps.route_input(&1, &mut (), None, Rect::ZERO, ComponentInput::Key(&k, crate::KeyPhase::Down(None))).effects_vec()
+        };
+        send(&mut comps, mouse, PointerPhase::Down, [10.0, 12.0], 10 * ms);
+        send(&mut comps, mouse, PointerPhase::Up, [10.0, 12.0], 20 * ms);
+        send(&mut comps, mouse, PointerPhase::Down, [90.0, 12.0], 100 * ms);
+        send(&mut comps, mouse, PointerPhase::Up, [90.0, 12.0], 110 * ms);
+        assert!(copy_sel(&mut comps).is_empty());
 
-        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [12.0, 12.0], vp, 1_000 * ms).with_double_click(appkit), true);
-        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [12.0, 12.0], vp, 1_010 * ms).with_double_click(appkit), true);
-        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [16.0, 12.0], vp, 1_500 * ms).with_double_click(appkit), true);
-        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [16.0, 12.0], vp, 1_510 * ms).with_double_click(appkit), true);
-        assert_eq!(copied(&mut field), [Effect::WriteClipboardText("alpha".into())]);
-        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [16.0, 12.0], vp, 1_900 * ms).with_double_click(appkit), true);
-        let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [16.0, 12.0], vp, 1_910 * ms).with_double_click(appkit), true);
-        assert_eq!(copied(&mut field), [Effect::WriteClipboardText("alpha beta gamma delta".into())]);
+        send(&mut comps, mouse, PointerPhase::Down, [12.0, 12.0], 1_000 * ms);
+        send(&mut comps, mouse, PointerPhase::Up, [12.0, 12.0], 1_010 * ms);
+        send(&mut comps, mouse, PointerPhase::Down, [16.0, 12.0], 1_500 * ms);
+        send(&mut comps, mouse, PointerPhase::Up, [16.0, 12.0], 1_510 * ms);
+        assert_eq!(copy_sel(&mut comps), [Effect::WriteClipboardText("alpha".into())]);
+        send(&mut comps, mouse, PointerPhase::Down, [16.0, 12.0], 1_900 * ms);
+        send(&mut comps, mouse, PointerPhase::Up, [16.0, 12.0], 1_910 * ms);
+        assert_eq!(copy_sel(&mut comps), [Effect::WriteClipboardText("alpha beta gamma delta".into())]);
 
-        let rule_touch = DoubleClickPolicy::default().resolve(finger1, vp, MultiTap::Within { finger: 16.0, precise: 8.0 });
-        assert_eq!((rule_touch.interval_ns, rule_touch.distance), (TOUCH_DOUBLE_TAP_NS, 16.0));
-        let rule_mouse = DoubleClickPolicy::default().resolve(mouse, vp, MultiTap::Within { finger: 16.0, precise: 8.0 });
-        assert_eq!((rule_mouse.interval_ns, rule_mouse.distance), (DEFAULT_DOUBLE_CLICK_NS, 8.0));
+        send(&mut comps, finger1, PointerPhase::Down, [12.0, 12.0], 3_000 * ms);
+        send(&mut comps, finger1, PointerPhase::Up, [12.0, 12.0], 3_020 * ms);
+        send(&mut comps, finger2, PointerPhase::Down, [16.0, 12.0], 3_120 * ms);
+        assert!(comps.has_capture(), "touch text Down2 retains capture for drag selection");
+        assert_eq!(copy_sel(&mut comps), [Effect::WriteClipboardText("alpha".into())]);
+        send(&mut comps, finger2, PointerPhase::Up, [16.0, 12.0], 3_140 * ms);
+        send(&mut comps, finger1, PointerPhase::Down, [16.0, 12.0], 3_240 * ms);
+        assert_eq!(copy_sel(&mut comps), [Effect::WriteClipboardText("alpha beta gamma delta".into())]);
+        send(&mut comps, finger1, PointerPhase::Up, [16.0, 12.0], 3_260 * ms);
+
+        let touch_spec = TapBinding::CONTROL.within(16.0, 8.0).resolve_spec(finger1, vp, contact_gestures::Policy::logical(1.0), DoubleClickPolicy::default());
+        assert_eq!((touch_spec.clock, touch_spec.min_gap_ns, touch_spec.max_gap_ns, touch_spec.distance), (contact_gestures::TapClock::UpToDown, crate::MIN_DOUBLE_TAP_NS, crate::DEFAULT_DOUBLE_TAP_NS, 16.0));
+        let mouse_spec = TapBinding::CONTROL.within(16.0, 8.0).resolve_spec(mouse, vp, contact_gestures::Policy::logical(1.0), DoubleClickPolicy::default());
+        assert_eq!((mouse_spec.clock, mouse_spec.min_gap_ns, mouse_spec.max_gap_ns, mouse_spec.distance), (contact_gestures::TapClock::UpToUp, 0, DEFAULT_DOUBLE_CLICK_NS, 8.0));
     }
 }
 
@@ -6228,4 +6405,553 @@ fn slider_precision_uses_resolved_hold_and_device_time() {
         .with_policy(contact_gestures::Policy::logical(1.0));
     let mapped_at = precision.mapped_pos(&at, track, false);
     assert!((mapped_at[0] - 54.0).abs() < 1e-4, "latched 250ms device hold activates 0.25x gain");
+}
+
+#[test]
+fn touch_double_tap_fires_on_second_down_before_release() {
+    use crate::{
+        BuildInputs, Component, ComponentInput, Components, GestureOffers, LeafOffers, PaintCtx, PointerEvent,
+        PointerPhase, PointerSource, RoutedHit, TapBinding, Update, WindowShell, dispatch_pointer_event,
+    };
+
+    #[derive(Default)]
+    struct DoubleTapProbe;
+    impl Component for DoubleTapProbe {
+        type Key = u8;
+        type Target = u8;
+        type Msg = (u8, PointerPhase, u8);
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            match *target {
+                1 => LeafOffers::tap(TapBinding::CONTROL),
+                2 => LeafOffers::gestures(GestureOffers::TAP | GestureOffers::HOLD).with_tap(TapBinding::CONTROL),
+                3 => LeafOffers::gestures(GestureOffers::TAP_YIELDING_DRAGS),
+                4 => LeafOffers::gestures(GestureOffers::scroll(contact_gestures::Axis::Vertical)),
+                _ => LeafOffers::NONE,
+            }
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+            out.hit_raw(Rect::new(0.0, 0.0, 200.0, 100.0), None, 1);
+            out.hit_raw(Rect::new(0.0, 120.0, 200.0, 100.0), None, 2);
+            out.hit_raw(Rect::new(0.0, 240.0, 200.0, 100.0), None, 4);
+            let child = out.begin_hit_children(&4);
+            out.hit_raw(Rect::new(0.0, 240.0, 200.0, 100.0), None, 3);
+            out.end_hit_children(child);
+        }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<(u8, PointerPhase, u8)> {
+            match input {
+                ComponentInput::Pointer(ev, _) => {
+                    let mut out = match ev.phase {
+                        PointerPhase::Down => Update::consumed().with_capture(),
+                        PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+                        PointerPhase::Move => Update::consumed(),
+                    };
+                    if ev.activation().is_some() && let Some(h) = hit {
+                        out.push_intent((h.target, ev.phase, ev.click_count()));
+                    }
+                    out
+                }
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let ms = 1_000_000u64;
+    let vp = [400.0, 800.0];
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(DoubleTapProbe);
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+    comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+    let hits = assembly.hits;
+    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let send = |comps: &mut Components<DoubleTapProbe>, shell: &mut WindowShell<(), (), u8, u8>, src, phase, pos, t| {
+        let ev = PointerEvent::from_source(src, phase, pos, vp, t).with_device_ns(t);
+        dispatch_pointer_event(comps, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+    };
+    let f1 = PointerSource::Touch { id: 1 };
+    let f2 = PointerSource::Touch { id: 2 };
+    let pen = PointerSource::Pen { tool_id: 5 };
+
+    assert_eq!(send(&mut comps, &mut shell, f1, PointerPhase::Down, [40.0, 40.0], 10 * ms), vec![]);
+    assert_eq!(send(&mut comps, &mut shell, f1, PointerPhase::Up, [40.0, 40.0], 30 * ms), vec![(1, PointerPhase::Up, 1)]);
+    assert_eq!(send(&mut comps, &mut shell, f2, PointerPhase::Down, [60.0, 40.0], 130 * ms), vec![(1, PointerPhase::Down, 2)]);
+    assert!(!comps.has_capture(), "discrete Down2 strips capture");
+    assert_eq!(send(&mut comps, &mut shell, f2, PointerPhase::Move, [80.0, 40.0], 150 * ms), vec![]);
+    assert_eq!(send(&mut comps, &mut shell, f2, PointerPhase::Up, [80.0, 40.0], 180 * ms), vec![]);
+
+    assert_eq!(send(&mut comps, &mut shell, f1, PointerPhase::Down, [40.0, 160.0], 1_000 * ms), vec![]);
+    assert_eq!(send(&mut comps, &mut shell, f1, PointerPhase::Move, [49.0, 160.0], 1_010 * ms), vec![]);
+    assert_eq!(send(&mut comps, &mut shell, f1, PointerPhase::Up, [49.0, 160.0], 1_020 * ms), vec![(2, PointerPhase::Up, 1)], "9pt drift still clicks under A");
+    assert_eq!(send(&mut comps, &mut shell, f2, PointerPhase::Down, [49.0, 160.0], 1_120 * ms), vec![], "9pt drift on Tap 1 must not seed Down2");
+    assert_eq!(send(&mut comps, &mut shell, f2, PointerPhase::Up, [49.0, 160.0], 1_140 * ms), vec![(2, PointerPhase::Up, 1)]);
+    assert_eq!(send(&mut comps, &mut shell, f1, PointerPhase::Down, [52.0, 160.0], 1_240 * ms), vec![(2, PointerPhase::Down, 2)], "deferred Tap 2 fires on Down2");
+    assert_eq!(shell.next_timer_ns(&comps), None, "discrete Down2 skips hold timer");
+    assert_eq!(send(&mut comps, &mut shell, f1, PointerPhase::Up, [52.0, 160.0], 1_900 * ms), vec![]);
+
+    assert_eq!(send(&mut comps, &mut shell, pen, PointerPhase::Down, [40.0, 40.0], 3_000 * ms), vec![]);
+    assert_eq!(send(&mut comps, &mut shell, pen, PointerPhase::Up, [40.0, 40.0], 3_020 * ms), vec![(1, PointerPhase::Up, 1)]);
+    assert_eq!(send(&mut comps, &mut shell, pen, PointerPhase::Down, [55.0, 40.0], 3_120 * ms), vec![(1, PointerPhase::Down, 2)]);
+    assert_eq!(send(&mut comps, &mut shell, pen, PointerPhase::Cancel, [55.0, 40.0], 3_140 * ms), vec![]);
+
+    assert_eq!(send(&mut comps, &mut shell, f1, PointerPhase::Down, [40.0, 280.0], 4_000 * ms), vec![]);
+    assert_eq!(send(&mut comps, &mut shell, f1, PointerPhase::Up, [40.0, 280.0], 4_020 * ms), vec![(3, PointerPhase::Up, 1)]);
+    assert_eq!(send(&mut comps, &mut shell, f2, PointerPhase::Down, [40.0, 280.0], 4_120 * ms), vec![], "unbound scrollable button follows A");
+    assert_eq!(send(&mut comps, &mut shell, f2, PointerPhase::Move, [40.0, 320.0], 4_140 * ms), vec![]);
+    assert_eq!(send(&mut comps, &mut shell, f2, PointerPhase::Up, [40.0, 320.0], 4_160 * ms), vec![], "rapid drag on unbound button scrolls");
+}
+
+#[test]
+fn mouse_text_and_title_use_down_to_down_and_ordinary_control_keeps_in_bounds_drift() {
+    use crate::*;
+    use crate::window_chrome::{WindowCapabilities, WindowChromeInteraction, WindowChromeState};
+    let ms = 1_000_000u64;
+    let vp = [400.0, 800.0];
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let os_350 = DoubleClickPolicy { interval_ns: 350 * ms, distance: 8.0 };
+
+    {
+        struct TextRig(TextField);
+        impl Component for TextRig {
+            type Key = u8;
+            type Target = u8;
+            type Msg = crate::TextFieldEvent;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 1 }
+            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers { LeafOffers::tap(TapBinding::TEXT) }
+            fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<crate::TextFieldEvent> {
+                match input {
+                    ComponentInput::Pointer(ev, _) => self.0.pointer(ev, hit.is_some()),
+                    ComponentInput::Key(key, _) => self.0.key(key),
+                    _ => Update::ignored(),
+                }
+            }
+        }
+        let rect = Rect::new(0.0, 0.0, 200.0, 28.0);
+        let mut tf = TextField::default();
+        tf.place(Some(rect));
+        tf.open("hello world", 14.0, 1.0);
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.set_double_click_policy(os_350);
+        comps.push(TextRig(tf));
+        let send = |comps: &mut Components<TextRig>, phase, t| {
+            let ev = PointerEvent::from_source(mouse, phase, [20.0, 14.0], vp, t).with_device_ns(t);
+            comps.route_pointer_with_hit(&mut (), ev, Some((RoutedHit { owner: 1, target: 1 }, rect)))
+        };
+        let _ = send(&mut comps, PointerPhase::Down, 10 * ms);
+        let _ = send(&mut comps, PointerPhase::Up, 310 * ms);
+        let _ = send(&mut comps, PointerPhase::Down, 410 * ms);
+        let k = text_key(0x63, "", true, false);
+        let copied = comps.route_input(&1, &mut (), None, Rect::ZERO, ComponentInput::Key(&k, crate::KeyPhase::Down(None))).effects_vec();
+        assert!(copied.is_empty(), "mouse text Down1=10/Up1=310/Down2=410 exceeds 350ms Down->Down: {copied:?}");
+    }
+
+    {
+        struct DragTextRig(TextField);
+        impl Component for DragTextRig {
+            type Key = u8;
+            type Target = u8;
+            type Msg = crate::TextFieldEvent;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 1 }
+            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers { LeafOffers::tap(TapBinding::TEXT) }
+            fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<crate::TextFieldEvent> {
+                match input {
+                    ComponentInput::Pointer(ev, _) => self.0.pointer(ev, hit.is_some()),
+                    ComponentInput::Key(key, _) => self.0.key(key),
+                    _ => Update::ignored(),
+                }
+            }
+        }
+        let rect = Rect::new(0.0, 0.0, 200.0, 28.0);
+        let mut tf = TextField::default();
+        tf.place(Some(rect));
+        tf.open("abcdefghijklm world", 14.0, 1.0);
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.set_gesture_policy(contact_gestures::Policy::logical(1.0));
+        comps.set_double_click_policy(os_350);
+        comps.push(DragTextRig(tf));
+        let send = |comps: &mut Components<DragTextRig>, phase, pos, t| {
+            let ev = PointerEvent::from_source(mouse, phase, pos, vp, t).with_device_ns(t);
+            comps.route_pointer_with_hit(&mut (), ev, Some((RoutedHit { owner: 1, target: 1 }, rect)))
+        };
+        let _ = send(&mut comps, PointerPhase::Down, [16.0, 14.0], 10 * ms);
+        let _ = send(&mut comps, PointerPhase::Move, [28.0, 14.0], 30 * ms);
+        let _ = send(&mut comps, PointerPhase::Up, [28.0, 14.0], 50 * ms);
+        let _ = send(&mut comps, PointerPhase::Down, [16.0, 14.0], 110 * ms);
+        let k = text_key(0x63, "", true, false);
+        let copied = comps.route_input(&1, &mut (), None, Rect::ZERO, ComponentInput::Key(&k, crate::KeyPhase::Down(None))).effects_vec();
+        assert!(copied.is_empty(), "mouse selection drag of 12 pt must invalidate text double-click seed so next click places caret: {copied:?}");
+    }
+
+    {
+        struct TitleRig(WindowChromeInteraction);
+        impl Component for TitleRig {
+            type Key = u8;
+            type Target = u8;
+            type Msg = ();
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 1 }
+            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers { LeafOffers::tap(TapBinding::TITLE) }
+            fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+                match input {
+                    ComponentInput::Pointer(ev, interaction) => self.0.handle_pointer(hit.is_some(), None, ev, interaction).unwrap_or_else(Update::ignored),
+                    _ => Update::ignored(),
+                }
+            }
+        }
+        let rect = Rect::new(0.0, 0.0, 400.0, 40.0);
+        let mut chrome = WindowChromeInteraction::new();
+        chrome.set_chrome(WindowChromeState { capabilities: WindowCapabilities { maximize: true, ..Default::default() }, double_click: os_350, ..Default::default() });
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.set_double_click_policy(os_350);
+        comps.push(TitleRig(chrome));
+        let send = |comps: &mut Components<TitleRig>, phase, t| {
+            let ev = PointerEvent::from_source(mouse, phase, [100.0, 20.0], vp, t).with_device_ns(t);
+            comps.route_pointer_with_hit(&mut (), ev, Some((RoutedHit { owner: 1, target: 1 }, rect)))
+        };
+        let _ = send(&mut comps, PointerPhase::Down, 10 * ms);
+        let _ = send(&mut comps, PointerPhase::Up, 310 * ms);
+        let d2 = send(&mut comps, PointerPhase::Down, 410 * ms);
+        assert!(
+            !d2.ops.iter().any(|op| matches!(op, crate::UpdateOp::WindowCommand(crate::WindowCommand::ToggleMaximize))),
+            "mouse title Down1=10/Up1=310/Down2=410 exceeds 350ms Down->Down"
+        );
+    }
+
+    {
+        struct BtnRig;
+        impl Component for BtnRig {
+            type Key = u8;
+            type Target = u8;
+            type Msg = u8;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 1 }
+            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers { LeafOffers::tap(TapBinding::CONTROL) }
+            fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, u8, u8>) {
+                paint.hit_raw(Rect::new(0.0, 0.0, 40.0, 40.0), None, 1);
+            }
+            fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<u8> {
+                match input {
+                    ComponentInput::Pointer(ev, _) => button_pointer_update(ev, || Update::intent(ev.click_count())),
+                    _ => Update::ignored(),
+                }
+            }
+        }
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.set_gesture_policy(contact_gestures::Policy::logical(1.0));
+        comps.set_double_click_policy(os_350);
+        comps.push(BtnRig);
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+        let hits = assembly.hits;
+        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        let send = |comps: &mut Components<BtnRig>, shell: &mut WindowShell<(), (), u8, u8>, phase, pos, t| {
+            let ev = PointerEvent::from_source(mouse, phase, pos, vp, t).with_device_ns(t);
+            dispatch_pointer_event(comps, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+        };
+        assert_eq!(send(&mut comps, &mut shell, PointerPhase::Down, [10.0, 20.0], 10 * ms), vec![]);
+        assert_eq!(send(&mut comps, &mut shell, PointerPhase::Move, [19.0, 20.0], 20 * ms), vec![]);
+        assert_eq!(send(&mut comps, &mut shell, PointerPhase::Up, [19.0, 20.0], 30 * ms), vec![1]);
+        assert_eq!(send(&mut comps, &mut shell, PointerPhase::Down, [19.0, 20.0], 130 * ms), vec![]);
+        assert_eq!(send(&mut comps, &mut shell, PointerPhase::Up, [19.0, 20.0], 150 * ms), vec![2], "9 pt mouse release inside ordinary button must still double-click");
+    }
+}
+
+#[test]
+fn mouse_press_activated_control_does_not_emit_release_double_click() {
+    use crate::*;
+    struct PressBtn;
+    impl Component for PressBtn {
+        type Key = u8;
+        type Target = u8;
+        type Msg = u8;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn activate_on(_: &(), _: &u8) -> ActivateOn { ActivateOn::Press }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers { LeafOffers::tap(TapBinding::CONTROL) }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, u8, u8>) {
+            paint.hit_raw(Rect::new(0.0, 0.0, 40.0, 40.0), None, 1);
+        }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<u8> {
+            match input {
+                ComponentInput::Pointer(ev, _) => {
+                    let mut out = match ev.phase {
+                        PointerPhase::Down => Update::consumed().with_capture(),
+                        PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+                        PointerPhase::Move => Update::consumed(),
+                    };
+                    if ev.phase == PointerPhase::Up && ev.is_double_click() { out.push_intent(ev.click_count()); }
+                    out
+                }
+                _ => Update::ignored(),
+            }
+        }
+    }
+    let vp = [200.0, 200.0];
+    let ms = 1_000_000u64;
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(PressBtn);
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+    comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+    let hits = assembly.hits;
+    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let mut send = |phase, t| {
+        let ev = PointerEvent::from_source(mouse, phase, [20.0, 20.0], vp, t).with_device_ns(t);
+        dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+    };
+    let _ = send(PointerPhase::Down, 10 * ms);
+    let _ = send(PointerPhase::Up, 20 * ms);
+    let _ = send(PointerPhase::Down, 80 * ms);
+    assert!(send(PointerPhase::Up, 90 * ms).is_empty(), "ActivateOn::Press control must not deliver release double-click");
+}
+
+#[test]
+fn mouse_fourth_click_in_text_field_keeps_line_selection() {
+    use crate::*;
+    struct TextRig(TextField);
+    impl Component for TextRig {
+        type Key = u8;
+        type Target = u8;
+        type Msg = crate::TextFieldEvent;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers { LeafOffers::tap(TapBinding::TEXT) }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<crate::TextFieldEvent> {
+            match input {
+                ComponentInput::Pointer(ev, _) => self.0.pointer(ev, hit.is_some()),
+                ComponentInput::Key(key, _) => self.0.key(key),
+                _ => Update::ignored(),
+            }
+        }
+    }
+    let vp = [400.0, 200.0];
+    let ms = 1_000_000u64;
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let rect = Rect::new(0.0, 0.0, 200.0, 28.0);
+    let mut tf = TextField::default();
+    tf.place(Some(rect));
+    tf.open("hello world", 14.0, 1.0);
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(TextRig(tf));
+    for i in 0..4u64 {
+        let t = (10 + i * 50) * ms;
+        let d = PointerEvent::from_source(mouse, PointerPhase::Down, [20.0, 14.0], vp, t).with_device_ns(t);
+        let _ = comps.route_pointer_with_hit(&mut (), d, Some((RoutedHit { owner: 1, target: 1 }, rect)));
+        let u = PointerEvent::from_source(mouse, PointerPhase::Up, [20.0, 14.0], vp, t + 10 * ms).with_device_ns(t + 10 * ms);
+        let _ = comps.route_pointer_with_hit(&mut (), u, Some((RoutedHit { owner: 1, target: 1 }, rect)));
+    }
+    let k = text_key(0x63, "", true, false);
+    let copied = comps.route_input(&1, &mut (), None, Rect::ZERO, ComponentInput::Key(&k, crate::KeyPhase::Down(None))).effects_vec();
+    assert_eq!(copied, vec![Effect::WriteClipboardText("hello world".into())], "fourth mouse click must keep full line selection");
+}
+
+#[test]
+fn dial_copy_and_idle_blur_clear_double_click_seed() {
+    use crate::*;
+    use crate::widget::dial::{DialOutcome, DialState};
+    struct DialComp { dial: DialState, rect: Rect, deg: f64, node: accesskit::NodeId }
+    impl Component for DialComp {
+        type Key = u8;
+        type Target = u8;
+        type Msg = DialOutcome;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            LeafOffers::from(GestureOffers::direct_surface()).with_tap(TapBinding::CONTROL)
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, u8, u8>) {
+            paint.hit_raw(self.rect, None, 1);
+        }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<DialOutcome> {
+            match input {
+                ComponentInput::Pointer(ev, _) => {
+                    let out = self.dial.handle_pointer(ev, self.rect, self.deg, Some(0.0));
+                    if let DialOutcome::Changed { degrees, .. } = out { self.deg = degrees; }
+                    let mut upd = Update::intent(out).with_focus(self.node);
+                    upd = match ev.phase {
+                        PointerPhase::Down => upd.with_capture(),
+                        PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => upd.with_release(),
+                        PointerPhase::Move => upd,
+                    };
+                    upd
+                }
+                ComponentInput::Key(key, _) => {
+                    let out = self.dial.handle_key(key, self.deg, Some(0.0));
+                    if matches!(out, DialOutcome::Ignored) { Update::ignored() } else { Update::intent(out) }
+                }
+                ComponentInput::FocusLost(_) => {
+                    let _ = self.dial.cancel();
+                    Update::consumed()
+                }
+                _ => Update::ignored(),
+            }
+        }
+    }
+    let vp = [200.0, 200.0];
+    let ms = 1_000_000u64;
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let rect = Rect::new(0.0, 0.0, 28.0, 28.0);
+    let node = accesskit::NodeId(901);
+    let other = accesskit::NodeId(902);
+    for case in ["copy", "blur"] {
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(DialComp { dial: DialState::new(), rect, deg: 90.0, node });
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+        let hits = assembly.hits;
+        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        let send = |comps: &mut Components<DialComp>, shell: &mut WindowShell<(), (), u8, u8>, phase, t| {
+            let ev = PointerEvent::from_source(mouse, phase, [14.0, 26.0], vp, t).with_device_ns(t);
+            dispatch_pointer_event(comps, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+        };
+        let _ = send(&mut comps, &mut shell, PointerPhase::Down, 10 * ms);
+        let _ = send(&mut comps, &mut shell, PointerPhase::Up, 20 * ms);
+        if case == "copy" {
+            let k = text_key(0x63, "", true, false);
+            let _ = comps.route_input(&1, &mut (), None, Rect::ZERO, ComponentInput::Key(&k, crate::KeyPhase::Down(None)));
+        } else {
+            let _ = comps.set_focus(Some(other));
+            let _ = comps.route_input(&1, &mut (), None, Rect::ZERO, ComponentInput::FocusLost(node));
+        }
+        let _ = send(&mut comps, &mut shell, PointerPhase::Down, 80 * ms);
+        let up2 = send(&mut comps, &mut shell, PointerPhase::Up, 90 * ms);
+        assert!(
+            !up2.iter().any(|o| matches!(o, DialOutcome::DoubleTapReset { .. })),
+            "{case} while idle dial is seeded must clear dial double-click: {up2:?}"
+        );
+    }
+}
+
+#[test]
+fn outside_numeric_label_release_does_not_seed_double_click() {
+    use crate::*;
+    use crate::widget::number_field::{NumberFieldPolicy, NumericControlsState, NumericTarget};
+    #[derive(Clone)]
+    struct Pol;
+    impl NumberFieldPolicy for Pol {
+        fn parse(&self, text: &str) -> Option<f64> { text.parse().ok() }
+        fn edit_text(&self, v: f64) -> String { format!("{v}") }
+        fn step(&self, cur: f64, s: f64, _: bool) -> f64 { cur + s }
+        fn scrub(&self, cur: f64, px: f64, _: bool) -> f64 { cur + px }
+        fn default_value(&self) -> Option<f64> { Some(50.0) }
+    }
+    struct LabelComp { controls: NumericControlsState<u8, Pol>, rect: Rect }
+    impl Component for LabelComp {
+        type Key = u8;
+        type Target = u8;
+        type Msg = NumericControlAction<u8>;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            LeafOffers::from(GestureOffers::TAP).with_tap(TapBinding::CONTROL)
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, u8, u8>) {
+            paint.hit_raw(self.rect, None, 1);
+        }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<Self::Msg> {
+            let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            self.controls.pointer(ev, 1.0, || hit.map(|_| NumericTarget::Label(1, self.rect, Pol))).unwrap_or_else(Update::ignored)
+        }
+    }
+    let vp = [200.0, 200.0];
+    let ms = 1_000_000u64;
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let rect = Rect::new(20.0, 20.0, 80.0, 24.0);
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(LabelComp { controls: NumericControlsState::new(), rect });
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+    comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+    let hits = assembly.hits;
+    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let mut send = |phase, pos, t| {
+        let ev = PointerEvent::from_source(mouse, phase, pos, vp, t).with_device_ns(t);
+        dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+    };
+    let inside = [60.0, 42.0];
+    let outside = [60.0, 46.0];
+    let _ = send(PointerPhase::Down, inside, 10 * ms);
+    let _ = send(PointerPhase::Move, outside, 15 * ms);
+    let u1 = send(PointerPhase::Up, outside, 20 * ms);
+    assert!(u1.is_empty(), "releasing outside label rect must not emit LabelTap: {u1:?}");
+    let _ = send(PointerPhase::Down, inside, 80 * ms);
+    let u2 = send(PointerPhase::Up, inside, 90 * ms);
+    assert!(
+        !u2.iter().any(|a| matches!(a, NumericControlAction::DoubleTapReset { .. })),
+        "invalid outside label release must not seed a double-click: {u2:?}"
+    );
+}
+
+#[test]
+fn keyed_tap_seed_clears_when_target_disappears_in_live_mount() {
+    use crate::*;
+    struct KeyedComp;
+    impl Component for KeyedComp {
+        type Key = u8;
+        type Target = (MountId, u8);
+        type Msg = u8;
+        type BuildCtx<'a> = bool;
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn target_mount(target: &(MountId, u8)) -> Option<MountId> { Some(target.0) }
+        fn gesture_offers(_: &(), _: &(MountId, u8), _: &PointerEvent, _: Rect) -> LeafOffers {
+            LeafOffers::tap(TapBinding::CONTROL.keyed(777))
+        }
+        fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, (MountId, u8), u8>) {
+            let show_item = *inputs.current_frame();
+            let mount = paint.mount_id(&1).unwrap();
+            paint.hit_raw(Rect::new(0.0, 0.0, 200.0, 200.0), None, (mount, 0));
+            if show_item {
+                paint.hit_raw(Rect::new(20.0, 20.0, 60.0, 30.0), None, (mount, 1));
+            }
+        }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<(MountId, u8), u8>>, _: Rect, input: ComponentInput<'_, (MountId, u8), u8>) -> Update<u8> {
+            let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            match ev.phase {
+                PointerPhase::Down => if ev.is_double_click() { Update::intent(ev.click_count()) } else { Update::consumed().with_capture() },
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+                PointerPhase::Move => Update::consumed(),
+            }
+        }
+    }
+    let vp = [200.0, 200.0];
+    let ms = 1_000_000u64;
+    let f1 = PointerSource::Touch { id: 1 };
+    let f2 = PointerSource::Touch { id: 2 };
+    let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+    comps.push(KeyedComp);
+    let build = |comps: &mut Components<KeyedComp>, show: bool| {
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&show, vp, 1.0, &mut assembly.splice_target());
+        assembly.hits
+    };
+    let hits1 = build(&mut comps, true);
+    let dummy = (MountId::new(WidgetId::next(), MountGeneration::INITIAL), 99);
+    let mut shell: WindowShell<(), (), (MountId, u8), u8> = WindowShell::new(0, 0, [dummy; 3], ctk_scene::CornerCurve::SQUIRCLE);
+    let _ = dispatch_pointer_event(&mut comps, &hits1, &mut shell, &[], PointerEvent::from_source(f1, PointerPhase::Down, [40.0, 35.0], vp, 10 * ms).with_device_ns(10 * ms), |_, _, _, _, _| false, |_, _| ());
+    let _ = dispatch_pointer_event(&mut comps, &hits1, &mut shell, &[], PointerEvent::from_source(f1, PointerPhase::Up, [40.0, 35.0], vp, 20 * ms).with_device_ns(20 * ms), |_, _, _, _, _| false, |_, _| ());
+    let baseline = dispatch_pointer_event(&mut comps, &hits1, &mut shell, &[], PointerEvent::from_source(f2, PointerPhase::Down, [40.0, 35.0], vp, 80 * ms).with_device_ns(80 * ms), |_, _, _, _, _| false, |_, _| ()).intents_vec();
+    let _ = dispatch_pointer_event(&mut comps, &hits1, &mut shell, &[], PointerEvent::from_source(f2, PointerPhase::Up, [40.0, 35.0], vp, 90 * ms).with_device_ns(90 * ms), |_, _, _, _, _| false, |_, _| ());
+    assert_eq!(baseline, vec![2], "keyed target must pair when target stays live");
+
+    let _ = dispatch_pointer_event(&mut comps, &hits1, &mut shell, &[], PointerEvent::from_source(f1, PointerPhase::Down, [40.0, 35.0], vp, 500 * ms).with_device_ns(500 * ms), |_, _, _, _, _| false, |_, _| ());
+    let _ = dispatch_pointer_event(&mut comps, &hits1, &mut shell, &[], PointerEvent::from_source(f1, PointerPhase::Up, [40.0, 35.0], vp, 510 * ms).with_device_ns(510 * ms), |_, _, _, _, _| false, |_, _| ());
+    let _ = build(&mut comps, false);
+    let hits3 = build(&mut comps, true);
+    let d2 = dispatch_pointer_event(&mut comps, &hits3, &mut shell, &[], PointerEvent::from_source(f2, PointerPhase::Down, [40.0, 35.0], vp, 570 * ms).with_device_ns(570 * ms), |_, _, _, _, _| false, |_, _| ()).intents_vec();
+    assert!(d2.is_empty(), "keyed tap seed must clear when its hit target disappears even if mount stays live: {d2:?}");
 }

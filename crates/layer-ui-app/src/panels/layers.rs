@@ -3,7 +3,7 @@ use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 use accesskit::{NodeId, Role};
 use ctk::a11y::{labeled_node};
 use ctk::{
-    DoubleClickTracker, GestureAxis,
+    GestureAxis,
     ImeCursorState, ImeEvent, TextField, TextFieldEvent, Interaction, KeyPress, PointerEvent, PointerPhase, ScrollAreaKey,
     ScrollView, SliderGroup, SwipeReveal, Update, VirtualList, allows_drag_scroll,
     hash_key, in_scroll_hit_range, swipe_progress,
@@ -273,7 +273,6 @@ pub struct LayersPanel {
     eye_sweep: Option<EyeSweep>,
     swipe: SwipeReveal<(u64, u64)>,
     rename: InlineRename,
-    last_layer_click: DoubleClickTracker<(u64, u64)>,
     revision: u64,
     pub(super) revealed: Option<(u64, Option<u64>)>,
 }
@@ -321,7 +320,6 @@ impl LayersPanel {
             row_drag: None, eye_sweep: None, swipe: SwipeReveal::default(),
             numbers: NumericPanelControls::new(layer_ui::Panel::Layers, secondary),
             rename: InlineRename::new(crate::panel_ctx::scoped_panel_node(secondary, LAYER_RENAME_NODE_ID)),
-            last_layer_click: DoubleClickTracker::new(),
             revision: 0, revealed: None,
         }
     }
@@ -445,10 +443,10 @@ impl LayersPanel {
                     };
                     let layer = ctx.snapshot.and_then(|s| s.document.layers.iter().find(|l| l.id == id));
                     let title_rect = geometry.as_ref().map_or(Rect::ZERO, |g| g.title);
-                    if title_rect.contains(event.pos) && tap_action.is_none() {
-                        self.last_layer_click.press((document, id), event);
-                    } else {
-                        self.last_layer_click.clear();
+                    if event.is_double_click() && tap_action.is_none() && title_rect.contains(event.pos) && layer.is_some_and(|l| l.can_rename) {
+                        self.rename.start(id, ctx.snapshot, ctx.scale, true);
+                        return Update::intent(layer_doc_msg(document, LayerAction::BeginRename { id }))
+                            .with_focus(self.rename.node()).with_ime_changed();
                     }
                     let (cleared, swipe_rest) = (self.swipe.open_key().is_some_and(|open| *open != (document, id)), self.swipe.offset(&(document, id)));
                     let grabbed = self.swipe.grab((document, id));
@@ -497,7 +495,6 @@ impl LayersPanel {
                     return resp;
                 }
                 let Some(drag) = self.row_drag.as_mut() else { return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx); };
-                self.last_layer_click.tap(event, false);
                 let mut resp = Update::consumed();
                 let origin = drag.drag.origin();
                 let dx = event.pos[0] - origin[0];
@@ -508,16 +505,16 @@ impl LayersPanel {
                     drag.motion = if axis == GestureAxis::Horizontal && allows_drag_scroll(event.source) && !drag.prefer_drag && can_swipe {
                         RowMotion::Swipe
                     } else { RowMotion::Reorder };
-                    self.last_layer_click.clear();
                 }
                 match drag.motion {
                     RowMotion::Tap => {}
                     RowMotion::Swipe => {
                         self.swipe.track((drag.document, drag.id), drag.swipe.offset(drag.swipe_origin, dx));
                         self.bump();
-                        resp.rebuild = true;
+                        resp = resp.veto_tap().with_rebuild();
                     }
                     RowMotion::Reorder => {
+                        resp = resp.veto_tap();
                         drag.drag.move_free(event.pos, event.device_ns, event.now_ns);
                         let candidate = drag.can_reorder.then(|| drop_target_at(ctx, drag.id, event.pos)).flatten()
                             .zip(ctx.snapshot);
@@ -574,17 +571,18 @@ impl LayersPanel {
                             {
                                 self.swipe.close();
                                 self.bump();
-                                return Update::intent(AppIntent::from(action)).with_release().with_rebuild();
+                                return Update::intent(AppIntent::from(action)).with_release().with_rebuild().veto_tap();
                             }
-                            return resp;
+                            return resp.veto_tap();
                         }
                         let layer = ctx.snapshot.and_then(|s| s.document.layers.iter().find(|l| l.id == drag.id));
                         let eligible = drag.title_rect.contains(event.pos) && layer.is_some_and(|l| l.can_rename);
-                        if self.last_layer_click.tap(event, eligible).is_some() {
+                        if eligible && event.is_double_click() {
                             self.rename.start(drag.id, ctx.snapshot, ctx.scale, true);
                             return Update::intent(layer_doc_msg(drag.document, LayerAction::BeginRename { id: drag.id }))
                                 .with_focus(self.rename.node()).with_ime_changed().with_release();
                         }
+                        if !eligible { resp = resp.veto_tap(); }
                         let on_thumb = drag.thumbnail_rect.contains(event.pos);
                         let primary = event.modifiers.primary();
                         if on_thumb && primary && layer.is_some_and(|l| !l.group) {
@@ -632,7 +630,6 @@ impl LayersPanel {
             if sweep.swept { upd.push_intent(layer_doc_msg(sweep.document, LayerAction::VisibilitySweep { phase: layer_ui::ContactPhase::Cancel, id: None, value: sweep.value })); }
             resp.merge(upd);
         }
-        self.last_layer_click.clear();
         if let Some(drag) = self.row_drag.take() {
             if self.swipe.open_key() == Some(&(drag.document, drag.id)) { self.swipe.close(); }
             self.bump();

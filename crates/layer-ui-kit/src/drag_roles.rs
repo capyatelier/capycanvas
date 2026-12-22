@@ -110,11 +110,11 @@ mod tests {
             (*target == Target::Scroll).then_some(&mut self.scroll)
         }
 
-        fn gesture_offers(_ctx: &Self::EventCtx<'_>, target: &Self::Target, ev: &PointerEvent, _rect: Rect) -> Option<GestureOffers> {
+        fn gesture_offers(_ctx: &Self::EventCtx<'_>, target: &Self::Target, ev: &PointerEvent, _rect: Rect) -> ctk::LeafOffers {
             match target {
-                Target::BarTrack => slider(ev.source, false),
-                Target::BarNumber => readout(ev.source, true),
-                Target::Scroll => None,
+                Target::BarTrack => slider(ev.source, false).into(),
+                Target::BarNumber => readout(ev.source, true).into(),
+                Target::Scroll => ctk::LeafOffers::NONE,
             }
         }
 

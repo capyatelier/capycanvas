@@ -22,6 +22,29 @@ pub enum DragClaim {
     Direct,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LeafOffers {
+    pub gestures: Option<GestureOffers>,
+    pub tap: Option<crate::TapBinding>,
+}
+
+impl LeafOffers {
+    pub const NONE: Self = Self { gestures: None, tap: None };
+    pub const fn gestures(offers: GestureOffers) -> Self { Self { gestures: Some(offers), tap: None } }
+    pub const fn tap(tap: crate::TapBinding) -> Self { Self { gestures: None, tap: Some(tap) } }
+    pub const fn with_tap(mut self, tap: crate::TapBinding) -> Self { self.tap = Some(tap); self }
+    pub const fn maybe_tap(mut self, tap: Option<crate::TapBinding>) -> Self { self.tap = tap; self }
+    pub const fn with_gestures(mut self, gestures: Option<GestureOffers>) -> Self { self.gestures = gestures; self }
+}
+
+impl From<GestureOffers> for LeafOffers {
+    fn from(offers: GestureOffers) -> Self { Self::gestures(offers) }
+}
+
+impl From<Option<GestureOffers>> for LeafOffers {
+    fn from(gestures: Option<GestureOffers>) -> Self { Self { gestures, tap: None } }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GestureOffers(u16);
 impl GestureOffers {
@@ -89,11 +112,15 @@ impl GestureOffers {
             _ => false,
         }
     }
-    fn offered<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, rect: Rect) -> Option<Self> {
+    fn from_declared<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, declared: crate::LeafOffers) -> Option<Self> {
         let hold = crate::allows_long_press(event.source) && C::holds_for_context(ctx, target);
         let tooltip_hold = event.source.is_touch() && !hold && C::holds_for_tooltip(ctx, target);
         let scroll = C::scroll_area(ctx, target).filter(|b| b.max_scroll_y > 0.0 && crate::allows_drag_scroll(event.source)).map(|b| Self::scroll(b.axis));
-        let offers = match (C::gesture_offers(ctx, target, event, rect), scroll) { (Some(declared), Some(scroll)) => Some(declared | scroll), (declared, scroll) => declared.or(scroll) };
+        let declared_gestures = match (declared.gestures, declared.tap) {
+            (Some(g), Some(_)) => Some(g | Self::TAP),
+            (g, _) => g,
+        };
+        let offers = match (declared_gestures, scroll) { (Some(declared), Some(scroll)) => Some(declared | scroll), (declared, scroll) => declared.or(scroll) };
         let offers = if tooltip_hold {
             let base = offers.unwrap_or(Self::TAP);
             Some(Self((base.0 & !Self::NEEDS_COMPETITOR) | Self::HOLD.0))
@@ -101,6 +128,9 @@ impl GestureOffers {
             offers
         };
         offers.map(|offers| if hold { Self((offers.0 & !Self::NEEDS_COMPETITOR) | Self::HOLD_DRAG.0) } else { offers })
+    }
+    fn offered<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, rect: Rect) -> Option<Self> {
+        Self::from_declared::<C>(ctx, target, event, C::gesture_offers(ctx, target, event, rect))
     }
     fn competes_with_tap(self) -> bool { self.0 & (Self::DRAG_BITS | Self::SCROLL_MASK | Self::MULTI_TAP.0) != 0 }
     fn direct(self) -> bool { self.0 & Self::PRESS != 0 }
@@ -255,12 +285,17 @@ impl<C: Component> MountedContacts<C> {
         hits: &OwnedHits<C::Target, C::Key>,
         scrolls: &[crate::ScrollHitOffset],
         event: &PointerEvent,
+        leaf_offers: Option<GestureOffers>,
     ) -> (OfferPath<C>, Vec<(Option<ctk_scene::ScrollId>, crate::hit::ScrollViewportMark)>)
     where C::Target: Clone {
         let mut path = Vec::new();
         let mut meta = Vec::new();
-        for (_, hit, rect, sid, vp) in hits.hit_path_entries_for(event.pos, scrolls, Some(event.source)) {
-            let offers = GestureOffers::offered::<C>(ctx, &hit.target, event, rect).unwrap_or(GestureOffers::NONE);
+        for (i, (_, hit, rect, sid, vp)) in hits.hit_path_entries_for(event.pos, scrolls, Some(event.source)).enumerate() {
+            let offers = if i == 0 && let Some(first) = leaf_offers {
+                first
+            } else {
+                GestureOffers::offered::<C>(ctx, &hit.target, event, rect).unwrap_or(GestureOffers::NONE)
+            };
             path.push(((hit.clone(), rect), offers));
             meta.push((sid, vp));
         }
@@ -516,14 +551,14 @@ impl<C: Component> Components<C> {
     }
 
     fn caption_handoff(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target, C::Key>, lane: ContactLane,
-        event: &PointerEvent, current: Option<&ComponentHit<C>>,
+        event: &PointerEvent, current: Option<&ComponentHit<C>>, ordinary: Option<GestureOffers>,
     ) -> Option<(Update<C::Msg>, CaptureTransition)> where C::Target: Clone + PartialEq {
         let slot = lane.index();
         match event.phase {
             PointerPhase::Down => {
                 self.captions[slot] = current.filter(|_| !event.source.is_touch() && !self.dispatcher.has_lane_capture(lane) && hits.caption_beneath(event.pos))
                     .map(|(leaf, rect)| {
-                        let declared = GestureOffers::offered::<C>(ctx, &leaf.target, event, *rect).unwrap_or(GestureOffers::NONE);
+                        let declared = ordinary.unwrap_or(GestureOffers::NONE);
                         let directional = if C::directional_claim(ctx, leaf, *rect, event).is_some() { GestureOffers::drag(DragClaim::Both) } else { GestureOffers::NONE };
                         CaptionHandle { origin: event.pos, grant: event.take_press_grant(), claims: declared | directional | C::drag_claims(ctx, &leaf.target) }
                     });
@@ -536,6 +571,7 @@ impl<C: Component> Components<C> {
                 let axis = if delta[0].abs() >= delta[1].abs() { Axis::Horizontal } else { Axis::Vertical };
                 if handle.claims.admits(Intent::Drag(axis), 1) { return None; }
                 let grant = handle.grant?;
+                self.interaction.clicks.clear();
                 let mut out = Update::consumed();
                 if let Some(mut group) = self.gestures[slot].take() {
                     out.merge(group.cancel(ctx, &mut self.entries, &self.index));
@@ -556,21 +592,13 @@ impl<C: Component> Components<C> {
         }
     }
 
-    pub(crate) fn route_mounted_pointer(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target,C::Key>,
-        scrolls: &[crate::ScrollHitOffset], event: PointerEvent, current: Option<ComponentHit<C>>,
+    pub(super) fn route_mounted_pointer_inner(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target,C::Key>,
+        scrolls: &[crate::ScrollHitOffset], mut event: PointerEvent, current: Option<ComponentHit<C>>, leaf_offers: Option<crate::LeafOffers>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
-        let result = self.route_mounted_pointer_inner(ctx, hits, scrolls, event, current);
-        self.sync_contact(lane);
-        result
-    }
-
-    fn route_mounted_pointer_inner(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target,C::Key>,
-        scrolls: &[crate::ScrollHitOffset], event: PointerEvent, current: Option<ComponentHit<C>>,
-    ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
-        let lane = ContactLane::of(event.source);
-        let mut event = event.with_policy(self.gesture_policy).with_double_click(self.double_click);
-        if let Some(handoff) = self.caption_handoff(ctx, hits, lane, &event, current.as_ref()) { return handoff; }
+        let ordinary = current.as_ref().zip(leaf_offers)
+            .and_then(|((leaf, _), declared)| GestureOffers::from_declared::<C>(ctx, &leaf.target, &event, declared));
+        if let Some(handoff) = self.caption_handoff(ctx, hits, lane, &event, current.as_ref(), ordinary) { return handoff; }
         let phase = contact_phase(event.phase);
         if let Some(g) = self.gestures[lane.index()].as_ref().filter(|g| g.is_direct()) {
             let joining = (g.direct == DirectMode::Chord && phase == Phase::Down && event.source.is_touch()).then(|| {
@@ -590,10 +618,9 @@ impl<C: Component> Components<C> {
                 return self.route_pointer_tracked(ctx, Some((hits, scrolls)), event, current);
             };
             let directional = C::directional_claim(ctx, leaf, *rect, &event);
-            let ordinary = GestureOffers::offered::<C>(ctx, &leaf.target, &event, *rect);
             let drag_scroll_source = crate::allows_drag_scroll(event.source);
             let (mut path, meta) = if directional.is_some() || ordinary.is_some() || drag_scroll_source {
-                MountedContacts::<C>::path_with_scroll_meta(ctx, hits, scrolls, &event)
+                MountedContacts::<C>::path_with_scroll_meta(ctx, hits, scrolls, &event, Some(ordinary.unwrap_or(GestureOffers::NONE)))
             } else {
                 (Vec::new(), Vec::new())
             };

@@ -48,7 +48,15 @@ pub fn curve_form_actions<I>(view: &CurveEditorView, event: &FormEvent<I>, tap: 
             }
             let radius = crate::pointer_kind(source).map(layer_ui::curve_pick_radius);
             let contact_phase = match phase {
-                PointerPhase::Down => { tap.pending = (epoch, view.points.len()); ContactPhase::Down }
+                PointerPhase::Down => {
+                    if let Some(first) = double_first && tap.first.0 == epoch {
+                        let prev_count = tap.first.1;
+                        tap.first = (epoch, view.points.len());
+                        return vec![curve_remove(rect, inset, epoch, point, Some(prev_count), Some(first), radius)];
+                    }
+                    tap.pending = (epoch, view.points.len());
+                    ContactPhase::Down
+                }
                 PointerPhase::Move => ContactPhase::Move,
                 PointerPhase::Up => {
                     if let Some(first) = double_first && tap.first.0 == epoch {

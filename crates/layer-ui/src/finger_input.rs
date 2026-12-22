@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 struct Draft {
     working: layer_core::WorkingState,
+    tool: LayerCanvasTool,
     path: Vec<layer_core::Point>,
     paths: vector_paths::VectorPaths,
     points: vector_points::VectorPoints,
@@ -29,6 +30,7 @@ impl FingerInput {
         Self { device: if matches!(platform, Platform::Android | Platform::Ios) { DeviceClass::Tablet } else { DeviceClass::Desktop }, ..Self::default() }
     }
     pub fn owns(&self, id: u64) -> bool { self.contact.as_ref().is_some_and(|contact| contact.id == id) }
+    pub fn has_contact(&self) -> bool { self.contact.is_some() }
     pub fn recognizing(&self) -> bool { self.contact.is_some() || self.withdrawn }
 }
 impl<R: CanvasRenderer> UiSession<R> {
@@ -62,7 +64,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn capture_finger_draft(&mut self, event: &PenEvent) {
         if event.tool != layer_engine::ToolKind::Finger || event.phase != PenPhase::Down
             || self.finger.contact.as_ref().is_none_or(|contact| contact.draft.is_some() || contact.time_ns != event.timestamp_ns) { return; }
-        let draft = Draft { working: self.engine.document().working.clone(), path: self.layer_interaction.path.clone(),
+        let draft = Draft { working: self.engine.document().working.clone(), tool: self.layer_interaction.tool, path: self.layer_interaction.path.clone(),
             paths: self.vector_paths.clone(), points: self.vector_points.clone(), selection: self.selection_tools.clone() };
         self.finger.contact.as_mut().unwrap().draft = Some(draft);
     }
@@ -74,6 +76,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let pointer = self.interaction.pointer.filter(|pointer| pointer.kind == PointerKind::Touch);
         let raw = self.finger.raw.take();
         if contact.is_none() && pointer.is_none() && raw.is_none() { return Ok(()); }
+        self.vector_taps.clear_sequence();
+        self.cancel_provisional_vector_anchor()?;
         self.release_finger_cursor();
         if let Some(raw) = raw && let Some(event) = self.take_pen_cancel(raw, layer_engine::ToolKind::Finger) {
             self.admit_pen(event);
@@ -86,6 +90,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(contact) = contact {
             if let Some(draft) = contact.draft {
                 self.engine.preview_edit(layer_core::Edit::Working(draft.working)).map_err(error)?;
+                self.layer_interaction.tool = draft.tool;
+                self.state.layer_tools.tool = draft.tool;
                 self.layer_interaction.path = draft.path;
                 self.vector_paths.restore_contact(draft.paths);
                 self.vector_points = draft.points;
@@ -163,6 +169,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             UiInput::Blur => {
+                self.vector_taps.clear_all();
+                let _ = self.cancel_provisional_vector_anchor();
                 self.withdraw_finger(reply)?;
                 self.finger.rejected.clear();
                 self.finger.pen = None;

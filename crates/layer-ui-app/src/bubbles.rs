@@ -126,9 +126,9 @@ fn bubble_down(layout: &crate::host::LayoutTree, hit: LocalHit) -> Option<Bubble
     Some(BubbleDown { part, presented, face: crate::targets::bubble_face_rect(layout, part.id())? })
 }
 
-pub(crate) fn gesture_offers(layout: &crate::host::LayoutTree, hit: LocalHit, source: ctk::PointerSource) -> Option<ctk::GestureOffers> {
-    let down = bubble_down(layout, hit)?;
-    BubbleInteraction::gesture_offers(down.presented, down.part.hit(), source)
+pub(crate) fn gesture_offers(layout: &crate::host::LayoutTree, hit: LocalHit, source: ctk::PointerSource, pos: [f32; 2]) -> ctk::LeafOffers {
+    let Some(down) = bubble_down(layout, hit) else { return ctk::LeafOffers::NONE };
+    BubbleInteraction::gesture_offers(down, source, pos)
 }
 
 pub(crate) fn additional_contact_reach(layout: &crate::host::LayoutTree, hit: LocalHit) -> Option<ctk_scene::Rect> {
@@ -1014,12 +1014,24 @@ mod tests {
             touch(host, 1, ContactPhase::Up, p_start, ms + 60), touch(host, 2, ContactPhase::Up, center, ms + 70)].concat();
         let pinch_then_tap = [pinch(&mut host, 3_000), tap(&mut host, 3_150)].concat();
         assert!(!resets(&pinch_then_tap), "a ring press a second finger cancels is not a click");
-        let tap_then_pinch = [tap(&mut host, 6_000), pinch(&mut host, 6_150)].concat();
-        assert!(!resets(&tap_then_pinch), "a second click a second finger cancels does not reset");
+        let _ = tap(&mut host, 6_000);
+        let touch_down2 = touch(&mut host, 2, ContactPhase::Down, p_start, 6_150);
+        assert!(resets(&touch_down2), "touch double-tap resets on second press");
+        let touch_tail = [touch(&mut host, 2, ContactPhase::Move, [p_start[0] + 57., p_start[1]], 6_170), touch(&mut host, 2, ContactPhase::Up, p_start, 6_190)].concat();
+        assert!(touch_tail.is_empty(), "matched touch second press drains tail");
         let away = [p_start[0] + 57., p_start[1]];
-        let wander = [tap(&mut host, 9_000), touch(&mut host, 1, ContactPhase::Down, p_start, 9_150), touch(&mut host, 1, ContactPhase::Move, away, 9_170),
-            touch(&mut host, 1, ContactPhase::Move, p_start, 9_190), touch(&mut host, 1, ContactPhase::Up, p_start, 9_200)].concat();
-        assert!(!resets(&wander), "a second press that strays and comes back does not reset");
+        let first_wander = [touch(&mut host, 1, ContactPhase::Down, p_start, 9_000), touch(&mut host, 1, ContactPhase::Move, away, 9_020),
+            touch(&mut host, 1, ContactPhase::Move, p_start, 9_040), touch(&mut host, 1, ContactPhase::Up, p_start, 9_050), tap(&mut host, 9_150)].concat();
+        assert!(!resets(&first_wander), "a first touch press that strays past slop and comes back cannot seed a reset");
+        let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, p_start, vp, 12_000_000_000);
+        let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, p_start, vp, 12_010_000_000);
+        let mouse_wander: Vec<_> = [
+            host.pointer_event(ContactPhase::Down, PointerButton::Primary, p_start, vp, 12_060_000_000),
+            host.pointer_event(ContactPhase::Move, PointerButton::Primary, away, vp, 12_070_000_000),
+            host.pointer_event(ContactPhase::Move, PointerButton::Primary, p_start, vp, 12_080_000_000),
+            host.pointer_event(ContactPhase::Up, PointerButton::Primary, p_start, vp, 12_090_000_000),
+        ].into_iter().flat_map(|o| o.into_ui_actions()).collect();
+        assert!(!resets(&mouse_wander), "a mouse second press that strays and comes back does not reset");
     }
 
     #[test]

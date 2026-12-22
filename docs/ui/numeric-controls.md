@@ -212,8 +212,9 @@ Arrow keys move a selected point by 1/255 of the graph range; Shift moves it by
 cancels its live edit. Point selection and the active channel belong to the
 session and do not add undo entries. Stale contacts from a previous page, layer
 or document are ignored. Cancelling a contact or live edit does not make the
-graph's queued input stale, so a double-tap whose second contact is cancelled
-still removes its point.
+graph's queued input stale. Double-tapping a point with touch or pen removes it
+on the second press and drains that contact through release; mouse removes on
+the second release.
 
 Every client presents the same shared page selector, graph axes and point fields.
 Unfinished text survives a model refresh; page, layer and document changes

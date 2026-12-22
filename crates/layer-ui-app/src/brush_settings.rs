@@ -1150,13 +1150,19 @@ fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushIte
                 let source = snap.controls.find_action(ControlSurface::BrushSettings, &raw)
                     .unwrap_or(layer_ui::ControlRef { revision: 0, surface: ControlSurface::BrushSettings as u32, slot: 0 });
                 let fb = match fallback {
-                    Some(fb_val) => ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &id, ContactPhase::Up)
-                        .map(|cid| ControlInput::Up {
+                    Some(fb_val) => match ctx.state_mut().brush_settings.active_contact.step(crate::panels::STREAM_BRUSH_SLIDER, &id, ContactPhase::Up) {
+                        Some(cid) => Some(ControlInput::Up {
                             id: cid,
                             action: Box::new(UiAction::ToolSettingContact {
                                 id: setting.into(), phase: ContactPhase::Up, value: Some(fb_val), gesture_id: 0,
                             }),
                         }),
+                        None => {
+                            let ui = UiAction::SetToolSetting { id: setting.into(), value: fb_val };
+                            let fb_source = snap.controls.find_action(ControlSurface::BrushSettings, &ui).unwrap_or(source);
+                            Some(ControlInput::Activate { source: fb_source, action: Box::new(ui) })
+                        }
+                    },
                     None => Some(ControlInput::Tap { source }),
                 };
                 Update::intent(AppIntent::from(ControlInput::double_tap(source, raw, fb)))
@@ -1242,10 +1248,8 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
             upd.with_rebuild().with_ime_changed()
         }
         FormEvent::Escape(_) => action(Some(brush(BrushSettingsAction::Close))),
-        FormEvent::Reset(DialogItem::Brush(brush_item)) => match snap.as_deref().and_then(|snap| activate(snap, view, part(brush_item, FormTarget::Reset))) {
-            Some(Activation::Action(reset)) => action(Some(reset)),
-            _ => Update::consumed(),
-        },
+        FormEvent::Reset(DialogItem::Brush(brush_item)) => action(snap.as_deref()
+            .and_then(|snap| match activate(snap, view, part(brush_item, FormTarget::Reset)) { Some(Activation::Action(a)) => Some(a), _ => None })),
         FormEvent::Press(node) => click(ctx, node).unwrap_or_else(Update::consumed),
         FormEvent::Contact { item: DialogItem::Brush(BrushItem::Curve(pen)), .. } | FormEvent::Key { item: DialogItem::Brush(BrushItem::Curve(pen)), .. } => {
             let Some(input) = pen_input(view, pen) else { return Update::consumed() };
@@ -1291,6 +1295,16 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
 }
 
 fn pen_input(view: &BrushSettingsView, pen: PenInput) -> Option<&layer_ui::BrushPenInputView> { view.pen.active.iter().find(|input| input.input == pen) }
+
+pub(crate) fn curve_epoch(snap: Option<&UiSnapshot>, pen: PenInput) -> Option<(u32, u64)> {
+    let view = view(snap)?;
+    Some((view.preset, pen_input(view, pen)?.curve.controls.epoch))
+}
+
+pub(crate) fn resettable_label_preset(snap: Option<&UiSnapshot>, item: BrushItem) -> Option<u32> {
+    let (snap, view) = (snap?, view(snap)?);
+    (slider(view, item).is_some() || matches!(activate(snap, view, part(item, FormTarget::Reset)), Some(Activation::Action(_)))).then_some(view.preset)
+}
 
 fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit) -> Update<AppIntent> {
     let node = OverlayPart::Form(part).node();

@@ -72,6 +72,11 @@ fn button(calibration_item: CalibrationItem, label: &str, class: CapyButton, ena
 }
 fn part(calibration: CalibrationItem, target: FormTarget) -> FormPart<DialogItem> { FormPart { item: item(calibration), target } }
 
+pub(crate) fn curve_epoch(snap: Option<&UiSnapshot>) -> Option<(bool, u32, u64)> {
+    let cal = Calibration::of(snap)?;
+    Some((cal.tilt().is_some(), cal.panel().id, cal.panel().editor.controls.epoch))
+}
+
 pub(crate) fn visible(ctx: &CapyCtx<'_>) -> bool {
     if ctx.frame().resolved.is_some_and(|r| r.phone.is_some()) {
         return ctx.state().phone.sheet.owns(|kind| kind == layer_ui::PhoneSheetKind::Calibration);

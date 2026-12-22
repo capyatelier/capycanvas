@@ -326,7 +326,11 @@ Hosts supply native contact timestamps and optional platform touch slop,
 long-press time and double-tap time (Android reads `ViewConfiguration`, Linux
 portals may provide a drag threshold, and other hosts use the shared 8 pt slop,
 400 ms hold and 300 ms double-tap defaults); the resolved policy carries over to
-every drawing opened in the window. The shared recognizer turns a tap into an
+every drawing opened in the window. Touch and pen double-taps pair a first tap
+that stayed within slop with a second press 40–300 ms after the first lift
+(using the resolved maximum), firing discrete actions on the second press and
+draining that contact through release; mouse keeps the operating system's
+double-click timing. The shared recognizer turns a tap into an
 action only when all of these hold:
 
 - Two to four fingers land without lifting in between.

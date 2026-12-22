@@ -25,6 +25,7 @@ impl PanelTextInput {
     pub fn close(&mut self) -> Option<String> { self.field.close() }
     pub fn active_editor(&self, node: NodeId) -> Option<&TextField> { self.field.focused_by(Some(node)).then_some(&self.field) }
     pub fn matches_active(&self, key: u64, node: NodeId) -> bool { self.key == key && self.field.focused_by(Some(node)) }
+    pub fn matches_open(&self, key: u64) -> bool { self.key == key && self.field.is_open() }
     pub fn set_scale(&mut self, scale: f32) { self.field.set_scale(scale); }
     pub fn ime_state(&mut self) -> Option<ImeCursorState> { self.field.ime_state() }
     pub fn event(&mut self, event: &PanelEvent<'_, '_>) -> Option<Update<TextFieldEvent>> {

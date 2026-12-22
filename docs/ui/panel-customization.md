@@ -538,7 +538,9 @@ not scroll, rows do not tear off, tabs do not move, and a press on a tab strip
 selects its tab on release. Hold-to-drag tiles yield before their hold arms.
 
 Double-clicking or double-tapping in a column edge's reach resets its owner to
-its preferred width, except on buttons, rows and swipe controls.
+its preferred width, except on buttons, rows and swipe controls. Touch and pen
+double-taps fire on the second press and drain that contact through release;
+mouse resets on the second release.
 
 Rust owns the whole gesture. `DockLayout::divider_column` decides ownership,
 published as `Divider::owner_side`, and one owner model in the session turns

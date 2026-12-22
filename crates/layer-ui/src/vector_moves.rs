@@ -10,50 +10,35 @@ pub(super) const PICK_PRECISE_PT: f64 = 6.;
 pub(super) const DRAG_THRESHOLD_PT: f64 = 3.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum VectorTapDevice { Mouse, Pen, Finger }
-impl VectorTapDevice {
-    pub(super) fn from_tool(tool: layer_engine::ToolKind) -> Self {
-        match tool {
-            layer_engine::ToolKind::Finger => Self::Finger,
-            layer_engine::ToolKind::Mouse => Self::Mouse,
-            _ => Self::Pen,
-        }
-    }
+pub(super) enum VectorTapKey {
+    Path(OccurrenceHandle, ItemId),
+    Anchor(OccurrenceHandle, super::vector_points::PointRef),
 }
 
-struct PendingPathTap {
-    item: ItemId,
-    device: VectorTapDevice,
-    reach: f64,
-    down_ns: u64,
-    narrowed_from: Option<BTreeSet<ItemId>>,
-    strayed: bool,
+#[derive(Default)]
+pub(super) struct VectorTaps {
+    pub(super) sequence: contact_gestures::TapSequence<VectorTapKey>,
+    pub(super) drained: Option<(contact_gestures::TapDevice, u64)>,
+    pub(super) narrowed_from: Option<BTreeSet<ItemId>>,
+    pub(super) provisional_anchor: Option<(OccurrenceHandle, VectorObject, VectorObject)>,
+}
+
+impl VectorTaps {
+    pub(super) fn clear_sequence(&mut self) {
+        self.sequence.clear();
+        self.narrowed_from = None;
+    }
+
+    pub(super) fn clear_all(&mut self) {
+        self.clear_sequence();
+        self.drained = None;
+    }
 }
 
 enum Gesture {
-    Drag { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, start: [f64; 2], offset: [f64; 2], nudge: Option<String>, original: Option<VectorObject>, narrow: Option<ItemId>, moved: bool, tap: Option<PendingPathTap> },
+    Drag { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, start: [f64; 2], offset: [f64; 2], nudge: Option<String>, original: Option<VectorObject>, narrow: Option<ItemId>, moved: bool, tap_item: Option<ItemId>, narrowed_from: Option<BTreeSet<ItemId>> },
     Marquee { layer: OccurrenceHandle, start: [f64; 2], end: [f64; 2], adding: bool },
-    Transform { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, paths: Vec<Position>, frame: Frame, handle: FrameHandle, press: [f64; 2], original: VectorObject, latest: Option<([f64; 2], Modifiers)>, delta: Option<Affine64>, tap: Option<PendingPathTap> },
-}
-
-struct PathClick {
-    layer: OccurrenceHandle,
-    item: ItemId,
-    point: [f64; 2],
-    up_ns: u64,
-    device: VectorTapDevice,
-    narrowed_from: Option<BTreeSet<ItemId>>,
-}
-
-impl PathClick {
-    fn matches(&self, (layer, item, device): (OccurrenceHandle, ItemId, VectorTapDevice), point: [f64; 2], reach: f64, now_ns: u64, interval_ns: u64) -> bool {
-        self.layer == layer
-            && self.item == item
-            && self.device == device
-            && (point[0] - self.point[0]).hypot(point[1] - self.point[1]) <= reach
-            && now_ns >= self.up_ns
-            && now_ns - self.up_ns <= interval_ns
-    }
+    Transform { layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, paths: Vec<Position>, frame: Frame, handle: FrameHandle, press: [f64; 2], original: VectorObject, latest: Option<([f64; 2], Modifiers)>, delta: Option<Affine64>, tap_item: Option<ItemId>, strayed: bool },
 }
 
 #[derive(Clone, Default)]
@@ -81,7 +66,6 @@ pub(super) struct VectorMoves {
     pub(super) shown_styles: Option<PathStyles>,
     pub(super) index: RefCell<VectorIndex>,
     context: (bool, bool, Option<u32>),
-    click: Option<PathClick>,
     pub(super) color_scrub: Option<VectorRestyleScrub>,
     pub(super) width_scrub: Option<VectorRestyleScrub>,
 }
@@ -89,7 +73,6 @@ pub(super) struct VectorMoves {
 impl VectorMoves {
     pub(super) fn gesturing(&self) -> bool { self.gesture.is_some() }
     pub(super) fn transform_waiting(&self) -> bool { matches!(self.gesture, Some(Gesture::Transform { latest: Some(_), .. })) }
-    pub(super) fn clear_click(&mut self) { self.click = None; }
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
@@ -150,14 +133,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (min, size) = ([x0 + ox, y0 + oy], [(x1 - x0).max(1e-3), (y1 - y0).max(1e-3)]);
         Some(Frame { unit: Affine64([size[0], 0., 0., size[1], min[0], min[1]]), pivot: [min[0] + size[0] * 0.5, min[1] + size[1] * 0.5] })
     }
-    fn begin_vector_transform(&mut self, layer: OccurrenceHandle, point: [f64; 2], tap: Option<PendingPathTap>) -> Option<Gesture> {
+    fn begin_vector_transform(&mut self, layer: OccurrenceHandle, point: [f64; 2], tap_item: Option<ItemId>) -> Option<Gesture> {
         let frame = self.vector_frame()?;
         let handle = frame.hit(point, f64::from(self.ruler_reach())).filter(|handle| matches!(handle, FrameHandle::Scale(_) | FrameHandle::Rotate))?;
         let items = self.selected_vector_items()?.items.clone();
         let original = self.engine.document().scene().vector_layer(layer)?.clone();
         let paths = original.selected_paths(&items).into_iter().map(|(position, _)| position).collect();
         self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation([0.; 2]) }));
-        Some(Gesture::Transform { layer, items, paths, frame, handle, press: point, original, latest: None, delta: None, tap })
+        Some(Gesture::Transform { layer, items, paths, frame, handle, press: point, original, latest: None, delta: None, tap_item, strayed: false })
     }
     pub(super) fn sync_vector_transform(&mut self) {
         let Some(Gesture::Transform { latest, .. }) = &mut self.vector_moves.gesture else { return };
@@ -181,17 +164,92 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn vector_pick_reach(&self, tool: layer_engine::ToolKind) -> f64 {
         (if tool == layer_engine::ToolKind::Finger { PICK_FINGER_PT } else { PICK_PRECISE_PT }) * self.document_per_logical_point()
     }
-    pub(super) fn vector_tap_slop(&self) -> f64 {
-        f64::from(self.interaction.touch_policy.slop) * self.document_per_surface_pixel()
-    }
     pub(super) fn vector_drag_threshold(&self) -> f64 {
         DRAG_THRESHOLD_PT * self.document_per_logical_point()
     }
-    pub(super) fn vector_double_tap_interval_ns(&self, tool: layer_engine::ToolKind) -> u64 {
-        contact_gestures::double_tap_interval_ns(tool == layer_engine::ToolKind::Mouse, self.mouse_double_click_ns)
+    pub(super) fn vector_tap_device(tool: layer_engine::ToolKind) -> contact_gestures::TapDevice {
+        match tool {
+            layer_engine::ToolKind::Finger => contact_gestures::TapDevice::Touch,
+            layer_engine::ToolKind::Mouse => contact_gestures::TapDevice::Mouse,
+            _ => contact_gestures::TapDevice::Pen,
+        }
+    }
+    pub(super) fn vector_tap_pos(&self, event: &PenEvent) -> [f32; 2] {
+        let scale = self.surface_scale().max(f32::EPSILON);
+        [event.surface_position.x / scale, event.surface_position.y / scale]
+    }
+    pub(super) fn vector_tap_spec(&self, tool: layer_engine::ToolKind) -> contact_gestures::TapSpec {
+        let scale = self.surface_scale().max(f32::EPSILON);
+        let slop = self.interaction.touch_policy.slop / scale;
+        let is_mouse = tool == layer_engine::ToolKind::Mouse;
+        let distance = if tool == layer_engine::ToolKind::Finger { PICK_FINGER_PT as f32 } else { PICK_PRECISE_PT as f32 };
+        contact_gestures::TapSpec {
+            clock: if is_mouse { contact_gestures::TapClock::UpToUp } else { contact_gestures::TapClock::UpToDown },
+            min_gap_ns: if is_mouse { 0 } else { contact_gestures::MIN_DOUBLE_TAP_NS },
+            max_gap_ns: if is_mouse {
+                self.mouse_double_click_ns.unwrap_or(contact_gestures::DEFAULT_DOUBLE_CLICK_NS)
+            } else {
+                self.interaction.touch_policy.double_tap_ns()
+            },
+            distance,
+            inclusive_distance: true,
+            slop: if is_mouse { contact_gestures::TapSlop::Strict(slop) } else { contact_gestures::TapSlop::Inclusive(slop) },
+            max_count: 2,
+        }
+    }
+    pub(super) fn cancel_provisional_vector_anchor(&mut self) -> Result<(), String> {
+        let Some((layer, original, _)) = self.vector_taps.provisional_anchor.take() else { return Ok(()) };
+        let edit = self.engine.document().vector_object_edit(layer, original).map_err(|e| e.to_string())?;
+        self.engine.preview_edit(edit).map_err(error)?;
+        self.layer_interaction.changed = true;
+        Ok(())
+    }
+    pub(super) fn drain_vector_tap(&mut self, event: &PenEvent) -> Result<bool, String> {
+        let dev = Self::vector_tap_device(event.tool);
+        if self.vector_taps.drained != Some((dev, event.device_id)) { return Ok(false); }
+        match event.phase {
+            PenPhase::Down => {
+                self.vector_taps.drained = None;
+                self.cancel_provisional_vector_anchor()?;
+                Ok(false)
+            }
+            PenPhase::Move => Ok(true),
+            PenPhase::Up => {
+                self.vector_taps.drained = None;
+                if let Some((layer, original, updated)) = self.vector_taps.provisional_anchor.take() {
+                    let restore = self.engine.document().vector_object_edit(layer, original).map_err(|e| e.to_string())?;
+                    self.engine.preview_edit(restore).map_err(error)?;
+                    let edit = self.engine.document().vector_object_edit(layer, updated).map_err(|e| e.to_string())?;
+                    self.layer_edit(edit)?;
+                    self.remember_vector_points_after_commit(layer);
+                }
+                Ok(true)
+            }
+            PenPhase::Cancel => {
+                self.vector_taps.drained = None;
+                self.cancel_provisional_vector_anchor()?;
+                Ok(true)
+            }
+            PenPhase::Hover => Ok(false),
+        }
+    }
+    fn enter_vector_edit_points(&mut self, layer: OccurrenceHandle, item: ItemId) -> Result<(), String> {
+        let selected: BTreeSet<ItemId> = self.selected_vector_items().map(|s| (*s.items).clone()).unwrap_or_default();
+        let edit_items = if let Some(whole) = self.vector_taps.narrowed_from.take().filter(|whole| whole.contains(&item)) {
+            whole
+        } else if selected.contains(&item) {
+            selected
+        } else {
+            [item].into()
+        };
+        self.select_vector_items(layer, edit_items)?;
+        self.object_tool(LayerCanvasTool::EditPoints)
     }
     pub(super) fn vector_move_pen(&mut self, event: PenEvent, p: Point) -> Result<bool, String> {
+        if self.drain_vector_tap(&event)? { return Ok(true); }
         let point = [f64::from(p.x), f64::from(p.y)];
+        let tap_pos = self.vector_tap_pos(&event);
+        let dev = Self::vector_tap_device(event.tool);
         match event.phase {
             PenPhase::Down => {
                 self.cancel_vector_move();
@@ -202,35 +260,32 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let offset = doc.scene().occurrence_offset64(layer);
                 let local = [point[0] - offset[0], point[1] - offset[1]];
                 let reach = self.vector_pick_reach(event.tool);
-                let device = VectorTapDevice::from_tool(event.tool);
-                let interval = self.vector_double_tap_interval_ns(event.tool);
                 let hit = self.vector_moves.index.borrow_mut().hit(object, local, reach);
                 let adding = self.interaction.modifiers.shift;
                 let alt = self.interaction.modifiers.alt;
-                let pending_double = !adding && !alt && hit.is_some_and(|id| {
-                    self.vector_moves.click.as_ref().is_some_and(|click| {
-                        click.matches((layer, id, device), point, reach, event.timestamp_ns, interval)
-                    })
-                });
-                if !pending_double {
-                    self.vector_moves.click = None;
+                let spec = self.vector_tap_spec(event.tool);
+                let mut mouse_transform_tap = None;
+                if !adding && !alt && let Some(id) = hit {
+                    let key = VectorTapKey::Path(layer, id);
+                    if self.vector_taps.sequence.down(key, dev, event.device_id, tap_pos, event.timestamp_ns, spec).is_some() {
+                        self.enter_vector_edit_points(layer, id)?;
+                        self.vector_taps.drained = Some((dev, event.device_id));
+                        return Ok(true);
+                    }
+                    if self.vector_taps.sequence.seed_key() == Some(&key) {
+                        mouse_transform_tap = Some(id);
+                    }
+                } else {
+                    self.vector_taps.clear_sequence();
                 }
                 let selected: BTreeSet<ItemId> = self.selected_vector_items().map(|s| (*s.items).clone()).unwrap_or_default();
-                let transform_tap = pending_double.then(|| PendingPathTap {
-                    item: hit.unwrap(),
-                    device,
-                    reach,
-                    down_ns: event.timestamp_ns,
-                    narrowed_from: None,
-                    strayed: false,
-                });
-                if let Some(gesture) = self.begin_vector_transform(layer, point, transform_tap) {
-                    if !pending_double { self.vector_moves.click = None; }
+                if let Some(gesture) = self.begin_vector_transform(layer, point, mouse_transform_tap) {
+                    if mouse_transform_tap.is_none() { self.vector_taps.clear_sequence(); }
                     self.vector_moves.gesture = Some(gesture);
                     return Ok(true);
                 }
                 let Some(id) = hit else {
-                    self.vector_moves.click = None;
+                    self.vector_taps.clear_sequence();
                     self.vector_moves.gesture = Some(Gesture::Marquee { layer, start: point, end: point, adding });
                     return Ok(true);
                 };
@@ -246,64 +301,53 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if items.contains(&id) {
                     let (items, original) = if alt { self.preview_vector_copies(layer, &items)? } else { (items, None) };
                     self.engine.backend_mut().set_vector_motion(Some(layer_render::VectorMotion { owner: layer, items: items.clone(), transform: translation([0.; 2]) }));
-                    let tap = (!adding && !alt).then_some(PendingPathTap {
-                        item: id,
-                        device,
-                        reach,
-                        down_ns: event.timestamp_ns,
-                        narrowed_from,
-                        strayed: false,
-                    });
-                    self.vector_moves.gesture = Some(Gesture::Drag { layer, items, start: point, offset: [0.; 2], nudge: None, original, narrow, moved: false, tap });
+                    let tap_item = (!adding && !alt).then_some(id);
+                    self.vector_moves.gesture = Some(Gesture::Drag { layer, items, start: point, offset: [0.; 2], nudge: None, original, narrow, moved: false, tap_item, narrowed_from });
                 }
                 Ok(true)
             }
             PenPhase::Move | PenPhase::Up => {
                 let modifiers = self.interaction.modifiers;
                 let drag_threshold = self.vector_drag_threshold();
-                let tap_slop = self.vector_tap_slop();
+                if event.phase == PenPhase::Move {
+                    self.vector_taps.sequence.moved(dev, event.device_id, tap_pos, event.timestamp_ns);
+                }
                 let Some(gesture) = &mut self.vector_moves.gesture else { return Ok(false) };
                 let mut motion = None;
                 let mut clear_click = false;
                 let mut apply_transform = false;
                 match gesture {
-                    Gesture::Drag { layer, items, start, offset, moved, tap, .. } => {
+                    Gesture::Drag { layer, items, start, offset, moved, .. } => {
                         *offset = [point[0] - start[0], point[1] - start[1]];
-                        let travel = offset[0].hypot(offset[1]);
-                        if travel > drag_threshold {
+                        if offset[0].hypot(offset[1]) > drag_threshold {
                             *moved = true;
-                            clear_click = true;
-                        }
-                        if let Some(t) = tap && (*moved || travel > tap_slop) {
-                            t.strayed = true;
                             clear_click = true;
                         }
                         motion = Some(layer_render::VectorMotion { owner: *layer, items: items.clone(), transform: translation(*offset) });
                     }
                     Gesture::Marquee { end, .. } => *end = point,
-                    Gesture::Transform { press, latest, delta, tap, .. } => {
+                    Gesture::Transform { press, latest, delta, tap_item, strayed, .. } => {
                         let mut active = true;
-                        if let Some(t) = tap {
-                            let travel = (point[0] - press[0]).hypot(point[1] - press[1]);
-                            if travel > drag_threshold || travel > tap_slop {
-                                t.strayed = true;
+                        if tap_item.is_some() {
+                            if (point[0] - press[0]).hypot(point[1] - press[1]) > drag_threshold {
+                                *strayed = true;
                                 clear_click = true;
                             }
-                            active = t.strayed || delta.is_some();
+                            active = *strayed || delta.is_some();
                         }
                         if active {
                             if event.phase == PenPhase::Move { *latest = Some((point, modifiers)); } else { apply_transform = true; }
                         }
                     }
                 }
-                if clear_click { self.vector_moves.click = None; }
+                if clear_click { self.vector_taps.clear_sequence(); }
                 if apply_transform { self.transform_vector_items(point, modifiers); }
-                if event.phase == PenPhase::Up { return self.finish_vector_move(Some((event.tool, event.timestamp_ns))).map(|()| true); }
+                if event.phase == PenPhase::Up { return self.finish_vector_move(Some((dev, event.device_id, tap_pos, event.timestamp_ns))).map(|()| true); }
                 if let Some(motion) = motion { self.engine.backend_mut().set_vector_motion(Some(motion)); }
                 Ok(true)
             }
             PenPhase::Cancel => {
-                self.vector_moves.click = None;
+                self.vector_taps.clear_sequence();
                 Ok(self.cancel_vector_move())
             }
             _ => Ok(self.vector_moves.gesture.is_some()),
@@ -341,7 +385,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !allowed || modifiers.command || modifiers.alt || (self.vector_moves.gesture.is_some() && held.is_none()) || self.vector_move_layer().is_none() || !self.vector_paths_editable() { return Ok(false); }
         if held.as_deref().is_some_and(|held| held != key) { self.finish_vector_move(None)?; }
         let selection = self.selected_vector_items().cloned().ok_or("Select paths first")?;
-        let gesture = self.vector_moves.gesture.get_or_insert_with(|| Gesture::Drag { layer: selection.layer, items: selection.items.clone(), start: [0.; 2], offset: [0.; 2], nudge: None, original: None, narrow: None, moved: true, tap: None });
+        let gesture = self.vector_moves.gesture.get_or_insert_with(|| Gesture::Drag { layer: selection.layer, items: selection.items.clone(), start: [0.; 2], offset: [0.; 2], nudge: None, original: None, narrow: None, moved: true, tap_item: None, narrowed_from: None });
         let Gesture::Drag { layer, items, offset, nudge, .. } = gesture else { return Ok(false) };
         *nudge = Some(key.into());
         *offset = [offset[0] + delta[0], offset[1] + delta[1]];
@@ -351,56 +395,44 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn cancel_vector_move(&mut self) -> bool {
         let Some(gesture) = self.vector_moves.gesture.take() else { return false };
-        self.vector_moves.click = None;
+        self.vector_taps.clear_sequence();
         self.engine.backend_mut().set_vector_motion(None);
         if let Gesture::Drag { layer, original, .. } = gesture { let _ = self.restore_vector_original(layer, original); }
         self.layer_interaction.changed = true;
         true
     }
-    fn complete_vector_move_tap(&mut self, layer: OccurrenceHandle, point: [f64; 2], release: Option<(layer_engine::ToolKind, u64)>, tap: Option<PendingPathTap>, record_miss: bool) -> Result<(), String> {
-        let (Some((tool, up_ns)), Some(tap)) = (release, tap) else {
-            self.vector_moves.click = None;
+    fn complete_vector_move_tap(
+        &mut self,
+        layer: OccurrenceHandle,
+        release: Option<(contact_gestures::TapDevice, u64, [f32; 2], u64)>,
+        tap_item: Option<ItemId>,
+        narrowed_from: Option<BTreeSet<ItemId>>,
+        record_miss: bool,
+    ) -> Result<(), String> {
+        let (Some((dev, source_id, pos, up_ns)), Some(item)) = (release, tap_item) else {
+            self.vector_taps.clear_sequence();
             return Ok(());
         };
-        if tap.strayed || up_ns < tap.down_ns {
-            self.vector_moves.click = None;
-            return Ok(());
+        if self.vector_taps.sequence.up(dev, source_id, pos, up_ns, true).is_some() {
+            return self.enter_vector_edit_points(layer, item);
         }
-        let interval = self.vector_double_tap_interval_ns(tool);
-        if self.vector_moves.click.as_ref().is_some_and(|click| click.matches((layer, tap.item, tap.device), point, tap.reach, up_ns, interval)) {
-            let click = self.vector_moves.click.take().unwrap();
-            let selected: BTreeSet<ItemId> = self.selected_vector_items().map(|s| (*s.items).clone()).unwrap_or_default();
-            let edit_items = if let Some(whole) = click.narrowed_from.filter(|whole| whole.contains(&tap.item)) {
-                whole
-            } else if selected.contains(&tap.item) {
-                selected
-            } else {
-                [tap.item].into()
-            };
-            self.select_vector_items(layer, edit_items)?;
-            return self.object_tool(LayerCanvasTool::EditPoints);
+        if record_miss && self.vector_taps.sequence.seed_key() == Some(&VectorTapKey::Path(layer, item)) {
+            self.vector_taps.narrowed_from = narrowed_from;
+        } else {
+            self.vector_taps.clear_sequence();
         }
-        let backwards = self.vector_moves.click.as_ref().is_some_and(|click| up_ns < click.up_ns);
-        self.vector_moves.click = (record_miss && !backwards).then_some(PathClick {
-            layer,
-            item: tap.item,
-            point,
-            up_ns,
-            device: tap.device,
-            narrowed_from: tap.narrowed_from,
-        });
         Ok(())
     }
-    fn finish_vector_move(&mut self, release: Option<(layer_engine::ToolKind, u64)>) -> Result<(), String> {
+    fn finish_vector_move(&mut self, release: Option<(contact_gestures::TapDevice, u64, [f32; 2], u64)>) -> Result<(), String> {
         let Some(gesture) = self.vector_moves.gesture.take() else { return Ok(()) };
         let result = match gesture {
-            Gesture::Drag { layer, start, original, narrow: Some(target), moved: false, tap, .. } => (|| {
+            Gesture::Drag { layer, original, narrow: Some(target), moved: false, tap_item, narrowed_from, .. } => (|| {
                 self.restore_vector_original(layer, original)?;
                 self.select_vector_items(layer, [target].into())?;
-                self.complete_vector_move_tap(layer, start, release, tap, true)
+                self.complete_vector_move_tap(layer, release, tap_item, narrowed_from, true)
             })(),
             Gesture::Drag { layer, items, offset, original, .. } if offset != [0.; 2] => (|| {
-                self.vector_moves.click = None;
+                self.vector_taps.clear_sequence();
                 let object = self.engine.document().scene().vector_layer(layer).ok_or("The vector layer was removed")?.clone();
                 let moved = object.transform_items(&items, Affine64([1., 0., 0., 1., offset[0], offset[1]]), true).map_err(str::to_string)?;
                 let copied = original.is_some();
@@ -410,16 +442,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if copied { self.select_vector_items(layer, (*items).clone())?; }
                 Ok(())
             })(),
-            Gesture::Drag { layer, start, original, moved, tap, .. } => (|| {
+            Gesture::Drag { layer, original, moved, tap_item, narrowed_from, .. } => (|| {
                 self.restore_vector_original(layer, original)?;
                 if moved {
-                    self.vector_moves.click = None;
+                    self.vector_taps.clear_sequence();
                     return Ok(());
                 }
-                self.complete_vector_move_tap(layer, start, release, tap, true)
+                self.complete_vector_move_tap(layer, release, tap_item, narrowed_from, true)
             })(),
             Gesture::Transform { layer, paths, original, delta: Some(delta), .. } => (|| {
-                self.vector_moves.click = None;
+                self.vector_taps.clear_sequence();
                 let [ox, oy] = self.engine.document().scene().occurrence_offset64(layer);
                 let local = translation([-ox, -oy]).compose(delta).compose(translation([ox, oy]));
                 let transformed = original.transform_paths(&paths, local, !self.state.settings.keep_outline_widths).map_err(str::to_string)?;
@@ -427,11 +459,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let edit = self.engine.document().vector_object_edit(layer, transformed).map_err(|e| e.to_string())?;
                 self.layer_edit(edit)
             })(),
-            Gesture::Transform { layer, press, tap, .. } => {
-                self.complete_vector_move_tap(layer, press, release, tap, false)
+            Gesture::Transform { layer, tap_item, strayed, .. } => {
+                if strayed {
+                    self.vector_taps.clear_sequence();
+                    Ok(())
+                } else {
+                    self.complete_vector_move_tap(layer, release, tap_item, None, false)
+                }
             }
             Gesture::Marquee { layer, start, end, adding } => {
-                self.vector_moves.click = None;
+                self.vector_taps.clear_sequence();
                 let reach = self.vector_drag_threshold();
                 let doc = self.engine.document();
                 let offset = doc.scene().occurrence_offset64(layer);
@@ -465,8 +502,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         document.vector_object_edit(layer, object.replace([(position, Some(layer_core::authored::vector::Record::Path(joined)))])).map_err(|e| e.to_string())
     }
     pub(super) fn deselect_vector_items(&mut self) -> Result<(), String> {
-        self.vector_moves.clear_click();
-        self.vector_points.clear_click();
+        self.vector_taps.clear_sequence();
         let mut working = self.engine.document().working.clone();
         working.vector_items = None;
         working.selection = None;

@@ -1261,15 +1261,23 @@ pub(crate) fn toggle_search(ctx: &mut CapyEventCtx<'_>, _snap: &UiSnapshot, view
     upd.with_rebuild().with_ime_changed()
 }
 
-pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &PointerEvent, _rect: Rect) -> Option<GestureOffers> {
+pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &PointerEvent, _rect: Rect) -> Option<ctk::LeafOffers> {
     let FormPart { item: DialogItem::Brush(BrushItem::Library(item)), target: FormTarget::Activate } = part else { return None };
     let view = presented_snap(ctx)?.brush_settings.as_deref()?;
-    if matches!(item, LibraryItem::ToolSet(_) | LibraryItem::ToolRow(_) | LibraryItem::FilterSet(_) | LibraryItem::FilterRow(_)) { return Some(GestureOffers::TAP); }
+    if matches!(item, LibraryItem::ToolSet(_) | LibraryItem::ToolRow(_) | LibraryItem::FilterSet(_) | LibraryItem::FilterRow(_)) {
+        return Some(GestureOffers::TAP.into());
+    }
     let lib = view.library.as_deref()?;
     let set_fixed = |set| lib.sets.iter().position(|s| s.key == set).is_some_and(|i| i < fixed_set_prefix(lib));
     match item {
-        LibraryItem::Brush(_) => Some(layer_ui_kit::drag_roles::hold_reorder_row(ev.source, true, true)),
-        LibraryItem::Set(set) => Some(layer_ui_kit::drag_roles::hold_reorder_row(ev.source, !set_fixed(set), !view.narrow)),
+        LibraryItem::Brush(id) => {
+            let mut offers = ctk::LeafOffers::from(layer_ui_kit::drag_roles::hold_reorder_row(ev.source, true, true));
+            if !ctx.state().brush_settings.library.brush_swipe.is_open(&id) {
+                offers = offers.with_tap(ctk::TapBinding::CONTROL);
+            }
+            Some(offers)
+        }
+        LibraryItem::Set(set) => Some(layer_ui_kit::drag_roles::hold_reorder_row(ev.source, !set_fixed(set), !view.narrow).into()),
         _ => None,
     }
 }

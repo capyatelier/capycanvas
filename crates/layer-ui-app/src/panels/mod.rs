@@ -276,6 +276,7 @@ pub(crate) trait PanelModule: Send {
     fn held_key(&self, _node: NodeId) -> Option<&ctk::HeldKey> { None }
     fn active_editor(&self, _node: NodeId) -> Option<&TextField> { None }
     fn is_editing_part(&self, _part: &PanelPart, _node: NodeId) -> bool { false }
+    fn is_open_text_part(&self, _part: &PanelPart) -> bool { false }
     fn ime_state(&mut self) -> Option<ImeCursorState> { None }
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect);
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent>;
@@ -1082,6 +1083,9 @@ impl PanelRegistry {
         if let PanelBody::Layers(layers) = body && node == layers.rename_focus_node() && self.rename_owner != Some(mount) { return false; }
         body.as_module().is_editing_part(part, node)
     }
+    pub fn is_open_text_part(&self, mount: MountId, part: &PanelPart) -> bool {
+        self.instances.get(&mount).is_some_and(|i| i.body.as_module().is_open_text_part(part))
+    }
     pub fn ime_state(&mut self, mount: MountId, node: NodeId) -> ImeCursorState {
         if self.active_editor(mount, node).is_none() { return ImeCursorState::default(); }
         self.instances.get_mut(&mount).and_then(|i| i.body.as_module_mut().ime_state()).unwrap_or_default()
@@ -1372,12 +1376,19 @@ impl NumericPanelControls {
                 let source = controls.and_then(|c| c.find_action(surface, &raw))
                     .unwrap_or(layer_ui::ControlRef { revision: 0, surface: surface as u32, slot: 0 });
                 let fb = match fallback {
-                    Some(fb_val) => self.active_contact.step(STREAM_NUMERIC_CONTROL, &id, ContactPhase::Up).and_then(|cid| {
-                        match slider_msg_with_gesture(&id, ContactPhase::Up, fb_val, 0) {
+                    Some(fb_val) => match self.active_contact.step(STREAM_NUMERIC_CONTROL, &id, ContactPhase::Up) {
+                        Some(cid) => match slider_msg_with_gesture(&id, ContactPhase::Up, fb_val, 0) {
                             AppIntent::Session(SessionCommand::Ui(ui)) => Some(layer_ui::ControlInput::Up { id: cid, action: Box::new(ui) }),
                             _ => None,
-                        }
-                    }),
+                        },
+                        None => match slider_direct_msg(&id, fb_val) {
+                            AppIntent::Session(SessionCommand::Ui(ui)) => {
+                                let fb_source = controls.and_then(|c| c.find_action(surface, &ui)).unwrap_or(source);
+                                Some(layer_ui::ControlInput::Activate { source: fb_source, action: Box::new(ui) })
+                            }
+                            _ => None,
+                        },
+                    },
                     None => Some(layer_ui::ControlInput::Tap { source }),
                 };
                 Update::intent(AppIntent::from(layer_ui::ControlInput::double_tap(source, raw, fb))).with_rebuild()

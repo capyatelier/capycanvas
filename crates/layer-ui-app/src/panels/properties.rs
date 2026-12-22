@@ -157,17 +157,11 @@ fn scoped_curve_intent(ctx: &super::PanelEventCtx<'_>, layer: u64, key: &str, ac
     super::scope_panel_intent(ctx, UiAction::CurveEditor { target: CurveEditorTarget::Effect { layer, key: key.into() }, action })
 }
 
-#[derive(Default)]
-pub(super) struct CurveClicks {
-    tracker: ctk::DoubleClickTracker<(u64, String, u64)>,
-    points: usize,
-}
-
 pub struct PropertiesPanel {
     pub(crate) sliders: AppSliderGroup,
     pub(crate) scroll: ScrollView,
     curve_drag: Option<CurveDrag>,
-    curve_clicks: CurveClicks,
+    curve_points: usize,
     gradient: super::gradient::GradientEditor,
     pub(super) numbers: NumericPanelControls,
 }
@@ -175,64 +169,69 @@ pub struct PropertiesPanel {
 impl PropertiesPanel {
     pub fn new(scroll_key: ScrollAreaKey, secondary: Option<ctk::MountId>) -> Self {
         let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_) | SliderId::LayerProperty { .. } | SliderId::GradientPosition { target: layer_ui::GradientDestination::Effect { .. }, .. }));
-        Self { sliders, scroll: ScrollView::new(scroll_key), curve_drag: None, curve_clicks: CurveClicks::default(), gradient: Default::default(), numbers: NumericPanelControls::new(Panel::Properties, secondary).with_surface(layer_ui::ControlSurface::LayerProperties) }
+        Self { sliders, scroll: ScrollView::new(scroll_key), curve_drag: None, curve_points: 0, gradient: Default::default(), numbers: NumericPanelControls::new(Panel::Properties, secondary).with_surface(layer_ui::ControlSurface::LayerProperties) }
     }
 
     pub(super) fn curve_pointer(
         curve_drag: &mut Option<CurveDrag>,
-        clicks: &mut CurveClicks,
+        last_points: &mut usize,
         event: &PointerEvent,
         part: Option<&PanelPart>,
         rect: Rect,
         ctx: &super::PanelEventCtx<'_>,
     ) -> Option<Update<AppIntent>> {
-        let mode = ctk::MultiTap::Within { finger: layer_ui::CURVE_PICK_RADIUS_FINGER, precise: layer_ui::CURVE_PICK_RADIUS_PRECISE };
+        let remove_update = |last_points: &mut usize, d: &CurveDrag, fallback, first| {
+            let prev_points = *last_points;
+            *last_points = d.points;
+            let second = event.double_click_second().unwrap_or(event.pos);
+            let remove = UiAction::CurveEditor {
+                target: CurveEditorTarget::Effect { layer: d.layer_id, key: d.key.clone() },
+                action: curve_remove(d.rect, d.inset, d.epoch, second, Some(prev_points), Some(first), d.pick_radius),
+            };
+            let surface = ctx.control_surface.or_else(|| d.contact.map(|_| layer_ui::ControlSurface::LayerProperties));
+            let intent = match surface {
+                Some(surface) => {
+                    let source = ctx.snapshot.and_then(|s| s.controls.find_action(surface, &remove))
+                        .unwrap_or(layer_ui::ControlRef { revision: 0, surface: surface as u32, slot: 0 });
+                    AppIntent::from(layer_ui::ControlInput::double_tap(source, remove, fallback))
+                }
+                None => AppIntent::from(remove),
+            };
+            Update::intent(intent)
+        };
         match event.phase {
             PointerPhase::Down => {
                 let Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, points, .. }) = part else { return None };
                 let pick_radius = layer_ui_kit::pointer_kind(event.source).map(layer_ui::curve_pick_radius);
-                clicks.tracker.press((*layer_id, key.clone(), *epoch), event);
+                let mut drag = CurveDrag { layer_id: *layer_id, key: key.clone(), epoch: *epoch, inset: *inset, rect, points: *points, pick_radius, contact: None };
+                if event.is_double_click() && let Some(first) = event.double_click_first() {
+                    return Some(remove_update(last_points, &drag, None, first));
+                }
                 let ui = UiAction::CurveEditor {
                     target: CurveEditorTarget::Effect { layer: *layer_id, key: key.into() },
                     action: curve_contact(rect, *inset, *epoch, ContactPhase::Down, event.pos, pick_radius),
                 };
                 let (contact, msg) = super::begin_panel_contact(ctx, super::STREAM_CURVE, ui);
-                *curve_drag = Some(CurveDrag { layer_id: *layer_id, key: key.clone(), epoch: *epoch, inset: *inset, rect, points: *points, pick_radius, contact });
+                drag.contact = contact;
+                *curve_drag = Some(drag);
                 Some(Update::intent(msg).with_capture())
             }
-            PointerPhase::Move => curve_drag.as_ref().map(|d| {
-                clicks.tracker.step(event, false, mode);
-                Update::intent(d.contact_msg(ContactPhase::Move, event.pos))
-            }),
+            PointerPhase::Move => curve_drag.as_ref().map(|d| Update::intent(d.contact_msg(ContactPhase::Move, event.pos))),
             PointerPhase::Up => curve_drag.take().map(|d| {
-                if let Some((_, first, second)) = clicks.tracker.step(event, true, mode) {
-                    let prev_points = clicks.points;
-                    clicks.points = d.points;
-                    let remove = UiAction::CurveEditor {
-                        target: CurveEditorTarget::Effect { layer: d.layer_id, key: d.key.clone() },
-                        action: curve_remove(d.rect, d.inset, d.epoch, second, Some(prev_points), Some(first), d.pick_radius),
-                    };
-                    let surface = ctx.control_surface.or_else(|| d.contact.map(|_| layer_ui::ControlSurface::LayerProperties));
-                    let intent = match surface {
-                        Some(surface) => {
-                            let source = ctx.snapshot.and_then(|s| s.controls.find_action(surface, &remove))
-                                .unwrap_or(layer_ui::ControlRef { revision: 0, surface: surface as u32, slot: 0 });
-                            let up_ui = UiAction::CurveEditor {
-                                target: CurveEditorTarget::Effect { layer: d.layer_id, key: d.key },
-                                action: curve_contact(d.rect, d.inset, d.epoch, ContactPhase::Up, event.pos, d.pick_radius),
-                            };
-                            let fallback = d.contact.map(|id| layer_ui::ControlInput::Up { id, action: Box::new(up_ui) });
-                            AppIntent::from(layer_ui::ControlInput::double_tap(source, remove, fallback))
-                        }
-                        None => AppIntent::from(remove),
-                    };
-                    return Update::intent(intent).with_release();
+                if event.is_double_click() && let Some(first) = event.double_click_first() {
+                    let fallback = d.contact.map(|id| {
+                        let up_ui = UiAction::CurveEditor {
+                            target: CurveEditorTarget::Effect { layer: d.layer_id, key: d.key.clone() },
+                            action: curve_contact(d.rect, d.inset, d.epoch, ContactPhase::Up, event.pos, d.pick_radius),
+                        };
+                        layer_ui::ControlInput::Up { id, action: Box::new(up_ui) }
+                    });
+                    return remove_update(last_points, &d, fallback, first).with_release();
                 }
-                clicks.points = d.points;
+                *last_points = d.points;
                 Update::intent(d.contact_msg(ContactPhase::Up, event.pos)).with_release()
             }),
             PointerPhase::Cancel | PointerPhase::Leave => {
-                clicks.tracker.clear();
                 curve_drag.take().map(|d| Update::intent(d.contact_msg(ContactPhase::Cancel, event.pos)).with_release())
             }
         }
@@ -246,13 +245,12 @@ impl PropertiesPanel {
 
     pub(super) fn curve_event(
         curve_drag: &mut Option<CurveDrag>,
-        clicks: &mut CurveClicks,
+        last_points: &mut usize,
         event: &PanelEvent<'_, '_>,
     ) -> Option<Update<AppIntent>> {
         match event {
-            PanelEvent::Pointer { event, part, hit_rect, ctx } => Self::curve_pointer(curve_drag, clicks, event, *part, *hit_rect, ctx),
+            PanelEvent::Pointer { event, part, hit_rect, ctx } => Self::curve_pointer(curve_drag, last_points, event, *part, *hit_rect, ctx),
             PanelEvent::SecondaryClick { event, part: Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, .. }), hit_rect, ctx } => {
-                clicks.tracker.clear();
                 Some(Update::intent(scoped_curve_intent(
                     ctx,
                     *layer_id,
@@ -436,37 +434,81 @@ impl PanelModule for PropertiesPanel {
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
-        let (gradient, curve_drag, clicks) = (&mut self.gradient, &mut self.curve_drag, &mut self.curve_clicks);
+        let (gradient, curve_drag, points) = (&mut self.gradient, &mut self.curve_drag, &mut self.curve_points);
         self.numbers.dispatch(&mut self.sliders, Some(&mut self.scroll), event, |_, event| {
-            gradient.event(event).or_else(|| Self::curve_event(curve_drag, clicks, event))
+            gradient.event(event).or_else(|| Self::curve_event(curve_drag, points, event))
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ctk::{MouseButton, PointerEvent, PointerPhase, ScrollAreaKey, UpdateOp};
+    use ctk::{Component, ComponentInput, Components, LeafOffers, MouseButton, OwnedHits, PointerEvent, PointerPhase, ScrollAreaKey, TapBinding, UpdateOp};
     use super::*;
+
+    struct CurveComp {
+        part: PanelPart,
+        rect: Rect,
+    }
+    struct CurveCtx {
+        panel: PropertiesPanel,
+        seq: u64,
+        bubbles: layer_ui_kit::components::bubble::BubbleInteraction,
+        parts: crate::targets::ScenePartTables,
+        hits: crate::hit::SceneHits,
+        nodes: crate::targets::ScrollBindings,
+        mount: ctk::MountId,
+    }
+    impl Component for CurveComp {
+        type Key = u8;
+        type Target = u8;
+        type Msg = AppIntent;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = CurveCtx;
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, _: &mut ctk::PaintCtx<'_, u8, u8>) {}
+        fn gesture_offers(_: &Self::EventCtx<'_>, _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            LeafOffers::from(ctk::GestureOffers::direct_surface())
+                .with_tap(TapBinding::CONTROL.within(layer_ui::CURVE_PICK_RADIUS_FINGER, layer_ui::CURVE_PICK_RADIUS_PRECISE))
+        }
+        fn handle(&mut self, ctx: &mut Self::EventCtx<'_>, _: Option<&ctk::RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<AppIntent> {
+            let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            let pctx = crate::panels::PanelEventCtx {
+                panel_mount: ctx.mount, is_primary: true, phone_active: false, snapshot: None, live_snapshot: None,
+                hits: &ctx.hits, parts: &ctx.parts, scroll_offsets: &[], scroll_bindings: &ctx.nodes, outer_scroll: None, scale: 1.0,
+                next_action_seq: &mut ctx.seq, bubbles: &mut ctx.bubbles, control_surface: None,
+            };
+            PropertiesPanel::curve_pointer(&mut ctx.panel.curve_drag, &mut ctx.panel.curve_points, ev, Some(&self.part), self.rect, &pctx)
+                .unwrap_or_else(Update::ignored)
+        }
+    }
 
     #[test]
     fn pointer_leave_cancels_active_curve_drag_instead_of_wedging() {
-        let mut panel = PropertiesPanel::new(ScrollAreaKey(3), None);
-        let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(layer_ui::CAPY_CORNER_CURVE), crate::targets::ScrollBindings::default());
-        let pctx = crate::panels::PanelEventCtx {
-            panel_mount: ctk::MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL), is_primary: true, phone_active: false, snapshot: None, live_snapshot: None,
-            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, outer_scroll: None, scale: 1.0, next_action_seq: &mut seq, bubbles: &mut bubbles,
-            control_surface: None,
-        };
         let plot_r = Rect::new(10.0, 20.0, 120.0, 124.0);
         let part = PanelPart::CurvePlot { layer_id: 9, key: "rgb".into(), label: "RGB".into(), epoch: 4, inset: 0.0, points: 2 };
+        let mut comps = Components::new(layer_ui::CAPY_CORNER_CURVE);
+        let mut init = Some(CurveComp { part, rect: plot_r });
+        comps.sync_order(&[1], |_| init.take().unwrap());
+        let mut hits = OwnedHits::new(layer_ui::CAPY_CORNER_CURVE);
+        hits.push(plot_r, false, None, 1u8, 1u8);
+        let mut ctx = CurveCtx {
+            panel: PropertiesPanel::new(ScrollAreaKey(3), None),
+            seq: 1,
+            bubbles: layer_ui_kit::components::bubble::BubbleInteraction::default(),
+            parts: crate::targets::ScenePartTables::default(),
+            hits: crate::hit::SceneHits::new(layer_ui::CAPY_CORNER_CURVE),
+            nodes: crate::targets::ScrollBindings::default(),
+            mount: ctk::MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL),
+        };
         let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 60.0], [400.0, 400.0], 0);
-        let u1 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &down, Some(&part), plot_r, &pctx).expect("down captured");
-        assert!(panel.has_extra_interaction() && u1.ops.iter().any(|op| matches!(op, UpdateOp::Intent(_))));
+        let u1 = comps.route_pointer(&mut ctx, &hits, down);
+        assert!(ctx.panel.has_extra_interaction() && u1.ops.iter().any(|op| matches!(op, UpdateOp::Intent(_))));
 
         let leave = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Leave, [40.0, 60.0], [400.0, 400.0], 10);
-        let u2 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &leave, None, plot_r, &pctx).expect("leave cancels drag");
+        let u2 = comps.route_pointer(&mut ctx, &hits, leave);
         assert!(u2.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::Control { input: layer_ui::ControlInput::Cancel { .. } }))))));
-        assert!(!panel.has_extra_interaction());
+        assert!(!ctx.panel.has_extra_interaction());
 
         let is_remove = |op: &UpdateOp<AppIntent>| match op {
             UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(
@@ -480,19 +522,15 @@ mod tests {
             ),
             _ => false,
         };
-        let after_leave_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 60.0], [400.0, 400.0], 20);
-        let u3 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &after_leave_down, Some(&part), plot_r, &pctx).expect("fresh tap 1 down");
+        let u3 = comps.route_pointer(&mut ctx, &hits, PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 60.0], [400.0, 400.0], 20));
         assert!(!u3.ops.iter().any(is_remove));
-        let after_leave_up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [40.0, 60.0], [400.0, 400.0], 30);
-        let u4 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &after_leave_up, Some(&part), plot_r, &pctx).expect("fresh tap 1 up");
+        let u4 = comps.route_pointer(&mut ctx, &hits, PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [40.0, 60.0], [400.0, 400.0], 30));
         assert!(!u4.ops.iter().any(is_remove));
 
-        let tap2_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 60.0], [400.0, 400.0], 40);
-        let u5 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &tap2_down, Some(&part), plot_r, &pctx).expect("tap 2 down");
+        let u5 = comps.route_pointer(&mut ctx, &hits, PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 60.0], [400.0, 400.0], 40));
         assert!(!u5.ops.iter().any(is_remove));
-        let tap2_up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [40.0, 60.0], [400.0, 400.0], 50);
-        let removed = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &tap2_up, Some(&part), plot_r, &pctx).expect("tap 2 up removes");
+        let removed = comps.route_pointer(&mut ctx, &hits, PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [40.0, 60.0], [400.0, 400.0], 50));
         assert!(removed.ops.iter().any(is_remove), "double tap removes on second release");
-        assert!(!panel.has_extra_interaction());
+        assert!(!ctx.panel.has_extra_interaction());
     }
 }

@@ -12,19 +12,172 @@ pub const DEFAULT_SLOP: f32 = 8.0;
 pub const DEFAULT_HOLD_MS: u32 = 400;
 pub const DEFAULT_DOUBLE_TAP_MS: u32 = 300;
 pub const MIN_DOUBLE_TAP_MS: u32 = 40;
+pub const MIN_DOUBLE_TAP_NS: u64 = MIN_DOUBLE_TAP_MS as u64 * 1_000_000;
+pub const DEFAULT_DOUBLE_TAP_NS: u64 = DEFAULT_DOUBLE_TAP_MS as u64 * 1_000_000;
 pub const CHORD_MS: u32 = 500;
 pub const CHORD_NS: u64 = CHORD_MS as u64 * 1_000_000;
 pub const DEFAULT_DOUBLE_CLICK_NS: u64 = 350_000_000;
-pub const TOUCH_DOUBLE_TAP_NS: u64 = 500_000_000;
 
-pub const fn double_tap_interval_ns(is_mouse: bool, shell_interval_ns: Option<u64>) -> u64 {
-    if is_mouse {
-        match shell_interval_ns {
-            Some(ns) => ns,
-            None => DEFAULT_DOUBLE_CLICK_NS,
+pub fn within_tap_slop(origin: [f32; 2], position: [f32; 2], slop: f32) -> bool {
+    let dist = (position[0] - origin[0]).hypot(position[1] - origin[1]);
+    dist.is_finite() && dist <= slop
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TapDevice { Mouse, Pen, Touch }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapClock { DownToDown, UpToDown, UpToUp }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TapSlop { None, Strict(f32), Inclusive(f32) }
+
+impl TapSlop {
+    pub fn allows_dist(self, dist: f32) -> bool {
+        dist.is_finite() && match self { Self::None => true, Self::Strict(s) => dist < s, Self::Inclusive(s) => dist <= s }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TapSpec {
+    pub clock: TapClock,
+    pub min_gap_ns: u64,
+    pub max_gap_ns: u64,
+    pub distance: f32,
+    pub inclusive_distance: bool,
+    pub slop: TapSlop,
+    pub max_count: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TapHit { pub count: u8, pub first: [f32; 2], pub down: [f32; 2] }
+
+#[derive(Clone, Debug)]
+struct TapSeed<K> { key: K, device: TapDevice, first: [f32; 2], time_ns: u64, count: u8 }
+
+#[derive(Clone, Debug)]
+struct PendingTap<K> {
+    key: K, device: TapDevice, source_id: u64, down_pos: [f32; 2], last_ns: u64, max_dist: f32, moved: bool, next_count: u8, spec: TapSpec,
+}
+
+#[derive(Clone, Debug)]
+pub struct TapRelease<K> { pub hit: Option<TapHit>, seed: Option<TapSeed<K>>, drop_seed_on_reject: bool }
+
+impl<K> TapRelease<K> {
+    const fn empty() -> Self { Self { hit: None, seed: None, drop_seed_on_reject: false } }
+}
+
+#[derive(Clone, Debug)]
+pub struct TapSequence<K> { seed: Option<TapSeed<K>>, pending: Option<PendingTap<K>> }
+
+impl<K> Default for TapSequence<K> {
+    fn default() -> Self { Self::new() }
+}
+
+impl<K> TapSequence<K> {
+    pub const fn new() -> Self { Self { seed: None, pending: None } }
+    pub fn clear(&mut self) { self.seed = None; self.pending = None; }
+    pub fn clear_seed(&mut self) { self.seed = None; }
+    pub fn seed_key(&self) -> Option<&K> { self.seed.as_ref().map(|seed| &seed.key) }
+    pub fn pending_key(&self) -> Option<&K> { self.pending.as_ref().map(|pending| &pending.key) }
+    pub fn has_pending(&self, device: TapDevice, source_id: u64) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.device == device && p.source_id == source_id)
+    }
+
+    fn new_pending(key: K, device: TapDevice, source_id: u64, pos: [f32; 2], time_ns: u64, next_count: u8, spec: TapSpec) -> PendingTap<K> {
+        PendingTap { key, device, source_id, down_pos: pos, last_ns: time_ns, max_dist: 0.0, moved: false, next_count, spec }
+    }
+
+    fn within_cap(count: u8, max_count: u8) -> bool { max_count == 0 || count < max_count }
+
+    pub fn set_pending_slop(&mut self, device: TapDevice, source_id: u64, slop: TapSlop) {
+        let Some(p) = self.pending.as_mut().filter(|p| p.device == device && p.source_id == source_id) else { return };
+        p.spec.slop = slop;
+        if !slop.allows_dist(p.max_dist) { p.moved = true; self.seed = None; }
+    }
+
+    pub fn down(&mut self, key: K, device: TapDevice, source_id: u64, pos: [f32; 2], time_ns: u64, spec: TapSpec) -> Option<TapHit>
+    where K: Clone + PartialEq {
+        if self.pending.take().is_some() { self.seed = None; }
+        if !pos[0].is_finite() || !pos[1].is_finite() || self.seed.as_ref().is_some_and(|s| time_ns < s.time_ns) {
+            self.seed = None;
+            return None;
         }
-    } else {
-        TOUCH_DOUBLE_TAP_NS
+        let matched = self.seed.as_ref().filter(|s| Self::matches_seed(s, &key, device, pos, time_ns, spec))
+            .map(|s| (s.count.saturating_add(1), s.first));
+        if spec.clock == TapClock::UpToUp {
+            if matched.is_none() { self.seed = None; }
+            self.pending = Some(Self::new_pending(key, device, source_id, pos, time_ns, 1, spec));
+            return None;
+        }
+        let (count, hit) = match matched {
+            Some((c, first)) => (c, Some(TapHit { count: c, first, down: pos })),
+            None => (1, None),
+        };
+        let keep = hit.is_none() || Self::within_cap(count, spec.max_count);
+        self.seed = (spec.clock == TapClock::DownToDown && keep)
+            .then(|| TapSeed { key: key.clone(), device, first: pos, time_ns, count });
+        if keep { self.pending = Some(Self::new_pending(key, device, source_id, pos, time_ns, count, spec)); }
+        hit
+    }
+
+    pub fn decline_down(&mut self, key: K, device: TapDevice, source_id: u64, pos: [f32; 2], time_ns: u64, spec: TapSpec) {
+        self.seed = None;
+        if pos[0].is_finite() && pos[1].is_finite() { self.pending = Some(Self::new_pending(key, device, source_id, pos, time_ns, 1, spec)); }
+    }
+
+    pub fn moved(&mut self, device: TapDevice, source_id: u64, pos: [f32; 2], time_ns: u64) {
+        let Some(p) = self.pending.as_mut().filter(|p| p.device == device && p.source_id == source_id) else { return };
+        let dist = (pos[0] - p.down_pos[0]).hypot(pos[1] - p.down_pos[1]);
+        if !pos[0].is_finite() || !pos[1].is_finite() || !dist.is_finite() || time_ns < p.last_ns {
+            (p.moved, self.seed) = (true, None);
+        } else {
+            (p.max_dist, p.last_ns) = (p.max_dist.max(dist), time_ns);
+            if !p.spec.slop.allows_dist(p.max_dist) { (p.moved, self.seed) = (true, None); }
+        }
+    }
+
+    pub fn finish_up(&mut self, device: TapDevice, source_id: u64, pos: [f32; 2], time_ns: u64, eligible: bool) -> TapRelease<K>
+    where K: PartialEq {
+        if !self.has_pending(device, source_id) { return TapRelease::empty(); }
+        let Some(p) = self.pending.take() else { return TapRelease::empty() };
+        let dist = (pos[0] - p.down_pos[0]).hypot(pos[1] - p.down_pos[1]);
+        if !eligible || p.moved || !pos[0].is_finite() || !pos[1].is_finite() || time_ns < p.last_ns || !p.spec.slop.allows_dist(dist) {
+            self.seed = None;
+            return TapRelease::empty();
+        }
+        if p.spec.clock == TapClock::DownToDown { return TapRelease { hit: None, seed: None, drop_seed_on_reject: true }; }
+        if p.spec.clock == TapClock::UpToUp
+            && let Some(seed) = self.seed.as_ref().filter(|s| Self::matches_seed(s, &p.key, p.device, p.down_pos, time_ns, p.spec))
+        {
+            let hit = TapHit { count: seed.count.saturating_add(1), first: seed.first, down: p.down_pos };
+            self.seed = None;
+            return TapRelease { hit: Some(hit), seed: None, drop_seed_on_reject: false };
+        }
+        if self.seed.as_ref().is_some_and(|s| time_ns < s.time_ns) { self.seed = None; return TapRelease::empty(); }
+        TapRelease { hit: None, seed: Some(TapSeed { key: p.key, device: p.device, first: p.down_pos, time_ns, count: p.next_count }), drop_seed_on_reject: false }
+    }
+
+    pub fn commit_release(&mut self, release: TapRelease<K>, accept: bool) {
+        if accept { if let Some(seed) = release.seed { self.seed = Some(seed); } }
+        else if release.seed.is_some() || release.drop_seed_on_reject { self.seed = None; }
+    }
+
+    pub fn up(&mut self, device: TapDevice, source_id: u64, pos: [f32; 2], time_ns: u64, eligible: bool) -> Option<TapHit>
+    where K: PartialEq {
+        let release = self.finish_up(device, source_id, pos, time_ns, eligible);
+        let hit = release.hit;
+        self.commit_release(release, true);
+        hit
+    }
+
+    fn matches_seed(seed: &TapSeed<K>, key: &K, device: TapDevice, down_pos: [f32; 2], time_ns: u64, spec: TapSpec) -> bool
+    where K: PartialEq {
+        if seed.key != *key || seed.device != device || !Self::within_cap(seed.count, spec.max_count) || time_ns < seed.time_ns { return false; }
+        let gap = time_ns - seed.time_ns;
+        if gap < spec.min_gap_ns || gap > spec.max_gap_ns { return false; }
+        let dist = (down_pos[0] - seed.first[0]).hypot(down_pos[1] - seed.first[1]);
+        dist.is_finite() && if spec.inclusive_distance { dist <= spec.distance } else { dist < spec.distance }
     }
 }
 

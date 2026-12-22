@@ -423,16 +423,48 @@ fn finger_anchor_switch_is_a_reversible_contact_and_one_history_step_on_release(
     finger_sample(&mut s, 1, ContactPhase::Up, at, 20);
     let before = s.engine.document().scene().vector_layer(layer).unwrap().clone();
     let checkpoint = s.engine.checkpoint();
-    finger_sample(&mut s, 1, ContactPhase::Down, at, 50);
+    finger_sample(&mut s, 1, ContactPhase::Down, at, 80);
+    assert_ne!(s.engine.document().scene().vector_layer(layer).unwrap(), &before);
     assert_eq!(s.engine.checkpoint(), checkpoint);
-    assert!(finger_sample(&mut s, 2, ContactPhase::Down, [600., 600.], 60).cancel_paint);
+    assert!(finger_sample(&mut s, 2, ContactPhase::Down, [600., 600.], 90).cancel_paint);
     assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &before);
-    for id in [1, 2] { finger_sample(&mut s, id, ContactPhase::Up, at, 80); }
+    for id in [1, 2] { finger_sample(&mut s, id, ContactPhase::Up, at, 110); }
     let at = surface_at(&s, [100., 300.]);
     let at = [at.x, at.y];
     finger_sample(&mut s, 1, ContactPhase::Down, at, 200);
     finger_sample(&mut s, 1, ContactPhase::Up, at, 210);
+    assert_eq!(s.engine.checkpoint(), checkpoint);
+    finger_sample(&mut s, 1, ContactPhase::Down, at, 270);
+    assert_ne!(s.engine.document().scene().vector_layer(layer).unwrap(), &before);
+    assert_eq!(s.engine.checkpoint(), checkpoint);
+    finger_sample(&mut s, 1, ContactPhase::Up, at, 280);
     assert_ne!(s.engine.checkpoint(), checkpoint);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &before);
+}
+
+#[test]
+fn provisional_finger_anchor_blocks_reverse_path_and_undo_until_release() {
+    let (mut s, layer) = point_edit_session(Platform::Gtk);
+    s.state.settings.finger_drawing = FingerDrawing::On;
+    s.state.settings.gestures.insert("touch.tap.2".into(), String::new());
+    invoke(&mut s, CommandId::EditPoints);
+    let at = surface_at(&s, [100., 300.]);
+    let at = [at.x, at.y];
+    finger_sample(&mut s, 1, ContactPhase::Down, at, 10);
+    finger_sample(&mut s, 1, ContactPhase::Up, at, 20);
+    let before = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+    let checkpoint = s.engine.checkpoint();
+    finger_sample(&mut s, 1, ContactPhase::Down, at, 80);
+    assert_ne!(s.engine.document().scene().vector_layer(layer).unwrap(), &before);
+    assert!(!s.command(CommandId::ReversePath).enabled, "provisional anchor preview must block Reverse Path");
+    assert!(s.dispatch(UiAction::Invoke { command: CommandId::ReversePath }).is_err());
+    assert!(!s.command(CommandId::Undo).enabled, "provisional anchor preview must block Undo");
+    assert!(s.dispatch(UiAction::Invoke { command: CommandId::Undo }).is_err());
+    finger_sample(&mut s, 1, ContactPhase::Up, at, 90);
+    assert_ne!(s.engine.checkpoint(), checkpoint);
+    assert!(s.command(CommandId::ReversePath).enabled);
+    assert!(s.command(CommandId::Undo).enabled);
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &before);
 }

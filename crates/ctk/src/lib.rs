@@ -33,7 +33,10 @@ pub mod widget;
 pub mod window_chrome;
 
 pub use a11y::{FocusPriority, TreeBuilder};
-pub use contact_gestures::{Axis as GestureAxis, Intent as GestureIntent, MIN_DOUBLE_TAP_MS, Policy as GesturePolicy};
+pub use contact_gestures::{
+    Axis as GestureAxis, DEFAULT_DOUBLE_TAP_NS, Intent as GestureIntent, MIN_DOUBLE_TAP_MS, MIN_DOUBLE_TAP_NS,
+    Policy as GesturePolicy,
+};
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
 pub use settle::{DragGlide, DragSettle, DragVelocity, EdgeBackStep, EdgeBackTrack, EdgeReveal, GlideSpec, ReleaseHandoff, SettleSpec, SnapPoints, SwipeStep};
 pub use drag::{
@@ -41,7 +44,7 @@ pub use drag::{
     SheetTrackStep, SwipeClaimStart, SwipeDirection, directional_swipe_claim,
 };
 pub use component::{
-    BuildInputs, Component, ComponentInput, Components, Presence, ClaimProgress, ContactGesture, DirectionalClaim, DragClaim, GestureOffers, ScrollController, ScrollView, SCROLL_GESTURE_GAP_NS, SliderController, wheel_delta,
+    BuildInputs, Component, ComponentInput, Components, Presence, ClaimProgress, ContactGesture, DirectionalClaim, DragClaim, GestureOffers, LeafOffers, ScrollController, ScrollView, SCROLL_GESTURE_GAP_NS, SliderController, wheel_delta,
     SliderGroup, SliderHit, controls_revision,
 };
 pub use coords::{
@@ -49,10 +52,10 @@ pub use coords::{
 };
 pub use dispatch::{
     CONTROL_DOUBLE_TAP_DIST, CaptureCursorPolicy, CaptureTransition, ContactArbiter, ContactDevice, ContactLane,
-    DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DoubleClickPolicy, DoubleClickTracker, Effect,
+    DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DoubleClickPolicy, Effect,
     LARGE_CONTROL_DOUBLE_TAP_DIST, MouseButton, MultiTap, AckedSeq, OptimisticValue, ActivateOn, Activation,
     ContainerDrag, ContainerHandle, PalmPolicy, PointerEvent, PointerPhase, PointerSource,
-    ScrollGesture, ScrollInput, TOUCH_DOUBLE_TAP_NS, TouchDecision, button_pointer_update, click_button_pointer,
+    ScrollGesture, ScrollInput, TapBinding, TapRole, TouchDecision, button_pointer_update, click_button_pointer,
 };
 pub use epoch::{
     DesiredPlatformState, Epoch, PlatformDiff, PlatformReconciler, PopupSlot, PopupSurfaceSpec, ShellEpochs,

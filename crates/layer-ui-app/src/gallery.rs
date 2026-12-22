@@ -181,23 +181,27 @@ pub(crate) fn gesture_offers(
     gallery: Option<&GalleryView>,
     part: GalleryPart,
     source: ctk::PointerSource,
+    rename_open: bool,
     rename_focused: bool,
-) -> Option<GestureOffers> {
+) -> ctk::LeafOffers {
     if let Some(pickup) = gallery.and_then(|gallery| tile_pickup(gallery, part)) {
-        return Some(pickup.offers());
+        return pickup.offers().into();
     }
     match part {
-        GalleryPart::Item(_) | GalleryPart::ItemTitle(_) => Some(GestureOffers::TAP | GestureOffers::HOLD),
-        GalleryPart::SidebarDivider => Some(layer_ui_kit::drag_roles::sheet_grip()),
-        GalleryPart::Background => Some(GestureOffers::TAP),
-        GalleryPart::SidebarPanel => None,
-        GalleryPart::DragRegion | GalleryPart::Scrollbar | GalleryPart::SidebarScrollbar => None,
-        GalleryPart::RenameField => if rename_focused {
-            layer_ui_kit::drag_roles::text_selection(source)
-        } else {
-            Some(GestureOffers::TAP_YIELDING_DRAGS)
+        GalleryPart::Item(_) | GalleryPart::ItemTitle(_) => (GestureOffers::TAP | GestureOffers::HOLD).into(),
+        GalleryPart::SidebarDivider => layer_ui_kit::drag_roles::sheet_grip().into(),
+        GalleryPart::Background => GestureOffers::TAP.into(),
+        GalleryPart::SidebarPanel | GalleryPart::Scrollbar | GalleryPart::SidebarScrollbar => ctk::LeafOffers::NONE,
+        GalleryPart::DragRegion => ctk::LeafOffers::tap(ctk::TapBinding::TITLE),
+        GalleryPart::RenameField => ctk::LeafOffers {
+            gestures: if rename_focused {
+                layer_ui_kit::drag_roles::text_selection(source)
+            } else {
+                Some(GestureOffers::TAP_YIELDING_DRAGS)
+            },
+            tap: rename_open.then_some(ctk::TapBinding::TEXT),
         },
-        _ => Some(GestureOffers::TAP_YIELDING_DRAGS),
+        _ => GestureOffers::TAP_YIELDING_DRAGS.into(),
     }
 }
 

@@ -781,12 +781,13 @@ impl PhoneHostState {
     pub(crate) fn sync_snapshot(
         &mut self, prev: Option<&Arc<UiSnapshot>>, next: &UiSnapshot,
         phone: Option<&PhoneLayout>, flags: PhoneFrameFlags, now_ns: u64, reduced: bool,
-    ) {
+    ) -> bool {
         (self.last_now_ns, self.last_reduced, self.keyboard_focused) = (now_ns, reduced, flags.kb);
         let (active_phone, next_landscape) = (phone.is_some(), phone.map(|p| p.landscape));
         let turned = next.phone_turn_generation != self.last_turn_generation;
         self.last_turn_generation = next.phone_turn_generation;
-        if active_phone != self.last_phone_active || (active_phone && next_landscape != self.last_landscape) || turned {
+        let reset = active_phone != self.last_phone_active || (active_phone && next_landscape != self.last_landscape) || turned;
+        if reset {
             self.mark_lane(self.pager.held_lane);
             self.mark_lane(self.menu_swipe.held_lane);
             self.mark_lane(self.slider_held_lane);
@@ -858,17 +859,19 @@ impl PhoneHostState {
             self.slider_optimistic = [None; 2];
             let _ = self.dismiss_slider_peek(now_ns, reduced);
         }
+        reset
     }
 
     pub(crate) fn step_frame(
         &mut self, snap: Option<&UiSnapshot>, phone: Option<&PhoneLayout>, flags: PhoneFrameFlags, now_ns: u64, reduced: bool,
-    ) -> (f32, f32, bool) {
+    ) -> (f32, f32, bool, bool) {
         (self.last_now_ns, self.last_reduced, self.keyboard_focused) = (now_ns, reduced, flags.kb);
+        let mut tap_reset = false;
         if let Some(snap) = snap
             && (phone.is_some() != self.last_phone_active
                 || (phone.is_some() && phone.map(|p| p.landscape) != self.last_landscape))
         {
-            self.sync_snapshot(None, snap, phone, flags, now_ns, reduced);
+            tap_reset = self.sync_snapshot(None, snap, phone, flags, now_ns, reduced);
         }
         if let (Some(snap), Some(phone)) = (snap, phone) {
             let geom = PhoneSheetGeom::of(phone, flags.palette_history_expanded);
@@ -888,7 +891,7 @@ impl PhoneHostState {
         let menu_settled = self.menu_swipe.step(now_ns);
         let visible = snap.zip(phone).is_some_and(|(s, p)| sliders_visible(s, p));
         let slider_settled = self.sliders.sync(visible, sheet_progress, now_ns, reduced);
-        (sheet_progress, name_opacity, sheet_settled || pager_settled || menu_settled || slider_settled)
+        (sheet_progress, name_opacity, sheet_settled || pager_settled || menu_settled || slider_settled, tap_reset)
     }
 
     pub(crate) fn press_hits_slider(&self, snap: &UiSnapshot, phone: &PhoneLayout, ev: &PointerEvent) -> bool {
@@ -1197,16 +1200,36 @@ pub(crate) fn name_bar_visible(ctx: &CapyCtx<'_>) -> bool {
 }
 fn phone_layout<'a>(ctx: &'a CapyCtx<'_>) -> Option<&'a PhoneLayout> { ctx.frame().resolved?.phone.as_ref() }
 
-pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: PhonePart, ev: &PointerEvent, layout: &PhoneLayout) -> Option<GestureOffers> {
+pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: PhonePart, ev: &PointerEvent, layout: &PhoneLayout) -> ctk::LeafOffers {
     let swipe = layer_ui_kit::drag_roles::swipe_handle(if layout.landscape { ctk::GestureAxis::Vertical } else { ctk::GestureAxis::Horizontal });
     match part {
-        PhonePart::Tile(_) => Some(GestureOffers::TAP | GestureOffers::HOLD | GestureOffers::HOLD_DRAG | swipe),
-        PhonePart::Grid => Some(GestureOffers::HOLD | swipe),
-        PhonePart::Slider(_) | PhonePart::SliderTrack(_) => {
-            let (layouts, rest) = slider_layout_pairs_in(&ctx.state().phone, ctx.snapshot()?, layout, ctx.now_ns());
-            ctx.state().phone.sliders.hit_test_press(&layouts, &rest, ev.source, ev.pos, ctx.now_ns()).map(|_| GestureOffers::direct_surface())
+        PhonePart::Tile(tile_id) => {
+            let tap = ctx.snapshot()
+                .and_then(|s| s.phone_bar.as_deref())
+                .and_then(|bar| bar.tiles.iter().find(|t| t.id == tile_id))
+                .and_then(|t| t.tile.as_ref())
+                .is_some_and(|v| v.double_click.is_some())
+                .then_some(ctk::TapBinding::CONTROL);
+            ctk::LeafOffers { gestures: Some(GestureOffers::TAP | GestureOffers::HOLD | GestureOffers::HOLD_DRAG | swipe), tap }
         }
-        PhonePart::WindowControl(_) | PhonePart::Title => None,
+        PhonePart::Grid => (GestureOffers::HOLD | swipe).into(),
+        PhonePart::Slider(_) | PhonePart::SliderTrack(_) => {
+            let Some(snap) = ctx.snapshot() else { return ctk::LeafOffers::NONE };
+            let (layouts, rest) = slider_layout_pairs_in(&ctx.state().phone, snap, layout, ctx.now_ns());
+            let Some((index, _)) = ctx.state().phone.sliders.hit_test_press(&layouts, &rest, ev.source, ev.pos, ctx.now_ns()) else {
+                return ctk::LeafOffers::NONE;
+            };
+            let tap = snap.controls.resolve_phone_slider(index).and_then(|bound| {
+                bound.reset.map(|_| ctk::TapBinding::CONTROL.keyed(ctk::hash_key(("phone-slider", index, snap.brush.toolbar_context, snap.phone_turn_generation, bound.field.id))))
+            });
+            ctk::LeafOffers { gestures: Some(GestureOffers::direct_surface()), tap }
+        }
+        PhonePart::Title => if ctx.state().snapshot.as_deref().is_some_and(|s| s.layout.phone.movable) {
+            ctk::LeafOffers::tap(ctk::TapBinding::TITLE)
+        } else {
+            ctk::LeafOffers::NONE
+        },
+        PhonePart::WindowControl(_) => ctk::LeafOffers::NONE,
     }
 }
 
@@ -1518,7 +1541,7 @@ impl PhoneSlidersComponent {
         let phone_contact = |id: &str, phase, value| UiAction::ToolSettingContact { id: id.into(), phase, value, gesture_id: 0 };
         if ctx.state().phone.sliders.target().is_none() {
             if !matches!(part, Some(PhonePart::Slider(_) | PhonePart::SliderTrack(_))) || !sliders_visible(&snap, &phone) { return Update::ignored(); }
-            if event.phase != PointerPhase::Down { return Update::consumed(); }
+            if event.phase != PointerPhase::Down { return Update::consumed().veto_tap(); }
             let (layouts, rest_layouts) = slider_layout_pairs_in(&ctx.state().phone, &snap, &phone, event.now_ns);
             let Some((index, hit_kind)) = ctx.state().phone.sliders.hit_test_press(&layouts, &rest_layouts, event.source, event.pos, event.now_ns) else {
                 return Update::ignored();
@@ -1529,6 +1552,14 @@ impl PhoneSlidersComponent {
             };
             if ctx.state().snapshot.as_deref().is_some_and(|live| !live.controls.has_ref(bound.edit)) {
                 return Update::ignored();
+            }
+            if event.is_double_click() && let Some(reset_ref) = bound.reset {
+                ctx.state_mut().phone.slider_optimistic[index] = None;
+                return Update::intent(AppIntent::from(ControlInput::double_tap(
+                    reset_ref,
+                    UiAction::ResetToolSetting { id: bound.field.id.into() },
+                    Some(ControlInput::Tap { source: bound.edit }),
+                ))).with_rebuild();
             }
             let (bind, numeric, value, setting_id) = (bound.binding, bound.field.numeric.clone(), bound.field.value, bound.field.id);
             let tile = BrushSliderTile { id: index as u32, binding: bind };
@@ -1548,32 +1579,32 @@ impl PhoneSlidersComponent {
         let Some((tile, _)) = ctx.state().phone.sliders.target() else { return Update::ignored() };
         let idx = (tile.id as usize).min(1);
         let contact = self.active_contact;
-        let (result, released, cancelled) = match event.phase {
-            PointerPhase::Move => (ctx.state_mut().phone.sliders.move_pointer(event.pos), false, false),
+        let (result, released, cancelled, veto) = match event.phase {
+            PointerPhase::Move => {
+                let res = ctx.state_mut().phone.sliders.move_pointer(event.pos);
+                (res, false, false, matches!(res, BrushSliderEvent::Updated { .. }))
+            }
             PointerPhase::Up => {
                 ctx.state_mut().phone.slider_held_lane = None;
-                if let Some((contact_id, setting_id, Some(reset_ref))) = contact
-                    && ctx.state_mut().phone.sliders.slider_mut().is_double_tap(setting_id, event)
-                {
+                let dragged = matches!(ctx.state_mut().phone.sliders.move_pointer(event.pos), BrushSliderEvent::Updated { .. });
+                if !dragged && let Some((contact_id, setting_id, Some(reset_ref))) = contact && event.is_double_click() {
                     let _ = ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, reduced);
-                    ctx.state_mut().phone.slider_optimistic[idx] = None;
-                    self.active_contact = None;
+                    (ctx.state_mut().phone.slider_optimistic[idx], self.active_contact) = (None, None);
                     let fallback = ControlInput::Up { id: contact_id, action: Box::new(phone_contact(setting_id, ContactPhase::Up, None)) };
-                    let mut out = Update::consumed().with_release().with_rebuild();
-                    out.push_intent(AppIntent::from(ControlInput::double_tap(
+                    return Update::intent(AppIntent::from(ControlInput::double_tap(
                         reset_ref, UiAction::ResetToolSetting { id: setting_id.into() }, Some(fallback),
-                    )));
-                    return out;
+                    ))).with_release().with_rebuild();
                 }
-                (ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, reduced), true, false)
+                (ctx.state_mut().phone.sliders.release(event.pos, event.now_ns, reduced), true, false, dragged)
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
                 ctx.state_mut().phone.slider_held_lane = None;
-                (ctx.state_mut().phone.sliders.cancel(event.now_ns, reduced), true, true)
+                (ctx.state_mut().phone.sliders.cancel(event.now_ns, reduced), true, true, false)
             }
-            PointerPhase::Down => (BrushSliderEvent::None, false, false),
+            PointerPhase::Down => (BrushSliderEvent::None, false, false, false),
         };
         let mut out = if released { Update::consumed().with_release().with_rebuild() } else { Update::consumed().with_rebuild() };
+        if veto { out = out.veto_tap(); }
         match result {
             BrushSliderEvent::Updated { value, commit, .. } => {
                 ctx.state_mut().phone.slider_optimistic[idx] = (!commit).then_some(value);

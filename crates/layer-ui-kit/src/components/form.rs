@@ -5,7 +5,7 @@ use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{labeled_node, set_click_enabled, toggled};
 use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
 use ctk::text_edit::{ImeEvent, KEYSYM_DOWN, KEYSYM_UP, KeyModifiers, KeyPress};
-use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DoubleClickTracker, Grid, Interaction, Pickup, ScrollAreaKey, ScrollView, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
+use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, Grid, Interaction, Pickup, ScrollAreaKey, ScrollView, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
     PointerEvent, PointerPhase, PointerSource, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind,
     TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key, hash_key};
 use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, TextAlign, TextTruncate, TransformId};
@@ -2941,7 +2941,7 @@ pub enum FormEvent<I> {
 struct FieldPress<I> { item: I, drag: ctk::ScrubDrag }
 
 #[derive(Clone, Copy)]
-struct SurfacePress<I> { item: I, rect: Rect, start: [f32; 2], secondary: bool }
+struct SurfacePress<I> { item: I, rect: Rect, start: [f32; 2], secondary: bool, label: bool }
 
 type Numbers<I> = HashMap<I, (NumericControl, f64)>;
 
@@ -2977,7 +2977,6 @@ pub struct FormHost<I: Eq + Hash> {
     strip_scroll: ScrollView,
     drag: Option<(I, OrderedListDrag)>,
     contact: Option<SurfacePress<I>>,
-    label_rect: Option<Rect>,
     page: (u64, u8),
     rail_page: u64,
     direction: std::cmp::Ordering,
@@ -2987,7 +2986,6 @@ pub struct FormHost<I: Eq + Hash> {
     key_searched: Option<I>,
     committed: HashMap<I, String>,
     press: Option<FieldPress<I>>,
-    clicks: DoubleClickTracker<(I, bool)>,
     swipe: Option<PageSwipeBack>,
 }
 
@@ -2997,8 +2995,8 @@ struct PageSwipeBack { swipe: ctk::DirectSwipe<u64>, spec: ctk::SettleSpec, vert
 impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
-            fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), parent_scrolls: Vec::new(), drag: None, contact: None, label_rect: None,
-            layer_scroll: page_scroll("form-layer", 0), strip_scroll: page_scroll("form-strip", 0), page: (0, 0), rail_page: 0, direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, clicks: DoubleClickTracker::new(), swipe: None,
+            fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), parent_scrolls: Vec::new(), drag: None, contact: None,
+            layer_scroll: page_scroll("form-layer", 0), strip_scroll: page_scroll("form-strip", 0), page: (0, 0), rail_page: 0, direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, swipe: None,
         }
     }
 }
@@ -3154,7 +3152,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     }
     pub fn layer_scroll(&self) -> &ScrollView { &self.layer_scroll }
     pub fn strip_scroll(&self) -> &ScrollView { &self.strip_scroll }
-    pub fn has_contact(&self) -> bool { self.contact.is_some() }
+    pub fn has_contact(&self) -> bool { self.contact.is_some_and(|c| !c.label) }
     pub fn has_slider_drag(&self) -> bool { self.sliders.is_dragging() }
     pub fn cancel_slider_drag(&mut self) -> Option<Update<FormEvent<I>>> {
         self.sliders.is_dragging().then(|| self.sliders.cancel(|id, phase, value| FormEvent::Slide(*id, phase, value)))
@@ -3163,9 +3161,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         let _ = self.sliders.cancel(|_, _, _| ());
         let _ = self.sliders.discard_optimistic_where(|_| true);
         self.contact = None;
-        self.label_rect = None;
         self.press = None;
-        self.clicks.clear();
     }
     pub fn focused_field(&mut self, focused: Option<NodeId>) -> Option<&mut TextField> { focused_in(&mut self.fields, focused).map(|(_, field)| field) }
     pub fn focused(&self, focused: Option<NodeId>) -> Option<&TextField> { self.fields.values().find(|field| field.focused_by(focused)) }
@@ -3201,54 +3197,40 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             item: held.item, phase: event.phase, point: event.pos, start: held.start, rect: held.rect, source: event.source, secondary, double_first,
         };
         if let Some((part, rect)) = pressed.filter(|(part, _)| event.phase == PointerPhase::Down && matches!(part.target, FormTarget::Surface | FormTarget::Label)) {
-            if part.target == FormTarget::Label {
-                self.clicks.press((part.item, false), event);
-                self.label_rect = self.clicks.is_pending().then_some(rect);
-                return if self.label_rect.is_some() { Update::consumed().with_capture() } else { Update::consumed() };
+            let label = part.target == FormTarget::Label;
+            let secondary = !label && matches!(event.source, PointerSource::Mouse { button: MouseButton::Secondary });
+            if label && event.is_double_click() { return Update::intent(FormEvent::Reset(part.item)); }
+            if label && event.source.contact_device().is_none() { return Update::consumed(); }
+            let held = SurfacePress { item: part.item, rect, start: event.pos, secondary, label };
+            if !label && !secondary && event.is_double_click() && let Some(first) = event.double_click_first() {
+                return Update::intent(contact(held, false, Some(first)));
             }
-            let secondary = matches!(event.source, PointerSource::Mouse { button: MouseButton::Secondary });
-            if secondary { self.clicks.clear(); } else { self.clicks.press((part.item, true), event); }
-            let held = SurfacePress { item: part.item, rect, start: event.pos, secondary };
             self.contact = Some(held);
-            return Update::intent(contact(held, secondary, None)).with_capture();
-        }
-        if let Some(rect) = self.label_rect {
-            let hit = self.clicks.tap(event, rect.contains(event.pos));
-            if !self.clicks.is_pending() {
-                self.label_rect = None;
-                return match hit {
-                    Some((item, false)) => Update::intent(FormEvent::Reset(item)).with_release(),
-                    _ => Update::consumed().with_release(),
-                };
-            }
-            return Update::consumed();
+            return if label { Update::consumed() } else { Update::intent(contact(held, secondary, None)) }.with_capture();
         }
         if let Some(update) = self.scrub(pressed, event, focused) {
-            self.clicks.clear();
             return update;
         }
         if let Some(held) = self.contact {
-            let mode = ctk::MultiTap::Within { finger: layer_ui::CURVE_PICK_RADIUS_FINGER, precise: layer_ui::CURVE_PICK_RADIUS_PRECISE };
             return match event.phase {
-                PointerPhase::Move => {
-                    self.clicks.step(event, false, mode);
-                    Update::intent(contact(held, held.secondary, None))
-                }
+                PointerPhase::Move => if held.label { Update::consumed() } else { Update::intent(contact(held, held.secondary, None)) },
                 PointerPhase::Up => {
                     self.contact = None;
-                    let double_first = self.clicks.step(event, !held.secondary, mode).map(|(_, first, _)| first);
+                    if held.label && !held.rect.contains(event.pos) { return Update::consumed().with_release().veto_tap(); }
+                    if held.label {
+                        return (if event.is_double_click() { Update::intent(FormEvent::Reset(held.item)) } else { Update::consumed() }).with_release();
+                    }
+                    let double_first = (!held.secondary && event.is_double_click()).then(|| event.double_click_first()).flatten();
                     Update::intent(contact(held, held.secondary, double_first)).with_release()
                 }
                 PointerPhase::Cancel | PointerPhase::Leave => {
                     self.contact = None;
-                    self.clicks.clear();
-                    Update::intent(contact(held, held.secondary, None)).with_release()
+                    if held.label { Update::consumed() } else { Update::intent(contact(held, held.secondary, None)) }.with_release()
                 }
                 PointerPhase::Down => Update::consumed(),
             };
         }
         let field = pressed.filter(|(part, _)| event.phase == PointerPhase::Down && part.target == FormTarget::Field).map(|(part, _)| part.item);
-        if field.is_some() { self.clicks.clear(); }
         let selection = match field {
             Some(item) => self.fields.get_mut(&item).map(|field| (item, field.pointer(event, true))),
             None => self.fields.iter_mut().find(|(_, field)| field.is_selecting()).map(|(item, field)| (*item, field.pointer(event, false))),
@@ -3655,17 +3637,48 @@ mod tests {
 
         let left = KeyPress { keysym: ctk::text_edit::KEYSYM_LEFT, utf8: String::new(), modifiers: KeyModifiers::default() };
         assert!(matches!(host.key(Some(NodeId(31)), Some(7), &left).intents_iter().next(), Some(FormEvent::Key { item: 7, .. })));
-        let surface = Some((FormPart { item: 7, target: FormTarget::Surface }, Rect::new(0., 0., 100., 100.)));
-        let mut press = |button, now| {
-            let down = host.pointer(surface, &mouse(button, PointerPhase::Down, [40., 40.], now), None);
-            let up = host.pointer(None, &mouse(button, PointerPhase::Up, [40., 40.], now + 1), None);
+        let surface_rect = Rect::new(0., 0., 100., 100.);
+        struct FormComp {
+            rect: Rect,
+        }
+        impl ctk::Component for FormComp {
+            type Key = u8;
+            type Target = u8;
+            type Msg = FormEvent<u8>;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = FormHost<u8>;
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn gesture_offers(_: &Self::EventCtx<'_>, _: &u8, _: &PointerEvent, _: Rect) -> ctk::LeafOffers {
+                ctk::LeafOffers::from(ctk::GestureOffers::direct_surface())
+                    .with_tap(ctk::TapBinding::CONTROL.within(layer_ui::CURVE_PICK_RADIUS_FINGER, layer_ui::CURVE_PICK_RADIUS_PRECISE))
+            }
+            fn handle(&mut self, host: &mut Self::EventCtx<'_>, _: Option<&ctk::RoutedHit<u8, u8>>, _: Rect, input: ctk::ComponentInput<'_, u8, u8>) -> Update<FormEvent<u8>> {
+                let ctk::ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+                let pressed = (ev.phase == PointerPhase::Down).then_some((FormPart { item: 7, target: FormTarget::Surface }, self.rect));
+                host.pointer(pressed, ev, None)
+            }
+        }
+        let mut comps = ctk::Components::new(layer_ui::CAPY_CORNER_CURVE);
+        comps.sync_order(&[1], |_| FormComp { rect: surface_rect });
+        let mut hits = ctk::OwnedHits::new(layer_ui::CAPY_CORNER_CURVE);
+        hits.push(surface_rect, false, None, 1u8, 1u8);
+        let mut press = |now| {
+            let down = comps.route_pointer(&mut host, &hits, primary(PointerPhase::Down, [40., 40.], now));
+            let up = comps.route_pointer(&mut host, &hits, primary(PointerPhase::Up, [40., 40.], now + 1));
             let down_double = down.intents_iter().any(|event| matches!(event, FormEvent::Contact { double_first: Some(_), .. }));
-            assert!(!down_double, "double-tap never commits on Down");
+            assert!(!down_double, "mouse double-click never commits on Down");
             up.intents_iter().find_map(|event| match event { FormEvent::Contact { secondary, double_first, .. } => Some((*secondary, double_first.is_some())), _ => None })
         };
-        assert_eq!(press(MouseButton::Primary, 10_000_000), Some((false, false)));
-        assert_eq!(press(MouseButton::Primary, 20_000_000), Some((false, true)));
-        assert_eq!(press(MouseButton::Secondary, 900_000_000), Some((true, false)));
+        assert_eq!(press(10_000_000), Some((false, false)));
+        assert_eq!(press(20_000_000), Some((false, true)));
+        let surface = Some((FormPart { item: 7, target: FormTarget::Surface }, surface_rect));
+        let _ = host.pointer(surface, &mouse(MouseButton::Secondary, PointerPhase::Down, [40., 40.], 900_000_000), None);
+        let sec_up = host.pointer(None, &mouse(MouseButton::Secondary, PointerPhase::Up, [40., 40.], 900_000_001), None);
+        assert_eq!(
+            sec_up.intents_iter().find_map(|event| match event { FormEvent::Contact { secondary, double_first, .. } => Some((*secondary, double_first.is_some())), _ => None }),
+            Some((true, false)),
+        );
     }
 
     #[test]

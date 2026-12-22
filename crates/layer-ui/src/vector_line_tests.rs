@@ -808,7 +808,7 @@ fn edit_points_moves_adds_deletes_and_switches_anchors() {
     let second = surface_at(&s, subpath(&s).anchor(1).point());
     let kind = subpath(&s).anchor(1).kind;
     press(&mut s, 300, &[second, second]);
-    press(&mut s, 302, &[second, second]);
+    press(&mut s, 306, &[second, second]);
     assert_ne!(subpath(&s).anchor(1).kind, kind, "a double click switches corner and smooth");
     assert!(matches!(subpath(&s).anchor(1).kind, AnchorKind::CORNER | AnchorKind::SMOOTH));
     let [x0, y0, x1, y1] = object(&s).items_bounds(&[id].into()).unwrap();
@@ -1199,7 +1199,7 @@ fn select_all_transform_flip_escape_and_delete_act_on_paths() {
         .find(|point| !matches!(frame.hit(*point, f64::from(s.ruler_reach())), Some(super::transform_frame::FrameHandle::Scale(_) | super::transform_frame::FrameHandle::Rotate))).unwrap();
     let start = surface_at(&s, body);
     press(&mut s, 400, &[start, start]);
-    press(&mut s, 402, &[start, start]);
+    press(&mut s, 406, &[start, start]);
     assert_eq!(s.layer_interaction.tool, LayerCanvasTool::EditPoints, "a double-click edits the path's points");
     invoke(&mut s, CommandId::Move);
     invoke(&mut s, CommandId::SelectAll);
@@ -2263,7 +2263,7 @@ fn double_clicking_a_selected_path_edits_the_points_of_the_whole_selection() {
     let (mut s, handle) = vector_session();
     put_paths(&mut s, handle, vec![straight(1, &[[100., 250.], [500., 350.]], false), straight(2, &[[100., 550.], [500., 450.]], false), straight(3, &[[100., 700.], [500., 800.]], false)]);
     let selected = |s: &UiSession<Recorder>| s.engine.document().working.vector_items.as_ref().map(|v| (*v.items).clone());
-    let double = |s: &mut UiSession<Recorder>, first: u64, at: [f64; 2]| { let p = surface_at(s, at); press(s, first, &[p, p]); press(s, first + 2, &[p, p]); };
+    let double = |s: &mut UiSession<Recorder>, first: u64, at: [f64; 2]| { let p = surface_at(s, at); press(s, first, &[p, p]); press(s, first + 6, &[p, p]); };
     invoke(&mut s, CommandId::Move);
     let first = surface_at(&s, [300., 300.]);
     press(&mut s, 10, &[first, first]);
@@ -2276,7 +2276,7 @@ fn double_clicking_a_selected_path_edits_the_points_of_the_whole_selection() {
     assert_eq!(s.layer_interaction.tool, LayerCanvasTool::EditPoints);
     assert_eq!(selected(&s), Some([ItemId(1), ItemId(2)].into()), "Edit Points opens for the whole selection");
     invoke(&mut s, CommandId::Move);
-    double(&mut s, 40, [300., 750.]);
+    double(&mut s, 50, [300., 750.]);
     assert_eq!((s.layer_interaction.tool, selected(&s)), (LayerCanvasTool::EditPoints, Some([ItemId(3)].into())), "a path outside the selection is edited alone");
 }
 
@@ -4401,25 +4401,29 @@ fn vector_picking_and_double_tap_use_logical_screen_points_and_completed_taps() 
             let before_kind = anchor_kind(&s, layer);
             assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 10, [100 * ms, 250 * ms]));
             let d2_pos = at_pt(-10.0, 0.0);
-            let down2 = s.input(test_support::pointer_input(2, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [d2_pos.x, d2_pos.y], 620 * ms)).unwrap();
+            let down2 = s.input(test_support::pointer_input(2, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [d2_pos.x, d2_pos.y], 550 * ms)).unwrap();
             assert!(down2.paint, "scale={scale} zoom={zoom}: second finger tap 10 pt away admits");
-            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, d2_pos, 15, 620 * ms);
-            assert_eq!(anchor_kind(&s, layer), before_kind, "scale={scale} zoom={zoom}: anchor kind must not switch on second Down");
-            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Up, d2_pos, 16, 700 * ms);
-            s.input(test_support::pointer_input(2, ContactPhase::Up, PointerKind::Touch, PointerButton::Primary, [d2_pos.x, d2_pos.y], 700 * ms)).unwrap();
+            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, d2_pos, 15, 550 * ms);
             let switched_kind = anchor_kind(&s, layer);
-            assert_ne!(switched_kind, before_kind, "scale={scale} zoom={zoom}: finger double tap 10 pt away at 450 ms Up-to-Up switches anchor kind");
+            assert_ne!(switched_kind, before_kind, "scale={scale} zoom={zoom}: finger double tap 10 pt away at 300 ms switches anchor kind at Down2");
+            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Move, at_pt(-40.0, 0.0), 16, 620 * ms);
+            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Up, at_pt(-40.0, 0.0), 17, 700 * ms);
+            s.input(test_support::pointer_input(2, ContactPhase::Up, PointerKind::Touch, PointerButton::Primary, [at_pt(-40.0, 0.0).x, at_pt(-40.0, 0.0).y], 700 * ms)).unwrap();
+            let after_tail = s.engine.document().scene().vector_layer(layer).unwrap()
+                .paths().find(|(_, p)| p.id == ItemId(1)).unwrap().1.geometry.subpaths()[0].anchor(0);
+            assert_eq!(after_tail.kind, switched_kind);
+            assert!((after_tail.point()[0] - anchor0[0]).abs() < 1e-3, "scale={scale} zoom={zoom}: motion after matched Down2 is drained");
             assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [d2_pos; 2], 20, [750 * ms, 800 * ms]));
             assert_eq!(anchor_kind(&s, layer), switched_kind, "scale={scale} zoom={zoom}: third tap does not re-trigger consumed pair");
 
             let (mut s, layer) = scaled_vector_session(scale, zoom);
             invoke(&mut s, CommandId::EditPoints);
             assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 10, [100 * ms, 120 * ms]));
-            assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [at_pt(-10.0, 0.0), at_pt(-40.0, 0.0)], 20, [200 * ms, 260 * ms]));
+            assert!(send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [at_pt(-10.0, 0.0), at_pt(-40.0, 0.0)], 20, [500 * ms, 560 * ms]));
             let moved_anchor = s.engine.document().scene().vector_layer(layer).unwrap()
                 .paths().find(|(_, p)| p.id == ItemId(1)).unwrap().1.geometry.subpaths()[0].anchor(0);
-            assert_eq!(moved_anchor.kind, before_kind, "second-press drag must not switch anchor kind");
-            assert!((moved_anchor.point()[0] - anchor0[0]).abs() > 5.0, "second-press drag moves anchor");
+            assert_eq!(moved_anchor.kind, before_kind, "drag outside double-tap pair must not switch anchor kind");
+            assert!((moved_anchor.point()[0] - anchor0[0]).abs() > 5.0, "drag outside pair moves anchor");
 
             for (kind, tool) in [(PointerKind::Mouse, ToolKind::Mouse), (PointerKind::Pen, ToolKind::Pen)] {
                 let (mut s, _) = scaled_vector_session(scale, zoom);
@@ -4442,13 +4446,14 @@ fn vector_picking_and_double_tap_use_logical_screen_points_and_completed_taps() 
                 "scale={scale} zoom={zoom}: Move finger 10 pt from path admits");
             assert!(s.selected_vector_items().is_some());
             let d2 = move_pt(0.0, -10.0);
-            let down2 = s.input(test_support::pointer_input(2, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [d2.x, d2.y], 500 * ms)).unwrap();
+            let down2 = s.input(test_support::pointer_input(2, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [d2.x, d2.y], 450 * ms)).unwrap();
             assert!(down2.paint);
-            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, d2, 20, 500 * ms);
-            assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move, "Move double-tap must not switch on second Down");
-            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Up, d2, 21, 600 * ms);
-            s.input(test_support::pointer_input(2, ContactPhase::Up, PointerKind::Touch, PointerButton::Primary, [d2.x, d2.y], 600 * ms)).unwrap();
-            assert_eq!(s.layer_interaction.tool, LayerCanvasTool::EditPoints, "scale={scale} zoom={zoom}: Move finger double tap at 10 pt & 450 ms Up-to-Up opens Edit Points");
+            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, d2, 20, 450 * ms);
+            assert_eq!(s.layer_interaction.tool, LayerCanvasTool::EditPoints, "scale={scale} zoom={zoom}: Move finger double tap at 10 pt & 300 ms opens Edit Points at Down2");
+            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Move, move_pt(30.0, -10.0), 21, 520 * ms);
+            send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Up, move_pt(30.0, -10.0), 22, 600 * ms);
+            s.input(test_support::pointer_input(2, ContactPhase::Up, PointerKind::Touch, PointerButton::Primary, [move_pt(30.0, -10.0).x, move_pt(30.0, -10.0).y], 600 * ms)).unwrap();
+            assert_eq!(s.layer_interaction.tool, LayerCanvasTool::EditPoints);
         }
     }
 }
@@ -4459,17 +4464,17 @@ fn vector_double_tap_respects_source_intervals_devices_layers_and_cancel() {
     use layer_engine::ToolKind;
 
     let ms = 1_000_000u64;
-    for (gap_ms, expect_switch) in [(500, true), (501, false)] {
+    for (gap_ms, expect_switch) in [(39, false), (40, true), (300, true), (301, false)] {
         let (mut s, layer) = scaled_vector_session(2, 1.0);
         invoke(&mut s, CommandId::EditPoints);
         let anchor0 = *s.engine.document().scene().vector_layer(layer).unwrap()
             .paths().find(|(_, p)| p.id == ItemId(1)).unwrap().1.geometry.subpaths()[0].anchor(0);
         let base = surface_at(&s, anchor0.point());
         send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 10, [100 * ms, 200 * ms]);
-        send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 20, [(200 + gap_ms - 50) * ms, (200 + gap_ms) * ms]);
+        send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 20, [(200 + gap_ms) * ms, (200 + gap_ms + 50) * ms]);
         let after = s.engine.document().scene().vector_layer(layer).unwrap()
             .paths().find(|(_, p)| p.id == ItemId(1)).unwrap().1.geometry.subpaths()[0].anchor(0).kind;
-        assert_eq!(after != anchor0.kind, expect_switch, "finger Up-to-Up {gap_ms} ms");
+        assert_eq!(after != anchor0.kind, expect_switch, "finger Up1-to-Down2 {gap_ms} ms");
     }
 
     for (shell_ms, gap_ms, expect_switch) in [(None, 350, true), (None, 351, false), (Some(600), 550, true), (Some(600), 601, false)] {
@@ -4502,13 +4507,40 @@ fn vector_double_tap_respects_source_intervals_devices_layers_and_cancel() {
     let anchor0 = *s.engine.document().scene().vector_layer(layer).unwrap()
         .paths().find(|(_, p)| p.id == ItemId(1)).unwrap().1.geometry.subpaths()[0].anchor(0);
     let base = surface_at(&s, anchor0.point());
-    send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 10, [100 * ms, 150 * ms]);
-    send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, base, 20, 200 * ms);
-    send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Cancel, base, 21, 210 * ms);
-    send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 30, [250 * ms, 280 * ms]);
+    send_vector_contact(&mut s, PointerKind::Mouse, ToolKind::Mouse, [base; 2], 10, [100 * ms, 150 * ms]);
+    send_vector_pen(&mut s, ToolKind::Mouse, PenPhase::Down, base, 20, 200 * ms);
+    send_vector_pen(&mut s, ToolKind::Mouse, PenPhase::Cancel, base, 21, 210 * ms);
+    send_vector_contact(&mut s, PointerKind::Mouse, ToolKind::Mouse, [base; 2], 30, [250 * ms, 280 * ms]);
     let after = s.engine.document().scene().vector_layer(layer).unwrap()
         .paths().find(|(_, p)| p.id == ItemId(1)).unwrap().1.geometry.subpaths()[0].anchor(0).kind;
     assert_eq!(after, anchor0.kind, "EditPoints cancel clears pending double-tap candidate");
+
+    let (mut s, layer) = scaled_vector_session(2, 1.0);
+    s.state.settings.finger_drawing = FingerDrawing::On;
+    invoke(&mut s, CommandId::EditPoints);
+    let anchor0 = *s.engine.document().scene().vector_layer(layer).unwrap()
+        .paths().find(|(_, p)| p.id == ItemId(1)).unwrap().1.geometry.subpaths()[0].anchor(0);
+    let base = surface_at(&s, anchor0.point());
+    let undo_before = s.engine.undo_len();
+    send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 10, [100 * ms, 150 * ms]);
+    let down2 = s.input(test_support::pointer_input(2, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [base.x, base.y], 230 * ms)).unwrap();
+    assert!(down2.paint);
+    send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, base, 20, 230 * ms);
+    assert_ne!(s.engine.document().scene().vector_layer(layer).unwrap().paths().find(|(_, p)| p.id == ItemId(1)).unwrap().1.geometry.subpaths()[0].anchor(0).kind, anchor0.kind);
+    let _ = s.input(test_support::pointer_input(3, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [base.x + 80.0, base.y], 260 * ms)).unwrap();
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().paths().find(|(_, p)| p.id == ItemId(1)).unwrap().1.geometry.subpaths()[0].anchor(0).kind, anchor0.kind, "provisional finger withdrawal restores anchor kind");
+    assert_eq!(s.engine.undo_len(), undo_before, "provisional withdrawal leaves zero undo steps");
+
+    let (mut s, layer) = scaled_vector_session(2, 1.0);
+    s.state.settings.finger_drawing = FingerDrawing::On;
+    invoke(&mut s, CommandId::EditPoints);
+    let anchor0 = *s.engine.document().scene().vector_layer(layer).unwrap()
+        .paths().find(|(_, p)| p.id == ItemId(1)).unwrap().1.geometry.subpaths()[0].anchor(0);
+    let base = surface_at(&s, anchor0.point());
+    let undo_before = s.engine.undo_len();
+    send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 10, [100 * ms, 150 * ms]);
+    send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [base; 2], 20, [230 * ms, 280 * ms]);
+    assert_eq!(s.engine.undo_len(), undo_before + 1, "completed finger anchor switch records exactly one undo step");
 
     let (mut s, layer) = scaled_vector_session(2, 1.0);
     invoke(&mut s, CommandId::EditPoints);
@@ -4529,12 +4561,17 @@ fn vector_double_tap_respects_source_intervals_devices_layers_and_cancel() {
     assert_eq!(after_other, anchor0.kind, "EditPoints taps on different layers are separate");
 
     let (mut s, _) = scaled_vector_session(2, 1.0);
+    s.state.settings.finger_drawing = FingerDrawing::On;
     invoke(&mut s, CommandId::Move);
     let p = surface_at(&s, [190.625, 243.75]);
     send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [p; 2], 10, [100 * ms, 120 * ms]);
+    let down2 = s.input(test_support::pointer_input(2, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [p.x, p.y], 200 * ms)).unwrap();
+    assert!(down2.paint);
     send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Down, p, 20, 200 * ms);
-    send_vector_pen(&mut s, ToolKind::Finger, PenPhase::Cancel, p, 21, 210 * ms);
-    send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [p; 2], 30, [260 * ms, 280 * ms]);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::EditPoints);
+    let _ = s.input(test_support::pointer_input(3, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [p.x + 80.0, p.y], 230 * ms)).unwrap();
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move, "provisional Move->EditPoints withdraws on second finger");
+    send_vector_contact(&mut s, PointerKind::Touch, ToolKind::Finger, [p; 2], 30, [280 * ms, 300 * ms]);
     assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move, "Move cancel clears pending double-tap candidate");
 }
 
@@ -4617,4 +4654,41 @@ fn vector_pick_reach_stays_separate_from_drag_hover_close_and_eraser_thresholds(
     let untouched = s.engine.document().scene().vector_layer(layer).unwrap().paths().find(|(_, p)| p.id == ItemId(2)).unwrap().1;
     let min_y = untouched.geometry.subpaths()[0].anchors().map(|a| a.point()[1]).fold(f64::INFINITY, f64::min);
     assert!((min_y - 220.0).abs() < 1.0, "3x ToIntersection eraser stays isolated from 12 pt finger pick (5 pt miss leaves branch intact)");
+}
+
+#[test]
+fn mouse_vector_stale_seed_does_not_suppress_scale_handle_and_inclusive_reach_matches_6pt() {
+    use layer_core::authored::vector::{AnchorKind, ItemId};
+    let ms = 1_000_000u64;
+
+    let (mut s, layer) = scaled_vector_session(1, 1.0);
+    put_paths(&mut s, layer, vec![straight(1, &[[200., 200.], [400., 400.]], false)]);
+    invoke(&mut s, CommandId::Move);
+    let mid = surface_at(&s, [300., 300.]);
+    let corner = surface_at(&s, [200., 200.]);
+    assert!(send_vector_contact(&mut s, PointerKind::Mouse, ToolKind::Mouse, [mid; 2], 10, [100 * ms, 120 * ms]));
+    let before = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+    let drag_to = Point { x: corner.x + 2.0, y: corner.y };
+    assert!(send_vector_contact(&mut s, PointerKind::Mouse, ToolKind::Mouse, [corner, drag_to], 20, [600 * ms, 640 * ms]));
+    assert_ne!(
+        s.engine.document().scene().vector_layer(layer).unwrap(),
+        &before,
+        "stale mouse seed past timeout must not suppress 2 pt overlapping scale handle drag"
+    );
+
+    let (mut s, layer) = scaled_vector_session(1, 1.0);
+    put_paths(&mut s, layer, vec![straight(1, &[[200., 200.], [400., 200.]], false)]);
+    s.select_vector_items(layer, [ItemId(1)].into()).unwrap();
+    invoke(&mut s, CommandId::EditPoints);
+    let anchor = surface_at(&s, [200., 200.]);
+    let kind_before = s.engine.document().scene().vector_layer(layer).unwrap()
+        .paths().next().unwrap().1.geometry.subpaths()[0].anchor(0).kind;
+    let left3 = Point { x: anchor.x - 3.0, y: anchor.y };
+    let right3 = Point { x: anchor.x + 3.0, y: anchor.y };
+    assert!(send_vector_contact(&mut s, PointerKind::Mouse, ToolKind::Mouse, [left3; 2], 10, [100 * ms, 120 * ms]));
+    assert!(send_vector_contact(&mut s, PointerKind::Mouse, ToolKind::Mouse, [right3; 2], 20, [200 * ms, 220 * ms]));
+    let kind_after = s.engine.document().scene().vector_layer(layer).unwrap()
+        .paths().next().unwrap().1.geometry.subpaths()[0].anchor(0).kind;
+    assert_ne!(kind_after, kind_before, "mouse clicks at +/-3 pt (exact 6 pt inclusive reach) must switch anchor kind");
+    assert!(matches!(kind_after, AnchorKind::CORNER | AnchorKind::SMOOTH));
 }

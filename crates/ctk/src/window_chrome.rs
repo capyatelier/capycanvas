@@ -1,6 +1,6 @@
 use std::hash::{Hash, Hasher};
 
-use crate::dispatch::{DoubleClickPolicy, DoubleClickTracker, PointerEvent, PointerPhase, PointerSource};
+use crate::dispatch::{DoubleClickPolicy, PointerEvent, PointerPhase};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::WindowControlsCatalog;
@@ -516,7 +516,7 @@ impl<C: Copy> WindowControls<C> {
 pub struct WindowChromeInteraction {
     chrome: WindowChromeState,
     pending_move: Option<([f32; 2], PressGrant)>,
-    drag_click: DoubleClickTracker,
+    tracking_drag: bool,
 }
 
 impl WindowChromeInteraction {
@@ -532,48 +532,32 @@ impl WindowChromeInteraction {
         changed || insets
     }
 
-    pub fn clear_drag_click(&mut self) { self.drag_click.clear(); }
-
-    pub fn drag_region_down(
-        &mut self,
-        source: PointerSource,
-        pos: [f32; 2],
-        device_ns: u64,
-        grant: Option<PressGrant>,
-    ) -> Option<WindowCommand> {
-        if self.drag_click.record_with((), pos, device_ns, self.chrome.double_click.for_source(source)) {
-            self.pending_move = None;
-            (!self.chrome.fullscreen && self.chrome.capabilities.maximize)
-                .then_some(WindowCommand::ToggleMaximize)
-        } else {
-            self.pending_move = grant.map(|g| (pos, g));
-            None
-        }
-    }
-
     pub fn drag_region_move(&mut self, event: &PointerEvent) -> Option<Option<WindowCommand>> {
         let (origin, _) = self.pending_move.as_ref()?;
         if event.moved_past(*origin) {
             let (_, grant) = self.pending_move.take()?;
-            self.drag_click.clear();
+            self.tracking_drag = false;
             Some(Some(WindowCommand::StartMove(grant)))
         } else {
             Some(None)
         }
     }
 
-    pub fn drag_region_up(&mut self) -> bool { self.pending_move.take().is_some() }
-
     pub fn drag_region_secondary_click(&mut self, pos: [f32; 2]) -> Option<WindowCommand> {
         self.pending_move = None;
+        self.tracking_drag = false;
         self.chrome.capabilities.window_menu.then_some(WindowCommand::ShowWindowMenu { position: pos })
     }
 
     pub fn cancel(&mut self) -> bool {
-        self.drag_click.clear();
-        self.pending_move.take().is_some()
+        let had_move = self.pending_move.take().is_some();
+        let had_drag = std::mem::replace(&mut self.tracking_drag, false);
+        had_move || had_drag
     }
-    pub fn clear_pending_move(&mut self) { self.pending_move = None; }
+    pub fn clear_pending_move(&mut self) {
+        self.pending_move = None;
+        self.tracking_drag = false;
+    }
 
     pub fn handle_pointer<Msg>(
         &mut self,
@@ -585,22 +569,29 @@ impl WindowChromeInteraction {
         match event.phase {
             PointerPhase::Down if is_drag_region => {
                 let grant = event.take_press_grant();
-                let has_grant = grant.is_some();
-                Some(match self.drag_region_down(event.source, event.pos, event.device_ns, grant) {
-                    Some(cmd) => Update::consumed().with_window_command(cmd).with_rebuild(),
-                    None if has_grant => Update::consumed().with_capture(),
-                    None => Update::consumed(),
-                })
+                if event.is_double_click() {
+                    self.clear_pending_move();
+                    return Some(if !self.chrome.fullscreen && self.chrome.capabilities.maximize {
+                        Update::consumed().with_window_command(WindowCommand::ToggleMaximize).with_rebuild()
+                    } else {
+                        Update::consumed()
+                    });
+                }
+                self.pending_move = grant.map(|g| (event.pos, g));
+                self.tracking_drag = true;
+                Some(Update::consumed().with_capture())
             }
             PointerPhase::Down if control.is_some() => {
                 self.clear_pending_move();
                 Some(Update::consumed().with_capture())
             }
             PointerPhase::Move if control.is_some() => Some(Update::consumed()),
-            PointerPhase::Move => self.drag_region_move(event).map(|cmd| match cmd {
-                Some(cmd) => Update::consumed().with_window_command(cmd).with_rebuild().with_release(),
-                None => Update::consumed(),
-            }),
+            PointerPhase::Move => match self.drag_region_move(event) {
+                Some(Some(cmd)) => Some(Update::consumed().with_window_command(cmd).with_rebuild().with_release()),
+                Some(None) => Some(Update::consumed()),
+                None if self.tracking_drag => Some(Update::consumed()),
+                None => None,
+            },
             PointerPhase::Up => {
                 if let Some(button) = control {
                     let mut u = Update::consumed().with_release();
@@ -610,7 +601,7 @@ impl WindowChromeInteraction {
                     }
                     Some(u)
                 } else {
-                    self.drag_region_up().then(|| Update::consumed().with_release())
+                    self.cancel().then(|| Update::consumed().with_release())
                 }
             }
             PointerPhase::Cancel | PointerPhase::Leave if control.is_some() => {
@@ -628,30 +619,59 @@ impl WindowChromeInteraction {
 mod tests {
     use ctk_scene::ShapeKind;
     use super::*;
+    use crate::dispatch::PointerSource;
 
     const MOUSE: PointerSource = PointerSource::Mouse { button: crate::dispatch::MouseButton::Primary };
+
+    struct TitleRig(WindowChromeInteraction);
+    impl crate::Component for TitleRig {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+            crate::LeafOffers::tap(crate::TapBinding::TITLE)
+        }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut (), _: Option<&crate::RoutedHit<u8, u8>>, _: Rect, input: crate::ComponentInput<'_, u8, u8>) -> Update<()> {
+            match input {
+                crate::ComponentInput::Pointer(ev, inter) => self.0.handle_pointer(ev.phase == PointerPhase::Down, None, ev, inter).unwrap_or_else(Update::ignored),
+                _ => Update::ignored(),
+            }
+        }
+    }
 
     #[test]
     fn title_double_click_follows_the_platform_click_time_and_distance() {
         let windows = DoubleClickPolicy { interval_ns: 500_000_000, distance: 2.0 };
-        let mut chrome = WindowChromeInteraction::new();
-        chrome.set_chrome(WindowChromeState::default().with_double_click(windows));
-        let press = |chrome: &mut WindowChromeInteraction, source, pos, device_ms: u64| {
-            let event = PointerEvent::from_source(source, PointerPhase::Down, pos, [800.0, 600.0], 0)
-                .with_device_ns(device_ms * 1_000_000);
-            let update = chrome.handle_pointer::<()>(true, None, &event, Interaction::default()).unwrap();
-            chrome.drag_region_up();
-            update.first_window_command() == Some(&WindowCommand::ToggleMaximize)
+        let mut comps = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(TitleRig(WindowChromeInteraction::new()));
+        let mut shell: crate::WindowShell<(), (), u8, u8> = crate::WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        shell.set_window_chrome(&mut comps, WindowChromeState::default().with_double_click(windows));
+        let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(0.0, 0.0, 800.0, 40.0), true, None, 1, 1);
+        let send = |comps: &mut crate::Components<TitleRig>, shell: &mut crate::WindowShell<(), (), u8, u8>, source, phase, pos, device_ms: u64| {
+            let ev = PointerEvent::from_source(source, phase, pos, [800.0, 600.0], 0).with_device_ns(device_ms * 1_000_000);
+            crate::dispatch_pointer_event(comps, &hits, shell, &[], ev, |_, _, _, _, _| false, |_, _| ())
         };
-        assert!(!press(&mut chrome, MOUSE, [400.0, 20.0], 1_000));
-        assert!(press(&mut chrome, MOUSE, [401.0, 21.0], 1_450), "a click 450 ms later is a double-click on Windows");
-        assert!(!press(&mut chrome, MOUSE, [400.0, 20.0], 3_000));
-        assert!(!press(&mut chrome, MOUSE, [403.0, 20.0], 3_100), "the mouse must stay inside the system distance");
+        let tap = |comps: &mut crate::Components<TitleRig>, shell: &mut crate::WindowShell<(), (), u8, u8>, source, pos, down_ms: u64, up_ms: u64| {
+            let down = send(comps, shell, source, PointerPhase::Down, pos, down_ms);
+            let _ = send(comps, shell, source, PointerPhase::Up, pos, up_ms);
+            down.ops.iter().any(|op| matches!(op, crate::UpdateOp::WindowCommand(WindowCommand::ToggleMaximize)))
+        };
+        assert!(!tap(&mut comps, &mut shell, MOUSE, [400.0, 20.0], 1_000, 1_010));
+        assert!(tap(&mut comps, &mut shell, MOUSE, [401.0, 21.0], 1_450, 1_460), "a click 450 ms later is a double-click on Windows");
+        assert!(!tap(&mut comps, &mut shell, MOUSE, [400.0, 20.0], 3_000, 3_010));
+        assert!(!tap(&mut comps, &mut shell, MOUSE, [403.0, 20.0], 3_100, 3_110), "the mouse must stay inside the system distance");
         let touch = PointerSource::Touch { id: 4 };
-        assert!(!press(&mut chrome, touch, [400.0, 20.0], 5_000));
-        assert!(press(&mut chrome, touch, [406.0, 20.0], 5_300), "a finger keeps the toolkit contact tolerance");
-        assert!(!press(&mut chrome, MOUSE, [400.0, 20.0], 7_000));
-        assert!(!press(&mut chrome, MOUSE, [400.0, 20.0], 7_600));
+        assert!(!tap(&mut comps, &mut shell, touch, [400.0, 20.0], 5_000, 5_010));
+        assert!(tap(&mut comps, &mut shell, touch, [406.0, 20.0], 5_300, 5_310), "a finger keeps the toolkit contact tolerance");
+        assert!(!tap(&mut comps, &mut shell, touch, [400.0, 20.0], 6_000, 6_010));
+        assert!(!tap(&mut comps, &mut shell, MOUSE, [400.0, 20.0], 6_100, 6_110), "touch and mouse stay isolated");
+        assert!(!tap(&mut comps, &mut shell, MOUSE, [400.0, 20.0], 7_000, 7_010));
+        assert!(!tap(&mut comps, &mut shell, MOUSE, [400.0, 20.0], 7_600, 7_610));
     }
 
     const SMALL_METRICS: WindowControlMetrics = WindowControlMetrics {
@@ -850,35 +870,40 @@ mod tests {
         let grant = |serial| {
             PressGrant::from_native_boundary(PressAuthority::new(1, u64::from(serial)).with_native_serial(0, serial))
         };
+        let mut comps = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(TitleRig(WindowChromeInteraction::new()));
+        let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(0.0, 0.0, 800.0, 40.0), true, None, 1, 1);
+        let send = |comps: &mut crate::Components<TitleRig>, phase, pos, ns, g: Option<PressGrant>| {
+            let ev = PointerEvent::from_source(MOUSE, phase, pos, [800.0, 600.0], ns).with_press_grant(g);
+            let hit = hits.routed_hit_scrolled(pos, &[]);
+            comps.route_mounted_pointer(&mut (), &hits, &[], ev, hit).0
+        };
+
+        assert_eq!(send(&mut comps, PointerPhase::Down, [400.0, 20.0], 1_000_000, Some(grant(7))).first_window_command(), None);
+        assert_eq!(send(&mut comps, PointerPhase::Move, [402.0, 20.0], 1_500_000, None).first_window_command(), None);
+        let slop = PointerEvent::from_source(MOUSE, PointerPhase::Move, [0.0, 0.0], [800.0, 600.0], 0).slop();
+        assert_eq!(send(&mut comps, PointerPhase::Move, [400.0 + slop, 20.0], 1_800_000, None).first_window_command(), Some(&WindowCommand::StartMove(grant(7))));
+
+        assert_eq!(send(&mut comps, PointerPhase::Down, [400.0, 20.0], 2_000_000, None).first_window_command(), None);
+        assert_eq!(send(&mut comps, PointerPhase::Move, [420.0, 20.0], 2_500_000, None).first_window_command(), None);
+        assert_eq!(send(&mut comps, PointerPhase::Up, [420.0, 20.0], 2_800_000, None).first_window_command(), None);
+
+        assert_eq!(send(&mut comps, PointerPhase::Down, [400.0, 20.0], 400_000_000, Some(grant(8))).first_window_command(), None);
+        assert_eq!(send(&mut comps, PointerPhase::Up, [400.0, 20.0], 410_000_000, None).first_window_command(), None);
+        assert_eq!(
+            send(&mut comps, PointerPhase::Down, [401.0, 21.0], 500_000_000, Some(grant(9))).first_window_command(),
+            Some(&WindowCommand::ToggleMaximize)
+        );
+        let _ = send(&mut comps, PointerPhase::Up, [401.0, 21.0], 510_000_000, None);
+
         let mut chrome = WindowChromeInteraction::new();
-
-        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 1_000_000, Some(grant(7))), None);
-        let at = |x| PointerEvent::mouse(crate::dispatch::MouseButton::Primary, PointerPhase::Move, [x, 20.0], [800.0, 600.0], 1_000_000);
-        assert_eq!(chrome.drag_region_move(&at(402.0)), Some(None));
-        assert_eq!(
-            chrome.drag_region_move(&at(400.0 + at(0.0).slop())),
-            Some(Some(WindowCommand::StartMove(grant(7))))
-        );
-        assert!(!chrome.drag_region_up());
-
-        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 2_000_000, None), None);
-        assert_eq!(chrome.drag_region_move(&at(420.0)), None);
-        assert!(!chrome.drag_region_up());
-
-        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 400_000_000, Some(grant(8))), None);
-        assert!(chrome.drag_region_up());
-        assert_eq!(
-            chrome.drag_region_down(MOUSE, [401.0, 21.0], 500_000_000, Some(grant(9))),
-            Some(WindowCommand::ToggleMaximize)
-        );
-
         assert_eq!(
             chrome.drag_region_secondary_click([420.0, 18.0]),
             Some(WindowCommand::ShowWindowMenu {
                 position: [420.0, 18.0]
             })
         );
-
         chrome.set_chrome(WindowChromeState::from_flags(
             false,
             false,
@@ -891,13 +916,15 @@ mod tests {
             },
         ));
         assert_eq!(chrome.drag_region_secondary_click([420.0, 18.0]), None);
-        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 500_000_000, Some(grant(10))), None);
-        assert!(chrome.drag_region_up());
-        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 600_000_000, Some(grant(11))), None);
-        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 1_000_000_000, Some(grant(12))), None);
-        assert!(chrome.cancel());
-        assert!(!chrome.cancel());
-        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 1_100_000_000, Some(grant(13))), None,
+        let mut comps = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(TitleRig(chrome));
+        assert_eq!(send(&mut comps, PointerPhase::Down, [400.0, 20.0], 500_000_000, Some(grant(10))).first_window_command(), None);
+        assert_eq!(send(&mut comps, PointerPhase::Up, [400.0, 20.0], 510_000_000, None).first_window_command(), None);
+        assert_eq!(send(&mut comps, PointerPhase::Down, [400.0, 20.0], 600_000_000, Some(grant(11))).first_window_command(), None);
+        let _ = send(&mut comps, PointerPhase::Up, [400.0, 20.0], 610_000_000, None);
+        assert_eq!(send(&mut comps, PointerPhase::Down, [400.0, 20.0], 1_000_000_000, Some(grant(12))).first_window_command(), None);
+        let _ = send(&mut comps, PointerPhase::Cancel, [400.0, 20.0], 1_010_000_000, None);
+        assert_eq!(send(&mut comps, PointerPhase::Down, [400.0, 20.0], 1_100_000_000, Some(grant(13))).first_window_command(), None,
             "a press the compositor took is handed over, so the next press is not its double-click");
     }
 

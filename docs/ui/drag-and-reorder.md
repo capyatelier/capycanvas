@@ -31,11 +31,13 @@ drag. Waiting alone does not move anything or create an undo entry. Use native
 long-press timing and slop where available; a larger distance threshold is not a
 substitute for a hold.
 
-Shared Rust resolves one logical touch slop and long-press time per host
-(Android `ViewConfiguration` when present, Linux portal drag threshold when
-present, otherwise 8 pt and 400 ms) and drives tap, hold and drag admission
-across desktop, web and mobile shells. Tab selection remains available until
-input admits a drag.
+Shared Rust resolves one logical touch slop, long-press time and double-tap
+time per host (Android `ViewConfiguration` when present, Linux portal drag
+threshold when present, otherwise 8 pt, 400 ms and 300 ms) and drives tap,
+double-tap, hold and drag admission across desktop, web and mobile shells.
+Touch and pen double-taps fire on the second press and drain that contact
+instead of starting a drag or pull; mouse double-clicks keep their OS timing.
+Tab selection remains available until input admits a drag.
 
 Saved palette color tiles are an explicit exception: they reorder immediately
 after native movement slop with every device. A short tap selects the color;

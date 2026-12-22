@@ -1023,9 +1023,6 @@ where
     }
     let cancelled_hover = if preserve_pointer_chrome { false } else { shell.remember_pointer_position(&event) };
     if down && !preserve_pointer_chrome {
-        if !hits.caption_at(event.pos, scrolls, Some(event.source)) {
-            shell.window_chrome.clear_drag_click();
-        }
         if shell.close_tooltip() {
             out.popup_changed = true;
             out.a11y_changed = true;

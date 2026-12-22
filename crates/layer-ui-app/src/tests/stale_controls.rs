@@ -2460,14 +2460,14 @@ fn review11e_2_stale_tap_never_pairs_with_reopened_curves_trial_double_tap() {
 
     for a in h.tap_scene(PointerSource::Touch { id: 1 }, off, 81) { h.dispatch_user(a); }
     h.host.ack_scene_presented(82);
-    h.now += 408 * MS;
+    h.now += 180 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 2 }, center, 82) { h.dispatch_user(a); }
     h.now += 20 * MS;
     h.session.frame(h.now, h.now).unwrap();
 
     let after = curve_points(&h, &key_b);
     assert_eq!(after.len(), 3, "rejected tap on old Curves trial must not pair with reopened trial tap to delete midpoint: {after:?}");
-    h.now += 200 * MS;
+    h.now += 350 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 3 }, center, 82) { h.dispatch_user(a); }
     h.now += 200 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 4 }, off, 82) { h.dispatch_user(a); }
@@ -2504,7 +2504,7 @@ fn review11e_3_stale_tap_never_pairs_with_reopened_gaussian_blur_double_tap() {
 
     for a in h.tap_scene(PointerSource::Touch { id: 1 }, pt, 81) { h.dispatch_user(a); }
     h.host.ack_scene_presented(82);
-    h.now += 408 * MS;
+    h.now += 180 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 2 }, pt, 82) { h.dispatch_user(a); }
     h.now += 20 * MS;
     h.session.frame(h.now, h.now).unwrap();
@@ -2551,7 +2551,7 @@ fn review11e_4_stale_tap_never_pairs_with_reopened_brush_settings_label_or_curve
 
     for a in h.tap_scene(PointerSource::Touch { id: 1 }, pt, 81) { h.dispatch_user(a); }
     h.host.ack_scene_presented(82);
-    h.now += 408 * MS;
+    h.now += 180 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 2 }, pt, 82) { h.dispatch_user(a); }
 
     let after = h.session.state().brush.diameter;
@@ -2600,13 +2600,13 @@ fn review11e_4b_stale_tap_never_pairs_with_reopened_brush_settings_pressure_curv
 
     for a in h.tap_scene(PointerSource::Touch { id: 1 }, off, 81) { h.dispatch_user(a); }
     h.host.ack_scene_presented(82);
-    h.now += 408 * MS;
+    h.now += 180 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 2 }, center, 82) { h.dispatch_user(a); }
 
     let after = &h.session.state().brush_settings.as_ref().unwrap().pen.active.iter()
         .find(|i| i.input == PenInput::Pressure).unwrap().curve.points;
     assert_eq!(after.len(), 3, "rejected tap on closed preset 2 Pressure curve must not delete preset 3 midpoint: {after:?}");
-    h.now += 200 * MS;
+    h.now += 350 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 3 }, center, 82) { h.dispatch_user(a); }
     h.now += 200 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 4 }, off, 82) { h.dispatch_user(a); }
@@ -2908,13 +2908,13 @@ fn review11e_recheck_2a_session_ahead_curves() {
         assert!(!h.session.dispatch_user_action_with_seq(a, 1).unwrap().control_admitted);
     }
     deliver_and_present(&mut h, snap_b, 82);
-    h.now += 408 * MS;
+    h.now += 180 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 2 }, center, 82) { h.dispatch_user(a); }
     h.now += 20 * MS;
     h.session.frame(h.now, h.now).unwrap();
     assert_eq!(curve_len(&h.session, &key_b), 3, "session-ahead Curves Tap 1 must not delete trial 2 midpoint");
 
-    h.now += 200 * MS;
+    h.now += 350 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 3 }, center, 82) { h.dispatch_user(a); }
     h.now += 200 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 4 }, off, 82) { h.dispatch_user(a); }
@@ -2955,7 +2955,7 @@ fn review11e_recheck_2b_session_ahead_gaussian_blur() {
         assert!(!h.session.dispatch_user_action_with_seq(a, 1).unwrap().control_admitted);
     }
     deliver_and_present(&mut h, snap_b, 82);
-    h.now += 408 * MS;
+    h.now += 180 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 2 }, pt, 82) { h.dispatch_user(a); }
     h.now += 20 * MS;
     h.session.frame(h.now, h.now).unwrap();
@@ -3001,7 +3001,7 @@ fn review11e_recheck_2c_session_ahead_brush_settings_size_label() {
         assert!(!h.session.dispatch_user_action_with_seq(a, 1).unwrap().control_admitted);
     }
     deliver_and_present(&mut h, snap_b, 82);
-    h.now += 408 * MS;
+    h.now += 180 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 2 }, pt, 82) { h.dispatch_user(a); }
     assert!((h.session.state().brush.diameter - 71.0).abs() < 0.5, "session-ahead preset 2 Size label tap must not reset preset 3 size 71 -> {}", h.session.state().brush.diameter);
 
@@ -3047,7 +3047,7 @@ fn review11e_recheck_2d_session_ahead_brush_settings_pressure_curve() {
         assert!(!h.session.dispatch_user_action_with_seq(a, 1).unwrap().control_admitted);
     }
     deliver_and_present(&mut h, snap_b, 82);
-    h.now += 408 * MS;
+    h.now += 180 * MS;
     for a in h.tap_scene(PointerSource::Touch { id: 2 }, center, 82) { h.dispatch_user(a); }
     let after = h.session.state().brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap().curve.points.len();
     assert_eq!(after, 3, "session-ahead preset 2 Pressure curve Tap 1 must not delete preset 3 midpoint");
@@ -3350,12 +3350,12 @@ fn review11f_1_size_label_release_outside_never_resets_brush() {
 
     let mouse = PointerSource::Mouse { button: ctk::MouseButton::Primary };
     let mut failures = Vec::new();
-    for (name, open_bs, src1, src2, miss_first) in [
-        ("Brush Settings mouse first-release-outside", true, mouse, mouse, true),
-        ("Brush Settings mouse second-release-outside", true, mouse, mouse, false),
-        ("Brush Settings touch first-release-outside", true, PointerSource::Touch { id: 1 }, PointerSource::Touch { id: 2 }, true),
-        ("Brush Settings touch second-release-outside", true, PointerSource::Touch { id: 1 }, PointerSource::Touch { id: 2 }, false),
-        ("Tool Settings mouse second-release-outside", false, mouse, mouse, false),
+    for (name, open_bs, src1, src2, miss_first, expect_reset) in [
+        ("Brush Settings mouse first-release-outside", true, mouse, mouse, true, false),
+        ("Brush Settings mouse second-release-outside", true, mouse, mouse, false, false),
+        ("Brush Settings touch first-release-outside", true, PointerSource::Touch { id: 1 }, PointerSource::Touch { id: 2 }, true, false),
+        ("Brush Settings touch second-release-outside", true, PointerSource::Touch { id: 1 }, PointerSource::Touch { id: 2 }, false, true),
+        ("Tool Settings mouse second-release-outside", false, mouse, mouse, false, false),
     ] {
         let mut h = ReproHarness::new(Platform::Gtk, [1440.0, 960.0], WorkspacePreset::Illustrator);
         h.apply_user([UiAction::SelectBrush { id: 3 }]);
@@ -3393,8 +3393,9 @@ fn review11f_1_size_label_release_outside_never_resets_brush() {
             press_move_up(&mut h, src2, inside, outside, 1);
         }
         let diam = h.session.state().brush.diameter;
-        if (diam - 71.0).abs() > 0.5 {
-            failures.push(format!("{name}: expected Size to stay 71, got {diam} (label y={})", label_rect.y));
+        let expected = if expect_reset { 180.0 } else { 71.0 };
+        if (diam - expected).abs() > 0.5 {
+            failures.push(format!("{name}: expected Size {expected}, got {diam} (label y={})", label_rect.y));
         }
     }
     assert!(failures.is_empty(), "Size label release-outside regressions:\n{}", failures.join("\n"));

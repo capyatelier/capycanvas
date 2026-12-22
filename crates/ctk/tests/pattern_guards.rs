@@ -69,14 +69,6 @@ const APP_THRESHOLD_ALLOW: [(&str, usize, &str); 2] = [
     ("layer-ui-app/src/overlays.rs", 1, "audit 2b/5: the notice timeout and canvas-bar delay move into shared policy"),
 ];
 
-const CLICK_TRACKER_ALLOW: [(&str, usize, &str); 5] = [
-    ("layer-ui-app/src/panels/color.rs", 3, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
-    ("layer-ui-app/src/panels/layers.rs", 3, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
-    ("layer-ui-app/src/panels/proof.rs", 3, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
-    ("layer-ui-app/src/panels/properties.rs", 1, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
-    ("layer-ui-app/src/workspace.rs", 3, "audit 2e: double clicks come from ctk MULTI_TAP and ClickCount"),
-];
-
 const RECT_LOOKUP_ALLOW: [(&str, usize, &str); 8] = [
     ("layer-ui-app/src/a11y/canvas.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
     ("layer-ui-app/src/a11y/panels.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
@@ -190,8 +182,11 @@ fn g4_the_app_declares_no_thresholds_or_delays() {
 
 #[test]
 fn g5_double_clicks_come_from_ctk() {
-    let found = scan_in(&APP_AND_KIT[..1], |line| count(line, &["DoubleClickTracker"]) + if line.to_lowercase().contains("click") { count(line, &[".record("]) } else { 0 });
-    assert_allowed("G5 app click trackers", found, &CLICK_TRACKER_ALLOW);
+    let found = scan_in(&APP_AND_KIT, |line| {
+        count(line, &["DoubleClickTracker", "TapSequence"])
+            + if line.to_lowercase().contains("click") { count(line, &[".record("]) } else { 0 }
+    });
+    assert_allowed("G5 app and kit click trackers", found, &[]);
 }
 
 #[test]

@@ -161,3 +161,86 @@ fn default_hold_is_400ms_and_chord_window_stays_500ms() {
     let invalid = Policy::resolve(Some(f32::NAN), Some(0), Some(0), Some(0), 0.0);
     assert_eq!(invalid, Policy::logical(1.0));
 }
+
+#[test]
+fn tap_sequence_enforces_slop_time_distance_devices_and_triple_tap() {
+    let ms = 1_000_000u64;
+    let touch_spec = TapSpec {
+        clock: TapClock::UpToDown,
+        min_gap_ns: MIN_DOUBLE_TAP_NS,
+        max_gap_ns: DEFAULT_DOUBLE_TAP_NS,
+        distance: 100.0,
+        inclusive_distance: false,
+        slop: TapSlop::Inclusive(8.0),
+        max_count: 2,
+    };
+
+    for (move_dx, up_dx, expect_match, label) in [
+        (7.99, 7.99, true, "s-eps"),
+        (8.0, 8.0, true, "exact s"),
+        (8.01, 8.01, false, "s+eps"),
+        (8.01, 0.0, false, "s+eps return to origin"),
+        (0.0, 8.01, false, "up only past s"),
+    ] {
+        let mut seq = TapSequence::new();
+        assert_eq!(seq.down(1u8, TapDevice::Touch, 1, [10.0, 10.0], 10 * ms, touch_spec), None);
+        seq.moved(TapDevice::Touch, 1, [10.0 + move_dx, 10.0], 20 * ms);
+        assert_eq!(seq.up(TapDevice::Touch, 1, [10.0 + up_dx, 10.0], 30 * ms, true), None);
+        let hit = seq.down(1u8, TapDevice::Touch, 2, [20.0, 10.0], 130 * ms, touch_spec);
+        assert_eq!(hit.is_some(), expect_match, "{label}");
+    }
+
+    for (gap_ms, expect_match) in [(39, false), (40, true), (300, true), (301, false)] {
+        let mut seq = TapSequence::new();
+        assert_eq!(seq.down(1u8, TapDevice::Touch, 1, [10.0, 10.0], 100 * ms, touch_spec), None);
+        assert_eq!(seq.up(TapDevice::Touch, 1, [10.0, 10.0], 600 * ms, true), None);
+        let hit = seq.down(1u8, TapDevice::Touch, 2, [109.9, 10.0], (600 + gap_ms) * ms, touch_spec);
+        assert_eq!(hit.is_some(), expect_match, "gap={gap_ms}ms after long first press");
+    }
+
+    let mut seq = TapSequence::new();
+    assert_eq!(seq.down(1u8, TapDevice::Touch, 1, [10.0, 10.0], 100 * ms, touch_spec), None);
+    assert_eq!(seq.up(TapDevice::Touch, 1, [10.0, 10.0], 120 * ms, true), None);
+    let hit = seq.down(1u8, TapDevice::Touch, 2, [20.0, 10.0], 220 * ms, touch_spec);
+    assert_eq!(hit, Some(TapHit { count: 2, first: [10.0, 10.0], down: [20.0, 10.0] }));
+    assert_eq!(seq.up(TapDevice::Touch, 2, [20.0, 10.0], 1_500 * ms, true), None);
+    assert_eq!(seq.down(1u8, TapDevice::Touch, 3, [20.0, 10.0], 1_560 * ms, touch_spec), None);
+
+    let mut seq = TapSequence::new();
+    assert_eq!(seq.down(1u8, TapDevice::Touch, 1, [10.0, 10.0], 100 * ms, touch_spec), None);
+    assert_eq!(seq.down(1u8, TapDevice::Touch, 2, [10.0, 10.0], 200 * ms, touch_spec), None);
+    assert_eq!(seq.up(TapDevice::Touch, 2, [10.0, 10.0], 210 * ms, true), None);
+    assert_eq!(seq.down(1u8, TapDevice::Pen, 0, [10.0, 10.0], 280 * ms, touch_spec), None);
+
+    let text_spec = TapSpec { max_count: 3, ..touch_spec };
+    let mut text = TapSequence::new();
+    assert_eq!(text.down(1u8, TapDevice::Touch, 1, [10.0, 10.0], 10 * ms, text_spec), None);
+    assert_eq!(text.up(TapDevice::Touch, 1, [10.0, 10.0], 20 * ms, true), None);
+    assert_eq!(text.down(1u8, TapDevice::Touch, 2, [20.0, 10.0], 100 * ms, text_spec).map(|h| h.count), Some(2));
+    assert_eq!(text.up(TapDevice::Touch, 2, [20.0, 10.0], 120 * ms, true), None);
+    assert_eq!(text.down(1u8, TapDevice::Touch, 3, [30.0, 10.0], 200 * ms, text_spec).map(|h| h.count), Some(3));
+    assert_eq!(text.up(TapDevice::Touch, 3, [30.0, 10.0], 220 * ms, true), None);
+    assert_eq!(text.down(1u8, TapDevice::Touch, 4, [30.0, 10.0], 300 * ms, text_spec), None);
+
+    let mouse_spec = TapSpec {
+        clock: TapClock::UpToUp,
+        min_gap_ns: 0,
+        max_gap_ns: DEFAULT_DOUBLE_CLICK_NS,
+        distance: 100.0,
+        inclusive_distance: false,
+        slop: TapSlop::Strict(8.0),
+        max_count: 2,
+    };
+    let mut mouse = TapSequence::new();
+    assert_eq!(mouse.down(1u8, TapDevice::Mouse, 0, [10.0, 10.0], 100 * ms, mouse_spec), None);
+    assert_eq!(mouse.up(TapDevice::Mouse, 0, [10.0, 10.0], 120 * ms, true), None);
+    assert_eq!(mouse.down(1u8, TapDevice::Mouse, 0, [90.0, 10.0], 300 * ms, mouse_spec), None);
+    assert_eq!(mouse.up(TapDevice::Mouse, 0, [90.0, 10.0], 470 * ms, true), Some(TapHit { count: 2, first: [10.0, 10.0], down: [90.0, 10.0] }));
+
+    let mut veto = TapSequence::new();
+    assert_eq!(veto.down(1u8, TapDevice::Mouse, 0, [10.0, 10.0], 100 * ms, mouse_spec), None);
+    veto.moved(TapDevice::Mouse, 0, [19.0, 10.0], 110 * ms);
+    assert_eq!(veto.up(TapDevice::Mouse, 0, [10.0, 10.0], 120 * ms, true), None);
+    assert_eq!(veto.down(1u8, TapDevice::Mouse, 0, [10.0, 10.0], 200 * ms, mouse_spec), None);
+    assert_eq!(veto.up(TapDevice::Mouse, 0, [10.0, 10.0], 220 * ms, true), None);
+}

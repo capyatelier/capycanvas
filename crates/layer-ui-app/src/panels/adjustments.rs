@@ -55,6 +55,9 @@ impl PanelModule for AdjustmentsPanel {
     fn is_editing_part(&self, part: &PanelPart, node: NodeId) -> bool {
         matches!(part, PanelPart::Local { key } if self.search.matches_active(*key, node))
     }
+    fn is_open_text_part(&self, part: &PanelPart) -> bool {
+        matches!(part, PanelPart::Local { key } if self.search.matches_open(*key))
+    }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.search.ime_state() }
 
 

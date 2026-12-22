@@ -909,8 +909,8 @@ mod tests {
 
             fn key(&self) -> u8 { 1 }
             fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
-            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
-                Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG)
+            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> ctk::LeafOffers {
+                (GestureOffers::TAP | GestureOffers::HOLD_DRAG).into()
             }
             fn handle(
                 &mut self,
@@ -1046,8 +1046,8 @@ mod tests {
 
             fn key(&self) -> u8 { 1 }
             fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
-            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
-                Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG)
+            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> ctk::LeafOffers {
+                (GestureOffers::TAP | GestureOffers::HOLD_DRAG).into()
             }
             fn handle(
                 &mut self,

@@ -141,12 +141,12 @@ impl Component for MatrixComponent {
         target: &Self::Target,
         _event: &PointerEvent,
         _rect: Rect,
-    ) -> Option<GestureOffers> {
+    ) -> crate::LeafOffers {
         match target {
-            MatrixTarget::Tile => Some(GestureOffers::TAP),
-            MatrixTarget::ScrollRow => Some(GestureOffers::TAP_YIELDING_DRAGS),
-            MatrixTarget::ImmediateDrag => Some(Pickup::Immediate.offers()),
-            _ => None,
+            MatrixTarget::Tile => GestureOffers::TAP.into(),
+            MatrixTarget::ScrollRow => GestureOffers::TAP_YIELDING_DRAGS.into(),
+            MatrixTarget::ImmediateDrag => Pickup::Immediate.offers().into(),
+            _ => crate::LeafOffers::NONE,
         }
     }
 
@@ -1007,15 +1007,15 @@ impl Component for ParentedComponent {
         }
     }
 
-    fn gesture_offers(_ctx: &Self::EventCtx<'_>, target: &Self::Target, ev: &PointerEvent, _rect: Rect) -> Option<GestureOffers> {
+    fn gesture_offers(_ctx: &Self::EventCtx<'_>, target: &Self::Target, ev: &PointerEvent, _rect: Rect) -> crate::LeafOffers {
         match target {
-            ParentedTarget::HorizSlider => GestureOffers::yielding_in_scroll(ev.source, GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Horizontal)),
-            ParentedTarget::VertSlider => GestureOffers::yielding_in_scroll(ev.source, GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Vertical)),
-            ParentedTarget::HoldableChild => GestureOffers::context_hold(ev.source),
-            ParentedTarget::PullOutChild => Some(GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::ExitOrHold)),
-            ParentedTarget::HoldDragChild => Some(Pickup::Hold.offers()),
-            ParentedTarget::ImmediateHandle => Some(Pickup::Immediate.offers()),
-            _ => None,
+            ParentedTarget::HorizSlider => GestureOffers::yielding_in_scroll(ev.source, GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Horizontal)).into(),
+            ParentedTarget::VertSlider => GestureOffers::yielding_in_scroll(ev.source, GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::Vertical)).into(),
+            ParentedTarget::HoldableChild => GestureOffers::context_hold(ev.source).into(),
+            ParentedTarget::PullOutChild => (GestureOffers::TAP | GestureOffers::drag(crate::DragClaim::ExitOrHold)).into(),
+            ParentedTarget::HoldDragChild => Pickup::Hold.offers().into(),
+            ParentedTarget::ImmediateHandle => Pickup::Immediate.offers().into(),
+            _ => crate::LeafOffers::NONE,
         }
     }
 

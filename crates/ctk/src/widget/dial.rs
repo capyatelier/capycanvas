@@ -1,6 +1,6 @@
 use ctk_scene::{Color, PolylineVertex, Rect};
 
-use crate::dispatch::{DoubleClickTracker, PointerEvent, PointerPhase};
+use crate::dispatch::{PointerEvent, PointerPhase};
 use crate::paint::PaintCtx;
 use crate::style::{Border, FocusRing};
 use crate::text_edit::{KEYSYM_ESCAPE, KEYSYM_HOME, KeyModifiers, KeyPress};
@@ -35,12 +35,11 @@ pub struct DialState {
     active: bool,
     origin_deg: f64,
     last_pointer_deg: Option<f64>,
-    double_click: DoubleClickTracker<()>,
 }
 
 impl DialState {
     pub const fn new() -> Self {
-        Self { active: false, origin_deg: 0.0, last_pointer_deg: None, double_click: DoubleClickTracker::new() }
+        Self { active: false, origin_deg: 0.0, last_pointer_deg: None }
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -96,7 +95,14 @@ impl DialState {
     ) -> DialOutcome {
         match event.phase {
             PointerPhase::Down => {
-                self.double_click.press((), event);
+                if event.is_double_click() {
+                    let fallback_deg = Self::angle_from_point(rect, event.pos, event.modifiers.shift)
+                        .map_or(current_deg, |(_, snapped)| snapped);
+                    return DialOutcome::DoubleTapReset {
+                        default_deg: default_deg.map(Self::wrap_degrees),
+                        fallback_deg,
+                    };
+                }
                 self.active = true;
                 self.origin_deg = current_deg;
                 if let Some((raw, snapped)) = Self::angle_from_point(rect, event.pos, event.modifiers.shift) {
@@ -111,7 +117,6 @@ impl DialState {
                 if !self.active {
                     return DialOutcome::Ignored;
                 }
-                self.double_click.tap(event, false);
                 let Some((raw, snapped)) = Self::angle_from_point(rect, event.pos, event.modifiers.shift) else {
                     return DialOutcome::Changed { degrees: current_deg, commit: false };
                 };
@@ -133,7 +138,7 @@ impl DialState {
                 }
                 self.active = false;
                 self.last_pointer_deg = None;
-                if self.double_click.tap(event, true).is_some() {
+                if event.is_double_click() {
                     return DialOutcome::DoubleTapReset {
                         default_deg: default_deg.map(Self::wrap_degrees),
                         fallback_deg: current_deg,
@@ -154,7 +159,6 @@ impl DialState {
         if key.keysym == KEYSYM_ESCAPE && self.active {
             return self.cancel();
         }
-        self.double_click.clear();
         if key.keysym == KEYSYM_HOME {
             return match default_deg {
                 Some(d) => DialOutcome::Changed { degrees: Self::wrap_degrees(d), commit: true },
@@ -176,7 +180,6 @@ impl DialState {
     }
 
     pub fn cancel(&mut self) -> DialOutcome {
-        self.double_click.clear();
         if self.active {
             self.active = false;
             self.last_pointer_deg = None;
@@ -245,26 +248,49 @@ mod tests {
     #[test]
     fn dial_snaps_within_two_radii_damps_with_shift_and_double_click_resets() {
         let rect = Rect::new(0.0, 0.0, 28.0, 28.0);
-        let mut dial = DialState::new();
+        struct DialRig { dial: DialState, rect: Rect, deg: f64 }
+        impl crate::Component for DialRig {
+            type Key = u8;
+            type Target = u8;
+            type Msg = DialOutcome;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 1 }
+            fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> crate::LeafOffers {
+                crate::LeafOffers::tap(crate::TapBinding::CONTROL)
+            }
+            fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn handle(&mut self, _: &mut (), _: Option<&crate::RoutedHit<u8, u8>>, _: Rect, input: crate::ComponentInput<'_, u8, u8>) -> crate::Update<DialOutcome> {
+                let crate::ComponentInput::Pointer(ev, _) = input else { return crate::Update::ignored() };
+                let out = self.dial.handle_pointer(ev, self.rect, self.deg, Some(0.0));
+                if let DialOutcome::Changed { degrees, .. } = out { self.deg = degrees; }
+                let upd = crate::Update::intent(out);
+                match ev.phase {
+                    PointerPhase::Down => upd.with_capture(),
+                    PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => upd.with_release(),
+                    PointerPhase::Move => upd,
+                }
+            }
+        }
+        let mut comps = crate::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(DialRig { dial: DialState::new(), rect, deg: 0.0 });
+        let mut hits = crate::OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(rect, true, None, 1, 1);
+        let mut send = |phase, pos, shift, ns| {
+            let ev = mouse(phase, pos, shift, ns);
+            let hit = hits.routed_hit_scrolled(pos, &[]);
+            comps.route_mounted_pointer(&mut (), &hits, &[], ev, hit).0.intents_vec().pop().unwrap()
+        };
 
-        let down = dial.handle_pointer(&mouse(PointerPhase::Down, [14.0, 26.0], false, 100), rect, 0.0, Some(0.0));
-        assert_eq!(down, DialOutcome::Changed { degrees: 90.0, commit: false });
+        assert_eq!(send(PointerPhase::Down, [14.0, 26.0], false, 100), DialOutcome::Changed { degrees: 90.0, commit: false });
+        assert_eq!(send(PointerPhase::Move, [2.0, 14.0], true, 200), DialOutcome::Changed { degrees: 112.5, commit: false });
+        assert_eq!(send(PointerPhase::Up, [2.0, 14.0], true, 300), DialOutcome::Changed { degrees: 112.5, commit: true });
 
-        let fine = dial.handle_pointer(&mouse(PointerPhase::Move, [2.0, 14.0], true, 200), rect, 90.0, Some(0.0));
-        assert_eq!(fine, DialOutcome::Changed { degrees: 112.5, commit: false });
+        assert_eq!(send(PointerPhase::Down, [14.0, 26.0], false, 100_000_000), DialOutcome::Changed { degrees: 90.0, commit: false });
+        assert_eq!(send(PointerPhase::Up, [14.0, 26.0], false, 110_000_000), DialOutcome::Changed { degrees: 90.0, commit: true });
 
-        let up = dial.handle_pointer(&mouse(PointerPhase::Up, [2.0, 14.0], true, 300), rect, 112.5, Some(0.0));
-        assert_eq!(up, DialOutcome::Changed { degrees: 112.5, commit: true });
-
-        let after_drag_down = dial.handle_pointer(&mouse(PointerPhase::Down, [14.0, 26.0], false, 100_000_000), rect, 112.5, Some(0.0));
-        assert_eq!(after_drag_down, DialOutcome::Changed { degrees: 90.0, commit: false });
-        let after_drag_up = dial.handle_pointer(&mouse(PointerPhase::Up, [14.0, 26.0], false, 110_000_000), rect, 90.0, Some(0.0));
-        assert_eq!(after_drag_up, DialOutcome::Changed { degrees: 90.0, commit: true });
-
-        let second_down = dial.handle_pointer(&mouse(PointerPhase::Down, [14.0, 26.0], false, 200_000_000), rect, 90.0, Some(0.0));
-        assert_eq!(second_down, DialOutcome::Changed { degrees: 90.0, commit: false });
-        let reset = dial.handle_pointer(&mouse(PointerPhase::Up, [14.0, 26.0], false, 210_000_000), rect, 90.0, Some(0.0));
-        assert_eq!(reset, DialOutcome::DoubleTapReset { default_deg: Some(0.0), fallback_deg: 90.0 });
+        assert_eq!(send(PointerPhase::Down, [14.0, 26.0], false, 200_000_000), DialOutcome::Changed { degrees: 90.0, commit: false });
+        assert_eq!(send(PointerPhase::Up, [14.0, 26.0], false, 210_000_000), DialOutcome::DoubleTapReset { default_deg: Some(0.0), fallback_deg: 90.0 });
     }
 
     #[test]

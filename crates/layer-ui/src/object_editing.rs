@@ -477,8 +477,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn object_tool(&mut self, tool: LayerCanvasTool) -> Result<(), String> {
         if self.layer_interaction.tool != tool {
-            self.vector_moves.clear_click();
-            self.vector_points.clear_click();
+            self.vector_taps.clear_sequence();
         }
         self.layer_interaction.tool = tool;
         self.state.layer_tools.tool = tool;

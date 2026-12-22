@@ -1324,15 +1324,44 @@ mod tests {
         ));
 
         let label_rect = Rect::new(0.0, 0.0, 80.0, 24.0);
+        struct LabelComp {
+            rect: Rect,
+            policy: NumericControlPolicy,
+        }
+        impl ctk::Component for LabelComp {
+            type Key = u8;
+            type Target = u8;
+            type Msg = NumericControlAction<&'static str>;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = NumericControlsState<&'static str, NumericControlPolicy>;
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+            fn gesture_offers(_: &Self::EventCtx<'_>, _: &u8, _: &PointerEvent, _: Rect) -> ctk::LeafOffers {
+                ctk::LeafOffers::from(ctk::GestureOffers::TAP).with_tap(ctk::TapBinding::CONTROL)
+            }
+            fn handle(&mut self, ctrls: &mut Self::EventCtx<'_>, _: Option<&ctk::RoutedHit<u8, u8>>, _: Rect, input: ctk::ComponentInput<'_, u8, u8>) -> ctk::Update<NumericControlAction<&'static str>> {
+                let ctk::ComponentInput::Pointer(ev, _) = input else { return ctk::Update::ignored() };
+                if ev.phase == PointerPhase::Down {
+                    ctrls.begin_label("size", self.rect, self.policy.clone(), ev)
+                } else {
+                    ctrls.continue_pointer(ev, 1.0).unwrap_or_else(ctk::Update::ignored)
+                }
+            }
+        }
+        let mut comps = ctk::Components::new(layer_ui::CAPY_CORNER_CURVE);
+        let mut init = Some(LabelComp { rect: label_rect, policy: size_policy });
+        comps.sync_order(&[1], |_| init.take().unwrap());
+        let mut hits = ctk::OwnedHits::new(layer_ui::CAPY_CORNER_CURVE);
+        hits.push(label_rect, false, None, 1u8, 1u8);
         let d1 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], [400.0, 400.0], 1_000);
         let u1 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [20.0, 20.0], [400.0, 400.0], 10_000_000);
-        let _ = ctrls.begin_label("size", label_rect, size_policy.clone(), &d1);
-        let c1 = ctrls.continue_pointer(&u1, 1.0).unwrap();
+        let _ = comps.route_pointer(&mut ctrls, &hits, d1);
+        let c1 = comps.route_pointer(&mut ctrls, &hits, u1);
         assert!(c1.intents_iter().eq([&NumericControlAction::LabelTap("size")]));
         let d2 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [21.0, 20.0], [400.0, 400.0], 100_000_000);
         let u2 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [21.0, 20.0], [400.0, 400.0], 110_000_000);
-        let _ = ctrls.begin_label("size", label_rect, size_policy, &d2);
-        let c2 = ctrls.continue_pointer(&u2, 1.0).unwrap();
+        let _ = comps.route_pointer(&mut ctrls, &hits, d2);
+        let c2 = comps.route_pointer(&mut ctrls, &hits, u2);
         assert!(matches!(
             c2.intents_iter().cloned().collect::<Vec<_>>().as_slice(),
             [NumericControlAction::DoubleTapReset { id: "size", default: Some(value), fallback: None }] if (*value - 16.0).abs() < 1e-3

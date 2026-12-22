@@ -85,7 +85,7 @@ pub(super) fn snapped_kind_label(kind: SnappedShapeKind, l: &Localizer) -> Arc<s
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn vector_contact(&self) -> bool {
-        self.vector_lines.active() || self.vector_lines.erasing() || self.vector_moves.gesturing() || self.vector_points.gesturing() || self.vector_paths.placing()
+        self.vector_lines.active() || self.vector_lines.erasing() || self.vector_moves.gesturing() || self.vector_points.gesturing() || self.vector_paths.placing() || self.vector_taps.provisional_anchor.is_some()
     }
     pub(super) fn editing_vector_layer(&self) -> Option<OccurrenceHandle> {
         let document = self.engine.document();

@@ -1,6 +1,6 @@
 use accesskit::NodeId;
 use ctk::{
-    ContactGesture, DirectDrag, DirectGlides, DoubleClickTracker, GestureIntent, GestureOffers, GlideSpec, Interaction,
+    ContactGesture, DirectDrag, DirectGlides, GestureIntent, GestureOffers, GlideSpec, Interaction,
     PointerEvent, PointerPhase, PointerSource, PullDragStep, PullOut, PullStep, Update,
 };
 use ctk::style::RetainedTweens;
@@ -64,7 +64,6 @@ pub struct BubbleInteraction {
     lift: RetainedTweens<u32, f32>,
     fade: RetainedTweens<u32, f32>,
     motion: BubbleMotions,
-    last_adjust_click: DoubleClickTracker<BubblePart>,
     released_pinch: Option<(u32, f32, u64)>,
     acked: u64, now_ns: u64, work_area: Option<Bounds>, reduced: bool,
 }
@@ -78,14 +77,19 @@ fn raw_placement(id: u32, placements: &[BubblePlacement]) -> BubblePlacement {
 }
 
 impl BubbleInteraction {
-    pub fn gesture_offers(bubble: &BubblePresentation, hit: BubbleHit, source: PointerSource) -> Option<GestureOffers> {
+    pub fn gesture_offers(down: BubbleDown<'_>, source: PointerSource, pos: [f32; 2]) -> ctk::LeafOffers {
         use GestureOffers as G;
-        let chords = if bubble.view.kind == BubbleKind::Color { G::TRANSFORM | G::MULTI_TAP } else { G::TRANSFORM };
-        match source {
+        let hit = down.part.hit();
+        let chords = if down.presented.view.kind == BubbleKind::Color { G::TRANSFORM | G::MULTI_TAP } else { G::TRANSFORM };
+        let gestures = match source {
             PointerSource::Mouse { .. } => None,
             _ if hit.adjusts() => Some(G::direct_surface() | chords),
             _ => Some(crate::drag_roles::sheet_grip() | G::HOLD_DRAG | chords),
-        }
+        };
+        let (center, scale) = super::bubble_pose(down.face, down.presented);
+        let tap = (hit.adjusts() && hit.reset_action(down.part.id(), local(pos, center, scale)).is_some())
+            .then_some(ctk::TapBinding::CONTROL);
+        ctk::LeafOffers { gestures, tap }
     }
 
     pub fn has_active_interaction(&self) -> bool { self.contact.as_ref().is_some_and(DirectDrag::is_held) }
@@ -290,10 +294,8 @@ impl BubbleInteraction {
             let (center, scale) = super::bubble_pose(face, presented);
             let local = local(pos, center, scale);
             let (contact, update) = if hit.face_contact() {
-                self.last_adjust_click.clear();
                 (Contact::Face(hit), Update::consumed())
             } else if hit == BubbleHit::Pill {
-                self.last_adjust_click.clear();
                 (Contact::Button(part), Update::consumed())
             } else {
                 let wheel = if hit == BubbleHit::Wheel {
@@ -301,11 +303,12 @@ impl BubbleInteraction {
                     layout.wheel_hit(local, colors.shape)
                 } else { None };
                 let Some(adjust) = BubbleAdjustment::for_hit(hit, wheel, crate::pointer_kind(event.source)) else {
-                    self.last_adjust_click.clear();
                     return Update::consumed();
                 };
+                if event.is_double_click() && let Some(reset_intent) = I::reset(id, hit, local) {
+                    return Update::intent(reset_intent);
+                }
                 let reset_at = I::reset(id, hit, local).map(|_| local);
-                if reset_at.is_some() { self.last_adjust_click.press(part, event); } else { self.last_adjust_click.clear(); }
                 (Contact::Adjust(hit, adjust, reset_at), Update::intent(I::adjust(id, adjust, C::Down, local)))
             };
             self.contact = Some(DirectDrag::press(BubblePress { id: Some(id), center, scale, contact }, pos, center, Some(event.source), event.device_ns, event.now_ns));
@@ -314,7 +317,6 @@ impl BubbleInteraction {
         let Some(drag) = self.contact.as_mut().filter(|d| d.is_held()) else { return Update::ignored(); };
         let Some(id) = drag.payload.id else { return Update::ignored(); };
         let phase = match event.phase { PointerPhase::Move => C::Move, PointerPhase::Up => C::Up, _ => C::Cancel };
-        if phase == C::Cancel { self.last_adjust_click.clear(); }
         let (press, origin, presented) = (drag.payload, drag.origin(), live.iter().find(|b| b.view.id == id));
         let spec = bubble_glide_spec(presented, self.work_area);
         let update = match press.contact {
@@ -338,19 +340,17 @@ impl BubbleInteraction {
             Contact::Adjust(hit, adjust, reset_at) => {
                 let position = local(pos, press.center, press.scale);
                 if phase == C::Move && presented.is_some_and(|b| b.view.lifts_out(hit, position)) {
-                    self.last_adjust_click.clear();
                     let (radius, away) = (presented.map_or(0.0, |b| b.view.diameter * 0.5), [pos[0] - press.center[0], pos[1] - press.center[1]]);
                     let len = away[0].hypot(away[1]).max(1e-3);
                     drag.payload.contact = Contact::Rim;
                     drag.begin_drag([pos[0] - away[0] / len * radius, pos[1] - away[1] / len * radius], pos, pos, &spec, event.device_ns, event.now_ns);
                     *feedback = BubbleFeedback::Grabbing;
-                    return Update::intent(I::drag(BubbleGrab::Rim { id }, C::Down, pos, event.viewport, None)).with_rebuild();
+                    return Update::intent(I::drag(BubbleGrab::Rim { id }, C::Down, pos, event.viewport, None)).with_rebuild().veto_tap();
                 }
                 if phase == C::Move {
-                    self.last_adjust_click.tap(event, false);
                     return Update::intent(I::adjust(id, adjust, C::Move, position));
                 }
-                if self.last_adjust_click.tap(event, reset_at.is_some()).is_some()
+                if phase == C::Up && event.is_double_click()
                     && let Some(reset_intent) = reset_at.and_then(|at| I::reset(id, hit, at))
                 {
                     Update::intent(I::adjust(id, adjust, C::Cancel, position)).with_intent(reset_intent)

@@ -198,7 +198,7 @@ pub struct ToolSettingsPanel {
     controls: NumericPanelControls,
     gradient: super::gradient::GradientEditor,
     curve_drag: Option<super::properties::CurveDrag>,
-    curve_clicks: super::properties::CurveClicks,
+    curve_points: usize,
     levels_drag: Option<ctk::DirectDrag<LevelsDrag>>,
 }
 
@@ -228,7 +228,7 @@ impl ToolSettingsPanel {
             controls: NumericPanelControls::new(Panel::ToolSettings, secondary).with_surface(surface),
             gradient: Default::default(),
             curve_drag: None,
-            curve_clicks: Default::default(),
+            curve_points: 0,
             levels_drag: None,
         }
     }
@@ -1106,7 +1106,7 @@ impl PanelModule for ToolSettingsPanel {
                     Some(Update::consumed().with_capture().with_rebuild()),
             PanelEvent::Pointer { part: Some(PanelPart::Local { key: DYNAMICS_SURFACE | SETTINGS_BAR_SURFACE_KEY | BAR_EDITOR_SURFACE_KEY }), .. } => Some(Update::consumed()),
             _ => self.gradient.event(e)
-                .or_else(|| super::properties::PropertiesPanel::curve_event(&mut self.curve_drag, &mut self.curve_clicks, e)),
+                .or_else(|| super::properties::PropertiesPanel::curve_event(&mut self.curve_drag, &mut self.curve_points, e)),
         })
     }
 }

@@ -180,7 +180,6 @@ struct BrushSliderContact<K> {
 pub struct BrushSliderState<K> {
     contact: Option<BrushSliderContact<K>>,
     preview_tile: Option<u32>,
-    taps: ctk::DoubleClickTracker<(u32, K, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -191,21 +190,11 @@ pub enum BrushSliderEvent {
 }
 
 impl<K: Copy> BrushSliderState<K> {
-    pub const fn new() -> Self { Self { contact: None, preview_tile: None, taps: ctk::DoubleClickTracker::new() } }
+    pub const fn new() -> Self { Self { contact: None, preview_tile: None } }
     pub fn target(&self) -> Option<(BrushSliderTile, K)> { self.contact.as_ref().map(|c| (c.tile, c.target)) }
     pub fn preview_tile(&self) -> Option<u32> { self.preview_tile }
     pub fn is_dragging(&self) -> bool { self.contact.is_some() }
     pub fn is_relative(&self) -> bool { self.contact.as_ref().is_some_and(|c| c.relative) }
-    pub fn is_double_tap(&mut self, setting_id: &'static str, event: &ctk::PointerEvent) -> bool
-    where
-        K: PartialEq,
-    {
-        let Some(c) = self.contact.as_ref().filter(|c| !c.moved && !event.moved_past(c.origin)) else {
-            self.taps.clear();
-            return false;
-        };
-        self.taps.record_tap((c.tile.id, c.target, setting_id), c.origin, event, ctk::MultiTap::Target)
-    }
     pub fn shows_preview(&self) -> bool { self.preview_tile.is_some() }
     pub fn open_preview(&mut self, tile_id: u32) { self.preview_tile = Some(tile_id); }
     pub fn dismiss_preview(&mut self) -> bool {
@@ -284,7 +273,6 @@ impl<K: Copy> BrushSliderState<K> {
         let Some(c) = self.contact.as_mut() else { return BrushSliderEvent::None };
         c.moved = toolbar_slider_dragging(c.moved, [pos[0] - c.origin[0], pos[1] - c.origin[1]]);
         if !c.moved { return BrushSliderEvent::None; }
-        self.taps.clear();
         let position = if c.relative {
             let step_along = if c.geometry.vertical {
                 c.last_pos[1] - pos[1]
@@ -322,7 +310,6 @@ impl<K: Copy> BrushSliderState<K> {
 
     pub fn cancel(&mut self) -> BrushSliderEvent {
         self.preview_tile = None;
-        self.taps.clear();
         self.contact
             .take()
             .map_or(BrushSliderEvent::None, |c| BrushSliderEvent::Cancelled { origin_value: c.origin_value })

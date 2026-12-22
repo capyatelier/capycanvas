@@ -1058,6 +1058,7 @@ impl WorkspaceHost {
     }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> { self.state.panels.optimistic_slider(id) }
     pub(crate) fn active_menu_popup(&self) -> Option<&AppPopupModel> { self.state.popups.top_menu() }
+    #[cfg(test)]
     pub(crate) fn live_scroll_offsets(&self) -> Vec<f32> {
         let mut out = Vec::new();
         self.state.layout.scroll_hit_offsets(Some(&self.state), None, &mut out);
@@ -2567,8 +2568,20 @@ impl WorkspaceHost {
                 Some((_, crate::panels::tool_settings::BarPopoverTarget::CommandGroup { .. }))
             )
         });
+        let bar_changed = self.state.snapshot.as_deref().is_some_and(|s| {
+            active_bar_ctx(s, false) != active_bar_ctx(&next, false) || active_bar_ctx(s, true) != active_bar_ctx(&next, true)
+        });
+        let brush_preset_changed = self.state.snapshot.as_deref().is_some_and(|s| {
+            s.brush_settings.as_ref().map(|v| (v.page, v.available, v.preset)) != next.brush_settings.as_ref().map(|v| (v.page, v.available, v.preset))
+        });
+        let doc_changed = self.state.snapshot.as_deref().is_some_and(|s| s.document.document_file.epoch != next.document.document_file.epoch);
         let cancel_settings_bar = matches!(captured, Some(ComponentKey::Panel(slot, Panel::ToolSettings)) if slot.is_settings_bar())
             && self.state.snapshot.as_deref().map(|s| active_bar_ctx(s, command_editor)) != Some(active_bar_ctx(&next, command_editor));
+        self.components.clear_double_click_if(|owner| workspace_changed
+            || (bar_changed && matches!(owner, ComponentKey::Panel(slot, Panel::ToolSettings) if slot.is_settings_bar()))
+            || (toolbar_context_changed && matches!(owner, ComponentKey::PhoneSliders | ComponentKey::BrushSettings))
+            || (brush_preset_changed && matches!(owner, ComponentKey::BrushSettings))
+            || (doc_changed && matches!(owner, ComponentKey::Panel(_, Panel::Layers | Panel::Color | Panel::Proof | Panel::Properties | Panel::Adjustments | Panel::Navigator | Panel::Palettes))));
         let mut toolbar_changed = false;
         if cancel_workspace || cancel_toolbar || cancel_settings_bar {
             let mut canceled = WindowOutcome::default();
@@ -2722,21 +2735,9 @@ impl WorkspaceHost {
         let contact = (down && !background_touch)
             .then(|| self.chrome_contact(&layout, event_pos, event_viewport))
             .flatten();
-        let scroll_before = self.live_scroll_offsets();
-        let edge_event = event
-            .with_phase(event.phase)
-            .with_policy(self.components.gesture_policy())
-            .with_double_click(self.components.double_click_policy());
         let mut win = dispatch_pointer_event(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
             |_, state, ev, hit, out| {
-                if let Some((routed, rect)) = hit
-                    && let Some(id) = crate::workspace::eligible_edge_reset(state, &layout, routed.target, *rect, ev)
-                {
-                    state.workspace.begin_edge_tap(id, ev);
-                } else {
-                    state.workspace.clear_edge_tap();
-                }
                 if ev.phase == PointerPhase::Down && let Some((routed, _)) = hit
                     && matches!(layout.parts.panel(routed.target), Some((_, PanelPart::ToolbarTile { .. })))
                     && state.panels.dismiss_toolbar_preview(routed.target.mount) {
@@ -2747,14 +2748,8 @@ impl WorkspaceHost {
             |s, sc| CapyEventCtx::with_contact(s, ctx_layout.clone(), origin.clone(), sc, focused, now_ns),
         );
         if win.suppressed {
-            self.state.workspace.clear_edge_tap();
+            self.components.clear_double_click();
             return snapped.unwrap_or_default();
-        }
-        let scrolled = self.live_scroll_offsets() != scroll_before;
-        if let Some(reset) = self.state.workspace.update_edge_tap(&edge_event, !win.popup_changed && !scrolled) {
-            win.ops.push(ctk::UpdateOp::Intent(AppIntent::from(reset)));
-            win.consumed = true;
-            win.needs_rebuild = true;
         }
         win.needs_rebuild |= scrollbar_changed || peek_dismissed;
         if win.has_intents() { win.needs_rebuild = true; }

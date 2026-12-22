@@ -290,6 +290,9 @@ impl PanelModule for PalettesPanel {
     fn is_editing_part(&self, part: &PanelPart, node: NodeId) -> bool {
         matches!(part, PanelPart::Local { key } if self.editor.matches_active(*key, node) || self.search.matches_active(*key, node))
     }
+    fn is_open_text_part(&self, part: &PanelPart) -> bool {
+        matches!(part, PanelPart::Local { key } if self.editor.matches_open(*key) || self.search.matches_open(*key))
+    }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.editor.ime_state().or_else(|| self.search.ime_state()) }
 
 
