@@ -128,6 +128,7 @@ settings-search = ค้นหาการตั้งค่า
 settings-search-placeholder = ค้นหาการตั้งค่า
 settings-clear-search = ล้างคำค้น
 settings-no-results = ไม่พบการตั้งค่า
+settings-search-results = ผลการค้นหา
 settings-invalid-color = ป้อนสีหกหลัก เช่น #3584e4
 settings-reset-hint = { $value } · { $shortcut }
 settings-not-open = การตั้งค่ายังไม่เปิด

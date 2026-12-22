@@ -396,6 +396,7 @@ pub enum FormBlock<'a, I> {
     Checks { id: I, entries: Vec<FormEntry<'a>> },
     Choices { id: I, entries: Vec<FormEntry<'a>> },
     Links { id: I, entries: Vec<FormEntry<'a>> },
+    Destinations { id: I, entries: Vec<FormEntry<'a>> },
     Picks { id: I, entries: Vec<FormEntry<'a>> },
     Ordered { id: I, rows: Vec<FormOrdered<'a, I>>, drag: Option<OrderedDrag> },
     Chips { id: I, entries: Vec<FormEntry<'a>> },
@@ -424,7 +425,7 @@ impl<I: Hash> FormBlock<'_, I> {
             Self::TypeFooter(footer) => hash_key((kind, &footer.item)),
             Self::Number(row) => hash_key((kind, &row.id)),
             Self::More { id, .. }
-            | Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Strip { id, .. } | Self::Tiles { id, .. } | Self::Well { id, .. }
+            | Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Destinations { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Strip { id, .. } | Self::Tiles { id, .. } | Self::Well { id, .. }
             | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } => hash_key((kind, id)),
             Self::Inline { cells, .. } => hash_key((kind, cells.first().map(|cell| &cell.row.id))),
             Self::Comparison { .. } | Self::Image { .. } | Self::Panes { .. } | Self::Faded(_) | Self::Break => hash_key((kind, index)),
@@ -848,7 +849,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         };
         for (index, block) in self.blocks.iter().enumerate() {
             let boxed = m.boxed && match block {
-                FormBlock::Row(_) | FormBlock::Setting(_) | FormBlock::Checks { .. } | FormBlock::Choices { .. } | FormBlock::Links { .. } | FormBlock::Picks { .. } => true,
+                FormBlock::Row(_) | FormBlock::Setting(_) | FormBlock::Checks { .. } | FormBlock::Choices { .. } | FormBlock::Links { .. } | FormBlock::Destinations { .. } | FormBlock::Picks { .. } => true,
                 FormBlock::Tiles { .. } | FormBlock::Swatches { layout: SwatchLayout::Inline | SwatchLayout::Below, .. } =>
                     matches!(index.checked_sub(1).map(|i| &self.blocks[i]), Some(FormBlock::Row(_))) && open.is_some(),
                 _ => false,
@@ -944,7 +945,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     plot_h + axis_h + if readouts.is_some() { m.control + m.gap } else { 0.0 }
                 }
                 FormBlock::List { entries, .. } => m.nav_height(ctx, theme, entries, w),
-                FormBlock::Checks { entries, .. } | FormBlock::Choices { entries, .. } | FormBlock::Picks { entries, .. } => entries.iter().map(|e| m.boxed_entry_height(e)).sum(),
+                FormBlock::Checks { entries, .. } | FormBlock::Choices { entries, .. } | FormBlock::Picks { entries, .. } | FormBlock::Destinations { entries, .. } =>
+                    entries.iter().map(|e| m.boxed_entry_height(e)).sum(),
                 FormBlock::Links { entries, .. } => entries.iter().map(|e| m.boxed_entry_height(&FormEntry { detail: "", ..*e })).sum(),
                 FormBlock::Ordered { rows, .. } => rows.iter().map(|row| m.ordered_height(&row.entry)).sum(),
                 FormBlock::Tiles { entries, size, .. } => m.tiles_height(w, entries.len(), *size) + if boxed { m.f.image_row_top } else { 0.0 },
@@ -1316,6 +1318,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Checks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Check),
                 FormBlock::Choices { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Reserve(0.0)),
                 FormBlock::Links { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Next),
+                FormBlock::Destinations { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Open),
                 FormBlock::Picks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Mark),
                 FormBlock::Ordered { id, rows, drag } => {
                     let om = Metrics { pad: m.f.ordered_pad, ..m };
@@ -2614,7 +2617,7 @@ fn selection(theme: &CapyTheme, selected: bool, state: Interaction) -> (Color, B
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Trailing { Check, Reserve(f32), Next, Mark }
+enum Trailing { Check, Reserve(f32), Next, Open, Mark }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
@@ -2628,7 +2631,12 @@ fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
         let height = if trailing == Trailing::Next { m.boxed_entry_height(&FormEntry { detail: "", ..*entry }) } else { m.boxed_entry_height(entry) };
         let cell = Rect::new(area.x, top, area.width, height);
         top = cell.max_y();
-        if !visible.is_empty() && !ctx.declares_a11y() && cell.intersect(visible).is_empty() {
+        let offscreen = !visible.is_empty() && cell.intersect(visible).is_empty();
+        if offscreen && trailing == Trailing::Open {
+            let (hit, node) = (binding.bind)(FormPart { item: id, target: FormTarget::Option(index) }, "");
+            MountedFocus::Button.register_in_rect(ctx, binding.owner, hit, node, Some(cell));
+        }
+        if offscreen && !ctx.declares_a11y() {
             continue;
         }
         if m.boxed && index > 0 {
@@ -2638,7 +2646,7 @@ fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
             |r| match trailing {
                 Trailing::Check => check_node(entry, r),
                 Trailing::Reserve(_) => choice_node(Role::ListItem, entry, r),
-                Trailing::Next => choice_node(Role::Button, entry, r),
+                Trailing::Next | Trailing::Open => choice_node(Role::Button, entry, r),
                 Trailing::Mark => { let mut node = choice_node(Role::RadioButton, entry, r); node.set_toggled(toggled(entry.selected)); node }
             });
         let corner = |edge: bool| if edge { m.f.list_radius } else { 0.0 };
@@ -2651,7 +2659,7 @@ fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
 #[allow(clippy::too_many_arguments)]
 fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, entry: &FormEntry<'_>, cell: Rect, state: Interaction, trailing: Trailing,
     boxed: Option<Radii>) {
-    let (check, reserved) = match trailing { Trailing::Check => (true, 0.0), Trailing::Reserve(width) => (false, width), Trailing::Next | Trailing::Mark => (false, 0.0) };
+    let (check, reserved) = match trailing { Trailing::Check => (true, 0.0), Trailing::Reserve(width) => (false, width), Trailing::Next | Trailing::Open | Trailing::Mark => (false, 0.0) };
     let highlight = entry.selected && matches!(trailing, Trailing::Reserve(_));
     let (fill, border) = selection(theme, highlight, state);
     let border = if highlight && !m.panel && boxed.is_none() { Border::new(theme.palette.accent, m.list.separator) } else { border };
@@ -2669,9 +2677,11 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
     }
     let size = theme.metrics.icon.md;
     let icon_at = |right: f32| Rect::new(right - size, cell.y + ((cell.height - size) * 0.5).round(), size, size);
-    if trailing == Trailing::Next {
+    if matches!(trailing, Trailing::Next | Trailing::Open) {
         ctx.declare(icon_at(right)).icon(theme.metrics.icons.submenu_arrow, ink, Some(size)).finish();
         right -= size + m.f.suffix_gap;
+    }
+    if trailing == Trailing::Next {
         let value = ctx.measure_text(entry.detail, m.label, None).width.ceil().min((right - x).max(0.0));
         right -= value;
         ctx.declare(Rect::new(right, cell.y + ((cell.height - m.label.line_height) * 0.5).round(), value, m.label.line_height))
@@ -2962,6 +2972,7 @@ pub struct FormHost<I: Eq + Hash> {
     numbers: Numbers<I>,
     sliders: SliderGroup<I, NumericControl>,
     scroll: ScrollView,
+    parent_scrolls: Vec<(u64, u8, ScrollView)>,
     layer_scroll: ScrollView,
     strip_scroll: ScrollView,
     drag: Option<(I, OrderedListDrag)>,
@@ -2986,7 +2997,7 @@ struct PageSwipeBack { swipe: ctk::DirectSwipe<u64>, spec: ctk::SettleSpec, vert
 impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
-            fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), drag: None, contact: None, label_rect: None,
+            fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), parent_scrolls: Vec::new(), drag: None, contact: None, label_rect: None,
             layer_scroll: page_scroll("form-layer", 0), strip_scroll: page_scroll("form-strip", 0), page: (0, 0), rail_page: 0, direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, clicks: DoubleClickTracker::new(), swipe: None,
         }
     }
@@ -3015,7 +3026,13 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn sync_with_rail<'a>(&mut self, (page, depth): (u64, u8), rail_page: u64, values: impl IntoIterator<Item = (I, FormValue<'a>)>, focused: Option<NodeId>, font_size: f32) -> Option<I> {
         if self.page.0 != page {
             self.direction = depth.cmp(&self.page.1);
-            self.scroll = page_scroll("form", page);
+            let left = std::mem::replace(&mut self.scroll, page_scroll("form", page));
+            if self.direction == std::cmp::Ordering::Greater {
+                self.parent_scrolls.push((self.page.0, self.page.1, left));
+            } else if let Some(index) = self.parent_scrolls.iter().position(|&(key, level, _)| (key, level) == (page, depth)) {
+                self.scroll = self.parent_scrolls.swap_remove(index).2;
+            }
+            self.parent_scrolls.retain(|&(_, level, _)| level < depth);
             self.swipe = self.swipe.take().filter(|swipe| swipe.back == Some(true) && swipe.swipe.payload == self.page.0);
         }
         if self.rail_page != rail_page {
@@ -3032,7 +3049,8 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         let mut drafted = None;
         for (id, value) in values {
             live.push(id);
-            let draft = matches!(value, FormValue::Draft(_) | FormValue::FocusedSearch(_));
+            let draft = matches!(value, FormValue::Draft(_));
+            let search = matches!(value, FormValue::FocusedSearch(_));
             let (kind, text) = match value {
                 FormValue::Text(text) | FormValue::Draft(text) => (TextFieldKind::Text, text.to_owned()),
                 FormValue::Edit(text) => {
@@ -3055,10 +3073,13 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
                 }
             };
             let field = self.fields.entry(id).or_insert_with(|| TextField::new(kind));
-            if draft && !field.is_open() { drafted.get_or_insert(id); }
+            if (draft || search) && !field.is_open() { drafted.get_or_insert(id); }
             let searched = self.key_searched == Some(id) && field.value() != text;
             if searched { self.key_searched = None; }
-            if !field.is_open() || searched || (!draft && !field.focused_by(focused) && field.value() != text) { field.open(&text, font_size, 1.0); }
+            if !field.is_open() || searched || (!draft && !field.focused_by(focused) && field.value() != text) {
+                field.open(&text, font_size, 1.0);
+                if search { field.move_to_end(); }
+            }
         }
         self.fields.retain(|id, _| live.contains(id));
         drafted
@@ -3270,6 +3291,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
                     let _ = field.set_text(text);
                     return Update::consumed().with_ime_changed();
                 }
+                self.key_searched = Some(item);
                 return Update::intent(FormEvent::Escape(Some((item, field.value()))));
             }
             if self.key_searches.contains(&item) && !field.is_composing() && ctk::text_edit::shortcut_search_key(key) {
@@ -3523,6 +3545,23 @@ mod tests {
         assert_eq!((layout.slots[1].card, layout.slots[1].area.x, layout.slots[1].area.width), (Some(0), 0.0, 567.0), "category rows fill their card");
         assert_eq!(layout.slots[1].area.height, f.row_height * 3.0, "a count sits on the label line, so each category is one GTK row");
         assert_eq!(layout.slots[3].area.height, f.row_height * 2.0, "a picked action keeps its key as a subtitle inside its row");
+    }
+
+    #[test]
+    fn back_returns_to_where_the_parent_page_was_scrolled_and_other_pages_start_at_the_top() {
+        let mut host = FormHost::<u8>::default();
+        let visit = |host: &mut FormHost<u8>, page: (u64, u8)| {
+            host.sync(page, [], None, 13.);
+            host.scroll().offset_y()
+        };
+        visit(&mut host, (1, 0));
+        host.scroll_views_mut()[0].sync_offset(180., None);
+        assert_eq!(visit(&mut host, (2, 1)), 0., "a subpage opens at its top");
+        host.scroll_views_mut()[0].sync_offset(40., None);
+        assert_eq!(visit(&mut host, (3, 1)), 0., "a sibling subpage opens at its top");
+        assert_eq!(visit(&mut host, (1, 0)), 180., "Back returns to the parent's scroll");
+        assert_eq!(visit(&mut host, (4, 0)), 0., "another root page opens at its top");
+        assert_eq!(visit(&mut host, (1, 0)), 0., "a page reached sideways is not a Back");
     }
 
     #[test]

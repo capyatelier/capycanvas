@@ -131,6 +131,7 @@ settings-search = Tìm tùy chọn
 settings-search-placeholder = Tìm tùy chọn
 settings-clear-search = Xóa tìm kiếm
 settings-no-results = Không tìm thấy tùy chọn nào.
+settings-search-results = Kết quả tìm kiếm
 settings-invalid-color = Nhập màu gồm sáu chữ số, chẳng hạn #3584e4.
 settings-reset-hint = { $value } · { $shortcut }
 

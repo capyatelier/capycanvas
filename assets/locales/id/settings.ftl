@@ -256,6 +256,7 @@ settings-search-placeholder = Cari preferensi
 settings-clear-search = Hapus pencarian
 
 settings-no-results = Tidak ada preferensi yang ditemukan.
+settings-search-results = Hasil pencarian
 
 settings-invalid-color = Masukkan warna enam digit seperti #3584e4.
 

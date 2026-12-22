@@ -1973,8 +1973,12 @@ impl WorkspaceHost {
             }
         }
         let opener = self.state.popups.opener().map(|(mount, _)| mount);
-        let win = self.dispatch_focused_input(&owner, ComponentInput::Key(key, phase), now_ns);
+        let focused = self.components.focused_node();
+        let mut win = self.dispatch_focused_input(&owner, ComponentInput::Key(key, phase), now_ns);
         if !win.consumed { return None; }
+        if self.components.focused_node() != focused && let Some(reveal) = self.reveal_focused_entry() {
+            self.state.apply_update(&mut self.components, reveal, &mut win);
+        }
         if owner == ComponentKey::Popups { self.record_popup_rename_invoker(opener, &win); }
         let mut out = self.finish_outcome(win, now_ns);
         if owner == ComponentKey::Popups && !out.ops.is_empty() { (out.needs_rebuild, out.a11y_changed) = (true, true); }
@@ -2284,19 +2288,7 @@ impl WorkspaceHost {
         let update = if let Some(backwards) = traversal {
             let (node, mut lost) = self.components.traverse_focus_in(&mut ctx, popover_scope, backwards);
             if node.is_none() { return UiEventOutcome::default(); }
-            let reveal_target = self.components.focus().focused_entry().copied()
-                .and_then(|entry| entry.scroll_reveal)
-                .and_then(|(scroll_tx, start, size)| {
-                    self.state.layout.scroll_bindings.iter()
-                        .find(|(_, b)| b.transform_id == scroll_tx)
-                        .map(|(&key, &binding)| (key, binding, start as f32, size as f32))
-                });
-            if let Some((key, binding, start, size)) = reveal_target
-                && let Some(view) = self.state.scroll_view_mut(key)
-            {
-                let reveal = view.reveal::<AppIntent>(start, size, binding);
-                lost.merge(reveal);
-            }
+            if let Some(reveal) = self.reveal_focused_entry() { lost.merge(reveal); }
             if self.components.focused_owner() == Some(ComponentKey::BrushSettings) {
                 lost.push_intent(AppIntent::from(UiAction::BrushSettings {
                     action: layer_ui::BrushSettingsAction::Focus { focused: true },
@@ -2309,6 +2301,12 @@ impl WorkspaceHost {
         let mut win = WindowOutcome { consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default() };
         self.state.apply_update(&mut self.components, update, &mut win);
         self.finish_outcome(win, now_ns)
+    }
+
+    fn reveal_focused_entry(&mut self) -> Option<ctk::Update<AppIntent>> {
+        let (scroll_tx, start, size) = self.components.focus().focused_entry()?.scroll_reveal?;
+        let (&key, &binding) = self.state.layout.scroll_bindings.iter().find(|(_, b)| b.transform_id == scroll_tx)?;
+        Some(self.state.scroll_view_mut(key)?.reveal::<AppIntent>(start as f32, size as f32, binding))
     }
 
     fn open_text_edit_menu(&mut self, node: NodeId, anchor: Rect, now_ns: u64) -> UiEventOutcome {

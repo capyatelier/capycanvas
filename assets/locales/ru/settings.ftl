@@ -131,6 +131,7 @@ settings-search = Поиск настроек
 settings-search-placeholder = Поиск настроек
 settings-clear-search = Очистить поиск
 settings-no-results = Настройки не найдены.
+settings-search-results = Результаты поиска
 settings-invalid-color = Введите шестизначный цвет, например #3584e4.
 settings-reset-hint = { $value } · { $shortcut }
 

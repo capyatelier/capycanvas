@@ -131,6 +131,7 @@ settings-search = 環境設定を検索
 settings-search-placeholder = 環境設定を検索
 settings-clear-search = 検索を消去
 settings-no-results = 該当する設定がありません。
+settings-search-results = 検索結果
 settings-invalid-color = #3584e4のような6桁の色を入力してください。
 settings-reset-hint = { $value } · { $shortcut }
 

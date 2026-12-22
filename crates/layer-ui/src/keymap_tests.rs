@@ -363,7 +363,8 @@ fn shortcut_page_categories_filters_and_key_search() {
     assert_eq!(triggers[3], ("Two-finger tap", "Undo"));
     preference(&mut s, PreferenceAction::Search { query: "lower side".into() });
     let results = s.preferences().unwrap().search_results;
-    assert!(results.iter().any(|r| r.title == "Lower side button" && r.action == PreferenceAction::Page { page: SettingsPage::Input }));
+    assert!(results.iter().any(|r| r.title == "Lower side button"
+        && matches!(&r.action, PreferenceAction::OpenResult { action, .. } if **action == PreferenceAction::Page { page: SettingsPage::Input })));
     preference(&mut s, PreferenceAction::Page { page: SettingsPage::Shortcuts });
     assert!(s.preferences().unwrap().shortcut_page.category.is_none());
 

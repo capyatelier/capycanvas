@@ -131,6 +131,7 @@ settings-search = 搜尋偏好設定
 settings-search-placeholder = 搜尋偏好設定
 settings-clear-search = 清除搜尋
 settings-no-results = 找不到偏好設定。
+settings-search-results = 搜尋結果
 settings-invalid-color = 請輸入六位數的色彩值，例如 #3584e4。
 settings-reset-hint = { $value } · { $shortcut }
 

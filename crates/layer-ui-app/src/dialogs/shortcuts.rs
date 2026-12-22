@@ -14,17 +14,17 @@ use super::{Activation, DialogItem as D, cell, cells, entry, row};
 
 fn preference(action: PreferenceAction) -> UiAction { UiAction::Preferences { action } }
 
-pub(super) fn shown(view: &PreferencesView) -> bool { view.page == SettingsPage::Shortcuts && view.query.is_empty() }
+pub(super) fn shown(view: &PreferencesView) -> bool { view.page == SettingsPage::Shortcuts && !view.showing_results }
 
 pub(super) fn editor(view: &PreferencesView) -> Option<&ShortcutEditor> { view.shortcut_editor.as_ref().filter(|_| shown(view)) }
 
-fn trigger_page(view: &PreferencesView) -> bool { matches!(view.page, SettingsPage::Touch | SettingsPage::Input) && view.query.is_empty() }
+fn trigger_page(view: &PreferencesView) -> bool { matches!(view.page, SettingsPage::Touch | SettingsPage::Input) && !view.showing_results }
 
 pub(super) fn picker(view: &PreferencesView) -> Option<&ActionPickerView> {
     view.shortcut_page.picker.as_ref().filter(|_| shown(view) || trigger_page(view))
 }
 
-fn pen(view: &PreferencesView) -> Option<&PenButtonEditor> { view.pen_button_editor.as_ref().filter(|_| view.page == SettingsPage::Input && view.query.is_empty()) }
+fn pen(view: &PreferencesView) -> Option<&PenButtonEditor> { view.pen_button_editor.as_ref().filter(|_| view.page == SettingsPage::Input && !view.showing_results) }
 
 fn trigger_groups(view: &PreferencesView) -> Vec<(&str, Vec<&TriggerRow>)> {
     let mut groups: Vec<(&str, Vec<&TriggerRow>)> = Vec::new();
@@ -208,7 +208,7 @@ pub(super) fn sheet<'a>(
             capture_blocks(view, capture, &mut blocks);
             (view.dialog, Form { blocks }, PageHeight::Content)
         };
-    let side = picker(view).map(|picker| PageSidebar { kind: PaneKind::TopBar, title: "", start: None, form: picker_search(view, picker, fields) });
+    let side = picker(view).map(|picker| PageSidebar { kind: PaneKind::TopBar, title: "", start: None, bar: None, form: picker_search(view, picker, fields) });
     let title = title(view)?;
     let close = PageButton { item: FormPart { item: D::ShortcutSheetClose, target: FormTarget::Activate }, label: &view.close_label, icon: None,
         kind: PageButtonKind::Close, class: CapyButton::Standard, enabled: true };

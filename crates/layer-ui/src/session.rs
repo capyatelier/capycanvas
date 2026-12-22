@@ -1741,7 +1741,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     reply.change = reply.change.merged(self.dispatch(UiAction::Preferences {
                         action: PreferenceAction::Search { query },
                     })?);
-                    self.state.preferences.search_focus += 1;
                     reply.handled = true;
                     return Ok(reply);
                 }
@@ -20781,8 +20780,7 @@ mod tests {
             invoke(&mut s, CommandId::Settings);
             preference(&mut s, PreferenceAction::Search { query: "pinch".into() });
             assert!(!s.preferences().unwrap().page_requested);
-            let action = s.preferences().unwrap().search_results.into_iter().find(|result|
-                result.action == PreferenceAction::Page { page: SettingsPage::Touch }).unwrap().action;
+            let action = s.preferences().unwrap().search_results.into_iter().find(|result| result.description == "Touch").unwrap().action;
             preference(&mut s, action);
             assert_eq!(s.preferences().unwrap().page, SettingsPage::Touch);
             assert!(s.preferences().unwrap().page_requested);
@@ -20790,8 +20788,8 @@ mod tests {
             preference(&mut s, PreferenceAction::Search { query: "keyboard shortcuts".into() });
             assert!(!s.preferences().unwrap().page_requested);
             let id = CommandId::Brush.shortcut_id();
-            let action = s.preferences().unwrap().search_results.into_iter().find(|result|
-                result.action == PreferenceAction::EditShortcut { id: id.clone() }).unwrap().action;
+            let action = s.preferences().unwrap().search_results.into_iter().find(|result| matches!(&result.action,
+                PreferenceAction::OpenResult { action, .. } if **action == PreferenceAction::EditShortcut { id: id.clone() })).unwrap().action;
             preference(&mut s, action);
             let view = s.preferences().unwrap();
             assert_eq!(view.page, SettingsPage::Shortcuts);
@@ -21031,7 +21029,6 @@ mod tests {
             }
             let view = s.preferences().unwrap();
             assert_eq!(view.query, "Préss");
-            assert_eq!(view.search_focus, 5);
             assert!(view.searching);
             for (name, command, editing) in [
                 ("x", false, true),
@@ -21057,7 +21054,6 @@ mod tests {
             })
             .unwrap();
             assert_eq!(s.preferences().unwrap().query, "Préss");
-            assert_eq!(s.preferences().unwrap().search_focus, 5);
             preference(
                 &mut s,
                 PreferenceAction::EditShortcut {
@@ -21083,24 +21079,40 @@ mod tests {
     }
 
     #[test]
-    fn android_persistent_search_returns_to_categories_when_empty() {
-        let mut s = session(Platform::Android);
-        invoke(&mut s, CommandId::Settings);
-        for query in ["", "   ", "prediction", ""] {
-            preference(
-                &mut s,
-                PreferenceAction::Search {
-                    query: query.into(),
+    fn settings_search_keeps_its_field_for_blank_queries_and_opens_results_as_a_subpage_back_to_them() {
+        for platform in [Platform::Android, Platform::Gtk] {
+            let mut s = session(platform);
+            invoke(&mut s, CommandId::Settings);
+            preference(&mut s, PreferenceAction::Page { page: SettingsPage::Touch });
+            preference(&mut s, PreferenceAction::ToggleSearch { open: true });
+            for query in ["", "   ", "\t "] {
+                preference(&mut s, PreferenceAction::Search { query: query.into() });
+                let view = s.preferences().unwrap();
+                assert!(view.searching && !view.showing_results && view.search_results.is_empty(), "{platform:?} {query:?} keeps the field without results");
+                assert_eq!((view.page, view.navigation.subpage), (SettingsPage::Touch, false), "{platform:?} {query:?} keeps the current page");
+            }
+            preference(&mut s, PreferenceAction::Search { query: "prediction".into() });
+            let view = s.preferences().unwrap();
+            assert!(view.showing_results, "{platform:?}");
+            let (index, id) = view.search_results.iter().enumerate().find_map(|(index, result)| match &result.action {
+                PreferenceAction::OpenResult { index: at, action } if *at == index => match **action {
+                    PreferenceAction::Reveal { id } => Some((index, id)),
+                    _ => None,
                 },
-            );
-            assert_eq!(s.preferences().unwrap().searching, !query.trim().is_empty());
+                _ => None,
+            }).expect("a preference result");
+            let page = view.pages.iter().find(|page| page.groups.iter().flat_map(|g| &g.rows).any(|row| row.id == id)).unwrap().id;
+            preference(&mut s, view.search_results[index].action.clone());
+            let view = s.preferences().unwrap();
+            assert_eq!((view.page, view.reveal, view.query.as_str(), view.showing_results, view.search_choice), (page, Some(id), "prediction", false, Some(index)));
+            assert!(view.navigation.subpage && view.navigation.back == Some(PreferenceAction::PageList), "{platform:?}: the destination backs out to the results");
+            preference(&mut s, PreferenceAction::PageList);
+            let view = s.preferences().unwrap();
+            assert!(view.showing_results && view.query == "prediction" && view.search_choice == Some(index), "{platform:?}: Back keeps the query and the chosen row");
+            preference(&mut s, PreferenceAction::Page { page: SettingsPage::Color });
+            let view = s.preferences().unwrap();
+            assert!(!view.searching && view.query.is_empty() && view.search_choice.is_none(), "{platform:?}: choosing a category leaves search");
         }
-        s.set_platform(Platform::Gtk);
-        preference(&mut s, PreferenceAction::ToggleSearch { open: true });
-        assert!(
-            s.preferences().unwrap().searching,
-            "Desktop keeps its explicit search view"
-        );
     }
 
     #[test]
@@ -21825,7 +21837,8 @@ mod tests {
                         view.shortcuts.iter().any(|r| r.id == id && r.visible),
                         "{platform:?}: {query} must find {id}"
                     );
-                    assert!(view.search_results.iter().any(|r| matches!(&r.action, PreferenceAction::EditShortcut { id: found } if *found == id)));
+                    assert!(view.search_results.iter().any(|r| matches!(&r.action, PreferenceAction::OpenResult { action, .. }
+                        if matches!(&**action, PreferenceAction::EditShortcut { id: found } if *found == id))));
                 }
             }
             let command_key = if platform.apple() { "⌘" } else { "ctrl" };

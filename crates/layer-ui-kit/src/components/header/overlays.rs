@@ -462,6 +462,7 @@ pub struct PageSidebar<'a, I> {
     pub kind: PaneKind,
     pub title: &'a str,
     pub start: Option<PageButton<'a, I>>,
+    pub bar: Option<Form<'a, I>>,
     pub form: Form<'a, I>,
 }
 
@@ -1145,7 +1146,15 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         ctx.declare(Rect::new(r.max_x() - 1.0, r.y, 1.0, r.height)).fill(c.sidebar_border).finish();
         let bar = Rect::new(r.x, r.y, r.width - 1.0, header);
         paint_page_header(ctx, controls, bar, PageHeader { title: side.title, subtitle: None, dialog, buttons: [side.start.as_ref(), None], pane: true }, style, theme);
-        let list = Rect::new(r.x, bar.max_y() + f.sidebar_pad, r.width, (r.max_y() - bar.max_y() - f.sidebar_pad).max(0.0));
+        let mut top = bar.max_y() + f.sidebar_pad;
+        if let Some(search) = &side.bar {
+            let width = (r.width - 2.0 * f.nav_row_margin).max(0.0);
+            let rect = Rect::new(r.x + f.nav_row_margin, top, width, search.height(ctx, theme, width, FormStyle::Preferences));
+            search.paint(ctx, theme, rect, FormStyle::Preferences,
+                &mut FormBinding { owner, parent: dialog, clip: rect, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images), top_fade: false });
+            top = rect.max_y() + f.sidebar_bar_gap;
+        }
+        let list = Rect::new(r.x, top, r.width, (r.max_y() - top).max(0.0));
         side.form.paint(ctx, theme, list, FormStyle::Preferences,
             &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images), top_fade: false });
     }

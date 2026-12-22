@@ -131,6 +131,7 @@ settings-search = Tercihlerde ara
 settings-search-placeholder = Tercihlerde ara
 settings-clear-search = Aramayı temizle
 settings-no-results = Tercih bulunamadı.
+settings-search-results = Arama sonuçları
 settings-invalid-color = #3584e4 gibi altı haneli bir renk girin.
 settings-reset-hint = { $value } · { $shortcut }
 

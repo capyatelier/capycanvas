@@ -131,6 +131,7 @@ settings-search = Buscar preferencias
 settings-search-placeholder = Buscar preferencias
 settings-clear-search = Borrar búsqueda
 settings-no-results = No se encontraron preferencias.
+settings-search-results = Resultados de la búsqueda
 settings-invalid-color = Introduce un color de seis dígitos, como #3584e4.
 settings-reset-hint = { $value } · { $shortcut }
 

@@ -873,10 +873,13 @@ pub(crate) fn update_snapshot(
     state.command_search.sync(search.is_some(), param_key, init_q, CAPY_METRICS.typography.body.size);
     let dialog = crate::dialogs::OpenDialog::of(&next);
     let single_pane = crate::overlays::presentation(Some(&next), state.layout.resolved.as_deref(), state.last_viewport, layer_ui::DialogRole::Editor).single_pane();
-    let values = dialog.as_ref().map(|dialog| dialog.field_values()).unwrap_or_default();
+    let values = dialog.as_ref().map(|dialog| dialog.field_values(single_pane)).unwrap_or_default();
     let drafted = state.dialogs.sync(dialog.map_or((0, 0), |dialog| (dialog.page_key(single_pane), dialog.depth(single_pane))), values, components.focused_node(), CAPY_METRICS.typography.body.size);
     if let Some(node) = drafted.and_then(|item| crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
         item, target: layer_ui_kit::components::form::FormTarget::Field }).node()) {
+        components.focus_when_mounted(node);
+    }
+    if let Some(node) = crate::dialogs::search_focus(state.snapshot.as_deref(), &next, components.focused_node()) {
         components.focus_when_mounted(node);
     }
     state.dialogs.acknowledge(next.acked_action_seq);

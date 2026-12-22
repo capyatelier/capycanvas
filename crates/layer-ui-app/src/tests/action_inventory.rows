@@ -313,7 +313,7 @@ SIZ-14|size|preview dialog response|tap|applies or cancels the preview|preview_d
 SET-01|settings|Preferences page tab (Color)|tap|opens that page|preferences.rs:570|appearance|label:Color@1|O:label:Use Pass Through for new groups & X:label:Color theme
 SET-02|settings|Search preferences button|tap|opens the search field|preferences.rs:605|appearance|label:Search preferences|*
 SET-03|settings|search field|type:touch|filters the preferences|preferences.rs:595|appearance>tap@label:Search preferences|label:Search preferences@1|A:Preferences
-SET-04|settings|search result row|tap|opens the matching preference|preferences.rs:1085|appearance>tap@button:Search preferences>type:zen@input:Search preferences|label:Show Capy in Zen mode*|A:Preferences & X:input:Search preferences
+SET-04|settings|search result row|tap|opens the matching preference|preferences.rs:1085|appearance>tap@button:Search preferences>ime:commit:zen@input:Search preferences|label:Show Capy in Zen mode*|A:Reveal { id: ZenShowCapy } & O:input:Search preferences
 SET-05|settings|Language dropdown|tap|chooses the language|preferences.rs:834|appearance|label:Language|*
 SET-06|settings|Color theme dropdown|tap|chooses light, dark or system|preferences.rs:834|appearance|label:Color theme|*
 SET-07|settings|accent colour swatch (Blue)|tap|sets the accent colour|preferences.rs:743|appearance|label:Blue|*

@@ -71,6 +71,26 @@ const EXPORT_PAGES: [ExportDialogPage; 3] = [ExportDialogPage::Size, ExportDialo
 const PRESET_OPERATIONS: [ExportDialogPresetOperation; 4] = [ExportDialogPresetOperation::Save, ExportDialogPresetOperation::Update,
     ExportDialogPresetOperation::Remove, ExportDialogPresetOperation::Reset];
 
+fn form_node(item: DialogItem, target: FormTarget) -> Option<accesskit::NodeId> {
+    crate::overlays::OverlayPart::Form(FormPart { item, target }).node()
+}
+
+pub(crate) fn search_focus(prev: Option<&UiSnapshot>, next: &UiSnapshot, focused: Option<accesskit::NodeId>) -> Option<accesskit::NodeId> {
+    let (Some(OpenDialog::Preferences(prev)), Some(OpenDialog::Preferences(next))) = (prev.and_then(OpenDialog::of), OpenDialog::of(next)) else { return None };
+    let in_search = focused.is_some() && (focused == form_node(DialogItem::Search, FormTarget::Field) || focused_result(prev, focused).is_some());
+    match () {
+        _ if !prev.showing_results && next.showing_results => next.search_choice.and_then(|index| form_node(DialogItem::Results, FormTarget::Option(index))),
+        _ if !in_search => None,
+        _ if prev.searching && !next.searching => form_node(DialogItem::Search, FormTarget::Activate),
+        _ if prev.showing_results && !next.showing_results && next.searching && !next.page_requested => form_node(DialogItem::Search, FormTarget::Field),
+        _ => None,
+    }
+}
+
+fn focused_result(view: &PreferencesView, focused: Option<accesskit::NodeId>) -> Option<usize> {
+    (0..view.search_results.len()).find(|index| focused.is_some() && form_node(DialogItem::Results, FormTarget::Option(*index)) == focused)
+}
+
 fn search_toggle(view: &PreferencesView) -> PageButton<'_, DialogItem> {
     PageButton { item: FormPart { item: DialogItem::Search, target: FormTarget::Activate }, label: &view.search_label, icon: None,
         kind: PageButtonKind::Search { active: view.searching }, class: CapyButton::Header, enabled: true }
@@ -220,7 +240,7 @@ impl<'a> OpenDialog<'a> {
         match self {
             Self::NewDrawing(view, _) => ctk::hash_key((1u8, view.drawer.as_ref().map(std::mem::discriminant),
                 matches!(&view.drawer, Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some()))),
-            Self::Preferences(view) => ctk::hash_key(("preferences", view.page, self.subpage(single_pane), view.query.is_empty(),
+            Self::Preferences(view) => ctk::hash_key(("preferences", (!view.showing_results).then_some(view.page), self.subpage(single_pane), view.showing_results,
                 shortcuts::title(view), view.shortcut_page.category.as_deref(), view.modifier_editor.is_some())),
             Self::ToolPicker(view) => ctk::hash_key((3u8, view.name.is_some())),
             Self::ToolbarManager(_) => ctk::hash_key(4u8),
@@ -247,7 +267,11 @@ impl<'a> OpenDialog<'a> {
         }
     }
 
-    pub(crate) fn field_values(&self) -> Vec<(DialogItem, FormValue<'a>)> {
+    fn search_shown(&self, single_pane: bool) -> bool {
+        matches!(self, Self::Preferences(view) if view.searching && !(single_pane && self.subpage(single_pane)))
+    }
+
+    pub(crate) fn field_values(&self, single_pane: bool) -> Vec<(DialogItem, FormValue<'a>)> {
         match *self {
             Self::NewDrawing(view, _) => match &view.drawer {
                 None => vec![
@@ -261,8 +285,8 @@ impl<'a> OpenDialog<'a> {
                 Some(NewDrawingDrawerView::Paper { relief, .. }) => vec![(DialogItem::Relief, FormValue::Number(&relief.numeric, relief.value))],
                 Some(NewDrawingDrawerView::PaperColor(_)) => self.color_form().map(|form| form.field_values().collect()).unwrap_or_default(),
             },
-            Self::Preferences(view) => std::iter::once((DialogItem::Search, FormValue::Search(&view.query)))
-                .chain(shortcuts::field_values(view))
+            Self::Preferences(view) => self.search_shown(single_pane).then_some((DialogItem::Search, FormValue::FocusedSearch(&view.query)))
+                .into_iter().chain(shortcuts::field_values(view))
                 .chain(view.pages.iter().filter(|page| page.id == view.page).flat_map(|page| &page.groups).flat_map(|group| &group.rows)
                     .filter_map(|row| match &row.kind {
                         PreferenceKind::Number { control, value } if row.visible =>
@@ -329,6 +353,11 @@ impl<'a> OpenDialog<'a> {
     }
 
     pub(crate) fn escape(&self, single_pane: bool, focused: Option<(DialogItem, String)>) -> Option<UiAction> {
+        if let Self::Preferences(view) = self && view.searching
+            && let Some((item @ (DialogItem::Search | DialogItem::Results), text)) = &focused {
+            let text = if *item == DialogItem::Search { text } else { &view.query };
+            return Some(preference(if text.is_empty() { PreferenceAction::ToggleSearch { open: false } } else { PreferenceAction::Search { query: String::new() } }));
+        }
         let search_item = match self {
             Self::NewDrawing(..) => Some(DialogItem::PresetSearch),
             Self::Preferences(_) => focused.as_ref().map(|(item, _)| *item).filter(|item| matches!(item, DialogItem::Search | DialogItem::ShortcutSearch | DialogItem::PickerSearch)),
@@ -658,6 +687,32 @@ impl<'a> OpenDialog<'a> {
         matches!(self, Self::ColorEditor(..)).then(|| color(ColorEditorAction::Text { text, row: None }))
     }
 
+    pub(crate) fn focused_item(&self, focused: Option<accesskit::NodeId>) -> Option<(DialogItem, String)> {
+        match self {
+            Self::Preferences(view) => focused_result(view, focused).map(|_| (DialogItem::Results, String::new())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn types_to_search(&self, key: &ctk::KeyPress) -> bool {
+        matches!(self, Self::Preferences(view) if view.capture.is_none() && view.shortcut_editor.is_none())
+            && layer_ui::settings_search_key(&key.utf8, crate::command_modifiers(key.modifiers), false, false)
+    }
+
+    pub(crate) fn search_arrow(&self, focused: Option<accesskit::NodeId>, key: &ctk::KeyPress) -> Option<accesskit::NodeId> {
+        let Self::Preferences(view) = self else { return None };
+        if !view.showing_results || view.search_results.is_empty() || key.modifiers.chorded() { return None; }
+        let down = match key.keysym { ctk::text_edit::KEYSYM_DOWN => true, ctk::text_edit::KEYSYM_UP => false, _ => return None };
+        let target = match focused_result(view, focused) {
+            Some(index) if down => FormTarget::Option((index + 1).min(view.search_results.len() - 1)),
+            Some(0) => return form_node(DialogItem::Search, FormTarget::Field),
+            Some(index) => FormTarget::Option(index - 1),
+            None if down && focused.is_some() && focused == form_node(DialogItem::Search, FormTarget::Field) => FormTarget::Option(0),
+            None => return None,
+        };
+        form_node(DialogItem::Results, target)
+    }
+
     pub(crate) fn key(&self, item: DialogItem, key: &ctk::KeyPress) -> Option<UiAction> {
         match self { Self::Preferences(_) => shortcuts::search_key(item, key), _ => None }
     }
@@ -669,6 +724,9 @@ impl<'a> OpenDialog<'a> {
         }
         if let (Self::Preferences(view), DialogItem::Preference(id)) = (self, item) {
             return preference_swatch_commit(view, id, event);
+        }
+        if let (Self::Preferences(view), DialogItem::Search, TextFieldEvent::Submitted(_)) = (self, item, event) {
+            return view.search_results.first().filter(|_| view.showing_results).map(|result| preference(result.action.clone()));
         }
         match (self, event) {
             (Self::ToolPicker(view), TextFieldEvent::Submitted(_)) => return view.can_confirm.then(|| customize(CustomizationAction::ConfirmTools)),
@@ -759,23 +817,26 @@ impl<'a> OpenDialog<'a> {
             }
             Self::Preferences(view) => {
                 let pages = FormBlock::List { id: DialogItem::Pages, entries: view.pages.iter().map(|page| FormEntry {
-                    icon: Some(page.id.icon()), selected: !single_pane && page.id == view.page, ..entry(&page.title)
+                    icon: Some(page.id.icon()), selected: !single_pane && !view.showing_results && page.id == view.page, ..entry(&page.title)
                 }).collect() };
-                let search = view.searching.then(|| row(DialogItem::Search, "", FormControl::Field { field: fields.field(DialogItem::Search), placeholder: &view.search_placeholder, unit: "", steps: false }));
-                let navigation = Form { blocks: search.into_iter().chain([pages]).collect() };
+                let search = self.search_shown(single_pane).then(|| Form { blocks: vec![cells(vec![cell(DialogItem::Search, "",
+                    FormControl::Field { field: fields.field(DialogItem::Search), placeholder: &view.search_placeholder, unit: "", steps: false }, Caption::Hidden, 1.0)])] });
                 let subpage = self.subpage(single_pane);
                 let page_title = view.pages.iter().find(|page| page.id == view.page).map_or(view.title.as_str(), |page| page.title.as_str());
                 let title = match () {
                     _ if subpage => view.navigation.title.as_deref().unwrap_or(page_title),
+                    _ if view.showing_results => &view.results_title,
                     _ if single_pane => &view.title,
                     _ => page_title,
                 };
                 let (side, form) = if single_pane && !subpage {
-                    (None, navigation)
+                    (search.map(|form| PageSidebar { kind: PaneKind::TopBar, title: "", start: None, bar: None, form }),
+                        if view.showing_results { preferences_form(view, fields, copied) } else { Form { blocks: vec![pages] } })
                 } else if single_pane {
                     (None, preferences_form(view, fields, copied))
                 } else {
-                    (Some(PageSidebar { kind: PaneKind::Sidebar, title: &view.title, start: Some(search_toggle(view)), form: navigation }), preferences_form(view, fields, copied))
+                    (Some(PageSidebar { kind: PaneKind::Sidebar, title: &view.title, start: Some(search_toggle(view)), bar: search, form: Form { blocks: vec![pages] } }),
+                        preferences_form(view, fields, copied))
                 };
                 (view.dialog, title, layer_ui::PREFERENCES_DIALOG_SIZE, side, form)
             }
@@ -1765,9 +1826,9 @@ fn preference_swatch_commit(view: &PreferencesView, id: layer_ui::PreferenceId, 
 
 fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogItem>, copied: Option<CopyTarget>) -> Form<'a, DialogItem> {
     if let Some(form) = shortcuts::form(view, fields) { return form; }
-    if !view.query.is_empty() {
-        if view.search_results.is_empty() { return Form { blocks: vec![FormBlock::Note(&view.no_results)] }; }
-        return Form { blocks: vec![FormBlock::List { id: DialogItem::Results, entries: view.search_results.iter()
+    if view.showing_results {
+        if view.search_results.is_empty() { return Form { blocks: vec![FormBlock::Lead(&view.no_results)] }; }
+        return Form { blocks: vec![FormBlock::Destinations { id: DialogItem::Results, entries: view.search_results.iter()
             .map(|result| FormEntry { detail: &result.description, ..entry(&result.title) }).collect() }] };
     }
     let mut blocks = Vec::new();

@@ -771,7 +771,7 @@ pub struct PreferencesState {
     pub reveal: Option<PreferenceId>,
     pub query: String,
     pub searching: bool,
-    pub search_focus: u64,
+    pub search_choice: Option<usize>,
     pub shortcut_query: String,
     pub editing_shortcut: Option<String>,
     #[serde(skip)]
@@ -851,6 +851,7 @@ pub struct PreferencesView {
     pub search_placeholder: String,
     pub clear_search_label: String,
     pub no_results: String,
+    pub results_title: String,
     pub text_edit_menu: Vec<crate::shortcuts::TextEditMenuItem>,
     pub pages: Vec<PreferencePage>,
     pub page: SettingsPage,
@@ -859,8 +860,8 @@ pub struct PreferencesView {
     pub reveal: Option<PreferenceId>,
     pub query: String,
     pub searching: bool,
-    /// Changes when typing outside an editor should reveal and focus search.
-    pub search_focus: u64,
+    pub showing_results: bool,
+    pub search_choice: Option<usize>,
     pub search_results: Vec<PreferenceSearchResult>,
     pub custom_swatch: Option<PreferenceId>,
     pub shortcut_query: String,
@@ -918,8 +919,9 @@ impl crate::UiState {
 }
 
 impl PreferencesState {
+    fn has_query(&self) -> bool { self.searching && !self.query.trim().is_empty() }
     fn subpage(&self) -> bool {
-        match self.page {
+        self.page_requested && self.has_query() || match self.page {
             SettingsPage::Shortcuts => self.modifier_editor.is_some() || self.shortcut_page.category.is_some(),
             SettingsPage::Input => self.pen_editor.is_some(),
             _ => false,
@@ -971,6 +973,10 @@ pub struct ShortcutEditor {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PreferenceAction {
     PageList,
+    OpenResult {
+        index: usize,
+        action: Box<PreferenceAction>,
+    },
     Reveal {
         id: PreferenceId,
     },
@@ -1890,7 +1896,7 @@ impl PreferencesState {
                         search_results.push(PreferenceSearchResult {
                             title: row.title.clone(),
                             description: page.title.clone(),
-                            action: PreferenceAction::Page { page: page.id },
+                            action: PreferenceAction::Reveal { id: row.id },
                         });
                     }
                 }
@@ -2020,6 +2026,7 @@ impl PreferencesState {
             search_placeholder: localizer.text(MessageId::SETTINGS_SEARCH_PLACEHOLDER).to_string(),
             clear_search_label: localizer.text(MessageId::SETTINGS_CLEAR_SEARCH).to_string(),
             no_results: localizer.text(MessageId::SETTINGS_NO_RESULTS).to_string(),
+            results_title: localizer.text(MessageId::SETTINGS_SEARCH_RESULTS).to_string(),
             text_edit_menu: crate::shortcuts::text_edit_menu_localized(platform, localizer),
             empty: !query.is_empty() && search_results.is_empty(),
             pages,
@@ -2027,11 +2034,12 @@ impl PreferencesState {
             page_requested: self.page_requested,
             reveal: self.reveal,
             query: self.query.clone(),
-            // Android keeps its search field visible; an empty query shows
-            // categories. Desktop/web retain their explicit search toggle.
-            searching: self.searching && (platform != Platform::Android || !query.is_empty()),
-            search_focus: self.search_focus,
-            search_results,
+            searching: self.searching,
+            showing_results: self.has_query() && !self.page_requested,
+            search_choice: self.search_choice,
+            search_results: search_results.into_iter().enumerate().map(|(index, result)| PreferenceSearchResult {
+                action: PreferenceAction::OpenResult { index, action: Box::new(result.action) }, ..result
+            }).collect(),
             custom_swatch: self.custom_swatch,
             shortcut_query: self.shortcut_query.clone(),
             shortcut_editor,
@@ -2097,6 +2105,14 @@ impl PreferencesState {
     ) -> Result<(), PreferenceEditError> {
         match action {
             PreferenceAction::PageList => self.page_requested = false,
+            PreferenceAction::OpenResult { index, action } => {
+                let query = self.query.clone();
+                self.try_edit(settings, *action, platform, localizer)?;
+                self.query = query;
+                self.searching = true;
+                self.page_requested = true;
+                self.search_choice = Some(index);
+            }
             PreferenceAction::Reveal { id } => {
                 let page = settings
                     .pages(platform)
@@ -2117,6 +2133,7 @@ impl PreferencesState {
                 self.reveal = None;
                 self.query.clear();
                 self.searching = false;
+                self.search_choice = None;
                 self.editing_shortcut = None;
                 self.capture = None;
             }
@@ -2126,10 +2143,12 @@ impl PreferencesState {
                 }
                 self.query = query;
                 self.searching = true;
+                self.search_choice = None;
                 self.page_requested = false;
             }
             PreferenceAction::ToggleSearch { open } => {
                 self.searching = open;
+                self.search_choice = None;
                 if open { self.page_requested = false; }
                 if !open {
                     self.query.clear();
@@ -3248,7 +3267,7 @@ mod localization_tests {
             reveal: Some(PreferenceId::PanSpeed),
             query: "Literal 日本語 🖌".into(),
             searching: true,
-            search_focus: 12,
+            search_choice: Some(12),
             shortcut_query: "User text 日本語".into(),
             ..Default::default()
         };
@@ -3268,7 +3287,7 @@ mod localization_tests {
             assert_eq!(state.reveal, Some(PreferenceId::PanSpeed));
             assert_eq!(state.query, "Literal 日本語 🖌");
             assert!(state.searching);
-            assert_eq!(state.search_focus, 12);
+            assert_eq!(state.search_choice, Some(12));
             assert_eq!(state.shortcut_query, "User text 日本語");
         }
         assert!(state.edit(&mut settings, PreferenceAction::Edit { id: PreferenceId::Language, value: PreferenceValue::Choice(2) }, Platform::Gtk, &english));
@@ -3451,15 +3470,17 @@ mod localization_tests {
         for query in ["Undo", "元に戻す"] {
             let state = PreferencesState { query: query.into(), ..Default::default() };
             let view = state.view(&settings, Platform::Gtk, true, None, &localizer);
-            assert!(view.search_results.iter().any(|result| result.action == PreferenceAction::EditShortcut { id: crate::CommandId::Undo.shortcut_id() }));
+            let opens = |result: &PreferenceSearchResult, target: PreferenceAction| matches!(&result.action, PreferenceAction::OpenResult { action, .. } if **action == target);
+            assert!(view.search_results.iter().any(|result| opens(result, PreferenceAction::EditShortcut { id: crate::CommandId::Undo.shortcut_id() })));
             let trigger = view.shortcut_page.triggers.iter().find(|trigger| trigger.id == "touch.tap.2").unwrap();
-            assert!(view.search_results.iter().any(|result| result.title == trigger.label && result.action == PreferenceAction::Page { page: SettingsPage::Touch }));
+            assert!(view.search_results.iter().any(|result| result.title == trigger.label && opens(result, PreferenceAction::Page { page: SettingsPage::Touch })));
         }
         for query in ["Sample color", "色を取得"] {
             let state = PreferencesState { query: query.into(), ..Default::default() };
             let view = state.view(&settings, Platform::Gtk, true, None, &localizer);
             let trigger = view.shortcut_page.triggers.iter().find(|trigger| trigger.id == "pen.button.primary").unwrap();
-            assert!(view.search_results.iter().any(|result| result.title == trigger.label && result.action == PreferenceAction::Page { page: SettingsPage::Input }));
+            assert!(view.search_results.iter().any(|result| result.title == trigger.label && matches!(&result.action,
+                PreferenceAction::OpenResult { action, .. } if **action == PreferenceAction::Page { page: SettingsPage::Input })));
         }
     }
 

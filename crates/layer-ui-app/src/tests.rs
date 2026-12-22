@@ -15589,6 +15589,123 @@ fn shortcuts_search_escape_clears_its_own_query_before_closing() {
 }
 
 #[test]
+fn preferences_search_keys_walk_field_results_destination_and_back_out_one_step_per_escape() {
+    use crate::dialogs::DialogItem as D;
+    use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_RETURN, KEYSYM_UP};
+    use layer_ui::{PreferenceAction, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Touch);
+    let press = |dialog: &mut PrefsDialog, keysym: u32, text: &str| {
+        let out = key(&mut dialog.host, keysym, text, dialog.t + 1);
+        if !out.consumed {
+            dialog.session.input(layer_ui::UiInput::Key { latin: None, key: text.into(), pressed: true, repeat: false, modifiers: Default::default(),
+                editing: false, divider: None }).unwrap();
+        }
+        dialog.publish(out);
+        dialog.host.build_scene([1200.0, 900.0], 1.0, Some(true), dialog.t);
+    };
+    let focused = |dialog: &PrefsDialog| dialog.host.focused_a11y_node();
+    let field = dialog_node(D::Search, T::Field);
+    let result = |index| dialog_node(D::Results, T::Option(index));
+    for ch in "col".chars() { press(&mut dialog, ch as u32, &ch.to_string()); }
+    assert_eq!(dialog.view().query, "col", "the key that opens search is typed once");
+    assert_eq!(focused(&dialog), Some(field), "typing opens search with the field focused");
+    assert!(dialog.view().showing_results && dialog.view().search_results.len() > 2);
+    assert_eq!(dialog.node(dialog_node(D::Pages, T::Option(2))).is_selected(), Some(false), "no category is selected while results show");
+    press(&mut dialog, KEYSYM_UP, "");
+    assert_eq!(focused(&dialog), Some(field), "Up in the field stays there");
+    for expected in [result(0), result(1), result(2)] {
+        press(&mut dialog, KEYSYM_DOWN, "");
+        assert_eq!(focused(&dialog), Some(expected), "Down walks the results");
+    }
+    for expected in [result(1), result(0), field] {
+        press(&mut dialog, KEYSYM_UP, "");
+        assert_eq!(focused(&dialog), Some(expected), "Up walks back to the field");
+    }
+    press(&mut dialog, KEYSYM_DOWN, "");
+    press(&mut dialog, KEYSYM_DOWN, "");
+    let chosen = dialog.view().search_results[1].clone();
+    press(&mut dialog, KEYSYM_RETURN, "");
+    let view = dialog.view();
+    assert!(!view.showing_results && view.searching && view.query == "col", "the chosen result opens over a kept search");
+    assert_eq!((view.search_choice, view.navigation.back.clone()), (Some(1), Some(PreferenceAction::PageList)), "the destination has Back");
+    assert_eq!(view.pages.iter().find(|page| page.id == view.page).map(|page| page.title.as_str()), Some(chosen.description.as_str()));
+    press(&mut dialog, KEYSYM_ESCAPE, "");
+    assert!(dialog.view().showing_results && dialog.view().query == "col", "Escape goes back to the same results");
+    assert_eq!(focused(&dialog), Some(result(1)), "Back focuses the chosen result");
+    press(&mut dialog, KEYSYM_ESCAPE, "");
+    assert_eq!((dialog.view().query.as_str(), dialog.view().searching), ("", true), "Escape first clears the query");
+    assert_eq!(focused(&dialog), Some(field), "the cleared field takes focus");
+    assert_eq!(dialog.node(field).value(), Some(""), "the field's text is cleared too");
+    let current = dialog.view().pages.iter().position(|page| page.id == dialog.view().page).unwrap();
+    assert_eq!(dialog.node(dialog_node(D::Pages, T::Option(current))).is_selected(), Some(true), "the current page is selected again");
+    press(&mut dialog, KEYSYM_ESCAPE, "");
+    assert!(!dialog.view().searching, "Escape then closes search");
+    assert_eq!(focused(&dialog), Some(dialog_node(D::Search, T::Activate)), "the search button takes focus");
+    press(&mut dialog, KEYSYM_ESCAPE, "");
+    assert!(!dialog.session.state().settings_open, "Escape finally closes Preferences");
+}
+
+#[test]
+fn preferences_search_arrows_scroll_to_results_below_the_fold_and_back_returns_to_them() {
+    use crate::dialogs::DialogItem as D;
+    use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_RETURN};
+    use layer_ui::SettingsPage;
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Touch);
+    dialog.click(dialog_node(D::Search, T::Activate));
+    let press = |dialog: &mut PrefsDialog, keysym: u32, text: &str| {
+        let out = key(&mut dialog.host, keysym, text, dialog.t + 1);
+        dialog.publish(out);
+        dialog.host.build_scene([1200.0, 900.0], 1.0, Some(true), dialog.t);
+    };
+    for ch in "col".chars() { press(&mut dialog, ch as u32, &ch.to_string()); }
+    let count = dialog.view().search_results.len();
+    let last = dialog_node(D::Results, T::Option(count - 1));
+    let bounds = |dialog: &PrefsDialog| dialog.host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == last).and_then(|(_, node)| node.bounds());
+    assert_eq!(bounds(&dialog), None, "one letter matches more results than fit");
+    for _ in 0..count { press(&mut dialog, KEYSYM_DOWN, ""); }
+    assert_eq!(dialog.host.focused_a11y_node(), Some(last), "Down reaches the last result");
+    let shown = bounds(&dialog);
+    assert!(shown.is_some_and(|shown| shown.height() > 50.0), "the focused result is scrolled fully into view: {shown:?}");
+    press(&mut dialog, KEYSYM_RETURN, "");
+    assert!(dialog.view().shortcut_editor.is_some() && !dialog.view().showing_results, "the last result edits its shortcut");
+    press(&mut dialog, KEYSYM_ESCAPE, "");
+    assert!(dialog.view().shortcut_editor.is_none() && !dialog.view().showing_results, "Escape first closes the shortcut editor");
+    press(&mut dialog, KEYSYM_ESCAPE, "");
+    assert!(dialog.view().showing_results, "then goes back to the results");
+    assert_eq!(bounds(&dialog), shown, "Back returns to where the results were scrolled");
+    assert_eq!(dialog.host.focused_a11y_node(), Some(last), "and to the chosen result");
+}
+
+#[test]
+fn preferences_search_with_an_empty_or_blank_query_keeps_the_page_and_ignores_down_and_enter() {
+    use crate::dialogs::DialogItem as D;
+    use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_RETURN};
+    use layer_ui::SettingsPage;
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Touch);
+    dialog.click(dialog_node(D::Search, T::Activate));
+    let field = dialog_node(D::Search, T::Field);
+    assert_eq!(dialog.host.focused_a11y_node(), Some(field), "opening search focuses its field");
+    for text in ["", " ", "  "] {
+        if let Some(ch) = text.chars().last() {
+            let out = key(&mut dialog.host, ch as u32, &ch.to_string(), dialog.t + 1);
+            dialog.publish(out);
+        }
+        for keysym in [KEYSYM_DOWN, KEYSYM_RETURN] {
+            let out = key(&mut dialog.host, keysym, "", dialog.t + 1);
+            dialog.publish(out);
+        }
+        let view = dialog.view();
+        assert_eq!((view.query.as_str(), view.searching, view.showing_results, view.page, view.page_requested), (text, true, false, SettingsPage::Touch, false),
+            "a blank query {text:?} keeps the field and the current page");
+        assert_eq!(dialog.host.focused_a11y_node(), Some(field), "Down and Enter do nothing for {text:?}");
+        assert_eq!(dialog.node(dialog_node(D::Pages, T::Option(2))).is_selected(), Some(true), "Touch stays selected for {text:?}");
+    }
+}
+
+#[test]
 fn p3_9_the_session_learns_a_menu_closed_on_the_next_frame_however_it_closed() {
     let viewport = [1200.0, 900.0];
     let mut session = test_session();

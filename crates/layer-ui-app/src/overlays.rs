@@ -691,7 +691,7 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
         (FormEvent::Text(item, event), Some(dialog)) => action(dialog.commit(item, &event, &state.dialogs)),
         (FormEvent::Number(item, value), Some(dialog)) => action(dialog.number(item, value)),
         (FormEvent::Reorder { from, to, .. }, Some(dialog)) => action(dialog.reorder(from, to)),
-        (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane_in(ctx), focused)),
+        (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane_in(ctx), focused.or_else(|| dialog.focused_item(ctx.focused())))),
         (FormEvent::Contact { item, phase, point, start, rect, .. }, Some(dialog)) => action(dialog.contact(item, phase, point, start, rect)),
         (FormEvent::Slide(item, _, value), Some(dialog)) => action(dialog.number(item, f64::from(value))),
         (FormEvent::Scrub { item, phase, pixels, modifiers }, Some(dialog)) => action(dialog.scrub(item, phase, pixels, modifiers)),
@@ -830,6 +830,12 @@ fn modal_key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Option<Update<AppInt
             OverlayPart::Form(form) if form.target == FormTarget::Surface && part.node() == Some(node) => Some(form.item),
             _ => None,
         }).flatten()));
+        let dialog = ctx.snapshot().and_then(OpenDialog::of);
+        let editing = ctx.state().dialogs.focused(focused);
+        if editing.is_none() && dialog.as_ref().is_some_and(|dialog| dialog.types_to_search(key)) { return Update::ignored(); }
+        if let Some(node) = dialog.and_then(|dialog| dialog.search_arrow(focused, key)).filter(|_| !editing.is_some_and(ctk::TextField::is_composing)) {
+            return Update::consumed().with_focus(node);
+        }
         let form = ctx.state_mut().dialogs.key(focused, surface, key);
         form_update(ctx, form)
     })

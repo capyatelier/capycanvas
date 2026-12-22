@@ -131,6 +131,7 @@ settings-search = 搜索首选项
 settings-search-placeholder = 搜索首选项
 settings-clear-search = 清除搜索
 settings-no-results = 未找到首选项。
+settings-search-results = 搜索结果
 settings-invalid-color = 请输入六位颜色值，例如 #3584e4。
 settings-reset-hint = { $value } · { $shortcut }
 
