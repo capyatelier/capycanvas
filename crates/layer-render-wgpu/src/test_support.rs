@@ -576,6 +576,7 @@ pub(crate) fn dab_batch(target: SourceTarget, style: DabStyle, damage: layer_cor
         kind: DabBatchKind::Persistent,
         stroke_start: true,
         stroke_end: true,
+        held_preview: false,
         first_dab: 0,
         dab_count: 1,
         first_stroke_dab: 0,

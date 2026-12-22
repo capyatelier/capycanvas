@@ -40,7 +40,7 @@ fn reference(r:&mut WgpuRasterizer,doc:&Document,extent:[u32;2],id:u64,style:Dab
         stroke_id: StrokeId(id),
         target: doc.working.target.unwrap(),
         kind: DabBatchKind::Persistent,
-        stroke_start:true,stroke_end:true,first_dab:0,dab_count:dabs.len() as u32,first_stroke_dab:0,style,damage:Rect::from_extent(extent)};
+        stroke_start:true,stroke_end:true,held_preview:false,first_dab:0,dab_count:dabs.len() as u32,first_stroke_dab:0,style,damage:Rect::from_extent(extent)};
     support::submit_settled(r,FramePacket {reset_layers:true,dabs,dab_batches:std::slice::from_ref(&batch),..packet(doc,extent)});
     r.readback_srgb_rgba8().unwrap()
 }

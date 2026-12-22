@@ -5119,6 +5119,7 @@ mod live_edit_presentation_tests {
                 kind: layer_render::DabBatchKind::Preview,
                 stroke_start: true,
                 stroke_end: true,
+                held_preview: false,
                 first_dab: 0,
                 dab_count: 0,
                 first_stroke_dab: 0,

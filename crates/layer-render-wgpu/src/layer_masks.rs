@@ -589,7 +589,12 @@ impl WgpuRasterizer {
                         live.mode == layer_render::LiveEditFrameMode::Preview && live.target == batch.target
                     });
                 if !handled_by_live_preview {
-                    if batch.dab_count > 0 && (!prediction || self.frame_pace.allow_stamp_preview()) {
+                    if batch.dab_count > 0
+                        && (!prediction
+                            || batch.held_preview
+                            || batch.stroke_start
+                            || self.frame_pace.allow_stamp_preview())
+                    {
                         let color_mode = scene.color_mode(batch.target);
                         self.encode_stamp_batch(encoder, batch, packet.dabs, prediction, color_mode, packet.view, false)?;
                     }

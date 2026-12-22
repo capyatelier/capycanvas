@@ -797,6 +797,7 @@ fn live_edit_delayed_pan_during_oversized_preview_preserves_displayed_stroke() {
         kind: layer_render::DabBatchKind::Preview,
         stroke_start: true,
         stroke_end: false,
+        held_preview: false,
         first_dab: 0,
         dab_count: 1,
         first_stroke_dab: 0,
@@ -2768,7 +2769,7 @@ struct LiveBinStep {
 fn live_bin_batch(brush: &BrushSnapshot, target: layer_core::SourceTarget, dab_count: usize) -> layer_render::DabBatch {
     layer_render::DabBatch {
         preview_end: None, stroke_id: layer_core::StrokeId::transient(1), target, kind: layer_render::DabBatchKind::Preview,
-        stroke_start: true, stroke_end: false, first_dab: 0, dab_count: dab_count as u32, first_stroke_dab: 0,
+        stroke_start: true, stroke_end: false, held_preview: false, first_dab: 0, dab_count: dab_count as u32, first_stroke_dab: 0,
         style: DabStyle::for_brush(brush, StrokeTool::Brush), damage: layer_core::Rect::from_extent([1, 1]),
     }
 }

@@ -171,6 +171,7 @@ fn make_batch(
         kind,
         stroke_start,
         stroke_end,
+        held_preview: false,
         first_dab,
         dab_count,
         first_stroke_dab: 0,

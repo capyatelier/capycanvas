@@ -1602,7 +1602,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             batches.push(DabBatch {
                 preview_end: None,
                 stroke_id: StrokeId(0), target,
-                kind: DabBatchKind::RasterOperation(index), stroke_start: false, stroke_end: false,
+                kind: DabBatchKind::RasterOperation(index), stroke_start: false, stroke_end: false, held_preview: false,
                 first_dab: 0, dab_count: 0, first_stroke_dab: 0,
                 style: DabStyle::for_brush(&BrushSnapshot::default(), StrokeTool::Brush), damage,
             });
@@ -2555,7 +2555,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             stroke_id,
             target,
             kind,
-            stroke_start: true, stroke_end: kind == DabBatchKind::Persistent, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage })
+            stroke_start: true, stroke_end: kind == DabBatchKind::Persistent, held_preview: false, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage })
     }
 
     pub fn preview_liquify(&mut self, members: &[LiquifyTarget<'_>], amount: f32) -> Result<(), DocumentError> {
@@ -2654,7 +2654,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         preview_end: None,
                         stroke_id: StrokeId(0), target,
                         kind: DabBatchKind::RasterOperation(index as u32),
-                        stroke_start: false, stroke_end: false, first_dab: 0, dab_count: 0, first_stroke_dab: 0,
+                        stroke_start: false, stroke_end: false, held_preview: false, first_dab: 0, dab_count: 0, first_stroke_dab: 0,
                         style: DabStyle::for_brush(&BrushSnapshot::default(), StrokeTool::Brush),
                         damage: operation.bounds(domain),
                     });
@@ -3000,6 +3000,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 kind: DabBatchKind::Persistent,
                 stroke_start: true,
                 stroke_end: true,
+                held_preview: false,
                 first_dab,
                 dab_count,
                 first_stroke_dab: 0,
@@ -3206,6 +3207,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             kind: DabBatchKind::Preview,
             stroke_start: true,
             stroke_end: false,
+            held_preview: false,
             first_dab,
             dab_count: dabs.len().min(u32::MAX as usize) as u32,
             first_stroke_dab: 0,
@@ -4942,6 +4944,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 kind: DabBatchKind::Persistent,
                 stroke_start: !started,
                 stroke_end: true,
+                held_preview: false,
                 first_dab: self.dabs.len().min(u32::MAX as usize) as u32,
                 dab_count: 0,
                 first_stroke_dab: 0,
@@ -5169,6 +5172,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     kind: DabBatchKind::Persistent,
                     stroke_start: true,
                     stroke_end: true,
+                    held_preview: false,
                     first_dab: self.dabs.len().min(u32::MAX as usize) as u32,
                     dab_count: 0,
                     first_stroke_dab: 0,
@@ -5643,6 +5647,7 @@ fn push_slice(
         kind: DabBatchKind::Persistent,
         stroke_start: !*started,
         stroke_end: false,
+        held_preview: false,
         first_dab: first_dab.min(u32::MAX as usize) as u32,
         dab_count: slice.len().min(u32::MAX as usize) as u32,
         first_stroke_dab: 0,
@@ -5702,6 +5707,8 @@ fn push_translated_batches(
         .collect();
     let damage = translate_dabs_in_place(&mut dabs[start..start + count], active.primary_delta, raw_damage);
     let dab_count = count.min(u32::MAX as usize) as u32;
+    let held_preview = kind == DabBatchKind::Preview
+        && (active.taper.is_some() || active.landing.is_some() || stroke_start);
     let mut emit = |target, style: &DabStyle, first: usize, damage| {
         push_batches(
             batches,
@@ -5713,6 +5720,7 @@ fn push_translated_batches(
                 kind,
                 stroke_start,
                 stroke_end: false,
+                held_preview,
                 first_dab: first.min(u32::MAX as usize) as u32,
                 dab_count,
                 first_stroke_dab: 0,
@@ -5751,6 +5759,7 @@ fn push_persistent_range(
             kind: DabBatchKind::Persistent,
             stroke_start: !*started,
             stroke_end: false,
+            held_preview: false,
             first_dab: start.min(u32::MAX as usize) as u32,
             dab_count: dabs.len().saturating_sub(start).min(u32::MAX as usize) as u32,
             first_stroke_dab: 0,
@@ -5849,6 +5858,7 @@ fn push_mergeable_batch(batches: &mut Vec<DabBatch>, dabs: &[Dab], batch: DabBat
             .saturating_sub(last.first_dab);
         last.damage = last.damage.union(batch.damage);
         last.stroke_end = batch.stroke_end;
+        last.held_preview |= batch.held_preview;
         return;
     }
     batches.push(batch);
@@ -13897,6 +13907,7 @@ mod tests {
                 kind: DabBatchKind::Persistent,
                 stroke_start: first_dab == 0,
                 stroke_end: false,
+                held_preview: false,
                 first_dab,
                 dab_count,
                 first_stroke_dab: 0,

@@ -1278,7 +1278,7 @@ fn an_undrawn_stroke_refused_after_it_lifted_fails_its_root_when_the_ui_takes_th
     document.apply(layer_core::Edit::SetRaster { target, revision: lifted.clone() }).unwrap();
     let style = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), layer_core::StrokeTool::Brush);
     let end = DabBatch { preview_end: None, stroke_id: layer_core::StrokeId(7), target, kind: layer_render::DabBatchKind::Persistent,
-        stroke_start: false, stroke_end: true, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage: Default::default() };
+        stroke_start: false, stroke_end: true, held_preview: false, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage: Default::default() };
     worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
     worker.submit(FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
@@ -1313,7 +1313,7 @@ fn a_refused_stroke_fails_only_its_own_root_and_not_a_refresh_in_the_same_packet
     document.apply(layer_core::Edit::SetRaster { target: stroked, revision: lifted.clone() }).unwrap();
     let style = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), layer_core::StrokeTool::Brush);
     let end = DabBatch { preview_end: None, stroke_id: layer_core::StrokeId(7), target: stroked, kind: layer_render::DabBatchKind::Persistent,
-        stroke_start: false, stroke_end: true, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage: Default::default() };
+        stroke_start: false, stroke_end: true, held_preview: false, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage: Default::default() };
     worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
     worker.submit(FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
@@ -1514,7 +1514,7 @@ fn first_preview_at_the_gpu_worker_boundary(pattern: bool, fit: bool) {
     for kind in [layer_render::DabBatchKind::Preview,layer_render::DabBatchKind::Persistent] {
         let mut frame=next_frame(false);frame.dabs=vec![dab].into();
         frame.batches=vec![DabBatch {preview_end:None,stroke_id:layer_core::StrokeId(1),target,kind,
-            stroke_start:true,stroke_end:true,first_dab:0,dab_count:1,first_stroke_dab:0,style:style.clone(),damage:dab.bounds()}];
+            stroke_start:true,stroke_end:true,held_preview:false,first_dab:0,dab_count:1,first_stroke_dab:0,style:style.clone(),damage:dab.bounds()}];
         execute(&mut renderer,frame);
     }
     assert_ne!(renderer.readback_srgb_rgba8().unwrap(),before,"the admitted first stroke must change the worker's artwork");
@@ -1718,6 +1718,7 @@ fn render_worker_forwards_stamp_publication_and_display_and_tracks_settling() {
         kind: layer_render::DabBatchKind::Persistent,
         stroke_start: true,
         stroke_end: true,
+        held_preview: false,
         first_dab: 0,
         dab_count: dabs.len() as u32,
         first_stroke_dab: 0,
@@ -4536,7 +4537,7 @@ impl BrowserScene {
         };
         let batch = DabBatch {
             preview_end: None, stroke_id: layer_core::StrokeId(stroke_id), target: self.document.working.target.unwrap(),
-            kind: layer_render::DabBatchKind::Persistent, stroke_start: true, stroke_end: true, first_dab: 0, dab_count: 1,
+            kind: layer_render::DabBatchKind::Persistent, stroke_start: true, stroke_end: true, held_preview: false, first_dab: 0, dab_count: 1,
             first_stroke_dab: 0, style: layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush),
             damage: layer_core::Rect::from_extent(self.document.composition().size),
         };
@@ -4798,6 +4799,7 @@ fn chrome_presents_continue_while_worker_processes_split_wet_preview() {
             kind: layer_render::DabBatchKind::Preview,
             stroke_start: start == 0,
             stroke_end: commit,
+            held_preview: false,
             first_dab: start as u32,
             dab_count: (end - start) as u32,
             first_stroke_dab: start as u64,
@@ -4980,7 +4982,7 @@ fn live_edit_r3_escape_at_both_worker_barriers_blocks_publication() {
     }));
     let batch_b1 = DabBatch {
         preview_end: None, stroke_id: attempt_b1, target, kind: layer_render::DabBatchKind::Preview,
-        stroke_start: true, stroke_end: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
+        stroke_start: true, stroke_end: false, held_preview: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
         style: style.clone(), damage: layer_core::Rect::from_extent([128, 128]),
     };
     owner.submit(FramePacket {
@@ -5015,7 +5017,7 @@ fn live_edit_r3_escape_at_both_worker_barriers_blocks_publication() {
         }));
         let batch_b2 = DabBatch {
             preview_end: None, stroke_id: attempt_b2, target, kind: layer_render::DabBatchKind::Preview,
-            stroke_start: true, stroke_end: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
+            stroke_start: true, stroke_end: false, held_preview: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
             style: style.clone(), damage: layer_core::Rect::from_extent([128, 128]),
         };
         owner.submit(FramePacket {
@@ -5082,7 +5084,7 @@ fn live_edit_r3_escape_at_both_worker_barriers_blocks_publication() {
     }));
     let batch_discarded = DabBatch {
         preview_end: None, stroke_id: attempt_discarded, target, kind: layer_render::DabBatchKind::Preview,
-        stroke_start: true, stroke_end: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
+        stroke_start: true, stroke_end: false, held_preview: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
         style: style.clone(), damage: layer_core::Rect::from_extent([128, 128]),
     };
     owner.submit(FramePacket {
@@ -5126,7 +5128,7 @@ fn live_edit_r3_escape_at_both_worker_barriers_blocks_publication() {
     }));
     let batch_valid = DabBatch {
         preview_end: None, stroke_id: attempt_valid, target, kind: layer_render::DabBatchKind::Preview,
-        stroke_start: true, stroke_end: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
+        stroke_start: true, stroke_end: false, held_preview: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
         style, damage: layer_core::Rect::from_extent([128, 128]),
     };
     owner.submit(FramePacket {

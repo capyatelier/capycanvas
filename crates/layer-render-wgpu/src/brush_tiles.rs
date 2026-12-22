@@ -943,6 +943,7 @@ mod tests {
                 kind: DabBatchKind::Persistent,
                 stroke_start: false,
                 stroke_end: false,
+                held_preview: false,
                 first_dab: 0,
                 dab_count: 1,
                 first_stroke_dab: 0,

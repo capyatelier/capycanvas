@@ -5844,8 +5844,12 @@ impl WgpuRasterizer {
         let declaration_matches=self.prepare_preview_declaration(preview_packet,scene::PreviewQuality {level:preview_level,contribution:preview_contribution,
             requires_base:new_preview_requires_base || original_batches.iter().any(|batch|preview_batch(batch) && batch.target.is_coverage())},&preview_plans,new_preview_from_persistent,stamps,&encoder.submission())?;
         reuse_preview&=declaration_matches;
-        if live_preview_preflight.is_none() && self.frame_pace.allow_stamp_preview() {
+        if live_preview_preflight.is_none() {
+            let allow_speculative = self.frame_pace.allow_stamp_preview();
             for batch in &stamp_previews {
+                if !allow_speculative && !batch.held_preview && !batch.stroke_start {
+                    continue;
+                }
                 let allow_display_preview = stamp_previews
                     .iter()
                     .filter(|other| other.target == batch.target && other.stroke_id == batch.stroke_id)

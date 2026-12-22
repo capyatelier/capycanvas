@@ -77,6 +77,7 @@ fn slow_jittery_pencil_keeps_clean_density_and_peak_alpha() {
             kind: layer_render::DabBatchKind::Persistent,
             stroke_start: true,
             stroke_end: true,
+            held_preview: false,
             first_dab: 0,
             dab_count: dabs.len() as u32,
             first_stroke_dab: 0,

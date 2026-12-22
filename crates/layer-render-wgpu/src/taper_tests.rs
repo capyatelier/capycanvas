@@ -606,3 +606,209 @@ fn multi_diameter_and_multiply_contact_brushes_taper_with_slice_and_replay_parit
         assert!(finger == whole, "{name}: finger Auto taper matches mouse Auto taper");
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hard_eraser_mouse_held_preview_stays_visible_with_frame_in_flight() {
+    let extent = [3508u32, 2480];
+    let scale = 0.21f32;
+    let inv = 1.0 / scale;
+    let fit = layer_render::ViewState {
+        document_to_surface: [scale, 0., 0., scale, 353., 230.],
+        ..view([1400, 900])
+    };
+    let xform = ViewTransform {
+        revision: 0,
+        surface_to_document: [inv, 0., 0., inv, -353. * inv, -230. * inv],
+    };
+    let mut eraser = default_brush(DefaultBrushPreset::Eraser);
+    eraser.stabilization.strength = 0.1;
+    eraser.taper.mode = TaperMode::Auto;
+
+    let setup_eraser = |name: &str| {
+        let mut doc = paint_document(extent, name);
+        crate::layer_tests::placement::set_source(
+            &mut doc,
+            layer_core::color::source::rgba8_source(extent, |_, _| [40, 40, 40, 255]),
+        );
+        let select = doc.select_occurrence_edit(occurrence_id(&doc)).unwrap();
+        doc.apply(select).unwrap();
+        let mut r = crate::memory::memory_tests::renderer(
+            doc.composition().color,
+            layer_core::DeviceMemoryFacts { budget_bytes: Some(2 << 30), ..Default::default() },
+        )
+        .unwrap();
+        r.startup = Some(crate::startup::Startup::new(r.compilation.clone()).unwrap());
+        let (input, consumer) = input_queue(512);
+        let mut e = CanvasEngine::new(r, doc, consumer, fit, xform).unwrap();
+        e.set_tool(layer_core::StrokeTool::Eraser);
+        e.set_brush(eraser.clone()).unwrap();
+        let document = e.document().clone();
+        e.backend_mut().prepare_startup(&document, &eraser, false).unwrap();
+        wait_until("eraser pipelines ready before pen-down", || {
+            e.backend().drive_shader_compilation();
+            if e.backend_mut().poll_startup().unwrap().brush_ready { Ok(()) } else { Err("compiling") }
+        });
+        e.set_instant_feedback(InstantFeedbackConfig {
+            enabled: true,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+        settle(&mut e);
+        (input, e)
+    };
+
+    let hold_in_flight = |r: &mut WgpuRasterizer| {
+        r.wait_idle().unwrap();
+        r.frame_pace.pin(
+            crate::frame_pace::FASTEST_INTERVAL_MS,
+            [crate::frame_pace::MOVING_TAPS, crate::frame_pace::IDLE_TAPS],
+        );
+        let pending = submission::CommandEncoder::new(&r.device, &Default::default());
+        r.frame_pace.start(&r.device, &r.queue);
+        r.frame_pace.begin(true);
+        r.frame_pace.submitted(&pending, web_time::Instant::now(), 0, false);
+        assert!(!r.frame_pace.allow_stamp_preview());
+        pending
+    };
+
+    let push_sample = |input: &mut InputProducer<PenEvent>,
+                       seq: &mut u64,
+                       tool: layer_engine::ToolKind,
+                       pressure: f32,
+                       phase: PenPhase,
+                       timestamp_ns: u64,
+                       pos: layer_core::Point| {
+        input
+            .push(PenEvent {
+                device_id: if tool == layer_engine::ToolKind::Mouse { 1 } else { 2 },
+                timestamp_ns,
+                pressure,
+                tool,
+                ..crate::test_support::pen(*seq, phase, [pos.x, pos.y], SampleFlags::PRIMARY)
+            })
+            .unwrap();
+        *seq += 1;
+    };
+
+    let to_doc = |p: layer_core::Point| [(p.x - 353.) * inv, (p.y - 230.) * inv];
+
+    for (curve, y0) in [(false, 310.0f32), (true, 430.0f32)] {
+        let (mut input, mut e) = setup_eraser("eraser-in-flight");
+        let (x0, x1) = (430.0f32, 1010.0f32);
+        let len = if curve { (x1 - x0) * 1.12 } else { x1 - x0 };
+        let total_ms = (len / 150.0 * 1000.0).ceil() as u64;
+        let at = |s: f32| {
+            let x = x0 + (x1 - x0) * s;
+            let y = if curve { y0 + 38.0 * (s * 1.5 * std::f32::consts::TAU).sin() } else { y0 };
+            layer_core::Point { x, y }
+        };
+        let start_ns = 1_000_000_000u64;
+        let mut seq = 1u64;
+
+        push_sample(&mut input, &mut seq, layer_engine::ToolKind::Mouse, 0.5, PenPhase::Down, start_ns, at(0.0));
+        let mut checked_pre_settle = false;
+        let mut checked_post_settle = false;
+        let mut next_frame_ms = 20u64;
+        let mut skip_until_ms = 0u64;
+        for t_ms in (10..=total_ms).step_by(10) {
+            if t_ms <= skip_until_ms {
+                continue;
+            }
+            let s = (t_ms as f32 / total_ms as f32).min(1.0);
+            let pos = at(s);
+            let now = start_ns + t_ms * 1_000_000;
+            push_sample(&mut input, &mut seq, layer_engine::ToolKind::Mouse, 0.5, PenPhase::Move, now, pos);
+            if t_ms < next_frame_ms {
+                continue;
+            }
+            let check_pre = !checked_pre_settle && pos.x >= 610.0;
+            let check_post = !checked_post_settle && pos.x >= 852.0;
+            if check_pre || check_post {
+                e.backend_mut().wait_idle().unwrap();
+                e.render_frame_for(now, now + 16_000_000).unwrap();
+                assert!(e.backend().stamp.has_preview(), "curve={curve} x={:.0}: baseline preview must exist before in-flight check", pos.x);
+                let pending = hold_in_flight(e.backend_mut());
+                let mut pos2 = pos;
+                for dt in [10u64, 20, 30, 40] {
+                    let t2 = (t_ms + dt).min(total_ms);
+                    pos2 = at((t2 as f32 / total_ms as f32).min(1.0));
+                    push_sample(&mut input, &mut seq, layer_engine::ToolKind::Mouse, 0.5, PenPhase::Move, start_ns + t2 * 1_000_000, pos2);
+                }
+                skip_until_ms = t_ms + 40;
+                let now2 = start_ns + skip_until_ms * 1_000_000;
+                e.render_frame_for(now2, now2 + 16_000_000).unwrap();
+                assert!(!e.backend().frame_pace.allow_stamp_preview(), "curve={curve}: in-flight gate must stay closed across frame");
+                drop(pending);
+                e.backend_mut().wait_idle().unwrap();
+                e.backend_mut().frame_pace.pin(
+                    crate::frame_pace::FASTEST_INTERVAL_MS,
+                    [crate::frame_pace::MOVING_TAPS, crate::frame_pace::IDLE_TAPS],
+                );
+
+                assert!(
+                    e.backend().stamp.has_preview(),
+                    "curve={curve} x={:.0} (pre={check_pre}): held stamp preview must remain active while a prior frame is in flight",
+                    pos2.x
+                );
+                let rgba = e.backend_mut().readback_srgb_rgba8().unwrap();
+                let (mut covered, mut total) = (0usize, 0usize);
+                let (mut tail_covered, mut tail_total) = (0usize, 0usize);
+                let limit_x = pos2.x - 38.0;
+                let tail_start = (pos2.x - 150.0).max(x0 + 10.0);
+                let mut sx = x0 + 10.0;
+                while sx < limit_x {
+                    let sp = (sx - x0) / (x1 - x0);
+                    let [dx, dy] = to_doc(at(sp));
+                    let px = (dx.round() as u32).min(extent[0] - 1);
+                    let py = (dy.round() as u32).min(extent[1] - 1);
+                    let erased = rgba[((py * extent[0] + px) * 4 + 3) as usize] < 64;
+                    total += 1;
+                    covered += usize::from(erased);
+                    if sx >= tail_start {
+                        tail_total += 1;
+                        tail_covered += usize::from(erased);
+                    }
+                    sx += 6.0;
+                }
+                assert!(total > 10 && covered * 10 >= total * 9, "curve={curve} x={:.0} (pre={check_pre}): full path coverage {covered}/{total}", pos2.x);
+                assert!(tail_total > 5 && tail_covered * 10 >= tail_total * 9, "curve={curve} x={:.0} (pre={check_pre}): held tail coverage {tail_covered}/{tail_total}", pos2.x);
+                checked_pre_settle |= check_pre;
+                checked_post_settle |= check_post;
+                next_frame_ms = skip_until_ms + 20;
+            } else {
+                e.backend_mut().wait_idle().unwrap();
+                e.render_frame_for(now, now + 16_000_000).unwrap();
+                next_frame_ms = t_ms + 20;
+            }
+        }
+        assert!(checked_pre_settle && checked_post_settle, "curve={curve}: both pre-settle and post-settle checkpoints ran");
+    }
+
+    let (mut input, mut e) = setup_eraser("eraser-pen-control");
+    let start_ns = 2_000_000_000u64;
+    let mut seq = 1u64;
+    for i in 0..=40u64 {
+        let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+        let t_ns = start_ns + i * 10_000_000;
+        push_sample(&mut input, &mut seq, layer_engine::ToolKind::Pen, 0.6, phase, t_ns, layer_core::Point { x: 430. + 6. * i as f32, y: 310. });
+        if i % 2 == 1 && i < 38 {
+            e.backend_mut().wait_idle().unwrap();
+            e.render_frame_for(t_ns, t_ns + 16_000_000).unwrap();
+        }
+    }
+    e.backend_mut().wait_idle().unwrap();
+    e.render_frame_for(start_ns + 400_000_000, start_ns + 416_000_000).unwrap();
+    assert!(e.backend().stamp.has_preview(), "untapered pen stroke renders speculative preview when gate is open");
+    let pending = hold_in_flight(e.backend_mut());
+    push_sample(&mut input, &mut seq, layer_engine::ToolKind::Pen, 0.6, PenPhase::Move, start_ns + 410_000_000, layer_core::Point { x: 676., y: 310. });
+    e.render_frame_for(start_ns + 416_000_000, start_ns + 432_000_000).unwrap();
+    assert!(!e.backend().frame_pace.allow_stamp_preview());
+    drop(pending);
+    e.backend_mut().wait_idle().unwrap();
+    assert!(
+        !e.backend().stamp.has_preview(),
+        "untapered pen stroke keeps dropping speculative stamp preview under frame_pace pressure"
+    );
+}

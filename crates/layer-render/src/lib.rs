@@ -521,6 +521,7 @@ pub struct DabBatch {
     /// The stroke ended after this batch. Renderers finalize stroke-scoped
     /// accumulation and edge work after its contacts.
     pub stroke_end: bool,
+    pub held_preview: bool,
     pub first_dab: u32,
     pub dab_count: u32,
     pub first_stroke_dab: u64,
