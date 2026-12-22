@@ -1180,11 +1180,12 @@ pub(crate) struct BoundNumber<'a> {
     pub enabled: bool,
 }
 
-fn paint_reset_dot(ctx: &mut PanelContentContext<'_>, label: Rect, after: f32, reset: &layer_ui::ToolPanelReset, key: u64, enabled: bool) {
+fn paint_reset_dot(ctx: &mut PanelContentContext<'_>, label: Rect, after: f32, reset: &layer_ui::ToolPanelReset, key: u64, enabled: bool) -> Rect {
     let target = layer_ui_kit::components::controls::reset_dot_target(ctx.theme, label, after);
     let state = ctx.interaction_for_action(key, None);
     layer_ui_kit::components::controls::paint_reset_dot(&mut ctx.paint, ctx.theme, target, state);
     super::bind_panel_button(ctx, target, key, reset.action.clone(), &reset.tooltip, super::PanelButtonOptions { enabled, ..Default::default() });
+    target
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1438,13 +1439,13 @@ impl NumericPanelControls {
         row.paint(&mut ctx.paint, ctx.theme);
         row.inventory(rect, |kind, bounds, text| ctx.record(kind, bounds, text));
         let anchor = suffix.as_ref().map(|(button, _)| button.rect);
-        if let Some(reset) = reset.filter(|_| bind) {
+        let reset_dot = reset.filter(|_| bind).map(|reset| {
             let after = anchor.map_or_else(|| layout.label_rect.x
                 + ctx.paint.measure_text(label, ctx.theme.metrics.typography.body, None).width.ceil().min(layout.label_rect.width)
                 + ctx.theme.metrics.spacing.xs, |pen| pen.max_x());
             let row_label = Rect { width: layout.readout_rect.x - layout.label_rect.x, ..layout.label_rect };
-            paint_reset_dot(ctx, row_label, after, reset, hash_key(("tool-setting-reset", &id)), enabled);
-        }
+            paint_reset_dot(ctx, row_label, after, reset, hash_key(("tool-setting-reset", &id)), enabled)
+        });
         if let Some((button, details)) = suffix {
             let key = hash_key(("tool-setting-inputs", &id));
             let state = ctx.interaction_for_part(&PanelPartKey::Local(key), None);
@@ -1479,8 +1480,11 @@ impl NumericPanelControls {
         if style.is_bar() || style.is_color_track() {
             ctx.parts.declare_tip(&PanelPartKey::NumericReadout(id.clone()), tooltip);
         }
-        if !layout.label_rect.is_empty() {
-            ctx.push_part_cursor(layout.label_rect, CursorIcon::Default, PanelPart::NumericLabel { id: id.clone(), numeric: numeric.clone() });
+        let label_rect = reset_dot.map_or(layout.label_rect, |dot| {
+            Rect { width: (dot.x - layout.label_rect.x).clamp(0.0, layout.label_rect.width), ..layout.label_rect }
+        });
+        if !label_rect.is_empty() {
+            ctx.push_part_cursor(label_rect, CursorIcon::Default, PanelPart::NumericLabel { id: id.clone(), numeric: numeric.clone() });
             ctx.parts.declare_tip(&PanelPartKey::NumericLabel(id.clone()), tooltip);
         }
         if let Some(dial) = layout.dial_rect {
@@ -1651,6 +1655,31 @@ mod tests {
             .with_panel(*hit, |p, part| (p == Panel::ToolSettings && part.button_action() == Some(&reset)).then_some(*r)).flatten())
             .expect("the changed dot is painted as a button");
         assert!(dot.width <= 24.0 && dot.height <= 24.0, "{dot:?}");
+        assert!(click_center(&mut host, dot, 300).ui_actions().eq([&reset]));
+    }
+
+    #[test]
+    fn a_reset_dot_on_a_row_without_pen_dynamics_takes_clicks_instead_of_its_label() {
+        let (mut s, mut host) = build_host();
+        let mut snapshot = Arc::new(snapshot_of(&mut s));
+        for (revision, action) in [
+            UiAction::Invoke { command: CommandId::Pen },
+            UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.5 },
+        ].into_iter().enumerate() {
+            let change = s.dispatch(action).unwrap();
+            snapshot = Arc::new(snapshot.publish_session(&mut s, change, 10 + revision as u64));
+        }
+        host.update_snapshot(snapshot.clone(), 20);
+        host.build_scene([1440.0, 2400.0], 1.0, Some(true), 20);
+        let row = snapshot.tool_panel.numbers()
+            .find(|n| n.setting.id == "smoothing_strength")
+            .expect("smoothing row");
+        assert!(row.setting.details.dynamics.is_empty());
+        let raw_reset = row.reset.as_ref().expect("changed smoothing has a reset dot").action.clone();
+        let reset = snapshot.controls.wrap_action(layer_ui::ControlSurface::ToolPanel, raw_reset).unwrap();
+        let dot = host.latest_layout().hits.iter().find_map(|(r, hit)| host.latest_layout().parts
+            .with_panel(*hit, |p, part| (p == Panel::ToolSettings && part.button_action() == Some(&reset)).then_some(*r)).flatten())
+            .expect("the reset dot is painted as a button");
         assert!(click_center(&mut host, dot, 300).ui_actions().eq([&reset]));
     }
 
