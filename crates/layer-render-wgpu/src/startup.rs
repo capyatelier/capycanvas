@@ -386,7 +386,7 @@ impl Needs {
                 && (preview || (!pipelines.in_place() && !plan.coverage)) {
                 self.compute.push(pipelines.copy_kernel(false).clone());
             }
-            if preview && style.rendering.blend_mode == BrushBlendMode::Normal {
+            if preview && dry_material::reduced_preview_eligible(style) {
                 self.compute.push(pipelines.gather_kernel().clone());
             }
         }
@@ -2147,7 +2147,7 @@ mod gpu_tests {
                     required.style(&r,&style,reach,false,true);
                     let plan=BrushPassPlan::for_style(&style);
                     let copies=if r.pipelines.dry_material.in_place() {1+usize::from(plan.coverage)} else {usize::from(flow && plan.material==MaterialOperation::Deposit)};
-                    let auxiliary=1+copies;
+                    let auxiliary=usize::from(dry_material::reduced_preview_eligible(&style))+copies;
                     assert_eq!(required.compute.len(),auxiliary+classes.len()*(1+usize::from(plan.coverage)),"{preset:?} {accumulation:?} {diameter}: one kernel per tip class and entry");
                     if flow {
                         let dabs=[crate::layer_tests::dab([0.1,0.2,0.3,1.]),crate::layer_tests::dab([0.4,0.5,0.6,1.])];

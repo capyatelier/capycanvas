@@ -113,7 +113,7 @@ fn ink_breakup_off_is_pixel_identical_and_excluded_from_non_breakup_shaders() {
         let off_source = dry_material::material_source(
             RgbSpace::Srgb,
             float_sampling,
-            dry_material::Entries::Kernel(dry_material::Start::Sampled, false),
+            dry_material::Entries::Kernel(dry_material::Start::Sampled, dry_material::Blend::Normal),
             flags,
             MaterialOperation::Coverage,
         );
@@ -124,7 +124,7 @@ fn ink_breakup_off_is_pixel_identical_and_excluded_from_non_breakup_shaders() {
         let on_source = dry_material::material_source(
             RgbSpace::Srgb,
             float_sampling,
-            dry_material::Entries::Kernel(dry_material::Start::Sampled, false),
+            dry_material::Entries::Kernel(dry_material::Start::Sampled, dry_material::Blend::Normal),
             flags | dry_material::BREAKUP,
             MaterialOperation::Coverage,
         );

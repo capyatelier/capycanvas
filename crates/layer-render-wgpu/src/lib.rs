@@ -656,6 +656,24 @@ fn revisits_stroke(style: &layer_render::DabStyle) -> bool {
     style.rendering.edge_after_stroke || style.execution.heals()
 }
 
+fn reduced_preview_level_cap(batch: &DabBatch, dabs: &[Dab]) -> u32 {
+    let start = batch.first_dab as usize;
+    let end = start.saturating_add(batch.dab_count as usize);
+    let min_diameter = dabs.get(start..end).unwrap_or(&[]).iter()
+        .filter(|d| d.flow > 0. && d.color_rgba_linear[3] > 0.)
+        .fold(f32::INFINITY, |min, d| {
+            let mut r = d.radii[0].min(d.radii[1]);
+            if d.previous[0] > 0. {
+                r = r.min(d.previous[0]).min(d.previous[1]);
+            }
+            min.min(2. * r)
+        });
+    if !min_diameter.is_finite() {
+        return u32::MAX;
+    }
+    (min_diameter.floor().max(1.) as u32).ilog2()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BrushEncodingTarget {
     Persistent,
@@ -2677,8 +2695,7 @@ impl WgpuRasterizer {
 
     fn sparse_preview(batches: &[DabBatch]) -> bool {
         batches.iter().filter(|batch| !batch.target.is_coverage() && preview_batch(batch) && !batch.style.is_stamp() && has_brush_work(batch))
-            .all(|batch| (pointwise(&batch.style) || batch.style.execution == BrushExecution::Liquify)
-                && !batch.style.rendering.edge_after_stroke)
+            .all(|batch| pointwise(&batch.style) || batch.style.execution == BrushExecution::Liquify)
     }
 
     fn tracks_stroke_start(batch: &DabBatch) -> bool {
@@ -2703,7 +2720,7 @@ impl WgpuRasterizer {
             bounds
         } else if batch.style.execution==BrushExecution::Liquify {
             tiles.iter().fold(PixelRect::EMPTY,|bounds,tile|bounds.union(page_rect(tile.coordinate))).intersect(PixelRect::full(extent))
-        } else if pointwise(&batch.style) && !batch.style.rendering.edge_after_stroke {
+        } else if pointwise(&batch.style) && !(batch.stroke_end && batch.style.rendering.edge_after_stroke) {
             tiles.iter().fold(PixelRect::EMPTY,|bounds,tile|bounds.union(page_rect(tile.coordinate))).intersect(bounds)
         } else {bounds}
     }
@@ -2719,16 +2736,33 @@ impl WgpuRasterizer {
         tiles: &[Vec<BrushTile>],
     ) -> std::collections::BTreeSet<(SourceTarget, [u32; 2])> {
         let mut destination_pages = std::collections::BTreeSet::new();
+        let has_ending_edge = batches.iter().any(|b| {
+            b.kind == DabBatchKind::Persistent
+                && !b.style.is_stamp()
+                && b.style.execution != BrushExecution::Liquify
+                && b.stroke_end
+                && b.style.rendering.edge_after_stroke
+        });
+        let mut stroke_pages: std::collections::BTreeMap<(SourceTarget, layer_core::StrokeId), Vec<[u32; 2]>> = std::collections::BTreeMap::new();
         for (batch, tiles) in batches.iter().zip(tiles).filter(|(batch, _)| {
             batch.kind == DabBatchKind::Persistent
                 && !batch.style.is_stamp()
                 && batch.style.execution != BrushExecution::Liquify
         }) {
             let revisits = batch.stroke_end && batch.style.rendering.edge_after_stroke;
+            if has_ending_edge && !revisits {
+                stroke_pages.entry((batch.target, batch.stroke_id)).or_default()
+                    .extend(tiles.iter().map(|tile| tile.coordinate));
+            }
             if !self.in_place_dry_material(batch) || revisits {
                 destination_pages.extend(tiles.iter().map(|tile| (batch.target, tile.coordinate)));
             }
-            if revisits { destination_pages.extend(self.stroke_finish_pages(batch).map(|page| (batch.target, page))); }
+            if revisits {
+                destination_pages.extend(self.stroke_finish_pages(batch).map(|page| (batch.target, page)));
+                if let Some(earlier) = stroke_pages.remove(&(batch.target, batch.stroke_id)) {
+                    destination_pages.extend(earlier.into_iter().map(|page| (batch.target, page)));
+                }
+            }
         }
         destination_pages
     }
@@ -5333,15 +5367,31 @@ impl WgpuRasterizer {
         let mut preview_contribution=new_preview_from_persistent && self.scale_display.as_ref().is_some_and(|cache|
                 !new_preview_ids.is_empty() && new_preview_ids.iter().all(|&id|cache.native_preview_input(packet,id)))
             && packet.dab_batches.iter().filter(|b|preview_batch(b) && has_brush_work(b))
-                .all(|b|b.style.opacity==1. && dry_material::reduced_preview_eligible(&b.style) && b.style.mode==DabMode::Paint
+                .all(|b|b.style.opacity==1. && dry_material::contribution_preview_eligible(&b.style) && b.style.mode==DabMode::Paint
                     && b.style.blend_space==packet.blend_space
                     && packet.scene.color_mode(b.target)==layer_core::color::LayerColorMode::FullColor);
         if preview_contribution {new_preview_requires_base=false;}
-        let preview_level = self.scale_display.as_ref().filter(|_| new_preview_from_persistent
-            && packet.dab_batches.iter().filter(|b| preview_batch(b) && has_brush_work(b))
-                .all(|b| dry_material::reduced_preview_eligible(&b.style)
-                    || b.style.execution == BrushExecution::Liquify && b.style.deform.mode != LiquifyMode::Crystals))
-            .map_or(0, |cache| new_preview_ids.iter().map(|&id| cache.preview_level(self, packet, id, preview_contribution)).min().unwrap_or(0));
+        let preview_eligible = new_preview_from_persistent
+            && packet.dab_batches.iter().filter(|b| preview_batch(b) && has_brush_work(b)).all(|b| {
+                if b.style.execution == BrushExecution::Liquify {
+                    b.style.deform.mode != LiquifyMode::Crystals
+                } else {
+                    dry_material::contribution_preview_eligible(&b.style)
+                        || (dry_material::full_color_reduced_preview_eligible(&b.style)
+                            && b.style.blend_space == packet.blend_space
+                            && packet.scene.color_mode(b.target) == layer_core::color::LayerColorMode::FullColor)
+                }
+            });
+        let preview_level_cap = packet.dab_batches.iter()
+            .filter(|b| preview_batch(b) && has_brush_work(b)
+                && b.style.execution != BrushExecution::Liquify
+                && !dry_material::contribution_preview_eligible(&b.style))
+            .map(|b| reduced_preview_level_cap(b, packet.dabs))
+            .min()
+            .unwrap_or(u32::MAX);
+        let preview_level = self.scale_display.as_ref().filter(|_| preview_eligible)
+            .map_or(0, |cache| new_preview_ids.iter().map(|&id| cache.preview_level(self, packet, id, preview_contribution)).min().unwrap_or(0))
+            .min(preview_level_cap);
         preview_contribution &= preview_level>0 || native_dry_preview;
         if !preview_contribution && new_preview_from_persistent {new_preview_requires_base=true;}
         let mut reuse_preview = same_preview
@@ -6044,7 +6094,7 @@ impl WgpuRasterizer {
             && original_batches.iter().all(|b| {
                 matches!(b.kind, DabBatchKind::Persistent | DabBatchKind::Preview)
                     && (pointwise(&b.style) || b.style.execution == BrushExecution::Liquify)
-                    && !b.style.rendering.edge_after_stroke
+                    && !(b.stroke_end && b.style.rendering.edge_after_stroke)
             });
         let mut changed_cells = self.changed_cells.take().unwrap();
         for &(id, region) in &self.transform_damage { changed_cells.force(id, region); }

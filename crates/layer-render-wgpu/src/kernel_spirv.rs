@@ -19,7 +19,7 @@ fn material_kernel_spirv() {
         (operation, destination_material::module(operation, false, destination_material::blender(&style), destination_material::Taps::Near), entry.name())
     } else {
         let start = if r.pipelines.dry_material.in_place() { dry_material::Start::Stored } else { dry_material::Start::Sampled };
-        (if uniform { MaterialOperation::Coverage } else { MaterialOperation::Deposit }, dry_material::Entries::Kernel(start, false),
+        (if uniform { MaterialOperation::Coverage } else { MaterialOperation::Deposit }, dry_material::Entries::Kernel(start, dry_material::Blend::of(style.rendering.blend_mode)),
             if uniform { "compute_coverage" } else { "compute_color" })
     };
     let source = dry_material::material_source(r.device.working_space(), r.device.float_sampling_wgsl(), entries, flags, operation);

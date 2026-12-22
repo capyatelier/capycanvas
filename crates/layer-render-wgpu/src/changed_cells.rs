@@ -120,7 +120,7 @@ impl ChangedCells {
                 if crate::stamp::batch_has_fed_dabs(batch, packet.dabs) {
                     self.force_source(batch.target);
                 }
-            } else if batch.kind!=DabBatchKind::Preview && (!r.in_place_dry_material(batch) || revisits_stroke(&batch.style)) {
+            } else if batch.kind!=DabBatchKind::Preview && (!r.in_place_dry_material(batch) || (batch.stroke_end && revisits_stroke(&batch.style))) {
                 self.force_source(batch.target);
             }
         }

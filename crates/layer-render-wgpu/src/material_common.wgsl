@@ -1,5 +1,6 @@
 override MATERIAL_OPERATION: u32;
 override MATERIAL_NORMAL_BLEND: bool = false;
+override MATERIAL_MULTIPLY_BLEND: bool = false;
 
 const OP_DEPOSIT: u32 = 0u;
 const OP_COVERAGE: u32 = 1u;
@@ -98,6 +99,16 @@ fn source_over(destination: vec4<f32>, source_color: vec3<f32>, source_alpha: f3
             destination.rgb * (1.0 - source_alpha) + source_color * source_alpha,
             source_alpha + da * (1.0 - source_alpha),
         );
+    }
+    if MATERIAL_MULTIPLY_BLEND {
+        let multiplied = select(vec3<f32>(0.0), source_color * destination.rgb, working_has_color(da));
+        if style.color.a > 0.5 {
+            return vec4<f32>(mix(destination.rgb, multiplied, source_alpha), da);
+        }
+        let rgb = destination.rgb * (1.0 - source_alpha)
+            + source_color * source_alpha * (1.0 - da)
+            + multiplied * source_alpha;
+        return vec4<f32>(rgb, source_alpha + da * (1.0 - source_alpha));
     }
     let backdrop = working_unassociate(destination);
     let blended = blend(source_color, backdrop, brush_blend());

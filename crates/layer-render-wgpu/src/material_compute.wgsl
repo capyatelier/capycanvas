@@ -43,6 +43,11 @@ fn compute_coverage(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let id=invocation.xy;
     if any(id>=vec2<u32>(256u)) {return;}
     let p=vec2<i32>(id);
+    let bounds=material_sources.pages[0];
+    if dry_start_stored() && (any(id<bounds.xy) || any(id>=bounds.zw)) {
+        textureStore(material_coverage_output,p,vec4<f32>(dry_coverage(p),0.0,0.0,1.0));
+        return;
+    }
     load_dry_destination(id);
     let coverage=saturated_dry_coverage(p);
     if coverage>=1.0 {
