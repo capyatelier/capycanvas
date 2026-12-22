@@ -11876,7 +11876,7 @@ mod tests {
             matches!(owner.runtime().gallery.launch, Launch::Decided)
                 && owner.runtime().gallery.state.screen == ScreenMode::Gallery
         }));
-        owner.worker.complete_launch_frame();
+        reveal_launch(&mut owner);
         owner.settle(16);
         let _ = owner.ui_messages();
 
