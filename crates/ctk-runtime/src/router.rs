@@ -897,15 +897,7 @@ impl InputRouter {
         content: &mut Vec<ContentTouch>,
     ) {
         let Some(contact) = self.edge_back_contact.take() else { return };
-        let was_claimed = self.edge_back.is_claimed();
-        self.edge_back.reset();
-        if was_claimed {
-            if let Some((_, _, target)) = self.touch_contacts.get_mut(&contact.slot) {
-                *target = CaptureTarget::Suppressed;
-            }
-            self.send_back_gesture(BackGesturePhase::Cancelled, time.event_ns);
-            return;
-        }
+        self.cancel_edge_back(time.event_ns);
         if new_slot == contact.slot {
             return;
         }
@@ -4467,56 +4459,6 @@ mod tests {
         assert_eq!((yielded[1].phase, yielded[1].position_physical), (PointerPhase::Down, [200.0, 400.0]));
         assert!(back_gestures(&f_armed.ui_rx).is_empty());
 
-        let mut f_claimed = RouterFixture::new();
-        present_phone_editor(&f_claimed.shared, 1, viewport, Some(cfg.clone()));
-        let _ = f_claimed.send(RouterInput::Touch {
-            scale: 1.0,
-            contacts: vec![TouchInput {
-                slot: 1,
-                phase: PointerPhase::Down,
-                position_logical: Some([4.0, 400.0]),
-                press_grant: None,
-                time: InputTimestamp::same(10_000_000),
-            }],
-        });
-        let _ = f_claimed.send(RouterInput::Touch {
-            scale: 1.0,
-            contacts: vec![TouchInput {
-                slot: 1,
-                phase: PointerPhase::Move,
-                position_logical: Some([24.0, 400.0]),
-                press_grant: None,
-                time: InputTimestamp::same(20_000_000),
-            }],
-        });
-        let _ = f_claimed.send(RouterInput::Touch {
-            scale: 1.0,
-            contacts: vec![TouchInput {
-                slot: 2,
-                phase: PointerPhase::Down,
-                position_logical: Some([200.0, 400.0]),
-                press_grant: None,
-                time: InputTimestamp::same(30_000_000),
-            }],
-        });
-        let _ = f_claimed.send(RouterInput::Touch {
-            scale: 1.0,
-            contacts: vec![TouchInput {
-                slot: 1,
-                phase: PointerPhase::Up,
-                position_logical: Some([80.0, 400.0]),
-                press_grant: None,
-                time: InputTimestamp::same(40_000_000),
-            }],
-        });
-        let claimed_phases = back_gestures(&f_claimed.ui_rx);
-        assert_eq!(claimed_phases.first(), Some(&BackGesturePhase::Started));
-        assert_eq!(claimed_phases.last(), Some(&BackGesturePhase::Cancelled));
-        assert_eq!(
-            claimed_phases.iter().filter(|p| matches!(p, BackGesturePhase::Committed | BackGesturePhase::Cancelled)).count(),
-            1
-        );
-
         let mut f_stroke = RouterFixture::new();
         present_phone_editor(&f_stroke.shared, 1, viewport, Some(cfg));
         let s1 = f_stroke.send(RouterInput::Touch {
@@ -4543,6 +4485,62 @@ mod tests {
         assert_eq!(content(&s2).len(), 1);
         assert_eq!(content(&s2)[0].phase, PointerPhase::Down);
         assert!(back_gestures(&f_stroke.ui_rx).is_empty());
+    }
+
+    #[test]
+    fn editor_edge_back_hands_its_first_finger_to_a_pinch_when_a_second_finger_lands() {
+        use BackGesturePhase::{Cancelled, Committed, Progress, Started};
+        use PointerPhase::{Down, Move, Up};
+        let cfg = crate::state::EditorEdgeBack { insets: [0.0, 0.0], blocked: Vec::new(), policy: ctk::GesturePolicy::logical(1.0) };
+        let touch = |slot, phase, x: f32, ms: u64| RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot, phase, position_logical: Some([x, 400.0]), press_grant: None, time: InputTimestamp::same(ms * 1_000_000) }],
+        };
+        let play = |inputs: Vec<RouterInput>| {
+            let mut f = RouterFixture::new();
+            present_phone_editor(&f.shared, 1, [390.0, 844.0], Some(cfg.clone()));
+            let delivered: Vec<_> = inputs.into_iter().flat_map(|input| content(&f.send(input))).collect();
+            (delivered, back_gestures(&f.ui_rx))
+        };
+        let summary = |delivered: &[ContentTouch]| delivered.iter().map(|t| (t.id, t.phase, t.position_physical[0])).collect::<Vec<_>>();
+        for inward in [5.0f32, 8.0, 11.0, 20.0, 60.0] {
+            let (delivered, backs) = play(vec![
+                touch(1, Down, 4.0, 10),
+                touch(1, Move, 4.0 + inward / 2.0, 30),
+                touch(1, Move, 4.0 + inward, 50),
+                touch(2, Down, 200.0, 80),
+                touch(1, Move, 14.0 + inward, 100),
+                touch(2, Move, 300.0, 104),
+                touch(1, Up, 14.0 + inward, 120),
+                touch(2, Up, 300.0, 124),
+            ]);
+            assert_eq!(
+                summary(&delivered),
+                [(1, Down, 4.0), (1, Move, 4.0 + inward), (2, Down, 200.0), (1, Move, 14.0 + inward), (2, Move, 300.0), (1, Up, 14.0 + inward), (2, Up, 300.0)],
+                "{inward} pt: both fingers reach content, the first with its own Down, so the pinch never sees a lone second finger",
+            );
+            assert_eq!(delivered[0].time.event_ns, 10_000_000, "{inward} pt");
+            if inward > 6.0 {
+                assert!(
+                    matches!(backs.as_slice(), [Started, progress @ .., Cancelled] if progress.iter().all(|p| matches!(p, Progress(_)))),
+                    "{inward} pt: {backs:?}",
+                );
+            } else {
+                assert!(backs.is_empty(), "{inward} pt: {backs:?}");
+            }
+        }
+
+        let (delivered, backs) = play(vec![
+            touch(1, Down, 4.0, 10),
+            touch(1, Move, 34.0, 30),
+            touch(1, Move, 64.0, 50),
+            touch(1, Up, 64.0, 60),
+            touch(2, Down, 200.0, 80),
+            touch(2, Move, 230.0, 100),
+            touch(2, Up, 230.0, 120),
+        ]);
+        assert_eq!(summary(&delivered), [(2, Down, 200.0), (2, Move, 230.0), (2, Up, 230.0)]);
+        assert!(matches!(backs.as_slice(), [Started, Progress(_), Progress(_), Committed]), "{backs:?}");
     }
 
     #[test]
