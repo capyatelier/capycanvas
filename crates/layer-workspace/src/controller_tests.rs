@@ -310,7 +310,7 @@ fn invalid_inline_names_preserve_the_prompt_and_preview_before_follow_up_actions
         let order = f.controller.manager.workspace_ids();
         let deliveries = f.backend.deliveries.borrow().len();
         let rejected = f.controller.input(&mut f.host.session,
-            serde_json::from_value(serde_json::json!({"type":"submit","name":""})).unwrap(),
+            serde_json::from_value(serde_json::json!({"type":"submit","prompt":f.controller.view.prompt_id,"name":""})).unwrap(),
             f.backend.now.get());
         assert!(rejected.is_err());
         f.pump();
@@ -451,8 +451,9 @@ fn deleting_an_unselected_workspace_preserves_the_presented_preview_through_comp
         let (release, gate) = async_channel::bounded(1);
         *f.backend.commit_gate.borrow_mut() = Some(gate);
         f.backend.fail.set(fail_first);
+        let prompt = f.controller.view.prompt_id;
         f.controller.input(&mut f.host.session, WorkspaceInput::Submit {
-            name: String::new(), description: None, choice: None,
+            prompt, name: String::new(), description: None, choice: None,
         }, f.backend.now.get()).unwrap();
         assert_eq!(f.host.session.state().workspace.layout, presented, "accepting unrelated Delete preserves the presented preview synchronously");
         for _ in 0..20 {
@@ -690,7 +691,7 @@ fn manager_pin_activations_preserve_preview_and_compose_while_preferences_save()
     f.backend.fail_preferences.set(false);
     f.input(serde_json::json!({"type":"edit_switcher","edit":pin(&f).edit}));
     assert!(pin(&f).selected);
-    f.input(serde_json::json!({"type":"cancel"}));
+    f.input(serde_json::json!({"type":"dismiss"}));
     assert!(f.controller.manager.switcher_ids().contains(&active));
     assert_eq!(f.controller.manager.current_record().unwrap(), original);
     f.input(serde_json::json!({"type":"open","page":"history"}));
@@ -759,10 +760,11 @@ fn manager_inputs_routed_as_ui_actions_drive_the_manager_row_menu_and_prompt_cho
     assert_eq!(f.controller.view.order[..2], [order[1].clone(), order[0].clone()]);
     send(&mut f, WorkspaceInput::Open { page: ManagerPage::ThisWorkspace });
     send(&mut f, WorkspaceInput::Form { action: ManagerAction::NewToolbar(None) });
+    let prompt = f.controller.view.prompt_id;
     let choice = f.controller.view.prompt.as_ref().unwrap().choices.last().unwrap().id.clone();
-    send(&mut f, WorkspaceInput::Choose { choice: choice.clone() });
+    send(&mut f, WorkspaceInput::Choose { prompt, choice: choice.clone() });
     assert_eq!(f.controller.view.prompt.as_ref().unwrap().selected.as_ref(), Some(&choice));
-    send(&mut f, WorkspaceInput::Choose { choice: "missing".into() });
+    send(&mut f, WorkspaceInput::Choose { prompt, choice: "missing".into() });
     assert_eq!(f.controller.view.prompt.as_ref().unwrap().selected.as_ref(), Some(&choice));
 }
 
@@ -882,7 +884,23 @@ impl Fixture {
                 .tick(&mut self.host.session, self.backend.now.get());
         }
     }
-    fn input(&mut self, json: serde_json::Value) {
+    fn input(&mut self, mut json: serde_json::Value) {
+        if let Some(obj) = json.as_object_mut() {
+            match obj.get("type").and_then(|v| v.as_str()) {
+                Some("submit" | "cancel" | "choose") if !obj.contains_key("prompt") => {
+                    obj.insert("prompt".into(), serde_json::json!(self.controller.view.prompt_id));
+                }
+                Some("confirm") if !obj.contains_key("workspace") => {
+                    obj.insert("workspace".into(), serde_json::json!(self.controller.view.id.clone().unwrap_or_default()));
+                    obj.insert("page".into(), serde_json::to_value(self.controller.view.page.unwrap_or(ManagerPage::Workspaces)).unwrap());
+                    obj.insert("id".into(), serde_json::json!(self.controller.view.selected.clone().unwrap_or_default()));
+                }
+                Some("action") if !obj.contains_key("workspace") => {
+                    obj.insert("workspace".into(), serde_json::json!(self.controller.view.id.clone().unwrap_or_default()));
+                }
+                _ => {}
+            }
+        }
         self.controller
             .input(
                 &mut self.host.session,
@@ -1123,8 +1141,9 @@ fn starting_layout_dialog_previews_without_saving_and_restore_is_undoable() {
                 assert!(prompt.message.contains("saved starting layout"));
             }
             if confirm {
+                let prompt = f.controller.view.prompt_id;
                 f.controller
-                    .input(&mut f.host.session, serde_json::from_value(serde_json::json!({"type":"submit","name":""})).unwrap(), f.backend.now.get())
+                    .input(&mut f.host.session, serde_json::from_value(serde_json::json!({"type":"submit","prompt":prompt,"name":""})).unwrap(), f.backend.now.get())
                     .unwrap();
                 assert_eq!(
                     layer_ui::durable_layout(&f.host.session.state().workspace.layout),
@@ -1176,7 +1195,7 @@ fn previews_cancel_pending_replies_and_never_publish_temporary_layouts() {
     *f.backend.load_gate.borrow_mut() = Some(gate);
     f.input(serde_json::json!({"type":"select","id":original}));
     assert!(!f.controller.view.enabled);
-    f.input(serde_json::json!({"type":"cancel"}));
+    f.input(serde_json::json!({"type":"dismiss"}));
     let _ = release.try_send(());
     f.pump();
     assert!(f.controller.view.page.is_none());
@@ -1186,7 +1205,7 @@ fn previews_cancel_pending_replies_and_never_publish_temporary_layouts() {
     f.input(serde_json::json!({"type":"select","id":original}));
     assert_eq!(f.controller.view.id.as_deref(), Some(painting.as_str()));
     assert_eq!(f.host.session.capture_workspace().unwrap(), capture);
-    f.input(serde_json::json!({"type":"cancel"}));
+    f.input(serde_json::json!({"type":"dismiss"}));
     f.input(serde_json::json!({"type":"open","page":"history"}));
     f.input(serde_json::json!({"type":"select","id":"r0"}));
     assert_eq!(f.host.session.capture_workspace().unwrap(), capture);
@@ -1305,7 +1324,7 @@ fn default_switches_preserve_editing_and_brush_reset_is_shared() {
     assert!(!row.actions.iter().any(|b| {
         b.enabled && matches!(b.action, ManagerAction::Rename(_) | ManagerAction::Delete(_))
     }));
-    f.input(serde_json::json!({"type":"cancel"}));
+    f.input(serde_json::json!({"type":"dismiss"}));
     assert!(
         pollster::block_on(
             f.controller
@@ -1569,7 +1588,7 @@ fn switcher_edits_preserve_pending_preview_and_workspace_contents() {
         "preference failures are separate from workspace saves"
     );
     assert_eq!(f.host.session.state().workspace.layout, preview);
-    f.input(serde_json::json!({"type":"cancel"}));
+    f.input(serde_json::json!({"type":"dismiss"}));
     assert_eq!(f.controller.view.switcher[0].id, illustrator);
     assert_eq!(f.controller.manager.current_record().unwrap(), original);
     assert_eq!(
@@ -1670,7 +1689,7 @@ fn unpinned_current_workspace_is_temporary_and_previews_do_not_replace_it() {
     f.input(serde_json::json!({"type":"open","page":"workspaces"}));
     f.input(serde_json::json!({"type":"select","id":p}));
     assert_eq!(shown(&f), [i.clone(), p.clone(), h.clone()]);
-    f.input(serde_json::json!({"type":"cancel"}));
+    f.input(serde_json::json!({"type":"dismiss"}));
     let displayed = original.clone();
     assert_eq!(f.controller.manager.current_record().unwrap(), displayed);
 
@@ -1729,7 +1748,7 @@ fn host_workspace_requests_complete_once() {
     assert_eq!(f.controller.view.page, Some(ManagerPage::Workspaces));
     assert_eq!(f.controller.view.prompt_action, Some(ManagerAction::New));
     f.input(serde_json::json!({"type":"cancel"}));
-    f.input(serde_json::json!({"type":"cancel"}));
+    f.input(serde_json::json!({"type":"dismiss"}));
     f.pump();
     assert!(f.controller.view.page.is_none());
     assert!(
@@ -3120,4 +3139,280 @@ fn brush_pack_import_arriving_while_resume_revalidates_applies_on_success_and_re
     assert_eq!(set_count(&f, "Blocked Pack"), 0);
     let notice = f.host.session.state().notice.as_ref().expect("owner loss notifies for dropped import");
     assert_eq!(notice.text, "Workspace ownership needs recovery. Use Save as New Workspace or export a backup.");
+}
+
+#[test]
+fn stale_inline_rename_submit_cannot_delete_or_overwrite_another_workspace() {
+    let mut f = Fixture::new();
+    let ws_a = f.controller.manager.items().into_iter().find(|item| !item.metadata.builtin).unwrap().id;
+    f.input(serde_json::json!({"type":"form","action":{"type":"new"}}));
+    f.input(serde_json::json!({"type":"submit","name":"Keep B"}));
+    let ws_b = f.controller.view.id.clone().unwrap();
+    assert_ne!(ws_a, ws_b);
+    f.input(serde_json::json!({"type":"switch","id":DEFAULT_WORKSPACES[0].0}));
+    f.input(serde_json::json!({"type":"open","page":"workspaces"}));
+
+    f.input(serde_json::json!({"type":"form","action":{"type":"rename","value":ws_a}}));
+    let rename_prompt_id = f.controller.view.prompt_id;
+    assert_ne!(rename_prompt_id, 0);
+    let stale_rename_submit = WorkspaceInput::Submit {
+        prompt: rename_prompt_id,
+        name: "Renamed A".into(),
+        description: None,
+        choice: None,
+    };
+    f.input(serde_json::json!({"type":"cancel"}));
+    f.input(serde_json::json!({"type":"form","action":{"type":"delete","value":ws_b}}));
+    assert_ne!(f.controller.view.prompt_id, rename_prompt_id);
+    assert_eq!(f.controller.view.prompt_action, Some(ManagerAction::Delete(ws_b.clone())));
+
+    f.controller.input(&mut f.host.session, stale_rename_submit.clone(), f.backend.now.get()).unwrap();
+    f.pump();
+    assert!(
+        f.controller.manager.items().iter().any(|item| item.id == ws_b && item.metadata.name == "Keep B"),
+        "stale inline Rename submit must not delete workspace B"
+    );
+    assert_eq!(f.controller.view.prompt_action, Some(ManagerAction::Delete(ws_b.clone())));
+
+    f.input(serde_json::json!({"type":"cancel"}));
+    f.input(serde_json::json!({"type":"form","action":{"type":"rename","value":ws_b}}));
+    f.controller.input(&mut f.host.session, stale_rename_submit.clone(), f.backend.now.get()).unwrap();
+    f.pump();
+    assert_eq!(
+        f.controller.manager.items().into_iter().find(|item| item.id == ws_b).unwrap().metadata.name,
+        "Keep B",
+        "stale inline Rename submit must not overwrite workspace B's name"
+    );
+    assert_eq!(f.controller.view.prompt_action, Some(ManagerAction::Rename(ws_b)));
+
+    f.input(serde_json::json!({"type":"cancel"}));
+    assert!(f.controller.view.prompt.is_none());
+    f.controller.input(&mut f.host.session, stale_rename_submit, f.backend.now.get()).unwrap();
+    f.pump();
+    assert!(f.controller.view.error.is_none());
+    assert_eq!(
+        f.controller.manager.items().into_iter().find(|item| item.id == ws_a).unwrap().metadata.name,
+        "My Workspace"
+    );
+}
+
+#[test]
+fn stale_prompt_cancel_and_choose_do_not_close_replacement_prompt_or_manager() {
+    let mut f = Fixture::new();
+    let ws_a = f.controller.manager.items().into_iter().find(|item| !item.metadata.builtin).unwrap().id;
+    f.input(serde_json::json!({"type":"form","action":{"type":"new"}}));
+    f.input(serde_json::json!({"type":"submit","name":"Keep B"}));
+    let ws_b = f.controller.view.id.clone().unwrap();
+    f.input(serde_json::json!({"type":"switch","id":DEFAULT_WORKSPACES[0].0}));
+    f.input(serde_json::json!({"type":"open","page":"workspaces"}));
+
+    f.input(serde_json::json!({"type":"form","action":{"type":"rename","value":ws_a}}));
+    let stale_cancel = WorkspaceInput::Cancel { prompt: f.controller.view.prompt_id };
+    f.controller.input(&mut f.host.session, stale_cancel.clone(), f.backend.now.get()).unwrap();
+    f.pump();
+    assert!(f.controller.view.prompt.is_none());
+    assert_eq!(f.controller.view.page, Some(ManagerPage::Workspaces));
+
+    f.controller.input(&mut f.host.session, stale_cancel.clone(), f.backend.now.get()).unwrap();
+    f.pump();
+    assert_eq!(
+        f.controller.view.page,
+        Some(ManagerPage::Workspaces),
+        "stale prompt cancel after prompt closed must not dismiss the workspace manager"
+    );
+
+    f.input(serde_json::json!({"type":"form","action":{"type":"delete","value":ws_b}}));
+    f.controller.input(&mut f.host.session, stale_cancel, f.backend.now.get()).unwrap();
+    f.pump();
+    assert_eq!(
+        f.controller.view.prompt_action,
+        Some(ManagerAction::Delete(ws_b)),
+        "stale prompt cancel must not close a replacement prompt"
+    );
+    f.input(serde_json::json!({"type":"dismiss"}));
+
+    f.input(serde_json::json!({"type":"open","page":"this_workspace"}));
+    let panel: layer_ui::Panel = serde_json::from_str(&f.controller.view.rows[0].id).unwrap();
+    f.input(serde_json::json!({"type":"select","id":f.controller.view.rows[0].id}));
+    f.input(action(ManagerAction::SaveToolbar(panel)));
+    f.input(serde_json::json!({"type":"submit","name":"Choice Bar"}));
+    f.input(serde_json::json!({"type":"form","action":{"type":"new_toolbar","value":null}}));
+    let other_choice = f.controller.view.prompt.as_ref().unwrap().choices.last().unwrap().id.clone();
+    let stale_choose = WorkspaceInput::Choose { prompt: f.controller.view.prompt_id, choice: other_choice.clone() };
+    f.input(serde_json::json!({"type":"cancel"}));
+    f.input(serde_json::json!({"type":"form","action":{"type":"new_toolbar","value":null}}));
+    let initial_selected = f.controller.view.prompt.as_ref().unwrap().selected.clone();
+    assert_ne!(initial_selected.as_deref(), Some(other_choice.as_str()));
+
+    f.controller.input(&mut f.host.session, stale_choose, f.backend.now.get()).unwrap();
+    f.pump();
+    assert_eq!(
+        f.controller.view.prompt.as_ref().unwrap().selected,
+        initial_selected,
+        "stale Choose must not mutate a replacement prompt's selected option"
+    );
+}
+
+#[test]
+fn stale_confirm_cannot_restore_wrong_history_revision_or_switch_wrong_workspace() {
+    let mut f = Fixture::new();
+    let active_ws = f.controller.view.id.clone().unwrap();
+    f.action(serde_json::json!({"type":"move_panel","panel":"layers","viewport":[1200,900],"target":{"kind":"float","position":[480,220]}}));
+    f.save();
+    f.action(serde_json::json!({"type":"move_panel","panel":"layers","viewport":[1200,900],"target":{"kind":"float","position":[520,260]}}));
+    f.save();
+    let before_restore = f.host.session.capture_workspace().unwrap();
+    f.input(serde_json::json!({"type":"open","page":"history"}));
+    assert!(f.controller.view.rows.len() >= 3);
+    let rev_a = f.controller.view.rows[1].id.clone();
+    let rev_b = f.controller.view.rows[2].id.clone();
+    f.input(serde_json::json!({"type":"select","id":rev_a}));
+    assert!(f.controller.view.enabled);
+    let stale_history_confirm = WorkspaceInput::Confirm {
+        workspace: active_ws.clone(),
+        page: ManagerPage::History,
+        id: rev_a,
+    };
+    f.input(serde_json::json!({"type":"select","id":rev_b}));
+    assert!(f.controller.view.enabled);
+
+    f.controller.input(&mut f.host.session, stale_history_confirm, f.backend.now.get()).unwrap();
+    f.pump();
+    assert_eq!(
+        f.controller.view.page,
+        Some(ManagerPage::History),
+        "stale Confirm must not restore the newly selected layout revision"
+    );
+    assert_eq!(
+        f.host.session.capture_workspace().unwrap().history.head.undo.len(),
+        before_restore.history.head.undo.len()
+    );
+    f.input(serde_json::json!({"type":"dismiss"}));
+
+    let active_before = f.controller.manager.active_id();
+    let photo = "builtin:workspace:photographer";
+    let painter = "builtin:workspace:painter";
+    assert_ne!(active_before.as_deref(), Some(photo));
+    assert_ne!(active_before.as_deref(), Some(painter));
+    f.input(serde_json::json!({"type":"open","page":"workspaces"}));
+    f.input(serde_json::json!({"type":"select","id":photo}));
+    let stale_switch_confirm = WorkspaceInput::Confirm {
+        workspace: active_ws,
+        page: ManagerPage::Workspaces,
+        id: photo.into(),
+    };
+    f.input(serde_json::json!({"type":"select","id":painter}));
+    f.controller.input(&mut f.host.session, stale_switch_confirm, f.backend.now.get()).unwrap();
+    f.pump();
+    assert_eq!(
+        f.controller.manager.active_id(),
+        active_before,
+        "stale Confirm must not switch to the newly selected workspace"
+    );
+    assert_eq!(f.controller.view.page, Some(ManagerPage::Workspaces));
+}
+
+#[test]
+fn stale_manager_action_after_dismiss_or_workspace_switch_cannot_mutate_toolbar() {
+    let mut f = Fixture::new();
+    let ws_a = f.controller.view.id.clone().unwrap();
+    f.input(serde_json::json!({"type":"open","page":"this_workspace"}));
+    let panel = layer_ui::Panel::Toolbar;
+    f.input(serde_json::json!({"type":"select","id":serde_json::to_string(&panel).unwrap()}));
+    let visible_a = f.host.session.state().workspace.layout.panel_group(panel).is_some();
+    let stale_hide = WorkspaceInput::Action {
+        workspace: ws_a,
+        action: ManagerAction::ShowToolbar(panel, !visible_a),
+    };
+    f.input(serde_json::json!({"type":"dismiss"}));
+    assert!(f.controller.view.page.is_none());
+
+    f.controller.input(&mut f.host.session, stale_hide.clone(), f.backend.now.get()).unwrap();
+    f.pump();
+    assert_eq!(
+        f.host.session.state().workspace.layout.panel_group(panel).is_some(),
+        visible_a,
+        "stale ShowToolbar Action after dismiss must not toggle a toolbar"
+    );
+
+    f.input(serde_json::json!({"type":"switch","id":DEFAULT_WORKSPACES[1].0}));
+    f.input(serde_json::json!({"type":"open","page":"this_workspace"}));
+    f.input(serde_json::json!({"type":"select","id":serde_json::to_string(&panel).unwrap()}));
+    let visible_b = f.host.session.state().workspace.layout.panel_group(panel).is_some();
+    assert_eq!(visible_b, visible_a);
+
+    f.controller.input(&mut f.host.session, stale_hide, f.backend.now.get()).unwrap();
+    f.pump();
+    assert_eq!(
+        f.host.session.state().workspace.layout.panel_group(panel).is_some(),
+        visible_b,
+        "stale ShowToolbar Action from workspace A must not toggle workspace B's toolbar"
+    );
+}
+
+#[test]
+fn stale_workspace_commands_across_workspace_switch_drop_silently() {
+    let mut f = Fixture::new();
+    let ws_a = f.controller.view.id.clone().unwrap();
+    let move_first_panel = |f: &mut Fixture| {
+        let panel = f.host.session.state().workspace.layout.panels.iter()
+            .find(|p| f.host.session.state().workspace.layout.panel_group(p.id).is_some())
+            .unwrap()
+            .id;
+        f.action(serde_json::json!({"type":"move_panel","panel":panel,"viewport":[1200,900],"target":{"kind":"float","position":[480,220]}}));
+        f.save();
+    };
+    move_first_panel(&mut f);
+    let panel = f.host.session.state().workspace.layout.panels.iter()
+        .find(|p| p.id.kind() == layer_ui::PanelKind::Tiles && f.host.session.state().workspace.layout.panel_group(p.id).is_some())
+        .unwrap()
+        .id;
+    let group = f.host.session.state().workspace.layout.panel_group(panel).unwrap();
+    let app_menu = f.host.session.application_menu(layer_ui::ApplicationMenu::Window);
+    let workspaces_menu = app_menu.sections.iter().flatten()
+        .find(|item| item.page == Some(layer_ui::MenuPageId::Workspaces))
+        .unwrap();
+    let stale_history = workspaces_menu.sections[2][0].action.clone().unwrap();
+    let stale_reset = workspaces_menu.sections[2][1].action.clone().unwrap();
+    let stale_save_toolbar = f.host.session.context_menu(layer_ui::ContextTarget::Panel { panel }).unwrap()
+        .sections.iter().flatten()
+        .find(|item| matches!(&item.action, Some(UiAction::WorkspaceManager { command: layer_ui::WorkspaceCommand::SaveToolbar { .. } })))
+        .unwrap()
+        .action.clone().unwrap();
+    let stale_new_toolbar = f.host.session.context_menu(layer_ui::ContextTarget::Group { group }).unwrap()
+        .sections.iter().flatten()
+        .find(|item| matches!(&item.action, Some(UiAction::WorkspaceManager { command: layer_ui::WorkspaceCommand::NewToolbar { .. } })))
+        .unwrap()
+        .action.clone().unwrap();
+
+    let ws_b = DEFAULT_WORKSPACES[0].0.to_string();
+    assert_ne!(ws_a, ws_b);
+    let (release_switch, switch_gate) = async_channel::bounded(1);
+    *f.backend.claim_gate.borrow_mut() = Some(switch_gate);
+    f.host.dispatch(UiAction::WorkspaceManager { command: layer_ui::WorkspaceCommand::Switch { id: ws_b.clone() } }).unwrap();
+    f.host.dispatch(stale_reset.clone()).unwrap();
+    let _ = f.controller.tick(&mut f.host.session, f.backend.now.get());
+    assert!(f.controller.view.busy);
+    release_switch.try_send(()).unwrap();
+    f.pump();
+    assert_eq!(f.controller.view.id.as_deref(), Some(ws_b.as_str()));
+    assert!(f.controller.view.prompt.is_none());
+    assert!(f.controller.view.error.is_none());
+
+    move_first_panel(&mut f);
+    let b_layout = f.host.session.state().workspace.layout.clone();
+
+    for (label, stale_action) in [
+        ("reset_layout", stale_reset),
+        ("layout_history", stale_history),
+        ("save_toolbar", stale_save_toolbar),
+        ("new_toolbar", stale_new_toolbar),
+    ] {
+        f.host.dispatch(stale_action).unwrap();
+        f.pump();
+        assert!(f.controller.view.prompt.is_none(), "stale {label} from workspace A must not open a prompt on workspace B");
+        assert!(f.controller.view.page.is_none(), "stale {label} from workspace A must not open a manager page on workspace B");
+        assert!(f.controller.view.error.is_none(), "stale {label} must drop silently without error");
+        assert_eq!(f.host.session.state().workspace.layout, b_layout, "stale {label} must not preview or alter workspace B's layout");
+    }
 }

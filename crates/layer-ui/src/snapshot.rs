@@ -398,7 +398,7 @@ impl UiSnapshot {
         use crate::ContextTarget as T;
         let settings = &self.settings;
         let scope = crate::customization::MenuScope {
-            header_editing: self.customization.header_editing, managed: self.layout.workspace_id.is_some(),
+            header_editing: self.customization.header_editing, managed_workspace: self.layout.workspace_id.as_deref(),
             settings: &settings.settings, platform: settings.platform, localization: &settings.localization,
             phone_preset: self.layout.phone.preset,
         };

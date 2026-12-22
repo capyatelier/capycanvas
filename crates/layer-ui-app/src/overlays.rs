@@ -594,7 +594,7 @@ pub(crate) fn dialog_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &ctk::RoutedHit<L
     -> Option<ctk::DirectionalClaim<crate::scene::CapyComponent>> {
     if !ctk::DirectSwipe::<()>::accepts_source(ev.source) || leaf.owner != ComponentKey::Popups { return None; }
     let state = ctx.state();
-    let open_dialog = state.snapshot.as_deref().filter(|snap| snap.progress.is_none()).and_then(OpenDialog::of)?;
+    let open_dialog = ctx.snapshot().filter(|snap| snap.progress.is_none()).and_then(OpenDialog::of)?;
     if ctx.layout().resolved.as_ref().is_some_and(|r| r.phone.is_some())
         && matches!(open_dialog, OpenDialog::Refine(_) | OpenDialog::Separation(_) | OpenDialog::Simplify(_))
     {
@@ -620,15 +620,14 @@ pub(crate) fn dialog_swipe_claim(ctx: &CapyEventCtx<'_>, leaf: &ctk::RoutedHit<L
 }
 
 fn swipe_pointer(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppIntent> {
-    let state = ctx.state_mut();
-    let reduced = state.motion.reduced_motion();
-    match state.dialogs.swipe_pointer(ev, reduced) {
+    let reduced = ctx.state().motion.reduced_motion();
+    match ctx.state_mut().dialogs.swipe_pointer(ev, reduced) {
         ctk::SwipeStep::Ignored => Update::ignored(),
         ctk::SwipeStep::Held => Update::consumed().with_capture(),
         ctk::SwipeStep::Moved => Update::consumed().with_rebuild(),
         ctk::SwipeStep::Released { index, .. } => {
             let far = index > 0;
-            let action = far.then(|| state.snapshot.as_deref().and_then(OpenDialog::of).and_then(|dialog| dialog.swipe(single_pane(state)))).flatten();
+            let action = far.then(|| ctx.snapshot().and_then(OpenDialog::of).and_then(|dialog| dialog.swipe(single_pane_in(ctx)))).flatten();
             action.map_or_else(Update::consumed, |(_, action)| Update::intent(AppIntent::from(action))).with_release().with_rebuild()
         }
         ctk::SwipeStep::Cancelled => Update::consumed().with_release().with_rebuild(),
@@ -653,7 +652,7 @@ pub(crate) fn handle_popups_pointer(
     if selection.consumed { return selection; }
     let press = hit.and_then(|h| {
         let part = ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten()?;
-        let dialog = ctx.state().snapshot.as_deref().and_then(OpenDialog::of);
+        let dialog = ctx.snapshot().and_then(OpenDialog::of);
         let slider = dialog.and_then(|dialog| dialog.slider(part.item)).map(|(numeric, value)| (numeric.clone(), value));
         Some((part, ctx.rect_of(h)?, slider, reorder_rows(ctx, part)))
     });
@@ -670,7 +669,7 @@ pub(crate) fn handle_popups_pointer(
 }
 
 fn reorder_rows(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>) -> Option<(Vec<(usize, Rect)>, usize)> {
-    let count = ctx.state().snapshot.as_deref().and_then(OpenDialog::of)?.reorderable(part.item)?;
+    let count = ctx.snapshot().and_then(OpenDialog::of)?.reorderable(part.item)?;
     let mut rows: Vec<_> = ctx.hits().iter().filter_map(|(rect, hit)| ctx.parts().with_overlay(*hit, |p| match p {
         OverlayPart::Form(FormPart { item, target: FormTarget::Option(row) }) if *item == part.item => Some((*row, *rect)),
         _ => None,
@@ -682,7 +681,7 @@ fn reorder_rows(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>) -> Option<(V
 
 pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {
     let state = ctx.state();
-    let dialog = state.snapshot.as_deref().filter(|s| s.progress.is_none()).and_then(OpenDialog::of);
+    let dialog = ctx.snapshot().filter(|s| s.progress.is_none()).and_then(OpenDialog::of);
     let action = |action: Option<UiAction>| action.map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action)));
     update.flat_map(|event| match (event, &dialog) {
         (FormEvent::Press(node), _) => overlay_click(ctx, node).unwrap_or_else(Update::consumed),
@@ -692,7 +691,7 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
         (FormEvent::Text(item, event), Some(dialog)) => action(dialog.commit(item, &event, &state.dialogs)),
         (FormEvent::Number(item, value), Some(dialog)) => action(dialog.number(item, value)),
         (FormEvent::Reorder { from, to, .. }, Some(dialog)) => action(dialog.reorder(from, to)),
-        (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane(state), focused)),
+        (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane_in(ctx), focused)),
         (FormEvent::Contact { item, phase, point, start, rect, .. }, Some(dialog)) => action(dialog.contact(item, phase, point, start, rect)),
         (FormEvent::Slide(item, _, value), Some(dialog)) => action(dialog.number(item, f64::from(value))),
         (FormEvent::Scrub { item, phase, pixels, modifiers }, Some(dialog)) => action(dialog.scrub(item, phase, pixels, modifiers)),
@@ -718,6 +717,10 @@ fn single_pane(state: &HostState) -> bool {
     presentation(state.snapshot.as_deref(), state.layout.resolved.as_deref(), state.last_viewport, DialogRole::Editor).single_pane()
 }
 
+fn single_pane_in(ctx: &CapyEventCtx<'_>) -> bool {
+    presentation(ctx.snapshot(), ctx.hit_layout().resolved.as_deref(), ctx.state().last_viewport, DialogRole::Editor).single_pane()
+}
+
 fn alert_prompt(state: &HostState) -> Option<AlertPrompt> {
     AlertPrompt::top(state.pending_close_confirm().map(|(id, heading)| (id, heading.to_owned())), state.workspace_close_recovery_open, state.session_recovery.clone())
 }
@@ -736,11 +739,11 @@ fn alert_update(state: &HostState, part: Option<OverlayPart>) -> Update<AppInten
 
 fn dialog_part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit) -> Update<AppIntent> {
     let state = ctx.state();
-    let Some(dialog) = state.snapshot.as_deref().and_then(OpenDialog::of) else { return Update::consumed() };
+    let Some(snapshot) = ctx.snapshot() else { return Update::consumed() };
+    let Some(dialog) = OpenDialog::of(snapshot) else { return Update::consumed() };
     let node = OverlayPart::Form(part).node();
     if let Some(step) = state.dialogs.step(part) { return form_update(ctx, Update::intent(step)); }
-    let Some(snapshot) = state.snapshot.as_deref() else { return Update::consumed() };
-    let update = match dialog.activate(part, single_pane(state), &state.dialogs, (&snapshot.saved_profiles, &snapshot.settings.localization)) {
+    let update = match dialog.activate(part, single_pane_in(ctx), &state.dialogs, (&snapshot.saved_profiles, &snapshot.settings.localization)) {
         Some(Activation::Action(action)) => Update::intent(AppIntent::from(action)),
         Some(Activation::Effect(effect)) => Update::consumed().with_effect(effect),
         Some(Activation::Copy { text, target }) => Update::intent(AppIntent::Copy { text, target }),
@@ -782,10 +785,10 @@ fn popup_part_update(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) 
         return canvas_part_intent(ctx, part, hit).map_or_else(Update::consumed, Update::intent);
     }
     if let P::Form(form) = part { return dialog_part_update(ctx, *form, hit); }
-    if *part == P::DialogScrim && let Some(action) = state.snapshot.as_deref().and_then(OpenDialog::of).and_then(|dialog| dialog.dismiss_sheet()) {
+    if *part == P::DialogScrim && let Some(action) = ctx.snapshot().and_then(OpenDialog::of).and_then(|dialog| dialog.dismiss_sheet()) {
         return Update::intent(AppIntent::from(action));
     }
-    if state.snapshot.as_deref().is_some_and(modal_open) { return Update::consumed(); }
+    if ctx.snapshot().is_some_and(modal_open) { return Update::consumed(); }
     if matches!(part, P::NoticeAction { .. }) {
         return canvas_part_intent(ctx, part, hit).map_or_else(Update::consumed, Update::intent);
     }
@@ -816,9 +819,9 @@ pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Upda
 }
 
 fn modal_key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Option<Update<AppIntent>> {
-    if ctx.state().snapshot.as_deref().is_some_and(key_capture) { return Some(Update::ignored()); }
+    if ctx.snapshot().is_some_and(key_capture) { return Some(Update::ignored()); }
     let focused = ctx.focused();
-    ctx.state().snapshot.as_deref().is_some_and(modal_open).then(|| {
+    ctx.snapshot().is_some_and(modal_open).then(|| {
         if ctk::text_edit::context_menu_key(key) && let Some((node, hit)) = focused.and_then(|node| Some((node, overlay_hit(ctx, node)?))) && let Some(update) = ctx.show_context_hit(hit, node) { return update; }
         let surface = focused.and_then(|node| ctx.hits().iter().find_map(|(_, hit)| ctx.parts().with_overlay(*hit, |part| match part {
             OverlayPart::Form(form) if form.target == FormTarget::Surface && part.node() == Some(node) => Some(form.item),

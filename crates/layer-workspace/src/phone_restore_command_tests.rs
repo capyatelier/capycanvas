@@ -21,7 +21,7 @@ fn phone_restore_is_undone_by_the_command_named_in_its_confirmation() {
     let wire = serde_json::to_value(&f.controller.view).unwrap()["prompt"].clone();
     assert_eq!(wire["dialog"]["role"], "alert");
     assert_eq!(wire["dialog"]["modal"], true);
-    f.input(serde_json::json!({ "type": "submit", "name": "" }));
+    f.input(serde_json::json!({ "type": "submit", "prompt": f.controller.view.prompt_id, "name": "" }));
     assert_ne!(&restored, before.history.layout());
     assert_eq!(layer_ui::durable_layout(&f.host.session.state().workspace.layout), restored);
     let undo = f.host.session.workspace_menu().sections.into_iter().flatten().find(|item|
@@ -85,7 +85,7 @@ fn restore_prompt_keeps_its_opening_scope_across_resize_and_language_change() {
         let opposite_scope = f.controller.manager.form_prompt_for_scope(&action, Some(&current.metadata), !phone).unwrap();
         assert_eq!(prompt.message, original_scope.message);
         assert_ne!(prompt.message, opposite_scope.message);
-        f.input(serde_json::json!({ "type": "submit", "name": "" }));
+        f.input(serde_json::json!({ "type": "submit", "prompt": f.controller.view.prompt_id, "name": "" }));
         assert_eq!(layer_ui::durable_layout(&f.host.session.state().workspace.layout), expected, "resizing does not retarget the confirmed restore");
         f.action(serde_json::to_value(UiAction::Invoke { command: CommandId::UndoWorkspace }).unwrap());
         assert_eq!(&layer_ui::durable_layout(&f.host.session.state().workspace.layout), before.history.layout());

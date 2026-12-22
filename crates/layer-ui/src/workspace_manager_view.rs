@@ -216,6 +216,7 @@ pub struct WorkspaceView {
     #[serde(serialize_with = "serialize_prompt")]
     pub prompt: Option<ManagerPrompt>,
     pub prompt_action: Option<ManagerAction>,
+    pub prompt_id: u64,
     pub error: Option<String>,
     pub interrupted: usize,
     pub focus_window: Option<FocusTarget>,
@@ -291,8 +292,15 @@ impl WorkspaceView {
     pub fn presented(&self) -> bool { self.dialog_open() || self.status.is_some() }
     pub fn row_menu(&self, index: usize, localization: &Localizer) -> Option<ContextMenu> {
         let row = self.rows.get(index)?;
+        let workspace = self.id.as_ref()?;
         let options = row.options.iter().map(|button| {
-            let mut item = ContextMenuItem::command(button.label.clone(), input_action(WorkspaceInput::Action { action: button.action.clone() }));
+            let mut item = ContextMenuItem::command(
+                button.label.clone(),
+                input_action(WorkspaceInput::Action {
+                    workspace: workspace.clone(),
+                    action: button.action.clone(),
+                }),
+            );
             item.enabled = button.enabled;
             item
         }).collect();
@@ -336,19 +344,28 @@ pub enum WorkspaceInput {
     Search {
         query: String,
     },
-    Cancel,
+    Cancel {
+        prompt: u64,
+    },
     Dismiss,
-    Confirm,
+    Confirm {
+        workspace: String,
+        page: ManagerPage,
+        id: String,
+    },
     Form {
         action: ManagerAction,
     },
     Action {
+        workspace: String,
         action: ManagerAction,
     },
     Choose {
+        prompt: u64,
         choice: String,
     },
     Submit {
+        prompt: u64,
         #[serde(default)]
         name: String,
         #[serde(default)]

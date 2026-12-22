@@ -9,13 +9,13 @@ pub enum WorkspaceCommand {
     Manage,
     New,
     ResetBrushes,
-    ResetLayout,
-    LayoutHistory,
+    ResetLayout { workspace: String },
+    LayoutHistory { workspace: String },
     Switch { id: String },
     ShowInSwitcher { id: String, visible: bool },
     ManageToolbars,
-    SaveToolbar { panel: Panel },
-    NewToolbar { group: Option<u32> },
+    SaveToolbar { workspace: String, panel: Panel },
+    NewToolbar { workspace: String, group: Option<u32> },
     ReadLayout,
     BrushLibraryOp { op: Box<crate::BrushLibraryOp> },
     Input { input: crate::WorkspaceInput },
@@ -37,11 +37,33 @@ pub struct ManagedWorkspace {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub switcher_phone_grids: std::collections::BTreeMap<String, crate::PhoneGridLayout>,
 }
+impl WorkspaceCommand {
+    pub fn target_workspace(&self) -> Option<&str> {
+        match self {
+            Self::ResetLayout { workspace }
+            | Self::LayoutHistory { workspace }
+            | Self::SaveToolbar { workspace, .. }
+            | Self::NewToolbar { workspace, .. } => Some(workspace.as_str()),
+            Self::Manage
+            | Self::New
+            | Self::ResetBrushes
+            | Self::Switch { .. }
+            | Self::ShowInSwitcher { .. }
+            | Self::ManageToolbars
+            | Self::ReadLayout
+            | Self::BrushLibraryOp { .. }
+            | Self::Input { .. } => None,
+        }
+    }
+}
 impl ManagedWorkspace {
     pub(crate) fn waits_for_idle(&self, command: &WorkspaceCommand) -> bool {
         match command {
             WorkspaceCommand::Switch { id } => *id != self.id,
-            WorkspaceCommand::New | WorkspaceCommand::ResetBrushes | WorkspaceCommand::ResetLayout | WorkspaceCommand::LayoutHistory => true,
+            WorkspaceCommand::New
+            | WorkspaceCommand::ResetBrushes
+            | WorkspaceCommand::ResetLayout { .. }
+            | WorkspaceCommand::LayoutHistory { .. } => true,
             _ => false,
         }
     }
@@ -83,10 +105,14 @@ impl ManagedWorkspace {
                     command(&localizer.text(MessageId::WORKSPACE_ACTION_MANAGE_WORKSPACES), WorkspaceCommand::Manage, true),
                 ],
                 vec![
-                    command(&localizer.text(MessageId::WORKSPACE_ACTION_LAYOUT_HISTORY), WorkspaceCommand::LayoutHistory, true),
+                    command(
+                        &localizer.text(MessageId::WORKSPACE_ACTION_LAYOUT_HISTORY),
+                        WorkspaceCommand::LayoutHistory { workspace: self.id.clone() },
+                        true,
+                    ),
                     command(
                         &localizer.text(MessageId::WORKSPACE_ACTION_RESTORE_STARTING_LAYOUT),
-                        WorkspaceCommand::ResetLayout,
+                        WorkspaceCommand::ResetLayout { workspace: self.id.clone() },
                         can_reset,
                     ),
                 ],
@@ -149,8 +175,8 @@ mod tests {
         let actions = [
             (1, 0, MessageId::WORKSPACE_ACTION_NEW_WORKSPACE, WorkspaceCommand::New),
             (1, 1, MessageId::WORKSPACE_ACTION_MANAGE_WORKSPACES, WorkspaceCommand::Manage),
-            (2, 0, MessageId::WORKSPACE_ACTION_LAYOUT_HISTORY, WorkspaceCommand::LayoutHistory),
-            (2, 1, MessageId::WORKSPACE_ACTION_RESTORE_STARTING_LAYOUT, WorkspaceCommand::ResetLayout),
+            (2, 0, MessageId::WORKSPACE_ACTION_LAYOUT_HISTORY, WorkspaceCommand::LayoutHistory { workspace: "current".into() }),
+            (2, 1, MessageId::WORKSPACE_ACTION_RESTORE_STARTING_LAYOUT, WorkspaceCommand::ResetLayout { workspace: "current".into() }),
             (3, 0, MessageId::WORKSPACE_ACTION_RESET_ALL_BRUSHES, WorkspaceCommand::ResetBrushes),
         ];
         for (section, row, label, command) in actions {

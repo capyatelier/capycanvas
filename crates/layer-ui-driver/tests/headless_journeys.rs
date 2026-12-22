@@ -1872,7 +1872,8 @@ fn workspace_manager_opens_creates_a_named_workspace_and_closes() {
     let rows = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().workspace_manager.as_ref().unwrap().rows.len();
     app.dispatch(workspace_input_action(WorkspaceInput::Form { action: ManagerAction::New })).unwrap();
     assert!(settled(&|view| view.is_some_and(|v| v.prompt.as_ref().is_some_and(|p| p.name.is_some()))), "New opens the name prompt");
-    app.dispatch(workspace_input_action(WorkspaceInput::Submit { name: "Harbor Inks".into(), description: Some(String::new()), choice: None })).unwrap();
+    let prompt = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().workspace_manager.as_ref().unwrap().prompt_id;
+    app.dispatch(workspace_input_action(WorkspaceInput::Submit { prompt, name: "Harbor Inks".into(), description: Some(String::new()), choice: None })).unwrap();
     assert!(settled(&|view| view.is_some_and(|v| v.prompt.is_none() && !v.busy && v.rows.len() == rows + 1 && v.name == "Harbor Inks")),
         "the named workspace is created, switched to and listed");
     app.dispatch(workspace_input_action(WorkspaceInput::Dismiss)).unwrap();

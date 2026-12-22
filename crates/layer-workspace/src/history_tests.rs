@@ -317,7 +317,12 @@ fn layout_history_lists_without_bodies_and_restores_one(backend: impl Backend) {
     assert!(window.controller.view.error.is_none(), "{:?}", window.controller.view.error);
     assert_eq!(window.extent(), PREVIOUS, "the selected revision previews");
     assert_eq!(window.host.session.capture_workspace().unwrap().history.head.generation, REVISIONS - 1);
-    window.input(serde_json::json!({"type":"confirm"}));
+    window.input(serde_json::json!({
+        "type": "confirm",
+        "workspace": window.controller.view.id.clone().unwrap(),
+        "page": "history",
+        "id": "r7",
+    }));
     assert!(window.controller.view.page.is_none());
     assert_eq!(window.extent(), PREVIOUS);
     let capture = window.host.session.capture_workspace().unwrap();

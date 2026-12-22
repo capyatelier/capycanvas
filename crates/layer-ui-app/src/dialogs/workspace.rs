@@ -28,6 +28,7 @@ fn name_valid(view: &WorkspaceView, fields: &FormHost<D>) -> bool {
 
 fn submit(view: &WorkspaceView, fields: &FormHost<D>) -> Option<UiAction> {
     (name_valid(view, fields) && !view.busy).then(|| input(WorkspaceInput::Submit {
+        prompt: view.prompt_id,
         name: draft(fields, name_field(view)).trim().to_owned(),
         description: (!inline_rename(view)).then(|| draft(fields, D::PromptDescription)),
         choice: view.prompt.as_ref().and_then(|prompt| prompt.selected.clone()),
@@ -53,7 +54,7 @@ pub(super) fn prompt<'a>(
         class: CapyDialog::Manager, name: &prompt.title, title: &prompt.title, subtitle: None, intent, natural: layer_ui::WORKSPACE_MANAGER_DIALOG_SIZE, presentation,
         start: header.start.map(button), end: header.end.map(button), footer: Default::default(), height: Default::default(), side: None, form: prompt_form(view, fields), style: FormStyle::Sheet,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::WorkspacePrompt.key()), slider_key: PropertyTarget::FormSlider, scrollbars,
-        page: ctk::DialogPage { key: ctk::hash_key(("workspace-prompt", &prompt.title)), direction: std::cmp::Ordering::Equal,
+        page: ctk::DialogPage { key: ctk::hash_key(("workspace-prompt", view.prompt_id)), direction: std::cmp::Ordering::Equal,
             transform: pool.id_for(PropertyTarget::DialogPage(layer)) }, stack: None,
     })
 }
@@ -63,9 +64,12 @@ fn selected_delete(view: &WorkspaceView) -> Option<&ManagerAction> {
         .options.iter().find(|button| button.enabled && matches!(button.action, ManagerAction::Delete(_))).map(|button| &button.action)
 }
 
-fn actions_menu<'b>(title: &str, buttons: impl IntoIterator<Item = &'b layer_ui::ManagerButton>) -> Activation {
+fn actions_menu<'b>(workspace: &str, title: &str, buttons: impl IntoIterator<Item = &'b layer_ui::ManagerButton>) -> Activation {
     let items = buttons.into_iter().map(|button| {
-        let mut item = ContextMenuItem::command(button.label.clone(), input(WorkspaceInput::Action { action: button.action.clone() }));
+        let mut item = ContextMenuItem::command(
+            button.label.clone(),
+            input(WorkspaceInput::Action { workspace: workspace.to_owned(), action: button.action.clone() }),
+        );
         item.enabled = button.enabled;
         item
     }).collect();
@@ -97,7 +101,7 @@ fn renamed_row(view: &WorkspaceView) -> Option<&str> {
 }
 
 pub(super) fn escape(view: &WorkspaceView, single_pane: bool, focused: Option<(D, String)>) -> UiAction {
-    if view.prompt.is_some() { return input(WorkspaceInput::Cancel); }
+    if view.prompt.is_some() { return input(WorkspaceInput::Cancel { prompt: view.prompt_id }); }
     let search = focused.filter(|(item, _)| *item == D::WorkspaceSearch).map(|(_, text)| text);
     input(match layer_ui::dialog_escape(subpage(view, single_pane), search.is_some(), search.is_some_and(|text| !text.is_empty())) {
         DialogEscape::ClearSearch => WorkspaceInput::Search { query: String::new() },
@@ -109,7 +113,14 @@ pub(super) fn escape(view: &WorkspaceView, single_pane: bool, focused: Option<(D
 pub(super) fn header(view: &WorkspaceView, action: DialogHeaderAction) -> Option<UiAction> {
     match action {
         DialogHeaderAction::Back => Some(input(WorkspaceInput::PageList)),
-        DialogHeaderAction::Primary => view.enabled.then(|| input(WorkspaceInput::Confirm)),
+        DialogHeaderAction::Primary => view.enabled
+            .then(|| view.id.as_ref().zip(view.page).zip(view.selected.as_ref()))
+            .flatten()
+            .map(|((workspace, page), id)| input(WorkspaceInput::Confirm {
+                workspace: workspace.clone(),
+                page,
+                id: id.clone(),
+            })),
         DialogHeaderAction::Cancel | DialogHeaderAction::Close => Some(input(WorkspaceInput::Dismiss)),
     }
 }
@@ -117,7 +128,7 @@ pub(super) fn header(view: &WorkspaceView, action: DialogHeaderAction) -> Option
 fn prompt_header(view: &WorkspaceView, action: DialogHeaderAction, fields: &FormHost<D>) -> Option<UiAction> {
     match action {
         DialogHeaderAction::Primary => submit(view, fields),
-        _ => Some(input(WorkspaceInput::Cancel)),
+        _ => Some(input(WorkspaceInput::Cancel { prompt: view.prompt_id })),
     }
 }
 
@@ -159,19 +170,22 @@ pub(super) fn activate(view: &WorkspaceView, part: FormPart<D>, single_pane: boo
         (D::WorkspaceTabs, FormTarget::Option(index)) => action(WorkspaceInput::Open { page: *ManagerCopy::TOOLBAR_PAGES.get(index)? }),
         (D::WorkspaceActions, FormTarget::Option(0)) => action(WorkspaceInput::Form { action: ManagerAction::New }),
         (D::NewToolbar, _) => action(WorkspaceInput::Form { action: ManagerAction::NewToolbar(None) }),
-        (D::WorkspaceActions, FormTarget::Option(1)) => action(WorkspaceInput::Action { action: selected_delete(view)?.clone() }),
+        (D::WorkspaceActions, FormTarget::Option(1)) => action(WorkspaceInput::Action {
+            workspace: view.id.clone()?,
+            action: selected_delete(view)?.clone(),
+        }),
         (D::DetailAction(index), _) => {
             let button = view.details.as_ref()?.actions.get(usize::from(index)).filter(|button| button.enabled && !view.busy)?;
-            action(WorkspaceInput::Action { action: button.action.clone() })
+            action(WorkspaceInput::Action { workspace: view.id.clone()?, action: button.action.clone() })
         }
         (D::DetailMore, _) => {
             let details = view.details.as_ref()?;
-            Some(actions_menu(&view.copy.more, details.actions.iter().filter(|button| !button.primary)))
+            Some(actions_menu(view.id.as_deref()?, &view.copy.more, details.actions.iter().filter(|button| !button.primary)))
         }
         (D::PromptChoice, _) => {
             let prompt = view.prompt.as_ref()?;
             let items = prompt.choices.iter().map(|choice| ContextMenuItem::command(choice.label.clone(),
-                input(WorkspaceInput::Choose { choice: choice.id.clone() })).radio(prompt.selected.as_ref() == Some(&choice.id))).collect();
+                input(WorkspaceInput::Choose { prompt: view.prompt_id, choice: choice.id.clone() })).radio(prompt.selected.as_ref() == Some(&choice.id))).collect();
             Some(Activation::Menu(ContextMenu { title: prompt.choice_label.clone().unwrap_or_default(), sections: vec![items] }))
         }
         _ => None,
@@ -192,7 +206,8 @@ pub(super) fn commit(view: &WorkspaceView, item: D, event: &TextFieldEvent, fiel
     match (item, event) {
         (D::WorkspaceSearch, TextFieldEvent::Edited(query)) => Some(input(WorkspaceInput::Search { query: query.clone() })),
         (D::PromptName | D::PromptDescription | D::RowName, TextFieldEvent::Submitted(_)) => submit(view, fields),
-        (D::RowName, TextFieldEvent::Blurred(_)) if inline_rename(view) => submit(view, fields).or_else(|| Some(input(WorkspaceInput::Cancel))),
+        (D::RowName, TextFieldEvent::Blurred(_)) if inline_rename(view) => submit(view, fields)
+            .or_else(|| Some(input(WorkspaceInput::Cancel { prompt: view.prompt_id }))),
         _ => None,
     }
 }
@@ -326,7 +341,7 @@ mod tests {
 
     fn manager(loc: &Localizer) -> WorkspaceView {
         WorkspaceView {
-            ready: true, page: Some(ManagerPage::Workspaces), dialog: Some(ManagerPage::Workspaces.dialog()), title: "Workspaces".into(),
+            ready: true, id: Some("painter".into()), page: Some(ManagerPage::Workspaces), dialog: Some(ManagerPage::Workspaces.dialog()), title: "Workspaces".into(),
             rows: vec![workspace_row(loc, "painter", "Painter", true), workspace_row(loc, "photo", "Photo", false)],
             order: vec!["painter".into(), "photo".into()], selected: Some("photo".into()), primary: "Switch".into(), enabled: true,
             copy: ManagerCopy::new(loc), ..Default::default()
@@ -406,9 +421,12 @@ mod tests {
             dialog.rect(D::WorkspaceRows, FormTarget::Option(1)), dialog.rect(D::Header(DialogHeaderAction::Close), FormTarget::Activate));
         assert!(switch.y > rows.max_y() && close.max_y() < rows.y, "like GTK, Cancel and Switch sit in a footer and the header keeps only the close button");
         assert!(dialog.hit(D::Header(DialogHeaderAction::Cancel), FormTarget::Activate).is_some_and(|cancel| cancel.x < switch.x && cancel.y == switch.y));
-        assert_eq!(inputs(dialog.click(D::Header(DialogHeaderAction::Primary), FormTarget::Activate)), [WorkspaceInput::Confirm]);
+        assert_eq!(
+            inputs(dialog.click(D::Header(DialogHeaderAction::Primary), FormTarget::Activate)),
+            [WorkspaceInput::Confirm { workspace: "painter".into(), page: ManagerPage::Workspaces, id: "photo".into() }]
+        );
         assert_eq!(inputs(dialog.click(D::WorkspaceActions, FormTarget::Option(1))),
-            [WorkspaceInput::Action { action: ManagerAction::Delete("photo".into()) }]);
+            [WorkspaceInput::Action { workspace: "painter".into(), action: ManagerAction::Delete("photo".into()) }]);
         dialog.show(|view| view.switcher_busy = true);
         assert!(dialog.hit(D::WorkspaceRows, FormTarget::Toggle(1)).is_none(), "a pending switcher edit holds the pins");
 
@@ -513,6 +531,7 @@ mod tests {
         prompt.name = Some("Photo".into());
         view.prompt = Some(prompt);
         view.prompt_action = Some(ManagerAction::Rename("photo".into()));
+        view.prompt_id = 7;
         let mut dialog = Mounted::new(view);
         assert!(dialog.hit(D::PromptHeader(DialogHeaderAction::Primary), FormTarget::Activate).is_none(), "no alert covers the list");
         assert!(dialog.hit(D::RowName, FormTarget::Field).is_some(), "the renamed row hosts the name field");
@@ -520,8 +539,8 @@ mod tests {
             modifiers: KeyModifiers::default() }, dialog.t + 5).into_ui_actions().collect());
         for c in "Inks".chars() { assert!(key(&mut dialog, c as u32, &c.to_string()).is_empty(), "typing replaces the selected name in the row field"); }
         assert_eq!(key(&mut dialog, ctk::text_edit::KEYSYM_RETURN, ""),
-            [WorkspaceInput::Submit { name: "Inks".into(), description: None, choice: None }]);
-        assert_eq!(key(&mut dialog, ctk::text_edit::KEYSYM_ESCAPE, ""), [WorkspaceInput::Cancel]);
+            [WorkspaceInput::Submit { prompt: 7, name: "Inks".into(), description: None, choice: None }]);
+        assert_eq!(key(&mut dialog, ctk::text_edit::KEYSYM_ESCAPE, ""), [WorkspaceInput::Cancel { prompt: 7 }]);
     }
 
     #[test]
@@ -532,6 +551,7 @@ mod tests {
         prompt.name = Some(String::new());
         view.prompt = Some(prompt);
         view.prompt_action = Some(ManagerAction::New);
+        view.prompt_id = 9;
         let mut dialog = Mounted::new(view);
         assert!(dialog.hit(D::Header(DialogHeaderAction::Cancel), FormTarget::Activate).is_some(), "the manager stays painted under its prompt");
         assert!(dialog.click(D::PromptHeader(DialogHeaderAction::Primary), FormTarget::Activate).is_empty(), "an empty name cannot be saved");
@@ -541,7 +561,72 @@ mod tests {
         assert!(typed.is_empty(), "the draft stays in the field");
         dialog.show(|view| view.prompt.as_mut().unwrap().title = "New Workspace".into());
         assert_eq!(inputs(dialog.click(D::PromptHeader(DialogHeaderAction::Primary), FormTarget::Activate)),
-            [WorkspaceInput::Submit { name: "Inks".into(), description: Some(String::new()), choice: None }]);
-        assert_eq!(inputs(dialog.click(D::PromptHeader(DialogHeaderAction::Cancel), FormTarget::Activate)), [WorkspaceInput::Cancel]);
+            [WorkspaceInput::Submit { prompt: 9, name: "Inks".into(), description: Some(String::new()), choice: None }]);
+        assert_eq!(inputs(dialog.click(D::PromptHeader(DialogHeaderAction::Cancel), FormTarget::Activate)), [WorkspaceInput::Cancel { prompt: 9 }]);
+    }
+
+    #[test]
+    fn unpresented_workspace_dialog_update_cannot_retarget_presented_prompt_or_confirm_clicks() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let mut view = manager(&loc);
+        let mut rename_prompt = ManagerPrompt::confirm("New Workspace", "", "Create");
+        rename_prompt.name = Some("Inks".into());
+        view.prompt = Some(rename_prompt);
+        view.prompt_action = Some(ManagerAction::New);
+        view.prompt_id = 11;
+        let mut dialog = Mounted::new(view);
+        let confirm_rect = dialog.rect(D::PromptHeader(DialogHeaderAction::Primary), FormTarget::Activate);
+        let center = [confirm_rect.x + confirm_rect.width * 0.5, confirm_rect.y + confirm_rect.height * 0.5];
+
+        let next = Arc::make_mut(dialog.snap.workspace_manager.as_mut().unwrap());
+        next.prompt = Some(ManagerPrompt::confirm("Delete Keep B?", "", "Delete"));
+        next.prompt_action = Some(ManagerAction::Delete("keep-b".into()));
+        next.prompt_id = 12;
+        dialog.t += 1_000_000;
+        dialog.host.update_snapshot(Arc::new(dialog.snap.clone()), dialog.t);
+
+        dialog.t += 1_000;
+        let mut actions: Vec<_> = dialog.host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, VIEWPORT, dialog.t).into_ui_actions().collect();
+        actions.extend(dialog.host.pointer_event(ContactPhase::Up, PointerButton::Primary, center, VIEWPORT, dialog.t + 1).into_ui_actions());
+        assert!(
+            inputs(actions).is_empty(),
+            "clicking Create on a presented New prompt after an unpresented Delete prompt arrives must not emit Delete's empty-name Submit"
+        );
+
+        let mut delete_a = manager(&loc);
+        delete_a.prompt = Some(ManagerPrompt::confirm("Delete A?", "", "Delete"));
+        delete_a.prompt_action = Some(ManagerAction::Delete("ws-a".into()));
+        delete_a.prompt_id = 21;
+        let mut delete_dialog = Mounted::new(delete_a);
+        let delete_rect = delete_dialog.rect(D::PromptHeader(DialogHeaderAction::Primary), FormTarget::Activate);
+        let delete_pt = [delete_rect.x + delete_rect.width * 0.5, delete_rect.y + delete_rect.height * 0.5];
+        let next = Arc::make_mut(delete_dialog.snap.workspace_manager.as_mut().unwrap());
+        next.prompt = Some(ManagerPrompt::confirm("Delete B?", "", "Delete"));
+        next.prompt_action = Some(ManagerAction::Delete("ws-b".into()));
+        next.prompt_id = 22;
+        delete_dialog.t += 1_000_000;
+        delete_dialog.host.update_snapshot(Arc::new(delete_dialog.snap.clone()), delete_dialog.t);
+        delete_dialog.t += 1_000;
+        let mut actions: Vec<_> = delete_dialog.host.pointer_event(ContactPhase::Down, PointerButton::Primary, delete_pt, VIEWPORT, delete_dialog.t).into_ui_actions().collect();
+        actions.extend(delete_dialog.host.pointer_event(ContactPhase::Up, PointerButton::Primary, delete_pt, VIEWPORT, delete_dialog.t + 1).into_ui_actions());
+        assert_eq!(
+            inputs(actions),
+            [WorkspaceInput::Submit { prompt: 21, name: String::new(), description: Some(String::new()), choice: None }]
+        );
+
+        let mut switch_dialog = Mounted::new(manager(&loc));
+        let switch_rect = switch_dialog.rect(D::Header(DialogHeaderAction::Primary), FormTarget::Activate);
+        let switch_pt = [switch_rect.x + switch_rect.width * 0.5, switch_rect.y + switch_rect.height * 0.5];
+        let next = Arc::make_mut(switch_dialog.snap.workspace_manager.as_mut().unwrap());
+        next.selected = Some("painter".into());
+        switch_dialog.t += 1_000_000;
+        switch_dialog.host.update_snapshot(Arc::new(switch_dialog.snap.clone()), switch_dialog.t);
+        switch_dialog.t += 1_000;
+        let mut actions: Vec<_> = switch_dialog.host.pointer_event(ContactPhase::Down, PointerButton::Primary, switch_pt, VIEWPORT, switch_dialog.t).into_ui_actions().collect();
+        actions.extend(switch_dialog.host.pointer_event(ContactPhase::Up, PointerButton::Primary, switch_pt, VIEWPORT, switch_dialog.t + 1).into_ui_actions());
+        assert_eq!(
+            inputs(actions),
+            [WorkspaceInput::Confirm { workspace: "painter".into(), page: ManagerPage::Workspaces, id: "photo".into() }]
+        );
     }
 }

@@ -220,7 +220,7 @@ pub struct WorkspaceController<S: WorkspaceStore + 'static> {
     incoming: Option<StoredEntity>,
     incoming_renew: Option<Task<StoredEntity>>,
     install: Option<Box<Install>>,
-    queued: Option<WorkspaceInput>,
+    queued: Option<(Option<String>, WorkspaceInput)>,
     brush_ops: VecDeque<Box<layer_ui::BrushLibraryOp>>,
     tools_reload_retry: bool,
     exported_package: Option<ExportedPackage>,
@@ -250,6 +250,7 @@ pub struct WorkspaceController<S: WorkspaceStore + 'static> {
     details_source: Option<StoredEntity>,
     prompt_source: Option<Metadata>,
     prompt_scope: RestoreScope,
+    next_prompt_id: u64,
     routed: UiChange,
     startup: Option<Startup>,
     startup_error: Option<StoreError>,
@@ -380,6 +381,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             details_source: None,
             prompt_source: None,
             prompt_scope: RestoreScope::Desktop,
+            next_prompt_id: 0,
             routed: UiChange::default(),
             startup: None,
             startup_error: None,
@@ -644,6 +646,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
     fn close_prompt(&mut self) {
         self.view.prompt = None;
         self.view.prompt_action = None;
+        self.view.prompt_id = 0;
         self.prompt_source = None;
         self.prompt_scope = RestoreScope::Desktop;
     }
@@ -903,20 +906,58 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         input: WorkspaceInput,
         now: u64,
     ) -> Result<UiChange> {
-        let mut change = self.apply_input(session, input, now)?;
+        self.input_for_workspace(session, None, input, now)
+    }
+    fn input_for_workspace<R: CanvasRenderer>(
+        &mut self,
+        session: &mut UiSession<R>,
+        target_workspace: Option<String>,
+        input: WorkspaceInput,
+        now: u64,
+    ) -> Result<UiChange> {
+        let mut change = self.apply_input(session, target_workspace, input, now)?;
         merge(&mut change, session.set_workspace_attention(self.view.needs_attention()));
         Ok(change)
+    }
+    fn input_is_stale(&self, input: &WorkspaceInput) -> bool {
+        match input {
+            WorkspaceInput::Submit { prompt, .. } => {
+                self.view.prompt.is_none()
+                    || self.view.prompt_id != *prompt
+                    || (!self.quiet && self.task.is_some())
+            }
+            WorkspaceInput::Choose { prompt, .. } | WorkspaceInput::Cancel { prompt } => {
+                self.view.prompt.is_none() || self.view.prompt_id != *prompt
+            }
+            WorkspaceInput::Confirm { workspace, page, id } => {
+                self.view.id.as_deref() != Some(workspace.as_str())
+                    || self.view.page != Some(*page)
+                    || self.view.selected.as_deref() != Some(id.as_str())
+            }
+            WorkspaceInput::Action { workspace, action } => {
+                self.view.id.as_deref() != Some(workspace.as_str())
+                    || self.view.page.is_none()
+                    || !self.offered(action)
+            }
+            _ => false,
+        }
     }
     fn apply_input<R: CanvasRenderer>(
         &mut self,
         session: &mut UiSession<R>,
+        target_workspace: Option<String>,
         input: WorkspaceInput,
         now: u64,
     ) -> Result<UiChange> {
+        if target_workspace.as_deref().is_some_and(|workspace| self.manager.active_id().as_deref() != Some(workspace))
+            || self.input_is_stale(&input)
+        {
+            return Ok(UiChange::default());
+        }
         if self.renaming_workspace() && self.task.is_none()
             && matches!(input, WorkspaceInput::Open { .. } | WorkspaceInput::Form { .. }
                 | WorkspaceInput::Action { .. } | WorkspaceInput::Switch { .. }
-                | WorkspaceInput::Confirm | WorkspaceInput::Import { .. })
+                | WorkspaceInput::Confirm { .. } | WorkspaceInput::Import { .. })
         {
             return Ok(if matches!(input, WorkspaceInput::Switch { .. }) {
                 session.refuse_phone_workspace_switch()
@@ -932,7 +973,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 .as_ref()
                 .is_some_and(|action| *action != ManagerAction::SaveAsNew)
         {
-            return self.apply_input(session, WorkspaceInput::Retry, now);
+            return self.apply_input(session, None, WorkspaceInput::Retry, now);
         }
         if !matches!(
             input,
@@ -946,7 +987,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         ) && (self.view.ready || !matches!(input, WorkspaceInput::Close))
         {
             self.clear_error();
-            if matches!(input, WorkspaceInput::Cancel | WorkspaceInput::Dismiss)
+            if matches!(input, WorkspaceInput::Cancel { .. } | WorkspaceInput::Dismiss)
                 && let Some(error) = self.manager.error()
             {
                 self.set_error(error);
@@ -974,7 +1015,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             },
             WorkspaceInput::OpenDetails => { self.view.details_requested=self.view.page.is_some_and(ManagerPage::toolbar); }
             WorkspaceInput::PageList => { self.view.details_requested=false; }
-            WorkspaceInput::Choose { choice } => {
+            WorkspaceInput::Choose { choice, .. } => {
                 if let Some(prompt) = self.view.prompt.as_mut().filter(|prompt| prompt.choices.iter().any(|c| c.id == choice)) {
                     prompt.selected = Some(choice);
                 }
@@ -993,9 +1034,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     }
                 }
             }
-            WorkspaceInput::Cancel | WorkspaceInput::Dismiss => {
-                let queued_switch = matches!(self.queued.take(), Some(WorkspaceInput::Switch { .. }));
-                if matches!(input, WorkspaceInput::Dismiss) || self.view.prompt.is_none() {
+            WorkspaceInput::Cancel { .. } | WorkspaceInput::Dismiss => {
+                let queued_switch = matches!(self.queued.take(), Some((_, WorkspaceInput::Switch { .. })));
+                if matches!(input, WorkspaceInput::Dismiss) {
                     change = self.dismiss(session);
                 } else {
                     let keep_preview = self.workspace_metadata_prompt();
@@ -1020,7 +1061,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 }
                 self.terminating |= !matches!(input, WorkspaceInput::Suspend);
                 self.discard |= matches!(input, WorkspaceInput::Detach);
-                let queued_switch = matches!(self.queued.take(), Some(WorkspaceInput::Switch { .. }));
+                let queued_switch = matches!(self.queued.take(), Some((_, WorkspaceInput::Switch { .. })));
                 self.observe(session, now);
                 change = self.dismiss(session);
                 if queued_switch {
@@ -1060,7 +1101,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             }
             WorkspaceInput::Select { id } => {
                 if self.renaming_workspace() && self.task.is_some() {
-                    self.queued = Some(WorkspaceInput::Select { id });
+                    self.queued = Some((None, WorkspaceInput::Select { id }));
                 } else if self.view.page.is_some() && self.view.prompt.is_none() {
                     change = self.select(session, id, now)?;
                 }
@@ -1070,8 +1111,6 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     && self.incoming.is_some()
                     && self.task.is_none()
                 {
-                    // Adoption may have failed after publication. Retry that
-                    // validated capture without queuing behind itself.
                     self.clear_error();
                     return Ok(change);
                 }
@@ -1082,12 +1121,12 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                             | WorkspaceInput::Form { .. }
                             | WorkspaceInput::Action { .. }
                             | WorkspaceInput::Switch { .. }
-                            | WorkspaceInput::Confirm
+                            | WorkspaceInput::Confirm { .. }
                             | WorkspaceInput::Import { .. }
                             | WorkspaceInput::Export { .. }
                             | WorkspaceInput::Retry
                     ) || (self.quiet && matches!(input, WorkspaceInput::Submit { .. })) {
-                        self.queued = Some(input);
+                        self.queued = Some((target_workspace, input));
                         self.view.busy = true;
                         return Ok(change);
                     }
@@ -1097,14 +1136,15 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 change = match input {
                     WorkspaceInput::Open { page } => self.open(session, page)?,
                     WorkspaceInput::Form { action } => self.form(session, action)?,
-                    WorkspaceInput::Action { action } => self.act(session, action, now)?,
+                    WorkspaceInput::Action { action, .. } => self.act(session, action, now)?,
                     WorkspaceInput::Submit {
                         name,
                         description,
                         choice,
+                        ..
                     } => self.submit(session, name, description, choice, now)?,
                     WorkspaceInput::Switch { id } => self.switch(session, id, now)?,
-                    WorkspaceInput::Confirm => self.confirm(session, now)?,
+                    WorkspaceInput::Confirm { workspace, page, id } => self.confirm(session, workspace, page, id, now)?,
                     WorkspaceInput::Retry => self.retry(session, now)?,
                     WorkspaceInput::Import { path, kind } => {
                         self.import_payload(session, ImportPayload::Path(path), kind, now)?
@@ -1196,7 +1236,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         let source = match &action {
             ManagerAction::Reset(id) => {
                 if self.manager.active_id().as_ref() != Some(id) {
-                    return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::SwitchToThisWorkspaceBeforeRestoringItsLayout));
+                    return Ok(UiChange::default());
                 }
                 current.as_ref().map(|e| e.metadata.clone())
             }
@@ -1231,8 +1271,10 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         }
         self.prompt_source = source;
         self.prompt_scope = scope;
+        self.next_prompt_id = self.next_prompt_id.wrapping_add(1).max(1);
         self.view.prompt = Some(prompt);
         self.view.prompt_action = Some(action);
+        self.view.prompt_id = self.next_prompt_id;
         Ok(change)
     }
     fn submit<R: CanvasRenderer>(
@@ -1359,7 +1401,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         action: ManagerAction,
         now: u64,
     ) -> Result<UiChange> {
-        if self.view.page.is_some() && !self.offered(&action) {
+        if self.view.page.is_none() || !self.offered(&action) {
             return Ok(UiChange::default());
         }
         let customize = |action| UiAction::Customize { action };
@@ -1501,13 +1543,20 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
     fn confirm<R: CanvasRenderer>(
         &mut self,
         session: &mut UiSession<R>,
+        workspace: String,
+        page: ManagerPage,
+        id: String,
         now: u64,
     ) -> Result<UiChange> {
-        let Some(id) = self.view.selected.clone().filter(|_| self.view.enabled) else {
+        if !self.view.enabled
+            || self.view.id.as_deref() != Some(workspace.as_str())
+            || self.view.page != Some(page)
+            || self.view.selected.as_deref() != Some(id.as_str())
+        {
             return Ok(UiChange::default());
-        };
-        match self.view.page {
-            Some(ManagerPage::History) => {
+        }
+        match page {
+            ManagerPage::History => {
                 self.hold_preview();
                 self.start_transition(session)?;
                 let m = self.manager.clone();
@@ -1520,7 +1569,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 });
                 Ok(UiChange::default())
             }
-            Some(ManagerPage::Workspaces) => self.switch(session, id, now),
+            ManagerPage::Workspaces => self.switch(session, id, now),
             _ => {
                 let primary = self
                     .view
@@ -1570,31 +1619,31 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
     fn command_input(
         &mut self,
         command: WorkspaceCommand,
-    ) -> Result<Option<WorkspaceInput>> {
+    ) -> Result<Option<(Option<String>, WorkspaceInput)>> {
+        let target_workspace = command.target_workspace().map(str::to_owned);
+        if target_workspace.as_deref().is_some_and(|workspace| self.manager.active_id().as_deref() != Some(workspace)) {
+            return Ok(None);
+        }
         let form = |action| WorkspaceInput::Form { action };
-        Ok(Some(match command {
+        let input = match command {
             WorkspaceCommand::Manage => WorkspaceInput::Open {
                 page: ManagerPage::Workspaces,
             },
-            WorkspaceCommand::LayoutHistory => WorkspaceInput::Open {
+            WorkspaceCommand::LayoutHistory { .. } => WorkspaceInput::Open {
                 page: ManagerPage::History,
             },
             WorkspaceCommand::New => form(ManagerAction::New),
             WorkspaceCommand::ResetBrushes => form(ManagerAction::ResetBrushes),
-            WorkspaceCommand::ResetLayout => {
-                form(ManagerAction::Reset(self.manager.active_id().ok_or_else(
-                    || StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::OpenAWorkspaceFirst),
-                )?))
-            }
+            WorkspaceCommand::ResetLayout { workspace } => form(ManagerAction::Reset(workspace)),
             WorkspaceCommand::Switch { id } => WorkspaceInput::Switch { id },
             WorkspaceCommand::ShowInSwitcher { id, visible } => WorkspaceInput::EditSwitcher {
                 edit: SwitcherEdit::Show { id, visible },
             },
-            WorkspaceCommand::SaveToolbar { panel } => form(ManagerAction::SaveToolbar(panel)),
+            WorkspaceCommand::SaveToolbar { panel, .. } => form(ManagerAction::SaveToolbar(panel)),
             WorkspaceCommand::ManageToolbars => WorkspaceInput::Open {
                 page: ManagerPage::ThisWorkspace,
             },
-            WorkspaceCommand::NewToolbar { group } => {
+            WorkspaceCommand::NewToolbar { group, .. } => {
                 form(ManagerAction::NewToolbar(group))
             }
             WorkspaceCommand::ReadLayout => return Ok(None),
@@ -1603,7 +1652,8 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 return Ok(None);
             }
             WorkspaceCommand::Input { input } => input,
-        }))
+        };
+        Ok(Some((target_workspace, input)))
     }
     /// Complete each host workspace request once and run it as controller input.
     fn route_requests<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, now: u64) {
@@ -1636,7 +1686,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             }
             match self
                 .command_input(command)
-                .and_then(|input| input.map_or(Ok(UiChange::default()), |input| self.input(session, input, now))) {
+                .and_then(|input| input.map_or(Ok(UiChange::default()), |(target_workspace, input)| self.input_for_workspace(session, target_workspace, input, now))) {
                 Ok(c) => merge(&mut self.routed, c),
                 Err(error) => {
                     self.set_error(error);
@@ -2213,10 +2263,10 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             && self.incoming.is_none()
             && self.install.is_none()
             && !self.terminating
-            && let Some(input) = self.queued.take()
+            && let Some((target_workspace, input)) = self.queued.take()
         {
             let is_switch = matches!(input, WorkspaceInput::Switch { .. });
-            match self.input(session, input, now) {
+            match self.input_for_workspace(session, target_workspace, input, now) {
                 Ok(c) => merge(&mut change, c),
                 Err(e) => {
                     self.set_error(e);

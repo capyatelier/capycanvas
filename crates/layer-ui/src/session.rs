@@ -974,7 +974,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn context_menu(&self, target: ContextTarget) -> Result<ContextMenu, String> {
         let scope = crate::customization::MenuScope {
-            header_editing: self.state.customization.header_editing, managed: self.managed_workspace.is_some(),
+            header_editing: self.state.customization.header_editing, managed_workspace: self.managed_workspace.as_ref().map(|w| w.id.as_str()),
             settings: &self.state.settings, platform: self.state.platform, localization: self.localization(),
             phone_preset: self.state.phone.preset,
         };
@@ -3614,6 +3614,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.deferred_edits.iter().filter_map(|edit| edit.action_seq).min()
     }
 
+    fn is_stale_workspace_command(&self, command: &WorkspaceCommand) -> bool {
+        command
+            .target_workspace()
+            .is_some_and(|target| self.managed_workspace.as_ref().is_some_and(|workspace| workspace.id != target))
+    }
+
     fn dispatch_inner(&mut self, action: UiAction) -> GateResult<UiChange> {
         if let UiAction::LayerDropPreview { probe } = action {
             let hint = probe.matches_context(self.state.document_file.epoch, self.engine.document().revision,
@@ -3628,6 +3634,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && matches!(*action, UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::FingerDrawing, .. } }) {
                 let change = self.dispatch(*action)?;
                 return Ok(change.merged(self.dispatch(UiAction::Phone { action: PhoneAction::MenuBack { route } })?));
+            }
+            if matches!(&*action, UiAction::WorkspaceManager { command } if self.is_stale_workspace_command(command)) {
+                return Ok(UiChange::default());
             }
             let keep_open = crate::customization::menu_keeps_open(&action)
                 || matches!(*action, UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { .. } });
@@ -3792,6 +3801,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::DragWorkspace { phase: ContactPhase::Cancel, .. }
             | UiAction::DragDivider { phase: ContactPhase::Cancel, .. }
             | UiAction::ResizeFloating { phase: ContactPhase::Cancel, .. });
+        if matches!(&action, UiAction::WorkspaceManager { command } if self.is_stale_workspace_command(command)) {
+            return Ok(UiChange::default());
+        }
         let manager_input = matches!(&action, UiAction::WorkspaceManager { command: WorkspaceCommand::Input { .. } });
         if self.workspace_transition && !continuing_effect_gesture && !action.is_host_report() && !canceling_workspace_gesture && !manager_input {
             return Err("A workspace change is in progress".into());
@@ -4323,6 +4335,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let Some(workspace) = &self.managed_workspace else {
                     return Err("Workspace management is not connected".into());
                 };
+                if command.target_workspace().is_some_and(|target| target != workspace.id) {
+                    return Ok(UiChange::default());
+                }
                 let waits = workspace.waits_for_idle(&command);
                 let switch = matches!(command, WorkspaceCommand::Switch { .. });
                 let current = matches!(&command, WorkspaceCommand::Switch { id } if &workspace.id == id);
@@ -7448,10 +7463,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((change.regions, false))
             }
             CommandId::ResetLayout => {
-                if self.managed_workspace.is_some() {
+                if let Some(workspace) = self.managed_workspace.as_ref().map(|w| w.id.clone()) {
                     self.require_workspace_idle()?;
                     self.request(HostRequestKind::Workspace {
-                        command: WorkspaceCommand::ResetLayout,
+                        command: WorkspaceCommand::ResetLayout { workspace },
                     })?;
                     return Ok((HOST, false));
                 }
@@ -7506,10 +7521,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((LAYOUT | CUSTOMIZATION, false))
             }
             CommandId::NewToolbar | CommandId::ManageToolbars => {
-                if self.managed_workspace.is_some() {
+                if let Some(workspace) = self.managed_workspace.as_ref().map(|w| w.id.clone()) {
                     self.request(HostRequestKind::Workspace {
                         command: if command == CommandId::NewToolbar {
-                            WorkspaceCommand::NewToolbar { group: None }
+                            WorkspaceCommand::NewToolbar { workspace, group: None }
                         } else {
                             WorkspaceCommand::ManageToolbars
                         },

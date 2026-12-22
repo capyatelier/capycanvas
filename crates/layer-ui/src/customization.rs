@@ -742,7 +742,7 @@ impl Serialize for ContextMenuItem {
 }
 pub(crate) struct MenuScope<'a> {
     pub header_editing: bool,
-    pub managed: bool,
+    pub managed_workspace: Option<&'a str>,
     pub settings: &'a Settings,
     pub platform: Platform,
     pub localization: &'a Localizer,
@@ -753,7 +753,7 @@ impl WorkspaceState {
         &self, target: ContextTarget, scope: MenuScope<'_>,
         session_menu: impl Fn(ContextTarget) -> Option<Result<ContextMenu, String>>,
     ) -> Result<ContextMenu, String> {
-        let MenuScope { header_editing, managed, settings, platform, localization, phone_preset } = scope;
+        let MenuScope { header_editing, managed_workspace, settings, platform, localization, phone_preset } = scope;
         let mut menu = match session_menu(target) {
             Some(menu) => menu,
             None => match target {
@@ -771,7 +771,9 @@ impl WorkspaceState {
             menu.title = variants.title;
             menu.sections.splice(0..0, variants.sections);
         }
-        if managed { menu.bind_managed_workspace(target, &self.layout, localization); }
+        if let Some(workspace) = managed_workspace {
+            menu.bind_managed_workspace(target, &self.layout, workspace, localization);
+        }
         Ok(menu.with_shortcuts_localized(settings, platform, localization))
     }
 }
@@ -840,13 +842,16 @@ pub struct ContextMenu {
     pub sections: Vec<Vec<ContextMenuItem>>,
 }
 impl ContextMenu {
-    pub(crate) fn bind_managed_workspace(&mut self, target: ContextTarget, layout: &DockLayout, localization: &Localizer) {
-        fn route(items: &mut [Vec<ContextMenuItem>]) {
+    pub(crate) fn bind_managed_workspace(&mut self, target: ContextTarget, layout: &DockLayout, workspace: &str, localization: &Localizer) {
+        fn route(items: &mut [Vec<ContextMenuItem>], workspace: &str) {
             for item in items.iter_mut().flatten() {
                 let command = match &item.action {
                     Some(UiAction::Customize {
                         action: CustomizationAction::NewToolbar { group },
-                    }) => Some(WorkspaceCommand::NewToolbar { group: *group }),
+                    }) => Some(WorkspaceCommand::NewToolbar {
+                        workspace: workspace.to_owned(),
+                        group: *group,
+                    }),
                     Some(UiAction::Customize {
                         action: CustomizationAction::ManageToolbars,
                     }) => Some(WorkspaceCommand::ManageToolbars),
@@ -855,10 +860,10 @@ impl ContextMenu {
                 if let Some(command) = command {
                     item.action = Some(UiAction::WorkspaceManager { command });
                 }
-                route(&mut item.sections);
+                route(&mut item.sections, workspace);
             }
         }
-        route(&mut self.sections);
+        route(&mut self.sections, workspace);
         let panel = match target {
             ContextTarget::Panel { panel }
             | ContextTarget::Ribbon { panel }
@@ -873,7 +878,10 @@ impl ContextMenu {
             self.sections.push(vec![ContextMenuItem::command(
                 localization.text(MessageId::WORKSPACE_ACTION_SAVE_TO_TOOLBAR_LIBRARY).to_string(),
                 UiAction::WorkspaceManager {
-                    command: WorkspaceCommand::SaveToolbar { panel },
+                    command: WorkspaceCommand::SaveToolbar {
+                        workspace: workspace.to_owned(),
+                        panel,
+                    },
                 },
             )]);
         }

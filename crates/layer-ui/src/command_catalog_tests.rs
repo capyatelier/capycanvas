@@ -707,8 +707,9 @@ fn workspace_menu_actions_are_refused_during_a_stroke_without_a_host_request() {
     let mut s = managed_session(Platform::Gtk);
     customize(&mut s, CustomizationAction::SetPanelVisible { panel: Panel::Brushes, visible: false });
     let workspace = |command| UiAction::WorkspaceManager { command };
-    let waiting = [WorkspaceCommand::Switch { id: "w1".into() }, WorkspaceCommand::New, WorkspaceCommand::LayoutHistory,
-        WorkspaceCommand::ResetLayout, WorkspaceCommand::ResetBrushes].map(workspace);
+    let waiting = [WorkspaceCommand::Switch { id: "w1".into() }, WorkspaceCommand::New,
+        WorkspaceCommand::LayoutHistory { workspace: "w0".into() },
+        WorkspaceCommand::ResetLayout { workspace: "w0".into() }, WorkspaceCommand::ResetBrushes].map(workspace);
     let enabled = |s: &UiSession<Recorder>, action: &UiAction| menu_action(&s.workspace_menu().sections, action).unwrap().enabled;
     assert!(waiting.iter().all(|action| enabled(&s, action)));
     begin_stroke(&mut s);

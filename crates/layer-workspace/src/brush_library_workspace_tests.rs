@@ -1748,10 +1748,11 @@ fn non_dispatch_spring_release_and_reset_brushes_apply_after_reload_without_swal
             win.now + 10,
         )
         .unwrap();
+    let prompt = win.controller.view.prompt_id;
     win.controller
         .input(
             &mut win.host.session,
-            WorkspaceInput::Submit { name: String::new(), description: None, choice: None },
+            WorkspaceInput::Submit { prompt, name: String::new(), description: None, choice: None },
             win.now + 20,
         )
         .unwrap();

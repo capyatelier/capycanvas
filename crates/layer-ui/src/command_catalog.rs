@@ -600,7 +600,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 UiAction::Layer { action: LayerAction::RepairSourceProfile { id } } if *id == active && artwork => {
                     CommandId::RepairSourceProfile
                 }
-                UiAction::WorkspaceManager { command: WorkspaceCommand::ResetLayout } if managed => CommandId::ResetLayout,
+                UiAction::WorkspaceManager { command: WorkspaceCommand::ResetLayout { .. } } if managed => CommandId::ResetLayout,
                 _ => return action,
             };
             UiAction::Invoke { command }

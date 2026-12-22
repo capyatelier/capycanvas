@@ -10227,7 +10227,9 @@ mod tests {
         owner.dispatch(UiAction::WorkspaceManager { command: WorkspaceCommand::Manage });
         assert!(settle_until(&mut owner, |o| o.runtime().workspaces.as_ref().unwrap().view.dialog_open()));
         owner.dispatch(UiAction::WorkspaceManager {
-            command: WorkspaceCommand::Input { input: WorkspaceInput::Action { action: ManagerAction::Export(ws_id) } },
+            command: WorkspaceCommand::Input {
+                input: WorkspaceInput::Action { workspace: ws_id.clone(), action: ManagerAction::Export(ws_id) },
+            },
         });
         assert!(settle_until(&mut owner, |_| recorder.shared.lock().unwrap().iter().any(|(n, _)| n.ends_with(".capyworkspace"))));
         let (ws_name, ws_bytes) = recorder.shared.lock().unwrap().pop().unwrap();
