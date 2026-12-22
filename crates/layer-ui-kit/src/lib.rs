@@ -159,6 +159,40 @@ mod tests {
     }
 
     #[test]
+    fn choice_field_text_sits_as_far_from_the_side_as_its_caps_from_the_top() {
+        use ctk::style::MenuButtonCatalog;
+        let base = CapyTheme::dark_default();
+        for scale in [None, Some(layer_ui::DrawerScale::dialog()), Some(layer_ui::DrawerScale::from_tile_height(layer_ui::TileStyle::Large.size()[1]))] {
+            let theme = base.for_drawer(scale);
+            for class in [CapyMenuButton::ChoiceField, CapyMenuButton::ChoiceMenu] {
+                let style = theme.menu_button_style(class, SurfaceTone::Opaque, Interaction::default());
+                for height in [theme.metrics.control_height, theme.metrics.form.field_height] {
+                    let rect = ctk_scene::Rect::new(10.0, 20.0, 200.0, height);
+                    let text = ctk::MenuButton::<CapyMenuButton>::layout(rect, false, &style).text_rect;
+                    let side = text.x - rect.x + style.text.size * theme::UI_FONT_SIDE_BEARING_EM;
+                    let top = (height - style.text.size * theme::UI_FONT_CAP_HEIGHT_EM) * 0.5;
+                    assert!((side - top).abs() <= 0.5, "{class:?} at {height} px: ink {side} from the side, caps {top} from the top");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dropdown_ink_constants_match_the_bundled_font_at_the_dropdown_weight() {
+        use skrifa::{MetadataProvider, instance::{LocationRef, Size}};
+        let font = skrifa::FontRef::new(include_bytes!("../fonts/adwaita-sans/AdwaitaSans-Regular.ttf")).unwrap();
+        let weight = CapyTheme::dark_default().metrics.typography.header.weight;
+        let location = font.axes().location([("wght", weight)]);
+        let location = LocationRef::from(&location);
+        let em = font.metrics(Size::unscaled(), location).units_per_em as f32;
+        let cap = font.metrics(Size::unscaled(), location).cap_height.unwrap() / em;
+        let h = font.charmap().map('H').unwrap();
+        let side = font.glyph_metrics(Size::unscaled(), location).left_side_bearing(h).unwrap() / em;
+        assert!((cap - theme::UI_FONT_CAP_HEIGHT_EM).abs() <= 0.002, "cap height {cap} em");
+        assert!((side - theme::UI_FONT_SIDE_BEARING_EM).abs() <= 0.002, "H side bearing {side} em");
+    }
+
+    #[test]
     fn controls_resolve_the_theme_squircle_corner() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let corner = ctk_scene::ShapeKind::Squircle;

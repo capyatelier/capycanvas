@@ -1389,7 +1389,8 @@ impl CapyMetrics {
     pub(crate) fn choice_field_metrics(&self) -> ctk::style::MenuButtonMetrics {
         let pad = PANEL_CONTROL_METRICS.field_padding;
         ctk::style::MenuButtonMetrics { pad_x: pad, icon_pad_x: pad, icon_size: self.icon.md,
-            icon_gap: self.spacing.md, chevron_size: self.icon.md, text_gap: self.spacing.md }
+            icon_gap: self.spacing.md, chevron_size: self.icon.md, text_gap: self.spacing.md,
+            label_ink: Some(self.typography.header.size * (UI_FONT_CAP_HEIGHT_EM + 2.0 * UI_FONT_SIDE_BEARING_EM)) }
     }
 
     pub(crate) fn standard_menu_button_metrics(&self) -> ctk::style::MenuButtonMetrics {
@@ -1400,6 +1401,7 @@ impl CapyMetrics {
             icon_gap: self.spacing.sm,
             chevron_size: self.icon.md,
             text_gap: self.spacing.md,
+            label_ink: None,
         }
     }
 
@@ -1517,6 +1519,9 @@ impl CapyMetrics {
 }
 
 pub const CAPY_METRICS: CapyMetrics = CapyMetrics::DEFAULT;
+
+pub(crate) const UI_FONT_CAP_HEIGHT_EM: f32 = 0.7275;
+pub(crate) const UI_FONT_SIDE_BEARING_EM: f32 = 0.0879;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CapyClass;
@@ -1724,9 +1729,9 @@ impl CapyTheme {
         ProgressStyle { track_height: PROGRESS_TRACK_HEIGHT, track_fill, fill: c.accent }
     }
 
-    pub fn menu_button_natural_width(&self, class: CapyMenuButton, tone: SurfaceTone, has_icon: bool, label: impl FnOnce(TypeStyle) -> f32) -> f32 {
+    pub fn menu_button_natural_width(&self, class: CapyMenuButton, tone: SurfaceTone, has_icon: bool, height: f32, label: impl FnOnce(TypeStyle) -> f32) -> f32 {
         let style = self.menu_button_style(class, tone, Interaction::default());
-        style.metrics.natural_width(has_icon, label(style.text))
+        style.metrics.natural_width(has_icon, label(style.text), height)
     }
 
     pub fn button_natural_width(&self, class: CapyButton, tone: SurfaceTone, label: impl FnOnce(TypeStyle) -> f32) -> f32 {

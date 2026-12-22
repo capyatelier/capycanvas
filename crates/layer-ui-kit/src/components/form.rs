@@ -718,14 +718,14 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Options(options) => options.iter().map(|o| option_width(o, text(o.label) + m.pad * 2.0, m.control, theme)).sum::<f32>()
                 .max(m.control * options.len() as f32),
             FormControl::Menu(label) if m.brush_column => {
-                let natural = theme.menu_button_natural_width(m.menu(), ctx.tone, false,
+                let natural = theme.menu_button_natural_width(m.menu(), ctx.tone, false, m.control,
                     |style| ctx.measure_text(label, style, None).width.ceil());
                 natural.max((width * 0.54).floor()).min(width * 0.58)
             }
-            FormControl::Menu(label) if !m.boxed => theme.menu_button_natural_width(m.menu(), ctx.tone, false,
+            FormControl::Menu(label) if !m.boxed => theme.menu_button_natural_width(m.menu(), ctx.tone, false, m.f.field_height,
                 |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Menu(label) => text(label) + m.f.suffix_gap + theme.metrics.icon.md,
-            FormControl::FlatMenu(label) => theme.menu_button_natural_width(CapyMenuButton::Flat, ctx.tone, false, |style| ctx.measure_text(label, style, None).width.ceil()),
+            FormControl::FlatMenu(label) => theme.menu_button_natural_width(CapyMenuButton::Flat, ctx.tone, false, m.f.flat_menu_height, |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Action(label) => theme.button_natural_width(m.action(), ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::FlatAction(label) => theme.button_natural_width(CapyButton::Ghost, ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Accent(label) => theme.button_natural_width(CapyButton::Suggested, ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),

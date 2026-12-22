@@ -259,7 +259,7 @@ impl MenuButtonCatalog for DefaultTheme {
             text_color: tc, icon_color: tc, chevron_color: c.secondary_text,
             text: Self::regular_sized(t.typography.body.size, t.typography.label.line_height),
             metrics: MenuButtonMetrics { pad_x: 8.0, icon_pad_x: 6.0, icon_size: t.icon.sm, icon_gap: 5.0,
-                chevron_size: t.icon.chevron, text_gap: 4.0 },
+                chevron_size: t.icon.chevron, text_gap: 4.0, label_ink: None },
             dropdown_icon: t.icons.name(IconRole::DropdownArrow),
             focus_ring: self.focus_ring(state), transition: self.control_transition(),
         }

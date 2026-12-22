@@ -20,6 +20,7 @@ serde = { version = "1", features = ["derive"] }
 pollster = "0.4"
 
 [dev-dependencies]
+skrifa = "0.49"
 parley = { version = "0.13", default-features = false, features = ["std", "complex-scripts"] }
 resvg = { version = "0.50", default-features = false }
 proc-macro2 = { version = "1", features = ["span-locations"] }

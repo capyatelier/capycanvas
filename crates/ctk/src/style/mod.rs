@@ -431,16 +431,20 @@ pub trait SegmentedCatalog {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MenuButtonMetrics {
     pub pad_x: f32, pub icon_pad_x: f32, pub icon_size: f32, pub icon_gap: f32,
-    pub chevron_size: f32, pub text_gap: f32,
+    pub chevron_size: f32, pub text_gap: f32, pub label_ink: Option<f32>,
 }
 
 impl MenuButtonMetrics {
-    pub fn label_start(self, has_icon: bool) -> f32 {
-        if has_icon { self.icon_pad_x + self.icon_size + self.icon_gap } else { self.pad_x }
+    pub fn label_start(self, has_icon: bool, height: f32) -> f32 {
+        match (has_icon, self.label_ink) {
+            (true, _) => self.icon_pad_x + self.icon_size + self.icon_gap,
+            (false, Some(ink)) => ((height - ink) * 0.5).round(),
+            (false, None) => self.pad_x,
+        }
     }
 
-    pub fn natural_width(self, has_icon: bool, label_width: f32) -> f32 {
-        self.label_start(has_icon) + label_width + self.text_gap + self.chevron_size + self.pad_x
+    pub fn natural_width(self, has_icon: bool, label_width: f32, height: f32) -> f32 {
+        self.label_start(has_icon, height) + label_width + self.text_gap + self.chevron_size + self.pad_x
     }
 }
 

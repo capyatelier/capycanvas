@@ -39,9 +39,9 @@ impl<C: Copy> MenuButton<'_, C> {
             m.chevron_size,
         );
         let text_rect = Rect::new(
-            rect.x + m.label_start(has_icon),
+            rect.x + m.label_start(has_icon, rect.height),
             rect.y + (rect.height - style.text.line_height) * 0.5,
-            (rect.width - m.natural_width(has_icon, 0.)).max(8.0),
+            (rect.width - m.natural_width(has_icon, 0., rect.height)).max(8.0),
             style.text.line_height,
         );
         MenuButtonLayout { icon_rect, text_rect, chevron_rect, chevron_icon: style.dropdown_icon }

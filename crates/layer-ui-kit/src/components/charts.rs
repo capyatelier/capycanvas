@@ -139,12 +139,12 @@ fn property_header_rows<'a>(
                         super::controls::measure_text_width_shared(p, m.typography.header)
                     }))
                     .ceil();
-                choice_metrics.natural_width(false, text_w)
+                choice_metrics.natural_width(false, text_w, m.control_height)
             }
             PropertyHeaderPart::Resource => width,
             PropertyHeaderPart::Group { label, .. } => {
                 let text_w = super::controls::measure_text_width_shared(label, m.typography.header).ceil();
-                group_metrics.natural_width(false, text_w)
+                group_metrics.natural_width(false, text_w, m.control_height)
             }
             PropertyHeaderPart::Command { label, .. } => {
                 super::controls::measure_text_width_shared(label, m.typography.caption).ceil() + m.spacing.md * 2.0
@@ -309,7 +309,7 @@ impl<'a> PropertyPanelLayout<'a> {
         let content = place(viewport, inset, inset);
         let title = Rect::new(content.x, content.y, content.width, m.typography.title.line_height);
         let type_y = title.max_y() + m.spacing.sm;
-        let width = props.add_filter.as_ref().map_or(0., |menu| theme.menu_button_natural_width(CapyMenuButton::Standard, ctk::SurfaceTone::Opaque, true,
+        let width = props.add_filter.as_ref().map_or(0., |menu| theme.menu_button_natural_width(CapyMenuButton::Standard, ctk::SurfaceTone::Opaque, true, theme.metrics.control_height,
             |text| super::controls::measure_text_width_shared(&menu.title, text).ceil()).min(content.width));
         let layer_type = (!props.layer_type.is_empty()).then(|| Rect::new(content.x, type_y + m.spacing.pad_compact,
             (content.width - width - m.spacing.md).max(prm::LAYER_TYPE_MIN_WIDTH), m.typography.header.line_height));
@@ -628,7 +628,7 @@ impl PalettePanelRects {
         let m = &theme.metrics;
         let style = theme.menu_button_style(CapyMenuButton::PaletteSelector, ctx.tone, state);
         let prefix = palette.char_indices().nth(SELECTOR_MAX_CHARS).map_or(palette, |(end, _)| &palette[..end]);
-        let selector = style.metrics.natural_width(false, ctx.measure_text(prefix, style.text, None).width).ceil();
+        let selector = style.metrics.natural_width(false, ctx.measure_text(prefix, style.text, None).width, m.control_height).ceil();
         let info = (ctx.measure_text(name, m.typography.body, None).width + 2. * m.spacing.md)
             .max(ctx.measure_text(detail, m.typography.caption, None).width + m.spacing.md).ceil();
         [selector, info]

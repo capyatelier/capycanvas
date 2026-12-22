@@ -664,7 +664,7 @@ mod tests {
         for (item, label) in [(D::ShortcutContext, page.contexts.iter().find(|c| c.category == page.context).unwrap().label.as_str()),
             (D::ShortcutShow, page.shows.iter().find(|c| c.show == page.show).unwrap().label.as_str())] {
             let rect = m.hit(item, FormTarget::Activate).unwrap();
-            let button = theme.menu_button_natural_width(layer_ui_kit::CapyMenuButton::AlertChoice, ctk::SurfaceTone::Opaque, false,
+            let button = theme.menu_button_natural_width(layer_ui_kit::CapyMenuButton::AlertChoice, ctk::SurfaceTone::Opaque, false, theme.metrics.form.field_height,
                 |style| ctk::with_shared_measurer(|text| text.measure_simple(label, style.size, style.weight, None).width.ceil()));
             assert!((rect.width - button).abs() <= 1.0, "{item:?} is a dropdown button {button} wide, not {}", rect.width);
         }

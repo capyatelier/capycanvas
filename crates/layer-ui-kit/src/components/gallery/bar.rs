@@ -57,7 +57,7 @@ fn measure_chip_width<T, O>(
     min_width: f32,
 ) -> f32 {
     if chip.is_choice() {
-        let width = theme.menu_button_natural_width(CapyMenuButton::Secondary, ctx.tone, false, |text| ctx.measure_text(chip.label, text, None).width.ceil());
+        let width = theme.menu_button_natural_width(CapyMenuButton::Secondary, ctx.tone, false, theme.metrics.control_height, |text| ctx.measure_text(chip.label, text, None).width.ceil());
         return width.ceil().max(min_width);
     }
     measure_button_width(ctx, theme, chip.class, chip.label, chip.icon.is_some(), min_width)
