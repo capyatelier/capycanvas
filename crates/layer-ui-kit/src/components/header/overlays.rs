@@ -1610,7 +1610,7 @@ where
                 let state = ctk::paint::MountedButton { hit, node, enabled: btn.enabled }
                     .bind(ctx, owner, if scaled_header { hit_r } else { r }, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(btn.label, if scaled_header { hit_r } else { r }));
                 let icon = btn.icon.or(match btn.kind { PageButtonKind::Back => Some(m.icons.submenu_back), _ => None });
-                let button = ctk::Button::new(btn.class, r).radius(button_radius).state(state.with(Interaction::DISABLED, !btn.enabled));
+                let button = ctk::Button::new(btn.class, r).radius(button_radius).icon_size(m.form.header_icon).state(state.with(Interaction::DISABLED, !btn.enabled));
                 match icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(btn.label).paint(ctx, theme) };
                 left = hit_r.max_x() + if scaled_header { slot_gap.max(bsh::BACK_GAP) } else { bsh::BACK_GAP };
             }
@@ -1638,7 +1638,7 @@ where
                 let target = if scaled_header { hit_r } else { r };
                 let state = ctk::paint::MountedButton { hit: *hit, node: *node, enabled: tool.enabled }
                     .bind(ctx, owner, target, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(tool.label, target));
-                let button = ctk::Button::new(tool.class, r).radius(button_radius).state(state.with(Interaction::DISABLED, !tool.enabled));
+                let button = ctk::Button::new(tool.class, r).radius(button_radius).icon_size(m.form.header_icon).state(state.with(Interaction::DISABLED, !tool.enabled));
                 match tool.icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(tool.label).paint(ctx, theme) };
             }
             let title_gap = if scaled_header { m.drawer.padding } else { m.spacing.md };

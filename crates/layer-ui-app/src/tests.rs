@@ -26045,3 +26045,33 @@ fn brush_library_row_double_click_works_when_focus_moves_within_component() {
         u2.ui_actions().collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn floating_editor_header_glyphs_match_the_settings_close_glyph() {
+    let viewport = [1440., 900.];
+    let glyphs = |host: &mut WorkspaceHost, names: &[&str], author: &str| -> Vec<f32> {
+        let frame = host.build_scene(viewport, 1.0, Some(true), 10_000_000_000);
+        let tree = host.build_accessibility_tree();
+        let b = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Dialog && n.author_id() == Some(author)).and_then(|(_, n)| n.bounds()).expect(author);
+        let area = ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, b.width() as f32, b.height() as f32);
+        frame.scene.display_list.commands.iter().filter_map(|cmd| {
+            let DrawCmd::Icon { icon, rect, .. } = cmd else { return None };
+            (names.contains(&icon.as_str()) && area.contains([rect.x, rect.y])).then_some(rect.width)
+        }).collect()
+    };
+    let mut session = test_session();
+    session.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+    let settings = glyphs(&mut host, &[layer_ui_kit::CAPY_METRICS.icons.window_close], "page-dialog");
+    assert!(!settings.is_empty(), "Settings paints its close glyph");
+    session.dispatch(UiAction::CloseSettings).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Open }).unwrap();
+    let snap = apply_host_measurements(&mut session, viewport, 1., 2);
+    assert_eq!(snap.brush_settings.as_deref().and_then(|v| v.drawer_scale()), Some(layer_ui::DrawerScale::dialog()), "the floating editor is on the Medium grid");
+    host.update_snapshot(snap, 1);
+    let editor = glyphs(&mut host, &["layer-window-close-symbolic", "layer-undo-symbolic", "layer-redo-symbolic", "layer-more-symbolic", "system-search-symbolic"], "floating-panel");
+    assert!(editor.len() >= 2, "the editor header paints its glyphs: {editor:?}");
+    assert!(editor.iter().chain(&settings).all(|w| *w == settings[0]), "header glyphs differ: Settings {settings:?}, brush editor {editor:?}");
+}
