@@ -24,6 +24,15 @@ const POLICY_SLIDER_HIGH: f32 = 0.65;
 const POLICY_EPS_SMALL: f32 = 1e-3;
 const POLICY_EPS_MED: f32 = 1e-2;
 
+fn photo_grid_with_crop_at_paint_transform() -> layer_ui::PhoneGridLayout {
+    let control = |command| layer_ui::PhoneTileKind::Control(layer_ui::ToolbarControl::Command { command });
+    let transform = WorkspacePreset::Illustrator.phone_grid_from(1).tiles.into_iter()
+        .find(|t| t.kind == control(CommandId::ScaleRotate)).unwrap().id;
+    let mut grid = WorkspacePreset::Photographer.phone_grid_from(1);
+    grid.tiles.iter_mut().find(|t| t.id == transform).unwrap().kind = control(CommandId::Crop);
+    grid
+}
+
 fn cid(stream: u64, serial: u64) -> ContactId {
     ContactId::new(stream, NonZeroU64::new(serial).unwrap())
 }
@@ -169,7 +178,7 @@ impl ReproHarness {
 
     fn adopt_phone_photo(&mut self, configure_manager: bool) {
         let mut photo_layout = WorkspacePreset::Photographer.layout(Platform::Android);
-        photo_layout.phone_grid = Some(WorkspacePreset::Photographer.phone_grid_from(1));
+        photo_layout.phone_grid = Some(photo_grid_with_crop_at_paint_transform());
         let capture = WorkspaceCapture::from_template(&photo_layout).unwrap();
         self.session.adopt_workspace(PreparedWorkspace::new(capture).unwrap()).unwrap();
         let _ = self.session.finish_workspace_startup();
@@ -199,7 +208,7 @@ impl ReproHarness {
         let mut grids = BTreeMap::new();
         grids.insert("sketch".into(), WorkspacePreset::Painter.phone_grid_from(1));
         grids.insert("paint".into(), WorkspacePreset::Illustrator.phone_grid_from(1));
-        grids.insert("photo".into(), WorkspacePreset::Photographer.phone_grid_from(1));
+        grids.insert("photo".into(), photo_grid_with_crop_at_paint_transform());
         let active_name = choices.iter().find(|c| c.id == active_id).unwrap().name.clone();
         self.session.configure_workspace_manager(ManagedWorkspace {
             id: active_id.into(),
@@ -369,9 +378,9 @@ fn stale_h1_turn_threshold_and_resize() {
 fn stale_h2_pending_and_committed_workspace_switch() {
     let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Illustrator);
     h.configure_phone_workspaces("paint");
-    let tile6_rect = h.phone_part_rect(PhonePart::Tile(6)).expect("Paint tile 6");
-    let saved_tile6 = h.tap_touch(ReproHarness::center(tile6_rect));
-    assert!(!saved_tile6.is_empty());
+    let tile5_rect = h.phone_part_rect(PhonePart::Tile(5)).expect("Paint tile 5");
+    let saved_tile5 = h.tap_touch(ReproHarness::center(tile5_rect));
+    assert!(!saved_tile5.is_empty());
 
     let size_start = ReproHarness::center(h.phone_part_rect(PhonePart::Slider(0)).expect("Paint Size"));
     let saved_size_down: Vec<_> = h.touch(30, PointerPhase::Down, size_start, 2).into_ui_actions().collect();
@@ -388,14 +397,14 @@ fn stale_h2_pending_and_committed_workspace_switch() {
     for action in saved_size_down.clone() {
         h.dispatch_user(action);
     }
-    for action in saved_tile6.clone() {
+    for action in saved_tile5.clone() {
         h.dispatch_user(action);
     }
     assert_eq!(h.notice_text(), None, "pending switch drops stale Down and tile tap silently");
     assert!(h.session.state().phone.slider.is_none());
 
     let mut photo_layout = WorkspacePreset::Photographer.layout(Platform::Android);
-    photo_layout.phone_grid = Some(WorkspacePreset::Photographer.phone_grid_from(1));
+    photo_layout.phone_grid = Some(photo_grid_with_crop_at_paint_transform());
     let prepared = PreparedWorkspace::new(WorkspaceCapture::from_template(&photo_layout).unwrap()).unwrap();
     h.session.begin_workspace_transition().unwrap();
     h.session.adopt_workspace(prepared).unwrap();
@@ -407,7 +416,7 @@ fn stale_h2_pending_and_committed_workspace_switch() {
     let mut grids = BTreeMap::new();
     grids.insert("sketch".into(), WorkspacePreset::Painter.phone_grid_from(1));
     grids.insert("paint".into(), WorkspacePreset::Illustrator.phone_grid_from(1));
-    grids.insert("photo".into(), WorkspacePreset::Photographer.phone_grid_from(1));
+    grids.insert("photo".into(), photo_grid_with_crop_at_paint_transform());
     h.session.configure_workspace_manager(ManagedWorkspace {
         id: "photo".into(),
         name: "Photo".into(),
@@ -425,20 +434,20 @@ fn stale_h2_pending_and_committed_workspace_switch() {
     assert_eq!(h.notice_text(), None, "old Paint Size Down after Photo adoption must not emit notice");
     assert!(h.session.state().phone.slider.is_none(), "old Paint Size Down must not arm Photo slider");
 
-    for action in saved_tile6 {
+    for action in saved_tile5 {
         h.dispatch_user(action);
     }
-    assert_eq!(h.notice_text(), None, "old Paint tile 6 after Photo adoption must not emit notice");
-    assert!(!h.cropping(), "old Paint tile 6 (Scale/Rotate) must NEVER open Photo Crop");
+    assert_eq!(h.notice_text(), None, "old Paint tile 5 after Photo adoption must not emit notice");
+    assert!(!h.cropping(), "old Paint tile 5 (Scale/Rotate) must NEVER open Photo Crop");
     assert_eq!(h.session.engine().undo_len(), undo_before);
 
     h.publish();
     h.settle();
-    let photo_tile6 = h.phone_part_rect(PhonePart::Tile(6)).expect("Photo tile 6");
-    let fresh_tile6 = h.tap_touch(ReproHarness::center(photo_tile6));
-    h.apply_user(fresh_tile6);
+    let photo_tile5 = h.phone_part_rect(PhonePart::Tile(5)).expect("Photo tile 5");
+    let fresh_tile5 = h.tap_touch(ReproHarness::center(photo_tile5));
+    h.apply_user(fresh_tile5);
     assert_eq!(h.notice_text(), None);
-    assert!(h.cropping(), "fresh Photo tile 6 must open Crop");
+    assert!(h.cropping(), "fresh Photo tile 5 must open Crop");
 
     let mut sketch = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Painter);
     let last_tile = sketch.snap.phone_bar.as_ref().unwrap().tiles.last().unwrap().id;
@@ -1793,10 +1802,10 @@ fn review11_f3_filter_gradient_cancel_restores_baseline_and_releases_session() {
 
 #[test]
 fn review11_f4_slot_variant_drawer_and_tile_drawn_meaning() {
-    let adopt_photo = |h: &mut ReproHarness| {
-        let mut photo_layout = WorkspacePreset::Photographer.layout(Platform::Android);
-        photo_layout.phone_grid = Some(WorkspacePreset::Photographer.phone_grid_from(1));
-        let capture = WorkspaceCapture::from_template(&photo_layout).unwrap();
+    let adopt_paint = |h: &mut ReproHarness| {
+        let mut paint_layout = WorkspacePreset::Illustrator.layout(Platform::Android);
+        paint_layout.phone_grid = Some(WorkspacePreset::Illustrator.phone_grid_from(1));
+        let capture = WorkspaceCapture::from_template(&paint_layout).unwrap();
         h.session.adopt_workspace(PreparedWorkspace::new(capture).unwrap()).unwrap();
         let _ = h.session.finish_workspace_startup();
         h.publish();
@@ -1807,7 +1816,7 @@ fn review11_f4_slot_variant_drawer_and_tile_drawn_meaning() {
         (CommandId::Fill, CommandId::LassoFill),
         (CommandId::Select, CommandId::PolygonSelect),
     ] {
-        let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Illustrator);
+        let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Photographer);
         let tile_id = h.snap.phone_bar.as_ref().unwrap().tiles.iter().find_map(|t| {
             let layer_ui::PhoneTileKind::Control(c) = t.kind else { return None };
             let matches = match tile_cmd {
@@ -1816,7 +1825,7 @@ fn review11_f4_slot_variant_drawer_and_tile_drawn_meaning() {
                 _ => false,
             };
             matches.then_some(t.id)
-        }).expect("slot tile on Paint phone grid");
+        }).expect("slot tile on Photo phone grid");
         let tile_center = ReproHarness::center(h.phone_part_rect(PhonePart::Tile(tile_id)).expect("slot tile rect"));
         let first_tap = h.tap_touch(tile_center);
         h.apply_user(first_tap);
@@ -1849,20 +1858,20 @@ fn review11_f4_slot_variant_drawer_and_tile_drawn_meaning() {
             format!("{a:?}").contains(&format!("{variant_cmd:?}"))
         }).unwrap_or_else(|| panic!("published menu missing {variant_cmd:?}"));
 
-        adopt_photo(&mut h);
-        let photo_tool_before = h.session.state().layer_tools.tool;
+        adopt_paint(&mut h);
+        let paint_tool_before = h.session.state().layer_tools.tool;
         for action in saved_drawer_tap.into_iter().chain(std::iter::once(saved_menu_action)) {
             h.dispatch_user(action);
         }
         assert_eq!(
-            h.session.state().layer_tools.tool, photo_tool_before,
-            "saved {variant_cmd:?} drawer/menu tap from Paint must not switch tool in Photo"
+            h.session.state().layer_tools.tool, paint_tool_before,
+            "saved {variant_cmd:?} drawer/menu tap from Photo must not switch tool in Paint"
         );
         assert_eq!(h.notice_text(), None);
     }
 
     {
-        let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Illustrator);
+        let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Photographer);
         let fill_id = h.snap.phone_bar.as_ref().unwrap().tiles.iter().find_map(|t| {
             matches!(t.kind, layer_ui::PhoneTileKind::Control(layer_ui::ToolbarControl::ToolSlot { slot: layer_ui::ToolSlotId::Fill })).then_some(t.id)
         }).expect("Fill slot tile");
@@ -2176,7 +2185,7 @@ fn review11c_2_dispatch_user_action_refuses_phone_tool_and_menu_activate_bypass(
     let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Illustrator);
     h.configure_phone_workspaces("paint");
     h.adopt_phone_photo(true);
-    assert_refused(&mut h.session, UiAction::Phone { action: layer_ui::PhoneAction::Tool { tile: 6 } }, "bare PhoneAction::Tool { tile: 6 }");
+    assert_refused(&mut h.session, UiAction::Phone { action: layer_ui::PhoneAction::Tool { tile: 5 } }, "bare PhoneAction::Tool { tile: 5 }");
     assert!(!h.cropping(), "bare PhoneAction::Tool must never open Crop");
 
     let mut fx = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Illustrator);
@@ -2293,10 +2302,10 @@ fn review11c_3_untagged_down_resolves_against_presented_scene() {
 fn review11e_1_stale_tap_never_pairs_with_replacement_tile_or_header_double_tap() {
     use layer_ui::{LayerCanvasTool, PhoneTileKind, ToolbarControl};
 
-    let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Illustrator);
+    let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Photographer);
     let fill_id = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
         .find_map(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: layer_ui::ToolSlotId::Fill } | ToolbarControl::Command { command: CommandId::Fill })).then_some(t.id))
-        .expect("Fill tile on Illustrator phone grid");
+        .expect("Fill tile on Photo phone grid");
     h.present(81);
     let pt = ReproHarness::center(h.phone_part_rect(PhonePart::Tile(fill_id)).expect("Fill tile hit"));
 
@@ -2712,7 +2721,7 @@ fn review11e_recheck_1b_session_ahead_gtk_header_hand_item() {
 fn review11e_recheck_1c_session_ahead_android_phone_hand_tile() {
     use layer_ui::{LayerCanvasTool, PhoneTileKind, ToolbarControl};
 
-    let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Illustrator);
+    let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Photographer);
     let mut ws = h.session.state().workspace.clone();
     let grid = ws.layout.phone_grid.as_mut().expect("phone grid");
     let fill_pos = grid.tiles.iter().position(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: layer_ui::ToolSlotId::Fill } | ToolbarControl::Command { command: CommandId::Fill }))).expect("Fill tile");
@@ -2808,7 +2817,7 @@ fn review11e_recheck_1d_admitted_hand_tap_pairs_across_lasso_fill_revision() {
     }
 
     {
-        let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Illustrator);
+        let mut h = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Photographer);
         let mut ws = h.session.state().workspace.clone();
         let grid = ws.layout.phone_grid.as_mut().expect("phone grid");
         let fill_pos = grid.tiles.iter().position(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: layer_ui::ToolSlotId::Fill } | ToolbarControl::Command { command: CommandId::Fill }))).expect("Fill tile");

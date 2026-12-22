@@ -96,9 +96,9 @@ Every surface below is reachable on iPhone, captured, paired where a
 reference exists, and classified. These families mirror the ctk
 visitors:
 - **Frame, grid and edge sliders:**
-  - rest in Sketch (6 × 1, no tool settings bar), Paint (6 × 2 with tool
-    settings bar) and Photo (6 × 2 with Crop, Retouch, Gradient and Fill, and
-    tool settings bar);
+  - rest in Sketch (6 × 1, no tool settings bar), Paint (5 × 2 with tool
+    settings bar) and Photo (6 × 2 with Paint's tiles plus Filters and Fill,
+    and tool settings bar);
   - swapped sides (portrait moves sliders to the left edge with grid top-left;
     landscape moves grid top-right, sliders left edge and sheets from the left);
   - Zen mode keeping Capy in the grid's top corner, and ☰ taking that corner

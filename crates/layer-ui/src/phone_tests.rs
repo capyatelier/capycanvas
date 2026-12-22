@@ -70,7 +70,7 @@ fn phone_grid_shapes_match_spec_across_counts_and_widths() {
 
 #[test]
 fn phone_grid_geometry_handles_portrait_landscape_swap_and_desktop_window_pill() {
-    let mut s = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 844]);
+    let mut s = phone_session_for(Platform::Android, WorkspacePreset::Photographer, [390, 844]);
     s.dispatch(phone_metrics([390, 844], [0., 32., 0., 0.], [0., 32., 0., 24.], [44.; 4], [0.; 4], false, 0.)).unwrap();
     let p = s.phone_layout().unwrap();
     assert!(!p.landscape && !p.swapped);
@@ -440,18 +440,10 @@ fn phone_presets_and_tool_settings_bar_stay_independent_from_desktop() {
     assert!(!WorkspacePreset::Painter.phone_tool_settings_bar());
 
     let paint = WorkspacePreset::Illustrator.phone_grid_tiles();
-    assert_eq!(paint.len(), 12);
-    assert_eq!(paint[3], crate::PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Adjustments }));
-    assert_eq!(paint[5], crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::ScaleRotate }));
-    assert_eq!(paint[7], crate::PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: ToolSlotId::Blend }));
-    assert_eq!(paint[9], crate::PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: ToolSlotId::Fill }));
+    assert_eq!(paint.len(), 10);
+    assert_eq!(paint[4], crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::ScaleRotate }));
+    assert_eq!(paint[6], crate::PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: ToolSlotId::Blend }));
     assert!(WorkspacePreset::Illustrator.phone_tool_settings_bar());
-
-    let photo = WorkspacePreset::Photographer.phone_grid_tiles();
-    assert_eq!(photo.len(), 12);
-    assert_eq!(photo[5], crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Crop }));
-    assert_eq!(photo[7], crate::PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: ToolSlotId::PhotoRetouch }));
-    assert_eq!(photo[9], crate::PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: ToolSlotId::PhotoFill }));
     assert!(WorkspacePreset::Photographer.phone_tool_settings_bar());
 
     let mut s = phone_session_for(Platform::Android, WorkspacePreset::Painter, [390, 844]);
@@ -474,6 +466,33 @@ fn phone_presets_and_tool_settings_bar_stay_independent_from_desktop() {
     let mut p = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 844]);
     invoke(&mut p, CommandId::Select);
     assert!(p.state.settings_bar.is_some());
+}
+
+#[test]
+fn phone_photo_grid_is_paint_plus_filters_and_fill_and_saved_paint_grids_stay() {
+    let filters = crate::PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Adjustments });
+    let fill = crate::PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: ToolSlotId::Fill });
+    let paint = WorkspacePreset::Illustrator.phone_grid_tiles();
+    let photo = WorkspacePreset::Photographer.phone_grid_tiles();
+    assert!(!paint.contains(&filters) && !paint.contains(&fill));
+    assert_eq!(photo.len(), paint.len() + 2);
+    assert_eq!((photo[3], photo[9]), (filters, fill));
+    let photo_without_both: Vec<_> = photo.iter().copied().filter(|kind| ![filters, fill].contains(kind)).collect();
+    assert_eq!(photo_without_both, paint);
+
+    let mut layout = WorkspacePreset::Illustrator.layout(Platform::Android);
+    layout.insert_phone_tools(
+        WorkspacePreset::Illustrator,
+        None,
+        &[ToolbarControl::Panel { panel: Panel::Adjustments }, ToolbarControl::ToolSlot { slot: ToolSlotId::Fill }],
+    ).unwrap();
+    let saved = layout.phone_grid.clone().unwrap();
+    let restored: DockLayout = serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
+    assert_eq!(restored.effective_phone_grid(WorkspacePreset::Illustrator).as_ref(), &saved);
+    let mut s = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 844]);
+    s.mutate_session(|m| m.workspace.layout = restored).unwrap();
+    assert_eq!(s.state.effective_phone_grid().as_ref(), &saved);
+    assert!(saved.tiles.iter().any(|tile| tile.kind == filters) && saved.tiles.iter().any(|tile| tile.kind == fill));
 }
 
 #[test]
@@ -614,7 +633,7 @@ fn phone_snapshot_projects_workspace_pager_and_notices_fit_clear_area() {
     assert_eq!(snap.phone_workspace_pages.len(), 3);
     assert_eq!(snap.phone_workspace_index(), Some(0));
     assert_eq!(snap.phone_workspace_pages[0].tiles.len(), 6);
-    assert_eq!(snap.phone_workspace_pages[1].tiles.len(), 12);
+    assert_eq!(snap.phone_workspace_pages[1].tiles.len(), 10);
     assert_eq!(snap.phone_workspace_pages[2].tiles.len(), custom_grid.tiles.len());
     assert_eq!(snap.phone_neighbor_workspace(1).map(|p| p.id.as_str()), Some("builtin:workspace:illustrator"));
     assert!(snap.phone_neighbor_workspace(-1).is_none());

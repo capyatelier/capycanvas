@@ -5394,11 +5394,12 @@ mod tests {
         };
 
         let fwd_wide = linear([295.0, 94.0], [26.0, 94.0], 340, 20);
+        let fwd_paint = linear([245.0, 94.0], [26.0, 94.0], 340, 20);
         let back_wide = linear([50.0, 94.0], [275.0, 94.0], 250, 15);
         run_samples(1, &fwd_wide, (350, [26.0, 94.0]), &mut now_ns, &mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, &mut router, &mut scene_seq);
         assert_eq!(snap.layout.workspace_id.as_deref(), Some("builtin:workspace:illustrator"));
 
-        run_samples(2, &fwd_wide, (350, [26.0, 94.0]), &mut now_ns, &mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, &mut router, &mut scene_seq);
+        run_samples(2, &fwd_paint, (350, [26.0, 94.0]), &mut now_ns, &mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, &mut router, &mut scene_seq);
         assert_eq!(snap.layout.workspace_id.as_deref(), Some("builtin:workspace:photographer"));
 
         run_samples(3, &back_wide, (260, [275.0, 94.0]), &mut now_ns, &mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, &mut router, &mut scene_seq);

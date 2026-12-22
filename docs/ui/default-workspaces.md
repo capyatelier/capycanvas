@@ -19,11 +19,11 @@ into the restored editor before its controls appear.
 Each workspace also saves its own phone grid (`phone_grid`: ordered tiles and
 whether the tool settings bar shows; rows are derived from the tile count).
 Sketch starts with 6 tiles in one row (Capy, Gallery, ☰, Brush, Eraser, Color)
-and no tool settings bar; Paint starts with 12 tiles in two rows (Capy,
-Gallery, ☰, Filters, Select, Transform; Brush, Blend, Eraser, Fill, Layers,
-Color) with the tool settings bar; Photo starts with 12 tiles in two rows
-(Capy, Gallery, ☰, Filters, Select, Crop; Brush, Retouch, Eraser, Gradient and
-Fill (`PhotoFill`), Layers, Color) with the tool settings bar; see
+and no tool settings bar; Paint starts with 10 tiles in two rows (Capy,
+Gallery, ☰, Select, Transform; Brush, Blend, Eraser, Layers, Color) with the
+tool settings bar; Photo starts with Paint's tiles plus Filters and Fill, 12
+tiles in two rows (Capy, Gallery, ☰, Filters, Select, Transform; Brush, Blend,
+Eraser, Fill, Layers, Color) with the tool settings bar; see
 [phone defaults](../development/phone-layout.md#grid-defaults-and-customization).
 New Workspace copies its source's `phone_grid`. When `phone_grid` is absent
 (`None`), built-in workspaces resolve to their preset and custom workspaces

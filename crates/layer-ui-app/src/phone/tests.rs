@@ -1936,7 +1936,7 @@ fn steer8_iphone_round_trip_pager_flings_followed_by_short_fast_flick_reaches_pa
         assert_eq!(s1.as_deref(), Some(id_paint), "{case_label}: fling 1 Sketch->Paint");
         complete_switch(&mut h, id_paint, 1_000);
 
-        let s2 = run_fling(&mut h, 102, [295.0, 94.0], [26.0, 94.0], 340, 340, false);
+        let s2 = run_fling(&mut h, 102, [245.0, 94.0], [26.0, 94.0], 340, 340, false);
         assert_eq!(s2.as_deref(), Some(id_photo), "{case_label}: fling 2 Paint->Photo");
         complete_switch(&mut h, id_photo, 1_000);
 
@@ -3789,14 +3789,14 @@ fn steer10_portrait_sliders_default_right_and_follow_swap() {
 #[test]
 fn review10c_cancelled_swipe_then_fill_shows_fill_immediately_and_pairs_width() {
     let vp = [412.0, 891.0];
-    let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+    let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Photographer);
     h.host.set_reduced_motion(false);
-    let (id_sketch, id_paint) = ("builtin:workspace:painter", "builtin:workspace:illustrator");
+    let (id_sketch, id_photo) = ("builtin:workspace:painter", "builtin:workspace:photographer");
     let switcher = SwitcherFixture::new(Platform::Android, &[
         (id_sketch, "Sketch", WorkspacePreset::Painter),
-        (id_paint, "Paint", WorkspacePreset::Illustrator),
+        (id_photo, "Photo", WorkspacePreset::Photographer),
     ]);
-    switcher.activate(&mut h, id_paint);
+    switcher.activate(&mut h, id_photo);
     h.settle();
     let _ = h.frame();
 
@@ -3816,7 +3816,7 @@ fn review10c_cancelled_swipe_then_fill_shows_fill_immediately_and_pairs_width() 
     let fill_id = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
         .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: layer_ui::ToolSlotId::Fill })))
         .map(|t| t.id)
-        .expect("Paint Fill tile");
+        .expect("Photo Fill tile");
     let fill_rect = h.part_rect(PhonePart::Tile(fill_id)).expect("Fill tile hit rect");
     let tap_acts = h.tap(PhoneHarness::center(fill_rect));
     assert!(!tap_acts.is_empty(), "tapping Fill tile emits action");
@@ -3888,7 +3888,9 @@ fn review10d_cancelled_swipe_then_crop_drops_stale_brush_bar_immediately() {
             h.dark = dark;
             h.host.set_reduced_motion(false);
             switcher.activate(&mut h, id_photo);
-            h.settle();
+            let mut ws = h.session.state().workspace.clone();
+            ws.layout.insert_phone_tools(WorkspacePreset::Photographer, None, &[ToolbarControl::Command { command: CommandId::Crop }]).unwrap();
+            h.apply([UiAction::RestoreWorkspace { workspace: Box::new(ws) }]);
             let init = h.frame();
             assert!(
                 text_runs(&init).iter().any(|t| t.contains("Texture strength")),

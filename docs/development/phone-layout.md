@@ -249,8 +249,8 @@ is no bridge joining a tile to its sheet.
 | Workspace | Tool settings bar | Default phone grid |
 | --- | --- | --- |
 | Sketch | Off | Row 1 (6 × 1): Capy, Gallery, ☰, Brush (`DrawingBrush`), Eraser, Color |
-| Paint | On | Row 1: Capy, Gallery, ☰, Filters (`Adjustments`), Select, Transform (`ScaleRotate`) · Row 2 (6 × 2): Brush (`DrawingBrush`), Blend (`ToolSlotId::Blend`), Eraser, Fill (`ToolSlotId::Fill`), Layers, Color |
-| Photo | On | Row 1: Capy, Gallery, ☰, Filters (`Adjustments`), Select, Crop · Row 2 (6 × 2): Brush (`DrawingBrush`), Retouch (`ToolSlotId::PhotoRetouch`), Eraser, Gradient and Fill (`ToolSlotId::PhotoFill`), Layers, Color |
+| Paint | On | Row 1: Capy, Gallery, ☰, Select, Transform (`ScaleRotate`) · Row 2 (5 × 2): Brush (`DrawingBrush`), Blend (`ToolSlotId::Blend`), Eraser, Layers, Color |
+| Photo | On | Row 1: Capy, Gallery, ☰, Filters (`Adjustments`), Select, Transform (`ScaleRotate`) · Row 2 (6 × 2): Brush (`DrawingBrush`), Blend (`ToolSlotId::Blend`), Eraser, Fill (`ToolSlotId::Fill`), Layers, Color |
 
 - **Editing.** Hold any editable tile for **Remove Tool** and
   **Insert Tools…**, or hold and drag to reorder it in two dimensions across

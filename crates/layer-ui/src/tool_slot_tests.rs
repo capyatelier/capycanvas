@@ -1422,6 +1422,13 @@ fn sketch_phone_bucket_opens_fill_and_shape_picker_while_paint_keeps_bucket() {
     let mut paint = session(Platform::Android);
     paint.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Illustrator.layout(Platform::Android), ..WorkspaceState::default() }) }).unwrap();
     paint.state.phone.preset = WorkspacePreset::Illustrator;
+    paint.try_mutate_session(|m| {
+        m.workspace.layout.insert_phone_tools(
+            WorkspacePreset::Illustrator,
+            None,
+            &[ToolbarControl::ToolSlot { slot: ToolSlotId::Fill }],
+        )
+    }).unwrap();
     let paint_fill = paint.state().effective_phone_grid().tiles.iter()
         .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: ToolSlotId::Fill })).unwrap().id;
     paint.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: paint_fill } }).unwrap();

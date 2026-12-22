@@ -3486,8 +3486,8 @@ fn transform_selects_lines_on_vector_layers_and_tap_narrows_selection() {
     assert_eq!(header_tile.label, select_paths);
 
     let paint_tiles = WorkspacePreset::Illustrator.phone_grid_tiles();
-    assert_eq!(paint_tiles.len(), 12);
-    assert_eq!(paint_tiles[5], crate::PhoneTileKind::Control(scale_rotate));
+    assert_eq!(paint_tiles.len(), 10);
+    assert_eq!(paint_tiles[4], crate::PhoneTileKind::Control(scale_rotate));
     s.state.phone.preset = WorkspacePreset::Illustrator;
     let phone_tile = s.state.phone_tools().into_iter().find(|tile| tile.resolved_control == scale_rotate).unwrap();
     assert_eq!(phone_tile.choice.label, select_paths);
@@ -3498,7 +3498,7 @@ fn transform_selects_lines_on_vector_layers_and_tap_narrows_selection() {
     saved_layout.remove_phone_tool(WorkspacePreset::Illustrator, remove_id).unwrap();
     let saved_json = serde_json::to_string(&saved_layout).unwrap();
     let restored_layout: DockLayout = serde_json::from_str(&saved_json).unwrap();
-    assert_eq!(restored_layout.phone_grid.as_ref().unwrap().tiles.len(), 11);
+    assert_eq!(restored_layout.phone_grid.as_ref().unwrap().tiles.len(), 9);
     assert!(restored_layout.phone_grid.as_ref().unwrap().tiles.iter().all(|tile| tile.kind != crate::PhoneTileKind::Control(scale_rotate)));
 
     s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Illustrator.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
