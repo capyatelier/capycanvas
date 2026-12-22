@@ -546,6 +546,9 @@ impl Metrics {
             _ => self.f.field_height,
         }
     }
+    fn inline_control_height<I>(&self, control: &FormControl<'_, I>) -> f32 {
+        if self.brush_column && matches!(control, FormControl::Menu(_) | FormControl::Action(_) | FormControl::Color(_)) { self.control } else { self.control_height(control) }
+    }
     fn affixed_width(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, prefix: &str, unit: &str, chars: usize, menu: bool) -> f32 {
         let digits = ctx.measure_text("0", self.label, None).width * chars as f32;
         self.f.affix_pad * 2.0 + self.f.spin_pad * 2.0 + self.affix(ctx, prefix) + digits.ceil() + self.affix(ctx, unit) + if menu { self.f.toggle_width } else { 0.0 }
@@ -820,7 +823,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         };
         if matches!(row.control, FormControl::Button { .. }) { return m.f.button_row_height; }
         if m.brush_column {
-            return if m.stacked(&row.control) { m.label.line_height + BRUSH_SEGMENT_GAP + m.control } else { NUMBER_ROW_HEIGHT };
+            return if m.stacked(&row.control) { m.label.line_height + BRUSH_SEGMENT_GAP + m.control } else { NUMBER_ROW_HEIGHT.max(m.inline_control_height(&row.control)) };
         }
         if m.panel {
             if row.label.is_empty() && matches!(row.control, FormControl::Field { .. }) {
@@ -1707,7 +1710,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         } else if number {
             Rect::new(inner.max_x() - control_width, header + ((text_height.max(m.f.field_height) - m.f.field_height) * 0.5).round(), control_width, m.f.field_height)
         } else {
-            let control_height = if m.brush_column && matches!(row.control, FormControl::Menu(_) | FormControl::Action(_) | FormControl::Color(_)) { m.control } else { m.control_height(&row.control) };
+            let control_height = m.inline_control_height(&row.control);
             let x = if m.brush_column && row.label.is_empty() && matches!(row.control, FormControl::Menu(_) | FormControl::Action(_)) {
                 inner.x
             } else {
@@ -3355,6 +3358,38 @@ mod tests {
     use super::*;
     use ctk::{Component, Components, Effect, KeyModifiers, SceneAssembly, ToggleCatalog, DialogCatalog};
     use ctk_scene::TransformTree;
+
+    #[test]
+    fn brush_column_single_line_rows_hold_their_control_at_every_tile_size() {
+        struct Probe<'a>(Form<'a, u8>, Vec<FormLayout>);
+        impl Component for Probe<'_> {
+            type Key = u8;
+            type BuildCtx<'a> = Vec<CapyTheme>;
+            type EventCtx<'a> = ();
+            type Target = ();
+            type Msg = ();
+            fn key(&self) -> u8 { 0 }
+            fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, (), u8>) {
+                self.1 = inputs.current_frame().iter().map(|theme| self.0.layout(out, theme, 360.0, FormStyle::BrushColumn)).collect();
+            }
+        }
+        let row = |id, label, control| FormBlock::Row(FormRow { id, label, description: "", control, enabled: true });
+        let form = Form { blocks: vec![row(1u8, "Angle follows", FormControl::Menu("Fixed")), row(2, "Pressure", FormControl::Switch(true))] };
+        let scales = [layer_ui::TileStyle::Small, layer_ui::TileStyle::Medium, layer_ui::TileStyle::Large]
+            .map(|style| layer_ui::DrawerScale::from_tile_height(style.size()[1]));
+        let themes: Vec<CapyTheme> = scales.iter().map(|scale| CapyTheme::light_default().for_drawer(Some(*scale))).collect();
+        let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(Probe(form, Vec::new()));
+        comps.build_scene(&themes, [800.0, 600.0], 1.0, &mut assembly.splice_target());
+        let layouts = comps.get(&0).map(|probe| probe.1.clone()).expect("probe built");
+        for (theme, layout) in themes.iter().zip(&layouts) {
+            let control = theme.metrics.control_height;
+            let heights: Vec<f32> = layout.slots.iter().map(|slot| slot.area.height).collect();
+            assert!(heights.iter().all(|h| *h >= control), "rows {heights:?} must hold a {control} px control");
+            assert!(heights.iter().all(|h| *h >= NUMBER_ROW_HEIGHT), "rows {heights:?} keep the editor's {NUMBER_ROW_HEIGHT} px pitch");
+        }
+    }
 
     #[test]
     fn preference_groups_resolve_to_adwaita_boxed_list_geometry() {
