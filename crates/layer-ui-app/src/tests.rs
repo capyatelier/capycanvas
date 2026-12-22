@@ -24954,3 +24954,255 @@ fn ios_control_press_bounds_eraser_and_gpen_repro() {
         let _ = (BubbleAction::Tap { id: 0, position: [0.0, 0.0] }, BrushLibraryAction::BackToLibrary);
     }
 }
+
+#[test]
+fn in_window_menu_text_commands_act_on_focused_brush_size_field_not_canvas() {
+    for platform in [Platform::Gtk, Platform::Windows] {
+        let mut session = test_session_with_preset(platform, [1440, 900], WorkspacePreset::Illustrator);
+        let mut host = WorkspaceHost::with_platform(platform);
+        let snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene([1440.0, 900.0], 1.0, Some(true), 1_000);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+
+        let readout = host.latest_layout().hits.iter().find_map(|(r, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((Panel::ToolSettings, PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("size"), .. })) => Some(*r),
+            _ => None,
+        }).expect("Brush size readout in ToolSettings");
+        let center = [readout.x + readout.width * 0.5, readout.y + readout.height * 0.5];
+        let _ = host.pointer_click(center, [1440.0, 900.0], 2_000);
+        assert!(host.text_input_active(), "{platform:?}: clicking Brush size readout opens text editor");
+        let field_node = host.focused_a11y_node().expect("focused Brush size node");
+        let _ = host.key_event(&KeyPress {
+            keysym: ctk::text_edit::KEYSYM_RIGHT,
+            utf8: String::new(),
+            modifiers: KeyModifiers::default(),
+        }, 3_000);
+        let before = host.ime_state();
+        assert_eq!(before.anchor_byte, before.cursor_byte, "{platform:?}: caret collapsed before Select All");
+        let expected_text = before.surrounding_text.clone();
+        assert!(!expected_text.is_empty());
+
+        let click_menu = |host: &mut WorkspaceHost, menu: layer_ui::ApplicationMenu, command: CommandId, now: u64| {
+            let btn = host.target_rect(TargetQuery::Menu(menu)).expect("menu button");
+            let _ = host.pointer_event(
+                ContactPhase::Down,
+                PointerButton::Primary,
+                [btn.x + btn.width * 0.5, btn.y + btn.height * 0.5],
+                [1440.0, 900.0],
+                now,
+            );
+            let item_rect = host.active_menu_popup().expect("menu open").items.iter()
+                .find(|item| item.action == Some(UiAction::Invoke { command }))
+                .expect("menu command row").rect;
+            host.popup_pointer_click(host.menu_row_center(item_rect))
+        };
+
+        let selected = click_menu(&mut host, layer_ui::ApplicationMenu::Select, CommandId::SelectAll, 4_000);
+        let canvas_actions: Vec<_> = selected.ui_actions().cloned().collect();
+        assert!(canvas_actions.is_empty(), "{platform:?}: Select > Select All while Brush size is focused must not target canvas: {canvas_actions:?}");
+        assert!(host.text_input_active(), "{platform:?}: Brush size must stay focused after menu Select All");
+        let after = host.ime_state();
+        assert_eq!(
+            (after.anchor_byte.min(after.cursor_byte), after.anchor_byte.max(after.cursor_byte)),
+            (0, expected_text.len() as u32),
+            "{platform:?}: menu Select All must select entire Brush size text: {after:?}"
+        );
+
+        let copied = click_menu(&mut host, layer_ui::ApplicationMenu::Edit, CommandId::Copy, 5_000);
+        assert!(copied.ui_actions().next().is_none(), "{platform:?}: menu Copy must not target canvas");
+        assert!(
+            copied.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(ctk::Effect::WriteClipboardText(t)) if *t == expected_text)),
+            "{platform:?}: menu Copy in Brush size must write clipboard text: {:?}",
+            copied.ops
+        );
+
+        let cut = click_menu(&mut host, layer_ui::ApplicationMenu::Edit, CommandId::Cut, 6_000);
+        assert!(cut.ui_actions().next().is_none(), "{platform:?}: menu Cut must not target canvas");
+        assert!(
+            cut.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(ctk::Effect::WriteClipboardText(t)) if *t == expected_text)),
+            "{platform:?}: menu Cut in Brush size must write clipboard text: {:?}",
+            cut.ops
+        );
+        assert_eq!(host.ime_state().surrounding_text, "");
+
+        let paste = click_menu(&mut host, layer_ui::ApplicationMenu::Edit, CommandId::PasteImage, 7_000);
+        assert!(paste.ui_actions().next().is_none(), "{platform:?}: menu Paste must not target canvas");
+        assert!(
+            paste.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(ctk::Effect::ReadClipboardText(n)) if *n == field_node)),
+            "{platform:?}: menu Paste in Brush size must read clipboard for focused node: {:?}",
+            paste.ops
+        );
+        let pasted = host.paste_text(field_node, "64".into(), 8_000);
+        assert!(pasted.consumed && host.ime_state().surrounding_text == "64");
+
+        let esc = host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 9_000);
+        assert!(esc.consumed && !host.text_input_active());
+        let canvas_select = click_menu(&mut host, layer_ui::ApplicationMenu::Select, CommandId::SelectAll, 10_000);
+        assert_eq!(
+            canvas_select.into_ui_actions().collect::<Vec<_>>(),
+            vec![UiAction::Invoke { command: CommandId::SelectAll }],
+            "{platform:?}: Select > Select All without text focus must still select canvas"
+        );
+    }
+}
+
+#[test]
+fn menu_action_text_commands_act_on_focused_text_fields_and_gallery_across_hosts() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ColorEditorDialogAction, ColorSlot, HostRequestKind, gallery::{GalleryAction, GalleryItem, GalleryRoute, ScreenMode}};
+    use layer_ui_kit::components::form::FormTarget as T;
+    use layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID;
+
+    let effects = |out: &crate::UiEventOutcome| -> Vec<ctk::Effect> {
+        out.ops.iter().filter_map(|op| match op { AppOutputOp::Effect(effect) => Some(effect.clone()), _ => None }).collect()
+    };
+
+    for platform in [Platform::Mac, Platform::Gtk, Platform::Windows] {
+        let mut session = test_session_with_preset(platform, [1440, 900], WorkspacePreset::Illustrator);
+        let mut host = WorkspaceHost::with_platform(platform);
+        let snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene([1440.0, 900.0], 1.0, Some(true), 1_000);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+
+        let readout = host.latest_layout().hits.iter().find_map(|(r, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((Panel::ToolSettings, PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("size"), .. })) => Some(*r),
+            _ => None,
+        }).expect("Brush size readout");
+        let _ = host.pointer_click([readout.x + readout.width * 0.5, readout.y + readout.height * 0.5], [1440.0, 900.0], 2_000);
+        assert!(host.text_input_active());
+        let size_node = host.focused_a11y_node().expect("size node");
+        let _ = host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_RIGHT, utf8: String::new(), modifiers: KeyModifiers::default() }, 3_000);
+        let orig_size = host.ime_state().surrounding_text.clone();
+        assert_eq!(host.ime_state().anchor_byte, host.ime_state().cursor_byte);
+
+        let sel = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::SelectAll }, 4_000);
+        assert!(sel.ui_actions().next().is_none(), "{platform:?}: Brush size SelectAll must not hit canvas");
+        let ime = host.ime_state();
+        assert_eq!((ime.anchor_byte.min(ime.cursor_byte), ime.anchor_byte.max(ime.cursor_byte)), (0, orig_size.len() as u32));
+
+        let copy = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::Copy }, 5_000);
+        assert!(copy.ui_actions().next().is_none());
+        assert!(effects(&copy).contains(&ctk::Effect::WriteClipboardText(orig_size.clone())));
+
+        let cut = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::Cut }, 6_000);
+        assert!(cut.ui_actions().next().is_none());
+        assert!(effects(&cut).contains(&ctk::Effect::WriteClipboardText(orig_size.clone())));
+        assert_eq!(host.ime_state().surrounding_text, "");
+
+        let paste = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::PasteImage }, 7_000);
+        assert!(paste.ui_actions().next().is_none());
+        assert!(effects(&paste).contains(&ctk::Effect::ReadClipboardText(size_node)));
+        assert!(host.paste_text(size_node, "88".into(), 8_000).consumed);
+        assert_eq!(host.ime_state().surrounding_text, "88");
+
+        let undo = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::Undo }, 9_000);
+        assert!(undo.ui_actions().next().is_none(), "{platform:?}: Brush size Undo must not hit canvas");
+        assert_eq!(host.ime_state().surrounding_text, "");
+
+        let redo = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::Redo }, 10_000);
+        assert!(redo.ui_actions().next().is_none(), "{platform:?}: Brush size Redo must not hit canvas");
+        assert_eq!(host.ime_state().surrounding_text, "88");
+
+        let _ = host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 11_000);
+        assert!(!host.text_input_active());
+
+        for cmd in [CommandId::SelectAll, CommandId::Cut, CommandId::Copy, CommandId::PasteImage, CommandId::Undo, CommandId::Redo] {
+            let out = host.dispatch_menu_action(UiAction::Invoke { command: cmd }, 12_000);
+            assert_eq!(out.into_ui_actions().collect::<Vec<_>>(), vec![UiAction::Invoke { command: cmd }], "{platform:?}: {cmd:?} without text focus must reach canvas");
+        }
+
+        session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+        let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+        session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+        let snap = snap_from(&mut session, None, 2);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 13_000);
+        host.build_scene([1440.0, 900.0], 1.0, Some(true), 13_000);
+        host.record_submitted_scene(2);
+        host.ack_scene_presented(2);
+        let hex = snap.color_editor.as_ref().unwrap().form.editor.hex.clone();
+
+        let dialog_copy = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::Copy }, 14_000);
+        assert!(dialog_copy.ui_actions().next().is_none());
+        assert!(effects(&dialog_copy).contains(&ctk::Effect::WriteClipboardText(hex.clone())));
+        let dialog_paste = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::PasteImage }, 15_000);
+        assert!(dialog_paste.ui_actions().next().is_none());
+        assert!(effects(&dialog_paste).contains(&ctk::Effect::ReadClipboardText(PAGE_DIALOG_NODE_ID)));
+        let dialog_sel = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::SelectAll }, 16_000);
+        assert!(dialog_sel.ui_actions().next().is_none(), "{platform:?}: modal ColorEditor must not pass SelectAll to canvas");
+
+        let hex_node = dialog_node(D::ColorHex, T::Field);
+        let _ = a11y_action(&mut host, accesskit::Action::Focus, hex_node, None, 17_000);
+        assert!(host.text_input_active());
+        let _ = host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_RIGHT, utf8: String::new(), modifiers: KeyModifiers::default() }, 18_000);
+        assert_eq!(host.ime_state().anchor_byte, host.ime_state().cursor_byte);
+
+        let hex_sel = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::SelectAll }, 19_000);
+        assert!(hex_sel.ui_actions().next().is_none(), "{platform:?}: ColorHex SelectAll must not hit canvas");
+        let hex_ime = host.ime_state();
+        assert_eq!((hex_ime.anchor_byte.min(hex_ime.cursor_byte), hex_ime.anchor_byte.max(hex_ime.cursor_byte)), (0, hex.len() as u32));
+        let hex_copy = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::Copy }, 20_000);
+        assert!(hex_copy.ui_actions().next().is_none());
+        assert!(effects(&hex_copy).contains(&ctk::Effect::WriteClipboardText(hex.clone())));
+        let hex_cut = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::Cut }, 21_000);
+        assert!(hex_cut.ui_actions().next().is_none());
+        assert!(effects(&hex_cut).contains(&ctk::Effect::WriteClipboardText(hex.clone())));
+        assert_eq!(host.ime_state().surrounding_text, "");
+        let hex_paste = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::PasteImage }, 22_000);
+        assert!(hex_paste.ui_actions().next().is_none());
+        assert!(effects(&hex_paste).contains(&ctk::Effect::ReadClipboardText(hex_node)));
+        assert!(host.paste_text(hex_node, "#112233".into(), 23_000).consumed);
+        assert_eq!(host.ime_state().surrounding_text, "#112233");
+        let hex_undo = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::Undo }, 24_000);
+        assert!(hex_undo.ui_actions().next().is_none());
+        assert_eq!(host.ime_state().surrounding_text, "");
+        let hex_redo = host.dispatch_menu_action(UiAction::Invoke { command: CommandId::Redo }, 25_000);
+        assert!(hex_redo.ui_actions().next().is_none());
+        assert_eq!(host.ime_state().surrounding_text, "#112233");
+
+        let mut gallery_session = test_session_with_preset(platform, [1440, 900], WorkspacePreset::Illustrator);
+        gallery_session.set_gallery_shown(true);
+        let mut gallery_snap = (*snap_from(&mut gallery_session, None, 1)).clone();
+        let gallery = Arc::make_mut(&mut gallery_snap.gallery);
+        gallery.screen = ScreenMode::Gallery;
+        gallery.route = GalleryRoute::Root;
+        gallery.items = vec![GalleryItem::Drawing(layer_ui::gallery::GalleryDrawing {
+            id: layer_ui::gallery::GalleryRef {
+                folder: layer_ui::gallery::FolderId::primary(),
+                entry: layer_ui::gallery::GalleryEntryId("study.capy".into()),
+            },
+            name: "Study".into(),
+            stack: None,
+            canvas_size: Some([1024, 768]),
+            modified_ms: 1,
+            bytes: 100,
+            open_tab: Some(1),
+            on_this_device: true,
+            cloud: layer_ui::gallery::CloudState::Local,
+            deleted_ms: None,
+            original_stack: None,
+            has_import_report: false,
+            has_import_notes: false,
+            importing: false,
+        })];
+        let mut gallery_host = WorkspaceHost::with_platform(platform);
+        gallery_host.update_snapshot(Arc::new(gallery_snap.clone()), 0);
+        gallery_host.build_scene([1440.0, 900.0], 1.0, Some(true), 0);
+        gallery_host.snap_screen_switch_for_input();
+        let gal_sel = gallery_host.dispatch_menu_action(UiAction::Invoke { command: CommandId::SelectAll }, 1_000);
+        assert_eq!(
+            gal_sel.into_ui_actions().collect::<Vec<_>>(),
+            vec![UiAction::Gallery { action: GalleryAction::SelectAll }],
+            "{platform:?}: Gallery menu SelectAll must select gallery items, not canvas"
+        );
+        Arc::make_mut(&mut gallery_snap.gallery).route = GalleryRoute::Trash;
+        gallery_host.update_snapshot(Arc::new(gallery_snap), 2_000);
+        gallery_host.build_scene([1440.0, 900.0], 1.0, Some(true), 2_000);
+        let trash_sel = gallery_host.dispatch_menu_action(UiAction::Invoke { command: CommandId::SelectAll }, 3_000);
+        assert!(trash_sel.ui_actions().next().is_none(), "{platform:?}: Trash menu SelectAll must not fall through to canvas");
+    }
+}

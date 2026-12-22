@@ -140,6 +140,12 @@ pub(crate) fn layer_context_menu(snap: &UiSnapshot, request: u64, target: layer_
 }
 
 impl MenuSource {
+    pub(crate) fn key(&self) -> &AppPopupKey {
+        match self {
+            Self::Published(key) | Self::Frozen(key, _) => key,
+        }
+    }
+
     pub(crate) fn open(self, anchor: ctk_scene::Rect, opener: Option<(MountId, Option<accesskit::NodeId>)>) -> crate::panels::AppIntent {
         crate::panels::AppIntent::OpenMenu { source: self, anchor, opener }
     }

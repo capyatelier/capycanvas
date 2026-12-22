@@ -147,6 +147,7 @@ pub enum CapyUiEvent {
     WorkspaceCloseRecovery(bool),
     SessionRecovery(Option<Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>),
     ShowDrawings,
+    MenuAction(UiAction),
     GalleryLiveTexture { key: u64, texture: Option<u64> },
     TransitionHeroPresented(Option<(u64, [f32; 4])>),
     TransitionHeroWhole(Option<u64>),
@@ -1416,6 +1417,10 @@ impl CtkApp for CapyCtkApp {
                     CapyUiEvent::ShowDrawings => {
                         let opened = self.host.open_drawing_selector(now_ns);
                         AppDirty { rebuild: opened, a11y: opened }
+                    }
+                    CapyUiEvent::MenuAction(action) => {
+                        let out = self.host.dispatch_menu_action(action, now_ns);
+                        return NotifyOutcome::from(self.convert_outcome(out, now_ns));
                     }
                     CapyUiEvent::GalleryLiveTexture { key, texture } => AppDirty {
                         rebuild: self.host.set_gallery_live_texture(key, texture),
@@ -5943,5 +5948,137 @@ mod tests {
             }
         }
         assert!(top_controls >= 3, "expected gallery top bar controls below status bar, got {top_controls}");
+    }
+
+    #[test]
+    fn menu_action_event_routes_mac_text_commands_to_focused_fields_and_gallery_not_canvas() {
+        use ctk_runtime::ui::{AppEvent, AppInput, CtkApp, OutcomeOp};
+        use layer_ui::{ColorEditorDialogAction, ColorSlot, CommandId, HostRequestKind, Platform, UiAction, WorkspacePreset};
+        use layer_ui::gallery::{CloudState, FolderId, GalleryAction, GalleryDrawing, GalleryEntryId, GalleryItem, GalleryRef, GalleryRoute, ScreenMode};
+
+        let vp = [1440.0, 900.0];
+        let (mut session, mut snap, mut seq) = measured_preset(vp, Platform::Mac, WorkspacePreset::Illustrator, 1.0);
+        let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        app.set_accessibility_active(true);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1_000 });
+        let _ = app.build_scene(vp, 1.0, 1_000);
+        let _ = app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), pointer: None, now_ns: 1_500 });
+
+        let size_node = app.build_a11y_tree().nodes.iter().find_map(|(id, node)| {
+            (node.author_id() == Some("tool-setting-size")).then_some((*id, node.bounds()?))
+        }).expect("Brush size readout node");
+        let center = [(size_node.1.x0 + size_node.1.x1) as f32 * 0.5, (size_node.1.y0 + size_node.1.y1) as f32 * 0.5];
+        let _ = app.handle_input(AppInput::Pointer {
+            phase: ctk::PointerPhase::Down,
+            source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+            pos: center, viewport: vp, modifiers: Default::default(), press_grant: None,
+            presentation: None, input_ns: 2_000, now_ns: 2_000, window_leave: false,
+        });
+        let _ = app.handle_input(AppInput::Pointer {
+            phase: ctk::PointerPhase::Up,
+            source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+            pos: center, viewport: vp, modifiers: Default::default(), press_grant: None,
+            presentation: None, input_ns: 2_100, now_ns: 2_100, window_leave: false,
+        });
+        assert!(app.host.text_input_active());
+        let _ = app.handle_input(AppInput::Key {
+            key: ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RIGHT, utf8: String::new(), modifiers: Default::default() }.into(),
+            input_ns: 2_200, now_ns: 2_200,
+        });
+        let orig = app.ime_state().surrounding_text.clone();
+        assert_eq!(app.ime_state().anchor_byte, app.ime_state().cursor_byte);
+
+        let menu = |app: &mut CapyCtkApp, command: CommandId, now_ns: u64| {
+            app.notify(AppEvent::Custom {
+                query: CapyUiEvent::MenuAction(UiAction::Invoke { command }),
+                viewport: vp, scale: 1.0, now_ns,
+            })
+        };
+        let ui_actions = |ops: &[OutcomeOp<CapyAction>]| -> Vec<UiAction> {
+            ops.iter().filter_map(|op| match op {
+                OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, .. })) => Some(action.clone()),
+                _ => None,
+            }).collect()
+        };
+
+        let sel = menu(&mut app, CommandId::SelectAll, 3_000);
+        assert!(ui_actions(&sel.ops).is_empty(), "Mac menu SelectAll in Brush size must not dispatch to canvas: {:?}", ui_actions(&sel.ops));
+        let ime = app.ime_state();
+        assert_eq!((ime.anchor_byte.min(ime.cursor_byte), ime.anchor_byte.max(ime.cursor_byte)), (0, orig.len() as u32));
+
+        let copy = menu(&mut app, CommandId::Copy, 3_100);
+        assert!(ui_actions(&copy.ops).is_empty());
+        assert!(copy.ops.iter().any(|op| matches!(op, OutcomeOp::Effect(ctk::Effect::WriteClipboardText(t)) if *t == orig)));
+
+        let _ = app.handle_input(AppInput::Key {
+            key: ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }.into(),
+            input_ns: 3_200, now_ns: 3_200,
+        });
+        assert!(!app.host.text_input_active());
+        let canvas_sel = menu(&mut app, CommandId::SelectAll, 3_300);
+        assert_eq!(ui_actions(&canvas_sel.ops), vec![UiAction::Invoke { command: CommandId::SelectAll }]);
+        let canvas_undo = menu(&mut app, CommandId::Undo, 3_400);
+        assert_eq!(ui_actions(&canvas_undo.ops), vec![UiAction::Invoke { command: CommandId::Undo }]);
+
+        session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+        let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+        let change = session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, change, seq);
+        let hex = snap.color_editor.as_ref().unwrap().form.editor.hex.clone();
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 4_000 });
+        let _ = app.build_scene(vp, 1.0, 4_000);
+        let _ = app.notify(AppEvent::ScenePresented { scene_seq: 2, retain_from: 2, scroll_offsets: Arc::from([]), pointer: None, now_ns: 4_050 });
+        let hex_node = app.build_a11y_tree().nodes.iter().find_map(|(id, node)| {
+            (node.role() == accesskit::Role::TextInput && node.value() == Some(hex.as_str())).then_some(*id)
+        }).expect("ColorEditor hex input node");
+        let _ = app.handle_input(AppInput::AccessibilityAction {
+            request: accesskit::ActionRequest { action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT, target_node: hex_node, data: None },
+            now_ns: 4_100,
+        });
+        assert!(app.host.text_input_active());
+        let _ = app.handle_input(AppInput::Key {
+            key: ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RIGHT, utf8: String::new(), modifiers: Default::default() }.into(),
+            input_ns: 4_200, now_ns: 4_200,
+        });
+        assert_eq!(app.ime_state().anchor_byte, app.ime_state().cursor_byte);
+        let hex_sel = menu(&mut app, CommandId::SelectAll, 4_300);
+        assert!(ui_actions(&hex_sel.ops).is_empty(), "Mac menu SelectAll in Color hex must not dispatch to canvas");
+        let hex_ime = app.ime_state();
+        assert_eq!((hex_ime.anchor_byte.min(hex_ime.cursor_byte), hex_ime.anchor_byte.max(hex_ime.cursor_byte)), (0, hex.len() as u32));
+        let hex_cut = menu(&mut app, CommandId::Cut, 4_400);
+        assert!(ui_actions(&hex_cut.ops).is_empty());
+        assert!(hex_cut.ops.iter().any(|op| matches!(op, OutcomeOp::Effect(ctk::Effect::WriteClipboardText(t)) if *t == hex)));
+        assert_eq!(app.ime_state().surrounding_text, "");
+
+        let (mut gal_session, mut gal_snap, _) = measured_preset(vp, Platform::Mac, WorkspacePreset::Illustrator, 1.0);
+        gal_session.set_gallery_shown(true);
+        let gallery = Arc::make_mut(&mut gal_snap.gallery);
+        gallery.screen = ScreenMode::Gallery;
+        gallery.route = GalleryRoute::Root;
+        gallery.items = vec![GalleryItem::Drawing(GalleryDrawing {
+            id: GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId("study.capy".into()) },
+            name: "Study".into(),
+            stack: None,
+            canvas_size: Some([1024, 768]),
+            modified_ms: 1,
+            bytes: 100,
+            open_tab: Some(1),
+            on_this_device: true,
+            cloud: CloudState::Local,
+            deleted_ms: None,
+            original_stack: None,
+            has_import_report: false,
+            has_import_notes: false,
+            importing: false,
+        })];
+        let (gal_owner, _gal_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut gal_app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), gal_owner, Arc::new(CapyChrome::default()));
+        let _ = gal_app.notify(AppEvent::Snapshot { snapshot: Arc::new(gal_snap), now_ns: 5_000 });
+        let _ = gal_app.build_scene(vp, 1.0, 5_000);
+        let _ = gal_app.notify(AppEvent::Custom { query: CapyUiEvent::SnapScreenSwitch, viewport: vp, scale: 1.0, now_ns: 5_100 });
+        let gal_sel = menu(&mut gal_app, CommandId::SelectAll, 5_200);
+        assert_eq!(ui_actions(&gal_sel.ops), vec![UiAction::Gallery { action: GalleryAction::SelectAll }]);
     }
 }

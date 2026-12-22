@@ -1,19 +1,19 @@
 use ctk_apple::{MenuBarItem, MenuBarSource, MenuKey, MenuRole};
 use layer_ui::{ApplicationMenu, CommandId, ContextMenuItem, Localizer, MessageId, NativeKeyBinding, UiAction, UiLanguage, UiSnapshot};
-use layer_ui_owner::{CapySharedState, OwnerMsg, OwnerSender};
-use std::sync::{Arc, Mutex, mpsc};
+use layer_ui_owner::{CapySharedState, MenuActionSender};
+use std::sync::{Arc, Mutex};
 
 const QUIT: u64 = u64::MAX;
 
 pub struct ApplicationMenuBar {
     shared: Arc<CapySharedState>,
-    owner: OwnerSender,
+    menu: MenuActionSender,
     actions: Mutex<Vec<Vec<UiAction>>>,
 }
 
 impl ApplicationMenuBar {
-    pub fn new(shared: Arc<CapySharedState>, owner: OwnerSender) -> Self {
-        Self { shared, owner, actions: Mutex::new(vec![Vec::new(); ApplicationMenu::ALL.len() + 1]) }
+    pub fn new(shared: Arc<CapySharedState>, menu: MenuActionSender) -> Self {
+        Self { shared, menu, actions: Mutex::new(vec![Vec::new(); ApplicationMenu::ALL.len() + 1]) }
     }
 
     fn snapshot(&self) -> Option<Arc<UiSnapshot>> {
@@ -134,14 +134,13 @@ impl MenuBarSource for ApplicationMenuBar {
 
     fn activate(&self, action: u64) {
         if action == QUIT {
-            self.owner.send(OwnerMsg::RequestClose);
+            self.menu.request_close();
             return;
         }
         let (menu, index) = ((action >> 32) as usize, (action & u64::from(u32::MAX)) as usize);
         let chosen = self.actions.lock().unwrap().get(menu).and_then(|actions| actions.get(index)).cloned();
         if let Some(chosen) = chosen {
-            let (reply, _) = mpsc::channel();
-            self.owner.send(OwnerMsg::Dispatch(chosen, reply));
+            self.menu.dispatch(chosen);
         }
     }
 }

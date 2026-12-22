@@ -1,6 +1,6 @@
 use crate::capy_app::{
     CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState, CapyUiEvent,
-    FrameClockAdapter, HostServices, PenInfoResolver,
+    CapyUiSender, FrameClockAdapter, HostServices, PenInfoResolver,
 };
 use crate::owner::{OwnerInit, OwnerSender, owner_channel, start_owner_loop};
 use crate::owner_state::{OwnerMsg, OwnerQuery};
@@ -90,6 +90,22 @@ pub struct CanvasHostInit {
     pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
     pub screen: Option<ScreenInfo>,
     pub pen_info_fn: PenInfoResolver,
+}
+
+#[derive(Clone)]
+pub struct MenuActionSender {
+    ui: CapyUiSender,
+    owner: OwnerSender,
+}
+
+impl MenuActionSender {
+    pub fn dispatch(&self, action: UiAction) {
+        let _ = self.ui.send(UiMsg::App(CapyUiEvent::MenuAction(action), Delivery::Inline));
+    }
+
+    pub fn request_close(&self) {
+        self.owner.send(OwnerMsg::RequestClose);
+    }
 }
 
 pub struct GpuApp {
@@ -196,6 +212,10 @@ impl GpuApp {
 
     pub fn request_close(&self) {
         self.owner.send(OwnerMsg::RequestClose);
+    }
+
+    pub fn menu_actions(&self) -> MenuActionSender {
+        MenuActionSender { ui: self.host.ui_tx.clone(), owner: self.owner.clone() }
     }
 
     pub fn respond_document_close(

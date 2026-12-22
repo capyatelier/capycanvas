@@ -238,7 +238,7 @@ mod host {
             },
         )?;
         #[cfg(target_os = "macos")]
-        ctk_apple::install_menu_bar(Arc::new(crate::menu_bar::ApplicationMenuBar::new(Arc::clone(&app.shared), app.owner.clone())));
+        ctk_apple::install_menu_bar(Arc::new(crate::menu_bar::ApplicationMenuBar::new(Arc::clone(&app.shared), app.menu_actions())));
         Ok(app)
     }
 

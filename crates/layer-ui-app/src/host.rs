@@ -1759,7 +1759,25 @@ impl WorkspaceHost {
     }
     pub fn open_menu_popup(&mut self, menu: ApplicationMenu, anchor: Rect, input_ns: u64) -> bool {
         let mut out = WindowOutcome::default();
-        open_menu(&mut self.components, &mut self.state, MenuSource::Published(AppPopupKey::Application(menu)), anchor, input_ns, None, &mut out)
+        self.open_menu_preserving_text_focus(MenuSource::Published(AppPopupKey::Application(menu)), anchor, input_ns, None, &mut out)
+    }
+
+    fn open_menu_preserving_text_focus(
+        &mut self,
+        source: MenuSource,
+        anchor: Rect,
+        input_ns: u64,
+        opener: Option<(MountId, Option<NodeId>)>,
+        out: &mut WindowOutcome<AppIntent>,
+    ) -> bool {
+        let text_opener = matches!(source.key(), AppPopupKey::Application(_))
+            .then(|| self.text_input_active().then(|| self.focused_mount_node()).flatten())
+            .flatten();
+        let opened = open_menu(&mut self.components, &mut self.state, source, anchor, input_ns, opener, out);
+        if opened && let Some(text_opener) = text_opener {
+            self.components.focus_mut().replace_scope_opener(ctk::FocusScopeKind::MenuCascade, Some(text_opener));
+        }
+        opened
     }
     pub fn popup_scene(&self, slot: ctk::PopupSlot, dark: Option<bool>, scale: f32) -> Option<SceneTransaction> {
         let theme = self.state.frame_theme(dark);
@@ -2306,11 +2324,57 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
 
+    fn primary_modifier(&self) -> ctk::PrimaryModifier {
+        if matches!(self.state.platform, Platform::Mac | Platform::Ios | Platform::WebApple) {
+            ctk::PrimaryModifier::Command
+        } else {
+            ctk::PrimaryModifier::Control
+        }
+    }
+
+    fn text_edit_key_for_command(&self, command: CommandId) -> Option<KeyPress> {
+        let (keysym, shift) = match command {
+            CommandId::SelectAll => (u32::from('a'), false),
+            CommandId::Cut => (u32::from('x'), false),
+            CommandId::Copy => (u32::from('c'), false),
+            CommandId::PasteImage => (u32::from('v'), false),
+            CommandId::Undo => (u32::from('z'), false),
+            CommandId::Redo => (u32::from('z'), true),
+            _ => return None,
+        };
+        let mut modifiers = KeyModifiers::press_primary(self.primary_modifier());
+        modifiers.shift = shift;
+        Some(KeyPress { keysym, utf8: String::new(), modifiers })
+    }
+
+    fn try_dispatch_text_edit_command(&mut self, action: &UiAction, now_ns: u64) -> Option<UiEventOutcome> {
+        let UiAction::Invoke { command } = action else { return None };
+        let key = self.text_edit_key_for_command(*command)?;
+        let modal_active = self.popup_takes_keys()
+            && self.active_menu_popup().is_none()
+            && !self.state.snapshot.as_deref().is_some_and(crate::overlays::key_capture);
+        if self.text_input_active() || modal_active || (*command == CommandId::SelectAll && self.is_gallery_settled()) {
+            let mut edited = self.key_event(&key, now_ns);
+            edited.consumed = true;
+            return Some(edited);
+        }
+        None
+    }
+
+    pub fn dispatch_menu_action(&mut self, action: UiAction, now_ns: u64) -> UiEventOutcome {
+        let win = WindowOutcome {
+            ops: vec![UpdateOp::Intent(AppIntent::from(action))],
+            consumed: true,
+            ..Default::default()
+        };
+        self.finish_outcome(win, now_ns)
+    }
+
     fn run_text_edit(&mut self, action: layer_ui::TextEditAction, now_ns: u64) -> UiEventOutcome {
         let Some(node) = self.text_edit_target.take() else { return UiEventOutcome::default() };
         self.set_focused_a11y_node_keyboard(Some(node));
         let keysym = action.letter().chars().next().map_or(0, u32::from);
-        self.key_event(&KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers::press_primary(ctk::PrimaryModifier::Control) }, now_ns)
+        self.key_event(&KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers::press_primary(self.primary_modifier()) }, now_ns)
     }
 
     pub fn paste_text(&mut self, node: NodeId, text: String, now_ns: u64) -> UiEventOutcome {
@@ -2852,6 +2916,14 @@ impl WorkspaceHost {
                             out.needs_rebuild = true;
                         }
                     }
+                    AppIntent::Session(SessionCommand::Ui(action)) if matches!(action, UiAction::Invoke { .. }) => {
+                        if let Some(edited) = self.try_dispatch_text_edit_command(&action, now_ns) {
+                            out.merge_changes(&edited);
+                            out.ops.extend(edited.ops);
+                        } else {
+                            out.ops.push(AppOutputOp::Action(SessionCommand::Ui(action)));
+                        }
+                    }
                     AppIntent::Session(command) => out.ops.push(AppOutputOp::Action(command)),
                     AppIntent::Copy { text, target } => {
                         out.ops.push(AppOutputOp::Effect(ctk::Effect::WriteClipboardText(text)));
@@ -2875,7 +2947,7 @@ impl WorkspaceHost {
                     }
                     AppIntent::OpenMenu { source, anchor, opener } => {
                         let mut nested = WindowOutcome::default();
-                        if open_menu(&mut self.components, &mut self.state, source, anchor, now_ns, opener, &mut nested) {
+                        if self.open_menu_preserving_text_focus(source, anchor, now_ns, opener, &mut nested) {
                             self.merge_outcome(nested, now_ns, out);
                         }
                     }
