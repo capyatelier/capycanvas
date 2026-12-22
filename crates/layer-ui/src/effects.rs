@@ -2059,25 +2059,47 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         layer_render::FilterPreparation::new(key, program, scene)
     }
-    fn insert_effect(&mut self, effect: Arc<str>, destination: Option<(OccurrenceHandle, u64)>) -> GateResult<()> {
-        if self.state.customization.drawer.as_ref().is_none_or(|d| d.layer_properties.is_none()) {
+    fn insert_effect(&mut self, effect: Arc<str>, destination: Option<(OccurrenceHandle, u64)>) -> GateResult<u32> {
+        let phone = self.phone_layout().is_some();
+        let in_layer_drawer = self.state.customization.drawer.as_ref().is_some_and(|d| d.layer_properties.is_some());
+        if !phone && !in_layer_drawer {
             self.check_session_gate()?;
         }
         match self.filter_insertion(effect, destination)? {
-            Some(FilterInsertion::Select(handle)) => return Ok(self.layer_action(crate::LayerAction::Select { id: occurrence_token(handle), mask: false })?),
+            Some(FilterInsertion::Select(handle)) => {
+                self.layer_action(crate::LayerAction::Select { id: occurrence_token(handle), mask: false })?;
+                if !phone && !in_layer_drawer {
+                    return Ok(0);
+                }
+            }
             Some(FilterInsertion::Edit(edit, operations)) => self.layer_edit_with(*edit, operations)?,
-            None => return Ok(()),
+            None => return Ok(0),
         }
         self.state.customization.expanded = None;
         if let Some(drawer) = self.state.customization.drawer.as_mut().filter(|d| d.layer_properties.is_some()) {
             drawer.layer_properties = Some(true);
-        } else {
-            self.try_mutate_session(|m| m.workspace.layout.reveal_after(Panel::Properties, Panel::Adjustments))?;
+            return Ok(regions::CUSTOMIZATION);
         }
-        Ok(())
+        if phone {
+            let mut extra = self.close_phone_sheets_except(Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
+            if std::mem::take(&mut self.state.phone.hidden) {
+                extra |= regions::COMMANDS;
+            }
+            self.state.customization.drawer = Some(ContentDrawer::for_control_in(
+                ToolbarControl::Panel { panel: Panel::Properties },
+                DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet },
+                false,
+            )?);
+            return Ok(regions::CUSTOMIZATION | extra);
+        }
+        self.try_mutate_session(|m| m.workspace.layout.reveal_after(Panel::Properties, Panel::Adjustments))?;
+        Ok(0)
     }
-    pub(super) fn effect_action(&mut self, action: EffectAction) -> GateResult<()> {
-        if let Some(result) = self.mask_property_action(&action) { return Ok(result?); }
+    pub(super) fn effect_action(&mut self, action: EffectAction) -> GateResult<u32> {
+        if let Some(result) = self.mask_property_action(&action) {
+            result?;
+            return Ok(0);
+        }
         if self.selection_masks.target().is_some() && !matches!(action, EffectAction::Gesture { .. } | EffectAction::Gradient {target:GradientDestination::Tool {..},..}) {
             return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_ARTWORK_REQUIRED).to_string().into());
         }
@@ -2089,8 +2111,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             EffectAction::TryFilter { .. }
             | EffectAction::TrialScope { .. }
             | EffectAction::ApplyTrial { .. }
-            | EffectAction::DiscardTrial { .. } => Ok(()),
-            other => Ok(self.effect_action_ungated(other)?),
+            | EffectAction::DiscardTrial { .. } => Ok(0),
+            other => {
+                self.effect_action_ungated(other)?;
+                Ok(0)
+            }
         }
     }
 

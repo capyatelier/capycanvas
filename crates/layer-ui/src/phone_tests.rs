@@ -2381,5 +2381,50 @@ fn phone_settings_bar_sheet_uses_single_sheet_state_and_skips_serde() {
     assert_eq!(s.state.active_phone_sheet(), None);
 }
 
+#[test]
+fn phone_insert_effect_opens_properties_sheet_requests_tonal_histogram_and_clears_zen() {
+    let mut s = phone_session_for(Platform::Android, WorkspacePreset::Photographer, [412, 915]);
+    s.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
+    assert!(s.state.phone.hidden);
+
+    s.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+    s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "Curves".into() } }).unwrap();
+    let id = s.state.command_search.as_ref()
+        .and_then(|v| v.results.iter().find(|r| r.id.contains("\"insert\"") && r.id.contains("\"effect\":\"curves\"")).map(|r| r.id.clone()))
+        .expect("Curves search result");
+    let change = s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Execute { id, value: None } }).unwrap();
+
+    assert_ne!(change.regions & regions::CUSTOMIZATION, 0);
+    assert!(change.canvas_wake);
+    assert!(!s.state.phone.hidden);
+    assert_eq!(
+        s.state.active_phone_sheet(),
+        Some(PhoneSheetKind::Drawer(crate::PhoneDrawerAnchor::Sheet)),
+    );
+    let drawer = s.state.customization.drawer.as_ref().expect("phone Properties drawer");
+    assert_eq!(drawer.anchor, DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Sheet });
+    assert_eq!(drawer.columns, vec![vec![Panel::Properties]]);
+    assert!(s.panel_is_presented(Panel::Properties));
+    assert_eq!(s.state.layer_properties.title, "Curves");
+    s.frame(100_000_000, 100_000_000).unwrap();
+    assert!(s.tonal_histogram.demand, "Curves in phone Properties sheet must request tonal histogram");
+
+    let before_layout = s.state.workspace.layout.clone();
+    for effect in ["levels", "hue_saturation", "color_balance", "selective_color"] {
+        let ch = s.dispatch(UiAction::Effect { action: crate::EffectAction::Insert { effect: effect.into() } }).unwrap();
+        assert_ne!(ch.regions & regions::CUSTOMIZATION, 0, "{effect}: publishes customization region");
+        assert_eq!(
+            s.state.active_phone_sheet(),
+            Some(PhoneSheetKind::Drawer(crate::PhoneDrawerAnchor::Sheet)),
+            "{effect}: opens phone Properties sheet",
+        );
+        assert_eq!(
+            s.state.customization.drawer.as_ref().map(|d| &d.columns),
+            Some(&vec![vec![Panel::Properties]]),
+        );
+    }
+    assert_eq!(s.state.workspace.layout, before_layout, "phone effect insertion must not mutate docked layout");
+}
+
 
 include!("phone_restore_tests.rs");

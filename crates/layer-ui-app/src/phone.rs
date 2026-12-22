@@ -229,12 +229,14 @@ impl PhoneSheetHost {
                 self.sync_policy_stops(&policy, kb, phone.keyboard, now_ns, reduced);
             }
             (prev_kind, Some(new)) => {
-                let policy = self.policy(phone, new, kb);
+                let next_kb = prev_kind.is_none() && kb;
+                let policy = self.policy(phone, new, next_kb);
+                let prev_started_expanded = prev_kind.is_some_and(|k| self.policy(phone, k, kb).starts_expanded);
                 (self.retiring, self.active) = (None, Some(new));
-                (self.last_kb_expanded, self.last_stops) = (kb && phone.keyboard > 0.0, policy.stops.clone());
+                (self.last_kb_expanded, self.last_stops) = (next_kb && phone.keyboard > 0.0, policy.stops.clone());
                 let max_stop = policy.stops.len().saturating_sub(1);
                 let open_ext = policy.stops.get(1).copied().unwrap_or(1.0);
-                let target = if prev_kind.is_none() || policy.starts_expanded || self.last_kb_expanded {
+                let target = if prev_kind.is_none() || prev_started_expanded || policy.starts_expanded || self.last_kb_expanded {
                     if prev_kind.is_none() && self.track.stop() == 0 && !self.track.settling(now_ns) {
                         self.track.snap_to(0, 0.0);
                     }

@@ -4539,6 +4539,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.require_idle()?;
                 }
                 let paper = self.state.settings.new_document.paper.clone();
+                let mut extra_regions = 0;
                 let updated_rows = match action {
                     EffectAction::LayerOpacity { layer, opacity }
                         if self.selection_masks.target().is_none() =>
@@ -4551,27 +4552,30 @@ impl<R: CanvasRenderer> UiSession<R> {
                     {
                         let EffectAction::LayerOpacity { layer, .. } = *action else { unreachable!() };
                         let rows = self.opacity_targets(occurrence_handle(layer)?)?;
-                        self.effect_action(EffectAction::Gesture { phase: ContactPhase::Move, action })?;
+                        extra_regions |= self.effect_action(EffectAction::Gesture { phase: ContactPhase::Move, action })?;
                         self.effect_gesture.is_some().then_some(rows)
                     }
                     other => {
-                        self.effect_action(other)?;
+                        extra_regions |= self.effect_action(other)?;
                         None
                     }
                 };
                 if self.effect_preview_waiting() {
-                    (0, true)
+                    (extra_regions, true)
                 } else if trial_target {
                     let picker_changed = picker_before != self.eyedropper.picking.previous.is_some();
                     let extra = if picker_changed { BRUSH | COMMANDS | COLOR_PREVIEW } else { 0 };
-                    (SETTINGS_BAR | extra, true)
+                    (SETTINGS_BAR | extra | extra_regions, true)
                 } else if let Some(rows) = updated_rows {
                     changed_layer_rows = Some(rows);
-                    (DOCUMENT, true)
+                    (DOCUMENT | extra_regions, true)
                 } else {
                     self.refresh_document();
+                    if extra_regions & (LAYOUT | CUSTOMIZATION) != 0 {
+                        self.refresh_chrome();
+                    }
                     save_settings = self.state.settings.new_document.paper != paper;
-                    (DOCUMENT | LAYOUT | if save_settings { SETTINGS } else { 0 }, true)
+                    (DOCUMENT | LAYOUT | extra_regions | if save_settings { SETTINGS } else { 0 }, true)
                 }
             }
             UiAction::Selection { action } => {

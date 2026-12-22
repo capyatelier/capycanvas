@@ -8165,3 +8165,391 @@ fn group4_stale_phone_grid_context_menu_remove_and_insert_across_workspace_switc
     h.apply(fresh_remove);
     assert!(!h.session.state().effective_phone_grid().tiles.iter().any(|t| t.id == tile_id), "fresh RemoveTool on Ink removes tile");
 }
+
+fn run_phone_command_search(h: &mut PhoneHarness, query: &str, expected_effect: &str) {
+    use crate::overlays::OverlayPart;
+    use layer_ui::CommandSearchAction;
+
+    h.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+    let _ = h.frame();
+    assert_eq!(
+        h.snap.active_phone_sheet,
+        Some(layer_ui::PhoneSheetKind::CommandSearch),
+        "Command Search sheet should open before querying {query}",
+    );
+
+    h.apply([UiAction::CommandSearch { action: CommandSearchAction::Query { text: query.into() } }]);
+    let _ = h.frame();
+
+    let target_id = h.snap.command_search.as_ref().as_ref()
+        .and_then(|view| {
+            let needle = format!("\"effect\":\"{expected_effect}\"");
+            view.results.iter()
+                .find(|r| r.id.contains("\"insert\"") && r.id.contains(&needle))
+                .map(|r| r.id.clone())
+        })
+        .unwrap_or_else(|| panic!("expected Command Search result for {query} ({expected_effect})"));
+
+    let row_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        h.host.latest_layout().parts.with_overlay(*hit, |p| match p {
+            OverlayPart::CommandSearchResult(id) if id == &target_id => Some(*r),
+            _ => None,
+        }).flatten()
+    }).unwrap_or_else(|| panic!("expected rendered Command Search row for {query} ({target_id})"));
+
+    let acts = h.tap(PhoneHarness::center(row_rect));
+    assert!(
+        acts.iter().any(|a| matches!(a, UiAction::CommandSearch { action: CommandSearchAction::Execute { id, .. } } if id == &target_id)),
+        "tapping Command Search row for {query} must emit Execute({target_id}): {acts:?}",
+    );
+    h.apply(acts);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+}
+
+#[test]
+fn phone_command_search_curves_opens_properties_sheet_and_handles_gestures() {
+    use crate::panels::PanelPart;
+    use layer_ui::{DrawerAnchor, PhoneDrawerAnchor, PhoneSheetKind, PropertyKind};
+
+    for (name, platform, vp) in [
+        ("android-390x844", Platform::Android, [390.0_f32, 844.0]),
+        ("android-412x915", Platform::Android, [412.0, 915.0]),
+        ("android-844x390", Platform::Android, [844.0, 390.0]),
+        ("ios-390x844", Platform::Ios, [390.0, 844.0]),
+    ] {
+        let landscape = vp[0] > vp[1];
+        for dark in [false, true] {
+            let mut h = PhoneHarness::new(platform, vp, 1.0, WorkspacePreset::Photographer);
+            h.dark = dark;
+            h.host.set_reduced_motion(false);
+            let _ = h.frame();
+
+            run_phone_command_search(&mut h, "Curves", "curves");
+
+            assert!(h.snap.command_search.is_none(), "{name} dark={dark}: Command Search must close");
+            assert_eq!(
+                h.snap.active_phone_sheet,
+                Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)),
+                "{name} dark={dark}: Curves from Command Search must open the phone slide-up sheet",
+            );
+            let drawer = h.snap.customization.drawer.as_ref()
+                .unwrap_or_else(|| panic!("{name} dark={dark}: Curves must open Properties content drawer"));
+            assert_eq!(drawer.anchor, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet });
+            assert_eq!(drawer.columns, vec![vec![Panel::Properties]]);
+            assert_eq!(h.snap.document.layer_properties.title.as_str(), "Curves");
+            assert!(
+                h.snap.document.layer_properties.controls.iter().any(|c| matches!(c.kind, PropertyKind::Curve)),
+                "{name} dark={dark}: Curves properties must expose Curve control",
+            );
+
+            let open_sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+            let visible_sheet = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+                .unwrap_or_else(|| panic!("{name} dark={dark}: expected Phone DrawerBody rect"));
+            if landscape {
+                assert!(
+                    (visible_sheet.width - open_sheet.width).abs() <= 1.5,
+                    "{name} dark={dark}: Curves from Command Search should open at open stop width {} not {}",
+                    open_sheet.width,
+                    visible_sheet.width,
+                );
+            } else {
+                assert!(
+                    (visible_sheet.height - open_sheet.height).abs() <= 1.5,
+                    "{name} dark={dark}: Curves from Command Search should open at open stop height {} not {}",
+                    open_sheet.height,
+                    visible_sheet.height,
+                );
+            }
+
+            let curve_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
+                    (panel == Panel::Properties && matches!(p, PanelPart::CurvePlot { .. })).then_some(*r)
+                }).flatten()
+            }).unwrap_or_else(|| panic!("{name} dark={dark}: expected mounted CurvePlot inside phone Properties sheet"));
+            assert!(
+                curve_rect.width >= 120.0 && curve_rect.height >= 120.0
+                    && curve_rect.x >= visible_sheet.x - 1.0 && curve_rect.max_x() <= visible_sheet.max_x() + 1.0
+                    && curve_rect.y >= visible_sheet.y - 1.0 && curve_rect.max_y() <= visible_sheet.max_y() + 1.0,
+                "{name} dark={dark}: CurvePlot {curve_rect:?} must fit visibly inside sheet {visible_sheet:?}",
+            );
+
+            let c0 = PhoneHarness::center(curve_rect);
+            let c1 = [c0[0] + 18.0, c0[1] - 26.0];
+            let mut drag_out: Vec<UiAction> = h.touch(11, PointerPhase::Down, c0, 2).into_ui_actions().collect();
+            drag_out.extend(h.touch(11, PointerPhase::Move, c1, 16).into_ui_actions());
+            drag_out.extend(h.touch(11, PointerPhase::Up, c1, 16).into_ui_actions());
+            assert!(
+                drag_out.iter().any(|a| matches!(a, UiAction::CurveEditor { .. })
+                    || matches!(a, UiAction::Control { input: layer_ui::ControlInput::Down { action, .. } } if matches!(action.as_ref(), UiAction::CurveEditor { .. }))),
+                "{name} dark={dark}: touching CurvePlot must emit CurveEditor actions: {drag_out:?}",
+            );
+            assert!(
+                !drag_out.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })),
+                "{name} dark={dark}: dragging CurvePlot must NOT dismiss phone sheet: {drag_out:?}",
+            );
+            h.apply(drag_out);
+            let _ = h.frame();
+            assert_eq!(h.snap.active_phone_sheet, Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
+
+            let grip_start = if landscape {
+                [open_sheet.x + 5.0, open_sheet.y + open_sheet.height * 0.5]
+            } else {
+                [open_sheet.x + open_sheet.width * 0.5, open_sheet.y + 5.0]
+            };
+            let grip_mid = if landscape { [grip_start[0] + 120.0, grip_start[1]] } else { [grip_start[0], grip_start[1] + 120.0] };
+            let grip_end = if landscape { [grip_start[0] + 340.0, grip_start[1]] } else { [grip_start[0], grip_start[1] + 340.0] };
+            let mut grip_out: Vec<UiAction> = h.touch(12, PointerPhase::Down, grip_start, 2).into_ui_actions().collect();
+            grip_out.extend(h.touch(12, PointerPhase::Move, grip_mid, 12).into_ui_actions());
+            grip_out.extend(h.touch(12, PointerPhase::Up, grip_end, 12).into_ui_actions());
+            assert!(
+                grip_out.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })),
+                "{name} dark={dark}: grip drag must dismiss Curves sheet: {grip_out:?}",
+            );
+            h.apply(grip_out);
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+            assert_eq!(h.snap.active_phone_sheet, None, "{name} dark={dark}: grip drag closed Curves sheet");
+
+            run_phone_command_search(&mut h, "Curves", "curves");
+            assert_eq!(h.snap.active_phone_sheet, Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
+            h.now += 16 * MS;
+            let back_acts: Vec<UiAction> = h.host.handle_back_gesture(BackGesture::Committed, h.now).into_ui_actions().collect();
+            assert!(
+                back_acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })),
+                "{name} dark={dark}: Back must dismiss Curves sheet: {back_acts:?}",
+            );
+            h.apply(back_acts);
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+            assert_eq!(h.snap.active_phone_sheet, None, "{name} dark={dark}: Back closed Curves sheet");
+
+            run_phone_command_search(&mut h, "Curves", "curves");
+            assert_eq!(h.snap.active_phone_sheet, Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
+            let outside_canvas = if landscape {
+                [open_sheet.x * 0.5, vp[1] * 0.5]
+            } else {
+                [vp[0] * 0.5, (h.layout().grid.y + h.layout().grid.height + open_sheet.y) * 0.5]
+            };
+            let outside_down = h.touch(13, PointerPhase::Down, outside_canvas, 2);
+            assert!(!outside_down.consumed, "{name} dark={dark}: touching canvas outside sheet should fall through to canvas");
+            let _ = h.touch(13, PointerPhase::Up, outside_canvas, 20);
+            let facts = layer_ui::ChromeFacts {
+                content_drawer: Some(layer_ui_kit::rect_to_bounds(visible_sheet)),
+                ..Default::default()
+            };
+            let reply = h.session.input(layer_ui::UiInput::Chrome {
+                event: layer_ui::ChromeEvent::Contact { position: outside_canvas, canvas: Some(layer_ui::PointerKind::Touch) },
+                facts,
+                viewport: vp,
+            }).unwrap();
+            assert_ne!(reply.change.regions, 0, "{name} dark={dark}: canvas contact outside sheet must dismiss Curves sheet");
+            h.publish();
+            h.settle();
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+            assert_eq!(h.snap.active_phone_sheet, None, "{name} dark={dark}: outside tap closed Curves sheet");
+
+            run_phone_command_search(&mut h, "Curves", "curves");
+            assert_eq!(h.snap.active_phone_sheet, Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
+            let undo_before = h.snap.document.layers.len();
+            h.apply([UiAction::Invoke { command: CommandId::Undo }]);
+            let _ = h.frame();
+            assert!(h.snap.document.layers.len() < undo_before, "{name} dark={dark}: Undo removes inserted Curves layer");
+            h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+            assert_eq!(h.snap.active_phone_sheet, None);
+        }
+    }
+
+    for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator] {
+        let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, preset);
+        run_phone_command_search(&mut h, "Curves", "curves");
+        assert_eq!(
+            h.snap.active_phone_sheet,
+            Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)),
+            "{preset:?}: Curves from Command Search opens phone Properties sheet",
+        );
+        assert_eq!(h.snap.document.layer_properties.title.as_str(), "Curves");
+    }
+
+    let mut kb_h = PhoneHarness::new(Platform::Android, [412.0, 915.0], 1.0, WorkspacePreset::Photographer);
+    kb_h.host.set_reduced_motion(false);
+    kb_h.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+    kb_h.set_insets(ctk::WindowInsets {
+        keyboard: ctk::EdgeInsets { bottom: 280.0, ..Default::default() },
+        ..Default::default()
+    });
+    kb_h.host.set_focused_a11y_node_keyboard(Some(crate::a11y::COMMAND_SEARCH_NODE_ID));
+    kb_h.apply([UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text: "Curves".into() } }]);
+    let _ = kb_h.frame();
+    let curves_id = kb_h.snap.command_search.as_ref().as_ref()
+        .and_then(|v| v.results.iter().find(|r| r.id.contains("\"insert\"") && r.id.contains("\"effect\":\"curves\"")).map(|r| r.id.clone()))
+        .expect("keyboard Command Search Curves result");
+    kb_h.apply([UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Execute { id: curves_id, value: None } }]);
+    kb_h.set_insets(ctk::WindowInsets::default());
+    kb_h.now += 1_000 * MS;
+    let _ = kb_h.frame();
+    assert_eq!(kb_h.snap.active_phone_sheet, Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
+    let kb_open = layer_ui_kit::bounds_to_rect(kb_h.layout().sheet_layout(false).open);
+    let kb_body = kb_h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+        .expect("Curves body after keyboard Command Search");
+    assert!(
+        (kb_body.height - kb_open.height).abs() <= 1.5,
+        "Curves launched from keyboard-open Command Search must settle at open stop {} not {}",
+        kb_open.height,
+        kb_body.height,
+    );
+
+    let mut tablet = test_session_with_preset(Platform::Android, [1024, 768], WorkspacePreset::Photographer);
+    let _ = apply_host_measurements(&mut tablet, [1024.0, 768.0], 1.0, 1);
+    assert!(tablet.phone_layout().is_none());
+    tablet.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+    tablet.dispatch(UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text: "Curves".into() } }).unwrap();
+    let id = tablet.state().command_search.as_ref()
+        .and_then(|view| view.results.iter().find(|r| r.id.contains("\"insert\"") && r.id.contains("\"effect\":\"curves\"")).map(|r| r.id.clone()))
+        .expect("tablet Command Search Curves result");
+    tablet.dispatch(UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Execute { id, value: None } }).unwrap();
+    assert_eq!(tablet.state().workspace.layout.active_panel(Panel::Properties), Some(Panel::Properties));
+    assert_eq!(tablet.state().workspace.layout.active_panel(Panel::Histogram), Some(Panel::Histogram));
+    assert!(tablet.state().customization.drawer.is_none());
+    assert_eq!(tablet.state().layer_properties.title.as_str(), "Curves");
+}
+
+#[test]
+fn phone_command_search_and_menu_neighbour_adjustments_open_properties_sheet() {
+    use crate::panels::PanelPart;
+    use layer_ui::{DrawerAnchor, EffectAction, PhoneDrawerAnchor, PhoneSheetKind};
+
+    let cases = [
+        ("Curves", "curves"),
+        ("Levels", "levels"),
+        ("Hue / Saturation", "hue_saturation"),
+        ("Color Balance", "color_balance"),
+        ("Selective Color", "selective_color"),
+        ("Gaussian Blur", "gaussian_blur"),
+        ("Solid Color", "solid_color"),
+        ("Paper", "paper"),
+    ];
+
+    for (name, vp) in [("portrait-412x915", [412.0_f32, 915.0]), ("landscape-844x390", [844.0, 390.0])] {
+        let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Photographer);
+        let _ = h.frame();
+        let base_layer = h.snap.document.layers[0].id;
+
+        for (query, effect) in cases {
+            run_phone_command_search(&mut h, query, effect);
+            assert_eq!(
+                h.snap.active_phone_sheet,
+                Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)),
+                "{name}/{effect}: Command Search must open phone Properties sheet",
+            );
+            let drawer = h.snap.customization.drawer.as_ref().expect("Properties drawer");
+            assert_eq!(drawer.anchor, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet });
+            assert_eq!(drawer.columns, vec![vec![Panel::Properties]]);
+            assert!(
+                !h.snap.document.layer_properties.controls.is_empty(),
+                "{name}/{effect}: Properties sheet must expose adjustment controls",
+            );
+
+            let has_panel_control = h.host.latest_layout().hits.iter().any(|(_, hit)| {
+                h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
+                    panel == Panel::Properties
+                        && matches!(p, PanelPart::CurvePlot { .. } | PanelPart::Slider { .. } | PanelPart::Action { .. })
+                }).unwrap_or(false)
+            });
+            assert!(has_panel_control, "{name}/{effect}: expected mounted interactive controls in Properties sheet");
+
+            let first_slider = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                h.host.latest_layout().parts.with_panel(*hit, |panel, p| {
+                    (panel == Panel::Properties && matches!(p, PanelPart::Slider { .. })).then_some(*r)
+                }).flatten()
+            });
+            if let Some(slider_rect) = first_slider {
+                let s0 = [slider_rect.x + slider_rect.width * 0.35, slider_rect.y + slider_rect.height * 0.5];
+                let s1 = [slider_rect.x + slider_rect.width * 0.72, s0[1]];
+                let mut slide_out: Vec<UiAction> = h.touch(21, PointerPhase::Down, s0, 2).into_ui_actions().collect();
+                slide_out.extend(h.touch(21, PointerPhase::Move, s1, 16).into_ui_actions());
+                slide_out.extend(h.touch(21, PointerPhase::Up, s1, 16).into_ui_actions());
+                assert!(
+                    !slide_out.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })),
+                    "{name}/{effect}: dragging slider inside Properties sheet must NOT dismiss sheet: {slide_out:?}",
+                );
+                assert!(
+                    slide_out.iter().any(|a| matches!(a, UiAction::Effect { .. } | UiAction::Control { .. })),
+                    "{name}/{effect}: dragging slider inside Properties sheet must emit Effect/Control actions: {slide_out:?}",
+                );
+                h.apply(slide_out);
+                let _ = h.frame();
+                assert_eq!(h.snap.active_phone_sheet, Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
+            }
+
+            h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+            assert_eq!(h.snap.active_phone_sheet, None);
+        }
+
+        run_phone_command_search(&mut h, "Paper", "paper");
+        assert_eq!(
+            h.snap.active_phone_sheet,
+            Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)),
+            "{name}/paper-reselect: selecting existing Paper from Command Search must still open Properties sheet",
+        );
+        h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+        let _ = h.frame();
+
+        h.apply([UiAction::Phone { action: PhoneAction::MenuOpen { page: layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::Filter), menu: None } }]);
+        let _ = h.frame();
+        assert_eq!(h.snap.active_phone_sheet, Some(PhoneSheetKind::Menu));
+        let route = h.snap.layout.phone.menu_navigation.current();
+        h.apply([UiAction::Phone {
+            action: PhoneAction::MenuActivate {
+                route,
+                action: Box::new(UiAction::Effect { action: EffectAction::Insert { effect: "curves".into() } }),
+            },
+        }]);
+        let _ = h.frame();
+        assert_eq!(
+            h.snap.active_phone_sheet,
+            Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)),
+            "{name}/phone-menu-curves: Phone Menu Filter > Curves must open Properties sheet",
+        );
+        assert!(!h.session.state().phone.menu);
+        assert_eq!(h.snap.document.layer_properties.title.as_str(), "Curves");
+        h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+        let _ = h.frame();
+
+        h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
+        let _ = h.frame();
+        let owner = base_layer;
+        let epoch = h.snap.document.document_file.epoch;
+        h.apply([UiAction::Effect { action: EffectAction::InsertAttached { effect: "levels".into(), owner, epoch } }]);
+        let _ = h.frame();
+        assert_eq!(
+            h.snap.customization.drawer.as_ref().and_then(|d| d.layer_properties),
+            Some(true),
+            "{name}/layers-add-filter: InsertAttached inside Layers sheet flips to layer properties",
+        );
+        assert_eq!(h.snap.document.layer_properties.title.as_str(), "Levels");
+        h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+        let _ = h.frame();
+
+        h.apply([UiAction::Phone { action: PhoneAction::Picker { picker: layer_ui::DrawerPicker::Filters } }]);
+        let _ = h.frame();
+        h.apply([UiAction::Effect { action: EffectAction::TryFilter { effect: "curves".into() } }]);
+        let _ = h.frame();
+        let discard = crate::phone::filter_try_bar(&h.snap)
+            .and_then(|b| b.completion.iter().find_map(|c| match &c.option {
+                layer_ui::ToolOption::Choice { items, .. } => items.iter()
+                    .find(|i| matches!(i.action, UiAction::Effect { action: EffectAction::DiscardTrial { .. } }))
+                    .map(|i| i.action.clone()),
+                _ => None,
+            }))
+            .expect("Adjustments drawer TryFilter must expose DiscardTrial completion");
+        h.apply([discard]);
+        h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+        let _ = h.frame();
+    }
+}
