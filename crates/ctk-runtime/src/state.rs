@@ -601,6 +601,11 @@ impl UiOwned {
         self.menu_live.load(Ordering::Acquire)
     }
 
+    fn live_menu_contains(&self, pos: [f32; 2]) -> bool {
+        let snap = self.presented_hits.load();
+        self.menu_live() && snap.regions.menu().is_some_and(|menu| menu.contains(pos, snap.regions.corner_curve()))
+    }
+
     pub fn on_caption_band_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
         self.caption_band.lock().unwrap().listener = Some(listener);
     }
@@ -814,6 +819,10 @@ impl RuntimeCore {
 
     pub fn now_ns(&self) -> u64 {
         self.clock.now_ns()
+    }
+
+    pub(crate) fn window_hover(&self) -> Option<PointerHoverSample> {
+        self.shell.hover_sample().filter(|sample| !self.ui.live_menu_contains(sample.pos))
     }
 
     pub fn host_frame(&self) -> Option<HostFrame> {

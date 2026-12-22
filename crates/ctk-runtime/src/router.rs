@@ -582,10 +582,10 @@ impl InputRouter {
         self.ui_tx.send(ShellUiMsg::MenuPointerClick { generation, rows_id, row, source, position_logical, input_ns });
     }
 
-    fn menu_hover(&mut self, generation: u64, pos: [f32; 2], emit: &mut impl FnMut(RouterAction)) {
+    fn menu_hover(&mut self, generation: u64, pos: [f32; 2], modifiers: KeyModifiers, emit: &mut impl FnMut(RouterAction)) {
         self.flush_touch(emit);
         self.withdraw_content_hover(emit);
-        self.shared.shell.clear_hover_source(MOUSE_HOVER);
+        self.remember_hover(pos, MOUSE_HOVER, modifiers);
         self.pointer_over_chrome = false;
         self.ui_tx.send(ShellUiMsg::MenuPointerMotion { generation, position_logical: pos });
     }
@@ -1270,7 +1270,7 @@ impl InputRouter {
                 *self.shared.telemetry.observed_pointer.lock().unwrap() = Some(position_logical);
                 if let Some((CaptureTarget::Menu { generation, .. }, _)) = self.pointer_capture {
                     if self.active_menu().is_some_and(|(m, _)| m.generation == generation) {
-                        self.menu_hover(generation, position_logical, &mut emit);
+                        self.menu_hover(generation, position_logical, modifiers, &mut emit);
                     }
                     return;
                 }
@@ -1306,7 +1306,7 @@ impl InputRouter {
                     None => {
                         self.arbiter.observe_hover(Some(MOUSE_HOVER), true);
                         if let Some((menu, curve)) = self.active_menu() && menu.contains(position_logical, curve) {
-                            self.menu_hover(menu.generation, position_logical, &mut emit);
+                            self.menu_hover(menu.generation, position_logical, modifiers, &mut emit);
                         } else {
                             self.hover_at(position_logical, scale, modifiers, time, &mut emit);
                         }
@@ -1375,7 +1375,7 @@ impl InputRouter {
                         }
                         CaptureTarget::PopupDismissal | CaptureTarget::Menu { .. } => {
                             if let Some((menu, curve)) = self.active_menu() && menu.contains(pos, curve) {
-                                self.menu_hover(menu.generation, pos, &mut emit);
+                                self.menu_hover(menu.generation, pos, modifiers, &mut emit);
                             } else {
                                 self.hover_at(pos, scale, modifiers, time, &mut emit);
                             }
@@ -2485,9 +2485,9 @@ mod tests {
             let mut f = RouterFixture::new();
             f.publish_menu(9, Rect::new(100.0, 40.0, 120.0, 100.0), 1);
             f.send(RouterInput::PointerMove { buttons: None, position_logical: at, scale: 1.0, modifiers, time: InputTimestamp::same(10) });
-            assert!(f.shared.shell.hover_sample().is_some());
+            assert!(f.shared.window_hover().is_some());
             f.send(RouterInput::PointerMove { buttons: None, position_logical: [120.0, 60.0], scale: 1.0, modifiers, time: InputTimestamp::same(20) });
-            assert!(f.shared.shell.hover_sample().is_none(), "from {at:?}: the window keeps no hover sample under the menu");
+            assert!(f.shared.window_hover().is_none(), "from {at:?}: the window has no hover under the menu");
             assert!(!f.router.pointer_over_chrome && f.router.content_hover.is_none(), "from {at:?}: neither chrome nor canvas keeps the pointer");
         }
     }

@@ -777,7 +777,7 @@ impl<App: CtkApp> UiLoop<App> {
                 self.a11y.set_root_bounds(f64::from(size.width), f64::from(size.height));
             }
             let out = self.app.notify(AppEvent::ScenePresented {
-                scene_seq, retain_from, scroll_offsets: snap.scroll_offsets.clone(), pointer: self.shared.shell.hover_sample(), now_ns: self.shared.now_ns(),
+                scene_seq, retain_from, scroll_offsets: snap.scroll_offsets.clone(), pointer: self.shared.window_hover(), now_ns: self.shared.now_ns(),
             });
             self.apply_notify_outcome(out);
         }
@@ -1722,6 +1722,7 @@ pub(crate) mod tests {
         inputs: Arc<std::sync::Mutex<Vec<&'static str>>>,
         events: Arc<std::sync::Mutex<Vec<&'static str>>>,
         timer_ticks: Arc<std::sync::Mutex<Vec<u64>>>,
+        presented_pointer: Arc<std::sync::Mutex<Option<[f32; 2]>>>,
         popup_id: Option<u64>,
         tooltip_id: Option<u64>,
         tooltip_anchor: Option<Rect>,
@@ -1745,6 +1746,7 @@ pub(crate) mod tests {
                 inputs: Default::default(),
                 events: Default::default(),
                 timer_ticks: Default::default(),
+                presented_pointer: Default::default(),
                 popup_id: None,
                 tooltip_id: None,
                 tooltip_anchor: None,
@@ -1825,7 +1827,7 @@ pub(crate) mod tests {
                 AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(0x61)), .. } => ("key_release", InputOutcome::default()),
                 AppInput::Key { key: ctk::KeyEvent::Press { key, .. }, .. } if key.keysym == ctk::text_edit::KEYSYM_ESCAPE => {
                     let dismissed = self.popup_id.take().is_some();
-                    ("escape", InputOutcome { consumed: dismissed, ..Default::default() })
+                    ("escape", InputOutcome { consumed: dismissed, dirty: AppDirty { rebuild: dismissed, ..Default::default() }, ..Default::default() })
                 }
                 AppInput::Key { .. } => (
                     "key",
@@ -1910,8 +1912,10 @@ pub(crate) mod tests {
                         },
                     )
                 }
-                AppEvent::ScenePresented { .. } => {
-                    ("scene_presented", NotifyOutcome::default())
+                AppEvent::ScenePresented { pointer, .. } => {
+                    let pos = pointer.map(|sample| sample.pos);
+                    let moved = std::mem::replace(&mut *self.presented_pointer.lock().unwrap(), pos) != pos;
+                    (if moved { "scene_presented_hover" } else { "scene_presented" }, NotifyOutcome::rebuild(moved))
                 }
                 AppEvent::CompositorSettled { .. } => {
                     ("compositor_settled", NotifyOutcome::rebuild(true))
@@ -2598,6 +2602,61 @@ pub(crate) mod tests {
             "matching CompositorSettled must be delivered"
         );
 
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
+    }
+
+    #[test]
+    fn closing_a_menu_under_a_still_pointer_hovers_what_it_reveals() {
+        use crate::router::{InputRouter, InputTimestamp, RouterInput};
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let mut app = ToyApp::new();
+        app.open_popup_on_snapshot = Some(1);
+        let (presented_pointer, events) = (Arc::clone(&app.presented_pointer), Arc::clone(&app.events));
+        let handle = start_ui_loop(
+            ui_slot,
+            app, Arc::clone(&shared), ui_tx.clone(), ui_rx,
+            CompSender::new(raw_comp_tx.clone(), Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
+            Arc::new(crate::services::UnsupportedServices::default()),
+        )
+        .unwrap();
+        let present_latest = || {
+            let _ = sync_ui_barrier(&ui_tx);
+            let frame = comp_rx.try_iter().filter_map(|msg| match msg {
+                CompMsg::Scene { frame, .. } => Some(frame), _ => None,
+            }).last()?;
+            shared.ui.present_frame(&frame);
+            ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq }).unwrap();
+            let _ = sync_ui_barrier(&ui_tx);
+            Some(frame.scene_seq)
+        };
+        ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
+        present_latest().expect("the first frame");
+        assert!(shared.ui.menu_open());
+        let (router_ui_tx, _router_ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(Arc::clone(&shared.core), CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            crate::state::ShellUiSender::from_channel(router_ui_tx));
+        let on_menu = [20.0, 10.0];
+        router.handle(RouterInput::PointerMove {
+            buttons: None, position_logical: on_menu, scale: 1.0, modifiers: KeyModifiers::default(), time: InputTimestamp::same(10),
+        }, |_| {});
+        ui_tx.send(UiMsg::Snapshot(Arc::new(2))).unwrap();
+        present_latest();
+        assert_eq!(*presented_pointer.lock().unwrap(), None, "a presented frame gives the window no hover under the open menu");
+
+        let escape = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
+        let before = events.lock().unwrap().len();
+        ui_tx.send(UiMsg::Key { key: escape.into(), input_ns: 20 }).unwrap();
+        present_latest().expect("closing the menu builds a frame");
+        assert!(!shared.ui.menu_open());
+        assert_eq!(*presented_pointer.lock().unwrap(), Some(on_menu), "the window hovers what lies under the still pointer once the menu closes");
+        let after: Vec<_> = events.lock().unwrap()[before..].to_vec();
+        let hovered = after.iter().position(|event| *event == "scene_presented_hover").expect("the revealed hover reaches the app");
+        assert!(after[hovered..].contains(&"build"), "the revealed hover is built into a frame: {after:?}");
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join();
     }
