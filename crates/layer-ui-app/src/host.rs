@@ -2199,7 +2199,7 @@ impl WorkspaceHost {
                 if snap.layout.phone.menu && snap.layout.phone.menu_navigation.parent().is_some() {
                     return Some(UiEventOutcome {
                         ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Phone {
-                            action: layer_ui::PhoneAction::MenuBack { route: snap.layout.phone.menu_navigation.current() },
+                            action: layer_ui::PhoneAction::MenuBack { route: snap.layout.phone.menu_navigation.current(), menu: None },
                         }))],
                         consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
                     });
@@ -2207,7 +2207,7 @@ impl WorkspaceHost {
                 if crate::phone::active_sheet_in(snap).is_some() {
                     return Some(UiEventOutcome {
                         ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Phone {
-                            action: layer_ui::PhoneAction::DismissSheet,
+                            action: layer_ui::PhoneAction::DismissSheet { sheet: None },
                         }))],
                         consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
                     });

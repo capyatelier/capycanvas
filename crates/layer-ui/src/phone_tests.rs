@@ -339,7 +339,7 @@ fn zen_corner_uses_capy_or_menu_fallback_and_toggles_cleanly() {
         .find(|t| t.kind == crate::PhoneTileKind::Capy).unwrap().id;
     let menu_id = s.state.effective_phone_grid().tiles.iter()
         .find(|t| t.kind == crate::PhoneTileKind::Menu).unwrap().id;
-    s.dispatch(UiAction::Phone { action: PhoneAction::MoveTool { tile: capy_id, before: None } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::MoveTool { tile: capy_id, before: None, adoption_serial: None } }).unwrap();
     s.dispatch(UiAction::Phone { action: PhoneAction::Menu }).unwrap();
     assert!(s.state.phone.menu);
     s.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
@@ -352,7 +352,7 @@ fn zen_corner_uses_capy_or_menu_fallback_and_toggles_cleanly() {
 
     s.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
     assert!(!s.state.phone.hidden);
-    s.dispatch(UiAction::Phone { action: PhoneAction::RemoveTool { tile: capy_id } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::RemoveTool { tile: capy_id, adoption_serial: None } }).unwrap();
     invoke(&mut s, CommandId::ZenMode);
     assert!(s.state.phone.hidden);
     let fallback_idx = s.phone_layout().unwrap().zen_tile.expect("menu fallback tile index");
@@ -373,7 +373,7 @@ fn menu_is_non_removable_capy_is_removable_and_picker_enforces_rules_and_21_tile
     let grid = s.state.effective_phone_grid();
     let capy_id = grid.tiles.iter().find(|t| t.kind == crate::PhoneTileKind::Capy).unwrap().id;
     let menu_id = grid.tiles.iter().find(|t| t.kind == crate::PhoneTileKind::Menu).unwrap().id;
-    assert!(s.dispatch(UiAction::Phone { action: PhoneAction::RemoveTool { tile: menu_id } }).is_err());
+    assert!(s.dispatch(UiAction::Phone { action: PhoneAction::RemoveTool { tile: menu_id, adoption_serial: None } }).is_err());
 
     let menu_ctx = s.context_menu(ContextTarget::PhoneTile { tile: menu_id }).unwrap();
     let menu_actions: Vec<_> = menu_ctx.sections.iter().flatten().filter_map(|i| i.action.as_ref()).collect();
@@ -382,15 +382,15 @@ fn menu_is_non_removable_capy_is_removable_and_picker_enforces_rules_and_21_tile
 
     let capy_ctx = s.context_menu(ContextTarget::PhoneTile { tile: capy_id }).unwrap();
     let capy_actions: Vec<_> = capy_ctx.sections.iter().flatten().filter_map(|i| i.action.as_ref()).collect();
-    assert!(capy_actions.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::RemoveTool { tile } } if *tile == capy_id)));
+    assert!(capy_actions.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::RemoveTool { tile, .. } } if *tile == capy_id)));
     assert!(capy_actions.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::InsertTools { .. } })));
 
     let empty_ctx = s.context_menu(ContextTarget::PhoneToolbar).unwrap();
     let empty_actions: Vec<_> = empty_ctx.sections.iter().flatten().filter_map(|i| i.action.as_ref()).collect();
     assert_eq!(empty_actions.len(), 1);
-    assert!(matches!(empty_actions[0], UiAction::Phone { action: PhoneAction::InsertTools { before: None } }));
+    assert!(matches!(empty_actions[0], UiAction::Phone { action: PhoneAction::InsertTools { before: None, .. } }));
 
-    s.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: None } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }).unwrap();
     let with_capy = s.tool_picker().unwrap();
     assert!(!with_capy.choices.iter()
         .any(|i| i.control == ToolbarControl::Command { command: CommandId::ZenMode }));
@@ -398,9 +398,9 @@ fn menu_is_non_removable_capy_is_removable_and_picker_enforces_rules_and_21_tile
         .any(|i| matches!(i.control, ToolbarControl::Divider | ToolbarControl::BrushSizeSlider | ToolbarControl::BrushStrengthSlider)));
     s.dispatch(UiAction::Customize { action: CustomizationAction::CancelTools }).unwrap();
 
-    s.dispatch(UiAction::Phone { action: PhoneAction::RemoveTool { tile: capy_id } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::RemoveTool { tile: capy_id, adoption_serial: None } }).unwrap();
     assert!(s.state.effective_phone_grid().tiles.iter().all(|t| t.kind != crate::PhoneTileKind::Capy));
-    s.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: Some(menu_id) } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: Some(menu_id), adoption_serial: None } }).unwrap();
     assert!(s.tool_picker().unwrap().choices.iter()
         .any(|i| i.control == ToolbarControl::Command { command: CommandId::ZenMode }));
     s.dispatch(UiAction::Customize {
@@ -421,7 +421,7 @@ fn menu_is_non_removable_capy_is_removable_and_picker_enforces_rules_and_21_tile
         m.workspace.layout.insert_phone_tools(WorkspacePreset::Painter, None, &[ToolbarControl::Color])
     }).is_err());
 
-    s.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: None } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }).unwrap();
     let full_picker = s.tool_picker().unwrap();
     assert_eq!(full_picker.selected_label, "The phone toolbar holds up to 21 tools.");
 }
@@ -993,7 +993,7 @@ fn phone_tool_picker_preview_and_snapshot_pager_cache() {
     );
 
     let last_tile = s.state.effective_phone_grid().tiles[5].id;
-    s.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: Some(last_tile) } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: Some(last_tile), adoption_serial: None } }).unwrap();
     let before_pick = s.tool_picker().unwrap().phone_preview.expect("phone preview");
     assert_eq!((before_pick.cols, before_pick.rows, before_pick.insert_index, before_pick.inserted_count), (6, 1, 5, 0));
     s.dispatch(UiAction::Customize {
@@ -1238,13 +1238,13 @@ fn phone_sheet_owner_turn_generation_pager_pending_and_grid_cell_mapping() {
     );
     assert!(s.state.layer_tools.selection_resize.is_none(), "opening Frequency Separation closes Refine");
 
-    s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
     assert_eq!(s.state.active_phone_sheet(), None);
     assert!(s.state.layer_tools.frequency_separation.is_none());
 
     assert!(s.state.phone_pager_eligible(false, false, false));
     s.dispatch(UiAction::Phone {
-        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:painter".into() },
+        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:painter".into(), adoption_serial: None },
     }).unwrap();
     assert!(!s.state.phone_pager_eligible(false, false, false));
     s.dispatch(UiAction::Phone { action: PhoneAction::ClearPendingWorkspaceSwitch }).unwrap();
@@ -1451,7 +1451,7 @@ fn phone_workspace_switch_reconciliation_commits_and_refuses_in_layer_ui() {
     s.configure_workspace_manager(make_ws("builtin:workspace:illustrator", "Paint", WorkspacePreset::Illustrator)).unwrap();
 
     let change = s.dispatch(UiAction::Phone {
-        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:painter".into() },
+        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:painter".into(), adoption_serial: None },
     }).unwrap();
     assert!(change.regions & (regions::LAYOUT | regions::HOST) == (regions::LAYOUT | regions::HOST));
     let pending = s.state.phone.pending_workspace_switch.clone().expect("pending switch");
@@ -1465,7 +1465,7 @@ fn phone_workspace_switch_reconciliation_commits_and_refuses_in_layer_ui() {
     }).expect("queued switch host request");
 
     let second = s.dispatch(UiAction::Phone {
-        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:photographer".into() },
+        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:photographer".into(), adoption_serial: None },
     }).unwrap();
     assert_eq!(second.regions, 0);
     assert_eq!(s.state.phone.pending_workspace_switch.as_ref(), Some(&pending));
@@ -1485,7 +1485,7 @@ fn phone_workspace_switch_reconciliation_commits_and_refuses_in_layer_ui() {
 
     s.state.document_file.busy = true;
     s.dispatch(UiAction::Phone {
-        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:illustrator".into() },
+        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:illustrator".into(), adoption_serial: None },
     }).unwrap();
     assert!(s.state.phone.pending_workspace_switch.is_none());
     let busy_evt = s.state.phone.last_workspace_switch.expect("busy refusal event");
@@ -1495,7 +1495,7 @@ fn phone_workspace_switch_reconciliation_commits_and_refuses_in_layer_ui() {
     s.state.document_file.busy = false;
 
     s.dispatch(UiAction::Phone {
-        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:illustrator".into() },
+        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:illustrator".into(), adoption_serial: None },
     }).unwrap();
     let seq_refuse = s.state.phone.pending_workspace_switch.as_ref().unwrap().seq;
     let refused_change = s.refuse_phone_workspace_switch();
@@ -1515,7 +1515,7 @@ fn phone_workspace_switch_reconciliation_commits_and_refuses_in_layer_ui() {
     }
 
     s.dispatch(UiAction::Phone {
-        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:photographer".into() },
+        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:photographer".into(), adoption_serial: None },
     }).unwrap();
     let seq_end = s.state.phone.pending_workspace_switch.as_ref().unwrap().seq;
     s.begin_workspace_transition().unwrap();
@@ -1535,7 +1535,7 @@ fn phone_workspace_switch_reconciliation_commits_and_refuses_in_layer_ui() {
     }
 
     s.dispatch(UiAction::Phone {
-        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:illustrator".into() },
+        action: PhoneAction::BeginWorkspaceSwitch { target: "builtin:workspace:illustrator".into(), adoption_serial: None },
     }).unwrap();
     let seq_err = s.state.phone.pending_workspace_switch.as_ref().unwrap().seq;
     let err_req = s.state.requests.iter().find_map(|r| match &r.kind {
@@ -2331,39 +2331,52 @@ fn phone_settings_bar_sheet_uses_single_sheet_state_and_skips_serde() {
     assert!(s.state.settings_bar.is_some());
     assert_eq!(s.state.active_phone_sheet(), None);
 
-    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
     assert_eq!(s.state.phone.sheet, Some(crate::PhoneSheetKind::SettingsBar));
     assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::SettingsBar));
+    assert!(s.state.phone.sheet_serial > 0);
 
     let serialized = serde_json::to_value(&s.state.phone).unwrap();
     assert!(serialized.get("sheet").is_none(), "PhoneState::sheet must be #[serde(skip)]");
+    assert!(serialized.get("sheet_serial").is_none(), "PhoneState::sheet_serial must be #[serde(skip)]");
+    assert!(serialized.get("menu_serial").is_none(), "PhoneState::menu_serial must be #[serde(skip)]");
     let deserialized: crate::PhoneState = serde_json::from_value(serialized).unwrap();
     assert_eq!(deserialized.sheet, None);
+    assert_eq!(deserialized.sheet_serial, 0);
+    assert_eq!(deserialized.menu_serial, 0);
+    assert_eq!(
+        serde_json::from_value::<PhoneAction>(serde_json::json!({"kind": "dismiss_sheet"})).unwrap(),
+        PhoneAction::DismissSheet { sheet: None },
+    );
+    assert_eq!(
+        serde_json::from_value::<PhoneAction>(serde_json::json!({"kind": "settings_bar"})).unwrap(),
+        PhoneAction::SettingsBar { context: None, sheet: None },
+    );
 
     s.dispatch(UiAction::Phone { action: PhoneAction::Menu }).unwrap();
     assert_eq!(s.state.phone.sheet, None);
     assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::Menu));
 
-    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
     assert!(!s.state.phone.menu);
     assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::SettingsBar));
 
-    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
     assert_eq!(s.state.active_phone_sheet(), None);
 
-    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
     assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::SettingsBar));
     s.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
     assert_eq!(s.state.phone.sheet, None);
     assert_eq!(s.state.active_phone_sheet(), None);
 
-    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
     assert_eq!(s.state.active_phone_sheet(), None, "opening SettingsBar without a bar is a no-op");
 
     s.dispatch(UiAction::Effect { action: crate::EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
-    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
     assert_eq!(s.state.active_phone_sheet(), Some(crate::PhoneSheetKind::SettingsBar));
-    s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
     assert_eq!(s.state.phone.sheet, None);
     assert_eq!(s.state.active_phone_sheet(), None);
 }

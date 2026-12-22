@@ -747,19 +747,20 @@ pub(crate) struct MenuScope<'a> {
     pub platform: Platform,
     pub localization: &'a Localizer,
     pub phone_preset: WorkspacePreset,
+    pub phone_adoption_serial: u64,
 }
 impl WorkspaceState {
     pub(crate) fn context_menu(
         &self, target: ContextTarget, scope: MenuScope<'_>,
         session_menu: impl Fn(ContextTarget) -> Option<Result<ContextMenu, String>>,
     ) -> Result<ContextMenu, String> {
-        let MenuScope { header_editing, managed_workspace, settings, platform, localization, phone_preset } = scope;
+        let MenuScope { header_editing, managed_workspace, settings, platform, localization, phone_preset, phone_adoption_serial } = scope;
         let mut menu = match session_menu(target) {
             Some(menu) => menu,
             None => match target {
                 ContextTarget::ZenMode => self.layout.header.capy_context_menu(self.zen_mode, localization),
                 ContextTarget::Header { id } => self.layout.header.projected_for(platform).context_menu_localized(id, header_editing, localization),
-                _ => self.layout.context_menu_localized_on(target, platform, phone_preset, localization),
+                _ => self.layout.context_menu_localized_on(target, platform, phone_preset, Some(phone_adoption_serial), localization),
             },
         }?;
         let anchor = match target {
@@ -925,9 +926,9 @@ impl DockLayout {
         target: ContextTarget,
         platform: Platform,
     ) -> Result<ContextMenu, String> {
-        self.context_menu_localized_on(target, platform, WorkspacePreset::Painter, &Localizer::shared(UiLanguage::English))
+        self.context_menu_localized_on(target, platform, WorkspacePreset::Painter, None, &Localizer::shared(UiLanguage::English))
     }
-    pub(crate) fn context_menu_localized_on(&self, target: ContextTarget, platform: Platform, phone_preset: WorkspacePreset, localization: &Localizer) -> Result<ContextMenu, String> {
+    pub(crate) fn context_menu_localized_on(&self, target: ContextTarget, platform: Platform, phone_preset: WorkspacePreset, phone_adoption_serial: Option<u64>, localization: &Localizer) -> Result<ContextMenu, String> {
         let entry = ContextMenuItem::edit;
         let (title, sections) = match target {
             ContextTarget::ToolVariants { .. } | ContextTarget::Bubble { .. } | ContextTarget::BubblePalettes { .. } | ContextTarget::ColorSlot { .. } | ContextTarget::ColorWheel
@@ -997,12 +998,12 @@ impl DockLayout {
                 {
                     items.push(ContextMenuItem::command(
                         localization.text(MessageId::WORKSPACE_REMOVE_TOOL_MENU).to_string(),
-                        UiAction::Phone { action: crate::PhoneAction::RemoveTool { tile: tile.id } },
+                        UiAction::Phone { action: crate::PhoneAction::RemoveTool { tile: tile.id, adoption_serial: phone_adoption_serial } },
                     ));
                 }
                 items.push(ContextMenuItem::command(
                     localization.text(MessageId::WORKSPACE_INSERT_TOOLS_MENU).to_string(),
-                    UiAction::Phone { action: crate::PhoneAction::InsertTools { before: tile.map(|t| t.id) } },
+                    UiAction::Phone { action: crate::PhoneAction::InsertTools { before: tile.map(|t| t.id), adoption_serial: phone_adoption_serial } },
                 ));
                 let title = match tile.map(|t| t.kind) {
                     Some(crate::PhoneTileKind::Menu) => localization.text(MessageId::MENU_MAIN_MENU).to_string(),

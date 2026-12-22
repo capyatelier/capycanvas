@@ -346,7 +346,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.state.reduced_motion != previous.state.reduced_motion {
             self.set_reduced_motion(previous.state.reduced_motion)?;
         }
-        self.state.phone = PhoneState { menu: false, sheet: None, menu_navigation: Default::default(), slider: None, ..previous.state.phone.clone() };
+        self.state.phone = PhoneState {
+            menu: false,
+            sheet: None,
+            sheet_serial: previous.state.phone.sheet_serial.wrapping_add(1).max(1),
+            menu_serial: previous.state.phone.menu_serial.wrapping_add(1).max(1),
+            menu_navigation: Default::default(),
+            slider: None,
+            ..previous.state.phone.clone()
+        };
         self.state.workspace_ready = previous.state.workspace_ready;
         self.region_tools.last_fill = previous.region_tools.last_fill.or(self.region_tools.last_fill);
         let active_preset = self.state.brush.preset;
@@ -370,6 +378,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.customization = Default::default();
         self.state.document_file.epoch = previous.state.document_file.epoch.checked_add(1)
             .ok_or("Document activation generation exhausted")?;
+        self.controls.adoption_serial = previous.controls.adoption_serial.wrapping_add(1).max(1);
+        self.reset_phone_serial_signatures();
         let _ = self.invalidate_controls(u32::MAX);
         if self.rendering_suspended { self.cancel_effect_analyses(); } else { self.clear_effect_analyses()?; }
         self.state.revision = self.state.revision.max(previous.state.revision);

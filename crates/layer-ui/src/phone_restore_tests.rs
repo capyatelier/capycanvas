@@ -174,9 +174,9 @@ mod phone_restore_tests {
             assert!(original.phone_grid.is_none());
             let tile = s.state.effective_phone_grid().tiles[0].id;
             let action = if moving {
-                PhoneAction::MoveTool { tile, before: None }
+                PhoneAction::MoveTool { tile, before: None, adoption_serial: None }
             } else {
-                PhoneAction::RemoveTool { tile }
+                PhoneAction::RemoveTool { tile, adoption_serial: None }
             };
             s.dispatch(UiAction::Phone { action }).unwrap();
             let edited = s.state.workspace.layout.clone();

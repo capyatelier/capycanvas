@@ -281,7 +281,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let mut swap = ContextMenuItem::command(self.localization().text(MessageId::WORKSPACE_PHONE_SWAP_SIDES).to_string(), UiAction::Phone { action: PhoneAction::SwapSides });
             swap.selected = Some(self.state.settings.phone_swap_sides);
             let finger = ContextMenuItem::command(self.localization().text(MessageId::SETTINGS_ONE_FINGER_DRAG).to_string(),
-                UiAction::Phone { action: PhoneAction::MenuOpen { page: MenuPageId::OneFingerDrag } });
+                UiAction::Phone { action: PhoneAction::MenuOpen { page: MenuPageId::OneFingerDrag, menu: None } });
             model.sections.insert(0, vec![command(CommandId::SearchCommands)]);
             model.sections.insert(1, vec![finger, command(CommandId::ZenMode), swap]);
         }

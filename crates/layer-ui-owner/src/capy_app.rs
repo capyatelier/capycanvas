@@ -5084,7 +5084,7 @@ mod tests {
         ui_tx.send(UiMsg::Back { input_ns: 100 }).unwrap();
         sync();
         let sheet_actions = apply_actions(&mut session, &mut snap, &mut seq);
-        assert!(sheet_actions.contains(&UiAction::Phone { action: PhoneAction::DismissSheet }));
+        assert!(sheet_actions.contains(&UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }));
         assert!(snap.active_phone_sheet.is_none() && snap.gallery.screen == ScreenMode::Canvas);
         assert_eq!(shell.unhandled.load(Ordering::SeqCst), 0);
 
@@ -5099,7 +5099,7 @@ mod tests {
         ui_tx.send(UiMsg::Back { input_ns: 200 }).unwrap();
         sync();
         let menu_actions = apply_actions(&mut session, &mut snap, &mut seq);
-        assert!(menu_actions.contains(&UiAction::Phone { action: PhoneAction::DismissSheet }));
+        assert!(menu_actions.contains(&UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }));
         assert!(!snap.layout.phone.menu && snap.active_phone_sheet.is_none() && snap.gallery.screen == ScreenMode::Canvas);
         assert_eq!(shell.unhandled.load(Ordering::SeqCst), 0);
         assert!(shell.back_navigable.load(Ordering::SeqCst));

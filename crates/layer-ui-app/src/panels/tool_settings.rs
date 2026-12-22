@@ -1025,12 +1025,16 @@ impl PanelModule for ToolSettingsPanel {
             let _ = self.bar_editor.close();
         }
         if let PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } = &event {
-            if *key == SETTINGS_BAR_MORE_KEY && let Some(tool_key) = ctx.snapshot
-                .and_then(|s| s.bar_view(CanvasBarSlot::Settings)).and_then(|b| b.key.as_deref()) {
+            if *key == SETTINGS_BAR_MORE_KEY && let Some(snap) = ctx.snapshot
+                && let Some(bar) = snap.bar_view(CanvasBarSlot::Settings)
+                && let Some(tool_key) = bar.key.as_deref() {
                 if ctx.phone_active {
                     let _ = self.bar_editor.close();
                     return Update::intent(AppIntent::from(UiAction::Phone {
-                        action: layer_ui::PhoneAction::SettingsBar,
+                        action: layer_ui::PhoneAction::SettingsBar {
+                            context: Some(bar.context),
+                            sheet: Some(snap.layout.phone.sheet_serial),
+                        },
                     })).with_rebuild();
                 }
                 let target = BarPopoverTarget::Settings(hash_key(tool_key));

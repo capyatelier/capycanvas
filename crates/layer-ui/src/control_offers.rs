@@ -105,7 +105,7 @@ pub(crate) enum ControlTarget {
     SettingsBar { context: CanvasBarContext, toolbar: ToolbarContext, adoption_serial: u64 },
     FilterBar { context: CanvasBarContext, trial_serial: u64, plan_generation: u64, editor_epoch: u64, page: Option<String>, bw_channel: u8 },
     LayerProperties { document: u64, layer: Option<(u64, u64)> },
-    PhoneMenu { adoption_serial: u64, document: u64, route: PhoneMenuRoute },
+    PhoneMenu { adoption_serial: u64, document: u64, route: PhoneMenuRoute, menu_serial: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -692,7 +692,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         let menu = self.state.phone.menu.then(|| self.phone_menu()).flatten()?;
         let route = self.state.phone.menu_navigation.current();
         let mut builder = OfferBuilder::new();
-        let target = builder.target(ControlTarget::PhoneMenu { adoption_serial: self.controls.adoption_serial, document: self.state.document_file.epoch, route: route.clone() });
+        let target = builder.target(ControlTarget::PhoneMenu { adoption_serial: self.controls.adoption_serial, document: self.state.document_file.epoch, route: route.clone(), menu_serial: self.state.phone.menu_serial });
         let wrap = |a: UiAction| UiAction::Phone { action: PhoneAction::MenuActivate { route: route.clone(), action: Box::new(a) } };
         for i in menu.strip.iter().filter(|i| i.enabled) { if let Some(a) = &i.action { builder.push_action(target, a.clone()); } }
         if route == PhoneMenuRoute::default() && let Some(sw) = &menu.switcher {
@@ -915,7 +915,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                     && self.filter_trial.as_ref().is_some_and(|t| t.serial == *trial_serial && t.plan_generation == *plan_generation && t.editor.epoch == *editor_epoch && t.properties.page == *page && t.bw_channel == *bw_channel)
             }
             ControlTarget::LayerProperties { document, layer } => self.state.document_file.epoch == *document && layer.is_none_or(|(l, ep)| self.state.layer_properties.enabled && self.state.layer_properties.layer == Some(l) && self.state.layer_properties.epoch == ep),
-            ControlTarget::PhoneMenu { adoption_serial, document, route } => self.state.phone.menu && self.controls.adoption_serial == *adoption_serial && self.state.document_file.epoch == *document && self.state.phone.menu_navigation.current() == *route,
+            ControlTarget::PhoneMenu { adoption_serial, document, route, menu_serial } => self.state.phone.menu && self.controls.adoption_serial == *adoption_serial && self.state.document_file.epoch == *document && self.state.phone.menu_navigation.current() == *route && self.state.phone.menu_serial == *menu_serial,
         }
     }
 

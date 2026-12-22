@@ -1355,7 +1355,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             return Ok(UiChange::default());
         }
         if control.opens_menu() && matches!(anchor, DrawerAnchor::Phone { .. }) {
-            return Ok(self.dispatch(UiAction::Phone { action: crate::PhoneAction::MenuOpen { page: crate::MenuPageId::OneFingerDrag } })?);
+            return Ok(self.dispatch(UiAction::Phone { action: crate::PhoneAction::MenuOpen { page: crate::MenuPageId::OneFingerDrag, menu: None } })?);
         }
         if control == ToolbarControl::ColorPicker {
             return Ok(self.dispatch(control.action().unwrap())?);

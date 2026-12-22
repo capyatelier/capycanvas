@@ -6,7 +6,7 @@ fn phone_restore_is_undone_by_the_command_named_in_its_confirmation() {
     let mut f = Fixture::for_platform(Platform::Gtk);
     f.host.session.set_viewport([412., 891.], [412, 891]).unwrap();
     let first = f.host.session.state().effective_phone_grid().tiles[0].id;
-    f.action(serde_json::to_value(UiAction::Phone { action: PhoneAction::RemoveTool { tile: first } }).unwrap());
+    f.action(serde_json::to_value(UiAction::Phone { action: PhoneAction::RemoveTool { tile: first, adoption_serial: None } }).unwrap());
     f.save();
     let before = f.host.session.capture_workspace().unwrap();
     let current = f.controller.manager.current().unwrap();
@@ -62,7 +62,7 @@ fn restore_prompt_keeps_its_opening_scope_across_resize_and_language_change() {
             "target": { "kind": "float", "position": [480, 220] } }));
         f.host.session.set_viewport([412., 891.], [412, 891]).unwrap();
         let first = f.host.session.state().effective_phone_grid().tiles[0].id;
-        f.action(serde_json::to_value(UiAction::Phone { action: PhoneAction::RemoveTool { tile: first } }).unwrap());
+        f.action(serde_json::to_value(UiAction::Phone { action: PhoneAction::RemoveTool { tile: first, adoption_serial: None } }).unwrap());
         f.save();
         let opening = if phone { [412, 891] } else { [1200, 900] };
         f.host.session.set_viewport(opening.map(|value| value as f32), opening).unwrap();

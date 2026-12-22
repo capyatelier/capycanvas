@@ -388,7 +388,7 @@ fn stale_h2_pending_and_committed_workspace_switch() {
     let _ = h.touch(30, PointerPhase::Cancel, size_start, 2);
 
     h.session.dispatch(UiAction::Phone {
-        action: layer_ui::PhoneAction::BeginWorkspaceSwitch { target: "photo".into() },
+        action: layer_ui::PhoneAction::BeginWorkspaceSwitch { target: "photo".into(), adoption_serial: None },
     }).unwrap();
     h.publish();
     h.settle();

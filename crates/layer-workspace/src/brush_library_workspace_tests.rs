@@ -1453,7 +1453,7 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
     phone.controller.tick(&mut phone.host.session, phone.now);
     assert!(phone.host.session.has_queued_brush_input());
     phone.dispatch_without_pump(UiAction::Phone {
-        action: layer_ui::PhoneAction::MoveTool { tile: moved_phone, before: Some(phone_before) },
+        action: layer_ui::PhoneAction::MoveTool { tile: moved_phone, before: Some(phone_before), adoption_serial: None },
     });
     assert_eq!(phone.host.session.state().effective_phone_grid().tiles[0].id, moved_phone);
     phone_tx.try_send(()).unwrap();

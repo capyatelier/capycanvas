@@ -295,7 +295,7 @@ fn workspace_pager_swipes_settles_rubber_bands_springs_home_on_refusal_and_shows
         let _ = h.touch(11, PointerPhase::Move, [start[0] + swipe_delta[0], start[1] + swipe_delta[1]], 16);
         assert!(text_runs(&h.frame()).iter().any(|t| t == "Sketch" || t == "Paint"));
         let switch_up: Vec<_> = h.touch(11, PointerPhase::Up, [start[0] + swipe_delta[0], start[1] + swipe_delta[1]], 16).into_ui_actions().collect();
-        assert!(switch_up.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target } } if target == "paint")), "{switch_up:?}");
+        assert!(switch_up.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target, .. } } if target == "paint")), "{switch_up:?}");
 
         let mut refused = (*h.snap).clone();
         {
@@ -356,7 +356,7 @@ fn phone_sheet_stops_grip_drag_fling_tap_toggle_cancel_and_keyboard_expand() {
     let _ = h.touch(21, PointerPhase::Down, fling_pt, 2);
     let _ = h.touch(21, PointerPhase::Move, [fling_pt[0], fling_pt[1] + 60.0], 10);
     let fling: Vec<_> = h.touch(21, PointerPhase::Up, [fling_pt[0], fling_pt[1] + 260.0], 10).into_ui_actions().collect();
-    assert!(fling.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })), "{fling:?}");
+    assert!(fling.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })), "{fling:?}");
 }
 
 #[test]
@@ -438,7 +438,7 @@ fn phone_sheets_exclusivity_filter_footer_paint_more_and_insert_tools_preview() 
     h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
     h.apply(footer_acts);
 
-    h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None } }]);
+    h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
     assert!(h.snap.tool_picker.as_deref().is_some_and(|tp| tp.phone_preview.is_some()));
     let picker_frame = h.frame();
     assert!(!picker_frame.scene.display_list.commands.is_empty());
@@ -756,7 +756,7 @@ fn retained_phone_sheets_menu_slide_and_name_bar_fade_do_not_rebuild_and_bound_d
         layer_ui::Edge::Right => ctk_scene::Rect::new(ls.viewport[0] - 120.0, 0.0, 120.0, ls.viewport[1]),
         _ => ctk_scene::Rect::new(0.0, 0.0, 120.0, ls.viewport[1]),
     };
-    ls.apply([UiAction::Phone { action: PhoneAction::DismissSheet }]);
+    ls.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
     let first_close = ls.frame();
     if let Some(r) = sheet_glass_rect(&first_close, ls_open_size) {
         prev_close = r;
@@ -1018,7 +1018,7 @@ fn landscape_right_edge_brushes_sheet_grip_title_drag_and_fling() {
     let _ = h.touch(62, PointerPhase::Down, header_pt, 2);
     let _ = h.touch(62, PointerPhase::Move, [header_pt[0] + 120.0, header_pt[1]], 10);
     let title_close: Vec<_> = h.touch(62, PointerPhase::Up, [header_pt[0] + 420.0, header_pt[1]], 10).into_ui_actions().collect();
-    assert!(title_close.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })), "title drag closes landscape sheet: {title_close:?}");
+    assert!(title_close.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })), "title drag closes landscape sheet: {title_close:?}");
 
     h.apply(title_close);
     h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: brushes_tile } }]);
@@ -1028,7 +1028,7 @@ fn landscape_right_edge_brushes_sheet_grip_title_drag_and_fling() {
     let _ = h.touch(63, PointerPhase::Down, fling_pt, 2);
     let _ = h.touch(63, PointerPhase::Move, [fling_pt[0] + 60.0, fling_pt[1]], 10);
     let fling: Vec<_> = h.touch(63, PointerPhase::Up, [fling_pt[0] + 240.0, fling_pt[1]], 10).into_ui_actions().collect();
-    assert!(fling.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })), "right-edge fling closes landscape sheet: {fling:?}");
+    assert!(fling.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })), "right-edge fling closes landscape sheet: {fling:?}");
 }
 
 #[test]
@@ -1059,7 +1059,7 @@ fn phone_pager_early_commit_turn_generation_and_filter_scope_menu() {
     let _ = h.touch(81, PointerPhase::Move, [start[0] - 40.0, start[1]], 16);
     let _ = h.touch(81, PointerPhase::Move, [start[0] - 140.0, start[1]], 16);
     let acts: Vec<_> = h.touch(81, PointerPhase::Up, [start[0] - 140.0, start[1]], 16).into_ui_actions().collect();
-    assert!(acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target } } if target == "paint")));
+    assert!(acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target, .. } } if target == "paint")));
     let mut committed = (*h.snap).clone();
     Arc::make_mut(&mut committed.layout).workspace_id = Some("paint".into());
     {
@@ -1194,7 +1194,7 @@ fn steer7_sliders_gesture_inset_rail_grab_reorder_turn_and_midpoint_slots() {
 fn steer7_insert_tools_landscape_form_editor_insets_and_split_window_pills() {
     let mut it = PhoneHarness::new(Platform::Android, [844.0, 390.0], 1.0, WorkspacePreset::Illustrator);
     assert!(it.snap.phone_bar.as_deref().unwrap().tiles.len() >= 7);
-    it.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None } }]);
+    it.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
     let built_it = it.frame();
     let tree_it = it.host.build_accessibility_tree();
     let has_search_or_choice = tree_it.nodes.iter().any(|(_, n)| {
@@ -1355,7 +1355,7 @@ fn steer7_unanchored_brush_settings_one_finger_drag_and_android_back_without_scr
     ofd.apply(tap_acts);
     assert_eq!(ofd.snap.layout.phone.menu_navigation.current().page, Some(layer_ui::MenuPageId::OneFingerDrag));
 
-    ofd.apply([UiAction::Phone { action: PhoneAction::DismissSheet }]);
+    ofd.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
     assert_eq!(ofd.snap.layout.phone.menu_navigation.current().page, None);
     let node = PhonePart::Tile(ofd_id).node();
     ofd.host.set_focused_a11y_node_keyboard(Some(node));
@@ -1406,7 +1406,7 @@ fn steer7_iphone_short_fast_pager_flick_commits_next_workspace() {
     let _ = h.touch(61, PointerPhase::Move, [start[0] - 60.0, start[1]], 16);
     let up = h.touch(61, PointerPhase::Up, [start[0] - 60.0, start[1]], 8);
     assert!(
-        up.ui_actions().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target } } if target == "paint")),
+        up.ui_actions().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target, .. } } if target == "paint")),
         "60px drag released above workspace_pager_fling (300 px/s) commits next workspace: {:?}",
         up.ui_actions().collect::<Vec<_>>()
     );
@@ -1750,7 +1750,7 @@ fn steer8_slider_cancel_vacant_reorder_append_and_popup_touch_cancel_clear() {
     let _ = ro.touch(53, PointerPhase::Move, PhoneHarness::center(vacant), 16);
     let append = ro.touch(53, PointerPhase::Up, PhoneHarness::center(vacant), 16);
     assert!(
-        append.ui_actions().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MoveTool { tile, before: None } } if *tile == t0)),
+        append.ui_actions().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MoveTool { tile, before: None, .. } } if *tile == t0)),
         "moving tile 0 to vacant last cell appends it: {:?}",
         append.ui_actions().collect::<Vec<_>>()
     );
@@ -1799,7 +1799,7 @@ fn steer8_landscape_insert_tools_and_editor_pages_cover_full_page_and_damage() {
         .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Color }))
         .or_else(|| h.snap.phone_bar.as_deref().unwrap().tiles.first())
         .map(|t| t.id).expect("anchor tile");
-    h.session.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: Some(color_id) } }).unwrap();
+    h.session.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: Some(color_id), adoption_serial: None } }).unwrap();
     h.publish();
     let built = h.frame();
     if !built.scene.full_redraw {
@@ -1895,7 +1895,7 @@ fn steer8_iphone_round_trip_pager_flings_followed_by_short_fast_flick_reaches_pa
         let up = h.touch(id, PointerPhase::Up, to, lift_dt);
         let mut switched_to = None;
         for action in up.into_ui_actions() {
-            if let UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { ref target } } = action {
+            if let UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { ref target, .. } } = action {
                 switched_to = Some(target.clone());
             }
             h.session.dispatch(action).unwrap();
@@ -2356,7 +2356,7 @@ fn phone_main_menu_close_damages_full_shadow_including_right_edge_on_390x844() {
 fn steer9_insert_tools_card_contains_first_row_and_landscape_splits_beside_form() {
     for viewport in [[390.0, 844.0], [844.0, 390.0]] {
         let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Illustrator);
-        h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None } }]);
+        h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
         let built = h.frame();
         let search_cmd_rect = built.scene.display_list.commands.iter().find_map(|cmd| {
             let DrawCmd::TextRun(run) = cmd else { return None };
@@ -2383,7 +2383,7 @@ fn steer9_insert_tools_card_contains_first_row_and_landscape_splits_beside_form(
             h.apply([UiAction::Phone { action: PhoneAction::SwapSides }]);
         }
         assert_eq!(h.layout().swapped, swapped);
-        h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None } }]);
+        h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
         let built = h.frame();
         let panels = glass_panels(&built);
         let full_idx = panels.iter().rposition(|(r, _)| r.width >= vp[0] - 1.0 && r.height >= vp[1] - 1.0)
@@ -2447,7 +2447,7 @@ fn steer10_menu_scroll_survives_tap_across_all_pages_and_brushes_layers_sheets()
         .find(|p| p.sections.iter().flatten().any(|r| is_fullscreen_row(r.action.as_ref())))
         .map(|p| p.id.clone())
         .expect("View page containing Full Screen");
-    h.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: view_route.clone() } }]);
+    h.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: view_route.clone(), menu: None } }]);
     let built0 = h.frame();
     let binding = *h.host.latest_layout().scroll_bindings.get(&menu_scroll_key).expect("View page scroll binding");
     assert!(binding.max_scroll_y > 60.0, "View page overflows phone menu sheet: {}", binding.max_scroll_y);
@@ -2497,7 +2497,7 @@ fn steer10_menu_scroll_survives_tap_across_all_pages_and_brushes_layers_sheets()
 
     let mut wheel_h = PhoneHarness::new(Platform::Web, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
     wheel_h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
-    wheel_h.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: view_route.clone() } }]);
+    wheel_h.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: view_route.clone(), menu: None } }]);
     let _built_w = wheel_h.frame();
     let wb = *wheel_h.host.latest_layout().scroll_bindings.get(&menu_scroll_key).expect("wheel View binding");
     let _ = wheel_h.host.scroll_event_for_scene(
@@ -2516,7 +2516,7 @@ fn steer10_menu_scroll_survives_tap_across_all_pages_and_brushes_layers_sheets()
         let mut ph = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
         ph.apply([UiAction::Phone { action: PhoneAction::Menu }]);
         if route.page.is_some() || !route.path.is_empty() {
-            ph.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: route.clone() } }]);
+            ph.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: route.clone(), menu: None } }]);
         }
         let _ = ph.frame();
         let Some(b) = ph.host.latest_layout().scroll_bindings.get(&menu_scroll_key).copied() else { continue };
@@ -2531,7 +2531,7 @@ fn steer10_menu_scroll_survives_tap_across_all_pages_and_brushes_layers_sheets()
             sec.iter().enumerate().map(move |(ri, row)| ([si, ri], row))
         }).rev().find_map(|(pos, row)| {
             let expected = row.target.clone()
-                .map(|r| UiAction::Phone { action: PhoneAction::MenuSelect { route: r } })
+                .map(|r| UiAction::Phone { action: PhoneAction::MenuSelect { route: r, menu: Some(ph.snap.layout.phone.menu_serial) } })
                 .or_else(|| row.action.clone())?;
             if !row.enabled { return None; }
             let rect = ph.menu_part_rect(PhoneMenuPart::Row(pos))?;
@@ -2911,11 +2911,11 @@ fn steer10_workspace_swipe_monotonic_offscreen_exact_stride_and_zero_ghosting() 
         end[axis] += dir * (drag_dist + if fast_flick { 40.0 } else { 12.8 });
         let rel = h.touch(81, PointerPhase::Up, end, dt);
         let switch_target = rel.ui_actions().find_map(|a| match a {
-            UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target } } => Some(target.clone()),
+            UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target, .. } } => Some(target.clone()),
             _ => None,
         });
         assert_eq!(switch_target.as_deref(), Some(target_id), "release commits workspace switch");
-        h.session.dispatch(UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target: target_id.into() } }).unwrap();
+        h.session.dispatch(UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target: target_id.into(), adoption_serial: None } }).unwrap();
         h.publish();
 
         let commit_frame = if late_commit { 25usize } else { 1usize };
@@ -3438,11 +3438,11 @@ fn review10_name_bar_single_rect_keeps_both_faces_zero_rebuilds_and_compositor_s
             end[axis] += dir * 130.0;
             let rel = h.touch(91, PointerPhase::Up, end, 16);
             let target = rel.ui_actions().find_map(|a| match a {
-                UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target } } => Some(target.clone()),
+                UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target, .. } } => Some(target.clone()),
                 _ => None,
             });
             assert_eq!(target.as_deref(), Some(target_id), "{case_label} vp={vp:?}: release switches workspace");
-            h.session.dispatch(UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target: target_id.into() } }).unwrap();
+            h.session.dispatch(UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target: target_id.into(), adoption_serial: None } }).unwrap();
             h.publish();
             let (built_rel, mounted_rel) = crate::tests::capture_mounted_builds(|| {
                 h.host.build_scene(vp, 1.0, Some(false), h.now)
@@ -6118,7 +6118,7 @@ fn phone_sheet_header_drag_moves_sheet_while_header_buttons_keep_hits() {
             let _ = h.touch(31, PointerPhase::Move, moved, 10);
             let header_drag: Vec<_> = h.touch(31, PointerPhase::Up, up, 10).into_ui_actions().collect();
             assert!(
-                header_drag.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })),
+                header_drag.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })),
                 "{viewport:?} (y+{offset_y}): dragging empty header space moves/dismisses Brushes sheet: {header_drag:?}"
             );
             h.apply(header_drag);
@@ -6154,7 +6154,7 @@ fn phone_sheet_header_drag_moves_sheet_while_header_buttons_keep_hits() {
         let _ = h.touch(32, PointerPhase::Move, bs_move, 10);
         let bs_drag: Vec<_> = h.touch(32, PointerPhase::Up, bs_up, 10).into_ui_actions().collect();
         assert!(
-            bs_drag.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })),
+            bs_drag.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })),
             "{viewport:?}: dragging BrushSettings empty header moves/dismisses sheet: {bs_drag:?}"
         );
         h.apply(bs_drag);
@@ -6186,7 +6186,7 @@ fn phone_sheet_header_drag_moves_sheet_while_header_buttons_keep_hits() {
             let _ = h.touch(33, PointerPhase::Move, drag_m, 10);
             let fling: Vec<_> = h.touch(33, PointerPhase::Up, drag_u, 10).into_ui_actions().collect();
             assert!(
-                fling.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })),
+                fling.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })),
                 "{viewport:?}/{label}: dragging directly on grip pill inside 11 px padding moves/dismisses sheet: {fling:?}"
             );
             h.apply(fling);
@@ -7661,7 +7661,7 @@ fn phone_settings_bar_sheet_row_reorder_grips_and_sheet_drag_dismiss_stay_separa
                 "{name}/{src_name}: dragging row grip must emit SetBarSettings: {out:?}",
             );
             assert!(
-                !out.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })),
+                !out.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })),
                 "{name}/{src_name}: dragging row grip must NOT dismiss sheet: {out:?}",
             );
             h.apply(out);
@@ -7683,7 +7683,7 @@ fn phone_settings_bar_sheet_row_reorder_grips_and_sheet_drag_dismiss_stay_separa
         grip_out.extend(h.touch(51, PointerPhase::Move, grip_mid, 12).into_ui_actions());
         grip_out.extend(h.touch(51, PointerPhase::Up, grip_end, 12).into_ui_actions());
         assert!(
-            grip_out.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })),
+            grip_out.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })),
             "{name}: dragging sheet grip handle must dismiss sheet: {grip_out:?}",
         );
         assert!(
@@ -7702,7 +7702,7 @@ fn phone_settings_bar_sheet_row_reorder_grips_and_sheet_drag_dismiss_stay_separa
         hdr_out.extend(h.touch(52, PointerPhase::Move, header_mid, 12).into_ui_actions());
         hdr_out.extend(h.touch(52, PointerPhase::Up, header_end, 12).into_ui_actions());
         assert!(
-            hdr_out.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })),
+            hdr_out.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })),
             "{name}: dragging empty header space must dismiss sheet: {hdr_out:?}",
         );
         assert!(
@@ -7748,4 +7748,420 @@ fn phone_settings_bar_sheet_row_reorder_grips_and_sheet_drag_dismiss_stay_separa
             "bottom_inset={bottom_inset}: Edit Brush bottom clearance {clearance:.2} must clear 39px (47-8) iPhone corners",
         );
     }
+}
+
+#[test]
+fn group4_stale_sheet_grip_dismiss_does_not_close_replacement_sheet() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(false);
+    let _ = h.frame();
+
+    let layers_id = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Layers })))
+        .map(|t| t.id).expect("Layers tile");
+    let color_id = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .find(|t| matches!(t.kind, PhoneTileKind::Control(ToolbarControl::Color | ToolbarControl::Panel { panel: Panel::Color })))
+        .map(|t| t.id).expect("Color tile");
+
+    let open_layers = h.tap(PhoneHarness::center(h.part_rect(PhonePart::Tile(layers_id)).unwrap()));
+    h.apply(open_layers);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    assert_eq!(h.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::Drawer(layer_ui::PhoneDrawerAnchor::Tool(layers_id))));
+
+    let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("Layers sheet grip");
+    let start = PhoneHarness::center(grip);
+    let _ = h.touch(10, PointerPhase::Down, start, 2);
+    let _ = h.touch(10, PointerPhase::Move, [start[0], start[1] + 180.0], 12);
+    let stale_dismiss: Vec<_> = h.touch(10, PointerPhase::Up, [start[0], start[1] + 340.0], 12).into_ui_actions().collect();
+    assert!(stale_dismiss.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet { .. } })), "{stale_dismiss:?}");
+
+    let open_color = h.snap.controls.wrap_action(
+        layer_ui::ControlSurface::PhoneGrid,
+        UiAction::Phone { action: PhoneAction::ActivateTile { id: color_id } },
+    ).unwrap();
+    h.apply([open_color]);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    assert_eq!(h.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::Drawer(layer_ui::PhoneDrawerAnchor::Tool(color_id))));
+
+    h.apply(stale_dismiss);
+    let _ = h.frame();
+    assert_eq!(
+        h.snap.active_phone_sheet,
+        Some(layer_ui::PhoneSheetKind::Drawer(layer_ui::PhoneDrawerAnchor::Tool(color_id))),
+        "stale grip DismissSheet from Layers must NOT close replacement Color sheet",
+    );
+
+    let grip2 = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("Color sheet grip");
+    let start2 = PhoneHarness::center(grip2);
+    let _ = h.touch(11, PointerPhase::Down, start2, 2);
+    let _ = h.touch(11, PointerPhase::Move, [start2[0], start2[1] + 180.0], 12);
+    let fresh_dismiss: Vec<_> = h.touch(11, PointerPhase::Up, [start2[0], start2[1] + 340.0], 12).into_ui_actions().collect();
+    h.apply(fresh_dismiss);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    assert_eq!(h.snap.active_phone_sheet, None, "fresh grip DismissSheet closes current sheet");
+
+    let reopen = h.snap.controls.wrap_action(
+        layer_ui::ControlSurface::PhoneGrid,
+        UiAction::Phone { action: PhoneAction::ActivateTile { id: color_id } },
+    ).unwrap();
+    h.apply([reopen]);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    let back_actions: Vec<_> = h.host.handle_back_gesture(BackGesture::Committed, h.now + 10 * MS).into_ui_actions().collect();
+    h.apply(back_actions);
+    assert_eq!(h.snap.active_phone_sheet, None, "hardware Back still dismisses active sheet");
+}
+
+#[test]
+fn group4_stale_settings_bar_more_double_tap_and_tool_switch_drop_silently() {
+    let a11y_rect = |host: &mut WorkspaceHost, author: &str| {
+        host.build_accessibility_tree().nodes.into_iter()
+            .find(|(_, n)| n.author_id() == Some(author))
+            .and_then(|(_, n)| n.bounds())
+            .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+    };
+
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    let _ = h.frame();
+    let more = a11y_rect(&mut h.host, "settings-bar-more").expect("settings-bar-more");
+    let first_tap = h.tap(PhoneHarness::center(more));
+    let second_tap = h.tap(PhoneHarness::center(more));
+    assert!(first_tap.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::SettingsBar { .. } })));
+    assert!(second_tap.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::SettingsBar { .. } })));
+
+    h.apply(first_tap);
+    h.apply(second_tap);
+    let _ = h.frame();
+    assert_eq!(
+        h.snap.active_phone_sheet,
+        Some(layer_ui::PhoneSheetKind::SettingsBar),
+        "double-tapping ... before first frame presents must keep SettingsBar open",
+    );
+
+    let mut h2 = PhoneHarness::new(Platform::Android, [844.0, 390.0], 1.0, WorkspacePreset::Illustrator);
+    let _ = h2.frame();
+    let brush_more = a11y_rect(&mut h2.host, "settings-bar-more").expect("landscape brush settings-bar-more");
+    let stale_brush_tap = h2.tap(PhoneHarness::center(brush_more));
+    h2.apply([UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: "gaussian_blur".into() } }]);
+    let _ = h2.frame();
+    h2.apply(stale_brush_tap);
+    let _ = h2.frame();
+    assert_eq!(
+        h2.snap.active_phone_sheet,
+        None,
+        "stale ... tap from Brush bar must NOT open Filter SettingsBar sheet",
+    );
+
+    let filter_more = a11y_rect(&mut h2.host, "settings-bar-more").expect("landscape filter settings-bar-more");
+    let open_filter = h2.tap(PhoneHarness::center(filter_more));
+    h2.apply(open_filter);
+    let _ = h2.frame();
+    assert_eq!(h2.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::SettingsBar));
+    let cur_ctx = h2.snap.bar_view(CanvasBarSlot::Settings).unwrap().context;
+    let cur_sheet = h2.snap.layout.phone.sheet_serial;
+    h2.apply([UiAction::Phone {
+        action: PhoneAction::SettingsBar { context: Some(cur_ctx), sheet: Some(cur_sheet) },
+    }]);
+    let _ = h2.frame();
+    assert_eq!(h2.snap.active_phone_sheet, None, "fresh SettingsBar action with current context & sheet toggles closed");
+    let reopen_filter = h2.tap(PhoneHarness::center(filter_more));
+    h2.apply(reopen_filter);
+    let _ = h2.frame();
+    assert_eq!(h2.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::SettingsBar), "fresh ... tap reopens Filter SettingsBar");
+}
+
+#[test]
+fn group4_stale_phone_menu_navigation_and_reopen_actions_drop_silently() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    h.configure_two_workspaces();
+    let _ = h.frame();
+
+    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    let _ = h.frame();
+
+    let file_pos = h.snap.phone_menu.as_deref().unwrap().pages.iter()
+        .find(|p| p.id == layer_ui::PhoneMenuRoute::default()).unwrap()
+        .sections.iter().enumerate()
+        .find_map(|(si, sec)| sec.iter().enumerate().find_map(|(ri, row)| {
+            row.target.as_ref().is_some_and(|r| r.page == Some(layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::File))).then_some([si, ri])
+        })).expect("File row");
+    let edit_pos = h.snap.phone_menu.as_deref().unwrap().pages.iter()
+        .find(|p| p.id == layer_ui::PhoneMenuRoute::default()).unwrap()
+        .sections.iter().enumerate()
+        .find_map(|(si, sec)| sec.iter().enumerate().find_map(|(ri, row)| {
+            row.target.as_ref().is_some_and(|r| r.page == Some(layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::Edit))).then_some([si, ri])
+        })).expect("Edit row");
+
+    let file_rect = h.menu_part_rect(PhoneMenuPart::Row(file_pos)).expect("File row hit");
+    let edit_rect = h.menu_part_rect(PhoneMenuPart::Row(edit_pos)).expect("Edit row hit");
+    let switcher_rect = h.menu_part_rect(PhoneMenuPart::Switcher).expect("Workspaces switcher hit");
+
+    let select_file = h.tap(PhoneHarness::center(file_rect));
+    let open_workspaces = h.tap(PhoneHarness::center(switcher_rect));
+    let select_edit = h.tap(PhoneHarness::center(edit_rect));
+
+    h.apply(select_edit);
+    let _ = h.frame();
+    assert_eq!(h.snap.layout.phone.menu_navigation.current().page, Some(layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::Edit)));
+
+    for a in select_file.clone() {
+        h.session.dispatch(a).unwrap();
+    }
+    h.publish();
+    assert_eq!(
+        h.snap.layout.phone.menu_navigation.current().page,
+        Some(layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::Edit)),
+        "stale MenuSelect(File) from root must NOT jump out of Edit",
+    );
+
+    h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
+    let _ = h.frame();
+    assert_eq!(h.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::Drawer(layer_ui::PhoneDrawerAnchor::Sheet)));
+
+    for a in select_file {
+        h.session.dispatch(a).expect("stale MenuSelect after close must drop silently without Err");
+    }
+    for a in open_workspaces {
+        h.session.dispatch(a).unwrap();
+    }
+    h.publish();
+    assert!(!h.snap.layout.phone.menu, "stale MenuOpen(Workspaces) must NOT reopen closed menu");
+    assert_eq!(
+        h.snap.active_phone_sheet,
+        Some(layer_ui::PhoneSheetKind::Drawer(layer_ui::PhoneDrawerAnchor::Sheet)),
+        "stale MenuOpen must NOT close Layers sheet",
+    );
+
+    h.apply([UiAction::Phone { action: PhoneAction::MenuOpen { page: layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::File), menu: None } }]);
+    let _ = h.frame();
+    let back_rect = h.menu_part_rect(PhoneMenuPart::Back).expect("File Back hit");
+    let stale_back = h.tap(PhoneHarness::center(back_rect));
+
+    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    h.apply([UiAction::Phone { action: PhoneAction::MenuOpen { page: layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::File), menu: None } }]);
+    let _ = h.frame();
+    h.apply(stale_back);
+    assert_eq!(
+        h.snap.layout.phone.menu_navigation.current().page,
+        Some(layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::File)),
+        "stale MenuBack(File) from earlier open must NOT pop reopened File page",
+    );
+
+    let fresh_back = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Back).unwrap()));
+    h.apply(fresh_back);
+    let _ = h.frame();
+    assert_eq!(h.snap.layout.phone.menu_navigation.current().page, None, "fresh Back tap returns to root");
+
+    let swap_idx = h.snap.phone_menu.as_deref().unwrap().strip.iter()
+        .position(|i| matches!(i.action, Some(UiAction::Phone { action: PhoneAction::SwapSides })))
+        .expect("SwapSides footer strip item");
+    let swap_rect = h.menu_part_rect(PhoneMenuPart::Strip(swap_idx)).expect("SwapSides strip hit");
+    let stale_swap = h.tap(PhoneHarness::center(swap_rect));
+    let swapped_before = h.session.state().phone.swapped;
+    h.session.dispatch(UiAction::Phone { action: PhoneAction::Menu }).unwrap();
+    h.session.dispatch(UiAction::Phone { action: PhoneAction::Menu }).unwrap();
+    for a in stale_swap {
+        h.session.dispatch(a).unwrap();
+    }
+    assert_eq!(
+        h.session.state().phone.swapped,
+        swapped_before,
+        "stale PhoneMenu strip offer across same-batch close+reopen must drop silently",
+    );
+}
+
+#[test]
+fn group4_stale_workspace_pager_swipe_does_not_revert_workspace_switch() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    h.host.set_reduced_motion(false);
+    let fx = SwitcherFixture::new(Platform::Android, &[
+        ("sketch", "Sketch", WorkspacePreset::Painter),
+        ("paint", "Paint", WorkspacePreset::Illustrator),
+        ("photo", "Photo", WorkspacePreset::Photographer),
+    ]);
+    fx.activate(&mut h, "paint");
+    h.settle();
+    let _ = h.frame();
+
+    let first_tile = h.snap.phone_bar.as_deref().unwrap().tiles[0].id;
+    let start = PhoneHarness::center(h.part_rect(PhonePart::Tile(first_tile)).unwrap());
+    let _ = h.touch(20, PointerPhase::Down, start, 2);
+    let _ = h.touch(20, PointerPhase::Move, [start[0] + 60.0, start[1]], 16);
+    let _ = h.touch(20, PointerPhase::Move, [start[0] + 220.0, start[1]], 16);
+    let stale_swipe: Vec<_> = h.touch(20, PointerPhase::Up, [start[0] + 260.0, start[1]], 16).into_ui_actions().collect();
+    assert!(
+        stale_swipe.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target, .. } } if target == "sketch")),
+        "right swipe on Paint emits BeginWorkspaceSwitch(sketch): {stale_swipe:?}",
+    );
+
+    fx.activate(&mut h, "photo");
+    h.settle();
+    let _ = h.frame();
+    assert_eq!(h.snap.layout.workspace_id.as_deref(), Some("photo"));
+
+    h.apply(stale_swipe);
+    assert_eq!(
+        h.session.state().phone.pending_workspace_switch,
+        None,
+        "stale BeginWorkspaceSwitch(sketch) from Paint must NOT start switch away from Photo",
+    );
+    assert!(
+        !h.session.state().requests.iter().any(|r| matches!(r.kind, layer_ui::HostRequestKind::Workspace { .. })),
+        "stale BeginWorkspaceSwitch must NOT emit HostRequestKind::Workspace",
+    );
+
+    let photo_tile = h.snap.phone_bar.as_deref().unwrap().tiles[0].id;
+    let pstart = PhoneHarness::center(h.part_rect(PhonePart::Tile(photo_tile)).unwrap());
+    let _ = h.touch(21, PointerPhase::Down, pstart, 2);
+    let _ = h.touch(21, PointerPhase::Move, [pstart[0] + 60.0, pstart[1]], 16);
+    let _ = h.touch(21, PointerPhase::Move, [pstart[0] + 220.0, pstart[1]], 16);
+    let fresh_swipe: Vec<_> = h.touch(21, PointerPhase::Up, [pstart[0] + 260.0, pstart[1]], 16).into_ui_actions().collect();
+    h.apply(fresh_swipe);
+    assert_eq!(
+        h.session.state().phone.pending_workspace_switch.as_ref().map(|p| p.target.as_str()),
+        Some("paint"),
+        "fresh swipe on Photo still initiates switch to Paint",
+    );
+}
+
+#[test]
+fn group4_stale_phone_grid_reorder_pickup_and_drop_across_workspace_switch() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    let fx = SwitcherFixture::new(Platform::Android, &[
+        ("sketch", "Sketch", WorkspacePreset::Painter),
+        ("ink", "Ink", WorkspacePreset::Painter),
+    ]);
+    fx.activate(&mut h, "sketch");
+    h.settle();
+    let _ = h.frame();
+
+    let sketch_tiles = h.snap.phone_bar.as_deref().unwrap().tiles.clone();
+    let src_id = sketch_tiles.iter().find(|t| matches!(t.kind, PhoneTileKind::Control(_))).unwrap().id;
+    let dst_id = sketch_tiles.last().unwrap().id;
+    let from_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(src_id)).unwrap());
+    let to_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(dst_id)).unwrap());
+
+    let _ = h.touch(30, PointerPhase::Down, from_pt, 2);
+    let due = h.host.next_timer_ns().expect("hold timer for Sketch reorder");
+    h.now = due;
+    let _ = h.host.tick_timers(due);
+    let _ = h.touch(30, PointerPhase::Move, to_pt, 16);
+    let stale_move: Vec<_> = h.touch(30, PointerPhase::Up, to_pt, 16).into_ui_actions().collect();
+    assert!(
+        stale_move.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MoveTool { tile, .. } } if *tile == src_id)),
+        "drag drop emits MoveTool: {stale_move:?}",
+    );
+
+    fx.activate(&mut h, "ink");
+    h.settle();
+    let _ = h.frame();
+    let ink_order_before: Vec<u32> = h.session.state().effective_phone_grid().tiles.iter().map(|t| t.id).collect();
+    assert!(ink_order_before.contains(&src_id), "Ink also shares tile id {src_id}");
+
+    h.apply(stale_move);
+    let ink_order_after: Vec<u32> = h.session.state().effective_phone_grid().tiles.iter().map(|t| t.id).collect();
+    assert_eq!(
+        ink_order_after, ink_order_before,
+        "stale MoveTool from Sketch must NOT reorder Ink's grid",
+    );
+
+    fx.activate(&mut h, "sketch");
+    h.settle();
+    let _ = h.frame();
+    let from_pt2 = PhoneHarness::center(h.part_rect(PhonePart::Tile(src_id)).unwrap());
+    let to_pt2 = PhoneHarness::center(h.part_rect(PhonePart::Tile(dst_id)).unwrap());
+    let _ = h.touch(31, PointerPhase::Down, from_pt2, 2);
+    let due2 = h.host.next_timer_ns().expect("hold timer for mid-drag workspace switch");
+    h.now = due2;
+    let _ = h.host.tick_timers(due2);
+    let _ = h.touch(31, PointerPhase::Move, [from_pt2[0] + 20.0, from_pt2[1]], 16);
+
+    fx.activate(&mut h, "ink");
+    let mid_drop: Vec<_> = h.touch(31, PointerPhase::Up, to_pt2, 16).into_ui_actions().collect();
+    assert!(
+        !mid_drop.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MoveTool { .. } })),
+        "workspace switch mid-drag must cancel reorder and never emit MoveTool for Ink: {mid_drop:?}",
+    );
+
+    h.settle();
+    let _ = h.frame();
+    let ink_tiles = h.snap.phone_bar.as_deref().unwrap().tiles.clone();
+    let p_src = ink_tiles.iter().find(|t| matches!(t.kind, PhoneTileKind::Control(_))).unwrap().id;
+    let p_dst = ink_tiles.last().unwrap().id;
+    let p_from = PhoneHarness::center(h.part_rect(PhonePart::Tile(p_src)).unwrap());
+    let p_to = PhoneHarness::center(h.part_rect(PhonePart::Tile(p_dst)).unwrap());
+    let _ = h.touch(32, PointerPhase::Down, p_from, 2);
+    let due3 = h.host.next_timer_ns().expect("hold timer for fresh Ink reorder");
+    h.now = due3;
+    let _ = h.host.tick_timers(due3);
+    let _ = h.touch(32, PointerPhase::Move, p_to, 16);
+    let fresh_move: Vec<_> = h.touch(32, PointerPhase::Up, p_to, 16).into_ui_actions().collect();
+    h.apply(fresh_move);
+    let ink_order_reordered: Vec<u32> = h.session.state().effective_phone_grid().tiles.iter().map(|t| t.id).collect();
+    assert_ne!(ink_order_reordered, ink_order_before, "fresh reorder on Ink still moves tile");
+}
+
+#[test]
+fn group4_stale_phone_grid_context_menu_remove_and_insert_across_workspace_switch() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    let fx = SwitcherFixture::new(Platform::Android, &[
+        ("sketch", "Sketch", WorkspacePreset::Painter),
+        ("ink", "Ink", WorkspacePreset::Painter),
+    ]);
+    fx.activate(&mut h, "sketch");
+    h.settle();
+    let _ = h.frame();
+
+    let sketch_tiles = h.snap.phone_bar.as_deref().unwrap().tiles.clone();
+    let tile_id = sketch_tiles.iter().find(|t| t.kind.removable()).unwrap().id;
+    let tile_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(tile_id)).unwrap());
+
+    let click_menu_item = |h: &mut PhoneHarness, needle: &str, touch_id: u64| -> Vec<UiAction> {
+        let _ = h.touch(touch_id, PointerPhase::Down, tile_pt, 2);
+        let due = h.host.next_timer_ns().expect("hold timer on tile");
+        h.now = due;
+        assert!(h.host.tick_timers(due).popup_changed);
+        let _ = h.touch(touch_id, PointerPhase::Up, tile_pt, 5);
+        let item_rect = h.host.active_menu_popup().expect("tile popup").items.iter()
+            .find(|i| i.label.contains(needle))
+            .map(|i| i.rect)
+            .unwrap_or_else(|| panic!("menu item containing {needle}"));
+        let pt = h.host.menu_row_center(item_rect);
+        h.host.popup_pointer_click(pt).into_ui_actions().collect()
+    };
+
+    let stale_remove = click_menu_item(&mut h, "Remove", 40);
+    assert!(stale_remove.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::RemoveTool { tile, .. } } if *tile == tile_id)));
+    let stale_insert = click_menu_item(&mut h, "Insert", 41);
+    assert!(stale_insert.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::InsertTools { before: Some(b), .. } } if *b == tile_id)));
+
+    fx.activate(&mut h, "ink");
+    h.settle();
+    let _ = h.frame();
+    let ink_tiles_before: Vec<u32> = h.session.state().effective_phone_grid().tiles.iter().map(|t| t.id).collect();
+    assert!(ink_tiles_before.contains(&tile_id), "Ink also has removable tile id {tile_id}");
+
+    h.apply(stale_remove);
+    let ink_tiles_after: Vec<u32> = h.session.state().effective_phone_grid().tiles.iter().map(|t| t.id).collect();
+    assert_eq!(
+        ink_tiles_after, ink_tiles_before,
+        "stale RemoveTool from Sketch must NOT delete Ink's tile {tile_id}",
+    );
+
+    h.apply(stale_insert);
+    assert!(
+        h.session.state().customization.picker.is_none(),
+        "stale InsertTools from Sketch must NOT open Tool Picker on Ink",
+    );
+
+    let fresh_insert = click_menu_item(&mut h, "Insert", 42);
+    h.apply(fresh_insert);
+    assert!(h.session.state().customization.picker.is_some(), "fresh InsertTools on Ink opens Tool Picker");
+    h.apply([UiAction::Customize { action: CustomizationAction::CancelTools }]);
+    let fresh_remove = click_menu_item(&mut h, "Remove", 43);
+    h.apply(fresh_remove);
+    assert!(!h.session.state().effective_phone_grid().tiles.iter().any(|t| t.id == tile_id), "fresh RemoveTool on Ink removes tile");
 }

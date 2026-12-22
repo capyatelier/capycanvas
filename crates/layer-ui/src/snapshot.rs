@@ -222,6 +222,7 @@ pub struct UiSnapshot {
     pub phone_menu: Option<Arc<crate::PhoneMenuView>>,
     pub active_phone_sheet: Option<crate::PhoneSheetKind>,
     pub phone_turn_generation: u64,
+    pub workspace_adoption_serial: u64,
     pub phone_editor_edge_back_enabled: bool,
     pub phone_exclusions_enabled: bool,
     pub system_bars: crate::SystemBars,
@@ -400,7 +401,7 @@ impl UiSnapshot {
         let scope = crate::customization::MenuScope {
             header_editing: self.customization.header_editing, managed_workspace: self.layout.workspace_id.as_deref(),
             settings: &settings.settings, platform: settings.platform, localization: &settings.localization,
-            phone_preset: self.layout.phone.preset,
+            phone_preset: self.layout.phone.preset, phone_adoption_serial: self.workspace_adoption_serial,
         };
         let unavailable = || Err(String::new());
         self.layout.workspace.context_menu(target, scope, |target| match target {
@@ -416,6 +417,7 @@ impl UiSnapshot {
 
     pub fn context_menu_changed(&self, previous: &Self) -> bool {
         !Arc::ptr_eq(&self.layout, &previous.layout) || !Arc::ptr_eq(&self.customization, &previous.customization)
+            || self.workspace_adoption_serial != previous.workspace_adoption_serial
             || !Arc::ptr_eq(&self.tool_menus, &previous.tool_menus) || !Arc::ptr_eq(&self.bubble_menus, &previous.bubble_menus)
             || self.color_menu_changed(previous) || self.workspace_manager != previous.workspace_manager
             || !Arc::ptr_eq(&self.preferences, &previous.preferences)
@@ -602,6 +604,7 @@ impl UiSnapshot {
             phone_menu: None,
             active_phone_sheet: state.active_phone_sheet(),
             phone_turn_generation: state.phone.turn_generation,
+            workspace_adoption_serial: 1,
             phone_editor_edge_back_enabled: state.platform.presents_editor_edge_back(),
             phone_exclusions_enabled: state.platform.reports_system_gesture_exclusions(),
             system_bars: crate::SystemBars::for_phone(
@@ -852,6 +855,7 @@ impl UiSnapshot {
             phone_menu: self.phone_menu.clone(),
             active_phone_sheet: state.active_phone_sheet(),
             phone_turn_generation: state.phone.turn_generation,
+            workspace_adoption_serial: self.workspace_adoption_serial,
             phone_editor_edge_back_enabled: state.platform.presents_editor_edge_back(),
             phone_exclusions_enabled: state.platform.reports_system_gesture_exclusions(),
             system_bars: crate::SystemBars {
@@ -908,6 +912,7 @@ impl UiSnapshot {
         let mut next = self.publish_delta(session.state(), change, acked_action_seq);
         next.document_id = session.engine().document().artwork.id.bytes();
         next.edge_workspace_revision = session.edge_workspace_revision();
+        next.workspace_adoption_serial = session.controls.adoption_serial;
         next.launch = session.launch_state(crate::LaunchReadiness::default());
         let mask = change.regions;
         let next_ws_id = session.managed_workspace.as_ref().map(|w| w.id.as_str());

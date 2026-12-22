@@ -2383,6 +2383,7 @@ mod lifetime_tests {
             .dispatch(UiAction::Phone {
                 action: layer_ui::PhoneAction::BeginWorkspaceSwitch {
                     target: target_id.clone(),
+                    adoption_serial: None,
                 },
             })
             .unwrap();
@@ -2432,6 +2433,7 @@ mod lifetime_tests {
             .dispatch(UiAction::Phone {
                 action: layer_ui::PhoneAction::BeginWorkspaceSwitch {
                     target: claimed_by_peer,
+                    adoption_serial: None,
                 },
             })
             .unwrap();

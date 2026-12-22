@@ -262,6 +262,10 @@ pub struct PhoneState {
     pub menu: bool,
     #[serde(skip)]
     pub sheet: Option<PhoneSheetKind>,
+    #[serde(skip)]
+    pub sheet_serial: u64,
+    #[serde(skip)]
+    pub menu_serial: u64,
     #[serde(flatten, skip_deserializing)]
     pub menu_navigation: PhoneMenuNavigation,
     pub swapped: bool,
@@ -285,19 +289,22 @@ pub struct PhoneState {
 pub enum PhoneAction {
     Capy,
     Menu,
-    SettingsBar,
-    MenuSelect { route: PhoneMenuRoute },
-    MenuBack { route: PhoneMenuRoute },
-    MenuOpen { page: crate::MenuPageId },
+    SettingsBar {
+        #[serde(default, skip_serializing_if = "Option::is_none")] context: Option<crate::CanvasBarContext>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] sheet: Option<u64>,
+    },
+    MenuSelect { route: PhoneMenuRoute, #[serde(default, skip_serializing_if = "Option::is_none")] menu: Option<u64> },
+    MenuBack { route: PhoneMenuRoute, #[serde(default, skip_serializing_if = "Option::is_none")] menu: Option<u64> },
+    MenuOpen { page: crate::MenuPageId, #[serde(default, skip_serializing_if = "Option::is_none")] menu: Option<u64> },
     MenuActivate { route: PhoneMenuRoute, action: Box<crate::UiAction> },
     Tool { tile: u32 },
     ActivateTile { id: u32 },
-    DismissSheet,
-    BeginWorkspaceSwitch { target: String },
+    DismissSheet { #[serde(default, skip_serializing_if = "Option::is_none")] sheet: Option<u64> },
+    BeginWorkspaceSwitch { target: String, #[serde(default, skip_serializing_if = "Option::is_none")] adoption_serial: Option<u64> },
     ClearPendingWorkspaceSwitch,
-    RemoveTool { tile: u32 },
-    InsertTools { before: Option<u32> },
-    MoveTool { tile: u32, before: Option<u32> },
+    RemoveTool { tile: u32, #[serde(default, skip_serializing_if = "Option::is_none")] adoption_serial: Option<u64> },
+    InsertTools { before: Option<u32>, #[serde(default, skip_serializing_if = "Option::is_none")] adoption_serial: Option<u64> },
+    MoveTool { tile: u32, before: Option<u32>, #[serde(default, skip_serializing_if = "Option::is_none")] adoption_serial: Option<u64> },
     Panel { panel: crate::Panel },
     Picker { picker: crate::DrawerPicker },
     Drawing { id: u64, close: bool },
@@ -2408,7 +2415,7 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
     fn phone_strip_item(&self, item: crate::ContextMenuItem) -> crate::ContextMenuItem {
         let (icon, selected) = match &item.action {
             Some(crate::UiAction::Phone { action: PhoneAction::SwapSides }) => (Some("swap-sides"), item.selected),
-            Some(crate::UiAction::Phone { action: PhoneAction::MenuOpen { page: crate::MenuPageId::OneFingerDrag } }) => {
+            Some(crate::UiAction::Phone { action: PhoneAction::MenuOpen { page: crate::MenuPageId::OneFingerDrag, .. } }) => {
                 (Some("finger-draw"), None)
             }
             Some(crate::UiAction::Invoke { command }) => (
@@ -2449,7 +2456,7 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
             })
             .collect();
         let action = crate::UiAction::Phone {
-            action: PhoneAction::MenuOpen { page: crate::MenuPageId::Workspaces },
+            action: PhoneAction::MenuOpen { page: crate::MenuPageId::Workspaces, menu: None },
         };
         let mut options = crate::ContextMenuItem::command(
             localization.text(crate::MessageId::WORKSPACE_SWITCHER_OPTIONS).to_string(),

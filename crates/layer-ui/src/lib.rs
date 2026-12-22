@@ -2363,7 +2363,7 @@ impl UiAction {
             | Self::ExportDialog { .. } | Self::RespondExportDialog { .. } | Self::RespondDocumentProperties { .. } | Self::ImportReport { .. } | Self::ImportPrompt { .. }
             | Self::SourceDialog { .. } | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } => true,
             Self::Phone { action } => match action {
-                P::Capy | P::Menu | P::SettingsBar | P::MenuSelect { .. } | P::MenuBack { .. } | P::MenuOpen { .. } | P::DismissSheet | P::BeginWorkspaceSwitch { .. }
+                P::Capy | P::Menu | P::SettingsBar { .. } | P::MenuSelect { .. } | P::MenuBack { .. } | P::MenuOpen { .. } | P::DismissSheet { .. } | P::BeginWorkspaceSwitch { .. }
                 | P::ClearPendingWorkspaceSwitch | P::RemoveTool { .. } | P::InsertTools { .. } | P::MoveTool { .. } | P::Panel { .. } | P::Picker { .. }
                 | P::Drawing { .. } | P::SwapSides | P::Metrics { .. } => true,
                 P::Tool { .. } | P::ActivateTile { .. } | P::MenuActivate { .. } => false,

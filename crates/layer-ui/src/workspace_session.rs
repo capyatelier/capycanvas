@@ -336,8 +336,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     ) -> Result<UiChange, String> {
         workspace.baseline.validate()?;
         let preset = WorkspacePreset::for_workspace_id(&workspace.id);
+        let id_changed = self.managed_workspace.as_ref().is_some_and(|w| w.id != workspace.id);
         let preset_changed = self.state.phone.preset != preset;
         self.state.phone.preset = preset;
+        if id_changed {
+            self.controls.bump_adoption_serial();
+        }
         let pending_resolved = if let Some(pending) = self.state.phone.pending_workspace_switch.as_ref() {
             if pending.target == workspace.id {
                 let pending = self.state.phone.pending_workspace_switch.take().unwrap();
