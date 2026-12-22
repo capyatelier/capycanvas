@@ -1442,6 +1442,20 @@ fn every_finger_order_selects_only_the_actions_for_a_real_overlap() {
 
 #[test]
 fn tap_slop_keeps_the_live_camera_still_and_exact_boundary_excludes_history() {
+    for (displacement, expect_undo) in [(31.9, true), (32.0, false), (32.1, false)] {
+        let mut s = painted_session();
+        s.set_touch_policy(TouchPolicy { hold_ms: 400, slop: 16., ..Default::default() }).unwrap();
+        s.gesture([300., 300.], [400., 370.], 1.4, 0.5).unwrap();
+        let camera = s.state.camera.clone();
+        let checkpoint = s.engine.checkpoint();
+        finger(&mut s, 1, ContactPhase::Down, [200., 350.], 10);
+        finger(&mut s, 2, ContactPhase::Down, [600., 350.], 11);
+        finger(&mut s, 1, ContactPhase::Up, [200. + displacement, 350.], 90);
+        finger(&mut s, 2, ContactPhase::Up, [600., 350.], 91);
+        assert_eq!(s.state.camera, camera);
+        assert_eq!(s.engine.checkpoint() != checkpoint, expect_undo, "per-finger 2*s boundary disp={displacement}");
+    }
+
     for displacement in [15., 16., 17.] {
         let mut s = painted_session();
         s.set_touch_policy(TouchPolicy { hold_ms: 400, slop: 16., ..Default::default() }).unwrap();
@@ -1451,14 +1465,14 @@ fn tap_slop_keeps_the_live_camera_still_and_exact_boundary_excludes_history() {
         for (id, x) in [(1, 300.), (2, 400.)] { finger(&mut s, id, ContactPhase::Down, [x, 350.], 10 + id); }
         for (id, x) in [(1, 300. + displacement), (2, 400. - displacement)] {
             finger(&mut s, id, ContactPhase::Move, [x, 350.], 50 + id);
-            if displacement < 16. { assert_eq!(s.state.camera, camera, "tap jitter must never reach presentation"); }
+            if displacement <= 16. { assert_eq!(s.state.camera, camera, "exact transform boundary stays still"); }
         }
         for (id, x) in [(1, 300. + displacement), (2, 400. - displacement)] { finger(&mut s, id, ContactPhase::Up, [x, 350.], 90 + id); }
         if displacement < 16. {
             assert_ne!(s.engine.checkpoint(), checkpoint);
             assert_eq!(s.state.camera, camera);
         } else {
-            assert_eq!(s.engine.checkpoint(), checkpoint, "exactly one slop is motion");
+            assert_eq!(s.engine.checkpoint(), checkpoint, "QuickPinch wins at and past exact transform boundary");
             assert!(s.animating_view());
             pinch_frame(&mut s, 592);
             assert_eq!(s.state.camera.rotation, 0., "the inward pair fits the canvas");
@@ -1547,4 +1561,53 @@ fn continuous_canvas_navigation_follows_three_fingers_and_single_finger_continua
     scrub_contacts(&mut incomplete, ContactPhase::Up, [60., 0.], 200, 3);
     assert_eq!(incomplete.state.camera.view(), moved_cam, "incomplete scrub retains its navigation");
     assert_live_artwork_eq(incomplete.engine.document(), &painted);
+}
+
+#[test]
+fn two_finger_tap_allows_12pt_single_member_drift_for_default_rebound_draw_and_disabled() {
+    let mut default_undo = painted_session();
+    let cam = default_undo.state.camera.clone();
+    let checkpoint = default_undo.engine.checkpoint();
+    finger(&mut default_undo, 1, ContactPhase::Down, [200., 400.], 10);
+    finger(&mut default_undo, 2, ContactPhase::Down, [500., 400.], 12);
+    finger(&mut default_undo, 1, ContactPhase::Move, [212., 400.], 50);
+    assert_eq!(default_undo.state.camera, cam, "live camera stays still for 12 pt single-finger drift");
+    finger(&mut default_undo, 1, ContactPhase::Up, [212., 400.], 115);
+    finger(&mut default_undo, 2, ContactPhase::Up, [500., 400.], 120);
+    assert_ne!(default_undo.engine.checkpoint(), checkpoint, "default 2-finger Undo fires after 12 pt drift");
+    assert_eq!(default_undo.state.camera, cam, "final camera stays unchanged");
+
+    let mut rebound = painted_session();
+    bind(&mut rebound, "touch.tap.2", "command.AddLayer");
+    let layers = rebound.state.layers.len();
+    finger(&mut rebound, 1, ContactPhase::Down, [200., 400.], 10);
+    finger(&mut rebound, 2, ContactPhase::Down, [500., 400.], 12);
+    finger(&mut rebound, 1, ContactPhase::Move, [212., 400.], 50);
+    finger(&mut rebound, 1, ContactPhase::Up, [212., 400.], 500);
+    finger(&mut rebound, 2, ContactPhase::Up, [500., 400.], 510);
+    assert_eq!(rebound.state.layers.len(), layers + 1, "rebound non-repeating 2-finger tap fires at exact 500 ms");
+
+    let mut draw = painted_session();
+    draw.state.settings.finger_drawing = FingerDrawing::On;
+    let before = draw.engine.document().clone();
+    let checkpoint = draw.engine.checkpoint();
+    finger(&mut draw, 1, ContactPhase::Down, [200., 400.], 10);
+    finger(&mut draw, 2, ContactPhase::Down, [500., 400.], 12);
+    finger(&mut draw, 1, ContactPhase::Move, [212., 400.], 50);
+    finger(&mut draw, 1, ContactPhase::Up, [212., 400.], 115);
+    finger(&mut draw, 2, ContactPhase::Up, [500., 400.], 120);
+    assert_ne!(draw.engine.checkpoint(), checkpoint, "drawing withdrawal allows 2-finger Undo after 12 pt drift");
+    assert_ne!(draw.engine.document().revision, before.revision);
+
+    let mut disabled = painted_session();
+    bind(&mut disabled, "touch.tap.2", "");
+    let cam = disabled.state.camera.clone();
+    let checkpoint = disabled.engine.checkpoint();
+    finger(&mut disabled, 1, ContactPhase::Down, [200., 400.], 10);
+    finger(&mut disabled, 2, ContactPhase::Down, [500., 400.], 12);
+    finger(&mut disabled, 1, ContactPhase::Move, [212., 400.], 50);
+    finger(&mut disabled, 1, ContactPhase::Up, [212., 400.], 115);
+    finger(&mut disabled, 2, ContactPhase::Up, [500., 400.], 120);
+    assert_eq!(disabled.engine.checkpoint(), checkpoint, "disabled binding does nothing");
+    assert_eq!(disabled.state.camera, cam);
 }

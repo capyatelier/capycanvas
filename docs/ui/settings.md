@@ -334,7 +334,9 @@ double-click timing. The shared recognizer turns a tap into an
 action only when all of these hold:
 
 - Two to four fingers land without lifting in between.
-- None of them moves farther than the slop.
+- Every finger stays within the tap allowance (the touch slop multiplied by the
+  finger count: 16, 24, or 32 pt at the default 8 pt slop) and does not start a
+  canvas pan, zoom, or rotation.
 - Every finger lifts within the 500 ms chord window.
 - No pen, picker, placement or stroke owns the canvas.
 

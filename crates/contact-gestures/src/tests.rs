@@ -376,3 +376,117 @@ fn canvas_transform_thresholds_reduction_and_scrub_priority() {
     }
     assert!(saw_transform && saw_scrub && scrub.decided() == Some(Intent::Scrub));
 }
+
+#[test]
+fn canvas_chords_scale_tap_slop_by_peak_count_while_keeping_hold_and_transform_strict() {
+    let ms = 1_000_000u64;
+    let policy = Policy::logical(1.0);
+
+    let mut pair_12 = Contacts::default();
+    pair_12.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
+    pair_12.contact(2, Phase::Down, Some([200.0, 0.0]), 11 * ms, policy, true);
+    assert!(pair_12.repeat_deadline().is_some());
+    assert_eq!(pair_12.contact(1, Phase::Move, Some([12.0, 0.0]), 40 * ms, policy, true), None);
+    assert_eq!(pair_12.repeat_deadline(), None, "12 pt cancels 1*s hold stillness");
+    assert!(pair_12.transform().is_none());
+    pair_12.contact(1, Phase::Up, Some([12.0, 0.0]), 120 * ms, policy, true);
+    assert_eq!(pair_12.contact(2, Phase::Up, Some([200.0, 0.0]), 130 * ms, policy, true), Some(Intent::Tap(2)));
+
+    for n in 2..=4usize {
+        let limit = n as f32 * policy.slop;
+        for (disp, expect) in [(limit - 0.1, true), (limit, false), (limit + 0.1, false)] {
+            let mut c = Contacts::default();
+            for id in 0..n as u64 {
+                c.contact(id, Phase::Down, Some([300.0 * id as f32, 0.0]), (10 + id) * ms, policy, true);
+            }
+            let mut result = None;
+            for id in 0..n as u64 {
+                let x = 300.0 * id as f32 + if id == 0 { disp } else { 0.0 };
+                result = result.or(c.contact(id, Phase::Up, Some([x, 0.0]), (80 + id) * ms, policy, true));
+            }
+            assert_eq!(result, expect.then_some(Intent::Tap(n as u8)), "n={n} disp={disp}");
+        }
+    }
+
+    let mut out_and_back = Contacts::default();
+    out_and_back.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
+    out_and_back.contact(2, Phase::Down, Some([200.0, 0.0]), 11 * ms, policy, true);
+    assert_eq!(out_and_back.contact(1, Phase::Move, Some([16.0, 0.0]), 30 * ms, policy, true), None);
+    assert_eq!(out_and_back.contact(1, Phase::Move, Some([0.0, 0.0]), 50 * ms, policy, true), None);
+    out_and_back.contact(1, Phase::Up, Some([0.0, 0.0]), 70 * ms, policy, true);
+    assert_eq!(out_and_back.contact(2, Phase::Up, Some([200.0, 0.0]), 80 * ms, policy, true), None, "crossing 2*s is sticky even on return");
+
+    for (disp, expect) in [(20.0, Some(Intent::Tap(3))), (24.0, None)] {
+        let mut peak_after_lift = Contacts::default();
+        for id in 0..3u64 {
+            peak_after_lift.contact(id, Phase::Down, Some([300.0 * id as f32, 0.0]), (10 + id) * ms, policy, true);
+        }
+        peak_after_lift.contact(0, Phase::Up, Some([0.0, 0.0]), 40 * ms, policy, true);
+        peak_after_lift.contact(1, Phase::Up, Some([300.0 + disp, 0.0]), 50 * ms, policy, true);
+        assert_eq!(peak_after_lift.contact(2, Phase::Up, Some([600.0, 0.0]), 60 * ms, policy, true), expect, "peak after lift disp={disp}");
+    }
+
+    let mut crossed_early = Contacts::default();
+    crossed_early.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
+    let _ = crossed_early.contact(1, Phase::Move, Some([9.0, 0.0]), 20 * ms, policy, true);
+    crossed_early.contact(2, Phase::Down, Some([200.0, 0.0]), 30 * ms, policy, true);
+    crossed_early.contact(1, Phase::Up, Some([9.0, 0.0]), 40 * ms, policy, true);
+    assert_eq!(crossed_early.contact(2, Phase::Up, Some([200.0, 0.0]), 50 * ms, policy, true), None, "earlier 1-finger crossing is never forgiven");
+
+    let custom = Policy { hold_ms: 400, double_tap_ms: 300, slop: 10.0 };
+    for (disp, expect) in [(19.9, Some(Intent::Tap(2))), (20.0, None)] {
+        let mut c = Contacts::default();
+        c.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, custom, true);
+        c.contact(2, Phase::Down, Some([200.0, 0.0]), 11 * ms, custom, true);
+        c.contact(1, Phase::Up, Some([disp, 0.0]), 50 * ms, custom, true);
+        assert_eq!(c.contact(2, Phase::Up, Some([200.0, 0.0]), 60 * ms, custom, true), expect, "custom slop disp={disp}");
+    }
+
+    for (end_ms, expect) in [(510, Some(Intent::Tap(2))), (511, None)] {
+        let mut c = Contacts::default();
+        c.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
+        c.contact(2, Phase::Down, Some([200.0, 0.0]), 11 * ms, policy, true);
+        c.contact(1, Phase::Up, Some([12.0, 0.0]), (end_ms - 1) * ms, policy, true);
+        assert_eq!(c.contact(2, Phase::Up, Some([200.0, 0.0]), end_ms * ms, policy, true), expect, "chord window end={end_ms}");
+    }
+
+    let mut swapped = Contacts::default();
+    swapped.contact(1, Phase::Down, Some([0.0, 0.0]), 10 * ms, policy, true);
+    swapped.contact(2, Phase::Down, Some([17.0, 0.0]), 11 * ms, policy, true);
+    swapped.contact(1, Phase::Up, Some([17.0, 0.0]), 40 * ms, policy, true);
+    assert_eq!(swapped.contact(2, Phase::Up, Some([0.0, 0.0]), 50 * ms, policy, true), None, "swapped IDs must not pair");
+
+    let mut five = Contacts::default();
+    for id in 0..5u64 { five.contact(id, Phase::Down, Some([100.0 * id as f32, 0.0]), (10 + id) * ms, policy, true); }
+    for id in 0..4u64 { five.contact(id, Phase::Up, Some([100.0 * id as f32, 0.0]), (50 + id) * ms, policy, true); }
+    assert_eq!(five.contact(4, Phase::Up, Some([400.0, 0.0]), 60 * ms, policy, true), None, "fifth finger disables tap");
+
+    let mut zero_time = Contacts::default();
+    zero_time.contact(1, Phase::Down, Some([0.0, 0.0]), 0, policy, true);
+    zero_time.contact(2, Phase::Down, Some([200.0, 0.0]), 0, policy, true);
+    zero_time.contact(1, Phase::Up, Some([0.0, 0.0]), 0, policy, true);
+    assert_eq!(zero_time.contact(2, Phase::Up, Some([200.0, 0.0]), 0, policy, true), None, "zero time disables tap");
+
+    let mut rev_id = Contacts::default();
+    rev_id.contact(1, Phase::Down, Some([0.0, 0.0]), 20 * ms, policy, true);
+    rev_id.contact(2, Phase::Down, Some([200.0, 0.0]), 15 * ms, policy, true);
+    rev_id.contact(1, Phase::Up, Some([0.0, 0.0]), 19 * ms, policy, true);
+    assert_eq!(rev_id.contact(2, Phase::Up, Some([200.0, 0.0]), 30 * ms, policy, true), None, "reversed time on same ID cancels tap");
+
+    let mut interleaved = Contacts::default();
+    interleaved.contact(1, Phase::Down, Some([0.0, 0.0]), 20 * ms, policy, true);
+    interleaved.contact(2, Phase::Down, Some([200.0, 0.0]), 15 * ms, policy, true);
+    interleaved.contact(1, Phase::Up, Some([10.0, 0.0]), 40 * ms, policy, true);
+    assert_eq!(interleaved.contact(2, Phase::Up, Some([200.0, 0.0]), 35 * ms, policy, true), Some(Intent::Tap(2)), "interleaved timestamps across IDs stay valid");
+
+    let mut pan_beats_quad = Contacts::default();
+    for id in 0..4u64 { pan_beats_quad.contact(id, Phase::Down, Some([100.0 * id as f32, 0.0]), (10 + id) * ms, policy, true); }
+    let mut claimed = false;
+    for id in 0..4u64 {
+        claimed |= pan_beats_quad.contact(id, Phase::Move, Some([100.0 * id as f32 + 9.0, 0.0]), (30 + id) * ms, policy, true) == Some(Intent::Transform);
+    }
+    assert!(claimed, "coherent 9 pt pan must claim transform even on 4 fingers");
+    let mut tap = None;
+    for id in 0..4u64 { tap = tap.or(pan_beats_quad.contact(id, Phase::Up, Some([100.0 * id as f32 + 9.0, 0.0]), (60 + id) * ms, policy, true)); }
+    assert_eq!(tap, None, "transform kills 4-finger tap below 4*s");
+}
