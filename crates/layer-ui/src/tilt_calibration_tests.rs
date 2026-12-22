@@ -9,13 +9,16 @@ fn hover(s:&mut UiSession<Recorder>,id:u64,tilt:[f32;2]) {
     s.cursor_input(Some(PenEvent{device_id:id,tilt_radians:tilt,..event(s,1,PenPhase::Hover,0.)}));
 }
 fn panel(s:&mut UiSession<Recorder>,action:PressureCalibrationAction) {
-    s.dispatch(UiAction::TiltCalibration{action:TiltCalibrationAction::Panel{action}}).unwrap();
+    let id=s.state.tilt_calibration.as_ref().map_or(0,|v| v.panel.id);
+    s.dispatch(UiAction::TiltCalibration{id,action:TiltCalibrationAction::Panel{action}}).unwrap();
 }
 fn axes(s:&mut UiSession<Recorder>,axes:TiltAxes) {
-    s.dispatch(UiAction::TiltCalibration{action:TiltCalibrationAction::Axes{axes}}).unwrap();
+    let id=s.state.tilt_calibration.as_ref().map_or(0,|v| v.panel.id);
+    s.dispatch(UiAction::TiltCalibration{id,action:TiltCalibrationAction::Axes{axes}}).unwrap();
 }
 fn edit(s:&mut UiSession<Recorder>,action:CurveEditorAction) {
-    s.dispatch(UiAction::CurveEditor{target:CurveEditorTarget::Tilt,action}).unwrap();
+    let id=s.state.tilt_calibration.as_ref().map_or(0,|v| v.panel.id);
+    s.dispatch(UiAction::CurveEditor{target:CurveEditorTarget::Tilt{id},action}).unwrap();
 }
 fn open(s:&mut UiSession<Recorder>) {invoke(s,CommandId::PenTilt);}
 fn view(s:&UiSession<Recorder>)->&TiltCalibrationView {s.state.tilt_calibration.as_ref().unwrap()}

@@ -931,8 +931,11 @@ mod tests {
             assert_eq!(effect.value(layer_core::paper::RELIEF), Some(&layer_core::EffectValue::Number(0.)));
             let mut s = session(Platform::Gtk);
             invoke(&mut s, crate::CommandId::NewDocument);
-            let act = |s: &mut crate::UiSession<_>, action| s.dispatch(UiAction::NewDrawing { action }).unwrap();
-            act(&mut s, NewDrawingAction::Open { screen: None, untitled: 2 });
+            let act = |s: &mut crate::UiSession<_>, action| {
+                let id = s.new_drawing_view().map_or(0, |v| v.id);
+                s.dispatch(UiAction::NewDrawing { id, action }).unwrap()
+            };
+            s.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).unwrap();
             act(&mut s, NewDrawingAction::Presets);
             let name = l.text(preset.name).to_string();
             act(&mut s, NewDrawingAction::Search { query: name.clone() });

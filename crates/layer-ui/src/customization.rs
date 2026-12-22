@@ -631,10 +631,15 @@ pub enum CustomizationAction {
     },
     CloseToolbarManager,
     ToolbarName {
+        id: u32,
         name: String,
     },
-    ConfirmToolbar,
-    CancelToolbar,
+    ConfirmToolbar {
+        id: u32,
+    },
+    CancelToolbar {
+        id: u32,
+    },
     SetTabStyle {
         group: u32,
         style: TabStyle,
@@ -693,17 +698,24 @@ pub enum CustomizationAction {
         tile: u32,
     },
     PickerName {
+        id: u32,
         name: String,
     },
     PickerSearch {
+        id: u32,
         query: String,
     },
     PickerSelect {
+        id: u32,
         control: ToolbarControl,
         selected: bool,
     },
-    ConfirmTools,
-    CancelTools,
+    ConfirmTools {
+        id: u32,
+    },
+    CancelTools {
+        id: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1774,6 +1786,7 @@ impl CustomizationError {
 }
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ToolPicker {
+    pub id: u32,
     pub destination: ToolDestination,
     pub query: String,
     pub selected: Vec<ToolbarControl>,
@@ -1804,6 +1817,7 @@ impl PhoneGridInsertPreview {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ToolPickerView {
+    pub id: u32,
     pub dialog: crate::DialogIntent,
     pub title: std::sync::Arc<str>,
     pub confirm_label: std::sync::Arc<str>,
@@ -2163,6 +2177,7 @@ impl ToolPicker {
             _ => None,
         };
         ToolPickerView {
+            id: self.id,
             dialog: crate::DialogIntent::editor(Some(crate::DialogPrimary::Action)),
             title: if matches!(self.destination, ToolDestination::Header { .. }) {
                 localization.text(MessageId::WORKSPACE_PICKER_HEADER_TITLE)
@@ -2209,6 +2224,7 @@ enum ToolbarOperation {
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ToolbarPrompt {
+    pub id: u32,
     panel: Panel,
     operation: ToolbarOperation,
     name: String,
@@ -2216,6 +2232,7 @@ pub struct ToolbarPrompt {
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ToolbarPromptView {
+    pub id: u32,
     pub dialog: crate::DialogIntent,
     pub title: std::sync::Arc<str>,
     pub message: String,
@@ -2252,6 +2269,7 @@ impl ToolbarPrompt {
             ToolbarOperation::Delete => (localization.text(MessageId::WORKSPACE_TOOLBAR_DELETE_TITLE), localization.text(MessageId::WORKSPACE_TOOLBAR_DELETE_CONFIRM), true),
         };
         ToolbarPromptView {
+            id: self.id,
             dialog: if destructive { crate::DialogIntent::alert() } else { crate::DialogIntent::alert_editor(Some(crate::DialogPrimary::Action), false) },
             title,
             confirm_label,
@@ -2455,7 +2473,7 @@ impl CustomizationState {
             .is_some_and(|p| matches!(p.destination, ToolDestination::Header { .. }))
             && matches!(
                 action,
-                PickerSearch { .. } | PickerSelect { .. } | ConfirmTools | CancelTools
+                PickerSearch { .. } | PickerSelect { .. } | ConfirmTools { .. } | CancelTools { .. }
             );
         if !matches!(action, Header { .. }) && !header_picker_action && self.cancel_header(layout) {
             changed |= regions::LAYOUT;
@@ -2502,6 +2520,7 @@ impl CustomizationState {
                         }
                         layout.header.insertion(zone, before)?;
                         self.picker = Some(ToolPicker {
+                            id: crate::next_dialog_id(),
                             destination: ToolDestination::Header { zone, before },
                             query: String::new(),
                             selected: Vec::new(),
@@ -2623,13 +2642,14 @@ impl CustomizationState {
                     self.toolbar_manager = None;
                 }
                 self.toolbar_prompt = Some(ToolbarPrompt {
+                    id: crate::next_dialog_id(),
                     panel,
                     operation,
                     name,
                     error: None,
                 });
             }
-            ToolbarName { name } => {
+            ToolbarName { name, .. } => {
                 let draft = self
                     .toolbar_prompt
                     .as_mut()
@@ -2640,7 +2660,7 @@ impl CustomizationState {
                 draft.name = name;
                 draft.error = None;
             }
-            ConfirmToolbar => {
+            ConfirmToolbar { .. } => {
                 let draft = self
                     .toolbar_prompt
                     .as_mut()
@@ -2665,7 +2685,7 @@ impl CustomizationState {
                     Err(error) => draft.error = Some(CustomizationError::new(error, localization)),
                 }
             }
-            CancelToolbar => self.toolbar_prompt = None,
+            CancelToolbar { .. } => self.toolbar_prompt = None,
             SetTabStyle { group, style } => {
                 layout.set_tab_style(group, style)?;
                 changed |= regions::LAYOUT;
@@ -2857,6 +2877,7 @@ impl CustomizationState {
                 self.control = None;
                 self.toolbar_manager = None;
                 self.picker = Some(ToolPicker {
+                    id: crate::next_dialog_id(),
                     destination: ToolDestination::NewToolbar { group, name },
                     query: String::new(),
                     selected: Vec::new(),
@@ -2875,6 +2896,7 @@ impl CustomizationState {
                 self.control = None;
                 self.toolbar_manager = None;
                 self.picker = Some(ToolPicker {
+                    id: crate::next_dialog_id(),
                     destination: ToolDestination::Insert { panel, before },
                     query: String::new(),
                     selected: Vec::new(),
@@ -2885,7 +2907,7 @@ impl CustomizationState {
                 layout.remove_tool(panel, tile)?;
                 changed |= regions::LAYOUT;
             }
-            PickerName { name } => {
+            PickerName { name, .. } => {
                 let p = self.picker.as_mut().ok_or_else(|| localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_TOOL_PICKER_IS_CLOSED).to_string())?;
                 let ToolDestination::NewToolbar { name: value, .. } = &mut p.destination else {
                     return Err(localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THIS_PICKER_DOES_NOT_CREATE_A_TOOLBAR).to_string());
@@ -2893,13 +2915,13 @@ impl CustomizationState {
                 *value = name;
                 p.error = None;
             }
-            PickerSearch { query } => {
+            PickerSearch { query, .. } => {
                 self.picker
                     .as_mut()
                     .ok_or_else(|| localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_TOOL_PICKER_IS_CLOSED).to_string())?
                     .query = query;
             }
-            PickerSelect { control, selected } => {
+            PickerSelect { control, selected, .. } => {
                 if !tool_available(control, platform) {
                     return Err(localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THIS_TOOL_IS_NOT_AVAILABLE).to_string());
                 }
@@ -2913,7 +2935,7 @@ impl CustomizationState {
                 }
                 p.error = None;
             }
-            ConfirmTools => {
+            ConfirmTools { .. } => {
                 let picker = self.picker.as_mut().ok_or_else(|| localization.text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_TOOL_PICKER_IS_CLOSED).to_string())?;
                 let result = picker
                     .validate_refusal(layout)
@@ -2942,7 +2964,7 @@ impl CustomizationState {
                     changed |= regions::LAYOUT;
                 }
             }
-            CancelTools => self.picker = None,
+            CancelTools { .. } => self.picker = None,
         }
         Ok(changed)
     }
@@ -2985,8 +3007,9 @@ mod tests {
             let original = layout.clone();
             let mut state = CustomizationState::default();
             state.edit(&mut layout, CustomizationAction::RenameToolbar { panel: Panel::Toolbar }, Platform::Gtk, VIEWPORT).unwrap();
-            state.edit(&mut layout, CustomizationAction::ToolbarName { name: name.into() }, Platform::Gtk, VIEWPORT).unwrap();
-            state.edit(&mut layout, CustomizationAction::ConfirmToolbar, Platform::Gtk, VIEWPORT).unwrap();
+            let id = state.toolbar_prompt.as_ref().unwrap().id;
+            state.edit(&mut layout, CustomizationAction::ToolbarName { id, name: name.into() }, Platform::Gtk, VIEWPORT).unwrap();
+            state.edit(&mut layout, CustomizationAction::ConfirmToolbar { id }, Platform::Gtk, VIEWPORT).unwrap();
             let source = state.toolbar_prompt.as_ref().unwrap().error.as_ref().unwrap().source.clone();
             for language in UiLanguage::ALL {
                 let localization = Localizer::shared(language);
@@ -3010,9 +3033,10 @@ mod tests {
         let original = layout.clone();
         let mut state = CustomizationState::default();
         state.edit(&mut layout, CustomizationAction::NewToolbar { group: None }, Platform::Gtk, VIEWPORT).unwrap();
-        state.edit(&mut layout, CustomizationAction::PickerName { name: "Untitled 日本語 {draft} 🎨".into() }, Platform::Gtk, VIEWPORT).unwrap();
-        state.edit(&mut layout, CustomizationAction::PickerSearch { query: "ＷＡＴＥＲＣＯＬＯＲ".into() }, Platform::Gtk, VIEWPORT).unwrap();
-        state.edit(&mut layout, CustomizationAction::ConfirmTools, Platform::Gtk, VIEWPORT).unwrap();
+        let id = state.picker.as_ref().unwrap().id;
+        state.edit(&mut layout, CustomizationAction::PickerName { id, name: "Untitled 日本語 {draft} 🎨".into() }, Platform::Gtk, VIEWPORT).unwrap();
+        state.edit(&mut layout, CustomizationAction::PickerSearch { id, query: "ＷＡＴＥＲＣＯＬＯＲ".into() }, Platform::Gtk, VIEWPORT).unwrap();
+        state.edit(&mut layout, CustomizationAction::ConfirmTools { id }, Platform::Gtk, VIEWPORT).unwrap();
         let source = state.picker.as_ref().unwrap().error.as_ref().unwrap().source.clone();
         for language in UiLanguage::ALL {
             let localization = Localizer::shared(language);
@@ -3080,6 +3104,7 @@ mod tests {
     fn localized_picker_search_normalizes_display_and_english_aliases() {
         let layout = DockLayout::default();
         let picker = ToolPicker {
+            id: 1,
             destination: ToolDestination::Insert { panel: Panel::Toolbar, before: None },
             query: "ＢＲＵＳＨ ＳＩＺＥ".into(), selected: vec![PEN], error: None,
         };
@@ -3104,8 +3129,9 @@ mod tests {
             let ToolDestination::NewToolbar { name, .. } = &state.picker.as_ref().unwrap().destination else { panic!() };
             let saved_name = name.clone();
             assert!(!saved_name.contains(['\u{2068}', '\u{2069}']));
-            state.edit_localized(&mut layout, CustomizationAction::PickerSelect { control: PEN, selected: true }, Platform::Gtk, VIEWPORT, &localization).unwrap();
-            state.edit_localized(&mut layout, CustomizationAction::ConfirmTools, Platform::Gtk, VIEWPORT, &localization).unwrap();
+            let id = state.picker.as_ref().unwrap().id;
+            state.edit_localized(&mut layout, CustomizationAction::PickerSelect { id, control: PEN, selected: true }, Platform::Gtk, VIEWPORT, &localization).unwrap();
+            state.edit_localized(&mut layout, CustomizationAction::ConfirmTools { id }, Platform::Gtk, VIEWPORT, &localization).unwrap();
             let config = layout.panels.last().unwrap();
             assert_eq!(config.custom_name(), Some(saved_name.as_str()));
             for display_language in UiLanguage::ALL {
@@ -3404,10 +3430,12 @@ mod tests {
             &mut layout,
             CustomizationAction::NewToolbar { group: Some(8) },
         );
+        let id = state.picker.as_ref().unwrap().id;
         edit(
             &mut state,
             &mut layout,
             CustomizationAction::PickerSelect {
+                id,
                 control: PEN,
                 selected: true,
             },
@@ -3416,6 +3444,7 @@ mod tests {
             &mut state,
             &mut layout,
             CustomizationAction::PickerName {
+                id,
                 name: "Tools".into(),
             },
         );
@@ -3427,13 +3456,14 @@ mod tests {
                 .view(&layout, Platform::Gtk)
                 .can_confirm
         );
-        edit(&mut state, &mut layout, CustomizationAction::ConfirmTools);
+        edit(&mut state, &mut layout, CustomizationAction::ConfirmTools { id });
         assert!(state.picker.as_ref().unwrap().error.is_some());
         assert_eq!(layout, original);
         edit(
             &mut state,
             &mut layout,
             CustomizationAction::PickerSearch {
+                id,
                 query: "watercolor".into(),
             },
         );
@@ -3444,10 +3474,11 @@ mod tests {
             &mut state,
             &mut layout,
             CustomizationAction::PickerName {
+                id,
                 name: "Painting".into(),
             },
         );
-        edit(&mut state, &mut layout, CustomizationAction::ConfirmTools);
+        edit(&mut state, &mut layout, CustomizationAction::ConfirmTools { id });
         assert!(state.picker.is_none());
         assert_eq!(layout.panels.len(), original.panels.len() + 1);
         assert_eq!(layout.panels.last().unwrap().tiles()[0].control, PEN);
@@ -3460,15 +3491,17 @@ mod tests {
                 before: None,
             },
         );
+        let id2 = state.picker.as_ref().unwrap().id;
         edit(
             &mut state,
             &mut layout,
             CustomizationAction::PickerSelect {
+                id: id2,
                 control: ERASE,
                 selected: true,
             },
         );
-        edit(&mut state, &mut layout, CustomizationAction::CancelTools);
+        edit(&mut state, &mut layout, CustomizationAction::CancelTools { id: id2 });
         assert_eq!(layout, before);
     }
 

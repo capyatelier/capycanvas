@@ -67,6 +67,7 @@ pub enum ImageSizeAction {
 /// resolution is in pixels per inch.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ImageSizeView {
+    pub id: u32,
     pub dialog: crate::DialogIntent,
     pub title: Arc<str>,
     pub apply_label: Arc<str>,
@@ -98,12 +99,12 @@ pub(super) struct ImageSizeDraft {
     resolution: f64,
     constrain: bool,
     resample: ImageResample,
-    view: ImageSizeView,
+    pub(super) view: ImageSizeView,
 }
 
 
 impl ImageSizeDraft {
-    fn new(current: [u32; 2], resolution: Option<ImageResolution>, localization: &Localizer) -> Self {
+    fn new(id: u32, current: [u32; 2], resolution: Option<ImageResolution>, localization: &Localizer) -> Self {
         let ppi = resolution.map_or(DEFAULT_PPI, |r| r.pixels_per_inch()[0].round().max(1.));
         Self {
             current,
@@ -114,6 +115,7 @@ impl ImageSizeDraft {
             constrain: true,
             resample: ImageResample::Automatic,
             view: ImageSizeView {
+                id,
                 dialog: crate::DialogIntent::alert_editor(Some(crate::DialogPrimary::Action), false),
                 title: localization.text(MessageId::RESOURCES_SIZE_IMAGE_TITLE),
                 apply_label: localization.text(MessageId::COMMON_APPLY),
@@ -139,7 +141,7 @@ impl ImageSizeDraft {
     }
 
     pub(super) fn set_localization(&mut self, document: &Document, limits: layer_core::ProjectLimits, localization: &Localizer) {
-        self.view = Self::new(self.current, document.composition().resolution, localization).view;
+        self.view = Self::new(self.view.id, self.current, document.composition().resolution, localization).view;
         self.update(document, limits, localization);
     }
 
@@ -212,7 +214,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.require_document_idle()?;
         refused(self.canvas_geometry_refusal())?;
         let doc = self.engine.document();
-        let mut draft = ImageSizeDraft::new(doc.composition().size, doc.composition().resolution, self.localization());
+        let mut draft = ImageSizeDraft::new(crate::next_dialog_id(), doc.composition().size, doc.composition().resolution, self.localization());
         draft.update(doc, layer_core::ProjectLimits::default(), self.localization());
         self.image_size = Some(draft);
         self.refresh_tools();

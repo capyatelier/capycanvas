@@ -51,13 +51,16 @@ impl<'a> Calibration<'a> {
     }
 
     fn target(self) -> CurveEditorTarget {
-        match self { Self::Pressure(_) => CurveEditorTarget::Pressure, Self::Tilt(_) => CurveEditorTarget::Tilt }
+        match self {
+            Self::Pressure(view) => CurveEditorTarget::Pressure { id: view.id },
+            Self::Tilt(view) => CurveEditorTarget::Tilt { id: view.panel.id },
+        }
     }
 
     fn action(self, action: PressureCalibrationAction) -> UiAction {
         match self {
-            Self::Pressure(_) => UiAction::PressureCalibration { action },
-            Self::Tilt(_) => UiAction::TiltCalibration { action: TiltCalibrationAction::Panel { action } },
+            Self::Pressure(view) => UiAction::PressureCalibration { id: view.id, action },
+            Self::Tilt(view) => UiAction::TiltCalibration { id: view.panel.id, action: TiltCalibrationAction::Panel { action } },
         }
     }
 }
@@ -77,7 +80,7 @@ pub(crate) fn visible(ctx: &CapyCtx<'_>) -> bool {
 }
 
 pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Option<accesskit::NodeId>, font_size: f32) {
-    let page = Calibration::of(snap).map_or(0, |calibration| ctk::hash_key(("calibration", calibration.tilt().is_some())));
+    let page = Calibration::of(snap).map_or(0, |calibration| ctk::hash_key(("calibration", calibration.panel().id, calibration.tilt().is_some())));
     state.calibration.form.sync((page, 0), std::iter::empty(), focused, font_size);
     ctk::DirectDrag::reconcile_slot(&mut state.calibration.drag, 0, snap.map_or(0, |s| s.acked_action_seq));
 }
@@ -246,20 +249,21 @@ fn activate(calibration: Calibration<'_>, part: FormPart<DialogItem>) -> Option<
         (C::Curve | C::Reset, FormTarget::Activate) => UiAction::CurveEditor { target: calibration.target(), action: CurveEditorAction::Reset },
         (C::Sensitivity, FormTarget::Option(index)) => calibration.action(PressureCalibrationAction::Sensitivity { lighter: index == 1 }),
         (C::Axes, FormTarget::Option(index)) => {
-            let axes = calibration.tilt()?.axes;
+            let tilt = calibration.tilt()?;
+            let axes = tilt.axes;
             let axes = match index {
                 0 => TiltAxes { reverse_horizontal: !axes.reverse_horizontal, ..axes },
                 1 => TiltAxes { reverse_vertical: !axes.reverse_vertical, ..axes },
                 _ => TiltAxes { swap: !axes.swap, ..axes },
             };
-            UiAction::TiltCalibration { action: TiltCalibrationAction::Axes { axes } }
+            UiAction::TiltCalibration { id: tilt.panel.id, action: TiltCalibrationAction::Axes { axes } }
         }
         _ => return None,
     })
 }
 
 fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {
-    let snap = ctx.state().snapshot.clone();
+    let snap = ctx.snapshot_arc();
     let Some(calibration) = Calibration::of(snap.as_deref()) else { return update.flat_map(|_| Update::consumed()) };
     update.flat_map(|event| match event {
         FormEvent::Contact { item: DialogItem::Calibration(CalibrationItem::Curve), .. } | FormEvent::Key { item: DialogItem::Calibration(CalibrationItem::Curve), .. } =>
@@ -275,7 +279,7 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
 
 fn part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>) -> Update<AppIntent> {
     let node = OverlayPart::Form(part).node();
-    let update = Calibration::of(ctx.state().snapshot.as_deref()).and_then(|calibration| activate(calibration, part))
+    let update = Calibration::of(ctx.snapshot()).and_then(|calibration| activate(calibration, part))
         .map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action)));
     match node { Some(node) => update.with_focus(node), None => update }
 }
@@ -312,7 +316,7 @@ pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Po
         }
     }
     let viewport = ctx.layout().viewport;
-    let snap = ctx.state().snapshot.clone();
+    let snap = ctx.snapshot_arc();
     let Some(calibration) = Calibration::of(snap.as_deref()) else { return Update::ignored() };
     let grip = pressed.filter(|(part, _)| part.item == item(CalibrationItem::Grip)).map(|_| [calibration.panel().bounds.x, calibration.panel().bounds.y]);
     let state = ctx.state_mut();

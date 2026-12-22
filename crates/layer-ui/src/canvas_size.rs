@@ -93,6 +93,7 @@ pub struct CanvasUnitChoice {
 /// the current size when `relative` is set.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CanvasSizeView {
+    pub id: u32,
     pub dialog: crate::DialogIntent,
     pub title: Arc<str>,
     pub apply_label: Arc<str>,
@@ -119,7 +120,7 @@ pub(super) struct CanvasSizeDraft {
     unit: CanvasSizeUnit,
     relative: bool,
     anchor: CanvasAnchor,
-    view: CanvasSizeView,
+    pub(super) view: CanvasSizeView,
 }
 
 pub(super) fn number(min: f64, max: f64, digits: u32, unit: &str) -> NumericControl {
@@ -145,7 +146,7 @@ pub(super) fn set_size_unit(current: [u32; 2], values: &mut [f64; 2], unit: &mut
 }
 
 impl CanvasSizeDraft {
-    fn new(current: [u32; 2], localization: &Localizer) -> Self {
+    fn new(id: u32, current: [u32; 2], localization: &Localizer) -> Self {
         Self {
             current,
             values: current.map(f64::from),
@@ -153,6 +154,7 @@ impl CanvasSizeDraft {
             relative: false,
             anchor: CanvasAnchor::Center,
             view: CanvasSizeView {
+                id,
                 dialog: crate::DialogIntent::alert_editor(Some(crate::DialogPrimary::Action), false),
                 title: localization.text(MessageId::RESOURCES_SIZE_CANVAS_TITLE),
                 apply_label: localization.text(MessageId::COMMON_APPLY),
@@ -175,7 +177,7 @@ impl CanvasSizeDraft {
     }
 
     pub(super) fn set_localization(&mut self, document: &Document, limits: layer_core::ProjectLimits, localization: &Localizer) {
-        self.view = Self::new(self.current, localization).view;
+        self.view = Self::new(self.view.id, self.current, localization).view;
         self.update(document, limits, localization);
     }
 
@@ -288,7 +290,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.require_document_idle()?;
         refused(self.canvas_geometry_refusal())?;
         let doc = self.engine.document();
-        let mut draft = CanvasSizeDraft::new(doc.composition().size, self.localization());
+        let mut draft = CanvasSizeDraft::new(crate::next_dialog_id(), doc.composition().size, self.localization());
         draft.update(doc, layer_core::ProjectLimits::default(), self.localization());
         self.canvas_size = Some(draft);
         self.refresh_tools();

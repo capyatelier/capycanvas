@@ -70,13 +70,14 @@ mod selection_refine_checks {
             let mut s = session(Platform::Gtk);
             select(&mut s, rectangle());
             invoke(&mut s, kind.command());
+            let id = s.state.layer_tools.selection_resize.as_ref().unwrap().id;
             let numeric = s.state.layer_tools.selection_resize.as_ref().unwrap().numeric.clone();
             let fill = numeric.resolve(5.5, NumericOperation::Format).unwrap().fill;
             for operation in [NumericOperation::Position { position: fill },
                 NumericOperation::Scrub { origin: 5., pixels: 2., fine: false }, NumericOperation::Expression { text: "5.5".into() }] {
                 let result = numeric.resolve(5., operation).unwrap();
                 assert!((result.value - if kind == RefineKind::Feather { 5.5 } else { 6. }).abs() < 1e-9);
-                selection_action(&mut s, SelectionAction::ResizeRadius { radius: result.value as f32 });
+                selection_action(&mut s, SelectionAction::ResizeRadius { id, radius: result.value as f32 });
             }
         }
     }
@@ -108,14 +109,14 @@ mod selection_refine_checks {
             assert_eq!(s.engine.document().working.selection.as_ref(), Some(&mask(0xff00)), "{kind:?}: and becomes a step");
             assert_eq!(s.engine.display_selection().as_deref(), Some(&mask(0xff00)));
 
-            selection_action(&mut s, SelectionAction::ResizeRadius { radius: 7. });
+            selection_action(&mut s, SelectionAction::ResizeRadius { id: view.id, radius: 7. });
             let request = answer_at(&mut s, 0x10, now + 2, false);
             check_steps(kind, 7, &request, &original);
             assert_eq!(s.engine.document().working.selection.as_ref(), Some(&mask(0xff00)), "{kind:?}: previews amend nothing");
             let now = settle(&mut s, now + 3);
             answer_at(&mut s, 0x1000, now, false);
             assert_eq!(s.engine.document().working.selection.as_ref(), Some(&mask(0x1000)), "{kind:?}: a new value amends it");
-            selection_action(&mut s, SelectionAction::ApplyResize);
+            selection_action(&mut s, SelectionAction::ApplyResize { id: view.id });
             assert!(s.state.layer_tools.selection_resize.is_none());
             assert!(s.selection_masks.refine.is_none(), "{kind:?}: Apply closes a settled value at once");
             invoke(&mut s, CommandId::Undo);
@@ -124,12 +125,13 @@ mod selection_refine_checks {
             assert_eq!(s.engine.document().working.selection.as_ref(), Some(&mask(0x1000)));
 
             invoke(&mut s, kind.command());
+            let id2 = s.state.layer_tools.selection_resize.as_ref().unwrap().id;
             let now = settle(&mut s, now + 2);
             answer_at(&mut s, 0x20, now, false);
             let now = settle(&mut s, now + 2);
             answer_at(&mut s, 0x2000, now, false);
             assert_eq!(s.engine.document().working.selection.as_ref(), Some(&mask(0x2000)));
-            selection_action(&mut s, SelectionAction::CancelResize);
+            selection_action(&mut s, SelectionAction::CancelResize { id: id2 });
             assert_eq!(s.engine.document().working.selection.as_ref(), Some(&mask(0x1000)), "{kind:?}: Cancel restores");
             assert!(!s.engine.can_redo(), "Cancel leaves nothing to redo");
             invoke(&mut s, CommandId::Undo);
@@ -143,12 +145,13 @@ mod selection_refine_checks {
         select(&mut s, rectangle());
         let original = s.engine.document().working.selection.clone();
         invoke(&mut s, CommandId::GrowSelection);
+        let id = s.state.layer_tools.selection_resize.as_ref().unwrap().id;
         s.frame(1, 1).unwrap();
         let revision = s.state.revision;
-        let changed = s.dispatch(UiAction::Selection { action: SelectionAction::ResizeRadius { radius: 8. } }).unwrap();
+        let changed = s.dispatch(UiAction::Selection { action: SelectionAction::ResizeRadius { id, radius: 8. } }).unwrap();
         assert_eq!(changed.regions, 0, "the panel shows its own value, published once it rests");
         assert_eq!(s.state.layer_tools.selection_resize.as_ref().unwrap().radius, 8.);
-        selection_action(&mut s, SelectionAction::ResizeRadius { radius: 9. });
+        selection_action(&mut s, SelectionAction::ResizeRadius { id, radius: 9. });
         let running = answer_at(&mut s, 0xff, 2, false);
         assert_eq!(modify(&running).steps[0].resize, 5, "values that arrive while a preview runs wait for it");
         assert_eq!(s.engine.display_selection().as_deref(), Some(&preview(0xff)), "and it shows");
@@ -165,7 +168,7 @@ mod selection_refine_checks {
         assert!(s.frame_demand() != layer_render::FrameDemand::Wait, "frames continue until the value settles");
         assert!(s.state.revision - revision <= 3, "previews publish nothing: {}", s.state.revision - revision);
         let idle = s.state.commands.clone();
-        selection_action(&mut s, SelectionAction::ResizeRadius { radius: 10. });
+        selection_action(&mut s, SelectionAction::ResizeRadius { id, radius: 10. });
         s.frame(7, 7).unwrap();
         assert!(s.region_tools.busy(), "a preview runs");
         assert_eq!(s.state.commands, idle, "commands hold still while a preview runs");
@@ -174,15 +177,15 @@ mod selection_refine_checks {
         let now = settle(&mut s, 9);
         assert!(modify(s.renderer_mut().region_requests.last().unwrap()).preview.is_none(), "the resting value runs exactly");
         assert!(!s.command(CommandId::InvertSelection).enabled, "an exact job holds other edits");
-        selection_action(&mut s, SelectionAction::ResizeRadius { radius: 11. });
+        selection_action(&mut s, SelectionAction::ResizeRadius { id, radius: 11. });
         assert_eq!(s.renderer_mut().region_cancels, 1, "a new value stops the exact job");
         let moved = answer_at(&mut s, 0xff_0000, now + 1, false);
         assert_eq!(modify(&moved).steps[0].resize, 11);
         assert!(modify(&moved).preview.is_some());
-        selection_action(&mut s, SelectionAction::ResizeRadius { radius: 12. });
-        selection_action(&mut s, SelectionAction::ApplyResize);
+        selection_action(&mut s, SelectionAction::ResizeRadius { id, radius: 12. });
+        selection_action(&mut s, SelectionAction::ApplyResize { id });
         assert!(s.state.layer_tools.selection_resize.is_none(), "Apply closes the dialog at once");
-        assert!(s.dispatch(UiAction::Selection { action: SelectionAction::ResizeRadius { radius: 3. } }).is_err());
+        assert_eq!(s.dispatch(UiAction::Selection { action: SelectionAction::ResizeRadius { id, radius: 3. } }).unwrap().regions, 0);
         assert_eq!(s.engine.document().working.selection, original);
         assert_eq!(modify(&answer_at(&mut s, 0xf0f0, now + 3, false)).steps[0].resize, 12);
         assert!(s.selection_masks.refine.is_some(), "Apply waits for the last value");
@@ -193,8 +196,8 @@ mod selection_refine_checks {
         assert_eq!(s.engine.display_selection().as_deref(), Some(&mask(0xff00_0000)));
         invoke(&mut s, CommandId::Undo);
         assert_eq!(s.engine.document().working.selection, original);
-        assert!(s.dispatch(UiAction::Selection { action: SelectionAction::ResizeRadius { radius: 3. } }).is_err());
-        assert!(s.dispatch(UiAction::Selection { action: SelectionAction::ApplyResize }).is_err());
+        assert_eq!(s.dispatch(UiAction::Selection { action: SelectionAction::ResizeRadius { id, radius: 3. } }).unwrap().regions, 0);
+        assert_eq!(s.dispatch(UiAction::Selection { action: SelectionAction::ApplyResize { id } }).unwrap().regions, 0);
     }
 
     #[test]
@@ -203,6 +206,7 @@ mod selection_refine_checks {
         select(&mut s, rectangle());
         let original = s.engine.document().working.selection.clone();
         invoke(&mut s, CommandId::FeatherSelection);
+        let id = s.state.layer_tools.selection_resize.as_ref().unwrap().id;
         answer_at(&mut s, 0xff, 1, true);
         assert_eq!(s.engine.document().working.selection, original, "an exact preview waits for the value to rest");
         assert_eq!(s.engine.display_selection().as_deref(), Some(&mask(0xff)));
@@ -210,13 +214,14 @@ mod selection_refine_checks {
         settle(&mut s, 2);
         assert_eq!(s.renderer_mut().region_requests.len(), requests, "then becomes the step as it is");
         assert_eq!(s.engine.document().working.selection, Some(mask(0xff)));
-        selection_action(&mut s, SelectionAction::CancelResize);
+        selection_action(&mut s, SelectionAction::CancelResize { id });
         assert_eq!(s.engine.document().working.selection, original);
 
         invoke(&mut s, CommandId::FeatherSelection);
+        let id2 = s.state.layer_tools.selection_resize.as_ref().unwrap().id;
         answer_at(&mut s, 0xff, 1, false);
         assert_eq!(s.engine.display_selection().as_deref(), Some(&preview(0xff)));
-        selection_action(&mut s, SelectionAction::CancelResize);
+        selection_action(&mut s, SelectionAction::CancelResize { id: id2 });
         assert_eq!(s.engine.display_selection().as_deref(), original.as_ref(), "Cancel takes the preview away");
         assert_eq!(s.engine.document().working.selection, original);
         assert!(s.frame_demand() == layer_render::FrameDemand::Wait);
@@ -227,12 +232,14 @@ mod selection_refine_checks {
         let mut s = session(Platform::Gtk);
         select(&mut s, rectangle());
         invoke(&mut s, CommandId::SmoothSelection);
+        let id = s.state.layer_tools.selection_resize.as_ref().unwrap().id;
         for radius in [0., 65., 2.5, f32::NAN] {
-            assert!(s.dispatch(UiAction::Selection { action: SelectionAction::ResizeRadius { radius } }).is_err(), "{radius}");
+            assert!(s.dispatch(UiAction::Selection { action: SelectionAction::ResizeRadius { id, radius } }).is_err(), "{radius}");
         }
-        selection_action(&mut s, SelectionAction::CancelResize);
+        selection_action(&mut s, SelectionAction::CancelResize { id });
         invoke(&mut s, CommandId::FeatherSelection);
-        selection_action(&mut s, SelectionAction::ResizeRadius { radius: 2.5 });
+        let id2 = s.state.layer_tools.selection_resize.as_ref().unwrap().id;
+        selection_action(&mut s, SelectionAction::ResizeRadius { id: id2, radius: 2.5 });
         answer(&mut s, 0xf0);
         assert_eq!(modify(&answer_at(&mut s, 0xf1, 3, false)).steps[0].feather, 2.5);
         let now = settle(&mut s, 4);
@@ -268,9 +275,10 @@ mod selection_refine_checks {
                 .to_vec()
         );
         invoke(&mut s, CommandId::FeatherSelection);
+        let id1 = s.state.layer_tools.selection_resize.as_ref().unwrap().id;
         assert_eq!(modify(&answer(&mut s, 0xf0)).steps[0].feather, 5.);
         assert_eq!(s.engine.display_selection().as_deref(), Some(&preview(0xf0)), "Quick Mask shows the preview");
-        selection_action(&mut s, SelectionAction::ApplyResize);
+        selection_action(&mut s, SelectionAction::ApplyResize { id: id1 });
         answer_at(&mut s, 0xff, 3, false);
         assert!(s.selection_masks.quick(), "Quick Mask stays open");
         assert_eq!(s.engine.document().working.selection, Some(mask(0xff)));
@@ -285,10 +293,11 @@ mod selection_refine_checks {
         let saved = |s: &UiSession<Recorder>| s.engine.document().saved_selection(id).unwrap();
         let before = saved(&s);
         invoke(&mut s, CommandId::GrowSelection);
+        let id2 = s.state.layer_tools.selection_resize.as_ref().unwrap().id;
         let request = answer(&mut s, 0xf000);
         assert_eq!(modify(&request).selection.as_ref(), &before);
         assert_eq!(saved(&s), before, "a preview leaves the Selection Layer");
-        selection_action(&mut s, SelectionAction::ApplyResize);
+        selection_action(&mut s, SelectionAction::ApplyResize { id: id2 });
         answer_at(&mut s, 0xff00, 3, false);
         assert_eq!(saved(&s), mask(0xff00));
         assert_eq!(s.engine.document().working.selection, Some(rectangle()), "the current selection is untouched");

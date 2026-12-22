@@ -1249,22 +1249,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some(report) = self.engine.document().import_report().cloned() {
                     self.files.import_report.open_sheet(&report);
                 } else if self.files.saved_composite.is_some() {
+                    self.files.import_report.id = crate::next_dialog_id();
                     self.files.import_report.open = true;
                 } else {
                     return Err(self.localization().text(MessageId::COMMON_ACTION_FAILED).to_string());
                 }
                 Ok((regions::HOST, was_comparing))
             }
-            A::Close => {
+            A::Close { .. } => {
                 self.files.import_report.open = false;
+                self.files.import_report.id = 0;
                 let was_comparing = self.clear_import_compare_preview();
                 Ok((regions::HOST, was_comparing))
             }
-            A::ToggleRow { group, index } => {
+            A::ToggleRow { group, index, .. } => {
                 self.files.import_report.toggle_row(group, index);
                 Ok((regions::HOST, false))
             }
-            A::SelectLayer { layer } => {
+            A::SelectLayer { layer, .. } => {
                 let handle = occurrence_handle(layer)?;
                 let mut cur = self.engine.document().scene().parent(handle);
                 while let Some(parent) = cur {
@@ -1273,27 +1275,32 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.layer_action(LayerAction::Select { id: layer, mask: false })?;
                 self.files.import_report.open = false;
+                self.files.import_report.id = 0;
                 let was_comparing = self.clear_import_compare_preview();
                 self.refresh_document();
                 self.refresh_commands();
                 Ok((regions::DOCUMENT | regions::COMMANDS | regions::HOST, was_comparing))
             }
-            A::StartCompare => {
+            A::StartCompare { .. } => {
                 self.show_import_compare_preview()?;
+                self.files.import_report.id = crate::next_dialog_id();
                 self.files.import_report.open = false;
                 self.files.import_report.comparing = true;
                 Ok((regions::HOST, true))
             }
-            A::StopCompare => {
+            A::StopCompare { .. } => {
                 let was_comparing = self.clear_import_compare_preview();
                 if let Some(report) = self.engine.document().import_report().cloned() {
                     self.files.import_report.open_sheet(&report);
                 } else if self.files.saved_composite.is_some() {
+                    self.files.import_report.id = crate::next_dialog_id();
                     self.files.import_report.open = true;
+                } else {
+                    self.files.import_report.id = 0;
                 }
                 Ok((regions::HOST, was_comparing))
             }
-            A::UseFlattenedImage => {
+            A::UseFlattenedImage { .. } => {
                 let composite = self
                     .files
                     .saved_composite
@@ -1313,11 +1320,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let _ = self.clear_import_compare_preview();
                 self.engine.apply_edit(edit).map_err(error)?;
                 self.files.import_report.open = false;
+                self.files.import_report.id = 0;
                 self.refresh_document();
                 self.refresh_commands();
                 Ok((regions::DOCUMENT | regions::COMMANDS | regions::HOST, true))
             }
-            A::DismissLayerNote { layer } => {
+            A::DismissLayerNote { layer, .. } => {
                 let handle = occurrence_handle(layer)?;
                 let edit = self
                     .engine
@@ -1329,7 +1337,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_commands();
                 Ok((regions::DOCUMENT | regions::COMMANDS | regions::HOST, false))
             }
-            A::ClearNotes => {
+            A::ClearNotes { .. } => {
                 let edit = self
                     .engine
                     .document()

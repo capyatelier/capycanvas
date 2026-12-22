@@ -82,7 +82,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         if self.tilt_calibration.editor.source().is_some(){return;}
         if self.pressure_calibration.source().is_some() {self.pressure_action(PressureCalibrationAction::Cancel);}
         self.tilt_calibration.axes=TiltAxes::default();self.tilt_calibration.unbound_response=false;self.tilt_calibration.unbound_axes=false;self.tilt_calibration.unbound_drag=None;
-        self.tilt_calibration.editor.open(&TiltResponse::default());
+        self.tilt_calibration.editor.open(crate::next_dialog_id(), &TiltResponse::default());
         if let Some(info)=self.tilt_calibration.last.clone() {self.bind_tilt_target(info);}
         self.refresh_tilt_calibration();
     }

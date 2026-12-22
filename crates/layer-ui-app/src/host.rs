@@ -2337,7 +2337,13 @@ impl WorkspaceHost {
 
     pub fn paste_text(&mut self, node: NodeId, text: String, now_ns: u64) -> UiEventOutcome {
         if node == layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID {
-            let action = self.state.snapshot.as_deref().and_then(crate::dialogs::OpenDialog::of).and_then(|dialog| dialog.paste(text));
+            let layout = self.presented_input_layout();
+            let snap = if self.state.has_presented_scene || layout.snapshot.is_some() {
+                layout.snapshot.as_deref()
+            } else {
+                self.state.snapshot.as_deref()
+            };
+            let action = snap.and_then(crate::dialogs::OpenDialog::of).and_then(|dialog| dialog.paste(text));
             return action.map_or_else(UiEventOutcome::default, |action| UiEventOutcome {
                 ops: vec![AppOutputOp::Action(SessionCommand::Ui(action))], consumed: true, needs_rebuild: true, ..Default::default()
             });

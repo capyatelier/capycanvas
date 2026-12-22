@@ -1,5 +1,6 @@
 fn image_size(s: &mut UiSession<Recorder>, action: ImageSizeAction) -> UiChange {
-    s.dispatch(UiAction::ImageSize { action }).unwrap()
+    let id = s.state.layer_tools.image_size.as_ref().map_or(0, |view| view.id);
+    s.dispatch(UiAction::ImageSize { id, action }).unwrap()
 }
 
 fn image_size_view(s: &UiSession<Recorder>) -> ImageSizeView {
@@ -95,7 +96,8 @@ fn image_size_changes_only_the_resolution_or_both_in_one_step() {
     let view = image_size_view(&s);
     assert!(view.can_apply);
     assert_eq!(view.message, "Only the resolution changes, to 240 ppi");
-    assert!(s.dispatch(UiAction::ImageSize { action: ImageSizeAction::Resolution { value: 0. } }).is_err());
+    let id = image_size_view(&s).id;
+    assert!(s.dispatch(UiAction::ImageSize { id, action: ImageSizeAction::Resolution { value: 0. } }).is_err());
     image_size(&mut s, ImageSizeAction::Apply);
     s.frame(20, 20).unwrap();
     let doc = s.engine.document();
@@ -124,10 +126,11 @@ fn image_size_validates_limits_and_applies_an_open_crop() {
     let view = image_size_view(&s);
     assert!(!view.can_apply);
     assert_eq!(view.message, format!("The canvas can be at most {} px on each side", layer_core::MAX_EXTENT));
-    assert!(s.dispatch(UiAction::ImageSize { action: ImageSizeAction::Width { value: f64::NAN } }).is_err());
+    let id = image_size_view(&s).id;
+    assert!(s.dispatch(UiAction::ImageSize { id, action: ImageSizeAction::Width { value: f64::NAN } }).is_err());
     image_size(&mut s, ImageSizeAction::Cancel);
     assert!(s.state.layer_tools.image_size.is_none());
-    assert!(s.dispatch(UiAction::ImageSize { action: ImageSizeAction::Apply }).is_err());
+    assert_eq!(s.dispatch(UiAction::ImageSize { id, action: ImageSizeAction::Apply }).unwrap().regions, 0);
     invoke(&mut s, CommandId::Crop);
     assert!(s.command(CommandId::ImageSize).enabled);
     invoke(&mut s, CommandId::ImageSize);

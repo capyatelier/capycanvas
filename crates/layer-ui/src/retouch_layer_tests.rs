@@ -21,7 +21,8 @@ mod retouch_layer_checks {
     }
 
     fn separation(s: &mut UiSession<Recorder>, action: FrequencySeparationAction) -> Result<UiChange, String> {
-        s.dispatch(UiAction::FrequencySeparation { action })
+        let id = s.state.layer_tools.frequency_separation.as_ref().map_or(0, |view| view.id);
+        s.dispatch(UiAction::FrequencySeparation { id, action })
     }
 
     fn previewed(s: &mut UiSession<Recorder>, time: u64) -> Option<(SceneSnapshot, OccurrenceHandle)> {
@@ -114,7 +115,7 @@ mod retouch_layer_checks {
         assert!(previewed(&mut s, 5).is_none(), "the canvas shows the layer again");
         assert_live_artwork_eq(s.engine.document(), &before);
         assert_eq!(s.command(CommandId::Undo).enabled, undo, "no history step");
-        assert!(separation(&mut s, FrequencySeparationAction::Apply).is_err());
+        assert_eq!(separation(&mut s, FrequencySeparationAction::Apply).unwrap().regions, 0);
     }
 
     #[test]

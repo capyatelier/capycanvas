@@ -5,15 +5,16 @@ use std::sync::Arc;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PaperPickerAction {
     Open { layer: u64 },
-    Pick { index: usize },
-    Tile { index: usize, action: usize },
-    Name { text: String },
-    Import,
-    Apply,
-    Cancel,
+    Pick { id: u32, index: usize },
+    Tile { id: u32, index: usize, action: usize },
+    Name { id: u32, text: String },
+    Import { id: u32 },
+    Apply { id: u32 },
+    Cancel { id: u32 },
 }
 
 pub(super) struct PaperPickerDialog {
+    pub(super) id: u32,
     pub(super) layer: u64,
     pub(super) epoch: u64,
     pub(super) trial_serial: Option<u64>,
@@ -32,6 +33,7 @@ pub struct PaperRenameView {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaperPickerDialogView {
+    pub id: u32,
     pub picker: PaperPickerView,
     pub selected: Option<usize>,
     pub title: Arc<str>,
@@ -81,6 +83,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             None => Some(current),
         };
         Some(PaperPickerDialogView {
+            id: dialog.id,
             picker: picker.clone(),
             selected,
             title: copy.choose,
@@ -101,6 +104,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.layer_action(crate::LayerAction::Select { id: layer, mask: false })?;
             }
             self.paper_picker = Some(PaperPickerDialog {
+                id: crate::next_dialog_id(),
                 layer,
                 epoch: self.state.document_file.epoch,
                 trial_serial,
@@ -114,23 +118,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tile = |index: usize| current.as_ref().and_then(|(picker, _)| picker.tiles.get(index)).ok_or("Choose a paper");
         match action {
             PaperPickerAction::Open { .. } => unreachable!(),
-            PaperPickerAction::Pick { index } => dialog.pending = Some(tile(index)?.id.clone()),
-            PaperPickerAction::Tile { index, action } => {
+            PaperPickerAction::Pick { index, .. } => dialog.pending = Some(tile(index)?.id.clone()),
+            PaperPickerAction::Tile { index, action, .. } => {
                 let action = tile(index)?.actions.get(action).ok_or("Choose a paper action")?.action.clone();
                 if let EffectAction::RenamePaper { id, name } = action {
+                    dialog.id = crate::next_dialog_id();
                     dialog.renaming = Some((id, name));
                 } else {
                     return Ok(Some(UiAction::Effect { action }));
                 }
             }
-            PaperPickerAction::Name { text } => dialog.renaming.as_mut().ok_or("Rename a paper first")?.1 = text,
-            PaperPickerAction::Import => {
+            PaperPickerAction::Name { text, .. } => dialog.renaming.as_mut().ok_or("Rename a paper first")?.1 = text,
+            PaperPickerAction::Import { .. } => {
                 let import = current.as_ref().and_then(|(picker, _)| picker.import.clone()).ok_or("Import is not available")?;
                 self.paper_picker = None;
                 return Ok(Some(UiAction::Effect { action: import.action }));
             }
-            PaperPickerAction::Apply => {
+            PaperPickerAction::Apply { .. } => {
                 if let Some((id, name)) = dialog.renaming.take() {
+                    dialog.id = crate::next_dialog_id();
                     return Ok(Some(UiAction::Effect { action: EffectAction::RenamePaper { id, name } }));
                 }
                 let (layer, pending) = (dialog.layer, dialog.pending.take());
@@ -144,8 +150,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     layer, key: "texture".into(), value: layer_core::EffectValue::Choice(index as u32),
                 } }));
             }
-            PaperPickerAction::Cancel => {
-                if dialog.renaming.take().is_none() { self.paper_picker = None; }
+            PaperPickerAction::Cancel { .. } => {
+                if dialog.renaming.take().is_none() {
+                    self.paper_picker = None;
+                } else {
+                    dialog.id = crate::next_dialog_id();
+                }
             }
         }
         Ok(None)

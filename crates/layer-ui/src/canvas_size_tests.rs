@@ -1,5 +1,6 @@
 fn canvas_size(s: &mut UiSession<Recorder>, action: CanvasSizeAction) -> UiChange {
-    s.dispatch(UiAction::CanvasSize { action }).unwrap()
+    let id = s.state.layer_tools.canvas_size.as_ref().map_or(0, |view| view.id);
+    s.dispatch(UiAction::CanvasSize { id, action }).unwrap()
 }
 
 fn canvas_view(s: &UiSession<Recorder>) -> CanvasSizeView {
@@ -95,7 +96,8 @@ fn canvas_size_converts_percent_and_relative_values_and_validates_limits() {
     assert_eq!(view.message, format!("The canvas can be at most {} px on each side", layer_core::MAX_EXTENT));
     canvas_size(&mut s, CanvasSizeAction::Width { value: 0. });
     assert!(!canvas_view(&s).can_apply);
-    assert!(s.dispatch(UiAction::CanvasSize { action: CanvasSizeAction::Width { value: f64::NAN } }).is_err());
+    let id = canvas_view(&s).id;
+    assert!(s.dispatch(UiAction::CanvasSize { id, action: CanvasSizeAction::Width { value: f64::NAN } }).is_err());
     canvas_size(&mut s, CanvasSizeAction::Width { value: 500. });
     canvas_size(&mut s, CanvasSizeAction::Apply);
     let doc = s.engine.document();
@@ -103,9 +105,10 @@ fn canvas_size_converts_percent_and_relative_values_and_validates_limits() {
     assert_eq!(doc.scene().occurrence(doc.working.occurrence.unwrap()).unwrap().offset, [-250, 0], "centered");
     assert_eq!(doc.scene().local_extent(doc.working.occurrence.unwrap()), [1000, 1000], "the cropped pixels stay");
     invoke(&mut s, CommandId::CanvasSize);
+    let closed_id = canvas_view(&s).id;
     canvas_size(&mut s, CanvasSizeAction::Cancel);
     assert!(s.state.layer_tools.canvas_size.is_none());
-    assert!(s.dispatch(UiAction::CanvasSize { action: CanvasSizeAction::Apply }).is_err());
+    assert_eq!(s.dispatch(UiAction::CanvasSize { id: closed_id, action: CanvasSizeAction::Apply }).unwrap().regions, 0);
 }
 
 #[test]
@@ -120,13 +123,14 @@ fn a_refused_apply_keeps_the_canvas_size_draft() {
     canvas_size(&mut s, CanvasSizeAction::Width { value: 1100. });
     assert!(!canvas_view(&s).can_apply);
     assert_eq!(canvas_view(&s).message, "Raster backing is busy; retry the edit");
-    let error = s.dispatch(UiAction::CanvasSize { action: CanvasSizeAction::Apply }).unwrap_err();
+    let id = canvas_view(&s).id;
+    let error = s.dispatch(UiAction::CanvasSize { id, action: CanvasSizeAction::Apply }).unwrap_err();
     assert_eq!(error, "Raster backing is busy; retry the edit");
     assert_eq!((canvas_view(&s).values, canvas_view(&s).anchor), ([1100., 1000.], CanvasAnchor::BottomRight), "the draft survives");
     assert_eq!(s.engine.document().composition().size[0], 1000);
     source.raster.publish(Ok(Default::default())).unwrap();
     invoke(&mut s, CommandId::QuickMask);
-    let error = s.dispatch(UiAction::CanvasSize { action: CanvasSizeAction::Apply }).unwrap_err();
+    let error = s.dispatch(UiAction::CanvasSize { id, action: CanvasSizeAction::Apply }).unwrap_err();
     assert_eq!(error, "Return to the artwork first", "a mode entered beside the open panel is refused");
     assert!(s.state.layer_tools.canvas_size.is_some());
     invoke(&mut s, CommandId::QuickMask);

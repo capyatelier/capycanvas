@@ -16,6 +16,7 @@ pub enum SimplifyPathsAction {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SimplifyPathsView {
+    pub id: u32,
     pub dialog: crate::DialogIntent,
     pub title: Arc<str>,
     pub label: Arc<str>,
@@ -30,7 +31,7 @@ pub(super) struct SimplifyDraft {
     positions: Vec<Position>,
     latest: Vec<(Position, PathItem)>,
     revision: u64,
-    view: SimplifyPathsView,
+    pub(super) view: SimplifyPathsView,
     unpublished: Option<Option<u64>>,
 }
 
@@ -94,6 +95,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (preview, changes) = simplified_selection(&original, &positions, f64::from(DEFAULT_TOLERANCE));
         let l = self.localization();
         let view = SimplifyPathsView {
+            id: crate::next_dialog_id(),
             dialog: crate::DialogIntent::canvas_panel(true),
             title: l.text(MessageId::COMMANDS_SIMPLIFY_TITLE),
             label: l.text(MessageId::COMMANDS_SIMPLIFY_TOLERANCE),

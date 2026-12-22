@@ -3974,20 +3974,21 @@ fn simplify_paths_previews_cancels_and_applies_in_one_undo_step() {
     assert_eq!(view.tolerance, 2.0);
     assert!(s.renderer_mut().vector_motion_paths.is_some(), "Simplify previews live on canvas");
 
-    s.dispatch(UiAction::SimplifyPaths { action: SimplifyPathsAction::Tolerance { tolerance: 6.0 } }).unwrap();
+    s.dispatch(UiAction::SimplifyPaths { id: view.id, action: SimplifyPathsAction::Tolerance { tolerance: 6.0 } }).unwrap();
     assert_eq!(s.state.layer_tools.simplify_paths.as_ref().unwrap().tolerance, 6.0);
     let preview_anchors = s.renderer_mut().vector_motion_paths.as_ref().unwrap()[0].geometry.anchor_count();
     assert!(preview_anchors < 36, "preview reduced points: {preview_anchors}");
 
-    s.dispatch(UiAction::SimplifyPaths { action: SimplifyPathsAction::Cancel }).unwrap();
+    s.dispatch(UiAction::SimplifyPaths { id: view.id, action: SimplifyPathsAction::Cancel }).unwrap();
     assert!(s.state.layer_tools.simplify_paths.is_none());
     assert!(s.renderer_mut().vector_motion_paths.is_none());
     assert_eq!(s.engine.undo_len(), before_undo, "Cancel leaves zero undo steps");
     assert_eq!(s.engine.document().scene().vector_layer(handle).unwrap().paths().next().unwrap().1.geometry.anchor_count(), 36);
 
     invoke(&mut s, CommandId::SimplifyPaths);
-    s.dispatch(UiAction::SimplifyPaths { action: SimplifyPathsAction::Tolerance { tolerance: 5.0 } }).unwrap();
-    s.dispatch(UiAction::SimplifyPaths { action: SimplifyPathsAction::Apply }).unwrap();
+    let id2 = s.state.layer_tools.simplify_paths.as_ref().unwrap().id;
+    s.dispatch(UiAction::SimplifyPaths { id: id2, action: SimplifyPathsAction::Tolerance { tolerance: 5.0 } }).unwrap();
+    s.dispatch(UiAction::SimplifyPaths { id: id2, action: SimplifyPathsAction::Apply }).unwrap();
     assert!(s.state.layer_tools.simplify_paths.is_none());
     assert!(s.renderer_mut().vector_motion_paths.is_none());
     assert_eq!(s.engine.undo_len(), before_undo + 1, "Apply is one undo step");

@@ -65,7 +65,7 @@ mod color_form;
 mod shortcuts;
 mod workspace;
 
-use color_form::ColorForm;
+use color_form::{ColorForm, ColorFormEdit};
 
 const EXPORT_PAGES: [ExportDialogPage; 3] = [ExportDialogPage::Size, ExportDialogPage::Color, ExportDialogPage::Presets];
 const PRESET_OPERATIONS: [ExportDialogPresetOperation; 4] = [ExportDialogPresetOperation::Save, ExportDialogPresetOperation::Update,
@@ -151,17 +151,16 @@ fn choices<T: PartialEq>(title: &str, choices: &[ExportChoice<T>], current: &T, 
         |index| action(&choices[index].value))
 }
 
-fn new_drawing(action: NewDrawingAction) -> UiAction { UiAction::NewDrawing { action } }
+fn new_drawing(id: u32, action: NewDrawingAction) -> UiAction { UiAction::NewDrawing { id, action } }
 fn preference(action: PreferenceAction) -> UiAction { UiAction::Preferences { action } }
 fn customize(action: CustomizationAction) -> UiAction { UiAction::Customize { action } }
-fn canvas_size(action: CanvasSizeAction) -> UiAction { UiAction::CanvasSize { action } }
-fn image_size(action: ImageSizeAction) -> UiAction { UiAction::ImageSize { action } }
+fn canvas_size(id: u32, action: CanvasSizeAction) -> UiAction { UiAction::CanvasSize { id, action } }
+fn image_size(id: u32, action: ImageSizeAction) -> UiAction { UiAction::ImageSize { id, action } }
 fn color_dialog(action: ColorEditorDialogAction) -> UiAction { UiAction::ColorEditor { action } }
-fn color(action: ColorEditorAction) -> UiAction { color_dialog(ColorEditorDialogAction::Edit { action }) }
-fn paper_color(action: ColorEditorAction) -> UiAction { new_drawing(NewDrawingAction::Color { action }) }
+fn color(id: u32, action: ColorEditorAction) -> UiAction { color_dialog(ColorEditorDialogAction::Edit { id, action }) }
 fn refine(action: SelectionAction) -> UiAction { UiAction::Selection { action } }
-fn separation(action: FrequencySeparationAction) -> UiAction { UiAction::FrequencySeparation { action } }
-fn simplify(action: SimplifyPathsAction) -> UiAction { UiAction::SimplifyPaths { action } }
+fn separation(id: u32, action: FrequencySeparationAction) -> UiAction { UiAction::FrequencySeparation { id, action } }
+fn simplify(id: u32, action: SimplifyPathsAction) -> UiAction { UiAction::SimplifyPaths { id, action } }
 fn palette(action: PalettePromptAction) -> UiAction { UiAction::PalettePrompt { action } }
 fn paper(action: PaperPickerAction) -> UiAction { UiAction::PaperPicker { action } }
 fn brush_library(action: BrushLibraryAction) -> UiAction { UiAction::BrushLibrary { action } }
@@ -211,9 +210,9 @@ impl<'a> OpenDialog<'a> {
 
     fn color_form(&self) -> Option<ColorForm<'a>> {
         match *self {
-            Self::ColorEditor(view, _) if view.form.editor.route != ColorEditorRoute::Swatches => Some(ColorForm { view: &view.form, edit: color, dialog: true, clear: None }),
-            Self::NewDrawing(NewDrawingDialogView { drawer: Some(NewDrawingDrawerView::PaperColor(drawer)), copy, .. }, _) =>
-                Some(ColorForm { view: drawer.form.as_deref()?, edit: paper_color, dialog: false, clear: drawer.transparent.then_some(&*copy.transparent) }),
+            Self::ColorEditor(view, _) if view.form.editor.route != ColorEditorRoute::Swatches => Some(ColorForm { view: &view.form, edit: ColorFormEdit::ColorEditor(view.id), dialog: true, clear: None }),
+            Self::NewDrawing(NewDrawingDialogView { id, drawer: Some(NewDrawingDrawerView::PaperColor(drawer)), copy, .. }, _) =>
+                Some(ColorForm { view: drawer.form.as_deref()?, edit: ColorFormEdit::NewDrawing(*id), dialog: false, clear: drawer.transparent.then_some(&*copy.transparent) }),
             _ => None,
         }
     }
@@ -238,30 +237,30 @@ impl<'a> OpenDialog<'a> {
 
     pub(crate) fn page_key(&self, single_pane: bool) -> u64 {
         match self {
-            Self::NewDrawing(view, _) => ctk::hash_key((1u8, view.drawer.as_ref().map(std::mem::discriminant),
+            Self::NewDrawing(view, _) => ctk::hash_key((1u8, view.id, view.drawer.as_ref().map(std::mem::discriminant),
                 matches!(&view.drawer, Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some()))),
             Self::Preferences(view) => ctk::hash_key(("preferences", (!view.showing_results).then_some(view.page), self.subpage(single_pane), view.showing_results,
                 shortcuts::title(view), view.shortcut_page.category.as_deref(), view.modifier_editor.is_some())),
-            Self::ToolPicker(view) => ctk::hash_key((3u8, view.name.is_some())),
+            Self::ToolPicker(view) => ctk::hash_key((3u8, view.id, view.name.is_some())),
             Self::ToolbarManager(_) => ctk::hash_key(4u8),
-            Self::CanvasSize(_) => ctk::hash_key("canvas-size"),
-            Self::ImageSize(_) => ctk::hash_key("image-size"),
+            Self::CanvasSize(view) => ctk::hash_key(("canvas-size", view.id)),
+            Self::ImageSize(view) => ctk::hash_key(("image-size", view.id)),
             Self::Export(export) => ctk::hash_key(("export", export.id, export.view.page.tag(), export.view.page == ExportDialogPage::SavePreset)),
             Self::Properties(properties) => ctk::hash_key(("document-properties", properties.id)),
             Self::Workspace(view) => workspace::page_key(view, single_pane),
-            Self::ColorEditor(..) => ctk::hash_key(("color-editor", self.subpage(single_pane))),
-            Self::Refine(_) => ctk::hash_key("selection-refine"),
-            Self::Separation(_) => ctk::hash_key("frequency-separation"),
-            Self::Simplify(_) => ctk::hash_key("simplify-paths"),
+            Self::ColorEditor(view, _) => ctk::hash_key(("color-editor", view.id, self.subpage(single_pane))),
+            Self::Refine(view) => ctk::hash_key(("selection-refine", view.id)),
+            Self::Separation(view) => ctk::hash_key(("frequency-separation", view.id)),
+            Self::Simplify(view) => ctk::hash_key(("simplify-paths", view.id)),
             Self::ImportPrompt(prompt) => ctk::hash_key(("import-prompt", prompt.id(), matches!(prompt, ImportPromptView::Package { .. }))),
             Self::Source(view) => ctk::hash_key(("source-edit", view.id)),
             Self::ColorChange(view) => ctk::hash_key(("color-change", view.id)),
             Self::ProfileManager(view) => ctk::hash_key(("profile-manager", view.search.is_some())),
-            Self::PalettePrompt(view) => ctk::hash_key(("palette-prompt", view.name.is_some())),
-            Self::ToolbarPrompt(view) => ctk::hash_key(("toolbar-prompt", view.name.is_some())),
-            Self::PaperPicker(view) => ctk::hash_key(("paper-picker", view.rename.is_some())),
-            Self::BrushLibrarySheet(sheet) => ctk::hash_key(("brush-library-sheet", std::mem::discriminant(*sheet))),
-            Self::ImportReport(_) => ctk::hash_key("import-report"),
+            Self::PalettePrompt(view) => ctk::hash_key(("palette-prompt", view.id, view.name.is_some())),
+            Self::ToolbarPrompt(view) => ctk::hash_key(("toolbar-prompt", view.id, view.name.is_some())),
+            Self::PaperPicker(view) => ctk::hash_key(("paper-picker", view.id, view.rename.is_some())),
+            Self::BrushLibrarySheet(sheet) => ctk::hash_key(("brush-library-sheet", sheet.id(), std::mem::discriminant(*sheet))),
+            Self::ImportReport(view) => ctk::hash_key(("import-report", view.id)),
             Self::ImportSummary(_) => ctk::hash_key("import-summary"),
             Self::ImportFile(_) => ctk::hash_key("gallery-import-file"),
         }
@@ -373,8 +372,8 @@ impl<'a> OpenDialog<'a> {
         let sheet = matches!(self, Self::Preferences(view) if shortcuts::back(view).is_some());
         let escape = layer_ui::dialog_escape(self.subpage(single_pane) || sheet, search.is_some(), search.is_some_and(|text| !text.is_empty()));
         match (self, escape) {
-            (Self::NewDrawing(..), DialogEscape::ClearSearch) => Some(new_drawing(NewDrawingAction::Search { query: String::new() })),
-            (Self::NewDrawing(..), _) => Some(new_drawing(NewDrawingAction::Back)),
+            (Self::NewDrawing(view, _), DialogEscape::ClearSearch) => Some(new_drawing(view.id, NewDrawingAction::Search { query: String::new() })),
+            (Self::NewDrawing(view, _), _) => Some(new_drawing(view.id, NewDrawingAction::Back)),
             (Self::Preferences(_), DialogEscape::ClearSearch) => Some(preference(match search_item {
                 Some(DialogItem::ShortcutSearch) => PreferenceAction::SearchShortcuts { query: String::new() },
                 Some(DialogItem::PickerSearch) => PreferenceAction::SearchActionPicker { query: String::new() },
@@ -382,7 +381,7 @@ impl<'a> OpenDialog<'a> {
             })),
             (Self::Preferences(_), DialogEscape::Back) => self.header(DialogHeaderAction::Back, single_pane),
             (Self::Preferences(_), DialogEscape::Cancel) => Some(UiAction::CloseSettings),
-            (Self::ToolPicker(_), DialogEscape::ClearSearch) => Some(customize(CustomizationAction::PickerSearch { query: String::new() })),
+            (Self::ToolPicker(view), DialogEscape::ClearSearch) => Some(customize(CustomizationAction::PickerSearch { id: view.id, query: String::new() })),
             (Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Workspace(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_), _) =>
                 self.header(DialogHeaderAction::Cancel, single_pane),
             (Self::Export(export), _) => self.header(if export.view.page == ExportDialogPage::Root { DialogHeaderAction::Cancel } else { DialogHeaderAction::Back },
@@ -391,16 +390,16 @@ impl<'a> OpenDialog<'a> {
             (Self::ImportReport(_), _) => self.header(DialogHeaderAction::Close, single_pane),
             (Self::ImportSummary(_), _) => self.header(DialogHeaderAction::Close, single_pane),
             (Self::ImportFile(_), _) => self.header(DialogHeaderAction::Cancel, single_pane),
-            (Self::ColorEditor(..), DialogEscape::ClearSearch) => Some(color(ColorEditorAction::Search { text: String::new() })),
-            (Self::ColorEditor(..), DialogEscape::Back) => Some(color(ColorEditorAction::Back)),
-            (Self::ColorEditor(..), DialogEscape::Cancel) => Some(color_dialog(ColorEditorDialogAction::Cancel)),
+            (Self::ColorEditor(view, _), DialogEscape::ClearSearch) => Some(color(view.id, ColorEditorAction::Search { text: String::new() })),
+            (Self::ColorEditor(view, _), DialogEscape::Back) => Some(color(view.id, ColorEditorAction::Back)),
+            (Self::ColorEditor(view, _), DialogEscape::Cancel) => Some(color_dialog(ColorEditorDialogAction::Cancel { id: view.id })),
             (Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_), _) => self.header(DialogHeaderAction::Cancel, single_pane),
             (Self::ProfileManager(_), DialogEscape::ClearSearch) => Some(saved_profile(SavedProfileAction::Search { query: String::new() })),
             (Self::ProfileManager(_), _) => Some(saved_profile(SavedProfileAction::Close)),
-            (Self::PalettePrompt(_), _) => Some(palette(PalettePromptAction::Cancel)),
-            (Self::ToolbarPrompt(_), _) => Some(customize(CustomizationAction::CancelToolbar)),
-            (Self::PaperPicker(_), _) => Some(paper(PaperPickerAction::Cancel)),
-            (Self::BrushLibrarySheet(_), _) => Some(brush_library(BrushLibraryAction::CloseSheet)),
+            (Self::PalettePrompt(view), _) => Some(palette(PalettePromptAction::Cancel { id: view.id })),
+            (Self::ToolbarPrompt(view), _) => Some(customize(CustomizationAction::CancelToolbar { id: view.id })),
+            (Self::PaperPicker(view), _) => Some(paper(PaperPickerAction::Cancel { id: view.id })),
+            (Self::BrushLibrarySheet(sheet), _) => Some(brush_library(BrushLibraryAction::CloseSheet { id: sheet.id() })),
         }
     }
 
@@ -413,9 +412,9 @@ impl<'a> OpenDialog<'a> {
 
     fn header(&self, action: DialogHeaderAction, single_pane: bool) -> Option<UiAction> {
         match (self, action) {
-            (Self::NewDrawing(..), DialogHeaderAction::Back) => Some(new_drawing(NewDrawingAction::Back)),
-            (Self::NewDrawing(view, _), DialogHeaderAction::Cancel) => Some(new_drawing(view.close_action())),
-            (Self::NewDrawing(view, _), DialogHeaderAction::Primary | DialogHeaderAction::Close) => Some(new_drawing(match &view.drawer {
+            (Self::NewDrawing(view, _), DialogHeaderAction::Back) => Some(new_drawing(view.id, NewDrawingAction::Back)),
+            (Self::NewDrawing(view, _), DialogHeaderAction::Cancel) => Some(new_drawing(view.id, view.close_action())),
+            (Self::NewDrawing(view, _), DialogHeaderAction::Primary | DialogHeaderAction::Close) => Some(new_drawing(view.id, match &view.drawer {
                 None => NewDrawingAction::Create,
                 Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some() => NewDrawingAction::SavePreset,
                 Some(NewDrawingDrawerView::Presets(_)) => NewDrawingAction::UsePreset,
@@ -426,13 +425,13 @@ impl<'a> OpenDialog<'a> {
             (Self::Preferences(view), DialogHeaderAction::Back) => view.navigation.back.clone()
                 .or_else(|| single_pane.then_some(PreferenceAction::PageList)).map(preference),
             (Self::Preferences(_), _) => Some(UiAction::CloseSettings),
-            (Self::ToolPicker(_), DialogHeaderAction::Primary) => Some(customize(CustomizationAction::ConfirmTools)),
-            (Self::ToolPicker(_), _) => Some(customize(CustomizationAction::CancelTools)),
+            (Self::ToolPicker(view), DialogHeaderAction::Primary) => Some(customize(CustomizationAction::ConfirmTools { id: view.id })),
+            (Self::ToolPicker(view), _) => Some(customize(CustomizationAction::CancelTools { id: view.id })),
             (Self::ToolbarManager(_), _) => Some(customize(CustomizationAction::CloseToolbarManager)),
-            (Self::CanvasSize(view), DialogHeaderAction::Primary) => view.can_apply.then(|| canvas_size(CanvasSizeAction::Apply)),
-            (Self::CanvasSize(_), _) => Some(canvas_size(CanvasSizeAction::Cancel)),
-            (Self::ImageSize(view), DialogHeaderAction::Primary) => view.can_apply.then(|| image_size(ImageSizeAction::Apply)),
-            (Self::ImageSize(_), _) => Some(image_size(ImageSizeAction::Cancel)),
+            (Self::CanvasSize(view), DialogHeaderAction::Primary) => view.can_apply.then(|| canvas_size(view.id, CanvasSizeAction::Apply)),
+            (Self::CanvasSize(view), _) => Some(canvas_size(view.id, CanvasSizeAction::Cancel)),
+            (Self::ImageSize(view), DialogHeaderAction::Primary) => view.can_apply.then(|| image_size(view.id, ImageSizeAction::Apply)),
+            (Self::ImageSize(view), _) => Some(image_size(view.id, ImageSizeAction::Cancel)),
             (Self::Export(export), action) => {
                 let save_preset = export.view.page == ExportDialogPage::SavePreset;
                 Some(match action {
@@ -445,15 +444,15 @@ impl<'a> OpenDialog<'a> {
             }
             (Self::Properties(properties), _) => Some(UiAction::RespondDocumentProperties { id: properties.id, appearance: false }),
             (Self::Workspace(_), _) => None,
-            (Self::ColorEditor(..), DialogHeaderAction::Back) => Some(color(ColorEditorAction::Back)),
-            (Self::ColorEditor(..), DialogHeaderAction::Cancel) => Some(color_dialog(ColorEditorDialogAction::Cancel)),
-            (Self::ColorEditor(..), _) => Some(color_dialog(ColorEditorDialogAction::Apply)),
-            (Self::Refine(_), DialogHeaderAction::Primary) => Some(refine(SelectionAction::ApplyResize)),
-            (Self::Refine(_), _) => Some(refine(SelectionAction::CancelResize)),
-            (Self::Separation(_), DialogHeaderAction::Primary) => Some(separation(FrequencySeparationAction::Apply)),
-            (Self::Separation(_), _) => Some(separation(FrequencySeparationAction::Cancel)),
-            (Self::Simplify(_), DialogHeaderAction::Primary) => Some(simplify(SimplifyPathsAction::Apply)),
-            (Self::Simplify(_), _) => Some(simplify(SimplifyPathsAction::Cancel)),
+            (Self::ColorEditor(view, _), DialogHeaderAction::Back) => Some(color(view.id, ColorEditorAction::Back)),
+            (Self::ColorEditor(view, _), DialogHeaderAction::Cancel) => Some(color_dialog(ColorEditorDialogAction::Cancel { id: view.id })),
+            (Self::ColorEditor(view, _), _) => Some(color_dialog(ColorEditorDialogAction::Apply { id: view.id })),
+            (Self::Refine(view), DialogHeaderAction::Primary) => Some(refine(SelectionAction::ApplyResize { id: view.id })),
+            (Self::Refine(view), _) => Some(refine(SelectionAction::CancelResize { id: view.id })),
+            (Self::Separation(view), DialogHeaderAction::Primary) => Some(separation(view.id, FrequencySeparationAction::Apply)),
+            (Self::Separation(view), _) => Some(separation(view.id, FrequencySeparationAction::Cancel)),
+            (Self::Simplify(view), DialogHeaderAction::Primary) => Some(simplify(view.id, SimplifyPathsAction::Apply)),
+            (Self::Simplify(view), _) => Some(simplify(view.id, SimplifyPathsAction::Cancel)),
             (Self::ImportPrompt(prompt), DialogHeaderAction::Primary) => Some(UiAction::ImportPrompt { id: prompt.id(), action: ImportPromptAction::Use }),
             (Self::ImportPrompt(prompt), _) => Some(UiAction::ImportPrompt { id: prompt.id(), action: ImportPromptAction::Cancel }),
             (Self::Source(view), DialogHeaderAction::Primary) => view.ready.then(|| UiAction::SourceDialog { id: view.id, action: SourceDialogAction::Apply }),
@@ -461,21 +460,21 @@ impl<'a> OpenDialog<'a> {
             (Self::ColorChange(view), DialogHeaderAction::Primary) => view.ready.then(|| color_change(view, ColorChangeDialogAction::Apply)),
             (Self::ColorChange(view), _) => Some(color_change(view, ColorChangeDialogAction::Cancel)),
             (Self::ProfileManager(_), _) => Some(saved_profile(SavedProfileAction::Close)),
-            (Self::PalettePrompt(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) => view.can_confirm.then(|| palette(PalettePromptAction::Confirm)),
-            (Self::PalettePrompt(_), _) => Some(palette(PalettePromptAction::Cancel)),
-            (Self::ToolbarPrompt(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) => view.can_confirm.then(|| customize(CustomizationAction::ConfirmToolbar)),
-            (Self::ToolbarPrompt(_), _) => Some(customize(CustomizationAction::CancelToolbar)),
+            (Self::PalettePrompt(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) => view.can_confirm.then(|| palette(PalettePromptAction::Confirm { id: view.id })),
+            (Self::PalettePrompt(view), _) => Some(palette(PalettePromptAction::Cancel { id: view.id })),
+            (Self::ToolbarPrompt(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) => view.can_confirm.then(|| customize(CustomizationAction::ConfirmToolbar { id: view.id })),
+            (Self::ToolbarPrompt(view), _) => Some(customize(CustomizationAction::CancelToolbar { id: view.id })),
             (Self::PaperPicker(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) =>
-                view.rename.as_ref().is_none_or(|rename| rename.can_confirm).then(|| paper(PaperPickerAction::Apply)),
-            (Self::PaperPicker(_), _) => Some(paper(PaperPickerAction::Cancel)),
+                view.rename.as_ref().is_none_or(|rename| rename.can_confirm).then(|| paper(PaperPickerAction::Apply { id: view.id })),
+            (Self::PaperPicker(view), _) => Some(paper(PaperPickerAction::Cancel { id: view.id })),
             (Self::BrushLibrarySheet(sheet), DialogHeaderAction::Primary | DialogHeaderAction::Close) => match sheet {
-                BrushLibrarySheetView::RestoreBackup { can_confirm, .. } => {
-                    (*can_confirm).then(|| brush_library(BrushLibraryAction::ConfirmRestoreBackupSheet))
+                BrushLibrarySheetView::RestoreBackup { id, can_confirm, .. } => {
+                    (*can_confirm).then(|| brush_library(BrushLibraryAction::ConfirmRestoreBackupSheet { id: *id }))
                 }
-                BrushLibrarySheetView::ExportAbr { target, .. } => Some(brush_library(BrushLibraryAction::ConfirmExportAbr { target: target.clone() })),
+                BrushLibrarySheetView::ExportAbr { id, target, .. } => Some(brush_library(BrushLibraryAction::ConfirmExportAbr { id: *id, target: target.clone() })),
             },
-            (Self::BrushLibrarySheet(_), _) => Some(brush_library(BrushLibraryAction::CloseSheet)),
-            (Self::ImportReport(_), _) => Some(UiAction::ImportReport { action: ImportReportAction::Close }),
+            (Self::BrushLibrarySheet(sheet), _) => Some(brush_library(BrushLibraryAction::CloseSheet { id: sheet.id() })),
+            (Self::ImportReport(view), _) => Some(UiAction::ImportReport { action: ImportReportAction::Close { id: view.id } }),
             (Self::ImportSummary(_), _) => Some(UiAction::Gallery { action: GalleryAction::ImportSummaryClose }),
             (Self::ImportFile(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) => Some(UiAction::Gallery { action: view.confirm.clone() }),
             (Self::ImportFile(view), _) => Some(UiAction::Gallery { action: view.cancel.clone() }),
@@ -489,21 +488,21 @@ impl<'a> OpenDialog<'a> {
         match (self, part.item, part.target) {
             (Self::PaperPicker(view), D::PaperChoices, T::Option(index)) => {
                 let tile = view.picker.tiles.get(index).filter(|tile| !tile.actions.is_empty())?;
-                let items = tile.actions.iter().enumerate().map(|(action, item)| command(&item.label, paper(PaperPickerAction::Tile { index, action }))).collect();
+                let items = tile.actions.iter().enumerate().map(|(action, item)| command(&item.label, paper(PaperPickerAction::Tile { id: view.id, index, action }))).collect();
                 Some(ContextMenu { title: tile.label.to_string(), sections: vec![items] })
             }
             (Self::NewDrawing(view, _), D::PresetTiles, T::Option(index)) => {
                 let Some(NewDrawingDrawerView::Presets(browser)) = &view.drawer else { return None };
                 let tile = browser.tiles.get(index).filter(|tile| tile.own)?;
                 Some(ContextMenu { title: tile.name.clone(), sections: vec![vec![
-                    command(&view.copy.rename, new_drawing(NewDrawingAction::RenamePreset { index })),
-                    command(&view.copy.delete, new_drawing(NewDrawingAction::DeletePreset { index })),
+                    command(&view.copy.rename, new_drawing(view.id, NewDrawingAction::RenamePreset { index })),
+                    command(&view.copy.delete, new_drawing(view.id, NewDrawingAction::DeletePreset { index })),
                 ]] })
             }
             (Self::NewDrawing(view, _), D::PaperColors, T::Option(index)) => {
                 let Some(NewDrawingDrawerView::PaperColor(drawer)) = &view.drawer else { return None };
                 let choice = drawer.palette.get(index)?;
-                Some(ContextMenu { title: choice.name.to_string(), sections: vec![vec![command(&view.copy.delete, new_drawing(NewDrawingAction::RemovePaperColor { index }))]] })
+                Some(ContextMenu { title: choice.name.to_string(), sections: vec![vec![command(&view.copy.delete, new_drawing(view.id, NewDrawingAction::RemovePaperColor { index }))]] })
             }
             _ => None,
         }
@@ -512,7 +511,6 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn activate(&self, part: FormPart<DialogItem>, single_pane: bool, fields: &FormHost<DialogItem>, library: Library<'_>) -> Option<Activation> {
         use DialogItem as D;
         use FormTarget as T;
-        let action = |action| Some(Activation::Action(new_drawing(action)));
         match (self, part.item, part.target) {
             (Self::Workspace(view), D::Header(header), _) => workspace::header(view, header).map(Activation::Action),
             (Self::Workspace(view), _, _) => workspace::activate(view, part, single_pane, fields),
@@ -522,22 +520,24 @@ impl<'a> OpenDialog<'a> {
             (_, D::Header(header), _) => self.header(header, single_pane).map(Activation::Action),
             (_, item, target) if let Some(activation) = self.color_form().and_then(|form| form.activate(item, target)) => Some(activation),
             (Self::NewDrawing(view, _), item, target) => {
+                let id = view.id;
+                let action = |action| Some(Activation::Action(new_drawing(id, action)));
                 let setup = &view.setup;
                 match (item, target, &view.drawer) {
                     (D::Link, _, _) => action(NewDrawingAction::Linked { linked: !view.linked }),
                     (D::Unit, _, _) => Some(menu(&view.copy.unit, view.units.iter().map(|c| (c.value, c.label.to_string(), true)), setup.unit,
-                        |unit| new_drawing(NewDrawingAction::Unit { unit }))),
+                        move |unit| new_drawing(id, NewDrawingAction::Unit { unit }))),
                     (D::Orientation, T::Option(index), _) => action(NewDrawingAction::Orientation {
                         orientation: if index == 0 { Orientation::Portrait } else { Orientation::Landscape } }),
                     (D::Resolution, T::Activate, _) => Some(menu(&view.copy.common_resolutions,
                         view.resolutions.iter().map(|c| (c.value, format!("{} · {}", c.label, c.purpose), c.enabled)), setup.resolution,
-                        |value| new_drawing(NewDrawingAction::Resolution { value: f64::from(value) }))),
+                        move |value| new_drawing(id, NewDrawingAction::Resolution { value: f64::from(value) }))),
                     (D::Space, _, _) => Some(menu(&view.copy.space, view.spaces.iter().map(|c| (c.value, c.label.to_string(), true)), setup.color.space,
-                        |space| new_drawing(NewDrawingAction::Space { space }))),
+                        move |space| new_drawing(id, NewDrawingAction::Space { space }))),
                     (D::Depth, _, _) => Some(menu(&view.copy.depth, view.depths.iter().map(|c| (c.value, c.label.to_string(), true)), setup.color.depth,
-                        |depth| new_drawing(NewDrawingAction::Depth { depth }))),
+                        move |depth| new_drawing(id, NewDrawingAction::Depth { depth }))),
                     (D::Blending, _, _) => Some(menu(&view.copy.blending, view.blendings.iter().map(|c| (c.value, c.label.to_string(), true)), setup.blend_space,
-                        |blending| new_drawing(NewDrawingAction::Blending { blending }))),
+                        move |blending| new_drawing(id, NewDrawingAction::Blending { blending }))),
                     (D::Presets | D::Preview, _, _) => action(NewDrawingAction::Presets),
                     (D::Paper, _, _) => action(NewDrawingAction::Paper),
                     (D::PaperColor, _, _) => action(NewDrawingAction::PaperColor),
@@ -555,7 +555,7 @@ impl<'a> OpenDialog<'a> {
                     (D::PresetGroup, _, Some(NewDrawingDrawerView::Presets(browser))) => {
                         let save = browser.save.as_ref()?;
                         Some(menu(&view.copy.preset_category, save.groups.iter().map(|c| (c.value, c.label.to_string(), true)), save.group,
-                            |group| new_drawing(NewDrawingAction::PresetGroup { group })))
+                            move |group| new_drawing(id, NewDrawingAction::PresetGroup { group })))
                     }
                     (D::PaperTiles, T::Option(index), Some(NewDrawingDrawerView::Paper { tiles, .. })) =>
                         action(NewDrawingAction::PickPaper { id: tiles.get(index)?.id.as_deref().map(str::to_owned) }),
@@ -591,35 +591,45 @@ impl<'a> OpenDialog<'a> {
             }
             (Self::ToolPicker(view), D::ToolChoices, T::Option(index)) => {
                 let choice = view.choices.get(index).filter(|choice| !view.disabled.contains(&choice.control))?;
-                Some(Activation::Action(customize(CustomizationAction::PickerSelect { control: choice.control, selected: !choice.selected })))
+                Some(Activation::Action(customize(CustomizationAction::PickerSelect { id: view.id, control: choice.control, selected: !choice.selected })))
             }
             (Self::ToolbarManager(view), D::Toolbars, T::Option(index)) =>
                 Some(Activation::Action(customize(CustomizationAction::SelectManagedToolbar { panel: Some(view.toolbars.get(index)?.panel) }))),
             (Self::ToolbarManager(view), D::DeleteToolbar, _) => view.delete_action.clone().map(|action| Activation::Action(customize(action))),
-            (Self::CanvasSize(view), D::Unit, _) => Some(menu(&view.unit_label, view.units.iter().map(|c| (c.unit, c.label.to_string(), true)), view.unit,
-                |unit| canvas_size(CanvasSizeAction::Unit { unit }))),
-            (Self::CanvasSize(view), D::Relative, _) => Some(Activation::Action(canvas_size(CanvasSizeAction::Relative { relative: !view.relative }))),
+            (Self::CanvasSize(view), D::Unit, _) => {
+                let id = view.id;
+                Some(menu(&view.unit_label, view.units.iter().map(|c| (c.unit, c.label.to_string(), true)), view.unit,
+                    move |unit| canvas_size(id, CanvasSizeAction::Unit { unit })))
+            }
+            (Self::CanvasSize(view), D::Relative, _) => Some(Activation::Action(canvas_size(view.id, CanvasSizeAction::Relative { relative: !view.relative }))),
             (Self::CanvasSize(view), D::Anchor, T::Option(index)) =>
-                Some(Activation::Action(canvas_size(CanvasSizeAction::Anchor { anchor: view.anchors.get(index)?.anchor }))),
-            (Self::ImageSize(view), D::Unit, _) => Some(menu(&view.unit_label, view.units.iter().map(|c| (c.unit, c.label.to_string(), true)), view.unit,
-                |unit| image_size(ImageSizeAction::Unit { unit }))),
-            (Self::ImageSize(view), D::Constrain, _) => Some(Activation::Action(image_size(ImageSizeAction::Constrain { constrain: !view.constrain }))),
-            (Self::ImageSize(view), D::Resample, _) => Some(menu(&view.resample_label,
-                view.resamples.iter().map(|c| (c.resample, c.label.to_string(), true)), view.resample,
-                |resample| image_size(ImageSizeAction::Resample { resample }))),
+                Some(Activation::Action(canvas_size(view.id, CanvasSizeAction::Anchor { anchor: view.anchors.get(index)?.anchor }))),
+            (Self::ImageSize(view), D::Unit, _) => {
+                let id = view.id;
+                Some(menu(&view.unit_label, view.units.iter().map(|c| (c.unit, c.label.to_string(), true)), view.unit,
+                    move |unit| image_size(id, ImageSizeAction::Unit { unit })))
+            }
+            (Self::ImageSize(view), D::Constrain, _) => Some(Activation::Action(image_size(view.id, ImageSizeAction::Constrain { constrain: !view.constrain }))),
+            (Self::ImageSize(view), D::Resample, _) => {
+                let id = view.id;
+                Some(menu(&view.resample_label,
+                    view.resamples.iter().map(|c| (c.resample, c.label.to_string(), true)), view.resample,
+                    move |resample| image_size(id, ImageSizeAction::Resample { resample })))
+            }
             (Self::Export(export), item, target) => export_activation(export, item, target, library),
             (Self::Properties(properties), D::PropertiesAppearance, _) =>
                 Some(Activation::Action(UiAction::RespondDocumentProperties { id: properties.id, appearance: true })),
-            (Self::PaperPicker(_), D::PaperChoices, T::Option(index)) => Some(Activation::Action(paper(PaperPickerAction::Pick { index }))),
-            (Self::PaperPicker(view), D::PaperAction(action), _) => Some(Activation::Action(paper(PaperPickerAction::Tile { index: view.selected?, action }))),
-            (Self::PaperPicker(_), D::PaperImport, _) => Some(Activation::Action(paper(PaperPickerAction::Import))),
+            (Self::PaperPicker(view), D::PaperChoices, T::Option(index)) => Some(Activation::Action(paper(PaperPickerAction::Pick { id: view.id, index }))),
+            (Self::PaperPicker(view), D::PaperAction(action), _) => Some(Activation::Action(paper(PaperPickerAction::Tile { id: view.id, index: view.selected?, action }))),
+            (Self::PaperPicker(view), D::PaperImport, _) => Some(Activation::Action(paper(PaperPickerAction::Import { id: view.id }))),
             (Self::ColorEditor(view, _), item, target) => {
-                let edit = |action| Some(Activation::Action(color(action)));
+                let id = view.id;
+                let edit = |action| Some(Activation::Action(color(id, action)));
                 let editor = &view.form.editor;
                 match (item, target) {
                     (D::ColorRecent, T::Option(index)) => edit(ColorEditorAction::Color { color: view.recent.get(index)?.color }),
                     (D::ColorSwatches, _) => edit(ColorEditorAction::ToggleSwatches),
-                    (D::ColorPick, _) => Some(Activation::Action(color_dialog(ColorEditorDialogAction::Pick))),
+                    (D::ColorPick, _) => Some(Activation::Action(color_dialog(ColorEditorDialogAction::Pick { id }))),
                     (D::ColorSheet(section), T::Option(index)) =>
                         edit(ColorEditorAction::Color { color: view.sheet.as_ref()?.sections.get(section)?.tiles.get(index)?.color }),
                     (D::ColorSheet(section), T::Activate) => {
@@ -642,9 +652,9 @@ impl<'a> OpenDialog<'a> {
             (Self::ImportPrompt(prompt @ ImportPromptView::Package { .. }), D::PackageCopy | D::PackageExport, _) => Some(Activation::Action(UiAction::ImportPrompt {
                 id: prompt.id(), action: ImportPromptAction::Package { action: if part.item == D::PackageCopy { PackageAction::CopyOriginal } else { PackageAction::ExportPreview } },
             })),
-            (Self::BrushLibrarySheet(BrushLibrarySheetView::RestoreBackup { .. }), D::LibraryRestoreMode, T::Option(index)) => {
+            (Self::BrushLibrarySheet(BrushLibrarySheetView::RestoreBackup { id, .. }), D::LibraryRestoreMode, T::Option(index)) => {
                 let mode = match index { 0 => layer_ui::RestoreBackupMode::Merge, 1 => layer_ui::RestoreBackupMode::Replace, _ => return None };
-                Some(Activation::Action(brush_library(BrushLibraryAction::SetRestoreBackupMode { mode })))
+                Some(Activation::Action(brush_library(BrushLibraryAction::SetRestoreBackupMode { id: *id, mode })))
             }
             (Self::ImportReport(view), item, target) => import_report_activation(view, item, target),
             (Self::ImportSummary(view), item, target) => import_summary_activation(view, item, target),
@@ -684,7 +694,10 @@ impl<'a> OpenDialog<'a> {
     }
 
     pub(crate) fn paste(&self, text: String) -> Option<UiAction> {
-        matches!(self, Self::ColorEditor(..)).then(|| color(ColorEditorAction::Text { text, row: None }))
+        match self {
+            Self::ColorEditor(view, _) => Some(color(view.id, ColorEditorAction::Text { text, row: None })),
+            _ => None,
+        }
     }
 
     pub(crate) fn focused_item(&self, focused: Option<accesskit::NodeId>) -> Option<(DialogItem, String)> {
@@ -729,33 +742,33 @@ impl<'a> OpenDialog<'a> {
             return view.search_results.first().filter(|_| view.showing_results).map(|result| preference(result.action.clone()));
         }
         match (self, event) {
-            (Self::ToolPicker(view), TextFieldEvent::Submitted(_)) => return view.can_confirm.then(|| customize(CustomizationAction::ConfirmTools)),
+            (Self::ToolPicker(view), TextFieldEvent::Submitted(_)) => return view.can_confirm.then(|| customize(CustomizationAction::ConfirmTools { id: view.id })),
             (Self::Export(export), TextFieldEvent::Submitted(_)) => return export.view.name_valid.then(|| export_action(export, ExportDialogAction::SavePreset)),
             (Self::NewDrawing(..), TextFieldEvent::Submitted(_)) if matches!(item, DialogItem::Name | DialogItem::PresetName) => return self.header(DialogHeaderAction::Primary, false),
             _ => {}
         }
         if let Some(action) = shortcuts::commit(item, event) { return Some(action); }
-        if let (Self::ColorEditor(..), DialogItem::ColorSearch, TextFieldEvent::Edited(text)) = (self, item, event) {
-            return Some(color(ColorEditorAction::Search { text: text.clone() }));
+        if let (Self::ColorEditor(view, _), DialogItem::ColorSearch, TextFieldEvent::Edited(text)) = (self, item, event) {
+            return Some(color(view.id, ColorEditorAction::Search { text: text.clone() }));
         }
         if let Some(action) = self.color_form().and_then(|form| form.commit(item, event)) { return Some(action); }
-        if let (Self::PaperPicker(_), DialogItem::PaperName) = (self, item) {
+        if let (Self::PaperPicker(view), DialogItem::PaperName) = (self, item) {
             return match event {
-                TextFieldEvent::Edited(text) => Some(paper(PaperPickerAction::Name { text: text.clone() })),
+                TextFieldEvent::Edited(text) => Some(paper(PaperPickerAction::Name { id: view.id, text: text.clone() })),
                 TextFieldEvent::Submitted(_) => self.header(DialogHeaderAction::Primary, false),
                 _ => None,
             };
         }
         if let Self::ToolbarPrompt(view) = self {
             return match event {
-                TextFieldEvent::Edited(text) => Some(customize(CustomizationAction::ToolbarName { name: text.clone() })),
+                TextFieldEvent::Edited(text) => Some(customize(CustomizationAction::ToolbarName { id: view.id, name: text.clone() })),
                 TextFieldEvent::Submitted(_) => self.header(DialogHeaderAction::Primary, false),
                 _ => None,
             }.filter(|_| view.name.is_some());
         }
         if let Self::PalettePrompt(view) = self {
             return match event {
-                TextFieldEvent::Edited(text) => Some(palette(PalettePromptAction::Name { text: text.clone() })),
+                TextFieldEvent::Edited(text) => Some(palette(PalettePromptAction::Name { id: view.id, text: text.clone() })),
                 TextFieldEvent::Submitted(_) => self.header(DialogHeaderAction::Primary, false),
                 _ => None,
             }.filter(|_| view.name.is_some());
@@ -763,12 +776,12 @@ impl<'a> OpenDialog<'a> {
         let TextFieldEvent::Edited(text) = event else { return None };
         let text = text.clone();
         match (self, item) {
-            (Self::NewDrawing(..), DialogItem::Name) => Some(new_drawing(NewDrawingAction::Name { text })),
-            (Self::NewDrawing(..), DialogItem::PresetSearch) => Some(new_drawing(NewDrawingAction::Search { query: text })),
-            (Self::NewDrawing(..), DialogItem::PresetName) => Some(new_drawing(NewDrawingAction::PresetName { text })),
+            (Self::NewDrawing(view, _), DialogItem::Name) => Some(new_drawing(view.id, NewDrawingAction::Name { text })),
+            (Self::NewDrawing(view, _), DialogItem::PresetSearch) => Some(new_drawing(view.id, NewDrawingAction::Search { query: text })),
+            (Self::NewDrawing(view, _), DialogItem::PresetName) => Some(new_drawing(view.id, NewDrawingAction::PresetName { text })),
             (Self::Preferences(_), DialogItem::Search) => Some(preference(PreferenceAction::Search { query: text })),
-            (Self::ToolPicker(_), DialogItem::ToolSearch) => Some(customize(CustomizationAction::PickerSearch { query: text })),
-            (Self::ToolPicker(_), DialogItem::ToolName) => Some(customize(CustomizationAction::PickerName { name: text })),
+            (Self::ToolPicker(view), DialogItem::ToolSearch) => Some(customize(CustomizationAction::PickerSearch { id: view.id, query: text })),
+            (Self::ToolPicker(view), DialogItem::ToolName) => Some(customize(CustomizationAction::PickerName { id: view.id, name: text })),
             (Self::Export(export), DialogItem::ExportPresetName) => Some(export_action(export, ExportDialogAction::Name { value: text })),
             _ => None,
         }
@@ -784,23 +797,23 @@ impl<'a> OpenDialog<'a> {
 
     pub(crate) fn number(&self, item: DialogItem, value: f64) -> Option<UiAction> {
         match (self, item) {
-            (Self::NewDrawing(..), DialogItem::Width) => Some(new_drawing(NewDrawingAction::Width { value })),
-            (Self::NewDrawing(..), DialogItem::Height) => Some(new_drawing(NewDrawingAction::Height { value })),
-            (Self::NewDrawing(..), DialogItem::Resolution) => Some(new_drawing(NewDrawingAction::Resolution { value })),
-            (Self::NewDrawing(..), DialogItem::Relief) => Some(new_drawing(NewDrawingAction::PaperRelief { value })),
+            (Self::NewDrawing(view, _), DialogItem::Width) => Some(new_drawing(view.id, NewDrawingAction::Width { value })),
+            (Self::NewDrawing(view, _), DialogItem::Height) => Some(new_drawing(view.id, NewDrawingAction::Height { value })),
+            (Self::NewDrawing(view, _), DialogItem::Resolution) => Some(new_drawing(view.id, NewDrawingAction::Resolution { value })),
+            (Self::NewDrawing(view, _), DialogItem::Relief) => Some(new_drawing(view.id, NewDrawingAction::PaperRelief { value })),
             (Self::Preferences(_), DialogItem::Preference(id)) => Some(preference(PreferenceAction::Edit { id, value: PreferenceValue::Number(value as f32) })),
-            (Self::CanvasSize(_), DialogItem::Width) => Some(canvas_size(CanvasSizeAction::Width { value })),
-            (Self::CanvasSize(_), DialogItem::Height) => Some(canvas_size(CanvasSizeAction::Height { value })),
-            (Self::ImageSize(_), DialogItem::Width) => Some(image_size(ImageSizeAction::Width { value })),
-            (Self::ImageSize(_), DialogItem::Height) => Some(image_size(ImageSizeAction::Height { value })),
-            (Self::ImageSize(_), DialogItem::Resolution) => Some(image_size(ImageSizeAction::Resolution { value })),
+            (Self::CanvasSize(view), DialogItem::Width) => Some(canvas_size(view.id, CanvasSizeAction::Width { value })),
+            (Self::CanvasSize(view), DialogItem::Height) => Some(canvas_size(view.id, CanvasSizeAction::Height { value })),
+            (Self::ImageSize(view), DialogItem::Width) => Some(image_size(view.id, ImageSizeAction::Width { value })),
+            (Self::ImageSize(view), DialogItem::Height) => Some(image_size(view.id, ImageSizeAction::Height { value })),
+            (Self::ImageSize(view), DialogItem::Resolution) => Some(image_size(view.id, ImageSizeAction::Resolution { value })),
             (Self::Export(export), DialogItem::ExportQuality) => Some(export_action(export, ExportDialogAction::Edit { action: ExportDraftAction::Quality(value as u8) })),
             (Self::Export(export), DialogItem::ExportWidth) => Some(export_action(export, ExportDialogAction::Bound { axis: 0, value: value as u32 })),
             (Self::Export(export), DialogItem::ExportHeight) => Some(export_action(export, ExportDialogAction::Bound { axis: 1, value: value as u32 })),
             (Self::Export(export), DialogItem::ExportPpi) => Some(export_action(export, ExportDialogAction::Ppi { value: value as u32 })),
-            (Self::Refine(_), DialogItem::Radius) => Some(refine(SelectionAction::ResizeRadius { radius: value as f32 })),
-            (Self::Separation(_), DialogItem::Radius) => Some(separation(FrequencySeparationAction::Radius { radius: value as f32 })),
-            (Self::Simplify(_), DialogItem::Radius) => Some(simplify(SimplifyPathsAction::Tolerance { tolerance: value as f32 })),
+            (Self::Refine(view), DialogItem::Radius) => Some(refine(SelectionAction::ResizeRadius { id: view.id, radius: value as f32 })),
+            (Self::Separation(view), DialogItem::Radius) => Some(separation(view.id, FrequencySeparationAction::Radius { radius: value as f32 })),
+            (Self::Simplify(view), DialogItem::Radius) => Some(simplify(view.id, SimplifyPathsAction::Tolerance { tolerance: value as f32 })),
             _ => None,
         }
     }
@@ -1259,19 +1272,20 @@ fn properties_form(view: &layer_ui::DocumentPropertiesView) -> Form<'_, DialogIt
 
 fn import_report_activation(view: &ImportReportView, item: DialogItem, target: FormTarget) -> Option<Activation> {
     use DialogItem as D;
+    let id = view.id;
     let act = |action| Some(Activation::Action(UiAction::ImportReport { action }));
     match (item, target) {
-        (D::ImportReportSavedImage, FormTarget::Option(0)) if view.has_saved_image_actions => act(ImportReportAction::StartCompare),
-        (D::ImportReportSavedImage, FormTarget::Option(1)) if view.has_saved_image_actions => act(ImportReportAction::UseFlattenedImage),
+        (D::ImportReportSavedImage, FormTarget::Option(0)) if view.has_saved_image_actions => act(ImportReportAction::StartCompare { id }),
+        (D::ImportReportSavedImage, FormTarget::Option(1)) if view.has_saved_image_actions => act(ImportReportAction::UseFlattenedImage { id }),
         (D::ImportReportRow(group, index), _) => {
             let row = view.sections.iter().find(|s| s.group == group)?.rows.get(index)?;
-            (!row.layers.is_empty()).then(|| Activation::Action(UiAction::ImportReport { action: ImportReportAction::ToggleRow { group, index } }))
+            (!row.layers.is_empty()).then(|| Activation::Action(UiAction::ImportReport { action: ImportReportAction::ToggleRow { id, group, index } }))
         }
         (D::ImportReportLayers(group, index), FormTarget::Option(layer_index)) => {
             let layer = view.sections.iter().find(|s| s.group == group)?.rows.get(index)?.layers.get(layer_index)?.layer?;
-            act(ImportReportAction::SelectLayer { layer })
+            act(ImportReportAction::SelectLayer { id, layer })
         }
-        (D::ImportReportClearNotes, _) if view.can_clear_notes => act(ImportReportAction::ClearNotes),
+        (D::ImportReportClearNotes, _) if view.can_clear_notes => act(ImportReportAction::ClearNotes { id }),
         _ => None,
     }
 }
@@ -1587,7 +1601,7 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, display: (f32, SdrRend
         }
         return Form { blocks };
     }
-    let form = ColorForm { view: &view.form, edit: color, dialog: true, clear: None };
+    let form = ColorForm { view: &view.form, edit: ColorFormEdit::ColorEditor(view.id), dialog: true, clear: None };
     let recent = (!view.recent.is_empty()).then(|| FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(),
         add: None, layout: SwatchLayout::Grid, editor: None });
     Form { blocks: vec![FormBlock::Panes { lead: form.lead(display), main: form.values(fields, None, recent.into_iter().collect(), copied), minimum: layer_ui::COLOR_EDITOR_PANES }] }

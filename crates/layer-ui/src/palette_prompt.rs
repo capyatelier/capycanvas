@@ -5,6 +5,7 @@ use std::sync::Arc;
 enum PromptKind { New, Rename(u64), Remove(u64) }
 
 pub(super) struct PalettePrompt {
+    pub(super) id: u32,
     kind: PromptKind,
     name: String,
 }
@@ -23,13 +24,14 @@ impl PalettePrompt {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PalettePromptAction {
     Open { request: u32 },
-    Name { text: String },
-    Confirm,
-    Cancel,
+    Name { id: u32, text: String },
+    Confirm { id: u32 },
+    Cancel { id: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PalettePromptView {
+    pub id: u32,
     pub dialog: DialogIntent,
     pub title: Arc<str>,
     pub message: String,
@@ -57,6 +59,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let remove = matches!(prompt.kind, PromptKind::Remove(_));
         Some(PalettePromptView {
+            id: prompt.id,
             dialog, title, message,
             name: (!remove).then(|| prompt.name.clone()),
             name_label: copy.palette_name,
@@ -82,21 +85,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                     PromptKind::Rename(id) => self.state.color_library.palettes.iter().find(|palette| palette.id == id).ok_or("Choose a palette")?.name.clone(),
                     _ => String::new(),
                 };
-                self.palette_prompt = Some(PalettePrompt { kind, name });
+                self.palette_prompt = Some(PalettePrompt { id: crate::next_dialog_id(), kind, name });
                 Ok(None)
             }
-            PalettePromptAction::Name { text } => {
+            PalettePromptAction::Name { text, .. } => {
                 self.palette_prompt.as_mut().ok_or("The palette prompt is not open")?.name = text;
                 Ok(None)
             }
-            PalettePromptAction::Confirm => {
+            PalettePromptAction::Confirm { .. } => {
                 let prompt = self.palette_prompt.as_ref().ok_or("The palette prompt is not open")?;
                 let action = prompt.action();
                 self.state.color_library.check(action.clone(), self.localization())?;
                 self.palette_prompt = None;
                 Ok(Some(UiAction::Color { action: ColorAction::Library { action } }))
             }
-            PalettePromptAction::Cancel => {
+            PalettePromptAction::Cancel { .. } => {
                 self.palette_prompt = None;
                 Ok(None)
             }

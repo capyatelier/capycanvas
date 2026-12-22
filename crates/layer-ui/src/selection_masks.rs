@@ -50,10 +50,15 @@ pub enum SelectionAction {
         layer: Option<u64>,
     },
     ResizeRadius {
+        id: u32,
         radius: f32,
     },
-    ApplyResize,
-    CancelResize,
+    ApplyResize {
+        id: u32,
+    },
+    CancelResize {
+        id: u32,
+    },
     NewLayer {
         parent: Option<u64>,
         save_current: bool,
@@ -689,9 +694,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         match action {
             SelectionAction::BeginRefine { kind, layer } => self.begin_refine(kind, layer)?,
-            SelectionAction::ResizeRadius { radius } => return self.set_refine_radius(radius),
-            SelectionAction::ApplyResize => self.apply_refine()?,
-            SelectionAction::CancelResize => self.cancel_refine()?,
+            SelectionAction::ResizeRadius { radius, .. } => return self.set_refine_radius(radius),
+            SelectionAction::ApplyResize { .. } => self.apply_refine()?,
+            SelectionAction::CancelResize { .. } => self.cancel_refine()?,
             SelectionAction::NewLayer {
                 parent,
                 save_current,

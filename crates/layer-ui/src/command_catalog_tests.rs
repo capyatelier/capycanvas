@@ -900,8 +900,9 @@ fn toolbar_visibility_search_projects_default_and_literal_custom_titles() {
     };
     assert!(descriptor(&session).contains("ツール"));
     session.dispatch(UiAction::Customize { action: CustomizationAction::RenameToolbar { panel: Panel::Toolbar } }).unwrap();
-    session.dispatch(UiAction::Customize { action: CustomizationAction::ToolbarName { name: "Tools 日本語 {literal}".into() } }).unwrap();
-    session.dispatch(UiAction::Customize { action: CustomizationAction::ConfirmToolbar }).unwrap();
+    let prompt_id = session.toolbar_prompt().unwrap().id;
+    session.dispatch(UiAction::Customize { action: CustomizationAction::ToolbarName { id: prompt_id, name: "Tools 日本語 {literal}".into() } }).unwrap();
+    session.dispatch(UiAction::Customize { action: CustomizationAction::ConfirmToolbar { id: prompt_id } }).unwrap();
     assert!(descriptor(&session).contains("Tools 日本語 {literal}"));
     invoke(&mut session, CommandId::UndoWorkspace);
     assert!(descriptor(&session).contains("ツール"));

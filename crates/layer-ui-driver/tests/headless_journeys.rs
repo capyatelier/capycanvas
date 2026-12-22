@@ -1233,7 +1233,8 @@ fn gallery_new_opens_the_new_drawing_dialog_where_cancel_stays_and_create_paints
     headless.pointer_click(rect_center(app.target_rect(TargetQuery::GalleryNew).unwrap()));
     assert!(settled(&|s| s.document.new_drawing.is_some() && s.gallery.screen == ScreenMode::Gallery),
         "+ New opens the New drawing dialog over the gallery");
-    app.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Cancel }).unwrap();
+    let nd_id = snapshot(&headless).document.new_drawing.as_ref().unwrap().id;
+    app.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Cancel }).unwrap();
     assert!(settled(&|s| s.document.new_drawing.is_none()));
     headless.wait_gallery_ready(timeout).unwrap();
     assert!(settled(&|s| s.gallery.screen == ScreenMode::Gallery && s.gallery.items.is_empty()), "Cancel stays in the empty gallery");
@@ -1645,9 +1646,10 @@ fn new_drawing_request_opens_the_shared_dialog_and_adopts_the_created_drawing() 
     app.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
     app.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
     assert!(settled(&|s| s.document.new_drawing.is_some()), "a New request opens the shared dialog");
+    let nd_id = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().document.new_drawing.as_ref().unwrap().id;
     for action in [NewDrawingAction::Linked { linked: false }, NewDrawingAction::Unit { unit: LengthUnit::Px }, NewDrawingAction::Width { value: 640. },
         NewDrawingAction::Height { value: 480. }, NewDrawingAction::Name { text: "Harbor".into() }, NewDrawingAction::Create] {
-        app.dispatch(UiAction::NewDrawing { action }).unwrap();
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action }).unwrap();
     }
     assert!(settled(&|s| s.host.requests.is_empty() && s.document.new_drawing.is_none() && s.document.tabs.len() == 2
         && s.document.tabs.iter().any(|tab| tab.active && (tab.width, tab.height) == (640, 480))
@@ -4528,7 +4530,8 @@ fn brush_library_pack_backup_and_sheets_journey() {
             headless.advance_frame();
             matches!(sheet_of(&snap()), Some(BrushLibrarySheetView::ExportAbr { notes, .. }) if !notes.is_empty())
         }), "{theme:?}: ExportAbr sheet did not open with loss notes");
-        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CloseSheet }).unwrap();
+        let sheet_id = sheet_of(&snap()).unwrap().id();
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CloseSheet { id: sheet_id } }).unwrap();
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
             headless.sync_shell();
@@ -4558,8 +4561,9 @@ fn brush_library_pack_backup_and_sheets_journey() {
             matches!(sheet_of(&snap()), Some(BrushLibrarySheetView::RestoreBackup { can_confirm: true, .. }))
         }), "{theme:?}: RestoreBackup sheet did not open");
 
-        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetRestoreBackupMode { mode: RestoreBackupMode::Merge } }).unwrap();
-        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ConfirmRestoreBackupSheet }).unwrap();
+        let sheet_id = sheet_of(&snap()).unwrap().id();
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetRestoreBackupMode { id: sheet_id, mode: RestoreBackupMode::Merge } }).unwrap();
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ConfirmRestoreBackupSheet { id: sheet_id } }).unwrap();
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
             headless.sync_shell();
@@ -7545,8 +7549,10 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
             headless.advance_frame();
             snapshot(&headless).document.new_drawing.is_some()
         }));
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
+        let nd_id = snapshot(&headless).document.new_drawing.as_ref().unwrap().id;
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
         app.dispatch(UiAction::NewDrawing {
+            id: nd_id,
             action: layer_ui::NewDrawingAction::PaperColorValue {
                 color: layer_core::color::RgbColor::new(
                     layer_core::color::RgbSpace::Srgb,
@@ -7556,8 +7562,8 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
             },
         })
         .unwrap();
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create }).unwrap();
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::Create }).unwrap();
         headless.wait_ready(timeout).unwrap();
         app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
         let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
@@ -7959,8 +7965,10 @@ fn pen_press_while_a_drawing_opens_lands_the_stroke_and_leaves_its_glass_alone()
             headless.advance_frame();
             snapshot(&headless).document.new_drawing.is_some()
         }));
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
+        let nd_id = snapshot(&headless).document.new_drawing.as_ref().unwrap().id;
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
         app.dispatch(UiAction::NewDrawing {
+            id: nd_id,
             action: layer_ui::NewDrawingAction::PaperColorValue {
                 color: layer_core::color::RgbColor::new(
                     layer_core::color::RgbSpace::Srgb,
@@ -7970,8 +7978,8 @@ fn pen_press_while_a_drawing_opens_lands_the_stroke_and_leaves_its_glass_alone()
             },
         })
         .unwrap();
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create }).unwrap();
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::Create }).unwrap();
         headless.wait_ready(timeout).unwrap();
         app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
         let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
@@ -8196,8 +8204,10 @@ fn glass_stays_continuous_when_panning_paper_across_window_edges_1px() {
             headless.advance_frame();
             snapshot(&headless).document.new_drawing.is_some()
         }));
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
+        let nd_id = snapshot(&headless).document.new_drawing.as_ref().unwrap().id;
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
         app.dispatch(UiAction::NewDrawing {
+            id: nd_id,
             action: layer_ui::NewDrawingAction::PaperColorValue {
                 color: layer_core::color::RgbColor::new(
                     layer_core::color::RgbSpace::Srgb,
@@ -8207,8 +8217,8 @@ fn glass_stays_continuous_when_panning_paper_across_window_edges_1px() {
             },
         })
         .unwrap();
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create }).unwrap();
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::Create }).unwrap();
         headless.wait_ready(timeout).unwrap();
         app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
         let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
@@ -8485,8 +8495,10 @@ fn zoomed_paint_open_has_no_surround_grey_seam_at_panel_borders() {
             headless.advance_frame();
             snapshot(&headless).document.new_drawing.is_some()
         }));
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
+        let nd_id = snapshot(&headless).document.new_drawing.as_ref().unwrap().id;
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
         app.dispatch(UiAction::NewDrawing {
+            id: nd_id,
             action: layer_ui::NewDrawingAction::PaperColorValue {
                 color: layer_core::color::RgbColor::new(
                     layer_core::color::RgbSpace::Srgb,
@@ -8496,8 +8508,8 @@ fn zoomed_paint_open_has_no_surround_grey_seam_at_panel_borders() {
             },
         })
         .unwrap();
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create }).unwrap();
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::Create }).unwrap();
         headless.wait_ready(timeout).unwrap();
         app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
         let layout = layer_ui::WorkspacePreset::Illustrator.layout(snapshot(&headless).settings.platform);
@@ -8719,15 +8731,17 @@ fn switcher_keeps_surround_step_and_drops_step_over_paper_in_1px_steps() {
             headless.advance_frame();
             snapshot(&headless).document.new_drawing.is_some()
         }));
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
+        let nd_id = snapshot(&headless).document.new_drawing.as_ref().unwrap().id;
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
         app.dispatch(UiAction::NewDrawing {
+            id: nd_id,
             action: layer_ui::NewDrawingAction::PaperColorValue {
                 color: layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [1.0, 1.0, 1.0, 1.0]).unwrap(),
             },
         })
         .unwrap();
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
-        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create }).unwrap();
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::Create }).unwrap();
         headless.wait_ready(timeout).unwrap();
         app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
         let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);

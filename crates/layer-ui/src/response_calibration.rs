@@ -116,6 +116,7 @@ impl FloatingFrame {
 }
 
 pub(crate) struct Calibration<R: EditableResponse> {
+    pub(crate) id: u32,
     pub(super) draft: Option<R>,
     pub(super) compiled: R::Compiled,
     pub(super) selected: Option<usize>,
@@ -125,7 +126,7 @@ pub(crate) struct Calibration<R: EditableResponse> {
 }
 
 impl<R: EditableResponse> Default for Calibration<R> {
-    fn default() -> Self { Self { draft:None, compiled:Default::default(), selected:None, epoch:0, point_drag:None, frame:FloatingFrame::default() } }
+    fn default() -> Self { Self { id: 0, draft:None, compiled:Default::default(), selected:None, epoch:0, point_drag:None, frame:FloatingFrame::default() } }
 }
 
 impl<R: EditableResponse> Calibration<R> {
@@ -138,7 +139,7 @@ impl<R: EditableResponse> Calibration<R> {
     pub fn view_as(&self,l:&Localizer,title:MessageId,less:MessageId,more:MessageId,domain:CurveDomain)->Option<PressureCalibrationView> {
         let draft=self.source()?;let points=draft.points();
         let axis=|id|CurveAxisView {label:l.text(id).to_string(),minimum:domain.axis_text(0.),maximum:domain.axis_text(1.),white:None};
-        Some(PressureCalibrationView {dialog:crate::DialogIntent::canvas_panel(false),bounds:self.frame.bounds.unwrap_or(Bounds{x:500.,y:64.,width:384.,height:360.}),placed:self.frame.bounds.is_some(),
+        Some(PressureCalibrationView {id: self.id, dialog:crate::DialogIntent::canvas_panel(false),bounds:self.frame.bounds.unwrap_or(Bounds{x:500.,y:64.,width:384.,height:360.}),placed:self.frame.bounds.is_some(),
             axis_gutter:CurveDomain::Percent.axis_text(1.),
             graph_minimum:[CurveEditorView::MINIMUM[0].max(CurveEditorView::MINIMUM[1]);2],
             title:l.text(title).to_string(),close:l.text(MessageId::COMMON_CLOSE).to_string(),firmer:l.text(less).to_string(),lighter:l.text(more).to_string(),
@@ -152,9 +153,10 @@ impl<R: EditableResponse> Calibration<R> {
     pub fn input_busy(&self) -> bool { self.point_drag.is_some() || self.frame.dragging() }
     pub fn source(&self) -> Option<&R> { self.draft.as_ref() }
     pub fn curve(&self) -> R::Compiled { self.compiled.clone() }
-    pub fn open(&mut self, current: &R) {
+    pub fn open(&mut self, id: u32, current: &R) {
         if self.draft.is_some() { return; }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.id = id;
+        self.epoch = u64::from(id);
         self.frame.bounds = None;
         self.replace_response(current);
     }

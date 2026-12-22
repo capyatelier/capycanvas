@@ -2945,8 +2945,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename })?
         } else if session.renaming_set.is_some() {
             self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CancelRenameSet })?
-        } else if session.library_sheet.is_some() {
-            self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CloseSheet })?
+        } else if let Some(sheet) = &session.library_sheet {
+            let id = sheet.id();
+            self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CloseSheet { id } })?
         } else if session.page == crate::brush_library::LibraryPage::Library
             && (matches!(session.source, crate::brush_library::LibrarySource::Search { .. })
                 || session.picker.is_some_and(|p| self.drawer_pickers.get(&p).is_some_and(|s| !s.query.is_empty())))
@@ -2962,7 +2963,8 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn escape_one(&mut self, modifiers: Modifiers) -> Result<Option<UiChange>, String> {
         if self.files.import_report.comparing {
-            let (regions, needs_present) = self.import_report_action(ImportReportAction::StopCompare)?;
+            let id = self.files.import_report.id;
+            let (regions, needs_present) = self.import_report_action(ImportReportAction::StopCompare { id })?;
             return Ok(Some(self.changed(regions, needs_present)));
         }
         if self.phone_layout().is_some() && (self.state.phone.menu || self.state.phone.sheet.is_some() || self.state.phone.hidden) {
@@ -3688,6 +3690,93 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.record_paint(before, swap && result.is_ok());
         result
     }
+    fn is_stale_dialog_action(&self, action: &UiAction) -> bool {
+        match action {
+            UiAction::CanvasSize { id, .. } => self.canvas_size.as_ref().is_none_or(|d| d.view.id != *id),
+            UiAction::ImageSize { id, .. } => self.image_size.as_ref().is_none_or(|d| d.view.id != *id),
+            UiAction::FrequencySeparation { id, .. } => self.frequency_separation.as_ref().is_none_or(|d| d.view.id != *id),
+            UiAction::SimplifyPaths { id, .. } => self.vector_simplify.as_ref().is_none_or(|d| d.view.id != *id),
+            UiAction::NewDrawing { id, .. } => self.new_drawing.as_ref().is_none_or(|d| d.id != *id),
+            UiAction::PressureCalibration { id, .. }
+            | UiAction::CurveEditor { target: CurveEditorTarget::Pressure { id }, .. } => {
+                self.pressure_calibration.source().is_none() || self.pressure_calibration.id != *id
+            }
+            UiAction::TiltCalibration { id, .. }
+            | UiAction::CurveEditor { target: CurveEditorTarget::Tilt { id }, .. } => {
+                self.tilt_calibration.editor.source().is_none() || self.tilt_calibration.editor.id != *id
+            }
+            UiAction::PalettePrompt { action } => match action {
+                PalettePromptAction::Open { .. } => false,
+                PalettePromptAction::Name { id, .. }
+                | PalettePromptAction::Confirm { id }
+                | PalettePromptAction::Cancel { id } => self.palette_prompt.as_ref().is_none_or(|p| p.id != *id),
+            },
+            UiAction::ColorEditor { action } => match action {
+                ColorEditorDialogAction::Open { .. } | ColorEditorDialogAction::OpenBrush { .. } => false,
+                ColorEditorDialogAction::Edit { id, .. }
+                | ColorEditorDialogAction::Pick { id }
+                | ColorEditorDialogAction::Apply { id }
+                | ColorEditorDialogAction::Cancel { id } => self.color_editor.as_ref().is_none_or(|d| d.id != *id),
+            },
+            UiAction::PaperPicker { action } => match action {
+                PaperPickerAction::Open { .. } => false,
+                PaperPickerAction::Pick { id, .. }
+                | PaperPickerAction::Tile { id, .. }
+                | PaperPickerAction::Name { id, .. }
+                | PaperPickerAction::Import { id }
+                | PaperPickerAction::Apply { id }
+                | PaperPickerAction::Cancel { id } => self.paper_picker.as_ref().is_none_or(|d| d.id != *id),
+            },
+            UiAction::Selection {
+                action: SelectionAction::ResizeRadius { id, .. }
+                | SelectionAction::ApplyResize { id }
+                | SelectionAction::CancelResize { id },
+            } => self.selection_masks.refine.as_ref().filter(|d| !d.applying).is_none_or(|d| d.view.id != *id),
+            UiAction::Customize { action } => match action {
+                CustomizationAction::ToolbarName { id, .. }
+                | CustomizationAction::ConfirmToolbar { id }
+                | CustomizationAction::CancelToolbar { id } => {
+                    self.state.customization.toolbar_prompt.as_ref().is_none_or(|p| p.id != *id)
+                }
+                CustomizationAction::PickerName { id, .. }
+                | CustomizationAction::PickerSearch { id, .. }
+                | CustomizationAction::PickerSelect { id, .. }
+                | CustomizationAction::ConfirmTools { id }
+                | CustomizationAction::CancelTools { id } => {
+                    self.state.customization.picker.as_ref().is_none_or(|p| p.id != *id)
+                }
+                _ => false,
+            },
+            UiAction::BrushLibrary {
+                action: BrushLibraryAction::CloseSheet { id }
+                | BrushLibraryAction::ConfirmExportAbr { id, .. }
+                | BrushLibraryAction::SetRestoreBackupMode { id, .. }
+                | BrushLibraryAction::ConfirmRestoreBackupSheet { id },
+            } => self
+                .brush_settings
+                .as_ref()
+                .and_then(|s| s.library_sheet.as_ref())
+                .is_none_or(|sheet| sheet.id() != *id),
+            UiAction::ImportReport { action } => match action {
+                ImportReportAction::Open => false,
+                ImportReportAction::DismissLayerNote { document_epoch, .. } => {
+                    *document_epoch != self.state.document_file.epoch
+                }
+                ImportReportAction::StopCompare { id } => {
+                    !self.files.import_report.comparing || self.files.import_report.id != *id
+                }
+                ImportReportAction::Close { id }
+                | ImportReportAction::ToggleRow { id, .. }
+                | ImportReportAction::SelectLayer { id, .. }
+                | ImportReportAction::StartCompare { id }
+                | ImportReportAction::UseFlattenedImage { id }
+                | ImportReportAction::ClearNotes { id } => {
+                    !self.files.import_report.open || self.files.import_report.id != *id
+                }
+            },
+            _ => false,
+        }
+    }
     fn dispatch_action(&mut self, action: UiAction) -> GateResult<UiChange> {
         if let UiAction::PenInput{device,sample}=action {
             if device.key.is_empty() || sample.is_some_and(|v|v.iter().any(|n|!n.is_finite()) || v[..7].iter().any(|n|!(*n as f32).is_finite()) || v[7]<0. || v[7]>=u64::MAX as f64 || v[8]<0. || v[8]>4. || v[8].fract()!=0.) {return Err("Invalid pen input".into());}
@@ -3706,6 +3795,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let UiAction::Control { input } = action {
             return self.dispatch_control(input);
+        }
+        if self.is_stale_dialog_action(&action) {
+            return Ok(UiChange::default());
         }
         if !action.is_host_report() {
             self.engine.complete_liquify_momentum();
@@ -3818,6 +3910,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::DragWorkspace { phase: ContactPhase::Cancel, .. }
             | UiAction::DragDivider { phase: ContactPhase::Cancel, .. }
             | UiAction::ResizeFloating { phase: ContactPhase::Cancel, .. });
+        if self.is_stale_dialog_action(&action) {
+            return Ok(UiChange::default());
+        }
         if matches!(&action, UiAction::WorkspaceManager { command } if self.is_stale_workspace_command(command)) {
             return Ok(UiChange::default());
         }
@@ -4162,6 +4257,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let preset = self.state.phone.preset;
                         cancelled |= self.close_phone_sheets_except(None);
                         self.state.customization.picker = Some(customization::ToolPicker {
+                            id: crate::next_dialog_id(),
                             destination: customization::ToolDestination::Phone { before, preset },
                             query: String::new(),
                             selected: Vec::new(),
@@ -4331,19 +4427,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::CurveEditor { target: CurveEditorTarget::Effect { layer, key }, action } => {
                 self.effect_action(action.effect(layer, &key))?; (DOCUMENT, true)
             }
-            UiAction::CurveEditor { target: CurveEditorTarget::Tilt, action } => {
+            UiAction::CurveEditor { target: CurveEditorTarget::Tilt { .. }, action } => {
                 self.tilt_curve_action(action); (TILT_CALIBRATION,false)
             }
-            UiAction::CurveEditor { target: CurveEditorTarget::Pressure, action } => {
+            UiAction::CurveEditor { target: CurveEditorTarget::Pressure { .. }, action } => {
                 self.pressure_curve_action(action); (PRESSURE_CALIBRATION, false)
             }
             UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key }, action } => {
                 self.brush_input_curve_action(key, action)?; (BRUSH, false)
             }
-            UiAction::PressureCalibration { action } => {
+            UiAction::PressureCalibration { action, .. } => {
                 save_settings = self.pressure_action(action); (PRESSURE_CALIBRATION | if save_settings { SETTINGS } else { 0 }, false)
             }
-            UiAction::TiltCalibration { action } => {
+            UiAction::TiltCalibration { action, .. } => {
                 save_settings=self.tilt_action(action); (TILT_CALIBRATION | if save_settings { SETTINGS } else { 0 }, false)
             }
             UiAction::Histogram { action } => { self.histogram_action(action)?; (HISTOGRAM, true) }
@@ -4592,7 +4688,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::Selection { action } => {
                 if matches!(
                     action,
-                    SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize | SelectionAction::CancelResize
+                    SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize { .. } | SelectionAction::CancelResize { .. }
                 ) {
                     self.require_idle()?;
                 } else {
@@ -4602,7 +4698,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.selection_action(action)?;
                 if value { (0, true) } else { (DOCUMENT | BRUSH | COMMANDS, true) }
             }
-            UiAction::CanvasSize { action } => {
+            UiAction::CanvasSize { action, .. } => {
                 if action != CanvasSizeAction::Cancel {
                     self.require_document_idle()?;
                 }
@@ -4626,12 +4722,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Some(action) => return Ok(UiChange { regions: HOST, ..UiChange::default() }.merged(self.dispatch(action)?)),
                 None => (HOST, false),
             },
-            UiAction::NewDrawing { action } => {
+            UiAction::OpenNewDrawing { screen, untitled } => {
+                let (changed, saved) = self.open_new_drawing(screen, untitled)?;
+                save_settings = saved;
+                (changed, false)
+            }
+            UiAction::NewDrawing { action, .. } => {
                 let (changed, saved) = self.new_drawing_action(action)?;
                 save_settings = saved;
                 (changed, false)
             }
-            UiAction::ImageSize { action } => {
+            UiAction::ImageSize { action, .. } => {
                 if action != ImageSizeAction::Cancel {
                     self.require_document_idle()?;
                 }
@@ -4639,7 +4740,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.image_size_action(action)?;
                 (DOCUMENT | BRUSH | COMMANDS | if apply { CAMERA } else { 0 }, apply)
             }
-            UiAction::FrequencySeparation { action } => {
+            UiAction::FrequencySeparation { action, .. } => {
                 let radius = matches!(action, FrequencySeparationAction::Radius { .. });
                 if radius {
                     self.require_idle()?;
@@ -4647,7 +4748,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.frequency_separation_action(action)?;
                 (if radius { 0 } else { DOCUMENT | BRUSH | COMMANDS }, true)
             }
-            UiAction::SimplifyPaths { action } => {
+            UiAction::SimplifyPaths { action, .. } => {
                 let tolerance = matches!(action, SimplifyPathsAction::Tolerance { .. });
                 if tolerance {
                     self.require_idle()?;
@@ -4848,18 +4949,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                     use CustomizationAction as C;
                     match &action {
                         C::Header { .. } | C::SetPanelVisible { .. } | C::AddPanel { .. } | C::RestoreBuiltinToolbar { .. }
-                        | C::DuplicateToolbar { .. } | C::DeleteToolbar { .. } | C::ConfirmToolbar | C::RemoveTool { .. }
-                        | C::ConfirmTools | C::ShowAllControls { .. } | C::SetControlVisible { .. }
+                        | C::DuplicateToolbar { .. } | C::DeleteToolbar { .. } | C::ConfirmToolbar { .. } | C::RemoveTool { .. }
+                        | C::ConfirmTools { .. } | C::ShowAllControls { .. } | C::SetControlVisible { .. }
                         | C::SetBarSettings { .. } | C::ResetBarSettings { .. } => true,
                         C::ToggleLayerDrawerProperties | C::SetSettingsBarPosition { .. } | C::ToggleHeaderDrawer { .. }
                         | C::SetToolOptionsStyle { .. } | C::SetSliderStyle { .. } | C::SetTileStyle { .. } | C::SetShowInZen { .. }
                         | C::RenameToolbar { .. } | C::ManageToolbars | C::SelectManagedToolbar { .. } | C::CloseToolbarManager
-                        | C::ToolbarName { .. } | C::CancelToolbar | C::SetTabStyle { .. } | C::SetTabHidden { .. }
+                        | C::ToolbarName { .. } | C::CancelToolbar { .. } | C::SetTabStyle { .. } | C::SetTabHidden { .. }
                         | C::ToggleToolDrawer { .. } | C::SetColumnCollapsed { .. } | C::ToggleColumnDrawer { .. }
                         | C::SetColumnDrawers { .. } | C::SetColumnAutoHide { .. } | C::ApplyColumnStack { .. }
                         | C::CloseColumn { .. } | C::CloseExpanded | C::OpenControl { .. } | C::CloseControl
                         | C::NewToolbar { .. } | C::InsertTools { .. } | C::PickerName { .. } | C::PickerSearch { .. }
-                        | C::PickerSelect { .. } | C::CancelTools => false,
+                        | C::PickerSelect { .. } | C::CancelTools { .. } => false,
                     }
                 };
                 let is_bar_settings = matches!(
@@ -7367,7 +7468,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.tilt_calibration.editor.source().is_some() {self.tilt_action(TiltCalibrationAction::Panel{action:PressureCalibrationAction::Cancel});}
                 self.state.settings_open = false;
                 self.state.preferences = PreferencesState::default();
-                self.pressure_calibration.open(&self.state.settings.pressure_curve);
+                self.pressure_calibration.open(crate::next_dialog_id(), &self.state.settings.pressure_curve);
                 self.refresh_pressure_calibration();
                 Ok((SETTINGS | PRESSURE_CALIBRATION | TILT_CALIBRATION | closed, false))
             }
@@ -9580,8 +9681,9 @@ mod tests {
         let mut s = session(Platform::Gtk);
         let old = s.panel_copy.iter().find(|(id, _)| *id == Panel::Toolbar).unwrap().1.clone();
         customize(&mut s, CustomizationAction::InsertTools { panel: Panel::Toolbar, before: None });
-        customize(&mut s, CustomizationAction::PickerSelect { control: ToolbarControl::Size { tenths: 600 }, selected: true });
-        customize(&mut s, CustomizationAction::ConfirmTools);
+        let picker_id = s.tool_picker().unwrap().id;
+        customize(&mut s, CustomizationAction::PickerSelect { id: picker_id, control: ToolbarControl::Size { tenths: 600 }, selected: true });
+        customize(&mut s, CustomizationAction::ConfirmTools { id: picker_id });
         assert_eq!(customization::panel_view(s.state(), Panel::Toolbar, &old).unwrap_err(), "The tool no longer exists");
         assert_eq!(s.panel_view(Panel::Toolbar).unwrap().tiles.last().unwrap().choice.control, ToolbarControl::Size { tenths: 600 });
         let mut workspace = s.state.workspace.clone();
@@ -9615,8 +9717,9 @@ mod tests {
                 assert_panels(&s);
             }
             customize(&mut s, CustomizationAction::InsertTools { panel: Panel::Toolbar, before: None });
-            customize(&mut s, CustomizationAction::PickerSelect { control: ToolbarControl::Size { tenths: 600 }, selected: true });
-            customize(&mut s, CustomizationAction::ConfirmTools);
+            let picker_id = s.tool_picker().unwrap().id;
+            customize(&mut s, CustomizationAction::PickerSelect { id: picker_id, control: ToolbarControl::Size { tenths: 600 }, selected: true });
+            customize(&mut s, CustomizationAction::ConfirmTools { id: picker_id });
             assert_panels(&s);
             invoke(&mut s, CommandId::UndoWorkspace);
             assert_panels(&s);
@@ -9661,8 +9764,9 @@ mod tests {
             assert_eq!(s.customization_copy.borrow().header_tools.iter().map(|(control, label)| (*control, label.as_ptr())).collect::<Vec<_>>(), retained);
         }
         customize(&mut s, CustomizationAction::RenameToolbar { panel: Panel::Toolbar });
-        customize(&mut s, CustomizationAction::ToolbarName { name: "Literal {toolbar}".into() });
-        customize(&mut s, CustomizationAction::ConfirmToolbar);
+        let prompt_id = s.toolbar_prompt().unwrap().id;
+        customize(&mut s, CustomizationAction::ToolbarName { id: prompt_id, name: "Literal {toolbar}".into() });
+        customize(&mut s, CustomizationAction::ConfirmToolbar { id: prompt_id });
         assert_eq!(s.panel_view(Panel::Toolbar).unwrap().title, "Literal {toolbar}");
         assert_eq!(s.state.document_file.title(), "Literal {document}");
         assert_eq!(s.engine.document().artwork.id, document_identity);
@@ -9721,8 +9825,9 @@ mod tests {
         customize(&mut s, CustomizationAction::SetTileStyle { panel: Panel::Toolbar, style: TileStyle::Labeled });
         assert!(!Arc::ptr_eq(&before, &s.panel_copy.iter().find(|(id, _)| *id == Panel::Toolbar).unwrap().1));
         customize(&mut s, CustomizationAction::RenameToolbar { panel: Panel::Toolbar });
-        customize(&mut s, CustomizationAction::ToolbarName { name: "Literal {toolbar}".into() });
-        customize(&mut s, CustomizationAction::ConfirmToolbar);
+        let prompt_id = s.toolbar_prompt().unwrap().id;
+        customize(&mut s, CustomizationAction::ToolbarName { id: prompt_id, name: "Literal {toolbar}".into() });
+        customize(&mut s, CustomizationAction::ConfirmToolbar { id: prompt_id });
         assert_eq!(s.panel_view(Panel::Toolbar).unwrap().title, "Literal {toolbar}");
         let before = s.panel_copy.iter().find(|(id, _)| *id == Panel::Toolbar).unwrap().1.clone();
         let mut settings = s.state.settings.clone();
@@ -9739,6 +9844,7 @@ mod tests {
         customize(&mut s, CustomizationAction::ManageToolbars);
         customize(&mut s, CustomizationAction::DeleteToolbar { panel: Panel::Toolbar });
         s.state.customization.picker = Some(customization::ToolPicker {
+            id: 1,
             destination: customization::ToolDestination::Insert { panel: Panel::Toolbar, before: None },
             query: String::new(), selected: vec![ToolbarControl::Size { tenths: 80 }], error: None,
         });
@@ -10441,9 +10547,11 @@ mod tests {
                 .action(),
             )
             .unwrap();
+            let picker_id = s.tool_picker().unwrap().id;
             for control in [ToolbarControl::Panel { panel: Panel::Sizes }, ToolbarControl::Color] {
-                customize(&mut s, CustomizationAction::PickerSelect { control, selected: true });
+                customize(&mut s, CustomizationAction::PickerSelect { id: picker_id, control, selected: true });
                 customize(&mut s, CustomizationAction::PickerSearch {
+                    id: picker_id,
                     query: "not a matching tool".into(),
                 });
             }
@@ -10458,7 +10566,7 @@ mod tests {
                 2
             );
             assert!(s.state.customization.header_editing);
-            customize(&mut s, CustomizationAction::CancelTools);
+            customize(&mut s, CustomizationAction::CancelTools { id: picker_id });
             assert_eq!(s.state.workspace.layout.header, preview);
             assert!(s.state.customization.header_editing);
             s.dispatch(
@@ -10469,10 +10577,11 @@ mod tests {
                 .action(),
             )
             .unwrap();
+            let picker_id = s.tool_picker().unwrap().id;
             for control in [ToolbarControl::Panel { panel: Panel::Sizes }, ToolbarControl::Color] {
-                customize(&mut s, CustomizationAction::PickerSelect { control, selected: true });
+                customize(&mut s, CustomizationAction::PickerSelect { id: picker_id, control, selected: true });
             }
-            customize(&mut s, CustomizationAction::ConfirmTools);
+            customize(&mut s, CustomizationAction::ConfirmTools { id: picker_id });
             assert!(s.state.customization.picker.is_none());
             assert!(s.state.customization.header_editing);
             assert_eq!(s.capture_workspace().unwrap().history, original.history);
@@ -10540,7 +10649,9 @@ mod tests {
             .action(),
         )
         .unwrap();
+        let picker_id = s.tool_picker().unwrap().id;
         customize(&mut s, CustomizationAction::PickerSelect {
+            id: picker_id,
             control: ToolbarControl::Color,
             selected: true,
         });
@@ -10555,7 +10666,7 @@ mod tests {
             .view(&s.state.workspace.layout, Platform::Gtk);
         assert!(!view.can_confirm && view.error.is_some());
         let changed = s.state.workspace.layout.header.clone();
-        customize(&mut s, CustomizationAction::ConfirmTools);
+        customize(&mut s, CustomizationAction::ConfirmTools { id: picker_id });
         assert!(
             s.state
                 .customization
@@ -10566,7 +10677,7 @@ mod tests {
                 .is_some()
         );
         assert_eq!(s.state.workspace.layout.header, changed);
-        customize(&mut s, CustomizationAction::CancelTools);
+        customize(&mut s, CustomizationAction::CancelTools { id: picker_id });
         while s.state.workspace.layout.header.entries().count() < 127 {
             s.dispatch(
                 HeaderAction::Add {
@@ -10586,8 +10697,9 @@ mod tests {
             .action(),
         )
         .unwrap();
+        let picker_id = s.tool_picker().unwrap().id;
         for control in [ToolbarControl::Color, ToolbarControl::Panel { panel: Panel::Sizes }] {
-            customize(&mut s, CustomizationAction::PickerSelect { control, selected: true });
+            customize(&mut s, CustomizationAction::PickerSelect { id: picker_id, control, selected: true });
         }
         let view = s
             .state
@@ -10597,17 +10709,18 @@ mod tests {
             .unwrap()
             .view(&s.state.workspace.layout, Platform::Gtk);
         assert!(!view.can_confirm && view.error.is_some());
-        customize(&mut s, CustomizationAction::ConfirmTools);
+        customize(&mut s, CustomizationAction::ConfirmTools { id: picker_id });
         assert_eq!(
             s.state.workspace.layout.header.entries().count(),
             127,
             "Multi-add is atomic at the capacity limit"
         );
         customize(&mut s, CustomizationAction::PickerSelect {
+            id: picker_id,
             control: ToolbarControl::Panel { panel: Panel::Sizes },
             selected: false,
         });
-        customize(&mut s, CustomizationAction::ConfirmTools);
+        customize(&mut s, CustomizationAction::ConfirmTools { id: picker_id });
         assert_eq!(s.state.workspace.layout.header.entries().count(), 128);
         assert!(s.state.customization.picker.is_none());
         s.dispatch(HeaderAction::Cancel.action()).unwrap();
@@ -14783,20 +14896,23 @@ mod tests {
                 panel: Panel::Toolbar,
             },
         );
-        let proposed = s.toolbar_prompt().unwrap().name.unwrap();
+        let prompt = s.toolbar_prompt().unwrap();
+        let prompt_id = prompt.id;
+        let proposed = prompt.name.unwrap();
         assert_eq!(proposed, "Tools Copy");
         edit(
             &mut s,
             CustomizationAction::ToolbarName {
+                id: prompt_id,
                 name: " ".into(),
             },
         );
         assert!(!s.toolbar_prompt().unwrap().can_confirm);
         let before = s.state.workspace.clone();
-        edit(&mut s, CustomizationAction::ConfirmToolbar);
+        edit(&mut s, CustomizationAction::ConfirmToolbar { id: prompt_id });
         assert_eq!(s.state.workspace, before);
-        edit(&mut s, CustomizationAction::ToolbarName { name: proposed });
-        edit(&mut s, CustomizationAction::ConfirmToolbar);
+        edit(&mut s, CustomizationAction::ToolbarName { id: prompt_id, name: proposed });
+        edit(&mut s, CustomizationAction::ConfirmToolbar { id: prompt_id });
         let copied = s.state.workspace.layout.panels.last().unwrap().clone();
         assert_eq!(
             copied.tiles().len(),
@@ -14830,13 +14946,15 @@ mod tests {
             &mut s,
             CustomizationAction::RenameToolbar { panel: copied.id },
         );
+        let rename_id = s.toolbar_prompt().unwrap().id;
         edit(
             &mut s,
             CustomizationAction::ToolbarName {
+                id: rename_id,
                 name: "Painting".into(),
             },
         );
-        edit(&mut s, CustomizationAction::ConfirmToolbar);
+        edit(&mut s, CustomizationAction::ConfirmToolbar { id: rename_id });
         assert_eq!(
             s.state.workspace.layout.panel(copied.id).unwrap().canonical_title(),
             "Painting"
@@ -14849,7 +14967,7 @@ mod tests {
         assert!(prompt.destructive && prompt.name.is_none());
         assert!(prompt.message.contains("Undo Layout Change (Ctrl+Alt+Z)"));
         let before = s.state.workspace.clone();
-        edit(&mut s, CustomizationAction::ConfirmToolbar);
+        edit(&mut s, CustomizationAction::ConfirmToolbar { id: prompt.id });
         assert!(s.state.workspace.layout.panel(copied.id).is_err());
         invoke(&mut s, CommandId::UndoWorkspace);
         assert_eq!(s.state.workspace, before);
@@ -14884,7 +15002,8 @@ mod tests {
                 panel: Panel::Toolbar,
             },
         );
-        edit(&mut s, CustomizationAction::ConfirmToolbar);
+        let dup_id = s.toolbar_prompt().unwrap().id;
+        edit(&mut s, CustomizationAction::ConfirmToolbar { id: dup_id });
         let copy = s.state.workspace.layout.panels.last().unwrap().id;
         edit(
             &mut s,
@@ -14954,12 +15073,14 @@ mod tests {
         );
         let delete = s.toolbar_manager().unwrap().delete_action.unwrap();
         edit(&mut s, delete.clone());
+        let del_id = s.toolbar_prompt().unwrap().id;
         assert!(s.toolbar_prompt().unwrap().destructive);
-        edit(&mut s, CustomizationAction::CancelToolbar);
+        edit(&mut s, CustomizationAction::CancelToolbar { id: del_id });
         assert_eq!(s.state.workspace, saved);
         assert_eq!(s.toolbar_manager().unwrap().selected, Some(copy));
         edit(&mut s, delete);
-        edit(&mut s, CustomizationAction::ConfirmToolbar);
+        let del_id = s.toolbar_prompt().unwrap().id;
+        edit(&mut s, CustomizationAction::ConfirmToolbar { id: del_id });
         assert!(s.state.workspace.layout.panel(copy).is_err());
         assert_eq!(s.toolbar_manager().unwrap().toolbars.len(), 1);
         assert!(s.toolbar_manager().unwrap().delete_action.is_none());
@@ -14973,7 +15094,8 @@ mod tests {
                 CustomizationAction::SelectManagedToolbar { panel: Some(panel) },
             );
             edit(&mut s, CustomizationAction::DeleteToolbar { panel });
-            edit(&mut s, CustomizationAction::ConfirmToolbar);
+            let id = s.toolbar_prompt().unwrap().id;
+            edit(&mut s, CustomizationAction::ConfirmToolbar { id });
         }
         let empty = s.toolbar_manager().unwrap();
         assert!(empty.toolbars.is_empty() && empty.delete_action.is_none());
@@ -20460,10 +20582,11 @@ mod tests {
     fn tile_activation_uses_live_core_commands_and_stale_drag_ids_are_rejected() {
         let mut app = session(Platform::Gtk);
         customize(&mut app, CustomizationAction::InsertTools { panel: Panel::Toolbar, before: None });
+        let picker_id = app.tool_picker().unwrap().id;
         for control in [ToolbarControl::Size { tenths: 15 }, ToolbarControl::Command { command: CommandId::ToggleTheme }] {
-            customize(&mut app, CustomizationAction::PickerSelect { control, selected: true });
+            customize(&mut app, CustomizationAction::PickerSelect { id: picker_id, control, selected: true });
         }
-        customize(&mut app, CustomizationAction::ConfirmTools);
+        customize(&mut app, CustomizationAction::ConfirmTools { id: picker_id });
         let tiles = app.state.workspace.layout.panel(Panel::Toolbar).unwrap().tiles().to_vec();
         for (index,tile) in tiles.iter().enumerate().skip(TOOLBAR_CONTROLS.len()) {
             app.dispatch(UiAction::ActivateTile { panel: Panel::Toolbar, tile: tile.id }).unwrap();
@@ -22192,8 +22315,9 @@ mod tests {
     fn pen_uses_camera_and_pressure_without_ui_updates_per_move() {
         let mut app = session(Platform::Gtk);
         customize(&mut app, CustomizationAction::InsertTools { panel: Panel::Toolbar, before: None });
-        customize(&mut app, CustomizationAction::PickerSelect { control: ToolbarControl::Command { command: CommandId::Hand }, selected: true });
-        customize(&mut app, CustomizationAction::ConfirmTools);
+        let picker_id = app.tool_picker().unwrap().id;
+        customize(&mut app, CustomizationAction::PickerSelect { id: picker_id, control: ToolbarControl::Command { command: CommandId::Hand }, selected: true });
+        customize(&mut app, CustomizationAction::ConfirmTools { id: picker_id });
         let commands = app.state.commands.clone();
         let tiles = serde_json::to_value(app.panel_view(Panel::Toolbar).unwrap()).unwrap();
         assert!(
@@ -22490,3 +22614,7 @@ mod tests {
 #[cfg(test)]
 #[path="tilt_calibration_tests.rs"]
 mod tilt_calibration_tests;
+
+#[cfg(test)]
+#[path = "stale_dialog_tests.rs"]
+mod stale_dialog_tests;

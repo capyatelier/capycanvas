@@ -81,9 +81,9 @@ fn inventory_scene(key: &str) -> Option<Scene> {
         "canvassize" => desktop(&[invoke(CommandId::CanvasSize)], None),
         "search" => desktop(&[invoke(CommandId::SearchCommands)], None),
         "managetoolbars" => desktop(&[invoke(CommandId::ManageToolbars)], None),
-        "newdrawing" => desktop(&[invoke(CommandId::NewDocument), UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }], None),
+        "newdrawing" => desktop(&[invoke(CommandId::NewDocument), UiAction::OpenNewDrawing { screen: None, untitled: 2 }], None),
         "newdrawingown" => desktop(&[UiAction::NewDocumentPreferences { action: layer_ui::NewDocumentAction::SaveSetup { name: "Studio".into(), group: layer_ui::PresetGroup::Yours, setup: layer_ui::default_setup() } },
-            invoke(CommandId::NewDocument), UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }], None),
+            invoke(CommandId::NewDocument), UiAction::OpenNewDrawing { screen: None, untitled: 2 }], None),
         "brushfull" => desktop(&[invoke(CommandId::EditBrush)], None),
         "brush" => Scene { viewport: [px(1000), px(500)], ..desktop(&[invoke(CommandId::EditBrush)], None) },
         "brushnarrow" => Scene { viewport: [px(480), px(1400)], ..desktop(&[invoke(CommandId::EditBrush)], None) },
@@ -299,7 +299,7 @@ impl LiveRig {
             let action = match answer {
                 Answer::Color => UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request } },
                 Answer::Prompt => UiAction::PalettePrompt { action: layer_ui::PalettePromptAction::Open { request } },
-                Answer::New => UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } },
+                Answer::New => UiAction::OpenNewDrawing { screen: None, untitled: 2 },
             };
             let _ = self.session.dispatch(action);
         }

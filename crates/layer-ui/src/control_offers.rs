@@ -237,8 +237,8 @@ fn action_control_key(action: &UiAction) -> ActionControlKey<'_> {
         }
         UiAction::CurveEditor { target: CurveEditorTarget::Effect { layer, key }, .. } => ActionControlKey::EffectProperty(*layer, key.as_str()),
         UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key }, .. } => ActionControlKey::BrushCurve(*key),
-        UiAction::CurveEditor { target: CurveEditorTarget::Pressure, .. } => ActionControlKey::CalibrationCurve(0),
-        UiAction::CurveEditor { target: CurveEditorTarget::Tilt, .. } => ActionControlKey::CalibrationCurve(1),
+        UiAction::CurveEditor { target: CurveEditorTarget::Pressure { .. }, .. } => ActionControlKey::CalibrationCurve(0),
+        UiAction::CurveEditor { target: CurveEditorTarget::Tilt { .. }, .. } => ActionControlKey::CalibrationCurve(1),
         _ => ActionControlKey::Other,
     }
 }

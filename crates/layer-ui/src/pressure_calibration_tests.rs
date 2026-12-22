@@ -4,10 +4,12 @@ use layer_core::PressureResponse;
 fn source(s: &UiSession<Recorder>) -> PressureResponse { s.engine.configured_pressure_curve().clone().into() }
 
 fn edit(s: &mut UiSession<Recorder>, action: CurveEditorAction) {
-    s.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Pressure, action }).unwrap();
+    let id = s.state.pressure_calibration.as_ref().map_or(0, |v| v.id);
+    s.dispatch(UiAction::CurveEditor { target: CurveEditorTarget::Pressure { id }, action }).unwrap();
 }
 fn calibration(s: &mut UiSession<Recorder>, action: PressureCalibrationAction) {
-    s.dispatch(UiAction::PressureCalibration { action }).unwrap();
+    let id = s.state.pressure_calibration.as_ref().map_or(0, |v| v.id);
+    s.dispatch(UiAction::PressureCalibration { id, action }).unwrap();
 }
 
 #[test]
@@ -108,8 +110,13 @@ fn response_utilities_open_inside_the_clear_canvas_after_native_measurement() {
     for command in [CommandId::PenPressure,CommandId::PenTilt] {
         let mut s=session(Platform::Gtk);
         let dispatch=|s:&mut UiSession<Recorder>,action| {
-            s.dispatch(if command==CommandId::PenTilt {UiAction::TiltCalibration{action:TiltCalibrationAction::Panel{action}}}
-                else {UiAction::PressureCalibration{action}}).unwrap();
+            s.dispatch(if command==CommandId::PenTilt {
+                let id=s.state.tilt_calibration.as_ref().map_or(0,|v| v.panel.id);
+                UiAction::TiltCalibration{id,action:TiltCalibrationAction::Panel{action}}
+            } else {
+                let id=s.state.pressure_calibration.as_ref().map_or(0,|v| v.id);
+                UiAction::PressureCalibration{id,action}
+            }).unwrap();
         };
         let bounds=|s:&UiSession<Recorder>| if command==CommandId::PenTilt {s.state.tilt_calibration.as_ref().unwrap().panel.bounds}
             else {s.state.pressure_calibration.as_ref().unwrap().bounds};
@@ -139,8 +146,13 @@ fn response_utilities_never_cover_native_caption_buttons() {
             let mut s=session(Platform::Windows);
             s.dispatch(UiAction::MeasureTitlebar{insets}).unwrap();
             let dispatch=|s:&mut UiSession<Recorder>,action| {
-                s.dispatch(if command==CommandId::PenTilt {UiAction::TiltCalibration{action:TiltCalibrationAction::Panel{action}}}
-                    else {UiAction::PressureCalibration{action}}).unwrap();
+                s.dispatch(if command==CommandId::PenTilt {
+                    let id=s.state.tilt_calibration.as_ref().map_or(0,|v| v.panel.id);
+                    UiAction::TiltCalibration{id,action:TiltCalibrationAction::Panel{action}}
+                } else {
+                    let id=s.state.pressure_calibration.as_ref().map_or(0,|v| v.id);
+                    UiAction::PressureCalibration{id,action}
+                }).unwrap();
             };
             let bounds=|s:&UiSession<Recorder>| if command==CommandId::PenTilt {s.state.tilt_calibration.as_ref().unwrap().panel.bounds}
                 else {s.state.pressure_calibration.as_ref().unwrap().bounds};

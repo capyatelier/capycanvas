@@ -971,7 +971,8 @@ fn duplicated_slot_toolbars_copy_memory_and_pinned_tools_stay_single_choices() {
     s.dispatch(slot_choice(&s, anchor, airbrush)).unwrap();
     invoke(&mut s, CommandId::Eraser);
     customize(&mut s, CustomizationAction::DuplicateToolbar { panel });
-    customize(&mut s, CustomizationAction::ConfirmToolbar);
+    let prompt_id = s.toolbar_prompt().unwrap().id;
+    customize(&mut s, CustomizationAction::ConfirmToolbar { id: prompt_id });
     let duplicate = s.state().workspace.layout.panels.last().unwrap();
     assert_ne!(duplicate.id, panel);
     let copy = DrawerAnchor::Tile { panel: duplicate.id, tile: duplicate.tiles()[0].id };
@@ -984,10 +985,12 @@ fn duplicated_slot_toolbars_copy_memory_and_pinned_tools_stay_single_choices() {
     assert_eq!(selected_slot_variant(&s, copy), pencil);
     let pinned_control = ToolbarControl::Brush { id: Tool::Airbrush.default_preset() };
     customize(&mut s, CustomizationAction::InsertTools { panel, before: None });
+    let picker_id = s.tool_picker().unwrap().id;
     customize(&mut s, CustomizationAction::PickerSelect {
+        id: picker_id,
         control: pinned_control, selected: true,
     });
-    customize(&mut s, CustomizationAction::ConfirmTools);
+    customize(&mut s, CustomizationAction::ConfirmTools { id: picker_id });
     let pinned = s.state().workspace.layout.panel(panel).unwrap().tiles().iter().find(|tile|
         tile.control == pinned_control).unwrap().id;
     let pinned_view = s.panel_view(panel).unwrap().tiles.into_iter().find(|tile| tile.id == Some(pinned)).unwrap();

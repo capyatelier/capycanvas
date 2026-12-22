@@ -17,8 +17,8 @@ impl CurveEditorView {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CurveEditorTarget {
     Effect { layer: u64, key: String },
-    Pressure,
-    Tilt,
+    Pressure { id: u32 },
+    Tilt { id: u32 },
     BrushInput { key: crate::BrushCurveKey },
 }
 

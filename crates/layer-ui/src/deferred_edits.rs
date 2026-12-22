@@ -77,7 +77,7 @@ fn detaches_live_edit(action: &UiAction, live_enabled: bool) -> bool {
             action: BrushLibraryAction::OpenBrush { .. }
                 | BrushLibraryAction::OpenEraserBrush { .. }
                 | BrushLibraryAction::DeleteSet { .. }
-                | BrushLibraryAction::ConfirmRestoreBackupSheet
+                | BrushLibraryAction::ConfirmRestoreBackupSheet { .. }
                 | BrushLibraryAction::CommitRestoreBackup { .. },
         } => true,
         UiAction::BrushSettings {
@@ -188,17 +188,17 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
         },
         UiAction::Selection { action } => match action {
             SelectionAction::BeginRefine { .. } | SelectionAction::LoadLayer { .. } | SelectionAction::LoadThumbnail { .. } => Some(Reads),
-            SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize | SelectionAction::CancelResize | SelectionAction::NewLayer { .. }
+            SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize { .. } | SelectionAction::CancelResize { .. } | SelectionAction::NewLayer { .. }
                 | SelectionAction::LoadCoverage { .. } | SelectionAction::ReplaceLayer { .. } | SelectionAction::InvertLayer { .. }
                 | SelectionAction::ClearLayer { .. } | SelectionAction::FillLayer { .. } => None,
         },
-        UiAction::CanvasSize { action } => matches!(action, CanvasSizeAction::Apply).then_some(Writes),
-        UiAction::ImageSize { action } => matches!(action, ImageSizeAction::Apply).then_some(Writes),
-        UiAction::FrequencySeparation { action } => matches!(action, FrequencySeparationAction::Apply).then_some(Reads),
-        UiAction::SimplifyPaths { action } => matches!(action, SimplifyPathsAction::Apply).then_some(Writes),
+        UiAction::CanvasSize { action, .. } => matches!(action, CanvasSizeAction::Apply).then_some(Writes),
+        UiAction::ImageSize { action, .. } => matches!(action, ImageSizeAction::Apply).then_some(Writes),
+        UiAction::FrequencySeparation { action, .. } => matches!(action, FrequencySeparationAction::Apply).then_some(Reads),
+        UiAction::SimplifyPaths { action, .. } => matches!(action, SimplifyPathsAction::Apply).then_some(Writes),
         UiAction::ChooseSnappedShape { .. } => Some(Writes),
         UiAction::Tonal { .. } => Some(Reads),
-        UiAction::ImportReport { action } => matches!(action, ImportReportAction::UseFlattenedImage).then_some(Writes),
+        UiAction::ImportReport { action } => matches!(action, ImportReportAction::UseFlattenedImage { .. }).then_some(Writes),
         _ => None,
     }
 }

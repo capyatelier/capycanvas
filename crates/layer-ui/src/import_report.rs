@@ -78,20 +78,33 @@ pub fn localize_psd_error(error: String, l: &Localizer) -> String {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ImportReportAction {
     Open,
-    Close,
+    Close {
+        id: u32,
+    },
     ToggleRow {
+        id: u32,
         group: ImportReportGroup,
         index: usize,
     },
     SelectLayer {
+        id: u32,
         layer: u64,
     },
-    StartCompare,
-    StopCompare,
-    UseFlattenedImage,
-    ClearNotes,
+    StartCompare {
+        id: u32,
+    },
+    StopCompare {
+        id: u32,
+    },
+    UseFlattenedImage {
+        id: u32,
+    },
+    ClearNotes {
+        id: u32,
+    },
     DismissLayerNote {
         layer: u64,
+        document_epoch: u64,
     },
 }
 
@@ -132,12 +145,14 @@ pub struct ImportReportSectionView {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ImportCompareBarView {
+    pub id: u32,
     pub label: Arc<str>,
     pub back_label: Arc<str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ImportReportView {
+    pub id: u32,
     pub dialog: DialogIntent,
     pub title: Arc<str>,
     pub subtitle: String,
@@ -156,6 +171,7 @@ pub struct ImportReportView {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ImportReportState {
+    pub id: u32,
     pub open: bool,
     pub comparing: bool,
     pub expanded: BTreeSet<(ImportReportGroup, usize)>,
@@ -168,6 +184,7 @@ impl ImportReportState {
     }
 
     pub fn open_sheet(&mut self, report: &ImportReportRecord) {
+        self.id = crate::next_dialog_id();
         self.open = true;
         self.comparing = false;
         if !self.initialized_expanded {
@@ -971,6 +988,7 @@ pub(crate) fn build_import_report_view(
         l.text(MessageId::DOCUMENTS_IMPORT_REPORT_TITLE)
     };
     ImportReportView {
+        id: state.id,
         dialog: DialogIntent::editor(Some(DialogPrimary::Close)),
         title,
         subtitle,
@@ -993,6 +1011,7 @@ pub(crate) fn build_import_compare_bar(
     l: &Localizer,
 ) -> Option<ImportCompareBarView> {
     state.comparing.then(|| ImportCompareBarView {
+        id: state.id,
         label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_COMPARING),
         back_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_BACK),
     })
@@ -1122,9 +1141,11 @@ mod tests {
             .clone();
         assert_eq!(shadow_layer.import_note_label.as_deref(), Some("Import notes"));
 
+        let report_id = session.import_report_view().unwrap().id;
         let c = session
             .dispatch(UiAction::ImportReport {
                 action: ImportReportAction::ToggleRow {
+                    id: report_id,
                     group: ImportReportGroup::NotImported,
                     index: 0,
                 },
@@ -1135,7 +1156,7 @@ mod tests {
 
         let c = session
             .dispatch(UiAction::ImportReport {
-                action: ImportReportAction::StartCompare,
+                action: ImportReportAction::StartCompare { id: report_id },
             })
             .unwrap();
         assert_ne!(c.regions, 0);
@@ -1158,25 +1179,26 @@ mod tests {
         assert!(session.import_compare_bar().is_none());
         assert!(session.import_report_view().is_some());
 
+        let report_id = session.import_report_view().unwrap().id;
         let c = session
             .dispatch(UiAction::ImportReport {
-                action: ImportReportAction::StartCompare,
+                action: ImportReportAction::StartCompare { id: report_id },
             })
             .unwrap();
         assert!(c.canvas_wake);
-        assert!(session.import_compare_bar().is_some());
+        let compare_id = session.import_compare_bar().unwrap().id;
         let c = session
             .dispatch(UiAction::ImportReport {
-                action: ImportReportAction::StopCompare,
+                action: ImportReportAction::StopCompare { id: compare_id },
             })
             .unwrap();
         assert!(c.canvas_wake);
         assert!(session.import_compare_bar().is_none());
-        assert!(session.import_report_view().is_some());
+        let report_id = session.import_report_view().unwrap().id;
 
         let c = session
             .dispatch(UiAction::ImportReport {
-                action: ImportReportAction::SelectLayer { layer: shadow_layer.id },
+                action: ImportReportAction::SelectLayer { id: report_id, layer: shadow_layer.id },
             })
             .unwrap();
         assert_ne!(c.regions, 0);
@@ -1188,9 +1210,10 @@ mod tests {
         assert!(props.disclosure.import_note_warning);
         assert_eq!(props.disclosure.summary, note.summary);
 
+        let doc_epoch = session.state().document_file.epoch;
         let c = session
             .dispatch(UiAction::ImportReport {
-                action: ImportReportAction::DismissLayerNote { layer: shadow_layer.id },
+                action: ImportReportAction::DismissLayerNote { layer: shadow_layer.id, document_epoch: doc_epoch },
             })
             .unwrap();
         assert_ne!(c.regions, 0);
@@ -1207,9 +1230,10 @@ mod tests {
 
         let c = session.dispatch(UiAction::Invoke { command: CommandId::ImportReport }).unwrap();
         assert_ne!(c.regions, 0);
+        let report_id = session.import_report_view().unwrap().id;
         assert!(session.import_report_view().unwrap().can_clear_notes);
         let c = session
-            .dispatch(UiAction::ImportReport { action: ImportReportAction::ClearNotes })
+            .dispatch(UiAction::ImportReport { action: ImportReportAction::ClearNotes { id: report_id } })
             .unwrap();
         assert_ne!(c.regions, 0);
         assert!(!session.import_report_view().unwrap().can_clear_notes);
@@ -1219,7 +1243,7 @@ mod tests {
         let layers_before = session.state().layers.len();
         assert!(layers_before >= 3);
         let c = session
-            .dispatch(UiAction::ImportReport { action: ImportReportAction::UseFlattenedImage })
+            .dispatch(UiAction::ImportReport { action: ImportReportAction::UseFlattenedImage { id: report_id } })
             .unwrap();
         assert_ne!(c.regions, 0);
         assert!(session.import_report_view().is_none());
@@ -1241,12 +1265,12 @@ mod tests {
         assert!(clean_report.sections.is_empty());
         assert!(clean_report.has_saved_image_actions);
         let c = clean
-            .dispatch(UiAction::ImportReport { action: ImportReportAction::StartCompare })
+            .dispatch(UiAction::ImportReport { action: ImportReportAction::StartCompare { id: clean_report.id } })
             .unwrap();
         assert!(c.canvas_wake);
-        assert!(clean.import_compare_bar().is_some());
+        let clean_cmp_id = clean.import_compare_bar().unwrap().id;
         let c = clean
-            .dispatch(UiAction::ImportReport { action: ImportReportAction::StopCompare })
+            .dispatch(UiAction::ImportReport { action: ImportReportAction::StopCompare { id: clean_cmp_id } })
             .unwrap();
         assert!(c.canvas_wake);
         assert!(clean.import_report_view().is_some());

@@ -312,7 +312,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             action if super::held_actions::selects_tool(action) => true,
             UiAction::Invoke { command } => self.command_flags(*command).0 && (super::command_catalog::document_action(*command)
                 || matches!(command, CommandId::SaveDocument | CommandId::SaveDocumentAs | CommandId::CloseDocument | CommandId::QuickMask | CommandId::NewSelectionLayer | CommandId::MaskSelection)),
-            UiAction::Selection { action } => !matches!(action, SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize | SelectionAction::CancelResize),
+            UiAction::Selection { action } => !matches!(action, SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize { .. } | SelectionAction::CancelResize { .. }),
             UiAction::FileDrop { .. } | UiAction::CanvasSize { .. } | UiAction::ImageSize { .. } => true,
             UiAction::SelectLayer { .. } | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. } => self.operation.transforming() || self.objects.placing() || self.vector_paths.drafting(),
             UiAction::Layer { action } => (self.operation.transforming() || self.objects.placing() || self.vector_paths.drafting()) && matches!(action, LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow

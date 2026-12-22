@@ -12,9 +12,24 @@ use crate::panels::CopyTarget;
 use super::{Activation, DialogItem, cell, cells, menu};
 
 #[derive(Clone, Copy)]
+pub(super) enum ColorFormEdit {
+    ColorEditor(u32),
+    NewDrawing(u32),
+}
+
+impl ColorFormEdit {
+    fn action(self, action: ColorEditorAction) -> UiAction {
+        match self {
+            Self::ColorEditor(id) => UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { id, action } },
+            Self::NewDrawing(id) => UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Color { action } },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct ColorForm<'a> {
     pub(super) view: &'a ColorEditorFormView,
-    pub(super) edit: fn(ColorEditorAction) -> UiAction,
+    pub(super) edit: ColorFormEdit,
     pub(super) dialog: bool,
     pub(super) clear: Option<&'a str>,
 }
@@ -96,14 +111,15 @@ impl<'a> ColorForm<'a> {
     pub(super) fn activate(&self, item: DialogItem, part: FormTarget) -> Option<Activation> {
         use DialogItem as D;
         let editor = &self.view.editor;
-        let edit = |action| Some(Activation::Action((self.edit)(action)));
+        let edit = |action| Some(Activation::Action(self.edit.action(action)));
         match (item, part) {
             (D::ColorShapes, FormTarget::Option(index)) => edit(ColorEditorAction::Wheel { action: ColorAction::Shape { shape: editor.shapes.get(index)?.shape } }),
             (D::ColorPair, FormTarget::Option(0)) if self.dialog => edit(ColorEditorAction::Revert),
             (D::ColorForm(row), _) => {
                 let shown = editor.rows.get(row)?;
+                let target = self.edit;
                 Some(menu(&self.view.copy.format, shown.forms.iter().map(|choice| (choice.form, choice.label.to_string(), true)), shown.form,
-                    |form| (self.edit)(ColorEditorAction::Form { row, form })))
+                    move |form| target.action(ColorEditorAction::Form { row, form })))
             }
             (D::ColorHex, FormTarget::Activate) => Some(Activation::Copy { text: editor.hex.clone(), target: CopyTarget::ColorHex }),
             (D::ColorValues(row), FormTarget::Activate) => Some(Activation::Copy { text: editor.rows.get(row)?.copy.clone(), target: CopyTarget::ColorValues(row) }),
@@ -112,16 +128,16 @@ impl<'a> ColorForm<'a> {
     }
 
     pub(super) fn scrub(&self, item: DialogItem, pixels: f32, modifiers: KeyModifiers) -> Option<UiAction> {
-        Some((self.edit)(ColorEditorAction::Scrub { target: target(item)?, pixels, speed: speed(modifiers) }))
+        Some(self.edit.action(ColorEditorAction::Scrub { target: target(item)?, pixels, speed: speed(modifiers) }))
     }
 
     pub(super) fn end_scrub(&self, item: DialogItem, cancel: bool) -> Option<UiAction> {
         target(item)?;
-        Some((self.edit)(ColorEditorAction::EndScrub { cancel }))
+        Some(self.edit.action(ColorEditorAction::EndScrub { cancel }))
     }
 
     pub(super) fn step(&self, item: DialogItem, steps: f32, modifiers: KeyModifiers) -> Option<UiAction> {
-        Some((self.edit)(ColorEditorAction::Step { target: target(item)?, steps, speed: speed(modifiers) }))
+        Some(self.edit.action(ColorEditorAction::Step { target: target(item)?, steps, speed: speed(modifiers) }))
     }
 
     pub(super) fn owns_surface_point(&self, item: DialogItem, rect: Rect, point: [f32; 2]) -> bool {
@@ -135,7 +151,7 @@ impl<'a> ColorForm<'a> {
         let DialogItem::ColorWheel = item else { return None };
         let stage = ColorPanelStage::bare(rect, self.view.hdr_range.is_some())?;
         let action = stage.contact(&self.view.picker, self.view.hdr_range, start)?.action(point)?;
-        Some((self.edit)(ColorEditorAction::Wheel { action }))
+        Some(self.edit.action(ColorEditorAction::Wheel { action }))
     }
 
     pub(super) fn commit(&self, item: DialogItem, event: &TextFieldEvent) -> Option<UiAction> {
@@ -149,7 +165,7 @@ impl<'a> ColorForm<'a> {
         };
         if text.trim() == current { return None; }
         let text = text.clone();
-        Some((self.edit)(match item {
+        Some(self.edit.action(match item {
             DialogItem::ColorHex => ColorEditorAction::Text { text, row: None },
             DialogItem::ColorValue(row, index) => ColorEditorAction::Value { row, index, text },
             _ => ColorEditorAction::Intensity { text },

@@ -420,12 +420,14 @@ fn phone_sheets_exclusivity_filter_footer_paint_more_and_insert_tools_preview() 
     h.apply([UiAction::Invoke { command: CommandId::PenPressure }]);
     assert!(!h.touch(41, PointerPhase::Down, canvas_pt, 2).consumed);
     let _ = h.touch(41, PointerPhase::Up, canvas_pt, 10);
-    h.apply([UiAction::PressureCalibration { action: layer_ui::PressureCalibrationAction::Cancel }]);
+    let p_id = h.snap.pressure_calibration.as_ref().as_ref().unwrap().id;
+    h.apply([UiAction::PressureCalibration { id: p_id, action: layer_ui::PressureCalibrationAction::Cancel }]);
 
     h.apply([UiAction::Invoke { command: CommandId::FrequencySeparation }]);
     assert!(!h.touch(42, PointerPhase::Down, canvas_pt, 2).consumed);
     let _ = h.touch(42, PointerPhase::Up, canvas_pt, 10);
-    h.apply([UiAction::FrequencySeparation { action: layer_ui::FrequencySeparationAction::Cancel }]);
+    let fs_id = h.snap.document.layer_tools.frequency_separation.as_ref().unwrap().id;
+    h.apply([UiAction::FrequencySeparation { id: fs_id, action: layer_ui::FrequencySeparationAction::Cancel }]);
 
     h.apply([UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: "gaussian_blur".into() } }]);
     assert!(h.snap.bar_view(CanvasBarSlot::Settings).is_some_and(|b| b.key.as_deref().is_some_and(|k| k.starts_with("filter/"))));
@@ -442,7 +444,8 @@ fn phone_sheets_exclusivity_filter_footer_paint_more_and_insert_tools_preview() 
     assert!(h.snap.tool_picker.as_deref().is_some_and(|tp| tp.phone_preview.is_some()));
     let picker_frame = h.frame();
     assert!(!picker_frame.scene.display_list.commands.is_empty());
-    h.apply([UiAction::Customize { action: CustomizationAction::CancelTools }]);
+    let picker_id = h.snap.tool_picker.as_ref().unwrap().id;
+    h.apply([UiAction::Customize { action: CustomizationAction::CancelTools { id: picker_id } }]);
 
     h.host.set_workspace_close_recovery(true);
     let _ = h.frame();
@@ -8160,7 +8163,8 @@ fn group4_stale_phone_grid_context_menu_remove_and_insert_across_workspace_switc
     let fresh_insert = click_menu_item(&mut h, "Insert", 42);
     h.apply(fresh_insert);
     assert!(h.session.state().customization.picker.is_some(), "fresh InsertTools on Ink opens Tool Picker");
-    h.apply([UiAction::Customize { action: CustomizationAction::CancelTools }]);
+    let picker_id = h.snap.tool_picker.as_ref().unwrap().id;
+    h.apply([UiAction::Customize { action: CustomizationAction::CancelTools { id: picker_id } }]);
     let fresh_remove = click_menu_item(&mut h, "Remove", 43);
     h.apply(fresh_remove);
     assert!(!h.session.state().effective_phone_grid().tiles.iter().any(|t| t.id == tile_id), "fresh RemoveTool on Ink removes tile");

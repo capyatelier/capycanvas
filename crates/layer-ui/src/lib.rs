@@ -1878,6 +1878,17 @@ impl UiState {
     }
 }
 
+static NEXT_DIALOG_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+pub(crate) fn next_dialog_id() -> u32 {
+    let id = NEXT_DIALOG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if id == 0 {
+        NEXT_DIALOG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    } else {
+        id
+    }
+}
+
 /// The same payload works for buttons, menus, shortcuts, and accessibility.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1913,22 +1924,23 @@ pub enum UiAction {
     GradientColorValue { target: GradientColorTarget, color: layer_core::color::RgbColor },
     PaletteCommand { request: u64, command: PaletteCommand },
     CurveEditor { target: CurveEditorTarget, action: CurveEditorAction },
-    PressureCalibration { action: PressureCalibrationAction },
-    TiltCalibration { action: TiltCalibrationAction },
+    PressureCalibration { id: u32, action: PressureCalibrationAction },
+    TiltCalibration { id: u32, action: TiltCalibrationAction },
     PenInput { device: PenDeviceInfo, sample: Option<[f64;9]> },
     ChooseToolVariant { anchor: DrawerAnchor, variant: ToolVariant },
     Histogram { action: HistogramAction },
     PrintProof { document_epoch: u64, drawing: Option<String>, edit: proof_panel::PrintProofEdit },
     CommandSearch { action: CommandSearchAction },
     Selection { action: SelectionAction },
-    CanvasSize { action: CanvasSizeAction },
-    ImageSize { action: ImageSizeAction },
-    NewDrawing { action: NewDrawingAction },
+    CanvasSize { id: u32, action: CanvasSizeAction },
+    ImageSize { id: u32, action: ImageSizeAction },
+    OpenNewDrawing { #[serde(default)] screen: Option<ScreenInfo>, untitled: u64 },
+    NewDrawing { id: u32, action: NewDrawingAction },
     ColorEditor { action: ColorEditorDialogAction },
     PalettePrompt { action: PalettePromptAction },
     PaperPicker { action: PaperPickerAction },
-    FrequencySeparation { action: FrequencySeparationAction },
-    SimplifyPaths { action: SimplifyPathsAction },
+    FrequencySeparation { id: u32, action: FrequencySeparationAction },
+    SimplifyPaths { id: u32, action: SimplifyPathsAction },
     ChooseSnappedShape { index: usize },
     Tonal { action: TonalAction },
     TransformReference { reference: CanvasAnchor },
@@ -2310,7 +2322,7 @@ impl UiAction {
             | Self::GradientColorMenu { .. } | Self::GradientColorValue { .. } | Self::PaletteCommand { .. }
             | Self::PressureCalibration { .. } | Self::TiltCalibration { .. } | Self::PenInput { .. }
             | Self::ChooseToolVariant { .. } | Self::Histogram { .. } | Self::PrintProof { .. } | Self::CommandSearch { .. }
-            | Self::Selection { .. } | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::NewDrawing { .. }
+            | Self::Selection { .. } | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::OpenNewDrawing { .. } | Self::NewDrawing { .. }
             | Self::ColorEditor { .. } | Self::PalettePrompt { .. } | Self::PaperPicker { .. }
             | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::ChooseSnappedShape { .. }
             | Self::Tonal { .. } | Self::TransformReference { .. } | Self::ActivateHeaderItem { .. }
@@ -2377,8 +2389,8 @@ impl UiAction {
             | Self::GradientColorMenu { .. } | Self::GradientColorValue { .. } | Self::PaletteCommand { .. } | Self::ShowClippedColors { .. } | Self::SetColor { .. } | Self::Layer { .. }
             | Self::SelectLayer { .. } | Self::SetLayerVisibility { .. } | Self::SetLayerOpacity { id: None, .. } | Self::LayerContextMenu { .. } | Self::LayerDropPreview { .. }
             | Self::LayerGesture { .. } | Self::Selection { .. } | Self::BrushLibrary { .. } | Self::FilterPicker { .. } | Self::Histogram { .. } | Self::PrintProof { .. }
-            | Self::CommandSearch { .. } | Self::PressureCalibration { .. } | Self::TiltCalibration { .. } | Self::CurveEditor { target: CurveEditorTarget::Pressure | CurveEditorTarget::Tilt, .. }
-            | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::NewDrawing { .. } | Self::NewDocumentPreferences { .. } | Self::ColorEditor { .. } | Self::PalettePrompt { .. }
+            | Self::CommandSearch { .. } | Self::PressureCalibration { .. } | Self::TiltCalibration { .. } | Self::CurveEditor { target: CurveEditorTarget::Pressure { .. } | CurveEditorTarget::Tilt { .. }, .. }
+            | Self::CanvasSize { .. } | Self::ImageSize { .. } | Self::OpenNewDrawing { .. } | Self::NewDrawing { .. } | Self::NewDocumentPreferences { .. } | Self::ColorEditor { .. } | Self::PalettePrompt { .. }
             | Self::PaperPicker { .. } | Self::FrequencySeparation { .. } | Self::SimplifyPaths { .. } | Self::OpenSettings { .. } | Self::Preferences { .. } | Self::CloseSettings
             | Self::ExportDialog { .. } | Self::RespondExportDialog { .. } | Self::RespondDocumentProperties { .. } | Self::ImportReport { .. } | Self::ImportPrompt { .. }
             | Self::SourceDialog { .. } | Self::ColorChangeDialog { .. } | Self::SavedProfile { .. } => true,

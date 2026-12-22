@@ -11521,8 +11521,8 @@ mod tests {
         assert_eq!(p3_doc.composition().color.space, RgbSpace::DisplayP3);
         assert_eq!(p3_doc.scene().order().len(), 3);
         assert_eq!(p3_doc.working.occurrence, Some(p3_doc.scene().order()[2]));
-        assert!(owner.session().import_report_view().is_some());
-        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+        let report_id = owner.session().import_report_view().unwrap().id;
+        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close { id: report_id } });
         assert!(settle_until(&mut owner, |o| o.session().import_report_view().is_none()), "close Ask report");
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::Import });
@@ -11613,7 +11613,8 @@ mod tests {
         assert_eq!(opened_gallery_doc.working.occurrence, Some(opened_gallery_doc.scene().order()[2]));
 
         let gallery_tab = owner.runtime().drawing_tabs.selected();
-        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+        let report_id = owner.session().import_report_view().unwrap().id;
+        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close { id: report_id } });
         owner.send(OwnerMsg::CloseDrawingTab(gallery_tab.to_string()));
         assert!(
             settle_until(&mut owner, |o| !o.runtime().drawing_tabs.order().contains(&gallery_tab)),
@@ -11747,7 +11748,7 @@ mod tests {
             let report = owner.session().import_report_view().expect("import report");
             assert_eq!(report.subtitle, file_name);
             assert_eq!(report.sections[0].rows[0].title, "Animation timing");
-            owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+            owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close { id: report.id } });
 
             let layers_before = owner.session().state().layers.len();
             owner.dispatch(UiAction::Invoke { command: CommandId::ImportImage });
@@ -12656,7 +12657,8 @@ mod tests {
         owner.turn();
         owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::NewDocument });
         owner.turn();
-        owner.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+        let nd_id = owner.session().new_drawing_view().unwrap().id;
+        owner.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::Create });
         for _ in 0..8 {
             owner.turn();
             if owner.runtime().drawing_tabs.order().len() == 2 {

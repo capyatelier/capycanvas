@@ -16,6 +16,7 @@ pub enum PressureCalibrationAction {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PressureCalibrationView {
+    pub id: u32,
     pub dialog: crate::DialogIntent,
     pub bounds: Bounds,
     pub placed: bool,

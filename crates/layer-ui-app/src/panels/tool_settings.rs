@@ -2660,9 +2660,10 @@ mod tests {
         }).expect("gradient color request for stop 1");
         let picked = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.15, 0.75, 0.35, 1.0]).unwrap();
         s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request: req_id } }).unwrap();
-        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Color { color: picked } } }).unwrap();
+        let ce_id = s.color_editor_view().unwrap().id;
+        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { id: ce_id, action: layer_ui::ColorEditorAction::Color { color: picked } } }).unwrap();
         let expected_color = s.color_editor_view().unwrap().form.editor.value;
-        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Apply }).unwrap();
+        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Apply { id: ce_id } }).unwrap();
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, []);
         assert_eq!(tool_grad(&s).stops[1].color, expected_color);
 
@@ -2772,9 +2773,10 @@ mod tests {
             _ => None,
         }).expect("effect gradient color request");
         s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request: eff_req } }).unwrap();
-        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Color { color: picked } } }).unwrap();
+        let ce_id = s.color_editor_view().unwrap().id;
+        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { id: ce_id, action: layer_ui::ColorEditorAction::Color { color: picked } } }).unwrap();
         let eff_expected = s.color_editor_view().unwrap().form.editor.value;
-        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Apply }).unwrap();
+        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Apply { id: ce_id } }).unwrap();
         assert_eq!(effect_grad(&s).stops[1].color, eff_expected);
         s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
         assert_eq!(effect_grad(&s).stops[1].color, original_stop1_color, "one undo restores stop color after tap + color edit");
@@ -2900,16 +2902,17 @@ mod tests {
                 UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request: req_id } },
             ]);
 
+            let ce_id = s.color_editor_view().unwrap().id;
             let green = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [43.0 / 255.0, 188.0 / 255.0, 94.0 / 255.0, 1.0]).unwrap();
             let outside_dismiss = open_transient.or(Some(transient))
                 .filter(|t| !t.contains([450.0, 480.0], layer_ui::CAPY_CORNER_CURVE))
                 .map(|t| host.dismiss_transient(Some(t.generation)));
             sync_chrome(&mut s, &mut host, &mut snap, &mut rev, &mut facts, outside_dismiss.into_iter().collect(), vec![
-                UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Color { color: green } } },
+                UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { id: ce_id, action: layer_ui::ColorEditorAction::Color { color: green } } },
             ]);
             let expected_color = s.color_editor_view().unwrap().form.editor.value;
             let after_apply = sync_chrome(&mut s, &mut host, &mut snap, &mut rev, &mut facts, vec![], vec![
-                UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Apply },
+                UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Apply { id: ce_id } },
             ]);
             assert_eq!(tool_grad(&s).stops[1].color, expected_color);
             assert!(after_apply.is_none(), "⋮ is closed after Use Color");
@@ -2946,8 +2949,11 @@ mod tests {
         let green = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [43.0 / 255.0, 188.0 / 255.0, 94.0 / 255.0, 1.0]).unwrap();
         sync_chrome(&mut paint_s, &mut paint_host, &mut paint_snap, &mut paint_rev, &mut paint_facts, vec![], vec![
             UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request: paint_req } },
-            UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Color { color: green } } },
-            UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Apply },
+        ]);
+        let paint_ce_id = paint_s.color_editor_view().unwrap().id;
+        sync_chrome(&mut paint_s, &mut paint_host, &mut paint_snap, &mut paint_rev, &mut paint_facts, vec![], vec![
+            UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { id: paint_ce_id, action: layer_ui::ColorEditorAction::Color { color: green } } },
+            UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Apply { id: paint_ce_id } },
         ]);
         assert!(!paint_facts.popup_open);
         assert!(canvas_contact_admitted(&mut paint_s, paint_facts), "Paint Tool panel gradient contact is admitted immediately");

@@ -255,7 +255,7 @@ pub(crate) fn canvas_part_intent(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit
         OverlayPart::RestartCanvas if snap.host.host_error.is_some() => Some(AppIntent::Session(SessionCommand::RestartCanvas)),
         OverlayPart::CopyError => Some(AppIntent::Copy { text: snap.host.host_error.clone()?, target: crate::panels::CopyTarget::HostError }),
         OverlayPart::ColorStrip if snap.brush.color_picker.editor => Some(AppIntent::from(UiAction::ColorPicker { action: layer_ui::ColorPickerAction::Toggle })),
-        OverlayPart::ImportCompareBack if snap.import_compare.is_some() => Some(AppIntent::from(UiAction::ImportReport { action: layer_ui::ImportReportAction::StopCompare })),
+        OverlayPart::ImportCompareBack => snap.import_compare.as_deref().map(|bar| AppIntent::from(UiAction::ImportReport { action: layer_ui::ImportReportAction::StopCompare { id: bar.id } })),
         OverlayPart::GalleryImportCancel if snap.gallery.import_progress.is_some() => Some(AppIntent::from(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CancelImport })),
         OverlayPart::WorkspaceStatusAction { retry } => {
             let status = snap.workspace_manager.as_ref()?.status.as_ref()?;
@@ -1609,6 +1609,8 @@ mod tests {
                 let rv = Arc::make_mut(report_view);
                 rv.has_saved_image_actions = true;
             }
+            let report_id = snap.import_report.as_ref().unwrap().id;
+            let doc_epoch = snap.document.document_file.epoch;
             let mut host = WorkspaceHost::new();
             host.update_snapshot(Arc::new(snap), 1_000);
             let built = host.build_scene([1400.0, 900.0], 1.0, Some(dark), 2_000);
@@ -1647,7 +1649,7 @@ mod tests {
                 3_000,
             );
             assert!(compare_out.ui_actions().any(|a| *a == UiAction::ImportReport {
-                action: ImportReportAction::StartCompare
+                action: ImportReportAction::StartCompare { id: report_id }
             }));
 
             let (clear_id, _) = find_node("Clear Notes").expect("Clear Notes button");
@@ -1661,12 +1663,13 @@ mod tests {
                 4_000,
             );
             assert!(clear_out.ui_actions().any(|a| *a == UiAction::ImportReport {
-                action: ImportReportAction::ClearNotes
+                action: ImportReportAction::ClearNotes { id: report_id }
             }));
 
             let mut compare_snap = snapshot_of(&mut session);
             compare_snap.import_report = None;
             compare_snap.import_compare = Some(Arc::new(ImportCompareBarView {
+                id: 99,
                 label: "Showing the saved PSD image".into(),
                 back_label: "Back to Report".into(),
             }));
@@ -1693,7 +1696,7 @@ mod tests {
                 7_000,
             );
             assert!(back_out.ui_actions().any(|a| *a == UiAction::ImportReport {
-                action: ImportReportAction::StopCompare
+                action: ImportReportAction::StopCompare { id: 99 }
             }));
 
             let prop_report = cmp_tree
@@ -1727,7 +1730,7 @@ mod tests {
                     9_000,
                 );
                 assert!(dis_out.ui_actions().any(|a| *a == UiAction::ImportReport {
-                    action: ImportReportAction::DismissLayerNote { layer: layer_token }
+                    action: ImportReportAction::DismissLayerNote { layer: layer_token, document_epoch: doc_epoch }
                 }));
             }
         }

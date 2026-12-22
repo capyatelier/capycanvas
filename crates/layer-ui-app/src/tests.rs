@@ -13,6 +13,7 @@ macro_rules! shards {
 mod action_inventory;
 mod copy_values;
 mod stale_controls;
+mod stale_dialogs;
 
 use layer_ui::{
     BubbleAction, BubbleGrab, CloseDecision, CommandId, ContactPhase, CustomizationAction,
@@ -3559,11 +3560,11 @@ fn tool_picker_searches_selects_and_adds_tools_and_the_manager_deletes_after_its
     assert!(click(&mut host, &form(DialogItem::ToolSearch, FormTarget::Field)).is_empty());
     let typed: Vec<_> = "zoom in".chars().flat_map(|c| host.key_event(&KeyPress { keysym: c as u32, utf8: c.to_string(), modifiers: KeyModifiers::default() }, 5)
         .into_ui_actions().collect::<Vec<_>>()).collect();
-    assert!(matches!(typed.last(), Some(UiAction::Customize { action: CustomizationAction::PickerSearch { query } }) if query == "zoom in"));
+    assert!(matches!(typed.last(), Some(UiAction::Customize { action: CustomizationAction::PickerSearch { query, .. } }) if query == "zoom in"));
     run(&mut session, &mut host, &mut snap, typed);
     let choice = snap.tool_picker.as_ref().unwrap().choices[0].control;
     let select = click(&mut host, &form(DialogItem::ToolChoices, FormTarget::Option(0)));
-    assert!(matches!(select.as_slice(), [UiAction::Customize { action: CustomizationAction::PickerSelect { control, selected: true } }] if *control == choice));
+    assert!(matches!(select.as_slice(), [UiAction::Customize { action: CustomizationAction::PickerSelect { control, selected: true, .. } }] if *control == choice));
     run(&mut session, &mut host, &mut snap, select);
     let confirm = click(&mut host, &form(DialogItem::Header(layer_ui::DialogHeaderAction::Primary), FormTarget::Activate));
     run(&mut session, &mut host, &mut snap, confirm);
@@ -3613,11 +3614,12 @@ fn tn_1_toolbar_rename_prompt_takes_a_typed_name_and_enter_confirms() {
     let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, 1);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, center, viewport, 2);
+    let prompt_id = snap.toolbar_prompt.as_ref().unwrap().id;
     let typed: Vec<_> = host.key_event(&KeyPress { keysym: 'X' as u32, utf8: "X".into(), modifiers: KeyModifiers::default() }, 3).into_ui_actions().collect();
-    assert!(typed.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::ToolbarName { name } } if name.ends_with('X'))), "{typed:?}");
+    assert!(typed.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::ToolbarName { id, name } } if *id == prompt_id && name.ends_with('X'))), "{typed:?}");
     run(&mut session, &mut host, &mut snap, typed);
     let entered: Vec<_> = host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: "\r".into(), modifiers: KeyModifiers::default() }, 4).into_ui_actions().collect();
-    assert!(entered.iter().any(|a| *a == UiAction::Customize { action: CustomizationAction::ConfirmToolbar }), "{entered:?}");
+    assert!(entered.iter().any(|a| *a == UiAction::Customize { action: CustomizationAction::ConfirmToolbar { id: prompt_id } }), "{entered:?}");
 }
 
 #[test]
@@ -11283,9 +11285,10 @@ fn p6_gradient_journey(panel: Panel) {
     let new_color = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.2, 0.8, 0.4, 0.6]).unwrap();
     let editor = |action| UiAction::ColorEditor { action };
     session.dispatch(editor(layer_ui::ColorEditorDialogAction::Open { request: id })).unwrap();
-    session.dispatch(editor(layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Color { color: new_color } })).unwrap();
+    let editor_id = session.color_editor_view().unwrap().id;
+    session.dispatch(editor(layer_ui::ColorEditorDialogAction::Edit { id: editor_id, action: layer_ui::ColorEditorAction::Color { color: new_color } })).unwrap();
     let new_color = session.color_editor_view().unwrap().form.editor.value;
-    session.dispatch(editor(layer_ui::ColorEditorDialogAction::Apply)).unwrap();
+    session.dispatch(editor(layer_ui::ColorEditorDialogAction::Apply { id: editor_id })).unwrap();
     assert_eq!(p6_gradient_value(&session, panel).stops[1].color, new_color, "the stop takes the editor's colour");
     let stale_color = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.3, 0.1, 0.9, 1.0]).unwrap();
     session.dispatch(UiAction::GradientColorValue { target: request, color: stale_color }).unwrap();
@@ -12357,8 +12360,9 @@ fn nd_11_paper_color_drawer_edits_its_color_with_the_full_color_editor_form() {
     let viewport = [1200.0, 900.0];
     let mut session = test_session();
     session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
-    session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
-    session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::PaperColor }).unwrap();
+    session.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).unwrap();
+    let nd_id = session.new_drawing_view().unwrap().id;
+    session.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::PaperColor }).unwrap();
     let mut host = WorkspaceHost::new();
     host.set_accessibility_active(true);
     let mut snap = snap_from(&mut session, None, 1);
@@ -12386,7 +12390,7 @@ fn nd_11_paper_color_drawer_edits_its_color_with_the_full_color_editor_form() {
     let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 1_000_000).into_ui_actions().collect();
     actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [at[0] + 24.0, at[1] - 12.0], viewport, 1_050_000).into_ui_actions());
     actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [at[0] + 24.0, at[1] - 12.0], viewport, 1_100_000).into_ui_actions());
-    assert!(!actions.is_empty() && actions.iter().all(|a| matches!(a, UiAction::NewDrawing { action: NewDrawingAction::Color { action: ColorEditorAction::Wheel { .. } } })), "{actions:?}");
+    assert!(!actions.is_empty() && actions.iter().all(|a| matches!(a, UiAction::NewDrawing { action: NewDrawingAction::Color { action: ColorEditorAction::Wheel { .. } }, .. })), "{actions:?}");
     for action in actions { session.dispatch(action).unwrap(); }
     snap = snap_from(&mut session, Some(&snap), 2);
     host.update_snapshot(snap.clone(), 2_000_000);
@@ -12420,7 +12424,8 @@ fn new_drawing_dialog_edits_the_shared_draft_by_pointer_accessibility_and_keys_t
     use layer_ui_kit::components::form::FormTarget as T;
     let mut session = test_session();
     session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
-    session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
+    session.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).unwrap();
+    let nd_id = session.new_drawing_view().unwrap().id;
     let mut host = WorkspaceHost::new();
     host.set_accessibility_active(true);
     let mut snap = snap_from(&mut session, None, 1);
@@ -12446,7 +12451,7 @@ fn new_drawing_dialog_edits_the_shared_draft_by_pointer_accessibility_and_keys_t
     let create = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
     let _ = a11y_action(&mut host, accesskit::Action::Focus, create, None, 6_000_000);
     let created = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 7_000_000);
-    assert!(created.ui_actions().any(|a| *a == UiAction::NewDrawing { action: NewDrawingAction::Create }));
+    assert!(created.ui_actions().any(|a| *a == UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Create }));
     publish_dialog(&mut host, &mut session, created, &mut snap, 8_000_000);
     assert!(session.new_drawing_view().is_none());
     let order = session.new_drawing_order().expect("Create leaves an order for the owner");
@@ -12457,11 +12462,10 @@ fn new_drawing_dialog_edits_the_shared_draft_by_pointer_accessibility_and_keys_t
 #[test]
 fn dlg_1_paper_tiles_share_one_width_like_gtks_homogeneous_box() {
     use crate::dialogs::DialogItem as D;
-    use layer_ui::NewDrawingAction;
     use layer_ui_kit::components::form::FormTarget as T;
     let mut session = test_session();
     session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
-    session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
+    session.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).unwrap();
     let mut host = WorkspaceHost::new();
     host.set_accessibility_active(true);
     let snap = snap_from(&mut session, None, 1);
@@ -12478,7 +12482,8 @@ fn dlg_1_new_drawing_floats_gtks_two_panes_inline_rows_and_footer_then_stacks_wh
     use layer_ui_kit::components::form::FormTarget as T;
     let mut session = test_session();
     session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
-    session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
+    session.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).unwrap();
+    let nd_id = session.new_drawing_view().unwrap().id;
     let mut host = WorkspaceHost::new();
     host.set_accessibility_active(true);
     let snap = snap_from(&mut session, None, 1);
@@ -12502,13 +12507,13 @@ fn dlg_1_new_drawing_floats_gtks_two_panes_inline_rows_and_footer_then_stacks_wh
     let center = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center(preview), [1200.0, 900.0], 1_000_000);
     let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, center(preview), [1200.0, 900.0], 1_100_000);
-    assert!(down.ui_actions().chain(up.ui_actions()).any(|a| *a == UiAction::NewDrawing { action: NewDrawingAction::Presets }), "the preview opens Presets");
+    assert!(down.ui_actions().chain(up.ui_actions()).any(|a| *a == UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Presets }), "the preview opens Presets");
     let link = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center(at(&host, D::Link, T::Activate)), [1200.0, 900.0], 1_200_000);
     let linked = host.pointer_event(ContactPhase::Up, PointerButton::Primary, center(at(&host, D::Link, T::Activate)), [1200.0, 900.0], 1_300_000);
-    assert!(link.ui_actions().chain(linked.ui_actions()).any(|a| matches!(a, UiAction::NewDrawing { action: NewDrawingAction::Linked { .. } })));
+    assert!(link.ui_actions().chain(linked.ui_actions()).any(|a| matches!(a, UiAction::NewDrawing { action: NewDrawingAction::Linked { .. }, .. })));
     let _ = a11y_action(&mut host, accesskit::Action::Focus, dialog_node(D::Name, T::Field), None, 2_000_000);
     let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 2_100_000);
-    assert!(entered.ui_actions().any(|a| *a == UiAction::NewDrawing { action: NewDrawingAction::Create }), "Enter in the name creates, as GTK's entry activate");
+    assert!(entered.ui_actions().any(|a| *a == UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Create }), "Enter in the name creates, as GTK's entry activate");
 
     for t in 0..30 { host.build_scene([560.0, 900.0], 1.0, Some(true), 3_000_000 + t * 20_000_000); }
     let (preview, name) = (at(&host, D::Preview, T::Activate), at(&host, D::Name, T::Field));
@@ -12697,7 +12702,8 @@ fn new_drawing_drawers_rise_over_the_page_and_sink_back_on_250_ms_ease_out_cubic
     assert_eq!((curve.duration.as_millis(), curve.curve), (250, motion.ease_out));
     let mut session = test_session();
     session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
-    session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
+    session.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).unwrap();
+    let nd_id = session.new_drawing_view().unwrap().id;
     let mut host = WorkspaceHost::new();
     let mut snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap.clone(), 0);
@@ -12708,7 +12714,7 @@ fn new_drawing_drawers_rise_over_the_page_and_sink_back_on_250_ms_ease_out_cubic
         built.scene.transforms.world_offset(host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((stack, role)))))
     };
     let mut navigate = |host: &mut WorkspaceHost, action, t| {
-        session.dispatch(UiAction::NewDrawing { action }).unwrap();
+        session.dispatch(UiAction::NewDrawing { id: nd_id, action }).unwrap();
         publish_dialog(host, &mut session, crate::UiEventOutcome::default(), &mut snap, t);
     };
     let opened = dialog_spring_ns(true);
@@ -12856,7 +12862,8 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
         let mut session = test_session();
         session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
         session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
-        session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
+        session.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).unwrap();
+        let nd_id = session.new_drawing_view().unwrap().id;
         let mut host = WorkspaceHost::new();
         host.set_accessibility_active(true);
         let mut snap = snap_from(&mut session, None, 1);
@@ -12875,7 +12882,7 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
         ] {
             let is_presets = matches!(action, NewDrawingAction::Presets);
             let t0 = opened + 100 * ms;
-            session.dispatch(UiAction::NewDrawing { action }).unwrap();
+            session.dispatch(UiAction::NewDrawing { id: nd_id, action }).unwrap();
             publish(&mut host, &mut session, &mut snap, t0);
             for dt in [0u64, 16, 48, 100, 180] {
                 let built = host.build_scene(viewport, 1.0, Some(dark), t0 + dt * ms);
@@ -12892,21 +12899,21 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
 
             if is_presets {
                 let t_save = t0 + 360 * ms;
-                session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::SaveAs }).unwrap();
+                session.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::SaveAs }).unwrap();
                 publish(&mut host, &mut session, &mut snap, t_save);
                 let built = host.build_scene(viewport, 1.0, Some(dark), t_save);
                 check_frame(&format!("NewDrawing->Presets->SavePreset ({theme:?}) +0ms"), &built, pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
                 let built_mid = host.build_scene(viewport, 1.0, Some(dark), t_save + 60 * ms);
                 check_frame(&format!("NewDrawing->Presets->SavePreset ({theme:?}) +60ms"), &built_mid, pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
                 host.build_scene(viewport, 1.0, Some(dark), t_save + 350 * ms);
-                session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Back }).unwrap();
+                session.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Back }).unwrap();
                 publish(&mut host, &mut session, &mut snap, t_save + 400 * ms);
                 host.build_scene(viewport, 1.0, Some(dark), t_save + 400 * ms);
                 host.build_scene(viewport, 1.0, Some(dark), t_save + 750 * ms);
             }
 
             let t1 = t0 + 1200 * ms;
-            session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Back }).unwrap();
+            session.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Back }).unwrap();
             publish(&mut host, &mut session, &mut snap, t1);
             for dt in [0u64, 16, 64, 150] {
                 let built = host.build_scene(viewport, 1.0, Some(dark), t1 + dt * ms);
@@ -12956,7 +12963,8 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
         host.update_snapshot(snap.clone(), 0);
         host.build_scene(viewport, 1.0, Some(dark), 0);
         host.build_scene(viewport, 1.0, Some(dark), opened);
-        session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { action: ColorEditorAction::ToggleSwatches } }).unwrap();
+        let ce_id = session.color_editor_view().unwrap().id;
+        session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { id: ce_id, action: ColorEditorAction::ToggleSwatches } }).unwrap();
         publish(&mut host, &mut session, &mut snap, opened + 50 * ms);
         let _ = host.build_scene(viewport, 1.0, Some(dark), opened + 50 * ms);
         let built = host.build_scene(viewport, 1.0, Some(dark), opened + 80 * ms);
@@ -13646,8 +13654,9 @@ fn ce4_the_current_and_new_pair_shares_a_line_with_the_hex_field_and_reverts() {
     let (current, new, hex) = (at(D::ColorPair, T::Option(0)), at(D::ColorPair, T::Option(1)), at(D::ColorHex, T::Field));
     assert!((current.max_x() - new.x).abs() < 0.5 && current.y == new.y, "the patches are joined: {current:?} {new:?}");
     assert!(new.max_x() < hex.x && current.y < hex.max_y() && hex.y < current.max_y(), "the pair sits on the hex line: {current:?} {hex:?}");
+    let editor_id = session.color_editor_view().unwrap().id;
     assert_eq!(click_actions(&mut host, dialog_node(D::ColorPair, T::Option(0)), 1_000_000_000),
-        [UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { action: ColorEditorAction::Revert } }]);
+        [UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { id: editor_id, action: ColorEditorAction::Revert } }]);
 }
 
 #[test]
@@ -13771,8 +13780,9 @@ fn act18_color_editor_copies_and_pastes_its_hex_outside_its_fields() {
     let effects = |out: crate::UiEventOutcome| out.ops.into_iter().filter_map(|op| match op { AppOutputOp::Effect(effect) => Some(effect), _ => None }).collect::<Vec<_>>();
     assert_eq!(effects(press(&mut host, 'c' as u32, 1_000_000)), [ctk::Effect::WriteClipboardText(hex)]);
     assert_eq!(effects(press(&mut host, 'v' as u32, 2_000_000)), [ctk::Effect::ReadClipboardText(PAGE_DIALOG_NODE_ID)]);
+    let editor_id = snap.color_editor.as_ref().unwrap().id;
     let pasted: Vec<_> = host.paste_text(PAGE_DIALOG_NODE_ID, "#c03080".into(), 3_000_000).into_ui_actions().collect();
-    assert_eq!(pasted, [UiAction::ColorEditor { action: ColorEditorDialogAction::Edit {
+    assert_eq!(pasted, [UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { id: editor_id,
         action: ColorEditorAction::Text { text: "#c03080".into(), row: None } } }]);
 }
 #[test]
@@ -14072,8 +14082,9 @@ fn dlg_sheet_a_finger_drag_down_dismisses_the_frequency_separation_sheet_and_a_s
     t += 1_000_000_000;
     host.build_scene(viewport, 1.0, Some(true), t);
     assert!(!host.has_active_transitions(), "and settles open");
+    let fs_id = session.frequency_separation_view().unwrap().id;
     let long = drag(&mut host, 0.7, 16_000_000, &mut t);
-    assert_eq!(long, vec![UiAction::FrequencySeparation { action: FrequencySeparationAction::Cancel }], "a long drag dismisses the sheet");
+    assert_eq!(long, vec![UiAction::FrequencySeparation { id: fs_id, action: FrequencySeparationAction::Cancel }], "a long drag dismisses the sheet");
 }
 
 #[test]
@@ -14110,7 +14121,7 @@ fn frequency_separation_sheet_slides_its_radius_cancels_on_escape_and_applies() 
     let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
     let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [bounds.x1 as f32 - 2.0, y], viewport, 1_000_000).into_ui_actions().collect();
     actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [bounds.x1 as f32 - 2.0, y], viewport, 1_100_000).into_ui_actions());
-    assert!(!actions.is_empty() && actions.iter().all(|a| matches!(a, UiAction::FrequencySeparation { action: FrequencySeparationAction::Radius { .. } })), "{actions:?}");
+    assert!(!actions.is_empty() && actions.iter().all(|a| matches!(a, UiAction::FrequencySeparation { action: FrequencySeparationAction::Radius { .. }, .. })), "{actions:?}");
     for action in actions { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 2_000_000);
     assert!(radius(&session).unwrap() > before, "dragging previews a larger radius");
@@ -14358,8 +14369,9 @@ fn brush_settings_colour_row_edits_the_brush_colour_in_the_colour_editor() {
 
     click_dialog(&mut host, &mut session, dialog_node(DialogItem::Brush(B::Color("secondary_color")), T::Activate), &mut snap, 2_000_000);
     assert!(snap.color_editor.is_some(), "the colour swatch opens the shared colour editor");
+    let ce_id = snap.color_editor.as_ref().unwrap().id;
     let teal = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.7, 0.65, 1.0]).unwrap();
-    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { action: ColorEditorAction::Color { color: teal } } }).unwrap();
+    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { id: ce_id, action: ColorEditorAction::Color { color: teal } } }).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_000_000);
     click_dialog(&mut host, &mut session, dialog_node(DialogItem::Header(DialogHeaderAction::Primary), T::Activate), &mut snap, 4_000_000);
     assert!(snap.color_editor.is_none());
@@ -14760,8 +14772,9 @@ fn paper_picker_shows_preview_tiles_applies_the_picked_paper_and_imports_through
     let preview: std::sync::Arc<[u8]> = vec![128; layer_core::paper::PREVIEW_SIZE * layer_core::paper::PREVIEW_SIZE].into();
     session.set_paper_library(vec![layer_ui::paper_library::PaperEntry { id: id.clone(), name: "Cold press".into(), bytes: 1, preview }]).unwrap();
     session.dispatch(UiAction::PaperPicker { action: PaperPickerAction::Open { layer } }).unwrap();
+    let picker_id = session.paper_picker_view().unwrap().id;
     let imported = session.paper_picker_view().unwrap().picker.tiles.iter().position(|tile| tile.id.as_deref() == Some(id.as_str())).unwrap();
-    session.dispatch(UiAction::PaperPicker { action: PaperPickerAction::Pick { index: imported } }).unwrap();
+    session.dispatch(UiAction::PaperPicker { action: PaperPickerAction::Pick { id: picker_id, index: imported } }).unwrap();
     snap = snap_from(&mut session, Some(&snap), 5);
     host.update_snapshot(snap.clone(), 5_000_000);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 5_000_000);
@@ -14839,8 +14852,9 @@ fn pressure_calibration_panel_edits_the_curve_by_contact_and_sensitivity_then_ap
     let mut snap = snap_from(&mut session, None, 1);
     open_calibration(&mut host, &mut session, &mut snap, CommandId::PenPressure, 1_000_000);
 
+    let p_id = snap.pressure_calibration.as_ref().as_ref().unwrap().id;
     let lighter = click_actions(&mut host, node(C::Sensitivity, T::Option(1)), 2_000_000);
-    assert!(lighter.contains(&UiAction::PressureCalibration { action: PressureCalibrationAction::Sensitivity { lighter: true } }), "{lighter:?}");
+    assert!(lighter.contains(&UiAction::PressureCalibration { id: p_id, action: PressureCalibrationAction::Sensitivity { lighter: true } }), "{lighter:?}");
     for action in lighter { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_000_000);
 
@@ -14854,7 +14868,7 @@ fn pressure_calibration_panel_edits_the_curve_by_contact_and_sensitivity_then_ap
     let mut drag: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 4_000_000).into_ui_actions().collect();
     drag.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [at[0], at[1] - 20.0], viewport, 4_100_000).into_ui_actions());
     drag.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [at[0], at[1] - 20.0], viewport, 4_200_000).into_ui_actions());
-    assert!(drag.iter().any(|a| matches!(a, UiAction::CurveEditor { target: CurveEditorTarget::Pressure, action: CurveEditorAction::Contact { .. } })), "{drag:?}");
+    assert!(drag.iter().any(|a| matches!(a, UiAction::CurveEditor { target: CurveEditorTarget::Pressure { .. }, action: CurveEditorAction::Contact { .. } })), "{drag:?}");
     for action in drag { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 5_000_000);
     let points = |snap: &UiSnapshot| snap.pressure_calibration.as_ref().as_ref().unwrap().editor.points.len();
@@ -14885,10 +14899,11 @@ fn pressure_calibration_panel_edits_the_curve_by_contact_and_sensitivity_then_ap
     assert_ne!(session.state().settings.pressure_curve, before, "Apply saves the edited curve");
 
     open_calibration(&mut host, &mut session, &mut snap, CommandId::PenTilt, 7_000_000);
+    let t_id = snap.tilt_calibration.as_ref().as_ref().unwrap().panel.id;
     let flipped = click_actions(&mut host, node(C::Axes, T::Option(0)), 8_000_000);
-    assert!(flipped.iter().any(|a| matches!(a, UiAction::TiltCalibration { action: TiltCalibrationAction::Axes { axes } } if axes.reverse_horizontal)), "{flipped:?}");
+    assert!(flipped.iter().any(|a| matches!(a, UiAction::TiltCalibration { id, action: TiltCalibrationAction::Axes { axes } } if *id == t_id && axes.reverse_horizontal)), "{flipped:?}");
     let escaped: Vec<_> = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 9_000_000).into_ui_actions().collect();
-    assert!(escaped.iter().any(|a| matches!(a, UiAction::TiltCalibration { action: TiltCalibrationAction::Panel { action: PressureCalibrationAction::Cancel } })), "{escaped:?}");
+    assert!(escaped.iter().any(|a| matches!(a, UiAction::TiltCalibration { id, action: TiltCalibrationAction::Panel { action: PressureCalibrationAction::Cancel } } if *id == t_id)), "{escaped:?}");
 }
 
 fn open_calibration(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, snap: &mut Arc<UiSnapshot>, command: CommandId, t: u64) {
@@ -14897,8 +14912,8 @@ fn open_calibration(host: &mut WorkspaceHost, session: &mut UiSession<DummyRende
     host.update_snapshot(snap.clone(), t);
     let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
     let measured: Vec<_> = built.actions.into_iter().filter(|a| matches!(a,
-        UiAction::PressureCalibration { action: layer_ui::PressureCalibrationAction::Measure { .. } }
-        | UiAction::TiltCalibration { action: layer_ui::TiltCalibrationAction::Panel { action: layer_ui::PressureCalibrationAction::Measure { .. } } })).collect();
+        UiAction::PressureCalibration { action: layer_ui::PressureCalibrationAction::Measure { .. }, .. }
+        | UiAction::TiltCalibration { action: layer_ui::TiltCalibrationAction::Panel { action: layer_ui::PressureCalibrationAction::Measure { .. } }, .. })).collect();
     assert!(!measured.is_empty(), "the mounted panel reports its extent");
     for action in measured { session.dispatch(action).unwrap(); }
     publish_dialog(host, session, crate::UiEventOutcome::default(), snap, t + 1);
@@ -15162,7 +15177,7 @@ fn l4_the_calibration_panel_first_draws_where_the_session_places_its_measured_ex
     let unplaced = snap.pressure_calibration.as_ref().as_ref().unwrap().bounds;
     let first = host.build_scene(viewport, 1.0, Some(true), 2);
     assert!(!first.scene.hit_regions.pen_surface_at([unplaced.x + 4.0, unplaced.y + 4.0]), "nothing is drawn before the session places the measured panel");
-    let measured: Vec<_> = first.actions.into_iter().filter(|a| matches!(a, UiAction::PressureCalibration { action: layer_ui::PressureCalibrationAction::Measure { .. } })).collect();
+    let measured: Vec<_> = first.actions.into_iter().filter(|a| matches!(a, UiAction::PressureCalibration { action: layer_ui::PressureCalibrationAction::Measure { .. }, .. })).collect();
     assert_eq!(measured.len(), 1, "the host reports the unplaced panel's natural extent once");
     for action in measured { session.dispatch(action).unwrap(); }
     snap = snap_from(&mut session, Some(&snap), 3);
@@ -16004,8 +16019,9 @@ fn pc1_pc3_calibration_resets_from_the_footer_lead_and_tilt_puts_sensitivity_and
     let panel = snap.tilt_calibration.as_ref().as_ref().unwrap().panel.bounds;
     assert!(reset.x0 < f64::from(panel.x + panel.width * 0.25) && reset.x1 < cancel.x0 && cancel.x1 < apply.x0 && (reset.y0 - apply.y0).abs() < 1.0,
         "Reset leads the footer and Cancel, Apply trail it: {reset:?} {cancel:?} {apply:?}");
+    let t_id = snap.tilt_calibration.as_ref().as_ref().unwrap().panel.id;
     let reset_actions = click_actions(&mut host, node(C::Reset), 2_000_000);
-    assert_eq!(reset_actions, [UiAction::CurveEditor { target: CurveEditorTarget::Tilt, action: CurveEditorAction::Reset }]);
+    assert_eq!(reset_actions, [UiAction::CurveEditor { target: CurveEditorTarget::Tilt { id: t_id }, action: CurveEditorAction::Reset }]);
     let [sensitivity, axes] = [C::Sensitivity, C::Axes].map(|item| bounds(&host, dialog_node(DialogItem::Calibration(item), T::Option(0))));
     assert!((sensitivity.y0 - axes.y0).abs() < 1.0 && sensitivity.x1 < axes.x0 && axes.x1 > f64::from(panel.x + panel.width * 0.75),
         "sensitivity and direction share one row with direction at its end: {sensitivity:?} {axes:?}");
@@ -16175,7 +16191,7 @@ fn form_scene(scene: FormScene) -> (ClaimScene, Arc<UiSnapshot>, [f32; 2]) {
     host.update_snapshot(snap.clone(), 0);
     for action in host.build_scene(viewport, 1.0, Some(true), 1).actions.into_iter().filter(|a| matches!(a,
         UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Measure { .. } }
-        | UiAction::PressureCalibration { action: layer_ui::PressureCalibrationAction::Measure { .. } })) {
+        | UiAction::PressureCalibration { action: layer_ui::PressureCalibrationAction::Measure { .. }, .. })) {
         session.dispatch(action).unwrap();
     }
     (ClaimScene::Form(scene), snap_from(&mut session, Some(&snap), 6), viewport)
@@ -16504,10 +16520,10 @@ fn audit_container_regions(shard: usize, shards: usize) {
             Box::new(|s| !s.acted("PageList"))),
         ("DLG-SHEET a finger drag down on a bottom sheet dismisses it and settles", "adw-bottom-sheet.c swipe tracker", ClaimScene::Sheet,
             Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| *p == OP::DialogCard)), vec![Finger], Drag([0.0, 300.0]),
-            Box::new(|s| s.acted("FrequencySeparation { action: Cancel") && s.settled)),
+            Box::new(|s| s.actions.iter().any(|a| a.starts_with("FrequencySeparation {") && a.contains("action: Cancel")) && s.settled)),
         ("DLG-SHEET a mouse or pen drag on a bottom sheet never dismisses it: AdwDialog sheets show no drag handle", "adw-bottom-sheet.c:455 allow-mouse-drag", ClaimScene::Sheet,
             Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| *p == OP::DialogCard)), vec![Mouse, Pen], Drag([0.0, 300.0]),
-            Box::new(|s| !s.acted("FrequencySeparation { action: Cancel"))),
+            Box::new(|s| !s.actions.iter().any(|a| a.starts_with("FrequencySeparation {") && a.contains("action: Cancel")))),
         ("SPR-4 a panel tab dragged along its strip slides its neighbours on the reorder spring and settles", "workspace_tab_drag.rs:72", Workspace,
             Box::new(query(TargetQuery::Tab(Panel::Palettes))), vec![Mouse, Finger, Pen], Drag([-90.0, 0.0]), Box::new(|s| !s.acted("SelectPanelTab") && s.settled)),
         ("6.1 panel tab long press opens its context menu", "workspace_customization.rs:1537", Workspace, Box::new(query(TargetQuery::Tab(Panel::Palettes))),
@@ -18834,9 +18850,7 @@ fn every_non_bubble_circle_corner_draw_command_is_a_true_circle_or_pill() {
         let new_drawing = build_for(
             &[
                 UiAction::Invoke { command: CommandId::NewDocument },
-                UiAction::NewDrawing {
-                    action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 },
-                },
+                UiAction::OpenNewDrawing { screen: None, untitled: 2 },
             ],
             dark,
         );
@@ -19108,6 +19122,10 @@ fn dialog_open_zoom_keeps_rigid_uniform_transform_and_constant_interior_layout()
         }
 
         if let Some(close_action) = close {
+            let close_action = match close_action {
+                UiAction::NewDrawing { action, .. } => UiAction::NewDrawing { id: session.new_drawing_view().unwrap().id, action },
+                other => other,
+            };
             session.dispatch(close_action).unwrap();
             let close_ns = open_ns + 700 * ms;
             let snap2 = snap_from(&mut session, None, 3);
@@ -19128,11 +19146,9 @@ fn dialog_open_zoom_keeps_rigid_uniform_transform_and_constant_interior_layout()
         "NewDrawing",
         &[
             UiAction::Invoke { command: CommandId::NewDocument },
-            UiAction::NewDrawing {
-                action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 },
-            },
+            UiAction::OpenNewDrawing { screen: None, untitled: 2 },
         ],
-        Some(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Back }),
+        Some(UiAction::NewDrawing { id: 0, action: layer_ui::NewDrawingAction::Back }),
         true,
     );
     check_open_frames(
@@ -23905,7 +23921,7 @@ fn scroll_default_covers_diagnostics_zoom_gradient_range_editors_drawers_and_mar
             }).expect("ColorEditor scrub field");
             let pt = [scrub_rect.x + scrub_rect.width * 0.5, scrub_rect.y + scrub_rect.height * 0.5];
             let (actions, _, _) = drag(&mut host2, vp, src, pt, [0.0, -32.0], 500_000_000);
-            assert!(actions.iter().any(|a| matches!(a, UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Scrub { .. } } })),
+            assert!(actions.iter().any(|a| matches!(a, UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Scrub { .. }, .. } })),
                 "{dev}: unfocused FormValue::Scrub must scrub vertically: {actions:?}");
 
             let hex_rect = host2.latest_layout().hits.iter().find_map(|(r, hit)| {

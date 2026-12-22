@@ -8242,7 +8242,8 @@ mod tests {
         owner.set_hold_presented(true);
         owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
         assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()));
-        owner.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+        let id = owner.session().new_drawing_view().unwrap().id;
+        owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
         assert!(settle_until(&mut owner, |owner| owner.runtime().awaiting_document_frame.is_some()));
 
         let view = LastView::Gallery { location: None, route: GalleryRoute::Trash };
@@ -8309,6 +8310,7 @@ mod tests {
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
         assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()));
+        let first_id = owner.session().new_drawing_view().unwrap().id;
         let first_hint = owner
             .session()
             .new_drawing_view()
@@ -8317,7 +8319,7 @@ mod tests {
             .clone();
         assert_eq!(first_hint, "Untitled 1");
 
-        owner.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+        owner.dispatch(UiAction::NewDrawing { id: first_id, action: layer_ui::NewDrawingAction::Create });
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().snapshot.gallery.screen == ScreenMode::Canvas
                 && owner.session().new_drawing_view().is_none()
@@ -8333,6 +8335,7 @@ mod tests {
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
         assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()));
+        let second_id = owner.session().new_drawing_view().unwrap().id;
         let second_hint = owner
             .session()
             .new_drawing_view()
@@ -8341,7 +8344,7 @@ mod tests {
             .clone();
         assert_eq!(second_hint, "Untitled 2");
 
-        owner.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+        owner.dispatch(UiAction::NewDrawing { id: second_id, action: layer_ui::NewDrawingAction::Create });
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().snapshot.gallery.screen == ScreenMode::Canvas
                 && owner.session().new_drawing_view().is_none()
@@ -8369,19 +8372,24 @@ mod tests {
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
         assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()));
+        let id = owner.session().new_drawing_view().unwrap().id;
         owner.dispatch(UiAction::NewDrawing {
+            id,
             action: layer_ui::NewDrawingAction::Unit { unit: layer_ui::LengthUnit::Px },
         });
         owner.dispatch(UiAction::NewDrawing {
+            id,
             action: layer_ui::NewDrawingAction::Linked { linked: false },
         });
         owner.dispatch(UiAction::NewDrawing {
+            id,
             action: layer_ui::NewDrawingAction::Width { value: 412.0 },
         });
         owner.dispatch(UiAction::NewDrawing {
+            id,
             action: layer_ui::NewDrawingAction::Height { value: 549.0 },
         });
-        owner.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+        owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
         assert!(settle_until(&mut owner, |owner| {
             owner.session().engine().document().composition().size == [412, 549]
         }));
@@ -8506,10 +8514,12 @@ mod tests {
             }));
             run1.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
             assert!(settle_until(&mut run1, |owner| owner.session().new_drawing_view().is_some()));
+            let id = run1.session().new_drawing_view().unwrap().id;
             run1.dispatch(UiAction::NewDrawing {
+                id,
                 action: layer_ui::NewDrawingAction::Name { text: "Portrait".into() },
             });
-            run1.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+            run1.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
             assert!(settle_until(&mut run1, |owner| {
                 owner.session().state().document_file.unsaved_name.as_deref() == Some("Portrait")
             }));
@@ -8584,10 +8594,12 @@ mod tests {
             }));
             run1.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
             assert!(settle_until(&mut run1, |owner| owner.session().new_drawing_view().is_some()));
+            let id = run1.session().new_drawing_view().unwrap().id;
             run1.dispatch(UiAction::NewDrawing {
+                id,
                 action: layer_ui::NewDrawingAction::Name { text: "Still".into() },
             });
-            run1.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+            run1.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
             assert!(settle_until(&mut run1, |owner| {
                 owner.session().state().document_file.unsaved_name.as_deref() == Some("Still")
             }));
@@ -8669,10 +8681,12 @@ mod tests {
             }));
             run1.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
             assert!(settle_until(&mut run1, |owner| owner.session().new_drawing_view().is_some()));
+            let id = run1.session().new_drawing_view().unwrap().id;
             run1.dispatch(UiAction::NewDrawing {
+                id,
                 action: layer_ui::NewDrawingAction::Name { text: "Draft".into() },
             });
-            run1.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+            run1.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
             assert!(settle_until(&mut run1, |owner| {
                 owner.session().state().document_file.unsaved_name.as_deref() == Some("Draft")
             }));
@@ -8683,10 +8697,12 @@ mod tests {
 
             run1.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
             assert!(settle_until(&mut run1, |owner| owner.session().new_drawing_view().is_some()));
+            let id = run1.session().new_drawing_view().unwrap().id;
             run1.dispatch(UiAction::NewDrawing {
+                id,
                 action: layer_ui::NewDrawingAction::Name { text: "Untouched blank".into() },
             });
-            run1.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+            run1.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
             assert!(settle_until(&mut run1, |owner| {
                 owner.session().state().document_file.unsaved_name.as_deref() == Some("Untouched blank")
             }));
@@ -8745,10 +8761,12 @@ mod tests {
             }));
             run1.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
             assert!(settle_until(&mut run1, |owner| owner.session().new_drawing_view().is_some()));
+            let id = run1.session().new_drawing_view().unwrap().id;
             run1.dispatch(UiAction::NewDrawing {
+                id,
                 action: layer_ui::NewDrawingAction::Name { text: "Landscape".into() },
             });
-            run1.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+            run1.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
             assert!(settle_until(&mut run1, |owner| {
                 owner.session().state().document_file.unsaved_name.as_deref() == Some("Landscape")
             }));
@@ -8967,10 +8985,12 @@ mod tests {
         for name in ["First", "Second", "Third"] {
             owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
             assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()));
+            let id = owner.session().new_drawing_view().unwrap().id;
             owner.dispatch(UiAction::NewDrawing {
+                id,
                 action: layer_ui::NewDrawingAction::Name { text: name.into() },
             });
-            owner.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+            owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
             assert!(settle_until(&mut owner, |owner| {
                 owner.session().state().document_file.unsaved_name.as_deref() == Some(name)
             }));
@@ -9062,10 +9082,12 @@ mod tests {
         assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()));
         let _ = owner.ui_messages();
 
+        let id = owner.session().new_drawing_view().unwrap().id;
         owner.dispatch(UiAction::NewDrawing {
+            id,
             action: layer_ui::NewDrawingAction::Name { text: "Fresh".into() },
         });
-        owner.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+        owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
         owner.deliver();
 
         let create_snaps: Vec<_> = owner
@@ -9617,24 +9639,30 @@ mod tests {
     fn create_named_drawing(owner: &mut OwnerFixture, name: &str, size: Option<[u32; 2]>) {
         owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
         assert!(settle_until(owner, |owner| owner.session().new_drawing_view().is_some()));
+        let id = owner.session().new_drawing_view().unwrap().id;
         owner.dispatch(UiAction::NewDrawing {
+            id,
             action: layer_ui::NewDrawingAction::Name { text: name.into() },
         });
         if let Some([w, h]) = size {
             owner.dispatch(UiAction::NewDrawing {
+                id,
                 action: layer_ui::NewDrawingAction::Unit { unit: layer_ui::LengthUnit::Px },
             });
             owner.dispatch(UiAction::NewDrawing {
+                id,
                 action: layer_ui::NewDrawingAction::Linked { linked: false },
             });
             owner.dispatch(UiAction::NewDrawing {
+                id,
                 action: layer_ui::NewDrawingAction::Width { value: f64::from(w) },
             });
             owner.dispatch(UiAction::NewDrawing {
+                id,
                 action: layer_ui::NewDrawingAction::Height { value: f64::from(h) },
             });
         }
-        owner.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+        owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
         assert!(settle_until(owner, |owner| {
             owner.session().state().document_file.unsaved_name.as_deref() == Some(name)
                 && owner.runtime().gallery.state.screen == ScreenMode::Canvas
@@ -11527,8 +11555,9 @@ mod tests {
         open_psd(&mut owner, &psd_path);
         let tabs_before_close = owner.runtime().drawing_tabs.order().len();
         let layer_id = owner.session().state().layers[0].id;
+        let document_epoch = owner.session().state().document_file.epoch;
         owner.dispatch(UiAction::ImportReport {
-            action: layer_ui::ImportReportAction::DismissLayerNote { layer: layer_id },
+            action: layer_ui::ImportReportAction::DismissLayerNote { layer: layer_id, document_epoch },
         });
         owner.deliver();
         owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
@@ -12639,7 +12668,7 @@ mod tests {
         assert_eq!(std::fs::read(&changed_capy).unwrap(), bytes_before, "first open must not write the .capy");
         assert_eq!(std::fs::metadata(&changed_capy).unwrap().modified().unwrap(), mtime_before);
 
-        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close { id: report.id } });
         owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.state.screen == ScreenMode::Gallery
@@ -12793,8 +12822,8 @@ mod tests {
             received.borrow().is_some()
         }));
         received.into_inner().unwrap().expect("OpenPath PSD");
-        assert!(owner.session().import_report_view().is_some());
-        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+        let report_id = owner.session().import_report_view().unwrap().id;
+        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close { id: report_id } });
 
         owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
         assert!(
@@ -12933,7 +12962,8 @@ mod tests {
                 && owner.session().import_report_view().is_some()
         }));
         let doc_id = owner.session().engine().document().scene().artwork().id;
-        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+        let report_id = owner.session().import_report_view().unwrap().id;
+        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close { id: report_id } });
         owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.state.screen == ScreenMode::Gallery
@@ -14157,7 +14187,8 @@ mod tests {
                 received.borrow().is_some()
             }));
             received.into_inner().unwrap().expect("PSD open must succeed");
-            run1.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+            let report_id = run1.session().import_report_view().unwrap().id;
+            run1.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close { id: report_id } });
             assert_eq!(run1.session().pending_import_source(), Some("RestartPoster.psd"));
             assert!(run1.session().pending_import_mark_seen());
             wait_recovery_current(&mut run1, &roots, 1);
@@ -14240,7 +14271,8 @@ mod tests {
             received.borrow().is_some()
         }));
         received.into_inner().unwrap().expect("PSD open must succeed");
-        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+        let report_id = owner.session().import_report_view().unwrap().id;
+        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close { id: report_id } });
         owner.settle(64);
         owner.report_launch_presented();
         owner.settle(64);
@@ -16079,10 +16111,12 @@ mod tests {
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
         assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()));
+        let id = owner.session().new_drawing_view().unwrap().id;
         owner.dispatch(UiAction::NewDrawing {
+            id,
             action: layer_ui::NewDrawingAction::Name { text: "Harbour".into() },
         });
-        owner.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+        owner.dispatch(UiAction::NewDrawing { id, action: layer_ui::NewDrawingAction::Create });
         assert!(settle_until(&mut owner, |owner| {
             owner.session().state().document_file.unsaved_name.as_deref() == Some("Harbour")
         }));

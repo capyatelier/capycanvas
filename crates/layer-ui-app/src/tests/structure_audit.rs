@@ -646,9 +646,9 @@ fn every_gtk_dialog_has_its_entry_points_and_page_in_ctk() {
         let action = entries[0].1.clone();
         (*dialog, entries[0].0.clone(), Box::new(move |session: &mut UiSession<DummyRenderer>| { let _ = session.dispatch(action.clone()); }) as Box<dyn Fn(&mut UiSession<DummyRenderer>)>)
     }).collect();
-    openers.push(("NewDrawing", "NewDrawingAction::Open".into(), Box::new(|session| {
+    openers.push(("NewDrawing", "OpenNewDrawing".into(), Box::new(|session| {
         session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
-        session.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
+        session.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).unwrap();
     })));
     openers.push(("ColorEditor", "ColorSlotMenu then ColorEditorDialogAction::Open".into(), Box::new(|session| {
         session.dispatch(UiAction::ColorSlotMenu { slot: layer_ui::ColorSlot::Foreground, library: false }).unwrap();
@@ -703,7 +703,7 @@ fn every_gtk_dialog_has_its_entry_points_and_page_in_ctk() {
     let dialog_menus: Vec<(&str, &str, DialogItem, DialogOpener)> = vec![
         ("New drawing resolution menu", "new_drawing.rs:421", DialogItem::Resolution, Box::new(|session| {
             session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
-            session.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
+            session.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).unwrap();
         })),
         ("Colour editor format menu", "color_editor.rs:310", DialogItem::ColorForm(0), Box::new(|session| {
             session.dispatch(UiAction::ColorSlotMenu { slot: layer_ui::ColorSlot::Foreground, library: false }).unwrap();

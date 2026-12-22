@@ -1467,7 +1467,7 @@ fn settings_bar_context_retirement_ends_held_contacts_and_ignores_late_cancel() 
 #[test]
 fn the_wheel_shape_chosen_in_the_color_editor_stays_after_it_closes() {
     for platform in Platform::ALL {
-        for close in [ColorEditorDialogAction::Apply, ColorEditorDialogAction::Cancel] {
+        for apply in [true, false] {
             let mut s = session(platform);
             s.dispatch(UiAction::Color { action: ColorAction::ToggleReadout }).unwrap();
             let before = s.state.colors.clone();
@@ -1475,10 +1475,13 @@ fn the_wheel_shape_chosen_in_the_color_editor_stays_after_it_closes() {
             s.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
             let request = s.state.requests.last().unwrap().id;
             s.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+            let id = s.color_editor_view().unwrap().id;
             s.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Edit {
+                id,
                 action: ColorEditorAction::Wheel { action: ColorAction::Shape { shape } },
             } }).unwrap();
             assert_eq!(s.state.colors.shape, before.shape, "the panel follows once the editor closes");
+            let close = if apply { ColorEditorDialogAction::Apply { id } } else { ColorEditorDialogAction::Cancel { id } };
             s.dispatch(UiAction::ColorEditor { action: close }).unwrap();
             assert_eq!((s.state.colors.shape, s.state.colors.readout), (shape, before.readout), "{platform:?}");
             assert_eq!(s.state.colors.definition(), before.definition());
@@ -1517,9 +1520,10 @@ fn gradient_stop_color_edit_draws_on_first_canvas_drag_and_undoes_in_one_step() 
     }).expect("gradient color request");
     let green = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [43.0 / 255.0, 188.0 / 255.0, 94.0 / 255.0, 1.0]).unwrap();
     s.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request: req_id } }).unwrap();
-    s.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { action: ColorEditorAction::Color { color: green } } }).unwrap();
+    let ce_id = s.color_editor_view().unwrap().id;
+    s.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { id: ce_id, action: ColorEditorAction::Color { color: green } } }).unwrap();
     let expected = s.color_editor_view().unwrap().form.editor.value;
-    s.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Apply }).unwrap();
+    s.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Apply { id: ce_id } }).unwrap();
     assert_eq!(s.tool_gradient().stops[1].color, expected);
 
     let occ = s.engine.document().working.occurrence.unwrap();

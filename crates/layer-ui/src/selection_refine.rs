@@ -84,6 +84,7 @@ impl RefineKind {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SelectionRefineView {
+    pub id: u32,
     pub dialog: crate::DialogIntent,
     pub kind: RefineKind,
     pub title: &'static str,
@@ -100,14 +101,14 @@ struct Shown {
     exact: bool,
 }
 pub(super) struct RefineDraft {
-    view: SelectionRefineView,
+    pub(super) view: SelectionRefineView,
     target: SelectionTarget,
     original: Arc<Selection>,
     active: Option<layer_core::authored::OccurrenceHandle>,
     revision: u64,
     owner: u64,
     committed: bool,
-    applying: bool,
+    pub(super) applying: bool,
     /// The radius of the job in progress, and whether it is exact.
     job: Option<(f32, bool)>,
     shown: Option<Shown>,
@@ -181,6 +182,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         doc.selection_edit(target, coverage.clone()).map_err(error)?;
         self.selection_masks.refine = Some(RefineDraft {
             view: SelectionRefineView {
+                id: crate::next_dialog_id(),
                 dialog: crate::DialogIntent::canvas_panel(true),
                 kind,
                 title: kind.title(),

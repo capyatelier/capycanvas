@@ -344,7 +344,7 @@ impl PanelModule for PropertiesPanel {
                     ctx,
                     nr.dismiss,
                     dismiss_key,
-                    UiAction::ImportReport { action: ImportReportAction::DismissLayerNote { layer: note.layer } },
+                    UiAction::ImportReport { action: ImportReportAction::DismissLayerNote { layer: note.layer, document_epoch: ctx.snapshot.document.document_file.epoch } },
                     &note.dismiss_label,
                     PanelButtonOptions { author_id: Some("property-import-note-dismiss"), enabled: true, ..Default::default() },
                 );

@@ -549,6 +549,7 @@ fn toolbar_components_customize_and_restore_as_atomic_items() {
         ToolbarControl::TOOL_OPTIONS,
     ];
     customize(&mut s, CustomizationAction::InsertTools { panel: Panel::Commands, before: None });
+    let picker_id = s.tool_picker().unwrap().id;
     for control in controls {
         assert!(
             s.tool_picker()
@@ -557,9 +558,9 @@ fn toolbar_components_customize_and_restore_as_atomic_items() {
                 .iter()
                 .any(|c| c.control == control)
         );
-        customize(&mut s, CustomizationAction::PickerSelect { control, selected: true });
+        customize(&mut s, CustomizationAction::PickerSelect { id: picker_id, control, selected: true });
     }
-    customize(&mut s, CustomizationAction::ConfirmTools);
+    customize(&mut s, CustomizationAction::ConfirmTools { id: picker_id });
     let added = s.state().workspace.layout.clone();
     let options = added
         .panel(Panel::Commands)

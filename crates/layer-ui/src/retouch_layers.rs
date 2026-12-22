@@ -22,6 +22,7 @@ pub enum FrequencySeparationAction {
 /// The open Frequency Separation dialog: one radius, previewed on the canvas.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FrequencySeparationView {
+    pub id: u32,
     pub dialog: crate::DialogIntent,
     pub title: &'static str,
     pub label: &'static str,
@@ -33,7 +34,7 @@ pub(super) struct SeparationDraft {
     target: OccurrenceHandle,
     revision: u64,
     filters: SeparationFilters,
-    view: FrequencySeparationView,
+    pub(super) view: FrequencySeparationView,
     /// A value not yet published, and when it last changed; None until the
     /// next frame.
     unpublished: Option<Option<u64>>,
@@ -140,7 +141,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             target,
             revision,
             filters,
-            view: FrequencySeparationView { dialog: crate::DialogIntent::canvas_panel(true), title: "Frequency Separation", label: "Radius", radius, numeric },
+            view: FrequencySeparationView { id: crate::next_dialog_id(), dialog: crate::DialogIntent::canvas_panel(true), title: "Frequency Separation", label: "Radius", radius, numeric },
             unpublished: None,
         });
         self.show_separation()?;

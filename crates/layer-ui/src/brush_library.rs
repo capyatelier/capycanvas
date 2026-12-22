@@ -313,18 +313,18 @@ pub enum BrushLibraryAction {
     PinBrush { id: u32 },
     UnpinBrush { id: u32 },
     ShowInLibrary { id: u32 },
-    CloseSheet,
+    CloseSheet { id: u32 },
     RequestImport,
     RequestExport { target: crate::brush_pack::BrushExportTarget },
     PromptExportAbr { target: crate::brush_pack::BrushExportTarget },
-    ConfirmExportAbr { target: crate::brush_pack::BrushExportTarget },
+    ConfirmExportAbr { id: u32, target: crate::brush_pack::BrushExportTarget },
     CommitImportPack {
         files: Vec<crate::brush_pack::ImportPackFilePlan>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skipped: Vec<crate::brush_pack::ImportPackSkipped>,
     },
-    SetRestoreBackupMode { mode: crate::brush_pack::RestoreBackupMode },
-    ConfirmRestoreBackupSheet,
+    SetRestoreBackupMode { id: u32, mode: crate::brush_pack::RestoreBackupMode },
+    ConfirmRestoreBackupSheet { id: u32 },
     CommitRestoreBackup { manifest: Box<crate::brush_pack::BrushArchiveManifest>, mode: crate::brush_pack::RestoreBackupMode },
 }
 
@@ -2390,6 +2390,7 @@ impl BrushWindowHistory {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BrushLibrarySheet {
     RestoreBackup {
+        id: u32,
         token: u64,
         source_name: String,
         asset_count: usize,
@@ -2399,10 +2400,19 @@ pub(crate) enum BrushLibrarySheet {
         mode: crate::brush_pack::RestoreBackupMode,
     },
     ExportAbr {
+        id: u32,
         target: crate::brush_pack::BrushExportTarget,
         name: String,
         notes: Vec<String>,
     },
+}
+
+impl BrushLibrarySheet {
+    pub(crate) fn id(&self) -> u32 {
+        match self {
+            Self::RestoreBackup { id, .. } | Self::ExportAbr { id, .. } => *id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2420,11 +2430,20 @@ pub struct LibrarySetDestination {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BrushLibrarySheetView {
     RestoreBackup {
+        id: u32,
         title: Arc<str>, body: Arc<str>, source_name: String, mode: crate::brush_pack::RestoreBackupMode,
         merge_label: Arc<str>, merge_detail: Arc<str>, replace_label: Arc<str>, replace_detail: Arc<str>,
         mixed_note: Option<Arc<str>>, capacity_error: Option<String>, can_confirm: bool, confirm_label: Arc<str>,
     },
-    ExportAbr { target: crate::brush_pack::BrushExportTarget, title: Arc<str>, body: String, notes: Vec<String>, confirm_label: Arc<str> },
+    ExportAbr { id: u32, target: crate::brush_pack::BrushExportTarget, title: Arc<str>, body: String, notes: Vec<String>, confirm_label: Arc<str> },
+}
+
+impl BrushLibrarySheetView {
+    pub fn id(&self) -> u32 {
+        match self {
+            Self::RestoreBackup { id, .. } | Self::ExportAbr { id, .. } => *id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

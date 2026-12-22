@@ -1390,9 +1390,9 @@ fn restore_sheet_confirm_matches_choice_and_capacity_check_rejects_overflow() {
         capacity: BrushAssetCapacity { used_entries: 0, max_entries: 1024, used_bytes: 0, max_bytes: 256 << 20 },
         mixed_other_files: false,
     });
-    let Some(BrushLibrarySheetView::RestoreBackup { confirm_label, .. }) = library_view(&s).sheet else { panic!("expected RestoreBackup") };
+    let Some(BrushLibrarySheetView::RestoreBackup { id, confirm_label, .. }) = library_view(&s).sheet else { panic!("expected RestoreBackup") };
     assert_eq!(confirm_label.as_ref(), "Merge");
-    brush_library(&mut s, BrushLibraryAction::SetRestoreBackupMode { mode: RestoreBackupMode::Replace }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::SetRestoreBackupMode { id, mode: RestoreBackupMode::Replace }).unwrap();
     let Some(BrushLibrarySheetView::RestoreBackup { confirm_label, .. }) = library_view(&s).sheet else { panic!("expected RestoreBackup") };
     assert_eq!(confirm_label.as_ref(), "Replace");
 }
@@ -1418,14 +1418,14 @@ fn abr_export_sheet_surfaces_loss_notes_and_emits_request() {
 
     let target = BrushExportTarget::Brush { id: pencil_id };
     brush_library(&mut s, BrushLibraryAction::PromptExportAbr { target: target.clone() }).unwrap();
-    let Some(BrushLibrarySheetView::ExportAbr { title, body, notes, confirm_label, .. }) = library_view(&s).sheet else { panic!("expected ExportAbr") };
+    let Some(BrushLibrarySheetView::ExportAbr { id, title, body, notes, confirm_label, .. }) = library_view(&s).sheet else { panic!("expected ExportAbr") };
     assert_eq!(title.as_ref(), "Export for Photoshop");
     assert_eq!(confirm_label.as_ref(), "Export");
     assert!(body.contains("aren't supported"));
     assert!(notes.iter().any(|n| n.contains("Dry media")));
 
     let before_requests = s.state().requests.len();
-    brush_library(&mut s, BrushLibraryAction::ConfirmExportAbr { target: target.clone() }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::ConfirmExportAbr { id, target: target.clone() }).unwrap();
     assert!(library_view(&s).sheet.is_none());
     assert_eq!(s.state().requests.len(), before_requests + 1);
     assert!(matches!(

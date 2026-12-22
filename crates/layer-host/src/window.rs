@@ -1030,8 +1030,10 @@ mod tests {
         let mut host = host();
         let mut window = Window::default();
         invoke(&mut host, CommandId::NewDocument);
-        for action in [A::Open { screen: None, untitled: 2 }, A::Unit { unit: layer_ui::LengthUnit::Px }, A::Width { value: 128. }, A::Height { value: 96. }, A::Create] {
-            host.dispatch(UiAction::NewDrawing { action }).unwrap();
+        host.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).unwrap();
+        let dialog = host.session.new_drawing_view().unwrap().id;
+        for action in [A::Unit { unit: layer_ui::LengthUnit::Px }, A::Width { value: 128. }, A::Height { value: 96. }, A::Create] {
+            host.dispatch(UiAction::NewDrawing { id: dialog, action }).unwrap();
         }
         let id = |host: &NativeHost, settings: bool| host.session.state().requests.iter()
             .find(|r| matches!(r.kind, HostRequestKind::SaveSettings { .. }) == settings).unwrap().id;

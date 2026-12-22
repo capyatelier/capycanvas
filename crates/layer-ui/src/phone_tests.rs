@@ -396,20 +396,23 @@ fn menu_is_non_removable_capy_is_removable_and_picker_enforces_rules_and_21_tile
         .any(|i| i.control == ToolbarControl::Command { command: CommandId::ZenMode }));
     assert!(!with_capy.choices.iter()
         .any(|i| matches!(i.control, ToolbarControl::Divider | ToolbarControl::BrushSizeSlider | ToolbarControl::BrushStrengthSlider)));
-    s.dispatch(UiAction::Customize { action: CustomizationAction::CancelTools }).unwrap();
+    let cancel_id = with_capy.id;
+    s.dispatch(UiAction::Customize { action: CustomizationAction::CancelTools { id: cancel_id } }).unwrap();
 
     s.dispatch(UiAction::Phone { action: PhoneAction::RemoveTool { tile: capy_id, adoption_serial: None } }).unwrap();
     assert!(s.state.effective_phone_grid().tiles.iter().all(|t| t.kind != crate::PhoneTileKind::Capy));
     s.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: Some(menu_id), adoption_serial: None } }).unwrap();
+    let picker_id = s.tool_picker().unwrap().id;
     assert!(s.tool_picker().unwrap().choices.iter()
         .any(|i| i.control == ToolbarControl::Command { command: CommandId::ZenMode }));
     s.dispatch(UiAction::Customize {
         action: CustomizationAction::PickerSelect {
+            id: picker_id,
             control: ToolbarControl::Command { command: CommandId::ZenMode },
             selected: true,
         },
     }).unwrap();
-    s.dispatch(UiAction::Customize { action: CustomizationAction::ConfirmTools }).unwrap();
+    s.dispatch(UiAction::Customize { action: CustomizationAction::ConfirmTools { id: picker_id } }).unwrap();
     assert!(s.state.effective_phone_grid().tiles.iter().any(|t| t.kind == crate::PhoneTileKind::Capy));
 
     let extra: Vec<ToolbarControl> = (0..(PhoneLayout::MAX_TILES - s.state.effective_phone_grid().tiles.len()))
@@ -994,16 +997,19 @@ fn phone_tool_picker_preview_and_snapshot_pager_cache() {
 
     let last_tile = s.state.effective_phone_grid().tiles[5].id;
     s.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: Some(last_tile), adoption_serial: None } }).unwrap();
+    let picker_id = s.tool_picker().unwrap().id;
     let before_pick = s.tool_picker().unwrap().phone_preview.expect("phone preview");
     assert_eq!((before_pick.cols, before_pick.rows, before_pick.insert_index, before_pick.inserted_count), (6, 1, 5, 0));
     s.dispatch(UiAction::Customize {
         action: CustomizationAction::PickerSelect {
+            id: picker_id,
             control: ToolbarControl::Command { command: CommandId::Select },
             selected: true,
         },
     }).unwrap();
     s.dispatch(UiAction::Customize {
         action: CustomizationAction::PickerSelect {
+            id: picker_id,
             control: ToolbarControl::Command { command: CommandId::Crop },
             selected: true,
         },

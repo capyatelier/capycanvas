@@ -2081,8 +2081,9 @@ fn overlapping_texture_imports_keep_stale_in_library_only() {
     s.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     invoke(&mut s, CommandId::NewDocument);
-    s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
-    s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Paper }).unwrap();
+    s.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).unwrap();
+    let nd_id = s.new_drawing_view().unwrap().id;
+    s.dispatch(UiAction::NewDrawing { id: nd_id, action: NewDrawingAction::Paper }).unwrap();
     let new_drawing_paper_before = s.state.settings.new_document.paper.clone();
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture }).unwrap();

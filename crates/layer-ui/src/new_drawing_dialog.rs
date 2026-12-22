@@ -15,7 +15,6 @@ const DEPTHS: [SampleDepth; 4] = [SampleDepth::U8, SampleDepth::U16, SampleDepth
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NewDrawingAction {
-    Open { #[serde(default)] screen: Option<ScreenInfo>, untitled: u64 },
     Name { text: String },
     Width { value: f64 },
     Height { value: f64 },
@@ -254,6 +253,7 @@ pub enum NewDrawingDrawerView {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NewDrawingDialogView {
+    pub id: u32,
     pub dialog: crate::DialogIntent,
     pub copy: NewDrawingCopy,
     pub name: String,
@@ -321,6 +321,7 @@ enum Drawer {
 }
 
 pub(super) struct NewDrawingDialog {
+    pub(super) id: u32,
     draft: NewDrawingDraft,
     name: String,
     untitled: u64,
@@ -349,8 +350,8 @@ impl Browser {
 }
 
 impl NewDrawingDialog {
-    fn new(settings: &NewDocumentSettings, screen: Option<ScreenInfo>, limits: CanvasLimits, untitled: u64) -> Self {
-        Self { draft: NewDrawingDraft::new(settings.opening_setup(screen)), name: String::new(), untitled, screen, limits, drawer: None }
+    fn new(id: u32, settings: &NewDocumentSettings, screen: Option<ScreenInfo>, limits: CanvasLimits, untitled: u64) -> Self {
+        Self { id, draft: NewDrawingDraft::new(settings.opening_setup(screen)), name: String::new(), untitled, screen, limits, drawer: None }
     }
 
     fn catalog<'a>(&self, settings: &'a NewDocumentSettings, imported: &'a [NamedPaper], l: &'a Localizer) -> PresetCatalog<'a> {
@@ -389,6 +390,7 @@ impl NewDrawingDialog {
         let blending = NewDocumentBlending::new(l);
         let float = setup.color.depth.is_float();
         NewDrawingDialogView {
+            id: self.id,
             dialog: crate::DialogIntent::plain_editor(Some(crate::DialogPrimary::Action)),
             copy: NewDrawingCopy::new(l),
             name: self.name.clone(),
@@ -574,17 +576,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.new_drawing = view;
     }
 
+    pub(super) fn open_new_drawing(&mut self, screen: Option<ScreenInfo>, untitled: u64) -> Result<(u32, bool), String> {
+        if !self.state.requests.iter().any(|request| matches!(request.kind, HostRequestKind::Document { request: DocumentRequest::New })) {
+            return Err("Choose New drawing first".into());
+        }
+        self.new_drawing_order = None;
+        self.new_drawing = Some(NewDrawingDialog::new(crate::next_dialog_id(), &self.state.settings.new_document, screen, self.canvas_limits(), untitled));
+        self.refresh_new_drawing();
+        Ok((regions::HOST, false))
+    }
+
     pub(super) fn new_drawing_action(&mut self, action: NewDrawingAction) -> Result<(u32, bool), String> {
         let before = self.state.settings.new_document.clone();
         let result = match action {
-            NewDrawingAction::Open { screen, untitled } => {
-                if !self.state.requests.iter().any(|request| matches!(request.kind, HostRequestKind::Document { request: DocumentRequest::New })) {
-                    return Err("Choose New drawing first".into());
-                }
-                self.new_drawing_order = None;
-                self.new_drawing = Some(NewDrawingDialog::new(&self.state.settings.new_document, screen, self.canvas_limits(), untitled));
-                Ok(())
-            }
             NewDrawingAction::ImportPaper => {
                 if !matches!(self.new_drawing.as_ref().map(|dialog| &dialog.drawer), Some(Some(Drawer::Paper(_)))) { return Err("Paper is not open".into()); }
                 self.request(HostRequestKind::Paper { request: crate::paper_library::PaperRequest::Import { layer: None } })
@@ -641,7 +645,7 @@ impl NewDrawingDialog {
         let apply = |settings: &mut NewDocumentSettings, action| settings.apply(action).map_err(|error: NewDocumentError| error.message(l));
         let finite = |value: f64| if value.is_finite() { Ok(value) } else { Err(NewDocumentError::CanvasSize.message(l)) };
         match action {
-            NewDrawingAction::Open { .. } | NewDrawingAction::ImportPaper | NewDrawingAction::PaperColor | NewDrawingAction::Create | NewDrawingAction::Cancel => unreachable!(),
+            NewDrawingAction::ImportPaper | NewDrawingAction::PaperColor | NewDrawingAction::Create | NewDrawingAction::Cancel => unreachable!(),
             NewDrawingAction::Name { text } => self.name = text,
             NewDrawingAction::Width { value } => self.draft.apply(NewDrawingEdit::Width(finite(value)?)),
             NewDrawingAction::Height { value } => self.draft.apply(NewDrawingEdit::Height(finite(value)?)),
@@ -783,9 +787,12 @@ mod tests {
 
     fn open(s: &mut UiSession<crate::session::test_support::Recorder>) {
         invoke(s, CommandId::NewDocument);
-        s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: Some(ScreenInfo { extent: [2880, 1800], ppi: Some(220) }), untitled: 2 } }).unwrap();
+        s.dispatch(UiAction::OpenNewDrawing { screen: Some(ScreenInfo { extent: [2880, 1800], ppi: Some(220) }), untitled: 2 }).unwrap();
     }
-    fn act(s: &mut UiSession<impl CanvasRenderer>, action: NewDrawingAction) { s.dispatch(UiAction::NewDrawing { action }).unwrap(); }
+    fn act(s: &mut UiSession<impl CanvasRenderer>, action: NewDrawingAction) {
+        let id = s.state.new_drawing.as_ref().map_or(0, |view| view.id);
+        s.dispatch(UiAction::NewDrawing { id, action }).unwrap();
+    }
     fn view(s: &UiSession<impl CanvasRenderer>) -> NewDrawingDialogView { s.state.new_drawing.clone().unwrap() }
     fn browser(s: &UiSession<impl CanvasRenderer>) -> PresetBrowserView {
         match view(s).drawer { Some(NewDrawingDrawerView::Presets(browser)) => *browser, other => panic!("{other:?}") }
@@ -794,7 +801,7 @@ mod tests {
     #[test]
     fn the_dialog_opens_only_for_a_new_request_and_create_leaves_a_named_order() {
         let mut s = session(Platform::Gtk);
-        assert!(s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).is_err());
+        assert!(s.dispatch(UiAction::OpenNewDrawing { screen: None, untitled: 2 }).is_err());
         open(&mut s);
         let opened = view(&s);
         assert_eq!((opened.untitled.as_str(), opened.page.preset.as_str()), ("Untitled 2", "Sketchbook A4"));
@@ -803,7 +810,7 @@ mod tests {
         act(&mut s, NewDrawingAction::Name { text: "  Harbor study ".into() });
         act(&mut s, NewDrawingAction::Unit { unit: LengthUnit::Px });
         act(&mut s, NewDrawingAction::Width { value: 1200. });
-        assert!(s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Width { value: f64::NAN } }).is_err());
+        assert!(s.dispatch(UiAction::NewDrawing { id: opened.id, action: NewDrawingAction::Width { value: f64::NAN } }).is_err());
         act(&mut s, NewDrawingAction::Create);
         assert!(s.state.new_drawing.is_none());
         let order = s.new_drawing_order().unwrap().clone();
@@ -913,14 +920,14 @@ mod tests {
         act(&mut s, NewDrawingAction::DeletePreset { index });
         assert!(s.state.settings.new_document.setups.is_empty());
         assert!(!browser(&s).can_select);
-        assert!(s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::RenamePreset { index: 0 } }).is_err());
+        assert!(s.dispatch(UiAction::NewDrawing { id: view(&s).id, action: NewDrawingAction::RenamePreset { index: 0 } }).is_err());
     }
 
     #[test]
     fn importing_paper_queues_the_host_import_only_while_the_paper_drawer_is_open() {
         let mut s = session(Platform::Gtk);
         open(&mut s);
-        assert!(s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::ImportPaper }).is_err());
+        assert!(s.dispatch(UiAction::NewDrawing { id: view(&s).id, action: NewDrawingAction::ImportPaper }).is_err());
         act(&mut s, NewDrawingAction::Paper);
         act(&mut s, NewDrawingAction::ImportPaper);
         assert!(s.state.requests.iter().any(|request| matches!(request.kind,
@@ -937,16 +944,17 @@ mod tests {
         assert_eq!((tiles[0].id.clone(), tiles.len()), (None, layer_core::paper::built_in_papers().len() + 1));
         assert!(tiles.iter().any(|tile| tile.selected && tile.id.as_deref() == Some("cold_press")));
         assert_eq!((relief.value, relief.enabled, relief.numeric.min, relief.numeric.max), (100., true, 0., 300.));
-        assert!(s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::PickPaper { id: Some("missing".into()) } }).is_err());
+        let id = view(&s).id;
+        assert!(s.dispatch(UiAction::NewDrawing { id, action: NewDrawingAction::PickPaper { id: Some("missing".into()) } }).is_err());
         act(&mut s, NewDrawingAction::PaperRelief { value: 250. });
         act(&mut s, NewDrawingAction::CloseDrawer);
         assert_eq!(view(&s).setup.paper.relief, 100, "Cancel keeps the sheet's texture visibility");
-        assert!(s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::PaperRelief { value: 40. } }).is_err());
+        assert!(s.dispatch(UiAction::NewDrawing { id, action: NewDrawingAction::PaperRelief { value: 40. } }).is_err());
         act(&mut s, NewDrawingAction::Paper);
         act(&mut s, NewDrawingAction::PickPaper { id: Some("cold_press".into()) });
         act(&mut s, NewDrawingAction::PaperRelief { value: 1000. });
         assert_eq!(paper(&s).1.value, 300.);
-        assert!(s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::PaperRelief { value: f64::NAN } }).is_err());
+        assert!(s.dispatch(UiAction::NewDrawing { id, action: NewDrawingAction::PaperRelief { value: f64::NAN } }).is_err());
         act(&mut s, NewDrawingAction::PaperRelief { value: 39.6 });
         act(&mut s, NewDrawingAction::UsePaper);
         assert_eq!((view(&s).setup.paper.texture.as_deref(), view(&s).setup.paper.relief), (Some("cold_press"), 40));
@@ -977,7 +985,7 @@ mod tests {
         act(&mut s, NewDrawingAction::UsePaper);
         assert!(!view(&s).paper_color_enabled);
         assert_eq!(view(&s).page.relief, None);
-        assert!(s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::PaperColor }).is_err());
+        assert!(s.dispatch(UiAction::NewDrawing { id, action: NewDrawingAction::PaperColor }).is_err());
     }
 
     #[test]

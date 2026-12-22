@@ -19,7 +19,7 @@ use layer_workspace::HostStore;
 use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu};
 use layer_ui::{ChooserFolder, ColorAction, ColorEditorDialogAction, ColorLibrary, ColorLibraryAction, PaletteCommand, PalettePromptAction, ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
     DocumentRequest, ExportDialogAction, ImageLayerDestination, ExportDialogCapabilities, ExportDialogContext, ExportDialogPresetWrite, ExportDialogPreview,
-    ExportFormat, ExportPresets, ExportRecipe, ExportRepeat, HostRequestKind, Localizer, NewDrawingAction, PhotoOpenPolicy, ScreenInfo,
+    ExportFormat, ExportPresets, ExportRecipe, ExportRepeat, HostRequestKind, Localizer, PhotoOpenPolicy, ScreenInfo,
     UiAction, UiChange, UiSession, snapshot::RequestProgress};
 use std::{collections::{HashMap, HashSet}, future::Future, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -1624,7 +1624,7 @@ impl HostRequests {
                 self.dialogs.remove(&id);
                 regions |= self.create(id, session)?;
             } else if self.dialogs.insert(id) {
-                regions |= session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen, untitled } })?.regions;
+                regions |= session.dispatch(UiAction::OpenNewDrawing { screen, untitled })?.regions;
             } else if session.new_drawing_view().is_none() {
                 self.dialogs.remove(&id);
                 regions |= self.create(id, session)?;

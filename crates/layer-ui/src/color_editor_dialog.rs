@@ -39,13 +39,14 @@ impl ColorEditTarget {
 pub enum ColorEditorDialogAction {
     Open { request: u32 },
     OpenBrush { id: String },
-    Edit { action: ColorEditorAction },
-    Pick,
-    Apply,
-    Cancel,
+    Edit { id: u32, action: ColorEditorAction },
+    Pick { id: u32 },
+    Apply { id: u32 },
+    Cancel { id: u32 },
 }
 
 pub(super) struct ColorEditorDialog {
+    pub(super) id: u32,
     target: ColorEditTarget,
     session: ColorEditorSession,
     epoch: u64,
@@ -126,6 +127,7 @@ pub struct ColorEditorFormView {
 
 #[derive(Clone, Debug)]
 pub struct ColorEditorDialogView {
+    pub id: u32,
     pub form: ColorEditorFormView,
     pub cancel: Arc<str>,
     pub add_current: Arc<str>,
@@ -148,6 +150,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let strip = self.eyedropper.editor.then(|| dialog.session.editor.strip(sample).ok()).flatten()
             .map(|view| ColorPickStrip { view, colors: [original, sample] });
         Some(ColorEditorDialogView {
+            id: dialog.id,
             form,
             cancel: l.text(MessageId::COMMON_CANCEL),
             add_current: l.text(MessageId::NATIVE_PALETTES_ADD_CURRENT),
@@ -171,31 +174,32 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let (target, editor) = ColorEditTarget::editor(&kind, self.state.display_colors()).ok_or("Choose a color to edit")?;
                 self.retire_host_request(request)?;
                 let editor = editor.map_err(|error| error.message(self.localization()))?;
-                self.color_editor = Some(ColorEditorDialog { target, session: ColorEditorSession::new(editor), epoch: self.state.document_file.epoch });
+                self.color_editor = Some(ColorEditorDialog { id: crate::next_dialog_id(), target, session: ColorEditorSession::new(editor), epoch: self.state.document_file.epoch });
                 Ok(Vec::new())
             }
             ColorEditorDialogAction::OpenBrush { id } => {
                 let color = self.state.brush_settings.as_ref().and_then(|view| view.sections.iter().flat_map(|group| &group.colors)
                     .find(|color| color.id == id)).map(|color| color.color).ok_or("Choose a brush color to edit")?;
                 let editor = ColorEditor::for_color(self.state.display_colors(), color, false).map_err(|error| error.message(self.localization()))?;
-                self.color_editor = Some(ColorEditorDialog { target: ColorEditTarget::Brush(id), session: ColorEditorSession::new(editor), epoch: self.state.document_file.epoch });
+                self.color_editor = Some(ColorEditorDialog { id: crate::next_dialog_id(), target: ColorEditTarget::Brush(id), session: ColorEditorSession::new(editor), epoch: self.state.document_file.epoch });
                 Ok(Vec::new())
             }
-            ColorEditorDialogAction::Edit { action } => {
+            ColorEditorDialogAction::Edit { action, .. } => {
                 self.color_editor.as_mut().ok_or("The color editor is not open")?.session.apply(action);
                 Ok(Vec::new())
             }
-            ColorEditorDialogAction::Pick => {
+            ColorEditorDialogAction::Pick { .. } => {
                 let dialog = self.color_editor.as_ref().ok_or("The color editor is not open")?;
                 Ok(vec![UiAction::ColorPicker { action: ColorPickerAction::Editor { original: dialog.session.editor.value(), touch_offset: 0. } }])
             }
-            ColorEditorDialogAction::Apply | ColorEditorDialogAction::Cancel => {
+            ColorEditorDialogAction::Apply { .. } | ColorEditorDialogAction::Cancel { .. } => {
+                let apply = matches!(action, ColorEditorDialogAction::Apply { .. });
                 let dialog = self.color_editor.take().ok_or("The color editor is not open")?;
                 let editor = &dialog.session.editor;
                 let memory = editor.memory_action().map(|action| UiAction::Color { action });
                 let current = dialog.epoch == self.state.document_file.epoch;
-                if action == ColorEditorDialogAction::Apply && !current { self.raise_message_notice(MessageId::COMMON_ACTION_FAILED); }
-                let accept = (action == ColorEditorDialogAction::Apply && current).then(|| dialog.target.accept(editor.value(), editor.intensity()));
+                if apply && !current { self.raise_message_notice(MessageId::COMMON_ACTION_FAILED); }
+                let accept = (apply && current).then(|| dialog.target.accept(editor.value(), editor.intensity()));
                 Ok(memory.into_iter().chain(accept).collect())
             }
         }

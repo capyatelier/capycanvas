@@ -56,6 +56,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn open_brush_restore_sheet(&mut self, staged: StagedBrushBackup) -> UiChange {
         self.open_library_sheet(BrushLibrarySheet::RestoreBackup {
+            id: crate::next_dialog_id(),
             token: staged.token,
             source_name: staged.source_name,
             asset_count: staged.asset_count,
@@ -789,7 +790,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         extra_regions |= self.reveal_library_target(set, Some(id));
                         self.refresh_commands();
                     }
-                    BrushLibraryAction::CloseSheet => {
+                    BrushLibraryAction::CloseSheet { .. } => {
                         if let Some(s) = self.brush_settings.as_mut() { s.library_sheet = None; }
                     }
                     BrushLibraryAction::RequestImport => {
@@ -815,20 +816,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let manifest = self.tools.capture_abr_pack(&target, &self.state.localization)?;
                         let name = manifest.name.clone().unwrap_or_else(|| library_tool_label(Tool::Brush, &self.state.localization).to_string());
                         let notes = crate::brush_pack::abr_export_loss_notes(&manifest, &self.state.localization);
-                        let _ = self.open_library_sheet(BrushLibrarySheet::ExportAbr { target, name, notes }, false);
+                        let _ = self.open_library_sheet(BrushLibrarySheet::ExportAbr { id: crate::next_dialog_id(), target, name, notes }, false);
                     }
-                    BrushLibraryAction::ConfirmExportAbr { target } => {
+                    BrushLibraryAction::ConfirmExportAbr { target, .. } => {
                         let _ = self.tools.capture_abr_pack(&target, &self.state.localization)?;
                         if let Some(s) = self.brush_settings.as_mut() { s.library_sheet = None; }
                         self.request(HostRequestKind::BrushLibrary { request: BrushLibraryHostRequest::ExportAbr { target } })?;
                         extra_regions |= crate::regions::HOST;
                     }
-                    BrushLibraryAction::SetRestoreBackupMode { mode } => {
+                    BrushLibraryAction::SetRestoreBackupMode { mode, .. } => {
                         if let Some(BrushLibrarySheet::RestoreBackup { mode: current, .. }) = self.brush_settings.as_mut().and_then(|s| s.library_sheet.as_mut()) {
                             *current = mode;
                         }
                     }
-                    BrushLibraryAction::ConfirmRestoreBackupSheet => {
+                    BrushLibraryAction::ConfirmRestoreBackupSheet { .. } => {
                         let Some(BrushLibrarySheet::RestoreBackup { token, mode, asset_count, asset_bytes, capacity, .. }) =
                             self.brush_settings.as_ref().and_then(|s| s.library_sheet.as_ref())
                         else {
@@ -962,13 +963,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn build_library_sheet_view(&self, sheet: &BrushLibrarySheet) -> Option<BrushLibrarySheetView> {
         let l = &self.state.localization;
         match sheet {
-            BrushLibrarySheet::RestoreBackup { source_name, asset_count, asset_bytes, capacity, mixed_other_files, mode, .. } => {
+            BrushLibrarySheet::RestoreBackup { id, source_name, asset_count, asset_bytes, capacity, mixed_other_files, mode, .. } => {
                 let capacity_error = import_capacity_error(*capacity, *asset_count, *asset_bytes, l);
                 let confirm_label = l.text(match mode {
                     crate::brush_pack::RestoreBackupMode::Merge => MessageId::BRUSH_LIBRARY_RESTORE_MERGE_CONFIRM,
                     crate::brush_pack::RestoreBackupMode::Replace => MessageId::BRUSH_LIBRARY_RESTORE_REPLACE_CONFIRM,
                 });
                 Some(BrushLibrarySheetView::RestoreBackup {
+                    id: *id,
                     title: l.text(MessageId::BRUSH_LIBRARY_RESTORE_TITLE),
                     body: l.text(MessageId::BRUSH_LIBRARY_RESTORE_BODY),
                     source_name: source_name.clone(),
@@ -983,7 +985,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     confirm_label,
                 })
             }
-            BrushLibrarySheet::ExportAbr { target, name, notes } => {
+            BrushLibrarySheet::ExportAbr { id, target, name, notes } => {
                 let mut args = fluent_bundle::FluentArgs::new();
                 args.set("name", name.as_str());
                 let body = l.format(
@@ -992,6 +994,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 );
                 let bullet_notes = notes.iter().map(|n| format!("• {n}")).collect();
                 Some(BrushLibrarySheetView::ExportAbr {
+                    id: *id,
                     target: target.clone(),
                     title: l.text(MessageId::BRUSH_LIBRARY_EXPORT_ABR_TITLE),
                     body,
