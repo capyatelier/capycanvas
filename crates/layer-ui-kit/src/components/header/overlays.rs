@@ -3058,4 +3058,97 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn dialog_surface_border_paints_above_sidebar_fill_in_high_contrast() {
+        let vp = [1200.0, 800.0];
+        let loc = Localizer::shared(UiLanguage::English);
+        let mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+        for base in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let theme = base.with_high_contrast(true);
+            let pool = StableTransformPool::<u64>::default();
+            let scroll = ScrollView::new(ctk::ScrollAreaKey(9));
+            let scrollbars = ctk::ScrollbarReveal::default();
+            let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
+                let page = PageDialog {
+                    intent: layer_ui::DialogIntent::editor(None),
+                    presentation: layer_ui::DialogPresentation::Floating,
+                    class: CapyDialog::Modal,
+                    name: "Settings",
+                    title: "General",
+                    subtitle: None,
+                    style: FormStyle::Preferences,
+                    natural: [780.0, 520.0],
+                    height: PageHeight::Natural,
+                    start: None,
+                    end: None,
+                    side: Some(PageSidebar {
+                        kind: PaneKind::Sidebar,
+                        title: "Settings",
+                        start: None,
+                        bar: None,
+                        form: Form { blocks: Vec::new() },
+                    }),
+                    form: Form { blocks: Vec::new() },
+                    footer: PageFooter {
+                        lead: Form { blocks: Vec::new() },
+                        buttons: Vec::new(),
+                    },
+                    scroll: &scroll,
+                    pool: &pool,
+                    scroll_key: 9u64,
+                    slider_key: |k| k,
+                    scrollbars: &scrollbars,
+                    page: DialogPage {
+                        key: 1,
+                        direction: std::cmp::Ordering::Equal,
+                        transform: ctk_scene::TransformId::ROOT,
+                    },
+                    stack: None,
+                };
+                let transforms = |_| ctk_scene::TransformId::ROOT;
+                let mut missing = Vec::new();
+                let _ = mount_dialogs::<u8, u8, u8, u64>(
+                    ctx,
+                    0,
+                    mount,
+                    &loc,
+                    &theme,
+                    DialogView {
+                        area: layer_ui::Bounds { x: 0.0, y: 0.0, width: vp[0], height: vp[1] },
+                        viewport: vp,
+                        presentation: layer_ui::DialogPresentation::Floating,
+                        notice: None,
+                        search: None,
+                        alert: None,
+                        pages: vec![page],
+                        progress: None,
+                        transforms: &transforms,
+                    },
+                    &mut missing,
+                );
+            })));
+            let mut asm = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+            let mut target = asm.splice_target();
+            comps.build_scene(&(), vp, 1.0, &mut target);
+
+            let dialog_border = ctk::DialogCatalog::dialog_style(&theme, CapyDialog::Modal, ctk::SurfaceTone::Opaque, Interaction::NONE).surface_border;
+            assert!(dialog_border.width > 0.0, "high-contrast modal dialog has a border");
+            let sidebar_idx = asm.list.commands.iter().position(|cmd| matches!(
+                cmd,
+                ctk_scene::DrawCmd::QuadSdf { fill, .. } if *fill == theme.palette.sidebar.0
+            )).expect("opaque sidebar fill");
+            let border_idx = asm.list.commands.iter().rposition(|cmd| matches!(
+                cmd,
+                ctk_scene::DrawCmd::QuadSdf { border_width, border_color, .. }
+                    if (*border_width - dialog_border.width).abs() < 1e-3 && *border_color == dialog_border.color.0
+            )).expect("high-contrast dialog surface border");
+            assert!(
+                border_idx > sidebar_idx,
+                "dark={}: dialog surface border ({border_idx}) must paint after opaque sidebar fill ({sidebar_idx})",
+                theme.palette.dark,
+            );
+        }
+    }
 }
