@@ -2582,11 +2582,11 @@ mod tests {
             let _ = renderer.submit_when_ready(packet(&document), None);
         }
         #[test]
-        fn brush_thumb_shape_is_a_fourth_power_superellipse_profile() {
+        fn brush_thumb_shape_follows_capy_corner_curve_superellipse_profile() {
             assert_eq!(BRUSH_THUMB_SHAPE.along, 12.0);
             assert_eq!(BRUSH_THUMB_SHAPE.across, 28.0);
             assert_eq!(BRUSH_THUMB_SHAPE.corner_radius, BRUSH_THUMB_SHAPE.along * 0.5);
-            assert_eq!(BRUSH_THUMB_SHAPE.exponent, 4.0);
+            assert_eq!(BRUSH_THUMB_SHAPE.exponent, 3.0);
             assert_eq!(BRUSH_THUMB_SHAPE.half_extents(), [14.0, 6.0]);
         }
 
@@ -2642,7 +2642,10 @@ mod tests {
                 }
             }
             assert!(max_err <= 1e-6, "numeric panel profile diverged from closed-form n=4 by {max_err}");
-            assert_eq!(crate::panel_geometry::panel_profiles(), numeric.as_slice());
+            assert_eq!(
+                crate::panel_geometry::panel_profiles(),
+                crate::panel_profile::generate(crate::CAPY_CORNER_CURVE).as_slice(),
+            );
         }
     }
 

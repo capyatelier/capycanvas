@@ -160,8 +160,13 @@ impl PanelContour {
             }
             return;
         }
-        if let Some(cut)=self.gaps.iter().map(|g|(g[0]+g[1])/2.)
-            .find(|y|*y>self.clip[0]+0.0001 && *y<self.clip[1]-0.0001) {
+        let anchor = self.anchors[0];
+        if let Some(cut) = self.gaps.iter().flat_map(|g| [
+            Some((g[0] + g[1]) / 2.),
+            (anchor[0] > g[0] && anchor[0] < g[1]).then_some((g[0] + anchor[0]) / 2.),
+            (anchor[1] > g[0] && anchor[1] < g[1]).then_some((anchor[1] + g[1]) / 2.),
+        ].into_iter().flatten())
+            .find(|y| *y > self.clip[0] + 0.0001 && *y < self.clip[1] - 0.0001) {
             let mut a=self.clone();a.clip[1]=cut;a.patches(tolerance,result);
             let mut b=self.clone();b.clip[0]=cut;b.patches(tolerance,result);
             return;

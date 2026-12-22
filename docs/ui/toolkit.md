@@ -14,7 +14,7 @@ top of them.
 | Layer | Crate | Responsibility |
 | --- | --- | --- |
 | Toolkit | `ctk` | Components, layout, hit testing, focus, the accessibility tree, animation, overlays, text editing, pointer and gesture dispatch. Forbids `unsafe`. |
-| | `ctk-scene` | Windowless scene model: geometry, properties, damage and cursors. |
+| | `ctk-scene` | Windowless scene model: geometry (`Radii::capsule`, `Radii::inset`, `PopupOutline::radii`, re-exported `display_geometry::CornerCurve`), properties, damage and cursors. |
 | | `ctk-render` | The `wgpu` renderer for scenes: compositor, layer cache, text, icons and path masks. |
 | | `ctk-runtime` | The traits a shell implements, the input router, lifecycle, frame pacing, IME and platform services. |
 | | `ctk-loop` | The frame loop, stepped clock and worker, and the Linux and Android kernel clock and loop waker. |
@@ -34,9 +34,13 @@ application on one shell each.
 
 - **Behaviour, state, validation and text:** `layer-ui`, then a headless test.
 - **A control that other screens could use, its states and motion:** `ctk`, with
-  its theme tokens in `layer-ui-kit`. To make an element shrink while it is
-  pressed, wrap its painting in `PaintCtx::press_surface` with a stable key and
-  `CapyTheme::press()`. Under reduced motion it shows the pressed tint instead.
+  its theme tokens in `layer-ui-kit`. An app chooses one corner curve for the
+  run by overriding `CtkApp::corner_curve()` (default `CornerCurve::SQUIRCLE`),
+  which `ctk-runtime` passes through `PipelineHost::with_corner_curve()`,
+  `PaintCtx::corner_curve()`, and `HitTestRegions`. To make an
+  element shrink while it is pressed, wrap its painting in
+  `PaintCtx::press_surface` with a stable key and `CapyTheme::press()`. Under
+  reduced motion it shows the pressed tint instead.
 - **What a screen contains and how it reacts:** `layer-ui-app`.
 - **Pointer, touch and pen routing and gesture claims:** `ctk` and
   `ctk-runtime`, never a per-screen branch on the device or phase. Inside a
@@ -65,7 +69,7 @@ Window-free tests keep the layers apart. Run them with the crate you changed.
 
 | Test | Checks |
 | --- | --- |
-| `cargo test --locked -p ctk --test pattern_guards` | Only the resolver writes cursors, interaction state is derived instead of stored, phase and device branches live in ctk claims, screens declare no thresholds, deadlines, tweens or double-click timing, drag and direct claims use named kit roles (G22), only `ctk::text_edit` reads the Ctrl and Command keys; shortcuts and text editing ask `KeyModifiers::primary`, `word` or `shortcut`, and every shell reports modifier changes as `KeyEvent::Modifiers`, from which `ctk::ModifierKeys` gives the app one press and release per held Shift, Ctrl, Alt or logo key. Each rule lists its allowed sites. |
+| `cargo test --locked -p ctk --test pattern_guards` | Only the resolver writes cursors, interaction state is derived instead of stored, phase and device branches live in ctk claims, screens declare no thresholds, deadlines, tweens or double-click timing, only circles/pills/bubbles use circular corners (G18) and `layer-ui-app` declares no non-token corner radii or rounded-corner `ShapeKind` literals (G18b), drag and direct claims use named kit roles (G22), only `ctk::text_edit` reads the Ctrl and Command keys; shortcuts and text editing ask `KeyModifiers::primary`, `word` or `shortcut`, and every shell reports modifier changes as `KeyEvent::Modifiers`, from which `ctk::ModifierKeys` gives the app one press and release per held Shift, Ctrl, Alt or logo key. Each rule lists its allowed sites. |
 | `cargo test --locked -p layer-ui-app --lib l0_workspace_crates_keep_ctk_shells_and_shared_policy_apart` | Shells never name the app, and timer, node-ID and reported-state sites stay within their allowance tables. |
 | `cargo test --locked -p layer-ui-kit --lib ui_boundary` and `cargo test --locked -p layer-ui-app --lib layer_ui_app_boundary_scan_forbids_raw_style_and_draw_cmds` | Components take colours, radii and metrics from tokens, and screens draw through components. |
 

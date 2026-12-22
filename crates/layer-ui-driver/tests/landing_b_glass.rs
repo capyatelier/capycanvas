@@ -282,7 +282,7 @@ impl ComposedRig {
         let queue = r.queue();
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let presenter = ViewportPresenter::for_renderer(r, format);
-        let ui = UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None);
+        let ui = UiRenderer::with_pipeline_host(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None, ctk_render::PipelineHost::default().with_corner_curve(layer_ui::CAPY_CORNER_CURVE));
         let driver = CompositorDriver::new(device, queue, ui);
         let chrome = ComposedChrome::default();
         chrome.set_textures(device, [
@@ -3172,7 +3172,7 @@ fn recheck9_sketch_header_hover_leaves_frosted_slider_knobs_out_of_base_damage()
     let chrome = ComposedChrome::default();
     chrome.set_textures(device, [make_chrome_tex(device, extent, "r9 sk0"), make_chrome_tex(device, extent, "r9 sk1")]);
     let mut driver = CompositorDriver::new(
-        device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+        device, queue, UiRenderer::with_pipeline_host(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None, ctk_render::PipelineHost::default().with_corner_curve(layer_ui::CAPY_CORNER_CURVE)),
     );
     let mut now_ns = frame_ns;
     let mut scene_seq = 0u64;
@@ -3655,7 +3655,7 @@ fn owner_main_menu_and_more_open_close_have_zero_full_window_base_passes() {
             make_chrome_tex(device, extent, "owner base 1"),
         ]);
         let mut driver = CompositorDriver::new(
-            device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+            device, queue, UiRenderer::with_pipeline_host(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None, ctk_render::PipelineHost::default().with_corner_curve(layer_ui::CAPY_CORNER_CURVE)),
         );
         let mut now_ns = frame_ns;
         let mut scene_seq = 0u64;

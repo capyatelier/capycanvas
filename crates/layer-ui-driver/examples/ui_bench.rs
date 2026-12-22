@@ -379,12 +379,13 @@ fn main() {
         queue.submit(Some(encoder.finish()));
     }
 
-    let mut renderer = UiRenderer::new(
+    let mut renderer = UiRenderer::with_pipeline_host(
         &device,
         &queue,
         wgpu::TextureFormat::Rgba8Unorm,
         SurfaceColorSpace::Srgb,
         None,
+        ctk_render::PipelineHost::default().with_corner_curve(layer_ui::CAPY_CORNER_CURVE),
     );
     let compile_ms = renderer.compile_ms();
     register_capy_render_nodes(&mut renderer);

@@ -244,7 +244,7 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
     let mut driver = CompositorDriver::new(
         rasterizer.device(),
         rasterizer.queue(),
-        UiRenderer::new(rasterizer.device(), rasterizer.queue(), wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
+        UiRenderer::with_pipeline_host(rasterizer.device(), rasterizer.queue(), wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None, ctk_render::PipelineHost::default().with_corner_curve(layer_ui::CAPY_CORNER_CURVE)),
     );
     let (chrome_tex, chrome_view) = make_tex(rasterizer.device(), small, "zero_glass_chrome");
     driver.render(rasterizer.device(), rasterizer.queue(), &chrome_view, small, 0, Some(&strength_tx));
@@ -479,7 +479,7 @@ fn selective_punch_measures_edge_error_on_fractional_tab_concave_foot_and_hover_
     let mut driver = CompositorDriver::new(
         device,
         queue,
-        UiRenderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
+        UiRenderer::with_pipeline_host(device, queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None, ctk_render::PipelineHost::default().with_corner_curve(layer_ui::CAPY_CORNER_CURVE)),
     );
     let mut presenter = ViewportPresenter::for_renderer(&rasterizer, wgpu::TextureFormat::Rgba8Unorm);
 
@@ -750,7 +750,7 @@ fn plain_bubble_face_and_arc_punch_earlier_panel_ink_in_light_and_dark() {
         let pres_px = readback_rgba8(device, queue, &pres_tex, extent);
 
         let mut driver = CompositorDriver::new(
-            device, queue, UiRenderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
+            device, queue, UiRenderer::with_pipeline_host(device, queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None, ctk_render::PipelineHost::default().with_corner_curve(layer_ui::CAPY_CORNER_CURVE)),
         );
         let (ch_with_tex, ch_with_view) = make_tex(device, extent, "plain_ch_with");
         driver.render(device, queue, &ch_with_view, extent, 0, Some(&tx_with));

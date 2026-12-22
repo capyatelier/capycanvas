@@ -86,7 +86,8 @@ fn rail_glass_cpu_thumb_shape_uniform_matches_shared_definition() {
     assert_eq!(uniforms.len(), 1);
     assert_eq!(uniforms[0].thumb_shape, rail_thumb_shape_uniform());
     let eval_e = |x: f32, y: f32| ((x.abs() / hx).powf(shape.exponent) + (y.abs() / hy).powf(shape.exponent)).powf(1.0 / shape.exponent);
-    assert!(eval_e(13.0, 3.75) < 1.0);
+    assert!(eval_e(12.0, 3.5) < 1.0);
+    assert!(eval_e(13.0, 3.75) > 1.0);
     assert!(eval_e(12.0, 5.5) > 1.0);
     assert!(eval_e(13.0, 4.5) > 1.0);
 }

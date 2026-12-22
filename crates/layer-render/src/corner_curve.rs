@@ -1,3 +1,3 @@
 use display_geometry::CornerCurve;
 
-pub const CAPY_CORNER_CURVE: CornerCurve = CornerCurve::SQUIRCLE;
+pub const CAPY_CORNER_CURVE: CornerCurve = CornerCurve::new(3.0);

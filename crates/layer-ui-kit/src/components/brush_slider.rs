@@ -1808,14 +1808,14 @@ mod tests {
                                 + (y.abs() / hy).powf(BRUSH_THUMB_SHAPE.exponent);
                             e4 <= 1.0
                         };
-                        for sample in [[13.0, 3.75], [12.0, 5.5], [13.0, 4.5], [0.0, 5.9], [13.9, 0.0], [0.0, 6.1], [14.1, 0.0]] {
+                        for sample in [[12.0, 3.5], [13.0, 3.75], [12.0, 5.5], [13.0, 4.5], [0.0, 5.9], [13.9, 0.0], [0.0, 6.1], [14.1, 0.0]] {
                             assert_eq!(
                                 ctk_scene::rect_contains_shape(centered, ShapeKind::Superellipse, Radii::ZERO, sample, layer_ui::CAPY_CORNER_CURVE),
                                 phone_inside(sample[0], sample[1]),
-                                "desktop knob outline matches phone fourth-power superellipse at {sample:?}",
+                                "desktop knob outline matches phone superellipse at {sample:?}",
                             );
                         }
-                        assert!(ctk_scene::rect_contains_shape(centered, ShapeKind::Superellipse, Radii::ZERO, [13.0, 3.75], layer_ui::CAPY_CORNER_CURVE));
+                        assert!(ctk_scene::rect_contains_shape(centered, ShapeKind::Superellipse, Radii::ZERO, [12.0, 3.5], layer_ui::CAPY_CORNER_CURVE));
 
                         alphas.push(tint[3]);
                         let (_, pressed) = paint_slider(&glass, binding, axis, Interaction::PRESSED, &marks);
@@ -2582,8 +2582,9 @@ mod tests {
                 let (bm_cx, bm_cy) = (bm.x + bm.width * 0.5, bm.y + bm.height * 0.5);
                 for i in 0..=32 {
                     let th = std::f32::consts::FRAC_PI_2 * (i as f32) / 32.0;
-                    let rx = bm_r * th.cos().max(0.0).sqrt();
-                    let ry = bm_r * th.sin().max(0.0).sqrt();
+                    let [px, py] = curve.point_on_quadrant(th);
+                    let rx = bm_r * px;
+                    let ry = bm_r * py;
                     for pt in [[bm_cx + rx, bm_cy - ry], [bm_cx + rx, bm_cy + ry]] {
                         let clearance = superellipse_clearance(pt, card);
                         assert!(

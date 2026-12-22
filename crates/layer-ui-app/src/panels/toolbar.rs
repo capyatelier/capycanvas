@@ -1839,7 +1839,7 @@ mod tests {
 
         let vpf = [844.0f32, 390.0];
         let scale = 2.0f32;
-        let sample_px = [1605.0f32, 282.0];
+        let sample_px = [1609.0f32, 282.0];
         let sample_dp = [sample_px[0] / scale, sample_px[1] / scale];
 
         let build = |choice: u32| {
@@ -1903,7 +1903,7 @@ mod tests {
         let curve = off_scene.hit_regions.corner_curve();
         let solid_inside = ctk_scene::rect_contains_shape(solid_world, solid_shape, solid_radii, sample_dp, curve);
         assert_eq!(solid_inside, glass_inside, "solid phone thumb matches live glass superellipse at {sample_px:?} px");
-        assert!(!solid_inside, "sample {sample_px:?} px lies outside the 4th-power superellipse (e^4={glass_e4:.3})");
+        assert!(!solid_inside, "sample {sample_px:?} px lies outside the superellipse (e^n={glass_e4:.3})");
         assert!(
             ctk_scene::rect_contains_shape(solid_world, ShapeKind::Squircle, Radii::uniform(layer_ui_kit::CAPY_METRICS.brush_thumb_radius * glass_sc), sample_dp, curve),
             "corner-only squircle would falsely include {sample_px:?} px (solid_world={solid_world:?}, sample_dp={sample_dp:?}, e4={glass_e4:.3})",

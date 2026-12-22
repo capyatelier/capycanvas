@@ -176,6 +176,16 @@ measured on low and mid tiers:
   sides, drawers and menus hold 60 fps apart from single slow trials that also
   occur on main. The Strength rail drag misses on both builds (about 45 fps,
   50 ms p99). Landscape, dark and Transparency Off are not measured.
+- Superellipse corners (2026-12-21, `536e05e82b` → `16b2e66952`, three mirrored
+  fresh-launch passes): UI and glass shaders draw corners with a polynomial
+  instead of `pow`. Displayed fps, main → branch: MovinkPad 11 pen
+  90.42 → 90.48, pan 55.53 → 55.65, toolbar hover 89.04 → 88.97; Galaxy Note 10
+  pen 60.19 → 60.24, pan 59.24 → 59.18, hover 62.23 → 62.29; RubensTab T8,
+  standing in for the reserved TCL, pen 60.41 → 60.36, pan 59.57 → 59.56, hover
+  59.96 → 59.83. Menu open and close latency held on all three; the T8
+  presented 15 → 17 frames for it. A six-pass Note 10 pen rerun gave main and
+  the branch five 33 ms gaps each. MovinkPad pan misses 90 fps on both builds.
+  The switch to `n = 3` changes only the polynomial's constants.
 
 The tier tables identify the exact frozen builds and measurement conditions.
 Exact GPU bounds queries on the top-tier 61 MP canvas take 95–135 ms for a

@@ -3,11 +3,18 @@
 [Workspace and UI](README.md) · [Shared UI](shared-ui.md) ·
 [Toolbar components](toolbar-components.md)
 
-The drawing interface rounds corners with superellipses (CSS
-`corner-shape: squircle`, |x|⁴ + |y|⁴ = 1 within each corner box) instead of
-circular arcs. A squircle corner stays flat for longer and turns more tightly
-than a circle of the same radius, so an 18px squircle reads about as soft as
-the former 8–10px circular corners.
+The drawing interface rounds corners with superellipses (|x|^n + |y|^n = 1
+within each corner box) instead of circular arcs. Capy Canvas sets one app-wide
+corner curve, `CAPY_CORNER_CURVE` (`n = 3`, defined in `layer-render` and
+re-exported by `layer-ui`), while `ctk`'s default curve stays `n = 4`.
+`CornerCurve` in `display-geometry` (re-exported by `ctk-scene`) owns both the
+exact CPU curve math and the degree-5 polynomial WGSL helper snippet injected
+into `ctk-render`'s UI shaders and `layer-render-wgpu`'s backdrop blur shader,
+so drawing, glass, hit testing, popups, concave panel joins (baked at build time
+by `layer-render/build.rs`), and the phone brush rail all follow the same
+exponent from `CtkApp::corner_curve()`. A superellipse corner stays flat for
+longer and turns more tightly than a circle of the same radius, keeping the
+shared 18px/13px radius numbers softer without changing layout.
 
 ## Radii
 
@@ -111,10 +118,13 @@ window corner. They use `ShapeKind::Circle`.
 
 ## Corner fit
 
-A circle with 0.54 of a squircle's radius contains that squircle; the two meet
-at 45°. `layer_ui::CORNER_FIT` is this ratio. The ctk renderer's squircle
-shader keeps every painted pixel inside the fitted circle, which a renderer test
-checks at each display scale in both themes.
+A circle with `CornerCurve::circle_fit()` of a superellipse's radius contains
+that corner; the two meet at 45° (`(1 - 2^(-1/n)) / (1 - 2^(-1/2))`).
+`layer_ui::LEGACY_CSS_CORNER_FIT` (`0.54`, the `n = 4` factor) stays as the
+conversion constant for legacy CSS-derived radii so every control keeps its
+radius number. The ctk renderer's squircle shader keeps every painted pixel
+inside the fitted circle for its curve, which renderer tests check at each
+display scale in both themes.
 
 Open drawers publish their source bounds and direction, and panel groups,
 collapsed columns and drawer bodies square the same corners as
@@ -122,8 +132,11 @@ collapsed columns and drawer bodies square the same corners as
 
 ## Checks
 
-- ctk: `cargo test --locked -p ctk-render --lib squircle_corners_match_superellipse_and_corner_fit`
-  checks the corner formula and fit at each scale in both themes.
+- ctk: `cargo test --locked -p display-geometry --lib` checks the generated
+  polynomial against exact `CornerCurve` math across `n = 2..=4`.
+  `cargo test --locked -p ctk-render --lib squircle_corners_match_superellipse_and_corner_fit`
+  and `polynomial_corner_curve_renders_n4_and_n275_and_keeps_circles_unchanged`
+  check the corner formula, shaders, and fit at each scale in both themes.
   `cargo test --locked -p layer-ui --lib tab_hover_bottom_corners_follow_selection_and_membership`
   covers the tab hover feet, and
   `cargo test --locked -p layer-ui-kit --lib thumbnail_editing_outline_is_3px_accent_inset_neg2_and_independent_of_row_selection`
