@@ -471,7 +471,7 @@ impl HostState {
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
             launch: Default::default(),
             workspace_close_recovery_open: false, copied: None, session_recovery: None,
-            command_search: SearchDialogState::default(),
+            command_search: SearchDialogState::new(crate::panel_ctx::scroll_keys::OverlayScroll::CommandResults.key()),
             dialogs: Default::default(),
             brush_settings: Default::default(),
             calibration: Default::default(),
@@ -596,14 +596,14 @@ impl HostState {
             .chain(self.brush_settings.form.scroll_views())
             .chain(self.brush_settings.library.scroll_views())
             .chain(self.calibration.form.scroll_views())
-            .chain([&self.configuration_scroll, &self.gallery_scroll, &self.gallery_sidebar_scroll, self.workspace.zoom.scroll(), self.phone.menu_nav.scroll(), &self.phone.drawer_scroll])
+            .chain([&self.configuration_scroll, &self.gallery_scroll, &self.gallery_sidebar_scroll, self.workspace.zoom.scroll(), self.phone.menu_nav.scroll(), &self.phone.drawer_scroll, self.command_search.results()])
     }
     pub(crate) fn scroll_view_mut(&mut self, key: ScrollAreaKey) -> Option<&mut ScrollView> {
         self.panels.scroll_views_mut().chain(self.dialogs.scroll_views_mut())
             .chain(self.brush_settings.form.scroll_views_mut())
             .chain(self.brush_settings.library.scroll_views_mut())
             .chain(self.calibration.form.scroll_views_mut())
-            .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll, self.workspace.zoom.scroll_mut(), self.phone.menu_nav.scroll_mut(), &mut self.phone.drawer_scroll]).find(|view| view.key() == key)
+            .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll, self.workspace.zoom.scroll_mut(), self.phone.menu_nav.scroll_mut(), &mut self.phone.drawer_scroll, self.command_search.results_mut()]).find(|view| view.key() == key)
     }
     pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::offset_y) }
     pub(crate) fn presented_snapshot<'a>(&'a self, layout: &'a LayoutTree) -> Option<&'a UiSnapshot> {

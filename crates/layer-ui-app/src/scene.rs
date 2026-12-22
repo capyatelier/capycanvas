@@ -869,6 +869,11 @@ pub(crate) fn update_snapshot(
     let init_q = search.and_then(|s| s.parameter.as_ref()).and_then(|p| p.parameter.as_ref())
         .map(|pm| pm.text.as_str()).or_else(|| search.map(|s| s.query.as_str())).unwrap_or("");
     state.command_search.sync(search.is_some(), param_key, init_q, CAPY_METRICS.typography.body.size);
+    let shown = state.snapshot.as_deref().and_then(|snap| snap.command_search.as_ref().as_ref());
+    let moved = |view: &layer_ui::CommandSearchView, was: &layer_ui::CommandSearchView|
+        view.selected != was.selected || view.parameter.is_some() != was.parameter.is_some() || view.query != was.query;
+    let changed = match (search, shown) { (Some(view), Some(was)) => moved(view, was), (view, was) => view.is_some() != was.is_some() };
+    if changed { state.command_search.reveal_selection(); }
     if search.is_none() && components.focused_node() == Some(a11y::COMMAND_SEARCH_NODE_ID) {
         components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID));
         components.focus_mut().set_focused_takes_text(false);
@@ -1619,6 +1624,8 @@ pub(crate) fn build_scene_inner(
     let scroll_bindings = assembly.hits.scroll_bindings(&assembly.scrolls, |hit| parts.scroll_key(*hit));
     state.panels.sync_rename_box();
     state.panels.sync_pending_reveals();
+    let revealed = state.command_search.sync_reveal();
+    state.apply_update(components, revealed, &mut unmount_out);
     for req in state.requested_tile_images.borrow_mut().drain(..) {
         if !output.requested_tile_images.iter().any(|existing| existing.key() == req.key()) {
             output.requested_tile_images.push(req);

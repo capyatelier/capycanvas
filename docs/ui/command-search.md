@@ -73,7 +73,8 @@ close button fills the field row's end square.
 the visible workspace, clamped to 48–192px
 (`CommandSearchStyle::top`), anchored independently of the result count. When
 eight results would not fit below that top with 12px to spare, the floating bar
-opens higher, down to 48px. Web
+opens higher, down to 48px. Results that still do not fit scroll under the
+wheel or a finger, and the arrow keys scroll the selected result into view. Web
 and Android apply it to the height left visible by the on-screen keyboard;
 their compact layouts (below 600px/dp wide) keep a 16px edge margin. Escape
 returns from parameter entry to the query, then dismisses. Reopening starts

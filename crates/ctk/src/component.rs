@@ -2368,6 +2368,12 @@ impl ScrollView {
 
     pub fn has_scroll_gesture(&self) -> bool { self.precise.is_some() }
 
+    pub fn stop_motion<Msg>(&mut self) -> Update<Msg> {
+        self.precise = None;
+        let update = Update::ignored().with_effect(Effect::CancelFling(self.key));
+        if self.drag.take().is_some() || self.thumb_drag.take().is_some() { update.with_release() } else { update }
+    }
+
     fn follows_scroll(&self) -> bool { self.precise.as_ref().is_some_and(|precise| !precise.spent) }
 
     pub fn scroll_release_due(&self) -> Option<u64> {

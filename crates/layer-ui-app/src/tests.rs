@@ -13107,28 +13107,96 @@ fn a_short_window_opens_the_command_bar_higher_so_every_result_is_reachable() {
     use layer_ui::CommandSearchAction;
     use layer_ui_kit::components::header::ids::COMMAND_BAR_NODE_ID;
     const MS: u64 = 1_000_000;
-    let viewport = [1280.0, 720.0];
-    let mut session = test_session();
-    session.set_viewport(viewport, [1280, 720]).unwrap();
-    session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
-    session.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Search { text: "e".into() } }).unwrap();
-    let mut host = WorkspaceHost::new();
-    host.set_accessibility_active(true);
-    let mut snap = snap_from(&mut session, None, 1);
-    for now in [MS, 600 * MS, 1200 * MS] {
-        host.update_snapshot(snap.clone(), now);
-        for action in host.build_scene(viewport, 1.0, Some(false), now).actions { session.dispatch(action).unwrap(); }
-        snap = snap_from(&mut session, Some(&snap), now + 1);
-    }
-    let _ = host.build_scene(viewport, 1.0, Some(false), 1800 * MS);
-    let search = snap.command_search.as_ref().as_ref().expect("the command bar is open");
-    assert_eq!(search.results.len(), layer_ui::COMMAND_SEARCH_RESULT_LIMIT);
-    assert!(!search.detail.is_empty(), "the bar shows the selected command's description");
-    let bar = node_bounds(&host, COMMAND_BAR_NODE_ID);
-    assert!(bar.max_y() <= viewport[1] - medium_tile_drawer().padding(), "{bar:?}");
-    for result in &search.results {
-        let row = node_bounds(&host, crate::overlays::OverlayPart::CommandSearchResult(result.id.clone()).node().unwrap());
-        assert!(row.height > 0.0 && row.max_y() <= bar.max_y(), "{} at {row:?} in {bar:?}", result.label);
+    for (viewport, scrolls) in [([1280.0, 720.0], false), ([1024.0, 600.0], true), ([560.0, 500.0], true), ([560.0, 480.0], true)] {
+        let mut session = test_session();
+        session.set_viewport(viewport, [viewport[0] as u32, viewport[1] as u32]).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+        session.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Search { text: "e".into() } }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(&mut session, None, 1);
+        let publish = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, snap: &mut Arc<UiSnapshot>, actions: Vec<UiAction>, now: u64| {
+            for action in actions { session.dispatch(action).unwrap(); }
+            *snap = snap_from(session, Some(snap), now);
+            host.update_snapshot(snap.clone(), now);
+            host.build_scene(viewport, 1.0, Some(false), now)
+        };
+        let mut actions = Vec::new();
+        for now in [MS, 600 * MS, 1200 * MS, 1800 * MS] { actions = publish(&mut host, &mut session, &mut snap, actions, now).actions; }
+        let search = snap.command_search.as_ref().as_ref().expect("the command bar is open").clone();
+        assert_eq!(search.results.len(), layer_ui::COMMAND_SEARCH_RESULT_LIMIT);
+        assert!(!search.detail.is_empty(), "the bar shows the selected command's description");
+        let bar = node_bounds(&host, COMMAND_BAR_NODE_ID);
+        assert!(bar.max_y() <= viewport[1] - medium_tile_drawer().padding(), "{viewport:?}: {bar:?}");
+        let node = |index: usize| crate::overlays::OverlayPart::CommandSearchResult(search.results[index].id.clone()).node().unwrap();
+        let full = node_bounds(&host, node(0)).height;
+        let shown = |host: &WorkspaceHost, index: usize| {
+            let bar = node_bounds(host, COMMAND_BAR_NODE_ID);
+            host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == node(index)).and_then(|(_, n)| n.bounds())
+                .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+                .filter(|b| b.height >= full - 0.5 && b.y >= bar.y && b.max_y() <= bar.max_y())
+        };
+        let last = search.results.len() - 1;
+        let runs_last = |actions: &[UiAction]| actions.iter().any(|action| matches!(action,
+            UiAction::CommandSearch { action: CommandSearchAction::Execute { id, .. } } if *id == search.results[last].id));
+        let centre = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+        if !scrolls {
+            assert!((0..=last).all(|index| shown(&host, index).is_some()), "{viewport:?}: all eight results fit");
+            let up = vec![UiAction::CommandSearch { action: CommandSearchAction::Move { delta: -1 } }];
+            let _ = publish(&mut host, &mut session, &mut snap, up, 1900 * MS);
+            session.set_viewport([560.0, 500.0], [560, 500]).unwrap();
+            snap = snap_from(&mut session, Some(&snap), 2000 * MS);
+            host.update_snapshot(snap.clone(), 2000 * MS);
+            let _ = host.build_scene([560.0, 500.0], 1.0, Some(false), 2000 * MS);
+            assert!(shown(&host, last).is_some(), "shrinking the window keeps the selected last result in view");
+            continue;
+        }
+        assert!(shown(&host, last).is_none(), "{viewport:?}: the last result starts below the bar's results");
+        let read = a11y_action(&mut host, accesskit::Action::Click, node(last), None, 1900 * MS).into_ui_actions().collect::<Vec<_>>();
+        assert!(runs_last(&read), "{viewport:?}: a screen reader runs a result scrolled out of view");
+
+        let mut now = 2000 * MS;
+        for _ in 0..last {
+            now += 100 * MS;
+            let pressed = key(&mut host, ctk::text_edit::KEYSYM_DOWN, "", now).into_ui_actions().collect();
+            let _ = publish(&mut host, &mut session, &mut snap, pressed, now + MS);
+        }
+        assert_eq!(snap.command_search.as_ref().as_ref().unwrap().selected, last);
+        assert!(shown(&host, last).is_some(), "{viewport:?}: the arrow keys scroll the selected result into the bar");
+        assert!(shown(&host, 0).is_none(), "{viewport:?}: the first result scrolls out above");
+
+        let _ = host.scroll_event(centre(shown(&host, last).unwrap()), [0.0, -1000.0], now + 100 * MS);
+        let _ = host.build_scene(viewport, 1.0, Some(false), now + 200 * MS);
+        assert!(shown(&host, 0).is_some() && shown(&host, last).is_none(), "{viewport:?}: the wheel scrolls back to the first result");
+
+        let _ = host.scroll_event(centre(shown(&host, 0).unwrap()), [0.0, 1000.0], now + 300 * MS);
+        let _ = host.build_scene(viewport, 1.0, Some(false), now + 400 * MS);
+        let target = shown(&host, last).unwrap_or_else(|| panic!("{viewport:?}: the wheel scrolls down to the last result"));
+        let clicked = host.pointer_click(centre(target), viewport, now + 500 * MS).into_ui_actions().collect::<Vec<_>>();
+        assert!(runs_last(&clicked), "{viewport:?}: clicking the scrolled-in result runs it");
+
+        let _ = host.scroll_event(centre(target), [0.0, -1000.0], now + 550 * MS);
+        let _ = host.build_scene(viewport, 1.0, Some(false), now + 560 * MS);
+        assert!(shown(&host, 0).is_some(), "{viewport:?}: the list is back at the top before the query changes");
+        let results = crate::panel_ctx::scroll_keys::OverlayScroll::CommandResults.key();
+        let nothing = vec![UiAction::CommandSearch { action: CommandSearchAction::Search { text: "qqqqqqqq".into() } }];
+        let emptied = publish(&mut host, &mut session, &mut snap, nothing, now + 600 * MS);
+        assert!(emptied.effects.contains(&Effect::CancelFling(results)), "{viewport:?}: a query with no matches stops the hidden list's fling");
+        assert!(snap.command_search.as_ref().as_ref().unwrap().results.is_empty());
+        let again = vec![
+            UiAction::CommandSearch { action: CommandSearchAction::Search { text: "e".into() } },
+            UiAction::CommandSearch { action: CommandSearchAction::Move { delta: -1 } },
+        ];
+        let _ = publish(&mut host, &mut session, &mut snap, again, now + 700 * MS);
+        assert_eq!(snap.command_search.as_ref().as_ref().unwrap().selected, last);
+        assert!(shown(&host, last).is_some(), "{viewport:?}: a selection made before the new results were drawn is revealed");
+
+        let close = vec![UiAction::CommandSearch { action: CommandSearchAction::Close }];
+        let closed = publish(&mut host, &mut session, &mut snap, close, now + 800 * MS);
+        assert!(closed.effects.contains(&Effect::CancelFling(results)), "{viewport:?}: closing stops the fling");
+        let reopen = vec![UiAction::Invoke { command: CommandId::SearchCommands }];
+        let reopened = publish(&mut host, &mut session, &mut snap, reopen, now + 900 * MS);
+        assert!(reopened.effects.contains(&Effect::CancelFling(results)), "{viewport:?}: reopening stops a fling left from before the close");
     }
 }
 

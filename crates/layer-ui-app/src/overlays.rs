@@ -409,7 +409,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
             let s = ctx.state().phone.sheet.retiring_snapshot(|k| k == kind).or(ctx.frame().snapshot)?;
             let search_key = (kind == layer_ui::PhoneSheetKind::CommandSearch).then(|| {
                 let f = ctx.state().command_search.field();
-                (f.is_open(), f.is_composing(), f.revision())
+                (f.is_open(), f.is_composing(), f.revision(), ctx.state().command_search.results().revision())
             });
             let form_key = crate::phone::is_canvas_panel_kind(kind).then(|| (
                 ctx.state().dialogs.has_contact(),
@@ -441,13 +441,12 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
             match kind {
                 layer_ui::PhoneSheetKind::CommandSearch => {
                     if let Some(search) = snap.command_search.as_ref().as_ref() {
-                        let field = state.command_search.field();
                         let card_hit = overlay_reg(&mut parts, mount, OverlayPart::DialogCard);
                         let grip_hit = overlay_reg(&mut parts, mount, OverlayPart::Form(FormPart { item: DialogItem::SheetGrip, target: FormTarget::Activate }));
                         let (presented, ()) = crate::phone::paint_phone_sheet(out, state, &theme, &phone, kind, snap, now_ns, true, |out, presented, local, content, filter_footer| {
                             out.hit_unconditional(local.open_rect, card_hit);
                             if let Some(grip) = local.grip_hit && !presented.retiring { out.hit_unconditional(grip, grip_hit); }
-                            paint_command_search_body(out, &mut parts, ComponentKey::Popups, mount, phone.viewport, content, (search, field), loc.as_ref(), &theme, presented.retiring);
+                            paint_command_search_body(out, &mut parts, ComponentKey::Popups, mount, phone.viewport, content, &command_search_paint(state, search, &scrollbars), loc.as_ref(), &theme, presented.retiring);
                             if let Some((bar, footer)) = filter_footer {
                                 mount_edge_sheet_filter_footer(out, &mut parts, ComponentKey::Popups, mount, &theme, footer, bar, open_menu, a11y::COMMAND_BAR_NODE_ID, crate::phone::bind_phone_footer_part);
                             }
@@ -527,7 +526,8 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     });
     let notice_transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
     let active_editor = search.as_deref().and_then(Option::as_ref)
-        .and_then(|search| Some((search, inputs.current_frame().state().command_search.field())).filter(|(_, field)| field.is_open()));
+        .filter(|_| inputs.current_frame().state().command_search.field().is_open())
+        .map(|search| command_search_paint(inputs.current_frame().state(), search, &scrollbars));
     let ctx = inputs.current_frame();
     let (frame, state) = (ctx.frame(), ctx.state());
     let phone = frame.resolved.and_then(|r| r.phone.as_ref());
@@ -811,8 +811,13 @@ fn overlay_hit(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<LocalHit> {
     ctx.hits().iter().map(|(_, hit)| *hit).find(|hit| ctx.parts().with_overlay(*hit, |part| part.node() == Some(node)) == Some(true))
 }
 
+fn scrolled_away_result_hit(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<LocalHit> {
+    let mount = overlay_hit(ctx, a11y::COMMAND_SEARCH_NODE_ID)?.mount;
+    ctx.parts().overlay_find_node(mount, node).filter(|(_, part)| matches!(part, OverlayPart::CommandSearchResult(_))).map(|(hit, _)| hit)
+}
+
 pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Update<AppIntent>> {
-    let hit = overlay_hit(ctx, node)?;
+    let hit = overlay_hit(ctx, node).or_else(|| scrolled_away_result_hit(ctx, node))?;
     ctx.parts().with_overlay(hit, |part| match part {
         OverlayPart::CanvasBarAction { .. } | OverlayPart::CanvasBarMenu { .. } | OverlayPart::NoticeAction { .. } | OverlayPart::RestartCanvas
             | OverlayPart::CopyError | OverlayPart::WorkspaceStatusAction { .. } | OverlayPart::ImportCompareBack =>
@@ -906,6 +911,15 @@ pub(crate) fn handle_popups_key(
     let allow_move = s.snapshot.as_deref().and_then(|snap| snap.command_search.as_ref().as_ref()).is_some_and(|search| search.parameter.is_none());
     let action = s.command_search.handle_key(key, allow_move);
     search_update(s, action)
+}
+
+fn command_search_paint<'a>(
+    state: &'a HostState, view: &'a layer_ui::CommandSearchView, scrollbars: &'a ctk::ScrollbarReveal,
+) -> layer_ui_kit::components::header::overlays::CommandSearchPaint<'a, PropertyTarget> {
+    let state_search = &state.command_search;
+    layer_ui_kit::components::header::overlays::CommandSearchPaint {
+        view, state: state_search, pool: &state.allocator, scroll_key: PropertyTarget::Scroll(state_search.results().key()), scrollbars,
+    }
 }
 
 pub(crate) fn search_update(state: &HostState, update: Option<Update<SearchKeyAction>>) -> Update<AppIntent> {

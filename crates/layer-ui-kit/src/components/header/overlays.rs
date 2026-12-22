@@ -5,7 +5,7 @@ use ctk::paint::ButtonParent;
 use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
 use ctk::{AlertContent, AlertSpacing, DialogAlign, DialogCatalog, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogMotion, DialogPage, DialogResponse, ScrollAreaKey, ScrollView,
-    DialogScrollArea, DialogSlot, DialogStyle, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, SearchResult, StableTransformPool, hash_key};
+    DialogScrollArea, DialogSlot, DialogStyle, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, SearchResult, SearchResultsScroll, StableTransformPool, hash_key};
 use crate::components::form::{
     BrushTypeFooter, Form, FormBinding, FormPart, FormStyle, FormTarget, StripScroll,
     brush_type_footer_height, paint_brush_type_footer,
@@ -720,12 +720,20 @@ impl<'a> ProgressDialog<'a> {
     }
 }
 
+pub struct CommandSearchPaint<'a, K> {
+    pub view: &'a CommandSearchView,
+    pub state: &'a ctk::SearchDialogState,
+    pub pool: &'a StableTransformPool<K>,
+    pub scroll_key: K,
+    pub scrollbars: &'a ctk::ScrollbarReveal,
+}
+
 pub struct DialogView<'a, I = (), K = ()> {
     pub area: Bounds,
     pub viewport: [f32; 2],
     pub presentation: DialogPresentation,
     pub notice: Option<NoticeToast<'a>>,
-    pub search: Option<(&'a CommandSearchView, &'a ctk::TextField)>,
+    pub search: Option<CommandSearchPaint<'a, K>>,
     pub alert: Option<AlertPrompt>,
     pub pages: Vec<PageDialog<'a, I, K>>,
     pub progress: Option<ProgressDialog<'a>>,
@@ -753,7 +761,7 @@ pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     });
     let bodies: Vec<_> = view.pages.iter_mut().map(|page| if alert_frame(page).is_some() { page.form.lead_note() } else { "" }).collect();
     for (layer, (page, body)) in view.pages.iter().zip(bodies).enumerate() { paint_page(out, &mut controls, page, body, a11y::page_dialog_node(layer), &view, loc, theme, missing_images); }
-    if let Some(search) = view.search { paint_command_search(out, &mut controls, search, &view, loc, theme); }
+    if let Some(search) = &view.search { paint_command_search(out, &mut controls, search, &view, loc, theme); }
     if let Some(progress) = &view.progress { paint_progress(out, &mut controls, progress, &view, theme); }
     if let Some(prompt) = &view.alert { paint_alert(out, &mut controls, prompt, &view, loc, theme); }
     if view.search.is_some() || view.alert.is_some() || !view.pages.is_empty() || view.progress.is_some() {
@@ -2061,16 +2069,17 @@ enum SearchHostMode {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
+fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>,
     parts: &mut ctk::PartTable<OverlayPart<A, I>>,
     owner: O,
     mount: MountId,
-    (search, field): (&CommandSearchView, &ctk::TextField),
+    paint: &CommandSearchPaint<'_, K>,
     loc: &Localizer,
     theme: &CapyTheme,
     mode: SearchHostMode,
 ) {
+    let search = paint.view;
     let dialog_theme;
     let (theme, viewport, frame, transform, row_gap) = match mode {
         SearchHostMode::Floating { viewport, placed, transform } => {
@@ -2108,7 +2117,11 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
         row_h: theme.metrics.drawer.set_row_height,
         row_gap,
         field_class: if matches!(mode, SearchHostMode::Floating { .. }) { CapyTextInput::CommandBar } else { CapyTextInput::Field },
-        field,
+        state: paint.state,
+        results: SearchResultsScroll {
+            pool: paint.pool, key: paint.scroll_key.clone(), class: CapyClass, scrollbars: paint.scrollbars,
+            hit: reg_overlay(parts, mount, OverlayPart::DialogBody(paint.state.results().key())),
+        },
         unit: search.parameter.as_ref().and_then(|p| p.parameter.as_ref()).map_or("", |p| p.numeric.unit.as_str()),
         detail: &search.detail,
         empty: no_matches.as_ref(),
@@ -2173,9 +2186,9 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     }
 }
 
-fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
+fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    search: (&CommandSearchView, &ctk::TextField), view: &DialogView<'_, I, K>, loc: &Localizer, theme: &CapyTheme,
+    search: &CommandSearchPaint<'_, K>, view: &DialogView<'_, I, K>, loc: &Localizer, theme: &CapyTheme,
 ) {
     let placed = bounds_to_rect(COMMAND_SEARCH_STYLE.placement(view.viewport, view.area, false));
     let owner = controls.owner;
@@ -2197,14 +2210,14 @@ fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn paint_command_search_body<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
+pub fn paint_command_search_body<O: Copy + Eq + std::hash::Hash, A, I: Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>,
     parts: &mut ctk::PartTable<OverlayPart<A, I>>,
     owner: O,
     mount: MountId,
     viewport: [f32; 2],
     rect: Rect,
-    search: (&CommandSearchView, &ctk::TextField),
+    search: &CommandSearchPaint<'_, K>,
     loc: &Localizer,
     theme: &CapyTheme,
     retiring: bool,

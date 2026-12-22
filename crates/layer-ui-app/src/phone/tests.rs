@@ -2273,6 +2273,33 @@ fn steer9_short_phone_search_sheet_with_keyboard_does_not_overlap_detail_line() 
 }
 
 #[test]
+fn phone_command_search_takes_taps_on_results_scrolled_into_view() {
+    use crate::overlays::OverlayPart;
+    let key = crate::panel_ctx::scroll_keys::OverlayScroll::CommandResults.key();
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    h.set_insets(ctk::WindowInsets { keyboard: ctk::EdgeInsets { bottom: 430.0, ..Default::default() }, ..Default::default() });
+    h.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+    h.host.set_focused_a11y_node_keyboard(Some(crate::a11y::COMMAND_SEARCH_NODE_ID));
+    let _ = h.frame();
+    let binding = *h.host.latest_layout().scroll_bindings.get(&key).expect("the results scroll on a short sheet");
+    let results = &h.snap.command_search.as_ref().as_ref().expect("search open").results;
+    let node = |id: &str| OverlayPart::CommandSearchResult(id.to_owned()).node().unwrap();
+    let (first, last) = (node(&results[0].id), results.last().expect("results").id.clone());
+    let bounds = |h: &PhoneHarness, node| h.host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == node).and_then(|(_, n)| n.bounds())
+        .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32));
+    let full = bounds(&h, first).expect("first result").height;
+    let view = binding.viewport_rect;
+    let shown = |h: &PhoneHarness, node| bounds(h, node).filter(|r| r.height >= full - 0.5 && r.y >= view.y - 0.5 && r.max_y() <= view.max_y() + 0.5);
+    assert!(shown(&h, node(&last)).is_none(), "the last result starts out of view");
+    let _ = h.host.sync_scroll_offset(key, binding.max_scroll_y);
+    let _ = h.frame();
+    assert!(shown(&h, first).is_none(), "scrolling to the end moves the first result out of view");
+    let rect = shown(&h, node(&last)).expect("the last result is in view once scrolled");
+    let acts = h.tap(PhoneHarness::center(rect));
+    assert!(acts.iter().any(|a| matches!(a, UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Execute { id, .. } } if *id == last)), "{acts:?}");
+}
+
+#[test]
 fn phone_main_menu_close_damages_full_shadow_including_right_edge_on_390x844() {
     let viewport = [390.0, 844.0];
     let extent = [390u32, 844];
