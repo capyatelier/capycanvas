@@ -366,21 +366,19 @@ fn paint_brush_wedge_tile(
     rect: Rect,
 ) -> Option<(f32, Rect, bool)> {
     let bound = ctx.snapshot.controls.resolve_toolbar_slider(binding);
+    let fallback = bound.is_none().then(|| ctx.snapshot.controls.resolve_toolbar_slider_fallback(binding)).flatten();
     let brush = &ctx.snapshot.brush;
-    let fallback_numeric;
-    let numeric = match bound {
-        Some(bound) => &bound.field.numeric,
-        None => {
-            fallback_numeric = binding.numeric();
-            &fallback_numeric
+    let default_numeric;
+    let (numeric, base) = match (bound, fallback) {
+        (Some(bound), _) => (&bound.field.numeric, bound.field.value),
+        (None, Some(fallback)) => (&fallback.numeric, fallback.value),
+        (None, None) => {
+            default_numeric = binding.numeric();
+            let val = if binding == ToolbarNumericBinding::BrushSize { brush.brush.diameter } else { brush.brush.opacity };
+            (&default_numeric, val)
         }
     };
     let slider_id = brush_slider_id(BrushSliderTile { id: tile_id, binding });
-    let base = match bound {
-        Some(bound) => bound.field.value,
-        None if binding == ToolbarNumericBinding::BrushSize => brush.brush.diameter,
-        None => brush.brush.opacity,
-    };
     let value = if bound.is_some() { ctx.slider_value(&slider_id, base) } else { base };
     let fill = resolve_slider_fill_and_text(numeric, value).0;
     let (value_only, compact) = (numeric.compact_value(f64::from(value)), numeric.compact_text(f64::from(value)));

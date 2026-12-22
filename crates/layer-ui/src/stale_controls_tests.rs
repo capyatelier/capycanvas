@@ -156,3 +156,43 @@ fn review11_f6_rejected_control_preserves_liquify_momentum() {
         "rejected unmatched Cancel must not prematurely complete Liquify momentum"
     );
 }
+
+#[test]
+fn toolbar_slider_fallbacks_resolve_from_active_brush_settings() {
+    use layer_core::DefaultBrushPreset;
+    let mut s = crate::session::test_support::session(Platform::Gtk);
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Pencil as u32 }).unwrap();
+    let live = s.test_controls();
+    let live_size = live.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).unwrap().field.clone();
+    let live_str = live.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).unwrap().field.clone();
+    assert!(live.resolve_toolbar_slider_fallback(ToolbarNumericBinding::BrushSize).is_none());
+    assert!(live.resolve_toolbar_slider_fallback(ToolbarNumericBinding::BrushStrength).is_none());
+
+    s.dispatch(UiAction::Invoke { command: CommandId::Hand }).unwrap();
+    let hand = s.test_controls();
+    assert!(hand.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).is_none());
+    assert!(hand.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).is_none());
+    let fb_size = hand.resolve_toolbar_slider_fallback(ToolbarNumericBinding::BrushSize).unwrap();
+    let fb_str = hand.resolve_toolbar_slider_fallback(ToolbarNumericBinding::BrushStrength).unwrap();
+    assert_eq!(fb_size.numeric, live_size.numeric);
+    assert!((fb_size.value - live_size.value).abs() < 1e-4);
+    assert_eq!(fb_str.numeric, live_str.numeric);
+    assert!((fb_str.value - 0.70).abs() < 1e-4);
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Pencil as u32 }).unwrap();
+    s.dispatch(UiAction::SetBrushSize { value: 42.0 }).unwrap();
+    s.dispatch(UiAction::SetBrushStrength { value: 0.55 }).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+    let fill = s.test_controls();
+    let fb_size = fill.resolve_toolbar_slider_fallback(ToolbarNumericBinding::BrushSize).unwrap();
+    let fb_str = fill.resolve_toolbar_slider_fallback(ToolbarNumericBinding::BrushStrength).unwrap();
+    assert!((fb_size.value - 42.0).abs() < 1e-4);
+    assert!((fb_str.value - 0.55).abs() < 1e-4);
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::ClearWater as u32 }).unwrap();
+    let cw = s.test_controls();
+    assert!(cw.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).is_some());
+    assert!(cw.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).is_none());
+    assert!(cw.resolve_toolbar_slider_fallback(ToolbarNumericBinding::BrushSize).is_none());
+    assert!(cw.resolve_toolbar_slider_fallback(ToolbarNumericBinding::BrushStrength).is_none());
+}

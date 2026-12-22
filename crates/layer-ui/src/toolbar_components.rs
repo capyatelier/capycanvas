@@ -129,12 +129,15 @@ impl ToolbarNumericBinding {
             Self::BrushStrength => self.numeric(),
         }
     }
-    pub fn field(&self, state: &UiState) -> Option<ToolSetting> {
-        self.bound_setting(&state.tool_settings).cloned()
+    pub fn field_in(&self, settings: &[ToolSetting]) -> Option<ToolSetting> {
+        self.bound_setting(settings).cloned()
             .map(|mut field| {
-                field.numeric = self.numeric_in(&state.tool_settings);
+                field.numeric = self.numeric_in(settings);
                 field
             })
+    }
+    pub fn field(&self, state: &UiState) -> Option<ToolSetting> {
+        self.field_in(&state.tool_settings)
     }
 }
 

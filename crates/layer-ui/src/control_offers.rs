@@ -85,6 +85,12 @@ pub struct SliderBinding {
     pub edit: ControlRef, pub step: ControlRef, pub reset: Option<ControlRef>, pub bookmark: Option<ControlRef>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliderFallback {
+    pub numeric: NumericControl,
+    pub value: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ControlTarget {
     PhoneGrid { adoption_serial: u64, document: u64, hidden: bool },
@@ -167,6 +173,7 @@ pub struct ControlOffers {
     pub(crate) surfaces: [Option<Arc<Offers>>; ControlSurface::COUNT],
     pub phone_sliders: [Option<SliderBinding>; 2],
     pub toolbar_sliders: [Option<SliderBinding>; 2],
+    pub toolbar_slider_fallbacks: [Option<SliderFallback>; 2],
 }
 
 impl ControlOffers {
@@ -177,6 +184,7 @@ impl ControlOffers {
     pub fn surface_revision(&self, surface: ControlSurface) -> Option<u64> { self.surface(surface).map(|o| o.revision) }
     pub fn resolve_phone_slider(&self, index: usize) -> Option<&SliderBinding> { self.phone_sliders.get(index)?.as_ref() }
     pub fn resolve_toolbar_slider(&self, binding: ToolbarNumericBinding) -> Option<&SliderBinding> { self.toolbar_sliders[usize::from(binding == ToolbarNumericBinding::BrushStrength)].as_ref() }
+    pub fn resolve_toolbar_slider_fallback(&self, binding: ToolbarNumericBinding) -> Option<&SliderFallback> { self.toolbar_slider_fallbacks[usize::from(binding == ToolbarNumericBinding::BrushStrength)].as_ref() }
     pub fn find_action(&self, surface: ControlSurface, action: &UiAction) -> Option<ControlRef> { self.surface(surface)?.find_action(action) }
     pub fn wrap_action(&self, surface: ControlSurface, action: UiAction) -> Option<UiAction> { self.surface(surface)?.wrap_action(action) }
     pub fn has_ref(&self, source: ControlRef) -> bool {
@@ -872,9 +880,21 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         ];
         let mut idx = 0;
         let surfaces = builders.map(|b| { let s = ControlSurface::ALL[idx]; idx += 1; self.controls.commit_surface(s, b) });
+        let toolbar_slider_fallbacks = if t_pair[0].is_some() && t_pair[1].is_some() {
+            [None, None]
+        } else {
+            let paint = self.paint_tool_settings(false);
+            let fallback = |present: bool, binding: ToolbarNumericBinding| {
+                (!present).then(|| binding.field_in(&paint).map(|f| SliderFallback { numeric: f.numeric, value: f.value })).flatten()
+            };
+            [
+                fallback(t_pair[0].is_some(), ToolbarNumericBinding::BrushSize),
+                fallback(t_pair[1].is_some(), ToolbarNumericBinding::BrushStrength),
+            ]
+        };
         let phone_sliders = bind(&surfaces[ControlSurface::PhoneRails.index()], p_pair, false);
         let toolbar_sliders = bind(&surfaces[ControlSurface::Toolbar.index()], t_pair, true);
-        next.controls = ControlOffers { surfaces, phone_sliders, toolbar_sliders };
+        next.controls = ControlOffers { surfaces, phone_sliders, toolbar_sliders, toolbar_slider_fallbacks };
         if !next.tool_menus.is_empty() {
             let mut menus: Vec<_> = next.tool_menus.iter().cloned().collect();
             let changed = menus.iter_mut().flat_map(|(_, m)| &mut m.sections).fold(false, |c, s| c | wrap_tool_menu_items(s, &next.controls));

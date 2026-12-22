@@ -8122,6 +8122,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             .collect()
     }
 
+    pub(crate) fn paint_tool_settings(&self, with_details: bool) -> Vec<ToolSetting> {
+        let defaults = with_details
+            .then(|| self.tools.type_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space).ok())
+            .flatten();
+        let brush = self.engine.configured_brush();
+        tool_settings::controls(self.state.brush.base, brush, &self.state.localization)
+            .into_iter()
+            .filter(|control| (defaults.is_some() || !tool_settings::editor_only(control.id)) && self.paint_setting_applies(control.id))
+            .map(|control| match &defaults { Some(defaults) => control.with_details(brush, defaults, &self.state.localization), None => control })
+            .collect()
+    }
+
     fn paint_setting_applies(&self, id: &str) -> bool {
         (id != "smoothing_strength" || self.smoothing_available())
             && (!self.is_erasing() || !tool_settings::is_color_setting(id))
@@ -8294,13 +8306,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if self.operation.active() {
             self.transform_controls()
         } else if self.layer_interaction.tool == LayerCanvasTool::Paint {
-            let defaults = self.tools.type_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space).ok();
-            let brush = self.engine.configured_brush();
-            tool_settings::controls(self.state.brush.base, brush, &self.state.localization)
-                .into_iter()
-                .filter(|control| (defaults.is_some() || !tool_settings::editor_only(control.id)) && self.paint_setting_applies(control.id))
-                .map(|control| match &defaults { Some(defaults) => control.with_details(brush, defaults, &self.state.localization), None => control })
-                .collect()
+            self.paint_tool_settings(true)
         } else if let LayerCanvasTool::Figure { shape, paint } = self.layer_interaction.tool {
             let figure_width = self.editing_vector_layer().map(|_| self.vector_figure_width());
             tool_settings::controls(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)

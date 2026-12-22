@@ -3708,7 +3708,7 @@ fn desktop_and_tablet_dock_sliders_dim_and_stay_inert_while_phone_rails_hide() {
             h.session.dispatch(UiAction::SetTheme { theme: Some(if dark { Theme::Dark } else { Theme::Light }) }).unwrap();
             h.session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
             h.session.dispatch(UiAction::SetBrushSize { value: 64.0 }).unwrap();
-            h.session.dispatch(UiAction::SetBrushOpacity { value: 0.62 }).unwrap();
+            h.session.dispatch(UiAction::SetBrushStrength { value: 0.62 }).unwrap();
             h.publish();
             h.settle();
             let (panel, size_tile, strength_tile) = brush_panel_tiles(&h.snap);
@@ -3915,4 +3915,180 @@ fn desktop_and_tablet_dock_sliders_dim_and_stay_inert_while_phone_rails_hide() {
     assert_eq!(cw_rails, vec![true], "phone Clear Water must draw only Size rail");
     assert!(phone.phone_part_rect(PhonePart::Slider(0)).is_some() && phone.phone_part_rect(PhonePart::Slider(1)).is_none());
     assert!(phone.a11y_has_author("phone-slider-0") && !phone.a11y_has_author("phone-slider-1"));
+}
+
+#[test]
+fn dimmed_desktop_sliders_match_active_brush_resolved_strength_and_size() {
+    use accesskit::Role;
+    use ctk_scene::{DrawCmd, Rect};
+    use layer_core::DefaultBrushPreset;
+    use layer_ui::{Theme, ToolbarControl};
+
+    let vp = [1440.0, 900.0];
+    let brush_panel_tiles = |snap: &UiSnapshot| -> (layer_ui::Panel, u32, u32) {
+        for panel in &snap.layout.workspace.layout.panels {
+            let tiles = panel.tiles();
+            let size = tiles.iter().find(|t| t.control == ToolbarControl::BrushSizeSlider).map(|t| t.id);
+            let strength = tiles.iter().find(|t| t.control == ToolbarControl::BrushStrengthSlider).map(|t| t.id);
+            if let (Some(sz), Some(st)) = (size, strength) {
+                return (panel.id, sz, st);
+            }
+        }
+        panic!("expected docked brush controls panel");
+    };
+    let thumb_bounds_in = |scene: &ctk_scene::SceneTransaction, area: Rect| -> Rect {
+        scene.display_list.commands.iter().find_map(|cmd| {
+            let wb = cmd.world_bounds(&scene.transforms);
+            if wb.intersect(area).is_empty() { return None; }
+            match cmd {
+                DrawCmd::GlassPanel { shape: ctk_scene::ShapeKind::Superellipse, .. } => Some(wb),
+                DrawCmd::QuadSdf { shape: ctk_scene::ShapeKind::Superellipse, fill, .. } if fill[3] > 0.0 => Some(wb),
+                _ => None,
+            }
+        }).expect("slider thumb draw")
+    };
+    let texts_in = |scene: &ctk_scene::SceneTransaction, area: Rect| -> Vec<(String, f32)> {
+        scene.display_list.commands.iter().filter_map(|cmd| {
+            let DrawCmd::TextRun(run) = cmd else { return None };
+            let wb = cmd.world_bounds(&scene.transforms);
+            (!wb.intersect(area).is_empty()).then(|| (run.text.to_string(), run.color[3]))
+        }).collect()
+    };
+
+    let mut h = ReproHarness::new(Platform::Gtk, vp, WorkspacePreset::Illustrator);
+    h.session.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Pencil as u32 }).unwrap();
+    h.publish();
+    h.settle();
+    let (panel, size_tile, strength_tile) = brush_panel_tiles(&h.snap);
+    let panel_key = format!("{panel:?}");
+    let size_node_id = crate::a11y::slider_node_id(panel, &crate::SliderId::ToolbarSize(size_tile));
+    let strength_node_id = crate::a11y::slider_node_id(panel, &crate::SliderId::ToolbarStrength(strength_tile));
+    let disabled_opacity = layer_ui_kit::CapyTheme::for_theme(&h.snap.settings.settings, Theme::Light, Platform::Gtk).metrics.form.disabled_opacity;
+
+    let live_size = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).expect("Pencil live Size");
+    let live_strength = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).expect("Pencil live Strength");
+    assert!((live_size.field.value - 14.0).abs() < 1e-3);
+    assert!((live_strength.field.value - 0.70).abs() < 1e-3);
+    assert_eq!(live_strength.field.numeric.compact_text(f64::from(live_strength.field.value)), "70 %");
+
+    let check_dimmed_matches_live = |h: &mut ReproHarness, expected_size: f32, expected_size_num: &str, expected_str: f32, expected_str_num: &str, tag: &str| {
+        h.now += MS;
+        let (live_frame, live_inv) = h.host.build_scene_with_inventory(vp, 1.0, Some(false), h.now);
+        let live_sliders: Vec<Rect> = live_inv.panels[&panel_key].elements.iter()
+            .filter(|e| e.kind == crate::inventory::ElementKind::Slider)
+            .map(|e| Rect::from_array(e.rect))
+            .collect();
+        assert_eq!(live_sliders.len(), 2, "{tag}: live brush has 2 sliders");
+        let live_size_thumb = thumb_bounds_in(&live_frame.scene, live_sliders[0]);
+        let live_str_thumb = thumb_bounds_in(&live_frame.scene, live_sliders[1]);
+        let expected_size_compact = ToolbarNumericBinding::BrushSize.numeric().compact_text(f64::from(expected_size));
+        let expected_str_compact = ToolbarNumericBinding::BrushStrength.numeric().compact_text(f64::from(expected_str));
+
+        for tool_cmd in [CommandId::Hand, CommandId::Fill] {
+            h.clear_notice();
+            h.apply_user([UiAction::Invoke { command: tool_cmd }]);
+            assert!(h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).is_none());
+            assert!(h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).is_none());
+            if tool_cmd == CommandId::Fill && h.snap.brush.setting("opacity").is_some() {
+                h.session.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 0.35 }).unwrap();
+                h.publish();
+                h.settle();
+            }
+
+            h.now += MS;
+            let (frame, inv) = h.host.build_scene_with_inventory(vp, 1.0, Some(false), h.now);
+            let scene_seq = h.seq + 1;
+            h.seq = scene_seq;
+            h.host.record_submitted_scene(scene_seq);
+            h.host.ack_scene_presented(scene_seq);
+
+            let sliders: Vec<(Rect, Option<String>)> = inv.panels[&panel_key].elements.iter()
+                .filter(|e| e.kind == crate::inventory::ElementKind::Slider)
+                .map(|e| (Rect::from_array(e.rect), e.text.clone()))
+                .collect();
+            assert_eq!(sliders.len(), 2, "{tag} {tool_cmd:?}: both sliders drawn");
+            assert_eq!(sliders[0].1.as_deref(), Some(expected_size_compact.as_str()), "{tag} {tool_cmd:?}: dimmed Size text");
+            assert_eq!(sliders[1].1.as_deref(), Some(expected_str_compact.as_str()), "{tag} {tool_cmd:?}: dimmed Strength text");
+
+            let size_texts = texts_in(&frame.scene, sliders[0].0);
+            let str_texts = texts_in(&frame.scene, sliders[1].0);
+            assert!(size_texts.iter().any(|(t, a)| t == expected_size_num && (*a - disabled_opacity).abs() < 1e-3), "{tag} {tool_cmd:?}: Size readout {size_texts:?}");
+            assert!(str_texts.iter().any(|(t, a)| t == expected_str_num && (*a - disabled_opacity).abs() < 1e-3), "{tag} {tool_cmd:?}: Strength readout {str_texts:?}");
+
+            let dim_size_thumb = thumb_bounds_in(&frame.scene, sliders[0].0);
+            let dim_str_thumb = thumb_bounds_in(&frame.scene, sliders[1].0);
+            assert!((dim_size_thumb.y - live_size_thumb.y).abs() < 0.5, "{tag} {tool_cmd:?}: Size thumb y {dim_size_thumb:?} != live {live_size_thumb:?}");
+            assert!((dim_str_thumb.y - live_str_thumb.y).abs() < 0.5, "{tag} {tool_cmd:?}: Strength thumb y {dim_str_thumb:?} != live {live_str_thumb:?}");
+
+            let tree = h.host.build_accessibility_tree();
+            let size_node = &tree.nodes.iter().find(|(id, _)| *id == size_node_id).unwrap().1;
+            let str_node = &tree.nodes.iter().find(|(id, _)| *id == strength_node_id).unwrap().1;
+            assert_eq!((size_node.role(), size_node.is_disabled(), size_node.value()), (Role::Slider, true, Some(expected_size_compact.as_str())));
+            assert_eq!((str_node.role(), str_node.is_disabled(), str_node.value()), (Role::Slider, true, Some(expected_str_compact.as_str())));
+            assert!((size_node.numeric_value().unwrap() - f64::from(expected_size)).abs() < 1e-3);
+            assert!((str_node.numeric_value().unwrap() - f64::from(expected_str)).abs() < 1e-3);
+
+            let pt = ReproHarness::center(sliders[1].0);
+            h.now += 10 * MS;
+            let down = h.host.dispatch_pointer_for_scene(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, pt, vp, h.now), scene_seq, None);
+            assert!(down.consumed && down.ui_actions().next().is_none() && !h.host.has_pointer_capture());
+            h.now += 10 * MS;
+            let mv = h.host.dispatch_pointer_for_scene(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Move, [pt[0], pt[1] - 40.0], vp, h.now), scene_seq, None);
+            assert!(mv.ui_actions().next().is_none());
+            h.now += 10 * MS;
+            let up = h.host.dispatch_pointer_for_scene(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, [pt[0], pt[1] - 40.0], vp, h.now), scene_seq, None);
+            assert!(up.ui_actions().next().is_none() && !h.host.has_pointer_capture());
+            assert_eq!(h.notice_text(), None);
+        }
+    };
+
+    check_dimmed_matches_live(&mut h, 14.0, "14", 0.70, "70", "pencil-default");
+
+    h.session.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Pencil as u32 }).unwrap();
+    h.session.dispatch(UiAction::SetBrushSize { value: 42.0 }).unwrap();
+    h.session.dispatch(UiAction::SetBrushStrength { value: 0.55 }).unwrap();
+    h.publish();
+    h.settle();
+    check_dimmed_matches_live(&mut h, 42.0, "42", 0.55, "55", "pencil-edited");
+
+    for (tag, preset) in [
+        ("paintbrush", DefaultBrushPreset::Paintbrush),
+        ("watercolor", DefaultBrushPreset::WatercolorWash),
+        ("liquify", DefaultBrushPreset::LiquifyPush),
+    ] {
+        h.session.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+        h.publish();
+        h.settle();
+        let live_sz = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushSize).expect(tag).field.clone();
+        let live_st = h.snap.controls.resolve_toolbar_slider(ToolbarNumericBinding::BrushStrength).expect(tag).field.clone();
+        let sz_num = live_sz.numeric.compact_value(f64::from(live_sz.value));
+        let st_num = live_st.numeric.compact_value(f64::from(live_st.value));
+        check_dimmed_matches_live(&mut h, live_sz.value, &sz_num, live_st.value, &st_num, tag);
+    }
+
+    h.session.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::ClearWater as u32 }).unwrap();
+    h.publish();
+    h.settle();
+    h.apply_user([UiAction::Invoke { command: CommandId::Hand }]);
+    h.now += MS;
+    let (_, cw_hand_inv) = h.host.build_scene_with_inventory(vp, 1.0, Some(false), h.now);
+    let cw_sliders: Vec<(Rect, Option<String>)> = cw_hand_inv.panels[&panel_key].elements.iter()
+        .filter(|e| e.kind == crate::inventory::ElementKind::Slider)
+        .map(|e| (Rect::from_array(e.rect), e.text.clone()))
+        .collect();
+    assert_eq!(cw_sliders.len(), 2, "Clear Water -> Hand keeps both sliders drawn without panicking");
+    assert_eq!(cw_sliders[0].1.as_deref(), Some("64 px"));
+
+    let mut phone = ReproHarness::new(Platform::Android, [390.0, 844.0], WorkspacePreset::Illustrator);
+    phone.session.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Pencil as u32 }).unwrap();
+    phone.publish();
+    phone.settle();
+    for cmd in [CommandId::Hand, CommandId::Fill] {
+        phone.apply_user([UiAction::Invoke { command: cmd }]);
+        phone.now += MS;
+        let built = phone.host.build_scene([390.0, 844.0], 1.0, Some(false), phone.now);
+        assert_eq!(built.scene.display_list.commands.iter().filter(|c| matches!(c, DrawCmd::GlassRail { .. })).count(), 0);
+        assert!(phone.phone_part_rect(PhonePart::Slider(0)).is_none() && phone.phone_part_rect(PhonePart::Slider(1)).is_none());
+        assert!(!phone.a11y_has_author("phone-slider-0") && !phone.a11y_has_author("phone-slider-1"));
+    }
 }
