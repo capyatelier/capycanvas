@@ -11933,6 +11933,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn starter_drawings_bundled_assets_have_valid_webp_headers_and_names() {
+        let localization = Localizer::shared(layer_ui::UiLanguage::English);
+        let expected = [
+            ("Suspension bridge", [2732u32, 1808]),
+            ("Architectonic", [2215, 1789]),
+            ("Still life", [2732, 2213]),
+        ];
+        assert_eq!(layer_ui::gallery::STARTER_DRAWINGS.len(), expected.len());
+        let cancel = AtomicBool::new(false);
+        let limits = layer_color::photo::DecodeLimits {
+            source_bytes: 1 << 20,
+            codec_bytes: 3 << 20,
+            dimension: 4096,
+        };
+        for (drawing, (expected_name, expected_extent)) in layer_ui::gallery::STARTER_DRAWINGS.iter().zip(expected) {
+            let name = localization.text(drawing.name);
+            assert_eq!(name.as_ref(), expected_name);
+            assert!(layer_color::photo::has_photo_signature(drawing.webp), "{expected_name}");
+            let mut cursor = std::io::Cursor::new(drawing.webp);
+            let (_, _) = layer_color::photo::admit_decode(&mut cursor, limits, &layer_core::MemoryBudget::process())
+                .unwrap_or_else(|err| panic!("{expected_name}: {err}"));
+            let riff_len = u32::from_le_bytes(drawing.webp[4..8].try_into().unwrap()) as usize + 8;
+            assert_eq!(riff_len, drawing.webp.len(), "{expected_name}");
+            assert_eq!(&drawing.webp[12..16], b"VP8 ", "{expected_name}");
+            assert_eq!(&drawing.webp[23..26], &[0x9d, 0x01, 0x2a], "{expected_name}");
+            let width = u32::from(u16::from_le_bytes(drawing.webp[26..28].try_into().unwrap()) & 0x3fff);
+            let height = u32::from(u16::from_le_bytes(drawing.webp[28..30].try_into().unwrap()) & 0x3fff);
+            assert_eq!([width, height], expected_extent, "{expected_name}");
+            let err = layer_color::photo::read_photo_detailed_with_cancel(std::io::Cursor::new(drawing.webp), limits, &cancel)
+                .err()
+                .expect("header-only budget stops before pixel decode");
+            assert_eq!(err, "The decoded image exceeds the codec budget", "{expected_name}");
+        }
+    }
+
     fn start_starter_gallery(label: &str, fill: impl Fn(&std::path::Path), hold_import: bool) -> (PathBuf, PathBuf, OwnerFixture) {
         let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
         let (dir, roots) = temp_roots(label);

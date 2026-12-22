@@ -400,7 +400,7 @@ impl OwnerFixture {
     ) -> Self {
         let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
         platform.system_settings().publish(SystemSettings::default());
-        let options = StartOptions { gallery: Some(gallery), detached_spawns: true, starter_drawings: &layer_ui::gallery::STARTER_DRAWINGS, ..Default::default() };
+        let options = StartOptions { gallery: Some(gallery), detached_spawns: true, starter_drawings: test_starter_drawings(), ..Default::default() };
         Self::start_with([1280, 800], Some(storage), platform, None, None, options)
     }
 
@@ -789,4 +789,38 @@ impl OwnerFixture {
             self.frame_demand() == Demand::Wait
         }).unwrap_or_else(|| panic!("the owner still wants frames after {max_turns} turns: {:?}", self.frame_demand()))
     }
+}
+
+fn test_starter_drawings() -> &'static [layer_ui::gallery::StarterDrawing] {
+    static STARTERS: std::sync::OnceLock<[layer_ui::gallery::StarterDrawing; 3]> = std::sync::OnceLock::new();
+    STARTERS.get_or_init(|| {
+        let mut bytes = Vec::new();
+        let interpretation = layer_core::color::source::SourceInterpretation {
+            channels: layer_core::color::source::SourceChannels::Rgba,
+            depth: layer_core::color::SampleDepth::U8,
+            profile: layer_core::color::ColorProfile::Builtin(layer_core::color::RgbSpace::Srgb),
+            profile_assumed: false,
+        };
+        let rows = [
+            [180u8, 120, 90, 255, 90, 140, 200, 255],
+            [70, 160, 110, 255, 220, 200, 150, 255],
+        ];
+        layer_color::photo::write_webp_rows(
+            &mut bytes,
+            [2, 2],
+            &interpretation,
+            &layer_color::photo::DeliveryMetadata::default(),
+            1 << 20,
+            |y, out| {
+                out.copy_from_slice(&rows[y as usize]);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let webp: &'static [u8] = bytes.leak();
+        layer_ui::gallery::STARTER_DRAWINGS.map(|drawing| layer_ui::gallery::StarterDrawing {
+            name: drawing.name,
+            webp,
+        })
+    })
 }
