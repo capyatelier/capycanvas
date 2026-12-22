@@ -1686,7 +1686,7 @@ impl RenderWorker {
         worker.initialized = true;
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
-            startup_generation: 0, startup_generations: Vec::new(), launch_requests: Vec::new(), pending_launch: None, hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, held_contexts: None,
+            startup_generation: 0, startup_generations: Vec::new(), launch_requests: Vec::new(), pending_launch: None, hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, artwork_capture_texture: None, held_contexts: None,
             held_snapshots: None, publishes_backing: false, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None, proof_lut: None,
         };
         (worker, detached)
@@ -2658,6 +2658,7 @@ pub struct DetachedWorker {
     hidden: bool,
     frames: usize,
     artwork_captures: usize,
+    artwork_capture_texture: Option<wgpu::Texture>,
     held_contexts: Option<Vec<ContextRequest>>,
     held_snapshots: Option<Vec<(layer_render::SnapshotRequest, SnapshotReply)>>,
     publishes_backing: bool,
@@ -2687,7 +2688,7 @@ impl DetachedWorker {
                 Command::CaptureContext(request) => if let Some(held) = &mut self.held_contexts { held.push(request) },
                 Command::CaptureArtwork(reply) => {
                     self.artwork_captures += 1;
-                    reply.send(None);
+                    reply.send(self.artwork_capture_texture.clone());
                 }
                 Command::Snapshot(request, sender) => if let Some(held) = &mut self.held_snapshots { held.push((request, sender)) },
                 Command::Startup(generation, _) => {
@@ -2743,6 +2744,9 @@ impl DetachedWorker {
     }
     pub fn take_frames(&mut self) -> usize { std::mem::take(&mut self.frames) }
     pub fn artwork_captures(&self) -> usize { self.artwork_captures }
+    pub fn set_artwork_capture_texture(&mut self, texture: Option<wgpu::Texture>) {
+        self.artwork_capture_texture = texture;
+    }
     pub fn take_startup_generations(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.startup_generations)
     }

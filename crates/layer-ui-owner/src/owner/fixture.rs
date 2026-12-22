@@ -17,11 +17,24 @@ pub(super) struct DetachedWorkerPool {
     workers: Mutex<Vec<DetachedWorker>>,
     hold_presented: AtomicBool,
     hold_whole: AtomicBool,
+    artwork_capture_texture: Mutex<Option<wgpu::Texture>>,
 }
 
 impl DetachedWorkerPool {
     pub(super) fn new() -> Self {
-        Self { workers: Mutex::new(Vec::new()), hold_presented: AtomicBool::new(false), hold_whole: AtomicBool::new(false) }
+        Self {
+            workers: Mutex::new(Vec::new()),
+            hold_presented: AtomicBool::new(false),
+            hold_whole: AtomicBool::new(false),
+            artwork_capture_texture: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn set_artwork_capture_texture(&self, texture: Option<wgpu::Texture>) {
+        *self.artwork_capture_texture.lock().unwrap() = texture.clone();
+        for worker in self.workers.lock().unwrap().iter_mut() {
+            worker.set_artwork_capture_texture(texture.clone());
+        }
     }
 
     pub(super) fn set_hold_presented(&self, held: bool) {
@@ -53,6 +66,7 @@ impl DetachedWorkerPool {
         if self.hold_whole.load(Ordering::Acquire) {
             worker.set_drawing_whole(false);
         }
+        worker.set_artwork_capture_texture(self.artwork_capture_texture.lock().unwrap().clone());
         self.workers.lock().unwrap().push(worker);
         renderer
     }
@@ -742,6 +756,13 @@ impl OwnerFixture {
                 .detached_pool
                 .as_ref()
                 .map_or(0, |pool| pool.artwork_captures())
+    }
+
+    pub(super) fn set_artwork_capture_texture(&mut self, texture: Option<wgpu::Texture>) {
+        self.worker.set_artwork_capture_texture(texture.clone());
+        if let Some(pool) = &self.detached_pool {
+            pool.set_artwork_capture_texture(texture);
+        }
     }
 
     pub(super) fn take_frames(&mut self) -> usize {

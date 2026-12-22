@@ -647,6 +647,7 @@ pub(super) struct OwnerGallery {
     in_flight_writes: HashMap<u64, InFlightWrite>,
     next_write_id: u64,
     departed_size: Option<DepartedCanvasSize>,
+    closing_hero: Option<(u64, PortableId)>,
     opening: Option<GalleryRef>,
     held_reads: Vec<HeldRead>,
     wanted_thumbs: HashMap<u64, u64>,
@@ -721,6 +722,7 @@ impl OwnerGallery {
             in_flight_writes: HashMap::new(),
             next_write_id: 1,
             departed_size: None,
+            closing_hero: None,
             opening: None,
             held_reads: Vec::new(),
             wanted_thumbs: HashMap::new(),
@@ -1298,6 +1300,9 @@ impl OwnerRuntime {
             return;
         }
         self.gallery.settle_launch();
+        if screen == ScreenMode::Canvas {
+            self.gallery.closing_hero = None;
+        }
         self.gallery.state.screen = screen;
         self.remember_last_view();
     }
@@ -2203,6 +2208,7 @@ impl OwnerRuntime {
     }
 
     fn clear_gallery_hero_textures(&mut self) {
+        self.gallery.closing_hero = None;
         let presented_id = TextureNamespace::TransitionHero.texture(0);
         let whole_id = TextureNamespace::TransitionHero.texture(1);
         self.host_textures.remove_extra(presented_id);
@@ -2432,6 +2438,8 @@ impl OwnerRuntime {
     ) {
         if let Some(texture) = texture {
             self.apply_gallery_whole_texture(tab_id, document_id, entry_key, texture);
+        } else if self.gallery.closing_hero == Some((tab_id, document_id)) {
+            self.gallery.closing_hero = None;
         }
         let _ = self.ui_tx.send(UiMsg::App(
             CapyUiEvent::TransitionHeroPending(false),
@@ -2447,9 +2455,14 @@ impl OwnerRuntime {
         texture: wgpu::Texture,
     ) {
         let mut updated = false;
-        if self.drawing_tabs.selected() == tab_id
-            && self.session.engine().document().scene().artwork().id == document_id
-        {
+        let matches_active = self.drawing_tabs.selected() == tab_id
+            && self.session.engine().document().scene().artwork().id == document_id;
+        let matches_closing = self.gallery.closing_hero == Some((tab_id, document_id))
+            && self.gallery.state.screen == ScreenMode::Gallery;
+        if matches_active || matches_closing {
+            if matches_closing {
+                self.gallery.closing_hero = None;
+            }
             let whole_id = TextureNamespace::TransitionHero.texture(1);
             self.host_textures.set_extra(whole_id, texture.clone());
             let _ = self.ui_tx.send(UiMsg::App(
@@ -2984,7 +2997,11 @@ impl OwnerRuntime {
         self.return_to_drawing_folder();
         let keep_recovery = self.begin_closing_gallery_tab(closing_tab);
         self.preserve_departing_gallery_size(closing_tab);
+        let closing_doc_id = self.session.engine().document().scene().artwork().id;
+        self.install_presented_gallery_hero(closing_tab);
+        self.capture_gallery_live_artwork(closing_tab);
         self.clear_gallery_tab_state(closing_tab);
+        self.gallery.closing_hero = Some((closing_tab, closing_doc_id));
         self.retire_last_gallery_tab_to_idle(closing_tab, keep_recovery);
         true
     }
@@ -2993,6 +3010,11 @@ impl OwnerRuntime {
         match layer_ui::startup_drawing(self.screen, &self.localization, self.memory_budget.clone()) {
             Ok(doc) => {
                 if let Err(error) = self.session.discard_closed_document(doc) {
+                    self.gallery.closing_hero = None;
+                    let _ = self.ui_tx.send(UiMsg::App(
+                        CapyUiEvent::TransitionHeroPending(false),
+                        Delivery::Inline,
+                    ));
                     self.publish_document_close_reset();
                     self.surface_host_error(error);
                     return;
@@ -3009,6 +3031,11 @@ impl OwnerRuntime {
                 self.checkpoint_recovery_soon();
             }
             Err(error) => {
+                self.gallery.closing_hero = None;
+                let _ = self.ui_tx.send(UiMsg::App(
+                    CapyUiEvent::TransitionHeroPending(false),
+                    Delivery::Inline,
+                ));
                 self.publish_document_close_reset();
                 self.surface_host_error(error);
             }
@@ -11140,6 +11167,229 @@ mod tests {
             drop(owner);
         }
         let _ = std::fs::remove_dir_all(&dir4);
+    }
+
+    #[test]
+    fn closing_last_gallery_tab_paints_artwork_from_capture_and_settles_without_a_copy() {
+        use ctk_runtime::platform::HostTextureSource;
+
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let vp = [1280.0_f32, 800.0_f32];
+        let whole_slot = layer_ui_app::TextureNamespace::TransitionHero.texture(1);
+
+        let rasterizer = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default())
+            .expect("physical GPU required");
+        let ink_rgba: [u8; 4] = [220, 32, 48, 255];
+        let tex_size = 64u32;
+        let ink_texture = rasterizer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("item18b-ink-capture"),
+            size: wgpu::Extent3d { width: tex_size, height: tex_size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let pixels: Vec<u8> = (0..(tex_size * tex_size)).flat_map(|_| ink_rgba).collect();
+        rasterizer.queue().write_texture(
+            ink_texture.as_image_copy(),
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(tex_size * 4),
+                rows_per_image: Some(tex_size),
+            },
+            wgpu::Extent3d { width: tex_size, height: tex_size, depth_or_array_layers: 1 },
+        );
+
+        let read_first_pixel = |texture: &wgpu::Texture| -> [u8; 4] {
+            let bytes_per_row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let buf = rasterizer.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("item18b-readback"),
+                size: u64::from(bytes_per_row),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = rasterizer.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            enc.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+            rasterizer.queue().submit([enc.finish()]);
+            let slice = buf.slice(..4);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = rasterizer.device().poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let px = [mapped[0], mapped[1], mapped[2], mapped[3]];
+            drop(mapped);
+            buf.unmap();
+            px
+        };
+
+        let run_cold_close = |tag: &str, capture: Option<wgpu::Texture>| {
+            let (dir, roots) = temp_roots(&format!("item18b-{tag}"));
+            let primary = dir.join("documents");
+            std::fs::create_dir_all(&primary).unwrap();
+            let saved_ref = {
+                let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+                let mut owner = OwnerFixture::with_gallery([1280, 800], roots.clone(), backend);
+                assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+                create_named_drawing(&mut owner, "InkedClose", Some([709, 2835]));
+                owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+                assert!(settle_until(&mut owner, |o| o.session().engine().document().artwork.paint.iter().count() == 2));
+                owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+                assert!(settle_until(&mut owner, |o| !o.session().state().document_file.modified && o.runtime().gallery.in_flight_writes.is_empty()));
+                let r = owner.session().state().document_file.origin.gallery_ref().expect("saved InkedClose ref");
+                drop(owner);
+                r
+            };
+
+            let (dir_cold, roots_cold) = temp_roots(&format!("item18b-{tag}-cold"));
+            let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &roots_cold.fallback_gallery(), &roots_cold.thumbnails(), true));
+            let mut owner = OwnerFixture::with_gallery([1280, 800], roots_cold.clone(), backend);
+            assert!(settle_until(&mut owner, |o| {
+                matches!(o.runtime().gallery.launch, Launch::Decided)
+                    && o.runtime().gallery.state.listed
+                    && o.runtime().gallery.state.screen == ScreenMode::Gallery
+                    && o.runtime().gallery.state.drawings.iter().any(|d| d.id == saved_ref)
+            }));
+            while owner.ui.try_recv().is_ok() {}
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: saved_ref.clone() } });
+            let mut latest_canvas = None;
+            let open_deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while std::time::Instant::now() < open_deadline {
+                owner.turn();
+                while let Ok(msg) = owner.ui.try_recv() {
+                    if let UiMsg::Snapshot(snap) = msg
+                        && snap.gallery.screen == ScreenMode::Canvas
+                        && snap.gallery.active_drawing.as_ref() == Some(&saved_ref)
+                        && snap.gallery.active_canvas_size == Some([709, 2835])
+                    {
+                        latest_canvas = Some(snap);
+                    }
+                }
+                if latest_canvas.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut canvas = (*latest_canvas.expect("opened 709x2835 canvas snapshot")).clone();
+            canvas.launch = layer_ui::LaunchView::SETTLED;
+            let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+            let mut now_ns = 1_000_000_000u64;
+            host.update_snapshot(Arc::new(canvas), now_ns);
+            let _ = host.build_scene(vp, 1.0, Some(true), now_ns);
+
+            let has_capture = capture.is_some();
+            owner.set_artwork_capture_texture(capture);
+            let closed_tab = owner.runtime().drawing_tabs.selected();
+            let closed_doc = owner.session().engine().document().scene().artwork().id;
+            owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+
+            let mut sequence = Vec::new();
+            let mut painted_hero_image = false;
+            let mut settled = false;
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while std::time::Instant::now() < deadline {
+                now_ns += 16_000_000;
+                owner.turn();
+                while let Ok(msg) = owner.ui.try_recv() {
+                    match msg {
+                        UiMsg::Snapshot(snap) => {
+                            let mut snap = (*snap).clone();
+                            snap.launch = layer_ui::LaunchView::SETTLED;
+                            if snap.gallery.screen == ScreenMode::Gallery && !sequence.contains(&"gallery") {
+                                sequence.push("gallery");
+                            }
+                            host.update_snapshot(Arc::new(snap), now_ns);
+                        }
+                        UiMsg::App(CapyUiEvent::TransitionHeroPending(true), _) => {
+                            sequence.push("pending");
+                            host.set_transition_hero_pending(true, now_ns);
+                        }
+                        UiMsg::App(CapyUiEvent::TransitionHeroPending(false), _) => {
+                            sequence.push("released");
+                            host.set_transition_hero_pending(false, now_ns);
+                        }
+                        UiMsg::App(CapyUiEvent::TransitionHeroPresented(presented), _) => {
+                            host.set_transition_hero_presented(presented);
+                        }
+                        UiMsg::App(CapyUiEvent::TransitionHeroWhole(whole), _) => {
+                            if whole == Some(whole_slot) {
+                                sequence.push("whole");
+                            }
+                            host.set_transition_hero_whole(whole);
+                        }
+                        _ => {}
+                    }
+                }
+                let built = host.build_scene(vp, 1.0, Some(true), now_ns);
+                if host.is_gallery_settled() {
+                    settled = true;
+                    break;
+                }
+                if built.scene.display_list.commands.iter().any(|cmd| {
+                    matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == whole_slot)
+                }) {
+                    painted_hero_image = true;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(settled, "{tag}: last-tab close must settle on gallery without hanging");
+            if has_capture {
+                assert_eq!(sequence, ["pending", "gallery", "whole", "released"]);
+                assert!(painted_hero_image, "{tag}: closing flight must paint captured artwork image in hero");
+                let uploaded = owner
+                    .runtime()
+                    .host_textures
+                    .latest()
+                    .into_iter()
+                    .find(|t| t.id == whole_slot)
+                    .expect("TransitionHero whole texture must be published in host_textures");
+                assert_eq!(read_first_pixel(&uploaded.texture), ink_rgba, "{tag}: hero texture must carry visible ink");
+
+                owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateQuick { preset: None } });
+                assert!(settle_until(&mut owner, |o| {
+                    o.runtime().gallery.state.screen == ScreenMode::Canvas
+                        && o.session().engine().document().scene().artwork().id != closed_doc
+                }));
+                while owner.ui.try_recv().is_ok() {}
+                owner.send(OwnerMsg::GalleryArtworkCaptured {
+                    tab_id: closed_tab,
+                    document_id: closed_doc,
+                    entry_key: 0,
+                    texture: Some(ink_texture.clone()),
+                });
+                owner.turn();
+                assert!(
+                    !owner.ui_messages().iter().any(|m| matches!(m, UiMsg::App(CapyUiEvent::TransitionHeroWhole(Some(_)), _))),
+                    "{tag}: stale late capture after opening another drawing must not install hero artwork"
+                );
+            } else {
+                assert_eq!(sequence, ["pending", "gallery", "released"]);
+                assert!(!painted_hero_image, "{tag}: no-copy fallback settles cleanly with paper backing");
+            }
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&dir_cold);
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+
+        run_cold_close("with-source", Some(ink_texture.clone()));
+        run_cold_close("without-copy", None);
     }
 
     #[test]

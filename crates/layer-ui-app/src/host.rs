@@ -354,6 +354,13 @@ pub(crate) fn sync_phone_timers(components: &mut Components<CapyComponent>, stat
 }
 type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, u32, CapyTheme);
 
+pub(crate) struct ClosingDocument {
+    pub(crate) shown: Arc<layer_ui::snapshot::DocumentSnapshot>,
+    pub(crate) shown_controls: layer_ui::ControlOffers,
+    pub(crate) latest: Arc<layer_ui::snapshot::DocumentSnapshot>,
+    pub(crate) latest_controls: layer_ui::ControlOffers,
+}
+
 pub(crate) struct HostState {
     pub(crate) shell: CapyShell,
     pub(crate) parts_builder: crate::targets::ScenePartBuilder,
@@ -423,7 +430,7 @@ pub(crate) struct HostState {
     pub(crate) transition_hero_doc_aspect: Option<f32>,
     pub(crate) glass_still: Option<(u64, Arc<ctk_scene::GlassStill>)>,
     pub(crate) gallery_open: Option<crate::gallery::GalleryOpen>,
-    pub(crate) closing_document: Option<(Arc<layer_ui::snapshot::DocumentSnapshot>, Arc<layer_ui::snapshot::DocumentSnapshot>)>,
+    pub(crate) closing_document: Option<Box<ClosingDocument>>,
     pub(crate) last_gallery_hero_key: u64,
     pub(crate) gallery_item_rects: RefCell<HashMap<u64, Rect>>,
     pub(crate) has_presented_scene: bool,
