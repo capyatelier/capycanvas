@@ -3116,11 +3116,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
     pub(crate) fn close_phone_sheet_for_tool_change(&mut self) -> u32 {
-        let is_tool_sheet = self.state.phone.sheet == Some(PhoneSheetKind::SettingsBar)
-            || self.state.customization.drawer.as_ref().is_some_and(|drawer| {
-                matches!(drawer.anchor, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) })
-            });
-        if !is_tool_sheet {
+        if self.state.phone.sheet != Some(PhoneSheetKind::SettingsBar) {
             return 0;
         }
         self.close_phone_sheets_except(None)

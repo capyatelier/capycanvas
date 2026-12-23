@@ -1583,12 +1583,17 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn slot_drawer_matches(&self) -> bool {
         let fixed = self.state.workspace.layout.fixed_settings();
         self.state.customization.drawer.as_ref().is_some_and(|d| {
+            if let Some(picker) = d.picker {
+                return match picker {
+                    DrawerPicker::Brush { family } => ToolControlGroup::for_brush_family(family).active(&self.state),
+                    DrawerPicker::FillAndShape => ToolControlGroup::FillAndShape.active(&self.state),
+                    DrawerPicker::Select => ToolControlGroup::Select.active(&self.state),
+                    DrawerPicker::Filters => false,
+                };
+            }
             match self.state.anchor_control(d.anchor) {
                 Some(ToolbarControl::ToolOptions { .. }) => true,
-                Some(control) => match control.drawer_picker_for(d.anchor, fixed) {
-                    Some(DrawerPicker::Brush { family }) => ToolControlGroup::for_brush_family(family).active(&self.state),
-                    _ => control.tool_group_for(d.anchor, fixed).is_some_and(|g| g.active(&self.state)),
-                },
+                Some(control) => control.tool_group_for(d.anchor, fixed).is_some_and(|g| g.active(&self.state)),
                 _ => false,
             }
         })

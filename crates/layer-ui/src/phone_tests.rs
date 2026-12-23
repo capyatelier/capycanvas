@@ -2691,5 +2691,200 @@ fn phone_brush_family_tiles_open_library_picker_across_all_workspaces() {
     }
 }
 
+#[test]
+fn phone_brush_eraser_blender_and_tool_pickers_stay_open_on_selection() {
+    use crate::{BrushSetFamily, DrawerPicker, ToolSlotId};
+
+    let open_tile_drawer = |s: &mut UiSession<Recorder>, control: ToolbarControl| -> u32 {
+        let tile = s
+            .state
+            .effective_phone_grid()
+            .tiles
+            .iter()
+            .find(|t| t.kind == crate::PhoneTileKind::Control(control))
+            .unwrap_or_else(|| panic!("missing tile for {control:?}"))
+            .id;
+        s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
+        s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
+        if s.state.customization.drawer.is_none() {
+            s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
+        }
+        tile
+    };
+
+    for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        let mut s = phone_session_for(Platform::Android, preset, [411, 891]);
+
+        let brush_families: Vec<(ToolbarControl, BrushSetFamily, bool)> = match preset {
+            WorkspacePreset::Painter => vec![
+                (ToolbarControl::Command { command: CommandId::DrawingBrush }, BrushSetFamily::Drawing, false),
+                (ToolbarControl::Command { command: CommandId::Eraser }, BrushSetFamily::Eraser, true),
+            ],
+            WorkspacePreset::Illustrator | WorkspacePreset::Photographer => vec![
+                (ToolbarControl::Command { command: CommandId::DrawingBrush }, BrushSetFamily::Drawing, false),
+                (ToolbarControl::ToolSlot { slot: ToolSlotId::Blend }, BrushSetFamily::Sculpt, false),
+                (ToolbarControl::Command { command: CommandId::Eraser }, BrushSetFamily::Eraser, true),
+            ],
+        };
+        for (control, family, erasing) in brush_families {
+            let tile = open_tile_drawer(&mut s, control);
+            let expected_anchor = DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile) };
+            let target_id = s
+                .state
+                .brush_settings
+                .as_ref()
+                .and_then(|v| v.library.as_ref())
+                .and_then(|lib| lib.brushes.iter().find(|b| !b.active).map(|b| b.id))
+                .unwrap_or_else(|| panic!("{preset:?}/{family:?}: expected an inactive brush in active set"));
+            let pick = if erasing {
+                UiAction::SelectEraserBrush { id: target_id }
+            } else {
+                UiAction::SelectBrush { id: target_id }
+            };
+            s.dispatch(pick).unwrap();
+            assert_eq!(s.state.brush.preset, target_id, "{preset:?}/{family:?}: brush selected");
+            let drawer = s
+                .state
+                .customization
+                .drawer
+                .as_ref()
+                .unwrap_or_else(|| panic!("{preset:?}/{family:?}: picking a brush must leave the phone drawer open"));
+            assert_eq!(drawer.anchor, expected_anchor, "{preset:?}/{family:?}: anchor unchanged");
+            assert_eq!(drawer.picker, Some(DrawerPicker::Brush { family }), "{preset:?}/{family:?}: picker unchanged");
+            let lib = s
+                .state
+                .brush_settings
+                .as_ref()
+                .and_then(|v| v.library.as_ref())
+                .expect("anchored brush library stays open");
+            assert!(
+                lib.brushes.iter().any(|b| b.id == target_id && b.active),
+                "{preset:?}/{family:?}: newly picked brush is active in open library"
+            );
+        }
+
+        if s.state.workspace.layout.fixed_settings() {
+            let bucket_ctrl = ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket };
+            s.try_mutate_session(|m| m.workspace.layout.insert_phone_tools(preset, None, &[bucket_ctrl])).unwrap();
+            let tile = open_tile_drawer(&mut s, bucket_ctrl);
+            let action = s
+                .state
+                .brush_settings
+                .as_ref()
+                .and_then(|v| v.drawer_picker.as_ref())
+                .and_then(|p| p.rows.iter().find(|r| r.item.enabled && !r.item.selected).map(|r| r.item.action.clone()))
+                .expect("inactive FillAndShape row");
+            s.dispatch(action).unwrap();
+            let drawer = s.state.customization.drawer.as_ref().expect("FillAndShape drawer stays open");
+            assert_eq!(drawer.anchor, DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile) });
+            assert_eq!(drawer.picker, Some(DrawerPicker::FillAndShape));
+
+            s.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } }).unwrap();
+            let select_action = s
+                .state
+                .brush_settings
+                .as_ref()
+                .and_then(|v| v.drawer_picker.as_ref())
+                .and_then(|p| p.rows.iter().find(|r| r.item.enabled && !r.item.selected).map(|r| r.item.action.clone()))
+                .expect("inactive Select row");
+            s.dispatch(select_action).unwrap();
+            assert_eq!(
+                s.state.customization.drawer.as_ref().and_then(|d| d.picker),
+                Some(DrawerPicker::Select),
+                "{preset:?}: Select picker stays open on tool pick"
+            );
+        } else {
+            for control in [
+                ToolbarControl::Command { command: CommandId::Select },
+                ToolbarControl::ToolSlot { slot: ToolSlotId::Fill },
+            ] {
+                if !s.state.effective_phone_grid().tiles.iter().any(|t| t.kind == crate::PhoneTileKind::Control(control)) {
+                    continue;
+                }
+                let tile = open_tile_drawer(&mut s, control);
+                let expected_anchor = DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile) };
+                let action = s
+                    .state
+                    .customization
+                    .drawer
+                    .as_ref()
+                    .and_then(|d| d.tool_set.as_ref())
+                    .unwrap_or(&s.state.tool_panels.tools)
+                    .subtools
+                    .iter()
+                    .find(|item| item.enabled && !item.selected)
+                    .map(|item| item.action.clone())
+                    .unwrap_or_else(|| panic!("{preset:?}/{control:?}: expected inactive tool row"));
+                s.dispatch(action).unwrap();
+                let drawer = s
+                    .state
+                    .customization
+                    .drawer
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{preset:?}/{control:?}: picking tool must keep drawer open"));
+                assert_eq!(drawer.anchor, expected_anchor, "{preset:?}/{control:?}: anchor unchanged");
+            }
+        }
+    }
+
+    let mut vec_s = phone_session_for(Platform::Android, WorkspacePreset::Painter, [411, 891]);
+    vec_s.dispatch(UiAction::Invoke { command: CommandId::NewVectorLayer }).unwrap();
+    let eraser_tile = open_tile_drawer(&mut vec_s, ToolbarControl::Command { command: CommandId::Eraser });
+    vec_s.dispatch(UiAction::Invoke { command: CommandId::EraseWholePaths }).unwrap();
+    let drawer = vec_s.state.customization.drawer.as_ref().expect("vector eraser drawer stays open");
+    assert_eq!(drawer.anchor, DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(eraser_tile) });
+    assert_eq!(drawer.picker, Some(DrawerPicker::Brush { family: BrushSetFamily::Eraser }));
+
+    let mut bar_s = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [411, 891]);
+    bar_s.dispatch(UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }).unwrap();
+    assert_eq!(bar_s.state.active_phone_sheet(), Some(PhoneSheetKind::SettingsBar));
+    let other_brush = tools::brush_ids()
+        .find(|&id| id != bar_s.state.brush.preset)
+        .expect("another brush");
+    bar_s.dispatch(UiAction::SelectBrush { id: other_brush }).unwrap();
+    assert_eq!(bar_s.state.active_phone_sheet(), None, "SettingsBar sheet still closes on brush switch");
+
+    for (platform, viewport) in [(Platform::Gtk, [1280, 800]), (Platform::Ios, [1024, 768])] {
+        let mut s = session(platform);
+        adopt_preset(&mut s, WorkspacePreset::Painter);
+        s.set_viewport(viewport.map(|v| v as f32), viewport).unwrap();
+        let brush_header_id = s
+            .state
+            .workspace
+            .layout
+            .header
+            .entries()
+            .find(|e| e.item == crate::HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } })
+            .expect("header brush tool")
+            .id;
+        s.dispatch(UiAction::MeasureHeader {
+            height: 60.0,
+            items: vec![crate::HeaderItemBounds {
+                id: brush_header_id,
+                bounds: crate::Bounds { x: 800.0, y: 0.0, width: 40.0, height: 60.0 },
+            }],
+            menu: None,
+        }).unwrap();
+        s.dispatch(UiAction::ActivateHeaderItem { id: brush_header_id }).unwrap();
+        if s.state.customization.drawer.is_none() {
+            s.dispatch(UiAction::ActivateHeaderItem { id: brush_header_id }).unwrap();
+        }
+        let target_id = s
+            .state
+            .brush_settings
+            .as_ref()
+            .and_then(|v| v.library.as_ref())
+            .and_then(|lib| lib.brushes.iter().find(|b| !b.active).map(|b| b.id))
+            .expect("inactive desktop/tablet brush");
+        s.dispatch(UiAction::SelectBrush { id: target_id }).unwrap();
+        assert_eq!(s.state.brush.preset, target_id);
+        assert_eq!(
+            s.state.customization.drawer.as_ref().and_then(|d| d.picker),
+            Some(DrawerPicker::Brush { family: BrushSetFamily::Drawing }),
+            "{platform:?}: desktop/tablet brush drawer unchanged"
+        );
+    }
+}
+
 
 include!("phone_restore_tests.rs");

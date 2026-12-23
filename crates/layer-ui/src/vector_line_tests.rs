@@ -4307,7 +4307,7 @@ fn erase_to_intersection_follows_pen_tip_even_with_a_180px_eraser() {
 }
 
 #[test]
-fn phone_drawer_closes_on_vector_eraser_mode_and_brush_choice() {
+fn phone_drawer_stays_open_on_vector_eraser_mode_and_brush_choice() {
     let mut s = session(Platform::Gtk);
     s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     s.set_viewport([412., 891.], [412, 891]).unwrap();
@@ -4319,9 +4319,8 @@ fn phone_drawer_closes_on_vector_eraser_mode_and_brush_choice() {
     s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: eraser_tile } }).unwrap();
     assert!(s.state.customization.drawer.is_some(), "second tap opens phone eraser drawer");
 
-    let change = s.dispatch(UiAction::Invoke { command: CommandId::EraseToIntersection }).unwrap();
-    assert!(s.state.customization.drawer.is_none(), "picking eraser mode closes phone drawer");
-    assert_ne!(change.regions & regions::CUSTOMIZATION, 0);
+    s.dispatch(UiAction::Invoke { command: CommandId::EraseToIntersection }).unwrap();
+    assert!(s.state.customization.drawer.is_some(), "picking eraser mode leaves phone drawer open");
 
     let brush_tile = s.state.effective_phone_grid().tiles.iter()
         .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush })).unwrap().id;
@@ -4330,9 +4329,8 @@ fn phone_drawer_closes_on_vector_eraser_mode_and_brush_choice() {
         s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: brush_tile } }).unwrap();
     }
     assert!(s.state.customization.drawer.is_some());
-    let change = s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Monoline as u32 }).unwrap();
-    assert!(s.state.customization.drawer.is_none(), "picking a brush closes phone drawer");
-    assert_ne!(change.regions & regions::CUSTOMIZATION, 0);
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Monoline as u32 }).unwrap();
+    assert!(s.state.customization.drawer.is_some(), "picking a brush leaves phone drawer open");
 }
 
 fn scaled_vector_session(scale: u32, zoom: f32) -> (Box<UiSession<Recorder>>, OccurrenceHandle) {
