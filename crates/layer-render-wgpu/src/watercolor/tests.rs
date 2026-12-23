@@ -5313,7 +5313,7 @@ fn a_ridge_moves_water_and_its_suspended_colour_together() {
         layer.write_inject_list(enc, uploads, &[slot]).unwrap();
         layer.write_dab_packet(enc, uploads, &dabs, &[slot]).unwrap();
         let meta_offset = layer.write_contact_meta_words(enc, uploads, [0, 0.15f32.to_bits(), 0, 0]).unwrap();
-        layer.displace_ridge_with(enc, meta_offset, None).unwrap();
+        layer.displace_ridge_with(enc, meta_offset, None, None).unwrap();
     });
     let initial = h.tile_rgba(&layer, 0, tile);
     layer.set_test_disp_blocks(&h.r.queue, slot, 0, &[], 0);
@@ -5750,7 +5750,7 @@ fn bristles_leave_fibre_held_pigment_until_the_brush_is_thirsty() {
         h.r.queue.write_texture(slot_copy(&layer.atlas.flux_a.texture, slot, CellPitch::Fine), &drive,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 16), rows_per_image: None }, SLOT_EXTENT);
         layer.set_test_disp_blocks(&h.r.queue, slot, 0, &[], u64::MAX);
-        h.run_with_uploads(|enc, uploads| layer.displace_hair(enc, uploads, 1).unwrap());
+        h.run_with_uploads(|enc, uploads| layer.displace_hair(enc, uploads, 1, None).unwrap());
         let paper = h.tile_rgba(&layer, 0, tile);
         let cap = 0.7 + 0.6 * (h.link_codes(&layer, tile)[puddle] & 255) as f32 / 255.;
         if brush_saturation > 0. {
@@ -10527,4 +10527,277 @@ fn wet_brush_contact_relifts_deposited_pigment_without_dark_seams_for_clear_wate
             "{preset:?}: dark seam across SETTLE boundary (dry_peak={dry_peak:.3}, wet_mean={wet_mean:.3})"
         );
     }
+}
+
+#[test]
+fn ordered_indirect_charges_save_workgroups_on_sparse_strokes_and_stay_bit_exact() {
+    use crate::submission::wash_observer;
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+    let h = Harness::new(true);
+    let extent = [1024, 1024];
+    let tiles: Vec<[u32; 2]> = (0..4).flat_map(|y| (0..4).map(move |x| [x, y])).collect();
+    let brush = layer_core::default_brush(DefaultBrushPreset::InkWash);
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut first = crate::tests::test_dab([254.0, 254.0], [0.1, 0.2, 0.6, 1.0], 0.54);
+    first.radii = [48.0, 48.0];
+    first.contact = [0.75, 0.0, 0.0, 0.0];
+    first.previous_contact = [1.0 / 240.0, 0.75, 0.0, 0.0];
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style, CellPitch::Fine);
+    let mut dabs = Vec::new();
+    for i in 0..4 {
+        let mut d = first;
+        d.center = layer_core::Point { x: 254.0 + i as f32 * 4.0, y: 254.0 + i as f32 * 3.0 };
+        d.motion = if i == 0 { [0.0, 0.0] } else { [4.0, 3.0] };
+        if let Some((gd, _)) = rec.advance(&d, &style) {
+            dabs.push(gd);
+        }
+    }
+    let moving = dabs[1];
+    let mut layer = h.layer_in(&tiles, extent);
+    h.run_with_uploads(|enc, uploads| {
+        layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+    });
+    let margin = 18.0;
+    let support = layer.touched(std::slice::from_ref(&moving), margin);
+    let count = support.len() as u32;
+    assert!(count >= 4, "seam dab must touch at least 4 tiles, got {count}");
+    let old_indirect_groups = u64::from(11 * INJECT_GROUPS_PER_TILE as u32 * count);
+    wash_observer::start();
+    h.run_with_uploads(|enc, uploads| {
+        layer.inject_stroke(enc, uploads, 0, &[moving], true, true).unwrap();
+    });
+    let work = wash_observer::finish();
+    let charged_groups: u64 = work.iter().map(|c| c[0]).sum();
+    let charged_visits: u64 = work.iter().map(|c| c[1]).sum();
+    let charged_dispatches: u64 = work.iter().map(|c| c[3]).sum();
+    assert_eq!(charged_dispatches, 18, "ordered moving dab must still emit 18 dispatches");
+    assert!(
+        charged_groups < old_indirect_groups,
+        "sparse 96 px seam dab must strictly save indirect workgroup charges: charged={charged_groups} vs old_indirect={old_indirect_groups}"
+    );
+    let bounds = layer.indirect_bounds(&moving, &support, true).expect("finite dab bounds");
+    let expected_groups = u64::from(
+        5 + 2 * bounds.chunks[0].contact
+            + 4 * bounds.chunks[0].suction
+            + 2 * bounds.total_ridge
+            + 3 * bounds.total_contact
+            + count
+            + 1,
+    );
+    assert_eq!(charged_groups, expected_groups, "charged groups must match direct + bounded indirect + full ShearSumTiles");
+    let expected_visits = expected_groups - 1 + CONTACT_TILES as u64 - 1 + layer.tiles.len().div_ceil(64) as u64;
+    assert_eq!(charged_visits, expected_visits, "direct SelectDabGroups and ShearScales visit rules must stay unchanged");
+
+    let mut fallback = h.layer_in(&tiles, extent);
+    h.run_with_uploads(|enc, uploads| {
+        fallback.open_brush(enc, uploads, 0, &init, tip).unwrap();
+        fallback.prepare(enc, uploads).unwrap();
+        fallback.write_dab_packet(enc, uploads, &[moving], &support).unwrap();
+        fallback.write_inject_list(enc, uploads, &support).unwrap();
+        let ridge_cap = 0.15 * (moving.exposure / 4.0).clamp(0.0, 1.0);
+        let flags = 3u32 | 4u32 | 8u32 | (count << 4) | (u32::from(moving.uses_cell_midpoint()) << 31);
+        let (base_off, _) = fallback.reserve_contact_meta(enc, 2);
+        uploads.write_mapped(enc.prologue(), &fallback.contact_meta, base_off, 2 * CONTACT_META_STRIDE, |mapped| {
+            WetLayer::write_select_slot(mapped, 0, [0, ridge_cap.to_bits(), flags, 0], &moving);
+            WetLayer::write_meta_slot(mapped, 1, [0, count, 0, 0]);
+        }).unwrap();
+        let m_off = base_off as u32;
+        let s_off = (base_off + CONTACT_META_STRIDE) as u32;
+        enc.wash_dabs = 1;
+        fallback.run_dab_contact(enc, DabContact {
+            run_ridge: true,
+            run_shear: true,
+            meta_offset: m_off,
+            mid_offset: None,
+            last_offset: None,
+            bounds: None,
+        });
+        fallback.displace_ridge_with(enc, m_off, None, None).unwrap();
+        fallback.displace_hair_single(enc, count, s_off, None);
+    });
+    assert_all_eight_outputs_bit_exact(&h, &layer, &fallback, &tiles, 0, "3A bounded vs full-tile fallback");
+}
+
+#[test]
+fn ordered_indirect_bounds_cover_every_gpu_launched_dimension() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+    let h = Harness::new(true);
+    let read_u32s = |buf: &wgpu::Buffer, offset: u64, words: usize| -> Vec<u32> {
+        let bytes = (words * 4) as u64;
+        let rb = h.r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: bytes, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+        });
+        h.run(|enc| enc.copy_buffer_to_buffer(buf, offset, &rb, 0, bytes));
+        h.mapped(&rb).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+    };
+    let check_case = |label: &str, pitch: CellPitch, extent: [u32; 2], tiles: &[[u32; 2]], diameter: f32,
+                      centre_px: [f32; 2], motion_px: [f32; 2], water_load: f32, prewet_all: bool, ridge_film: bool| {
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::InkWash);
+        brush.diameter = diameter;
+        if let Some(t) = &mut brush.transport {
+            t.water_load = water_load;
+        }
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let mut first = crate::tests::test_dab(centre_px, [0.1, 0.2, 0.6, 1.0], 0.54);
+        first.radii = [diameter * 0.5, diameter * 0.5];
+        first.contact = [0.85, 0.0, 0.0, 0.0];
+        first.previous_contact = [1.0 / 240.0, 0.85, 0.0, 0.0];
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style, pitch);
+        let _ = rec.advance(&first, &style);
+        let mut second = first;
+        second.center = layer_core::Point { x: centre_px[0] + motion_px[0], y: centre_px[1] + motion_px[1] };
+        second.motion = motion_px;
+        let (dab, _) = rec.advance(&second, &style).expect("moving dab");
+        let mut layer = h.layer_at_pitch(pitch, tiles, extent);
+        let side = pitch.slot_cells();
+        if prewet_all {
+            let cell = if ridge_film {
+                Cell { state: [0.85, 0.3, 0.2, 0.1], pops: [0.85 / 6.0; 4], deposit: [0.1, 0.05, 0.05, 1.6], word: u32::MAX }
+            } else {
+                Cell { state: [1.5, 0.3, 0.2, 0.1], pops: [1.5 / 6.0; 4], deposit: [0.0, 0.0, 0.0, 1.5], word: u32::MAX }
+            };
+            for &t in tiles {
+                h.set_tile(&layer, t, |_| cell);
+            }
+            h.run_with_uploads(|enc, uploads| {
+                layer.step_lattice(enc, uploads, Tick { grow: false }).unwrap();
+            });
+        }
+        h.run_with_uploads(|enc, uploads| {
+            layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+            layer.inject_stroke(enc, uploads, 0, &[dab], true, true).unwrap();
+        });
+        let margin = 18.0 / pitch.scale_f32();
+        let support = layer.touched(std::slice::from_ref(&dab), margin);
+        let bounds = layer.indirect_bounds(&dab, &support, true).expect("bounds");
+        let chunks = layer.inject_list.counts.len();
+        assert_eq!(bounds.chunks.len(), chunks, "{label}: chunk count");
+        let mut total_contact_gpu = 0u32;
+        let mut total_body_gpu = 0u32;
+        let mut total_demand_gpu = 0u32;
+        let mut total_fields_gpu = 0u32;
+        for chunk in 0..chunks {
+            let b = bounds.chunks[chunk];
+            assert!(b.contact >= 1 && b.suction >= 1 && b.ridge >= 1, "{label} chunk {chunk}: positive minimum");
+            let read_dim = |list: u64| read_u32s(&layer.contact_groups[chunk], list * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64, 3)[2];
+            let c_gpu = read_dim(LIST_CONTACT);
+            let b_gpu = read_dim(LIST_BODY);
+            let d_gpu = read_dim(LIST_DEMAND);
+            let f_gpu = read_dim(LIST_FIELDS);
+            assert!(f_gpu <= b.contact, "{label} chunk {chunk}: fields {f_gpu} > bound {}", b.contact);
+            assert!(b_gpu <= b.contact, "{label} chunk {chunk}: body {b_gpu} > bound {}", b.contact);
+            assert!(d_gpu <= b.suction, "{label} chunk {chunk}: demand {d_gpu} > bound {}", b.suction);
+            assert!(c_gpu <= b.suction, "{label} chunk {chunk}: contact {c_gpu} > bound {}", b.suction);
+            total_contact_gpu += c_gpu;
+            total_body_gpu += b_gpu;
+            total_demand_gpu += d_gpu;
+            total_fields_gpu += f_gpu;
+        }
+        let total_touched: u32 = layer.inject_list.counts.iter().sum();
+        let shear_dim = read_u32s(&layer.disp_state, DISP_SHEAR_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64, 3)[2];
+        let ridge_dim = read_u32s(&layer.disp_state, DISP_RIDGE_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64, 3)[2];
+        let sum_dim = read_u32s(&layer.disp_state, DISP_SHEAR_SUM_OFFSET, 3)[2];
+        let scales_dim = read_u32s(&layer.disp_state, DISP_SHEAR_SCALES_OFFSET, 3)[2];
+        assert!(scales_dim <= 1, "{label}: scales_dim {scales_dim} > 1");
+        if chunks == 1 {
+            assert!(sum_dim <= total_touched, "{label}: sum_dim {sum_dim} > total_touched {total_touched}");
+        }
+        if layer.span_wide_disp(total_touched) {
+            assert!(shear_dim <= bounds.total_contact, "{label}: span-wide shear {shear_dim} > {}", bounds.total_contact);
+            assert!(ridge_dim <= bounds.total_ridge, "{label}: span-wide ridge {ridge_dim} > {}", bounds.total_ridge);
+        } else {
+            let mask_words = read_u32s(&layer.disp_state, DISP_LISTS_BYTES, layer.atlas.capacity() as usize * 6);
+            for (chunk, chunk_slots) in support.chunks(CONTACT_TILES).enumerate() {
+                let mut ch_shear = 0u32;
+                let mut ch_ridge = 0u32;
+                for &slot in chunk_slots {
+                    let base = slot as usize * 6;
+                    ch_shear += mask_words[base].count_ones() + mask_words[base + 1].count_ones();
+                    ch_ridge += mask_words[base + 4].count_ones() + mask_words[base + 5].count_ones();
+                }
+                assert!(ch_shear <= bounds.chunks[chunk].contact, "{label} chunk {chunk}: shear {ch_shear} > {}", bounds.chunks[chunk].contact);
+                assert!(ch_ridge <= bounds.chunks[chunk].ridge, "{label} chunk {chunk}: ridge {ch_ridge} > {}", bounds.chunks[chunk].ridge);
+            }
+        }
+        let max_full = (side / 8) * (side / 8) * total_touched;
+        (total_contact_gpu, total_body_gpu, total_demand_gpu, total_fields_gpu, ridge_dim, shear_dim, bounds, max_full)
+    };
+
+    let t2x2: Vec<[u32; 2]> = (0..2).flat_map(|y| (0..2).map(move |x| [x, y])).collect();
+    let t4x4: Vec<[u32; 2]> = (0..4).flat_map(|y| (0..4).map(move |x| [x, y])).collect();
+    let t9x9: Vec<[u32; 2]> = (0..9).flat_map(|y| (0..9).map(move |x| [x, y])).collect();
+
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let (_, _, _, _, ridge_dim, shear_dim, b_seam, max_full) = check_case(
+            "seam-ridge-shear", pitch, [1024, 1024], &t4x4, 96.0, [255.0, 255.0], [10.0, 6.0], 0.85, true, true,
+        );
+        assert!(ridge_dim > 0 && shear_dim > 0, "{pitch:?}: seam case must exercise active ridge ({ridge_dim}) and shear ({shear_dim})");
+        assert!(b_seam.chunks[0].contact < max_full, "{pitch:?}: sparse seam must save over full tiles");
+
+        let (c_wet, b_wet, d_wet, _, _, _, _, _) = check_case(
+            "wet-suction-halo", pitch, [1024, 1024], &t4x4, 96.0, [512.0, 512.0], [6.0, 4.0], 0.35, true, false,
+        );
+        assert!(c_wet > b_wet && d_wet > b_wet, "{pitch:?}: low-load wet halo must activate suction ({c_wet}/{d_wet} > {b_wet})");
+
+        let _ = check_case(
+            "sparse-dry-halo", pitch, [1024, 1024], &t4x4, 96.0, [512.0, 512.0], [6.0, 4.0], 0.35, false, false,
+        );
+
+        let _ = check_case(
+            "clipped-edge", pitch, [300, 300], &t2x2, 96.0, [292.0, 290.0], [5.0, 5.0], 0.35, true, true,
+        );
+
+        let (_, _, _, _, _, _, b_many, _) = check_case(
+            "over-64-tiles", pitch, [2304, 2304], &t9x9, 800.0, [1152.0, 1152.0], [16.0, 12.0], 0.35, true, true,
+        );
+        assert!(b_many.chunks.len() >= 2, "{pitch:?}: >64 tiles must span multiple chunks (got {})", b_many.chunks.len());
+    }
+
+    let mut layer = h.layer_in(&t2x2, [512, 512]);
+    let brush = layer_core::default_brush(DefaultBrushPreset::InkWash);
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut d0 = crate::tests::test_dab([128.0, 128.0], [0.1, 0.2, 0.6, 1.0], 0.54);
+    d0.radii = [48.0, 48.0];
+    d0.contact = [0.8, 0.0, 0.0, 0.0];
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d0, &style, CellPitch::Fine);
+    let (mut dab, _) = rec.advance(&d0, &style).unwrap();
+    h.run_with_uploads(|enc, uploads| {
+        layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+        let slots: Vec<u32> = t2x2.iter().filter_map(|t| layer.slot(*t)).collect();
+        layer.write_inject_list(enc, uploads, &slots).unwrap();
+    });
+    let slots: Vec<u32> = t2x2.iter().filter_map(|t| layer.slot(*t)).collect();
+    let mut nan_dab = dab;
+    nan_dab.centre[0] = f32::NAN;
+    assert!(layer.indirect_bounds(&nan_dab, &slots, true).is_none(), "non-finite dab must fall back to None");
+    let mut edge_layer = h.layer_in(&[[127, 127]], [32768, 32768]);
+    let edge_slot = edge_layer.slot([127, 127]).unwrap();
+    h.run_with_uploads(|enc, uploads| {
+        edge_layer.write_inject_list(enc, uploads, &[edge_slot]).unwrap();
+    });
+    let mut edge_dab = dab;
+    edge_dab.centre = [-60_261.91, -64_635.902];
+    edge_dab.sweep = [0.0, 0.0];
+    edge_dab.exchange_rate = 1.0;
+    edge_dab.contact_reach_cells = 47_590.0;
+    edge_dab.reach_cells = 99_937.78;
+    let edge_bounds = edge_layer.indirect_bounds(&edge_dab, &[edge_slot], false);
+    assert!(
+        edge_bounds.as_ref().is_none_or(|b| b.chunks[0].suction == 64),
+        "far-range WGSL rounding counterexample must fall back or cover all 64 blocks, got {edge_bounds:?}"
+    );
+    let mut far_dab = dab;
+    far_dab.centre[0] = 32_768.0;
+    assert!(layer.indirect_bounds(&far_dab, &slots, false).is_some(), "32768 cells stays within range");
+    far_dab.centre[0] = 32_769.0;
+    assert!(layer.indirect_bounds(&far_dab, &slots, false).is_none(), "out-of-range coordinates must fall back to None");
+    let with_ridge = layer.indirect_bounds(&dab, &slots, true).expect("ridge bounds");
+    let without_ridge = layer.indirect_bounds(&dab, &slots, false).expect("non-ridge bounds");
+    assert_eq!(with_ridge.chunks[0].contact, without_ridge.chunks[0].contact);
+    assert_eq!(with_ridge.chunks[0].suction, without_ridge.chunks[0].suction);
+    dab.exchange_rate = 0.0;
+    let zero_b = layer.indirect_bounds(&dab, &slots, true).expect("zero exchange bounds");
+    assert_eq!((zero_b.chunks[0].contact, zero_b.chunks[0].suction, zero_b.chunks[0].ridge, zero_b.total_contact, zero_b.total_ridge), (1, 1, 1, 1, 1));
 }

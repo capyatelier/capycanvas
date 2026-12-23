@@ -883,12 +883,27 @@ struct OrderedSlice<'a> {
     touched: Option<Vec<u32>>,
 }
 
-struct DabContact {
+#[derive(Clone, Copy, Debug)]
+struct IndirectChunkBounds {
+    contact: u32,
+    suction: u32,
+    ridge: u32,
+}
+
+#[derive(Clone, Debug)]
+struct IndirectBounds {
+    chunks: Vec<IndirectChunkBounds>,
+    total_contact: u32,
+    total_ridge: u32,
+}
+
+struct DabContact<'a> {
     run_ridge: bool,
     run_shear: bool,
     meta_offset: u32,
     mid_offset: Option<u32>,
     last_offset: Option<u32>,
+    bounds: Option<&'a IndirectBounds>,
 }
 
 struct BakeRequest<'a> {
@@ -2124,6 +2139,172 @@ impl WetLayer {
         Ok(())
     }
 
+    fn indirect_bounds(&self, dab: &Dab, support: &[u32], run_ridge: bool) -> Option<IndirectBounds> {
+        const EPS_DIST: f64 = 0.05;
+        const EPS_BOX: f64 = 0.05;
+        const MAX_COORD: f32 = 32_768.0;
+        let in_range = |v: f32| v.is_finite() && v.abs() <= MAX_COORD;
+        if !(in_range(dab.centre[0])
+            && in_range(dab.centre[1])
+            && in_range(dab.sweep[0])
+            && in_range(dab.sweep[1])
+            && in_range(dab.contact_reach_cells)
+            && in_range(dab.reach_cells)
+            && dab.exchange_rate.is_finite())
+        {
+            return None;
+        }
+        let side = self.pitch().slot_cells();
+        let blocks = side / 8;
+        let blocks_per_tile = blocks * blocks;
+        let max_chunks = support.chunks(CONTACT_TILES).len();
+        if max_chunks != self.inject_list.counts.len() {
+            return None;
+        }
+        if dab.exchange_rate <= 0.0 {
+            return Some(IndirectBounds {
+                chunks: vec![IndirectChunkBounds { contact: 1, suction: 1, ridge: 1 }; max_chunks],
+                total_contact: 1,
+                total_ridge: 1,
+            });
+        }
+        let p0 = [f64::from(dab.centre[0]), f64::from(dab.centre[1])];
+        let sweep = [f64::from(dab.sweep[0]), f64::from(dab.sweep[1])];
+        let p1 = [p0[0] - sweep[0], p0[1] - sweep[1]];
+        let sw_len2 = sweep[0] * sweep[0] + sweep[1] * sweep[1];
+        let r_c = f64::from(dab.contact_reach_cells.max(0.0)) + 5.0 + EPS_DIST;
+        let r_c2 = r_c * r_c;
+        let has_suction = dab.reach_cells > dab.contact_reach_cells;
+        let r_s = f64::from(dab.reach_cells.max(0.0)) + 5.0 + EPS_DIST;
+        let r_s2 = r_s * r_s;
+        if !(r_c2.is_finite() && r_s2.is_finite()) {
+            return None;
+        }
+        let hit_contact = |cx: f64, cy: f64| {
+            let dx = cx - p0[0];
+            let dy = cy - p0[1];
+            let t = if sw_len2 > 1e-20 {
+                (-(dx * sweep[0] + dy * sweep[1]) / sw_len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let rx = dx + t * sweep[0];
+            let ry = dy + t * sweep[1];
+            rx * rx + ry * ry <= r_c2
+        };
+        let hit_suction = |cx: f64, cy: f64| {
+            if !has_suction {
+                return false;
+            }
+            let dx = cx - p0[0];
+            let dy = cy - p0[1];
+            dx * dx + dy * dy <= r_s2
+        };
+        let r_box = if run_ridge { r_c + 8.0 } else { r_c };
+        let lo_ridge = [p0[0].min(p1[0]) - r_box, p0[1].min(p1[1]) - r_box];
+        let hi_ridge = [p0[0].max(p1[0]) + r_box, p0[1].max(p1[1]) + r_box];
+        let lo_all = if has_suction {
+            [lo_ridge[0].min(p0[0] - r_s), lo_ridge[1].min(p0[1] - r_s)]
+        } else {
+            lo_ridge
+        };
+        let hi_all = if has_suction {
+            [hi_ridge[0].max(p0[0] + r_s), hi_ridge[1].max(p0[1] + r_s)]
+        } else {
+            hi_ridge
+        };
+        let side_f = f64::from(side);
+        let block_range = |lo: f64, hi: f64, base: f64| -> Option<(u32, u32)> {
+            let b_lo = ((lo - base - EPS_BOX) * 0.125).ceil().clamp(0.0, f64::from(blocks)) as i32;
+            let b_hi = ((hi - base + EPS_BOX) * 0.125).floor().clamp(-1.0, f64::from(blocks) - 1.0) as i32;
+            (b_lo <= b_hi).then_some((b_lo as u32, b_hi as u32))
+        };
+        let count_tile = |tile: [u32; 2], lo: [f64; 2], hi: [f64; 2], with_suction: bool, with_ridge: bool| -> (u32, u32, u32) {
+            let base_x = f64::from(tile[0]) * side_f + 3.5;
+            let base_y = f64::from(tile[1]) * side_f + 3.5;
+            let (Some((bx0, bx1)), Some((by0, by1))) = (block_range(lo[0], hi[0], base_x), block_range(lo[1], hi[1], base_y)) else {
+                return (0, 0, 0);
+            };
+            let (mut contact, mut suction, mut ridge) = (0u32, 0u32, 0u32);
+            for by in by0..=by1 {
+                let cy = base_y + f64::from(by) * 8.0;
+                for bx in bx0..=bx1 {
+                    let cx = base_x + f64::from(bx) * 8.0;
+                    if hit_contact(cx, cy) {
+                        contact += 1;
+                        suction += 1;
+                        ridge += 1;
+                    } else {
+                        if with_suction && hit_suction(cx, cy) {
+                            suction += 1;
+                        }
+                        if with_ridge
+                            && (hit_contact(cx - 8.0, cy)
+                                || hit_contact(cx + 8.0, cy)
+                                || hit_contact(cx, cy - 8.0)
+                                || hit_contact(cx, cy + 8.0))
+                        {
+                            ridge += 1;
+                        }
+                    }
+                }
+            }
+            (contact, suction, ridge)
+        };
+        let mut chunks = Vec::with_capacity(max_chunks);
+        let mut sum_contact = 0u32;
+        for (chunk_slots, &chunk_count) in support.chunks(CONTACT_TILES).zip(&self.inject_list.counts) {
+            if chunk_slots.len() as u32 != chunk_count {
+                return None;
+            }
+            let max_blocks = blocks_per_tile.saturating_mul(chunk_count).max(1);
+            let (mut contact, mut suction, mut ridge) = (0u32, 0u32, 0u32);
+            for &slot in chunk_slots {
+                let tile = (*self.occupants.get(slot as usize)?)?;
+                let (c, s, r) = count_tile(tile, lo_all, hi_all, has_suction, run_ridge);
+                contact += c;
+                suction += s;
+                ridge += r;
+            }
+            sum_contact = sum_contact.saturating_add(contact);
+            chunks.push(IndirectChunkBounds {
+                contact: contact.clamp(1, max_blocks),
+                suction: suction.clamp(1, max_blocks),
+                ridge: ridge.clamp(1, max_blocks),
+            });
+        }
+        let total_touched: u32 = self.inject_list.counts.iter().sum();
+        let max_total_contact = blocks_per_tile.saturating_mul(total_touched).min(DISPATCH_SLOTS as u32).max(1);
+        let mut resident_ridge = 0u32;
+        if run_ridge && self.span_wide_disp(total_touched) && hi_ridge[0] >= 0.0 && hi_ridge[1] >= 0.0 {
+            let tx0 = (lo_ridge[0] / side_f).floor().max(0.0);
+            let ty0 = (lo_ridge[1] / side_f).floor().max(0.0);
+            let tx1 = (hi_ridge[0] / side_f).floor().max(0.0);
+            let ty1 = (hi_ridge[1] / side_f).floor().max(0.0);
+            let span_x = tx1 - tx0 + 1.0;
+            let span_y = ty1 - ty0 + 1.0;
+            let max_u32 = f64::from(u32::MAX - 1);
+            if tx1 <= max_u32 && ty1 <= max_u32 && span_x.is_finite() && span_y.is_finite() && span_x * span_y <= self.tiles.len() as f64 {
+                for ty in ty0 as u32..=ty1 as u32 {
+                    for tx in tx0 as u32..=tx1 as u32 {
+                        if self.tiles.contains_key(&[tx, ty]) {
+                            resident_ridge = resident_ridge.saturating_add(count_tile([tx, ty], lo_ridge, hi_ridge, false, true).2);
+                        }
+                    }
+                }
+            } else {
+                for &tile in self.tiles.keys() {
+                    resident_ridge = resident_ridge.saturating_add(count_tile(tile, lo_ridge, hi_ridge, false, true).2);
+                }
+            }
+        }
+        Some(IndirectBounds {
+            chunks,
+            total_contact: sum_contact.clamp(1, max_total_contact),
+            total_ridge: resident_ridge.clamp(1, DISPATCH_SLOTS as u32),
+        })
+    }
+
     fn inject_ordered_slice(
         &mut self,
         encoder: &mut CommandEncoder,
@@ -2190,15 +2371,17 @@ impl WetLayer {
                     }
                     let (dab_ridge, dab_shear) = dab_flags[i];
                     let (meta_offset, shear_offset) = meta_offsets[local_i];
+                    let bounds = self.indirect_bounds(&dabs[i], &support, dab_ridge);
                     self.run_dab_contact(encoder, DabContact {
                         run_ridge: dab_ridge,
                         run_shear: dab_shear,
                         meta_offset,
                         mid_offset: None,
                         last_offset: None,
+                        bounds: bounds.as_ref(),
                     });
-                    if dab_ridge { self.displace_ridge_with(encoder, meta_offset, None)?; }
-                    if let Some(s_off) = shear_offset { self.displace_hair_single(encoder, support.len() as u32, s_off); }
+                    if dab_ridge { self.displace_ridge_with(encoder, meta_offset, None, bounds.as_ref())?; }
+                    if let Some(s_off) = shear_offset { self.displace_hair_single(encoder, support.len() as u32, s_off, bounds.as_ref()); }
                 }
                 batch_start = batch_end;
             }
@@ -2264,24 +2447,32 @@ impl WetLayer {
                     }
                 })?;
                 let meta_offset = base_offset as u32;
+                let bounds = self.indirect_bounds(dab, &support, dab_ridge);
                 self.run_dab_contact(encoder, DabContact {
                     run_ridge: dab_ridge,
                     run_shear: dab_shear,
                     meta_offset,
                     mid_offset: mid_off,
                     last_offset: last_off,
+                    bounds: bounds.as_ref(),
                 });
-                if dab_ridge { self.displace_ridge_with(encoder, meta_offset, ridge_compact)?; }
-                if dab_shear && !support.is_empty() { self.displace_hair(encoder, uploads, support.len() as u32)?; }
+                if dab_ridge { self.displace_ridge_with(encoder, meta_offset, ridge_compact, bounds.as_ref())?; }
+                if dab_shear && !support.is_empty() { self.displace_hair(encoder, uploads, support.len() as u32, bounds.as_ref())?; }
             }
         }
         Ok(())
     }
 
-    fn run_dab_contact(&mut self, encoder: &mut CommandEncoder, contact: DabContact) {
-        let DabContact { run_ridge, run_shear, meta_offset, mid_offset, last_offset } = contact;
+    fn run_dab_contact(&mut self, encoder: &mut CommandEncoder, contact: DabContact<'_>) {
+        let DabContact { run_ridge, run_shear, meta_offset, mid_offset, last_offset, bounds } = contact;
         let side = self.pitch().slot_cells();
         let chunks = self.inject_list.counts.len();
+        let contact_grid = |chunk: usize, count: u32| {
+            bounds.and_then(|b| b.chunks.get(chunk)).map_or([side / 8, side / 8, count], |c| [1, 1, c.contact])
+        };
+        let suction_grid = |chunk: usize, count: u32| {
+            bounds.and_then(|b| b.chunks.get(chunk)).map_or([side / 8, side / 8, count], |c| [1, 1, c.suction])
+        };
         for chunk in 0..chunks {
             if self.inject_list.counts[chunk] == 0 { continue; }
             let chunk_meta = if chunk == 0 {
@@ -2312,7 +2503,7 @@ impl WetLayer {
                         l.disp_state.as_entire_binding(),
                     ])
                 });
-                self.run_entry(encoder, Entry::DabFields, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], offset)));
+                self.run_entry(encoder, Entry::DabFields, &group, &[meta_offset], contact_grid(chunk, count), Some((&self.contact_groups[chunk], offset)));
             }
         }
         let body_off = LIST_BODY * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
@@ -2329,7 +2520,7 @@ impl WetLayer {
                     l.rel_max_buf.as_entire_binding(),
                 ])
             });
-            self.run_entry(encoder, Entry::DabRelMax, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], body_off)));
+            self.run_entry(encoder, Entry::DabRelMax, &group, &[meta_offset], contact_grid(chunk, count), Some((&self.contact_groups[chunk], body_off)));
         }
         let patch_g = self.cached(Entry::DabPatchRelMax, 0, |l| l.bound(Entry::DabPatchRelMax, &[
             l.dab_packet_buf.as_entire_binding(), l.rel_max_buf.as_entire_binding(), l.contact_meta_binding(16),
@@ -2347,7 +2538,7 @@ impl WetLayer {
                     l.brush_record.as_entire_binding(), l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
                 ])
             });
-            self.run_entry(encoder, Entry::DabBellyDemand, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], demand_off)));
+            self.run_entry(encoder, Entry::DabBellyDemand, &group, &[meta_offset], suction_grid(chunk, count), Some((&self.contact_groups[chunk], demand_off)));
         }
         let belly_budget_g = self.cached(Entry::DabBellyBudget, 0, |l| l.bound(Entry::DabBellyBudget, &[
             l.brush_record.as_entire_binding(), l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
@@ -2368,7 +2559,7 @@ impl WetLayer {
                     l.brush_record.as_entire_binding(), l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
                 ])
             });
-            self.run_entry(encoder, Entry::Inject, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], contact_off)));
+            self.run_entry(encoder, Entry::Inject, &group, &[meta_offset], suction_grid(chunk, count), Some((&self.contact_groups[chunk], contact_off)));
         }
         for chunk in 0..chunks {
             let count = self.inject_list.counts[chunk];
@@ -2384,7 +2575,7 @@ impl WetLayer {
                     l.atlas.dry_cov.resource(), l.atlas.hold.resource(), current.deposit.resource(),
                 ])
             });
-            self.run_entry(encoder, Entry::DabSync, &group, &[], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], contact_off)));
+            self.run_entry(encoder, Entry::DabSync, &group, &[], suction_grid(chunk, count), Some((&self.contact_groups[chunk], contact_off)));
         }
         let tip_budget_g = self.cached(Entry::DabTipBudget, 0, |l| l.bound(Entry::DabTipBudget, &[
             l.brush_record.as_entire_binding(), l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
@@ -2404,7 +2595,7 @@ impl WetLayer {
                     l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
                 ])
             });
-            self.run_entry(encoder, Entry::DabTip, &group, &[meta_offset], [side / 8, side / 8, count], Some((&self.contact_groups[chunk], contact_off)));
+            self.run_entry(encoder, Entry::DabTip, &group, &[meta_offset], suction_grid(chunk, count), Some((&self.contact_groups[chunk], contact_off)));
         }
         let commit_g = self.cached(Entry::DabCommitBrush, 0, |l| l.bound(Entry::DabCommitBrush, &[
             l.brush_record.as_entire_binding(), l.brush_delta.as_entire_binding(), l.contact_meta_binding(16),
@@ -2460,22 +2651,23 @@ impl WetLayer {
         })
     }
 
-    fn displace_hair_single(&mut self, encoder: &mut CommandEncoder, total_touched: u32, meta_offset: u32) {
+    fn displace_hair_single(&mut self, encoder: &mut CommandEncoder, total_touched: u32, meta_offset: u32, bounds: Option<&IndirectBounds>) {
         let side = self.pitch().slot_cells();
         let shear_off = DISP_SHEAR_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
+        let shear_grid = bounds.map_or([side / 8, side / 8, total_touched], |b| [1, 1, b.total_contact]);
         let fwd_g = self.shear_fwd_group();
-        self.run_entry(encoder, Entry::ShearFwd, &fwd_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, shear_off)));
+        self.run_entry(encoder, Entry::ShearFwd, &fwd_g, &[], shear_grid, Some((&self.disp_state, shear_off)));
         let mc_g = self.shear_mc_group();
-        self.run_entry(encoder, Entry::ShearMc, &mc_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, shear_off)));
+        self.run_entry(encoder, Entry::ShearMc, &mc_g, &[], shear_grid, Some((&self.disp_state, shear_off)));
         let sum_g = self.shear_sum_group(0);
         self.run_entry(encoder, Entry::ShearSumTiles, &sum_g, &[meta_offset], [1, 1, total_touched], Some((&self.disp_state, DISP_SHEAR_SUM_OFFSET)));
         let scale_g = self.shear_scales_group();
         self.run_entry(encoder, Entry::ShearScales, &scale_g, &[meta_offset], [1, 1, 1], Some((&self.disp_state, DISP_SHEAR_SCALES_OFFSET)));
         let apply_g = self.shear_apply_group();
-        self.run_entry(encoder, Entry::ShearApply, &apply_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, shear_off)));
+        self.run_entry(encoder, Entry::ShearApply, &apply_g, &[], shear_grid, Some((&self.disp_state, shear_off)));
     }
 
-    fn displace_hair(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, total_touched: u32) -> Result<(), GpuRasterError> {
+    fn displace_hair(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, total_touched: u32, bounds: Option<&IndirectBounds>) -> Result<(), GpuRasterError> {
         let side = self.pitch().slot_cells();
         let shear_off = DISP_SHEAR_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
         let chunks = self.inject_list.counts.len();
@@ -2524,23 +2716,27 @@ impl WetLayer {
         })?;
         let fwd_g = self.shear_fwd_group();
         let mc_g = self.shear_mc_group();
+        let shear_total = bounds.map_or([side / 8, side / 8, total_touched], |b| [1, 1, b.total_contact]);
+        let shear_chunk = |chunk: usize, count: u32| {
+            bounds.and_then(|b| b.chunks.get(chunk)).map_or([side / 8, side / 8, count], |c| [1, 1, c.contact])
+        };
         if span_wide {
-            self.run_entry(encoder, Entry::ShearFwd, &fwd_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, shear_off)));
-            self.run_entry(encoder, Entry::ShearMc, &mc_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, shear_off)));
+            self.run_entry(encoder, Entry::ShearFwd, &fwd_g, &[], shear_total, Some((&self.disp_state, shear_off)));
+            self.run_entry(encoder, Entry::ShearMc, &mc_g, &[], shear_total, Some((&self.disp_state, shear_off)));
         } else {
             for chunk in 0..chunks {
                 let count = self.inject_list.counts[chunk];
                 if count == 0 { continue; }
                 let c_off = if chunk + 1 == chunks { compact_offs.1 } else { compact_offs.0 };
                 self.compact_disp_chunk(encoder, chunk, c_off);
-                self.run_entry(encoder, Entry::ShearFwd, &fwd_g, &[], [side / 8, side / 8, count], Some((&self.disp_state, shear_off)));
+                self.run_entry(encoder, Entry::ShearFwd, &fwd_g, &[], shear_chunk(chunk, count), Some((&self.disp_state, shear_off)));
             }
             for chunk in 0..chunks {
                 let count = self.inject_list.counts[chunk];
                 if count == 0 { continue; }
                 let c_off = if chunk + 1 == chunks { compact_offs.1 } else { compact_offs.0 };
                 self.compact_disp_chunk(encoder, chunk, c_off);
-                self.run_entry(encoder, Entry::ShearMc, &mc_g, &[], [side / 8, side / 8, count], Some((&self.disp_state, shear_off)));
+                self.run_entry(encoder, Entry::ShearMc, &mc_g, &[], shear_chunk(chunk, count), Some((&self.disp_state, shear_off)));
             }
         }
         if chunks == 1 {
@@ -2559,20 +2755,20 @@ impl WetLayer {
         self.run_entry(encoder, Entry::ShearScales, &scale_g, &[scale_off], [1, 1, 1], Some((&self.disp_state, DISP_SHEAR_SCALES_OFFSET)));
         let apply_g = self.shear_apply_group();
         if span_wide {
-            self.run_entry(encoder, Entry::ShearApply, &apply_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, shear_off)));
+            self.run_entry(encoder, Entry::ShearApply, &apply_g, &[], shear_total, Some((&self.disp_state, shear_off)));
         } else {
             for chunk in 0..chunks {
                 let count = self.inject_list.counts[chunk];
                 if count == 0 { continue; }
                 let c_off = if chunk + 1 == chunks { compact_offs.1 } else { compact_offs.0 };
                 self.compact_disp_chunk(encoder, chunk, c_off);
-                self.run_entry(encoder, Entry::ShearApply, &apply_g, &[], [side / 8, side / 8, count], Some((&self.disp_state, shear_off)));
+                self.run_entry(encoder, Entry::ShearApply, &apply_g, &[], shear_chunk(chunk, count), Some((&self.disp_state, shear_off)));
             }
         }
         Ok(())
     }
 
-    fn displace_ridge_with(&mut self, encoder: &mut CommandEncoder, meta_offset: u32, compact_offs: Option<(u32, u32)>) -> Result<(), GpuRasterError> {
+    fn displace_ridge_with(&mut self, encoder: &mut CommandEncoder, meta_offset: u32, compact_offs: Option<(u32, u32)>, bounds: Option<&IndirectBounds>) -> Result<(), GpuRasterError> {
         let total_touched: u32 = self.inject_list.counts.iter().sum();
         let side = self.pitch().slot_cells();
         let ridge_off = DISP_RIDGE_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64;
@@ -2594,24 +2790,28 @@ impl WetLayer {
         });
         if self.span_wide_disp(total_touched) {
             if total_touched == 0 { return Ok(()); }
-            self.run_entry(encoder, Entry::DabRidge, &ridge_g, &[meta_offset], [side / 8, side / 8, total_touched], Some((&self.disp_state, ridge_off)));
-            self.run_entry(encoder, Entry::PublishRidge, &publish_g, &[], [side / 8, side / 8, total_touched], Some((&self.disp_state, ridge_off)));
+            let ridge_total = bounds.map_or([side / 8, side / 8, total_touched], |b| [1, 1, b.total_ridge]);
+            self.run_entry(encoder, Entry::DabRidge, &ridge_g, &[meta_offset], ridge_total, Some((&self.disp_state, ridge_off)));
+            self.run_entry(encoder, Entry::PublishRidge, &publish_g, &[], ridge_total, Some((&self.disp_state, ridge_off)));
         } else {
             let (first_c, last_c) = compact_offs.unwrap();
             let chunks = self.inject_list.counts.len();
+            let ridge_chunk = |chunk: usize, count: u32| {
+                bounds.and_then(|b| b.chunks.get(chunk)).map_or([side / 8, side / 8, count], |c| [1, 1, c.ridge])
+            };
             for chunk in 0..chunks {
                 let count = self.inject_list.counts[chunk];
                 if count == 0 { continue; }
                 let c_off = if chunk + 1 == chunks { last_c } else { first_c };
                 self.compact_disp_chunk(encoder, chunk, c_off);
-                self.run_entry(encoder, Entry::DabRidge, &ridge_g, &[meta_offset], [side / 8, side / 8, count], Some((&self.disp_state, ridge_off)));
+                self.run_entry(encoder, Entry::DabRidge, &ridge_g, &[meta_offset], ridge_chunk(chunk, count), Some((&self.disp_state, ridge_off)));
             }
             for chunk in 0..chunks {
                 let count = self.inject_list.counts[chunk];
                 if count == 0 { continue; }
                 let c_off = if chunk + 1 == chunks { last_c } else { first_c };
                 self.compact_disp_chunk(encoder, chunk, c_off);
-                self.run_entry(encoder, Entry::PublishRidge, &publish_g, &[], [side / 8, side / 8, count], Some((&self.disp_state, ridge_off)));
+                self.run_entry(encoder, Entry::PublishRidge, &publish_g, &[], ridge_chunk(chunk, count), Some((&self.disp_state, ridge_off)));
             }
         }
         Ok(())
