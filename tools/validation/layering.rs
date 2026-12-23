@@ -7,6 +7,7 @@ const SHARED_LEAF_CRATES: &[&str] = &["content-input", "contact-gestures", "ctk-
 const BINDING_CRATES: &[&str] = &["layer-ui-kit", "layer-ui-app", "layer-ui-owner", "layer-ui-driver"];
 const POLICY_CRATES: &[&str] = &["layer-ui", "layer-host"];
 const TIMER_ALLOWANCES: &[(&str, usize, &str)] = &[
+    ("crates/ctk-apple/src/clock.rs", 2, "the brush bench replay thread's Mach time-constraint computation and constraint"),
     ("crates/ctk-loop/src/lib.rs", 1, "the loop waker's own deadline wait"),
     ("crates/ctk-runtime/src/app.rs", 1, "the compositor barrier deadline"),
     ("crates/ctk-runtime/src/state.rs", 1, "the caller's deadline for the first present"),
@@ -17,6 +18,7 @@ const TIMER_ALLOWANCES: &[(&str, usize, &str)] = &[
     ("crates/layer-ui-kit/src/components/swipe.rs", 1, "layer swipe settle motion"),
     ("crates/layer-ui-kit/src/theme.rs", 1, "panel expansion motion token"),
     ("crates/layer-ui-owner/src/app.rs", 4, "driver query and compositor sync deadlines"),
+    ("crates/layer-ui-owner/src/bench/native.rs", 1, "the brush bench replay thread's wait for its next synthetic pen sample, which no event announces"),
     ("crates/layer-ui-owner/src/owner.rs", 2, "the workspace controller's reported due time and its minimum spacing"),
     ("crates/layer-ui-owner/src/owner/recovery.rs", 1, "the recovery checkpoint interval"),
     ("crates/layer-ui-owner/src/owner/fixture.rs", 3, "OwnerFixture settle waits"),
