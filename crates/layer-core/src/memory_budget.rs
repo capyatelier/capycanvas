@@ -114,13 +114,14 @@ struct OwnerRecord {
     class: MemoryClass,
     device: Option<MemoryDevice>,
     report: MemoryReport,
-    working: MemoryGrant,
+    working: BTreeSet<(u64, u64)>,
     grants: Arc<Grants>,
     pending: Arc<PendingReport>,
     applied: u64,
 }
 impl OwnerRecord {
-    fn held_gpu(&self) -> u64 { self.report.pinned_gpu_bytes.saturating_add(self.working.gpu_bytes) }
+    fn held_gpu(&self) -> u64 { self.report.pinned_gpu_bytes.max(self.working.last().map_or(0, |&(gpu_bytes, _)| gpu_bytes)) }
+    fn reserved_gpu(&self) -> u64 { self.held_gpu() - self.report.pinned_gpu_bytes }
     fn gpu_wanted(&self, level: usize) -> u64 {
         if level == MEMORY_CLASSES { self.report.optional_gpu_bytes.max(self.report.demand_gpu_bytes) }
         else if self.class as usize == level { self.report.demand_gpu_bytes } else { 0 }
@@ -219,22 +220,11 @@ impl MemoryOwner {
         if state.apply_reports() {self.0.budget.rebalance(state);} else {drop(state);self.0.budget.changed();}
     }
     pub fn reported(&self) -> MemoryReport { self.0.budget.0.state.lock().unwrap().owners[&self.0.id].report }
-    pub fn admit_working(&self,bytes:MemoryGrant)->Option<MemoryReservation> {
-        let budget=&self.0.budget;
-        let mut state=budget.0.state.lock().unwrap();
-        let changed=state.apply_reports();
-        if !state.fits_working(self.0.id,bytes) {
-            if changed {budget.rebalance(state);}
-            return None;
-        }
-        self.reserve(state,bytes)
-    }
     pub fn admit_working_through(&self,gpu_bytes:u64,wake:Option<Arc<dyn Fn() + Send + Sync>>)->Option<MemoryReservation> {
         let budget=&self.0.budget;
         let mut state=budget.0.state.lock().unwrap();
         let changed=state.apply_reports();
-        let bytes=state.working_through(self.0.id,gpu_bytes);
-        if !state.fits_working(self.0.id,bytes) {
+        if !state.fits_working(self.0.id,gpu_bytes) {
             if let Some(wake)=wake {
                 let limit=state.gpu_working_limit(self.0.id);
                 state.waiters.retain(|waiter|waiter.owner!=self.0.id || !Arc::ptr_eq(&waiter.wake,&wake));
@@ -243,24 +233,17 @@ impl MemoryOwner {
             } else if changed {budget.rebalance(state);}
             return None;
         }
-        self.reserve(state,bytes)
-    }
-    pub fn fits_working_through(&self,gpu_bytes:u64)->bool {
-        let state=self.0.budget.0.state.lock().unwrap();
-        state.fits_working(self.0.id,state.working_through(self.0.id,gpu_bytes))
-    }
-    fn reserve(&self,mut state:MutexGuard<'_,State>,bytes:MemoryGrant)->Option<MemoryReservation> {
-        let budget=&self.0.budget;
         state.next=state.next.checked_add(1).expect("Memory owner identity exhausted");
-        let id=state.next;let reserved=Reserved::Working {owner:self.0.id,bytes};
-        state.set_reserved(id,reserved);budget.rebalance(state);
-        Some(MemoryReservation(Arc::new(Reservation {budget:budget.clone(),id,bytes:AtomicU64::new(reserved.bytes()),
+        let id=state.next;
+        state.set_reserved(id,Reserved::Working {owner:self.0.id,gpu_bytes});budget.rebalance(state);
+        Some(MemoryReservation(Arc::new(Reservation {budget:budget.clone(),id,bytes:AtomicU64::new(gpu_bytes),
             active:AtomicBool::new(true),_owner:Some(self.clone())})))
     }
+    pub fn fits_working_through(&self,gpu_bytes:u64)->bool {self.0.budget.0.state.lock().unwrap().fits_working(self.0.id,gpu_bytes)}
     pub fn grant(&self) -> MemoryGrant {
         MemoryGrant { ram_bytes: self.0.grants.ram.load(Ordering::Acquire), gpu_bytes: self.0.grants.gpu.load(Ordering::Acquire) }
     }
-    pub fn working(&self)->MemoryGrant {self.0.budget.0.state.lock().unwrap().owners[&self.0.id].working}
+    pub fn working(&self)->u64 {self.0.budget.0.state.lock().unwrap().owners[&self.0.id].reserved_gpu()}
     pub fn room(&self)->MemoryRoom {MemoryRoom {budget:self.0.budget.clone(),grants:self.0.grants.clone()}}
     pub fn changes(&self)->u64 {self.0.budget.0.changes.load(Ordering::Acquire)}
     pub fn flush(&self) {self.0.budget.flush_reports();}
@@ -274,10 +257,7 @@ impl MemoryOwner {
     }
 }
 #[derive(Clone,Copy)]
-enum Reserved { Import(u64), Working {owner:u64,bytes:MemoryGrant} }
-impl Reserved {
-    fn bytes(self)->u64 {match self {Self::Import(bytes)=>bytes,Self::Working {bytes,..}=>bytes.ram_bytes.saturating_add(bytes.gpu_bytes)}}
-}
+enum Reserved { Import(u64), Working {owner:u64,gpu_bytes:u64} }
 #[derive(Clone)]
 pub struct MemoryReservation(Arc<Reservation>);
 impl PartialEq for MemoryReservation {
@@ -372,19 +352,6 @@ impl MemoryReservation {
         self.0.bytes.store(bytes, Ordering::Release);
         self.0.budget.rebalance(state);
         true
-    }
-    pub fn materialize(&self,bytes:MemoryGrant,mut report:MemoryReport)->Result<(), &'static str> {
-        let Some(owner)=&self.0._owner else {return Err("Import reservations commit to their destination owner");};
-        let budget=&self.0.budget;let mut state=budget.0.state.lock().unwrap();state.apply_reports();
-        let Some(Reserved::Working {owner:id,bytes:mut remaining})=state.reservations.get(&self.0.id).copied() else {return Err("Memory reservation is already complete");};
-        if bytes.ram_bytes>remaining.ram_bytes || bytes.gpu_bytes>remaining.gpu_bytes {return Err("Working allocation exceeds its reservation");}
-        debug_assert_eq!(id,owner.0.id);
-        remaining.ram_bytes-=bytes.ram_bytes;remaining.gpu_bytes-=bytes.gpu_bytes;
-        state.set_reserved(self.0.id,Reserved::Working {owner:id,bytes:remaining});
-        self.0.bytes.store(remaining.ram_bytes.saturating_add(remaining.gpu_bytes),Ordering::Release);
-        report.ram_bytes=report.ram_bytes.max(report.pinned_ram_bytes);report.gpu_bytes=report.gpu_bytes.max(report.pinned_gpu_bytes);
-        let record=state.owners.get_mut(&owner.0.id).unwrap();record.report=report;record.applied=record.pending.version.load(Ordering::Acquire);
-        budget.rebalance(state);Ok(())
     }
     pub fn commit(self, owner: &MemoryOwner, report: MemoryReport) -> Result<(), &'static str> {
         self.0.budget.transact(|ledger| {
@@ -532,7 +499,7 @@ impl MemoryBudget {
         state.next = state.next.checked_add(1).expect("Memory owner identity exhausted");
         let id = state.next;
         let grants = Arc::new(Grants::default());let pending=Arc::new(PendingReport::default());
-        state.owners.insert(id, OwnerRecord { kind, class, device, report: MemoryReport::default(), working: MemoryGrant::default(), grants: grants.clone(), pending: pending.clone(), applied:0 });
+        state.owners.insert(id, OwnerRecord { kind, class, device, report: MemoryReport::default(), working: Default::default(), grants: grants.clone(), pending: pending.clone(), applied:0 });
         MemoryOwner(Arc::new(Owner { budget: self.clone(), id, grants, pending }))
     }
     pub fn flush_reports(&self) {
@@ -590,7 +557,7 @@ impl MemoryBudget {
         let state = self.0.state.lock().unwrap();
         let mut snapshot = MemoryBudgetSnapshot { ram_total_bytes: state.facts.total_bytes, ram_limit_bytes: state.ram_limit, ram_physical_bytes: state.ram_physical(false),
             ram_pinned_bytes: state.ram_physical(true).saturating_add(state.import_reserved),
-            reserved_bytes: state.owners.values().fold(state.import_reserved,|sum,owner|sum.saturating_add(owner.working.ram_bytes).saturating_add(owner.working.gpu_bytes)),
+            reserved_bytes: state.owners.values().fold(state.import_reserved,|sum,owner|sum.saturating_add(owner.reserved_gpu())),
             pressure:state.facts.pressure || state.facts.available_bytes.is_some_and(|available|available<reserve(state.facts)), refusals: self.0.cache.refusals.load(Ordering::Relaxed), ..Default::default() };
         for owner in state.owners.values() {
             let row = &mut snapshot.rows[owner.kind as usize][owner.class as usize];
@@ -669,19 +636,27 @@ impl State {
         changed
     }
 
-    fn reserved(&self) -> u64 {self.owners.values().fold(self.import_reserved,|sum,owner|sum.saturating_add(owner.working.ram_bytes).saturating_add(if self.unified(owner.device) {owner.working.gpu_bytes}else {0}))}
-    fn tally(&mut self,reserved:Reserved,apply:fn(&mut u64,u64)) {
+    fn reserved(&self) -> u64 {self.owners.values().filter(|owner|self.unified(owner.device)).fold(self.import_reserved,|sum,owner|sum.saturating_add(owner.reserved_gpu()))}
+    fn release(&mut self,id:u64)->Option<Reserved> {
+        let reserved=self.reservations.remove(&id)?;
         match reserved {
-            Reserved::Import(bytes)=>apply(&mut self.import_reserved,bytes),
-            Reserved::Working {owner,bytes}=>{let working=&mut self.owners.get_mut(&owner).unwrap().working;apply(&mut working.ram_bytes,bytes.ram_bytes);apply(&mut working.gpu_bytes,bytes.gpu_bytes);}
+            Reserved::Import(bytes)=>self.import_reserved-=bytes,
+            Reserved::Working {owner,gpu_bytes}=>{self.owners.get_mut(&owner).unwrap().working.remove(&(gpu_bytes,id));}
         }
+        Some(reserved)
     }
-    fn release(&mut self,id:u64)->Option<Reserved> {let reserved=self.reservations.remove(&id)?;self.tally(reserved,std::ops::SubAssign::sub_assign);Some(reserved)}
-    fn set_reserved(&mut self,id:u64,reserved:Reserved) {self.release(id);self.tally(reserved,std::ops::AddAssign::add_assign);self.reservations.insert(id,reserved);}
+    fn set_reserved(&mut self,id:u64,reserved:Reserved) {
+        self.release(id);
+        match reserved {
+            Reserved::Import(bytes)=>self.import_reserved+=bytes,
+            Reserved::Working {owner,gpu_bytes}=>{self.owners.get_mut(&owner).unwrap().working.insert((gpu_bytes,id));}
+        }
+        self.reservations.insert(id,reserved);
+    }
     fn settled(&self,waiter:&Waiter)->bool {
         if !self.owners.contains_key(&waiter.owner) {return true;}
         let limit=self.gpu_working_limit(waiter.owner);
-        limit<waiter.limit || waiter.gpu_bytes>self.gpu_ceiling(waiter.owner) || self.fits_working(waiter.owner,self.working_through(waiter.owner,waiter.gpu_bytes))
+        limit<waiter.limit || waiter.gpu_bytes>self.gpu_ceiling(waiter.owner) || self.fits_working(waiter.owner,waiter.gpu_bytes)
     }
     fn gpu_ceiling(&self,id:u64)->u64 {
         let Some((device,facts))=self.owners[&id].device.and_then(|device|self.devices.get(&device).map(|facts|(device,facts))) else {return 0;};
@@ -698,20 +673,15 @@ impl State {
         let limit=if facts.unified {limit.min(self.free_ram().saturating_add(occupied(&self.owners[&id])))} else {limit};
         limit.max(self.owners[&id].held_gpu())
     }
-    fn working_through(&self,id:u64,gpu_bytes:u64)->MemoryGrant {
-        MemoryGrant {ram_bytes:0,gpu_bytes:gpu_bytes.saturating_sub(self.owners[&id].held_gpu())}
-    }
-    fn fits_working(&self,id:u64,bytes:MemoryGrant)->bool {
+    fn fits_working(&self,id:u64,gpu_bytes:u64)->bool {
         let owner=&self.owners[&id];
-        let ram=bytes.ram_bytes.saturating_add(if self.unified(owner.device) {bytes.gpu_bytes}else {0});
-        if ram>self.import_headroom() {return false;}
-        if bytes.gpu_bytes==0 {return true;}
-        bytes.gpu_bytes<=self.gpu_working_limit(id).saturating_sub(owner.held_gpu())
+        let added=gpu_bytes.saturating_sub(owner.held_gpu());
+        added==0 || gpu_bytes<=self.gpu_working_limit(id) && (!self.unified(owner.device) || added<=self.import_headroom())
     }
     fn import_headroom(&self) -> u64 { self.ram_limit.saturating_sub(self.ram_physical(true)).saturating_sub(self.reserved()) }
     fn ram_terms(&self, owner: &OwnerRecord) -> [u64; 2] {
         let unified=|bytes:u64|if self.unified(owner.device) {bytes}else {0};
-        let floor=owner.report.pinned_ram_bytes.saturating_add(owner.working.ram_bytes).saturating_add(unified(owner.held_gpu()));
+        let floor=owner.report.pinned_ram_bytes.saturating_add(unified(owner.held_gpu()));
         [floor.max(owner.report.ram_bytes.saturating_add(unified(owner.report.gpu_bytes))),
             owner.grants.ram.load(Ordering::Acquire).saturating_add(unified(owner.grants.gpu.load(Ordering::Acquire)))]
     }
@@ -760,7 +730,7 @@ impl State {
                 gpu[i]=gpu[i].min(cap);required[i]=required[i].min(gpu[i]);
             }
         }
-        let base: Vec<_> = owners.iter().enumerate().map(|(i,owner)|(owner.report.pinned_ram_bytes.saturating_add(owner.working.ram_bytes),
+        let base: Vec<_> = owners.iter().enumerate().map(|(i,owner)|(owner.report.pinned_ram_bytes,
             if self.unified(owner.device) {held[i]}else {gpu[i]})).collect();
         let mut ram: Vec<_> = base.iter().map(|(ram,_)|*ram).collect();
         let mut unified: Vec<_> = base.iter().map(|(_,gpu)|*gpu).collect();
@@ -836,15 +806,15 @@ mod tests {
         let current=owner(&budget,MemoryClass::Visible,Some(device),0,0);
         current.report(MemoryReport {gpu_bytes:128*MIB,pinned_gpu_bytes:128*MIB,..Default::default()});
         let cpu=owner(&budget,MemoryClass::Warm,None,0,0);
-        let working=current.admit_working(MemoryGrant {gpu_bytes:64*MIB,ram_bytes:0}).unwrap();
+        let working=current.admit_working_through(192*MIB,None).unwrap();
         assert!(cpu.publish(MemoryReport {ram_bytes:64*MIB,pinned_ram_bytes:64*MIB,..Default::default()}));
         assert_eq!(current.gpu_working_limit(),448*MIB,
             "the public query must apply newly published RAM pins before returning the renderer limit");
         let headroom=budget.import_headroom_bytes();
         assert_eq!(headroom,256*MIB);
-        assert!(current.admit_working(MemoryGrant {gpu_bytes:headroom+1,ram_bytes:0}).is_none(),
+        let held=working.reserved_bytes();
+        assert!(current.admit_working_through(held+headroom+1,None).is_none(),
             "Core admission must refuse new unified GPU work above RAM headroom");
-        let held=current.reported().pinned_gpu_bytes+working.reserved_bytes();
         assert_eq!(current.gpu_working_limit(),headroom+held,
             "the renderer limit must include its own held GPU bytes once and leave other owners' RAM protected");
     }
@@ -859,11 +829,26 @@ mod tests {
         assert_eq!(current.gpu_working_limit(),limit-2*GIB,"resident retention is not another owner's room until it is released");
         other.report(MemoryReport {gpu_bytes:128*MIB,pinned_gpu_bytes:128*MIB,..Default::default()});
         assert_eq!(current.gpu_working_limit(),limit-128*MIB);
-        let reservation=other.admit_working(MemoryGrant {gpu_bytes:64*MIB,ram_bytes:0}).unwrap();
+        let reservation=other.admit_working_through(192*MIB,None).unwrap();
         assert_eq!(current.gpu_working_limit(),limit-192*MIB);
         assert_eq!(other.gpu_working_limit(),limit);
         drop(reservation);
         assert_eq!(current.gpu_working_limit(),limit-128*MIB);
+    }
+    #[test]
+    fn bytes_admitted_through_a_total_count_once_when_their_owner_reports_them_pinned() {
+        for unified in [false,true] {
+            let budget=MemoryBudget::with_facts(MemoryFacts {override_bytes:Some(8*GIB),..facts()});
+            let device=budget.register_device(DeviceMemoryFacts {budget_bytes:Some(GIB),unified,..Default::default()});
+            let display=owner(&budget,MemoryClass::Visible,Some(device),0,0);
+            let limit=budget.snapshot().devices[0].limit_bytes;
+            let through=limit-64*MIB;
+            let _cover=display.admit_working_through(through,None).unwrap();
+            display.report(MemoryReport {gpu_bytes:through,pinned_gpu_bytes:through,demand_gpu_bytes:through,..Default::default()});
+            assert_eq!(display.gpu_working_limit(),limit,"unified={unified}: admitted bytes that are now pinned are not room for more");
+            assert!(!display.fits_working_through(limit+1),"unified={unified}: an owner never fits past its device");
+            assert!(display.fits_working_through(limit),"unified={unified}: the rest of the device stays available");
+        }
     }
     #[test]
     fn an_exhausted_device_limit_keeps_each_owners_pinned_floor_for_required_work() {
@@ -895,26 +880,23 @@ mod tests {
         let device=budget.register_device(device(true));
         let cache=owner(&budget,MemoryClass::Warm,Some(device),GIB,GIB);
         let work=owner(&budget,MemoryClass::Visible,Some(device),0,0);
-        let reservation=work.admit_working(MemoryGrant {ram_bytes:64*MIB,gpu_bytes:128*MIB}).unwrap();
+        let reservation=work.admit_working_through(192*MIB,None).unwrap();
         let snapshot=budget.snapshot();
         assert_eq!(snapshot.ram_physical_bytes,0);assert_eq!(snapshot.ram_pinned_bytes,0);
         assert_eq!(snapshot.devices[0].pinned_bytes,0);
         assert_eq!(snapshot.reserved_bytes,192*MIB);
-        assert_eq!(work.grant(),MemoryGrant {ram_bytes:64*MIB,gpu_bytes:128*MIB});
+        assert_eq!(work.grant(),MemoryGrant {ram_bytes:0,gpu_bytes:192*MIB});
         assert!(snapshot.ram_granted_bytes<=GIB);
         assert!(cache.grant().ram_bytes+cache.grant().gpu_bytes<=GIB-192*MIB);
-        reservation.materialize(MemoryGrant {ram_bytes:32*MIB,gpu_bytes:64*MIB},MemoryReport {
-            ram_bytes:32*MIB,gpu_bytes:64*MIB,pinned_ram_bytes:32*MIB,pinned_gpu_bytes:64*MIB,..Default::default()
-        }).unwrap();
-        let partial=budget.snapshot();assert_eq!(partial.reserved_bytes,96*MIB);assert_eq!(partial.ram_physical_bytes,96*MIB);
-        assert_eq!(work.grant(),MemoryGrant {ram_bytes:64*MIB,gpu_bytes:128*MIB});
-        reservation.commit(&work,MemoryReport {ram_bytes:64*MIB,gpu_bytes:128*MIB,
-            pinned_ram_bytes:64*MIB,pinned_gpu_bytes:128*MIB,..Default::default()}).unwrap();
+        work.report(MemoryReport {gpu_bytes:64*MIB,pinned_gpu_bytes:64*MIB,..Default::default()});
+        let partial=budget.snapshot();assert_eq!(partial.reserved_bytes,128*MIB);assert_eq!(partial.ram_physical_bytes,64*MIB);
+        assert_eq!(work.grant(),MemoryGrant {ram_bytes:0,gpu_bytes:192*MIB});
+        reservation.commit(&work,MemoryReport {gpu_bytes:192*MIB,pinned_gpu_bytes:192*MIB,..Default::default()}).unwrap();
         let snapshot=budget.snapshot();
         assert_eq!(snapshot.ram_physical_bytes,192*MIB);assert_eq!(snapshot.ram_pinned_bytes,192*MIB);
         assert_eq!(snapshot.reserved_bytes,0);
         assert!(snapshot.ram_granted_bytes<=GIB,"allocation consumes its obligation, never both charges");
-        assert_eq!(work.grant(),MemoryGrant {ram_bytes:64*MIB,gpu_bytes:128*MIB});
+        assert_eq!(work.grant(),MemoryGrant {ram_bytes:0,gpu_bytes:192*MIB});
     }
 
     #[test]
@@ -924,10 +906,13 @@ mod tests {
         let work=owner(&budget,MemoryClass::Visible,Some(device),0,0);
         work.report(MemoryReport {gpu_bytes:32*MIB,pinned_gpu_bytes:32*MIB,..Default::default()});
         let first=work.admit_working_through(96*MIB,None).unwrap();
-        assert_eq!(first.reserved_bytes(),64*MIB);
+        assert_eq!(work.working(),64*MIB);
         let second=work.admit_working_through(128*MIB,None).unwrap();
-        assert_eq!(second.reserved_bytes(),32*MIB);
-        assert_eq!(work.working().gpu_bytes,96*MIB);
+        assert_eq!(work.working(),96*MIB);
+        drop(first);
+        assert_eq!(work.working(),96*MIB,"the higher total still holds");
+        drop(second);
+        assert_eq!(work.working(),0);
         assert!(work.admit_working_through(GIB,None).is_none(),"the device limit refuses the rest");
     }
 
@@ -991,7 +976,7 @@ mod tests {
         let device=budget.register_device(DeviceMemoryFacts {budget_bytes:Some(GIB),..Default::default()});
         let work=owner(&budget,MemoryClass::Visible,Some(device),0,0);
         let other=owner(&budget,MemoryClass::Visible,Some(device),0,0);
-        let held=other.admit_working(MemoryGrant {ram_bytes:0,gpu_bytes:640*MIB}).unwrap();
+        let held=other.admit_working_through(640*MIB,None).unwrap();
         let wakes=Arc::new(AtomicU64::new(0));
         let wake:Arc<dyn Fn()+Send+Sync>={let wakes=wakes.clone();Arc::new(move||{wakes.fetch_add(1,Ordering::SeqCst);})};
         assert!(work.admit_working_through(256*MIB,Some(wake.clone())).is_none());
@@ -1012,7 +997,7 @@ mod tests {
         let device=budget.register_device(DeviceMemoryFacts {budget_bytes:Some(GIB),..Default::default()});
         let work=owner(&budget,MemoryClass::Visible,Some(device),0,0);
         let other=owner(&budget,MemoryClass::Visible,Some(device),0,0);
-        let held=other.admit_working(MemoryGrant {ram_bytes:0,gpu_bytes:640*MIB}).unwrap();
+        let held=other.admit_working_through(640*MIB,None).unwrap();
         assert!(!work.fits_working_through(512*MIB) && work.admit_working_through(512*MIB,None).is_none());
         let before=budget.snapshot();
         assert!(work.fits_working_through(64*MIB));
@@ -1027,15 +1012,15 @@ mod tests {
         let device=budget.register_device(device(true));
         let first=owner(&budget,MemoryClass::Visible,Some(device),0,0);
         let later=owner(&budget,MemoryClass::Visible,Some(device),0,0);
-        let held=first.admit_working(MemoryGrant {ram_bytes:0,gpu_bytes:768*MIB}).unwrap();
+        let held=first.admit_working_through(768*MIB,None).unwrap();
         let before=budget.snapshot();
-        for _ in 0..10 {assert!(later.admit_working(MemoryGrant {ram_bytes:0,gpu_bytes:512*MIB}).is_none());}
+        for _ in 0..10 {assert!(later.admit_working_through(512*MIB,None).is_none());}
         assert_eq!(before,budget.snapshot());
         let imported=budget.admit_import(256*MIB).unwrap();
-        assert!(later.admit_working(MemoryGrant {ram_bytes:1,gpu_bytes:0}).is_none());
+        assert!(later.admit_working_through(1,None).is_none());
         assert_eq!(budget.snapshot().ram_pinned_bytes,256*MIB,"only the existing import is pinned");
         drop(held);drop(imported);
-        assert!(later.admit_working(MemoryGrant {ram_bytes:0,gpu_bytes:512*MIB}).is_some());
+        assert!(later.admit_working_through(512*MIB,None).is_some());
     }
 
     #[test]
@@ -1043,11 +1028,11 @@ mod tests {
         let budget=MemoryBudget::with_facts(MemoryFacts {override_bytes:Some(GIB),..facts()});
         let device=budget.register_device(device(false));
         let work=owner(&budget,MemoryClass::Visible,Some(device),0,0);
-        let reserved=work.admit_working(MemoryGrant {ram_bytes:0,gpu_bytes:2*GIB}).unwrap();
+        let reserved=work.admit_working_through(2*GIB,None).unwrap();
         assert!(budget.admit_import(GIB).is_some());
-        assert!(work.admit_working(MemoryGrant {ram_bytes:0,gpu_bytes:2*GIB}).is_none());
+        assert!(work.admit_working_through(4*GIB,None).is_none());
         assert_eq!(budget.snapshot().devices[0].pinned_bytes,0);
-        drop(reserved);assert!(work.admit_working(MemoryGrant {ram_bytes:0,gpu_bytes:2*GIB}).is_some());
+        drop(reserved);assert!(work.admit_working_through(2*GIB,None).is_some());
     }
 
     #[test]
@@ -1587,7 +1572,7 @@ mod tests {
         let device=budget.register_device(DeviceMemoryFacts {budget_bytes:Some(GIB),..Default::default()});
         let work=owner(&budget,MemoryClass::Visible,Some(device),0,0);
         let other=owner(&budget,MemoryClass::Visible,Some(device),0,0);
-        let _held=other.admit_working(MemoryGrant {ram_bytes:0,gpu_bytes:640*MIB}).unwrap();
+        let _held=other.admit_working_through(640*MIB,None).unwrap();
         let wakes=Arc::new(AtomicU64::new(0));
         let wake:Arc<dyn Fn()+Send+Sync>={let wakes=wakes.clone();Arc::new(move||{wakes.fetch_add(1,Ordering::SeqCst);})};
         assert!(work.admit_working_through(256*MIB,Some(wake.clone())).is_none());
@@ -1712,7 +1697,7 @@ mod tests {
         owner.report(MemoryReport {pinned_gpu_bytes:48*MIB,..report});
         assert_eq!(rebalances(),before+1,"a changed report rebalances once");
     }
-    struct Held { handles: Vec<MemoryReservation>, owner: Option<usize>, bytes: MemoryGrant }
+    struct Held { handles: Vec<MemoryReservation>, owner: Option<usize>, bytes: u64 }
     fn pick(held:&[Held],import:Option<bool>,roll:u64)->Option<usize> {
         let matching:Vec<_>=held.iter().enumerate().filter(|(_,entry)|import.is_none_or(|import|entry.owner.is_none()==import)).map(|(at,_)|at).collect();
         (!matching.is_empty()).then(||matching[roll as usize%matching.len()])
@@ -1723,37 +1708,31 @@ mod tests {
         let gpu=budget.register_device(device(false));
         let register=|on|(Some(budget.register_owner(MemoryOwnerKind::Scene,MemoryClass::Visible,on)),on);
         let mut owners:Vec<(Option<MemoryOwner>,Option<MemoryDevice>)>=[Some(gpu),Some(gpu),None].map(register).into();
-        let (mut held,mut unified,mut seen,mut rng)=(Vec::<Held>::new(),false,BTreeSet::new(),0x9E3779B97F4A7C15);
+        let (mut held,mut pins,mut unified,mut seen,mut rng)=(Vec::<Held>::new(),vec![0u64;owners.len()],false,BTreeSet::new(),0x9E3779B97F4A7C15);
         for step in 0..3000 {
             let mut below=|bound:u64|xorshift(&mut rng)%bound;
             let live:Vec<_>=owners.iter().enumerate().filter(|(_,owner)|owner.0.is_some()).map(|(index,_)|index).collect();
             let index=live[below(live.len() as u64) as usize];
             let (owner,on)=(owners[index].0.as_ref().unwrap(),owners[index].1);
             match below(24) {
-                roll@0..=9 => {
-                    let (reservation,bytes)=if roll<5 {
-                        let bytes=MemoryGrant {ram_bytes:below(64*MIB),gpu_bytes:if on.is_some() {below(256*MIB)}else {0}};
-                        (owner.admit_working(bytes),bytes)
-                    } else {
-                        let (total,working)=(below(GIB),held.iter().filter(|entry|entry.owner==Some(index)).map(|entry|entry.bytes.gpu_bytes).sum::<u64>());
-                        (owner.admit_working_through(total,None),MemoryGrant {ram_bytes:0,gpu_bytes:total.saturating_sub(owner.reported().pinned_gpu_bytes+working)})
-                    };
-                    seen.insert(if reservation.is_none() {"refused admission"} else if roll<5 {"working admission"} else {"admission through a total"});
+                0..=9 => {
+                    let bytes=below(GIB);
+                    let reservation=owner.admit_working_through(bytes,None);
+                    seen.insert(if reservation.is_none() {"refused admission"} else {"admission through a total"});
                     held.extend(reservation.map(|reservation|Held {handles:vec![reservation],owner:Some(index),bytes}));
                 }
                 10..=11 => {
                     let bytes=below(512*MIB);
-                    held.extend(budget.admit_import(bytes).map(|reservation|Held {handles:vec![reservation],owner:None,bytes:MemoryGrant {ram_bytes:bytes,gpu_bytes:0}}));
+                    held.extend(budget.admit_import(bytes).map(|reservation|Held {handles:vec![reservation],owner:None,bytes}));
                 }
-                12..=13 => if let Some(entry)=pick(&held,Some(false),below(u64::MAX)).map(|at|&mut held[at]) {
-                    let bytes=MemoryGrant {ram_bytes:below(entry.bytes.ram_bytes+1),gpu_bytes:below(entry.bytes.gpu_bytes+1)};
-                    entry.handles[0].materialize(bytes,MemoryReport {ram_bytes:bytes.ram_bytes,gpu_bytes:bytes.gpu_bytes,
-                        pinned_ram_bytes:bytes.ram_bytes,pinned_gpu_bytes:bytes.gpu_bytes,..Default::default()}).unwrap();
-                    entry.bytes.ram_bytes-=bytes.ram_bytes;entry.bytes.gpu_bytes-=bytes.gpu_bytes;
-                    if bytes!=MemoryGrant::default() && entry.bytes!=MemoryGrant::default() {seen.insert("partial materialize");}
+                12..=13 => if on.is_some() {
+                    pins[index]=below(512*MIB);
+                    owner.report(MemoryReport {gpu_bytes:pins[index],pinned_gpu_bytes:pins[index],..Default::default()});
+                    if held.iter().any(|entry|entry.owner==Some(index) && entry.bytes>pins[index]) {seen.insert("pins reported under a reservation");}
                 }
-                14..=15 => if let Some(at)=pick(&held,None,below(u64::MAX)) && let Some(owner)=&owners[held[at].owner.unwrap_or(index)].0 {
+                14..=15 => if let Some(at)=pick(&held,None,below(u64::MAX)) && let destination=held[at].owner.unwrap_or(index) && let Some(owner)=&owners[destination].0 {
                     held.swap_remove(at).handles.pop().unwrap().commit(owner,MemoryReport::default()).unwrap();
+                    pins[destination]=0;
                     seen.insert("commit");
                 }
                 16..=17 => if let Some(entry)=pick(&held,None,below(u64::MAX)).map(|at|&mut held[at]) {
@@ -1766,13 +1745,13 @@ mod tests {
                 }
                 21 => if let Some(entry)=pick(&held,Some(true),below(u64::MAX)).map(|at|&mut held[at]) {
                     let bytes=below(512*MIB);
-                    if entry.handles[0].resize(bytes) {entry.bytes.ram_bytes=bytes;seen.insert("import resize");}
+                    if entry.handles[0].resize(bytes) {entry.bytes=bytes;seen.insert("import resize");}
                 }
                 22 => if let Some(other)=pick(&held,Some(true),below(u64::MAX)).map(|at|held.swap_remove(at)) {
                     match pick(&held,Some(true),below(u64::MAX)) {
                         Some(at) => {
                             held[at].handles[0].merge(other.handles[0].clone()).unwrap();
-                            held[at].bytes.ram_bytes+=other.bytes.ram_bytes;
+                            held[at].bytes+=other.bytes;
                             seen.insert("import merge");
                         }
                         None => held.push(other),
@@ -1781,7 +1760,7 @@ mod tests {
                 _ => if below(2)==0 {
                     if held.iter().any(|entry|entry.owner==Some(index)) {seen.insert("owner dropped while its work is reserved");}
                     owners[index].0=None;
-                    owners.push(register(on));
+                    owners.push(register(on));pins.push(0);
                 } else {
                     unified = !unified;
                     budget.update_device(gpu,device(unified));
@@ -1789,25 +1768,24 @@ mod tests {
                 }
             }
             let snapshot=budget.snapshot();
-            let mut working=vec![MemoryGrant::default();owners.len()];
-            let (mut reserved,mut imports,mut shared)=(0,0,0);
+            let (mut working,mut imports)=(vec![0u64;owners.len()],0);
             for entry in &held {
-                assert_eq!(entry.handles[0].reserved_bytes(),entry.bytes.ram_bytes+entry.bytes.gpu_bytes,"step {step}");
-                reserved+=entry.handles[0].reserved_bytes();
-                let Some(owner)=entry.owner else {imports+=entry.bytes.ram_bytes;continue;};
-                working[owner].ram_bytes+=entry.bytes.ram_bytes;working[owner].gpu_bytes+=entry.bytes.gpu_bytes;
-                shared+=entry.bytes.ram_bytes+if unified && owners[owner].1.is_some() {entry.bytes.gpu_bytes}else {0};
+                assert_eq!(entry.handles[0].reserved_bytes(),entry.bytes,"step {step}");
+                let Some(owner)=entry.owner else {imports+=entry.bytes;continue;};
+                working[owner]=working[owner].max(entry.bytes.saturating_sub(pins[owner]));
             }
-            assert_eq!(snapshot.reserved_bytes,reserved,"step {step}");
+            let reserved=working.iter().sum::<u64>();
+            assert_eq!(snapshot.reserved_bytes,imports+reserved,"step {step}");
             for ((owner,_),working) in owners.iter().zip(working) {
                 if let Some(owner)=owner {assert_eq!(owner.working(),working,"step {step}");}
             }
+            let shared=if unified {reserved}else {0};
             let pinned=snapshot.rows[MemoryOwnerKind::Scene as usize][MemoryClass::Visible as usize].pinned_ram_bytes
                 +if unified {snapshot.devices[0].pinned_bytes}else {0};
             assert_eq!(snapshot.ram_pinned_bytes,pinned+imports,"step {step}");
             assert_eq!(budget.import_headroom_bytes(),snapshot.ram_limit_bytes.saturating_sub(pinned+imports+shared),"step {step}");
         }
-        for kind in ["working admission","admission through a total","refused admission","partial materialize","commit","clone","last handle dropped",
+        for kind in ["admission through a total","refused admission","pins reported under a reservation","commit","clone","last handle dropped",
             "import resize","import merge","owner dropped while its work is reserved","unified flipped"] {
             assert!(seen.contains(kind),"the sequence never reached: {kind}");
         }
@@ -1821,7 +1799,7 @@ mod tests {
         let display=owner(&budget,MemoryClass::Visible,Some(device),0,0);
         let started=Instant::now();
         let pages:Vec<_>=(1..=PAGES).map(|page|display.admit_working_through(page*PAGE,None).unwrap()).collect();
-        assert_eq!(display.working().gpu_bytes,PAGES*PAGE);
+        assert_eq!(display.working(),PAGES*PAGE);
         drop(pages);
         let elapsed=started.elapsed();
         assert!(elapsed.as_secs()<10,"admitting and releasing {PAGES} pages took {elapsed:?}");

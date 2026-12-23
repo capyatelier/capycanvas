@@ -33,7 +33,7 @@ fn a_parked_drawing_keeps_only_its_presented_display_within_the_cap() {
         let row = rows[kind as usize][MemoryClass::Visible as usize];
         assert_eq!((row.pinned_gpu_bytes, row.pinned_ram_bytes), (0, 0), "{kind:?} pins nothing while parked");
     }
-    assert_eq!(r.memory.display_owner().working(), Default::default(), "a parked display reserves no working memory");
+    assert_eq!(r.memory.display_owner().working(), 0, "a parked display reserves no working memory");
 }
 
 #[test]

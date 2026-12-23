@@ -435,7 +435,8 @@ fn recreated_tablet_renderer_under_real_pressure_keeps_frames_resumable() {
             let bytes=budget.import_headroom_bytes();
             assert!(bytes>0,"replacement must leave positive real headroom before the external import");
             pressure=Some(budget.admit_import(bytes).expect("the ordinary import reservation must be admitted"));
-            assert!(live.backend().memory.display_owner().admit_working(layer_core::MemoryGrant {ram_bytes:0,gpu_bytes:1}).is_none(),
+            let display=live.backend().memory.display_owner();
+            assert!(!display.fits_working_through(display.reported().pinned_gpu_bytes+display.working()+1),
                 "the held import must cause a real unified working-admission refusal");
         }
         live.set_view(view,transform);

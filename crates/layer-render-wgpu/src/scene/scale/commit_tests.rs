@@ -790,7 +790,8 @@ fn navigator_keeps_all_refused_units_pending_without_a_false_publication() {
     r.scene=Some(scene);r.scale_display=Some(cache);
     let budget=r.factory.memory_budget().clone();budget.flush_reports();
     let pressure=budget.admit_import(budget.import_headroom_bytes()).unwrap();
-    assert!(r.memory.display_owner().admit_working(layer_core::MemoryGrant {ram_bytes:0,gpu_bytes:1}).is_none(),"the ordinary import must cause genuine working-admission refusal");
+    let display=r.memory.display_owner();
+    assert!(!display.fits_working_through(display.reported().pinned_gpu_bytes+display.working()+1),"the ordinary import must cause genuine working-admission refusal");
     let mut navigator=Navigator::default();let validation=r.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
     {let mut work=crate::test_support::work(false);navigator.refresh(&mut r,frame(&doc,0),false,&mut encoder,&mut work).unwrap();}

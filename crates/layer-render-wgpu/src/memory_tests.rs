@@ -1679,7 +1679,7 @@ fn an_over_grant_display_admission_shrinks_the_raster_limit_before_the_raster_ad
         "the ledger must take the {covered} display bytes above the grant from the raster before the raster admits");
     assert!(r.memory.display.handle.grant().gpu_bytes>=covered,"the display grant covers what it admitted");
     r.refresh_memory_limits();
-    assert_eq!(r.memory.display.handle.working().gpu_bytes,0,"the next display report replaces the overdraft");
+    assert_eq!(r.memory.display.handle.working(),0,"the next display report replaces the overdraft");
     drop(held);
 }
 
