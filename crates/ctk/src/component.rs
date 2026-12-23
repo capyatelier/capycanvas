@@ -399,12 +399,22 @@ pub struct SemanticLayout<K: Eq + Hash> {
     mounts: HashMap<K, MountId>,
 }
 impl<K: Eq + Hash + Clone> SemanticLayout<K> {
-    pub fn project_scroll_bounds(&self, update: &mut TreeUpdate, mut offset: impl FnMut(TransformId) -> Option<f32>) {
+    fn apply_scroll_bounds(
+        scroll_bounds: &HashMap<NodeId, crate::retained::ScrollA11yBounds>,
+        update: &mut TreeUpdate,
+        mut offset: impl FnMut(TransformId) -> Option<f32>,
+    ) {
         for (id, node) in &mut update.nodes {
-            if let Some(bounds) = self.scroll_bounds.get(id) && let Some(y) = offset(bounds.transform) {
+            if let Some(bounds) = scroll_bounds.get(id) && let Some(y) = offset(bounds.transform) {
                 bounds.apply(node, y);
             }
         }
+    }
+    pub fn project_scroll_bounds(&self, update: &mut TreeUpdate, offset: impl FnMut(TransformId) -> Option<f32>) {
+        Self::apply_scroll_bounds(&self.scroll_bounds, update, offset);
+    }
+    pub fn project_scroll_bounds_in_place(&mut self, offset: impl FnMut(TransformId) -> Option<f32>) {
+        Self::apply_scroll_bounds(&self.scroll_bounds, &mut self.update, offset);
     }
     pub fn owner_mount(&self, node: NodeId) -> Option<(K, MountId)> {
         let owner = self.owners.owner_of(node)?;

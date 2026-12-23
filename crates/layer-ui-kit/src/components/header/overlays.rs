@@ -2156,7 +2156,7 @@ const PHONE_SEARCH_ROW_GAP: f32 = 2.0;
 
 enum SearchHostMode {
     Floating { viewport: [f32; 2], placed: Rect, transform: TransformId },
-    Embedded { viewport: [f32; 2], rect: Rect, retiring: bool },
+    Embedded { viewport: [f32; 2], rect: Rect, compact_rows: bool, retiring: bool },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2208,7 +2208,11 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash, K:
         class: CapyDialog::Search,
         viewport,
         frame,
-        row_h: theme.metrics.drawer.set_row_height,
+        row_h: if matches!(mode, SearchHostMode::Embedded { compact_rows: true, .. }) {
+            layer_ui::DrawerScale::ONE.row_height()
+        } else {
+            theme.metrics.drawer.set_row_height
+        },
         row_gap,
         field_class: if matches!(mode, SearchHostMode::Floating { .. }) { CapyTextInput::CommandBar } else { CapyTextInput::Field },
         state: paint.state,
@@ -2317,6 +2321,7 @@ pub fn paint_command_search_body<O: Copy + Eq + std::hash::Hash, A, I: Hash, K: 
     search: &CommandSearchPaint<'_, K>,
     loc: &Localizer,
     theme: &CapyTheme,
+    compact_rows: bool,
     retiring: bool,
 ) {
     if rect.is_empty() {
@@ -2330,7 +2335,7 @@ pub fn paint_command_search_body<O: Copy + Eq + std::hash::Hash, A, I: Hash, K: 
         search,
         loc,
         theme,
-        SearchHostMode::Embedded { viewport, rect, retiring },
+        SearchHostMode::Embedded { viewport, rect, compact_rows, retiring },
     );
 }
 

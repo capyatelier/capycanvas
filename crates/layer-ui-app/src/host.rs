@@ -2598,10 +2598,19 @@ impl WorkspaceHost {
         let win = self.dispatch_focused_input(&owner, ComponentInput::Ime(ime), now_ns);
         self.finish_outcome(win, now_ns)
     }
+    fn build_live_semantics(&self) -> ctk::component::SemanticLayout<ComponentKey> {
+        let (tree, root) = a11y::new_tree_builder(&self.state);
+        let mut semantics = self.components.build_semantic_layout(&CapyCtx::a11y_read(&self.state), tree, root);
+        semantics.project_scroll_bounds_in_place(|transform| {
+            let (key, binding) = self.state.layout.scroll_bindings.iter().find(|(_, b)| b.transform_id == transform)?;
+            let live = self.state.live_scroll_offset(*key)?;
+            (live != binding.built_offset_y).then_some(live)
+        });
+        semantics
+    }
     fn capture_layout_semantics(&mut self) {
         if !self.components.accessibility_active() { return; }
-        let (tree, root) = a11y::new_tree_builder(&self.state);
-        let semantics = self.components.build_semantic_layout(&CapyCtx::a11y_read(&self.state), tree, root);
+        let semantics = self.build_live_semantics();
         let focus = self.components.focused_node().unwrap_or(a11y::DRAWING_CANVAS_NODE_ID);
         let menu_a11y = a11y::popups::POPUP_A11Y_IDS
             .menu_tree(&self.state.popups, focus, a11y::popups::popup_item_author_id)
@@ -2628,8 +2637,7 @@ impl WorkspaceHost {
             }
             (update, layout.menu_a11y.clone())
         } else {
-            let (tree, root) = a11y::new_tree_builder(&self.state);
-            let update = self.components.build_accessibility(&CapyCtx::a11y_read(&self.state), tree, root);
+            let update = self.build_live_semantics().update;
             let focus = self.components.focused_node().unwrap_or(a11y::DRAWING_CANVAS_NODE_ID);
             let menu = a11y::popups::POPUP_A11Y_IDS.menu_tree(&self.state.popups, focus, a11y::popups::popup_item_author_id).map(Arc::new);
             (update, menu)

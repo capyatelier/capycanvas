@@ -1228,10 +1228,11 @@ impl<C: Copy, F: Copy, O: Copy + Eq + Hash, K: Clone + Eq + Hash, B: Copy> Searc
                         let SearchResult { label, location, shortcut, description, checked, enabled, hit: target, node: rid } = result_item(idx);
                         let state = if enabled { ctx.interaction_for_owned(&self.owner, &target, Some(rid)) } else { Interaction::NONE };
                         let face = theme.dialog_style(self.class, ctx.tone, state);
+                        let row_radius = face.row_radius.min(row.height * 0.5);
                         if self.selected == Some(idx) {
-                            ctx.declare(row).radius(face.row_radius).fill(face.row_selected_fill).border(face.row_selected_border).finish();
+                            ctx.declare(row).radius(row_radius).fill(face.row_selected_fill).border(face.row_selected_border).finish();
                         } else if face.row_fill.0[3] > 0.0 {
-                            ctx.declare(row).radius(face.row_radius).fill(face.row_fill).finish();
+                            ctx.declare(row).radius(row_radius).fill(face.row_fill).finish();
                         }
                         let fg = if enabled { style.row_text_color } else { style.row_disabled_color };
                         let mut right = row.max_x() - SEARCH_ROW_PAD;

@@ -6555,10 +6555,12 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
                 .filter(|&ok| ok)
                 .map(|_| *r)
         }).min_by(|a, b| a.y.total_cmp(&b.y)).expect("CommandSearch first result row");
-        assert_eq!(search_row.height, expected_row_h, "{host_name}/CommandSearch: result row height");
+        let expected_search_row_h = if landscape { layer_ui::DrawerScale::ONE.row_height() } else { expected_row_h };
+        let expected_search_row_r = if landscape { layer_ui::DrawerScale::ONE.row_radius() } else { expected_row_r };
+        assert_eq!(search_row.height, expected_search_row_h, "{host_name}/CommandSearch: result row height");
         assert!((search_row.x - (sheet.x + expected_left_pad)).abs() <= 0.5, "{host_name}/CommandSearch: row left pad");
         assert!(((sheet.max_x() - search_row.max_x()) - expected_right_pad).abs() <= 0.5, "{host_name}/CommandSearch: row right pad");
-        assert_eq!(quad_radius_for(&built, search_row), Some(expected_row_r), "{host_name}/CommandSearch: selected result row radius");
+        assert_eq!(quad_radius_for(&built, search_row), Some(expected_search_row_r), "{host_name}/CommandSearch: selected result row radius");
         h.apply([UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Close }]);
     }
 
@@ -13442,5 +13444,105 @@ fn phone_command_search_return_searches_hides_keyboard_and_leaves_results_while_
         for a in actions { session.dispatch(a).unwrap(); }
         assert!(session.state().command_search.is_none(), "{label_kind}: Enter executes and closes command search");
         assert!(session.state().camera.zoom > zoom_before, "{label_kind}: Enter executed Zoom in");
+    }
+}
+
+#[test]
+fn phone_landscape_command_search_uses_compact_result_rows_while_portrait_desktop_and_tablet_keep_their_height() {
+    use crate::overlays::OverlayPart;
+
+    let compact_h = layer_ui::DrawerScale::ONE.row_height();
+    let compact_r = layer_ui::DrawerScale::ONE.row_radius();
+    let portrait_h = PhoneLayout::drawer_scale().row_height();
+    let portrait_r = PhoneLayout::drawer_scale().row_radius();
+    assert_eq!((compact_h, compact_r, portrait_h, portrait_r), (36.0, 18.0, 48.0, 24.0));
+
+    let result_rows = |layout: &crate::host::LayoutTree| -> Vec<ctk_scene::Rect> {
+        let mut rows: Vec<_> = layout
+            .hits
+            .iter()
+            .filter_map(|(r, hit)| {
+                layout
+                    .parts
+                    .with_overlay(*hit, |p| matches!(p, OverlayPart::CommandSearchResult(_)))
+                    .filter(|&ok| ok)
+                    .map(|_| *r)
+            })
+            .collect();
+        rows.sort_by(|a, b| a.y.total_cmp(&b.y));
+        rows
+    };
+    let selected_radius = |built: &crate::BuiltScene, target: ctk_scene::Rect| -> Option<f32> {
+        built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            DrawCmd::QuadSdf { rect, radii, .. }
+                if (rect.x - target.x).abs() <= 1.5
+                    && (rect.y - target.y).abs() <= 1.5
+                    && (rect.width - target.width).abs() <= 1.5
+                    && (rect.height - target.height).abs() <= 1.5 =>
+            {
+                Some(radii.0[0])
+            }
+            _ => None,
+        })
+    };
+
+    for dark in [false, true] {
+        let mut land = PhoneHarness::new(Platform::Android, [844.0, 390.0], 1.0, WorkspacePreset::Painter);
+        land.dark = dark;
+        land.set_insets(ctk::WindowInsets {
+            keyboard: ctk::EdgeInsets { bottom: 170.0, ..Default::default() },
+            ..Default::default()
+        });
+        land.apply([
+            UiAction::Invoke { command: CommandId::SearchCommands },
+            UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text: "a".into() } },
+        ]);
+        let built_land = land.frame();
+        let land_rows = result_rows(land.host.latest_layout());
+        assert!(!land_rows.is_empty(), "landscape dark={dark}: expected matching result rows");
+        for row in &land_rows {
+            assert_eq!(row.height, compact_h, "landscape dark={dark}: compact row height {row:?}");
+        }
+        assert_eq!(
+            selected_radius(&built_land, land_rows[0]),
+            Some(compact_r),
+            "landscape dark={dark}: compact selected row pill radius",
+        );
+        let kb_top = 390.0 - 170.0;
+        let visible_above_kb = land_rows.iter().filter(|r| r.max_y() <= kb_top + 0.5).count();
+        assert!(
+            visible_above_kb >= 3,
+            "landscape dark={dark}: expected at least 3 whole compact rows above keyboard ({kb_top}), got {visible_above_kb}: {land_rows:?}",
+        );
+
+        let mut port = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+        port.dark = dark;
+        port.apply([
+            UiAction::Invoke { command: CommandId::SearchCommands },
+            UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text: "a".into() } },
+        ]);
+        let built_port = port.frame();
+        let port_rows = result_rows(port.host.latest_layout());
+        assert!(!port_rows.is_empty());
+        assert_eq!(port_rows[0].height, portrait_h, "portrait dark={dark}: keeps Medium row height");
+        assert_eq!(selected_radius(&built_port, port_rows[0]), Some(portrait_r), "portrait dark={dark}: keeps Medium pill radius");
+
+        for (kind, platform, viewport) in [
+            ("desktop", Platform::Gtk, [1280.0_f32, 800.0]),
+            ("tablet", Platform::Ios, [1024.0_f32, 768.0]),
+        ] {
+            let mut session = test_session_with_preset(platform, viewport.map(|v| v as u32), WorkspacePreset::Painter);
+            session.set_viewport(viewport, viewport.map(|v| v as u32)).unwrap();
+            session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+            session.dispatch(UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text: "a".into() } }).unwrap();
+            let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+            let mut host = WorkspaceHost::with_platform(platform);
+            host.update_snapshot(snap, 0);
+            let built = host.build_scene(viewport, 1.0, Some(dark), 0);
+            let rows = result_rows(host.latest_layout());
+            assert!(!rows.is_empty(), "{kind} dark={dark}: expected matching rows");
+            assert_eq!(rows[0].height, compact_h, "{kind} dark={dark}: desktop/tablet row height unchanged");
+            assert_eq!(selected_radius(&built, rows[0]), Some(compact_r), "{kind} dark={dark}: desktop/tablet row radius unchanged");
+        }
     }
 }
