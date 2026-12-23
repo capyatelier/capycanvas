@@ -1,6 +1,9 @@
 use crate::a11y::WebAccessibility;
 use crate::clock::{event_ns, now_ns};
 use crate::host::{self, FrameLoopHost};
+use crate::layout::{
+    LayoutPublishKey, SAFE_AREA_PROBES, insets_from_probe_sizes, safe_area_probe_styles, should_publish_layout,
+};
 use crate::pointer::{
     RawWebPointerEvent, RawWebPointerSample, WebPointerKind, WebPointerNormalizer, logical_from_client,
 };
@@ -143,7 +146,7 @@ struct WebShell {
     physical: [u32; 2],
     css_size: [f64; 2],
     rotation: Option<DisplayRotation>,
-    published: Option<([u32; 2], u64, Option<DisplayRotation>)>,
+    published: Option<LayoutPublishKey>,
     layout_frame: Option<(i32, Closure<dyn FnMut(f64)>)>,
     serial: u32,
     pointers: WebPointerNormalizer,
@@ -158,7 +161,7 @@ struct WebShell {
     services: Arc<crate::services::WebServices>,
     drag: Option<DragSession>,
     gesture_rotation: f32,
-    safe_area: Option<web_sys::HtmlElement>,
+    safe_area: Option<[web_sys::HtmlElement; 2]>,
     _listeners: Vec<Listener>,
     _resize: Option<ResizeWatch>,
     leave_guard: Option<Listener>,
@@ -214,7 +217,8 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
         EXIT.with(|exit| *exit.borrow_mut() = Exit::default());
         #[expect(clippy::arc_with_non_send_sync, reason = "The browser runs the app, its loops and its GPU on one thread")]
         let services = Arc::new(crate::services::WebServices::new(crate::languages::browser_languages()));
-        let safe_area = safe_area_probe(&document, &root);
+        let safe_area = safe_area_probes(&document, &root);
+        let resize = observe_resize(&root, safe_area.as_ref());
         SHELL.with(|shell| *shell.borrow_mut() = Some(WebShell {
             root: root.clone(),
             layers,
@@ -240,7 +244,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             _listeners: listen(&root, &document, &text),
             text,
             ime: ImeComposer::default(),
-            _resize: observe_resize(&root),
+            _resize: resize,
             leave_guard: None,
             back_history: crate::back_history::WebBackHistory::from_existing_entry(has_back_marker()),
         }));
@@ -315,17 +319,25 @@ pub(crate) fn root_element() -> Option<web_sys::HtmlElement> {
     SHELL.with(|shell| shell.try_borrow().ok()?.as_ref().map(|shell| shell.root.clone()))
 }
 
-fn safe_area_probe(document: &web_sys::Document, root: &web_sys::HtmlElement) -> Option<web_sys::HtmlElement> {
-    let probe: web_sys::HtmlElement = document.create_element("div").ok()?.dyn_into().ok()?;
-    let style = probe.style();
-    for (name, value) in [("position", "absolute"), ("visibility", "hidden"), ("pointer-events", "none"), ("width", "0"), ("height", "0"),
-        ("padding-top", "env(safe-area-inset-top)"), ("padding-right", "env(safe-area-inset-right)"),
-        ("padding-bottom", "env(safe-area-inset-bottom)"), ("padding-left", "env(safe-area-inset-left)")] {
-        let _ = style.set_property(name, value);
+fn safe_area_probes(document: &web_sys::Document, root: &web_sys::HtmlElement) -> Option<[web_sys::HtmlElement; 2]> {
+    let probes = [
+        document.create_element("div").ok()?.dyn_into::<web_sys::HtmlElement>().ok()?,
+        document.create_element("div").ok()?.dyn_into::<web_sys::HtmlElement>().ok()?,
+    ];
+    for (probe, sides) in probes.iter().zip(SAFE_AREA_PROBES) {
+        let style = probe.style();
+        for (name, value) in safe_area_probe_styles(sides) {
+            let _ = style.set_property(name, value);
+        }
+        apply_non_text_surface(&style);
+        if root.append_child(probe).is_err() {
+            for probe in &probes {
+                probe.remove();
+            }
+            return None;
+        }
     }
-    apply_non_text_surface(&style);
-    root.append_child(&probe).ok()?;
-    Some(probe)
+    Some(probes)
 }
 
 fn browser_fullscreen_query() -> Option<web_sys::MediaQueryList> {
@@ -438,17 +450,34 @@ fn observes_device_pixels() -> bool {
         .unwrap_or(false)
 }
 
-fn observe_resize(root: &web_sys::HtmlElement) -> Option<ResizeWatch> {
+fn observe_resize(
+    root: &web_sys::HtmlElement,
+    safe_area: Option<&[web_sys::HtmlElement; 2]>,
+) -> Option<ResizeWatch> {
     let device_pixels = observes_device_pixels();
+    let root_element: web_sys::Element = root.clone().into();
     let closure = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
-        let Ok(entry) = entries.get(0).dyn_into::<web_sys::ResizeObserverEntry>() else { return };
-        let rect = entry.content_rect();
-        let scale = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio()).max(0.5);
-        let device = device_pixels.then(|| entry.device_pixel_content_box_size().get(0).dyn_into::<web_sys::ResizeObserverSize>().ok()).flatten();
-        let physical = device.map_or([(rect.width() * scale).round() as u32, (rect.height() * scale).round() as u32], |size| {
-            [size.inline_size().round() as u32, size.block_size().round() as u32]
-        });
-        with_shell(|shell| shell.sample_layout(Some((physical, scale, [rect.width(), rect.height()])), false));
+        let mut saw_entry = false;
+        let mut observed = None;
+        for entry in entries.iter() {
+            let Ok(entry) = entry.dyn_into::<web_sys::ResizeObserverEntry>() else { continue };
+            saw_entry = true;
+            if entry.target() == root_element {
+                let rect = entry.content_rect();
+                let scale = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio()).max(0.5);
+                let device = device_pixels
+                    .then(|| entry.device_pixel_content_box_size().get(0).dyn_into::<web_sys::ResizeObserverSize>().ok())
+                    .flatten();
+                let physical = device.map_or(
+                    [(rect.width() * scale).round() as u32, (rect.height() * scale).round() as u32],
+                    |size| [size.inline_size().round() as u32, size.block_size().round() as u32],
+                );
+                observed = Some((physical, scale, [rect.width(), rect.height()]));
+            }
+        }
+        if saw_entry {
+            with_shell(|shell| shell.sample_layout(observed, false));
+        }
     });
     let observer = web_sys::ResizeObserver::new(closure.as_ref().unchecked_ref()).ok()?;
     if device_pixels {
@@ -457,6 +486,9 @@ fn observe_resize(root: &web_sys::HtmlElement) -> Option<ResizeWatch> {
         observer.observe_with_options(root, &options);
     } else {
         observer.observe(root);
+    }
+    for probe in safe_area.into_iter().flatten() {
+        observer.observe(probe);
     }
     Some(ResizeWatch { observer, _callback: closure })
 }
@@ -471,7 +503,7 @@ impl Drop for WebShell {
         for canvas in &self.layers {
             canvas.remove();
         }
-        if let Some(probe) = &self.safe_area {
+        for probe in self.safe_area.iter().flatten() {
             probe.remove();
         }
     }
@@ -516,8 +548,9 @@ impl WebShell {
         };
         let physical = physical.map(|n| n.max(1));
         let rotation = display_rotation().or(self.rotation);
-        let key = (physical, scale.to_bits(), rotation);
-        if !force && self.published == Some(key) {
+        let safe_area = self.safe_area();
+        let key = LayoutPublishKey::new(physical, scale, rotation, safe_area);
+        if !should_publish_layout(self.published, key, force) {
             return;
         }
         if let Some((handle, _)) = self.layout_frame.take()
@@ -540,10 +573,10 @@ impl WebShell {
             let _ = style.set_property("width", &format!("{}px", f64::from(physical[0]) / scale));
             let _ = style.set_property("height", &format!("{}px", f64::from(physical[1]) / scale));
         }
-        self.publish_layout();
+        self.publish_layout(safe_area);
     }
 
-    fn publish_layout(&mut self) {
+    fn publish_layout(&mut self, safe_area: EdgeInsets) {
         self.serial = self.serial.wrapping_add(1).max(1);
         let document = web_sys::window().and_then(|window| window.document());
         let fullscreen = document.as_ref().is_some_and(|document| document.fullscreen_element().is_some());
@@ -554,7 +587,7 @@ impl WebShell {
             maximized: true,
             fullscreen,
             browser_fullscreen: !fullscreen && browser_fullscreen_query().is_some_and(|query| query.matches()),
-            insets: WindowInsets { safe_area: self.safe_area(), ..WindowInsets::default() },
+            insets: WindowInsets { safe_area, ..WindowInsets::default() },
             tiled: TiledEdges::default(),
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },
             activated: document.as_ref().is_some_and(|document| document.has_focus().unwrap_or(true)),
@@ -568,11 +601,19 @@ impl WebShell {
     }
 
     fn safe_area(&self) -> EdgeInsets {
-        let Some(style) = self.safe_area.as_ref().and_then(|probe| web_sys::window()?.get_computed_style(probe).ok().flatten()) else {
+        let (Some(probes), Some(window)) = (&self.safe_area, web_sys::window()) else {
             return EdgeInsets::default();
         };
-        let side = |name: &str| crate::formats::css_px(&style.get_property_value(name).unwrap_or_default());
-        EdgeInsets { top: side("padding-top"), right: side("padding-right"), bottom: side("padding-bottom"), left: side("padding-left") }
+        let sizes = probes.each_ref().map(|probe| {
+            let Some(style) = window.get_computed_style(probe).ok().flatten() else {
+                return [0.0, 0.0];
+            };
+            [
+                crate::formats::css_px(&style.get_property_value("width").unwrap_or_default()),
+                crate::formats::css_px(&style.get_property_value("height").unwrap_or_default()),
+            ]
+        });
+        insets_from_probe_sizes(sizes)
     }
 
     fn drag(&mut self, event: web_sys::Event) {
