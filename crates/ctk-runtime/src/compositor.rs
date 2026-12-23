@@ -13,7 +13,7 @@ use crate::ui::CtkApp;
 use ctk::CompositorMotionState;
 use ctk_render::{CompositorDriver, PassTarget, PipelineHost, SurfaceColorSpace, SurfaceComposition, UiRenderer};
 use ctk_scene::{DamageTracker, PixelRect, Rect, SceneTransaction};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
@@ -39,6 +39,27 @@ impl PendingSceneDamage {
 
     fn is_empty(&self) -> bool {
         !self.full_redraw && self.dirty_rects.is_empty()
+    }
+
+    fn damage_textures(&mut self, scene: &SceneTransaction, changed: &[u64]) -> bool {
+        let window = Rect::new(0.0, 0.0, scene.display_list.viewport.width, scene.display_list.viewport.height);
+        let before = self.dirty_rects.len();
+        self.dirty_rects.extend(scene.display_list.commands.iter()
+            .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if changed.contains(texture_id)))
+            .map(|cmd| cmd.world_bounds(&scene.transforms).expand(1.0).intersect(window))
+            .filter(|rect| !rect.is_empty()));
+        self.dirty_rects.len() > before
+    }
+
+    fn damage_upload(&mut self, scene: Option<&SceneTransaction>, pool: TexturePoolSpec, placed: PoolPlacement) -> bool {
+        match pool {
+            _ if !placed.refreshed => false,
+            TexturePoolSpec::Direct { .. } => {
+                self.mark_full();
+                true
+            }
+            TexturePoolSpec::LruPool { .. } => scene.is_some_and(|scene| self.damage_textures(scene, &[placed.texture_id])),
+        }
     }
 
     fn apply_to(&self, working: &mut SceneTransaction) {
@@ -636,20 +657,24 @@ impl PooledPopupState {
     }
 }
 
-struct LruTextureSlot {
+struct LruTextureSlot<T> {
     key: (u32, u64, u64),
-    _texture: wgpu::Texture,
+    texture_id: u64,
+    _texture: T,
     last_used: u64,
 }
 
-#[derive(Default)]
-struct LruTexturePool {
-    slots: Vec<Option<LruTextureSlot>>,
+struct LruTexturePool<T = wgpu::Texture> {
+    slots: Vec<Option<LruTextureSlot<T>>>,
     key_to_slot: HashMap<(u32, u64, u64), usize>,
     use_seq: u64,
 }
 
-impl LruTexturePool {
+impl<T> Default for LruTexturePool<T> {
+    fn default() -> Self { Self { slots: Vec::new(), key_to_slot: HashMap::new(), use_seq: 0 } }
+}
+
+impl<T> LruTexturePool<T> {
     fn grow(&mut self, capacity: usize) {
         self.slots.resize_with(self.slots.len().max(capacity).max(1), || None);
     }
@@ -658,38 +683,53 @@ impl LruTexturePool {
         &mut self,
         key: (u32, u64, u64),
         base_texture_id: u64,
-        texture: wgpu::Texture,
-    ) -> u64 {
+        texture: T,
+        painted: &HashSet<u64>,
+    ) -> PoolPlacement {
         self.use_seq = self.use_seq.wrapping_add(1);
-        let slot = if let Some(&existing) = self.key_to_slot.get(&key) {
+        let refreshed = self.key_to_slot.get(&key).copied();
+        let offscreen_lru = || self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| !painted.contains(&(base_texture_id + idx as u64)))
+            .min_by_key(|(_, entry)| entry.as_ref().map_or(0, |s| s.last_used))
+            .map(|(idx, _)| idx);
+        let slot = if let Some(existing) = refreshed {
             existing
         } else if let Some(free) = self.slots.iter().position(Option::is_none) {
             free
-        } else {
-            let lru = self
-                .slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.as_ref().map_or(0, |s| s.last_used))
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
-            if let Some(evicted) = &self.slots[lru] {
-                self.key_to_slot.remove(&evicted.key);
-            }
+        } else if let Some(lru) = offscreen_lru() {
             lru
+        } else {
+            self.slots.push(None);
+            self.slots.len() - 1
         };
+        let displaced = self.slots[slot].as_ref().filter(|old| old.key != key).map(|old| old.key);
+        if let Some(old) = displaced {
+            self.key_to_slot.remove(&old);
+        }
+        let texture_id = base_texture_id + slot as u64;
         self.slots[slot] = Some(LruTextureSlot {
             key,
+            texture_id,
             _texture: texture,
             last_used: self.use_seq,
         });
         self.key_to_slot.insert(key, slot);
-        base_texture_id + slot as u64
+        PoolPlacement { texture_id, refreshed: refreshed.is_some(), displaced: displaced.is_some() }
+    }
+
+    fn bound_texture_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.slots.iter().flatten().map(|slot| slot.texture_id)
     }
 }
 
-fn upload_requires_direct_redraw(pool: TexturePoolSpec, already_registered: bool) -> bool {
-    matches!(pool, TexturePoolSpec::Direct { .. }) && already_registered
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PoolPlacement {
+    texture_id: u64,
+    refreshed: bool,
+    displaced: bool,
 }
 
 #[derive(Default)]
@@ -699,6 +739,10 @@ struct TexturePoolManager {
 }
 
 impl TexturePoolManager {
+    fn bound_texture_ids(&self) -> Vec<u64> {
+        self.direct.keys().copied().chain(self.lru_pools.values().flat_map(LruTexturePool::bound_texture_ids)).collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn upload(
         &mut self,
@@ -710,17 +754,17 @@ impl TexturePoolManager {
         width: u32,
         height: u32,
         rgba: &[u8],
-    ) -> Option<(u64, bool)> {
+        painted: &HashSet<u64>,
+    ) -> Option<PoolPlacement> {
         if width == 0 || height == 0 || rgba.len() < (width * height * 4) as usize {
             return None;
         }
         let tex = upload_rgba_texture(device, queue, "ctk uploaded texture", width, height, rgba);
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let (texture_id, redraw_direct) = match pool {
+        Some(match pool {
             TexturePoolSpec::Direct { texture_id } => {
                 renderer.register_texture(device, texture_id, &view);
-                let existed = self.direct.insert(texture_id, tex).is_some();
-                (texture_id, upload_requires_direct_redraw(pool, existed))
+                PoolPlacement { texture_id, refreshed: self.direct.insert(texture_id, tex).is_some(), displaced: false }
             }
             TexturePoolSpec::LruPool {
                 pool_id,
@@ -729,12 +773,11 @@ impl TexturePoolManager {
             } => {
                 let lru = self.lru_pools.entry(pool_id).or_default();
                 lru.grow(capacity);
-                let tid = lru.insert((key.namespace, key.id, key.sub_id), base_texture_id, tex);
-                renderer.register_texture(device, tid, &view);
-                (tid, upload_requires_direct_redraw(pool, true))
+                let placed = lru.insert((key.namespace, key.id, key.sub_id), base_texture_id, tex, painted);
+                renderer.register_texture(device, placed.texture_id, &view);
+                placed
             }
-        };
-        Some((texture_id, redraw_direct))
+        })
     }
 }
 
@@ -1112,7 +1155,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         let (renderer, app_textures, font_epoch) = open_ui_renderer::<App>(&gpu.device, &gpu.queue, self.pipelines.clone(), self.prewarm.as_ref(), &self.ui_tx);
         self.driver.reopen(&gpu.device, &gpu.queue, renderer);
         (self._app_textures, self.font_epoch) = (app_textures, font_epoch);
-        for texture_id in std::mem::take(&mut self.texture_pools).direct.into_keys() {
+        for texture_id in std::mem::take(&mut self.texture_pools).bound_texture_ids() {
             let _ = self.ui_tx.send(UiMsg::TextureReleased { texture_id });
         }
         self.tooltip_popup.composition.reopen();
@@ -1144,14 +1187,18 @@ impl<App: CtkApp> CompositorLoop<App> {
                 None => self.driver.renderer.unregister_texture(id),
             },
         );
-        let Some(scene) = self.latest_frame.as_ref().map(|frame| &frame.scene).filter(|_| !changed.is_empty()) else { return };
-        let window = ctk_scene::Rect::new(0.0, 0.0, scene.display_list.viewport.width, scene.display_list.viewport.height);
-        let damage = scene.display_list.commands.iter()
-            .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if changed.contains(texture_id)))
-            .map(|cmd| cmd.world_bounds(&scene.transforms).expand(1.0).intersect(window))
-            .filter(|rect| !rect.is_empty());
-        self.pending_damage.dirty_rects.extend(damage);
-        self.dirty = true;
+        if !changed.is_empty() { self.damage_textures(&changed); }
+    }
+
+    fn painted_textures(&self) -> HashSet<u64> {
+        self.latest_frame.iter().map(|frame| &frame.scene).chain(self.cross_fade.outgoing_scene.as_ref())
+            .flat_map(|scene| scene.display_list.commands.iter())
+            .filter_map(|cmd| match cmd { ctk_scene::DrawCmd::Image { texture_id, .. } => Some(*texture_id), _ => None })
+            .collect()
+    }
+
+    fn damage_textures(&mut self, changed: &[u64]) {
+        if let Some(frame) = &self.latest_frame { self.dirty |= self.pending_damage.damage_textures(&frame.scene, changed); }
     }
 
     fn process(&mut self, msg: CompMsg) {
@@ -1227,7 +1274,8 @@ impl<App: CtkApp> CompositorLoop<App> {
                 height,
                 rgba,
             } => {
-                if let Some((texture_id, redraw_direct)) = self.texture_pools.upload(
+                let painted = self.painted_textures();
+                if let Some(placed) = self.texture_pools.upload(
                     &self.device,
                     &self.queue,
                     &mut self.driver.renderer,
@@ -1236,12 +1284,11 @@ impl<App: CtkApp> CompositorLoop<App> {
                     width,
                     height,
                     &rgba,
+                    &painted,
                 ) {
-                    let _ = self.ui_tx.send(UiMsg::TextureReady { key, texture_id });
-                    if redraw_direct {
-                        self.pending_damage.mark_full();
-                        self.dirty = true;
-                    }
+                    if placed.displaced { let _ = self.ui_tx.send(UiMsg::TextureReleased { texture_id: placed.texture_id }); }
+                    let _ = self.ui_tx.send(UiMsg::TextureReady { key, texture_id: placed.texture_id });
+                    self.dirty |= self.pending_damage.damage_upload(self.latest_frame.as_ref().map(|frame| &frame.scene), pool, placed);
                 }
             }
             CompMsg::StartScrollFling(fling) => {
@@ -2884,17 +2931,85 @@ mod tests {
     }
 
     #[test]
-    fn texture_upload_redraw_triggers_only_on_direct_slot_replacement() {
-        let direct = TexturePoolSpec::Direct { texture_id: 42 };
-        let lru = TexturePoolSpec::LruPool {
-            pool_id: 2,
-            base_texture_id: 100,
-            capacity: 16,
+    fn a_new_revision_repaints_the_rects_showing_a_pooled_texture_and_the_whole_window_for_a_direct_one() {
+        let mut pool = LruTexturePool::<()>::default();
+        pool.grow(2);
+        let none = HashSet::new();
+        let placed = |texture_id, refreshed, displaced| PoolPlacement { texture_id, refreshed, displaced };
+        assert_eq!(pool.insert((7, 1, 0), 100, (), &none), placed(100, false, false));
+        assert_eq!(pool.insert((7, 1, 0), 100, (), &none), placed(100, true, false), "a new revision replaces the pixels behind the same ID");
+        assert_eq!(pool.insert((7, 2, 0), 100, (), &none), placed(101, false, false));
+        assert_eq!(pool.insert((7, 3, 0), 100, (), &none), placed(100, false, true), "a slot taken over by another key is not a refresh of the old key's rects, and its old key is handed back");
+
+        let mut scene = SceneTransaction::empty(ctk_scene::Size::new(400.0, 300.0), 1.0);
+        let image = |rect: Rect, texture_id: u64| ctk_scene::DrawCmd::Image {
+            rect, rotation: ctk_scene::Rotation::IDENTITY, uv: [0.0, 0.0, 1.0, 1.0], texture_id, tint: [1.0; 4],
+            radii: ctk_scene::Radii::ZERO, cutout: false, transform: ctk_scene::TransformId::ROOT, clip: None, effect: ctk_scene::EffectId::ROOT,
         };
-        assert!(!upload_requires_direct_redraw(direct, false));
-        assert!(upload_requires_direct_redraw(direct, true));
-        assert!(!upload_requires_direct_redraw(lru, false));
-        assert!(!upload_requires_direct_redraw(lru, true));
+        let (row, bubble, other) = (Rect::new(10.0, 10.0, 40.0, 40.0), Rect::new(200.0, 100.0, 24.0, 24.0), Rect::new(10.0, 80.0, 40.0, 40.0));
+        std::sync::Arc::make_mut(&mut scene.display_list).commands.extend([image(row, 100), image(other, 101), image(bubble, 100)]);
+        let lru = TexturePoolSpec::LruPool { pool_id: 7, base_texture_id: 100, capacity: 2 };
+        let mut pending = PendingSceneDamage::default();
+        assert!(!pending.damage_upload(Some(&scene), lru, placed(102, true, false)), "a refreshed texture no rect paints wakes nothing");
+        assert!(!pending.damage_upload(Some(&scene), lru, placed(100, false, false)), "a first upload shows with the scene that asks for it");
+        assert!(pending.is_empty());
+        assert!(pending.damage_upload(Some(&scene), lru, placed(100, true, false)));
+        assert_eq!(pending.dirty_rects, vec![row.expand(1.0), bubble.expand(1.0)], "only the rects that paint the refreshed pooled texture");
+        let direct = TexturePoolSpec::Direct { texture_id: 100 };
+        let mut pending = PendingSceneDamage::default();
+        assert!(!pending.damage_upload(Some(&scene), direct, placed(100, false, false)));
+        assert!(pending.damage_upload(None, direct, placed(100, true, false)) && pending.full_redraw, "new pixels behind a direct texture repaint the whole window");
+    }
+
+    #[test]
+    fn a_pool_full_of_one_drawings_rows_hands_back_the_offscreen_row_another_drawing_takes() {
+        let mut pool = LruTexturePool::<()>::default();
+        pool.grow(96);
+        let drawing_a = |layer: u64| (7, layer, 1 << 1);
+        let mut a_textures = HashMap::new();
+        for layer in 0..96 {
+            a_textures.insert(layer, pool.insert(drawing_a(layer), 1000, (), &HashSet::new()).texture_id);
+        }
+        let b_scene_paints = HashSet::new();
+        let b_row = pool.insert((7, 40, 2 << 1), 1000, (), &b_scene_paints);
+        assert_eq!(b_row, PoolPlacement { texture_id: a_textures[&0], refreshed: false, displaced: true },
+            "drawing B's layer takes the oldest slot, and that slot's old key is handed back so A's row asks again");
+        let a_scene_paints = (1..96).map(|layer| a_textures[&layer]).collect();
+        assert_eq!(pool.insert(drawing_a(0), 1000, (), &a_scene_paints), PoolPlacement { texture_id: a_textures[&0], refreshed: false, displaced: true },
+            "back in A, the row asks again and takes the slot only B's row used, never one of A's rows on screen");
+    }
+
+    #[test]
+    fn a_device_reopen_hands_back_every_pooled_texture_so_no_holder_outlives_its_pixels() {
+        let none = HashSet::new();
+        let mut layer_thumbs = LruTexturePool::<()>::default();
+        layer_thumbs.grow(96);
+        let drawing_a = layer_thumbs.insert((7, 1, 1 << 1), 1000, (), &none).texture_id;
+        let other = layer_thumbs.insert((7, 2, 1 << 1), 1000, (), &none).texture_id;
+        let released: Vec<u64> = std::mem::take(&mut layer_thumbs).bound_texture_ids().collect();
+        assert_eq!(released, vec![drawing_a, other], "every slot a holder may still show is handed back before the new device reuses its ID");
+        layer_thumbs.grow(96);
+        assert_eq!(layer_thumbs.insert((7, 1, 2 << 1), 1000, (), &none).texture_id, drawing_a, "the new device's first upload takes slot 0 again");
+    }
+
+    #[test]
+    fn more_rows_on_screen_than_pool_slots_never_evict_a_row_on_screen() {
+        let mut pool = LruTexturePool::<()>::default();
+        pool.grow(2);
+        let mut shown: HashMap<u64, u64> = HashMap::new();
+        let mut uploads = 0;
+        for _ in 0..10 {
+            for row in 0..5 {
+                if shown.contains_key(&row) { continue; }
+                let painted = shown.values().copied().collect();
+                let placed = pool.insert((7, row, 0), 100, (), &painted);
+                uploads += 1;
+                if placed.displaced { shown.retain(|_, texture| *texture != placed.texture_id); }
+                shown.insert(row, placed.texture_id);
+            }
+        }
+        assert_eq!(uploads, 5, "each row on screen uploads once and is never handed back to ask again");
+        assert_eq!(pool.slots.len(), 5, "the pool grows to the rows on screen instead of cycling them");
     }
 
     #[test]
