@@ -704,6 +704,9 @@ fn auto_hand_from_tilt([tx, ty]: [f32; 2]) -> Option<DrawingHand> {
         .then_some(if tx > 0.0 { DrawingHand::Right } else { DrawingHand::Left })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownSuppression { Allow, Plain, Anchor, GraceRest }
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContactArbiter {
     policy: PalmPolicy,
@@ -713,6 +716,7 @@ pub struct ContactArbiter {
     active_touches: Vec<u64>,
     suppressed_touches: Vec<u64>,
     anchors: Vec<u64>,
+    grace_resters: Vec<u64>,
     last_pen_ns: Option<u64>,
     last_pen: Option<PenPose>,
 }
@@ -729,12 +733,15 @@ impl ContactArbiter {
 
     pub fn pen_recent(&self, now_ns: u64) -> bool {
         self.pen_seen && (self.pen_active() || self.pen_hovering || !self.anchors.is_empty()
+            || !self.grace_resters.is_empty()
             || self.last_pen_ns.is_some_and(|t| now_ns.saturating_sub(t) < PEN_RECENT_NS))
     }
 
     pub fn pen_recent_until_ns(&self) -> u64 {
         if !self.pen_seen { return 0; }
-        if self.pen_active() || self.pen_hovering || !self.anchors.is_empty() { return u64::MAX; }
+        if self.pen_active() || self.pen_hovering || !self.anchors.is_empty() || !self.grace_resters.is_empty() {
+            return u64::MAX;
+        }
         self.last_pen_ns.map_or(0, |t| t.saturating_add(PEN_RECENT_NS))
     }
 
@@ -769,11 +776,19 @@ impl ContactArbiter {
         self.last_pen = Some(PenPose { pos, auto_hand });
     }
 
-    fn should_suppress_down(&self, pos: Option<[f32; 2]>, time_ns: u64, geometry: PalmGeometry, risk: TouchRisk) -> (bool, bool) {
+    fn classify_down(&self, pos: Option<[f32; 2]>, time_ns: u64, geometry: PalmGeometry, risk: TouchRisk) -> DownSuppression {
         let in_zone = pos.is_some_and(|p| self.in_palm_zone(p, geometry));
-        if self.pen_active() { return (true, in_zone); }
-        if self.pen_recent(time_ns) && in_zone { return (true, self.pen_hovering); }
-        (self.controls_ignored() && risk != TouchRisk::AlwaysAllowFinger, false)
+        if self.pen_active() {
+            return if in_zone { DownSuppression::Anchor } else { DownSuppression::Plain };
+        }
+        if self.pen_recent(time_ns) && in_zone {
+            return if self.pen_hovering { DownSuppression::Anchor } else { DownSuppression::GraceRest };
+        }
+        if self.controls_ignored() && risk != TouchRisk::AlwaysAllowFinger {
+            DownSuppression::Plain
+        } else {
+            DownSuppression::Allow
+        }
     }
 
     pub fn observe_pen_hover(&mut self, pos: [f32; 2], tilt: Option<[f32; 2]>, time_ns: u64) {
@@ -821,17 +836,24 @@ impl ContactArbiter {
         if self.suppressed_touches.contains(&id) {
             if matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave) {
                 self.suppressed_touches.retain(|known| *known != id);
+                self.grace_resters.retain(|known| *known != id);
                 if self.anchors.contains(&id) { self.anchors.retain(|known| *known != id); self.note_pen_time(time_ns); }
             }
             return TouchDecision::Suppress;
         }
         match phase {
             PointerPhase::Down => {
-                let (suppress, anchor) = self.should_suppress_down(pos, time_ns, geometry, risk);
-                if suppress {
-                    self.suppress_touch(id);
-                    if anchor && !self.anchors.contains(&id) { self.anchors.push(id); }
-                    return TouchDecision::Suppress;
+                match self.classify_down(pos, time_ns, geometry, risk) {
+                    DownSuppression::Allow => {}
+                    suppression => {
+                        self.suppress_touch(id);
+                        if suppression == DownSuppression::Anchor && !self.anchors.contains(&id) {
+                            self.anchors.push(id);
+                        } else if suppression == DownSuppression::GraceRest && !self.grace_resters.contains(&id) {
+                            self.grace_resters.push(id);
+                        }
+                        return TouchDecision::Suppress;
+                    }
                 }
                 if !self.active_touches.contains(&id) { self.active_touches.push(id); }
                 TouchDecision::Allow
@@ -849,9 +871,21 @@ impl ContactArbiter {
         self.reset_touches();
     }
 
-    pub fn reset_touches(&mut self) { self.active_touches.clear(); self.suppressed_touches.clear(); self.anchors.clear(); }
+    pub fn reset_touches(&mut self) {
+        self.active_touches.clear();
+        self.suppressed_touches.clear();
+        self.anchors.clear();
+        self.grace_resters.clear();
+    }
 
-    pub fn end_pens(&mut self) { self.pen_contacts.clear(); self.pen_hovering = false; self.anchors.clear(); self.last_pen_ns = None; self.last_pen = None; }
+    pub fn end_pens(&mut self) {
+        self.pen_contacts.clear();
+        self.pen_hovering = false;
+        self.anchors.clear();
+        self.grace_resters.clear();
+        self.last_pen_ns = None;
+        self.last_pen = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

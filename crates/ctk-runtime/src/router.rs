@@ -5465,6 +5465,13 @@ mod tests {
                 press_grant: None, time: InputTimestamp::same(1_750 * ms),
             }],
         });
+        let _ = f.send(RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput {
+                slot: 2, phase: PointerPhase::Up, position_logical: Some([760.0, 510.0]),
+                press_grant: None, time: InputTimestamp::same(1_770 * ms),
+            }],
+        });
         let blocked: Vec<_> = f.ui_rx.try_iter().filter_map(|m| match m {
             ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
             _ => None,
@@ -6041,5 +6048,52 @@ mod tests {
         let phases = back_gestures(&f.ui_rx);
         assert_eq!(phases.first(), Some(&BackGesturePhase::Started));
         assert_eq!(phases.last(), Some(&BackGesturePhase::Committed), "Back must work normally after swallowed B lifts");
+    }
+
+    #[test]
+    fn resting_palm_during_grace_protects_overlapping_contacts_and_retires_on_replacement_through_router() {
+        let mut f = RouterFixture::new();
+        let mut hits = HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE);
+        hits.push(Rect::new(0.0, 0.0, 1200.0, 900.0), true, None);
+        f.shared.ui.set_hit_regions(hits.build());
+        let ms = 1_000_000u64;
+        let in_zone = [760.0, 510.0];
+        let outside = [200.0, 200.0];
+        let _ = f.pen(7, PenPhase::Down, [700.0, 450.0], 100 * ms);
+        let _ = f.pen(7, PenPhase::Up, [700.0, 450.0], 200 * ms);
+        let _ = f.ui_rx.try_iter().count();
+
+        let touch = |slot, phase, pos, t_ms| RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(t_ms * ms) }],
+        };
+        let ui_phases = |rx: &mpsc::Receiver<ShellUiMsg>| -> Vec<PointerPhase> {
+            rx.try_iter().filter_map(|m| match m {
+                ShellUiMsg::Pointer { phase, source: PointerSource::Touch { .. }, .. } => Some(phase),
+                _ => None,
+            }).collect()
+        };
+
+        let _ = f.send(touch(1, PointerPhase::Down, in_zone, 700));
+        assert!(ui_phases(&f.ui_rx).is_empty());
+        assert!(f.shared.shell.pen_recent_at(10_000 * ms));
+
+        let _ = f.send(touch(2, PointerPhase::Down, in_zone, 1_700));
+        assert!(ui_phases(&f.ui_rx).is_empty(),
+            "in-zone shift to slot 2 at 1.5 s after pen lift must stay blocked while slot 1 rests");
+
+        let _ = f.send(touch(2, PointerPhase::Up, in_zone, 1_750));
+        let _ = f.send(touch(1, PointerPhase::Down, outside, 1_800));
+        assert_eq!(ui_phases(&f.ui_rx), vec![PointerPhase::Down],
+            "reusing slot 1 outside zone must retire old grace-resting ID and allow the fresh outside touch");
+        assert!(!f.shared.shell.pen_recent_at(1_800 * ms),
+            "retiring grace-resting slot 1 on replacement must not renew grace");
+        let _ = f.send(touch(1, PointerPhase::Up, outside, 1_820));
+        let _ = ui_phases(&f.ui_rx);
+
+        let _ = f.send(touch(3, PointerPhase::Down, in_zone, 1_850));
+        let _ = f.send(touch(3, PointerPhase::Up, in_zone, 1_870));
+        assert_eq!(ui_phases(&f.ui_rx), vec![PointerPhase::Down, PointerPhase::Up],
+            "after all grace-resting contacts leave past original grace, in-zone tap must be allowed immediately");
     }
 }
