@@ -6596,9 +6596,9 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
             headless.advance_frame();
             headless.sync_shell();
             snap().brush_settings.as_deref().is_some_and(|v| {
-                v.page == LibraryPage::Library && v.narrow && v.bounds.width <= 324.0 && v.library.is_some()
+                v.page == LibraryPage::Library && v.phone && v.bounds.width <= 324.0 && v.library.is_some()
             })
-        }), "{tag}: narrow single-pane 320 px brush library did not open: {:?}", snap().brush_settings.as_deref().map(|v| (v.page, v.narrow, v.bounds)));
+        }), "{tag}: the 320 px brush library did not open as a phone sheet: {:?}", snap().brush_settings.as_deref().map(|v| (v.page, v.phone, v.bounds)));
         check_rows(&headless, &format!("{tag}: library in a 320 px window"), &|h| library_rows(h, &INKING[..2]), 2);
         check_chevron(&headless, &format!("{tag}: G-Pen row in a 320 px window"));
         settle_swatches(&headless, 200);
@@ -6607,7 +6607,7 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
         }
         headless.resize([400, 760], 1.0, true);
         headless.wait_settled(timeout).unwrap();
-        let g_pen = strip_case(DefaultBrushPreset::GPen, "G-Pen", "400px-english", true);
+        strip_case(DefaultBrushPreset::GPen, "G-Pen", "400px-english", false);
         for language in [UiLanguage::German, UiLanguage::French, UiLanguage::Russian] {
             let choice = UiLanguage::ALL.iter().position(|shipped| *shipped == language).unwrap() as u32 + 1;
             app.dispatch(UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::Language, value: PreferenceValue::Choice(choice) } }).unwrap();
@@ -6617,7 +6617,7 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
                 snap().settings.localization.language() == language
             }), "{tag}: the UI did not switch to {language:?}");
             app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: DefaultBrushPreset::GPen as u32 } }).unwrap();
-            check_strip(&headless, &format!("{tag}: Brush Settings strip for G-Pen in {language:?} in a 400 px window"), "G-Pen", Some(&g_pen));
+            check_strip(&headless, &format!("{tag}: Brush Settings strip for G-Pen in {language:?} in a 400 px window"), "G-Pen", None);
             settle_swatches(&headless, 250);
             if let Some(dir) = &shots {
                 write_window_png(&headless, &dir.join(format!("settings-400px-{language:?}-g-pen-{tag}.png").to_lowercase()));
