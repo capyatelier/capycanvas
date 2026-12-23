@@ -3378,27 +3378,35 @@ fn a_refused_display_window_sleeps_until_its_room_returns_instead_of_spinning() 
     submit_published(&mut r,FramePacket {composite_all:false,..frame});
 }
 
-fn cold_photo_at_fit(display_grant:u64,frames:u32,done:impl Fn(&WgpuRasterizer)->bool)->Option<u32> {
+fn cold_photo_at_fit(display_grant:u64,frames:u32,done:impl Fn(&WgpuRasterizer,layer_render::FrameDemand)->bool)->Option<u32> {
     let extent=[12000,8000];
     let doc=document_at(extent);
     let ram=2<<30;
     let budget=layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {host_default_bytes:Some(ram),override_bytes:Some(ram),..Default::default()});
     let mut r=crate::memory::memory_tests::renderer_in_budget(doc.composition().color,layer_core::DeviceMemoryFacts {budget_bytes:Some(4<<30),..Default::default()},budget).unwrap();
+    let (send,wakes)=std::sync::mpsc::channel();
+    r.set_preparation_wake(Arc::new(move||{let _=send.send(());}));
     let zoom=0.14505f32;
     let view=layer_render::ViewState {width_px:(extent[0] as f32*zoom).ceil() as u32,height_px:(extent[1] as f32*zoom).ceil() as u32,document_to_surface:[zoom,0.,0.,zoom,0.,0.]};
     let frame=FramePacket {view,..packet(doc.scene(),extent)};
     let _pressure=crate::memory::memory_tests::display_frame_with_budget(&mut r,frame,display_grant);
     (1..=frames).find(|&submitted| {
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
-        while r.moving_decode.as_ref().is_some_and(|(_,queue)|!queue.landed()) {
-            assert!(std::time::Instant::now()<deadline,"requested decodes land before the next frame");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
         r.poll_startup().unwrap();
+        while r.waits_on(crate::frame_demand::Input::Compile) || r.moving_decode.as_ref().is_some_and(|(_,queue)|!queue.landed()) {
+            assert!(std::time::Instant::now()<deadline,"requested shaders and decodes land before the next frame");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            r.poll_startup().unwrap();
+        }
         crate::test_support::submit_ready(&mut r,if submitted==1 {frame}else {FramePacket {composite_all:false,..frame}}).unwrap();
         r.wait_idle().unwrap();
         r.device.retirement_handle().flush().unwrap();
-        done(&r)
+        let demand=r.next_frame();
+        let finished=done(&r,demand);
+        if !finished && demand==layer_render::FrameDemand::Wait {
+            wakes.recv_timeout(crate::READBACK_TIMEOUT).expect("an unfinished photo wakes the host whenever it waits");
+        }
+        finished
     })
 }
 
@@ -3406,14 +3414,14 @@ fn display_written(r:&WgpuRasterizer)->bool {r.scale_display.as_ref().is_some_an
 
 #[test]
 fn a_cold_photo_at_fit_writes_every_display_cell_when_its_exact_cells_fill_the_display_grant() {
-    let written=cold_photo_at_fit(200<<20,200,display_written);
+    let written=cold_photo_at_fit(200<<20,200,|r,_|display_written(r));
     assert!(written.is_some(),"every display cell of a cold 12000x8000 photo at Fit is written within 200 frames on a 200 MiB display grant");
 }
 
 #[test]
 fn a_cold_photo_at_fit_settles_across_display_grants() {
     for grant in (120..=400).step_by(20) {
-        let settled=cold_photo_at_fit(grant<<20,300,|r|display_written(r) && r.next_frame()==layer_render::FrameDemand::Wait);
+        let settled=cold_photo_at_fit(grant<<20,300,|r,demand|display_written(r) && demand==layer_render::FrameDemand::Wait);
         assert!(settled.is_some(),"a cold 12000x8000 photo at Fit settles with every display cell written on a {grant} MiB display grant");
     }
 }
