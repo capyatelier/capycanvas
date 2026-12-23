@@ -265,6 +265,10 @@ pub fn dark_theme_override_from_env() -> Option<bool> {
     None
 }
 
+pub fn capture_language_key_from_env() -> bool {
+    std::env::var("CAPY_CAPTURE_LANGUAGE_KEY").is_ok_and(|value| value == "1")
+}
+
 pub fn dark_theme_from_env(snapshot: Option<&UiSnapshot>) -> bool {
     if let Some(over) = dark_theme_override_from_env() {
         return over;

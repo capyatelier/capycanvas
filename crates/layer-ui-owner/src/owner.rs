@@ -423,6 +423,7 @@ pub struct OwnerInit {
     pub memory_budget: layer_core::MemoryBudget,
     pub non_canvas_focus: Arc<AtomicBool>,
     pub chrome: Arc<CapyChrome>,
+    pub capture_language_key: bool,
 }
 
 #[derive(Clone)]
@@ -782,6 +783,8 @@ struct OwnerRuntime {
     host_textures: Arc<SharedHostTextures>,
     pen_side_button: Option<layer_ui::PenButton>,
     system: Arc<ctk_runtime::services::SystemSettings>,
+    capture_language_key: bool,
+    capture_language: Option<layer_ui::UiLanguage>,
     #[cfg(any(test, feature = "test-support"))]
     all_stats: Arc<std::sync::Mutex<Vec<Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>>>>,
 }
@@ -1710,8 +1713,14 @@ impl OwnerRuntime {
             || self.snapshot.workspace_switcher_options.as_deref() != Some(&view.switcher_options)
     }
 
+    fn show_next_language(&mut self) {
+        self.capture_language = Some(crate::capy_app::next_shipped_language(self.localization.language()));
+        self.request_language();
+    }
+
     fn request_language(&mut self) {
-        self.language.request(self.session.state().settings.language, &self.system.languages);
+        let preference = self.capture_language.map_or(self.session.state().settings.language, layer_ui::LanguagePreference::Explicit);
+        self.language.request(preference, &self.system.languages);
     }
 
     fn publish_language(&mut self) {
@@ -2917,6 +2926,13 @@ impl OwnerRuntime {
     }
 
     fn handle_key(&mut self, key: &ctk::KeyPress, pressed: bool, divider: Option<u32>) -> bool {
+        if self.capture_language_key && crate::capy_app::capture_language_shortcut(key) {
+            if pressed {
+                self.show_next_language();
+                self.shell.note_key_handled();
+            }
+            return false;
+        }
         let Some((mut change, handled)) = dispatch_session_key(&mut self.session, key, pressed, divider) else {
             return false;
         };
@@ -3651,6 +3667,8 @@ impl OwnerRuntime {
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
             navigator: NavigatorRequest::default(),
             system: init.platform.system_settings().current(),
+            capture_language_key: init.capture_language_key,
+            capture_language: None,
             recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone(), init.platform.clone(), file_work),
             measurement_generation: 0,
             last_measure_style: None,
@@ -7309,6 +7327,34 @@ mod tests {
             assert_eq!(owner.language(), language);
             assert_eq!(labels(&published.commands), expected(language), "{language:?}");
         }
+    }
+
+    #[test]
+    fn the_capture_language_key_shows_each_next_language_live_and_keeps_it_over_system_changes() {
+        let mut owner = super::fixture::OwnerFixture::launch([1200, 800], None, Default::default());
+        let published = |owner: &mut super::fixture::OwnerFixture, language: UiLanguage| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                owner.turn();
+                let shown = owner.ui.try_iter().filter_map(|message| match message { UiMsg::Snapshot(snapshot) => Some(snapshot), _ => None })
+                    .any(|snapshot| snapshot.settings.localization.language() == language);
+                if shown { break; }
+                assert!(std::time::Instant::now() < deadline, "{language:?} was never published");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(owner.language(), language);
+        };
+        let chord = ctk::KeyModifiers { ctrl: true, alt: true, shift: true, ..Default::default() };
+        let mut language = UiLanguage::English;
+        for _ in 0..3 {
+            language = crate::capy_app::next_shipped_language(language);
+            owner.key_with(0x6c, "l", true, chord);
+            owner.key_with(0x6c, "l", false, chord);
+            published(&mut owner, language);
+        }
+        owner.publish_system_settings(ctk_runtime::services::SystemSettings { languages: vec!["ko-KR".into()], ..Default::default() });
+        for _ in 0..20 { owner.turn(); }
+        assert_eq!(owner.language(), language);
     }
 
     type OsAppearance = (layer_ui::Theme, layer_ui::HexColor, bool, bool);

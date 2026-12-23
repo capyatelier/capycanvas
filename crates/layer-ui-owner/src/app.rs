@@ -169,6 +169,7 @@ impl GpuApp {
                 memory_budget: layer_core::MemoryBudget::process(),
                 non_canvas_focus,
                 chrome,
+                capture_language_key: crate::owner_state::capture_language_key_from_env(),
             },
             owner.clone(),
             owner_rx,

@@ -617,6 +617,7 @@ impl OwnerFixture {
             memory_budget,
             non_canvas_focus: Arc::default(),
             chrome: Arc::default(),
+            capture_language_key: true,
         };
         let rt = OwnerRuntime::with_renderer(init, shared.clone(), owner.clone(), wake, signals, ui_tx, comp_tx,
             (renderer, startup_doc, localization, saved_settings)).unwrap();
@@ -811,7 +812,11 @@ impl OwnerFixture {
     }
 
     pub(super) fn key(&mut self, keysym: u32, utf8: &str, pressed: bool) {
-        let key = ctk::KeyPress { keysym, utf8: utf8.into(), modifiers: Default::default() };
+        self.key_with(keysym, utf8, pressed, Default::default());
+    }
+
+    pub(super) fn key_with(&mut self, keysym: u32, utf8: &str, pressed: bool, modifiers: ctk::KeyModifiers) {
+        let key = ctk::KeyPress { keysym, utf8: utf8.into(), modifiers };
         self.owner.send(OwnerMsg::Key { key, pressed, input_ns: self.clock.now_ns(), divider: None });
     }
 

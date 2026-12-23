@@ -16,6 +16,11 @@ Each language's `store.ftl` here carries the same text for the Flatpak metainfo,
 so change both together. Keep native capture code here; keep artwork and scene
 values in the website's showcase recipe.
 
+The capture harness poses each scene once in English, then steps through every
+other language with `CAPY_CAPTURE_LANGUAGE_KEY`'s key
+([environment](environment.md#ports-and-environment-variables)), shooting each
+one without replaying the scene.
+
 ## Apple
 
 The website's Apple handoff still reports `readyForUpload: false`; upload and

@@ -110,6 +110,7 @@ generated code; qualify frame performance before changing the launcher default.
 | `CAPY_ANDROID_SERIAL` | Android scripts and docs | `emulator-5554` in `run.sh` |
 | `CAPY_RUST_PROFILE` | Linux and Web scripts | `dev-perf` |
 | `CAPY_STORAGE_DIR` | Native clients: one private folder for all stored files; a relative name is inside the app's temporary folder | Platform folders |
+| `CAPY_CAPTURE_LANGUAGE_KEY` | Native clients: `1` makes Ctrl+Alt+Shift+L (Cmd+Option+Shift+L on Apple) show the next shipped language live, for store screenshots. Debug Android builds take it as the `capy_capture_language_key` launch extra | Off |
 
 The package preview uses port 4173.
 When another session may be serving on the same machine, pick a port nobody

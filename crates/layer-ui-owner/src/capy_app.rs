@@ -785,6 +785,20 @@ pub(crate) fn undo_redo_shortcut(
     None
 }
 
+pub(crate) fn capture_language_shortcut(key: &KeyPress) -> bool {
+    let modifiers = command_modifiers(key.modifiers);
+    let Some(layer_ui::UiInput::Key { key: name, latin, .. }) = key_press_to_ui_input(key, true, modifiers, None) else {
+        return false;
+    };
+    key.modifiers.primary() && key.modifiers.alt && key.modifiers.shift && shortcut_key(&name, latin.as_deref()).eq_ignore_ascii_case("l")
+}
+
+pub(crate) fn next_shipped_language(current: layer_ui::UiLanguage) -> layer_ui::UiLanguage {
+    let shipped = layer_ui::localization::SHIPPED_LANGUAGES;
+    let index = shipped.iter().position(|language| *language == current).map_or(0, |index| (index + 1) % shipped.len());
+    shipped[index]
+}
+
 pub type PenInfoResolver = Arc<dyn Fn(&InputDevice) -> Arc<PenDeviceInfo> + Send + Sync>;
 type ResolvedPen = (Arc<InputDevice>, Arc<PenDeviceInfo>);
 
@@ -1899,6 +1913,47 @@ mod tests {
         };
         assert!(matches!(key_press_to_ui_input(&shift_only, true, layer_ui::Modifiers::default(), None),
             Some(layer_ui::UiInput::Key { key, .. }) if key == "Shift_L"));
+    }
+
+    #[test]
+    fn the_capture_language_key_is_primary_alt_shift_l_on_every_platform() {
+        let press = |keysym: u32, modifiers: ctk::KeyModifiers| KeyPress { keysym, utf8: String::new(), modifiers };
+        let chord = |primary_modifier| ctk::KeyModifiers {
+            ctrl: primary_modifier == ctk::PrimaryModifier::Control,
+            logo: primary_modifier == ctk::PrimaryModifier::Command,
+            alt: true,
+            shift: true,
+            primary_modifier,
+        };
+        for primary in [ctk::PrimaryModifier::Control, ctk::PrimaryModifier::Command] {
+            assert!(capture_language_shortcut(&press(0x4c, chord(primary))), "{primary:?}");
+            assert!(capture_language_shortcut(&press(0x6c, chord(primary))), "{primary:?}");
+            assert!(!capture_language_shortcut(&press(0x6b, chord(primary))), "{primary:?}");
+            for without in [
+                ctk::KeyModifiers { alt: false, ..chord(primary) },
+                ctk::KeyModifiers { shift: false, ..chord(primary) },
+                ctk::KeyModifiers { ctrl: false, logo: false, ..chord(primary) },
+            ] {
+                assert!(!capture_language_shortcut(&press(0x6c, without)), "{without:?}");
+            }
+        }
+        assert!(!capture_language_shortcut(&press(0x6c, ctk::KeyModifiers::default())));
+    }
+
+    #[test]
+    fn the_capture_language_key_visits_every_shipped_language_once_per_cycle() {
+        let shipped = layer_ui::localization::SHIPPED_LANGUAGES;
+        let mut language = layer_ui::UiLanguage::English;
+        let mut seen = Vec::new();
+        for _ in shipped {
+            language = next_shipped_language(language);
+            seen.push(language);
+        }
+        assert_eq!(language, layer_ui::UiLanguage::English);
+        let mut unique = seen.clone();
+        unique.sort_by_key(|language| language.tag());
+        unique.dedup();
+        assert_eq!(unique.len(), shipped.len());
     }
 
     #[test]
