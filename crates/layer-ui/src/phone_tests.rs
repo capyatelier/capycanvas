@@ -2527,5 +2527,45 @@ fn phone_sheet_policy_sizes_portrait_drawer_to_natural_extent_without_changing_l
     assert_eq!(land_natural.layout.open, land_base.layout.open);
 }
 
+#[test]
+fn phone_brush_family_tiles_open_library_picker_across_all_workspaces() {
+    use crate::{BrushSetFamily, DrawerPicker, ToolSlotId};
+
+    for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        let mut s = phone_session_for(Platform::Android, preset, [411, 891]);
+        let grid = s.state.effective_phone_grid().into_owned();
+        let expected: Vec<(ToolbarControl, BrushSetFamily, &str)> = match preset {
+            WorkspacePreset::Painter => vec![
+                (ToolbarControl::Command { command: CommandId::DrawingBrush }, BrushSetFamily::Drawing, "Brushes"),
+                (ToolbarControl::Command { command: CommandId::Eraser }, BrushSetFamily::Eraser, "Erasers"),
+            ],
+            WorkspacePreset::Illustrator | WorkspacePreset::Photographer => vec![
+                (ToolbarControl::Command { command: CommandId::DrawingBrush }, BrushSetFamily::Drawing, "Brushes"),
+                (ToolbarControl::ToolSlot { slot: ToolSlotId::Blend }, BrushSetFamily::Sculpt, "Blenders"),
+                (ToolbarControl::Command { command: CommandId::Eraser }, BrushSetFamily::Eraser, "Erasers"),
+            ],
+        };
+        for (control, family, title) in expected {
+            let tile = grid.tiles.iter()
+                .find(|t| t.kind == crate::PhoneTileKind::Control(control))
+                .unwrap_or_else(|| panic!("{preset:?} missing {control:?}"))
+                .id;
+            s.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
+            s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
+            if s.state.customization.drawer.is_none() {
+                s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
+            }
+            let drawer = s.state.customization.drawer.as_ref().expect("brush drawer open");
+            assert_eq!(drawer.picker, Some(DrawerPicker::Brush { family }), "{preset:?}/{control:?}");
+            assert!(drawer.columns.is_empty(), "{preset:?}/{control:?}: no legacy panel columns");
+            let view = s.state.brush_settings.as_ref().expect("brush_settings view");
+            assert!(view.drawer_picker.is_none(), "{preset:?}/{control:?}: uses brush library, not tool picker");
+            let lib = view.library.as_ref().expect("library view");
+            assert_eq!(lib.eyebrow.as_ref(), title, "{preset:?}/{control:?}: library title");
+            assert_eq!(lib.family, Some(family), "{preset:?}/{control:?}: library family");
+        }
+    }
+}
+
 
 include!("phone_restore_tests.rs");

@@ -413,13 +413,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let grid = self.state.effective_phone_grid();
                 let tile_anchor = grid.tiles.iter().find_map(|tile| {
                     let raw = tile.kind.control()?;
-                    let control = self.state.resolve_group(raw).map_or(raw, |(_, _, _, resolved)| resolved);
-                    let matches = control.drawer_brush_family_in(fixed) == Some(family)
-                        || (family == BrushSetFamily::Sculpt
-                            && matches!(raw, crate::ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Blend }));
-                    matches.then_some(crate::DrawerAnchor::Phone {
+                    let anchor = crate::DrawerAnchor::Phone {
                         anchor: crate::PhoneDrawerAnchor::Tool(tile.id),
-                    })
+                    };
+                    let control = self.state.resolve_group_for(raw, Some(anchor)).map_or(raw, |(_, _, _, resolved)| resolved);
+                    let matches = raw.drawer_brush_family_for(anchor, fixed) == Some(family)
+                        || control.drawer_brush_family_for(anchor, fixed) == Some(family);
+                    matches.then_some(anchor)
                 });
                 let next_anchor = tile_anchor.unwrap_or(crate::DrawerAnchor::Phone {
                     anchor: crate::PhoneDrawerAnchor::Sheet,

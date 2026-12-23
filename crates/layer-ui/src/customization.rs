@@ -1947,7 +1947,7 @@ pub(crate) fn tile_view(state: &UiState, anchor: DrawerAnchor, tile: &ToolbarTil
     control_view(state, tile.control, Some(anchor), Some(tile.id), tile.slider_style, choice, tooltip)
 }
 pub(crate) fn control_view(state: &UiState, control: ToolbarControl, anchor: Option<DrawerAnchor>, id: Option<u32>, slider_style: crate::ToolbarSliderStyle, mut choice: ToolChoice, tooltip: &str) -> TileView {
-    let (choice, enabled, tooltip, resolved_control) = if let Some(group) = state.resolve_group(control) {
+    let (choice, enabled, tooltip, resolved_control) = if let Some(group) = state.resolve_group_for(control, anchor) {
         group
     } else {
         let mut enabled = true;

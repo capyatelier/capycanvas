@@ -790,6 +790,17 @@ impl ResolvedLayout {
 }
 
 impl ToolbarControl {
+    pub(crate) fn phone_brush_family(self) -> Option<crate::BrushSetFamily> {
+        match self {
+            Self::Command { command: CommandId::DrawingBrush }
+            | Self::ToolSlot { slot: ToolSlotId::Drawing | ToolSlotId::Paint } => Some(crate::BrushSetFamily::Drawing),
+            Self::Command { command: CommandId::Sculpt }
+            | Self::ToolSlot { slot: ToolSlotId::Blend | ToolSlotId::PhotoRetouch | ToolSlotId::Retouch | ToolSlotId::Healing } => Some(crate::BrushSetFamily::Sculpt),
+            Self::Command { command: CommandId::Eraser } => Some(crate::BrushSetFamily::Eraser),
+            Self::Command { command } => command.paint_tool().and_then(crate::BrushSetFamily::of_tool),
+            _ => None,
+        }
+    }
     pub(crate) fn drawer_picker_in(self, fixed_settings: bool) -> Option<DrawerPicker> {
         match self {
             Self::Command { command: CommandId::DrawingBrush } => Some(DrawerPicker::Brush { family: crate::BrushSetFamily::Drawing }),
@@ -801,11 +812,24 @@ impl ToolbarControl {
             _ => None,
         }
     }
+    pub(crate) fn drawer_picker_for(self, anchor: DrawerAnchor, fixed_settings: bool) -> Option<DrawerPicker> {
+        self.drawer_picker_in(fixed_settings).or_else(|| {
+            matches!(anchor, DrawerAnchor::Phone { .. })
+                .then(|| self.phone_brush_family().map(|family| DrawerPicker::Brush { family }))
+                .flatten()
+        })
+    }
     pub(crate) fn drawer_brush_family_in(self, fixed_settings: bool) -> Option<crate::BrushSetFamily> {
         match self.drawer_picker_in(fixed_settings) { Some(DrawerPicker::Brush { family }) => Some(family), _ => None }
     }
+    pub(crate) fn drawer_brush_family_for(self, anchor: DrawerAnchor, fixed_settings: bool) -> Option<crate::BrushSetFamily> {
+        match self.drawer_picker_for(anchor, fixed_settings) { Some(DrawerPicker::Brush { family }) => Some(family), _ => None }
+    }
     pub(crate) fn has_drawer_in(self, fixed_settings: bool) -> bool {
         self.drawer_picker_in(fixed_settings).is_some() || self.drawer_columns_in(fixed_settings).is_some()
+    }
+    pub(crate) fn has_drawer_for(self, anchor: DrawerAnchor, fixed_settings: bool) -> bool {
+        self.drawer_picker_for(anchor, fixed_settings).is_some() || self.drawer_columns_in(fixed_settings).is_some()
     }
     pub(crate) fn switches_drawer_in(self, fixed_settings: bool) -> bool {
         !self.is_component() && self.has_drawer_in(fixed_settings)
@@ -955,7 +979,7 @@ impl ContentDrawer {
         }
     }
     pub(crate) fn for_control_in(control: ToolbarControl, anchor: DrawerAnchor, fixed_settings: bool) -> Result<Self, String> {
-        if let Some(picker) = control.drawer_picker_in(fixed_settings) {
+        if let Some(picker) = control.drawer_picker_for(anchor, fixed_settings) {
             return Ok(Self::for_picker(picker, anchor));
         }
         let columns = if matches!(anchor, DrawerAnchor::Phone { .. }) && matches!(control, ToolbarControl::Color | ToolbarControl::Panel { panel: Panel::Color }) {

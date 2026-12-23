@@ -11615,3 +11615,122 @@ fn desktop_and_tablet_floating_panels_keep_header_close_x() {
         }
     }
 }
+
+#[test]
+fn phone_paint_and_photo_brush_family_drawers_show_header_title_search_and_add() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSetFamily, DrawerPicker, ToolSlotId};
+    use layer_ui_kit::components::form::FormTarget;
+
+    let hit_rect = |h: &PhoneHarness, item: BrushItem| -> Option<ctk_scene::Rect> {
+        h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(item) && p.target == FormTarget::Activate)
+                .map(|_| *r)
+        })
+    };
+    let text_rect = |built: &crate::BuiltScene, text: &str| -> Option<ctk_scene::Rect> {
+        built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() == text => Some(cmd.world_bounds(&built.scene.transforms)),
+            _ => None,
+        })
+    };
+
+    for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        for viewport in [[411.0, 891.0], [891.0, 411.0]] {
+            let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, preset);
+            let grid = h.session.state().effective_phone_grid().into_owned();
+            let tile_id = |control: ToolbarControl| -> u32 {
+                grid.tiles.iter()
+                    .find(|t| t.kind == PhoneTileKind::Control(control))
+                    .unwrap_or_else(|| panic!("{preset:?} phone grid missing {control:?}"))
+                    .id
+            };
+
+            let cases = [
+                ("Brushes", ToolbarControl::Command { command: CommandId::DrawingBrush }, BrushSetFamily::Drawing),
+                ("Blenders", ToolbarControl::ToolSlot { slot: ToolSlotId::Blend }, BrushSetFamily::Sculpt),
+                ("Erasers", ToolbarControl::Command { command: CommandId::Eraser }, BrushSetFamily::Eraser),
+            ];
+            for (expected_title, control, family) in cases {
+                let ctx = format!("{preset:?} {viewport:?} {expected_title}");
+                let id = tile_id(control);
+                h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+                h.apply([UiAction::Phone { action: PhoneAction::Tool { tile: id } }]);
+                if h.session.state().customization.drawer.is_none() {
+                    h.apply([UiAction::Phone { action: PhoneAction::Tool { tile: id } }]);
+                }
+                let built = h.frame();
+
+                let drawer = h.snap.customization.drawer.as_ref()
+                    .unwrap_or_else(|| panic!("{ctx}: drawer did not open"));
+                assert_eq!(drawer.picker, Some(DrawerPicker::Brush { family }), "{ctx}: expected Brush library picker");
+                assert!(drawer.columns.is_empty(), "{ctx}: Brush library drawer must not fall back to legacy panel columns: {:?}", drawer.columns);
+                let bs = h.snap.brush_settings.as_deref()
+                    .unwrap_or_else(|| panic!("{ctx}: missing BrushSettingsView"));
+                let lib = bs.library.as_deref()
+                    .unwrap_or_else(|| panic!("{ctx}: missing BrushLibraryView"));
+                assert_eq!(lib.eyebrow.as_ref(), expected_title, "{ctx}: library eyebrow");
+                assert_eq!(lib.family, Some(family), "{ctx}: library family");
+                assert!(lib.sets.iter().any(|s| s.count > 0), "{ctx}: family sets populated");
+
+                let title = text_rect(&built, expected_title)
+                    .unwrap_or_else(|| panic!("{ctx}: header title {expected_title:?} not painted"));
+                let search = hit_rect(&h, BrushItem::SearchToggle)
+                    .unwrap_or_else(|| panic!("{ctx}: Search button missing from header"));
+                let add = hit_rect(&h, BrushItem::Add)
+                    .unwrap_or_else(|| panic!("{ctx}: Add (+) button missing from header"));
+                assert!(hit_rect(&h, BrushItem::Close).is_none(), "{ctx}: phone drawer must not have Close X");
+                assert!(title.max_x() < search.x && search.max_x() <= add.x + 0.5, "{ctx}: header order Title < Search < Add");
+
+                if family == BrushSetFamily::Sculpt {
+                    assert!(
+                        lib.sets.iter().any(|s| s.key == layer_ui::SetKey::Builtin(layer_ui::ToolGroup::Blend))
+                            && lib.sets.iter().any(|s| s.key == layer_ui::SetKey::Builtin(layer_ui::ToolGroup::Liquify))
+                            && !lib.sets.iter().any(|s| s.key == layer_ui::SetKey::Builtin(layer_ui::ToolGroup::Pencil)),
+                        "{ctx}: Blenders set rail must list Sculpt family sets, not Drawing sets: {:?}",
+                        lib.sets.iter().map(|s| s.label.as_ref()).collect::<Vec<_>>()
+                    );
+                }
+            }
+
+            let blend_id = tile_id(ToolbarControl::ToolSlot { slot: ToolSlotId::Blend });
+            let liquify = layer_core::DefaultBrushPreset::LiquifyPush as u32;
+            h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+            h.apply([UiAction::SelectBrush { id: liquify }]);
+            let bar = h.snap.phone_bar.as_deref().expect("phone bar");
+            let blend_tile = bar.tiles.iter().find(|t| t.id == blend_id).expect("blend tile");
+            assert!(blend_tile.selected, "{preset:?} {viewport:?}: Blend tile stays selected for Liquify from Blenders drawer");
+            h.apply([UiAction::Phone { action: PhoneAction::Tool { tile: blend_id } }]);
+            assert_eq!(
+                h.snap.customization.drawer.as_ref().and_then(|d| d.picker),
+                Some(DrawerPicker::Brush { family: BrushSetFamily::Sculpt }),
+                "{preset:?} {viewport:?}: tapping selected Blend tile with Liquify active opens Blenders drawer"
+            );
+
+            let eraser_id = tile_id(ToolbarControl::Command { command: CommandId::Eraser });
+            let brush_id = tile_id(ToolbarControl::Command { command: CommandId::DrawingBrush });
+            let charcoal = layer_core::DefaultBrushPreset::Charcoal as u32;
+            h.apply([UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }]);
+            h.apply([UiAction::SelectEraserBrush { id: charcoal }]);
+            assert_eq!(h.session.state().brush.preset, charcoal);
+            assert_eq!(h.session.state().brush.tool, layer_ui::Tool::Eraser);
+            h.apply([UiAction::Phone { action: PhoneAction::Tool { tile: brush_id } }]);
+            assert_ne!(h.session.state().brush.tool, layer_ui::Tool::Eraser);
+            h.apply([UiAction::Phone { action: PhoneAction::Tool { tile: eraser_id } }]);
+            assert_eq!(h.session.state().brush.tool, layer_ui::Tool::Eraser);
+            assert_eq!(
+                h.session.state().brush.preset,
+                charcoal,
+                "{preset:?} {viewport:?}: Paint/Photo phone Eraser remembers borrowed dry brush"
+            );
+            h.apply([UiAction::Phone { action: PhoneAction::Tool { tile: eraser_id } }]);
+            assert_eq!(
+                h.snap.customization.drawer.as_ref().and_then(|d| d.picker),
+                Some(DrawerPicker::Brush { family: BrushSetFamily::Eraser }),
+                "{preset:?} {viewport:?}: second tap on Eraser with borrowed brush opens Erasers drawer"
+            );
+        }
+    }
+}

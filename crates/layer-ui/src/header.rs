@@ -1350,7 +1350,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         control: ToolbarControl,
         anchor: DrawerAnchor,
     ) -> crate::session_gate::GateResult<UiChange> {
-        if let Some(group) = control.tool_group_in(self.state.workspace.layout.fixed_settings()) { return self.activate_tool_group(group, anchor); }
+        if let Some(group) = control.tool_group_for(anchor, self.state.workspace.layout.fixed_settings()) { return self.activate_tool_group(group, anchor); }
         if control == ToolbarControl::Divider {
             return Ok(UiChange::default());
         }
@@ -1377,7 +1377,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             return Ok(self.dispatch(UiAction::Invoke { command: CommandId::ApplyTransform })?);
         }
         let open = self.state().customization.drawer.as_ref().map(|d| d.anchor);
-        let has_drawer = control.has_drawer_in(fixed_settings);
+        let has_drawer = control.has_drawer_for(anchor, fixed_settings);
         let activate = control.selectable() && !selected;
         let switching = match anchor {
             DrawerAnchor::Header { id } => {

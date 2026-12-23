@@ -667,11 +667,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn prior_eraser_library(&self) -> Option<bool> {
         self.workspace_history.generation().map(|_| {
-            self.workspace_preview
-                .as_ref()
-                .unwrap_or(&self.state.workspace)
-                .layout
-                .fixed_settings()
+            self.phone_layout().is_some()
+                || self.workspace_preview
+                    .as_ref()
+                    .unwrap_or(&self.state.workspace)
+                    .layout
+                    .fixed_settings()
         })
     }
     pub(super) fn reconcile_eraser_for_layout(&mut self, prior_library: Option<bool>) -> Result<bool, String> {

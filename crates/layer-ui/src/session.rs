@@ -4308,7 +4308,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         )?);
                     }
                     PhoneAction::Picker { picker } => {
-                        if picker != DrawerPicker::Filters && !self.state.workspace.layout.fixed_settings() {
+                        if !matches!(picker, DrawerPicker::Filters | DrawerPicker::Brush { .. })
+                            && !self.state.workspace.layout.fixed_settings()
+                        {
                             return Err(self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string().into());
                         }
                         cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
@@ -7994,7 +7996,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn uses_eraser_library(&self) -> bool {
-        self.state.workspace.layout.fixed_settings()
+        self.state.workspace.layout.fixed_settings() || self.phone_layout().is_some()
     }
 
     pub(super) fn reconfigure_active_brush(&mut self) -> Result<(), String> {
