@@ -125,11 +125,12 @@ impl CornerCurve {
             for item in a[col].iter_mut().skip(col) {
                 *item /= div;
             }
-            for row in 0..4 {
+            let pivot_row = a[col];
+            for (row, values) in a.iter_mut().enumerate() {
                 if row != col {
-                    let factor = a[row][col];
-                    for j in col..5 {
-                        a[row][j] -= factor * a[col][j];
+                    let factor = values[col];
+                    for (value, pivot) in values.iter_mut().zip(pivot_row).skip(col) {
+                        *value -= factor * pivot;
                     }
                 }
             }
