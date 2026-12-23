@@ -35,6 +35,7 @@ pub(crate) fn tablet_touch(location: [f64; 2], pressure: f32, tilt: [f64; 2], ro
         altitude: 1f64.atan2(x.hypot(y)),
         azimuth: y.atan2(x),
         roll: rotation_degrees.to_radians(),
+        roll_unverified: true,
         time_ns,
         ..PencilTouch::default()
     }
@@ -47,6 +48,7 @@ pub(crate) struct PencilTouch {
     pub(crate) altitude: f64,
     pub(crate) azimuth: f64,
     pub(crate) roll: f64,
+    pub(crate) roll_unverified: bool,
     pub(crate) distance: f32,
     pub(crate) time_ns: u64,
     pub(crate) update: Option<u64>,
@@ -57,6 +59,10 @@ pub(crate) struct PencilTouch {
 impl PencilTouch {
     fn rolls(&self) -> bool {
         (self.estimated | self.expecting) & ROLL != 0
+    }
+
+    fn has_roll(&self) -> bool {
+        self.rolls() || (!self.roll_unverified && self.roll.is_finite() && self.roll != 0.0)
     }
 
     fn sample(&self, scale: f64, phase: PenPhase) -> Sample {
@@ -159,7 +165,7 @@ pub(crate) struct PencilInput {
     tool: ToolKind,
     contacts: HashMap<usize, Contact>,
     serials: u64,
-    roll_seen: bool,
+    hover_roll: bool,
     estimates: Estimates,
     normalizer: ContactNormalizer,
 }
@@ -177,7 +183,7 @@ impl Default for PencilInput {
             tool: ToolKind::Pen,
             contacts: HashMap::new(),
             serials: 0,
-            roll_seen: false,
+            hover_roll: false,
             estimates: Estimates::default(),
             normalizer: ContactNormalizer::new(),
         }
@@ -212,11 +218,8 @@ impl PencilInput {
         }
     }
 
-    fn update_roll_seen(&mut self, touch: &PencilTouch) -> bool {
-        if touch.rolls() || touch.roll != 0.0 {
-            self.roll_seen = true;
-        }
-        self.roll_seen
+    pub(crate) fn leave_hover(&mut self) {
+        self.hover_roll = false;
     }
 
     fn meta(&self, flags: SampleFlags, received_ns: u64) -> BatchMeta {
@@ -237,11 +240,8 @@ impl PencilInput {
         }
         if phase == PenPhase::Down {
             self.serials += 1;
-            let twist = if coalesced.iter().fold(self.roll_seen, |_, touch| self.update_roll_seen(touch)) {
-                SampleFlags::BARREL_TWIST.0
-            } else {
-                0
-            };
+            let has_roll = std::mem::take(&mut self.hover_roll) || coalesced.iter().any(PencilTouch::has_roll);
+            let twist = if has_roll { SampleFlags::BARREL_TWIST.0 } else { 0 };
             self.contacts.insert(key, Contact { serial: self.serials, flags: SampleFlags(SampleFlags::MEASURED_TILT.0 | twist), last_ns: None });
         }
         let Some(mut contact) = self.contacts.remove(&key) else { return };
@@ -285,10 +285,14 @@ impl PencilInput {
     }
 
     pub(crate) fn hover(&mut self, touch: &PencilTouch, scale: f64, received_ns: u64) -> Option<ContentBatch> {
+        if self.drawing() {
+            return None;
+        }
+        self.hover_roll |= touch.has_roll();
         let sample = touch.sample(scale, PenPhase::Hover);
-        let twist = if self.update_roll_seen(touch) { SampleFlags::BARREL_TWIST.0 } else { 0 };
+        let twist = if self.hover_roll { SampleFlags::BARREL_TWIST.0 } else { 0 };
         let meta = self.meta(SampleFlags(SampleFlags::MEASURED_TILT.0 | twist), received_ns);
-        (!self.drawing()).then(|| self.normalizer.normalize_real_one(meta, sample)).flatten()
+        self.normalizer.normalize_real_one(meta, sample)
     }
 }
 
@@ -301,10 +305,14 @@ mod tests {
     fn mob_4_appkit_tablet_pressure_tilt_and_rotation_become_pen_samples_toward_the_barrel() {
         let mut tablet = PencilInput::default();
         let touch = tablet_touch([10., 20.], 0.6, [0.5, 0.25], 30., 5);
+        let hover = tablet.hover(&touch, 2., 8).unwrap();
+        assert!(!hover.flags().contains(SampleFlags::BARREL_TWIST));
+        assert!((hover.first().twist - 30f32.to_radians()).abs() < 1e-6);
         let mut batches = Vec::new();
         tablet.set_tool(ToolKind::Eraser);
         tablet.touches(1, PenPhase::Down, &[touch], &[], 2., 9, |batch| batches.push(batch));
         let sample = batches[0].last();
+        assert!(!batches[0].flags().contains(SampleFlags::BARREL_TWIST));
         assert_eq!((batches[0].tool(), sample.position, sample.pressure), (ToolKind::Eraser, [20., 40.], 0.6));
         let expected = [0.5 * std::f32::consts::FRAC_PI_2, -0.25 * std::f32::consts::FRAC_PI_2];
         assert!(sample.tilt.iter().zip(expected).all(|(tilt, expected)| (tilt - expected).abs() < 1e-5), "{:?}", sample.tilt);
@@ -346,6 +354,7 @@ mod tests {
             update: values[8].parse().ok(),
             estimated: values[9].parse().unwrap(),
             expecting: values[10].parse().unwrap(),
+            ..PencilTouch::default()
         }
     }
 
@@ -449,24 +458,75 @@ mod tests {
     }
 
     #[test]
-    fn finalized_roll_without_estimate_bits_latches_barrel_twist_for_hover_and_strokes() {
+    fn barrel_twist_follows_current_hover_and_clears_on_departure_or_contact_end() {
+        let mut pencil = PencilInput::default();
+
+        let pro_hover = pencil.hover(&PencilTouch { roll: 1.25, ..touch(10., 1_000, None, 0) }, 2., 10).unwrap();
+        assert!(pro_hover.flags().contains(SampleFlags::BARREL_TWIST));
+        assert!((pro_hover.first().twist - 1.25).abs() < 1e-6);
+
+        let same_hover_zero = pencil.hover(&touch(11., 2_000, None, 0), 2., 11).unwrap();
+        assert!(same_hover_zero.flags().contains(SampleFlags::BARREL_TWIST));
+
+        pencil.leave_hover();
+        let other_hover = pencil.hover(&touch(12., 3_000, None, 0), 2., 12).unwrap();
+        assert!(!other_hover.flags().contains(SampleFlags::BARREL_TWIST));
+        let other_down = send(&mut pencil, PenPhase::Down, &[touch(12., 4_000, None, 0)], &[]);
+        assert!(!other_down[0].flags().contains(SampleFlags::BARREL_TWIST));
+        send(&mut pencil, PenPhase::Up, &[touch(12., 5_000, None, 0)], &[]);
+
+        let rolled_hover = pencil.hover(&PencilTouch { roll: 0.75, ..touch(13., 6_000, None, 0) }, 2., 13).unwrap();
+        assert!(rolled_hover.flags().contains(SampleFlags::BARREL_TWIST));
+        let zero_down_from_hover = send(&mut pencil, PenPhase::Down, &[touch(13., 7_000, None, 0)], &[]);
+        assert!(zero_down_from_hover[0].flags().contains(SampleFlags::BARREL_TWIST));
+        send(&mut pencil, PenPhase::Up, &[touch(13., 8_000, None, 0)], &[]);
+
+        let next_zero_down = send(&mut pencil, PenPhase::Down, &[touch(14., 9_000, None, 0)], &[]);
+        assert!(!next_zero_down[0].flags().contains(SampleFlags::BARREL_TWIST));
+        let rolled_move = send(&mut pencil, PenPhase::Move, &[PencilTouch { roll: 1.5, ..touch(15., 10_000, None, 0) }], &[]);
+        assert!(!rolled_move[0].flags().contains(SampleFlags::BARREL_TWIST));
+        send(&mut pencil, PenPhase::Up, &[touch(16., 11_000, None, 0)], &[]);
+
+        let coalesced_down = send(
+            &mut pencil,
+            PenPhase::Down,
+            &[touch(17., 12_000, None, 0), PencilTouch { roll: 0.9, ..touch(18., 12_100, None, 0) }],
+            &[],
+        );
+        assert!(coalesced_down[0].flags().contains(SampleFlags::BARREL_TWIST));
+        send(&mut pencil, PenPhase::Cancel, &[touch(18., 12_200, None, 0)], &[]);
+
+        let after_cancel_hover = pencil.hover(&touch(19., 13_000, None, 0), 2., 20).unwrap();
+        assert!(!after_cancel_hover.flags().contains(SampleFlags::BARREL_TWIST));
+    }
+
+    #[test]
+    fn uikit_roll_wraps_at_pi_and_tau_and_final_roll_correction_updates_twist() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
         assert_eq!(uikit_roll(0.0), 0.0);
-        assert!((uikit_roll(std::f64::consts::FRAC_PI_2) - 3.0 * std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert_eq!(uikit_roll(-0.0), 0.0);
+        assert!((uikit_roll(FRAC_PI_2) - 3.0 * FRAC_PI_2).abs() < 1e-12);
+        assert!((uikit_roll(-FRAC_PI_2) - FRAC_PI_2).abs() < 1e-12);
+        assert!((uikit_roll(PI) - PI).abs() < 1e-12);
+        assert!((uikit_roll(-PI) - PI).abs() < 1e-12);
+        assert!(uikit_roll(TAU).abs() < 1e-12);
+        assert!(uikit_roll(-TAU).abs() < 1e-12);
         assert!((uikit_roll(0.5) - uikit_roll(1.0) - 0.5).abs() < 1e-12);
 
         let mut pencil = PencilInput::default();
-        let plain_hover = pencil.hover(&touch(10., 1_000, None, 0), 2., 10).unwrap();
-        assert!(!plain_hover.flags().contains(SampleFlags::BARREL_TWIST));
-        let plain_down = send(&mut pencil, PenPhase::Down, &[touch(10., 2_000, None, 0)], &[]);
-        assert!(!plain_down[0].flags().contains(SampleFlags::BARREL_TWIST));
-        send(&mut pencil, PenPhase::Up, &[touch(10., 3_000, None, 0)], &[]);
+        let down = send(&mut pencil, PenPhase::Down, &[touch(10., 1_000, Some(77), ROLL)], &[]);
+        assert!(down[0].flags().contains(SampleFlags::BARREL_TWIST));
+        assert_eq!(down[0].first().twist, 0.0);
+        assert_eq!(down[0].first().estimate.map(|e| e.more_expected), Some(true));
 
-        let rolled_hover = pencil.hover(&PencilTouch { roll: 1.25, ..touch(10., 4_000, None, 0) }, 2., 20).unwrap();
-        assert!(rolled_hover.flags().contains(SampleFlags::BARREL_TWIST));
-        assert!((rolled_hover.first().twist - 1.25).abs() < 1e-6);
-
-        let rolled_down = send(&mut pencil, PenPhase::Down, &[PencilTouch { roll: 0.75, ..touch(10., 5_000, None, 0) }], &[]);
-        assert!(rolled_down[0].flags().contains(SampleFlags::BARREL_TWIST));
-        assert!((rolled_down[0].first().twist - 0.75).abs() < 1e-6);
+        let final_roll = uikit_roll(FRAC_PI_2);
+        let corrected = pencil
+            .update(&PencilTouch { roll: final_roll, ..touch(10., 2_000, Some(77), 0) }, 105)
+            .expect("final roll correction must be emitted when estimate bits clear");
+        assert_eq!(corrected.kind(), content_input::BatchKind::Correction);
+        assert!(corrected.flags().contains(SampleFlags::BARREL_TWIST));
+        assert_eq!(corrected.first().estimate.map(|e| e.more_expected), Some(false));
+        assert!((corrected.first().twist - final_roll as f32).abs() < 1e-6);
+        send(&mut pencil, PenPhase::Up, &[touch(12., 3_000, None, 0)], &[]);
     }
 }
