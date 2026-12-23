@@ -7771,6 +7771,35 @@ mod tests {
     }
 
     #[test]
+    fn phone_system_theme_follows_android_night_mode_at_launch_and_on_change() {
+        use layer_ui::Theme;
+        let dark = ctk_runtime::services::SystemSettings { dark: Some(true), ..Default::default() };
+        let light = ctk_runtime::services::SystemSettings { dark: Some(false), ..Default::default() };
+        let mut owner = super::fixture::OwnerFixture::phone_launch([390, 844], dark.clone());
+        assert_eq!(owner.state().settings.theme, None);
+        assert_eq!(owner.state().theme, Theme::Dark);
+        assert_eq!(owner.runtime().snapshot.settings.theme, Theme::Dark);
+
+        owner.publish_system_settings(light);
+        owner.turn();
+        assert_eq!(owner.state().settings.theme, None);
+        assert_eq!(owner.state().theme, Theme::Light);
+        assert_eq!(owner.runtime().snapshot.settings.theme, Theme::Light);
+
+        owner.publish_system_settings(dark);
+        owner.turn();
+        assert_eq!(owner.state().theme, Theme::Dark);
+        assert_eq!(owner.runtime().snapshot.settings.theme, Theme::Dark);
+
+        owner.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) });
+        owner.turn();
+        assert_eq!(owner.state().theme, Theme::Light);
+        owner.dispatch(UiAction::SetTheme { theme: None });
+        owner.turn();
+        assert_eq!(owner.state().theme, Theme::Dark);
+    }
+
+    #[test]
     fn d5_os_high_contrast_reaches_the_session_at_launch_and_on_change() {
         let high = ctk_runtime::services::SystemSettings { high_contrast: true, ..Default::default() };
         assert_eq!(os_settings_at_launch_and_on_change(high, Default::default()).map(|appearance| appearance.2), [true, false]);

@@ -188,6 +188,18 @@ pub(crate) fn normalize_touch_settings(
     TouchSettingsSnapshot { touch_slop_pt, long_press_ms, double_tap_ms }
 }
 
+pub(crate) const UI_MODE_NIGHT_MASK: i32 = 0x30;
+pub(crate) const UI_MODE_NIGHT_NO: i32 = 0x10;
+pub(crate) const UI_MODE_NIGHT_YES: i32 = 0x20;
+
+pub(crate) fn dark_from_ui_mode(ui_mode: i32) -> Option<bool> {
+    match ui_mode & UI_MODE_NIGHT_MASK {
+        UI_MODE_NIGHT_YES => Some(true),
+        UI_MODE_NIGHT_NO => Some(false),
+        _ => None,
+    }
+}
+
 pub(crate) fn with_languages(current: &SystemSettings, languages: Vec<String>) -> SystemSettings {
     SystemSettings { languages, ..current.clone() }
 }
@@ -201,6 +213,18 @@ pub(crate) fn with_touch_settings(current: &SystemSettings, snapshot: TouchSetti
     }
 }
 
+pub(crate) fn with_dark(current: &SystemSettings, dark: Option<bool>) -> SystemSettings {
+    SystemSettings { dark, ..current.clone() }
+}
+
+pub(crate) fn initial_system_settings(
+    languages: Vec<String>,
+    touch: TouchSettingsSnapshot,
+    dark: Option<bool>,
+) -> SystemSettings {
+    with_dark(&with_touch_settings(&SystemSettings { languages, ..SystemSettings::default() }, touch), dark)
+}
+
 #[cfg(target_os = "android")]
 pub(crate) use platform::AndroidServices;
 
@@ -209,7 +233,7 @@ mod platform {
     use crate::host::Host;
     use ctk_runtime::services::{
         ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest,
-        FileHandle, Pending, PlatformServices, ServiceCapabilities, ServiceError, SystemSettings,
+        FileHandle, Pending, PlatformServices, ServiceCapabilities, ServiceError,
         SystemSettingsSource, complete_on_worker,
     };
     use std::io::Read;
@@ -223,10 +247,7 @@ mod platform {
 
     impl AndroidServices {
         pub(crate) fn new(host: &'static Host) -> Self {
-            let initial = super::with_touch_settings(
-                &SystemSettings { languages: host.languages(), ..SystemSettings::default() },
-                host.touch_settings(),
-            );
+            let initial = super::initial_system_settings(host.languages(), host.touch_settings(), host.dark());
             Self { host, app: Mutex::default(), settings: SystemSettingsSource::new(initial) }
         }
 
@@ -236,6 +257,10 @@ mod platform {
 
         pub(crate) fn touch_settings_changed(&self) {
             self.settings.publish(super::with_touch_settings(&self.settings.current(), self.host.touch_settings()));
+        }
+
+        pub(crate) fn appearance_changed(&self) {
+            self.settings.publish(super::with_dark(&self.settings.current(), self.host.dark()));
         }
 
         fn app_type(&self) -> Option<&'static str> { *self.app.lock().unwrap() }
@@ -470,6 +495,47 @@ mod tests {
             invalid.touch_slop_pt, None, invalid.long_press_ms, invalid.double_tap_ms, 1.0,
         );
         assert_eq!(fallback, ctk::GesturePolicy::logical(1.0));
+    }
+
+    #[test]
+    fn android_night_mode_reaches_initial_and_updated_system_settings() {
+        const UI_MODE_TYPE_NORMAL: i32 = 0x01;
+        assert_eq!(dark_from_ui_mode(UI_MODE_TYPE_NORMAL | UI_MODE_NIGHT_YES), Some(true));
+        assert_eq!(dark_from_ui_mode(UI_MODE_TYPE_NORMAL | UI_MODE_NIGHT_NO), Some(false));
+        assert_eq!(dark_from_ui_mode(UI_MODE_TYPE_NORMAL), None);
+
+        let touch = normalize_touch_settings(21.0, 2.5, 400, 300);
+        let launched = initial_system_settings(
+            crate::locale_tags("en-US"),
+            touch,
+            dark_from_ui_mode(UI_MODE_TYPE_NORMAL | UI_MODE_NIGHT_YES),
+        );
+        assert_eq!(launched.dark, Some(true));
+        assert_eq!(launched.languages, vec!["en-US".to_owned()]);
+        assert_eq!(launched.long_press_ms, Some(400));
+
+        let day = with_dark(&launched, dark_from_ui_mode(UI_MODE_TYPE_NORMAL | UI_MODE_NIGHT_NO));
+        assert_eq!(day.dark, Some(false));
+        assert_eq!(day.languages, launched.languages);
+        assert_eq!(day.touch_slop_pt, launched.touch_slop_pt);
+
+        let night = with_dark(&day, dark_from_ui_mode(UI_MODE_TYPE_NORMAL | UI_MODE_NIGHT_YES));
+        assert_eq!(night.dark, Some(true));
+        assert_eq!(with_languages(&night, crate::locale_tags("fr-FR")).dark, Some(true));
+    }
+
+    #[test]
+    fn android_shell_forwards_ui_mode_at_launch_resume_and_configuration_change() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/layer-android/gpu/src/main");
+        let shell_src = std::fs::read_to_string(root.join("java/art/capycanvas/ctk/CtkShell.kt")).expect("read CtkShell.kt");
+        let activity_src = std::fs::read_to_string(root.join("java/art/capycanvas/gpu/GpuActivity.kt")).expect("read GpuActivity.kt");
+        let manifest_src = std::fs::read_to_string(root.join("AndroidManifest.xml")).expect("read AndroidManifest.xml");
+
+        assert!(manifest_src.contains("uiMode"), "AndroidManifest must handle uiMode configuration changes");
+        assert!(activity_src.contains("CtkShell.configurationChanged(newConfig)"), "GpuActivity must pass newConfig to CtkShell.configurationChanged");
+        assert!(shell_src.contains("nativeAppearance("), "CtkShell must forward uiMode via nativeAppearance");
+        assert!(shell_src.contains("config.uiMode"), "CtkShell must read Configuration.uiMode");
+        assert!(shell_src.matches("reportAppearance(").count() >= 5, "CtkShell must report appearance on attach, surface create/change, resume, and configurationChanged");
     }
 
     struct TestFile(&'static str);

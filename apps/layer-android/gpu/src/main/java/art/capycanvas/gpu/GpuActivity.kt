@@ -79,7 +79,7 @@ class GpuActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        CtkShell.configurationChanged()
+        CtkShell.configurationChanged(newConfig)
     }
 
     private fun validatedSandboxPath(raw: String?): String? {

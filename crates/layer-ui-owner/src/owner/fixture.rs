@@ -393,7 +393,13 @@ impl OwnerFixture {
     }
 
     pub(super) fn phone(initial_logical: [u32; 2]) -> Self {
-        Self::start(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(layer_ui::Platform::Android), None)
+        Self::phone_launch(initial_logical, SystemSettings::default())
+    }
+
+    pub(super) fn phone_launch(initial_logical: [u32; 2], system: SystemSettings) -> Self {
+        let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
+        platform.system_settings().publish(system);
+        Self::start(initial_logical, None, platform, Some(layer_ui::Platform::Android), None)
     }
 
     pub(super) fn web(initial_logical: [u32; 2]) -> Self {

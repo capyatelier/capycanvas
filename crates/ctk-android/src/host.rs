@@ -87,6 +87,7 @@ pub(crate) enum ShellEvent {
     Key(ctk::KeyEvent),
     Locales,
     TouchSettings,
+    Appearance,
     Platform(ctk_runtime::lifecycle::PlatformEvent),
     Focus(bool),
     Back,
@@ -101,6 +102,7 @@ pub(crate) trait Wake: Send + Sync {
 struct Inbox {
     view: ViewState,
     touch_settings: crate::services::TouchSettingsSnapshot,
+    dark: Option<bool>,
     drag: DragSession,
     events: Vec<ShellEvent>,
     wake: Option<Arc<dyn Wake>>,
@@ -369,6 +371,20 @@ impl Host {
         inbox.touch_settings = next;
         if let Some(wake) = inbox.wake.clone() {
             inbox.events.push(ShellEvent::TouchSettings);
+            wake.wake();
+        }
+    }
+
+    pub(crate) fn dark(&self) -> Option<bool> {
+        self.inbox.lock().unwrap().dark
+    }
+
+    fn update_dark(&self, next: Option<bool>) {
+        let mut inbox = self.inbox.lock().unwrap();
+        if inbox.dark == next { return; }
+        inbox.dark = next;
+        if let Some(wake) = inbox.wake.clone() {
+            inbox.events.push(ShellEvent::Appearance);
             wake.wake();
         }
     }
@@ -1037,6 +1053,19 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeTouchSettings(
             double_tap_ms,
         );
         host.update_touch_settings(snapshot);
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeAppearance(
+    _: JNIEnv,
+    _: JClass,
+    activity: jint,
+    ui_mode: jint,
+) {
+    crate::jni_entry((), || {
+        let Some(host) = HOST.get().filter(|host| host.current.admits(activity)) else { return };
+        host.update_dark(crate::services::dark_from_ui_mode(ui_mode));
     })
 }
 

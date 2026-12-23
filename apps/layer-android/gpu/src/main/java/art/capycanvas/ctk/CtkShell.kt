@@ -9,6 +9,7 @@ import android.content.ComponentCallbacks2
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.hardware.display.DisplayManager
 import android.net.Uri
@@ -131,6 +132,7 @@ object CtkShell {
         }
         host = view
         reportTouchSettings(view)
+        reportAppearance(view)
         val publishInsets = { insets: WindowInsets ->
             val systemBars = insets.getInsets(WindowInsets.Type.systemBars())
             val statusBarTop = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
@@ -204,7 +206,7 @@ object CtkShell {
         applySystemBars(activity)
         activity.registerComponentCallbacks(object : ComponentCallbacks2 {
             override fun onTrimMemory(level: Int) = nativeTrimMemory(level)
-            override fun onConfigurationChanged(configuration: android.content.res.Configuration) = Unit
+            override fun onConfigurationChanged(configuration: Configuration) = Unit
             @Deprecated("Deprecated in Java")
             override fun onLowMemory() = nativeTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
         })
@@ -429,6 +431,7 @@ object CtkShell {
                 layers = created
                 nativeAttach(Array(created.size) { Surface(created[it]) })
                 reportTouchSettings(this)
+                reportAppearance(this)
                 activity?.window?.decorView?.requestApplyInsets()
             }
         }
@@ -438,6 +441,7 @@ object CtkShell {
             surfaceSize = intArrayOf(width, height)
             reportDisplay(this)
             reportTouchSettings(this)
+            reportAppearance(this)
             listenForTransform()
             configure(width, height, bufferTransformHint(this), displayRotation(this))
             onFirstSurface?.also { onFirstSurface = null }?.invoke()
@@ -666,12 +670,19 @@ object CtkShell {
         return true
     }
 
-    fun configurationChanged() {
+    fun configurationChanged(config: Configuration) {
         nativeLocalesChanged()
         host?.let {
             reportDisplay(it)
-            (it as? InputView)?.let(::reportTouchSettings)
+            (it as? InputView)?.let { view ->
+                reportTouchSettings(view)
+                reportAppearance(view, config)
+            }
         }
+    }
+
+    private fun reportAppearance(view: InputView, config: Configuration = view.resources.configuration) {
+        nativeAppearance(view.presence, config.uiMode)
     }
 
     private fun reportTouchSettings(view: InputView) {
@@ -696,7 +707,10 @@ object CtkShell {
     fun started(presence: Int) = nativeLifecycle(presence, 1)
     fun resumed(presence: Int) {
         nativeLifecycle(presence, 2)
-        (host as? InputView)?.takeIf { it.presence == presence }?.let(::reportTouchSettings)
+        (host as? InputView)?.takeIf { it.presence == presence }?.let { view ->
+            reportTouchSettings(view)
+            reportAppearance(view)
+        }
     }
     fun paused(presence: Int) = nativeLifecycle(presence, 3)
     fun stopped(presence: Int) = nativeLifecycle(presence, 4)
@@ -950,4 +964,5 @@ object CtkShell {
     @JvmStatic private external fun nativeGalleryChanged()
     @JvmStatic private external fun nativeDisplay(sdk: Int, wideGamut: Boolean, hdrTypes: IntArray, maxLuminance: Float)
     @JvmStatic private external fun nativeTouchSettings(presence: Int, scaledTouchSlopPx: Float, density: Float, longPressMs: Int, doubleTapMs: Int)
+    @JvmStatic private external fun nativeAppearance(presence: Int, uiMode: Int)
 }
