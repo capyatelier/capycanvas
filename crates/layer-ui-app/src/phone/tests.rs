@@ -12036,3 +12036,51 @@ fn insert_tools_preview_taps_and_drags_choose_where_new_tools_go() {
         assert_eq!(kinds[4..6], [CommandId::Select, CommandId::Crop].map(|command| PhoneTileKind::Control(ToolbarControl::Command { command })));
     }
 }
+
+#[test]
+fn insert_tools_rows_lay_out_every_label_and_description_in_full() {
+    use crate::dialogs::DialogItem;
+    use layer_ui::Panel;
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+    use ctk_scene::TextMeasureRequest;
+    for (platform, viewport) in [(Platform::Android, [390.0, 844.0]), (Platform::Android, [844.0, 390.0]), (Platform::Gtk, [1280.0, 800.0])] {
+        let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+        h.apply([if platform == Platform::Android {
+            UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }
+        } else {
+            UiAction::Customize { action: CustomizationAction::InsertTools { panel: Panel::Toolbar, before: None } }
+        }]);
+        let built = h.frame();
+        let runs: Vec<_> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd { DrawCmd::TextRun(run) => Some(run), _ => None }).collect();
+        let choices = h.snap.tool_picker.clone().unwrap().choices.clone();
+        assert!(choices.len() > 20, "{viewport:?}");
+        let layout = h.host.latest_layout();
+        let row = |index| layout.hits.iter().find_map(|(rect, hit)| {
+            (layout.parts.form_part(*hit) == Some(FormPart { item: DialogItem::ToolChoices, target: FormTarget::Option(index) })).then_some(*rect)
+        });
+        let mut from = 0;
+        let mut previous: Option<ctk_scene::Rect> = None;
+        let mut rows_seen = 0;
+        for (index, choice) in choices.iter().enumerate() {
+            let texts: Vec<&str> = [choice.label.as_str(), choice.description.as_str()].into_iter().filter(|text| !text.is_empty()).collect();
+            let at = (from..runs.len()).find(|&k| texts.iter().enumerate().all(|(n, text)| runs.get(k + n).is_some_and(|run| run.text.as_ref() == *text)))
+                .unwrap_or_else(|| panic!("{viewport:?}: row {:?} is drawn", choice.label));
+            for run in &runs[at..at + texts.len()] {
+                let full = ctk::with_shared_measurer(|m| m.measure(TextMeasureRequest::new(&run.text, run.style()).with_max_width(Some(run.rect.width))));
+                let shown = ctk::with_shared_measurer(|m| m.measure(TextMeasureRequest::new(&run.text, run.style()).with_max_width(Some(run.rect.width)).with_max_lines(run.max_lines)));
+                assert!(shown.height + 0.5 >= full.height && full.height <= run.rect.height + 0.5 && full.width <= run.rect.width + 0.5,
+                    "{viewport:?}: {:?} needs {full:?} but shows {shown:?} in {:?}", run.text, run.rect);
+            }
+            let top = runs[at].rect.y;
+            assert!(previous.is_none_or(|above| above.max_y() < top), "{viewport:?}: row {:?} starts below the row above", choice.label);
+            if let Some(row) = row(index).filter(|row| row.height > 1.0) {
+                rows_seen += 1;
+                let text = runs[at..at + texts.len()].iter().fold(runs[at].rect, |text, run| text.union(run.rect));
+                assert!(text.y >= row.y && text.max_y() <= row.max_y(), "{viewport:?}: row {row:?} holds its text {text:?}");
+            }
+            previous = Some(runs[at + texts.len() - 1].rect);
+            from = at + texts.len();
+        }
+        assert!(rows_seen >= 3, "{viewport:?}: {rows_seen} rows on screen");
+    }
+}

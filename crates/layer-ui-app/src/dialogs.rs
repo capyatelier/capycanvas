@@ -953,6 +953,7 @@ impl<'a> OpenDialog<'a> {
         let style = match self {
             Self::Preferences(_) => FormStyle::Preferences,
             Self::ColorEditor(..) => FormStyle::Picker,
+            Self::ToolPicker(_) => FormStyle::ToolSheet,
             Self::NewDrawing(..) | Self::ToolbarPrompt(_) | Self::ImportFile(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_)
                 | Self::BrushLibrarySheet(_) => FormStyle::Compact,
             _ => FormStyle::Sheet,

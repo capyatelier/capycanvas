@@ -478,11 +478,11 @@ pub type FormBind<'b, I> = dyn FnMut(FormPart<I>, &str) -> (LocalHit, NodeId) + 
 pub type SliderThumb<'b, O, I> = dyn FnMut(&mut PaintCtx<'_, LocalHit, O>, FormPart<I>, Rect, f32) -> TransformId + 'b;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FormStyle { #[default] Preferences, Sheet, Compact, Picker, Panel, BrushColumn }
+pub enum FormStyle { #[default] Preferences, Sheet, ToolSheet, Compact, Picker, Panel, BrushColumn }
 
 #[derive(Clone, Copy)]
 struct Metrics { narrow: bool, control: f32, gap: f32, pad: f32, cell_gap: f32, label: TypeStyle, detail: TypeStyle, heading: TypeStyle, subtitle: TypeStyle,
-    slider: CapySlider, ink: Color, muted: Color, fg: Color, dim: Color, affix: Color, off: Color, group_gap: f32, note_gap: f32, boxed: bool, panel: bool, brush_column: bool, panel_check: f32, picker: bool, f: FormMetrics, list: BoxedListMetrics }
+    slider: CapySlider, ink: Color, muted: Color, fg: Color, dim: Color, affix: Color, off: Color, group_gap: f32, note_gap: f32, wrap: bool, boxed: bool, panel: bool, brush_column: bool, panel_check: f32, picker: bool, f: FormMetrics, list: BoxedListMetrics }
 
 const BRUSH_EYE_GAP: f32 = 8.0;
 const BRUSH_ROW_GAP: f32 = 12.0;
@@ -505,23 +505,23 @@ impl Metrics {
         let brush_column = style == FormStyle::BrushColumn;
         let subtitle = match style {
             FormStyle::Preferences => m.display.subtitle,
-            FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker => body,
+            FormStyle::Sheet | FormStyle::ToolSheet | FormStyle::Compact | FormStyle::Picker => body,
             FormStyle::Panel | FormStyle::BrushColumn => m.typography.caption,
         };
         let [group_gap, note_gap] = match style {
             FormStyle::Preferences => [m.form.group_gap, m.form.group_header_gap],
-            FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker => [m.form.sheet_gap; 2],
+            FormStyle::Sheet | FormStyle::ToolSheet | FormStyle::Compact | FormStyle::Picker => [m.form.sheet_gap; 2],
             FormStyle::Panel => [0.0; 2],
             FormStyle::BrushColumn => [BRUSH_ROW_GAP; 2],
         };
         let compact = matches!(style, FormStyle::Compact | FormStyle::Picker | FormStyle::Panel | FormStyle::BrushColumn);
         let (fg, dim) = match style {
             FormStyle::Panel | FormStyle::BrushColumn => (c.text, c.secondary_text),
-            FormStyle::Preferences | FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker => (c.view_foreground, c.view_foreground.with_alpha(c.view_foreground.0[3] * m.form.dim_opacity)),
+            FormStyle::Preferences | FormStyle::Sheet | FormStyle::ToolSheet | FormStyle::Compact | FormStyle::Picker => (c.view_foreground, c.view_foreground.with_alpha(c.view_foreground.0[3] * m.form.dim_opacity)),
         };
         Self { narrow: false, control: m.control_height, gap: m.spacing.sm, pad: m.spacing.md, cell_gap: m.spacing.xs, label: body, detail: m.typography.caption,
-            heading: m.typography.header, subtitle, group_gap, note_gap,
-            slider: match style { FormStyle::Preferences => CapySlider::Preference, FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker => CapySlider::Dialog, FormStyle::Panel | FormStyle::BrushColumn => CapySlider::BrushSettings }, ink: c.text, muted: c.secondary_text, fg, dim, affix: fg.with_alpha(fg.0[3] * m.form.affix_opacity), off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: is_panel, brush_column, panel_check: m.histogram_checkbox_size, picker: style == FormStyle::Picker, f: if style == FormStyle::Picker { FormMetrics { field_height: m.form.readout_height[0], spin_pad: m.picker.spin_pad, ..m.form } } else { m.form }, list: m.boxed_list }
+            heading: m.typography.header, subtitle, group_gap, note_gap, wrap: style == FormStyle::ToolSheet,
+            slider: match style { FormStyle::Preferences => CapySlider::Preference, FormStyle::Sheet | FormStyle::ToolSheet | FormStyle::Compact | FormStyle::Picker => CapySlider::Dialog, FormStyle::Panel | FormStyle::BrushColumn => CapySlider::BrushSettings }, ink: c.text, muted: c.secondary_text, fg, dim, affix: fg.with_alpha(fg.0[3] * m.form.affix_opacity), off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: is_panel, brush_column, panel_check: m.histogram_checkbox_size, picker: style == FormStyle::Picker, f: if style == FormStyle::Picker { FormMetrics { field_height: m.form.readout_height[0], spin_pad: m.picker.spin_pad, ..m.form } } else { m.form }, list: m.boxed_list }
     }
     fn indent(&self) -> f32 { if self.brush_column { self.f.eye_width + BRUSH_EYE_GAP } else { 0.0 } }
     fn grid(&self, columns: usize, count: usize) -> [f32; 2] {
@@ -536,7 +536,7 @@ impl Metrics {
             FormControl::Switch(_) => self.f.switch_size[1],
             FormControl::Check(_) => self.label.line_height.max(self.check().1),
             FormControl::Tile(_) | FormControl::Summary(_) => self.f.tile_thumb + self.f.tile_pad[0] * 2.0,
-            FormControl::Card(entry) => self.boxed_entry_height(entry),
+            FormControl::Card(entry) => self.boxed_entry_height(entry, [self.label.line_height, self.subtitle.line_height]),
             FormControl::Status { .. } | FormControl::Badge(_) => self.detail.line_height,
             FormControl::Pair { .. } => self.f.pair_patch[1] + self.f.subtitle_gap + self.detail.line_height,
             FormControl::Patch(_) => self.f.pair_patch[1],
@@ -627,10 +627,24 @@ impl Metrics {
         let text = self.label.line_height + if entry.detail.is_empty() { 0.0 } else { self.detail.line_height };
         text.max(self.control) + self.gap
     }
-    fn boxed_entry_height(&self, entry: &FormEntry<'_>) -> f32 {
+    fn boxed_entry_height(&self, entry: &FormEntry<'_>, [label, detail]: [f32; 2]) -> f32 {
         if !self.boxed { return self.entry_height(entry); }
-        let text = self.label.line_height + if entry.detail.is_empty() { 0.0 } else { self.f.subtitle_gap + self.subtitle.line_height };
+        let text = label + if entry.detail.is_empty() { 0.0 } else { self.f.subtitle_gap + detail };
         (text + self.f.row_pad[1] * 2.0).max(self.f.row_height)
+    }
+    fn entry_text(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, entry: &FormEntry<'_>, detail: TypeStyle, width: f32) -> [f32; 2] {
+        if !self.wrap { return [self.label.line_height, detail.line_height]; }
+        let measure = |text: &str, style: TypeStyle| ctx.measure_text(text, style, Some(width)).height.max(style.line_height);
+        [measure(entry.label, self.label), measure(entry.detail, detail)]
+    }
+    fn entry_lines(&self) -> Option<u32> { (!self.wrap).then_some(1) }
+    fn listed_entry_height(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, entry: &FormEntry<'_>, width: f32, trailing: Trailing) -> f32 {
+        let shown = if trailing == Trailing::Next { FormEntry { detail: "", ..*entry } } else { *entry };
+        let width = if self.wrap { entry_boxes(ctx, theme, self, entry, Rect::new(0.0, 0.0, width, 0.0), trailing, self.boxed).text.width } else { width };
+        self.boxed_entry_height(&shown, self.entry_text(ctx, &shown, self.subtitle, width))
+    }
+    fn entry_rows_height(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, entries: &[FormEntry<'_>], width: f32, trailing: Trailing) -> f32 {
+        entries.iter().map(|entry| self.listed_entry_height(ctx, theme, entry, width, trailing)).sum()
     }
     fn ordered_height(&self, entry: &FormEntry<'_>) -> f32 {
         if self.panel { self.entry_height(entry) } else { self.entry_height(entry).max(self.list.row_height) }
@@ -948,9 +962,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     plot_h + axis_h + if readouts.is_some() { m.control + m.gap } else { 0.0 }
                 }
                 FormBlock::List { entries, .. } => m.nav_height(ctx, theme, entries, w),
-                FormBlock::Checks { entries, .. } | FormBlock::Choices { entries, .. } | FormBlock::Picks { entries, .. } | FormBlock::Destinations { entries, .. } =>
-                    entries.iter().map(|e| m.boxed_entry_height(e)).sum(),
-                FormBlock::Links { entries, .. } => entries.iter().map(|e| m.boxed_entry_height(&FormEntry { detail: "", ..*e })).sum(),
+                FormBlock::Checks { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Check),
+                FormBlock::Choices { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Reserve(0.0)),
+                FormBlock::Picks { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Mark),
+                FormBlock::Destinations { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Open),
+                FormBlock::Links { entries, .. } => m.entry_rows_height(ctx, theme, entries, w, Trailing::Next),
                 FormBlock::Ordered { rows, .. } => rows.iter().map(|row| m.ordered_height(&row.entry)).sum(),
                 FormBlock::Tiles { entries, size, .. } => m.tiles_height(w, entries.len(), *size) + if boxed { m.f.image_row_top } else { 0.0 },
                 FormBlock::Well { entries, .. } => m.tiles_height(w, entries.len(), TileSize::Well),
@@ -2673,7 +2689,7 @@ fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
     let last = entries.len().saturating_sub(1);
     let visible = binding.clip.translate(0.0, ctx.scroll_y());
     for (index, entry) in entries.iter().enumerate() {
-        let height = if trailing == Trailing::Next { m.boxed_entry_height(&FormEntry { detail: "", ..*entry }) } else { m.boxed_entry_height(entry) };
+        let height = m.listed_entry_height(ctx, theme, entry, area.width, trailing);
         let cell = Rect::new(area.x, top, area.width, height);
         top = cell.max_y();
         let offscreen = !visible.is_empty() && cell.intersect(visible).is_empty();
@@ -2701,67 +2717,82 @@ fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
     }
 }
 
+struct EntryBoxes { check: Option<Rect>, arrow: Option<Rect>, value: Option<Rect>, mark: Option<Rect>, icon: Option<Rect>, swatch: Option<Rect>, dot: Option<Rect>, text: Rect }
+
+fn entry_boxes(ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, m: &Metrics, entry: &FormEntry<'_>, cell: Rect, trailing: Trailing, boxed: bool) -> EntryBoxes {
+    let size = theme.metrics.icon.md;
+    let pad = if boxed { m.f.row_pad[0] } else { m.pad };
+    let mut x = cell.x + pad;
+    let mut right = cell.max_x() - pad - if let Trailing::Reserve(width) = trailing { width } else { 0.0 };
+    let check = (trailing == Trailing::Check).then(|| { right -= size; let rect = Rect::new(right, cell.y, size, cell.height); right -= m.gap; rect });
+    let icon_at = |right: f32| Rect::new(right - size, cell.y + ((cell.height - size) * 0.5).round(), size, size);
+    let arrow = matches!(trailing, Trailing::Next | Trailing::Open).then(|| { let rect = icon_at(right); right -= size + m.f.suffix_gap; rect });
+    let value = (trailing == Trailing::Next).then(|| {
+        let value = ctx.measure_text(entry.detail, m.label, None).width.ceil().min((right - x).max(0.0));
+        right -= value;
+        let rect = Rect::new(right, cell.y + ((cell.height - m.label.line_height) * 0.5).round(), value, m.label.line_height);
+        right -= m.f.row_spacing;
+        rect
+    });
+    let mark = (trailing == Trailing::Mark).then(|| { let rect = icon_at(right); right -= size + m.f.suffix_gap; rect });
+    let icon = entry.icon.map(|_| { let rect = Rect::new(x, cell.y + (cell.height - size) * 0.5, size, size); x += size + if boxed { pad } else { m.gap }; rect });
+    let swatch = entry.swatch.map(|_| {
+        let size = m.control - m.gap * 2.0;
+        let rect = Rect::new(x, cell.y + (cell.height - size) * 0.5, size, size);
+        x += size + m.gap;
+        rect
+    });
+    let dot = entry.marked.then(|| {
+        let dot = m.label.line_height * 0.4;
+        right -= dot;
+        let rect = Rect::new(right, cell.y + (cell.height - dot) * 0.5, dot, dot);
+        right -= m.gap;
+        rect
+    });
+    EntryBoxes { check, arrow, value, mark, icon, swatch, dot, text: Rect::new(x, cell.y, (right - x).max(0.0), cell.height) }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, entry: &FormEntry<'_>, cell: Rect, state: Interaction, trailing: Trailing,
     boxed: Option<Radii>) {
-    let (check, reserved) = match trailing { Trailing::Check => (true, 0.0), Trailing::Reserve(width) => (false, width), Trailing::Next | Trailing::Open | Trailing::Mark => (false, 0.0) };
     let highlight = entry.selected && matches!(trailing, Trailing::Reserve(_));
     let (fill, border) = selection(theme, highlight, state);
     let border = if highlight && !m.panel && boxed.is_none() { Border::new(theme.palette.accent, m.list.separator) } else { border };
     ctx.declare(cell).radii(boxed.unwrap_or(Radii::uniform(theme.metrics.radius.control))).fill(fill).border(border).finish();
     let ink = if entry.enabled { m.ink } else { m.muted };
-    let pad = if boxed.is_some() { m.f.row_pad[0] } else { m.pad };
-    let mut x = cell.x + pad;
-    let mut right = cell.max_x() - pad - reserved;
-    if check {
-        let size = theme.metrics.icon.md;
-        right -= size;
-        let rect = Rect::new(right, cell.y, size, cell.height);
-        Checkbox { class: CapyCheckbox::Standard, rect, checked: entry.selected, label: None, state }.paint(ctx, theme);
-        right -= m.gap;
-    }
     let size = theme.metrics.icon.md;
-    let icon_at = |right: f32| Rect::new(right - size, cell.y + ((cell.height - size) * 0.5).round(), size, size);
-    if matches!(trailing, Trailing::Next | Trailing::Open) {
-        ctx.declare(icon_at(right)).icon(theme.metrics.icons.submenu_arrow, ink, Some(size)).finish();
-        right -= size + m.f.suffix_gap;
+    let boxes = entry_boxes(ctx, theme, m, entry, cell, trailing, boxed.is_some());
+    if let Some(rect) = boxes.check {
+        Checkbox { class: CapyCheckbox::Standard, rect, checked: entry.selected, label: None, state }.paint(ctx, theme);
     }
-    if trailing == Trailing::Next {
-        let value = ctx.measure_text(entry.detail, m.label, None).width.ceil().min((right - x).max(0.0));
-        right -= value;
-        ctx.declare(Rect::new(right, cell.y + ((cell.height - m.label.line_height) * 0.5).round(), value, m.label.line_height))
-            .text(entry.detail, m.label, if entry.enabled { m.dim } else { m.off }, TextAlign::End).max_lines(Some(1)).finish();
-        right -= m.f.row_spacing;
+    if let Some(rect) = boxes.arrow {
+        ctx.declare(rect).icon(theme.metrics.icons.submenu_arrow, ink, Some(size)).finish();
     }
-    if trailing == Trailing::Mark {
-        if entry.selected { ctx.declare(icon_at(right)).icon_id(ctk_scene::IconId::intern("object-select-symbolic"), ink, Some(size)).finish(); }
-        right -= size + m.f.suffix_gap;
+    if let Some(rect) = boxes.value {
+        ctx.declare(rect).text(entry.detail, m.label, if entry.enabled { m.dim } else { m.off }, TextAlign::End).max_lines(Some(1)).finish();
     }
-    if let Some(icon) = entry.icon {
+    if let Some(rect) = boxes.mark.filter(|_| entry.selected) {
+        ctx.declare(rect).icon_id(ctk_scene::IconId::intern("object-select-symbolic"), ink, Some(size)).finish();
+    }
+    if let (Some(icon), Some(rect)) = (entry.icon, boxes.icon) {
         let icon_ink = if entry.warning { theme.palette.warning } else { ink };
-        ctx.declare(Rect::new(x, cell.y + (cell.height - size) * 0.5, size, size)).icon_id(ctk_scene::IconId::intern(icon), icon_ink, Some(size)).finish();
-        x += size + if boxed.is_some() { pad } else { m.gap };
+        ctx.declare(rect).icon_id(ctk_scene::IconId::intern(icon), icon_ink, Some(size)).finish();
     }
-    if let Some(swatch) = entry.swatch {
-        let size = m.control - m.gap * 2.0;
-        ctx.declare(Rect::new(x, cell.y + (cell.height - size) * 0.5, size, size)).radii(Radii::uniform(size * 0.5)).fill(swatch.color).finish();
-        x += size + m.gap;
+    if let (Some(swatch), Some(rect)) = (entry.swatch, boxes.swatch) {
+        ctx.declare(rect).radii(Radii::uniform(rect.width * 0.5)).fill(swatch.color).finish();
     }
-    if entry.marked {
-        let dot = m.label.line_height * 0.4;
-        right -= dot;
-        ctx.declare(Rect::new(right, cell.y + (cell.height - dot) * 0.5, dot, dot)).circle()
-            .fill(theme.palette.accent).finish();
-        right -= m.gap;
+    if let Some(rect) = boxes.dot {
+        ctx.declare(rect).circle().fill(theme.palette.accent).finish();
     }
     let (detail, gap) = if boxed.is_some() { (m.subtitle, m.f.subtitle_gap) } else { (m.detail, 0.0) };
     let entry = &if trailing == Trailing::Next { FormEntry { detail: "", ..*entry } } else { *entry };
-    let lines = m.label.line_height + if entry.detail.is_empty() { 0.0 } else { gap + detail.line_height };
+    let [label_h, detail_h] = m.entry_text(ctx, entry, detail, boxes.text.width);
+    let lines = label_h + if entry.detail.is_empty() { 0.0 } else { gap + detail_h };
     let top = cell.y + (cell.height - lines) * 0.5;
-    let width = (right - x).max(0.0);
-    ctx.declare(Rect::new(x, top, width, m.label.line_height)).text(entry.label, m.label, ink, TextAlign::Start).max_lines(Some(1)).finish();
+    let (x, width) = (boxes.text.x, boxes.text.width);
+    ctx.declare(Rect::new(x, top, width, label_h)).text(entry.label, m.label, ink, TextAlign::Start).max_lines(m.entry_lines()).finish();
     if !entry.detail.is_empty() {
-        ctx.declare(Rect::new(x, top + m.label.line_height + gap, width, detail.line_height)).text(entry.detail, detail, m.muted, TextAlign::Start).max_lines(Some(1)).finish();
+        ctx.declare(Rect::new(x, top + label_h + gap, width, detail_h)).text(entry.detail, detail, m.muted, TextAlign::Start).max_lines(m.entry_lines()).finish();
     }
 }
 
@@ -3625,6 +3656,72 @@ mod tests {
         }
         for (name, style) in [("Compact", FormStyle::Compact), ("brush editor", FormStyle::BrushColumn)] {
             assert_eq!(gaps(style, 400.0)[..2], [theme.metrics.spacing.sm; 2], "{name} plain list rows keep the control gap after the icon");
+        }
+    }
+
+    #[test]
+    fn only_the_tool_sheet_wraps_list_text_and_grows_its_rows() {
+        use ctk_scene::{DrawCmd, TextMeasureRequest};
+        let theme = CapyTheme::light_default();
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        struct Probe<'a> { theme: &'a CapyTheme, loc: &'a layer_ui::Localizer, style: FormStyle, width: f32, detail: &'static str, rows: Vec<(FormPart<u8>, LocalHit)> }
+        impl Component for Probe<'_> {
+            type Key = u8;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            type Target = LocalHit;
+            type Msg = ();
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
+                let entry = |label| FormEntry { label, detail: self.detail, icon: Some("tool-brush"), swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
+                let form = Form { blocks: vec![FormBlock::Checks { id: 1u8, entries: vec![entry("Checked")] }, FormBlock::Break, FormBlock::Choices { id: 2, entries: vec![entry("Chosen")] }] };
+                let mount = out.mount_id(&1).unwrap();
+                let mut rows = Vec::new();
+                let mut bind = |part: FormPart<u8>, _: &str| {
+                    let hit = LocalHit::probe(mount, hash_key(part));
+                    rows.push((part, hit));
+                    (hit, NodeId(hash_key(part) | 1))
+                };
+                let mut thumb = |_: &mut PaintCtx<'_, LocalHit, u8>, _: FormPart<u8>, _: Rect, _: f32| TransformId::ROOT;
+                let rect = Rect::new(0.0, 0.0, self.width, 900.0);
+                form.paint(out, self.theme, rect, self.style, &mut FormBinding {
+                    owner: 1u8, parent: NodeId(1), clip: rect, bind: &mut bind, thumb: &mut thumb, rows: None, strip: None, loc: self.loc, missing_images: None, top_fade: false,
+                });
+                self.rows = rows;
+            }
+        }
+        let paint = |style, width, detail| {
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            comps.push(Probe { theme: &theme, loc: &loc, style, width, detail, rows: Vec::new() });
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 900.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+            comps.build_scene(&(), [800.0, 900.0], 1.0, &mut assembly.splice_target());
+            let probe = comps.get(&1).expect("probe built");
+            let rows: Vec<Rect> = probe.rows.iter().filter(|(part, _)| part.target == FormTarget::Option(0))
+                .filter_map(|(_, hit)| assembly.hits.iter().find_map(|(rect, h)| (*h == *hit).then_some(*rect))).collect();
+            assert_eq!(rows.len(), 2);
+            let run = |text: &str, row: &Rect| assembly.list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::TextRun(run) if run.text.as_ref() == text && row.contains([run.rect.x + 1.0, run.rect.y + 1.0]) => Some(run.clone()),
+                _ => None,
+            }).expect("row text");
+            let detail_runs: Vec<_> = rows.iter().map(|row| run(detail, row)).collect();
+            (rows, detail_runs)
+        };
+        let f = theme.metrics.form;
+        let description = "Shows where colours fall outside the screen while you paint, without changing the drawing or its export";
+        for width in [340.0, 560.0] {
+            let (rows, runs) = paint(FormStyle::ToolSheet, width, description);
+            for (row, run) in rows.iter().zip(&runs) {
+                let full = ctk::with_shared_measurer(|m| m.measure(TextMeasureRequest::new(description, run.style()).with_max_width(Some(run.rect.width))));
+                assert_eq!(run.max_lines, None, "{width}: tool descriptions wrap");
+                assert!(full.height > run.font_size * 1.5 && full.height <= run.rect.height + 0.5 && full.width <= run.rect.width + 0.5,
+                    "{width}: description box {:?} holds all of its {full:?}", run.rect);
+                assert!(run.rect.max_y() + f.row_pad[1] <= row.max_y() + 0.5 && run.rect.max_x() <= row.max_x() - f.row_pad[0] + 0.5, "{width}: row {row:?} grows around {:?}", run.rect);
+            }
+        }
+        for (name, style, width) in [("Preferences", FormStyle::Preferences, 567.0), ("Toolbars sheet", FormStyle::Sheet, 400.0)] {
+            let ((short_rows, short), (long_rows, long)) = (paint(style, width, "Short"), paint(style, width, description));
+            assert_eq!(long_rows, short_rows, "{name} rows keep one line of description");
+            assert!(long.iter().zip(&short).all(|(long, short)| long.max_lines == Some(1) && long.rect == short.rect), "{name} descriptions stay one line");
         }
     }
 
