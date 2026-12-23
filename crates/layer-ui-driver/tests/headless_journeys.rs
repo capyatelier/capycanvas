@@ -20,6 +20,14 @@ fn rect_center(rect: [f32; 4]) -> [f32; 2] {
     [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5]
 }
 
+fn dispatch_offered(app: &layer_ui_owner::GpuApp, action: UiAction) {
+    let snapshot = app.shared.model.snapshot.load_full();
+    let controls = &snapshot.as_ref().as_ref().expect("a presented snapshot").controls;
+    let offered = layer_ui::ControlSurface::ALL.into_iter().find_map(|surface| controls.wrap_action(surface, action.clone()))
+        .unwrap_or_else(|| panic!("no presented control offers {action:?}"));
+    app.dispatch(offered).unwrap();
+}
+
 fn write_window_png(headless: &HeadlessApp, path: &std::path::Path) {
     let (ext, bgra) = headless.readback_composed_bgra8().unwrap();
     let rgba: Vec<u8> = bgra.as_chunks::<4>().0.iter().flat_map(|px| [px[2], px[1], px[0], px[3]]).collect();
@@ -1558,7 +1566,7 @@ fn lookup_import_starts_in_downloads_and_applies_the_chosen_cube() {
     headless.wait_idle(Duration::from_secs(10)).unwrap();
     let properties = snapshot().document.layer_properties.clone();
     chooser.answer(FileChoice::Selected(vec![FileHandle::local(&cube)]));
-    app.dispatch(UiAction::Effect { action: EffectAction::ImportLookup { layer: properties.layer.unwrap(), epoch: properties.epoch } }).unwrap();
+    dispatch_offered(app, UiAction::Effect { action: EffectAction::ImportLookup { layer: properties.layer.unwrap(), epoch: properties.epoch } });
     assert!(headless.wait_until(Duration::from_secs(20), || {
         headless.advance_frame();
         let s = snapshot();
@@ -2700,7 +2708,7 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
     let main_before_light = headless.presentation().main_presents();
     app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
     app.sync_ui();
-    app.dispatch(UiAction::SetLayerOpacity { id: Some(first_layer_id), opacity: 0.5 }).unwrap();
+    dispatch_offered(app, UiAction::Effect { action: layer_ui::EffectAction::LayerOpacity { layer: first_layer_id, opacity: 0.5 } });
     app.sync_ui();
     assert_eq!(app.ui_presents(), presents_before_light, "manual mode must coalesce both scenes before tick_vblank");
     present();
@@ -3684,7 +3692,8 @@ fn watercolor_drying_time_panel_slider_scales_drying_and_persists_across_relaunc
             "{theme:?}: Drying time slider shows tooltip on hover"
         );
 
-        app.dispatch(UiAction::SetToolSetting { id: "water_load".into(), value: 1.0 }).unwrap();
+        dispatch_offered(app, UiAction::SetToolSetting { id: "water_load".into(), value: 1.0 });
+        headless.wait_settled(Duration::from_secs(10)).unwrap();
         drag_slider_to(&headless, rect, 0.02);
         assert!(
             headless.wait_until(Duration::from_secs(5), || {
@@ -4574,7 +4583,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
                     .is_some_and(|l| l.sets.iter().any(|set| set.label.as_ref() == "Restored Inks"))
         }), "{theme:?}: backup restore did not commit Restored Inks");
 
-        app.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Undo }).unwrap();
+        dispatch_offered(app, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Undo });
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
             headless.sync_shell();
@@ -4617,10 +4626,10 @@ fn brush_settings_curve_menu_gives_flow_its_own_pressure_curve_journey() {
         wait("theme", &|| snap().settings.theme == theme);
 
         app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
-        for setting in ["size", "flow"] {
-            app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetPenAmount { setting: setting.into(), input: PenInput::Pressure, amount: 0.7 } }).unwrap();
-        }
         app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        for setting in ["size@pressure", "flow@pressure"] {
+            dispatch_offered(app, UiAction::SetToolSetting { id: setting.into(), value: 0.7 });
+        }
         app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Pen } }).unwrap();
         wait("the Pen page shows a Curve menu", &|| pressure().is_some_and(|p| p.curve_menu.as_ref().is_some_and(|m| m.choices.len() == 3)));
         headless.wait_settled(Duration::from_secs(10)).unwrap();
@@ -4637,7 +4646,7 @@ fn brush_settings_curve_menu_gives_flow_its_own_pressure_curve_journey() {
         headless.sync_shell();
         wait("the Curve menu closes", &|| !app.menu_popup_mapped());
 
-        app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ChooseCurve { input: PenInput::Pressure, key: flow } }).unwrap();
+        dispatch_offered(app, UiAction::BrushSettings { action: BrushSettingsAction::ChooseCurve { input: PenInput::Pressure, key: flow } });
         wait("the graph shows Flow's curve", &|| pressure().is_some_and(|p| p.curve_target == CurveEditorTarget::BrushInput { key: flow }));
         headless.wait_settled(Duration::from_secs(10)).unwrap();
 
@@ -4687,9 +4696,9 @@ fn brush_settings_stamp_mixing_section_journey() {
 
         app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
         app.dispatch(UiAction::SetBrushSize { value: 64.0 }).unwrap();
-        app.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 1.0 }).unwrap();
-        app.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 1.0 }).unwrap();
-        app.dispatch(UiAction::SetToolSetting { id: "grain_depth".into(), value: 0.0 }).unwrap();
+        for (id, value) in [("opacity", 1.0), ("hardness", 1.0), ("grain_depth", 0.0)] {
+            dispatch_offered(app, UiAction::SetToolSetting { id: id.into(), value });
+        }
         app.dispatch(UiAction::SetColor { rgba: [0.0, 0.0, 1.0, 1.0] }).unwrap();
 
         let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
@@ -4727,8 +4736,8 @@ fn brush_settings_stamp_mixing_section_journey() {
             })
         }), "{theme:?}: Mixing section did not show 7 sliders and 4 color mixing choices");
 
-        app.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 }).unwrap();
-        app.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: 0.7 }).unwrap();
+        dispatch_offered(app, UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 });
+        dispatch_offered(app, UiAction::SetToolSetting { id: "pull".into(), value: 0.7 });
         app.dispatch(UiAction::Invoke { command: CommandId::ColorMixPaint }).unwrap();
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
@@ -4850,16 +4859,16 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
                 ToolOption::Choice { id: "second_mode", items, .. } => items.iter().find(|item| &*item.label == label).map(|item| item.action.clone()),
                 _ => None,
             });
-            app.dispatch(action.unwrap_or_else(|| panic!("{theme:?}: the Second tip menu offers {label}"))).unwrap();
+            dispatch_offered(app, action.unwrap_or_else(|| panic!("{theme:?}: the Second tip menu offers {label}")));
         };
         let modes = |block: &SecondTipBlock| block.modes.iter().map(|(label, _)| label.clone()).collect::<Vec<_>>();
         let selected = |block: &SecondTipBlock| block.modes.iter().find(|(_, selected)| *selected).map(|(label, _)| label.clone());
 
         app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
         app.dispatch(UiAction::SetBrushSize { value: 64.0 }).unwrap();
-        app.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 1.0 }).unwrap();
-        app.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 1.0 }).unwrap();
-        app.dispatch(UiAction::SetToolSetting { id: "grain_depth".into(), value: 0.0 }).unwrap();
+        for (id, value) in [("opacity", 1.0), ("hardness", 1.0), ("grain_depth", 0.0)] {
+            dispatch_offered(app, UiAction::SetToolSetting { id: id.into(), value });
+        }
         app.dispatch(UiAction::SetColor { rgba: [0.05, 0.1, 0.6, 1.0] }).unwrap();
         let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
         let center = rect_center(area.map(|v| v as f32));
@@ -4954,7 +4963,7 @@ fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
         wait_for("Mask shows again after reopening", &|block| selected(block).as_deref() == Some("Mask") && block.well.is_some());
         capture("mask");
 
-        app.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 }).unwrap();
+        dispatch_offered(app, UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 });
         wait_for("a wet brush offers Off and Two colors", &|block| modes(block) == ["Off", "Two colors"]);
         let wet = block().unwrap();
         assert_eq!(selected(&wet).as_deref(), Some("Off"), "{theme:?}: Mask is unavailable on a wet brush and shows as Off");
