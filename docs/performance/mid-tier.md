@@ -2805,6 +2805,22 @@ another A B B A on the same tablet: 14 → 14 new interface frames per open and
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/milestone-a-amended/tcl_9491g/`.
 
+Presenting finished motions at their end, measured 2026-12-23 on the same
+TCL 9491G: main `072bd4747c` → `5d523efb41`, dev-perf APKs, eight alternating
+pairs opening and closing the Brushes drawer, presents counted from
+SurfaceFlinger. Both builds miss a frame in half of the trials, so both miss
+the 57 fps floor on opening; the medians move in opposite directions.
+
+| Motion | fps, median | Trials with a missed frame | Worst p99, ms |
+| --- | ---: | ---: | ---: |
+| Open | 58.11 → 56.00 | 4 → 5 of 8 | 33.34 → 33.35 |
+| Close | 58.13 → 59.97 | 4 → 3 of 8 | 33.37 → 33.39 |
+
+Three trials per build against main `58ac63dd40` held level: Brush page slide
+60.01 → 60.00, settings bar crossfade 60.00 → 59.99, 12 MP pan
+59.93 → 59.88 and the G-Pen 1024 px stroke's displayed rate 57.96 → 57.73.
+Raw runs: `/mnt/localssd/titlebar-glass/ui17/sol/f-tcl/` and `f-tcl-row2/`.
+
 ## Menu open and close
 
 Measured 2026-12-20 on the MovinkPad 11 (DTHA116, 90 Hz): main `8290b99a83`

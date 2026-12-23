@@ -104,6 +104,7 @@ struct LiveScale {
     start_ns: u64,
     last_step_ns: u64,
     active: bool,
+    applied: bool,
     last_bounds: Option<Rect>,
 }
 
@@ -350,6 +351,11 @@ impl CompositorMotionState {
             || self.cross_fade.is_some_and(|fade| fade.start_ns.is_some())
     }
 
+    pub fn shapes_frames(&self) -> bool {
+        self.is_active() || self.has_scroll_offsets()
+            || !self.live_scales.is_empty() || !self.live_translations.is_empty() || !self.live_opacities.is_empty()
+    }
+
     pub fn request_cross_fade(&mut self, transition: Transition, now_ns: u64) {
         let transition = transition.effective(self.reduced_motion);
         self.cross_fade = (!transition.duration.is_zero()).then_some(CrossFade { transition, requested_ns: now_ns, start_ns: None });
@@ -437,6 +443,7 @@ impl CompositorMotionState {
                     let mut next = *existing;
                     next.transform = decl.transform;
                     next.pivot = decl.pivot;
+                    next.applied = false;
                     if (next.target - decl.target).abs() > 1e-5 {
                         let at = decl.started_ns.max(next.last_step_ns);
                         let (cur, vel, _) = if next.active { next.sample(at) } else { (next.current, 0.0, false) };
@@ -463,6 +470,7 @@ impl CompositorMotionState {
                         start_ns: decl.started_ns,
                         last_step_ns: decl.started_ns,
                         active: true,
+                        applied: false,
                         last_bounds: None,
                     });
                 }
@@ -645,90 +653,86 @@ impl CompositorMotionState {
         let mut effects_changed = false;
 
         for (index, scale) in self.live_scales.iter_mut().enumerate() {
-            if !scale.active {
-                continue;
-            }
-            let (value, _, active) = scale.sample(now_ns);
+            let (value, active) = if scale.active { let (value, _, active) = scale.sample(now_ns); (value, active) } else { (scale.current, false) };
+            let adopted = !std::mem::replace(&mut scale.applied, true);
+            let was_active = std::mem::replace(&mut scale.active, active);
             scale.current = value;
-            scale.active = active;
-            scale.last_step_ns = scale.last_step_ns.max(now_ns);
-            if scene.transforms.get(scale.transform).is_some() {
-                let prev = scale
-                    .last_bounds
-                    .unwrap_or_else(|| bounds_for_transform(scene, scale.transform));
-                if !prev.is_empty() {
-                    outcome.dirty_rects.push(prev);
+            if was_active {
+                scale.last_step_ns = scale.last_step_ns.max(now_ns);
+            }
+            if let Some(node) = scene.transforms.get(scale.transform) {
+                if was_active || (adopted && (node.scale[0] - value).abs() > 1e-5) {
+                    let prev = scale
+                        .last_bounds
+                        .unwrap_or_else(|| bounds_for_transform(scene, scale.transform));
+                    if !prev.is_empty() {
+                        outcome.dirty_rects.push(prev);
+                    }
+                    touched_scales.push(index);
+                    outcome.changed = true;
                 }
                 let translation = [0, 1].map(|axis| scale.pivot[axis] * (1.0 - value));
                 scene.transforms.set_translation(scale.transform, translation);
                 scene.transforms.set_scale(scale.transform, [value, value]);
                 scene.transforms.set_moving(scale.transform, active);
-                touched_scales.push(index);
                 transforms_changed = true;
-                outcome.changed = true;
             }
         }
 
         for (index, translation) in self.live_translations.iter_mut().enumerate() {
-            if !translation.active {
-                continue;
-            }
-            let (value, active) = translation.sample(now_ns);
-            let moved = !translation.applied
-                || (value[0] - translation.current[0]).abs() > 1e-4
-                || (value[1] - translation.current[1]).abs() > 1e-4
-                || !active;
+            let (value, active) = if translation.active { translation.sample(now_ns) } else { (translation.current, false) };
+            let apart = |a: [f32; 2]| (value[0] - a[0]).abs() > 1e-4 || (value[1] - a[1]).abs() > 1e-4;
+            let adopted = !std::mem::replace(&mut translation.applied, true);
+            let was_active = std::mem::replace(&mut translation.active, active);
+            let stepped = apart(translation.current) || was_active != active || (was_active && adopted);
             translation.current = value;
-            translation.active = active;
-            translation.last_step_ns = translation.last_step_ns.max(now_ns);
-            if !moved {
-                continue;
+            if was_active {
+                translation.last_step_ns = translation.last_step_ns.max(now_ns);
             }
-            translation.applied = true;
-            if scene.transforms.get(translation.transform).is_some() {
-                if !translation.damage.is_empty() {
-                    outcome.dirty_rects.push(translation.damage);
-                } else {
-                    let prev = translation
-                        .last_bounds
-                        .unwrap_or_else(|| bounds_for_transform(scene, translation.transform));
-                    if !prev.is_empty() {
-                        outcome.dirty_rects.push(prev);
+            if let Some(node) = scene.transforms.get(translation.transform) {
+                if stepped || (adopted && apart(node.translation)) {
+                    if !translation.damage.is_empty() {
+                        outcome.dirty_rects.push(translation.damage);
+                    } else {
+                        let prev = translation
+                            .last_bounds
+                            .unwrap_or_else(|| bounds_for_transform(scene, translation.transform));
+                        if !prev.is_empty() {
+                            outcome.dirty_rects.push(prev);
+                        }
+                        touched_translations.push(index);
                     }
-                    touched_translations.push(index);
+                    outcome.changed = true;
                 }
                 scene.transforms.set_translation(translation.transform, value);
                 scene.transforms.set_moving(translation.transform, active);
                 transforms_changed = true;
-                outcome.changed = true;
             }
         }
 
         for opacity in &mut self.live_opacities {
-            if !opacity.active {
-                continue;
-            }
-            let (value, active) = opacity.sample(now_ns);
-            let changed = !opacity.applied || (value - opacity.current).abs() > 1e-4 || !active;
+            let (value, active) = if opacity.active { opacity.sample(now_ns) } else { (opacity.current, false) };
+            let adopted = !std::mem::replace(&mut opacity.applied, true);
+            let was_active = std::mem::replace(&mut opacity.active, active);
+            let changed = (value - opacity.current).abs() > 1e-4 || was_active != active || (was_active && adopted);
             opacity.current = value;
-            opacity.active = active;
-            opacity.last_step_ns = opacity.last_step_ns.max(now_ns);
-            if !changed {
-                continue;
+            if was_active {
+                opacity.last_step_ns = opacity.last_step_ns.max(now_ns);
             }
-            opacity.applied = true;
-            if scene.effects.get(opacity.effect).is_some() {
+            if let Some(&built) = scene.effects.get(opacity.effect) {
                 scene.effects.set_opacity(opacity.effect, value);
-                let damage = if opacity.damage.is_empty() {
-                    bounds_for_effect(scene, opacity.effect)
-                } else {
-                    opacity.damage
-                };
-                if !damage.is_empty() {
-                    outcome.dirty_rects.push(damage);
-                }
                 effects_changed = true;
-                outcome.changed = true;
+                if changed || (adopted && scene.effects.get(opacity.effect) != Some(&built)) {
+                    let damage = if opacity.damage.is_empty() {
+                        bounds_for_effect(scene, opacity.effect)
+                    } else {
+                        opacity.damage
+                    };
+                    if !damage.is_empty() {
+                        outcome.dirty_rects.push(damage);
+                    }
+                    outcome.changed = true;
+                }
             }
         }
 
@@ -895,6 +899,110 @@ mod tests {
         });
         scene.transforms.resolve();
         (scene, tx)
+    }
+
+    #[test]
+    fn a_scene_built_mid_slide_that_arrives_after_the_slide_ends_presents_the_end_in_every_frame() {
+        let page = Rect::new(0.0, 0.0, 300.0, 200.0);
+        let badge = Rect::new(20.0, 20.0, 40.0, 40.0);
+        let slide = Transition::new(AnimProp::Translation, Curve::Smoothstep, std::time::Duration::from_millis(200));
+        let fade = Transition::new(AnimProp::Opacity, Curve::Smoothstep, std::time::Duration::from_millis(200));
+        let built_at = |at_ns: u64| {
+            let (mut scene, tx) = scale_scene(page, 1.0);
+            let progress = slide.progress(at_ns).unwrap_or(1.0);
+            scene.transforms.set_translation(tx, [300.0 * (1.0 - progress), 0.0]);
+            scene.transforms.resolve();
+            let effect = scene.effects.push(Some(EffectId::ROOT), progress);
+            scene.effects.resolve();
+            let mut ui = CompositorMotionState::new();
+            ui.set_declared_translations(vec![DeclaredTranslation {
+                key: 3, transform: tx, from: [300.0, 0.0], to: [0.0, 0.0], damage: page, transition: slide, started_ns: 0,
+            }]);
+            ui.set_declared_opacities(vec![DeclaredOpacity {
+                key: 4, effect, from: 0.0, to: 1.0, damage: badge, transition: fade, started_ns: 0,
+            }]);
+            (scene, tx, effect, ui)
+        };
+        let translation = |scene: &SceneTransaction, tx| scene.transforms.get(tx).unwrap().translation;
+
+        let (first, _, _, ui) = built_at(0);
+        let mut comp = CompositorMotionState::new();
+        comp.sync_from(&ui);
+        let mut t = 0;
+        while comp.is_active() {
+            t += 16 * MS;
+            comp.apply_and_step(t, &mut first.clone());
+        }
+
+        let (mid_built, tx, effect, ui) = built_at(100 * MS);
+        assert!(translation(&mid_built, tx)[0] > 1.0 && mid_built.effects.effective_opacity(effect) < 1.0, "the UI bakes the slide and fade part way");
+        comp.sync_from(&ui);
+        assert!(!comp.is_active() && comp.shapes_frames(), "nothing moves, yet every frame of the late scene needs the motions' ends");
+        let mut presented = mid_built.clone();
+        let step = comp.apply_and_step(t + 16 * MS, &mut presented);
+        presented.effects.resolve();
+        assert_eq!(translation(&presented, tx), [0.0, 0.0], "the late scene shows where the slide ended");
+        assert_eq!(presented.effects.effective_opacity(effect), 1.0, "the late scene shows where the fade ended");
+        assert!(!step.any_active && step.dirty_rects.contains(&page) && step.dirty_rects.contains(&badge),
+            "the late scene repaints the page and the badge once: {:?}", step.dirty_rects);
+
+        let mut redrawn = mid_built.clone();
+        let step = comp.apply_and_step(t + 400 * MS, &mut redrawn);
+        redrawn.effects.resolve();
+        assert_eq!(translation(&redrawn, tx), [0.0, 0.0], "a later frame of the same scene keeps the slide's end");
+        assert_eq!(redrawn.effects.effective_opacity(effect), 1.0, "a later frame of the same scene keeps the fade's end");
+        assert!(step.dirty_rects.is_empty() && !step.any_active);
+
+        comp.sync_from(&CompositorMotionState::new());
+        assert!(!comp.shapes_frames(), "a scene built at rest declares nothing for frames to apply");
+    }
+
+    #[test]
+    fn a_redraw_after_motions_end_leaves_the_next_same_key_motions_their_own_start() {
+        let page = Rect::new(0.0, 0.0, 300.0, 200.0);
+        let slide = Transition::new(AnimProp::Translation, Curve::Smoothstep, std::time::Duration::from_millis(200));
+        let fade = Transition::new(AnimProp::Opacity, Curve::Smoothstep, std::time::Duration::from_millis(200));
+        let (mut base, slid) = scale_scene(page, 1.0);
+        let pressed = base.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        base.transforms.resolve();
+        let effect = base.effects.push(Some(EffectId::ROOT), 0.0);
+        base.effects.resolve();
+        let declare = |entering: bool, started_ns: u64| {
+            let [from, to] = if entering { [0.0, 1.0] } else { [1.0, 0.0] };
+            let mut ui = CompositorMotionState::new();
+            ui.set_declared_translations(vec![DeclaredTranslation {
+                key: 3, transform: slid, from: [300.0 * (1.0 - from), 0.0], to: [300.0 * (1.0 - to), 0.0], damage: page, transition: slide, started_ns,
+            }]);
+            ui.set_declared_scales(vec![DeclaredScale {
+                key: 4, transform: pressed, pivot: [150.0, 100.0], target: if entering { 0.97 } else { 1.0 }, spring: Curve::critical_spring(80.0), started_ns,
+            }]);
+            ui.set_declared_opacities(vec![DeclaredOpacity {
+                key: 5, effect, from, to, damage: page, transition: fade, started_ns,
+            }]);
+            ui
+        };
+        let shown_at_470_ms = |redraw_at_ns: Option<u64>| {
+            let mut comp = CompositorMotionState::new();
+            comp.sync_from(&declare(true, 0));
+            let mut t = 0;
+            while comp.is_active() {
+                t += 16 * MS;
+                comp.apply_and_step(t, &mut base.clone());
+            }
+            assert!(t < 250 * MS, "the first slide, press and fade end by {t} ns");
+            if let Some(at) = redraw_at_ns {
+                comp.apply_and_step(at, &mut base.clone());
+            }
+            comp.sync_from(&declare(false, 250 * MS));
+            let mut shown = base.clone();
+            comp.apply_and_step(470 * MS, &mut shown);
+            shown.effects.resolve();
+            (shown.transforms.get(slid).unwrap().translation, shown.transforms.get(pressed).unwrap().scale, shown.effects.effective_opacity(effect))
+        };
+
+        let quiet = shown_at_470_ms(None);
+        assert_eq!(shown_at_470_ms(Some(460 * MS)), quiet, "a texture redraw while nothing moves does not delay the next slide, press or fade");
+        assert_eq!((quiet.0, quiet.2), ([300.0, 0.0], 0.0), "the slide and fade that started at 250 ms have ended by 470 ms");
     }
 
     #[test]

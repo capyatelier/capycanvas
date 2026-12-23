@@ -1569,8 +1569,9 @@ impl<App: CtkApp> CompositorLoop<App> {
 
         let animations_active_before = self.motion.is_active();
         let motion_active_before = animations_active_before || self.motion.has_scroll_offsets();
-        self.presented_working_scene = motion_active_before || !self.pending_damage.is_empty();
-        let active_scene: &SceneTransaction = if motion_active_before || !self.pending_damage.is_empty() {
+        let shapes_frame = self.motion.shapes_frames();
+        self.presented_working_scene = shapes_frame || !self.pending_damage.is_empty();
+        let active_scene: &SceneTransaction = if self.presented_working_scene {
             let working = match self.frame_scene.as_mut() {
                 Some(existing) => {
                     existing.copy_from(base_scene);
@@ -1579,7 +1580,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                 None => self.frame_scene.insert(base_scene.clone()),
             };
             self.pending_damage.apply_to(working);
-            if motion_active_before {
+            if shapes_frame {
                 let step = self.motion.apply_and_step(frame_start_ns, working);
                 if !working.full_redraw && !step.dirty_rects.is_empty() {
                     merge_motion_dirty_rects(working, self.scene_replaced, &self.pending_damage.dirty_rects, &step.dirty_rects);
