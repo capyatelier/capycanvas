@@ -1736,6 +1736,83 @@ fn web_phone_menu_footer_includes_fullscreen_with_view_menu_parity_and_native_ho
 }
 
 #[test]
+fn phone_menu_footer_places_capy_first_fullscreen_last_and_search_left_of_settings() {
+    let one_finger = UiAction::Phone {
+        action: PhoneAction::MenuOpen { page: crate::MenuPageId::OneFingerDrag, menu: None },
+    };
+    let swap = UiAction::Phone { action: PhoneAction::SwapSides };
+    let cmd = |command| UiAction::Invoke { command };
+
+    for platform in [Platform::Web, Platform::WebApple] {
+        let mut s = phone_session_for(platform, WorkspacePreset::Painter, [390, 844]);
+        let actions: Vec<_> = s
+            .phone_menu()
+            .expect("phone menu")
+            .strip
+            .into_iter()
+            .filter_map(|item| item.action)
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                cmd(CommandId::ZenMode),
+                cmd(CommandId::Gallery),
+                cmd(CommandId::SearchCommands),
+                cmd(CommandId::Settings),
+                one_finger.clone(),
+                swap.clone(),
+                cmd(CommandId::Fullscreen),
+            ],
+            "{platform:?} with gallery"
+        );
+
+        s.set_gallery_available(false);
+        let actions_no_gallery: Vec<_> = s
+            .phone_menu()
+            .expect("phone menu")
+            .strip
+            .into_iter()
+            .filter_map(|item| item.action)
+            .collect();
+        assert_eq!(
+            actions_no_gallery,
+            vec![
+                cmd(CommandId::ZenMode),
+                cmd(CommandId::SearchCommands),
+                cmd(CommandId::Settings),
+                one_finger.clone(),
+                swap.clone(),
+                cmd(CommandId::Fullscreen),
+            ],
+            "{platform:?} without gallery"
+        );
+    }
+
+    for platform in [Platform::Android, Platform::Ios, Platform::Gtk] {
+        let s = phone_session_for(platform, WorkspacePreset::Painter, [390, 844]);
+        let actions: Vec<_> = s
+            .phone_menu()
+            .expect("phone menu")
+            .strip
+            .into_iter()
+            .filter_map(|item| item.action)
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                cmd(CommandId::ZenMode),
+                cmd(CommandId::Gallery),
+                cmd(CommandId::SearchCommands),
+                cmd(CommandId::Settings),
+                one_finger.clone(),
+                swap.clone(),
+            ],
+            "{platform:?} without fullscreen"
+        );
+    }
+}
+
+#[test]
 fn system_bars_policy_covers_phone_orientations_zen_gallery_themes_and_non_phone_hosts() {
     use crate::SystemBars;
 

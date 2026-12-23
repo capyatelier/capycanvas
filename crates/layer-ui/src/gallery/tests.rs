@@ -684,9 +684,9 @@ fn gallery_command_and_bar_tiles_hide_when_host_has_no_gallery_backend() {
         .unwrap();
     phone_session.set_viewport([412.0, 891.0], [412, 891]).unwrap();
     let strip = |s: &crate::UiSession<_>| s.phone_menu().expect("phone menu").strip.into_iter().map(|item| item.action).collect::<Vec<_>>();
-    assert_eq!(strip(&phone_session)[..2], [Some(gallery_action.clone()), Some(UiAction::Invoke { command: CommandId::Settings })]);
+    assert_eq!(strip(&phone_session)[..2], [Some(UiAction::Invoke { command: CommandId::ZenMode }), Some(gallery_action.clone())]);
     let _ = phone_session.set_gallery_available(false);
-    assert_eq!(strip(&phone_session)[0], Some(UiAction::Invoke { command: CommandId::Settings }), "Capy's menu hides Gallery when unavailable");
+    assert_eq!(strip(&phone_session)[0], Some(UiAction::Invoke { command: CommandId::ZenMode }), "Capy's menu keeps Capy first and hides Gallery when unavailable");
     assert!(!strip(&phone_session).contains(&Some(gallery_action)));
 }
 

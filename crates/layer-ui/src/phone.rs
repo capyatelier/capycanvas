@@ -2421,10 +2421,12 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
                     ..crate::ContextMenuItem::command(command.label.to_string(), crate::UiAction::Invoke { command: id })
                 }
             });
-        let strip = commands
-            .chain(primary.sections.into_iter().flatten())
-            .map(|item| self.phone_strip_item(item))
-            .collect();
+        let strip = order_phone_menu_footer(
+            commands
+                .chain(primary.sections.into_iter().flatten())
+                .map(|item| self.phone_strip_item(item))
+                .collect(),
+        );
         Some(PhoneMenu {
             strip,
             list,
@@ -2499,6 +2501,31 @@ pub(crate) fn phone_menu_footer_commands(platform: crate::Platform) -> &'static 
     } else {
         &[crate::CommandId::Gallery, crate::CommandId::Settings]
     }
+}
+
+fn order_phone_menu_footer(mut strip: Vec<crate::ContextMenuItem>) -> Vec<crate::ContextMenuItem> {
+    let take_command = |items: &mut Vec<crate::ContextMenuItem>, command: crate::CommandId| {
+        let pos = items
+            .iter()
+            .position(|item| item.action == Some(crate::UiAction::Invoke { command }))?;
+        Some(items.remove(pos))
+    };
+    let capy = take_command(&mut strip, crate::CommandId::ZenMode);
+    let fullscreen = take_command(&mut strip, crate::CommandId::Fullscreen);
+    if let Some(search) = take_command(&mut strip, crate::CommandId::SearchCommands) {
+        let pos = strip
+            .iter()
+            .position(|item| item.action == Some(crate::UiAction::Invoke { command: crate::CommandId::Settings }))
+            .unwrap_or(strip.len());
+        strip.insert(pos, search);
+    }
+    if let Some(capy) = capy {
+        strip.insert(0, capy);
+    }
+    if let Some(fullscreen) = fullscreen {
+        strip.push(fullscreen);
+    }
+    strip
 }
 
 fn px_to_logical_min(px: i32, scale: f64) -> f32 {

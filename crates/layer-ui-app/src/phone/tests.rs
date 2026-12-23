@@ -13174,3 +13174,42 @@ fn phone_medium_drawers_outside_the_brush_editor_keep_plain_medium_metrics() {
         assert!(crate::phone::phone_drawer_theme(&base) == base.for_drawer(Some(scale)), "dark={dark}: Medium phone drawer theme differs from for_drawer");
     }
 }
+
+#[test]
+fn phone_menu_footer_buttons_paint_capy_far_left_search_left_of_settings_and_fullscreen_far_right() {
+    for dark in [false, true] {
+        for (platform, has_fullscreen) in [(Platform::Web, true), (Platform::Android, false)] {
+            let mut h = PhoneHarness::new(platform, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+            h.dark = dark;
+            h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+            let _ = h.frame();
+            let view = h.snap.phone_menu.as_deref().expect("phone menu open");
+            let mut rects: Vec<(UiAction, ctk_scene::Rect)> = view
+                .strip
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    let action = item.action.clone().expect("strip action");
+                    let rect = h.menu_part_rect(PhoneMenuPart::Strip(idx)).expect("strip button rect");
+                    (action, rect)
+                })
+                .collect();
+            rects.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+            let ordered: Vec<UiAction> = rects.into_iter().map(|(a, _)| a).collect();
+            let mut expected = vec![
+                UiAction::Invoke { command: CommandId::ZenMode },
+                UiAction::Invoke { command: CommandId::Gallery },
+                UiAction::Invoke { command: CommandId::SearchCommands },
+                UiAction::Invoke { command: CommandId::Settings },
+                UiAction::Phone {
+                    action: PhoneAction::MenuOpen { page: layer_ui::MenuPageId::OneFingerDrag, menu: None },
+                },
+                UiAction::Phone { action: PhoneAction::SwapSides },
+            ];
+            if has_fullscreen {
+                expected.push(UiAction::Invoke { command: CommandId::Fullscreen });
+            }
+            assert_eq!(ordered, expected, "{platform:?} dark={dark}");
+        }
+    }
+}
