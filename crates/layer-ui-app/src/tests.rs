@@ -13714,7 +13714,7 @@ fn click_dialog(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], t);
     let mut actions: Vec<_> = down.into_ui_actions().collect();
     actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, [1200.0, 900.0], t + 1).into_ui_actions());
-    for action in actions { session.dispatch(action).unwrap(); }
+    for action in actions { session.dispatch_user_action(action).unwrap(); }
     *snap = snap_from(session, Some(snap), t);
     host.update_snapshot(snap.clone(), t);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), t);

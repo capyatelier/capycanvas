@@ -955,7 +955,7 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
                 edit(&texture.tiles.get(index)?.action)
             }
         }
-        (B::PenHeading(pen), T::Activate) => action(BrushSettingsAction::TogglePenInput { input: pen }),
+        (B::PenHeading(pen), T::Activate) => scoped(BrushSettingsAction::TogglePenInput { input: pen }),
         (B::PenAmount(id), T::Toggle(_)) => edit(&view.pen.active.iter().flat_map(|input| &input.bindings).find(|binding| binding.dynamic_id == id)?.remove),
         (B::PenAdd(pen), _) => {
             let input = pen_input(view, pen)?;
