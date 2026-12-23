@@ -11897,3 +11897,30 @@ fn insert_tools_preview_draws_every_grid_tile_with_the_grid_glyph() {
         }
     }
 }
+
+#[test]
+fn insert_tools_rows_space_the_icon_equally_from_the_row_edge_and_the_label() {
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
+        let built = h.frame();
+        let label = h.snap.tool_picker.as_deref().unwrap().choices[0].label.clone();
+        let layout = h.host.latest_layout();
+        let row = layout.hits.iter().find_map(|(rect, hit)| {
+            (layout.parts.form_part(*hit) == Some(FormPart { item: DialogItem::ToolChoices, target: FormTarget::Option(0) })).then_some(*rect)
+        }).expect("first tool row");
+        let inside = |r: &ctk_scene::Rect| r.x >= row.x && r.y >= row.y && r.max_y() <= row.max_y() + 0.5;
+        let icon = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::Icon { rect, .. } if inside(rect) && rect.x < row.x + row.width * 0.5 => Some(*rect),
+            _ => None,
+        }).expect("row icon");
+        let text = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() == label && inside(&run.rect) => Some(run.rect),
+            _ => None,
+        }).expect("row label");
+        let (before, after) = (icon.x - row.x, text.x - icon.max_x());
+        assert!((before - after).abs() <= 0.5, "{viewport:?} row {row:?} icon {icon:?} label {text:?}: {before} before vs {after} after");
+    }
+}

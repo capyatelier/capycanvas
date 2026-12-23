@@ -2740,7 +2740,7 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
     if let Some(icon) = entry.icon {
         let icon_ink = if entry.warning { theme.palette.warning } else { ink };
         ctx.declare(Rect::new(x, cell.y + (cell.height - size) * 0.5, size, size)).icon_id(ctk_scene::IconId::intern(icon), icon_ink, Some(size)).finish();
-        x += size + m.gap;
+        x += size + if boxed.is_some() { pad } else { m.gap };
     }
     if let Some(swatch) = entry.swatch {
         let size = m.control - m.gap * 2.0;
@@ -3578,6 +3578,54 @@ mod tests {
         assert_eq!((layout.slots[4].area.x, layout.slots[4].area.width), (0.0, 400.0), "a choice list fills its card");
         assert!(layout.slots[4].area.height >= f.row_height * 3.0, "each choice is an action row: {:?}", layout.slots[4]);
         assert!(layout.slots[2].area.height >= f.row_height * 2.0, "each check is an action row: {:?}", layout.slots[2]);
+    }
+
+    #[test]
+    fn boxed_icon_rows_space_the_icon_like_the_row_edge_and_plain_rows_keep_the_control_gap() {
+        use ctk_scene::DrawCmd;
+        let theme = CapyTheme::light_default();
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        struct Probe<'a>(&'a CapyTheme, &'a layer_ui::Localizer, FormStyle, f32);
+        impl Component for Probe<'_> {
+            type Key = u8;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            type Target = LocalHit;
+            type Msg = ();
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
+                let entry = |label| FormEntry { label, detail: "", icon: Some("tool-brush"), swatch: None, image: None, image_key: None, mask: false, selected: false, enabled: true, marked: false, warning: false };
+                let card = FormBlock::Row(FormRow { id: 3, label: "", description: "", control: FormControl::Card(entry("Carded")), enabled: true });
+                let form = Form { blocks: vec![FormBlock::Checks { id: 1u8, entries: vec![entry("Checked")] }, FormBlock::Break, FormBlock::Choices { id: 2, entries: vec![entry("Chosen")] }, FormBlock::Break, card] };
+                let mount = out.mount_id(&1).unwrap();
+                let mut bind = |part: FormPart<u8>, _: &str| (LocalHit::probe(mount, hash_key(part)), NodeId(hash_key(part) | 1));
+                let mut thumb = |_: &mut PaintCtx<'_, LocalHit, u8>, _: FormPart<u8>, _: Rect, _: f32| TransformId::ROOT;
+                let rect = Rect::new(0.0, 0.0, self.3, 600.0);
+                form.paint(out, self.0, rect, self.2, &mut FormBinding {
+                    owner: 1u8, parent: NodeId(1), clip: rect, bind: &mut bind, thumb: &mut thumb, rows: None, strip: None, loc: self.1, missing_images: None, top_fade: false,
+                });
+            }
+        }
+        let gaps = |style, width| {
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            comps.push(Probe(&theme, &loc, style, width));
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+            comps.build_scene(&(), [800.0, 600.0], 1.0, &mut assembly.splice_target());
+            let commands = &assembly.list.commands;
+            let icons: Vec<Rect> = commands.iter().filter_map(|cmd| match cmd { DrawCmd::Icon { rect, .. } => Some(*rect), _ => None }).collect();
+            ["Checked", "Chosen", "Carded"].map(|label| {
+                let text = commands.iter().find_map(|cmd| match cmd { DrawCmd::TextRun(run) if run.text.as_ref() == label => Some(run.rect), _ => None }).expect("row label");
+                let icon = icons.iter().rfind(|icon| icon.y < text.max_y() && icon.max_y() > text.y && icon.max_x() <= text.x).expect("row icon");
+                text.x - icon.max_x()
+            })
+        };
+        let f = theme.metrics.form;
+        for (name, style, width) in [("tool picker and Toolbars sheet", FormStyle::Sheet, 400.0), ("Preferences", FormStyle::Preferences, 567.0)] {
+            assert_eq!(gaps(style, width), [f.row_pad[0]; 3], "{name} boxed rows put the row's leading pad after the icon");
+        }
+        for (name, style) in [("Compact", FormStyle::Compact), ("brush editor", FormStyle::BrushColumn)] {
+            assert_eq!(gaps(style, 400.0)[..2], [theme.metrics.spacing.sm; 2], "{name} plain list rows keep the control gap after the icon");
+        }
     }
 
     #[test]
