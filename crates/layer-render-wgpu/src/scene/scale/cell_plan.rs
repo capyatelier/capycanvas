@@ -5,35 +5,39 @@ use graph::Expression;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Resolution { Level, Native, Display }
 
-pub(super) fn resolution(scene: SceneView<'_>, chain: &[OccurrenceHandle], level: i32, at_rest: bool) -> Resolution {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Detail { Gesture, Rest, Distant }
+
+pub(super) fn resolution(scene: SceneView<'_>, chain: &[OccurrenceHandle], level: i32, detail: Detail) -> Resolution {
     let program = |handle: &OccurrenceHandle| scene.effect(*handle).unwrap().program;
+    if detail == Detail::Distant && chain.iter().any(|handle| program(handle).image_boundary()) { return Resolution::Native; }
     if chain.iter().any(|handle| native_pointwise_alpha(program(handle))) && (level > 0 || !chain.iter().any(|handle| program(handle).fusion_boundary())) {
         return Resolution::Native;
     }
     if level <= 0 || !chain.iter().any(|handle| program(handle).resolution == layer_core::EffectResolution::Native) { return Resolution::Level; }
-    if at_rest { Resolution::Native } else { Resolution::Display }
+    if detail == Detail::Gesture { Resolution::Display } else { Resolution::Native }
 }
 
-fn chain_resolution(scene: SceneView<'_>, chain: &[(OccurrenceHandle, u64, u32)], level: i32, at_rest: bool) -> Resolution {
-    resolution(scene, &chain.iter().map(|(handle, ..)| *handle).collect::<Vec<_>>(), level, at_rest)
+fn chain_resolution(scene: SceneView<'_>, chain: &[(OccurrenceHandle, u64, u32)], level: i32, detail: Detail) -> Resolution {
+    resolution(scene, &chain.iter().map(|(handle, ..)| *handle).collect::<Vec<_>>(), level, detail)
 }
 
 #[derive(Default)]
 pub(super) struct Footprint { pub reduced: BTreeMap<SourceTarget, Vec<DocRect>>, pub native: BTreeMap<SourceTarget, Vec<DocRect>> }
 impl Footprint {
     pub(super) fn domains(&self) -> [BTreeSet<SourceTarget>; 2] { [self.reduced.keys().copied().collect(), self.native.keys().copied().collect()] }
-    pub(super) fn approximate(node: &Expression, scene: SceneView<'_>, level: i32, at_rest: bool) -> bool { Self::resolves(node, scene, level, at_rest, Resolution::Display) }
-    pub(super) fn captures(node: &Expression, scene: SceneView<'_>, level: i32, at_rest: bool) -> bool { Self::resolves(node, scene, level, at_rest, Resolution::Native) }
-    fn resolves(node: &Expression, scene: SceneView<'_>, level: i32, at_rest: bool, wanted: Resolution) -> bool {
-        node.descendants().any(|node| matches!(node, Expression::Effect { chain, .. } if chain_resolution(scene, chain, level, at_rest) == wanted))
+    pub(super) fn approximate(node: &Expression, scene: SceneView<'_>, level: i32, detail: Detail) -> bool { Self::resolves(node, scene, level, detail, Resolution::Display) }
+    pub(super) fn captures(node: &Expression, scene: SceneView<'_>, level: i32, detail: Detail) -> bool { Self::resolves(node, scene, level, detail, Resolution::Native) }
+    fn resolves(node: &Expression, scene: SceneView<'_>, level: i32, detail: Detail, wanted: Resolution) -> bool {
+        node.descendants().any(|node| matches!(node, Expression::Effect { chain, .. } if chain_resolution(scene, chain, level, detail) == wanted))
     }
-    pub(super) fn of(node: &Expression, scene: SceneView<'_>, region: impl Into<Damage>, extent: [u32; 2], level: i32, at_rest: bool) -> Self {
+    pub(super) fn of(node: &Expression, scene: SceneView<'_>, region: impl Into<Damage>, extent: [u32; 2], level: i32, detail: Detail) -> Self {
         let mut footprint = Self::default();
-        footprint.visit(node, scene, region.into().intersect(PixelRect::full(extent)).regions.into_iter().map(DocRect::from).collect(), extent, level, at_rest, false);
+        footprint.visit(node, scene, region.into().intersect(PixelRect::full(extent)).regions.into_iter().map(DocRect::from).collect(), extent, level, detail, false);
         footprint
     }
     #[expect(clippy::too_many_arguments, reason = "The walk carries the region, grid and domain of each node it visits")]
-    fn visit(&mut self, node: &Expression, scene: SceneView<'_>, region: Vec<DocRect>, extent: [u32; 2], level: i32, at_rest: bool, native: bool) {
+    fn visit(&mut self, node: &Expression, scene: SceneView<'_>, region: Vec<DocRect>, extent: [u32; 2], level: i32, detail: Detail, native: bool) {
         let mut pending = vec![(node, region, native)];
         while let Some((node, region, native)) = pending.pop() {
             if region.iter().all(|area| area.is_empty()) { continue; }
@@ -46,7 +50,7 @@ impl Footprint {
                 Expression::Opacity { input, .. } => pending.push((input, region, native)),
                 Expression::Combine { front, back, .. } => pending.extend([(back.as_ref(), region.clone(), native), (front, region, native)]),
                 Expression::Effect { input, chain, masks, .. } => {
-                    let captured = chain_resolution(scene, chain, level, at_rest) == Resolution::Native;
+                    let captured = chain_resolution(scene, chain, level, detail) == Resolution::Native;
                     let grid = if captured { 0 } else { level.max(0) as u32 };
                     let output: Vec<DocRect> = if captured { region.iter().map(|area| area.aligned(display_mips::doc_align(level))).collect() } else { region };
                     let spatial: Vec<_> = chain.iter().map(|(handle, ..)| scene.effect(*handle).unwrap()).filter(|effect| !effect.program.passes.is_empty()).collect();
@@ -156,16 +160,16 @@ mod tests {
         let mut doc = document_at([600, 400]);
         let crystallize = effect(&mut doc, "crystallize");
         let scene = doc.scene();
-        assert_eq!(resolution(scene, &[crystallize], 0, true), Resolution::Level);
-        assert_eq!(resolution(scene, &[crystallize], 0, false), Resolution::Level);
+        assert_eq!(resolution(scene, &[crystallize], 0, Detail::Rest), Resolution::Level);
+        assert_eq!(resolution(scene, &[crystallize], 0, Detail::Gesture), Resolution::Level);
         for level in [1, 3] {
-            assert_eq!(resolution(scene, &[crystallize], level, true), Resolution::Native);
-            assert_eq!(resolution(scene, &[crystallize], level, false), Resolution::Display);
+            assert_eq!(resolution(scene, &[crystallize], level, Detail::Rest), Resolution::Native);
+            assert_eq!(resolution(scene, &[crystallize], level, Detail::Gesture), Resolution::Display);
         }
         let node = root(&doc, 2);
-        assert!(!Footprint::approximate(&node, scene, 2, true));
-        assert!(Footprint::approximate(&node, scene, 2, false));
-        assert!(!Footprint::approximate(&node, scene, 0, false));
+        assert!(!Footprint::approximate(&node, scene, 2, Detail::Rest));
+        assert!(Footprint::approximate(&node, scene, 2, Detail::Gesture));
+        assert!(!Footprint::approximate(&node, scene, 0, Detail::Gesture));
     }
 
     #[test]
@@ -174,10 +178,10 @@ mod tests {
         let threshold = effect(&mut doc, "threshold");
         let blur = effect(&mut doc, "gaussian_blur");
         let scene = doc.scene();
-        for at_rest in [true, false] {
-            assert_eq!(resolution(scene, &[threshold], 0, at_rest), Resolution::Native);
-            assert_eq!(resolution(scene, &[threshold], 2, at_rest), Resolution::Native);
-            for level in [0, 2] { assert_eq!(resolution(scene, &[blur], level, at_rest), Resolution::Level); }
+        for detail in [Detail::Rest, Detail::Gesture] {
+            assert_eq!(resolution(scene, &[threshold], 0, detail), Resolution::Native);
+            assert_eq!(resolution(scene, &[threshold], 2, detail), Resolution::Native);
+            for level in [0, 2] { assert_eq!(resolution(scene, &[blur], level, detail), Resolution::Level); }
         }
         let mut imported = (*layer_core::bundled_effect_catalog().get("threshold").unwrap().program()).clone();
         imported.id = "imported_threshold".into();
@@ -185,8 +189,8 @@ mod tests {
         let handle = effect_occurrence(&mut doc, layer_core::EffectInstance::new(Arc::new(imported)), "imported");
         insert_occurrence(&mut doc, handle, 0);
         assert!(doc.scene().effect(handle).unwrap().program.fusion_boundary());
-        assert_eq!(resolution(doc.scene(), &[handle], 0, true), Resolution::Level);
-        assert_eq!(resolution(doc.scene(), &[handle], 1, true), Resolution::Native);
+        assert_eq!(resolution(doc.scene(), &[handle], 0, Detail::Rest), Resolution::Level);
+        assert_eq!(resolution(doc.scene(), &[handle], 1, Detail::Rest), Resolution::Native);
     }
 
     #[test]
@@ -201,13 +205,13 @@ mod tests {
         let native = crate::effects::damage_radius(scene.effect(crystallize).unwrap(), 0).unwrap();
         let reduced = crate::effects::damage_radius(scene.effect(crystallize).unwrap(), level).unwrap();
         assert!(native < reduced, "the level grid rounds each pass up by a level texel: {native} vs {reduced}");
-        let at_rest = Footprint::of(&node, scene, cell, extent, level as i32, true);
+        let at_rest = Footprint::of(&node, scene, cell, extent, level as i32, Detail::Rest);
         assert!(at_rest.reduced.is_empty());
         assert_eq!(bounds(&at_rest.native[&ink(&doc)]), DocRect::from(cell.expand(native, extent)));
-        let moving = Footprint::of(&node, scene, cell, extent, level as i32, false);
+        let moving = Footprint::of(&node, scene, cell, extent, level as i32, Detail::Gesture);
         assert!(moving.native.is_empty());
         assert_eq!(bounds(&moving.reduced[&ink(&doc)]), DocRect::from(cell.expand(reduced, extent)));
-        let full = Footprint::of(&node, scene, cell, extent, 0, true);
+        let full = Footprint::of(&node, scene, cell, extent, 0, Detail::Rest);
         assert_eq!(full.domains(), [BTreeSet::from([ink(&doc)]), BTreeSet::new()]);
         assert_eq!(bounds(&full.reduced[&ink(&doc)]), DocRect::from(cell.expand(native, extent)));
     }
@@ -228,7 +232,7 @@ mod tests {
             let ink = SourceTarget::Paint(doc.artwork.paint.iter().next().unwrap().0);
             let behind = doc.scene().source_target(backdrop).unwrap();
             let node = root(&doc, 1);
-            let domains = Footprint::of(&node, doc.scene(), PixelRect::full(extent), extent, 1, true).domains();
+            let domains = Footprint::of(&node, doc.scene(), PixelRect::full(extent), extent, 1, Detail::Rest).domains();
             (doc, threshold, [ink, behind, mask], domains)
         };
         let (_, _, [ink, behind, mask], attached) = build(layer_core::authored::Attachment::Effect);
@@ -239,8 +243,8 @@ mod tests {
         let source = Arc::new(Expression::Source { id: ink, frame: source_frame(None, scene, ink), extent: scene.target_extent(ink), outside: 0, pigment_only: false });
         let converted = Arc::new(Expression::Effect { input: source.clone(), chain: vec![(threshold, 0, 0)], masks: vec![None], radius: Some(0) });
         let both = Expression::Combine { front: converted, back: source, blend: layer_core::LayerBlend::Multiply as u32, flags: 0 };
-        assert_eq!(Footprint::of(&both, scene, PixelRect::full(extent), extent, 1, true).domains(), [BTreeSet::from([ink]), BTreeSet::from([ink])]);
-        assert_eq!(Footprint::of(&both, scene, PixelRect::full(extent), extent, 0, true).domains(), [BTreeSet::from([ink]), BTreeSet::from([ink])]);
+        assert_eq!(Footprint::of(&both, scene, PixelRect::full(extent), extent, 1, Detail::Rest).domains(), [BTreeSet::from([ink]), BTreeSet::from([ink])]);
+        assert_eq!(Footprint::of(&both, scene, PixelRect::full(extent), extent, 0, Detail::Rest).domains(), [BTreeSet::from([ink]), BTreeSet::from([ink])]);
     }
 
     #[test]
@@ -253,7 +257,7 @@ mod tests {
         program.passes = program.passes.iter().cloned().map(|pass| layer_core::EffectPass { sampling: layer_core::EffectSampling::Document, ..pass }).collect();
         let node = root(&doc, 1);
         assert_eq!(crate::effects::damage_radius(doc.scene().effect(handle).unwrap(), 1), None);
-        let footprint = Footprint::of(&node, doc.scene(), PixelRect::new(700, 300, 702, 302), extent, 1, true);
+        let footprint = Footprint::of(&node, doc.scene(), PixelRect::new(700, 300, 702, 302), extent, 1, Detail::Rest);
         assert_eq!(bounds(&footprint.reduced[&ink(&doc)]), DocRect::from(PixelRect::full(extent)));
     }
 
@@ -273,7 +277,7 @@ mod tests {
             for coordinate in pages::coordinates(plan.bounds, level) {
                 let cell = pages::bounds(coordinate, level, extent);
                 let node = root(&doc, level as u32);
-                let footprint = Footprint::of(&node, doc.scene(), cell, extent, level, true);
+                let footprint = Footprint::of(&node, doc.scene(), cell, extent, level, Detail::Rest);
                 let planned = declared(&doc, &footprint.reduced);
                 for write in writes(&planned).filter(|write| write.source == id) {
                     let page = level_texels(page_rect(write.coordinate), level as u32);
@@ -297,7 +301,7 @@ mod tests {
         insert_occurrence(&mut doc, upper, 0);
         let node = root(&doc, 1);
         let cell = PixelRect::new(0, 0, 512, 512);
-        let footprint = Footprint::of(&node, doc.scene(), cell, extent, 1, true);
+        let footprint = Footprint::of(&node, doc.scene(), cell, extent, 1, Detail::Rest);
         let planned = declared(&doc, &footprint.reduced);
         let upper = doc.scene().source_target(upper).unwrap();
         let absent = |id: SourceTarget, coordinate: [u32; 2]| id != upper || coordinate != [1, 0];
@@ -358,7 +362,7 @@ mod tests {
         let mut sheet = Worksheet { cells: 0, writes: Vec::new(), coordinates: BTreeSet::new() };
         for coordinate in pages::coordinates(plan.bounds, plan.level) {
             let cell = pages::bounds(coordinate, plan.level, plan.extent).intersect(plan.bounds);
-            let footprint = Footprint::of(&node, doc.scene(), cell, plan.extent, plan.level, true);
+            let footprint = Footprint::of(&node, doc.scene(), cell, plan.extent, plan.level, Detail::Rest);
             assert!(footprint.native.is_empty());
             sheet.cells += 1;
             let planned = declared(doc, &footprint.reduced);

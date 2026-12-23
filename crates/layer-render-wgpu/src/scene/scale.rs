@@ -292,6 +292,7 @@ pub(crate) struct Cache {
     overview: Option<Box<Cache>>,
     preparing: Vec<crate::frame_demand::UnitWait>,
     declaring: bool,
+    distant: bool,
     exact_tile: Option<Image>,
     graph: graph::Graph,
     transform: Option<layer_render::TransformPreview>,
@@ -861,7 +862,7 @@ impl Cache {
             _geometry_charge:r.scene_tiers.windows.charge(geometry.size()),
             geometry,
             layer_count: layers,
-            overview, preparing: Vec::new(), declaring: false, exact_tile: None,
+            overview, preparing: Vec::new(), declaring: false, distant: false, exact_tile: None,
             graph: Default::default(), transform: r.transform_preview.clone(), retired: None, previous: None, neighbour: None, standing: None, parked_scene: None, complete: false, samples_next: true, contact: false, gesture: None, stroked: None, presented: pages::Accuracy::Display, asked: None,
             streaming: Default::default(), pivot_waiting: None, pivot_refusal: None, reduction_wait: None, pivot_pending: false, pivot_edit: None, pointer: None, underived: Default::default(), unabsorbed: Default::default(), cohort: Default::default(),
             paired: Vec::new(), pairing: Default::default(), staged: Vec::new(),
@@ -890,7 +891,7 @@ impl Cache {
             })
     }
     pub fn native_preview_input(&self,packet:FramePacket<'_>,id:SourceTarget)->bool {
-        self.domains(packet,false)[1].contains(&id)
+        self.domains(packet,self.detail_or(cell_plan::Detail::Gesture))[1].contains(&id)
     }
     pub fn preview_level(&self, r: &WgpuRasterizer, packet: FramePacket<'_>, id: SourceTarget, contribution:bool) -> u32 {
         if self.evaluation == Evaluation::Native || self.plan.level <= 0 || r.watercolor_style(id).is_some() { return 0; }
@@ -942,8 +943,8 @@ impl Cache {
             .map(|cache|cache.parent_interest(cache.plan.bounds)));
         windows.extend(self.streamed_interests(packet.view));
         for cache in std::iter::once(self).chain(self.overview.as_deref()) {
-            let [reduced,_]=cache.domains(packet,cache.at_rest(r,packet));
-            let input=input_plan(cache.plan,packet.scene,Some(cache.graph.objects()));
+            let [reduced,_]=cache.domains(packet,cache.detail(r,packet));
+            let input=cache.input_plan(packet.scene);
             for (_,id) in targets(r,packet).filter(|(_,id)|reduced.contains(id) && sources.entries.contains_key(id)
                 && !fine_source(cache.evaluation,r.transform_preview.as_ref(),*id) && !r.transforms.as_ref().is_some_and(|t|t.display_source(*id))) {
                 let plan=source_plan(input,source_frame(Some(sources),packet.scene,id),packet.scene.target_extent(id),r.moving_layer==packet.scene.source_owner(id),0);
@@ -952,11 +953,16 @@ impl Cache {
         }
     }
 
+    fn input_plan(&self, scene: SceneView<'_>) -> display_mips::Plan {
+        if self.distant { self.plan } else { input_plan(self.plan, scene, Some(self.graph.objects())) }
+    }
     fn prepare_root(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, sources: &Sources, held: bool) -> Result<(), GpuRasterError> {
+        let reach = input_plan(self.plan, packet.scene, Some(self.graph.objects())).size;
+        self.distant = reach.into_iter().any(|side| side > r.device.limits().max_texture_dimension_2d);
         self.color=r.document_color();
         self.precision=r.display_precision(packet.scene);
         let plan = if self.evaluation == Evaluation::Native { display_mips::Plan::window(self.plan.extent, 0, self.plan.bounds) }
-            else { input_plan(self.plan, packet.scene,Some(self.graph.objects())) };
+            else { self.input_plan(packet.scene) };
         let shown=self.graph.content.iter().cloned().chain(self.pivot_halves()).collect::<Vec<_>>();
         self.graph.prepare(r, packet, sources, plan, held)?;
         for expression in shown.iter().filter(|expression|!self.shows(expression)) {self.pages.lock().unwrap().set_optional_content(expression);}
@@ -1365,7 +1371,7 @@ impl Cache {
             composed=done.into_iter().map(|(region,_)|region).collect();
         } else if !composes.is_empty() || !copies.is_empty() || !halves.is_empty() || self.graph.prepared.is_some() || transition {
             let root = self.graph.root.clone().expect("prepared composition graph");
-            let input = input_plan(self.plan, packet.scene,Some(self.graph.objects()));
+            let input = self.input_plan(packet.scene);
             let tiled = use_tiles(r, self.plan, packet, Some(scene)) && !(self.plan.level > 0 && self.graph.fused_transform(r, &root));
             let view=work_view(packet,0);
             composes.sort_by_cached_key(|region|(!budget.required(class(*region)),!self.streaming(*region).is_ok_and(|streaming|streaming),centre_distance(view,*region)));
@@ -1379,7 +1385,7 @@ impl Cache {
             let preview=matches!(destination,Destination::Preview);
             let settles=refinement::exact_at_view_level(packet.scene,self.plan.level);
             let content=self.graph.content.clone().unwrap_or_else(||root.clone());
-            let at_rest=self.at_rest(r,packet);
+            let detail=self.detail(r,packet);
             let mut staged=None;
             let mut accepted=Vec::new();
             let (mut producing,mut closed)=(None,None::<crate::residency::Blocked>);
@@ -1397,7 +1403,7 @@ impl Cache {
                         if budget.source_pages(class(region))==0 {blocks.push((region,None));continue;}
                     }
                     let node=if settles && self.pivot_missing(region) {content.clone()}else {root.clone()};
-                    if !streaming && cell_plan::Footprint::captures(&node,packet.scene,self.plan.level,at_rest) {
+                    if !streaming && cell_plan::Footprint::captures(&node,packet.scene,self.plan.level,detail) {
                         staged=Some(region);
                         match self.prepare_native(scene,r,packet,encoder,region,input) {
                             Err(error@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished))=>{blocks.push((region,waiting_on(scene,r,declarations,&error)));continue;},
@@ -1444,7 +1450,7 @@ impl Cache {
             let mut sleeping=Vec::new();
             let mut accepted=accepted.into_iter();
             for (region,handle,mut sources,evaluated,node) in accepted.by_ref() {
-                if cell_plan::Footprint::captures(&node,packet.scene,self.plan.level,at_rest) && staged.replace(region)!=Some(region)
+                if cell_plan::Footprint::captures(&node,packet.scene,self.plan.level,detail) && staged.replace(region)!=Some(region)
                     && let Err(error) = self.prepare_native(scene,r,packet,encoder,region,input) {
                         if matches!(error,GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished) {
                             blocks.push((region,waiting_on(scene,r,declarations,&error)));
@@ -1615,9 +1621,9 @@ impl Cache {
         let mut built=HalfUnits::default();
         let Some(root)=self.graph.root.clone() else {return Ok(built);};
         let declarations=self.declarations();
-        let input=input_plan(self.plan,packet.scene,Some(self.graph.objects()));
+        let input=self.input_plan(packet.scene);
         let tiled=use_tiles(r,self.plan,packet,Some(scene)) && !(self.plan.level>0 && self.graph.fused_transform(r,&root));
-        let at_rest=self.at_rest(r,packet);
+        let detail=self.detail(r,packet);
         let mut regions=regions;
         regions.sort_by_cached_key(|region|!self.streaming(*region).is_ok_and(|streaming|streaming));
         let (mut producing,mut closed,mut touched)=(None,None::<crate::residency::Blocked>,false);
@@ -1642,7 +1648,7 @@ impl Cache {
                 self.pages.lock().unwrap().touch_siblings(&siblings,self.required_input_level(),class,halves.iter().all(|half|self.shows(half)));
                 touched=true;
             }
-            if !streaming && missing.iter().any(|half|cell_plan::Footprint::captures(half,packet.scene,self.plan.level,at_rest)) {
+            if !streaming && missing.iter().any(|half|cell_plan::Footprint::captures(half,packet.scene,self.plan.level,detail)) {
                 match self.prepare_native(scene,r,packet,encoder,region,input) {
                     Err(error@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished))=>{built.blocks.push((region,waiting_on(scene,r,declarations,&error)));continue;},
                     Err(GpuRasterError::SourceWorkingSetExceeded)=>{built.refusals.push((region,outgrown(r,class),allowance));continue;},

@@ -749,7 +749,7 @@ fn accepted_native_inputs_reuse_their_existing_normalization_workspace() {
     let mut cache=Cache::new(&r,Request {plan:display_mips::Plan::at(extent,0),evaluation:Evaluation::Native},doc.scene().order().len());
     crate::scene::scale::tests::prepare_fixture_frame(&r,frame(&doc,0),&scene);
     let mut commands=RegionRecords::new(&r);commands.begin();cache.prepare_graph(&r,frame(&doc,0),&scene).unwrap();
-    let root=cache.graph.root.as_ref().unwrap().clone();assert!(super::cell_plan::Footprint::captures(&root,doc.scene(),0,true));
+    let root=cache.graph.root.as_ref().unwrap().clone();assert!(super::cell_plan::Footprint::captures(&root,doc.scene(),0,super::cell_plan::Detail::Rest));
     let region=PixelRect::full(extent);let key=cache.page_key(root,region);
     let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
     let requests=cache.region_sources(&scene,&r,frame(&doc,0),region,true);

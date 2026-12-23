@@ -60,7 +60,7 @@ impl Evaluator<'_> {
     ) -> Result<Result<Value, Box<PendingEffect>>, GpuRasterError> {
         let handles: Vec<_> = chain.iter().map(|(handle, _, _)| *handle).collect();
         let effect = self.packet.scene.effect(handles[0]).unwrap();
-        if super::cell_plan::resolution(self.packet.scene, &handles, self.cache.plan.level, self.cache.at_rest(self.r, self.packet)) == super::cell_plan::Resolution::Native {
+        if super::cell_plan::resolution(self.packet.scene, &handles, self.cache.plan.level, self.cache.detail(self.r, self.packet)) == super::cell_plan::Resolution::Native {
             return self.native_effect(&handles, output).map(Ok);
         }
         let boundary = !effect.program.passes.is_empty();

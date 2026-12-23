@@ -1,4 +1,5 @@
 use super::*;
+use super::cell_plan::Detail;
 use crate::frame_demand::Allowance;
 
 pub(super) fn objects_or_vectors(scene: SceneView<'_>) -> bool {
@@ -97,12 +98,15 @@ impl Cache {
             .then(||asleep(self.reduction_wait.as_ref(),r))
     }
 
-    pub(super) fn at_rest(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->bool {self.gesture.is_none() && packet.dab_batches.is_empty() && refining(r)}
-    pub(super) fn approximates(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->bool {
-        self.graph.root.as_ref().is_some_and(|root|super::cell_plan::Footprint::approximate(root,packet.scene,self.plan.level,self.at_rest(r,packet)))
+    pub(super) fn detail(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->Detail {
+        self.detail_or(if self.gesture.is_none() && packet.dab_batches.is_empty() && refining(r) {Detail::Rest}else {Detail::Gesture})
     }
-    pub(super) fn domains(&self,packet:FramePacket<'_>,at_rest:bool)->[BTreeSet<SourceTarget>;2] {
-        self.graph.root.as_ref().map(|root|super::cell_plan::Footprint::of(root,packet.scene,self.plan.bounds,self.plan.extent,self.plan.level,at_rest).domains()).unwrap_or_default()
+    pub(super) fn detail_or(&self,detail:Detail)->Detail {if self.distant {Detail::Distant}else {detail}}
+    pub(super) fn approximates(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->bool {
+        self.graph.root.as_ref().is_some_and(|root|super::cell_plan::Footprint::approximate(root,packet.scene,self.plan.level,self.detail(r,packet)))
+    }
+    pub(super) fn domains(&self,packet:FramePacket<'_>,detail:Detail)->[BTreeSet<SourceTarget>;2] {
+        self.graph.root.as_ref().map(|root|super::cell_plan::Footprint::of(root,packet.scene,self.plan.bounds,self.plan.extent,self.plan.level,detail).domains()).unwrap_or_default()
     }
     pub(super) fn release_streaming(&mut self) {self.streaming=Streaming::default();}
     fn settles_at_view(&self)->bool {

@@ -381,7 +381,7 @@ impl Cache {
         let tier=self.pages.lock().unwrap().tier();
         let scope=self.stroke_scope(r,packet,&[],None);
         if scope.is_empty() || tier.used()>tier.limit() || r.transform_preview.is_some() || r.moving_layer.is_some() || refinement::objects_or_vectors(packet.scene)
-            || super::cell_plan::Footprint::captures(&root,packet.scene,self.plan.level,false)
+            || super::cell_plan::Footprint::captures(&root,packet.scene,self.plan.level,self.detail_or(super::cell_plan::Detail::Gesture))
             || packet.scene.order().iter().any(|handle|packet.scene.effect(*handle).is_some_and(|effect|effect.animated())) {return Ok(());}
         let (Some(window),Some(frame))=(self.pixels.root().map(|image|image.texture.clone()),self.pages.lock().unwrap().expected().cloned()) else {return Ok(());};
         let preview_level=std::sync::OnceLock::new();
@@ -560,7 +560,7 @@ impl Cache {
                 pages.insert(key,page);
             }
         }
-        let input=input_plan(self.plan,packet.scene,Some(self.graph.objects()));
+        let input=self.input_plan(packet.scene);
         let mut cells=Vec::new();
         for cell in ready {
             let unit=unit_plan(input,packet.scene,cell,tiled,Some(self.graph.objects()));
@@ -806,7 +806,7 @@ impl Cache {
                 r.telemetry.phase_end(8, encoder);
                 result?;
             }
-            let input=input_plan(self.plan,packet.scene,Some(self.graph.objects()));
+            let input=self.input_plan(packet.scene);
             let mut units=Vec::new();let mut composed=Vec::new();let mut blocked=Vec::new();let mut fresh=Vec::new();
             for (region,(drawn,lag)) in composes.into_iter().zip(shown) {
                 let start=scene.jobs.len();let mut unit=Unit::default();

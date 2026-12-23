@@ -216,11 +216,11 @@ impl Cache {
         #[cfg(test)]
         crate::test_support::PassCounts { footprint_builds: 1, ..Default::default() }.record();
         let root=self.graph.root.as_ref().unwrap();
-        let (level,extent,at_rest)=(self.plan.level,self.plan.extent,self.at_rest(r,packet));
-        let input=input_plan(self.plan,packet.scene,Some(self.graph.objects()));
+        let (level,extent,detail)=(self.plan.level,self.plan.extent,self.detail(r,packet));
+        let input=self.input_plan(packet.scene);
         let unit=unit_plan(input,packet.scene,region,tiled,Some(self.graph.objects()));
         let read=(unit!=input).then_some(unit.doc_bounds);
-        let whole=cell_plan::Footprint::of(root,packet.scene,region,extent,level,at_rest).reduced;
+        let whole=cell_plan::Footprint::of(root,packet.scene,region,extent,level,detail).reduced;
         let inside:BTreeSet<SourceTarget>=self.pivot_half_nodes().into_iter().flatten().flat_map(|node|node.reads().0).collect();
         let partial=(!inside.is_empty() && !halves_ready).then(|| {
             let (mut keys,required_input_level)=(self.pivot_half_keys(),self.required_input_level());
@@ -234,7 +234,7 @@ impl Cache {
                     (!held).then_some(clipped)
                 }).collect()
             };
-            (!open.is_empty()).then(||cell_plan::Footprint::of(root,packet.scene,Damage::from_regions(open),extent,level,at_rest).reduced)
+            (!open.is_empty()).then(||cell_plan::Footprint::of(root,packet.scene,Damage::from_regions(open),extent,level,detail).reduced)
         }).flatten();
         targets(r,packet).filter(|(_,id)|whole.contains_key(id))
             .filter_map(|(handle,id)| {
@@ -266,7 +266,7 @@ impl Cache {
         requests:&[(SourceTarget,SourceRequest)],retained:u64,tiled:bool,roots:&[graph::Node],target:Root,preview:bool,class:Class,objects:Class,allowance:crate::frame_demand::Allowance,closed:Option<&crate::residency::Blocked>,encoder:&mut submission::CommandEncoder,
     )->Result<Result<pages::Accepted,Option<crate::residency::Blocked>>,GpuRasterError> {
         let interest=self.parent_interest(region);
-        let selection=Selection {roots:roots.to_vec(),target,at_rest:self.at_rest(r,packet)};
+        let selection=Selection {roots:roots.to_vec(),target,detail:self.detail(r,packet)};
         {
             let mut store=self.pages.lock().unwrap();
             if let Some(held)=store.streaming(&interest)? {
@@ -276,7 +276,7 @@ impl Cache {
             }
         }
         let root=self.graph.root.clone().unwrap();
-        let input=unit_plan(input_plan(self.plan,packet.scene,Some(self.graph.objects())),packet.scene,region,tiled,Some(self.graph.objects()));
+        let input=unit_plan(self.input_plan(packet.scene),packet.scene,region,tiled,Some(self.graph.objects()));
         let expected=scene.scale_pages.lock().unwrap().expected().cloned().ok_or(GpuRasterError::Invariant("signature frame is missing or inconsistent"))?;
         let native=match self.declare_unit(scene,r,packet,expected,region,input,tiled,preview,retained,class,encoder,
             |compositor|roots.iter().try_for_each(|root|compositor.evaluate_root(root,Root::Store).map(drop))) {
@@ -706,7 +706,7 @@ pub(super) struct SourceWrite {id:SourceTarget,plan:display_mips::Plan,coordinat
 struct Step {page:[u32;2],writes:Vec<SourceWrite>,native:super::super::sources::Inputs,pins:Vec<crate::scene::sources::Lease>,acquired:Option<crate::scene::sources::AcceptedInputs>,bytes:u64}
 pub(super) enum Streamed {Complete,Waiting(Option<crate::frame_demand::UnitWait>),Refused(crate::residency::Blocked)}
 #[derive(Clone,PartialEq)]
-pub(super) struct Selection {roots:Vec<graph::Node>,target:Root,at_rest:bool}
+pub(super) struct Selection {roots:Vec<graph::Node>,target:Root,detail:cell_plan::Detail}
 #[derive(Default)]
 pub(super) struct Stream {steps:std::collections::VecDeque<Step>,workspace:Option<crate::residency::Reservation>,cohort:crate::scene::sources::Cohort,class:Option<Class>,selection:Option<Selection>}
 impl Stream {

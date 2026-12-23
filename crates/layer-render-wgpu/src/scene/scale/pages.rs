@@ -231,8 +231,8 @@ impl Cache {
         let root=self.graph.root.as_ref().unwrap();
         if self.plan.level>0 {
             assert!(self.evaluation!=Evaluation::Native,"native capture belongs to the effect node, not the reduced root");
-            assert!(cell_plan::Footprint::captures(root,scene,self.plan.level,true));
-            let scope=cell_plan::Footprint::of(root,scene,self.plan.bounds,self.plan.extent,self.plan.level,true);
+            assert!(cell_plan::Footprint::captures(root,scene,self.plan.level,cell_plan::Detail::Rest));
+            let scope=cell_plan::Footprint::of(root,scene,self.plan.bounds,self.plan.extent,self.plan.level,cell_plan::Detail::Rest);
             assert!(!scope.native.is_empty(),"the effect requests its input on the native grid");
         } else {
             assert_eq!(self.required_input_level(),0,"the effect's output grid is already native");

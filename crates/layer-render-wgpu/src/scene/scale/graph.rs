@@ -640,7 +640,7 @@ impl Evaluator<'_> {
         Ok(value)
     }
 
-    fn approximates(&self,node:&Node)->bool {super::cell_plan::Footprint::approximate(node,self.packet.scene,self.cache.plan.level,self.cache.at_rest(self.r,self.packet))}
+    fn approximates(&self,node:&Node)->bool {super::cell_plan::Footprint::approximate(node,self.packet.scene,self.cache.plan.level,self.cache.detail(self.r,self.packet))}
     fn repaints(&mut self,node:&Node,owner:OccurrenceHandle,output:&Target)->bool {
         let region=self.region.in_frame(self.cache.plan.extent);
         let key=self.cache.page_key(node.clone(),region);
