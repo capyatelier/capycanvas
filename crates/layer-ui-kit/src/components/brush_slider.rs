@@ -1341,7 +1341,7 @@ pub fn paint_brush_slider_preview<T, O>(
     );
     let fitted = spec.control.slider().is_some_and(|b| b != ToolbarNumericBinding::BrushSize);
 
-    let place_bounds = spec.free_rect.filter(|r| !r.is_empty()).unwrap_or(spec.viewport);
+    let place_bounds = spec.free_rect.filter(|r| !r.is_empty()).map(|r| r.expand(8.0)).unwrap_or(spec.viewport);
     let (direction, popup_bounds) = toolbar_slider_preview_placement(
         rect_to_bounds(spec.handle_rect),
         rect_to_bounds(spec.strip_rect),

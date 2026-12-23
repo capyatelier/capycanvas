@@ -10592,3 +10592,51 @@ fn steer37_phone_rollback_on_all_interruptions_and_android_back_zone_follows_opt
     assert!(!h.host.has_pointer_capture(), "rotation mid-drag releases capture");
     assert!((h.snap.brush.brush.diameter - 32.0).abs() < 1e-2, "rotation mid-drag rolls back to 32.0 (got {})", h.snap.brush.brush.diameter);
 }
+
+#[test]
+fn steer37_landscape_preview_card_clears_sibling_rail_and_tapping_sibling_knob_switches_rail() {
+    for (swapped, outer_idx, inner_idx) in [(false, 1usize, 0usize), (true, 0usize, 1usize)] {
+        let mut h = PhoneHarness::new(Platform::Android, [869.0, 411.0], 1.0, WorkspacePreset::Painter);
+        if swapped {
+            h.apply([UiAction::Phone { action: PhoneAction::SwapSides }]);
+        }
+        let layout = h.layout();
+        assert!(layout.landscape && layout.swapped == swapped);
+        let outer_knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(outer_idx)).expect("outer knob"));
+        let inner_knob = PhoneHarness::center(h.part_rect(PhonePart::Slider(inner_idx)).expect("inner knob"));
+        let inner_active = layer_ui_kit::bounds_to_rect(layout.slider_active_rect(inner_idx));
+
+        let d1: Vec<_> = h.touch(71, PointerPhase::Down, outer_knob, 2).into_ui_actions().collect();
+        let u1: Vec<_> = h.touch(71, PointerPhase::Up, outer_knob, 16).into_ui_actions().collect();
+        h.apply(d1.into_iter().chain(u1));
+        let outer_scene = h.frame();
+        assert!(outer_scene.panels.requested_toolbar_stamp, "swapped={swapped}: outer rail tap opens preview");
+        let outer_receipt = outer_scene.scene.hit_regions.1.expect("outer rail preview transient");
+        assert!(
+            outer_receipt.bounds.rect.intersect(inner_active).is_empty(),
+            "swapped={swapped}: outer preview card {:?} must not intersect sibling active rail {inner_active:?}",
+            outer_receipt.bounds.rect,
+        );
+        assert!(
+            !outer_receipt.contains(inner_knob, outer_scene.scene.hit_regions.corner_curve()),
+            "swapped={swapped}: sibling knob {inner_knob:?} must lie outside outer preview transient {:?}",
+            outer_receipt.bounds.rect,
+        );
+
+        let d2: Vec<_> = h.touch(72, PointerPhase::Down, inner_knob, 2).into_ui_actions().collect();
+        let u2: Vec<_> = h.touch(72, PointerPhase::Up, inner_knob, 16).into_ui_actions().collect();
+        h.apply(d2.into_iter().chain(u2));
+        let inner_scene = h.frame();
+        let inner_receipt = inner_scene.scene.hit_regions.1.expect("inner rail preview transient");
+        assert_ne!(
+            inner_receipt.generation,
+            outer_receipt.generation,
+            "swapped={swapped}: tapping sibling knob while outer preview is open must switch to sibling rail",
+        );
+        assert!(
+            inner_receipt.opener.contains(inner_knob),
+            "swapped={swapped}: switched preview opener {:?} must belong to sibling knob {inner_knob:?}",
+            inner_receipt.opener,
+        );
+    }
+}

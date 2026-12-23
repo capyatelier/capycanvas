@@ -135,6 +135,24 @@ pub fn phone_slider_preview_free_rect(layout: &PhoneLayout) -> Rect {
         }
     }
 
+    let rails = [layout.size, layout.strength, layout.size_active, layout.strength_active]
+        .into_iter()
+        .map(bounds_to_rect)
+        .filter(|r| !r.is_empty());
+    match layout.slider_edge {
+        Edge::Right => {
+            if let Some(min_x) = rails.map(|r| r.x).reduce(f32::min) {
+                right = right.min((min_x - PhoneLayout::SLIDER_EDGE_GAP).max(left));
+            }
+        }
+        Edge::Left => {
+            if let Some(max_x) = rails.map(|r| r.max_x()).reduce(f32::max) {
+                left = left.max((max_x + PhoneLayout::SLIDER_EDGE_GAP).min(right));
+            }
+        }
+        _ => {}
+    }
+
     let grid = bounds_to_rect(layout.grid);
     if !grid.is_empty() && !layout.hidden {
         if !layout.landscape {
@@ -1649,6 +1667,134 @@ mod tests {
                 let vp = Rect::from_size(viewport);
                 let expected = r0.expand(21.0).intersect(vp).union(r1.expand(21.0).intersect(vp));
                 assert_eq!(painted, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn landscape_slider_preview_clears_sibling_rail_on_both_edges_and_keeps_own_rail_offset() {
+        let theme = CapyTheme::dark_default();
+        let loc = Localizer::shared(UiLanguage::English);
+        let touch = ctk::PointerSource::Touch { id: 1 };
+        let mount_preview = |layout: &PhoneLayout, preview_index: usize| {
+            let size_rect = bounds_to_rect(layout.slider_active_rect(0));
+            let strength_rect = bounds_to_rect(layout.slider_active_rect(1));
+            let slider_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+            let content = PhoneSlidersContent {
+                layout,
+                entries: [
+                    Some(PhoneSliderMountEntry {
+                        binding: ToolbarNumericBinding::BrushSize,
+                        rect: size_rect,
+                        rest_rect: bounds_to_rect(layout.slider_rect(0)),
+                        fill: 0.5,
+                        value: 24.0,
+                        value_text: "24 px",
+                        title: "Size",
+                        bookmarks: &[],
+                        thumb_transform: TransformId::ROOT,
+                    }),
+                    Some(PhoneSliderMountEntry {
+                        binding: ToolbarNumericBinding::BrushStrength,
+                        rect: strength_rect,
+                        rest_rect: bounds_to_rect(layout.slider_rect(1)),
+                        fill: 0.5,
+                        value: 0.5,
+                        value_text: "50 %",
+                        title: "Strength",
+                        bookmarks: &[],
+                        thumb_transform: TransformId::ROOT,
+                    }),
+                ],
+                root_transform: TransformId::ROOT,
+                effect: EffectId::ROOT,
+                preview: Some(PhoneSliderPreviewMount {
+                    index: preview_index,
+                    generation: 1,
+                    show_bookmark: true,
+                    stamp_texture: None,
+                    localizer: &loc,
+                }),
+            };
+            let mut parts_out = None;
+            let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
+                parts_out = Some(mount_phone_sliders(ctx, 1, slider_mount, &theme, &content).0);
+            })));
+            let mut assembly = ctk::SceneAssembly::new(
+                ctk_scene::TransformTree::new(),
+                layout.viewport,
+                1.0,
+                0.0,
+                ctk_scene::CornerCurve::SQUIRCLE,
+            );
+            let mut target = assembly.splice_target();
+            comps.build_scene(&(), layout.viewport, 1.0, &mut target);
+            let card = assembly.list.commands.iter().find_map(|cmd| match *cmd {
+                DrawCmd::GlassPanel { rect, shape: ShapeKind::Superellipse, .. } => Some(rect),
+                _ => None,
+            }).expect("preview card superellipse");
+            (parts_out.unwrap(), assembly, card)
+        };
+
+        for swapped in [false, true] {
+            let layout = test_phone_layout([891.0, 412.0], swapped);
+            assert!(layout.landscape);
+            let rail_rects = [bounds_to_rect(layout.slider_active_rect(0)), bounds_to_rect(layout.slider_active_rect(1))];
+            assert!(!rail_rects[0].is_empty() && !rail_rects[1].is_empty());
+            let (active_layouts, _) = phone_slider_layouts(&layout, rail_rects, [0.5, 0.5]);
+
+            let free = phone_slider_preview_free_rect(&layout);
+            assert!(free.intersect(rail_rects[0]).is_empty(), "swapped={swapped}: free {free:?} must clear size rail {:?}", rail_rects[0]);
+            assert!(free.intersect(rail_rects[1]).is_empty(), "swapped={swapped}: free {free:?} must clear strength rail {:?}", rail_rects[1]);
+
+            for preview_index in [0usize, 1usize] {
+                let sibling = 1 - preview_index;
+                let (parts, assembly, card) = mount_preview(&layout, preview_index);
+
+                assert!(
+                    card.intersect(rail_rects[sibling]).is_empty(),
+                    "swapped={swapped} preview={preview_index}: card {card:?} must not intersect sibling rail {:?}",
+                    rail_rects[sibling],
+                );
+                assert!(
+                    card.intersect(active_layouts[sibling].touch_thumb_hit).is_empty(),
+                    "swapped={swapped} preview={preview_index}: card {card:?} must not intersect sibling thumb hit {:?}",
+                    active_layouts[sibling].touch_thumb_hit,
+                );
+                if swapped {
+                    let expected_x = rail_rects[1].max_x() + PhoneLayout::SLIDER_EDGE_GAP;
+                    assert!((card.x - expected_x).abs() < 0.5, "swapped=true preview={preview_index}: card.x {} != {expected_x}", card.x);
+                } else {
+                    let expected_max_x = rail_rects[0].x - PhoneLayout::SLIDER_EDGE_GAP;
+                    assert!((card.max_x() - expected_max_x).abs() < 0.5, "swapped=false preview={preview_index}: card.max_x() {} != {expected_max_x}", card.max_x());
+                }
+
+                let sibling_thumb = active_layouts[sibling].drawn_thumb;
+                let sibling_pt = [
+                    sibling_thumb.x + sibling_thumb.width * 0.5,
+                    sibling_thumb.y + sibling_thumb.height * 0.5,
+                ];
+                let hit = assembly.hits.hit_test_owned_for(sibling_pt, touch).expect("sibling thumb hit");
+                assert_eq!(
+                    parts.get(hit.2.local),
+                    Some(&PhonePart::Slider(sibling)),
+                    "swapped={swapped} preview={preview_index}: tapping sibling knob must hit sibling slider, not preview card",
+                );
+            }
+        }
+
+        for swapped in [false, true] {
+            let layout = test_phone_layout([390.0, 844.0], swapped);
+            assert!(!layout.landscape);
+            let size_rect = bounds_to_rect(layout.slider_active_rect(0));
+            let (_, _, card) = mount_preview(&layout, 0);
+            if swapped {
+                let expected_x = size_rect.max_x() + PhoneLayout::SLIDER_EDGE_GAP;
+                assert!((card.x - expected_x).abs() < 0.5, "portrait swapped=true card.x {} != {expected_x}", card.x);
+            } else {
+                let expected_max_x = size_rect.x - PhoneLayout::SLIDER_EDGE_GAP;
+                assert!((card.max_x() - expected_max_x).abs() < 0.5, "portrait swapped=false card.max_x() {} != {expected_max_x}", card.max_x());
             }
         }
     }
