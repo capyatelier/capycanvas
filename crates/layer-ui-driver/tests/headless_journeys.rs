@@ -7572,8 +7572,15 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
             },
         })
         .unwrap();
-        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
-        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::Create }).unwrap();
+        for action in [
+            layer_ui::NewDrawingAction::UsePaperColor,
+            layer_ui::NewDrawingAction::Paper,
+            layer_ui::NewDrawingAction::PickPaper { id: Some(layer_core::paper::NO_TEXTURE.into()) },
+            layer_ui::NewDrawingAction::UsePaper,
+            layer_ui::NewDrawingAction::Create,
+        ] {
+            app.dispatch(UiAction::NewDrawing { id: nd_id, action }).unwrap();
+        }
         headless.wait_ready(timeout).unwrap();
         app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
         let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
@@ -7988,8 +7995,15 @@ fn pen_press_while_a_drawing_opens_lands_the_stroke_and_leaves_its_glass_alone()
             },
         })
         .unwrap();
-        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
-        app.dispatch(UiAction::NewDrawing { id: nd_id, action: layer_ui::NewDrawingAction::Create }).unwrap();
+        for action in [
+            layer_ui::NewDrawingAction::UsePaperColor,
+            layer_ui::NewDrawingAction::Paper,
+            layer_ui::NewDrawingAction::PickPaper { id: Some(layer_core::paper::NO_TEXTURE.into()) },
+            layer_ui::NewDrawingAction::UsePaper,
+            layer_ui::NewDrawingAction::Create,
+        ] {
+            app.dispatch(UiAction::NewDrawing { id: nd_id, action }).unwrap();
+        }
         headless.wait_ready(timeout).unwrap();
         app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
         let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
