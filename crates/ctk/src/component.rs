@@ -1708,6 +1708,7 @@ impl<C: Component> Components<C> {
         }
         if self.focus.on_screen_keyboard() && resp.blurred().is_some_and(|node| self.focus.focused() == Some(node)) {
             let (moved, mut lost) = self.transition_focus(ctx, None, FocusModality::Programmatic);
+            self.focus.suppress_modal_refocus();
             lost.rebuild |= moved;
             lost.merge(resp.with_ime_changed());
             return lost;

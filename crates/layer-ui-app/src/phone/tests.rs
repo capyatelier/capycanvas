@@ -6122,9 +6122,8 @@ fn steer13e_portrait_zen_keeps_capy_button_and_icon_fixed_on_note10_and_iphone_s
 }
 
 #[test]
-fn phone_command_search_return_with_keyboard_open_zooms_around_unobstructed_center() {
-    use ctk::{EdgeInsets, KeyModifiers, KeyPress, WindowChromeState, WindowInsets};
-    use ctk::text_edit::KEYSYM_RETURN;
+fn phone_command_search_result_tap_with_keyboard_open_zooms_around_unobstructed_center() {
+    use ctk::{EdgeInsets, WindowChromeState, WindowInsets};
     use layer_ui::DeviceClass;
 
     let set_ios_chrome = |h: &mut PhoneHarness, keyboard_bottom: f32| {
@@ -6171,14 +6170,14 @@ fn phone_command_search_return_with_keyboard_open_zooms_around_unobstructed_cent
     h.apply(ime_out.into_ui_actions());
     assert_eq!(h.snap.command_search.as_ref().as_ref().unwrap().query, "Zoom in");
 
-    let ret = KeyPress {
-        keysym: KEYSYM_RETURN,
-        utf8: String::new(),
-        modifiers: KeyModifiers { primary_modifier: ctk::PrimaryModifier::Command, ..KeyModifiers::default() },
-    };
-    let run = h.host.key_event(&ret, h.now);
-    assert!(run.consumed);
-    h.apply(run.into_ui_actions());
+    let zoom_row = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        h.host.latest_layout().parts.with_overlay(*hit, |p| match p {
+            crate::overlays::OverlayPart::CommandSearchResult(id) if id.contains("zoom_in") => Some(*r),
+            _ => None,
+        }).flatten()
+    }).expect("Zoom in result row");
+    let run = h.tap(PhoneHarness::center(zoom_row));
+    h.apply(run);
     assert!(h.snap.command_search.is_none());
     assert_eq!(h.session.state().camera.work_area, expected_work_area);
     assert_eq!(h.session.state().camera.zoom, expected_zoom);
@@ -9239,12 +9238,18 @@ fn phone_curves_sheet_ignores_stale_search_keyboard_and_sizes_to_content() {
             let ime_out = h.host.ime_event(&ctk::ImeEvent { commit: Some("Curves".into()), ..Default::default() }, h.now);
             h.apply(ime_out.into_ui_actions());
             let _ = h.frame();
-            assert!(h.host.text_input_active(), "{name} dark={dark}: CommandSearch input must still have text focus before commit");
-            let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() };
-            let commit_acts: Vec<UiAction> = h.host.key_event(&enter, h.now).into_ui_actions().collect();
+            assert!(h.host.text_input_active(), "{name} dark={dark}: CommandSearch input must still have text focus before tapping result");
+            let curves_row = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                h.host.latest_layout().parts.with_overlay(*hit, |p| match p {
+                    crate::overlays::OverlayPart::CommandSearchResult(id)
+                        if id.contains("\"insert\"") && id.contains("\"effect\":\"curves\"") => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).expect("Curves result row");
+            let commit_acts = h.tap(PhoneHarness::center(curves_row));
             assert!(
-                commit_acts.iter().any(|a| matches!(a, UiAction::CommandSearch { action: CommandSearchAction::Commit { .. } | CommandSearchAction::Execute { .. } })),
-                "{name} dark={dark}: Return in CommandSearch must commit: {commit_acts:?}",
+                commit_acts.iter().any(|a| matches!(a, UiAction::CommandSearch { action: CommandSearchAction::Execute { .. } })),
+                "{name} dark={dark}: tapping Curves row must execute: {commit_acts:?}",
             );
             h.apply(commit_acts);
             let _ = h.frame();
@@ -13316,5 +13321,126 @@ fn phone_brush_tiles_raise_stroke_preview_while_desktop_and_tablet_draw_the_same
                 "{label_kind} dark={dark}: desktop/tablet brush preview must remain vertically centered: row={row:?} swatch={swatch:?}",
             );
         }
+    }
+}
+
+#[test]
+fn phone_command_search_return_searches_hides_keyboard_and_leaves_results_while_desktop_and_tablet_commit() {
+    use layer_ui::{CommandSearchAction, PhoneSheetKind};
+
+    let enter = KeyPress {
+        keysym: ctk::text_edit::KEYSYM_RETURN,
+        utf8: String::new(),
+        modifiers: KeyModifiers::default(),
+    };
+    let keyboard_insets = |bottom: f32| ctk::WindowInsets {
+        keyboard: ctk::EdgeInsets { bottom, ..Default::default() },
+        ..Default::default()
+    };
+
+    for (name, platform, viewport, kb_h, tap_with_touch) in [
+        ("android-portrait-touch", Platform::Android, [411.0, 891.0], 260.0, true),
+        ("android-landscape-touch", Platform::Android, [891.0, 411.0], 180.0, true),
+        ("web-portrait-touch", Platform::Web, [390.0, 844.0], 260.0, true),
+        ("web-landscape-touch", Platform::Web, [844.0, 390.0], 180.0, true),
+        ("ios-portrait-mouse", Platform::Ios, [390.0, 844.0], 260.0, false),
+    ] {
+        let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+        let zoom_before = h.session.state().camera.zoom;
+        h.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+        h.set_insets(keyboard_insets(kb_h));
+        let _ = h.frame();
+        let search_input = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            h.host.latest_layout().parts.with_overlay(*hit, |p| {
+                matches!(p, crate::overlays::OverlayPart::CommandSearchInput).then_some(*r)
+            }).flatten()
+        }).expect("CommandSearch input rect");
+        if tap_with_touch {
+            let _ = h.tap(PhoneHarness::center(search_input));
+        } else {
+            let pt = PhoneHarness::center(search_input);
+            let _ = h.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, viewport, h.now + MS));
+            let _ = h.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, viewport, h.now + 2 * MS));
+        }
+        let _ = h.frame();
+        assert!(h.host.text_input_active() && h.host.ime_state().enabled, "{name}: search field focused");
+
+        let ime = h.host.ime_event(&ctk::ImeEvent { commit: Some("Zoom in".into()), ..Default::default() }, h.now);
+        h.apply(ime.into_ui_actions());
+        let _ = h.frame();
+        assert!(
+            h.snap.command_search.as_ref().as_ref().is_some_and(|v| !v.results.is_empty() && v.selected.is_some()),
+            "{name}: matching results highlighted before Enter",
+        );
+
+        let out = h.host.key_event(&enter, h.now);
+        assert!(out.consumed, "{name}: Enter consumed");
+        assert!(out.ime_changed, "{name}: Enter notifies IME change");
+        let actions: Vec<UiAction> = out.into_ui_actions().collect();
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::CommandSearch { action: CommandSearchAction::Search { text } } if text == "Zoom in")),
+            "{name}: phone Enter must emit CommandSearchAction::Search, got {actions:?}",
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(a, UiAction::CommandSearch { action: CommandSearchAction::Commit { .. } | CommandSearchAction::Execute { .. } })),
+            "{name}: phone Enter must never emit Commit or Execute, got {actions:?}",
+        );
+        assert!(
+            !h.host.text_input_active() && !h.host.ime_state().enabled,
+            "{name}: phone Enter must hide soft keyboard immediately",
+        );
+        h.apply(actions);
+        let _ = h.frame();
+        let _ = h.frame();
+        assert!(
+            !h.host.text_input_active() && !h.host.ime_state().enabled,
+            "{name}: modal focus sync must not re-focus search input and pop keyboard back up",
+        );
+        assert_eq!(h.snap.active_phone_sheet, Some(PhoneSheetKind::CommandSearch), "{name}: command search stays open");
+        let view = h.snap.command_search.as_ref().as_ref().expect("command search view stays open");
+        assert_eq!(view.query, "Zoom in", "{name}: query preserved");
+        assert!(!view.results.is_empty(), "{name}: search results stay visible");
+        assert_eq!(h.session.state().camera.zoom, zoom_before, "{name}: highlighted Zoom in was not executed");
+
+        let _ = h.tap(PhoneHarness::center(search_input));
+        let _ = h.frame();
+        assert!(h.host.text_input_active() && h.host.ime_state().enabled, "{name}: tapping search field refocuses it");
+    }
+
+    for (label_kind, platform, viewport) in [
+        ("desktop", Platform::Gtk, [1280.0_f32, 800.0]),
+        ("tablet", Platform::Ios, [1024.0_f32, 768.0]),
+    ] {
+        let mut session = test_session_with_preset(platform, viewport.map(|v| v as u32), WorkspacePreset::Painter);
+        session.set_viewport(viewport, viewport.map(|v| v as u32)).unwrap();
+        let zoom_before = session.state().camera.zoom;
+        session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 0);
+        let search_input = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_overlay(*hit, |p| {
+                matches!(p, crate::overlays::OverlayPart::CommandSearchInput).then_some(*r)
+            }).flatten()
+        }).expect("CommandSearch input rect");
+        let _ = host.pointer_click(PhoneHarness::center(search_input), viewport, 5_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 6_000_000);
+        assert!(host.text_input_active(), "{label_kind}: search field focused");
+        let ime = host.ime_event(&ctk::ImeEvent { commit: Some("Zoom in".into()), ..Default::default() }, 10_000_000);
+        for a in ime.into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 20_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 20_000_000);
+
+        let out = host.key_event(&enter, 30_000_000);
+        let actions: Vec<UiAction> = out.into_ui_actions().collect();
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::CommandSearch { action: CommandSearchAction::Commit { .. } })),
+            "{label_kind}: desktop/tablet Enter must still emit Commit: {actions:?}",
+        );
+        for a in actions { session.dispatch(a).unwrap(); }
+        assert!(session.state().command_search.is_none(), "{label_kind}: Enter executes and closes command search");
+        assert!(session.state().camera.zoom > zoom_before, "{label_kind}: Enter executed Zoom in");
     }
 }

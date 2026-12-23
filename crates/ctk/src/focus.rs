@@ -90,6 +90,7 @@ pub struct FocusManager {
     primary_input: crate::PrimaryInput,
     on_screen_keyboard: bool,
     ime_composing: bool,
+    blurred_scope: Option<FocusScopeId>,
     next_scope_id: u64,
 }
 
@@ -115,6 +116,7 @@ impl FocusManager {
             primary_input: crate::PrimaryInput::Mouse,
             on_screen_keyboard: false,
             ime_composing: false,
+            blurred_scope: None,
             next_scope_id: 1,
         }
     }
@@ -123,6 +125,7 @@ impl FocusManager {
     pub fn primary_input(&self) -> crate::PrimaryInput { self.primary_input }
     pub fn set_on_screen_keyboard(&mut self, shown: bool) { self.on_screen_keyboard = shown; }
     pub fn on_screen_keyboard(&self) -> bool { self.on_screen_keyboard }
+    pub fn suppress_modal_refocus(&mut self) { self.blurred_scope = Some(self.active_scope()); }
 
     pub fn begin_frame(&mut self) {
         self.entries.clear();
@@ -199,6 +202,9 @@ impl FocusManager {
             return false;
         }
         let next_modality = if node.is_some() { modality } else { FocusModality::Programmatic };
+        if node.is_some() {
+            self.blurred_scope = None;
+        }
         if self.focused == node && self.modality == next_modality {
             return false;
         }
@@ -241,6 +247,7 @@ impl FocusManager {
         let prev = self.focused;
         let current = self.modal_scope();
         let Some(modal) = modal else {
+            self.blurred_scope = None;
             let Some(index) = current else { return false };
             let opener = self.scopes.remove(index).opener;
             let restore = opener
@@ -250,13 +257,16 @@ impl FocusManager {
             return self.focused != prev;
         };
         if current.is_none_or(|index| self.scopes[index].id != modal.scope) {
+            self.blurred_scope = None;
             let opener = match current {
                 Some(index) => self.scopes.remove(index).opener,
                 None => self.focused.zip(self.focused_mount).map(|(node, mount)| (mount, node)),
             };
             self.scopes.push(FocusScope { id: modal.scope, kind: FocusScopeKind::ModalDialog, opener });
         }
-        if self.focused.is_none_or(|node| !self.in_scope(node, modal.scope)) {
+        if self.focused.is_none_or(|node| !self.in_scope(node, modal.scope))
+            && !(self.focused.is_none() && self.blurred_scope == Some(modal.scope))
+        {
             let initial = if self.primary_input == crate::PrimaryInput::Touch
                 && self.entries.iter().any(|entry| entry.node == modal.initial && entry.takes_text)
             {
@@ -300,6 +310,9 @@ impl FocusManager {
             return (None, false);
         };
         let popped = self.scopes.remove(pos);
+        if self.blurred_scope == Some(popped.id) {
+            self.blurred_scope = None;
+        }
         if let Some((mount, node)) = popped.opener
             && mounts.is_live(mount)
             && (self.entries.is_empty() || self.contains_entry(node))
@@ -447,6 +460,41 @@ mod tests {
             assert!(!focus.sync_modal(Some(ModalFocus { scope, initial: field }), &mounts));
             assert_eq!(focus.focused(), Some(field));
         }
+    }
+
+    #[test]
+    fn blurred_modal_scope_does_not_refocus_initial_field_until_reselected_or_reopened() {
+        let mut mounts = MountRegistry::new();
+        let mount = mounts.mount(&"dialog");
+        let field = NodeId(20);
+        let scope = FocusScopeId::modal(NodeId(10));
+        let mut focus = FocusManager::new();
+        focus.set_primary_input(crate::PrimaryInput::Mouse);
+        focus.register(FocusEntry {
+            node: field,
+            mount,
+            part_key: field.0,
+            scope,
+            takes_text: true,
+            takes_space: false,
+            scroll_reveal: None,
+        });
+        assert!(focus.sync_modal(Some(ModalFocus { scope, initial: field }), &mounts));
+        assert_eq!(focus.focused(), Some(field));
+
+        focus.set_focus(None, FocusModality::Programmatic);
+        focus.suppress_modal_refocus();
+        assert!(!focus.sync_modal(Some(ModalFocus { scope, initial: field }), &mounts));
+        assert_eq!(focus.focused(), None);
+
+        assert!(focus.set_focus(Some(field), FocusModality::Pointer));
+        assert_eq!(focus.focused(), Some(field));
+
+        focus.set_focus(None, FocusModality::Programmatic);
+        focus.suppress_modal_refocus();
+        assert!(!focus.sync_modal(None, &mounts));
+        assert!(focus.sync_modal(Some(ModalFocus { scope, initial: field }), &mounts));
+        assert_eq!(focus.focused(), Some(field));
     }
 
     #[test]

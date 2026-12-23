@@ -942,6 +942,7 @@ pub(crate) fn handle_popups_ime(ctx: &mut CapyEventCtx<'_>, ime: &ctk::ImeEvent)
 }
 
 pub(crate) fn handle_popups_focus_lost(ctx: &mut CapyEventCtx<'_>, node: NodeId) -> Update<AppIntent> {
+    let _ = ctx.state_mut().command_search.field_mut().blur(node);
     let form = ctx.state_mut().dialogs.blur(node);
     form_update(ctx, form)
 }
@@ -1019,18 +1020,24 @@ fn command_search_paint<'a>(
 
 pub(crate) fn search_update(state: &HostState, update: Option<Update<SearchKeyAction>>) -> Update<AppIntent> {
     let Some(update) = update else { return Update::ignored() };
+    let phone = state.layout.resolved.as_deref().is_some_and(|r| r.phone.is_some());
     let query = || state.command_search.query_text();
-    update.flat_map(|action| {
+    let mut out = update.flat_map(|action| {
         let action = match action {
             SearchKeyAction::Back => CommandSearchAction::Dismiss { search_focused: true,
                 text: state.snapshot.as_deref().and_then(|s| s.command_search.as_ref().as_ref()).map_or_else(String::new, |view| view.query.clone()) },
+            SearchKeyAction::Commit if phone => CommandSearchAction::Search { text: query() },
             SearchKeyAction::Commit => CommandSearchAction::Commit { text: query() },
             SearchKeyAction::Move(delta) => CommandSearchAction::Move { delta },
             SearchKeyAction::QueryEdited => CommandSearchAction::Query { text: query() },
             SearchKeyAction::Editing => return Update::consumed(),
         };
         Update::intent(AppIntent::from(UiAction::CommandSearch { action }))
-    }).with_ime_changed()
+    }).with_ime_changed();
+    if !phone {
+        out.ops.retain(|op| !matches!(op, ctk::UpdateOp::Blur(_)));
+    }
+    out
 }
 
 pub(crate) fn is_active_menu_valid(

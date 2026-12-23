@@ -1007,7 +1007,13 @@ impl SearchDialogState {
             Some(TextFieldEvent::Edited(_)) => SearchKeyAction::QueryEdited,
             Some(TextFieldEvent::Blurred(_)) | None => SearchKeyAction::Editing,
         };
-        update.effects_iter().fold(Update::intent(action), |out, effect| out.with_effect(effect.clone()))
+        let mut out = update
+            .effects_iter()
+            .fold(Update::intent(action), |out, effect| out.with_effect(effect.clone()));
+        if let Some(node) = update.blurred() {
+            out = out.with_blur(node);
+        }
+        out
     }
 
     pub fn committed_text(&self) -> String { self.field.value() }
@@ -1297,9 +1303,14 @@ impl<C: Copy, F: Copy, O: Copy + Eq + Hash, K: Clone + Eq + Hash, B: Copy> Searc
             ctx.declare(Rect::new(input_rect.max_x() + self.frame.gap, rect.y + (rect.height - line) * 0.5, unit_width - self.frame.gap, line))
                 .text(self.unit, style.body, style.row_disabled_color, TextAlign::Start).max_lines(Some(1)).finish();
         }
+        let field_state = if self.close_hit.is_some() {
+            Interaction::FOCUSED
+        } else {
+            ctx.interaction_for_owned(&self.owner, &self.input_hit, Some(ids.input))
+        };
         TextFieldView {
             class: self.field_class, field: &self.state.field, rect: input_rect,
-            state: Interaction::FOCUSED, placeholder: Some(self.placeholder).filter(|text| !text.is_empty()), invalid: false,
+            state: field_state, placeholder: Some(self.placeholder).filter(|text| !text.is_empty()), invalid: false,
         }.paint(ctx, theme);
         self.state.field.set_node(ids.input);
         self.state.field.place(Some(input_rect));
@@ -1603,6 +1614,10 @@ mod tests {
         assert_eq!(search.committed_text(), "zoom");
         assert_eq!(action(search.handle_ime(&ImeEvent { preedit: Some("x".into()), preedit_cursor: Some((0, 0)), ..Default::default() })), Some(SearchKeyAction::Editing));
         assert!(search.field().is_composing());
+        assert_eq!(action(search.handle_ime(&ImeEvent { commit: Some("x".into()), ..Default::default() })), Some(SearchKeyAction::Editing));
+        let submitted = search.handle_key(&press(KEYSYM_RETURN, ""), true).unwrap();
+        assert_eq!(submitted.blurred(), Some(NodeId(9)));
+        assert_eq!(submitted.into_intents().next(), Some(SearchKeyAction::Commit));
         assert_eq!(search.sync(false, None, "", 13.0), Some(false));
         assert!(!search.field().is_open());
         assert_eq!(search.sync(false, None, "", 13.0), None);
