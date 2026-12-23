@@ -41,6 +41,10 @@ impl Fit {
         if let Some(layer)=working {session.dispatch(UiAction::Layer {action:layer_ui::LayerAction::Select {id:layer_ui::occurrence_token(layer),mask:false}}).unwrap();}
         session.dispatch(UiAction::SelectBrush {id:layer_core::DefaultBrushPreset::GPen as u32}).unwrap();
         session.dispatch(UiAction::SetBrushSize {value:512.}).unwrap();
+        let engine=session.engine();
+        let mut strokes=crate::compile::Needs::default();
+        strokes.brush(engine.backend(),engine.document(),engine.brush(),None);
+        pollster::block_on(strokes.prepare(&engine.backend().compilation)).unwrap();
         session.dispatch(UiAction::Invoke {command:CommandId::FitCanvas}).unwrap();
         Self {session,presenter,target,clock:std::time::Instant::now()}
     }
