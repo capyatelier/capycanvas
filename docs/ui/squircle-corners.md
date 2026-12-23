@@ -55,8 +55,10 @@ divider lines grow across their allocated slot with the shared end insets.
   headers only for list-row sheets (Brushes, Filters/Adjustments, Select,
   Command search). Column-rail drawers stay unscaled. Floating dialogs (the
   brush editor, settings, pickers, alerts, canvas panels and command search)
-  take the Medium drawer corner, 39px (`DrawerScale::dialog()`); the floating
-  brush editor and command search also use its rows and padding.
+  take the Medium drawer corner, 39px (`DrawerScale::dialog()`); command search
+  also uses its rows and padding. The floating brush editor, Brushes, Pen
+  pressure and Pen tilt are drawers on `DrawerScale::floating_panel`: Medium,
+  or Small tiles (26px corners) when the window's shorter side is under 720px.
 - **Panel controls** (buttons, entries, dropdowns, segmented choices and list
   highlights) use the shared 13px control radius. Compact panel content has one
   8px inset; the control radius is independent of that inset. Controls 26px tall

@@ -3,11 +3,11 @@ use std::sync::Arc;
 use super::*;
 use crate::brush_settings::{self, BrushSettingsAction, BrushSettingsInput, BrushSettingsSession};
 
-fn floating_brush_settings_scale(narrow: bool, phone: bool, library: bool) -> Option<f32> {
+fn floating_brush_settings_scale(narrow: bool, phone: bool, library: bool, scale: DrawerScale) -> Option<f32> {
     match (phone, narrow) {
         (true, _) => library.then(|| crate::PhoneLayout::drawer_scale().factor()),
         (false, true) => None,
-        (false, false) => Some(DrawerScale::dialog().factor()),
+        (false, false) => Some(scale.factor()),
     }
 }
 
@@ -119,7 +119,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let (bounds, narrow, phone) = self.compute_brush_settings_bounds(extent, viewport, available);
                 let session = self.brush_settings.as_mut().unwrap();
                 let changed_layout = session.frame.bounds != Some(bounds) || session.narrow != narrow || session.phone != phone;
-                session.frame.bounds = Some(bounds);
+                session.frame.place(bounds);
                 session.last_viewport = Some(viewport);
                 if !available && extent[1] > 0. {
                     session.collapsed_height = Some(extent[1]);
@@ -130,7 +130,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     view.bounds = bounds;
                     view.narrow = narrow;
                     view.phone = phone;
-                    view.tile_scale = floating_brush_settings_scale(narrow, phone, library_open);
+                    view.tile_scale = floating_brush_settings_scale(narrow, phone, library_open, DrawerScale::floating_panel(viewport));
                 }
                 return Ok(if changed_layout {
                     self.changed(crate::regions::BRUSH, false)
@@ -1370,6 +1370,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let layout = self.layout(viewport);
         let area = self.brush_settings_drag_area(viewport);
+        let scale = DrawerScale::floating_panel(viewport);
         let free_width = layout.work_area.width;
         let narrow = free_width < brush_settings::BRUSH_SETTINGS_WIDTH;
         let width = if narrow {
@@ -1380,9 +1381,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             };
             target.min(brush_settings::BRUSH_SETTINGS_WIDTH).min(viewport[0])
         } else {
-            DrawerScale::dialog().brush_drawer_width().min(viewport[0])
+            scale.brush_drawer_width().min(viewport[0])
         };
-        let full_height = if narrow { brush_settings::BRUSH_SETTINGS_HEIGHT } else { DrawerScale::dialog().brush_dialog_height() };
+        let full_height = if narrow { brush_settings::BRUSH_SETTINGS_HEIGHT } else { scale.brush_dialog_height() };
         let height = if available {
             full_height
                 .min((area.bounds.height - 24.0).max(200.0))
@@ -1442,6 +1443,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let brush_available = self.brush_editable();
         let available = is_library || brush_available;
         let viewport = self.logical_viewport.or(last_viewport);
+        let scale = viewport.map_or_else(DrawerScale::dialog, DrawerScale::floating_panel);
         let mut tile_scale = None;
         if anchored {
             if let Some(drawer) = self.state.customization.drawer.as_ref().filter(|d| d.is_picker()) {
@@ -1469,7 +1471,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             session.phone = phone;
         }
         if !anchored && let Some(session) = self.brush_settings.as_ref() {
-            tile_scale = floating_brush_settings_scale(session.narrow, session.phone, is_library);
+            tile_scale = floating_brush_settings_scale(session.narrow, session.phone, is_library, scale);
         }
         if is_library && self.brush_settings.as_ref().is_some_and(|session| session.phone) {
             tile_scale = Some(crate::PhoneLayout::drawer_scale().factor());
@@ -1477,15 +1479,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         let default_bounds = Bounds {
             x: 280.,
             y: 64.,
-            width: DrawerScale::dialog().brush_drawer_width(),
-            height: if available { DrawerScale::dialog().brush_dialog_height() } else { 56. },
+            width: scale.brush_drawer_width(),
+            height: if available { scale.brush_dialog_height() } else { 56. },
         };
         if is_library {
             let session = self.brush_settings.as_mut().unwrap();
             session.naming = false;
             let mut bounds = session.frame.bounds.unwrap_or(default_bounds);
             if viewport.is_none() && bounds.height <= 96. {
-                bounds.height = DrawerScale::dialog().brush_dialog_height();
+                bounds.height = scale.brush_dialog_height();
             }
             let session_ref = self.brush_settings.as_ref().unwrap();
             let mut view = brush_settings::unavailable_view(
@@ -1546,7 +1548,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let session = self.brush_settings.as_mut().unwrap();
         let mut bounds = session.frame.bounds.unwrap_or(default_bounds);
         if viewport.is_none() && bounds.height <= 96. {
-            bounds.height = DrawerScale::dialog().brush_dialog_height();
+            bounds.height = scale.brush_dialog_height();
         }
         let Some(session) = self.brush_settings.as_ref() else { return };
         let space = self.engine.document().composition().color.space;

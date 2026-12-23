@@ -38,8 +38,8 @@ circle overlays the graph's bottom-right corner with an 8-unit inset. Below the
 graph, **Sensitivity** has joined minus and plus buttons, followed on the same
 row by **Direction** and the joined segmented icon bar used by Tool Options.
 Each caption stays 4 units from its bar. Sensitivity aligns with the left content
-edge and Direction with the right. Spare width goes between the groups, with an
-8-unit minimum gap.
+edge and Direction with the right. Spare width goes between the groups, which keep
+at least the form's standard control gap.
 Sensitivity buttons retain Less sensitive and More sensitive in tooltips and
 accessible labels. The direction bar's independent **Reverse horizontal**, **Reverse vertical** and
 **Swap axes** toggles retain their text in tooltips and accessible labels. They
@@ -47,13 +47,13 @@ can be combined to represent all eight signed axis mappings.
 Swapping happens before the reflections. Direction correction preserves the lean
 magnitude; the response curve changes magnitude without changing direction.
 
-Both calibration utilities use a 384-unit width, bounded by the viewport, and 16-unit
-content margins. The pen name sits below the title; the title and Close share a
-vertical center. Both units use the same square plot size, with equal side gutters
-measured from the common maximum-label width in the current font. Sensitivity
-and footer actions share the 36-pixel toolbar tile height. Direction segments
-have 36-pixel square targets and 16-pixel icons, joined outer corners and the
-normal selection fill.
+Both calibration utilities are at least 384 units wide, widen to keep the
+Sensitivity and Direction row whole, stay within the viewport, and use the brush
+editor's drawer padding. The pen name sits below the title; the title and Close share a
+vertical center. The tilt plot is square. Sensitivity,
+direction segments and footer actions share the drawer grid's field height.
+Direction segments have square targets and 16-pixel icons, joined outer corners
+and the normal selection fill.
 Body groups have 12-pixel gaps; sections and the footer have 16-pixel separation.
 Joined direction controls touch, and other adjacent actions have 8-pixel gaps.
 Apply is the suggested action.

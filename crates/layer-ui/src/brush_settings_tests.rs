@@ -1923,6 +1923,56 @@ fn every_row_choice_and_colour_in_brush_settings_carries_its_description() {
 }
 
 #[test]
+fn floating_brush_editor_and_pen_pressure_take_small_tiles_when_the_window_is_short_on_either_side() {
+    use crate::{BrushSettingsAction, PressureCalibrationAction};
+    let small = crate::DrawerScale::from_tile_height(crate::TileStyle::Small.size()[1]);
+    let medium = crate::DrawerScale::dialog();
+    for (viewport, scale) in [([1440., 900.], medium), ([1200., 800.], medium), ([1129., 706.], small), ([706., 1129.], small)] {
+        assert_eq!(crate::DrawerScale::floating_panel(viewport), scale, "{viewport:?}");
+    }
+    let mut s = session(Platform::Gtk);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    for (viewport, scale) in [([1280., 700.], small), ([1440., 900.], medium)] {
+        s.set_viewport(viewport, [viewport[0] as u32, viewport[1] as u32]).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        let editor = s.state.brush_settings.clone().unwrap();
+        assert!(!editor.narrow, "{viewport:?} leaves room for the drawer layout");
+        assert_eq!((editor.tile_scale, editor.bounds.width), (Some(scale.factor()), scale.brush_drawer_width()), "{viewport:?}");
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::PenPressure }).unwrap();
+        assert_eq!(s.state.pressure_calibration.as_ref().unwrap().drawer_scale(), scale, "{viewport:?}");
+        let resized = if scale == medium { [1129., 706.] } else { [1440., 900.] };
+        s.set_viewport(resized, [resized[0] as u32, resized[1] as u32]).unwrap();
+        let id = s.state.pressure_calibration.as_ref().unwrap().id;
+        s.dispatch(UiAction::PressureCalibration { id, action: PressureCalibrationAction::Measure { extent: [384., 360.], viewport: resized } }).unwrap();
+        assert_eq!(s.state.pressure_calibration.as_ref().unwrap().drawer_scale(), crate::DrawerScale::floating_panel(resized), "{viewport:?} resized to {resized:?}");
+        s.dispatch(UiAction::PressureCalibration { id, action: PressureCalibrationAction::Cancel }).unwrap();
+    }
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    for (from, to) in [([1280., 700.], [1440., 900.]), ([1440., 900.], [1280., 700.])] {
+        for release in [ContactPhase::Up, ContactPhase::Cancel] {
+            let at = |s: &mut UiSession<Recorder>, viewport: [f32; 2]| {
+                s.set_viewport(viewport, [viewport[0] as u32, viewport[1] as u32]).unwrap();
+                s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Measure { extent: [crate::BRUSH_SETTINGS_WIDTH, crate::BRUSH_SETTINGS_HEIGHT], viewport } }).unwrap();
+                s.state.brush_settings.as_ref().unwrap().bounds
+            };
+            let start = at(&mut s, from);
+            let press = [start.x + 80., start.y + 18.];
+            s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Down, position: press, viewport: from } }).unwrap();
+            at(&mut s, to);
+            for phase in [ContactPhase::Move, release] {
+                s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase, position: [press[0] - 40., press[1] + 30.], viewport: to } }).unwrap();
+            }
+            let editor = s.state.brush_settings.as_ref().unwrap();
+            let scale = crate::DrawerScale::floating_panel(to);
+            assert_eq!((editor.tile_scale, editor.bounds.width), (Some(scale.factor()), scale.brush_drawer_width()), "{from:?} to {to:?} then {release:?}");
+            assert!(editor.bounds.x + editor.bounds.width <= to[0] && editor.bounds.y + editor.bounds.height <= to[1], "{from:?} to {to:?} then {release:?}: {:?}", editor.bounds);
+        }
+    }
+}
+
+#[test]
 fn floating_brush_settings_places_drags_persists_per_workspace_and_adapts_to_narrow_phone_and_non_brush_tools() {
     use crate::BrushSettingsAction;
     let mut s = session(Platform::Gtk);

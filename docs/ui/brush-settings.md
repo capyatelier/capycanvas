@@ -22,9 +22,11 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   wide at Small tiles, widening by scaled icon and padding deltas for larger
   opener tiles and clamped to the window, full usable height, anchored with its
   connector to the opener) and the non-modal floating window
-  (`DialogIntent::canvas_panel(false)`, drawn at the Medium tile drawer's scale,
-  `DrawerScale::dialog()`: 596 px wide and up to 930 px tall within the window,
-  with 39 px corners, a 204 px sidebar of 54 px rows and no footer). Edits apply live. The floating Brushes
+  (`DialogIntent::canvas_panel(false)`, drawn at the Medium tile drawer's scale:
+  596 px wide and up to 930 px tall within the window, with 39 px corners, a
+  204 px sidebar of 54 px rows and no footer; `DrawerScale::floating_panel`
+  drops it to the Small tile scale when the window's shorter side is under
+  720 px, as on an 11-inch tablet). Edits apply live. The floating Brushes
   window opens through the **Brushes…** command. Both pages and both hosts share
   one [glass](panel-transparency.md) surface with no sidebar fill, no vertical
   divider and no line under the header, and their pages slide side by side on it; only the selected row is highlighted, and scrolled rows fade out under

@@ -2828,6 +2828,9 @@ impl DialogCatalog for CapyTheme {
             s.surface_border = self.std_border(self.palette.popover_border);
             if class == CapyDialog::Floating {
                 s.radius = if self.metrics.drawer.tile_scale.is_some() { self.metrics.radius.surface } else { dialog_radius };
+                if self.metrics.drawer.tile_scale.is_some() {
+                    s.response_height = self.metrics.form.field_height;
+                }
             }
             if class == CapyDialog::FloatingSheet {
                 s.radius = if self.metrics.drawer.tile_scale.is_some() {

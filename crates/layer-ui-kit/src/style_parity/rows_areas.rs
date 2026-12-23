@@ -149,7 +149,7 @@ fn dialog_areas() -> Vec<Row> {
         row!("newdrawing.paper.height", "button.new-drawing-paper-tile min-height 36px", |_d| n(36.0), |d| n(d.theme.metrics.form.tile_thumb)),
         row!("newdrawing.paper.pad", "button.new-drawing-paper-tile padding 4px 12px 4px 4px", |_d| n(4.0), |d| n(d.theme.metrics.form.tile_pad[0])),
         row!("newdrawing.combo.menu.size", ".new-drawing-combo menubutton > button min 26x26 radius calc(var(--control-radius) - 2px)", |_d| n(26.0), |d| n(d.theme.metrics.form.toggle_width)),
-        src!("utility.close.radius", ".utility-header button.utility-close border-radius var(--control-radius)", |_d| n(fit(13.0)), "components/header/overlays.rs", "a11y::FloatingPanelId::Calibration => m.form.utility_button,", |d| n(fit(d.theme.metrics.form.utility_button[1]))),
+        src!("utility.close.radius", ".utility-header button.utility-close border-radius var(--control-radius)", |_d| n(fit(13.0)), "components/header/overlays.rs", "a11y::FloatingPanelId::Calibration if !drawer_header => m.form.utility_button,", |d| n(fit(d.theme.metrics.form.utility_button[1]))),
         row!("utility.close.size", ".utility-header button.utility-close min 24x24", |_d| n(24.0), |d| n(d.theme.metrics.form.close_diameter)),
         row!("phone.menu.arrow.alpha", ".phone-menu-native .menu-arrow opacity .3", |_d| n(0.3), |d| n(d.theme.menu_style(crate::theme::CapyMenu::Phone, SurfaceTone::Glass, Interaction::NONE).submenu_color.0[3] / d.native_fg().0[3])),
         row!("phone.menu.icon.size", ".phone-menu-native .menu-arrow min 16px", |_d| n(16.0), |d| n(d.theme.menu_style(crate::theme::CapyMenu::Phone, SurfaceTone::Glass, Interaction::NONE).icon_size)),

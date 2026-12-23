@@ -5,17 +5,18 @@
 In **Preferences → Input → Pen response**, **Pen pressure → Adjust…** closes
 Preferences and opens a modeless, draggable utility above the canvas. Pen tilt follows this row on every client.
 The command is also available in command search and toolbar customization. Its
-bold title and inset Close button distinguish it from dockable workspace panels.
+title and Close button sit in the floating brush editor's drawer header, on the
+same tile grid, padding and corners (`DrawerScale::floating_panel`), which sets
+them apart from dockable workspace panels.
 It has no tabs, docking targets, workspace persistence or workspace undo entry.
-Each client reuses its existing panel surfaces, theme roles and curve widget. The Close
-button uses the shared window-close glyph in a 16px icon box, with a compact
-squircle hover area and space around it in the title bar.
+Each client reuses its existing panel surfaces, theme roles and curve widget.
 Its body is [panel glass](panel-transparency.md); its inner controls never request
 canvas backdrops.
 Pressure and tilt utilities stay above workspace panels, expanded columns and
 their drawer connections. Each opening starts near the upper-right corner of
 the clear canvas area with a 16-pixel inset, avoiding floating panels and open
-drawers where space allows. A dragged position lasts until the utility closes.
+drawers where space allows. When its measured size changes, it keeps its right
+edge. A dragged position lasts until the utility closes.
 If the canvas cannot hold the measured utility, it stays within the window.
 Where the window has room, it stays below or beside native window controls.
 
@@ -38,9 +39,9 @@ other control. The output stays between zero and the next control's output.
 without saving settings. **Apply** saves and closes; **Cancel** and Close discard
 the preview. Escape cancels an active editor or panel drag before closing the
 panel. Both utilities use standard dialog actions for Reset, Cancel and Apply. The
-384-pixel utility has 16-pixel content margins, a centered square plot, and matching
-36-pixel sensitivity and footer actions, matching toolbar tile height. Its font-measured axis gutters match Pen
-tilt so both plots have the same size. The title and Close share a vertical center.
+utility is at least 384 pixels wide and uses the brush editor's drawer padding, a
+plot across the content width, and sensitivity and footer actions at the drawer
+grid's field height. The title and Close share a vertical center.
 
 Draw on the ordinary canvas to test the response. Test strokes use normal
 artwork history; discarding calibration does not erase those strokes. The engine

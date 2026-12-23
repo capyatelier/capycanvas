@@ -78,7 +78,13 @@ impl FloatingFrame {
     pub fn fit(&mut self, extent: [f32; 2], area: ResponseArea) {
         if extent.iter().chain(&[area.bounds.width, area.bounds.height]).any(|v| !v.is_finite() || *v <= 0.) { return; }
         let b = self.bounds.unwrap_or_default();
-        self.bounds = Some(Self::clamp(Bounds { width: extent[0], height: extent[1], ..b }, area));
+        self.place(Self::clamp(Bounds { x: b.x + b.width - extent[0], width: extent[0], height: extent[1], ..b }, area));
+    }
+    pub fn place(&mut self, bounds: Bounds) {
+        self.bounds = Some(bounds);
+        if let Some((origin, _, _)) = &mut self.drag {
+            (origin.width, origin.height) = (bounds.width, bounds.height);
+        }
     }
     pub fn drag(&mut self, phase: ContactPhase, position: [f32; 2], area: ResponseArea) -> Option<Bounds> {
         if position.iter().chain(&[area.bounds.x, area.bounds.y, area.bounds.width, area.bounds.height]).any(|v| !v.is_finite()) {
@@ -107,7 +113,7 @@ impl FloatingFrame {
                     None
                 }
             }
-            ContactPhase::Cancel => { self.cancel(); None }
+            ContactPhase::Cancel => { self.cancel(); self.bounds = self.bounds.map(|b| Self::clamp(b, area)); None }
         }
     }
     pub fn cancel(&mut self) {
@@ -136,10 +142,10 @@ impl<R: EditableResponse> Calibration<R> {
     pub fn drag(&mut self,phase:ContactPhase,position:[f32;2],area:ResponseArea) {
         self.frame.drag(phase, position, area);
     }
-    pub fn view_as(&self,l:&Localizer,title:MessageId,less:MessageId,more:MessageId,domain:CurveDomain)->Option<PressureCalibrationView> {
+    pub fn view_as(&self,l:&Localizer,scale:crate::DrawerScale,title:MessageId,less:MessageId,more:MessageId,domain:CurveDomain)->Option<PressureCalibrationView> {
         let draft=self.source()?;let points=draft.points();
         let axis=|id|CurveAxisView {label:l.text(id).to_string(),minimum:domain.axis_text(0.),maximum:domain.axis_text(1.),white:None};
-        Some(PressureCalibrationView {id: self.id, dialog:crate::DialogIntent::canvas_panel(false),bounds:self.frame.bounds.unwrap_or(Bounds{x:500.,y:64.,width:384.,height:360.}),placed:self.frame.bounds.is_some(),
+        Some(PressureCalibrationView {id: self.id, dialog:crate::DialogIntent::canvas_panel(false),bounds:self.frame.bounds.unwrap_or(Bounds{x:500.,y:64.,width:384.,height:360.}),placed:self.frame.bounds.is_some(),tile_scale:scale.factor(),
             axis_gutter:CurveDomain::Percent.axis_text(1.),
             graph_minimum:[CurveEditorView::MINIMUM[0].max(CurveEditorView::MINIMUM[1]);2],
             title:l.text(title).to_string(),close:l.text(MessageId::COMMON_CLOSE).to_string(),firmer:l.text(less).to_string(),lighter:l.text(more).to_string(),
@@ -169,8 +175,11 @@ impl<R: EditableResponse> Calibration<R> {
         self.frame.cancel();
         self.draft.take()
     }
-    pub fn fit(&mut self, extent: [f32; 2], area: ResponseArea) {
+    pub fn fit(&mut self, extent: [f32; 2], area: ResponseArea) -> Option<CurveEditorAction> {
+        let before = self.frame.bounds;
         self.frame.fit(extent, area);
+        (self.frame.bounds != before && self.point_drag.is_some())
+            .then_some(CurveEditorAction::Contact { epoch: self.epoch, phase: ContactPhase::Cancel, point: [0.; 2], extent: [1.; 2], pick_radius: None })
     }
     pub fn action(&mut self, action: CurveEditorAction) -> bool {
         let Some(draft) = &mut self.draft else { return false; };
@@ -240,6 +249,9 @@ impl<R: EditableResponse> Calibration<R> {
 }
 
 impl<R: layer_render::CanvasRenderer> UiSession<R> {
+    pub(crate) fn floating_panel_scale(&self) -> crate::DrawerScale {
+        self.logical_viewport.map_or_else(crate::DrawerScale::dialog, crate::DrawerScale::floating_panel)
+    }
     pub(crate) fn response_calibration_area(&self, viewport: [f32; 2]) -> ResponseArea {
         let [left, right, height] = self.state.workspace.layout.titlebar_insets;
         ResponseArea { bounds: self.phone_layout().map_or(Bounds { x: 0., y: 0., width: viewport[0], height: viewport[1] }, |phone| phone.clear_area),
@@ -301,6 +313,25 @@ mod placement_tests {
         for area in [Bounds{x:0.,y:47.333336,width:320.,height:225.33333},Bounds{x:47.333336,y:0.,width:225.33333,height:320.}] {
             fills::<PressureResponse>(area);
             fills::<TiltResponse>(area);
+        }
+    }
+    #[test]
+    fn a_measure_during_a_panel_drag_keeps_the_pointer_anchor_and_the_new_extent_inside_the_new_area() {
+        let area=|width,height| ResponseArea{bounds:Bounds{x:0.,y:0.,width,height},..Default::default()};
+        let wide=area(1440.,900.);
+        for release in [ContactPhase::Up,ContactPhase::Cancel] {
+            for resized in [wide,area(1200.,700.)] {
+                let mut frame=FloatingFrame::default();
+                frame.fit([384.,360.],wide);
+                frame.bounds=frame.bounds.map(|b| Bounds{x:1000.,..b});
+                frame.drag(ContactPhase::Down,[1020.,20.],wide);
+                frame.fit([414.,420.],resized);
+                frame.drag(ContactPhase::Move,[920.,60.],resized);
+                frame.drag(release,[920.,60.],resized);
+                let bounds=frame.bounds.unwrap();
+                let x=if release==ContactPhase::Up {900f32} else {1000.};
+                assert_eq!([bounds.x,bounds.y,bounds.width,bounds.height],[x.min(resized.bounds.width-414.),if release==ContactPhase::Up {40.} else {0.},414.,420.],"{release:?} {:?}",resized.bounds);
+            }
         }
     }
     #[test]

@@ -13104,6 +13104,46 @@ fn floating_dialogs_take_the_medium_drawer_corner_and_grid() {
 }
 
 #[test]
+fn pen_pressure_shares_the_brush_editor_header_and_padding_on_each_window_grid() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::calibration::CalibrationItem as C;
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::FormTarget as T;
+    use layer_ui_kit::components::header::ids::FloatingPanelId;
+    const MS: u64 = 1_000_000;
+    let small = layer_ui::DrawerScale::from_tile_height(layer_ui::TileStyle::Small.size()[1]);
+    for (viewport, scale) in [([1440.0, 960.0], layer_ui::DrawerScale::dialog()), ([1280.0, 700.0], small)] {
+        let open = |command| {
+            let mut session = test_session();
+            session.set_viewport(viewport, [viewport[0] as u32, viewport[1] as u32]).unwrap();
+            session.dispatch(UiAction::Invoke { command }).unwrap();
+            let mut host = WorkspaceHost::new();
+            host.set_accessibility_active(true);
+            let mut snap = snap_from(&mut session, None, 1);
+            for now in [MS, 600 * MS, 1200 * MS] {
+                host.update_snapshot(snap.clone(), now);
+                for action in host.build_scene(viewport, 1.0, Some(false), now).actions { session.dispatch(action).unwrap(); }
+                snap = snap_from(&mut session, Some(&snap), now + 1);
+            }
+            host.build_scene(viewport, 1.0, Some(false), 1800 * MS);
+            host
+        };
+        let close_center = |host: &WorkspaceHost, window, close| {
+            let (rect, close) = (node_bounds(host, window), node_bounds(host, close));
+            [rect.max_x() - (close.x + close.width * 0.5), close.y + close.height * 0.5 - rect.y]
+        };
+        let (editor, pressure) = (open(CommandId::EditBrush), open(CommandId::PenPressure));
+        assert_eq!(
+            close_center(&pressure, FloatingPanelId::Calibration.node(), dialog_node(DialogItem::Calibration(C::Close), T::Activate)),
+            close_center(&editor, FloatingPanelId::BrushSettings.node(), dialog_node(DialogItem::Brush(B::Close), T::Activate)),
+            "{viewport:?}: Pen pressure closes from the brush editor's spot",
+        );
+        let (window, apply) = (node_bounds(&pressure, FloatingPanelId::Calibration.node()), node_bounds(&pressure, dialog_node(DialogItem::Calibration(C::Apply), T::Activate)));
+        assert_eq!([window.max_x() - apply.max_x(), window.max_y() - apply.max_y()], [scale.padding(); 2], "{viewport:?}: Apply {apply:?} in {window:?}");
+    }
+}
+
+#[test]
 fn a_short_window_opens_the_command_bar_higher_so_every_result_is_reachable() {
     use layer_ui::CommandSearchAction;
     use layer_ui_kit::components::header::ids::COMMAND_BAR_NODE_ID;
@@ -16187,6 +16227,13 @@ fn brush_settings_curve_menu_gives_a_setting_its_own_pressure_curve_and_rejoins_
 
 #[test]
 fn pc1_pc3_calibration_resets_from_the_footer_lead_and_tilt_puts_sensitivity_and_direction_on_one_row() {
+    let _font_lock = lock_non_english_fonts();
+    for language in [UiLanguage::English, UiLanguage::German] {
+        calibration_footer_and_tilt_row_in(language);
+    }
+}
+
+fn calibration_footer_and_tilt_row_in(language: UiLanguage) {
     use crate::calibration::CalibrationItem as C;
     use crate::dialogs::DialogItem;
     use layer_ui::{CurveEditorAction, CurveEditorTarget};
@@ -16195,10 +16242,12 @@ fn pc1_pc3_calibration_resets_from_the_footer_lead_and_tilt_puts_sensitivity_and
     let bounds = |host: &WorkspaceHost, id| host.build_accessibility_tree().nodes.iter().find(|(n, _)| *n == id).and_then(|(_, n)| n.bounds())
         .unwrap_or_else(|| panic!("{id:?} is mounted"));
     let mut session = test_session();
+    session.set_localization(Localizer::shared(language));
     let mut host = WorkspaceHost::new();
     host.set_accessibility_active(true);
     let mut snap = snap_from(&mut session, None, 1);
     open_calibration(&mut host, &mut session, &mut snap, CommandId::PenTilt, 1_000_000);
+    assert_eq!(snap.tilt_calibration.as_ref().as_ref().unwrap().panel.drawer_scale(), layer_ui::DrawerScale::dialog(), "{language:?} opens on the Medium grid");
     let [reset, cancel, apply] = [C::Reset, C::Cancel, C::Apply].map(|item| bounds(&host, node(item)));
     let panel = snap.tilt_calibration.as_ref().as_ref().unwrap().panel.bounds;
     assert!(reset.x0 < f64::from(panel.x + panel.width * 0.25) && reset.x1 < cancel.x0 && cancel.x1 < apply.x0 && (reset.y0 - apply.y0).abs() < 1.0,
@@ -16208,7 +16257,7 @@ fn pc1_pc3_calibration_resets_from_the_footer_lead_and_tilt_puts_sensitivity_and
     assert_eq!(reset_actions, [UiAction::CurveEditor { target: CurveEditorTarget::Tilt { id: t_id }, action: CurveEditorAction::Reset }]);
     let [sensitivity, axes] = [C::Sensitivity, C::Axes].map(|item| bounds(&host, dialog_node(DialogItem::Calibration(item), T::Option(0))));
     assert!((sensitivity.y0 - axes.y0).abs() < 1.0 && sensitivity.x1 < axes.x0 && axes.x1 > f64::from(panel.x + panel.width * 0.75),
-        "sensitivity and direction share one row with direction at its end: {sensitivity:?} {axes:?}");
+        "{language:?}: sensitivity and direction share one row with direction at its end: {sensitivity:?} {axes:?}");
 }
 
 #[test]

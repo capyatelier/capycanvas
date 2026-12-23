@@ -134,7 +134,7 @@ impl<R:CanvasRenderer> UiSession<R> {
     pub(crate) fn refresh_tilt_calibration(&mut self) {
         let old=self.state.tilt_calibration.take();
         let editor=&self.tilt_calibration.editor;let l=&self.state.localization;
-        let Some(mut panel)=editor.view_as(l,MessageId::TILT_TITLE,MessageId::TILT_LESS_SENSITIVE,MessageId::TILT_MORE_SENSITIVE,CurveDomain::Degrees) else{return};
+        let Some(mut panel)=editor.view_as(l,self.floating_panel_scale(),MessageId::TILT_TITLE,MessageId::TILT_LESS_SENSITIVE,MessageId::TILT_MORE_SENSITIVE,CurveDomain::Degrees) else{return};
         let device=self.tilt_calibration.target.as_ref();
         if editor.frame.bounds.is_none() {panel.bounds.height=440.;}
         let mut view=TiltCalibrationView {panel,device:device.map_or_else(||l.text(MessageId::TILT_USE_PEN).to_string(),|d|if d.label.is_empty(){l.text(MessageId::COMMAND_PEN).to_string()}else{d.label.clone()}),ready:device.is_some(),
@@ -210,13 +210,15 @@ impl<R:CanvasRenderer> UiSession<R> {
                 },
                 PressureCalibrationAction::Measure{extent,viewport}=>{
                     if self.tilt_calibration.editor.frame.bounds.is_none() {self.tilt_calibration.editor.frame.bounds=self.response_calibration_placement(extent,viewport);}
-                    let area = self.response_calibration_area(viewport); self.tilt_calibration.editor.fit(extent,area);
+                    let area = self.response_calibration_area(viewport);
+                    if let Some(cancel)=self.tilt_calibration.editor.fit(extent,area) {self.tilt_curve_action(cancel);}
                 },
                 PressureCalibrationAction::Drag{phase,position,viewport}=>{let area = self.response_calibration_area(viewport);self.tilt_calibration.editor.drag(phase,position,area);},
             },
         }
         if placement_only {
-            if let (Some(view),Some(bounds))=(&mut self.state.tilt_calibration,self.tilt_calibration.editor.frame.bounds){(view.panel.bounds,view.panel.placed)=(bounds,true);}
+            let scale=self.floating_panel_scale().factor();
+            if let (Some(view),Some(bounds))=(&mut self.state.tilt_calibration,self.tilt_calibration.editor.frame.bounds){(view.panel.bounds,view.panel.placed,view.panel.tile_scale)=(bounds,true,scale);}
         } else {self.refresh_tilt_calibration();}save
     }
 }

@@ -26,6 +26,7 @@ pub enum CalibrationItem { Grip, Close, Curve, Sensitivity, Spacer, Axes, Reset,
 #[derive(Default)]
 pub(crate) struct CalibrationHost {
     pub(crate) form: FormHost<DialogItem>,
+    natural_width: std::cell::Cell<f32>,
     drag: Option<ctk::DirectDrag<()>>,
     points: layer_ui_kit::components::curve::CurveTapState,
 }
@@ -193,6 +194,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
                 });
             }
             state.phone.sheet.set_natural_open(layer_ui::PhoneSheetKind::Calibration, natural);
+            state.calibration.natural_width.set(0.0);
             state.reports.surfaces.publish_natural(MeasuredSurface::Floating(FloatingPanelId::Calibration), natural);
             state.parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
         });
@@ -222,26 +224,31 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
             button(CalibrationItem::Cancel, &panel.cancel, CapyButton::Standard, true),
             button(CalibrationItem::Apply, &panel.apply, CapyButton::Accent, calibration.tilt().is_none_or(|tilt| tilt.ready))] },
     };
-    let natural = floating.natural_height(out, &frame.theme);
+    let theme = frame.theme.for_drawer(Some(panel.drawer_scale()));
+    let natural = [floating.natural_width(out, &theme), floating.natural_height(out, &theme)];
     if !panel.placed {
-        inputs.publish(natural, |ctx, natural| ctx.state().reports.surfaces.publish_natural(MeasuredSurface::Floating(FloatingPanelId::Calibration), natural));
+        inputs.publish(natural, |ctx, natural| publish_natural(ctx.state(), natural));
         return;
     }
     out.pen_surface(floating.bounds);
     let loc = &frame.snapshot.expect("calibration requires snapshot").settings.localization;
     let mut missing = Vec::new();
-    let parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &frame.theme, &floating, PanelHost::Floating { viewport: frame.viewport }, &mut missing);
+    let parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &theme, &floating, PanelHost::Floating { viewport: frame.viewport }, &mut missing);
     inputs.publish((mount, parts, natural), |ctx, (mount, parts, natural)| {
-        ctx.state().reports.surfaces.publish_natural(MeasuredSurface::Floating(FloatingPanelId::Calibration), natural);
+        publish_natural(ctx.state(), natural);
         ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
     });
 }
 
+fn publish_natural(state: &HostState, [width, height]: [f32; 2]) {
+    state.calibration.natural_width.set(width);
+    state.reports.surfaces.publish_natural(MeasuredSurface::Floating(FloatingPanelId::Calibration), height);
+}
+
 pub(crate) fn measure(state: &HostState, snap: Option<&UiSnapshot>, viewport: [f32; 2]) -> Option<UiAction> {
     let calibration = Calibration::of(snap)?;
-    let width = layer_ui::calibration_extent(viewport, [0.0; 2])[0];
     let natural = state.reports.surfaces.natural(MeasuredSurface::Floating(FloatingPanelId::Calibration)).unwrap_or(0.0);
-    let extent = layer_ui::calibration_extent(viewport, [width, natural]);
+    let extent = layer_ui::calibration_extent(viewport, [state.calibration.natural_width.get(), natural]);
     Some(calibration.action(PressureCalibrationAction::Measure { extent, viewport }))
 }
 

@@ -338,7 +338,7 @@ fn tilt_first_pen_binding_preserves_an_active_frame_drag_and_its_cancel_origin()
 
 #[test]
 fn tilt_cancelled_unbound_curve_gestures_restore_saved_response_and_prior_edit_intent() {
-    for cancellation in 0..3 {
+    for cancellation in 0..4 {
         for prior in 0..3 {
             let mut s=session(Platform::Gtk);let mut saved=layer_core::TiltCalibration::default();
             saved.response.sensitivity(false);saved.axes.swap=true;
@@ -357,7 +357,8 @@ fn tilt_cancelled_unbound_curve_gestures_restore_saved_response_and_prior_edit_i
             match cancellation {
                 0=>edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Cancel,point:[0.;2],extent:[100.,100.],pick_radius:None}),
                 1=>edit(&mut s,CurveEditorAction::Key{epoch,key_event:"Escape".into(),pressed:true,repeat:false,modifiers:Modifiers::default()}),
-                _=>edit(&mut s,CurveEditorAction::RemoveAt{epoch,point:[40.,25.],extent:[100.,100.],point_count:Some(before.len()),first_point:None,pick_radius:None}),
+                2=>edit(&mut s,CurveEditorAction::RemoveAt{epoch,point:[40.,25.],extent:[100.,100.],point_count:Some(before.len()),first_point:None,pick_radius:None}),
+                _=>for extent in [[384.,622.],[414.,622.]] {panel(&mut s,PressureCalibrationAction::Measure{extent,viewport:[1600.,1000.]});},
             }
             assert_eq!(view(&s).panel.editor.points,before);
             s.register_pen_device(&device(2,"pen",0));hover(&mut s,2,[0.4,0.2]);
@@ -374,7 +375,7 @@ fn tilt_cancelled_unbound_curve_gestures_restore_saved_response_and_prior_edit_i
 
 #[test]
 fn tilt_first_pen_binding_waits_for_an_unbound_curve_gesture_to_commit_or_rollback() {
-    for ending in 0..3 {
+    for ending in 0..4 {
         for prior in 0..3 {
             let mut s=session(Platform::Gtk);let mut saved=layer_core::TiltCalibration::default();
             saved.response.sensitivity(false);saved.axes.swap=true;
@@ -402,7 +403,8 @@ fn tilt_first_pen_binding_waits_for_an_unbound_curve_gesture_to_commit_or_rollba
             match ending {
                 0=>edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Cancel,point:[0.;2],extent:[100.,100.],pick_radius:None}),
                 1=>edit(&mut s,CurveEditorAction::Key{epoch,key_event:"Escape".into(),pressed:true,repeat:false,modifiers:Modifiers::default()}),
-                _=>edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Up,point:[35.,20.],extent:[100.,100.],pick_radius:None}),
+                2=>edit(&mut s,CurveEditorAction::Contact{epoch,phase:ContactPhase::Up,point:[35.,20.],extent:[100.,100.],pick_radius:None}),
+                _=>for extent in [[384.,622.],[414.,622.]] {panel(&mut s,PressureCalibrationAction::Measure{extent,viewport:[1600.,1000.]});},
             }
             assert!(view(&s).ready,"ending={ending}, prior={prior}");
             let expected=if ending==2 {continued_draft} else if prior==0 {saved.response.points()} else {baseline};

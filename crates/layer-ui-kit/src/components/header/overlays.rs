@@ -595,8 +595,15 @@ pub fn brush_header_height_for(m: &crate::CapyMetrics) -> f32 {
 }
 
 impl<I, K> FloatingPanel<'_, I, K> {
-    fn header_height(theme: &CapyTheme) -> f32 {
+    fn drawer_header(theme: &CapyTheme) -> bool {
+        theme.metrics.drawer.tile_scale.is_some()
+    }
+
+    fn header_height(&self, theme: &CapyTheme) -> f32 {
         let m = &theme.metrics;
+        if self.is_full_bleed() || Self::drawer_header(theme) {
+            return Self::brush_header_height(theme);
+        }
         (m.display.eyebrow.line_height + m.display.brush_name.line_height).max(m.control_height) + m.spacing.sm
     }
 
@@ -606,7 +613,13 @@ impl<I, K> FloatingPanel<'_, I, K> {
 
     fn frame(&self, theme: &CapyTheme, bounds: Rect) -> DialogFrame {
         let m = &theme.metrics;
-        let inset = if self.narrow || m.drawer.tile_scale.is_some() { m.spacing.lg } else { m.spacing.lg.max(layer_ui::DrawerScale::dialog().padding()) };
+        let inset = if Self::drawer_header(theme) {
+            m.drawer.padding
+        } else if self.narrow {
+            m.spacing.lg
+        } else {
+            m.spacing.lg.max(layer_ui::DrawerScale::dialog().padding())
+        };
         let (inset, gap) = if self.is_full_bleed() { (0.0, 0.0) } else { (inset, m.spacing.md) };
         DialogFrame { area: bounds, width: bounds.width, align: DialogAlign::Fill, inset, gap }
     }
@@ -649,11 +662,22 @@ impl<I, K> FloatingPanel<'_, I, K> {
 
     fn slots(&self, theme: &CapyTheme) -> [f32; 2] {
         let m = &theme.metrics;
+        let footer = match (self.footer.buttons.is_empty(), Self::drawer_header(theme)) {
+            (true, _) => 0.0,
+            (false, true) => m.form.field_height,
+            (false, false) => m.control_height,
+        };
         if self.is_full_bleed() {
-            return [Self::brush_header_height(theme), if self.footer.buttons.is_empty() { 0.0 } else { m.control_height }];
+            return [Self::brush_header_height(theme), footer];
         }
         let pad = self.pad.as_ref().map_or(0.0, |_| m.spacing.sm + Self::pad_strip_height(theme));
-        [Self::header_height(theme) + pad, if self.footer.buttons.is_empty() { 0.0 } else { m.control_height }]
+        let header = if Self::drawer_header(theme) { self.header_height(theme) - m.drawer.padding - m.spacing.md } else { self.header_height(theme) };
+        [header + pad, footer]
+    }
+
+    pub fn natural_width(&self, ctx: &PaintCtx<'_, LocalHit, impl Sized>, theme: &CapyTheme) -> f32 where I: Copy + Eq + Hash {
+        let form = self.form.natural_width(ctx, theme, self.form_style).max(self.form.inline_width(ctx, theme, self.form_style));
+        (form + 2.0 * self.frame(theme, self.bounds).inset).ceil()
     }
 
     pub fn natural_height(&self, ctx: &PaintCtx<'_, LocalHit, impl Sized>, theme: &CapyTheme) -> f32 where I: Copy + Eq + Hash {
@@ -1514,7 +1538,9 @@ where
     let m = &theme.metrics;
     let (caption, heading) = (m.display.eyebrow, m.display.brush_name);
     let full_bleed = panel.is_full_bleed();
-    let header_height = if full_bleed { FloatingPanel::<I, K>::brush_header_height(theme) } else { FloatingPanel::<I, K>::header_height(theme) };
+    let header_height = panel.header_height(theme);
+    let drawer_header = FloatingPanel::<I, K>::drawer_header(theme);
+    let header_edge = if drawer_header { panel.frame(theme, panel.bounds).inset } else { 0.0 };
     let [header_slot, footer_height] = panel.slots(theme);
     let layout = panel.frame(theme, panel.bounds).layout([header_slot, panel.bounds.height, footer_height]);
     let footer: Vec<_> = panel.footer.buttons.iter().map(|button| {
@@ -1575,51 +1601,50 @@ where
                     pad,
                 );
             }
-            let full = Rect::new(rect.x, rect.y, rect.width, header_height);
+            let full = Rect::new(rect.x - header_edge, rect.y - header_edge, rect.width + 2.0 * header_edge, header_height);
             if let Some(grip) = grip {
                 ctx.hit_unconditional(full, grip);
             }
             let [pad_top, pad_right, pad_bottom, pad_left] = m.form.panel_header_pad;
-            let rect = if full_bleed {
+            let rect = if full_bleed || drawer_header {
                 Rect::new(full.x + pad_left, full.y + pad_top, (full.width - pad_left - pad_right).max(0.0), (full.height - pad_top - pad_bottom).max(0.0))
             } else {
                 let [inset_left, inset_right] = [m.form.panel_header_pad[3], m.form.panel_header_pad[1]].map(|pad| pad - m.spacing.lg);
                 Rect::new(full.x + inset_left, full.y, (full.width - inset_left - inset_right).max(0.0), full.height)
             };
             let [side, button_radius] = match panel.id {
-                a11y::FloatingPanelId::Calibration => m.form.utility_button,
-                a11y::FloatingPanelId::BrushSettings => m.form.panel_header_button,
+                a11y::FloatingPanelId::Calibration if !drawer_header => m.form.utility_button,
+                a11y::FloatingPanelId::Calibration | a11y::FloatingPanelId::BrushSettings => m.form.panel_header_button,
             };
             let side = side.min(rect.height);
-            let scaled_header = m.drawer.tile_scale.is_some() && panel.id == a11y::FloatingPanelId::BrushSettings;
-            let hit_side = if scaled_header { m.drawer.header_button_hit } else { side };
+            let hit_side = if drawer_header { m.drawer.header_button_hit } else { side };
             let hit_h = hit_side.min(full.height);
-            let slot_gap = if scaled_header { (side + m.spacing.xs - hit_side).max(0.0) } else { m.spacing.xs };
+            let slot_gap = if drawer_header { (side + m.spacing.xs - hit_side).max(0.0) } else { m.spacing.xs };
             let mut left = rect.x;
             if let Some((btn, node, hit)) = start_btn {
-                let hit_r = if scaled_header {
+                let hit_r = if drawer_header {
                     Rect::new(left, full.y + (full.height - hit_h) * 0.5, hit_side, hit_h)
                 } else {
                     Rect::new(left, rect.y + (rect.height - side) * 0.5, side, side)
                 };
-                let r = if scaled_header {
+                let r = if drawer_header {
                     Rect::new(hit_r.x + (hit_r.width - side) * 0.5, hit_r.y + (hit_r.height - side) * 0.5, side, side)
                 } else {
                     hit_r
                 };
                 let state = ctk::paint::MountedButton { hit, node, enabled: btn.enabled }
-                    .bind(ctx, owner, if scaled_header { hit_r } else { r }, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(btn.label, if scaled_header { hit_r } else { r }));
+                    .bind(ctx, owner, if drawer_header { hit_r } else { r }, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(btn.label, if drawer_header { hit_r } else { r }));
                 let icon = btn.icon.or(match btn.kind { PageButtonKind::Back => Some(m.icons.submenu_back), _ => None });
                 let button = ctk::Button::new(btn.class, r).radius(button_radius).icon_size(m.form.header_icon).state(state.with(Interaction::DISABLED, !btn.enabled));
                 match icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(btn.label).paint(ctx, theme) };
-                left = hit_r.max_x() + if scaled_header { slot_gap.max(bsh::BACK_GAP) } else { bsh::BACK_GAP };
+                left = hit_r.max_x() + if drawer_header { slot_gap.max(bsh::BACK_GAP) } else { bsh::BACK_GAP };
             }
             let mut right = rect.max_x();
             let mut placed = Vec::with_capacity(tools.len());
             for index in (0..tools.len()).rev() {
                 right -= hit_side;
                 let hit_r = Rect::new(right, full.y + (full.height - hit_h) * 0.5, hit_side, hit_h);
-                let r = if scaled_header {
+                let r = if drawer_header {
                     Rect::new(hit_r.x + (hit_r.width - side) * 0.5, hit_r.y + (hit_r.height - side) * 0.5, side, side)
                 } else {
                     Rect::new(right, rect.y + (rect.height - side) * 0.5, side, side)
@@ -1635,18 +1660,18 @@ where
             }
             for ((tool, node, hit), (hit_r, r, rule)) in tools.iter().zip(placed.into_iter().rev()) {
                 if let Some(rule) = rule { ctx.declare(rule).fill(theme.palette.border).finish(); }
-                let target = if scaled_header { hit_r } else { r };
+                let target = if drawer_header { hit_r } else { r };
                 let state = ctk::paint::MountedButton { hit: *hit, node: *node, enabled: tool.enabled }
                     .bind(ctx, owner, target, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(tool.label, target));
                 let button = ctk::Button::new(tool.class, r).radius(button_radius).icon_size(m.form.header_icon).state(state.with(Interaction::DISABLED, !tool.enabled));
                 match tool.icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(tool.label).paint(ctx, theme) };
             }
-            let title_gap = if scaled_header { m.drawer.padding } else { m.spacing.md };
+            let title_gap = if drawer_header { m.drawer.padding } else { m.spacing.md };
             let free = (right - left - title_gap).max(0.0);
             if let Some((field, node, hit, placeholder)) = header_search {
                 let field_h = m.control_height.max(32.0).min(rect.height);
                 let field_w = if search_clear.is_some() {
-                    let extra_gap = if scaled_header { (m.drawer.padding - slot_gap).max(0.0) } else { m.spacing.xs };
+                    let extra_gap = if drawer_header { (m.drawer.padding - slot_gap).max(0.0) } else { m.spacing.xs };
                     (right - left - extra_gap).max(0.0)
                 } else {
                     free
@@ -1675,7 +1700,7 @@ where
                 }
                 if let Some((clear_btn, clear_node, clear_hit)) = search_clear && clear_side > 0.0 {
                     let clear_rect = Rect::new(field_rect.max_x() - clear_side, field_rect.y, clear_side, field_h);
-                    let clear_hit_r = if scaled_header {
+                    let clear_hit_r = if drawer_header {
                         let w = clear_side.max(44.0).min(field_rect.width);
                         let h = field_h.max(44.0).min(full.height);
                         Rect::new(field_rect.max_x() - w, full.y + (full.height - h) * 0.5, w, h)
@@ -1694,7 +1719,7 @@ where
                 }
             } else {
                 let has_eyebrow = !panel.eyebrow.is_empty();
-                let drawer_title = full_bleed && !has_eyebrow;
+                let drawer_title = (full_bleed || drawer_header) && !has_eyebrow;
                 let heading = if drawer_title { m.drawer.title } else { heading };
                 let title_x = if drawer_title {
                     if panel.narrow {

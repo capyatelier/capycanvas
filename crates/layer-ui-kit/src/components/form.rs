@@ -978,14 +978,35 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         out
     }
 
-    fn inline_cells(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, m: &Metrics, cells: &[FormCell<'_, I>], spacing: CellSpacing, width: f32) -> (Vec<Rect>, f32) {
-        let gap = match spacing { CellSpacing::Tight => m.f.cell_gap, CellSpacing::Group => m.group_gap };
+    pub fn inline_width(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, style: FormStyle) -> f32 {
+        let m = Metrics::new(theme, style);
+        self.blocks.iter().map(|block| match block {
+            FormBlock::Inline { cells, spacing } => {
+                let gaps = cells.iter().skip(1).filter(|cell| !cell.attached).count() as f32 * Self::inline_gap(&m, *spacing);
+                let naturals = self.inline_naturals(ctx, theme, &m, cells, f32::INFINITY);
+                cells.iter().zip(naturals).map(|(cell, natural)| if cell.grow > 0.0 { natural.max(m.gap) } else { natural }).sum::<f32>() + gaps
+            }
+            _ => 0.0,
+        }).fold(0.0, f32::max)
+    }
+
+    fn inline_gap(m: &Metrics, spacing: CellSpacing) -> f32 {
+        match spacing { CellSpacing::Tight => m.f.cell_gap, CellSpacing::Group => m.group_gap }
+    }
+
+    fn inline_naturals(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, m: &Metrics, cells: &[FormCell<'_, I>], width: f32) -> Vec<f32> {
         let mut naturals: Vec<f32> = cells.iter().map(|cell| self.cell_natural(ctx, theme, m, cell).min(width)).collect();
         let tile = |cell: &FormCell<'_, I>| matches!(cell.row.control, FormControl::Tile(_));
         let tile_width = cells.iter().zip(&naturals).filter(|(cell, _)| tile(cell)).map(|(_, natural)| *natural).fold(0.0, f32::max);
         for (cell, natural) in cells.iter().zip(&mut naturals) {
             if tile(cell) { *natural = tile_width; }
         }
+        naturals
+    }
+
+    fn inline_cells(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, m: &Metrics, cells: &[FormCell<'_, I>], spacing: CellSpacing, width: f32) -> (Vec<Rect>, f32) {
+        let gap = Self::inline_gap(m, spacing);
+        let naturals = self.inline_naturals(ctx, theme, m, cells, width);
         let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
         for (index, cell) in cells.iter().enumerate() {
             match runs.last_mut() {
@@ -3358,6 +3379,42 @@ mod tests {
     use super::*;
     use ctk::{Component, Components, Effect, KeyModifiers, SceneAssembly, ToggleCatalog, DialogCatalog};
     use ctk_scene::TransformTree;
+
+    #[test]
+    fn inline_width_keeps_the_row_whole_with_the_standard_gap_in_its_spacer() {
+        struct Probe(f32, Vec<Rect>);
+        impl Component for Probe {
+            type Key = u8;
+            type BuildCtx<'a> = CapyTheme;
+            type EventCtx<'a> = ();
+            type Target = ();
+            type Msg = ();
+            fn key(&self) -> u8 { 0 }
+            fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, (), u8>) {
+                let theme = inputs.current_frame();
+                let action = |icon| FormAction { label: "", icon, text: false, flat: false, enabled: true };
+                let option = |icon| FormOption { label: "", face: OptionFace::Icon(icon), selected: false, enabled: true };
+                let cell = |id, label, control, caption, grow| FormCell { row: FormRow { id, label, description: "", control, enabled: true }, caption, grow, attached: false };
+                let cells = vec![
+                    cell(1u8, "Empfindlichkeit", FormControl::Actions(vec![action("layer-minus-symbolic"), action("layer-plus-symbolic")]), Caption::Before, 0.0),
+                    cell(2, "", FormControl::Value(""), Caption::Hidden, 1.0),
+                    cell(3, "Richtung", FormControl::Options(vec![option("layer-plus-symbolic"), option("layer-minus-symbolic")]), Caption::Before, 0.0),
+                ];
+                let form = Form { blocks: vec![FormBlock::Inline { cells, spacing: CellSpacing::Group }] };
+                let FormBlock::Inline { cells, spacing } = &form.blocks[0] else { unreachable!() };
+                self.0 = form.inline_width(out, theme, FormStyle::Panel);
+                self.1 = form.inline_cells(out, theme, &Metrics::new(theme, FormStyle::Panel), cells, *spacing, self.0).0;
+            }
+        }
+        let theme = CapyTheme::light_default();
+        let mut assembly = SceneAssembly::new(TransformTree::new(), [800.0, 600.0], 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.push(Probe(0.0, Vec::new()));
+        comps.build_scene(&theme, [800.0, 600.0], 1.0, &mut assembly.splice_target());
+        let rects = comps.get(&0).map(|probe| probe.1.clone()).expect("probe built");
+        assert!(rects.iter().all(|rect| rect.y == rects[0].y), "one line at its inline width: {rects:?}");
+        assert_eq!(rects[1].width, theme.metrics.spacing.sm, "the spacer keeps the standard gap: {rects:?}");
+    }
 
     #[test]
     fn brush_column_single_line_rows_hold_their_control_at_every_tile_size() {

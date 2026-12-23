@@ -125,6 +125,10 @@ fn response_utilities_open_inside_the_clear_canvas_after_native_measurement() {
         let area=s.layout(viewport).work_area;let initial=bounds(&s);
         assert_eq!(initial.x+initial.width,area.x+area.width-16.,"{command:?} clears the right panel");
         assert_eq!(initial.y,area.y+16.,"{command:?} clears the upper panel");
+        dispatch(&mut s,PressureCalibrationAction::Measure{extent:[414.,622.],viewport});
+        let wider=bounds(&s);
+        assert_eq!([wider.x+wider.width,wider.y,wider.width],[initial.x+initial.width,initial.y,414.],"{command:?} grows away from the right panel");
+        dispatch(&mut s,PressureCalibrationAction::Measure{extent:[384.,622.],viewport});
         for (phase,position) in [(ContactPhase::Down,[initial.x+30.,initial.y+20.]),(ContactPhase::Move,[500.,300.]),(ContactPhase::Up,[500.,300.])] {
             dispatch(&mut s,PressureCalibrationAction::Drag{phase,position,viewport});
         }
@@ -132,6 +136,40 @@ fn response_utilities_open_inside_the_clear_canvas_after_native_measurement() {
         dispatch(&mut s,PressureCalibrationAction::Measure{extent:[384.,622.],viewport});assert_eq!(bounds(&s),moved);
         dispatch(&mut s,PressureCalibrationAction::Cancel);invoke(&mut s,command);
         dispatch(&mut s,PressureCalibrationAction::Measure{extent:[384.,622.],viewport});assert_eq!(bounds(&s),initial);
+    }
+}
+
+#[test]
+fn a_remeasure_that_moves_a_response_utility_cancels_its_curve_contact() {
+    let viewport=[1600.,1000.];
+    for command in [CommandId::PenPressure,CommandId::PenTilt] {
+        let mut s=session(Platform::Gtk);
+        let panel=|s:&UiSession<Recorder>| if command==CommandId::PenTilt {s.state.tilt_calibration.as_ref().unwrap().panel.clone()}
+            else {s.state.pressure_calibration.as_ref().unwrap().clone()};
+        let measure=|s:&mut UiSession<Recorder>,extent| {
+            let action=PressureCalibrationAction::Measure{extent,viewport};
+            s.dispatch(if command==CommandId::PenTilt {UiAction::TiltCalibration{id:panel(s).id,action:TiltCalibrationAction::Panel{action}}}
+                else {UiAction::PressureCalibration{id:panel(s).id,action}}).unwrap();
+        };
+        let contact=|s:&mut UiSession<Recorder>,phase,point| {
+            let (id,epoch)=(panel(s).id,panel(s).editor.controls.epoch);
+            let target=if command==CommandId::PenTilt {CurveEditorTarget::Tilt{id}} else {CurveEditorTarget::Pressure{id}};
+            s.dispatch(UiAction::CurveEditor{target,action:CurveEditorAction::Contact{epoch,phase,point,extent:[100.,100.],pick_radius:None}}).unwrap();
+        };
+        invoke(&mut s,command);
+        measure(&mut s,[384.,622.]);
+        let original=panel(&s).editor.points;
+        let engine=(command==CommandId::PenPressure).then(|| source(&s));
+        contact(&mut s,ContactPhase::Down,[50.,30.]);
+        contact(&mut s,ContactPhase::Move,[50.,20.]);
+        measure(&mut s,[384.,622.]);
+        assert_ne!(panel(&s).editor.points,original,"{command:?}: an unchanged measurement keeps the contact");
+        measure(&mut s,[414.,622.]);
+        assert_eq!(panel(&s).editor.points,original,"{command:?}: moving the plot under the pen cancels the contact");
+        assert!(engine.as_ref().is_none_or(|engine| *engine==source(&s)),"{command:?}: the engine draws with the restored curve");
+        contact(&mut s,ContactPhase::Move,[50.,10.]);
+        contact(&mut s,ContactPhase::Up,[50.,10.]);
+        assert_eq!(panel(&s).editor.points,original,"{command:?}: the rest of the contact is ignored");
     }
 }
 

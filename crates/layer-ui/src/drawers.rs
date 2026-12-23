@@ -139,6 +139,8 @@ pub struct ContentDrawer {
     pub compact: bool,
 }
 
+pub const FLOATING_PANEL_MEDIUM_MIN_SIDE: f32 = 720.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawerScale(f32);
 
@@ -155,6 +157,11 @@ impl DrawerScale {
 
     pub fn dialog() -> Self {
         Self::from_tile_height(TileStyle::Medium.size()[1])
+    }
+
+    pub fn floating_panel(viewport: [f32; 2]) -> Self {
+        let tile = if viewport[0].min(viewport[1]) < FLOATING_PANEL_MEDIUM_MIN_SIDE { TileStyle::Small } else { TileStyle::Medium };
+        Self::from_tile_height(tile.size()[1])
     }
 
     pub const fn factor(self) -> f32 {
