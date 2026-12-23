@@ -1790,6 +1790,18 @@ impl PresentedList {
         let _ = self.contact_ops(phase, dy, t);
     }
 
+    fn max(&self) -> f32 { self.host.latest_layout().scroll_bindings.get(&self.key).expect("brushes binding").max_scroll_y }
+
+    fn fling_past_end(&mut self, t: &mut u64) -> f32 {
+        let steps = [-35.0, -70.0, -105.0, -140.0];
+        let _ = self.drag(&steps, t);
+        *t += 8_000_000;
+        self.contact(ContactPhase::Up, steps[3], *t);
+        let shown = self.present(*t);
+        assert!(shown > self.max() && self.comp.is_active(), "the fling carries the list past its end: {shown} of {}", self.max());
+        shown
+    }
+
     fn rebuild(&mut self, t: u64) {
         self.seq += 1;
         self.built = self.host.build_scene(Self::VP, 1.0, Some(true), t);
@@ -2051,6 +2063,36 @@ fn a_touch_or_pen_down_on_a_coasting_brushes_list_stops_it_and_drags_immediately
     let up_m = mouse_list.host.pointer_event(ContactPhase::Up, PointerButton::Primary, mouse_list.at, PresentedList::VP, tm + 20_000_000);
     assert!(has_selection(&down_m.ops) || has_selection(&up_m.ops),
         "positive control — mouse click on coasting list remains unchanged and selects the row: d={:?} u={:?}", down_m.ops, up_m.ops);
+}
+
+#[test]
+fn a_finger_holding_a_list_caught_past_its_end_keeps_it_there_through_a_rebuild_and_springs_back_from_there() {
+    for pen in [false, true] {
+        let mut list = PresentedList::brushes(pen, 465.0);
+        let mut t = 1_000_000_000u64;
+        let (presented, max) = (list.fling_past_end(&mut t), list.max());
+        t += 1_000_000;
+        let down = list.contact_ops(ContactPhase::Down, 0.0, t);
+        let held = down.iter().find_map(|op| match op { AppOutputOp::Effect(Effect::ScrollTo(key, y)) if *key == list.key => Some(*y), _ => None });
+        assert!(held == Some(presented) && down.iter().any(|op| matches!(op, AppOutputOp::Effect(Effect::CancelFling(key)) if *key == list.key)),
+            "pen {pen}: Down stops the list where it shows, {presented}: {down:?}");
+        let before = [list.present(t), list.present(t + 8_000_000)];
+        list.rebuild(t + 8_000_000);
+        let rebuilt = list.built.scene.scrolls.get(list.scroll_id()).expect("brushes scroll node").offset.current()[1];
+        let after = [list.present(t + 8_000_000), list.present(t + 16_000_000)];
+        assert!(before.iter().chain([&rebuilt]).chain(&after).all(|y| (y - presented).abs() < 0.01),
+            "pen {pen}: the held list stays at {presented}, past its end at {max}, through a rebuild: before {before:?}, rebuilt {rebuilt}, after {after:?}");
+        t += 16_000_000;
+        let _ = list.contact_ops(ContactPhase::Up, 0.0, t);
+        let mut path = vec![after[1], list.present(t)];
+        for _ in 0..120 {
+            if !list.comp.is_active() { break; }
+            t += 8_333_333;
+            path.push(list.present(t));
+        }
+        assert!(path.windows(2).all(|pair| pair[1] <= pair[0] + 1e-3 && pair[0] - pair[1] < 14.0) && *path.last().unwrap() == max && !list.comp.is_active(),
+            "pen {pen}: lifting springs back to {max} from where the list was held, without a jump: {path:?}");
+    }
 }
 
 #[test]

@@ -1772,7 +1772,7 @@ pub(crate) fn build_scene_inner(
         }
         state.brush_settings.library.flush_reveals();
         for (&key, b) in scroll_bindings.iter() {
-            let live = state.scroll_view_mut(key).map_or(b.built_offset_y, |view| { view.on_binding(*b); view.offset_y() });
+            let live = state.scroll_view_mut(key).map_or(b.built_offset_y, |view| { view.on_binding(*b); view.shown_offset_y() });
             if live != b.built_offset_y {
                 assembly.scrolls.scroll_by(b.scroll_id, b.axis.vector(live - b.built_offset_y), &mut assembly.transforms);
                 scroll_damage.push(b.viewport_rect);

@@ -2386,6 +2386,7 @@ impl ScrollView {
 
     pub fn key(&self) -> ScrollAreaKey { self.key }
     pub fn offset_y(&self) -> f32 { self.offset_y }
+    pub fn shown_offset_y(&self) -> f32 { self.offset_y + self.overshoot }
     pub fn built_offset_y(&self) -> f32 { self.built_offset_y }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn has_active_drag(&self) -> bool { self.drag.is_some() || self.thumb_drag.is_some() }
