@@ -7552,7 +7552,7 @@ fn phone_settings_bar_more_opens_shared_panel_with_visibility_toggles_matching_t
                 Some(accesskit::Toggled::True),
                 "{name} dark={dark}: Show Tool Settings Bar must reflect phone_tool_settings_bar (not desktop tool_settings_bar=false)",
             );
-            assert!(a11y_node(&mut h.host, "settings-bar-edit-brush").is_some(), "{name} dark={dark}: Edit Brush footer missing");
+            assert!(a11y_node(&mut h.host, "settings-bar-edit-brush").is_some(), "{name} dark={dark}: Edit Brush missing");
 
             let show_rect = show_toggle.0.unwrap();
             let hide_bar = h.tap(PhoneHarness::center(show_rect));
@@ -7790,11 +7790,11 @@ fn phone_settings_bar_sheet_row_reorder_grips_and_sheet_drag_dismiss_stay_separa
             let rendered_scroll = built.scene.scrolls.get(target.scroll_id).map_or(0.0, |s| s.offset.current()[1]);
             assert!((rendered_scroll - target.max_scroll_y).abs() <= 0.5, "bottom_inset={bottom_inset}: scroll reached end ({rendered_scroll} vs {})", target.max_scroll_y);
         }
-        let footer = a11y_node(&mut h.host, "settings-bar-edit-brush").expect("iPhone Edit Brush button at scroll end");
-        let clearance = sheet.max_y() - footer.max_y() + layer_ui_kit::CAPY_METRICS.radius.control;
+        let last = a11y_node(&mut h.host, "settings-bar-show-toggle").expect("iPhone Show tool settings bar row at scroll end");
+        let clearance = sheet.max_y() - last.max_y() + layer_ui_kit::CAPY_METRICS.radius.control;
         assert!(
             clearance >= 39.0 - 0.5,
-            "bottom_inset={bottom_inset}: Edit Brush bottom clearance {clearance:.2} must clear 39px (47-8) iPhone corners",
+            "bottom_inset={bottom_inset}: last row bottom clearance {clearance:.2} must clear 39px (47-8) iPhone corners",
         );
     }
 }
@@ -10762,4 +10762,54 @@ fn phone_zen_capy_tile_stays_reachable_by_finger_when_controls_ignore_fingers() 
     let u = h.host.dispatch_pointer(ctk::PointerEvent::from_source(src, ctk::PointerPhase::Up, zen_capy_pt, h.viewport, t + 10_000_000).with_device_ns(t + 10_000_000).with_palm(palm));
     let exit: Vec<_> = d.into_ui_actions().chain(u.into_ui_actions()).collect();
     assert!(!exit.is_empty(), "in phone Zen mode, finger tap on visible Capy tile must exit Zen so Preferences stays reachable");
+}
+
+#[test]
+fn phone_brush_settings_sheet_header_holds_reset_and_edit_brush_at_the_right_with_no_footer() {
+    let a11y_rect = |host: &mut WorkspaceHost, author: &str| {
+        let tree = host.build_accessibility_tree();
+        tree.nodes.into_iter().find(|(_, n)| n.author_id() == Some(author)).and_then(|(_, n)| {
+            n.bounds().map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+        })
+    };
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    let _ = h.frame();
+    let shown = |snap: &UiSnapshot| snap.bar_view(CanvasBarSlot::Settings).unwrap()
+        .entries.iter().filter(|e| e.visible && e.item.is_some()).map(|e| e.id.clone()).collect::<Vec<_>>();
+    let bar = h.snap.bar_view(CanvasBarSlot::Settings).unwrap();
+    let (key, title) = (bar.key.as_deref().unwrap().to_owned(), bar.label.as_deref().unwrap().to_owned());
+    assert!(key.starts_with("brush/"));
+    let before = shown(&h.snap);
+    let more = a11y_rect(&mut h.host, "settings-bar-more").expect("settings-bar-more");
+    let acts = h.tap(PhoneHarness::center(more));
+    h.apply(acts);
+    h.now += 1_000 * MS;
+    let built = h.frame();
+    assert_eq!(h.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::SettingsBar));
+    let sheet = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+    let title_r = built.scene.display_list.commands.iter().find_map(|c| match c {
+        DrawCmd::TextRun(run) if run.text.as_ref() == title => Some(run.rect),
+        _ => None,
+    }).expect("title");
+    let reset_r = a11y_rect(&mut h.host, "settings-bar-reset").expect("Reset in the sheet");
+    let edit_r = a11y_rect(&mut h.host, "settings-bar-edit-brush").expect("Edit Brush in the sheet");
+    let first = h.snap.bar_view(CanvasBarSlot::Settings).unwrap().entries.iter()
+        .find(|e| e.visible && e.item.is_some()).map(|e| e.id.clone()).unwrap();
+    let eye_r = a11y_rect(&mut h.host, &format!("settings-bar-eye-{first}")).expect("eye toggle");
+    assert!(title_r.x < reset_r.x && title_r.max_x() <= reset_r.x, "title {title_r:?} left of Reset {reset_r:?}");
+    assert!(reset_r.max_x() <= edit_r.x && edit_r.max_x() <= sheet.max_x() && sheet.max_x() - edit_r.max_x() < 24.0, "Reset {reset_r:?} then Edit Brush {edit_r:?} at the right of {sheet:?}");
+    assert!((reset_r.y + reset_r.height * 0.5 - edit_r.y - edit_r.height * 0.5).abs() < 0.5 && edit_r.max_y() <= eye_r.y, "both in the header above {eye_r:?}");
+    for r in [reset_r, edit_r] { assert!(r.width >= 44.0 && r.height >= 44.0, "touch target {r:?}"); }
+
+    let eye = h.tap(PhoneHarness::center(eye_r));
+    h.apply(eye);
+    let _ = h.frame();
+    assert!(h.session.state().workspace.layout.bar_settings.contains_key(&key));
+    assert_ne!(shown(&h.snap), before);
+    let reset_r = a11y_rect(&mut h.host, "settings-bar-reset").expect("Reset in the sheet");
+    let acts = h.tap(PhoneHarness::center(reset_r));
+    h.apply(acts);
+    let _ = h.frame();
+    assert!(!h.session.state().workspace.layout.bar_settings.contains_key(&key));
+    assert_eq!(shown(&h.snap), before);
 }

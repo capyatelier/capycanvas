@@ -2239,6 +2239,7 @@ mod tests {
             key: Some(std::sync::Arc::from("filter/blur")),
             label: Some("Gaussian Blur".to_owned()),
             items: vec![scope],
+            resettable: false,
             entries: Vec::new(),
             completion: vec![
                 btn(CommandId::Crop, "window-close-symbolic", "Cancel", false),

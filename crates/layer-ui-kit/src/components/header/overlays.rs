@@ -2895,6 +2895,7 @@ mod tests {
         let bar = CanvasBarView {
             context: CanvasBarContext { generation: 3, kind: CanvasBarKind::Settings },
             key: None,
+            resettable: false,
             label: Some("Blur".to_owned()),
             items: vec![CanvasBarItem {
                 option: ToolOption::Choice {

@@ -972,6 +972,8 @@ pub fn paint_tool_set_row_styled<T, O>(
     res
 }
 
+pub fn reset_dot_reserve(theme: &CapyTheme) -> f32 { theme.metrics.form.change_button + 2.0 }
+
 pub fn reset_dot_target(theme: &CapyTheme, label: Rect, after: f32) -> Rect {
     let side = theme.metrics.form.change_button;
     Rect::new(after.min(label.max_x() - side), label.y + (label.height - side) * 0.5, side, side)
@@ -1003,6 +1005,16 @@ pub fn paint_leading_panel_button<T, O>(
     rect
 }
 
+fn tool_action_content_width(theme: &CapyTheme, icon: Option<&'static str>, text_w: f32, changed_dot: bool) -> f32 {
+    let m = &theme.metrics;
+    icon.map_or(0.0, |_| m.icon.md + m.spacing.md) + text_w + if changed_dot { BRUSH_SETTING_DOT_SIZE + m.spacing.md } else { 0.0 }
+}
+
+pub fn tool_action_button_width<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, icon: Option<&'static str>, label: &str, bold: bool, changed_dot: bool) -> f32 {
+    let style = if bold { theme.metrics.typography.header } else { theme.metrics.typography.body };
+    (tool_action_content_width(theme, icon, ctx.measure_text(label, style, None).width, changed_dot) + PANEL_CONTROL_METRICS.field_padding * 2.0).ceil()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_tool_action_button<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
@@ -1020,10 +1032,9 @@ pub fn paint_tool_action_button<T, O>(
     let fg = if disabled { c.text.with_alpha(0.45) } else { c.text };
     let style = if bold { m.typography.header } else { m.typography.body };
     let text_w = ctx.measure_text(label, style, None).width;
-    let icon_w = icon.map_or(0.0, |_| m.icon.md + m.spacing.md);
     let dot_w = if changed_dot { BRUSH_SETTING_DOT_SIZE + m.spacing.md } else { 0.0 };
     let pad = PANEL_CONTROL_METRICS.field_padding;
-    let total_w = (icon_w + text_w + dot_w).min(rect.width - pad * 2.0).max(0.0);
+    let total_w = tool_action_content_width(theme, icon, text_w, changed_dot).min(rect.width - pad * 2.0).max(0.0);
     let mut x = rect.x + (rect.width - total_w) * 0.5;
     if let Some(name) = icon {
         let ir = Rect::new(x, rect.y + (rect.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);

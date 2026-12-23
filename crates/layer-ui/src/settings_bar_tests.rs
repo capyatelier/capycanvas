@@ -444,6 +444,7 @@ fn command_bar_single_choice_group_keeps_its_submenu_in_more() {
     s.state.canvas_bar = Some(CanvasBarView {
         context,
         key: None,
+        resettable: false,
         label: None,
         entries: Vec::new(),
         items: vec![CanvasBarItem::plain(

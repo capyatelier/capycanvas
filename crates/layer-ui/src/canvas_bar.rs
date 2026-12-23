@@ -349,6 +349,8 @@ pub struct CanvasBarView {
     pub entries: Vec<SettingsBarEntry>,
     /// Apply, Cancel and similar exits, shown after More and never overflowed.
     pub completion: Vec<CanvasBarItem>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub resettable: bool,
     pub placement: CanvasBarPlacement,
     /// Document-space bounds of the object, `[min_x, min_y, max_x, max_y]`.
     pub anchor: Option<[f32; 4]>,
@@ -1309,6 +1311,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             items,
             entries: Vec::new(),
             completion,
+            resettable: false,
             placement: plan.placement.unwrap_or(if visible {
                 CanvasBarPlacement::NearObject
             } else {
@@ -1345,6 +1348,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 items,
                 entries,
                 completion: Vec::new(),
+                resettable: self.state.workspace.layout.bar_settings.contains_key(key),
             });
         }
         self.brush_settings_bar()
@@ -1410,6 +1414,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     items: source.items,
                     entries: source.entries,
                     completion: source.completion,
+                    resettable: source.resettable,
                     placement: CanvasBarPlacement::BottomEdge,
                     anchor: None,
                 }));
@@ -1485,6 +1490,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && bar.items == source.items
                 && bar.entries == source.entries
                 && bar.completion == source.completion
+                && bar.resettable == source.resettable
         }) {
             return retired | ref_cleared;
         }
@@ -1495,6 +1501,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             items: source.items,
             entries: source.entries,
             completion: source.completion,
+            resettable: source.resettable,
             placement: CanvasBarPlacement::BottomEdge,
             anchor: None,
         });

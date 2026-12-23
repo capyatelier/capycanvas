@@ -224,7 +224,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let brush = self.engine.configured_brush();
                     let raw_base = tool_settings::base_setting(&id);
                     let base = tool_settings::stored(raw_base, brush);
-                    if !self.tool_setting_offered(base) { return Err("This setting is not used by the selected tool".into()); }
+                    if !self.tool_setting_offered(base) && self.bound_brush_setting(base).is_none() { return Err("This setting is not used by the selected tool".into()); }
                     let edits: Vec<_> = if raw_base != id {
                         let dynamic = tool_settings::dynamics_of(base).map(|(dynamic, _)| dynamic)
                             .find(|&dynamic| dynamic == id)

@@ -208,6 +208,15 @@ pub struct SettingsBarEntry {
     pub id: String,
     pub visible: bool,
     pub item: Option<CanvasBarItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset: Option<crate::ToolPanelReset>,
+}
+
+impl SettingsBarEntry {
+    fn bound(entry: BarEntry, item: Option<CanvasBarItem>, state: &UiState) -> Self {
+        let reset = item.as_ref().and_then(|item| state.option_reset(&item.option));
+        Self { id: entry.id, visible: entry.visible, item, reset }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1036,7 +1045,7 @@ impl UiState {
             .into_iter()
             .map(|entry| {
                 let item = bind_setting_item(&mut options, &entry.id, &self.localization);
-                SettingsBarEntry { id: entry.id, visible: entry.visible, item }
+                SettingsBarEntry::bound(entry, item, self)
             })
             .collect();
         Some((key, entries))
@@ -1049,6 +1058,7 @@ pub(super) struct SettingsBarSource {
     pub items: Vec<CanvasBarItem>,
     pub entries: Vec<SettingsBarEntry>,
     pub completion: Vec<CanvasBarItem>,
+    pub resettable: bool,
 }
 
 fn filter_param_icon(key: &str, kind: &layer_core::EffectParameterKind, dimension: layer_core::authored::Dimension) -> &'static str {
@@ -1313,44 +1323,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         let label = self.tools.label(preset, loc)
             .map(|name| name.to_string())
             .unwrap_or_else(|| self.state.settings_bar_title(&key));
-        let ring = self.brush_ring_settings();
-        let ring_ids: Vec<&'static str> = ring.iter().map(|s| s.id).collect();
-        let panel = self.state.tool_settings_panel();
-        let panel_ids = panel_row_setting_ids(&panel);
-
-        let mut options = self.state.tool_setting_options();
-        for setting in self.bound_brush_settings() {
-            if !options.iter().any(|o| matches!(o, ToolOption::Numeric(f) if f.id == setting.id)) {
-                options.push(ToolOption::Numeric(setting));
-            }
-        }
-
-        let saved = self.state.workspace.layout.bar_settings.get(&key)
+        let own = self.state.workspace.layout.bar_settings.get(&key);
+        let saved = own
             .or_else(|| (base != preset).then(|| self.state.workspace.layout.bar_settings.get(&format!("brush/{base}"))).flatten())
             .map(Vec::as_slice);
-        let mut defaults: Vec<(&str, bool)> = panel_ids.iter().map(|&id| (id, saved.is_none() && ring_ids.contains(&id))).collect();
-        for &id in &ring_ids {
-            if !defaults.iter().any(|(d, _)| *d == id) {
-                defaults.push((id, saved.is_none()));
-            }
-        }
-        if let Some(saved_entries) = saved {
-            for entry in saved_entries {
-                if !defaults.iter().any(|(d, _)| *d == entry.id)
-                    && let Some(id) = options.iter().find_map(|o| match o {
-                        ToolOption::Numeric(f) if f.id == entry.id => Some(f.id),
-                        _ => None,
-                    })
-                {
-                    defaults.push((id, false));
-                }
-            }
-        }
-        let entries: Vec<SettingsBarEntry> = resolve_bar_entries(saved, &defaults)
+        let (resolved, mut options, ring_ids) = self.brush_bar_entries(saved);
+        let entries: Vec<SettingsBarEntry> = resolved
             .into_iter()
             .map(|entry| {
                 let item = bind_setting_item(&mut options, &entry.id, loc);
-                SettingsBarEntry { id: entry.id, visible: entry.visible, item }
+                SettingsBarEntry::bound(entry, item, &self.state)
             })
             .collect();
         if !entries.iter().any(|e| e.item.is_some()) {
@@ -1363,7 +1345,50 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .filter_map(|&id| entries.iter().find(|e| e.id == id && e.visible).and_then(|e| e.item.clone()))
                 .collect()
         };
-        Some(SettingsBarSource { key, label, items, entries, completion: Vec::new() })
+        let resettable = own.is_some() || self.command_flags(CommandId::ResetBrush).0;
+        Some(SettingsBarSource { key, label, items, entries, completion: Vec::new(), resettable })
+    }
+
+    fn brush_bar_entries(&self, saved: Option<&[BarEntry]>) -> (Vec<BarEntry>, Vec<ToolOption>, Vec<&'static str>) {
+        let ring_ids: Vec<&'static str> = self.brush_ring_settings().iter().map(|s| s.id).collect();
+        let panel_ids = panel_row_setting_ids(&self.state.tool_settings_panel());
+        let mut options = self.state.tool_setting_options();
+        let (brush, brush_defaults) = (self.engine.configured_brush(), self.paint_setting_defaults());
+        for setting in self.bound_brush_settings() {
+            if !options.iter().any(|o| matches!(o, ToolOption::Numeric(f) if f.id == setting.id)) {
+                options.push(ToolOption::Numeric(setting.with_details(brush, brush_defaults.as_ref(), self.localization())));
+            }
+        }
+        let mut defaults: Vec<(&str, bool)> = panel_ids.iter().map(|&id| (id, saved.is_none() && ring_ids.contains(&id))).collect();
+        for &id in &ring_ids {
+            if !defaults.iter().any(|(d, _)| *d == id) {
+                defaults.push((id, saved.is_none()));
+            }
+        }
+        for entry in saved.unwrap_or_default() {
+            if !defaults.iter().any(|(d, _)| *d == entry.id)
+                && let Some(id) = options.iter().find_map(|o| match o {
+                    ToolOption::Numeric(f) if f.id == entry.id => Some(f.id),
+                    _ => None,
+                })
+            {
+                defaults.push((id, false));
+            }
+        }
+        (resolve_bar_entries(saved, &defaults), options, ring_ids)
+    }
+
+    pub(crate) fn bar_list_is_default(&self, key: &str, entries: &[BarEntry]) -> bool {
+        if let Some(defaults) = schema_defaults(key) {
+            return resolve_bar_entries(Some(entries), defaults) == resolve_bar_entries(None, defaults);
+        }
+        let preset = self.state.brush.preset;
+        if key != format!("brush/{preset}") || self.brush_settings_bar().is_none() {
+            return false;
+        }
+        let base = self.tools.base_id(preset);
+        let inherited = (base != preset).then(|| self.state.workspace.layout.bar_settings.get(&format!("brush/{base}"))).flatten();
+        self.brush_bar_entries(Some(entries)).0 == self.brush_bar_entries(inherited.map(Vec::as_slice)).0
     }
 
     pub(super) fn filter_settings_bar(&self) -> Option<SettingsBarSource> {
@@ -1609,7 +1634,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     })
                 },
             };
-            SettingsBarEntry { id: entry.id, visible: entry.visible, item }
+            SettingsBarEntry::bound(entry, item, &self.state)
         }).collect();
 
         let visible_indices: Vec<usize> = entries.iter().enumerate()
@@ -1664,6 +1689,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         );
         let completion = vec![cancel, apply];
 
-        Some(SettingsBarSource { key, label: title, items, entries, completion })
+        let resettable = self.state.workspace.layout.bar_settings.contains_key(&key);
+        Some(SettingsBarSource { key, label: title, items, entries, completion, resettable })
     }
 }

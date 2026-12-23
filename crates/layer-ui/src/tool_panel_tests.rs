@@ -154,7 +154,7 @@ fn tool_setting_options_groups_published_modes_gradient_reverse_and_single_bar_i
     let view = CanvasBarView {
         context: CanvasBarContext { generation: 1, kind: CanvasBarKind::Picker },
         key: None, label: None, items: vec![item], entries: Vec::new(), completion: Vec::new(),
-        placement: CanvasBarPlacement::BottomEdge, anchor: None,
+        resettable: false, placement: CanvasBarPlacement::BottomEdge, anchor: None,
     };
     let state = view.action(1, &reverse.action).expect("single ToolSetItem action resolves");
     assert!(state.enabled);

@@ -858,6 +858,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             builder.target(ControlTarget::SettingsBar { context: bar.context, toolbar: self.state.toolbar_context(), adoption_serial: self.controls.adoption_serial })
         };
         self.push_bar_items(&mut builder, target, bar.items.iter().chain(bar.entries.iter().filter_map(|e| e.item.as_ref())).chain(&bar.completion));
+        for reset in bar.entries.iter().filter_map(|e| e.reset.as_ref()) { builder.push_action(target, reset.action.clone()); }
         if !is_filter {
             builder.push_kind(target, OfferKind::HideBar(super::notices::HiddenBar::ToolSettings, CommandId::ShowToolSettingsBar));
             if bar.key.as_deref().is_some_and(|k| k.starts_with("brush/")) && self.command(CommandId::EditBrush).enabled {

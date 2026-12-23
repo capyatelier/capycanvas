@@ -5122,6 +5122,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .is_some_and(|drawer| drawer.layer_properties == Some(true))) {
                     return Ok(UiChange::default());
                 }
+                let (action, reset_brush) = match action {
+                    CustomizationAction::ResetBarSettings { key } if key == format!("brush/{}", self.state.brush.preset) =>
+                        (CustomizationAction::ResetBarSettings { key }, self.command_flags(CommandId::ResetBrush).0),
+                    CustomizationAction::SetBarSettings { key, entries } if self.bar_list_is_default(&key, &entries) =>
+                        (CustomizationAction::ResetBarSettings { key }, false),
+                    action => (action, false),
+                };
+                let brush_reset = if reset_brush { self.dispatch(UiAction::Invoke { command: CommandId::ResetBrush })? } else { UiChange::default() };
                 let invalidates_controls = {
                     use CustomizationAction as C;
                     match &action {
@@ -5187,13 +5195,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     Ok(changed)
                 })?;
                 if is_bar_settings && changed == 0 {
-                    return Ok(UiChange::default());
+                    return Ok(brush_reset);
                 }
                 let mut changed = changed;
                 if invalidates_controls && changed & LAYOUT != 0 {
                     changed |= self.invalidate_workspace_controls(false);
                 }
-                (changed, false)
+                (changed | brush_reset.regions, brush_reset.canvas_wake)
             }
             UiAction::ChooseToolVariant { anchor, variant } => return self.choose_tool_variant(anchor,variant),
             UiAction::Bubble { action } => return self.bubble_action(action),
@@ -8409,15 +8417,17 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn paint_tool_settings(&self, with_details: bool) -> Vec<ToolSetting> {
-        let defaults = with_details
-            .then(|| self.tools.type_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space).ok())
-            .flatten();
+        let defaults = with_details.then(|| self.paint_setting_defaults()).flatten();
         let brush = self.engine.configured_brush();
         tool_settings::controls(self.state.brush.base, brush, &self.state.localization)
             .into_iter()
             .filter(|control| (defaults.is_some() || !tool_settings::editor_only(control.id)) && self.paint_setting_applies(control.id))
-            .map(|control| match &defaults { Some(defaults) => control.with_details(brush, defaults, &self.state.localization), None => control })
+            .map(|control| control.with_details(brush, defaults.as_ref(), &self.state.localization))
             .collect()
+    }
+
+    fn paint_setting_defaults(&self) -> Option<layer_core::BrushSnapshot> {
+        self.tools.type_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space).ok()
     }
 
     fn paint_setting_applies(&self, id: &str) -> bool {

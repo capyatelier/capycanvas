@@ -21,10 +21,19 @@ pub struct ToolPanelNumber {
     pub reset: Option<ToolPanelReset>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ToolPanelReset {
     pub tooltip: Arc<str>,
     pub action: UiAction,
+}
+
+impl ToolPanelReset {
+    pub fn for_setting(setting: &ToolSetting) -> Option<Self> {
+        (setting.details.changed && !crate::tool_settings::is_working_setting(setting.id)).then(|| Self {
+            tooltip: setting.details.default_tooltip.clone(),
+            action: UiAction::BrushSettings { action: crate::BrushSettingsAction::ResetSetting { id: setting.id.into() } },
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,17 +128,28 @@ impl ToolPanelRow {
 }
 
 impl UiState {
+    fn choice_reset(&self, id: &str) -> Option<ToolPanelReset> {
+        let id = if id == ToolActionGroup::ColorMixing.id() { crate::tool_settings::COLOR_MIXING } else { id };
+        self.changed_choices.iter().find(|(choice, ..)| *choice == id)
+            .map(|(_, tooltip, action)| ToolPanelReset { tooltip: tooltip.clone(), action: action.clone() })
+    }
+
+    pub(crate) fn option_reset(&self, option: &ToolOption) -> Option<ToolPanelReset> {
+        match option {
+            ToolOption::Numeric(setting) => ToolPanelReset::for_setting(setting),
+            ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => self.choice_reset(id),
+            _ => None,
+        }
+    }
+
     pub fn tool_settings_panel(&self) -> ToolPanelView {
         let context = self.toolbar_context();
-        let choice_reset = |id: &str| self.changed_choices.iter().find(|(choice, ..)| *choice == id)
-            .map(|(_, tooltip, action)| ToolPanelReset { tooltip: tooltip.clone(), action: action.clone() });
         let option = |option: &ToolOption| {
-            let option = option.clone();
-            let reset = match &option {
-                ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => choice_reset(id),
+            let reset = match option {
+                ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => self.choice_reset(id),
                 _ => None,
             };
-            ToolPanelRow::Option(option, reset)
+            ToolPanelRow::Option(option.clone(), reset)
         };
         let l = &self.localization;
         if self.layer_tools.tool.picks_color() {
@@ -161,13 +181,7 @@ impl UiState {
             }
         }
         rows.extend(self.tool_extra.iter().filter(|o| o.anchor().is_none()).map(option));
-        let number = |setting: &ToolSetting, entry| ToolPanelNumber {
-            setting: setting.clone(), entry,
-            reset: (setting.details.changed && !crate::tool_settings::is_working_setting(setting.id)).then(|| ToolPanelReset {
-                tooltip: setting.details.default_tooltip.clone(),
-                action: UiAction::BrushSettings { action: crate::BrushSettingsAction::ResetSetting { id: setting.id.into() } },
-            }),
-        };
+        let number = |setting: &ToolSetting, entry| ToolPanelNumber { setting: setting.clone(), entry, reset: ToolPanelReset::for_setting(setting) };
         let entries = self.setting_entries(self.tool_panel_settings(), compact);
         let taper_shown = self.key_settings.as_ref().is_none_or(|keys| keys.contains(&crate::tool_settings::TAPER));
         let taper_option = taper_shown.then(|| {
@@ -242,7 +256,7 @@ impl UiState {
                         dropdowns.push(group);
                         let items = joined.iter().filter(|(a, _)| a.checkable && a.group() == Some(group))
                             .map(|(a, c)| command(a, c, c.label.clone())).collect();
-                        let reset = (group == ToolActionGroup::ColorMixing).then(|| choice_reset(crate::tool_settings::COLOR_MIXING)).flatten();
+                        let reset = (group == ToolActionGroup::ColorMixing).then(|| self.choice_reset(group.id())).flatten();
                         rows.push(if group.segmented() {
                             ToolPanelRow::Segmented { id: group.id(), label: group.localized_label(l), items, reset }
                         } else {

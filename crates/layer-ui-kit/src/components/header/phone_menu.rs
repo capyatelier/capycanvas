@@ -720,6 +720,7 @@ mod tests {
         let filter_bar = CanvasBarView {
             context: CanvasBarContext { generation: 1, kind: CanvasBarKind::Settings },
             key: None,
+            resettable: false,
             label: Some("Gaussian Blur".to_owned()),
             items: vec![CanvasBarItem {
                 option: ToolOption::Choice {

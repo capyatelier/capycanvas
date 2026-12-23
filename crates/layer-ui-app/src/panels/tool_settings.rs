@@ -11,7 +11,7 @@ use layer_ui::{
 };
 use layer_ui_kit::components::controls::{
     GradientBarGeometry, TextRole, ToolChoiceItem, ToolChoices, ToolControlStyle, ToolField,
-    ToolNumberStyle, ToolSettingsList, labeled_control_rows, paint_panel_menu,
+    ToolNumberStyle, ToolSettingsList, labeled_control_rows, paint_panel_menu, reset_dot_reserve,
 };
 use layer_ui_kit::components::form::{
     OrderedListDrag, OrderedListGeometry, OrderedListStep, paint_eye_toggle,
@@ -25,7 +25,7 @@ use layer_ui_kit::components::header::{
     paint_canvas_bar_separator, paint_canvas_bar_tone_swatch, paint_canvas_bar_track_pill,
 };
 use layer_ui_kit::components::number_row::{
-    NumberRow, NumberRowLayout, NumberRowMode, SettingsBarPopover, SettingsBarPopoverOptions, paint_numeric_readout_aligned,
+    NumberRow, NumberRowLayout, NumberRowMode, SettingsBarEditAction, SettingsBarPopover, SettingsBarPopoverOptions, paint_numeric_readout_aligned,
 };
 
 use crate::SliderId;
@@ -359,6 +359,7 @@ impl ToolSettingsPanel {
                 _ => None,
             })
         }).flatten();
+        let edit = edit_brush.map(|cmd| SettingsBarEditAction { icon: cmd.icon, label: &cmd.label, changed: cmd.changed });
         let has_position = ctx.settings_bar_floating;
         let touch_targets = ctx.snapshot.settings.platform.touch_primary();
         let has_toggle = !tool_key.starts_with("filter/");
@@ -378,14 +379,14 @@ impl ToolSettingsPanel {
             let bottom_extra = (corner_r - ctx.theme.metrics.radius.control - margin - pad).max(0.0);
             let popup = SettingsBarPopover::paint_in(
                 &mut ctx.paint, ctx.theme, opener, pad, pad, pad, title, &reset_label, rows.len(),
-                SettingsBarPopoverOptions { has_position: false, touch_targets, has_toggle, has_footer: edit_brush.is_some(), bottom_extra },
+                SettingsBarPopoverOptions { has_position: false, touch_targets, has_toggle, edit, bottom_extra },
             );
             ctx.panel_clip = opener;
             popup
         } else {
             let popup = SettingsBarPopover::paint(
                 &mut ctx.paint, ctx.theme, opener, vp, title, &reset_label, rows.len(),
-                SettingsBarPopoverOptions { has_position, touch_targets, has_toggle, has_footer: edit_brush.is_some(), bottom_extra: 0.0 },
+                SettingsBarPopoverOptions { has_position, touch_targets, has_toggle, edit, bottom_extra: 0.0 },
             );
             ctx.panel_clip = popup.outline.bounds();
             if let Some(generation) = ctx.bar_editor_generation {
@@ -394,15 +395,26 @@ impl ToolSettingsPanel {
             popup
         };
         let reset_key = hash_key(("settings-bar-reset", tool_key));
-        let can_reset = ctx.snapshot.layout.workspace.layout.bar_settings.contains_key(tool_key);
+        let can_reset = bar.resettable;
         let reset_state = ctx.action_state(reset_key, can_reset);
         SettingsBarPopover::paint_reset(&mut ctx.paint, ctx.theme, popup.reset, &reset_label, reset_state);
         super::bind_panel_button(
-            ctx, popup.reset, reset_key,
+            ctx, popup.target(popup.reset), reset_key,
             UiAction::Customize { action: CustomizationAction::ResetBarSettings { key: tool_key.to_owned() } },
             &reset_label,
             super::PanelButtonOptions { enabled: can_reset, author_id: Some("settings-bar-reset"), ..Default::default() },
         );
+        if let (Some(edit_r), Some(edit), Some(cmd)) = (popup.edit, edit, edit_brush) {
+            let edit_key = hash_key(("settings-bar-edit-brush", tool_key));
+            let edit_state = ctx.action_state(edit_key, cmd.enabled);
+            SettingsBarPopover::paint_edit(&mut ctx.paint, ctx.theme, edit_r, edit, edit_state);
+            super::bind_panel_button(
+                ctx, popup.target(edit_r), edit_key,
+                UiAction::Invoke { command: layer_ui::CommandId::EditBrush },
+                &cmd.label,
+                super::PanelButtonOptions { enabled: cmd.enabled, author_id: Some("settings-bar-edit-brush"), ..Default::default() },
+            );
+        }
         let drag_id = self.bar_drag.as_ref().map(|(id, _)| *id);
         let total = rows.len();
         ctx.with_scroll(popup.list, popup.body_height, |ctx, _| {
@@ -410,7 +422,9 @@ impl ToolSettingsPanel {
                 let row_id = hash_key(entry.id.as_str());
                 let icon = item.icon;
                 let label = bar_item_name(item);
-                let row = popup.row(ctx.theme, vis_idx, icon.is_some());
+                let mut row = popup.row(ctx.theme, vis_idx, icon.is_some());
+                let label_span = Rect { width: row.control.x - row.label.x, ..row.label };
+                if entry.reset.is_some() { row.label.width = (row.label.width - reset_dot_reserve(ctx.theme)).max(0.0); }
                 let eye_key = hash_key(("settings-bar-eye", entry.id.as_str()));
                 let eye_state = ctx.action_state(eye_key, true);
                 paint_eye_toggle(&mut ctx.paint, ctx.theme, row.eye, entry.visible, true, eye_state);
@@ -420,6 +434,10 @@ impl ToolSettingsPanel {
                     super::PanelButtonOptions { role: accesskit::Role::Switch, toggled: Some(entry.visible), icon_only: true, author_id: Some(&eye_author), ..Default::default() },
                 );
                 SettingsBarPopover::paint_row_meta(&mut ctx.paint, ctx.theme, &row, icon, label, entry.visible, drag_id == Some(row_id));
+                if let Some(reset) = &entry.reset {
+                    let after = label_end(ctx, row.label, label);
+                    paint_reset_dot(ctx, label_span, after, reset, hash_key(("settings-bar-setting-reset", entry.id.as_str())), true);
+                }
                 let author = format!("settings-bar-popover-{}", entry.id);
                 let paint_check = |ctx: &mut PanelContentContext<'_>, key: u64, on: bool, enabled: bool, action: UiAction, tip: &str| {
                     let box_r = row.square_control();
@@ -596,19 +614,6 @@ impl ToolSettingsPanel {
                         author_id: Some("settings-bar-show-toggle"),
                         ..Default::default()
                     },
-                );
-            }
-            if let (Some(footer_r), Some(cmd)) = (popup.footer, edit_brush) {
-                let edit_key = hash_key(("settings-bar-edit-brush", tool_key));
-                let edit_state = ctx.action_state(edit_key, cmd.enabled);
-                SettingsBarPopover::paint_footer_action(
-                    &mut ctx.paint, ctx.theme, footer_r, cmd.icon, &cmd.label, cmd.changed, edit_state,
-                );
-                super::bind_panel_button(
-                    ctx, footer_r, edit_key,
-                    UiAction::Invoke { command: layer_ui::CommandId::EditBrush },
-                    &cmd.label,
-                    super::PanelButtonOptions { enabled: cmd.enabled, author_id: Some("settings-bar-edit-brush"), ..Default::default() },
                 );
             }
         });
@@ -1186,6 +1191,10 @@ pub(crate) struct BoundNumber<'a> {
     pub enabled: bool,
 }
 
+fn label_end(ctx: &PanelContentContext<'_>, label: Rect, text: &str) -> f32 {
+    label.x + ctx.paint.measure_text(text, ctx.theme.metrics.typography.body, None).width.ceil().min(label.width) + ctx.theme.metrics.spacing.xs
+}
+
 fn paint_reset_dot(ctx: &mut PanelContentContext<'_>, label: Rect, after: f32, reset: &layer_ui::ToolPanelReset, key: u64, enabled: bool) -> Rect {
     let target = layer_ui_kit::components::controls::reset_dot_target(ctx.theme, label, after);
     let state = ctx.interaction_for_action(key, None);
@@ -1424,7 +1433,7 @@ impl NumericPanelControls {
             if editor.is_none() && self.state.focused_control() == Some(&id) { field_state = field_state.with(Interaction::FOCUS_VISIBLE, false); }
         }
         let mut layout = NumberRowLayout::for_control(&ctx.paint, ctx.theme, style, rect, numeric, (label, editor.is_none().then_some(text.as_str())), state);
-        let dot_reserve = reset.map_or(0.0, |_| ctx.theme.metrics.form.change_button + 2.0);
+        let dot_reserve = reset.map_or(0.0, |_| reset_dot_reserve(ctx.theme));
         let mut caption = Rect { width: (layout.label_rect.width - dot_reserve).max(0.0), ..layout.label_rect };
         let suffix = dynamics.and_then(|details| {
             let button = layer_ui_kit::components::number_row::PenDynamicsButton::place(
@@ -1446,9 +1455,7 @@ impl NumericPanelControls {
         row.inventory(rect, |kind, bounds, text| ctx.record(kind, bounds, text));
         let anchor = suffix.as_ref().map(|(button, _)| button.rect);
         let reset_dot = reset.filter(|_| bind).map(|reset| {
-            let after = anchor.map_or_else(|| layout.label_rect.x
-                + ctx.paint.measure_text(label, ctx.theme.metrics.typography.body, None).width.ceil().min(layout.label_rect.width)
-                + ctx.theme.metrics.spacing.xs, |pen| pen.max_x());
+            let after = anchor.map_or_else(|| label_end(ctx, layout.label_rect, label), |pen| pen.max_x());
             let row_label = Rect { width: layout.readout_rect.x - layout.label_rect.x, ..layout.label_rect };
             paint_reset_dot(ctx, row_label, after, reset, hash_key(("tool-setting-reset", &id)), enabled)
         });
@@ -2177,18 +2184,22 @@ mod tests {
     }
 
     fn sketch_host(viewport: [f32; 2]) -> (UiSession<TestRenderer>, WorkspaceHost, Arc<UiSnapshot>, u64) {
+        sketch_host_on(Platform::Gtk, viewport)
+    }
+
+    fn sketch_host_on(platform: Platform, viewport: [f32; 2]) -> (UiSession<TestRenderer>, WorkspaceHost, Arc<UiSnapshot>, u64) {
         let mut s = UiSession::blank_localized(
             TestRenderer,
             viewport.map(|v| v as u32),
-            Platform::Gtk,
+            platform,
             Localizer::shared(UiLanguage::English),
         ).unwrap();
-        let layout = layer_ui::WorkspacePreset::Painter.layout(Platform::Gtk);
+        let layout = layer_ui::WorkspacePreset::Painter.layout(platform);
         let capture = layer_ui::WorkspaceCapture::from_template(&layout).unwrap();
         s.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
         let _ = s.finish_workspace_startup();
         s.set_host_attention(true);
-        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        let mut host = WorkspaceHost::with_platform(platform);
         host.set_accessibility_active(true);
         let snap = Arc::new(snapshot_of(&mut s));
         host.update_snapshot(snap.clone(), 1);
@@ -4090,7 +4101,7 @@ mod tests {
     }
 
     #[test]
-    fn brush_settings_bar_popover_edit_brush_footer_and_family_fit() {
+    fn brush_settings_bar_popover_edit_brush_header_and_family_fit() {
         let desktop_vp = [1366.0, 1024.0];
         let (mut s, mut host, mut snap, mut rev) = sketch_host(desktop_vp);
         s.set_viewport(desktop_vp, [1366, 1024]).unwrap();
@@ -4103,7 +4114,7 @@ mod tests {
         let open_more = click_center(&mut host, more_r, 100);
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, open_more.into_ui_actions());
 
-        let (edit_node_id, edit_r) = a11y_bounds(&mut host, "settings-bar-edit-brush").expect("Edit Brush footer button in popover");
+        let (edit_node_id, edit_r) = a11y_bounds(&mut host, "settings-bar-edit-brush").expect("Edit Brush header button in popover");
         let tree = host.build_accessibility_tree();
         let edit_node = tree.nodes.iter().find_map(|(id, n)| (*id == edit_node_id).then_some(n)).unwrap();
         assert_eq!(edit_node.label(), Some("Edit Brush…"));
@@ -4111,7 +4122,7 @@ mod tests {
         let (toggle_node_id, toggle_r) = a11y_bounds(&mut host, "settings-bar-show-toggle").expect("Show tool settings bar row");
         let toggle_node = tree.nodes.iter().find_map(|(id, n)| (*id == toggle_node_id).then_some(n)).unwrap();
         assert_eq!(toggle_node.toggled(), Some(accesskit::Toggled::True));
-        assert!(toggle_r.max_y() <= edit_r.y + 0.5, "toggle sits above Edit Brush footer");
+        assert!(edit_r.max_y() <= toggle_r.y + 0.5, "Edit Brush sits in the header above the toggle");
         let click_toggle = click_center(&mut host, toggle_r, 150);
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, click_toggle.into_ui_actions());
         assert!(!s.state().workspace.layout.tool_settings_bar);
@@ -4130,7 +4141,7 @@ mod tests {
         let reopen_tree = host.build_accessibility_tree();
         let reopen_toggle = reopen_tree.nodes.iter().find_map(|(id, n)| (*id == reopen_toggle_id).then_some(n)).unwrap();
         assert_eq!(reopen_toggle.toggled(), Some(accesskit::Toggled::True), "settings More switch rechecks true after Undo restore");
-        let (_, edit_r) = a11y_bounds(&mut host, "settings-bar-edit-brush").expect("Edit Brush footer");
+        let (_, edit_r) = a11y_bounds(&mut host, "settings-bar-edit-brush").expect("Edit Brush header button");
 
         let click_edit = click_center(&mut host, edit_r, 200);
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, click_edit.into_ui_actions());
@@ -4173,6 +4184,243 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn brush_more_menu_header_holds_reset_and_edit_brush_at_the_right_and_reset_restores_the_bar() {
+        let vp = [1366.0, 1024.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        s.set_viewport(vp, [1366, 1024]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::Invoke { command: CommandId::DrawingBrush }]);
+        let shown = |snap: &UiSnapshot| snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap()
+            .entries.iter().filter(|e| e.visible && e.item.is_some()).map(|e| e.id.clone()).collect::<Vec<_>>();
+        let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap();
+        let (key, title) = (bar.key.as_deref().unwrap().to_owned(), bar.label.as_deref().unwrap().to_owned());
+        let before = shown(&snap);
+        let (_, more_r) = a11y_bounds(&mut host, "settings-bar-more").expect("More button");
+        let open = click_center(&mut host, more_r, 100);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, open.into_ui_actions());
+        rev += 2_000_000_000;
+        let built = host.build_scene(vp, 1.0, Some(true), rev);
+        let popover = built.scene.hit_regions.1.expect("More menu popover").bounds.bounds();
+        assert_eq!(popover.width - 16.0, 364.0 * 1.25, "1.25 × the old 364 px content inside the 8 px surface inset: {popover:?}");
+        let title_r = built.scene.display_list.commands.iter().find_map(|c| match c {
+            ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == title => Some(run.rect),
+            _ => None,
+        }).expect("title");
+        let (_, reset_r) = a11y_bounds(&mut host, "settings-bar-reset").expect("Reset");
+        let (_, edit_r) = a11y_bounds(&mut host, "settings-bar-edit-brush").expect("Edit Brush");
+        let (_, toggle_r) = a11y_bounds(&mut host, "settings-bar-show-toggle").expect("Show tool settings bar");
+        let first_eye = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().entries.iter().find(|e| e.item.is_some()).unwrap().id.clone();
+        let (_, eye_r) = a11y_bounds(&mut host, &format!("settings-bar-eye-{first_eye}")).unwrap();
+        assert!(title_r.x - popover.x < 20.0 && title_r.max_x() <= reset_r.x, "title {title_r:?} left of Reset {reset_r:?}");
+        assert!(reset_r.max_x() <= edit_r.x && (popover.max_x() - edit_r.max_x() - 18.0).abs() < 0.5, "Reset {reset_r:?} then Edit Brush {edit_r:?} at the right of {popover:?}");
+        assert!((reset_r.y + reset_r.height * 0.5 - edit_r.y - edit_r.height * 0.5).abs() < 0.5 && edit_r.max_y() <= eye_r.y, "both in the header above {eye_r:?}");
+        assert!(popover.max_y() - toggle_r.max_y() < 18.0 + toggle_r.height, "no footer under {toggle_r:?} in {popover:?}");
+
+        let hidden = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().entries.iter()
+            .find(|e| !e.visible && e.item.is_some()).map(|e| e.id.clone()).expect("a hidden brush setting");
+        let (_, hidden_eye) = a11y_bounds(&mut host, &format!("settings-bar-eye-{hidden}")).expect("eye toggle");
+        let eye = click_center(&mut host, hidden_eye, 200);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, eye.into_ui_actions());
+        assert!(s.state().workspace.layout.bar_settings.contains_key(&key));
+        assert_ne!(shown(&snap), before);
+        let (_, reset_r) = a11y_bounds(&mut host, "settings-bar-reset").expect("Reset stays in the open menu");
+        let reset = click_center(&mut host, reset_r, 300);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, reset.into_ui_actions());
+        assert!(!s.state().workspace.layout.bar_settings.contains_key(&key));
+        assert_eq!(shown(&snap), before);
+        let (_, edit_r) = a11y_bounds(&mut host, "settings-bar-edit-brush").expect("Edit Brush");
+        let edit = click_center(&mut host, edit_r, 400);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, edit.into_ui_actions());
+        assert!(snap.brush_settings.is_some(), "Edit Brush opens the brush editor from the header");
+
+        let narrow = [470.0, 900.0];
+        let (mut ns, mut nhost, mut nsnap, mut nrev) = sketch_host_on(Platform::Windows, narrow);
+        ns.set_viewport(narrow, [470, 900]).unwrap();
+        sync_sketch(&mut ns, &mut nhost, &mut nsnap, &mut nrev, narrow, [UiAction::Invoke { command: CommandId::DrawingBrush }]);
+        let (_, more_r) = a11y_bounds(&mut nhost, "settings-bar-more").expect("narrow More button");
+        let open = click_center(&mut nhost, more_r, 100);
+        sync_sketch(&mut ns, &mut nhost, &mut nsnap, &mut nrev, narrow, open.into_ui_actions());
+        nrev += 2_000_000_000;
+        let built = nhost.build_scene(narrow, 1.0, Some(true), nrev);
+        let popover = built.scene.hit_regions.1.expect("narrow More menu popover").bounds.bounds();
+        assert!(popover.x == 8.0 && popover.max_x() == narrow[0] - 8.0, "clamped to the viewport less its 8 px margins: {popover:?}");
+    }
+
+    #[test]
+    fn brush_more_menu_dots_a_changed_setting_but_never_size_or_strength_and_the_dot_resets_it() {
+        let vp = [1366.0, 1024.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        s.set_viewport(vp, [1366, 1024]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::Invoke { command: CommandId::Pen }]);
+        let value = |s: &UiSession<TestRenderer>, id: &str| s.state().tool_settings.iter().find(|t| t.id == id).unwrap().value;
+        let smoothing = value(&s, "smoothing_strength");
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
+            UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.5 },
+            UiAction::SetToolSetting { id: "size".into(), value: 40. },
+            UiAction::SetToolSetting { id: "flow".into(), value: 0.3 },
+        ]);
+        let (_, more_r) = a11y_bounds(&mut host, "settings-bar-more").expect("More button");
+        let open = click_center(&mut host, more_r, 100);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, open.into_ui_actions());
+        let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap();
+        let reset_of = |id: &str| UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::ResetSetting { id: id.into() } };
+        let dot_of = |host: &WorkspaceHost, snap: &UiSnapshot, id: &str| snap.controls.wrap_action(layer_ui::ControlSurface::SettingsBar, reset_of(id))
+            .and_then(|reset| host.latest_layout().hits.iter().find_map(|(r, hit)| host.latest_layout().parts
+                .with_panel(*hit, |_, part| (part.button_action() == Some(&reset)).then_some((*r, reset.clone()))).flatten()));
+        for id in ["size", "flow"] {
+            assert!(bar.entries.iter().any(|e| e.id == id && e.item.is_some()), "{id} has a row in the More menu");
+            assert!(dot_of(&host, &snap, id).is_none(), "{id} never gets a dot");
+        }
+        let (dot, reset) = dot_of(&host, &snap, "smoothing_strength").expect("the changed Smoothing row paints a reset dot button");
+        let (_, eye_r) = a11y_bounds(&mut host, "settings-bar-eye-smoothing_strength").unwrap();
+        assert!(dot.width <= 24.0 && dot.height <= 24.0 && dot.x > eye_r.max_x() && (dot.y + dot.height * 0.5 - eye_r.y - eye_r.height * 0.5).abs() < 1.0, "{dot:?} on the Smoothing row {eye_r:?}");
+        let tapped = click_center(&mut host, dot, 300);
+        let actions: Vec<_> = tapped.into_ui_actions().collect();
+        assert_eq!(actions, [reset]);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, actions);
+        assert_eq!(value(&s, "smoothing_strength"), smoothing);
+        assert_eq!((value(&s, "size"), value(&s, "flow")), (40., 0.3), "only the dotted setting is reset");
+        assert!(dot_of(&host, &snap, "smoothing_strength").is_none(), "the dot goes once the setting is back at its default");
+        assert!(a11y_bounds(&mut host, "settings-bar-reset").is_some(), "the menu stays open");
+    }
+
+    fn open_more(s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, rev: &mut u64, vp: [f32; 2]) {
+        if a11y_bounds(host, "settings-bar-reset").is_none() {
+            let (_, more_r) = a11y_bounds(host, "settings-bar-more").expect("More button");
+            let open = click_center(host, more_r, *rev * 10);
+            sync_sketch(s, host, snap, rev, vp, open.into_ui_actions());
+        }
+    }
+
+    fn press(s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, rev: &mut u64, vp: [f32; 2], author: &str) -> Vec<UiAction> {
+        let (_, r) = a11y_bounds(host, author).unwrap_or_else(|| panic!("{author} in the open More menu"));
+        let actions: Vec<_> = click_center(host, r, *rev * 10).into_ui_actions().collect();
+        sync_sketch(s, host, snap, rev, vp, actions.clone());
+        actions
+    }
+
+    fn shown_bar(snap: &UiSnapshot) -> Vec<String> {
+        snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().items.iter().filter_map(|i| i.setting_id()).map(str::to_owned).collect()
+    }
+
+    fn first_hidden_entry(snap: &UiSnapshot) -> String {
+        snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().entries.iter()
+            .find(|e| !e.visible && e.item.is_some()).map(|e| e.id.clone()).expect("a hidden brush setting")
+    }
+
+    #[test]
+    fn brush_more_menu_reset_puts_the_brush_and_its_bar_back_in_one_press() {
+        let vp = [1366.0, 1024.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        s.set_viewport(vp, [1366, 1024]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::Invoke { command: CommandId::Pen }]);
+        let values = |s: &UiSession<TestRenderer>| s.state().tool_settings.iter().map(|t| (t.id, t.value)).collect::<Vec<_>>();
+        let (fresh, bar) = (values(&s), shown_bar(&snap));
+        open_more(&mut s, &mut host, &mut snap, &mut rev, vp);
+        assert!(press(&mut s, &mut host, &mut snap, &mut rev, vp, "settings-bar-reset").is_empty(), "nothing to reset yet");
+
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.5 }]);
+        open_more(&mut s, &mut host, &mut snap, &mut rev, vp);
+        assert!(!press(&mut s, &mut host, &mut snap, &mut rev, vp, "settings-bar-reset").is_empty(), "a changed brush alone enables Reset");
+        assert_eq!(values(&s), fresh, "Reset puts the changed brush back");
+
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
+            UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.5 },
+            UiAction::SetToolSetting { id: "size".into(), value: 40. },
+        ]);
+        open_more(&mut s, &mut host, &mut snap, &mut rev, vp);
+        let hidden = first_hidden_entry(&snap);
+        press(&mut s, &mut host, &mut snap, &mut rev, vp, &format!("settings-bar-eye-{hidden}"));
+        assert_ne!(shown_bar(&snap), bar);
+        let reset = press(&mut s, &mut host, &mut snap, &mut rev, vp, "settings-bar-reset");
+        assert_eq!(reset.len(), 1, "one press, one action: {reset:?}");
+        assert_eq!(values(&s), fresh.iter().map(|&(id, v)| (id, if id == "size" { 40. } else { v })).collect::<Vec<_>>(), "the brush is back to how it was");
+        assert!(s.dispatch(UiAction::Invoke { command: CommandId::ResetBrush }).is_err(), "as Reset Brush leaves it");
+        assert_eq!(shown_bar(&snap), bar, "and so is its bar");
+        assert!(press(&mut s, &mut host, &mut snap, &mut rev, vp, "settings-bar-reset").is_empty(), "nothing left to reset");
+    }
+
+    #[test]
+    fn brush_more_menu_eye_off_and_on_leaves_nothing_to_reset() {
+        let vp = [1366.0, 1024.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        s.set_viewport(vp, [1366, 1024]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::Invoke { command: CommandId::DrawingBrush }]);
+        let bar = shown_bar(&snap);
+        let key = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().key.as_deref().unwrap().to_owned();
+        open_more(&mut s, &mut host, &mut snap, &mut rev, vp);
+        let hidden = first_hidden_entry(&snap);
+        for _ in 0..2 {
+            press(&mut s, &mut host, &mut snap, &mut rev, vp, &format!("settings-bar-eye-{hidden}"));
+        }
+        assert_eq!(shown_bar(&snap), bar);
+        assert!(!s.state().workspace.layout.bar_settings.contains_key(&key), "a list equal to the default is not saved");
+        assert!(press(&mut s, &mut host, &mut snap, &mut rev, vp, "settings-bar-reset").is_empty(), "Reset stays off with nothing to reset");
+    }
+
+    #[test]
+    fn brush_more_menu_reset_on_a_copy_never_changes_its_base_brush() {
+        let vp = [1366.0, 1024.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        s.set_viewport(vp, [1366, 1024]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::Invoke { command: CommandId::DrawingBrush }]);
+        let base = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().key.as_deref().unwrap().to_owned();
+        open_more(&mut s, &mut host, &mut snap, &mut rev, vp);
+        let hidden = first_hidden_entry(&snap);
+        press(&mut s, &mut host, &mut snap, &mut rev, vp, &format!("settings-bar-eye-{hidden}"));
+        let (base_list, inherited) = (s.state().workspace.layout.bar_settings.get(&base).cloned().unwrap(), shown_bar(&snap));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
+            UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Open },
+            UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Duplicate },
+            UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close },
+        ]);
+        let copy = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().key.as_deref().unwrap().to_owned();
+        assert_ne!(copy, base);
+        assert_eq!(shown_bar(&snap), inherited, "the copy shows the bar it inherits");
+        open_more(&mut s, &mut host, &mut snap, &mut rev, vp);
+        assert!(press(&mut s, &mut host, &mut snap, &mut rev, vp, "settings-bar-reset").is_empty(), "an inherited list is the copy's default");
+        assert_eq!(s.state().workspace.layout.bar_settings.get(&base), Some(&base_list));
+
+        let shown = first_hidden_entry(&snap);
+        press(&mut s, &mut host, &mut snap, &mut rev, vp, &format!("settings-bar-eye-{shown}"));
+        assert!(s.state().workspace.layout.bar_settings.contains_key(&copy));
+        assert!(!press(&mut s, &mut host, &mut snap, &mut rev, vp, "settings-bar-reset").is_empty(), "the copy's own list can be reset");
+        assert!(!s.state().workspace.layout.bar_settings.contains_key(&copy));
+        assert_eq!(s.state().workspace.layout.bar_settings.get(&base), Some(&base_list), "the base brush keeps its list");
+        assert_eq!(shown_bar(&snap), inherited);
+    }
+
+    #[test]
+    fn brush_more_menu_dots_a_changed_setting_the_panel_does_not_show() {
+        let vp = [1366.0, 1024.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        s.set_viewport(vp, [1366, 1024]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }]);
+        let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap();
+        let id = "spacing";
+        assert!(!s.state().tool_settings.iter().any(|t| t.id == id), "{id} reaches the bar only as a bound brush setting");
+        let mut entries: Vec<_> = bar.entries.iter().map(|e| layer_ui::BarEntry { id: e.id.clone(), visible: e.visible }).collect();
+        entries.push(layer_ui::BarEntry { id: id.into(), visible: true });
+        let key = bar.key.as_deref().unwrap().to_owned();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::Customize { action: CustomizationAction::SetBarSettings { key, entries } }]);
+        let numeric = |snap: &UiSnapshot| snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().entries.iter()
+            .find(|e| e.id == id).and_then(|e| e.item.as_ref()).and_then(|item| match &item.option {
+                layer_ui::ToolOption::Numeric(f) => Some(f.value),
+                _ => None,
+            }).expect("bound setting row");
+        let value = numeric(&snap);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [UiAction::SetToolSetting { id: id.into(), value: value * 0.5 }]);
+        assert_ne!(numeric(&snap), value);
+        open_more(&mut s, &mut host, &mut snap, &mut rev, vp);
+        let reset = snap.controls.wrap_action(layer_ui::ControlSurface::SettingsBar, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::ResetSetting { id: id.into() } });
+        let dot = reset.as_ref().and_then(|reset| host.latest_layout().hits.iter().find_map(|(r, hit)| host.latest_layout().parts
+            .with_panel(*hit, |_, part| (part.button_action() == Some(reset)).then_some(*r)).flatten()));
+        let dot = dot.expect("the changed bound setting paints a reset dot");
+        let actions: Vec<_> = click_center(&mut host, dot, rev * 10).into_ui_actions().collect();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, actions);
+        assert_eq!(numeric(&snap), value, "the dot resets it");
     }
 
     #[test]
@@ -6380,15 +6628,15 @@ mod tests {
         }).expect("Settings editor overflow must paint its scrollbar inside the popup");
         assert!(ed_sb.band().x >= ed_rect.x - 0.5 && ed_sb.band().max_x() <= ed_rect.max_x() + 0.5,
             "Settings editor scrollbar must sit inside placed popup, not at window edge: {:?} vs {ed_rect:?}", ed_sb.band());
-        let (_, last_ed_bounds) = a11y_bounds(&mut phost, "settings-bar-edit-brush")
-            .expect("Settings editor last control (Edit Brush) must be revealed inside viewport");
+        let (_, last_ed_bounds) = a11y_bounds(&mut phost, "settings-bar-show-toggle")
+            .expect("Settings editor last control (Show tool settings bar) must be revealed inside viewport");
         assert!(last_ed_bounds.y >= ed_rect.y - 0.5 && last_ed_bounds.y + last_ed_bounds.height <= ed_rect.max_y() + 0.5,
             "revealed last Settings editor control must fit inside outline: {last_ed_bounds:?} vs {ed_rect:?}");
         let activated_ed = phost.key_event(&enter, 430_000_000);
         assert!(activated_ed.ui_actions().any(|a| matches!(a,
             UiAction::Control { input: layer_ui::ControlInput::Activate { action, .. } }
-                if matches!(action.as_ref(), UiAction::Invoke { command: layer_ui::CommandId::EditBrush }))),
-            "activating revealed last Settings editor control must invoke EditBrush: {:?}",
+                if matches!(action.as_ref(), UiAction::Invoke { command: layer_ui::CommandId::ShowToolSettingsBar }))),
+            "activating revealed last Settings editor control must invoke ShowToolSettingsBar: {:?}",
             activated_ed.ui_actions().collect::<Vec<_>>());
         let _ = phost.dismiss_transient(None);
         let _ = phost.build_scene(resized, 1.0, Some(true), 600_000_000);
