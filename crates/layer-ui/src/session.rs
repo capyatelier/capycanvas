@@ -3878,6 +3878,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             .is_some_and(|target| self.managed_workspace.as_ref().is_some_and(|workspace| workspace.id != target))
     }
 
+    fn phone_command_action(&self, action: UiAction) -> UiAction {
+        if self.phone_layout().is_some() && matches!(action, UiAction::Invoke { command: CommandId::Drawings }) {
+            UiAction::Phone { action: PhoneAction::MenuOpen { page: MenuPageId::Drawings, menu: None } }
+        } else {
+            action
+        }
+    }
+
     fn dispatch_inner(&mut self, action: UiAction) -> GateResult<UiChange> {
         if let UiAction::LayerDropPreview { probe } = action {
             let hint = probe.matches_context(self.state.document_file.epoch, self.engine.document().revision,
@@ -3896,9 +3904,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             if matches!(&*action, UiAction::WorkspaceManager { command } if self.is_stale_workspace_command(command)) {
                 return Ok(UiChange::default());
             }
+            let action = self.phone_command_action(*action);
             let keep_open = crate::customization::menu_keeps_open(&action)
-                || matches!(*action, UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { .. } });
-            let change = self.dispatch(*action)?;
+                || matches!(action, UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { .. } });
+            let change = self.dispatch(action)?;
             if keep_open || !self.state.phone.menu { return Ok(change); }
             self.state.phone.menu = false;
             self.refresh_chrome();
@@ -3906,10 +3915,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             closed.presentation_wake |= change.presentation_wake;
             return Ok(closed);
         }
+        let action = self.phone_command_action(action);
         if self.phone_layout().is_some() {
-            if matches!(action, UiAction::Invoke { command: CommandId::Drawings }) {
-                return Ok(self.dispatch(UiAction::Phone { action: PhoneAction::MenuOpen { page: MenuPageId::Drawings, menu: None } })?);
-            }
             if matches!(action, UiAction::Invoke { command: CommandId::CustomizeWorkspaceUi }
                 | UiAction::Customize { action: CustomizationAction::Header { action: HeaderAction::Edit { editing: true } } }) {
                 return Err(self.localization().text(MessageId::WORKSPACE_PHONE_TITLE_BAR_UNAVAILABLE).to_string().into());
@@ -10104,6 +10111,51 @@ mod tests {
         let item = s.workspace_menu().sections.into_iter().flatten().find(|item| item.action == Some(UiAction::Invoke { command: CommandId::Drawings })).unwrap();
         assert_eq!(item.enabled, s.command(CommandId::Drawings).enabled);
         assert_eq!(item.label, s.command(CommandId::Drawings).label.as_ref());
+    }
+
+    #[test]
+    fn phone_menu_file_and_workspace_drawings_open_drawings_page_instead_of_closing_menu() {
+        let mut s = session(Platform::Android);
+        s.set_device_class(DeviceClass::Phone);
+        s.set_viewport([390.0, 844.0], [390, 844]).unwrap();
+        let labels = [
+            DocumentTabLabel { id: 1, title: "First".into(), location: String::new(), uri: None, export_uri: None, modified: false },
+            DocumentTabLabel { id: 2, title: "Second".into(), location: String::new(), uri: None, export_uri: None, modified: true },
+        ];
+        let selector = DrawingSelector::new(&labels, 1, &s.command(CommandId::NewDocument), s.localization());
+
+        for page_id in [
+            MenuPageId::Application(ApplicationMenu::File),
+            MenuPageId::Application(ApplicationMenu::Window),
+        ] {
+            if !s.state().phone.menu {
+                s.dispatch(UiAction::Phone { action: PhoneAction::Menu }).unwrap();
+            }
+            let route = PhoneMenuRoute { page: Some(page_id), path: Vec::new() };
+            s.dispatch(UiAction::Phone { action: PhoneAction::MenuSelect { route: route.clone(), menu: None } }).unwrap();
+            let view = s.phone_menu().expect("phone menu").view(&selector, Platform::Android, s.localization());
+            let page = view.pages.iter().find(|p| p.id == route).expect("submenu page");
+            let drawings_action = page.sections.iter().flatten().find_map(|row| {
+                matches!(
+                    row.action.as_ref(),
+                    Some(UiAction::Phone { action: PhoneAction::MenuActivate { action, .. } })
+                        if matches!(**action, UiAction::Invoke { command: CommandId::Drawings })
+                ).then(|| row.action.clone().unwrap())
+            }).expect("Drawings row");
+
+            s.dispatch(drawings_action).unwrap();
+            assert!(s.state().phone.menu, "{page_id:?}: Drawings row must keep the phone menu open");
+            assert_eq!(
+                s.state().phone.menu_navigation.current(),
+                PhoneMenuRoute { page: Some(MenuPageId::Drawings), path: Vec::new() },
+                "{page_id:?}: Drawings row must navigate to the Drawings page",
+            );
+            assert!(s.state().requests.is_empty(), "{page_id:?}: phone Drawings must not emit desktop HostRequestKind::Drawings");
+        }
+
+        let mut desktop = session(Platform::Gtk);
+        desktop.dispatch(UiAction::Invoke { command: CommandId::Drawings }).unwrap();
+        assert!(desktop.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::Drawings)));
     }
 
     #[test]

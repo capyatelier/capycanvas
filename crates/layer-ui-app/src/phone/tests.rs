@@ -12720,3 +12720,67 @@ fn insert_tools_preview_backing_is_a_list_card_on_the_page() {
         }
     }
 }
+
+#[test]
+fn phone_menu_file_drawings_row_tap_opens_drawings_page_and_stays_open() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    let _ = h.frame();
+
+    let view = h.snap.phone_menu.as_deref().expect("open phone menu").clone();
+    let root = h.snap.layout.phone.menu_navigation.current();
+    let root_page = view.pages.iter().find(|p| p.id == root).expect("root page");
+    let file_route = layer_ui::PhoneMenuRoute { page: Some(layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::File)), path: Vec::new() };
+    let file_pos = root_page.sections.iter().enumerate().find_map(|(si, section)| {
+        section.iter().enumerate().find_map(|(ri, row)| (row.target.as_ref() == Some(&file_route)).then_some([si, ri]))
+    }).expect("File row");
+    let file_acts = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(file_pos)).expect("File row hit")));
+    h.apply(file_acts);
+    let _ = h.frame();
+    assert_eq!(h.snap.layout.phone.menu_navigation.current(), file_route);
+
+    let view = h.snap.phone_menu.as_deref().expect("File page phone menu").clone();
+    let file_page = view.pages.iter().find(|p| p.id == file_route).expect("File page");
+    let drawings_pos = file_page.sections.iter().enumerate().find_map(|(si, section)| {
+        section.iter().enumerate().find_map(|(ri, row)| {
+            matches!(
+                row.action.as_ref(),
+                Some(UiAction::Phone { action: PhoneAction::MenuActivate { action, .. } })
+                    if matches!(**action, UiAction::Invoke { command: CommandId::Drawings })
+            ).then_some([si, ri])
+        })
+    }).expect("File -> Drawings row");
+    let list_vp = h.host.latest_layout().scroll_bindings
+        .get(&crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key())
+        .expect("menu scroll viewport")
+        .viewport_rect;
+    let drawings_rect = (0..20).find_map(|_| {
+        if let Some(r) = h.menu_part_rect(PhoneMenuPart::Row(drawings_pos))
+            && r.y >= list_vp.y
+            && r.max_y() <= list_vp.max_y()
+        {
+            return Some(r);
+        }
+        let start = PhoneHarness::center(list_vp);
+        let _ = h.touch(40, PointerPhase::Down, start, 16);
+        let _ = h.touch(40, PointerPhase::Move, [start[0], start[1] - 120.0], 16);
+        let _ = h.touch(40, PointerPhase::Up, [start[0], start[1] - 120.0], 16);
+        for _ in 0..8 { let _ = h.frame(); }
+        None
+    }).expect("File -> Drawings row visible after scrolling");
+    let drawings_acts = h.tap(PhoneHarness::center(drawings_rect));
+    h.apply(drawings_acts);
+    let _ = h.frame();
+
+    assert!(h.snap.layout.phone.menu, "tapping File -> Drawings must keep the phone menu open");
+    assert_eq!(h.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::Menu));
+    assert_eq!(
+        h.snap.layout.phone.menu_navigation.current(),
+        layer_ui::PhoneMenuRoute { page: Some(layer_ui::MenuPageId::Drawings), path: Vec::new() },
+    );
+
+    let back_acts = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Back).expect("Drawings Back hit")));
+    h.apply(back_acts);
+    let _ = h.frame();
+    assert_eq!(h.snap.layout.phone.menu_navigation.current().page, None);
+}
