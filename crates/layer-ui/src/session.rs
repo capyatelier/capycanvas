@@ -1348,8 +1348,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.undo_focus = false;
             }
         }
+        if let UiInput::Pointer { id, kind: PointerKind::Touch, phase: ContactPhase::Cancel, .. }
+            | UiInput::TrackpadTouch { id, phase: ContactPhase::Cancel, .. } = &input
+            && self.touch.contacts.contact_position(*id).is_some()
+        {
+            self.touch.contacts.decline_hold();
+        }
         let touch_time = match &input {
-            UiInput::Pointer { kind: PointerKind::Touch, time_ns, .. } | UiInput::TrackpadTouch { time_ns, .. } => Some(*time_ns),
+            UiInput::Pointer { kind: PointerKind::Touch, phase, time_ns, .. }
+            | UiInput::TrackpadTouch { phase, time_ns, .. }
+                if *phase != ContactPhase::Cancel => Some(*time_ns),
             _ => None,
         };
         let held = match touch_time.zip(self.touch.contacts.repeat_deadline()) {

@@ -1965,3 +1965,52 @@ fn two_finger_tap_allows_12pt_single_member_drift_for_default_rebound_draw_and_d
     assert_eq!(disabled.engine.checkpoint(), checkpoint, "disabled binding does nothing");
     assert_eq!(disabled.state.camera, cam);
 }
+
+#[test]
+fn a_delayed_cancelling_touch_never_fires_a_pending_hold_or_repeat() {
+    let mut s = painted_session();
+    let painted = s.engine.document().clone();
+    finger(&mut s, 10, ContactPhase::Down, [300., 400.], 0);
+    finger(&mut s, 11, ContactPhase::Down, [400., 400.], 10);
+    finger(&mut s, 10, ContactPhase::Cancel, [300., 400.], 420);
+    finger(&mut s, 11, ContactPhase::Cancel, [400., 400.], 420);
+    s.frame(1_800_000_000, 1_800_000_000).unwrap();
+    assert_live_artwork_eq(s.engine.document(), &painted);
+
+    let mut single = painted_session();
+    finger(&mut single, 20, ContactPhase::Down, [300., 400.], 0);
+    finger(&mut single, 20, ContactPhase::Cancel, [300., 400.], 420);
+    assert!(single.eyedropper.picking.previous.is_none(), "delayed single-finger Cancel must not open the loupe");
+
+    let mut loupe = painted_session();
+    let prev_tool = loupe.layer_interaction.tool;
+    finger(&mut loupe, 21, ContactPhase::Down, [300., 400.], 0);
+    loupe.frame(1_420_000_000, 1_420_000_000).unwrap();
+    assert!(loupe.eyedropper.picking.previous.is_some(), "single-finger hold opens the loupe on frame tick");
+    finger(&mut loupe, 21, ContactPhase::Cancel, [300., 400.], 520);
+    assert!(loupe.eyedropper.picking.previous.is_none() && loupe.layer_interaction.tool == prev_tool,
+        "Cancel after loupe opens must close it and restore the previous tool");
+
+    let mut repeated = painted_session();
+    let layer = repeated.engine.document().working.target.unwrap();
+    let op_count = |s: &UiSession<Recorder>| s.engine.document().target_operations(layer).unwrap().len();
+    let _ = repeated.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+    let _ = repeated.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+    let layers_before = repeated.state.layers.len();
+    finger(&mut repeated, 30, ContactPhase::Down, [300., 400.], 0);
+    finger(&mut repeated, 31, ContactPhase::Down, [400., 400.], 10);
+    repeated.frame(1_420_000_000, 1_420_000_000).unwrap();
+    assert_eq!(repeated.state.layers.len(), layers_before - 1, "first hold Undo fires on frame tick");
+    finger(&mut repeated, 30, ContactPhase::Cancel, [300., 400.], 520);
+    finger(&mut repeated, 31, ContactPhase::Cancel, [400., 400.], 520);
+    repeated.frame(1_900_000_000, 1_900_000_000).unwrap();
+    assert_eq!(repeated.state.layers.len(), layers_before - 1, "delayed Cancel must not fire a repeat Undo");
+    assert_eq!(op_count(&repeated), op_count(&s));
+
+    let mut moved = painted_session();
+    let before = moved.engine.checkpoint();
+    finger(&mut moved, 40, ContactPhase::Down, [300., 400.], 0);
+    finger(&mut moved, 41, ContactPhase::Down, [400., 400.], 10);
+    finger(&mut moved, 40, ContactPhase::Move, [301., 400.], 420);
+    assert_ne!(moved.engine.checkpoint(), before, "positive control: ordinary Move after hold deadline still fires Undo");
+}
