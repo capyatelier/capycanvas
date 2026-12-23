@@ -16684,6 +16684,303 @@ fn steer47_round2_a_same_revision_tab_reorder_and_its_undo_relabel_the_drawings_
 }
 
 #[test]
+fn steer41_phone_settings_bar_sheet_fits_content_refits_on_change_and_holds_full_stop() {
+    use ctk::{PointerEvent, PointerPhase, PointerSource};
+    use layer_core::DefaultBrushPreset;
+    const MS: u64 = 1_000_000;
+
+    let a11y_bounds = |host: &mut WorkspaceHost, author: &str| {
+        let tree = host.build_accessibility_tree();
+        tree.nodes.into_iter().find(|(_, n)| n.author_id() == Some(author)).and_then(|(_, n)| {
+            n.bounds().map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+        })
+    };
+    let sheet_rect = |h: &PhoneHarness| h.host.sheet_rect(h.now).expect("settings bar sheet edge");
+    let settings_bar_max_scroll = |h: &PhoneHarness| -> f32 {
+        let sr = sheet_rect(h);
+        h.host.latest_layout().scroll_bindings.iter()
+            .find(|(_, b)| sr.contains([b.viewport_rect.x + 1.0, b.viewport_rect.y + 1.0]))
+            .map_or(0.0, |(_, b)| b.max_scroll_y)
+    };
+    let open_settings_bar_sheet = |h: &mut PhoneHarness| {
+        let more = a11y_bounds(&mut h.host, "settings-bar-more").expect("settings-bar-more");
+        let acts = h.tap(PhoneHarness::center(more));
+        h.apply(acts);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        assert_eq!(h.snap.active_phone_sheet, Some(layer_ui::PhoneSheetKind::SettingsBar));
+    };
+    let pick_brushes = |h: &mut PhoneHarness| -> (u32, u32) {
+        let candidates = [
+            DefaultBrushPreset::Monoline,
+            DefaultBrushPreset::GPen,
+            DefaultBrushPreset::Marker,
+            DefaultBrushPreset::Pencil,
+            DefaultBrushPreset::Paintbrush,
+            DefaultBrushPreset::WetWatercolor,
+            DefaultBrushPreset::WatercolorWash,
+            DefaultBrushPreset::LoadedOil,
+            DefaultBrushPreset::BristlePaintbrush,
+            DefaultBrushPreset::DualTexture,
+        ];
+        let mut counts = Vec::new();
+        for preset in candidates {
+            h.apply([UiAction::SelectBrush { id: preset as u32 }]);
+            let _ = h.frame();
+            let count = h.snap.bar_view(CanvasBarSlot::Settings)
+                .map_or(0, |b| b.entries.iter().filter(|e| e.item.is_some()).count());
+            counts.push((preset as u32, count));
+        }
+        let short = counts.iter().min_by_key(|(_, c)| *c).unwrap().0;
+        let tall = counts.iter().max_by_key(|(_, c)| *c).unwrap().0;
+        assert!(
+            counts.iter().find(|(id, _)| *id == tall).unwrap().1
+                > counts.iter().find(|(id, _)| *id == short).unwrap().1 + 4,
+            "need both a short and a rich brush preset: {counts:?}"
+        );
+        (short, tall)
+    };
+
+    for (viewport, dark) in [([411.0, 891.0], false), ([360.0, 640.0], true)] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.dark = dark;
+        h.host.set_reduced_motion(false);
+        let _ = h.frame();
+        if !h.session.state().workspace.layout.phone_tool_settings_bar(WorkspacePreset::Painter) {
+            h.apply([UiAction::Invoke { command: CommandId::ShowToolSettingsBar }]);
+            let _ = h.frame();
+        }
+        let base_policy = h.layout().sheet_policy(layer_ui::PhoneSheetKind::SettingsBar, None, false);
+        let default_open = base_policy.stops[1];
+        let full_stop = *base_policy.stops.last().unwrap();
+        let (short_brush, tall_brush) = pick_brushes(&mut h);
+
+        h.apply([UiAction::SelectBrush { id: short_brush }]);
+        let _ = h.frame();
+        open_settings_bar_sheet(&mut h);
+        let short_h = sheet_rect(&h).height;
+        assert!(
+            short_h >= default_open - 0.5 && short_h < full_stop - 1.0,
+            "{viewport:?} dark={dark}: short brush should fit in [{default_open}, {full_stop}), got {short_h}"
+        );
+        if viewport[1] > 800.0 {
+            assert!(
+                (short_h - default_open).abs() <= 1.0,
+                "{viewport:?} dark={dark}: short brush opens at default ({default_open}), got {short_h}"
+            );
+        }
+        assert!(
+            settings_bar_max_scroll(&h) <= 0.5,
+            "{viewport:?} dark={dark}: short brush must not scroll, max_scroll={}",
+            settings_bar_max_scroll(&h)
+        );
+        h.apply([UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }]);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+
+        h.apply([UiAction::Invoke { command: CommandId::Move }]);
+        let _ = h.frame();
+        open_settings_bar_sheet(&mut h);
+        let tiny_h = sheet_rect(&h).height;
+        assert!(
+            (tiny_h - default_open).abs() <= 1.0,
+            "{viewport:?} dark={dark}: compact tool sheet clamps to default ({default_open}), got {tiny_h}"
+        );
+        assert!(settings_bar_max_scroll(&h) <= 0.5, "{viewport:?} dark={dark}: compact tool sheet must not scroll");
+        h.apply([UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }]);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+
+        h.apply([UiAction::SelectBrush { id: tall_brush }]);
+        let _ = h.frame();
+        let extra_settings: Vec<String> = {
+            let shown = h.session.state().key_settings.as_deref().unwrap_or(&[]);
+            h.session.state().tool_settings.iter()
+                .filter(|s| !shown.contains(&s.id))
+                .map(|s| s.id.to_owned())
+                .collect()
+        };
+        let mut pinned_extras = Vec::new();
+        for setting in &extra_settings {
+            if h.session.dispatch(UiAction::BrushSettings {
+                action: layer_ui::BrushSettingsAction::ShowInToolPanel { setting: setting.clone() },
+            }).is_ok() {
+                pinned_extras.push(setting.clone());
+            }
+        }
+        assert!(pinned_extras.len() >= 4, "{viewport:?}: need toggleable extra brush settings, got {pinned_extras:?}");
+        h.publish();
+        let _ = h.frame();
+        open_settings_bar_sheet(&mut h);
+        let tall_h = sheet_rect(&h).height;
+        assert!(
+            (tall_h - full_stop).abs() <= 1.0,
+            "{viewport:?} dark={dark}: rich brush must open at full ({full_stop}), got {tall_h}"
+        );
+        assert!(
+            settings_bar_max_scroll(&h) > 0.5,
+            "{viewport:?} dark={dark}: rich brush must scroll at full, max_scroll={}",
+            settings_bar_max_scroll(&h)
+        );
+        h.apply([UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }]);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+
+        let removable: Vec<String> = h.session.state().key_settings.as_deref().unwrap_or(&[])
+            .iter().map(|s| (*s).to_owned()).collect();
+        let mut toggled_rows = Vec::new();
+        for setting in removable {
+            if h.session.dispatch(UiAction::BrushSettings {
+                action: layer_ui::BrushSettingsAction::ShowInToolPanel { setting: setting.clone() },
+            }).is_ok() {
+                toggled_rows.push(setting);
+            }
+        }
+        assert!(toggled_rows.len() >= 4, "{viewport:?}: need removable brush settings, got {toggled_rows:?}");
+        h.publish();
+        let _ = h.frame();
+        open_settings_bar_sheet(&mut h);
+        let before_h = sheet_rect(&h).height;
+        assert!(
+            before_h >= default_open - 0.5 && before_h < full_stop - 20.0,
+            "{viewport:?} dark={dark}: trimmed brush starts below full ({before_h} vs [{default_open}, {full_stop}])"
+        );
+
+        let change_start = h.now;
+        for setting in &toggled_rows {
+            h.session.dispatch(UiAction::BrushSettings {
+                action: layer_ui::BrushSettingsAction::ShowInToolPanel { setting: setting.clone() },
+            }).unwrap();
+        }
+        h.publish();
+        let built0 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), change_start);
+        let h0 = sheet_rect(&h).height;
+        assert!((h0 - before_h).abs() < 1.0, "{viewport:?}: content change starts from {before_h}, got {h0}");
+        let mut samples = vec![h0];
+        let assert_glass = |built: &crate::BuiltScene, expected: ctk_scene::Rect, label: &str| {
+            assert!(
+                built.scene.display_list.commands.iter().any(|cmd| match *cmd {
+                    DrawCmd::GlassPanel { rect, .. } => {
+                        (rect.x - expected.x).abs() <= 1.5
+                            && (rect.y - expected.y).abs() <= 1.5
+                            && (rect.width - expected.width).abs() <= 1.5
+                            && (rect.height - expected.height).abs() <= 1.5
+                    }
+                    _ => false,
+                }),
+                "{label}: GlassPanel must match sheet rect {expected:?}"
+            );
+        };
+        assert_glass(&built0, sheet_rect(&h), "settings bar refit t=0");
+        for step in 1..=12u64 {
+            h.now = change_start + step * 16 * MS;
+            let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+            let r = sheet_rect(&h);
+            assert_glass(&built, r, "settings bar refit mid");
+            samples.push(r.height);
+        }
+        h.now = change_start + 600 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let after_h = sheet_rect(&h).height;
+        assert!(
+            after_h > before_h + 20.0 && after_h <= full_stop + 0.5,
+            "{viewport:?} dark={dark}: adding brush rows must grow sheet ({before_h} -> {after_h}, full={full_stop})"
+        );
+        assert!(
+            samples.iter().any(|&s| s > before_h + 2.0 && s < after_h - 2.0),
+            "{viewport:?}: refit must animate smoothly between {before_h} and {after_h}: {samples:?}"
+        );
+        for &s in &samples {
+            assert!(s >= before_h - 0.5 && s <= after_h + 0.5, "{viewport:?}: zero overshoot outside [{before_h}, {after_h}]: {s}");
+        }
+        for pair in samples.windows(2) {
+            assert!(pair[1] + 0.5 >= pair[0], "{viewport:?}: grow samples must be monotonic: {samples:?}");
+        }
+
+        h.host.set_reduced_motion(true);
+        for setting in &toggled_rows {
+            h.session.dispatch(UiAction::BrushSettings {
+                action: layer_ui::BrushSettingsAction::ShowInToolPanel { setting: setting.clone() },
+            }).unwrap();
+        }
+        h.publish();
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        assert!(
+            (sheet_rect(&h).height - before_h).abs() < 1.0,
+            "{viewport:?}: reduced motion refits instantly back to {before_h}, got {}",
+            sheet_rect(&h).height
+        );
+        h.host.set_reduced_motion(false);
+
+        let open_r = sheet_rect(&h);
+        let grip = [open_r.x + open_r.width * 0.5, open_r.y + 8.0];
+        let src = PointerSource::Touch { id: 61 };
+        let _ = h.host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Down, grip, h.viewport, h.now).with_device_ns(h.now));
+        for step in 1..=6u64 {
+            h.now += 16 * MS;
+            let y = grip[1] - step as f32 * 60.0;
+            let _ = h.host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Move, [grip[0], y], h.viewport, h.now).with_device_ns(h.now));
+            let _ = h.frame();
+        }
+        h.now += 16 * MS;
+        let _ = h.host.dispatch_pointer(PointerEvent::from_source(src, PointerPhase::Up, [grip[0], grip[1] - 360.0], h.viewport, h.now).with_device_ns(h.now));
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        assert!((sheet_rect(&h).height - full_stop).abs() < 1.5, "{viewport:?}: dragged sheet reached full {full_stop}");
+
+        for setting in &toggled_rows {
+            h.session.dispatch(UiAction::BrushSettings {
+                action: layer_ui::BrushSettingsAction::ShowInToolPanel { setting: setting.clone() },
+            }).unwrap();
+        }
+        h.publish();
+        h.now += 600 * MS;
+        let _ = h.frame();
+        assert!((sheet_rect(&h).height - full_stop).abs() < 1.5, "{viewport:?}: dragged full stop holds across content growth");
+        for setting in &toggled_rows {
+            h.session.dispatch(UiAction::BrushSettings {
+                action: layer_ui::BrushSettingsAction::ShowInToolPanel { setting: setting.clone() },
+            }).unwrap();
+        }
+        h.publish();
+        h.now += 600 * MS;
+        let _ = h.frame();
+        assert!((sheet_rect(&h).height - full_stop).abs() < 1.5, "{viewport:?}: dragged full stop holds across content shrink");
+
+        let full_r = sheet_rect(&h);
+        let full_grip = [full_r.x + full_r.width * 0.5, full_r.y + 8.0];
+        let _ = h.tap(full_grip);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        assert!(
+            (sheet_rect(&h).height - before_h).abs() < 1.5,
+            "{viewport:?}: tapping grip at full returns to fit {before_h}, got {}",
+            sheet_rect(&h).height
+        );
+    }
+
+    let mut land = PhoneHarness::new(Platform::Android, [891.0, 411.0], 1.0, WorkspacePreset::Painter);
+    land.host.set_reduced_motion(false);
+    let _ = land.frame();
+    if !land.session.state().workspace.layout.phone_tool_settings_bar(WorkspacePreset::Painter) {
+        land.apply([UiAction::Invoke { command: CommandId::ShowToolSettingsBar }]);
+        let _ = land.frame();
+    }
+    let land_base_w = land.layout().sheet_policy(layer_ui::PhoneSheetKind::SettingsBar, None, false).stops[1];
+    let (short_brush, tall_brush) = pick_brushes(&mut land);
+    for brush in [short_brush, tall_brush] {
+        land.apply([UiAction::SelectBrush { id: brush }]);
+        let _ = land.frame();
+        open_settings_bar_sheet(&mut land);
+        let w = sheet_rect(&land).width;
+        assert!((w - land_base_w).abs() < 1.0, "landscape SettingsBar width unchanged for brush {brush}: {w} vs {land_base_w}");
+        land.apply([UiAction::Phone { action: PhoneAction::SettingsBar { context: None, sheet: None } }]);
+        land.now += 1_000 * MS;
+        let _ = land.frame();
+    }
+}
+
+#[test]
 fn steer47_round3_a_back_swipe_from_the_opening_slide_ends_at_the_parent_fit_and_a_cancel_at_the_child_fit() {
     fn present(h: &mut PhoneHarness, seq: &mut u64) {
         let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);

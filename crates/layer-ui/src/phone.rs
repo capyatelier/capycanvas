@@ -694,6 +694,12 @@ pub enum PhoneSheetKind {
     Alert,
 }
 
+impl PhoneSheetKind {
+    pub const fn fits_open_to_full(self) -> bool {
+        matches!(self, Self::Menu | Self::SettingsBar)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PhoneSheetPolicy {
     pub kind: PhoneSheetKind,
@@ -1365,7 +1371,7 @@ impl PhoneLayout {
             let fit_range = if two_stop {
                 Some((Self::SHEET_MIN_EXPANDED.min(max_ext), max_ext))
             } else if layout.edge == Edge::Bottom {
-                if kind == PhoneSheetKind::Menu {
+                if kind.fits_open_to_full() {
                     Some((normal_open, max_ext))
                 } else {
                     let min_ext = (2.0 * Self::drawer_scale().corner_radius()).round().min(max_ext);
@@ -1377,9 +1383,9 @@ impl PhoneLayout {
             if let Some((min_ext, max_fit)) = fit_range {
                 let mut open_ext = natural.clamp(min_ext, max_fit);
                 let merge_up = !two_stop
-                    && kind == PhoneSheetKind::Menu
+                    && kind.fits_open_to_full()
                     && (max_ext - open_ext).abs() <= Self::SHEET_STOP_MERGE;
-                let merge_down = !two_stop && kind != PhoneSheetKind::Menu;
+                let merge_down = !two_stop && !kind.fits_open_to_full();
                 if merge_up {
                     open_ext = max_ext;
                 }

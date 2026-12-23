@@ -5,7 +5,7 @@ use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP};
 use ctk::{
     ContactLane, DeclaredLiveTranslation, DirectionalClaim, GestureAxis, GestureOffers,
     Interaction, KeyPress, LocalHit, PageSlideClock, PageSwipeTrack, Pickup, PointerEvent,
-    PointerPhase, ReorderDrag, ReorderStep, RoutedHit, ScrollView, SettleSpec,
+    PointerPhase, ReorderDrag, ReorderStep, RoutedHit, ScrollView, SettleSpec, SheetMotionMode,
     SheetTrack, SheetTrackStep, SwipeClaimStart, SwipeDirection, SwipeStep, Update,
     button_pointer_update, directional_swipe_claim, drop_slot, hash_key,
 };
@@ -92,6 +92,7 @@ pub(crate) struct PhoneSheetHost {
     natural_open: Cell<Option<(PhoneSheetKind, f32)>>,
     menu_pages: RefCell<PhoneMenuPageCache>,
     menu_frame: RefCell<Option<Box<(MenuFrameKey, MenuFrame)>>>,
+    settings_bar_fit: Cell<Option<(u64, f32)>>,
     chain_revision: Option<u64>,
     held_sheet_serial: Option<u64>,
     held_lane: Option<ContactLane>,
@@ -112,6 +113,7 @@ impl Default for PhoneSheetHost {
             natural_open: Cell::new(None),
             menu_pages: RefCell::new(PhoneMenuPageCache::default()),
             menu_frame: RefCell::new(None),
+            settings_bar_fit: Cell::new(None),
             chain_revision: None,
             held_sheet_serial: None,
             held_lane: None,
@@ -176,6 +178,59 @@ fn phone_menu_natural_extent(phone: &PhoneLayout, snap: &UiSnapshot, route: &Pho
     let footer_h = phone_menu_total_footer_height(view, filter_try_bar(snap));
     let extent = cache.natural_height(view, route, base.open.width, base.content_padding, footer_h, &CAPY_METRICS.for_phone_sheet())?;
     Some((PhoneSheetKind::Menu, extent))
+}
+
+fn phone_settings_bar_natural_extent(
+    phone: &PhoneLayout,
+    snap: &UiSnapshot,
+    cache: &Cell<Option<(u64, f32)>>,
+) -> Option<(PhoneSheetKind, f32)> {
+    if phone.landscape {
+        return None;
+    }
+    let base = phone.sheet_layout(false);
+    if base.full_page || base.edge != layer_ui::Edge::Bottom {
+        return None;
+    }
+    let metrics = CAPY_METRICS.for_phone_sheet();
+    let pad_t = base.content_padding[1].max(0.0);
+    let pad_b = base.content_padding[3].max(0.0);
+    let footer_h = if filter_try_bar(snap).is_some() { EDGE_SHEET_FILTER_FOOTER_HEIGHT } else { 0.0 };
+    let corner_r = base.corner_radii[2].max(base.corner_radii[3]);
+    let bottom_extra = crate::panels::tool_settings::settings_bar_phone_bottom_extra(&metrics, corner_r, pad_b + footer_h);
+    let (tool_key, count, options) = crate::panels::tool_settings::settings_bar_popover_spec(snap, false, bottom_extra)?;
+    let key = hash_key((
+        tool_key,
+        count,
+        options.has_position,
+        options.touch_targets,
+        options.has_toggle,
+        [
+            options.bottom_extra.to_bits(),
+            base.open.width.to_bits(),
+            pad_t.to_bits(),
+            pad_b.to_bits(),
+            footer_h.to_bits(),
+            metrics.control_height.to_bits(),
+            metrics.spacing.xs.to_bits(),
+            metrics.spacing.sm.to_bits(),
+            metrics.spacing.md.to_bits(),
+            metrics.typography.header.line_height.to_bits(),
+            metrics.drawer.padding.to_bits(),
+        ],
+    ));
+    if let Some((cached_key, cached_ext)) = cache.get() && cached_key == key {
+        return Some((PhoneSheetKind::SettingsBar, cached_ext));
+    }
+    let content_h = layer_ui_kit::components::number_row::SettingsBarPopover::natural_height(
+        &metrics,
+        metrics.drawer.padding,
+        count,
+        options,
+    );
+    let extent = (pad_t + pad_b + footer_h + content_h).ceil();
+    cache.set(Some((key, extent)));
+    Some((PhoneSheetKind::SettingsBar, extent))
 }
 
 impl PhoneSheetHost {
@@ -358,8 +413,40 @@ impl PhoneSheetHost {
     }
 
     fn update_pinned_full(&mut self, kind: PhoneSheetKind, policy: &PhoneSheetPolicy, stop: usize) {
-        if kind == PhoneSheetKind::Menu && policy.stops.len() > 2 && stop > 0 {
+        if kind.fits_open_to_full() && policy.stops.len() > 2 && stop > 0 {
             self.pinned_full = stop + 1 == policy.stops.len();
+        }
+    }
+
+    fn retarget_fit(&mut self, policy: &PhoneSheetPolicy, target_stop: usize, now_ns: u64, reduced: bool) -> PageSlideClock {
+        let open_ext = policy.stops.get(1).copied().unwrap_or(1.0).max(1.0);
+        let from_ext = SheetTrack::sample(&self.track, now_ns);
+        let to_ext = policy.stops.get(target_stop).copied().unwrap_or(open_ext);
+        self.track.set_reference_stops(0.0, open_ext);
+        let clock = Self::menu_slide_clock_for(from_ext, to_ext, Some(now_ns));
+        match clock {
+            PageSlideClock::Linked(_) => {
+                let curve = ctk::StackTransition::Slide { vertical: false }.progress(&CAPY_METRICS.motion);
+                self.track.link_transition(target_stop, to_ext, curve, now_ns, now_ns, reduced);
+                if reduced { PageSlideClock::Compositor } else { clock }
+            }
+            PageSlideClock::Compositor => {
+                self.track.snap_to(target_stop, to_ext);
+                PageSlideClock::Compositor
+            }
+        }
+    }
+
+    fn fit_open_to_full_extent(&self, kind: PhoneSheetKind, phone: &PhoneLayout, snap: &UiSnapshot) -> Option<(PhoneSheetKind, f32)> {
+        match kind {
+            PhoneSheetKind::Menu => phone_menu_natural_extent(
+                phone,
+                snap,
+                &snap.layout.phone.menu_navigation.current(),
+                &mut self.menu_pages.borrow_mut(),
+            ),
+            PhoneSheetKind::SettingsBar => phone_settings_bar_natural_extent(phone, snap, &self.settings_bar_fit),
+            _ => None,
         }
     }
 
@@ -401,18 +488,20 @@ impl PhoneSheetHost {
     }
 
     fn sync_natural_open(&self, phone: &PhoneLayout, snap: &UiSnapshot, palette_history_expanded: bool) {
-        if active_sheet_in(snap) == Some(PhoneSheetKind::Menu) {
-            let route = snap.layout.phone.menu_navigation.current();
-            if let Some((kind, ext)) = phone_menu_natural_extent(phone, snap, &route, &mut self.menu_pages.borrow_mut()) {
-                self.natural_open.set(Some((kind, ext)));
-            } else if self.natural_open.get().is_some_and(|(k, _)| k == PhoneSheetKind::Menu) {
-                self.natural_open.set(None);
+        if let Some(kind) = active_sheet_in(snap) {
+            let measured = if kind.fits_open_to_full() {
+                self.fit_open_to_full_extent(kind, phone, snap)
+            } else if is_drawer_kind(kind) {
+                phone_drawer_natural_extent(phone, snap, palette_history_expanded)
+            } else {
+                None
+            };
+            if let Some((k, ext)) = measured {
+                self.natural_open.set(Some((k, ext)));
+                return;
             }
-            return;
         }
-        if let Some((kind, ext)) = phone_drawer_natural_extent(phone, snap, palette_history_expanded) {
-            self.natural_open.set(Some((kind, ext)));
-        } else if self.natural_open.get().is_some_and(|(k, _)| is_drawer_kind(k) || k == PhoneSheetKind::Menu) {
+        if self.natural_open.get().is_some_and(|(k, _)| is_drawer_kind(k) || k.fits_open_to_full()) {
             self.natural_open.set(None);
         }
     }
@@ -469,20 +558,7 @@ impl PhoneSheetHost {
                             if menu_swipe_committed {
                                 self.animate_stop(&policy, target_stop, now_ns, reduced);
                             } else {
-                                let from_ext = SheetTrack::sample(&self.track, now_ns);
-                                let to_ext = policy.stops.get(target_stop).copied().unwrap_or(1.0);
-                                let clock = Self::menu_slide_clock_for(from_ext, to_ext, Some(now_ns));
-                                match clock {
-                                    PageSlideClock::Linked(_) => {
-                                        let curve = ctk::StackTransition::Slide { vertical: false }.progress(&CAPY_METRICS.motion);
-                                        self.track.link_transition(target_stop, to_ext, curve, now_ns, now_ns, reduced);
-                                        self.menu_slide_clock = if reduced { PageSlideClock::Compositor } else { clock };
-                                    }
-                                    PageSlideClock::Compositor => {
-                                        self.menu_slide_clock = PageSlideClock::Compositor;
-                                        self.track.snap_to(target_stop, to_ext);
-                                    }
-                                }
+                                self.menu_slide_clock = self.retarget_fit(&policy, target_stop, now_ns, reduced);
                             }
                         }
                         return;
@@ -547,7 +623,16 @@ impl PhoneSheetHost {
             let travel = EdgeSheetSample::travel_for_leading_edge(phone.viewport, policy, slide_ext, presented);
             self.track.shift(travel - live_ext);
         }
-        self.animate_stop(policy, desired, now_ns, reduced);
+        if policy.kind.fits_open_to_full()
+            && stops_changed
+            && !kb_changed
+            && !matches!(self.track.motion_mode(), SheetMotionMode::Reveal { .. })
+            && SheetTrack::sample(&self.track, now_ns) > 0.5
+        {
+            self.retarget_fit(policy, desired, now_ns, reduced);
+        } else {
+            self.animate_stop(policy, desired, now_ns, reduced);
+        }
     }
 
     pub(crate) fn step(&mut self, phone: Option<&PhoneLayout>, flags: PhoneFrameFlags, now_ns: u64, reduced: bool) -> (f32, bool) {
@@ -1290,7 +1375,7 @@ impl PhoneHostState {
             let geom = PhoneSheetGeom::of(phone, flags.palette_history_expanded);
             if self.phone_sheet_geom != Some(geom) {
                 self.phone_sheet_geom = Some(geom);
-                if self.sheet.active().is_some_and(|k| is_drawer_kind(k) || k == PhoneSheetKind::Menu) {
+                if self.sheet.active().is_some_and(|k| is_drawer_kind(k) || k.fits_open_to_full()) {
                     self.sheet.sync_natural_open(phone, snap, flags.palette_history_expanded);
                 }
             }

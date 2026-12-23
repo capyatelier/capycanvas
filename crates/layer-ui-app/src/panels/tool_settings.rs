@@ -76,6 +76,47 @@ fn applicable_bar_entries(bar: &CanvasBarView) -> Vec<(usize, &layer_ui::Setting
         .collect()
 }
 
+fn settings_bar_edit_brush<'a>(snap: &'a layer_ui::UiSnapshot, tool_key: &str) -> Option<&'a layer_ui::ToolPanelCommand> {
+    tool_key.starts_with("brush/").then(|| {
+        snap.tool_panel.rows.iter().find_map(|row| match row {
+            layer_ui::ToolPanelRow::Button(cmd) if cmd.command == layer_ui::CommandId::EditBrush => Some(cmd),
+            layer_ui::ToolPanelRow::Buttons { items, .. } => items.iter().find(|c| c.command == layer_ui::CommandId::EditBrush),
+            _ => None,
+        })
+    }).flatten()
+}
+
+pub(crate) fn settings_bar_phone_bottom_extra(metrics: &layer_ui_kit::CapyMetrics, corner_r: f32, margin: f32) -> f32 {
+    (corner_r - metrics.radius.control - margin - metrics.drawer.padding).max(0.0)
+}
+
+fn settings_bar_popover_options<'a>(
+    snap: &layer_ui::UiSnapshot,
+    tool_key: &str,
+    has_position: bool,
+    edit: Option<SettingsBarEditAction<'a>>,
+    bottom_extra: f32,
+) -> SettingsBarPopoverOptions<'a> {
+    SettingsBarPopoverOptions {
+        has_position,
+        touch_targets: snap.settings.platform.touch_primary(),
+        has_toggle: !tool_key.starts_with("filter/"),
+        edit,
+        bottom_extra,
+    }
+}
+
+pub(crate) fn settings_bar_popover_spec(
+    snap: &layer_ui::UiSnapshot,
+    has_position: bool,
+    bottom_extra: f32,
+) -> Option<(&str, usize, SettingsBarPopoverOptions<'_>)> {
+    let bar = snap.bar_view(CanvasBarSlot::Settings)?;
+    let tool_key = bar.key.as_deref()?;
+    let count = applicable_bar_entries(bar).len();
+    Some((tool_key, count, settings_bar_popover_options(snap, tool_key, has_position, None, bottom_extra)))
+}
+
 fn set_bar_entries(bar: &CanvasBarView, edit: impl FnOnce(&mut Vec<BarEntry>)) -> Option<UiAction> {
     let key = bar.key.as_deref()?;
     let mut entries: Vec<_> = bar.entries.iter().map(|e| BarEntry { id: e.id.clone(), visible: e.visible }).collect();
@@ -352,17 +393,10 @@ impl ToolSettingsPanel {
         let title = bar.label.as_deref().unwrap_or(fallback_title.as_ref());
         let reset_label = loc.text(layer_ui::MessageId::COMMON_RESET);
         let rows = applicable_bar_entries(bar);
-        let edit_brush = tool_key.starts_with("brush/").then(|| {
-            ctx.snapshot.tool_panel.rows.iter().find_map(|row| match row {
-                layer_ui::ToolPanelRow::Button(cmd) if cmd.command == layer_ui::CommandId::EditBrush => Some(cmd),
-                layer_ui::ToolPanelRow::Buttons { items, .. } => items.iter().find(|c| c.command == layer_ui::CommandId::EditBrush),
-                _ => None,
-            })
-        }).flatten();
+        let edit_brush = settings_bar_edit_brush(ctx.snapshot, tool_key);
         let edit = edit_brush.map(|cmd| SettingsBarEditAction { icon: cmd.icon, label: &cmd.label, changed: cmd.changed });
         let has_position = ctx.settings_bar_floating;
         let touch_targets = ctx.snapshot.settings.platform.touch_primary();
-        let has_toggle = !tool_key.starts_with("filter/");
         let phone_sheet = ctx.phone_sheet;
         let mut sheet_prev_parent = None;
         let popup = if let Some(sheet) = phone_sheet {
@@ -378,17 +412,17 @@ impl ToolSettingsPanel {
             let pad = ctx.theme.metrics.drawer.padding;
             let corner_r = sheet.sample.outer_radii.0[2].max(sheet.sample.outer_radii.0[3]);
             let margin = (sheet.sample.open_rect.max_y() - opener.max_y()).max(0.0);
-            let bottom_extra = (corner_r - ctx.theme.metrics.radius.control - margin - pad).max(0.0);
+            let bottom_extra = settings_bar_phone_bottom_extra(&ctx.theme.metrics, corner_r, margin);
+            let options = settings_bar_popover_options(ctx.snapshot, tool_key, false, edit, bottom_extra);
             let popup = SettingsBarPopover::paint_in(
-                &mut ctx.paint, ctx.theme, opener, pad, pad, pad, title, &reset_label, rows.len(),
-                SettingsBarPopoverOptions { has_position: false, touch_targets, has_toggle, edit, bottom_extra },
+                &mut ctx.paint, ctx.theme, opener, pad, pad, pad, title, &reset_label, rows.len(), options,
             );
             ctx.panel_clip = opener;
             popup
         } else {
+            let options = settings_bar_popover_options(ctx.snapshot, tool_key, has_position, edit, 0.0);
             let popup = SettingsBarPopover::paint(
-                &mut ctx.paint, ctx.theme, opener, vp, title, &reset_label, rows.len(),
-                SettingsBarPopoverOptions { has_position, touch_targets, has_toggle, edit, bottom_extra: 0.0 },
+                &mut ctx.paint, ctx.theme, opener, vp, title, &reset_label, rows.len(), options,
             );
             ctx.panel_clip = popup.outline.bounds();
             if let Some(generation) = ctx.bar_editor_generation {

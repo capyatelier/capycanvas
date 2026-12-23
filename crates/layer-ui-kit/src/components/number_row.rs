@@ -11,7 +11,7 @@ use ctk_scene::{Color, CursorIcon, Radii, Rect, TextAlign, TextMeasureRequest, T
 use layer_ui::{NumericControl, NumericKind, NumericOperation, PANEL_CONTROL_METRICS};
 use super::controls::{ToolNumberStyle, paint_toolbar_option_compact_number, paint_text_styled};
 
-use crate::theme::{CapySlider, CapyTextInput, CapyTheme};
+use crate::theme::{CapyMetrics, CapySlider, CapyTextInput, CapyTheme};
 
 pub const NUMBER_ROW_HEIGHT: f32 = PANEL_CONTROL_METRICS.slider_height;
 pub const NUMBER_HEADER_HEIGHT: f32 = PANEL_CONTROL_METRICS.control_height;
@@ -572,8 +572,7 @@ impl SettingsBarPopover {
         m.drawer.padding + m.typography.header.line_height.max(m.control_height)
     }
 
-    fn metrics(theme: &CapyTheme, count: usize, options: SettingsBarPopoverOptions<'_>) -> (f32, f32, f32, f32, f32, f32) {
-        let m = &theme.metrics;
+    fn metrics(m: &CapyMetrics, count: usize, options: SettingsBarPopoverOptions<'_>) -> (f32, f32, f32, f32, f32, f32) {
         let (row_height, pitch) = (m.control_height + m.spacing.sm + 2.0, m.control_height + m.spacing.md + 2.0);
         let content_height = if count == 0 { 0.0 } else { count as f32 * pitch - (pitch - row_height) };
         let header_h = m.typography.header.line_height.max(m.control_height);
@@ -586,12 +585,16 @@ impl SettingsBarPopover {
         (row_height, pitch, content_height, header_h, pos_h, body_height)
     }
 
+    pub fn natural_height(m: &CapyMetrics, pad_y: f32, count: usize, options: SettingsBarPopoverOptions<'_>) -> f32 {
+        let (_, _, _, header_h, _, body_height) = Self::metrics(m, count, options);
+        pad_y + header_h + m.spacing.md + body_height + pad_y
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect, title: &str, reset_label: &str, count: usize, options: SettingsBarPopoverOptions<'_>) -> Self {
-        let m = &theme.metrics;
-        let (_, _, _, header_h, _, body_height) = Self::metrics(theme, count, options);
+        let height = Self::natural_height(&theme.metrics, 10.0, count, options);
         let width = Self::WIDTH.min((viewport.width - 24.0).max(240.0));
-        let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, 10.0 + header_h + m.spacing.md + body_height + 10.0);
+        let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, height);
         Self {
             outline: surface.outline,
             ..Self::paint_in(ctx, theme, surface.content, 10.0, 8.0, 10.0, title, reset_label, count, options)
@@ -605,7 +608,7 @@ impl SettingsBarPopover {
         title: &str, reset_label: &str, count: usize, options: SettingsBarPopoverOptions<'_>,
     ) -> Self {
         let m = &theme.metrics;
-        let (row_height, pitch, content_height, header_h, pos_h, body_height) = Self::metrics(theme, count, options);
+        let (row_height, pitch, content_height, header_h, pos_h, body_height) = Self::metrics(m, count, options);
         let has_section = options.has_position || options.has_toggle;
         let button_y = c.y + pad_y + (header_h - m.control_height) * 0.5;
         let edit = options.edit.map(|edit| {
