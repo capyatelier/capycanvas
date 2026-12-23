@@ -1,6 +1,6 @@
 use ctk::{Border, Interaction, PaintCtx, hash_key, with_shared_measurer};
 use ctk_scene::{
-    GlassMode, Radii, Rect, TextAlign, TextMeasureRequest, TextStyle, TextTruncate,
+    CornerCurve, GlassMode, Radii, Rect, TextAlign, TextMeasureRequest, TextStyle, TextTruncate,
     TransformId,
 };
 use layer_ui::{
@@ -1616,6 +1616,7 @@ pub fn paint_phone_grid_preview<T, O>(
             } else {
                 Rect::ZERO
             };
+            let marker = clear_rounded_corners(marker, layout.grid_rect, radii.0[0], ctx.corner_curve(), !spec.landscape);
             if !marker.is_empty() { ctx.declare(marker).pill().fill(c.accent).finish(); }
         }
     });
@@ -1650,6 +1651,16 @@ fn paint_preview_tile<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, spe
     paint_grid_tile(ctx, theme, None, rect, tile_view_glyph(tile, spec.color_pair), size, state, false, has_variants, lifted, false);
     if inserted && !lifted {
         ctx.declare(rect).radii(phone_grid_radii(rect, theme)).border(Border::new(theme.palette.accent, theme.metrics.border.emphasis)).finish();
+    }
+}
+
+fn clear_rounded_corners(bar: Rect, grid: Rect, radius: f32, curve: CornerCurve, upright: bool) -> Rect {
+    let [near, far] = if upright { [bar.y - grid.y, grid.max_y() - bar.max_y()] } else { [bar.x - grid.x, grid.max_x() - bar.max_x()] };
+    let inset = radius * curve.inset_at((radius - near.min(far)) / radius.max(f32::EPSILON));
+    if upright {
+        Rect::new(bar.x.max(grid.x + inset).min(grid.max_x() - inset - bar.width), bar.y, bar.width, bar.height)
+    } else {
+        Rect::new(bar.x, bar.y.max(grid.y + inset).min(grid.max_y() - inset - bar.height), bar.width, bar.height)
     }
 }
 
@@ -2196,6 +2207,30 @@ mod tests {
 
         let narrow_land = Rect::new(pad, body_top, 180.0, 390.0 - body_top);
         assert_eq!(PhoneGridPreviewLayout::insert_tools_split(narrow_land, &seven, 7, true, false, &theme), (None, narrow_land));
+    }
+
+    #[test]
+    fn insert_markers_at_the_preview_ends_stay_inside_its_rounded_corners() {
+        let theme = CapyTheme::dark_default();
+        let tile = |kind| PhoneTileView { id: 0, kind, icon: Some("menu"), label: String::new(), selected: false, enabled: true, sheet_open: false, tile: None };
+        let tiles: Vec<_> = [PhoneTileKind::Capy, PhoneTileKind::Menu, PhoneTileKind::Control(ToolbarControl::Color)].into_iter().map(tile).collect();
+        for (landscape, bounds) in [(false, Rect::new(16.0, 20.0, 340.0, 80.0)), (true, Rect::new(16.0, 20.0, 80.0, 300.0))] {
+            for insert_index in [0, tiles.len()] {
+                let preview = PhoneGridInsertPreview { cols: 3, rows: 1, tiles: tiles.clone(), insert_index, inserted_count: 0 };
+                let spec = PhoneGridPreviewSpec { bounds, preview: &preview, color_pair: None, max_cols: 3, landscape, swapped: false, drag: None };
+                let ((layout, curve), cmds) = capture([390.0, 844.0], |ctx| (paint_phone_grid_preview(ctx, &theme, &spec), ctx.corner_curve()));
+                let marker = cmds.iter().find_map(|cmd| match cmd {
+                    DrawCmd::QuadSdf { rect, fill, shape: ShapeKind::Circle, .. } if *fill == theme.palette.accent.0 => Some(*rect),
+                    _ => None,
+                }).expect("insert marker");
+                let radii = phone_grid_radii(layout.grid_rect, &theme);
+                let inner = marker.expand(-0.05);
+                for corner in [[inner.x, inner.y], [inner.max_x(), inner.y], [inner.x, inner.max_y()], [inner.max_x(), inner.max_y()]] {
+                    assert!(ctk_scene::rect_contains_shape(layout.grid_rect, ShapeKind::Squircle, radii, corner, curve),
+                        "landscape {landscape} insert {insert_index}: marker {marker:?} corner {corner:?} is cut by the preview's corners {:?}", layout.grid_rect);
+                }
+            }
+        }
     }
 
     #[test]
