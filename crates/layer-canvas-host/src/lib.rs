@@ -1,4 +1,5 @@
 #![cfg_attr(test, allow(unused_must_use))]
+#![recursion_limit = "256"]
 pub mod clock;
 pub mod composed;
 pub mod display_color;
