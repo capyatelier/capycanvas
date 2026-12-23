@@ -191,6 +191,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             } else {
                 self.interaction.touch_policy.double_tap_ns()
             },
+            max_hold_ns: self.interaction.touch_policy.hold_ns(),
             distance,
             inclusive_distance: true,
             slop: if is_mouse { contact_gestures::TapSlop::Strict(slop) } else { contact_gestures::TapSlop::Inclusive(slop) },

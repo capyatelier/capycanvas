@@ -7182,3 +7182,68 @@ fn exclusive_touch_ignores_second_finger_while_ordinary_controls_and_chords_keep
     assert!(send(&mut comps, &mut shell, &mut on_down_calls, 3, PointerPhase::Up, [180.0, 50.0], 140 * ms).is_empty());
     assert_eq!(send(&mut comps, &mut shell, &mut on_down_calls, 4, PointerPhase::Up, [240.0, 50.0], 150 * ms), vec![Intent::Tap(2)]);
 }
+
+#[test]
+fn held_press_past_policy_hold_ns_does_not_seed_double_tap() {
+    use crate::*;
+    struct Knob;
+    impl Component for Knob {
+        type Key = u8;
+        type Target = u8;
+        type Msg = u8;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers {
+            LeafOffers::gestures(GestureOffers::direct_surface()).with_tap(TapBinding::CONTROL)
+        }
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, paint: &mut PaintCtx<'_, u8, u8>) {
+            paint.hit_raw(Rect::new(0.0, 0.0, 100.0, 100.0), None, 1);
+        }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<Self::Msg> {
+            let ComponentInput::Pointer(ev, _) = input else { return Update::ignored() };
+            if ev.is_double_click() {
+                return Update::intent(ev.click_count()).with_release();
+            }
+            match ev.phase {
+                PointerPhase::Down => Update::consumed().with_capture(),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+                PointerPhase::Move => Update::consumed(),
+            }
+        }
+    }
+
+    let vp = [200.0, 200.0];
+    let ms = 1_000_000u64;
+    let policy = contact_gestures::Policy { hold_ms: 400, double_tap_ms: 300, slop: 8.0 };
+    for (label, s1, s2) in [
+        ("touch", PointerSource::Touch { id: 1 }, PointerSource::Touch { id: 2 }),
+        ("pen", PointerSource::Pen { tool_id: 7 }, PointerSource::Pen { tool_id: 7 }),
+        ("mouse", PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Mouse { button: MouseButton::Primary }),
+    ] {
+        let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+        comps.set_gesture_policy(policy);
+        comps.push(Knob);
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
+        comps.build_scene(&(), vp, 1.0, &mut assembly.splice_target());
+        let hits = assembly.hits;
+        let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3], ctk_scene::CornerCurve::SQUIRCLE);
+        let mut send = |source, phase, t| {
+            let ev = PointerEvent::from_source(source, phase, [50.0, 50.0], vp, t).with_device_ns(t);
+            dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], ev, |_, _, _, _, _| false, |_, _| ()).intents_vec()
+        };
+
+        assert!(send(s1, PointerPhase::Down, 100 * ms).is_empty());
+        assert!(send(s1, PointerPhase::Up, 500 * ms).is_empty());
+        let d2 = send(s2, PointerPhase::Down, 580 * ms);
+        let u2 = send(s2, PointerPhase::Up, 600 * ms);
+        assert!(d2.is_empty() && u2.is_empty(), "{label}: press held to hold_ns must not seed double-tap: d2={d2:?} u2={u2:?}");
+
+        assert!(send(s1, PointerPhase::Down, 1_000 * ms).is_empty());
+        assert!(send(s1, PointerPhase::Up, 1_399 * ms).is_empty());
+        let d2 = send(s2, PointerPhase::Down, 1_480 * ms);
+        let u2 = send(s2, PointerPhase::Up, 1_500 * ms);
+        let combined: Vec<u8> = d2.into_iter().chain(u2).collect();
+        assert_eq!(combined, vec![2], "{label}: press lifted just under hold_ns must still double-tap");
+    }
+}

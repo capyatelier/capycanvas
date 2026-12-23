@@ -165,10 +165,13 @@ fn default_hold_is_400ms_and_chord_window_stays_500ms() {
 #[test]
 fn tap_sequence_enforces_slop_time_distance_devices_and_triple_tap() {
     let ms = 1_000_000u64;
+    let policy = Policy::logical(1.0);
+    let hold_ns = policy.hold_ns();
     let touch_spec = TapSpec {
         clock: TapClock::UpToDown,
         min_gap_ns: MIN_DOUBLE_TAP_NS,
         max_gap_ns: DEFAULT_DOUBLE_TAP_NS,
+        max_hold_ns: hold_ns,
         distance: 100.0,
         inclusive_distance: false,
         slop: TapSlop::Inclusive(8.0),
@@ -193,8 +196,8 @@ fn tap_sequence_enforces_slop_time_distance_devices_and_triple_tap() {
     for (gap_ms, expect_match) in [(39, false), (40, true), (300, true), (301, false)] {
         let mut seq = TapSequence::new();
         assert_eq!(seq.down(1u8, TapDevice::Touch, 1, [10.0, 10.0], 100 * ms, touch_spec), None);
-        assert_eq!(seq.up(TapDevice::Touch, 1, [10.0, 10.0], 600 * ms, true), None);
-        let hit = seq.down(1u8, TapDevice::Touch, 2, [109.9, 10.0], (600 + gap_ms) * ms, touch_spec);
+        assert_eq!(seq.up(TapDevice::Touch, 1, [10.0, 10.0], 450 * ms, true), None);
+        let hit = seq.down(1u8, TapDevice::Touch, 2, [109.9, 10.0], (450 + gap_ms) * ms, touch_spec);
         assert_eq!(hit.is_some(), expect_match, "gap={gap_ms}ms after long first press");
     }
 
@@ -226,6 +229,7 @@ fn tap_sequence_enforces_slop_time_distance_devices_and_triple_tap() {
         clock: TapClock::UpToUp,
         min_gap_ns: 0,
         max_gap_ns: DEFAULT_DOUBLE_CLICK_NS,
+        max_hold_ns: hold_ns,
         distance: 100.0,
         inclusive_distance: false,
         slop: TapSlop::Strict(8.0),
@@ -243,6 +247,26 @@ fn tap_sequence_enforces_slop_time_distance_devices_and_triple_tap() {
     assert_eq!(veto.up(TapDevice::Mouse, 0, [10.0, 10.0], 120 * ms, true), None);
     assert_eq!(veto.down(1u8, TapDevice::Mouse, 0, [10.0, 10.0], 200 * ms, mouse_spec), None);
     assert_eq!(veto.up(TapDevice::Mouse, 0, [10.0, 10.0], 220 * ms, true), None);
+
+    for (clock, dev) in [(TapClock::UpToDown, TapDevice::Touch), (TapClock::UpToUp, TapDevice::Mouse), (TapClock::DownToDown, TapDevice::Mouse)] {
+        let spec = TapSpec { clock, max_hold_ns: hold_ns, ..touch_spec };
+        let mut held = TapSequence::new();
+        assert_eq!(held.down(1u8, dev, 1, [10.0, 10.0], 100 * ms, spec), None);
+        assert_eq!(held.up(dev, 1, [10.0, 10.0], 100 * ms + hold_ns, true), None);
+        let d2 = held.down(1u8, dev, 2, [10.0, 10.0], 100 * ms + hold_ns + 80 * ms, spec);
+        let u2 = held.up(dev, 2, [10.0, 10.0], 100 * ms + hold_ns + 90 * ms, true);
+        assert!(d2.is_none() && u2.is_none(), "{clock:?}: press held to hold_ns must not seed double-tap");
+
+        let mut short = TapSequence::new();
+        let down1 = 100 * ms;
+        let up1 = down1 + hold_ns - 1;
+        let down2 = if clock == TapClock::DownToDown { down1 + 80 * ms } else { up1 + 80 * ms };
+        assert_eq!(short.down(1u8, dev, 1, [10.0, 10.0], down1, spec), None);
+        assert_eq!(short.up(dev, 1, [10.0, 10.0], if clock == TapClock::DownToDown { down1 + 20 * ms } else { up1 }, true), None);
+        let d2 = short.down(1u8, dev, 2, [10.0, 10.0], down2, spec);
+        let u2 = short.up(dev, 2, [10.0, 10.0], down2 + 10 * ms, true);
+        assert!(d2.is_some() || u2.is_some(), "{clock:?}: press under hold_ns must seed double-tap");
+    }
 }
 
 #[test]

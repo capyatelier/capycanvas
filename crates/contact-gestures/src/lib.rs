@@ -46,6 +46,7 @@ pub struct TapSpec {
     pub clock: TapClock,
     pub min_gap_ns: u64,
     pub max_gap_ns: u64,
+    pub max_hold_ns: u64,
     pub distance: f32,
     pub inclusive_distance: bool,
     pub slop: TapSlop,
@@ -60,7 +61,7 @@ struct TapSeed<K> { key: K, device: TapDevice, first: [f32; 2], time_ns: u64, co
 
 #[derive(Clone, Debug)]
 struct PendingTap<K> {
-    key: K, device: TapDevice, source_id: u64, down_pos: [f32; 2], last_ns: u64, max_dist: f32, moved: bool, next_count: u8, spec: TapSpec,
+    key: K, device: TapDevice, source_id: u64, down_pos: [f32; 2], down_ns: u64, last_ns: u64, max_dist: f32, moved: bool, next_count: u8, spec: TapSpec,
 }
 
 #[derive(Clone, Debug)]
@@ -88,7 +89,7 @@ impl<K> TapSequence<K> {
     }
 
     fn new_pending(key: K, device: TapDevice, source_id: u64, pos: [f32; 2], time_ns: u64, next_count: u8, spec: TapSpec) -> PendingTap<K> {
-        PendingTap { key, device, source_id, down_pos: pos, last_ns: time_ns, max_dist: 0.0, moved: false, next_count, spec }
+        PendingTap { key, device, source_id, down_pos: pos, down_ns: time_ns, last_ns: time_ns, max_dist: 0.0, moved: false, next_count, spec }
     }
 
     fn within_cap(count: u8, max_count: u8) -> bool { max_count == 0 || count < max_count }
@@ -145,7 +146,8 @@ impl<K> TapSequence<K> {
         if !self.has_pending(device, source_id) { return TapRelease::empty(); }
         let Some(p) = self.pending.take() else { return TapRelease::empty() };
         let dist = (pos[0] - p.down_pos[0]).hypot(pos[1] - p.down_pos[1]);
-        if !eligible || p.moved || !pos[0].is_finite() || !pos[1].is_finite() || time_ns < p.last_ns || !p.spec.slop.allows_dist(dist) {
+        let held = time_ns.saturating_sub(p.down_ns) >= p.spec.max_hold_ns;
+        if !eligible || p.moved || held || !pos[0].is_finite() || !pos[1].is_finite() || time_ns < p.last_ns || !p.spec.slop.allows_dist(dist) {
             self.seed = None;
             return TapRelease::empty();
         }

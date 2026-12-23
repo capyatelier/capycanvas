@@ -403,7 +403,7 @@ impl TapBinding {
             (TapRole::Title, false) => (TapClock::UpToDown, MIN_DOUBLE_TAP_NS, policy.double_tap_ns(), control_dist, TapSlop::Inclusive(policy.slop), 2),
             (TapRole::Title, true) => (TapClock::DownToDown, 0, double_click.interval_ns, double_click.distance, TapSlop::None, 2),
         };
-        contact_gestures::TapSpec { clock, min_gap_ns, max_gap_ns, distance, inclusive_distance: false, slop, max_count }
+        contact_gestures::TapSpec { clock, min_gap_ns, max_gap_ns, max_hold_ns: policy.hold_ns(), distance, inclusive_distance: false, slop, max_count }
     }
 }
 
