@@ -52,9 +52,10 @@ languages retain the full brand. Do not create additional abbreviations.
 `tools/build/app_names.py` derives Android launcher strings, Apple
 `InfoPlist.strings`, Linux desktop/AppStream text and packaged web manifest
 names from the catalogs. Android and Apple builds generate their resources.
-Linux summaries, descriptions, screenshot captions and search keywords come
-from each language's `store.ftl`; these exported messages must be literal
-one-line text. Regenerate tracked Linux metadata with
+Linux summaries, descriptions with their feature lists (`store-feature-*`) and
+credit line, screenshot captions (`store-caption-<scene>`, matching each
+screenshot's `NN-<scene>.png` name) and search keywords come from each
+language's `store.ftl`; these exported messages must be literal one-line text. Regenerate tracked Linux metadata with
 `python3 tools/build/app_names.py linux apps/layer-linux-gpu` after changing a name
 or store message. The Flatpak build lists shipped languages as fully translated
 in the composed AppStream catalog. Shared catalog checks require complete

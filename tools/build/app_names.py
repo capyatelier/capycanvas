@@ -52,8 +52,14 @@ def replace_elements(parent, tag, elements):
         parent.insert(index + offset, element)
 
 
+def store_keys(prefix):
+    source = (ROOT / 'assets/locales/en/store.ftl').read_text(encoding='utf-8')
+    return re.findall(rf'^store-({re.escape(prefix)}-[\w-]+) = ', source, re.M)
+
+
 def write_linux(output, names):
-    keys = ['summary', 'description', 'caption-paint', 'caption-sketch', 'caption-photo',
+    features, captions = store_keys('feature'), store_keys('caption')
+    keys = ['summary', 'description', 'credit', *features, *captions,
             'keyword-drawing', 'keyword-painting', 'keyword-illustration']
     copy = {key: {locale: literal_message(ROOT / 'assets/locales' / locale / 'store.ftl', 'store-' + key)
                   for locale in names} for key in keys}
@@ -71,13 +77,19 @@ def write_linux(output, names):
     component = ET.parse(path).getroot()
     replace_elements(component, 'name', localized_elements('name', names))
     replace_elements(component, 'summary', localized_elements('summary', copy['summary']))
-    replace_elements(component.find('description'), 'p', localized_elements('p', copy['description']))
+    description = component.find('description')
+    description.clear()
+    description.extend(localized_elements('p', copy['description']))
+    feature_list = ET.SubElement(description, 'ul')
+    for key in features:
+        feature_list.extend(localized_elements('li', copy[key]))
+    description.extend(localized_elements('p', copy['credit']))
     keyword_group = ET.Element('keywords')
     for key in ['drawing', 'painting', 'illustration']:
         keyword_group.extend(localized_elements('keyword', copy['keyword-' + key]))
     replace_elements(component, 'keywords', [keyword_group])
     for screenshot in component.findall('screenshots/screenshot'):
-        scene = Path(screenshot.findtext('image')).name.split('-', 1)[0]
+        scene = Path(screenshot.findtext('image')).stem.split('-', 1)[1]
         replace_elements(screenshot, 'caption', localized_elements('caption', copy['caption-' + scene]))
     ET.indent(component, space='  ')
     path.write_text('<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(component, encoding='unicode') + '\n', encoding='utf-8')

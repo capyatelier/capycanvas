@@ -28,12 +28,15 @@ class StoreMetadataTests(unittest.TestCase):
                 app_names.write_names('linux', output)
                 self.assertEqual({name: (output / name).read_bytes() for name in paths}, original)
             component = ET.parse(output / paths[1]).getroot()
-            for parent, tag in [(component, 'name'), (component, 'summary'), (component.find('description'), 'p')]:
+            description = component.find('description')
+            features = len(app_names.store_keys('feature'))
+            for parent, tag, count in [(component, 'name', 1), (component, 'summary', 1), (description, 'p', 2), (description.find('ul'), 'li', features)]:
                 self.assertEqual(len({element.get(app_names.XML_LANG, 'en').replace('_', '-') for element in parent.findall(tag)}), 15)
-                self.assertEqual(sum(app_names.XML_LANG not in element.attrib for element in parent.findall(tag)), 1)
+                self.assertEqual(sum(app_names.XML_LANG not in element.attrib for element in parent.findall(tag)), count)
                 translations = {element.get(app_names.XML_LANG): element.text for element in parent.findall(tag)}
                 for posix, bcp47 in [('zh_CN', 'zh-CN'), ('zh_TW', 'zh-TW'), ('pt_BR', 'pt-BR')]:
                     self.assertEqual(translations[posix], translations[bcp47])
+            self.assertEqual(len(component.findall('screenshots/screenshot')), len(app_names.store_keys('caption')))
             for screenshot in component.findall('screenshots/screenshot'):
                 self.assertEqual(len({element.get(app_names.XML_LANG, 'en').replace('_', '-') for element in screenshot.findall('caption')}), 15)
 
