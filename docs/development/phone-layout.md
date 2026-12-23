@@ -193,7 +193,9 @@ is no bridge joining a tile to its sheet.
     whenever the keyboard leaves. Only its content (scroll area, results and
     focused field) ends above the keyboard top
     (`PhoneSheetLayout::keyboard_top`), from the build where the host reports
-    the keyboard's final height.
+    the keyboard's final height. The one exception: when the keyboard would
+    leave less than 160 px of the expanded sheet above it, the sheet becomes
+    the full-screen page until a report shows enough room again.
   - Canvas panels (Refine Selection, Frequency Separation, Simplify Paths, pen
     calibration) use two stops, open and closed: swiping down cancels and
     Done/Apply commits while the canvas stays live.

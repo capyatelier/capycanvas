@@ -2458,11 +2458,12 @@ fn a_drawer_surface_stays_put_while_the_keyboard_comes_and_goes_and_only_its_con
         let content = h.host.latest_layout().scroll_bindings.get(&rows_key).expect("drawer results").viewport_rect;
         (surface, radii, content.max_y())
     };
-    for (platform, viewport, chrome, keyboard) in [
-        (Platform::Ios, [402.0, 874.0], ios_portrait, 336.0),
-        (Platform::Ios, [874.0, 402.0], ios_landscape, 163.0),
-        (Platform::Android, [411.0, 869.0], note10_portrait, 330.0),
-        (Platform::Android, [869.0, 411.0], note10_landscape, 221.0),
+    for (platform, viewport, chrome, keyboard, full_page) in [
+        (Platform::Ios, [402.0, 874.0], ios_portrait, 336.0, false),
+        (Platform::Ios, [874.0, 402.0], ios_landscape, 163.0, false),
+        (Platform::Android, [411.0, 869.0], note10_portrait, 330.0, false),
+        (Platform::Android, [869.0, 411.0], note10_landscape, 221.0, false),
+        (Platform::Android, [869.0, 411.0], note10_landscape, 260.0, true),
     ] {
         for (drawer, picker) in [("Filters", DrawerPicker::Filters), ("Brushes", DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing })] {
             let name = format!("{platform:?} {viewport:?} {drawer}");
@@ -2494,9 +2495,19 @@ fn a_drawer_surface_stays_put_while_the_keyboard_comes_and_goes_and_only_its_con
                         frames.push(sample(&mut h));
                     }
                     let case = format!("{name}: as the keyboard {what} with the app {lag} frames from it");
-                    assert!(frames.iter().all(|(surface, _, _)| (surface.max_y() - rest.max_y()).abs() < 0.5),
-                        "{case}, the drawer surface's bottom never moves: rest {rest:?}, frames {:?}", frames.iter().map(|f| f.0).collect::<Vec<_>>());
-                    assert!(frames.iter().all(|(_, radii, _)| radii == &rest_radii), "{case}, the drawer keeps its corner radii");
+                    let surfaces: Vec<_> = frames.iter().map(|f| f.0).collect();
+                    if full_page {
+                        assert!(surfaces.iter().all(|surface| surface.max_y() >= rest.max_y() - 0.5),
+                            "{case}, the drawer surface never ends above its resting bottom: rest {rest:?}, frames {surfaces:?}");
+                        let paged: Vec<bool> = frames.iter().map(|(_, radii, _)| radii == &ctk_scene::Radii::ZERO).collect();
+                        let expected: Vec<bool> = (0..frames.len()).map(|frame| (frame >= report_at) == showing).collect();
+                        assert_eq!(paged, expected, "{case}, the full page replaces the sheet on the frame the keyboard is reported, and the sheet comes back on the frame it is reported gone");
+                        assert!(frames.iter().filter(|(_, radii, _)| radii != &ctk_scene::Radii::ZERO).all(|(_, radii, _)| radii == &rest_radii), "{case}, the sheet keeps its corner radii");
+                    } else {
+                        assert!(surfaces.iter().all(|surface| (surface.max_y() - rest.max_y()).abs() < 0.5),
+                            "{case}, the drawer surface's bottom never moves: rest {rest:?}, frames {surfaces:?}");
+                        assert!(frames.iter().all(|(_, radii, _)| radii == &rest_radii), "{case}, the drawer keeps its corner radii");
+                    }
                     let bottoms: Vec<f32> = frames.iter().map(|f| f.2).collect();
                     let changes = bottoms.windows(2).filter(|w| (w[1] - w[0]).abs() > 1.0).count();
                     assert_eq!(changes, 1, "{case}, the content's bottom changes once, on the frame the inset is reported: {bottoms:?}");
@@ -2686,27 +2697,22 @@ fn steer9_short_phone_search_sheet_with_keyboard_does_not_overlap_detail_line() 
         let result_labels: Vec<&str> = search.results.iter().map(|r| r.label.as_str()).collect();
         let mut detail_rects = Vec::new();
         let mut row_rects = Vec::new();
-        let mut results_bottom = 0.0f32;
         for cmd in &built.scene.display_list.commands {
             let DrawCmd::TextRun(run) = cmd else { continue };
             let [dx, dy] = world_translation(&built.scene.transforms, run.transform);
             let rect = ctk_scene::Rect::new(run.rect.x + dx, run.rect.y + dy, run.rect.width, run.rect.height);
-            let clip = run.clip.and_then(|cid| built.scene.clips.get(cid)).map(|c| c.rect);
-            let visible = clip.map_or(rect, |c| rect.intersect(c));
-            let is_row = result_labels.contains(&run.text.as_ref());
-            if is_row {
-                results_bottom = results_bottom.max(clip.map_or(rect.max_y(), |c| rect.max_y().min(c.max_y())));
-            }
+            let visible = run.clip.and_then(|cid| built.scene.clips.get(cid)).map_or(rect, |c| rect.intersect(c.rect));
             if visible.is_empty() { continue; }
             if run.text.as_ref() == detail {
                 detail_rects.push(visible);
-            } else if is_row {
+            } else if result_labels.contains(&run.text.as_ref()) {
                 row_rects.push((run.text.to_string(), visible));
             }
         }
         assert!(!detail_rects.is_empty(), "detail line painted on short search sheet in {viewport:?}");
         for d in &detail_rects {
-            assert!(d.y - results_bottom < 32.0, "the reason sits under the results, not at the sheet's far end, in {viewport:?}: {d:?} after {results_bottom}");
+            let last_row = row_rects.iter().map(|(_, r)| r.max_y()).fold(0.0, f32::max);
+            assert!(d.y - last_row < 32.0, "the reason sits under the results, not at the sheet's far end, in {viewport:?}: {d:?} after {last_row}");
             for (label, r) in &row_rects {
                 let overlap = !r.intersect(*d).is_empty();
                 assert!(!overlap, "result row '{label}' ({r:?}) overlaps detail line ({d:?}) in {viewport:?}");

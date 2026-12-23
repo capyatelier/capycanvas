@@ -192,10 +192,19 @@ fn phone_sheet_stops_match_design_and_merge_or_fall_back_to_full_page() {
     let mut kb = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 844]);
     kb.dispatch(phone_metrics([390, 844], [0., 32., 0., 0.], [0., 32., 0., 0.], [44.; 4], [0.; 4], true, 0.)).unwrap();
     let without = kb.phone_layout().unwrap().sheet_layout(false);
-    kb.dispatch(phone_metrics([390, 844], [0., 32., 0., 0.], [0., 32., 0., 0.], [44.; 4], [0.; 4], true, 600.)).unwrap();
-    let with = kb.phone_layout().unwrap().sheet_layout(false);
-    assert_eq!(with.keyboard_top, 244.);
-    assert_eq!(PhoneSheetLayout { keyboard_top: without.keyboard_top, ..with }, without, "the keyboard never moves or reshapes a sheet");
+    let tallest_keyboard = 844. - without.expanded.y - PhoneLayout::SHEET_MIN_EXPANDED;
+    let with_keyboard = |kb: &mut UiSession<Recorder>, keyboard: f32| {
+        kb.dispatch(phone_metrics([390, 844], [0., 32., 0., 0.], [0., 32., 0., 0.], [44.; 4], [0.; 4], true, keyboard)).unwrap();
+        kb.phone_layout().unwrap().sheet_layout(false)
+    };
+    let with = with_keyboard(&mut kb, tallest_keyboard);
+    assert_eq!(with.keyboard_top, 844. - tallest_keyboard);
+    assert_eq!(with.expanded.y + PhoneLayout::SHEET_MIN_EXPANDED, with.keyboard_top, "the expanded sheet shows the least it may above the keyboard");
+    assert_eq!(PhoneSheetLayout { keyboard_top: without.keyboard_top, ..with }, without, "a keyboard that leaves enough of the sheet never moves or reshapes it");
+    let covered = with_keyboard(&mut kb, tallest_keyboard + 1.);
+    assert!(covered.full_page, "a keyboard that leaves too little of the expanded sheet makes it a full page");
+    assert_eq!((covered.full_bounds, covered.open), (without.full_bounds, without.full_bounds), "the full page covers the whole window behind the keyboard");
+    assert_eq!(PhoneSheetLayout { keyboard_top: without.keyboard_top, ..with_keyboard(&mut kb, 0.) }, without, "the sheet comes back when the keyboard goes");
 
     let mut short = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 300]);
     short.dispatch(phone_metrics([390, 300], [0., 32., 0., 0.], [0., 32., 0., 0.], [0.; 4], [0.; 4], false, 0.)).unwrap();

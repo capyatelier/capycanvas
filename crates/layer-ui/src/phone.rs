@@ -1233,6 +1233,7 @@ impl PhoneLayout {
         let [nw, ne, se, sw] = self.corners;
         let bottom_pad = extra(cb);
         let keyboard_top = h - self.keyboard;
+        let behind_keyboard = (self.keyboard - gap).max(0.0);
         let sheet_edge_landscape = if self.swapped { Edge::Left } else { Edge::Right };
         let sheet_side = usize::from(sheet_edge_landscape == Edge::Right);
         let landscape_pill_clear = match self.window_pills[sheet_side] {
@@ -1255,7 +1256,7 @@ impl PhoneLayout {
                 Edge::Bottom,
                 raw_expanded,
                 raw_open,
-                raw_expanded >= Self::SHEET_MIN_EXPANDED,
+                raw_expanded - behind_keyboard >= Self::SHEET_MIN_EXPANDED,
                 full_bounds.height,
                 corner_radii,
                 content_padding,
@@ -1287,7 +1288,7 @@ impl PhoneLayout {
                 edge,
                 raw_expanded,
                 raw_open,
-                raw_expanded >= Self::SHEET_MIN_EXPANDED && sheet_h >= Self::SHEET_MIN_EXPANDED,
+                raw_expanded >= Self::SHEET_MIN_EXPANDED && sheet_h - behind_keyboard >= Self::SHEET_MIN_EXPANDED,
                 full_bounds.width,
                 corner_radii,
                 content_padding,

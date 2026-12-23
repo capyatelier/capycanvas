@@ -243,8 +243,9 @@ Assert these in Rust or XCTest:
   - no page keeps a stale route or contact after it is rebuilt;
   - workspace paging stays off while a sheet, dialog, stroke, tile edit,
     pending switch or Zen is active.
-- **Keyboard:** the visible area excludes the keyboard exactly once, sheets
-  shrink above it (falling back to a full page below `SHEET_MIN_EXPANDED`), and
+- **Keyboard:** the visible area excludes the keyboard exactly once, sheet
+  content ends above it (the sheet becomes a full page when less than
+  `SHEET_MIN_EXPANDED` of it would show above the keyboard), and
   a focused field scrolls into view without reserving the keyboard twice.
 
 ### iPad must not change
