@@ -1592,7 +1592,7 @@ pub fn paint_phone_grid_preview<T, O>(
     if layout.grid_rect.is_empty() { return layout; }
     let (m, c) = (&theme.metrics, &theme.palette);
     let radii = phone_grid_radii(layout.grid_rect, theme);
-    header_pill(ctx, theme, CapySurface::HeaderBar, layout.grid_rect, radii);
+    super::form::paint_card(ctx, theme, layout.grid_rect, radii.0[0]);
     ctx.record_damage(layout.grid_rect);
     let inserted = |index: usize| (spec.preview.insert_index..spec.preview.insert_index + spec.preview.inserted_count).contains(&index);
     ctx.with_clip(layout.grid_rect, radii, |ctx| {

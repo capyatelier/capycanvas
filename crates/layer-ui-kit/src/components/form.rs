@@ -2833,11 +2833,11 @@ fn clip_card_to_viewport(card: Rect, visible: Rect, radius: f32) -> Option<(Rect
     (height > 0.0).then_some((Rect::new(card.x, top, card.width, height), Radii::new(top_r, top_r, bot_r, bot_r)))
 }
 
-pub(crate) fn paint_card<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, card: Rect, radius: f32) {
+pub(crate) fn paint_card<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, card: Rect, radius: f32) {
     paint_card_radii(ctx, theme, card, Radii::uniform(radius));
 }
 
-fn paint_card_radii<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, card: Rect, radii: Radii) {
+fn paint_card_radii<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, card: Rect, radii: Radii) {
     let c = &theme.palette;
     ctx.box_shadows(card, radii, &[
         BoxShadow { color: c.card_ring, offset: [0.0; 2], blur: 0.0, spread: 1.0 },

@@ -12212,3 +12212,39 @@ fn insert_tools_preview_and_list_keep_the_page_bottom_padding() {
         }
     }
 }
+
+#[test]
+fn insert_tools_preview_backing_is_a_list_card_on_the_page() {
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::FormTarget;
+    for dark in [false, true] {
+        for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+            let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+            h.dark = dark;
+            h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
+            let built = h.frame();
+            let layout = h.host.latest_layout();
+            let hits = |pick: &dyn Fn(FormTarget, DialogItem) -> bool| layout.hits.iter()
+                .filter(|(_, hit)| layout.parts.form_part(**hit).is_some_and(|p| pick(p.target, p.item)))
+                .map(|(r, _)| *r)
+                .reduce(ctk_scene::Rect::union);
+            let tiles = hits(&|_, item| item == DialogItem::ToolPreview).expect("preview tiles");
+            let row = hits(&|target, item| item == DialogItem::ToolChoices && target == FormTarget::Option(0)).expect("first tool row");
+            let fills: Vec<_> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, fill, transform, .. } if fill[3] > 0.0 => {
+                    let [dx, dy] = world_translation(&built.scene.transforms, *transform);
+                    Some((rect.translate(dx, dy), *fill))
+                }
+                _ => None,
+            }).collect();
+            let covers = |inner: ctk_scene::Rect| fills.iter()
+                .filter(|(r, _)| r.width < viewport[0] - 1.0 && r.contains([inner.x + 0.5, inner.y + 0.5]) && r.contains([inner.max_x() - 0.5, inner.max_y() - 0.5]))
+                .max_by(|a, b| (a.0.width * a.0.height).total_cmp(&(b.0.width * b.0.height)))
+                .map(|(_, fill)| *fill);
+            let page = fills.iter().find(|(r, _)| r.width >= viewport[0] - 1.0 && r.height >= viewport[1] - 1.0).map(|(_, fill)| *fill).expect("page surface");
+            let backing = covers(tiles).expect("preview backing card");
+            assert_ne!(backing, page, "dark {dark} {viewport:?}: the preview backing stands out from the page");
+            assert_eq!(Some(backing), covers(row), "dark {dark} {viewport:?}: the preview backing uses the list card fill");
+        }
+    }
+}
