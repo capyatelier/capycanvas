@@ -18,7 +18,8 @@ const CURSOR_WRITER_ALLOW: [(&str, usize, &str); 5] = [
 
 const STORED_INTERACTION: [&str; 10] = ["hover", "hovered", "pressed", "armed", "inside", "entered", "over", "dragging", "highlight", "highlighted"];
 
-const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 15] = [
+const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 16] = [
+    ("ctk-apple/src/pencil.rs", 1, "hover_roll: whether this hover reports barrel roll, device evidence rather than interaction state"),
     ("ctk-apple/src/shell.rs", 1, "P2-7: pointer_inside, use the capture-lost input"),
     ("ctk-runtime/src/router.rs", 4, "INP-2 next: pointer_over_chrome, content_hover and pen_over_chrome from the sample and presented hits; RouterInput::PointerButton.pressed is input"),
     ("ctk-runtime/src/state.rs", 2, "P7-4: the one pointer sample; ctk's copy goes"),
