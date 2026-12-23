@@ -20,7 +20,7 @@ const STORED_INTERACTION: [&str; 10] = ["hover", "hovered", "pressed", "armed", 
 
 const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 15] = [
     ("ctk-apple/src/shell.rs", 1, "P2-7: pointer_inside, use the capture-lost input"),
-    ("ctk-runtime/src/router.rs", 5, "INP-2 next: pointer_over_chrome, content_hover, pen_over_chrome and pinch_over_ui from the sample and presented hits; RouterInput::PointerButton.pressed is input"),
+    ("ctk-runtime/src/router.rs", 4, "INP-2 next: pointer_over_chrome, content_hover and pen_over_chrome from the sample and presented hits; RouterInput::PointerButton.pressed is input"),
     ("ctk-runtime/src/state.rs", 2, "P7-4: the one pointer sample; ctk's copy goes"),
     ("ctk-wayland/src/shell.rs", 1, "not interaction state: IME enter"),
     ("ctk/src/component.rs", 2, "INP-2 resolver output: hovered, and pressed scoped to the capture"),

@@ -374,7 +374,7 @@ pub struct InputRouter {
     pen_captures: HashMap<u64, ([f32; 2], CaptureTarget)>,
     pen_over_chrome: bool,
     pinch_scale: Option<f32>,
-    pinch_over_ui: bool,
+    pinch_ignored: bool,
     tooltip_generation: Option<u64>,
     dismissed_menu: Option<u64>,
     dismissed_transient: Option<u64>,
@@ -406,7 +406,7 @@ impl InputRouter {
             pen_captures: HashMap::new(),
             pen_over_chrome: false,
             pinch_scale: None,
-            pinch_over_ui: false,
+            pinch_ignored: false,
             tooltip_generation: None,
             dismissed_menu: None,
             dismissed_transient: None,
@@ -1576,10 +1576,10 @@ impl InputRouter {
             } => {
                 if phase == GesturePhase::Begin {
                     self.flush_touch(&mut emit);
-                    self.pinch_over_ui = self.hits_ui(origin_logical.unwrap_or(self.pointer_logical));
+                    self.pinch_ignored = !self.touch_contacts.is_empty() || self.hits_ui(origin_logical.unwrap_or(self.pointer_logical));
                 }
-                if self.pinch_over_ui {
-                    self.pinch_over_ui = phase != GesturePhase::End;
+                if self.pinch_ignored {
+                    self.pinch_ignored = phase != GesturePhase::End;
                     return;
                 }
                 self.flush_touch(&mut emit);
@@ -4897,6 +4897,37 @@ mod tests {
         assert!(f.send(pinch(GesturePhase::Begin)).iter().any(|a| matches!(a, RouterAction::ContentPinch { phase: GesturePhase::Begin, .. })),
             "pinch at the same origin reaches the canvas once the menu is dismissed");
         let _ = f.send(pinch(GesturePhase::End));
+    }
+
+    #[test]
+    fn a_browser_pinch_made_by_the_touches_on_screen_leaves_navigation_to_those_touches() {
+        use PointerPhase::{Down, Move, Up};
+        let mut f = RouterFixture::new();
+        f.shared.ui.publish_presented_hits(1, HitRegionBuilder::new(ctk_scene::CornerCurve::SQUIRCLE).build());
+        let finger = |slot, phase, x: f32, ms: u64| TouchInput { slot, phase, position_logical: Some([x, 300.]),
+            press_grant: None, time: InputTimestamp::same(ms * 1_000_000) };
+        let pinch = |phase, gesture_scale| RouterInput::Pinch {
+            phase, origin_logical: None, delta_logical: [0.0, 0.0], scale_factor: 1.0, gesture_scale, rotation_radians: 0.0,
+        };
+        let pinches = |actions: &[RouterAction]| actions.iter().filter(|a| matches!(a, RouterAction::ContentPinch { .. })).count();
+        let touches = |actions: &[RouterAction]| actions.iter().filter(|a| matches!(a, RouterAction::ContentTouch(_))).count();
+
+        assert_eq!(touches(&f.send(RouterInput::touch_frame(1., vec![finger(0, Down, 400., 1), finger(1, Down, 600., 2)]).unwrap())), 1);
+        assert_eq!(pinches(&f.send(pinch(GesturePhase::Begin, Some(1.0)))), 0, "Safari's gesturestart repeats the two fingers already on screen");
+        for (ms, scale) in [(10, 1.25), (20, 1.5)] {
+            let moved = f.send(RouterInput::touch_frame(1., vec![finger(0, Move, 500. - 100. * scale, ms), finger(1, Move, 500. + 100. * scale, ms)]).unwrap());
+            assert_eq!(touches(&moved), 1, "the fingers keep driving the canvas");
+            assert_eq!(pinches(&f.send(pinch(GesturePhase::Update, Some(scale)))), 0, "gesturechange must not zoom a second time");
+        }
+        let lifted = f.send(RouterInput::touch_frame(1., vec![finger(0, Up, 350., 30)]).unwrap());
+        assert_eq!(touches(&lifted), 1);
+        assert_eq!(pinches(&f.send(pinch(GesturePhase::End, None))), 0);
+        assert_eq!(touches(&f.send(RouterInput::touch_frame(1., vec![finger(1, Up, 650., 31)]).unwrap())), 1);
+
+        let trackpad = f.send(pinch(GesturePhase::Begin, Some(1.0)));
+        assert_eq!(pinches(&trackpad), 1, "a trackpad pinch with no touches on screen still zooms");
+        assert_eq!(pinches(&f.send(pinch(GesturePhase::Update, Some(1.5)))), 1);
+        assert_eq!(pinches(&f.send(pinch(GesturePhase::End, None))), 1);
     }
 
     #[test]

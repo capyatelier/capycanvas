@@ -662,7 +662,9 @@ and keypad Ctrl++ as alternatives. Linux window managers can own Alt+Space; Ctrl
 remain alternatives. OS-owned shortcuts cannot be captured by the app.
 
 Wayland touchpad pinch scale, rotation and translation, and the web's Ctrl-wheel
-pinch and browser gesture events where available, feed the shared camera.
+pinch and browser gesture events where available, feed the shared camera. The
+router drops a native pinch that begins while touches are down, such as Safari's
+gesture events for the fingers it already delivers as touches.
 Selecting Zoom or Rotate View also allows one-finger navigation; adding another
 finger rebases to the shared multi-finger gesture. Hosts expose navigation cursor
 identities from `InputReply.navigation_cursor`.
