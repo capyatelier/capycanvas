@@ -106,7 +106,7 @@ impl<T> ScrollBindings<T> {
             let (offset, coasting) = current(key);
             ScrollHitOffset {
                 scroll_id: b.scroll_id, viewport_rect: b.viewport_rect, axis: b.axis,
-                delta_y: b.built_offset_y - offset.unwrap_or(b.built_offset_y).clamp(0., b.max_scroll_y),
+                delta_y: b.built_offset_y - offset.unwrap_or(b.built_offset_y),
                 coasting,
             }
         }));

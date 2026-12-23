@@ -1772,25 +1772,65 @@ impl PresentedList {
         );
     }
 
-    fn contact_ops(&mut self, phase: ContactPhase, dy: f32, t: u64) -> Vec<AppOutputOp> {
-        let pos = [self.at[0], self.at[1] + dy];
-        let out = if self.pen { self.host.pen_event(phase, pos, Self::VP, t) } else { self.host.touch_event(5, phase, pos, Self::VP, t) };
+    fn apply(&mut self, ops: Vec<AppOutputOp>) -> Vec<AppOutputOp> {
         let sid = self.scroll_id();
-        for op in &out.ops {
+        for op in &ops {
             match op {
                 AppOutputOp::Effect(Effect::ScrollTo(key, y)) if *key == self.key => self.comp.set_scroll_offset(sid, *y),
                 AppOutputOp::Effect(effect) => self.comp.apply_effects(std::slice::from_ref(effect)),
                 _ => {}
             }
         }
-        out.ops
+        ops
+    }
+
+    fn contact_ops(&mut self, phase: ContactPhase, dy: f32, t: u64) -> Vec<AppOutputOp> {
+        let pos = [self.at[0], self.at[1] + dy];
+        let out = if self.pen { self.host.pen_event(phase, pos, Self::VP, t) } else { self.host.touch_event(5, phase, pos, Self::VP, t) };
+        self.apply(out.ops)
     }
 
     fn contact(&mut self, phase: ContactPhase, dy: f32, t: u64) {
         let _ = self.contact_ops(phase, dy, t);
     }
 
+    fn click_ops(&mut self, phase: ContactPhase, t: u64) -> Vec<AppOutputOp> {
+        let out = self.host.pointer_event(phase, PointerButton::Primary, self.at, Self::VP, t);
+        self.apply(out.ops)
+    }
+
     fn max(&self) -> f32 { self.host.latest_layout().scroll_bindings.get(&self.key).expect("brushes binding").max_scroll_y }
+
+    fn row_shown_at(&self, shown: f32) -> ([f32; 2], UiAction) {
+        let layout = self.host.latest_layout();
+        let binding = layout.scroll_bindings.get(&self.key).expect("brushes binding");
+        let (shift, vp) = (shown - binding.built_offset_y, binding.viewport_rect);
+        layout.hits.iter_entries().find_map(|(rect, _, _, hit)| {
+            let Some((Panel::Brushes, PanelPart::ToolChoice { action: action @ (UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }), .. })) = layout.parts.panel(*hit) else {
+                return None;
+            };
+            let c = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5 - shift];
+            (c[0] > vp.x + 4.0 && c[0] < vp.x + vp.width - 4.0 && c[1] > vp.y + 8.0 && c[1] < vp.y + vp.height - 8.0).then_some((c, action))
+        }).expect("visible brush choice row inside brushes viewport")
+    }
+
+    fn coast(&mut self, t: &mut u64) -> f32 {
+        let steps = [-20.0, -40.0, -60.0, -80.0];
+        let _ = self.drag(&steps, t);
+        *t += 8_000_000;
+        self.contact(ContactPhase::Up, steps[3], *t);
+        assert!(self.comp.is_active(), "brushes fling must be coasting after release");
+        let start_y = self.present(*t);
+        let mut last = start_y;
+        for frame in 1..=10u64 {
+            if frame % 4 == 0 { self.rebuild(*t); }
+            *t += 8_000_000;
+            last = self.present(*t);
+        }
+        assert!(self.comp.is_active() && (last - start_y).abs() > 10.0,
+            "brushes list must still be coasting 80 ms later: start={start_y} last={last}");
+        last
+    }
 
     fn fling_past_end(&mut self, t: &mut u64) -> f32 {
         let steps = [-35.0, -70.0, -105.0, -140.0];
@@ -1941,44 +1981,12 @@ fn a_touch_or_pen_down_on_a_coasting_brushes_list_stops_it_and_drags_immediately
             AppOutputOp::Action(SessionCommand::Ui(UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. } | UiAction::Control { .. }))
         ))
     };
-    let start_fling = |list: &mut PresentedList, t: &mut u64| -> f32 {
-        let steps = [-20.0, -40.0, -60.0, -80.0];
-        let _ = list.drag(&steps, t);
-        *t += 8_000_000;
-        list.contact(ContactPhase::Up, steps[3], *t);
-        assert!(list.comp.is_active(), "brushes fling must be coasting after release");
-        let start_y = list.present(*t);
-        let mut last = start_y;
-        for frame in 1..=10u64 {
-            if frame % 4 == 0 { list.rebuild(*t); }
-            *t += 8_000_000;
-            last = list.present(*t);
-        }
-        assert!(list.comp.is_active() && (last - start_y).abs() > 10.0,
-            "brushes list must still be coasting 80 ms later: start={start_y} last={last}");
-        last
-    };
-
-    let choice_point = |list: &PresentedList| -> [f32; 2] {
-        let layout = list.host.latest_layout();
-        let binding = layout.scroll_bindings.get(&list.key).expect("brushes binding");
-        let shift = list.host.scroll_offset(list.key) - binding.built_offset_y;
-        let vp = binding.viewport_rect;
-        layout.hits.iter_entries().find_map(|(rect, _, _, hit)| {
-            let Some((Panel::Brushes, PanelPart::ToolChoice { action: UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }, .. })) = layout.parts.panel(*hit) else {
-                return None;
-            };
-            let c = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5 - shift];
-            (c[0] > vp.x + 4.0 && c[0] < vp.x + vp.width - 4.0
-                && c[1] > vp.y + 8.0 && c[1] < vp.y + vp.height - 8.0)
-                .then_some(c)
-        }).expect("visible brush choice row inside brushes viewport")
-    };
+    let choice_point = |list: &PresentedList| list.row_shown_at(list.host.scroll_offset(list.key)).0;
 
     for pen in [false, true] {
         let mut list = PresentedList::brushes(pen, 60.0);
         let mut t = 1_000_000_000u64;
-        let caught = start_fling(&mut list, &mut t);
+        let caught = list.coast(&mut t);
         list.at = choice_point(&list);
 
         t += 1_000_000;
@@ -2000,7 +2008,7 @@ fn a_touch_or_pen_down_on_a_coasting_brushes_list_stops_it_and_drags_immediately
 
         let mut list2 = PresentedList::brushes(pen, 60.0);
         let mut t2 = 2_000_000_000u64;
-        let caught2 = start_fling(&mut list2, &mut t2);
+        let caught2 = list2.coast(&mut t2);
         list2.at = choice_point(&list2);
         t2 += 1_000_000;
         let _ = list2.contact_ops(ContactPhase::Down, 0.0, t2);
@@ -2039,7 +2047,7 @@ fn a_touch_or_pen_down_on_a_coasting_brushes_list_stops_it_and_drags_immediately
 
         let mut natural = PresentedList::brushes(pen, 60.0);
         let mut tn = 2_800_000_000u64;
-        let _ = start_fling(&mut natural, &mut tn);
+        let _ = natural.coast(&mut tn);
         let _ = natural.step_until_settled(&mut tn);
         natural.at = choice_point(&natural);
         let d_nat = natural.contact_ops(ContactPhase::Down, 0.0, tn + 1_000_000);
@@ -2054,15 +2062,6 @@ fn a_touch_or_pen_down_on_a_coasting_brushes_list_stops_it_and_drags_immediately
         assert!(has_selection(&d_rest) || has_selection(&u_rest),
             "pen {pen}: positive control — still tap on resting brushes list must still select a row: d={d_rest:?} u={u_rest:?}");
     }
-
-    let mut mouse_list = PresentedList::brushes(false, 60.0);
-    let mut tm = 4_000_000_000u64;
-    let _ = start_fling(&mut mouse_list, &mut tm);
-    mouse_list.at = choice_point(&mouse_list);
-    let down_m = mouse_list.host.pointer_event(ContactPhase::Down, PointerButton::Primary, mouse_list.at, PresentedList::VP, tm + 1_000_000);
-    let up_m = mouse_list.host.pointer_event(ContactPhase::Up, PointerButton::Primary, mouse_list.at, PresentedList::VP, tm + 20_000_000);
-    assert!(has_selection(&down_m.ops) || has_selection(&up_m.ops),
-        "positive control — mouse click on coasting list remains unchanged and selects the row: d={:?} u={:?}", down_m.ops, up_m.ops);
 }
 
 #[test]
@@ -2096,6 +2095,39 @@ fn a_finger_holding_a_list_caught_past_its_end_keeps_it_there_through_a_rebuild_
 }
 
 #[test]
+fn a_click_or_tap_on_a_moving_brushes_list_meets_the_row_where_it_shows() {
+    let selections = |ops: &[AppOutputOp]| -> Vec<UiAction> {
+        ops.iter().filter_map(|op| match op {
+            AppOutputOp::Action(SessionCommand::Ui(action @ (UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }))) => Some(action.clone()),
+            _ => None,
+        }).collect()
+    };
+    for past_end in [false, true] {
+        let mut list = PresentedList::brushes(false, if past_end { 465.0 } else { 60.0 });
+        let mut t = 1_000_000_000u64;
+        let shown = if past_end { list.fling_past_end(&mut t) } else { list.coast(&mut t) };
+        assert!(past_end || shown < list.max(), "the list coasts inside its range: {shown}");
+        let row;
+        (list.at, row) = list.row_shown_at(shown);
+        let mut ops = list.click_ops(ContactPhase::Down, t + 1_000_000);
+        ops.extend(list.click_ops(ContactPhase::Up, t + 2_000_000));
+        assert_eq!(selections(&ops), vec![row], "past end {past_end}: a click at {:?} on the list shown at {shown} selects the row shown there once: {ops:?}", list.at);
+    }
+
+    let mut list = PresentedList::brushes(false, 465.0);
+    let mut t = 1_000_000_000u64;
+    let shown = list.fling_past_end(&mut t);
+    list.at = list.row_shown_at(shown).0;
+    let mut ops = list.contact_ops(ContactPhase::Down, 0.0, t + 1_000_000);
+    assert!(ops.iter().any(|op| matches!(op, AppOutputOp::Effect(Effect::ScrollTo(key, y)) if *key == list.key && *y == shown)),
+        "a tap on the bouncing list catches it where it shows, {shown}: {ops:?}");
+    ops.extend(list.contact_ops(ContactPhase::Up, 0.0, t + 2_000_000));
+    assert!(selections(&ops).is_empty(), "a tap that catches the bouncing list selects no row: {ops:?}");
+    t += 2_000_000;
+    assert_eq!(list.step_until_settled(&mut t), list.max());
+}
+
+#[test]
 fn a_tap_selects_the_row_once_the_compositor_stops_a_fling_outside_scroll_view() {
     let has_selection = |ops: &[AppOutputOp]| {
         ops.iter().any(|op| matches!(
@@ -2106,16 +2138,7 @@ fn a_tap_selects_the_row_once_the_compositor_stops_a_fling_outside_scroll_view()
     for cancel_explicitly in [true, false] {
         let mut list = PresentedList::brushes(false, 60.0);
         let mut t = 1_000_000_000u64;
-        let steps = [-20.0, -40.0, -60.0, -80.0];
-        let _ = list.drag(&steps, &mut t);
-        t += 8_000_000;
-        list.contact(ContactPhase::Up, steps[3], t);
-        for frame in 1..=10u64 {
-            if frame % 4 == 0 { list.rebuild(t); }
-            t += 8_000_000;
-            let _ = list.present(t);
-        }
-        assert!(list.comp.is_active(), "brushes fling must be coasting before compositor stop");
+        let _ = list.coast(&mut t);
         let sid = list.scroll_id();
         let stopped_y = list.host.scroll_offset(list.key);
         if cancel_explicitly {
@@ -2126,17 +2149,7 @@ fn a_tap_selects_the_row_once_the_compositor_stops_a_fling_outside_scroll_view()
         let _ = list.present(t);
         assert!(!list.comp.is_active(), "cancel_explicitly={cancel_explicitly}: compositor must now be at rest");
 
-        let layout = list.host.latest_layout();
-        let binding = layout.scroll_bindings.get(&list.key).expect("brushes binding");
-        let shift = list.host.scroll_offset(list.key) - binding.built_offset_y;
-        let vp = binding.viewport_rect;
-        list.at = layout.hits.iter_entries().find_map(|(rect, _, _, hit)| {
-            let Some((Panel::Brushes, PanelPart::ToolChoice { action: UiAction::SelectBrush { .. } | UiAction::SelectToolGroup { .. }, .. })) = layout.parts.panel(*hit) else {
-                return None;
-            };
-            let c = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5 - shift];
-            (c[0] > vp.x + 4.0 && c[0] < vp.x + vp.width - 4.0 && c[1] > vp.y + 8.0 && c[1] < vp.y + vp.height - 8.0).then_some(c)
-        }).expect("visible brush choice row");
+        list.at = list.row_shown_at(list.host.scroll_offset(list.key)).0;
 
         let down = list.contact_ops(ContactPhase::Down, 0.0, t + 1_000_000);
         let up = list.contact_ops(ContactPhase::Up, 0.0, t + 20_000_000);
