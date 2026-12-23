@@ -692,21 +692,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn texture_preview(&self, id: &str) -> Option<std::sync::Arc<[u8]>> {
-        if id == crate::DOCUMENT_PAPER_TEXTURE
-            || id.strip_prefix(crate::DOCUMENT_PAPER_TEXTURE).is_some_and(|rest| rest.starts_with('#'))
-        {
-            let document = self.engine.document();
-            let paper = document.paper(document.working.target);
-            let current_id = match &paper.texture {
-                layer_core::TextureSource::Image(image) => self.papers.entry_of(image).map(|entry| entry.id.as_str()),
-                texture => layer_core::paper::built_in_papers()
-                    .iter()
-                    .find(|built_in| built_in.texture.as_ref() == Some(texture))
-                    .map(|built_in| built_in.id.as_ref()),
-            };
-            return current_id
-                .and_then(|paper_id| self.papers.preview(paper_id))
-                .or_else(|| self.papers.preview(layer_core::paper::DEFAULT_PAPER));
+        let document_paper = match id.strip_prefix(crate::DOCUMENT_PAPER_TEXTURE) {
+            Some("") => Some(std::borrow::Cow::Owned(self.active_document_paper_key())),
+            Some(rest) => rest.strip_prefix('#').map(std::borrow::Cow::Borrowed),
+            None => None,
+        };
+        if let Some(paper_id) = document_paper {
+            return self.papers.preview(&paper_id).or_else(|| self.papers.preview(layer_core::paper::DEFAULT_PAPER));
         }
         let raw = layer_core::paper::paper_id_from_asset(id).unwrap_or(id);
         self.papers.preview(raw)

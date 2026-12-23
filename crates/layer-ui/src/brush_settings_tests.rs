@@ -2454,6 +2454,20 @@ fn pad_stamp_checks_full_key_and_canvas_paper_tile_tracks_drawing_paper() {
 }
 
 #[test]
+fn a_canvas_paper_tile_key_shows_the_paper_it_names_after_the_drawing_paper_changes() {
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    let tile_key = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles[0].preview_key.clone();
+    let earlier = tile_key(&s);
+    let earlier_pixels = s.texture_preview(&earlier).unwrap();
+    let paper = crate::occurrence_token(s.engine.document().bottom_paper().unwrap());
+    s.dispatch(UiAction::Effect { action: EffectAction::Set { layer: paper, key: "texture".into(), value: layer_core::EffectValue::Choice(3) } }).unwrap();
+    let current = tile_key(&s);
+    assert_ne!(earlier, current);
+    assert_eq!(s.texture_preview(&earlier).unwrap(), earlier_pixels, "a tile key asked for before the paper changed still gets the paper it names");
+    assert_ne!(s.texture_preview(&current).unwrap(), earlier_pixels);
+}
+
+#[test]
 fn escape_closes_focused_panel_between_pen_pressure_and_brush_settings() {
     use crate::BrushSettingsAction;
     let mut s = session(Platform::Gtk);

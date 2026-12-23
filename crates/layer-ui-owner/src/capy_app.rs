@@ -155,7 +155,7 @@ pub enum CapyUiEvent {
     TransitionHeroPending(bool),
     CanvasReady,
     GlassReady(bool),
-    BrushSwatchesCancelled(Vec<u32>),
+    UploadsCancelled(Vec<TextureKey>),
     SnapScreenSwitch,
     SheetEdge(layer_ui::SheetEdgeSample),
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
@@ -1473,7 +1473,6 @@ impl CtkApp for CapyCtkApp {
                 let was_editing = self.host.text_input_active();
                 let rebuild = self.host.update_snapshot(snapshot, now_ns);
                 self.sync_pad_preset();
-                self.tile_image_inflight.clear();
                 let ime = self.host.text_input_active() != was_editing;
                 if status_changed { self.sync_status_subscription(); }
                 AppDirty { rebuild, a11y: rebuild || ime }.into()
@@ -1627,8 +1626,14 @@ impl CtkApp for CapyCtkApp {
                         rebuild: self.host.note_canvas_ready(now_ns),
                         ..Default::default()
                     },
-                    CapyUiEvent::BrushSwatchesCancelled(ids) => {
-                        self.host.release_brush_swatch_claims(&ids);
+                    CapyUiEvent::UploadsCancelled(keys) => {
+                        for key in keys {
+                            match TextureNamespace::of(key.namespace) {
+                                Some(TextureNamespace::BrushSwatch) => self.host.release_brush_swatch_claim(key.id as u32),
+                                Some(TextureNamespace::TileImage) => { self.tile_image_inflight.remove(&key.id); }
+                                _ => {}
+                            }
+                        }
                         AppDirty { rebuild: true, ..Default::default() }
                     }
                     CapyUiEvent::GlassReady(ready) => AppDirty {
@@ -4638,8 +4643,15 @@ mod tests {
 
         let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let tile_requests = |actions: &[CapyAction]| -> Vec<layer_ui_app::TileImageRequest> {
+            actions.iter().flat_map(|CapyAction(msg)| match msg {
+                OwnerMsg::RequestTileImages(reqs) => reqs.clone(),
+                _ => Vec::new(),
+            }).collect()
+        };
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1 });
         let first = app.build_scene(viewport, 1.0, 1);
+        let mut visible = tile_requests(&first.actions);
         for CapyAction(msg) in first.actions {
             if let OwnerMsg::DispatchAsync { action: action @ UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Measure { .. } }, .. } = msg {
                 let c = session.dispatch(action).unwrap();
@@ -4649,17 +4661,19 @@ mod tests {
             }
         }
 
-        let tile_requests = |actions: &[CapyAction]| -> Vec<layer_ui_app::TileImageRequest> {
-            actions.iter().flat_map(|CapyAction(msg)| match msg {
-                OwnerMsg::RequestTileImages(reqs) => reqs.clone(),
-                _ => Vec::new(),
-            }).collect()
-        };
-
         let frame = app.build_scene(viewport, 1.0, 3);
-        let visible = tile_requests(&frame.actions);
+        visible.extend(tile_requests(&frame.actions));
         assert!(!visible.is_empty(), "visible tip tiles must be requested");
         assert!(visible.len() < 150, "offscreen tip tiles must not be requested (requested {})", visible.len());
+        let c = session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c, seq);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 4 });
+        assert!(tile_requests(&app.build_scene(viewport, 1.0, 4).actions).is_empty(), "a new snapshot does not ask again for tiles the owner still holds");
+        let dropped = TextureKey { namespace: TextureNamespace::TileImage.id(), id: visible[0].key(), sub_id: 0, revision: 0 };
+        let cancelled = app.notify(AppEvent::Custom { query: CapyUiEvent::UploadsCancelled(vec![dropped]), viewport, scale: 1.0, now_ns: 5 });
+        assert!(cancelled.dirty.rebuild);
+        assert_eq!(tile_requests(&app.build_scene(viewport, 1.0, 5).actions), visible[..1], "a tile the owner hands back is asked for again");
 
         let base = TextureNamespace::TileImage.texture_base();
         for (slot, req) in visible.iter().enumerate() {
@@ -4791,7 +4805,7 @@ mod tests {
         let asked = requested_swatches(app.build_scene(viewport, 1.0, 1));
         let shown = *asked.first().expect("the canvas shows brush swatches");
         assert!(requested_swatches(app.build_scene(viewport, 1.0, 2)).is_empty());
-        let dropped = app.notify(AppEvent::Custom { query: CapyUiEvent::BrushSwatchesCancelled(asked.clone()), viewport, scale: 1.0, now_ns: 3 });
+        let dropped = app.notify(AppEvent::Custom { query: CapyUiEvent::UploadsCancelled(asked.iter().copied().map(bundled_swatch).collect()), viewport, scale: 1.0, now_ns: 3 });
         assert!(dropped.dirty.rebuild);
         assert_eq!(requested_swatches(app.build_scene(viewport, 1.0, 4)), asked);
         let texture = TextureNamespace::BrushSwatch.texture_base() + 7;

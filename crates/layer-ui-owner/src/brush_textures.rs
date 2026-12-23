@@ -59,7 +59,7 @@ pub(crate) struct BrushTextureUploads {
     worker: JobLane,
     owner: OwnerSender,
     next_ticket: u64,
-    swatches: HashMap<u32, u64>,
+    swatches: HashMap<u32, (u64, TextureKey)>,
     previews: [PreviewSlot; 2],
 }
 
@@ -68,9 +68,9 @@ impl BrushTextureUploads {
         Self { worker, owner, next_ticket: 0, swatches: HashMap::new(), previews: Default::default() }
     }
 
-    pub fn reset_renderer(&mut self) -> Vec<u32> {
+    pub fn reset_renderer(&mut self) -> Vec<TextureKey> {
         for slot in &mut self.previews { slot.set_token(slot.token); }
-        self.swatches.drain().map(|(id, _)| id).collect()
+        self.swatches.drain().map(|(_, (_, key))| key).collect()
     }
 
     fn slot(&mut self, source: PreviewSource) -> &mut PreviewSlot { &mut self.previews[source as usize] }
@@ -104,14 +104,14 @@ impl BrushTextureUploads {
         let [w, h] = BrushSwatchTexture::BUNDLED_SIZE;
         let key = brush_swatch_key(id, w, h, BUNDLED_SWATCH_REVISION);
         if let Some(ticket) = self.submit(key, brush_swatch_pool(), [w, h], move || bundled_rgba(id).unwrap_or_default()) {
-            self.swatches.insert(id, ticket);
+            self.swatches.insert(id, (ticket, key));
         }
     }
 
     pub fn queue_swatch(&mut self, id: u32, stamp: BrushStamp) {
         let key = brush_swatch_key(id, stamp.width, stamp.height, stamp.request_id);
         if let Some(ticket) = self.submit_mask(key, brush_swatch_pool(), stamp) {
-            self.swatches.insert(id, ticket);
+            self.swatches.insert(id, (ticket, key));
         }
     }
 
@@ -139,7 +139,7 @@ impl BrushTextureUploads {
         let accepted = match TextureNamespace::of(ready.key.namespace) {
             Some(TextureNamespace::BrushSwatch) => {
                 let id = ready.key.id as u32;
-                if self.swatches.get(&id) != Some(&ready.ticket) { return None; }
+                if self.swatches.get(&id).map(|&(ticket, _)| ticket) != Some(ready.ticket) { return None; }
                 self.swatches.remove(&id);
                 true
             }

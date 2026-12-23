@@ -1360,8 +1360,8 @@ impl WorkspaceHost {
         let generation = self.state.snapshot.as_deref().map_or(0, |snap| snap.brush.toolbar_context_generation);
         self.state.panels.claim_brush_swatch_requests(requests, generation);
     }
-    pub fn release_brush_swatch_claims(&mut self, ids: &[u32]) {
-        self.state.panels.release_brush_swatch_claims(ids);
+    pub fn release_brush_swatch_claim(&mut self, id: u32) {
+        self.state.panels.release_brush_swatch_claim(id);
     }
     pub fn resident_brush_swatch_rev(&self, id: u32) -> Option<u64> {
         self.state.panels.shared.brush_swatch_revision(id)

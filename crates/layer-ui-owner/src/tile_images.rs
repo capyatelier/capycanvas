@@ -11,14 +11,22 @@ use layer_ui_app::{TileImage, TileImageRequest};
 pub(crate) struct TileImages {
     worker: JobLane,
     owner: OwnerSender,
+    waiting: Vec<TileImageRequest>,
 }
 
 impl TileImages {
     pub fn new(worker: JobLane, owner: OwnerSender) -> Self {
-        Self { worker, owner }
+        Self { worker, owner, waiting: Vec::new() }
     }
 
-    pub fn request<R: CanvasRenderer>(&self, session: &UiSession<R>, requests: Vec<TileImageRequest>) {
+    pub fn retry<R: CanvasRenderer>(&mut self, session: &UiSession<R>) {
+        if !self.waiting.is_empty() {
+            let waiting = std::mem::take(&mut self.waiting);
+            self.request(session, waiting);
+        }
+    }
+
+    pub fn request<R: CanvasRenderer>(&mut self, session: &UiSession<R>, requests: Vec<TileImageRequest>) {
         for req in requests {
             let key = req.key();
             let preview = match req.kind {
@@ -26,7 +34,11 @@ impl TileImages {
                 TileImage::BrushTip => session.tip_preview(&req.id),
                 TileImage::BrushTexture => session.texture_preview(&req.id).map(TilePixels::Shared),
             };
-            let Some(preview) = preview.filter(|preview| preview.len() == (req.side * req.side) as usize) else { continue };
+            let Some(preview) = preview.filter(|preview| preview.len() == (req.side * req.side) as usize) else {
+                self.waiting.retain(|waiting| waiting.key() != key);
+                self.waiting.push(req);
+                continue;
+            };
             let owner = self.owner.clone();
             let kind = req.kind;
             let side = req.side;

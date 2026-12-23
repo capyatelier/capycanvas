@@ -31,7 +31,7 @@ use ctk_runtime::model::{
     Batch, Closing, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route, coalesce,
 };
 use ctk_runtime::platform::{CONTENT_STAGE, HostFrame, LoopBody, LoopHost, LoopSlot, LoopWaker, Outcome, ShellHandle, ShellJoin, StartGate, WorkerLane};
-use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, DisplayRotation, ShellCmd, SurfaceSize};
+use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, DisplayRotation, ShellCmd, SurfaceSize, TextureKey};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::frame_record::FrameRecorder;
 use layer_canvas_host::pacing::{
@@ -566,13 +566,13 @@ impl ThumbnailUploadQueue {
         }
     }
 
-    fn clear(&mut self) -> Vec<u32> {
+    fn clear(&mut self) -> Vec<TextureKey> {
         self.pending.clear();
         self.deferred.clear();
         self.uploaded.clear();
         self.last_submit_ns = 0;
         self.deferred_uploads.drain(..).filter_map(|msg| match msg {
-            CompMsg::UploadTexture { key, .. } if key.namespace == layer_ui_app::TextureNamespace::BrushSwatch.id() => Some(key.id as u32),
+            CompMsg::UploadTexture { key, .. } => Some(key),
             _ => None,
         }).collect()
     }
@@ -1958,6 +1958,9 @@ impl OwnerRuntime {
             return;
         }
         self.pending_regions &= !change.regions;
+        if change.regions & (layer_ui::regions::BRUSH | layer_ui::regions::DOCUMENT) != 0 {
+            self.tile_images.retry(&self.session);
+        }
         if change.regions & (layer_ui::regions::BRUSH | layer_ui::regions::DOCUMENT | layer_ui::regions::CAMERA | layer_ui::regions::SETTINGS) != 0 {
             self.brush_preview.pending = self.brush_preview.enabled();
             self.brush_pad.pending = self.brush_pad.enabled();
@@ -3124,7 +3127,7 @@ impl OwnerRuntime {
         let mut cancelled = self.brush_textures.reset_renderer();
         cancelled.extend(self.thumbnails.clear());
         if !cancelled.is_empty() {
-            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::BrushSwatchesCancelled(cancelled), Delivery::Inline));
+            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::UploadsCancelled(cancelled), Delivery::Inline));
         }
         if let Ok(resized) = self.session.set_viewport(self.logical_viewport(), self.physical_extent()) {
             self.session.defer_publication(resized);
@@ -8986,7 +8989,7 @@ mod tests {
         let tip = view.tip_well.as_ref().and_then(|well| well.tiles.first().map(|tile| (tile.id.clone(), well.preview_size))).expect("the brush shows tips");
         let texture = view.texture_well.as_ref().and_then(|well| well.tiles.first().map(|tile| (tile.preview_key.clone(), well.preview_size))).expect("the brush shows textures");
         let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
-        let images = crate::tile_images::TileImages::new(crate::test_job_lane(), owner);
+        let mut images = crate::tile_images::TileImages::new(crate::test_job_lane(), owner);
         let requests = vec![
             layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushTip, id: tip.0.clone(), side: tip.1 },
             layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushTexture, id: texture.0.clone(), side: texture.1 },
@@ -9007,6 +9010,31 @@ mod tests {
         assert_eq!(side, texture.1);
         assert!(gray.chunks(4).all(|px| px[3] == 255 && px[0] == px[1] && px[1] == px[2]));
         assert!(inbox.recv_timeout(Duration::from_millis(200)).is_err(), "only requested tiles upload");
+    }
+
+    #[test]
+    fn a_tile_asked_for_before_its_library_loads_uploads_when_the_library_arrives() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        let side = layer_core::tip_masks::TIP_PREVIEW_SIZE;
+        let id = format!("tip-{:060}", 7);
+        let tip = layer_ui_app::TileImageRequest { kind: layer_ui_app::TileImage::BrushTip, id: id.as_str().into(), side };
+        let key = crate::capy_app::tile_image_key(tip.key());
+        let uploaded = |owner: &super::fixture::OwnerFixture| {
+            owner.compositor_messages().iter().any(|msg| matches!(msg, CompMsg::UploadTexture { key: uploaded, .. } if *uploaded == key))
+        };
+        owner.send(OwnerMsg::RequestTileImages(vec![tip]));
+        for _ in 0..5 { owner.turn(); }
+        assert!(!uploaded(&owner), "the tip library has not loaded yet");
+        let entry = layer_ui::paper_library::PaperEntry { id, name: "Tip".into(), bytes: 256, preview: vec![128; (side * side) as usize].into() };
+        let rt = &mut owner.app_mut().rt;
+        let change = rt.session.set_tip_library(vec![entry]).unwrap();
+        rt.publish_snapshot(change, SnapshotSource::Action);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !uploaded(&owner) {
+            assert!(std::time::Instant::now() < deadline, "the waiting tile uploads once its library arrives");
+            owner.turn();
+        }
     }
 
     #[test]

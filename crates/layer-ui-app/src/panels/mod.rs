@@ -1157,8 +1157,8 @@ impl PanelRegistry {
         requests.retain(|id| claimed.get(id) != Some(&generation));
         for &id in requests.iter() { claimed.insert(id, generation); }
     }
-    pub fn release_brush_swatch_claims(&mut self, ids: &[u32]) {
-        for id in ids { self.shared.brush_request_generations.remove(id); }
+    pub fn release_brush_swatch_claim(&mut self, id: u32) {
+        self.shared.brush_request_generations.remove(&id);
     }
     pub fn set_waveform_texture(&mut self, rev: u64, tex: u64, width: u32, height: u32) {
         if self.shared.desired_waveform_key == Some(rev) { self.shared.waveform_texture.set(Some((rev, tex, width, height))); }
