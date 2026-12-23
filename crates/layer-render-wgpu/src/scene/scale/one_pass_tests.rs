@@ -5,7 +5,7 @@ fn two_layers()->layer_core::Document {
     let layer=paint_occurrence(&mut document,"Wash",Some(rgba8_source([512,256],|x,y|[(x/2) as u8,90,(y) as u8,140])));
     insert_occurrence(&mut document,layer,1);document
 }
-fn store_matches_window(harness:&Harness,label:&str) {
+pub(super) fn store_matches_window(harness:&Harness,label:&str) {
     let r=harness.engine.backend();let cache=r.scale_display.as_ref().unwrap();let plan=cache.plan;
     let window=pixels(r,cache.texture());let side=1<<plan.level;
     for coordinate in pages::coordinates(plan.bounds,plan.level) {
@@ -23,7 +23,7 @@ fn store_matches_window(harness:&Harness,label:&str) {
     }
 }
 
-fn same_picture(actual:&mut Harness,reference:&mut Harness) {
+pub(super) fn same_picture(actual:&mut Harness,reference:&mut Harness) {
     close(&actual.present(),&reference.present());
     let [a,b]=[&*actual,&*reference].map(|harness|harness.engine.backend());
     let [ac,bc]=[a,b].map(|r|r.scale_display.as_ref().unwrap());assert_eq!(ac.plan,bc.plan);

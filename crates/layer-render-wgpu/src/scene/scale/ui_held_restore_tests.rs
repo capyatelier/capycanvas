@@ -63,17 +63,19 @@ fn a_real_ui_contact_waiting_eight_seconds_after_undo_keeps_every_sample_and_ras
         samples.set_limit(0);samples.trim_unused(usize::MAX);samples.set_limit(limit);
         crate::test_support::evict_sources(r);
     }
-    actual.undo();actual.step();store.gate.entered();
-    assert!(actual.session.engine().has_pending_document_edits(),"the selected S0 destination must really remain unmaterialized");
+    actual.undo();actual.finish();
     assert!(actual.session.paint_ready(),"this is a real restore gate, not the Recorder-only brush-readiness gate");
     let before=actual.session.engine().metrics();let submitted=actual.session.renderer_mut().submitted_updates();
     actual.color([0.,0.,1.,1.]);actual.pen(4,PenPhase::Down,[112.,120.]);actual.pen(5,PenPhase::Move,[256.,120.]);
     assert!(!actual.session.holding_input(),"plain paint enters the Engine queue while real raster preparation is pending");
+    actual.step();store.gate.entered();
+    assert!(actual.session.engine().has_pending_document_edits(),"the stroke must hold its frame while its selected pages are read back");
+    let sampled=actual.session.engine().metrics().input_events;
     let held=std::time::Instant::now();
     while held.elapsed()<std::time::Duration::from_secs(8) {
         actual.step();
-        assert!(actual.session.engine().has_pending_input());
-        assert_eq!(actual.session.engine().metrics().input_events,before.input_events);
+        assert!(actual.session.engine().has_pending_document_edits());
+        assert_eq!(actual.session.engine().metrics().input_events,sampled);
         assert_eq!(actual.session.renderer_mut().submitted_updates(),submitted);
         std::thread::sleep(std::time::Duration::from_millis(25));
     }

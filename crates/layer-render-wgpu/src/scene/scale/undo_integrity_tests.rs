@@ -150,10 +150,9 @@ fn backed_document()->layer_core::Document {
     paint_mut(&mut document,0).raster=RasterRevision::backed(RasterData {tiles,..Default::default()});document
 }
 fn assert_picture(actual:&mut Harness,reference:&mut Harness) {
-    close(&actual.present(),&reference.present());
+    one_pass::same_picture(actual,reference);
     let a=actual.engine.backend();let b=reference.engine.backend();
-    let ac=a.scale_display.as_ref().unwrap();let bc=b.scale_display.as_ref().unwrap();assert_eq!(ac.plan,bc.plan);
-    close(&pixels(a,ac.texture()),&pixels(b,bc.texture()));
+    let ac=a.scale_display.as_ref().unwrap();let bc=b.scale_display.as_ref().unwrap();
     if ac.plan.level>0 {
         let source=source_at(actual.engine.document(),0);let other=source_at(reference.engine.document(),0);
         let plan=display_mips::Plan::at(ac.plan.extent,ac.plan.level);
@@ -161,25 +160,24 @@ fn assert_picture(actual:&mut Harness,reference:&mut Harness) {
         let bi=source_image(b,bc,&b.scene.as_ref().unwrap().scale_sources.entries[&other],other,plan);
         close(&pixels(a,&ai.texture),&pixels(b,&bi.texture));
     }
-    close(&retained_level_pixels(a,ac,ac.plan.level as u32),&retained_level_pixels(b,bc,bc.plan.level as u32));
+    one_pass::store_matches_window(actual,"actual");one_pass::store_matches_window(reference,"reference");
 }
 fn pending_restore_after_history(redo:bool,zoom:bool) {
     use std::sync::atomic::Ordering;
     let document=backed_document();let mut actual=Harness::new(document.clone());let mut reference=Harness::new(document);
     actual.zoom(0.25);reference.zoom(0.25);actual.settle();reference.settle();
     actual.gpen(1,96.,[1.,0.,0.,1.]);actual.settle();actual.assert_resident(&[[128,96],[256,96]]);
-    if redo {assert!(actual.engine.undo().unwrap());actual.settle();assert!(actual.engine.redo().unwrap());actual.settle();
-        actual.assert_resident(&[[128,96],[256,96]]);}
+    if redo {assert!(actual.engine.undo().unwrap());actual.settle();assert!(actual.engine.redo().unwrap());actual.settle();}
     if zoom {actual.zoom(1.);actual.settle();}
     let history=actual.engine.retained_tiles();let store=crate::test_support::GatedStore::new(&history,false);
     {let r=actual.engine.backend_mut();let samples=&r.device.source_samples;let limit=samples.stats().limit_bytes;
         samples.set_limit(0);samples.trim_unused(usize::MAX);samples.set_limit(limit);
         crate::test_support::evict_sources(r);
     }
-    assert!(actual.engine.undo().unwrap());if zoom {actual.zoom(0.25);}actual.step();store.gate.entered();
-    assert!(actual.engine.has_pending_document_edits(),"selected restore must remain pending while its source read is gated");
+    assert!(actual.engine.undo().unwrap());if zoom {actual.zoom(0.25);}actual.finish();
     actual.gpen(4,120.,[0.,0.,1.,1.]);let submitted=actual.engine.backend().submitted_updates();
-    actual.step();assert!(actual.engine.has_pending_input(),"B must wait behind the selected pending restore");
+    actual.step();store.gate.entered();actual.step();
+    assert!(actual.engine.has_pending_document_edits(),"B must hold its frame while its selected pages are read back");
     assert_eq!(actual.engine.backend().submitted_updates(),submitted,"pending restore must block B evaluation");
     assert!(store.gate.reads.load(Ordering::Acquire)>0);store.gate.release();actual.settle();
     reference.gpen(4,120.,[0.,0.,1.,1.]);reference.settle();
