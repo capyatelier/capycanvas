@@ -13,7 +13,7 @@ fn view_at(extent:[u32;2],divisor:u32)->layer_render::ViewState {
     view.document_to_surface=[1./divisor as f32,0.,0.,1./divisor as f32,0.,0.];view
 }
 fn renderer(doc:&layer_core::Document)->WgpuRasterizer {
-    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let mut r=crate::memory::memory_tests::renderer(doc.composition().color,Default::default()).unwrap();
     layer_render::CanvasRenderer::set_working_layer(&mut r,doc.working.occurrence);r
 }
 
@@ -2262,9 +2262,11 @@ impl<'a> Stroked<'a> {
         let last=self.dabs(STROKE[frames-1])[0];
         let lift=layer_render::DabBatch {stroke_id:layer_core::StrokeId(1),stroke_start:false,stroke_end:true,..crate::test_support::dab_batch(target,style.clone(),last.bounds())};
         crate::test_support::submit_settled(&mut r,FramePacket {dabs:std::slice::from_ref(&last),dab_batches:std::slice::from_ref(&lift),time_seconds:0.1*(frames+1) as f32,..frame});
+        assert!(r.scale_display.as_ref().unwrap().has_exact_window(),"{label}: the picture after pen up settles exact");
         let settled=bits(&r);
         evict_view(&r);
         crate::test_support::submit_settled(&mut r,frame);
+        assert!(r.scale_display.as_ref().unwrap().has_exact_window(),"{label}: the whole redraw settles exact");
         assert!(bits(&r)==settled,"{label}: the picture settled after pen up differs from a whole redraw of the window");
         texels
     }
