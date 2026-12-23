@@ -20,7 +20,7 @@ use layer_ui::{
 use crate::color_shaders::{
     GradientBarDraw, GradientBarStop, GradientInterpolation, gradient_bar_cmd,
 };
-use crate::components::number_row::{NUMBER_ROW_HEIGHT, RANGE_ROW_HEIGHT};
+use crate::components::number_row::RANGE_ROW_HEIGHT;
 use crate::metrics::{brushes as bm, tool_settings as tsm, toolbar as tbm};
 use crate::theme::{
     CapyButton, CapyCheckbox, CapyMenuButton, CapyMetrics, CapySeparator, CapySlider,
@@ -1711,7 +1711,7 @@ fn number_style(entry: ToolPanelEntry) -> ToolNumberStyle {
 pub fn tool_row_height(row: &ToolPanelRow, width: f32, m: &CapyMetrics) -> f32 {
     use ToolPanelRow as R;
     let gap = m.spacing.sm;
-    let number_h = m.drawer_scaled(NUMBER_ROW_HEIGHT);
+    let number_h = m.slider_row_height();
     let range_h = m.drawer_scaled(RANGE_ROW_HEIGHT);
     let btn_size = m.control_height;
     let segmented_h = m.drawer_scaled(tsm::SEGMENTED_HEIGHT);
@@ -1933,7 +1933,7 @@ pub fn beside_row_rects(
     let cols = cols.max(1);
     let gap = m.spacing.sm;
     let btn_size = m.control_height;
-    let number_h = m.drawer_scaled(NUMBER_ROW_HEIGHT);
+    let number_h = m.slider_row_height();
     let grid_rows = item_count.div_ceil(cols).max(1);
     let grid_h = grid_rows as f32 * btn_size
         + grid_rows.saturating_sub(1) as f32 * gap;

@@ -27,10 +27,15 @@ const H_TRACK_GAP: f32 = 10.0;
 pub struct SliderRowSlots {
     pub label: f32,
     pub band: f32,
+    pub overlap: f32,
 }
 
 impl SliderRowSlots {
-    pub const GTK: Self = Self { label: 26.0, band: 16.0 };
+    pub const GTK: Self = Self { label: 26.0, band: 16.0, overlap: 6.0 };
+
+    pub const fn row_height(self) -> f32 {
+        self.label + self.band - self.overlap
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

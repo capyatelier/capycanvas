@@ -11126,3 +11126,53 @@ fn phone_layers_drawer_uses_medium_scale_in_portrait_narrow_and_landscape() {
     }).expect("BrushSettings preview pad");
     assert_eq!(pad_rect.height, 64.0, "BrushSettings preview pad must stay unscaled at 64 px");
 }
+
+#[test]
+fn phone_layers_properties_opacity_slider_keeps_label_above_track() {
+    use crate::hit::DrawerId;
+
+    let metrics = layer_ui_kit::CAPY_METRICS.for_drawer(PhoneLayout::drawer_scale());
+    let cases = [
+        ("portrait-411", Platform::Android, [411.0, 891.0], ctk::WindowInsets::default()),
+        ("portrait-360", Platform::Android, [360.0, 780.0], ctk::WindowInsets::default()),
+        ("landscape-891", Platform::Android, [891.0, 411.0], ctk::WindowInsets::default()),
+        (
+            "landscape-844-safe",
+            Platform::Ios,
+            [844.0, 390.0],
+            ctk::WindowInsets {
+                safe_area: ctk::EdgeInsets { left: 59.0, top: 0.0, right: 59.0, bottom: 21.0 },
+                corners: ctk::CornerRadii { top_left: 55.0, top_right: 55.0, bottom_right: 55.0, bottom_left: 55.0 },
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (name, platform, viewport, insets) in cases {
+        for dark in [false, true] {
+            let label = format!("{name} dark={dark}");
+            let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+            h.dark = dark;
+            h.set_insets(insets);
+            h.apply([UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }]);
+            let _ = h.frame();
+            let disc = h
+                .host
+                .build_accessibility_tree()
+                .nodes
+                .into_iter()
+                .find(|(_, n)| n.author_id() == Some("layer-properties-disclosure"))
+                .and_then(|(_, n)| n.bounds())
+                .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+                .expect("layer-properties-disclosure");
+            let actions = h.tap(PhoneHarness::center(disc));
+            h.apply(actions);
+            let built = h.frame();
+            assert_eq!(h.snap.customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(true), "{label}");
+            let sheet_body = h
+                .workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::DrawerBody { id: DrawerId::Phone, .. }))
+                .unwrap_or_else(|| panic!("{label}: missing phone DrawerBody"));
+            crate::tests::assert_properties_opacity_slider_clear_of_label(&h.host, &built, sheet_body, &metrics, &label);
+        }
+    }
+}

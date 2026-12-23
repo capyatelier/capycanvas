@@ -27209,3 +27209,163 @@ fn palm_guarded_in_window_menu_text_commands_still_edit_focused_brush_size_but_g
         assert!(!session.command(CommandId::Deselect).enabled, "{platform:?}: guarded finger Select > Select All outside text focus must not select canvas");
     }
 }
+
+pub(crate) fn assert_properties_opacity_slider_clear_of_label(
+    host: &WorkspaceHost,
+    built: &crate::BuiltScene,
+    container: ctk_scene::Rect,
+    metrics: &layer_ui_kit::CapyMetrics,
+    label: &str,
+) {
+    let find_text = |text: &str| {
+        built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() == text => {
+                let wr = world_rect_of_cmd(&built.scene, run.rect, run.transform);
+                (!wr.intersect(container).is_empty()).then_some(wr)
+            }
+            _ => None,
+        }).unwrap_or_else(|| panic!("{label}: missing painted {text:?} label in {container:?}"))
+    };
+    let opacity_label = find_text("Opacity");
+    let blend_label = find_text("Blend mode");
+    let (hit_rect, track_rect) = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
+            PanelPart::Slider { id: crate::SliderId::LayerOpacity(_), track_offset, .. } if panel == Panel::Properties => {
+                Some((*r, track_offset.translate(r.x, r.y)))
+            }
+            _ => None,
+        }).flatten()
+    }).unwrap_or_else(|| panic!("{label}: missing Properties Opacity slider hit"));
+    assert!(
+        built.scene.display_list.commands.iter().any(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, transform, .. } => {
+                let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                (wr.x - track_rect.x).abs() < 0.5
+                    && (wr.y - track_rect.y).abs() < 0.5
+                    && (wr.width - track_rect.width).abs() < 0.5
+                    && (wr.height - track_rect.height).abs() < 0.5
+            }
+            _ => false,
+        }),
+        "{label}: missing painted Opacity track quad matching {track_rect:?}"
+    );
+    assert!(
+        opacity_label.intersect(track_rect).is_empty(),
+        "{label}: Opacity label {opacity_label:?} intersects track {track_rect:?} (hit {hit_rect:?}, gap={})",
+        track_rect.y - opacity_label.max_y()
+    );
+    assert!(
+        track_rect.y - opacity_label.max_y() >= 4.0,
+        "{label}: Opacity label {opacity_label:?} and track {track_rect:?} gap {} < 4 px (hit {hit_rect:?})",
+        track_rect.y - opacity_label.max_y()
+    );
+    assert!(
+        hit_rect.max_y() <= blend_label.y + 0.5,
+        "{label}: Opacity slider hit {hit_rect:?} crowds Blend mode label {blend_label:?}"
+    );
+    assert_eq!(hit_rect.height, metrics.slider_row_slots().band, "{label}: Opacity track hit band height");
+    let tree = host.build_accessibility_tree();
+    let readout = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("layer-opacity"))
+        .and_then(|(_, n)| n.bounds())
+        .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+        .unwrap_or_else(|| panic!("{label}: missing layer-opacity a11y readout"));
+    assert_eq!(readout.height, metrics.control_height, "{label}: Opacity readout height");
+    assert!(
+        readout.max_y() - opacity_label.y <= metrics.slider_row_height() + 0.5,
+        "{label}: Opacity readout {readout:?} vs label {opacity_label:?} exceeds row height {}",
+        metrics.slider_row_height()
+    );
+    assert!(
+        opacity_label.x >= container.x && track_rect.max_x() <= container.max_x() && readout.max_x() <= container.max_x(),
+        "{label}: Opacity row overflows container {container:?}"
+    );
+}
+
+#[test]
+fn scaled_layers_drawer_properties_opacity_slider_keeps_label_above_track() {
+    use layer_ui::{DrawerScale, HeaderSize, Panel, TileStyle, ToolbarControl, WorkspacePreset, WorkspaceState};
+
+    let viewport = [1600.0, 900.0];
+    let open_properties_and_verify = |session: &mut UiSession<DummyRenderer>, dark: bool, opener: [f32; 2], tile: f32, label: &str| {
+        let mut snap = apply_host_measurements(session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(dark), 0);
+        for a in host.pointer_click(opener, viewport, 100_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(dark), 800_000_000);
+        let disc = host
+            .build_accessibility_tree()
+            .nodes
+            .into_iter()
+            .find(|(_, n)| n.author_id() == Some("layer-properties-disclosure"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("layer-properties-disclosure");
+        let disc_pt = [(disc.x0 + disc.x1) as f32 * 0.5, (disc.y0 + disc.y1) as f32 * 0.5];
+        for a in host.pointer_click(disc_pt, viewport, 850_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(session, viewport, 1.0, 3);
+        host.update_snapshot(snap, 900_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(dark), 900_000_000);
+        let built = host.build_scene(viewport, 1.0, Some(dark), 2_000_000_000);
+        let drawer_rect = host.target_rect(TargetQuery::Drawer).unwrap();
+        let metrics = layer_ui_kit::CAPY_METRICS.for_drawer(DrawerScale::from_tile_height(tile));
+        assert_properties_opacity_slider_clear_of_label(&host, &built, drawer_rect, &metrics, label);
+    };
+
+    for (header_size, expected_tile, dark) in [
+        (HeaderSize::Small, 36.0f32, true),
+        (HeaderSize::Medium, 48.0, false),
+        (HeaderSize::Medium, 48.0, true),
+        (HeaderSize::Large, 60.0, true),
+    ] {
+        let mut session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        layout.header.size = header_size;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut probe = WorkspaceHost::with_platform(Platform::Gtk);
+        probe.update_snapshot(snap, 0);
+        let _ = probe.build_scene(viewport, 1.0, Some(dark), 0);
+        let tool = probe.target_rect(TargetQuery::HeaderTool(ToolbarControl::Panel { panel: Panel::Layers })).unwrap();
+        open_properties_and_verify(
+            &mut session,
+            dark,
+            [tool.x + tool.width * 0.5, tool.y + tool.height * 0.5],
+            expected_tile,
+            &format!("header-{header_size:?} dark={dark}"),
+        );
+    }
+
+    for (style, expected_tile) in [(TileStyle::Medium, 54.0f32), (TileStyle::Large, 72.0)] {
+        let mut session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let bar_id = layout.add_toolbar(None, "Layers", &[ToolbarControl::Panel { panel: Panel::Layers }]).unwrap();
+        layout.set_tile_style(bar_id, style, viewport).unwrap();
+        let tile_id = layout.panel(bar_id).unwrap().tiles()[0].id;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut probe = WorkspaceHost::with_platform(Platform::Gtk);
+        probe.update_snapshot(snap, 0);
+        let _ = probe.build_scene(viewport, 1.0, Some(true), 0);
+        let tile_rect = probe.latest_layout().hits.iter().find_map(|(r, h)| match probe.latest_layout().parts.panel(*h) {
+            Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == bar_id && t == tile_id => Some(*r),
+            _ => None,
+        }).expect("toolbar Layers tile rect");
+        open_properties_and_verify(
+            &mut session,
+            true,
+            [tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5],
+            expected_tile,
+            &format!("toolbar-{style:?}"),
+        );
+    }
+}

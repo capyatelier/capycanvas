@@ -375,7 +375,7 @@ impl PropertyControlRects {
     pub fn compute(row: Rect, control: &layer_ui::PropertyControl, m: &CapyMetrics, choice_label_width: f32) -> Self {
         let label = |width| Rect::new(row.x, row.y + m.spacing.md, width, m.typography.label.line_height);
         let (label, primary, secondary) = match &control.kind {
-            PropertyKind::Number { .. } => (Rect::ZERO, Rect::new(row.x, row.y, row.width, layer_ui::PANEL_CONTROL_METRICS.slider_height), None),
+            PropertyKind::Number { .. } => (Rect::ZERO, Rect::new(row.x, row.y, row.width, m.slider_row_height()), None),
             PropertyKind::Toggle => (label((row.width - prm::TOGGLE_TRAIL_RESERVE).max(prm::TOGGLE_LABEL_MIN_WIDTH)),
                 properties_toggle_rect(row.max_x(), row.y, m), None),
             PropertyKind::Choice { .. } => {
@@ -403,7 +403,7 @@ impl PropertyControlRects {
 
 pub fn properties_control_height(kind: &PropertyKind, m: &CapyMetrics) -> f32 {
     match kind {
-        PropertyKind::Number { .. } => layer_ui::PANEL_CONTROL_METRICS.slider_height + m.spacing.sm,
+        PropertyKind::Number { .. } => m.slider_row_height() + m.spacing.sm,
         PropertyKind::Curve => prm::CURVE_ROW_HEIGHT,
         PropertyKind::Gradient => super::controls::gradient_editor_height(m),
         _ => m.control_height + m.spacing.sm,
@@ -2685,6 +2685,99 @@ mod tests {
         assert_eq!(rows[3].max_y() - rect.y, extent);
         assert_eq!(properties_content_height(&props, 260.0, m, 2),
             2. * m.spacing.panel_inset + m.typography.title.line_height + 2. * (m.control_height + m.spacing.sm) + extent);
+    }
+
+    #[test]
+    fn properties_slider_row_scales_with_slots_without_label_track_overlap() {
+        use crate::components::number_row::NumberRowLayout;
+        use layer_ui::{DrawerScale, NumericControl, NumericKind};
+
+        let control = |key: &str, label: &str, kind, value: layer_core::EffectValue| layer_ui::PropertyControl {
+            curve: None, gradient: None, paper: None, page: None, plot: Vec::new(),
+            key: key.into(), label: label.into(), section: None, section_id: None,
+            kind, default: value.clone(), value, modified: false, color_action: None, disabled: false,
+        };
+        let props = LayerPropertiesView {
+            title: "Layer 1".into(),
+            layer_type: "Paint layer".into(),
+            controls: vec![
+                control("opacity", "Opacity", PropertyKind::Number { numeric: NumericControl::layer_opacity() }, layer_core::EffectValue::Number(1.0)),
+                control("blend_mode", "Blend mode", PropertyKind::Choice { options: vec!["Normal".into()].into() }, layer_core::EffectValue::Choice(0)),
+            ],
+            enabled: true,
+            ..Default::default()
+        };
+        let cases = [
+            ("unscaled", None),
+            ("small-1.0", Some(DrawerScale::ONE)),
+            ("medium-4/3", Some(DrawerScale::from_tile_height(48.0))),
+            ("toolbar-medium-1.5", Some(DrawerScale::from_tile_height(54.0))),
+            ("large-5/3", Some(DrawerScale::from_tile_height(60.0))),
+            ("toolbar-large-2.0", Some(DrawerScale::from_tile_height(72.0))),
+        ];
+        for (name, scale) in cases {
+            let theme = CapyTheme::dark_default().for_drawer(scale);
+            let m = &theme.metrics;
+            let slots = m.slider_row_slots();
+            let width = scale.map_or(280.0, DrawerScale::layers_drawer_width);
+            let inner = width - 2.0 * m.spacing.panel_inset;
+            let measured = PropertyPanelLayout::measured_height(&props, inner, m);
+            let viewport = Rect::new(0.0, 0.0, width, measured);
+            let panel = PropertyPanelLayout::compute(viewport, &props, &theme).expect(name);
+            assert_eq!(panel.content_height, measured, "{name}: measured height matches compute");
+            let mut rows = Vec::new();
+            visit_property_controls(&props, m, panel.controls, |idx, _, row, _| {
+                rows.push((idx, row));
+            });
+            let (op_idx, op_row) = rows[0];
+            let (_, blend_row) = rows[1];
+            let rects = PropertyControlRects::compute(op_row, &props.controls[op_idx], m, panel.choice_label_width);
+            assert_eq!(ctk::SliderRowSlots::GTK.row_height(), crate::components::number_row::NUMBER_ROW_HEIGHT);
+            assert_eq!(rects.primary.height, slots.row_height(), "{name}: primary height matches slots.row_height()");
+            assert_eq!(rects.primary.height, m.slider_row_height(), "{name}: primary height matches m.slider_row_height()");
+            assert_eq!(
+                properties_control_height(&props.controls[op_idx].kind, m),
+                m.slider_row_height() + m.spacing.sm,
+                "{name}: properties_control_height matches slider_row_height + gap"
+            );
+            let layout = NumberRowLayout::panel(rects.primary, &theme, NumericKind::Slider, 52.0);
+            let track = layout.track_rect.expect("slider track");
+            assert!(
+                layout.label_rect.intersect(track).is_empty(),
+                "{name}: label {:?} intersects track {:?} in row {:?} (slots={slots:?})",
+                layout.label_rect, track, rects.primary
+            );
+            assert!(
+                track.y - layout.label_rect.max_y() >= 4.0,
+                "{name}: label {:?} and track {:?} gap {} < 4 px (row {:?}, slots={slots:?})",
+                layout.label_rect, track, track.y - layout.label_rect.max_y(), rects.primary
+            );
+            assert!(
+                rects.primary.height >= layout.label_rect.height + slots.band,
+                "{name}: row height {} must fit label ({}) + band ({})",
+                rects.primary.height, layout.label_rect.height, slots.band
+            );
+            assert!(
+                layout.label_rect.y >= rects.primary.y && track.max_y() <= rects.primary.max_y(),
+                "{name}: label {:?} or track {:?} leaves row {:?}",
+                layout.label_rect, track, rects.primary
+            );
+            assert!(
+                layout.readout_rect.y >= rects.primary.y && layout.readout_rect.max_y() <= rects.primary.max_y(),
+                "{name}: readout {:?} leaves row {:?}",
+                layout.readout_rect, rects.primary
+            );
+            assert_eq!(
+                op_row.height,
+                rects.primary.height + m.spacing.sm,
+                "{name}: measured row pitch must match primary height + gap"
+            );
+            assert!(
+                rects.primary.max_y() + m.spacing.sm <= blend_row.y + 0.01,
+                "{name}: opacity row {:?} crowds blend row {:?}",
+                rects.primary, blend_row
+            );
+        }
     }
 
     struct TestComp<F>(Option<F>);

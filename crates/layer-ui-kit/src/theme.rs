@@ -1373,7 +1373,15 @@ impl CapyMetrics {
     }
 
     pub fn slider_row_slots(&self) -> ctk::SliderRowSlots {
-        ctk::SliderRowSlots { label: self.control_height, band: self.drawer_scaled(ctk::SliderRowSlots::GTK.band) }
+        ctk::SliderRowSlots {
+            label: self.control_height,
+            band: self.drawer_scaled(ctk::SliderRowSlots::GTK.band),
+            overlap: self.drawer_scaled(ctk::SliderRowSlots::GTK.overlap),
+        }
+    }
+
+    pub fn slider_row_height(&self) -> f32 {
+        self.slider_row_slots().row_height()
     }
 
     pub fn fit_layer_row_width(&self, row_width: f32) -> Self {

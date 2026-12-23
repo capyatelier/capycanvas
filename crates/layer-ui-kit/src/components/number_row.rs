@@ -427,7 +427,7 @@ impl PanelPopover {
     }
 
     pub fn number<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect) -> Self {
-        let mut p = Self::paint(ctx, theme, opener, viewport, 220. + 24., NUMBER_ROW_HEIGHT + 24.);
+        let mut p = Self::paint(ctx, theme, opener, viewport, 220. + 24., theme.metrics.slider_row_height() + 24.);
         p.content = p.content.expand(-12.);
         p
     }
@@ -1639,5 +1639,44 @@ mod tests {
             .paint(ctx, &theme);
         });
         assert!(!edit_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Charge")));
+    }
+
+    #[test]
+    fn panel_popover_number_scales_with_slider_row_slots_without_overlap() {
+        use layer_ui::DrawerScale;
+
+        let opener = Rect::new(40.0, 80.0, 200.0, 48.0);
+        let viewport = Rect::new(0.0, 0.0, 600.0, 800.0);
+        for (name, scale) in [
+            ("unscaled", None),
+            ("small-1.0", Some(DrawerScale::ONE)),
+            ("medium-4/3", Some(DrawerScale::from_tile_height(48.0))),
+            ("large-5/3", Some(DrawerScale::from_tile_height(60.0))),
+        ] {
+            let theme = CapyTheme::dark_default().for_drawer(scale);
+            let slots = theme.metrics.slider_row_slots();
+            let (content, _) = capture([600.0, 800.0], |ctx| {
+                PanelPopover::number(ctx, &theme, opener, viewport).content
+            });
+            assert_eq!(content.height, theme.metrics.slider_row_height(), "{name}: popover content height");
+            assert_eq!(content.height, slots.row_height(), "{name}: popover content matches slots.row_height()");
+            let layout = NumberRowLayout::panel(content, &theme, NumericKind::Slider, 52.0);
+            let track = layout.track_rect.expect("slider track");
+            assert!(
+                layout.label_rect.intersect(track).is_empty(),
+                "{name}: popover label {:?} intersects track {:?} in content {:?} (slots={slots:?})",
+                layout.label_rect, track, content
+            );
+            assert!(
+                track.y - layout.label_rect.max_y() >= 4.0,
+                "{name}: popover gap {} < 4 px (label {:?}, track {:?}, content {:?})",
+                track.y - layout.label_rect.max_y(), layout.label_rect, track, content
+            );
+            assert!(
+                content.height >= layout.label_rect.height + slots.band,
+                "{name}: popover content height {} must fit label ({}) + band ({})",
+                content.height, layout.label_rect.height, slots.band
+            );
+        }
     }
 }
