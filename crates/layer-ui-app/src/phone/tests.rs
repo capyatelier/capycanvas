@@ -12155,3 +12155,60 @@ fn insert_tools_page_shares_the_new_drawing_page_surface_and_header_buttons() {
         }
     }
 }
+
+#[test]
+fn insert_tools_preview_and_list_keep_the_page_bottom_padding() {
+    use crate::dialogs::DialogItem;
+    use layer_ui_kit::components::form::FormTarget;
+    let pad = layer_ui_kit::CapyTheme::dark_default().metrics.form.sheet_margin;
+    for platform in [Platform::Android, Platform::Web] {
+        for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+            let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+            h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None, adoption_serial: None } }]);
+            let picker = h.snap.tool_picker.clone().unwrap();
+            let page = |h: &PhoneHarness| {
+                let layout = h.host.latest_layout();
+                layout.hits.iter().find_map(|(r, hit)| layout.parts.with_overlay(*hit, |p| (*p == crate::overlays::OverlayPart::DialogCard).then_some(*r)).flatten())
+                    .expect("Add Tools page card")
+            };
+            for choice in picker.choices.iter().filter(|c| !c.selected && !picker.disabled.contains(&c.control)).take(10) {
+                h.apply([UiAction::Customize { action: CustomizationAction::PickerSelect { id: picker.id, control: choice.control, selected: true } }]);
+                let _ = h.frame();
+                let layout = h.host.latest_layout();
+                let tiles = layout.hits.iter()
+                    .filter(|(_, hit)| layout.parts.form_part(**hit).is_some_and(|p| p.item == DialogItem::ToolPreview))
+                    .map(|(r, _)| *r)
+                    .reduce(ctk_scene::Rect::union)
+                    .expect("preview tiles");
+                let page = page(&h);
+                assert!(page.max_y() - tiles.max_y() >= pad - 0.5, "{platform:?} {viewport:?}: preview {tiles:?} keeps the page {page:?} {pad} px bottom padding");
+            }
+            h.apply([UiAction::Customize { action: CustomizationAction::PickerSearch { id: picker.id, query: "layer".into() } }]);
+            let (shown, note) = h.snap.tool_picker.as_deref().map(|p| (p.choices.len(), p.selected_label.clone())).unwrap();
+            let _ = h.frame();
+            let page = page(&h);
+            let last_row = |h: &PhoneHarness| {
+                let layout = h.host.latest_layout();
+                layout.hits.iter().filter_map(|(r, hit)| match layout.parts.form_part(*hit) {
+                    Some(p) if p.item == DialogItem::ToolChoices => match p.target { FormTarget::Option(i) => Some((i, *r)), _ => None },
+                    _ => None,
+                }).max_by_key(|(i, _)| *i)
+            };
+            let (_, row) = last_row(&h).expect("tool rows");
+            let start = [row.x + row.width * 0.5, viewport[1] - 40.0];
+            let _ = h.touch(5, PointerPhase::Down, start, 2);
+            for step in 1..=20 {
+                let _ = h.touch(5, PointerPhase::Move, [start[0], start[1] - step as f32 * 200.0], 16);
+            }
+            let _ = h.touch(5, PointerPhase::Up, [start[0], start[1] - 4000.0], 16);
+            for _ in 0..120 { let _ = h.frame(); }
+            let built = h.frame();
+            assert_eq!(last_row(&h).expect("tool rows").0, shown - 1, "{platform:?} {viewport:?}: scrolled to the last tool row");
+            let end = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::TextRun(run) if *run.text == *note => Some(run.rect.max_y() + world_translation(&built.scene.transforms, run.transform)[1]),
+                _ => None,
+            }).expect("selected count note");
+            assert!((page.max_y() - end - pad).abs() <= 0.5, "{platform:?} {viewport:?}: the list ends at {end}, {pad} px above the page {page:?} bottom when scrolled to the end");
+        }
+    }
+}

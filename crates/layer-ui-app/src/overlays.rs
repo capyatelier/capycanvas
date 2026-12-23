@@ -1241,7 +1241,7 @@ fn build_phone_popup(
                 layer_ui_kit::components::header::overlays::paint_page_header_bar(out, parts, ComponentKey::Popups, mount, dialog, &top, hdr_r, theme);
                 let max_cols = phone.max_cols.max(1);
                 let content_top = hdr_r.max_y() + theme.metrics.spacing.sm;
-                let content_r = Rect::new(page.x + pad, content_top, (page.width - pad * 2.0).max(layer_ui::PhoneLayout::TILE_SIZE), (page.max_y() - content_top).max(0.0));
+                let content_r = Rect::new(page.x + pad, content_top, (page.width - pad * 2.0).max(layer_ui::PhoneLayout::TILE_SIZE), (page.max_y() - pad - content_top).max(0.0));
                 let (prev_rect, body_r) = layer_ui_kit::components::phone_sheet::PhoneGridPreviewLayout::insert_tools_split(
                     content_r, preview, max_cols, phone.landscape, phone.swapped, theme,
                 );
@@ -1263,7 +1263,8 @@ fn build_phone_popup(
                     lifted = Some((spec, layout));
                 }
                 if !body_r.is_empty() {
-                    let form_h = top.form.height(out, theme, body_r.width.max(layer_ui::PhoneLayout::TILE_SIZE), top.style);
+                    let form_h = top.form.height(out, theme, body_r.width.max(layer_ui::PhoneLayout::TILE_SIZE), top.style) + pad;
+                    let body_r = Rect::new(body_r.x, body_r.y, body_r.width, (page.max_y() - body_r.y).max(0.0));
                     paint_page_form_scroll(out, parts, ComponentKey::Popups, mount, dialog, &top, body_r, form_h, loc, theme, missing);
                 }
             });
