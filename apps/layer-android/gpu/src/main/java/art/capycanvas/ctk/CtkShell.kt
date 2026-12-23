@@ -488,7 +488,10 @@ object CtkShell {
         override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean = key(event, false) || super.onKeyUp(keyCode, event)
 
         private fun key(event: KeyEvent, down: Boolean): Boolean {
-            val base = event.getUnicodeChar(event.metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_META_MASK).inv())
+            val shortcutMeta = KeyEvent.META_CTRL_MASK or KeyEvent.META_META_MASK
+            val textMeta = event.metaState and shortcutMeta.inv()
+            val typed = event.getUnicodeChar(textMeta)
+            val base = if (typed == 0 && event.metaState and shortcutMeta != 0) event.getUnicodeChar(textMeta and KeyEvent.META_ALT_MASK.inv()) else typed
             if (base and KeyCharacterMap.COMBINING_ACCENT != 0) {
                 if (down) accent = base and KeyCharacterMap.COMBINING_ACCENT_MASK
                 return true
