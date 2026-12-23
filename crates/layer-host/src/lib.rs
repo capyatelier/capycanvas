@@ -4324,7 +4324,8 @@ mod tests {
         finger(&mut app, 2, 601., 2.);
         assert!(app.take_value().is_none());
         assert_eq!(contact["state"]["camera"], json!(app.session.state().camera));
-        let drag_start = 601. + f64::from(app.session.touch_policy().slop);
+        let span_slop = 2. * f64::from(app.session.touch_policy().slop);
+        let drag_start = 600. + span_slop + 1.;
         for i in 0..100 {
             finger(&mut app, 2, drag_start + f64::from(i), 2.);
             let patch = app.take_value().unwrap();
