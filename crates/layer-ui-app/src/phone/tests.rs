@@ -17140,7 +17140,7 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Sheet { Menu, Main, Filters, Brushes }
     #[derive(Clone, Debug)]
-    enum Step { Do(PhoneAction), Back, Swipe(PointerPhase, f32), Grip(PointerPhase), Press(PointerPhase, f32), Row(MenuPageId, PointerPhase), Search, Keyboard }
+    enum Step { Do(PhoneAction), Back, Swipe(PointerPhase, f32), Grip(PointerPhase), Pull(PointerPhase, f32), Press(PointerPhase, f32), Row(MenuPageId, PointerPhase), Search, Keyboard }
     #[derive(Clone, Copy, Debug)]
     enum Phase { Revealing(u64), Resizing, Settled }
     const FRAME_MS: u64 = 16;
@@ -17260,6 +17260,11 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
                     if phase == PointerPhase::Down { self.grip = PhoneHarness::center(self.grip_rect()); }
                     self.pointer(phase, self.grip);
                 }
+                Step::Pull(phase, dy) => {
+                    if phase == PointerPhase::Down { self.grip = PhoneHarness::center(self.grip_rect()); }
+                    self.grip[1] += dy;
+                    self.pointer(phase, self.grip);
+                }
                 Step::Press(phase, dy) => {
                     if phase == PointerPhase::Down { self.grip = [205.0, PhoneHarness::center(self.grip_rect())[1] + 120.0]; }
                     self.pointer(phase, [self.grip[0], self.grip[1] + dy]);
@@ -17311,6 +17316,12 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
     let open_drawings = Step::Do(PhoneAction::MenuOpen { page: MenuPageId::Drawings, menu: None });
     let then = |mut first: Vec<(u64, Step)>, at: u64, second: Vec<(u64, Step)>| { first.extend(second.into_iter().map(|(t, s)| (t + at, s))); first };
     let hold = |down: Step, up: Step| vec![(0, down), (16 * FRAME_MS, up)];
+    let pull = |dy: f32| -> Vec<(u64, Step)> {
+        let mut steps = vec![(0, Step::Pull(PointerPhase::Down, 0.0))];
+        steps.extend((1..=10).map(|i| (i * FRAME_MS, Step::Pull(PointerPhase::Move, dy))));
+        steps.push((11 * FRAME_MS, Step::Pull(PointerPhase::Up, 0.0)));
+        steps
+    };
     type Row = (&'static str, Sheet, Vec<(u64, Step)>, Vec<(u64, Vec<Step>)>);
     let rows: Vec<Row> = vec![
         ("tap the Drawings row", Sheet::Main, row_tap(0), vec![(0, vec![open_drawings.clone()])]),
@@ -17322,6 +17333,7 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
         ("swipe Back 14 pt, hold and release", Sheet::Menu, swipe(&[179.0; 12], PointerPhase::Up), vec![(0, vec![])]),
         ("tap the Drawings row after a committed swipe Back", Sheet::Menu, then(swipe(&commit, PointerPhase::Up), 71 * FRAME_MS, row_tap(0)),
             vec![(0, vec![Step::Back]), (71 * FRAME_MS, vec![])]),
+        ("grip pulled down and released to close", Sheet::Filters, pull(24.0), vec![(0, pull(24.0).into_iter().map(|(_, s)| s).collect())]),
         ("grip pickup and tap", Sheet::Menu, vec![(0, Step::Grip(PointerPhase::Down)), (2 * FRAME_MS, Step::Grip(PointerPhase::Up))],
             vec![(0, vec![Step::Grip(PointerPhase::Down), Step::Grip(PointerPhase::Up)])]),
         ("search and keyboard", Sheet::Filters, vec![(0, Step::Search), (FRAME_MS, Step::Keyboard)], vec![(0, vec![Step::Search, Step::Keyboard])]),
@@ -17357,6 +17369,7 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
             (*from, dest.play(&dest_steps, 1017, 3017).last().unwrap().0)
         }).collect();
         let fit = fits.last().unwrap().1;
+        let idle = { let mut run = Run::new(*sheet, IMMEDIATE); run.open(); run.play(&[], 1, 3017).last().unwrap().0 };
         let phases = match sheet {
             Sheet::Main => vec![Phase::Settled],
             Sheet::Brushes => vec![Phase::Revealing(33), Phase::Revealing(65), Phase::Revealing(97), Phase::Settled],
@@ -17413,8 +17426,10 @@ fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_ener
             let frames: Vec<([f32; 4], f32, bool)> = lead_in.iter().chain(&poses).copied().collect();
             for (e, edge) in ["top", "height", "bottom", "footer"].iter().enumerate() {
                 let jump = (1..frames.len() - 1).find_map(|k| {
-                    let (x, v) = (frames[k].0[e] - target(k)[e], (frames[k].0[e] - frames[k - 1].0[e]) / frame_s);
-                    let energy_step = omega * (x * x + (v / omega).powi(2)).sqrt() * frame_s + frames[k + 1].1 + 1.0;
+                    let v = (frames[k].0[e] - frames[k - 1].0[e]) / frame_s;
+                    let energy = |to: [f32; 4]| { let x = frames[k].0[e] - to[e]; omega * (x * x + (v / omega).powi(2)).sqrt() * frame_s };
+                    let heading = if k < lead_in.len() { energy(target(k)).max(energy(idle)) } else { energy(target(k)) };
+                    let energy_step = heading + frames[k + 1].1 + 1.0;
                     let step = shown(&frames[k + 1].0, e).zip(shown(&frames[k].0, e)).map(|(b, a)| b - a)?;
                     (step.abs() > energy_step).then_some((k, step, energy_step))
                 });

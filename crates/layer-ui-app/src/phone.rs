@@ -95,6 +95,7 @@ pub(crate) struct PhoneSheetHost {
     settings_bar_fit: Cell<Option<(u64, f32)>>,
     chain_revision: Option<u64>,
     held_sheet_serial: Option<u64>,
+    dismissing: Option<u64>,
     held_lane: Option<ContactLane>,
     last_kb_expanded: bool,
     last_policy: Option<PhoneSheetPolicy>,
@@ -116,6 +117,7 @@ impl Default for PhoneSheetHost {
             settings_bar_fit: Cell::new(None),
             chain_revision: None,
             held_sheet_serial: None,
+            dismissing: None,
             held_lane: None,
             last_kb_expanded: false,
             last_policy: None,
@@ -521,6 +523,7 @@ impl PhoneSheetHost {
             return;
         };
         let next_active = active_sheet_in(next);
+        self.dismissing = self.dismissing.filter(|&s| next_active.is_some() && s == next.layout.phone.sheet_serial);
         if next_active.is_some() {
             self.sync_natural_open(phone, next, flags.palette_history_expanded);
         }
@@ -607,7 +610,9 @@ impl PhoneSheetHost {
         if self.track.is_linked() && !kb_changed && !relaid && !stops_changed && search_ended.is_none() {
             return;
         }
-        let desired = if let Some(stop) = search_ended {
+        let desired = if self.track.stop() == 0 && self.dismissing.is_some() {
+            0
+        } else if let Some(stop) = search_ended {
             stop.clamp(1.min(max_stop), max_stop)
         } else if kb_changed {
             policy.target_stop_for_keyboard(self.track.stop().max(1.min(max_stop)), flags.kb, phone.keyboard)
@@ -715,6 +720,7 @@ impl PhoneSheetHost {
             }
             SheetTrackStep::Released { stop: 0, .. } => {
                 let sheet = self.clear_hold();
+                self.dismissing = sheet;
                 Update::intent(AppIntent::from(UiAction::Phone {
                     action: PhoneAction::DismissSheet { sheet },
                 })).with_release().with_rebuild()
@@ -1804,9 +1810,10 @@ impl ctk::ScrollParent<AppIntent> for PhoneSheetScrollParent<'_> {
         }
         let sheet = self.sheet.clear_hold();
         match step {
-            SheetTrackStep::Released { stop: 0, .. } => Update::intent(AppIntent::from(UiAction::Phone {
-                action: PhoneAction::DismissSheet { sheet },
-            })).with_rebuild(),
+            SheetTrackStep::Released { stop: 0, .. } => {
+                self.sheet.dismissing = sheet;
+                Update::intent(AppIntent::from(UiAction::Phone { action: PhoneAction::DismissSheet { sheet } })).with_rebuild()
+            }
             SheetTrackStep::Released { stop, .. } => {
                 self.sheet.update_pinned_full(self.kind, &self.policy, stop);
                 Update::consumed().with_rebuild()
