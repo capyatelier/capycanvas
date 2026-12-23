@@ -137,7 +137,7 @@ fn canvas_hover_outline_yields_to_chrome_and_touch_then_returns() {
         hover(b);
         assert!(shows(b,true) && shows(a,false), "canvas reentry, pen={pen}");
         headless.inject(HeadlessEvent::Touch { slot: 2, phase: InputPhase::Down, position_logical: a });
-        if !shows(b,pen) { failures.push((pen,"touch")); }
+        if !shows(b,false) { failures.push((pen,"touch")); }
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         app.owner.send(layer_ui_owner::OwnerMsg::LocalWork(Box::new(move || {
@@ -3489,6 +3489,7 @@ fn a_pen_or_finger_stroke_on_the_canvas_closes_the_open_drawer_and_paints_from_i
                 if pen {
                     headless.pen_stroke(&(0..=10).map(|step| (at(f64::from(step) / 10.), 0.7)).collect::<Vec<_>>(), 8);
                 } else {
+                    headless.advance_ms(ctk::PEN_RECENT_NS / 1_000_000);
                     headless.touch_drag(0, start, at(1.), 10, 8);
                 }
                 assert!(headless.wait_until(timeout, || app.query_owner().is_ok_and(|q| q.document_revision > before && !q.pending_document_edits)),
