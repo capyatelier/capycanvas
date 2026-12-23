@@ -51,6 +51,10 @@ pub const fn hold_reorder_row(source: PointerSource, movable: bool, swipe_horizo
     if movable { base.with(GestureOffers::HOLD_DRAG) } else { base }
 }
 
+pub const fn grab_handle(source: PointerSource) -> GestureOffers {
+    if ctk::allows_long_press(source) { sheet_grip().with(GestureOffers::HOLD_DRAG) } else { sheet_grip() }
+}
+
 pub const fn sheet_grip() -> GestureOffers {
     GestureOffers::TAP.with(GestureOffers::drag(DragClaim::Both))
 }

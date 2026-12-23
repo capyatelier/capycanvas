@@ -95,10 +95,9 @@ impl GestureOffers {
     pub const fn context_hold(source: PointerSource) -> Option<Self> {
         if crate::allows_long_press(source) { Some(Self(Self::TAP.0 | Self::HOLD.0)) } else { None }
     }
-    pub const fn list_row(source: PointerSource, grip: bool, swipe: bool) -> Option<Self> {
+    pub const fn list_row(source: PointerSource, swipe: bool) -> Option<Self> {
         if !crate::allows_drag_scroll(source) { return None; }
-        let extra = if grip { Self::DRAG_BITS } else if swipe { Self::HORIZONTAL_BIT } else { 0 };
-        Some(Self(Self::TAP.0 | Self::HOLD.0 | extra))
+        Some(Self(Self::TAP.0 | Self::HOLD.0 | if swipe { Self::HORIZONTAL_BIT } else { 0 }))
     }
     pub const fn swipe_action(source: PointerSource) -> Option<Self> {
         if crate::allows_drag_scroll(source) { Some(Self(Self::TAP.0 | Self::HORIZONTAL_BIT)) } else { None }

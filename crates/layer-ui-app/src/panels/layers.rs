@@ -723,6 +723,8 @@ impl PanelModule for LayersPanel {
         }
         pending.finish(match event {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => self.handle_pointer(event, part, hit_rect, ctx),
+            PanelEvent::LongPress { event: ctk::LongPressEvent { pos, .. }, part: Some(PanelPart::LayerRow { geometry, .. }), hit_rect, .. }
+                if geometry.at_hit(hit_rect).grip.is_some_and(|grip| grip.contains(pos)) => Update::ignored(),
             PanelEvent::SecondaryClick { event: ctk::SecondaryClickEvent { pos, .. }, part, ctx, .. }
             | PanelEvent::LongPress { event: ctk::LongPressEvent { pos, .. }, part, ctx, .. } => self.open_row_context(part, ctk::overlay::pointer_anchor(pos), None, ctx),
             PanelEvent::ContextMenu { part, anchor, opener, ctx } => self.open_row_context(Some(part), anchor, Some(opener), ctx),

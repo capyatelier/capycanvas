@@ -2483,6 +2483,37 @@ mod tests {
     }
 
     #[test]
+    fn a_still_finger_or_pen_on_a_settings_bar_grip_opens_no_menu_and_then_reorders() {
+        let viewport = [1280.0, 800.0];
+        for source in [ctk::PointerSource::Touch { id: 1 }, ctk::PointerSource::Pen { tool_id: 2 }] {
+            let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [UiAction::Invoke { command: CommandId::Fill }]);
+            let (_, more_rect) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
+            assert!(click_center(&mut host, more_rect, 100).needs_rebuild);
+            rev += 1;
+            let _ = host.build_scene(viewport, 1.0, Some(true), rev);
+            let (_, grip) = a11y_bounds(&mut host, "settings-bar-grip-selection-source").expect("first grip");
+            let (_, last) = a11y_bounds(&mut host, "settings-bar-grip-tolerance").expect("third grip");
+            let start = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
+            let end = [start[0], last.max_y() + 12.0];
+            let mut t = 1_000_000_000;
+            let _ = host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, start, viewport, t));
+            t += 600_000_000;
+            let held: Vec<_> = host.tick_timers(t).into_ui_actions().collect();
+            assert!(held.is_empty() && host.active_menu_popup().is_none(), "{source:?}: a still grip opens no menu: {held:?} {:?}", host.active_menu_popup().map(|m| &m.kind));
+            let mut actions = Vec::new();
+            for step in 1..=4 {
+                t += 16_000_000;
+                let y = start[1] + (end[1] - start[1]) * step as f32 / 4.0;
+                actions.extend(host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Move, [start[0], y], viewport, t)).into_ui_actions());
+            }
+            actions.extend(host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Up, end, viewport, t + 16_000_000)).into_ui_actions());
+            assert!(actions.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::SetBarSettings { key, .. } } if key == "fill")),
+                "{source:?}: the held grip drags and reorders: {actions:?}");
+        }
+    }
+
+    #[test]
     fn settings_bar_popover_eyes_reorder_hidden_edit_reset_and_narrow_paging() {
         let viewport = [1280.0, 800.0];
         let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);

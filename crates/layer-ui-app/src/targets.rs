@@ -170,9 +170,9 @@ impl ScenePartTables {
             Part::Phone(PhonePart::Grid) => (C::PhoneToolbar, true),
             Part::Panel(panel, P::ToolbarTile { tile_id, .. }) => (C::Tile { panel, tile: *tile_id }, true),
             Part::Panel(panel, P::Slider { id: SliderId::ToolbarSize(tile) | SliderId::ToolbarStrength(tile), .. }) => (C::Tile { panel, tile: *tile }, false),
-            Part::Overlay(OverlayPart::Form(FormPart { item: DialogItem::WorkspaceRows, target: FormTarget::Option(row) | FormTarget::Grip(row) }))
+            Part::Overlay(OverlayPart::Form(FormPart { item: DialogItem::WorkspaceRows, target: target @ (FormTarget::Option(row) | FormTarget::Grip(row)) }))
                 if snap.workspace_manager.as_ref().is_some_and(|view| view.page == Some(layer_ui::ManagerPage::Workspaces) && view.prompt.is_none()) =>
-                (C::WorkspaceRow { row: *row as u32 }, true),
+                (C::WorkspaceRow { row: *row as u32 }, matches!(target, FormTarget::Option(_))),
             Part::Overlay(OverlayPart::Form(FormPart { item: DialogItem::Preference(id), .. }))
                 if snap.preferences.as_ref().as_ref().is_some_and(|view| view.row_menu(*id).is_some()) => (C::Preference { id: *id }, true),
             _ => return None,

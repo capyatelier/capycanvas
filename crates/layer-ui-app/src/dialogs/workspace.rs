@@ -494,6 +494,43 @@ mod tests {
     }
 
     #[test]
+    fn a_still_finger_or_pen_on_a_workspace_grip_opens_no_menu_and_then_reorders() {
+        let loc = Localizer::shared(UiLanguage::English);
+        for source in [ctk::PointerSource::Touch { id: 1 }, ctk::PointerSource::Pen { tool_id: 2 }] {
+            let mut dialog = Mounted::new(manager(&loc));
+            let grip = dialog.rect(D::WorkspaceRows, FormTarget::Grip(0));
+            let last = dialog.rect(D::WorkspaceRows, FormTarget::Option(1));
+            let start = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
+            let end = [start[0], last.max_y() + 4.0];
+            let send = |dialog: &mut Mounted, phase, pos, t| inputs(dialog.host.dispatch_pointer(ctk::PointerEvent::from_source(source, phase, pos, VIEWPORT, t)).into_ui_actions().collect());
+            let mut t = dialog.t + 1_000_000;
+            assert!(send(&mut dialog, ctk::PointerPhase::Down, start, t).is_empty());
+            t += 600_000_000;
+            assert!(inputs(dialog.host.tick_timers(t).into_ui_actions().collect()).is_empty() && dialog.host.active_menu_popup().is_none(),
+                "{source:?}: a still grip opens no menu");
+            for step in 1..=4 {
+                t += 16_000_000;
+                let y = start[1] + (end[1] - start[1]) * step as f32 / 4.0;
+                assert!(send(&mut dialog, ctk::PointerPhase::Move, [start[0], y], t).is_empty());
+                let _ = dialog.host.build_scene(VIEWPORT, 1.0, Some(false), t);
+            }
+            assert_eq!(send(&mut dialog, ctk::PointerPhase::Up, end, t + 16_000_000),
+                [WorkspaceInput::EditSwitcher { edit: SwitcherEdit::Move { id: "painter".into(), before: None } }], "{source:?}: the held grip drags and reorders");
+
+            let row = dialog.rect(D::WorkspaceRows, FormTarget::Option(1));
+            t += 1_000_000_000;
+            send(&mut dialog, ctk::PointerPhase::Down, [row.x + 8.0, row.y + row.height * 0.5], t);
+            dialog.host.tick_timers(t + 600_000_000);
+            assert!(dialog.host.active_menu_popup().is_some_and(|menu| matches!(&menu.kind, ctk::PopupKind::Menu {
+                menu: AppPopupKey::Context { target: layer_ui::ContextTarget::WorkspaceRow { row: 1 }, .. }, .. })), "{source:?}: a held row body opens its menu");
+            send(&mut dialog, ctk::PointerPhase::Up, [row.x + 8.0, row.y + row.height * 0.5], t + 700_000_000);
+            assert!(dialog.host.close_menu_popup());
+            assert!(dialog.host.secondary_click(start, t + 800_000_000).popup_changed && dialog.host.active_menu_popup().is_some_and(|menu| matches!(&menu.kind,
+                ctk::PopupKind::Menu { menu: AppPopupKey::Context { target: layer_ui::ContextTarget::WorkspaceRow { row: 0 }, .. }, .. })), "a right-click on the grip opens the row menu");
+        }
+    }
+
+    #[test]
     fn dragging_a_row_to_the_list_edge_scrolls_the_dialog_and_drops_past_the_first_screen() {
         let loc = Localizer::shared(UiLanguage::English);
         let mut view = manager(&loc);

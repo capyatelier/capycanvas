@@ -396,10 +396,10 @@ impl Component for CapyComponent {
                     }
                     P::LayerRow { geometry, id, .. } => {
                         let row = geometry.at_hit(rect);
-                        let grip = row.grip.is_some_and(|r| r.contains(ev.pos));
                         let rename = row.title.contains(ev.pos)
                             && ctx.snapshot().is_some_and(|s| s.document.layers.iter().any(|l| l.id == *id && l.can_rename));
-                        (G::list_row(ev.source, grip, true), rename.then_some(T::CONTROL))
+                        if row.grip.is_some_and(|r| r.contains(ev.pos)) { (Some(R::grab_handle(ev.source)), None) }
+                        else { (G::list_row(ev.source, true), rename.then_some(T::CONTROL)) }
                     }
                     P::LayerSwipeAction { .. } => (G::swipe_action(ev.source), None),
                     P::ColorWheelStage { wheel, stage_size, shape, hdr_range, hdr_sensitive, context } => {
@@ -436,7 +436,7 @@ impl Component for CapyComponent {
                         )
                     }
                     P::ToolChoice { .. } => (Some(R::pull_out()), None),
-                    P::BarReorderGrip { .. } => (Some(ctk::Pickup::Immediate.offers()), None),
+                    P::BarReorderGrip { .. } => (Some(R::grab_handle(ev.source)), None),
                     P::Action { action, .. } if matches!(action.unscoped(), layer_ui::UiAction::Layer { action: layer_ui::LayerAction::Visibility { id: 1.., .. } }) => (R::sweep_toggle(ev.source), None),
                     p if p.is_button() || matches!(p, P::Menu { .. }) => (R::button_in_scroll(ev.source), None),
                     _ => return L::NONE,

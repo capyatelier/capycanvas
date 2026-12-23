@@ -745,7 +745,7 @@ fn g22_drag_claims_use_named_roles() {
         "R::readout(ev.source, bar_track.is_some())?",
         "R::plot_x(ev.source)?",
         "R::sheet_grip()",
-        "G::list_row(ev.source, grip, true)?",
+        "G::list_row(ev.source, true)?",
     ] {
         assert_eq!(raw_drag_claim(allowed), 0, "{allowed}");
         assert_eq!(direct_surface_claim(allowed), 0, "{allowed}");

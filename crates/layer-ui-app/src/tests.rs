@@ -8128,6 +8128,53 @@ fn layer_row_long_press_secondary_click_and_hover_propagate_modality() {
 }
 
 #[test]
+fn a_still_contact_on_the_layer_grip_opens_no_menu_and_then_reorders() {
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    for _ in 0..2 { session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap(); }
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    for source in [ctk::PointerSource::Touch { id: 1 }, ctk::PointerSource::Pen { tool_id: 2 }, ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }] {
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let rows: Vec<_> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::LayerRow { id, geometry, .. })) => Some((id, geometry.at_hit(*rect))),
+            _ => None,
+        }).collect();
+        let (id, geometry) = rows.iter().copied().find(|(id, g)| g.grip.is_some()
+            && snap.document.layers.iter().any(|l| l.id == *id && l.drag_from_handle)).expect("mounted reorder grip");
+        let (target, other) = rows.iter().copied().find(|(other, _)| *other != id).unwrap();
+        let grip = geometry.grip.unwrap();
+        let start = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
+        let end = [other.row.x + other.row.width * 0.5, other.row.y + other.row.height * 0.25];
+        let mut t = 1_000_000;
+        assert!(host.contact(source, ContactPhase::Down, start, viewport, t).consumed);
+        t += 600_000_000;
+        let held: Vec<_> = host.tick_timers(t).into_ui_actions().collect();
+        assert!(held.is_empty() && host.active_menu_popup().is_none(), "{source:?}: a still grip opens no menu: {held:?}");
+        for step in 1..=4 {
+            t += 16_000_000;
+            let f = step as f32 / 4.0;
+            host.contact(source, ContactPhase::Move, [start[0] + (end[0] - start[0]) * f, start[1] + (end[1] - start[1]) * f], viewport, t);
+            let _ = host.build_scene(viewport, 1.0, Some(true), t);
+        }
+        let up = host.contact(source, ContactPhase::Up, end, viewport, t + 16_000_000);
+        assert!(up.ui_actions().any(|a| matches!(a.unscoped(), UiAction::Layer { action: LayerAction::Drop { id: s, target: d, .. } } if *s == id && *d == target)),
+            "{source:?}: the held grip drags and reorders");
+
+        t += 1_000_000_000;
+        let body = [geometry.row.x + geometry.row.width * 0.5, geometry.row.y + geometry.row.height * 0.5];
+        host.contact(source, ContactPhase::Down, body, viewport, t);
+        let held = host.tick_timers(t + 600_000_000);
+        assert!(held.ui_actions().any(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == id)), "{source:?}: a held row body opens its menu");
+        let _ = host.contact(source, ContactPhase::Up, body, viewport, t + 700_000_000);
+        let secondary = host.secondary_click_for_scene(ctk::SecondaryClickEvent { source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary },
+            pos: start, modifiers: ctk::KeyModifiers::default(), now_ns: t + 800_000_000 }, 0, None);
+        assert!(secondary.ui_actions().any(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == id)), "a right-click on the grip opens the row menu");
+    }
+}
+
+#[test]
 fn blend_escape_preserves_external_edit_and_invalidates_on_editing_switch_or_disabled() {
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();
@@ -16794,10 +16841,10 @@ fn audit_container_regions(shard: usize, shards: usize) {
                 _ => None,
             })),
             vec![Mouse], Tap, Box::new(|s| s.scroll_travel > 400.0)),
-        ("6.1 list scrollbar is no target for finger and pen: a hold opens the row's menu", "input.rs:205", Workspace,
+        ("6.1 list scrollbar is no target for finger and pen: a hold reaches the row, whose grip opens no menu", "input.rs:205", Workspace,
             Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::Scrollbar { key, .. } if *key == crate::panel_ctx::scroll_keys::LAYERS))
                 .map(|r| ctk_scene::Rect::new(r.x, r.y + 2.0, r.width, 36.0))),
-            vec![Finger, Pen], Hold, Box::new(|s| s.menu_or_request() && !s.scrolled)),
+            vec![Finger, Pen], Hold, Box::new(|s| (s.layer_menu() || s.acted("LayerEdit")) && !s.scrolled)),
         ("6.1 slider drag claims, never scrolls or moves the panel", "range_control.rs:181", Workspace, Box::new(query(TargetQuery::SizeSlider)),
             vec![Mouse, Pen, Finger], Drag([60.0, 0.0]), Box::new(|s| (s.acted("Slider") || s.acted("Control { input: Down")) && !s.scrolled && !s.moved_panel())),
         ("6.1 layer row mouse vertical drag reorders, never scrolls", "session.rs:7138", Workspace, Box::new(layer_row),
