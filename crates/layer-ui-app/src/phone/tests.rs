@@ -468,7 +468,7 @@ fn edge_sliders_relative_scrub_tap_peek_dismissal_and_keyboard() {
         let peek_acts = h.tap(peek_pt);
         h.apply(peek_acts);
         if h.layout().sliders_peek {
-            assert!((h.snap.brush.brush.diameter - initial_diameter).abs() < 0.01, "track tap peek must not change diameter");
+            assert!(h.snap.brush.brush.diameter > initial_diameter, "a parked track tap above the knob unparks and moves it there");
             assert!(h.host.next_timer_ns().is_none(), "tap open must not arm a peek timer");
             let open_scene = h.frame();
             assert!(open_scene.panels.requested_toolbar_stamp);
@@ -477,8 +477,8 @@ fn edge_sliders_relative_scrub_tap_peek_dismissal_and_keyboard() {
             assert!(!h.frame().panels.requested_toolbar_stamp);
         } else {
             assert!(h.snap.brush.brush.diameter > initial_diameter, "always-visible landscape rail track tap snaps immediately");
-            h.apply([UiAction::SetToolSetting { id: "size".into(), value: initial_diameter }]);
         }
+        h.apply([UiAction::SetToolSetting { id: "size".into(), value: initial_diameter }]);
 
         let start = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size thumb hit"));
         let down_acts: Vec<_> = h.touch(50, PointerPhase::Down, start, 2).into_ui_actions().collect();
@@ -1157,7 +1157,7 @@ fn steer7_sliders_gesture_inset_rail_grab_reorder_turn_and_midpoint_slots() {
     let td = h.touch(32, PointerPhase::Down, away2, 2);
     let tu = h.touch(32, PointerPhase::Up, away2, 16);
     h.apply(td.into_ui_actions().chain(tu.into_ui_actions()));
-    assert!((h.snap.brush.brush.diameter - diam_before_tap).abs() < 0.01, "stationary rail tap does not change diameter");
+    assert!((h.snap.brush.brush.diameter - diam_before_tap).abs() > 0.01, "a parked rail tap away from the knob moves it there");
     assert!(h.host.next_timer_ns().is_none(), "stationary rail tap keeps rail open without a timer");
     assert!(h.frame().panels.requested_toolbar_stamp, "stationary rail tap keeps preview card open");
 
@@ -9835,8 +9835,8 @@ fn steer36_hidden_phone_rail_finger_tap_peeks_and_drag_snaps_past_slop() {
         let tap_u: Vec<_> = h.touch(61, PointerPhase::Up, tap_pt, 16).into_ui_actions().collect();
         h.apply(tap_d.into_iter().chain(tap_u));
         assert!(
-            (h.snap.brush.brush.diameter - start_val).abs() < 1e-3,
-            "{d_name}: hidden rail finger tap 15 mm away must leave diameter unchanged (got {}, start {start_val})",
+            (h.snap.brush.brush.diameter - start_val).abs() > 1e-3,
+            "{d_name}: hidden rail finger tap 15 mm away unparks and moves the knob there (got {}, start {start_val})",
             h.snap.brush.brush.diameter,
         );
         assert!(h.host.next_timer_ns().is_none(), "{d_name}: hidden rail finger tap 15 mm away must not arm a peek timer");
@@ -9851,18 +9851,18 @@ fn steer36_hidden_phone_rail_finger_tap_peeks_and_drag_snaps_past_slop() {
             _ => None,
         }).expect("ControlInput::Down on hidden 15 mm press");
         h.apply(down);
+        let pressed = h.snap.brush.brush.diameter;
         assert!(
-            (h.snap.brush.brush.diameter - start_val).abs() < 1e-3,
-            "{d_name}: hidden rail 15 mm finger Down must not jump value before drag slop (got {}, start {start_val})",
-            h.snap.brush.brush.diameter,
+            pressed != start_val && (knob_y_for(&numeric, geom, pressed) - press_pt[1]).abs() <= 2.5,
+            "{d_name}: hidden rail 15 mm finger Down moves the knob under the finger (got {pressed}, start {start_val})",
         );
 
         let sub_slop = [press_x, press_pt[1] + 1.5];
         let mv_sub: Vec<_> = h.touch(62, PointerPhase::Move, sub_slop, 10).into_ui_actions().collect();
         h.apply(mv_sub);
         assert!(
-            (h.snap.brush.brush.diameter - start_val).abs() < 1e-3,
-            "{d_name}: hidden rail 15 mm move within slop must not change value yet",
+            (h.snap.brush.brush.diameter - pressed).abs() < 1e-3,
+            "{d_name}: hidden rail 15 mm move within slop keeps the pressed value",
         );
 
         let drag_1 = [press_x, press_pt[1] + 12.0];
@@ -10163,7 +10163,7 @@ fn steer36_phone_double_tap_reset_requires_knob_press() {
         h.apply(t1_d.into_iter().chain(t1_u));
         assert!(h.host.next_timer_ns().is_none(), "{reveal_kind}: initial track tap opens without timer");
         assert!(h.frame().panels.requested_toolbar_stamp, "{reveal_kind}: initial track tap opens preview");
-        assert!((h.snap.brush.brush.diameter - 84.0).abs() < 1e-3, "{reveal_kind}: reveal tap must leave size unchanged");
+        assert_eq!((h.snap.brush.brush.diameter - 84.0).abs() < 1e-3, use_near_track, "{reveal_kind}: a reveal tap keeps the size only on the knob");
 
         let far_pt = [press_x, far_y];
         let t2_d: Vec<_> = h.touch(82, PointerPhase::Down, far_pt, 100).into_ui_actions().collect();
@@ -10997,8 +10997,8 @@ fn steer37_phone_hidden_rail_opens_for_all_inputs_and_open_rail_double_tap_anywh
         let u1: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(s1, PointerPhase::Up, far_pt, h.viewport, h.now).with_device_ns(h.now)).into_ui_actions().collect();
         h.apply(d1.into_iter().chain(u1));
         assert!(
-            (h.snap.brush.brush.diameter - 84.0).abs() < 1e-2,
-            "{src_name}: first press on hidden portrait rail must only open it (got {})",
+            h.snap.brush.brush.diameter > 200.0,
+            "{src_name}: first press on hidden portrait rail opens it and moves the knob there (got {})",
             h.snap.brush.brush.diameter,
         );
         assert!(h.frame().panels.requested_toolbar_stamp, "{src_name}: hidden rail tap opens preview");
@@ -11040,8 +11040,8 @@ fn steer37_phone_hidden_rail_opens_for_all_inputs_and_open_rail_double_tap_anywh
     let u: Vec<_> = h.touch(35, PointerPhase::Up, box_21px, 16).into_ui_actions().collect();
     h.apply(d.into_iter().chain(u));
     assert!(
-        (h.snap.brush.brush.diameter - 84.0).abs() < 1e-2,
-        "hidden portrait rail press 21 px from knob at 96 ppi must only open, not jump (got {})",
+        (h.snap.brush.brush.diameter - 84.0).abs() > 1e-2,
+        "hidden portrait rail press 21 px from knob at 96 ppi is outside its 5 mm zone, so it moves the knob (got {})",
         h.snap.brush.brush.diameter,
     );
 

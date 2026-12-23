@@ -39,7 +39,7 @@ TLB-06|toolbar|Brush color tile|tap|selects the tool tile for the colour well|to
 TLB-07|toolbar|brush size slider tile bookmark button|tap|opens the slider's value preview|toolbar_components.rs:1262/1031|workspace>tap@id:tile-toolbar:21-55|id:slider-bookmark|A:ToggleSliderBookmark
 TLB-08|toolbar|brush size toolbar slider|drag:30,0|sets the brush size by dragging|toolbar_components.rs:802/1196/1215/1232|workspace|id:toolbar-size-55-slider|*
 TLB-09|toolbar|slider value preview popover outside press|tap|dismisses the slider value preview|toolbar_components.rs:1130|-:the slider value preview exists only in the phone toolbar, covered by TLB-10 and TLB-11|-|-
-TLB-10|toolbar|compact number field reset (double click)|dtap|resets the tool setting to its default|toolbar_components.rs:1386/1380|phone>tap@id:phone-slider-0>tap@id:phone-slider-0|id:phone-slider-0|A:ResetToolSetting
+TLB-10|toolbar|compact number field reset (double click)|dtap|resets the tool setting to its default|toolbar_components.rs:1386/1380|phone>tap@id:phone-slider-0|id:phone-slider-0|A:ResetToolSetting
 TLB-11|toolbar|compact number field (value, edit phase)|fdrag:20,0|sets the tool setting while scrubbing|toolbar_components.rs:1379/1395|phone|id:phone-slider-0|A:ToolSettingContact
 TLB-12|toolbar|toolbar choice dropdown|tap|selects an option and runs its action|toolbar_components.rs:1464|-:the default toolbars hold no dropdown control|-|-
 TLB-13|toolbar|toolbar check button|tap|invokes the command|toolbar_components.rs:1478|-:the default toolbars hold no check control|-|-
