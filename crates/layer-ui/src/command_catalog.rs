@@ -114,7 +114,7 @@ pub struct CommandDescriptor {
     /// Stable wire identity, independent of labels and Rust Debug formatting.
     pub id: String,
     pub label: String,
-    pub category: String,
+    pub location: String,
     /// Concise behavior/scope help, or the menu location when available.
     /// Empty when there is nothing useful beyond the label; never filler.
     pub description: String,
@@ -131,7 +131,7 @@ pub struct CommandSearchView {
     pub dialog: crate::DialogIntent,
     pub query: String,
     pub results: Vec<CommandDescriptor>,
-    pub selected: usize,
+    pub selected: Option<usize>,
     pub parameter: Option<CommandDescriptor>,
     pub error: Option<String>,
     pub detail: String,
@@ -139,17 +139,19 @@ pub struct CommandSearchView {
 
 impl Default for CommandSearchView {
     fn default() -> Self { Self { dialog: Self::DIALOG,
-        query:String::new(),results:Vec::new(),selected:0,parameter:None,error:None,detail:String::new() } }
+        query:String::new(),results:Vec::new(),selected:None,parameter:None,error:None,detail:String::new() } }
 }
 impl CommandSearchView {
     pub const DIALOG: crate::DialogIntent=crate::DialogIntent {primary:Some(crate::DialogPrimary::Close),..crate::DialogIntent::canvas_panel(true)};
+    pub fn target(&self) -> Option<&CommandDescriptor> {
+        self.selected.and_then(|index| self.results.get(index))
+    }
     fn refresh_detail(&mut self) {
-        let selected = self.parameter.as_ref().or_else(|| self.results.get(self.selected));
         self.detail = self
             .error
             .clone()
-            .or_else(|| selected.and_then(|d| d.disabled_reason.clone()))
-            .or_else(|| selected.map(|d| d.description.clone()))
+            .or_else(|| self.parameter.as_ref().map(|d| d.description.clone()))
+            .or_else(|| self.target().and_then(|d| d.disabled_reason.clone()))
             .unwrap_or_default();
     }
 }
@@ -195,6 +197,7 @@ struct Entry {
     search: String,
     label_search: String,
     canonical_search: String,
+    alias_search: String,
     category: EntryCategory,
 }
 
@@ -371,7 +374,7 @@ fn entry(
         descriptor: CommandDescriptor {
             id: identity(&action),
             label: label.into(),
-            category: category.into(),
+            location: String::new(),
             description: action_description(&action, l),
             enabled,
             disabled_reason: None,
@@ -383,6 +386,7 @@ fn entry(
         search: crate::search::normalize(&format!("{label} {category} {aliases} {canonical}")),
         label_search: crate::search::normalize(label),
         canonical_search: crate::search::normalize(&canonical),
+        alias_search: crate::search::normalize(&aliases),
         category: EntryCategory::Other,
     }
 }
@@ -524,6 +528,7 @@ fn menu_entries(
                 item.selected,
                 (settings, platform, l),
             );
+            item_entry.descriptor.location = path.to_owned();
             if item_entry.descriptor.description.is_empty() {
                 item_entry.descriptor.description = command_text(l, MessageId::COMMANDS_MENU_LOCATION, &[("path", path.to_owned()), ("label", item.label.to_string())]);
             }
@@ -669,6 +674,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     (settings, platform, l),
                 );
                 item.category = EntryCategory::Brushes;
+                item.descriptor.location = category_label.to_string();
                 item.descriptor.description = command_text(
                     l,
                     MessageId::COMMANDS_BRUSH_PRESET_HELP,
@@ -965,6 +971,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 )
             {
                 entry.search = format!("{alias} {}", entry.search);
+                entry.alias_search = format!("{alias} {}", entry.alias_search);
             }
             if let Some(UiAction::Effect { action: EffectAction::Insert { effect } }) = &entry.action
                 && let Some(filter) = self.effect_catalog.get(effect)
@@ -1030,7 +1037,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         l.text(MessageId::COMMANDS_UNDO_COLOR_REORDER).to_string()
                     }
                     ;
-                    e.descriptor.category = l.text(MessageId::COMMANDS_PALETTE).to_string();
+                    e.descriptor.location = l.text(MessageId::COMMANDS_PALETTE).to_string();
                     e.descriptor.description = if redo {
                         l.text(MessageId::COMMANDS_REAPPLY_THE_LAST_UNDONE_COLOR_REORDER_IN_THIS_PALETTE).to_string()
                     } else {
@@ -1052,7 +1059,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ] {
                 if let Some(e) = entries.iter_mut().find(|e| e.descriptor.id == id) {
                     e.descriptor.label = label.clone();
-                    e.descriptor.category = l.text(MessageId::COMMANDS_TEXT_EDITING).to_string();
+                    e.descriptor.location = l.text(MessageId::COMMANDS_TEXT_EDITING).to_string();
                     e.descriptor.enabled = false;
                     e.descriptor.disabled_reason =
                         Some(l.text(MessageId::COMMANDS_CLOSE_COMMAND_SEARCH_TO_UNDO_OR_REDO_IN_THE_TEXT_FIELD).to_string());
@@ -1060,7 +1067,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
         }
-        for entry in &mut entries { entry.label_search = crate::search::normalize(&entry.descriptor.label); }
+        for entry in &mut entries {
+            entry.label_search = crate::search::normalize(&entry.descriptor.label);
+            if entry.label_search.contains(&crate::search::normalize(&entry.descriptor.location)) {
+                entry.descriptor.location.clear();
+            }
+        }
         entries
     }
 
@@ -1415,9 +1427,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.command_search.entries = self.catalog_entries();
         let view = self.state.command_search.as_mut().unwrap();
         let descriptor = |id: &str| self.command_search.entries.iter().find(|entry| entry.descriptor.id == id).map(|entry| entry.descriptor.clone());
-        let selected = view.results.get(view.selected).map(|entry| entry.id.clone());
+        let target = view.target().map(|entry| entry.id.clone());
         view.results = view.results.iter().filter_map(|entry| descriptor(&entry.id)).collect();
-        view.selected = selected.and_then(|id| view.results.iter().position(|entry| entry.id == id)).unwrap_or(0);
+        view.selected = target.and_then(|id| view.results.iter().position(|entry| entry.id == id));
         if let Some(parameter) = &mut view.parameter
             && let Some(mut current) = descriptor(&parameter.id) {
             current.parameter = parameter.parameter.clone();
@@ -1433,7 +1445,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         view.refresh_detail();
     }
 
-    pub(super) fn open_command_search(&mut self) -> Result<u32, String> {
+    pub(super) fn toggle_command_search(&mut self) -> Result<u32, String> {
+        if self.close_command_search() { return Ok(0); }
         self.require_idle()?;
         let closed = if self.phone_layout().is_some() {
             self.close_phone_sheets_except(Some(crate::PhoneSheetKind::CommandSearch))
@@ -1449,48 +1462,58 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(closed)
     }
 
-    fn search_commands(&mut self, query: String) {
+    fn close_command_search(&mut self) -> bool {
+        self.command_search.entries.clear();
+        self.state.command_search.take().is_some()
+    }
+
+    fn highlight_result(&mut self, index: usize) {
         self.command_search.error_copy = None;
-        let terms = crate::search::normalize(&query);
+        let view = self.state.command_search.as_mut().unwrap();
+        view.selected = Some(index);
+        view.error = None;
+    }
+
+    fn fail_result(&mut self, index: Option<usize>, error: String) {
+        let view = self.state.command_search.as_mut().unwrap();
+        view.selected = index.or(view.selected);
+        view.error = Some(error);
+    }
+
+    fn opening_results(&self) -> Vec<CommandDescriptor> {
+        let usable = |id: &str| {
+            let entry = self.command_search.entries.iter().find(|entry| entry.descriptor.id == id)?;
+            (entry.action.is_some() && entry.descriptor.enabled).then(|| entry.descriptor.clone())
+        };
+        let recent: Vec<_> = self.command_search.recent.iter().filter_map(|id| usable(id)).collect();
+        if !recent.is_empty() { return recent; }
+        ["command.undo", "command.fit_canvas", "command.save_document", "command.settings", "command.keyboard_shortcuts"]
+            .into_iter().filter_map(usable).collect()
+    }
+
+    fn matching_results(&self, terms: &str) -> Vec<CommandDescriptor> {
         let brush_query = crate::search::normalize(&CommandId::DrawingBrush.localized_label(self.localization()));
         let brush_category_query = crate::search::normalize(&self.localization().text(MessageId::COMMANDS_BRUSHES));
+        let brushes_hidden = matches!(terms, "brush" | "brushes") || terms == brush_query || terms == brush_category_query;
         let mut matches: Vec<_> = self
             .command_search
             .entries
             .iter()
+            .filter(|entry| entry.action.is_some() && entry.descriptor.id != "command.search_commands"
+                && !(brushes_hidden && entry.category == EntryCategory::Brushes))
             .filter_map(|entry| {
-                let d = &entry.descriptor;
-                if entry.action.is_none() || d.id == "command.search_commands" {
-                    return None;
-                }
-                if entry.category == EntryCategory::Brushes && (matches!(terms.trim(), "brush" | "brushes") || terms.trim() == brush_query || terms.trim() == brush_category_query) {
-                    return None;
-                }
-                let score = if terms.trim().is_empty() {
-                    if !d.enabled {
-                        return None;
-                    }
-                    if let Some(i) = self.command_search.recent.iter().position(|id| id == &d.id) {
-                        1000 - i as i32
-                    } else {
-                        match d.id.as_str() {
-                            "command.undo" => 100,
-                            "command.fit_canvas" => 99,
-                            "command.save_document" => 98,
-                            "command.settings" => 97,
-                            "command.keyboard_shortcuts" => 96,
-                            _ => return None,
-                        }
-                    }
-                } else {
-                    search_score(&terms, &entry.label_search, &entry.search)
-                        .into_iter().chain(search_score(&terms, &entry.canonical_search, &entry.search)).max()?
-                };
-                Some((score, d))
+                let (kind, score) = [&entry.label_search, &entry.canonical_search, &entry.alias_search].into_iter()
+                    .filter_map(|name| search_match(terms, name, &entry.search)).max()?;
+                Some((kind, score, &entry.descriptor))
             })
             .collect();
-        matches.sort_by(|(a, ad), (b, bd)| {
-            b.cmp(a)
+        if matches.iter().any(|(kind, ..)| *kind != MatchKind::Loose) {
+            matches.retain(|(kind, ..)| *kind != MatchKind::Loose);
+        }
+        matches.sort_by(|(a_kind, a_score, ad), (b_kind, b_score, bd)| {
+            b_kind.cmp(a_kind)
+                .then_with(|| bd.enabled.cmp(&ad.enabled))
+                .then_with(|| b_score.cmp(a_score))
                 .then_with(|| {
                     bd.id
                         .starts_with("command.")
@@ -1499,15 +1522,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .then_with(|| ad.label.cmp(&bd.label))
                 .then_with(|| ad.id.cmp(&bd.id))
         });
-        let limit = if terms.trim().is_empty() { 5 } else { COMMAND_SEARCH_RESULT_LIMIT };
+        matches.into_iter().take(COMMAND_SEARCH_RESULT_LIMIT).map(|(.., d)| d.clone()).collect()
+    }
+
+    fn search_commands(&mut self, query: String) {
+        self.command_search.error_copy = None;
+        let terms = crate::search::normalize(&query);
+        let terms = terms.trim();
+        let results = if terms.is_empty() { self.opening_results() } else { self.matching_results(terms) };
         if let Some(view) = &mut self.state.command_search {
-            view.results = matches
-                .into_iter()
-                .take(limit)
-                .map(|(_, d)| d.clone())
-                .collect();
+            view.selected = (!terms.is_empty() && !results.is_empty()).then_some(0);
+            view.results = results;
             view.query = query;
-            view.selected = 0;
             view.error = None;
             view.parameter = None;
             view.refresh_detail();
@@ -1577,8 +1603,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(self.changed(0, false));
         }
         if matches!(action, A::Close) {
-            self.state.command_search = None;
-            self.command_search.entries.clear();
+            self.close_command_search();
             return Ok(self.changed(regions::COMMAND_SEARCH, false));
         }
         if self.state.command_search.is_none() {
@@ -1609,9 +1634,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.search_commands(text.chars().take(256).collect());
                 }
                 let view = self.state.command_search.as_ref().unwrap();
-                if let Some(selected) = view.results.get(view.selected).filter(|_| !search_only) {
+                if let Some(target) = view.target().filter(|_| !search_only) {
                     return self.command_search_action(A::Execute {
-                        id: selected.id.clone(),
+                        id: target.id.clone(),
                         value: None,
                     });
                 }
@@ -1619,29 +1644,26 @@ impl<R: CanvasRenderer> UiSession<R> {
             A::Query { text } => {
                 // Native text changes can arrive before a serial host paints
                 // the parameter step. Only Back can return to result search.
-                if self
-                    .state
-                    .command_search
-                    .as_ref()
-                    .unwrap()
-                    .parameter
-                    .is_none()
-                {
+                let view = self.state.command_search.as_mut().unwrap();
+                if view.parameter.is_none() {
                     self.search_commands(text.chars().take(256).collect());
+                } else {
+                    self.command_search.error_copy = None;
+                    view.error = None;
                 }
             }
             A::Move { delta } => {
-                let view = self.state.command_search.as_mut().unwrap();
-                if !view.results.is_empty() {
-                    view.selected = (view.selected as i64 + delta as i64)
-                        .rem_euclid(view.results.len() as i64)
-                        as usize;
+                let view = self.state.command_search.as_ref().unwrap();
+                let count = view.results.len() as i64;
+                if count > 0 {
+                    let from = view.selected.map_or(if delta > 0 { -1 } else { 0 }, |index| index as i64);
+                    self.highlight_result((from + delta as i64).rem_euclid(count) as usize);
                 }
             }
             A::Select { id } => {
-                let view = self.state.command_search.as_mut().unwrap();
-                if let Some(i) = view.results.iter().position(|d| d.id == id) {
-                    view.selected = i;
+                let view = self.state.command_search.as_ref().unwrap();
+                if let Some(index) = view.results.iter().position(|d| d.id == id) {
+                    self.highlight_result(index);
                 }
             }
             A::Back => {
@@ -1662,7 +1684,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .or_else(|| view.results.iter().find(|d| d.id == id))
                     .cloned()
                     .ok_or(l.text(MessageId::COMMANDS_CHOOSE_A_CURRENT_SEARCH_RESULT).to_string())?;
-                if descriptor.parameter.is_some() && value.is_none() {
+                let index = view.results.iter().position(|d| d.id == id);
+                if descriptor.parameter.is_some() && descriptor.enabled && value.is_none() {
+                    if let Some(index) = index { self.highlight_result(index); }
                     self.state.command_search.as_mut().unwrap().parameter = Some(descriptor);
                 } else {
                     match self.resolve_catalog_action(&id, value).map(|action| self.resolve_cycle_tool(action)) {
@@ -1683,13 +1707,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 }
                                 Err(error) => {
                                     self.state.command_search = previous;
-                                    self.state.command_search.as_mut().unwrap().error = Some(error);
+                                    self.fail_result(index, error);
                                 }
                             }
                         }
-                        Err(error) => {
-                            self.state.command_search.as_mut().unwrap().error = Some(error);
-                        }
+                        Err(error) => self.fail_result(index, error),
                     }
                 }
             }
@@ -1761,27 +1783,36 @@ fn layer_error(error: layer_core::DocumentError, l: &Localizer) -> Arc<str> {
     }
 }
 
-/// Exact labels, prefixes, word matches, then ordered fuzzy characters. Work is
-/// bounded by a small cached catalog and a capped query; no I/O or debounce.
-fn search_score(query: &str, label: &str, text: &str) -> Option<i32> {
-    if label.trim_end_matches('…') == query.trim() { return Some(10000); }
-    if label.starts_with(query) { return Some(8000 - label.chars().count() as i32); }
-    let mut score = 0;
-    for term in query.split_whitespace() {
-        if let Some(byte) = text.find(term) {
-            let position = text[..byte].chars().count();
-            score += 400 - position.min(200) as i32;
-        } else {
-            let mut rest = label.chars();
-            let mut distance = 0;
-            for character in term.chars() {
-                distance += rest.by_ref().position(|candidate| candidate == character)?;
-            }
-            if distance > term.chars().count() * 3 { return None; }
-            score += 100 - distance.min(99) as i32;
-        }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchKind { Loose, Text, Name, Exact }
+
+/// Work is bounded by a small cached catalog and a capped query; no I/O or
+/// debounce.
+fn search_match(query: &str, label: &str, text: &str) -> Option<(MatchKind, i32)> {
+    if label.trim_end_matches('…') == query { return Some((MatchKind::Exact, 0)); }
+    let terms = || query.split_whitespace();
+    let edge = |character: Option<char>| character.is_none_or(|character| !character.is_alphanumeric());
+    let in_name = |whole: bool| terms().all(|term| label.match_indices(term).any(|(start, _)| {
+        edge(label[..start].chars().next_back()) && (!whole || edge(label[start + term.len()..].chars().next()))
+    }));
+    if in_name(false) {
+        let length = label.chars().count() as i32;
+        return Some((MatchKind::Name, i32::from(in_name(true)) * 2000 + i32::from(label.starts_with(query)) * 1000 - length));
     }
-    Some(score)
+    if let Some(position) = terms().map(|term| text.find(term)).sum::<Option<usize>>() {
+        return Some((MatchKind::Text, -(position as i32)));
+    }
+    terms().map(|term| {
+        if text.contains(term) { return Some(0); }
+        label.split(|character: char| !character.is_alphanumeric()).filter_map(|word| skipped_letters(term, word)).min()
+    }).sum::<Option<i32>>().map(|skipped| (MatchKind::Loose, -skipped))
+}
+
+fn skipped_letters(term: &str, word: &str) -> Option<i32> {
+    let mut rest = word.chars().peekable();
+    if rest.peek() != term.chars().next().as_ref() { return None; }
+    let skipped = term.chars().map(|letter| rest.position(|candidate| candidate == letter)).sum::<Option<usize>>()?;
+    (skipped <= term.chars().count()).then_some(skipped as i32)
 }
 
 fn command_text(l: &Localizer, id: MessageId, values: &[(&str, String)]) -> String {
@@ -1792,13 +1823,24 @@ fn command_text(l: &Localizer, id: MessageId, values: &[(&str, String)]) -> Stri
 
 #[cfg(test)]
 mod scoring_tests {
-    use super::search_score;
+    use super::{MatchKind, search_match};
     #[test]
-    fn fuzzy_distance_counts_characters_across_scripts() {
-        assert_eq!(search_score("ad", "abcd", ""), search_score("一四", "一二三四", ""));
-        assert_eq!(search_score("a", "abcd", ""), search_score("一", "一二三四", ""));
-        assert_eq!(search_score("ab", "a1234567b", ""), None);
-        assert_eq!(search_score("一二", "一三四五六七八九二", ""), None);
+    fn loose_letters_count_characters_across_scripts() {
+        assert_eq!(search_match("ad", "abcd", ""), search_match("一四", "一二三四", ""));
+        assert_eq!(search_match("a", "abcd", ""), search_match("一", "一二三四", ""));
+        assert_eq!(search_match("ab", "a1234567b", ""), None);
+        assert_eq!(search_match("一二", "一三四五六七八九二", ""), None);
+    }
+
+    #[test]
+    fn a_match_is_the_name_then_its_words_then_other_text_then_close_letters() {
+        let kind = |query, label, text| search_match(query, label, text).map(|(kind, _)| kind);
+        assert_eq!(kind("brush size", "brush size…", "brush size…"), Some(MatchKind::Exact));
+        assert_eq!(kind("size br", "brush size…", "brush size…"), Some(MatchKind::Name));
+        assert_eq!(kind("ink", "shrink selection…", "shrink selection… select"), Some(MatchKind::Text));
+        assert_eq!(kind("erasr", "hard eraser", "hard eraser brushes"), Some(MatchKind::Loose));
+        assert_eq!(kind("erasr", "decrease brush size", "decrease brush size tool settings"), None);
+        assert!(search_match("paste", "paste in place", "") > search_match("paste", "pastel block", ""));
     }
 }
 
@@ -1858,12 +1900,12 @@ mod localization_tests {
         session.command_search_action(CommandSearchAction::Execute { id: entry.id.clone(), value: Some("１２＋".into()) }).unwrap();
         session.command_search.recent = vec!["command.fit_canvas".into()];
         let before = session.state.command_search.clone().unwrap();
-        let selected = before.results[before.selected].id.clone();
+        let selected = before.target().unwrap().id.clone();
         let epoch = session.command_search.epoch;
         assert!(session.set_localization(Localizer::shared(UiLanguage::Japanese)));
         let after = session.state.command_search.as_ref().unwrap();
         assert_eq!(after.query, before.query);
-        assert_eq!(after.results[after.selected].id, selected);
+        assert_eq!(after.target().unwrap().id, selected);
         assert_ne!(after.parameter.as_ref().unwrap().label, before.parameter.as_ref().unwrap().label);
         assert_eq!(after.parameter.as_ref().unwrap().parameter.as_ref().unwrap().text, before.parameter.as_ref().unwrap().parameter.as_ref().unwrap().text);
         assert_ne!(after.error, before.error);

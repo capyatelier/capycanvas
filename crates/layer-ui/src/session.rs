@@ -6936,7 +6936,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         match command {
             CommandId::SearchCommands => {
-                let closed = self.open_command_search()?;
+                let closed = self.toggle_command_search()?;
                 Ok((COMMAND_SEARCH | closed, false))
             }
             CommandId::QuickMask | CommandId::ReturnToArtwork | CommandId::NewSelectionLayer | CommandId::SaveSelectionLayer | CommandId::Reselect | CommandId::SelectionOutline | CommandId::MaskOverlay | CommandId::MaskOverlayProtected | CommandId::ResetMaskColors | CommandId::SwapMaskColors | CommandId::FillSelectionMask | CommandId::ClearSelectionMask

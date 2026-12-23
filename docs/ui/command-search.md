@@ -56,23 +56,29 @@ reservation rules filter out Primary+Shift+P on Web.
 
 The shared search model owns ranking, eight-result limits, five recent choices,
 selection, disabled reasons and numeric entry. Hosts own text/IME, focus,
-accessibility, popup capture and animation. A result contains its name, one
-effective shortcut and optional checked state. `CommandSearchView::detail` is
-the complete footer line; the ctk app shows it verbatim. It holds the error or
-unavailable reason when there is one. Otherwise it holds the selected command's
-concise behavior or scope description, falling back to its menu location.
-Numeric entries show their name, current value and hard input range, formatted
-by the shared numeric schema. The footer never repeats basic keyboard
-navigation.
+accessibility, popup capture and animation. A result contains its name, its
+menu path or brush set unless the name already says it, one effective shortcut
+and an optional checked state. An empty query lists recent commands, or a few
+starters when there are none, with nothing highlighted, so Return does nothing
+until an arrow key picks a row. Typing highlights the best match: an exact name,
+then names and aliases with words starting with every search word, then names
+and locations containing them, with usable commands first in each group. Close
+spellings appear only when nothing else matches.
 
-The floating bar uses the Medium tile drawer grid (`DrawerScale::dialog()`):
-39px corners, 12px padding, and a search field and result rows 54px tall with
-27px corners and 6px gaps; the selected row is a fill without an outline and the
+`CommandSearchView::detail` is the complete footer text; the ctk app shows it
+verbatim. It holds the error, the reason the highlighted command is unavailable,
+or the name, current value and input range during numeric entry. Otherwise the
+bar has no footer. Clicking an unavailable result highlights it, which shows its
+reason. The search shortcut also closes the bar.
+
+The floating bar uses the Small tile drawer grid (`DrawerScale::ONE`): 26px
+corners, 8px padding, and a search field and result rows 36px tall with 18px
+corners and 4px gaps; the selected row is a fill without an outline and the
 close button fills the field row's end square.
 `CommandSearchStyle` carries the placement rule: the bar opens one-fifth down
 the visible workspace, clamped to 48–192px
 (`CommandSearchStyle::top`), anchored independently of the result count. When
-eight results would not fit below that top with 12px to spare, the floating bar
+eight results would not fit below that top with 8px to spare, the floating bar
 opens higher, down to 48px. Results that still do not fit scroll under the
 wheel or a finger, and the arrow keys scroll the selected result into view. Web
 and Android apply it to the height left visible by the on-screen keyboard;

@@ -1196,7 +1196,10 @@ impl CtkApp for CapyCtkApp {
                         outcome.push_action(CapyAction(OwnerMsg::DrawingTabOrderHistory { redo }));
                         outcome.consumed = true;
                     } else {
-                        if !self.owner_keys.iter().any(|held| held.keysym == key.keysym) { self.owner_keys.push(key.clone()); }
+                        if !self.owner_keys.iter().any(|held| held.keysym == key.keysym) {
+                            if phase == ctk::KeyPhase::Repeat { return outcome; }
+                            self.owner_keys.push(key.clone());
+                        }
                         if let ctk::KeyPhase::Down(repeat) = phase { self.owner_repeat = repeat.map(|repeat| ctk::HeldKey::new(&key, Some(repeat), now_ns)); }
                         outcome.push_action(CapyAction(OwnerMsg::Key { key, pressed: true, input_ns, divider: self.host.focused_divider() }));
                     }
@@ -2571,6 +2574,8 @@ mod tests {
         assert_eq!(owner_keys(AppInput::TimerTick { now_ns: 540_000_000 }), [true], "then at the repeat rate");
         assert_eq!(owner_keys(AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(key.keysym)), input_ns: 0, now_ns: 550_000_000 }), [false]);
         assert_eq!(owner_keys(AppInput::TimerTick { now_ns: 600_000_000 }), [] as [bool; 0]);
+        let repeat = AppInput::Key { key: ctk::KeyEvent::Press { key, phase: ctk::KeyPhase::Repeat }, input_ns: 0, now_ns: 700_000_000 };
+        assert_eq!(owner_keys(repeat), [] as [bool; 0], "a repeat of a press the window already used starts nothing on the canvas");
     }
 
     #[test]

@@ -4,7 +4,7 @@ use ctk::widget::TextFieldKind;
 use ctk_scene::{Color, ShapeKind};
 use layer_ui::{LEGACY_CSS_CORNER_FIT, UI_TEXT_PX};
 
-use super::{Ctx, Have, OWNER_BUBBLE_GLASS, OWNER_DIALOG_RADIUS, OWNER_MENU_GLASS, OWNER_SQUIRCLE, OWNER_SWITCHER, Row, c, eff, n, s};
+use super::{Ctx, Have, OWNER_BUBBLE_GLASS, OWNER_COMMAND_GRID, OWNER_DIALOG_RADIUS, OWNER_MENU_GLASS, OWNER_SQUIRCLE, OWNER_SWITCHER, Row, c, eff, n, s};
 use crate::theme::{CapyButton, CapyCheckbox, CapyDialog, CapyMenu, CapySegmented, CapySurface, CapyTabBar, CapyTextInput, CapyToggle};
 
 const REST: Interaction = Interaction::NONE;
@@ -15,7 +15,7 @@ const DIS: Interaction = Interaction::DISABLED;
 const FOCUS: Interaction = Interaction::FOCUSED;
 
 pub(super) const PINNED: &[(&str, usize)] = &[];
-pub(super) const PINNED_DELIBERATE: &[(&str, usize)] = &[("brushsettings", 1), ("bubble", 1), ("button", 2), ("dialog", 5), ("form", 3), ("layout", 3), ("menu", 6), ("surface", 4)];
+pub(super) const PINNED_DELIBERATE: &[(&str, usize)] = &[("brushsettings", 1), ("bubble", 1), ("button", 2), ("dialog", 5), ("form", 3), ("layout", 4), ("menu", 6), ("surface", 4)];
 
 fn btn(d: &Ctx, class: CapyButton, state: Interaction) -> ButtonStyle {
     d.theme.button_style(class, SurfaceTone::Opaque, state)
@@ -308,7 +308,7 @@ fn popups() -> Vec<Row> {
         row!("dialog.modal.shadow.near.alpha", "floating-sheet > sheet box-shadow 0 0 5px 2px RGB(0 0 6/10%)", |_d| n(0.10), |d| n(d.theme.dialog_style(CapyDialog::Modal, SurfaceTone::Opaque, REST).shadows[1].color.0[3])),
         row!("dialog.modal.highlight", "floating-sheet > sheet outline 1px var(--line-highlight)", |d| c(d.glass(d.pal.lines.settings.highlight)), |d| c(d.theme.dialog_style(CapyDialog::Modal, SurfaceTone::Opaque, REST).highlight)),
         row!("dialog.search.fill", "window.glass .command-bar background-color var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), |d| c(d.theme.dialog_style(CapyDialog::Search, SurfaceTone::Opaque, REST).surface_fill)),
-        deliberate!("dialog.search.radius", ".command-bar border-radius var(--command-radius)", |_d| n(12.0), OWNER_DIALOG_RADIUS, |d| n(d.theme.dialog_style(CapyDialog::Search, SurfaceTone::Opaque, REST).radius)),
+        deliberate!("dialog.search.radius", ".command-bar border-radius var(--command-radius)", |_d| n(12.0), OWNER_COMMAND_GRID, |d| n(d.theme.for_drawer(Some(layer_ui::DrawerScale::ONE)).dialog_style(CapyDialog::Search, SurfaceTone::Opaque, REST).radius)),
         row!("dialog.search.border", ".command-bar box-shadow 0 0 0 1px var(--line-popover-border)", |d| c(d.glass(d.pal.lines.popover_border)), |d| c(d.theme.dialog_style(CapyDialog::Search, SurfaceTone::Opaque, REST).surface_border.color)),
     ]
 }

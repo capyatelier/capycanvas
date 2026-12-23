@@ -6798,9 +6798,93 @@ fn command_search_opens_with_the_primary_modifier_of_the_keyboard_while_focus_is
         for (key, shift) in [('k', false), ('p', true)] {
             let primary = KeyModifiers { shift, ..KeyModifiers::press_primary(primary_modifier) };
             assert!(h.key(u32::from(key), "", other_modifier(primary_modifier, shift)).ui_actions().next().is_none(), "{platform:?} {key}");
-            assert!(h.key(u32::from(key), "", primary).ui_actions().eq([&UiAction::Invoke { command: CommandId::SearchCommands }]), "{platform:?} {key}");
+            let opens = h.key(u32::from(key), "", primary).ui_actions().eq([&UiAction::Invoke { command: CommandId::SearchCommands }]);
+            assert_eq!(opens, key == 'k' || !platform.web(), "{platform:?} {key}: a browser keeps its own print shortcut");
         }
     }
+}
+
+#[test]
+fn the_search_shortcut_closes_the_bar_once_per_press_and_a_plain_key_still_types() {
+    let toggle = UiAction::Invoke { command: CommandId::SearchCommands };
+    for (platform, primary_modifier) in keyboards() {
+        let mut h = A11yHarness::on(platform);
+        let primary = KeyModifiers::press_primary(primary_modifier);
+        let press = |h: &mut A11yHarness, key: char, utf8: &str, modifiers, phase| {
+            let t = h.tick();
+            h.host.key_press(&KeyPress { keysym: u32::from(key), utf8: utf8.into(), modifiers }, phase, t)
+        };
+        let down = ctk::KeyPhase::Down(None);
+        let opened = press(&mut h, 'k', "", primary, down);
+        h.sync(opened.into_ui_actions());
+        let held = press(&mut h, 'k', "", primary, ctk::KeyPhase::Repeat);
+        assert!(held.consumed && held.ui_actions().next().is_none(), "{platform:?}: holding the shortcut keeps the bar open");
+        let closed = press(&mut h, 'k', "", primary, down);
+        assert!(closed.ui_actions().eq([&toggle]), "{platform:?}");
+        h.sync(closed.into_ui_actions());
+        assert!(h.snap.command_search.is_none());
+        assert!(press(&mut h, 'k', "", primary, ctk::KeyPhase::Repeat).ui_actions().next().is_none(), "{platform:?}: holding it does not reopen the bar");
+
+        let mut settings = (*h.snap.settings).clone();
+        settings.settings.shortcuts.insert(CommandId::SearchCommands.shortcut_id(), ["j", "/"].map(|key| layer_ui::KeyChord::new(key, layer_ui::Modifiers { command: key == "j", ..Default::default() })).to_vec());
+        h.sync([toggle.clone()]);
+        let mut rebound = (*h.snap).clone();
+        rebound.settings = Arc::new(settings);
+        h.with_snapshot(Arc::new(rebound));
+        assert!(press(&mut h, 'k', "", primary, down).ui_actions().next().is_none(), "{platform:?}: only the chosen shortcut closes the bar");
+        assert!(press(&mut h, 'j', "", primary, down).ui_actions().eq([&toggle]), "{platform:?}");
+        let typed = press(&mut h, '/', "/", KeyModifiers::default(), down);
+        assert!(typed.ui_actions().eq([&UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text: "/".into() } }]), "{platform:?}: a plain key types");
+    }
+}
+
+#[test]
+fn command_bar_rows_show_the_pointer_run_on_click_and_explain_themselves_when_dimmed() {
+    use layer_ui::CommandSearchAction as S;
+    let mut h = A11yHarness::windows();
+    h.sync([UiAction::Invoke { command: CommandId::SearchCommands }, UiAction::CommandSearch { action: S::Query { text: "undo".into() } }]);
+    h.time_ns += dialog_spring_ns(true);
+    let _ = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
+    let node = |id: &str| crate::overlays::OverlayPart::CommandSearchResult(id.into()).node().unwrap();
+    let centre = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    let announced = |h: &A11yHarness| h.tree().by_id("command-announcement").map(|(_, node)| (node.live(), node.value().unwrap_or_default().to_owned()));
+    let polite = |text: &str| Some((Some(accesskit::Live::Polite), text.to_owned()));
+    assert_eq!(announced(&h), polite("Undo. Nothing to undo"));
+
+    h.sync([UiAction::CommandSearch { action: S::Query { text: "fit".into() } }]);
+    let search = h.snap.command_search.as_ref().as_ref().unwrap().clone();
+    let (target, other) = (search.target().unwrap(), search.results.iter().rev().find(|row| row.enabled).unwrap());
+    assert_ne!(target.id, other.id);
+    assert_eq!(announced(&h), polite(&target.label));
+    let row = node_bounds(&h.host, node(&other.id));
+    let fill = |h: &mut A11yHarness| {
+        h.time_ns += 1_000_000_000;
+        let scene = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns).scene;
+        find_quad_at(&scene, row).map(|(fill, _)| fill[3])
+    };
+    assert_eq!(fill(&mut h), None);
+    let t = h.tick();
+    assert!(h.host.pointer_hover(Some(centre(row)), t).ui_actions().next().is_none(), "the pointer never moves the keyboard highlight");
+    let hovered = fill(&mut h).expect("a row under the pointer is tinted");
+    assert!(h.pointer(ContactPhase::Down, centre(row)).ui_actions().next().is_none());
+    assert!(fill(&mut h).expect("a pressed row is tinted") > hovered);
+    assert!(h.pointer(ContactPhase::Up, centre(row)).ui_actions().eq([&UiAction::CommandSearch { action: S::Execute { id: other.id.clone(), value: None } }]));
+
+    h.sync([UiAction::CommandSearch { action: S::Query { text: "undo".into() } }]);
+    let row = node_bounds(&h.host, node("command.undo"));
+    let t = h.tick();
+    let clicked = h.host.pointer_click(centre(row), h.viewport, t);
+    assert!(clicked.ui_actions().eq([&UiAction::CommandSearch { action: S::Select { id: "command.undo".into() } }]), "a dimmed row explains itself");
+
+    let input = h.host.target_rect(TargetQuery::CommandSearch).unwrap();
+    let clear_at = [input.max_x() - 14.0, input.y + input.height * 0.5];
+    assert!(h.pointer(ContactPhase::Down, clear_at).ui_actions().next().is_none());
+    let clear = h.pointer(ContactPhase::Up, clear_at);
+    assert!(clear.ui_actions().eq([&UiAction::CommandSearch { action: S::Query { text: String::new() } }]), "the clear button resets the results with the text");
+    h.sync(clear.into_ui_actions());
+    assert_eq!(announced(&h), None);
+    h.sync([UiAction::CommandSearch { action: S::Query { text: "qqqzzz".into() } }]);
+    assert_eq!(announced(&h), polite(h.snap.settings.localization.text(layer_ui::MessageId::NATIVE_SEARCH_NO_MATCHES).as_ref()));
 }
 
 #[test]
@@ -13325,7 +13409,7 @@ fn pen_response_windows_and_the_command_bar_are_glass_in_both_themes() {
 }
 
 #[test]
-fn floating_dialogs_take_the_medium_drawer_corner_and_grid() {
+fn floating_dialogs_take_the_corner_and_grid_of_their_drawer_size() {
     use crate::brush_settings::BrushItem as B;
     use crate::calibration::CalibrationItem;
     use crate::dialogs::DialogItem;
@@ -13355,7 +13439,8 @@ fn floating_dialogs_take_the_medium_drawer_corner_and_grid() {
             }
             _ => None,
         }).collect();
-        assert!(corners.contains(&medium.corner_radius()), "{command:?} window {rect:?} corners {corners:?}");
+        let grid = if command == CommandId::SearchCommands { layer_ui::DrawerScale::ONE } else { medium };
+        assert!(corners.contains(&grid.corner_radius()), "{command:?} window {rect:?} corners {corners:?}");
         match command {
             CommandId::EditBrush => {
                 assert_eq!(rect.width, medium.brush_drawer_width());
@@ -13367,8 +13452,8 @@ fn floating_dialogs_take_the_medium_drawer_corner_and_grid() {
             }
             CommandId::SearchCommands => {
                 let (field, close) = (node_bounds(&host, COMMAND_SEARCH_NODE_ID), node_bounds(&host, COMMAND_SEARCH_CLOSE_NODE_ID));
-                assert_eq!((field.y - rect.y, field.height), (medium.padding(), medium.row_height()));
-                assert_eq!([close.width, close.height, rect.max_x() - close.max_x()], [medium.row_height(), medium.row_height(), medium.padding()]);
+                assert_eq!((field.y - rect.y, field.height), (grid.padding(), grid.row_height()));
+                assert_eq!([close.width, close.height, rect.max_x() - close.max_x()], [grid.row_height(), grid.row_height(), grid.padding()]);
             }
             _ => {}
         }
@@ -13416,11 +13501,11 @@ fn pen_pressure_shares_the_brush_editor_header_and_padding_on_each_window_grid()
 }
 
 #[test]
-fn a_short_window_opens_the_command_bar_higher_so_every_result_is_reachable() {
+fn every_command_result_fits_a_desktop_window_and_scrolls_into_reach_on_a_phone() {
     use layer_ui::CommandSearchAction;
-    use layer_ui_kit::components::header::ids::COMMAND_BAR_NODE_ID;
+    use layer_ui_kit::components::header::ids::{COMMAND_BAR_NODE_ID, COMMAND_RESULTS_NODE_ID};
     const MS: u64 = 1_000_000;
-    for (viewport, scrolls) in [([1280.0, 720.0], false), ([1024.0, 600.0], true), ([560.0, 500.0], true), ([560.0, 480.0], true)] {
+    for (viewport, scrolls) in [([1280.0, 720.0], false), ([1024.0, 600.0], false), ([560.0, 480.0], false), ([560.0, 400.0], true), ([844.0, 390.0], true)] {
         let mut session = test_session();
         session.set_viewport(viewport, [viewport[0] as u32, viewport[1] as u32]).unwrap();
         session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
@@ -13438,30 +13523,22 @@ fn a_short_window_opens_the_command_bar_higher_so_every_result_is_reachable() {
         for now in [MS, 600 * MS, 1200 * MS, 1800 * MS] { actions = publish(&mut host, &mut session, &mut snap, actions, now).actions; }
         let search = snap.command_search.as_ref().as_ref().expect("the command bar is open").clone();
         assert_eq!(search.results.len(), layer_ui::COMMAND_SEARCH_RESULT_LIMIT);
-        assert!(!search.detail.is_empty(), "the bar shows the selected command's description");
-        let bar = node_bounds(&host, COMMAND_BAR_NODE_ID);
-        assert!(bar.max_y() <= viewport[1] - medium_tile_drawer().padding(), "{viewport:?}: {bar:?}");
         let node = |index: usize| crate::overlays::OverlayPart::CommandSearchResult(search.results[index].id.clone()).node().unwrap();
         let full = node_bounds(&host, node(0)).height;
         let shown = |host: &WorkspaceHost, index: usize| {
-            let bar = node_bounds(host, COMMAND_BAR_NODE_ID);
+            let results = node_bounds(host, COMMAND_RESULTS_NODE_ID);
             host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == node(index)).and_then(|(_, n)| n.bounds())
                 .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
-                .filter(|b| b.height >= full - 0.5 && b.y >= bar.y && b.max_y() <= bar.max_y())
+                .filter(|b| b.height >= full - 0.5 && b.y >= results.y - 0.5 && b.max_y() <= results.max_y() + 0.5)
         };
         let last = search.results.len() - 1;
         let runs_last = |actions: &[UiAction]| actions.iter().any(|action| matches!(action,
             UiAction::CommandSearch { action: CommandSearchAction::Execute { id, .. } } if *id == search.results[last].id));
         let centre = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
         if !scrolls {
+            let bar = node_bounds(&host, COMMAND_BAR_NODE_ID);
+            assert!(bar.max_y() <= viewport[1] - layer_ui::DrawerScale::ONE.padding(), "{viewport:?}: {bar:?}");
             assert!((0..=last).all(|index| shown(&host, index).is_some()), "{viewport:?}: all eight results fit");
-            let up = vec![UiAction::CommandSearch { action: CommandSearchAction::Move { delta: -1 } }];
-            let _ = publish(&mut host, &mut session, &mut snap, up, 1900 * MS);
-            session.set_viewport([560.0, 500.0], [560, 500]).unwrap();
-            snap = snap_from(&mut session, Some(&snap), 2000 * MS);
-            host.update_snapshot(snap.clone(), 2000 * MS);
-            let _ = host.build_scene([560.0, 500.0], 1.0, Some(false), 2000 * MS);
-            assert!(shown(&host, last).is_some(), "shrinking the window keeps the selected last result in view");
             continue;
         }
         assert!(shown(&host, last).is_none(), "{viewport:?}: the last result starts below the bar's results");
@@ -13474,7 +13551,7 @@ fn a_short_window_opens_the_command_bar_higher_so_every_result_is_reachable() {
             let pressed = key(&mut host, ctk::text_edit::KEYSYM_DOWN, "", now).into_ui_actions().collect();
             let _ = publish(&mut host, &mut session, &mut snap, pressed, now + MS);
         }
-        assert_eq!(snap.command_search.as_ref().as_ref().unwrap().selected, last);
+        assert_eq!(snap.command_search.as_ref().as_ref().unwrap().selected, Some(last));
         assert!(shown(&host, last).is_some(), "{viewport:?}: the arrow keys scroll the selected result into the bar");
         assert!(shown(&host, 0).is_none(), "{viewport:?}: the first result scrolls out above");
 
@@ -13501,8 +13578,14 @@ fn a_short_window_opens_the_command_bar_higher_so_every_result_is_reachable() {
             UiAction::CommandSearch { action: CommandSearchAction::Move { delta: -1 } },
         ];
         let _ = publish(&mut host, &mut session, &mut snap, again, now + 700 * MS);
-        assert_eq!(snap.command_search.as_ref().as_ref().unwrap().selected, last);
+        assert_eq!(snap.command_search.as_ref().as_ref().unwrap().selected, Some(last));
         assert!(shown(&host, last).is_some(), "{viewport:?}: a selection made before the new results were drawn is revealed");
+        let shorter = [viewport[0], viewport[1] - 40.0];
+        session.set_viewport(shorter, [shorter[0] as u32, shorter[1] as u32]).unwrap();
+        snap = snap_from(&mut session, Some(&snap), now + 750 * MS);
+        host.update_snapshot(snap.clone(), now + 750 * MS);
+        let _ = host.build_scene(shorter, 1.0, Some(false), now + 750 * MS);
+        assert!(shown(&host, last).is_some(), "{viewport:?}: a shorter window keeps the selected last result in view");
 
         let close = vec![UiAction::CommandSearch { action: CommandSearchAction::Close }];
         let closed = publish(&mut host, &mut session, &mut snap, close, now + 800 * MS);

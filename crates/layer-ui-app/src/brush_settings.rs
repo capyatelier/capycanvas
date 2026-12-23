@@ -1540,15 +1540,6 @@ pub(crate) fn scroll(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, scroll: 
     }
 }
 
-fn is_edit_brush_shortcut(snap: &UiSnapshot, key: &ctk::KeyPress) -> bool {
-    let Some(name) = key.name() else { return false };
-    let chord = layer_ui::KeyChord::new(
-        layer_ui::shortcut_key(&name.name, name.latin.as_deref()),
-        crate::command_modifiers(key.modifiers),
-    );
-    snap.settings.settings.command_keys(layer_ui::CommandId::EditBrush).contains(&chord)
-}
-
 fn can_type_to_search(view: &BrushSettingsView, focused: Option<accesskit::NodeId>) -> bool {
     focused.is_none()
         || focused == Some(FloatingPanelId::BrushSettings.node())
@@ -1581,7 +1572,7 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
     }
     let editing_text = text_field.is_some() || ctx.state().brush_settings.numeric.is_editing();
     let plain_text_key = editing_text && !key.modifiers.chorded() && !key.utf8.is_empty();
-    if !composing && !plain_text_key && ctx.snapshot().is_some_and(|snap| is_edit_brush_shortcut(snap, key)) {
+    if !composing && !plain_text_key && ctx.snapshot().is_some_and(|snap| crate::command_shortcut(snap, key, layer_ui::CommandId::EditBrush)) {
         return Update::ignored();
     }
     let scale = ctx.layout().scale;

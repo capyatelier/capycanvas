@@ -2135,7 +2135,7 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash, K:
     let dialog_theme;
     let (theme, viewport, frame, transform, row_gap) = match mode {
         SearchHostMode::Floating { viewport, placed, transform } => {
-            dialog_theme = theme.for_drawer(Some(layer_ui::DrawerScale::dialog()));
+            dialog_theme = theme.for_drawer(Some(layer_ui::DrawerScale::ONE));
             let d = &dialog_theme.metrics.drawer;
             let frame = DialogFrame { area: placed, width: placed.width, align: DialogAlign::Top, inset: d.padding, gap: d.set_row_gap };
             (&dialog_theme, viewport, frame, transform, d.set_row_gap)
@@ -2146,7 +2146,7 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash, K:
             DialogFrame {
                 area: rect,
                 width: rect.width,
-                align: DialogAlign::Fill,
+                align: DialogAlign::Top,
                 inset: theme.metrics.drawer.padding,
                 gap: COMMAND_SEARCH_STYLE.gap as f32,
             },
@@ -2162,6 +2162,9 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash, K:
         loc.text(MessageId::NATIVE_SEARCH_TITLE), loc.text(MessageId::NATIVE_SEARCH_CLOSE_SEARCH),
         loc.text(MessageId::COMMANDS_COMMANDS), loc.text(MessageId::NATIVE_SEARCH_NO_MATCHES),
     );
+    let show_results = search.parameter.is_none();
+    let target = if !show_results { None } else if search.results.is_empty() { Some(no_matches.as_ref()) } else { search.target().map(|target| target.label.as_str()) };
+    let announcement = target.into_iter().chain([search.detail.as_str()]).filter(|text| !text.is_empty()).collect::<Vec<_>>().join(". ");
     let mut dialog = SearchDialog {
         class: CapyDialog::Search,
         viewport,
@@ -2182,8 +2185,9 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash, K:
         placeholder,
         close_label: close.as_ref(),
         results_label: results.as_ref(),
+        announcement: &announcement,
         selected: search.selected,
-        show_results: search.parameter.is_none(),
+        show_results,
         result_count: search.results.len(),
         scrim: reg_overlay(parts, mount, OverlayPart::DialogScrim),
         card: reg_overlay(parts, mount, OverlayPart::DialogCard),
@@ -2208,7 +2212,7 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash, K:
     if matches!(mode, SearchHostMode::Floating { .. }) {
         let (area, margin) = (dialog.frame.area, theme.metrics.drawer.padding);
         dialog.frame.area.height = (area.height - margin).max(0.0);
-        let lift = dialog.layout_for(out, theme, layer_ui::COMMAND_SEARCH_RESULT_LIMIT, true).body_overflow
+        let lift = dialog.layout_for(out, theme, layer_ui::COMMAND_SEARCH_RESULT_LIMIT, 1).body_overflow
             .min(area.y - COMMAND_SEARCH_STYLE.top_min as f32).max(0.0);
         dialog.frame.area = Rect::new(area.x, area.y - lift, area.width, (area.height - margin).max(0.0) + lift);
     }
@@ -2218,6 +2222,7 @@ fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash, K:
         let node = part.node().unwrap();
         SearchResult {
             label: cmd.label.as_str(),
+            location: cmd.location.as_str(),
             shortcut: cmd.shortcut.as_str(),
             description: cmd.disabled_reason.as_deref().unwrap_or(&cmd.description),
             checked: cmd.selected,

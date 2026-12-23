@@ -92,7 +92,7 @@ fn float_documents_offer_only_modes_defined_above_one() {
         let expected = blend.range() == layer_core::BlendRange::Unbounded && blend != layer_core::LayerBlend::PassThrough;
         assert_eq!(offered.contains(&blend.label().to_string()), expected, "{blend:?}");
     }
-    assert!(s.command_catalog().iter().all(|d| d.category != "Layer › Blend Mode" || offered.contains(&d.label)));
+    assert!(s.command_catalog().iter().all(|d| d.location != "Layer › Blend Mode" || offered.contains(&d.label)));
     let mut layer = s.engine.document().scene().occurrence(occurrence_handle(id).unwrap()).unwrap().clone();
     layer.blend = layer_core::LayerBlend::Overlay;
     s.layer_edit(layer_core::Edit::Occurrence(layer_core::authored::RecordChange::replace(&s.engine.document().artwork.occurrences, occurrence_handle(id).unwrap(), Some(layer)).unwrap())).unwrap();

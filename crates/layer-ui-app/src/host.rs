@@ -2159,15 +2159,7 @@ impl WorkspaceHost {
         };
         match self.state.screen_switch.target() {
             ctk::ScreenTarget::Primary => {
-                let Some(ctk::KeyName { name, latin }) = key.name() else {
-                    return false;
-                };
-                let key_name = layer_ui::shortcut_key(&name, latin.as_deref());
-                let chord = layer_ui::KeyChord::new(key_name, crate::command_modifiers(key.modifiers));
-                snap.settings
-                    .settings
-                    .action_keys(&UiAction::Invoke { command: CommandId::Gallery }, snap.settings.platform)
-                    .contains(&chord)
+                crate::command_shortcut(snap, key, CommandId::Gallery)
             }
             ctk::ScreenTarget::Secondary => {
                 key.keysym == KEYSYM_ESCAPE
@@ -2370,9 +2362,10 @@ impl WorkspaceHost {
             }
         }
         let traversal = ctk::focus::traversal_direction(key);
-        let search = !self.components.focus().control_takes_key(key)
+        let search = matches!(phase, ctk::KeyPhase::Down(_))
+            && !self.components.focus().control_takes_key(key)
             && key.modifiers.primary_chord()
-            && matches!((key.modifiers.shift, key.keysym), (false, 0x6b | 0x4b) | (true, 0x70 | 0x50));
+            && self.state.snapshot.as_deref().is_some_and(|snap| crate::command_shortcut(snap, key, CommandId::SearchCommands));
         if traversal.is_none() && !search { return UiEventOutcome::default(); }
         let popover_scope = self.mounted_popover_scope();
         let mut ctx = CapyEventCtx::new(&mut self.state, &[], self.components.focused_node(), now_ns);

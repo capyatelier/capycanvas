@@ -425,6 +425,7 @@ impl DialogCatalog for DefaultTheme {
     fn dialog_style(&self, class: Self::Class, _: SurfaceTone, state: Interaction) -> DialogStyle {
         let (t, c) = (&self.tokens, &self.tokens.color);
         let b_std = self.std_border(c.border);
+        let row_tint = if state.is_disabled() { 0.0 } else if state.is_pressed() { 0.16 } else if state.is_hovered() { 0.10 } else { 0.0 };
         let close_fill = if state.is_disabled() {
             c.control_fill.with_alpha(c.control_fill.0[3] * 0.45)
         } else if state.is_pressed() {
@@ -444,7 +445,7 @@ impl DialogCatalog for DefaultTheme {
             gap: 12.0, response_height: 34.0,
             close_icon: t.icons.name(IconRole::WindowClose),
             close_fill, close_border: b_std, close_icon_color: self.fg(state.is_disabled()),
-            row_radius: 8.0, row_selected_fill: c.selection, row_selected_border: self.std_border(c.accent),
+            row_radius: 8.0, row_fill: c.text.with_alpha(c.text.0[3] * row_tint), row_selected_fill: c.selection, row_selected_border: self.std_border(c.accent),
             row_text: Self::regular_sized(13.0, 18.0),
             row_text_color: c.text, row_disabled_color: c.secondary_text, check_icon: t.icons.name(IconRole::Check),
         }

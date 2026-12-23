@@ -36,7 +36,7 @@ fn command_search_keyboard_search_preserves_results_and_enter_executes() {
     search_action(&mut s, serde_json::from_value(serde_json::json!({"type":"search", "text":"new layer"})).unwrap());
     let view = s.state.command_search.as_ref().unwrap();
     assert_eq!(view.query, "new layer");
-    assert_eq!(view.results[view.selected].id, "command.add_layer");
+    assert_eq!(view.target().unwrap().id, "command.add_layer");
     assert_eq!(s.engine.document().scene().order().len(), layers);
     search_action(&mut s, CommandSearchAction::Commit { text: "new layer".into() });
     assert!(s.state.command_search.is_none());
@@ -122,7 +122,7 @@ fn command_search_ranking_disabled_reasons_parameters_and_recents() {
     );
     let view = s.state.command_search.as_ref().unwrap();
     assert!(view.results[0].description.ends_with("Range 0.5–10000 px"));
-    assert_eq!(view.detail, view.results[0].description);
+    assert!(view.detail.is_empty());
     search_action(
         &mut s,
         CommandSearchAction::Execute {
@@ -403,7 +403,7 @@ fn catalog_reaches_tool_variants_layer_properties_workspaces_and_paint_slots() {
     let blend = |s: &UiSession<Recorder>, label: &str| {
         s.command_catalog()
             .into_iter()
-            .find(|d| d.label == label && d.category == "Layer › Blend Mode")
+            .find(|d| d.label == label && d.location == "Layer › Blend Mode")
             .unwrap_or_else(|| panic!("{label} is cataloged"))
     };
     assert!(s.command_catalog().iter().all(|d| !d.label.starts_with("Layer blend mode")));
@@ -803,10 +803,11 @@ fn command_search_matches_active_and_canonical_labels_with_stable_ids() {
         assert_eq!(undo.label, "元に戻す");
     }
     let catalog = s.command_catalog();
-    assert!(catalog.iter().any(|row| row.category == "ブラシ"));
+    let is_brush = |row: &CommandDescriptor| row.id.contains("\"select_brush\"");
+    assert!(catalog.iter().any(is_brush));
     for query in ["brush", "ブラシ"] {
         search_action(&mut s, CommandSearchAction::Query { text: query.into() });
-        assert!(s.state.command_search.as_ref().unwrap().results.iter().all(|row| row.category != "ブラシ"));
+        assert!(s.state.command_search.as_ref().unwrap().results.iter().all(|row| !is_brush(row)));
     }
 }
 
@@ -1067,3 +1068,113 @@ fn workspace_switch_defers_while_completed_stroke_commits_and_early_pen_up_retir
     assert!(s.dispatch(switch).is_ok());
 }
 
+fn search_view(s: &UiSession<Recorder>) -> &CommandSearchView {
+    s.state.command_search.as_ref().unwrap()
+}
+
+fn search_for(s: &mut UiSession<Recorder>, text: &str) {
+    search_action(s, CommandSearchAction::Query { text: text.into() });
+}
+
+#[test]
+fn an_empty_search_highlights_and_runs_nothing_until_an_arrow_picks_a_row() {
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::SearchCommands);
+    let ids = |s: &UiSession<Recorder>| search_view(s).results.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&s), ["command.fit_canvas", "command.save_document", "command.settings", "command.keyboard_shortcuts"]);
+    assert!(search_view(&s).target().is_none() && search_view(&s).detail.is_empty());
+    search_action(&mut s, CommandSearchAction::Commit { text: String::new() });
+    assert!(search_view(&s).target().is_none(), "Enter on an untouched list keeps the bar open");
+    search_action(&mut s, CommandSearchAction::Move { delta: -1 });
+    assert_eq!(search_view(&s).target().unwrap().id, "command.keyboard_shortcuts");
+    search_for(&mut s, "fit");
+    search_for(&mut s, "");
+    assert!(search_view(&s).target().is_none() && search_view(&s).detail.is_empty(), "clearing returns to the opening list");
+    search_action(&mut s, CommandSearchAction::Move { delta: 1 });
+    search_action(&mut s, CommandSearchAction::Commit { text: String::new() });
+    assert!(s.state.command_search.is_none(), "Down then Enter runs the first row");
+    invoke(&mut s, CommandId::SearchCommands);
+    assert_eq!(ids(&s), ["command.fit_canvas"], "starters give way to what was used");
+}
+
+#[test]
+fn an_unavailable_result_explains_itself_until_the_highlight_moves() {
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::SearchCommands);
+    search_for(&mut s, "fit canvas");
+    assert_eq!((search_view(&s).target().unwrap().id.as_str(), search_view(&s).detail.as_str()), ("command.fit_canvas", ""), "a usable command needs no explanation");
+    search_for(&mut s, "undo");
+    assert_eq!((search_view(&s).target().unwrap().id.as_str(), search_view(&s).detail.as_str()), ("command.undo", "Nothing to undo"));
+    search_action(&mut s, CommandSearchAction::Commit { text: "undo".into() });
+    assert!(search_view(&s).error.is_some());
+    search_action(&mut s, CommandSearchAction::Move { delta: 1 });
+    assert!(search_view(&s).error.is_none());
+    assert_eq!(search_view(&s).detail, search_view(&s).target().unwrap().disabled_reason.clone().unwrap_or_default());
+    search_action(&mut s, CommandSearchAction::Select { id: "command.undo".into() });
+    assert_eq!(search_view(&s).detail, "Nothing to undo");
+}
+
+#[test]
+fn usable_matches_come_before_unavailable_ones_and_loose_letters_only_fill_in_for_typos() {
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::SearchCommands);
+    for query in ["mask", "flip", "layer"] {
+        search_for(&mut s, query);
+        let names: Vec<_> = search_view(&s).results.iter().filter(|row| row.label.to_lowercase().split(' ').any(|word| word.starts_with(query))).collect();
+        assert!(names[0].enabled && names.windows(2).all(|pair| pair[0].enabled || !pair[1].enabled), "{query}: {:?}", names.iter().map(|row| (&row.label, row.enabled)).collect::<Vec<_>>());
+    }
+    for query in ["eraser", "undo"] {
+        search_for(&mut s, query);
+        assert!(search_view(&s).results.iter().all(|row| row.label.to_lowercase().contains(query)), "{query}: {:?}", search_view(&s).results.iter().map(|row| &row.label).collect::<Vec<_>>());
+    }
+    search_for(&mut s, "color picker");
+    assert_eq!(search_view(&s).target().unwrap().id, "command.eyedropper", "names from other apps find the tool");
+    search_for(&mut s, "eraser trim");
+    assert_eq!(search_view(&s).target().unwrap().id, "command.eraser", "a label word and another name combine");
+    search_for(&mut s, "erasr");
+    assert_eq!(search_view(&s).target().unwrap().label, "Eraser");
+    assert!(search_view(&s).results.iter().all(|row| row.label.contains("Eraser")));
+}
+
+#[test]
+fn a_result_names_its_menu_or_brush_set_only_when_its_label_does_not() {
+    let s = session(Platform::Gtk);
+    let catalog = s.command_catalog();
+    let location = |label: &str| catalog.iter().find(|row| row.label == label).unwrap_or_else(|| panic!("{label}")).location.as_str();
+    assert_eq!([location("Motion Blur"), location("Undo"), location("Monoline")], ["Filter › Blur", "Edit", "Pen"]);
+    assert_eq!([location("Rough Pencil"), location("Eraser brush"), location("Eraser"), location("Brush size…")], [""; 4]);
+}
+
+#[test]
+fn the_search_command_toggles_the_bar_and_holding_its_shortcut_acts_once() {
+    let mut s = session(Platform::Gtk);
+    for _ in 0..3 { key(&mut s, "k", true, true, false); }
+    assert!(s.state.command_search.is_some());
+    key(&mut s, "k", false, true, false);
+    search_for(&mut s, "zoom");
+    invoke(&mut s, CommandId::SearchCommands);
+    assert!(s.state.command_search.is_none());
+    invoke(&mut s, CommandId::SearchCommands);
+    assert_eq!(search_view(&s).query, "");
+}
+
+#[test]
+fn a_value_step_recovers_from_a_bad_number_and_returns_to_the_row_it_came_from() {
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::SearchCommands);
+    search_for(&mut s, "size");
+    let index = search_view(&s).results.iter().position(|row| row.id == "tool_setting.size").unwrap();
+    assert_ne!(search_view(&s).selected, Some(index));
+    search_action(&mut s, CommandSearchAction::Execute { id: "tool_setting.size".into(), value: None });
+    let range = search_view(&s).detail.clone();
+    assert!(range.contains("Range"), "{range}");
+    let diameter = s.state.brush.diameter;
+    search_action(&mut s, CommandSearchAction::Commit { text: "12+".into() });
+    assert_eq!(Some(&search_view(&s).detail), search_view(&s).error.as_ref());
+    search_for(&mut s, "12");
+    assert!(search_view(&s).error.is_none() && search_view(&s).parameter.is_some());
+    assert_eq!(search_view(&s).detail, range);
+    search_action(&mut s, CommandSearchAction::Back);
+    assert_eq!((search_view(&s).query.as_str(), search_view(&s).selected), ("size", Some(index)));
+    assert_eq!(s.state.brush.diameter, diameter);
+}

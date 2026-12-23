@@ -2827,7 +2827,7 @@ impl DialogCatalog for CapyTheme {
         if matches!(class, CapyDialog::Search | CapyDialog::Floating | CapyDialog::FloatingSheet) {
             (s.surface_fill, s.glass) = (self.palette.surface, Some(GlassMode::ElevatedBlur));
             s.surface_border = self.std_border(self.palette.popover_border);
-            if class == CapyDialog::Floating {
+            if matches!(class, CapyDialog::Floating | CapyDialog::Search) {
                 s.radius = if self.metrics.drawer.tile_scale.is_some() { self.metrics.radius.surface } else { dialog_radius };
                 if self.metrics.drawer.tile_scale.is_some() {
                     s.response_height = self.metrics.form.field_height;
@@ -2841,7 +2841,8 @@ impl DialogCatalog for CapyTheme {
                 };
             }
             if class == CapyDialog::Search {
-                s.radius = dialog_radius;
+                s.row_fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
+                s.row_selected_fill = self.state_tint(s.row_selected_fill, state, 0.08, 0.16);
                 if self.metrics.drawer.tile_scale.is_some() {
                     (s.row_radius, s.row_selected_border, s.row_text) = (self.metrics.drawer.row_radius, Border::NONE, self.metrics.typography.body);
                 }

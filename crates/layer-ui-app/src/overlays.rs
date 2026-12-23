@@ -646,7 +646,10 @@ pub(crate) fn handle_popups_pointer(
     }
     let over_input = ev.phase == PointerPhase::Down
         && hit.and_then(|h| ctx.parts().with_overlay(h, |p| matches!(p, OverlayPart::CommandSearchInput))).unwrap_or(false);
-    let selection = ctx.state_mut().command_search.field_mut().pointer(ev, over_input).flat_map(|_| Update::ignored());
+    let selection = ctx.state_mut().command_search.field_mut().pointer(ev, over_input).flat_map(|event| match event {
+        ctk::TextFieldEvent::Edited(text) => Update::intent(AppIntent::from(UiAction::CommandSearch { action: CommandSearchAction::Query { text } })),
+        _ => Update::ignored(),
+    });
     if selection.consumed { return selection; }
     let press = hit.and_then(|h| {
         let part = ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten()?;
@@ -797,9 +800,14 @@ fn popup_part_update(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) 
     match part {
         P::DialogScrim | P::CommandSearchClose => Update::intent(AppIntent::from(UiAction::CommandSearch { action: CommandSearchAction::Close })),
         P::CommandSearchInput => Update::consumed().with_focus(a11y::COMMAND_SEARCH_NODE_ID),
-        P::CommandSearchResult(id) if search.results.iter().any(|r| &r.id == id && r.enabled) => {
-            let value = search.parameter.as_ref().map(|_| state.command_search.committed_text());
-            Update::intent(AppIntent::from(UiAction::CommandSearch { action: CommandSearchAction::Execute { id: id.clone(), value } }))
+        P::CommandSearchResult(id) if let Some(result) = search.results.iter().find(|r| &r.id == id) => {
+            let action = if result.enabled {
+                let value = search.parameter.as_ref().map(|_| state.command_search.committed_text());
+                CommandSearchAction::Execute { id: id.clone(), value }
+            } else {
+                CommandSearchAction::Select { id: id.clone() }
+            };
+            Update::intent(AppIntent::from(UiAction::CommandSearch { action }))
         }
         _ => Update::consumed(),
     }
@@ -867,7 +875,7 @@ fn menu_style(theme: &layer_ui_kit::CapyTheme, key: Option<&AppPopupKey>) -> ctk
 }
 
 pub(crate) fn handle_popups_key(
-    ctx: &mut CapyEventCtx<'_>, key: &KeyPress, now_ns: u64,
+    ctx: &mut CapyEventCtx<'_>, key: &KeyPress, phase: ctk::KeyPhase, now_ns: u64,
 ) -> Update<AppIntent> {
     let focused = ctx.focused();
     let search_focused = focused == Some(a11y::COMMAND_SEARCH_NODE_ID);
@@ -906,6 +914,14 @@ pub(crate) fn handle_popups_key(
         return update;
     }
     let s = ctx.state_mut();
+    if has_search && !s.command_search.field().is_composing() && (key.modifiers.primary() || key.utf8.is_empty())
+        && s.snapshot.as_deref().is_some_and(|snap| crate::command_shortcut(snap, key, layer_ui::CommandId::SearchCommands))
+    {
+        return match phase {
+            ctk::KeyPhase::Down(_) => Update::intent(AppIntent::from(UiAction::Invoke { command: layer_ui::CommandId::SearchCommands })),
+            ctk::KeyPhase::Repeat => Update::consumed(),
+        };
+    }
     let allow_move = s.snapshot.as_deref().and_then(|snap| snap.command_search.as_ref().as_ref()).is_some_and(|search| search.parameter.is_none());
     let action = s.command_search.handle_key(key, allow_move);
     search_update(s, action)
@@ -929,9 +945,8 @@ pub(crate) fn search_update(state: &HostState, update: Option<Update<SearchKeyAc
                 text: state.snapshot.as_deref().and_then(|s| s.command_search.as_ref().as_ref()).map_or_else(String::new, |view| view.query.clone()) },
             SearchKeyAction::Commit => CommandSearchAction::Commit { text: query() },
             SearchKeyAction::Move(delta) => CommandSearchAction::Move { delta },
-            SearchKeyAction::QueryEdited if state.snapshot.as_deref().is_some_and(|s| s.command_search.as_ref().as_ref().is_some_and(|v| v.parameter.is_none())) =>
-                CommandSearchAction::Query { text: query() },
-            SearchKeyAction::QueryEdited | SearchKeyAction::Editing => return Update::consumed(),
+            SearchKeyAction::QueryEdited => CommandSearchAction::Query { text: query() },
+            SearchKeyAction::Editing => return Update::consumed(),
         };
         Update::intent(AppIntent::from(UiAction::CommandSearch { action }))
     }).with_ime_changed()
@@ -1298,7 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn command_search_shows_shortcuts_the_selected_detail_and_an_empty_state() {
+    fn command_search_shows_shortcuts_locations_reasons_and_an_empty_state() {
         let mut session = make_session();
         let texts = |session: &mut UiSession<DummyRenderer>, host: &mut WorkspaceHost, t: u64| {
             host.update_snapshot(Arc::new(snapshot_of(session)), t);
@@ -1313,7 +1328,9 @@ mod tests {
         let shown = texts(&mut session, &mut host, 1_000);
         let zoom = search.results.iter().find(|r| !r.shortcut.is_empty()).expect("a result with a shortcut");
         assert!(shown.contains(&zoom.label) && shown.contains(&zoom.shortcut), "{shown:?}");
-        assert!(!search.detail.is_empty() && shown.contains(&search.detail), "the selected command's detail line is shown");
+        assert!(search.detail.is_empty() && shown.contains(&zoom.location), "a usable command shows where it lives and no footer: {shown:?}");
+        session.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "undo".into() } }).unwrap();
+        assert!(texts(&mut session, &mut host, 1_500).contains(&"Nothing to undo".to_owned()), "an unavailable command says why");
         session.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "qqqzzzxx".into() } }).unwrap();
         let no_matches = session.localization().text(layer_ui::MessageId::NATIVE_SEARCH_NO_MATCHES).to_string();
         assert!(texts(&mut session, &mut host, 2_000).contains(&no_matches));

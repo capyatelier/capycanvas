@@ -44,5 +44,12 @@ pub fn command_modifiers(modifiers: ctk::KeyModifiers) -> layer_ui::Modifiers {
     layer_ui::Modifiers { command: modifiers.primary(), shift: modifiers.shift, alt: modifiers.alt }
 }
 
+pub(crate) fn command_shortcut(snap: &layer_ui::UiSnapshot, key: &ctk::KeyPress, command: layer_ui::CommandId) -> bool {
+    key.name().is_some_and(|ctk::KeyName { name, latin }| {
+        let chord = layer_ui::KeyChord::new(layer_ui::shortcut_key(&name, latin.as_deref()), command_modifiers(key.modifiers));
+        snap.settings.settings.action_keys(&layer_ui::UiAction::Invoke { command }, snap.settings.platform).contains(&chord)
+    })
+}
+
 #[cfg(test)]
 mod tests;

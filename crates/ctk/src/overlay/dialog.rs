@@ -5,7 +5,7 @@ use accesskit::{NodeId, Role};
 use ctk_scene::{Radii, Rect, TextAlign, TransformId};
 
 use crate::a11y::{
-    action_button, ak_rect, container_node, labeled_button, labeled_node, set_click_enabled,
+    action_button, ak_rect, container_node, label_node, labeled_button, labeled_node, set_click_enabled,
 };
 use crate::focus::{FocusScopeId, ModalFocus};
 use crate::interaction::Interaction;
@@ -945,7 +945,7 @@ impl SearchDialogState {
         if open {
             let opening = !self.field.is_open();
             self.field.open(initial, font_size, 1.0);
-            self.field.move_to_end();
+            if param.is_none() { self.field.move_to_end(); }
             if opening { self.results = ScrollView::new(self.results.key()); }
         } else {
             self.field.close();
@@ -971,12 +971,18 @@ impl SearchDialogState {
         update
     }
 
-    fn results_offset(&self, row_y: f32, row_h: f32, viewport: f32, content: f32) -> f32 {
+    fn results_offset(&self, selected: Option<(f32, f32)>, viewport: f32, content: f32) -> f32 {
         let offset = self.results.offset_y();
         let resized = self.body_height.replace(viewport) != viewport;
-        if !(self.reveal.replace(false) || resized) || viewport <= 0.0 { return offset; }
+        let reveal = self.reveal.replace(false);
+        if !(reveal || resized) || viewport <= 0.0 { return offset; }
         let max_scroll = (content - viewport).max(0.0);
-        let next = (offset + crate::widget::scrollbar::reveal_delta(row_y, row_h, offset, viewport)).clamp(0.0, max_scroll);
+        let delta = match selected {
+            Some((row_y, row_h)) => crate::widget::scrollbar::reveal_delta(row_y, row_h, offset, viewport),
+            None if reveal => -offset,
+            None => 0.0,
+        };
+        let next = (offset + delta).clamp(0.0, max_scroll);
         self.revealed.set(Some((next, max_scroll)));
         next
     }
@@ -1031,6 +1037,7 @@ pub struct SearchDialogIds<'a> {
 
 pub struct SearchResult<S> {
     pub label: S,
+    pub location: S,
     pub shortcut: S,
     pub description: S,
     pub checked: bool,
@@ -1064,7 +1071,8 @@ pub struct SearchDialog<'a, C, F, O, K, B> {
     pub placeholder: &'a str,
     pub close_label: &'a str,
     pub results_label: &'a str,
-    pub selected: usize,
+    pub announcement: &'a str,
+    pub selected: Option<usize>,
     pub show_results: bool,
     pub result_count: usize,
     pub scrim: LocalHit,
@@ -1077,6 +1085,9 @@ pub struct SearchDialog<'a, C, F, O, K, B> {
 }
 
 const SEARCH_CHECK_SIZE: f32 = 16.0;
+const SEARCH_ROW_PAD: f32 = 12.0;
+const SEARCH_LOCATION_MIN_WIDTH: f32 = 32.0;
+const SEARCH_DETAIL_LINES: u32 = 2;
 
 impl<C: Copy, F: Copy, O: Copy + Eq + Hash, K: Clone + Eq + Hash, B: Copy> SearchDialog<'_, C, F, O, K, B> {
     pub fn layout<Th: DialogCatalog<Class = C> + TextInputCatalog<Class = F>>(
@@ -1084,7 +1095,14 @@ impl<C: Copy, F: Copy, O: Copy + Eq + Hash, K: Clone + Eq + Hash, B: Copy> Searc
         ctx: &PaintCtx<'_, LocalHit, O>,
         theme: &Th,
     ) -> DialogLayout {
-        self.layout_for(ctx, theme, if self.show_results { self.result_count } else { 0 }, !self.detail.is_empty())
+        self.layout_for(ctx, theme, if self.show_results { self.result_count } else { 0 }, self.detail_lines(ctx, theme))
+    }
+
+    fn detail_lines<Th: DialogCatalog<Class = C>>(&self, ctx: &PaintCtx<'_, LocalHit, O>, theme: &Th) -> u32 {
+        if self.detail.is_empty() { return 0; }
+        let room = self.frame.width.min(self.frame.area.width) - (self.frame.inset + SEARCH_ROW_PAD) * 2.0;
+        let style = theme.dialog_style(self.class, ctx.tone, Interaction::NONE).body;
+        if ctx.measure_text(self.detail, style, None).width.ceil() <= room { 1 } else { SEARCH_DETAIL_LINES }
     }
 
     pub fn layout_for<Th: DialogCatalog<Class = C> + TextInputCatalog<Class = F>>(
@@ -1092,11 +1110,13 @@ impl<C: Copy, F: Copy, O: Copy + Eq + Hash, K: Clone + Eq + Hash, B: Copy> Searc
         ctx: &PaintCtx<'_, LocalHit, O>,
         theme: &Th,
         rows: usize,
-        detail: bool,
+        detail_lines: u32,
     ) -> DialogLayout {
         let empty = self.show_results && rows == 0 && !self.empty.is_empty();
         let rows_h = if empty { self.row_h } else { (rows as f32 * (self.row_h + self.row_gap) - self.row_gap).max(0.0) };
-        let detail_h = if detail { theme.dialog_style(self.class, ctx.tone, Interaction::NONE).body.line_height } else { 0.0 };
+        let detail_h = if detail_lines == 0 { 0.0 } else {
+            detail_lines as f32 * theme.dialog_style(self.class, ctx.tone, Interaction::NONE).body.line_height + (self.frame.inset - self.frame.gap).max(0.0)
+        };
         let bar_h = self.field_style(ctx, theme).height;
         self.frame.layout([bar_h, rows_h, detail_h])
     }
@@ -1199,34 +1219,47 @@ impl<C: Copy, F: Copy, O: Copy + Eq + Hash, K: Clone + Eq + Hash, B: Copy> Searc
                 let step = self.row_h + self.row_gap;
                 let viewport = layout.body;
                 let content_height = (rows as f32 * step - self.row_gap).max(0.0);
-                let offset = self.state.results_offset(self.selected as f32 * step, self.row_h, viewport.height, content_height);
+                let offset = self.state.results_offset(self.selected.map(|index| (index as f32 * step, self.row_h)), viewport.height, content_height);
                 let scroll = &self.results;
                 let area = DialogScrollArea { pool: scroll.pool, key: scroll.key.clone(), class: scroll.class, viewport, content_height, scrollbars: scroll.scrollbars };
                 let result_ids = self.state.results.paint_at(ctx, theme, area, offset, scroll.hit, |ctx, content| {
                     let mut result_ids = Vec::new();
                     for idx in 0..rows {
                         let row = Rect::new(content.x, content.y + idx as f32 * step, content.width, self.row_h);
-                        let SearchResult { label, shortcut, description, checked, enabled, hit: target, node: rid } = result_item(idx);
-                        if idx == self.selected {
-                            ctx.declare(row).radius(style.row_radius).fill(style.row_selected_fill).border(style.row_selected_border).finish();
+                        let SearchResult { label, location, shortcut, description, checked, enabled, hit: target, node: rid } = result_item(idx);
+                        let state = if enabled { ctx.interaction_for_owned(&self.owner, &target, Some(rid)) } else { Interaction::NONE };
+                        let face = theme.dialog_style(self.class, ctx.tone, state);
+                        if self.selected == Some(idx) {
+                            ctx.declare(row).radius(face.row_radius).fill(face.row_selected_fill).border(face.row_selected_border).finish();
+                        } else if face.row_fill.0[3] > 0.0 {
+                            ctx.declare(row).radius(face.row_radius).fill(face.row_fill).finish();
                         }
                         let fg = if enabled { style.row_text_color } else { style.row_disabled_color };
-                        let mut right = row.max_x() - 12.0;
+                        let mut right = row.max_x() - SEARCH_ROW_PAD;
                         if !shortcut.as_ref().is_empty() {
                             let width = ctx.measure_text(shortcut.as_ref(), style.row_text, None).width.ceil();
                             right -= width;
                             ctx.declare(Rect::new(right, row.y + (row.height - line) * 0.5, width, line))
                                 .text(shortcut.as_ref(), style.row_text, style.row_disabled_color, TextAlign::End).max_lines(Some(1)).finish();
-                            right -= 12.0;
+                            right -= SEARCH_ROW_PAD;
                         }
                         if checked {
                             right -= SEARCH_CHECK_SIZE;
                             ctx.declare(Rect::new(right, row.y + (row.height - SEARCH_CHECK_SIZE) * 0.5, SEARCH_CHECK_SIZE, SEARCH_CHECK_SIZE))
                                 .icon(style.check_icon, fg, Some(SEARCH_CHECK_SIZE)).finish();
-                            right -= 12.0;
+                            right -= SEARCH_ROW_PAD;
                         }
-                        let text = Rect::new(row.x + 12.0, row.y + (row.height - line) * 0.5, (right - row.x - 12.0).max(8.0), line);
+                        let text = Rect::new(row.x + SEARCH_ROW_PAD, row.y + (row.height - line) * 0.5, (right - row.x - SEARCH_ROW_PAD).max(8.0), line);
                         ctx.declare(text).text(label.as_ref(), style.row_text, fg, TextAlign::Start).max_lines(Some(1)).finish();
+                        if !location.as_ref().is_empty() {
+                            let x = text.x + ctx.measure_text(label.as_ref(), style.row_text, None).width.ceil() + SEARCH_ROW_PAD;
+                            let line = style.body.line_height;
+                            if right - x >= SEARCH_LOCATION_MIN_WIDTH {
+                                ctx.declare(Rect::new(x, row.y + (row.height - line) * 0.5, right - x, line))
+                                    .text(location.as_ref(), style.body, style.row_disabled_color, TextAlign::Start)
+                                    .text_truncate(ctk_scene::TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+                            }
+                        }
                         ctx.hit(row, target);
                         if declare {
                             ctx.a11y_owned_scrolled(None, rid, self.owner, row, viewport, || {
@@ -1248,9 +1281,11 @@ impl<C: Copy, F: Copy, O: Copy + Eq + Hash, K: Clone + Eq + Hash, B: Copy> Searc
                 }
             }
             DialogSlot::Footer => {
-                ctx.declare(Rect::new(rect.x + 12.0, rect.y, (rect.width - 24.0).max(0.0), rect.height))
+                let lines = self.detail_lines(ctx, theme);
+                let height = (lines as f32 * style.body.line_height).min(rect.height);
+                ctx.declare(Rect::new(rect.x + SEARCH_ROW_PAD, rect.max_y() - height, (rect.width - SEARCH_ROW_PAD * 2.0).max(0.0), height))
                     .text(self.detail, style.body, style.row_disabled_color, TextAlign::Start).text_truncate(ctk_scene::TextTruncate::Ellipsis)
-                    .max_lines(Some(1)).finish();
+                    .max_lines(Some(lines)).finish();
             }
         }
     }
@@ -1290,6 +1325,13 @@ impl<C: Copy, F: Copy, O: Copy + Eq + Hash, K: Clone + Eq + Hash, B: Copy> Searc
         ctx.a11y(Some(ids.input), crate::a11y::text_run_id(ids.input), || self.state.field.text_run(input_rect));
         if let Some(close_rect) = close_rect {
             ctx.a11y(Some(ids.dialog), ids.close, || labeled_button(ids.close_author, self.close_label, close_rect));
+        }
+        if !self.announcement.is_empty() {
+            ctx.a11y(Some(ids.dialog), crate::a11y::keyed_node(ids.input.0, "announcement"), || {
+                let mut node = label_node("command-announcement", self.announcement, input_rect);
+                node.set_live(accesskit::Live::Polite);
+                node
+            });
         }
     }
 }
@@ -1360,7 +1402,7 @@ mod tests {
             frame: DialogFrame { area: Rect::new(120.0, 48.0, 560.0, 552.0), width: 560.0, align: DialogAlign::Top, inset: 12.0, gap: 8.0 },
             row_h: 32.0, row_gap: 2.0, state: &search_state,
             results: SearchResultsScroll { pool: &pool, key: 3, class: DefaultClass, scrollbars: &scrollbars, hit: hit(8) }, unit: "px", detail: "Zooms the canvas in", empty: "No matches", dialog_title: "Search", input_label: "Query", placeholder: "Search",
-            close_label: "Close", results_label: "Results", selected: 0, show_results: true, result_count: 1,
+            close_label: "Close", results_label: "Results", announcement: "", selected: Some(0), show_results: true, result_count: 1,
             scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: Some(hit(6)), owner: 7, transform: TransformId::ROOT,
             ids: SearchDialogIds {
                 parent: NodeId(1), dialog: NodeId(30), input: NodeId(31),
@@ -1370,7 +1412,7 @@ mod tests {
             },
         }
         .paint(&mut PaintCtx::from_builder(&mut search_out), &theme, |_| SearchResult {
-            label: "Zoom In", shortcut: "Ctrl+=", description: "", checked: true, enabled: true, hit: hit(9), node: NodeId(300),
+            label: "Zoom In", location: "View", shortcut: "Ctrl+=", description: "", checked: true, enabled: true, hit: hit(9), node: NodeId(300),
         });
         let keys: Vec<u64> = search_out.hits.iter().map(|(_, h)| h.part_key).collect();
         assert_eq!(keys, [1, 2, 5, 6, 8, 9]);
@@ -2183,7 +2225,7 @@ mod tests {
                 row_h: 36.0, row_gap: 2.0, state: &search_state,
                 results: SearchResultsScroll { pool: &pool, key: 3, class: DefaultClass, scrollbars: &scrollbars, hit: hit(8) }, unit: "", detail: "Switches to Brush", empty: "No matches",
                 dialog_title: "Search", input_label: "Query", placeholder: "Search",
-                close_label: "Close", results_label: "Results", selected: 0, show_results, result_count: 2,
+                close_label: "Close", results_label: "Results", announcement: "", selected: Some(0), show_results, result_count: 2,
                 scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: None, owner: 7, transform: TransformId::ROOT,
                 ids: SearchDialogIds {
                     parent: NodeId(1), dialog: NodeId(40), input: NodeId(41),
@@ -2194,7 +2236,7 @@ mod tests {
             }
             .paint_embedded(&mut PaintCtx::from_builder(&mut out), &theme, |idx| SearchResult {
                 label: if idx == 0 { "Brush" } else { "Eraser" },
-                shortcut: if idx == 0 { "B" } else { "E" },
+                location: "", shortcut: if idx == 0 { "B" } else { "E" },
                 description: "", checked: idx == 0, enabled: true, hit: hit(10 + idx as u64), node: NodeId(400 + idx as u64),
             });
             assert_eq!(layout.card, Rect::new(16.0, 120.0, 358.0, 500.0));
@@ -2219,7 +2261,7 @@ mod tests {
         let _ = state.results_mut().handle_scroll::<()>(&crate::ScrollInput::new([10.0, 10.0], [0.0, 80.0], 1_000).with_gesture(crate::ScrollGesture::Held, 1_000), binding);
         assert!(state.results().has_scroll_gesture() && state.results().offset_y() > 0.0);
         state.reveal_selection();
-        assert_eq!(state.results_offset(0.0, 36.0, 100.0, 300.0), 0.0);
+        assert_eq!(state.results_offset(Some((0.0, 36.0)), 100.0, 300.0), 0.0);
         let update = state.sync_reveal::<()>();
         assert_eq!(update.effects_vec(), vec![crate::Effect::CancelFling(ScrollAreaKey(3)), crate::Effect::ScrollTo(ScrollAreaKey(3), 0.0)]);
         assert!(!state.results().has_scroll_gesture(), "lifting the fingers later cannot settle back to where they scrolled");
@@ -2247,11 +2289,19 @@ mod tests {
         assert_eq!(state.sync(true, None, "e", 13.0), Some(true));
         let _ = state.results_mut().sync_offset(120.0, Some(240.0));
         assert_eq!(state.sync(true, Some("brush-size"), "12", 13.0), Some(true));
+        let _ = state.handle_ime(&ImeEvent { commit: Some("24".into()), ..Default::default() });
+        assert_eq!(state.query_text(), "24", "typing replaces the value the step opened with");
         assert_eq!(state.sync(true, None, "e", 13.0), Some(true));
+        let _ = state.handle_ime(&ImeEvent { commit: Some("r".into()), ..Default::default() });
+        assert_eq!(state.query_text(), "er", "going back continues the search text");
         assert_eq!(state.results().offset_y(), 120.0, "entering and leaving a value keeps the results where they were");
         assert_eq!(state.sync(false, None, "", 13.0), Some(false));
         assert_eq!(state.sync(true, None, "", 13.0), Some(true));
         assert_eq!(state.results().offset_y(), 0.0, "reopening starts at the top");
+
+        let _ = state.results_mut().sync_offset(120.0, Some(240.0));
+        state.reveal_selection();
+        assert_eq!(state.results_offset(None, 100.0, 340.0), 0.0, "a list with nothing highlighted is shown from its top");
     }
 
     #[test]
@@ -2310,7 +2360,7 @@ mod tests {
         let shortcuts = ["Ctrl+Z", "Ctrl+0", "Ctrl+S", "Ctrl+,", "Ctrl+Shift+?", "Ctrl+Y", "Ctrl+E", "Ctrl+Shift+N"];
         let detail = "Menu: Edit › Undo";
 
-        for (embedded, selected) in [(true, 0usize), (false, 0usize), (true, 5usize)] {
+        for (embedded, selected) in [(true, Some(0)), (false, None), (true, Some(5))] {
             let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE);
             let frame = DialogFrame {
                 area: Rect::new(12.0, 120.0, 366.0, 260.0),
@@ -2335,6 +2385,7 @@ mod tests {
                 placeholder: "Search",
                 close_label: "Close",
                 results_label: "Results",
+                announcement: "",
                 selected,
                 show_results: true,
                 result_count: labels.len(),
@@ -2354,6 +2405,7 @@ mod tests {
                     input_author: "inp",
                     close_author: "cls",
                     results_author: "res",
+                   
                     result_prefix: "row-",
                 },
             };
@@ -2361,6 +2413,7 @@ mod tests {
             let layout = dialog.layout(&ctx, &theme);
             let make_result = |idx: usize| SearchResult {
                 label: labels[idx],
+                location: "",
                 shortcut: shortcuts[idx],
                 description: "",
                 checked: false,

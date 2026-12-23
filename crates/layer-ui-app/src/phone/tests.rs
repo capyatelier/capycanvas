@@ -2253,11 +2253,12 @@ fn steer9_short_phone_search_sheet_with_keyboard_does_not_overlap_detail_line() 
             ..Default::default()
         });
         h.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+        h.apply([UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text: "redo".into() } }]);
         h.host.set_focused_a11y_node_keyboard(Some(crate::a11y::COMMAND_SEARCH_NODE_ID));
         let built = h.frame();
         let search = h.snap.command_search.as_ref().as_ref().expect("search open");
-        let detail = search.results.get(search.selected).map(|r| r.description.as_str()).unwrap_or("");
-        assert!(!detail.is_empty(), "selected search row exposes detail line in {viewport:?}");
+        let detail = search.detail.as_str();
+        assert!(!detail.is_empty(), "an unavailable command explains itself in {viewport:?}");
         let result_labels: Vec<&str> = search.results.iter().map(|r| r.label.as_str()).collect();
         let mut detail_rects = Vec::new();
         let mut row_rects = Vec::new();
@@ -2275,6 +2276,8 @@ fn steer9_short_phone_search_sheet_with_keyboard_does_not_overlap_detail_line() 
         }
         assert!(!detail_rects.is_empty(), "detail line painted on short search sheet in {viewport:?}");
         for d in &detail_rects {
+            let last_row = row_rects.iter().map(|(_, r)| r.max_y()).fold(0.0, f32::max);
+            assert!(d.y - last_row < 32.0, "the reason sits under the results, not at the sheet's far end, in {viewport:?}: {d:?} after {last_row}");
             for (label, r) in &row_rects {
                 let overlap = !r.intersect(*d).is_empty();
                 assert!(!overlap, "result row '{label}' ({r:?}) overlaps detail line ({d:?}) in {viewport:?}");
@@ -6103,7 +6106,7 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
         assert_eq!(quad_radius_for(&pressed_menu, press_row), Some(menu_style.item_radius), "{host_name}/Menu: painted row radius");
         let _ = h.touch(44, PointerPhase::Cancel, PhoneHarness::center(press_row), 2);
 
-        h.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+        h.apply([UiAction::Invoke { command: CommandId::SearchCommands }, UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Move { delta: 1 } }]);
         let built = h.frame();
         let (sheet, _) = check_sheet_frame("CommandSearch", &built, false, true);
         let input_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {

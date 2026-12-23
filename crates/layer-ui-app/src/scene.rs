@@ -802,7 +802,7 @@ impl CapyComponent {
             }
             (Self::Launch, _) => Update::consumed(),
             (Self::Popups | Self::PhoneScrim, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, hit_target, ev),
-            (Self::Popups, I::Key(key, _)) => handle_popups_key(ctx, key, ctx.now_ns()),
+            (Self::Popups, I::Key(key, phase)) => handle_popups_key(ctx, key, phase, ctx.now_ns()),
             (Self::Popups, I::Ime(ime)) => crate::overlays::handle_popups_ime(ctx, ime),
             (Self::Popups, I::FocusLost(node)) => crate::overlays::handle_popups_focus_lost(ctx, node),
             (Self::BrushSettings, I::Pointer(ev, _)) => crate::brush_settings::pointer(ctx, hit_target, ev),
