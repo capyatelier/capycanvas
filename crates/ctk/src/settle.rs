@@ -425,6 +425,17 @@ impl DragSettle {
         self.phase = Phase::Rest(offset);
     }
 
+    pub fn shift(&mut self, by: f32) {
+        match &mut self.phase {
+            Phase::Rest(offset) | Phase::Held { offset, .. } => *offset += by,
+            Phase::Spring(run) => (run.from, run.target) = (run.from + by, run.target + by),
+            Phase::Coast { from, edge, .. } => {
+                *from += by;
+                if let Some((_, edge, _, _)) = edge { *edge += by; }
+            }
+        }
+    }
+
     pub fn reduced(mut self) -> Self {
         match &mut self.phase {
             Phase::Spring(run) => self.phase = Phase::Rest(run.target),
@@ -1026,6 +1037,23 @@ mod tests {
             paths.push([30, 90, 160].map(|t| { let mut probe = DragSettle::at(0.0); probe.spring_to(&spec, 30.0, 80.0, 900.0, 0, false); probe.sample(t * MS) }));
         }
         assert!(paths.windows(2).all(|pair| pair[0] == pair[1]), "the spring is solved from elapsed time");
+    }
+
+    #[test]
+    fn a_shifted_settle_moves_by_the_shift_and_keeps_its_motion() {
+        let spec = snaps(vec![0.0, 80.0]);
+        let mut springing = DragSettle::at(0.0);
+        springing.spring_to(&spec, 30.0, 80.0, 900.0, 0, false);
+        let mut shifted = springing;
+        shifted.shift(-50.0);
+        for at in [0, 20, 60, 400].map(|ms| ms * MS) {
+            assert!((shifted.sample(at) - (springing.sample(at) - 50.0)).abs() < 1e-3, "at {at}: the path moves by the shift");
+            assert!((shifted.motion_velocity(at) - springing.motion_velocity(at)).abs() < 1e-3, "at {at}: the velocity stays");
+        }
+        assert_eq!((shifted.target(), shifted.settling(60 * MS)), (30.0, springing.settling(60 * MS)));
+        let mut resting = DragSettle::at(12.0);
+        resting.shift(8.0);
+        assert_eq!((resting.sample(0), resting.target()), (20.0, 20.0));
     }
 
     fn tracked(samples: &[(f32, u64)], now_ms: Option<u64>) -> (DragSettle, DragVelocity<1>) {

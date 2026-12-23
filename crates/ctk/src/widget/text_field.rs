@@ -157,8 +157,8 @@ impl TextField {
     pub fn key(&mut self, key: &KeyPress) -> Update<TextFieldEvent> {
         if matches!(key.keysym, KEYSYM_TAB | KEYSYM_ISO_LEFT_TAB) { return Update::ignored(); }
         self.sync();
+        let before = self.edited_text();
         let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
-        let before = editor.committed_text();
         if let Some(command) = clipboard_command(key) {
             let copied = editor.selected_text().map(str::to_owned);
             return match (command, copied) {
@@ -179,22 +179,25 @@ impl TextField {
                 let out = self.edited(before);
                 match self.new_primary_selection(selected) { Some(effect) => out.with_effect(effect), None => out }
             }
-            InlineEditResult::Commit(text) => self.changed().with_intent(TextFieldEvent::Submitted(text)),
+            InlineEditResult::Commit(text) => {
+                let out = self.changed().with_intent(TextFieldEvent::Submitted(text));
+                match self.node().filter(|_| self.kind == TextFieldKind::Search) { Some(node) => out.with_blur(node), None => out }
+            }
             InlineEditResult::Cancel => self.changed().with_intent(TextFieldEvent::Cancelled),
         }
     }
 
     pub fn ime(&mut self, ime: &ImeEvent) -> Update<TextFieldEvent> {
         self.sync();
+        let before = self.edited_text();
         let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
-        let before = editor.committed_text();
         editor.apply_ime(ime);
         self.edited(before)
     }
 
     pub fn set_text(&mut self, text: &str) -> Update<TextFieldEvent> {
+        let before = self.edited_text();
         let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
-        let before = editor.committed_text();
         editor.set_text_and_select_end(text);
         let out = self.edited(before);
         match self.node() { Some(node) => out.with_focus(node), None => out }
@@ -258,8 +261,12 @@ impl TextField {
         Update::consumed().with_ime_changed()
     }
 
+    fn edited_text(&self) -> String {
+        if self.kind == TextFieldKind::Search { self.text().to_owned() } else { self.value() }
+    }
+
     fn edited(&mut self, before: String) -> Update<TextFieldEvent> {
-        let after = self.value();
+        let after = self.edited_text();
         let out = self.changed();
         if after == before { out } else { out.with_intent(TextFieldEvent::Edited(after)) }
     }
@@ -337,43 +344,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ime_preedit_changes_bump_revision_without_committing() {
-        let mut field = TextField::new(TextFieldKind::Search);
-        field.open("", 14.0, 1.0);
-        let rev0 = field.revision();
-
-        let u1 = field.ime(&ImeEvent {
-            preedit: Some("x".to_owned()),
-            preedit_cursor: Some((1, 1)),
-            ..ImeEvent::default()
-        });
-        let rev1 = field.revision();
-        assert!(u1.consumed && u1.ime_changed && u1.ops.is_empty());
-        assert_ne!(rev1, rev0);
-        assert!(field.is_composing());
-        assert_eq!(field.text(), "x");
-        assert_eq!(field.value(), "");
-
-        let u2 = field.ime(&ImeEvent {
-            preedit: Some("xy".to_owned()),
-            preedit_cursor: Some((2, 2)),
-            ..ImeEvent::default()
-        });
-        let rev2 = field.revision();
-        assert!(u2.consumed && u2.ime_changed && u2.ops.is_empty());
-        assert_ne!(rev2, rev1);
-        assert!(field.is_composing());
-        assert_eq!(field.text(), "xy");
-        assert_eq!(field.value(), "");
-
-        let u3 = field.ime(&ImeEvent {
-            commit: Some("xy".to_owned()),
-            ..ImeEvent::default()
-        });
-        let rev3 = field.revision();
-        assert_ne!(rev3, rev2);
-        assert!(!field.is_composing());
-        assert_eq!(field.value(), "xy");
-        assert_eq!(u3.ops, vec![crate::UpdateOp::Intent(TextFieldEvent::Edited("xy".to_owned()))]);
+    fn ime_preedit_shows_in_the_field_and_a_search_field_reports_it_as_its_query() {
+        let edited = |text: &str| vec![crate::UpdateOp::Intent(TextFieldEvent::Edited(text.to_owned()))];
+        let preedit = |text: &str| ImeEvent { preedit: Some(text.to_owned()), preedit_cursor: Some((text.len() as i32, text.len() as i32)), ..ImeEvent::default() };
+        for (kind, reported) in [(TextFieldKind::Search, [edited("x"), edited("xy"), vec![]]), (TextFieldKind::Text, [vec![], vec![], edited("xy")])] {
+            let mut field = TextField::new(kind);
+            field.open("", 14.0, 1.0);
+            let mut revision = field.revision();
+            let steps: Vec<_> = [preedit("x"), preedit("xy"), ImeEvent { commit: Some("xy".to_owned()), ..ImeEvent::default() }].iter().map(|ime| {
+                let update = field.ime(ime);
+                assert!(update.consumed && update.ime_changed && field.revision() != revision, "{kind:?}: every IME change repaints the field");
+                revision = field.revision();
+                (field.text().to_owned(), field.value(), field.is_composing(), update.ops)
+            }).collect();
+            let [x, xy, done] = reported;
+            assert_eq!(steps, [
+                ("x".to_owned(), String::new(), true, x),
+                ("xy".to_owned(), String::new(), true, xy),
+                ("xy".to_owned(), "xy".to_owned(), false, done),
+            ], "{kind:?}");
+        }
     }
 }

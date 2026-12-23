@@ -992,26 +992,19 @@ impl SearchDialogState {
         if !self.field.is_composing() && matches!(key.keysym, KEYSYM_UP | KEYSYM_DOWN) {
             return allow_move.then(|| Update::intent(SearchKeyAction::Move(if key.keysym == KEYSYM_UP { -1 } else { 1 })));
         }
-        let before = self.query_text();
-        let update = self.field.key(key);
-        let edited = self.query_text() != before;
-        Some(Self::action(update, edited))
+        Some(Self::action(self.field.key(key)))
     }
 
     pub fn handle_ime(&mut self, ime: &ImeEvent) -> Option<Update<SearchKeyAction>> {
         if !self.field.is_open() { return None; }
-        let before = self.query_text();
-        let update = self.field.ime(ime);
-        let edited = self.query_text() != before;
-        Some(Self::action(update, edited))
+        Some(Self::action(self.field.ime(ime)))
     }
 
-    fn action(update: Update<TextFieldEvent>, edited: bool) -> Update<SearchKeyAction> {
+    fn action(update: Update<TextFieldEvent>) -> Update<SearchKeyAction> {
         let action = match update.intents_iter().next() {
             Some(TextFieldEvent::Cancelled) => SearchKeyAction::Back,
             Some(TextFieldEvent::Submitted(_)) => SearchKeyAction::Commit,
             Some(TextFieldEvent::Edited(_)) => SearchKeyAction::QueryEdited,
-            Some(TextFieldEvent::Blurred(_)) | None if edited => SearchKeyAction::QueryEdited,
             Some(TextFieldEvent::Blurred(_)) | None => SearchKeyAction::Editing,
         };
         update.effects_iter().fold(Update::intent(action), |out, effect| out.with_effect(effect.clone()))

@@ -34,6 +34,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.BaseInputConnection
@@ -130,31 +131,53 @@ object CtkShell {
         }
         host = view
         reportTouchSettings(view)
+        val publishInsets = { insets: WindowInsets ->
+            val systemBars = insets.getInsets(WindowInsets.Type.systemBars())
+            val statusBarTop = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+            val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
+            val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            val keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom.coerceAtLeast(0)
+            val corners = roundedCorners(activity, insets)
+            val gestures = insets.getInsets(WindowInsets.Type.systemGestures())
+            val barsVisible = insets.isVisible(WindowInsets.Type.navigationBars()) ||
+                insets.isVisible(WindowInsets.Type.ime())
+            nativeInsets(
+                presence,
+                safe.top.toFloat(), safe.right.toFloat(), safe.bottom.toFloat(), safe.left.toFloat(),
+                cutout.top.toFloat(), cutout.right.toFloat(), cutout.bottom.toFloat(), cutout.left.toFloat(),
+                systemBars.top.toFloat(), systemBars.right.toFloat(), systemBars.bottom.toFloat(), systemBars.left.toFloat(),
+                keyboard.toFloat(),
+                corners[0], corners[1], corners[2], corners[3],
+                gestures.top.toFloat(), gestures.right.toFloat(), gestures.bottom.toFloat(), gestures.left.toFloat(),
+                barsVisible,
+                statusBarTop.toFloat(),
+            )
+        }
+        var keyboardMoving = false
         val root = FrameLayout(activity).apply {
             addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             setOnApplyWindowInsetsListener { _, insets ->
-                val systemBars = insets.getInsets(WindowInsets.Type.systemBars())
-                val statusBarTop = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
-                val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
-                val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                val keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom.coerceAtLeast(0)
-                val corners = roundedCorners(activity, insets)
-                val gestures = insets.getInsets(WindowInsets.Type.systemGestures())
-                val barsVisible = insets.isVisible(WindowInsets.Type.navigationBars()) ||
-                    insets.isVisible(WindowInsets.Type.ime())
-                nativeInsets(
-                    presence,
-                    safe.top.toFloat(), safe.right.toFloat(), safe.bottom.toFloat(), safe.left.toFloat(),
-                    cutout.top.toFloat(), cutout.right.toFloat(), cutout.bottom.toFloat(), cutout.left.toFloat(),
-                    systemBars.top.toFloat(), systemBars.right.toFloat(), systemBars.bottom.toFloat(), systemBars.left.toFloat(),
-                    keyboard.toFloat(),
-                    corners[0], corners[1], corners[2], corners[3],
-                    gestures.top.toFloat(), gestures.right.toFloat(), gestures.bottom.toFloat(), gestures.left.toFloat(),
-                    barsVisible,
-                    statusBarTop.toFloat(),
-                )
+                if (!keyboardMoving) publishInsets(insets)
                 WindowInsets.CONSUMED
             }
+            setWindowInsetsAnimationCallback(object : WindowInsetsAnimation.Callback(WindowInsetsAnimation.Callback.DISPATCH_MODE_STOP) {
+                override fun onPrepare(animation: WindowInsetsAnimation) {
+                    if (animation.typeMask and WindowInsets.Type.ime() != 0) keyboardMoving = true
+                }
+
+                override fun onStart(animation: WindowInsetsAnimation, bounds: WindowInsetsAnimation.Bounds): WindowInsetsAnimation.Bounds {
+                    if (keyboardMoving) rootWindowInsets?.let(publishInsets)
+                    return bounds
+                }
+
+                override fun onProgress(insets: WindowInsets, running: MutableList<WindowInsetsAnimation>): WindowInsets = insets
+
+                override fun onEnd(animation: WindowInsetsAnimation) {
+                    if (animation.typeMask and WindowInsets.Type.ime() == 0) return
+                    keyboardMoving = false
+                    rootWindowInsets?.let(publishInsets)
+                }
+            })
         }
         rootView = root
         activity.setContentView(root)

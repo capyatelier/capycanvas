@@ -2114,6 +2114,71 @@ fn t3_pointer_drag_double_click_triple_click_and_shift_click_select() {
 }
 
 #[test]
+fn return_in_a_search_field_ends_editing_under_an_on_screen_keyboard_and_keeps_the_query() {
+    use crate::text_edit::KEYSYM_RETURN;
+    use crate::{Component, ComponentInput, Components, ImeEvent, LeafOffers, MouseButton, OwnedHits, PaintCtx, PointerEvent, RoutedHit, TapBinding, TextFieldEvent, TextFieldKind, UpdateOp};
+    struct FieldRig(crate::TextField, Vec<TextFieldEvent>);
+    impl Component for FieldRig {
+        type Key = u8;
+        type Target = u8;
+        type Msg = TextFieldEvent;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> LeafOffers { LeafOffers::tap(TapBinding::TEXT) }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<TextFieldEvent> {
+            let update = match input {
+                ComponentInput::Pointer(ev, _) => self.0.pointer(ev, hit.is_some()),
+                ComponentInput::Key(key, _) => self.0.key(key),
+                ComponentInput::Ime(ime) => self.0.ime(ime),
+                ComponentInput::FocusLost(node) => self.0.blur(node),
+                _ => Update::ignored(),
+            };
+            self.1.extend(update.intents_iter().cloned());
+            update
+        }
+    }
+    let node = accesskit::NodeId(7);
+    let rect = Rect::new(0.0, 0.0, 400.0, 24.0);
+    let enter = text_key(KEYSYM_RETURN, "", false, false);
+    for (kind, ends_editing) in [(TextFieldKind::Search, true), (TextFieldKind::Text, false)] {
+        for (composing, keyboard) in [(false, true), (true, true), (false, false)] {
+            let mut field = crate::TextField::new(kind);
+            field.set_node(node);
+            field.place(Some(rect));
+            field.open("", 13.0, 1.0);
+            let mut comps = Components::new(ctk_scene::CornerCurve::SQUIRCLE);
+            comps.push(FieldRig(field, Vec::new()));
+            comps.focus_mut().set_on_screen_keyboard(keyboard);
+            let mut hits = OwnedHits::new(ctk_scene::CornerCurve::SQUIRCLE);
+            hits.push(rect, true, None, 1, 1);
+            for (phase, ns) in [(PointerPhase::Down, 1_000_000_000), (PointerPhase::Up, 1_010_000_000)] {
+                let event = PointerEvent::mouse(MouseButton::Primary, phase, [10.0, 12.0], [400.0, 24.0], ns);
+                let hit = hits.routed_hit_scrolled(event.pos, &[]);
+                let _ = comps.route_mounted_pointer(&mut (), &hits, &[], event, hit);
+            }
+            assert_eq!(comps.focused_node(), Some(node), "{kind:?}: a press focuses the field");
+            let ime = |comps: &mut Components<FieldRig>, ime: ImeEvent| {
+                let _ = comps.route_input(&1, &mut (), None, Rect::ZERO, ComponentInput::Ime(&ime));
+            };
+            ime(&mut comps, ImeEvent { commit: Some("blur".into()), ..ImeEvent::default() });
+            if composing { ime(&mut comps, ImeEvent { preedit: Some("ink".into()), preedit_cursor: Some((3, 3)), ..ImeEvent::default() }); }
+            let out = comps.route_input(&1, &mut (), None, Rect::ZERO, ComponentInput::Key(&enter, crate::KeyPhase::Down(None)));
+            let case = format!("{kind:?} composing={composing} keyboard={keyboard}");
+            assert_eq!(out.ops.iter().any(|op| matches!(op, UpdateOp::Blur(n) if *n == node)), ends_editing && !composing, "{case}: {:?}", out.ops);
+            let blurs = ends_editing && !composing && keyboard;
+            assert_eq!(comps.focused_node(), (!blurs).then_some(node), "{case}: Return ends editing only in a search field under an on-screen keyboard");
+            assert!(out.ime_changed, "{case}: the host rereads the text input state");
+            let rig = comps.get(&1).expect("field rig");
+            assert_eq!(rig.0.value(), "blur", "{case}: the query stays");
+            assert!(rig.0.is_open(), "{case}: the field stays open");
+            assert_eq!(rig.1.iter().any(|e| matches!(e, TextFieldEvent::Blurred(text) if text == "blur")), blurs, "{case}: {:?}", rig.1);
+        }
+    }
+}
+
+#[test]
 fn t7_long_text_scrolls_to_reveal_the_caret_and_clips_to_the_field() {
     use crate::text_edit::{KEYSYM_END, KEYSYM_HOME};
     use crate::{DefaultClass, DefaultTheme, Interaction, MouseButton, PaintCtx, PointerEvent};

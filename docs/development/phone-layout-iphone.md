@@ -368,17 +368,23 @@ The ctk app consumes these shared decisions; the iPhone client takes them from
 Rust instead of restating them in Swift.
 
 - **Keyboard height.** `PhoneAction::Metrics` carries `keyboard`, and
-  `PhoneLayout::sheet_layout` lifts sheets (including Command Search and any
-  sheet with a focused text field) above the keyboard, shrinking them to fit
-  under the grid and falling back to a full page below `SHEET_MIN_EXPANDED`
-  (160 pt). The ctk Android shell sends the keyboard inset minus the visible
-  system-bar inset
+  `PhoneLayout::sheet_layout` leaves sheets where they rest and ends their
+  content (including Command Search and any sheet with a focused text field)
+  above the keyboard. The ctk Android shell sends the keyboard inset minus the
+  visible system-bar inset, at its final value when the keyboard animation
+  starts
   (`apps/layer-android/gpu/src/main/java/art/capycanvas/ctk/CtkShell.kt`). iOS
   sends `keyboard` from the keyboard layout guide's final frame
   (`keyboardWillChangeFrame` end frame), once per show, hide or frame change,
-  not per animation frame. Verify Palette search with a complete result row and
-  Tool Settings' Size entry above the real keyboard in portrait and both
-  landscapes, in light and dark.
+  not per animation frame. The web page asks Chrome to resize its content
+  for the keyboard (`interactive-widget=resizes-content`), so the visual
+  viewport ends at the top of the keyboard or of anything Chrome shows above
+  it. While its text field has focus after a touch or pen press, the web
+  shell pins the canvas to its height without the keyboard and sends how far
+  the visual viewport ends above the canvas bottom (`ctk-web`
+  `keyboard_inset`). Verify
+  Palette search with a complete result row and Tool Settings' Size entry above
+  the real keyboard in portrait and both landscapes, in light and dark.
 - **Safe areas, corners and edge Back.** `PhoneState::resolve` places the grid
   clear of safe and cutout insets (12 pt side margin, 8 pt below camera), and
   `PhoneLayout::sheet_layout` floats sheets 8 pt inside the physical screen

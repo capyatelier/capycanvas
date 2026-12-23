@@ -565,6 +565,13 @@ impl<K> SheetTrack<K> {
         }
     }
 
+    pub fn shift(&mut self, by: f32) {
+        self.settle.shift(by);
+        if let Some(swipe) = &mut self.swipe {
+            swipe.settle.shift(by);
+        }
+    }
+
     pub fn snap_to(&mut self, stop: usize, target: f32) {
         self.swipe = None;
         self.contact = None;

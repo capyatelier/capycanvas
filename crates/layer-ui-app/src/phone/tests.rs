@@ -2253,6 +2253,341 @@ fn steer9_search_ime_preedit_filters_results_immediately() {
 }
 
 #[test]
+fn phone_drawer_search_rises_above_the_keyboard_and_return_hides_it_keeping_the_results() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::DrawerPicker;
+    use layer_ui_kit::components::form::FormTarget;
+
+    let gap = PhoneLayout::SHEET_EDGE_GAP;
+    let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() };
+    let form_rects = |h: &PhoneHarness, pick: &dyn Fn(DialogItem, FormTarget) -> bool| -> Vec<ctk_scene::Rect> {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().filter_map(|(r, hit)| layout.parts.form_part(*hit).filter(|p| pick(p.item, p.target)).map(|_| *r)).collect()
+    };
+    let is_result = |item: DialogItem, target: FormTarget| target == FormTarget::Activate
+        && matches!(item, DialogItem::Brush(BrushItem::Library(LibraryItem::FilterRow(_) | LibraryItem::Brush(_))));
+    let query_of = |h: &PhoneHarness| h.snap.brush_settings.as_deref()
+        .and_then(|v| v.drawer_picker.as_deref().map(|p| p.search_query.clone()).or_else(|| v.library.as_deref().map(|l| l.search_query.clone())));
+    let edges = |top, right, bottom, left| ctk::EdgeInsets { top, right, bottom, left };
+    let ios_portrait = ctk::WindowInsets { safe_area: edges(62.0, 0.0, 34.0, 0.0), system_bars: edges(62.0, 0.0, 0.0, 0.0), status_bar_top: 62.0, ..Default::default() };
+    let ios_landscape = ctk::WindowInsets { safe_area: edges(0.0, 62.0, 21.0, 62.0), ..Default::default() };
+    let note10_landscape = ctk::WindowInsets { safe_area: edges(0.0, 48.0, 0.0, 34.0), system_bars: edges(0.0, 48.0, 0.0, 0.0), ..Default::default() };
+    let full_screen = |h: &mut PhoneHarness, insets: ctk::WindowInsets| {
+        let mut chrome = ctk::WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+        chrome.insets = insets;
+        h.host.set_window_chrome(chrome);
+        h.settle();
+    };
+    for (platform, viewport, chrome, keyboard) in [
+        (Platform::Android, [411.0, 891.0], ctk::WindowInsets::default(), 300.0),
+        (Platform::Android, [360.0, 640.0], ctk::WindowInsets::default(), 300.0),
+        (Platform::Ios, [402.0, 874.0], ios_portrait, 336.0),
+        (Platform::Ios, [874.0, 402.0], ios_landscape, 163.0),
+        (Platform::Android, [869.0, 411.0], note10_landscape, 221.0),
+    ] {
+        let landscape = viewport[0] > viewport[1];
+        for (drawer, open, query) in [
+            ("Filters", UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }, "blur"),
+            ("Brushes", UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing } } }, "pen"),
+        ] {
+            let name = format!("{platform:?} {drawer} {viewport:?}");
+            let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+            h.session.set_device_class(layer_ui::DeviceClass::Phone);
+            full_screen(&mut h, chrome);
+            h.apply([open]);
+            let _ = h.frame();
+            let toggle = form_rects(&h, &|item, target| item == DialogItem::Brush(BrushItem::SearchToggle) && target == FormTarget::Activate);
+            let toggle = *toggle.first().unwrap_or_else(|| panic!("{name}: search button"));
+            let acts = h.tap(PhoneHarness::center(toggle));
+            h.apply(acts);
+            assert!(h.host.text_input_active() && h.host.ime_state().enabled, "{name}: the search field takes text");
+
+            full_screen(&mut h, ctk::WindowInsets { keyboard: edges(0.0, 0.0, keyboard, 0.0), ..chrome });
+            let ime = h.host.ime_event(&ctk::ImeEvent { commit: Some(query.into()), ..Default::default() }, h.now);
+            h.apply(ime.into_ui_actions());
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+            assert_eq!(query_of(&h).as_deref(), Some(query), "{name}: typing filters live");
+            let keyboard_top = viewport[1] - keyboard;
+            let drawer_rect = h.host.target_rect(crate::TargetQuery::Drawer).unwrap_or_else(|| panic!("{name}: drawer"));
+            let tallest = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).expanded);
+            assert!((drawer_rect.max_y() - tallest.max_y()).abs() < 1.0 && drawer_rect.height >= tallest.height - 1.0,
+                "{name}: the focused search raises the drawer to its tallest stop, which stays behind the keyboard: {drawer_rect:?} vs {tallest:?}");
+            if landscape {
+                assert!(drawer_rect.y <= gap + 0.5, "{name}: the side drawer takes all the height from the top edge: {drawer_rect:?}");
+            }
+            let field = form_rects(&h, &|item, target| item == DialogItem::Brush(BrushItem::Library(LibraryItem::Search)) && target == FormTarget::Field);
+            assert!(field.first().is_some_and(|f| f.max_y() <= keyboard_top), "{name}: the search field shows above the keyboard: {field:?}");
+            let results = form_rects(&h, &is_result);
+            assert!(results.iter().any(|r| r.y >= drawer_rect.y - 0.5 && r.max_y() <= keyboard_top + 0.5),
+                "{name}: a whole result row shows in the drawer above the keyboard while typing: {drawer_rect:?} {results:?}");
+
+            let out = h.host.key_event(&enter, h.now);
+            assert!(out.consumed, "{name}: Return is handled");
+            h.apply(out.into_ui_actions());
+            assert!(!h.host.text_input_active() && !h.host.ime_state().enabled, "{name}: Return ends editing so the keyboard hides");
+            assert_eq!(query_of(&h).as_deref(), Some(query), "{name}: the query stays");
+
+            full_screen(&mut h, chrome);
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+            let settled = h.host.target_rect(crate::TargetQuery::Drawer).unwrap_or_else(|| panic!("{name}: drawer after the keyboard hides"));
+            let normal = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).expanded);
+            assert!((settled.max_y() - normal.max_y()).abs() < 1.0 && settled.max_y() > keyboard_top + 1.0,
+                "{name}: the drawer returns to its layout without the keyboard: {settled:?} vs {normal:?}");
+            assert!(form_rects(&h, &is_result).into_iter().any(|r| r.y >= settled.y - 0.5 && r.max_y() <= settled.max_y() + 0.5), "{name}: the results stay");
+            assert_eq!(query_of(&h).as_deref(), Some(query), "{name}: the query stays after the keyboard hides");
+        }
+    }
+}
+
+#[test]
+fn a_keyboard_showing_or_hiding_keeps_the_drawer_top_where_it_is_and_settles_it_to_its_stop() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::DrawerPicker;
+    use layer_ui_kit::components::form::FormTarget;
+
+    let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() };
+    let edges = |top, right, bottom, left| ctk::EdgeInsets { top, right, bottom, left };
+    let ios_portrait = ctk::WindowInsets { safe_area: edges(62.0, 0.0, 34.0, 0.0), system_bars: edges(62.0, 0.0, 0.0, 0.0), status_bar_top: 62.0, ..Default::default() };
+    let note10_portrait = ctk::WindowInsets { safe_area: edges(38.0, 0.0, 46.0, 0.0), system_bars: edges(38.0, 0.0, 46.0, 0.0), status_bar_top: 38.0, ..Default::default() };
+    let full_screen = |h: &mut PhoneHarness, insets: ctk::WindowInsets| {
+        let mut chrome = ctk::WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+        chrome.insets = insets;
+        h.host.set_window_chrome(chrome);
+    };
+    let drawer_top = |h: &mut PhoneHarness, dt_ms: u64| -> f32 {
+        h.now += dt_ms * MS;
+        let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let width = h.viewport[0] - 2.0 * PhoneLayout::SHEET_EDGE_GAP;
+        let tops: Vec<f32> = glass_panels(&built).into_iter().filter(|(r, _)| (r.width - width).abs() < 1.0).map(|(r, _)| r.y).collect();
+        let [top] = tops[..] else { panic!("one drawer surface, got {tops:?}") };
+        if !built.actions.is_empty() {
+            for action in built.actions { h.session.dispatch(action).unwrap(); }
+            h.publish();
+        }
+        top
+    };
+    let keyboard_moves = |h: &mut PhoneHarness, insets: ctk::WindowInsets| -> Vec<f32> {
+        let mut tops = vec![drawer_top(h, 1_000)];
+        full_screen(h, insets);
+        tops.extend((0..4).map(|_| drawer_top(h, 1)));
+        tops.extend((0..60).map(|_| drawer_top(h, 16)));
+        tops
+    };
+    for (platform, viewport, chrome, keyboard) in [
+        (Platform::Ios, [402.0, 874.0], ios_portrait, 336.0),
+        (Platform::Android, [411.0, 891.0], ctk::WindowInsets::default(), 300.0),
+        (Platform::Android, [411.0, 869.0], note10_portrait, 378.0),
+    ] {
+        for (drawer, picker) in [("Filters", DrawerPicker::Filters), ("Brushes", DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing })] {
+            let mut instant_rests = Vec::new();
+            for reduced in [true, false] {
+                let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+                h.session.set_device_class(layer_ui::DeviceClass::Phone);
+                full_screen(&mut h, chrome);
+                h.settle();
+                h.host.set_reduced_motion(reduced);
+                h.apply([UiAction::Phone { action: PhoneAction::Picker { picker } }]);
+                let _ = drawer_top(&mut h, 1_000);
+                let layout = h.host.latest_layout();
+                let toggle = layout.hits.iter().find_map(|(r, hit)| layout.parts.form_part(*hit)
+                    .filter(|p| p.item == DialogItem::Brush(BrushItem::SearchToggle) && p.target == FormTarget::Activate).map(|_| *r));
+                let acts = h.tap(PhoneHarness::center(toggle.unwrap_or_else(|| panic!("{platform:?} {drawer}: search button"))));
+                h.apply(acts);
+                assert!(h.host.text_input_active(), "{platform:?} {drawer}: the search field takes text");
+                let shown = keyboard_moves(&mut h, ctk::WindowInsets { keyboard: edges(0.0, 0.0, keyboard, 0.0), ..chrome });
+                let out = h.host.key_event(&enter, h.now);
+                h.apply(out.into_ui_actions());
+                assert!(!h.host.text_input_active(), "{platform:?} {drawer}: Return hides the keyboard");
+                let hidden = keyboard_moves(&mut h, chrome);
+                for (index, (what, tops)) in [("shows", shown), ("hides", hidden)].into_iter().enumerate() {
+                    let name = format!("{platform:?} {drawer} reduced={reduced}: the keyboard {what}");
+                    let (before, rest) = (tops[0], *tops.last().unwrap());
+                    if reduced {
+                        assert!((tops[1] - rest).abs() < 0.5, "{name}: the drawer moves to its stop at once: {tops:?}");
+                        instant_rests.push(rest);
+                        continue;
+                    }
+                    assert!((rest - instant_rests[index]).abs() < 0.5, "{name}: settles at the stop reduced motion shows ({}): {tops:?}", instant_rests[index]);
+                    assert!(tops[..5].windows(2).all(|w| (w[1] - w[0]).abs() <= 2.0), "{name}: the drawer top stays where it was shown instead of jumping: {tops:?}");
+                    let toward = (rest - before).signum();
+                    assert!(tops.windows(2).all(|w| (w[1] - w[0]) * toward >= -1.0), "{name}: the top moves one way to its stop: {tops:?}");
+                    assert!(tops.iter().all(|top| (top - rest) * toward <= 1.0), "{name}: the top never passes its stop: {tops:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_drawer_surface_stays_put_while_the_keyboard_comes_and_goes_and_only_its_content_clears_the_keyboard() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::DrawerPicker;
+    use layer_ui_kit::components::form::FormTarget;
+
+    let rows_key = crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibraryRows.key();
+    let edges = |top, right, bottom, left| ctk::EdgeInsets { top, right, bottom, left };
+    let ios_portrait = ctk::WindowInsets { safe_area: edges(62.0, 0.0, 34.0, 0.0), system_bars: edges(62.0, 0.0, 0.0, 0.0), status_bar_top: 62.0, ..Default::default() };
+    let ios_landscape = ctk::WindowInsets { safe_area: edges(0.0, 62.0, 21.0, 62.0), ..Default::default() };
+    let note10_portrait = ctk::WindowInsets { safe_area: edges(38.0, 0.0, 46.0, 0.0), system_bars: edges(38.0, 0.0, 46.0, 0.0), status_bar_top: 38.0, ..Default::default() };
+    let note10_landscape = ctk::WindowInsets { safe_area: edges(0.0, 48.0, 0.0, 34.0), system_bars: edges(0.0, 48.0, 0.0, 0.0), ..Default::default() };
+    let full_screen = |h: &mut PhoneHarness, insets: ctk::WindowInsets| {
+        let mut chrome = ctk::WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+        chrome.insets = insets;
+        h.host.set_window_chrome(chrome);
+    };
+    let sample = |h: &mut PhoneHarness| -> (ctk_scene::Rect, ctk_scene::Radii, f32) {
+        h.now += 16 * MS;
+        let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let (surface, radii) = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::GlassPanel { rect, radii, transform, .. } => {
+                let [dx, dy] = world_translation(&built.scene.transforms, *transform);
+                Some((rect.translate(dx, dy), *radii))
+            }
+            _ => None,
+        }).max_by(|a, b| a.0.width.total_cmp(&b.0.width)).expect("drawer surface");
+        if !built.actions.is_empty() {
+            for action in built.actions { h.session.dispatch(action).unwrap(); }
+            h.publish();
+        }
+        let content = h.host.latest_layout().scroll_bindings.get(&rows_key).expect("drawer results").viewport_rect;
+        (surface, radii, content.max_y())
+    };
+    for (platform, viewport, chrome, keyboard) in [
+        (Platform::Ios, [402.0, 874.0], ios_portrait, 336.0),
+        (Platform::Ios, [874.0, 402.0], ios_landscape, 163.0),
+        (Platform::Android, [411.0, 869.0], note10_portrait, 330.0),
+        (Platform::Android, [869.0, 411.0], note10_landscape, 221.0),
+    ] {
+        for (drawer, picker) in [("Filters", DrawerPicker::Filters), ("Brushes", DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing })] {
+            let name = format!("{platform:?} {viewport:?} {drawer}");
+            let mut h = PhoneHarness::new(platform, viewport, 1.0, WorkspacePreset::Painter);
+            h.session.set_device_class(layer_ui::DeviceClass::Phone);
+            full_screen(&mut h, chrome);
+            h.settle();
+            h.host.set_reduced_motion(false);
+            h.apply([UiAction::Phone { action: PhoneAction::Picker { picker } }]);
+            let _ = sample(&mut h);
+            let layout = h.host.latest_layout();
+            let toggle = layout.hits.iter().find_map(|(r, hit)| layout.parts.form_part(*hit)
+                .filter(|p| p.item == DialogItem::Brush(BrushItem::SearchToggle) && p.target == FormTarget::Activate).map(|_| *r));
+            let acts = h.tap(PhoneHarness::center(toggle.unwrap_or_else(|| panic!("{name}: search button"))));
+            h.apply(acts);
+            assert!(h.host.text_input_active(), "{name}: the search field takes text");
+            for _ in 0..60 { let _ = sample(&mut h); }
+            let (rest, rest_radii, full_content) = sample(&mut h);
+            let keyboard_top = viewport[1] - keyboard;
+            for lag in -3i32..=3 {
+                for showing in [true, false] {
+                    let what = if showing { "shows" } else { "hides" };
+                    let report_at = (4 + lag) as usize;
+                    let mut frames = Vec::new();
+                    for frame in 0..30 {
+                        if frame == report_at {
+                            full_screen(&mut h, ctk::WindowInsets { keyboard: edges(0.0, 0.0, if showing { keyboard } else { 0.0 }, 0.0), ..chrome });
+                        }
+                        frames.push(sample(&mut h));
+                    }
+                    let case = format!("{name}: as the keyboard {what} with the app {lag} frames from it");
+                    assert!(frames.iter().all(|(surface, _, _)| (surface.max_y() - rest.max_y()).abs() < 0.5),
+                        "{case}, the drawer surface's bottom never moves: rest {rest:?}, frames {:?}", frames.iter().map(|f| f.0).collect::<Vec<_>>());
+                    assert!(frames.iter().all(|(_, radii, _)| radii == &rest_radii), "{case}, the drawer keeps its corner radii");
+                    let bottoms: Vec<f32> = frames.iter().map(|f| f.2).collect();
+                    let changes = bottoms.windows(2).filter(|w| (w[1] - w[0]).abs() > 1.0).count();
+                    assert_eq!(changes, 1, "{case}, the content's bottom changes once, on the frame the inset is reported: {bottoms:?}");
+                    if showing {
+                        assert!(bottoms[report_at..].iter().all(|bottom| *bottom <= keyboard_top + 1.0), "{case}, the content ends above the keyboard top {keyboard_top}: {bottoms:?}");
+                    } else {
+                        assert!(bottoms[report_at..].iter().all(|bottom| (bottom - full_content).abs() <= 1.0), "{case}, the content has its full height ({full_content}) at once: {bottoms:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_search_key_keeps_a_drawer_tall_and_closing_search_returns_it_to_its_stop_from_before_search() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::DrawerPicker;
+    use layer_ui_kit::components::form::FormTarget;
+
+    let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() };
+    let edges = |top, right, bottom, left| ctk::EdgeInsets { top, right, bottom, left };
+    let chrome = ctk::WindowInsets { safe_area: edges(62.0, 0.0, 34.0, 0.0), system_bars: edges(62.0, 0.0, 0.0, 0.0), status_bar_top: 62.0, ..Default::default() };
+    let keyboard = |h: &mut PhoneHarness, height: f32| {
+        let mut state = ctk::WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+        state.insets = ctk::WindowInsets { keyboard: edges(0.0, 0.0, height, 0.0), ..chrome };
+        h.host.set_window_chrome(state);
+    };
+    let settled_top = |h: &mut PhoneHarness| -> f32 {
+        let mut top = 0.0;
+        for _ in 0..60 {
+            h.now += 16 * MS;
+            let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+            top = glass_panels(&built).into_iter().map(|(r, _)| r).max_by(|a, b| a.width.total_cmp(&b.width)).expect("drawer surface").y;
+            if !built.actions.is_empty() {
+                for action in built.actions { h.session.dispatch(action).unwrap(); }
+                h.publish();
+            }
+        }
+        top
+    };
+    let tap_search_toggle = |h: &mut PhoneHarness, name: &str| {
+        let layout = h.host.latest_layout();
+        let toggle = layout.hits.iter().find_map(|(r, hit)| layout.parts.form_part(*hit)
+            .filter(|p| p.item == DialogItem::Brush(BrushItem::SearchToggle) && p.target == FormTarget::Activate).map(|_| *r));
+        let acts = h.tap(PhoneHarness::center(toggle.unwrap_or_else(|| panic!("{name}: search toggle"))));
+        h.apply(acts);
+    };
+    let pick = |picker| UiAction::Phone { action: PhoneAction::Picker { picker } };
+    for (drawer, open) in [
+        ("Filters", pick(DrawerPicker::Filters)),
+        ("Brushes", pick(DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing })),
+        ("Brush editor", UiAction::Invoke { command: CommandId::EditBrush }),
+    ] {
+        for starts_tall in [false, true] {
+            let name = format!("{drawer} opened {}", if starts_tall { "tall" } else { "at its open stop" });
+            let mut h = PhoneHarness::new(Platform::Ios, [402.0, 874.0], 1.0, WorkspacePreset::Painter);
+            h.session.set_device_class(layer_ui::DeviceClass::Phone);
+            keyboard(&mut h, 0.0);
+            h.settle();
+            h.host.set_reduced_motion(false);
+            h.apply([open.clone()]);
+            let open_top = settled_top(&mut h);
+            if starts_tall {
+                let layout = h.host.latest_layout();
+                let grip = layout.hits.iter().find(|(_, hit)| crate::phone::is_sheet_grip(&layout.parts, **hit)).map(|(r, _)| *r).expect("sheet grip");
+                let acts = h.tap(PhoneHarness::center(grip));
+                h.apply(acts);
+            }
+            let before_search = settled_top(&mut h);
+            assert_eq!(before_search < open_top - 50.0, starts_tall, "{name}: starting stop {before_search} vs open {open_top}");
+            tap_search_toggle(&mut h, &name);
+            assert!(h.host.text_input_active(), "{name}: the search field takes text");
+            keyboard(&mut h, 336.0);
+            let tall = settled_top(&mut h);
+            assert!(tall < open_top - 50.0, "{name}: search raises the drawer to its tall stop: {tall} vs open {open_top}");
+            let out = h.host.key_event(&enter, h.now);
+            h.apply(out.into_ui_actions());
+            assert!(!h.host.text_input_active(), "{name}: the search key hides the keyboard");
+            keyboard(&mut h, 0.0);
+            let after_search_key = settled_top(&mut h);
+            assert!((after_search_key - tall).abs() < 0.5, "{name}: the search key keeps the tall stop: {after_search_key} vs {tall}");
+            tap_search_toggle(&mut h, &name);
+            let after_close = settled_top(&mut h);
+            assert!((after_close - before_search).abs() < 0.5, "{name}: closing search returns the drawer to its stop from before search: {after_close} vs {before_search}");
+        }
+    }
+}
+
+#[test]
 fn closing_a_drawer_search_stays_closed_when_a_snapshot_from_before_the_close_arrives() {
     use crate::brush_library::LibraryItem;
     use crate::brush_settings::BrushItem;
@@ -2287,6 +2622,53 @@ fn closing_a_drawer_search_stays_closed_when_a_snapshot_from_before_the_close_ar
 }
 
 #[test]
+fn composing_in_a_drawer_search_shows_the_word_and_filters_before_it_is_committed() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::DrawerPicker;
+    use layer_ui_kit::components::form::FormTarget;
+
+    let parts = |h: &PhoneHarness, pick: &dyn Fn(DialogItem, FormTarget) -> bool| -> Vec<ctk_scene::Rect> {
+        let layout = h.host.latest_layout();
+        layout.hits.iter().filter_map(|(r, hit)| layout.parts.form_part(*hit).filter(|p| pick(p.item, p.target)).map(|_| *r)).collect()
+    };
+    let results = |h: &PhoneHarness| parts(h, &|item, target| target == FormTarget::Activate
+        && matches!(item, DialogItem::Brush(BrushItem::Library(LibraryItem::FilterRow(_) | LibraryItem::Brush(_))))).len();
+    let query_of = |h: &PhoneHarness| h.snap.brush_settings.as_deref()
+        .and_then(|v| v.drawer_picker.as_deref().map(|p| p.search_query.clone()).or_else(|| v.library.as_deref().map(|l| l.search_query.clone())));
+    for platform in [Platform::Android, Platform::Web] {
+        for (drawer, picker, word) in [
+            ("Filters", DrawerPicker::Filters, "blu"),
+            ("Brushes", DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing }, "mapp"),
+        ] {
+            let name = format!("{platform:?} {drawer}");
+            let mut h = PhoneHarness::new(platform, [411.0, 869.0], 1.0, WorkspacePreset::Painter);
+            h.session.set_device_class(layer_ui::DeviceClass::Phone);
+            h.apply([UiAction::Phone { action: PhoneAction::Picker { picker } }]);
+            let _ = h.frame();
+            let toggle = parts(&h, &|item, target| item == DialogItem::Brush(BrushItem::SearchToggle) && target == FormTarget::Activate);
+            let acts = h.tap(PhoneHarness::center(*toggle.first().unwrap_or_else(|| panic!("{name}: search button"))));
+            h.apply(acts);
+            let _ = h.frame();
+            let unfiltered = results(&h);
+            for end in 1..=word.len() {
+                let at = end as i32;
+                let ime = ctk::ImeEvent { preedit: Some(word[..end].into()), preedit_cursor: Some((at, at)), ..Default::default() };
+                let out = h.host.ime_event(&ime, h.now);
+                h.apply(out.into_ui_actions());
+            }
+            let built = h.frame();
+            assert!(h.host.text_input_active(), "{name}: the word is still being composed in the field");
+            assert_eq!(query_of(&h).as_deref(), Some(word), "{name}: the list filters by the composing word");
+            assert!(text_runs(&built).iter().any(|text| text == word), "{name}: the field shows the composing word: {:?}", text_runs(&built));
+            let filtered = results(&h);
+            assert!(filtered > 0 && filtered < unfiltered, "{name}: the list narrows to matches while composing: {unfiltered} -> {filtered}");
+        }
+    }
+}
+
+#[test]
 fn steer9_short_phone_search_sheet_with_keyboard_does_not_overlap_detail_line() {
     for (viewport, kb_bottom) in [([390.0, 844.0], 430.0), ([844.0, 390.0], 170.0)] {
         let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Illustrator);
@@ -2304,22 +2686,27 @@ fn steer9_short_phone_search_sheet_with_keyboard_does_not_overlap_detail_line() 
         let result_labels: Vec<&str> = search.results.iter().map(|r| r.label.as_str()).collect();
         let mut detail_rects = Vec::new();
         let mut row_rects = Vec::new();
+        let mut results_bottom = 0.0f32;
         for cmd in &built.scene.display_list.commands {
             let DrawCmd::TextRun(run) = cmd else { continue };
             let [dx, dy] = world_translation(&built.scene.transforms, run.transform);
             let rect = ctk_scene::Rect::new(run.rect.x + dx, run.rect.y + dy, run.rect.width, run.rect.height);
-            let visible = run.clip.and_then(|cid| built.scene.clips.get(cid)).map_or(rect, |c| rect.intersect(c.rect));
+            let clip = run.clip.and_then(|cid| built.scene.clips.get(cid)).map(|c| c.rect);
+            let visible = clip.map_or(rect, |c| rect.intersect(c));
+            let is_row = result_labels.contains(&run.text.as_ref());
+            if is_row {
+                results_bottom = results_bottom.max(clip.map_or(rect.max_y(), |c| rect.max_y().min(c.max_y())));
+            }
             if visible.is_empty() { continue; }
             if run.text.as_ref() == detail {
                 detail_rects.push(visible);
-            } else if result_labels.contains(&run.text.as_ref()) {
+            } else if is_row {
                 row_rects.push((run.text.to_string(), visible));
             }
         }
         assert!(!detail_rects.is_empty(), "detail line painted on short search sheet in {viewport:?}");
         for d in &detail_rects {
-            let last_row = row_rects.iter().map(|(_, r)| r.max_y()).fold(0.0, f32::max);
-            assert!(d.y - last_row < 32.0, "the reason sits under the results, not at the sheet's far end, in {viewport:?}: {d:?} after {last_row}");
+            assert!(d.y - results_bottom < 32.0, "the reason sits under the results, not at the sheet's far end, in {viewport:?}: {d:?} after {results_bottom}");
             for (label, r) in &row_rects {
                 let overlap = !r.intersect(*d).is_empty();
                 assert!(!overlap, "result row '{label}' ({r:?}) overlaps detail line ({d:?}) in {viewport:?}");

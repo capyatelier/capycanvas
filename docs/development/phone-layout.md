@@ -185,15 +185,26 @@ is no bridge joining a tile to its sheet.
     Painting on the canvas leaves Brush Settings open for live testing.
   - Three stops: closed, open and expanded. Expanded leaves a 72 px
     (`SHEET_GRID_GAP`) strip of canvas clear of the grid, accounting for the
-    8 px gap and any open keyboard. If that leaves less than 160 px
-    (`SHEET_MIN_EXPANDED`), the sheet opens as a full-screen page inside the
-    safe area. Stops within 12 px (`SHEET_STOP_MERGE`) merge.
+    8 px gap. If that leaves less than 160 px (`SHEET_MIN_EXPANDED`), the
+    sheet opens as a full-screen page inside the safe area. Stops within 12 px
+    (`SHEET_STOP_MERGE`) merge.
+  - The keyboard never moves or reshapes a sheet: its surface keeps its stops
+    and corners and rests behind the keyboard, so it is already in place
+    whenever the keyboard leaves. Only its content (scroll area, results and
+    focused field) ends above the keyboard top
+    (`PhoneSheetLayout::keyboard_top`), from the build where the host reports
+    the keyboard's final height.
   - Canvas panels (Refine Selection, Frequency Separation, Simplify Paths, pen
     calibration) use two stops, open and closed: swiping down cancels and
     Done/Apply commits while the canvas stays live.
   - Search Commands and any sheet with a focused text field open at the
-    expanded stop resting on the keyboard (`command_search_placement_in`) and
-    shrink to fit under the grid.
+    expanded stop while the keyboard shows. A sheet sized to its content grows
+    by the part the keyboard covers, through the sheet spring. Return, Search or Done in a search field ends
+    editing while the on-screen keyboard shows (`TextField` adds
+    `UpdateOp::Blur`): the keyboard hides and the query, its results and the
+    expanded stop stay. Closing a drawer search returns a bottom sheet to the
+    stop it had when the search took the keyboard
+    (`PhoneSheetHost::stop_before_search`).
 - **Grip and motion.** A thin pill grip (32 × 3 px, inset 4 px, 24 px hit band)
   sits inside the sheet's leading margin and adds no height. The grip, the
   measured header and the leading edge's reach (`phone::sheet_edge_claim`,
@@ -203,7 +214,10 @@ is no bridge joining a tile to its sheet.
   (`edge_sheet_fling`) release settles to the nearest stop; faster flicks step
   one stop in the flick direction. One spring (`edge_sheet_spring`, damping
   0.9, stiffness 700, ~0.24 s, no visible bounce) carries release velocity, and
-  pulling past expanded rubber-bands.
+  pulling past expanded rubber-bands. When the keyboard or the sheet's layout
+  changes, the sheet's leading edge stays where it is shown
+  (`EdgeSheetSample::travel_for_leading_edge`) and the same spring carries it
+  to its new stop.
 - **Live canvas and closing.** The grid stays live while a sheet is open:
   tapping another tile swaps content in place, and tapping the active tile
   closes the sheet. Edge sliders slide away and floating bars fade in step with
@@ -483,8 +497,8 @@ Layout History defer layout adoption until confirmation.
 - **Canvas panels and Search.** Refine Selection, Frequency Separation,
   Simplify Paths and pen response/tilt calibration open as two-stop floating
   sheets over the live canvas (swiping down cancels; Done applies). Command
-  Search opens as a sheet at the expanded stop resting on the keyboard
-  (`command_search_placement_in`).
+  Search opens as a sheet at the expanded stop, its results ending above the
+  keyboard.
 - **Shared rules.** Shared Rust (`DialogPresentation`, `DialogIntent`) decides
   each dialog's role, modality, frame and pane fit; `DialogIntent::alert_editor`
   keeps editor routing on phones. Only canvas panels pass a content-measurement

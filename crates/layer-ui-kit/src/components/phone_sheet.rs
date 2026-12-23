@@ -230,10 +230,8 @@ impl EdgeSheetSample {
             return bounds_to_rect(policy.layout.full_bounds);
         }
         let open = bounds_to_rect(policy.layout.open);
-        let (axis, _) = edge_sheet_axis_sign(policy.edge);
-        let open_ext = (if axis == 1 { open.height } else { open.width }).max(1.0);
-        let exp = bounds_to_rect(policy.layout.expanded);
-        let exp_ext = (if axis == 1 { exp.height } else { exp.width }).max(open_ext);
+        let open_ext = Self::extent_of(policy.edge, open);
+        let exp_ext = Self::extent_of(policy.edge, bounds_to_rect(policy.layout.expanded)).max(open_ext);
         Self::rect_for_extent(policy.edge, open, slide_extent.clamp(open_ext, exp_ext))
     }
 
@@ -248,9 +246,57 @@ impl EdgeSheetSample {
     }
 
     pub fn base_extent(policy: &PhoneSheetPolicy) -> f32 {
-        let rect = Self::base_rect(policy);
-        let (axis, _) = edge_sheet_axis_sign(policy.edge);
+        Self::extent_of(policy.edge, Self::base_rect(policy))
+    }
+
+    fn extent_of(edge: Edge, rect: Rect) -> f32 {
+        let (axis, _) = edge_sheet_axis_sign(edge);
         (if axis == 1 { rect.height } else { rect.width }).max(1.0)
+    }
+
+    fn leading_edge(edge: Edge, rect: Rect) -> f32 {
+        match edge {
+            Edge::Bottom => rect.y,
+            Edge::Top => rect.max_y(),
+            Edge::Right => rect.x,
+            Edge::Left => rect.max_x(),
+        }
+    }
+
+    fn placement(viewport: [f32; 2], policy: &PhoneSheetPolicy, base_rect: Rect, travel_extent: f32) -> (Rect, [f32; 2]) {
+        let edge = policy.edge;
+        let base_extent = Self::extent_of(edge, base_rect);
+        let closed_travel = Self::closed_travel_for(edge, viewport, base_rect);
+        if policy.layout.full_page {
+            let delta = ((1.0 - (travel_extent / base_extent).min(1.0)) * closed_travel).max(0.0);
+            (base_rect, edge_sheet_slide_offset(edge, delta))
+        } else if travel_extent <= base_extent + 0.5 {
+            let delta = if travel_extent >= 0.0 {
+                (1.0 - (travel_extent / base_extent).min(1.0)) * closed_travel
+            } else {
+                closed_travel - travel_extent
+            };
+            (base_rect, edge_sheet_slide_offset(edge, delta))
+        } else {
+            (Self::rect_for_extent(edge, base_rect, travel_extent), [0.0, 0.0])
+        }
+    }
+
+    pub fn leading_edge_slide(viewport: [f32; 2], policy: &PhoneSheetPolicy, slide_extent: f32, travel_extent: f32) -> f32 {
+        let (frame, [dx, dy]) = Self::placement(viewport, policy, Self::slide_base_rect(policy, slide_extent), travel_extent);
+        Self::leading_edge(policy.edge, frame.translate(dx, dy))
+    }
+
+    pub fn travel_for_leading_edge(viewport: [f32; 2], policy: &PhoneSheetPolicy, slide_extent: f32, leading_edge: f32) -> f32 {
+        let base_rect = Self::slide_base_rect(policy, slide_extent);
+        let base_extent = Self::extent_of(policy.edge, base_rect);
+        let (_, sign) = edge_sheet_axis_sign(policy.edge);
+        let beyond = (leading_edge - Self::leading_edge(policy.edge, base_rect)) * sign;
+        if beyond >= 0.0 {
+            base_extent + if policy.layout.full_page { 0.0 } else { beyond }
+        } else {
+            (base_extent * (1.0 + beyond / Self::closed_travel_for(policy.edge, viewport, base_rect))).max(0.0)
+        }
     }
 
     fn build(
@@ -264,22 +310,8 @@ impl EdgeSheetSample {
     ) -> Self {
         let edge = policy.edge;
         let full_page = policy.layout.full_page;
-        let (axis, _) = edge_sheet_axis_sign(edge);
-        let base_extent = (if axis == 1 { base_rect.height } else { base_rect.width }).max(1.0);
         let closed_travel = Self::closed_travel_for(edge, viewport, base_rect);
-        let (frame_rect, offset) = if full_page {
-            let delta = ((1.0 - (travel_extent / base_extent).min(1.0)) * closed_travel).max(0.0);
-            (base_rect, edge_sheet_slide_offset(edge, delta))
-        } else if travel_extent <= base_extent + 0.5 {
-            let delta = if travel_extent >= 0.0 {
-                (1.0 - (travel_extent / base_extent).min(1.0)) * closed_travel
-            } else {
-                closed_travel - travel_extent
-            };
-            (base_rect, edge_sheet_slide_offset(edge, delta))
-        } else {
-            (Self::rect_for_extent(edge, base_rect, travel_extent), [0.0, 0.0])
-        };
+        let (frame_rect, offset) = Self::placement(viewport, policy, base_rect, travel_extent);
 
         let inner = theme.metrics.radius.surface;
         let [tl, tr, br, bl] = policy.layout.corner_radii;
@@ -290,7 +322,8 @@ impl EdgeSheetSample {
         };
 
         let show_grip = show_grip && !full_page;
-        let effective_padding = if full_page { [0.0; 4] } else { policy.layout.content_padding.map(|v| v.max(0.0)) };
+        let [pad_l, pad_t, pad_r, pad_b] = if full_page { [0.0; 4] } else { policy.layout.content_padding.map(|v| v.max(0.0)) };
+        let effective_padding = [pad_l, pad_t, pad_r, pad_b.max(frame_rect.max_y() - policy.layout.keyboard_top)];
         let surface_rect = frame_rect.translate(offset[0], offset[1]);
         let visible_rect = surface_rect.intersect(Rect::from_size(viewport));
         let (grip_rect, grip_hit) = if show_grip && !surface_rect.is_empty() {
@@ -404,9 +437,7 @@ impl EdgeSheetSample {
     }
 
     pub fn retained_extent_for(policy: &PhoneSheetPolicy, slide_extent: f32, live_extent: f32) -> f32 {
-        let base_rect = Self::slide_base_rect(policy, slide_extent);
-        let (axis, _) = edge_sheet_axis_sign(policy.edge);
-        let base_ext = (if axis == 1 { base_rect.height } else { base_rect.width }).max(1.0);
+        let base_ext = Self::extent_of(policy.edge, Self::slide_base_rect(policy, slide_extent));
         if policy.layout.full_page || live_extent <= base_ext + 0.5 {
             base_ext
         } else {

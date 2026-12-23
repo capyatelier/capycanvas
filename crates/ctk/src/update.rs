@@ -73,6 +73,7 @@ pub enum UpdateOp<I> {
     Intent(I),
     Effect(Effect),
     Focus(NodeId),
+    Blur(NodeId),
     InitialTextFocus(NodeId),
     WindowCommand(WindowCommand),
 }
@@ -83,6 +84,7 @@ impl<I> UpdateOp<I> {
             Self::Intent(i) => UpdateOp::Intent(f(i)),
             Self::Effect(e) => UpdateOp::Effect(e),
             Self::Focus(n) => UpdateOp::Focus(n),
+            Self::Blur(n) => UpdateOp::Blur(n),
             Self::InitialTextFocus(n) => UpdateOp::InitialTextFocus(n),
             Self::WindowCommand(c) => UpdateOp::WindowCommand(c),
         }
@@ -245,6 +247,11 @@ impl<I> Update<I> {
         self
     }
 
+    pub fn with_blur(mut self, node: NodeId) -> Self {
+        self.ops.push(UpdateOp::Blur(node));
+        self
+    }
+
     pub fn with_initial_text_focus(mut self, node: NodeId) -> Self {
         self.ops.push(UpdateOp::InitialTextFocus(node));
         self
@@ -285,6 +292,13 @@ impl<I> Update<I> {
     pub fn last_focus(&self) -> Option<NodeId> {
         self.ops.iter().rev().find_map(|op| match op {
             UpdateOp::Focus(node) => Some(*node),
+            _ => None,
+        })
+    }
+
+    pub fn blurred(&self) -> Option<NodeId> {
+        self.ops.iter().rev().find_map(|op| match op {
+            UpdateOp::Blur(node) => Some(*node),
             _ => None,
         })
     }
@@ -364,6 +378,7 @@ impl<I> Update<I> {
                 UpdateOp::Intent(i) => out.merge(f(i)),
                 UpdateOp::Effect(e) => out.push_effect(e),
                 UpdateOp::Focus(n) => out.push_focus(n),
+                UpdateOp::Blur(n) => out.ops.push(UpdateOp::Blur(n)),
                 UpdateOp::InitialTextFocus(n) => out.ops.push(UpdateOp::InitialTextFocus(n)),
                 UpdateOp::WindowCommand(cmd) => out.ops.push(UpdateOp::WindowCommand(cmd)),
             }

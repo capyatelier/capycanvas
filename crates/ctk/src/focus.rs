@@ -88,6 +88,7 @@ pub struct FocusManager {
     focused_takes_text: bool,
     modality: FocusModality,
     primary_input: crate::PrimaryInput,
+    on_screen_keyboard: bool,
     ime_composing: bool,
     next_scope_id: u64,
 }
@@ -112,6 +113,7 @@ impl FocusManager {
             focused_takes_text: false,
             modality: FocusModality::Programmatic,
             primary_input: crate::PrimaryInput::Mouse,
+            on_screen_keyboard: false,
             ime_composing: false,
             next_scope_id: 1,
         }
@@ -119,6 +121,8 @@ impl FocusManager {
 
     pub fn set_primary_input(&mut self, input: crate::PrimaryInput) { self.primary_input = input; }
     pub fn primary_input(&self) -> crate::PrimaryInput { self.primary_input }
+    pub fn set_on_screen_keyboard(&mut self, shown: bool) { self.on_screen_keyboard = shown; }
+    pub fn on_screen_keyboard(&self) -> bool { self.on_screen_keyboard }
 
     pub fn begin_frame(&mut self) {
         self.entries.clear();

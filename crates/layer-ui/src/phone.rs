@@ -816,6 +816,7 @@ pub struct PhoneSheetLayout {
     pub content_padding: [f32; 4],
     pub corner_radii: [f32; 4],
     pub merged: bool,
+    pub keyboard_top: f32,
 }
 
 impl PhoneSheetLayout {
@@ -1222,7 +1223,7 @@ impl PhoneLayout {
             x: cl,
             y: ct,
             width: (w - cl - cr).max(1.0),
-            height: (h - ct - cb.max(self.keyboard)).max(1.0),
+            height: (h - ct - cb).max(1.0),
         };
         let scale = Self::drawer_scale();
         let inner = scale.corner_radius();
@@ -1230,7 +1231,8 @@ impl PhoneLayout {
         let outer = |r: f32| if r > 0.0 { (r - gap).max(inner) } else { inner };
         let extra = |inset: f32| (inset - gap - pad).max(0.0);
         let [nw, ne, se, sw] = self.corners;
-        let bottom_pad = if self.keyboard > 0.0 { 0.0 } else { extra(cb) };
+        let bottom_pad = extra(cb);
+        let keyboard_top = h - self.keyboard;
         let sheet_edge_landscape = if self.swapped { Edge::Left } else { Edge::Right };
         let sheet_side = usize::from(sheet_edge_landscape == Edge::Right);
         let landscape_pill_clear = match self.window_pills[sheet_side] {
@@ -1238,20 +1240,16 @@ impl PhoneLayout {
             None => gap,
         };
         let sheet_y = landscape_pill_clear.max(gap);
-        let sheet_h = (h - sheet_y - gap - self.keyboard).max(0.0);
+        let sheet_h = (h - sheet_y - gap).max(0.0);
 
         let (edge, raw_expanded, raw_open, min_ok, full_extent, corner_radii, content_padding) = if !self.landscape {
-            let raw_expanded = h - gap - self.keyboard - (self.grid.y + self.grid.height + Self::SHEET_GRID_GAP);
+            let raw_expanded = h - gap - (self.grid.y + self.grid.height + Self::SHEET_GRID_GAP);
             let raw_open = if tall {
                 (h * 0.55).min(w * 1.15).floor()
             } else {
                 (h * 0.5).floor().min(w)
             };
-            let corner_radii = if self.keyboard > 0.0 {
-                [inner, inner, 0.0, 0.0]
-            } else {
-                [inner, inner, outer(se), outer(sw)]
-            };
+            let corner_radii = [inner, inner, outer(se), outer(sw)];
             let content_padding = [extra(cl), 0.0, extra(cr), bottom_pad];
             (
                 Edge::Bottom,
@@ -1274,11 +1272,10 @@ impl PhoneLayout {
             } else {
                 (w * 0.5).floor().min(h)
             };
-            let corner_radii = match (edge, self.keyboard > 0.0) {
-                (Edge::Right, true) => [inner, outer(ne), 0.0, 0.0],
-                (Edge::Right, false) => [inner, outer(ne), outer(se), inner],
-                (_, true) => [outer(nw), inner, 0.0, 0.0],
-                (_, false) => [outer(nw), inner, inner, outer(sw)],
+            let corner_radii = if edge == Edge::Right {
+                [inner, outer(ne), outer(se), inner]
+            } else {
+                [outer(nw), inner, inner, outer(sw)]
             };
             let top_pad = (ct - sheet_y - pad).max(0.0);
             let content_padding = if edge == Edge::Right {
@@ -1308,6 +1305,7 @@ impl PhoneLayout {
                 content_padding: [0.0; 4],
                 corner_radii: [0.0; 4],
                 merged: true,
+                keyboard_top,
             };
         }
 
@@ -1322,7 +1320,7 @@ impl PhoneLayout {
         };
         let rect_for = |extent: f32| match edge {
             Edge::Bottom => {
-                let bottom_y = (h - gap - self.keyboard).max(gap);
+                let bottom_y = (h - gap).max(gap);
                 Bounds { x: gap, y: bottom_y - extent, width: (w - 2.0 * gap).max(1.0), height: extent }
             }
             Edge::Right => Bounds { x: w - gap - extent, y: sheet_y, width: extent, height: sheet_h },
@@ -1338,6 +1336,7 @@ impl PhoneLayout {
             content_padding,
             corner_radii,
             merged,
+            keyboard_top,
         }
     }
 
@@ -1355,8 +1354,10 @@ impl PhoneLayout {
         let starts_expanded = matches!(kind, PhoneSheetKind::CommandSearch);
         let show_grip = !matches!(kind, PhoneSheetKind::Alert);
         let mut layout = self.sheet_layout(tall);
+        let covered = layout.open.y + layout.open.height - layout.keyboard_top;
+        let lift = if keyboard_focused && layout.edge == Edge::Bottom { covered.max(0.0) } else { 0.0 };
         if !layout.full_page
-            && let Some(natural) = natural_extent.filter(|v| v.is_finite() && *v > 0.0)
+            && let Some(natural) = natural_extent.filter(|v| v.is_finite() && *v > 0.0).map(|v| v + lift)
         {
             if two_stop {
                 let max_ext = layout.expanded_extent();

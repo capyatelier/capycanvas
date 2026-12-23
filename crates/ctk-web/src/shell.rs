@@ -2,7 +2,8 @@ use crate::a11y::WebAccessibility;
 use crate::clock::{event_ns, now_ns};
 use crate::host::{self, FrameLoopHost};
 use crate::layout::{
-    LayoutPublishKey, SAFE_AREA_PROBES, insets_from_probe_sizes, safe_area_probe_styles, should_publish_layout,
+    LayoutPublishKey, SAFE_AREA_PROBES, VisualViewport, insets_from_probe_sizes, keyboard_inset, opens_a_virtual_keyboard, pin_holds,
+    safe_area_probe_styles, should_publish_layout, visible_bottom,
 };
 use crate::pointer::{
     RawWebPointerEvent, RawWebPointerSample, WebPointerKind, WebPointerNormalizer, logical_from_client,
@@ -145,6 +146,8 @@ struct WebShell {
     scale: f64,
     physical: [u32; 2],
     css_size: [f64; 2],
+    pinned_width: Option<f64>,
+    pointer_down_kind: SurfacePointerKind,
     rotation: Option<DisplayRotation>,
     published: Option<LayoutPublishKey>,
     layout_frame: Option<(i32, Closure<dyn FnMut(f64)>)>,
@@ -196,7 +199,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             .map_err(|_| "The shell parent is not an HTML element")?;
         document.set_title(&config.title);
         let style = root.style();
-        for (name, value) in [("position", "relative"), ("overflow", "hidden")] {
+        for (name, value) in [("position", "fixed"), ("left", "0"), ("top", "0"), ("overflow", "clip")] {
             let _ = style.set_property(name, value);
         }
         apply_non_text_surface(&style);
@@ -226,6 +229,8 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             scale,
             physical: [0, 0],
             css_size: [0.0, 0.0],
+            pinned_width: None,
+            pointer_down_kind: SurfacePointerKind::Mouse,
             rotation: display_rotation(),
             published: None,
             layout_frame: None,
@@ -375,6 +380,11 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
         on(&query, "change", |shell, _| shell.sample_layout(None, true));
     }
     on(&window, "orientationchange", |shell, _| shell.schedule_layout_sample());
+    if let Some(viewport) = window.visual_viewport() {
+        for name in ["resize", "scroll"] {
+            on(&viewport, name, |shell, _| shell.schedule_layout_sample());
+        }
+    }
     if let Some(orientation) = js_sys::Reflect::get(&window, &"screen".into())
         .ok()
         .and_then(|screen| js_sys::Reflect::get(&screen, &"orientation".into()).ok())
@@ -424,6 +434,11 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
     let _ = document.add_event_listener_with_callback_and_add_event_listener_options("keydown", keydown.as_ref().unchecked_ref(), &options);
     listeners.push(Listener { target: document.clone().into(), name: "keydown", closure: keydown });
     listeners
+}
+
+fn visual_viewport() -> Option<VisualViewport> {
+    let viewport = web_sys::window()?.visual_viewport()?;
+    Some(VisualViewport { offset_top: viewport.offset_top(), height: viewport.height(), scale: viewport.scale() })
 }
 
 fn leave_guard() -> Option<Listener> {
@@ -527,7 +542,14 @@ impl WebShell {
     }
 
     fn sample_layout(&mut self, observed: Option<([u32; 2], f64, [f64; 2])>, force: bool) {
-        let (physical, scale, css_size) = match observed {
+        let root = self.root.get_bounding_client_rect();
+        let visible_below_canvas = visible_bottom(root.bottom(), visual_viewport()) - root.bottom();
+        let released = self.pinned_width.is_some_and(|pinned| !pin_holds(pinned, self.ime.enabled(), root.width(), visible_below_canvas));
+        if released {
+            self.pinned_width = None;
+            let _ = self.root.style().remove_property("height");
+        }
+        let (physical, scale, css_size) = match observed.filter(|_| !released) {
             Some(observed) => observed,
             None => {
                 let scale = web_sys::window().map_or(self.scale, |window| window.device_pixel_ratio()).max(0.5);
@@ -549,7 +571,8 @@ impl WebShell {
         let physical = physical.map(|n| n.max(1));
         let rotation = display_rotation().or(self.rotation);
         let safe_area = self.safe_area();
-        let key = LayoutPublishKey::new(physical, scale, rotation, safe_area);
+        let keyboard = keyboard_inset(self.root.get_bounding_client_rect().bottom(), visual_viewport());
+        let key = LayoutPublishKey::new(physical, scale, rotation, safe_area, keyboard);
         if !should_publish_layout(self.published, key, force) {
             return;
         }
@@ -573,10 +596,10 @@ impl WebShell {
             let _ = style.set_property("width", &format!("{}px", f64::from(physical[0]) / scale));
             let _ = style.set_property("height", &format!("{}px", f64::from(physical[1]) / scale));
         }
-        self.publish_layout(safe_area);
+        self.publish_layout(WindowInsets { safe_area, keyboard, ..WindowInsets::default() });
     }
 
-    fn publish_layout(&mut self, safe_area: EdgeInsets) {
+    fn publish_layout(&mut self, insets: WindowInsets) {
         self.serial = self.serial.wrapping_add(1).max(1);
         let document = web_sys::window().and_then(|window| window.document());
         let fullscreen = document.as_ref().is_some_and(|document| document.fullscreen_element().is_some());
@@ -587,7 +610,7 @@ impl WebShell {
             maximized: true,
             fullscreen,
             browser_fullscreen: !fullscreen && browser_fullscreen_query().is_some_and(|query| query.matches()),
-            insets: WindowInsets { safe_area, ..WindowInsets::default() },
+            insets,
             tiled: TiledEdges::default(),
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },
             activated: document.as_ref().is_some_and(|document| document.has_focus().unwrap_or(true)),
@@ -756,6 +779,7 @@ impl WebShell {
         let kind = event.type_();
         if kind == "pointerdown" {
             let pointer_kind = SurfacePointerKind::from_dom(&event.pointer_type());
+            self.pointer_down_kind = pointer_kind;
             let target = classify_event_target(event.as_ref(), &self.root, &self.text, self.ime.enabled());
             if should_prevent_default(SurfaceEvent::PointerDown(pointer_kind), target) {
                 event.prevent_default();
@@ -914,12 +938,20 @@ impl WebShell {
         let _ = self.text.set_attribute("enterkeyhint", hint);
         match self.ime.set_state(state) {
             Some(ImeFocus::Gained) => {
+                let canvas_bottom = self.root.get_bounding_client_rect().bottom();
+                if opens_a_virtual_keyboard(self.pointer_down_kind) && visible_bottom(canvas_bottom, visual_viewport()) >= canvas_bottom - 0.5 {
+                    let _ = self.root.style().remove_property("height");
+                    let root = self.root.get_bounding_client_rect();
+                    self.pinned_width = Some(root.width());
+                    let _ = self.root.style().set_property("height", &format!("{}px", root.height()));
+                }
                 apply_editable_text_surface(&self.text.style());
                 let options = web_sys::FocusOptions::new();
                 options.set_prevent_scroll(true);
                 let _ = self.text.focus_with_options(&options);
             }
             Some(ImeFocus::Lost) => {
+                self.schedule_layout_sample();
                 let _ = self.text.blur();
                 self.text.set_value("");
                 apply_non_text_surface(&self.text.style());

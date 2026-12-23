@@ -1,3 +1,4 @@
+use crate::surface_policy::SurfacePointerKind;
 use ctk::EdgeInsets;
 use ctk_runtime::state::DisplayRotation;
 
@@ -7,6 +8,7 @@ pub(crate) struct LayoutPublishKey {
     scale_bits: u64,
     rotation: Option<DisplayRotation>,
     safe_area_bits: [u32; 4],
+    keyboard_bits: [u32; 4],
 }
 
 impl LayoutPublishKey {
@@ -15,20 +17,40 @@ impl LayoutPublishKey {
         scale: f64,
         rotation: Option<DisplayRotation>,
         safe_area: EdgeInsets,
+        keyboard: EdgeInsets,
     ) -> Self {
         let bits = |value: f32| if value == 0.0 { 0.0f32.to_bits() } else { value.to_bits() };
+        let edges = |insets: EdgeInsets| [insets.top, insets.right, insets.bottom, insets.left].map(bits);
         Self {
             physical,
             scale_bits: (scale + 0.0).to_bits(),
             rotation,
-            safe_area_bits: [
-                bits(safe_area.top),
-                bits(safe_area.right),
-                bits(safe_area.bottom),
-                bits(safe_area.left),
-            ],
+            safe_area_bits: edges(safe_area),
+            keyboard_bits: edges(keyboard),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct VisualViewport { pub(crate) offset_top: f64, pub(crate) height: f64, pub(crate) scale: f64 }
+
+pub(crate) fn visible_bottom(canvas_bottom: f64, viewport: Option<VisualViewport>) -> f64 {
+    match viewport {
+        Some(VisualViewport { offset_top, height, scale }) if (scale - 1.0).abs() < 0.01 => offset_top + height,
+        _ => canvas_bottom,
+    }
+}
+
+pub(crate) fn keyboard_inset(canvas_bottom: f64, viewport: Option<VisualViewport>) -> EdgeInsets {
+    EdgeInsets { bottom: (canvas_bottom - visible_bottom(canvas_bottom, viewport)).round().max(0.0) as f32, ..EdgeInsets::default() }
+}
+
+pub(crate) fn opens_a_virtual_keyboard(pointer_down_kind: SurfacePointerKind) -> bool {
+    pointer_down_kind != SurfacePointerKind::Mouse
+}
+
+pub(crate) fn pin_holds(pinned_width: f64, focused: bool, width: f64, visible_below_canvas: f64) -> bool {
+    (pinned_width - width).abs() < 0.5 && (focused || visible_below_canvas.abs() >= 0.5)
 }
 
 pub(crate) fn should_publish_layout(
@@ -136,10 +158,11 @@ mod tests {
         let top_cutout = EdgeInsets { top: 24.0, ..EdgeInsets::default() };
         let negative_zero = EdgeInsets { left: 30.0, right: -0.0, top: -0.0, bottom: -0.0 };
 
-        let first = LayoutPublishKey::new(physical, scale, rotation, left_cutout);
-        let swapped = LayoutPublishKey::new(physical, scale, rotation, right_cutout);
-        let top_only = LayoutPublishKey::new(physical, scale, rotation, top_cutout);
-        let same_signed_zero = LayoutPublishKey::new(physical, scale, rotation, negative_zero);
+        let no_keyboard = EdgeInsets::default();
+        let first = LayoutPublishKey::new(physical, scale, rotation, left_cutout, no_keyboard);
+        let swapped = LayoutPublishKey::new(physical, scale, rotation, right_cutout, no_keyboard);
+        let top_only = LayoutPublishKey::new(physical, scale, rotation, top_cutout, no_keyboard);
+        let same_signed_zero = LayoutPublishKey::new(physical, scale, rotation, negative_zero, no_keyboard);
 
         assert!(should_publish_layout(None, first, false));
         assert!(!should_publish_layout(Some(first), first, false));
@@ -150,6 +173,61 @@ mod tests {
             "moving safe-area insets from left to right must republish even when size, scale and rotation match"
         );
         assert!(should_publish_layout(Some(swapped), top_only, false));
+    }
+
+    #[test]
+    fn the_keyboard_inset_is_how_far_the_visual_viewport_ends_above_the_pinned_canvas() {
+        let viewport = |offset_top, height, scale| Some(VisualViewport { offset_top, height, scale });
+        let cases = [
+            ("toolbar shown, portrait", 674.3, 400.8, 400.0, 273.0),
+            ("toolbar shown, landscape", 275.4, 110.9, 110.1, 164.0),
+            ("toolbar hidden, portrait", 730.3, 400.8, 400.0, 329.0),
+            ("toolbar hidden, landscape", 331.4, 110.9, 110.1, 220.0),
+            ("address bar at the bottom keeps its strip above the keyboard, portrait", 681.1, 427.4, 427.4, 254.0),
+            ("address bar at the bottom keeps its strip above the keyboard, landscape", 282.3, 137.5, 137.5, 145.0),
+            ("no keyboard", 674.3, 674.3, 674.3, 0.0),
+            ("sub-pixel rounding", 891.0, 890.6, 891.0, 0.0),
+        ];
+        for (name, canvas_bottom, visible, covered_from, expected) in cases {
+            let inset = keyboard_inset(canvas_bottom, viewport(0.0, visible, 1.0)).bottom;
+            assert_eq!(inset, expected, "{name}");
+            assert!(canvas_bottom - f64::from(inset) >= covered_from - 0.5, "{name}: the inset must end on or below what covers the canvas");
+        }
+        assert_eq!(keyboard_inset(891.0, viewport(120.0, 471.0, 1.0)).bottom, 300.0, "a visual viewport panned above the keyboard");
+        assert_eq!(keyboard_inset(891.0, viewport(0.0, 445.5, 2.0)).bottom, 0.0, "pinch zoom is not a keyboard");
+        assert_eq!(keyboard_inset(891.0, None).bottom, 0.0, "no visual viewport");
+    }
+
+    #[test]
+    fn a_keyboard_opening_while_the_canvas_is_pinned_keeps_its_size_until_the_keyboard_is_gone() {
+        let open = visible_bottom(674.3, Some(VisualViewport { offset_top: 0.0, height: 400.8, scale: 1.0 })) - 674.3;
+        assert!(pin_holds(411.4, true, 411.4, open), "the keyboard opening keeps the canvas size");
+        assert!(pin_holds(411.4, false, 411.4, open), "the canvas keeps its size while the keyboard hides");
+        assert!(!pin_holds(411.4, false, 411.4, 0.3), "the pin lets go once the keyboard is gone");
+        assert!(!pin_holds(411.4, true, 869.0, open), "rotating lets the canvas resize");
+        let hiding_url_strip = visible_bottom(681.1, Some(VisualViewport { offset_top: 0.0, height: 710.1, scale: 1.0 })) - 681.1;
+        assert!(pin_holds(411.4, false, 411.4, hiding_url_strip), "a page Chrome lays out taller while the keyboard hides keeps the canvas size");
+    }
+
+    #[test]
+    fn a_field_focused_by_mouse_leaves_the_canvas_free_so_a_shorter_window_is_no_keyboard() {
+        assert!(opens_a_virtual_keyboard(SurfacePointerKind::Touch) && opens_a_virtual_keyboard(SurfacePointerKind::Pen));
+        assert!(!opens_a_virtual_keyboard(SurfacePointerKind::Mouse), "a mouse press opens no virtual keyboard, so the canvas is not pinned");
+        let shorter = Some(VisualViewport { offset_top: 0.0, height: 600.0, scale: 1.0 });
+        assert_eq!(keyboard_inset(600.0, shorter).bottom, 0.0, "an unpinned canvas follows a window made shorter, so nothing reads as a keyboard");
+    }
+
+    #[test]
+    fn keyboard_showing_and_hiding_at_equal_size_republishes() {
+        let (physical, scale, rotation) = ([1080, 2340], 2.625, Some(DisplayRotation::R0));
+        let safe_area = EdgeInsets { top: 24.0, ..EdgeInsets::default() };
+        let hidden = LayoutPublishKey::new(physical, scale, rotation, safe_area, EdgeInsets::default());
+        let shown = LayoutPublishKey::new(physical, scale, rotation, safe_area, EdgeInsets { bottom: 300.0, ..EdgeInsets::default() });
+        let signed_zero = LayoutPublishKey::new(physical, scale, rotation, safe_area, EdgeInsets { bottom: -0.0, ..EdgeInsets::default() });
+        assert!(should_publish_layout(Some(hidden), shown, false), "the keyboard rising must republish");
+        assert!(!should_publish_layout(Some(shown), shown, false));
+        assert!(should_publish_layout(Some(shown), hidden, false), "the keyboard hiding must republish");
+        assert!(!should_publish_layout(Some(hidden), signed_zero, false));
     }
 
     #[test]

@@ -2941,7 +2941,7 @@ impl WorkspaceHost {
             match op {
                 UpdateOp::Effect(e) => out.ops.push(AppOutputOp::Effect(e)),
                 UpdateOp::WindowCommand(c) => out.ops.push(AppOutputOp::WindowCommand(c)),
-                UpdateOp::Focus(_) | UpdateOp::InitialTextFocus(_) => {}
+                UpdateOp::Focus(_) | UpdateOp::Blur(_) | UpdateOp::InitialTextFocus(_) => {}
                 UpdateOp::Intent(intent) => {
                     if palm_guarded {
                         if matches!(intent, AppIntent::RequestLayerContextMenu { .. }) { continue; }

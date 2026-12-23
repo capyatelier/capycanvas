@@ -1013,6 +1013,7 @@ pub(crate) fn update_snapshot(
         .flatten();
     let phone_flags = crate::phone::PhoneFrameFlags {
         kb: components.focus().focused_takes_text(),
+        searching: state.brush_settings.library.search_open || state.brush_settings.search_open,
         popup_open: state.popups.top_menu().is_some(),
         palette_history_expanded: state.panels.palettes_history_expanded(PanelSlot::Drawer(DrawerId::Phone)),
     };
@@ -1387,6 +1388,7 @@ pub(crate) fn build_scene_inner(
 
     let phone_flags = crate::phone::PhoneFrameFlags {
         kb: components.focus().focused_takes_text(),
+        searching: state.brush_settings.library.search_open || state.brush_settings.search_open,
         popup_open: state.popups.top_menu().is_some(),
         palette_history_expanded: state.panels.palettes_history_expanded(PanelSlot::Drawer(DrawerId::Phone)),
     };

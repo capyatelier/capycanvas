@@ -430,6 +430,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
         let changed = self.window_chrome.set_chrome(chrome);
         components.set_double_click_policy(chrome.double_click);
         components.set_display_density(chrome.display_density);
+        components.focus_mut().set_on_screen_keyboard(chrome.insets.keyboard != crate::EdgeInsets::default());
         if changed {
             let (hk, wc) = (&self.header_key, &self.window_controls);
             components.clear_interaction_if(|k, t| {
@@ -502,7 +503,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
                     had_focus = true;
                 }
                 UpdateOp::InitialTextFocus(_) => unreachable!(),
-                UpdateOp::Intent(_) | UpdateOp::WindowCommand(_) => {}
+                UpdateOp::Intent(_) | UpdateOp::Blur(_) | UpdateOp::WindowCommand(_) => {}
             }
             out.ops.push(op);
         }

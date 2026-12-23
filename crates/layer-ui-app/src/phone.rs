@@ -86,7 +86,8 @@ pub(crate) struct PhoneSheetHost {
     slide_extent: Option<f32>,
     grip_sheet_serial: Option<u64>,
     last_kb_expanded: bool,
-    last_stops: Vec<f32>,
+    last_policy: Option<PhoneSheetPolicy>,
+    stop_before_search: Option<usize>,
 }
 
 impl Default for PhoneSheetHost {
@@ -100,7 +101,8 @@ impl Default for PhoneSheetHost {
             slide_extent: None,
             grip_sheet_serial: None,
             last_kb_expanded: false,
-            last_stops: Vec::new(),
+            last_policy: None,
+            stop_before_search: None,
         }
     }
 }
@@ -108,6 +110,7 @@ impl Default for PhoneSheetHost {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PhoneFrameFlags {
     pub kb: bool,
+    pub searching: bool,
     pub popup_open: bool,
     pub palette_history_expanded: bool,
 }
@@ -265,7 +268,7 @@ impl PhoneSheetHost {
             (self.active, self.retiring, self.slide_extent, self.grip_sheet_serial) = (None, None, None, None);
             self.visible_bounds.set(None);
             self.track.snap_to(0, 0.0);
-            self.last_stops.clear();
+            self.last_policy = None;
             return;
         };
         let next_active = active_sheet_in(next);
@@ -277,7 +280,7 @@ impl PhoneSheetHost {
             (Some(old), None) => {
                 let policy = self.policy(phone, old, kb);
                 let live_ext = SheetTrack::sample(&self.track, now_ns);
-                (self.active, self.last_kb_expanded, self.last_stops) = (None, false, policy.stops.clone());
+                (self.active, self.last_kb_expanded, self.last_policy, self.stop_before_search) = (None, false, None, None);
                 if reduced || live_ext <= 0.5 {
                     (self.retiring, self.visible_bounds, self.slide_extent) = (None, Cell::new(None), None);
                     self.track.snap_to(0, 0.0);
@@ -289,14 +292,14 @@ impl PhoneSheetHost {
             }
             (Some(kind), Some(new)) if kind == new => {
                 let policy = self.policy(phone, kind, kb);
-                self.sync_policy_stops(&policy, kb, phone.keyboard, now_ns, reduced);
+                self.sync_policy_stops(phone, &policy, flags, now_ns, reduced);
             }
             (prev_kind, Some(new)) => {
                 let next_kb = prev_kind.is_none() && kb;
                 let policy = self.policy(phone, new, next_kb);
                 let prev_started_expanded = prev_kind.is_some_and(|k| self.policy(phone, k, kb).starts_expanded);
                 (self.retiring, self.active) = (None, Some(new));
-                (self.last_kb_expanded, self.last_stops) = (kb && phone.keyboard > 0.0, policy.stops.clone());
+                (self.last_kb_expanded, self.last_policy, self.stop_before_search) = (kb && phone.keyboard > 0.0, Some(policy.clone()), None);
                 let max_stop = policy.stops.len().saturating_sub(1);
                 let open_ext = policy.stops.get(1).copied().unwrap_or(1.0);
                 let target = if prev_kind.is_none() || prev_started_expanded || policy.starts_expanded || (next_kb && phone.keyboard > 0.0) {
@@ -317,29 +320,40 @@ impl PhoneSheetHost {
         }
     }
 
-    fn sync_policy_stops(&mut self, policy: &PhoneSheetPolicy, kb: bool, keyboard: f32, now_ns: u64, reduced: bool) {
+    fn sync_policy_stops(&mut self, phone: &PhoneLayout, policy: &PhoneSheetPolicy, flags: PhoneFrameFlags, now_ns: u64, reduced: bool) {
+        let relaid = self.last_policy.as_ref().is_none_or(|last| last.layout != policy.layout);
+        let last = relaid.then(|| self.last_policy.replace(policy.clone())).flatten();
         if self.track.is_held() { return; }
-        let (kb_expanded, max_stop) = (kb && keyboard > 0.0, policy.stops.len().saturating_sub(1));
-        let desired = if kb_expanded != self.last_kb_expanded {
-            self.last_kb_expanded = kb_expanded;
-            policy.target_stop_for_keyboard(self.track.stop().max(1.min(max_stop)), kb, keyboard)
+        let (kb_expanded, max_stop) = (flags.kb && phone.keyboard > 0.0, policy.stops.len().saturating_sub(1));
+        let kb_changed = std::mem::replace(&mut self.last_kb_expanded, kb_expanded) != kb_expanded;
+        if kb_changed && kb_expanded && flags.searching && policy.edge == layer_ui::Edge::Bottom {
+            self.stop_before_search.get_or_insert(self.track.stop());
+        }
+        let desired = if let Some(stop) = (!flags.searching).then(|| self.stop_before_search.take()).flatten() {
+            stop.clamp(1.min(max_stop), max_stop)
+        } else if kb_changed {
+            policy.target_stop_for_keyboard(self.track.stop().max(1.min(max_stop)), flags.kb, phone.keyboard)
         } else {
             self.track.stop().clamp(1.min(max_stop), max_stop)
         };
-        let stops_changed = self.last_stops != policy.stops;
-        self.last_stops = policy.stops.clone();
-        if stops_changed || desired != self.track.stop() {
-            if desired > 0 {
-                self.slide_extent = Some(policy.stops.get(1).copied().unwrap_or(1.0));
-            }
-            self.animate_stop(policy, desired, now_ns, reduced);
+        if !relaid && desired == self.track.stop() { return; }
+        let live_ext = SheetTrack::sample(&self.track, now_ns);
+        let presented = last.filter(|last| last.edge == policy.edge)
+            .map(|last| EdgeSheetSample::leading_edge_slide(phone.viewport, &last, self.slide_extent_for(&last), live_ext));
+        if desired > 0 {
+            self.slide_extent = Some(policy.stops.get(1).copied().unwrap_or(1.0));
         }
+        if let Some(presented) = presented {
+            let travel = EdgeSheetSample::travel_for_leading_edge(phone.viewport, policy, self.slide_extent_for(policy), presented);
+            self.track.shift(travel - live_ext);
+        }
+        self.animate_stop(policy, desired, now_ns, reduced);
     }
 
-    pub(crate) fn step(&mut self, phone: Option<&PhoneLayout>, kb: bool, now_ns: u64, reduced: bool) -> (f32, bool) {
+    pub(crate) fn step(&mut self, phone: Option<&PhoneLayout>, flags: PhoneFrameFlags, now_ns: u64, reduced: bool) -> (f32, bool) {
         if let (Some(phone), Some(kind)) = (phone, self.active) {
-            let policy = self.policy(phone, kind, kb);
-            self.sync_policy_stops(&policy, kb, phone.keyboard, now_ns, reduced);
+            let policy = self.policy(phone, kind, flags.kb);
+            self.sync_policy_stops(phone, &policy, flags, now_ns, reduced);
         }
         let settled = self.track.finish(now_ns);
         if self.active.is_none() && !self.track.is_held() && !self.track.settling(now_ns) {
@@ -937,7 +951,7 @@ impl PhoneHostState {
                 }
             }
         }
-        let (sheet_progress, sheet_settled) = self.sheet.step(phone, flags.kb, now_ns, reduced);
+        let (sheet_progress, sheet_settled) = self.sheet.step(phone, flags, now_ns, reduced);
         let switch_pending = snap.is_some_and(|s| s.layout.phone.pending_workspace_switch.is_some());
         let (name_opacity, pager_settled) = self.pager.step(switch_pending, now_ns, reduced);
         if !self.pager.name_bar.borrow().is_visible(now_ns, reduced) {

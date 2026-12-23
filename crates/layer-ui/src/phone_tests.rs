@@ -190,10 +190,18 @@ fn phone_sheet_stops_match_design_and_merge_or_fall_back_to_full_page() {
     assert_eq!(s.phone_layout().unwrap().sheet_layout(false).edge, Edge::Left);
 
     let mut kb = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 844]);
+    kb.dispatch(phone_metrics([390, 844], [0., 32., 0., 0.], [0., 32., 0., 0.], [44.; 4], [0.; 4], true, 0.)).unwrap();
+    let without = kb.phone_layout().unwrap().sheet_layout(false);
     kb.dispatch(phone_metrics([390, 844], [0., 32., 0., 0.], [0., 32., 0., 0.], [44.; 4], [0.; 4], true, 600.)).unwrap();
-    let full = kb.phone_layout().unwrap().sheet_layout(false);
+    let with = kb.phone_layout().unwrap().sheet_layout(false);
+    assert_eq!(with.keyboard_top, 244.);
+    assert_eq!(PhoneSheetLayout { keyboard_top: without.keyboard_top, ..with }, without, "the keyboard never moves or reshapes a sheet");
+
+    let mut short = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 300]);
+    short.dispatch(phone_metrics([390, 300], [0., 32., 0., 0.], [0., 32., 0., 0.], [0.; 4], [0.; 4], false, 0.)).unwrap();
+    let full = short.phone_layout().unwrap().sheet_layout(false);
     assert!(full.full_page);
-    assert_eq!(full.stops, vec![0., full.full_bounds.height]);
+    assert_eq!(full.stops, vec![0., full.full_bounds.width]);
     assert_eq!(full.open, full.full_bounds);
 
     let mut close_stops = phone_session_for(Platform::Android, WorkspacePreset::Illustrator, [390, 448]);
@@ -1355,8 +1363,7 @@ fn phone_sheet_owner_turn_generation_pager_pending_and_grid_cell_mapping() {
 
     s.dispatch(phone_metrics([390, 844], [0., 32., 0., 0.], [0., 32., 0., 24.], [44.; 4], [0.; 4], true, 260.)).unwrap();
     let kb_pol = s.phone_layout().unwrap().sheet_policy(crate::PhoneSheetKind::Menu, None, true);
-    assert_eq!(kb_pol.layout.corner_radii[2], 0.0);
-    assert_eq!(kb_pol.layout.corner_radii[3], 0.0);
+    assert!(kb_pol.layout.corner_radii[2] > 0.0 && kb_pol.layout.corner_radii[3] > 0.0, "the keyboard leaves the sheet's corners as they are");
 
     s.set_viewport([844., 390.], [844, 390]).unwrap();
     s.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }).unwrap();

@@ -173,6 +173,8 @@ retain their reasons, literal names and actions when their captions change.
 
 A key consumed by the input method belongs to composition; a key passed after
 commitment performs the focused editor's normal action once with the committed text before ancestors handle it.
+A search `TextField` reports the text it shows, composition included, so results
+follow each keystroke; other fields report only committed text.
 Shared shortcuts leave surrounding popups and drawers open until focus leaves the editor.
 
 Create the localization context before editing begins. Share it with the owners
