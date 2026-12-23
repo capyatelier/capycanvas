@@ -3124,5 +3124,54 @@ fn phone_filters_reopen_remembers_last_category_and_search_in_session_while_desk
     );
 }
 
+#[test]
+fn phone_sheet_policy_fits_portrait_menu_between_open_and_expanded_without_changing_landscape() {
+    for viewport in [[411, 891], [360, 640]] {
+        let mut s = phone_session_for(Platform::Android, WorkspacePreset::Painter, viewport);
+        let layout = s.phone_layout().unwrap();
+        let base = layout.sheet_policy(PhoneSheetKind::Menu, None, false);
+        assert_eq!(base.stops.len(), 3, "{viewport:?}: base menu has 3 stops");
+        let normal_open = base.stops[1];
+        let expanded = base.stops[2];
+
+        let short = layout.sheet_policy(PhoneSheetKind::Menu, Some(normal_open - 80.0), false);
+        assert_eq!(short.stops, vec![0.0, normal_open, expanded], "{viewport:?}: menu never shrinks below default open");
+        assert_eq!(short.layout.open.height, normal_open);
+        assert!(!short.layout.merged);
+
+        let mid = (normal_open + (expanded - PhoneLayout::SHEET_STOP_MERGE - 24.0)) * 0.5;
+        if mid > normal_open + 1.0 && expanded - mid > PhoneLayout::SHEET_STOP_MERGE {
+            let fitted = layout.sheet_policy(PhoneSheetKind::Menu, Some(mid), false);
+            assert_eq!(fitted.stops, vec![0.0, mid, expanded], "{viewport:?}: menu expands to fit mid page");
+            assert_eq!(fitted.layout.open.height, mid);
+            assert_eq!(fitted.layout.expanded.height, expanded);
+            assert!(!fitted.layout.merged);
+        }
+
+        let near_full = expanded - PhoneLayout::SHEET_STOP_MERGE * 0.5;
+        let merged_near = layout.sheet_policy(PhoneSheetKind::Menu, Some(near_full), false);
+        assert_eq!(merged_near.stops, vec![0.0, expanded], "{viewport:?}: menu merges open stop when within merge band");
+        assert_eq!(merged_near.layout.open.height, expanded);
+        assert!(merged_near.layout.merged);
+
+        let overflowing = layout.sheet_policy(PhoneSheetKind::Menu, Some(expanded + 200.0), false);
+        assert_eq!(overflowing.stops, vec![0.0, expanded], "{viewport:?}: overflowing menu clamps to expanded");
+        assert_eq!(overflowing.layout.open.height, expanded);
+        assert!(overflowing.layout.merged);
+
+        let drawer_kind = PhoneSheetKind::Drawer(crate::PhoneDrawerAnchor::Sheet);
+        let drawer_base = layout.sheet_policy(drawer_kind, None, false);
+        let drawer_tall = layout.sheet_policy(drawer_kind, Some(normal_open + 100.0), false);
+        assert_eq!(drawer_tall.stops, drawer_base.stops, "{viewport:?}: ordinary drawer does not expand past default");
+
+        s.set_viewport([viewport[1] as f32, viewport[0] as f32], [viewport[1] * 2, viewport[0] * 2]).unwrap();
+        let land = s.phone_layout().unwrap();
+        let land_base = land.sheet_policy(PhoneSheetKind::Menu, None, false);
+        let land_fit = land.sheet_policy(PhoneSheetKind::Menu, Some(520.0), false);
+        assert_eq!(land_fit.stops, land_base.stops, "{viewport:?}: landscape menu stops unchanged");
+        assert_eq!(land_fit.layout.open, land_base.layout.open);
+    }
+}
+
 
 include!("phone_restore_tests.rs");

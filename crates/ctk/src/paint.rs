@@ -740,6 +740,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         transitions.record_page(stack, page, Arc::new(region));
     }
 
+    pub(crate) fn record_page_motion(&mut self, stack: u64, slide: crate::PageSlide) {
+        if let Some(transitions) = self.transitions { transitions.record_page_motion(stack, slide); }
+    }
+
     pub(crate) fn replay<K: Eq + Hash>(&mut self, region: &PaintedRegion, at: TransformId, pool: &StableTransformPool<K>, key: impl Fn(TransformId) -> K) {
         let mut moved = std::collections::HashMap::from([(region.base, at)]);
         for st in &region.transforms {

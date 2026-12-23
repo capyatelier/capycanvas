@@ -247,7 +247,8 @@ pub(crate) struct LayoutTree {
     pub(crate) menu_a11y: Option<Arc<TreeUpdate>>,
     pub(crate) sheet_outline: Option<(layer_ui::Bounds, Option<layer_ui::Bounds>)>,
     pub(crate) content_dismissal: Option<(u64, ContentDismissalTarget)>,
-    pub(crate) sheet_extent: Option<(layer_ui::PhoneSheetKind, f32)>,
+    pub(crate) sheet_extent: Option<crate::phone::BuiltSheetExtent>,
+    pub(crate) menu_page: Option<ctk::PageSlide>,
 }
 impl Default for LayoutTree {
     fn default() -> Self {
@@ -277,6 +278,7 @@ impl Default for LayoutTree {
             sheet_outline: None,
             content_dismissal: None,
             sheet_extent: None,
+            menu_page: None,
         }
     }
 }
@@ -1267,6 +1269,12 @@ impl WorkspaceHost {
         self.state.reduced_motion_override = Some(reduced);
         self.state.shell.set_reduced_motion(reduced);
         self.components.set_reduced_motion(reduced);
+        if reduced {
+            let now_ns = self.state.phone.last_now_ns();
+            let phone = self.state.layout.resolved.as_deref().and_then(|r| r.phone.as_ref());
+            let kb = self.state.phone.keyboard_focused;
+            let _ = self.state.phone.apply_reduced_motion(phone, kb, now_ns, |h| crate::scene::handoff_phone_menu_swipe(&mut self.components, h));
+        }
         if changed || reduced {
             self.state.pending_full_redraw = true;
         }
@@ -3085,6 +3093,7 @@ impl WorkspaceHost {
     fn finish_outcome_with_guard(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64, palm_guarded: bool) -> UiEventOutcome {
         win.needs_rebuild |= self.state.shell.sync_scroll_hover(&self.state.layout.scroll_bindings, now_ns);
         let reduced = self.state.motion.reduced_motion();
+        if let Some(h) = self.state.phone.menu_swipe_handoff() { crate::scene::handoff_phone_menu_swipe(&mut self.components, Some(h)); }
         win.needs_rebuild |= self.state.phone.sync_slider_keyboard_focus(self.components.focused_node(), now_ns, reduced);
         self.reconcile_closed_menu(&mut win);
         for lane in ctk::ContactLane::ALL {

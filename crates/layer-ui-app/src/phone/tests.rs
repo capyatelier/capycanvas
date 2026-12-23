@@ -6203,7 +6203,7 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
     let expected_outer_r = tablet_sketch_scale.corner_radius();
     assert_eq!((expected_row_h, expected_row_r, expected_pad, expected_outer_r), (48.0, 24.0, 11.0, 35.0));
 
-    let sheet_glass = |built: &crate::BuiltScene, expected: ctk_scene::Rect, landscape: bool| -> (ctk_scene::Rect, ctk_scene::Radii, ctk_scene::ShapeKind) {
+    let sheet_glass = |built: &crate::BuiltScene, expected: ctk_scene::Rect, max_height: f32, landscape: bool| -> (ctk_scene::Rect, ctk_scene::Radii, ctk_scene::ShapeKind) {
         built
             .scene
             .display_list
@@ -6221,7 +6221,7 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
                             && (rect.width - expected.width).abs() <= 1.5
                             && (rect.max_y() - expected.max_y()).abs() <= 1.5
                             && rect.height >= 64.0
-                            && rect.height <= expected.height + 1.5
+                            && rect.height <= max_height + 1.5
                     } =>
                 {
                     Some((rect, radii, shape))
@@ -6229,7 +6229,7 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
                 _ => None,
             })
             .next()
-            .unwrap_or_else(|| panic!("missing GlassPanel matching sheet rect {expected:?} (landscape={landscape})"))
+            .unwrap_or_else(|| panic!("missing GlassPanel matching sheet rect {expected:?} (max_height={max_height}, landscape={landscape})"))
     };
 
     let grip_pill = |built: &crate::BuiltScene, sheet: ctk_scene::Rect, landscape: bool| -> ctk_scene::Rect {
@@ -6244,12 +6244,13 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
             .commands
             .iter()
             .find_map(|cmd| match *cmd {
-                DrawCmd::QuadSdf { rect, .. }
-                    if (rect.width - ew).abs() <= 0.5
+                DrawCmd::QuadSdf { rect, transform, .. } => {
+                    let [tx, ty] = built.scene.transforms.world_offset(transform);
+                    let rect = rect.translate(tx, ty);
+                    ((rect.width - ew).abs() <= 0.5
                         && (rect.height - eh).abs() <= 0.5
-                        && sheet.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) =>
-                {
-                    Some(rect)
+                        && sheet.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]))
+                        .then_some(rect)
                 }
                 _ => None,
             })
@@ -6258,13 +6259,14 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
 
     let quad_radius_for = |built: &crate::BuiltScene, target: ctk_scene::Rect| -> Option<f32> {
         built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
-            DrawCmd::QuadSdf { rect, radii, .. }
-                if (rect.x - target.x).abs() <= 1.5
+            DrawCmd::QuadSdf { rect, radii, transform, .. } => {
+                let [tx, ty] = built.scene.transforms.world_offset(transform);
+                let rect = rect.translate(tx, ty);
+                ((rect.x - target.x).abs() <= 1.5
                     && (rect.y - target.y).abs() <= 1.5
                     && (rect.width - target.width).abs() <= 1.5
-                    && (rect.height - target.height).abs() <= 1.5 =>
-            {
-                Some(radii.0[0])
+                    && (rect.height - target.height).abs() <= 1.5)
+                    .then_some(radii.0[0])
             }
             _ => None,
         })
@@ -6348,7 +6350,8 @@ fn phone_sheets_share_drawer_scale_radii_and_unstacked_padding_across_all_nine_s
                 assert!(((viewport[0] - open.max_x()) - gap).abs() <= 0.5, "{host_name}/{name}: landscape right outer gap");
                 assert!(((viewport[1] - open.max_y()) - gap).abs() <= 0.5, "{host_name}/{name}: landscape bottom outer gap");
             }
-            let (rect, radii, shape) = sheet_glass(built, open, landscape);
+            let max_height = if name == "Menu" { layout.expanded.height } else { open.height };
+            let (rect, radii, shape) = sheet_glass(built, open, max_height, landscape);
             assert_eq!(shape, ctk_scene::ShapeKind::Squircle, "{host_name}/{name}: squircle shape");
             assert_eq!(radii.0, expected_radii, "{host_name}/{name}: outer radii");
             for r in radii.0 {
@@ -6870,7 +6873,7 @@ fn phone_menu_keeps_main_content_sizes_and_never_truncates_switcher_labels_at_39
             fixture.activate(&mut h, "sketch");
             h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
             let built = h.frame();
-            let sheet_open = layer_ui_kit::bounds_to_rect(h.layout().sheet_layout(false).open);
+            let sheet_open = h.host.sheet_rect(h.now).expect("menu sheet edge");
             let outer_radii = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
                 DrawCmd::GlassPanel { rect, radii, .. }
                     if (rect.width - sheet_open.width).abs() <= 1.5 && (rect.height - sheet_open.height).abs() <= 1.5 =>
@@ -9588,11 +9591,11 @@ fn a_submenu_regrab_during_its_return_starts_from_the_shown_page_and_a_slow_nudg
     let start = |x: f32, ms: u64| ctk::SwipeClaimStart { origin: [x, 400.0], lane: ctk::ContactLane::Touch, device_ns: ms * MS, now_ns: ms * MS };
     let mut swipe = super::PhoneMenuSwipeHost::default();
     let src = PointerSource::Touch { id: 1 };
-    swipe.begin(1, src, route.clone(), 1, width, false, start(100.0, 0));
+    swipe.begin(1, src, route.clone(), route.clone(), (1, 1), width, false, 0.0, start(100.0, 0), 0);
     for (x, ms) in [(160.0, 16), (124.0, 32)] { swipe.track.pointer(&spec, &touch(PointerPhase::Move, x, ms), x, false); }
     swipe.track.pointer(&spec, &touch(PointerPhase::Up, 120.0, 48), 120.0, false);
     let shown = swipe.track.sample(144 * MS).clamp(0.0, width);
-    swipe.begin(1, src, route, 1, width, false, start(200.0, 144));
+    swipe.begin(1, src, route.clone(), route, (1, 1), width, false, shown, start(200.0, 144), 144 * MS);
     assert_eq!(swipe.track.sample(144 * MS), shown, "a regrab takes the page where it shows");
     swipe.track.pointer(&spec, &touch(PointerPhase::Move, 210.0, 184), 210.0, false);
     swipe.track.pointer(&spec, &touch(PointerPhase::Up, 210.0, 192), 210.0, false);
@@ -10717,11 +10720,27 @@ fn a_drag_from_the_menu_top_padding_moves_the_menu_sheet() {
     h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
     let _ = h.frame();
     let key = crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key();
-    assert!(h.host.latest_layout().scroll_bindings.get(&key).is_some_and(|b| b.max_scroll_y > 0.5), "the root menu overflows");
+    let view = h.snap.phone_menu.as_deref().expect("phone menu").clone();
+    let root = view.pages.iter().find(|p| p.parent.is_none()).expect("root menu");
+    let longest_row = root.sections.iter().enumerate()
+        .flat_map(|(si, sec)| sec.iter().enumerate().map(move |(ri, row)| ([si, ri], row)))
+        .filter_map(|(pos, row)| {
+            let target = row.target.as_ref()?;
+            let count: usize = view.pages.iter().find(|p| &p.id == target)?
+                .sections.iter().map(|s| s.iter().filter(|r| !r.label.is_empty()).count()).sum();
+            Some((count, pos))
+        })
+        .max_by_key(|(count, _)| *count)
+        .map(|(_, pos)| pos)
+        .expect("overflowing submenu row");
+    let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(longest_row)).expect("submenu hit")));
+    h.apply(nav);
+    let _ = h.frame();
+    assert!(h.host.latest_layout().scroll_bindings.get(&key).is_some_and(|b| b.max_scroll_y > 0.5), "the long submenu overflows");
     let sheet = h.host.sheet_rect(h.now).expect("menu edge");
     let from = [sheet.x + 60.0, sheet.y + 5.0];
     assert!(top_hit(&h, from).is_some_and(|hit| h.host.latest_layout().parts.phone_menu(hit) == Some(PhoneMenuPart::Page)), "the gap is menu page");
-    assert!(drag_moves_sheet(&mut h, |h| h.host.sheet_rect(h.now), touch, from, [from[0], from[1] - 60.0]), "the menu sheet follows");
+    assert!(drag_moves_sheet(&mut h, |h| h.host.sheet_rect(h.now), touch, from, [from[0], from[1] + 60.0]), "the menu sheet follows");
     assert_eq!(h.host.scroll_offset(key), 0.0, "the menu does not scroll");
 }
 
@@ -14586,24 +14605,13 @@ fn steer43_finding10_second_device_grip_drag_cannot_strand_menu_back_swipe() {
     assert!(h.snap.layout.phone.menu_navigation.parent().is_none(), "Back returned to main menu");
 }
 
-#[test]
-fn steer44_finding2_compositor_only_slide_updates_back_hits_a11y_and_tap() {
-    use ctk::{CompositorMotionState, PointerEvent, PointerPhase, PointerSource};
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart;
-    const MS: u64 = 1_000_000;
+fn open_pinned_full_menu_window(dark: bool, settle_window: bool) -> PhoneHarness {
     let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+    h.dark = dark;
     h.host.set_reduced_motion(false);
     h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
     h.now += 1_000 * MS;
     let _ = h.frame();
-
-    let grip = h.menu_part_rect(PhoneMenuPart::Grip).expect("Main grip");
-    let _ = h.tap(PhoneHarness::center(grip));
-    h.now += 1_000 * MS;
-    let _ = h.frame();
-    h.host.record_submitted_scene(1);
-    h.host.ack_scene_presented(1);
-
     let window_row = {
         let view = h.snap.phone_menu.as_deref().expect("phone menu");
         let main = view.pages.iter().find(|p| p.parent.is_none()).expect("main page");
@@ -14613,10 +14621,27 @@ fn steer44_finding2_compositor_only_slide_updates_back_hits_a11y_and_tap() {
             })
         }).expect("Window row")
     };
+    let grip = h.menu_part_rect(PhoneMenuPart::Grip).expect("Main grip");
+    let _ = h.tap(PhoneHarness::center(grip));
+    h.now += 1_000 * MS;
+    let _ = h.frame();
     let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
     assert!(!nav.is_empty(), "tapping Window row must emit navigation");
-    for action in nav { h.session.dispatch(action).unwrap(); }
+    for a in nav { h.session.dispatch(a).unwrap(); }
     h.publish();
+    if settle_window {
+        let _ = h.frame();
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+    }
+    h
+}
+
+#[test]
+fn steer44_finding2_compositor_only_slide_updates_back_hits_a11y_and_tap() {
+    use ctk::{CompositorMotionState, PointerEvent, PointerPhase, PointerSource};
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart;
+    let mut h = open_pinned_full_menu_window(false, false);
     let built = h.frame();
     let t0 = h.now;
     h.host.record_submitted_scene(2);
@@ -14700,31 +14725,7 @@ fn steer44_finding2_compositor_only_slide_updates_back_hits_a11y_and_tap() {
 fn steer44_finding2_held_swipe_updates_a11y_x_with_acknowledged_hit_x() {
     use ctk::{PointerEvent, PointerPhase, PointerSource};
     use layer_ui_kit::components::header::phone_menu::PhoneMenuPart;
-    const MS: u64 = 1_000_000;
-    let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
-    h.host.set_reduced_motion(false);
-    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
-    h.now += 1_000 * MS;
-    let _ = h.frame();
-
-    let grip = h.menu_part_rect(PhoneMenuPart::Grip).expect("Main grip");
-    let _ = h.tap(PhoneHarness::center(grip));
-    h.now += 1_000 * MS;
-    let _ = h.frame();
-
-    let window_row = {
-        let view = h.snap.phone_menu.as_deref().expect("phone menu");
-        let main = view.pages.iter().find(|p| p.parent.is_none()).expect("main page");
-        main.sections.iter().enumerate().find_map(|(s, sec)| {
-            sec.iter().enumerate().find_map(|(i, row)| {
-                (row.target.is_some() && row.label.eq_ignore_ascii_case("window")).then_some([s, i])
-            })
-        }).expect("Window row")
-    };
-    let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
-    h.apply(nav);
-    h.now += 1_000 * MS;
-    let _ = h.frame();
+    let mut h = open_pinned_full_menu_window(false, true);
 
     let back0 = h.menu_part_rect(PhoneMenuPart::Back).expect("settled Back");
     let back_node = PhoneMenuPart::Back.node();
@@ -14766,31 +14767,7 @@ fn steer44_finding2_held_swipe_updates_a11y_x_with_acknowledged_hit_x() {
 #[test]
 fn steer45_item4_wheel_respects_moving_window_edge_and_receipt_transforms() {
     use ctk::CompositorMotionState;
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart;
-    const MS: u64 = 1_000_000;
-    let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
-    h.host.set_reduced_motion(false);
-    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
-    h.now += 1_000 * MS;
-    let _ = h.frame();
-
-    let grip = h.menu_part_rect(PhoneMenuPart::Grip).expect("Main grip");
-    let _ = h.tap(PhoneHarness::center(grip));
-    h.now += 1_000 * MS;
-    let _ = h.frame();
-
-    let window_row = {
-        let view = h.snap.phone_menu.as_deref().expect("phone menu");
-        let main = view.pages.iter().find(|p| p.parent.is_none()).expect("main page");
-        main.sections.iter().enumerate().find_map(|(s, sec)| {
-            sec.iter().enumerate().find_map(|(i, row)| {
-                (row.target.is_some() && row.label.eq_ignore_ascii_case("window")).then_some([s, i])
-            })
-        }).expect("Window row")
-    };
-    let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
-    for action in nav { h.session.dispatch(action).unwrap(); }
-    h.publish();
+    let mut h = open_pinned_full_menu_window(false, false);
     let built = h.frame();
     let t0 = h.now;
     h.host.record_submitted_scene(2);
@@ -14826,46 +14803,68 @@ fn steer45_item4_wheel_respects_moving_window_edge_and_receipt_transforms() {
     let _ = h.host.scroll_event_for_sample(ctk::ScrollInput::new([50.0, 400.0], [0.0, 48.0], t0 + 504 * MS), (2, None, Some(&offs500)));
     assert!(h.host.scroll_offset(menu_scroll) > scrolled_80 + 40.0, "500 ms wheel receipt at (50, 400) inside settled Window must scroll Window");
 
+    let mut bh = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+    bh.host.set_reduced_motion(false);
+    bh.apply([UiAction::Invoke { command: CommandId::BrushLibrary }]);
+    bh.now += 1_000 * MS;
+    let _ = bh.frame();
+    let set_pt = bh.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        matches!(
+            bh.host.latest_layout().parts.form_part(*hit),
+            Some(layer_ui_kit::components::form::FormPart {
+                item: crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::Library(
+                    crate::brush_library::LibraryItem::Set(_)
+                )),
+                ..
+            })
+        ).then(|| PhoneHarness::center(*r))
+    }).expect("brush library set row");
+    bh.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+    bh.now += 1_000 * MS;
+    let _ = bh.frame();
+    bh.session.dispatch(UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::BackToLibrary }).unwrap();
+    bh.publish();
+    let built_b = bh.frame();
+    let tb0 = bh.now;
+    bh.host.record_submitted_scene(10);
+    bh.host.ack_scene_presented(10);
+    let mut scene_b = built_b.scene.clone();
+    let mut motion_b = CompositorMotionState::new();
+    motion_b.sync_from(&built_b.motion);
+    let offs_b0 = scene_b.hit_regions.sample_transforms(&scene_b.transforms);
+    let _ = motion_b.apply_and_step(tb0 + 500 * MS, &mut scene_b);
+    let offs_b500 = scene_b.hit_regions.sample_transforms(&scene_b.transforms);
+    assert!(bh.host.ack_presented_transforms(10, offs_b500.clone()));
+
     let sec = ctk::SecondaryClickEvent {
         source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary },
-        pos: [50.0, 400.0],
+        pos: set_pt,
         modifiers: ctk::KeyModifiers::default(),
-        now_ns: t0 + 508 * MS,
+        now_ns: tb0 + 510 * MS,
     };
-    let sec_80 = h.host.secondary_click_for_sample(sec, (2, None, Some(&offs80)));
-    let sec_500 = h.host.secondary_click_for_sample(sec, (2, None, Some(&offs500)));
-    assert!(!sec_80.popup_changed && !sec_500.popup_changed);
-    assert!(sec_80.ui_actions().next().is_none() && sec_500.ui_actions().next().is_none());
+    let sec_miss = bh.host.secondary_click_for_sample(sec, (10, None, Some(&offs_b0)));
+    assert!(!sec_miss.popup_changed, "secondary click with offscreen slide receipt must not open brush set menu");
+    let sec_hit = bh.host.secondary_click_for_sample(sec, (10, None, Some(&offs_b500)));
+    assert!(sec_hit.popup_changed, "secondary click with settled slide receipt must open brush set menu");
+    let _ = bh.host.dismiss_menu(bh.host.presented_menu().map_or(0, |m| m.generation));
+
+    let (_, drop_miss) = bh.host.file_drag(crate::FileDrag::Hover, set_pt, Some(&["brush.capybrush"]), Some((10, None, Some(&offs_b0))));
+    assert!(
+        !matches!(drop_miss.as_ref().map(|d| &d.target), Some(layer_ui::FileDropTarget::BrushLibrary { set: Some(_) })),
+        "file drop with offscreen slide receipt must not target brush set: {drop_miss:?}",
+    );
+    let (_, drop_hit) = bh.host.file_drag(crate::FileDrag::Hover, set_pt, Some(&["brush.capybrush"]), Some((10, None, Some(&offs_b500))));
+    assert!(
+        matches!(drop_hit.as_ref().map(|d| &d.target), Some(layer_ui::FileDropTarget::BrushLibrary { set: Some(_) })),
+        "file drop with settled slide receipt must target brush set: {drop_hit:?}",
+    );
 }
 
 #[test]
 fn steer45_item3_catching_coasting_window_list_keeps_sheet_parent_and_retracts() {
     use ctk::{CompositorMotionState, Effect, PointerEvent, PointerPhase, PointerSource, PresentedScroll};
     use layer_ui_kit::components::header::phone_menu::PhoneMenuPart;
-    const MS: u64 = 1_000_000;
-    let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
-    h.host.set_reduced_motion(false);
-    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
-    h.now += 1_000 * MS;
-    let _ = h.frame();
-
-    let grip = h.menu_part_rect(PhoneMenuPart::Grip).expect("Main grip");
-    let _ = h.tap(PhoneHarness::center(grip));
-    h.now += 1_000 * MS;
-    let _ = h.frame();
-
-    let window_row = {
-        let view = h.snap.phone_menu.as_deref().expect("phone menu");
-        let main = view.pages.iter().find(|p| p.parent.is_none()).expect("main page");
-        main.sections.iter().enumerate().find_map(|(s, sec)| {
-            sec.iter().enumerate().find_map(|(i, row)| {
-                (row.target.is_some() && row.label.eq_ignore_ascii_case("window")).then_some([s, i])
-            })
-        }).expect("Window row")
-    };
-    let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
-    h.apply(nav);
-    h.now += 1_000 * MS;
+    let mut h = open_pinned_full_menu_window(false, true);
     let built = h.frame();
     h.host.record_submitted_scene(3);
     h.host.ack_scene_presented(3);
@@ -14902,11 +14901,21 @@ fn steer45_item3_catching_coasting_window_list_keeps_sheet_parent_and_retracts()
     assert!(coast_y > 30.0 && comp.is_scroll_coasting(menu_scroll), "expected coasting offset > 30, got {coast_y}");
     h.host.sync_scroll_offset(menu_scroll, coast_y);
     let _ = h.host.ack_presented_scrolls(3, std::sync::Arc::from([PresentedScroll { key: menu_scroll, offset_y: coast_y, coasting: true }]));
+    t += 8 * MS;
+    let _ = comp.apply_and_step(t, &mut scene);
+    let unseen_y = scene.scrolls.get(sid).expect("scroll node").offset.current()[1];
+    assert!(unseen_y > coast_y + 1.0, "unacknowledged step must advance past presented {coast_y}, got {unseen_y}");
+    h.host.sync_scroll_offset(menu_scroll, unseen_y);
 
     let catch_src = PointerSource::Touch { id: 34 };
     t += 2 * MS;
     let down = h.host.dispatch_pointer(PointerEvent::from_source(catch_src, PointerPhase::Down, [205.0, 420.0], h.viewport, t).with_device_ns(t));
     assert!(down.ops.iter().any(|op| matches!(op, ctk::OutcomeOp::Effect(e) if *e == Effect::CancelFling(menu_scroll))), "Down must emit CancelFling");
+    let frozen_y = down.ops.iter().find_map(|op| match op {
+        ctk::OutcomeOp::Effect(Effect::ScrollTo(key, y)) if *key == menu_scroll => Some(*y),
+        _ => None,
+    }).expect("Down must emit ScrollTo for caught fling");
+    assert!((frozen_y - coast_y).abs() < 0.01, "Down must freeze at presented {coast_y}, not unseen {unseen_y}: got {frozen_y}");
     let _ = h.host.ack_presented_scrolls(3, std::sync::Arc::from([PresentedScroll { key: menu_scroll, offset_y: coast_y, coasting: false }]));
     h.now = t;
     let _ = h.frame();
@@ -14968,4 +14977,2086 @@ fn a_primary_mouse_drag_from_the_brushes_search_button_moves_the_sheet_without_o
         h.host.latest_layout().parts.form_part(*hit)
             .is_none_or(|p| p.item != DialogItem::Brush(BrushItem::Library(crate::brush_library::LibraryItem::Search)))
     }), "no search field after the drag");
+}
+
+#[test]
+fn steer41_phone_menu_expands_to_fit_each_page_and_preserves_user_full_stop() {
+    let menu_scroll_key = crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key();
+    let sheet_rect = |h: &PhoneHarness| h.host.sheet_rect(h.now).expect("menu sheet edge");
+    let menu_curve = ctk::StackTransition::Slide { vertical: false }.progress(&layer_ui_kit::CAPY_METRICS.motion);
+    let find_submenu_row = |h: &PhoneHarness, want_taller: bool| -> ([usize; 2], String) {
+        let view = h.host.latest_layout().snapshot.as_ref().and_then(|s| s.phone_menu.as_deref()).expect("phone menu view").clone();
+        let root = view.pages.iter().find(|p| p.parent.is_none()).expect("root page");
+        let page_rows = |id: &layer_ui::PhoneMenuRoute| -> usize {
+            view.pages
+                .iter()
+                .find(|p| &p.id == id)
+                .map_or(0, |p| p.sections.iter().map(|s| s.iter().filter(|r| !r.label.is_empty()).count()).sum())
+        };
+        let root_count = page_rows(&root.id);
+        let mut best: Option<(usize, [usize; 2], String)> = None;
+        for (si, section) in root.sections.iter().enumerate() {
+            for (ri, row) in section.iter().enumerate() {
+                let Some(target) = &row.target else { continue };
+                let count = page_rows(target);
+                let better = match best {
+                    None => true,
+                    Some((best_count, _, _)) => if want_taller { count > best_count } else { count < best_count },
+                };
+                if better && ((want_taller && count > root_count) || (!want_taller && count < root_count)) {
+                    best = Some((count, [si, ri], row.label.clone()));
+                }
+            }
+        }
+        best.map(|(_, pos, label)| (pos, label)).expect("matching submenu row")
+    };
+
+    for (viewport, want_taller, dark) in [([411.0, 891.0], true, false), ([360.0, 640.0], false, true)] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.dark = dark;
+        h.host.set_reduced_motion(false);
+        let _ = h.frame();
+        let base_policy = h.layout().sheet_policy(layer_ui::PhoneSheetKind::Menu, None, false);
+        let default_open = base_policy.stops[1];
+        let full_stop = *base_policy.stops.last().unwrap();
+
+        h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        let _ = h.frame();
+        let open_mid_h = {
+            h.now += 80 * MS;
+            let _ = h.frame();
+            sheet_rect(&h).height
+        };
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        let main_rect = sheet_rect(&h);
+        let main_fit = main_rect.height;
+        assert!(
+            main_fit >= default_open - 0.5 && main_fit <= full_stop + 0.5,
+            "{viewport:?}: main fit {main_fit} outside [{default_open}, {full_stop}]"
+        );
+        assert!(
+            open_mid_h <= main_fit + 20.0,
+            "{viewport:?}: opening goes straight to main fit ({main_fit}), mid={open_mid_h}"
+        );
+        if main_fit < full_stop - 0.5 {
+            let max_scroll = h.host.latest_layout().scroll_bindings.get(&menu_scroll_key).map_or(0.0, |b| b.max_scroll_y);
+            assert!(
+                max_scroll <= 0.5,
+                "{viewport:?}: main menu fits under full ({main_fit} < {full_stop}) so it must not scroll, max_scroll={max_scroll}"
+            );
+        }
+
+        let footer_rest_y = h.menu_part_rect(PhoneMenuPart::Strip(0)).expect("menu footer strip").y;
+        let assert_glass_matches_sheet = |built: &crate::BuiltScene, expected: ctk_scene::Rect, label: &str| {
+            assert!(
+                built.scene.display_list.commands.iter().any(|cmd| match *cmd {
+                    DrawCmd::GlassPanel { rect, .. } => {
+                        (rect.x - expected.x).abs() <= 1.5
+                            && (rect.y - expected.y).abs() <= 1.5
+                            && (rect.width - expected.width).abs() <= 1.5
+                            && (rect.height - expected.height).abs() <= 1.5
+                    }
+                    _ => false,
+                }),
+                "{label}: GlassPanel must follow sheet rect {expected:?} on every frame",
+            );
+        };
+
+        let (sub_row, sub_label) = find_submenu_row(&h, want_taller);
+        let sub_rect = h.menu_part_rect(PhoneMenuPart::Row(sub_row)).expect("target submenu row");
+        let nav_acts = h.tap(PhoneHarness::center(sub_rect));
+        for a in nav_acts { h.session.dispatch(a).unwrap(); }
+        let nav_start = h.now;
+        h.publish();
+        let built0 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), nav_start);
+        let r0 = sheet_rect(&h);
+        let first_nav_h = r0.height;
+        assert!(
+            h.menu_part_rect(PhoneMenuPart::Back).is_none_or(|r| r.is_empty()),
+            "{viewport:?}: offscreen Back row must be clipped out at nav t=0"
+        );
+        assert_glass_matches_sheet(&built0, r0, &format!("{viewport:?} nav t=0"));
+        assert!((first_nav_h - main_fit).abs() < 1.0, "{viewport:?}: t=0 nav to {sub_label} starts at main_fit {main_fit}, got {first_nav_h}");
+
+        let mut back_top_offset: Option<f32> = None;
+        let mut samples = vec![(0u64, first_nav_h)];
+        for step in 1..=12u64 {
+            let dt = step * 16 * MS;
+            h.now = nav_start + dt;
+            let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+            let r = sheet_rect(&h);
+            assert_glass_matches_sheet(&built, r, &format!("{viewport:?} nav dt={dt}"));
+            let footer_y = h.menu_part_rect(PhoneMenuPart::Strip(0)).expect("footer during nav").y;
+            assert!(
+                (footer_y - footer_rest_y).abs() < 1.0,
+                "{viewport:?} dt={dt}: footer must stay pinned during nav: rest={footer_rest_y} cur={footer_y}"
+            );
+            if let Some(back_r) = h.menu_part_rect(PhoneMenuPart::Back).filter(|br| !br.is_empty()) {
+                let cur_back_offset = back_r.y - r.y;
+                if let Some(expected) = back_top_offset {
+                    assert!(
+                        (cur_back_offset - expected).abs() < 0.5,
+                        "{viewport:?} dt={dt}: top-edge-relative row drifted during nav: {expected} -> {cur_back_offset}"
+                    );
+                } else {
+                    back_top_offset = Some(cur_back_offset);
+                }
+            }
+            samples.push((dt, r.height));
+        }
+        assert!(back_top_offset.is_some(), "{viewport:?}: Back row became visible during nav");
+        h.now = nav_start + 500 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let sub_fit = sheet_rect(&h).height;
+        if want_taller {
+            assert!(
+                sub_fit > main_fit + 1.0 && sub_fit <= full_stop + 0.5,
+                "{viewport:?}: {sub_label} fit {sub_fit} should grow above main {main_fit} up to full {full_stop}"
+            );
+        } else {
+            assert!(
+                sub_fit >= default_open - 0.5 && sub_fit < main_fit - 1.0,
+                "{viewport:?}: {sub_label} fit {sub_fit} should shrink below main {main_fit} down to default {default_open}"
+            );
+        }
+        let (lo_fit, hi_fit) = (main_fit.min(sub_fit), main_fit.max(sub_fit));
+        for &(dt, h_sample) in &samples {
+            let expected = match menu_curve.progress(dt) {
+                Some(p) => main_fit + (sub_fit - main_fit) * p,
+                None => sub_fit,
+            };
+            assert!(
+                (h_sample - expected).abs() < 1.5,
+                "{viewport:?} dt={dt}: height {h_sample} must match slide curve lerp {expected} ({main_fit} -> {sub_fit})"
+            );
+            assert!(h_sample >= lo_fit - 0.5 && h_sample <= hi_fit + 0.5, "{viewport:?} dt={dt}: zero overshoot outside [{lo_fit}, {hi_fit}]: {h_sample}");
+        }
+        for pair in samples.windows(2) {
+            if want_taller {
+                assert!(pair[1].1 + 0.5 >= pair[0].1, "{viewport:?}: grow samples must be monotonic: {:?}", samples);
+            } else {
+                assert!(pair[1].1 <= pair[0].1 + 0.5, "{viewport:?}: shrink samples must be monotonic: {:?}", samples);
+            }
+        }
+
+        let back_rect = h.menu_part_rect(PhoneMenuPart::Back).expect("menu Back row");
+        let back_acts = h.tap(PhoneHarness::center(back_rect));
+        for a in back_acts { h.session.dispatch(a).unwrap(); }
+        let back_start = h.now;
+        h.publish();
+        let built_b0 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), back_start);
+        assert_glass_matches_sheet(&built_b0, sheet_rect(&h), &format!("{viewport:?} back t=0"));
+        let mut back_samples = vec![(0u64, sheet_rect(&h).height)];
+        for step in 1..=12u64 {
+            let dt = step * 16 * MS;
+            h.now = back_start + dt;
+            let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+            let r = sheet_rect(&h);
+            assert_glass_matches_sheet(&built, r, &format!("{viewport:?} back dt={dt}"));
+            let footer_y = h.menu_part_rect(PhoneMenuPart::Strip(0)).expect("footer during Back").y;
+            assert!((footer_y - footer_rest_y).abs() < 1.0, "{viewport:?}: footer pinned on Back: {footer_rest_y} vs {footer_y}");
+            back_samples.push((dt, r.height));
+        }
+        h.now = back_start + 500 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let returned_h = sheet_rect(&h).height;
+        assert!((returned_h - main_fit).abs() < 1.0, "{viewport:?}: Back returns to main fit {main_fit}, got {returned_h}");
+        for &(dt, h_sample) in &back_samples {
+            let expected = match menu_curve.progress(dt) {
+                Some(p) => sub_fit + (main_fit - sub_fit) * p,
+                None => main_fit,
+            };
+            assert!(
+                (h_sample - expected).abs() < 1.5,
+                "{viewport:?} Back dt={dt}: height {h_sample} must match slide curve lerp {expected}"
+            );
+            assert!(h_sample >= lo_fit - 0.5 && h_sample <= hi_fit + 0.5, "{viewport:?} Back dt={dt}: zero overshoot outside [{lo_fit}, {hi_fit}]: {h_sample}");
+        }
+
+        let nav_acts2 = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(sub_row)).expect("submenu row again")));
+        for a in nav_acts2 { h.session.dispatch(a).unwrap(); }
+        let int_start = h.now;
+        h.publish();
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), int_start);
+        h.now = int_start + 80 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let mid_before_interrupt = sheet_rect(&h).height;
+        assert!(mid_before_interrupt > lo_fit + 5.0 && mid_before_interrupt < hi_fit - 5.0);
+        let back_int = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Back).expect("Back mid-slide")));
+        for a in back_int { h.session.dispatch(a).unwrap(); }
+        let rev_start = h.now;
+        h.publish();
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), rev_start);
+        let at_interrupt = sheet_rect(&h).height;
+        let expected_at_rev = main_fit + (sub_fit - main_fit) * menu_curve.progress(rev_start - int_start).unwrap();
+        assert!(
+            (at_interrupt - expected_at_rev).abs() < 1.5,
+            "{viewport:?}: mid-flight Back retargets from live height without jump: expected={expected_at_rev} actual={at_interrupt}"
+        );
+        h.now = rev_start + 500 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        assert!((sheet_rect(&h).height - main_fit).abs() < 1.0);
+
+        let nav_acts3 = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(sub_row)).expect("submenu row for swipe-back")));
+        h.apply(nav_acts3);
+        h.now += 500 * MS;
+        let _ = h.frame();
+        assert!((sheet_rect(&h).height - sub_fit).abs() < 1.0);
+        let swipe_row = h.menu_part_rect(PhoneMenuPart::Back).expect("row for swipe-back");
+        let start_pt = [swipe_row.x + 24.0, PhoneHarness::center(swipe_row)[1]];
+        let src_cancel = PointerSource::Touch { id: 180 };
+        h.now += 16 * MS;
+        let _ = h.host.dispatch_pointer(PointerEvent::from_source(src_cancel, PointerPhase::Down, start_pt, h.viewport, h.now).with_device_ns(h.now));
+        h.now += 16 * MS;
+        let drag_pt = [start_pt[0] + 90.0, start_pt[1]];
+        let _ = h.host.dispatch_pointer(PointerEvent::from_source(src_cancel, PointerPhase::Move, drag_pt, h.viewport, h.now).with_device_ns(h.now));
+        let _ = h.frame();
+        let scrubbed_h = sheet_rect(&h).height;
+        assert!(
+            scrubbed_h > lo_fit + 5.0 && scrubbed_h < hi_fit - 5.0,
+            "{viewport:?}: swipe-back scrubs height smoothly between {sub_fit} and {main_fit}, got {scrubbed_h}"
+        );
+        h.now += 16 * MS;
+        let _ = h.host.dispatch_pointer(PointerEvent::from_source(src_cancel, PointerPhase::Cancel, drag_pt, h.viewport, h.now).with_device_ns(h.now));
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        assert!(
+            (sheet_rect(&h).height - sub_fit).abs() < 1.0,
+            "{viewport:?}: cancelled swipe-back restores submenu fit {sub_fit}, got {}",
+            sheet_rect(&h).height
+        );
+
+        let src_commit = PointerSource::Touch { id: 181 };
+        h.now += 16 * MS;
+        let _ = h.host.dispatch_pointer(PointerEvent::from_source(src_commit, PointerPhase::Down, start_pt, h.viewport, h.now).with_device_ns(h.now));
+        h.now += 16 * MS;
+        let _ = h.host.dispatch_pointer(PointerEvent::from_source(src_commit, PointerPhase::Move, [start_pt[0] + 140.0, start_pt[1]], h.viewport, h.now).with_device_ns(h.now));
+        let _ = h.frame();
+        h.now += 16 * MS;
+        let commit_pt = [start_pt[0] + 240.0, start_pt[1]];
+        let commit_acts: Vec<_> = h.host.dispatch_pointer(PointerEvent::from_source(src_commit, PointerPhase::Up, commit_pt, h.viewport, h.now).with_device_ns(h.now))
+            .into_ui_actions()
+            .collect();
+        assert!(commit_acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuBack { .. } })));
+        h.apply(commit_acts);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        assert!(
+            (sheet_rect(&h).height - main_fit).abs() < 1.0,
+            "{viewport:?}: committed swipe-back settles at main fit {main_fit}, got {}",
+            sheet_rect(&h).height
+        );
+
+        if !want_taller {
+            let enter_short = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(sub_row)).expect("enter short submenu to drag full")));
+            h.apply(enter_short);
+            h.now += 500 * MS;
+            let _ = h.frame();
+        }
+        let grip = h.menu_part_rect(PhoneMenuPart::Grip).expect("menu grip");
+        let grip_start = PhoneHarness::center(grip);
+        let src_full = PointerSource::Touch { id: 182 };
+        h.now += 16 * MS;
+        let _ = h.host.dispatch_pointer(PointerEvent::from_source(src_full, PointerPhase::Down, grip_start, h.viewport, h.now).with_device_ns(h.now));
+        h.now += 16 * MS;
+        let grip_end = [grip_start[0], (grip_start[1] - 320.0).max(8.0)];
+        let _ = h.host.dispatch_pointer(PointerEvent::from_source(src_full, PointerPhase::Move, grip_end, h.viewport, h.now).with_device_ns(h.now));
+        let _ = h.frame();
+        h.now += 16 * MS;
+        let _ = h.host.dispatch_pointer(PointerEvent::from_source(src_full, PointerPhase::Up, grip_end, h.viewport, h.now).with_device_ns(h.now));
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        assert!(
+            (sheet_rect(&h).height - full_stop).abs() < 1.5,
+            "{viewport:?}: dragged menu reaches full stop {full_stop}, got {}",
+            sheet_rect(&h).height
+        );
+        if want_taller {
+            let nav_full = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(sub_row)).expect("submenu while full")));
+            h.apply(nav_full);
+            h.now += 500 * MS;
+            let _ = h.frame();
+            assert!((sheet_rect(&h).height - full_stop).abs() < 1.5, "{viewport:?}: pinned full holds on submenu navigation");
+            let back_full = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Back).expect("Back while full")));
+            h.apply(back_full);
+            h.now += 500 * MS;
+            let _ = h.frame();
+            assert!((sheet_rect(&h).height - full_stop).abs() < 1.5, "{viewport:?}: pinned full holds on Back to main");
+            let grip_back = h.menu_part_rect(PhoneMenuPart::Grip).expect("menu grip to unpin");
+            let _ = h.tap(PhoneHarness::center(grip_back));
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+            assert!(
+                (sheet_rect(&h).height - main_fit).abs() < 1.5,
+                "{viewport:?}: tapping grip returns to fit stop {main_fit}, got {}",
+                sheet_rect(&h).height
+            );
+        } else {
+            let back_full = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Back).expect("Back while full")));
+            h.apply(back_full);
+            h.now += 500 * MS;
+            let _ = h.frame();
+            assert!((sheet_rect(&h).height - full_stop).abs() < 1.5, "{viewport:?}: pinned full holds on Back to main");
+            let nav_full = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(sub_row)).expect("re-enter short while full")));
+            h.apply(nav_full);
+            h.now += 500 * MS;
+            let _ = h.frame();
+            assert!((sheet_rect(&h).height - full_stop).abs() < 1.5, "{viewport:?}: pinned full holds when returning to short submenu");
+            let grip_back = h.menu_part_rect(PhoneMenuPart::Grip).expect("menu grip to unpin short submenu");
+            let _ = h.tap(PhoneHarness::center(grip_back));
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+            assert!((sheet_rect(&h).height - sub_fit).abs() < 1.5, "{viewport:?}: tapping grip returns to short fit stop {sub_fit}");
+            let back_unpinned = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Back).expect("Back after unpin")));
+            h.apply(back_unpinned);
+            h.now += 500 * MS;
+            let _ = h.frame();
+            assert!((sheet_rect(&h).height - main_fit).abs() < 1.5);
+        }
+
+        let nav_close = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(sub_row)).expect("submenu row for close interrupt")));
+        for a in nav_close { h.session.dispatch(a).unwrap(); }
+        let close_t0 = h.now;
+        h.publish();
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), close_t0);
+        h.now = close_t0 + 64 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let live_before_close = sheet_rect(&h).height;
+        assert!(live_before_close > lo_fit + 5.0 && live_before_close < hi_fit - 5.0);
+        h.session.dispatch(UiAction::Phone { action: PhoneAction::DismissSheet { sheet: None } }).unwrap();
+        h.publish();
+        let close_built0 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let retiring_panel_h = close_built0.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            DrawCmd::GlassPanel { rect, .. } if (rect.width - main_rect.width).abs() <= 1.5 => Some(rect.height),
+            _ => None,
+        }).expect("retiring menu GlassPanel at close start");
+        assert!(
+            (retiring_panel_h - live_before_close).abs() < 1.5,
+            "{viewport:?}: mid-transition close must start from live height {live_before_close}, got {retiring_panel_h}"
+        );
+        let mut h_red = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h_red.dark = dark;
+        h_red.host.set_reduced_motion(true);
+        let _ = h_red.frame();
+        h_red.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        let _ = h_red.frame();
+        assert!((sheet_rect(&h_red).height - main_fit).abs() < 1.0, "{viewport:?}: reduced motion opens straight to main fit");
+        let red_nav = h_red.tap(PhoneHarness::center(h_red.menu_part_rect(PhoneMenuPart::Row(sub_row)).expect("reduced submenu row")));
+        h_red.apply(red_nav);
+        let _ = h_red.frame();
+        assert!((sheet_rect(&h_red).height - sub_fit).abs() < 1.0, "{viewport:?}: reduced motion snaps instantly to submenu fit");
+    }
+
+    let mut land = PhoneHarness::new(Platform::Android, [891.0, 411.0], 1.0, WorkspacePreset::Painter);
+    let _ = land.frame();
+    let land_policy = land.layout().sheet_policy(layer_ui::PhoneSheetKind::Menu, None, false);
+    land.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    land.now += 1_000 * MS;
+    let _ = land.frame();
+    assert!((sheet_rect(&land).width - land_policy.stops[1]).abs() < 1.0, "landscape menu keeps its exact default width");
+
+    for panel in [Panel::Layers, Panel::Color, Panel::Brushes] {
+        let mut dh = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Illustrator);
+        let _ = dh.frame();
+        let base_drawer = dh.layout().sheet_policy(layer_ui::PhoneSheetKind::Drawer(layer_ui::PhoneDrawerAnchor::Sheet), None, false);
+        dh.apply([UiAction::Phone { action: PhoneAction::Panel { panel } }]);
+        dh.now += 1_000 * MS;
+        let _ = dh.frame();
+        let r = dh.host.target_rect(crate::TargetQuery::Drawer).expect("drawer rect");
+        assert!(r.height <= base_drawer.stops[1] + 1.0, "{panel:?} drawer keeps its normal open stop ceiling: {} vs {}", r.height, base_drawer.stops[1]);
+    }
+}
+
+fn open_menu_and_window_row() -> (PhoneHarness, layer_ui::PhoneMenuRoute, [usize; 2]) {
+    let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+    h.host.set_reduced_motion(false);
+    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    let main_route = h.snap.layout.phone.menu_navigation.current();
+    let window_row = {
+        let view = h.snap.phone_menu.as_deref().expect("phone menu");
+        let main = view.pages.iter().find(|p| p.parent.is_none()).expect("main page");
+        main.sections.iter().enumerate().find_map(|(s, sec)| {
+            sec.iter().enumerate().find_map(|(i, row)| {
+                (row.target.is_some() && row.label.eq_ignore_ascii_case("window")).then_some([s, i])
+            })
+        }).expect("Window row")
+    };
+    (h, main_route, window_row)
+}
+
+fn open_settled_menu_window() -> (PhoneHarness, layer_ui::PhoneMenuRoute, layer_ui::PhoneMenuRoute, [usize; 2], f32) {
+    let (mut h, main_route, window_row) = open_menu_and_window_row();
+    let main_fit = h.menu_part_rect(PhoneMenuPart::Body).expect("Main fit").height;
+    let open_win = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
+    h.apply(open_win);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    let win_route = h.snap.layout.phone.menu_navigation.current();
+    (h, main_route, win_route, window_row, main_fit)
+}
+
+fn menu_page_x(host: &crate::WorkspaceHost, scene: &ctk_scene::SceneTransaction, route: &layer_ui::PhoneMenuRoute) -> f32 {
+    let tx = host.surface_transform(crate::property_nodes::PropertyTarget::PageLayer(
+        ctk::PageStack::page_key(
+            layer_ui_kit::components::header::phone_menu::phone_menu_pages_stack(),
+            ctk::hash_key(route.name()),
+        ),
+    ));
+    scene.transforms.get(tx).map_or(0.0, |n| n.translation[0])
+}
+
+fn slow_swipe_menu_right(h: &mut PhoneHarness, id: u64, start: [f32; 2], dx: f32) {
+    let _ = h.touch(id, PointerPhase::Down, start, 0);
+    for step in 1..=6u64 {
+        let x = start[0] + dx * step as f32 / 6.0;
+        let _ = h.touch(id, PointerPhase::Move, [x, start[1]], 40);
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    }
+    let _ = h.touch(id, PointerPhase::Move, [start[0] + dx, start[1]], 120);
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+}
+
+#[test]
+fn steer43_finding3_menu_swipe_regrab_cancel_and_reopen_keep_real_fits() {
+    let (mut h, main_route, win_route, window_row, _) = open_settled_menu_window();
+    let sheet_rect = |h: &PhoneHarness| h.menu_part_rect(PhoneMenuPart::Body).expect("menu sheet rect");
+    let win_fit = sheet_rect(&h).height;
+    assert!(win_fit > 600.0, "Window fit expected > 600, got {win_fit}");
+
+    let page_r = sheet_rect(&h);
+    let start = [page_r.x + 24.0, page_r.max_y() - 120.0];
+    slow_swipe_menu_right(&mut h, 11, start, 137.0);
+    let before_release_h = sheet_rect(&h).height;
+    let rel1 = h.touch(11, PointerPhase::Up, [start[0] + 137.0, start[1]], 16);
+    assert!(rel1.into_ui_actions().next().is_none(), "slow 137 pt swipe must not commit Back");
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+
+    h.now += 16 * MS;
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let at_regrab_h = sheet_rect(&h).height;
+    assert!(at_regrab_h > before_release_h, "released non-committed swipe must spring back toward Window fit: {before_release_h} -> {at_regrab_h}");
+    let _ = h.touch(12, PointerPhase::Down, start, 0);
+    let _ = h.touch(12, PointerPhase::Move, [start[0] + 14.0, start[1]], 0);
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let after_regrab_h = sheet_rect(&h).height;
+    assert!(
+        after_regrab_h < at_regrab_h - 1.0 && after_regrab_h > at_regrab_h - 20.0,
+        "regrabbing mid-settle and moving 14 pt must step smoothly toward Main: at_regrab={at_regrab_h} after={after_regrab_h}"
+    );
+
+    let _ = h.touch(12, PointerPhase::Cancel, [start[0] + 14.0, start[1]], 16);
+    h.now += 1_000 * MS;
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let settled_cancel_h = sheet_rect(&h).height;
+    assert!(
+        (settled_cancel_h - win_fit).abs() < 2.0,
+        "cancelling regrabbed swipe must restore Window fit {win_fit}, got {settled_cancel_h}"
+    );
+
+    slow_swipe_menu_right(&mut h, 13, start, 240.0);
+    let up = h.touch(13, PointerPhase::Up, [start[0] + 240.0, start[1]], 16);
+    for a in up.into_ui_actions() { h.session.dispatch(a).unwrap(); }
+    h.publish();
+    h.now += 32 * MS;
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let win_row_rect = h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("visible Window row on Main");
+    let reopen_acts = h.tap(PhoneHarness::center(win_row_rect));
+    assert!(reopen_acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuSelect { .. } })));
+    let before_reopen = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let (wx0, mx0, h0) = (menu_page_x(&h.host, &before_reopen.scene, &win_route), menu_page_x(&h.host, &before_reopen.scene, &main_route), sheet_rect(&h).height);
+    for a in reopen_acts { h.session.dispatch(a).unwrap(); }
+    h.publish();
+    let at_reopen = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    assert!((menu_page_x(&h.host, &at_reopen.scene, &win_route) - wx0).abs() < 1.5, "real Window tap during return keeps Window x continuous");
+    assert!((menu_page_x(&h.host, &at_reopen.scene, &main_route) - mx0).abs() < 1.5, "real Window tap during return keeps Main x continuous");
+    assert!((sheet_rect(&h).height - h0).abs() < 1.5, "real Window tap during return keeps height continuous");
+    h.now += 500 * MS;
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let reopened_h = sheet_rect(&h).height;
+    let footer_r = h.menu_part_rect(PhoneMenuPart::Strip(0)).expect("menu footer strip after reopen");
+    let footer_y_world = footer_r.max_y() + h.host.sheet_rect(h.now).map_or(0.0, |r| (r.max_y() - h.viewport[1]).max(0.0));
+    assert!((reopened_h - win_fit).abs() < 2.0, "reopening Window must settle at {win_fit}, got {reopened_h}");
+    assert!(footer_y_world <= h.viewport[1] + 1.0, "footer must stay onscreen after reopen: max_y={footer_y_world}");
+}
+
+fn menu_pose(h: &mut PhoneHarness, route: &layer_ui::PhoneMenuRoute) -> [f32; 3] {
+    let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let width = glass_panels(&built).into_iter().map(|(r, _)| r.width).fold(0.0, f32::max);
+    [menu_page_x(&h.host, &built.scene, route), h.menu_part_rect(PhoneMenuPart::Body).expect("menu sheet").height, width]
+}
+
+#[test]
+fn regrabbing_a_returning_menu_page_continues_its_live_settle_whatever_was_built() {
+    for gap in [16u64, 48, 96] {
+        for (built, unseen) in [(true, false), (true, true), (false, false), (false, true)] {
+            let run = |regrab: bool| {
+                let (mut h, _, win, _, _) = open_settled_menu_window();
+                let sheet = h.menu_part_rect(PhoneMenuPart::Body).expect("Window fit");
+                let (x0, y) = (sheet.x + 24.0, sheet.max_y() - 120.0);
+                let _ = h.touch(21, PointerPhase::Down, [x0, y], 0);
+                let _ = menu_pose(&mut h, &win);
+                for dx in [40.0, 105.0, 180.0] {
+                    let _ = h.touch(21, PointerPhase::Move, [x0 + dx, y], 16);
+                    let _ = menu_pose(&mut h, &win);
+                }
+                let _ = h.touch(21, PointerPhase::Cancel, [x0 + 180.0, y], 16);
+                if built { let _ = menu_pose(&mut h, &win); }
+                let down_ns = h.now + gap * MS;
+                h.now = down_ns;
+                if regrab {
+                    let _ = h.touch(22, PointerPhase::Down, [x0 + 20.0, y], 0);
+                    if built { let _ = menu_pose(&mut h, &win); }
+                }
+                h.now = down_ns + 16 * MS;
+                if unseen { let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now); }
+                if regrab { let _ = h.touch(22, PointerPhase::Move, [x0 + 34.0, y], 0); }
+                (sheet.height, menu_pose(&mut h, &win))
+            };
+            let (fit, [x, height, _]) = run(false);
+            let (_, [rx, rheight, _]) = run(true);
+            let (want_x, want_height) = (x + 14.0, height + (height - fit) * 14.0 / x);
+            assert!(
+                (rx - want_x).abs() <= 0.5 && (rheight - want_height).abs() <= 0.5,
+                "gap {gap} ms, built {built}, unseen build {unseen}: the regrabbed page sits at x {rx:.2} with height {rheight:.2}, \
+                 the returning page continued 14 pt gives x {want_x:.2} with height {want_height:.2}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_second_back_swipe_during_the_first_settle_keeps_the_height_and_settles_at_main() {
+    let main_fit = {
+        let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+        h.host.set_reduced_motion(false);
+        h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        h.menu_part_rect(PhoneMenuPart::Body).expect("Main fit").height
+    };
+    for gap in [32u64, 96, 192, 256] {
+        let run = |second: bool| {
+            let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+            h.host.set_reduced_motion(false);
+            h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+            let child = h.snap.phone_menu.as_deref().unwrap().pages.iter()
+                .find(|p| p.parent.as_ref().is_some_and(|q| q != &layer_ui::PhoneMenuRoute::default())).expect("a submenu page").id.clone();
+            h.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: child, menu: None } }]);
+            h.now += 1_000 * MS;
+            let _ = h.frame();
+            let y = 575.0;
+            let route = |h: &PhoneHarness| h.snap.layout.phone.menu_navigation.current();
+            let _ = h.touch(31, PointerPhase::Down, [165.0, y], 0);
+            for i in 1..=13 {
+                let _ = h.touch(31, PointerPhase::Move, [165.0 + 240.0 * i as f32 / 13.0, y], 16);
+                let r = route(&h);
+                let _ = menu_pose(&mut h, &r);
+            }
+            let up: Vec<_> = h.touch(31, PointerPhase::Up, [405.0, y], 16).into_ui_actions().collect();
+            for action in up { h.session.dispatch(action).unwrap(); }
+            h.publish();
+            let up_ns = h.now;
+            let parent = route(&h);
+            for k in 1..gap / 16 {
+                h.now = up_ns + k * 16 * MS;
+                let _ = menu_pose(&mut h, &parent);
+            }
+            h.now = up_ns + gap * MS;
+            if second { let _ = h.touch(32, PointerPhase::Down, [135.0, y], 0); }
+            let _ = menu_pose(&mut h, &parent);
+            h.now += 16 * MS;
+            if second { let _ = h.touch(32, PointerPhase::Move, [155.0, y], 0); }
+            let picked = menu_pose(&mut h, &parent);
+            if second {
+                let _ = h.touch(32, PointerPhase::Move, [270.0, y], 16);
+                let _ = menu_pose(&mut h, &parent);
+                let _ = h.touch(32, PointerPhase::Move, [383.0, y], 16);
+                let _ = menu_pose(&mut h, &parent);
+                let up: Vec<_> = h.touch(32, PointerPhase::Up, [383.0, y], 16).into_ui_actions().collect();
+                for action in up { h.session.dispatch(action).unwrap(); }
+                h.publish();
+            }
+            h.now += 1_000 * MS;
+            let end = route(&h);
+            (picked, end.clone(), menu_pose(&mut h, &end)[1])
+        };
+        let ([_, height, width], _, fit) = run(false);
+        let ([x, picked, _], end, settled) = run(true);
+        let want = if (height - fit).abs() <= 0.5 { height + (main_fit - height) * x / width } else { height };
+        assert!(
+            (picked - want).abs() <= 0.5,
+            "second Back {gap} ms after the first: the pickup puts the sheet at height {picked:.2} with the page at x {x:.2}; the first settle is at {height:.2} toward {fit:.2}, so it should be {want:.2}"
+        );
+        assert!(
+            end == layer_ui::PhoneMenuRoute::default() && (settled - main_fit).abs() <= 0.5,
+            "second Back {gap} ms after the first ends on {end:?} at height {settled:.2}, Main fits {main_fit:.2}"
+        );
+    }
+}
+
+#[test]
+fn steer43_finding6_linked_menu_transition_keeps_page_and_glass_in_lockstep_and_snaps_on_reduced_motion() {
+    use ctk_scene::DrawCmd;
+    let glass_h = |scene: &ctk_scene::SceneTransaction| -> f32 {
+        scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            DrawCmd::GlassPanel { rect, .. } if rect.width > 300.0 => Some(rect.height),
+            _ => None,
+        }).expect("menu GlassPanel")
+    };
+    let back_a11y_bounds = |host: &crate::WorkspaceHost| {
+        let id = PhoneMenuPart::Back.node();
+        host.build_accessibility_tree().nodes.into_iter().find(|(n, _)| *n == id).and_then(|(_, n)| n.bounds())
+    };
+
+    let (mut h, _, window_row) = open_menu_and_window_row();
+    let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
+    for a in nav { h.session.dispatch(a).unwrap(); }
+    let t0 = h.now;
+    h.publish();
+    let win_route = h.snap.layout.phone.menu_navigation.current();
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), t0);
+
+    h.now = t0 + 32 * MS;
+    let mut built32 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let x32 = menu_page_x(&h.host, &built32.scene, &win_route);
+    let h32 = glass_h(&built32.scene);
+    let back_hit32 = h.menu_part_rect(PhoneMenuPart::Back).expect("Back hit at 32 ms");
+    let back_a11y32 = back_a11y_bounds(&h.host).expect("Back a11y at 32 ms");
+    assert!(x32 > 100.0 && x32 < 350.0, "linked Window mid-slide x={x32}");
+    assert!((back_a11y32.x0 as f32 - back_hit32.x).abs() < 2.0, "linked a11y tracks hit at 32 ms");
+    let mut compositor = ctk::CompositorMotionState::new();
+    compositor.sync_from(&built32.motion);
+    let _ = compositor.apply_and_step(h.now, &mut built32.scene);
+    let step48 = compositor.apply_and_step(t0 + 48 * MS, &mut built32.scene);
+    assert!(
+        !step48.changed,
+        "stepping only the compositor during a height-linked slide must not advance Window ahead of glass height ({h32})"
+    );
+
+    h.host.set_reduced_motion(true);
+    h.now = t0 + 48 * MS;
+    let built_red = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let win_fit = h.menu_part_rect(PhoneMenuPart::Body).expect("Window settled").height;
+    let h_red = glass_h(&built_red.scene);
+    let x_red = menu_page_x(&h.host, &built_red.scene, &win_route);
+    let back_hit_red = h.menu_part_rect(PhoneMenuPart::Back).expect("Back settled hit");
+    let back_a11y_red = back_a11y_bounds(&h.host).expect("Back settled a11y");
+    assert!((h_red - win_fit).abs() < 1.5 && h_red > 650.0, "reduced motion finishes glass height immediately: {h_red} vs {win_fit}");
+    assert!(x_red.abs() < 1.0, "reduced motion finishes Window x immediately: {x_red}");
+    assert!(back_hit_red.width > 300.0 && ((back_a11y_red.x1 - back_a11y_red.x0) as f32 - back_hit_red.width).abs() < 2.0, "reduced motion finishes Back hit & a11y immediately");
+
+    h.host.set_reduced_motion(false);
+    let page_r = h.menu_part_rect(PhoneMenuPart::Body).expect("Window page");
+    let start = [page_r.x + 24.0, page_r.max_y() - 120.0];
+    let _ = h.touch(61, PointerPhase::Down, start, 0);
+    let _ = h.touch(61, PointerPhase::Move, [start[0] + 100.0, start[1]], 16);
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let _ = h.touch(61, PointerPhase::Cancel, [start[0] + 100.0, start[1]], 16);
+    let mut built_sw = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let mut sw_comp = ctk::CompositorMotionState::new();
+    sw_comp.sync_from(&built_sw.motion);
+    let sw_step = sw_comp.apply_and_step(h.now + 32 * MS, &mut built_sw.scene);
+    assert!(!sw_step.changed, "linked swipe-back settle shares host clock with glass instead of compositor");
+    h.host.set_reduced_motion(true);
+    h.now += 16 * MS;
+    let built_sw_red = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    assert!(menu_page_x(&h.host, &built_sw_red.scene, &win_route).abs() < 1.0, "reduced motion snaps linked swipe immediately");
+    assert!((glass_h(&built_sw_red.scene) - win_fit).abs() < 1.5, "reduced motion snaps linked swipe glass height immediately");
+
+    let (mut h_full, _, win_row_full) = open_menu_and_window_row();
+    let grip = h_full.menu_part_rect(PhoneMenuPart::Grip).expect("Main grip");
+    let _ = h_full.tap(PhoneHarness::center(grip));
+    h_full.now += 1_000 * MS;
+    let _ = h_full.frame();
+    let full_h = h_full.menu_part_rect(PhoneMenuPart::Body).expect("full Main").height;
+    let nav_full = h_full.tap(PhoneHarness::center(h_full.menu_part_rect(PhoneMenuPart::Row(win_row_full)).expect("Window row")));
+    for a in nav_full { h_full.session.dispatch(a).unwrap(); }
+    let tf0 = h_full.now;
+    h_full.publish();
+    let mut built_f0 = h_full.host.build_scene(h_full.viewport, h_full.scale, Some(h_full.dark), tf0);
+    let mut comp_full = ctk::CompositorMotionState::new();
+    comp_full.sync_from(&built_f0.motion);
+    let step_f = comp_full.apply_and_step(tf0 + 48 * MS, &mut built_f0.scene);
+    assert!(step_f.changed, "full-to-full navigation runs on compositor clock");
+    assert!((glass_h(&built_f0.scene) - full_h).abs() < 1.0, "full-to-full keeps glass at full height");
+    h_full.host.set_reduced_motion(true);
+    h_full.now = tf0 + 48 * MS;
+    let built_f_red = h_full.host.build_scene(h_full.viewport, h_full.scale, Some(h_full.dark), h_full.now);
+    assert!(menu_page_x(&h_full.host, &built_f_red.scene, &win_route).abs() < 1.0, "reduced motion snaps full-to-full page x immediately");
+    assert!(h_full.menu_part_rect(PhoneMenuPart::Back).expect("full-to-full reduced Back hit").width > 300.0);
+
+    h_full.host.set_reduced_motion(false);
+    let full_r = h_full.menu_part_rect(PhoneMenuPart::Body).expect("full Window body");
+    let full_start = [full_r.x + 24.0, full_r.max_y() - 120.0];
+    slow_swipe_menu_right(&mut h_full, 62, full_start, 137.0);
+    let _ = h_full.touch(62, PointerPhase::Cancel, [full_start[0] + 137.0, full_start[1]], 16);
+    let t_sw0 = h_full.now;
+    let mut built_fsw = h_full.host.build_scene(h_full.viewport, h_full.scale, Some(h_full.dark), t_sw0);
+    h_full.host.record_submitted_scene(1);
+    h_full.host.ack_scene_presented(1);
+    let mut comp_fsw = ctk::CompositorMotionState::new();
+    comp_fsw.sync_from(&built_fsw.motion);
+    let mut prev_x = menu_page_x(&h_full.host, &built_fsw.scene, &win_route);
+    assert!((prev_x - 137.0).abs() < 1.5, "full-to-full cancel starts at 137, got {prev_x}");
+    for dt in [32u64, 64, 96] {
+        let step = comp_fsw.apply_and_step(t_sw0 + dt * MS, &mut built_fsw.scene);
+        assert!(step.changed, "full-to-full cancelled swipe runs on compositor clock at +{dt} ms");
+        let cur_x = menu_page_x(&h_full.host, &built_fsw.scene, &win_route);
+        assert!(cur_x < prev_x - 1.0 && cur_x > 0.0, "full-to-full cancel decreases monotonically at +{dt} ms: {prev_x} -> {cur_x}");
+        let offs = built_fsw.scene.hit_regions.sample_transforms(&built_fsw.scene.transforms);
+        let _ = h_full.host.ack_presented_transforms(1, offs);
+        let back_hit = h_full.host.presented_layout().unwrap().hits.iter().find_map(|(r, hit)| {
+            (h_full.host.presented_layout().unwrap().parts.phone_menu(*hit) == Some(PhoneMenuPart::Back)).then_some(*r)
+        }).expect("presented Back hit");
+        let back_a11y = back_a11y_bounds(&h_full.host).expect("Back a11y");
+        assert!((back_a11y.x0 as f32 - back_hit.x).abs() < 2.0, "full-to-full cancel a11y tracks hit at +{dt} ms");
+        prev_x = cur_x;
+    }
+    h_full.host.set_reduced_motion(true);
+    h_full.now = t_sw0 + 96 * MS;
+    let snapped = h_full.host.build_scene(h_full.viewport, h_full.scale, Some(h_full.dark), h_full.now);
+    assert!(menu_page_x(&h_full.host, &snapped.scene, &win_route).abs() < 1.0, "reduced motion snaps full-to-full cancelled swipe to 0");
+    assert!((glass_h(&snapped.scene) - full_h).abs() < 1.0, "reduced motion keeps full height");
+}
+
+#[test]
+fn steer43_finding8_grip_press_mid_navigation_keeps_footer_pinned_and_slider_shift_consistent() {
+    let (mut h, _, window_row) = open_menu_and_window_row();
+    let main_fit = h.menu_part_rect(PhoneMenuPart::Body).expect("Main fit").height;
+    let slider_x = |h: &PhoneHarness| -> f32 {
+        h.part_rect(PhonePart::Slider(0)).expect("size slider").x
+    };
+    let pull_100_slider_x = |h: &mut PhoneHarness, id: u64| -> f32 {
+        let g = h.menu_part_rect(PhoneMenuPart::Grip).expect("menu grip");
+        let c = PhoneHarness::center(g);
+        let _ = h.touch(id, PointerPhase::Down, c, 0);
+        let _ = h.touch(id, PointerPhase::Move, [c[0], c[1] + 100.0], 16);
+        let _ = h.frame();
+        let x = slider_x(h);
+        let _ = h.touch(id, PointerPhase::Cancel, [c[0], c[1] + 100.0], 16);
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        x
+    };
+
+    let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
+    for a in nav { h.session.dispatch(a).unwrap(); }
+    let t0 = h.now;
+    h.publish();
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), t0);
+
+    h.now = t0 + 32 * MS;
+    let built_before = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let menu_footer_y = |h: &PhoneHarness, built: &crate::BuiltScene| -> f32 {
+        let strip = h.menu_part_rect(PhoneMenuPart::Strip(0)).expect("footer strip");
+        let root_off = built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            ctk_scene::DrawCmd::GlassPanel { rect, transform, .. } if rect.width > 300.0 => {
+                Some(built.scene.transforms.world_offset(transform)[1])
+            }
+            _ => None,
+        }).unwrap_or(0.0);
+        strip.max_y() + root_off
+    };
+    let footer_before_y = menu_footer_y(&h, &built_before);
+    let grip = h.menu_part_rect(PhoneMenuPart::Grip).expect("grip at 32ms");
+    let _ = h.touch(21, PointerPhase::Down, PhoneHarness::center(grip), 0);
+    let built_after = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let footer_after_y = menu_footer_y(&h, &built_after);
+    assert!(
+        (footer_after_y - footer_before_y).abs() < 1.5,
+        "pressing grip 32 ms into Main -> Window must not jump footer: {footer_before_y} -> {footer_after_y}"
+    );
+    let _ = h.touch(21, PointerPhase::Cancel, PhoneHarness::center(grip), 16);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+
+    let back_acts = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Back).expect("Back to Main")));
+    h.apply(back_acts);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    let h_after_nav = h.menu_part_rect(PhoneMenuPart::Body).expect("Main after Back").height;
+    assert!((h_after_nav - main_fit).abs() < 1.5, "Main returned to intermediate fit {main_fit}, got {h_after_nav}");
+
+    let x_after_nav = pull_100_slider_x(&mut h, 22);
+    let g1 = h.menu_part_rect(PhoneMenuPart::Grip).expect("toggle Main to full");
+    let _ = h.tap(PhoneHarness::center(g1));
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    let full_h = h.menu_part_rect(PhoneMenuPart::Body).expect("Main toggled to full").height;
+    assert!(full_h > main_fit + 100.0, "distinct 3-stop intermediate fit required: fit={main_fit} full={full_h}");
+    let g2 = h.menu_part_rect(PhoneMenuPart::Grip).expect("toggle Main back to fit");
+    let _ = h.tap(PhoneHarness::center(g2));
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    let returned_h = h.menu_part_rect(PhoneMenuPart::Body).expect("Main toggled back to fit").height;
+    assert!((returned_h - main_fit).abs() < 1.5, "second toggle returns to intermediate fit {main_fit}, got {returned_h}");
+    let x_after_toggle = pull_100_slider_x(&mut h, 23);
+    assert!(
+        (x_after_nav - x_after_toggle).abs() < 1.0,
+        "100 pt pull from intermediate-fit Main must shift sliders identically after nav ({x_after_nav}) and after fit->full->fit toggle ({x_after_toggle})"
+    );
+}
+
+#[test]
+fn steer43_finding11_menu_growth_reuses_cached_page_layout() {
+    use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_UP};
+    use ctk::{KeyModifiers, KeyPress};
+    use layer_ui_kit::components::header::phone_menu::capture_phone_menu_page_placements;
+    let (mut h, _, window_row) = open_menu_and_window_row();
+    let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
+    for a in nav { h.session.dispatch(a).unwrap(); }
+    let t0 = h.now;
+    let ((heights, build_steps), placements) = capture_phone_menu_page_placements(|| {
+        h.publish();
+        let mut hs = Vec::new();
+        let mut steps = Vec::new();
+        for step in 0..=14u64 {
+            h.now = t0 + step * 16 * MS;
+            let (_, mounted) = crate::tests::capture_mounted_builds(|| {
+                let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+            });
+            if mounted.contains(&crate::hit::ComponentKey::PhoneMenu) {
+                steps.push(step);
+            }
+            hs.push(h.menu_part_rect(PhoneMenuPart::Body).expect("growing menu rect").height);
+        }
+        (hs, steps)
+    });
+    assert_eq!(build_steps.len(), 1, "15 growth frames must rebuild PhoneMenu exactly once, got steps {build_steps:?}");
+    assert_eq!(placements, 1, "15 growth frames must place Window page exactly once, got {placements}");
+    assert!(*heights.last().unwrap() > heights.first().unwrap() + 100.0, "sheet height actually grew across the 15 frames: {heights:?}");
+
+    h.now = t0 + 1_000 * MS;
+    let _ = h.frame();
+    let focused_before = h.host.focused_a11y_node();
+    let focus_rect_in = |built: &crate::BuiltScene| -> Option<ctk_scene::Rect> {
+        built.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            ctk_scene::DrawCmd::StrokeQuad { rect, transform, .. } if rect.width > 300.0 && rect.height >= 28.0 && rect.height <= 40.0 => {
+                let off = built.scene.transforms.world_offset(transform);
+                Some(rect.translate(off[0], off[1]))
+            }
+            _ => None,
+        })
+    };
+    let (((down_built, up_built, focused_after_down, focused_after_up), key_builds_nav), key_placements_nav) = capture_phone_menu_page_placements(|| {
+        crate::tests::capture_mounted_builds(|| {
+            let _ = h.host.key_event(&KeyPress { keysym: KEYSYM_DOWN, utf8: String::new(), modifiers: KeyModifiers::default() }, h.now);
+            let f1 = h.host.focused_a11y_node();
+            let b1 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+            let _ = h.host.key_event(&KeyPress { keysym: KEYSYM_UP, utf8: String::new(), modifiers: KeyModifiers::default() }, h.now);
+            let f2 = h.host.focused_a11y_node();
+            let b2 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+            (b1, b2, f1, f2)
+        })
+    });
+    let key_menu_builds = key_builds_nav.iter().filter(|k| **k == crate::hit::ComponentKey::PhoneMenu).count();
+    assert_eq!(key_placements_nav, 0, "keyboard navigation must perform 0 page placements, got {key_placements_nav}");
+    assert_eq!(key_menu_builds, 0, "keyboard focus navigation must not rebuild PhoneMenu, got {key_builds_nav:?}");
+    assert_ne!(focused_after_down, focused_before, "Down must move focus");
+    assert_eq!(focused_after_up, focused_before, "Up must restore focus");
+    let ring_down = focus_rect_in(&down_built).expect("visible focus highlight after Down");
+    let ring_up = focus_rect_in(&up_built).expect("visible focus highlight after Up");
+    assert!(ring_down.y > ring_up.y + 10.0, "focus highlight must move with Down/Up: down={ring_down:?} up={ring_up:?}");
+
+    let ((_, noop_builds), noop_placements) = capture_phone_menu_page_placements(|| {
+        crate::tests::capture_mounted_builds(|| {
+            let _ = h.host.key_event(&KeyPress { keysym: 0x0061, utf8: "a".to_owned(), modifiers: KeyModifiers::default() }, h.now);
+            let _ = h.frame();
+        })
+    });
+    let noop_menu_builds = noop_builds.iter().filter(|k| **k == crate::hit::ComponentKey::PhoneMenu).count();
+    assert_eq!(noop_placements, 0, "unhandled key must perform 0 page placements");
+    assert_eq!(noop_menu_builds, 0, "non-changing keyboard input must not rebuild PhoneMenu, got {noop_menu_builds}");
+
+    let ((light_h, dark_h), theme_placements) = capture_phone_menu_page_placements(|| {
+        h.dark = false;
+        h.now += 16 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(false), h.now);
+        let light = h.menu_part_rect(PhoneMenuPart::Body).expect("light page rect").height;
+        h.dark = true;
+        h.now += 16 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(true), h.now);
+        let dark = h.menu_part_rect(PhoneMenuPart::Body).expect("dark page rect").height;
+        (light, dark)
+    });
+    assert_eq!(theme_placements, 0, "theme switch must reuse cached menu page layout");
+    assert!((light_h - dark_h).abs() < 0.5, "menu height must be palette-independent: light={light_h} dark={dark_h}");
+}
+
+#[test]
+fn steer46_item4_focus_ring_tracks_wheel_and_compositor_slide_in_light_and_dark() {
+    use ctk::text_edit::KEYSYM_DOWN;
+    use ctk::{CompositorMotionState, KeyModifiers, KeyPress};
+    use layer_ui_kit::components::header::phone_menu::capture_phone_menu_page_placements;
+
+    fn ring_world_rect(scene: &ctk_scene::SceneTransaction) -> Option<ctk_scene::Rect> {
+        scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+            ctk_scene::DrawCmd::StrokeQuad { rect, transform, .. } if rect.width > 300.0 && rect.height >= 28.0 && rect.height <= 40.0 => {
+                let off = scene.transforms.world_offset(transform);
+                Some(rect.translate(off[0], off[1]))
+            }
+            _ => None,
+        })
+    }
+
+    fn focused_row_bounds(h: &PhoneHarness, node: accesskit::NodeId) -> (ctk_scene::Rect, accesskit::Rect) {
+        let layout = h.host.presented_layout().unwrap_or_else(|| std::sync::Arc::new(h.host.latest_layout().clone()));
+        let mut scrolls = Vec::new();
+        layout.scroll_bindings.fill_hit_offsets(|key| (Some(h.host.scroll_offset(key)), false), &mut scrolls);
+        let hit = layout.hits.iter().find_map(|(rect, hit)| {
+            layout.parts.phone_menu(*hit).filter(|p| p.node() == node).map(|_| {
+                layout.hits.rect_of(&scrolls, hit).unwrap_or(*rect)
+            })
+        }).expect("focused row hit rect");
+        let a11y = h.host.build_accessibility_tree().nodes.into_iter()
+            .find(|(id, _)| *id == node)
+            .and_then(|(_, n)| n.bounds())
+            .expect("focused row a11y bounds");
+        (hit, a11y)
+    }
+
+    fn check_wheel(dark: bool) {
+        let (mut h, _, _, _, _) = open_settled_menu_window();
+        h.dark = dark;
+        let _ = h.frame();
+        h.host.record_submitted_scene(1);
+        h.host.ack_scene_presented(1);
+
+        let (((built1, focused), key_builds), key_placements) = capture_phone_menu_page_placements(|| {
+            crate::tests::capture_mounted_builds(|| {
+                let _ = h.host.key_event(&KeyPress { keysym: KEYSYM_DOWN, utf8: String::new(), modifiers: KeyModifiers::default() }, h.now);
+                let f = h.host.focused_a11y_node().expect("focused node after Down");
+                let b = h.host.build_scene(h.viewport, h.scale, Some(dark), h.now);
+                (b, f)
+            })
+        });
+        assert_eq!(key_placements, 0, "dark={dark}: Down must perform 0 placements");
+        assert!(!key_builds.contains(&crate::hit::ComponentKey::PhoneMenu), "dark={dark}: Down must not rebuild PhoneMenu: {key_builds:?}");
+        h.host.record_submitted_scene(2);
+        h.host.ack_scene_presented(2);
+        let ring1 = ring_world_rect(&built1.scene).expect("focus ring after Down");
+        let (hit1, a11y1) = focused_row_bounds(&h, focused);
+        assert!((ring1.y - hit1.y).abs() < 1.5 && (ring1.x - hit1.x).abs() < 1.5, "dark={dark}: initial ring {ring1:?} must match row hit {hit1:?}");
+        assert!((ring1.y - a11y1.y0 as f32).abs() < 1.5, "dark={dark}: initial ring {ring1:?} must match a11y {a11y1:?}");
+
+        h.now += MS;
+        let _ = h.host.scroll_event_for_sample(ctk::ScrollInput::new([205.0, 400.0], [0.0, 32.0], h.now), (2, None, None));
+        h.now += 16 * MS;
+        let built2 = h.host.build_scene(h.viewport, h.scale, Some(dark), h.now);
+        h.host.record_submitted_scene(3);
+        h.host.ack_scene_presented(3);
+        let ring2 = ring_world_rect(&built2.scene).expect("focus ring after wheel +32");
+        let (hit2, a11y2) = focused_row_bounds(&h, focused);
+        assert!((hit2.y - (hit1.y - 32.0)).abs() < 1.5, "dark={dark}: row must scroll up 32 pt: {hit1:?} -> {hit2:?}");
+        assert!((ring2.y - hit2.y).abs() < 1.5 && (ring2.x - hit2.x).abs() < 1.5, "dark={dark}: ring after wheel {ring2:?} must track row {hit2:?}");
+        assert!((ring2.y - a11y2.y0 as f32).abs() < 1.5, "dark={dark}: ring after wheel {ring2:?} must track a11y {a11y2:?}");
+    }
+
+    fn check_compositor_slide(dark: bool) {
+        let mut h = open_pinned_full_menu_window(dark, false);
+        let built0 = h.frame();
+        let t0 = h.now;
+        h.host.record_submitted_scene(1);
+        h.host.ack_scene_presented(1);
+
+        let mut motion = CompositorMotionState::new();
+        motion.sync_from(&built0.motion);
+        let mut scene33 = built0.scene.clone();
+        let _ = motion.apply_and_step(t0 + 33 * MS, &mut scene33);
+        let offs33 = scene33.hit_regions.sample_transforms(&scene33.transforms);
+        assert!(h.host.ack_presented_transforms(1, offs33));
+
+        h.now = t0 + 33 * MS;
+        let (((built33, focused), key_builds), key_placements) = capture_phone_menu_page_placements(|| {
+            crate::tests::capture_mounted_builds(|| {
+                let _ = h.host.key_event(&KeyPress { keysym: KEYSYM_DOWN, utf8: String::new(), modifiers: KeyModifiers::default() }, h.now);
+                let f = h.host.focused_a11y_node().expect("focused node during slide");
+                let b = h.host.build_scene(h.viewport, h.scale, Some(dark), h.now);
+                (b, f)
+            })
+        });
+        assert_eq!(key_placements, 0, "dark={dark}: Down during slide must perform 0 placements");
+        assert!(!key_builds.contains(&crate::hit::ComponentKey::PhoneMenu), "dark={dark}: Down during slide must not rebuild PhoneMenu: {key_builds:?}");
+        h.host.record_submitted_scene(2);
+        h.host.ack_scene_presented(2);
+        let mut scene = built33.scene.clone();
+        motion.sync_from(&built33.motion);
+        let _ = motion.apply_and_step(t0 + 33 * MS, &mut scene);
+        let offs_after_key = scene.hit_regions.sample_transforms(&scene.transforms);
+        let _ = h.host.ack_presented_transforms(2, offs_after_key);
+        let ring33 = ring_world_rect(&scene).expect("focus ring at +33 ms");
+        let (hit33, a11y33) = focused_row_bounds(&h, focused);
+        assert!(hit33.x > 150.0, "dark={dark}: row must be mid-slide at +33 ms: {hit33:?}");
+        assert!((ring33.x - hit33.x).abs() < 2.0 && (ring33.y - hit33.y).abs() < 2.0, "dark={dark}: ring at +33 ms {ring33:?} must track row {hit33:?}");
+        assert!((ring33.x - a11y33.x0 as f32).abs() < 2.0, "dark={dark}: ring at +33 ms {ring33:?} must track a11y {a11y33:?}");
+
+        let _ = motion.apply_and_step(t0 + 80 * MS, &mut scene);
+        let offs80 = scene.hit_regions.sample_transforms(&scene.transforms);
+        let _ = h.host.ack_presented_transforms(2, offs80);
+        let ring80 = ring_world_rect(&scene).expect("focus ring at +80 ms compositor step");
+        let (hit80, a11y80) = focused_row_bounds(&h, focused);
+        assert!(hit80.x < hit33.x - 80.0, "dark={dark}: compositor slide must advance row left: {hit33:?} -> {hit80:?}");
+        assert!((ring80.x - hit80.x).abs() < 2.0 && (ring80.y - hit80.y).abs() < 2.0, "dark={dark}: compositor-only ring at +80 ms {ring80:?} must track row {hit80:?}");
+        assert!((ring80.x - a11y80.x0 as f32).abs() < 2.0, "dark={dark}: compositor-only ring at +80 ms {ring80:?} must track a11y {a11y80:?}");
+    }
+
+    for dark in [false, true] {
+        check_wheel(dark);
+        check_compositor_slide(dark);
+    }
+}
+
+#[test]
+fn steer44_finding3a_committed_menu_swipe_continues_window_and_main_without_jump() {
+    let (mut h, main_route, win_route, _, _) = open_settled_menu_window();
+    let page_r = h.menu_part_rect(PhoneMenuPart::Body).expect("Window page");
+    let start = [page_r.x + 24.0, page_r.max_y() - 120.0];
+    slow_swipe_menu_right(&mut h, 31, start, 240.0);
+    let before_up = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let win_x_before = menu_page_x(&h.host, &before_up.scene, &win_route);
+    let main_x_before = menu_page_x(&h.host, &before_up.scene, &main_route);
+    let h_before = h.menu_part_rect(PhoneMenuPart::Body).expect("height before commit").height;
+    assert!(win_x_before > 220.0, "Window dragged right ~240 pt, got {win_x_before}");
+    assert!(main_x_before < -100.0 && main_x_before > -200.0, "Main dragged in to ~-155 pt, got {main_x_before}");
+
+    let up = h.touch(31, PointerPhase::Up, [start[0] + 240.0, start[1]], 16);
+    let acts: Vec<_> = up.into_ui_actions().collect();
+    assert!(acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuBack { .. } })));
+    let before_dispatch = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let (wx_rel, mx_rel, h_rel) = (
+        menu_page_x(&h.host, &before_dispatch.scene, &win_route),
+        menu_page_x(&h.host, &before_dispatch.scene, &main_route),
+        h.menu_part_rect(PhoneMenuPart::Body).expect("height at release").height,
+    );
+    assert!((wx_rel - win_x_before).abs() < 2.0 && (mx_rel - main_x_before).abs() < 2.0 && (h_rel - h_before).abs() < 2.0);
+    for a in acts { h.session.dispatch(a).unwrap(); }
+    h.publish();
+    let after_dispatch = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let win_x_after = menu_page_x(&h.host, &after_dispatch.scene, &win_route);
+    let main_x_after = menu_page_x(&h.host, &after_dispatch.scene, &main_route);
+    let h_after = h.menu_part_rect(PhoneMenuPart::Body).expect("height after dispatch").height;
+    assert!((win_x_after - wx_rel).abs() < 1.0, "committed swipe-back must continue Window at exact timestamp: {wx_rel} -> {win_x_after}");
+    assert!((main_x_after - mx_rel).abs() < 1.0, "committed swipe-back must continue Main at exact timestamp: {mx_rel} -> {main_x_after}");
+    assert!((h_after - h_rel).abs() < 1.0, "committed swipe-back must keep height continuous: {h_rel} -> {h_after}");
+}
+
+#[test]
+fn steer44_finding3b_grip_pickup_during_returning_swipe_keeps_source_fit() {
+    let (mut h, _, win_route, _, main_fit) = open_settled_menu_window();
+    let win_fit = h.menu_part_rect(PhoneMenuPart::Body).expect("Window fit").height;
+    assert!(win_fit > main_fit + 150.0, "Window {win_fit} must be taller than Main {main_fit}");
+
+    let page_r = h.menu_part_rect(PhoneMenuPart::Body).expect("Window page");
+    let start = [page_r.x + 24.0, page_r.max_y() - 120.0];
+    slow_swipe_menu_right(&mut h, 32, start, 137.0);
+    let rel = h.touch(32, PointerPhase::Up, [start[0] + 137.0, start[1]], 16);
+    assert!(rel.into_ui_actions().next().is_none(), "slow 137 pt swipe must return to Window");
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+
+    h.now += 16 * MS;
+    let built16 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let mid_h = h.menu_part_rect(PhoneMenuPart::Body).expect("mid-return page at +16 ms").height;
+    let mid_x = menu_page_x(&h.host, &built16.scene, &win_route);
+    assert!(mid_h > main_fit + 50.0 && mid_h < win_fit - 10.0, "mid-return +16 ms height expected ~625, got {mid_h}");
+    assert!(mid_x > 80.0 && mid_x < 140.0, "mid-return +16 ms x expected ~124, got {mid_x}");
+
+    let grip = h.menu_part_rect(PhoneMenuPart::Grip).expect("grip during return at +16 ms");
+    let _ = h.touch(33, PointerPhase::Down, PhoneHarness::center(grip), 0);
+    let at_down = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let down_h = h.menu_part_rect(PhoneMenuPart::Body).expect("height on grip Down").height;
+    let down_x = menu_page_x(&h.host, &at_down.scene, &win_route);
+    assert!((down_h - mid_h).abs() < 1.5, "grip Down at +16 ms must preserve height {mid_h}, got {down_h}");
+    assert!((down_x - mid_x).abs() < 1.5, "grip Down at +16 ms must preserve x {mid_x}, got {down_x}");
+
+    let _ = h.touch(33, PointerPhase::Cancel, PhoneHarness::center(grip), 16);
+    let mid_cancel = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let cancel_h = h.menu_part_rect(PhoneMenuPart::Body).expect("height right after grip cancel").height;
+    assert!(cancel_h >= mid_h - 1.5 && cancel_h <= win_fit + 1.5, "mid-cancel must return toward Window fit, not Main: mid={mid_h} cancel={cancel_h}");
+    assert!(menu_page_x(&h.host, &mid_cancel.scene, &win_route) < mid_x + 1.0);
+
+    h.now += 1_000 * MS;
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    assert_eq!(h.snap.layout.phone.menu_navigation.current(), win_route, "Window remains selected");
+    let final_h = h.menu_part_rect(PhoneMenuPart::Body).expect("settled Window").height;
+    assert!(
+        (final_h - win_fit).abs() < 2.0,
+        "cancelling grip during returning swipe must settle at Window fit {win_fit}, not Main {main_fit}; got {final_h}"
+    );
+}
+
+#[test]
+fn steer44_finding4_window_mid_growth_scroll_uses_presented_extent_not_queued() {
+    let scroll_key = crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key();
+    let (mut h, _, window_row) = open_menu_and_window_row();
+    let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
+    for a in nav { h.session.dispatch(a).unwrap(); }
+    let t0 = h.now;
+    h.publish();
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), t0);
+
+    h.now = t0 + 32 * MS;
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    h.host.record_submitted_scene(1);
+    h.host.ack_scene_presented(1);
+    let expected_max = h.host.presented_layout().unwrap().scroll_bindings.get(&scroll_key).expect("Window scroll binding").max_scroll_y;
+    assert!((expected_max - 375.0).abs() < 2.0, "independent Window scroll oracle expected ~375 pt, got {expected_max}");
+
+    let src = PointerSource::Touch { id: 44 };
+    let _ = h.host.dispatch_pointer_for_sample(
+        PointerEvent::from_source(src, PointerPhase::Down, [305.0, 600.0], h.viewport, h.now).with_device_ns(h.now),
+        1, None, None,
+    );
+    h.now += MS;
+    let _ = h.host.dispatch_pointer_for_sample(
+        PointerEvent::from_source(src, PointerPhase::Move, [305.0, 450.0], h.viewport, h.now).with_device_ns(h.now),
+        1, None, None,
+    );
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    h.host.record_submitted_scene(2);
+
+    h.now += 16 * MS;
+    let _ = h.host.dispatch_pointer_for_sample(
+        PointerEvent::from_source(src, PointerPhase::Move, [305.0, 40.0], h.viewport, h.now).with_device_ns(h.now),
+        1, None, None,
+    );
+    h.now += 160 * MS;
+    let _ = h.host.dispatch_pointer_for_sample(
+        PointerEvent::from_source(src, PointerPhase::Up, [305.0, 40.0], h.viewport, h.now).with_device_ns(h.now),
+        1, None, None,
+    );
+    let offset_at_release = h.host.scroll_offset(scroll_key);
+    assert!(
+        (offset_at_release - 375.0).abs() < 2.0 && (offset_at_release - expected_max).abs() < 1.5,
+        "release offset must match independent ~375 pt presented-extent limit ({expected_max}), got {offset_at_release}"
+    );
+}
+
+#[test]
+fn steer44_finding5_swiping_incoming_window_continues_from_its_motion_at_the_input() {
+    let at_47 = |dx: f32| {
+        let (mut h, _, window_row) = open_menu_and_window_row();
+        let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
+        for a in nav { h.session.dispatch(a).unwrap(); }
+        let t0 = h.now;
+        h.publish();
+        let win_route = h.snap.layout.phone.menu_navigation.current();
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), t0);
+
+        h.now = t0 + 33 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.host.record_submitted_scene(1);
+        h.host.ack_scene_presented(1);
+        let back33 = h.menu_part_rect(PhoneMenuPart::Back).expect("visible incoming Back at 33 ms");
+        let press_pt = [back33.x + 24.0, back33.max_y() + 80.0];
+        let src = PointerSource::Touch { id: 55 };
+        let _ = h.host.dispatch_pointer_for_sample(
+            PointerEvent::from_source(src, PointerPhase::Down, press_pt, h.viewport, h.now).with_device_ns(h.now),
+            1, None, None,
+        );
+
+        h.now = t0 + 46 * MS;
+        let built46 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.host.record_submitted_scene(2);
+        h.host.ack_scene_presented(2);
+        let x46 = menu_page_x(&h.host, &built46.scene, &win_route);
+        let h46 = h.menu_part_rect(PhoneMenuPart::Body).expect("sheet at 46 ms").height;
+
+        h.now = t0 + 47 * MS;
+        let _ = h.host.dispatch_pointer_for_sample(
+            PointerEvent::from_source(src, PointerPhase::Move, [press_pt[0] + dx, press_pt[1]], h.viewport, h.now).with_device_ns(h.now),
+            2, None, None,
+        );
+        let built47 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let x47 = menu_page_x(&h.host, &built47.scene, &win_route);
+        let h47 = h.menu_part_rect(PhoneMenuPart::Body).expect("sheet at 47 ms").height;
+        (x46, h46, x47, h47)
+    };
+    let ((x46, _, still47, _), (_, h46, x47, h47)) = (at_47(0.0), at_47(14.0));
+    assert!(x46 > 100.0 && x46 < 300.0, "Window incoming x at 46 ms: {x46}");
+    assert!((x47 - (still47 + 14.0)).abs() < 1.5, "swiping incoming Window right 14 pt must continue from its slide at the input, {still47}, got {x47}");
+    assert!(h47 < h46 - 1.0 && h47 > h46 - 25.0, "swiping incoming Window right 14 pt must shrink from the height at 46 ms, {h46}, got {h47}");
+}
+
+#[test]
+fn steer44_finding7_regrabbing_returning_swipe_after_hold_samples_pickup_not_down() {
+    let (mut h, _, win_route, _, _) = open_settled_menu_window();
+    let page_r = h.menu_part_rect(PhoneMenuPart::Body).expect("Window page");
+    let start = [page_r.x + 24.0, page_r.max_y() - 120.0];
+    slow_swipe_menu_right(&mut h, 71, start, 137.0);
+    let _ = h.touch(71, PointerPhase::Cancel, [start[0] + 137.0, start[1]], 16);
+    let t_cancel = h.now;
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), t_cancel);
+
+    h.now = t_cancel + 17 * MS;
+    let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    h.host.record_submitted_scene(1);
+    h.host.ack_scene_presented(1);
+    let src2 = PointerSource::Touch { id: 72 };
+    let _ = h.host.dispatch_pointer_for_sample(
+        PointerEvent::from_source(src2, PointerPhase::Down, start, h.viewport, h.now).with_device_ns(h.now),
+        1, None, None,
+    );
+
+    h.now = t_cancel + (17 + 80) * MS;
+    let before_move = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    h.host.record_submitted_scene(2);
+    h.host.ack_scene_presented(2);
+    let x_before = menu_page_x(&h.host, &before_move.scene, &win_route);
+    let h_before = h.menu_part_rect(PhoneMenuPart::Body).expect("height before pickup").height;
+    assert!(x_before > 5.0 && x_before < 60.0, "during 80 ms hold, returning swipe must have approached rest: x={x_before}");
+
+    let _ = h.host.dispatch_pointer_for_sample(
+        PointerEvent::from_source(src2, PointerPhase::Move, [start[0] + 14.0, start[1]], h.viewport, h.now).with_device_ns(h.now),
+        2, None, None,
+    );
+    let after_move = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+    let x_after = menu_page_x(&h.host, &after_move.scene, &win_route);
+    let h_after = h.menu_part_rect(PhoneMenuPart::Body).expect("height after pickup").height;
+    assert!((x_after - (x_before + 14.0)).abs() < 1.5, "regrab after 80 ms hold must continue from pickup x={x_before} + 14, got {x_after}");
+    assert!(h_after < h_before - 1.0 && h_after > h_before - 25.0, "regrab height after 80 ms hold must shrink from {h_before} toward Main, got {h_after}");
+}
+
+#[test]
+fn steer45_item1_reversed_cancelled_and_delayed_menu_swipe_back_stay_continuous() {
+    {
+        let (mut h, main_route, win_route, window_row, _) = open_settled_menu_window();
+        let page_r = h.menu_part_rect(PhoneMenuPart::Body).expect("Window body");
+        let start = [page_r.x + 24.0, page_r.max_y() - 120.0];
+        slow_swipe_menu_right(&mut h, 101, start, 240.0);
+        let acts: Vec<_> = h.touch(101, PointerPhase::Up, [start[0] + 240.0, start[1]], 16).into_ui_actions().collect();
+        assert!(acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuBack { .. } })));
+        for a in acts { h.session.dispatch(a).unwrap(); }
+        h.publish();
+        h.now += 32 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let row_rect = h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("visible Window row on Main at +32 ms");
+        let sel_acts = h.tap(PhoneHarness::center(row_rect));
+        assert!(sel_acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuSelect { .. } })));
+        let before = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let win_x_before = menu_page_x(&h.host, &before.scene, &win_route);
+        let main_x_before = menu_page_x(&h.host, &before.scene, &main_route);
+        let h_before = h.menu_part_rect(PhoneMenuPart::Body).expect("height before reverse").height;
+        assert!(win_x_before > 240.0 && win_x_before < 385.0, "expected mid-return Window x, got {win_x_before}");
+        assert!(main_x_before < -10.0 && main_x_before > -160.0, "expected mid-return Main x, got {main_x_before}");
+        for a in sel_acts { h.session.dispatch(a).unwrap(); }
+        h.publish();
+        let after = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let win_x_after = menu_page_x(&h.host, &after.scene, &win_route);
+        let main_x_after = menu_page_x(&h.host, &after.scene, &main_route);
+        let h_after = h.menu_part_rect(PhoneMenuPart::Body).expect("height after reverse").height;
+        assert!((win_x_after - win_x_before).abs() < 1.5, "reversed Back must keep Window x continuous: {win_x_before} -> {win_x_after}");
+        assert!((main_x_after - main_x_before).abs() < 1.5, "reversed Back must keep Main x continuous: {main_x_before} -> {main_x_after}");
+        assert!((h_after - h_before).abs() < 1.5, "reversed Back must keep height continuous: {h_before} -> {h_after}");
+
+        h.now += 16 * MS;
+        let mid_rev = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.host.record_submitted_scene(40);
+        h.host.ack_scene_presented(40);
+        let back_rect = h.menu_part_rect(PhoneMenuPart::Back).expect("visible Back at +16 ms after first reversal");
+        let back_pt = PhoneHarness::center(back_rect);
+        let win_mid = menu_page_x(&h.host, &mid_rev.scene, &win_route);
+        let main_mid = menu_page_x(&h.host, &mid_rev.scene, &main_route);
+        let _ = h.touch(104, PointerPhase::Down, back_pt, 2);
+        let back_acts: Vec<_> = h.touch(104, PointerPhase::Up, back_pt, 20).into_ui_actions().collect();
+        assert!(back_acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuBack { .. } })));
+        for a in back_acts { h.session.dispatch(a).unwrap(); }
+        h.publish();
+        let after_second = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let win_x_second = menu_page_x(&h.host, &after_second.scene, &win_route);
+        let main_x_second = menu_page_x(&h.host, &after_second.scene, &main_route);
+        assert!(
+            win_x_second > 100.0 && win_x_second < win_mid + 1.0 && main_x_second > -295.0 && main_x_second < main_mid + 1.0,
+            "second reversal with no intervening content build must stay continuous from ({win_mid}, {main_mid}), got ({win_x_second}, {main_x_second})",
+        );
+    }
+
+    for late_ms in [300u64, 600u64] {
+        let (mut h, main_route, _, _, main_fit) = open_settled_menu_window();
+        let page_r = h.menu_part_rect(PhoneMenuPart::Body).expect("Window body");
+        let start = [page_r.x + 24.0, page_r.max_y() - 120.0];
+        slow_swipe_menu_right(&mut h, 105, start, 240.0);
+        let acts: Vec<_> = h.touch(105, PointerPhase::Up, [start[0] + 240.0, start[1]], 16).into_ui_actions().collect();
+        assert!(acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuBack { .. } })));
+        for a in acts { h.session.dispatch(a).unwrap(); }
+        h.publish();
+        h.now += late_ms * MS;
+        let late = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let main_x = menu_page_x(&h.host, &late.scene, &main_route);
+        let h_late = h.menu_part_rect(PhoneMenuPart::Body).expect("height at late first build").height;
+        assert!(main_x.abs() < 1.0, "late first build at +{late_ms} ms must land Main at x=0, got {main_x}");
+        assert!((h_late - main_fit).abs() < 1.5, "late first build at +{late_ms} ms must sit at Main fit {main_fit}, got {h_late}");
+        h.now += 16 * MS;
+        let late16 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let main_x16 = menu_page_x(&h.host, &late16.scene, &main_route);
+        assert!(main_x16.abs() < 1.0, "late +{late_ms}+16 ms build must keep Main at x=0, got {main_x16}");
+    }
+
+    {
+        let (mut h, main_route, win_route, _, _) = open_settled_menu_window();
+        let page_r = h.menu_part_rect(PhoneMenuPart::Body).expect("Window body");
+        let start = [page_r.x + 24.0, page_r.max_y() - 120.0];
+        slow_swipe_menu_right(&mut h, 102, start, 137.0);
+        let acts: Vec<_> = h.touch(102, PointerPhase::Cancel, [start[0] + 137.0, start[1]], 16).into_ui_actions().collect();
+        assert!(acts.is_empty());
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.now += 16 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let back_rect = h.menu_part_rect(PhoneMenuPart::Back).expect("visible Back at +16 ms");
+        let back_acts = h.tap(PhoneHarness::center(back_rect));
+        assert!(back_acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuBack { .. } })));
+        let before = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let win_x_before = menu_page_x(&h.host, &before.scene, &win_route);
+        let main_x_before = menu_page_x(&h.host, &before.scene, &main_route);
+        assert!(win_x_before > 40.0 && win_x_before < 140.0, "expected mid-cancel Window x, got {win_x_before}");
+        for a in back_acts { h.session.dispatch(a).unwrap(); }
+        h.publish();
+        let after = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let win_x_after = menu_page_x(&h.host, &after.scene, &win_route);
+        let main_x_after = menu_page_x(&h.host, &after.scene, &main_route);
+        assert!((win_x_after - win_x_before).abs() < 1.5, "Back during cancelled swipe must not snap Window to 0: {win_x_before} -> {win_x_after}");
+        assert!((main_x_after - main_x_before).abs() < 1.5, "Back during cancelled swipe must keep Main continuous: {main_x_before} -> {main_x_after}");
+    }
+
+    {
+        let (mut h, main_route, win_route, _, main_fit) = open_settled_menu_window();
+        let page_r = h.menu_part_rect(PhoneMenuPart::Body).expect("Window body");
+        let start = [page_r.x + 24.0, page_r.max_y() - 120.0];
+        slow_swipe_menu_right(&mut h, 103, start, 240.0);
+        let acts: Vec<_> = h.touch(103, PointerPhase::Up, [start[0] + 240.0, start[1]], 16).into_ui_actions().collect();
+        assert!(acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuBack { .. } })));
+        h.now += 600 * MS;
+        let held600 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let win_x_600 = menu_page_x(&h.host, &held600.scene, &win_route);
+        let main_x_600 = menu_page_x(&h.host, &held600.scene, &main_route);
+        let h_600 = h.menu_part_rect(PhoneMenuPart::Body).expect("height at +600 ms before Back").height;
+        assert!(win_x_600 > 380.0, "held Back after settlement must keep Window offscreen, got {win_x_600}");
+        assert!(main_x_600.abs() < 1.0, "held Back after settlement must keep Main at x=0, got {main_x_600}");
+        assert!((h_600 - main_fit).abs() < 1.5, "held Back after settlement must sit at Main fit {main_fit}, got {h_600}");
+        for a in acts { h.session.dispatch(a).unwrap(); }
+        h.publish();
+        let after = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let main_x_after = menu_page_x(&h.host, &after.scene, &main_route);
+        let h_after = h.menu_part_rect(PhoneMenuPart::Body).expect("height after delayed Back").height;
+        assert!(main_x_after.abs() < 1.0, "publishing delayed Back must keep Main at x=0 (not restart at -395), got {main_x_after}");
+        assert!((h_after - main_fit).abs() < 1.5, "publishing delayed Back must stay at Main fit {main_fit}, got {h_after}");
+    }
+}
+
+#[test]
+fn steer45_item2_swipe_pickup_takes_x_and_height_from_the_motion_at_the_input() {
+    {
+        let (mut h, _, window_row) = open_menu_and_window_row();
+        let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
+        for a in nav { h.session.dispatch(a).unwrap(); }
+        let t0 = h.now;
+        h.publish();
+        let win_route = h.snap.layout.phone.menu_navigation.current();
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), t0);
+
+        h.now = t0 + 33 * MS;
+        let built33 = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.host.record_submitted_scene(1);
+        h.host.ack_scene_presented(1);
+        let x33 = menu_page_x(&h.host, &built33.scene, &win_route);
+        let h33 = h.menu_part_rect(PhoneMenuPart::Body).expect("sheet at 33 ms").height;
+
+        let src = PointerSource::Touch { id: 205 };
+        let _ = h.host.dispatch_pointer_for_sample(
+            PointerEvent::from_source(src, PointerPhase::Down, [334.0, 525.0], h.viewport, h.now).with_device_ns(h.now),
+            1, None, None,
+        );
+        h.now = t0 + 49 * MS;
+        let queued = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.host.record_submitted_scene(2);
+        let x49 = menu_page_x(&h.host, &queued.scene, &win_route);
+        let h49 = h.menu_part_rect(PhoneMenuPart::Body).expect("sheet in the queued +49 ms build").height;
+        assert!(x49 < x33 - 1.0 && h49 > h33 + 1.0, "the queued +49 ms build moves on from the presented [{x33}, {h33}], got [{x49}, {h49}]");
+
+        let _ = h.host.dispatch_pointer_for_sample(
+            PointerEvent::from_source(src, PointerPhase::Move, [348.0, 525.0], h.viewport, h.now).with_device_ns(h.now),
+            1, None, None,
+        );
+        let after = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let x_after = menu_page_x(&h.host, &after.scene, &win_route);
+        let h_after = h.menu_part_rect(PhoneMenuPart::Body).expect("sheet after pickup").height;
+        assert!((x_after - (x49 + 14.0)).abs() < 1.5, "#5 x must continue from the slide at the input, {x49} + 14, so the frames in flight never step back, got {x_after}");
+        assert!(
+            h_after < h49 - 1.0 && h_after > h49 - 25.0,
+            "#5 dragging right toward Main must shrink height from the sheet at the input, {h49}: got {h_after}",
+        );
+    }
+
+    let regrab = |dx: f32| {
+        let (mut h, _, win_route, _, _) = open_settled_menu_window();
+        let page_r = h.menu_part_rect(PhoneMenuPart::Body).expect("Window body");
+        let start = [page_r.x + 24.0, page_r.max_y() - 120.0];
+        slow_swipe_menu_right(&mut h, 207, start, 137.0);
+        let _ = h.touch(207, PointerPhase::Cancel, [start[0] + 137.0, start[1]], 16);
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+
+        h.now += 16 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.host.record_submitted_scene(1);
+        h.host.ack_scene_presented(1);
+
+        let src2 = PointerSource::Touch { id: 208 };
+        h.now += MS;
+        let _ = h.host.dispatch_pointer_for_sample(
+            PointerEvent::from_source(src2, PointerPhase::Down, [233.0, 550.0], h.viewport, h.now).with_device_ns(h.now),
+            1, None, None,
+        );
+        h.now += 16 * MS;
+        let _ = h.host.dispatch_pointer_for_sample(
+            PointerEvent::from_source(src2, PointerPhase::Move, [233.0 + dx, 550.0], h.viewport, h.now).with_device_ns(h.now),
+            1, None, None,
+        );
+        let after = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        (menu_page_x(&h.host, &after.scene, &win_route), h.menu_part_rect(PhoneMenuPart::Body).expect("sheet after regrab").height)
+    };
+    let ((x_still, h_still), (x_after, h_after)) = (regrab(0.0), regrab(14.0));
+    assert!((x_after - (x_still + 14.0)).abs() < 1.5, "#7 regrab without new presentation must move right from the page at the input, {x_still} + 14, got {x_after}");
+    assert!(
+        h_after < h_still - 1.0 && h_after > h_still - 25.0,
+        "#7 regrab without new presentation must shrink height from the sheet at the input, {h_still}, toward Main, got {h_after}",
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PickupTiming { NoNewerBuild, InFlight, Immediate }
+
+impl PickupTiming {
+    const ALL: [Self; 3] = [Self::NoNewerBuild, Self::InFlight, Self::Immediate];
+
+    fn build_at_input(self, h: &mut PhoneHarness) -> Option<f32> {
+        if self == Self::NoNewerBuild { return None; }
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.host.record_submitted_scene(2);
+        if self == Self::Immediate { h.host.ack_scene_presented(2); }
+        Some(h.menu_part_rect(PhoneMenuPart::Body).expect("body in the frame built at the input").y)
+    }
+
+    fn seq(self) -> u64 { if self == Self::Immediate { 2 } else { 1 } }
+}
+
+#[test]
+fn steer46_item2_grip_and_vertical_chain_pickups_continue_from_the_frames_on_screen_and_in_flight() {
+    fn growth_pickup(grip_only: bool, timing: PickupTiming) -> (Option<f32>, [f32; 2]) {
+        let (mut h, _, window_row) = open_menu_and_window_row();
+        let nav = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(window_row)).expect("Window row")));
+        for a in nav { h.session.dispatch(a).unwrap(); }
+        let t0 = h.now;
+        h.publish();
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), t0);
+
+        h.now = t0 + 33 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.host.record_submitted_scene(1);
+        h.host.ack_scene_presented(1);
+
+        let src = PointerSource::Touch { id: if grip_only { 212 } else { 211 } };
+        if !grip_only {
+            let _ = h.host.dispatch_pointer_for_sample(
+                PointerEvent::from_source(src, PointerPhase::Down, [334.0, 525.0], h.viewport, h.now).with_device_ns(h.now),
+                1, None, None,
+            );
+        }
+        let presented_grip = h.menu_part_rect(PhoneMenuPart::Grip).expect("grip at 33 ms");
+        h.now = t0 + 49 * MS;
+        let y_input = timing.build_at_input(&mut h);
+        let grip = if timing == PickupTiming::Immediate { h.menu_part_rect(PhoneMenuPart::Grip).expect("grip at 49 ms") } else { presented_grip };
+        let moves: [(PointerPhase, [f32; 2], u64); 2] = if grip_only {
+            [(PointerPhase::Down, PhoneHarness::center(grip), 49), (PointerPhase::Move, PhoneHarness::center(grip), 65)]
+        } else {
+            [(PointerPhase::Move, [334.0, 539.0], 49), (PointerPhase::Move, [334.0, 557.0], 65)]
+        };
+        let ys = moves.map(|(phase, at, ms)| {
+            h.now = t0 + ms * MS;
+            let _ = h.host.dispatch_pointer_for_sample(
+                PointerEvent::from_source(src, phase, at, h.viewport, h.now).with_device_ns(h.now), timing.seq(), None, None,
+            );
+            let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+            h.menu_part_rect(PhoneMenuPart::Body).expect("body after the pickup").y
+        });
+        let _ = h.host.dispatch_pointer_for_sample(
+            PointerEvent::from_source(src, PointerPhase::Cancel, moves[1].1, h.viewport, h.now).with_device_ns(h.now), timing.seq(), None, None,
+        );
+        (y_input, ys)
+    }
+
+    fn cancelled_swipe_pickup(timing: PickupTiming, grip_mode: bool) -> (Option<f32>, f32) {
+        let (mut h, _, _, _, _) = open_settled_menu_window();
+        let win_fit = h.menu_part_rect(PhoneMenuPart::Body).expect("Window fit").height;
+        let page_r = h.menu_part_rect(PhoneMenuPart::Body).expect("Window body");
+        let start = [page_r.x + 24.0, page_r.max_y() - 120.0];
+        slow_swipe_menu_right(&mut h, 213, start, 137.0);
+        let _ = h.touch(213, PointerPhase::Cancel, [start[0] + 137.0, start[1]], 16);
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.now += 16 * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.host.record_submitted_scene(1);
+        h.host.ack_scene_presented(1);
+        let presented_grip = h.menu_part_rect(PhoneMenuPart::Grip).expect("grip at +16");
+
+        let src = PointerSource::Touch { id: 214 };
+        if !grip_mode {
+            let _ = h.host.dispatch_pointer_for_sample(
+                PointerEvent::from_source(src, PointerPhase::Down, [205.0, 520.0], h.viewport, h.now).with_device_ns(h.now),
+                1, None, None,
+            );
+        }
+        h.now += 16 * MS;
+        let y_input = timing.build_at_input(&mut h);
+        let grip = if timing == PickupTiming::Immediate { h.menu_part_rect(PhoneMenuPart::Grip).expect("grip at +32") } else { presented_grip };
+        let (phase, at) = if grip_mode { (PointerPhase::Down, PhoneHarness::center(grip)) } else { (PointerPhase::Move, [205.0, 534.0]) };
+        for phase in [phase, PointerPhase::Cancel] {
+            let _ = h.host.dispatch_pointer_for_sample(
+                PointerEvent::from_source(src, phase, at, h.viewport, h.now).with_device_ns(h.now), timing.seq(), None, None,
+            );
+            if phase != PointerPhase::Cancel { let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now); }
+        }
+        let y_now = h.menu_part_rect(PhoneMenuPart::Body).expect("body after the pickup").y;
+        h.now += 1_000 * MS;
+        let _ = h.frame();
+        let settled_h = h.menu_part_rect(PhoneMenuPart::Body).expect("settled Window").height;
+        assert!((settled_h - win_fit).abs() < 1.5, "{timing:?}, grip={grip_mode}: Cancel must settle to Window fit {win_fit}, got {settled_h}");
+        (y_input, y_now)
+    }
+
+    for grip_only in [false, true] {
+        let pull = if grip_only { [0.0, 0.0] } else { [14.0, 32.0] };
+        let runs = PickupTiming::ALL.map(|timing| growth_pickup(grip_only, timing));
+        let y_input = runs[1].0.expect("the frame in flight at the input");
+        for (timing, (built, ys)) in PickupTiming::ALL.into_iter().zip(runs) {
+            let y_input = built.unwrap_or(y_input);
+            let expected = pull.map(|p| y_input + p);
+            assert!(ys.iter().zip(expected).all(|(y, e)| (y - e).abs() < 1.5), "{timing:?}, grip={grip_only}: a pickup during the growth slide continues from the sheet at the input, {y_input}, by the finger: expected {expected:?}, got {ys:?}");
+        }
+    }
+    for grip_mode in [true, false] {
+        let pull = if grip_mode { 0.0 } else { 14.0 };
+        let runs = PickupTiming::ALL.map(|timing| cancelled_swipe_pickup(timing, grip_mode));
+        let y_input = runs[1].0.expect("the frame in flight at the input");
+        for (timing, (built, y_now)) in PickupTiming::ALL.into_iter().zip(runs) {
+            let y_input = built.unwrap_or(y_input);
+            assert!((y_now - (y_input + pull)).abs() < 1.5, "{timing:?}, grip={grip_mode}: a pickup after a cancelled swipe continues from the sheet at the input, {y_input} + {pull}, got {y_now}");
+        }
+    }
+}
+
+#[test]
+fn steer47_item1_pickup_during_the_opening_slide_seats_from_the_motion_at_the_input_time() {
+    fn first_frame_after_pickup(receipt_ms: u64, unseen_build: bool, body: bool) -> [f32; 4] {
+        let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+        h.host.set_reduced_motion(false);
+        h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        let t0 = h.now;
+        h.now = t0 + receipt_ms * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.host.record_submitted_scene(1);
+        h.host.ack_scene_presented(1);
+        let grip = PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Grip).expect("grip during the opening slide"));
+        let body_at = [205.0, grip[1] + 40.0];
+        let src = PointerSource::Touch { id: 471 };
+        if body {
+            let _ = h.host.dispatch_pointer_for_sample(
+                PointerEvent::from_source(src, PointerPhase::Down, body_at, h.viewport, h.now).with_device_ns(h.now), 1, None, None,
+            );
+        }
+        h.now = t0 + 600 * MS;
+        if unseen_build {
+            let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+            h.host.record_submitted_scene(2);
+        }
+        let (phase, at) = if body { (PointerPhase::Move, [body_at[0], body_at[1] + 14.0]) } else { (PointerPhase::Down, grip) };
+        let _ = h.host.dispatch_pointer_for_sample(PointerEvent::from_source(src, phase, at, h.viewport, h.now).with_device_ns(h.now), 1, None, None);
+        let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let pose = menu_sheet_pose(&h, &built);
+        let _ = h.host.dispatch_pointer_for_sample(PointerEvent::from_source(src, PointerPhase::Cancel, at, h.viewport, h.now).with_device_ns(h.now), 1, None, None);
+        pose
+    }
+    for receipt_ms in [33, 64, 100] {
+        for body in [false, true] {
+            let (control, unseen) = (first_frame_after_pickup(receipt_ms, false, body), first_frame_after_pickup(receipt_ms, true, body));
+            let what = if body { "a body pull" } else { "a still grip press" };
+            assert!(control.iter().zip(&unseen).all(|(a, b)| (a - b).abs() < 0.5), "{what} against the +{receipt_ms} ms receipt must draw the same first frame whether or not an unseen +600 ms build finished the slide: [grip top, glass y, glass height, strip y] control {control:?}, with the unseen build {unseen:?}");
+        }
+    }
+}
+
+fn menu_sheet_pose(h: &PhoneHarness, built: &crate::BuiltScene) -> [f32; 4] {
+    let glass = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        DrawCmd::GlassPanel { rect, transform, .. } => {
+            let [dx, dy] = world_translation(&built.scene.transforms, *transform);
+            Some(rect.translate(dx, dy))
+        }
+        _ => None,
+    }).max_by(|a, b| a.width.total_cmp(&b.width)).expect("menu glass");
+    let grip_top = h.menu_part_rect(PhoneMenuPart::Grip).expect("menu grip").y;
+    let strip_y = h.menu_part_rect(PhoneMenuPart::Strip(0)).expect("menu footer strip").y;
+    [grip_top, glass.y, glass.height, strip_y]
+}
+
+#[test]
+fn steer47_round2_a_back_swipe_during_the_opening_slide_leaves_the_slide_to_finish_on_its_own() {
+    fn after_move(open: layer_ui::MenuPageId, receipt_ms: u64, move_ms: u64, dx: f32) -> ([f32; 4], f32) {
+        let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+        h.host.set_reduced_motion(false);
+        h.apply([UiAction::Phone { action: PhoneAction::MenuOpen { page: open, menu: None } }]);
+        let route = h.snap.layout.phone.menu_navigation.current();
+        assert!(h.snap.layout.phone.menu_navigation.parent().is_some(), "{open:?} opens a page with a parent to swipe back to");
+        let t0 = h.now;
+        h.now = t0 + receipt_ms * MS;
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        h.host.record_submitted_scene(1);
+        h.host.ack_scene_presented(1);
+        let start = [205.0, PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Grip).expect("grip during the opening slide"))[1] + 40.0];
+        let src = PointerSource::Touch { id: 472 };
+        let _ = h.host.dispatch_pointer_for_sample(PointerEvent::from_source(src, PointerPhase::Down, start, h.viewport, h.now).with_device_ns(h.now), 1, None, None);
+        h.now = t0 + move_ms * MS;
+        let at = [start[0] + dx, start[1]];
+        let _ = h.host.dispatch_pointer_for_sample(PointerEvent::from_source(src, PointerPhase::Move, at, h.viewport, h.now).with_device_ns(h.now), 1, None, None);
+        let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let pose = (menu_sheet_pose(&h, &built), menu_page_x(&h.host, &built.scene, &route));
+        let _ = h.host.dispatch_pointer_for_sample(PointerEvent::from_source(src, PointerPhase::Cancel, at, h.viewport, h.now).with_device_ns(h.now), 1, None, None);
+        pose
+    }
+    use layer_ui::MenuPageId::{Drawings, OneFingerDrag};
+    let cases = [(Drawings, 33, 33), (Drawings, 33, 49)].into_iter()
+        .chain([Drawings, OneFingerDrag].into_iter().flat_map(|open| [33, 64, 100].into_iter().flat_map(move |r| [(open, r, r), (open, r, 600)])));
+    for (open, receipt_ms, move_ms) in cases {
+        let ((control, _), (swiped, page_x)) = (after_move(open, receipt_ms, move_ms, 0.0), after_move(open, receipt_ms, move_ms, 14.0));
+        assert!((page_x - 14.0).abs() < 1.0, "{open:?}: a 14 pt swipe against the +{receipt_ms} ms receipt moves the page 14 pt at +{move_ms} ms, got {page_x}");
+        assert!(control.iter().zip(&swiped).all(|(a, b)| (a - b).abs() < 0.5), "{open:?}: a 14 pt back swipe at +{move_ms} ms against the +{receipt_ms} ms receipt keeps the sheet where a still finger leaves it: [grip top, glass y, glass height, strip y] still {control:?}, swiped {swiped:?}");
+    }
+}
+
+#[test]
+fn steer47_round2_a_same_revision_tab_reorder_and_its_undo_relabel_the_drawings_rows_and_their_actions() {
+    use layer_ui::{DocumentTabLabel, DrawingSelector, MenuPageId};
+    fn tab_commands(h: &mut PhoneHarness, part: PhoneMenuPart) -> Vec<(String, bool)> {
+        let pos = PhoneHarness::center(h.menu_part_rect(part).unwrap_or_else(|| panic!("{part:?} rect")));
+        [(PointerPhase::Down, 2), (PointerPhase::Up, 20)].into_iter().flat_map(|(phase, dt)| h.touch(1, phase, pos, dt).ops).filter_map(|op| match op {
+            AppOutputOp::Action(crate::SessionCommand::SelectDrawingTab(id)) => Some((id, false)),
+            AppOutputOp::Action(crate::SessionCommand::CloseDrawingTab(id)) => Some((id, true)),
+            _ => None,
+        }).collect()
+    }
+    for switch_theme in [false, true] {
+        let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+        h.host.set_reduced_motion(true);
+        h.apply([UiAction::Phone { action: PhoneAction::MenuOpen { page: MenuPageId::Drawings, menu: None } }]);
+        let loc = h.session.localization().clone();
+        let file = h.session.state().document_file.clone();
+        let tabs: Vec<_> = [(1, "Orchard"), (2, "Forest")].into_iter()
+            .map(|(id, title)| DocumentTabLabel { title: title.into(), ..DocumentTabLabel::new(id, &file, &loc) }).collect();
+        let selector = DrawingSelector::new(&tabs, 1, &h.session.command(CommandId::NewDocument), &loc);
+        Arc::make_mut(&mut h.snap).phone_menu = Some(Arc::new(h.session.phone_menu().expect("phone menu").view(&selector, h.platform, &loc)));
+        h.host.update_snapshot(h.snap.clone(), h.now);
+        let revision = h.snap.revision;
+        let mut shown = h.snap.phone_menu.clone().expect("published menu");
+        for (stage, order) in [("opened", [1, 2]), ("reordered", [2, 1]), ("undone", [1, 2])] {
+            if stage != "opened" {
+                let view = Arc::make_mut(Arc::make_mut(&mut h.snap).phone_menu.as_mut().expect("menu view"));
+                view.pages.iter_mut().find(|p| p.id.page == Some(MenuPageId::Drawings)).expect("Drawings page").sections[0].swap(0, 1);
+                let published = h.snap.phone_menu.clone().expect("republished menu");
+                assert!(!Arc::ptr_eq(&shown, &published), "{stage}: a content change made while the host holds the shown menu publishes a new view");
+                assert_eq!(h.snap.revision, revision, "{stage}: the tab order publishes at the same revision");
+                shown = published;
+                h.host.update_snapshot(h.snap.clone(), h.now);
+                if switch_theme { h.dark = !h.dark; }
+            }
+            let built = h.frame();
+            let runs = text_runs(&built);
+            let at = |title: &str| runs.iter().position(|r| r == title).unwrap_or_else(|| panic!("{stage}: {title} shown in {runs:?}"));
+            let titles = order.map(|id| tabs[id as usize - 1].title.as_str());
+            assert!(at(titles[0]) < at(titles[1]), "{stage} (theme switched: {switch_theme}): rows show {titles:?} in order, text runs {runs:?}");
+            for (row, id) in order.into_iter().enumerate() {
+                let select = tab_commands(&mut h, PhoneMenuPart::Row([0, row]));
+                assert_eq!(select, [(id.to_string(), false)], "{stage} (theme switched: {switch_theme}): tapping the row that shows {} selects drawing {id}", titles[row]);
+                let close = tab_commands(&mut h, PhoneMenuPart::Close([0, row]));
+                assert_eq!(close, [(id.to_string(), true)], "{stage} (theme switched: {switch_theme}): the close button beside {} closes drawing {id}", titles[row]);
+            }
+        }
+    }
+}
+
+#[test]
+fn steer47_round3_a_back_swipe_from_the_opening_slide_ends_at_the_parent_fit_and_a_cancel_at_the_child_fit() {
+    fn present(h: &mut PhoneHarness, seq: &mut u64) {
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        *seq += 1;
+        h.host.record_submitted_scene(*seq);
+        h.host.ack_scene_presented(*seq);
+    }
+    fn back_swipe(receipt_ms: u64, moves: &[(f32, u64)], release: Option<PointerPhase>) -> (Option<layer_ui::MenuPageId>, [f32; 4], ctk_scene::Rect) {
+        let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+        h.host.set_reduced_motion(false);
+        h.apply([UiAction::Phone { action: PhoneAction::MenuOpen { page: layer_ui::MenuPageId::Drawings, menu: None } }]);
+        let (t0, mut seq) = (h.now, 0);
+        h.now = t0 + receipt_ms * MS;
+        present(&mut h, &mut seq);
+        let y = PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Grip).expect("grip"))[1] + 40.0;
+        let src = PointerSource::Touch { id: 473 };
+        let pointer = |h: &mut PhoneHarness, seq: u64, phase, x: f32| {
+            h.host.dispatch_pointer_for_sample(PointerEvent::from_source(src, phase, [x, y], h.viewport, h.now).with_device_ns(h.now), seq, None, None)
+        };
+        if !moves.is_empty() { let _ = pointer(&mut h, seq, PointerPhase::Down, 205.0); }
+        for &(x, ms) in moves {
+            h.now = t0 + ms * MS;
+            let _ = pointer(&mut h, seq, PointerPhase::Move, x);
+            present(&mut h, &mut seq);
+        }
+        let end_ms = moves.last().map_or(receipt_ms, |m| m.1) + 16;
+        h.now = t0 + end_ms * MS;
+        if let (Some(phase), Some(&(x, _))) = (release, moves.last()) {
+            let actions: Vec<_> = pointer(&mut h, seq, phase, x).into_ui_actions().collect();
+            for action in actions { h.session.dispatch(action).unwrap(); }
+            h.publish();
+        }
+        for ms in [300, 600, 1200] {
+            h.now = t0 + (end_ms + ms) * MS;
+            present(&mut h, &mut seq);
+        }
+        let built = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        let layout = h.host.latest_layout();
+        let last_row = layout.hits.iter().filter(|(_, hit)| matches!(layout.parts.phone_menu(**hit), Some(PhoneMenuPart::Row(_))))
+            .map(|(rect, _)| *rect).max_by(|a, b| a.y.total_cmp(&b.y)).expect("menu rows");
+        (h.snap.layout.phone.menu_navigation.current().page, menu_sheet_pose(&h, &built), last_row)
+    }
+    let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.5);
+    let rect = |r: ctk_scene::Rect| [r.x, r.y, r.width, r.height];
+    let slow = |start: u64| [(219.0, 16), (255.0, 150), (295.0, 284), (340.0, 418), (375.0, 552), (405.0, 671)].map(|(x, ms)| (x, start + ms));
+    let (main, main_pose, main_row) = back_swipe(600, &slow(600), Some(PointerPhase::Up));
+    assert_eq!(main, None, "the control swipe from the opened Drawings page goes back to Main");
+    let cases = [("a slow swipe that outlasts the opening slide", back_swipe(33, &slow(33), Some(PointerPhase::Up))),
+        ("a fast swipe released while the sheet still opens", back_swipe(33, &[(285.0, 49), (365.0, 81), (405.0, 113)], Some(PointerPhase::Up)))];
+    for (what, (page, pose, row)) in cases {
+        assert_eq!(page, None, "{what} goes back to Main");
+        assert!(near(&pose, &main_pose), "{what} ends at Main's fit: [grip top, glass y, glass height, strip y] {pose:?}, after opening first {main_pose:?}");
+        assert!(near(&rect(row), &rect(main_row)), "{what} leaves Main's last row where it sits after opening first: {row:?}, control {main_row:?}");
+    }
+    let (_, drawings_pose, drawings_row) = back_swipe(33, &[], None);
+    let (page, pose, row) = back_swipe(33, &slow(33), Some(PointerPhase::Cancel));
+    assert_eq!(page, Some(layer_ui::MenuPageId::Drawings), "a cancelled swipe stays on Drawings");
+    assert!(near(&pose, &drawings_pose) && near(&rect(row), &rect(drawings_row)), "a cancelled swipe from the opening slide ends at Drawings' fit: {pose:?} {row:?}, untouched {drawings_pose:?} {drawings_row:?}");
+}
+
+#[test]
+fn steer47_every_sheet_retarget_keeps_each_presented_edge_within_the_spring_energy_step_and_settles_at_its_fit() {
+    use crate::brush_settings::BrushItem;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{ApplicationMenu, DrawerPicker, MenuPageId};
+    use layer_ui_kit::components::form::FormTarget;
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    struct Timing { presented_lag: u64, session_lag: u64 }
+    const IMMEDIATE: Timing = Timing { presented_lag: 0, session_lag: 0 };
+    const DEVICE: Timing = Timing { presented_lag: 3, session_lag: 2 };
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Sheet { Menu, Main, Filters, Brushes }
+    #[derive(Clone, Debug)]
+    enum Step { Do(PhoneAction), Back, Swipe(PointerPhase, f32), Grip(PointerPhase), Press(PointerPhase, f32), Row(MenuPageId, PointerPhase), Search, Keyboard }
+    #[derive(Clone, Copy, Debug)]
+    enum Phase { Revealing(u64), Resizing, Settled }
+    const FRAME_MS: u64 = 16;
+
+    struct Run {
+        h: PhoneHarness, sheet: Sheet, t0: u64, seq: u64, swipe_y: f32, grip: [f32; 2], finger: Option<[f32; 2]>, finger_step: f32,
+        swipe_from: Option<f32>, page_track: Option<(layer_ui::PhoneMenuRoute, Option<f32>, [f32; 2])>,
+        page_lag: Vec<(u64, f32, f32)>, page_back: Vec<(u64, f32, f32)>,
+        compositor: ctk::CompositorMotionState, timing: Timing, in_flight: Vec<(u64, Vec<UiAction>)>,
+    }
+    impl Run {
+        fn new(sheet: Sheet, timing: Timing) -> Self {
+            let mut h = PhoneHarness::new(Platform::Android, [411.0, 891.0], 1.0, WorkspacePreset::Painter);
+            h.session.set_device_class(layer_ui::DeviceClass::Phone);
+            h.host.set_reduced_motion(false);
+            let t0 = h.now;
+            let mut run = Self { h, sheet, t0, seq: 0, swipe_y: 0.0, grip: [0.0; 2], finger: None, finger_step: 0.0, swipe_from: None, page_track: None, page_lag: Vec::new(), page_back: Vec::new(), compositor: ctk::CompositorMotionState::default(), timing, in_flight: Vec::new() };
+            for k in 0..timing.presented_lag { let _ = run.present(k * FRAME_MS); }
+            run.t0 += timing.presented_lag * FRAME_MS * MS;
+            run
+        }
+        fn dispatch(&mut self, actions: impl IntoIterator<Item = UiAction>) {
+            self.in_flight.push((self.seq + self.timing.session_lag, actions.into_iter().collect()));
+            if self.timing.session_lag == 0 { self.deliver(); }
+        }
+        fn dispatch_now(&mut self, actions: impl IntoIterator<Item = UiAction>) {
+            for action in actions { self.h.session.dispatch(action).unwrap(); }
+            self.h.publish();
+        }
+        fn deliver(&mut self) {
+            let seq = self.seq;
+            let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.in_flight).into_iter().partition(|(at, _)| *at <= seq);
+            self.in_flight = later;
+            if !due.is_empty() { self.dispatch_now(due.into_iter().flat_map(|(_, actions)| actions)); }
+        }
+        fn seen(&self, part: impl Fn(&crate::host::LayoutTree, ctk::LocalHit) -> bool) -> Option<ctk_scene::Rect> {
+            let find = |layout: &crate::host::LayoutTree| layout.hits.iter().find_map(|(rect, hit)| part(layout, *hit).then_some(*rect));
+            self.h.host.presented_layout().as_deref().and_then(find).or_else(|| find(self.h.host.latest_layout()))
+        }
+        fn open(&mut self) {
+            let action = match self.sheet {
+                Sheet::Menu => PhoneAction::MenuOpen { page: MenuPageId::Drawings, menu: None },
+                Sheet::Main => PhoneAction::Menu,
+                Sheet::Filters => PhoneAction::Picker { picker: DrawerPicker::Filters },
+                Sheet::Brushes => PhoneAction::Picker { picker: DrawerPicker::Brush { family: layer_ui::BrushSetFamily::Drawing } },
+            };
+            self.dispatch_now([UiAction::Phone { action }]);
+        }
+        fn present(&mut self, at_ms: u64) -> [f32; 4] {
+            self.h.now = self.t0 + at_ms * MS;
+            self.deliver();
+            let mut built = self.h.host.build_scene(self.h.viewport, self.h.scale, Some(self.h.dark), self.h.now);
+            self.compositor.sync_from(&built.motion);
+            let _ = self.compositor.apply_and_step(self.h.now, &mut built.scene);
+            self.seq += 1;
+            self.h.host.record_submitted_scene(self.seq);
+            if self.seq > self.timing.presented_lag { self.h.host.ack_scene_presented(self.seq - self.timing.presented_lag); }
+            let screen = self.h.viewport[1];
+            let glass = glass_panels(&built).into_iter().map(|(r, _)| r).filter(|r| r.max_y() > 0.5 * screen).max_by(|a, b| a.width.total_cmp(&b.width))
+                .unwrap_or(ctk_scene::Rect::new(0.0, screen, self.h.viewport[0], 0.0));
+            if let (Some(x0), Some(finger)) = (self.swipe_from, self.finger) {
+                let route = self.h.snap.layout.phone.menu_navigation.current();
+                let (page_x, dx) = (menu_page_x(&self.h.host, &built.scene, &route), finger[0] - x0);
+                let (grabbed, last) = match self.page_track.take() {
+                    Some((seen, grabbed, last)) if seen == route => (grabbed, Some(last)),
+                    _ => (None, None),
+                };
+                if let Some([last_page, last_finger]) = last && page_x - last_page > (finger[0] - last_finger).max(0.0) + 1.0 {
+                    self.page_back.push((at_ms, finger[0] - last_finger, page_x - last_page));
+                }
+                let grabbed = if dx >= 14.0 {
+                    let grabbed = grabbed.unwrap_or(page_x - dx);
+                    let followed = (grabbed + dx).min(glass.width) - grabbed;
+                    if (page_x - grabbed - followed).abs() > 1.0 { self.page_lag.push((at_ms, followed, page_x - grabbed)); }
+                    Some(grabbed)
+                } else {
+                    grabbed
+                };
+                self.page_track = Some((route, grabbed, [page_x, finger[0]]));
+            }
+            if !built.actions.is_empty() { self.dispatch(built.actions); }
+            let strip = match self.sheet {
+                Sheet::Menu | Sheet::Main => self.h.menu_part_rect(PhoneMenuPart::Strip(0)).map_or(screen, |r| r.y),
+                Sheet::Filters | Sheet::Brushes => glass.max_y(),
+            };
+            [glass.y, glass.height, glass.max_y(), strip]
+        }
+        fn pointer(&mut self, phase: PointerPhase, pos: [f32; 2]) {
+            if let Some(last) = self.finger { self.finger_step += (pos[0] - last[0]).hypot(pos[1] - last[1]); }
+            self.finger = matches!(phase, PointerPhase::Down | PointerPhase::Move).then_some(pos);
+            let ev = PointerEvent::from_source(PointerSource::Touch { id: 4747 }, phase, pos, self.h.viewport, self.h.now).with_device_ns(self.h.now);
+            let actions: Vec<_> = self.h.host.dispatch_pointer_for_sample(ev, self.seq.saturating_sub(self.timing.presented_lag), None, None).into_ui_actions().collect();
+            if !actions.is_empty() { self.dispatch(actions); }
+        }
+        fn grip_rect(&self) -> ctk_scene::Rect {
+            match self.sheet {
+                Sheet::Menu | Sheet::Main => self.seen(|l, hit| l.parts.phone_menu(hit) == Some(PhoneMenuPart::Grip)),
+                Sheet::Filters | Sheet::Brushes => self.seen(|l, hit| matches!(l.parts.workspace(hit), Some(crate::workspace::WorkspacePart::PhoneSheetGrip { .. }))),
+            }.expect("sheet grip")
+        }
+        fn step(&mut self, step: &Step) {
+            match *step {
+                Step::Do(ref action) => self.dispatch([UiAction::Phone { action: action.clone() }]),
+                Step::Back => {
+                    let route = self.h.snap.layout.phone.menu_navigation.current();
+                    self.dispatch([UiAction::Phone { action: PhoneAction::MenuBack { route, menu: None } }]);
+                }
+                Step::Swipe(phase, x) => {
+                    if phase == PointerPhase::Down {
+                        self.swipe_y = PhoneHarness::center(self.grip_rect())[1] + 40.0;
+                        (self.swipe_from, self.page_track) = (Some(x), None);
+                    }
+                    self.pointer(phase, [x, self.swipe_y]);
+                    if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) { (self.swipe_from, self.page_track) = (None, None); }
+                }
+                Step::Grip(phase) => {
+                    if phase == PointerPhase::Down { self.grip = PhoneHarness::center(self.grip_rect()); }
+                    self.pointer(phase, self.grip);
+                }
+                Step::Press(phase, dy) => {
+                    if phase == PointerPhase::Down { self.grip = [205.0, PhoneHarness::center(self.grip_rect())[1] + 120.0]; }
+                    self.pointer(phase, [self.grip[0], self.grip[1] + dy]);
+                }
+                Step::Row(page, phase) => {
+                    if phase == PointerPhase::Down {
+                        let route = self.h.snap.layout.phone.menu_navigation.current();
+                        let at = self.h.snap.phone_menu.as_deref().unwrap().pages.iter().find(|p| p.id == route).unwrap()
+                            .sections.iter().enumerate()
+                            .find_map(|(si, sec)| sec.iter().enumerate().find_map(|(ri, row)| row.target.as_ref().is_some_and(|r| r.page == Some(page)).then_some([si, ri])))
+                            .unwrap_or_else(|| panic!("a {page:?} row"));
+                        self.grip = PhoneHarness::center(self.seen(|l, hit| l.parts.phone_menu(hit) == Some(PhoneMenuPart::Row(at))).expect("row hit"));
+                    }
+                    self.pointer(phase, self.grip);
+                }
+                Step::Search => {
+                    let toggle = self.seen(|l, hit| l.parts.form_part(hit).is_some_and(|p| p.item == DialogItem::Brush(BrushItem::SearchToggle) && p.target == FormTarget::Activate))
+                        .expect("drawer search button");
+                    self.pointer(PointerPhase::Down, PhoneHarness::center(toggle));
+                    self.pointer(PointerPhase::Up, PhoneHarness::center(toggle));
+                }
+                Step::Keyboard => {
+                    let mut chrome = ctk::WindowChromeState::from_flags(false, true, Default::default(), Default::default());
+                    chrome.insets = ctk::WindowInsets { keyboard: ctk::EdgeInsets { top: 0.0, right: 0.0, bottom: 300.0, left: 0.0 }, ..Default::default() };
+                    self.h.host.set_window_chrome(chrome);
+                }
+            }
+        }
+        fn play(&mut self, steps: &[(u64, Step)], from_ms: u64, until_ms: u64) -> Vec<([f32; 4], f32, bool)> {
+            (0..).map(|k| from_ms + k * FRAME_MS).take_while(|&ms| ms <= until_ms).map(|ms| {
+                self.h.now = self.t0 + ms * MS;
+                self.finger_step = 0.0;
+                for (_, step) in steps.iter().filter(|(at, _)| from_ms + at == ms) { self.step(step); }
+                (self.present(ms), self.finger_step, self.finger.is_some())
+            }).collect()
+        }
+    }
+
+    let open_child = PhoneAction::MenuOpen { page: MenuPageId::Application(ApplicationMenu::File), menu: None };
+    let swipe = |xs: &[f32], end: PointerPhase| -> Vec<(u64, Step)> {
+        let mut steps = vec![(0, Step::Swipe(PointerPhase::Down, 165.0))];
+        steps.extend(xs.iter().enumerate().map(|(i, &x)| ((i as u64 + 1) * FRAME_MS, Step::Swipe(PointerPhase::Move, x))));
+        steps.push(((xs.len() as u64 + 1) * FRAME_MS, Step::Swipe(end, *xs.last().unwrap())));
+        steps
+    };
+    let commit: Vec<f32> = (1..=13).map(|i| 165.0 + 240.0 * i as f32 / 13.0).collect();
+    let cancel: Vec<f32> = [185.0, 205.0, 215.0, 200.0, 180.0, 170.0].into();
+    let row_tap = |at: u64| vec![(at, Step::Row(MenuPageId::Drawings, PointerPhase::Down)), (at + FRAME_MS, Step::Row(MenuPageId::Drawings, PointerPhase::Up))];
+    let open_drawings = Step::Do(PhoneAction::MenuOpen { page: MenuPageId::Drawings, menu: None });
+    let then = |mut first: Vec<(u64, Step)>, at: u64, second: Vec<(u64, Step)>| { first.extend(second.into_iter().map(|(t, s)| (t + at, s))); first };
+    let hold = |down: Step, up: Step| vec![(0, down), (16 * FRAME_MS, up)];
+    type Row = (&'static str, Sheet, Vec<(u64, Step)>, Vec<(u64, Vec<Step>)>);
+    let rows: Vec<Row> = vec![
+        ("tap the Drawings row", Sheet::Main, row_tap(0), vec![(0, vec![open_drawings.clone()])]),
+        ("tap forward", Sheet::Menu, vec![(0, Step::Do(open_child.clone()))], vec![(0, vec![Step::Do(open_child.clone())])]),
+        ("tap Back", Sheet::Menu, vec![(0, Step::Back)], vec![(0, vec![Step::Back])]),
+        ("swipe Back, committed", Sheet::Menu, swipe(&commit, PointerPhase::Up), vec![(0, vec![Step::Back])]),
+        ("swipe Back, cancelled", Sheet::Menu, swipe(&cancel, PointerPhase::Up), vec![(0, vec![])]),
+        ("swipe Back, pointer cancelled", Sheet::Menu, swipe(&commit, PointerPhase::Cancel), vec![(0, vec![])]),
+        ("swipe Back 14 pt, hold and release", Sheet::Menu, swipe(&[179.0; 12], PointerPhase::Up), vec![(0, vec![])]),
+        ("tap the Drawings row after a committed swipe Back", Sheet::Menu, then(swipe(&commit, PointerPhase::Up), 71 * FRAME_MS, row_tap(0)),
+            vec![(0, vec![Step::Back]), (71 * FRAME_MS, vec![])]),
+        ("grip pickup and tap", Sheet::Menu, vec![(0, Step::Grip(PointerPhase::Down)), (2 * FRAME_MS, Step::Grip(PointerPhase::Up))],
+            vec![(0, vec![Step::Grip(PointerPhase::Down), Step::Grip(PointerPhase::Up)])]),
+        ("search and keyboard", Sheet::Filters, vec![(0, Step::Search), (FRAME_MS, Step::Keyboard)], vec![(0, vec![Step::Search, Step::Keyboard])]),
+        ("press the brush list still for 256 ms", Sheet::Brushes, hold(Step::Press(PointerPhase::Down, 0.0), Step::Press(PointerPhase::Up, 0.0)), vec![(0, vec![])]),
+        ("press the grip still for 256 ms", Sheet::Brushes, hold(Step::Grip(PointerPhase::Down), Step::Grip(PointerPhase::Up)),
+            vec![(0, vec![Step::Grip(PointerPhase::Down), Step::Grip(PointerPhase::Up)])]),
+    ];
+
+    let seat_rows = [
+        (5, "swipe Back 96 ms after lifting from the Drawings row"),
+        (6, "swipe Back 112 ms after lifting from the Drawings row"),
+        (8, "swipe Back 144 ms after lifting from the Drawings row"),
+        (12, "swipe Back 208 ms after lifting from the Drawings row"),
+    ];
+    let rows: Vec<Row> = rows.into_iter().chain(seat_rows.map(|(frames, name)| {
+        let at = (frames + 2) * FRAME_MS;
+        (name, Sheet::Main, then(row_tap(0), at, swipe(&commit, PointerPhase::Up)), vec![(0, vec![open_drawings.clone()]), (at, vec![])])
+    })).collect();
+
+    let omega = { let s = layer_ui_kit::CAPY_METRICS.phone_motion.edge_sheet_spring; (s.stiffness / s.mass).sqrt() };
+    let frame_s = FRAME_MS as f32 * 1e-3;
+    let mut failures = Vec::new();
+    for (name, sheet, steps, dests) in &rows {
+        let fits: Vec<(u64, [f32; 4])> = dests.iter().map(|(from, dest_steps)| {
+            let mut dest = Run::new(*sheet, IMMEDIATE);
+            dest.open();
+            let _ = dest.play(&[], 1, 1001);
+            let dest_steps: Vec<(u64, Step)> = dest_steps.iter().enumerate().map(|(i, s)| (i as u64 * FRAME_MS, s.clone())).collect();
+            (*from, dest.play(&dest_steps, 1017, 3017).last().unwrap().0)
+        }).collect();
+        let fit = fits.last().unwrap().1;
+        let phases = match sheet {
+            Sheet::Main => vec![Phase::Settled],
+            Sheet::Brushes => vec![Phase::Revealing(33), Phase::Revealing(65), Phase::Revealing(97), Phase::Settled],
+            _ => vec![Phase::Revealing(33), Phase::Revealing(65), Phase::Revealing(97), Phase::Resizing, Phase::Settled],
+        };
+        let last_input = steps.iter().map(|(at, _)| *at).max().unwrap_or(0);
+        for (phase, timing) in phases.into_iter().flat_map(|phase| [IMMEDIATE, DEVICE].map(|timing| (phase, timing))) {
+            let mut run = Run::new(*sheet, timing);
+            let fire = match (phase, sheet) {
+                (Phase::Revealing(ms), _) => {
+                    run.open();
+                    let shown = ms + timing.presented_lag * FRAME_MS;
+                    if shown > 3 * FRAME_MS { let _ = run.play(&[], 1, shown - 3 * FRAME_MS); }
+                    shown
+                }
+                (Phase::Resizing, Sheet::Menu) => {
+                    run.dispatch_now([UiAction::Phone { action: PhoneAction::Menu }]);
+                    let rest = run.play(&[], 1, 1001).last().unwrap().0;
+                    let _ = run.play(&row_tap(0), 1017, 1033);
+                    let moving = (1049..).step_by(FRAME_MS as usize).find(|&ms| run.play(&[], ms, ms)[0].0 != rest).unwrap();
+                    moving + 2 * FRAME_MS
+                }
+                (Phase::Resizing, Sheet::Filters | Sheet::Brushes | Sheet::Main) => {
+                    run.open();
+                    let _ = run.play(&[], 1, 1001);
+                    let _ = run.play(&[(0, Step::Grip(PointerPhase::Down)), (FRAME_MS, Step::Grip(PointerPhase::Up))], 1017, 1033);
+                    1097
+                }
+                (Phase::Settled, _) => {
+                    run.open();
+                    let _ = run.play(&[], 1001 - (timing.presented_lag + 2) * FRAME_MS, 1001 - 3 * FRAME_MS);
+                    1001
+                }
+            };
+            let lead_in = run.play(&[], fire - 2 * FRAME_MS, fire - FRAME_MS);
+            let poses = run.play(steps, fire, fire + last_input + 2000);
+            let settled = poses.last().unwrap().0;
+            let target = |k: usize| fits.iter().rev().find(|(from, _)| (k as u64 * FRAME_MS) >= 2 * FRAME_MS + from).map_or(fits[0].1, |(_, fit)| *fit);
+            let released = 2 + (last_input / FRAME_MS) as usize;
+            let name = format!("{name} at {phase:?} with {timing:?}");
+            if !run.page_lag.is_empty() {
+                failures.push(format!("{name}: the page does not follow the finger once the swipe takes it, [ms, finger travel up to the page width, page moved] {:?}", run.page_lag));
+            }
+            if !run.page_back.is_empty() {
+                failures.push(format!("{name}: the page steps back past the finger, [ms, finger step, page step] {:?}", run.page_back));
+            }
+            let screen = run.h.viewport[1];
+            let shown = |p: &[f32; 4], e: usize| match e {
+                0 => Some(p[0].min(screen)),
+                1 => (p[2] <= screen + 0.5).then_some(p[1]),
+                2 => Some(p[2].min(screen)),
+                _ => (p[3] < screen).then_some(p[3]),
+            };
+            let frames: Vec<([f32; 4], f32, bool)> = lead_in.iter().chain(&poses).copied().collect();
+            for (e, edge) in ["top", "height", "bottom", "footer"].iter().enumerate() {
+                let jump = (1..frames.len() - 1).find_map(|k| {
+                    let (x, v) = (frames[k].0[e] - target(k)[e], (frames[k].0[e] - frames[k - 1].0[e]) / frame_s);
+                    let energy_step = omega * (x * x + (v / omega).powi(2)).sqrt() * frame_s + frames[k + 1].1 + 1.0;
+                    let step = shown(&frames[k + 1].0, e).zip(shown(&frames[k].0, e)).map(|(b, a)| b - a)?;
+                    (step.abs() > energy_step).then_some((k, step, energy_step))
+                });
+                let track: Vec<Option<f32>> = frames.iter().map(|p| shown(&p.0, e)).collect();
+                if let Some((k, step, energy_step)) = jump {
+                    failures.push(format!("{name}: the presented {edge} moves {step:.2} in the frame at +{} ms, above the spring energy step {energy_step:.2}: {track:?}", fire + (k as u64 - 1) * FRAME_MS));
+                }
+                let side = |k: usize| shown(&frames[k].0, e).map(|y| shown(&fit, e).map_or(0.0, |f| f - y));
+                let toward = |k: usize| shown(&frames[k + 1].0, e).zip(shown(&frames[k].0, e)).zip(side(k)).map_or(0.0, |((b, a), d)| (b - a) * d.signum());
+                let reversal = (released.max(1)..frames.len() - 2)
+                    .take_while(|&k| side(k).zip(side(released)).is_some_and(|(d, d0)| d.abs() > 0.5 && d * d0 > 0.0))
+                    .find(|&k| toward(k - 1) > 0.0 && toward(k) < -0.5);
+                if let Some(k) = reversal {
+                    failures.push(format!("{name}: after the last input the {edge} turns away from its fit {} at +{} ms before reaching it: {track:?}", fit[e], fire + (k as u64 - 1) * FRAME_MS));
+                }
+                let turned = (1..frames.len() - 1).find_map(|k| {
+                    let [a, b, c] = [k - 1, k, k + 1].map(|i| shown(&frames[i].0, e));
+                    let (d0, d1) = (b? - a?, c? - b?);
+                    (frames[k + 1].2 && frames[k + 1].1 == 0.0 && d0.abs() > 0.5 && d1 * d0.signum() < -1.0).then_some((k, d1))
+                });
+                if let Some((k, step)) = turned {
+                    failures.push(format!("{name}: a still finger turns the {edge} back {step:.2} in the frame at +{} ms: {track:?}", fire + (k as u64 - 1) * FRAME_MS));
+                }
+                if (settled[e] - fit[e]).abs() > 0.5 {
+                    failures.push(format!("{name}: the {edge} settles at {} instead of the destination fit {}", settled[e], fit[e]));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} continuity failures:\n{}", failures.len(), failures.join("\n"));
 }

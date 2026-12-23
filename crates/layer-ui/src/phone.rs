@@ -1360,36 +1360,53 @@ impl PhoneLayout {
         if !layout.full_page
             && let Some(natural) = natural_extent.filter(|v| v.is_finite() && *v > 0.0).map(|v| v + lift)
         {
-            if two_stop {
-                let max_ext = layout.expanded_extent();
-                let open_ext = natural.clamp(Self::SHEET_MIN_EXPANDED.min(max_ext), max_ext);
-                let open = &mut layout.open;
-                match layout.edge {
-                    Edge::Bottom => {
-                        open.y += open.height - open_ext;
-                        open.height = open_ext;
-                    }
-                    Edge::Top => open.height = open_ext,
-                    Edge::Right => {
-                        open.x += open.width - open_ext;
-                        open.width = open_ext;
-                    }
-                    Edge::Left => open.width = open_ext,
-                }
-                layout.stops = vec![0.0, open_ext];
+            let normal_open = layout.open_extent();
+            let max_ext = layout.expanded_extent();
+            let fit_range = if two_stop {
+                Some((Self::SHEET_MIN_EXPANDED.min(max_ext), max_ext))
             } else if layout.edge == Edge::Bottom {
-                let normal_open = layout.open_extent();
-                if natural <= normal_open {
-                    let max_ext = layout.expanded_extent();
+                if kind == PhoneSheetKind::Menu {
+                    Some((normal_open, max_ext))
+                } else {
                     let min_ext = (2.0 * Self::drawer_scale().corner_radius()).round().min(max_ext);
-                    let open_ext = natural.clamp(min_ext, normal_open);
-                    layout.open.y += layout.open.height - open_ext;
-                    layout.open.height = open_ext;
-                    layout.expanded.y += layout.expanded.height - open_ext;
-                    layout.expanded.height = open_ext;
-                    layout.merged = true;
-                    layout.stops = vec![0.0, open_ext];
+                    (natural <= normal_open).then_some((min_ext, normal_open))
                 }
+            } else {
+                None
+            };
+            if let Some((min_ext, max_fit)) = fit_range {
+                let mut open_ext = natural.clamp(min_ext, max_fit);
+                let merge_up = !two_stop
+                    && kind == PhoneSheetKind::Menu
+                    && (max_ext - open_ext).abs() <= Self::SHEET_STOP_MERGE;
+                let merge_down = !two_stop && kind != PhoneSheetKind::Menu;
+                if merge_up {
+                    open_ext = max_ext;
+                }
+                let set_extent = |rect: &mut Bounds, edge: Edge, ext: f32| match edge {
+                    Edge::Bottom => {
+                        rect.y += rect.height - ext;
+                        rect.height = ext;
+                    }
+                    Edge::Top => rect.height = ext,
+                    Edge::Right => {
+                        rect.x += rect.width - ext;
+                        rect.width = ext;
+                    }
+                    Edge::Left => rect.width = ext,
+                };
+                set_extent(&mut layout.open, layout.edge, open_ext);
+                if merge_down {
+                    set_extent(&mut layout.expanded, layout.edge, open_ext);
+                }
+                if !two_stop {
+                    layout.merged = merge_up || merge_down;
+                }
+                layout.stops = if two_stop || merge_up || merge_down {
+                    vec![0.0, open_ext]
+                } else {
+                    vec![0.0, open_ext, max_ext]
+                };
             }
         }
         let stops = if two_stop {

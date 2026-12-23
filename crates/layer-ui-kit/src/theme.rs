@@ -1376,6 +1376,12 @@ impl CapyMetrics {
         out
     }
 
+    pub fn phone_menu_layout_style(&self) -> MenuStyle {
+        let mut s = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        apply_menu_layout(self, CapyMenu::Phone, &mut s);
+        s
+    }
+
     pub fn for_phone_sheet(mut self) -> Self {
         let pad = layer_ui::PhoneLayout::drawer_scale().padding();
         self.drawer.padding = pad;
@@ -2029,7 +2035,7 @@ impl CapyTheme {
         })
     }
 
-    fn focus_ring(&self, state: Interaction) -> Option<FocusRing> {
+    pub(crate) fn focus_ring(&self, state: Interaction) -> Option<FocusRing> {
         state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
             color: self.palette.accent.with_alpha(if self.high_contrast { 0.8 } else { 0.5 }),
             width: self.metrics.border.thumb,
@@ -2767,6 +2773,29 @@ impl CapyMenuButton {
     }
 }
 
+fn apply_menu_layout(m: &CapyMetrics, class: CapyMenu, s: &mut MenuStyle) {
+    let phone = class == CapyMenu::Phone;
+    let pad = if phone { layer_ui::PhoneLayout::drawer_scale().padding() } else { 7.0 };
+    s.anchor_align = ctk::PlacementAlign::Center;
+    (s.anchor_gap, s.submenu_gap) = (MENU_ANCHOR_GAP, MENU_ANCHOR_GAP);
+    (s.min_width, s.max_width) = (122.0, 360.0);
+    s.label_list = class == CapyMenu::ChoiceList;
+    s.row_height = if s.label_list { m.typography.body.line_height + 18. } else { 32. };
+    (s.pad_x, s.pad_y) = (pad, pad);
+    s.separator_height = 13.0;
+    s.item_radius = squircle_radius(9.0);
+    s.item_pad_x = 12.0;
+    s.arrow_outset = if phone { 2.0 } else { 0.0 };
+    if phone { s.gutter_gap = m.form.phone_gutter_gap; }
+    s.shortcut_gap = 12.0;
+    (s.text, s.shortcut_text) = (m.typography.body, m.typography.body);
+    s.icon_size = m.icon.md;
+    (s.radio_diameter, s.radio_ring_diameter) = (m.menu_radio_dot, m.menu_radio_ring);
+    s.radio_as_check = !s.label_list;
+    s.item_focus_ring = false;
+    s.check_row = None;
+}
+
 impl MenuCatalog for CapyTheme {
     type Class = CapyMenu;
 
@@ -2776,27 +2805,7 @@ impl MenuCatalog for CapyTheme {
         s.surface = GlassSurfaceStyle { radius: squircle_radius(15.0), ..self.surface_style(CapySurface::Sheet, tone) };
         s.surface_glass = Some(GlassMode::ElevatedBlur);
         s.background_clip = ctk_scene::BackgroundClip::PaddingBox;
-        s.anchor_align = ctk::PlacementAlign::Center;
-        (s.anchor_gap, s.submenu_gap) = (MENU_ANCHOR_GAP, MENU_ANCHOR_GAP);
-        s.min_width = 122.0;
-        s.max_width = 360.0;
-        s.label_list = class == CapyMenu::ChoiceList;
-        s.row_height = if s.label_list { m.typography.body.line_height + 18. } else { 32. };
-        s.pad_x = 7.0;
-        s.pad_y = 7.0;
-        s.separator_height = 13.0;
-        s.item_radius = squircle_radius(9.0);
-        s.item_pad_x = 12.;
-        s.arrow_outset = if class == CapyMenu::Phone { 2. } else { 0. };
-        if class == CapyMenu::Phone {
-            s.gutter_gap = self.metrics.form.phone_gutter_gap;
-            let pad = layer_ui::PhoneLayout::drawer_scale().padding();
-            s.pad_x = pad;
-            s.pad_y = pad;
-        }
-        s.shortcut_gap = 12.;
-        s.text = m.typography.body;
-        s.shortcut_text = m.typography.body;
+        apply_menu_layout(m, class, &mut s);
         let foreground = c.view_foreground;
         let opacity = if state.contains(Interaction::DISABLED) { 0.5 } else { 1. };
         s.text_color = foreground.with_alpha(foreground.0[3] * opacity);
@@ -2804,15 +2813,13 @@ impl MenuCatalog for CapyTheme {
         s.icon_color = s.text_color;
         s.shortcut_color = foreground.with_alpha(foreground.0[3] * m.form.dim_opacity * opacity);
         s.separator_color = c.border;
-        s.icon_size = m.icon.md;
-        s.radio_diameter = m.menu_radio_dot;
-        s.radio_ring_diameter = m.menu_radio_ring;
         s.radio_ring = Border::new(foreground.with_alpha(s.text_color.0[3] * if self.high_contrast { 0.80 } else { 0.30 }), m.border.standard);
-        s.radio_as_check = !s.label_list;
-        s.item_focus_ring = false;
         s.submenu_color = foreground.with_alpha(s.text_color.0[3] * 0.30);
         let mix = if state.is_disabled() { 0. } else if state.is_pressed() { 0.19 } else if state.is_hovered() { 0.10 } else { 0. };
         s.item_fill = foreground.with_alpha(foreground.0[3] * mix);
+        if class == CapyMenu::Phone {
+            return s;
+        }
         s.check_row = matches!(class, CapyMenu::Context | CapyMenu::Visibility | CapyMenu::Value).then(|| {
             let mut check = self.checkbox_style(CapyCheckbox::Dialog, tone, state);
             check.gap = m.form.check_gap;

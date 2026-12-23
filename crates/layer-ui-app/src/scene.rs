@@ -37,6 +37,8 @@ pub(crate) enum CapyComponent {
     Phone(Box<crate::phone::PhoneComponent>),
     PhoneSliders(Box<crate::phone::PhoneSlidersComponent>),
     PhoneNameBar(crate::phone::PhoneNameBarComponent),
+    PhoneMenuShell(crate::phone::PhoneMenuShellComponent),
+    PhoneMenuFocus,
     PhoneMenu(Box<crate::phone::PhoneMenuComponent>),
     PhoneScrim,
     Bridges, CollapsedColumn(u32, Vec<ctk_scene::Rect>), Group(u32, MountedDockSurface),
@@ -62,6 +64,8 @@ impl CapyComponent {
             K::PhoneSliders => Self::PhoneSliders(Box::default()),
             K::PhoneNameBar => Self::PhoneNameBar(crate::phone::PhoneNameBarComponent),
             K::PhoneScrim => Self::PhoneScrim,
+            K::PhoneMenuShell => Self::PhoneMenuShell(crate::phone::PhoneMenuShellComponent),
+            K::PhoneMenuFocus => Self::PhoneMenuFocus,
             K::PhoneMenu => Self::PhoneMenu(Box::default()),
             K::Bridges => Self::Bridges,
             K::CollapsedColumn(id) => Self::CollapsedColumn(id, Vec::new()),
@@ -493,6 +497,8 @@ impl Component for CapyComponent {
             Self::PhoneSliders(_) => K::PhoneSliders,
             Self::PhoneNameBar(_) => K::PhoneNameBar,
             Self::PhoneScrim => K::PhoneScrim,
+            Self::PhoneMenuShell(_) => K::PhoneMenuShell,
+            Self::PhoneMenuFocus => K::PhoneMenuFocus,
             Self::PhoneMenu(_) => K::PhoneMenu,
             Self::Bridges => K::Bridges,
             Self::CollapsedColumn(id, _) => K::CollapsedColumn(*id), Self::Group(id, _) => K::Group(*id),
@@ -522,7 +528,7 @@ impl Component for CapyComponent {
             Self::PhoneSliders(_) => chrome(crate::phone::sliders_component_visible(ctx)),
             Self::PhoneNameBar(_) => chrome(crate::phone::name_bar_visible(ctx)),
             Self::PhoneScrim => live(crate::overlays::phone_scrim_visible(ctx)),
-            Self::PhoneMenu(_) => chrome(crate::phone::menu_visible(ctx)),
+            Self::PhoneMenuShell(_) | Self::PhoneMenuFocus | Self::PhoneMenu(_) => chrome(crate::phone::menu_visible(ctx)),
             Self::Bridges => chrome(workspace::bridges_visible(ctx)),
             Self::CollapsedColumn(id, _) => chrome(workspace::collapsed_column_visible(*id, ctx)),
             Self::Drawer(id, _) if ctx.state().drawer_transitions.get(id).is_some_and(|t| t.retiring.is_some()) => match chrome(true) {
@@ -575,7 +581,8 @@ impl Component for CapyComponent {
                 crate::phone::sheet_translation(ctx, |k| k == layer_ui::PhoneSheetKind::SettingsBar)
             }
             Self::Drawer(DrawerId::Phone, _) => crate::phone::sheet_translation(ctx, crate::phone::is_drawer_kind),
-            Self::PhoneMenu(_) => crate::phone::sheet_translation(ctx, |k| k == layer_ui::PhoneSheetKind::Menu),
+            Self::PhoneMenuShell(_) => crate::phone::sheet_translation(ctx, |k| k == layer_ui::PhoneSheetKind::Menu),
+            Self::PhoneMenuFocus | Self::PhoneMenu(_) => crate::phone::menu_content_translation(ctx),
             Self::BrushSettings => crate::phone::sheet_translation(ctx, |k| k == layer_ui::PhoneSheetKind::BrushSettings),
             Self::Calibration => crate::phone::sheet_translation(ctx, |k| k == layer_ui::PhoneSheetKind::Calibration),
             Self::Popups => if let Some(kind) = crate::overlays::popups_retained_phone_sheet_kind(ctx) {
@@ -589,10 +596,14 @@ impl Component for CapyComponent {
     }
     fn live_scalar(&self, ctx: &CapyCtx<'_>, key: u64) -> Option<f32> {
         match self {
-            Self::PhoneMenu(_) if key == hash_key("phone-menu-pages") => {
-                Some(ctx.state().phone.menu_swipe_sample(ctx.frame().now_ns))
-            }
+            Self::PhoneMenu(_) => crate::phone::menu_live_scalar(ctx, key),
             Self::PhoneNameBar(_) => crate::phone::name_bar_live_scalar(ctx, key),
+            _ => None,
+        }
+    }
+    fn live_clip(&self, ctx: &CapyCtx<'_>, key: u64) -> Option<(Rect, ctk_scene::Radii)> {
+        match self {
+            Self::PhoneMenuFocus | Self::PhoneMenu(_) => crate::phone::menu_content_live_clip(ctx, key),
             _ => None,
         }
     }
@@ -608,6 +619,8 @@ impl Component for CapyComponent {
             Self::PhoneSliders(s) => with_chrome_effect(inputs, out, |inputs, out| s.build(inputs, out)),
             Self::PhoneNameBar(b) => with_chrome_effect(inputs, out, |inputs, out| b.build(inputs, out)),
             Self::PhoneScrim => crate::overlays::build_phone_scrim(inputs, out),
+            Self::PhoneMenuShell(s) => with_chrome_effect(inputs, out, |inputs, out| s.build(inputs, out)),
+            Self::PhoneMenuFocus => with_chrome_effect(inputs, out, crate::phone::build_phone_menu_focus),
             Self::PhoneMenu(m) => with_chrome_effect(inputs, out, |inputs, out| m.build(inputs, out)),
             Self::CollapsedColumn(id, dividers) => with_chrome_effect(inputs, out, |inputs, out| workspace::build_collapsed_column(*id, inputs, out, dividers)),
             Self::Group(id, surface) => with_chrome_effect(inputs, out, |inputs, out| surface.build_group(*id, inputs.current_frame(), out)),
@@ -789,8 +802,8 @@ impl CapyComponent {
             (Self::Phone(p), I::Key(key, _)) => p.key(ctx, key),
             (Self::PhoneSliders(s), I::Pointer(ev, _)) => s.handle_pointer(ctx, hit_target, ev),
             (Self::PhoneSliders(s), I::Key(key, _)) => s.key(ctx, key),
-            (Self::PhoneMenu(m), I::Pointer(ev, inter)) => m.handle_pointer(ctx, hit_target, hit_rect, ev, inter),
-            (Self::PhoneMenu(m), I::Key(key, _)) => m.key(ctx, key),
+            (Self::PhoneMenuShell(_) | Self::PhoneMenu(_), I::Pointer(ev, inter)) => crate::phone::handle_phone_menu_pointer(ctx, hit_target, hit_rect, ev, inter),
+            (Self::PhoneMenuShell(_) | Self::PhoneMenuFocus | Self::PhoneMenu(_), I::Key(key, _)) => crate::phone::handle_phone_menu_key(ctx, key),
             (component @ Self::Header(_), I::Key(key, _)) if crate::panels::activation_key(key) => {
                 let Some(node) = ctx.focused() else { return Update::ignored() };
                 component.accessibility_action(ctx, &ActionRequest {
@@ -949,6 +962,10 @@ fn reconcile_rename_focus(components: &mut Components<CapyComponent>, old: Optio
     }
 }
 
+pub(crate) fn handoff_phone_menu_swipe(components: &mut Components<CapyComponent>, handoff: Option<ctk::PageSwipeHandoff>) {
+    components.handoff_page_swipe(&ComponentKey::PhoneMenu, layer_ui_kit::components::header::phone_menu::phone_menu_pages_stack(), handoff);
+}
+
 pub(crate) fn update_snapshot(
     state: &mut HostState, components: &mut Components<CapyComponent>, mut next: Arc<UiSnapshot>, now_ns: u64,
 ) -> bool {
@@ -1054,7 +1071,7 @@ pub(crate) fn update_snapshot(
         popup_open: state.popups.top_menu().is_some(),
         palette_history_expanded: state.panels.palettes_history_expanded(PanelSlot::Drawer(DrawerId::Phone)),
     };
-    if state.phone.sync_snapshot(state.snapshot.as_ref(), &next, next_phone.as_ref(), phone_flags, now_ns, reduced_motion) {
+    if state.phone.sync_snapshot(state.snapshot.as_ref(), &next, next_phone.as_ref(), phone_flags, now_ns, reduced_motion, |h| handoff_phone_menu_swipe(components, h)) {
         components.clear_double_click();
     }
     state.expansion.sync(next.panel_configuration.as_ref(), &next.layout.workspace.layout, now_ns, state.motion.reduced_motion());
@@ -1437,7 +1454,7 @@ pub(crate) fn build_scene_inner(
         bridges = state.layout.bridges.clone();
         optimistic_sdr = state.panels.optimistic_sdr();
         let phone = resolved_owned.as_deref().and_then(|r| r.phone.as_ref());
-        let (sp, nb, ps, tap_reset) = state.phone.step_frame(Some(snap), phone, phone_flags, now_ns, reduced);
+        let (sp, nb, ps, tap_reset) = state.phone.step_frame(Some(snap), phone, phone_flags, now_ns, reduced, |h| handoff_phone_menu_swipe(components, h));
         if tap_reset { components.clear_double_click(); }
         (phone_sheet_progress, phone_name_bar_opacity) = (sp, nb);
         motion_settled |= ps;
@@ -1471,11 +1488,11 @@ pub(crate) fn build_scene_inner(
         if resolved.phone.is_some()
             && state.phone.sheet.active() != crate::phone::active_sheet_in(snap)
         {
-            state.phone.sheet.sync_snapshot(state.snapshot.as_ref(), snap, resolved.phone.as_ref(), phone_flags, now_ns, reduced);
+            state.phone.sheet.sync_snapshot(state.snapshot.as_ref(), snap, resolved.phone.as_ref(), phone_flags, false, now_ns, reduced);
         } else if resolved.phone.is_none() && (state.phone.sheet.is_open() || state.phone.sheet.retiring_kind().is_some()) {
-            state.phone.sheet.sync_snapshot(state.snapshot.as_ref(), snap, None, phone_flags, now_ns, reduced);
+            state.phone.sheet.sync_snapshot(state.snapshot.as_ref(), snap, None, phone_flags, false, now_ns, reduced);
         }
-        let (sp, nb, ps, tap_reset) = state.phone.step_frame(Some(snap), resolved.phone.as_ref(), phone_flags, now_ns, reduced);
+        let (sp, nb, ps, tap_reset) = state.phone.step_frame(Some(snap), resolved.phone.as_ref(), phone_flags, now_ns, reduced, |h| handoff_phone_menu_swipe(components, h));
         if tap_reset { components.clear_double_click(); }
         (phone_sheet_progress, phone_name_bar_opacity) = (sp, nb);
         motion_settled |= ps;
@@ -1787,7 +1804,7 @@ pub(crate) fn build_scene_inner(
         );
         damage.record(id, rev, bounds, expanded, vec![expanded]);
     }
-    let scroll_bindings = assembly.hits.scroll_bindings(&assembly.scrolls, |hit| parts.scroll_key(*hit));
+    let scroll_bindings = assembly.scroll_bindings(|hit| parts.scroll_key(*hit));
     state.panels.sync_rename_box();
     state.panels.sync_pending_reveals();
     let revealed = state.command_search.sync_reveal();
@@ -2035,7 +2052,7 @@ pub(crate) fn build_scene_inner(
     };
     scene.hit_regions.9 = presented_content_dismissal.map(Box::new);
     let sheet_extent = resolved_owned.as_deref().and_then(|r| r.phone.as_ref())
-        .and_then(|phone| state.phone.sheet.built_viewport_extent(phone, state.phone.keyboard_focused, now_ns));
+        .and_then(|phone| state.phone.sheet.built_extent(phone, state.phone.keyboard_focused, now_ns));
     state.layout = Arc::new(crate::host::LayoutTree {
         theme: Some(theme),
         hits: Arc::new(hits), parts, tabs, bridges, drawers, expansion, resolved: resolved_owned,
@@ -2043,6 +2060,7 @@ pub(crate) fn build_scene_inner(
         maximized: chrome.maximized, copied: state.copied, zen_hidden, scale, viewport, usable_viewport,
         scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, sampled_transform_offsets: None,
         semantics: None, menu_a11y: None, sheet_extent, sheet_outline, content_dismissal,
+        menu_page: components.page_slide(&ComponentKey::PhoneMenu, layer_ui_kit::components::header::phone_menu::phone_menu_pages_stack()),
     });
     components.reconcile_long_press_target(&state.layout.hits);
     let pruned_upd = components.drain_pruned_focus(&mut CapyEventCtx::new(
@@ -2470,6 +2488,8 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
         .and_then(|prev| crate::drawers::find_drawer(prev, DrawerId::Phone));
     let drawers = active_drawers.into_iter().chain(retiring).chain(retiring_phone);
     keys.extend(drawers.clone().map(|d| ComponentKey::Drawer(DrawerId::from_anchor(d.anchor))));
+    keys.push(ComponentKey::PhoneMenuShell);
+    keys.push(ComponentKey::PhoneMenuFocus);
     keys.push(ComponentKey::PhoneMenu);
     if phone_settings_sheet {
         keys.push(ComponentKey::Panel(PanelSlot::SettingsBarPopover, Panel::ToolSettings));

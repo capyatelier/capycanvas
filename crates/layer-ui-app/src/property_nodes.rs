@@ -33,6 +33,7 @@ pub(crate) enum PropertyTarget {
     DialogPage(accesskit::NodeId),
     PageLayer(u64),
     PhoneSheet,
+    PhoneMenuContent,
     PhoneSliders,
     PhoneNameBarLabel,
     PhoneNameBarDot,

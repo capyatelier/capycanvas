@@ -234,9 +234,8 @@ impl EdgeSheetSample {
             return bounds_to_rect(policy.layout.full_bounds);
         }
         let open = bounds_to_rect(policy.layout.open);
-        let open_ext = Self::extent_of(policy.edge, open);
-        let exp_ext = Self::extent_of(policy.edge, bounds_to_rect(policy.layout.expanded)).max(open_ext);
-        Self::rect_for_extent(policy.edge, open, slide_extent.clamp(open_ext, exp_ext))
+        let exp_ext = Self::extent_of(policy.edge, bounds_to_rect(policy.layout.expanded)).max(Self::extent_of(policy.edge, open));
+        Self::rect_for_extent(policy.edge, open, slide_extent.clamp(1.0, exp_ext))
     }
 
     fn base_rect(policy: &PhoneSheetPolicy) -> Rect {
@@ -284,6 +283,11 @@ impl EdgeSheetSample {
         } else {
             (Self::rect_for_extent(edge, base_rect, travel_extent), [0.0, 0.0])
         }
+    }
+
+    pub fn reveal_gap(viewport: [f32; 2], policy: &PhoneSheetPolicy) -> f32 {
+        let open = bounds_to_rect(policy.layout.open);
+        if policy.layout.full_page { 0.0 } else { Self::closed_travel_for(policy.edge, viewport, open) - Self::extent_of(policy.edge, open) }
     }
 
     pub fn leading_edge_slide(viewport: [f32; 2], policy: &PhoneSheetPolicy, slide_extent: f32, travel_extent: f32) -> f32 {
@@ -440,6 +444,26 @@ impl EdgeSheetSample {
         )
     }
 
+    pub fn uses_vertical_expanded_viewport(policy: &PhoneSheetPolicy) -> bool {
+        !policy.layout.full_page && matches!(policy.edge, Edge::Bottom | Edge::Top)
+    }
+
+    pub fn menu_built_extents(policy: &PhoneSheetPolicy, slide_extent: f32, live_extent: f32) -> (f32, f32) {
+        if Self::uses_vertical_expanded_viewport(policy) {
+            let expanded = policy.stops.last().copied().unwrap_or(1.0).max(1.0);
+            (expanded, expanded)
+        } else {
+            (slide_extent, Self::retained_extent_for(policy, slide_extent, live_extent))
+        }
+    }
+
+    pub fn menu_samples(viewport: [f32; 2], policy: &PhoneSheetPolicy, slide_extent: f32, live_extent: f32, footer_height: f32, theme: &CapyTheme) -> MenuSheetSamples {
+        let live = Self::from_policy_slide(viewport, policy, slide_extent, live_extent, footer_height, theme);
+        let (built_slide, built_ext) = Self::menu_built_extents(policy, slide_extent, live_extent);
+        let built = Self::from_policy_slide(viewport, policy, built_slide, built_ext, footer_height, theme);
+        MenuSheetSamples { built, live }
+    }
+
     pub fn retained_extent_for(policy: &PhoneSheetPolicy, slide_extent: f32, live_extent: f32) -> f32 {
         let base_ext = Self::extent_of(policy.edge, Self::slide_base_rect(policy, slide_extent));
         if policy.layout.full_page || live_extent <= base_ext + 0.5 {
@@ -566,7 +590,7 @@ impl EdgeSheetSample {
         Self { content_rect, open_content_rect, layout_content_rect, footer_rect, footer_height, ..*self }
     }
 
-    fn local_untranslated(&self) -> Self {
+    pub fn local_untranslated(&self) -> Self {
         let [dx, dy] = [-self.offset[0], -self.offset[1]];
         Self {
             grip_rect: self.grip_rect.map(|r| r.translate(dx, dy)),
@@ -578,6 +602,27 @@ impl EdgeSheetSample {
             offset: [0.0, 0.0],
             ..*self
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MenuSheetSamples { pub built: EdgeSheetSample, pub live: EdgeSheetSample }
+
+impl MenuSheetSamples {
+    pub fn content_clip_radii(sample: &EdgeSheetSample) -> Radii {
+        let [tl, tr, br, bl] = sample.outer_radii.0;
+        match (sample.footer_rect.is_some(), sample.edge) {
+            (true, Edge::Bottom) => Radii::new(tl, tr, 0.0, 0.0),
+            (true, Edge::Top) => Radii::new(0.0, 0.0, br, bl),
+            _ => sample.outer_radii,
+        }
+    }
+    pub fn content_translation(&self) -> [f32; 2] {
+        [self.live.content_rect.x - self.built.content_rect.x, self.live.content_rect.y - self.built.content_rect.y]
+    }
+    pub fn content_live_clip(&self, viewport: [f32; 2]) -> (Rect, Radii) {
+        let tx = self.content_translation();
+        (self.live.content_rect.intersect(Rect::from_size(viewport)).translate(-tx[0], -tx[1]), Self::content_clip_radii(&self.live))
     }
 }
 
@@ -680,36 +725,34 @@ pub fn phone_sheet_grip_a11y_node(label: &str, bounds: Rect) -> accesskit::Node 
     node
 }
 
-pub fn paint_edge_sheet<T, O, R>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    sample: &EdgeSheetSample,
-    transform: Option<TransformId>,
-    mode: GlassMode,
-    content: impl FnOnce(&mut PaintCtx<'_, T, O>, &EdgeSheetSample) -> R,
-) -> R {
-    let paint_in = |ctx: &mut PaintCtx<'_, T, O>, rect: Rect, local: &EdgeSheetSample| {
-        if rect.is_empty() {
-            return content(ctx, local);
-        }
-        dock_panel_shell(ctx, theme, CapySurface::Sheet, (rect, local.outer_radii), mode, false, &[]);
-        ctx.with_clip(rect, local.outer_radii, |ctx| {
-            let out = content(ctx, local);
-            if let Some(grip) = local.grip_rect.filter(|g| !g.is_empty()) {
-                ctx.declare(grip)
-                    .pill()
-                    .fill(theme.palette.text.with_alpha(EDGE_SHEET_GRIP_ALPHA))
-                    .finish();
-            }
-            out
-        })
-    };
-    if let Some(tx) = transform {
-        let local = sample.local_untranslated();
-        ctx.with_transform(tx, |ctx| paint_in(ctx, sample.open_rect, &local))
-    } else {
-        paint_in(ctx, sample.surface_rect(), sample)
+pub fn paint_edge_sheet_grip<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, sample: &EdgeSheetSample) {
+    if let Some(grip) = sample.grip_rect.filter(|g| !g.is_empty()) {
+        ctx.declare(grip).pill().fill(theme.palette.text.with_alpha(EDGE_SHEET_GRIP_ALPHA)).finish();
     }
+}
+
+pub fn paint_edge_sheet_shell<T, O, R>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, sample: &EdgeSheetSample,
+    transform: Option<TransformId>, mode: GlassMode, content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect, &EdgeSheetSample) -> R) -> R
+{
+    let paint_in = |ctx: &mut PaintCtx<'_, T, O>, rect: Rect, local: &EdgeSheetSample| {
+        if rect.is_empty() { return content(ctx, rect, local); }
+        dock_panel_shell(ctx, theme, CapySurface::Sheet, (rect, local.outer_radii), mode, false, &[]);
+        ctx.with_clip(rect, local.outer_radii, |ctx| content(ctx, rect, local))
+    };
+    match transform {
+        Some(tx) => { let local = sample.local_untranslated(); ctx.with_transform(tx, |ctx| paint_in(ctx, sample.open_rect, &local)) }
+        None => paint_in(ctx, sample.surface_rect(), sample),
+    }
+}
+
+pub fn paint_edge_sheet<T, O, R>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, sample: &EdgeSheetSample,
+    transform: Option<TransformId>, mode: GlassMode, content: impl FnOnce(&mut PaintCtx<'_, T, O>, &EdgeSheetSample) -> R) -> R
+{
+    paint_edge_sheet_shell(ctx, theme, sample, transform, mode, |ctx, rect, local| {
+        let out = content(ctx, local);
+        if !rect.is_empty() { paint_edge_sheet_grip(ctx, theme, local); }
+        out
+    })
 }
 
 pub fn paint_edge_sheet_filter_footer<T, O>(

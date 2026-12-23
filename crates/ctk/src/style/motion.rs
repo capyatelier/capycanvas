@@ -230,6 +230,39 @@ pub(crate) trait TransitionResolver {
     fn sync_page_stack(&self, sync: PageStackSync) -> PageMemory;
     fn reduced_motion(&self) -> bool;
     fn record_page(&self, stack: u64, page: u64, region: Arc<crate::paint::PaintedRegion>);
+    fn record_page_motion(&self, stack: u64, slide: PageSlide);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PageLayerMotion {
+    Still(f32),
+    Slide { from: f32, curve: Transition, started_ns: u64 },
+    Settle { base: f32, scale: f32, extent: f32, settle: crate::DragSettle },
+}
+
+impl PageLayerMotion {
+    pub fn offset_at(self, now_ns: u64) -> f32 {
+        match self {
+            Self::Still(offset) => offset,
+            Self::Slide { from, curve, started_ns } => from * (1.0 - curve.progress(now_ns.saturating_sub(started_ns)).unwrap_or(1.0)),
+            Self::Settle { base, scale, extent, settle } => {
+                let value = if settle.is_held() {
+                    settle.sample(now_ns)
+                } else if settle.settling(now_ns) {
+                    settle.sample(now_ns).clamp(0.0, extent)
+                } else {
+                    settle.target()
+                };
+                base + scale * value
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageSlide {
+    pub page: u64,
+    pub motion: PageLayerMotion,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -291,6 +324,7 @@ struct PageHistory {
     live_start: f32,
     outgoing: Vec<SlidingPage>,
     handoff: Option<PageSwipeHandoff>,
+    slide: Option<PageSlide>,
 }
 
 impl PageHistory {
@@ -458,6 +492,13 @@ impl<O: Clone> ControlTransitions<O> {
         if let Some(history) = self.pages.get_mut(&crate::tree::hash_key((owner, stack))) {
             history.handoff = handoff;
         }
+    }
+
+    pub fn page_slide(&self, owner: &O, stack: u64) -> Option<PageSlide>
+    where
+        O: std::hash::Hash,
+    {
+        self.pages.get(&crate::tree::hash_key((owner, stack))).and_then(|history| history.slide)
     }
 
     pub fn reduced_motion(&self) -> bool { self.reduced_motion }
@@ -893,6 +934,12 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else { return };
         if let Some(memory) = this.pages.get_mut(&crate::tree::hash_key((&owner, stack))).filter(|memory| memory.page == page) { memory.painted = Some(region); }
+    }
+
+    fn record_page_motion(&self, stack: u64, slide: PageSlide) {
+        let mut this = self.borrow_mut();
+        let Some(owner) = this.current_owner.clone() else { return };
+        if let Some(memory) = this.pages.get_mut(&crate::tree::hash_key((&owner, stack))).filter(|memory| memory.page == slide.page) { memory.slide = Some(slide); }
     }
 }
 

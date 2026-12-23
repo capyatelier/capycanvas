@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::*;
 use super::ids::{DRAWING_WORKSPACE_ROOT_NODE_ID, phone_sheet_grip_node_id};
 use super::mounted::{ChromeControl, ChromeMount};
@@ -6,20 +8,22 @@ use ctk::a11y::{ak_rect, container_node};
 use ctk::paint::ButtonParent;
 use ctk::{
     ChoiceIndicator, DialogScrollArea, InlineMenu, LocalHit, MenuStyle, MountId, PartTable,
-    PopupItemSpec, ScrollView, StableTransformPool,
+    PopupItemLayout, PopupItemSpec, ScrollView, StableTransformPool,
 };
 use ctk_scene::{IconId, TransformId};
-use layer_ui::{CanvasBarMenuId, CanvasBarView, PhoneMenuPageView, PhoneMenuRoute, PhoneMenuView};
+use layer_ui::{CanvasBarMenuId, CanvasBarView, PhoneMenuClose, PhoneMenuPageView, PhoneMenuRoute, PhoneMenuView};
 use crate::components::controls::paint_separator;
 use crate::components::header::{PhoneFooterTarget, canvas_bar_has_footer_controls};
 use crate::components::phone_sheet::{
-    EDGE_SHEET_FILTER_FOOTER_HEIGHT, EdgeSheetSample, mount_edge_sheet_filter_footer_controls,
-    paint_edge_sheet, phone_sheet_grip_a11y_node,
+    EDGE_SHEET_FILTER_FOOTER_HEIGHT, EdgeSheetSample, MenuSheetSamples,
+    mount_edge_sheet_filter_footer_controls, paint_edge_sheet_grip, paint_edge_sheet_shell,
+    phone_sheet_grip_a11y_node,
 };
 use crate::components::surface::header_pill;
-use crate::{CapyMenu, CapySeparator};
+use crate::{CapyMenu, CapyMetrics, CapySeparator};
 
 pub const PHONE_MENU_NODE_ID: NodeId = NodeId(80_650);
+pub fn phone_menu_pages_stack() -> u64 { hash_key("phone-menu-pages") }
 const PHONE_MENU_PART_BASE: u64 = 80_900;
 const BACK_ICON: &str = "go-previous-symbolic";
 const CLOSE_ICON: &str = "window-close-symbolic";
@@ -77,11 +81,147 @@ pub fn phone_menu_total_footer_height(
     strip_h + filter_h
 }
 
-pub fn phone_menu_parts(view: &PhoneMenuView, route: &PhoneMenuRoute) -> Vec<PhoneMenuPart> {
-    page(view, route).map(|page| page_rows(view, page).1).unwrap_or_default()
+pub fn phone_menu_style(theme: &CapyTheme) -> MenuStyle { theme.popup_menu_style(CapyMenu::Phone, None) }
+
+type RowClose<'a> = ([usize; 2], &'a PhoneMenuClose, Rect);
+
+fn split_row_close(part: PhoneMenuPart, row: Rect, current: &PhoneMenuPageView, close_width: f32) -> (Rect, Option<RowClose<'_>>) {
+    let close = match part {
+        PhoneMenuPart::Row(pos) => current.sections.get(pos[0]).and_then(|s| s.get(pos[1])).and_then(|r| r.close.as_ref()).map(|close| (pos, close)),
+        _ => None,
+    };
+    let rect = Rect::new(row.x, row.y, (row.width - close.map_or(0.0, |_| close_width)).max(0.0), row.height);
+    (rect, close.map(|(pos, close)| (pos, close, Rect::new(rect.max_x(), row.y, close_width, row.height))))
 }
 
-pub fn phone_menu_style(theme: &CapyTheme) -> MenuStyle { theme.popup_menu_style(CapyMenu::Phone, None) }
+pub struct PlacedPhoneMenuPage {
+    menu: InlineMenu<()>,
+    parts: Vec<PhoneMenuPart>,
+    nav_parts: Vec<PhoneMenuPart>,
+    switcher_row: Option<PopupItemLayout<()>>,
+    initial_focus: NodeId,
+    content_height: f32,
+    content_key: u64,
+}
+
+impl PlacedPhoneMenuPage {
+    pub fn content_height(&self) -> f32 { self.content_height }
+    pub fn content_key(&self) -> u64 { self.content_key }
+    pub fn initial_focus(&self) -> NodeId { self.initial_focus }
+    pub fn nav_parts(&self) -> &[PhoneMenuPart] { &self.nav_parts }
+
+    pub fn focus_rect(&self, node: NodeId, current: &PhoneMenuPageView, close_width: f32) -> Option<Rect> {
+        if let Some(row) = &self.switcher_row && PhoneMenuPart::Switcher.node() == node { return Some(row.rect); }
+        self.menu.rows.iter().zip(&self.parts).filter(|(r, _)| !r.heading).find_map(|(r, &part)| {
+            let (rect, close) = split_row_close(part, r.rect, current, close_width);
+            if part.node() == node { Some(rect) } else { close.filter(|(pos, ..)| PhoneMenuPart::Close(*pos).node() == node).map(|(.., target)| target) }
+        })
+    }
+
+    fn build(view: &PhoneMenuView, current: &PhoneMenuPageView, width: f32, style: &MenuStyle, content_key: u64) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        MENU_PAGE_PLACEMENTS.with(|count| {
+            if let Some(n) = count.get() {
+                count.set(Some(n + 1));
+            }
+        });
+        let (sections, mut parts) = page_rows(view, current);
+        let nav_parts = parts.clone();
+        let initial_focus = sections
+            .iter()
+            .flatten()
+            .zip(parts.iter().copied())
+            .find(|(spec, part)| !spec.heading && spec.enabled && *part != PhoneMenuPart::Back)
+            .map(|(_, part)| part)
+            .unwrap_or(PhoneMenuPart::Strip(0))
+            .node();
+        let mut menu = InlineMenu::place(sections, [0.0, style.pad_y], Some(width), style);
+        if let Some(index) = parts.iter().position(|part| *part == PhoneMenuPart::Switcher) {
+            let below = menu.rows[index].rect.max_y();
+            for rect in menu
+                .rows
+                .iter_mut()
+                .map(|row| &mut row.rect)
+                .chain(&mut menu.separators)
+                .filter(|rect| rect.y >= below)
+            {
+                rect.y += SWITCHER_ROW_GAP;
+            }
+            menu.size.height += SWITCHER_ROW_GAP;
+        }
+        let content_height = menu.size.height + 2.0 * style.pad_y;
+        let switcher_row = parts
+            .iter()
+            .position(|part| *part == PhoneMenuPart::Switcher)
+            .map(|index| {
+                parts.remove(index);
+                menu.rows.remove(index)
+            });
+        Self { menu, parts, nav_parts, switcher_row, initial_focus, content_height, content_key }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PhoneMenuPageKey { content_hash: u64, width_bits: u32, metrics_hash: u64 }
+
+#[derive(Default)]
+pub struct PhoneMenuPageCache {
+    entries: Vec<(PhoneMenuPageKey, Arc<PlacedPhoneMenuPage>)>,
+}
+
+impl PhoneMenuPageCache {
+    const MAX_ENTRIES: usize = 8;
+
+    fn metrics_hash(s: &MenuStyle) -> u64 {
+        hash_key([
+            s.pad_x, s.pad_y, s.row_height, s.separator_height, s.item_pad_x, s.shortcut_gap,
+            s.gutter_gap, s.icon_size, s.min_width, s.max_width, s.text.size, s.text.line_height, s.text.weight,
+        ].map(f32::to_bits))
+    }
+
+    fn content_hash(view: &PhoneMenuView, current: &PhoneMenuPageView) -> u64 {
+        let mut h = hash_key((
+            current.id.name(), current.parent.as_ref().map(PhoneMenuRoute::name),
+            current.title.as_str(), current.checks,
+            current.parent.is_none().then(|| view.switcher.as_ref().map(|s| s.label.as_str())),
+        ));
+        for (s, section) in current.sections.iter().enumerate() {
+            h = hash_key((h, s, section.len()));
+            for (i, r) in section.iter().enumerate() {
+                h = hash_key((h, i, r.label.as_str(), r.icon.as_deref(), r.selected, r.enabled, r.hint.as_str(), r.count.as_str(), r.is_heading, r.target.is_some()));
+            }
+        }
+        h
+    }
+
+    pub fn place(&mut self, view: &PhoneMenuView, route: &PhoneMenuRoute, width: f32, metrics: &CapyMetrics) -> Option<Arc<PlacedPhoneMenuPage>> {
+        if width <= 0.0 { return None; }
+        let style = metrics.phone_menu_layout_style();
+        let current = page(view, route)?;
+        let key = PhoneMenuPageKey { content_hash: Self::content_hash(view, current), width_bits: width.to_bits(), metrics_hash: Self::metrics_hash(&style) };
+        if let Some((_, cached)) = self.entries.iter().find(|(k, _)| *k == key) { return Some(cached.clone()); }
+        let placed = Arc::new(PlacedPhoneMenuPage::build(view, current, width, &style, key.content_hash));
+        if self.entries.len() >= Self::MAX_ENTRIES { self.entries.remove(0); }
+        self.entries.push((key, placed.clone()));
+        Some(placed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn natural_height(&mut self, view: &PhoneMenuView, route: &PhoneMenuRoute, sheet_width: f32, padding: [f32; 4], footer_height: f32, metrics: &CapyMetrics) -> Option<f32> {
+        let inner_w = (sheet_width - padding[0].max(0.0) - padding[2].max(0.0)).max(0.0);
+        let placed = self.place(view, route, inner_w, metrics)?;
+        Some((placed.content_height + footer_height.max(0.0) + padding[1].max(0.0) + padding[3].max(0.0)).ceil())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! { static MENU_PAGE_PLACEMENTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn capture_phone_menu_page_placements<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    MENU_PAGE_PLACEMENTS.set(Some(0));
+    (f(), MENU_PAGE_PLACEMENTS.take().unwrap_or(0))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn paint_menu_switcher<O: Copy + Eq + std::hash::Hash>(
@@ -89,17 +229,19 @@ fn paint_menu_switcher<O: Copy + Eq + std::hash::Hash>(
     theme: &CapyTheme,
     controls: &mut ChromeMount<O, PhoneMenuPart>,
     owner: O,
-    children: &mut Vec<NodeId>,
+    focus_owner: O,
     switcher: &layer_ui::PhoneMenuSwitcher,
     row: Rect,
 ) {
     let m = &theme.metrics;
-    let state = controls.button(PhoneMenuPart::Switcher, true).bind(out, owner, row, ButtonParent::Children(children), || {
-        let mut node = Node::new(Role::MenuItem);
-        node.set_label(switcher.label.as_str());
-        node.set_bounds(ak_rect(row));
-        node
-    });
+    let state = controls.button(PhoneMenuPart::Switcher, true).bind_with_focus_owner(
+        out, owner, focus_owner, row, ButtonParent::Node(PHONE_MENU_NODE_ID), || {
+            let mut node = Node::new(Role::MenuItem);
+            node.set_label(switcher.label.as_str());
+            node.set_bounds(ak_rect(row));
+            node
+        },
+    );
     let style = ctk::MenuCatalog::menu_style(theme, CapyMenu::Phone, out.tone, state);
     let arrow = Rect::new(
         row.max_x() - style.item_pad_x - style.icon_size,
@@ -152,33 +294,10 @@ fn paint_menu_switcher<O: Copy + Eq + std::hash::Hash>(
                 ctk::a11y::labeled_button("phone-menu-switcher-options", switcher.options.label.as_str(), rect),
             ),
         };
-        controls.button(part, true).bind(out, owner, rect, ButtonParent::Children(children), || node)
+        controls.button(part, true).bind_with_focus_owner(
+            out, owner, focus_owner, rect, ButtonParent::Node(PHONE_MENU_NODE_ID), || node,
+        )
     });
-}
-
-fn place_page(
-    view: &PhoneMenuView,
-    page: &PhoneMenuPageView,
-    origin: [f32; 2],
-    width: Option<f32>,
-    style: &MenuStyle,
-) -> (InlineMenu<()>, Vec<PhoneMenuPart>) {
-    let (sections, parts) = page_rows(view, page);
-    let mut menu = InlineMenu::place(sections, origin, width, style);
-    if let Some(index) = parts.iter().position(|part| *part == PhoneMenuPart::Switcher) {
-        let below = menu.rows[index].rect.max_y();
-        for rect in menu
-            .rows
-            .iter_mut()
-            .map(|row| &mut row.rect)
-            .chain(&mut menu.separators)
-            .filter(|rect| rect.y >= below)
-        {
-            rect.y += SWITCHER_ROW_GAP;
-        }
-        menu.size.height += SWITCHER_ROW_GAP;
-    }
-    (menu, parts)
 }
 
 fn page_rows(view: &PhoneMenuView, page: &PhoneMenuPageView) -> (Vec<Vec<PopupItemSpec<()>>>, Vec<PhoneMenuPart>) {
@@ -225,32 +344,79 @@ fn page<'a>(view: &'a PhoneMenuView, route: &PhoneMenuRoute) -> Option<&'a Phone
     view.pages.iter().find(|page| page.id == *route)
 }
 
-pub struct PhoneMenuContent<'a, K> {
+pub struct PhoneMenuShellContent<'a> {
     pub view: &'a PhoneMenuView,
     pub sheet: EdgeSheetSample,
     pub sheet_transform: Option<TransformId>,
     pub filter_footer: Option<&'a CanvasBarView>,
     pub open_footer_menu: Option<CanvasBarMenuId>,
+    pub close_label: &'a str,
+    pub viewport: [f32; 2],
+}
+
+pub struct PhoneMenuFocusContent<'a> {
+    pub view: &'a PhoneMenuView,
+    pub route: &'a PhoneMenuRoute,
+    pub placed: &'a PlacedPhoneMenuPage,
+    pub focused: NodeId,
+    pub sheet: EdgeSheetSample,
+    pub content_transform: TransformId,
+    pub list_transform: TransformId,
+    pub scroll_transform: TransformId,
+    pub content_clip_key: Option<u64>,
+    pub close_width: f32,
+}
+
+pub fn paint_phone_menu_focus<O>(out: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, c: &PhoneMenuFocusContent<'_>) {
+    let Some(row_rect) = page(c.view, c.route).and_then(|p| c.placed.focus_rect(c.focused, p, c.close_width)) else { return };
+    let sample = c.sheet.local_untranslated();
+    let list = sample.content_rect;
+    if list.is_empty() { return; }
+    let style = phone_menu_style(theme);
+    let fill = theme.palette.view_foreground.with_alpha(theme.palette.view_foreground.0[3] * 0.10);
+    let ring = |out: &mut PaintCtx<'_, LocalHit, O>| {
+        out.with_transform(c.list_transform, |out| {
+            out.with_clip(Rect::new(0.0, 0.0, list.width, list.height), Radii::ZERO, |out| {
+                out.with_transform(c.scroll_transform, |out| {
+                    out.declare(row_rect).radii(Radii::uniform(style.item_radius)).fill(fill)
+                        .focus_ring(theme.focus_ring(Interaction::FOCUS_VISIBLE)).finish();
+                });
+            });
+        });
+    };
+    let radii = MenuSheetSamples::content_clip_radii(&sample);
+    out.with_transform(c.content_transform, |out| match c.content_clip_key {
+        Some(key) => out.with_live_clip(key, list, radii, ring),
+        None => out.with_clip(list, radii, ring),
+    });
+}
+
+pub struct PhoneMenuContent<'a, K, O> {
+    pub view: &'a PhoneMenuView,
+    pub sheet: EdgeSheetSample,
+    pub content_transform: Option<TransformId>,
+    pub content_clip_key: Option<u64>,
+    pub focus_owner: O,
     pub route: &'a PhoneMenuRoute,
     pub page: ctk::DialogPage,
+    pub page_clock: ctk::PageSlideClock,
+    pub placed: &'a PlacedPhoneMenuPage,
     pub page_swipe: ctk::PageSwipe,
     pub rtl: bool,
     pub page_key: fn(u64) -> K,
     pub close_width: f32,
-    pub close_label: &'a str,
-    pub viewport: [f32; 2],
     pub scroll: &'a ScrollView,
     pub scrollbars: &'a ctk::ScrollbarReveal,
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,
 }
 
-pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::hash::Hash>(
+pub fn mount_phone_menu_shell<O: Copy + Eq + std::hash::Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>,
     owner: O,
     mount: MountId,
     theme: &CapyTheme,
-    content: &PhoneMenuContent<'_, K>,
+    content: &PhoneMenuShellContent<'_>,
     label: &str,
 ) -> PartTable<PhoneMenuPart> {
     let mut controls = ChromeMount::new(owner, mount);
@@ -277,171 +443,26 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
         return controls.parts;
     }
 
-    let initial = page(content.view, content.route)
-        .and_then(|current| {
-            let (sections, parts) = page_rows(content.view, current);
-            sections
-                .into_iter()
-                .flatten()
-                .zip(parts)
-                .find(|(spec, part)| !spec.heading && spec.enabled && *part != PhoneMenuPart::Back)
-                .map(|(_, part)| part)
-        })
-        .unwrap_or(PhoneMenuPart::Strip(0))
-        .node();
-
-    out.with_modal_focus(ctk::ModalFocus { scope: ctk::FocusScopeId::modal(PHONE_MENU_NODE_ID), initial }, |out| {
-        let style = phone_menu_style(theme);
-        let body_hit = controls.hit(PhoneMenuPart::Body);
-        let page_hit = controls.hit(PhoneMenuPart::Page);
-        let local_rect = if content.sheet_transform.is_some() {
-            sample.open_rect
-        } else {
-            surface_rect
-        };
-
-        paint_edge_sheet(
-            out,
-            theme,
-            &sample,
-            content.sheet_transform,
-            GlassMode::CanvasBlur,
-            |out, layout| {
-                let body_region = out.hit_unconditional_shaped(
-                    local_rect,
-                    ctk_scene::ShapeKind::Squircle,
-                    layout.outer_radii,
-                    ctk_scene::CursorIcon::Default,
-                    body_hit,
-                );
-                out.with_hit_parent(Some(body_region), |out| {
-
-                let list = layout.content_rect;
-                if let Some(current) = page(content.view, content.route) && !list.is_empty() {
-                    let (mut menu, mut parts) = place_page(
-                        content.view,
-                        current,
-                        [list.x, list.y + style.pad_y],
-                        Some(list.width),
-                        &style,
-                    );
-                    let switcher_row = parts
-                        .iter()
-                        .position(|part| *part == PhoneMenuPart::Switcher)
-                        .map(|index| {
-                            parts.remove(index);
-                            menu.rows.remove(index)
-                        });
-                    let area = DialogScrollArea {
-                        pool: content.pool,
-                        key: content.scroll_key.clone(),
-                        class: crate::CapyClass,
-                        viewport: list,
-                        content_height: menu.size.height + 2. * style.pad_y,
-                        scrollbars: content.scrollbars,
-                    };
-                    let stack = ctk::PageStack {
-                        stack: hash_key("phone-menu-pages"),
-                        page: content.page,
-                        swipe: content.page_swipe.with_rtl(content.rtl),
-                        look: ctk::StackLook::Slide { vertical: false, radii: Radii::ZERO },
-                        pool: content.pool,
-                        key: content.page_key,
-                    };
-                    stack.paint(out, &theme.metrics.motion, list, |out, _| {
-                        content.scroll.paint(out, theme, area, page_hit, |out, _| {
-                            let mut states = vec![
-                                Interaction::default();
-                                menu.rows.iter().map(|row| row.index + 1).max().unwrap_or(0)
-                            ];
-                            for (row, &part) in menu.rows.iter().zip(&parts) {
-                                if row.heading {
-                                    continue;
-                                }
-                                let close = match part {
-                                    PhoneMenuPart::Row(position) => current
-                                        .sections
-                                        .get(position[0])
-                                        .and_then(|s| s.get(position[1]))
-                                        .and_then(|row| row.close.as_ref())
-                                        .map(|close| (position, close)),
-                                    _ => None,
-                                };
-                                let width = row.rect.width - close.map_or(0., |_| content.close_width);
-                                let rect = Rect::new(row.rect.x, row.rect.y, width.max(0.), row.rect.height);
-                                let label = row.label.clone();
-                                states[row.index] = controls.button(part, row.enabled).bind(
-                                    out,
-                                    owner,
-                                    rect,
-                                    ButtonParent::Children(&mut children),
-                                    || {
-                                        let mut node = Node::new(
-                                            if row.selected.is_some() && !row.has_submenu {
-                                                Role::MenuItemCheckBox
-                                            } else {
-                                                Role::MenuItem
-                                            },
-                                        );
-                                        node.set_label(label);
-                                        node.set_bounds(ak_rect(rect));
-                                        node
-                                    },
-                                );
-                                if let Some((position, close)) = close {
-                                    let target = Rect::new(rect.max_x(), row.rect.y, content.close_width, row.rect.height);
-                                    let close_label = close.label.clone();
-                                    let state = controls.button(PhoneMenuPart::Close(position), true).bind(
-                                        out,
-                                        owner,
-                                        target,
-                                        ButtonParent::Children(&mut children),
-                                        || {
-                                            ctk::a11y::labeled_button(
-                                                format!("phone-menu-close-{}-{}", position[0], position[1]),
-                                                close_label,
-                                                target,
-                                            )
-                                        },
-                                    );
-                                    TileButton::new(
-                                        target,
-                                        ControlGlyph::static_symbol(CLOSE_ICON),
-                                        theme.metrics.icon.sm,
-                                        state,
-                                        TileSurface::Glass { on_title_bar: false },
-                                    )
-                                    .paint(out, theme);
-                                }
-                            }
-                            menu.paint(out, theme, CapyMenu::Phone, &style, [0.0, 0.0], |index| states[index]);
-                            if let (Some(switcher), Some(row)) = (&content.view.switcher, &switcher_row) {
-                                paint_menu_switcher(
-                                    out,
-                                    theme,
-                                    &mut controls,
-                                    owner,
-                                    &mut children,
-                                    switcher,
-                                    row.rect,
-                                );
-                            }
-                        });
-                    });
-                }
-
-                if let Some(grip_band) = layout.grip_band_hit(style.pad_y) {
-                    let hit = controls.hit(PhoneMenuPart::Grip);
-                    out.hit_unconditional(grip_band, hit);
-                }
-                if let Some(grip_rect) = layout.grip_hit.filter(|r| !r.is_empty()) {
+    let body_hit = controls.hit(PhoneMenuPart::Body);
+    paint_edge_sheet_shell(out, theme, &sample, content.sheet_transform, GlassMode::CanvasBlur, |out, rect, layout| {
+        if rect.is_empty() {
+            return;
+        }
+        let body_region = out.hit_unconditional_shaped(
+            rect,
+            ctk_scene::ShapeKind::Squircle,
+            layout.outer_radii,
+            ctk_scene::CursorIcon::Default,
+            body_hit,
+        );
+        out.with_hit_parent(Some(body_region), |out| {
+            if let Some(grip_rect) = layout.grip_hit.filter(|r| !r.is_empty()) {
                     let grip_node = phone_sheet_grip_node_id(PHONE_MENU_NODE_ID);
                     out.a11y(None, grip_node, || {
                         phone_sheet_grip_a11y_node(content.close_label, grip_rect)
                     });
                     children.push(grip_node);
                 }
-
                 if let Some(footer) = layout.footer_rect {
                     let mut strip_area = footer;
                     if let Some(bar) = filter_bar {
@@ -523,19 +544,173 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                             )
                             .paint(out, theme);
                         }
-                    }
                 }
-                });
-            },
-        );
+            }
+        });
     });
 
     out.set_base_rect(surface_rect, false);
-    if out.declares_a11y() && !children.is_empty() {
+    if out.declares_a11y() {
         out.a11y(Some(DRAWING_WORKSPACE_ROOT_NODE_ID), PHONE_MENU_NODE_ID, || {
             container_node(Role::Menu, "phone-menu", label, ak_rect(surface_rect), children)
         });
     }
+    controls.parts
+}
+
+pub fn mount_phone_menu_content<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::hash::Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    owner: O,
+    mount: MountId,
+    theme: &CapyTheme,
+    content: &PhoneMenuContent<'_, K, O>,
+) -> PartTable<PhoneMenuPart> {
+    let mut controls = ChromeMount::new(owner, mount);
+    let sample = if content.content_transform.is_some() {
+        content.sheet.local_untranslated()
+    } else {
+        content.sheet
+    };
+    let Some(current) = page(content.view, content.route) else {
+        return controls.parts;
+    };
+    let style = phone_menu_style(theme);
+    let list = sample.content_rect;
+    let placed = content.placed;
+    let initial = placed.initial_focus();
+    let clip_radii = MenuSheetSamples::content_clip_radii(&sample);
+
+    out.with_modal_focus(ctk::ModalFocus { scope: ctk::FocusScopeId::modal(PHONE_MENU_NODE_ID), initial }, |out| {
+        let mut paint_inner = |out: &mut PaintCtx<'_, LocalHit, O>| {
+            let paint_list = |out: &mut PaintCtx<'_, LocalHit, O>| {
+                if list.is_empty() {
+                    return;
+                }
+                let body_hit = controls.hit(PhoneMenuPart::Body);
+                let page_hit = controls.hit(PhoneMenuPart::Page);
+                let body_region = out.hit_unconditional_shaped(
+                    list,
+                    ctk_scene::ShapeKind::Squircle,
+                    Radii::ZERO,
+                    ctk_scene::CursorIcon::Default,
+                    body_hit,
+                );
+                out.with_hit_parent(Some(body_region), |out| {
+                    let local_list = Rect::new(0.0, 0.0, list.width, list.height);
+                    let area = DialogScrollArea {
+                        pool: content.pool,
+                        key: content.scroll_key.clone(),
+                        class: crate::CapyClass,
+                        viewport: local_list,
+                        content_height: placed.content_height,
+                        scrollbars: content.scrollbars,
+                    };
+                    let stack = ctk::PageStack {
+                        stack: phone_menu_pages_stack(),
+                        page: content.page,
+                        swipe: content.page_swipe.with_rtl(content.rtl),
+                        look: ctk::StackLook::Slide { vertical: false, radii: Radii::ZERO },
+                        pool: content.pool,
+                        key: content.page_key,
+                    };
+                    out.with_translated_space(
+                        content.pool,
+                        (content.page_key)(hash_key("phone-menu-list")),
+                        [list.x, list.y],
+                        |out| {
+                            stack.paint_with_clock(out, &theme.metrics.motion, local_list, content.page_clock, |out, _| {
+                                content.scroll.paint(out, theme, area, page_hit, |out, _| {
+                                    let mut states = vec![
+                                        Interaction::default();
+                                        placed.menu.rows.iter().map(|row| row.index + 1).max().unwrap_or(0)
+                                    ];
+                                    for (row, &part) in placed.menu.rows.iter().zip(&placed.parts) {
+                                        if row.heading {
+                                            continue;
+                                        }
+                                        let (rect, close) = split_row_close(part, row.rect, current, content.close_width);
+                                        let label = row.label.clone();
+                                        states[row.index] = controls.button(part, row.enabled).bind_with_focus_owner(
+                                            out,
+                                            owner,
+                                            content.focus_owner,
+                                            rect,
+                                            ButtonParent::Node(PHONE_MENU_NODE_ID),
+                                            || {
+                                                let mut node = Node::new(
+                                                    if row.selected.is_some() && !row.has_submenu {
+                                                        Role::MenuItemCheckBox
+                                                    } else {
+                                                        Role::MenuItem
+                                                    },
+                                                );
+                                                node.set_label(label);
+                                                node.set_bounds(ak_rect(rect));
+                                                node
+                                            },
+                                        );
+                                        if let Some((position, close, target)) = close {
+                                            let close_label = close.label.clone();
+                                            let state = controls.button(PhoneMenuPart::Close(position), true).bind_with_focus_owner(
+                                                out,
+                                                owner,
+                                                content.focus_owner,
+                                                target,
+                                                ButtonParent::Node(PHONE_MENU_NODE_ID),
+                                                || {
+                                                    ctk::a11y::labeled_button(
+                                                        format!("phone-menu-close-{}-{}", position[0], position[1]),
+                                                        close_label,
+                                                        target,
+                                                    )
+                                                },
+                                            );
+                                            TileButton::new(
+                                                target,
+                                                ControlGlyph::static_symbol(CLOSE_ICON),
+                                                theme.metrics.icon.sm,
+                                                state,
+                                                TileSurface::Glass { on_title_bar: false },
+                                            )
+                                            .paint(out, theme);
+                                        }
+                                    }
+                                    placed.menu.paint(out, theme, CapyMenu::Phone, &style, [0.0, 0.0], |index| states[index]);
+                                    if let (Some(switcher), Some(row)) = (&content.view.switcher, &placed.switcher_row) {
+                                        paint_menu_switcher(
+                                            out,
+                                            theme,
+                                            &mut controls,
+                                            owner,
+                                            content.focus_owner,
+                                            switcher,
+                                            row.rect,
+                                        );
+                                    }
+                                });
+                            });
+                        },
+                    );
+                });
+            };
+            if let Some(clip_key) = content.content_clip_key {
+                out.with_live_clip(clip_key, list, clip_radii, paint_list);
+            } else {
+                out.with_clip(list, clip_radii, paint_list);
+            }
+            paint_edge_sheet_grip(out, theme, &sample);
+            if let Some(grip_band) = sample.grip_band_hit(style.pad_y) {
+                let hit = controls.hit(PhoneMenuPart::Grip);
+                out.hit_unconditional(grip_band, hit);
+            }
+        };
+        if let Some(tx) = content.content_transform {
+            out.with_transform(tx, paint_inner);
+        } else {
+            paint_inner(out);
+        }
+    });
+
     controls.parts
 }
 
@@ -667,34 +842,33 @@ mod tests {
     fn phone_menu_test_content<'a>(
         view: &'a PhoneMenuView,
         sheet: EdgeSheetSample,
-        sheet_transform: Option<TransformId>,
-        filter_footer: Option<&'a CanvasBarView>,
+        content_transform: Option<TransformId>,
         route: &'a PhoneMenuRoute,
+        placed: &'a PlacedPhoneMenuPage,
         rtl: bool,
-        viewport: [f32; 2],
         scroll: &'a ScrollView,
         scrollbars: &'a ctk::ScrollbarReveal,
         pool: &'a StableTransformPool<u64>,
         scroll_key: u64,
-    ) -> PhoneMenuContent<'a, u64> {
+    ) -> PhoneMenuContent<'a, u64, u8> {
         PhoneMenuContent {
             view,
             sheet,
-            sheet_transform,
-            filter_footer,
-            open_footer_menu: None,
+            content_transform,
+            content_clip_key: None,
+            focus_owner: 0,
             route,
             page: ctk::DialogPage {
                 key: 1,
                 direction: std::cmp::Ordering::Equal,
                 transform: TransformId::ROOT,
             },
+            page_clock: ctk::PageSlideClock::Compositor,
+            placed,
             page_swipe: ctk::PageSwipe::Rest,
             rtl,
             page_key: |k| k,
             close_width: view.close_width,
-            close_label: "Close",
-            viewport,
             scroll,
             scrollbars,
             pool,
@@ -787,29 +961,42 @@ mod tests {
         let scrollbars = ctk::ScrollbarReveal::default();
         let pool: StableTransformPool<u64> = StableTransformPool::default();
         let sheet_tx = TransformId::press_slot(1);
-        let mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+        let shell_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+        let body_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+        let mut cache = PhoneMenuPageCache::default();
+        let placed = cache.place(&view, &root_route, sample.content_rect.width, &theme.metrics).expect("placed");
+        let shell = PhoneMenuShellContent {
+            view: &view,
+            sheet: sample,
+            sheet_transform: Some(sheet_tx),
+            filter_footer: Some(&filter_bar),
+            open_footer_menu: None,
+            close_label: "Close",
+            viewport: layout.viewport,
+        };
         let content = phone_menu_test_content(
             &view,
             sample,
             Some(sheet_tx),
-            Some(&filter_bar),
             &root_route,
+            &placed,
             true,
-            layout.viewport,
             &scroll,
             &scrollbars,
             &pool,
             10,
         );
-        let (parts, commands) = capture_local(layout.viewport, |ctx| {
-            mount_phone_menu(ctx, 0, mount, &theme, &content, "Menu")
+        let ((shell_parts, body_parts), commands) = capture_local(layout.viewport, |ctx| {
+            let sp = mount_phone_menu_shell(ctx, 0, shell_mount, &theme, &shell, "Menu");
+            let bp = mount_phone_menu_content(ctx, 0, body_mount, &theme, &content);
+            (sp, bp)
         });
 
-        assert!(parts.find_hit(mount, |p| *p == PhoneMenuPart::FooterAction(PhoneFooterTarget::Menu(CanvasBarMenuId::Choice("filter-scope")))).is_some());
-        assert!(parts.find_hit(mount, |p| *p == PhoneMenuPart::FooterAction(PhoneFooterTarget::Command(CommandId::Crop))).is_some());
-        assert!(parts.find_hit(mount, |p| *p == PhoneMenuPart::FooterAction(PhoneFooterTarget::Command(CommandId::DrawingBrush))).is_some());
-        assert!(parts.find_hit(mount, |p| *p == PhoneMenuPart::Strip(0)).is_some());
-        assert!(parts.find_hit(mount, |p| *p == PhoneMenuPart::Close([usize::MAX, 0])).is_none());
+        assert!(shell_parts.find_hit(shell_mount, |p| *p == PhoneMenuPart::FooterAction(PhoneFooterTarget::Menu(CanvasBarMenuId::Choice("filter-scope")))).is_some());
+        assert!(shell_parts.find_hit(shell_mount, |p| *p == PhoneMenuPart::FooterAction(PhoneFooterTarget::Command(CommandId::Crop))).is_some());
+        assert!(shell_parts.find_hit(shell_mount, |p| *p == PhoneMenuPart::FooterAction(PhoneFooterTarget::Command(CommandId::DrawingBrush))).is_some());
+        assert!(shell_parts.find_hit(shell_mount, |p| *p == PhoneMenuPart::Strip(0)).is_some());
+        assert!(body_parts.find_hit(body_mount, |p| *p == PhoneMenuPart::Close([usize::MAX, 0])).is_none());
         let footer = sample.footer_rect.expect("stacked footer");
         assert!(sample.content_rect.max_y() <= footer.y + 0.5);
         assert!(footer.max_y() <= sample.open_rect.max_y() - policy.layout.content_padding[3] + 0.5);
@@ -864,14 +1051,25 @@ mod tests {
                 &theme,
             );
             let mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+            let body_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+            let mut cache = PhoneMenuPageCache::default();
+            let placed = cache.place(&view, &root_route, sample.content_rect.width, &theme.metrics).expect("placed");
+            let shell = PhoneMenuShellContent {
+                view: &view,
+                sheet: sample,
+                sheet_transform: None,
+                filter_footer: None,
+                open_footer_menu: None,
+                close_label: "Close",
+                viewport: layout.viewport,
+            };
             let content = phone_menu_test_content(
                 &view,
                 sample,
                 None,
-                None,
                 &root_route,
+                &placed,
                 false,
-                layout.viewport,
                 &scroll,
                 &scrollbars,
                 &pool,
@@ -880,7 +1078,8 @@ mod tests {
             let mut comps = ctk::Components::new(ctk_scene::CornerCurve::SQUIRCLE);
             let mut parts = None;
             comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
-                parts = Some(mount_phone_menu(ctx, 0, mount, &theme, &content, "Menu"));
+                parts = Some(mount_phone_menu_shell(ctx, 0, mount, &theme, &shell, "Menu"));
+                let _ = mount_phone_menu_content(ctx, 0, body_mount, &theme, &content);
             })));
             let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), layout.viewport, 1.0, 0.0, ctk_scene::CornerCurve::SQUIRCLE);
             let mut target = assembly.splice_target();
@@ -926,5 +1125,38 @@ mod tests {
         };
         assert!(!has_selected_fill(&off_cmds));
         assert!(has_selected_fill(&on_cmds));
+    }
+
+    #[test]
+    fn phone_menu_layout_style_matches_theme_and_cache_reuses_arc() {
+        for theme in [CapyTheme::dark_default().for_phone_sheet(), CapyTheme::light_default().for_phone_sheet()] {
+            let from_metrics = theme.metrics.phone_menu_layout_style();
+            let from_theme = phone_menu_style(&theme);
+            assert_eq!(from_metrics.pad_x, from_theme.pad_x);
+            assert_eq!(from_metrics.pad_y, from_theme.pad_y);
+            assert_eq!(from_metrics.row_height, from_theme.row_height);
+            assert_eq!(from_metrics.separator_height, from_theme.separator_height);
+            assert_eq!(from_metrics.item_pad_x, from_theme.item_pad_x);
+            assert_eq!(from_metrics.shortcut_gap, from_theme.shortcut_gap);
+            assert_eq!(from_metrics.gutter_gap, from_theme.gutter_gap);
+            assert_eq!(from_metrics.icon_size, from_theme.icon_size);
+            assert_eq!(from_metrics.min_width, from_theme.min_width);
+            assert_eq!(from_metrics.max_width, from_theme.max_width);
+            assert_eq!(from_metrics.text, from_theme.text);
+            assert_eq!(from_metrics.shortcut_text, from_theme.shortcut_text);
+            assert!(from_metrics.check_row.is_none() && from_theme.check_row.is_none());
+        }
+        let route = PhoneMenuRoute::default();
+        let mut view = phone_menu_root_view(&route, "Layers", Some("layers"), Vec::new(), 34.0);
+        let metrics = crate::CAPY_METRICS.for_phone_sheet();
+        let mut cache = PhoneMenuPageCache::default();
+        let first = cache.place(&view, &route, 360.0, &metrics).expect("placed page");
+        let second = cache.place(&view, &route, 360.0, &metrics).expect("cached hit");
+        assert!(Arc::ptr_eq(&first, &second));
+        let resized = cache.place(&view, &route, 320.0, &metrics).expect("width change");
+        assert!(!Arc::ptr_eq(&first, &resized));
+        view.pages[0].sections[0][0].label = "Brushes".to_owned();
+        let updated = cache.place(&view, &route, 360.0, &metrics).expect("content change");
+        assert!(!Arc::ptr_eq(&first, &updated) && updated.content_key() != first.content_key(), "a changed row places a new page under its own content key");
     }
 }

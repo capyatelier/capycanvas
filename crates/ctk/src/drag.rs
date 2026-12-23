@@ -1,7 +1,7 @@
 use ctk_scene::Rect;
 use crate::dispatch::{PointerEvent, PointerPhase, PointerSource};
 use crate::reorder::{PullOut, PullStep};
-use crate::anim::SpringParams;
+use crate::anim::{AnimProp, SpringParams, Transition};
 use crate::settle::{DragGlide, DragSettle, DragVelocity, GlideSpec, ReleaseHandoff, SettleSpec, SwipeStep, free_spec};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -523,9 +523,37 @@ pub enum SheetTrackStep {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SheetMotionMode {
-    Reveal { base: f32 },
+    Reveal { base: f32, blend: Option<SheetGlassBlend> },
     Resize,
     Close { base: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SheetGlassBlend {
+    from: f32,
+    motion: Transition,
+    since_ns: u64,
+}
+
+impl SheetMotionMode {
+    fn glass(self, travel: f32, now_ns: u64) -> f32 {
+        match self {
+            Self::Reveal { base, blend: Some(SheetGlassBlend { from, motion, since_ns }) } => {
+                motion.progress(now_ns.saturating_sub(since_ns)).map_or(base, |p| from + (base - from) * p)
+            }
+            Self::Reveal { base, blend: None } | Self::Close { base } => base,
+            Self::Resize => travel,
+        }
+    }
+
+    fn blending(self, now_ns: u64) -> bool {
+        matches!(self, Self::Reveal { blend: Some(SheetGlassBlend { motion, since_ns, .. }), .. }
+            if motion.progress(now_ns.saturating_sub(since_ns)).is_some())
+    }
+}
+
+fn anchors_progress(progress: f32) -> bool {
+    progress > 1e-4 && progress < 1.0 - 1e-4
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -559,7 +587,7 @@ impl SheetLink {
             Self::Progress { from, to, progress, anchor, .. } => {
                 let p = progress.clamp(0.0, 1.0);
                 match anchor {
-                    Some((p0, h0)) if p0 > 1e-4 && p0 < 1.0 - 1e-4 => {
+                    Some((p0, h0)) if anchors_progress(p0) => {
                         if p <= p0 {
                             from + (h0 - from) * (p / p0)
                         } else {
@@ -568,6 +596,16 @@ impl SheetLink {
                     }
                     _ => from + (to - from) * p,
                 }
+            }
+        }
+    }
+
+    fn shift(&mut self, by: f32) {
+        match self {
+            Self::Transition { from, to, .. } => (*from, *to) = (*from + by, *to + by),
+            Self::Progress { from, to, anchor, .. } => {
+                (*from, *to) = (*from + by, *to + by);
+                if let Some((_, extent)) = anchor { *extent += by; }
             }
         }
     }
@@ -596,6 +634,7 @@ pub struct SheetTrack<K> {
     stop: usize,
     closed: f32,
     open: f32,
+    reveal_gap: f32,
     contact: Option<PointerSource>,
     press_pos: [f32; 2],
     moved: bool,
@@ -609,10 +648,11 @@ impl<K> SheetTrack<K> {
             settle: DragSettle::at(initial),
             swipe: None,
             link: None,
-            mode: if stop == 0 { SheetMotionMode::Reveal { base: initial.max(1.0) } } else { SheetMotionMode::Resize },
+            mode: if stop == 0 { SheetMotionMode::Reveal { base: initial.max(1.0), blend: None } } else { SheetMotionMode::Resize },
             stop,
             closed: 0.0,
             open: initial.max(1.0),
+            reveal_gap: 0.0,
             contact: None,
             press_pos: [0.0; 2],
             moved: false,
@@ -625,8 +665,11 @@ impl<K> SheetTrack<K> {
     pub fn is_linked(&self) -> bool { self.link.is_some() }
     pub fn is_owned_by(&self, source: PointerSource) -> bool { self.is_held() && self.contact == Some(source) }
     pub fn motion_mode(&self) -> SheetMotionMode { self.mode }
+    pub fn links_progress(&self, from: f32, progress: f32, now_ns: u64) -> bool {
+        matches!(self.mode, SheetMotionMode::Resize) && (anchors_progress(progress) || (self.sample(now_ns) - from).abs() <= 0.5)
+    }
     pub fn settling(&self, now_ns: u64) -> bool {
-        self.link.map_or_else(|| self.settle().settling(now_ns), |link| link.settling(now_ns))
+        self.mode.blending(now_ns) || self.link.map_or_else(|| self.settle().settling(now_ns), |link| link.settling(now_ns))
     }
     pub fn sample(&self, now_ns: u64) -> f32 {
         self.link.map_or_else(|| self.settle().sample(now_ns), |link| link.sample(now_ns))
@@ -640,10 +683,32 @@ impl<K> SheetTrack<K> {
     pub fn moved(&self) -> bool { self.moved }
 
     pub fn slide_extent(&self, now_ns: u64) -> f32 {
-        match self.mode {
-            SheetMotionMode::Reveal { base } | SheetMotionMode::Close { base } => base.max(1.0),
-            SheetMotionMode::Resize => self.sample(now_ns).max(1.0),
-        }
+        self.mode.glass(self.sample(now_ns), now_ns).max(1.0)
+    }
+
+    fn reseat(&mut self, stop: usize, target: f32, motion: Transition, now_ns: u64) {
+        let (travel, glass, base) = (self.sample(now_ns), self.slide_extent(now_ns), target.max(1.0));
+        let reach = self.reveal_reach(glass, travel);
+        let swapped = reach / (1.0 + self.reveal_gap / base);
+        let trailing_hidden = 2.0 * reach <= glass.min(base);
+        self.stop = stop;
+        self.mode = match self.mode {
+            _ if stop == 0 => SheetMotionMode::Close { base: glass },
+            _ if motion.is_instant() => SheetMotionMode::Resize,
+            _ if travel <= 0.5 => SheetMotionMode::Reveal { base, blend: None },
+            SheetMotionMode::Reveal { base: revealing, .. } if (revealing - base).abs() <= 0.5 => self.mode,
+            _ if glass <= travel + 0.5 => SheetMotionMode::Resize,
+            _ if trailing_hidden => {
+                self.shift(swapped - travel);
+                SheetMotionMode::Reveal { base, blend: None }
+            }
+            _ => SheetMotionMode::Reveal { base, blend: Some(SheetGlassBlend { from: glass, motion, since_ns: now_ns }) },
+        };
+    }
+
+    fn reseat_to_settle(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) {
+        let motion = Transition::spring(AnimProp::Translation, spec.spring.curve()).effective(reduced);
+        self.reseat(self.stop, self.settle.target(), motion, now_ns);
     }
 
     pub fn progress(&self, now_ns: u64) -> f32 {
@@ -658,8 +723,12 @@ impl<K> SheetTrack<K> {
         self.open = open.max(1.0);
     }
 
-    pub fn set_motion_mode(&mut self, mode: SheetMotionMode) {
-        self.mode = mode;
+    pub fn set_reveal_gap(&mut self, gap: f32) {
+        self.reveal_gap = gap.max(0.0);
+    }
+
+    fn reveal_reach(&self, glass: f32, travel: f32) -> f32 {
+        travel * (1.0 + self.reveal_gap / glass.max(1.0))
     }
 
     pub fn link_transition(
@@ -671,21 +740,15 @@ impl<K> SheetTrack<K> {
         now_ns: u64,
         reduced: bool,
     ) {
+        let curve = curve.effective(reduced);
+        self.reseat(stop, target, curve, now_ns);
         let from = self.sample(now_ns);
         self.swipe = None;
         self.contact = None;
         self.moved = false;
         self.chain_raw = None;
-        self.stop = stop;
-        self.mode = SheetMotionMode::Resize;
-        let curve = curve.effective(reduced);
-        if curve.is_instant() {
-            self.link = None;
-            self.settle.snap(target);
-        } else {
-            self.settle.snap(target);
-            self.link = Some(SheetLink::Transition { from, to: target, curve, started_ns });
-        }
+        self.settle.snap(target);
+        self.link = (!curve.is_instant()).then_some(SheetLink::Transition { from, to: target, curve, started_ns });
     }
 
     pub fn begin_progress_link_from(
@@ -698,7 +761,7 @@ impl<K> SheetTrack<K> {
         current_extent: f32,
     ) {
         let p0 = progress.clamp(0.0, 1.0);
-        let anchor = (p0 > 1e-4 && p0 < 1.0 - 1e-4).then_some((p0, current_extent));
+        let anchor = anchors_progress(p0).then_some((p0, current_extent));
         self.swipe = None;
         self.contact = None;
         self.moved = false;
@@ -766,7 +829,7 @@ impl<K> SheetTrack<K> {
     }
 
     pub fn animate_to(&mut self, stop: usize, target: f32, spring: SpringParams, now_ns: u64, reduced: bool) {
-        let from = self.sample(now_ns);
+        self.reseat(stop, target, Transition::spring(AnimProp::Translation, spring.curve()).effective(reduced), now_ns);
         if let Some(link) = self.link.take() {
             self.settle.snap(link.sample(now_ns));
         }
@@ -777,14 +840,6 @@ impl<K> SheetTrack<K> {
         self.contact = None;
         self.moved = false;
         self.chain_raw = None;
-        self.stop = stop;
-        if stop == 0 {
-            self.mode = SheetMotionMode::Close { base: from.max(1.0) };
-        } else if from <= 0.5 || (matches!(self.mode, SheetMotionMode::Reveal { .. }) && from < target) {
-            self.mode = SheetMotionMode::Reveal { base: target.max(1.0) };
-        } else {
-            self.mode = SheetMotionMode::Resize;
-        }
         if reduced {
             self.settle.snap(target);
             if stop > 0 {
@@ -800,6 +855,9 @@ impl<K> SheetTrack<K> {
         if let Some(swipe) = &mut self.swipe {
             swipe.settle.shift(by);
         }
+        if let Some(link) = &mut self.link {
+            link.shift(by);
+        }
     }
 
     pub fn snap_to(&mut self, stop: usize, target: f32) {
@@ -810,7 +868,7 @@ impl<K> SheetTrack<K> {
         self.chain_raw = None;
         self.stop = stop;
         self.mode = if stop == 0 {
-            SheetMotionMode::Reveal { base: self.open.max(1.0) }
+            SheetMotionMode::Reveal { base: self.open.max(1.0), blend: None }
         } else {
             SheetMotionMode::Resize
         };
@@ -905,6 +963,7 @@ impl<K> SheetTrack<K> {
         self.settle = swipe.settle();
         let stop = spec.stop_index(target);
         self.stop = stop;
+        self.reseat_to_settle(spec, now_ns, reduced);
         SheetTrackStep::Released { target, stop }
     }
 
@@ -961,6 +1020,7 @@ impl<K> SheetTrack<K> {
                     swipe.cancel(spec, event.now_ns, reduced);
                     self.settle = swipe.settle();
                     self.swipe = None;
+                    self.reseat_to_settle(spec, event.now_ns, reduced);
                     return SheetTrackStep::Tapped;
                 }
                 let step = swipe.pointer(spec, event, along, reduced);
@@ -969,6 +1029,7 @@ impl<K> SheetTrack<K> {
                 match step {
                     SwipeStep::Released { target, index } => {
                         self.stop = index;
+                        self.reseat_to_settle(spec, event.now_ns, reduced);
                         SheetTrackStep::Released { target, stop: index }
                     }
                     _ => SheetTrackStep::Ignored,
@@ -980,6 +1041,7 @@ impl<K> SheetTrack<K> {
                 swipe.cancel(spec, event.now_ns, reduced);
                 self.settle = swipe.settle();
                 self.swipe = None;
+                self.reseat_to_settle(spec, event.now_ns, reduced);
                 SheetTrackStep::Cancelled
             }
         }
@@ -997,6 +1059,7 @@ impl<K> SheetTrack<K> {
         let Some(mut swipe) = self.swipe.take() else { return false };
         swipe.cancel(spec, now_ns, reduced);
         self.settle = swipe.settle();
+        self.reseat_to_settle(spec, now_ns, reduced);
         true
     }
 
@@ -1010,11 +1073,13 @@ impl<K> SheetTrack<K> {
                 self.swipe = None;
                 self.contact = None;
                 self.moved = false;
+                self.reseat_to_settle(spec, event.now_ns, reduced);
             }
             SwipeStep::Cancelled => {
                 self.swipe = None;
                 self.contact = None;
                 self.moved = false;
+                self.reseat_to_settle(spec, event.now_ns, reduced);
             }
             SwipeStep::Ignored | SwipeStep::Held | SwipeStep::Moved => {}
         }
@@ -1022,26 +1087,26 @@ impl<K> SheetTrack<K> {
     }
 
     pub fn finish(&mut self, now_ns: u64) -> bool {
-        if let Some(link) = self.link {
-            if matches!(link, SheetLink::Transition { .. }) && !link.settling(now_ns) {
+        let done = match self.link {
+            Some(link @ SheetLink::Transition { .. }) if !link.settling(now_ns) => {
                 self.link = None;
                 self.settle.snap(link.target());
-                if self.stop > 0 {
-                    self.mode = SheetMotionMode::Resize;
-                }
-                return true;
+                true
             }
-            return false;
-        }
-        let done = if let Some(swipe) = self.swipe.as_mut() {
-            let done = swipe.finish(now_ns);
-            self.settle = swipe.settle();
-            done
-        } else {
-            self.settle.finish(now_ns)
+            Some(_) => return false,
+            None => match self.swipe.as_mut() {
+                Some(swipe) => {
+                    let done = swipe.finish(now_ns);
+                    self.settle = swipe.settle();
+                    done
+                }
+                None => self.settle.finish(now_ns),
+            },
         };
-        if done && self.stop > 0 {
+        let blended = matches!(self.mode, SheetMotionMode::Reveal { blend: Some(_), .. }) && !self.is_held() && !self.settling(now_ns);
+        if (done || blended) && self.stop > 0 && !self.mode.blending(now_ns) {
             self.mode = SheetMotionMode::Resize;
+            return true;
         }
         done
     }

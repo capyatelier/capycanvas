@@ -606,6 +606,10 @@ impl<C: Component> Components<C> {
         self.transitions.borrow_mut().handoff_page_swipe(owner, stack, handoff);
     }
 
+    pub fn page_slide(&self, owner: &C::Key, stack: u64) -> Option<crate::PageSlide> {
+        self.transitions.borrow().page_slide(owner, stack)
+    }
+
     pub fn has_active_transitions(&self) -> bool {
         self.reconcile_repaint || self.transitions.borrow().has_active() || !self.retired.is_empty()
     }

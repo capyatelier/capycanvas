@@ -90,6 +90,8 @@ pub(crate) enum ComponentKey {
     PhoneSliders,
     PhoneNameBar,
     PhoneScrim,
+    PhoneMenuShell,
+    PhoneMenuFocus,
     PhoneMenu,
     Bridges,
     CollapsedColumn(u32),

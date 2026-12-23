@@ -535,6 +535,7 @@ impl<K: Eq + Hash> PageStack<'_, K> {
         let clip = (page_motion != PageMotion::Rest)
             .then(|| ctx.push_clip(ctx.clip, pane, self.look.radii(), ctx.transform));
         let mut live_motion = None;
+        let mut slide = None;
         let live = match page_motion {
             PageMotion::Rest => None,
             PageMotion::Cover(progress) => {
@@ -569,6 +570,7 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                 });
                 let live_from = dir * travel * memory.live_start;
                 let live_cur = live_from * (1.0 - progress);
+                slide = slide_curve.zip(memory.started_ns).map(|(curve, started_ns)| crate::PageLayerMotion::Slide { from: live_from, curve, started_ns });
                 live_motion = compositor.map(|comp| {
                     let end = if live_clock { self.along(-live_from) } else { [0.0, 0.0] };
                     (comp, (self.along(live_from), end))
@@ -584,6 +586,12 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                     self.along(dir),
                 );
                 let live_cur = sign * extent * (1.0 - progress);
+                slide = self.swipe.active().map(|(settle, ..)| crate::PageLayerMotion::Settle {
+                    base: if from_below { 0.0 } else { -dir * extent },
+                    scale: dir,
+                    extent,
+                    settle: if ctx.reduced_motion() { settle.reduced() } else { settle },
+                });
                 let live_ends = (
                     if from_below { [0.0, 0.0] } else { self.along(-dir * extent) },
                     self.along(dir),
@@ -601,6 +609,10 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                 Some(live_cur)
             }
         };
+        ctx.record_page_motion(self.stack, crate::PageSlide {
+            page: self.page.key,
+            motion: slide.unwrap_or(crate::PageLayerMotion::Still(live.unwrap_or(0.0))),
+        });
         let start = ctx.command_count();
         let (hit_start, a11y_start) = (ctx.out.hits.len(), ctx.out.a11y_len());
         let layer = live.map(|offset| {
@@ -2629,6 +2641,61 @@ mod tests {
         let (chain_c0, chain_b0) = (chain_c0.expect("incoming C"), chain_b0.expect("outgoing B on chain"));
         assert!((chain_b0 - chain_b).abs() < 0.5, "outgoing B must not jump on forward chain: {chain_b} -> {chain_b0}");
         assert!(((chain_c0 - chain_b0) - 400.0).abs() < 0.5, "C enters edge-to-edge behind B: {chain_b0} vs {chain_c0}");
+    }
+
+    #[test]
+    fn page_stack_history_answers_the_live_page_offset_at_later_times_without_a_rebuild() {
+        use std::cell::RefCell;
+        use ctk_scene::Color;
+        use crate::PaintCtx;
+        use crate::style::{ControlTransitions, MotionTokens};
+
+        const MS: u64 = 1_000_000;
+        let motion = MotionTokens::DEFAULT;
+        let pane = Rect::new(0.0, 0.0, 400.0, 600.0);
+        let pool = StableTransformPool::<u64>::new();
+        let transitions = RefCell::new(ControlTransitions::<u8>::new());
+        let build_stack = |page: u64, dir: std::cmp::Ordering, now_ns: u64| {
+            transitions.borrow_mut().step(now_ns, |_| {});
+            transitions.borrow_mut().set_current_owner(Some(1));
+            let mut builder = crate::SubtreeBuilder::<(), u8>::new(
+                [400.0, 600.0], 1.0, false, crate::InteractionSnapshot::empty(), ctk_scene::CornerCurve::SQUIRCLE,
+            );
+            let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(&transitions, now_ns);
+            let stack = PageStack {
+                stack: 29,
+                page: DialogPage { key: page, direction: dir, transform: TransformId::ROOT },
+                swipe: PageSwipe::Rest,
+                look: StackLook::Slide { vertical: false, radii: Radii::ZERO },
+                pool: &pool,
+                key: |k| k,
+            };
+            stack.paint(&mut ctx, &motion, pane, |ctx, _| {
+                ctx.declare(pane).fill(Color::rgba(page as f32 * 0.2, 0.4, 0.8, 1.0)).finish()
+            });
+            transitions.borrow_mut().set_current_owner(None);
+            let tx = pool.id_for(crate::hash_key((29u64, "page", page)));
+            builder.transforms.iter().find(|t| t.id == tx).map_or(0.0, |t| t.translation[0])
+        };
+        let slide = || transitions.borrow().page_slide(&1, 29).expect("page history slide");
+
+        let _ = build_stack(1, std::cmp::Ordering::Equal, 0);
+        assert_eq!(slide().motion.offset_at(50 * MS), 0.0, "a page at rest stays at rest");
+        let _ = build_stack(2, std::cmp::Ordering::Greater, 10 * MS);
+        let forward = slide();
+        assert_eq!(forward.page, 2);
+        for t in [26, 58, 90] {
+            let painted = build_stack(2, std::cmp::Ordering::Greater, t * MS);
+            assert!((forward.motion.offset_at(t * MS) - painted).abs() < 0.5, "the +10 ms history must answer the page painted at +{t} ms: {} vs {painted}", forward.motion.offset_at(t * MS));
+        }
+        let _ = build_stack(1, std::cmp::Ordering::Less, 90 * MS);
+        let back = slide();
+        assert_eq!(back.page, 1);
+        for t in [106, 170, 400] {
+            let painted = build_stack(1, std::cmp::Ordering::Less, t * MS);
+            assert!((back.motion.offset_at(t * MS) - painted).abs() < 0.5, "the reversed slide's history must answer the page painted at +{t} ms: {} vs {painted}", back.motion.offset_at(t * MS));
+        }
+        assert_eq!(back.motion.offset_at(400 * MS), 0.0);
     }
 
     #[test]
